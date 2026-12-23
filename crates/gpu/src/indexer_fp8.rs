@@ -82,6 +82,10 @@ fn relu(x: f32) -> f32 {
 /// mantissa bits with the rounding carry moving into the exponent. A NaN
 /// gives an arbitrary byte; the callers raise before they store.
 #[inline(always)]
+#[allow(
+    clippy::manual_clamp,
+    reason = "device code: two compares, with no call and no panic path for the codegen to carry"
+)]
 fn e4m3_code(x: f32) -> u32 {
     let x = if x > E4M3_MAX {
         E4M3_MAX

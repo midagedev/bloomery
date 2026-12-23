@@ -125,6 +125,12 @@ impl RowLayout {
     }
 }
 
+/// The most rows [`EmbedTable::rows_into`] fills on the calling thread. PIN(2026-12-23): 16, twice the rows of the
+/// longest drafted window. A bf16 row of 3,072 values is about a microsecond on one core; the pool's workers, parked
+/// since the last window's experts, cost 0.1 ms to wake for the 2 to 4 rows of a window, twice a window (0.21 ms of
+/// Mistral 5 Nano's 7.9 on the RTX 5090's host, a profile of the main thread, `docs/cards/m5dec-window2-nsys.card`).
+const ONE_THREAD_ROWS: usize = 16;
+
 /// A row table of an open [`Split`]: the token embedding — `n_vocab` rows
 /// of `n_embd` values of one ggml type — opened once at load and read a
 /// row at a time by token.
@@ -191,8 +197,9 @@ impl EmbedTable {
         Ok(())
     }
 
-    /// Every token's row of `tokens` into `out`, in order, over the pool: a prompt's chunk, whose
-    /// thousands of rows one core would dequantize for longer than the card waits. Refused as
+    /// Every token's row of `tokens` into `out`, in order: a prompt's chunk over the pool, whose
+    /// thousands of rows one core would dequantize for longer than the card waits, and a step's or a
+    /// drafted window's few ([`ONE_THREAD_ROWS`]) on the calling thread. Refused as
     /// [`EmbedTable::row_into`] refuses the row, and by name where `out` is not a row a token.
     pub fn rows_into(&self, tokens: &[u32], out: &mut [f32]) -> Result<(), ModelError> {
         let n = self.layout.n_embd;
@@ -203,9 +210,11 @@ impl EmbedTable {
                 out.len()
             )));
         }
-        // A step's row: no pool to wake.
-        if let [one] = tokens {
-            return self.row_into(*one, out);
+        if tokens.len() <= ONE_THREAD_ROWS {
+            for (&token, row) in tokens.iter().zip(out.chunks_exact_mut(n)) {
+                self.row_into(token, row)?;
+            }
+            return Ok(());
         }
         // Each row is one participant's; the lock hands it over and is never waited for.
         let rows: Vec<Mutex<&mut [f32]>> = out.chunks_exact_mut(n).map(Mutex::new).collect();
@@ -329,8 +338,8 @@ mod tests {
         assert_eq!(out, want);
     }
 
-    /// A chunk's rows over the pool are `row_into`'s, row by row; a token past the vocabulary and
-    /// an `out` of another size are refused.
+    /// A chunk's rows are `row_into`'s, row by row, over the pool and on the calling thread; a token
+    /// past the vocabulary and an `out` of another size are refused.
     #[test]
     fn rows_into_reads_every_tokens_row() {
         let t = table(4);
@@ -343,8 +352,15 @@ mod tests {
             assert_eq!(got[..], want, "token {token}");
         }
         let want = t.row(4).unwrap_err().to_string();
-        let got = t.rows_into(&[1, 4, 2], &mut out[..3 * N_EMBD]).unwrap_err();
-        assert_eq!(got.to_string(), want);
+        for n in [3, ONE_THREAD_ROWS, ONE_THREAD_ROWS + 1] {
+            let mut few = tokens[..n].to_vec();
+            let mut got = vec![0.0f32; n * N_EMBD];
+            t.rows_into(&few, &mut got).unwrap();
+            assert_eq!(got, out[..n * N_EMBD], "{n} rows");
+            few[1] = 4;
+            let got = t.rows_into(&few, &mut got).unwrap_err();
+            assert_eq!(got.to_string(), want, "{n} rows");
+        }
         assert!(t.rows_into(&tokens, &mut out[1..]).is_err());
     }
 

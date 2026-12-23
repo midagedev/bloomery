@@ -218,27 +218,57 @@ use crate::tensor::DeviceTensor;
 pub use super::lane::RING_SLOTS;
 pub(crate) use super::lane::Shared;
 
-/// The residency lever: `off`, or the rule's `mid` parameters with `P`
-/// pinned seed experts a layer and `S` spare slots a layer (`mid-p<P>-s<S>`).
+/// The residency lever: `off`, or the rule under a named parameter set
+/// ([`RuleSet`]) with `P` pinned seed experts a layer and `S` spare slots a
+/// layer (`mid-p<P>-s<S>`, `quick-p<P>-s<S>`).
 /// The values a binary takes are the lever registry's, read at `main`
 /// (`bloomery_levers::Levers::residency`); `bloomery_levers::residency_word`
 /// is their grammar.
 pub use bloomery_levers::RESIDENCY;
+pub use bloomery_levers::RuleSet;
 
 /// What [`RESIDENCY`] asks a load for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Residency {
     /// The load's slot map for the model's life: no machine.
     Off,
-    /// The `mid` rule, `pinned` seed experts a layer never a victim, `spares`
-    /// free slots a layer.
-    Mid { pinned: usize, spares: usize },
+    /// The rule under `set`'s parameters, `pinned` seed experts a layer never
+    /// a victim, `spares` free slots a layer.
+    Mid {
+        set: RuleSet,
+        pinned: usize,
+        spares: usize,
+    },
 }
 
 impl Residency {
+    /// The rule under [`RuleSet::Mid`], every family's set: what a caller that builds the value
+    /// itself names, so a set or a field added to the word changes no such caller.
+    #[must_use]
+    pub const fn mid(pinned: usize, spares: usize) -> Residency {
+        Residency::Mid {
+            set: RuleSet::Mid,
+            pinned,
+            spares,
+        }
+    }
+
+    /// The word of [`RESIDENCY`] that asks for this value ([`Residency::parse`]'s inverse).
+    #[must_use]
+    pub fn word(self) -> String {
+        match self {
+            Residency::Off => "off".to_owned(),
+            Residency::Mid {
+                set,
+                pinned,
+                spares,
+            } => set.word(pinned, spares),
+        }
+    }
+
     /// `v` as a value of [`RESIDENCY`], in the lever's grammar
-    /// ([`bloomery_levers::residency_word`]: `off`, or `mid-p<P>-s<S>`, `S` at
-    /// least 1), for a load that hosts every churn pool it runs. Anything
+    /// ([`bloomery_levers::residency_word`]: `off`, or a set's name and
+    /// `-p<P>-s<S>`, `S` at least 1), for a load that hosts every churn pool it runs. Anything
     /// else is refused by name, a word that asks for its pool unhosted
     /// ([`bloomery_levers::UNHOSTED_SUFFIX`]) included: a load that carries
     /// one reads it with [`Residency::parse_asking`].
@@ -261,12 +291,21 @@ impl Residency {
     pub fn parse_asking(v: &str) -> Result<Residency, GpuError> {
         match bloomery_levers::residency_word(v) {
             Some(bloomery_levers::ResidencyWord::Off) => Ok(Residency::Off),
-            Some(bloomery_levers::ResidencyWord::Mid { pinned, spares, .. }) => {
-                Ok(Residency::Mid { pinned, spares })
-            }
+            Some(bloomery_levers::ResidencyWord::Mid {
+                set,
+                pinned,
+                spares,
+                ..
+            }) => Ok(Residency::Mid {
+                set,
+                pinned,
+                spares,
+            }),
             None => Err(GpuError::shape(
                 "Residency::parse",
-                format!("{RESIDENCY}={v:?}: it takes off or mid-p<P>-s<S> (S at least 1)"),
+                format!(
+                    "{RESIDENCY}={v:?}: it takes off, mid-p<P>-s<S> or quick-p<P>-s<S> (S at least 1)"
+                ),
             )),
         }
     }
@@ -278,14 +317,38 @@ impl Residency {
     pub fn params(self, delay: u64) -> Option<(SwapParams, usize)> {
         match self {
             Residency::Off => None,
-            Residency::Mid { pinned, spares } => Some((
-                SwapParams {
-                    spares,
-                    ..SwapParams::mid(delay)
-                },
+            Residency::Mid {
+                set,
                 pinned,
-            )),
+                spares,
+            } => {
+                let of = match set {
+                    RuleSet::Mid => SwapParams::mid(delay),
+                    RuleSet::Quick => quick(delay),
+                };
+                Some((SwapParams { spares, ..of }, pinned))
+            }
         }
+    }
+}
+
+/// [`RuleSet::Quick`]'s parameters: a plan at every kept row, up to 24 flips a plan, an admitted
+/// count that clears its victim's by 1 after one miss, counts that halve in 34 plans. For a family
+/// whose expert is small beside a pass and whose text changes experts quickly (Mistral 5 Nano: 512
+/// experts a layer, half of them on the card, a flip 3.3 MB).
+/// [derived] Its own routes over three texts, 1,200 ids each, replayed over its shipped slots in
+/// drafted windows of three rows: the host's experts a window fall from 57, 50 and 71 under
+/// `mid-p0-s1` to 28, 23 and 45, for 7 to 11 flips a window in place of 3 to 4. A cap of 8 leaves
+/// 42, 33 and 60 (a text's first windows ask for more), 48 with four spares 25, 20 and 42 for
+/// twice the longest burst; a decay of 0.95 to 0.995 reads the same.
+fn quick(delay: u64) -> SwapParams {
+    SwapParams {
+        every: 1,
+        cap: 24,
+        margin: 1.0,
+        min_count: 1.0,
+        decay: 0.98,
+        ..SwapParams::mid(delay)
     }
 }
 
@@ -463,7 +526,12 @@ impl Transform {
                 ),
             ));
         }
-        for ((block, codes), &scale) in dst.chunks_exact_mut(17).zip(src.chunks_exact(16)).zip(with)
+        for ((block, codes), &scale) in dst
+            .as_chunks_mut::<17>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<16>().0)
+            .zip(with)
         {
             block[0] = scale;
             for j in 0..8 {
@@ -6081,8 +6149,8 @@ mod tests {
     use super::super::lane::Stamp;
     use super::super::slots::{HOST, Slot, SlotMap};
     use super::{
-        CardTable, LATE_RING, LateAt, LateFlip, LateRing, Nvfp4From, Residency, SetDiff,
-        SlotLedger, SlotState, TableCheck, TableOff, Tally, Transform,
+        CardTable, LATE_RING, LateAt, LateFlip, LateRing, Nvfp4From, Residency, RuleSet, SetDiff,
+        SlotLedger, SlotState, SwapParams, TableCheck, TableOff, Tally, Transform,
     };
     use crate::GpuError;
 
@@ -6203,7 +6271,7 @@ mod tests {
         assert_eq!(piece.target_len(), Some(34));
         let mut slot = [0u8; 34];
         piece.apply(&mut slot).expect("two whole blocks");
-        for (b, block) in slot.chunks_exact(17).enumerate() {
+        for (b, block) in slot.as_chunks::<17>().0.iter().enumerate() {
             assert_eq!(block[0], scales[b], "block {b}'s scale byte");
             for j in 0..16 {
                 let q = block[1 + j];
@@ -6340,6 +6408,9 @@ mod tests {
             "mid-p0-s1",
             "mid-p33-s1",
             "mid-p40-s2",
+            "quick-p0-s2",
+            "quick-p0-s0",
+            "quick",
             "",
             "on",
             "mid",
@@ -6367,6 +6438,7 @@ mod tests {
         assert_eq!(
             Residency::parse_asking("mid-p0-s1-unhosted").ok(),
             Some(Residency::Mid {
+                set: RuleSet::Mid,
                 pinned: 0,
                 spares: 1
             })
@@ -6378,10 +6450,33 @@ mod tests {
         assert_eq!(
             Residency::parse("mid-p40-s2").ok(),
             Some(Residency::Mid {
+                set: RuleSet::Mid,
                 pinned: 40,
                 spares: 2
             })
         );
+    }
+
+    /// A word's set is the parameters the machine runs: `mid`'s are the
+    /// replay's, `quick`'s its own, and the spares, the pinned count and the
+    /// delay come from the word and the model under both. Mutant: `params`
+    /// reading `SwapParams::mid` whatever the set.
+    #[test]
+    fn a_words_set_is_the_rules_parameters() {
+        let of = |v: &str| {
+            let r = Residency::parse(v).expect("a word");
+            r.params(3).expect("a machine")
+        };
+        let mid = SwapParams::mid(3);
+        assert_eq!(of("mid-p7-s1"), (mid, 7));
+        let (p, pinned) = of("quick-p7-s2");
+        assert_eq!((pinned, p.spares, p.delay, p.decay), (7, 2, 3, 0.98));
+        assert_eq!((p.every, p.cap, p.margin, p.min_count), (1, 24, 1.0, 1.0));
+        assert_eq!(Residency::Off.params(3), None);
+        assert_eq!(Residency::mid(7, 1).word(), "mid-p7-s1");
+        for v in ["off", "mid-p0-s1", "quick-p7-s2"] {
+            assert_eq!(Residency::parse(v).expect("a word").word(), v);
+        }
     }
 
     /// An off tally notes nothing; a live one refuses a slot noted twice, a

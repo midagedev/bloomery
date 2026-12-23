@@ -119,7 +119,8 @@ pub struct PlanLevers {
     pub nl_weights: Option<(f64, f64)>,
     /// A weight a layer of the model for the expert spread, where the architecture knows its
     /// layers are not used alike (a looped trunk runs its core more than once a token); a layer
-    /// of weight 0 keeps its experts off the cards, and every other layer at least one. [`PlanLevers::nl_weights`] goes before it.
+    /// of weight 0 keeps its experts off the cards, and every other layer at least one, unless every
+    /// layer has a weight and the card holds all their experts. [`PlanLevers::nl_weights`] goes before it.
     pub layer_weights: Option<Arc<[f64]>>,
 }
 
@@ -1031,19 +1032,32 @@ impl Fill<'_, '_> {
         let caps: Vec<u64> = (0..n_l.len())
             .map(|l| self.model.layer_experts(l))
             .collect();
+        let bytes = |n: &[u64]| {
+            footprint
+                .at(n)?
+                .checked_add(scratch(n)?)
+                .ok_or_else(|| card.bytes_past_u64())
+        };
+        // Layer weights share a card that cannot hold every expert; one that can takes them all.
+        let layer_weights = match self.layer_weights {
+            Some(w) if self.eligible.iter().all(|&l| w[l] > 0.0) => {
+                let mut whole = n_l.to_vec();
+                for &l in self.eligible {
+                    whole[l] = caps[l].saturating_sub(held[l]);
+                }
+                let placed: u64 = held.iter().chain(&whole).sum();
+                (placed > self.most || i128::from(bytes(&whole)?) > budget).then_some(w)
+            }
+            w => w,
+        };
         spread(
             n_l,
             held,
             self.eligible,
             &caps,
             (budget, self.most),
-            (self.nl_weights, self.layer_weights),
-            |n| {
-                footprint
-                    .at(n)?
-                    .checked_add(scratch(n)?)
-                    .ok_or_else(|| card.bytes_past_u64())
-            },
+            (self.nl_weights, layer_weights),
+            bytes,
         )
     }
 }

@@ -25,7 +25,7 @@ pub struct Greedy {
 /// every eleventh output.
 #[must_use]
 pub fn wrong(i: usize, j: usize) -> bool {
-    (5 * i + j) % 11 == 0
+    (5 * i + j).is_multiple_of(11)
 }
 
 /// The walk's `start`, greedy steps to `n` ids, then the step of the last id.

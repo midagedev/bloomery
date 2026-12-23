@@ -1026,10 +1026,7 @@ fn drop_all(tier: &NvTier, regions: &[(usize, DropRuns)]) -> Result<(), GateErro
 }
 
 /// The set `mid-p0-s1` the paged arms and the two-slot `mid` arms run.
-const MID: Residency = Residency::Mid {
-    pinned: 0,
-    spares: RESIDENCY38_SPARES,
-};
+const MID: Residency = Residency::mid(0, RESIDENCY38_SPARES);
 
 /// A prompt in each of the two slots of `s`: slot 0's the first window of
 /// the corpus, slot 1's the next — a routing of its own; each slot's argmax.

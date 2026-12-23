@@ -442,12 +442,104 @@ impl HostSet {
     }
 }
 
-/// Where the host reads expert `id` of `t`, a routed stack of `experts`:
-/// each run of a mapping with its file — the sidecar's when `src` reads one
-/// that holds `t` and `sidecar` asks for it, else the shard's. The expert's
-/// one run and an empty second in the same file, or for a planes stack a
-/// checkpoint folder locates its codes run then its scales run, each where
-/// the folder keeps it, in its own shard.
+/// Where the host reads the experts of one routed stack ([`expert_runs`]),
+/// the stack looked up once: a caller that asks for experts while a model runs
+/// holds one, since a located stack's lookup copies and checks every expert's
+/// place.
+#[derive(Clone, Debug)]
+pub struct ExpertRuns {
+    /// The stack's name, which a refusal gives.
+    stack: String,
+    experts: u64,
+    /// The bytes of one expert.
+    per: u64,
+    at: StackAt,
+}
+
+/// How [`ExpertRuns`] finds an expert's bytes.
+#[derive(Clone, Debug)]
+enum StackAt {
+    /// One run an expert, at an equal stride from `base` of `file`.
+    Even { file: HostFile, base: u64 },
+    /// Where a checkpoint folder keeps each matrix.
+    Located(StackRuns),
+}
+
+impl ExpertRuns {
+    /// The experts of `t`, a routed stack of `experts`: in the sidecar when
+    /// `src` reads one that holds `t` and `sidecar` asks for it, else in the
+    /// stack's shard or, for a stack a checkpoint folder locates, the shards of
+    /// its runs. Refused by name: a stack its experts do not cut evenly and one
+    /// the split does not hold.
+    pub fn of(
+        src: R8Source<'_>,
+        t: &ModelTensor,
+        experts: u64,
+        sidecar: bool,
+    ) -> Result<ExpertRuns, PlacementError> {
+        let (_, per) = super::per_expert(t, experts)?;
+        let split = src.split();
+        let (s, info) = split
+            .find(&t.name)
+            .ok_or_else(|| PlacementError::tensor(t, "is not in the split"))?;
+        let held = src
+            .sidecar()
+            .filter(|_| sidecar)
+            .and_then(|sc| sc.find(&t.name).map(|i| (sc, i)));
+        let at = match held {
+            Some((sc, i)) => StackAt::Even {
+                file: HostFile::Sidecar(sc.path().to_path_buf()),
+                base: sc.gguf().data_base() + i.offset,
+            },
+            None => match runs_of(split, t)? {
+                // A stack the folder stores expert by expert: its matrix is where
+                // the runs put it, not at an equal stride from the header's
+                // offset; a planes matrix is two runs.
+                Some(runs) => StackAt::Located(runs),
+                None => StackAt::Even {
+                    file: HostFile::Shard(s),
+                    base: shard_of(split, s)?.data_base() + info.offset,
+                },
+            },
+        };
+        Ok(ExpertRuns {
+            stack: t.name.clone(),
+            experts,
+            per,
+            at,
+        })
+    }
+
+    /// Expert `id`'s runs, each with its file: its one run and an empty second
+    /// in the same file, or for a planes stack a checkpoint folder locates its
+    /// codes run then its scales run, each where the folder keeps it, in its
+    /// own shard. Refused by name past the stack's experts.
+    pub fn runs(&self, id: u32) -> Result<[(HostFile, Range<u64>); 2], PlacementError> {
+        let refuse = |detail: String| PlacementError::Tensor {
+            name: self.stack.clone(),
+            detail,
+        };
+        if u64::from(id) >= self.experts {
+            return Err(refuse(format!(
+                "expert {id} is not below the stack's {}",
+                self.experts
+            )));
+        }
+        match &self.at {
+            StackAt::Even { file, base } => {
+                let at = base + u64::from(id) * self.per;
+                Ok([(file.clone(), at..at + self.per), (file.clone(), 0..0)])
+            }
+            StackAt::Located(runs) => Ok(runs
+                .ranges(id as usize)
+                .ok_or_else(|| refuse(format!("has no located run for expert {id}")))?
+                .map(|(shard, at)| (HostFile::Shard(shard), at))),
+        }
+    }
+}
+
+/// Where the host reads expert `id` of `t`, a routed stack of `experts`
+/// ([`ExpertRuns::of`], [`ExpertRuns::runs`]), for a caller that asks once.
 pub fn expert_runs(
     src: R8Source<'_>,
     t: &ModelTensor,
@@ -455,50 +547,7 @@ pub fn expert_runs(
     id: u32,
     sidecar: bool,
 ) -> Result<[(HostFile, Range<u64>); 2], PlacementError> {
-    let (_, per) = super::per_expert(t, experts)?;
-    if u64::from(id) >= experts {
-        return Err(PlacementError::tensor(
-            t,
-            format!("expert {id} is not below the stack's {experts}"),
-        ));
-    }
-    let bytes = u64::from(id) * per..(u64::from(id) + 1) * per;
-    let split = src.split();
-    let (s, info) = split
-        .find(&t.name)
-        .ok_or_else(|| PlacementError::tensor(t, "is not in the split"))?;
-    let held = src
-        .sidecar()
-        .filter(|_| sidecar)
-        .and_then(|sc| sc.find(&t.name).map(|i| (sc, i)));
-    Ok(match held {
-        Some((sc, i)) => {
-            let file = HostFile::Sidecar(sc.path().to_path_buf());
-            let base = sc.gguf().data_base() + i.offset;
-            [
-                (file.clone(), base + bytes.start..base + bytes.end),
-                (file, 0..0),
-            ]
-        }
-        None => match runs_of(split, t)? {
-            // A stack the folder stores expert by expert: its matrix is where
-            // the runs put it, not at an equal stride from the header's
-            // offset; a planes matrix is two runs.
-            Some(runs) => runs
-                .ranges(id as usize)
-                .ok_or_else(|| {
-                    PlacementError::tensor(t, format!("has no located run for expert {id}"))
-                })?
-                .map(|(shard, at)| (HostFile::Shard(shard), at)),
-            None => {
-                let base = shard_of(split, s)?.data_base() + info.offset;
-                [
-                    (HostFile::Shard(s), base + bytes.start..base + bytes.end),
-                    (HostFile::Shard(s), 0..0),
-                ]
-            }
-        },
-    })
+    ExpertRuns::of(src, t, experts, sidecar)?.runs(id)
 }
 
 /// The page ranges of `bytes`, a span of whole experts (`per` bytes each,

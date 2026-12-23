@@ -104,6 +104,7 @@ use gguf::quant::{f32_to_f16_bits, non_finite_activation, q80_inverse};
 
 pub mod generic;
 mod mxfp8;
+pub mod tanh;
 
 /// `sizeof(block_q3_K)` (ggml-common.h): 110 bytes / 256 values.
 const Q3K_BLOCK: usize = 110;

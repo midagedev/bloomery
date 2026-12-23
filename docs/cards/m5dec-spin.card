@@ -1,0 +1,20 @@
+# m5dec (2026-12-23): the pool's spin before a worker parks, 20,000 turns (the default) against 200,000, on Mistral 5 Nano's drafted windows.
+# [measured, m5dec-tanh] the parks inside a window's 28 host services go with the rate, one binary and one text: 43.5 parks 221.6 tok/s, 26.7 233.2,
+# 4.4 250.9 (three drafts); 35.2 229.9, 14.3 239.1, 13.9 240.7 (two); the stragglers' wait 0.86, 0.59, 0.20 ms beside them.
+# [derived] a turn is one pause, ~65 cycles: the budget is ~0.29 ms, a routed block ~0.21, so a slow block or a boundary parks workers mid-window and
+# the drafts and the head (~1.5 ms) park all 31 every window: the next dispatch wakes them one futex at a time. 200,000 turns are ~2.9 ms.
+# [measured, perf of d6] the embedding of 2 to 4 rows runs over the pool: 322 of 12,368 samples, 0.21 ms a window, a third of them in futex wakes.
+# [derived] PREDICT: 0.2 to 0.3 ms less waiting for stragglers and 0.1 to 0.2 less waking, of 7.5: +4 to +7 % where the default parks, less in a
+# quiet round. Plain steps: one wake of the pool a step, 0.05 to 0.2 ms of 4.8.
+kind: ab
+question: is a parked worker's wake on the token's path?
+term: decode tok/s after the conversation text's 39 ids, n=1200, generate_mistral5 --placed --ctx 4608, BLOOMERY_DRAFT=mtp, k=2, greedy, RTX 5090,
+  (BLOOMERY_SPIN=200000 - default) / default paired by round; 1,000,000 turns, prose and plain steps are recorded beside it
+unit: %
+predict: +3..+8
+rounds: 4
+sd: 1.5 % assumed: the default's rounds in m5dec-tanh parted by up to 4 %, the quiet ones by 0.5
+condition: one binary, the arms alternating inside one lease, no build of this track beside it
+decide-in: the longer spin goes into the pool's default or the host tier's own, whichever owner the other host models agree with
+decide-below: the parks are the sign of a slower host and not its cause: read what the straggler's core was doing
+decide-above: the same as in, and the drafts' and head's gaps are read again for other wakes

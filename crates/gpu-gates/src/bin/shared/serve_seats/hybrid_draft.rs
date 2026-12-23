@@ -49,6 +49,20 @@ pub trait SeatDraft<B: ChainBody> {
         end: CallEnd,
     ) -> Result<u32, GateError>;
 
+    /// Whether a prompt with images may run beside the draft, whose store that call does not walk
+    /// ([`SeatDraft::media_prompted`] follows it). The default is false: the seat refuses it.
+    fn takes_media(&self) -> bool {
+        false
+    }
+
+    /// A prompt with images ran on the sequence, the draft's store left as it was: the draft
+    /// proposes nothing on this sequence until its reset.
+    fn media_prompted(&mut self) {}
+
+    /// A saved state was put back on the sequence, the draft's store with it
+    /// ([`super::hybrid::Family::DRAFT_IN_STATE`]).
+    fn resumed(&mut self) {}
+
     /// One plain step, told to the draft.
     fn step(&mut self, s: &mut Session<B>, last: u32) -> Result<u32, GateError>;
 

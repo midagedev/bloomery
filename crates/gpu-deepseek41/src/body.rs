@@ -4524,10 +4524,7 @@ mod tests {
             PrefillMode::Steps
         );
         let mid = BodyLevers {
-            residency: Residency::Mid {
-                pinned: 4,
-                spares: 1,
-            },
+            residency: Residency::mid(4, 1),
             ..off
         };
         let refused = rank_levers(mid).expect_err("a residency lever on a rank");
@@ -4582,10 +4579,7 @@ mod tests {
 
     #[test]
     fn a_step_feed_under_residency_is_refused() {
-        let mid = Residency::Mid {
-            pinned: 4,
-            spares: 1,
-        };
+        let mid = Residency::mid(4, 1);
         let refused = refuse_steps_under_residency(PrefillMode::Steps, mid)
             .expect_err("a step feed under the residency machine");
         assert!(
@@ -4662,10 +4656,7 @@ mod tests {
 
     #[test]
     fn hoststream_unset_follows_the_residency() {
-        let mid = Residency::Mid {
-            pinned: 4,
-            spares: 1,
-        };
+        let mid = Residency::mid(4, 1);
         for (set, residency, want) in [
             (None, mid, true),
             (None, Residency::Off, false),

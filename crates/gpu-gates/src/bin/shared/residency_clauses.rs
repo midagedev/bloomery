@@ -48,7 +48,7 @@ use runtime::{Advance, Target as _, Want};
 pub fn mid_of(n_l: &[u64]) -> Option<Residency> {
     let slots = n_l.iter().copied().filter(|&n| n > 0).min()? as usize;
     let pinned = slots / 2;
-    (pinned >= 1 && slots >= pinned + 2).then_some(Residency::Mid { pinned, spares: 1 })
+    (pinned >= 1 && slots >= pinned + 2).then_some(Residency::mid(pinned, 1))
 }
 
 /// The reseed orders of a placed plan's machine layers `layers` (the slot map's run), one a

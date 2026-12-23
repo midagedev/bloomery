@@ -25,6 +25,7 @@
 
 pub mod block;
 pub mod body;
+pub mod draft_rows;
 pub mod dsum;
 pub mod gdp;
 pub mod gdp_bulk;

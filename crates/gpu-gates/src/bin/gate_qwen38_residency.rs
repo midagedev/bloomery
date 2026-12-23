@@ -403,15 +403,12 @@ mod gate {
     fn residency_of(plan: &model::placement::Plan<'_>) -> Option<Residency> {
         let slots = plan.n_l.iter().copied().filter(|&n| n > 0).min()? as usize;
         let pinned = slots / 2;
-        (pinned >= 1 && slots >= pinned + 2).then_some(Residency::Mid { pinned, spares: 1 })
+        (pinned >= 1 && slots >= pinned + 2).then_some(Residency::mid(pinned, 1))
     }
 
     /// The lever word of [`residency_of`]'s answer.
     fn word_of(r: &Residency) -> String {
-        match *r {
-            Residency::Off => "off".to_string(),
-            Residency::Mid { pinned, spares } => format!("mid-p{pinned}-s{spares}"),
-        }
+        r.word()
     }
 
     /// The model placed on the gate's card by its plan, the residency machine

@@ -10,33 +10,38 @@
 //!   the checkpoints' pick carries ([`Checkpoints::save_points`]: the first point and the last
 //!   one below the position, the call starts and ends the body takes), so a later request that
 //!   shares only a prefix cuts to the nearest of them: a GDP block keeps no earlier position but
-//!   a copy.
+//!   a copy;
+//! - under an armed draft, the next-token block's rows of the same positions, after the trunk's:
+//!   it is one DSA block, nothing recurrent. The last position's row waits for the token after it
+//!   when a state is taken, so a put-back zeroes it; the draft only proposes, so the row costs
+//!   acceptance, never an id.
 //!
 //! What a state does not carry: the wide residual's three streams (a step's input, written by
 //! the step), the GDP blocks' lane word (always 0, one lane), the row states of the last verify
 //! (that verify's alone) and the host tier's expert placement (the model's, which a resume runs
-//! on as it stands). A draft's store and rows are not carried yet: a save, a put and a restore
-//! under an armed draft, and a save while a verify's take-back may still run, are refused by
-//! name.
+//! on as it stands). A save, a put and a restore between a verify and its take-back
+//! ([`GpuModel::rollback`], also one that keeps every row) are refused by name.
 //!
-//! A resume onto another model, card or context, onto another store layout, or onto a model that
-//! is not empty is refused by name, nothing copied.
+//! A resume onto another model, card or context, onto another store layout (a state taken with a
+//! draft on a load without one, or the reverse), or onto a model that is not empty is refused by
+//! name, nothing copied.
 
 use std::sync::Arc;
 
 use bloomery_gpu::checkpoint::Checkpoints;
 use bloomery_gpu::checkpoint::bytes::{Fail, Put, Take};
 use bloomery_gpu::checkpoint::restore::restore_streamed;
-use bloomery_gpu::checkpoint::saved::{Identity, Lent, Live, SeqState, SeqView};
+use bloomery_gpu::checkpoint::saved::{Identity, Lent, Live, SeqState, SeqView, Spans};
 use bloomery_gpu::flash_gqa::HEAD_256;
 use bloomery_gpu::indexer_fp8::KEY_WORDS_M5;
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
-use cuda_core::CudaStream;
+use cuda_core::{CudaStream, DeviceBuffer};
 use model::arch::mistral5::hparams::Hparams;
 use model::arch::mistral5::spec::Mixer as MixerKind;
 
 use super::Body;
-use crate::mixer::gdp_shape;
+use super::draft::Draft;
+use crate::mixer::{Mixers, gdp_shape};
 
 /// What this file's errors name.
 const WHAT: &str = "mistral5 sequence state";
@@ -103,19 +108,32 @@ impl SeqView for Seq5 {
     }
 }
 
+/// What a state of `n` positions copies: the trunk's rows and recurrent stores ([`Mixers::lend`])
+/// and, after the trunk's rows, the armed draft's ([`Draft::lend`]).
+#[allow(
+    clippy::type_complexity,
+    reason = "the pair `Mixers::lend` lends, as `Lent` takes it"
+)]
+fn lend<'a>(
+    mixers: &'a mut Mixers,
+    draft: &'a mut Option<Draft>,
+    n: usize,
+) -> Result<(Vec<Spans<'a>>, Vec<&'a mut DeviceBuffer<f32>>), GpuError> {
+    let (mut rows, recurrent) = mixers.lend(n)?;
+    if let Some(d) = draft {
+        rows.extend(d.lend(n)?);
+    }
+    Ok((rows, recurrent))
+}
+
 impl Body {
-    /// Refused by name: a state under an armed draft (its store and rows are not carried) and
-    /// while a verify's take-back may still run (the stores stand past the committed position).
+    /// Refused by name: a state between a verify and its take-back (the stores stand past the
+    /// committed position, and the residency rule has not been told the rows kept).
     fn refuse_state(&self, what: &str) -> Result<(), GpuError> {
-        if self.draft.is_some() {
+        if self.unkept.is_some() {
             return Err(shape(format!(
-                "{what} under an armed draft: the draft's store and rows are not part of the state"
-            )));
-        }
-        if self.verified.is_some() {
-            return Err(shape(format!(
-                "{what} while a verify's take-back may still run: the stores stand past the \
-                 committed position"
+                "{what} between a verify and its take-back: the stores stand past the committed \
+                 position"
             )));
         }
         Ok(())
@@ -163,12 +181,16 @@ impl Body {
             .map(|p| (p, ()))
             .collect();
         let Body {
-            mixers, ckpt, who, ..
+            mixers,
+            draft,
+            ckpt,
+            who,
+            ..
         } = self;
         let who = who
             .as_ref()
             .ok_or_else(|| shape("this load's file names no first shard to identify a state by"))?;
-        let (mut positional, mut recurrent) = mixers.lend(pos as usize)?;
+        let (mut positional, mut recurrent) = lend(mixers, draft, pos as usize)?;
         let lent = Lent {
             positional: &mut positional,
             recurrent: &mut recurrent,
@@ -192,13 +214,17 @@ impl Body {
         }
         let n = s.positions();
         let Body {
-            mixers, ckpt, who, ..
+            mixers,
+            draft,
+            ckpt,
+            who,
+            ..
         } = self;
         let who = who
             .as_ref()
             .ok_or_else(|| shape("this load's file names no first shard to identify a state by"))?;
         let at = {
-            let (mut positional, mut recurrent) = mixers.lend(n as usize)?;
+            let (mut positional, mut recurrent) = lend(mixers, draft, n as usize)?;
             let mut lent = Lent {
                 positional: &mut positional,
                 recurrent: &mut recurrent,
@@ -213,10 +239,14 @@ impl Body {
 
     /// The model standing at `at` positions its rows and stores were just put on. With
     /// [`skip_gdp`] set the GDP blocks' rings and states are zeroed again: the FAIL-first of a
-    /// restore that left them out.
+    /// restore that left them out. An armed draft's last row is zeroed ([`Draft::clear_last`]).
     fn stand(&mut self, gpu: &Gpu, at: u32) -> Result<(), GpuError> {
         if self.skip_gdp {
             self.mixers.reset(gpu)?;
+        }
+        if let Some(d) = self.draft.as_mut() {
+            let all = if self.skip_draft { at as usize } else { 1 };
+            d.clear_last(gpu.stream(), (at as usize, all))?;
         }
         self.held = at;
         self.verified = None;
@@ -231,6 +261,21 @@ pub fn skip_gdp(m: &mut GpuModel<Body>, skip: bool) -> Result<(), GpuError> {
     Ok(())
 }
 
+/// A gate's FAIL-first: with `skip` a state's put-back leaves every row of the armed draft's cache
+/// zeroed, where its rows are the state's.
+pub fn skip_draft(m: &mut GpuModel<Body>, skip: bool) -> Result<(), GpuError> {
+    m.body_parts(WHAT)?.2.skip_draft = skip;
+    Ok(())
+}
+
+/// The armed draft's row of the model's last position zeroed, as a put-back leaves it: what a gate
+/// does to the walk that never stopped before it compares the two. Refused by name with no draft.
+pub fn clear_draft_last(m: &mut GpuModel<Body>) -> Result<(), GpuError> {
+    let pos = m.pos() as usize;
+    let (gpu, _, body) = m.body_parts(WHAT)?;
+    body.draft_mut()?.clear_last(gpu.stream(), (pos, 1))
+}
+
 /// Refused by name on a poisoned model.
 fn healthy(m: &GpuModel<Body>) -> Result<(), GpuError> {
     match m.poisoned() {
@@ -241,7 +286,8 @@ fn healthy(m: &GpuModel<Body>) -> Result<(), GpuError> {
 
 /// The sequence state on the host ([`Seq5`], the module doc): the rows below `m`'s position, the
 /// GDP stores there and at the checkpoints' points, copied on the engine stream. Refused by name
-/// on a poisoned model, at 0 positions, under a draft, and after a call that failed part-way.
+/// on a poisoned model, at 0 positions, between a verify and its take-back, and after a call that
+/// failed part-way.
 pub fn seq_save(m: &mut GpuModel<Body>) -> Result<Seq5, GpuError> {
     healthy(m)?;
     let pos = m.pos();
@@ -309,10 +355,14 @@ pub fn seq_restore(m: &mut GpuModel<Body>, r: &mut Take<'_>) -> Result<u32, Fail
             body.refuse_state("a restore").map_err(Fail::Refused)?;
             let who = body.identity().map_err(Fail::Refused)?.clone();
             let head = SeqState::<()>::take_state_head(r, &who)?;
-            let Body { mixers, ckpt, .. } = body;
-            let (mut positional, mut recurrent) = mixers
-                .lend(head.positions() as usize)
-                .map_err(Fail::Refused)?;
+            let Body {
+                mixers,
+                draft,
+                ckpt,
+                ..
+            } = body;
+            let (mut positional, mut recurrent) =
+                lend(mixers, draft, head.positions() as usize).map_err(Fail::Refused)?;
             let lent = Lent {
                 positional: &mut positional,
                 recurrent: &mut recurrent,
@@ -322,9 +372,14 @@ pub fn seq_restore(m: &mut GpuModel<Body>, r: &mut Take<'_>) -> Result<u32, Fail
         },
         |m, r, head| {
             let (gpu, _, body) = m.body_parts(WHAT).map_err(Fail::card)?;
-            let Body { mixers, ckpt, .. } = body;
+            let Body {
+                mixers,
+                draft,
+                ckpt,
+                ..
+            } = body;
             let (mut positional, mut recurrent) =
-                mixers.lend(head.positions() as usize).map_err(Fail::card)?;
+                lend(mixers, draft, head.positions() as usize).map_err(Fail::card)?;
             let mut lent = Lent {
                 positional: &mut positional,
                 recurrent: &mut recurrent,
@@ -348,7 +403,8 @@ pub fn seq_save_bytes(m: &mut GpuModel<Body>) -> Result<u64, GpuError> {
     let pos = m.pos();
     let (_, _, body) = m.body_parts(WHAT)?;
     let points = body.ckpt.save_points(pos).len();
-    let (mut positional, mut recurrent) = body.mixers.lend(pos as usize)?;
+    let Body { mixers, draft, .. } = body;
+    let (mut positional, mut recurrent) = lend(mixers, draft, pos as usize)?;
     Lent {
         positional: &mut positional,
         recurrent: &mut recurrent,
@@ -394,14 +450,19 @@ pub fn seq_resume_prefix(m: &mut GpuModel<Body>, s: &Seq5, n: u32) -> Result<u32
 /// The host bytes a state of `positions` positions with `points` carried points holds on a load
 /// of the model `hp` describes ([`Seq5::bytes`]'s terms at plan time): every DSA block's rows of
 /// the positions (the indexer's key words, the K and V planes' codes and scales) and the GDP
-/// blocks' conv ring and recurrent state, once for the state's own position and once a point.
-pub fn seq_bytes(hp: &Hparams, positions: usize, points: usize) -> Result<u64, GpuError> {
+/// blocks' conv ring and recurrent state, once for the state's own position and once a point. Under
+/// a `draft` the next-token block's rows too, one DSA block more.
+pub fn seq_bytes(
+    hp: &Hparams,
+    positions: usize,
+    (points, draft): (usize, bool),
+) -> Result<u64, GpuError> {
     let g = gdp_shape(
         hp.gdp.n_v_heads,
         (hp.gdp.qk_dim, hp.gdp.v_dim),
         hp.gdp.steps,
     )?;
-    let (mut gdp, mut dsa) = (0u64, 0u64);
+    let (mut gdp, mut dsa) = (0u64, u64::from(draft));
     for b in hp.layout.blocks() {
         match b.mixer {
             MixerKind::Gdp => gdp += 1,

@@ -252,10 +252,7 @@ pub fn residency38(
             emit(record::residency_unset(&pick, climb.as_ref()));
             let residency = match pick.pinned {
                 None => Residency::Off,
-                Some(pinned) => Residency::Mid {
-                    pinned,
-                    spares: RESIDENCY38_SPARES,
-                },
+                Some(pinned) => Residency::mid(pinned, RESIDENCY38_SPARES),
             };
             (residency, pick.word(), pick.pool())
         }
@@ -279,6 +276,7 @@ fn set_hosting(
         pinned,
         spares,
         unhosted: true,
+        ..
     }) = residency_word(word)
     else {
         return Ok(ChurnHosting::Hosted);
@@ -363,7 +361,7 @@ pub fn churn_bytes(
 /// card experts in `plan`, else a named refusal before the load; `off`
 /// fits any plan.
 pub fn residency_room(plan: &Plan<'_>, r: Residency, word: &str) -> Result<(), GateError> {
-    let Residency::Mid { pinned, spares } = r else {
+    let Residency::Mid { pinned, spares, .. } = r else {
         return Ok(());
     };
     let fewest = plan

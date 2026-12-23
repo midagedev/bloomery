@@ -826,8 +826,8 @@ mod gate {
         let to = ids.len() - 1;
         let mut cuts = Vec::new();
         let mut last = from;
-        for u in from + 1..to {
-            if ids[u] == marker && u >= last + CUT_RUN && u + CUT_RUN <= to {
+        for (u, &id) in ids.iter().enumerate().take(to).skip(from + 1) {
+            if id == marker && u >= last + CUT_RUN && u + CUT_RUN <= to {
                 cuts.push(u);
                 last = u;
             }

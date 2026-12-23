@@ -457,8 +457,8 @@ impl Kind {
             }
             Kind::Residency => {
                 format!(
-                    "off, or mid-p<P>-s<S>, optionally ending in -unhosted, with P and S whole \
-                     numbers ({DIGITS}), S at least 1"
+                    "off, or mid-p<P>-s<S> or quick-p<P>-s<S>, optionally ending in -unhosted, \
+                     with P and S whole numbers ({DIGITS}), S at least 1"
                 )
             }
         }
@@ -470,24 +470,56 @@ impl Kind {
 pub enum ResidencyWord {
     /// No machine: the load's slot map for the model's life.
     Off,
-    /// The rule's `mid` parameters: `pinned` seed experts a layer never a
-    /// victim, `spares` free slots a layer; `unhosted` the word ends in
-    /// [`UNHOSTED_SUFFIX`]: it asks the load to keep the churn pool unhosted.
+    /// The rule under the parameters `set` names: `pinned` seed experts a
+    /// layer never a victim, `spares` free slots a layer; `unhosted` the word
+    /// ends in [`UNHOSTED_SUFFIX`]: it asks the load to keep the churn pool
+    /// unhosted.
     Mid {
+        set: RuleSet,
         pinned: usize,
         spares: usize,
         unhosted: bool,
     },
 }
 
-/// The suffix of a `mid` word that asks a load to keep its churn pool
+/// The residency rule's named parameter sets, each a word's first part. The
+/// machine's crate holds their values (`gpu::host::swap::Residency::params`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleSet {
+    /// `mid`: every family's serving word.
+    Mid,
+    /// `quick`: plans at every kept row, admits on a lower count and margin,
+    /// moves more a pass.
+    Quick,
+}
+
+impl RuleSet {
+    const ALL: [RuleSet; 2] = [RuleSet::Mid, RuleSet::Quick];
+
+    /// The set's part of a word.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            RuleSet::Mid => "mid",
+            RuleSet::Quick => "quick",
+        }
+    }
+
+    /// The word of this set with `pinned` and `spares`, its pool hosted.
+    #[must_use]
+    pub fn word(self, pinned: usize, spares: usize) -> String {
+        format!("{}-p{pinned}-s{spares}", self.name())
+    }
+}
+
+/// The suffix of a machine's word that asks a load to keep its churn pool
 /// unhosted: `mid-p<P>-s<S>-unhosted`.
 pub const UNHOSTED_SUFFIX: &str = "-unhosted";
 
 /// `v` in the residency lever's grammar, the one owner of it: `off`, or
-/// `mid-p<P>-s<S>` with `P` and `S` whole numbers in base 10 with no sign or
-/// leading zero and `S` at least 1, optionally followed by
-/// [`UNHOSTED_SUFFIX`]; `None` for anything else.
+/// a set's name ([`RuleSet`]: `mid` or `quick`) and `-p<P>-s<S>` with `P` and
+/// `S` whole numbers in base 10 with no sign or leading zero and `S` at least
+/// 1, optionally followed by [`UNHOSTED_SUFFIX`]; `None` for anything else.
 #[must_use]
 pub fn residency_word(v: &str) -> Option<ResidencyWord> {
     if v == "off" {
@@ -497,10 +529,14 @@ pub fn residency_word(v: &str) -> Option<ResidencyWord> {
         Some(mid) => (mid, true),
         None => (v, false),
     };
-    let (p, s) = v.strip_prefix("mid-p")?.split_once("-s")?;
+    let (set, v) = RuleSet::ALL
+        .into_iter()
+        .find_map(|set| Some((set, v.strip_prefix(set.name())?)))?;
+    let (p, s) = v.strip_prefix("-p")?.split_once("-s")?;
     let num = |t: &str| usize::try_from(whole(t).ok()?).ok();
     match (num(p)?, num(s)?) {
         (pinned, spares) if spares >= 1 => Some(ResidencyWord::Mid {
+            set,
             pinned,
             spares,
             unhosted,
@@ -2377,6 +2413,11 @@ pub const QWEN38_EXPERTS_UNSET: &str = "card";
 /// default's), one spare a layer.
 pub const RESIDENCY_SERVING: &str = "mid-p0-s1";
 
+/// The serving word of a family whose experts are small beside a pass and change quickly
+/// ([`RuleSet::Quick`]), which its own pick puts in [`RESIDENCY_SERVING`]'s place
+/// ([`ResidencyPick::serving`]).
+pub const RESIDENCY_SERVING_QUICK: &str = "quick-p0-s2";
+
 /// What decides [`RESIDENCY`] unset, as the binary that reads it knows its
 /// load before it opens anything ([`Levers::residency_at`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2552,6 +2593,16 @@ impl ResidencyPick {
     #[must_use]
     pub fn pool(&self) -> ChurnHosting {
         hosting(matches!(self.why, ResidencyWhy::Unhosted(_)))
+    }
+
+    /// This pick on a family whose serving word is `word`: the unset rule's serving pick
+    /// ([`ResidencyWhy::Place`]) runs `word`, and every other pick stands.
+    #[must_use]
+    pub fn serving(self, word: &'static str) -> ResidencyPick {
+        match self.why {
+            ResidencyWhy::Place => ResidencyPick { word, ..self },
+            _ => self,
+        }
     }
 }
 
@@ -3025,11 +3076,10 @@ pub fn room_for<E>(
     })
 }
 
-/// The word `mid-p{p}-s{s}` as a pick's `&'static str`: leaked once a
-/// resolution, as the set word's parse leaks it once a process
-/// ([`Kind::Residency`]).
-fn mid_word(p: usize, s: usize) -> &'static str {
-    Box::leak(format!("mid-p{p}-s{s}").into_boxed_str())
+/// [`RuleSet::word`] as a pick's `&'static str`: leaked once a resolution, as
+/// the set word's parse leaks it once a process ([`Kind::Residency`]).
+fn leaked_word(set: RuleSet, p: usize, s: usize) -> &'static str {
+    Box::leak(set.word(p, s).into_boxed_str())
 }
 
 /// Whether a plan of `card_experts` a layer and `host_experts` routed experts on no card holds every
@@ -3042,7 +3092,7 @@ fn holds_no_host_expert(card_experts: &[u64], host_experts: u64) -> bool {
 }
 
 /// [`RESIDENCY`] unset on a V4.1 plan: `pick` as it is unless it runs the
-/// machine (`ResidencyWhy::Place` under a `mid-p<P>-s<S>` word); then
+/// machine (`ResidencyWhy::Place` under a machine's word); then
 /// [`room_for`] the word's P and spares against the plan — through
 /// [`ResidencyWhy::Shrunk`] the word runs at the P the card slots leave,
 /// through [`ResidencyWhy::PoolShrunk`] at the first P whose pool the host
@@ -3066,7 +3116,13 @@ pub fn residency_at_plan<E>(
     if pick.why != ResidencyWhy::Place {
         return Ok(pick);
     }
-    let Some(ResidencyWord::Mid { pinned, spares, .. }) = residency_word(pick.word) else {
+    let Some(ResidencyWord::Mid {
+        set,
+        pinned,
+        spares,
+        ..
+    }) = residency_word(pick.word)
+    else {
         return Ok(pick);
     };
     let layers: Vec<u64> = card_experts.into_iter().collect();
@@ -3088,15 +3144,15 @@ pub fn residency_at_plan<E>(
         )? {
             Room::AsIs => pick,
             Room::Moved { fewest, from, to } => ResidencyPick {
-                word: mid_word(to, spares),
+                word: leaked_word(set, to, spares),
                 why: ResidencyWhy::Shrunk { fewest, from, to },
             },
             Room::MovedForPool { from, to } => ResidencyPick {
-                word: mid_word(to, spares),
+                word: leaked_word(set, to, spares),
                 why: ResidencyWhy::PoolShrunk { from, to },
             },
             Room::Unhosted { pinned, pool } => ResidencyPick {
-                word: mid_word(pinned, spares),
+                word: leaked_word(set, pinned, spares),
                 why: ResidencyWhy::Unhosted(pool),
             },
             Room::Short(short) => ResidencyPick {
@@ -3946,7 +4002,13 @@ pub fn glm_residency_at_plan<E>(
     headroom: i128,
     mem_left: i128,
 ) -> Result<GlmPick, E> {
-    let Some(ResidencyWord::Mid { pinned, spares, .. }) = residency_word(pick.word) else {
+    let Some(ResidencyWord::Mid {
+        set,
+        pinned,
+        spares,
+        ..
+    }) = residency_word(pick.word)
+    else {
         return Ok(pick);
     };
     let layers: Vec<u64> = card_experts.into_iter().collect();
@@ -3965,21 +4027,21 @@ pub fn glm_residency_at_plan<E>(
         )? {
             Room::AsIs => pick,
             Room::Moved { from, to, .. } => GlmPick {
-                word: mid_word(to, spares),
+                word: leaked_word(set, to, spares),
                 why: GlmWhy::Moved {
                     from: from as u64,
                     to: to as u64,
                 },
             },
             Room::MovedForPool { from, to } => GlmPick {
-                word: mid_word(to, spares),
+                word: leaked_word(set, to, spares),
                 why: GlmWhy::PoolShrunk {
                     from: from as u64,
                     to: to as u64,
                 },
             },
             Room::Unhosted { pinned, pool } => GlmPick {
-                word: mid_word(pinned, spares),
+                word: leaked_word(set, pinned, spares),
                 why: GlmWhy::Unhosted(pool),
             },
             Room::Short(short) => GlmPick::off(short.into()),

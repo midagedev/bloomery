@@ -310,10 +310,7 @@ pub fn residency_at(
         .min()
         .unwrap_or(0);
     let pinned = usize::try_from(fewest / 2)?;
-    Ok((fewest >= 2).then_some(Residency::Mid {
-        pinned,
-        spares: SPARES,
-    }))
+    Ok((fewest >= 2).then_some(Residency::mid(pinned, SPARES)))
 }
 
 /// `refuse`: the host room one byte short of the churn pool `residency` keeps, stated to the plan
@@ -329,10 +326,10 @@ pub fn refuse_clause(
     let machine = machine_of(inputs.model.layers);
     let plan = inputs.plan(&machine, workstation::CTX_MAX, &cfg.place)?;
     let pool = swap::churn(&plan, 0, residency)?.ok_or("no churn pool under mid")?;
-    let Residency::Mid { pinned, spares } = residency else {
+    if residency == Residency::Off {
         return Err("refuse: the gate's residency is off".into());
-    };
-    record::residency_host(&format!("mid-p{pinned}-s{spares}"), &pool, &plan).print();
+    }
+    record::residency_host(&residency.word(), &pool, &plan).print();
     let short = crate::residency_clauses::short_room(&plan, pool.bytes)?;
     let at = cfg.clone().with_host_room(short);
     crate::residency_clauses::refuse_tail(short, pool.bytes, REFUSE_BOUND_S, move || {

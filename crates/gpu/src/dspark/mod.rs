@@ -87,6 +87,10 @@ pub struct FuseWeights {
 }
 
 /// How an append turns tapped rows into the layers' context rows.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one a draft, made once at load and never moved after"
+)]
 enum ContextIn {
     /// fc and the hidden norm, a group of rows at a time.
     Fc(FcWeights),

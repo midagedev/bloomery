@@ -1669,10 +1669,7 @@ mod gate {
 
     /// The residency the lend clause's loads run under: no pinned seed expert,
     /// one spare slot a layer.
-    const LEND_RESIDENCY: Residency = Residency::Mid {
-        pinned: 0,
-        spares: 1,
-    };
+    const LEND_RESIDENCY: Residency = Residency::mid(0, 1);
 
     /// The reseed orders of the lend clause, per layer of the machine, each
     /// naming every id: `seed` the card set as the load seeded it, then the

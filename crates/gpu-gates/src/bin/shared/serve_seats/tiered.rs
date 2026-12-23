@@ -570,7 +570,8 @@ pub trait Tiered: Seat + Sized + 'static {
         plan: &Plan<'_>,
     ) -> Result<Option<ResidencyPick>, GateError> {
         // The hybrid bodies host every churn pool and feed the prompt in batches.
-        residency_pick(levers, place, plan, false, Self::UNHOSTED_POOL).map(Some)
+        let feed = (false, bloomery_levers::RESIDENCY_SERVING);
+        residency_pick(levers, place, plan, feed, Self::UNHOSTED_POOL).map(Some)
     }
 
     /// After the plan's record: the room check of a set word, the host pool's record under
@@ -622,23 +623,24 @@ pub fn check_residency_feed(
 }
 
 /// `BLOOMERY_RESIDENCY` for a tiered seat, resolved without reporting: [`run`] prints only
-/// the selected load's pick. Set, as given; unset, the serving word on a serving placement
-/// (`place` other than `gate`), which the plan keeps, moves or turns `off`. `prefill_steps` is the
-/// seat's step feed, which the rule counts and which refuses a set word other than `off`.
+/// the selected load's pick. Set, as given; unset, the family's serving word `serving` on a serving
+/// placement (`place` other than `gate`), which the plan keeps, moves or turns `off`. `prefill_steps`
+/// is the seat's step feed, which the rule counts and which refuses a set word other than `off`.
 /// `carry` is the loading body's `ChainBody::UNHOSTED_POOL`.
 pub fn residency_pick(
     levers: &Levers,
     place: Place,
     plan: &Plan<'_>,
-    prefill_steps: bool,
+    (prefill_steps, serving): (bool, &'static str),
     carry: UnhostedPool,
 ) -> Result<ResidencyPick, GateError> {
-    let pick = levers.residency_at(ResidencyAt {
+    let at = ResidencyAt {
         serving_place: place != Place::Gate,
         check_finite: false,
         route_trace: false,
         prefill_steps,
-    });
+    };
+    let pick = levers.residency_at(at).serving(serving);
     check_residency_feed(levers, prefill_steps, carry)?;
     residency::at_plan(carry, plan, 0, pick)
 }
@@ -1587,7 +1589,7 @@ mod tests {
                         &levers,
                         super::Place::A,
                         p,
-                        false,
+                        (false, bloomery_levers::RESIDENCY_SERVING),
                         UnhostedPool::NotCarried,
                     )
                     .map(Some)

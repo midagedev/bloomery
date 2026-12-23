@@ -877,6 +877,9 @@ impl Body {
             what: WHAT,
             missing: "a placed load with the bulk prompt's buffers",
         };
+        if let Some(d) = self.draft.as_mut() {
+            d.note(&ids[..rows.min(ids.len())]);
+        }
         let mut bulk = self.bulk.take().ok_or_else(missing)?;
         let Some(mut placed) = self.placed.take() else {
             self.bulk = Some(bulk);

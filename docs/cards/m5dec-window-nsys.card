@@ -1,0 +1,16 @@
+# m5dec (2026-12-23): what the clock waits for in a drafted window of Mistral 5 Nano, with the quick rule, the slots by block and the listed
+# draft head on, the mixer on the card's stream (d3) and beside the routed branch (d4).
+# [measured, m5dec-arms round 0, a quiet round] rule and slots cut the host leg 4.66 -> 2.85 ms and the window 10.45 -> 10.05 ms: a tenth of a
+# millisecond of leg a block is under the block's own card kernels already, so the card's path is the larger term.
+# [derived] one row's step reads 5.45 ms on one stream and 4.51 forked (m5decode section 13); three rows add no weight bytes to the dense
+# products, only routed experts (0.57 ms for 10, up to three times that) and the draft's two heads: blocks 6.2 to 7.0 ms on one stream, 5.0 to 5.8
+# forked, of which 0.3 to 1.2 ms the host's.
+kind: profile
+question: what is on the clock of a drafted window's blocks: the mixer, the experts, the host, or the gaps?
+term: wall of a window's 28 routed blocks and what lies between them, one stream, conversation text, 400 ids, ctx 4608, under nsys, RTX 5090
+unit: ms
+predict: 6.0..7.4
+condition: the timing lease, no other compute process on the card, windows after the first twenty
+decide-in: the fork goes in if its blocks are shorter by more than 0.5 ms; the head and the drafts are priced from the same trace
+decide-below: the head and the drafts are the larger part: the draft's round trips are the next build
+decide-above: read the idle before the join: over 1.5 ms the host leg is still the bound and the next build is its slots

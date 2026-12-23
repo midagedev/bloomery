@@ -476,3 +476,29 @@ fn a_rank_file_the_reader_cannot_place_is_refused_by_name() {
         "{e}"
     );
 }
+
+/// Layer weights are a mixed load's: a card that holds every expert keeps them all, as without
+/// weights, and one expert short of that each filled layer leaves one off. A layer of no weight
+/// stays off the card however large it is. Mutant: the whole fit not asked leaves three on the host.
+#[test]
+fn layer_weights_leave_a_card_that_holds_every_expert_whole() {
+    let model = layered(3);
+    let hosted = |experts: u64, weights: [f64; 3]| {
+        let machine = Machine {
+            cards: vec![bytes_card("stage", HEAD + experts * EXPERT, 0..3)],
+            ..machine(&[])
+        };
+        let levers = PlanLevers {
+            layer_weights: Some(weights.to_vec().into()),
+            ..PlanLevers::default()
+        };
+        let plan = plan(&model, &machine, 4096, &NoKv, &levers).expect("a plan");
+        homes(&plan, 0)
+            .iter()
+            .map(|(_, _, h)| h.len())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hosted(24, [1.0, 3.0, 2.0]), [0, 0, 0]);
+    assert_eq!(hosted(23, [1.0, 3.0, 2.0]), [1, 1, 1]);
+    assert_eq!(hosted(24, [1.0, 3.0, 0.0]), [1, 1, 8]);
+}

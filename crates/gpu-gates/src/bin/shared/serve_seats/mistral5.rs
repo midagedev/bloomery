@@ -11,11 +11,11 @@
 //! name none and it fits the model ([`Family::plan_levers`]), as `generate_mistral5` does. With
 //! `BLOOMERY_RESIDENCY` unset the seat runs the common machine as `generate_mistral5 --placed`
 //! does (`shared/mistral5_levers.rs`; the body's own unset rule is
-//! `gpu_mistral5::body::placed::{residency_at, xstream_word}`): the serving word `mid-p0-s1` by
-//! the common pair rule (`tiered::residency_pick`, which ends in the same `residency::at_plan`
-//! the CLI's pick does: no host expert to move, no room on the card, no churn pool the host holds
-//! turn it `off`), on the folder in place and on a `.gguf`, the `residency lever` record saying
-//! `place` where the plan keeps the word. `BLOOMERY_RESIDENCY=off` keeps every expert where the
+//! `gpu_mistral5::body::placed::{residency_at, xstream_word}`): the family's serving word
+//! (`placed::RESIDENCY_SERVING`, the quick rule) by the common pair rule (`tiered::residency_pick`,
+//! which ends in the same `residency::at_plan` the CLI's pick does: no host expert to move, no room
+//! on the card, no churn pool the host holds turn it `off`), on the folder in place and on a
+//! `.gguf`, the `residency lever` record saying `place` where the plan keeps the word. `BLOOMERY_RESIDENCY=off` keeps every expert where the
 //! plan put it for the load's life, and a word set is the word set. `BLOOMERY_XSTREAM` reads by the common rule
 //! (`shared/xstream_rule.rs`, [`Family::xstream`]): each prompt unit's pick moves the host
 //! experts its rows route most into the card's stacks (`admit`), `split` is refused by name (the
@@ -38,14 +38,15 @@
 //! tower's rows and the `[IMG_END]` whose row the text embedding gives
 //! (`vision_seat::Resident::encode_closed`).
 //!
-//! The file's next-token block drafts the greedy requests where `BLOOMERY_DRAFT=mtp` asks and the
-//! block is found with the model (unset is `off`): windows of
+//! The file's next-token block drafts where it is found with the model (unset and
+//! `BLOOMERY_DRAFT=mtp`; `off` runs plain steps, and so do several slots): windows of
 //! `model::arch::mistral5::place::DEFAULT_DRAFT_DEPTH` drafts verified by the trunk and taken back
 //! to the rows they earned ([`Drafts`], `bloomery_gpu_mistral5::body::walk::MtpWalk`), so a
-//! greedy answer is the plain one id for id. A window keeps no row past an end id, a bounded
+//! greedy answer is the plain one id for id while no expert moves (`BLOOMERY_RESIDENCY=off`, one count of
+//! card experts), and a request that samples takes each id as its own draw from its verified row. A window keeps no row past an end id, a bounded
 //! answer's last ids are stepped, and the rows of a window past an answer a stop string ended are
-//! taken back when the next request cuts there (`Body::kept`). A request that samples runs plain
-//! steps: the verify compares argmaxes.
+//! taken back when the next request cuts there (`Body::kept`). A saved state carries the draft's
+//! rows, and a request with an image runs plain steps.
 //!
 //! The reply's think span is `[THINK]`/`[/THINK]` ([`Family::think_tags`]); the server parses
 //! the model's `[TOOL_CALLS]name[ARGS]{...}` calls by the template's tool format and gives the row's
@@ -58,9 +59,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use app::{Prompt, Session};
-use bloomery_gpu::GpuModel;
 use bloomery_gpu::checkpoint::bytes::{Put, Take};
 use bloomery_gpu::host::swap::Residency;
+use bloomery_gpu::{GpuModel, best};
 use bloomery_gpu_gates::bind::{Cached, PutBack, byte_failure, put_back};
 use bloomery_gpu_gates::generate::Place;
 use bloomery_gpu_gates::{GateError, record, side_seat};
@@ -75,11 +76,12 @@ use gguf::Split;
 use model::arch::Arch;
 use model::arch::mistral5::hparams::Hparams;
 use model::arch::mistral5::place::{
-    DEFAULT_DRAFT_DEPTH, PlanInputs, draft_depth, plan_inputs, plan_inputs_drafted, shipped_rank,
+    DEFAULT_DRAFT_DEPTH, PlanInputs, draft_depth, plan_inputs, plan_inputs_drafted, ship,
 };
 use model::arch::models::ReasoningFormat;
 use model::arch::models::mistral5::{CHAT_TEMPLATE, owns_template};
 use model::placement::{PlacementError, Plan, PlanLevers};
+use runtime::BestPick as _;
 use runtime::Target as _;
 use runtime::prompt::CallEnd;
 use runtime::width::Mode as WidthMode;
@@ -87,7 +89,8 @@ use serve::Drafted;
 use serve::reasoning::ThinkTags;
 use serve::{Saved, ServeError, StateError};
 
-use super::hybrid::Family;
+use super::drafted::{SampleRow, reads_best};
+use super::hybrid::{Family, UnsetDraft, drafting};
 use super::hybrid_draft::SeatDraft;
 use super::tiered::{self, Read};
 use super::xstream_rule::{Stage, xstream_rule};
@@ -145,9 +148,8 @@ struct Found {
 }
 
 /// The model at `path` read for its next-token block ([`FOUND`]): the drafts a window by
-/// `place::draft_depth` under `BLOOMERY_DRAFT=mtp` (refused by name where no block is found; unset
-/// and `off` run plain steps, the seat's own default), the block's
-/// source found (`walk::draft_source`, not looked for under `off` or a header of no next-token
+/// `place::draft_depth` (under `BLOOMERY_DRAFT=mtp` refused by name where no block is found, which
+/// unset is a plain load), the block's source found (`walk::draft_source`, not looked for under `off` or a header of no next-token
 /// block) and the drafted plan's reserve at passes of `PASS_ROWS` rows and verifies of
 /// `depth + 1` rows; `None` where the seat runs plain steps.
 fn found_of(path: &Path, header: &Split) -> Result<Option<Found>, GateError> {
@@ -155,15 +157,6 @@ fn found_of(path: &Path, header: &Split) -> Result<Option<Found>, GateError> {
     let word = levers
         .draft_word(&[DraftWord::Mtp, DraftWord::Off])
         .map_err(|e| e.to_string())?;
-    // The seat drafts only where `BLOOMERY_DRAFT=mtp` asks (unset is `off`, unlike
-    // `generate_mistral5`): the seat's saved state does not carry the draft's store, so a drafting
-    // seat refuses the prompt cache, slot and cache files and image prompts by name.
-    // PIN(2026-12-19): opt-in for 0.4.9; the untimed look at the default context read drafts 102.1
-    // against 106.7 tok/s off, and the timed A/B that would flip it has not run.
-    let Some(word) = word else {
-        return Ok(None);
-    };
-    let word = Some(word);
     let found = word != Some(DraftWord::Off)
         && Hparams::read(header)?.n_nextn == 1
         && walk::draft_source(path)?.is_some();
@@ -192,6 +185,19 @@ impl Family for Mistral5 {
     const SERVES: &'static str = model::arch::mistral5::ARCH;
 
     const MTP: bool = true;
+
+    const RESIDENCY_SERVING: &'static str = bloomery_gpu_mistral5::body::placed::RESIDENCY_SERVING;
+
+    /// The state carries the next-token block's rows (`gpu-mistral5`'s `seq`).
+    const DRAFT_IN_STATE: bool = true;
+
+    /// The next-token block drafts where it was found with the model ([`FOUND`]).
+    fn unset_draft() -> UnsetDraft {
+        match FOUND.get() {
+            Some(Some(_)) => UnsetDraft::Layer,
+            _ => UnsetDraft::NoLayer,
+        }
+    }
 
     /// The row's chat template, for a model that carries none: a folder's header carries it.
     const TEMPLATE: Option<&'static str> = Some(CHAT_TEMPLATE);
@@ -256,6 +262,8 @@ impl Family for Mistral5 {
         );
         Ok(Box::new(Drafts {
             walk: MtpWalk::new(found.depth),
+            plain: false,
+            read: RowRead::default(),
             k: found.depth,
         }))
     }
@@ -269,7 +277,7 @@ impl Family for Mistral5 {
             .u("layer", layer as u64)
             .u("resident", walk::draft_bytes(m)? as u64)
             .u("width", depth as u64)
-            .w("head", "full")
+            .w("head", walk::draft_head(m)?)
             .f("load_s", took.as_secs_f64()))
     }
 
@@ -322,14 +330,11 @@ impl Family for Mistral5 {
         Ok(())
     }
 
-    /// The shipped router rank (`model::arch::mistral5::place::shipped_rank`) where the levers
-    /// name no rank and it orders exactly this model's routed blocks; the plan record's
-    /// `expert_rank` names it.
+    /// The shipped router rank and card slots by block (`model::arch::mistral5::place::ship`) where
+    /// the levers name none and the rank orders exactly this model's routed blocks; the plan record's
+    /// `expert_rank` names the rank.
     fn plan_levers(inputs: &PlanInputs, levers: &mut PlanLevers) -> Result<(), GateError> {
-        if levers.expert_rank.is_none() {
-            levers.expert_rank = shipped_rank(&inputs.model)?.map(std::sync::Arc::new);
-        }
-        Ok(())
+        Ok(ship(&inputs.model, levers)?)
     }
 
     fn register(args: &[String]) {
@@ -384,9 +389,10 @@ impl Family for Mistral5 {
             },
         )
     }
-    /// The byte form of a cached state (`gpu-mistral5`'s `seq`), version 1 of the module's rows:
-    /// the cache files' identity carries it beside the family.
-    const CACHE_FORMAT: Option<&'static str> = Some("mistral5-seq-1");
+    /// The byte form of a cached state (`gpu-mistral5`'s `seq`), version 2 of the module's rows (a
+    /// drafting load's carry the next-token block's): the cache files' identity carries it beside
+    /// the family.
+    const CACHE_FORMAT: Option<&'static str> = Some("mistral5-seq-2");
 
     /// [`tiered::cache_budget`] over the state's host bytes ([`seq_bytes`]: the DSA rows of the
     /// positions and the GDP stores at the state's position and at the [`SAVED_POINTS`] a save
@@ -400,9 +406,10 @@ impl Family for Mistral5 {
         inputs: &PlanInputs,
     ) -> Result<u64, GateError> {
         // The shape the card runs is the header's alone, so one position names a refusal for all.
-        seq_bytes(&inputs.hp, 1, SAVED_POINTS)?;
+        let of = (SAVED_POINTS, drafting::<Mistral5>());
+        seq_bytes(&inputs.hp, 1, of)?;
         tiered::cache_budget(ram, plan, pool, slot_ctx, |n| {
-            seq_bytes(&inputs.hp, n, SAVED_POINTS).unwrap_or(u64::MAX)
+            seq_bytes(&inputs.hp, n, of).unwrap_or(u64::MAX)
         })
     }
 
@@ -516,8 +523,7 @@ fn put_seq(body: &Seq5, _side: &(), out: &mut dyn Write) -> Result<u64, StateErr
     Ok(w.bytes())
 }
 
-/// The next-token draft of the seat's one sequence: windows of `k` drafts ([`MtpWalk`]) for
-/// greedy requests, plain steps for those that sample. Every trunk call goes through it, so the
+/// The next-token draft of the seat's one sequence: windows of `k` drafts ([`MtpWalk`]). Every trunk call goes through it, so the
 /// walk knows which rows the draft refreshes from; after a cut or a reset it has none until the
 /// next trunk call, and a pass asked then is a plain step. The draft only proposes: a stale row of
 /// its cache lowers what a window earns, never what it keeps.
@@ -525,10 +531,68 @@ struct Drafts {
     walk: MtpWalk,
     /// Drafts a window.
     k: usize,
+    /// The sequence holds an image prompt, whose rows the draft's store does not: plain steps
+    /// until the reset.
+    plain: bool,
+    read: RowRead,
 }
 
-/// A request that samples runs plain steps (the trait's default `drafts_sampled`): the verify
-/// compares argmaxes and reads no row.
+/// A pass's row as a sampler reads it: its best logits from the card where the draw takes them
+/// ([`reads_best`]), else the whole row. The buffers are grown once and reused.
+#[derive(Default)]
+struct RowRead {
+    stage: Vec<u32>,
+    words: Vec<u32>,
+    pairs: Vec<(u32, f32)>,
+    pass: Vec<f32>,
+    row: Vec<f32>,
+}
+
+impl RowRead {
+    /// `draw`'s id from row `r` of the pass of `m` rows the model just ran (`m` 1: a step's).
+    /// Refused by name for a row that holds a NaN.
+    fn draw(
+        &mut self,
+        model: &mut GpuModel<Body>,
+        (m, r): (usize, usize),
+        draw: &mut SampleRow<'_>,
+        best: Option<usize>,
+    ) -> Result<u32, GateError> {
+        if reads_best(best) {
+            self.words.resize(best::ROW_WORDS, 0);
+            let on_card = if m == 1 {
+                model.step_best_into(&mut self.words)?
+            } else {
+                model.pass_best_into(m, r, &mut self.stage, r > 0, &mut self.words)?
+            };
+            if on_card {
+                if let Some(i) = best::row_nan(&self.words) {
+                    return Err(format!("row {r}'s logit {i} is NaN").into());
+                }
+                self.pairs.clear();
+                self.pairs.extend(best::row_pairs(&self.words));
+                if let Some(id) = draw.pick_best(&self.pairs) {
+                    return Ok(id);
+                }
+            }
+        }
+        self.row.resize(model.n_vocab()?, 0.0);
+        if m == 1 {
+            model.logits_into(&mut self.row)?;
+        } else {
+            // A row the best read answered left the whole rows unfetched: the first row, and any row
+            // after one, fetches them again, which costs a copy and no wrong row.
+            model.pass_row_into(m, r, &mut self.pass, false, &mut self.row)?;
+        }
+        if let Some(i) = self.row.iter().position(|v| v.is_nan()) {
+            return Err(format!("row {r}'s logit {i} is NaN").into());
+        }
+        Ok(draw.pick_row(&self.row))
+    }
+}
+
+/// A request that samples drafts too: each row's id is its own draw from the verified row
+/// ([`MtpWalk::window_by`]).
 impl SeatDraft<Body> for Drafts {
     fn drafts(&self) -> bool {
         true
@@ -536,6 +600,10 @@ impl SeatDraft<Body> for Drafts {
 
     /// A bounded answer's last ids are stepped, so its sequence is the one its steps leave.
     fn steps_answer_tail(&self) -> bool {
+        true
+    }
+
+    fn drafts_sampled(&self) -> bool {
         true
     }
 
@@ -561,6 +629,21 @@ impl SeatDraft<Body> for Drafts {
         Ok(first)
     }
 
+    fn takes_media(&self) -> bool {
+        true
+    }
+
+    fn media_prompted(&mut self) {
+        self.walk.forget();
+        self.plain = true;
+    }
+
+    /// No row to refresh from: the next trunk call gives one.
+    fn resumed(&mut self) {
+        self.walk.forget();
+        self.plain = false;
+    }
+
     fn step(&mut self, s: &mut Session<Body>, last: u32) -> Result<u32, GateError> {
         let pos = s.model().pos();
         let next = s.model_mut().step(&[last])?;
@@ -580,14 +663,15 @@ impl SeatDraft<Body> for Drafts {
     }
 
     /// One window ([`MtpWalk::window`]); a plain step where the walk has no row to refresh
-    /// ([`MtpWalk::ready`]: a cut since the last trunk call).
+    /// ([`MtpWalk::ready`]: a cut or a resume since the last trunk call) and on a sequence with an
+    /// image prompt.
     fn pass(
         &mut self,
         s: &mut Session<Body>,
         last: u32,
         out: &mut Vec<u32>,
     ) -> Result<Drafted, GateError> {
-        if !self.walk.ready(s.model()) {
+        if self.plain || !self.walk.ready(s.model()) {
             out.push(self.step(s, last)?);
             return Ok(Drafted::default());
         }
@@ -597,7 +681,7 @@ impl SeatDraft<Body> for Drafts {
         let accepted = kept.len() - 1;
         out.extend_from_slice(&kept);
         Ok(Drafted {
-            proposed: self.k,
+            proposed: self.walk.verified,
             accepted,
         })
     }
@@ -606,22 +690,50 @@ impl SeatDraft<Body> for Drafts {
         self.k + 1
     }
 
-    /// Never asked (the trait's [`SeatDraft::drafts_sampled`] is false here); refused by name.
+    /// [`SeatDraft::pass`] whose ids are `sampler`'s draws ([`RowRead::draw`]); `history` comes back as
+    /// it was given.
     fn pass_sampled(
         &mut self,
-        _s: &mut Session<Body>,
-        _last: u32,
-        _history: &mut Vec<u32>,
-        _sampler: &mut serve::Sampler,
-        _best: Option<usize>,
-        _out: &mut Vec<u32>,
+        s: &mut Session<Body>,
+        last: u32,
+        history: &mut Vec<u32>,
+        sampler: &mut serve::Sampler,
+        best: Option<usize>,
+        out: &mut Vec<u32>,
     ) -> Result<Drafted, GateError> {
-        Err(format!("the {FAMILY} draft runs a request that samples as plain steps").into())
+        let from = history.len();
+        let read = &mut self.read;
+        let mut row = SampleRow { sampler, history };
+        let took = if self.plain || !self.walk.ready(s.model()) {
+            let pos = s.model().pos();
+            s.model_mut().step(&[last])?;
+            read.draw(s.model_mut(), (1, 0), &mut row, best).map(|id| {
+                self.walk.stepped(pos, id);
+                out.push(id);
+                Drafted::default()
+            })
+        } else {
+            let pick = |m: &mut GpuModel<Body>, at: (usize, usize), _argmax: u32| {
+                read.draw(m, at, &mut row, best)
+            };
+            self.walk
+                .window_by(s.model_mut(), last, (self.k, usize::MAX), Some(pick))
+                .map(|ids| {
+                    out.extend_from_slice(&ids);
+                    Drafted {
+                        proposed: self.walk.verified,
+                        accepted: ids.len() - 1,
+                    }
+                })
+        };
+        history.truncate(from);
+        took
     }
 
     fn reset(&mut self, s: &mut Session<Body>) -> Result<(), GateError> {
         s.model_mut().reset()?;
         self.walk.forget();
+        self.plain = false;
         Ok(())
     }
 

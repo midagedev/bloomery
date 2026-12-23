@@ -558,7 +558,10 @@ impl Tiered for Mimo {
             levers,
             place,
             plan,
-            Self::prefill_steps(flags),
+            (
+                Self::prefill_steps(flags),
+                bloomery_levers::RESIDENCY_SERVING,
+            ),
             Self::UNHOSTED_POOL,
         )
         .map(Some)

@@ -6,8 +6,8 @@
 //! `--mtp-check`), one server after the other on the same plan (the recipe's
 //! `BLOOMERY_CARD_EXPERTS_CAP` holds both plans' card experts equal), the same requests to each:
 //! - `draft_loads_under_the_lever`: the `mtp` server prints its `load draft=mtp` record and names the
-//!   draft in `/props` (`engine.draft.kind` `mtp`, `n_max` the depth, `sampled` false: a request
-//!   that samples runs plain steps); the `off` server names none.
+//!   draft in `/props` (`engine.draft.kind` `mtp`, `n_max` the depth, `sampled` true); the `off`
+//!   server names none.
 //! - `drafted_answers_as_plain`: a greedy `/completion` of the body's prompt as ids answers the
 //!   plain server's ids, and its passes drafted (`draft_n` > 0, `draft_n_accepted` > 0).
 //! - `max_tokens_inside_a_window`: for every `n_predict` of 1 ..= [`MAX_TOKENS_LAST`] the ids and
@@ -27,8 +27,12 @@
 //! - `eos_inside_a_window`: greedy chat turns that end on the turn's end id answer the plain
 //!   turns and leave the plain position: a window keeps no row past an end id
 //!   (`Seat::answer_ends`).
-//! - `sampled_runs_plain`: a request that samples (a seed) carries `draft_off` and no draft
-//!   counts, and answers the plain server's ids.
+//! - `sampled_drafts_draw_as_plain`: each request of [`SAMPLED`] (a temperature, a seed, the best
+//!   logits' draw and the whole row's) answers the plain server's ids: a window draws every id it
+//!   keeps from the target's own verified row, one draw of the request's generator a kept id, as the
+//!   steps draw them, so the output distribution is the target's and not only near it. Each drafted
+//!   (`draft_n` > 0), drafts were kept, and at least one answer is not the greedy one (the premise:
+//!   the draws decided ids).
 //! - `reuse_after_a_cut_drafts_as_plain`: a request that extends the last answer's first ids cuts
 //!   back to the prompt's checkpoint, keeps what the plain server keeps, drafts again
 //!   (`draft_n` > 0) and answers the plain ids.
@@ -47,8 +51,8 @@ use bloomery_gpu_gates::serve_client::{
 use serde_json::{Value, json};
 
 /// The largest `n_predict` of `max_tokens_inside_a_window`: past two windows of the default
-/// depth's three rows, so every offset inside a window ends one.
-const MAX_TOKENS_LAST: usize = 7;
+/// depth's four rows, so every offset inside a window ends one.
+const MAX_TOKENS_LAST: usize = 9;
 
 /// The ids of the greedy answer the drafted clauses read.
 const ANSWER_TOKENS: usize = 64;
@@ -85,6 +89,13 @@ const LOOK_ASK: &str =
 
 /// The untimed look's ids.
 const LOOK_TOKENS: usize = 256;
+
+/// The requests of `sampled_drafts_draw_as_plain`: temperature, seed, `top_k` (40 is read from the
+/// card's best logits, 0 from the whole row).
+const SAMPLED: [(f64, u32, u32); 4] = [(0.6, 7, 40), (0.6, 11, 0), (1.0, 7, 40), (1.0, 3, 0)];
+
+/// The ids a request of [`SAMPLED`] generates.
+const SAMPLED_TOKENS: usize = 48;
 
 /// What one `/completion` or chat answered.
 #[derive(Clone, Debug, Default)]
@@ -162,7 +173,7 @@ struct Runs {
     story: Answer,
     stops: Vec<Stopped>,
     eos: Vec<Answer>,
-    sampled: Answer,
+    sampled: Vec<Answer>,
     reuse: (Answer, Answer),
     look: Answer,
 }
@@ -273,12 +284,13 @@ fn runs(base: &str, prompt: &[u32], stops: &mut Vec<String>) -> Result<Runs, Gat
         .iter()
         .map(|q| chat(base, q, CHAT_TOKENS))
         .collect::<Result<Vec<_>, _>>()?;
-    let sampled = complete(
-        base,
-        prompt,
-        24,
-        &json!({"temperature": 0.8, "seed": 7, "top_k": 40}),
-    )?;
+    let sampled = SAMPLED
+        .iter()
+        .map(|&(t, seed, k)| {
+            let of = json!({"temperature": t, "seed": seed, "top_k": k, "ignore_eos": true});
+            complete(base, &asked, SAMPLED_TOKENS, &of)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let first = complete(base, prompt, 32, &json!({"cache_prompt": true}))?;
     let mut next = prompt.to_vec();
     next.extend(first.ids.iter().copied().take(8));
@@ -317,9 +329,7 @@ fn served(
     };
     cmd.env(bloomery_levers::RESIDENCY, "off");
     let ctx = ctx.to_string();
-    // No prompt cache on either arm: a drafting seat keeps no snapshot (its state does not carry the
-    // draft's store), so the plain arm's cache would keep positions the drafted arm's checkpoint
-    // cannot, and the two cuts would part by what the cache holds, not by the draft.
+    // No prompt cache on either arm: the clauses read the cuts of the live sequence.
     all.extend(["--port", "0", "--ctx", ctx.as_str(), "--cache-ram", "0"].map(str::to_owned));
     let all: Vec<&str> = all.iter().map(String::as_str).collect();
     let mut s = Served::spawn_cmd(cmd, &all, &d)?;
@@ -375,7 +385,7 @@ pub fn clauses(
             && !off.loaded
             && dn["kind"] == "mtp"
             && dn["n_max"].as_u64().is_some_and(|n| n >= 1)
-            && dn["sampled"] == false
+            && dn["sampled"] == true
             && dp.is_null(),
     );
     let (g, p) = (&on.greedy, &off.greedy);
@@ -459,18 +469,25 @@ pub fn clauses(
         ended += usize::from(b.stop == "stop");
     }
     check(&mut ok, "eos_inside_a_window", eos && ended > 0);
-    let (s, ps) = (&on.sampled, &off.sampled);
-    println!(
-        "drafts: sampled ids equal {}, draft_off {:?}, draft_n {:?}",
-        s.ids == ps.ids,
-        s.draft_off,
-        s.draft_n
-    );
-    check(
-        &mut ok,
-        "sampled_runs_plain",
-        s.ids == ps.ids && s.draft_off.is_some() && s.draft_n.is_none(),
-    );
+    let mut sampled = on.sampled.len() == SAMPLED.len() && off.sampled.len() == SAMPLED.len();
+    let mut drawn = false;
+    for ((s, p), (t, seed, k)) in on.sampled.iter().zip(&off.sampled).zip(SAMPLED) {
+        let apart = s.ids.iter().zip(&p.ids).position(|(a, b)| a != b);
+        println!(
+            "drafts: sampled T {t} seed {seed} top_k {k}: {} ids, first apart {apart:?}, draft_n \
+             {:?} accepted {:?}, draft_off {:?}",
+            s.ids.len(),
+            s.draft_n,
+            s.accepted,
+            s.draft_off
+        );
+        sampled &= s.ids == p.ids && s.ids.len() == SAMPLED_TOKENS && s.draft_off.is_none();
+        sampled &= s.draft_n.is_some_and(|n| n > 0) && s.accepted.is_some_and(|n| n > 0);
+        let n = p.ids.len().min(off.story.ids.len());
+        drawn |= p.ids[..n] != off.story.ids[..n];
+    }
+    println!("drafts: a sampled answer left the greedy one: {drawn}");
+    check(&mut ok, "sampled_drafts_draw_as_plain", sampled && drawn);
     let ((f, r), (pf, pr)) = (&on.reuse, &off.reuse);
     println!(
         "drafts: reuse first equal {}; second keeps {} / plain {}, draft_n {:?} accepted {:?}, \

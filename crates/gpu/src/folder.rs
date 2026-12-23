@@ -284,10 +284,7 @@ mod tests {
     /// addition; a folder's reads its part source and carries its addition.
     #[test]
     fn a_load_reads_a_splits_own_tensors_or_a_folders_parts() {
-        let mid = Residency::Mid {
-            pinned: 1,
-            spares: 1,
-        };
+        let mid = Residency::mid(1, 1);
         with_plan(|plan| {
             let (_, split) = Model::<u8>::from(header()).into_origin(mid, plan).unwrap();
             assert!(matches!(split.bytes(), CardBytes::File));
@@ -307,10 +304,7 @@ mod tests {
     /// and a split's load under one passes.
     #[test]
     fn a_folder_load_refuses_residency() {
-        let mid = Residency::Mid {
-            pinned: 1,
-            spares: 1,
-        };
+        let mid = Residency::mid(1, 1);
         with_plan(|plan| {
             let folder = || Model::<()>::from(Folder::new(header(), Empty::default()));
             let e = folder().into_origin(mid, plan).err().unwrap();
@@ -344,10 +338,7 @@ mod tests {
             )
             .unwrap()
         };
-        let mid = Residency::Mid {
-            pinned: 1,
-            spares: 1,
-        };
+        let mid = Residency::mid(1, 1);
         with_plan(|plan| {
             for (header, residency, made) in [
                 (located(), Residency::Off, 0),

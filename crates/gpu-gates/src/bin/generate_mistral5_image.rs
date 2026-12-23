@@ -158,7 +158,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         &mut model,
         &ids,
         &[MediaSpan {
-            at: span.at.clone(),
+            at: span.at,
             rows: &rows_bf16,
         }],
     )?;

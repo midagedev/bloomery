@@ -40,7 +40,7 @@ use bloomery_gpu::relu2_clamp::Relu2ClampKernels;
 use bloomery_gpu::route_body::sigmoid_keyed_512_10::RouterKernels;
 use bloomery_gpu::weights::{DevWeight, Weights};
 use bloomery_gpu::{Gpu, GpuError};
-use cuda_core::DeviceBuffer;
+use cuda_core::{CudaStream, DeviceBuffer};
 
 /// What this file's errors name.
 const WHAT: &str = "mistral5::Program";
@@ -112,13 +112,16 @@ pub struct BlockIn<'a> {
 /// What a mixer sees of the pass: the card, the pass's dense projections, the block, the tokens.
 pub struct MixCx<'a> {
     pub gpu: &'a Gpu,
+    /// The stream the mixer's launches go on: the card's, or a branch of it
+    /// ([`Program::enqueue_mixer_on`]).
+    pub stream: &'a CudaStream,
     pub lin: &'a Lin,
     pub block: usize,
     pub m: usize,
 }
 
 /// A block's mixer: attention, GDP, or a gate's stand-in. It reads the block's normed mixer rows
-/// and writes its output rows, both `[m][dim]`, on the card's stream.
+/// and writes its output rows, both `[m][dim]`, on the context's stream.
 pub trait Mixer {
     /// Enqueue the mixer of `cx.block` over `cx.m` rows of `x` into `y`.
     fn enqueue(
@@ -201,6 +204,8 @@ enum Pending {
 struct Stage {
     block: Option<usize>,
     front: bool,
+    /// The routed branch's inputs are enqueued (an `E` block's; another block's at once).
+    routed: bool,
     experts: bool,
     mixer: bool,
     back: bool,
@@ -570,7 +575,7 @@ impl Program {
         if !self.is_moe(b) {
             return Ok(None);
         }
-        if self.stage.block != Some(b) || !self.stage.front {
+        if self.stage.block != Some(b) || !self.stage.routed {
             return Err(order(b, "the routed inputs after the block's front"));
         }
         let t = self.taps();
@@ -589,7 +594,10 @@ impl Program {
         &mut self,
         b: usize,
     ) -> Result<(&mut DeviceBuffer<u32>, &mut DeviceBuffer<f32>), GpuError> {
-        if !self.is_moe(b) || self.stage.block != Some(b) || !self.stage.front || self.stage.experts
+        if !self.is_moe(b)
+            || self.stage.block != Some(b)
+            || !self.stage.routed
+            || self.stage.experts
         {
             return Err(order(
                 b,
@@ -625,13 +633,25 @@ impl Program {
         Ok(())
     }
 
-    /// Enqueue block `b`'s front (module doc). `embed` holds the pass's embedding rows
-    /// (`[m][dim]`) for block 0 and is refused for any other. One boundary launch, then for an `E`
-    /// block the router and the latent down-projection.
+    /// Enqueue block `b`'s front (module doc): its boundary ([`Program::enqueue_boundary`]), then
+    /// the routed branch's inputs ([`Program::enqueue_route`]).
     pub fn enqueue_front(
         &mut self,
         gpu: &Gpu,
         w: &Weights,
+        b: usize,
+        embed: Option<&DeviceBuffer<f32>>,
+    ) -> Result<(), GpuError> {
+        self.enqueue_boundary(gpu, b, embed)?;
+        self.enqueue_route(gpu, w, b)
+    }
+
+    /// Enqueue the boundary of block `b`'s front: the previous write, the mixer's row and an `E`
+    /// block's shortcut row, in one launch. `embed` holds the pass's embedding rows (`[m][dim]`)
+    /// for block 0 and is refused for any other. The mixer reads nothing later than this launch.
+    pub fn enqueue_boundary(
+        &mut self,
+        gpu: &Gpu,
         b: usize,
         embed: Option<&DeviceBuffer<f32>>,
     ) -> Result<(), GpuError> {
@@ -687,7 +707,28 @@ impl Program {
             (moe.map(|p| p.shortcut.read()), shortcut),
             fault,
         )?;
-        if let Some(p) = moe {
+        self.stage = Stage {
+            block: Some(b),
+            front: true,
+            routed: moe.is_none(),
+            ..Stage::default()
+        };
+        Ok(())
+    }
+
+    /// Enqueue the routed branch's inputs of block `b` after its boundary: for an `E` block the
+    /// router on the shortcut row and the latent down-projection, for another nothing.
+    pub fn enqueue_route(&mut self, gpu: &Gpu, w: &Weights, b: usize) -> Result<(), GpuError> {
+        if self.stage.block != Some(b) || !self.stage.front {
+            return Err(order(b, "the routed inputs after the block's boundary"));
+        }
+        if self.stage.routed {
+            return Ok(());
+        }
+        let m = self.m;
+        let fault = gpu.layer_sink(b)?;
+        {
+            let p = moe_plan(&self.blocks, b)?;
             let gate = w.f32_tensor(WHAT, &p.gate)?;
             let bias = (&p.bias, self.moe.space);
             let Bufs {
@@ -728,11 +769,7 @@ impl Program {
             self.lin
                 .enqueue(gpu, (w, &p.down_proj), shortcut, m, latent)?;
         }
-        self.stage = Stage {
-            block: Some(b),
-            front: true,
-            ..Stage::default()
-        };
+        self.stage.routed = true;
         Ok(())
     }
 
@@ -772,7 +809,7 @@ impl Program {
         }
         let n_card = moe_plan(&self.blocks, b)?.n_card;
         if n_card == 0 {
-            if self.stage.block != Some(b) || !self.stage.front || self.stage.experts {
+            if self.stage.block != Some(b) || !self.stage.routed || self.stage.experts {
                 return Err(order(b, "the card experts once, after the block's front"));
             }
             return Ok(());
@@ -790,7 +827,7 @@ impl Program {
         sel: Option<&DeviceBuffer<u32>>,
         n_card: usize,
     ) -> Result<(), GpuError> {
-        if self.stage.block != Some(b) || !self.stage.front || self.stage.experts {
+        if self.stage.block != Some(b) || !self.stage.routed || self.stage.experts {
             return Err(order(b, "the card experts once, after the block's front"));
         }
         let p = moe_plan(&self.blocks, b)?;
@@ -839,11 +876,26 @@ impl Program {
         b: usize,
         mixer: &mut dyn Mixer,
     ) -> Result<(), GpuError> {
+        self.enqueue_mixer_on((gpu, gpu.stream()), b, mixer)
+    }
+
+    /// [`Program::enqueue_mixer`] on `stream`. The mixer and an `E` block's back read the
+    /// boundary's rows and each other's, and share no row with the router, the latent
+    /// down-projection and the card's experts: a branch forked after [`Program::enqueue_boundary`]
+    /// may carry both beside those, joined before [`Program::enqueue_join_hosted`] or
+    /// [`Program::enqueue_join`] and before the next block's boundary.
+    pub fn enqueue_mixer_on(
+        &mut self,
+        (gpu, stream): (&Gpu, &CudaStream),
+        b: usize,
+        mixer: &mut dyn Mixer,
+    ) -> Result<(), GpuError> {
         if self.stage.block != Some(b) || !self.stage.front || self.stage.mixer {
             return Err(order(b, "the mixer once, after the block's front"));
         }
         let cx = MixCx {
             gpu,
+            stream,
             lin: &self.lin,
             block: b,
             m: self.m,
@@ -863,6 +915,17 @@ impl Program {
     /// Enqueue block `b`'s back (module doc): the boundary that writes the mixer output and reads
     /// the FFN row, then the shared expert or the dense FFN (three launches).
     pub fn enqueue_back(&mut self, gpu: &Gpu, w: &Weights, b: usize) -> Result<(), GpuError> {
+        self.enqueue_back_on((gpu, gpu.stream()), w, b)
+    }
+
+    /// [`Program::enqueue_back`] on `stream`, the one its block's mixer ran on
+    /// ([`Program::enqueue_mixer_on`]).
+    pub fn enqueue_back_on(
+        &mut self,
+        (gpu, stream): (&Gpu, &CudaStream),
+        w: &Weights,
+        b: usize,
+    ) -> Result<(), GpuError> {
         if self.stage.block != Some(b) || !self.stage.mixer || self.stage.back {
             return Err(order(b, "the back once, after the block's mixer"));
         }
@@ -884,7 +947,7 @@ impl Program {
             ..
         } = &mut self.bufs;
         self.k.wide.enqueue(
-            gpu.stream(),
+            stream,
             &self.wide,
             (m, &self.coef),
             Write::Update {
@@ -901,16 +964,13 @@ impl Program {
             KindPlan::Dense { w: names, ff } => (names, *ff, upd),
             KindPlan::Moe(p) => (&p.shared, self.moe.shared_ff, extra),
         };
-        self.lin.enqueue(gpu, (w, &names[0]), ffn_in, m, hidden)?;
-        self.k.clamp.enqueue_rows(
-            gpu.stream(),
-            hidden,
-            m * ff,
-            self.moe.clamp_scale,
-            fault,
-            act,
-        )?;
-        self.lin.enqueue(gpu, (w, &names[1]), act, m, out)?;
+        self.lin
+            .enqueue_on((gpu, stream), (w, &names[0]), ffn_in, m, hidden)?;
+        self.k
+            .clamp
+            .enqueue_rows(stream, hidden, m * ff, self.moe.clamp_scale, fault, act)?;
+        self.lin
+            .enqueue_on((gpu, stream), (w, &names[1]), act, m, out)?;
         self.stage.back = true;
         if let KindPlan::Dense { .. } = ffn.kind {
             self.pending = Pending::Upd {

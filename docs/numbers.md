@@ -61,6 +61,25 @@ including unquantized RoPE/index planes).
 | `hq4` | 450.3 | **40.8** / 53.9 | 4/4 |
 | `hq3` | **508.7** | 40.1 / 48.6 | 4/4 |
 
+## Mistral 5 Nano drafts by default (main after 0.4.13)
+
+One RTX 5090 32 GB (600 W, driver 615.71.09), Threadripper PRO 5975WX, the `MXFP4` folder, `bloomery-serve` with nothing set but `--ctx-size 14900`, one lease
+(`docs/cards/m5dec-t06.card`): 1,200 ids of a conversation and of prose at temperature 0.6 (top-p 0.95, top-k 20, seed 1), and a structured answer of 7,450 greedy ids.
+Decode tok/s of the second request, two servers an arm.
+
+| | Conversation | Structured | Prose |
+|---|---:|---:|---:|
+| Drafted, the default | **257.6** | **419.9** | **255.7** |
+| `BLOOMERY_DRAFT=off` | 193.1 | 203.2 | 197.7 |
+| A window: ids kept, ms | 1.87, 7.26 | 3.38, 8.04 | 1.74, 6.80 |
+
+- Requests that sample draft too: a window's ids are the request's own draws from the target's verified rows, so the answer's distribution is the target's.
+- What it costs: a first prompt of 4,848 ids reads at 6,590 tok/s drafted and 7,557 undrafted (three rounds, `m5dec-prompt`): the draft's block takes the room of 603 card experts,
+  which the bulk prompt pass then streams. An answer past about 80 ids has paid that back [derived].
+- What moved it, each arm against the one before it (greedy, 1,200 ids, `--ctx 4608`): the mixers on a stream of their own beside the experts +3.9 % on conversation, +8.4 % on
+  prose, +9.3 % on plain steps (`m5dec-fork`); the host experts' `tanh` eight lanes at a time instead of a libm call a value +5.1 to +10.6 % on conversation, +6.9 and +12.5 %
+  plain (`m5dec-tanh`); up to three drafts, stopped by the block's own chance, against two +13.7 % on 7,000 structured ids, +3.5 % on prose (`m5dec-depth`).
+
 ## DeepSeek V4.1 Flash on a host whose RAM just holds it (main after 0.4.13)
 
 `bq3km` + r8 at the serving defaults, `BLOOMERY_HOST_ROOM=238715871232`, one lease on the RTX 5090, 2026-12-23, two rounds, tok/s ([`poolroom`](cards/poolroom.card)). Before, every expert fitted

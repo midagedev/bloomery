@@ -1,0 +1,20 @@
+# m5dec (2026-12-23): bloomery-serve's Mistral 5 seat on the reference engine's own bench requests: conv and prose 1,200 ids at temperature 0.6,
+# top-p 0.95, top-k 20, seed 1, struct up to 8,192 greedy, context 14,900 (what its plan held); the draft the seat's default against
+# BLOOMERY_DRAFT=off, one binary, two requests a text and two rounds.
+# [measured] the reference, Basalt 0.10.0, on this box the day before: 291 / 493 / 284 drafted, 207 / 212 / 208 without a draft.
+# [measured, m5dec-spin, greedy, generate at ctx 4608] conv 241 and prose 251 drafted in a quiet round, plain 198.
+# [derived] a drafted id is kept with the target's own chance of it at 0.6, a little under the greedy walk's share (the reference reads 291 for 299);
+# the context takes ~90 experts of 6,900 off the card, the server's loop 2 %. PREDICT: conv 225 to 245, prose 235 to 255, struct 360 to 420;
+# plain 185 to 200 on all three.
+kind: ab
+question: does the default draft win over plain steps on sampled requests through the server, and by how much?
+term: decode tok/s of the conversation text, 1200 ids at temperature 0.6, tools/ref/fixture-serve.py at --ctx 14900, RTX 5090,
+  (drafted - off) / off paired by round
+unit: %
+predict: +15..+30
+rounds: 2
+sd: 1.5 % assumed: m5dec-spin's quiet rounds parted by 1 %
+condition: one binary, the arms alternating inside one lease, no build of this track beside it
+decide-in: the draft stays the server's default; the row against the reference is written at its own settings
+decide-below: read draft_n and draft_n_accepted of the sampled replies against the greedy walk's: the acceptance or the sampler's row read is short
+decide-above: the same as in

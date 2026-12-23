@@ -70,7 +70,7 @@ for r in $(seq 0 $((rounds - 1))); do
       "$out/$label.$r")
     sum=$(grep '^step [0-9]' "$out/$label.$r" | sha256sum | cut -c1-8)
     echo "round $r $label $rate tok/s ids $sum others ${others} ${stat} $(grep -o '^mtp k=.*' "$out/$label.$r" | cut -c1-200)"
-    grep -E '^mtp host|^residency: ' "$out/$label.$r"
+    grep -E '^mtp (host|wall)|^residency: ' "$out/$label.$r"
     echo "$label $r $rate $sum" >> "$out/rates"
   done
 done

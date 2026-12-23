@@ -1150,7 +1150,7 @@ pub const ROWS: &[Row] = &[
         slot_file: at("crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs", "fn save_state(&mut self, out: &mut dyn Write)"),
         cache_file: at("crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs", "fn read_saved("),
         kv_share: missing(NO_SHARE),
-        draft_sampled: waived("the draft verifies greedy requests only: its drafts_sampled is false (serve_seats/mistral5.rs Drafts), so a request that samples takes the plain step", "lead", "2026-12-19", "0.4.9 drafts greedy requests; a sampled verify (the rejection rule over the draft's probabilities) comes after"),
+        draft_sampled: at("crates/gpu-gates/src/bin/shared/serve_seats/mistral5.rs", "fn drafts_sampled(&self) -> bool"),
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/mistral5.rs", "cut_checkpointed("),
     }),

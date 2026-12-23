@@ -793,7 +793,7 @@ mod gate {
             .checked_sub(2)
             .filter(|&p| p > 0)
             .ok_or("(rs) a card layer of fewer than three experts")?;
-        let residency = Residency::Mid { pinned, spares: 1 };
+        let residency = Residency::mid(pinned, 1);
         let mut m = match (Open38 { residency, ..open }).plan(model_of(path)?)?.open() {
             Ok(o) => o.model,
             Err(e) => {

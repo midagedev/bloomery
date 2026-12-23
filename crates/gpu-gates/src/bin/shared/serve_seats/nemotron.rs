@@ -629,8 +629,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
                     .plan_with_slots(&machine, ctx, &plan_levers, experts, n_slots)
                     .ok()?;
                 Some(folder::least_reads(&f.header, &f.source, &probe, 0))
-            })
-            .map_err(Into::into),
+            }),
             Weights::File(_) => Ok(None),
         }
     };

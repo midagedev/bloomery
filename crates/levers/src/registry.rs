@@ -1264,7 +1264,12 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               reply after other traffic can differ from the first at a near-tie. The rule plans \
               every 4 kept rows, \
               not every 4 passes, so a drafted pass of several kept rows swaps at the same \
-              kept-token rate a plain one does; the rows past 4 carry to the next plan. Its cap \
+              kept-token rate a plain one does; the rows past 4 carry to the next plan. \
+              `quick-p<P>-s<S>` is the same machine under the rule's second set: a plan at every \
+              kept row in place of every 4, an expert admitted at a count of 1 that clears its \
+              victim's by 1 in place of 2 and 3, counts that fade over 34 plans in place of 7. It \
+              follows a text's experts sooner and copies two to three times as many; Mistral 5 \
+              Nano serves by `quick-p0-s2` unset. `mid`'s cap \
               is a churn guard, not link-sized: the copies one planning pass issues are a few \
               percent of what the card's link and the host's staging land inside the live \
               delay, so the link never sizes it. V4.1 under `--place a` and \

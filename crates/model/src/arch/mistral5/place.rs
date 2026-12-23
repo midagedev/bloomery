@@ -10,17 +10,19 @@
 //! the plan pages the host experts a short room cannot hold through the NVMe tier
 //! ([`place_hybrid::PlanInputs::with_nvme_tier`]); it hangs no expert tier card.
 //!
-//! The family ships the Nano's router rank ([`shipped_rank`]): where no rank is named, a load of
-//! the Nano keeps each block's hottest experts on the card instead of the id prefix.
+//! The family ships the Nano's router rank and card slots by block ([`ship`]): where the levers name
+//! neither, a load of the Nano keeps each block's hottest experts on the card instead of the id
+//! prefix, and more of them in the blocks whose picks change more.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use gguf::Split;
 
 use super::hparams::Hparams;
 use crate::arch::place_hybrid;
 pub use crate::arch::place_hybrid::PlaceError;
-use crate::placement::{ExpertRank, ModelTensors, PlacementError, Role};
+use crate::placement::{ExpertRank, ModelTensors, PlacementError, PlanLevers, Role};
 
 /// The body's plan inputs: the common hybrid plan over the description, carrying the file's
 /// hyperparameters for the body.
@@ -169,12 +171,10 @@ pub fn add_draft(
     Ok(())
 }
 
-/// The drafts a window takes when nothing names a depth. PIN(2026-12-18): 2, the fastest of 1, 2 and 3 at p32 and at
-/// p4096 in the m5mtp2 sitting (`docs/cards/m5mtp2-*.card`, the RTX 5090, the mean of three interleaved runs): 131.83 and
-/// 126.89 tok/s, against 127.53 and 122.68 at 1, 107.50 and 125.66 at 3, and 108.02 and 108.41 with no drafts. The
-/// third draft's step costs more than the depth-3 drafts it keeps earn (p4096: 1.0 % under 2, inside the runs' spread;
-/// p32: 18 % under).
-pub const DEFAULT_DRAFT_DEPTH: usize = 2;
+/// The most drafts a window takes when nothing names a depth; the walk's stop ends most windows before it
+/// (`gpu-mistral5`'s `walk::SURE`). PIN(2026-12-23): 3 (`docs/cards/m5dec-depth.card`, the RTX 5090). It was 2
+/// (2026-12-18, `docs/cards/m5mtp2-*.card`) while every window took all its drafts and a third cost more than it kept.
+pub const DEFAULT_DRAFT_DEPTH: usize = 3;
 
 /// The most drafts a window takes: a verify of eight rows, the most `Body::verify` takes.
 pub const MAX_DRAFT_DEPTH: usize = 7;
@@ -276,6 +276,41 @@ pub fn shipped_rank(model: &ModelTensors) -> Result<Option<ExpertRank>, Placemen
     Ok(fits.then_some(rank))
 }
 
+/// The Nano's card slots by routed block, in block order, as shares of the even one. Its first six
+/// routed blocks spread their picks over more experts than the rest, so an even share misses there
+/// and idles elsewhere. Fitted on the router picks of 32 texts (Korean, Japanese, French, English,
+/// code, JSON, math, chat; none of them a bench text) by `tools/ref/router-rank.py slots`: each
+/// block's misses at every slot count under a least-recently-used replay from the shipped rank, the
+/// slots dealt one by one to the block that saves most. [derived] Fitted on one half of the texts and
+/// read on the other, a step's misses at 261 slots a block fall from 16.8 to 9.3 (the halves the other
+/// way: 15.5 to 9.1), where the read half's own best fit gives 9.2 (9.0): the shares are the model's,
+/// not a text's.
+pub const NANO_SLOTS: [f64; 28] = [
+    1.877, 1.912, 1.881, 1.724, 1.824, 1.602, 1.100, 0.847, 1.215, 0.667, 0.697, 0.628, 0.847,
+    0.728, 0.966, 0.467, 0.831, 0.602, 1.019, 0.789, 0.778, 0.548, 0.663, 0.605, 0.686, 0.736,
+    0.785, 0.977,
+];
+
+/// Give `levers` what the family ships for the Nano where they name nothing: the router rank
+/// ([`shipped_rank`]) and the card slots by block ([`NANO_SLOTS`]). Another model of the family keeps
+/// `levers` as they are; `BLOOMERY_NL_WEIGHTS` goes before the slots, as before any layer weights.
+pub fn ship(model: &ModelTensors, levers: &mut PlanLevers) -> Result<(), PlacementError> {
+    let Some(rank) = shipped_rank(model)? else {
+        return Ok(());
+    };
+    if levers.layer_weights.is_none() {
+        let mut of = vec![0.0; model.layers];
+        for (l, share) in rank.layers().zip(NANO_SLOTS) {
+            of[l] = share;
+        }
+        levers.layer_weights = Some(of.into());
+    }
+    if levers.expert_rank.is_none() {
+        levers.expert_rank = Some(Arc::new(rank));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,5 +409,39 @@ mod tests {
         assert!(shipped_rank(&routed(&nano[..27], 512)).unwrap().is_none());
         assert!(shipped_rank(&routed(&[3], 512)).unwrap().is_none());
         assert!(shipped_rank(&routed(&nano, 256)).unwrap().is_none());
+    }
+
+    /// The shipped slots sit on the Nano's routed blocks and average the even share; levers that
+    /// name a rank or weights keep them, and another model takes neither. Mutant: the shares dealt
+    /// to blocks 0 to 27 instead of the routed ones leaves block 37 at none.
+    #[test]
+    fn the_shipped_slots_go_to_the_nanos_routed_blocks() {
+        let rank = ExpertRank::parse(NANO_RANK_NAME, NANO_RANK).unwrap();
+        let nano: Vec<usize> = rank.layers().collect();
+        let model = routed(&nano, 512);
+        let mut levers = PlanLevers::default();
+        ship(&model, &mut levers).unwrap();
+        let w = levers.layer_weights.clone().unwrap();
+        assert_eq!(w.len(), model.layers);
+        for (l, w) in w.iter().enumerate() {
+            assert_eq!(*w > 0.0, nano.contains(&l), "block {l}");
+        }
+        assert_eq!((w[nano[0]], w[nano[27]]), (NANO_SLOTS[0], NANO_SLOTS[27]));
+        let mean = NANO_SLOTS.iter().sum::<f64>() / 28.0;
+        assert!((mean - 1.0).abs() < 1e-3, "mean share {mean}");
+        assert!(levers.expert_rank.is_some());
+
+        let mut named = PlanLevers {
+            layer_weights: Some(vec![1.0; model.layers].into()),
+            ..PlanLevers::default()
+        };
+        ship(&model, &mut named).unwrap();
+        assert_eq!(
+            named.layer_weights.as_deref(),
+            Some(&vec![1.0; model.layers][..])
+        );
+        let mut other = PlanLevers::default();
+        ship(&routed(&[3], 512), &mut other).unwrap();
+        assert!(other.layer_weights.is_none() && other.expert_rank.is_none());
     }
 }

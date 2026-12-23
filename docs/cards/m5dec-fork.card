@@ -1,0 +1,17 @@
+# m5dec (2026-12-23): the mixer of Mistral 5 Nano's routed blocks on a stream of its own beside the routed branch (d4) against one stream (d3), both
+# with the quick rule, the slots by block, the listed draft head and the window's stop at a joint 0.5; plain steps beside them.
+# [measured, nsys, m5decode section 13] one row's step on the card alone 5.45 ms on one stream, 4.51 forked. [measured, m5dec-arms] with the shorter
+# host leg a window is ~7.9 ms, a plain step 5.85 with today's rule. [derived] the fork takes 0.6 to 0.9 ms off a step and a verify where the host's
+# leg stays under the longer branch: a window 7.9 -> 7.0 to 7.3, a plain step 5.5 -> 4.7 to 4.9.
+kind: ab
+question: does the mixer's own stream shorten a drafted window once the host leg is short?
+term: decode tok/s after the conversation text's 39 ids, n=1200, generate_mistral5 --placed --ctx 4608, BLOOMERY_DRAFT=mtp, k=2, greedy, RTX 5090,
+  (fork - one) / one paired by round; plain and the prose text are recorded beside it
+unit: %
+predict: +7..+15
+rounds: 3
+sd: 1.5 % assumed over 3 rounds: the quiet rounds of m5dec-arms parted by 1 to 3 % an arm
+condition: two binaries of one tree with and without the fork, alternating inside one lease, no build of this track beside it
+decide-in: the fork goes in and the draft's thresholds are priced again on it
+decide-below: read the idle before the join in the m5dec-window-nsys trace: the host's leg is the bound again
+decide-above: read the ids of the arms: the two must be the same ids, or the residency's flips landed at other rows
