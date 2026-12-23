@@ -40,6 +40,9 @@
 //! carry between calls (the GDP state zeroed between the prompt pass and the first step) and a draft's take-back that leaves the
 //! GDP state where the verify left it. One MXFP8 block under a scale one power too high in the reference (`ref_mistral5_fit_mut_scale`) must turn
 //! `fit_values` red for that matrix alone.
+//!
+//! A third arm runs the Flash's shapes on a cut of its folder against the host forward (`shared/mistral5_flash.rs`); the
+//! argument `flash` runs it alone.
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 #[path = "shared/mistral5_taps.rs"]
@@ -52,6 +55,18 @@ mod mistral5_fit;
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 #[path = "shared/mistral5_drafts.rs"]
 mod mistral5_drafts;
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+#[path = "shared/mistral5_mtp.rs"]
+mod mistral5_mtp;
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+#[path = "shared/gate_card.rs"]
+mod gate_card;
+
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+#[path = "shared/mistral5_flash.rs"]
+mod mistral5_flash;
 
 #[cfg(all(feature = "mistral5", feature = "hf"))]
 fn main() -> std::process::ExitCode {
@@ -78,6 +93,7 @@ mod gate {
     use model_hf::folder::{self, Ask, OpenedHeader};
     use refset::arch::mistral5::{self as taps, Prompt, TapSet};
     use refset::family::Family;
+    use std::collections::BTreeMap;
     use std::path::Path;
     use std::time::Instant;
 
@@ -87,13 +103,15 @@ mod gate {
     pub const NAME: &str = "gate_mistral5_body";
 
     /// Positions the state holds: p300 and its four steps.
-    const CTX: usize = 320;
+    pub const CTX: usize = 320;
     /// Rows a pass takes: p300 runs as 128 + 128 + 44.
-    const CAP: usize = 128;
+    pub const CAP: usize = 128;
     const DIM: usize = 3072;
-    const STREAMS: usize = 3;
+    pub const STREAMS: usize = 3;
     /// The cut's sublayers (`M-M-M*E`).
     const SUBLAYERS: usize = 7;
+    /// The cut as [`walk`] takes it.
+    const CUT: (usize, usize) = (DIM, SUBLAYERS);
     /// The greedy ids a drafted walk is judged on (the prompt's argmax first).
     const DRAFT_IDS: usize = 32;
     /// The drafts a window carries in the drafted walks: verifies of 2, 4 and 8 rows (the most [`Body::verify`] takes).
@@ -149,20 +167,27 @@ mod gate {
         forced_moe_l2: 0.088,
     };
 
+    /// Every row's routes of a pass, ids and weights, by the `E` sublayer that made them.
+    pub type Routes = BTreeMap<usize, (Vec<u32>, Vec<f32>)>;
+
     /// What one pass left at its last row, and every row's routes.
     #[derive(Default, Clone)]
-    struct Seen {
-        resid: Vec<Vec<f32>>,
-        update: Vec<Vec<f32>>,
-        ids: Vec<u32>,
-        weights: Vec<f32>,
-        hidden: Vec<f32>,
-        logits: Vec<f32>,
+    pub struct Seen {
+        pub resid: Vec<Vec<f32>>,
+        pub update: Vec<Vec<f32>>,
+        pub routes: Routes,
+        /// In the forced arm, the card's own routes, read before the forced ones were written over them.
+        pub own: Routes,
+        pub hidden: Vec<f32>,
+        pub logits: Vec<f32>,
     }
 
     /// A pass's probe: reads the last row's taps and every row's routes, and in the forced arm writes the reference's routes.
     struct Tap<'a> {
-        forced: Option<(&'a [u32], &'a [f32])>,
+        forced: Option<&'a Routes>,
+        /// The model's width and its sublayers.
+        dim: usize,
+        sublayers: usize,
         /// The pass's first row among the call's rows (a prompt runs as several passes).
         row0: usize,
         /// Whether this pass holds the call's last row.
@@ -179,31 +204,53 @@ mod gate {
         to_host(gpu.stream(), &*w)
     }
 
+    /// The first `m` rows of a pass's routes, added to `out`.
+    fn read_routes(
+        gpu: &Gpu,
+        (ids, weights): (&cuda_core::DeviceBuffer<u32>, &cuda_core::DeviceBuffer<f32>),
+        m: usize,
+        out: &mut (Vec<u32>, Vec<f32>),
+    ) -> Result<(), GpuError> {
+        let n = m * N_USED;
+        out.0
+            .extend(to_host(gpu.stream(), &*Window::<u32>::of(ids, 0, n)?)?);
+        out.1
+            .extend(to_host(gpu.stream(), &*Window::<f32>::of(weights, 0, n)?)?);
+        Ok(())
+    }
+
     impl Probe for Tap<'_> {
         fn routed(
             &mut self,
             gpu: &Gpu,
             prog: &mut Program,
-            _b: usize,
-            _sub: usize,
+            b: usize,
+            sub: usize,
         ) -> Result<(), GpuError> {
             let m = prog.rows();
-            let (ids, weights) = prog.routes_mut(_b)?;
-            if let Some((fid, fw)) = self.forced {
+            let (ids, weights) = prog.routes_mut(b)?;
+            if let Some(forced) = self.forced {
+                read_routes(
+                    gpu,
+                    (ids, weights),
+                    m,
+                    self.seen.own.entry(sub).or_default(),
+                )?;
+                let (fid, fw) = forced.get(&sub).ok_or_else(|| {
+                    GpuError::shape(NAME, format!("no forced routes for sublayer {sub}"))
+                })?;
                 let span = self.row0 * N_USED..(self.row0 + m) * N_USED;
                 let (fid, fw) = (&fid[span.clone()], &fw[span]);
                 WindowMut::<u32>::of_mut(ids, 0, m * N_USED)?.copy_from_host(gpu.stream(), fid)?;
                 WindowMut::<f32>::of_mut(weights, 0, m * N_USED)?
                     .copy_from_host(gpu.stream(), fw)?;
             }
-            self.seen.ids.extend(to_host(
-                gpu.stream(),
-                &*Window::<u32>::of(ids, 0, m * N_USED)?,
-            )?);
-            self.seen.weights.extend(to_host(
-                gpu.stream(),
-                &*Window::<f32>::of(weights, 0, m * N_USED)?,
-            )?);
+            read_routes(
+                gpu,
+                (ids, weights),
+                m,
+                self.seen.routes.entry(sub).or_default(),
+            )?;
             Ok(())
         }
 
@@ -217,7 +264,7 @@ mod gate {
             if !self.last {
                 return Ok(());
             }
-            let row = prog.rows() - 1;
+            let (row, d) = (prog.rows() - 1, self.dim);
             let t = prog.taps();
             if self.seen.resid.len() != sub || self.seen.update.len() != sub {
                 return Err(GpuError::shape(
@@ -227,20 +274,20 @@ mod gate {
             }
             self.seen
                 .resid
-                .push(read_row(gpu, t.streams, (row, STREAMS * DIM))?);
+                .push(read_row(gpu, t.streams, (row, STREAMS * d))?);
             self.seen.update.push(match update {
-                Update::Mixer => read_row(gpu, t.mixer_out, (row, DIM))?,
-                Update::Dense => read_row(gpu, t.upd, (row, DIM))?,
+                Update::Mixer => read_row(gpu, t.mixer_out, (row, d))?,
+                Update::Dense => read_row(gpu, t.upd, (row, d))?,
                 Update::Moe => {
                     let (a, b) = (
-                        read_row(gpu, t.upd, (row, DIM))?,
-                        read_row(gpu, t.extra, (row, DIM))?,
+                        read_row(gpu, t.upd, (row, d))?,
+                        read_row(gpu, t.extra, (row, d))?,
                     );
                     a.iter().zip(&b).map(|(x, y)| x + y).collect()
                 }
             });
-            if sub + 1 == SUBLAYERS {
-                self.seen.hidden = read_row(gpu, t.readout, (row, DIM))?;
+            if sub + 1 == self.sublayers {
+                self.seen.hidden = read_row(gpu, t.readout, (row, d))?;
             }
             Ok(())
         }
@@ -248,7 +295,7 @@ mod gate {
 
     /// How a walk runs.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    enum Arm {
+    pub enum Arm {
         Free,
         Forced,
         /// The free arm with the GDP state zeroed between the prompt pass and the first step (FAIL-first).
@@ -256,20 +303,20 @@ mod gate {
     }
 
     /// The reference's routes of pass `k` at sublayer `tag`, ids and weights.
-    fn routes_of(p: &Prompt, k: usize, tag: usize) -> Result<(Vec<u32>, Vec<f32>), GateError> {
-        Ok((
-            p.ids(&format!("pass{k}.router_ids.{tag}"))?,
-            p.f32s(&format!("pass{k}.router_w.{tag}"))?,
-        ))
+    fn routes_of(p: &Prompt, k: usize, tag: usize) -> Result<Routes, GateError> {
+        let ids = p.ids(&format!("pass{k}.router_ids.{tag}"))?;
+        let weights = p.f32s(&format!("pass{k}.router_w.{tag}"))?;
+        Ok(Routes::from([(tag, (ids, weights))]))
     }
 
-    /// The prompt pass of `ids` and one step a `fed` id, each eager with a probe, from a reset model; `routes` the forced arm's
+    /// The prompt pass of `ids` and one step a `fed` id on a model of `dim` and `sublayers`, each eager with a probe, from a reset model; `routes` the forced arm's
     /// per pass. Pass `k`'s [`Seen`].
-    fn walk(
+    pub fn walk(
         model: &mut GpuModel<Body>,
+        (dim, sublayers): (usize, usize),
         (ids, fed): (&[u32], &[u32]),
         arm: Arm,
-        routes: &[(Vec<u32>, Vec<f32>)],
+        routes: &[Routes],
     ) -> Result<Vec<Seen>, GateError> {
         model.reset()?;
         let mut out = Vec::new();
@@ -283,8 +330,7 @@ mod gate {
                 let (gpu, _, body) = model.body_parts(NAME)?;
                 body.mixers_mut().reset(gpu)?;
             }
-            let forced =
-                (arm == Arm::Forced).then(|| (routes[k].0.as_slice(), routes[k].1.as_slice()));
+            let forced = (arm == Arm::Forced).then(|| &routes[k]);
             let mut seen = Seen::default();
             model.run_rows(call.len(), NAME, |gpu, w, body, head, pos| {
                 let units = call.len().div_ceil(CAP);
@@ -293,6 +339,8 @@ mod gate {
                     let last = i + 1 == units;
                     let mut tap = Tap {
                         forced,
+                        dim,
+                        sublayers,
                         row0: i * CAP,
                         last,
                         seen: std::mem::take(&mut seen),
@@ -408,11 +456,12 @@ mod gate {
             let want_w = p.f32s(&format!("pass{k}.router_w.{tag}"))?;
             let margin = p.f32s(&format!("pass{k}.router_margin.{tag}"))?;
             let n = margin.len();
-            if s.ids.len() != n * N_USED {
+            let (card_ids, card_w) = &s.routes[&tag];
+            if card_ids.len() != n * N_USED {
                 ck.line(
                     &format!("{at}_routes"),
                     false,
-                    &format!("{} route rows; the pass has {n}", s.ids.len() / N_USED),
+                    &format!("{} route rows; the pass has {n}", card_ids.len() / N_USED),
                 );
                 continue;
             }
@@ -421,7 +470,7 @@ mod gate {
             for (t, &row_margin) in margin.iter().enumerate() {
                 let span = t * N_USED..(t + 1) * N_USED;
                 let (mut a, mut c) = (
-                    s.ids[span.clone()].to_vec(),
+                    card_ids[span.clone()].to_vec(),
                     want_ids[span.clone()].to_vec(),
                 );
                 a.sort_unstable();
@@ -431,7 +480,7 @@ mod gate {
                 rows.1 += usize::from(judged);
                 if a == c {
                     rows.2 += 1;
-                    for (id, w) in s.ids[span.clone()].iter().zip(&s.weights[span.clone()]) {
+                    for (id, w) in card_ids[span.clone()].iter().zip(&card_w[span.clone()]) {
                         let at = want_ids[span.clone()]
                             .iter()
                             .position(|e| e == id)
@@ -606,9 +655,20 @@ mod gate {
 
     pub fn run() -> Result<(), GateError> {
         let mut failed = 0;
-        for words in [&FITTED, &STORED] {
-            failed += run_words(words)?;
+        // `flash` runs the Flash's arm alone.
+        let flash_only = match std::env::args().nth(1).as_deref() {
+            None => false,
+            Some("flash") => true,
+            Some(other) => {
+                return Err(format!("{NAME}: `{other}`: the one argument is `flash`").into());
+            }
+        };
+        if !flash_only {
+            for words in [&FITTED, &STORED] {
+                failed += run_words(words)?;
+            }
         }
+        failed += crate::mistral5_flash::run()?;
         if failed > 0 {
             return Err(checks_failed());
         }
@@ -667,10 +727,10 @@ mod gate {
                 .map(|k| routes_of(&p, k, tag))
                 .collect::<Result<Vec<_>, _>>()?;
             let t = Instant::now();
-            let free = walk(&mut model, (&ids, &fed), Arm::Free, &routes)?;
+            let free = walk(&mut model, CUT, (&ids, &fed), Arm::Free, &routes)?;
             println!("{prompt}: free walk in {:.2} s", t.elapsed().as_secs_f64());
             judge(&mut ck, (prompt, Arm::Free), &p, &free, tag)?;
-            let forced = walk(&mut model, (&ids, &fed), Arm::Forced, &routes)?;
+            let forced = walk(&mut model, CUT, (&ids, &fed), Arm::Forced, &routes)?;
             judge(&mut ck, (prompt, Arm::Forced), &p, &forced, tag)?;
             // The serving path: the prompt with no probe, the steps by the captured graph.
             model.reset()?;
@@ -743,7 +803,7 @@ mod gate {
         let routes_off = (0..=0)
             .map(|k| routes_of(&off_p8, k, tag))
             .collect::<Result<Vec<_>, _>>()?;
-        let forced_off = walk(&mut model, (&ids, &fed[..0]), Arm::Forced, &routes_off)?;
+        let forced_off = walk(&mut model, CUT, (&ids, &fed[..0]), Arm::Forced, &routes_off)?;
         let (r_on, _, m_on, _) = layer_dist(
             &p8_free.as_ref().ok_or("p8 ran")?[0],
             &cut,
@@ -766,7 +826,7 @@ mod gate {
         for (set_name, clause) in words.mutants {
             let mutant = TapSet::named(words.real, set_name)?.prompt("p8")?;
             let routes_m = vec![routes_of(&mutant, 0, tag)?];
-            let seen = walk(&mut model, (&ids, &fed[..0]), Arm::Forced, &routes_m)?;
+            let seen = walk(&mut model, CUT, (&ids, &fed[..0]), Arm::Forced, &routes_m)?;
             let (resid, sub, moe, _) = layer_dist(&seen[0], &mutant, 0, SUBLAYERS, tag)?;
             let red = match clause {
                 "resid_l2" => resid > BANDS.resid_l2,
@@ -782,23 +842,20 @@ mod gate {
         let routes = (0..=4)
             .map(|k| routes_of(&p, k, tag))
             .collect::<Result<Vec<_>, _>>()?;
-        let rotated: Vec<(Vec<u32>, Vec<f32>)> = routes[..1]
-            .iter()
-            .map(|(ids, w)| {
-                (
-                    ids.iter().map(|&e| (e + 1) % N_EXPERT as u32).collect(),
-                    w.clone(),
-                )
-            })
-            .collect();
-        let wrong = walk(&mut model, (&ids, &fed[..0]), Arm::Forced, &rotated)?;
+        let mut rotated = routes[0].clone();
+        for (ids, _) in rotated.values_mut() {
+            for e in ids {
+                *e = (*e + 1) % N_EXPERT as u32;
+            }
+        }
+        let wrong = walk(&mut model, CUT, (&ids, &fed[..0]), Arm::Forced, &[rotated])?;
         let (_, _, moe, _) = layer_dist(&wrong[0], &p, 0, SUBLAYERS, tag)?;
         ck.line(
             "failfirst_forced_routes_rotated",
             moe > BANDS.forced_moe_l2,
             &format!("each forced expert id one up: E update l2 {moe:.3e} red (the overwrite reaches the experts)"),
         );
-        let dropped = walk(&mut model, (&ids, &fed), Arm::DropCarry, &routes)?;
+        let dropped = walk(&mut model, CUT, (&ids, &fed), Arm::DropCarry, &routes)?;
         let (resid, sub, _, _) = layer_dist(&dropped[1], &p, 1, SUBLAYERS, tag)?;
         ck.line(
             "failfirst_dropped_carry",

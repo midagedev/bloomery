@@ -41,6 +41,8 @@
 //!   and the weights read right after it equal what the join reads, and a second m = 4 pass whose
 //!   `E` block runs another mixer leaves them and the routed output bit for bit unchanged while
 //!   its shared expert's output moves;
+//! - `flash_noshortcut_m<rows>_*`: block 1 without its shortcut (the Flash's next-token block): its routed inputs refused before
+//!   the back, and read off the FFN's normed row after it; the block-start row must be red against them;
 //! - `wide_<dim>_m<rows>_<precision>`: the boundary at Nano's and Flash's widths (3072, 5632) with
 //!   three streams, a write with the extra update and two reads, bit for bit; at 3072 four rows run
 //!   the lane form (`wide::LANE_ROWS`) and twelve the 256-thread form. `_noextra` writes the one
@@ -503,10 +505,10 @@ mod gate {
                     ffn: match b {
                         0 => Some(ffn(FfnSites::Dense { w: DENSE, ff: R })),
                         1 => Some(ffn(FfnSites::Moe(MoeSites {
-                            shortcut: ReaderIn {
+                            shortcut: Some(ReaderIn {
                                 read_logit: &v.short_read,
                                 norm: &v.short_norm,
-                            },
+                            }),
                             gate: GATE,
                             bias: &h.bias,
                             down_proj: DOWN_PROJ,
@@ -1553,6 +1555,105 @@ mod gate {
         Ok(())
     }
 
+    /// The stack with block 1's shortcut taken away (the Flash's next-token block): the routed inputs are refused before the
+    /// block's back, and after it the router's logits, picks and the latent rows are those of the FFN's normed row, not of the
+    /// block-start row; [`Program::enqueue_block`] runs the same order.
+    fn no_shortcut(
+        (gpu, w): (&Gpu, &Weights),
+        h: &Host,
+        c: Config,
+        (wide, moe): (CardWide, CardMoe),
+        ck: &mut Checks,
+    ) -> Result<(), GateError> {
+        let hm = host_moe(c);
+        let mut blocks = card_blocks(h);
+        if let Some(FfnIn {
+            sites: FfnSites::Moe(sites),
+            ..
+        }) = blocks[1].ffn.as_mut()
+        {
+            sites.shortcut = None;
+        }
+        let readout = ReaderIn {
+            read_logit: &h.readout,
+            norm: &h.final_norm,
+        };
+        let mut prog = Program::load(gpu, w, (wide, moe), &blocks, readout, CAP)?;
+        let mut mixer = StandIn { w, b1: false };
+        for m in PASSES {
+            let tag = format!("{}_noshortcut_m{m}", c.name);
+            let embed = DeviceBuffer::from_host(gpu.stream(), &h.embed[..m * D])?;
+            prog.begin(gpu, m)?;
+            prog.enqueue_block(gpu, w, 0, Some(&embed), &mut mixer)?;
+            prog.enqueue_boundary(gpu, 1, None)?;
+            let early = prog.enqueue_route(gpu, w, 1);
+            ck.line(
+                &format!("{tag}_route_before_back"),
+                early
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains("after its back")),
+                &format!("{early:?}"),
+            );
+            let start = rd(gpu, prog.taps().streams, m * S * D)?;
+            prog.enqueue_mixer(gpu, 1, &mut mixer)?;
+            prog.enqueue_back(gpu, w, 1)?;
+            prog.enqueue_route(gpu, w, 1)?;
+            let t = prog.taps();
+            let ffn_in = rd(gpu, t.ffn_in, m * D)?;
+            let logits = rd(gpu, t.logits, m * N_EXPERT)?;
+            let want = matvec_rows(&h.gate, D, &ffn_in);
+            ck.band(
+                &format!("{tag}_router_logits"),
+                "f32_site",
+                &logits,
+                &want,
+                F32_SITE,
+            );
+            let (ids, weights) = (rd(gpu, t.ids, m * N_USED)?, rd(gpu, t.weights, m * N_USED)?);
+            picks_clause(ck, &tag, c, &hm, &h.bias, &logits, &ids, &weights)?;
+            let latent = rd(gpu, t.latent, m * L)?;
+            ck.band(
+                &format!("{tag}_latent"),
+                "f32_site",
+                &latent,
+                &matvec_rows(&h.down_proj, D, &ffn_in),
+                F32_SITE,
+            );
+            // FAIL-first: the block-start row through the shortcut's norm is another row.
+            let v = &h.vecs[1];
+            let row = read_rows(&host_wide(c), &start, &v.short_read, &v.short_norm)?;
+            let off = nerr(&logits, &matvec_rows(&h.gate, D, &row));
+            ck.line(
+                &format!("failfirst_{tag}_shortcut_row"),
+                off > F32_SITE,
+                &format!("the router over the shortcut row: {off:.2e} red"),
+            );
+            prog.enqueue_card_experts(gpu, w, 1, N_EXPERT)?;
+            prog.enqueue_join(gpu, w, 1, None, N_EXPERT)?;
+            prog.enqueue_block(gpu, w, 2, None, &mut mixer)?;
+            prog.enqueue_readout(gpu)?;
+            let staged = bits(&rd(gpu, prog.taps().readout, m * D)?);
+            prog.begin(gpu, m)?;
+            for b in 0..3 {
+                prog.enqueue_block(gpu, w, b, (b == 0).then_some(&embed), &mut mixer)?;
+            }
+            prog.enqueue_readout(gpu)?;
+            ck.line(
+                &format!("{tag}_whole_block"),
+                staged == bits(&rd(gpu, prog.taps().readout, m * D)?),
+                "enqueue_block's readout bit for bit the staged order's",
+            );
+        }
+        if let Some(f) = gpu.take_fault()? {
+            ck.line(
+                &format!("{}_noshortcut_fault", c.name),
+                false,
+                &format!("raised {f:?}"),
+            );
+        }
+        Ok(())
+    }
+
     pub fn run() -> Result<(), GateError> {
         let gpu = Gpu::new()?;
         let (host, file) = seed()?;
@@ -1580,6 +1681,9 @@ mod gate {
                 eps: EPS,
                 space: c.space,
             };
+            if c.space == CardSpace::Logit {
+                no_shortcut((&gpu, &w), &host, c, (card_wide, card_moe), &mut ck)?;
+            }
             let blocks = card_blocks(&host);
             let readout = ReaderIn {
                 read_logit: &host.readout,

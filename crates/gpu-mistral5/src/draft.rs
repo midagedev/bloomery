@@ -7,8 +7,9 @@
 //! (the common input pack, [`MtpKernels::enqueue_mtp_input`]), then one block of the crate's block
 //! program on one plain stream (a reader of factor 1, a writer of factors 1 and 1, so
 //! `x <- x + update`): the attention norm and its own DSA mixer and cache, the FFN norm, the shortcut
-//! pre-norm of the block's input feeding the routed experts (all 512 on the card), the shared expert
-//! on the FFN row, then the readout's norm (`nextn.shared_head_norm`); its output `g_p` is the
+//! pre-norm of the block's input feeding the routed experts (all 512 on the card; a header whose
+//! `mtp.shortcut_moe` is false, the Flash's, has no such norm and feeds them the FFN row), the shared
+//! expert on the FFN row, then the readout's norm (`nextn.shared_head_norm`); its output `g_p` is the
 //! hidden of the next draft step, and the shared head over it drafts `t_{p+2}`. The reference pairs
 //! the target's hidden at `p` with the token at `p + 1` (`target_dependent_ar/speculator.py`:
 //! "The output hidden state at position P and the token id at P+1 are used to draft the token at
@@ -52,11 +53,11 @@ use std::path::{Path, PathBuf};
 use super::placed::HostEmbed;
 use super::{Body, card_of};
 use crate::block::{BlockIn, FfnIn, FfnSites, MoeSites, Program, ReaderIn, WriterIn};
+use crate::body::card_space;
 use crate::draft_rows::RowHead;
 use crate::mixer::{Dims, LayerIn, MixerCall, Mixers, WordsAt, attn_qkv, gdp_shape, indexer_kw};
 use crate::moe::{MoeSpec, N_EXPERT};
 use crate::wide::WideSpec;
-use bloomery_gpu::route_body::sigmoid_keyed_512_10::BiasSpace;
 
 #[path = "bulk_draft.rs"]
 mod bulk;
@@ -638,7 +639,11 @@ impl Body {
         };
         let attn_norm = host(names::ATTN_NORM)?;
         let ffn_norm = host(names::FFN_NORM)?;
-        let short_norm = host(names::SHORTCUT_NORM)?;
+        // Without a shortcut of its own the routed branch reads the FFN-normed row.
+        let short_norm = match hp.mtp.is_none_or(|m| m.shortcut) {
+            true => Some(host(names::SHORTCUT_NORM)?),
+            false => None,
+        };
         let bias = host(names::EXP_PROBS_B)?;
         let latent_norm = host(names::FFN_LATENT_NORM)?;
         let out_norm = host(names::NEXTN_SHARED_HEAD_NORM)?;
@@ -684,10 +689,10 @@ impl Body {
                     retention_logit: &PLAIN_WRITE,
                 },
                 sites: FfnSites::Moe(MoeSites {
-                    shortcut: ReaderIn {
+                    shortcut: short_norm.as_deref().map(|norm| ReaderIn {
                         read_logit: &PLAIN_READ,
-                        norm: &short_norm,
-                    },
+                        norm,
+                    }),
                     gate: &sites[0],
                     bias: &bias,
                     down_proj: &sites[1],
@@ -704,7 +709,8 @@ impl Body {
             streams: 1,
             eps: hp.rms_eps,
             max_forget: 0.0,
-            // The trunk's streams are bf16 (Nano: no `residual_in_fp32`); so is the draft's one.
+            // The trunk's streams are bf16 (neither release's config names `residual_in_fp32`); so is the
+            // draft's one.
             bf16: true,
         };
         let moe = MoeSpec {
@@ -714,7 +720,7 @@ impl Body {
             routed_scale: hp.moe.routed_scale,
             clamp_scale: hp.clamp_scale,
             eps: hp.rms_eps,
-            space: BiasSpace::Score,
+            space: card_space(hp.moe.bias_space),
         };
         let prog = Program::load(
             gpu,
@@ -735,6 +741,9 @@ impl Body {
                 hp.gdp.steps,
             )?,
             gdp_eps: hp.rms_eps,
+            gdp_floor: hp.gdp.decay_floor,
+            attn_heads: hp.attn.n_head,
+            index_heads: hp.attn.indexer.n_head,
             index_eps: hp.attn.indexer.eps,
             top_k: hp.attn.indexer.top_k,
         };

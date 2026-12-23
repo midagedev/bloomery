@@ -29,8 +29,8 @@ use bloomery_gpu::{FaultSink, Gpu, GpuError, Pitched, dtod_2d};
 use cuda_core::DeviceBuffer;
 
 use super::{
-    FfnPlan, Join, JoinHosted, KindPlan, MoePlan, N_EXPERT, N_USED, Pending, Program, Write,
-    moe_plan, order,
+    FfnPlan, Join, JoinHosted, KindPlan, MoePlan, N_EXPERT, N_USED, Pending, Program, ReadPlan,
+    Write, moe_plan, order,
 };
 use crate::lin::Lin;
 
@@ -453,6 +453,16 @@ impl Program {
             }) => Some(p.as_ref()),
             _ => None,
         };
+        // The bulk pass routes from the block-start row alone.
+        let shortcut = match moe {
+            Some(p) => Some(p.shortcut.as_ref().ok_or_else(|| {
+                GpuError::shape(
+                    WHAT,
+                    format!("block {}: a bulk pass with no shortcut", cx.b),
+                )
+            })?),
+            None => None,
+        };
         self.k.wide.enqueue(
             gpu.stream(),
             &self.wide,
@@ -460,7 +470,7 @@ impl Program {
             write,
             &mut c.streams,
             (plan.attn_read.read(), &mut rows.mixer_in),
-            (moe.map(|p| p.shortcut.read()), &mut rows.shortcut),
+            (shortcut.map(ReadPlan::read), &mut rows.shortcut),
             fault,
         )?;
         let Some(p) = moe else {

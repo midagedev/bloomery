@@ -99,7 +99,9 @@
 //! reached through [`FlashGqaKernels::enqueue_pass_256_p16_sel`]) are
 //! `seg_mma_ps` at [`PACK_16`] and [`HEAD_256`] over the same listed walk:
 //! sixteen warps a block, no pad row in the query tile, the same merge. A
-//! group of sixteen with one key head is Mistral 5's attention layer.
+//! group of sixteen with one key head is Mistral 5's attention layer. A group
+//! of thirty-two on one key head (`_p16x2_sel_q8`) is two such blocks over the
+//! same planes and list, in the same two launches.
 //!
 //! The `_p16_blocks` entry ([`FlashGqaKernels::enqueue_pass_p16_blocks`]) is
 //! the `_p12_sel` body at [`HEAD`] over block ids: a key head's own list of
@@ -310,6 +312,8 @@ const _: () = assert!(PACK_12 + PAD_12 == MMA_ROWS && PAD_12 <= PACK_12 && PACK_
 /// sixteen (64 query heads over 4 key heads), one warp each, filling the 16-row
 /// query tile.
 pub const PACK_16: usize = GROUP_16;
+/// Two packs of [`PACK_16`] query heads on one key head.
+pub const PACK_16X2: usize = 2 * PACK_16;
 const PAD_16: usize = MMA_ROWS - PACK_16;
 const THREADS_P16: usize = PACK_16 * 32;
 const THREADS_P16_U32: u32 = THREADS_P16 as u32;
@@ -2014,6 +2018,8 @@ const _: () = assert!(PACK_2 == 2 && THREADS_P2_U32 == 64);
 // compute inline, and the `_p4` entries' packs of four at groups 4, 8 and 12
 // (Qwen3.8's 24/2), over several rows and segments.
 const _: () = assert!(seg_blocks_hold::<GROUP>(3, 2, 1, 4) && seg_blocks_hold::<GROUP>(2, 4, 1, 3));
+const _: () =
+    assert!(seg_blocks_hold::<PACK_16>(3, 1, 2, 4) && seg_blocks_hold::<PACK_16>(2, 2, 2, 3));
 const _: () =
     assert!(seg_blocks_hold::<PACK_4>(3, 2, 3, 4) && seg_blocks_hold::<PACK_4>(2, 3, 2, 3));
 const _: () =
@@ -5961,6 +5967,91 @@ mod flash_gqa_kernels {
         };
     }
 
+    /// [`gqa_flash_seg_mma_256_p16_sel_q8`] at two packs of `PACK_16` heads a
+    /// key head: a (row, key head, segment) is two blocks, heads 0 to 15 and
+    /// 16 to 31, over the one key head's planes and the row's one list. Each
+    /// head's keys, tiles, segments and arithmetic are that entry's; Mistral 5
+    /// Flash's attention layers (32 query heads of 256 on one key/value head)
+    /// are this shape.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(512)]
+    #[launch_contract(
+        domain = 1,
+        block = (512, 1, 1),
+        requires = (
+            n_sel.len() >= m,
+            list.len() >= m * width,
+            segs >= 1,
+            q.len() >= m * n_kv * 32 * 256,
+            kq.len() >= n_kv * ctx * 64,
+            kd.len() >= n_kv * ctx * 8,
+            vq.len() >= n_kv * ctx * 64,
+            vd.len() >= n_kv * ctx * 8,
+            part_v.len() >= m * n_kv * 32 * segs * 256,
+            part_ms.len() >= m * n_kv * 32 * segs * 2
+        )
+    )]
+    pub fn gqa_flash_seg_mma_256_p16x2_sel_q8(
+        q: &[f32],
+        kq: &[u32],
+        kd: &[u16],
+        vq: &[u32],
+        vd: &[u16],
+        list: &[u32],
+        n_sel: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        width: u32,
+        segs: u32,
+        seg_keys: u32,
+        m: u32,
+        fault: FaultSink,
+        part_v: DisjointSlice<f32>,
+        part_ms: DisjointSlice<f32>,
+    ) {
+        static mut QT: SharedArray<u32, { MMA_ROWS * MMA_ROW_W_256 }> = SharedArray::UNINIT;
+        static mut KT: SharedArray<u32, { KEY_TILE * MMA_ROW_W_256 }> = SharedArray::UNINIT;
+        static mut VS: SharedArray<u64, { KEY_TILE * ROW_QWORDS_256 }> = SharedArray::UNINIT;
+        static mut WS: SharedArray<f32, { PACK_16 * KEY_TILE }> = SharedArray::UNINIT;
+
+        let walk = Listed {
+            list,
+            width: width as usize,
+            fault,
+        };
+        // SAFETY: each `static mut` above is this block's own shared
+        // allocation, sized for HEAD_256 and PACK_16; the raw form reaches it
+        // without a reference. The launch contract is `seg_mma_ps`'s at
+        // HEAD_256 and two packs of PACK_16 heads per key head over the four
+        // Q8_0 planes, with the list's.
+        unsafe {
+            seg_mma_ps::<_, _, HEAD_256, QW_256, PACK_16, PAD_16>(
+                walk,
+                q,
+                Q8Kv { kq, kd, vq, vd },
+                n_sel,
+                scale,
+                n_kv,
+                ctx,
+                segs,
+                seg_keys,
+                m,
+                2,
+                part_v,
+                part_ms,
+                SharedArray::as_raw_mut_ptr(&raw mut QT),
+                SharedArray::as_raw_mut_ptr(&raw mut KT),
+                SharedArray::as_raw_mut_ptr(&raw mut VS),
+                SharedArray::as_raw_mut_ptr(&raw mut WS),
+            )
+        };
+    }
+
     /// Appends `m` tokens' key and value rows of one key head (`k`, `v`:
     /// `[m][256]` f32, token-major, as the projections' token-major output
     /// holds them) to the Q8_0 planes at cache row `pos[t]`: block `t` is
@@ -8193,9 +8284,10 @@ pub(crate) fn check_listed_256(
 /// [`PACK_8`] and [`PACK_12`] query heads in one block.
 const SEL_GROUPS: [usize; 2] = [PACK_8, PACK_12];
 
-/// The one group [`FlashGqaKernels::enqueue_pass_256_p16_sel`] serves:
-/// [`PACK_16`], Mistral 5's 16 query heads of 256 on one key head.
-const SEL_GROUPS_P16: [usize; 1] = [PACK_16];
+/// The groups [`FlashGqaKernels::enqueue_pass_256_p16_sel`] serves:
+/// [`PACK_16`] and [`PACK_16X2`], Mistral 5's 16 (Nano) and 32 (Flash) query
+/// heads of 256 on one key head.
+const SEL_GROUPS_P16: [usize; 2] = [PACK_16, PACK_16X2];
 
 /// [`check_listed_256`] over the groups `groups` a launch serves.
 fn check_listed_256_groups(
@@ -9015,7 +9107,9 @@ impl FlashGqaKernels {
     /// [`FlashGqaKernels::enqueue_pass_256_p12_sel`] at one key head's
     /// [`PACK_16`] query heads: `n_head` must be `args.attn.n_kv · 16`
     /// ([`PACK_16`] warps filling the 16-row `mma` tile: Mistral 5's 16 heads
-    /// of 256 on one key head; refused by name otherwise). The segment pass
+    /// of 256 on one key head) or, over a q8_0 cache alone, `args.attn.n_kv ·
+    /// 32` (two packs a key head, `gqa_flash_seg_mma_256_p16x2_sel_q8`: a grid
+    /// of twice the blocks in the same launch); refused by name otherwise. The segment pass
     /// `gqa_flash_seg_mma_256_p16_sel` (or `_q8` over a q8_0 cache) and
     /// `gqa_flash_merge_256` over the lists: two launches, with that launch's
     /// partials, faults and gate. Asynchronous, allocation-free, capturable.
@@ -9067,7 +9161,8 @@ impl FlashGqaKernels {
         } = attn;
         check_sel_partials(what, (&*part_v, &*part_ms, gate), (m, n_head, width))?;
         let group = n_head / n_kv;
-        let grid = launch_u32(what, "grid", m * n_kv * segs)?;
+        let packs = if group == PACK_16X2 { 2 } else { 1 };
+        let grid = launch_u32(what, "grid", m * n_kv * packs * segs)?;
         let n_kv = launch_u32(what, "n_kv", n_kv)?;
         let ctx = launch_u32(what, "ctx", ctx)?;
         let width = launch_u32(what, "width", width)?;
@@ -9075,6 +9170,22 @@ impl FlashGqaKernels {
         let seg_keys = launch_u32(what, "seg_keys", SEG_KEYS)?;
         let m = launch_u32(what, "m", m)?;
         match (group, kv) {
+            (PACK_16X2, CachePlanes::Q8 { kq, kd, vq, vd }) => {
+                let cfg = LaunchConfig1D::new(grid, THREADS_P16_U32, 0);
+                let prep = self
+                    .module
+                    .prepare_gqa_flash_seg_mma_256_p16x2_sel_q8(cfg)?;
+                self.module.gqa_flash_seg_mma_256_p16x2_sel_q8(
+                    stream, &prep, q, kq, kd, vq, vd, list, n_sel, scale, n_kv, ctx, width, segs,
+                    seg_keys, m, fault, part_v, part_ms,
+                )?;
+            }
+            (PACK_16X2, _) => {
+                return Err(GpuError::shape(
+                    what,
+                    format!("{group} heads a key head over a cache that is not q8_0"),
+                ));
+            }
             (PACK_12, CachePlanes::F16 { kc, vc }) => {
                 let cfg = LaunchConfig1D::new(grid, THREADS_P12_U32, 0);
                 let prep = self.module.prepare_gqa_flash_seg_mma_256_p12_sel(cfg)?;
@@ -9261,7 +9372,9 @@ impl FlashGqaKernels {
                     part_ms,
                 )?;
             }
-            _ => unreachable!("check_listed_256_groups admitted only PACK_8, PACK_12 and PACK_16"),
+            _ => unreachable!(
+                "check_listed_256_groups admitted only PACK_8, PACK_12, PACK_16 and PACK_16X2"
+            ),
         }
         self.merge_256_sel(
             stream,

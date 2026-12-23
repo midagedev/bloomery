@@ -34,6 +34,36 @@ pub enum BiasSpace {
     Logit,
 }
 
+impl BiasSpace {
+    /// The space the header's `expert_bias_space` and the params' `router_bias_space` spell `name`.
+    #[must_use]
+    pub fn of(name: &str) -> Option<BiasSpace> {
+        match name {
+            "score" => Some(BiasSpace::Score),
+            "logit" => Some(BiasSpace::Logit),
+            _ => None,
+        }
+    }
+
+    /// [`BiasSpace::of`]'s word.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            BiasSpace::Score => "score",
+            BiasSpace::Logit => "logit",
+        }
+    }
+
+    /// The selection key of an expert of router logit `logit` and bias `bias`.
+    #[must_use]
+    pub fn key(self, logit: f32, bias: f32) -> f32 {
+        match self {
+            BiasSpace::Score => sigmoid(logit) + bias,
+            BiasSpace::Logit => logit + bias,
+        }
+    }
+}
+
 /// The shapes and scalars of one MoE block (`params.json` `moe` and `dim`, `norm_eps`, `squared_relu_tanh_clamp_scale`).
 #[derive(Clone, Copy, Debug)]
 pub struct MoeSpec {
@@ -107,10 +137,7 @@ pub fn route(spec: &MoeSpec, logits: &[f32], biases: Option<&[f32]>) -> Result<P
         .enumerate()
         .map(|(e, &l)| match biases {
             None => sigmoid(l),
-            Some(b) => match spec.bias_space {
-                BiasSpace::Score => sigmoid(l) + b[e],
-                BiasSpace::Logit => l + b[e],
-            },
+            Some(b) => spec.bias_space.key(l, b[e]),
         })
         .collect();
     let n = u32::try_from(spec.n_experts).map_err(|_| RefError::Spec {

@@ -7,7 +7,8 @@ alone (no map code), for the unit test that holds the map to them.
 Rules (the BF16 tensors that stay BF16 are those the map reads as matrices with no Q8_0 rewrite):
 a U8 expert weight is MXFP4, 17 bytes a 32 values; a BF16 weight with a `qscale_weight` beside it
 is MXFP8, 33 bytes a 32 values, and so are the delta-product mixers' seven matrices, the decay and
-beta projections among them, which the map fits to MXFP8; the embedding, the head, the routers, the
+beta projections among them, which the map fits to MXFP8; in a folder with no `qscale_weight` at
+all the attention, the shared experts, the dense blocks and the draft's join are fitted too; the embedding, the head, the routers, the
 indexer's key and weights projections and the latent projections stay BF16; everything else the
 trunk holds is F32. The vision tower is skipped.
 """
@@ -25,6 +26,10 @@ bf16_stems = (
     ".indexer.wk.weight", ".indexer.weights_proj.weight",
     ".routed_expert_down_proj.weight", ".routed_expert_up_proj.weight",
 )
+plain = not any(n.endswith(".qscale_weight") for n in t)
+trained = re.compile(
+    r"(\.attention\.(wq|wk|wv|wo)|\.indexer\.wq_b|\.shared_experts\.w[12]|\.ffn\.ffn\.w[12]|^mtp_linear)\.weight$"
+)
 by_type, skipped, scaled, fitted = Counter(), 0, 0, 0
 for name, (dtype, shape, nbytes, _shard) in t.items():
     n = 1
@@ -39,6 +44,9 @@ for name, (dtype, shape, nbytes, _shard) in t.items():
     elif dtype == "BF16" and name.removesuffix(".weight") + ".qscale_weight" in t:
         by_type["MXFP8"] += n // 32 * 33
         scaled += n
+    elif plain and trained.search(name):
+        by_type["MXFP8"] += n // 32 * 33
+        fitted += n
     elif name in ("tok_embeddings.weight", "output.weight") or name.endswith(bf16_stems):
         by_type["BF16"] += n * 2
     elif name.rsplit(".attention.", 1)[0] in gdp_layers and re.search(

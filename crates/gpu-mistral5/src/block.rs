@@ -24,7 +24,9 @@
 //!    up-projection. Its output and the shared expert's are the next front's pending write.
 //!
 //! So an `E` block is 13 launches at `m` = 1 beside its mixer (1 + 1 + 1 + 4 + 1 + 3 + 1 + 1), a
-//! dense block 5, a no-FFN block 1, and the readout 1. A placement with a host expert tier records
+//! dense block 5, a no-FFN block 1, and the readout 1. An `E` block without a shortcut
+//! ([`MoeSites::shortcut`] `None`, a next-token block) runs its router, latent projection and card
+//! experts on the FFN row, after the back, in the same launches. A placement with a host expert tier records
 //! an event after the front, hands the routed inputs to the host, and makes the stream wait on the
 //! host's rows before the join; nothing else in the block waits on it.
 
@@ -62,8 +64,10 @@ pub struct WriterIn<'a> {
 /// An `E` sublayer's sites, by the names of their resident weights, and its small vectors.
 #[derive(Clone, Copy, Debug)]
 pub struct MoeSites<'a> {
-    /// The shortcut pre-norm's reader (`shortcut_reader`, `shortcut_norm`).
-    pub shortcut: ReaderIn<'a>,
+    /// The shortcut pre-norm's reader (`shortcut_reader`, `shortcut_norm`): the routed branch reads
+    /// the block-start streams through it, ahead of the mixer. `None`: the block has none, and the
+    /// routed branch reads the FFN's normed row, after the block's back.
+    pub shortcut: Option<ReaderIn<'a>>,
     /// `gate.weight`, `[N_EXPERT][dim]`, resident as F32.
     pub gate: &'a str,
     /// `router_biases`, [`N_EXPERT`] values (zeros where the checkpoint has none).
@@ -159,7 +163,7 @@ impl ReadPlan {
 }
 
 struct MoePlan {
-    shortcut: ReadPlan,
+    shortcut: Option<ReadPlan>,
     gate: String,
     bias: DeviceBuffer<f32>,
     down_proj: String,
@@ -420,7 +424,10 @@ impl Program {
                             }
                             ff_max = ff_max.max(moe.shared_ff);
                             KindPlan::Moe(Box::new(MoePlan {
-                                shortcut: read(&mut coef, "shortcut_norm", s.shortcut)?,
+                                shortcut: match s.shortcut {
+                                    Some(r) => Some(read(&mut coef, "shortcut_norm", r)?),
+                                    None => None,
+                                },
                                 gate: s.gate.to_owned(),
                                 bias: upload(gpu, "router_biases", s.bias, N_EXPERT)?,
                                 down_proj: s.down_proj.to_owned(),
@@ -704,7 +711,10 @@ impl Program {
             write,
             streams,
             (plan.attn_read.read(), mixer_in),
-            (moe.map(|p| p.shortcut.read()), shortcut),
+            (
+                moe.and_then(|p| p.shortcut.as_ref()).map(ReadPlan::read),
+                shortcut,
+            ),
             fault,
         )?;
         self.stage = Stage {
@@ -717,7 +727,9 @@ impl Program {
     }
 
     /// Enqueue the routed branch's inputs of block `b` after its boundary: for an `E` block the
-    /// router on the shortcut row and the latent down-projection, for another nothing.
+    /// router on the shortcut row and the latent down-projection, for another nothing. An `E` block
+    /// without a shortcut reads the FFN's normed row there, so its routed inputs come after its
+    /// back; before it they are refused by name.
     pub fn enqueue_route(&mut self, gpu: &Gpu, w: &Weights, b: usize) -> Result<(), GpuError> {
         if self.stage.block != Some(b) || !self.stage.front {
             return Err(order(b, "the routed inputs after the block's boundary"));
@@ -729,16 +741,28 @@ impl Program {
         let fault = gpu.layer_sink(b)?;
         {
             let p = moe_plan(&self.blocks, b)?;
+            if p.shortcut.is_none() && !self.stage.back {
+                return Err(order(
+                    b,
+                    "the routed inputs of a block without a shortcut after its back",
+                ));
+            }
             let gate = w.f32_tensor(WHAT, &p.gate)?;
             let bias = (&p.bias, self.moe.space);
             let Bufs {
                 shortcut,
+                ffn_in,
                 logits,
                 ids,
                 weights,
                 latent,
                 ..
             } = &mut self.bufs;
+            let shortcut = if p.shortcut.is_some() {
+                &*shortcut
+            } else {
+                &*ffn_in
+            };
             if m <= ROUTE_ROWS {
                 self.k.route.enqueue(
                     gpu.stream(),
@@ -1139,14 +1163,21 @@ impl Program {
         embed: Option<&DeviceBuffer<f32>>,
         mixer: &mut dyn Mixer,
     ) -> Result<(), GpuError> {
-        self.enqueue_front(gpu, w, b, embed)?;
+        self.enqueue_boundary(gpu, b, embed)?;
         let moe = self.is_moe(b);
-        if moe {
+        // The routed branch runs ahead of the mixer where a shortcut feeds it, else after the back.
+        let ahead = moe && moe_plan(&self.blocks, b)?.shortcut.is_some();
+        if ahead {
+            self.enqueue_route(gpu, w, b)?;
             self.enqueue_card_experts(gpu, w, b, N_EXPERT)?;
         }
         self.enqueue_mixer(gpu, b, mixer)?;
         if self.blocks[b].ffn.is_some() {
             self.enqueue_back(gpu, w, b)?;
+        }
+        if moe && !ahead {
+            self.enqueue_route(gpu, w, b)?;
+            self.enqueue_card_experts(gpu, w, b, N_EXPERT)?;
         }
         if moe {
             self.enqueue_join(gpu, w, b, None, N_EXPERT)?;

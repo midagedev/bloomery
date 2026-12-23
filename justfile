@@ -325,8 +325,8 @@ affected BASE='origin/main' *ARGS:
 # Mistral 5 Nano's `*` sublayer on the card (gate_mistral5_attn's doc): the 4-head FP8 indexer (key append, score, top-k) and the sparse MQA attention over
 # the listed rows, q8_0 K/V planes, at Nano's shapes with the hidden size cut to 64, against the host layer `model::arch::mistral5::attn` run live over the
 # fixture's seeded rows: the e4m3 codec and scale tables, the index-key rows' digest, the q8_0 planes, the step form and the prompt form at the fixture's
-# rows (scores, list, attention, output), the token's own projections on the card, the f16 planes' entry, the faults. [predicted wall: the run ~5 s
-# (host rule ~2 s, ~900 launches), ~4 min incremental build; no timing lease]
+# rows (scores, list, attention, output), the token's own projections on the card, the f16 planes' entry, the faults; then the Flash's heads (32 query
+# heads in two packs, 8 index heads) over the same rows, its clauses named `flash ...`. [measured: the run 5 to 65 s over five runs; no timing lease]
 gate-gpu-mistral5-attn:
     ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_mistral5_attn && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_attn'
 
@@ -2413,7 +2413,8 @@ gate-gpu-linear *ARGS:
 # gated group norm) at Nano's M-layer shape on one synthetic BF16 layer, no model file, against the host reference
 # model::arch::mistral5::gdp: passes of 1, 4, 64 and 300 tokens and 300 as 7+100+1+192 chained calls (every tap and both
 # states within the derived bands, the split and four one-token steps bit for bit the one call), the layer through the BF16
-# dense site, planted faults, launcher refusals, no local depot.
+# dense site, planted faults, launcher refusals, no local depot; then the passes and the layer at the Flash's shape (dim 5,632, 40
+# heads, a decay floor of -20 that binds on part of the rows).
 gate-gpu-mistral5-gdp:
     ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5 --release --bin gate_mistral5_gdp && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_gdp'
 
@@ -5841,7 +5842,8 @@ gate-gpu-ergo-attn:
 # Mistral 5's card blocks (gate_mistral5_block's doc): the wide residual's boundaries, the keyed sigmoid router at 512/10, the
 # latent routed experts through the common relu² card leg with the clamped square, the shared expert and the dense sublayer, on a
 # three-block stack of seeded weights with a stand-in mixer, against the host reference (model::arch::mistral5) at m = 1, 4 and
-# 64 and both residual precisions; the early hand-off clause and the wide boundary at Nano's and Flash's widths. Seeded weights,
+# 64 and both residual precisions; the early hand-off clause and the wide boundary at Nano's and Flash's widths; the MoE block
+# without a shortcut (the Flash's next-token block), routed from the FFN's normed row. Seeded weights,
 # no reference set: no tier. One card (any idle one).
 gate-gpu-mistral5-block:
     ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5 --release --bin gate_mistral5_block && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_block'
@@ -5863,8 +5865,11 @@ gate-gpu-mistral5-lib:
 # decode steps against the reference's frozen taps (refset taps-mistral5), free and teacher-forced routes, the captured graph bit
 # for bit the eager pass, steps against one pass, the activation path measured on the acts-off taps, and FAIL-first on the
 # reference's four mutants and a dropped state carry. Fixture tier only. One card (any idle one).
-gate-gpu-mistral5-body:
-    ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-mistral5-body && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_body && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_body'
+# Then the Flash's shapes (shared/mistral5_flash.rs): the folder mistral5-flash under the fixture root against the host forward run
+# live, its next-token block's drafts, and FAIL-first on the bias space, the query heads and the index heads; ARM=flash runs it
+# alone. The folder comes from tools/ref/mistral5/cut.py (its usage has the command) or synth_flash.py (seeded weights).
+gate-gpu-mistral5-body ARM='':
+    ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-mistral5-body && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_body && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_body {{ARM}}'
 
 # The Mistral 5 prompt stream's `admit` (gpu-mistral5's body stream) on the cut fixture written as one GGUF file and placed
 # half on the host, against the stream off (gate_mistral5_stream's doc). Fixture tier only.

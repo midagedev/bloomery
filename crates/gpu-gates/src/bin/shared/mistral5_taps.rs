@@ -9,6 +9,11 @@ use bloomery_gpu::GpuModel;
 use bloomery_gpu_gates::{GateError, verdict};
 use bloomery_gpu_mistral5::body::Body;
 
+/// The larger of `m` and a distance; `f64::max` drops a NaN, so a value with no distance is infinitely far.
+fn farther(m: f64, d: f64) -> f64 {
+    if d.is_nan() { f64::INFINITY } else { m.max(d) }
+}
+
 /// `max |a - b| / max |b|` and `|a - b|_2 / |b|_2`; rows of two lengths are infinitely apart.
 pub fn rel(a: &[f32], b: &[f32]) -> (f64, f64) {
     if a.len() != b.len() {
@@ -17,7 +22,7 @@ pub fn rel(a: &[f32], b: &[f32]) -> (f64, f64) {
     let (mut dmax, mut bmax, mut d2, mut b2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     for (&x, &y) in a.iter().zip(b) {
         let d = f64::from(x) - f64::from(y);
-        dmax = dmax.max(d.abs());
+        dmax = farther(dmax, d.abs());
         bmax = bmax.max(f64::from(y).abs());
         d2 += d * d;
         b2 += f64::from(y) * f64::from(y);
@@ -50,7 +55,7 @@ pub fn bits(a: &[f32], b: &[f32]) -> (bool, f64) {
         .iter()
         .zip(b)
         .map(|(x, y)| f64::from((x - y).abs()))
-        .fold(0.0, f64::max);
+        .fold(0.0, farther);
     (same, d)
 }
 
@@ -62,7 +67,7 @@ pub fn max_abs(a: &[f32], b: &[f32]) -> f64 {
     a.iter()
         .zip(b)
         .map(|(x, y)| f64::from((x - y).abs()))
-        .fold(0.0, f64::max)
+        .fold(0.0, farther)
 }
 
 /// The clause ledger.

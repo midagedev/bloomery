@@ -56,8 +56,8 @@ use std::ops::Range;
 
 use crate::block::{BlockIn, FfnIn, FfnSites, MoeSites, Program, ReaderIn, WriterIn};
 use crate::mixer::{
-    CONV_TAPS, Dims, INDEX_DIM, LayerIn, MixerCall, Mixers, WordsAt, attn_qkv, gdp_in, gdp_shape,
-    indexer_kw,
+    ATTN_HEADS, CONV_TAPS, Dims, INDEX_DIM, INDEX_HEADS, LayerIn, MixerCall, Mixers, WordsAt,
+    attn_qkv, gdp_in, gdp_shape, indexer_kw,
 };
 use crate::moe::{MoeSpec, N_EXPERT, N_USED};
 use crate::wide::WideSpec;
@@ -280,6 +280,14 @@ struct MoeVecs {
     latent_norm: Vec<f32>,
 }
 
+/// The header's bias space as the card's routers name it.
+pub(crate) fn card_space(space: model::arch::mistral5::moe::BiasSpace) -> BiasSpace {
+    match space {
+        model::arch::mistral5::moe::BiasSpace::Score => BiasSpace::Score,
+        model::arch::mistral5::moe::BiasSpace::Logit => BiasSpace::Logit,
+    }
+}
+
 /// The block's names of a stem.
 fn blk(b: usize, stem: &str) -> String {
     names::block_tensor(b, stem)
@@ -385,15 +393,15 @@ impl Body {
         }
         if hp.attn.n_kv != 1
             || hp.attn.head_dim != bloomery_gpu::flash_gqa::HEAD_256
-            || hp.attn.n_head != crate::mixer::ATTN_HEADS
+            || !ATTN_HEADS.contains(&hp.attn.n_head)
             || hp.attn.indexer.dim != INDEX_DIM
-            || hp.attn.indexer.n_head != bloomery_gpu::indexer_fp8::HEADS_M5
+            || !INDEX_HEADS.contains(&hp.attn.indexer.n_head)
         {
             return Err(GpuError::shape(
                 WHAT,
                 format!(
                     "attention of {} heads of {} on {} key heads, an indexer of {} heads of {}; the \
-                     card runs 16 of 256 on 1, and 4 of 128",
+                     card runs {ATTN_HEADS:?} of 256 on 1, and {INDEX_HEADS:?} of {INDEX_DIM}",
                     hp.attn.n_head,
                     hp.attn.head_dim,
                     hp.attn.n_kv,
@@ -537,10 +545,10 @@ impl Body {
                                 ff: hp.dense_ff,
                             },
                             Some(m) => FfnSites::Moe(MoeSites {
-                                shortcut: ReaderIn {
+                                shortcut: Some(ReaderIn {
                                     read_logit: &m.short_read,
                                     norm: &m.short_norm,
-                                },
+                                }),
                                 gate: &s[2],
                                 bias: &m.bias,
                                 down_proj: &s[3],
@@ -562,7 +570,8 @@ impl Body {
             streams: hp.wide.streams,
             eps: hp.rms_eps,
             max_forget: hp.wide.max_forget,
-            // Nano's streams are bf16 (no `residual_in_fp32` in its config).
+            // The streams are bf16: neither release's config names `residual_in_fp32`, whose default
+            // in the reference is false.
             bf16: true,
         };
         let moe = MoeSpec {
@@ -572,7 +581,7 @@ impl Body {
             routed_scale: hp.moe.routed_scale,
             clamp_scale: hp.clamp_scale,
             eps: hp.rms_eps,
-            space: BiasSpace::Score,
+            space: card_space(hp.moe.bias_space),
         };
         let prog = Program::load(
             gpu,
@@ -589,6 +598,9 @@ impl Body {
             dim: d,
             gdp: shape,
             gdp_eps: hp.rms_eps,
+            gdp_floor: hp.gdp.decay_floor,
+            attn_heads: hp.attn.n_head,
+            index_heads: hp.attn.indexer.n_head,
             index_eps: hp.attn.indexer.eps,
             top_k: hp.attn.indexer.top_k,
         };
