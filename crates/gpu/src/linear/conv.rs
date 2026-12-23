@@ -122,6 +122,12 @@ unsafe fn conv_channel(xs: [f32; 4], w: &[f32], c: usize, ok: &mut bool) -> f32 
             *w.get_unchecked(4 * c + 3),
         ]
     };
+    conv_channel_of(xs, wv, ok)
+}
+
+/// [`conv_channel`] over the channel's four weights `wv`.
+#[inline(always)]
+pub(super) fn conv_channel_of(xs: [f32; 4], wv: [f32; 4], ok: &mut bool) -> f32 {
     let mut acc = mul_rn_f32(xs[0], wv[0]);
     acc = fma_rn_f32(xs[1], wv[1], acc);
     acc = fma_rn_f32(xs[2], wv[2], acc);
@@ -139,7 +145,14 @@ unsafe fn conv_channel(xs: [f32; 4], w: &[f32], c: usize, ok: &mut bool) -> f32 
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-fn head_norm(vals: &mut [f32; 4], sumsq: f64, hp: usize, n_k: usize, eps: f32, ok: &mut bool) {
+pub(super) fn head_norm(
+    vals: &mut [f32; 4],
+    sumsq: f64,
+    hp: usize,
+    n_k: usize,
+    eps: f32,
+    ok: &mut bool,
+) {
     if hp < 2 * n_k {
         let mut acc = sumsq;
         acc += warp::shuffle_xor_f64(acc, 16);
@@ -449,7 +462,7 @@ struct PrepInputs<'a, X> {
 /// One decay (module doc) under the gate `GATE`, each product rounded on its
 /// own; [`kda_decay_host`] is the same operations.
 #[inline(always)]
-fn kda_decay<const GATE: u32>(f: f32, dt: f32, sa: f32, lb: f32) -> f32 {
+pub(super) fn kda_decay<const GATE: u32>(f: f32, dt: f32, sa: f32, lb: f32) -> f32 {
     const { assert!(GATE == KDA_GATE_SIGMOID || GATE == KDA_GATE_SOFTPLUS) };
     if GATE == KDA_GATE_SIGMOID {
         let r = mul_rn_f32(f + dt, sa);
@@ -461,7 +474,7 @@ fn kda_decay<const GATE: u32>(f: f32, dt: f32, sa: f32, lb: f32) -> f32 {
 
 /// One head's β (module doc) with the scale `BETA`.
 #[inline(always)]
-fn kda_beta<const BETA: u32>(b: f32) -> f32 {
+pub(super) fn kda_beta<const BETA: u32>(b: f32) -> f32 {
     const { assert!(BETA == KDA_BETA_X1 || BETA == KDA_BETA_X2) };
     if BETA == KDA_BETA_X1 {
         sigmoid(b)

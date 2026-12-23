@@ -582,7 +582,8 @@ mod tests {
             1..=2,
         )
         .expect("a head");
-        assert_eq!(row.bytes(), 549_900);
+        // PIN(2026-12-23): 549,900 and the one-row argmax's key and ticket, 2·8 B.
+        assert_eq!(row.bytes(), 549_916);
     }
 
     /// A plan refused by the K/V pages past the host's room reads as a short host, so a set

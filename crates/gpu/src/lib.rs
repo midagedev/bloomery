@@ -30,6 +30,7 @@ use cuda_host::cuda_module;
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub mod arch;
+pub mod argmax_spread;
 pub mod attention_h128;
 mod attention_h128_ring;
 pub mod attn_res;
@@ -47,6 +48,7 @@ pub mod card_slots;
 pub mod checkpoint;
 pub mod compress;
 pub mod cores;
+pub mod dense_join;
 pub mod device;
 pub mod draft;
 pub mod draft_taps;
@@ -3761,8 +3763,21 @@ impl Gpu {
         cols: usize,
         layer: usize,
     ) -> Result<(), GpuError> {
+        self.enqueue_quantize_q8_1_cols_on(&self.stream, x, act, cols, layer)
+    }
+
+    /// [`Gpu::enqueue_quantize_q8_1_cols`] on `stream`, ordered by the caller
+    /// before its readers.
+    pub fn enqueue_quantize_q8_1_cols_on(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<f32>,
+        act: &mut Q8Act,
+        cols: usize,
+        layer: usize,
+    ) -> Result<(), GpuError> {
         let sink = self.layer_sink(layer)?;
-        self.quantize_q8_1_cols_at(x, 0, act, cols, sink)
+        self.quantize_q8_1_cols_at_(stream, x, 0, act, cols, false, sink)
     }
 
     /// The launcher of `q3k_quantize_q8_1` into a [`Q8Act`], raising into

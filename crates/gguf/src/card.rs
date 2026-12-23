@@ -429,19 +429,19 @@ const DENSE_TYPE: [GgmlType; DENSE_SPAN] = {
 /// `Head::enqueue`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeadEntry {
-    /// The q8_1 quantizer, `Gpu::enqueue_gemv_q6k`, then `argmax_fault`.
+    /// The q8_1 quantizer, `Gpu::enqueue_gemv_q6k`, then `argmax_spread_fault`.
     Q6k,
-    /// The q8_1 quantizer, `Gpu::enqueue_gemv_q4k`, then `argmax_fault`.
+    /// The q8_1 quantizer, `Gpu::enqueue_gemv_q4k`, then `argmax_spread_fault`.
     Q4k,
     /// `Q8F32Kernels::enqueue_q8_0_gemv` over the q8f32 planes and the normed
-    /// f32 rows, then `argmax_finite_fault`.
+    /// f32 rows, then `argmax_spread_finite_fault`.
     Q8_0,
     /// `Q8F32Kernels::enqueue_bf16_gemv` over BF16 words and normed f32 rows,
-    /// then `argmax_finite_fault`.
+    /// then `argmax_spread_finite_fault`.
     Bf16,
     /// The q8_1 quantizer, the `_sel` Q5_K gemv over the matrix as one expert
     /// (`QuantSelKernels::enqueue_gemv_q5k_sel`, a slot each of the `m`
-    /// rows), then `argmax_fault`; past one row the sel gemv's token-major
+    /// rows), then `argmax_spread_fault`; past one row the sel gemv's token-major
     /// logits are copied into the layout the rows' argmax reads
     /// (`token_major::TokenMajor`).
     Q5k,
@@ -449,7 +449,7 @@ pub enum HeadEntry {
     /// (`site::kgemv` over the q8_1 rows, or `site::nvfp4_sel32_gemv` over the
     /// `Q8Blocks32` rows at a width that is no multiple of 256: [`SiteEntry::reads_at`]),
     /// its token-major logits copied into the layout the rows' argmax reads
-    /// past one row (`token_major::TokenMajor`), then `argmax_fault`.
+    /// past one row (`token_major::TokenMajor`), then `argmax_spread_fault`.
     Nvfp4,
 }
 

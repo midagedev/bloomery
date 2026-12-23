@@ -11,12 +11,15 @@
 //!
 //! - (s) the captured step and the captured verifies of 2, 4 and 8 rows hold the launches the
 //!   header counts ([`Narrow::ran`]): every dense site, three a mix, a router over the pairs behind
-//!   each feed-forward mix, and as many nodes as the f32 arm's with the arm's packings.
+//!   each feed-forward mix, and as many nodes as the header's shape says of either arm
+//!   (`Shape::folds`).
 //! - (l) every dense launch of the steps is the f64 product of its own BF16 operands
 //!   ([`narrow38::launches_hold`]).
 //! - (v) a verify of 2, 4 and 8 rows, kept whole, gives every row's token and logits and the two
 //!   steps after it bit for bit as the steps of those rows; so does one pass of two slots' four
 //!   rows each, after different prefixes, against each slot's own steps.
+//! - (p) a prompt pass of one row that reads no head leaves the target's streams a step of that id
+//!   leaves, where a draft and a checkpoint read them.
 //! - (r) the arm's logits are not the f32 arm's, and turned off the f32 arm's bits are back.
 
 #[cfg(feature = "gpu")]
@@ -48,15 +51,17 @@ mod qwen38_open;
 mod gate {
     use crate::narrow38::{self, Narrow};
     use crate::qwen38_open::{Open38, open_split};
-    use bloomery_gpu::arch::qwen3moe::Qwen38Model;
+    use bloomery_gpu::arch::qwen3moe::{Prompt38, Qwen38Model, TargetRows};
     use bloomery_gpu::host::PassKind;
     use bloomery_gpu::host::swap::Residency;
     use bloomery_gpu::kv_format::KvQ8;
     use bloomery_gpu::model::StepMode;
+    use bloomery_gpu_gates::q38_fixture::Shape;
     use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path, tier, verdict};
     use bloomery_levers::{CARD_BUDGET, KvHost};
     use gguf::Split;
     use model::arch::qwen35moe::place::{Experts, PlanInputs};
+    use runtime::prompt::CallEnd;
     use runtime::swaprule::KeptRows;
 
     /// Cache rows: the clauses' positions, with room.
@@ -97,8 +102,19 @@ mod gate {
         steps(m, from..from + rows + AFTER)
     }
 
-    /// (v)'s verify of `T` rows after [`PREFIX`] steps, against the steps, and (s)'s of its graph.
-    fn verify<const T: usize>(m: &mut Qwen38Model, n: Narrow) -> Result<bool, GateError> {
+    /// The launches of a walk that holds `served` with every layer's host leg and card leg, on this
+    /// gate's plan, which puts every expert on the card: less each layer's go, wait and card sum,
+    /// and the shared add of a layer whose down runs it (`Folds::downs`).
+    fn own_launches(shape: &Shape, served: usize) -> usize {
+        served - shape.memops() - shape.n_layer - shape.folds.downs.len()
+    }
+
+    /// (v)'s verify of `T` rows after [`PREFIX`] steps, against the steps, and (s)'s of its graph,
+    /// which holds `want_nodes`.
+    fn verify<const T: usize>(
+        m: &mut Qwen38Model,
+        (n, want_nodes): (Narrow, usize),
+    ) -> Result<bool, GateError> {
         let want = want(m, PREFIX, T)?;
         let nodes = m.capture_rows::<T>()?;
         let counted = m.body("verify")?.verify_launches(T);
@@ -115,11 +131,13 @@ mod gate {
         got.extend(steps(m, PREFIX + T..PREFIX + T + AFTER)?);
         let rows = same(&got[..T].to_vec(), &want[..T].to_vec());
         let after = same(&got, &want);
-        ok &= rows && after && nodes == counted;
+        let structure = nodes == counted && nodes == want_nodes;
+        ok &= rows && after && structure;
         println!(
             "verify T={T}: every row's token and logits bit for bit the steps' {rows}, and the \
-             {AFTER} steps after {after}; graph_nodes={nodes} (the program counts {counted}) {}",
-            verdict(rows && after && nodes == counted)
+             {AFTER} steps after {after}; graph_nodes={nodes} (want {want_nodes}; the program counts \
+             {counted}) {}",
+            verdict(rows && after && structure)
         );
         Ok(ok)
     }
@@ -178,6 +196,35 @@ mod gate {
         Ok(ok)
     }
 
+    /// (p): the first id's row and the row after [`PREFIX`] steps.
+    fn headless(m: &mut Qwen38Model) -> Result<bool, GateError> {
+        let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        let mut ok = true;
+        for at in [0, PREFIX] {
+            m.reset()?;
+            steps(m, 0..=at)?;
+            let want = bits(m.target_streams(TargetRows::Step, 1)?);
+            m.reset()?;
+            steps(m, 0..at)?;
+            let mut got = Vec::new();
+            let mut sink = |m: &mut Qwen38Model, walk: TargetRows, _: u32, rows: usize| {
+                got = m.target_streams(walk, rows)?;
+                Ok(())
+            };
+            m.prompt38_call(&[id(at)], Prompt38::Pass, CallEnd::Unread, Some(&mut sink))?;
+            let got = bits(got);
+            let same = !got.is_empty() && got == want;
+            ok &= same;
+            println!(
+                "a one-row pass with no head at position {at}: its streams bit for bit the step's \
+                 {same} {}",
+                verdict(same)
+            );
+        }
+        m.reset()?;
+        Ok(ok)
+    }
+
     pub fn run() -> Result<(), GateError> {
         let levers = bloomery_levers::at_main(&[CARD_BUDGET])?;
         let path = ref_model_path()?;
@@ -215,19 +262,35 @@ mod gate {
 
         let wide = want(&mut m, PREFIX, ROWS)?;
         let wide_nodes = m.capture_step()?;
+        let folds = &shape.folds;
+        let want_wide =
+            own_launches(&shape, shape.nodes_decode_card(shape.n_layer)) - folds.routes.len();
+        println!(
+            "f32 step: graph_nodes={wide_nodes} (want {want_wide}: {folds:?}) {}",
+            verdict(wide_nodes == want_wide)
+        );
+        let streams = headless(&mut m)?;
+        // The f32 arm's step folds a mix's norm into its down, runs a selecting layer's input sites
+        // as one launch and routes in its gate·up; the narrow arm's does none of the three.
+        let own = want_wide + folds.enters + folds.joined + folds.routes.len();
         m.set_narrow(true)?;
         let narrow = want(&mut m, PREFIX, ROWS)?;
         let nodes = m.capture_step()?;
-        let mut ok = n.ran("step", &m.step_graph_nodes()?) && nodes == n.nodes(wide_nodes);
+        let mut ok = n.ran("step", &m.step_graph_nodes()?)
+            && nodes == n.nodes(own)
+            && wide_nodes == want_wide;
         println!(
-            "narrow step: graph_nodes={nodes} (want the f32 arm's {wide_nodes} and {} packings) {}",
+            "narrow step: graph_nodes={nodes} (want the f32 arm's {wide_nodes}, {} launches it \
+             folds alone and {} packings) {}",
+            own - wide_nodes,
             n.packs,
-            verdict(nodes == n.nodes(wide_nodes))
+            verdict(nodes == n.nodes(own))
         );
         ok &= launches(&mut m, &file)?;
-        ok &= verify::<2>(&mut m, n)?;
-        ok &= verify::<4>(&mut m, n)?;
-        ok &= verify::<ROWS>(&mut m, n)?;
+        let want_verify = n.nodes(own_launches(&shape, shape.nodes_verify_card(shape.n_layer)));
+        ok &= verify::<2>(&mut m, (n, want_verify))?;
+        ok &= verify::<4>(&mut m, (n, want_verify))?;
+        ok &= verify::<ROWS>(&mut m, (n, want_verify))?;
         ok &= two_slots(&mut m)?;
         let ran = narrow
             .iter()
@@ -235,7 +298,7 @@ mod gate {
             .all(|((_, a), (_, b))| a.iter().zip(b).any(|(x, y)| x.to_bits() != y.to_bits()));
         m.set_narrow(false)?;
         let back = same(&want(&mut m, PREFIX, ROWS)?, &wide);
-        ok &= ran && back;
+        ok &= ran && back && streams;
         println!(
             "narrow arm: every position's logits differ from the f32 arm's={ran}, off again the \
              f32 arm's bits={back} {}",

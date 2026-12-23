@@ -1,0 +1,17 @@
+# q4dec-enter: a drafted window's mix norm folded into its down (`hc_narrow_enter_4x2048`: every block norms the streams it reads, all columns'
+# values asked for at once), over the kept set with the many-block argmax and the rows read before the launch (Qwen4-35B-A3B, DFlash 2).
+# [derived] at 4 columns the norm launch is 2.23 us and its boundary 0.15; the fold adds 64 KB of loads to a block of the down (0.4 us at 64 B a
+# clock) and about 0.2 us of arithmetic: -1.75 us a mix, 80 mixes, -140 us of a 5.4 ms graph. At 8 columns 128 KB, 0.8 + 0.4 us: -1.2, -100 us of
+# 7.0 ms. A round of conv is about 6.1 ms with the draft's graph: -1.6..-2.3 %. The same fold at one row paid 1.3 of its derivation, the ladder 0.4:
+# the band reaches from 0.9 to 3.5.
+# The two arms alone: main stands beside the final set in its own sitting.
+kind: ab
+question: does the mix's norm folded into its down pay in a drafted window?
+term: DFlash 2 tok/s @ conv.ids, Basalt's settings, serve-b7 over serve-b7n (the same tree with the narrow arm's mix in three launches), UD-Q4_K_XL, RTX 5090 600 W
+unit: %
+rounds: 5
+predict: 0.9..3.5
+condition: one lease for the five rounds; the captured step of serve-b7n holds one node more for every mix that enters (the capture line of each arm's load); the greedy ids of the arms are the same (the runner exits 2 when they differ); the first repetition of a server is cold and left out; TIMING_GPU names the card
+decide-in: keep the fold, make it the narrow arm's one path where the streams are 2,048 wide, and count it in the plan and the gate
+decide-below: drop the fold and add its docs/perf-tried.md row; read a window's node trace only if the launch's own time is above 4.2 us at 4 columns
+decide-above: as decide-in, and take the attention's five sites in one launch to the windows next

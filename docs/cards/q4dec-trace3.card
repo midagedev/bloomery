@@ -1,0 +1,13 @@
+# q4dec-trace3: one drafted run of serve-b8 by node, for the many-block argmax (`argmax_spread`).
+# The old form read 87.8 us at 8 rows, 56.5 at 5, 45.6 at 4, 13.6 at 1 (trace base-df2). [derived] 8 rows are 7.9 MB: 4.7 us at 1.70 TB/s, one wave
+# of 122 blocks. A warp takes one row (w % m) and publishes one key, so the launch makes 122 x 32 = 3,904 atomic maxima whatever its rows, on one
+# cache line: 1.6 to 3.3 us at one a clock or one every two. With the ticket and the start, 6 to 12 us at 8 rows.
+kind: profile
+question: what does the many-block argmax take at 8 rows?
+term: mean time of the 8-row argmax launch, struct.ids with the DFlash 2 draft, serve-b8, UD-Q4_K_XL, RTX 5090 600 W
+unit: us
+predict: 6..12
+condition: nsys with node-level graph tracing; one server; TIMING_GPU names the card, free of another compute process
+decide-in: keep it as it is
+decide-below: keep it as it is, and correct the byte law's rate for a pure read in the report
+decide-above: each block publishes one key a row instead of each warp, which drops the atomics by 32 / m

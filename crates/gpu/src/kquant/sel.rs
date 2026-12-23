@@ -147,8 +147,61 @@ pub unsafe fn gate_up_act_body<D: SbDecode>(
 ) {
     let slot = row / rows_per_expert as usize;
     // SAFETY: slot < n_slots <= sel.len() by this fn's contract; the load is
-    // warp-uniform, so the returns below never diverge a warp.
-    let id = unsafe { *sel.get_unchecked(slot) };
+    // warp-uniform. The rest is `gate_up_id_body`'s contract, slot's column
+    // below m_cols because slot < n_slots <= m_cols · slots_per_col.
+    unsafe {
+        let id = *sel.get_unchecked(slot);
+        let col = slot / slots_per_col as usize;
+        gate_up_id_body::<D>(
+            wg,
+            wu,
+            q,
+            s8,
+            d8,
+            id,
+            n_experts,
+            rows_per_expert,
+            col,
+            n_sb,
+            iters,
+            act,
+            limit,
+            fault,
+            row,
+            h,
+        );
+    }
+}
+
+/// [`gate_up_act_body`] for a row whose slot holds expert `id` and reads
+/// activation column `col`.
+///
+/// # Safety
+/// [`gate_up_act_body`]'s, with `col < m_cols` and `id` the same on every lane.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "device core: it is handed a kernel entry's flat arguments (rust-quality R8)"
+)]
+#[inline(always)]
+pub unsafe fn gate_up_id_body<D: SbDecode>(
+    wg: &[u32],
+    wu: &[u32],
+    q: &[u32],
+    s8: &[i32],
+    d8: &[f32],
+    id: u32,
+    n_experts: u32,
+    rows_per_expert: u32,
+    col: usize,
+    n_sb: u32,
+    iters: u32,
+    act: u32,
+    limit: f32,
+    fault: FaultSink,
+    row: usize,
+    h: &mut DisjointSlice<f32>,
+) {
+    // `id` is warp-uniform, so the returns below never diverge a warp.
     let lane = warp::lane_id() as usize;
     if id >= n_experts {
         if id != HOST && lane == 0 {
@@ -160,9 +213,8 @@ pub unsafe fn gate_up_act_body<D: SbDecode>(
         return;
     }
     let row_abs = id as usize * rows_per_expert as usize + row % rows_per_expert as usize;
-    let col = slot / slots_per_col as usize;
     // SAFETY: row_abs < n_experts · rows_per_expert rows of both stacks,
-    // column col < m_cols because slot < n_slots <= m_cols · slots_per_col,
+    // column col < m_cols by this fn's contract,
     // iters = ceil(n_sb/4), and all 32 lanes of the warp are here.
     let (fg, fu) = unsafe {
         (

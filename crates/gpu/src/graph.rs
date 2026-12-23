@@ -492,6 +492,8 @@ pub struct Branch {
     stream: Arc<CudaStream>,
     forked: CudaEvent,
     joined: CudaEvent,
+    /// A fork was left open ([`Forked::leave`]) and not rejoined yet.
+    left: bool,
 }
 
 impl Branch {
@@ -502,6 +504,7 @@ impl Branch {
             stream: crate::role_stream(ctx, crate::StreamRole::Engine)?,
             forked: ctx.new_event_with_flags(None)?,
             joined: ctx.new_event_with_flags(None)?,
+            left: false,
             main,
         })
     }
@@ -509,7 +512,15 @@ impl Branch {
     /// Start the branch after everything enqueued on the main stream so far.
     /// The branch's work goes on [`Forked::stream`]; the fork must be joined
     /// before the main stream's next reader of that work is enqueued.
+    ///
+    /// Refused while an earlier fork is left open ([`Forked::leave`]).
     pub fn fork(&mut self) -> Result<Forked<'_>, GpuError> {
+        if self.left {
+            return Err(GpuError::state(
+                "Branch::fork",
+                "an earlier fork is still open: rejoin it first",
+            ));
+        }
         self.forked.record(&self.main)?;
         self.stream.wait(&self.forked)?;
         // The wait adds the fork point to the branch's capture dependencies
@@ -564,6 +575,56 @@ impl Branch {
             open: true,
         })
     }
+
+    /// The branch for the length of one walk, whose calls may leave a fork
+    /// open between them ([`Forked::leave`]).
+    pub fn walk(&mut self) -> WalkBranch<'_> {
+        WalkBranch(self)
+    }
+
+    /// Join the fork [`Forked::leave`] left open: the main stream waits for
+    /// everything enqueued on the branch. Refused when none is.
+    pub fn rejoin(&mut self) -> Result<(), GpuError> {
+        if !self.left {
+            return Err(GpuError::state("Branch::rejoin", "no fork is left open"));
+        }
+        self.left = false;
+        self.meet()
+    }
+
+    /// The main stream waits for everything enqueued on the branch so far.
+    fn meet(&self) -> Result<(), GpuError> {
+        self.joined.record(&self.stream)?;
+        self.main.wait(&self.joined)?;
+        Ok(())
+    }
+}
+
+/// A [`Branch`] borrowed by one walk ([`Branch::walk`]). Dropped with a fork
+/// left open (an early error return between [`Forked::leave`] and
+/// [`Branch::rejoin`]), it joins it as a dropped [`Forked`] does, so the next
+/// walk finds the branch free.
+pub struct WalkBranch<'a>(&'a mut Branch);
+
+impl std::ops::Deref for WalkBranch<'_> {
+    type Target = Branch;
+    fn deref(&self) -> &Branch {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for WalkBranch<'_> {
+    fn deref_mut(&mut self) -> &mut Branch {
+        self.0
+    }
+}
+
+impl Drop for WalkBranch<'_> {
+    fn drop(&mut self) {
+        if std::mem::take(&mut self.0.left) {
+            let _ = self.0.meet();
+        }
+    }
 }
 
 /// A [`Branch`] forked from its main stream and not joined yet.
@@ -588,9 +649,21 @@ impl Forked<'_> {
     /// Make the main stream wait for everything enqueued on the branch.
     pub fn join(mut self) -> Result<(), GpuError> {
         self.open = false;
-        self.branch.joined.record(&self.branch.stream)?;
-        self.branch.main.wait(&self.branch.joined)?;
-        Ok(())
+        self.branch.meet()
+    }
+
+    /// Make the main stream wait for what the branch holds so far, and keep
+    /// the fork open: work enqueued on the branch after this runs beside the
+    /// main stream's.
+    pub fn meet(&self) -> Result<(), GpuError> {
+        self.branch.meet()
+    }
+
+    /// Leave the fork open past this borrow; [`Branch::rejoin`] joins it
+    /// before the main stream's next reader of its work.
+    pub fn leave(mut self) {
+        self.open = false;
+        self.branch.left = true;
     }
 }
 
@@ -1542,7 +1615,7 @@ mod tests {
     };
     use crate::DeviceBufferRaw;
     use crate::{DeviceTensor, Gpu, GpuError, Q8Act, capsync};
-    use cuda_core::{DeviceBuffer, PinnedHostBuffer, sys};
+    use cuda_core::{CudaStream, DeviceBuffer, PinnedHostBuffer, sys};
     use std::ffi::c_void;
     use std::panic::AssertUnwindSafe;
     use std::sync::{Arc, mpsc};
@@ -1853,6 +1926,74 @@ mod tests {
                 .any(|n| n.kind == sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_MEMSET),
             "{nodes:?}"
         );
+    }
+
+    /// A fork met and left open: main's next node waits for what the branch
+    /// held at the meet and runs beside what it takes after it, until the
+    /// rejoin. A second fork is refused by name while one is left open, so is
+    /// a rejoin of none, and a walk dropped with one open joins it. Mutants:
+    /// the meet left out of [`Forked::meet`] (an edge less); the drop of
+    /// [`WalkBranch`] left out (the last fork is refused).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_fork_left_open_runs_on_until_its_rejoin() {
+        let (_ctx, stream) = capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let mut branch = Branch::new(Arc::clone(&stream)).expect("a branch");
+        let mut on_main = DeviceBuffer::<u32>::zeroed(&stream, 64).expect("a device buffer");
+        let mut first = DeviceBuffer::<u32>::zeroed(&stream, 64).expect("a device buffer");
+        let mut beside = DeviceBuffer::<u32>::zeroed(&stream, 64).expect("a device buffer");
+        stream
+            .synchronize()
+            .expect("the allocations land before capture");
+        let mut walk = |s: &CudaStream, branch: &mut Branch, whole: bool| {
+            let mut branch = branch.walk();
+            on_main.zero_raw(s)?;
+            let fork = branch.fork()?;
+            first.zero_raw(fork.stream())?;
+            on_main.zero_raw(s)?;
+            fork.meet()?;
+            beside.zero_raw(fork.stream())?;
+            fork.leave();
+            assert!(branch.fork().is_err(), "a fork beside one left open");
+            on_main.zero_raw(s)?;
+            if whole {
+                branch.rejoin()?;
+                assert!(branch.rejoin().is_err(), "a rejoin of no fork");
+                on_main.zero_raw(s)?;
+            }
+            Ok(())
+        };
+        // main 1, then first beside main 2, then beside beside main 3, main 4.
+        let graph = Graph::capture(&stream, |s| walk(s, &mut branch, true)).expect("a capture");
+        assert_eq!(graph.node_count(), 6, "the captured nodes");
+        assert_eq!(graph.span().expect("the span"), 4, "two pairs side by side");
+        assert_eq!(edge_count(&graph), 7, "the meet's edge among them");
+        // A walk that ends before its rejoin leaves the capture whole and the branch free.
+        let cut = Graph::capture(&stream, |s| walk(s, &mut branch, false)).expect("a capture");
+        assert_eq!(cut.node_count(), 5, "the nodes of a walk cut short");
+        branch
+            .fork()
+            .expect("a free branch")
+            .join()
+            .expect("a join");
+    }
+
+    /// Edges of `graph`.
+    fn edge_count(graph: &Graph) -> usize {
+        let mut n = 0usize;
+        // SAFETY: `graph.graph` is the live template; with null arrays the
+        // call writes the count alone.
+        let rc = unsafe {
+            sys::cuGraphGetEdges_v2(
+                graph.graph,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut n,
+            )
+        };
+        cu(rc, "cuGraphGetEdges_v2").expect("the edges");
+        n
     }
 
     /// A branch forked three times in one capture is three parallel paths:

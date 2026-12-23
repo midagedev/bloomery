@@ -1,0 +1,12 @@
+# q4dec-trace: main's plain step and one DFlash 2 round (verify windows of 2, 4 and 8 rows) by kernel, before the dense sites that read one
+# input are joined. Bytes of the joined launch: q.k.v 8,192 rows and z 4,096 rows of 2,176 B = 26.7 MB, 15.7 us at 1.70 TB/s + 1.15 us; the
+# separate launches by the same law: 11.6 + 6.4 us, z beside beta.alpha, the conv and the delta step on its branch.
+kind: profile
+question: how long do the Q8_0 launches of a delta layer run today, and what does the joined launch have to beat?
+term: mean time of the 8,192-row q8_0 gemv of a delta layer in the plain step, struct.ids, UD-Q4_K_XL, RTX 5090 600 W
+unit: us
+predict: 11.5..19
+condition: nsys with node-level graph tracing; one server and one request list a run; TIMING_GPU names the card, free of another compute process
+decide-in: above 14 us the walk itself is short of the memory's rate: the joined launch takes the two-rows-a-warp walk; below, the join alone is the lever
+decide-below: the launch already runs at the bytes: the join saves only z's and beta.alpha's launches, price it again from the trace
+decide-above: the walk is the lever before the join: take counters of this launch next

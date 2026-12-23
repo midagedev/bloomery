@@ -1,0 +1,20 @@
+# q4dec-join: the routed experts' down, the slots' sum and the shared add as one launch on a hostless layer (Qwen4-35B-A3B, Q5_K and Q6_K
+# downs of 512-value rows), in place of four that wait for one another: quantize h, down, sum with the shared add. A block a token's four
+# rows, a warp a slot; the slots' values meet in the block's shared memory, so nothing waits on a count in memory (the form that lost in
+# docs/perf-tried.md). Bits equal: same quantizer, same walk, same slot order.
+# [derived] from the base trace, a layer: quantize 1.9 + down 6.95 + sum 2.53 = 11.4 us -> bytes 5.8..6.9 MB / 1.70 TB/s + 1.15 = 4.6..5.2, and
+# 1 to 2 for the quantizer in the warp and the barrier: 6..7. So -4.4..-5.4 us x 40 = -176..-216 us of 3,508 us: +5.3..+6.6 %.
+# The ladder before this one took 0.4 of what its derivation said, so the band reaches down to 2.
+# In the same lease, flow 1143 (119 and the mix's norm and down as one launch, 80 a step; every down block norms its own stream, bits equal):
+# [derived] norm 1.8 + gap 0.2 + down 2.75 = 4.75 us -> one trip to memory and both computations, 3.0: -1.7 x 80 = -136 us = +4.0 %. An older
+# fold of the same pair lost 1.8 % (q4fast, L7), so it is judged apart from the join: over flow 119, kept at +0.8 % or more.
+kind: ab
+question: does the joined down pay in the plain step, and does the quantizer belong in it?
+term: plain tok/s @ struct.ids, temperature 0, 2,000 tokens, flow 375 (joined, from F32 rows) over flow 119 of serve-b3, UD-Q4_K_XL, RTX 5090 600 W
+unit: %
+rounds: 3
+predict: 2..7
+condition: one lease for the three rounds, no draft in any arm, every arm prints its flow at load; the ids of every arm are the same (the runner exits 2 when they differ); the first repetition of a server is cold and left out; TIMING_GPU names the card
+decide-in: keep the faster of 375 and 631 (from quantized columns), then take it to the DFlash 2 and MTP windows
+decide-below: read its launch time in a node trace: above 8 us the warp is held by the quantizer or by its registers, below it the launch waits for the shared expert
+decide-above: as decide-in, and fold the next pair the same way (the norm gate into the delta step)

@@ -19,12 +19,15 @@
 //!   attention ([`QsaPlan`]), the projection it reads last (the delta rule's
 //!   `z`, the attention's q) on the walk's [`Branch`] beside its other
 //!   launches up to that read; the feed-forward site's mix, its combine of the
-//!   mixer's output first; the router; the host leg's send (the step's
-//!   handoff and go, the pass's download);
-//! - the shadow: on a layer with card experts the card leg ([`Card38`]:
-//!   the routed experts the slot map puts on the card, from the places the
-//!   step's and the verify's handoff wrote beside the ids, or the pass's
-//!   places launch in its front), then the shared expert;
+//!   mixer's output first; the router, on a layer with card experts with the
+//!   card leg's q8_1 of the same rows and then the shared expert on the
+//!   branch; the host leg's send (the step's handoff and go, the pass's
+//!   download);
+//! - the shadow: on a layer with card experts the rest of the card leg
+//!   ([`Card38`]: the routed experts the slot map puts on the card, from the
+//!   places the step's and the verify's handoff wrote beside the ids, or the
+//!   pass's places launch in its front) beside the shared expert still on the
+//!   branch, which it then joins; elsewhere the shared expert alone;
 //! - the back: the join (the step's wait; the pass's serve and upload are the
 //!   walk's), and the host's routed sum, the card's on a layer with card
 //!   experts, plus the gated shared expert into `y`, the next site's combine
@@ -36,7 +39,17 @@
 //! image and the card's places and no go follows (the pass downloads
 //! nothing and the walk serves nothing), its back has no wait, the host is
 //! not told of it, and its back sums the retained card rows with the gated
-//! shared expert in one launch, including the empty host list's zero addition.
+//! shared expert in one launch, including the empty host list's zero addition;
+//! where the down's format has the form ([`Card38::joins_down`]) that launch
+//! runs the down too.
+//!
+//! One row on the f32 arm launches less for the same bits: a mix after a
+//! combine or an init folds its norm into its down, from one of the arena's
+//! two stream buffers into the other ([`Ctx38::mix_enter`]); a selecting
+//! layer's five projections of the mix's rows are one launch
+//! ([`QsaPlan::joined`]); a layer's card leg selects its experts in its gate·up
+//! ([`Card38::routes`]). The step's conv and delta step are one on either arm
+//! ([`linear::conv_step`]).
 //!
 //! On a load with an expert tier (`tier38`) the step and the verify serve
 //! its layers: a tier layer's handoff is `ds41_ffn_handoff_10_cols_tier`
@@ -50,33 +63,38 @@
 //!
 //! After the last layer the head's mix (its norm applies the last combine)
 //! writes the head's input. Launches of the captured step
-//! ([`step_launches`]): the embedding; per layer the two mixes' three, the
+//! ([`step_launches`]): the embedding; per layer the two mixes' three (less
+//! [`Layer38::entries`] and [`Layer38::one_row_saves`]), the
 //! mixer's ([`GDN_LAUNCHES`] or [`QSA_LAUNCHES`]), the PLE site's
 //! [`PLE_LAUNCHES`] on its layer, the block's [`FFN_LAUNCHES`] — two of
 //! them the go and the wait, stream memory-operation batches
 //! ([`STEP_MEMOPS`] a layer) — and the card leg's [`CARD_LAUNCHES`] on a
-//! layer with card experts ([`TIER_CARD_LAUNCHES`] on a tier or hostless layer); then
+//! layer with card experts ([`TIER_CARD_LAUNCHES`] on a tier or hostless layer,
+//! one less where the join runs the down and where the gate·up routes); then
 //! the head's mix ([`HEAD_MIX_LAUNCHES`]) and the head's own launches
-//! ([`HeadLaunches`]). A layer without a host leg
+//! ([`HeadSide`]). A layer without a host leg
 //! ([`Card38::hostless`]) has no go and no wait.
 
 use super::body::ATTN_SCALE_256;
 use super::card38::{CARD_LAUNCHES, Card38, TIER_CARD_LAUNCHES};
 use super::narrow_tap::NarrowTaps38;
 use super::plan38::{
-    GDN_GATE, GdnPlan, Geo38, HcSite, Layer38, Mixer38, PlePlan, QsaPlan, geo, head_site,
+    GDN_GATE, GdnPlan, Geo38, HcSite, Layer38, Mixer38, PlePlan, QsaPlan, geo, head_enters,
+    head_site,
 };
 use super::router::gated;
 use super::scratch::{Append256, Io, cells_view};
-use super::scratch38::{Arena38, Packed38, Store38, Taps38};
+use super::scratch38::{Arena38, Packed38, Store38, Taps38, final_res};
 use super::tier38::{STAGE_TIER, TierSide38};
 use crate::DeviceBufferRaw;
 use crate::card_slots::CardSlotKernels;
+use crate::dense_join::DenseJoinKernels;
 use crate::draft_taps::DraftTaps;
 use crate::fault::{FaultSink, LAYER_HEAD};
 use crate::flash_gqa::{FlashGqaKernels, GqaListArgs, GqaSelArgs, GqaSelSeqsArgs};
 use crate::flash_gqa_prefill::FlashGqaPrefill;
 use crate::gemm::{Gemm32Kernels, GemmKernels};
+use crate::graph::WalkBranch;
 use crate::graph::{Forked, StagedRows};
 use crate::hc_gated::{
     Before, HcGatedKernels, HcMatrix, HcScratch, HcWideKernels, MixArgs, SiteWeights, Streams,
@@ -117,9 +135,9 @@ const WHAT: &str = "qwen4exp program";
 /// The draft walk's dense flash pass: the tensor-core one.
 pub(super) const MMA: bool = true;
 
-/// A delta layer's mixer launches at one row: the q·k·v, `z` and joined
+/// A delta layer's mixer launches in a verify: the q·k·v, `z` and joined
 /// β·α projections, the conv, the delta step, the gated norm and the output
-/// projection.
+/// projection. The step's conv and delta step are one.
 pub(super) const GDN_LAUNCHES: usize = 7;
 /// A selecting layer's mixer launches at one row: q, k and v; the indexer
 /// key's projection, its append and the pool; the indexer query's projection
@@ -150,15 +168,29 @@ pub(super) const HEAD_MIX_LAUNCHES: usize = 3;
 // ([`Layer38::narrow_packs`]); a mix is as many launches on either.
 
 /// The captured decode step's launches for `plans` with `card`'s card
-/// experts and `tier`'s tier layers (module doc).
+/// experts and `tier`'s tier layers (module doc), its layer taps armed
+/// (`tapped`) or not.
 pub(super) fn step_launches(
     plans: &[Layer38],
     card: &Card38,
     tier: Option<&TierSide38>,
-    head: HeadLaunches,
-    narrow: bool,
+    head: HeadSide,
+    (narrow, tapped): (bool, bool),
 ) -> usize {
-    walk_launches(plans, card, tier, 1, head, narrow)
+    let routed = if tapped || narrow {
+        0
+    } else {
+        routing(plans, card, tier)
+    };
+    walk_launches(plans, card, tier, (1, true), head, narrow) - routed
+}
+
+/// The layers whose gate·up routes a one-row walk of the f32 arm itself
+/// ([`Card38::routes`]): one launch less each.
+fn routing(plans: &[Layer38], card: &Card38, tier: Option<&TierSide38>) -> usize {
+    (0..plans.len())
+        .filter(|&l| tier.is_none_or(|t| t.k(l) == 0) && card.routes(l))
+        .count()
 }
 
 /// The captured verify's launches for `plans` with `card`'s card experts and
@@ -171,10 +203,15 @@ pub(super) fn verify_launches(
     card: &Card38,
     tier: Option<&TierSide38>,
     m: usize,
-    head: HeadLaunches,
+    head: HeadSide,
     narrow: bool,
 ) -> usize {
-    walk_launches(plans, card, tier, m, head, narrow)
+    let routed = if m == 1 && !narrow {
+        routing(plans, card, tier)
+    } else {
+        0
+    };
+    walk_launches(plans, card, tier, (m, false), head, narrow) - routed
 }
 
 /// Layer `l`'s card leg retains its down rows for the join instead of
@@ -188,30 +225,36 @@ fn walk_launches(
     plans: &[Layer38],
     card: &Card38,
     tier: Option<&TierSide38>,
-    m: usize,
-    head: HeadLaunches,
+    (m, step): (usize, bool),
+    head: HeadSide,
     narrow: bool,
 ) -> usize {
+    let one = m == 1 && !narrow;
+    let enters = one;
     1 + plans
         .iter()
         .enumerate()
         .map(|(l, p)| {
             let mixer = match p.mixer {
+                Mixer38::Gdn(_) if step => GDN_LAUNCHES - 1,
                 Mixer38::Gdn(_) => GDN_LAUNCHES,
                 Mixer38::Qsa(_) => QSA_LAUNCHES,
             };
+            let untiered = tier.is_none_or(|t| t.k(l) == 0);
             let ffn = if card.hostless(l) {
                 FFN_LAUNCHES - STEP_MEMOPS
             } else {
                 FFN_LAUNCHES
             };
-            MIX_LAUNCHES
-                + mixer
+            MIX_LAUNCHES + mixer
+                - if one { p.one_row_saves() } else { 0 }
+                - if enters { p.entries() } else { 0 }
                 + p.by_extra(m)
                 + if narrow { p.narrow_packs() } else { 0 }
                 + ffn
                 + p.ple.as_ref().map_or(0, |_| PLE_LAUNCHES)
                 + match (card.has(l), joins_rows(card, tier, l)) {
+                    (true, true) if untiered && card.joins_down(l) => TIER_CARD_LAUNCHES - 1,
                     (true, true) => TIER_CARD_LAUNCHES,
                     (true, false) => CARD_LAUNCHES,
                     (false, _) => 0,
@@ -219,7 +262,26 @@ fn walk_launches(
         })
         .sum::<usize>()
         + HEAD_MIX_LAUNCHES
-        + head.at(m)
+        - usize::from(enters && head.enters)
+        + head.own.at(m)
+}
+
+/// What the head adds to a walk's count: whether its mix enters in one launch
+/// ([`head_enters`]) and its own launches.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HeadSide {
+    enters: bool,
+    own: HeadLaunches,
+}
+
+impl HeadSide {
+    /// The head over `w`'s `output` behind the layers `plans`.
+    pub(super) fn of(w: &Weights, plans: &[Layer38]) -> Result<HeadSide, GpuError> {
+        Ok(HeadSide {
+            enters: head_enters(plans),
+            own: HeadLaunches::of(w)?,
+        })
+    }
 }
 
 /// Every module a Qwen3.8 walk launches besides the `Gpu`'s own.
@@ -251,6 +313,10 @@ pub(super) struct Kernels38 {
     /// site that reads q8_1 rows launches; `None` on a load whose sites all
     /// read the f32 rows or q8 blocks of 32.
     pub(super) by: Option<ByNameKernels>,
+    /// The step's sites of one input in one launch.
+    pub(super) join: DenseJoinKernels,
+    /// The step's routing inside its gate·up.
+    pub(super) routed: super::routed::RoutedKernels,
 }
 
 impl Kernels38 {
@@ -277,6 +343,8 @@ impl Kernels38 {
             hcw: HcWideKernels::load(ctx)?,
             mtp: MtpKernels::load(ctx)?,
             by: by_name.then(|| ByNameKernels::load(gpu)).transpose()?,
+            join: DenseJoinKernels::load(ctx)?,
+            routed: super::routed::RoutedKernels::load(ctx)?,
         })
     }
 }
@@ -504,6 +572,67 @@ impl Ctx38<'_> {
         }
         self.k.hc.enqueue_mix(stream, args)
     }
+
+    /// [`Ctx38::mix`] over the streams `res[*cur]`, in two launches where
+    /// `enters` ([`HcSite::enters`], [`head_enters`]) and the walk is of one
+    /// row on the f32 arm: the entry writes the streams into the other buffer,
+    /// which `cur` then names.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the arguments of `mix` with the streams' two buffers (rust-quality R8)"
+    )]
+    fn mix_enter(
+        &self,
+        (site, enters): (&HcSite, bool),
+        (res, cur): (&mut [DeviceBuffer<f32>; 2], &mut usize),
+        before: Before<'_>,
+        m: usize,
+        fault: FaultSink,
+        scratch: &mut HcScratch,
+        packed: Option<&mut Packed38>,
+        mixed: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let (a, b) = res.split_at_mut(1);
+        let (from, to) = if *cur == 0 {
+            (&mut a[0], &mut b[0])
+        } else {
+            (&mut b[0], &mut a[0])
+        };
+        let w = self.w;
+        let (down, up) = (
+            HcMatrix::of(w, WHAT, &site.down)?,
+            HcMatrix::of(w, WHAT, &site.up)?,
+        );
+        let narrow = packed.as_ref().is_some_and(|p| p.on);
+        if !enters || m != 1 || narrow {
+            return self.mix(site, from, before, m, fault, scratch, packed, mixed);
+        }
+        let inject = match &site.inject {
+            Some(n) => Some(f32_tensor(w, n)?),
+            None => None,
+        };
+        let args = MixArgs {
+            res: from,
+            before,
+            w: SiteWeights {
+                gamma: f32_gain(w, &site.norm)?,
+                down,
+                up,
+                inject,
+            },
+            eps: self.eps,
+            m,
+            fault,
+            scratch,
+            mixed,
+        };
+        *cur ^= 1;
+        let stream = self.gpu.stream();
+        if let Some(p) = packed {
+            p.held = false;
+        }
+        self.k.hc.enqueue_enter_mix(stream, args, to)
+    }
 }
 
 /// The parts of the body one walk writes: the plans, the sequences its
@@ -703,9 +832,9 @@ impl Parts38<'_> {
             }) {
                 dt.enter(stream, slot, &s.emb, m)?;
             }
-            c.mix(
-                &p.attn_hc,
-                &mut s.res[self.cur],
+            c.mix_enter(
+                (&p.attn_hc, p.attn_hc.enters),
+                (&mut s.res, &mut self.cur),
                 Before::Init { y: &s.emb },
                 m,
                 sink,
@@ -781,9 +910,9 @@ impl Parts38<'_> {
                 &mut s.mixed,
             )?;
         } else {
-            c.mix(
-                &p.attn_hc,
-                &mut s.res[self.cur],
+            c.mix_enter(
+                (&p.attn_hc, p.attn_hc.enters),
+                (&mut s.res, &mut self.cur),
                 Before::Combine { y: &s.y },
                 m,
                 sink,
@@ -827,9 +956,9 @@ impl Parts38<'_> {
             Some(x) => x,
             None => &mut s.ffn_x,
         };
-        self.c.mix(
-            &p.ffn_hc,
-            &mut s.res[self.cur],
+        self.c.mix_enter(
+            (&p.ffn_hc, p.ffn_hc.enters),
+            (&mut s.res, &mut self.cur),
             Before::Combine { y: &s.y },
             self.m,
             sink,
@@ -842,31 +971,60 @@ impl Parts38<'_> {
     /// Layer `l`'s router over `x` (`None`: the arena's `ffn_x`): the routed
     /// slots, then the shared expert's with the sigmoid of its gate; its
     /// logits and ids into layer `l`'s route taps when a gate armed them.
-    fn route(&mut self, l: usize, x: Option<&DeviceBuffer<f32>>) -> Result<(), GpuError> {
+    fn route(
+        &mut self,
+        branch: &mut Branch,
+        l: usize,
+        x: Option<&DeviceBuffer<f32>>,
+    ) -> Result<(), GpuError> {
         let p = plan_of(self.plans, l)?;
         let sink = self.c.gpu.layer_sink(l)?;
         let stream = self.c.gpu.stream();
+        let fork = if self.card.has(l) {
+            let fork = branch.fork()?;
+            let x = x.unwrap_or(&self.s.ffn_x);
+            self.card
+                .enqueue_quantize(self.c.gpu, fork.stream(), l, x, self.m)?;
+            Some(fork)
+        } else {
+            None
+        };
+        let routed = self.routes(l);
         let s = &mut *self.s;
+        let x_arg = x;
         let x = x.unwrap_or(&s.ffn_x);
         let w = gated::RouterWeight::of(self.c.w, WHAT, &p.ffn.router)?;
-        // The pairs of the block's own mix, whose rows `x` are.
-        if s.packed.held {
+        if routed {
+            let gated::RouterWeight::F32(w) = &w else {
+                return Err(GpuError::state(WHAT, "an F32 router where the load routes"));
+            };
+            let k = &self.c.k.routed;
+            k.enqueue_logits(stream, w, x, &mut s.route.logits)?;
+            // The pairs of the block's own mix, whose rows `x` are.
+        } else if s.packed.held {
             let (xb, k) = (&s.packed.xb, &self.c.k.router);
             k.enqueue_pairs(stream, w, xb, self.m, sink, &mut s.route)?;
         } else {
             let k = &self.c.k.router;
             k.enqueue_fused(stream, w, x, self.m, sink, &mut s.route)?;
         }
+        if let Some(fork) = fork {
+            // The card leg waits for the quantize alone; the shared expert runs
+            // on beside the router, the handoff and the card leg.
+            fork.meet()?;
+            self.shared((fork.stream(), true), l, x_arg)?;
+            fork.leave();
+        }
         if let Some(t) = self.taps.as_deref_mut() {
             let missing = || GpuError::state(WHAT, "a route tap for every layer");
             t.logits
                 .get_mut(l)
                 .ok_or_else(missing)?
-                .copy_from_device_raw(&s.route.logits, stream)?;
+                .copy_from_device_raw(&self.s.route.logits, stream)?;
             t.ids
                 .get_mut(l)
                 .ok_or_else(missing)?
-                .copy_from_device_raw(&s.route.ids, stream)?;
+                .copy_from_device_raw(&self.s.route.ids, stream)?;
         }
         Ok(())
     }
@@ -905,11 +1063,11 @@ impl Parts38<'_> {
         c.project_on(stream, bn, &f.down_sh, h, m, sink, Out::whole(&mut s.sh_y))
     }
 
-    /// Layer `l`'s shadow over `x` (`None`: the arena's `ffn_x`): the shared
-    /// expert on `branch` beside the card leg on the main stream, joined
-    /// before the main stream's next launch, so the block's sum reads both.
-    /// A layer without card experts has no card leg to run beside, so its
-    /// shared expert runs on the main stream and the layer forks nothing.
+    /// Layer `l`'s card leg on the main stream beside the shared expert
+    /// [`Parts38::route`] left on `branch`, joined before the main stream's
+    /// next launch, so the block's sum reads both. A layer without card
+    /// experts has no card leg to run beside, so its shared expert over `x`
+    /// (`None`: the arena's `ffn_x`) runs here on the main stream.
     /// Every walk here holds at most [`super::scratch38::PASS_ROWS`] rows.
     fn beside(
         &mut self,
@@ -921,24 +1079,35 @@ impl Parts38<'_> {
             let gpu = self.c.gpu;
             return self.shared((gpu.stream(), false), l, x);
         }
-        let fork = branch.fork()?;
-        self.shared((fork.stream(), true), l, x)?;
-        self.card(l, x)?;
-        fork.join()
+        self.card(l)?;
+        branch.rejoin()
     }
 
-    /// Layer `l`'s card leg over `x` (`None`: the arena's `ffn_x`): the
+    /// Layer `l`'s card leg over the rows [`Parts38::route`] quantized: the
     /// places in the arena's `sel`, the router's weights, into the card sum
     /// ([`Card38::enqueue`]), or retained down rows for a tier or hostless
     /// layer's join. Refuses a layer without card experts by name.
-    fn card(&mut self, l: usize, x: Option<&DeviceBuffer<f32>>) -> Result<(), GpuError> {
+    fn card(&mut self, l: usize) -> Result<(), GpuError> {
+        if self.routes(l) {
+            return self.card.enqueue_routed(&self.c, l, &mut self.s.route);
+        }
         let s = &*self.s;
-        let x = x.unwrap_or(&s.ffn_x);
         if joins_rows(self.card, self.tier.as_deref(), l) {
-            return self.card.enqueue_rows(&self.c, l, x, self.m, &s.sel);
+            return self.card.enqueue_rows(&self.c, l, self.m, &s.sel);
         }
         self.card
-            .enqueue(&self.c, l, x, self.m, &s.sel, &s.route.weights)
+            .enqueue(&self.c, l, self.m, &s.sel, &s.route.weights)
+    }
+
+    /// Layer `l`'s gate·up routes the row itself ([`Card38::routes`]): one row
+    /// on the f32 arm (the narrow arm's router reads the mix's pairs, as a
+    /// verify's does) and no layer tap, which reads the routing before it.
+    fn routes(&self, l: usize) -> bool {
+        self.m == 1
+            && !self.s.packed.on
+            && self.taps.is_none()
+            && self.tier_k(l) == 0
+            && self.card.routes(l)
     }
 
     /// The tier's experts of layer `l`: 0 off the tier and on a load
@@ -963,6 +1132,10 @@ impl Parts38<'_> {
             &mut DeviceBuffer<u32>,
         ) -> Result<(), GpuError>,
     ) -> Result<(), GpuError> {
+        if self.routes(l) {
+            // The gate·up leaves the ids, which are the places.
+            return Ok(());
+        }
         let sink = self.c.gpu.layer_sink(l)?;
         let stream = self.c.gpu.stream();
         let (m, s) = (self.m, &mut *self.s);
@@ -1040,11 +1213,13 @@ impl Parts38<'_> {
     /// weight.
     fn shared_add(&mut self, l: usize, hsum: Option<&DeviceBuffer<f32>>) -> Result<(), GpuError> {
         let Some(hsum) = hsum else {
+            let own = self.routes(l);
             let s = &mut *self.s;
+            let sel = if own { &s.route.ids } else { &s.sel };
             return self.card.enqueue_hostless_join(
                 &self.c,
                 (l, self.m),
-                (&s.sel, &s.sh_y, &s.route.weights),
+                (sel, &s.sh_y, &s.route.weights),
                 &mut s.y,
             );
         };
@@ -1102,9 +1277,9 @@ impl Parts38<'_> {
             Some(x) => x,
             None => &mut s.mixed,
         };
-        self.c.mix(
-            &head_site(),
-            &mut s.res[self.cur],
+        self.c.mix_enter(
+            (&head_site(), head_enters(self.plans)),
+            (&mut s.res, &mut self.cur),
             Before::Combine { y: &s.y },
             self.m,
             fault,
@@ -1343,14 +1518,12 @@ fn gdn_in<'b>(
         ..
     } = s;
     let mixed = c.mixed_rows(c.gpu.stream(), (packed, gp.narrow.input), mixed, m, sink)?;
+    let ahead = branch.fork()?;
+    let on = (ahead.stream(), &mut *by_fork);
+    beta_alpha(c, gp, on, mixed, (m, sink), &mut g.ba)?;
     c.project(by, &gp.qkv, mixed, m, sink, Out::whole(&mut g.x))?;
+    ahead.join()?;
     let fork = branch.fork()?;
-    if m == 1 || mixed.xb.is_some() {
-        c.project(by, &gp.beta_alpha, mixed, m, sink, Out::whole(&mut g.ba))?;
-    } else {
-        let g32 = Some(&c.k.g32);
-        site::resident_gemv_cols(c.gpu, g32, (c.w, &gp.beta_alpha), mixed.x, m, &mut g.ba)?;
-    }
     c.project_on(
         fork.stream(),
         by_fork,
@@ -1361,6 +1534,23 @@ fn gdn_in<'b>(
         Out::whole(&mut g.z),
     )?;
     Ok(fork)
+}
+
+/// The joined β·α projection of every row of `mixed` into `ba`, one launch on
+/// `stream`.
+fn beta_alpha(
+    c: &Ctx38<'_>,
+    gp: &GdnPlan,
+    (stream, bn): (&CudaStream, &mut ByName),
+    mixed: Rows38<'_>,
+    (m, sink): (usize, FaultSink),
+    ba: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
+    if m == 1 || mixed.xb.is_some() {
+        return c.project_on(stream, bn, &gp.beta_alpha, mixed, m, sink, Out::whole(ba));
+    }
+    let g32 = Some(&c.k.g32);
+    site::resident_gemv_cols_on(c.gpu, stream, g32, (c.w, &gp.beta_alpha), mixed.x, m, ba)
 }
 
 /// β's and α's values of the joined projection `ba` over `m` rows,
@@ -1405,6 +1595,50 @@ fn gdn_seq(
     } = io;
     let (b, a) = beta_alpha_rows(ba, gdn.n_v, m)?;
     let lin = &c.k.linear;
+    if m == 1 && !each {
+        let RecStore {
+            state,
+            lanes,
+            stamp,
+            carry,
+            ring,
+            ..
+        } = r;
+        let stamp = stamp
+            .as_mut()
+            .ok_or(GpuError::state(WHAT, "a store of stamped lanes"))?;
+        return lin.conv_step.enqueue(
+            stream,
+            linear::conv_step::ConvStepArgs {
+                x,
+                ba,
+                w: f32_gain(w, &gp.conv)?,
+                dt_bias: f32_gain(w, &gp.dt_bias)?,
+                ssm_a: f32_gain(w, &gp.ssm_a)?,
+                eps: c.eps,
+                ring,
+            },
+            linear::delta::DeltaLanesArgs {
+                delta: linear::delta::DeltaArgs {
+                    qkv: conv,
+                    beta,
+                    decay,
+                    lane,
+                    lane_at: 0,
+                    lanes: *lanes,
+                    shape: gdn,
+                    m,
+                    fault: sink,
+                    o,
+                    state,
+                },
+                each: false,
+                pos,
+                stamp,
+            },
+            carry.as_ref(),
+        );
+    }
     lin.conv.enqueue_conv_prep(
         stream,
         ConvArgs {
@@ -1546,10 +1780,15 @@ fn qsa(
                     pos,
                     n_keys,
                 };
-                qsa_keys(c, qp, by, (ring, pooled), keys, (m, sink))?;
+                if fork.is_some() {
+                    qsa_key_rows(c, qp, by, keys.x, keys.kr, (m, sink))?;
+                }
+                qsa_keys(c, qp, (ring, pooled), keys, (m, sink))?;
             }
-            qsa_query(c, qp, s, (m, sink))?;
-            fork.join()?;
+            if let Some(fork) = fork {
+                qsa_query(c, qp, s, (m, sink))?;
+                fork.join()?;
+            }
             let Arena38 {
                 qsa: qa,
                 pos,
@@ -1613,7 +1852,7 @@ fn qsa(
 fn qsa_slots(
     c: &Ctx38<'_>,
     qp: &QsaPlan,
-    fork: Forked<'_>,
+    fork: Option<Forked<'_>>,
     seqs: &mut [SlotSeq38<'_>],
     s: &mut Arena38,
     (l, m): (usize, usize),
@@ -1642,8 +1881,10 @@ fn qsa_slots(
             packed,
             ..
         } = &mut *s;
-        let mixed = packed.of(mixed, qp.narrow.input);
-        c.project(by, &qp.idx_k, mixed, m, sink, Out::whole(&mut qa.kr))?;
+        if fork.is_some() {
+            let mixed = packed.of(mixed, qp.narrow.input);
+            qsa_key_rows(c, qp, by, mixed, &mut qa.kr, (m, sink))?;
+        }
         let k = &c.k.qsa;
         k.enqueue_pool_seqs(
             stream,
@@ -1659,8 +1900,10 @@ fn qsa_slots(
         )?;
         k.enqueue_key_append_seqs(stream, (&qa.kr, pos), (c.ctx, sink), &keys)?;
     }
-    qsa_query(c, qp, s, (m, sink))?;
-    fork.join()?;
+    if let Some(fork) = fork {
+        qsa_query(c, qp, s, (m, sink))?;
+        fork.join()?;
+    }
     let Arena38 {
         qsa: qa,
         pos,
@@ -1759,14 +2002,16 @@ fn qsa_slots(
 /// A selecting layer's q (with each head's gate), k and v over every row
 /// of `s.mixed`: `branch` forked, k and v, then q on the branch, beside
 /// them and the indexer's keys and queries. The fork returned is joined
-/// before the attention reads q.
+/// before the attention reads q. At one row on the f32 arm the three and the
+/// indexer's two are one launch where the plan says so ([`QsaPlan::joined`]),
+/// and nothing is forked: the callers' indexer projections go with the fork.
 fn qsa_qkv<'b>(
     c: &Ctx38<'_>,
     qp: &QsaPlan,
     branch: &'b mut Branch,
     s: &mut Arena38,
     (m, sink): (usize, FaultSink),
-) -> Result<Forked<'b>, GpuError> {
+) -> Result<Option<Forked<'b>>, GpuError> {
     let Arena38 {
         mixed,
         qsa: qa,
@@ -1776,6 +2021,19 @@ fn qsa_qkv<'b>(
         ..
     } = s;
     let mixed = c.mixed_rows(c.gpu.stream(), (packed, qp.narrow.input), mixed, m, sink)?;
+    if m == 1 && qp.joined && mixed.xb.is_none() {
+        let sites = [
+            (qp.q.as_str(), &mut qa.qg),
+            (qp.k.as_str(), &mut qa.k),
+            (qp.v.as_str(), &mut qa.v),
+        ];
+        let index = [
+            (qp.idx_k.as_str(), &mut qa.kr),
+            (qp.idx_q.as_str(), &mut qa.qi),
+        ];
+        site::join_on(c.gpu.stream(), &c.k.join, c.w, mixed.x, sites, index)?;
+        return Ok(None);
+    }
     let fork = branch.fork()?;
     c.project(by, &qp.k, mixed, m, sink, Out::whole(&mut qa.k))?;
     c.project(by, &qp.v, mixed, m, sink, Out::whole(&mut qa.v))?;
@@ -1788,23 +2046,36 @@ fn qsa_qkv<'b>(
         sink,
         Out::whole(&mut qa.qg),
     )?;
-    Ok(fork)
+    Ok(Some(fork))
 }
 
-/// A selecting layer's indexer keys of one sequence's `m` rows: their
-/// projection (token-major, a sequence's own launch), the pools those rows
-/// complete, then the rows' raw keys appended to the store's ring.
-fn qsa_keys(
+/// A selecting layer's indexer keys of every row, their projection of
+/// `mixed` into `kr`, token-major.
+fn qsa_key_rows(
     c: &Ctx38<'_>,
     qp: &QsaPlan,
     bn: &mut ByName,
+    mixed: Rows38<'_>,
+    kr: &mut DeviceBuffer<f32>,
+    (m, sink): (usize, FaultSink),
+) -> Result<(), GpuError> {
+    c.project(bn, &qp.idx_k, mixed, m, sink, Out::whole(kr))
+}
+
+/// A selecting layer's indexer keys of one sequence's `m` rows, projected
+/// already ([`qsa_key_rows`]): the pools those rows complete, then the rows'
+/// raw keys appended to the store's ring.
+fn qsa_keys(
+    c: &Ctx38<'_>,
+    qp: &QsaPlan,
     (ring, pooled): (&mut DeviceBuffer<u16>, &mut DeviceBuffer<u16>),
     io: KeysIo<'_>,
     (m, sink): (usize, FaultSink),
 ) -> Result<(), GpuError> {
     let (w, stream, ctx) = (c.w, c.gpu.stream(), c.ctx);
-    let KeysIo { x, kr, pos, n_keys } = io;
-    c.project(bn, &qp.idx_k, x, m, sink, Out::whole(&mut *kr))?;
+    let KeysIo {
+        kr, pos, n_keys, ..
+    } = io;
     c.k.qsa.enqueue_pool(
         stream,
         PoolArgs {
@@ -1934,7 +2205,7 @@ unsafe fn kv_attend(
 /// rows' `arrival` (one staged row's first position) is enqueued at its PLE
 /// site ([`StagedRows::enqueue`]), as a verify's is.
 pub(super) struct Step38<'a> {
-    pub(super) branch: &'a mut Branch,
+    pub(super) branch: WalkBranch<'a>,
     pub(super) p: Parts38<'a>,
     pub(super) head: &'a mut Head,
     pub(super) arrival: &'a StagedRows<f32>,
@@ -1961,10 +2232,11 @@ impl<'a> LayerProgram for Step38<'a> {
     fn front(&mut self, port: &mut StepLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
         let l = at.layer;
         self.p.arrive(Some(self.arrival), l)?;
-        self.p.front(self.branch, l)?;
+        self.p.front(&mut self.branch, l)?;
         let hy = port.hybrid();
         self.p.ffn_mix(l, Some(hy.boundary_mut().normed_mut()))?;
-        self.p.route(l, Some(hy.boundary().normed()))?;
+        self.p
+            .route(&mut self.branch, l, Some(hy.boundary().normed()))?;
         let sink = self.p.c.gpu.layer_sink(l)?;
         let stream = self.p.c.gpu.stream();
         self.p.handoff_go(hy, l, |k, h, target, sel| {
@@ -1976,7 +2248,7 @@ impl<'a> LayerProgram for Step38<'a> {
     /// ([`Parts38::beside`]).
     fn shadow(&mut self, port: &mut StepLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
         let x = port.hybrid().boundary().normed();
-        self.p.beside(self.branch, at.layer, Some(x))
+        self.p.beside(&mut self.branch, at.layer, Some(x))
     }
 
     /// The wait, the gated sum, and the host tier told the layer is enqueued
@@ -2011,7 +2283,7 @@ impl<'a> LayerProgram for Step38<'a> {
 /// ([`StagedRows::enqueue`]); a pass of several slots has its rows in the
 /// arena before its launch.
 pub(super) struct Verify38<'a> {
-    pub(super) branch: &'a mut Branch,
+    pub(super) branch: WalkBranch<'a>,
     pub(super) p: Parts38<'a>,
     pub(super) head: &'a mut Head,
     pub(super) copies: Vec<RowsCopy<'a>>,
@@ -2070,10 +2342,11 @@ impl<'a> LayerProgram for Verify38<'a> {
     fn front(&mut self, port: &mut StepLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
         let l = at.layer;
         self.p.arrive(self.arrival, l)?;
-        self.p.front(self.branch, l)?;
+        self.p.front(&mut self.branch, l)?;
         let hy = port.hybrid();
         self.p.ffn_mix(l, Some(hy.boundary_mut().normed_mut()))?;
-        self.p.route(l, Some(hy.boundary().normed()))?;
+        self.p
+            .route(&mut self.branch, l, Some(hy.boundary().normed()))?;
         let sink = self.p.c.gpu.layer_sink(l)?;
         let stream = self.p.c.gpu.stream();
         let m = self.p.m;
@@ -2088,7 +2361,7 @@ impl<'a> LayerProgram for Verify38<'a> {
     /// activations ([`Parts38::beside`]).
     fn shadow(&mut self, port: &mut StepLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
         let x = port.hybrid().boundary().normed();
-        self.p.beside(self.branch, at.layer, Some(x))
+        self.p.beside(&mut self.branch, at.layer, Some(x))
     }
 
     /// The wait, the gated sum over the `m` columns' host sums, and the host
@@ -2122,7 +2395,7 @@ impl<'a> LayerProgram for Verify38<'a> {
 /// the head and the final rows are the caller's ([`Pass38::head`],
 /// [`Pass38::finals`]).
 pub(super) struct Pass38<'a> {
-    pub(super) branch: &'a mut Branch,
+    pub(super) branch: WalkBranch<'a>,
     pub(super) p: Parts38<'a>,
 }
 
@@ -2165,7 +2438,9 @@ impl<'a> Pass38<'a> {
     /// call's tap reads its rows ([`super::body38::Prompt38Sink`]): the last
     /// layer's combine alone over the unit's columns, the one the head's mix
     /// applies first ([`Parts38::head_mix`]), so each row holds the target's
-    /// final streams. One launch.
+    /// final streams. One launch, and a copy where the layers' entries are odd
+    /// ([`head_enters`]): the head's mix would move the streams to the buffer
+    /// their readers take ([`final_res`]), and no head runs here.
     pub(super) fn finals(&mut self) -> Result<(), GpuError> {
         let p = &mut self.p;
         let gpu = p.c.gpu;
@@ -2173,7 +2448,17 @@ impl<'a> Pass38<'a> {
         let s = &mut *p.s;
         p.c.k
             .hc
-            .enqueue_combine(gpu.stream(), &mut s.res[p.cur], &s.y, p.m, fault, &s.hc)
+            .enqueue_combine(gpu.stream(), &mut s.res[p.cur], &s.y, p.m, fault, &s.hc)?;
+        if p.cur == final_res(p.plans) {
+            return Ok(());
+        }
+        let [a, b] = &mut s.res;
+        let (from, to) = if p.cur == 0 { (a, b) } else { (b, a) };
+        let (rows, wide) = (0..p.m, p.c.geo.wide());
+        let from = rows_of(from, &rows, wide)?;
+        rows_mut(to, &rows, wide)?.copy_from_device_raw(&from, gpu.stream())?;
+        p.cur ^= 1;
+        Ok(())
     }
 }
 
@@ -2193,9 +2478,9 @@ impl<'a> LayerProgram for Pass38<'a> {
     /// slot's place into the arena's `sel` from the slot map's card copy.
     fn front(&mut self, port: &mut BatchLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
         let l = at.layer;
-        self.p.front(self.branch, l)?;
+        self.p.front(&mut self.branch, l)?;
         self.p.ffn_mix(l, None)?;
-        self.p.route(l, None)?;
+        self.p.route(&mut self.branch, l, None)?;
         let key = port.key(at);
         let stream = self.p.c.gpu.stream();
         let s = &mut *self.p.s;
@@ -2230,7 +2515,7 @@ impl<'a> LayerProgram for Pass38<'a> {
     /// The shared expert beside the card leg over the arena's `ffn_x`
     /// ([`Parts38::beside`]).
     fn shadow(&mut self, _: &mut BatchLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
-        self.p.beside(self.branch, at.layer, None)
+        self.p.beside(&mut self.branch, at.layer, None)
     }
 
     /// The gated sum over the host sums the walk's serve uploaded, or the

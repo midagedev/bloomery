@@ -1494,7 +1494,8 @@ fn argmax_geometry() -> Result<bool, GateError> {
     /// The head's vocabulary: the one vector a decode step argmaxes.
     const ARGMAX_N: usize = 102_400;
 
-    // Every argmax entry: the step's head runs this pair.
+    // The one-block argmax entries: a draft's Markov step and Muse Spark's head run them. The
+    // shared head's spreads over blocks (`argmax_spread`), whose own test holds its shape.
     ptx_shapes(&["argmax_fault", "argmax_rows_fault"], |c, _| {
         let ntid = c
             .reqntid

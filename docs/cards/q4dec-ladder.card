@@ -1,0 +1,20 @@
+# q4dec-ladder: Qwen4-35B-A3B's plain step, one change on top of the other, no arithmetic changed anywhere. Us of the 3,800 us step, [derived]
+# from the node trace of 2026-12-23 (q4dec-trace) unless it says otherwise:
+#   new kernels (both binaries at flow 0): the mix asks for its weights before its barrier and in one go (norm, down, up), 81 sites x 1.2 = -100;
+#     the router's row in one go on a block of one warp, 40 x 1.5 = -60
+#   flow 3: beta.alpha beside q.k.v (-195), the card leg's first quantize beside the router (-58)
+#   flow 7: an attention layer's five projections in one launch (-55)
+#   flow 23: the shared expert starts beside the router, so the routed experts run without it for most of their time (-60)
+#   flow 87: no handoff launch where the router's ids are the card's places (-52)
+#   flow 119: the conv and the delta step in one launch; z beside them is nearly as long (6.6 of 7.2 us), so only -18
+#   flow 94: the delta layer's three projections in one launch in place of flow 1's order: slower than flow 87 by 100
+kind: ab
+question: how much of the plain step do launch order and earlier loads take away, and which of the eight changes pay?
+term: plain tok/s @ struct.ids, temperature 0, 2,000 tokens, flow 119 of the new binary over flow 0 of the old, UD-Q4_K_XL, RTX 5090 600 W
+unit: %
+rounds: 2
+predict: 10..20
+condition: one lease a round, no draft in any arm, every arm prints its flow at load; the ids of every arm are the same (the runner exits 2 when they differ); the first repetition of a server is cold and left out; TIMING_GPU names the card
+decide-in: keep every rung that is at least 0.8 % over the one below it, drop the rest, then A/B the kept set on DFlash 2 and MTP
+decide-below: trace the top rung by node and read which launch did not get shorter or now runs beside something it waits for
+decide-above: as decide-in, and say which term the derivation left out

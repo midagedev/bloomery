@@ -8,6 +8,8 @@
 //! - [`q5k`]: Q5_K's decoder (the qh plane's bit as a code's fifth bit).
 //! - [`q8_0`]: Q8_0's decoder over the file's 34-byte blocks, eight to a
 //!   Walk A super-block.
+//! - [`down_join`]: the down over rows of two super-blocks with the slots' sum and
+//!   the shared expert's add in one launch, bit for bit the launches it replaces.
 //! - [`sel`]: the down `_sel` and the gate·up with its rule as a launch
 //!   argument, generic bodies and the launchers of their Q5_K and Q8_0
 //!   entries and the Q4_K gate·up; [`crate::quant_sel`] writes the entries.
@@ -23,6 +25,7 @@
 //! to declare; this family only adds the kernels.
 
 pub mod act;
+pub mod down_join;
 pub mod q5k;
 pub mod q8_0;
 pub mod sel;

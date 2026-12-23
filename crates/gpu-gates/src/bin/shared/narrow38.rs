@@ -60,9 +60,9 @@ impl Narrow {
         }
     }
 
-    /// The nodes of a call that holds `wide` on the f32 arm: a mix is three launches on either.
-    pub fn nodes(self, wide: usize) -> usize {
-        wide + self.packs
+    /// The nodes of a call whose launches are `own` before the arm's packings.
+    pub fn nodes(self, own: usize) -> usize {
+        own + self.packs
     }
 
     /// The launches that pack layer `l`'s rows into BF16 pairs for its narrow sites: the mixer's

@@ -58,18 +58,21 @@
 //! when the map is set — at the load, when a gate plants one and at reset —
 //! so a walk reads one field.
 
-use super::plan38::Geo38;
+use super::plan38::{Geo38, router};
 use super::program38::Ctx38;
 use super::scratch38::PASS_ROWS;
 use super::swap38::Qwen38Stacks;
-use crate::card_leg::{CardLeg, LegBufs, LegRun, LegShape, LegStacks, RouteW, StackW};
+use crate::card_leg::{CardLeg, HeldRun, LegBufs, LegRun, LegShape, LegStacks, RouteW, StackW};
 use crate::card_slots::{CardAcc, CardJoin, DownRows, DownStore, SharedJoin};
+use crate::host::slots::Slot;
 use crate::hybrid::SlotMap;
 use crate::kquant::Act;
+use crate::kquant::down_join::DownJoin;
 use crate::q38::CardTierSharedAddArgs;
+use crate::site::{self, SiteTy};
 use crate::weights::{DevWeight, Weights};
 use crate::{Gpu, GpuError};
-use cuda_core::DeviceBuffer;
+use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::GgmlType;
 use model::arch::names::routed_stacks;
 use model::placement::accepts::{self, Program};
@@ -304,6 +307,30 @@ impl SelRun {
         };
         self.leg.enqueue_rows(gpu, &mut self.bufs, &run, down)
     }
+
+    /// [`SelRun::enqueue`] over the rows [`Card38::enqueue_quantize`] left in
+    /// the buffers: its launches but the first.
+    fn enqueue_held(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        (l, cl): (usize, &LegLayer),
+        m: usize,
+        sel: &DeviceBuffer<u32>,
+        down: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let stacks = cl.leg_stacks(w)?;
+        stacks.check(cl.slots, self.bufs.shape())?;
+        let run = HeldRun {
+            layer: l,
+            stacks: &stacks,
+            m,
+            sel,
+            n_card: cl.reach,
+            rule: Act::SiluMul,
+        };
+        self.leg.enqueue_rows_held(gpu, &mut self.bufs, &run, down)
+    }
 }
 
 /// The leg's launches and the buffers every walk's card layers write, for up
@@ -324,6 +351,8 @@ pub(super) struct Card38 {
     /// Per layer, whether the step and the verify run it without a host leg
     /// ([`Card38::hostless`]).
     hostless: Vec<bool>,
+    /// Per layer, whether a one-row step's gate·up routes ([`Card38::routes`]).
+    routes: Vec<bool>,
     /// Per layer, the experts the map holds on the card as of the last residency
     /// boundary that moved them ([`Card38::follow`]); the load's count until then.
     live: Vec<AtomicUsize>,
@@ -499,6 +528,14 @@ impl Card38 {
             .iter()
             .map(|c| !keep_host && c.as_ref().is_some_and(|c| c.n_card == g.experts))
             .collect();
+        let id_is_slot: Vec<bool> = hostless
+            .iter()
+            .enumerate()
+            .map(|(l, &all)| {
+                let own = |e: u32| matches!(map.slot(l, e), Some(Slot::Card(s)) if s == e);
+                all && (0..).take(g.experts).all(own)
+            })
+            .collect();
         let mut forms = Vec::new();
         for (l, c) in per.iter().enumerate() {
             if let Some(c) = c {
@@ -534,10 +571,24 @@ impl Card38 {
         } else {
             DownStore::of_load(map, keep_host)
         };
+        let mut routes = Vec::with_capacity(per.len());
+        for (l, c) in per.iter().enumerate() {
+            routes.push(match (c, &run) {
+                (Some(c), Some(r)) => {
+                    id_is_slot[l]
+                        && (g.n_used, g.experts) == (8, 256)
+                        && CardLeg::joined(&r.sel.bufs, c.down_ty).is_some()
+                        && CardLeg::routed(c.gate_up_ty).is_some()
+                        && site::resident_type(w, WHAT, &router(l))? == SiteTy::F32
+                }
+                _ => false,
+            });
+        }
         Ok(Card38 {
             geo: g,
             layers: per,
             hostless,
+            routes,
             live,
             down,
             blocks32_gate_up,
@@ -573,6 +624,48 @@ impl Card38 {
             self.hostless.len()
         );
         self.hostless[l]
+    }
+
+    /// Hostless layer `l`'s down, slots' sum and shared add are one launch
+    /// ([`CardLeg::enqueue_down_join`]).
+    pub(super) fn joins_down(&self, l: usize) -> bool {
+        self.hostless(l)
+            && match (self.layer(l), &self.run) {
+                (Some(cl), Some(r)) => CardLeg::joined(&r.sel.bufs, cl.down_ty).is_some(),
+                _ => false,
+            }
+    }
+
+    /// Layer `l`'s gate·up routes a one-row step's logits itself
+    /// ([`CardLeg::enqueue_gate_up_routed`]): the router is F32 and its ids, eight a
+    /// token, are the card's places as they are (the layer has no host leg and
+    /// expert `e` is the card's row `e`, for every expert), and the down after
+    /// it is the joined one. The load decides it once.
+    pub(super) fn routes(&self, l: usize) -> bool {
+        self.joins_down(l) && self.routes[l]
+    }
+
+    /// [`Card38::enqueue_rows`] of a layer that [`Card38::routes`], the
+    /// quantized row [`Card38::enqueue_quantize`]'s and the logits `route`'s.
+    pub(super) fn enqueue_routed(
+        &mut self,
+        c: &Ctx38<'_>,
+        l: usize,
+        route: &mut crate::route_softmax::RouterOut,
+    ) -> Result<(), GpuError> {
+        let (Some(cl), Some(r)) = (
+            self.layers.get(l).and_then(Option::as_ref),
+            self.run.as_mut(),
+        ) else {
+            return Err(no_card(l));
+        };
+        let stacks = cl.leg_stacks(c.w)?;
+        stacks.check(cl.slots, r.sel.bufs.shape())?;
+        let run = (&stacks, l, Act::SiluMul);
+        let router = (&c.k.routed, route);
+        r.sel
+            .leg
+            .enqueue_gate_up_routed(c.gpu, &mut r.sel.bufs, run, router)
     }
 
     /// Every layer of the load runs without a host leg ([`Card38::hostless`]).
@@ -757,8 +850,8 @@ impl Card38 {
     }
 
     /// Enqueue layer `l`'s card leg over a unit of `m` columns (module doc):
-    /// `x` the normed rows (`[m][HIDDEN]`), `sel` the slots' places (ten a
-    /// column), `weights` the router's (eleven a column: the routed slots,
+    /// over the rows [`Card38::enqueue_quantize`] left, `sel` the slots' places
+    /// (ten a column), `weights` the router's (eleven a column: the routed slots,
     /// then the shared expert's gate), into the card sum ([`Card38::acc`]).
     /// [`CARD_LAUNCHES`] launches. A layer without card experts, and `m`
     /// outside `1..=PASS_ROWS`, are refused by name. Asynchronous,
@@ -767,12 +860,11 @@ impl Card38 {
         &mut self,
         c: &Ctx38<'_>,
         l: usize,
-        x: &DeviceBuffer<f32>,
         m: usize,
         sel: &DeviceBuffer<u32>,
         weights: &DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
-        self.enqueue_rows(c, l, x, m, sel)?;
+        self.enqueue_rows(c, l, m, sel)?;
         let (Some(cl), Some(r)) = (
             self.layers.get(l).and_then(Option::as_ref),
             self.run.as_mut(),
@@ -795,37 +887,94 @@ impl Card38 {
 
     /// [`Card38::enqueue`] but the card sum: the card slots' down outputs
     /// stay in the leg's rows for a tier or hostless layer's join
-    /// ([`Card38::enqueue_tier_join`], [`Card38::enqueue_hostless_join`]).
-    /// [`TIER_CARD_LAUNCHES`] launches.
+    /// ([`Card38::enqueue_tier_join`], [`Card38::enqueue_hostless_join`]), and
+    /// where the join runs the down itself ([`Card38::joins_down`]) the gate·up's
+    /// q8_1 columns do. [`TIER_CARD_LAUNCHES`] launches with the quantize, or
+    /// one less.
     pub(super) fn enqueue_rows(
         &mut self,
         c: &Ctx38<'_>,
         l: usize,
-        x: &DeviceBuffer<f32>,
         m: usize,
         sel: &DeviceBuffer<u32>,
     ) -> Result<(), GpuError> {
+        let joined = self.joins_down(l);
         let (Some(cl), Some(r)) = (
             self.layers.get(l).and_then(Option::as_ref),
             self.run.as_mut(),
         ) else {
             return Err(no_card(l));
         };
-        r.sel.enqueue(c.gpu, c.w, (l, cl), x, m, sel, &mut r.down)
+        if joined {
+            let stacks = cl.leg_stacks(c.w)?;
+            stacks.check(cl.slots, r.sel.bufs.shape())?;
+            let run = HeldRun {
+                layer: l,
+                stacks: &stacks,
+                m,
+                sel,
+                n_card: cl.reach,
+                rule: Act::SiluMul,
+            };
+            return r.sel.leg.enqueue_gate_up_held(c.gpu, &mut r.sel.bufs, &run);
+        }
+        r.sel.enqueue_held(c.gpu, c.w, (l, cl), m, sel, &mut r.down)
+    }
+
+    /// The first `m` normed rows `x` into the leg's q8_1 columns, on
+    /// `stream`: the leg's first launch, which needs no slot and so runs
+    /// beside the router. [`Card38::enqueue_rows`] reads them. A layer without
+    /// card experts is refused by name.
+    pub(super) fn enqueue_quantize(
+        &mut self,
+        gpu: &Gpu,
+        stream: &CudaStream,
+        l: usize,
+        x: &DeviceBuffer<f32>,
+        m: usize,
+    ) -> Result<(), GpuError> {
+        let (true, Some(r)) = (self.has(l), self.run.as_mut()) else {
+            return Err(no_card(l));
+        };
+        r.sel
+            .leg
+            .enqueue_quantize(gpu, stream, &mut r.sel.bufs, x, m, l)
     }
 
     /// Sum a hostless layer's retained down rows and add its gated shared
     /// expert in one launch, with the same slot order as the card sum.
     pub(super) fn enqueue_hostless_join(
-        &self,
+        &mut self,
         c: &Ctx38<'_>,
         (l, m): (usize, usize),
         (sel, sh, weights): (&DeviceBuffer<u32>, &DeviceBuffer<f32>, &DeviceBuffer<f32>),
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
-        let (Some(cl), Some(r)) = (self.layer(l), self.run.as_ref()) else {
+        let joined = self.joins_down(l);
+        let (Some(cl), Some(r)) = (
+            self.layers.get(l).and_then(Option::as_ref),
+            self.run.as_mut(),
+        ) else {
             return Err(no_card(l));
         };
+        if joined {
+            let a = DownJoin {
+                weights,
+                sel,
+                sh,
+                n: self.geo.hidden,
+                m,
+                n_card: cl.reach,
+                w_pitch: self.geo.w_pitch(),
+                gate: Some(self.geo.n_used),
+                fault: c.gpu.layer_sink(l)?,
+            };
+            let stacks = cl.leg_stacks(c.w)?;
+            return r
+                .sel
+                .leg
+                .enqueue_down_join(c.gpu, &mut r.sel.bufs, &stacks, &a, y);
+        }
         let a = CardJoin {
             down: DownRows::F32(&r.down),
             w: weights,

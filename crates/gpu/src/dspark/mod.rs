@@ -92,8 +92,13 @@ pub struct FuseWeights {
     reason = "one a draft, made once at load and never moved after"
 )]
 enum ContextIn {
-    /// fc and the hidden norm, a group of rows at a time.
-    Fc(FcWeights),
+    /// fc and the hidden norm, a group of rows at a time. With `pairs` (under
+    /// layers of [`DraftLayers::reads_bf16`]) the group's rows as BF16 pairs
+    /// there first, and the product over them.
+    Fc {
+        w: FcWeights,
+        pairs: Option<DeviceBuffer<f32>>,
+    },
     /// The same of an NVFP4 fc: the group's rows as bf16 columns, the W4A16
     /// product, the norm.
     Fc4 { w: Fc4Weights, k: W4a16, cols: Cols },
@@ -215,6 +220,12 @@ pub trait DraftLayers {
     /// refuses by name. The default says the captures always hold.
     fn replayable(&self) -> Result<(), GpuError> {
         Ok(())
+    }
+
+    /// Whether this load's Q8_0 products read their rows rounded to BF16: the
+    /// owner's Q8_0 fc then reads its rows so too.
+    fn reads_bf16(&self) -> bool {
+        false
     }
 
     /// Card bytes these layers hold at `ctx` positions.
@@ -553,7 +564,7 @@ impl<L: DraftLayers> DsparkBody<L> {
         embed: EmbedSource,
     ) -> Result<DsparkBody<L>, GpuError> {
         let widest = shape.ids_per_block();
-        Self::build(gpu, shape, layers, ContextIn::Fc(fc), head, embed, widest)
+        Self::new_proposing(gpu, shape, layers, fc, head, embed, widest)
     }
 
     /// [`DsparkBody::new`] for proposals of at most `widest` ids (1..= the
@@ -574,7 +585,21 @@ impl<L: DraftLayers> DsparkBody<L> {
         embed: EmbedSource,
         widest: usize,
     ) -> Result<DsparkBody<L>, GpuError> {
-        Self::build(gpu, shape, layers, ContextIn::Fc(fc), head, embed, widest)
+        let pairs = if layers.reads_bf16() {
+            let feat = shape.taps.len() * shape.hidden;
+            if feat == 0 || !feat.is_multiple_of(128) {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!("fc over {feat} tapped values: BF16 rows of a multiple of 128"),
+                ));
+            }
+            let words = L::APPEND_GROUP * feat / 2;
+            Some(DeviceBuffer::zeroed(gpu.stream(), words)?)
+        } else {
+            None
+        };
+        let context = ContextIn::Fc { w: fc, pairs };
+        Self::build(gpu, shape, layers, context, head, embed, widest)
     }
 
     /// [`DsparkBody::new_proposing`] for a draft whose fc is an NVFP4 matrix
@@ -640,7 +665,7 @@ impl<L: DraftLayers> DsparkBody<L> {
         let () = Self::COUNTS;
         let refuse = |detail: String| GpuError::shape(WHAT, detail);
         shape.check().map_err(|e| refuse(e.to_string()))?;
-        if let (Context::Fuse { mixes }, ContextIn::Fc(_) | ContextIn::Fc4 { .. }) =
+        if let (Context::Fuse { mixes }, ContextIn::Fc { .. } | ContextIn::Fc4 { .. }) =
             (&shape.context, &context)
         {
             return Err(refuse(format!(
@@ -664,7 +689,7 @@ impl<L: DraftLayers> DsparkBody<L> {
             )));
         }
         match &context {
-            ContextIn::Fc(fc) => {
+            ContextIn::Fc { w: fc, .. } => {
                 let (qs, d) = (&fc.fc.qs, &fc.fc.d);
                 if (qs.rows(), qs.cols()) != (hidden, feat / 4)
                     || (d.rows(), d.cols()) != (hidden, feat / 32)
@@ -836,21 +861,30 @@ impl<L: DraftLayers> DsparkBody<L> {
         let s = gpu.stream();
         let (group, hidden) = (L::APPEND_GROUP, self.hidden);
         match &mut self.context {
-            ContextIn::Fc(fc) => {
+            ContextIn::Fc { w: fc, pairs } => {
                 for r0 in (0..n).step_by(group) {
                     let rows = group.min(n - r0);
                     let feat = self.feats.f32s(r0 * self.feat, rows * self.feat)?;
-                    gpu.q8f32().enqueue_q8_0_gemv_mcol(
-                        s,
-                        Q8_0GemvMcolArgs {
-                            qs: &fc.fc.qs,
-                            d: &fc.fc.d,
-                            x: &feat,
-                            m: rows,
-                            out: GemvOut::TokenMajor,
-                            y: &mut self.fc_out,
-                        },
-                    )?;
+                    if let Some(xb) = pairs.as_mut() {
+                        let (values, sink) = (rows * self.feat, gpu.unlabelled_sink());
+                        let w = (&fc.fc.qs, &fc.fc.d);
+                        gpu.elem()
+                            .enqueue_to_bf16_pairs(s, &feat, values, sink, xb)?;
+                        gpu.q8f32()
+                            .enqueue_q8_0_w8a16(s, w, xb, rows, &mut self.fc_out)?;
+                    } else {
+                        gpu.q8f32().enqueue_q8_0_gemv_mcol(
+                            s,
+                            Q8_0GemvMcolArgs {
+                                qs: &fc.fc.qs,
+                                d: &fc.fc.d,
+                                x: &feat,
+                                m: rows,
+                                out: GemvOut::TokenMajor,
+                                y: &mut self.fc_out,
+                            },
+                        )?;
+                    }
                     let mut normed =
                         WindowMut::of_mut(&mut self.x, 4 * r0 * hidden, rows * hidden)?;
                     gpu.elem().enqueue_rms_norm(
@@ -1217,7 +1251,9 @@ impl<L: DraftLayers> DsparkBody<L> {
 
     /// Card bytes of the owner's working buffers for a draft of `shape` over
     /// rows of `hidden` values, `host` when it embeds the block's rows on the
-    /// host, before any load: [`OwnHeld::working`] less the head's scratch.
+    /// host, before any load: [`OwnHeld::working`] less the head's scratch and,
+    /// for layers that read BF16 rows, less the tapped rows' pairs beside the fc
+    /// (`APPEND_GROUP` rows of `taps * hidden` values, 2 B each).
     #[must_use]
     pub fn working_bytes(shape: &DsparkShape, hidden: usize, host: bool) -> u64 {
         let words: usize = Self::working_lens(shape, hidden, host).iter().sum();
@@ -1238,7 +1274,7 @@ impl<L: DraftLayers> DsparkBody<L> {
     #[must_use]
     pub fn own_held(&self) -> OwnHeld {
         let mut weights = match &self.context {
-            ContextIn::Fc(fc) => vec![
+            ContextIn::Fc { w: fc, .. } => vec![
                 fc.fc.qs.buf().num_bytes() as u64,
                 fc.fc.d.buf().num_bytes() as u64,
                 fc.norm.buf().num_bytes() as u64,
@@ -1252,16 +1288,17 @@ impl<L: DraftLayers> DsparkBody<L> {
             }
         };
         weights.extend(self.head.weight_buffers());
-        let fc4 = match &self.context {
+        let fc_rows = match &self.context {
             ContextIn::Fc4 { k, cols, .. } => k.bytes() + cols.buf.num_bytes() as u64,
-            _ => 0,
+            ContextIn::Fc { pairs: Some(p), .. } => p.num_bytes() as u64,
+            ContextIn::Fc { pairs: None, .. } | ContextIn::Fuse { .. } => 0,
         };
         let working = (self.x.num_bytes()
             + self.fc_out.num_bytes()
             + self.feats.device_bytes()
             + self.block_in.device_bytes()) as u64
             + self.head.scratch_bytes()
-            + fc4;
+            + fc_rows;
         OwnHeld { weights, working }
     }
 
@@ -1328,12 +1365,15 @@ impl<L: DraftLayers> DsparkBody<L> {
         self.head.launches_of(m.min(self.head_rows))
     }
 
-    /// Launches of the owner's part of an append of `n` rows: fc and the
-    /// hidden norm for each group of rows, or the one fuse launch.
+    /// Launches of the owner's part of an append of `n` rows: fc (and its
+    /// rows' rounding, where it reads BF16) and the hidden norm for each group
+    /// of rows, or the one fuse launch.
     #[must_use]
     pub fn fc_launches(&self, n: usize) -> usize {
         match &self.context {
-            ContextIn::Fc(_) => 2 * n.div_ceil(L::APPEND_GROUP),
+            ContextIn::Fc { pairs, .. } => {
+                (2 + usize::from(pairs.is_some())) * n.div_ceil(L::APPEND_GROUP)
+            }
             ContextIn::Fc4 { w, .. } => {
                 let (rows, k) = w.fc.shape();
                 let sum = usize::from(w4a16::plan(rows, k).0 > 1);

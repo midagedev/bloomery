@@ -38,6 +38,58 @@ fn untaken(free: u32, p: f32) -> f32 {
     if free != 0 { p } else { f32::NEG_INFINITY }
 }
 
+/// Where [`route_warp_gated`] leaves a token's routing.
+pub(crate) trait RouteOut {
+    /// Expert `e`'s probability.
+    ///
+    /// # Safety
+    /// `e` is below the experts, written by one lane.
+    unsafe fn prob(&mut self, e: usize, v: f32);
+    /// Slot `s`'s expert.
+    ///
+    /// # Safety
+    /// `s` is at most the routed slots, written by one lane.
+    unsafe fn id(&mut self, s: usize, v: u32);
+    /// Slot `s`'s weight.
+    ///
+    /// # Safety
+    /// As [`RouteOut::id`].
+    unsafe fn weight(&mut self, s: usize, v: f32);
+    /// The router's fault, raised once a token.
+    fn raise(&self, fault: FaultSink) {
+        fault.raise(FaultSite::Router);
+    }
+}
+
+/// Token `t`'s slots of a router's outputs: `n` probabilities and `slots` ids
+/// and weights a token.
+struct TokenRoute<'a, 'p, 'i, 'w> {
+    t: usize,
+    n: usize,
+    slots: usize,
+    probs: &'a mut DisjointSlice<'p, f32>,
+    ids: &'a mut DisjointSlice<'i, u32>,
+    weights: &'a mut DisjointSlice<'w, f32>,
+}
+
+impl RouteOut for TokenRoute<'_, '_, '_, '_> {
+    #[inline(always)]
+    unsafe fn prob(&mut self, e: usize, v: f32) {
+        // SAFETY: inside token t's probabilities (`route_warp_gated`'s contract).
+        unsafe { *self.probs.get_unchecked_mut(self.t * self.n + e) = v };
+    }
+    #[inline(always)]
+    unsafe fn id(&mut self, s: usize, v: u32) {
+        // SAFETY: inside token t's ids (`route_warp_gated`'s contract).
+        unsafe { *self.ids.get_unchecked_mut(self.t * self.slots + s) = v };
+    }
+    #[inline(always)]
+    unsafe fn weight(&mut self, s: usize, v: f32) {
+        // SAFETY: inside token t's weights (`route_warp_gated`'s contract).
+        unsafe { *self.weights.get_unchecked_mut(self.t * self.slots + s) = v };
+    }
+}
+
 /// One token's routing by one warp for a router whose last row is a shared
 /// expert's gate ([`gated`]'s contract): `32 · PER_LANE` experts, lane `L`
 /// owning experts `L + 32 j`. On entry `p` holds the token's expert logits,
@@ -69,20 +121,16 @@ fn untaken(free: u32, p: f32) -> f32 {
     reason = "device core: it is handed a kernel entry's flat arguments (rust-quality R8)"
 )]
 #[inline(always)]
-unsafe fn route_warp_gated<const PER_LANE: usize>(
+pub(crate) unsafe fn route_warp_gated<const PER_LANE: usize>(
     g: f32,
     p: *mut f32,
     used: usize,
-    t: usize,
-    probs: &mut DisjointSlice<f32>,
-    ids: &mut DisjointSlice<u32>,
-    weights: &mut DisjointSlice<f32>,
+    out: &mut impl RouteOut,
     fault: FaultSink,
 ) {
     let n = 32 * PER_LANE;
     let slots = used + 1;
     let lane = warp::lane_id() as usize;
-    let pb = t * n + lane;
     let mut finite = g.is_finite();
     let mut j = 0usize;
     while j < PER_LANE {
@@ -99,16 +147,16 @@ unsafe fn route_warp_gated<const PER_LANE: usize>(
         while j < PER_LANE {
             // SAFETY: lane + 32 j < n — the token's probs slots (this fn's
             // contract); entries `lane + 32 j` are this lane's own.
-            unsafe { *probs.get_unchecked_mut(pb + 32 * j) = f32::NAN };
+            unsafe { out.prob(lane + 32 * j, f32::NAN) };
             j += 1;
         }
         if lane == 0 {
-            fault.raise(FaultSite::Router);
+            out.raise(fault);
             let mut s = 0usize;
             while s < slots {
                 // SAFETY: s < used + 1, inside the token's weights slots
                 // (this fn's contract); lane 0 is the only writer.
-                unsafe { *weights.get_unchecked_mut(t * slots + s) = f32::NAN };
+                unsafe { out.weight(s, f32::NAN) };
                 s += 1;
             }
         }
@@ -157,7 +205,7 @@ unsafe fn route_warp_gated<const PER_LANE: usize>(
             let at = p.add(lane + 32 * j);
             let pj = *at / inv;
             *at = pj;
-            *probs.get_unchecked_mut(pb + 32 * j) = pj;
+            out.prob(lane + 32 * j, pj);
         }
         j += 1;
     }
@@ -221,7 +269,7 @@ unsafe fn route_warp_gated<const PER_LANE: usize>(
         if lane == 0 {
             // SAFETY: s < used, inside the token's ids slots (this fn's
             // contract); lane 0 is the only writer.
-            unsafe { *ids.get_unchecked_mut(t * slots + s) = bi };
+            unsafe { out.id(s, bi) };
         }
         s += 1;
     }
@@ -229,14 +277,14 @@ unsafe fn route_warp_gated<const PER_LANE: usize>(
     if lane < used {
         // SAFETY: lane < used, inside the token's weights slots (this fn's
         // contract); lane `lane` is slot `lane`'s only writer.
-        unsafe { *weights.get_unchecked_mut(t * slots + lane) = mine / chosen };
+        unsafe { out.weight(lane, mine / chosen) };
     }
     if lane == 0 {
         // SAFETY: slot `used` is the token's last ids and weights slot (this
         // fn's contract); lane 0 is its only writer.
         unsafe {
-            *ids.get_unchecked_mut(t * slots + used) = n as u32;
-            *weights.get_unchecked_mut(t * slots + used) = sigmoid(g);
+            out.id(used, n as u32);
+            out.weight(used, sigmoid(g));
         }
     }
 }
@@ -318,7 +366,15 @@ unsafe fn publish_route_gated<const PER_LANE: usize>(
     // <= 32 and its slots are inside probs, ids and weights (this fn's
     // contract).
     unsafe {
-        route_warp_gated::<PER_LANE>(g, pt, used, wi, probs, ids, weights, fault);
+        let mut out = TokenRoute {
+            t: wi,
+            n,
+            slots: used + 1,
+            probs,
+            ids,
+            weights,
+        };
+        route_warp_gated::<PER_LANE>(g, pt, used, &mut out, fault);
     }
 }
 
@@ -409,7 +465,7 @@ unsafe fn gated_fused_body<const PER_LANE: usize, W: RowValues>(
 /// `lane`; `w` holds at least `(row + 1)·k` values, `x.len() >= m_cols·k`,
 /// `k` a positive multiple of 32, `m_cols` in 1..=8.
 #[inline(always)]
-unsafe fn fused_row_sums<W: RowValues>(
+pub(super) unsafe fn fused_row_sums<W: RowValues>(
     w: W,
     x: &[f32],
     k: u32,
@@ -765,7 +821,15 @@ unsafe fn gated_route_body<const PER_LANE: usize>(
     // warp-uniform); 1 <= used <= 32, and token t's slots are inside probs,
     // ids and weights (this fn's contract), written by this warp alone.
     unsafe {
-        route_warp_gated::<PER_LANE>(g, pt, used as usize, t, probs, ids, weights, fault);
+        let mut out = TokenRoute {
+            t,
+            n,
+            slots: used as usize + 1,
+            probs,
+            ids,
+            weights,
+        };
+        route_warp_gated::<PER_LANE>(g, pt, used as usize, &mut out, fault);
     }
 }
 

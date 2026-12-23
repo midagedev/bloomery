@@ -83,6 +83,7 @@
 //! decision, the quantization and the token-major copy the type needs, and
 //! an output that is a part of a joined layout.
 
+use crate::dense_join::{Bf16Site, DenseJoinKernels, Q8Site};
 use crate::gemm::{
     Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput, GemmKernels,
     GemmRoute, GemmWeight, MmaForm, ProductOut, SwigluSlots,
@@ -861,6 +862,54 @@ pub fn narrow_on(
     const WHAT: &str = "site::narrow";
     gpu.q8f32()
         .enqueue_q8_0_w8a16(stream, q8_0_planes(w, WHAT, name)?, xb, m, y)
+}
+
+/// Whether [`join_on`] runs the sites `coded` and `wide` of one input in one launch: every
+/// `coded` one resident as Q8_0 and every `wide` one as BF16, all of one width in whole steps of
+/// 256 values. A name `w` does not hold is a named error.
+pub fn join_fits(w: &Weights, coded: [&str; 3], wide: [&str; 2]) -> Result<bool, GpuError> {
+    const WHAT: &str = "site::join_fits";
+    let k = w.resident(WHAT, coded[0])?.k();
+    let mut fits = k > 0 && k.is_multiple_of(256);
+    for name in coded {
+        let weight = w.resident(WHAT, name)?;
+        fits &= matches!(weight, DevWeight::Q8_0 { .. }) && weight.k() == k;
+    }
+    for name in wide {
+        let weight = w.resident(WHAT, name)?;
+        fits &= matches!(weight, DevWeight::Bf16 { .. }) && weight.k() == k;
+    }
+    Ok(fits)
+}
+
+/// A site of a [`join_on`] launch: a resident weight's name and its output.
+pub type JoinSite<'a> = (&'a str, &'a mut DeviceBuffer<f32>);
+
+/// The one-column products over `x` of three Q8_0 sites `coded` and of two BF16 ones `wide` in one
+/// launch, each output bit for bit its own gemv's ([`resident_gemv`]; [`crate::dense_join`]).
+/// Sites [`join_fits`] does not hold are refused by name.
+pub fn join_on(
+    stream: &cuda_core::CudaStream,
+    kernels: &DenseJoinKernels,
+    w: &Weights,
+    x: &DeviceBuffer<f32>,
+    [a, b, c]: [JoinSite<'_>; 3],
+    [d, e]: [JoinSite<'_>; 2],
+) -> Result<(), GpuError> {
+    const WHAT: &str = "site::join";
+    let q8 = |(name, y)| -> Result<Q8Site<'_>, GpuError> {
+        Ok(Q8Site {
+            planes: q8_0_planes(w, WHAT, name)?,
+            y,
+        })
+    };
+    let bf16 = |(name, y)| -> Result<Bf16Site<'_>, GpuError> {
+        match w.resident(WHAT, name)? {
+            DevWeight::Bf16 { w, .. } => Ok(Bf16Site { w, y }),
+            _ => Err(GpuError::tensor(WHAT, name, "a BF16 weight")),
+        }
+    };
+    kernels.enqueue(stream, [q8(a)?, q8(b)?, q8(c)?], [bf16(d)?, bf16(e)?], x)
 }
 
 /// The BF16 columns [`w4a16_on`] and [`w4a16_quad_on`] read: `out` holds `x`'s first `n` values as
