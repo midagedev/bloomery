@@ -27,6 +27,7 @@ mod gemma_encoder;
 pub mod generic;
 pub mod glimmer;
 pub mod glm5next;
+pub mod glm_loop;
 pub mod hy4;
 pub mod hybrid;
 pub mod inkling2;
