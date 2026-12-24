@@ -117,6 +117,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::RESIDENCY,
     bloomery_levers::XSTREAM,
     bloomery_levers::BULK_PROMPT,
+    bloomery_levers::MXFP6,
     bloomery_levers::HOST_POPULATE,
     bloomery_levers::HOST_LOCK,
     bloomery_levers::CARD_DONTNEED,
@@ -138,6 +139,8 @@ static FOUND: OnceLock<Option<Found>> = OnceLock::new();
 struct Found {
     /// The model's path, which the block's source is found from (`walk::draft_source`).
     path: PathBuf,
+    /// What the trunk's load asked of the folder's map, which the block is asked too.
+    ask: model_hf::folder::Ask,
     /// The trunk's header facts the block is read by.
     hp: Hparams,
     /// The card bytes the drafted plan reserves beside its terms
@@ -157,9 +160,10 @@ fn found_of(path: &Path, header: &Split) -> Result<Option<Found>, GateError> {
     let word = levers
         .draft_word(&[DraftWord::Mtp, DraftWord::Off])
         .map_err(|e| e.to_string())?;
+    let ask = bloomery_gpu_gates::model_file::ask(levers.mxfp6());
     let found = word != Some(DraftWord::Off)
         && Hparams::read(header)?.n_nextn == 1
-        && walk::draft_source(path)?.is_some();
+        && walk::draft_source(path, ask)?.is_some();
     let Some(depth) = draft_depth(word, None, found).map_err(|e| format!("BLOOMERY_DRAFT: {e}"))?
     else {
         return Ok(None);
@@ -167,6 +171,7 @@ fn found_of(path: &Path, header: &Split) -> Result<Option<Found>, GateError> {
     let inputs = plan_inputs_drafted(header, bloomery_gpu_mistral5::body::PASS_ROWS, depth + 1)?;
     Ok(Some(Found {
         path: path.to_owned(),
+        ask,
         hp: inputs.hp.clone(),
         reserve: inputs.prompt_reserve,
         depth,
@@ -246,7 +251,7 @@ impl Family for Mistral5 {
             )
             .into());
         };
-        let source = walk::draft_source(&found.path)?.ok_or_else(|| {
+        let source = walk::draft_source(&found.path, found.ask)?.ok_or_else(|| {
             format!(
                 "the next-token block of {} was found at the read and is gone now",
                 found.path.display()

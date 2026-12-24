@@ -21,12 +21,19 @@ use super::act32::ColsForm;
 use super::{Gemm32Kernels, ProductOut};
 use crate::GpuError;
 use crate::fault::FaultSink;
-use crate::q8f32::{E4m3Scales, E4m3Weight};
+use crate::q8f32::{E4m3Scales, E4m3Weight, Q8F32Kernels};
+use crate::tensor::DeviceTensor;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
 use std::sync::Arc;
 
 /// Values of K one scale word covers.
 pub const BULK_LINE: usize = 128;
+
+/// Batch rows from which an MXFP6 weight's product is shorter by way of MXFP8's plane
+/// ([`Gemm32Kernels::enqueue_mxfp6_w8a8_unpacked`]) than over its own words, measured on 18,536 rows of
+/// 3,072 values: the copy adds 42 us to a launch at any row count, the packed words 37 us at 512
+/// rows and 128 at 2,048.
+pub const UNPACKED_ROWS: usize = 640;
 
 /// `cols` batch rows of `k` values as MXFP8 planes: the codes, `k / 4` words a
 /// row, the UE8M0 scale words, `k / 128` a row, and a refusal word a row, which
@@ -254,7 +261,7 @@ impl Gemm32Kernels {
         y: impl Into<ProductOut<'y>>,
     ) -> Result<(), GpuError> {
         const WHAT: &str = "Gemm32Kernels::enqueue_mxfp8_w8a8_bulk";
-        if w.scales != E4m3Scales::Mxfp8 {
+        if !matches!(w.scales, E4m3Scales::Mxfp8 | E4m3Scales::Mxfp6) {
             return Err(GpuError::shape(
                 WHAT,
                 format!(
@@ -291,6 +298,30 @@ impl Gemm32Kernels {
         return self.native.mxfp8_w8a8(stream, w, x, &form.planes, &t, y);
         #[cfg(not(bloomery_nvfp4_mma))]
         Err(GpuError::state(WHAT, NATIVE))
+    }
+
+    /// [`Self::enqueue_mxfp8_w8a8_bulk`] of the MXFP6 weight `w`, its codes first written to `plane` as
+    /// MXFP8's plane holds them: the same bits, two launches, the second [`Self::enqueue_mxfp8_w8a8_bulk`]'s
+    /// MXFP8 tile. What `plane` held is lost. Refused by name: a weight of other words, a `plane`
+    /// shorter than a byte a value.
+    pub fn enqueue_mxfp6_w8a8_unpacked<'y>(
+        &self,
+        (stream, q8): (&CudaStream, &Q8F32Kernels),
+        w: E4m3Weight<'_>,
+        plane: &mut DeviceBuffer<u32>,
+        (x, form): (&DeviceBuffer<f32>, &BulkForm),
+        n: usize,
+        y: impl Into<ProductOut<'y>>,
+    ) -> Result<(), GpuError> {
+        let (rows, k) = w.dimensions("Gemm32Kernels::enqueue_mxfp6_w8a8_unpacked")?;
+        q8.enqueue_mxfp6_unpack(stream, w, plane)?;
+        let codes = DeviceTensor::<u32>::window_of(plane, 0, rows, k / 4)?;
+        let w = E4m3Weight {
+            qs: &codes,
+            e: w.e,
+            scales: E4m3Scales::Mxfp8,
+        };
+        self.enqueue_mxfp8_w8a8_bulk(stream, w, (x, form), n, y)
     }
 }
 

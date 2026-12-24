@@ -1248,6 +1248,7 @@ fn dense_site(w: &Weights, name: &str, rows: usize, k: usize) -> Result<(), GpuE
         DevWeight::F32 { k, .. }
         | DevWeight::Bf16 { k, .. }
         | DevWeight::Mxfp8 { k, .. }
+        | DevWeight::Mxfp6 { k, .. }
         | DevWeight::Fp8B128 { k, .. }
         | DevWeight::Q8_0 { k, .. }
         | DevWeight::KQuant { k, .. } => Some(*k),

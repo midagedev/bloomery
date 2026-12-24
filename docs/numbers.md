@@ -97,6 +97,42 @@ Decode tok/s of the second request, two servers an arm.
   prose, +9.3 % on plain steps (`m5dec-fork`); the host experts' `tanh` eight lanes at a time instead of a libm call a value +5.1 to +10.6 % on conversation, +6.9 and +12.5 %
   plain (`m5dec-tanh`); up to three drafts, stopped by the block's own chance, against two +13.7 % on 7,000 structured ids, +3.5 % on prose (`m5dec-depth`).
 
+## Mistral 5 Nano holds its trunk in six-bit words (main after 0.4.14)
+
+The matrices a decode step reads whole (the mixers, the attention, the shared and dense feed-forwards, the output projection) are fitted at the load to E2M3 words, 25 bytes a 32 weights
+where MXFP8 takes 33; `BLOOMERY_MXFP6=off` holds them in MXFP8. One RTX 5090 32 GB (600 W), Threadripper PRO 5975WX, the `MXFP4` folder, `generate_mistral5 --placed --ctx 4608`, 1,200
+greedy ids, one lease of 2026-12-24, four rounds, paired ([`m5six-ab`](cards/m5six-ab.card)), tok/s:
+
+| | MXFP8 | E2M3 words | |
+|---|---:|---:|---:|
+| Conversation, drafted | 256.6 | **268.4** | +4.6 % ± 4.2 |
+| Structured, drafted | 325.1 | **339.4** | +4.4 % ± 7.0 |
+| Prose, drafted | 265.3 | **298.7** | +12.6 % ± 6.5 |
+| Conversation, plain steps | 198.9 | **225.2** | +13.2 % |
+| Structured, plain steps | 201.6 | **230.1** | +14.1 % |
+| Prose, plain steps | 201.9 | **231.7** | +14.8 % |
+| 4,096-id prompt, a load's first | 7,066 | **7,192** | +1.8 % |
+| 4,096-id prompt, its second | 7,102 | **7,276** | +2.5 % |
+
+- **What it costs in quality.** KL divergence from the folder's own 16-bit words, 48 texts (12 each of English, Korean, code and tool calls), 8,740 positions, the same experts on the card in
+  every arm. The 16-bit arm's output projection is in MXFP8 as every load's is, so the rows leave that rounding out for MXFP8 and count it against the six-bit one.
+
+  | | MXFP8 | E2M3 words | paired by text |
+  |---|---:|---:|---:|
+  | Decoding, mean KLD | 0.0032 ± 0.0006 | 0.0037 ± 0.0004 | +0.0005 ± 0.0003, worse in 45 of 48 |
+  | Decoding, same first id | 97.8 % | 97.5 % | −0.3 ± 0.2 points |
+  | As prompts, mean KLD | 0.0031 ± 0.0004 | 0.0040 ± 0.0005 | +0.0009 ± 0.0002, worse in 43 of 48 |
+  | As prompts, same first id | 98.1 % | 97.5 % | −0.6 ± 0.2 points |
+
+- **Host memory.** The least `BLOOMERY_HOST_ROOM` at which `bloomery-serve --ctx-size 8192 --plan` seats the folder with its draft, the card idle, bisected to 16 MB: 10.36 GB for 13.75 GB
+  in MXFP8 (10.23 for 13.64 with `BLOOMERY_DRAFT=off`). Below it the plan is refused by name; at it 21.6 GB of the experts page from NVMe (22.5 in MXFP8).
+- **Where the time goes.** A plain step reads 25/33 of the bytes its dense products read, and the plan seats 8,158 experts on the card for 7,890, 0.9 GB of them. Drafted, prose also kept more ids a
+  window in this run (1.876 for 1.808) and conversation fewer (1.819 for 1.897): the two words write different texts, so a drafted row is the words and the text together. The plain
+  rows are the words and the experts seated in the room they free.
+- On a long prompt the codes are written out to bytes before a chunk's products of 640 rows or more. The timed build borrowed 805 MB of the card for that where 57 MB does, and gave it back under the
+  first step: a 4,096-id prompt and the step after it took 674.4 ms for MXFP8's 656.6. The engine borrows 57 MB now; that time and the two prompt rows are the timed build's and were not taken
+  again.
+
 ## DeepSeek V4.1 Flash on a host whose RAM just holds it (main after 0.4.13)
 
 `bq3km` + r8 at the serving defaults, `BLOOMERY_HOST_ROOM=238715871232`, one lease on the RTX 5090, 2026-12-23, two rounds, tok/s ([`poolroom`](cards/poolroom.card)). Before, every expert fitted

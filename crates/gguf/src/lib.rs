@@ -2928,8 +2928,8 @@ mod private_tests {
     /// them: through a split and nowhere else. The strict open refuses each
     /// by the tensor's name; `Split::open` sizes F8 rows one byte a
     /// value, MXFP8 33 bytes a 32 values, NVFP4 rows 9 bytes a 16 values,
-    /// FP8_B128 132 bytes a 128 values, MLX_A4 and MLX_A4H 36 bytes a 64 values and
-    /// MLX_A8 and MLX_A8H 68 bytes a 64 values,
+    /// FP8_B128 132 bytes a 128 values, MLX_A4 and MLX_A4H 36 bytes a 64 values,
+    /// MLX_A8 and MLX_A8H 68 bytes a 64 values and MXFP6 400 bytes a 512 values,
     /// keeps each id and hands back
     /// the bytes as written; an id past them is refused by both. A private
     /// table cannot claim their ids.
@@ -2946,6 +2946,7 @@ mod private_tests {
         let a4h: Vec<u8> = (0..72u32).map(|i| (i * 19 + 10) as u8).collect();
         let a8h: Vec<u8> = (0..136u32).map(|i| (i * 23 + 12) as u8).collect();
         let mr: Vec<u8> = (0..68u32).map(|i| (i * 29 + 14) as u8).collect();
+        let m6: Vec<u8> = (0..800u32).map(|i| (i * 31 + 16) as u8).collect();
         let decl = |name: &str, dims: Vec<u64>, ty: GgmlType, nbytes| TensorDecl {
             name: name.to_string(),
             dims,
@@ -2956,7 +2957,7 @@ mod private_tests {
         let b8_ty = GgmlType::FP8_B128;
         let (a4_ty, a8_ty) = (GgmlType::MLX_A4, GgmlType::MLX_A8);
         let (a4h_ty, a8h_ty) = (GgmlType::MLX_A4H, GgmlType::MLX_A8H);
-        let mr_ty = GgmlType::MXFP4_ROWS;
+        let (mr_ty, m6_ty) = (GgmlType::MXFP4_ROWS, GgmlType::MXFP6);
         write_file(
             &p,
             &[],
@@ -2970,6 +2971,7 @@ mod private_tests {
                 (decl("a4h", vec![128, 1], a4h_ty, 72), a4h.clone()),
                 (decl("a8h", vec![128, 1], a8h_ty, 136), a8h.clone()),
                 (decl("mr", vec![64, 2], mr_ty, 68), mr.clone()),
+                (decl("m6", vec![512, 2], m6_ty, 800), m6.clone()),
             ],
         );
         assert!(
@@ -2984,6 +2986,7 @@ mod private_tests {
             ("a4h", a4h_ty, vec![128, 1], &a4h),
             ("a8h", a8h_ty, vec![128, 1], &a8h),
             ("mr", mr_ty, vec![64, 2], &mr),
+            ("m6", m6_ty, vec![512, 2], &m6),
         ] {
             let only = d.join(format!("{name}-only.gguf"));
             let t = decl(name, dims, ty, bytes.len() as u64);
@@ -3003,6 +3006,7 @@ mod private_tests {
             ("a4h", a4h_ty, 2006, [128, 1], &a4h),
             ("a8h", a8h_ty, 2007, [128, 1], &a8h),
             ("mr", mr_ty, 2009, [64, 2], &mr),
+            ("m6", m6_ty, 2010, [512, 2], &m6),
         ] {
             let (s, t) = split.find(name).unwrap();
             assert_eq!(
@@ -3029,24 +3033,28 @@ mod private_tests {
             (Some(64), Some(68))
         );
         assert_eq!((mr_ty.blck_size(), mr_ty.type_size()), (Some(32), Some(17)));
-        // PIN(2026-12-18): id 2009 is MXFP4_ROWS now, so the first id no table names is 2010. The
-        // derivation: the table's ids run 2000..=2009, one a type; FAIL-first, with 2009 here the
-        // writer refuses the 66 bytes as 2 blocks of 17.
+        assert_eq!(
+            (m6_ty.blck_size(), m6_ty.type_size()),
+            (Some(512), Some(400))
+        );
+        // PIN(2026-12-24): id 2010 is MXFP6 now, so the first id no table names is 2011. The
+        // derivation: the table's ids run 2000..=2010, one a type; FAIL-first, with 2010 here the
+        // writer refuses rows of 32 values off MXFP6's 512.
         let other = d.join("other.gguf");
         write_file(
             &other,
             &[],
             &[(
-                decl("o", vec![32, 2], GgmlType::Unknown(2010), 66),
+                decl("o", vec![32, 2], GgmlType::Unknown(2011), 66),
                 vec![0; 66],
             )],
         );
         assert!(matches!(
             Split::open(&other),
             Err(LoadError::Shard { ref source, .. })
-                if matches!(**source, LoadError::UnsupportedType { ty: GgmlType::Unknown(2010), .. })
+                if matches!(**source, LoadError::UnsupportedType { ty: GgmlType::Unknown(2011), .. })
         ));
-        for id in [2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009] {
+        for id in 2000..=2010 {
             let table = [PrivateType {
                 id,
                 blck: 1,

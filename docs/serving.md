@@ -1733,6 +1733,11 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   where even the shortest does not fit. `BLOOMERY_BULK_PROMPT=off` keeps the plain passes, and a load that cannot run it refuses `on` by name. A long prompt's
   logits differ from the plain passes' by the card's activation format, and the second token waits until the card
   holds its own experts again (75 to 130 ms on an RTX 5090).
+  On such a card the matrices every id reads (the mixers' and attention's projections, the dense and shared
+  feed-forward, the draft's and the output) are held as E2M3 words, six bits a weight and an 8-bit power of two for
+  every 32: 25 bytes where MXFP8 takes 33. The load fits them from the folder's 16-bit values. `BLOOMERY_MXFP6=off`
+  holds MXFP8 instead; the two round differently, so their answers may part. What each costs in KLD is in
+  [numbers.md](numbers.md).
 
 ### 9.4 Nemotron
 

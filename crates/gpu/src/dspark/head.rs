@@ -114,7 +114,8 @@ use crate::mtp::{ArgmaxPArgs, MtpKernels};
 use crate::mxfp4::{NV_BLOCK_VALUES, Nvfp4Kernels, Nvfp4Weight};
 use crate::q6k_ids::{Q6kIdsArgs, Q6kIdsKernels};
 use crate::q8f32::{
-    Bf16GemvIdsArgs, Bf16GemvMcolArgs, GemvOut, Mxfp8GemvIdsArgs, Q8_0GemvIdsArgs, Q8_0GemvMcolArgs,
+    Bf16GemvIdsArgs, Bf16GemvMcolArgs, E4m3Scales, E4m3Weight, GemvOut, Mxfp8GemvIdsArgs,
+    Q8_0GemvIdsArgs, Q8_0GemvMcolArgs,
 };
 use crate::token_major::TokenMajor;
 use crate::{DeviceTensor, Fault, FaultSink, FaultSite, Gpu, GpuError, Q8Act, launch_u32};
@@ -1462,8 +1463,11 @@ impl Head {
                 return gpu.q8f32().enqueue_mxfp8_gemv_ids(
                     s,
                     Mxfp8GemvIdsArgs {
-                        qs: &qs.w,
-                        e: &e.w,
+                        w: E4m3Weight {
+                            qs: &qs.w,
+                            e: &e.w,
+                            scales: E4m3Scales::Mxfp8,
+                        },
                         ids: map,
                         rows,
                         x,
@@ -1609,10 +1613,10 @@ impl Head {
                 gpu.q8f32().enqueue_e4m3_gemv(
                     s,
                     crate::q8f32::E4m3GemvArgs {
-                        w: crate::q8f32::E4m3Weight {
+                        w: E4m3Weight {
                             qs: &qs.w,
                             e: &e.w,
-                            scales: crate::q8f32::E4m3Scales::Mxfp8,
+                            scales: E4m3Scales::Mxfp8,
                         },
                         x: &self.normed,
                         m,

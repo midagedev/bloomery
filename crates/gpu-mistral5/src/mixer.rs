@@ -8,7 +8,7 @@
 //! decay`, six BF16 tensors joined at load in the card's row order, [`gdp_in`]), `gdp_conv_prep`,
 //! `gdp_delta` (the gated group norm fused) and the output projection.
 //!
-//! A `*` mixer is eleven: the indexer query's LayerNorm, the joined `wq | wk | wv` (MXFP8,
+//! A `*` mixer is eleven: the indexer query's LayerNorm, the joined `wq | wk | wv` (MXFP8 or MXFP6,
 //! [`attn_qkv`]), the joined indexer `wk | weights_proj` (BF16, [`indexer_kw`]), the indexer's
 //! `wq_b`, the index key append (LayerNorm, e4m3), the K/V append (q8_0 planes), the score, the
 //! top-k, the listed flash (segments and merge) and `wo`. At one row the joined outputs are cut

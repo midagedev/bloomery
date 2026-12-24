@@ -351,7 +351,7 @@ impl Bulk {
                 ),
             ));
         }
-        let widths = body.prog.bulk_widths(body.mixers.bulk_widths());
+        let widths = body.prog.bulk_widths(w, body.mixers.bulk_widths());
         let widest = BulkPass::of(limits.pass_rows, &limits);
         let lenders: Vec<LoanLayer> = (0..blocks)
             .filter(|&b| body.walk[b].moe && body.prog.n_card(b) > 0)

@@ -33,9 +33,10 @@
 //! (2026-12-18, chonk-mtp's report), read 0.316 / 0.320 / 0.254 / 0.212 / 0.209 against the shares' 0.25 band.
 //!
 //! The prompt pass: each prompt as the load's pass (units of [`PASS_ROWS`] through the host tier's batch port,
-//! [`Body::prompt`]) and four steps after it against the prompt as steps (logits within a band, greedy ids equal), and
-//! p300's pass at the two smaller card shares (at 0 every routed slot is the host union's) against the plan's steps. Its
-//! FAIL-first: the GDP state zeroed at p300's first unit boundary turns the pass's logits red.
+//! [`Body::prompt`]) and four steps after it against the prompt as steps (the first GDP blocks' recurrent states within a band,
+//! greedy ids equal, the logits' distance printed), and p300's pass at the two smaller card shares (at 0 every routed slot is
+//! the host union's) against the plan's steps. Its FAIL-first: the GDP state zeroed inside p300, at the first unit's boundary
+//! and at three quarters, turns the state clause red.
 //!
 //! The shipped default (`admit`): a load of the plan as `generate_mistral5 --placed` opens it with its levers unset
 //! (`shared/mistral5_levers.rs`: the residency machine at the family's serving word, `quick-p0-s2`, and the prompt stream's `admit`,
@@ -47,10 +48,11 @@
 //! load's after many steps (card rounding, not damage): these clauses say whether the logits stay in the bands.
 //!
 //! The bulk prompt ([`Body::arm_bulk`] at `on`, which a serving load takes for a prompt of [`BULK_LIMITS`]' least length):
-//! each prompt as one bulk pass of one chunk and of chunks of 64 rows ([`BULK_ARMS`]), a pass of any length, on a load of
-//! the other levers unset with the next-token draft armed. The pass and four steps after it against the plan's steps (the pass arm's clauses) and
-//! against the reference's logits in the free arm's criteria, and the draft's depths off its last row against the
-//! reference's in the draft arm's bands. Its premise: the passes left experts on the host, copied some and skipped some.
+//! each prompt as one bulk pass of one chunk and of chunks of 64 rows ([`BULK_ARMS`]), a pass of any length, on a load of the
+//! other levers unset with the next-token draft armed. The pass and four steps after it against the plan's steps (the pass
+//! arm's clauses) and against the reference's logits in the free arm's criteria, the max |delta| in a band of its own (its
+//! FAIL-first: the reference's planted defects), and the draft's depths off its last row against the reference's in the draft
+//! arm's bands. Its premise: the passes left experts on the host, copied some and skipped some.
 //! Then the lengths `on` takes ([`LONG_IDS`], the taps' ids run on), under the family's own limits, against the small
 //! passes of the same load: the KL divergence of the last row, and its greedy id where the small passes' top-1 gap is over
 //! [`LONG_GAP`]; the [`LONG_STEPS`] steps after it, fed the small passes' ids, by the same KL; and the longest once more as
@@ -98,6 +100,12 @@
 //! gives (`generate_mistral5 --write-draft`, the same tensors made once and written), against the folder's in place: p300's
 //! draft output rows and logits at depths 1..=3 and the k = 2 window walk's ids, windows kept, acceptance and next step, each
 //! bit for bit equal. Its FAIL-first: the twin with the input pack's norms dropped must read unequal.
+//!
+//! The words: the load's dense matrices are the ones a user's load holds, six-bit where the build's card reads them
+//! (`model_file::ask`) against the taps over the same (`ref_mistral5_fit6_*`), else eight-bit (`ref_mistral5_fit_*`); the
+//! third argument, `six` or `eight`, names them. Under six-bit ones a further load holds the eight-bit words, `BLOOMERY_MXFP6=off`'s,
+//! to p8's taps over them (`ref_mistral5_fit_real`), free and forced, its clauses named `eight_…`. That a load holds the words it
+//! asked for is its distance to each words' taps (`…words_nearer_…`): the bands take either words against the other's taps.
 //!
 //! The stored arm: a load of the folder with every BF16 matrix in its own words (`model_hf::arch::mistral5::Stored`) against
 //! the taps over them (`ref_mistral5_real`): p8's prompt and steps, free and forced, in the bands above, its clauses named
@@ -162,6 +170,7 @@ mod gate {
     use model_hf::arch::mistral5::{Checkpoint, Stored};
     use model_hf::folder::{self, Ask};
     use refset::arch::mistral5::{self as taps, Prompt, TapSet};
+    use refset::family::Family;
     use runtime::bulk::BulkLimits;
     use std::collections::BTreeSet;
     use std::path::Path;
@@ -263,13 +272,34 @@ mod gate {
     /// (`failfirst_split*_boundary_one_off`).
     const SPLIT_BOUNDARY_LOGIT_MAX_ABS: f64 = 0.41;
 
-    /// The logits of the prompt as the load's pass (units of [`PASS_ROWS`] through the host tier's batch port) and four steps
-    /// after it, against the prompt as steps, max |delta|: the card's GEMM against its gemv past eight rows and the host's
-    /// union over a unit's columns against its one-column legs, which move the router's near-tie rows past p8 (p8, one unit
-    /// inside the gemv's eight columns, is bit for bit). Far below the carry dropped at a unit boundary (2.252).
-    /// PIN(2026-12-18): 1.5 times the measured 9.400e-1 (RTX 5090, the plan at ctx 512 and passes of 128 rows, p300's
-    /// second pass).
-    const PASS_LOGIT_MAX_ABS: f64 = 1.41;
+    /// The recurrent state the prompt as the load's pass leaves against the prompt as steps: the largest relative distance over
+    /// the first [`STATE_STORES`] GDP blocks. The two run the same words through two products, the pass's with the activations
+    /// rounded to MXFP8 and the step's without, and each block adds to the distance of the ones before it. A state dropped inside
+    /// the prompt is a fault of the state, and the logits after it hide it: the state forgets, and they stay as near as another
+    /// text's. So the state is judged, and the logits' distance is printed.
+    ///
+    /// PIN(2026-12-24): 1.5 times the largest of 66 walks at each word (RTX 5090: 11 prompts of 8 to 380 ids, in units of 128 and
+    /// as bulk passes of chunks of 16 to 512 rows): 7.9e-2 with six-bit words, 8.5e-2 with eight-bit ones. This gate's own three
+    /// prompts read at most 6.3e-2 at either. The state zeroed in p300 reads 0.454 at position 128 and 0.641 at 225, 3.6 and 5.0
+    /// times the band, at both words (`failfirst_pass_p300_state_dropped_at*`).
+    ///
+    /// It takes the place of a band of 1.41 on the logits' largest difference, 1.5 times 0.940 on this gate's prompts: over the 55
+    /// bulk walks of the 66 that difference has a median of 0.89 and a maximum of 3.44 with six-bit words (0.78 and 4.41 with
+    /// eight-bit ones), past 1.41 in 52 and 42 of 275 passes, while the state dropped at 128 reads 1.97 on p300. Neither the
+    /// logits' cosine nor their KL divergence parts the two either (a walk's mean 1 - cosine: healthy to 7.3e-3, dropped 5.4e-3).
+    const GDP_STATE_REL: f64 = 0.128;
+
+    /// The GDP blocks [`GDP_STATE_REL`] is judged over, from the first: blocks 0 to 16, the longest run in which the state of any
+    /// one block dropped alone reads over twice the band (2.26 at the least).
+    ///
+    /// What the clause does not see: a fault of the 18 deeper blocks' states alone. Their healthy distances run to 0.218 (block
+    /// 31) and 0.373 (block 39), and the state dropped at 128 reads 0.298 and 0.284 there. Their median over a walk does not part
+    /// the two by enough either: 1.5 times its healthy maximum is 0.170, over half of the 0.318 the drop at 128 reads. So their
+    /// largest distance is printed.
+    const STATE_STORES: usize = 14;
+
+    /// Where the FAIL-first zeroes p300's state: the first unit's boundary, and three quarters into the prompt.
+    const STATE_DROPS: [usize; 2] = [PASS_ROWS, 225];
 
     /// The residual `l2` of p8's prompt (routes forced) against the whole model's acts-off taps: the two tiers' arithmetic
     /// with the reference's activation rounding out of the comparison.
@@ -282,6 +312,22 @@ mod gate {
         logits: Vec<f32>,
         argmax: u32,
     }
+
+    /// A prompt walked, as steps or as the load's pass, and the steps after it.
+    struct Walked {
+        /// Each pass's logits and argmax, the prompt's first.
+        passes: Vec<(Vec<f32>, u32)>,
+        /// The GDP blocks' recurrent states after the prompt, in block order.
+        states: Vec<Vec<f32>>,
+    }
+
+    /// The bulk arm's logits against the reference's, max |delta|: the bulk pass rounds every product's activations, the first
+    /// block's on, where the free arm's steps do not, so its band is its own; the cosine, the top-1, the top 20 and the greedy
+    /// ids stay judged as the free arm's.
+    /// PIN(2026-12-24): 1.5 times the largest of 30 readings at each word (RTX 5090, p300's fourth pass in chunks of 64): 1.655
+    /// with six-bit words, 1.504 with eight-bit ones. The next largest is 1.380. The reference's planted defects are red under
+    /// it at either word: p8's bulk logits read 7.3 to 18.1 from theirs (`failfirst_bulk_*`).
+    const BULK_REF_LOGIT_MAX_ABS: f64 = 2.48;
 
     /// The model's `E` blocks: `(block, sublayer)`.
     struct Layout {
@@ -366,6 +412,16 @@ mod gate {
         })
     }
 
+    /// The GDP blocks' recurrent states, in block order ([`Mixers::copied`] lists each block's ring before its state).
+    fn gdp_states(model: &mut GpuModel<Body>) -> Result<Vec<Vec<f32>>, GateError> {
+        let (gpu, _, body) = model.body_parts(NAME)?;
+        let stores = body.mixers_mut().copied();
+        let states = stores.into_iter().skip(1).step_by(2);
+        Ok(states
+            .map(|s| s.to_host_vec(gpu.stream()))
+            .collect::<Result<_, _>>()?)
+    }
+
     /// The prompt `ids` as steps and a step a `fed` id from a reset model, the reference `p`'s routes forced when `forced`
     /// (taps armed so). Each pass's [`Seen`]; `tapped` reads the taps.
     fn walk(
@@ -375,6 +431,17 @@ mod gate {
         forced: Option<Forced<'_>>,
         tapped: bool,
     ) -> Result<Vec<Seen>, GateError> {
+        Ok(walk_states(model, lay, (ids, fed), forced, tapped)?.0)
+    }
+
+    /// [`walk`] and the GDP blocks' recurrent states after its prompt.
+    fn walk_states(
+        model: &mut GpuModel<Body>,
+        lay: &Layout,
+        (ids, fed): (&[u32], &[u32]),
+        forced: Option<Forced<'_>>,
+        tapped: bool,
+    ) -> Result<(Vec<Seen>, Vec<Vec<f32>>), GateError> {
         model.reset()?;
         let mut out = Vec::new();
         let argmax = match forced {
@@ -389,6 +456,7 @@ mod gate {
             }
         };
         out.push(seen(model, argmax, tapped)?);
+        let states = gdp_states(model)?;
         for k in 1..PASSES.min(fed.len() + 1) {
             if let Some(f) = forced {
                 force(model, lay, f, (k, 0))?;
@@ -396,17 +464,17 @@ mod gate {
             let argmax = model.step(&[fed[k - 1]])?;
             out.push(seen(model, argmax, tapped)?);
         }
-        Ok(out)
+        Ok((out, states))
     }
 
-    /// The prompt `ids` as the load's pass ([`Body::prompt`]) from a reset model, then a step a `fed` id; each pass's logits
-    /// and argmax. With `drop_at`, the prompt runs as two calls cut at that position with the GDP state zeroed between them
-    /// (the FAIL-first of a carry dropped at a unit boundary).
+    /// The prompt `ids` as the load's pass ([`Body::prompt`]) from a reset model, then a step a `fed` id. With `drop_at`, the
+    /// prompt runs as two calls cut at that position with the GDP state zeroed between them (the FAIL-first of a state dropped
+    /// inside the prompt).
     fn walk_pass(
         model: &mut GpuModel<Body>,
         (ids, fed): (&[u32], &[u32]),
         drop_at: Option<usize>,
-    ) -> Result<Vec<(Vec<f32>, u32)>, GateError> {
+    ) -> Result<Walked, GateError> {
         model.reset()?;
         let first = match drop_at {
             None => Body::prompt(model, ids)?,
@@ -417,12 +485,13 @@ mod gate {
                 Body::prompt(model, &ids[cut..])?
             }
         };
-        let mut out = vec![(model.logits()?, first)];
+        let mut passes = vec![(model.logits()?, first)];
+        let states = gdp_states(model)?;
         for k in 1..PASSES.min(fed.len() + 1) {
             let argmax = model.step(&[fed[k - 1]])?;
-            out.push((model.logits()?, argmax));
+            passes.push((model.logits()?, argmax));
         }
-        Ok(out)
+        Ok(Walked { passes, states })
     }
 
     /// The greedy ids a drafted walk is judged on (the prompt's argmax first).
@@ -433,27 +502,46 @@ mod gate {
     /// [`Body::verify`] takes runs as the captured pass.
     const CAPTURED_KS: [usize; 6] = [1, 3, 4, 5, 6, 7];
 
-    /// The pass arm's clauses: `got` (the prompt as the pass and its steps) against `want` (the prompt as steps), each
-    /// pass's logits within [`PASS_LOGIT_MAX_ABS`] and its greedy id equal; at p8 (one unit inside the gemv's eight
-    /// columns) the logits bit for bit as information.
-    fn judge_pass(ck: &mut Checks, at: &str, got: &[(Vec<f32>, u32)], want: &[(Vec<f32>, u32)]) {
-        for (k, ((gl, ga), (wl, wa))) in got.iter().zip(want).enumerate() {
-            ck.band(
-                &format!("{at}_pass{k}_logit_max_abs"),
-                "pass_logit_max_abs",
-                max_abs(gl, wl),
-                PASS_LOGIT_MAX_ABS,
-            );
+    /// The largest relative distance of the GDP states `got` from `want`: over the first [`STATE_STORES`], and over the rest.
+    fn state_dist(got: &Walked, want: &Walked) -> Result<(f64, f64), GateError> {
+        if got.states.len() != want.states.len() || got.states.len() <= STATE_STORES {
+            return Err(format!(
+                "{} GDP states against {}; the state clause reads more than {STATE_STORES}",
+                got.states.len(),
+                want.states.len()
+            )
+            .into());
+        }
+        let far: Vec<f64> = (got.states.iter().zip(&want.states))
+            .map(|(g, w)| rel(g, w).1)
+            .collect();
+        let most = |d: &[f64]| d.iter().copied().fold(0.0, f64::max);
+        let (judged, deep) = far.split_at(STATE_STORES);
+        Ok((most(judged), most(deep)))
+    }
+
+    /// The pass arm's clauses: `got` (the prompt as the pass and its steps) against `want` (the prompt as steps): the GDP states
+    /// after the prompt within [`GDP_STATE_REL`] and each pass's greedy id equal. The logits' largest difference is printed; at
+    /// p8 (one unit inside the gemv's eight columns) they are bit for bit.
+    fn judge_pass(ck: &mut Checks, at: &str, got: &Walked, want: &Walked) -> Result<(), GateError> {
+        let (state, deep) = state_dist(got, want)?;
+        ck.band(
+            &format!("{at}_gdp_state_rel"),
+            "gdp_state_rel",
+            state,
+            GDP_STATE_REL,
+        );
+        println!("{at} (information): the deeper GDP states' largest distance {deep:.3e}");
+        for (k, ((gl, ga), (wl, wa))) in got.passes.iter().zip(&want.passes).enumerate() {
             ck.line(
                 &format!("{at}_pass{k}_greedy"),
                 ga == wa,
                 &format!("pass {ga} steps {wa}"),
             );
-            if at.ends_with("p8") {
-                let (same, d) = bits(gl, wl);
-                println!("{at}_pass{k} (information): bit for bit {same} (max |delta| {d:.2e})");
-            }
+            let (same, d) = bits(gl, wl);
+            println!("{at}_pass{k} (information): logits bit for bit {same} (max |delta| {d:.3e})");
         }
+        Ok(())
     }
 
     /// The worst residual and update distances of a pass against tap `k` of `p`: `(resid, at, E update, other update)`.
@@ -482,6 +570,56 @@ mod gate {
             }
         }
         Ok((worst, at, moe, other))
+    }
+
+    /// How far the passes `seen` lie from `p`'s: the relative distance of what a sublayer wrote, the mean over the passes and every
+    /// sublayer but the `E` ones, whose experts are the file's own words under any load.
+    fn update_mean(lay: &Layout, seen: &[Seen], p: &Prompt) -> Result<f64, GateError> {
+        let (mut sum, mut n) = (0.0f64, 0usize);
+        for (k, s) in seen.iter().enumerate() {
+            let update = p.f32s(&format!("pass{k}.update"))?;
+            for i in (0..lay.sublayers).filter(|i| lay.moe.iter().all(|(_, sub)| sub != i)) {
+                let mine = s.taps.update.get(i * DIM..(i + 1) * DIM).unwrap_or(&[]);
+                sum += rel(mine, &update[i * DIM..(i + 1) * DIM]).1;
+                n += 1;
+            }
+        }
+        Ok(sum / n.max(1) as f64)
+    }
+
+    /// A tap family and its served set: the reference over one kind of words.
+    type Served = (&'static Family, &'static str);
+
+    /// Which words `model` holds: p8 lies nearer the taps over its own, `own`, than the taps over each of `others`
+    /// ([`update_mean`]), every walk at the routes of the taps it is held to. The bands of [`judge`] do not say it: two kinds of
+    /// words part by less than the activations' rounding they leave room for, and a load of either passes them against the other's
+    /// taps. The model's taps are armed with forced routes.
+    ///
+    /// Read on the RTX 5090, to the stored, the eight-bit and the six-bit taps: a load of the stored words 0.0466, 0.0595, 0.0655,
+    /// of the eight-bit ones 0.0596, 0.0451, 0.0528, of the six-bit ones 0.0638, 0.0503, 0.0472. Half the plan's experts moved to
+    /// the host change none of them by more than 1.1 %.
+    fn nearest_own(
+        ck: &mut Checks,
+        model: &mut GpuModel<Body>,
+        lay: &Layout,
+        (own, others): (Served, &[Served]),
+    ) -> Result<(), GateError> {
+        let mut to = |(family, set): Served| -> Result<f64, GateError> {
+            let p = TapSet::named(family, set)?.prompt(taps::PROMPTS[0])?;
+            let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
+            let seen = walk(model, lay, (&ids, &fed), only(&p), true)?;
+            update_mean(lay, &seen, &p)
+        };
+        let mine = to(own)?;
+        for &other in others {
+            let theirs = to(other)?;
+            ck.line(
+                &format!("p8_words_nearer_{}_than_{}", own.1, other.1),
+                mine < theirs,
+                &format!("mean update distance {mine:.4e} against {theirs:.4e}"),
+            );
+        }
+        Ok(())
     }
 
     /// Every clause of one arm's passes against the reference `p`.
@@ -664,14 +802,78 @@ mod gate {
     /// A header and, for a checkpoint folder, its part source.
     type Header = (gguf::Split, Option<model_hf::part::Checkpoint>);
 
-    /// The header at `path` and, for a checkpoint folder, its part source: a `.gguf` is a split of the family's header names,
+    /// The words a load holds its dense matrices in, and the reference's sets over the same words.
+    struct Words {
+        six: bool,
+        real: &'static Family,
+        served: &'static str,
+        acts_off: &'static str,
+        /// Each mutant set with the measure it must turn red.
+        mutants: [(&'static str, &'static str); 4],
+        mtp: (&'static Family, &'static str),
+    }
+
+    const SIX: Words = Words {
+        six: true,
+        real: &taps::SIX_REAL,
+        served: taps::SIX_REAL_SERVED,
+        acts_off: taps::SIX_ACTS_OFF,
+        mutants: [
+            (taps::SIX_MUT_NIBBLE, "update_moe_l2"),
+            (taps::SIX_MUT_SHORTCUT_POST, "update_moe_l2"),
+            (taps::SIX_MUT_GDP_STEPS1, "resid_l2"),
+            (taps::SIX_MUT_NO_RETENTION, "resid_l2"),
+        ],
+        mtp: (&taps::SIX_MTP, taps::SIX_MTP_SERVED),
+    };
+
+    const EIGHT: Words = Words {
+        six: false,
+        real: &taps::REAL,
+        served: taps::REAL_SERVED,
+        acts_off: taps::ACTS_OFF,
+        mutants: [
+            (taps::MUT_NIBBLE, "update_moe_l2"),
+            (taps::MUT_SHORTCUT_POST, "update_moe_l2"),
+            (taps::MUT_GDP_STEPS1, "resid_l2"),
+            (taps::MUT_NO_RETENTION, "resid_l2"),
+        ],
+        mtp: (&taps::MTP, taps::MTP_SERVED),
+    };
+
+    const SIX_SERVED: Served = (SIX.real, SIX.served);
+    const EIGHT_SERVED: Served = (EIGHT.real, EIGHT.served);
+    const STORED_SERVED: Served = (&taps::STORED_REAL, taps::STORED_REAL_SERVED);
+
+    /// The model's path and whether a folder's dense matrices load as six-bit words.
+    #[derive(Clone, Copy)]
+    struct At<'a> {
+        path: &'a str,
+        six: bool,
+    }
+
+    impl At<'_> {
+        fn ask(self) -> Ask {
+            bloomery_gpu_gates::model_file::ask(Some(self.six))
+        }
+    }
+
+    impl std::fmt::Display for At<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let words = if self.six { "six" } else { "eight" };
+            write!(f, "{} ({words}-bit words)", self.path)
+        }
+    }
+
+    /// The header at `file` and, for a checkpoint folder, its part source: a `.gguf` is a split of the family's header names,
     /// anything else the folder, opened through the front door.
-    fn header_at(path: &str) -> Result<Header, GateError> {
+    fn header_at(file: At<'_>) -> Result<Header, GateError> {
+        let path = file.path;
         if path.ends_with(".gguf") {
             let split = gguf::Split::open(path).map_err(|e| format!("open {path}: {e}"))?;
             return Ok((split, None));
         }
-        let opened = folder::open_untokenized::<Checkpoint>(Path::new(path), Ask::default())
+        let opened = folder::open_untokenized::<Checkpoint>(Path::new(path), file.ask())
             .map_err(|e| format!("open {path}: {e}"))?;
         Ok((opened.header, Some(opened.source)))
     }
@@ -679,7 +881,7 @@ mod gate {
     /// The placed load of `file` at the workstation's plan, its experts capped at `cap` a load, ordered by the shipped
     /// rank when `ranked` (refused by name when the rank does not fit the file); the plan's card experts a block.
     fn open(
-        file: &str,
+        file: At<'_>,
         (cap, ranked): (Option<u64>, bool),
     ) -> Result<(GpuModel<Body>, Vec<u64>), GateError> {
         open_header(header_at(file)?, (cap, ranked))
@@ -717,15 +919,15 @@ mod gate {
     }
 
     /// The pass logits `got` (a prompt's pass and the steps after it) against the reference `p`'s, the free arm's
-    /// criteria over the logits alone ([`judge`]'s: cosine and max |delta| in [`FREE`]'s bands, top-1 where the
-    /// reference's gap is above [`TOP1_GAP`], the top 20, the greedy ids); `judged` false prints the worst of them as
-    /// information.
+    /// criteria over the logits alone ([`judge`]'s: the cosine in [`FREE`]'s band, top-1 where the reference's gap is above
+    /// [`TOP1_GAP`], the top 20, the greedy ids) and their max |delta| in the class and band `judged`; `None` prints the worst
+    /// of them as information.
     fn judge_ref_logits(
         ck: &mut Checks,
         at: &str,
         p: &Prompt,
         got: &[(Vec<f32>, u32)],
-        judged: bool,
+        judged: Option<(&str, f64)>,
     ) -> Result<(), GateError> {
         let greedy = p.ids("gen_ids")?;
         let (mut worst_cos, mut worst_abs, mut fails) = (1.0f64, 0.0f64, Vec::new());
@@ -763,13 +965,8 @@ mod gate {
             ];
             worst_cos = worst_cos.min(cos);
             worst_abs = worst_abs.max(d);
-            if judged {
-                ck.band(
-                    &format!("{at}_pass{k}_ref_logit_max_abs"),
-                    "admit_ref_logit_max_abs",
-                    d,
-                    FREE.logit_max_abs,
-                );
+            if let Some((class, band)) = judged {
+                ck.band(&format!("{at}_pass{k}_ref_logit_max_abs"), class, d, band);
                 for (name, ok, detail) in &lines {
                     ck.line(name, *ok, detail);
                 }
@@ -777,7 +974,7 @@ mod gate {
                 fails.extend(lines.iter().filter(|l| !l.1).map(|l| l.0.clone()));
             }
         }
-        if !judged {
+        if judged.is_none() {
             println!(
                 "{at} (information): against the reference, worst cosine {worst_cos:.6}, logit max |delta| \
                  {worst_abs:.3e}, outside the free arm's criteria: {fails:?}"
@@ -788,14 +985,14 @@ mod gate {
 
     /// The shipped default's arm (module doc): the plan the levers unset open by (`shared/mistral5_levers.rs`, no lever
     /// read: the residency machine at the serving word and the prompt stream's `admit`), each prompt as the load's pass
-    /// and four steps after it, against the plan's steps `plan_logits` ([`judge_pass`]) and the reference's logits in
+    /// and four steps after it, against the plan's steps `plan_walks` ([`judge_pass`]) and the reference's logits in
     /// the free arm's bands ([`judge_ref_logits`]). The premise that keeps it from proving nothing: the calls admitted
     /// experts.
     fn admit_arm(
         ck: &mut Checks,
-        file: &str,
+        file: At<'_>,
         prompts: &[(&str, Prompt)],
-        plan_logits: &[Vec<(Vec<f32>, u32)>],
+        plan_walks: &[Walked],
     ) -> Result<(), GateError> {
         let t = Instant::now();
         let (header, source) = header_at(file)?;
@@ -834,7 +1031,7 @@ mod gate {
             t.elapsed().as_secs_f64()
         );
         let mut admitted = 0;
-        for ((name, p), want) in prompts.iter().zip(plan_logits) {
+        for ((name, p), want) in prompts.iter().zip(plan_walks) {
             let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
             let got = walk_pass(&mut m, (&ids, &fed), None)?;
             let (records, _) = m.body_parts(NAME)?.2.take_stream_records();
@@ -845,8 +1042,9 @@ mod gate {
                 records.len()
             );
             admitted += n;
-            judge_pass(ck, &format!("admit_{name}"), &got, want);
-            judge_ref_logits(ck, &format!("admit_{name}"), p, &got, true)?;
+            judge_pass(ck, &format!("admit_{name}"), &got, want)?;
+            let band = Some(("admit_ref_logit_max_abs", FREE.logit_max_abs));
+            judge_ref_logits(ck, &format!("admit_{name}"), p, &got.passes, band)?;
         }
         ck.line(
             "admit_premise_admitted",
@@ -973,6 +1171,22 @@ mod gate {
     /// own 1.053 ([`FREE`]): the draft reads the trunk's hidden row and adds its own block (q8_0 K/V planes against the
     /// reference's bf16 rows). The ten card sets of [`MTP_OUT_COS`]'s pin read up to 2.332.
     const MTP_LOGIT_MAX_ABS: f64 = 2.38;
+    /// The same over six-bit words, the trunk's and the draft block's.
+    /// PIN(2026-12-24): 1.5 times 2.644, the largest of 55 judged depths (RTX 5090): this gate's 22 (p64 d1 in one bulk chunk)
+    /// and 33 more over p8, p64 and p300 as small passes and in chunks of 16 to 192 rows (at most 2.603). Every matrix of the
+    /// draft block holds the reference's own six-bit values, so the distance is what the two sides' rounding moves a block of
+    /// coarser words by: the median of depth 1 is 1.72 over six-bit words and 1.53 over eight-bit ones, whose largest is 2.316.
+    /// The defects read 9.54 to 11.26 over six-bit words.
+    const SIX_MTP_LOGIT_MAX_ABS: f64 = 3.96;
+
+    /// The band of the draft's logits for a load's words.
+    fn mtp_logit_max_abs(six: bool) -> f64 {
+        if six {
+            SIX_MTP_LOGIT_MAX_ABS
+        } else {
+            MTP_LOGIT_MAX_ABS
+        }
+    }
     /// The k = 3 walk's drafts kept at depth 1 and 2 (p300's walk of [`MTP_WALK`] ids), at least: a coarse guard against a
     /// draft that lost its inputs (the taps are the fine one), each the midpoint of the measured walk and the walk with the
     /// input pack's norms dropped, which the arm's FAIL-first turns red.
@@ -1065,9 +1279,15 @@ mod gate {
         Ok(model.body_parts(NAME)?.2.draft_mut()?.set_head(head)?)
     }
 
-    /// The clauses of a draft's `depths` against the reference's, each judged while the ids before it, the trunk's own
+    /// The clauses of a draft's `depths` against the reference's in the bands of `six`'s words, each judged while the ids before it, the trunk's own
     /// `first` among them, are the reference's.
-    fn judge_depths(ck: &mut Checks, tag: &str, (first, want): (u32, u32), depths: &[Depth]) {
+    fn judge_depths(
+        ck: &mut Checks,
+        (tag, six): (&str, bool),
+        (first, want): (u32, u32),
+        depths: &[Depth],
+    ) {
+        let logit_band = mtp_logit_max_abs(six);
         let mut same = first == want;
         for (i, d) in depths.iter().enumerate() {
             let at = format!("{tag}_d{}", i + 1);
@@ -1095,10 +1315,10 @@ mod gate {
                 &format!("{at}_logit_max_abs"),
                 "mtp_logit_max_abs",
                 d.logit_max,
-                MTP_LOGIT_MAX_ABS,
+                logit_band,
             );
             // Each logit moves at most the band, so the id is judged where the reference's gap is above twice it.
-            let judged = d.gap > 2.0 * MTP_LOGIT_MAX_ABS;
+            let judged = d.gap > 2.0 * logit_band;
             ck.line(
                 &format!("{at}_id"),
                 d.id == d.want || !judged,
@@ -1115,7 +1335,7 @@ mod gate {
     /// read from `draft` and armed; `resident` opens it with the levers unset (the residency machine at the serving word),
     /// else the experts stay where the plan puts them.
     fn open_drafted(
-        file: &str,
+        file: At<'_>,
         draft: &DraftSource,
         resident: bool,
     ) -> Result<GpuModel<Body>, GateError> {
@@ -1388,7 +1608,7 @@ mod gate {
     /// The twin arm (module doc): the block read from `draft`, a file of the same tensors, against `folder`'s reads.
     fn twin_arm(
         ck: &mut Checks,
-        (file, draft): (&str, &str),
+        (file, draft): (At<'_>, &str),
         folder: &DraftReads,
         ids: &[u32],
     ) -> Result<(), GateError> {
@@ -1423,9 +1643,9 @@ mod gate {
 
     /// A load with the bulk prompt armed, at `ctx` positions and small passes of `rows` rows: the machine the levers unset
     /// name, the plan drafted from the block of `file`, the draft armed.
-    fn bulk_load(file: &str, (ctx, rows): (usize, usize)) -> Result<GpuModel<Body>, GateError> {
+    fn bulk_load(file: At<'_>, (ctx, rows): (usize, usize)) -> Result<GpuModel<Body>, GateError> {
         let t = Instant::now();
-        let block = draft_source(Path::new(file))?
+        let block = draft_source(Path::new(file.path), file.ask())?
             .ok_or_else(|| format!("{NAME}: {file} holds no next-token block"))?;
         let (header, source) = header_at(file)?;
         let hp = Hparams::read(&header).map_err(|e| format!("{NAME}: header: {e}"))?;
@@ -1454,9 +1674,9 @@ mod gate {
     /// The bulk prompt's arm (module doc): a load of its own, each prompt as bulk passes under each of [`BULK_ARMS`].
     fn bulk_arm(
         ck: &mut Checks,
-        file: &str,
+        file: At<'_>,
         (prompts, drafts): (&[(&str, Prompt)], &TapSet),
-        plan_logits: &[Vec<(Vec<f32>, u32)>],
+        plan_walks: &[Walked],
     ) -> Result<(), GateError> {
         let mut m = bulk_load(file, (CTX, PASS_ROWS))?;
         for (arm, chunk_rows) in BULK_ARMS {
@@ -1472,17 +1692,34 @@ mod gate {
                     .map_err(|why| format!("the bulk prompt's buffers: {why}"))?;
             }
             let (mut hosted, mut copied, mut idle) = (0, 0, 0);
-            for ((name, p), want) in prompts.iter().zip(plan_logits) {
+            for ((name, p), want) in prompts.iter().zip(plan_walks) {
                 let tag = format!("bulk_{arm}_{name}");
                 let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
                 let got = walk_pass(&mut m, (&ids, &fed), None)?;
-                judge_pass(ck, &tag, &got, want);
-                judge_ref_logits(ck, &tag, p, &got, true)?;
+                judge_pass(ck, &tag, &got, want)?;
+                let band = Some(("bulk_ref_logit_max_abs", BULK_REF_LOGIT_MAX_ABS));
+                judge_ref_logits(ck, &tag, p, &got.passes, band)?;
+                // FAIL-first: the reference's planted defects, whose sets hold p8's prompt alone.
+                let words = if file.six { &SIX } else { &EIGHT };
+                for (set, _) in words.mutants.iter().filter(|_| *name == "p8") {
+                    let mutant = TapSet::named(words.real, set)?.prompt("p8")?;
+                    let d = max_abs(&got.passes[0].0, &mutant.f32s("pass0.logits")?);
+                    ck.line(
+                        &format!("failfirst_bulk_{arm}_{set}"),
+                        d > BULK_REF_LOGIT_MAX_ABS,
+                        &format!("logit max |delta| {d:.3e} over {BULK_REF_LOGIT_MAX_ABS} red"),
+                    );
+                }
                 m.reset()?;
                 let first = Body::prompt(&mut m, &ids)?;
                 let d = drafts.prompt(name)?;
                 let depths = mtp_depths(&mut m, &d, first)?;
-                judge_depths(ck, &tag, (first, d.ids("trunk.first")?[0]), &depths);
+                judge_depths(
+                    ck,
+                    (&tag, file.six),
+                    (first, d.ids("trunk.first")?[0]),
+                    &depths,
+                );
                 let (_, share) = m
                     .body_parts(NAME)?
                     .2
@@ -1518,7 +1755,7 @@ mod gate {
     /// small passes and as bulk passes under the family's own limits, on one load.
     fn bulk_long_arm(
         ck: &mut Checks,
-        file: &str,
+        file: At<'_>,
         prompts: &[(&str, Prompt)],
     ) -> Result<(), GateError> {
         let longest = EDGE_IDS[EDGE_IDS.len() - 1];
@@ -1855,12 +2092,12 @@ mod gate {
     /// greedy walks as the draft's windows against the walk as steps; the FAIL-first of the draft's inputs.
     fn mtp_arm(
         ck: &mut Checks,
-        (file, draft): (&str, &str),
+        (file, draft): (At<'_>, &str),
         set: &TapSet,
     ) -> Result<(), GateError> {
         let t = Instant::now();
         let found = Instant::now();
-        let source = draft_source(Path::new(file))?
+        let source = draft_source(Path::new(file.path), file.ask())?
             .ok_or_else(|| format!("{NAME}: {file} holds no next-token block"))?;
         println!(
             "{NAME}: the next-token block is in {} (found in {:.2} s)",
@@ -1869,7 +2106,7 @@ mod gate {
         );
         ck.line(
             "mtp_block_read_in_place",
-            source.in_place() == !file.ends_with(".gguf"),
+            source.in_place() == !file.path.ends_with(".gguf"),
             &source.describe(),
         );
         let mut model = open_drafted(file, &source, false)?;
@@ -1890,7 +2127,12 @@ mod gate {
                 &format!("the trunk's {first}, the reference's {want}"),
             );
             let depths = mtp_depths(&mut model, &p, first)?;
-            judge_depths(ck, &format!("mtp_{name}"), (first, want), &depths);
+            judge_depths(
+                ck,
+                (&format!("mtp_{name}"), file.six),
+                (first, want),
+                &depths,
+            );
         }
         let p300 = set.prompt("p300")?;
         let ids = p300.ids("prompt_ids")?;
@@ -2014,35 +2256,53 @@ mod gate {
                 .and_then(|first| mtp_depths(&mut model, &p300, first));
             model.body_parts(NAME)?.2.draft_mut()?.set_mutant(None);
             let d = &depths?[depth - 1];
-            let red = d.out_cos < MTP_OUT_COS || d.logit_max > MTP_LOGIT_MAX_ABS;
+            let logit_band = mtp_logit_max_abs(file.six);
+            let red = d.out_cos < MTP_OUT_COS && d.logit_max > logit_band;
             ck.line(
                 &format!("failfirst_mtp_{tag}"),
                 red,
                 &format!(
-                    "depth {depth}: out cosine {:.6} (band {MTP_OUT_COS}), logits max |delta| {:.3} (band \
-                     {MTP_LOGIT_MAX_ABS}) red",
+                    "depth {depth}: out cosine {:.6} (band {MTP_OUT_COS}) and logits max |delta| {:.3} (band \
+                     {logit_band}) red",
                     d.out_cos, d.logit_max
                 ),
             );
         }
-        let reads = draft_reads(&mut model, &ids)?;
+        let mut reads = draft_reads(&mut model, &ids)?;
         drop(model);
+        // The twin's file holds eight-bit words: its folder is read under the same.
+        let eight = At { six: false, ..file };
+        if file.six {
+            let source = draft_source(Path::new(eight.path), eight.ask())?
+                .ok_or_else(|| format!("{NAME}: {eight} holds no next-token block"))?;
+            reads = draft_reads(&mut open_drafted(eight, &source, false)?, &ids)?;
+        }
         let mut moving = open_drafted(file, &source, true)?;
         resident_windows(ck, &mut moving, &ids, &plain)?;
         drop(moving);
-        twin_arm(ck, (file, draft), &reads, &ids)
+        twin_arm(ck, (eight, draft), &reads, &ids)
     }
 
-    /// The stored arm (module doc): p8 over the folder's own BF16 words, free and forced; how many clauses failed.
+    /// The stored arm (module doc): p8 over the folder's own BF16 words; how many clauses failed.
     fn stored_arm(lay: &Layout) -> Result<usize, GateError> {
-        let t0 = Instant::now();
-        let p8 = TapSet::named(&taps::STORED_REAL, taps::STORED_REAL_SERVED)?
-            .prompt(taps::PROMPTS[0])?;
         let opened =
             folder::open_untokenized::<Stored>(Path::new(taps::REAL_MODEL), Ask::default())?;
-        let (mut model, _) = open_header((opened.header, Some(opened.source)), (None, false))?;
+        let sets = (STORED_SERVED, &[EIGHT_SERVED][..]);
+        p8_arm(lay, ("stored_", sets), (opened.header, Some(opened.source)))
+    }
+
+    /// p8 over the load of `opened`, free and forced, against the served set `own` of its words, and nearer it than `others`
+    /// ([`nearest_own`]), every clause named with `arm` before it; how many failed.
+    fn p8_arm(
+        lay: &Layout,
+        (arm_name, (own, others)): (&'static str, (Served, &[Served])),
+        opened: Header,
+    ) -> Result<usize, GateError> {
+        let t0 = Instant::now();
+        let p8 = TapSet::named(own.0, own.1)?.prompt(taps::PROMPTS[0])?;
+        let (mut model, _) = open_header(opened, (None, false))?;
         let mut ck = Checks {
-            arm: "stored_",
+            arm: arm_name,
             ..Checks::default()
         };
         let (ids, fed) = (p8.ids("prompt_ids")?, p8.ids("gen_ids")?);
@@ -2055,21 +2315,37 @@ mod gate {
             let seen = walk(&mut model, lay, (&ids, &fed), routes, true)?;
             judge(&mut ck, lay, (taps::PROMPTS[0], forced), &p8, &seen)?;
         }
+        nearest_own(&mut ck, &mut model, lay, (own, others))?;
         ck.summary(t0.elapsed().as_secs_f64());
         Ok(ck.failed)
     }
 
     pub fn run() -> Result<(), GateError> {
         let t0 = Instant::now();
-        let file = std::env::args()
+        let path = std::env::args()
             .nth(1)
             .ok_or("usage: gate_mistral5_real <the real checkpoint folder, or a .gguf of it> <the twin arm's draft file>")?;
         let draft_file = std::env::args().nth(2).ok_or(
             "usage: gate_mistral5_real <the real checkpoint folder, or a .gguf of it> <a GGUF of its next-token \
              block (generate_mistral5 --write-draft), the twin arm's source>",
         )?;
-        let set = TapSet::named(&taps::REAL, taps::REAL_SERVED)?;
-        let hp = Hparams::read(&header_at(&file)?.0).map_err(|e| format!("{NAME}: header: {e}"))?;
+        // The words a load of this build takes unset, unless the third argument names them.
+        let words = match std::env::args().nth(3).as_deref() {
+            None if bloomery_gpu_gates::model_file::ask(None).six => &SIX,
+            None | Some("eight") => &EIGHT,
+            Some("six") => &SIX,
+            Some(other) => {
+                return Err(
+                    format!("{NAME}: `{other}`: the third argument is `six` or `eight`").into(),
+                );
+            }
+        };
+        let file = At {
+            path: &path,
+            six: words.six,
+        };
+        let set = TapSet::named(words.real, words.served)?;
+        let hp = Hparams::read(&header_at(file)?.0).map_err(|e| format!("{NAME}: header: {e}"))?;
         let blocks = hp.layout.blocks();
         let lay = Layout {
             blocks: blocks.len(),
@@ -2085,7 +2361,7 @@ mod gate {
                 .collect::<Result<_, _>>()?,
             sublayers: hp.layout.sublayers(),
         };
-        let (mut model, n_l) = open(&file, (None, false))?;
+        let (mut model, n_l) = open(file, (None, false))?;
         // The drafted walks' row states, before the first capture (the step's delta names the buffer it holds).
         {
             let (gpu, _, body) = model.body_parts(NAME)?;
@@ -2119,7 +2395,7 @@ mod gate {
             (DRAFT_IDS, &CAPTURED_KS),
             NAME,
         )?;
-        let mut plan_logits = Vec::new();
+        let mut plan_walks = Vec::new();
         // The serving step, before the taps put it on one stream.
         let split = {
             let p = &prompts[1].1;
@@ -2131,16 +2407,13 @@ mod gate {
         for (name, p) in &prompts {
             let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
             let t = Instant::now();
-            let free = walk(&mut model, &lay, (&ids, &fed), None, true)?;
+            let (free, states) = walk_states(&mut model, &lay, (&ids, &fed), None, true)?;
             println!("{name}: free walk in {:.2} s", t.elapsed().as_secs_f64());
             judge(&mut ck, &lay, (name, false), p, &free)?;
-            plan_logits.push(
-                free.into_iter()
-                    .map(|s| (s.logits, s.argmax))
-                    .collect::<Vec<_>>(),
-            );
+            let passes = free.into_iter().map(|s| (s.logits, s.argmax)).collect();
+            plan_walks.push(Walked { passes, states });
         }
-        for (k, (s, (g, _))) in split.iter().zip(&plan_logits[1]).enumerate() {
+        for (k, (s, (g, _))) in split.iter().zip(&plan_walks[1].passes).enumerate() {
             let (same, d) = bits(&s.logits, g);
             ck.line(
                 &format!("{}_two_streams_are_one_pass{k}", prompts[1].0),
@@ -2150,27 +2423,31 @@ mod gate {
         }
         drop(split);
         // The prompt as the load's pass against the prompt as steps (the free walks above).
-        for ((name, p), want) in prompts.iter().zip(&plan_logits) {
+        for ((name, p), want) in prompts.iter().zip(&plan_walks) {
             let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
             let t = Instant::now();
             let got = walk_pass(&mut model, (&ids, &fed), None)?;
             println!("{name}: pass walk in {:.2} s", t.elapsed().as_secs_f64());
-            judge_pass(&mut ck, &format!("pass_{name}"), &got, want);
-            judge_ref_logits(&mut ck, &format!("pass_{name}"), p, &got, false)?;
+            judge_pass(&mut ck, &format!("pass_{name}"), &got, want)?;
+            judge_ref_logits(&mut ck, &format!("pass_{name}"), p, &got.passes, None)?;
         }
-        // FAIL-first: the GDP state dropped at p300's first unit boundary must turn the pass's logits red.
+        // FAIL-first: the GDP state dropped inside p300 must turn the pass's state clause red, wherever it is dropped.
         {
             let (name, p) = &prompts[prompts.len() - 1];
             let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
-            let got = walk_pass(&mut model, (&ids, &fed[..0]), Some(PASS_ROWS))?;
-            let d = max_abs(&got[0].0, &plan_logits[prompts.len() - 1][0].0);
-            ck.line(
-                &format!("failfirst_pass_{name}_carry_dropped"),
-                d > PASS_LOGIT_MAX_ABS,
-                &format!(
-                    "the GDP state zeroed at position {PASS_ROWS}: logit max |delta| {d:.3e} red"
-                ),
-            );
+            let want = &plan_walks[prompts.len() - 1];
+            for cut in STATE_DROPS {
+                let got = walk_pass(&mut model, (&ids, &fed[..0]), Some(cut))?;
+                let d = max_abs(&got.passes[0].0, &want.passes[0].0);
+                let (state, _) = state_dist(&got, want)?;
+                ck.line(
+                    &format!("failfirst_pass_{name}_state_dropped_at{cut}"),
+                    state > GDP_STATE_REL,
+                    &format!(
+                        "the GDP state zeroed at position {cut}: {state:.3e} over {GDP_STATE_REL} red (logit max |delta| {d:.3e})"
+                    ),
+                );
+            }
         }
         // Drafts: p64's greedy walk as verifies, against the walk as steps, and the take-back's FAIL-first.
         {
@@ -2191,7 +2468,7 @@ mod gate {
             model.set_mode(StepMode::Eager);
             let eager = walk(&mut model, &lay, (&ids, &fed), None, false)?;
             model.set_mode(StepMode::Graph);
-            for (k, (e, (g, _))) in eager.iter().zip(&plan_logits[0]).enumerate() {
+            for (k, (e, (g, _))) in eager.iter().zip(&plan_walks[0].passes).enumerate() {
                 let (same, d) = bits(&e.logits, g);
                 ck.line(
                     &format!("p8_graph_is_eager_pass{k}"),
@@ -2207,10 +2484,17 @@ mod gate {
             let seen = walk(&mut model, &lay, (&ids, &fed), Some(forced), true)?;
             judge(&mut ck, &lay, (name, true), p, &seen)?;
         }
+        let others: &[Served] = if words.six {
+            &[EIGHT_SERVED, STORED_SERVED]
+        } else {
+            &[STORED_SERVED]
+        };
+        let own = (words.real, words.served);
+        nearest_own(&mut ck, &mut model, &lay, (own, others))?;
         let p8 = &prompts[0].1;
         let (ids8, fed8) = (p8.ids("prompt_ids")?, p8.ids("gen_ids")?);
         // The two tiers' arithmetic against the acts-off taps (their routes forced).
-        let off = TapSet::named(&taps::REAL, taps::ACTS_OFF)?.prompt("p8")?;
+        let off = TapSet::named(words.real, words.acts_off)?.prompt("p8")?;
         let s = walk(&mut model, &lay, (&ids8, &fed8[..0]), only(&off), true)?;
         let (resid, sub, moe, other) = layer_dist(&lay, &s[0], &off, 0)?;
         println!(
@@ -2232,13 +2516,8 @@ mod gate {
             false,
         )?;
         // FAIL-first: each defect turns a clause red (p8's prompt, routes forced).
-        for (set_name, clause) in [
-            (taps::MUT_NIBBLE, "update_moe_l2"),
-            (taps::MUT_SHORTCUT_POST, "update_moe_l2"),
-            (taps::MUT_GDP_STEPS1, "resid_l2"),
-            (taps::MUT_NO_RETENTION, "resid_l2"),
-        ] {
-            let mutant = TapSet::named(&taps::REAL, set_name)?.prompt("p8")?;
+        for (set_name, clause) in words.mutants {
+            let mutant = TapSet::named(words.real, set_name)?.prompt("p8")?;
             let s = walk(&mut model, &lay, (&ids8, &fed8[..0]), only(&mutant), true)?;
             let (resid, sub, moe, _) = layer_dist(&lay, &s[0], &mutant, 0)?;
             let red = match clause {
@@ -2270,25 +2549,28 @@ mod gate {
             ("rank".to_owned(), None, true),
         ] {
             let t = Instant::now();
-            let (mut m, n_cap) = open(&file, (cap, ranked))?;
+            let (mut m, n_cap) = open(file, (cap, ranked))?;
             println!(
                 "{tag}: card experts a block {:?} (opened in {:.1} s)",
                 n_cap.iter().filter(|&&n| n > 0).collect::<Vec<_>>(),
                 t.elapsed().as_secs_f64()
             );
             let mut pairs = Vec::new();
-            for ((name, p), want) in prompts.iter().zip(&plan_logits) {
+            for ((name, p), want) in prompts.iter().zip(&plan_walks) {
                 let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
                 let got = walk(&mut m, &lay, (&ids, &fed), None, false)?;
-                pairs.push((format!("{tag}_{name}"), got, want.clone()));
+                pairs.push((format!("{tag}_{name}"), got, want.passes.clone()));
             }
             // The pass at this card share (at 0 every routed slot is the host union's) against the plan's steps.
             {
                 let (name, p) = &prompts[prompts.len() - 1];
                 let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
                 let got = walk_pass(&mut m, (&ids, &fed), None)?;
-                for (k, ((gl, ga), (wl, wa))) in
-                    got.iter().zip(&plan_logits[prompts.len() - 1]).enumerate()
+                for (k, ((gl, ga), (wl, wa))) in got
+                    .passes
+                    .iter()
+                    .zip(&plan_walks[prompts.len() - 1].passes)
+                    .enumerate()
                 {
                     ck.band(
                         &format!("{tag}_pass_{name}_pass{k}_logit_max_abs"),
@@ -2368,13 +2650,22 @@ mod gate {
             }
         }
         // The shipped default: the residency machine and the prompt stream's `admit`, the levers unset.
-        admit_arm(&mut ck, &file, &prompts, &plan_logits)?;
-        let mtp_set = TapSet::named(&taps::MTP, taps::MTP_SERVED)?;
-        bulk_arm(&mut ck, &file, (&prompts, &mtp_set), &plan_logits)?;
-        bulk_long_arm(&mut ck, &file, &prompts)?;
-        mtp_arm(&mut ck, (&file, &draft_file), &mtp_set)?;
+        admit_arm(&mut ck, file, &prompts, &plan_walks)?;
+        let mtp_set = TapSet::named(words.mtp.0, words.mtp.1)?;
+        bulk_arm(&mut ck, file, (&prompts, &mtp_set), &plan_walks)?;
+        bulk_long_arm(&mut ck, file, &prompts)?;
+        mtp_arm(&mut ck, (file, &draft_file), &mtp_set)?;
         ck.summary(t0.elapsed().as_secs_f64());
-        if ck.failed + stored_arm(&lay)? > 0 {
+        let mut failed = ck.failed + stored_arm(&lay)?;
+        if words.six {
+            let eight = At { six: false, ..file };
+            failed += p8_arm(
+                &lay,
+                ("eight_", (EIGHT_SERVED, &[SIX_SERVED, STORED_SERVED])),
+                header_at(eight)?,
+            )?;
+        }
+        if failed > 0 {
             return Err(checks_failed());
         }
         println!("{NAME}: PASS");

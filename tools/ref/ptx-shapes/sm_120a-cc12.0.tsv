@@ -504,6 +504,16 @@ generate_ds41 mxfp8_gemv_mcol_staged 16 8
 generate_ds41 mxfp8_gemv_mcol_staged_wide 0 0
 generate_ds41 mxfp8_mma_gemm 0 0
 generate_ds41 mxfp8_tile_gemm 0 0
+# PIN(2026-12-24): the kernels over MXFP6 planes (mxfp6_*), new entries: 0 spill and 0 JIT local bytes (sm_120a ptxas, gate-ptx-spill).
+generate_ds41 mxfp6_gemv 0 0
+generate_ds41 mxfp6_gemv_ids 0 0
+generate_ds41 mxfp6_gemv_mcol 0 0
+generate_ds41 mxfp6_gemv_mcol_staged 0 0
+generate_ds41 mxfp6_gemv_mcol_staged_wide 0 0
+generate_ds41 mxfp6_mma_gemm 0 0
+generate_ds41 mxfp6_tile_gemm 0 0
+generate_ds41 mxfp6_unpack 0 0
+generate_ds41 mxfp6_w8a8_gemm 0 0
 generate_ds41 nemotron_moe_router_240 0 0
 generate_ds41 nemotron_moe_router_240_pick 0 0
 generate_ds41 nemotron_moe_router_304 0 0

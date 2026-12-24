@@ -99,17 +99,27 @@ pub fn open_folder(path: &Path) -> Result<model_hf::folder::Opened, GateError> {
 }
 
 /// Whether this build's card runs FP8 products, which a folder's FP8 matrices are then kept for.
-#[cfg(all(feature = "checkpoint", feature = "gpu"))]
+#[cfg(all(feature = "hf", feature = "gpu"))]
 const FP8: bool = bloomery_gpu::NATIVE_FP4;
-#[cfg(all(feature = "checkpoint", not(feature = "gpu")))]
+#[cfg(all(feature = "hf", not(feature = "gpu")))]
 const FP8: bool = false;
+
+/// What a load on this build's card asks of a folder's map: the FP8 matrices kept where it runs
+/// their products, and the matrices of a decode step in six-bit words as `mxfp6` says
+/// (`BLOOMERY_MXFP6` as set), unset where it runs their tile.
+#[cfg(feature = "hf")]
+#[must_use]
+pub fn ask(mxfp6: Option<bool>) -> model_hf::folder::Ask {
+    model_hf::folder::Ask {
+        q8: false,
+        fp8: FP8,
+        six: mxfp6.unwrap_or(FP8),
+    }
+}
 
 #[cfg(feature = "checkpoint")]
 fn read_folder(path: &Path) -> Result<model_hf::folder::Opened, GateError> {
-    let ask = model_hf::folder::Ask {
-        q8: false,
-        fp8: FP8,
-    };
+    let ask = ask(bloomery_levers::Levers::from_env()?.mxfp6());
     model_hf::folder::open_for(path, ask)
         .map_err(|e| format!("checkpoint folder {}: {e}", path.display()).into())
 }

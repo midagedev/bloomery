@@ -3,7 +3,7 @@
 //! ([`site::resident_gemv_cols`]); more the wide GEMM on the pass's one-expert route table
 //! ([`site::resident_gemm`]). Every dense site of the block (the latent down and up, the shared
 //! expert, the dense sublayer, the stand-in mixers of the gates) goes through here, so a site type
-//! the file holds (BF16, MXFP8, FP8, F32, Q8_0 up to eight tokens) is the common site's.
+//! the load holds (BF16, MXFP8, MXFP6, FP8, F32, Q8_0 up to eight tokens) is the common site's.
 
 use bloomery_gpu::gemm::{Gemm32Kernels, GemmKernels, GemmRoute};
 use bloomery_gpu::site::{self, WideIn, WideKernels};

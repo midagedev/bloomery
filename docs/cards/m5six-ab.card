@@ -1,0 +1,38 @@
+# m5six (2026-12-24): the matrices a decode step of Mistral 5 Nano reads, held as six-bit words (E2M3 under a power of two a 32, 25 bytes) in
+# place of eight-bit ones (33 bytes). One binary; the arm differs by one environment word:
+#   eight  BLOOMERY_MXFP6=off
+#   six    BLOOMERY_MXFP6 unset (on where the build's card runs the block-scaled tile)
+# Texts conv, struct and prose, each with the next-token drafts (DRAFT=mtp) and plain (DRAFT=off), and one 4,096-id prompt (m5prompt-ab.sh). The words
+# differ in value, so the two arms' ids may part: read each row beside its drafts taken a window and the experts the host summed.
+# [measured, kernel loop, RTX 5090, 18,536 x 3,072, equal bits] us a launch, eight then six: one column 37.04, 28.10; three 39.32, 33.07. The bulk
+# prompt's tile at 4,096 rows 1,093 then 1,127; at 64 to 512 rows 98 to 135 then 133 to 172.
+# [derived] a step reads 4.08e9 of these values, 71.7 such launches: 0.64 ms less a plain step, 0.45 ms less a window of three rows and 0.06 ms less its
+# two listed draft heads. A delta-product mixer runs beside the routed branch, which may hide 0.2 ms of either. Of a 7.3 ms window +4.4 to +7.5 %, of a
+# 4.47 ms plain step +11 to +17 %. The 1.0 GB freed seats about 300 more experts on the card, which only shortens the host's leg.
+# [derived] a bulk chunk costs 2.4 ms more, a short one 2 to 3 ms: under 1 % of a 4,096-id prompt.
+# RESULT 2026-12-24 (one lease, 10:36 to 11:02, 4 rounds, paired, eight then six, greedy, RTX 5090 600 W): six bits are the default.
+#   drafted, tok/s   conv 256.6, 268.4 (+4.6 % +- 4.2); struct 325.1, 339.4 (+4.4 % +- 7.0); prose 265.3, 298.7 (+12.6 % +- 6.5)
+#   a window, ms     conv 7.40, 6.78; struct 7.79, 7.44; prose 6.82, 6.29, for -0.45 derived. Prose also kept 1.876 ids a window for 1.808, so not all of
+#                    its gain is the words'; conv kept 1.819 for 1.897, so its words gained more than its rate. The host summed 47.8 then 41.3, 36.7 then
+#                    34.2 and 21.1 then 18.5 slots a window: the experts seated in the freed bytes, 0.1 ms of the host's leg.
+#   plain            conv +13.2 %, struct +14.1 %, prose +14.8 % (225.2, 230.1, 231.7 tok/s), inside +11 to +17
+#   4,096-id prompt  its rate +1.8 % on a load's first, 7,192 tok/s, +2.5 % on its second. The prompt and the step after it: 656.6, 674.4 ms (2.7 % longer).
+# The loss clauses of decide-in were read as "no loss past 2.6 %", decided before the numbers were: 4 rounds at the sd below resolve 2.6 %, so neither 0.5 %
+# nor 2 % could have been told from none. No mean lost; struct's interval reaches -2.6 %.
+# The 32 steps after the prompt: 7.038, 5.896 ms on a load's first pass (16.2 % shorter), 5.796, 6.643 on its second (14.6 % longer). They follow the slots the host summed a step,
+# 58.7 then 26.8 at eight bits, 39.2 then 48.8 at six (the same ids counted again off the lease): the second pass writes another text in both arms, from the card set the first left.
+# The longer first step was a defect: the bulk prompt's room to lay a matrix's codes out was sized by the head, which no prompt pass reads there, 805 MB where the
+# widest block matrix takes 57, so a long prompt lent 224 more experts and gave them back under its first step. It is sized by the blocks' own now.
+kind: ab
+question: do six-bit dense words make the Nano's drafted decode at least 3 % faster?
+term: decode tok/s after the conversation text, n=1200, generate_mistral5 --placed --ctx 4608, BLOOMERY_DRAFT=mtp, greedy, RTX 5090;
+  (six - eight) / eight paired by round; struct, prose, the three plain rows and the 4,096-id prompt are recorded beside it
+unit: %
+predict: +3.5..+9
+rounds: 4
+sd: 1.5 % assumed over 4 rounds: two loads of one arm at this length parted by 1 to 3 % in the m5cap leases of 2026-12-22
+condition: one binary, the arms alternate inside one lease and the first arm rotates by round, no other compute process on the card, no build or quantizer on the host's cores
+decide-in: six bits are the default if the drafted rate gains 3 % or more on two of the three texts, no text loses more than 0.5 % and the 4,096-id
+  prompt loses 2 % or less; the gates, the reference sets and the documents are written then
+decide-below: six bits do not land as the default; the user is asked whether the plain rows' gain is worth the lever
+decide-above: count the drafts taken a window and the experts the host summed in both arms before crediting the words

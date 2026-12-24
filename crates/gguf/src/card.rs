@@ -303,6 +303,10 @@ pub enum SiteEntry {
     /// (`GgmlType::MXFP8`) and the f32 rows; wide, `Gemm32Kernels::enqueue_e4m3_tile`
     /// (`mxfp8_tile_gemm`) over the f32 rows.
     Mxfp8,
+    /// The same launchers' MXFP6 entries (`mxfp6_gemv` and its kin in
+    /// `crates/gpu/src/mxfp6.rs`; wide, `mxfp6_tile_gemm`) over bloomery's
+    /// MXFP6 planes (`GgmlType::MXFP6`) and the f32 rows.
+    Mxfp6,
     /// The same launchers' FP8_B128 entries (`fp8_b128_gemv`,
     /// `fp8_b128_gemv_mcol`; wide, `fp8_b128_tile_gemm`) over bloomery's
     /// FP8_B128 planes (`GgmlType::FP8_B128`) and the f32 rows.
@@ -351,7 +355,9 @@ impl SiteEntry {
             SiteEntry::F32 => SiteAct::F32,
             SiteEntry::Q5_0 => SiteAct::Q8Blocks32,
             SiteEntry::Nvfp4 => SiteAct::Q8x128,
-            SiteEntry::Mxfp8 | SiteEntry::Fp8B128 | SiteEntry::Bf16 => SiteAct::F32,
+            SiteEntry::Mxfp8 | SiteEntry::Mxfp6 | SiteEntry::Fp8B128 | SiteEntry::Bf16 => {
+                SiteAct::F32
+            }
         }
     }
 
@@ -649,6 +655,11 @@ pub enum CardFormat {
     /// words, the last zero past the row's blocks — the file's 33 bytes a
     /// 32-value block, moved. `k` is any multiple of 32.
     Mxfp8Planes,
+    /// bloomery's mxfp6 (`GgmlType::MXFP6`) in two planes
+    /// (`crates/gpu/src/mxfp6.rs`): a row's groups of 96 code words, then its
+    /// E8M0 scale bytes four to a word, `k / 128` words — the file's 400
+    /// bytes a group of 512 values, moved. `k` is a multiple of 512.
+    Mxfp6Planes,
     /// bloomery's fp8_b128 (`GgmlType::FP8_B128`) in the same two planes
     /// (`e4m3_planes`): a row's value bytes as `k / 4` words, then its
     /// blocks' f32 scales, one word a 128 values — the file's 132 bytes a
@@ -747,6 +758,13 @@ impl CardFormat {
                     rows.checked_mul(k.div_ceil(128).checked_mul(4)?)?,
                 ]
             }
+            CardFormat::Mxfp6Planes => {
+                // `blocks` groups of 512 values: 96 code words and 16 scale bytes each.
+                vec![
+                    rows.checked_mul(blocks.checked_mul(384)?)?,
+                    rows.checked_mul(blocks.checked_mul(16)?)?,
+                ]
+            }
             CardFormat::Fp8B128Planes => {
                 vec![
                     rows.checked_mul(k)?,
@@ -815,6 +833,7 @@ impl CardFormat {
             CardFormat::Q8_0Planes => "q8_0_planes",
             CardFormat::Nvfp4Planes => "nvfp4_planes",
             CardFormat::Mxfp8Planes => "mxfp8_planes",
+            CardFormat::Mxfp6Planes => "mxfp6_planes",
             CardFormat::Fp8B128Planes => "fp8_b128_planes",
             CardFormat::F32 => "f32",
             CardFormat::Bf16AsF32 => "bf16_as_f32",

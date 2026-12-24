@@ -27,7 +27,8 @@
 //! host's available bytes as read now (the default), `given` by the planner's fixed room.
 //!
 //! `--stored-words` reads the folder with every BF16 matrix in its own words
-//! (`model_hf::arch::mistral5::Stored`), where a load rounds the delta-product matrices to MXFP8: the
+//! (`model_hf::arch::mistral5::Stored`), where a load fits the matrices a decode step reads to six-bit
+//! words, or under `BLOOMERY_MXFP6=off` the delta-product ones to MXFP8: the
 //! reference arm a rounding is priced against.
 //!
 //! `--tokens-file F` reads the prompt's ids from F, decimal numbers apart by anything else.
@@ -254,6 +255,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         bloomery_levers::RESIDENCY,
         bloomery_levers::XSTREAM,
         bloomery_levers::BULK_PROMPT,
+        bloomery_levers::MXFP6,
     ])?;
     let placed = args.iter().any(|a| a == "--placed");
     let id_order = args.iter().any(|a| a == "--id-order");
@@ -303,7 +305,10 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
             .map(|f| draft_source_file(Path::new(f)))
             .transpose()?
     } else if asks || !probing {
-        draft_source(Path::new(&path))?
+        draft_source(
+            Path::new(&path),
+            bloomery_gpu_gates::model_file::ask(levers.mxfp6()),
+        )?
     } else {
         None
     };
@@ -354,7 +359,16 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
             println!("weights: the folder's own BF16 words (--stored-words)");
             folder::open_untokenized::<Stored>(dir, Ask::default())?
         } else {
-            folder::open_untokenized::<Checkpoint>(dir, Ask::default())?
+            // A written file holds the words every card reads.
+            let writes = ["--write-split", "--write-draft"]
+                .iter()
+                .any(|w| args.iter().any(|a| a == w));
+            let ask = if writes {
+                Ask::default()
+            } else {
+                bloomery_gpu_gates::model_file::ask(levers.mxfp6())
+            };
+            folder::open_untokenized::<Checkpoint>(dir, ask)?
         };
         (opened.header, Some(opened.source))
     };
@@ -719,6 +733,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         ids.push(next);
     }
     let steps = t.elapsed();
+    let host1 = host_at(&m)?;
     if stats {
         print_stats(&probes, 4);
     }
@@ -763,20 +778,11 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
             "mtp wall a window: drafts {:.3} ms, verify {:.3} ms, take-back {:.3} ms",
             ms[0], ms[1], ms[2]
         );
-        if let (Some(a), Some(b)) = (host0, host_at(&m)?) {
-            let per = |n: u64| n as f64 / w.windows.max(1) as f64;
-            println!(
-                "mtp host a window: leg {:.3} ms over {:.1} services, {:.1} slots, stragglers {:.3} ms (worst {:.3}), \
-                 parks {:.1}, go early {:.1}",
-                per(b.leg_ns - a.leg_ns) / 1e6,
-                per(b.served - a.served),
-                per(b.host_slots - a.host_slots),
-                per(b.straggle_ns - a.straggle_ns) / 1e6,
-                b.straggle_max_ns as f64 / 1e6,
-                per(b.parks_in_service - a.parks_in_service),
-                per(b.go_early - a.go_early),
-            );
+        if let (Some(a), Some(b)) = (host0, host1) {
+            println!("mtp host a window: {}", host_line(&a, &b, w.windows));
         }
+    } else if let (Some(a), Some(b)) = (host0, host1) {
+        println!("host a step: {}", host_line(&a, &b, ids.len() - 1));
     }
     println!(
         "look: prompt of {} ids in {:.1} ms ({:.0} tok/s), {} steps in {:.1} ms ({:.1} tok/s, host \
@@ -800,6 +806,8 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         let mut last = Body::prompt(&mut m, &prompt)?;
         let first = t.elapsed();
         let mut at = vec![last];
+        let before = host_at(&m)?;
+        m.body_parts(WHAT)?.2.log_residency(n + 1);
         let t = Instant::now();
         let mut step = None;
         while at.len() < n {
@@ -808,6 +816,13 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
             at.push(last);
         }
         let steps = t.elapsed();
+        let passes = m.body_parts(WHAT)?.2.take_residency_passes();
+        if !passes.is_empty() {
+            println!("again {}", residency_line(&passes));
+        }
+        if let (Some(a), Some(b)) = (before, host_at(&m)?) {
+            println!("again host a step: {}", host_line(&a, &b, at.len() - 1));
+        }
         if let Some((lane, share)) = m.body_parts(WHAT)?.2.take_bulk_stats() {
             println!("again bulk: {lane:?} {share:?}");
         }
@@ -988,6 +1003,26 @@ fn rss_kib() -> (u64, u64) {
             .unwrap_or(0)
     };
     (field("VmRSS:"), field("VmHWM:"))
+}
+
+/// The host tier's work between two readings of its counters, a call of `calls` (a step or a window).
+#[cfg(all(feature = "mistral5", feature = "hf"))]
+fn host_line(
+    a: &bloomery_gpu::host::HybridStats,
+    b: &bloomery_gpu::host::HybridStats,
+    calls: usize,
+) -> String {
+    let per = |n: u64| n as f64 / calls.max(1) as f64;
+    format!(
+        "leg {:.3} ms over {:.1} services, {:.1} slots, stragglers {:.3} ms (worst {:.3}), parks {:.1}, go early {:.1}",
+        per(b.leg_ns - a.leg_ns) / 1e6,
+        per(b.served - a.served),
+        per(b.host_slots - a.host_slots),
+        per(b.straggle_ns - a.straggle_ns) / 1e6,
+        b.straggle_max_ns as f64 / 1e6,
+        per(b.parks_in_service - a.parks_in_service),
+        per(b.go_early - a.go_early),
+    )
 }
 
 /// The residency boundaries of a decode in one line: the flips made a boundary, those that landed and those whose copy was late,

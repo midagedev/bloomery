@@ -13,9 +13,10 @@ use super::{BlockOrder, GemmAct32, GemmRoute};
 use crate::GpuError;
 use crate::elem::{RMS_THREADS, RMS_WARPS, gated_value, rms_scale_checked, rms_warp_tree};
 use crate::linear::norm_gate::{NormGateTail, gate_act};
+use crate::mxfp6::{self, Mxfp6Bytes};
 use crate::q8f32::{E4m3Scales, E4m3Weight, Fp8B128Bytes, Mxfp8Bytes};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
-use cuda_device::vector::F32x4;
+use cuda_device::vector::{F32x4, U32x4};
 use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, ptx_asm, thread, warp,
 };
@@ -1257,6 +1258,103 @@ impl MmaRows for Mxfp8Rows<'_> {
             (1, 0) => b"1\0" b"0\0", (1, 1) => b"1\0" b"1\0", (1, 2) => b"1\0" b"2\0", _ => b"1\0" b"3\0"
         );
         [d0, d1, d2, d3]
+    }
+}
+
+/// An MXFP6 weight's planes (`crate::mxfp6`) for the tile [`Mxfp8Rows`]
+/// feeds: a 16-byte piece is loaded packed before a step's products and stored
+/// unpacked after them, so the products read MXFP8's bytes.
+#[derive(Clone, Copy)]
+struct Mxfp6Rows<'a> {
+    qs: &'a [u32],
+    e: &'a [u32],
+}
+
+impl TileRows for Mxfp6Rows<'_> {
+    #[inline(always)]
+    unsafe fn stage(self, dst: *mut f32, at: usize) {
+        // SAFETY: this fn's contract is ByteRows::stage's over the same planes.
+        unsafe { ByteRows::<Mxfp6Bytes>::new(self.qs, self.e).stage(dst, at) };
+    }
+}
+
+impl MmaRows for Mxfp6Rows<'_> {
+    /// The piece's words of its own plane, or of all three where the free bits
+    /// hold it, and the scale word [`Mxfp8Rows`]' piece holds.
+    type Piece = ([[u32; 4]; 3], u32);
+    const COPIED: bool = false;
+    const SCALED: bool = true;
+
+    #[inline(always)]
+    unsafe fn fetch(self, _: *mut u32, at: usize) -> ([[u32; 4]; 3], u32) {
+        let (word, plane) = mxfp6::word_at(at / 2);
+        let load = |p: usize| {
+            // SAFETY: units at .. at + 8 are code words at / 2 .. at / 2 + 4,
+            // inside the rows (this fn's contract), so words `word .. word + 4`
+            // of each plane of their group are; `word` is a multiple of 4 and
+            // the launcher checks the plane's 16-byte base.
+            unsafe { (*self.qs.as_ptr().add(word + 32 * p).cast::<U32x4>()).0 }
+        };
+        let w = if plane < 3 {
+            [load(plane), [0; 4], [0; 4]]
+        } else {
+            [load(0), load(1), load(2)]
+        };
+        let scale = if at.is_multiple_of(64) {
+            // SAFETY: the span starts inside the weight's rows.
+            unsafe { self.scale_word(at) }
+        } else {
+            UE8M0_FITS
+        };
+        (w, scale)
+    }
+
+    #[inline(always)]
+    unsafe fn land((w, scale): ([[u32; 4]; 3], u32), dst: *mut u32, at: usize) -> bool {
+        let [a, b, c] = w;
+        let codes = if mxfp6::word_at(at / 2).1 < 3 {
+            [
+                mxfp6::own(a[0]),
+                mxfp6::own(a[1]),
+                mxfp6::own(a[2]),
+                mxfp6::own(a[3]),
+            ]
+        } else {
+            [
+                mxfp6::fourth(a[0], b[0], c[0]),
+                mxfp6::fourth(a[1], b[1], c[1]),
+                mxfp6::fourth(a[2], b[2], c[2]),
+                mxfp6::fourth(a[3], b[3], c[3]),
+            ]
+        };
+        // SAFETY: dst is this fetch's own aligned 16 bytes (this fn's contract).
+        unsafe { *dst.cast::<U32x4>() = U32x4(codes) };
+        ue8m0_fits(scale)
+    }
+
+    #[inline(always)]
+    unsafe fn landed_fits(_: *const u32) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    unsafe fn scale_word(self, at: usize) -> u32 {
+        // SAFETY: the scale planes are laid out alike (this fn's contract).
+        unsafe { *self.e.get_unchecked(at / 64) }
+    }
+
+    #[inline(always)]
+    unsafe fn mma(
+        acc: [f32; 4],
+        a: [u32; 4],
+        b: [u32; 2],
+        sa: u32,
+        sb: u32,
+        ta: usize,
+        tb: usize,
+    ) -> [f32; 4] {
+        // SAFETY: this fn's contract: the two weights stage the same units.
+        unsafe { Mxfp8Rows::mma(acc, a, b, sa, sb, ta, tb) }
     }
 }
 
@@ -2803,7 +2901,14 @@ mod native {
         mut y: DisjointSlice<f32>,
     ) {
         // SAFETY: the launch contract's 256 converged threads and spans.
-        unsafe { mxfp8_w8a8_body((qs, e), (x, xq, xe, refused), (rows, k, n), &mut y) };
+        unsafe {
+            w8a8_body(
+                Mxfp8Rows { qs, e },
+                (x, xq, xe, refused),
+                (rows, k, n),
+                &mut y,
+            )
+        };
     }
 
     /// [`mxfp8_w8a8_gemm`]'s products as BF16, each value its F32 one
@@ -2842,21 +2947,74 @@ mod native {
         mut y: DisjointSlice<u16>,
     ) {
         // SAFETY: the launch contract's 256 converged threads and spans.
-        unsafe { mxfp8_w8a8_body((qs, e), (x, xq, xe, refused), (rows, k, n), &mut y) };
+        unsafe {
+            w8a8_body(
+                Mxfp8Rows { qs, e },
+                (x, xq, xe, refused),
+                (rows, k, n),
+                &mut y,
+            )
+        };
     }
 
-    /// The two W8A8 product entries' tile and store, each value
+    /// [`mxfp8_w8a8_gemm`] over an MXFP6 weight's planes, the same bits over
+    /// the same values. `k` a positive multiple of 512 (host-checked).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            rows >= 1,
+            n >= 1,
+            16 * qs.len() >= 3 * rows * k,
+            128 * e.len() >= rows * k,
+            x.len() >= n * k,
+            4 * xq.len() >= n * k,
+            128 * xe.len() >= n * k,
+            refused.len() >= n,
+            y.len() >= rows * n
+        )
+    )]
+    pub fn mxfp6_w8a8_gemm(
+        qs: &[u32],
+        e: &[u32],
+        x: &[f32],
+        xq: &[u32],
+        xe: &[u32],
+        refused: &[u32],
+        rows: u32,
+        k: u32,
+        n: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        // SAFETY: the launch contract's 256 converged threads and spans.
+        unsafe {
+            w8a8_body(
+                Mxfp6Rows { qs, e },
+                (x, xq, xe, refused),
+                (rows, k, n),
+                &mut y,
+            )
+        };
+    }
+
+    /// The block-scaled W8A8 product entries' tile and store, each value
     /// [`ProductCell::of`] its F32 sum.
     ///
     /// # Safety
     /// 256 converged threads and `ceil(rows / MMA_ROWS) * ceil(n / MMA_COLS)`
-    /// blocks; `rows >= 1`, `n >= 1`. The weight spans hold `rows*k` codes and
-    /// `rows*k/128` scales; the activation spans hold `n*k` exact values and
+    /// blocks; `rows >= 1`, `n >= 1`. The weight's planes hold `rows*k` codes and
+    /// their scales; the activation spans hold `n*k` exact values and
     /// codes, `n*k/128` scales and `n` refusal flags. `y` holds `rows*n`
     /// writable cells.
     #[inline(always)]
-    unsafe fn mxfp8_w8a8_body(
-        (qs, e): (&[u32], &[u32]),
+    unsafe fn w8a8_body(
+        w: impl MmaRows,
         form: FormPlanes<'_>,
         (rows, k, n): (u32, u32, u32),
         y: &mut DisjointSlice<impl ProductCell>,
@@ -2866,7 +3024,7 @@ mod native {
         let sh = unsafe { SharedArray::as_raw_mut_ptr(&raw mut STAGE) };
         // SAFETY: this fn's contract: the threads, the grid, K a multiple of
         // 128 and the spans.
-        unsafe { bf16_mma_body(Mxfp8Rows { qs, e }, cols_of(form), rows, k, n, y, sh) };
+        unsafe { bf16_mma_body(w, cols_of(form), rows, k, n, y, sh) };
     }
 
     /// The exact columns, codes, block scales and refusal words of an MXFP8
@@ -3640,16 +3798,28 @@ impl Kernels {
                 m.$entry(stream, &prep, qs, e, x, xq, xe, refused, rows, k, n, $y)?
             }};
         }
-        match (w.scales == E4m3Scales::Fp8Rows, y) {
-            (false, ProductOut::F32(y)) => launch!(prepare_mxfp8_w8a8_gemm, mxfp8_w8a8_gemm, y),
-            (false, ProductOut::Bf16(y)) => {
+        match (w.scales, y) {
+            (E4m3Scales::Mxfp8, ProductOut::F32(y)) => {
+                launch!(prepare_mxfp8_w8a8_gemm, mxfp8_w8a8_gemm, y);
+            }
+            (E4m3Scales::Mxfp8, ProductOut::Bf16(y)) => {
                 launch!(prepare_mxfp8_w8a8_gemm_bf16, mxfp8_w8a8_gemm_bf16, y);
             }
-            (true, ProductOut::F32(y)) => {
+            (E4m3Scales::Mxfp6, ProductOut::F32(y)) => {
+                launch!(prepare_mxfp6_w8a8_gemm, mxfp6_w8a8_gemm, y);
+            }
+            (E4m3Scales::Fp8Rows, ProductOut::F32(y)) => {
                 launch!(prepare_fp8_rows_w8a8_gemm, fp8_rows_w8a8_gemm, y);
             }
-            (true, ProductOut::Bf16(y)) => {
+            (E4m3Scales::Fp8Rows, ProductOut::Bf16(y)) => {
                 launch!(prepare_fp8_rows_w8a8_gemm_bf16, fp8_rows_w8a8_gemm_bf16, y);
+            }
+            (scales @ E4m3Scales::Mxfp6, ProductOut::Bf16(_))
+            | (scales @ E4m3Scales::Fp8B128, _) => {
+                return Err(GpuError::shape(
+                    "nvfp4mma::mxfp8_w8a8",
+                    format!("no entry takes a weight of {scales:?} scales into these cells"),
+                ));
             }
         }
         Ok(())

@@ -134,7 +134,7 @@ impl RowHead {
 
     /// Enqueue the listed rows of `out` (the trunk's `output.weight`) by the row `x` and the argmax
     /// over them. The list's new ids go up first. Two launches. Refused by name: a weight that is
-    /// neither MXFP8 nor BF16. Asynchronous.
+    /// none of MXFP8, MXFP6 and BF16. Asynchronous.
     pub fn enqueue(
         &mut self,
         gpu: &Gpu,
@@ -150,19 +150,20 @@ impl RowHead {
         }
         let fault = gpu.unlabelled_sink();
         match w.get(name) {
-            Some(DevWeight::Mxfp8 { qs, e, .. }) => gpu.q8f32().enqueue_mxfp8_gemv_ids(
-                stream,
-                Mxfp8GemvIdsArgs {
-                    qs,
-                    e,
-                    ids: &self.list,
-                    rows: LIST_ROWS,
-                    x,
-                    m: 1,
-                    y: &mut self.logits,
-                },
-                fault,
-            )?,
+            Some(DevWeight::Mxfp8 { .. } | DevWeight::Mxfp6 { .. }) => {
+                gpu.q8f32().enqueue_mxfp8_gemv_ids(
+                    stream,
+                    Mxfp8GemvIdsArgs {
+                        w: w.e4m3(WHAT, name)?,
+                        ids: &self.list,
+                        rows: LIST_ROWS,
+                        x,
+                        m: 1,
+                        y: &mut self.logits,
+                    },
+                    fault,
+                )?
+            }
             Some(DevWeight::Bf16 { w, .. }) => gpu.q8f32().enqueue_bf16_gemv_ids(
                 stream,
                 Bf16GemvIdsArgs {
@@ -179,7 +180,7 @@ impl RowHead {
                 return Err(GpuError::tensor(
                     WHAT,
                     name.to_owned(),
-                    "MXFP8 planes or BF16 words",
+                    "MXFP8 or MXFP6 planes or BF16 words",
                 ));
             }
         }
