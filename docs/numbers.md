@@ -336,7 +336,9 @@ The shipped `sm_120a` archive's `bloomery-serve` at the serving defaults, one fr
   290.1 / 448.4 / 288.5 with the default draft, 225.1 / 244.4 / 230.1 with `BLOOMERY_DRAFT=off`; a prompt of 4,879 ids at 7,016 and 7,500, and at 7,832 and 7,836 with the draft off.
 - **NemoChonk-Flash 422B** (`MXFP4` folder, `--ctx-size 32768`, the same card and texts, 1,200 tokens of conversation and prose, 6,589 of structured text): 33.5 / 48.8 / 39.7 with the
   default draft, 30.9 / 35.6 / 36.5 without; a prompt of 4,879 ids at 772, and at 1,170 with the draft off.
-- **Greedy ids** of the structured text part between the arms and between two requests of one arm on both Mistral models. {{IDSNOTE}}
+- **Greedy ids** of the structured text part between the arms and between two requests of one arm on both Mistral models. With 7,000 experts
+  on the card in both arms and `BLOOMERY_RESIDENCY=off`, Mistral 5 Nano's two greedy texts are the same ids over both arms and two requests each ([`rel0415-nano-ids`](cards/rel0415-nano-ids.card)):
+  the experts' places differ, and the two tiers round differently. NemoChonk-Flash was not read that way.
 - **Qwen4-35B-A3B** `UD-Q4_K_XL`, second request, two servers an arm ([`rel0415-q4`](cards/rel0415-q4.card)): conversation / structured / prose / Korean at 492.5 / 1,109.3 / 396.0 / 339.6 with
   DFlash 2 and 289.6 / 312.2 / 289.3 / 284.2 without a draft. A prompt of 4,125 ids reads at 14,098 without a draft and
   at 11,760 with DFlash 2 loaded ([`rel0415-dpp`](cards/rel0415-dpp.card)).
