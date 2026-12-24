@@ -32,6 +32,7 @@
 
 use super::act::{self, Act};
 use super::walk::{SbDecode, row_dot_1col};
+use crate::cores::l2_prefetch;
 use crate::fault::{FaultSink, FaultSite};
 use crate::hybrid::HOST;
 use crate::tensor::{DeviceTensor, Q8Act};
@@ -104,6 +105,35 @@ pub unsafe fn gemv_sel_body<D: SbDecode>(
         unsafe {
             *y.get_unchecked_mut(row) = s0;
         }
+    }
+}
+
+/// Ask L2 for the gate row and the up row thread row `row` of [`gate_up_act_body`] dots
+/// ([`l2_prefetch`]): the whole of both, each lane its lines of them. A slot whose id is no expert
+/// of the stack asks for nothing.
+///
+/// # Safety
+///
+/// [`gate_up_act_body`]'s over `wg`, `wu`, `sel` and `row`.
+#[inline(always)]
+pub(crate) unsafe fn prefetch_gate_up_row<D: SbDecode>(
+    wg: &[u32],
+    wu: &[u32],
+    sel: &[u32],
+    n_experts: u32,
+    rows_per_expert: u32,
+    n_sb: u32,
+    row: usize,
+) {
+    let per = rows_per_expert as usize;
+    // SAFETY: row / rows_per_expert < n_slots <= sel.len() by this fn's contract.
+    let id = unsafe { *sel.get_unchecked(row / per) };
+    if id < n_experts {
+        let lane = warp::lane_id() as usize;
+        let bytes = 4 * D::WORDS * n_sb as usize;
+        let row_abs = id as usize * per + row % per;
+        l2_prefetch(wg, row_abs * bytes, bytes, lane);
+        l2_prefetch(wu, row_abs * bytes, bytes, lane);
     }
 }
 

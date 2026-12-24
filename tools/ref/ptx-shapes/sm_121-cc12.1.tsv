@@ -908,3 +908,13 @@ generate_ds41 to_bf16_pairs 0 0
 # derived, not measured on this card: gqa_prefill_flash_h128 is gqa_prefill_flash's walk with a window, a ring and more than one pack of 8 heads;
 # measured 0/0 on sm_120a (cc 12.0, 2026-12-23). The first scan on this card confirms the row or turns it red.
 generate_ds41   gqa_prefill_flash_h128                   0           0
+# PIN(2026-12-24): Hy4's per-head prompt copy (crates/gpu/src/heads_gemm.rs) and the six entries an integrated card launches in their
+# plain entry's place (the row's cache-line prefetch added to the plain walk) at 0/0 [derived: no local array, and each plain entry's row
+# here is 0/0]. The first scan on this arch confirms the rows or turns them red.
+generate_ds41 copy_head_rows 0 0
+generate_ds41 hc_ident_pre_prefetch 0 0
+generate_ds41 kq_gate_up_act_q4k_prefetch 0 0
+generate_ds41 kq_gate_up_act_q5k_prefetch 0 0
+generate_ds41 kq_gate_up_act_q8_0_prefetch 0 0
+generate_ds41 q8_0_gemv_prefetch 0 0
+generate_ds41 q8_0_gemv_w2_prefetch 0 0

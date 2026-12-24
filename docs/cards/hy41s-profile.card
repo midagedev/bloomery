@@ -1,0 +1,20 @@
+# Decomposition (2026-12-24, before the run). Weight bytes a token of Hy4-flash Q4_K_M, summed over the tensor table (hy4_tensors.tsv,
+# 16 of 512 experts a routed layer, the next-token block and the row tables left out), GB: attention projections 5.28 (output gate 1.93,
+# output 1.93, q_b 0.64, v_b 0.32, k_b 0.24, q_a 0.14, kv_a 0.08), routed experts 2.80, BF16 head 0.74, shared expert 0.62, latent pair
+# 0.41, F32 router 0.26, dense lead 0.14, engram projections 0.10, indexer and mix rows 0.07: 10.40 in all, of which 6.5 are Q8_0.
+# (rel0315-hy4-gb10.card's 6.6 took the experts' 4.8 bits for every matrix.) At 273 GB/s the bytes take 38.1 ms, at the plain read rate
+# measured on GB10 (235.6 GB/s, docs/research/sparkdec.md) 44.1, at the rate of gemvs without the row prefetch (177..197) 53..59.
+# The step at 0.3.15 is 56.5 ms (17.70 tok/s). Resources a step: card about 50 ms of kernels in one chain; host DRAM the same bytes; NVMe
+# 64 engram rows (4 sites of 16) faulted one after another through the mapping before the launch, 0.05..0.1 ms each: 3..6 ms with
+# the card idle; host CPU otherwise under 0.3 ms. The wall is the sum: nothing overlaps.
+# The term arithmetic cannot fix is what the launches that read few weights cost (about 1,670 nodes a step [derived from step.rs]):
+# hc_ident_pre runs one block of 256 threads through 432 dependent loads, twice a layer.
+kind: profile
+question: where do the 56 ms of Hy4-flash's decode step go on GB10?
+term: kernel time a step of the launches that are no gemv (mix, norms, rope, flash, router tail, quantizers, sums), bloomery-serve at main 3ba0f1df3, Hy4-flash Q4_K_M, depth 512
+unit: ms
+predict: 4..16
+condition: no other compute process on the card, no bench hold, the shared lock taken with flock -s; nsys --cuda-graph-trace=node over one /completion of 512 ids and 64 tokens, replays cut by cuGraphLaunch
+decide-in: order the levers by the table: the mix's reduce first if hc_ident_pre is over 1 ms a step, then forks that hide small launches under the output gate's read
+decide-below: under 4 ms the launches are not the gap: go to the gemvs' rate (row prefetch for Q8_0 and BF16) and the row reads
+decide-above: over 16 ms: name the three largest kernels and rewrite them before any fork or fusion

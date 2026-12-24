@@ -138,6 +138,7 @@ impl Family for Hy4 {
             Ok(picked) => picked,
             Err(no) => return Ok(Err(no.to_string())),
         };
+        eprintln!("prompt pass shape: {}", hy4_pass::shape_name(shape));
         let plan = PassPlan {
             inputs: hy4_pass::inputs_for(inputs, ctx, shape)?,
             machine,
@@ -187,6 +188,10 @@ impl Family for Hy4 {
         residency: Residency,
     ) -> Result<Option<String>, GateError> {
         let (gpu, _, body) = m.body_parts(NAME)?;
+        // Every load of the seat, stepped or by the pass, ends here.
+        if let Some(line) = body.engram_line() {
+            eprintln!("{line}");
+        }
         if set.is_none() && body.pass_rows().is_none() {
             body.set_xstream(gpu, XMode::Off)?;
             let word = body.xstream_word();

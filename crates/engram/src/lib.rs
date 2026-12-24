@@ -1096,6 +1096,11 @@ mod tests {
             const { std::cell::RefCell::new(Vec::new()) };
     }
 
+    /// The advices this thread's calls gave since the last take, in order.
+    pub(super) fn take_advices() -> Vec<os::Advice> {
+        MADVISE_CALLS.with_borrow_mut(|calls| calls.drain(..).map(|(_, _, a)| a).collect())
+    }
+
     /// # Safety
     /// `addr` and `len` must name whole pages inside a read-only file mapping.
     pub(super) unsafe fn recording_madvise(

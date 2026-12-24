@@ -52,6 +52,8 @@
 //!    [`MAX_HEADS`], lists narrower than the forced tail's, a ring that cannot hold a pool launch,
 //!    and a projection that is not 128×128 q8_0.
 //! 9. `shape`: the four entries compile with no local depot.
+//! 10. `prefetch`: of every entry and its `_prefetch` twin in the bundle, the twin alone asks L2 for
+//!    lines: the bits are the same either way, so only the PTX shows an exchanged pair.
 //!
 //! Tiers (`BLOOMERY_TIER`): every clause is synthetic (`tier::sc`) and reads no file; it runs on
 //! either tier.
@@ -75,7 +77,8 @@ mod gate {
     use bloomery_gpu::{DeviceTensor, Fault, FaultSink, FaultSite, Gpu, GpuError};
     use bloomery_gpu_gates::tier;
     use bloomery_gpu_gates::{
-        GateError, NAN_F16, bits_equal, checks_failed, no_local_depot, verdict,
+        GateError, NAN_F16, bits_equal, checks_failed, no_local_depot, prefetch_only_in_twins,
+        verdict,
     };
     use cuda_core::{CudaStream, DeviceBuffer};
     use gguf::quant::{f32_to_f16_bits, half_to_f32};
@@ -509,6 +512,17 @@ mod gate {
             "index_pool_norm_rope",
             "kpool_score_tail",
             "qsa_topk_tail",
+        ])?);
+        tier::sc(
+            "10 prefetch: of an entry and its `_prefetch` twin, the twin alone asks L2 for lines",
+        )?;
+        tally(prefetch_only_in_twins(&[
+            "hc_ident_pre",
+            "kq_gate_up_act_q4k",
+            "kq_gate_up_act_q5k",
+            "kq_gate_up_act_q8_0",
+            "q8_0_gemv",
+            "q8_0_gemv_w2",
         ])?);
         let pass = failed == 0;
         println!(

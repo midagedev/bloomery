@@ -34,14 +34,38 @@ pub enum PageAdvice {
     /// a whole row long, which a `WILLNEED` or a populate then reads in one
     /// request (a routed expert stack).
     Normal,
+    /// `MADV_NORMAL`, and a read asks nothing before its copy: a fault then reads the drive's own
+    /// read-ahead window, where a `WILLNEED` reads the rows' pages alone. For a table read a few
+    /// rows at a time from a drive that seeks, where a page costs what a window does.
+    ReadAround,
 }
 
 impl PageAdvice {
+    /// The advice of a table read a few rows at a time from `drive`; a drive that does not say
+    /// what it is reads as one with no seek.
+    #[must_use]
+    pub const fn for_rows_on(drive: os::Drive) -> PageAdvice {
+        match drive {
+            os::Drive::Rotational => PageAdvice::ReadAround,
+            os::Drive::Solid | os::Drive::Unknown => PageAdvice::Random,
+        }
+    }
+
+    /// The name a load line prints.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            PageAdvice::Random => "random",
+            PageAdvice::Normal => "normal",
+            PageAdvice::ReadAround => "read-around",
+        }
+    }
+
     /// The advice and the name a refusal gives it.
     fn madvise(self) -> (os::Advice, &'static str) {
         match self {
             PageAdvice::Random => (os::Advice::Random, "madvise(RANDOM)"),
-            PageAdvice::Normal => (os::Advice::Normal, "madvise(NORMAL)"),
+            PageAdvice::Normal | PageAdvice::ReadAround => (os::Advice::Normal, "madvise(NORMAL)"),
         }
     }
 }
@@ -66,6 +90,8 @@ pub struct SplitTable {
     rows: u64,
     /// `sysconf(_SC_PAGESIZE)`, read once.
     page: usize,
+    /// The advice the table's pages took.
+    advice: PageAdvice,
     /// The shard opened for `posix_fadvise`, on the first eviction: a table
     /// that is never evicted holds no descriptor.
     file: OnceLock<File>,
@@ -143,6 +169,7 @@ impl SplitTable {
             row_bytes,
             rows,
             page,
+            advice,
             file: OnceLock::new(),
         };
         let (flag, op) = advice.madvise();
@@ -267,7 +294,11 @@ impl RowTable for SplitTable {
         self.row_bytes
     }
 
+    /// `WILLNEED` over `ids`' pages; nothing under [`PageAdvice::ReadAround`].
     fn prefetch(&self, ids: &[u32]) -> Result<(), EngramError> {
+        if self.advice == PageAdvice::ReadAround {
+            return Ok(());
+        }
         self.view()?.prefetch(ids)
     }
 
@@ -608,8 +639,57 @@ impl RowTable for PlanarTable {
 
 #[cfg(test)]
 mod tests {
-    use super::{PageAdvice, PlanarTable, RunTable};
+    use super::{PageAdvice, PlanarTable, RunTable, SplitTable};
     use crate::{EngramError, RowTable};
+    use std::sync::Arc;
+
+    /// A table on a drive that seeks takes `NORMAL` and asks for nothing before a copy, one on a
+    /// drive that does not, or that does not say, takes `RANDOM` and asks for its rows; the rows
+    /// copied are the same.
+    #[test]
+    fn a_table_on_a_drive_that_seeks_asks_for_nothing() {
+        use crate::tests::take_advices;
+        use gguf::write::{Layout, TensorDecl, Writer};
+        use os::Drive;
+        let dir = std::env::temp_dir().join(format!("engram-drive-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("table.gguf");
+        let bytes: Vec<u8> = (0..64 * 40 * 4).map(|i| (i * 31 % 251) as u8).collect();
+        let decl = TensorDecl {
+            name: "t".into(),
+            dims: vec![64, 40],
+            type_id: 0,
+            nbytes: bytes.len() as u64,
+        };
+        let layout = Layout::new(&[], vec![decl]).unwrap();
+        let mut w = Writer::new(std::fs::File::create(&path).unwrap(), layout).unwrap();
+        w.tensor("t", &bytes).unwrap();
+        w.finish().unwrap();
+        let split = Arc::new(gguf::Split::open(&path).unwrap());
+        let ids = [39u32, 0, 17, 17];
+        let want: Vec<u8> = ids
+            .iter()
+            .flat_map(|&i| bytes[i as usize * 256..][..256].to_vec())
+            .collect();
+        for (drive, opened, asked) in [
+            (Drive::Rotational, os::Advice::Normal, false),
+            (Drive::Solid, os::Advice::Random, true),
+            (Drive::Unknown, os::Advice::Random, true),
+        ] {
+            take_advices();
+            let advice = PageAdvice::for_rows_on(drive);
+            let t = SplitTable::open_with(Arc::clone(&split), "t", advice).unwrap();
+            assert_eq!(take_advices(), [opened], "{drive:?}: the open");
+            t.prefetch(&ids).unwrap();
+            let asks = take_advices();
+            assert!(asks.iter().all(|&a| a == os::Advice::WillNeed));
+            assert_eq!(!asks.is_empty(), asked, "{drive:?}: the rows asked for");
+            let mut out = vec![0u8; want.len()];
+            t.copy_rows(&ids, &mut out).unwrap();
+            assert_eq!(out, want, "{drive:?}: the rows");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Rows read across runs in two files come back in the ids' order, each run's own; an id
     /// past the table, a run past its file and a run of part of a row are refused by name.

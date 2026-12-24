@@ -148,6 +148,14 @@ impl Graph {
     where
         F: FnOnce(&CudaStream) -> Result<(), GpuError>,
     {
+        // An integrated device's step runs work behind its chain ([`Branch::behind`]), so its replay
+        // keeps each node's own priority; on every other device the replay takes the launch
+        // stream's, the plain instantiation.
+        let flags = if crate::row_prefetch(stream.context())? {
+            sys::CUgraphInstantiate_flags_enum_CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
+        } else {
+            0
+        };
         let graph = capture_template(stream, body)?;
         let overlapped = match crate::overlap::overlap(graph) {
             Ok(n) => n,
@@ -168,10 +176,10 @@ impl Graph {
         }
 
         let mut exec: sys::CUgraphExec = ptr::null_mut();
-        // SAFETY: graph is valid; flags 0 is the plain instantiation. cuda.h
+        // SAFETY: graph is valid; the flags are 0 or one of cuda.h's own. cuda.h
         // 12+ maps `cuGraphInstantiate` to this 3-argument entry point, which
         // is the one the bindings expose.
-        let rc = unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0) };
+        let rc = unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, u64::from(flags)) };
         if let Err(e) = cu(rc, "cuGraphInstantiateWithFlags") {
             // SAFETY: graph is still the valid handle end_capture returned;
             // the failed instantiation left it untouched.
@@ -494,6 +502,20 @@ impl Branch {
         let ctx = main.context();
         Ok(Branch {
             stream: crate::role_stream(ctx, crate::StreamRole::Engine)?,
+            forked: ctx.new_event_with_flags(None)?,
+            joined: ctx.new_event_with_flags(None)?,
+            left: false,
+            main,
+        })
+    }
+
+    /// [`Branch::new`] on a stream of the context's least priority: its blocks take the card's slots
+    /// the main stream's leave. A replay keeps that order on an integrated device alone
+    /// ([`Graph::capture`]). Refused by name on a device without stream priorities. Load-time only.
+    pub fn behind(main: Arc<CudaStream>) -> Result<Branch, GpuError> {
+        let ctx = main.context();
+        Ok(Branch {
+            stream: crate::role_stream(ctx, crate::StreamRole::Background)?,
             forked: ctx.new_event_with_flags(None)?,
             joined: ctx.new_event_with_flags(None)?,
             left: false,
@@ -1417,16 +1439,24 @@ pub struct KernelNode {
     pub words: Vec<u64>,
 }
 
-/// The shape-chosen variants of one computation, each with the entry it equals bit for bit:
-/// `enqueue_rms_norm` takes `rms_norm_narrow` for a narrow row, `enqueue_gated_join`
+/// The shape-chosen and device-chosen variants of one computation, each with the entry it equals bit
+/// for bit: `enqueue_rms_norm` takes `rms_norm_narrow` for a narrow row, `enqueue_gated_join`
 /// `gated_join_narrow`, `Nvfp4Kernels::enqueue_gemv` `nvfp4_gemv1` at one column, and
-/// `enqueue_q8_0_gemv` / `enqueue_gemv_q5_0` their two-warp-per-block variants at mid-size rows.
-pub const KERNEL_VARIANTS: [(&str, &str); 5] = [
+/// `enqueue_q8_0_gemv` / `enqueue_gemv_q5_0` their two-warp-per-block variants at mid-size rows. The
+/// `_prefetch` entries here are the ones an integrated device launches in their plain entry's place
+/// ([`Gpu::row_prefetch`](crate::Gpu::row_prefetch)); the K-quant gemvs' keep names of their own.
+pub const KERNEL_VARIANTS: [(&str, &str); 11] = [
     ("rms_norm_narrow", "rms_norm"),
     ("gated_join_narrow", "gated_join"),
     ("nvfp4_gemv1", "nvfp4_gemv"),
     ("q8_0_gemv_w2", "q8_0_gemv"),
+    ("q8_0_gemv_prefetch", "q8_0_gemv"),
+    ("q8_0_gemv_w2_prefetch", "q8_0_gemv"),
     ("q5_0_gemv_w2", "q5_0_gemv"),
+    ("kq_gate_up_act_q4k_prefetch", "kq_gate_up_act_q4k"),
+    ("kq_gate_up_act_q5k_prefetch", "kq_gate_up_act_q5k"),
+    ("kq_gate_up_act_q8_0_prefetch", "kq_gate_up_act_q8_0"),
+    ("hc_ident_pre_prefetch", "hc_ident_pre"),
 ];
 
 impl KernelNode {

@@ -58,7 +58,7 @@ use crate::iq_sel::{
 use crate::kquant::sel::{
     ARENA_PARTS, Fmt, GateUpAct, GateUpAt, SelDown, SelDownAt, down_at_dims, down_dims,
     gate_up_act_at_body, gate_up_act_body, gate_up_at_dims, gate_up_dims, gemv_at_body,
-    gemv_sel_body, walk_a_planes,
+    gemv_sel_body, prefetch_gate_up_row, walk_a_planes,
 };
 use crate::kquant::walk::{Q4k, SbDecode};
 use crate::kquant::{Q5k, Q8_0};
@@ -134,6 +134,7 @@ macro_rules! quant_sel_module {
                     )?
                     $(
                         walk_gate_up: $wgu:ident, $wgup:ident, $wgue:ident,
+                            prefetch $wgf:ident, $wgfp:ident,
                     )?
                     $(
                         walk_gemv_at: $gva:ident, $gvap:ident, $gvae:ident,
@@ -759,6 +760,95 @@ macro_rules! quant_sel_module {
                             );
                         }
                     }
+
+                    /// The Walk A gate·up with each warp's gate and up rows asked of L2
+                    /// first ([`prefetch_gate_up_row`]): the entry an
+                    /// integrated device launches.
+                    #[allow(
+                        clippy::too_many_arguments,
+                        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+                    )]
+                    #[kernel]
+                    #[launch_bounds(256, 4)]
+                    #[launch_contract(
+                        domain = 1,
+                        block = (256, 1, 1),
+                        requires = (
+                            wg.len() >= n_experts * rows_per_expert * $ww * n_sb,
+                            wu.len() >= n_experts * rows_per_expert * $ww * n_sb,
+                            slots_per_col >= 1,
+                            n_slots <= m_cols * slots_per_col,
+                            q.len() >= m_cols * 256 * iters,
+                            s8.len() >= m_cols * 8 * n_sb,
+                            d8.len() >= m_cols * 2 * n_sb,
+                            sel.len() >= n_slots,
+                            h.len() >= n_slots * rows_per_expert
+                        )
+                    )]
+                    pub fn $wgf(
+                        wg: &[u32],
+                        wu: &[u32],
+                        q: &[u32],
+                        s8: &[i32],
+                        d8: &[f32],
+                        sel: &[u32],
+                        n_experts: u32,
+                        rows_per_expert: u32,
+                        n_slots: u32,
+                        m_cols: u32,
+                        slots_per_col: u32,
+                        n_sb: u32,
+                        iters: u32,
+                        act: u32,
+                        limit: f32,
+                        fault: FaultSink,
+                        mut h: DisjointSlice<f32>,
+                    ) {
+                        // m_cols only bounds the activation in the launch contract.
+                        let _ = m_cols;
+                        let t = thread::index_1d().get() % THREADS as usize;
+                        let row = (thread::index_1d().get() / THREADS as usize) * ROWS_PER_BLOCK + t / 32;
+                        if row >= n_slots as usize * rows_per_expert as usize {
+                            return;
+                        }
+                        // SAFETY: the launch contract is this fn's, and row is in
+                        // range by the return above.
+                        unsafe {
+                            prefetch_gate_up_row::<$WTy>(
+                                wg,
+                                wu,
+                                sel,
+                                n_experts,
+                                rows_per_expert,
+                                n_sb,
+                                row,
+                            );
+                        }
+                        // SAFETY: the launch contract is the body's (`words` =
+                        // the decoder's WORDS); the host passes iters =
+                        // ceil(n_sb/4) and one of Act::code's codes; the return
+                        // above is warp-uniform and keeps row in range.
+                        unsafe {
+                            gate_up_act_body::<$WTy>(
+                                wg,
+                                wu,
+                                q,
+                                s8,
+                                d8,
+                                sel,
+                                n_experts,
+                                rows_per_expert,
+                                slots_per_col,
+                                n_sb,
+                                iters,
+                                act,
+                                limit,
+                                fault,
+                                row,
+                                &mut h,
+                            );
+                        }
+                    }
                 )?
 
                 $(
@@ -905,6 +995,9 @@ macro_rules! quant_sel_module {
             /// The fault word of the `Gpu` that owns the context: the launches'
             /// sinks point into it, and the modules keep it alive.
             _fault: Arc<DeviceBuffer<u32>>,
+            /// [`crate::row_prefetch`] of the context's device: the Walk A
+            /// gate·ups launch their `_prefetch` entries.
+            row_prefetch: bool,
         }
 
         impl $S {
@@ -928,6 +1021,7 @@ macro_rules! quant_sel_module {
                     module,
                     hand,
                     _fault: fault,
+                    row_prefetch: crate::row_prefetch(ctx)?,
                 })
             }
 
@@ -1209,31 +1303,55 @@ macro_rules! quant_sel_module {
                 ) -> Result<(), GpuError> {
                     let fmt = Fmt { name: stringify!($wggml), words: $ww };
                     let d = gate_up_dims(stringify!($wgue), fmt, a, h.len())?;
-                    let prep = self
-                        .module
-                        .$wgup(LaunchConfig1D::new(d.grid, THREADS, 0))?;
+                    let cfg = LaunchConfig1D::new(d.grid, THREADS, 0);
                     let (q, s8, d8) = walk_a_planes(a.act);
-                    self.module.$wgu(
-                        stream,
-                        &prep,
-                        a.wg.buf(),
-                        a.wu.buf(),
-                        q,
-                        s8,
-                        d8,
-                        a.sel,
-                        d.n_experts,
-                        d.rows_per_expert,
-                        d.n_slots,
-                        d.m_cols,
-                        d.slots_per_col,
-                        d.n_sb,
-                        d.iters,
-                        d.act,
-                        d.limit,
-                        fault,
-                        h,
-                    )?;
+                    if self.row_prefetch {
+                        let prep = self.module.$wgfp(cfg)?;
+                        self.module.$wgf(
+                            stream,
+                            &prep,
+                            a.wg.buf(),
+                            a.wu.buf(),
+                            q,
+                            s8,
+                            d8,
+                            a.sel,
+                            d.n_experts,
+                            d.rows_per_expert,
+                            d.n_slots,
+                            d.m_cols,
+                            d.slots_per_col,
+                            d.n_sb,
+                            d.iters,
+                            d.act,
+                            d.limit,
+                            fault,
+                            h,
+                        )?;
+                    } else {
+                        let prep = self.module.$wgup(cfg)?;
+                        self.module.$wgu(
+                            stream,
+                            &prep,
+                            a.wg.buf(),
+                            a.wu.buf(),
+                            q,
+                            s8,
+                            d8,
+                            a.sel,
+                            d.n_experts,
+                            d.rows_per_expert,
+                            d.n_slots,
+                            d.m_cols,
+                            d.slots_per_col,
+                            d.n_sb,
+                            d.iters,
+                            d.act,
+                            d.limit,
+                            fault,
+                            h,
+                        )?;
+                    }
                     Ok(())
                 }
             )? )*
@@ -1362,20 +1480,118 @@ quant_sel_module! {
     walk {
         Q4k Q4_K words 36 {
             walk_gate_up: kq_gate_up_act_q4k, prepare_kq_gate_up_act_q4k, enqueue_gate_up_q4k,
+                prefetch kq_gate_up_act_q4k_prefetch, prepare_kq_gate_up_act_q4k_prefetch,
             walk_gate_up_at: kq_gate_up_act_q4k_at, prepare_kq_gate_up_act_q4k_at, enqueue_gate_up_q4k_at,
         }
         Q5k Q5_K words 44 {
             walk_gemv: q5k_gemv_sel, prepare_q5k_gemv_sel, enqueue_gemv_q5k_sel,
             walk_gate_up: kq_gate_up_act_q5k, prepare_kq_gate_up_act_q5k, enqueue_gate_up_q5k,
+                prefetch kq_gate_up_act_q5k_prefetch, prepare_kq_gate_up_act_q5k_prefetch,
             walk_gemv_at: q5k_gemv_sel_at, prepare_q5k_gemv_sel_at, enqueue_gemv_q5k_sel_at,
             walk_gate_up_at: kq_gate_up_act_q5k_at, prepare_kq_gate_up_act_q5k_at, enqueue_gate_up_q5k_at,
         }
         Q8_0 Q8_0 words 68 {
             walk_gemv: q8_0_gemv_sel, prepare_q8_0_gemv_sel, enqueue_gemv_q8_0_sel,
             walk_gate_up: kq_gate_up_act_q8_0, prepare_kq_gate_up_act_q8_0, enqueue_gate_up_q8_0,
+                prefetch kq_gate_up_act_q8_0_prefetch, prepare_kq_gate_up_act_q8_0_prefetch,
         }
     }
 }
 
 // The arena entries' contracts spell the table's parts a slot as 3.
 const _: () = assert!(ARENA_PARTS == 3);
+
+#[cfg(test)]
+mod prefetch_tests {
+    use super::QuantSelKernels;
+    use crate::kquant::Act;
+    use crate::kquant::sel::GateUpAct;
+    use crate::span_test::Lcg;
+    use crate::{DeviceTensor, Gpu, Q8Act};
+    use cuda_core::DeviceBuffer;
+
+    /// Slots through experts of an odd row count, over the file layouts of Q4_K, Q5_K and Q8_0: the
+    /// twins' rows are the plain entries' bit for bit.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
+    fn hw_gate_up_act_prefetch_is_the_plain_entry_bit_for_bit() {
+        const EXPERTS: usize = 5;
+        const SEL: [u32; 6] = [3, 0, 4, 1, 1, 2];
+        let gpu = Gpu::new().expect("card");
+        let stream = gpu.stream();
+        let load = |rows| QuantSelKernels {
+            row_prefetch: rows,
+            ..QuantSelKernels::load(gpu.context(), gpu.fault_word()).expect("module")
+        };
+        let (plain, twin) = (load(false), load(true));
+        let sel = DeviceBuffer::from_host(stream, &SEL).expect("ids");
+        let mut rng = Lcg(0x5eed_0006);
+        // Bytes a super-block of 256 values, and the bytes apart of its f16 scales.
+        for (name, block, scales) in [
+            ("q4_k", 144usize, &[0usize, 2][..]),
+            ("q5_k", 176, &[0, 2]),
+            ("q8_0", 272, &[0, 34, 68, 102, 136, 170, 204, 238]),
+        ] {
+            for (k, rows) in [(256usize, 24usize), (768, 40), (1536, 64)] {
+                let mut stack = || {
+                    let mut bytes: Vec<u8> = (0..EXPERTS * rows * k / 256 * block)
+                        .map(|_| (rng.next_u32() >> 16) as u8)
+                        .collect();
+                    for b in bytes.chunks_exact_mut(block) {
+                        for &at in scales {
+                            // f16 values in [2^-10, 2^-9): finite rows.
+                            let h = (5u16 << 10) | (rng.next_u32() >> 22) as u16;
+                            b[at..at + 2].copy_from_slice(&h.to_le_bytes());
+                        }
+                    }
+                    let words: Vec<u32> = bytes
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    let cols = k / 256 * block / 4;
+                    DeviceTensor::upload(stream, &words, EXPERTS * rows, cols).expect("stack")
+                };
+                let (wg, wu) = (stack(), stack());
+                let x: Vec<f32> = (0..k).map(|_| rng.half_to_one_and_a_half() - 1.0).collect();
+                let x = DeviceBuffer::from_host(stream, &x).expect("x");
+                let mut act = Q8Act::with_k(stream, 1, k).expect("act");
+                gpu.enqueue_quantize_q8_1(&x, &mut act).expect("quantize");
+                let run = |kernels: &QuantSelKernels| {
+                    let mut h = DeviceBuffer::from_host(stream, &vec![7.5f32; SEL.len() * rows])
+                        .expect("h");
+                    let a = GateUpAct {
+                        wg: &wg,
+                        wu: &wu,
+                        act: &act,
+                        sel: &sel,
+                        n_slots: SEL.len(),
+                        rows_per_expert: rows,
+                        slots_per_col: SEL.len(),
+                        rule: Act::SiluMul,
+                    };
+                    let sink = gpu.unlabelled_sink();
+                    match name {
+                        "q4_k" => kernels.enqueue_gate_up_q4k(stream, &a, sink, &mut h),
+                        "q5_k" => kernels.enqueue_gate_up_q5k(stream, &a, sink, &mut h),
+                        _ => kernels.enqueue_gate_up_q8_0(stream, &a, sink, &mut h),
+                    }
+                    .expect("launch");
+                    stream.synchronize().expect("sync");
+                    let h = h.to_host_vec(stream).expect("rows");
+                    h.into_iter().map(f32::to_bits).collect::<Vec<u32>>()
+                };
+                let (a, b) = (run(&plain), run(&twin));
+                let case = format!("{name} k={k} rows={rows}");
+                assert!(
+                    gpu.take_fault().expect("fault word").is_none(),
+                    "{case}: a fault"
+                );
+                assert!(
+                    a.iter().all(|&v| v != 7.5f32.to_bits()),
+                    "{case}: a row untouched"
+                );
+                assert!(a == b, "{case}: the twin differs from the plain gate-up");
+            }
+        }
+    }
+}

@@ -1,5 +1,6 @@
 //! The placed prompt pass a Hy4-flash placed load opens beside its step: the widest of the body's
-//! pass shapes ([`SHAPES`]: the widest walk of several units, then fewer units, then one unit of
+//! pass shapes (on a load that keeps every routed expert on the card [`WHOLE_SHAPE`]; else of
+//! [`SHAPES`]: the widest walk of several units, then fewer units, then one unit of
 //! fewer rows) whose bytes the stage card's room holds as the prompt reserve; a load whose prompt
 //! calls stream their host experts (`BLOOMERY_XSTREAM=split`) reserves the stream's ring at its
 //! floor beside it: inputs that carry the ring ([`with_ring`]) keep it in every shape's inputs
@@ -8,7 +9,7 @@
 //! caller's plan of a shape). The family hangs no expert tier card, so every shape plans on one
 //! machine.
 
-use bloomery_gpu_hy4::{PassShape, SHAPES, pass_bytes};
+use bloomery_gpu_hy4::{PassShape, SHAPES, WHOLE_SHAPE, pass_bytes};
 use model::arch::hy4::place::{PlaceError, PlanInputs, stream_ring};
 use model::placement::Machine;
 
@@ -61,14 +62,24 @@ pub fn shape_name(s: PassShape) -> String {
     }
 }
 
-/// The widest of [`SHAPES`] whose pass the plan holds at `ctx` on `machine` ([`pass_pick::pick`]):
-/// each shape's [`inputs_for`], planned by `attempt`.
+/// [`WHOLE_SHAPE`] where the plan holds it with every routed expert on the card
+/// ([`PlanInputs::card_whole`]); else the widest of [`SHAPES`] whose pass the plan holds at `ctx` on
+/// `machine` ([`pass_pick::pick`]): each shape's [`inputs_for`], planned by `attempt`. What refused
+/// the whole load's shape is no refusal of the pick: a plan that cannot stand is named by the
+/// shapes after it.
 pub fn pick(
     inputs: &PlanInputs,
     ctx: usize,
     machine: &Machine,
     attempt: &dyn Fn(&PlanInputs, &Machine) -> Result<(), PlaceError>,
 ) -> Result<Result<Picked, NoShape>, GateError> {
+    let whole = inputs_for(inputs, ctx, WHOLE_SHAPE)?.card_whole();
+    if attempt(&whole, machine).is_ok() {
+        return Ok(Ok(Picked {
+            shape: WHOLE_SHAPE,
+            wider: None,
+        }));
+    }
     pass_pick::pick(
         SHAPES,
         ctx,

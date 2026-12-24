@@ -2,6 +2,8 @@
 # unified memory (89.5 GB) beside the trunk and the context, no host tier. The term with a derivation is the decode at depth
 # 512: ~11B active weights a token at Q4_K_M's ~4.8 bits read ~6.6 GB a token, which GB10's ~273 GB/s bounds at ~41 tok/s;
 # Hy4's other terms (engram lookups, the sparse attention's indexer, launch latency) take it to 20..40 [derived, not measured].
+# NOTE (2026-12-24): the ~6.6 GB a token above is wrong. It takes the experts' ~4.8 bits for every matrix, and the file holds every
+# matrix but the experts in Q8_0, BF16 or F32: summed over the tensor table a token reads 10.40 GB, ~38 ms at 273 GB/s (~26 tok/s).
 kind: baseline
 question: what decode rate does Hy4-flash Q4_K_M serve at depth 512 on the DGX Spark at the serving defaults?
 term: tg tok/s @ n=128, depth 512, bloomery-serve at the serving defaults (no --ctx-size), GB10 128 GB unified

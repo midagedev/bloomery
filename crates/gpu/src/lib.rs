@@ -78,6 +78,7 @@ pub mod hc_ident;
 pub mod hc_narrow;
 pub mod hca;
 pub mod head;
+pub mod heads_gemm;
 pub mod host;
 pub mod hybrid;
 pub mod imatrix;
@@ -152,6 +153,8 @@ pub mod router;
 pub mod rows;
 pub(crate) mod seq_rows;
 pub mod site;
+#[cfg(test)]
+mod span_test;
 pub(crate) mod tensor;
 /// The base-alignment check of a vector launch's buffers, for the family crates' launchers.
 pub use tensor::check_alignment;

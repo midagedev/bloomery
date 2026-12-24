@@ -477,6 +477,9 @@ pub struct PlanInputs<H> {
     /// Whether a split plan takes at least the arena's floor when the lever leaves it unset
     /// ([`PlanInputs::with_pass_arena`]); off, the split dial's default.
     pass_arena: bool,
+    /// Whether the pass the reserve is of runs only on a load whose routed experts are all on the
+    /// cards ([`PlanInputs::card_whole`]).
+    card_whole: bool,
     /// The engine the refusals that name one name.
     engine: &'static str,
     /// The page a host-capable room takes on the stage card (`gpu`'s `host_page`): what a plan
@@ -542,6 +545,16 @@ pub enum PlaceError {
         left: u64,
         /// `reserve - left`.
         short: u64,
+    },
+    /// The plan leaves routed experts on the host, and its inputs' pass runs only on a load that
+    /// keeps them all on the cards ([`PlanInputs::card_whole`]).
+    #[error(
+        "the plan leaves {host} B of routed experts on the host, and its prompt pass runs only on a \
+         load that keeps every expert on the cards"
+    )]
+    HostExperts {
+        /// The bytes of the routed experts on the host and its NVMe tier.
+        host: u64,
     },
     /// The host room cannot hold the host experts, so the plan pages some to the NVMe expert tier.
     /// The body builds its host run without that tier (`HostRun::build`, not the common `host_run`
@@ -623,6 +636,7 @@ impl<H> PlanInputs<H> {
             room,
             arena,
             prompt_reserve: 0,
+            card_whole: false,
             tier_reserve: None,
             stream_slot: 0,
             ring: None,
@@ -677,6 +691,17 @@ impl<H> PlanInputs<H> {
         match ring {
             Some(ring) => passed.streaming(ring),
             None => passed,
+        }
+    }
+
+    /// `self` with a pass no host expert joins, so its units are not held to the host union's
+    /// columns: a plan that leaves a routed expert on the host is refused by name
+    /// ([`PlaceError::HostExperts`]).
+    #[must_use]
+    pub fn card_whole(self) -> PlanInputs<H> {
+        PlanInputs {
+            card_whole: true,
+            ..self
         }
     }
 
@@ -929,6 +954,12 @@ impl<H> PlanInputs<H> {
                 room: plan.host.room_clause(),
                 engine: self.engine,
             });
+        }
+        if self.card_whole {
+            let host = plan.host.expert_bytes + plan.host.nvme_expert_bytes;
+            if host > 0 {
+                return Err(PlaceError::HostExperts { host });
+            }
         }
         let plan = checked_beside(plan, reserve).map_err(PlaceError::Broken)?;
         for (card, totals) in machine.cards.iter().zip(&plan.cards) {
