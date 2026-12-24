@@ -57,14 +57,13 @@ use bloomery_gpu::token_major::TokenMajor;
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{DeviceTensor, Gpu, GpuError, GpuModel, Window, WindowMut, copy_row};
 use cuda_core::{CudaStream, DeviceBuffer};
-use gguf::GgmlType;
 use model::arch::hy4::names::{self, Sub};
 use model::arch::models::OutGate;
 
 use crate::alone::Selection;
 use crate::body::{
     Body, ENGRAM_EPS, ENGRAM_W, Ffn, HostIn, Kernels, LATENT, Layer, ROPE, ROW, Router, Shape,
-    Store, TAP_STAGES,
+    Store, TAP_STAGES, no_table,
 };
 use crate::step::{ATTN_NORM, ATTN_OUT, ENGRAM_OUT, FFN_NORM, FFN_OUT, HC_ATTN_OUT, L_OUT};
 
@@ -941,6 +940,7 @@ fn stage(
         hash.mapped_rows_into(hist, u64::from(pos0), &h.tokens, &mut h.ids, &mut h.live)
             .map_err(|e| GpuError::plan(WHAT, e))?;
         let table = host.file.data(names::ENGRAM_TABLE)?;
+        let lay = host.table.ok_or_else(no_table)?;
         h.vals.resize(t * cols * ENGRAM_W, 0.0);
         h.valid.resize(t * cols, 0.0);
         for (e, (rows, mask)) in p.buf.e_rows.iter_mut().zip(&mut p.buf.e_valid).enumerate() {
@@ -949,11 +949,8 @@ fn stage(
                 for c in 0..cols {
                     h.valid[i * cols + c] = live;
                     let r = h.ids[(e * t + i) * cols + c] as usize;
-                    let src = table
-                        .get(r * ENGRAM_W..(r + 1) * ENGRAM_W)
-                        .ok_or_else(|| shape(format!("engram row {r} past the table")))?;
                     let at = (i * cols + c) * ENGRAM_W;
-                    gguf::dequant_row(GgmlType::F8E4M3, src, &mut h.vals[at..at + ENGRAM_W])
+                    lay.read(table, r, &mut h.vals[at..at + ENGRAM_W])
                         .map_err(|e| GpuError::plan(WHAT, e))?;
                 }
             }

@@ -31,6 +31,12 @@ use crate::sampling;
 const GLM: ToolFormat = ToolFormat::KvMarkup(KvSpelling::Glm);
 const SOLAR: ToolFormat = ToolFormat::KvMarkup(KvSpelling::Solar);
 const HY4: ToolFormat = ToolFormat::KvMarkup(KvSpelling::Hy4);
+const HY41: ToolFormat = ToolFormat::KvMarkup(KvSpelling::Hy41);
+
+/// Hy4-flash's markup under the Hy4.1-flash checkpoint's suffix.
+fn hy41(text: &str) -> String {
+    text.replace(":6124c78e", ":opensource")
+}
 /// Qwen3-Coder's markup in each framing of a value.
 const QWEN: ToolFormat = ToolFormat::QwenXml(Framing::Lines);
 const QWEN_CODER: ToolFormat = ToolFormat::QwenXml(Framing::Coder);
@@ -1147,7 +1153,11 @@ fn forecast_tools() -> Value {
 /// The text each format writes for `get_weather(unit="celsius", days=2)` and
 /// for `search(query="cats", deep=false)`.
 fn markup(format: ToolFormat) -> [String; 2] {
+    if format == HY41 {
+        return markup(HY4).map(|text| hy41(&text));
+    }
     let texts: [&str; 2] = match format {
+        HY41 => unreachable!("Hy4's, above"),
         ToolFormat::Hermes => [
             "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"unit\": \"celsius\", \"days\": 2}}\n</tool_call>",
             "<tool_call>\n{\"name\": \"search\", \"arguments\": {\"query\": \"cats\", \"deep\": false}}\n</tool_call>",
@@ -1535,9 +1545,12 @@ fn numeric_tool_arguments_keep_their_values() {
                 SOLAR => format!(
                     "<|tool_call:start|>f\n<|tool_arg:start|>n<|tool_arg:value|>{value}<|tool_arg:end|>\n<|tool_call:end|>"
                 ),
-                HY4 => format!(
-                    "<tool_calls:6124c78e><tool_call:6124c78e>f<arg_key:6124c78e>n</arg_key:6124c78e><arg_value:6124c78e>{value}</arg_value:6124c78e></tool_call:6124c78e></tool_calls:6124c78e>"
-                ),
+                HY4 | HY41 => {
+                    let raw = format!(
+                        "<tool_calls:6124c78e><tool_call:6124c78e>f<arg_key:6124c78e>n</arg_key:6124c78e><arg_value:6124c78e>{value}</arg_value:6124c78e></tool_call:6124c78e></tool_calls:6124c78e>"
+                    );
+                    if format == HY41 { hy41(&raw) } else { raw }
+                }
                 ToolFormat::Dsml(spelling) => {
                     let raw = format!(
                         "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"f\">\n<｜DSML｜parameter name=\"n\" string=\"false\">{value}</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>"
@@ -1618,6 +1631,7 @@ fn a_string_ref_reads_back_as_text() {
         (GLM, KvSpelling::Glm),
         (SOLAR, KvSpelling::Solar),
         (HY4, KvSpelling::Hy4),
+        (HY41, KvSpelling::Hy41),
     ] {
         let c =
             build(&tok, format, &call_body(&params)).unwrap_or_else(|e| panic!("{format:?}: {e}"));
@@ -1662,13 +1676,14 @@ fn call_body(params: &Value) -> Value {
         {"type": "function", "function": {"name": "f", "parameters": params}}]})
 }
 
-const FORMATS: [ToolFormat; 10] = [
+const FORMATS: [ToolFormat; 11] = [
     ToolFormat::Hermes,
     QWEN,
     QWEN_COMPACT,
     GLM,
     SOLAR,
     HY4,
+    HY41,
     ToolFormat::Dsml(Spelling::Joined),
     ToolFormat::Dsml(Spelling::Spaced),
     ToolFormat::ErnieXml,
@@ -1984,6 +1999,8 @@ fn a_free_string_cannot_spell_its_formats_closing_tag() {
         (SOLAR, "<|tool_call:end|>"),
         (HY4, "</arg_value:6124c78e>"),
         (HY4, "</tool_call:6124c78e>"),
+        (HY41, "</arg_value:opensource>"),
+        (HY41, "</tool_call:opensource>"),
         (dsml_j, "</｜DSML｜parameter>"),
         (dsml_j, "</｜DSML｜invoke>"),
         (dsml_s, "</｜DSML｜ parameter>"),
@@ -5038,6 +5055,9 @@ fn city_args(keys: &[&str]) -> Value {
 /// `format`'s markup of one `get_weather` call over [`city_tools`] with
 /// `keys` written, in the order given.
 fn city_call(format: ToolFormat, keys: &[&str]) -> String {
+    if format == HY41 {
+        return hy41(&city_call(HY4, keys));
+    }
     let value = |k: &str| match k {
         "city" => ("Seoul", true),
         "days" => ("3", false),
@@ -5048,6 +5068,7 @@ fn city_call(format: ToolFormat, keys: &[&str]) -> String {
     for (i, k) in keys.iter().enumerate() {
         let (v, text) = value(k);
         members.push(match format {
+            HY41 => unreachable!("Hy4's, above"),
             ToolFormat::Hermes
             | ToolFormat::Mistral
             | ToolFormat::Inkling
@@ -5077,6 +5098,7 @@ fn city_call(format: ToolFormat, keys: &[&str]) -> String {
     }
     let members = members.concat();
     let joined = match format {
+        HY41 => unreachable!("Hy4's, above"),
         ToolFormat::Hermes => format!(
             "<tool_call>\n{{\"name\": \"get_weather\", \"arguments\": {{{members}}}}}\n</tool_call>"
         ),
@@ -5244,7 +5266,8 @@ fn an_object_with_no_required_property_may_be_empty() {
                         </tool_calls:6124c78e>"
                     }
                     ToolFormat::Mistral => "[TOOL_CALLS]get_time[ARGS]{}",
-                    ToolFormat::Dsml(_)
+                    HY41
+                    | ToolFormat::Dsml(_)
                     | ToolFormat::MuseSpark
                     | ToolFormat::Inkling
                     | ToolFormat::ErnieXml
@@ -5280,7 +5303,8 @@ fn an_object_with_no_required_property_may_be_empty() {
                         </tool_call:6124c78e></tool_calls:6124c78e>"
                     }
                     ToolFormat::Mistral => "[TOOL_CALLS]get_time[ARGS]{\"zone\": 1}",
-                    ToolFormat::Dsml(_)
+                    HY41
+                    | ToolFormat::Dsml(_)
                     | ToolFormat::MuseSpark
                     | ToolFormat::Inkling
                     | ToolFormat::ErnieXml

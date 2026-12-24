@@ -1418,21 +1418,34 @@ mod tests {
             held(CardFormat::Nvfp4Planes),
             [GgmlType::NVFP4, GgmlType::NVFP4_ROWS]
         );
-        // `CardFormat::buffer_bytes` counts the planes' scales as `k / 32` on the type's own block
-        // check alone, so every type the planes hold has a block of whole 32-value blocks.
+        // `CardFormat::buffer_bytes` counts the planes' scales as `k / 32`, so a width that is not
+        // whole 32-value blocks has no planes, whatever the block of the type the file holds.
+        // PIN(2026-12-24): was every held type's block a multiple of 32; derivation: f32's block is
+        // one value, so the width itself is checked.
         for ty in ALL
             .into_iter()
             .filter(|&ty| CardFormat::Q8_0Planes.holds(ty))
         {
-            assert_eq!(ty.blck_size().map(|b| b % 32), Some(0), "{ty}");
+            assert!(
+                CardFormat::Q8_0Planes.buffer_bytes(ty, 256, 1).is_some(),
+                "{ty}"
+            );
+            assert_eq!(
+                CardFormat::Q8_0Planes.buffer_bytes(ty, 240, 1),
+                None,
+                "{ty}"
+            );
         }
         // PIN(2026-12-05): and q6_K, a hyper-connection matrix requantized to Q8_0 planes at load
         // (`card_format_of_role`; `gguf::requant`); derivation: the planes' blocks are Q8_0's 32
         // values whatever the file type's block (`Q8_0_PLANES_BLOCK`), so a q6_K row of k values
         // holds k bytes of codes and k / 16 bytes of scales.
+        // PIN(2026-12-24): and f32, an index pool's projection requantized the same way (a
+        // llama.cpp-converted Hy4.1-flash file keeps the two in f32); derivation: the same planes
+        // for the same rows, `gguf::card`'s `an_f32_matrix_in_q8_0_planes_counts_whole_blocks`.
         assert_eq!(
             held(CardFormat::Q8_0Planes),
-            [GgmlType::Q8_0, GgmlType::Q6_K]
+            [GgmlType::F32, GgmlType::Q8_0, GgmlType::Q6_K]
         );
         for (f, ty) in [
             (CardFormat::Q5_0, GgmlType::Q5_0),

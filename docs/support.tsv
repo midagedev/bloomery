@@ -436,7 +436,7 @@ cell	mistrallarge4	cuda	draft_sampled	attached	crates/gpu-gates/src/bin/shared/s
 cell	mistrallarge4	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
 cell	mistrallarge4	cuda	cut	attached	crates/app/src/arch/mod.rs	keep_positions(
 row	hy4	cuda	crates/gpu-hy4/ crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs crates/model/src/arch/hy4/ crates/app/src/arch/hy4/ crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs
-name	hy4	cuda	--model hy4	Hy4-Flash
+name	hy4	cuda	--model hy4	Hy4-Flash	Hy4.1-Flash
 cell	hy4	cuda	host	attached	crates/gpu-hy4/src/body.rs	Hybrid<HostRun>
 cell	hy4	cuda	nvme	attached	crates/gpu-hy4/src/placed.rs	hosted_hybrid_at(
 cell	hy4	cuda	node	missing	no LegFamily: the tier card and the Spark node do not serve its experts	

@@ -44,7 +44,7 @@ table without reading a model.
 | Muse Spark Open 816B-A42B (`--model musespark`) | yes | yes | yes | yes | yes | yes | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
 | K-EXAONE-2.0-750B-A37B, Flint (`--model flint`) | yes | yes | yes | no [2] | yes | no [6] | yes | no [4] | yes | no [7] | no [8] | yes |
 | Mistral Large 4 (`--model mistrallarge4`) | yes | yes | yes | yes | yes | yes | yes | no [4] | n/a [1] | yes | yes | yes |
-| Hy4-Flash (`--model hy4`) | yes | yes | no [13] | yes | yes | yes | yes | yes | n/a [1] | no [7] | no [8] | n/a [11] |
+| Hy4-Flash, Hy4.1-Flash (`--model hy4`) | yes | yes | no [13] | yes | yes | yes | yes | yes | n/a [1] | no [7] | no [8] | n/a [11] |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | yes | yes | no [13] | yes | yes | yes | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
 | Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes | no [19] | yes | yes | yes | yes | no [20] | yes | n/a [21] | no [22] | yes |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | yes | no [13] | yes | yes | yes | yes | yes | n/a [1] | yes | yes | yes |
@@ -76,7 +76,7 @@ table without reading a model.
 | Muse Spark Open 816B-A42B (`--model musespark`) | yes | n/a [48] | no [42] | no [43] | yes | n/a [44] |
 | K-EXAONE-2.0-750B-A37B, Flint (`--model flint`) | no [46] | no [49] | no [42] | no [43] | yes | n/a [44] |
 | Mistral Large 4 (`--model mistrallarge4`) | yes | n/a [50] | yes | yes | yes | n/a [44] |
-| Hy4-Flash (`--model hy4`) | no [46] | yes | no [42] | no [43] | yes | yes |
+| Hy4-Flash, Hy4.1-Flash (`--model hy4`) | no [46] | yes | no [42] | no [43] | yes | yes |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | no [46] | yes | no [42] | no [43] | yes | n/a [44] |
 | Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes | yes | yes | yes | n/a [44] |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | no [40] | yes | no [42] | no [43] | yes | yes |
@@ -108,7 +108,7 @@ table without reading a model.
 | Muse Spark Open 816B-A42B (`--model musespark`) | yes | n/a [61] |
 | K-EXAONE-2.0-750B-A37B, Flint (`--model flint`) | yes | n/a [61] |
 | Mistral Large 4 (`--model mistrallarge4`) | yes | yes |
-| Hy4-Flash (`--model hy4`) | yes | yes |
+| Hy4-Flash, Hy4.1-Flash (`--model hy4`) | yes | yes |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | yes | n/a [61] |
 | Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | yes |
@@ -140,7 +140,7 @@ table without reading a model.
 | Muse Spark Open 816B-A42B (`--model musespark`) | yes | no [66] |
 | K-EXAONE-2.0-750B-A37B, Flint (`--model flint`) | yes | no [66] |
 | Mistral Large 4 (`--model mistrallarge4`) | yes | no [66] |
-| Hy4-Flash (`--model hy4`) | yes | no [66] |
+| Hy4-Flash, Hy4.1-Flash (`--model hy4`) | yes | no [66] |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | yes | no [66] |
 | Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | no [66] |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | no [66] |
@@ -212,7 +212,7 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 - **Muse Spark Open 816B-A42B (`--model musespark`)**, 6 missing: Block draft [7], Lookup draft [8], K/V floor [4], Slot files [42], Cache files [43], K/V share between slots [66]
 - **K-EXAONE-2.0-750B-A37B, Flint (`--model flint`)**, 10 missing: Expert stream [2], Prompt stream [6], Checkpoints [49], Block draft [7], Lookup draft [8], K/V floor [4], Prompt cache [46], Slot files [42], Cache files [43], K/V share between slots [66]
 - **Mistral Large 4 (`--model mistrallarge4`)**, 2 missing: K/V floor [4], K/V share between slots [66]
-- **Hy4-Flash (`--model hy4`)**, 7 missing: Spark node [13], Block draft [7], Lookup draft [8], Prompt cache [46], Slot files [42], Cache files [43], K/V share between slots [66]
+- **Hy4-Flash, Hy4.1-Flash (`--model hy4`)**, 7 missing: Spark node [13], Block draft [7], Lookup draft [8], Prompt cache [46], Slot files [42], Cache files [43], K/V share between slots [66]
 - **ERNIE 5.5 Flash Preview (`--model ernie55`)**, 8 missing: Spark node [13], Block draft [7], Lookup draft [8], K/V floor [4], Prompt cache [46], Slot files [42], Cache files [43], K/V share between slots [66]
 - **Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`)**, 4 missing: Spark node [19], Lookup draft [22], K/V floor [20], K/V share between slots [66]
 - **Inkling 2 Small, Inkling 2 Mini (`--model inkling2`)**, 5 missing: Spark node [13], Prompt cache [40], Slot files [42], Cache files [43], K/V share between slots [66]

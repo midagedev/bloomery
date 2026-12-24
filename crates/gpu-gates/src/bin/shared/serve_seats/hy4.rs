@@ -38,9 +38,9 @@
 //! margin is reached. The pooled keys are no room and stay counted at the context.
 //!
 //! The chat surface is the model's own template: its tool-call markup is the key/value one with
-//! the template's suffix in every tag (`serve::glmxml::KvSpelling::Hy4`, which the server picks
-//! from the template), and its description names the think span (`hy4::spec::REASONING`),
-//! so the server splits the span into `reasoning_content`.
+//! the template's suffix in every tag (`serve::glmxml::KvSpelling::Hy4` or `Hy41`, which the
+//! server picks from the template), and its description names the think span under the same suffix
+//! (`hy4::spec::read`), so the server splits the span into `reasoning_content`.
 //!
 //! `--mmproj FILE` gives the seat image input (behind the `vision` feature): the `hy_v4_flash`
 //! tower (`vision::arch::hy4v`), held against the text model's width and vocabulary and seated
@@ -48,7 +48,9 @@
 //! rows, a newline row after each grid row the tower's own, stand in place of the embeddings of
 //! its pad positions between the start and end marks, at the sequence's ordinary positions; the
 //! prompt runs through the placed pass ([`super::hybrid::media_prompt`], `Body::prefill_media`),
-//! and a load without the pass refuses an image by name.
+//! and a load without the pass refuses an image by name. A text file that writes rope sections (a
+//! Hy4.1-flash file of llama.cpp's converter) places an image's rows by grid, which this seat does
+//! not: `--mmproj` is refused with it, and a projector found beside it leaves the text served.
 //!
 //! The seat itself is the common owner's ([`super::hybrid`]); its records are the common hybrid
 //! seat's (`record::BLOOMERY_SERVE_HYBRID`).
@@ -58,6 +60,7 @@ use bloomery_gpu::host::xstream::{XMode, XStreamBody};
 use bloomery_gpu::{ElasticBody as _, GpuModel, KvGiveback};
 use bloomery_gpu_gates::generate::Place;
 use bloomery_gpu_gates::hy4_pass::{self, Picked};
+use bloomery_gpu_gates::vision_seat::{PleImage, TextFacts};
 use bloomery_gpu_gates::{GateError, record, side_seat};
 use bloomery_levers::Levers;
 use gguf::Split;
@@ -269,6 +272,16 @@ impl Family for Hy4 {
 
     #[cfg(feature = "vision")]
     const PROJECTORS: &'static [&'static str] = &[vision::arch::hy4v::PROJECTOR_TYPE];
+
+    /// The text model's width and the rope sections its file writes, which the projector's rows do
+    /// not follow: a file that holds them (llama.cpp's conversion) serves text and no image.
+    fn text_facts(inputs: &PlanInputs) -> Result<TextFacts, GateError> {
+        Ok(TextFacts {
+            n_embd: inputs.hp.n_embd,
+            imrope: inputs.hp.sections,
+            ple: PleImage::Absent,
+        })
+    }
 
     /// The image rows at their pad positions through the placed pass
     /// ([`super::hybrid::media_prompt`]).

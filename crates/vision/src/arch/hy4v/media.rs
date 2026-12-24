@@ -8,9 +8,12 @@
 //! llama-server's rule ([`PartJoin::LlamaServer`]).
 //!
 //! The ids belong to the text model's tokenizer, not to the encoder file; mtmd finds the two
-//! delimiters by their spelling's prefix, so the tag is the vocabulary's.
+//! delimiters by their spelling's prefix, so the tag is the vocabulary's: Tencent's
+//! files and one converted from the Hy4.1-flash checkpoint spell the same ids with different tags
+//! ([`Media::respelled`]).
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use super::rows_of;
 use crate::GridPlan;
@@ -32,6 +35,16 @@ pub const IMAGE_END: &str = "<｜hy_image▁end:6124c78e｜>";
 /// The placeholder the prompt carries for one image: the three tokens, start, pad and end.
 pub const IMAGE_PLACEHOLDER: &str =
     "<｜hy_image▁start:6124c78e｜><｜hy_image▁pad:6124c78e｜><｜hy_image▁end:6124c78e｜>";
+
+/// Each mark's id, and its spelling up to the vocabulary's tag.
+const MARKS: [(u32, &str); 3] = [
+    (IMAGE_START_ID, "<｜hy_image▁start"),
+    (IMAGE_PAD_ID, "<｜hy_image▁pad"),
+    (IMAGE_END_ID, "<｜hy_image▁end"),
+];
+
+/// What follows the tag in a mark.
+const MARK_CLOSE: &str = "｜>";
 
 /// The id of [`IMAGE_START`].
 pub const IMAGE_START_ID: u32 = 120_118;
@@ -71,10 +84,12 @@ pub fn preprocess(
 
 /// Hy4-flash's [`MediaModel`]: the size rule and the channel statistics of its encoder file, the
 /// rest constants.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Media {
     rule: SizeRule,
     stats: ChannelStats,
+    /// The placeholder as the text model's vocabulary spells it.
+    placeholder: Cow<'static, str>,
 }
 
 impl Media {
@@ -83,17 +98,54 @@ impl Media {
     /// after `Hparams::read` refused every value this crate does not run).
     #[must_use]
     pub fn new(rule: SizeRule, stats: ChannelStats) -> Media {
-        Media { rule, stats }
+        Media {
+            rule,
+            stats,
+            placeholder: Cow::Borrowed(IMAGE_PLACEHOLDER),
+        }
     }
 }
 
 impl MediaModel for Media {
     fn image_placeholder(&self, _index: usize) -> Cow<'_, str> {
-        Cow::Borrowed(IMAGE_PLACEHOLDER)
+        Cow::Borrowed(&self.placeholder)
     }
 
     fn image_marker(&self) -> &str {
-        IMAGE_PLACEHOLDER
+        &self.placeholder
+    }
+
+    /// The three marks under the vocabulary's one tag. An id that is not its mark, and marks under
+    /// different tags, are refused by the id.
+    fn respelled(
+        &self,
+        token: &dyn Fn(u32) -> Option<String>,
+    ) -> Result<Option<Arc<dyn MediaModel + Send + Sync>>, VisionError> {
+        let mut tag: Option<String> = None;
+        let mut placeholder = String::new();
+        for (id, mark) in MARKS {
+            let got = token(id);
+            let its = got
+                .as_deref()
+                .and_then(|t| t.strip_prefix(mark)?.strip_suffix(MARK_CLOSE))
+                .filter(|its| tag.as_deref().is_none_or(|t| t == *its));
+            let Some(its) = its else {
+                return Err(VisionError::Metadata {
+                    key: "tokenizer.ggml.tokens".into(),
+                    detail: format!(
+                        "image id {id} is {mark:?} with the vocabulary's tag, and the model's \
+                         vocabulary holds {}",
+                        got.map_or("no such token".to_owned(), |g| format!("{g:?}"))
+                    ),
+                });
+            };
+            tag.get_or_insert_with(|| its.to_owned());
+            placeholder.extend([mark, its, MARK_CLOSE]);
+        }
+        Ok(Some(Arc::new(Media {
+            placeholder: Cow::Owned(placeholder),
+            ..self.clone()
+        })))
     }
 
     fn image_token(&self) -> Option<u32> {
@@ -144,6 +196,41 @@ mod tests {
         assert!(IMAGE_START.starts_with("<｜hy_image▁start"));
         assert!(IMAGE_END.starts_with("<｜hy_image▁end"));
         assert_eq!(m.part_join(), PartJoin::LlamaServer);
+    }
+
+    /// The marks take the tag the text model's vocabulary spells them with: Tencent's gives the
+    /// crate's own placeholder, the Hy4.1-flash checkpoint's `:opensource` its own, and an id that is no mark, or a
+    /// mark under another tag than the first's, is refused by the id. Mutant: the crate's own
+    /// placeholder kept under every tag (the other's image prompt would hold plain text).
+    #[test]
+    fn the_marks_take_the_vocabularys_tag() {
+        let vocab = |start: &str, pad: &str, end: &str| {
+            let of = [
+                (
+                    super::IMAGE_START_ID,
+                    format!("<｜hy_image▁start{start}｜>"),
+                ),
+                (super::IMAGE_PAD_ID, format!("<｜hy_image▁pad{pad}｜>")),
+                (super::IMAGE_END_ID, format!("<｜hy_image▁end{end}｜>")),
+            ];
+            move |id: u32| of.iter().find(|(i, _)| *i == id).map(|(_, t)| t.clone())
+        };
+        let marker = |t: &dyn Fn(u32) -> Option<String>| {
+            media()
+                .respelled(t)
+                .map(|m| m.expect("a tagged family").image_marker().to_owned())
+                .map_err(|e| e.to_string())
+        };
+        let (h4, h41) = (":6124c78e", ":opensource");
+        assert_eq!(marker(&vocab(h4, h4, h4)).as_deref(), Ok(IMAGE_PLACEHOLDER));
+        assert_eq!(
+            marker(&vocab(h41, h41, h41)),
+            Ok(IMAGE_PLACEHOLDER.replace(h4, h41))
+        );
+        let e = marker(&vocab(h41, h4, h41)).unwrap_err();
+        assert!(e.contains("120120") && e.contains("6124c78e"), "{e}");
+        let e = marker(&|_| None).unwrap_err();
+        assert!(e.contains("120118") && e.contains("no such token"), "{e}");
     }
 
     /// A 512×512 image is its own plan (16×16 merged tokens, 32×32 patches of 768 values), and its

@@ -62,6 +62,8 @@ use model::arch::Arch;
 use model::arch::hy4::hparams::Hparams;
 use model::arch::hy4::names;
 use model::arch::hy4::place::{CACHE_ROWS, PlanInputs};
+use model::arch::hy4::roles;
+use model::arch::hy4::table::TableRows;
 use model::arch::place_hybrid;
 use model::placement::Plan;
 use model::placement::kernels::DownForms;
@@ -96,7 +98,7 @@ pub(crate) const ROPE: usize = 64;
 pub(crate) const LATENT: usize = 512;
 /// A cache row: the rotated part, then the latent.
 pub(crate) const ROW: usize = ROPE + LATENT;
-/// Values in one engram table row (`embedding_length_per_layer_input`): one byte each.
+/// Values in one engram table row (`embedding_length_per_layer_input`).
 pub(crate) const ENGRAM_W: usize = 96;
 /// The engram path's norm epsilon: the reference's RMSNorm with eps unset (fp32's epsilon).
 pub(crate) const ENGRAM_EPS: f32 = bloomery_gpu::engram_delta::EPS;
@@ -380,6 +382,8 @@ pub(crate) struct HostIn {
     pub(crate) embd: (GgmlType, usize),
     pub(crate) rope: [RopeTable; 2],
     pub(crate) hash: Option<(Hash, History)>,
+    /// How the engram table's rows lie in the file, where the file holds sites.
+    pub(crate) table: Option<TableRows>,
     /// The engram sites' columns.
     pub(crate) cols: usize,
     streams: bloomery_gpu::PinnedStage<f32>,
@@ -818,7 +822,10 @@ impl Body {
                 ),
             ));
         }
-        let weights = Weights::load_where(gpu.stream(), &file, |name| !host_side(name))?;
+        // Each tensor in the format its role gives it, as a placed plan loads it.
+        let weights = Weights::load_where_as(gpu.stream(), &file, |name| !host_side(name), &|t| {
+            roles::card_format(&hp, &t.name, t.ty)
+        })?;
         let body = Body::load(&gpu, Arc::new(file), &weights, (&hp, ctx), kv)?;
         let head = Head::of(&gpu, &weights, body.head_eps(), body.head_norm())?;
         Ok(GpuModel::new(Resident {
@@ -1025,9 +1032,10 @@ impl Body {
         ];
         let rope_rows = RopeRows::new(stream, &rope[0], ROPE, ctx)?;
         let embd = embd_rows(&file, sh.hidden, hp.n_vocab)?;
-        let (hash, cols, sites) = match &hp.engram {
+        let (hash, table, cols, sites) = match &hp.engram {
             Some(e) => {
-                check_table(&file, e.rows)?;
+                let table =
+                    TableRows::of(&file, ENGRAM_W, e.rows).map_err(|e| GpuError::plan(WHAT, e))?;
                 if e.key_length != ENGRAM_W {
                     return Err(GpuError::shape(
                         WHAT,
@@ -1061,9 +1069,9 @@ impl Body {
                         ),
                     ));
                 }
-                (Some((hash, hist)), e.n_cols(), e.layers.len())
+                (Some((hash, hist)), Some(table), e.n_cols(), e.layers.len())
             }
-            None => (None, 1, 0),
+            None => (None, None, 1, 0),
         };
         let words = Words {
             pos: DeviceBuffer::zeroed(stream, 1)?,
@@ -1095,6 +1103,7 @@ impl Body {
                 embd,
                 rope,
                 hash,
+                table,
                 cols,
                 streams: bloomery_gpu::PinnedStage::new(gpu.context(), HC * sh.hidden)?,
                 pos: bloomery_gpu::PinnedStage::new(gpu.context(), 1)?,
@@ -1248,6 +1257,7 @@ impl Body {
             hash.mapped_rows_into(hist, u64::from(pos), &[Some(token)], &mut h.rows, &mut live)
                 .map_err(|e| GpuError::plan(WHAT, e))?;
             let table = h.file.data(names::ENGRAM_TABLE)?;
+            let lay = h.table.ok_or_else(no_table)?;
             let mask_val = if live[0] { 1.0 } else { 0.0 };
             let sites = self
                 .words
@@ -1260,11 +1270,8 @@ impl Body {
                     let vals = vals_stage.host_mut()?;
                     for c in 0..h.cols {
                         let r = h.rows[e * h.cols + c] as usize;
-                        let src = table.get(r * ENGRAM_W..(r + 1) * ENGRAM_W).ok_or_else(|| {
-                            GpuError::shape(WHAT, format!("engram row {r} past the table"))
-                        })?;
                         let dst = &mut vals[c * ENGRAM_W..(c + 1) * ENGRAM_W];
-                        gguf::dequant_row(GgmlType::F8E4M3, src, dst)
+                        lay.read(table, r, dst)
                             .map_err(|e| GpuError::plan(WHAT, e))?;
                     }
                 }
@@ -1298,21 +1305,13 @@ fn embd_rows(file: &Split, hidden: usize, vocab: usize) -> Result<(GgmlType, usi
     Ok((t.ty, bytes / vocab))
 }
 
-/// The engram table as the step reads it: scale-less F8 E4M3 rows of [`ENGRAM_W`] bytes, `rows`
-/// of them; another type or shape is refused by name.
-fn check_table(file: &Split, rows: u64) -> Result<(), GpuError> {
-    let name = names::ENGRAM_TABLE;
-    let Some((_, t)) = file.find(name) else {
-        return Err(GpuError::tensor(WHAT, name, "the engram table"));
-    };
-    if t.ty != GgmlType::F8E4M3 || t.dims != [ENGRAM_W as u64, rows] {
-        return Err(GpuError::tensor(
-            WHAT,
-            name,
-            "scale-less F8 E4M3 rows of 96 values, as many as the header's engram rows",
-        ));
-    }
-    Ok(())
+/// The refusal of a step whose hash asks rows of a table the load did not read the layout of.
+pub(crate) fn no_table() -> GpuError {
+    GpuError::tensor(
+        WHAT,
+        names::ENGRAM_TABLE,
+        "the engram table, whose layout the load reads with the hash",
+    )
 }
 
 /// The composition context the shared sites take: the gemv kernels and the model's widths.

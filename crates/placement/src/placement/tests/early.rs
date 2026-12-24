@@ -785,6 +785,65 @@ fn a_q6_k_hyper_connection_matrix_plans_as_the_q8_0_planes_it_is_requantized_to(
     );
 }
 
+/// An index pool's f32 projection plans as the Q8_0 planes its kernels read, and is listed in
+/// `requantized()`; an f32 tensor of any other role, a selector's head weights among them, keeps its
+/// values, and a pool projection the file holds as q8_0 is no requantization. The 128 x 128
+/// projection of a llama.cpp-converted Hy4.1-flash file: 65,536 B in the file, 16,384 B of codes and
+/// 1,024 B of scales on the card. Mutant: `card_format_of_role`'s index-pool arm deleted (left
+/// `Some(F32)`).
+#[test]
+fn an_f32_index_pool_projection_plans_as_the_q8_0_planes_it_is_requantized_to() {
+    use CardFormat::Q8_0Planes;
+    let f32s = GgmlType::F32;
+    assert_eq!(card_format_of_role(f32s, Role::IndexPool), Some(Q8_0Planes));
+    assert_eq!(
+        card_format_of_role(GgmlType::Q8_0, Role::IndexPool),
+        Some(Q8_0Planes)
+    );
+    for role in [Role::Attention, Role::Router, Role::HyperConnection] {
+        assert_eq!(
+            card_format_of_role(f32s, role),
+            Some(CardFormat::F32),
+            "{role:?}"
+        );
+    }
+    let pool = |name: &str, ty: GgmlType, file_bytes: u64| ModelTensor {
+        name: name.into(),
+        shard: 0,
+        layer: Some(0),
+        role: Role::IndexPool,
+        ty,
+        dims: vec![128, 128],
+        file_bytes,
+        gathered_rows: None,
+    };
+    let gate = pool("blk.0.indexer_compressor_gate.weight", f32s, 65_536);
+    let value = pool(
+        "blk.0.indexer_compressor_value.weight",
+        GgmlType::Q8_0,
+        17_408,
+    );
+    let mut model = layered(1);
+    model.tensors.extend([gate.clone(), value]);
+    for i in [model.tensors.len() - 2, model.tensors.len() - 1] {
+        let row = whole_on_card(i, &model.tensors[i], 0, &model).expect("a whole card row");
+        let at: Vec<_> = row
+            .segments
+            .iter()
+            .map(|s| (s.device, s.format, s.resident_bytes))
+            .collect();
+        assert_eq!(at, [(Device::Card(0), Format::Card(Q8_0Planes), 17_408)]);
+    }
+    assert_eq!(
+        model.requantized(),
+        [Requantized {
+            name: gate.name,
+            file: f32s,
+            card: Q8_0Planes,
+        }]
+    );
+}
+
 #[test]
 fn card_sums_preserve_the_u64_boundary() {
     let boundary = Card {

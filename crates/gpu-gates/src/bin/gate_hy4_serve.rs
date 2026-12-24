@@ -39,9 +39,9 @@
 //!   place (`Slots::swap_seq` moving the position alone) runs P's return over Q's rows and the ids
 //!   differ.
 //! - `tools_request_is_answered`: on that server, a chat request that carries `tools` is a 200
-//!   with a choice: the server reads the template's markup (`serve::glmxml::KvSpelling::Hy4`),
-//!   never a refusal of tool calls. FAIL-first: a server that reads no markup for the template
-//!   refuses the request and the clause is red.
+//!   with a choice: the server reads the template's markup (`serve::glmxml::KvSpelling::Hy4`, or
+//!   `Hy41` where the file's tag is `:opensource`), never a refusal of tool calls. FAIL-first: a
+//!   server that reads no markup for the template refuses the request and the clause is red.
 //! - `tool_calls_follow_the_template` (`Tag::FileBound`: the file's template teaches the markup and
 //!   its model writes it): the same request answers `finish_reason` `tool_calls` with one
 //!   `get_weather` call whose `city` argument is a string.
@@ -112,11 +112,32 @@ mod gate {
     /// A slot's positions the server is asked for.
     const CTX: u64 = 4096;
 
-    /// The token that closes the model's turn, as its vocabulary spells it.
-    const TURN_END: &str = "<｜hy_end:6124c78e｜>";
+    /// A file's special tokens as its vocabulary spells them.
+    struct Marks {
+        /// The tag its chat template writes in every one (`gguf::arch::hy_v4_flash::TAGS`).
+        tag: &'static str,
+        think: [&'static str; 2],
+        /// The token that closes the model's turn.
+        turn_end: &'static str,
+    }
+
+    /// The marks of Tencent's files and of one converted from the Hy4.1-flash checkpoint.
+    const MARKS: [Marks; 2] = [
+        Marks {
+            tag: ":6124c78e",
+            think: ["<think:6124c78e>", "</think:6124c78e>"],
+            turn_end: "<｜hy_end:6124c78e｜>",
+        },
+        Marks {
+            tag: ":opensource",
+            think: ["<think:opensource>", "</think:opensource>"],
+            turn_end: "<｜hy_end:opensource｜>",
+        },
+    ];
 
     /// The call `tool_call_is_parsed` scripts, `get_weather` of Seoul in the template's markup,
-    /// after the close of the span the generation prompt opens.
+    /// after the close of the span the generation prompt opens; under another file's tag, that tag
+    /// stands for this one.
     const SCRIPTED_CALL: &str = "</think:6124c78e><tool_calls:6124c78e><tool_call:6124c78e>\
         get_weather<arg_key:6124c78e>city</arg_key:6124c78e><arg_value:6124c78e>Seoul\
         </arg_value:6124c78e></tool_call:6124c78e></tool_calls:6124c78e>";
@@ -468,6 +489,11 @@ mod gate {
         let layers = u64::try_from(PlanInputs::describe(&split)?.model.layers)?;
         let template = file_template(&split)?;
         drop(split);
+        let marks = MARKS
+            .iter()
+            .find(|m| template.contains(m.tag))
+            .ok_or("the file's chat template writes neither known tag")?;
+        let scripted = SCRIPTED_CALL.replace(MARKS[0].tag, marks.tag);
         let c = serve_gate::Clauses {
             gate: "gate_hy4_serve",
             model: "hy4",
@@ -476,8 +502,8 @@ mod gate {
             listening: &record::LISTENING_HYBRID,
             arch: model::arch::hy4::ARCH,
             layers,
-            think: Some(["<think:6124c78e>", "</think:6124c78e>"]),
-            turn_end: Some(TURN_END),
+            think: Some(marks.think),
+            turn_end: Some(marks.turn_end),
             ctx: CTX,
             // A cut keeps the newest checkpoint at or below the shared prefix: the body takes one
             // at each prompt call's start and end (`app::arch::hy4`'s `Batch::cut`).
@@ -492,7 +518,7 @@ mod gate {
         check(
             &mut ok,
             "tool_call_is_parsed",
-            scripted_call(&template, SCRIPTED_CALL, &dir)?,
+            scripted_call(&template, &scripted, &dir)?,
         );
         ok &= two_slot_clauses(&c, &dir)?;
         ok &= host_share_serves_a_turn(&c, &dir)?;

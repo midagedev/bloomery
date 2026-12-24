@@ -561,6 +561,41 @@ fn hw_hy4_tool_format_follows_the_template() {
     }
 }
 
+/// The Hy4.1-flash checkpoint's template and vocabulary spell every tag with another suffix,
+/// `:opensource`, and are else the same: its rendered call names its own spelling, whose call parses, and neither spelling
+/// reads the other's tags. Mutant: [`KvSpelling::Hy41`] out of `KvSpelling::ALL` (no parser: a request
+/// with tools is a 501).
+#[test]
+#[ignore = "gate: just gate-hy4-tokenizer"]
+fn hw_hy41_tags_have_their_own_spelling() {
+    let theirs = TEMPLATE.replace(":6124c78e", ":opensource");
+    assert_ne!(theirs, TEMPLATE);
+    let parsed = ChatTemplate::parse(&theirs).expect("template parses");
+    assert_eq!(
+        ToolFormat::of_chat_template(&parsed),
+        ToolFormat::KvMarkup(KvSpelling::Hy41)
+    );
+    let think = ThinkTags {
+        open: "<think:opensource>",
+        close: "</think:opensource>",
+        response: None,
+    };
+    let theirs = |s: &str| hy(s).replace(":6124c78e", ":opensource");
+    let prompt = on().replace(":6124c78e", ":opensource");
+    let read = |spelling| {
+        let mut p =
+            ChatParser::with_tags(&prompt, ReasoningFormat::Deepseek, scan(spelling), think);
+        common::sum_deltas(&mut p, &[&theirs(ONE_CALL)]).expect("the answer parses")
+    };
+    let calls = vec![call(0, "get_weather", r#"{"location":"Seoul","days":3}"#)];
+    assert_eq!(read(KvSpelling::Hy41), msg("Need the weather.", "", calls));
+    let raw = theirs(ONE_CALL.split_once("</think~>").expect("a span").1);
+    assert_eq!(
+        read(KvSpelling::Hy4),
+        msg("Need the weather.", &raw, vec![])
+    );
+}
+
 /// `body` with each tool call's `arguments` that is a JSON string parsed to the object it encodes:
 /// the body a template that walks `arguments` as an object renders, as the server hands it to one.
 fn arguments_parsed(body: &Value) -> Value {

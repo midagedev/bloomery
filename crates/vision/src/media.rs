@@ -11,6 +11,7 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::arch::minicpmv::Group;
 use crate::video::{ClipPlan, NoVideo, Sizer, VideoRule};
@@ -136,6 +137,19 @@ pub trait MediaModel {
         Err(VisionError::Limits {
             detail: "the projector does not support decoded video frames".into(),
         })
+    }
+
+    /// This description under the spellings the text model's vocabulary gives the projector's ids
+    /// (`token`, an id's text), where a family's releases spell the same ids apart. `None`: the ids
+    /// have one spelling, the crate's own.
+    ///
+    /// # Errors
+    /// A vocabulary whose ids are not the projector's marks under any spelling.
+    fn respelled(
+        &self,
+        _token: &dyn Fn(u32) -> Option<String>,
+    ) -> Result<Option<Arc<dyn MediaModel + Send + Sync>>, VisionError> {
+        Ok(None)
     }
 
     /// The model's video numbers: `None` for a projector that takes no video.
