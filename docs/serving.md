@@ -1713,7 +1713,9 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   before the context is fitted: the unset context is the largest that leaves the draft its room, and a `--ctx` that
   leaves none is refused by name with the largest that fits. Unset serves the plain path.
 - **The hy4 seat (Hy4-Flash and Hy4.1-Flash).** One seat serves both; `--model hy4` with `-m` or `--hf` names the file.
-  It opens Tencent's `Q4_K_M` files (AngelSlim) and the `Q4_K_M` and `IQ2_M` files llama.cpp's own converter makes. A
+  It opens Tencent's `Q4_K_M` files (AngelSlim) and the `Q4_K_M` files llama.cpp's own converter makes; the `IQ2_M` of
+  that converter passes the header checks and has not been run. A converted file's template takes the efforts `no_think`
+  and `high` alone, and answers another with a 400. A
   file whose routed gate or up experts are Q3_K, or whose dense weights and embedding are BF16 (Tencent's `IQ2_AH`), is
   refused before anything loads, by the tensor's name. The n-gram table stays in the file: a token reads 64 of its rows
   (54 or 96 bytes each) from wherever the file is, so a prompt's first pass over a table on a hard disk waits for the

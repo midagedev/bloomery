@@ -562,8 +562,8 @@ fn hw_hy4_tool_format_follows_the_template() {
 }
 
 /// The Hy4.1-flash checkpoint's template and vocabulary spell every tag with another suffix,
-/// `:opensource`, and are else the same: its rendered call names its own spelling, whose call parses, and neither spelling
-/// reads the other's tags. Mutant: [`KvSpelling::Hy41`] out of `KvSpelling::ALL` (no parser: a request
+/// `:opensource`, and take another list of efforts; the tags alone are read here: its rendered call names its own spelling,
+/// whose call parses, and neither spelling reads the other's tags. Mutant: [`KvSpelling::Hy41`] out of `KvSpelling::ALL` (no parser: a request
 /// with tools is a 501).
 #[test]
 #[ignore = "gate: just gate-hy4-tokenizer"]

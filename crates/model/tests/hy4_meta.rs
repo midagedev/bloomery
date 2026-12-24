@@ -937,7 +937,7 @@ fn rope_sections_that_do_not_fill_the_rope_are_refused() {
 
 /// The stack types a file may carry are the ones both legs of the body run: a gate, an up and a down
 /// the card's leg has an arm and a prompt GEMM for, on rows the host's fused kernels read at the
-/// stacks' width (1536), and BF16, which the next-token block's stacks hold and no leg loads. A type
+/// stacks' width (1536; a down of 32-value blocks then runs on the host alone, as the plan holds no card format for it), and BF16, which the next-token block's stacks hold and no leg loads. A type
 /// a kernel is added for turns this red until the list takes it. Mutant: Q3_K in the gate's list, or
 /// IQ4_XS out of the down's.
 #[test]
