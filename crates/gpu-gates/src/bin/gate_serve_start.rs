@@ -1212,8 +1212,8 @@ impl Gate {
             "s11: plain start: route bonus {default:?}, graph nodes {}",
             nodes(&plain)?
         );
-        // PIN(2026-12-24): the family's unset bonus on one card over the host is 0.2; it was 0.1.
-        const S11_BONUS: f64 = 0.2;
+        // PIN(2026-12-24): the family's unset bonus on one card over the host is 0.3; it was 0.1.
+        const S11_BONUS: f64 = 0.3;
         ok &= check(
             "s11_unset_with_a_hot_subset_runs_the_family_bonus",
             matches!(default.as_slice(), [(l, w)] if (l - S11_BONUS).abs() < 1e-9 && w == "default"),

@@ -81,7 +81,7 @@ pub const N_USED: usize = 6;
 /// The resident bonus an unset `BLOOMERY_ROUTE_RESIDENT_BONUS` takes on a decode whose layers
 /// keep some of their experts on the one stage card and the rest on the host: the value its row
 /// names, in the arithmetic of the same value set.
-pub const ROUTE_BONUS_DEFAULT: f32 = 0.2;
+pub const ROUTE_BONUS_DEFAULT: f32 = 0.3;
 
 /// The one it takes beside an expert tier card, whose experts the bonus steers away from as it
 /// does the host's: [`ROUTE_BONUS_DEFAULT`]'s readings are of one card over the host.

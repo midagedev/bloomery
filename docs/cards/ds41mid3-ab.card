@@ -18,3 +18,4 @@ decide-below: offer 0.3 or 0.1 only
 decide-above: check the residency word and the card experts of the three arms before the rate is used
 # outcome 2026-12-24, 4 rounds, one load a row, residency on in every row: 0.1 56.84 [56.39..57.25], 0.2 68.52 [68.04..69.09], 0.3 77.12 [74.90..78.49] tok/s,
 #   mean over 256 ids after 16,384: 0.2 is +20.6 % over 0.1 and 0.3 +35.7 %, inside the band. KL to bonus 0 at 2,048 positions: 0.0143, 0.0251, 0.0352.
+# decision 2026-12-24: 0.3 is the unset value on one card (the fast setting is the default, the stricter ones an option); 0.2 and 0.1 are listed beside it in docs/serving.md.

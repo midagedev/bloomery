@@ -2,7 +2,7 @@
 
 An experiment report. Two levers change which experts a routed MoE decode step runs, to trade a little closeness to
 the model's own routing for decode speed on a load that keeps only part of the experts on the card. The top-k cut is
-off by default. The resident bonus is on at 0.2 by default on DeepSeek V4.1 (0.1 until 2026-12-24; below) and off by default elsewhere;
+off by default. The resident bonus is on at 0.3 by default on DeepSeek V4.1 (0.1 until 2026-12-24; below) and off by default elsewhere;
 `BLOOMERY_ROUTE_RESIDENT_BONUS=0` turns it off. A third and fourth lever (an expert mask and a route census) are tools
 for the same line of work.
 
@@ -123,6 +123,9 @@ texts.
 | 0.1 | 56.84 [56.39..57.25] | | 0.0143 [0.0103, 0.0185] | 96.3 % | 3.645 |
 | 0.2 | 68.52 [68.04..69.09] | +20.6 % | 0.0251 [0.0178, 0.0329] | 95.2 % | 3.653 |
 | 0.3 | 77.12 [74.90..78.49] | +35.7 % | 0.0352 [0.0255, 0.0462] | 92.9 % | 3.682 |
+
+By kind of text 0.3 reads a KL of 0.017 on code (96.7 % the same first pick), 0.046 on English prose (93.1 %) and 0.036 on
+Korean (90.2 %). It is the default because speed comes first here and the stricter values are one variable away.
 
 Per-layer card counts (`BLOOMERY_NL_WEIGHTS=0.6:1.4`) beside a bonus of 0.2 and 0.3 turned residency off on this host
 (`residency=off why=pool_unhostable`: the churn pool of the layer with the fewest card experts does not fit the free room)
