@@ -1,0 +1,11 @@
+# Hy4.1-flash on one DGX Spark, real code: gr8bench's eight public code prompts and two of its prose prompts, thinking off, greedy, 400 ids. The earlier "code" and "maths" rows are the first 256 ids of answers with thinking on.
+kind: baseline
+question: at what rate does the 0.4.15 archive write code with its default draft on a DGX Spark, beside Tencent's llama.cpp build?
+term: tg tok/s (timings.predicted_per_second), mean over the eight code prompts, FAST file, DFly2.1, 400 ids, thinking off
+unit: tok/s
+predict: 35..45
+condition: one DGX Spark, one server at a time in the order ours, rival, rival, ours, ours without a draft; one round a server; spark-real.py
+reason: the published acceptance of DFly2 with thinking off (LiveCodeBench 3.92, HumanEval 3.34) on this machine's measured walls gives 37 to 45 [derived]; the archive's walls are about 1 ms over the newest tree's
+decide-in: the README, the notes and the model card take a code row with its conditions; gr8+exlr8's nearest published code rows are 38.1 and 36.5 (Hy4-flash, 400 tokens, thinking off, prompt not given)
+decide-below: under 35: compare acceptance on FAST and on the community file
+decide-above: over 45: read the texts for repetition

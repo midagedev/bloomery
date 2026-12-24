@@ -81,14 +81,15 @@ Hy4.1-flash `Q4_K_M` (the community file), 4,096 ids again, units of 512 rows ag
 
 The shipped archives, 2026-12-25, our file [`Hy4.1-flash-bloomery-FAST`](https://huggingface.co/midagedev/Hy4.1-flash-GGUF) with the DFly2.1 draft beside it. Tokens per second.
 
-**One DGX Spark, beside Tencent's llama.cpp** with its `SPARK-4Bit` file and draft, at the settings of its README. The same texts, context 65,536, 256 tokens an answer, greedy, one request at a time. Two servers an engine in turned order, two rounds a server: medians of four, the range in brackets. The two files are different quantizations.
+**One DGX Spark, beside Tencent's llama.cpp** with its `SPARK-4Bit` file and draft, at the settings of its README. The same texts, context 65,536, 256 tokens an answer, greedy, one request at a time. Two servers an engine in turned order, two rounds a server: medians of four, the range in brackets. The two files are different quantizations. Thinking was on, the server's default, and an answer stops at 256 tokens: these are the rates of the
+model's thinking about each question, so "code" is thinking about code, not code.
 
 | | bloomery, draft on | llama.cpp, draft on | bloomery, draft off | llama.cpp, draft off |
 |---|---:|---:|---:|---:|
 | conversation | **28.1** (24.8–28.4) | 22.2 (22.1–22.4) | 24.4 | 19.3 |
-| code | **31.4** (29.6–32.4) | 23.6 (23.4–23.7) | 24.4 | 19.3 |
+| a code question | **31.4** (29.6–32.4) | 23.6 (23.4–23.7) | 24.4 | 19.3 |
 | structured text | **31.3** (29.2–32.3) | 23.9 (23.5–24.3) | 24.4 | 19.4 |
-| maths | **41.1** (39.5–42.9) | 24.9 (24.6–25.1) | 24.4 | 19.4 |
+| a maths question | **41.1** (39.5–42.9) | 24.9 (24.6–25.1) | 24.4 | 19.4 |
 | prose | **28.1** (26.1–28.6) | 22.7 (22.5–22.9) | 24.4 | 19.4 |
 | Korean | 26.6 (23.9–27.9) | 25.5 (25.1–25.6) | 24.4 | 19.4 |
 | prompt, 3,035 ids | **1,266** (1,253–1,275) | 811 (794–829) | 1,267 | 816 |
@@ -96,7 +97,14 @@ The shipped archives, 2026-12-25, our file [`Hy4.1-flash-bloomery-FAST`](https:/
 
 The low ends of the drafted column are one server: it read both of its 12K prompts at 990. On four later servers at the same settings, a prompt of that length read at 1,276 to 1,319 (ten runs, four of them with the page cache filled first). The cause is open.
 
-**One RTX 5090** (600 W) and system memory, ten texts of 256 tokens, greedy, context 8,192, draft on and off in alternating servers, two of each. The file's pages were held in memory, so no server read the drive. Mean 58.8 → **69.0** (the mean of the ten ratios is 1.18).
+**The same Spark, thinking off, the answer itself** ([`rel0415-hy41-code`](cards/rel0415-hy41-code.card)): the eight code prompts and the first two prose prompts of [gr8](https://huggingface.co/kindlingai/Hy4-flash-exlr8-k2-k3-k4)'s public bench, greedy, up to 400 tokens, drafts on, two servers an engine, one round each. Means, the range over the prompts and servers in brackets. Every answer was read as written: no thinking on either side. The two engines were timed in one morning, bloomery's servers first.
+
+| | bloomery | llama.cpp | bloomery, draft off (one server) |
+|---|---:|---:|---:|
+| code, eight prompts | **44.1** (40.4–49.3) | 32.7 (30.4–35.4) | 24.5 |
+| prose, two prompts | **27.9** (27.6–28.4) | 22.8 (22.2–23.4) | 24.4 |
+
+**One RTX 5090** (600 W) and system memory, ten texts of 256 tokens, greedy, context 8,192, draft on and off in alternating servers, two of each. The file's pages were held in memory, so no server read the drive. Thinking was on here too. Mean 58.8 → **69.0** (the mean of the ten ratios is 1.18).
 
 | | draft off | draft on |
 |---|---:|---:|

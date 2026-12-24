@@ -116,7 +116,7 @@ bloomery-serve --recommend --json
 | **RTX 5090 32 GB** | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | GPU + CPU | 1,821 | **114.9** *(@ 512)* / **127.6** *(@ 4,096)* |
 | **RTX 5090 32 GB** | **DeepSeek-V4.1-Flash** `1214` Q3_K_M *(0.4.15)* | GPU + CPU | 519 / **1,457** *(16k)* | **90.9** *(@ 512)* / **64.8** *(@ 4k)* / **77.2** *(@ 16k)* |
 | **RTX 5090 32 GB** | **Hy4.1-flash** [직접 만든 파일](https://huggingface.co/midagedev/Hy4.1-flash-GGUF) *(0.4.15)* | GPU + CPU | 627 | 58.8 일반 / **69.0** *(기본 DFly2.1, 글 열 개의 평균)* / 64.4 *(대화)* |
-| **DGX Spark GB10** | **Hy4.1-flash** [직접 만든 파일](https://huggingface.co/midagedev/Hy4.1-flash-GGUF) *(0.4.15)* | 전체 GPU | **1,266** *(3k. `llama.cpp` 811)* | 24.4 일반 *(19.3)* / **28.1** *(기본 DFly2.1, 대화. 22.2)* / **31.4** *(코드. 23.6)* / **41.1** *(수학. 24.9)*. 비교 대상은 Tencent의 `llama.cpp`와 `SPARK-4Bit` 파일 |
+| **DGX Spark GB10** | **Hy4.1-flash** [직접 만든 파일](https://huggingface.co/midagedev/Hy4.1-flash-GGUF) *(0.4.15)* | 전체 GPU | **1,266** *(3k. `llama.cpp` 811)* | 24.4 일반 *(19.3)* / **28.1** *(기본 DFly2.1, 대화. 22.2)* / **44.1** *(생각을 끄고 코드 쓰기. 32.7)*. 비교 대상은 Tencent의 `llama.cpp`와 `SPARK-4Bit` 파일 |
 | **DGX Spark GB10** | **Nemotron Cascade 3** `Q4_K_M` dense8 *(0.4.11)* | 전체 GPU | **4,456** | **64.1** *(@ 128, `0.4.10` 대비 +2.4 %, `llama.cpp` 대비 pp 1.96배)* |
 | **DGX Spark GB10** | **Muse Glimmer 1.5** `NVFP4` *(0.4.11)* | 전체 GPU | 550 | 14.3 일반 / **43.6** *(DFlash-2 평균, Code **53.8**, 3.06배)* |
 | **DGX Spark GB10** | **Qwen4-35B-A3B** `NVFP4` 폴더 | 전체 GPU | 4,006 *(pp2k)* | 61.0 일반 / **153.9** *(DFlash-2)* |
