@@ -108,6 +108,10 @@ pub(crate) const ENGRAM_W: usize = 96;
 /// The most engram rows one read of the table takes ([`RowRead`]'s buffers): a decode step's rows are
 /// one read, a prompt call's a run of them, each asked for while the one before it is decoded.
 pub(crate) const ENGRAM_READ: usize = 1 << 16;
+/// The most rows of every site together a walk reads at once instead of a site at a time: under what
+/// the reader splits over its threads (1,024 rows a thread), so the calling thread reads them, and no
+/// more than a verify's (8 rows of 4 sites' 16 columns are 512).
+pub(crate) const ENGRAM_ONE_READ: usize = 1 << 10;
 /// The engram path's norm epsilon: the reference's RMSNorm with eps unset (fp32's epsilon).
 pub(crate) const ENGRAM_EPS: f32 = bloomery_gpu::engram_delta::EPS;
 

@@ -66,8 +66,8 @@ use model::arch::models::OutGate;
 
 use crate::alone::Selection;
 use crate::body::{
-    Body, ENGRAM_EPS, ENGRAM_READ, ENGRAM_W, Ffn, HostIn, Kernels, LATENT, Layer, ROPE, ROW,
-    Router, Shape, Store, TAP_STAGES,
+    Body, ENGRAM_EPS, ENGRAM_ONE_READ, ENGRAM_READ, ENGRAM_W, Ffn, HostIn, Kernels, LATENT, Layer,
+    ROPE, ROW, Router, Shape, Store, TAP_STAGES,
 };
 use crate::draft_tap::DraftTap;
 use crate::step::{ATTN_NORM, ATTN_OUT, ENGRAM_OUT, FFN_NORM, FFN_OUT, HC_ATTN_OUT, L_OUT};
@@ -1411,36 +1411,45 @@ fn stage(
         hash.mapped_rows_into(hist, u64::from(pos0), &h.tokens, &mut h.ids, &mut h.live)
             .map_err(|e| GpuError::plan(WHAT, e))?;
         // Every site's rows in reads of at most ENGRAM_READ, in site order: each read's pages are
-        // asked for together, and the next read runs while this one is decoded.
+        // asked for together, and the next read runs while this one is decoded. The few rows of a
+        // verify are one read of every site, as the step's are: a read costs its wait for the drive
+        // once, whatever it holds.
         let per_site = t * cols;
         let (lay, table) = (table.lay, &mut table.read);
         table.restart()?;
-        for ids in h.ids.chunks(per_site).flat_map(|s| s.chunks(ENGRAM_READ)) {
-            table.read_ahead((pos0, t, ids.len()), |out| {
-                out.copy_from_slice(ids);
-                true
-            });
-        }
-        table.start_front()?;
-        h.vals.resize(t * cols * ENGRAM_W, 0.0);
-        h.valid.resize(t * cols, 0.0);
-        for (e, (rows, mask)) in p.buf.e_rows.iter_mut().zip(&mut p.buf.e_valid).enumerate() {
-            for (valid, &live) in h.valid.chunks_mut(cols).zip(&h.live) {
-                valid.fill(if live { 1.0 } else { 0.0 });
+        let per_read = if h.ids.len() <= ENGRAM_ONE_READ {
+            h.ids.len()
+        } else {
+            for ids in h.ids.chunks(per_site).flat_map(|s| s.chunks(ENGRAM_READ)) {
+                table.read_ahead((pos0, t, ids.len()), |out| {
+                    out.copy_from_slice(ids);
+                    true
+                });
             }
-            let ids = &h.ids[e * per_site..(e + 1) * per_site];
+            table.start_front()?;
+            per_site
+        };
+        h.vals.resize(per_read * ENGRAM_W, 0.0);
+        h.valid.resize(per_site, 0.0);
+        for (valid, &live) in h.valid.chunks_mut(cols).zip(&h.live) {
+            valid.fill(if live { 1.0 } else { 0.0 });
+        }
+        let mut site = p.buf.e_rows.iter_mut().zip(&mut p.buf.e_valid);
+        for ids in h.ids.chunks(per_read) {
             for (ids, vals) in ids
                 .chunks(ENGRAM_READ)
                 .zip(h.vals.chunks_mut(ENGRAM_READ * ENGRAM_W))
             {
-                table.start(pos0, t, ids)?;
+                table.read_now(pos0, t, ids)?;
                 let raw = table.finish()?;
                 gguf::dequant_row(lay.ty(), raw, vals).map_err(|e| GpuError::plan(WHAT, e))?;
             }
-            let mut w = win_mut(rows, 0, t, cols * ENGRAM_W)?;
-            w.copy_from_host(stream, &h.vals)?;
-            let mut w = win_mut(mask, 0, t, cols)?;
-            w.copy_from_host(stream, &h.valid)?;
+            for (vals, (rows, mask)) in h.vals.chunks(per_site * ENGRAM_W).zip(site.by_ref()) {
+                let mut w = win_mut(rows, 0, t, cols * ENGRAM_W)?;
+                w.copy_from_host(stream, vals)?;
+                let mut w = win_mut(mask, 0, t, cols)?;
+                w.copy_from_host(stream, &h.valid)?;
+            }
         }
     }
     Ok(())
