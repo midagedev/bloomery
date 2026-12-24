@@ -1051,6 +1051,21 @@ pub fn completion_raw(
     curl(&url("/completion"), Some(&body), false)
 }
 
+/// [`completion_raw`] that no end id cuts short (`ignore_eos`): `n` tokens of a fixture's random weights,
+/// whose greedy row may hold an end id anywhere.
+pub fn completion_unended(
+    url: &dyn Fn(&str) -> String,
+    ids: &[u32],
+    n: usize,
+    cache: bool,
+) -> Result<(u16, String), GateError> {
+    let body = json!({
+        "prompt": ids, "n_predict": n, "temperature": 0, "return_tokens": true,
+        "cache_prompt": cache, "ignore_eos": true,
+    });
+    curl(&url("/completion"), Some(&body), false)
+}
+
 /// [`completion_raw`]'s JSON; any status but 200 is an error naming it.
 pub fn completion(
     url: &dyn Fn(&str) -> String,

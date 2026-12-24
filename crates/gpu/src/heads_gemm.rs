@@ -14,6 +14,9 @@
 //! its head's rows alone, whatever the chunk. The per-head gemv
 //! (`Q8F32Kernels::enqueue_q8_0_gemv_heads_mcol`) keeps the column in f32: the two differ by the
 //! activations' rounding.
+//!
+//! [`HeadRowsKernels::enqueue_copy`] moves a run of values a row between two strided layouts: a
+//! head's leading part out of a wider row, or its products into a wider row after.
 
 use crate::fault::FaultSite;
 use crate::gemm::{
@@ -381,6 +384,13 @@ pub enum HeadInput<'a> {
     Filled,
 }
 
+/// Where a per-head product stores its outputs: F32, or f16 bits
+/// ([`Gemm32Kernels::enqueue_gemm32_f16`]).
+pub enum HeadOut<'a> {
+    F32(&'a mut DeviceBuffer<f32>),
+    F16(&'a mut DeviceBuffer<u16>),
+}
+
 /// [`HeadsGemm::enqueue`]'s arguments: the stack's Q8_0 planes (`heads · rows_per_head` rows of
 /// `d.cols() · 32` values), and `m` tokens' columns and outputs, an output each slot (`t · heads +
 /// h`) after the last with no gap.
@@ -391,7 +401,7 @@ pub struct HeadsGemmArgs<'a> {
     pub rows_per_head: usize,
     pub m: usize,
     pub x: HeadInput<'a>,
-    pub y: &'a mut DeviceBuffer<f32>,
+    pub y: HeadOut<'a>,
     pub fault: FaultSink,
 }
 
@@ -514,17 +524,22 @@ impl HeadsGemm {
             rows.enqueue_quantize(stream, x, slots, act, a.fault)?;
         }
         t.fill(stream, gemm, slots, a.fault)?;
-        g32.enqueue_gemm32(
-            stream,
-            Gemm32Args {
-                w: Gemm32Weight::Q8_0Plane { qs: a.qs, d: a.d },
-                rows_per_expert: a.rows_per_head,
-                act,
-                route: &t.route,
-                input: GemmInput::PerSlot,
-                y: a.y,
-            },
-        )
+        macro_rules! args {
+            ($y:expr) => {
+                Gemm32Args {
+                    w: Gemm32Weight::Q8_0Plane { qs: a.qs, d: a.d },
+                    rows_per_expert: a.rows_per_head,
+                    act,
+                    route: &t.route,
+                    input: GemmInput::PerSlot,
+                    y: $y,
+                }
+            };
+        }
+        match a.y {
+            HeadOut::F32(y) => g32.enqueue_gemm32(stream, args!(y)),
+            HeadOut::F16(y) => g32.enqueue_gemm32_f16(stream, args!(y)),
+        }
     }
 }
 
@@ -533,11 +548,86 @@ mod tests {
     use super::*;
     use crate::Gpu;
     use crate::span_test::Lcg;
+    use gguf::quant::f32_to_f16_bits;
 
     const SENTINEL: f32 = 7.5;
 
     fn values(rng: &mut Lcg, n: usize) -> Vec<f32> {
         (0..n).map(|_| rng.half_to_one_and_a_half() - 1.0).collect()
+    }
+
+    /// The copy is the host's double loop at the two sites' layouts and at runs that end a block
+    /// early; every value outside the runs keeps what it held.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
+    fn hw_head_rows_copy_is_the_host_loop() {
+        let gpu = Gpu::new().expect("card");
+        let stream = gpu.stream();
+        let kernels = HeadRowsKernels::load(gpu.context()).expect("module");
+        let mut rng = Lcg(0x5eed_0101);
+        // (x stride, x offset, width, y stride, y offset, rows)
+        for (xs, xo, w, ys, yo, rows) in [
+            (256usize, 0usize, 192usize, 192usize, 0usize, 97usize),
+            (512, 0, 512, 576, 64, 33),
+            (256, 192, 64, 576, 0, 131),
+            (4, 0, 4, 8, 4, 1),
+        ] {
+            let x = values(&mut rng, rows * xs);
+            let mut want = vec![SENTINEL; rows * ys + 4];
+            for r in 0..rows {
+                want[r * ys + yo..][..w].copy_from_slice(&x[r * xs + xo..][..w]);
+            }
+            let dx = DeviceBuffer::from_host(stream, &x).expect("x");
+            let mut y = DeviceBuffer::from_host(stream, &vec![SENTINEL; rows * ys + 4]).expect("y");
+            kernels
+                .enqueue_copy(
+                    stream,
+                    HeadRowsCopy {
+                        x: &dx,
+                        x_stride: xs,
+                        x_off: xo,
+                        width: w,
+                        rows,
+                        y_stride: ys,
+                        y_off: yo,
+                        y: &mut y,
+                    },
+                )
+                .expect("copy");
+            stream.synchronize().expect("sync");
+            let got = y.to_host_vec(stream).expect("y");
+            let bad = (0..want.len())
+                .filter(|&i| want[i].to_bits() != got[i].to_bits())
+                .count();
+            println!(
+                "copy {xs}+{xo} -> {ys}+{yo}, {w} x {rows}: {bad} of {} differ",
+                want.len()
+            );
+            assert_eq!(
+                bad, 0,
+                "copy {xs}+{xo} -> {ys}+{yo}, {w} values, {rows} rows"
+            );
+            // A run past its row and an odd offset are refused before a launch.
+            for (width, y_off) in [(ys + 4, 0), (w, 2)] {
+                let refused = kernels.enqueue_copy(
+                    stream,
+                    HeadRowsCopy {
+                        x: &dx,
+                        x_stride: xs,
+                        x_off: 0,
+                        width,
+                        rows,
+                        y_stride: ys,
+                        y_off,
+                        y: &mut y,
+                    },
+                );
+                assert!(
+                    refused.is_err(),
+                    "{width} values at {y_off} of {ys} went through"
+                );
+            }
+        }
     }
 
     /// The two sites' stacks over chunks of one token, a part tile a head and several tiles a head:
@@ -596,28 +686,46 @@ mod tests {
                 let dx = DeviceBuffer::from_host(stream, &wide).expect("x");
                 let mut y =
                     DeviceBuffer::from_host(stream, &vec![SENTINEL; slots * rows + 16]).expect("y");
-                per_head
-                    .enqueue(
-                        stream,
-                        (&rows_of, &gemm, &g32),
-                        HeadsGemmArgs {
-                            qs: &dq,
-                            d: &dd,
-                            heads,
-                            rows_per_head: rows,
-                            m,
-                            x: HeadInput::Rows(HeadCols {
-                                x: &dx,
-                                stride,
-                                off,
-                            }),
-                            y: &mut y,
-                            fault,
-                        },
-                    )
-                    .expect("per-head products");
+                let mut half = DeviceBuffer::from_host(stream, &vec![0x4780u16; slots * rows + 16])
+                    .expect("y");
+                let mut run = |x: HeadInput<'_>, y: HeadOut<'_>| {
+                    per_head
+                        .enqueue(
+                            stream,
+                            (&rows_of, &gemm, &g32),
+                            HeadsGemmArgs {
+                                qs: &dq,
+                                d: &dd,
+                                heads,
+                                rows_per_head: rows,
+                                m,
+                                x,
+                                y,
+                                fault,
+                            },
+                        )
+                        .expect("per-head products");
+                };
+                let cols = HeadCols {
+                    x: &dx,
+                    stride,
+                    off,
+                };
+                run(HeadInput::Rows(cols), HeadOut::F32(&mut y));
+                run(HeadInput::Filled, HeadOut::F16(&mut half));
                 stream.synchronize().expect("sync");
                 let got = y.to_host_vec(stream).expect("y");
+                // The f16 store: each value the F32 one's rounded, nothing past the chunk's slots.
+                let half = half.to_host_vec(stream).expect("y");
+                assert!(
+                    half.iter().enumerate().all(|(i, &h)| h
+                        == if i < slots * rows {
+                            f32_to_f16_bits(got[i])
+                        } else {
+                            0x4780
+                        }),
+                    "an f16 output is not the F32 one's rounded"
+                );
                 assert!(
                     got[slots * rows..].iter().all(|v| *v == SENTINEL),
                     "a value past the chunk's slots was written"
@@ -713,7 +821,7 @@ mod tests {
                         stride: 192,
                         off,
                     }),
-                    y: &mut y,
+                    y: HeadOut::F32(&mut y),
                     fault,
                 },
             );

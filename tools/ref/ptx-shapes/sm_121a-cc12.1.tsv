@@ -973,3 +973,17 @@ generate_ds41 mxfp4_gate_up_sel_cols 0 0
 generate_ds41 mxfp4_gemv_sel_cols 0 0
 generate_ds41 q6k_gate_up_sel_cols 0 0
 generate_ds41 q6k_gemv_sel_cols 0 0
+# PIN(2026-12-25): Hy4's prompt pass: the experts' gate and up in one launch (crates/gpu/src/gemm/gate_up.rs), the launch between two
+# sub-layers (hc_turn.rs), the output gate that writes blocks of 128 (linear/out_gate.rs), the slab product stored in f16, the
+# products whose large stacks go in groups of tiles (gemm/kernels32.rs, gemm/kernels.rs) and the sum of sixteen slots over BF16 rows (card_slots.rs). Not scanned here: 0/0 but
+# gemm_q4k_gate_up, the three gemm_*_raster, gemm_q8_0p_slab_f16 and gemm_q8_0p_slab_raster, at the sm_120a scan's values of
+# 2026-12-25 [derived: their twins read the same on both]. The first scan on this arch confirms the rows or turns them red.
+generate_ds41 attn_out_gate_sigmoid_quant128 0 0
+generate_ds41 card_acc_16_bf16 0 0
+generate_ds41 gemm_q4k_gate_up 56 24
+generate_ds41 gemm_q4k_raster 52 24
+generate_ds41 gemm_q5k_raster 192 72
+generate_ds41 gemm_q6k_raster 444 48
+generate_ds41 gemm_q8_0p_slab_f16 24 16
+generate_ds41 gemm_q8_0p_slab_raster 24 16
+generate_ds41 hc_ident_turn 0 0

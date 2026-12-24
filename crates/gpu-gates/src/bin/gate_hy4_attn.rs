@@ -69,7 +69,7 @@ mod gate {
     use bloomery_gpu::flash_chunk::{
         ChunkOut, ChunkRows, FlashChunkKernels, ListedKeys, WindowKeys,
     };
-    use bloomery_gpu::gemm::{Gemm32Kernels, GemmAct32};
+    use bloomery_gpu::gemm::{Gemm32Kernels, GemmAct, GemmAct32};
     use bloomery_gpu::latent_gated::MlaDims;
     use bloomery_gpu::linear::out_gate::{
         OutGateArgs, OutGateKernels, OutGateQuantKernels, out_gate_host,
@@ -213,6 +213,8 @@ mod gate {
         }
     }
 
+    /// [`Dev::planes128`]'s planes.
+    type Planes128 = (Vec<u32>, Vec<i32>, Vec<f32>);
     /// [`Dev::planes`]' three.
     type Planes32 = (Vec<u32>, Vec<u32>, Vec<i32>);
 
@@ -249,6 +251,17 @@ mod gate {
                 a.q().to_host_vec(s)?,
                 d.into_iter().map(f32::to_bits).collect(),
                 a.s().to_host_vec(s)?,
+            ))
+        }
+
+        /// A 128-value scratch's planes a GEMM reads: the codes, the sums, the scales.
+        fn planes128(&self, a: &GemmAct) -> Result<Planes128, GateError> {
+            let s = self.stream();
+            s.synchronize()?;
+            Ok((
+                a.q6().to_host_vec(s)?,
+                a.s8().to_host_vec(s)?,
+                a.d8().to_host_vec(s)?,
             ))
         }
 
@@ -704,6 +717,11 @@ mod gate {
         Ok(ok)
     }
 
+    /// `v` as f16 bits.
+    fn halves(v: &[f32]) -> Vec<u16> {
+        v.iter().map(|&x| f32_to_f16_bits(x)).collect()
+    }
+
     /// `Queries::q` as a chunk reads it: each head's rope part before the rotation, a quarter turn a
     /// pair by a rule of the token and the pair, and the turns' `[cos, sin]` rows. A quarter turn is
     /// exact in f32, so the rotated rows are `q`'s bits.
@@ -711,7 +729,8 @@ mod gate {
         /// Rows of [`TAIL_STRIDE`] values, the rope part at [`TAIL_AT`], the rest NaN.
         tail: Vec<f32>,
         cs: Vec<f32>,
-        latent: Vec<f32>,
+        /// f16 bits.
+        latent: Vec<u16>,
     }
 
     const TAIL_STRIDE: usize = 256;
@@ -738,7 +757,7 @@ mod gate {
                     };
                     tail[r * TAIL_STRIDE + TAIL_AT + 2 * p..][..2].copy_from_slice(&back);
                 }
-                latent.extend_from_slice(&row[ROPE..]);
+                latent.extend(halves(&row[ROPE..]));
             }
             Unturned { tail, cs, latent }
         }
@@ -1144,19 +1163,22 @@ mod gate {
         ] {
             let (a, g) = (dev.up(attn)?, dev.up(gate)?);
             let mut y = DeviceBuffer::<f32>::zeroed(s, attn.len())?;
-            og.enqueue_out_gate_head(
-                s,
-                OutGateArgs {
-                    kind: OutGate::Proj,
-                    attn: &a,
-                    gate: &g,
-                    n_head: SWA_HEADS,
-                    m,
-                    fault: dev.gpu.unlabelled_sink(),
-                    y: &mut y,
-                },
-                k / SWA_HEADS,
-            )?;
+            let gated = |y: &mut DeviceBuffer<f32>| {
+                og.enqueue_out_gate_head(
+                    s,
+                    OutGateArgs {
+                        kind: OutGate::Proj,
+                        attn: &a,
+                        gate: &g,
+                        n_head: SWA_HEADS,
+                        m,
+                        fault: dev.gpu.unlabelled_sink(),
+                        y,
+                    },
+                    k / SWA_HEADS,
+                )
+            };
+            gated(&mut y)?;
             let mut two = GemmAct32::new(s, m, k)?;
             g32.enqueue_quantize_gemm32(s, &y, m, &mut two, dev.gpu.unlabelled_sink())?;
             let want = dev.planes(&two)?;
@@ -1179,6 +1201,27 @@ mod gate {
                 &format!("out_gate_quant {name} fault"),
                 raised_one == raised_two && raised_one.is_some() == (refused > 0),
                 &format!("{raised_one:?}, the two launches' {raised_two:?}"),
+            ));
+            // Both launches again: the word the joined one is held to is theirs together.
+            gated(&mut y)?;
+            let mut two = GemmAct::new(s, m, k)?;
+            dev.gpu
+                .enqueue_quantize_gemm(&y, m, &mut two, dev.gpu.unlabelled_sink())?;
+            let want = dev.planes128(&two)?;
+            let raised_two = dev.gpu.take_fault()?;
+            let mut act = GemmAct::new(s, m, k)?;
+            one.enqueue128(s, (&a, &g), m, &mut act, dev.gpu.unlabelled_sink())?;
+            let got = dev.planes128(&act)?;
+            let raised_one = dev.gpu.take_fault()?;
+            let nans = got.2.iter().filter(|d| d.is_nan()).count();
+            let same = got.0 == want.0 && got.1 == want.1 && bits_equal(&got.2, &want.2);
+            ok.push(clause(
+                &format!("out_gate_quant blocks of 128, {name}"),
+                same && nans == refused && raised_one == raised_two,
+                &format!(
+                    "the two launches' three planes over {m} columns of {k}, {nans} blocks refused; \
+                     {raised_one:?}, theirs {raised_two:?}"
+                ),
             ));
         }
         let (a, g) = (dev.up(attn)?, dev.up(gate)?);
@@ -1279,7 +1322,7 @@ mod gate {
             sinks: q.sinks.to_vec(),
             heads,
         };
-        let (rope, turn, lat) = (dev.up(q.rope)?, dev.up(q.cs)?, dev.up(q.latent)?);
+        let (rope, turn, lat) = (dev.up(q.rope)?, dev.up(q.cs)?, dev.up(&halves(q.latent))?);
         let sinks = dev.up(q.sinks)?;
         let mut y = DeviceBuffer::<f32>::zeroed(s, tokens * heads * LATENT)?;
         let rows = ChunkRows {

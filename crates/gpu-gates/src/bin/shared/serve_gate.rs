@@ -37,8 +37,8 @@ use bloomery_gpu_gates::bind::Pass;
 use bloomery_gpu_gates::record;
 use bloomery_gpu_gates::serve_client::{
     MAX_CTX, MaxCtx, PREFIX_TEXT, SeatGate, Served, card_bytes_hold_at_max_ctx, check,
-    completion_raw, curl, greedy, ids_of, json_of, plan_run, repeated_ids, server_log, slot_action,
-    slot_erased, tokenized,
+    completion_raw, completion_unended, curl, greedy, ids_of, json_of, plan_run, repeated_ids,
+    server_log, slot_action, slot_erased, tokenized,
 };
 use bloomery_gpu_gates::tier::{self, Tag};
 use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path};
@@ -812,7 +812,15 @@ fn asked(
     (ids, tokens): (&[u32], u64),
     cache: bool,
 ) -> Result<Asked, GateError> {
-    let (st, text) = completion_raw(url, ids, usize::try_from(tokens)?, cache)?;
+    answer_of(
+        dir,
+        name,
+        completion_raw(url, ids, usize::try_from(tokens)?, cache)?,
+    )
+}
+
+/// The answer `(status, body)` of the request `name`, its body kept in `dir`.
+fn answer_of(dir: &Path, name: &str, (st, text): (u16, String)) -> Result<Asked, GateError> {
     std::fs::write(dir.join(format!("{name}.json")), &text)?;
     let v = json_of("/completion", st, &text)?;
     let timings = &v["timings"];
@@ -896,7 +904,17 @@ fn live_slot_keeps_the_prefix(
         )
         .into());
     }
-    let first = asked(url, dir, "prefix_first", (&ids1, reply), true)?;
+    // A checkpoint's clause needs the whole reply; an end id in it would leave the rings unwrapped.
+    let first = if checkpointed {
+        let n = usize::try_from(reply)?;
+        answer_of(
+            dir,
+            "prefix_first",
+            completion_unended(url, &ids1, n, true)?,
+        )?
+    } else {
+        asked(url, dir, "prefix_first", (&ids1, reply), true)?
+    };
     let n1 = first.whole;
     println!(
         "prefix first: {} ids, kept {}, {} tokens; the answer {} chars",

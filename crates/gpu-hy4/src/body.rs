@@ -31,8 +31,9 @@ use bloomery_gpu::flash::{FlashKernels, partials_ms_len, partials_v_len, window_
 use bloomery_gpu::flash_chunk::{FlashChunkKernels, ROWS};
 use bloomery_gpu::flash_gqa::FlashGqaKernels;
 use bloomery_gpu::fused::FusedKernels;
-use bloomery_gpu::gemm::Gemm32Kernels;
+use bloomery_gpu::gemm::{GateUpKernels, Gemm32Kernels};
 use bloomery_gpu::hc_ident::{HC, HcIdentKernels, MIX};
+use bloomery_gpu::hc_turn::HcTurnKernels;
 use bloomery_gpu::head::Head;
 use bloomery_gpu::host::run::HostRun;
 use bloomery_gpu::host::served::{ResidencyParts, TierBody};
@@ -337,7 +338,11 @@ pub(crate) struct Kernels {
     pub(crate) qsa: QsaKernels,
     pub(crate) out_gate: OutGateKernels,
     pub(crate) gate_quant: OutGateQuantKernels,
+    /// The routed gate and up with the down's activations, in one launch.
+    pub(crate) gate_up: GateUpKernels,
     pub(crate) hc: HcIdentKernels,
+    /// A sub-layer's end and the next one's start in one launch, the prompt batch's.
+    pub(crate) turn: HcTurnKernels,
     pub(crate) engram: EngramDeltaKernels,
     pub(crate) router: Router,
     pub(crate) leg: CardLeg,
@@ -742,7 +747,7 @@ impl Kernels {
         let ctx = gpu.context();
         Ok(Kernels {
             by_name: ByNameKernels::load(gpu)?,
-            g32: Gemm32Kernels::load(ctx)?,
+            g32: Gemm32Kernels::load_in_groups(ctx)?,
             flash_gqa: FlashGqaKernels::load(ctx)?,
             step: StepKernels::load(ctx)?,
             fused: FusedKernels::load(ctx)?,
@@ -753,7 +758,9 @@ impl Kernels {
             qsa: QsaKernels::load(ctx)?,
             out_gate: OutGateKernels::load(ctx)?,
             gate_quant: OutGateQuantKernels::load(ctx)?,
+            gate_up: GateUpKernels::load(ctx)?,
             hc: HcIdentKernels::load(ctx)?,
+            turn: HcTurnKernels::load(ctx)?,
             engram: EngramDeltaKernels::load(ctx)?,
             router: Router::load(ctx)?,
             leg: CardLeg::load(gpu)?,
@@ -923,32 +930,11 @@ impl Body {
         Body::open_placed_with(file, (plan, inputs), card, host, (None, Residency::Off))
     }
 
-    /// [`Body::open_placed`] with the placed prompt pass of one unit of `rows` rows
-    /// ([`crate::batch`]'s `PlacedPass`): its buffers made beside the placed side and the host
-    /// tier's batch sets and union slabs for its rows, so a prompt runs as passes of up to `rows`
-    /// rows ([`crate::batch::prompt_placed`]). The plan's prompt reserve holds the pass's bytes
-    /// ([`crate::batch::pass_bytes`] at the plan's context). Refused by name as
-    /// [`Body::open_placed`] refuses, and the pass's buffers past the plan's reserve for them. The
-    /// load runs no residency machine.
-    pub fn open_placed_pass(
-        file: Split,
-        plan: &Plan<'_>,
-        inputs: &PlanInputs,
-        card: usize,
-        host: HostCfg,
-        rows: usize,
-    ) -> Result<GpuModel<Body>, GpuError> {
-        Body::open_placed_with(
-            file,
-            (plan, inputs),
-            card,
-            host,
-            (Some(PassShape::of(rows)), Residency::Off),
-        )
-    }
-
-    /// [`Body::open_placed`], or with the placed pass of `pass` ([`Body::open_placed_pass`]; a walk
-    /// of several units holds one batch set a unit, [`PlacedHost::prepare_pass_walk`]), under
+    /// [`Body::open_placed`], or with the placed pass of `pass` ([`crate::batch`]'s `PlacedPass`): its
+    /// buffers beside the placed side and the host tier's batch sets and union slabs, one set a unit
+    /// ([`PlacedHost::prepare_pass_walk`]), so a prompt runs as passes
+    /// ([`crate::batch::prompt_placed`]). The plan's prompt reserve holds the pass's bytes
+    /// ([`crate::batch::pass_bytes`] at the plan's context); buffers past it are refused. Under
     /// `residency`: a `mid` word runs the common machine over the stage card's routed
     /// stacks, held as rooms, and the slot map's card copy the step and the pass read
     /// ([`bloomery_gpu::host::placed`]), its churn pool hosted beside the plan's host set. Refused

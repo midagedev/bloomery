@@ -1790,6 +1790,14 @@ impl WideForms {
     }
 }
 
+/// The one form [`WideActs::only_form`] hands a launch to fill.
+pub enum OnlyForm<'a> {
+    /// q8 blocks of 32 values.
+    Blocks32(&'a mut GemmAct32),
+    /// q8_1 blocks of 128.
+    Blocks128(&'a mut GemmAct),
+}
+
 /// One wide input's forms, each held when a site of the unit reads it: q8_1
 /// blocks of 128 for a K-quant site, q8 blocks of 32 for a Q8_0, Q5_0 or NVFP4
 /// site (the scratch `q32`, which also holds the rows' MXFP8 form, with no q8
@@ -1899,15 +1907,21 @@ impl WideActs {
         })
     }
 
-    /// The q8 blocks of 32 a launch of the caller's may write in place of [`WideActs::quantize`] for
-    /// sites of types `tys`: where the sites read no other form, the unit holds the blocks with no
-    /// native FP4 columns beside them, and no collector reads the f32 rows.
-    pub fn blocks32_only(&mut self, tys: &[SiteTy]) -> Option<&mut GemmAct32> {
+    /// The one q8 form a launch of the caller's may write in place of [`WideActs::quantize`] for
+    /// sites of types `tys`: where the sites read no other form, the unit holds it (blocks of 32
+    /// with no native FP4 columns beside them), and no collector reads the f32 rows.
+    pub fn only_form(&mut self, tys: &[SiteTy]) -> Option<OnlyForm<'_>> {
         let want = Self::wants_of(tys);
-        let only = want.q32 && !want.q128 && !want.f32 && !want.mxfp8 && !want.fp4;
-        self.q32
-            .as_mut()
-            .filter(|a| only && !a.has_native_form() && crate::imatrix::collector().is_none())
+        if want.f32 || want.mxfp8 || want.fp4 || crate::imatrix::collector().is_some() {
+            return None;
+        }
+        match (want.q32, want.q128) {
+            (true, false) => (self.q32.as_mut())
+                .filter(|a| !a.has_native_form())
+                .map(OnlyForm::Blocks32),
+            (false, true) => self.q128.as_mut().map(OnlyForm::Blocks128),
+            _ => None,
+        }
     }
 
     /// The forms as views.

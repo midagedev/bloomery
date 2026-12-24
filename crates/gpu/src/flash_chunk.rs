@@ -142,8 +142,8 @@ impl KeyRows for Listed {
     }
 }
 
-/// A chunk's query rows, `[rope | latent]` f32 in two buffers read as pairs, and one token's cosines
-/// and sines.
+/// A chunk's query rows, `[rope | latent]` in two buffers read as pairs, f32 and f16, and one token's
+/// cosines and sines.
 #[derive(Clone, Copy)]
 struct Queries {
     /// Row `r`'s [`ROPE`] values before the rotation at `tail + r · stride`, in pairs.
@@ -152,13 +152,13 @@ struct Queries {
     /// The block's token's `(cos, sin)` a pair.
     cs: *const F32x2,
     /// Row `r`'s [`LATENT`] values at `latent + r · LATENT / 2`, in pairs.
-    latent: *const F32x2,
+    latent: *const u32,
 }
 
 impl Queries {
     /// The rows of a chunk whose block works on token `t`.
     #[inline(always)]
-    fn of(q: &[f32], (stride, at): (u32, u32), cs: &[f32], latent: &[f32], t: usize) -> Queries {
+    fn of(q: &[f32], (stride, at): (u32, u32), cs: &[f32], latent: &[u16], t: usize) -> Queries {
         Queries {
             tail: q.as_ptr().cast::<F32x2>().wrapping_add(at as usize / 2),
             stride: stride as usize / 2,
@@ -323,33 +323,35 @@ unsafe fn walk<K: KeyRows, O: Out>(
     };
 
     // The query rows as f16: warp `wid` stages rows `wid` and `wid + 16`. The first pass is the
-    // rotated part, a lane a pair, the others the latent.
+    // rotated part, a lane a pair, the others the latent, f16 as they lie.
     // SAFETY: lane < ROPE / 2 pairs of the token's row.
     let cs = unsafe { *q.cs.add(lane) }.to_array();
-    let mut raw = [F32x2::splat(0.0); 2 * PASSES];
+    let mut tail = [F32x2::splat(0.0); 2];
+    let mut raw = [0u32; 2 * PASSES];
     for e in 0..2 * PASSES {
         thread::__unroll_config::<0>();
         let row = base_row + wid + 16 * (e / PASSES);
         // SAFETY: the row is one of the block's; lane < ROPE / 2 pairs of its tail, and lane + 32 ·
         // (pass − 1) < LATENT / 2 pairs of its latent.
-        raw[e] = unsafe {
+        unsafe {
             if e % PASSES == 0 {
-                *q.tail.add(row * q.stride + lane)
+                tail[e / PASSES] = *q.tail.add(row * q.stride + lane);
             } else {
-                *q.latent
-                    .add(row * (LATENT / 2) + lane + 32 * (e % PASSES - 1))
+                raw[e] = *q
+                    .latent
+                    .add(row * (LATENT / 2) + lane + 32 * (e % PASSES - 1));
             }
-        };
+        }
     }
     for e in 0..2 * PASSES {
         thread::__unroll_config::<0>();
-        let v = raw[e].to_array();
-        let (a, b) = if e % PASSES == 0 {
-            rope_pair_core(v[0], v[1], cs[0], cs[1])
+        let pair = if e % PASSES == 0 {
+            let v = tail[e / PASSES].to_array();
+            let (a, b) = rope_pair_core(v[0], v[1], cs[0], cs[1]);
+            f32x2_to_f16x2_bits(a, b)
         } else {
-            (v[0], v[1])
+            raw[e]
         };
-        let pair = f32x2_to_f16x2_bits(a, b);
         // SAFETY: row < ROWS and the word is below WORDS <= STAGED: inside the query tile, one
         // thread a word.
         unsafe { *qs.add((wid + 16 * (e / PASSES)) * STAGED + lane + 32 * (e % PASSES)) = pair };
@@ -594,7 +596,7 @@ mod flash_chunk_kernels {
     pub fn flash_chunk_window(
         q: &[f32],
         cs: &[f32],
-        latent: &[f32],
+        latent: &[u16],
         ring: &[u16],
         stage: &[u16],
         pos: &[u32],
@@ -671,7 +673,7 @@ mod flash_chunk_kernels {
     pub fn flash_chunk_window_q32(
         q: &[f32],
         cs: &[f32],
-        latent: &[f32],
+        latent: &[u16],
         ring: &[u16],
         stage: &[u16],
         pos: &[u32],
@@ -758,7 +760,7 @@ mod flash_chunk_kernels {
     pub fn flash_chunk_listed(
         q: &[f32],
         cs: &[f32],
-        latent: &[f32],
+        latent: &[u16],
         kv: &[u16],
         list: &[u32],
         counts: &[u32],
@@ -838,7 +840,7 @@ mod flash_chunk_kernels {
     pub fn flash_chunk_listed_q32(
         q: &[f32],
         cs: &[f32],
-        latent: &[f32],
+        latent: &[u16],
         kv: &[u16],
         list: &[u32],
         counts: &[u32],
@@ -913,13 +915,13 @@ pub enum ChunkOut<'a> {
 /// What both launches read and write: `tokens · heads` query rows, one sink a head, the logits'
 /// scale, and the same rows of latent outputs. Row `r`'s rope part is `q[r · q_stride + q_at ..]`,
 /// 64 values before the rotation by its token's `cs` (`[cos, sin]` a pair, a row a token); its latent
-/// part is `latent[r · 512 ..]`.
+/// part is `latent[r · 512 ..]`, f16 bits ([`crate::heads_gemm::HeadOut::F16`]).
 pub struct ChunkRows<'a> {
     pub q: &'a DeviceBuffer<f32>,
     pub q_stride: usize,
     pub q_at: usize,
     pub cs: &'a DeviceBuffer<f32>,
-    pub latent: &'a DeviceBuffer<f32>,
+    pub latent: &'a DeviceBuffer<u16>,
     pub sinks: &'a DeviceBuffer<f32>,
     pub tokens: usize,
     pub heads: usize,
@@ -996,9 +998,10 @@ impl ChunkRows<'_> {
                 ));
             }
         }
-        for (name, b) in [("q", self.q), ("cs", self.cs), ("latent", self.latent)] {
+        for (name, b) in [("q", self.q), ("cs", self.cs)] {
             check_alignment::<F32x2, _>(what, name, b)?;
         }
+        check_alignment::<u32, _>(what, "latent", self.latent)?;
         Ok(ChunkLaunch {
             grid: launch_u32(what, "blocks", rows / ROWS)?,
             tokens: launch_u32(what, "tokens", self.tokens)?,

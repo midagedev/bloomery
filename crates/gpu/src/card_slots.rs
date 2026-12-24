@@ -536,6 +536,49 @@ mod card_slots_kernels {
         unsafe { *acc.get_unchecked_mut(i) = v };
     }
 
+    /// [`ds41_ffn_card_acc_16`] over BF16 down rows, each cell widened exactly to F32: the same sum
+    /// and faults.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            w_pitch >= 16,
+            down.len() >= 16 * n * m,
+            w.len() >= w_pitch * m,
+            sel.len() >= 16 * m,
+            acc.len() >= n * m
+        )
+    )]
+    pub fn card_acc_16_bf16(
+        down: &[u16],
+        w: &[f32],
+        sel: &[u32],
+        n: u32,
+        m: u32,
+        n_card: u32,
+        w_pitch: u32,
+        fault: FaultSink,
+        mut acc: DisjointSlice<f32>,
+    ) {
+        let (n, m) = (n as usize, m as usize);
+        let i = thread::index_1d().get();
+        if i >= n * m {
+            return;
+        }
+        // SAFETY: i < n·m, and the launch contract gives every length the
+        // helper's contract asks for at SLOTS_16 slots.
+        let v =
+            unsafe { card_acc_at::<SLOTS_16>(down, w, sel, n, n_card, w_pitch as usize, fault, i) };
+        // SAFETY: i < n·m <= acc.len(); thread i is acc[i]'s only writer.
+        unsafe { *acc.get_unchecked_mut(i) = v };
+    }
+
     /// The block output of `m` tokens of `n` values, one thread a value
     /// ([`card_join_at`]): the card sum of `slots` slots a token, then
     /// `(base + acc) + sh · g` — `g` the token's router weight `gate` of
@@ -907,8 +950,8 @@ impl<'a> DownRows<'a> {
 /// weight is the shared expert's) and `sel` their places (the card's below
 /// `n_card`, the host's [`HOST`]; a place between raises
 /// [`FaultSite::ExpertId`] on `fault` and its token's sum is NaN).
-pub struct CardAcc<'a> {
-    pub down: &'a DeviceBuffer<f32>,
+pub struct CardAcc<'a, T: Copy = f32> {
+    pub down: &'a DeviceBuffer<T>,
     pub w: &'a DeviceBuffer<f32>,
     pub sel: &'a DeviceBuffer<u32>,
     pub n: usize,
@@ -1047,6 +1090,49 @@ impl CardSlotKernels {
             launch_u32(WHAT, "m", p.m)?,
             fault,
             sel,
+        )?;
+        Ok(())
+    }
+
+    /// [`CardSlotKernels::enqueue_card_acc`] of 16 slots over BF16 down rows (a down product's BF16
+    /// store, `GemmKernels::enqueue_gemm_bf16`): `card_acc_16_bf16`. Another slot count is refused by
+    /// name, as are the shapes that launch refuses.
+    pub fn enqueue_card_acc_bf16(
+        &self,
+        stream: &CudaStream,
+        a: &CardAcc<'_, u16>,
+        acc: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "card_acc_16_bf16";
+        if a.n_used != SLOTS_16 {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("{} slots a token; the BF16 sum has {SLOTS_16}", a.n_used),
+            ));
+        }
+        let (cfg, nm) = slots_launch(WHAT, (a.n, a.m), (SLOTS_16, a.w_pitch), None)?;
+        short(
+            WHAT,
+            &[
+                ("down", a.down.len(), cells(SLOTS_16, nm)),
+                ("w", a.w.len(), cells(a.w_pitch, a.m)),
+                ("sel", a.sel.len(), cells(SLOTS_16, a.m)),
+                ("acc", acc.len(), nm),
+            ],
+        )?;
+        let prep = self.module.prepare_card_acc_16_bf16(cfg)?;
+        self.module.card_acc_16_bf16(
+            stream,
+            &prep,
+            a.down,
+            a.w,
+            a.sel,
+            launch_u32(WHAT, "n", a.n)?,
+            launch_u32(WHAT, "m", a.m)?,
+            launch_u32(WHAT, "n_card", a.n_card)?,
+            launch_u32(WHAT, "w_pitch", a.w_pitch)?,
+            a.fault,
+            acc,
         )?;
         Ok(())
     }
@@ -1606,6 +1692,84 @@ mod tests {
         stream.synchronize().expect("sync");
         assert_eq!(gpu.take_fault().expect("the fault word"), None);
         assert!(red.is_empty(), "red refusals: {red:?}");
+    }
+
+    /// The 16-slot sum over BF16 rows is the F32 sum over the same rows widened, bit for bit, with the
+    /// same fault for a place between the card and the host; another slot count is refused by name.
+    /// Mutant: the entry summing ten slots.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_the_bf16_sum_is_the_f32_sum_of_the_rows_widened() {
+        const N: usize = 300;
+        const M: usize = 5;
+        const N_CARD: u32 = 7;
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let kernels = CardSlotKernels::load(gpu.context()).expect("the card slots' module");
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let half: Vec<u16> = (0..SLOTS_16 * N * M)
+            .map(|_| (next().to_bits() >> 16) as u16)
+            .collect();
+        let wide: Vec<f32> = half
+            .iter()
+            .map(|&b| f32::from_bits(u32::from(b) << 16))
+            .collect();
+        let w: Vec<f32> = (0..SLOTS_16 * M).map(|_| next()).collect();
+        let up = |v: &[f32]| DeviceBuffer::from_host(stream, v).expect("upload");
+        let (dh, dw, w) = (
+            DeviceBuffer::from_host(stream, &half).expect("upload"),
+            up(&wide),
+            up(&w),
+        );
+        for stray in [None, Some(N_CARD)] {
+            let mut sel: Vec<u32> = (0..SLOTS_16 * M)
+                .map(|s| if s % 5 == 3 { HOST } else { (s % 7) as u32 })
+                .collect();
+            if let Some(p) = stray {
+                sel[2 * SLOTS_16 + 13] = p;
+            }
+            let sel = DeviceBuffer::from_host(stream, &sel).expect("upload");
+            let (mut a, mut b) = (up(&[0.0; N * M]), up(&[1.0; N * M]));
+            macro_rules! args {
+                ($down:expr, $n_used:expr) => {
+                    CardAcc {
+                        down: $down,
+                        w: &w,
+                        sel: &sel,
+                        n: N,
+                        m: M,
+                        n_card: N_CARD as usize,
+                        n_used: $n_used,
+                        w_pitch: SLOTS_16,
+                        fault: gpu.layer_sink(3).expect("a sink"),
+                    }
+                };
+            }
+            kernels
+                .enqueue_card_acc(stream, &args!(&dw, SLOTS_16), &mut a)
+                .expect("the F32 sum");
+            let want = a.to_host_vec(stream).expect("read");
+            let fault = gpu.take_fault().expect("the fault word");
+            kernels
+                .enqueue_card_acc_bf16(stream, &args!(&dh, SLOTS_16), &mut b)
+                .expect("the BF16 sum");
+            let got = b.to_host_vec(stream).expect("read");
+            assert_eq!(gpu.take_fault().expect("the fault word"), fault);
+            assert_eq!(fault.is_some(), stray.is_some());
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&want), "stray {stray:?}");
+            let r = kernels.enqueue_card_acc_bf16(stream, &args!(&dh, SLOTS_10), &mut b);
+            assert!(
+                matches!(&r, Err(GpuError::Shape { detail, .. }) if detail.contains("10 slots")),
+                "{r:?}"
+            );
+        }
     }
 
     /// The sum at 4, 6, 8, 9 and 10 slots (the weights at the router's pitch of

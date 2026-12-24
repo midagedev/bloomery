@@ -155,10 +155,23 @@ pub(super) const GEMM32_THREADS_U32: u32 = GEMM_THREADS as u32;
 /// at K 6144 a group's activation columns are 6.3 MB, a quarter of a 24 MiB
 /// L2.
 pub(super) const GEMM32_GROUP: usize = 16;
-/// An expert's Q8_0 plane bytes from which its blocks go in groups of
-/// [`GEMM32_GROUP`] tiles; a smaller stack stays in L2 across tiles, and its
-/// blocks go tile by tile, the order whose stores land together.
-pub(super) const GEMM32_RASTER_BYTES: usize = 8 << 20;
+/// Bytes of one expert's weights from which its blocks go in groups of tiles ([`raster_group`]); a
+/// smaller stack stays in L2 across tiles, and its blocks go tile by tile, the order whose stores land
+/// together.
+pub(super) const RASTER_BYTES: usize = 8 << 20;
+/// Bytes of activation codes one group of tiles reads, a third of a 24 MiB L2.
+const GROUP_BYTES: usize = 8 << 20;
+
+/// Tiles one group of the block raster takes ([`raster32`]) over an expert of `bytes` weight bytes whose
+/// columns hold `k` codes: one, or as many as [`GROUP_BYTES`] hold.
+#[inline(always)]
+pub(super) fn raster_group(bytes: usize, k: usize) -> usize {
+    if bytes >= RASTER_BYTES {
+        (GROUP_BYTES / (GEMM_BN * k)).clamp(1, 64)
+    } else {
+        1
+    }
+}
 
 /// Block `b`'s `(tile, slab)` over `tiles` tiles of `row_tiles` slabs each,
 /// or `None` past them. The tiles go in groups of `group`, a group's blocks
@@ -435,14 +448,18 @@ macro_rules! w32 {
         // the stack's block stream, and its block count.
         let $pv = ($row * (5 * $kb + $sw as usize), $first, $kb);
     };
-    (@group slab($qs:ident, $wd:ident), $blocks:expr) => {
-        if $blocks * Q8_0_BLOCK_BYTES >= GEMM32_RASTER_BYTES {
+    // Tiles a group of the block raster takes, by the walk (`epi`).
+    (@group plain slab($qs:ident, $wd:ident), $blocks:expr, $k:expr) => {
+        if $blocks * Q8_0_BLOCK_BYTES >= RASTER_BYTES {
             GEMM32_GROUP
         } else {
             1
         }
     };
-    (@group $kind:ident($($w:ident),+), $blocks:expr) => {
+    (@group straight slab($qs:ident, $wd:ident), $blocks:expr, $k:expr) => {
+        raster_group($blocks * Q8_0_BLOCK_BYTES, $k)
+    };
+    (@group $epi:ident $kind:ident($($w:ident),+), $blocks:expr, $k:expr) => {
         1
     };
     (@window slab($qs:ident, $wd:ident), $n:expr) => {{
@@ -920,13 +937,16 @@ macro_rules! nt_frags {
 /// exact walk's one, `grouped.rs`'s `gemm_nts`), the products of the step's
 /// blocks into the accumulators. `each` is the walk that tests the tile
 /// (`nt < nt_live`) and the second block (`two`) around every product; the
-/// families but `nvfp4p`, and the exact walk, run it as it stands. `nvfp4p`
-/// first tests the two once, warp-uniformly: with every n-tile live and both
-/// blocks present (every step of a full tile, K a multiple of 64) it runs the
+/// `plain` walk, and the exact one, run it as it stands. `nvfp4p` and `straight`
+/// first test the two once, warp-uniformly: with every n-tile live and both
+/// blocks present (every step of a full tile, K a multiple of 64) they run the
 /// same products with no branch between them, one straight stretch of
 /// `mma.sync` and epilogues that the assembler may overlap across n-tiles and
 /// blocks — the order of every output's operations is the walk's, so the
-/// bits are the same.
+/// bits are the same. `straight` is a one-scale family's: its stretch also leaves out the
+/// zero second factor, and its block tests each staged scale once
+/// ([`scales_off`]) where `each` tests a tile's again in every warp and row group: that needs every warp of
+/// the block in the walk (`whole`).
 macro_rules! nt_walk {
     (
         @each $epi:ident, $mode:ident, $nx:expr, $mins:literal, $nt_live:ident, $two:ident,
@@ -973,9 +993,48 @@ macro_rules! nt_walk {
                 $a0, $a1, $dw0, $dw1, $mw0, $mw1, $acc, $off);
         }
     };
-    (plain, $($rest:tt)*) => {
+    (
+        straight[$whole:expr], fast, $nx:expr, $mins:literal, $nt_live:ident, $two:ident, $t:ident,
+        $bst:ident, $dst:ident, $b_off:ident, $a0:ident, $a1:ident, $dw0:ident, $dw1:ident,
+        $mw0:ident, $mw1:ident, $acc:ident, $off:ident
+    ) => {
+        if !$mins && $whole && $nt_live == GEMM_NT && $two {
+            $off |= scales_off!($dst);
+            gemm_nts!(fast, $nx, true, $nt_live, |nt, j0| {
+                let (bf, x0, x1) = nt_frags!($bst, $dst, nt, $t, $b_off);
+                // SAFETY: every lane of the warp reaches both `mma.sync`s
+                // (the test above is warp-uniform and nothing branches in
+                // between) with its fragments in the instruction's layout.
+                mma_epi32!(plain, false, $a0, [bf[0], bf[1]], $dw0, $mw0, [x0[0], x1[0]],
+                    [x0[2], x1[2]], (one, $acc, j0, $off));
+                mma_epi32!(plain, false, $a1, [bf[2], bf[3]], $dw1, $mw1, [x0[1], x1[1]],
+                    [x0[3], x1[3]], (one, $acc, j0, $off));
+            })
+        } else {
+            nt_walk!(@each plain, fast, $nx, $mins, $nt_live, $two, $t, $bst, $dst, $b_off,
+                $a0, $a1, $dw0, $dw1, $mw0, $mw1, $acc, $off);
+        }
+    };
+    (straight[$whole:expr], $($rest:tt)*) => {
         nt_walk!(@each plain, $($rest)*)
     };
+    (plain[$whole:expr], $($rest:tt)*) => {
+        nt_walk!(@each plain, $($rest)*)
+    };
+}
+
+/// Whether the staged scale this thread tests is one the F32 walk does not take
+/// ([`scale_off`]): thread `tid` tests block `tid % 2` of column `tid / 2`, so the first half of a
+/// block's threads test a full tile's every scale of the step, and the second half the same ones.
+macro_rules! scales_off {
+    ($dst:ident) => {{
+        let tid = thread::threadIdx_x() as usize;
+        // SAFETY: a column below GEMM_BN and a block below 2 are inside this stage's scales, all
+        // published by the step's barrier (the tile is full).
+        $crate::gemm::grouped::scale_off(f32::from_bits(unsafe {
+            *$dst.add(D32_ROW * (tid / 2 % GEMM_BN) + tid % 2)
+        }))
+    }};
 }
 
 /// Copy step `hh`'s NVFP4 weights of the relay pair's row into weight stage
@@ -1066,7 +1125,9 @@ macro_rules! nv_frags {
 ///
 /// `wt` names the relay and the entry's weight parameters, `mins` (a
 /// literal) whether the type has a min term (Q5_1), `epi` the per-block
-/// product's family (`plain`, or `nvfp4p` for the two-sub-block planes).
+/// product's family (`plain`, or `nvfp4p` for the two-sub-block planes) or `straight`, the
+/// `plain` family in the walk of an entry that takes a stack in groups of tiles
+/// (`Gemm32Kernels::load_in_groups`): [`nt_walk`]'s straight stretch, its groups [`raster_group`]'s.
 /// `params` is the rest of
 /// the entry's parameters in order. The expansion's `unsafe` blocks rest on
 /// the entry's launch contract and on the route table the host guarantees
@@ -1114,7 +1175,7 @@ macro_rules! gemm32_block {
 
         let b = thread::blockIdx_x() as usize;
         let rt_n = $row_tiles as usize;
-        let (tile, rt) = match w32!(@group $kind($($w),+), $rows as usize * $kb as usize) {
+        let (tile, rt) = match w32!(@group $epi $kind($($w),+), $rows as usize * $kb as usize, 32 * $kb as usize) {
             1 => {
                 let tile = b / rt_n;
                 (tile, b - tile * rt_n)
@@ -1389,7 +1450,7 @@ macro_rules! gemm32_block {
                         [f32::from_bits(*p0.add(3)), f32::from_bits(*p1.add(3))],
                     )
                 };
-                nt_walk!($epi, $mode, $nx, $mins, $nt_live, two, $t, bst, dst, $b_off, a0, a1,
+                nt_walk!($epi[$live_rows == GEMM_BM], $mode, $nx, $mins, $nt_live, two, $t, bst, dst, $b_off, a0, a1,
                     dw0, dw1, mw0, mw1, $acc, $off);
             }
 
@@ -1924,7 +1985,16 @@ impl Gemm32Kernels {
         match w {
             Gemm32Weight::Q8_0Plane { qs, d } => {
                 if self.q8_0p_entry("Gemm32Kernels::enqueue_gemm32", (qs, d), &g, force)? {
-                    launch!(prepare_gemm_q8_0p_slab, gemm_q8_0p_slab, qs.buf(), d.buf());
+                    if self.groups {
+                        launch!(
+                            prepare_gemm_q8_0p_slab_raster,
+                            gemm_q8_0p_slab_raster,
+                            qs.buf(),
+                            d.buf()
+                        );
+                    } else {
+                        launch!(prepare_gemm_q8_0p_slab, gemm_q8_0p_slab, qs.buf(), d.buf());
+                    }
                 } else {
                     launch!(prepare_gemm_q8_0p, gemm_q8_0p, qs.buf(), d.buf());
                 }
@@ -1983,6 +2053,43 @@ impl Gemm32Kernels {
                 self.mx8.enqueue(stream, &l, (planes, act, route), y)?;
             }
         }
+        Ok(())
+    }
+
+    /// [`Gemm32Kernels::enqueue_gemm32`]'s products over Q8_0 planes as f16 bits, each value its F32 one
+    /// rounded to nearest even (a value past the f16 range an infinity): what a launch that reads its rows
+    /// in f16 (`flash_chunk`'s queries) would round them to. One entry, the slab's, whatever the grid, so the
+    /// scale plane is 16-byte aligned. Another weight is refused by name. Asynchronous, allocation-free,
+    /// capturable.
+    pub fn enqueue_gemm32_f16(
+        &self,
+        stream: &CudaStream,
+        a: Gemm32Args<'_, u16>,
+    ) -> Result<(), GpuError> {
+        let what = "Gemm32Kernels::enqueue_gemm32_f16";
+        let g = Gemm32Launch::check(what, &a)?;
+        let Gemm32Args {
+            w, act, route, y, ..
+        } = a;
+        let Gemm32Weight::Q8_0Plane { qs, d } = w else {
+            return Err(GpuError::shape(
+                what,
+                "f16 products are of Q8_0 planes alone",
+            ));
+        };
+        self.q8_0p_entry(what, (qs, d), &g, Some(Q8_0pEntry::Slab))?;
+        let cfg = LaunchConfig1D::new(g.grid, GEMM32_THREADS_U32, 0);
+        launch_gemm32!(
+            self,
+            stream,
+            cfg,
+            g,
+            (act, route, y),
+            prepare_gemm_q8_0p_slab_f16,
+            gemm_q8_0p_slab_f16,
+            qs.buf(),
+            d.buf()
+        );
         Ok(())
     }
 

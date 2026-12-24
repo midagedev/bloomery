@@ -113,6 +113,14 @@ pub(super) fn sum32(a: [f32; 2], b: [f32; 2], scale: f32, acc: f32) -> f32 {
     fma_rn_f32(scale, inner32(a, b).1, acc)
 }
 
+/// [`sum32`] of a block whose second factors are zero: the bits are the same, since that term adds a
+/// `+0` to the first, and a sum that starts at `+0` never holds a `−0` for the sign of a zero product
+/// to show in.
+#[inline(always)]
+pub(super) fn sum32_one(a: f32, b: f32, scale: f32, acc: f32) -> f32 {
+    fma_rn_f32(scale, mul_rn_f32(a, b), acc)
+}
+
 /// The smallest activation block scale magnitude, other than zero, that the
 /// F32 walk takes: 2^-64.
 const SCALE_FLOOR: f32 = f32::from_bits(0x1f80_0000);
@@ -162,11 +170,11 @@ pub(super) const GEMM_BM: usize = 128;
 /// (`launch_bounds(256, 2)`), which caps them at 128 registers a thread. The
 /// four warps a scheduler then holds do not hide one warp's dependency chain,
 /// so a step lasts as long as its instructions take to issue along it: the
-/// Q4_K entry's weight words arrive one step ahead with the activations,
+/// Q4_K entries' weight words (and `gemm_q5k_raster`'s) arrive one step ahead with the activations,
 /// while the other entries' loads at a step's head sit on the chain.
 pub(super) const GEMM_THREADS: usize = 256;
 /// [`GEMM_THREADS`] as the block width a launch takes.
-const GEMM_THREADS_U32: u32 = GEMM_THREADS as u32;
+pub(super) const GEMM_THREADS_U32: u32 = GEMM_THREADS as u32;
 /// n-tiles of eight columns in a full tile.
 pub(super) const GEMM_NT: usize = GEMM_BN / 8;
 /// u32 words one staged column of one 128-value block takes: four runs of
@@ -186,7 +194,16 @@ pub(super) const WT_ROW_W: usize = 20;
 /// u32 words one stage of the staged Q4_K slab takes: the block's rows.
 pub(super) const WT_STAGE_W: usize = GEMM_BM * WT_ROW_W;
 
+/// u32 words one staged Q5_K row takes at a super-block's first half: its four header words, its eight
+/// qh words, then the half's sixteen qs words. At the second half, whose warps hold the first's header and
+/// qh words in registers, a row is a [`WT_ROW_W`] one with nothing in its first four words. Both pitches are 4
+/// mod 8, for the banks a warp's reads fall in.
+pub(super) const WT5_ROW_W: usize = 28;
+/// u32 words of the two stages of a Q5_K slab, the first half's and then the second's.
+pub(super) const WT5_W: usize = GEMM_BM * (WT5_ROW_W + WT_ROW_W);
+
 const _: () = assert!(GEMM_BM == 16 * (GEMM_THREADS / 32));
+const _: () = assert!(WT5_ROW_W % 8 == 4 && WT5_ROW_W == 4 + 8 + 16);
 const _: () = assert!(GEMM_BN.is_multiple_of(8) && GEMM_BN <= 64);
 // The SwiGLU epilogue stages its rounds in BT (`swiglu32.rs`).
 const _: () = assert!(super::swiglu32::SW_STAGE <= 2 * B_STAGE_W);
@@ -206,7 +223,7 @@ const _: () = assert!(WT_ROW_W % 8 == 4 && WT_ROW_W == 4 + 16 && GEMM_THREADS ==
 // `block_iq2_s`, `block_iq1_s`, `block_iq1_m`, `block_iq3_xxs`, `block_iq3_s`,
 // `block_iq4_xs`).
 pub(super) const Q3K_SB_BYTES: usize = 110;
-const Q4K_SB_BYTES: usize = 144;
+pub(super) const Q4K_SB_BYTES: usize = 144;
 const Q5K_SB_BYTES: usize = 176;
 pub(super) const Q6K_SB_BYTES: usize = 210;
 pub(super) const IQ2XXS_SB_BYTES: usize = 66;
@@ -548,7 +565,8 @@ macro_rules! qk_min_rows {
 /// `i / 2`'s factors `a`, its own code sums `b` and column `i & 1`'s scale.
 /// `fast` folds with [`sum32`] and sets `off` when a column's scale is one
 /// [`scale_off`] names; `exact` folds with [`scaled_sum`] into F32 or F64
-/// accumulators (module doc, "Range").
+/// accumulators (module doc, "Range"). `one` is `fast` for a block with no second factors
+/// ([`sum32_one`]) whose walk has marked its scales itself.
 macro_rules! fold4 {
     (
         @cells $a:expr, $b:expr, $scale:expr, |$i:ident, $ai:ident, $bi:ident, $si:ident|
@@ -571,6 +589,11 @@ macro_rules! fold4 {
             $acc[$j0 + i] = $crate::gemm::grouped::sum32(a, b, s, $acc[$j0 + i])
         })
     }};
+    ((one, $acc:ident, $j0:expr, $off:ident), $a:expr, $b:expr, $scale:expr) => {
+        fold4!(@cells $a, $b, $scale, |i, a, b, s| {
+            $acc[$j0 + i] = $crate::gemm::grouped::sum32_one(a[0], b[0], s, $acc[$j0 + i])
+        })
+    };
     ((exact, $acc:ident, $j0:expr, $off:ident), $a:expr, $b:expr, $scale:expr) => {
         fold4!(@cells $a, $b, $scale, |i, a, b, s| {
             $acc[$j0 + i] = $crate::gemm::grouped::scaled_sum(
@@ -1464,6 +1487,112 @@ macro_rules! wst_q4k {
     }};
 }
 
+/// Weight words of the Q5_K entry of a dense product (`gemm_q5k_raster`), staged as [`wst_q4k`] stages a Q4_K slab: step `h`'s slab one step
+/// ahead, in the activations' copy group. A super-block's first half brings its header and its qh words
+/// too ([`WT5_ROW_W`]); the warps carry them in registers into the second, so that stage holds qs
+/// words alone and a block's shared memory stays under the static limit.
+macro_rules! wst_q5k {
+    (@tile $wt:ident) => {{
+        static mut WT: SharedArray<u32, WT5_W, 16> = SharedArray::UNINIT;
+        SharedArray::as_raw_mut_ptr(&raw mut WT)
+    }};
+    // A half's row pitch, its stage's first word and its qs words' place in a row.
+    (@half $hh:expr) => {
+        if $hh == 0 {
+            (WT5_ROW_W, 0usize, 12usize)
+        } else {
+            (WT_ROW_W, GEMM_BM * WT5_ROW_W, 4usize)
+        }
+    };
+    (@decl [$wt:ident] $ws:ident, $hdr:ident; $w:ident, $e:ident, $rows_n:ident, $rt:ident,
+     $row0:ident, $g:ident, $tid:ident, $wid:ident, $n_sb:ident, $rows32:ident, $n_sb32:ident,
+     $sb_units:expr) => {
+        // The host refuses a stack of 2^32 bytes or more, so no offset wraps.
+        let $ws = {
+            let slab = $rt as u32 * GEMM_BM as u32;
+            let last = ($rows32 - slab).min(GEMM_BM as u32) - 1;
+            let row_bytes = 4 * $n_sb32 * ($sb_units as u32);
+            let wrow0 = $e as u32 * $rows32 + slab;
+            let tid = $tid as u32;
+            let (ra, c) = (tid / 4, tid % 4);
+            let rb = ra + GEMM_BM as u32 / 2;
+            let rh = tid.min(GEMM_BM as u32 - 1);
+            (
+                (wrow0 + ra.min(last)) * row_bytes + 48 + 16 * c,
+                (wrow0 + rb.min(last)) * row_bytes + 48 + 16 * c,
+                (wrow0 + rh.min(last)) * row_bytes,
+                (wrow0 + (tid / 2).min(last)) * row_bytes + 16 + 16 * (tid % 2),
+                16 * $wid + $g,
+            )
+        };
+        let mut $hdr = [[0u32; 6]; 2];
+    };
+    (@stage [$wt:ident] $ws:ident; $w:ident, $sb:expr, $hh:expr, $st:expr, $tid:ident,
+     $sb_units:expr) => {{
+        let hh: usize = $hh;
+        let (pitch, at, qs) = wst_q5k!(@half hh);
+        // SAFETY: each source is 16 bytes at a chunk's offset in its row at step 0, moved
+        // `sb · sb_units` words on, and the qs chunks `16 · hh` more: inside that row's super-block `sb` (the launch
+        // contract holds the rows), 16-byte aligned — every term is a multiple of sixteen bytes over
+        // a stack enqueue_gemm checked 16-byte aligned. Each destination is that chunk's place in the
+        // half's stage, 16-byte aligned: rows below GEMM_BM of `pitch` words.
+        unsafe {
+            let sb = $w.as_ptr().add($sb * $sb_units);
+            let (src, dst) = (sb.add(16 * hh), $wt.add(at));
+            let q = $tid / 4 * pitch + qs + 4 * ($tid % 4);
+            cp_async_cg_16(dst.add(q), src.byte_add($ws.0 as usize));
+            cp_async_cg_16(dst.add(q + GEMM_BM / 2 * pitch), src.byte_add($ws.1 as usize));
+            if hh == 0 {
+                cp_async_cg_16(
+                    dst.add($tid / 2 * pitch + 4 + 4 * ($tid % 2)),
+                    sb.byte_add($ws.3 as usize),
+                );
+                if $tid < GEMM_BM {
+                    cp_async_cg_16(dst.add($tid * pitch), sb.byte_add($ws.2 as usize));
+                }
+            }
+        }
+    }};
+    // Nothing is read at a step's head: the step's words arrived with its
+    // copy group.
+    (@head [$wt:ident] $dec:ident, $w:ident, $ws:ident, $active:ident, $sb:ident, $hh:ident,
+     $t:ident, $sb_units:expr) => {{
+        let _ = $sb;
+    }};
+    (@after [$wt:ident] $ws:ident, $hdr:ident; $st:ident, $hh:ident, $t:ident, $raw:ident) => {{
+        let () = $raw;
+        let (pitch, at, qs) = wst_q5k!(@half $hh);
+        // SAFETY: rows 16·wid + g and 16·wid + g + 8 of the slab are this
+        // active warp's, so both are rows of the half's stage.
+        let (p0, p1) = unsafe {
+            let p0 = $wt.add(at + $ws.4 * pitch);
+            (p0, p0.add(8 * pitch))
+        };
+        if $hh == 0 {
+            let head = |p: *mut u32| {
+                // SAFETY: a row's first four words are its super-block's header and the eight after them
+                // its qh words, staged at the first half, the header 16-byte aligned, and
+                // published by the barrier after the stage's wait.
+                let (h, qh) = unsafe {
+                    ((*(p as *const U32x4)).0, [*p.add(4 + $t), *p.add(8 + $t)])
+                };
+                [h[0], h[1], h[2], h[3], qh[0], qh[1]]
+            };
+            $hdr = [head(p0), head(p1)];
+        }
+        let row = |h: [u32; 6], p: *mut u32| {
+            // SAFETY: words `qs + t` to `qs + 12 + t` are inside a staged row of this step's stage, which
+            // the barrier after the stage's wait has published.
+            let q = unsafe {
+                let p = p.add(qs + $t);
+                [*p, *p.add(4), *p.add(8), *p.add(12)]
+            };
+            [h[0], h[1], h[2], h[3], h[4], h[5], q[0], q[1], q[2], q[3]]
+        };
+        (row($hdr[0], p0), row($hdr[1], p1))
+    }};
+}
+
 /// The walks an entry takes: `split` runs a full tile and a partial one
 /// through their own [`gemm_walk`] (the choice is block-uniform), `plain`
 /// through [`gemm_walk_plain`]. An `exact` walk (module doc, "Range") takes
@@ -1616,13 +1745,17 @@ macro_rules! gemm_step {
 /// `sb_units` is one super-block in the unit the weight words are addressed
 /// in: words for Q4_K and Q5_K ([`Q4K_SB_WORDS`], [`Q5K_SB_WORDS`]), bytes
 /// for Q6_K and Q3_K ([`Q6K_SB_BYTES`], [`Q3K_SB_BYTES`]). `wst` names how the
-/// weight words reach the warps ([`wst_direct`] or the staged [`wst_q4k`])
+/// weight words reach the warps ([`wst_direct`], or the staged [`wst_q4k`] and [`wst_q5k`])
 /// with the names of its own shared tiles, `walk` the step walk
 /// ([`gemm_walks`]). `params` is the entry's parameter list in its order —
 /// the four entries share one signature, and each is this expansion alone.
 /// The expansion's `unsafe` blocks rest on the entry's launch contract and on
 /// the route table the host guarantees was built for this stack and slot
 /// count.
+///
+/// `order: raster` is the entry of a handle that takes large stacks in groups of tiles
+/// ([`GemmKernels::load_in_groups`]): the blocks of a matrix larger than the L2 then go group by group, slab by
+/// slab ([`raster32`]).
 ///
 /// The expansion declares the block's shared tiles — the staged activation
 /// codes, `s8` and `d8` in two stages, the tile's slots and their activation
@@ -1637,6 +1770,7 @@ macro_rules! gemm_block {
         wst: $wst:ident($($wsa:ident),*),
         walk: $walk:ident,
         sb_units: $sb_units:expr,
+        $(order: $order:ident,)?
         params: (
             $w:ident, $q6:ident, $s8:ident, $d8:ident, $cols:ident, $tiles:ident, $n_tiles:ident,
             $n_experts:ident, $rows:ident, $n_sb:ident, $half_it:ident, $act_cols:ident,
@@ -1668,8 +1802,7 @@ macro_rules! gemm_block {
 
         let b = thread::blockIdx_x() as usize;
         let rt_n = $row_tiles as usize;
-        let tile = b / rt_n;
-        let rt = b - tile * rt_n;
+        let (tile, rt) = gemm_block!(@place [$($order)?], b, rt_n, $n_tiles, $rows, $n_sb);
         if tile == 0 {
             // SAFETY: n_tiles.len() >= 2 by the launch contract.
             let refused = unsafe { *$n_tiles.get_unchecked(1) } as usize;
@@ -1747,6 +1880,47 @@ macro_rules! gemm_block {
             nt_live,
             votes
         );
+        gemm_block!(@then $y, (len, slot_sh, rt, wid));
+    }};
+    // Block `b`'s tile and slab: tile by tile, or, for an entry whose stack may be one matrix larger than
+    // the L2, in groups of tiles ([`raster_group`], by the size of a Q4_K stack: a wider type's is more).
+    (@place [], $b:ident, $rt_n:ident, $n_tiles:ident, $rows:ident, $n_sb:ident) => {{
+        let tile = $b / $rt_n;
+        (tile, $b - tile * $rt_n)
+    }};
+    (@place [raster], $b:ident, $rt_n:ident, $n_tiles:ident, $rows:ident, $n_sb:ident) => {{
+        let n_sb = $n_sb as usize;
+        match raster_group($rows as usize * n_sb * Q4K_SB_BYTES, 256 * n_sb) {
+            1 => gemm_block!(@place [], $b, $rt_n, $n_tiles, $rows, $n_sb),
+            group => {
+                // SAFETY: n_tiles.len() >= 2 by the launch contract.
+                let live = unsafe { *$n_tiles.get_unchecked(0) } as usize;
+                // Block-uniform: a block past the live tiles' (tile 0's when the table holds none)
+                // returns at once.
+                let Some(p) = raster32($b, $rt_n, live.max(1), group) else {
+                    return;
+                };
+                p
+            }
+        }
+    }};
+    // What a sink does once the walks are done: a gate and up's rounding (`gate_up.rs`), nothing for
+    // any other.
+    (@then [gate_up($held:ident, $rule:tt, $out:tt)], $cx:tt) => {
+        gate_up!(@round $held, $out, $cx)
+    };
+    (@then $y:tt, $cx:tt) => {};
+    (
+        @store $mode:ident, $nx:expr, $acc:ident, (
+            [gate_up($held:ident, $rule:tt, $out:tt)], $nt_live:ident, $active:ident, $t:ident,
+            $row0:ident, $g:ident, $len:ident, $slot_sh:ident, $rows_n:ident, $bt:ident, $rt:ident
+        )
+    ) => {
+        gate_up!(@store $mode, $nx, $acc, $held, $rule, ($nt_live, $t, $row0, $g, $len, $rt))
+    };
+    (@refused [gate_up($held:ident, $rule:tt, $out:tt)], $slot:expr, $r:expr, $rows_n:expr) => {{
+        let _ = $rows_n;
+        gate_up!(@refused $out, $slot, $r);
     }};
     (
         @walk $mode:ident, $nx:expr, $acc:ident, $off:ident, $walk:ident, $dec:ident,
@@ -1879,7 +2053,7 @@ macro_rules! exact_vote {
         thread::sync_threads();
         let mut exact = false;
         let mut i = 0usize;
-        while i < $crate::gemm::grouped::VOTE_WORDS {
+        while i < VOTE_WORDS {
             // SAFETY: the barrier above published every warp's word.
             exact |= unsafe { *$votes.add(i) } != 0;
             i += 1;
@@ -2133,18 +2307,28 @@ pub struct GemmArgs<'a, Y = f32> {
     pub y: &'a mut DeviceBuffer<Y>,
 }
 
+/// [`GemmArgs`] without the output: a stack, its columns and its table.
+pub(super) struct GemmStack<'a> {
+    pub(super) ty: GemmWeight,
+    pub(super) w: &'a DeviceTensor<u32>,
+    pub(super) rows_per_expert: usize,
+    pub(super) act: &'a GemmAct,
+    pub(super) route: &'a GemmRoute,
+    pub(super) input: GemmInput,
+}
+
 /// A GEMM launch's checked shape, as the entries take it.
-struct GemmLaunch {
-    grid: u32,
-    n_experts: u32,
-    rows: u32,
-    n_sb: u32,
-    half_it: u32,
-    act_cols: u32,
-    n_slots: u32,
-    max_tiles: u32,
-    slot_div: u32,
-    row_tiles: u32,
+pub(super) struct GemmLaunch {
+    pub(super) grid: u32,
+    pub(super) n_experts: u32,
+    pub(super) rows: u32,
+    pub(super) n_sb: u32,
+    pub(super) half_it: u32,
+    pub(super) act_cols: u32,
+    pub(super) n_slots: u32,
+    pub(super) max_tiles: u32,
+    pub(super) slot_div: u32,
+    pub(super) row_tiles: u32,
 }
 
 impl GemmLaunch {
@@ -2158,16 +2342,43 @@ impl GemmLaunch {
         what: &'static str,
         a: &GemmArgs<'_, Y>,
     ) -> Result<GemmLaunch, GpuError> {
-        let GemmArgs {
+        let l = GemmLaunch::check_stack(
+            what,
+            &GemmStack {
+                ty: a.ty,
+                w: a.w,
+                rows_per_expert: a.rows_per_expert,
+                act: a.act,
+                route: a.route,
+                input: a.input,
+            },
+        )?;
+        let (n_slots, rows) = (l.n_slots as usize, a.rows_per_expert);
+        if a.y.len() < n_slots * rows {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "y.len() {} < n_slots*rows_per_expert = {n_slots}*{rows}",
+                    a.y.len()
+                ),
+            ));
+        }
+        Ok(l)
+    }
+
+    /// [`GemmLaunch::check`] without its output rows.
+    pub(super) fn check_stack(
+        what: &'static str,
+        a: &GemmStack<'_>,
+    ) -> Result<GemmLaunch, GpuError> {
+        let &GemmStack {
             ty,
             w,
             rows_per_expert,
             act,
             route,
             input,
-            y,
         } = a;
-        let (ty, rows_per_expert, input) = (*ty, *rows_per_expert, *input);
         let n_slots = route
             .filled
             .ok_or_else(|| GpuError::state(what, "a filled route table (enqueue_route first)"))?;
@@ -2201,10 +2412,7 @@ impl GemmLaunch {
                 ),
             ));
         }
-        if ty == GemmWeight::Q4K
-            && (!w.buf().cu_deviceptr().is_multiple_of(16)
-                || w.buf().len() > (u32::MAX / 4) as usize)
-        {
+        if ty == GemmWeight::Q4K && !staged_in_copies(w) {
             return Err(GpuError::shape(
                 what,
                 format!(
@@ -2235,15 +2443,6 @@ impl GemmLaunch {
                     "{n_slots} slots read {} activation columns, act holds {}",
                     n_slots / slot_div,
                     act.cols()
-                ),
-            ));
-        }
-        if y.len() < n_slots * rows_per_expert {
-            return Err(GpuError::shape(
-                what,
-                format!(
-                    "y.len() {} < n_slots*rows_per_expert = {n_slots}*{rows_per_expert}",
-                    y.len()
                 ),
             ));
         }
@@ -2292,6 +2491,11 @@ macro_rules! launch_gemm {
     }};
 }
 
+/// Whether an entry that stages its weight words in 16-byte copies from 32-bit byte offsets may read `w`.
+fn staged_in_copies(w: &DeviceTensor<u32>) -> bool {
+    w.buf().cu_deviceptr().is_multiple_of(16) && w.buf().len() <= (u32::MAX / 4) as usize
+}
+
 impl GemmKernels {
     /// Enqueue `y[s][r] = Σ_k w[e(s)][r][k] · x[c(s)][k]` for every slot of
     /// the last fill of the route table ([`GemmArgs`] names each operand).
@@ -2303,6 +2507,40 @@ impl GemmKernels {
         let cfg = LaunchConfig1D::new(g.grid, GEMM_THREADS_U32, 0);
         match a.ty {
             GemmWeight::Q3K => launch_gemm!(self, stream, cfg, g, a, prepare_gemm_q3k, gemm_q3k),
+            GemmWeight::Q4K if self.groups => {
+                launch_gemm!(
+                    self,
+                    stream,
+                    cfg,
+                    g,
+                    a,
+                    prepare_gemm_q4k_raster,
+                    gemm_q4k_raster
+                );
+            }
+            // A stack the staged entry cannot address takes the entry that reads its words in place.
+            GemmWeight::Q5K if self.groups && staged_in_copies(a.w) => {
+                launch_gemm!(
+                    self,
+                    stream,
+                    cfg,
+                    g,
+                    a,
+                    prepare_gemm_q5k_raster,
+                    gemm_q5k_raster
+                );
+            }
+            GemmWeight::Q6K if self.groups => {
+                launch_gemm!(
+                    self,
+                    stream,
+                    cfg,
+                    g,
+                    a,
+                    prepare_gemm_q6k_raster,
+                    gemm_q6k_raster
+                );
+            }
             GemmWeight::Q4K => launch_gemm!(self, stream, cfg, g, a, prepare_gemm_q4k, gemm_q4k),
             GemmWeight::Q5K => launch_gemm!(self, stream, cfg, g, a, prepare_gemm_q5k, gemm_q5k),
             GemmWeight::Q6K => launch_gemm!(self, stream, cfg, g, a, prepare_gemm_q6k, gemm_q6k),

@@ -126,9 +126,9 @@ mod gate {
     /// The recipe that runs it.
     const RECIPE: &str = "gate-gpu-hy4-verify";
     /// The positions the passes start at, and what their eight rows cross: the 64-row window ring's
-    /// end (125 .. 133 over 128) and two pools' ends, a pool's end alone (41 .. 49), and the 259-row
-    /// index ring's end (257 .. 265).
-    const STARTS: [(&str, usize); 3] = [("ring", 125), ("pool", 41), ("index ring", 257)];
+    /// end (125 .. 133 over 128) and two pools' ends, a pool's end alone (41 .. 49), and the 1,027-row
+    /// index ring's end (1,025 .. 1,033).
+    const STARTS: [(&str, usize); 3] = [("ring", 125), ("pool", 41), ("index ring", 1_025)];
     /// The start whose widest pass crosses the cache rooms' first page: 2 MiB of rows of 1,152 bytes
     /// end inside row 1,820.
     const PAGE_START: usize = 1_816;

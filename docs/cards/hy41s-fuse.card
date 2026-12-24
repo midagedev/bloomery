@@ -1,0 +1,27 @@
+# Decomposition (2026-12-25, before the run). The base arm is step 1 of hy41s (the chunk attention, its copies and route fills) with 1b.
+# Its 4,096-id prompt on the community file: [derived] 3,982..4,362 ms (hy41s-rest.card). The release's FAST file has its dense words in Q5_K
+# and Q4_K where that one has Q8_0. Terms of this tree, each at 4,096 ids:
+# 1. Dense products, 2.31e13 products of two codes [derived from the file's shapes]. Q8_0: the walk of a full tile lost its zero terms, 16,384 ->
+#    3,072 over 2,048 columns 3.63 -> 2.82 ms and 3,072 -> 16,384 4.01 -> 3.22 (measured, bench arms). On FAST: Q5_K 3.64 ms and Q4_K 3.06 at the
+#    first shape (the staged, split Q5_K entry; the entry before it loads on the chain and was not measured), and at the second 9.11 and
+#    6.49 ms, because the launch reads the 28..35 MB matrix from DRAM once a tile. In groups of tiles that is 1/16 of it: [derived] ~3.6 ms.
+#    Community: 1,179 -> ~900 ms. FAST: ~2,000 with step 1's entries -> ~800 ms.
+# 2. The experts' gate, up, rule and rounding in one launch: 14.56 ms against 19.58 (measured) over 41 layers: 206 ms.
+# 3. One launch between two sub-layers (hc_turn.rs) for 80 of the walk's 84 boundaries: 32 GB of the DRAM's 235 GB/s, 134 ms [derived].
+# 4. Chunks of 1,024 rows where they were 256: the dense weights are read a quarter as often; most of it is inside term 1's rates.
+# 5. FAST's attn_output is Q5_K: its gate and the rounding into blocks of 128 are one launch, 100..130 ms [derived].
+# Community: ~620 of ~4,170 ms. FAST: ~1,640 of ~5,000 ms. The floor takes half of each, since the terms were not added in one run before.
+kind: ab
+question: how much faster is Hy4.1-flash's 4,096-id prompt on GB10, on the release's FAST file, with step 2 (the K-quant dense launches in groups of
+  tiles, the straight walks, the fused gate and up, one launch between two sub-layers, chunks of 1,024 rows)?
+term: prompt tok/s, 4,096 ids, warm engram rows, the FAST file whole on GB10, bloomery-serve: this tree with BLOOMERY_PROMPT_ATTENTION=rows over step 1, whose attention is that one
+unit: %
+predict: +18..+60
+rounds: 3
+sd: 1.1 % the chunk arm's three warm 4,096-id prompts of hy41s-chunk.card (4,889, 5,026, 4,900 ms)
+condition: packed binaries, a fresh server an arm at a 65,536 context (15 GB stay free), order rest rows seg, back, and rest rows seg again
+  (seg: hy41s-attn.card), requests 2 and 3 of a server read, no other compute process on the card, no bench hold; run by plain ssh (spark-run.sh, the shared lock taken with flock -s),
+  its spark-box probe line printed before and after
+decide-in: keep the five; next the largest launch of the trace taken after the rounds
+decide-below: the trace says which of the five did not pay; that one goes out
+decide-above: keep the five, and write the wall by launch again before the next lever

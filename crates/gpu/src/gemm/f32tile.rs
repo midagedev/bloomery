@@ -1026,6 +1026,39 @@ impl ProductCell for u16 {
     }
 }
 
+/// A product's F32 sum as f16 bits, rounded to nearest even (`flash::f32x2_to_f16x2_bits`: a NaN stays NaN, a
+/// value past the f16 range rounds to an infinity).
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(crate) struct F16Cell(u16);
+
+impl ProductCell for F16Cell {
+    #[inline(always)]
+    fn of(v: f32) -> Self {
+        F16Cell(crate::flash::f32x2_to_f16x2_bits(v, v) as u16)
+    }
+
+    #[inline(always)]
+    fn is_nan(self) -> bool {
+        self.0 & 0x7fff > 0x7c00
+    }
+}
+
+/// An output of `u16` cells a product stores as [`F16Cell`]s, where the bare slice stores BF16.
+pub(crate) struct F16Out<'a>(pub(crate) DisjointSlice<'a, u16>);
+
+impl F16Out<'_> {
+    /// The cell `i`.
+    ///
+    /// # Safety
+    /// `DisjointSlice::get_unchecked_mut`'s: `i` is inside the slice and no other thread's.
+    #[inline(always)]
+    pub(crate) unsafe fn get_unchecked_mut(&mut self, i: usize) -> &mut F16Cell {
+        // SAFETY: the caller's contract; the cell is a transparent u16, any bits of it valid.
+        unsafe { &mut *core::ptr::from_mut(self.0.get_unchecked_mut(i)).cast() }
+    }
+}
+
 /// Where a product launch stores its cells: F32 sums, or their BF16 bits
 /// ([`ProductCell`]). A `&mut DeviceBuffer` of either converts into it.
 pub enum ProductOut<'a> {

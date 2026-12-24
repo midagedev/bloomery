@@ -487,8 +487,15 @@ memory at the load, and refuses by name a load that cannot run the pass; `off` t
 a Q4_K or Q5_K down.
 
 **How a Hy4 prompt's attention runs.** `BLOOMERY_PROMPT_ATTENTION` takes one of two words, for Hy4-Flash and Hy4.1-Flash prompts only.
-`segments`, the default, runs the launches a decode step runs. `rows` is faster: one launch over whole key rows on the tensor cores.
-The two add the same products in another order, so the logits differ by rounding, and a greedy first token may. The load's
+`rows`, the default, is one launch over whole key rows on the tensor cores. `segments` runs the launches a decode step runs, and
+is the slower word: on a DGX Spark with bloomery's own Hy4.1-Flash file, 4,096 ids read at 1,306 tok/s in `rows` and 637 in
+`segments`, 16,384 ids at 1,282 and 604 (medians, three servers a word, a development build, `--ctx-size 65536`). The two add the same products in another
+order, so the logits differ by rounding, and a greedy first token may. Two readings against exact sums, prompts of 4,096 ids on
+the community `Q4_K_M`: 40 prompts gave a mean KL of 0.080 in `rows` and 0.093 in `segments` (difference -0.013, standard error
+0.012) and the exact first token at 94.2 % and 93.7 % of 2,560 positions. An earlier one over the first 8 of them gave 0.164 and
+0.121 (difference 0.043, standard error 0.051) at 465 and 471 of 512; its exact pass came from an earlier build that read the
+queries unrounded, and is not the one the 40 are set beside. The same exact sums added in another order give 0.118 over those 8
+prompts, so neither reading shows one word closer than the other. The load's
 `prompt pass shape` line names the word, and the plan counts the buffers of the word that runs.
 
 **Why a Qwen layer stays on the host.** Under the card expert rule, each printed plan is followed by `host only

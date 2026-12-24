@@ -34,7 +34,7 @@ use std::ops::Range;
 use bloomery_gpu::arch::hybrid::{
     Acts, Site, WideCx, project_wide, project_wide_filled, wide_acts_at,
 };
-use bloomery_gpu::card_leg::{LegStacks, RouteIo, RouteW};
+use bloomery_gpu::card_leg::{DownOut, LegShape, LegStacks, RouteIo, RouteW};
 use bloomery_gpu::card_slots::{CardAcc, CardSlotKernels};
 use bloomery_gpu::engram_delta::{DeltaArgs, GateOnlyArgs, KeyNormArgs, RowsArgs};
 use bloomery_gpu::flash::{
@@ -44,9 +44,10 @@ use bloomery_gpu::flash::{
 use bloomery_gpu::flash_chunk::{ChunkOut, ChunkRows, ListedKeys, WindowKeys};
 use bloomery_gpu::gemm::{GEMM_SLOT_CAP, GemmAct, GemmAct32, GemmKernels, GemmRoute};
 use bloomery_gpu::hc_ident::{HC, HeadArgs, MIX, PostArgs, PreArgs};
+use bloomery_gpu::hc_turn::TurnArgs;
 use bloomery_gpu::head::Head;
 use bloomery_gpu::heads_gemm::{
-    HeadCols, HeadInput, HeadRowsCopy, HeadRowsKernels, HeadsGemm, HeadsGemmArgs,
+    HeadCols, HeadInput, HeadOut, HeadRowsCopy, HeadRowsKernels, HeadsGemm, HeadsGemmArgs,
 };
 use bloomery_gpu::kpool::{TailScoreArgs, weights_scale};
 use bloomery_gpu::kquant::Act;
@@ -58,12 +59,13 @@ use bloomery_gpu::q8f32::Q8_0GemvHeadsMcolArgs;
 use bloomery_gpu::qsa::TopkTailArgs;
 use bloomery_gpu::rope_table::{Direction, RopeRows};
 use bloomery_gpu::routed_block::{RouteIn, RoutedRows, RouterEntry};
-use bloomery_gpu::site::{self, Form, WideActs, WideKernels};
+use bloomery_gpu::site::{self, Form, OnlyForm, WideActs, WideKernels};
 use bloomery_gpu::token_major::TokenMajor;
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{DeviceTensor, Gpu, GpuError, GpuModel, Q8Act, Window, WindowMut, copy_row};
 use bloomery_levers::PromptAttention;
 use cuda_core::{CudaStream, DeviceBuffer};
+use gguf::quant::half_to_f32;
 use model::arch::hy4::names::{self, Sub};
 use model::arch::models::OutGate;
 
@@ -86,8 +88,14 @@ pub use pass::{
 /// What this file's refusals name.
 const WHAT: &str = "hy4::batch";
 
-/// The most rows an attention chunk holds.
-pub const Q_MAX: usize = 256;
+/// The most rows an attention chunk holds: as many as a slot table holds columns of every head
+/// (`HeadsGemm`, 64 heads a row at the released model's widest layer). A chunk's dense products read
+/// their weights once, so a whole-card pass takes it ([`WHOLE_SHAPE`]).
+pub const Q_MAX: usize = GEMM_SLOT_CAP / 64;
+
+/// The rows of an attention chunk of a pass beside a placement ([`PassShape::of`]), whose every
+/// buffer takes the room of card experts.
+pub const Q_PLACED: usize = 256;
 
 /// The rows of a sparse layer's index ring: a chunk's appends and the three positions before them,
 /// which the pool a chunk's first rows complete reads (`latent::enqueue_index_pool_norm_rope`).
@@ -177,15 +185,19 @@ struct Buf {
     cs: [DeviceBuffer<f32>; 2],
     e_rows: Vec<DeviceBuffer<f32>>,
     e_valid: Vec<DeviceBuffer<f32>>,
+    /// The gates and the normed rows of the feed-forward unit, and of the attention chunks: a turn
+    /// ([`Turn`]) writes the one while its sub-layer still reads the other.
     mix: DeviceBuffer<f32>,
-    y: DeviceBuffer<f32>,
     xn: DeviceBuffer<f32>,
+    a_mix: DeviceBuffer<f32>,
+    a_xn: DeviceBuffer<f32>,
+    y: DeviceBuffer<f32>,
     qa: DeviceBuffer<f32>,
     qr: DeviceBuffer<f32>,
     q: DeviceBuffer<f32>,
     /// Each head's `k_b · q_nope`, the latent part of its query, where the wide form's launch leaves
-    /// it.
-    q_lat: DeviceBuffer<f32>,
+    /// it under [`PromptAttention::Rows`]; one unread cell under `Segments`.
+    q_lat: DeviceBuffer<u16>,
     /// [`PromptAttention::Segments`]' own; `None` under `Rows` and in the walk of the step's launches.
     segments: Option<Segments>,
     kv_a: DeviceBuffer<f32>,
@@ -221,12 +233,20 @@ struct Buf {
     gate_rows: DeviceBuffer<f32>,
     up_rows: DeviceBuffer<f32>,
     down_rows: DeviceBuffer<f32>,
+    /// The down's rows in BF16, on a load whose card holds every routed expert and whose blocks all
+    /// fuse ([`RouteBlock::fuses`]): `down_rows` is then unwritten and one cell. One cell on any other.
+    down_half: DeviceBuffer<u16>,
     e_norm: DeviceBuffer<f32>,
     e_kv: DeviceBuffer<f32>,
     e_kn: DeviceBuffer<f32>,
     e_gate: DeviceBuffer<f32>,
     e_ones: DeviceBuffer<f32>,
 }
+
+/// The routed experts' down rows in BF16 where a load can hold them so ([`Buf::down_half`]), on an integrated
+/// device alone: half the bytes its DRAM writes and reads back, for a rounding that a card with its own memory
+/// has not been shown to be paid for.
+const DOWN_BF16: bool = true;
 
 /// The host's buffers of one walk.
 struct HostRows {
@@ -358,13 +378,17 @@ pub struct Prompt {
     /// ([`crate::body::Sparse`]), for an armed draft's tap.
     keep_sel: bool,
     held: Held,
+    /// The turns the last walk enqueued ([`Turn`]).
+    turns: usize,
     bytes: usize,
-    /// Of `bytes`, the forms and route tables the file's types decide.
+    /// Of `bytes`, the forms, route tables and routed rows the file's types decide.
     form_bytes: usize,
 }
 
 /// The segment launches' buffers for chunks of `q` rows of `heads` heads.
 struct Segments {
+    /// `k_b · q_nope`, the latent parts of the queries.
+    latent: DeviceBuffer<f32>,
     /// The queries with their tails turned.
     q_rope: DeviceBuffer<f32>,
     /// `[q_rope | k_b · q_nope]`, a cache-width row a head.
@@ -375,10 +399,11 @@ struct Segments {
 }
 
 /// The f32 values of [`Segments`]' buffers, in its order.
-pub(crate) fn segment_lens(sh: &Shape, q: usize, heads: usize) -> [usize; 5] {
+pub(crate) fn segment_lens(sh: &Shape, q: usize, heads: usize) -> [usize; 6] {
     let (rows, sparse) = (q * heads, q * sh.sparse_heads);
     let (wv, wms) = window_partials_lens(rows, sh.window);
     [
+        rows * LATENT,
         rows * sh.head_k,
         rows * ROW,
         partials_v_len(sparse, sh.top_k).max(wv),
@@ -388,7 +413,7 @@ pub(crate) fn segment_lens(sh: &Shape, q: usize, heads: usize) -> [usize; 5] {
 }
 
 impl Segments {
-    /// Layer `l`'s attention over a chunk's rows (`a`'s, its output unread) into `self.y`: the queries turned
+    /// Layer `l`'s attention over a chunk's rows (`a`'s, its f16 latents and its output unread) into `self.y`: the queries turned
     /// and laid beside their latent parts, then the segment launches over the store, a ring as it stood.
     fn run(
         &mut self,
@@ -407,7 +432,7 @@ impl Segments {
         gpu.elem()
             .enqueue_rope(stream, a.q, a.cs, ROPE, runs, a.tokens, &mut self.q_rope)?;
         for (x, x_stride, x_off, width, y_off) in [
-            (a.latent, LATENT, 0, LATENT, ROPE),
+            (&self.latent, LATENT, 0, LATENT, ROPE),
             (&self.q_rope, a.q_stride, a.q_at, ROPE, 0),
         ] {
             rows.enqueue_copy(
@@ -475,6 +500,12 @@ struct Alloc<'a> {
 impl Alloc<'_> {
     fn f(&mut self, n: usize) -> Result<DeviceBuffer<f32>, GpuError> {
         let b = DeviceBuffer::<f32>::zeroed(self.stream, n.max(1))?;
+        self.bytes += b.num_bytes();
+        Ok(b)
+    }
+
+    fn h(&mut self, n: usize) -> Result<DeviceBuffer<u16>, GpuError> {
+        let b = DeviceBuffer::<u16>::zeroed(self.stream, n.max(1))?;
         self.bytes += b.num_bytes();
         Ok(b)
     }
@@ -555,18 +586,30 @@ impl Prompt {
             Arms::Cols(forms)
         };
 
-        // The forms the routed blocks of the file's stacks read, where the routed GEMMs write here.
+        // The forms the routed blocks of the file's stacks read, where the routed GEMMs write here, and
+        // whether one of them leaves its gate and up rows (`expert_rows`).
         let mut forms = [false; 4];
+        let mut rows_kept = false;
+        let mut whole = true;
+        let leg = LegShape {
+            cap: 1,
+            slots_per_col: N_USED,
+            n: sh.latent,
+            ff: sh.expert_ff,
+        };
         for layer in body.layers.iter().filter(|_| wide) {
             let Ffn::Routed { stacks, .. } = &layer.ffn else {
                 continue;
             };
             // A placed load's layer whose experts the host serves whole holds no stack here.
             if w.get(&stacks[2]).is_none() {
+                whole = false;
                 continue;
             }
             let st = LegStacks::of(w, stacks.each_ref().map(String::as_str))?;
             let blk = st.block(sh.expert_ff, sh.latent)?;
+            rows_kept |= !blk.fuses();
+            whole &= st.check(N_EXPERT, leg).is_ok();
             match (blk.gate, blk.up) {
                 (RouteW::Grouped(..), RouteW::Grouped(..)) => forms[0] = true,
                 (RouteW::Blocks32(_), RouteW::Blocks32(_)) => forms[1] = true,
@@ -604,7 +647,8 @@ impl Prompt {
         let dense = GemmRoute::new(stream, r, 1)?;
         let experts = GemmRoute::new(stream, slots, N_EXPERT)?;
         a.bytes += dense.bytes() + experts.bytes();
-        // What the file's types decide: the forms of the rows, and the tables beside them.
+        // What the file's types decide: the forms of the rows, the tables beside them and, below, the
+        // routed GEMMs' rows.
         let form_bytes = a.bytes;
 
         let counts: Vec<usize> = body.layers.iter().map(|l| l.heads).collect();
@@ -617,6 +661,12 @@ impl Prompt {
         };
 
         let chunks = cfg.cap.div_ceil(q);
+        let kept = if rows_kept { slots * sh.expert_ff } else { 1 };
+        let half = DOWN_BF16
+            && wide
+            && whole
+            && !rows_kept
+            && bloomery_gpu::device_integrated(gpu.context().ordinal())?;
         let buf = Buf {
             hs: [a.f(cfg.cap * HC * n)?, a.f(cfg.cap * HC * n)?],
             pos: a.u(cfg.cap)?,
@@ -637,15 +687,22 @@ impl Prompt {
                 .map(|_| a.f(cfg.cap * cols))
                 .collect::<Result<_, _>>()?,
             mix: a.f(r * MIX)?,
-            y: a.f(r * n)?,
             xn: a.f(r * n)?,
+            a_mix: a.f(r * MIX)?,
+            a_xn: a.f(r * n)?,
+            y: a.f(r * n)?,
             qa: a.f(q * sh.q_lora)?,
             qr: a.f(q * sh.q_lora)?,
             q: a.f(q * heads * sh.head_k)?,
-            q_lat: a.f(if wide { q * heads * LATENT } else { 0 })?,
+            q_lat: a.h(if wide && cfg.attention == PromptAttention::Rows {
+                q * heads * LATENT
+            } else {
+                0
+            })?,
             segments: if wide && cfg.attention == PromptAttention::Segments {
-                let [q_rope, q_cur, part_v, part_ms, y] = segment_lens(sh, q, heads);
+                let [latent, q_rope, q_cur, part_v, part_ms, y] = segment_lens(sh, q, heads);
                 Some(Segments {
+                    latent: a.f(latent)?,
                     q_rope: a.f(q_rope)?,
                     q_cur: a.f(q_cur)?,
                     part_v: a.f(part_v)?,
@@ -682,9 +739,10 @@ impl Prompt {
             probs: a.f(cfg.ffn_rows * N_EXPERT)?,
             ids: a.u(slots)?,
             weights: a.f(slots)?,
-            gate_rows: a.f(gemm_slots * sh.expert_ff)?,
-            up_rows: a.f(gemm_slots * sh.expert_ff)?,
-            down_rows: a.f(gemm_slots * sh.latent)?,
+            gate_rows: a.f(kept)?,
+            up_rows: a.f(kept)?,
+            down_rows: a.f(if half { 0 } else { gemm_slots * sh.latent })?,
+            down_half: a.h(if half { gemm_slots * sh.latent } else { 0 })?,
             e_norm: a.f(q * cols * ENGRAM_W)?,
             e_kv: a.f(q * (HC + 1) * n)?,
             e_kn: a.f(q * HC * n)?,
@@ -696,6 +754,12 @@ impl Prompt {
             },
         };
         a.bytes += buf.stage.buf().num_bytes();
+        let form_bytes = form_bytes
+            + [&buf.gate_rows, &buf.up_rows, &buf.down_rows]
+                .iter()
+                .map(|b| b.num_bytes())
+                .sum::<usize>()
+            + buf.down_half.num_bytes();
         Ok(Prompt {
             cfg,
             layers: body.layers.len(),
@@ -707,7 +771,7 @@ impl Prompt {
                 .collect(),
             top_k: sh.top_k,
             pools,
-            gemm: GemmKernels::load(gpu.context())?,
+            gemm: GemmKernels::load_in_groups(gpu.context())?,
             slots: CardSlotKernels::load(gpu.context())?,
             cols_of: TokenMajor::load(gpu.context())?,
             dense,
@@ -733,6 +797,7 @@ impl Prompt {
             hold_ring: false,
             keep_sel: false,
             held: Held::default(),
+            turns: 0,
             bytes: a.bytes,
             form_bytes,
         })
@@ -785,6 +850,18 @@ impl Prompt {
     /// Drop the taps.
     pub fn disarm_taps(&mut self) {
         self.taps = None;
+    }
+
+    /// The sub-layers the last walk ended in one launch with the next one's start: none under
+    /// taps, whose stages that launch does not write, and none in a walk of more rows than a
+    /// feed-forward unit.
+    pub fn turns(&self) -> usize {
+        self.turns
+    }
+
+    /// Whether a walk of `t` rows turns ([`Turn`]).
+    fn turning(&self, t: usize) -> bool {
+        self.taps.is_none() && t <= self.cfg.ffn_rows
     }
 
     /// Read back the attention launches of `asked`'s (layer, chunk of the walk) in every later
@@ -924,6 +1001,26 @@ struct Span {
     r0: usize,
     index: usize,
     n: usize,
+}
+
+/// How a sub-layer's chunk meets the ones around it. A sub-layer ends in its sandwich norm and the
+/// mix's post, and the next one starts with the mix's pre and a norm of the same rows: a turn is the
+/// four in one launch (`bloomery_gpu::hc_turn`), which leaves the next one's gates and normed rows
+/// at the rows' place in the unit.
+#[derive(Clone, Copy, Default)]
+struct Turn {
+    /// The chunk's first row in the gates and the normed rows.
+    at: usize,
+    /// The turn before wrote them.
+    primed: bool,
+    /// The sub-layer this one's end turns into.
+    next: Option<(usize, Sub)>,
+}
+
+/// Whether layer `l`'s attention follows its predecessor's feed-forward block with nothing between
+/// (an engram site moves the streams there).
+fn follows(layers: &[crate::body::Layer], l: usize) -> bool {
+    l > 0 && layers.get(l).is_some_and(|a| a.engram.is_none())
 }
 
 /// The forms the projections of a chunk read, and with them the launch.
@@ -1383,6 +1480,8 @@ fn walk(
         pos0: Some(pos0 as usize),
     };
     let mut cur = 0usize;
+    let turning = p.turning(t);
+    p.turns = 0;
     for (l, layer) in layers.iter().enumerate() {
         if layer.engram.is_some() {
             for (index, rows) in chunks(t, p.cfg.q_rows).enumerate() {
@@ -1403,7 +1502,16 @@ fn walk(
                 index,
                 n: rows.len(),
             };
-            attention(&env, stores, p, l, sp)?;
+            let turn = if turning {
+                Turn {
+                    at: rows.start,
+                    primed: follows(layers, l),
+                    next: Some((l, Sub::Ffn)),
+                }
+            } else {
+                Turn::default()
+            };
+            attention(&env, stores, p, l, sp, turn)?;
         }
         cur ^= 1;
         for (index, rows) in chunks(t, p.cfg.ffn_rows).enumerate() {
@@ -1413,7 +1521,12 @@ fn walk(
                 index,
                 n: rows.len(),
             };
-            ffn(&env, p, l, sp)?;
+            let turn = Turn {
+                at: 0,
+                primed: turning,
+                next: (turning && follows(layers, l + 1)).then_some((l + 1, Sub::Attn)),
+            };
+            ffn(&env, p, l, sp, turn)?;
         }
         cur ^= 1;
     }
@@ -1765,14 +1878,60 @@ fn post(
     )
 }
 
+/// The end of a sub-layer of layer `l` and the start of `next` over the rows `sp` ([`Turn`]): the
+/// output `o` through the sandwich norm of gain `gain_out` and the gates `mix` into the streams, and
+/// `next`'s gates and normed rows into `mix_next` and `xn`. A fault of either norm names layer `l`, also
+/// where `next` is the layer after it: the launch raises into one word.
+fn turn_into(
+    env: &Env<'_>,
+    (l, gain_out): (usize, &str),
+    (to, sub): (usize, Sub),
+    sp: Span,
+    hs: &mut [DeviceBuffer<f32>; 2],
+    (o, mix): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
+    (mix_next, xn): (&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>),
+) -> Result<(), GpuError> {
+    let Env { gpu, w, sh, k, .. } = *env;
+    let (res, out) = io(hs, sp.cur);
+    let res = win(res, sp.r0, sp.n, HC * sh.hidden)?;
+    let mut out = win_mut(out, sp.r0, sp.n, HC * sh.hidden)?;
+    let gain = match sub {
+        Sub::Attn => names::attn_norm(to),
+        Sub::Ffn => names::ffn_norm(to),
+    };
+    k.turn.enqueue(
+        gpu.stream(),
+        TurnArgs {
+            o,
+            gain_out: w.f32_buf(WHAT, gain_out)?,
+            mix,
+            res: &res,
+            w: w.f32_buf(WHAT, &names::hc_fn(to, sub))?,
+            scale: w.f32_buf(WHAT, &names::hc_scale(to, sub))?,
+            base: w.f32_buf(WHAT, &names::hc_base(to, sub))?,
+            gain: w.f32_buf(WHAT, &gain)?,
+            eps_norm: sh.eps,
+            eps_hc: sh.hc_eps,
+            magnitude: sh.hc_mag,
+            n: sh.hidden,
+            m: sp.n,
+            out: &mut out,
+            mix_next,
+            xn,
+            fault: gpu.layer_sink(l)?,
+        },
+    )
+}
+
 /// Layer `l`'s attention sub-layer over the chunk `sp` (llama.cpp `build_attention`, then the
-/// sandwich norm and the identity mix around it).
+/// sandwich norm and the identity mix around it), from and into the sub-layers `turn` names.
 fn attention(
     env: &Env<'_>,
     stores: &mut [Store],
     p: &mut Prompt,
     l: usize,
     sp: Span,
+    turn: Turn,
 ) -> Result<(), GpuError> {
     let Env {
         gpu,
@@ -1798,6 +1957,7 @@ fn attention(
         hold_ring,
         keep_sel,
         held,
+        turns,
         ..
     } = p;
     let wp = Proj::open(env, (&*gemm, dense), wide, (l, n))?;
@@ -1810,8 +1970,10 @@ fn attention(
         stage,
         cs,
         mix,
-        y,
         xn,
+        a_mix,
+        a_xn,
+        y,
         qa,
         qr,
         q,
@@ -1838,14 +2000,18 @@ fn attention(
     // 1. The mix's fold and the norm the sub-layer reads, then every projection of the normed
     //    rows: the query's down, the key row, the output gate and a sparse layer's index key and
     //    head weights.
-    pre_norm(
-        env,
-        (l, Sub::Attn),
-        sp,
-        (&hs[sp.cur], mix, y, xn),
-        &names::attn_norm(l),
-    )?;
-    tap(gpu, taps, (l, ATTN_NORM), (xn, 0), (sp.r0, n, hid))?;
+    let mut a_mix = win_mut(a_mix, turn.at, n, MIX)?;
+    let mut a_xn = win_mut(a_xn, turn.at, n, hid)?;
+    if !turn.primed {
+        pre_norm(
+            env,
+            (l, Sub::Attn),
+            sp,
+            (&hs[sp.cur], &mut a_mix, y, &mut a_xn),
+            &names::attn_norm(l),
+        )?;
+    }
+    tap(gpu, taps, (l, ATTN_NORM), (&a_xn, 0), (sp.r0, n, hid))?;
     let mut sites: Vec<(&Site, usize, &mut DeviceBuffer<f32>)> = vec![
         (&a.q_a, sh.q_lora, qa),
         (&a.kv_a, ROW, kv_a),
@@ -1855,7 +2021,7 @@ fn attention(
         sites.push((&ix.k, INDEX_HEAD, ik));
         sites.push((&ix.proj, sh.idx_heads, wi));
     }
-    project(&wp, wide, l, n, xn, &mut sites)?;
+    project(&wp, wide, l, n, &a_xn, &mut sites)?;
     drop(sites);
     // 2. The query: the down's norm (the q residual) and the up. Its rope part is turned where the
     //    attention stages it.
@@ -2002,7 +2168,10 @@ fn attention(
                         stride: sh.head_k,
                         off: 0,
                     }),
-                    y: q_lat,
+                    y: match segments.as_mut() {
+                        Some(s) => HeadOut::F32(&mut s.latent),
+                        None => HeadOut::F16(q_lat),
+                    },
                     fault,
                 },
             )?;
@@ -2040,7 +2209,10 @@ fn attention(
                         .flat_map(|r| r[sh.nope..sh.nope + ROPE].iter().copied())
                         .collect(),
                     cs: cs_rows.to_host_vec(stream)?,
-                    latent: q_lat.to_host_vec(stream)?[..rows * LATENT].to_vec(),
+                    latent: q_lat.to_host_vec(stream)?[..rows * LATENT]
+                        .iter()
+                        .map(|&v| half_to_f32(v))
+                        .collect(),
                     sinks: sinks.to_host_vec(stream)?,
                     y: y.to_host_vec(stream)?[..rows * LATENT].to_vec(),
                     keys,
@@ -2159,7 +2331,7 @@ fn attention(
                         }),
                         None => HeadInput::Filled,
                     },
-                    y: av,
+                    y: HeadOut::F32(av),
                     fault,
                 },
             )?;
@@ -2170,7 +2342,12 @@ fn attention(
                 &wp.cx(n),
                 (forms_of(forms, a.wo.k())?, wp.dense),
                 l,
-                |act, fault| k.gate_quant.enqueue(stream, (av, g), n, act, fault),
+                |form, fault| match form {
+                    OnlyForm::Blocks32(act) => k.gate_quant.enqueue(stream, (av, g), n, act, fault),
+                    OnlyForm::Blocks128(act) => {
+                        k.gate_quant.enqueue128(stream, (av, g), n, act, fault)
+                    }
+                },
                 &mut [(&a.wo, hid, o)],
             )?
         }
@@ -2258,17 +2435,24 @@ fn attention(
         )?;
         project(&wp, wide, l, n, gated, &mut [(&a.wo, hid, o)])?;
     }
-    elem.enqueue_rms_norm(
-        stream,
-        o,
-        w.f32_buf(WHAT, &names::post_attention_norm(l))?,
-        sh.eps,
-        hid,
-        n,
-        out,
-    )?;
+    let gain_out = names::post_attention_norm(l);
+    if let Some(next) = turn.next {
+        *turns += 1;
+        let mut mix = win_mut(mix, turn.at, n, MIX)?;
+        let mut xn = win_mut(xn, turn.at, n, hid)?;
+        return turn_into(
+            env,
+            (l, &gain_out),
+            next,
+            sp,
+            hs,
+            (o, &a_mix),
+            (&mut mix, &mut xn),
+        );
+    }
+    elem.enqueue_rms_norm(stream, o, w.f32_buf(WHAT, &gain_out)?, sh.eps, hid, n, out)?;
     tap(gpu, taps, (l, ATTN_OUT), (out, 0), (sp.r0, n, hid))?;
-    post(env, hs, sp, (out, mix))?;
+    post(env, hs, sp, (out, &a_mix))?;
     let (_, after) = io(hs, sp.cur);
     tap(
         gpu,
@@ -2286,14 +2470,15 @@ struct ExpertIo<'a> {
     ids: &'a DeviceBuffer<u32>,
     gate: &'a mut DeviceBuffer<f32>,
     up: &'a mut DeviceBuffer<f32>,
-    down: &'a mut DeviceBuffer<f32>,
+    down: DownOut<'a>,
 }
 
 /// Layer `l`'s routed experts over `n` rows of the latent: the rows quantized into the forms the
 /// stacks read, the slot table over the routed ids (through `map`, each expert's place in the
 /// card's stacks or `HOST`, when the card holds a share of the layer: the host's slots get no
-/// tile and their down rows stay as they were; the raw ids otherwise), the gate and up GEMMs, the
-/// gate-first clamp into the down's form and the down GEMM, the slots' rows into `io.down`. The
+/// tile and their down rows stay as they were; the raw ids otherwise), the gate and up GEMMs with the
+/// gate-first clamp into the down's form (one launch where the stacks allow it, `io.gate` and `io.up`
+/// then unwritten) and the down GEMM, the slots' rows into `io.down`. The
 /// slot sum and the rest of the block are the caller's.
 fn expert_rows(
     env: &Env<'_>,
@@ -2319,6 +2504,25 @@ fn expert_rows(
             .g32
             .enqueue_route_remap(stream, io.ids, map, n_slots, table, fault)?,
     }
+    let rule = Act::SwigluGateClamp { limit: clamp };
+    if blk.fuses()
+        && let (Some(x), Some(h)) = (acts.x128.as_ref(), acts.h128.as_mut())
+    {
+        return blk.enqueue_fused(
+            gpu,
+            (&k.gate_up, gemm),
+            (table, N_USED),
+            (x, h, io.down),
+            rule,
+            fault,
+        );
+    }
+    let DownOut::F32(y) = io.down else {
+        return Err(GpuError::shape(
+            "gpu-hy4 batch",
+            "BF16 down rows of a block the fused launch does not read",
+        ));
+    };
     blk.enqueue_rule(
         gpu,
         (Some(gemm), &k.g32),
@@ -2332,9 +2536,9 @@ fn expert_rows(
                 u: io.up,
                 h128: acts.h128.as_mut(),
                 h32: acts.h32.as_mut(),
-                y: io.down,
+                y,
             },
-            Act::SwigluGateClamp { limit: clamp },
+            rule,
         ),
         fault,
     )
@@ -2342,8 +2546,8 @@ fn expert_rows(
 
 /// Layer `l`'s feed-forward sub-layer over the unit `sp`: the dense SiLU block, or the routed
 /// block through the latent pair plus the shared SiLU expert; then the sandwich norm and the
-/// identity mix around it.
-fn ffn(env: &Env<'_>, p: &mut Prompt, l: usize, sp: Span) -> Result<(), GpuError> {
+/// identity mix around it, from and into the sub-layers `turn` names (a unit's rows start at 0).
+fn ffn(env: &Env<'_>, p: &mut Prompt, l: usize, sp: Span, turn: Turn) -> Result<(), GpuError> {
     let Env {
         gpu,
         w,
@@ -2364,14 +2568,17 @@ fn ffn(env: &Env<'_>, p: &mut Prompt, l: usize, sp: Span) -> Result<(), GpuError
         acts,
         buf,
         taps,
+        turns,
         ..
     } = p;
     let wp = Proj::open(env, (&*gemm, dense), wide, (l, n))?;
     let Buf {
         hs,
         mix,
-        y,
         xn,
+        a_mix,
+        a_xn,
+        y,
         out,
         fg,
         fu,
@@ -2387,15 +2594,18 @@ fn ffn(env: &Env<'_>, p: &mut Prompt, l: usize, sp: Span) -> Result<(), GpuError
         gate_rows,
         up_rows,
         down_rows,
+        down_half,
         ..
     } = buf;
-    pre_norm(
-        env,
-        (l, Sub::Ffn),
-        sp,
-        (&hs[sp.cur], mix, y, xn),
-        &names::ffn_norm(l),
-    )?;
+    if !turn.primed {
+        pre_norm(
+            env,
+            (l, Sub::Ffn),
+            sp,
+            (&hs[sp.cur], mix, y, xn),
+            &names::ffn_norm(l),
+        )?;
+    }
     tap(gpu, taps, (l, FFN_NORM), (xn, 0), (sp.r0, n, hid))?;
     match &layers[l].ffn {
         Ffn::Dense(glu) => {
@@ -2453,6 +2663,7 @@ fn ffn(env: &Env<'_>, p: &mut Prompt, l: usize, sp: Span) -> Result<(), GpuError
                 ],
             )?;
             // The experts: one grouped GEMM over the unit's slots.
+            let half = down_half.len() > 1;
             expert_rows(
                 env,
                 (l, n),
@@ -2463,39 +2674,45 @@ fn ffn(env: &Env<'_>, p: &mut Prompt, l: usize, sp: Span) -> Result<(), GpuError
                     ids: &*ids,
                     gate: gate_rows,
                     up: up_rows,
-                    down: down_rows,
+                    down: if half {
+                        DownOut::Bf16(&mut *down_half)
+                    } else {
+                        DownOut::F32(&mut *down_rows)
+                    },
                 },
             )?;
-            slots.enqueue_card_acc(
-                stream,
-                &CardAcc {
-                    down: down_rows,
-                    w: weights,
-                    sel: ids,
-                    n: sh.latent,
-                    m: n,
-                    n_card: N_EXPERT,
-                    n_used: N_USED,
-                    w_pitch: N_USED,
-                    fault,
-                },
-                routed,
-            )?;
+            macro_rules! acc {
+                ($down:expr) => {
+                    CardAcc {
+                        down: $down,
+                        w: weights,
+                        sel: ids,
+                        n: sh.latent,
+                        m: n,
+                        n_card: N_EXPERT,
+                        n_used: N_USED,
+                        w_pitch: N_USED,
+                        fault,
+                    }
+                };
+            }
+            if half {
+                slots.enqueue_card_acc_bf16(stream, &acc!(&*down_half), routed)?;
+            } else {
+                slots.enqueue_card_acc(stream, &acc!(&*down_rows), routed)?;
+            }
             project(&wp, wide, l, n, routed, &mut [(up_lat, hid, lat_up)])?;
             elem.enqueue_swiglu(stream, fg, fu, n * glu.ff, fa)?;
             project(&wp, wide, l, n, fa, &mut [(&glu.down, hid, shared)])?;
             elem.enqueue_add(stream, lat_up, shared, n * hid, f)?;
         }
     }
-    elem.enqueue_rms_norm(
-        stream,
-        f,
-        w.f32_buf(WHAT, &names::post_ffw_norm(l))?,
-        sh.eps,
-        hid,
-        n,
-        out,
-    )?;
+    let gain_out = names::post_ffw_norm(l);
+    if let Some(next) = turn.next {
+        *turns += 1;
+        return turn_into(env, (l, &gain_out), next, sp, hs, (f, mix), (a_mix, a_xn));
+    }
+    elem.enqueue_rms_norm(stream, f, w.f32_buf(WHAT, &gain_out)?, sh.eps, hid, n, out)?;
     tap(gpu, taps, (l, FFN_OUT), (out, 0), (sp.r0, n, hid))?;
     post(env, hs, sp, (out, mix))?;
     let (_, after) = io(hs, sp.cur);

@@ -10,15 +10,15 @@
 
 use super::act32::quant32_group;
 use super::f32tile::{
-    Bf16Cols, Bf16Rows, ByteRows, F32Cols, F32Rows, STAGE_FLOATS, STAGES, bf16_cols_body,
+    Bf16Cols, Bf16Rows, ByteRows, F16Out, F32Cols, F32Rows, STAGE_FLOATS, STAGES, bf16_cols_body,
     bf16_mma_body, bf16_mma_norm_gate_body, f32_tile_body,
 };
 use super::gemm32::{
-    B32_ROW, B32_STAGE_W, D32_ROW, D32_STAGE_W, GEMM32_GROUP, GEMM32_RASTER_BYTES,
-    GEMM32_THREADS_U32, IQ4_NL_BLOCK_BYTES, MXFP4_BLOCK_BYTES, NV_CODE_W, NV_STAGE_W, NV_STAGES,
-    Q2_0_BLOCK_BYTES, Q5_1_BLOCK_WORDS, Q8_0_BLOCK_BYTES, W32_ROW, W32_STAGE_W, iq4_nl_file_block,
+    B32_ROW, B32_STAGE_W, D32_ROW, D32_STAGE_W, GEMM32_GROUP, GEMM32_THREADS_U32,
+    IQ4_NL_BLOCK_BYTES, MXFP4_BLOCK_BYTES, NV_CODE_W, NV_STAGE_W, NV_STAGES, Q2_0_BLOCK_BYTES,
+    Q5_1_BLOCK_WORDS, Q8_0_BLOCK_BYTES, RASTER_BYTES, W32_ROW, W32_STAGE_W, iq4_nl_file_block,
     mma_m16n8k16_s32_s8_zero, mxfp4_file_block, nv_half, nv_scale, q2_0_file_half, q8_0_file_block,
-    raster32,
+    raster_group, raster32,
 };
 use super::grouped::{GEMM_BM, GEMM_NT, GEMM_THREADS, VOTE_WORDS};
 use super::remap::remap_id;
@@ -591,7 +591,7 @@ mod gemm32_kernels {
     /// each step reading a slab row's codes in one request and the pair's
     /// scales eight blocks at a time; block `b` is the `(tile, row slab)`
     /// [`raster32`] gives it, in groups of `GEMM32_GROUP` tiles for an
-    /// expert of `GEMM32_RASTER_BYTES` or more, else tile by tile.
+    /// expert of `RASTER_BYTES` or more, else tile by tile.
     #[allow(
         clippy::too_many_arguments,
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
@@ -690,6 +690,113 @@ mod gemm32_kernels {
             wt: slab(qs, wd),
             mins: false,
             epi: plain,
+            params: (q, d, s, cols, tiles, n_tiles, n_experts, rows, blocks, steps, act_cols,
+                n_slots, max_tiles, slot_div, row_tiles, y),
+        );
+    }
+
+    /// [`gemm_q8_0p_slab`] of a handle that takes large stacks in groups of tiles
+    /// (`Gemm32Kernels::load_in_groups`): the same operands, outputs and bits, its group as many tiles as the
+    /// activations' share of the L2 holds ([`raster_group`]) and its full tiles' steps one straight stretch.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            qs.len() >= n_experts * rows * 8 * blocks,
+            wd.len() >= n_experts * rows * blocks,
+            2 * steps >= blocks,
+            q.len() >= act_cols * 16 * steps,
+            d.len() >= act_cols * 2 * steps,
+            cols.len() >= n_slots,
+            tiles.len() >= 2 * max_tiles,
+            n_tiles.len() >= 2,
+            y.len() >= n_slots * rows
+        )
+    )]
+    pub fn gemm_q8_0p_slab_raster(
+        qs: &[u32],
+        wd: &[u16],
+        q: &[u32],
+        d: &[f32],
+        s: &[i32],
+        cols: &[u32],
+        tiles: &[u32],
+        n_tiles: &[u32],
+        n_experts: u32,
+        rows: u32,
+        blocks: u32,
+        steps: u32,
+        act_cols: u32,
+        n_slots: u32,
+        max_tiles: u32,
+        slot_div: u32,
+        row_tiles: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        gemm32_block!(
+            wt: slab(qs, wd),
+            mins: false,
+            epi: straight,
+            params: (q, d, s, cols, tiles, n_tiles, n_experts, rows, blocks, steps, act_cols,
+                n_slots, max_tiles, slot_div, row_tiles, y),
+        );
+    }
+
+    /// [`gemm_q8_0p_slab_raster`] storing each output as its f16 bits, the F32 output
+    /// rounded to nearest even (`F16Cell`), a refused slot's as a NaN:
+    /// the same walk, so each cell is the F32 entry's rounded.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            qs.len() >= n_experts * rows * 8 * blocks,
+            wd.len() >= n_experts * rows * blocks,
+            2 * steps >= blocks,
+            q.len() >= act_cols * 16 * steps,
+            d.len() >= act_cols * 2 * steps,
+            cols.len() >= n_slots,
+            tiles.len() >= 2 * max_tiles,
+            n_tiles.len() >= 2,
+            y.len() >= n_slots * rows
+        )
+    )]
+    pub fn gemm_q8_0p_slab_f16(
+        qs: &[u32],
+        wd: &[u16],
+        q: &[u32],
+        d: &[f32],
+        s: &[i32],
+        cols: &[u32],
+        tiles: &[u32],
+        n_tiles: &[u32],
+        n_experts: u32,
+        rows: u32,
+        blocks: u32,
+        steps: u32,
+        act_cols: u32,
+        n_slots: u32,
+        max_tiles: u32,
+        slot_div: u32,
+        row_tiles: u32,
+        y: DisjointSlice<u16>,
+    ) {
+        let mut y = F16Out(y);
+        gemm32_block!(
+            wt: slab(qs, wd),
+            mins: false,
+            epi: straight,
             params: (q, d, s, cols, tiles, n_tiles, n_experts, rows, blocks, steps, act_cols,
                 n_slots, max_tiles, slot_div, row_tiles, y),
         );
@@ -2523,6 +2630,8 @@ pub struct Gemm32Kernels {
     pub(super) mx8: super::mxfp8gemm::Mxfp8GemmKernels,
     /// One wave of `gemm_q8_0p_slab` on the card ([`q8_0p_wave`]).
     pub(super) q8_0p_wave: u32,
+    /// A wide Q8_0 stack goes in groups of tiles ([`Gemm32Kernels::load_in_groups`]).
+    pub(super) groups: bool,
 }
 
 impl Gemm32Kernels {
@@ -2536,9 +2645,26 @@ impl Gemm32Kernels {
             module,
             mx8: super::mxfp8gemm::Mxfp8GemmKernels::load(ctx)?,
             q8_0p_wave,
+            groups: false,
             #[cfg(bloomery_nvfp4_mma)]
             native: super::nvfp4mma::Kernels::load(ctx)?,
         })
+    }
+
+    /// [`Gemm32Kernels::load`] for a caller whose products are of matrices larger than the L2, in the order
+    /// of [`GemmKernels::load_in_groups`]: the Q8_0 planes' slab entry with groups by the activations' bytes,
+    /// `gemm_q8_0p_slab_raster`, on an integrated device; the common entries on any other. The same bits.
+    ///
+    /// [`GemmKernels::load_in_groups`]: super::GemmKernels::load_in_groups
+    pub fn load_in_groups(ctx: &Arc<CudaContext>) -> Result<Gemm32Kernels, GpuError> {
+        Ok(Gemm32Kernels::load(ctx)?.in_groups(crate::reads_once(ctx)?))
+    }
+
+    /// The handle with [`Gemm32Kernels::load_in_groups`]'s order named, whatever the device: a gate's or a
+    /// bench's.
+    #[must_use]
+    pub fn in_groups(self, groups: bool) -> Gemm32Kernels {
+        Gemm32Kernels { groups, ..self }
     }
 }
 

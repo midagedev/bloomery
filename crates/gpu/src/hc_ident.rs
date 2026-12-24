@@ -59,7 +59,7 @@ const RED: usize = (MIX + 1) * RMS_WARPS;
 
 /// `1/(1 + e^(−v))`, the exponential in f64 rounded once.
 #[inline(always)]
-fn sigmoid_rn(v: f32) -> f32 {
+pub(crate) fn sigmoid_rn(v: f32) -> f32 {
     let e = f64::from(-v).exp() as f32;
     div_rn_f32(1.0, add_rn_f32(1.0, e))
 }
@@ -244,7 +244,7 @@ unsafe fn partials<const ROWS: usize>(
 ///
 /// Every slot of `r` was written and published by a barrier.
 #[inline(always)]
-unsafe fn tree(red: *const f32, r: usize) -> f32 {
+pub(crate) unsafe fn tree(red: *const f32, r: usize) -> f32 {
     // SAFETY: r·RMS_WARPS + 7 < RED by this function's contract.
     let sums = unsafe {
         [
