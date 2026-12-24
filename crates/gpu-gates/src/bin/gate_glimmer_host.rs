@@ -59,8 +59,8 @@ mod gate {
         GateError, RefManifest, bits_equal, data_dir, ref_tensor_logical_in, verdict,
     };
     use bloomery_gpu_glimmer::{
-        GlimmerBody, GlimmerModel, HostHead, PASS_ROWS, PrefillMode, STREAM_ROWS, TapKind,
-        attach_host, attach_pass, attach_stream, host, prefill_inputs, prompt, prompt_tapped,
+        GlimmerBody, GlimmerModel, HostHead, PassShape, STREAM_ROWS, TapKind, attach_host,
+        attach_pass_shaped, attach_stream, host, prefill_inputs_shaped, prompt, prompt_tapped,
         seq_mark, seq_prompt_end, seq_resume_prefix, seq_save, set_draft_taps, set_prompt_arms,
         set_taps, stream_bytes, take_taps,
     };
@@ -208,7 +208,9 @@ mod gate {
         };
         let mut inputs = plan_inputs(&file)?;
         inputs.room = (PLAN_ROOM, HostRead::Given);
-        let inputs = prefill_inputs(inputs, PrefillMode::Batch, PASS_ROWS)?;
+        // What a load of a GGUF serves with nothing set, and the only width a load with host layers takes.
+        let pass = PassShape::SPLIT;
+        let inputs = prefill_inputs_shaped(inputs, pass)?;
         let reserve = inputs.prompt_reserve + stream;
         let inputs = inputs.with_prompt_reserve(reserve);
         let mut machine = gate_card::plan_gate(inputs.model.layers);
@@ -219,7 +221,7 @@ mod gate {
         if on_host > 0 {
             attach_host(&mut m, HostHead::open(split_of(path)?, on_host)?)?;
         }
-        attach_pass(&mut m, &inputs)?;
+        attach_pass_shaped(&mut m, &inputs, pass)?;
         tiles(&mut m, false)?;
         println!(
             "{NAME}: {on_host} layers on the host, {} on the card, resident {} bytes",
@@ -231,7 +233,7 @@ mod gate {
 
     /// A unit's attention on the tensor cores, or a row at a time.
     fn tiles(m: &mut GlimmerModel, on: bool) -> Result<(), GateError> {
-        set_prompt_arms(m, None, Some(on))?;
+        set_prompt_arms(m, None, Some(on), None)?;
         Ok(())
     }
 
