@@ -1,0 +1,52 @@
+# The levers of Glimmer's prompt pass against the served pass, one binary, on one RTX 5090 with the NVFP4 folder. Every arm but the first sets levers; unset
+# is the served pass (BLOOMERY_PASS_MLP=split, BLOOMERY_PASS_ROWS=512, BLOOMERY_PASS_JOIN=split).
+#   off       unset
+#   mlp       BLOOMERY_PASS_MLP=fused
+#   rows      BLOOMERY_PASS_ROWS=2048
+#   join      BLOOMERY_PASS_JOIN=fused
+#   all       BLOOMERY_PASS_MLP=fused,BLOOMERY_PASS_ROWS=2048,BLOOMERY_PASS_JOIN=fused
+# Decomposition [derived from the measured 273, 560 and 2,408 ms at 2,048, 4,096 and 16,384 ids]: ms a prompt saves
+#   ids       mlp       rows       join      all                      tok/s of all
+#   2,048     6-23      31-43      7-12      44-78     -> 195-229      8,940-10,500
+#   4,096     12-47     62-87      15-25     89-159    -> 401-471      8,700-10,210
+#   16,384    47-186    250-350    60-100    357-636   -> 1,772-2,051  7,990-9,250
+# mlp: the gate and up read each weight byte once a unit (224 MB a layer with the down's) where two launches and a SwiGLU between them run today.
+# rows: a quarter of the launches, so a quarter of the waits for each launch's last blocks (the down's 416 blocks are 1.22 waves of 340).
+# join: one launch a sub-layer for three, the normed row never in the card's memory.
+# One serial stream, no host or PCIe work in the pass: the wall is the sum of the launches, no term sits under another's shadow. Those terms sum to ~400 of
+# the 560 ms at 4,096: a kernel census (tools/ref/nsys-serve.sh) beside the A/B names the rest.
+kind: ab
+question: is the prompt rate of the three levers together the sum of their derived terms?
+term: prompt tok/s @ n=4096 (timings.prompt_per_second), RTX 5090, the NVFP4 folder, greedy, no draft, serving-default ctx, arm all against arm off; beside
+  it the single levers at 4,096 and arms off and all at 2,048 and 16,384 ids
+unit: %
+predict: 19..40
+rounds: 3
+sd: 0.6 % AGENTS.md's ruler, the default; the arms' scatter is read off the rows
+condition: the lease held with this card and the card empty before; the binary started once before the lease so no kernel compile falls in a row; every request
+  answers with prompt_n = D and cache_n 0; the arms' plans print their own prompt reserve (rows and all hold other bytes than off) and one context
+decide-in: the levers that gain alone become the defaults, one gate run each with the default flipped
+decide-below: read the single-lever rows: a lever under its own band is dropped, and the census names where the 560 ms sit before another kernel is written
+decide-above: the launches' waits were longer than derived: read rows alone, and price 4,096-row units where the window rings allow them
+# Outcome (2026-12-24, lead's sitting, one lease of 194 s, 3 rounds x 2 requests an arm, arms rotated; RTX 5090, --ctx-size 40960; bloomery-serve sha256
+# cde04fb2208e; prompts of 2,210, 4,258 and 16,546 ids with the chat template). tok/s, mean [min..max]:
+#   arm    2,048                  4,096                  16,384                 at 4,096   ms saved of 2,210 / 4,258 / 16,546 ids [derived from the rates]
+#   off    7,207.5 [7195..7229]   7,099.2 [7087..7123]   6,690.9 [6677..6713]              306.6 / 599.8 / 2,472.9 ms in all
+#   mlp    8,444.1 [8428..8464]   8,273.6 [8254..8295]   7,705.4 [7688..7724]   +16.5 %    44.9 / 85.1 / 325.6
+#   rows   7,805.5 [7798..7816]   7,699.2 [7693..7708]   7,283.4 [7276..7293]   +8.5 %     23.5 / 46.7 / 201.2
+#   join   7,298.2 [7295..7302]   7,184.0 [7180..7188]   6,762.9 [6758..6768]   +1.2 %     3.8 / 7.1 / 26.3
+#   all    9,313.2 [9308..9321]   9,140.4 [9136..9148]   8,532.9 [8523..8544]   +28.8 %    69.3 / 133.9 / 533.8
+# The term, all against off at 4,096, is inside its band; its parts are not where they were derived. mlp saved about twice the top of its band: the split
+#   gate, up and SwiGLU cost ~200 us a layer and 512 rows more than the fused launch, not 28-112. rows saved three quarters of its band's low end, join a third of
+#   its own: a launch's wait for its last blocks and the f32 rows between a join and its norm are cheaper than derived. The three together save 96 % of the
+#   sum of the three alone.
+# Decision (the lead's): all three are the unset words where the load can run them, a GGUF stays as it is. The off arm is now BLOOMERY_PASS_MLP=split,
+#   BLOOMERY_PASS_ROWS=512,BLOOMERY_PASS_JOIN=split. join changes no value, and rows none but the last 1 to 47 rows of a prompt whose last unit holds more than
+#   512 rows and ends that far past a multiple of 512 (gate_glimmer_body's tail_517); what mlp changes, and the bar it missed, is in glimc-kld.card.
+# Final (2026-12-24, the server with the words unset, sha256 a0226a8ff257, one lease of 396 s, 3 rounds x 2 requests an arm; RTX 5090, --ctx-size 40960). tok/s,
+#   mean [min..max], old = the three words set to the old launches, new = unset; "+ draft" = with the DFlash 2 assistant:
+#   arm          2,048                  4,096                  16,384
+#   old          7,181.1 [7165..7210]   7,067.1 [7043..7102]   6,660.7 [6641..6694]
+#   new          9,264.5 [9251..9281]   9,089.7 [9076..9108]   8,489.8 [8481..8504]
+#   old + draft  5,131.1 [5113..5141]   5,731.5 [5723..5740]   6,275.6 [6272..6281]
+#   new + draft  6,086.3 [6061..6120]   6,989.2 [6970..7005]   7,905.4 [7903..7907]

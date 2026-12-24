@@ -101,6 +101,19 @@ pub(super) struct ColsForm {
     pub(super) of: Option<(u64, usize)>,
 }
 
+/// [`Gemm32Kernels::enqueue_gated_join_rms32`]'s rows: the gated join with its branch and residual, the next norm's gain and
+/// epsilon, the row count, the fault sink and the joined rows' output.
+pub struct JoinNorm32Args<'a> {
+    pub join: &'a crate::elem::GatedJoin,
+    pub branch: &'a DeviceBuffer<f32>,
+    pub residual: &'a DeviceBuffer<f32>,
+    pub next_gain: &'a DeviceBuffer<f32>,
+    pub norm_eps: f32,
+    pub m: usize,
+    pub fault: FaultSink,
+    pub y: &'a mut DeviceBuffer<f32>,
+}
+
 impl GemmAct32 {
     /// Scratch for `cols` (1..=[`GEMM_MAX_SLOTS`]) columns of `k` values, `k`
     /// a positive multiple of 32 up to the quantizer's cap. Load-time only.
@@ -744,6 +757,67 @@ impl Gemm32Kernels {
             stream, &prep, x, m, blocks, groups, steps, &mut act.q, &mut act.d, &mut act.s, fault,
         )?;
         act.fill(n_cols);
+        Ok(())
+    }
+
+    /// Whether [`Gemm32Kernels::enqueue_gated_join_rms32`] writes `act`: a build and a scratch with the native FP4 columns
+    /// (one that has them parked holds none), at a K the launch keeps in shared memory.
+    #[must_use]
+    pub fn joins_into(act: &GemmAct32) -> bool {
+        #[cfg(bloomery_nvfp4_mma)]
+        {
+            act.native.is_some() && act.k.is_multiple_of(64) && act.k <= crate::elem::RMS_NARROW_K
+        }
+        #[cfg(not(bloomery_nvfp4_mma))]
+        {
+            let _ = act;
+            false
+        }
+    }
+
+    /// Enqueue one launch for a sub-layer's gated residual join and the next sub-layer's norm and quantizer: `a.y` as
+    /// `ElemKernels::enqueue_gated_join` writes it and `act`'s first `a.m` columns as `ElemKernels::enqueue_rms_norm` of `a.y`
+    /// and [`Gemm32Kernels::enqueue_quantize_gemm32`] of its rows leave them, bit for bit; the normed rows are written nowhere.
+    /// Refused by name: a scratch [`Gemm32Kernels::joins_into`] does not take, and rows shorter than `a.m` columns.
+    /// Asynchronous, allocation-free, capturable.
+    pub fn enqueue_gated_join_rms32(
+        &self,
+        stream: &CudaStream,
+        a: JoinNorm32Args<'_>,
+        act: &mut GemmAct32,
+    ) -> Result<(), GpuError> {
+        let what = "Gemm32Kernels::enqueue_gated_join_rms32";
+        let (k, n) = (act.k, a.m);
+        let (_, m, ..) = act.input_launch(what, n)?;
+        if !Self::joins_into(act) || a.join.width() != k {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "a join {} wide into columns of {k} values; it takes the native FP4 columns of a build that has them, at \
+                     one width of whole 64-value steps up to {}",
+                    a.join.width(),
+                    crate::elem::RMS_NARROW_K
+                ),
+            ));
+        }
+        for (name, len, need) in [
+            ("branch", a.branch.len(), n * k),
+            ("residual", a.residual.len(), n * k),
+            ("next_gain", a.next_gain.len(), k),
+            ("y", a.y.len(), n * k),
+        ] {
+            if len < need {
+                return Err(GpuError::shape(
+                    what,
+                    format!("{name}.len() {len}; {n} rows of {k} need {need}"),
+                ));
+            }
+        }
+        #[cfg(bloomery_nvfp4_mma)]
+        self.native.join_norm(stream, a, m, act)?;
+        #[cfg(not(bloomery_nvfp4_mma))]
+        let _ = (stream, m);
+        act.fill(n);
         Ok(())
     }
 

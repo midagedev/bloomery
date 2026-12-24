@@ -223,6 +223,9 @@ generate_ds41 gap_coop_sync 0 0
 generate_ds41 gap_plain 0 0
 # PIN(2026-12-19): gate_up_nvfp4_mma's PTX moved (G4b: the shared walk macro takes an L2-prefetch switch, off here); 0/0 is the sm_120a scan's, not yet scanned on sm_121a (the walk sat at 16 B spill / 8 B jit_local in earlier forms: scan on GB10 before trusting this row).
 generate_ds41 gate_up_nvfp4_mma 0 0
+# PIN(2026-12-24): gate_up_nvfp4_mma_dense and gated_join_rms_nvfp4_32 (crates/gpu/src/gemm/nvfp4mma.rs) at 0/0 [derived: the sm_120a scan's reading; not scanned on sm_121a].
+generate_ds41 gate_up_nvfp4_mma_dense 0 0
+generate_ds41 gated_join_rms_nvfp4_32 0 0
 generate_ds41 gate_up_swiglu_q3k 0 0
 generate_ds41 gather_pairs 0 0
 generate_ds41 gdn_carry_keep 0 0

@@ -33,6 +33,22 @@
 //! - `rollback_reach`: a turn of [`WRAP_IDS`] ids, rolled back [`REACH`] positions (the ring's whole reach), continued by steps and
 //!   by a pass on ids other than the ones it wrote there, against a fresh run of the same ids within [`WALK_BAND`]; one position
 //!   deeper is refused by name, the body standing where it did.
+//! - `fused_is_split_<set>`: the served pass with its dense blocks through the one gate and up launch (`BLOOMERY_PASS_MLP`)
+//!   against the served pass on the split launches within [`FUSED_BAND`], the launch's two block orders bit for bit, its
+//!   launches counted.
+//! - `wide_unit_<set>_<arm>`, `wide_unit_bytes_<arm>`: units of 2,048 rows (`BLOOMERY_PASS_ROWS`) against units of 512 bit for
+//!   bit on each served arm, over a prompt of one unit and a tail and one whose second unit wraps the window ring; the wide
+//!   pass's bytes within its plan.
+//! - `joined_norm_<set>_<arm>`: the served prompt's joins, norms and FP4 roundings one launch each (`BLOOMERY_PASS_JOIN`) against
+//!   three, its logits rows and the steps' after it bit for bit, the launches counted.
+//! - `short_tail_verify`: on the fused units of 2,048, a prompt of one unit and 5 rows, three steps and a verify of
+//!   [`VERIFY_ROWS`] rows, against units of 512: every logits row, id and verify row bit for bit.
+//! - `tail_517`: a prompt of 517 ids, one unit of 517 rows against one of 512 and one of 5: the first 512 positions' rows bit
+//!   for bit, the last five and the logits within [`TAIL_BAND`].
+//! - `tapped_chunks`: a tapped prompt on units of 2,048 hands its sink at most [`PASS_ROWS`] rows a call, contiguous, the rows
+//!   of the units of 512 bit for bit.
+//! - `cut_to_context`: the served fused shape on a load of 512 positions starts, its pass within the reserve, and serves a
+//!   prompt and the steps after it bit for bit with the load of [`CTX`] positions.
 //! - `narrow_is_wide_<set>`: the steps walk (the attention projections of a one-row step on the gemv) against the steps walk with
 //!   the wide arm, within [`NARROW_BAND`], with the gemv arm held by the scratch, and with no row bit for bit the same past the
 //!   first attention site: the rows the two arms may hold identical are the embedding norm's and layer 0's attention pre-norm
@@ -76,8 +92,11 @@
 //!   of the walk are counted: every unit of 48 rows or more at every layer, and no other. Mutants: the kernel handed the
 //!   store's rows for its window; `enqueue_attention_tiles` refusing a windowed layer (the count alone sees it).
 //!   `gguf_tiles_is_steps_d` is the same clause on the GGUF cut's set d.
-//! - `unset_arms`, `gguf_unset_arms`: what a load serves with both levers unset (`set_prompt_arms`): the folder's FP4 rows where the
-//!   build has the product and the tensor-core attention; the GGUF cut's 8-bit rows, with the reason, and the tensor-core attention.
+//! - `unset_arms`, `gguf_unset_arms`: what a load serves with the pass's levers unset (`set_prompt_arms`, `PassShape::served`): on
+//!   the folder FP4 rows, the joined norm launch and units of [`PASS_ROWS_MAX`] rows through the fused gate and up launch where the
+//!   build has the product and the card is not an integrated one (else 512 rows on the split launches), and the tensor-core
+//!   attention; on the GGUF cut 8-bit rows and split joins, each with its reason, units
+//!   of 512 rows on the split launches, and the tensor-core attention.
 //!   A body with no prompt pass yet takes neither and refuses a named one, or the load stops.
 //! - `gguf_fp4_refused`: `set_attention_fp4(true)` on the GGUF cut, whose Q4_K projections have no FP4 rows, is refused by name.
 //! - `graph_is_eager`: the captured step (the graph the seat and the timed row replay, taps off) from position 0 over set a's ids,
@@ -169,13 +188,16 @@ mod gate_card;
 mod gate {
     use crate::gate_card;
     use bloomery_gpu::folder::{Folder, Model};
+    use bloomery_gpu::gemm::BlockOrder;
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_gates::{GateError, RefManifest, data_dir, ref_tensor_logical_in, verdict};
     use bloomery_gpu_glimmer::{
-        GlimmerBody, GlimmerModel, PASS_ROWS, PrefillMode, Tap, TapKind, VERIFY_ROWS, attach_pass,
-        attention_narrow_held, attention_take_arm_sites, pass_take_arm_sites, pass_take_ffn_w4a16,
-        prefill_inputs, prompt, prompt_steps, rows_wide, set_attention_fp4, set_attention_narrow,
-        set_attention_tiles, set_prompt_arms, set_rows_exact, set_taps, take_taps,
+        DenseArm, GlimmerBody, GlimmerModel, PASS_ROWS, PASS_ROWS_MAX, PassShape, Tap, TapKind,
+        VERIFY_ROWS, attach_pass_shaped, attention_narrow_held, attention_take_arm_sites,
+        draft_tap_width, pass_take_arm_sites, pass_take_ffn_fused, pass_take_ffn_w4a16,
+        pass_take_joins, prefill_inputs_shaped, prompt, prompt_steps, prompt_tapped, rows_wide,
+        set_attention_fp4, set_attention_narrow, set_attention_tiles, set_draft_taps,
+        set_pass_dense, set_pass_join, set_prompt_arms, set_rows_exact, set_taps, take_taps,
     };
     use gguf::Split;
     use model::arch::glimmer::place::{PlanInputs, plan_inputs};
@@ -324,6 +346,11 @@ mod gate {
     /// attended row, which flips 8-bit codes at the sites after it. A walk that drops its window is past the band on all three,
     /// 4.722e-2, 4.991e-2 and 3.314e-2 [measured].
     const TILE_BAND: f64 = 2.5e-2;
+    /// The fused gate and up launch's walk against the split launches' ([`fused_clause`]): both round one set of 8-bit SwiGLU
+    /// rows to FP4, under scales on other grids, so two served walks differ by two FP4 roundings of the down's rows and no
+    /// more, within the served walk's own distance from the steps ([`SERVED_BAND`]): 1.037e-1, 9.120e-2, 1.145e-1 and
+    /// 1.406e-1 on sets a to d [measured].
+    const FUSED_BAND: f64 = SERVED_BAND;
 
     /// The attention launches on the tensor cores of a prompt of `rows` ids fed as units of `unit` over `layers` layers: one a
     /// layer and unit of at least [`TILE_ROWS`].
@@ -562,45 +589,59 @@ mod gate {
     }
 
     /// The plan's inputs of a file's header: the room, and the pass's bytes as the prompt reserve.
-    fn plan_of(header: &Split) -> Result<PlanInputs, GateError> {
+    fn plan_of(header: &Split, shape: PassShape) -> Result<PlanInputs, GateError> {
         let mut inputs = plan_inputs(header)?;
         inputs.room = (PLAN_ROOM, HostRead::Given);
-        Ok(prefill_inputs(inputs, PrefillMode::Batch, PASS_ROWS)?)
+        Ok(prefill_inputs_shaped(inputs, shape)?)
     }
 
-    /// `file` placed on the gate's card at [`CTX`] positions under `inputs`, the pass made.
+    /// `file` placed on the gate's card at `ctx` positions under `inputs`, the pass made as `shape` says.
     fn load(
         inputs: PlanInputs,
         file: impl Into<Model>,
+        (shape, ctx): (PassShape, usize),
     ) -> Result<(GlimmerModel, PlanInputs), GateError> {
         let levers = bloomery_levers::at_main(&[])?;
         gate_card::init()?;
         let mut machine = gate_card::plan_gate(inputs.model.layers);
         workstation::token_on_stage(&mut machine);
         let place = PlanLevers::from_levers(&levers)?;
-        let plan = inputs.plan(&machine, CTX as u64, &place)?;
+        let plan = inputs.plan(&machine, ctx as u64, &place)?;
         let mut m = GlimmerBody::open_placed(file, &plan, &inputs, 0, levers.host())?;
         // No pass yet: unset, the steps' arms; a named one is refused.
-        let bare = set_prompt_arms(&mut m, None, None)?;
-        let taken = [(Some(true), None), (None, Some(true))]
+        let bare = set_prompt_arms(&mut m, None, None, None)?;
+        let on = Some(true);
+        let taken = [(on, None, None), (None, on, None), (None, None, on)]
             .into_iter()
-            .any(|(fp4, tiles)| set_prompt_arms(&mut m, fp4, tiles).is_ok());
-        if bare.fp4 || bare.tiles || taken {
+            .any(|(fp4, tiles, join)| set_prompt_arms(&mut m, fp4, tiles, join).is_ok());
+        if bare.fp4 || bare.tiles || bare.join || taken {
             return Err(format!(
                 "a body with no prompt pass took a pass's arms: unset {bare:?}, a named one taken {taken}"
             )
             .into());
         }
-        attach_pass(&mut m, &inputs)?;
+        attach_pass_shaped(&mut m, &inputs, shape)?;
         // Every walk clause holds a unit's rows to the step's arms; the served walk turns the wide arms on for itself.
         set_rows_exact(&mut m, true)?;
         Ok((m, inputs))
     }
 
-    fn open(folder_path: &Path) -> Result<(GlimmerModel, PlanInputs), GateError> {
+    fn open(folder_path: &Path, shape: PassShape) -> Result<(GlimmerModel, PlanInputs), GateError> {
+        open_at(folder_path, shape, CTX)
+    }
+
+    fn open_at(
+        folder_path: &Path,
+        shape: PassShape,
+        ctx: usize,
+    ) -> Result<(GlimmerModel, PlanInputs), GateError> {
         let opened = bloomery_gpu_gates::model_file::open_folder(folder_path)?;
-        let inputs = plan_of(&opened.header)?;
-        load(inputs, Folder::new(opened.header, opened.source))
+        let inputs = plan_of(&opened.header, shape)?;
+        load(
+            inputs,
+            Folder::new(opened.header, opened.source),
+            (shape, ctx),
+        )
     }
 
     /// Meta's Q4_K file's cut under the fixture root ([`GGUF_CUT_DIR`]), or a named refusal where it is not there.
@@ -621,8 +662,8 @@ mod gate {
 
     fn open_gguf(path: &Path) -> Result<(GlimmerModel, PlanInputs), GateError> {
         let split = Split::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let inputs = plan_of(&split)?;
-        load(inputs, split)
+        let inputs = plan_of(&split, PassShape::SPLIT)?;
+        load(inputs, split, (PassShape::SPLIT, CTX))
     }
 
     /// Feed `ids` from position 0 on a reset model: the steps one id each, or the pass over the first `prompt` ids then steps;
@@ -1093,14 +1134,21 @@ mod gate {
                 .as_ref()
                 .is_some_and(|e| e.contains("BLOOMERY_PROJ_ACT=fp4")),
         );
-        let arms = set_prompt_arms(g, None, None)?;
+        let arms = set_prompt_arms(g, None, None, None)?;
+        let served = PassShape::served(inputs, None, None)?;
         check(
             ok,
             "gguf_unset_arms",
-            &format!("{arms:?}"),
-            !arms.fp4 && arms.fp4_fallback.is_some() && arms.tiles && arms.tiles_fallback.is_none(),
+            &format!("{arms:?}, {served:?}"),
+            !arms.fp4
+                && arms.fp4_fallback.is_some()
+                && arms.tiles
+                && arms.tiles_fallback.is_none()
+                && !arms.join
+                && arms.join_fallback.is_some()
+                && served == PassShape::SPLIT,
         );
-        set_prompt_arms(g, Some(false), Some(false))?;
+        set_prompt_arms(g, Some(false), Some(false), Some(false))?;
         for set in lcpp_sets::SETS {
             let dir = data_dir().join(set);
             LCPP.check_set(&dir)?;
@@ -1294,6 +1342,525 @@ mod gate {
         Ok(())
     }
 
+    /// The units of a prompt of `prompt` ids, `unit` rows a unit, that run past a verify's rows: those whose dense block
+    /// takes the wide arm's GEMMs.
+    fn dense_units(prompt: usize, unit: usize) -> u64 {
+        (prompt / unit + usize::from(prompt % unit > VERIFY_ROWS)) as u64
+    }
+
+    /// The fused gate and up launch: one a layer of every unit past a verify's rows (`want`) in the two fused walks and none
+    /// in the others; its rows against the split launches' within [`FUSED_BAND`], moved where it ran (the two round the
+    /// SwiGLU under other scales); and its two block orders bit for bit.
+    fn fused_clause(
+        ok: &mut bool,
+        set: &str,
+        (split, rows, tiles): (&Fed, &Fed, &Fed),
+        runs: &[u64],
+        want: u64,
+    ) {
+        let want = if bloomery_gpu::NATIVE_FP4 { want } else { 0 };
+        let (worst, same, total) = walk_distance(split, rows);
+        let (order_worst, order_same, order_total) = walk_distance(rows, tiles);
+        check(
+            ok,
+            &format!("fused_is_split_{set}"),
+            &format!(
+                "{same}/{total} tap rows bit for bit, worst distance {worst:.3e} with the logits (band {FUSED_BAND:.1e}); \
+                 the two block orders {order_same}/{order_total} rows bit for bit; fused launches {runs:?}, {want} a fused walk"
+            ),
+            total > 0
+                && worst < FUSED_BAND
+                && (worst > 0.0) == (want > 0)
+                && order_same == order_total
+                && order_worst == 0.0
+                && runs[..8].iter().all(|&n| n == 0)
+                && runs[8..] == [want, want],
+        );
+    }
+
+    /// A served prompt the unit-width clause runs on loads of two widths: its ids, the prompt's length and the first tapped
+    /// position.
+    struct ServedCase<'a> {
+        name: &'a str,
+        ids: &'a [u32],
+        prompt: usize,
+        from: u32,
+    }
+
+    /// `case` as a prompt served with `fast` (FP4 rows and the tensor-core attention; off, 8-bit rows and the attention a row at
+    /// a time) and `dense`, then its tail by steps.
+    fn feed_served(
+        m: &mut GlimmerModel,
+        health: &mut Health,
+        case: &ServedCase<'_>,
+        (fast, dense): (bool, DenseArm),
+        dims: (usize, usize),
+    ) -> Result<Fed, GateError> {
+        m.set_mode(StepMode::Eager);
+        set_attention_narrow(m, true)?;
+        set_rows_exact(m, false)?;
+        set_attention_fp4(m, fast && bloomery_gpu::NATIVE_FP4)?;
+        set_attention_tiles(m, fast)?;
+        set_pass_dense(m, dense)?;
+        pass_take_ffn_fused(m)?;
+        feed(
+            m,
+            health,
+            case.ids,
+            (case.prompt, case.from, &[0, 1, 2, 3]),
+            Walk::Pass,
+            dims,
+        )
+    }
+
+    /// `case`'s logits rows from the prompt's last position on with no tap armed, which is how a prompt is served: an armed tap
+    /// reads the normed rows a joined norm launch never writes.
+    fn served_logits(
+        m: &mut GlimmerModel,
+        case: &ServedCase<'_>,
+        vocab: usize,
+    ) -> Result<Vec<Vec<f32>>, GateError> {
+        m.reset()?;
+        set_taps(m, false, (&[], 0))?;
+        let mut rows = Vec::new();
+        let mut row = |m: &mut GlimmerModel| -> Result<(), GateError> {
+            let mut r = vec![0.0f32; vocab];
+            m.logits_into(&mut r)?;
+            rows.push(r);
+            Ok(())
+        };
+        prompt(m, &case.ids[..case.prompt])?;
+        row(m)?;
+        for &id in &case.ids[case.prompt..] {
+            m.step(&[id])?;
+            row(m)?;
+        }
+        Ok(rows)
+    }
+
+    /// `joined_norm_<set>_<arm>`: the served prompt with each join, norm and FP4 rounding one launch (`BLOOMERY_PASS_JOIN`)
+    /// against the three launches: every logits row from the prompt's last on bit for bit (the steps after the prompt read
+    /// every key the pass left), and the launches counted, one a sub-layer of every unit past a verify's rows but the last
+    /// layer's block, whose join feeds the head.
+    fn joined_norms(
+        ok: &mut bool,
+        m: &mut GlimmerModel,
+        cases: &[ServedCase<'_>],
+        (vocab, layers): (usize, usize),
+    ) -> Result<(), GateError> {
+        if !bloomery_gpu::NATIVE_FP4 {
+            let refused = set_pass_join(m, true).is_err();
+            check(
+                ok,
+                "joined_norm_refused",
+                "a build without the native FP4 product",
+                refused,
+            );
+            return Ok(());
+        }
+        let unit = m.body(NAME)?.pass().map_or(1, |p| p.rows());
+        m.set_mode(StepMode::Eager);
+        set_attention_narrow(m, true)?;
+        set_rows_exact(m, false)?;
+        set_attention_tiles(m, true)?;
+        for (word, fp4, dense) in [
+            ("split", true, DenseArm::Split),
+            ("fused", true, DenseArm::Fused(BlockOrder::Rows)),
+            ("q8", false, DenseArm::Split),
+        ] {
+            set_attention_fp4(m, fp4)?;
+            set_pass_dense(m, dense)?;
+            for case in cases {
+                set_pass_join(m, false)?;
+                pass_take_joins(m)?;
+                let apart = served_logits(m, case, vocab)?;
+                let none = pass_take_joins(m)?;
+                set_pass_join(m, true)?;
+                let joined = served_logits(m, case, vocab)?;
+                let runs = pass_take_joins(m)?;
+                let a_unit = if fp4 { 2 * layers - 1 } else { layers };
+                let want = dense_units(case.prompt, unit) * a_unit as u64;
+                let same = apart
+                    .iter()
+                    .zip(&joined)
+                    .filter(|(a, b)| a.iter().zip(*b).all(|(x, y)| x.to_bits() == y.to_bits()))
+                    .count();
+                check(
+                    ok,
+                    &format!("joined_norm_{}_{word}", case.name),
+                    &format!(
+                        "{} prompt ids, {same}/{} logits rows bit for bit with the split launches, joined launches {runs}/{want}, \
+                         {none} split",
+                        case.prompt,
+                        apart.len()
+                    ),
+                    same == apart.len() && same == joined.len() && runs == want && none == 0,
+                );
+            }
+        }
+        set_pass_join(m, false)?;
+        set_rows_exact(m, true)?;
+        set_attention_fp4(m, false)?;
+        set_attention_tiles(m, false)?;
+        set_pass_dense(m, DenseArm::Split)?;
+        Ok(())
+    }
+
+    /// `wide_unit_<set>_<arm>`: units of [`PASS_ROWS_MAX`] rows against units of [`PASS_ROWS`], each served arm on both. A
+    /// column of a GEMM is its own, and a wide unit's attention is appended and attended in the narrow units' chunks (a
+    /// layer without a window, in one of whole key tiles), so every tap row and logits row is the same bit for bit. The fused
+    /// walk's launches are one a layer of each wide unit past a verify's rows. A pass made for the fused launch holds no gate
+    /// and up rows of a unit, so it takes less than the served pass and refuses `split` by name.
+    fn wide_units(
+        ok: &mut bool,
+        health: &mut Health,
+        folder_path: &Path,
+        m: &mut GlimmerModel,
+        cases: &[ServedCase<'_>],
+        dims: (usize, usize),
+    ) -> Result<(), GateError> {
+        let fused = DenseArm::Fused(BlockOrder::Rows);
+        let mut arms = vec![
+            ("split", (true, DenseArm::Split)),
+            ("split_q8", (false, DenseArm::Split)),
+        ];
+        if bloomery_gpu::NATIVE_FP4 {
+            arms.push(("fused", (true, fused)));
+        }
+        let mut narrow = Vec::new();
+        for (_, arm) in &arms {
+            for case in cases {
+                narrow.push(feed_served(m, health, case, *arm, dims)?);
+            }
+        }
+        let served = m.body(NAME)?.pass().map_or(0, |p| p.planned());
+        // The walks after this one hold their rows to the step's arms.
+        set_rows_exact(m, true)?;
+        set_attention_fp4(m, false)?;
+        set_attention_tiles(m, false)?;
+        set_pass_dense(m, DenseArm::Split)?;
+        for dense in [DenseArm::Split, fused] {
+            if !arms.iter().any(|(_, (_, d))| *d == dense) {
+                continue;
+            }
+            let shape = PassShape {
+                rows: PASS_ROWS_MAX,
+                dense,
+            };
+            let (mut wide, inputs) = open(folder_path, shape)?;
+            let (held, planned, unit) = wide
+                .body(NAME)?
+                .pass()
+                .map_or((0, 0, 0), |p| (p.bytes() as u64, p.planned(), p.rows()));
+            let split_refused = set_pass_dense(&mut wide, DenseArm::Split)
+                .is_err_and(|e| e.to_string().contains("BLOOMERY_PASS_MLP=split"));
+            check(
+                ok,
+                &format!("wide_unit_bytes_{}", dense.word()),
+                &format!(
+                    "a pass of {unit} rows a unit holds {held} bytes, planned {planned}, the served pass's plan {served}; split \
+                     refused {split_refused}"
+                ),
+                unit == PASS_ROWS_MAX
+                    && held <= planned
+                    && split_refused == (dense == fused)
+                    && (dense != fused || planned < served),
+            );
+            for (a, (word, arm)) in arms.iter().enumerate() {
+                if arm.1 != dense {
+                    continue;
+                }
+                for (c, case) in cases.iter().enumerate() {
+                    let fed = feed_served(&mut wide, health, case, *arm, dims)?;
+                    let runs = pass_take_ffn_fused(&mut wide)?;
+                    let want = if dense == fused {
+                        dense_units(case.prompt, unit) * inputs.model.layers as u64
+                    } else {
+                        0
+                    };
+                    let (worst, same, total) = walk_distance(&narrow[a * cases.len() + c], &fed);
+                    check(
+                        ok,
+                        &format!("wide_unit_{}_{word}", case.name),
+                        &format!(
+                            "{} prompt ids, {same}/{total} tap rows bit for bit with units of {PASS_ROWS}, worst {worst:.3e} \
+                             with the logits, fused launches {runs}/{want}",
+                            case.prompt
+                        ),
+                        total > 0 && same == total && worst == 0.0 && runs == want,
+                    );
+                }
+            }
+            if dense == fused {
+                let d = cases
+                    .get(1)
+                    .ok_or("the unit-width cases hold no set d")?
+                    .ids;
+                short_tail_verify(ok, (&mut *m, &mut wide), d, dims.0)?;
+                tail_517(ok, health, (&mut *m, &mut wide), d, dims)?;
+                tapped_chunks(ok, (&mut *m, &mut wide), d)?;
+                cut_to_context(ok, folder_path, m, d, dims.0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The served arms of the fused launch: the FP4 rows, the tensor-core attention and the joined launch, on every wide arm.
+    fn served_fused(m: &mut GlimmerModel) -> Result<(), GateError> {
+        m.set_mode(StepMode::Eager);
+        set_attention_narrow(m, true)?;
+        set_rows_exact(m, false)?;
+        set_attention_fp4(m, true)?;
+        set_attention_tiles(m, true)?;
+        set_pass_dense(m, DenseArm::Fused(BlockOrder::Rows))?;
+        set_pass_join(m, true)?;
+        Ok(())
+    }
+
+    /// [`served_fused`]'s arms back off, as the clauses after this one take them; a load made for the fused launch alone, whose
+    /// gate and up rows hold no unit, keeps its dense arm.
+    fn exact_again(m: &mut GlimmerModel) -> Result<(), GateError> {
+        set_pass_join(m, false)?;
+        set_rows_exact(m, true)?;
+        set_attention_fp4(m, false)?;
+        set_attention_tiles(m, false)?;
+        let split_held = m
+            .body(NAME)?
+            .pass()
+            .is_some_and(|p| p.shape().dense == DenseArm::Split);
+        if split_held {
+            set_pass_dense(m, DenseArm::Split)?;
+        }
+        Ok(())
+    }
+
+    fn same_bits(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    /// `short_tail_verify`: set d's first 2,053 ids (a unit of 2,048 rows and one of 5), three steps, then a verify of
+    /// [`VERIFY_ROWS`] rows, on the two loads.
+    fn short_tail_verify(
+        ok: &mut bool,
+        (narrow, wide): (&mut GlimmerModel, &mut GlimmerModel),
+        d: &[u32],
+        vocab: usize,
+    ) -> Result<(), GateError> {
+        const PROMPT: usize = PASS_ROWS_MAX + 5;
+        const STEPS: usize = 3;
+        let case = ServedCase {
+            name: "tail5",
+            ids: d.get(..PROMPT + STEPS).ok_or("set d is short")?,
+            prompt: PROMPT,
+            from: 0,
+        };
+        let next: [u32; VERIFY_ROWS] = d
+            .get(PROMPT + STEPS..PROMPT + STEPS + VERIFY_ROWS)
+            .ok_or("set d is short")?
+            .try_into()?;
+        let run = |m: &mut GlimmerModel| -> Result<_, GateError> {
+            served_fused(m)?;
+            let mut rows = served_logits(m, &case, vocab)?;
+            let ids = m.step_rows::<VERIFY_ROWS>(next)?;
+            rows.extend(m.rows_logits::<VERIFY_ROWS>()?);
+            exact_again(m)?;
+            Ok((rows, ids))
+        };
+        let (want, want_ids) = run(narrow)?;
+        let (got, got_ids) = run(wide)?;
+        let same = want
+            .iter()
+            .zip(&got)
+            .filter(|(a, b)| same_bits(a, b))
+            .count();
+        check(
+            ok,
+            "short_tail_verify",
+            &format!(
+                "{PROMPT} prompt ids, {STEPS} steps and a verify of {VERIFY_ROWS}: {same}/{} logits rows bit for bit with units \
+                 of {PASS_ROWS}, the verify's ids {}",
+                want.len(),
+                if want_ids == got_ids {
+                    "equal"
+                } else {
+                    "differ"
+                }
+            ),
+            same == want.len() && got.len() == want.len() && want_ids == got_ids,
+        );
+        Ok(())
+    }
+
+    /// The relative L2 distance the last five rows of [`tail_517`] may keep from the run that fed them as a unit of their own.
+    // PIN(2026-12-24): [measured, RTX 5090, the fixture cut] 1.112e-1 the worst of the five rows past 512 (116 of their 126
+    // tap and logits rows moved), the rows below 512 bit for bit; the band is 1.35 times over it. What moves them: the 8-bit
+    // activations of the W4A16 BF16 stage against FP4, and the row-at-a-time attention against the tiled one.
+    const TAIL_BAND: f64 = 1.5e-1;
+
+    /// `tail_517`: set d's first 517 ids, a unit of 517 rows against one of 512 and one of 5 whose rows run the W4A16 BF16
+    /// stage and the attention a row at a time. Rows below position 512 bit for bit, the rows past within [`TAIL_BAND`].
+    fn tail_517(
+        ok: &mut bool,
+        health: &mut Health,
+        (narrow, wide): (&mut GlimmerModel, &mut GlimmerModel),
+        d: &[u32],
+        dims: (usize, usize),
+    ) -> Result<(), GateError> {
+        const PROMPT: usize = PASS_ROWS + 5;
+        let case = ServedCase {
+            name: "t517",
+            ids: d.get(..PROMPT).ok_or("set d is short")?,
+            prompt: PROMPT,
+            from: (PASS_ROWS - 12) as u32,
+        };
+        let arm = (true, DenseArm::Fused(BlockOrder::Rows));
+        let want = feed_served(narrow, health, &case, arm, dims)?;
+        let got = feed_served(wide, health, &case, arm, dims)?;
+        let (mut head, mut head_same) = (0usize, 0usize);
+        let (mut tail, mut tail_moved, mut worst) = (0usize, 0usize, 0.0f64);
+        for (name, rows) in &want.taps {
+            for (&pos, a) in rows {
+                let Some(b) = got.taps.get(name).and_then(|r| r.get(&pos)) else {
+                    return Err(format!("tail_517: no {name} row at position {pos}").into());
+                };
+                if pos < PASS_ROWS {
+                    head += 1;
+                    head_same += usize::from(same_bits(a, b));
+                } else {
+                    tail += 1;
+                    tail_moved += usize::from(!same_bits(a, b));
+                    worst = worst.max(rel(b, a));
+                }
+            }
+        }
+        for (a, b) in want.logits.iter().zip(&got.logits) {
+            tail += 1;
+            tail_moved += usize::from(!same_bits(a, b));
+            worst = worst.max(rel(b, a));
+        }
+        check(
+            ok,
+            "tail_517",
+            &format!(
+                "{PROMPT} prompt ids: {head_same}/{head} rows below position {PASS_ROWS} bit for bit with units of {PASS_ROWS}, \
+                 {tail_moved}/{tail} rows past it moved, worst {worst:.3e} (band {TAIL_BAND:.1e})"
+            ),
+            head > 0 && head_same == head && tail > 0 && worst < TAIL_BAND,
+        );
+        exact_again(wide)?;
+        exact_again(narrow)?;
+        Ok(())
+    }
+
+    /// A tapped prompt's sink calls, `(first position, rows)` each, and their rows one after another.
+    type Sunk = (Vec<(u32, usize)>, Vec<f32>);
+
+    /// `tapped_chunks`: a tapped prompt of set d's ids, the rows of the last 1,000 positions to the sink: on units of 2,048
+    /// every call holds at most [`PASS_ROWS`] rows, the calls are contiguous, and the rows are those of the units of 512.
+    fn tapped_chunks(
+        ok: &mut bool,
+        (narrow, wide): (&mut GlimmerModel, &mut GlimmerModel),
+        d: &[u32],
+    ) -> Result<(), GateError> {
+        const WINDOW: usize = 1000;
+        const PROMPT: usize = 2200;
+        let ids = d.get(..PROMPT).ok_or("set d is short")?;
+        let tapped = |m: &mut GlimmerModel| -> Result<Sunk, GateError> {
+            served_fused(m)?;
+            set_draft_taps(m, &[1, 2, 3])?;
+            m.reset()?;
+            let width = draft_tap_width(m);
+            let (mut calls, mut rows) = (Vec::new(), Vec::new());
+            prompt_tapped(m, ids, WINDOW, &mut |first, got: &[f32]| {
+                calls.push((first, got.len() / width));
+                rows.extend_from_slice(got);
+                Ok(())
+            })?;
+            set_draft_taps(m, &[])?;
+            exact_again(m)?;
+            Ok((calls, rows))
+        };
+        let (_, want) = tapped(narrow)?;
+        let (calls, got) = tapped(wide)?;
+        let contiguous = calls.iter().try_fold(PROMPT - WINDOW, |at, &(first, n)| {
+            (first as usize == at).then(|| at + n)
+        }) == Some(PROMPT);
+        let widest = calls.iter().map(|&(_, n)| n).max().unwrap_or(0);
+        check(
+            ok,
+            "tapped_chunks",
+            &format!(
+                "{PROMPT} ids, the last {WINDOW} tapped: {} sink calls, widest {widest} rows, contiguous {contiguous}, rows \
+                 bit for bit with units of {PASS_ROWS} {}",
+                calls.len(),
+                same_bits(&want, &got)
+            ),
+            widest > 0 && widest <= PASS_ROWS && contiguous && same_bits(&want, &got),
+        );
+        Ok(())
+    }
+
+    /// `cut_to_context`: the served fused shape on a load of 512 positions a slot, whose unit is cut to them.
+    fn cut_to_context(
+        ok: &mut bool,
+        folder_path: &Path,
+        narrow: &mut GlimmerModel,
+        d: &[u32],
+        vocab: usize,
+    ) -> Result<(), GateError> {
+        const CUT: usize = PASS_ROWS;
+        let shape = PassShape {
+            rows: PASS_ROWS_MAX,
+            dense: DenseArm::Fused(BlockOrder::Rows),
+        };
+        let mut cut = match open_at(folder_path, shape, CUT) {
+            Ok((cut, _)) => cut,
+            Err(e) => {
+                check(
+                    ok,
+                    "cut_to_context",
+                    &format!("{CUT} positions: {e}"),
+                    false,
+                );
+                return Ok(());
+            }
+        };
+        let (unit, held, planned) = cut
+            .body(NAME)?
+            .pass()
+            .map_or((0, 0, 0), |p| (p.rows(), p.bytes() as u64, p.planned()));
+        let case = ServedCase {
+            name: "cut",
+            ids: d.get(..CUT - 8).ok_or("set d is short")?,
+            prompt: CUT - 12,
+            from: 0,
+        };
+        let run = |m: &mut GlimmerModel| -> Result<_, GateError> {
+            served_fused(m)?;
+            let rows = served_logits(m, &case, vocab)?;
+            exact_again(m)?;
+            Ok(rows)
+        };
+        let want = run(narrow)?;
+        let got = run(&mut cut)?;
+        let same = want
+            .iter()
+            .zip(&got)
+            .filter(|(a, b)| same_bits(a, b))
+            .count();
+        check(
+            ok,
+            "cut_to_context",
+            &format!(
+                "{CUT} positions: a unit of {unit} rows holds {held} bytes, planned {planned}; {same}/{} logits rows of a \
+                 prompt and its steps bit for bit with the load of {CTX} positions",
+                want.len()
+            ),
+            unit == CUT && held <= planned && same == want.len() && got.len() == want.len(),
+        );
+        Ok(())
+    }
+
     /// The served rows against the seat's steps: where a unit took the wide arm (`wide`), within [`SERVED_BAND`] (taps and
     /// logits, relative L2 of a row) with no row of the last layer's output bit for bit, the proof the arm ran (every row's
     /// last layer reads a moved row); else bit for bit. The logits rows' argmax agreement is printed.
@@ -1341,7 +1908,7 @@ mod gate {
                     .to_path_buf()
             }
         };
-        let (mut m, inputs) = open(&folder_path)?;
+        let (mut m, inputs) = open(&folder_path, PassShape::SPLIT)?;
         let hidden = inputs.spec.hidden as usize;
         let vocab = inputs.spec.vocab as usize;
         let layers: Vec<usize> = (0..4).collect();
@@ -1363,18 +1930,35 @@ mod gate {
             attention_types(&inputs),
             attention_narrow_held(&m)?
         );
-        let arms = set_prompt_arms(&mut m, None, None)?;
+        let arms = set_prompt_arms(&mut m, None, None, None)?;
+        let served = PassShape::served(&inputs, None, None)?;
         let native = bloomery_gpu::NATIVE_FP4;
+        // The joined launch and the fused one are the unset word on a card that is not an integrated one.
+        let integrated = bloomery_gpu::device_integrated(m.gpu().context().ordinal())?;
+        let fused_served = native && !integrated;
         check(
             &mut ok,
             "unset_arms",
-            &format!("{arms:?}, the native FP4 product in the build {native}"),
+            &format!(
+                "{arms:?}, {served:?}, the native FP4 product in the build {native}, an integrated card {integrated}"
+            ),
             arms.fp4 == native
                 && arms.fp4_fallback.is_none() == native
                 && arms.tiles
-                && arms.tiles_fallback.is_none(),
+                && arms.tiles_fallback.is_none()
+                && arms.join == fused_served
+                && arms.join_fallback.is_none() == fused_served
+                && served
+                    == if fused_served {
+                        PassShape {
+                            rows: PASS_ROWS_MAX,
+                            dense: DenseArm::Fused(BlockOrder::Rows),
+                        }
+                    } else {
+                        PassShape::SPLIT
+                    },
         );
-        set_prompt_arms(&mut m, Some(false), Some(false))?;
+        set_prompt_arms(&mut m, Some(false), Some(false), Some(false))?;
         for set in FX_SETS.iter().filter(|s| s.ends_with("_w4a16")) {
             let Some((_, seq, _)) = nvfp4::parse(set) else {
                 return Err(format!("{set}: not a set of the family").into());
@@ -1397,22 +1981,36 @@ mod gate {
             // A sixth, `rows_served`: `rows` as served (`set_rows_exact` off), held to the oracle by its own bands and to the
             // steps ([`served_clause`]). A seventh, `pass_served`: `pass_seat` as served, the prompt a user's request runs: its
             // units past a verify's rows take the native FP4 products at every site (`BLOOMERY_PROJ_ACT=fp4`), its units of
-            // [`TILE_ROWS`] the tensor-core attention (`BLOOMERY_PASS_ATTN=tiles`), what a load runs with both unset. An eighth,
+            // [`TILE_ROWS`] the tensor-core attention (`BLOOMERY_PASS_ATTN=tiles`), as a load serves them. An eighth,
             // `pass_served_q8`: the same under both levers' other word, the integer product and the attention a row at a time.
+            // The last two, `pass_served_fused` and `pass_served_fused_tiles`: `pass_served` with the dense block's gate, up and
+            // SwiGLU in one launch (`BLOOMERY_PASS_MLP`), its blocks in either order; the first is what a load runs, in wider units
+            // ([`wide_units`]) and with its joins fused ([`joined_norms`]), both bit for bit this walk.
             let mut walks = Vec::new();
             let mut arms = Vec::new();
             let mut unit_arms = Vec::new();
             let mut ffn_runs = Vec::new();
+            let mut fused_runs = Vec::new();
+            let fused_on = |order| {
+                if bloomery_gpu::NATIVE_FP4 {
+                    DenseArm::Fused(order)
+                } else {
+                    DenseArm::Split
+                }
+            };
+            let split = DenseArm::Split;
             let mut served_wide = false;
-            for (walk, narrow, exact, fp4) in [
-                (Walk::Steps, true, true, false),
-                (Walk::Steps, false, true, false),
-                (Walk::Pass, true, true, false),
-                (Walk::Pass, false, true, false),
-                (Walk::Rows, true, true, false),
-                (Walk::Rows, true, false, false),
-                (Walk::Pass, true, false, true),
-                (Walk::Pass, true, false, false),
+            for (walk, narrow, exact, fp4, dense) in [
+                (Walk::Steps, true, true, false, split),
+                (Walk::Steps, false, true, false, split),
+                (Walk::Pass, true, true, false, split),
+                (Walk::Pass, false, true, false, split),
+                (Walk::Rows, true, true, false, split),
+                (Walk::Rows, true, false, false, split),
+                (Walk::Pass, true, false, true, split),
+                (Walk::Pass, true, false, false, split),
+                (Walk::Pass, true, false, true, fused_on(BlockOrder::Rows)),
+                (Walk::Pass, true, false, true, fused_on(BlockOrder::Tiles)),
             ] {
                 m.set_mode(StepMode::Eager);
                 set_attention_narrow(&mut m, narrow)?;
@@ -1421,6 +2019,8 @@ mod gate {
                 // clause below asks for no FP4 launch there and for every one elsewhere.
                 set_attention_fp4(&mut m, fp4 && bloomery_gpu::NATIVE_FP4)?;
                 set_attention_tiles(&mut m, fp4)?;
+                set_pass_dense(&mut m, dense)?;
+                pass_take_ffn_fused(&mut m)?;
                 attention_take_arm_sites(&mut m)?;
                 pass_take_arm_sites(&mut m)?;
                 pass_take_ffn_w4a16(&mut m)?;
@@ -1435,6 +2035,8 @@ mod gate {
                 arms.push(attention_take_arm_sites(&mut m)?);
                 unit_arms.push(pass_take_arm_sites(&mut m)?);
                 ffn_runs.push(pass_take_ffn_w4a16(&mut m)?);
+                fused_runs.push(pass_take_ffn_fused(&mut m)?);
+                let at = walks.len();
                 let (tap_band, logits_band) = match (narrow, exact) {
                     (_, false) => (SERVED_TAP_BAND, SERVED_LOGITS_BAND),
                     (true, true) => (TAP_BAND_NARROW, LOGITS_BAND_NARROW),
@@ -1445,6 +2047,8 @@ mod gate {
                 }
                 let word = match (walk, narrow, exact) {
                     (Walk::Rows, _, false) => "rows_served",
+                    (Walk::Pass, _, false) if at == 8 => "pass_served_fused",
+                    (Walk::Pass, _, false) if at == 9 => "pass_served_fused_tiles",
                     (Walk::Pass, _, false) if fp4 => "pass_served",
                     (Walk::Pass, _, false) => "pass_served_q8",
                     (Walk::Steps, true, _) => "steps",
@@ -1697,6 +2301,19 @@ mod gate {
                 (steps, &walks[7]),
                 served_wide,
             );
+            served_clause(
+                &mut ok,
+                &format!("served_pass_fused_is_steps_{}", seq.name),
+                (steps, &walks[8]),
+                served_wide,
+            );
+            fused_clause(
+                &mut ok,
+                seq.name,
+                (&walks[6], &walks[8], &walks[9]),
+                &fused_runs,
+                dense_units(seq.prompt, unit) * layer_count as u64,
+            );
             // The served passes' arm, counted at enqueue: no distance tells the FP4 product from the integer one. A unit past a
             // verify's rows runs five wide projections a layer: under `fp4` every one on the FP4 product where the build has it,
             // under `q8` none. The tensor-core attention: every unit of [`TILE_ROWS`] at every layer under `tiles`, none under
@@ -1783,6 +2400,32 @@ mod gate {
                 ),
                 total > 0 && steps.taps.len() == pass.taps.len() && worst < WALK_BAND,
             );
+        }
+        // The unit-width clause: set a's few ids, set d's (a unit of 2,048 rows, then its tail) and the wrap ids, whose second
+        // wide unit appends past the ring's end.
+        {
+            let (a, d) = (&nvfp4::SEQS[0], &nvfp4::SEQS[3]);
+            let (a_ids, d_ids) = (ids_of(a.ids), ids_of(d.ids));
+            let cases = [
+                (a.name, &a_ids, a.prompt, a.tap_from),
+                (d.name, &d_ids, d.prompt, d.tap_from),
+                ("wrap", &wrap_ids, WRAP_IDS - 8, WRAP_IDS - 500),
+            ]
+            .map(|(name, ids, prompt, from)| ServedCase {
+                name,
+                ids,
+                prompt,
+                from: from as u32,
+            });
+            joined_norms(&mut ok, &mut m, &cases, (vocab, inputs.model.layers))?;
+            wide_units(
+                &mut ok,
+                &mut health,
+                &folder_path,
+                &mut m,
+                &cases,
+                (vocab, hidden),
+            )?;
         }
         // The rollback clause.
         {

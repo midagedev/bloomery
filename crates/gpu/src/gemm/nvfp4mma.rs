@@ -9,8 +9,9 @@ use super::f32tile::{
     bf16_mma_body, bf16_mma_norm_gate_body, bf16_mma_tile, form_col, mma_fits, mma_tile_store,
     refuse_or, store_refused,
 };
-use super::{GemmAct32, GemmRoute};
+use super::{BlockOrder, GemmAct32, GemmRoute};
 use crate::GpuError;
+use crate::elem::{RMS_THREADS, RMS_WARPS, gated_value, rms_scale_checked, rms_warp_tree};
 use crate::linear::norm_gate::{NormGateTail, gate_act};
 use crate::q8f32::{E4m3Scales, E4m3Weight, Fp8B128Bytes, Mxfp8Bytes};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
@@ -311,6 +312,25 @@ unsafe fn load_gpu(p: *const u32) -> u32 {
     v
 }
 
+/// The four u32 at `p` in global memory as the GPU sees them now
+/// ([`load_gpu`], one access each).
+///
+/// # Safety
+/// `p` addresses four live u32 of a global allocation, 16-byte aligned.
+#[inline(always)]
+unsafe fn load_gpu_x4(p: *const u32) -> [u32; 4] {
+    let (a, b, c, d): (u32, u32, u32, u32);
+    // SAFETY: the caller's live, aligned global quad.
+    unsafe {
+        ptx_asm!(
+            "ld.relaxed.gpu.global.v4.b32 {%0, %1, %2, %3}, [%4];",
+            out("=r") a, out("=r") b, out("=r") c, out("=r") d,
+            in("l") crate::cores::global_addr(p), clobber("memory")
+        );
+    }
+    [a, b, c, d]
+}
+
 /// Makes the i32 at `p` in this block's shared memory the larger of itself
 /// and `v`.
 ///
@@ -405,6 +425,131 @@ unsafe fn act_quad(g: &[f32], u: &[f32], base: usize, code: u32, limit: f32) -> 
 mod swiglu {
     use super::*;
 
+    /// Where [`quant_column`] reads a column's values and keeps its Q8 codes and block scales in shared memory.
+    pub(super) trait ColumnStage: Copy {
+        /// Values `at .. at + 4` of the column.
+        ///
+        /// # Safety
+        /// `at` is a multiple of four below the column's K, and no code of its 32-value block is written yet.
+        unsafe fn quad(self, at: usize) -> [f32; 4];
+        /// The shared word of code word `i` (of eight) of 32-value block `block`.
+        ///
+        /// # Safety
+        /// `block` is one of the column's.
+        unsafe fn word(self, block: usize, i: usize) -> *mut u32;
+        /// The shared word of `block`'s scale.
+        ///
+        /// # Safety
+        /// As [`ColumnStage::word`]'s.
+        unsafe fn scale(self, block: usize) -> *mut u32;
+        /// The four adjacent code words of 16-value sub-block `sub`.
+        ///
+        /// # Safety
+        /// `sub` is one of the column's.
+        unsafe fn sub(self, sub: usize) -> *const cuda_device::vector::U32x4;
+        /// The shared word of warp `w`'s largest scale.
+        ///
+        /// # Safety
+        /// `w` is a warp of the block.
+        unsafe fn top(self, w: usize) -> *mut u32;
+    }
+
+    /// Column `col` of `k` values of a SwiGLU's `g` and `u` (or of the f32 row `g`), its codes packed in a shared array of
+    /// their own: the `words` code words, then a scale a block, then a largest scale a warp.
+    #[derive(Clone, Copy)]
+    struct ActColumn<'a> {
+        g: &'a [f32],
+        u: &'a [f32],
+        code: u32,
+        limit: f32,
+        col: usize,
+        k: usize,
+        cache: *mut u32,
+    }
+
+    impl ColumnStage for ActColumn<'_> {
+        #[inline(always)]
+        unsafe fn quad(self, at: usize) -> [f32; 4] {
+            // SAFETY: K divides 64; this quad is in the checked column, and SwiGLU inputs are aligned.
+            unsafe {
+                act_quad(
+                    self.g,
+                    self.u,
+                    self.col * self.k + at,
+                    self.code,
+                    self.limit,
+                )
+            }
+        }
+        #[inline(always)]
+        unsafe fn word(self, block: usize, i: usize) -> *mut u32 {
+            // SAFETY: the launch's shared bytes hold the column's code words (this fn's contract).
+            unsafe { self.cache.add(8 * block + i) }
+        }
+        #[inline(always)]
+        unsafe fn scale(self, block: usize) -> *mut u32 {
+            // SAFETY: the launch's shared bytes hold a scale a block after the code words (this fn's contract).
+            unsafe { self.cache.add(self.k / 4 + block) }
+        }
+        #[inline(always)]
+        unsafe fn sub(self, sub: usize) -> *const cuda_device::vector::U32x4 {
+            // SAFETY: the launch's shared bytes hold the column's code words (this fn's contract).
+            unsafe { self.cache.add(sub * 4).cast() }
+        }
+        #[inline(always)]
+        unsafe fn top(self, w: usize) -> *mut u32 {
+            // SAFETY: the launch's shared bytes end with a word a warp (this fn's contract).
+            unsafe { self.cache.add(self.k / 4 + self.k / 32 + w) }
+        }
+    }
+
+    /// A joined row held in shared memory, its values normed by `root` and `gain` as they are read; each block's codes and
+    /// scale take the first nine words of the block's own 32 values, which the octet that writes them has read.
+    #[derive(Clone, Copy)]
+    pub(super) struct NormColumn<'a> {
+        pub row: *mut f32,
+        pub gain: &'a [f32],
+        pub root: f32,
+        pub tops: *mut u32,
+    }
+
+    impl ColumnStage for NormColumn<'_> {
+        #[inline(always)]
+        unsafe fn quad(self, at: usize) -> [f32; 4] {
+            // SAFETY: the shared row and the checked gain row hold K values from 16-byte aligned addresses (this fn's
+            // contract).
+            let (v, g) = unsafe {
+                (
+                    (*self.row.add(at).cast::<F32x4>()).0,
+                    (*self.gain.as_ptr().add(at).cast::<F32x4>()).0,
+                )
+            };
+            // `rms_norm`'s product of a value.
+            let n = |i: usize| (self.root * g[i]) * v[i];
+            [n(0), n(1), n(2), n(3)]
+        }
+        #[inline(always)]
+        unsafe fn word(self, block: usize, i: usize) -> *mut u32 {
+            // SAFETY: the block's 32 values are in the shared row (this fn's contract).
+            unsafe { self.row.cast::<u32>().add(32 * block + i) }
+        }
+        #[inline(always)]
+        unsafe fn scale(self, block: usize) -> *mut u32 {
+            // SAFETY: this fn's contract is `word`'s.
+            unsafe { self.word(block, 8) }
+        }
+        #[inline(always)]
+        unsafe fn sub(self, sub: usize) -> *const cuda_device::vector::U32x4 {
+            // SAFETY: sub-block `sub` is half of a block of the column (this fn's contract).
+            unsafe { self.word(sub / 2, 4 * (sub & 1)).cast_const().cast() }
+        }
+        #[inline(always)]
+        unsafe fn top(self, w: usize) -> *mut u32 {
+            // SAFETY: `tops` holds a word a warp (this fn's contract).
+            unsafe { self.tops.add(w) }
+        }
+    }
+
     /// One column a block of `warps` warps (8 or 24: the entries' block widths over 32).
     #[cuda_device::device]
     pub(super) fn fused_swiglu(
@@ -424,29 +569,79 @@ mod swiglu {
         fault: crate::fault::FaultSink,
     ) {
         let col = thread::blockIdx_x() as usize;
+        let k = k as usize;
+        let stage = ActColumn {
+            g,
+            u,
+            code,
+            limit,
+            col,
+            k,
+            cache: cuda_device::DynamicSharedArray::<u32>::get(),
+        };
+        // SAFETY: the entries' blocks are `warps` warps wide, `stage` is the block's own shared array and the planes are the
+        // host's checked ones.
+        unsafe {
+            quant_column(
+                stage,
+                (col, k),
+                (write_q8, warps),
+                (&mut q, &mut d, &mut sums),
+                (&mut out, &mut scales, &mut global),
+                fault,
+            );
+        }
+    }
+
+    /// Column `col` of K = `k` values off `stage`: the Q8 blocks of 32 ([`crate::gemm::act32::quant32_lane`]), stored in `q8`
+    /// where `write_q8`, then their FP4 rounding ([`nvfp4_pack_q8`]) into `fp4`'s codes, scale words and column scale.
+    ///
+    /// # Safety
+    /// Every thread of a block of `warps` warps calls it once; `k` is a multiple of 64; `stage`'s shared words are the
+    /// block's; the planes hold column `col`.
+    #[allow(
+        clippy::type_complexity,
+        reason = "device body: the two plane sets as tuples (rust-quality R8)"
+    )]
+    #[inline(always)]
+    pub(super) unsafe fn quant_column<S: ColumnStage>(
+        stage: S,
+        (col, k): (usize, usize),
+        (write_q8, warps): (bool, usize),
+        (q, d, sums): (
+            &mut DisjointSlice<u32>,
+            &mut DisjointSlice<f32>,
+            &mut DisjointSlice<i32>,
+        ),
+        (out, scales, global): (
+            &mut DisjointSlice<u32>,
+            &mut DisjointSlice<u32>,
+            &mut DisjointSlice<f32>,
+        ),
+        fault: crate::fault::FaultSink,
+    ) {
         let tid = thread::threadIdx_x() as usize;
         let lane = warp::lane_id() as usize;
-        let k = k as usize;
         let blocks = k / 32;
         let steps = k / 64;
         let words = k / 4;
-        let cache = cuda_device::DynamicSharedArray::<u32>::get();
         let mut largest = 0.0f32;
         let mut group = tid / 32;
         while group < blocks.div_ceil(4) {
             let block = 4 * group + (lane >> 3);
             let source = block.min(blocks - 1);
             let at = 32 * source + 4 * (lane & 7);
-            // SAFETY: K divides 64; this quad is in the checked column, and SwiGLU inputs are aligned.
-            let v = unsafe { act_quad(g, u, col * k + at, code, limit) };
+            // SAFETY: at < k, a multiple of four; the warp's shuffles below order every lane's read before its block's
+            // codes are written.
+            let v = unsafe { stage.quad(at) };
             let (word, sum, dv, refused) = crate::gemm::act32::quant32_lane(v, lane);
             if block < blocks {
                 let at = 8 * block + (lane & 7);
                 // SAFETY: this lane owns one word in the column's shared Q8 cache.
-                unsafe { *cache.add(at) = word };
+                unsafe { *stage.word(block, lane & 7) = word };
                 if lane & 7 == 0 {
-                    // SAFETY: this octet owns one block scale after the cached words.
-                    unsafe { *cache.add(words + block) = dv.to_bits() };
+                    // SAFETY: this octet owns its block's scale word.
+                    unsafe { *stage.scale(block) = dv.to_bits() };
                     if refused {
                         fault.raise(crate::FaultSite::QuantColumn);
                     }
@@ -479,7 +674,7 @@ mod swiglu {
         if lane == 0 {
             // SAFETY: each warp owns one of the shared reduction words (8 or 24, one per warp) after the cached prefix.
             unsafe {
-                *cache.add(words + blocks + tid / 32) = largest.to_bits();
+                *stage.top(tid / 32) = largest.to_bits();
             }
         }
         thread::sync_threads();
@@ -487,7 +682,7 @@ mod swiglu {
         let mut w = 0usize;
         while w < warps {
             // SAFETY: the block's warps published these adjacent reduction words after the cached prefix.
-            largest = largest.max(f32::from_bits(unsafe { *cache.add(words + blocks + w) }));
+            largest = largest.max(f32::from_bits(unsafe { *stage.top(w) }));
             w += 1;
         }
         let gs = if !largest.is_finite() {
@@ -507,9 +702,9 @@ mod swiglu {
         while block - lane < k / 16 {
             let source = block.min(k / 16 - 1);
             // SAFETY: this aligned four-word block is in the column's published shared cache.
-            let q8 = unsafe { (*cache.add(source * 4).cast::<cuda_device::vector::U32x4>()).0 };
+            let q8 = unsafe { (*stage.sub(source)).0 };
             // SAFETY: the block barrier published the cached scale of this 32-value block.
-            let dx = f32::from_bits(unsafe { *cache.add(words + source / 2) });
+            let dx = f32::from_bits(unsafe { *stage.scale(source / 2) });
             let (packed, scale) = nvfp4_pack_q8(q8, dx, gs);
             if block < k / 16 {
                 // SAFETY: this lane owns the first word of the live 16-value sub-block.
@@ -534,7 +729,7 @@ mod swiglu {
         }
     }
 }
-use swiglu::fused_swiglu;
+use swiglu::{NormColumn, fused_swiglu, quant_column};
 
 /// K-steps of one prefetch burst: every `L2_BURST` steps each thread asks L2 for its 128-byte line of the next burst's 512 bytes of each
 /// of its two weight rows, and half a burst later one line of the row's scale words. Measured on the RTX 5090 at the Glimmer arms
@@ -1472,6 +1667,152 @@ mod native {
         );
     }
 
+    /// A sub-layer's gated residual join, the next sub-layer's RMS norm and its quantizer in one launch, a row a block, the
+    /// row held in shared memory between them: `y` is `elem`'s `gated_join` of the branch and the stream, and the planes
+    /// are [`swiglu_nvfp4_32`]'s of `rms_norm`'s row of `y`, each bit for bit (one sum of squares, tree, root and order of
+    /// roundings). The normed row itself is written nowhere.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (256, 28672))]
+    pub fn gated_join_rms_nvfp4_32(
+        branch: &[f32],
+        gain: &[f32],
+        stream: &[f32],
+        scale: &[f32],
+        join_eps: f32,
+        next_gain: &[f32],
+        norm_eps: f32,
+        k: u32,
+        write_q8: bool,
+        mut y: DisjointSlice<f32>,
+        mut q: DisjointSlice<u32>,
+        mut d: DisjointSlice<f32>,
+        mut sums: DisjointSlice<i32>,
+        mut out: DisjointSlice<u32>,
+        mut scales: DisjointSlice<u32>,
+        mut global: DisjointSlice<f32>,
+        fault: crate::fault::FaultSink,
+    ) {
+        static mut WSUM: SharedArray<f32, RMS_WARPS> = SharedArray::UNINIT;
+
+        let col = thread::blockIdx_x() as usize;
+        let tid = thread::threadIdx_x() as usize;
+        let k = k as usize;
+        let base = col * k;
+        let quads = k / 4;
+        // SAFETY: WSUM is this block's own shared allocation; every access is below RMS_WARPS and ordered by a barrier.
+        let ws = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WSUM) };
+        let row = cuda_device::DynamicSharedArray::<f32, 16>::get();
+        let mut i = tid;
+        while i < quads {
+            // SAFETY: i < k / 4: the quad is in the branch's checked row `col` and in the block's shared row, both 16-byte
+            // aligned (the host's checks; k is a multiple of 64).
+            unsafe {
+                *row.add(4 * i).cast::<F32x4>() =
+                    *branch.as_ptr().add(base + 4 * i).cast::<F32x4>();
+            }
+            i += RMS_THREADS;
+        }
+        thread::sync_threads();
+        // SAFETY: the shared row holds the branch's k values past the barrier.
+        let root = unsafe { row_root((row, ws), k, join_eps, fault) };
+        i = tid;
+        while i < quads {
+            // SAFETY: i < k / 4: this thread's quad of the checked rows and of the shared row, all 16-byte aligned; no
+            // other thread reads the shared quad before the next barrier (`row_root` ends past one).
+            unsafe {
+                let at = base + 4 * i;
+                let g = (*gain.as_ptr().add(4 * i).cast::<F32x4>()).0;
+                let s = (*stream.as_ptr().add(at).cast::<F32x4>()).0;
+                let c = (*scale.as_ptr().add(4 * i).cast::<F32x4>()).0;
+                let b = (*row.add(4 * i).cast::<F32x4>()).0;
+                let v = [
+                    gated_value(b[0], root, g[0], s[0], c[0]),
+                    gated_value(b[1], root, g[1], s[1], c[1]),
+                    gated_value(b[2], root, g[2], s[2], c[2]),
+                    gated_value(b[3], root, g[3], s[3], c[3]),
+                ];
+                *y.get_unchecked_mut(at) = v[0];
+                *y.get_unchecked_mut(at + 1) = v[1];
+                *y.get_unchecked_mut(at + 2) = v[2];
+                *y.get_unchecked_mut(at + 3) = v[3];
+                *row.add(4 * i).cast::<F32x4>() = F32x4(v);
+            }
+            i += RMS_THREADS;
+        }
+        thread::sync_threads();
+        // SAFETY: the shared row holds the joined row's k values past the barrier.
+        let root = unsafe { row_root((row, ws), k, norm_eps, fault) };
+        let stage = NormColumn {
+            row,
+            gain: next_gain,
+            root,
+            tops: ws.cast::<u32>(),
+        };
+        // SAFETY: a block of 256 threads; the shared row is the block's, read by its sum before `row_root`'s barrier; the
+        // planes are the host's checked ones.
+        unsafe {
+            quant_column(
+                stage,
+                (col, k),
+                (write_q8, RMS_WARPS),
+                (&mut q, &mut d, &mut sums),
+                (&mut out, &mut scales, &mut global),
+                fault,
+            );
+        }
+    }
+
+    /// `rms_norm`'s root of the block's shared row of `k` values: thread `tid` sums the squares of values `tid`,
+    /// `tid + RMS_THREADS`, … in that order, then the warp's butterfly and the warp tree.
+    ///
+    /// # Safety
+    /// The block's [`RMS_THREADS`] threads call it together, past the barrier that published `row`'s `k` values; `ws` is
+    /// the block's [`RMS_WARPS`] words, in use by nothing else until it returns, past a barrier.
+    #[inline(always)]
+    unsafe fn row_root(
+        (row, ws): (*const f32, *mut f32),
+        k: usize,
+        eps: f32,
+        fault: crate::fault::FaultSink,
+    ) -> f32 {
+        let tid = thread::threadIdx_x() as usize;
+        let mut acc = 0.0f32;
+        let mut i = tid;
+        while i < k {
+            // SAFETY: i < k (this fn's contract).
+            let v = unsafe { *row.add(i) };
+            acc += v * v;
+            i += RMS_THREADS;
+        }
+        let part = warp::reduce_sum_f32(acc);
+        if warp::lane_id() == 0 {
+            // SAFETY: tid / 32 < RMS_WARPS; one lane a warp writes its slot.
+            unsafe { *ws.add(tid / 32) = part };
+        }
+        thread::sync_threads();
+        // SAFETY: every slot was written before the barrier.
+        let sums = unsafe {
+            [
+                *ws.add(0),
+                *ws.add(1),
+                *ws.add(2),
+                *ws.add(3),
+                *ws.add(4),
+                *ws.add(5),
+                *ws.add(6),
+                *ws.add(7),
+            ]
+        };
+        let root = rms_scale_checked(rms_warp_tree(sums), k as u32, eps, fault, tid == 0);
+        thread::sync_threads();
+        root
+    }
+
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
@@ -1873,8 +2214,113 @@ mod native {
         fault: crate::fault::FaultSink,
     ) {
         let block = thread::blockIdx_x() as usize;
-        let tile = block / row_tiles as usize;
-        let rt = block % row_tiles as usize;
+        let at = (block / row_tiles as usize, block % row_tiles as usize);
+        let stages = product_stages!();
+        // SAFETY: the launch contract's 256 threads, and the block's own
+        // shared stages and column words.
+        unsafe {
+            gate_up_body::<false>(
+                at,
+                ((gq, ge, gw), (uq, ue, uw)),
+                (aq, ae, ag),
+                (cols, tiles, ntiles),
+                (rows, steps, slot_div, row_tiles),
+                (&mut q, &mut e, &mut scale, &mut frames, &mut arrivals),
+                stages,
+                fault,
+            )
+        }
+    }
+
+    /// [`gate_up_nvfp4_mma`] for a table whose tiles all read one expert's
+    /// rows: block `rt · col_tiles + tile`, so the blocks that read one row
+    /// tile of the gate and the up run side by side and the card's L2 serves
+    /// all but the first of them, where the other order comes back to a
+    /// matrix wider than the L2 once a tile. The planes are the other
+    /// entry's, bit for bit. `row_tiles` divides 4 (a column's frames are
+    /// read four at a time).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn gate_up_nvfp4_mma_dense(
+        gq: &[u32],
+        ge: &[u32],
+        gw: &[f32],
+        uq: &[u32],
+        ue: &[u32],
+        uw: &[f32],
+        aq: &[u32],
+        ae: &[u32],
+        ag: &[f32],
+        cols: &[u32],
+        tiles: &[u32],
+        ntiles: &[u32],
+        rows: u32,
+        steps: u32,
+        slot_div: u32,
+        row_tiles: u32,
+        col_tiles: u32,
+        mut q: DisjointSlice<u32>,
+        mut e: DisjointSlice<u32>,
+        mut scale: DisjointSlice<f32>,
+        mut frames: DisjointSlice<i32>,
+        mut arrivals: DisjointSlice<u32>,
+        fault: crate::fault::FaultSink,
+    ) {
+        let block = thread::blockIdx_x() as usize;
+        let at = (block % col_tiles as usize, block / col_tiles as usize);
+        let stages = product_stages!();
+        // SAFETY: the launch contract's 256 threads, and the block's own
+        // shared stages and column words.
+        unsafe {
+            gate_up_body::<true>(
+                at,
+                ((gq, ge, gw), (uq, ue, uw)),
+                (aq, ae, ag),
+                (cols, tiles, ntiles),
+                (rows, steps, slot_div, row_tiles),
+                (&mut q, &mut e, &mut scale, &mut frames, &mut arrivals),
+                stages,
+                fault,
+            )
+        }
+    }
+
+    /// The two gate and up entries' block over route tile `tile` and row tile
+    /// `rt`: the walk, the SwiGLU, its codes and, by the tile's last block, the
+    /// columns' frames, `QUADS` a column's four at a time ([`lift_column`];
+    /// `row_tiles` divides 4), else one a thread.
+    ///
+    /// # Safety
+    /// 256 converged threads of a [`gate_up_nvfp4_mma`] or
+    /// [`gate_up_nvfp4_mma_dense`] launch, whose blocks hold each
+    /// `(tile, rt)` once, `wp`, `bp`, `sp` and `cp` the block's
+    /// [`product_stages`] allocations.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device body: the entries' arguments (rust-quality R8)"
+    )]
+    #[inline(always)]
+    unsafe fn gate_up_body<const QUADS: bool>(
+        (tile, rt): (usize, usize),
+        ((gq, ge, gw), (uq, ue, uw)): ((&[u32], &[u32], &[f32]), (&[u32], &[u32], &[f32])),
+        (aq, ae, ag): (&[u32], &[u32], &[f32]),
+        (cols, tiles, ntiles): (&[u32], &[u32], &[u32]),
+        (rows, steps, slot_div, row_tiles): (u32, u32, u32, u32),
+        (q, e, scale, frames, arrivals): (
+            &mut DisjointSlice<u32>,
+            &mut DisjointSlice<u32>,
+            &mut DisjointSlice<f32>,
+            &mut DisjointSlice<i32>,
+            &mut DisjointSlice<u32>,
+        ),
+        (wp, bp, sp, cp): (*mut u32, *mut u32, *mut u32, *mut u32),
+        fault: crate::fault::FaultSink,
+    ) {
         if tile >= ntiles[0] as usize {
             return;
         }
@@ -1885,7 +2331,6 @@ mod native {
         let expert = tiles[2 * tile] as usize;
         let (start, len) = super::super::route::tile_parts(tiles[2 * tile + 1]);
         let (start, len) = (start as usize, len as usize);
-        let (wp, bp, sp, cp) = product_stages!();
         let columns = TileColumns(cp);
         // The SwiGLU tile reuses W once every warp has finished the walk.
         let vp = wp.cast::<f32>();
@@ -2019,17 +2464,17 @@ mod native {
         // their input scales are all read before the first store.
         let column_of = |i: usize| (4 * wc + i / 2) * 8 + 2 * t + (i & 1);
         let mut input_scale = [0.0f32; 8];
-        #[unroll]
         for i in 0..8 {
+            ::cuda_device::thread::__unroll_config::<0>();
             if column_of(i) < len {
                 // SAFETY: column_of(i) < len <= 64, after the walk's barriers.
                 input_scale[i] = unsafe { columns.get(column_of(i)) }.1;
             }
         }
-        #[unroll]
         for n in 0..4 {
-            #[unroll]
+            ::cuda_device::thread::__unroll_config::<0>();
             for j in 0..4 {
+                ::cuda_device::thread::__unroll_config::<0>();
                 let i = 2 * n + (j & 1);
                 let c = column_of(i);
                 if c < len {
@@ -2153,6 +2598,26 @@ mod native {
         if unsafe { *sp } == 0 {
             return;
         }
+        if QUADS {
+            if c < len {
+                // SAFETY: c < len <= 64, after the walk's barriers.
+                let at = unsafe { columns.get(c) }.0 * n_steps;
+                // SAFETY: the live slot's n_steps frames and scale words, stored before every
+                // block's arrival, n_steps a multiple of four; this column's quad of lanes alone
+                // touches them now, each lane its own quads.
+                let top = unsafe {
+                    lift_column(
+                        (frames.as_mut_ptr().add(at).cast(), e.as_mut_ptr().add(at)),
+                        (sb, n_steps / 4),
+                    )
+                };
+                if sb == 0 {
+                    // SAFETY: the live column's slot, its quad's first lane's.
+                    unsafe { *scale.get_unchecked_mut(at / n_steps) = column_scale(top) };
+                }
+            }
+            return;
+        }
         // SAFETY: the 64 words after the flag, inside the S stages.
         let top = unsafe { sp.add(1) }.cast::<i32>();
         if tid < 64 {
@@ -2200,6 +2665,73 @@ mod native {
             }
             item += TILE_THREADS as usize;
         }
+    }
+
+    /// Steps a lane of [`lift_column`] keeps in flight, in quads.
+    const LIFT_AHEAD: usize = 4;
+
+    /// A column's steps moved into its own frame by a quad of lanes: the
+    /// largest of its frames `fp`, returned, then each step's scale bytes `ep`
+    /// lowered by its distance below it, or all 0 where the column is refused.
+    /// Lane `sb` holds quads `sb, sb + 4, ..` of the column's `quads`.
+    ///
+    /// # Safety
+    /// The four lanes `4i .. 4i + 4` call it together with `sb` their lane in
+    /// the quad; `fp` and `ep` address `4 * quads` live words, 16-byte
+    /// aligned, that no other thread touches.
+    #[inline(always)]
+    unsafe fn lift_column((fp, ep): (*mut u32, *mut u32), (sb, quads): (usize, usize)) -> i32 {
+        let mut top = FRAME_NONE;
+        // Every lane makes the same passes, so the quad is whole at the shuffles.
+        let mut j = 0;
+        while j < quads {
+            // The loads of LIFT_AHEAD quads are issued before the first is read; past the
+            // column's end they read its first quad again, which moves no maximum.
+            let mut f = [[0u32; 4]; LIFT_AHEAD];
+            for i in 0..LIFT_AHEAD {
+                ::cuda_device::thread::__unroll_config::<0>();
+                let at = j + 4 * i + sb;
+                // SAFETY: a quad below `quads` of the column's frames.
+                f[i] = unsafe { load_gpu_x4(fp.add(4 * if at < quads { at } else { 0 })) };
+            }
+            for i in 0..LIFT_AHEAD {
+                ::cuda_device::thread::__unroll_config::<0>();
+                top = top
+                    .max(f[i][0] as i32)
+                    .max(f[i][1] as i32)
+                    .max(f[i][2] as i32)
+                    .max(f[i][3] as i32);
+            }
+            j += 4 * LIFT_AHEAD;
+        }
+        top = top.max(warp::shuffle_xor(top as u32, 1) as i32);
+        top = top.max(warp::shuffle_xor(top as u32, 2) as i32);
+        j = sb;
+        while j < quads {
+            // SAFETY: a quad below `quads` of the column's frames, which no thread writes now.
+            let f = unsafe { load_gpu_x4(fp.add(4 * j)) };
+            // SAFETY: the same quad of its scale words.
+            let w = unsafe { load_gpu_x4(ep.add(4 * j)) };
+            let mut out = [0u32; 4];
+            for i in 0..4 {
+                ::cuda_device::thread::__unroll_config::<0>();
+                let fi = f[i] as i32;
+                out[i] = if top == FRAME_REFUSED {
+                    0
+                } else if fi == FRAME_NONE || fi == top {
+                    w[i]
+                } else {
+                    shift_scales(w[i], top - fi)
+                };
+            }
+            // SAFETY: this lane's own aligned quad of the scale words.
+            unsafe {
+                *ep.add(4 * j).cast::<cuda_device::vector::U32x4>() =
+                    cuda_device::vector::U32x4(out);
+            }
+            j += 4;
+        }
+        top
     }
 
     /// The MXFP8 form of `n` f32 columns of `k` values (`act32.rs`'s
@@ -2676,7 +3208,8 @@ pub(super) struct Kernels {
 /// [`Kernels::gate_up`]'s arguments: the gate and up stacks `w` of `rows`
 /// rows each over the activations `x` through `route`'s fill, launched over
 /// `max_tiles` route tiles with `slot_div` slots per activation column, and
-/// the down's activations `act` filled over their first `n_cols` columns.
+/// the down's activations `act` filled over their first `n_cols` columns, the
+/// blocks in `order`.
 pub(super) struct GateUpArgs<'a> {
     pub(super) w: [crate::mxfp4_sel::Nvfp4Stack<'a>; 2],
     pub(super) x: &'a GemmAct32,
@@ -2686,6 +3219,7 @@ pub(super) struct GateUpArgs<'a> {
     pub(super) slot_div: u32,
     pub(super) n_cols: usize,
     pub(super) act: &'a mut GemmAct32,
+    pub(super) order: BlockOrder,
 }
 
 pub(super) struct SwigluArgs<'a> {
@@ -2722,6 +3256,13 @@ pub(super) struct ProductArgs<'a> {
     pub(super) y: ProductOut<'a>,
 }
 
+/// Whether the fused gate and up launch takes `rows` rows an expert in
+/// [`BlockOrder::Rows`]: its last block reads a column's frames, one a
+/// [`PAIR_ROWS`] rows, four at a time.
+pub(super) const fn gate_up_by_rows(rows: usize) -> bool {
+    rows.is_multiple_of(4 * PAIR_ROWS)
+}
+
 impl Kernels {
     pub(super) fn load(ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
         // SAFETY: this package owns the embedded device module.
@@ -2753,6 +3294,59 @@ impl Kernels {
                 &mut out.scale,
             )?;
         }
+        Ok(())
+    }
+
+    /// [`native::gated_join_rms_nvfp4_32`] over `a`'s rows into its `y` and `act`'s planes, which
+    /// [`super::Gemm32Kernels::enqueue_gated_join_rms32`] checked.
+    pub(super) fn join_norm(
+        &self,
+        stream: &CudaStream,
+        a: super::JoinNorm32Args<'_>,
+        m: u32,
+        act: &mut GemmAct32,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "NVFP4 joined norm";
+        let (gain, scale, join_eps) = a.join.rows();
+        for (name, buf) in [
+            ("the branch", a.branch),
+            ("the join's gain", gain),
+            ("the residual", a.residual),
+            ("the join's scale", scale),
+            ("the next norm's gain", a.next_gain),
+        ] {
+            crate::tensor::check_alignment::<F32x4, _>(WHAT, name, buf)?;
+        }
+        let k = crate::launch_u32(WHAT, "k", act.k)?;
+        let write_q8 = act.q8_required;
+        let out = act
+            .native
+            .as_mut()
+            .ok_or_else(|| GpuError::shape(WHAT, "native scratch required"))?;
+        let prep = self
+            .module
+            .prepare_gated_join_rms_nvfp4_32(LaunchConfig1D::new(m, 256, 4 * k))?;
+        self.module.gated_join_rms_nvfp4_32(
+            stream,
+            &prep,
+            a.branch,
+            gain,
+            a.residual,
+            scale,
+            join_eps,
+            a.next_gain,
+            a.norm_eps,
+            k,
+            write_q8,
+            a.y,
+            &mut act.q,
+            &mut act.d,
+            &mut act.s,
+            &mut out.q,
+            &mut out.e,
+            &mut out.scale,
+            a.fault,
+        )?;
         Ok(())
     }
 
@@ -2854,8 +3448,10 @@ impl Kernels {
     /// FP4 planes of `a.act`, a scratch made for the launch
     /// ([`GemmAct32::new_gate_up_output`]), for the route's listed slots,
     /// each column scaled by a power of two ([`fp4_sub`]). Other slots keep
-    /// every activation plane untouched. Refused by name: another scratch,
-    /// one of another K than the rows, or `n_cols` past its columns.
+    /// every activation plane untouched. The blocks run in `a.order`, the
+    /// planes the same under either. Refused by name: another scratch, one of
+    /// another K than the rows, `n_cols` past its columns, or
+    /// [`BlockOrder::Rows`] at rows [`gate_up_by_rows`] does not take.
     pub(super) fn gate_up(
         &self,
         stream: &CudaStream,
@@ -2872,6 +3468,7 @@ impl Kernels {
             slot_div,
             n_cols,
             act,
+            order,
         } = a;
         let a = x
             .native
@@ -2902,35 +3499,53 @@ impl Kernels {
         let grid = max_tiles
             .checked_mul(rt)
             .ok_or_else(|| GpuError::shape(WHAT, "grid overflow"))?;
-        let prep =
-            self.module
-                .prepare_gate_up_nvfp4_mma(LaunchConfig1D::new(grid, TILE_THREADS, 0))?;
-        self.module.gate_up_nvfp4_mma(
-            stream,
-            &prep,
-            gate.qs.buf(),
-            gate.e.buf(),
-            gate.scales.buf(),
-            up.qs.buf(),
-            up.e.buf(),
-            up.scales.buf(),
-            &a.q,
-            &a.e,
-            &a.scale,
-            &route.cols,
-            &route.tiles,
-            &route.n_tiles,
-            rows,
-            (x.k / 64) as u32,
-            slot_div,
-            rt,
-            q,
-            e,
-            scale,
-            frames,
-            arrivals,
-            fault,
-        )?;
+        let cfg = LaunchConfig1D::new(grid, TILE_THREADS, 0);
+        macro_rules! launch {
+            ($prepare:ident, $entry:ident $(, $col_tiles:expr)?) => {{
+                let prep = self.module.$prepare(cfg)?;
+                self.module.$entry(
+                    stream,
+                    &prep,
+                    gate.qs.buf(),
+                    gate.e.buf(),
+                    gate.scales.buf(),
+                    up.qs.buf(),
+                    up.e.buf(),
+                    up.scales.buf(),
+                    &a.q,
+                    &a.e,
+                    &a.scale,
+                    &route.cols,
+                    &route.tiles,
+                    &route.n_tiles,
+                    rows,
+                    (x.k / 64) as u32,
+                    slot_div,
+                    rt,
+                    $($col_tiles,)?
+                    q,
+                    e,
+                    scale,
+                    frames,
+                    arrivals,
+                    fault,
+                )?;
+            }};
+        }
+        match order {
+            BlockOrder::Tiles => launch!(prepare_gate_up_nvfp4_mma, gate_up_nvfp4_mma),
+            BlockOrder::Rows if gate_up_by_rows(rows as usize) => launch!(
+                prepare_gate_up_nvfp4_mma_dense,
+                gate_up_nvfp4_mma_dense,
+                max_tiles
+            ),
+            BlockOrder::Rows => {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!("{rows} rows by row tiles; they come in steps of 256"),
+                ));
+            }
+        }
         act.fill(n_cols);
         Ok(())
     }
@@ -3227,6 +3842,227 @@ mod tests {
             }
             // PIN(2026-10-31): routed quantize coverage retires with its route ABI; nvfp4_gate_up
             // checks inactive slots.
+        }
+        Ok(())
+    }
+
+    /// The fused gate and up launch's two block orders write the same planes, bit for bit, at one column to a unit's
+    /// tiles, over weights whose block scales span the frames ([`lift_column`] moves most steps), with a zero, a
+    /// subnormal and a refused column; and the planes are not empty. The routed order is held to the split launches'
+    /// codes by `gate_gemm`'s `nvfp4_gate_up`.
+    #[test]
+    #[ignore = "needs a native FP4 card"]
+    fn hw_fused_gate_up_writes_one_set_of_planes_in_either_order() -> Result<(), GpuError> {
+        use crate::gemm::{Gemm32Weight, GemmInput, GemmKernels};
+        use crate::mxfp4_sel::Nvfp4Stack;
+        use crate::tensor::DeviceTensor;
+        let gpu = crate::Gpu::new()?;
+        let stream = gpu.stream();
+        let kernels = Gemm32Kernels::load(gpu.context())?;
+        let routes = GemmKernels::load(gpu.context())?;
+        let sink = gpu.unlabelled_sink();
+        let bits = |xs: Vec<f32>| xs.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut word = move || {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            (seed.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) as u32
+        };
+        // 78 quads of frames a column (a 19,968-row block), one, and an odd count with an odd K walk.
+        for (rows, k, cols) in [
+            (19_968usize, 256usize, 512usize),
+            (256, 128, 1),
+            (256, 128, 65),
+            (1_280, 192, 200),
+        ] {
+            let mut stack = || -> Result<_, GpuError> {
+                let q: Vec<u32> = (0..rows * k / 8).map(|_| word()).collect();
+                let e: Vec<u32> = (0..rows * k / 64)
+                    .map(|_| u32::from_le_bytes(word().to_le_bytes().map(|b| 0x10 + b % 0x50)))
+                    .collect();
+                Ok((
+                    DeviceTensor::upload(stream, &q, rows, k / 8)?,
+                    DeviceTensor::upload(stream, &e, rows, k / 64)?,
+                    DeviceTensor::upload(stream, &[0.01f32], 1, 1)?,
+                ))
+            };
+            let (gate, up) = (stack()?, stack()?);
+            let xs: Vec<f32> = (0..cols * k)
+                .map(|i| match (i / k) % 7 {
+                    1 => 0.0,
+                    2 => f32::from_bits(1) * (i % 127) as f32,
+                    3 if i / k == 3 && i % k == 5 => f32::NAN,
+                    _ => ((i * 37 % 257) as f32 - 128.0) / 64.0,
+                })
+                .collect();
+            let x_d = DeviceBuffer::from_host(stream, &xs)?;
+            let mut x = GemmAct32::new_native_input(stream, cols, k)?;
+            kernels.enqueue_quantize_gemm32(stream, &x_d, cols, &mut x, sink)?;
+            let _ = gpu.take_fault()?;
+            let mut route = GemmRoute::new(stream, cols, 1)?;
+            routes.enqueue_route_dense(stream, cols, &mut route, sink)?;
+            let mut runs = Vec::new();
+            for order in [BlockOrder::Tiles, BlockOrder::Rows] {
+                let mut act = GemmAct32::new_gate_up_output(stream, cols, rows)?;
+                kernels.enqueue_gate_up_fused32(
+                    stream,
+                    [
+                        Gemm32Weight::Nvfp4Planes(Nvfp4Stack {
+                            qs: &gate.0,
+                            e: &gate.1,
+                            scales: &gate.2,
+                        }),
+                        Gemm32Weight::Nvfp4Planes(Nvfp4Stack {
+                            qs: &up.0,
+                            e: &up.1,
+                            scales: &up.2,
+                        }),
+                    ],
+                    rows,
+                    (&x, &route, GemmInput::PerSlot),
+                    (&mut act, order),
+                    sink,
+                )?;
+                let fault = gpu.take_fault()?;
+                let native = act.native.as_ref().expect("a native scratch");
+                let arrivals = native
+                    .gate_up
+                    .as_ref()
+                    .expect("the frames")
+                    .arrivals
+                    .to_host_vec(stream)?;
+                assert!(
+                    arrivals.iter().all(|&n| n == 0),
+                    "{order:?}: arrivals left counted"
+                );
+                runs.push((
+                    native.q.to_host_vec(stream)?,
+                    native.e.to_host_vec(stream)?,
+                    bits(native.scale.to_host_vec(stream)?),
+                    fault,
+                ));
+            }
+            let (tiles, by_rows) = (&runs[0], &runs[1]);
+            assert!(tiles.0.iter().any(|&w| w != 0) && tiles.1.iter().any(|&w| w != 0));
+            assert_eq!(
+                tiles.3, by_rows.3,
+                "rows={rows} k={k} cols={cols}: the fault word"
+            );
+            for (name, a, b) in [
+                ("codes", &tiles.0, &by_rows.0),
+                ("scale words", &tiles.1, &by_rows.1),
+                ("column scales", &tiles.2, &by_rows.2),
+            ] {
+                let off = a.iter().zip(b).filter(|(a, b)| a != b).count();
+                assert_eq!(
+                    off,
+                    0,
+                    "rows={rows} k={k} cols={cols}: {name} differ in {off} of {}",
+                    a.len()
+                );
+            }
+            println!(
+                "fused_gate_up rows={rows} k={k} cols={cols} orders_equal=true fault={:?} PASS",
+                tiles.3
+            );
+        }
+        Ok(())
+    }
+
+    /// The joined norm launch leaves the joined rows and every plane of the split launches (`enqueue_gated_join`,
+    /// `enqueue_rms_norm`, `enqueue_quantize_gemm32`) bit for bit, on a scratch with the Q8 planes and on one without, with a
+    /// zero row, a row whose join is not finite and one of large values among them, at one row to past a wave of blocks.
+    #[test]
+    #[ignore = "needs a native FP4 card"]
+    fn hw_joined_norm_is_the_three_launches() -> Result<(), GpuError> {
+        use crate::elem::GatedJoin;
+        use crate::gemm::JoinNorm32Args;
+        let gpu = crate::Gpu::new()?;
+        let stream = gpu.stream();
+        let kernels = Gemm32Kernels::load(gpu.context())?;
+        let sink = gpu.unlabelled_sink();
+        let bits = |xs: Vec<f32>| xs.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        for (k, m, q8) in [
+            (6_656usize, 9usize, true),
+            (6_656, 700, false),
+            (7_168, 3, false),
+            (192, 1, true),
+        ] {
+            let wave = |i: usize, by: usize| ((i * by % 509) as f32 - 254.0) / 97.0;
+            let branch: Vec<f32> = (0..m * k)
+                .map(|i| match i / k {
+                    1 => 0.0,
+                    2 if i % k == k - 1 => f32::INFINITY,
+                    r => wave(i, 31) * (1 << (r % 11)) as f32,
+                })
+                .collect();
+            let residual: Vec<f32> = (0..m * k)
+                .map(|i| if i / k == 1 { 0.0 } else { wave(i, 57) })
+                .collect();
+            let gain: Vec<f32> = (0..k).map(|i| 0.5 + wave(i, 13).abs()).collect();
+            let scale: Vec<f32> = (0..k).map(|i| 0.9 + wave(i, 7) / 40.0).collect();
+            let next: Vec<f32> = (0..k).map(|i| 0.7 + wave(i, 11) / 9.0).collect();
+            let up = |v: &[f32]| DeviceBuffer::from_host(stream, v);
+            let (branch, residual, next) = (up(&branch)?, up(&residual)?, up(&next)?);
+            let join = GatedJoin::load(stream, &gain, &scale, 1e-5)?;
+            let scratch = || {
+                if q8 {
+                    GemmAct32::new_routed(stream, m, k)
+                } else {
+                    GemmAct32::new_native_input(stream, m, k)
+                }
+            };
+            let rows = |n: usize| DeviceBuffer::<f32>::zeroed(stream, n * k);
+            let (mut y, mut xn, mut want) = (rows(m)?, rows(m)?, scratch()?);
+            gpu.elem()
+                .enqueue_gated_join(stream, &join, (&branch, &residual), m, &mut y)?;
+            gpu.elem()
+                .enqueue_rms_norm(stream, &y, &next, 1e-6, k, m, &mut xn)?;
+            kernels.enqueue_quantize_gemm32(stream, &xn, m, &mut want, sink)?;
+            let apart = gpu.take_fault()?.is_some();
+            let (mut yj, mut got) = (rows(m)?, scratch()?);
+            kernels.enqueue_gated_join_rms32(
+                stream,
+                JoinNorm32Args {
+                    join: &join,
+                    branch: &branch,
+                    residual: &residual,
+                    next_gain: &next,
+                    norm_eps: 1e-6,
+                    m,
+                    fault: sink,
+                    y: &mut yj,
+                },
+                &mut got,
+            )?;
+            let joined = gpu.take_fault()?.is_some();
+            assert_eq!(
+                (apart, joined),
+                (m > 2, m > 2),
+                "k={k} m={m}: a fault raised"
+            );
+            assert_eq!(got.filled(), m);
+            assert_eq!(
+                bits(y.to_host_vec(stream)?),
+                bits(yj.to_host_vec(stream)?),
+                "k={k} m={m}: the joined rows"
+            );
+            let planes = |a: &GemmAct32| -> Result<_, GpuError> {
+                let n = a.native.as_ref().expect("a native scratch");
+                Ok((
+                    n.q.to_host_vec(stream)?,
+                    n.e.to_host_vec(stream)?,
+                    bits(n.scale.to_host_vec(stream)?),
+                    a.q.to_host_vec(stream)?,
+                    bits(a.d.to_host_vec(stream)?),
+                    a.s.to_host_vec(stream)?,
+                ))
+            };
+            let (a, b) = (planes(&want)?, planes(&got)?);
+            assert!(a.0.iter().any(|&w| w != 0), "k={k} m={m}: empty codes");
+            assert!(a == b, "k={k} m={m} q8={q8}: the planes differ");
+            println!("joined_norm k={k} m={m} q8={q8} planes_equal=true fault={joined} PASS");
         }
         Ok(())
     }

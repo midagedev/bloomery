@@ -250,6 +250,17 @@ pub const fn native_fp4_col_bytes(k: u64) -> u64 {
     }
 }
 
+/// Bytes of one column of `k` values as the fused NVFP4 gate and up launch writes it
+/// (`GemmAct32::new_gate_up_output` where a build has the native FP4 products): the native FP4 column,
+/// a frame word a 64-value step and an arrival word. 0 at a width with no native form.
+#[must_use]
+pub const fn gate_up_fp4_col_bytes(k: u64) -> u64 {
+    match native_fp4_col_bytes(k) {
+        0 => 0,
+        fp4 => fp4 + k / 16 + 4,
+    }
+}
+
 /// Bytes of one native FP8 column of `k` values (an MXFP8 form), which a build with the native
 /// FP8 products holds for its E4M3 sites: a byte a value, a scale byte a 32-value block and the
 /// column's refusal word. A width that is no multiple of 128 has no native form.

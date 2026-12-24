@@ -48,7 +48,7 @@ use crate::site::{
 };
 use crate::tensor::{Q8ACT_SB, Q8Act};
 use crate::weights::Weights;
-use crate::{DeviceBufferRaw, FaultSink, Gpu, GpuError};
+use crate::{DeviceBufferRaw, FaultSink, Gpu, GpuError, Window, WindowMut};
 use cuda_core::DeviceBuffer;
 use gguf::Split;
 use model::arch::kv_quant::KvPair;
@@ -57,12 +57,32 @@ use model::arch::names;
 use model::placement::kernels::attention::{Forms, Head128Scratch};
 
 const WHAT: &str = "attention_h128";
-/// The least rows of a walk whose attention runs the tensor-core walk ([`Kernels::enqueue_attention_tiles`]): below it a
+/// The least rows of a walk whose attention runs the tensor-core walk ([`Kernels::enqueue_tiles`]): below it a
 /// block's key tiles, walked one after another, are longer than the segments the row-at-a-time pass spreads over the
 /// card. [measured on an RTX 5090, Glimmer's NVFP4 folder, a request of n new rows on 4,096, 65,536 and 180,224 cached
 /// keys, this walk against the row-at-a-time one: 32 rows 24.6 / 24.5, 48.0 / 44.3 and 91.6 / 82.5 ms, 48 rows 25.7 / 28.3,
 /// 49.1 / 58.0 and 92.7 / 116.9 ms: 48 is the least size measured faster at all three]
 const PREFILL_ROWS: usize = 48;
+/// Rows `at .. at + n` of `buf`'s rows of `width` values.
+fn rows_of<T>(
+    buf: &DeviceBuffer<T>,
+    (at, n): (usize, usize),
+    width: usize,
+) -> Result<Window<'_, T>, GpuError> {
+    Window::of(buf, at * width * size_of::<T>(), n * width)
+}
+
+/// [`rows_of`] of a buffer a launch writes.
+fn rows_mut<T>(
+    buf: &mut DeviceBuffer<T>,
+    (at, n): (usize, usize),
+    width: usize,
+) -> Result<WindowMut<'_, T>, GpuError> {
+    WindowMut::of_mut(buf, at * width * size_of::<T>(), n * width)
+}
+
+/// The query rows one key tile of the tensor-core walk serves: a ring's chunks are whole counts of them.
+const CHUNK_ALIGN: usize = 64;
 /// The fused q|k|v stack's stem ([`split_fused_qkv`]).
 const QKV_STEM: &str = "attn_qkv.weight";
 
@@ -467,13 +487,26 @@ impl Binding {
             .chain(self.gate.as_ref())
             .any(|p| p.has_gemv(1))
     }
-    /// Maximum append-then-attend chunk. Plane rows have no overwrite hazard.
+    /// Maximum append-then-attend chunk: past it a ring's append writes over a key an earlier row of the walk still reads.
+    /// Plane rows have no overwrite hazard. A longer walk is appended and attended in chunks ([`Binding::enqueue_attend`]),
+    /// its projections over all its rows.
     #[must_use]
     pub fn chunk_rows(&self) -> usize {
         if self.capacity == self.ctx {
             self.ctx
         } else {
             self.capacity - self.window + 1
+        }
+    }
+
+    /// The rows of one append-then-attend chunk of a walk of `m`: all of them where [`Binding::chunk_rows`] holds them, else
+    /// that many cut to whole [`CHUNK_ALIGN`]s, so every chunk but the last fills the tensor-core walk's blocks.
+    fn attend_chunk(&self, m: usize) -> usize {
+        let most = self.chunk_rows();
+        if m <= most || most < CHUNK_ALIGN {
+            most
+        } else {
+            most - most % CHUNK_ALIGN
         }
     }
 
@@ -676,11 +709,11 @@ impl Binding {
         )
     }
 
-    /// `m` rows fit the scratch and one append-then-attend chunk of this layer.
+    /// `m` rows fit the scratch and this layer's store.
     fn fits(&self, s: &Scratch, m: usize) -> Result<(), GpuError> {
         if m == 0
             || m > s.rows
-            || m > self.chunk_rows()
+            || m > self.ctx
             || s.hidden != self.hidden
             || s.heads != self.heads
             || s.kv != self.kv
@@ -725,6 +758,9 @@ impl Binding {
         if x.len() < m * self.hidden {
             return Err(self.misfit(m));
         }
+        if s.staged == m {
+            return Ok(());
+        }
         gpu.elem().enqueue_rms_norm(
             gpu.stream(),
             x,
@@ -734,6 +770,20 @@ impl Binding {
             m,
             &mut s.xn,
         )
+    }
+
+    /// The columns this layer's projections read of its normed rows, for the launch that ends the sub-layer before it to write
+    /// ([`Gemm32Kernels::enqueue_gated_join_rms32`]) over a walk of `m` rows; the layer's [`Binding::enqueue_norm`] and
+    /// quantizer then run nothing. The caller enqueues that launch before the layer. `None`: a walk whose projections run
+    /// the gemv or the W4A16 arm, and a layer or scratch [`WideActs::joined`] does not take.
+    pub fn joined_input<'s>(&self, s: &'s mut Scratch, m: usize) -> Option<&'s mut GemmAct32> {
+        if m <= s.narrow_cols() || s.w4a16_takes(self, m) || self.fits(s, m).is_err() {
+            return None;
+        }
+        let gate = self.gate.as_ref().map_or(self.q.ty, |g| g.ty);
+        let act = s.input.joined(&[self.q.ty, self.k.ty, self.v.ty, gate])?;
+        s.staged = m;
+        Some(act)
     }
 
     /// Stage 2: the dense route of `m` rows (which [`Binding::enqueue_out`] reads too), the
@@ -814,8 +864,10 @@ impl Binding {
             wide_tys[n_wide] = p.ty;
             n_wide += 1;
         }
-        s.input
-            .quantize(gpu, &wide, fault, &s.xn, m, &wide_tys[..n_wide])?;
+        if std::mem::take(&mut s.staged) != m {
+            s.input
+                .quantize(gpu, &wide, fault, &s.xn, m, &wide_tys[..n_wide])?;
+        }
         if let Some(n) = s.narrow.as_mut()
             && projections.into_iter().flatten().any(gemv)
         {
@@ -887,7 +939,9 @@ impl Binding {
 
     /// Stage 3: the head RMS norms and the layer's turn of the scratch's q and k rows in place,
     /// their append with the v rows to `cache`, and the attention into the scratch's attended
-    /// rows ([`Scratch::attended`]).
+    /// rows ([`Scratch::attended`]). A walk longer than a ring keeps ([`Binding::chunk_rows`]) goes in chunks, each appended
+    /// and attended before the next is appended; a row-at-a-time attention longer than the scratch's partial segments hold
+    /// ([`Scratch::new_prompt`]) goes in launches of that many rows.
     ///
     /// # Safety
     /// As [`Binding::enqueue`]'s.
@@ -923,56 +977,76 @@ impl Binding {
                 k: cache_k,
                 v: cache_v,
             } => {
-                // SAFETY: positions and initialized retained rows are the caller's contract;
-                // chunk_rows prevents wrapped appends from destroying an earlier row's window.
-                unsafe {
-                    k.enqueue_append_turn(
-                        stream,
-                        NeoxArgs {
-                            q: &mut s.q,
-                            k: &mut s.k,
-                            v: &s.v,
-                            gq,
-                            gk,
-                            table: &rope.table,
-                            pos,
-                            eps: self.eps,
-                            n_head: self.heads,
+                let (query, key) = (self.heads * HEAD, self.kv * HEAD);
+                let chunk = self.attend_chunk(m);
+                let mut at = 0;
+                while at < m {
+                    let c = (m - at).min(chunk);
+                    let mut q = rows_mut(&mut s.q, (at, c), query)?;
+                    let mut sk = rows_mut(&mut s.k, (at, c), key)?;
+                    let v = rows_of(&s.v, (at, c), key)?;
+                    let at_pos = rows_of(pos, (at, c), 1)?;
+                    // SAFETY: positions and initialized retained rows are the caller's contract; a chunk is at most
+                    // chunk_rows, so its append writes over no key a row of it reads, and every earlier chunk was
+                    // attended before it.
+                    unsafe {
+                        k.enqueue_append_turn(
+                            stream,
+                            NeoxArgs {
+                                q: &mut q,
+                                k: &mut sk,
+                                v: &v,
+                                gq,
+                                gk,
+                                table: &rope.table,
+                                pos: &at_pos,
+                                eps: self.eps,
+                                n_head: self.heads,
+                                n_kv: self.kv,
+                                ctx: self.ctx,
+                                m: c,
+                                fault,
+                                cache_k: &mut *cache_k,
+                                cache_v: &mut *cache_v,
+                            },
+                            self.capacity,
+                            self.turn,
+                        )?;
+                    }
+                    drop((q, sk));
+                    let tiles = s.tiles && c >= PREFILL_ROWS && self.serves_tiles();
+                    s.arms.tiles += u64::from(tiles);
+                    let most = if tiles { c } else { s.part_rows };
+                    let mut from = 0;
+                    while from < c {
+                        let r = (c - from).min(most);
+                        let span = (at + from, r);
+                        let args = H128SwaArgs {
+                            q: &*rows_of(&s.q, span, query)?,
+                            kc: &*cache_k,
+                            vc: &*cache_v,
+                            n_keys: &*rows_of(n_keys, span, 1)?,
+                            scale: 1.0 / (HEAD as f32).sqrt(),
                             n_kv: self.kv,
                             ctx: self.ctx,
-                            m,
+                            m: r,
+                            window: self.window,
+                            sinks,
+                            part_v: &mut s.part_v,
+                            part_ms: &mut s.part_ms,
                             fault,
-                            cache_k,
-                            cache_v,
-                        },
-                        self.capacity,
-                        self.turn,
-                    )?;
+                            y: &mut *rows_mut(&mut s.attended, span, query)?,
+                        };
+                        if tiles {
+                            k.enqueue_tiles(stream, args, self.heads, self.capacity)?;
+                        } else {
+                            k.enqueue_attention(stream, args, self.heads, self.capacity)?;
+                        }
+                        from += r;
+                    }
+                    at += c;
                 }
-                let args = H128SwaArgs {
-                    q: &s.q,
-                    kc: cache_k,
-                    vc: cache_v,
-                    n_keys,
-                    scale: 1.0 / (HEAD as f32).sqrt(),
-                    n_kv: self.kv,
-                    ctx: self.ctx,
-                    m,
-                    window: self.window,
-                    sinks,
-                    part_v: &mut s.part_v,
-                    part_ms: &mut s.part_ms,
-                    fault,
-                    y: &mut s.attended,
-                };
-                if s.tiles {
-                    let tiles =
-                        k.enqueue_attention_tiles(stream, args, self.heads, self.capacity)?;
-                    s.arms.tiles += u64::from(tiles);
-                    Ok(())
-                } else {
-                    k.enqueue_attention(stream, args, self.heads, self.capacity)
-                }
+                Ok(())
             }
             CacheStorage::Quant {
                 fmt,
@@ -1017,28 +1091,35 @@ impl Binding {
                         },
                     )?;
                 }
-                k.quant.enqueue_attention(
-                    stream,
-                    QuantAttnArgs {
-                        q: &s.q,
-                        k_codes,
-                        v_codes,
-                        scales,
-                        n_keys,
-                        scale: 1.0 / (HEAD as f32).sqrt(),
-                        n_head: self.heads,
-                        n_kv: self.kv,
-                        ctx: self.ctx,
-                        m,
-                        window: self.window,
-                        kv,
-                        sinks,
-                        part_v: &mut s.part_v,
-                        part_ms: &mut s.part_ms,
-                        fault,
-                        y: &mut s.attended,
-                    },
-                )
+                let query = self.heads * HEAD;
+                let mut from = 0;
+                while from < m {
+                    let r = (m - from).min(s.part_rows);
+                    k.quant.enqueue_attention(
+                        stream,
+                        QuantAttnArgs {
+                            q: &*rows_of(&s.q, (from, r), query)?,
+                            k_codes: &*k_codes,
+                            v_codes: &*v_codes,
+                            scales: &*scales,
+                            n_keys: &*rows_of(n_keys, (from, r), 1)?,
+                            scale: 1.0 / (HEAD as f32).sqrt(),
+                            n_head: self.heads,
+                            n_kv: self.kv,
+                            ctx: self.ctx,
+                            m: r,
+                            window: self.window,
+                            kv,
+                            sinks,
+                            part_v: &mut s.part_v,
+                            part_ms: &mut s.part_ms,
+                            fault,
+                            y: &mut *rows_mut(&mut s.attended, (from, r), query)?,
+                        },
+                    )?;
+                    from += r;
+                }
+                Ok(())
             }
         }
     }
@@ -1534,24 +1615,16 @@ impl Kernels {
         }
     }
 
-    /// [`Kernels::enqueue_attention`] under [`Scratch::set_tiles`]: a walk of at least [`PREFILL_ROWS`] rows with no sinks, over
-    /// whole packs of eight query heads and a store the walk addresses, takes the tensor-core walk
-    /// (`flash_gqa_h128_prefill`), which stages a key once for 64 query rows; any other the row-at-a-time one. The two
-    /// differ by the walk's f16 rounding of the query rows and the weights. Returns whether the tensor-core walk ran.
-    pub fn enqueue_attention_tiles(
+    /// [`Kernels::enqueue_attention`] on the tensor-core walk, which stages a key once for 64 query rows and writes no partial
+    /// segment, for a walk of [`PREFILL_ROWS`] rows or more of a layer that has it ([`Binding::serves_tiles`]). The two differ by the walk's f16 rounding of the query rows
+    /// and the weights.
+    fn enqueue_tiles(
         &self,
         stream: &cuda_core::CudaStream,
         args: H128SwaArgs<'_>,
         heads: usize,
         rows: usize,
-    ) -> Result<bool, GpuError> {
-        if args.m < PREFILL_ROWS
-            || args.sinks.is_some()
-            || !flash_gqa_h128_prefill::serves(heads, args.n_kv, rows, args.ctx)
-        {
-            self.enqueue_attention(stream, args, heads, rows)?;
-            return Ok(false);
-        }
+    ) -> Result<(), GpuError> {
         self.prefill.enqueue(
             stream,
             H128PrefillArgs {
@@ -1569,14 +1642,18 @@ impl Kernels {
                 fault: args.fault,
                 y: args.y,
             },
-        )?;
-        Ok(true)
+        )
     }
 }
 
 /// Reused step/prompt storage. No allocation occurs during enqueue.
 pub struct Scratch {
     rows: usize,
+    /// The rows of the next walk stage whose normed columns `input` already holds ([`Binding::joined_input`]); 0 where the
+    /// layer norms and quantizes its own.
+    staged: usize,
+    /// The rows the partial segments hold ([`Scratch::new_prompt`]): `rows` but for a prompt pass built of fewer.
+    part_rows: usize,
     hidden: usize,
     heads: usize,
     kv: usize,
@@ -1624,7 +1701,7 @@ pub struct ArmSites {
     /// Projections that ran the served W4A16 arm ([`Scratch::set_served`]): a layer's q, output gate, k and v as one
     /// launch and its O projection as another.
     pub w4a16: u64,
-    /// Attention launches of the tensor-core walk ([`Kernels::enqueue_attention_tiles`]), one a unit and layer.
+    /// Attention launches of the tensor-core walk ([`Kernels::enqueue_tiles`]), one a unit and layer.
     pub tiles: u64,
     /// Projections of `wide` that ran the native FP4 product ([`Scratch::set_wide_fp4`]).
     pub fp4: u64,
@@ -1772,7 +1849,7 @@ impl Scratch {
     /// ([`Scratch::narrow_held`]), whose walks all run the wide arm. A plan of such a scratch counts no arm term past one
     /// row ([`Scratch::planned_bytes`]).
     pub fn new(gpu: &Gpu, bindings: &[Binding], rows: usize) -> Result<Self, GpuError> {
-        Self::build(gpu, bindings, rows, Arm::Step)
+        Self::build(gpu, bindings, (rows, rows), Arm::Step)
     }
 
     /// A scratch of `rows` rows whose gemv arm serves walks of up to `rows` or [`BY_NAME_COLS`] rows, whichever is fewer
@@ -1781,10 +1858,32 @@ impl Scratch {
     /// build with the native FP4 product it holds the FP4 columns beside the q8 blocks of 32, so its NVFP4 projections of
     /// longer walks can run on the tensor cores (W4A4, as the dense block's wide arm; [`Scratch::set_wide_fp4`]).
     pub fn new_columns(gpu: &Gpu, bindings: &[Binding], rows: usize) -> Result<Self, GpuError> {
-        Self::build(gpu, bindings, rows, Arm::Columns)
+        Self::build(gpu, bindings, (rows, rows), Arm::Columns)
     }
 
-    fn build(gpu: &Gpu, bindings: &[Binding], rows: usize, arm: Arm) -> Result<Self, GpuError> {
+    /// [`Scratch::new_columns`] whose partial segments hold `part_rows` rows (1 to `rows`): a row-at-a-time attention of more
+    /// rows runs that many a launch, each row's result the same bit for bit, and the tensor-core walk writes none. The
+    /// partials are the scratch's largest term where a layer attends without a window (80 segments a head).
+    pub fn new_prompt(
+        gpu: &Gpu,
+        bindings: &[Binding],
+        (rows, part_rows): (usize, usize),
+    ) -> Result<Self, GpuError> {
+        if part_rows == 0 || part_rows > rows {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("partial segments of {part_rows} rows in a scratch of {rows}"),
+            ));
+        }
+        Self::build(gpu, bindings, (rows, part_rows), Arm::Columns)
+    }
+
+    fn build(
+        gpu: &Gpu,
+        bindings: &[Binding],
+        (rows, part_rows): (usize, usize),
+        arm: Arm,
+    ) -> Result<Self, GpuError> {
         let Layout {
             hidden,
             heads,
@@ -1795,7 +1894,7 @@ impl Scratch {
             gate,
             narrow,
         } = layout(bindings, rows, arm)?;
-        let _ = Self::planned(bindings, rows, arm)?;
+        let _ = Self::planned(bindings, (rows, part_rows), arm)?;
         let stream = gpu.stream();
         let wide = |n: bool| -> Result<Option<DeviceBuffer<f32>>, GpuError> {
             Ok(if n {
@@ -1806,6 +1905,8 @@ impl Scratch {
         };
         let mut scratch = Self {
             rows,
+            part_rows,
+            staged: 0,
             hidden,
             heads,
             kv,
@@ -1817,8 +1918,8 @@ impl Scratch {
             gate: wide(gate)?,
             gated: wide(gate)?,
             delta: DeviceBuffer::zeroed(stream, rows * hidden)?,
-            part_v: DeviceBuffer::zeroed(stream, rows * heads * segs * HEAD)?,
-            part_ms: DeviceBuffer::zeroed(stream, rows * heads * segs * 2)?,
+            part_v: DeviceBuffer::zeroed(stream, part_rows * heads * segs * HEAD)?,
+            part_ms: DeviceBuffer::zeroed(stream, part_rows * heads * segs * 2)?,
             input: WideActs::new(stream, input, rows, hidden)?,
             output: WideActs::new(stream, output, rows, heads * HEAD)?,
             route: GemmRoute::new(stream, rows, 1)?,
@@ -1887,7 +1988,7 @@ impl Scratch {
     }
 
     /// Whether a walk of at least [`PREFILL_ROWS`] rows attends on the tensor cores where the layer admits it
-    /// ([`Kernels::enqueue_attention_tiles`], [`Binding::serves_tiles`]) instead of a row at a time. Off by default: the
+    /// ([`Kernels::enqueue_tiles`], [`Binding::serves_tiles`]) instead of a row at a time. Off by default: the
     /// row-at-a-time walk's rows are the one-row walk's bit for bit. Its own switch, whatever the projections run
     /// ([`Scratch::set_served`], [`Scratch::set_wide_fp4`]): a gate reads this walk's rounding alone, over exact ones.
     pub fn set_tiles(&mut self, on: bool) {
@@ -1905,6 +2006,12 @@ impl Scratch {
                 q.set_native(on);
             }
         }
+    }
+
+    /// Forget columns a launch staged for a layer that never ran ([`Binding::joined_input`]): a walk calls it before its
+    /// first layer.
+    pub fn clear_joined(&mut self) {
+        self.staged = 0;
     }
 
     /// Whether the scratch holds the native FP4 columns [`Scratch::set_wide_fp4`] turns on, on or off now: a
@@ -1981,16 +2088,20 @@ impl Scratch {
     }
     /// Exact device allocation of [`Scratch::new`]'s scratch, including typed activation forms and the dense route table.
     pub fn planned_bytes(bindings: &[Binding], rows: usize) -> Result<usize, GpuError> {
-        Self::planned(bindings, rows, Arm::Step)
+        Self::planned(bindings, (rows, rows), Arm::Step)
     }
 
     /// Exact device allocation of [`Scratch::new_columns`]'s scratch: [`Scratch::planned_bytes`] and the gemv arm's forms
     /// and staging at `rows` or [`BY_NAME_COLS`] columns.
     pub fn planned_bytes_columns(bindings: &[Binding], rows: usize) -> Result<usize, GpuError> {
-        Self::planned(bindings, rows, Arm::Columns)
+        Self::planned(bindings, (rows, rows), Arm::Columns)
     }
 
-    fn planned(bindings: &[Binding], rows: usize, arm: Arm) -> Result<usize, GpuError> {
+    fn planned(
+        bindings: &[Binding],
+        (rows, part_rows): (usize, usize),
+        arm: Arm,
+    ) -> Result<usize, GpuError> {
         let Layout {
             hidden,
             heads,
@@ -2020,7 +2131,7 @@ impl Scratch {
             gate,
         };
         shape
-            .bytes(rows as u64)
+            .bytes_parts(rows as u64, part_rows as u64)
             .and_then(|n| n.checked_add(shape.narrow_bytes(narrow as u64)?))
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| GpuError::shape(WHAT, "scratch allocation overflow"))

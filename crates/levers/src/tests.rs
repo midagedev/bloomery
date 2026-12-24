@@ -832,6 +832,9 @@ fn accessors_read_their_rows() {
             METAL_MX8,
             INK2_PASS_ACT,
             PROJ_ACT,
+            PASS_ROWS,
+            PASS_JOIN,
+            PASS_MLP,
             PASS_ATTN,
             INK2_LOOPCD,
             INK2_LOOPCD_REF,
@@ -926,6 +929,69 @@ fn pass_attn_takes_its_two_words_and_refuses_the_rest() {
         let text = e.to_string();
         assert!(
             text.contains(PASS_ATTN) && text.contains("one of rows, tiles"),
+            "{text}"
+        );
+    }
+}
+
+/// `BLOOMERY_PASS_ROWS` names no count unset (the load picks), takes its three counts, and refuses any other by name.
+#[test]
+fn pass_rows_takes_its_three_counts_and_refuses_the_rest() {
+    let rows = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.pass_rows());
+    assert_eq!(rows(&[]).unwrap(), None);
+    for (word, n) in [("512", 512), ("1024", 1024), ("2048", 2048)] {
+        assert_eq!(rows(&[(PASS_ROWS, word)]).unwrap(), Some(n));
+    }
+    for bad in ["0", "256", "4096", "2048 ", ""] {
+        let Err(e) = rows(&[(PASS_ROWS, bad)]) else {
+            panic!("{bad:?} is no count of the row and must be refused");
+        };
+        let text = e.to_string();
+        assert!(
+            text.contains(PASS_ROWS) && text.contains("one of 512, 1024, 2048"),
+            "{text}"
+        );
+    }
+}
+
+/// `BLOOMERY_PASS_JOIN` names no word unset (the load picks), takes its two words, and refuses any other by name.
+#[test]
+fn pass_join_takes_its_two_words_and_refuses_the_rest() {
+    let on = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.pass_join_fused());
+    assert_eq!(on(&[]).unwrap(), None);
+    assert_eq!(on(&[(PASS_JOIN, "split")]).unwrap(), Some(false));
+    assert_eq!(on(&[(PASS_JOIN, "fused")]).unwrap(), Some(true));
+    for bad in ["1", "FUSED", ""] {
+        let Err(e) = on(&[(PASS_JOIN, bad)]) else {
+            panic!("{bad:?} is not a word of the row and must be refused");
+        };
+        let text = e.to_string();
+        assert!(
+            text.contains(PASS_JOIN) && text.contains("one of split, fused"),
+            "{text}"
+        );
+    }
+}
+
+/// `BLOOMERY_PASS_MLP` names no word unset (the load picks), takes its three words, and refuses any other by name with
+/// the words the row takes.
+#[test]
+fn pass_mlp_takes_its_three_words_and_refuses_the_rest() {
+    let arm = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.pass_mlp());
+    assert_eq!(arm(&[]).unwrap(), None);
+    assert_eq!(arm(&[(PASS_MLP, "split")]).unwrap(), Some(PassMlp::Split));
+    assert_eq!(arm(&[(PASS_MLP, "fused")]).unwrap(), Some(PassMlp::Fused));
+    assert_eq!(
+        arm(&[(PASS_MLP, "fused-tiles")]).unwrap(),
+        Some(PassMlp::FusedTiles)
+    );
+    for bad in ["FUSED", "tiles", "1", ""] {
+        let Err(e) = arm(&[(PASS_MLP, bad)]) else {
+            panic!("{bad:?} is not a word of the row and must be refused");
+        };
+        let text = e.to_string();
+        assert!(
+            text.contains(PASS_MLP) && text.contains("one of split, fused, fused-tiles"),
             "{text}"
         );
     }

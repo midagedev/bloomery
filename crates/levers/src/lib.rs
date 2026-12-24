@@ -35,10 +35,10 @@ use registry::REGISTRY;
 pub use registry::{
     AUTOTUNE, BULK_PROMPT, ELASTIC, INK2_DENSE, INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES,
     INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES, INK2_PASSES_MAX, METAL_MX8, NL_WEIGHTS,
-    NL_WEIGHTS_MAX, NL_WEIGHTS_MIN, NL_WEIGHTS_PLACES, PASS_ATTN, PREPARE_Q8, PROJ_ACT,
-    RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS,
-    ROUTE_RESIDENT_BONUS_MAX, ROUTE_RESIDENT_BONUS_PLACES, ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP,
-    SPLIT_WALK, XSTREAM,
+    NL_WEIGHTS_MAX, NL_WEIGHTS_MIN, NL_WEIGHTS_PLACES, PASS_ATTN, PASS_JOIN, PASS_MLP, PASS_ROWS,
+    PREPARE_Q8, PROJ_ACT, RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, ROUTE_CENSUS, ROUTE_MASK,
+    ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX, ROUTE_RESIDENT_BONUS_PLACES, ROUTE_TOPK,
+    ROUTE_TOPK_MAX, SCHEMAJUMP, SPLIT_WALK, XSTREAM,
 };
 pub use registry::{
     CARD_BUDGET, CARD_DONTNEED, CARD_EXPERTS_CAP, CARD_MARGIN, CED, CHECK_FINITE, DRAFT,
@@ -803,6 +803,18 @@ pub enum RecallWide {
     Off,
     /// `24` or `32` ([`RECALL_WIDE_MAX`] at most): that many rows, asked by name.
     Rows(usize),
+}
+
+/// The words of `BLOOMERY_PASS_MLP`'s row: how a prompt pass's NVFP4 dense block runs its gate, up
+/// and SwiGLU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassMlp {
+    /// Three launches.
+    Split,
+    /// One, its blocks ordered by the weights' rows.
+    Fused,
+    /// One, its blocks ordered by the prompt's rows.
+    FusedTiles,
 }
 
 /// The words of `BLOOMERY_INK2_PASS_ACT`'s row: which of the Inkling 2 prompt pass's routed-expert
@@ -2183,6 +2195,35 @@ impl Levers {
     #[must_use]
     pub fn proj_act_fp4(&self) -> Option<bool> {
         self.word(PROJ_ACT).map(|w| w == "fp4")
+    }
+
+    /// `BLOOMERY_PASS_ROWS`: the rows a unit of the prompt pass holds; `None` unset, where the load
+    /// picks.
+    #[must_use]
+    pub fn pass_rows(&self) -> Option<usize> {
+        self.word(PASS_ROWS).map(|word| {
+            word.parse()
+                .unwrap_or_else(|e| panic!("{PASS_ROWS} holds {word:?}, no count: {e}"))
+        })
+    }
+
+    /// `BLOOMERY_PASS_JOIN`: whether a prompt pass's joins, norms and FP4 roundings are one launch
+    /// (`fused`) or three (`split`); `None` unset, where the load takes one if it can.
+    #[must_use]
+    pub fn pass_join_fused(&self) -> Option<bool> {
+        self.word(PASS_JOIN).map(|w| w == "fused")
+    }
+
+    /// `BLOOMERY_PASS_MLP`: how a prompt pass's NVFP4 dense block runs its gate, up and SwiGLU;
+    /// `None` unset, where the load takes the fused launch if it can.
+    #[must_use]
+    pub fn pass_mlp(&self) -> Option<PassMlp> {
+        self.word(PASS_MLP).map(|w| match w {
+            "split" => PassMlp::Split,
+            "fused" => PassMlp::Fused,
+            "fused-tiles" => PassMlp::FusedTiles,
+            other => panic!("{PASS_MLP} holds {other:?}, a word its row does not take"),
+        })
     }
 
     /// `BLOOMERY_PASS_ATTN`: whether a prompt pass's attention walks its keys on the tensor cores
