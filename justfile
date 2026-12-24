@@ -5070,6 +5070,14 @@ gate-gpu-glimmer-body:
     BLOOMERY_MODEL=muse-glimmer ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glimmer-body && bash tools/gate.sh --oxide --release -p bloomery-gpu-glimmer --lib && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glimmer --release --bin gate_glimmer_body && env -u BLOOMERY_CARD_BUDGET -u BLOOMERY_FIXTURE_MODEL BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glimmer_body'
 # --- end glimmer-body ---
 
+# --- glimmer-host ---
+# Muse Glimmer's first layers on the host (`--host-layers`, gate_glimmer_host's doc): a ten-layer cut of Meta's Q4_K file
+# (tools/ref/glimmer-q4k-cut.py --layers 10, /models/fixtures/glimmer-q4k/) split five and five, against the same file whole on the
+# card and mainline llama.cpp's frozen node dumps (refset family lcpp-glimmer). Fixture tier only. One card (any idle one, 12 GB or more).
+gate-gpu-glimmer-host:
+    BLOOMERY_MODEL=muse-glimmer ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glimmer-host && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glimmer --release --bin gate_glimmer_host && env -u BLOOMERY_CARD_BUDGET -u BLOOMERY_FIXTURE_MODEL BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glimmer_host'
+# --- end glimmer-host ---
+
 # --- glimmer-dflash (round g5) ---------------------------------------------------------------------------------------------------------
 # Muse Glimmer's verify of 8 rows behind the session (gate_glimmer_dflash's doc): on the NVFP4 fixture cut, a replay draft that
 # proposes the plain run's own ids (one wrong every third pass) decodes the plain run's ids. Meta's DFlash2 draft beside the Q4_K
