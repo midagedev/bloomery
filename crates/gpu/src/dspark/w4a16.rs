@@ -630,6 +630,9 @@ pub struct Nv4Owned {
     k: usize,
 }
 
+/// Row `r` of a matrix into a slice of a row's values, read by many threads at once.
+pub type RowInto<'a> = dyn Fn(usize, &mut [f32]) -> Result<(), GpuError> + Sync + 'a;
+
 /// The scale codes a block tries, from the least that holds its greatest value down: eight are an
 /// octave, and past half of it the clipped value costs more than the others gain.
 const SCALE_TRIES: u8 = 8;
@@ -694,10 +697,8 @@ fn quantize_block(v: &[f32; BLOCK]) -> (u8, [u8; BLOCK / 2]) {
 }
 
 impl Nv4Owned {
-    /// `rows` rows of `k` values quantized from bf16 on the host's pool, `k` a multiple of 16: the
-    /// tensor scale puts the greatest value at the top of the block scales, and each block takes the
-    /// scale of the least squared error. A length that is not `rows · k` and a value that is not
-    /// finite are refused by name. Load-time only.
+    /// [`Nv4Owned::from_rows`] of `rows` rows of `k` values that lie in memory as bf16; a length that
+    /// is not `rows · k` is refused by name. Load-time only.
     pub fn from_bf16(bits: &[u16], rows: usize, k: usize) -> Result<Nv4Owned, GpuError> {
         if k == 0 || !k.is_multiple_of(BLOCK) || bits.len() != rows * k {
             return Err(GpuError::shape(
@@ -708,41 +709,89 @@ impl Nv4Owned {
                 ),
             ));
         }
-        let wide = |b: u16| f32::from_bits(u32::from(b) << 16);
-        let top = bits.iter().map(|b| b & 0x7FFF).max().unwrap_or(0);
-        if top >= 0x7F80 {
+        Nv4Owned::from_rows(rows, k, &|r, out| {
+            for (v, &b) in out.iter_mut().zip(&bits[r * k..(r + 1) * k]) {
+                *v = f32::from_bits(u32::from(b) << 16);
+            }
+            Ok(())
+        })
+    }
+
+    /// `rows` rows of `k` values quantized on the host's pool, `k` a multiple of 16: the tensor scale
+    /// puts the greatest value at the top of the block scales, and each block takes the scale of the
+    /// least squared error. `row` reads each row twice, the greatest value first, so the host holds a
+    /// row a thread beside the codes and never the matrix. A row that does not read and a value that
+    /// is not finite are refused by name. Load-time only.
+    pub fn from_rows(rows: usize, k: usize, row: &RowInto<'_>) -> Result<Nv4Owned, GpuError> {
+        if k == 0 || !k.is_multiple_of(BLOCK) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("rows of {k} values: an NVFP4 row runs in blocks of {BLOCK}"),
+            ));
+        }
+        let refused: std::sync::Mutex<Option<GpuError>> = std::sync::Mutex::new(None);
+        let refuse = |e: GpuError| {
+            refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert(e);
+        };
+        let taken = || {
+            refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .map_or(Ok(()), Err)
+        };
+        let top = std::sync::atomic::AtomicU32::new(0);
+        threads::pool().for_each_chunk(rows, |range| {
+            let mut v = vec![0.0f32; k];
+            let mut most = 0u32;
+            for r in range {
+                if let Err(e) = row(r, &mut v) {
+                    return refuse(e);
+                }
+                most = v.iter().fold(most, |m, x| m.max(x.to_bits() & 0x7FFF_FFFF));
+            }
+            top.fetch_max(most, std::sync::atomic::Ordering::Relaxed);
+        });
+        taken()?;
+        let top = f32::from_bits(top.into_inner());
+        if !top.is_finite() {
             return Err(GpuError::shape(
                 WHAT,
                 format!("{rows} rows of {k} hold a value that is not finite"),
             ));
         }
-        let scale = if top == 0 {
+        let scale = if top == 0.0 {
             1.0
         } else {
-            wide(top) / (6.0 * ue4m3_host(0x7E))
+            top / (6.0 * ue4m3_host(0x7E))
         };
         let inv = 1.0 / scale;
         type Part = (usize, Vec<u8>, Vec<u8>);
         let parts: std::sync::Mutex<Vec<Part>> = std::sync::Mutex::new(Vec::new());
         threads::pool().for_each_chunk(rows, |range| {
             let first = range.start;
-            let part = &bits[range.start * k..range.end * k];
-            let mut codes = Vec::with_capacity(part.len() / 2);
-            let mut scales = Vec::with_capacity(part.len() / BLOCK);
-            let mut v = [0.0f32; BLOCK];
-            for blk in part.as_chunks::<BLOCK>().0 {
-                for (v, &b) in v.iter_mut().zip(blk) {
-                    *v = wide(b) * inv;
+            let mut codes = Vec::with_capacity(range.len() * k / 2);
+            let mut scales = Vec::with_capacity(range.len() * k / BLOCK);
+            let mut values = vec![0.0f32; k];
+            for r in range {
+                if let Err(e) = row(r, &mut values) {
+                    return refuse(e);
                 }
-                let (s, c) = quantize_block(&v);
-                scales.push(s);
-                codes.extend(c);
+                for blk in values.as_chunks::<BLOCK>().0 {
+                    let (s, c) = quantize_block(&blk.map(|x| x * inv));
+                    scales.push(s);
+                    codes.extend(c);
+                }
             }
             parts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push((first, codes, scales));
         });
+        taken()?;
         let mut parts = parts
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1383,6 +1432,9 @@ mod tests {
         assert!(rel > 0.02, "relative error {rel}: not four bits");
         assert!(Nv4Owned::from_bf16(&bits[1..], rows, k).is_err());
         assert!(Nv4Owned::from_bf16(&vec![0x7F80; k], 1, k).is_err());
+        let short =
+            |r: usize, _: &mut [f32]| Err(GpuError::shape(WHAT, format!("row {r} does not read")));
+        assert!(Nv4Owned::from_rows(rows, k, &short).is_err());
         let zeros = Nv4Owned::from_bf16(&vec![0; k], 1, k).unwrap();
         assert!(zeros.codes.iter().chain(&zeros.scales).all(|&b| b == 0));
     }

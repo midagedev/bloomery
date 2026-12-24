@@ -24,7 +24,7 @@ use bloomery_gpu::dspark::head::{HeadTail, HeadWeights};
 use bloomery_gpu::dspark::latent_draft::{
     BlockTarget, LATENT, LatentDims, LatentDraft, LatentFuse, LatentLayer, ROPE, Seat,
 };
-use bloomery_gpu::dspark::w4a16::{Nv4Owned, Nv4Rows};
+use bloomery_gpu::dspark::w4a16::{Nv4Owned, Nv4Rows, RowInto};
 use bloomery_gpu::dspark::{HeadSource, Q8Rows, Submit};
 use bloomery_gpu::model::{ChainBody, refuse_reserve_past};
 use bloomery_gpu::{DeviceTensor, Gpu, GpuError};
@@ -42,19 +42,20 @@ const CONF: &str = "confidence_head.proj";
 /// The ids one block proposes.
 pub const WIDTH: usize = 7;
 
-/// The block's working buffers, the head's rows, the kernel modules and the captured graphs on the
-/// card. The widest buffer is the attention's partials, 36.8 MB at the released widths: 224 query
-/// rows by 80 segments by 514 values [derived]. A load whose buffers pass [`SCRATCH_BUFFERS`] is
-/// refused by name; the last quarter is the rest's [assumed].
-pub const SCRATCH_ALLOWANCE: u64 = 64 << 20;
+/// The draft's working buffers, the kernel modules and the captured graphs on the card. The widest
+/// buffer is the attention's partials, 36.8 MB at the released widths: 224 query rows by 80 segments
+/// by 514 values; the head's four stages of seven rows over the vocabulary are 13.5 MB more
+/// [derived]. A load whose buffers pass [`SCRATCH_BUFFERS`] is refused by name; the last quarter is
+/// the rest's [assumed].
+pub const SCRATCH_ALLOWANCE: u64 = 96 << 20;
 
-/// The share of [`SCRATCH_ALLOWANCE`] the block's own buffers may take.
+/// The share of [`SCRATCH_ALLOWANCE`] the draft's buffers may take ([`LatentDraft::scratch_bytes`]).
 pub const SCRATCH_BUFFERS: u64 = SCRATCH_ALLOWANCE / 4 * 3;
 
 /// The target's side of a load.
 pub struct TargetSide<'a> {
-    /// Its output matrix: `(rows, values a row, BF16 bits)`.
-    pub head: (usize, usize, &'a [u16]),
+    /// Its output matrix: `(rows, values a row, a row's reader)`.
+    pub head: (usize, usize, &'a RowInto<'a>),
     /// Its output norm's gain and epsilon.
     pub norm: (&'a [f32], f32),
     /// Its embedding rows.
@@ -119,10 +120,10 @@ impl Dfly {
         d: &hy4::Draft,
         src: &dyn Bf16Source,
     ) -> Result<Dfly, GpuError> {
-        let (rows, k, bits) = body.output_bits()?;
+        let (rows, k, row) = body.output_rows()?;
         let gain = body.output_gain()?;
         let side = TargetSide {
-            head: (rows, k, &bits),
+            head: (rows, k, &*row),
             norm: (&gain, ChainBody::head_eps(body)),
             embed: &body.embedding(),
         };
@@ -136,7 +137,9 @@ impl Dfly {
     }
 
     /// The draft `d` states over `src`'s tensors, beside `target`. A tensor the file lacks or holds
-    /// at another shape is refused by name. Load-time only.
+    /// at another shape is refused by name. The output matrix goes first: what its packing holds on
+    /// the host, twice its four-bit rows (0.42 GB at the released widths [derived]), is given back
+    /// before the embedding rows (0.74 GB) take the host reserve of [`weight_bytes`]. Load-time only.
     pub fn new(
         gpu: &Gpu,
         d: &hy4::Draft,
@@ -145,6 +148,7 @@ impl Dfly {
     ) -> Result<Dfly, GpuError> {
         let dims = dims(d)?;
         let r = Reader { gpu, d, src };
+        let own = own_head(gpu, d, target.head)?;
         let layers = (0..d.layers.len())
             .map(|i| r.layer(i))
             .collect::<Result<Vec<_>, _>>()?;
@@ -154,7 +158,7 @@ impl Dfly {
             norm: r.tensor("final_norm.weight", &[d.hidden], (1, d.hidden))?,
             eps: d.eps,
             tail: HeadTail::Correction(Box::new(r.correction(target.embed)?)),
-            source: HeadSource::Own4(own_head(gpu, d, target.head)?),
+            source: HeadSource::Own4(own),
         };
         let net = LatentDraft::new(gpu, dims, layers, r.fuse(target.norm)?, head, &mask)?;
         refuse_reserve_past(
@@ -200,7 +204,7 @@ impl Dfly {
 fn own_head(
     gpu: &Gpu,
     d: &hy4::Draft,
-    (rows, k, bits): (usize, usize, &[u16]),
+    (rows, k, row): (usize, usize, &RowInto<'_>),
 ) -> Result<Nv4Rows, GpuError> {
     if (rows, k) != (d.vocab, d.hidden) {
         return Err(GpuError::shape(
@@ -211,8 +215,8 @@ fn own_head(
             ),
         ));
     }
-    let m = Nv4Owned::from_bf16(bits, rows, k)?;
-    Nv4Rows::upload(gpu.stream(), &Nv4Rows::pack(&m.matrix()?, &|r| r)?)
+    let packed = Nv4Rows::pack(&Nv4Owned::from_rows(rows, k, row)?.matrix()?, &|r| r)?;
+    Nv4Rows::upload(gpu.stream(), &packed)
 }
 
 /// The file's tensors at the draft's widths.

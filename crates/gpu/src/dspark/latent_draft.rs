@@ -380,8 +380,8 @@ impl LatentDraft {
         })
     }
 
-    /// The device bytes of the block's own buffers, a stage's rows each: beside them stand the
-    /// head's rows, the kernel modules and the captured graphs.
+    /// The device bytes of the working buffers, a stage's rows each, the head's with them: beside
+    /// them stand the kernel modules and the captured graphs.
     #[must_use]
     pub fn scratch_bytes(&self) -> u64 {
         let Scratch {
@@ -425,6 +425,8 @@ impl LatentDraft {
         of(floats.iter().map(|b| b.len()).sum::<usize>())
             + of(words.iter().map(|b| b.len()).sum())
             + cols.iter().map(|c| Cols::bytes_at(c.k)).sum::<u64>()
+            + self.k.nv.bytes()
+            + self.head.scratch_bytes()
     }
 
     /// The draft's widths.

@@ -25,6 +25,7 @@ use std::time::Instant;
 use bloomery_gpu::arch::hybrid::{Acts, GqaCx, Site};
 use bloomery_gpu::card_leg::{CardLeg, LegBufs, LegShape, LegStacks};
 use bloomery_gpu::checkpoint::{Checkpoints, Marked};
+use bloomery_gpu::dspark::w4a16::{RowInto, bf16_round};
 use bloomery_gpu::engram_delta::EngramDeltaKernels;
 use bloomery_gpu::flash::{FlashKernels, partials_ms_len, partials_v_len, window_partials_lens};
 use bloomery_gpu::flash_chunk::{FlashChunkKernels, ROWS};
@@ -1396,9 +1397,9 @@ impl Body {
         Ok(gain)
     }
 
-    /// The file's `output.weight` as bf16 on the host: its rows, a row's values and the bits, a value
-    /// of another type rounded to the nearest.
-    pub(crate) fn output_bits(&self) -> Result<(usize, usize, Vec<u16>), GpuError> {
+    /// The file's `output.weight` read a row at a time on the host: its rows, a row's values and the
+    /// reader, each value the nearest bf16.
+    pub(crate) fn output_rows(&self) -> Result<(usize, usize, Box<RowInto<'_>>), GpuError> {
         let (file, name, k) = (&self.host.file, names::output(), self.sh.hidden);
         let Some((_, t)) = file.find(&name) else {
             return Err(GpuError::tensor(WHAT, name, "the output matrix"));
@@ -1407,24 +1408,23 @@ impl Body {
         let raw = file.data(&name)?;
         let rows = usize::try_from(t.dims[1])
             .map_err(|_| GpuError::shape(WHAT, "the output matrix's rows are past usize"))?;
-        if ty == GgmlType::BF16 {
-            let words = raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| u16::from_le_bytes(*b));
-            return Ok((rows, k, words.collect()));
+        if rows == 0 || !raw.len().is_multiple_of(rows) {
+            return Err(GpuError::tensor(
+                WHAT,
+                name,
+                "an output matrix of whole rows",
+            ));
         }
         let bytes = raw.len() / rows;
-        let mut row = vec![0f32; k];
-        let mut bits = Vec::with_capacity(rows * k);
-        for r in raw.chunks_exact(bytes) {
-            gguf::dequant_row(ty, r, &mut row).map_err(|e| GpuError::plan(WHAT, e))?;
-            let near =
-                |&v: &f32| (bloomery_gpu::dspark::w4a16::bf16_round(v).to_bits() >> 16) as u16;
-            bits.extend(row.iter().map(near));
-        }
-        Ok((rows, k, bits))
+        let read = move |r: usize, out: &mut [f32]| {
+            gguf::dequant_row(ty, &raw[r * bytes..(r + 1) * bytes], out)
+                .map_err(|e| GpuError::plan(WHAT, e))?;
+            for v in out {
+                *v = bf16_round(*v);
+            }
+            Ok(())
+        };
+        Ok((rows, k, Box::new(read)))
     }
 
     /// [`Body::embed_into`] over the file alone, for a load that reads its rows on many threads.

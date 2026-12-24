@@ -91,7 +91,8 @@
 //!   the word `dspark`, the word with no draft beside the model, with the draft of Hy4.1-flash beside a
 //!   file whose name is Hy4-flash's, and on a card with room for the model alone. The last three with
 //!   nothing named listen, run plain and say why; the pair of the names drafts under a warning where the
-//!   flag names it.
+//!   flag names it. So do two slots with a width set for the draft, and a card where the draft leaves
+//!   the step its room and the prompt pass none; there a draft asked for stays and the prompt is stepped.
 //! - `image_request_is_served` (with `--mmproj`): a server of one slot at [`CTX`] with the
 //!   projector, undrafted and under each draft, prints the `vision_seat` and `vision` records, and a
 //!   greedy chat request holding a 448 × 448 image, then one that samples, answer 200 with [`IMAGE_N`]
@@ -529,7 +530,9 @@ mod gate {
                     got.schema,
                     plain.schema
                 );
-                let text = got.schema.as_str().is_some_and(|t| !t.is_empty());
+                // The answer as its schema reads it: a string that holds something between its quotes.
+                let held = got.schema.as_str().map(serde_json::from_str::<String>);
+                let text = matches!(held, Some(Ok(t)) if !t.is_empty());
                 check(
                     &mut ok,
                     "a_draft_reads_logprobs_and_a_schema",
@@ -596,7 +599,7 @@ mod gate {
             good &= names_its_draft(
                 c,
                 (dir, "block-hy4"),
-                (Beside::Block(&of_hy4, folder), None),
+                (Beside::Block(&of_hy4, folder), ("1", None)),
                 ("warning: --draft-model:", "state Hy4,"),
                 true,
             )?;
@@ -611,7 +614,7 @@ mod gate {
             good &= names_its_draft(
                 c,
                 (dir, "found-hy4"),
-                (Beside::Folder(&near, None), None),
+                (Beside::Folder(&near, None), ("1", None)),
                 (off, "state Hy4,"),
                 false,
             )?;
@@ -642,7 +645,7 @@ mod gate {
         good &= names_its_draft(
             c,
             (dir, "found-unfilled"),
-            (Beside::Folder(&zeros, None), None),
+            (Beside::Folder(&zeros, None), ("1", None)),
             (off, "holds a run of zeros"),
             false,
         )?;
@@ -663,10 +666,34 @@ mod gate {
             && names_its_draft(
                 c,
                 (dir, "found-tight"),
-                (Beside::Folder(&found, None), Some(half)),
+                (Beside::Folder(&found, None), ("1", Some(half))),
                 (off, "reserve is refused"),
                 false,
             )?;
+        good &= names_its_draft(
+            c,
+            (dir, "found-two-slots"),
+            (Beside::Folder(&found, None), ("2", None)),
+            (off, "--parallel 2"),
+            false,
+        )?;
+        // At the drafted plan's floor the step fits and the prompt pass does not: a found draft gives its room to the pass,
+        // and one asked for keeps it.
+        let at_floor = ("1", Some(drafted));
+        good &= names_its_draft(
+            c,
+            (dir, "found-pass"),
+            (Beside::Folder(&found, None), at_floor),
+            (off, "holds no prompt pass"),
+            false,
+        )?;
+        good &= names_its_draft(
+            c,
+            (dir, "asked-pass"),
+            (Beside::Folder(&found, ask), at_floor),
+            ("prompt steps:", ""),
+            true,
+        )?;
         check(
             &mut ok,
             "a draft the seat does not run is refused by name",
@@ -675,16 +702,23 @@ mod gate {
         Ok(ok)
     }
 
-    /// Whether a server with `beside`, at a card budget where one is given, listens, prints a line that starts as `line.0` and holds
+    /// Whether a server with `beside`, at its `--parallel` and a card budget where one is given, listens, prints a line that starts as `line.0` and holds
     /// `line.1`, and names the block draft in `/props` exactly where it `drafts`.
     fn names_its_draft(
         c: &serve_gate::Clauses,
         (dir, name): (&Path, &str),
-        (beside, budget): (Beside<'_>, Option<u64>),
+        (beside, size): (Beside<'_>, (&str, Option<u64>)),
         line: (&str, &str),
         drafts: bool,
     ) -> Result<bool, GateError> {
-        let (mut s, d) = start(c, (dir, name), beside, ("1", budget), (&[], &[]))?;
+        // A width no draft is left to use stops a found draft's server no more than the draft does.
+        let width: &[_] = &[(bloomery_levers::MTP_WIDTH, "fixed")];
+        let env = if name == "found-two-slots" {
+            width
+        } else {
+            &[]
+        };
+        let (mut s, d) = start(c, (dir, name), beside, size, (env, &[]))?;
         let err_log = d.join("server.err");
         let addr = match s.address(&err_log, LISTEN_POLLS, Duration::from_secs(1)) {
             Ok(addr) => addr,

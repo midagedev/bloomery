@@ -704,13 +704,16 @@ impl<F: Family> Log<F> {
 /// ([`Tiered::settle_unset_draft`]) or after that plan was refused ([`Tiered::drop_unset_draft`]). One seat runs in a process.
 static UNSET_DRAFT_OFF: OnceLock<()> = OnceLock::new();
 
-/// Turns the unset draft off and prints why, once.
+/// Turns the unset draft off and prints why, once, and that a width set for it acts on nothing.
 fn unset_draft_off(why: &str) {
     if UNSET_DRAFT_OFF.set(()).is_ok() {
         Record::new(&record::DRAFT_UNSET_HYBRID)
             .w("draft", "off")
             .w("why", why)
             .eprint();
+        if Levers::from_env().is_ok_and(|l| l.mtp_width().is_some()) {
+            eprintln!("draft: BLOOMERY_MTP_WIDTH has no drafted window to act on");
+        }
     }
 }
 
@@ -796,7 +799,8 @@ fn unset_draft_on<F: Family>() -> bool {
 /// family drafts by default ([`Family::unset_draft`]), else runs the plain path; `lookup` drafts
 /// from the sequence's own ids on a family that takes it ([`Family::DRAFT_WORDS`]). Any other word,
 /// `mtp` on a family with no MTP layer, and a width beside no draft on a family of the lookup are
-/// refused by name.
+/// refused by name; a width whose block draft the seat itself turned off is not
+/// ([`unset_draft_off`]), for a draft nobody named stops no start.
 fn draft_asked<F: Family>(flags: &Flags<F>) -> Result<Option<Asked>, GateError> {
     let levers = Levers::from_env().map_err(|e| e.to_string())?;
     let word = levers.draft_word(F::DRAFT_WORDS);
@@ -844,7 +848,8 @@ fn draft_asked<F: Family>(flags: &Flags<F>) -> Result<Option<Asked>, GateError> 
         )
         .into()),
         Ok(_) => {
-            if F::DRAFT_WORDS.contains(&DraftWord::Lookup) {
+            let yielded = F::BLOCK_DRAFT && UNSET_DRAFT_OFF.get().is_some();
+            if F::DRAFT_WORDS.contains(&DraftWord::Lookup) && !yielded {
                 let why = "BLOOMERY_DRAFT is unset or off";
                 bloomery_gpu_gates::bind::refuse_plain_width(&levers, Some(why))?;
             }
@@ -1612,6 +1617,8 @@ impl<F: Family> Tiered for Hybrid<F> {
         let found = flags.found;
         if found {
             (flags.found, flags.draft_model, flags.block) = (false, None, None);
+            // A pass planned while the draft held its room is not the next plan's.
+            flags.pass = None;
         }
         let on = found || unset_draft_on::<F>();
         if on {
@@ -1620,6 +1627,10 @@ impl<F: Family> Tiered for Hybrid<F> {
             ));
         }
         on
+    }
+
+    fn found_draft(flags: &Flags<F>) -> bool {
+        flags.found
     }
 
     /// One slot under a draft: it follows one sequence.

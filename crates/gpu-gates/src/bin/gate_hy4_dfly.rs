@@ -732,7 +732,13 @@ mod gate {
         embed: &EmbedRow<'_>,
     ) -> Result<Dfly, GateError> {
         let side = TargetSide {
-            head: (file.d.vocab, file.d.hidden, bits),
+            head: (file.d.vocab, file.d.hidden, &|r, out| {
+                let k = out.len();
+                for (v, &b) in out.iter_mut().zip(&bits[r * k..(r + 1) * k]) {
+                    *v = f32::from_bits(u32::from(b) << 16);
+                }
+                Ok(())
+            }),
             norm: (norm, 1e-5),
             embed,
         };

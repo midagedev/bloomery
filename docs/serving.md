@@ -1749,8 +1749,8 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   shapes, or a file a download has not filled, is refused by name, as are the word with no draft beside the model and a
   reserve the plan cannot hold. Hy4-Flash has the same shapes, so the file's names tell the two apart: beside a model
   that states another release, or none, a draft the flag names runs with a warning and a found one does not. A found
-  draft never stops the server: refused, or with a reserve the plan cannot hold, it leaves plain steps and a `draft
-  unset` line that says why. An image request drafts too. `BLOOMERY_DRAFT=off` runs plain steps whatever is beside the
+  draft never stops the server: refused, with a reserve the plan cannot hold, or with one that leaves the prompt pass no
+  room, it leaves plain steps and a `draft unset` line that says why. An image request drafts too. `BLOOMERY_DRAFT=off` runs plain steps whatever is beside the
   model or named. `BLOOMERY_DRAFT=lookup` serves the n-gram draft, one id a
   window, also from one slot: `--parallel` above 1 under either is refused by name, as are the two together. A greedy request keeps the drafted ids that are its rows'
   best ids; a request that samples draws each id from its verified row with the generator the plain steps use. With no
