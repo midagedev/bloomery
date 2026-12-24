@@ -30,7 +30,7 @@ use crate::fault::FaultSink;
 use crate::flash::PlaneAppend;
 use crate::flash_gqa::{FlashGqaKernels, GROUP, GqaArgs, HEAD, partials_ms_len, partials_v_len};
 use crate::flash_gqa_prefill::{FlashGqaPrefill, GqaPrefillArgs};
-use crate::gemm::{Gemm32Kernels, GemmAct32, GemmInput, GemmKernels, GemmRoute};
+use crate::gemm::{Gemm32Kernels, GemmInput, GemmKernels, GemmRoute};
 use crate::graph::Branch;
 use crate::head::Head;
 use crate::linear::out_gate::{OutGateArgs, OutGateKernels};
@@ -38,7 +38,9 @@ use crate::mamba2::{Mamba2Kernels, Mamba2Scratch, StepArgs};
 use crate::model::{ChainBody, Rollback};
 use crate::q5::Q8Blocks32;
 use crate::recur::RecStore;
-use crate::site::{self, Form, KGemvKernels, SiteTy, SiteWeight, WideActs, WideIn, WideKernels};
+use crate::site::{
+    self, Form, KGemvKernels, OnlyForm, SiteTy, SiteWeight, WideActs, WideIn, WideKernels,
+};
 use crate::tensor::{Pitched, dtod_2d};
 use crate::weights::{DevWeight, Weights};
 use crate::{DeviceTensor, Gpu, GpuError, Q8Act, Window};
@@ -1480,25 +1482,26 @@ pub fn project_wide(
 }
 
 /// [`project_wide`] of the rows a launch of the caller's leaves in the sites' own form: `fill`
-/// writes the q8 blocks of 32 of the batch's `m` columns, and each site is one GEMM over them.
-/// `false`, with nothing enqueued, where a site reads another form, the unit holds the native FP4
-/// columns beside the blocks, or a collector reads the f32 rows: the caller writes those rows and
-/// takes [`project_wide`].
+/// writes the q8 blocks the sites read, of 32 values or of 128, of the batch's `m` columns, and each
+/// site is one GEMM over them. `false`, with nothing enqueued, where the sites read more than one form
+/// ([`WideActs::only_form`]) or a collector reads the f32 rows: the caller writes those rows and takes
+/// [`project_wide`].
 pub fn project_wide_filled(
     cx: &WideCx<'_>,
     (acts, route): (&mut WideActs, &GemmRoute),
     layer: usize,
-    fill: impl FnOnce(&mut GemmAct32, FaultSink) -> Result<(), GpuError>,
+    fill: impl FnOnce(OnlyForm<'_>, FaultSink) -> Result<(), GpuError>,
     sites: &mut [(&Site, usize, &mut DeviceBuffer<f32>)],
 ) -> Result<bool, GpuError> {
     let tys: Vec<SiteTy> = sites.iter().map(|s| s.0.ty).collect();
-    let Some(act) = acts.blocks32_only(&tys) else {
+    let Some(form) = acts.only_form(&tys) else {
         return Ok(false);
     };
-    fill(act, cx.gpu.layer_sink(layer)?)?;
+    let blocks32 = matches!(form, OnlyForm::Blocks32(_));
+    fill(form, cx.gpu.layer_sink(layer)?)?;
     let input = WideIn {
-        q128: None,
-        q32: acts.q32.as_ref(),
+        q128: acts.q128.as_ref().filter(|_| !blocks32),
+        q32: acts.q32.as_ref().filter(|_| blocks32),
         f32: None,
     };
     for (s, rows, y) in sites.iter_mut() {

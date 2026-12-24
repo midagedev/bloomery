@@ -1,0 +1,18 @@
+# Decomposition (2026-12-25, before the run). One dense product of the prompt pass, 16,384 -> 3,072, over 2,048 columns: 1.03e11 products of a
+# code and a code. Measured on GB10: Q8_0 3.63 ms (28.4 T a second); the Q4_K experts, 1.55e11 products a layer at 4,096 rows, 7.26 ms
+# (21.3 T a second, staged weights and the split walk). At that rate Q4_K takes 4.8 ms here, less the column table's reads.
+# Q5_K today loads its words at the head of each step, on the chain, and tests every n-tile: [derived] 1.5-2 times the Q4_K arm.
+# Staged one step ahead with the split walk it does the Q4_K arm's work and two bit fields more a word: [derived] 4.8-5.8 ms.
+# A 4,096-id prompt makes ~22 products of this size in attn_output, attn_q_b, attn_gate, the shared expert and the latent pair (1,179 ms
+# of Q8_0 in the trace), so one ms on this arm is ~0.32 s of it.
+kind: ab
+question: how much of a dense Q5_K product's time on GB10 goes when its weights arrive one step ahead and the walk is split?
+term: us a launch, graph replay minimum, bench arm gemm_q5k_hy4wo_t2048: the staged entry over the present one
+unit: %
+predict: -55..-25
+rounds: 2
+sd: 3 % between two runs of one arm (gemm_q8_0p_hy4wo_t2048: 3.63 and 3.47 ms in two sittings)
+condition: one binary an entry, the same arms, no other compute process on the card, no bench hold, the shared lock taken with flock -s
+decide-in: the staged entry stays and the joined output gate for a Q5_K projection is next
+decide-below: the staged entry stays; the split walk moves to Q6_K's dense sites
+decide-above: count the launch with ncu before another change to it

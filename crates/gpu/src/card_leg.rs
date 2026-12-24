@@ -93,8 +93,8 @@ use crate::card_slots::{CardAcc, CardSlotKernels, CardSlots, ExpertNorm, ExpertN
 use crate::expert_input::{Protection, Slots};
 use crate::fault::FaultSink;
 use crate::gemm::{
-    Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput, GemmKernels,
-    GemmRoute, GemmWeight, RouteSet, place_map,
+    GateUpArgs, GateUpKernels, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32,
+    GemmArgs, GemmInput, GemmKernels, GemmRoute, GemmWeight, RouteSet, place_map,
 };
 use crate::host::xstream::RingLayer;
 use crate::iq_sel::{IqDown, IqGateUp, Q20Down};
@@ -393,6 +393,14 @@ pub enum RouteW<'a> {
     Blocks32(Gemm32Weight<'a>),
 }
 
+/// Where [`RouteBlock::enqueue_fused`] leaves the down's rows, a slot each: F32, or its BF16 bits
+/// (`GemmKernels::enqueue_gemm_bf16`; the sum over them is
+/// `CardSlotKernels::enqueue_card_acc_bf16`).
+pub enum DownOut<'a> {
+    F32(&'a mut DeviceBuffer<f32>),
+    Bf16(&'a mut DeviceBuffer<u16>),
+}
+
 /// A routed block over a route table, the wide arm of a prompt walk that runs
 /// a layer's card experts: the gate and up GEMMs, the SwiGLU into the form the
 /// down GEMM reads, and the down GEMM, each as the kernel table's GEMM entry
@@ -450,6 +458,74 @@ impl RouteBlock<'_> {
             (io, Act::SiluMul),
             fault,
         )
+    }
+
+    /// Whether [`RouteBlock::enqueue_fused`] runs this block: a gate and up of one type the fused
+    /// launch reads, and a down over q8_1 blocks of 128.
+    #[must_use]
+    pub fn fuses(&self) -> bool {
+        matches!(
+            (self.gate, self.up, self.down),
+            (RouteW::Grouped(ty, _), RouteW::Grouped(tu, _), RouteW::Grouped(..))
+                if ty == tu && GateUpKernels::fuses(ty, self.ff)
+        )
+    }
+
+    /// The block with the gate, the up, their rule and the down's quantizer in one launch
+    /// (`gemm::GateUpKernels`) and the down in a second, the down rows [`RouteBlock::enqueue_rule`]
+    /// leaves, or those rounded to BF16 ([`DownOut`]): `x` the unit's columns, `h` the slots' for the down. The gate and up rows are written
+    /// nowhere. A block [`RouteBlock::fuses`] does not take is refused by name before the first
+    /// launch. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_fused(
+        &self,
+        gpu: &Gpu,
+        (fused, gemm): (&GateUpKernels, &GemmKernels),
+        (route, top_k): (&GemmRoute, usize),
+        (x, h, y): (&GemmAct, &mut GemmAct, DownOut<'_>),
+        rule: Act,
+        fault: FaultSink,
+    ) -> Result<(), GpuError> {
+        let (RouteW::Grouped(ty, gate), RouteW::Grouped(_, up), RouteW::Grouped(td, down), true) =
+            (self.gate, self.up, self.down, self.fuses())
+        else {
+            return Err(GpuError::shape(
+                "card_leg::RouteBlock::enqueue_fused",
+                "a gate and up the fused launch does not read, or a down over blocks of 32",
+            ));
+        };
+        let stream = gpu.stream();
+        fused.enqueue(
+            stream,
+            &GateUpArgs {
+                ty,
+                gate,
+                up,
+                rows_per_expert: self.ff,
+                act: x,
+                route,
+                input: GemmInput::Shared { top_k },
+                rule,
+            },
+            h,
+            fault,
+        )?;
+        macro_rules! args {
+            ($y:expr) => {
+                GemmArgs {
+                    ty: td,
+                    w: down,
+                    rows_per_expert: self.hidden,
+                    act: h,
+                    route,
+                    input: GemmInput::PerSlot,
+                    y: $y,
+                }
+            };
+        }
+        match y {
+            DownOut::F32(y) => gemm.enqueue_gemm(stream, args!(y)),
+            DownOut::Bf16(y) => gemm.enqueue_gemm_bf16(stream, args!(y)),
+        }
     }
 
     /// [`RouteBlock::enqueue`] under the gate·up rule `rule` (`kquant::act`:

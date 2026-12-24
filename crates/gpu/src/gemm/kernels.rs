@@ -6,13 +6,15 @@
 //! `swiglu.rs`, whose warp body both SwiGLU entries share).
 
 use super::act::act_from_q3_block;
+use super::gemm32::{raster_group, raster32};
 use super::grouped::{
     B_COL_W, B_STAGE_W, GEMM_BM, GEMM_NT, GEMM_THREADS, IQ1M_SB_BYTES, IQ1S_SB_BYTES,
     IQ2S_SB_BYTES, IQ2XS_SB_BYTES, IQ2XXS_SB_BYTES, IQ3S_QH, IQ3S_QS, IQ3S_SB_BYTES, IQ3S_SCALES,
     IQ3S_SIGNS, IQ3XXS_SB_BYTES, IQ4XS_SB_WORDS, Q3K_D, Q3K_QS, Q3K_SB_BYTES, Q3K_SCALES,
-    Q4K_SB_WORDS, Q5K_SB_WORDS, Q6K_D, Q6K_QH, Q6K_SB_BYTES, Q6K_SCALES, S8_STAGE, VOTE_WORDS,
-    WT_ROW_W, WT_STAGE_W, iq1m_lane, iq1s_lane, iq2s_lane, iq2xs_lane, iq2xxs_lane, iq3s_lane,
-    iq3xxs_lane, iq4xs_scale, q3k_code, q3k_scale_word, q5k_code, sbyte, ubyte, win,
+    Q4K_SB_BYTES, Q4K_SB_WORDS, Q5K_SB_WORDS, Q6K_D, Q6K_QH, Q6K_SB_BYTES, Q6K_SCALES, S8_STAGE,
+    VOTE_WORDS, WT_ROW_W, WT_STAGE_W, WT5_ROW_W, WT5_W, iq1m_lane, iq1s_lane, iq2s_lane,
+    iq2xs_lane, iq2xxs_lane, iq3s_lane, iq3xxs_lane, iq4xs_scale, q3k_code, q3k_scale_word,
+    q5k_code, sbyte, ubyte, win,
 };
 use super::route::{
     GEMM_MAX_EXPERTS, NO_EXPERT, ROUTE_HIST, ROUTE_THREADS, ROUTE_WARPS, route_id, scan_parts,
@@ -401,6 +403,58 @@ mod gemm_kernels {
         );
     }
 
+    /// [`gemm_q4k`] of a handle that takes large stacks in groups of tiles
+    /// ([`GemmKernels::load_in_groups`](super::GemmKernels::load_in_groups)): the same operands, outputs and bits.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            w.len() >= n_experts * rows * 36 * n_sb,
+            q6.len() >= act_cols * 128 * half_it,
+            s8.len() >= act_cols * 8 * n_sb,
+            d8.len() >= act_cols * 2 * n_sb,
+            cols.len() >= n_slots,
+            tiles.len() >= 2 * max_tiles,
+            n_tiles.len() >= 2,
+            y.len() >= n_slots * rows
+        )
+    )]
+    pub fn gemm_q4k_raster(
+        w: &[u32],
+        q6: &[u32],
+        s8: &[i32],
+        d8: &[f32],
+        cols: &[u32],
+        tiles: &[u32],
+        n_tiles: &[u32],
+        n_experts: u32,
+        rows: u32,
+        n_sb: u32,
+        half_it: u32,
+        act_cols: u32,
+        n_slots: u32,
+        max_tiles: u32,
+        slot_div: u32,
+        row_tiles: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        gemm_block!(
+            dec: q4k_dec,
+            wst: wst_q4k(wt),
+            walk: split,
+            sb_units: Q4K_SB_WORDS,
+            order: raster,
+            params: (w, q6, s8, d8, cols, tiles, n_tiles, n_experts, rows, n_sb, half_it,
+                act_cols, n_slots, max_tiles, slot_div, row_tiles, y),
+        );
+    }
+
     /// [`gemm_q4k`] storing each output as its BF16 bits, the F32 output
     /// rounded to nearest even (`ProductCell`), a refused slot's as a NaN:
     /// the same walk, so each cell is the F32 entry's rounded.
@@ -579,6 +633,59 @@ mod gemm_kernels {
         );
     }
 
+    /// [`gemm_q5k`] of a handle that takes large stacks in groups of tiles
+    /// ([`GemmKernels::load_in_groups`](super::GemmKernels::load_in_groups)): the same operands, outputs and bits,
+    /// its weight words staged a step ahead.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            w.len() >= n_experts * rows * 44 * n_sb,
+            q6.len() >= act_cols * 128 * half_it,
+            s8.len() >= act_cols * 8 * n_sb,
+            d8.len() >= act_cols * 2 * n_sb,
+            cols.len() >= n_slots,
+            tiles.len() >= 2 * max_tiles,
+            n_tiles.len() >= 2,
+            y.len() >= n_slots * rows
+        )
+    )]
+    pub fn gemm_q5k_raster(
+        w: &[u32],
+        q6: &[u32],
+        s8: &[i32],
+        d8: &[f32],
+        cols: &[u32],
+        tiles: &[u32],
+        n_tiles: &[u32],
+        n_experts: u32,
+        rows: u32,
+        n_sb: u32,
+        half_it: u32,
+        act_cols: u32,
+        n_slots: u32,
+        max_tiles: u32,
+        slot_div: u32,
+        row_tiles: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        gemm_block!(
+            dec: q5k_dec,
+            wst: wst_q5k(wt),
+            walk: split,
+            sb_units: Q5K_SB_WORDS,
+            order: raster,
+            params: (w, q6, s8, d8, cols, tiles, n_tiles, n_experts, rows, n_sb, half_it,
+                act_cols, n_slots, max_tiles, slot_div, row_tiles, y),
+        );
+    }
+
     /// [`gemm_q5k`] storing each output as its BF16 bits, the F32 output
     /// rounded to nearest even (`ProductCell`), a refused slot's as a NaN:
     /// the same walk, so each cell is the F32 entry's rounded.
@@ -678,6 +785,58 @@ mod gemm_kernels {
             wst: wst_direct(),
             walk: split,
             sb_units: Q6K_SB_BYTES,
+            params: (w, q6, s8, d8, cols, tiles, n_tiles, n_experts, rows, n_sb, half_it,
+                act_cols, n_slots, max_tiles, slot_div, row_tiles, y),
+        );
+    }
+
+    /// [`gemm_q6k`] of a handle that takes large stacks in groups of tiles
+    /// ([`GemmKernels::load_in_groups`](super::GemmKernels::load_in_groups)): the same operands, outputs and bits.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            4 * w.len() >= n_experts * rows * 210 * n_sb,
+            q6.len() >= act_cols * 128 * half_it,
+            s8.len() >= act_cols * 8 * n_sb,
+            d8.len() >= act_cols * 2 * n_sb,
+            cols.len() >= n_slots,
+            tiles.len() >= 2 * max_tiles,
+            n_tiles.len() >= 2,
+            y.len() >= n_slots * rows
+        )
+    )]
+    pub fn gemm_q6k_raster(
+        w: &[u32],
+        q6: &[u32],
+        s8: &[i32],
+        d8: &[f32],
+        cols: &[u32],
+        tiles: &[u32],
+        n_tiles: &[u32],
+        n_experts: u32,
+        rows: u32,
+        n_sb: u32,
+        half_it: u32,
+        act_cols: u32,
+        n_slots: u32,
+        max_tiles: u32,
+        slot_div: u32,
+        row_tiles: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        gemm_block!(
+            dec: q6k_dec,
+            wst: wst_direct(),
+            walk: split,
+            sb_units: Q6K_SB_BYTES,
+            order: raster,
             params: (w, q6, s8, d8, cols, tiles, n_tiles, n_experts, rows, n_sb, half_it,
                 act_cols, n_slots, max_tiles, slot_div, row_tiles, y),
         );
@@ -1553,6 +1712,8 @@ mod gemm_kernels {
 /// launches order with the rest of the step and are capturable.
 pub struct GemmKernels {
     pub(super) module: gemm_kernels::LoadedModule,
+    /// Large stacks go in groups of tiles ([`GemmKernels::load_in_groups`]).
+    pub(super) groups: bool,
 }
 
 impl GemmKernels {
@@ -1561,6 +1722,24 @@ impl GemmKernels {
         // SAFETY: this package owns the embedded device bundle produced for
         // the module above; every launcher checks its launch contract.
         let module = unsafe { crate::shared_module!(gemm_kernels, ctx)? };
-        Ok(GemmKernels { module })
+        Ok(GemmKernels {
+            module,
+            groups: false,
+        })
+    }
+
+    /// [`GemmKernels::load`] for a caller whose products are of matrices larger than the L2: on an integrated
+    /// device ([`crate::reads_once`]) Q4_K, Q5_K and Q6_K go through their `_raster` entries, whose blocks take
+    /// such a matrix in groups of tiles, so one read of a slab from DRAM serves the group; on any other device
+    /// the entries are [`GemmKernels::load`]'s. The same bits.
+    pub fn load_in_groups(ctx: &Arc<CudaContext>) -> Result<GemmKernels, GpuError> {
+        Ok(GemmKernels::load(ctx)?.in_groups(crate::reads_once(ctx)?))
+    }
+
+    /// The handle with [`GemmKernels::load_in_groups`]'s order named, whatever the device: a gate's or a
+    /// bench's.
+    #[must_use]
+    pub fn in_groups(self, groups: bool) -> GemmKernels {
+        GemmKernels { groups, ..self }
     }
 }

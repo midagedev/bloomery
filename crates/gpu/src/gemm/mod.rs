@@ -62,9 +62,12 @@ mod swiglu32;
 mod kernels;
 
 mod act32;
+// After `grouped`: its entry expands that module's block.
 mod bulk;
 mod bulk_experts;
 mod f32tile;
+mod gate_up;
+pub(crate) use gate_up::round_block;
 #[cfg(bloomery_nvfp4_mma)]
 mod nvfp4mma;
 #[macro_use]
@@ -93,6 +96,7 @@ pub(crate) use f32tile::{
     land_values, mma_launch, mma_launch_words, mma_tile_origin, store_refused, tile_launch,
 };
 pub use f32tile::{Mxfp8NormGateArgs, ProductOut};
+pub use gate_up::{GateUpArgs, GateUpKernels};
 pub use gemm32::{GateUp32Args, Gemm32Args, Gemm32Weight, Q8_0pEntry};
 pub use grouped::{GemmArgs, GemmInput, GemmWeight};
 pub use kernels::GemmKernels;

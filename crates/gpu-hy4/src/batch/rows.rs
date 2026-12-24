@@ -47,8 +47,8 @@ use runtime::sched::{self, At, LayerProgram, Overlap, PortKind};
 use super::pass::site_widths;
 use super::{
     Buf, Cfg, ColForms, ColHeads, Env, FFN_NORM, FFN_OUT, INDEX_RING, L_OUT, N_EXPERT, N_USED,
-    PassShape, Proj, Prompt, Span, WalkTaps, attention, engram, ffn, io, post, pre_norm, project,
-    stage, tap, tap_words, win, winu,
+    PassShape, Proj, Prompt, Span, Turn, WalkTaps, attention, engram, ffn, io, post, pre_norm,
+    project, stage, tap, tap_words, win, winu,
 };
 use crate::body::{Body, Ffn, Layer, ROW, Shape, Store};
 use crate::draft_tap::DraftTap;
@@ -304,7 +304,7 @@ impl RowsWalk<'_> {
         if let Some(held) = self.stages[l].as_mut() {
             std::mem::swap(&mut self.p.buf.stage, held);
         }
-        let done = attention(&self.env, self.stores, self.p, l, sp);
+        let done = attention(&self.env, self.stores, self.p, l, sp, Turn::default());
         if let Some(held) = self.stages[l].as_mut() {
             std::mem::swap(&mut self.p.buf.stage, held);
         }
@@ -502,7 +502,7 @@ impl RowsWalk<'_> {
     fn whole(&mut self, l: usize) -> Result<(), GpuError> {
         self.attention_half(l)?;
         if let Ffn::Dense(_) = &self.env.layers[l].ffn {
-            ffn(&self.env, self.p, l, self.span())?;
+            ffn(&self.env, self.p, l, self.span(), Turn::default())?;
             self.cur ^= 1;
             return Ok(());
         }
