@@ -569,6 +569,7 @@ impl Prompt {
                 b
             },
         };
+        a.bytes += buf.stage.buf().num_bytes();
         Ok(Prompt {
             cfg,
             layers: body.layers.len(),
