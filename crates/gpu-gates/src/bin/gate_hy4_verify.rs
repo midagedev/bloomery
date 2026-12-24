@@ -47,9 +47,6 @@
 //!   and one of those, the lists equal and the values within [`SINGLE_BAND`] (how far the step's row
 //!   stands is printed, no band: the free chains part by the choices the rounding turns, as
 //!   `gate_hy4_pp` measures); the store's bounds and the kept rows after a commit; the refusals by name.
-//! - `a_draft_borrows_the_head`: `target_head` hands a draft the output matrix in the form the load
-//!   holds it, which for the file's BF16 is MXFP8 planes on a card with native FP8 and BF16 on
-//!   another.
 //! - `a_block_after_an_image`: a prompt whose positions [`IMAGE_AT`] take given rows in place of
 //!   their ids' embeddings, as an image's do: the seat a block draft is given is the position after
 //!   the prompt in the store and in the rotary table alike (the body lays an image's rows at the
@@ -102,7 +99,6 @@ mod gate {
     use bloomery_gpu::host::swap::Residency;
     use bloomery_gpu::media::MediaSpan;
     use bloomery_gpu::model::StepMode;
-    use bloomery_gpu::weights::DevWeight;
     use bloomery_gpu::{Gpu, GpuModel, KvRoomBody as _};
     use bloomery_gpu_gates::rel::rel;
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
@@ -112,16 +108,13 @@ mod gate {
     use bloomery_gpu_hy4::dfly::Tapped;
     use bloomery_gpu_hy4::{
         Body, LeaveOut, LiveStore, LiveStores, MAX_ROWS, PASS_ROWS, PassShape, arm_draft,
-        arm_verify, draft_tap_bytes, target_head, verify_bytes,
+        arm_verify, draft_tap_bytes, verify_bytes,
     };
-    use gguf::quant::GgmlType;
     use model::arch::Arch;
-    use model::arch::hy4::names;
     use model::arch::hy4::place::PlanInputs;
     use model::placement::{Plan, workstation};
     use refset::arch::hy4::fixture::{self, E};
     use refset::arch::prompt_tables;
-    use runtime::dspark::{HeadMatrix, HeadPlace};
     use runtime::prompt::CallEnd;
     use runtime::{Advance, Lookup, RowLogits, Target, Verify, Want};
 
@@ -883,34 +876,6 @@ mod gate {
         Ok(bad.is_empty())
     }
 
-    /// Clause `a_draft_borrows_the_head`.
-    fn a_draft_borrows_the_head(s: &mut S) -> Result<bool, GateError> {
-        const CLAUSE: &str = "a_draft_borrows_the_head";
-        let (gpu, w, _) = s.model_mut().body_parts(NAME)?;
-        let held = match w.get(&names::output()) {
-            Some(DevWeight::Bf16 { .. }) => Some(HeadMatrix::Bf16),
-            Some(DevWeight::Mxfp8 { .. }) => Some(HeadMatrix::Mxfp8),
-            Some(DevWeight::Q8_0 { .. }) => Some(HeadMatrix::Q8_0),
-            Some(DevWeight::KQuant {
-                ty: GgmlType::Q6_K, ..
-            }) => Some(HeadMatrix::Q6K),
-            _ => None,
-        };
-        // SAFETY: the head is dropped before the session, whose model holds the matrix.
-        let lent = unsafe { target_head(gpu, w) };
-        let base = lent.as_ref().map(|h| (h.base().matrix, h.base().place));
-        let ok = matches!((held, &base), (Some(m), Ok((lent, HeadPlace::InPlace))) if m == *lent);
-        println!(
-            "{CLAUSE}: the load holds output.weight as {held:?}, a draft is lent {} {}",
-            match &base {
-                Ok((m, place)) => format!("{m:?} {place:?}"),
-                Err(e) => e.to_string(),
-            },
-            verdict(ok)
-        );
-        Ok(ok)
-    }
-
     /// Clause `a_block_after_an_image`.
     fn a_block_after_an_image(s: &mut S, c: &Case, layers: &[usize]) -> Result<bool, GateError> {
         const CLAUSE: &str = "a_block_after_an_image";
@@ -1093,7 +1058,6 @@ mod gate {
         for c in &cs[..2] {
             ok &= draft_tap_is_the_step(&mut s, c, &sparse)?;
         }
-        ok &= a_draft_borrows_the_head(&mut s)?;
         ok &= a_block_after_an_image(&mut s, &cs[0], &sparse)?;
         ok &= a_swap_keeps_the_waiting_verify(&mut s, (&cs[0], &cs[1]))?;
         drop(s);

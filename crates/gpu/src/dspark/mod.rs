@@ -459,6 +459,8 @@ pub enum HeadSource {
     Target(TargetHead),
     /// The draft's own projection over its head's rows.
     Own(Q8Rows),
+    /// The same in NVFP4: the draft's own, or its narrower copy of the target's matrix.
+    Own4(Nv4Rows),
 }
 
 /// How a [`DsparkBody`] call reaches the card.

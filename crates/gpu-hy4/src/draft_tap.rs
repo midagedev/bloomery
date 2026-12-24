@@ -1,20 +1,15 @@
 //! What a draft that attends over the target reads of it (DFly's block draft: its layers read the
 //! key/value stores of five of the target's sparse layers): those stores as the target's attention
-//! reads them, the last pass's selected index lists, the trunk's last hidden rows, the embedding
-//! and the head. Nothing of it exists, and no launch is added, until [`arm_draft`].
+//! reads them, the last pass's selected index lists and the trunk's last hidden rows. Nothing of it exists, and no launch is added, until [`arm_draft`].
 //!
 //! The lists and the hidden rows are copies in buffers of the tap's own, at one address for the
 //! load, so a draft's captured graph may read them in place. Row `r` is the last pass's row `r`: a
 //! step has one, a verify its rows, a prompt call its last row alone. The step, the verify and the
 //! prompt pass copy them as launches of their own chains.
 
-use bloomery_gpu::dspark::{InPlace, TargetHead};
-use bloomery_gpu::weights::{DevWeight, Weights};
 use bloomery_gpu::{Gpu, GpuError, GpuModel, RoomTensor, Window, WindowMut, copy_row};
 use cuda_core::DeviceBuffer;
-use gguf::quant::GgmlType;
 use model::arch::hy4::hparams::Hparams;
-use model::arch::hy4::names;
 
 use crate::batch::rows::MAX_ROWS;
 use crate::body::{Body, ROW, Store};
@@ -291,58 +286,4 @@ fn no_sparse(l: usize) -> GpuError {
         WHAT,
         format!("layer {l}: a draft reads the stores of sparse layers"),
     )
-}
-
-/// Whether a draft's head reads the target's output matrix of file type `ty` in place
-/// ([`target_head`]): Q8_0, or BF16, which a load holds as the file's words or as MXFP8 planes.
-#[must_use]
-pub fn reads_head(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::BF16 | GgmlType::Q8_0)
-}
-
-/// The target's resident output matrix as a draft's head borrows it, in place. The head applies
-/// `output_norm` before it; a draft with a norm of its own projects its rows as they are. A form a
-/// draft's head has no row kernel for is refused by name ([`reads_head`] says it of a file).
-///
-/// # Safety
-///
-/// As [`InPlace::new`]: `w` must hold its output matrix on `gpu`'s card, allocated and in place,
-/// for as long as the returned head launches.
-pub unsafe fn target_head(gpu: &Gpu, w: &Weights) -> Result<TargetHead, GpuError> {
-    let ctx = gpu.context();
-    match w.get(&names::output()) {
-        Some(DevWeight::Bf16 { w, .. }) => {
-            // SAFETY: the caller's contract is `InPlace::new`'s, for the matrix's one plane.
-            let rows = unsafe { InPlace::new(w, ctx) };
-            Ok(TargetHead::Bf16InPlace(rows))
-        }
-        Some(DevWeight::Q8_0 { qs, d, .. }) => {
-            // SAFETY: the caller's contract is `InPlace::new`'s, for the codes and the scales.
-            let (qs, d) = unsafe { (InPlace::new(qs, ctx), InPlace::new(d, ctx)) };
-            Ok(TargetHead::Q8_0InPlace { qs, d })
-        }
-        Some(DevWeight::Mxfp8 { qs, e, .. }) => {
-            // SAFETY: the caller's contract is `InPlace::new`'s, for the codes and the scales.
-            let (qs, e) = unsafe { (InPlace::new(qs, ctx), InPlace::new(e, ctx)) };
-            Ok(TargetHead::Mxfp8InPlace { qs, e })
-        }
-        Some(DevWeight::KQuant {
-            ty: GgmlType::Q6_K,
-            w,
-            ..
-        }) => {
-            // SAFETY: the caller's contract is `InPlace::new`'s, for the matrix's one plane.
-            let rows = unsafe { InPlace::new(w, ctx) };
-            Ok(TargetHead::Q6KInPlace(rows))
-        }
-        Some(_) => Err(GpuError::shape(
-            WHAT,
-            "the target's output.weight is resident as none of BF16, MXFP8, Q8_0 and Q6_K, \
-             the forms a draft's head reads in place here",
-        )),
-        None => Err(GpuError::shape(
-            WHAT,
-            "the target holds no resident output.weight",
-        )),
-    }
 }

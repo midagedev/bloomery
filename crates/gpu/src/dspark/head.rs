@@ -110,6 +110,7 @@
 //! site mask) after the tokens, so the last step's readback of `tok[..m +
 //! 2]` carries every fault the pass raised.
 
+use crate::argmax_spread::ArgmaxSpread;
 use crate::elem::ElemKernels;
 use crate::mtp::{ArgmaxPArgs, MtpKernels};
 use crate::mxfp4::{NV_BLOCK_VALUES, Nvfp4Kernels, Nvfp4Weight};
@@ -131,6 +132,7 @@ use runtime::selector::{Lattice, SelectorError, walk_p};
 use super::correction::{self, CorrectionKernels, CorrectionTail};
 use super::rnn::{self, RnnAnchorArgs, RnnInputArgs, RnnKernels};
 use super::selector::{self, SelectArgs, Selector, SelectorTail};
+use super::w4a16::{self, Cols, Out, W4a16};
 use super::{HeadSource, Q8Rows, TargetHead};
 
 const WHAT: &str = "dspark::head";
@@ -318,6 +320,15 @@ struct NvProjection {
     stage: DeviceBuffer<f32>,
 }
 
+/// The draft's own NVFP4 projection ([`HeadSource::Own4`]): the walk's launches, its columns, and
+/// the stage its token-major rows turn through.
+struct Own4Projection {
+    w4: W4a16,
+    x: Cols,
+    tm: TokenMajor,
+    stage: DeviceBuffer<f32>,
+}
+
 /// A Q4_K matrix's W4A16 projection (`q4k_w4a16_rm`) for multi-row draft blocks:
 /// the loaded W4A16 module and its BF16 pair stage (`rows · hidden / 2` words).
 struct Q4kProjection {
@@ -328,22 +339,27 @@ struct Q4kProjection {
 /// The correction loop's kernels and its buffers, a correction head's alone.
 struct Correction {
     k: CorrectionKernels,
-    /// Owns the launch that adds a correction row into the logits.
-    add: RnnKernels,
+    nv: W4a16,
+    top: ArgmaxSpread,
+    /// The products' columns: the normed hidden rows, the previous ids' rows, the scaled low rows.
+    xh: Cols,
+    xs: Cols,
+    /// The projection before the correction, `[id][row]`.
+    base: DeviceBuffer<f32>,
     /// `norm_h` of the block's normed rows, `rows · hidden`.
     hn: DeviceBuffer<f32>,
     /// The hidden half of the gate and up product, `rows · 2 · inter`.
     gu: DeviceBuffer<f32>,
-    /// One row's previous id's table row, `hidden`.
+    /// The previous ids' table rows, `rows · hidden`.
     en: DeviceBuffer<f32>,
-    /// Its half of the gate and up product, `2 · inter`.
+    /// Their half of the gate and up product, `rows · 2 · inter`.
     ge: DeviceBuffer<f32>,
-    /// The gated product, `inter`.
+    /// The gated products, `rows · inter`.
     act: DeviceBuffer<f32>,
-    /// The down product and its scaled form, `rank` each.
+    /// The down products and their scaled form, `rows · rank` each.
     low: DeviceBuffer<f32>,
     scaled: DeviceBuffer<f32>,
-    /// The correction, one value a head id.
+    /// The corrections, a row of one value a head id.
     delta: DeviceBuffer<f32>,
     /// The confidence product's rows, `rows · (hidden + rank)`, and its output, a value a row.
     cx: DeviceBuffer<f32>,
@@ -361,15 +377,23 @@ impl Correction {
         let (rank, inter) = (t.rank(), t.inter());
         Ok(Correction {
             k: CorrectionKernels::load(gpu.context())?,
-            add: RnnKernels::load(gpu.context())?,
+            nv: W4a16::load(
+                gpu.context(),
+                gpu.stream(),
+                w4a16::part_len(2 * inter, hidden, rows).max(w4a16::part_len(n_head, rank, rows)),
+            )?,
+            top: ArgmaxSpread::new(gpu.context(), gpu.stream(), rows)?,
+            xh: Cols::new(gpu.stream(), hidden)?,
+            xs: Cols::new(gpu.stream(), rank)?,
+            base: z(n_head * rows)?,
             hn: z(rows * hidden)?,
             gu: z(rows * 2 * inter)?,
-            en: z(hidden)?,
-            ge: z(2 * inter)?,
-            act: z(inter)?,
-            low: z(rank)?,
-            scaled: z(rank)?,
-            delta: z(n_head)?,
+            en: z(rows * hidden)?,
+            ge: z(rows * 2 * inter)?,
+            act: z(rows * inter)?,
+            low: z(rows * rank)?,
+            scaled: z(rows * rank)?,
+            delta: z(rows * n_head)?,
             cx: z(rows * (hidden + rank))?,
             conf: z(rows)?,
             conf_read: std::sync::Mutex::new(crate::tensor::PinnedRead::new(gpu.context(), rows)?),
@@ -388,10 +412,14 @@ impl Correction {
             &self.delta,
             &self.cx,
             &self.conf,
+            &self.base,
         ]
         .iter()
         .map(|b| b.num_bytes() as u64)
-        .sum()
+        .sum::<u64>()
+            + (self.xh.buf.num_bytes() + self.xs.buf.num_bytes()) as u64
+            + self.nv.bytes()
+            + self.top.bytes() as u64
     }
 }
 
@@ -1095,6 +1123,8 @@ pub struct Head {
     /// An NVFP4 matrix's projection: its gemv, which writes token-major,
     /// and the copy of a block's columns into the logits' row-major layout.
     nv: Option<NvProjection>,
+    /// The own NVFP4 rows' projection.
+    own4: Option<Own4Projection>,
     /// A Q4_K matrix's W4A16 projection kernels and BF16 staging buffer (`rows * hidden / 2` words).
     q4k: Option<Q4kProjection>,
     /// The Q6_K projection of listed rows, for a selector over such a matrix.
@@ -1147,7 +1177,7 @@ impl Head {
             HeadSource::Own(_) | HeadSource::Target(TargetHead::Q8_0InPlace { .. }) => {
                 Head::MAX_ROWS
             }
-            HeadSource::Target(_) => Head::NARROW_ROWS,
+            HeadSource::Target(_) | HeadSource::Own4(_) => Head::NARROW_ROWS,
         };
         if !(1..=most).contains(&rows) {
             return Err(refuse(format!(
@@ -1267,6 +1297,17 @@ impl Head {
                     }
                 }
             }
+            HeadSource::Own4(q) => {
+                let (rows, k) = q.shape();
+                if !q.single() || rows == 0 || k != hidden {
+                    return Err(refuse(format!(
+                        "own NVFP4 rows of {rows}x{k} (one matrix {}); {hidden}-wide rows need one \
+                         matrix of n_head x {hidden}",
+                        q.single()
+                    )));
+                }
+                rows
+            }
             HeadSource::Own(q) => {
                 let (qs, d) = (&q.qs, &q.d);
                 if d.rows() == 0
@@ -1338,7 +1379,7 @@ impl Head {
             HeadSource::Target(target) if target.reads_q8_1() => (1..=rows)
                 .map(|m| Q8Act::with_k(s, m, hidden))
                 .collect::<Result<Vec<_>, _>>()?,
-            HeadSource::Target(_) | HeadSource::Own(_) => Vec::new(),
+            HeadSource::Target(_) | HeadSource::Own(_) | HeadSource::Own4(_) => Vec::new(),
         };
         let ctx = match &w.tail {
             HeadTail::MarkovRnn(t) if t.row.ctx => Some(DeviceBuffer::zeroed(s, hidden)?),
@@ -1347,6 +1388,15 @@ impl Head {
         let nv = match &w.source {
             HeadSource::Target(TargetHead::Nvfp4InPlace { .. }) => Some(NvProjection {
                 gemv: Nvfp4Kernels::load(gpu.context())?,
+                tm: TokenMajor::load(gpu.context())?,
+                stage: DeviceBuffer::zeroed(s, rows * n_head)?,
+            }),
+            _ => None,
+        };
+        let own4 = match &w.source {
+            HeadSource::Own4(_) => Some(Own4Projection {
+                w4: W4a16::load(gpu.context(), s, w4a16::part_len(n_head, hidden, rows))?,
+                x: Cols::new(s, hidden)?,
                 tm: TokenMajor::load(gpu.context())?,
                 stage: DeviceBuffer::zeroed(s, rows * n_head)?,
             }),
@@ -1390,6 +1440,7 @@ impl Head {
             rnn,
             cor,
             nv,
+            own4,
             q4k,
             q6k_ids,
             ctx,
@@ -1415,6 +1466,11 @@ impl Head {
         match &self.w.source {
             HeadSource::Target(t) if t.reads_q8_1() => Head::LOGIT_LAUNCHES,
             HeadSource::Target(_) | HeadSource::Own(_) => Head::LOGIT_LAUNCHES - 1,
+            // The norm, the columns, the product (and its spans' sum) and the turn.
+            HeadSource::Own4(q) => {
+                let (rows, k) = q.shape();
+                Head::LOGIT_LAUNCHES + 1 + usize::from(w4a16::plan(rows, k).0 > 1)
+            }
         }
     }
 
@@ -1457,7 +1513,9 @@ impl Head {
                 Head::LOGIT_LAUNCHES + usize::from(t.softcap.is_some()) + rnn::ROW_LAUNCHES * m
             }
             HeadTail::Correction(_) => {
-                self.logit_launches() + correction::BLOCK_LAUNCHES + correction::ROW_LAUNCHES * m
+                self.logit_launches()
+                    + correction::BLOCK_LAUNCHES
+                    + correction::PASS_LAUNCHES * correction::PASSES.min(m)
             }
         }
     }
@@ -1495,6 +1553,7 @@ impl Head {
                 | TargetHead::Bf16InPlace(_)
                 | TargetHead::Mxfp8InPlace { .. },
             ) => {}
+            HeadSource::Own4(q) => out.extend(q.buffers()),
             HeadSource::Target(TargetHead::Q8_0(q)) | HeadSource::Own(q) => {
                 out.push(q.qs.buf().num_bytes() as u64);
                 out.push(q.d.buf().num_bytes() as u64);
@@ -1510,10 +1569,11 @@ impl Head {
             HeadTail::Selector(t) => out.extend(Selector::weight_buffers(t)),
             HeadTail::MarkovRnn(t) => out.extend(t.weight_buffers()),
             HeadTail::Correction(t) => {
-                for q in [&t.gu_h, &t.gu_e, &t.down, &t.out] {
-                    out.push(q.qs.buf().num_bytes() as u64);
-                    out.push(q.d.buf().num_bytes() as u64);
+                for q in [&t.gu_h, &t.gu_e, &t.out] {
+                    out.extend(q.buffers());
                 }
+                out.push(t.down.qs.buf().num_bytes() as u64);
+                out.push(t.down.d.buf().num_bytes() as u64);
                 out.push(t.hidden_norm.num_bytes() as u64);
                 out.push(t.slot_scale.num_bytes() as u64);
                 out.push(t.conf.buf().num_bytes() as u64);
@@ -1537,6 +1597,9 @@ impl Head {
             + self.sel.as_ref().map_or(0, Selector::scratch_bytes)
             + self.rnn.as_ref().map_or(0, Rnn::bytes)
             + self.cor.as_ref().map_or(0, Correction::bytes)
+            + self.own4.as_ref().map_or(0, |p| {
+                p.w4.bytes() + (p.x.buf.num_bytes() + p.stage.num_bytes()) as u64
+            })
             + self.q4k.as_ref().map_or(0, |q| q.xb.num_bytes() as u64)
             + self.ctx.as_ref().map_or(0, |c| c.num_bytes() as u64)
     }
@@ -1549,6 +1612,7 @@ impl Head {
             && self.rows <= Head::NARROW_ROWS
             && match &self.w.source {
                 HeadSource::Own(_) => true,
+                HeadSource::Own4(_) => false,
                 HeadSource::Target(t) => match t {
                     TargetHead::Q6K(_) | TargetHead::Q6KInPlace(_) => self.q6k_ids.is_some(),
                     TargetHead::Q8_0InPlace { .. }
@@ -1604,6 +1668,12 @@ impl Head {
                     },
                     fault,
                 );
+            }
+            HeadSource::Own4(_) => {
+                return Err(GpuError::State {
+                    what: WHAT,
+                    missing: "a projection that reads its rows through a map",
+                });
             }
             HeadSource::Target(target) => {
                 let (Some(w), Some(k)) = (target.q6k(), &self.q6k_ids) else {
@@ -1714,6 +1784,15 @@ impl Head {
             return self.enqueue_listed(gpu, m, map);
         }
         match &self.w.source {
+            HeadSource::Own4(q) => {
+                let p = self.own4.as_mut().ok_or(GpuError::State {
+                    what: WHAT,
+                    missing: "the own NVFP4 projection's kernels",
+                })?;
+                p.w4.enqueue_cols(s, &self.normed, m, &mut p.x)?;
+                p.w4.enqueue_product(s, q, &p.x, m, Out::One(&mut p.stage))?;
+                p.tm.enqueue(s, &p.stage, m, self.n_head, &mut self.logits)
+            }
             HeadSource::Target(TargetHead::Q8_0InPlace { qs, d }) => {
                 gpu.q8f32().enqueue_q8_0_gemv_wide(
                     s,
@@ -2061,9 +2140,9 @@ impl Head {
     }
 
     /// Enqueue the correction loop over the `m` rows' logits ([`super::correction`]), row 0's
-    /// previous id `first[0]`: the hidden half of the gated product over every row, then a row's
-    /// [`correction::ROW_LAUNCHES`] after the other, then the confidence product. A head of another
-    /// kind is refused by name. Asynchronous, allocation-free, capturable.
+    /// previous id `first[0]`: the hidden half of the gated product and the rows' own argmax, then
+    /// [`correction::PASSES`] over every row, then the confidence product. A head of another kind is
+    /// refused by name. Asynchronous, allocation-free, capturable.
     pub fn enqueue_correction(
         &mut self,
         gpu: &Gpu,
@@ -2078,6 +2157,7 @@ impl Head {
             logits,
             tok,
             hidden,
+            rows,
             n_head,
             ..
         } = self;
@@ -2087,43 +2167,51 @@ impl Head {
                 "the correction loop on a head of another kind: it has no correction tables",
             ));
         };
+        if m != *rows {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "a correction over {m} rows of a block of {rows}: it takes the block whole"
+                ),
+            ));
+        }
         let (s, n_head, hidden) = (gpu.stream(), *n_head, *hidden);
         let (rank, inter) = (t.rank(), t.inter());
         let fault = gpu.unlabelled_sink();
-        let gemv =
-            |w: &super::Q8Rows, x: &DeviceBuffer<f32>, m: usize, y: &mut DeviceBuffer<f32>| {
-                gpu.q8f32().enqueue_q8_0_gemv_mcol(
-                    s,
-                    Q8_0GemvMcolArgs {
-                        qs: &w.qs,
-                        d: &w.d,
-                        x,
-                        m,
-                        out: GemvOut::TokenMajor,
-                        y,
-                    },
-                )
-            };
         gpu.elem()
             .enqueue_rms_norm(s, normed, &t.hidden_norm, t.eps, hidden, m, &mut c.hn)?;
-        gemv(&t.gu_h, &c.hn, m, &mut c.gu)?;
-        for row in 0..m {
-            c.k.enqueue_embed(s, &t.embed, (first, &*tok), (m, row), fault, &mut c.en)?;
-            gemv(&t.gu_e, &c.en, 1, &mut c.ge)?;
-            c.k.enqueue_gated(s, (&c.gu, &c.ge), (inter, row), &mut c.act)?;
-            gemv(&t.down, &c.act, 1, &mut c.low)?;
+        c.nv.enqueue_cols(s, &c.hn, m, &mut c.xh)?;
+        c.nv.enqueue_product(s, &t.gu_h, &c.xh, m, Out::One(&mut c.gu))?;
+        crate::copy_row(s, logits, &mut c.base, m * n_head)?;
+        c.top.enqueue(s, (&*logits, n_head), false, fault, tok)?;
+        for _ in 0..correction::PASSES.min(m) {
+            c.k.enqueue_embed(s, &t.embed, (first, &*tok), m, fault, &mut c.en)?;
+            c.nv.enqueue_cols(s, &c.en, m, &mut c.xh)?;
+            c.nv.enqueue_product(s, &t.gu_e, &c.xh, m, Out::One(&mut c.ge))?;
+            c.k.enqueue_gated(s, (&c.gu, &c.ge), (inter, m), &mut c.act)?;
+            gpu.q8f32().enqueue_q8_0_gemv_mcol(
+                s,
+                Q8_0GemvMcolArgs {
+                    qs: &t.down.qs,
+                    d: &t.down.d,
+                    x: &c.act,
+                    m,
+                    out: GemvOut::TokenMajor,
+                    y: &mut c.low,
+                },
+            )?;
             c.k.enqueue_low(
                 s,
                 (&c.low, &t.slot_scale),
                 normed,
-                (hidden, rank, row),
+                (hidden, rank, m),
                 &mut c.scaled,
                 &mut c.cx,
             )?;
-            gemv(&t.out, &c.scaled, 1, &mut c.delta)?;
-            c.add.enqueue_add(s, &c.delta, n_head, m, row, logits)?;
-            gpu.elem()
-                .enqueue_argmax_rows_fault(s, &*logits, n_head, m, fault, tok)?;
+            c.nv.enqueue_cols(s, &c.scaled, m, &mut c.xs)?;
+            c.nv.enqueue_product(s, &t.out, &c.xs, m, Out::One(&mut c.delta))?;
+            c.k.enqueue_sum(s, (&c.base, &c.delta), (n_head, m), logits)?;
+            c.top.enqueue(s, (&*logits, n_head), false, fault, tok)?;
         }
         gpu.q8f32().enqueue_f32_gemv_mcol(
             s,

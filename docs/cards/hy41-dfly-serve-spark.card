@@ -1,0 +1,19 @@
+# Hy4.1-Flash's DFly2.1 block draft on one DGX Spark (GB10), every expert on the card: the drafted seat at its defaults against
+# BLOOMERY_DRAFT=off, one binary, through bloomery-serve. [derived] from the untimed look of 2026-12-24 (community Q4_K_M, ctx 8192,
+# ten texts of 256 ids, greedy, ids equal to plain on all ten): a step 51 ms, a verify of 2 / 3 / 4 rows 70 / 84 / 97 ms, the
+# draft's block 4.6 ms. A round of w rows that keeps e ids costs (4.6 + V_w) against 51 e: at 2 rows it pays from e = 1.46, at 3 from
+# 1.74, at 4 from 1.99. Prose kept 1.9 ids of a full window, so the gain there is small: the look read +7 and +8 % on its two prose texts,
+# +5 % on the worst text and +56 % on the best. The timed prompt is the prose corpus, so the band is prose's.
+kind: ab
+question: does the Hy4 seat with its block draft answer prose faster than plain steps on the Spark at its defaults?
+term: tok/s @ n=256, depth 512, prose corpus, one Spark, block draft over BLOOMERY_DRAFT=off (depth-serve)
+unit: %
+predict: 3..15
+rounds: 5
+sd: 1.0 % twice the 0.52 % scatter of the plain rate over the look's ten texts (one run each, 19.4 to 19.7 tok/s)
+condition: the drafted arm's log holds a `draft cost` record and draft rounds above 0, the plain arm's holds neither; one binary for
+  both arms; no other compute process on the machine
+decide-in: the draft stays on by default on the Spark, and the README row states this arm
+decide-below: under +3 % the chooser's own walls are read against the look's; at or under 0 the seat's unset lever serves plain on this
+  machine and the draft becomes the named option
+decide-above: over +15 % the prompt's own acceptance is read first, and a second depth is timed before a row states it

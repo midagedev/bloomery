@@ -1,7 +1,7 @@
 //! Hy4.1-flash's DFly2.1 block draft on the card (`bloomery_gpu_hy4::dfly`, over the common latent
 //! draft and the correction head) against its host reference in f64 (`tools/ref/hy4/dfly_ref.py`,
 //! written from SGLang's definition): the frozen seeded cut `refset::arch::hy4::dfly`, whose weights
-//! Q8_0 holds exactly. No target model: the target's cache, lists and rows are the set's.
+//! the card's formats (NVFP4, Q8_0 a head) hold exactly. No target model: the target's cache, lists and rows are the set's.
 //!
 //! Two cases on one set of target buffers, in the shape the target's tap hands them ([`Side`]):
 //! `short`, 40 kept rows in a list 64 wide; `long`, 200 rows through a full list, read at row 1 of a
@@ -20,12 +20,9 @@
 //! 3. `<case> store`: the block wrote rows `pos .. pos + 7` of the store and no other.
 //! 4. `<case> replay`: the captured graph's ids, confidences and logits are the eager block's bits; the
 //!    capture is made at the first case and replayed at the second.
-//! 5. `mxfp8 head`: the long block over the output matrix in MXFP8 planes, the form a card with
-//!    native FP8 holds a BF16 one in, gives the ids and, within [`HEAD_BAND`], the logits of the block
-//!    over the same values as BF16.
-//! 6. `refusals`: a block past the store's end, a list longer than the target's width and an id past
+//! 5. `refusals`: a block past the store's end, a list longer than the target's width and an id past
 //!    the vocabulary, each by name.
-//! 7. `draft`: through `runtime::Draft`, a round of 3 ids proposes the block's first 3 with their
+//! 6. `draft`: through `runtime::Draft`, a round of 3 ids proposes the block's first 3 with their
 //!    confidences, which `runtime::width::Choosing` rates a width by; a pass of the chooser keeps the
 //!    ids the target agrees with.
 //!
@@ -34,7 +31,7 @@
 //!
 //! `--draft FOLDER` runs clauses 2 to 4 on the released draft's folder instead, over the seeded target
 //! its set's writer ran ([`refset::arch::hy4::dfly::RELEASED`]), against the block on the file's weights
-//! rounded to Q8_0 as the card packs them, within the same bands. It then prints, as no clause, how far
+//! rounded to the card's formats as the card packs them, within the same bands. It then prints, as no clause, how far
 //! that lands from the block on the file's own BF16 weights: the format's cost on a seeded target, which
 //! is no measure of its cost on the model's rows.
 //!
@@ -65,19 +62,17 @@ mod gate {
     use std::mem::ManuallyDrop;
     use std::path::Path;
 
+    use bloomery_gpu::dspark::Submit;
     use bloomery_gpu::dspark::correction::EmbedRow;
     use bloomery_gpu::dspark::latent_draft::{BlockTarget, ROW, Seat};
     use bloomery_gpu::dspark::stage::Inbox;
-    use bloomery_gpu::dspark::{InPlace, Submit, TargetHead};
-    use bloomery_gpu::mxfp8_sel::{block_scale, e4m3_int};
-    use bloomery_gpu::q8f32::bf16_mxfp8_planes;
     use bloomery_gpu::{DeviceTensor, Gpu, GpuError};
     use bloomery_gpu_gates::{GateError, checks_failed, max_rel_err, verdict};
     use bloomery_gpu_hy4::dfly::{Dfly, DflyTarget, SCRATCH_BUFFERS, TargetSide, WIDTH};
     use cuda_core::DeviceBuffer;
     use hf::dspark::hy4::{TARGET, Target as Facts};
     use refset::arch::hy4::dfly::{
-        CASES, RELEASED, RELEASED_CASE, RELEASED_Q8_CASE, RELEASED_SET, SEEDED, SET, Seeded,
+        CASES, RELEASED, RELEASED_CARD_CASE, RELEASED_CASE, RELEASED_SET, SEEDED, SET, Seeded,
         seeded_row,
     };
     use refset::arch::mistral5::TapSet;
@@ -87,23 +82,29 @@ mod gate {
 
     use crate::hy4_draft::{self, DflyFile};
 
-    /// Each stage's band on `max|y − ref| / max|ref|`. The card stages the query rows and the previous
-    /// ids' rows in f16, half an ulp of which is 4.9e-4 of a value; the stages before the first of
-    /// them are f32 products of exact weights.
+    /// Each stage's band on `max|y − ref| / max|ref|`.
+    ///
+    /// PIN(2026-12-24): 1e-3 while every matrix was Q8_0, whose products read f32 columns. An NVFP4
+    /// product rounds its columns to BF16, a step of 2^-7: an rms of 1.5e-3 of a value a product, and
+    /// a block runs up to 25 in a row, 7.7e-3 [derived]. The reference holds the columns whole, since
+    /// that rounding cannot be made again off the card (`dfly_ref.py`'s `noise`). Its block with the
+    /// columns rounded and the query rows in f16 lies, over 400 seeds' two cases, at a median of
+    /// 5.2e-3 to 7.2e-3 of the reference and at most 1.3e-2 (`attn`) and 1.1e-2 (the rest); the bands
+    /// are 1.5 times that. What they no longer see, a product's own arithmetic, is held at 1e-5 of its
+    /// terms on the same columns by `w4a16`'s `hw_w4a16_is_the_host_product`. `fused` has no such
+    /// product: f32 products of exact weights.
     const BANDS: [(&str, f32); 7] = [
         ("fused", 1e-5),
-        ("attn", 1e-3),
-        ("layers", 1e-3),
-        ("normed", 1e-3),
-        ("low", 1e-3),
-        ("logits", 1e-3),
-        ("base", 1e-3),
+        ("attn", 2e-2),
+        ("layers", 1.6e-2),
+        ("normed", 1.6e-2),
+        ("low", 1.6e-2),
+        ("logits", 1.6e-2),
+        ("base", 1.6e-2),
     ];
-    /// The confidences', absolute.
-    const CONF_BAND: f32 = 1e-3;
-    /// The logits' over one output matrix in two forms of the same values, relative to the largest: f32
-    /// sums of 256 products in two orders, `256 · 2^-24` at most each [derived].
-    const HEAD_BAND: f32 = 3e-5;
+    /// The confidences', absolute: 2.3e-2 at most over the same cases, and half as much again
+    /// (PIN(2026-12-24), as [`BANDS`]).
+    const CONF_BAND: f32 = 3.5e-2;
     /// Rows of the target's last pass its tap holds.
     const PASS_ROWS: usize = 8;
 
@@ -721,112 +722,27 @@ mod gate {
         Ok(ok)
     }
 
-    /// A target's output matrix as a load holds it.
-    enum Matrix<'a> {
-        /// BF16 bits, `vocab · hidden`.
-        Bf16(&'a [u16]),
-        /// The code and scale planes of [`bf16_mxfp8_planes`].
-        Mxfp8(&'a [u32], &'a [u32]),
-    }
-
-    /// The draft on the card beside a target's tensors.
-    struct Loaded {
-        /// Declared first: its head reads `_output` in place.
-        draft: Dfly,
-        _output: Vec<DeviceTensor<u32>>,
-    }
-
-    /// The draft of `file` over a target of the output matrix `matrix`, the output norm `norm` and
-    /// the embedding rows `embed`.
+    /// The draft of `file` over a target of the output matrix `bits`, the output norm `norm` and the
+    /// embedding rows `embed`.
     fn load(
         gpu: &Gpu,
         file: &DflyFile,
-        matrix: &Matrix<'_>,
+        bits: &[u16],
         norm: &[f32],
         embed: &EmbedRow<'_>,
-    ) -> Result<Loaded, GateError> {
-        let d = &file.d;
-        let held = |words: &[u32]| {
-            DeviceTensor::upload(gpu.stream(), words, d.vocab, words.len() / d.vocab)
-        };
-        let output = match matrix {
-            Matrix::Bf16(bits) => {
-                let pairs = bits.as_chunks::<2>().0.iter();
-                let words = pairs.map(|p| u32::from(p[0]) | u32::from(p[1]) << 16);
-                vec![held(&words.collect::<Vec<_>>())?]
-            }
-            Matrix::Mxfp8(qs, e) => vec![held(qs)?, held(e)?],
-        };
-        // SAFETY: `output` is this context's, and `Loaded` keeps it past the draft.
-        let plane = |i: usize| unsafe { InPlace::new(&output[i], gpu.context()) };
-        let head = match matrix {
-            Matrix::Bf16(_) => TargetHead::Bf16InPlace(plane(0)),
-            Matrix::Mxfp8(..) => TargetHead::Mxfp8InPlace {
-                qs: plane(0),
-                e: plane(1),
-            },
-        };
+    ) -> Result<Dfly, GateError> {
         let side = TargetSide {
-            head,
+            head: (file.d.vocab, file.d.hidden, bits),
             norm: (norm, 1e-5),
             embed,
         };
-        let mut draft = Dfly::new(gpu, d, file, side)?;
+        let mut draft = Dfly::new(gpu, &file.d, file, side)?;
         println!(
             "draft buffers {} B of the {SCRATCH_BUFFERS} the plan leaves them",
             draft.net().scratch_bytes()
         );
         draft.net_mut().arm_taps(gpu)?;
-        Ok(Loaded {
-            draft,
-            _output: output,
-        })
-    }
-
-    /// Clause `mxfp8 head`: a block over the output matrix `bits` as a load on a card with native FP8
-    /// holds it, against the block over the same values as BF16, which holds an E4M3 value times a
-    /// power of two whole. The two sum the same products in another order.
-    fn mxfp8_head_clause(
-        gpu: &Gpu,
-        (file, norm, embed): (&DflyFile, &[f32], &EmbedRow<'_>),
-        bits: &[u16],
-        side: &mut Side<'_>,
-        c: &Case,
-    ) -> Result<bool, GateError> {
-        let (rows, k) = (file.d.vocab, file.d.hidden);
-        let bytes: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
-        let (qs, e) = bf16_mxfp8_planes(&bytes, rows, k)?;
-        let byte = |plane: &[u32], i: usize| plane[i / 4] >> (8 * (i % 4)) & 0xff;
-        let blocks = 4 * (e.len() / rows);
-        let same: Vec<u16> = (0..rows * k)
-            .map(|i| {
-                let scale = block_scale(byte(&e, i / k * blocks + i % k / 32));
-                ((e4m3_int(byte(&qs, i)) as f32 * scale).to_bits() >> 16) as u16
-            })
-            .collect();
-        let mut run = |matrix: &Matrix<'_>| -> Result<_, GateError> {
-            let Loaded { mut draft, _output } = load(gpu, file, matrix, norm, embed)?;
-            let (ids, _, logits) = block(gpu, &mut draft, side, c, Submit::Eager)?;
-            Ok((
-                ids,
-                logits.into_iter().map(f32::from_bits).collect::<Vec<_>>(),
-            ))
-        };
-        let got = run(&Matrix::Mxfp8(&qs, &e))?;
-        let want = run(&Matrix::Bf16(&same))?;
-        let far = max_rel_err(&got.1, &want.1)?;
-        let moved = same.iter().zip(bits).filter(|(a, b)| a != b).count();
-        Ok(clause(
-            "mxfp8 head",
-            got.0 == want.0 && far <= HEAD_BAND && moved > 0,
-            &format!(
-                "ids {:?} (BF16 of the same values {:?}), logits {far:.3e} apart (band {HEAD_BAND:.0e}), \
-                 {moved} of {} values rounded",
-                got.0,
-                want.0,
-                bits.len()
-            ),
-        ))
+        Ok(draft)
     }
 
     fn opened(gpu: &Gpu, set: &TapSet, file: &DflyFile) -> Result<(), GateError> {
@@ -871,19 +787,12 @@ mod gate {
         let (bits, _) = t.bf16("output.weight").map_err(|e| e.to_string())?;
         let norm = f32s("output_norm.weight")?;
         let embed = |id: u32, out: &mut [f32]| row_of(&table, d.hidden, id, out);
-        let Loaded { mut draft, _output } = load(gpu, &file, &Matrix::Bf16(bits), &norm, &embed)?;
+        let mut draft = load(gpu, &file, bits, &norm, &embed)?;
         let rows = cases[0].store.len() / (d.layers.len() * ROW);
         let mut side = Side::new(gpu, (d.layers.len(), rows, d.top_k, d.hidden), &embed)?;
         for c in &cases {
             ok.extend(case_clauses(gpu, &mut draft, &mut side, &set, c)?);
         }
-        ok.push(mxfp8_head_clause(
-            gpu,
-            (&file, &norm, &embed),
-            bits,
-            &mut side,
-            &cases[1],
-        )?);
         ok.extend(refusal_clauses(gpu, &mut draft, &mut side, &cases[1])?);
         ok.extend(draft_clauses(gpu, draft, &mut side, &cases[1])?);
         Ok(ok)
@@ -906,7 +815,7 @@ mod gate {
         let set = Set {
             st: open(&tapset.dir.join("cases.safetensors"))?,
         };
-        let case = Case::read(&set, RELEASED_Q8_CASE)?;
+        let case = Case::read(&set, RELEASED_CARD_CASE)?;
         let mut bits = vec![0u16; d.vocab * d.hidden];
         let mut row = vec![0f32; d.hidden];
         for (id, dst) in (0u64..).zip(bits.chunks_exact_mut(d.hidden)) {
@@ -925,13 +834,7 @@ mod gate {
             seeded_row(Seeded::Embed, u64::from(id), out);
             Ok(())
         };
-        let Loaded { mut draft, _output } = load(
-            gpu,
-            &file,
-            &Matrix::Bf16(&bits),
-            &vec![1.0; d.hidden],
-            &embed,
-        )?;
+        let mut draft = load(gpu, &file, &bits, &vec![1.0; d.hidden], &embed)?;
         let rows = case.store.len() / (d.layers.len() * ROW);
         let mut side = Side::new(gpu, (d.layers.len(), rows, d.top_k, d.hidden), &embed)?;
         let ok = case_clauses(gpu, &mut draft, &mut side, &set, &case)?;

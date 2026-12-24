@@ -5679,15 +5679,15 @@ dump-ref-hy4:
     BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S=20 BLOOMERY_MODEL=hy_v4_flash ./tools/box.sh 'bash tools/ref/hy4-dump.sh'
 
 # The DFly2.1 draft's host reference (tools/ref/hy4/dfly_ref.py, written from SGLang's definition): a seeded cut of the draft's file, a cut
-# target and one block's stages on two cases, into $BLOOMERY_DATA/fx_ref_hy4_dfly. numpy on the CPU for a second: no card, no lease, no
+# target and one block's stages on two cases, into $BLOOMERY_DATA/fx_ref_hy4_dfly_nvfp4. numpy on the CPU for a second: no card, no lease, no
 # model file. A set already there is refused.
 dump-ref-hy4-dfly:
-    BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S=5 ./tools/box.sh 'python3 -I tools/ref/hy4/dfly_ref.py fixture "${BLOOMERY_DATA:-/root/bloomery-data}/fx_ref_hy4_dfly"'
+    BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S=5 ./tools/box.sh 'python3 -I tools/ref/hy4/dfly_ref.py fixture "${BLOOMERY_DATA:-/root/bloomery-data}/fx_ref_hy4_dfly_nvfp4"'
 
-# The same reference over the released draft's folder on a seeded target, into $BLOOMERY_DATA/ref_hy4_dfly (about 8 MB). numpy in f64 over
-# the 1.70 GB file, a matrix at a time: under a minute, no card, no lease.
+# The same reference over the released draft's folder on a seeded target, into $BLOOMERY_DATA/ref_hy4_dfly_nvfp4 (about 8 MB). numpy in f64 over
+# the 1.70 GB file, one block an anchor until no id turns on the card's rounding: about 6 min on the workstation, no card, no lease.
 dump-ref-hy4-dfly-real FOLDER='/data/models/Hy4.1-flash-DFly2.1':
-    BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S=60 ./tools/box.sh 'python3 -I tools/ref/hy4/dfly_ref.py real "${BLOOMERY_DATA:-/root/bloomery-data}/ref_hy4_dfly" {{FOLDER}}'
+    BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S=350 ./tools/box.sh 'python3 -I tools/ref/hy4/dfly_ref.py real "${BLOOMERY_DATA:-/root/bloomery-data}/ref_hy4_dfly_nvfp4" {{FOLDER}}'
 
 # --- end hy4-ref ---
 

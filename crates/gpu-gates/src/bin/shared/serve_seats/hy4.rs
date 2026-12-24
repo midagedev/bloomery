@@ -62,9 +62,10 @@
 //! up to seven ids a window from the caches, the lists and the hidden row the last pass left on the
 //! card, a confidence each, the rows a window verifies chosen by the common width chooser from the
 //! windows' measured walls (`BLOOMERY_MTP_WIDTH`). One slot; its weights, its tap and its embedding
-//! rows are set aside before the experts are placed. `BLOOMERY_DRAFT=dspark` drafts the same with the
-//! checkpoint found beside the model ([`dfly_set::BESIDE`]), and refuses the load by name where none
-//! that is the model's lies there; unset, the seat steps and names the one it finds.
+//! rows are set aside before the experts are placed. `BLOOMERY_DRAFT=off` runs plain steps. Without
+//! the flag and with `BLOOMERY_DRAFT` unset the seat looks for the checkpoint beside the model
+//! ([`dfly_set::BESIDE`]): one that is the model's drafts the same, one that is not is named on a
+//! `draft unset` record and the seat steps, as it does where there is none.
 //!
 //! The seat itself is the common owner's ([`super::hybrid`]); its records are the common hybrid
 //! seat's (`record::BLOOMERY_SERVE_HYBRID`).
@@ -80,12 +81,11 @@ use bloomery_gpu_gates::hy4_pass::{self, Picked};
 use bloomery_gpu_gates::vision_seat::{PleImage, TextFacts};
 use bloomery_gpu_gates::{GateError, record, side_seat};
 use bloomery_gpu_hy4::dfly::{self, Dfly};
-use bloomery_gpu_hy4::{MAX_ROWS, arm_draft, draft_tap_bytes, reads_head};
+use bloomery_gpu_hy4::{MAX_ROWS, arm_draft, draft_tap_bytes};
 use bloomery_levers::{DraftWord, Levers};
 use gguf::Split;
 use model::arch::Arch;
 use model::arch::hy4::hparams::Hparams;
-use model::arch::hy4::names;
 use model::arch::hy4::place::PlanInputs;
 use model::placement::PlacementError;
 use model::placement::workstation::BlockDraftBytes;
@@ -124,7 +124,7 @@ const USAGE: &str = "usage: bloomery-serve --model hy4 [-m PATH | --hf <repo>[:<
 /// rule, the start screen, the schema jump and the K/V's floor and host backing. There is no prompt
 /// group: a prompt runs as passes of the plan's shape, or stepped. `BLOOMERY_XSTREAM` is the
 /// expert stream's word (the common rule). `BLOOMERY_DRAFT=lookup` drafts from the sequence's own
-/// ids on one slot, `dspark` from the DFly2.1 checkpoint found beside the model, `BLOOMERY_MTP_WIDTH`
+/// ids on one slot, unset from the DFly2.1 checkpoint found beside the model, `BLOOMERY_MTP_WIDTH`
 /// the width chooser's mode of either.
 pub const ACTS_ON: &[&str] = &[
     bloomery_levers::CARD_BUDGET,
@@ -272,6 +272,7 @@ impl Family for Hy4 {
 
     /// Hy4.1-flash's DFly2.1 checkpoint ([`HeldDraft`]).
     const BLOCK_DRAFT: bool = true;
+    const BLOCK_DRAFT_UNSET: bool = true;
 
     /// The DFly2.1 folders beside the model file ([`dfly_set::BESIDE`]).
     fn block_drafts_beside(split: &Split) -> Vec<PathBuf> {
@@ -288,18 +289,6 @@ impl Family for Hy4 {
         inputs: &PlanInputs,
     ) -> Result<Box<dyn DraftFile<bloomery_gpu_hy4::Body>>, GateError> {
         let hp = &inputs.hp;
-        let head = names::output();
-        let (_, t) = split
-            .find(&head)
-            .ok_or_else(|| format!("the target has no {head}"))?;
-        if !reads_head(t.ty) {
-            return Err(format!(
-                "the target's {head} is {:?}; the draft projects its rows through it in \
-                 place, as BF16 or Q8_0",
-                t.ty
-            )
-            .into());
-        }
         let arch = split
             .value("general.architecture")
             .and_then(gguf::Value::as_str)
@@ -448,10 +437,8 @@ impl DraftFile<bloomery_gpu_hy4::Body> for HeldDraft {
         width: WidthMode,
     ) -> Result<Box<dyn SeatDraft<bloomery_gpu_hy4::Body>>, GateError> {
         let HeldDraft { file, .. } = *self;
-        let (gpu, w, body) = s.model_mut().body_parts(NAME)?;
-        // SAFETY: the matrix stays in the session's model on this card, no residency moves it, and
-        // the seat that holds the session proposes on that session alone ([`SeatDraft`]).
-        let draft = unsafe { Dfly::beside((gpu, w, body), &file.d, &file)? };
+        let (gpu, _, body) = s.model_mut().body_parts(NAME)?;
+        let draft = Dfly::beside((gpu, body), &file.d, &file)?;
         let name = BlockName {
             kind: "dfly",
             file: file.file,

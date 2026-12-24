@@ -2578,9 +2578,10 @@ pub static LOAD_HYBRID: Kind = Kind {
 pub static DRAFT_UNSET_HYBRID: Kind = Kind {
     name: "draft_unset_hybrid",
     head: "draft unset",
-    doc: "A hybrid seat that drafts by default with its file's MTP layer and runs plain instead, \
-          before the plan or after its refusal: the word off and why (the file carries no MTP \
-          layer, --parallel above 1 or auto, the draft's reserve refused).",
+    doc: "A hybrid seat that drafts by default, with its file's MTP layer or a block draft found \
+          beside the model, and runs plain instead, before the plan or after its refusal: the word \
+          off and why (the file carries no MTP layer, the found draft is not the model's, --parallel \
+          above 1 or auto, the draft's reserve refused).",
     parts: &[key("draft", Word, ""), key("why", Text, "")],
 };
 

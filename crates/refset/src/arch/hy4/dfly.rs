@@ -5,13 +5,14 @@
 //! [`SEEDED`] is a seeded cut of the released draft file with a cut target beside it (`just
 //! dump-ref-hy4-dfly`): no model file, so the set states [`MODEL`]. [`RELEASED`] is the released draft
 //! folder's stages on a seeded target (`just dump-ref-hy4-dfly-real`): `cases.safetensors` alone, with
-//! the block on the file's weights rounded to Q8_0 as the card holds them ([`RELEASED_Q8_CASE`]) and on
+//! the block on the file's weights rounded as the card holds them ([`RELEASED_CARD_CASE`]) and on
 //! the file's own ([`RELEASED_CASE`]); the target's rows are [`seeded_row`]'s.
 //!
 //! The seeded cut's files: `config.json` and `model.safetensors`, a draft folder in the released form;
 //! `target.safetensors`, the target's embedding rows, output matrix and output norm;
-//! `cases.safetensors`, for each of [`CASES`] the inputs (`<case>.seat|store|lists|counts|hidden`) and
-//! the stages (`<case>.fused|attn|layers|normed|base|low|logits|conf|ids`).
+//! `cases.safetensors`, for each of [`CASES`] the inputs (`<case>.seat|store|lists|counts|hidden`), the
+//! stages (`<case>.fused|attn|layers|normed|base|low|logits|conf|ids`), the correction's in the card's
+//! passes, and the ids a loop of row after row takes (`<case>.loop_ids`).
 
 use super::ARCH;
 use crate::RefError;
@@ -19,7 +20,7 @@ use crate::arch::draft::BesideFolder;
 use crate::family::{Build, Family, Identity};
 
 /// The set.
-pub const SET: &str = "fx_ref_hy4_dfly";
+pub const SET: &str = "fx_ref_hy4_dfly_nvfp4";
 
 /// The set's cases: a history shorter than a list, and one through a full list.
 pub const CASES: [&str; 2] = ["short", "long"];
@@ -28,10 +29,10 @@ pub const CASES: [&str; 2] = ["short", "long"];
 pub const MODEL: &str = "(seeded cut of Hy4.1-flash-DFly2.1)";
 
 /// The released draft's set, the folder it states by name, and its cases.
-pub const RELEASED_SET: &str = "ref_hy4_dfly";
+pub const RELEASED_SET: &str = "ref_hy4_dfly_nvfp4";
 pub const RELEASED_MODEL: &str = "Hy4.1-flash-DFly2.1";
 pub const RELEASED_CASE: &str = "released";
-pub const RELEASED_Q8_CASE: &str = "released_q8";
+pub const RELEASED_CARD_CASE: &str = "released_card";
 
 /// Where the released draft lies on a disk: a folder of its own (the released checkpoint's last file
 /// and its `config.json`), or the released checkpoint's folder.
@@ -41,7 +42,7 @@ pub const BESIDE: BesideFolder = BesideFolder {
 };
 
 /// The writer: `the_writer_pin_is_the_source_in_the_tree` holds it to the tree.
-pub const WRITER: &str = "dfly_ref-8afe9922b9d0";
+pub const WRITER: &str = "dfly_ref-474393b03ad6";
 
 fn runs() -> Result<String, RefError> {
     Ok(MODEL.to_string())

@@ -6323,9 +6323,8 @@ pub(crate) fn check_gemv_geometry(
     Ok(())
 }
 
-/// Quantize BF16 rows to E4M3 with one upward-rounded E8M0 scale per 32 values: the planes a load
-/// holds of a BF16 matrix under native FP8.
-pub fn bf16_mxfp8_planes(
+/// Quantize BF16 rows to E4M3 with one upward-rounded E8M0 scale per 32 values.
+pub(crate) fn bf16_mxfp8_planes(
     src: &[u8],
     rows: usize,
     k: usize,

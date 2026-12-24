@@ -1388,6 +1388,37 @@ impl Body {
         Ok(gain)
     }
 
+    /// The file's `output.weight` as bf16 on the host: its rows, a row's values and the bits, a value
+    /// of another type rounded to the nearest.
+    pub(crate) fn output_bits(&self) -> Result<(usize, usize, Vec<u16>), GpuError> {
+        let (file, name, k) = (&self.host.file, names::output(), self.sh.hidden);
+        let Some((_, t)) = file.find(&name) else {
+            return Err(GpuError::tensor(WHAT, name, "the output matrix"));
+        };
+        let ty = t.ty;
+        let raw = file.data(&name)?;
+        let rows = usize::try_from(t.dims[1])
+            .map_err(|_| GpuError::shape(WHAT, "the output matrix's rows are past usize"))?;
+        if ty == GgmlType::BF16 {
+            let words = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes(*b));
+            return Ok((rows, k, words.collect()));
+        }
+        let bytes = raw.len() / rows;
+        let mut row = vec![0f32; k];
+        let mut bits = Vec::with_capacity(rows * k);
+        for r in raw.chunks_exact(bytes) {
+            gguf::dequant_row(ty, r, &mut row).map_err(|e| GpuError::plan(WHAT, e))?;
+            let near =
+                |&v: &f32| (bloomery_gpu::dspark::w4a16::bf16_round(v).to_bits() >> 16) as u16;
+            bits.extend(row.iter().map(near));
+        }
+        Ok((rows, k, bits))
+    }
+
     /// [`Body::embed_into`] over the file alone, for a load that reads its rows on many threads.
     pub(crate) fn embedding(&self) -> impl Fn(u32, &mut [f32]) -> Result<(), GpuError> + Sync + '_ {
         let (file, embd) = (&*self.host.file, self.host.embd);

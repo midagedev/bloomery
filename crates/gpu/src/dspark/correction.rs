@@ -7,23 +7,29 @@
 //! # The correction
 //!
 //! Row `c` of a block of `m`, `h_c` its row after the head's norm, `p` the id before it (`first[0]`
-//! for row 0, row `c − 1`'s argmax after it):
+//! for row 0, the argmax of row `c − 1`'s corrected logits after it):
 //!
 //! ```text
 //! g, u    = GU_h · norm_h(h_c) + GU_e · norm_e(E[p])     (gate rows, then up rows)
 //! low     = slot_scale[c] · D · (silu(g) ⊙ u)            (rank values)
-//! logits += O · low
+//! logits  = base logits + O · low
 //! conf    = sigmoid(w · [h_c | low] + b)
 //! ```
 //!
-//! The hidden half `GU_h · norm_h(h)` runs once over all rows before the loop, so a row's own launch
-//! reads the embedding half alone. `norm_e(E[p])` is read from a table of the normed rows in f16, made
-//! at load, in mapped host memory (a 120,832 × 3,072 table is 742 MB the card does not hold): a row
-//! reads one table row of it. The confidences are one product over the block's `[h | low]` rows after
-//! the loop, before the bias and the sigmoid, which the host takes with the readback.
+//! Row after row, that is `m` walks of `GU_e` and `O`. Here a pass corrects every row at once, each
+//! weight read once for all of them, from the ids the pass before left (the first from the base
+//! logits' argmax), [`PASSES`] times: after `n` passes the ids of rows `0 .. n` are the loop's, and
+//! so is each later row whose id before it no longer moves. A later row that still moves proposes
+//! another id than the loop would, which a verify judges as it judges any.
 //!
-//! A row is eight launches ([`ROW_LAUNCHES`]); an id at or past the table raises
-//! [`FaultSite::TokenId`] and fills the row with NaN.
+//! The hidden half `GU_h · norm_h(h)` runs once over all rows before the passes, so a pass reads the
+//! embedding half alone. `norm_e(E[p])` is read from a table of the normed rows in f16, made at load,
+//! in mapped host memory (a 120,832 × 3,072 table is 742 MB the card does not hold): a row reads one
+//! table row of it. The confidences are one product over the last pass's `[h | low]` rows, before the
+//! bias and the sigmoid, which the host takes with the readback.
+//!
+//! A pass is [`PASS_LAUNCHES`] launches; an id at or past the table raises [`FaultSite::TokenId`] and
+//! fills the row with NaN.
 //!
 //! # The block's launches
 //!
@@ -39,6 +45,7 @@ use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread}
 use cuda_host::cuda_module;
 use gguf::quant::f32_to_f16_bits;
 
+use super::w4a16::Nv4Rows;
 use super::{InPlace, Q8Rows};
 use crate::cores::half_to_f32;
 use crate::elem::silu_mul;
@@ -47,18 +54,26 @@ use crate::{DeviceTensor, FaultSink, FaultSite, GpuError, launch_u32};
 
 const THREADS: u32 = 256;
 
-/// Launches of one row of the loop: the embedding row, its half of the gate and up product, the
-/// gated product, the down product, the scale, the out product, its add and the argmax.
-pub const ROW_LAUNCHES: usize = 8;
+/// The passes of the loop: a pass corrects every row by the ids the last one left, so after `n` of
+/// them rows `0 .. n` are the row-after-row loop's, and so is each row whose id before it no longer
+/// moves.
+pub const PASSES: usize = 3;
 
-/// Launches of a block outside the loop: the hidden norm, the hidden half, the confidence product.
-pub const BLOCK_LAUNCHES: usize = 3;
+/// Launches of a pass: the embedding rows and their columns, their half of the gate and up product
+/// and its spans' sum, the gated product, the down product, the scale and its columns, the out
+/// product, the sum and the argmax.
+pub const PASS_LAUNCHES: usize = 11;
+
+/// Launches of a block outside the passes: the hidden norm, its columns, the hidden half and its
+/// spans' sum, the copy of the projection, its argmax and the confidence product.
+pub const BLOCK_LAUNCHES: usize = 7;
 
 #[cuda_module]
 mod correction_kernels {
     use super::*;
 
-    /// Row `row`'s previous id's table row, widened to f32 (module doc). Thread `i < hidden`.
+    /// Every row's previous id's table row, widened to f32 (module doc): row 0's `first[0]`, row `r`'s
+    /// `tok[r − 1]`. Thread `i < m · hidden`.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(
@@ -68,8 +83,7 @@ mod correction_kernels {
             table.len() >= n_ids * hidden,
             first.len() >= 1,
             tok.len() >= m,
-            row < m,
-            y.len() >= hidden
+            y.len() >= m * hidden
         )
     )]
     #[allow(clippy::too_many_arguments)]
@@ -80,88 +94,81 @@ mod correction_kernels {
         n_ids: u32,
         hidden: u32,
         m: u32,
-        row: u32,
         fault: FaultSink,
         mut y: DisjointSlice<f32>,
     ) {
-        // `m` is read by the launch contract only (`row < m`).
-        let _ = m;
-        let i = thread::index_1d().get();
+        let t = thread::index_1d().get();
+        let h = hidden as usize;
+        if t >= m as usize * h {
+            return;
+        }
+        let (row, i) = (t / h, t % h);
         // SAFETY: first.len() >= 1, and row - 1 < m <= tok.len() for a row past the first, by the
         // launch contract.
         let p = unsafe {
             if row == 0 {
                 *first.get_unchecked(0)
             } else {
-                *tok.get_unchecked(row as usize - 1)
+                *tok.get_unchecked(row - 1)
             }
         };
         if i == 0 && p >= n_ids {
             fault.raise(FaultSite::TokenId);
         }
-        if i >= hidden as usize {
-            return;
-        }
         let v = if p < n_ids {
             // SAFETY: p < n_ids and i < hidden, so the value is inside n_ids * hidden <= table.len().
-            half_to_f32(unsafe { *table.get_unchecked(p as usize * hidden as usize + i) })
+            half_to_f32(unsafe { *table.get_unchecked(p as usize * h + i) })
         } else {
             f32::NAN
         };
-        // SAFETY: i < hidden <= y.len(); thread i alone writes it.
+        // SAFETY: t < m * hidden <= y.len(); thread t alone writes it.
         unsafe {
-            *y.get_unchecked_mut(i) = v;
+            *y.get_unchecked_mut(t) = v;
         }
     }
 
-    /// `y[i] = silu(h[i] + e[i]) · (h[inter + i] + e[inter + i])`, `h` row `row` of `gu` (`2 · inter`
-    /// values a row, gate then up).
+    /// `y[r][i] = silu(h[r][i] + e[r][i]) · (h[r][inter + i] + e[r][inter + i])`, both token-major rows
+    /// of `2 · inter` values, gate then up.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
         block = (256, 1, 1),
         requires = (
-            gu.len() >= (row + 1) * 2 * inter,
-            e.len() >= 2 * inter,
-            y.len() >= inter
+            gu.len() >= m * 2 * inter,
+            e.len() >= m * 2 * inter,
+            y.len() >= m * inter
         )
     )]
-    pub fn correction_gated(
-        gu: &[f32],
-        e: &[f32],
-        inter: u32,
-        row: u32,
-        mut y: DisjointSlice<f32>,
-    ) {
-        let i = thread::index_1d().get();
+    pub fn correction_gated(gu: &[f32], e: &[f32], inter: u32, m: u32, mut y: DisjointSlice<f32>) {
+        let t = thread::index_1d().get();
         let n = inter as usize;
-        if i >= n {
+        if t >= m as usize * n {
             return;
         }
-        let at = row as usize * 2 * n + i;
-        // SAFETY: i < n, so at + n < (row + 1) * 2n <= gu.len() and i + n < 2n <= e.len(); thread i
-        // alone writes y[i], i < n <= y.len().
+        let at = t / n * 2 * n + t % n;
+        // SAFETY: t < m * n, so at + n < m * 2n <= gu.len(), e.len(); thread t alone writes y[t],
+        // t < m * n <= y.len().
         unsafe {
-            let g = add_rn_f32(*gu.get_unchecked(at), *e.get_unchecked(i));
-            let u = add_rn_f32(*gu.get_unchecked(at + n), *e.get_unchecked(i + n));
-            *y.get_unchecked_mut(i) = silu_mul(g, u);
+            let g = add_rn_f32(*gu.get_unchecked(at), *e.get_unchecked(at));
+            let u = add_rn_f32(*gu.get_unchecked(at + n), *e.get_unchecked(at + n));
+            *y.get_unchecked_mut(t) = silu_mul(g, u);
         }
     }
 
-    /// Row `row`'s scaled low row `low[i] · scale[row]` into `s` (`rank` values), and the confidence
-    /// product's input row `[normed row | scaled low]` into `cx` at row `row`.
+    /// Each row's scaled low row `low[r][i] · scale[r]` into `s` (`rank` values a row), and the
+    /// confidence product's input rows `[normed row | scaled low]` into `cx`.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
         block = (256, 1, 1),
         requires = (
-            low.len() >= rank,
-            scale.len() >= row + 1,
-            normed.len() >= (row + 1) * hidden,
-            s.len() >= rank,
-            cx.len() >= (row + 1) * (hidden + rank)
+            low.len() >= m * rank,
+            scale.len() >= m,
+            normed.len() >= m * hidden,
+            s.len() >= m * rank,
+            cx.len() >= m * (hidden + rank)
         )
     )]
     #[allow(clippy::too_many_arguments)]
@@ -171,31 +178,54 @@ mod correction_kernels {
         normed: &[f32],
         hidden: u32,
         rank: u32,
-        row: u32,
+        m: u32,
         mut s: DisjointSlice<f32>,
         mut cx: DisjointSlice<f32>,
     ) {
-        let i = thread::index_1d().get();
-        let (h, r, row) = (hidden as usize, rank as usize, row as usize);
-        if i >= h + r {
+        let t = thread::index_1d().get();
+        let (h, r) = (hidden as usize, rank as usize);
+        if t >= m as usize * (h + r) {
             return;
         }
+        let (row, i) = (t / (h + r), t % (h + r));
         let v = if i < h {
-            // SAFETY: row * h + i < (row + 1) * h <= normed.len() by the launch contract.
+            // SAFETY: row * h + i < m * h <= normed.len() by the launch contract.
             unsafe { *normed.get_unchecked(row * h + i) }
         } else {
-            let k = i - h;
-            // SAFETY: k < rank <= low.len() and row < scale.len() by the launch contract.
+            let k = row * r + i - h;
+            // SAFETY: k < m * rank <= low.len() and row < m <= scale.len() by the launch contract.
             let v = unsafe { mul_rn_f32(*low.get_unchecked(k), *scale.get_unchecked(row)) };
-            // SAFETY: k < rank <= s.len(); thread h + k alone writes it.
+            // SAFETY: k < m * rank <= s.len(); thread t alone writes it.
             unsafe {
                 *s.get_unchecked_mut(k) = v;
             }
             v
         };
-        // SAFETY: row * (h + r) + i < (row + 1) * (h + r) <= cx.len(); one thread a value.
+        // SAFETY: t < m * (h + r) <= cx.len(); one thread a value.
         unsafe {
-            *cx.get_unchecked_mut(row * (h + r) + i) = v;
+            *cx.get_unchecked_mut(t) = v;
+        }
+    }
+
+    /// `y[v][r] = base[v][r] + delta[r][v]` over `n` ids and `m` rows.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (base.len() >= m * n, delta.len() >= m * n, y.len() >= m * n)
+    )]
+    pub fn correction_sum(base: &[f32], delta: &[f32], n: u32, m: u32, mut y: DisjointSlice<f32>) {
+        let t = thread::index_1d().get();
+        let (n, m) = (n as usize, m as usize);
+        if t >= m * n {
+            return;
+        }
+        // SAFETY: t < m * n and (t % m) * n + t / m < m * n, inside every buffer by the launch
+        // contract; thread t alone writes y[t].
+        unsafe {
+            let d = *delta.get_unchecked(t % m * n + t / m);
+            *y.get_unchecked_mut(t) = add_rn_f32(*base.get_unchecked(t), d);
         }
     }
 
@@ -410,13 +440,13 @@ pub struct CorrectionTail {
     /// `norm_h`'s epsilon.
     pub eps: f32,
     /// The hidden half of the gate and up rows: `2 · inter` rows of `hidden` values, gate then up.
-    pub gu_h: Q8Rows,
+    pub gu_h: Nv4Rows,
     /// Their embedding half.
-    pub gu_e: Q8Rows,
+    pub gu_e: Nv4Rows,
     /// `D`: `rank` rows of `inter` values.
     pub down: Q8Rows,
     /// `O`: a row of `rank` values a head id.
-    pub out: Q8Rows,
+    pub out: Nv4Rows,
     /// A scale a drafting row.
     pub slot_scale: DeviceBuffer<f32>,
     /// `norm_e(E)`.
@@ -431,7 +461,7 @@ impl CorrectionTail {
     /// The low row's values.
     #[must_use]
     pub fn rank(&self) -> usize {
-        self.out.d.cols() * 32
+        self.out.shape().1
     }
 
     /// The gated product's width.
@@ -454,10 +484,10 @@ impl CorrectionTail {
             (name, (w.d.rows(), w.d.cols() * 32), (rows, k))
         };
         let want = [
-            q8("the hidden half", &self.gu_h, 2 * inter, hidden),
-            q8("the embedding half", &self.gu_e, 2 * inter, hidden),
+            ("the hidden half", self.gu_h.shape(), (2 * inter, hidden)),
+            ("the embedding half", self.gu_e.shape(), (2 * inter, hidden)),
             q8("down_proj", &self.down, rank, inter),
-            q8("out_proj", &self.out, n_head, rank),
+            ("out_proj", self.out.shape(), (n_head, rank)),
             (
                 "the embedding rows",
                 (self.embed.ids(), self.embed.hidden()),
@@ -513,6 +543,17 @@ pub struct CorrectionKernels {
     module: correction_kernels::LoadedModule,
 }
 
+/// Refuse a launch one of whose lengths is under what it needs, the pairs (held, needed) in the text.
+fn holds(what: &'static str, lens: &[(usize, usize)]) -> Result<(), GpuError> {
+    if lens.iter().all(|(have, need)| have >= need) {
+        return Ok(());
+    }
+    Err(GpuError::shape(
+        what,
+        format!("(held, needed) lengths {lens:?}"),
+    ))
+}
+
 /// The one-dimensional launch over `n` threads' work.
 fn grid(what: &'static str, n: usize) -> Result<LaunchConfig1D, GpuError> {
     let grid = launch_u32(what, "grid", n.div_ceil(THREADS as usize))?;
@@ -528,30 +569,31 @@ impl CorrectionKernels {
         Ok(CorrectionKernels { module })
     }
 
-    /// Row `row`'s previous id's table row into `y` (`correction_embed`). Asynchronous,
+    /// The rows' previous ids' table rows into `y` (`correction_embed`). Asynchronous,
     /// allocation-free, capturable, as every launcher here.
     pub(super) fn enqueue_embed(
         &self,
         stream: &CudaStream,
         embed: &EmbedRows,
         (first, tok): (&DeviceBuffer<u32>, &DeviceBuffer<u32>),
-        (m, row): (usize, usize),
+        m: usize,
         fault: FaultSink,
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let what = "CorrectionKernels::enqueue_embed";
         let (n_ids, hidden) = (embed.ids(), embed.hidden());
-        if first.is_empty() || tok.len() < m || row >= m || y.len() < hidden {
-            return Err(GpuError::shape(
-                what,
-                format!(
-                    "row {row} of {m} over {} ids of words, a row of {hidden} into {}",
-                    tok.len(),
-                    y.len()
-                ),
-            ));
-        }
-        let prep = self.module.prepare_correction_embed(grid(what, hidden)?)?;
+        holds(
+            what,
+            &[
+                (first.len(), 1),
+                (tok.len(), m),
+                (m, 1),
+                (y.len(), m * hidden),
+            ],
+        )?;
+        let prep = self
+            .module
+            .prepare_correction_embed(grid(what, m * hidden)?)?;
         self.module.correction_embed(
             stream,
             &prep,
@@ -561,48 +603,47 @@ impl CorrectionKernels {
             launch_u32(what, "n_ids", n_ids)?,
             launch_u32(what, "hidden", hidden)?,
             launch_u32(what, "m", m)?,
-            launch_u32(what, "row", row)?,
             fault,
             y,
         )?;
         Ok(())
     }
 
-    /// Row `row`'s gated product into `y` (`correction_gated`).
+    /// The rows' gated products into `y` (`correction_gated`).
     pub(super) fn enqueue_gated(
         &self,
         stream: &CudaStream,
         (gu, e): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
-        (inter, row): (usize, usize),
+        (inter, m): (usize, usize),
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let what = "CorrectionKernels::enqueue_gated";
-        if inter == 0 || gu.len() < (row + 1) * 2 * inter || e.len() < 2 * inter || y.len() < inter
-        {
-            return Err(GpuError::shape(
-                what,
-                format!(
-                    "row {row} of width {inter} over {} and {} into {}",
-                    gu.len(),
-                    e.len(),
-                    y.len()
-                ),
-            ));
-        }
-        let prep = self.module.prepare_correction_gated(grid(what, inter)?)?;
+        let two = m * 2 * inter;
+        holds(
+            what,
+            &[
+                (inter, 1),
+                (gu.len(), two),
+                (e.len(), two),
+                (y.len(), m * inter),
+            ],
+        )?;
+        let prep = self
+            .module
+            .prepare_correction_gated(grid(what, m * inter)?)?;
         self.module.correction_gated(
             stream,
             &prep,
             gu,
             e,
             launch_u32(what, "inter", inter)?,
-            launch_u32(what, "row", row)?,
+            launch_u32(what, "m", m)?,
             y,
         )?;
         Ok(())
     }
 
-    /// Row `row`'s scaled low row into `s` and its confidence input into `cx` (`correction_low`).
+    /// The rows' scaled low rows into `s` and their confidence inputs into `cx` (`correction_low`).
     #[allow(
         clippy::too_many_arguments,
         reason = "two inputs a side and two outputs, each its own buffer (rust-quality R8)"
@@ -612,33 +653,24 @@ impl CorrectionKernels {
         stream: &CudaStream,
         (low, scale): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
         normed: &DeviceBuffer<f32>,
-        (hidden, rank, row): (usize, usize, usize),
+        (hidden, rank, m): (usize, usize, usize),
         s: &mut DeviceBuffer<f32>,
         cx: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let what = "CorrectionKernels::enqueue_low";
-        if low.len() < rank
-            || scale.len() <= row
-            || normed.len() < (row + 1) * hidden
-            || s.len() < rank
-            || cx.len() < (row + 1) * (hidden + rank)
-        {
-            return Err(GpuError::shape(
-                what,
-                format!(
-                    "row {row} of rank {rank} and hidden {hidden}: low {}, scales {}, normed {}, \
-                     into {} and {}",
-                    low.len(),
-                    scale.len(),
-                    normed.len(),
-                    s.len(),
-                    cx.len()
-                ),
-            ));
-        }
+        holds(
+            what,
+            &[
+                (low.len(), m * rank),
+                (scale.len(), m),
+                (normed.len(), m * hidden),
+                (s.len(), m * rank),
+                (cx.len(), m * (hidden + rank)),
+            ],
+        )?;
         let prep = self
             .module
-            .prepare_correction_low(grid(what, hidden + rank)?)?;
+            .prepare_correction_low(grid(what, m * (hidden + rank))?)?;
         self.module.correction_low(
             stream,
             &prep,
@@ -647,9 +679,35 @@ impl CorrectionKernels {
             normed,
             launch_u32(what, "hidden", hidden)?,
             launch_u32(what, "rank", rank)?,
-            launch_u32(what, "row", row)?,
+            launch_u32(what, "m", m)?,
             s,
             cx,
+        )?;
+        Ok(())
+    }
+
+    /// The base logits plus the rows' corrections into `y` (`correction_sum`).
+    pub(super) fn enqueue_sum(
+        &self,
+        stream: &CudaStream,
+        (base, delta): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
+        (n, m): (usize, usize),
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "CorrectionKernels::enqueue_sum";
+        holds(
+            what,
+            &[(base.len(), m * n), (delta.len(), m * n), (y.len(), m * n)],
+        )?;
+        let prep = self.module.prepare_correction_sum(grid(what, m * n)?)?;
+        self.module.correction_sum(
+            stream,
+            &prep,
+            base,
+            delta,
+            launch_u32(what, "n", n)?,
+            launch_u32(what, "m", m)?,
+            y,
         )?;
         Ok(())
     }

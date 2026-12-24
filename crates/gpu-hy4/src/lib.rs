@@ -51,7 +51,5 @@ pub use batch::{
     prompt, prompt_placed,
 };
 pub use body::{Body, Seq, TAP_STAGES, TapRows};
-pub use draft_tap::{
-    DraftKv, LastPass, Selected, arm_draft, draft_tap_bytes, reads_head, target_head,
-};
+pub use draft_tap::{DraftKv, LastPass, Selected, arm_draft, draft_tap_bytes};
 pub use placed::Placed;

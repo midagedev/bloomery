@@ -7,9 +7,11 @@
 //! `kv_b_proj` holds a head's key rows and then its value rows, the key part turned for the query
 //! ([`turned`]); the fused row is `eh_proj · [enorm(E(last)) | hnorm(output_norm(hidden))]` under a
 //! gate each for rows 0, 1 and 2; `gate_proj` and `up_proj` of the correction read `[hidden |
-//! embedding]`, split by column so the hidden half runs once a block. Every matrix is Q8_0 on the
-//! card, quantized at load from the file's BF16; the base logits are the target's output matrix in
-//! place.
+//! embedding]`, split by column so the hidden half runs once a block. The matrices are NVFP4 on the
+//! card (the per-head halves of `kv_b_proj`, the fusion's and the correction's `down_proj` Q8_0),
+//! quantized at load from the file's BF16. So is the target's output matrix, which the draft holds
+//! once more at four bits: a block reads it whole, 1.0 ms of a DGX Spark's 4.7 ms block against
+//! 1.9 ms in the target's own MXFP8 planes [measured 2026-12-24].
 //!
 //! A round proposes up to seven ids with a confidence each, so the width a round verifies is
 //! [`runtime::width::Choosing`]'s, as for the other block drafts that state one. The draft holds no
@@ -22,16 +24,15 @@ use bloomery_gpu::dspark::head::{HeadTail, HeadWeights};
 use bloomery_gpu::dspark::latent_draft::{
     BlockTarget, LATENT, LatentDims, LatentDraft, LatentFuse, LatentLayer, ROPE, Seat,
 };
-use bloomery_gpu::dspark::{HeadSource, Q8Rows, Submit, TargetHead};
+use bloomery_gpu::dspark::w4a16::{Nv4Owned, Nv4Rows};
+use bloomery_gpu::dspark::{HeadSource, Q8Rows, Submit};
 use bloomery_gpu::model::{ChainBody, refuse_reserve_past};
-use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{DeviceTensor, Gpu, GpuError};
 use cuda_core::DeviceBuffer;
 use hf::dspark::hy4::{self, FUSE_ROWS, PREFIX};
 use runtime::{Draft, TapNeed, Verify};
 
 use crate::body::Body;
-use crate::draft_tap::target_head;
 
 const WHAT: &str = "Hy4 DFly2.1 draft";
 
@@ -52,8 +53,8 @@ pub const SCRATCH_BUFFERS: u64 = SCRATCH_ALLOWANCE / 4 * 3;
 
 /// The target's side of a load.
 pub struct TargetSide<'a> {
-    /// Its output matrix.
-    pub head: TargetHead,
+    /// Its output matrix: `(rows, values a row, BF16 bits)`.
+    pub head: (usize, usize, &'a [u16]),
     /// Its output norm's gain and epsilon.
     pub norm: (&'a [f32], f32),
     /// Its embedding rows.
@@ -102,32 +103,26 @@ pub fn dims(d: &hy4::Draft) -> Result<LatentDims, GpuError> {
 /// embedding rows) [derived].
 #[must_use]
 pub fn weight_bytes(d: &hy4::Draft, dims: &LatentDims) -> (u64, u64) {
-    let q8 = 4 * d.inter * d.hidden + d.rank * d.inter + d.vocab * d.rank;
+    let nv4 = 4 * d.inter * d.hidden + d.vocab * (d.rank + d.hidden);
     let f32s = d.hidden + d.rows + d.hidden + d.rank;
     (
-        dims.weight_bytes() + (q8 / 32 * 34 + 4 * f32s) as u64,
+        dims.weight_bytes() + (nv4 / 16 * 9 + d.rank * d.inter / 32 * 34 + 4 * f32s) as u64,
         (2 * d.vocab * d.hidden) as u64,
     )
 }
 
 impl Dfly {
-    /// [`Dfly::new`] beside the loaded target itself: `w`'s output matrix read in place, and the
-    /// output norm and the embedding rows of `body`'s file.
-    ///
-    /// # Safety
-    ///
-    /// As [`target_head`]: `w` holds its output matrix on `gpu`'s card, allocated and in place, for
-    /// as long as the draft proposes.
-    pub unsafe fn beside(
-        (gpu, w, body): (&Gpu, &Weights, &Body),
+    /// [`Dfly::new`] beside the loaded target itself: the output matrix, the output norm and the
+    /// embedding rows of `body`'s file.
+    pub fn beside(
+        (gpu, body): (&Gpu, &Body),
         d: &hy4::Draft,
         src: &dyn Bf16Source,
     ) -> Result<Dfly, GpuError> {
-        // SAFETY: the caller's contract is `target_head`'s.
-        let head = unsafe { target_head(gpu, w)? };
+        let (rows, k, bits) = body.output_bits()?;
         let gain = body.output_gain()?;
         let side = TargetSide {
-            head,
+            head: (rows, k, &bits),
             norm: (&gain, ChainBody::head_eps(body)),
             embed: &body.embedding(),
         };
@@ -159,7 +154,7 @@ impl Dfly {
             norm: r.tensor("final_norm.weight", &[d.hidden], (1, d.hidden))?,
             eps: d.eps,
             tail: HeadTail::Correction(Box::new(r.correction(target.embed)?)),
-            source: HeadSource::Target(target.head),
+            source: HeadSource::Own4(own_head(gpu, d, target.head)?),
         };
         let net = LatentDraft::new(gpu, dims, layers, r.fuse(target.norm)?, head, &mask)?;
         refuse_reserve_past(
@@ -198,6 +193,26 @@ impl Dfly {
     ) -> Result<(), GpuError> {
         self.net.propose(gpu, t, last, (out, p), self.submit)
     }
+}
+
+/// The target's output matrix as the draft's own NVFP4 rows; of another shape than the draft's rows
+/// and vocabulary, refused by name.
+fn own_head(
+    gpu: &Gpu,
+    d: &hy4::Draft,
+    (rows, k, bits): (usize, usize, &[u16]),
+) -> Result<Nv4Rows, GpuError> {
+    if (rows, k) != (d.vocab, d.hidden) {
+        return Err(GpuError::shape(
+            WHAT,
+            format!(
+                "an output matrix of {rows} rows of {k} values; the draft's logits are {} rows of {}",
+                d.vocab, d.hidden
+            ),
+        ));
+    }
+    let m = Nv4Owned::from_bf16(bits, rows, k)?;
+    Nv4Rows::upload(gpu.stream(), &Nv4Rows::pack(&m.matrix()?, &|r| r)?)
 }
 
 /// The file's tensors at the draft's widths.
@@ -242,6 +257,11 @@ impl Reader<'_> {
         Q8Rows::from_bf16(self.gpu, bits, rows, k, &|r| r)
     }
 
+    fn nv4(&self, bits: &[u16], rows: usize, k: usize) -> Result<Nv4Rows, GpuError> {
+        let m = Nv4Owned::from_bf16(bits, rows, k)?;
+        Nv4Rows::upload(self.gpu.stream(), &Nv4Rows::pack(&m.matrix()?, &|r| r)?)
+    }
+
     fn matrix(&self, name: &str, rows: usize, k: usize) -> Result<Q8Rows, GpuError> {
         self.q8(self.bits(name, rows, k)?, rows, k)
     }
@@ -250,19 +270,28 @@ impl Reader<'_> {
         let d = self.d;
         let (h, vals) = (d.hidden, d.heads * d.head_v);
         let row = |name: &str, n: usize| self.row(&format!("{i}.{name}"), &[n]);
-        let mat = |name: &str, rows, k| self.matrix(&format!("{i}.{name}.weight"), rows, k);
+        let at = |name: &str| format!("{i}.{name}.weight");
+        let nv4 =
+            |name: &str, rows, k| Nv4Owned::from_bf16(self.bits(&at(name), rows, k)?, rows, k);
         let kv_b = self.bits(
             &format!("{i}.self_attn.kv_b_proj.weight"),
             d.heads * (d.nope + d.head_v),
             LATENT,
         )?;
         let (k_b, v_b) = turned(kv_b, d.heads, d.nope, d.head_v);
+        let q_a = nv4("self_attn.q_a_proj", d.q_lora, h)?;
+        let kv_a = nv4("self_attn.kv_a_proj_with_mqa", LATENT + ROPE, h)?;
+        let (gate, up) = (nv4("mlp.gate_proj", d.ff, h)?, nv4("mlp.up_proj", d.ff, h)?);
+        let mat = |name: &str, rows, k| self.nv4(self.bits(&at(name), rows, k)?, rows, k);
+        let s = self.gpu.stream();
         Ok(LatentLayer {
             attn_norm: row("input_layernorm.weight", h)?,
-            q_a: mat("self_attn.q_a_proj", d.q_lora, h)?,
+            qkv_a: Nv4Rows::upload(
+                s,
+                &Nv4Rows::pack_stack((&q_a.matrix()?, &|r| r), &kv_a.matrix()?)?,
+            )?,
             q_a_norm: row("self_attn.q_a_layernorm.weight", d.q_lora)?,
             q_b: mat("self_attn.q_b_proj", d.heads * (d.nope + ROPE), d.q_lora)?,
-            kv_a: mat("self_attn.kv_a_proj_with_mqa", LATENT + ROPE, h)?,
             kv_a_norm: row("self_attn.kv_a_layernorm.weight", LATENT)?,
             k_b: self.q8(&k_b, d.heads * LATENT, d.nope)?,
             v_b: self.q8(&v_b, vals, LATENT)?,
@@ -271,8 +300,7 @@ impl Reader<'_> {
             out: mat("self_attn.o_proj", h, vals)?,
             out_norm: row("self_attn.post_proj_norm.weight", h)?,
             ff_norm: row("post_attention_layernorm.weight", h)?,
-            ff_gate: mat("mlp.gate_proj", d.ff, h)?,
-            ff_up: mat("mlp.up_proj", d.ff, h)?,
+            ff_gu: Nv4Rows::upload(s, &Nv4Rows::pack_pair(&gate.matrix()?, &up.matrix()?)?)?,
             ff_down: mat("mlp.down_proj", h, d.ff)?,
         })
     }
@@ -306,7 +334,7 @@ impl Reader<'_> {
         let half = |cols: std::ops::Range<usize>| {
             let mut v = columns(gate, 2 * h, cols.clone());
             v.extend(columns(up, 2 * h, cols));
-            self.q8(&v, 2 * d.inter, h)
+            self.nv4(&v, 2 * d.inter, h)
         };
         let e_gain = self
             .src
@@ -317,7 +345,11 @@ impl Reader<'_> {
             gu_h: half(0..h)?,
             gu_e: half(h..2 * h)?,
             down: self.matrix(&at("down_proj.weight"), d.rank, d.inter)?,
-            out: self.matrix(&at("out_proj.weight"), d.vocab, d.rank)?,
+            out: self.nv4(
+                self.bits(&at("out_proj.weight"), d.vocab, d.rank)?,
+                d.vocab,
+                d.rank,
+            )?,
             slot_scale: self.row(&at("slot_scale"), &[d.rows])?,
             embed: EmbedRows::new(self.gpu.context(), (d.vocab, h), (&e_gain, d.eps), embed)?,
             conf: self.tensor(&format!("{CONF}.weight"), &[1, h + d.rank], (1, h + d.rank))?,

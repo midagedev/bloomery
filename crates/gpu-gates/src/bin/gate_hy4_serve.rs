@@ -83,16 +83,15 @@
 //!   JSON schema, whose text is the plain server's with ids proposed.
 //! - `a_draft_with_no_expert_on_the_card`: both servers again, each at its plan's floor, where no layer
 //!   holds an expert on the card: the plain server's greedy and drawn ids, proposals kept.
-//! - `a_draft_beside_the_model_is_found`: the same under `BLOOMERY_DRAFT=dspark` and no flag, the
-//!   seeded folder under a `-DFly2.1` name beside the model's, behind the width chooser, which may turn
-//!   the draft off before the draw.
-//! - `a_draft_beside_the_model_waits_to_be_asked`: that folder beside the model and the lever unset:
-//!   plain steps, and a line that names the folder and the word.
+//! - `a_draft_beside_the_model_is_found`: the same with nothing named, the seeded folder under a
+//!   `-DFly2.1` name beside the model's, behind the width chooser, which may turn the draft off before
+//!   the draw.
 //! - `a draft the seat does not run is refused by name`: two slots under either draft, the word `mtp`,
 //!   `--draft-model` beside `BLOOMERY_DRAFT=lookup`, a draft whose file holds zeros, by the flag and by
-//!   the word, the word with no draft beside the model, with the draft of Hy4.1-flash beside a file whose
-//!   name is Hy4-flash's, and on a card with room for the model alone. That pair drafts under a warning
-//!   where the flag names it.
+//!   the word `dspark`, the word with no draft beside the model, with the draft of Hy4.1-flash beside a
+//!   file whose name is Hy4-flash's, and on a card with room for the model alone. The last three with
+//!   nothing named listen, run plain and say why; the pair of the names drafts under a warning where the
+//!   flag names it.
 //! - `image_request_is_served` (with `--mmproj`): a server of one slot at [`CTX`] with the
 //!   projector, undrafted and under each draft, prints the `vision_seat` and `vision` records, and a
 //!   greedy chat request holding a 448 × 448 image, then one that samples, answer 200 with [`IMAGE_N`]
@@ -395,7 +394,7 @@ mod gate {
             (
                 "block-found",
                 Some("a_draft_beside_the_model_is_found"),
-                Beside::Folder(&found, ask),
+                Beside::Folder(&found, None),
                 &[],
             ),
         ] {
@@ -559,7 +558,7 @@ mod gate {
                 println!("{name}: listened {listened}, refused with {text:?} {said}");
                 Ok::<_, GateError>(!listened && said)
             };
-        let draft = bloomery_levers::DRAFT;
+        let (draft, off) = (bloomery_levers::DRAFT, "draft unset draft=off");
         let mut good = refused(
             "lookup-two-slots",
             Beside::Lookup,
@@ -593,7 +592,7 @@ mod gate {
             println!("block-hy4: skipped, the header names Hy4.1-flash");
         } else {
             // A name can be wrong: named by the flag the pair drafts under a warning, and one the seat
-            // comes by itself is refused.
+            // comes by itself is refused where it was asked for, and else runs plain and says why.
             good &= names_its_draft(
                 c,
                 (dir, "block-hy4"),
@@ -603,11 +602,18 @@ mod gate {
             )?;
             let near = beside_model("Hy4-flash")?;
             good &= refused(
-                "found-hy4",
+                "asked-hy4",
                 Beside::Folder(&near, ask),
                 "1",
                 &[],
                 "state Hy4,",
+            )?;
+            good &= names_its_draft(
+                c,
+                (dir, "found-hy4"),
+                (Beside::Folder(&near, None), None),
+                (off, "state Hy4,"),
+                false,
             )?;
         }
         good &= refused(
@@ -627,38 +633,45 @@ mod gate {
         )?;
         let zeros = unfilled.join("Hy4.1-flash-00001-of-00001.gguf");
         good &= refused(
-            "found-unfilled",
+            "asked-unfilled",
             Beside::Folder(&zeros, ask),
             "1",
             &[],
             "holds a run of zeros",
         )?;
-        // A card with room for the plain load and none for the draft asked for beside it.
+        good &= names_its_draft(
+            c,
+            (dir, "found-unfilled"),
+            (Beside::Folder(&zeros, None), None),
+            (off, "holds a run of zeros"),
+            false,
+        )?;
+        // A card with room for the plain load and none for the draft beside it.
         let (Some(&alone), Some(&drafted)) = (floors.first(), floors.last()) else {
             return Err("no server's floor was read".into());
         };
-        let tight = ((alone + drafted) / 2).to_string();
+        let half = (alone + drafted) / 2;
+        let tight = half.to_string();
         good &= drafted > alone
             && refused(
-                "found-tight",
+                "asked-tight",
                 Beside::Folder(&found, ask),
                 "1",
                 &[(bloomery_levers::CARD_BUDGET, &tight)],
                 "this load fits without the block draft",
+            )?
+            && names_its_draft(
+                c,
+                (dir, "found-tight"),
+                (Beside::Folder(&found, None), Some(half)),
+                (off, "reserve is refused"),
+                false,
             )?;
         check(
             &mut ok,
             "a draft the seat does not run is refused by name",
             good,
         );
-        let waits = names_its_draft(
-            c,
-            (dir, "found-unasked"),
-            (Beside::Folder(&found, None), Some(alone)),
-            ("draft: ", "lies beside the model (BLOOMERY_DRAFT=dspark"),
-            false,
-        )?;
-        check(&mut ok, "a_draft_beside_the_model_waits_to_be_asked", waits);
         Ok(ok)
     }
 

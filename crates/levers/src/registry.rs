@@ -862,8 +862,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              (`$BLOOMERY_DATA/derived/<folder name>.draft.gguf`, `--write-draft`), else the \
              plain path, a `draft:` line naming why; the Flint seat of `bloomery-serve` on an exaone-moe file: `mtp` on one slot where \
              the file has the MTP layer, else the plain path, a `draft unset` record naming why \
-             (the plain path on a `flint` file); the Hy4 seat of `bloomery-serve`: the \
-             plain path, a line naming the DFly2.1 draft where one lies beside the file; the Mistral 5 seat of `bloomery-serve`: \
+             (the plain path on a `flint` file); the Hy4 seat of `bloomery-serve`: the DFly2.1 \
+             draft found beside a Hy4.1-flash file on one slot, else the plain path, a `draft unset` \
+             record naming why where one was found and not used; the Mistral 5 seat of `bloomery-serve`: \
              the plain path (the seat drafts only under `mtp`: its saved state does not carry \
              the draft's store); `mtp` at `DEFAULT_DRAFT_DEPTH` drafts a window on one slot where the model's \
              next-token block is found (`bloomery_gpu_mistral5::body::walk::draft_source`), with \
@@ -876,9 +877,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               (`$BLOOMERY_DSPARK_MODEL`, the file whose `target_layers` the target taps) on \
               one slot, each through the body's two-row verify pass, the DSpark draft's bytes \
               reserved on its card by the plan before the context is fitted; the Hy4 seat of `bloomery-serve`: \
-              `lookup` serves the n-gram lookup draft on one slot, and `dspark` the DFly2.1 block draft \
-              found beside a Hy4.1-flash file, on one slot (`--draft-model` names it and asks for it \
-              unset; `off` leaves it out, `lookup` beside the flag is refused by name); the qwen3 seat of `bloomery-serve` on a \
+              `lookup` serves the n-gram lookup draft on one slot, and `dspark`, or unset, the DFly2.1 block draft \
+              found beside a Hy4.1-flash file, on one slot (`--draft-model` names it; `off` leaves it out, `lookup` beside the flag is refused by name); the qwen3 seat of `bloomery-serve` on a \
               qwen35moe or qwen35 file: `dspark` serves the HF DSpark draft \
               (`$BLOOMERY_DSPARK_MODEL`) on a whole-card load of one slot, and `lookup` serves \
               the n-gram lookup draft on the same whole-card verifying load, one context a \

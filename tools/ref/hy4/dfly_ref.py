@@ -26,21 +26,28 @@ of the target's store, rotated from `turn`:
       a    = post_proj_norm(o_proj (V_b (w latent) * sigmoid(linear_gate n)))
       x   += a;  x += down(silu(gate n') * up n'),  n' = post_attention_layernorm(x)
     h      = final_norm(x);  logits = output h
-    c = 0 .. m-1, prev = last, then the id before:
-      z    = [hidden_norm(h_c) | embed_norm(E[prev])]
+    id_c = argmax logits_c;  then PASSES times, every c from the ids of the pass before (id_-1 = last):
+      z    = [hidden_norm(h_c) | embed_norm(E[id_(c-1)])]
       low  = slot_scale[c] * down_proj(silu(gate_proj z) * up_proj z)
-      logits_c += out_proj low;  id_c = argmax;  conf_c = sigmoid(w [h_c | low] + b)
+      id_c = argmax (logits_c + out_proj low);  conf_c = sigmoid(w [h_c | low] + b)
 
-The fixture's matrices are integers of at most 127 times one power of two, with a 127 in every block of
-32 values of the rows the card quantizes, so Q8_0 holds them exactly and a gate's band is the kernels'
-own arithmetic (and the f16 rows' rounding), not the weight format's. The released weights are not of
-that form, so that set runs the block twice: on the weights rounded to Q8_0 as the card holds them
-([`rounded`], case `released_q8`), which a gate's band is against, and on the file's own (case
+The definition's loop takes c after c, each from the id just corrected; after n passes the ids of rows
+0 .. n-1 are that loop's, and so is every later one whose id before it no longer moves. A set holds both:
+the passes' stages and the loop's ids (`loop_ids`).
+
+The fixture's matrices are the values of the format the card holds each in ([`FOUR`]: NVFP4, the rest
+Q8_0): of NVFP4, E2M1 codes with a six in every block of 16 under E4M3 scales, the largest of them the
+greatest, times one power of two; of Q8_0, integers of at most 127 times one power of two with a 127 in
+every block of 32. So the card's quantizer gives them back whole and a gate's band is the kernels' own
+arithmetic (the columns' rounding to BF16, the f16 rows'), not the weight format's. The released weights
+are not of that form, so that set runs the block twice: on the weights rounded as the card holds them
+([`rounded`], case `released_card`), which a gate's band is against, and on the file's own (case
 `released`), whose distance from the first is the format's cost. Its target's embedding and output rows
 are integers of a hash of their place ([`seeded_rows`]), which a gate makes again, so the set holds the
 stages alone.
 """
 
+import functools
 import hashlib
 import json
 import math
@@ -52,6 +59,8 @@ import numpy as np
 
 PRE = "model.dfly_layers."
 LATENT, ROPE = 512, 64
+# The correction's passes (`bloomery_gpu::dspark::correction::PASSES`).
+PASSES = 3
 
 
 # --- files ---------------------------------------------------------------------------------------------
@@ -129,8 +138,9 @@ def turn_rows(x, at, base):
     return y
 
 
-def block(cfg, w, target, case):
-    """The block's stages (module doc) as a dict of f64 arrays, `ids` as integers."""
+def block(cfg, w, target, case, near=lambda a: a):
+    """The block's stages (module doc) as a dict of f64 arrays, `ids` as integers; `near` rounds the
+    columns of the matrices of [`FOUR`] and of the output ([`noise`])."""
     t = cfg["text_config"]
     h, heads = t["hidden_size"], t["num_attention_heads"]
     nope, head_v = t["qk_nope_head_dim"], t["v_head_dim"]
@@ -157,10 +167,12 @@ def block(cfg, w, target, case):
     for i in range(cfg["dfly_num_hidden_layers"]):
         q_ = lambda name: p(f"{i}.self_attn.{name}")
         n = rms(x, p(f"{i}.input_layernorm.weight"), eps)
-        q = rms(n @ q_("q_a_proj.weight").T, q_("q_a_layernorm.weight"), eps) @ q_("q_b_proj.weight").T
+        n4 = near(n)
+        q = rms(n4 @ q_("q_a_proj.weight").T, q_("q_a_layernorm.weight"), eps)
+        q = near(q) @ q_("q_b_proj.weight").T
         q = q.reshape(m, heads, nope + ROPE)
         q_rope = turn_rows(q[..., nope:], at[:, None], base)
-        kv = n @ q_("kv_a_proj_with_mqa.weight").T
+        kv = n4 @ q_("kv_a_proj_with_mqa.weight").T
         own = np.concatenate([
             turn_rows(kv[:, LATENT:], at, base),
             rms(kv[:, :LATENT], q_("kv_a_layernorm.weight"), eps),
@@ -168,7 +180,7 @@ def block(cfg, w, target, case):
         b = q_("kv_b_proj.weight").reshape(heads, nope + head_v, LATENT)
         k_b, v_b = b[:, :nope], b[:, nope:]
         sinks = q_("learnable_sink_param")
-        gate = sigmoid(n @ q_("linear_gate.weight").T)
+        gate = sigmoid(n4 @ q_("linear_gate.weight").T)
         q_lat = np.einsum("mhk,hkl->mhl", q[..., :nope], k_b)
         vals = np.empty((m, heads, head_v))
         for j in range(m):
@@ -178,40 +190,62 @@ def block(cfg, w, target, case):
             s = np.exp(logit - logit.max(axis=1, keepdims=True))
             s /= s.sum(axis=1, keepdims=True)
             vals[j] = np.einsum("hvl,hl->hv", v_b, s[:, :-1] @ rows[:, ROPE:])
-        a = (vals.reshape(m, -1) * gate) @ q_("o_proj.weight").T
+        a = near(vals.reshape(m, -1) * gate) @ q_("o_proj.weight").T
         a = rms(a, q_("post_proj_norm.weight"), eps)
         out["attn"].append(a)
         x = x + a
-        n = rms(x, p(f"{i}.post_attention_layernorm.weight"), eps)
+        n = near(rms(x, p(f"{i}.post_attention_layernorm.weight"), eps))
         g, u = n @ p(f"{i}.mlp.gate_proj.weight").T, n @ p(f"{i}.mlp.up_proj.weight").T
-        x = x + (silu(g) * u) @ p(f"{i}.mlp.down_proj.weight").T
+        x = x + near(silu(g) * u) @ p(f"{i}.mlp.down_proj.weight").T
         out["layers"].append(x)
 
     hn = rms(x, p("final_norm.weight"), eps)
-    logits = hn @ target["output"].T
+    logits = near(hn) @ target["output"].T
     out["normed"], out["base"] = hn, logits.copy()
     lc = {k: p(f"logit_correction.{k}") for k in (
         "hidden_norm.weight", "embed_norm.weight", "gate_proj.weight", "up_proj.weight",
         "down_proj.weight", "out_proj.weight", "slot_scale")}
     cw, cb = p("confidence_head.proj.weight")[0], p("confidence_head.proj.bias")[0]
-    prev, ids, lows, conf, margin = last, [], [], [], []
-    for c in range(m):
-        z = np.concatenate([
+
+    def row(c, prev):
+        z = near(np.concatenate([
             rms(hn[c], lc["hidden_norm.weight"], eps),
             rms(embed(prev), lc["embed_norm.weight"], eps),
-        ])
+        ]))
         low = lc["down_proj.weight"] @ (silu(lc["gate_proj.weight"] @ z) * (lc["up_proj.weight"] @ z))
         low = low * lc["slot_scale"][c]
-        logits[c] += lc["out_proj.weight"] @ low
-        prev = int(np.argmax(logits[c]))
-        top = np.partition(logits[c], -2)[-2:]
-        ids.append(prev)
-        lows.append(low)
-        conf.append(sigmoid(cw @ np.concatenate([hn[c], low]) + cb))
-        margin.append(float(top[1] - top[0]))
-    out.update(logits=logits, low=np.stack(lows), conf=np.array(conf), ids=ids, margin=margin)
+        return low, out["base"][c] + lc["out_proj.weight"] @ near(low)
+
+    lead = lambda v: float(np.diff(np.partition(v, -2)[-2:])[0])
+    loop, prev = [], last
+    for c in range(m):
+        prev = int(np.argmax(row(c, prev)[1]))
+        loop.append(prev)
+    margin = [lead(v) for v in out["base"]]
+    ids = [int(i) for i in np.argmax(out["base"], axis=1)]
+    for _ in range(min(PASSES, m)):
+        before = ids
+        lows, logits = map(np.stack, zip(*(row(c, p_) for c, p_ in enumerate([last] + ids[:-1]))))
+        ids = [int(i) for i in np.argmax(logits, axis=1)]
+        margin += [lead(v) for v in logits]
+    conf = [sigmoid(cw @ np.concatenate([hn[c], lows[c]]) + cb) for c in range(m)]
+    out.update(logits=logits, low=lows, conf=np.array(conf), ids=ids, before=before, loop_ids=loop, margin=margin)
     out["attn"], out["layers"] = np.stack(out["attn"]), np.stack(out["layers"])
     return out
+
+
+def noise(cfg, w, target, case, out):
+    """What the card's BF16 columns do to a logit of the block `out`: the rms of what rounding them moves.
+    The rounding itself is not reproducible: a difference d before it, such as the f16 query rows', moves
+    a value by a whole step in d / step of the cases, so two roundings of nearly one row differ by as
+    much as either does from the row. A set therefore holds the block with whole columns."""
+    return float(np.sqrt(np.mean((block(cfg, w, target, case, bf16_near)["base"] - out["base"]) ** 2)))
+
+
+def settled(out, sigma):
+    """Whether no id of the block turns on the card's rounding: every leading logit of the base and of the
+    passes is ahead by three deviations of a difference of two logits that each move by `sigma`."""
+    return min(out["margin"]) >= 3 * math.sqrt(2) * sigma
 
 
 # --- cases ---------------------------------------------------------------------------------------------
@@ -249,21 +283,20 @@ def put_case(tensors, name, case, out):
     tensors[name + ".counts"] = u32(case["counts"])
     tensors[name + ".hidden"] = f32(case["hiddens"])
     tensors[name + ".ids"] = u32(out["ids"])
+    tensors[name + ".loop_ids"] = u32(out["loop_ids"])
     for k in ("fused", "attn", "layers", "normed", "base", "low", "logits", "conf"):
         tensors[f"{name}.{k}"] = f32(out[k])
 
 
 def report(name, out):
-    print(f"{name}: ids {out['ids']} margins {[round(v, 3) for v in out['margin']]} "
+    print(f"{name}: ids {out['ids']} (row after row {out['loop_ids']}) least margin {min(out['margin']):.3f} "
           f"conf {[round(float(v), 3) for v in out['conf']]}")
 
 
 # --- the fixture ---------------------------------------------------------------------------------------
 
-SEED = 0x4879343144666C79
+SEED = 0x4879343144666C8C
 VOCAB, MASK, TOP_K, ROWS = 2048, 2001, 64, 256
-# The least lead of an id's logit over the next one's: a hundred times the gate's band on logits near 5.
-MARGIN = 0.05
 
 
 def fixture_config():
@@ -296,7 +329,7 @@ def fixture_config():
         "text_config": {
             "hidden_size": 256,
             "vocab_size": VOCAB,
-            "q_lora_rank": 96,
+            "q_lora_rank": 128,
             "kv_lora_rank": LATENT,
             "qk_rope_head_dim": ROPE,
             "qk_nope_head_dim": 192,
@@ -316,6 +349,26 @@ def matrix(rng, rows, k, unit=1.0):
     return q * 2.0 ** -round(math.log2(73.0 * math.sqrt(k) / unit))
 
 
+# The matrices the card holds in NVFP4; the others are Q8_0.
+FOUR = ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj", "q_a_proj", "q_b_proj", "kv_a_proj_with_mqa",
+        "linear_gate", "o_proj", "logit_correction.gate_proj", "logit_correction.up_proj",
+        "logit_correction.out_proj")
+E2M1 = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+# E4M3's positive values, byte 0 to 0x7E.
+E4M3 = np.array([(b & 7) / 512 if b < 8 else (8 + (b & 7)) * 2.0 ** ((b >> 3) - 10) for b in range(0x7F)])
+
+
+def matrix4(rng, rows, k, unit=1.0):
+    """[`matrix`] of NVFP4's values (module doc): a six in every block of 16, its scale 64 to 448, the
+    first block's 448."""
+    q = E2M1[rng.integers(0, 8, size=(rows, k))]
+    np.put_along_axis(q, rng.integers(0, 16, size=(rows, k // 16)) + np.arange(0, k, 16), 6.0, axis=1)
+    q *= np.where(rng.random((rows, k)) < 0.5, 1.0, -1.0)
+    scale = E4M3[rng.integers(0x68, 0x7F, size=(rows, k // 16))]
+    scale[0, 0] = E4M3[-1]
+    return q * np.repeat(scale, 16, axis=1) * 2.0 ** -round(math.log2(710.0 * math.sqrt(k) / unit))
+
+
 def gain(rng, n, lo=0.5, hi=1.5):
     return bf16_round(rng.uniform(lo, hi, size=n))
 
@@ -324,6 +377,13 @@ def bf16_round(a):
     """The nearest BF16 values below in magnitude."""
     bits = np.asarray(a, dtype="<f4").view("<u4") & 0xFFFF0000
     return bits.view("<f4").astype(np.float64)
+
+
+def bf16_near(a):
+    """The nearest BF16 values, ties to even: a column of the card's four-bit product (`w4a16`)."""
+    bits = np.asarray(a, dtype="<f4").view("<u4").astype("<u8")
+    bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+    return bits.astype("<u4").view("<f4").astype(np.float64)
 
 
 def fixture_weights(rng, cfg):
@@ -337,20 +397,20 @@ def fixture_weights(rng, cfg):
         a = f"{i}.self_attn."
         w[f"{i}.input_layernorm.weight"] = gain(rng, h)
         w[f"{i}.post_attention_layernorm.weight"] = gain(rng, h)
-        w[f"{i}.mlp.gate_proj.weight"] = matrix(rng, ff, h)
-        w[f"{i}.mlp.up_proj.weight"] = matrix(rng, ff, h)
-        w[f"{i}.mlp.down_proj.weight"] = matrix(rng, h, ff)
-        w[a + "q_a_proj.weight"] = matrix(rng, lora, h)
+        w[f"{i}.mlp.gate_proj.weight"] = matrix4(rng, ff, h)
+        w[f"{i}.mlp.up_proj.weight"] = matrix4(rng, ff, h)
+        w[f"{i}.mlp.down_proj.weight"] = matrix4(rng, h, ff)
+        w[a + "q_a_proj.weight"] = matrix4(rng, lora, h)
         w[a + "q_a_layernorm.weight"] = gain(rng, lora)
-        w[a + "q_b_proj.weight"] = matrix(rng, heads * (nope + ROPE), lora)
-        w[a + "kv_a_proj_with_mqa.weight"] = matrix(rng, LATENT + ROPE, h)
+        w[a + "q_b_proj.weight"] = matrix4(rng, heads * (nope + ROPE), lora)
+        w[a + "kv_a_proj_with_mqa.weight"] = matrix4(rng, LATENT + ROPE, h)
         w[a + "kv_a_layernorm.weight"] = gain(rng, LATENT)
         # The card reads the key part turned: its blocks run along a head's key values.
         k_b = matrix(rng, heads * LATENT, nope).reshape(heads, LATENT, nope).transpose(0, 2, 1)
         v_b = matrix(rng, heads * head_v, LATENT).reshape(heads, head_v, LATENT)
         w[a + "kv_b_proj.weight"] = np.concatenate([k_b, v_b], axis=1).reshape(-1, LATENT)
-        w[a + "linear_gate.weight"] = matrix(rng, heads * head_v, h)
-        w[a + "o_proj.weight"] = matrix(rng, h, heads * head_v)
+        w[a + "linear_gate.weight"] = matrix4(rng, heads * head_v, h)
+        w[a + "o_proj.weight"] = matrix4(rng, h, heads * head_v)
         w[a + "post_proj_norm.weight"] = gain(rng, h)
         w[a + "learnable_sink_param"] = gain(rng, heads, -2.0, 4.0)
     w["final_norm.weight"] = gain(rng, h)
@@ -362,10 +422,10 @@ def fixture_weights(rng, cfg):
     lc = "logit_correction."
     w[lc + "hidden_norm.weight"] = gain(rng, h)
     w[lc + "embed_norm.weight"] = gain(rng, h)
-    w[lc + "gate_proj.weight"] = np.concatenate([matrix(rng, inter, h), matrix(rng, inter, h)], axis=1)
-    w[lc + "up_proj.weight"] = np.concatenate([matrix(rng, inter, h), matrix(rng, inter, h)], axis=1)
+    w[lc + "gate_proj.weight"] = np.concatenate([matrix4(rng, inter, h), matrix4(rng, inter, h)], axis=1)
+    w[lc + "up_proj.weight"] = np.concatenate([matrix4(rng, inter, h), matrix4(rng, inter, h)], axis=1)
     w[lc + "down_proj.weight"] = matrix(rng, rank, inter)
-    w[lc + "out_proj.weight"] = matrix(rng, vocab, rank)
+    w[lc + "out_proj.weight"] = matrix4(rng, vocab, rank)
     w[lc + "slot_scale"] = bf16_round([1.0, 1.375, 0.625, 1.5, 0.875, 1.25, 0.75])[:m]
     w["confidence_head.proj.weight"] = gain(rng, h + rank, -0.125, 0.125)[None, :]
     w["confidence_head.proj.bias"] = np.array([0.375])
@@ -378,18 +438,21 @@ def fixture(out_dir):
     h = t["hidden_size"]
     rng = np.random.default_rng(SEED)
     w = fixture_weights(rng, cfg)
-    e, output, norm = matrix(rng, VOCAB, h) * 32.0, matrix(rng, VOCAB, h, 2.0), gain(rng, h)
+    e, output, norm = matrix(rng, VOCAB, h) * 32.0, matrix4(rng, VOCAB, h, 2.0), gain(rng, h)
     target = dict(embed=lambda i: e[i], output=output, norm=norm, eps=1e-05)
-    tensors = {}
+    tensors, moved = {}, 0
     # A short history in full, the list wider than it; a long one through a full list, read from the
     # middle row of three, with an image's rows folded before it.
     for name, at in (("short", (1, 0, 40, 40, 77)), ("long", (3, 1, 200, 163, 1290))):
         case = make_case(rng, 5, h, VOCAB, TOP_K, ROWS, *at)
         out = block(cfg, lambda n: w[n], target, case)
         report(name, out)
-        if min(out["margin"]) < MARGIN:
-            raise SystemExit(f"dfly_ref.py: {name}: an id leads by under {MARGIN}: another seed")
+        if not settled(out, noise(cfg, lambda n: w[n], target, case, out)):
+            raise SystemExit(f"dfly_ref.py: {name}: an id turns on the card's rounding: another seed")
+        moved += out["ids"] != out["before"]
         put_case(tensors, name, case, out)
+    if not moved:
+        raise SystemExit("dfly_ref.py: the last pass moves no id, so none of the ids shows it: another seed")
     os.makedirs(out_dir)
     with open(os.path.join(out_dir, "config.json"), "w") as f:
         json.dump(cfg, f, indent=1)
@@ -424,17 +487,19 @@ EMBED_SALT, OUTPUT_SALT = 0x456D626564, 0x4F7574707574
 
 
 class SeededOutput:
-    """The seeded output matrix, made a slab of rows at a time: `hn @ self.T`."""
+    """The seeded output matrix, a slab of rows at a time: `hn @ self.T`; each slab through `form`, whose
+    greatest value is every slab's (a slab of 25 M bytes holds a -128), and kept in f32, which holds it
+    whole."""
 
-    def __init__(self, vocab, h):
-        self.vocab, self.h, self.T = vocab, h, self
+    def __init__(self, vocab, h, form):
+        step, self.T = 8192, self
+        self.slabs = [
+            form(seeded_rows(OUTPUT_SALT, range(a, min(a + step, vocab)), h) / 64.0).astype(np.float32)
+            for a in range(0, vocab, step)
+        ]
 
     def __rmatmul__(self, hn):
-        step = 8192
-        return np.concatenate([
-            hn @ seeded_rows(OUTPUT_SALT, range(a, min(a + step, self.vocab)), self.h).T
-            for a in range(0, self.vocab, step)
-        ], axis=1) / 64.0
+        return np.concatenate([hn @ slab.astype(np.float64).T for slab in self.slabs], axis=1)
 
     __array_ufunc__ = None
 
@@ -449,9 +514,41 @@ def q8_0(a):
     return (np.rint(x * inv).astype(np.float64) * step.astype(np.float64)).reshape(a.shape)
 
 
+def nvfp4(a):
+    """Rows of BF16 values rounded to NVFP4 by the card's packer (`Nv4Owned::from_bf16`), in its f32
+    arithmetic: the tensor's scale puts the greatest value at six times the greatest block scale; a block
+    of 16 takes, of the scale that holds its own greatest value and the seven codes below it, the one of
+    the least squared error, the greater on a tie."""
+    f = np.float32
+    codes, scales = E2M1.astype(f), E4M3.astype(f)
+    unit = np.abs(a).max().astype(f) / f(6 * 448)
+    v = a.astype(f).reshape(-1, 16) * (f(1) / unit)
+    x = np.abs(v)
+    # The code whose value is nearest, a tie to the greater.
+    near = lambda y: codes[np.searchsorted(((codes[1:] + codes[:-1]) / 2), y, side="right")]
+    hold = np.clip(np.searchsorted(scales, x.max(axis=1) / f(6), side="left"), 1, 0x7E)
+    best, err = np.zeros(len(x), dtype=int), np.full(len(x), np.inf, dtype=f)
+    for back in range(7, -1, -1):
+        b = hold - back
+        s = scales[np.maximum(b, 1)]
+        y = x * (f(1) / s)[:, None]
+        d = y - near(y)
+        e = np.zeros(len(x), dtype=f)
+        for i in range(16):
+            e += d[:, i] * d[:, i]
+        e *= s * s
+        take = (b >= 1) & (e <= err)
+        best, err = np.where(take, b, best), np.where(take, e, err)
+    s = scales[best]
+    got = near(x * (f(1) / s)[:, None]).astype(np.float64) * s[:, None].astype(np.float64)
+    return (np.copysign(got, v) * np.float64(unit)).reshape(a.shape)
+
+
 def rounded(cfg, w):
-    """`w` with every matrix the card holds as Q8_0 rounded in the card's rows: all but the confidence
-    row; the key part of `kv_b_proj` along a head's key values, the rest along the file's rows."""
+    """`w` with every matrix the card holds rounded in the card's rows and to its format ([`FOUR`]): all
+    but the confidence row; the key part of `kv_b_proj` along a head's key values, the rest along the
+    file's rows. The correction's gate and up rows are one matrix on the card, a half of the columns
+    each, so the two halves take their own tensor scale over both."""
     t = cfg["text_config"]
     heads, nope, head_v = t["num_attention_heads"], t["qk_nope_head_dim"], t["v_head_dim"]
 
@@ -459,6 +556,14 @@ def rounded(cfg, w):
         a = w(name)
         if a.ndim != 2 or "confidence_head" in name:
             return a
+        if "logit_correction.gate_proj" in name or "logit_correction.up_proj" in name:
+            other = w(name.replace("gate_proj", "up_proj") if "gate_proj" in name
+                      else name.replace("up_proj", "gate_proj"))
+            half = a.shape[1] // 2
+            return np.concatenate([nvfp4(np.concatenate([a[:, c], other[:, c]]))[:len(a)]
+                                   for c in (slice(0, half), slice(half, None))], axis=1)
+        if any(f".{f}.weight" in name for f in FOUR):
+            return nvfp4(a)
         if not name.endswith("kv_b_proj.weight"):
             return q8_0(a)
         b = a.reshape(heads, nope + head_v, LATENT)
@@ -477,17 +582,29 @@ def real(out_dir, draft):
     st = Safetensors(os.path.join(draft, held[0]))
     t = cfg["text_config"]
     h, vocab = t["hidden_size"], t["vocab_size"]
-    target = dict(embed=lambda i: seeded_rows(EMBED_SALT, [i], h)[0], output=SeededOutput(vocab, h),
-                  norm=np.ones(h), eps=1e-05)
+    target = lambda form: dict(embed=lambda i: seeded_rows(EMBED_SALT, [i], h)[0],
+                               output=SeededOutput(vocab, h, form), norm=np.ones(h), eps=1e-05)
     rng = np.random.default_rng(SEED)
     # 300 rows of a list 2,048 wide.
     case = make_case(rng, cfg["dfly_num_hidden_layers"], h, vocab, cfg["dfly_target_index_topk"], 320,
-                     1, 0, 300, 300, 791)
+                     1, 0, 300, 300, 905)
+    # The first anchor, of those from 791 on, whose ids do not turn on the card's rounding.
+    w, side, sigma = functools.cache(rounded(cfg, st.bf16)), target(nvfp4), None
+    for case["last"] in range(905, 791 + 256):
+        out = block(cfg, w, side, case)
+        sigma = sigma or noise(cfg, w, side, case, out)
+        print(f"last {case['last']}: least margin {min(out['margin']):.4f}, a logit's noise {sigma:.4f}",
+              flush=True)
+        if settled(out, sigma):
+            break
+    else:
+        raise SystemExit("dfly_ref.py: every anchor's ids turn on the card's rounding")
     tensors = {}
-    for name, w in (("released_q8", rounded(cfg, st.bf16)), ("released", st.bf16)):
-        out = block(cfg, w, target, case)
-        report(name, out)
-        put_case(tensors, name, case, out)
+    report("released_card", out)
+    put_case(tensors, "released_card", case, out)
+    out = block(cfg, st.bf16, target(lambda a: a), case)
+    report("released", out)
+    put_case(tensors, "released", case, out)
     os.makedirs(out_dir)
     write_safetensors(os.path.join(out_dir, "cases.safetensors"), tensors)
     close(out_dir, os.path.basename(os.path.normpath(draft)))

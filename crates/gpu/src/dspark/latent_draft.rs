@@ -21,8 +21,8 @@
 //!    `x`;
 //! 5. the SiLU-gated block over `norm(x)`, added to `x`.
 //!
-//! Its matrices are Q8_0 rows and every product takes the block's `m` columns in one launch, each
-//! weight read once.
+//! Its matrices are NVFP4 rows ([`W4a16`]), the per-head ones (`k_b`, `v_b`) and the fusion's Q8_0,
+//! and every product takes the block's `m` columns in one launch, each weight read once.
 //!
 //! # The graph
 //!
@@ -37,6 +37,7 @@ use super::Q8Rows;
 use super::correction::{CorrectionKernels, ListArgs};
 use super::head::{Head, HeadWeights};
 use super::stage::Inbox;
+use super::w4a16::{self, Cols, Nv4Rows, Out, W4a16};
 use crate::flash::{FlashGeom, FlashKernels, FlashSelArgs, partials_ms_len, partials_v_len};
 use crate::fused::FusedKernels;
 use crate::linear::out_gate::{OutGateArgs, OutGateKernels};
@@ -140,43 +141,43 @@ impl LatentDims {
         self.nope + ROPE
     }
 
-    /// The layers' and the fusion's weight bytes on the card [derived]: Q8_0 is 34 bytes a block of
-    /// 32 values, a gain or sink 4 bytes a value.
+    /// The layers' and the fusion's weight bytes on the card [derived]: NVFP4 is 9 bytes a block of 16
+    /// values, Q8_0 34 a block of 32, a gain or sink 4 a value.
     #[must_use]
     pub fn weight_bytes(&self) -> u64 {
         let (h, n) = (self.hidden, self.heads);
+        let heads = n * (self.nope + self.head_v) * LATENT;
         let layer = h * self.q_lora
             + self.q_lora * n * self.head_k()
             + h * ROW
-            + n * (self.nope + self.head_v) * LATENT
             + 2 * h * n * self.head_v
             + 3 * h * self.ff;
         let gains = self.layers * (4 * h + self.q_lora + LATENT + n) + (3 + self.fuse_rows) * h;
-        ((self.layers * layer + 2 * h * h) / 32 * 34 + 4 * gains) as u64
+        ((self.layers * layer) / 16 * 9 + (self.layers * heads + 2 * h * h) / 32 * 34 + 4 * gains)
+            as u64
     }
 }
 
-/// One layer's weights: Q8_0 rows and f32 gains.
+/// One layer's weights: NVFP4 matrices, Q8_0 rows a head and f32 gains.
 pub struct LatentLayer {
     pub attn_norm: DeviceBuffer<f32>,
-    pub q_a: Q8Rows,
+    /// `q_a` over `kv_a` (`[latent | k_rope]` rows), one walk.
+    pub qkv_a: Nv4Rows,
     pub q_a_norm: DeviceBuffer<f32>,
-    pub q_b: Q8Rows,
-    /// `[latent | k_rope]` rows of `kv_a`.
-    pub kv_a: Q8Rows,
+    pub q_b: Nv4Rows,
     pub kv_a_norm: DeviceBuffer<f32>,
     /// The key's up projection turned for the query: `LATENT` rows of `nope` values a head.
     pub k_b: Q8Rows,
     /// The value's: `head_v` rows of `LATENT` values a head.
     pub v_b: Q8Rows,
     pub sinks: DeviceBuffer<f32>,
-    pub gate: Q8Rows,
-    pub out: Q8Rows,
+    pub gate: Nv4Rows,
+    pub out: Nv4Rows,
     pub out_norm: DeviceBuffer<f32>,
     pub ff_norm: DeviceBuffer<f32>,
-    pub ff_gate: Q8Rows,
-    pub ff_up: Q8Rows,
-    pub ff_down: Q8Rows,
+    /// The gate and up rows, a pair.
+    pub ff_gu: Nv4Rows,
+    pub ff_down: Nv4Rows,
 }
 
 /// The fused row's weights: `P_e · norm(E(last)) + P_h · norm(target_norm(hidden))`.
@@ -208,6 +209,7 @@ struct Kernels {
     flash: FlashKernels,
     out_gate: OutGateKernels,
     cor: CorrectionKernels,
+    nv: W4a16,
 }
 
 /// The block's buffers. Rows are token-major.
@@ -233,9 +235,11 @@ struct Scratch {
     g: DeviceBuffer<f32>,
     gated: DeviceBuffer<f32>,
     o: DeviceBuffer<f32>,
-    fg: DeviceBuffer<f32>,
-    fu: DeviceBuffer<f32>,
-    fa: DeviceBuffer<f32>,
+    /// The products' columns: a normed row, the query's, the gated values and the gated units.
+    xh: Cols,
+    xq: Cols,
+    xv: Cols,
+    xf: Cols,
     /// The fusion's: the hidden row, its norms, the products.
     hid: DeviceBuffer<f32>,
     hn: DeviceBuffer<f32>,
@@ -322,9 +326,10 @@ impl LatentDraft {
             g: z(m * vals)?,
             gated: z(m * vals)?,
             o: z(m * h)?,
-            fg: z(m * d.ff)?,
-            fu: z(m * d.ff)?,
-            fa: z(m * d.ff)?,
+            xh: Cols::new(s, h)?,
+            xq: Cols::new(s, d.q_lora)?,
+            xv: Cols::new(s, vals)?,
+            xf: Cols::new(s, d.ff)?,
             hid: z(h)?,
             hn: z(h)?,
             pe: z(h)?,
@@ -340,6 +345,21 @@ impl LatentDraft {
                 flash: FlashKernels::load(ctx)?,
                 out_gate: OutGateKernels::load(ctx)?,
                 cor: CorrectionKernels::load(ctx)?,
+                nv: W4a16::load(
+                    ctx,
+                    s,
+                    [
+                        (d.q_lora + ROW, h),
+                        (heads * head_k, d.q_lora),
+                        (vals, h),
+                        (h, vals),
+                        (h, d.ff),
+                    ]
+                    .into_iter()
+                    .map(|(rows, k)| w4a16::part_len(rows, k, m))
+                    .max()
+                    .unwrap_or(0),
+                )?,
             },
             s: scratch,
             inp: Inputs {
@@ -385,9 +405,10 @@ impl LatentDraft {
             g,
             gated,
             o,
-            fg,
-            fu,
-            fa,
+            xh,
+            xq,
+            xv,
+            xf,
             hid,
             hn,
             pe,
@@ -396,11 +417,14 @@ impl LatentDraft {
         } = &self.s;
         let floats = [
             x, y, n, qa, qr, q, q_rope, q_cur, kv_a, kv_s, kvr, part_v, part_ms, att, av, g, gated,
-            o, fg, fu, fa, hid, hn, pe, ph, f,
+            o, hid, hn, pe, ph, f,
         ];
         let words = [list, list_n];
+        let cols = [xh, xq, xv, xf];
         let of = |lens: usize| (lens * size_of::<f32>()) as u64;
-        of(floats.iter().map(|b| b.len()).sum::<usize>()) + of(words.iter().map(|b| b.len()).sum())
+        of(floats.iter().map(|b| b.len()).sum::<usize>())
+            + of(words.iter().map(|b| b.len()).sum())
+            + cols.iter().map(|c| Cols::bytes_at(c.k)).sum::<u64>()
     }
 
     /// The draft's widths.
@@ -597,13 +621,20 @@ impl LatentDraft {
     ) -> Result<(), GpuError> {
         let (s, e) = (gpu.stream(), gpu.elem());
         let fault = gpu.layer_sink(i)?;
-        let (d, w, b, k) = (&self.d, &self.layers[i], &mut self.s, &self.k);
+        let (d, w, b, k) = (&self.d, &self.layers[i], &mut self.s, &mut self.k);
         let (m, h, heads, head_k) = (d.rows, d.hidden, d.heads, d.head_k());
         let cs = self.inp.cs.dev();
         e.enqueue_rms_norm(s, &b.x, &w.attn_norm, d.eps, h, m, &mut b.n)?;
-        product(gpu, &w.q_a, &b.n, m, &mut b.qa)?;
+        k.nv.enqueue_cols(s, &b.n, m, &mut b.xh)?;
+        let both = Out::Two {
+            y0: &mut b.qa,
+            y1: &mut b.kv_a,
+        };
+        k.nv.enqueue_product(s, &w.qkv_a, &b.xh, m, both)?;
+        k.nv.enqueue_product(s, &w.gate, &b.xh, m, Out::One(&mut b.g))?;
         e.enqueue_rms_norm(s, &b.qa, &w.q_a_norm, d.eps, d.q_lora, m, &mut b.qr)?;
-        product(gpu, &w.q_b, &b.qr, m, &mut b.q)?;
+        k.nv.enqueue_cols(s, &b.qr, m, &mut b.xq)?;
+        k.nv.enqueue_product(s, &w.q_b, &b.xq, m, Out::One(&mut b.q))?;
         // The turn runs over every 64-value run of a head; the gather keeps the tail's.
         let runs = u32_of(heads * head_k / ROPE)?;
         e.enqueue_rope(s, &b.q, cs, ROPE, runs, m, &mut b.q_rope)?;
@@ -624,7 +655,6 @@ impl LatentDraft {
             m * heads * ROPE,
             &mut b.q_cur,
         )?;
-        product(gpu, &w.kv_a, &b.n, m, &mut b.kv_a)?;
         k.fused.enqueue_kv_norm_rope_append_rows(
             s,
             &b.kv_a,
@@ -688,7 +718,6 @@ impl LatentDraft {
             heads,
             &mut b.av,
         )?;
-        product(gpu, &w.gate, &b.n, m, &mut b.g)?;
         k.out_gate.enqueue_out_gate_head(
             s,
             OutGateArgs {
@@ -702,7 +731,8 @@ impl LatentDraft {
             },
             d.head_v,
         )?;
-        product(gpu, &w.out, &b.gated, m, &mut b.o)?;
+        k.nv.enqueue_cols(s, &b.gated, m, &mut b.xv)?;
+        k.nv.enqueue_product(s, &w.out, &b.xv, m, Out::One(&mut b.o))?;
         e.enqueue_rms_norm(s, &b.o, &w.out_norm, d.eps, h, m, &mut b.n)?;
         e.enqueue_add(s, &b.x, &b.n, m * h, &mut b.y)
     }
@@ -710,13 +740,12 @@ impl LatentDraft {
     /// Layer `i`'s SiLU-gated block over `s.y` (module doc 5), the sum in `s.x`.
     fn feed_forward(&mut self, gpu: &Gpu, i: usize) -> Result<(), GpuError> {
         let (s, e) = (gpu.stream(), gpu.elem());
-        let (d, w, b) = (&self.d, &self.layers[i], &mut self.s);
+        let (d, w, b, nv) = (&self.d, &self.layers[i], &mut self.s, &mut self.k.nv);
         let (m, h) = (d.rows, d.hidden);
         e.enqueue_rms_norm(s, &b.y, &w.ff_norm, d.eps, h, m, &mut b.n)?;
-        product(gpu, &w.ff_gate, &b.n, m, &mut b.fg)?;
-        product(gpu, &w.ff_up, &b.n, m, &mut b.fu)?;
-        e.enqueue_swiglu(s, &b.fg, &b.fu, m * d.ff, &mut b.fa)?;
-        product(gpu, &w.ff_down, &b.fa, m, &mut b.o)?;
+        nv.enqueue_cols(s, &b.n, m, &mut b.xh)?;
+        nv.enqueue_gate_up(s, &w.ff_gu, &b.xh, m, &mut b.xf)?;
+        nv.enqueue_product(s, &w.ff_down, &b.xf, m, Out::One(&mut b.o))?;
         e.enqueue_add(s, &b.y, &b.o, m * h, &mut b.x)
     }
 
@@ -792,6 +821,11 @@ fn heads_product(
     )
 }
 
+/// A Q8_0 matrix's rows and values a row.
+fn q8(w: &Q8Rows) -> (usize, usize) {
+    (w.d.rows(), w.d.cols() * 32)
+}
+
 fn u32_of(n: usize) -> Result<u32, GpuError> {
     u32::try_from(n).map_err(|_| GpuError::shape(WHAT, format!("{n} is past u32")))
 }
@@ -809,8 +843,7 @@ fn check_weights(
             format!("{name} is {have:?}; the widths need {need:?}"),
         )
     };
-    let mat = |name: String, w: &Q8Rows, need: (usize, usize)| {
-        let have = (w.d.rows(), w.d.cols() * 32);
+    let mat = |name: String, have: (usize, usize), need: (usize, usize)| {
         if have == need {
             Ok(())
         } else {
@@ -834,19 +867,17 @@ fn check_weights(
     let (h, n) = (d.hidden, d.heads);
     let vals = n * d.head_v;
     for (i, w) in layers.iter().enumerate() {
-        for (name, w, need) in [
-            ("q_a", &w.q_a, (d.q_lora, h)),
-            ("q_b", &w.q_b, (n * d.head_k(), d.q_lora)),
-            ("kv_a", &w.kv_a, (ROW, h)),
-            ("k_b", &w.k_b, (n * LATENT, d.nope)),
-            ("v_b", &w.v_b, (vals, LATENT)),
-            ("gate", &w.gate, (vals, h)),
-            ("out", &w.out, (h, vals)),
-            ("ff_gate", &w.ff_gate, (d.ff, h)),
-            ("ff_up", &w.ff_up, (d.ff, h)),
-            ("ff_down", &w.ff_down, (h, d.ff)),
+        for (name, have, need) in [
+            ("q_a over kv_a", w.qkv_a.shape(), (d.q_lora + ROW, h)),
+            ("q_b", w.q_b.shape(), (n * d.head_k(), d.q_lora)),
+            ("k_b", q8(&w.k_b), (n * LATENT, d.nope)),
+            ("v_b", q8(&w.v_b), (vals, LATENT)),
+            ("gate", w.gate.shape(), (vals, h)),
+            ("out", w.out.shape(), (h, vals)),
+            ("ff_gate and ff_up", w.ff_gu.shape(), (2 * d.ff, h)),
+            ("ff_down", w.ff_down.shape(), (h, d.ff)),
         ] {
-            mat(format!("layer {i}'s {name}"), w, need)?;
+            mat(format!("layer {i}'s {name}"), have, need)?;
         }
         for (name, v, need) in [
             ("attn_norm", &w.attn_norm, h),
@@ -859,8 +890,12 @@ fn check_weights(
             vec(format!("layer {i}'s {name}"), v.len(), need)?;
         }
     }
-    mat("the fusion's embedding half".into(), &fuse.proj_e, (h, h))?;
-    mat("the fusion's hidden half".into(), &fuse.proj_h, (h, h))?;
+    mat(
+        "the fusion's embedding half".into(),
+        q8(&fuse.proj_e),
+        (h, h),
+    )?;
+    mat("the fusion's hidden half".into(), q8(&fuse.proj_h), (h, h))?;
     vec("the target's output norm".into(), fuse.target_norm.len(), h)?;
     vec(
         "the fusion's embedding norm".into(),
