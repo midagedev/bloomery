@@ -169,8 +169,13 @@ mod gate {
     /// (which reads the router's routes, not the forced rows), with the guard of [`Body::prompt`] off as well, read 5.550e-3,
     /// 1.274, 2: the image rows' positions took free routes, only 24 calls of each walk read the forced rows, four logit
     /// clauses sat just under their bands, and `*_routes_forced` and the guard's clause were red.
+    /// PIN(2026-12-24): the cosine again, over the eight-bit words the split holds the delta-product matrices in since 8d96b41ce;
+    /// the reference keeps the stored words. Worst 1 - cosine 4.113e-3 over a split of the stored words, 5.557e-3 over the
+    /// eight-bit one (tall, pass 1; RTX 5090, the same tree and card), so 1 - 1.5 * 5.557e-3 = 0.9916. The planted defects on the
+    /// small image are red at it: the rows one position late read 4.033e-2, the missing rows 3.726e-1. A walk whose image rows
+    /// take free routes (5.550e-3 above) is `*_routes_forced`' to catch, not this band's.
     const FORCED: Bands = Bands {
-        cosine_min: 0.9945,
+        cosine_min: 0.9916,
         max_abs: 1.69,
         top20_min: 17,
     };
@@ -184,8 +189,11 @@ mod gate {
     /// 1.5 * 0.7062 = 1.06, overlap 20 - 1.5 * 1 = 18.5, taken as 18 (the integer below). Measured again on the merged tree with
     /// the walk forced at every call: 1.007e-3, 0.7082, 1 (the first pin's load: 9.172e-4, 0.7062, 1), inside these bands; with
     /// the image rows' calls on the pass walk (see [`FORCED`]) 2.197e-3, 0.822, 1.
+    /// PIN(2026-12-24): the cosine again, for [`FORCED`]'s cause: worst 1 - cosine 9.902e-4 over a split of the stored words,
+    /// 2.327e-3 over the eight-bit one (small, pass 0), so 1 - 1.5 * 2.327e-3 = 0.9965. The same planted defects are red at it
+    /// (`failfirst_*_off`): the rows one position late read 4.436e-2, the missing rows 3.808e-1.
     const FORCED_OFF: Bands = Bands {
-        cosine_min: 0.9986,
+        cosine_min: 0.9965,
         max_abs: 1.06,
         top20_min: 18,
     };
@@ -203,7 +211,7 @@ mod gate {
     /// (the relu2 flush, the MXFP4 host leg, the drafts' GDP kernels, the image rows' overlay point) move nothing here; the plan
     /// with the pass's reserve, still walked as steps (6 experts a block go from the card to the host), reads 1.811e-2 / 3.273 /
     /// 17; the pass over that plan reads 2.093e-2 / 3.177 / 17 (the card's GEMM against its gemv and the host union over a
-    /// unit's columns move the router's near-tie rows, as `gate_mistral5_real`'s `PASS_LOGIT_MAX_ABS` says). The free routes make
+    /// unit's columns round apart from the steps', which moves the router's near-tie rows). The free routes make
     /// this arm's worst value one image's one pass (tall, pass 0, in every arm), which a different rounding moves by tens of
     /// percent. Each band is 1.5 times its distance from the perfect value: cosine 1 - 1.5 * 2.093e-2 = 0.9686, max |delta|
     /// 1.5 * 3.177 = 4.77, overlap 20 - 1.5 * 3 = 15.5, taken as 15 (the integer below). FAIL-first, measured on the small image
@@ -1132,11 +1140,11 @@ mod gate {
                 (&FORCED_OFF, true),
             )?;
             if img.name == "small" {
-                small = Some((p, ids, fed, span.at, reference));
+                small = Some(([(p, fed), (p_off, fed_off)], ids, span.at, reference));
             }
         }
         // FAIL-first on the placement, on the small image with the reference's routes: the rows one position late, and no rows.
-        let (p, ids, fed, at, reference) = small.ok_or("no small image")?;
+        let (sets, ids, at, reference) = small.ok_or("no small image")?;
         // The walk's own guard: a prompt pass on taps armed forced would take the router's routes where the walk asks for the
         // forced rows, so it is refused by name.
         if arms.1 > 1 {
@@ -1162,23 +1170,34 @@ mod gate {
             ),
             ("no_rows", None),
         ] {
-            let (seen, forcing) = walk_forced(&mut model, &lay, &p, (&ids, &fed), spliced)?;
-            forced_clause(ck, &format!("failfirst_{label}_walk"), &forcing);
-            let red = judge(
-                ck,
-                (&format!("failfirst_{label}"), label),
-                &p,
-                &seen,
-                (&FORCED, false),
-            )?;
-            ck.line(
-                &format!("failfirst_{label}"),
-                red > 0,
-                &format!(
-                    "{red} red logit clauses over the {} passes (at least one required)",
-                    seen.len()
-                ),
-            );
+            // Against the reference with its activation quantization on and off, each under its band: the logits' cosine red.
+            for ((p, fed), (tag, bands)) in sets.iter().zip([("", &FORCED), ("_off", &FORCED_OFF)])
+            {
+                let name = format!("failfirst_{label}{tag}");
+                let (seen, forcing) =
+                    walk_forced(&mut model, &lay, p, (&ids, fed), spliced.clone())?;
+                forced_clause(ck, &format!("{name}_walk"), &forcing);
+                let red = judge(
+                    ck,
+                    (&name, &format!("{label}{tag}")),
+                    p,
+                    &seen,
+                    (bands, false),
+                )?;
+                let mut worst = 1.0f64;
+                for (k, s) in seen.iter().enumerate() {
+                    worst = worst.min(cosine(&s.logits, &p.f32s(&format!("pass{k}.logits"))?));
+                }
+                ck.line(
+                    &name,
+                    worst < bands.cosine_min,
+                    &format!(
+                        "worst cosine {worst:.6} under {} red; {red} red logit clauses over the {} passes",
+                        bands.cosine_min,
+                        seen.len()
+                    ),
+                );
+            }
         }
         Ok(())
     }

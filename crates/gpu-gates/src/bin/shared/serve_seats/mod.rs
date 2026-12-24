@@ -950,7 +950,8 @@ mod tests {
     }
 
     /// The support table's `--model` words and the seat table's are one set: a card row the table
-    /// starts with `--model W` is a seat of [`super::SEATS`], and every seat starts a row, so a page
+    /// starts with `--model W` is a seat of [`super::SEATS`] or the decide seat (`decide`, a module with no row
+    /// of `SEATS`), and every seat starts a row, so a page
     /// built from the table never sends a reader to a word the server does not take, and a seat
     /// never serves a model the table does not name. A build without the `ergo` feature has no ergo
     /// seat, and the table's `--model ergo` row waits for it (the `glimmer` feature's the same). `tools/support.py check` holds the same
@@ -959,7 +960,11 @@ mod tests {
     #[test]
     fn every_seat_word_starts_its_support_rows() {
         use model::placement::support::{Backend, ROWS};
-        let words: Vec<&str> = super::SEATS.iter().map(|s| s.word).collect();
+        let words: Vec<&str> = super::SEATS
+            .iter()
+            .map(|s| s.word)
+            .chain(["decide"])
+            .collect();
         let ergo_off = !cfg!(feature = "ergo");
         let glimmer_off = !cfg!(feature = "glimmer");
         let mut bad: Vec<String> = Vec::new();

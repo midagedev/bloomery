@@ -98,11 +98,11 @@ pub enum Cut {
     /// `CHECKPOINT_AFTER`: a restore that leaves one ring out answers differently.
     Checkpoint,
     /// [`Cut::Checkpoint`]'s cut, on a body whose prompt pass is its steps' arithmetic only
-    /// within a band past a few rows (Mistral 5: `gate_mistral5_real`'s `PASS_LOGIT_MAX_ABS`):
+    /// within a band past a few rows (Mistral 5: `gate_mistral5_real`'s `GDP_STATE_REL`):
     /// the request on an empty slot feeds as one pass the positions the live slot decoded as
     /// steps, so its ids part from the live slot's at the first near-tie. The clause keeps every
     /// count of [`Cut::Checkpoint`] and prints the same-answer reading as information; the
-    /// seat's gate judges the answers against its band in a clause of its own.
+    /// seat's gate judges where the answers part in a clause of its own.
     CheckpointBand,
 }
 

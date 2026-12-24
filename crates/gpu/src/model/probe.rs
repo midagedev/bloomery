@@ -42,7 +42,7 @@ fn kq_row_bytes(ty: GgmlType, k: usize) -> Option<usize> {
 /// `qh`, the f16 scale), plus two bytes per odd-block row because the scale
 /// reader loads whole words; a Q5_1 row is eight code words plus the block's scale
 /// and min per 32 values — the `q_stride` window padding past the last block
-/// is allocated but never addressed. The q8_0, nvfp4, mxfp8 and fp8_b128 planes are
+/// is allocated but never addressed. The q8_0, nvfp4, mxfp8, mxfp6 and fp8_b128 planes are
 /// addressed whole, so theirs are the card format's own bytes.
 #[must_use]
 pub fn weight_bytes(w: &DevWeight, rows: usize) -> Option<usize> {
@@ -60,6 +60,7 @@ pub fn weight_bytes(w: &DevWeight, rows: usize) -> Option<usize> {
             resident_size(GgmlType::NVFP4, k, rows)?
         }
         DevWeight::Mxfp8 { .. } => resident_size(GgmlType::MXFP8, k, rows)?,
+        DevWeight::Mxfp6 { .. } => resident_size(GgmlType::MXFP6, k, rows)?,
         DevWeight::Fp8B128 { .. } => resident_size(GgmlType::FP8_B128, k, rows)?,
     })
 }

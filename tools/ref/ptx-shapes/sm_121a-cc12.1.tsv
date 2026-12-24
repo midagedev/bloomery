@@ -475,6 +475,16 @@ generate_ds41 mxfp8_gemv_mcol_staged 0 0
 generate_ds41 mxfp8_gemv_mcol_staged_wide 0 0
 generate_ds41 mxfp8_mma_gemm 0 0
 generate_ds41 mxfp8_tile_gemm 0 0
+# PIN(2026-12-24): the kernels over MXFP6 planes (mxfp6_*), new entries, at 0 spill bytes, measured by ptxas in a scan of generate_ds41 at sm_121a, and at 0 JIT local bytes [derived: 32 to 205 registers of 255 there and no local array; the driver JIT has not read them at this capability].
+generate_ds41 mxfp6_gemv 0 0
+generate_ds41 mxfp6_gemv_ids 0 0
+generate_ds41 mxfp6_gemv_mcol 0 0
+generate_ds41 mxfp6_gemv_mcol_staged 0 0
+generate_ds41 mxfp6_gemv_mcol_staged_wide 0 0
+generate_ds41 mxfp6_mma_gemm 0 0
+generate_ds41 mxfp6_tile_gemm 0 0
+generate_ds41 mxfp6_unpack 0 0
+generate_ds41 mxfp6_w8a8_gemm 0 0
 # PIN(2026-12-17): mxfp8_w8a8_gemm and _bf16 JIT local 8 -> 0 B, spill 0: the tile takes its stages by cp.async, no bulk copy and no stage barrier. fp8_rows_w8a8_gemm and _bf16, new entries, the same tile with one scale a row: 0 and 0 (gate-ptx-spill, GB10, JIT cuda 13.0).
 generate_ds41 fp8_rows_w8a8_gemm 0 0
 generate_ds41 fp8_rows_w8a8_gemm_bf16 0 0

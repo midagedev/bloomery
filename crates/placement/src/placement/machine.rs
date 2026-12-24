@@ -670,6 +670,7 @@ fn requantizes(file: GgmlType, card: CardFormat) -> bool {
                 | CardFormat::Q8_0Planes
                 | CardFormat::Nvfp4Planes
                 | CardFormat::Mxfp8Planes
+                | CardFormat::Mxfp6Planes
                 | CardFormat::Fp8B128Planes
         )
 }
@@ -782,7 +783,7 @@ pub enum Format {
 
 impl Format {
     /// Every format, at its rank ([`Format::rank`]).
-    const ALL: [Format; 13] = [
+    const ALL: [Format; 14] = [
         Format::Card(CardFormat::KQuant),
         Format::Card(CardFormat::Q5_0),
         Format::Card(CardFormat::Q5_1),
@@ -793,6 +794,7 @@ impl Format {
         Format::Card(CardFormat::Nvfp4Planes),
         Format::Card(CardFormat::Mxfp8Planes),
         Format::Card(CardFormat::Fp8B128Planes),
+        Format::Card(CardFormat::Mxfp6Planes),
         Format::HostFile,
         Format::NvmeFile,
         Format::Unused,
@@ -813,9 +815,10 @@ impl Format {
             Format::Card(CardFormat::Nvfp4Planes) => 7,
             Format::Card(CardFormat::Mxfp8Planes) => 8,
             Format::Card(CardFormat::Fp8B128Planes) => 9,
-            Format::HostFile => 10,
-            Format::NvmeFile => 11,
-            Format::Unused => 12,
+            Format::Card(CardFormat::Mxfp6Planes) => 10,
+            Format::HostFile => 11,
+            Format::NvmeFile => 12,
+            Format::Unused => 13,
         }
     }
 

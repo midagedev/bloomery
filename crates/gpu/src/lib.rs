@@ -107,6 +107,7 @@ pub mod mtp;
 pub mod multimax;
 pub mod mxfp4;
 pub mod mxfp4_sel;
+mod mxfp6;
 pub mod mxfp8_sel;
 pub mod norm_proj;
 pub mod norm_proj_bf16;

@@ -196,7 +196,7 @@ def main():
     d.add_argument("--out", required=True)
     d.add_argument("--which", default="p8,p64,p300")
     d.add_argument("--depth", type=int, default=3)
-    d.add_argument("--weights", choices=["stored", "mxfp8"], default="stored", help="the trunk's GDP matrices (dump_taps.py's)")
+    d.add_argument("--weights", choices=["stored", "mxfp8", "e2m3"], default="stored", help="the dense matrices' words (dump_taps.py's)")
     c = sub.add_parser("accept")
     c.add_argument("--model", required=True)
     c.add_argument("--ids", required=True)

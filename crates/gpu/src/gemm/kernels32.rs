@@ -28,6 +28,7 @@ use super::route::{
 use super::{GEMM_BN, GEMM_MAX_SLOTS};
 use crate::GpuError;
 use crate::fault::{FaultSink, FaultSite};
+use crate::mxfp6::Mxfp6Bytes;
 use crate::q8f32::{Fp8B128Bytes, Mxfp8Bytes};
 use cuda_core::{CudaContext, LaunchConfig1D};
 use cuda_device::{
@@ -2004,6 +2005,54 @@ mod gemm32_kernels {
         };
     }
 
+    /// `mxfp8_tile_gemm` over an MXFP6 weight's planes ([`ByteRows`] under
+    /// `Mxfp6Bytes`), the same bits over the same values. `k` a positive
+    /// multiple of 512 and `x` 16-byte aligned (host-checked).
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            rows >= 1,
+            n >= 1,
+            16 * qs.len() >= 3 * rows * k,
+            128 * e.len() >= rows * k,
+            x.len() >= n * k,
+            y.len() >= rows * n
+        )
+    )]
+    pub fn mxfp6_tile_gemm(
+        qs: &[u32],
+        e: &[u32],
+        x: &[f32],
+        rows: u32,
+        k: u32,
+        n: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut STAGE: SharedArray<f32, { STAGES * STAGE_FLOATS }, 16> = SharedArray::UNINIT;
+        // SAFETY: STAGE is this block's own shared allocation of STAGES ·
+        // STAGE_FLOATS values, 16-byte aligned; the raw form reaches the
+        // `static mut` without a reference.
+        let sh = unsafe { SharedArray::as_raw_mut_ptr(&raw mut STAGE) };
+        // SAFETY: every thread of the 256-wide block calls it converged; the
+        // host sized the grid, checked k and x's alignment; the planes hold
+        // rows · k values by the launch contract, the other lengths are the
+        // contract's.
+        unsafe {
+            f32_tile_body(
+                ByteRows::<Mxfp6Bytes>::new(qs, e),
+                x,
+                rows,
+                k,
+                n,
+                &mut y,
+                sh,
+            )
+        };
+    }
+
     /// `mxfp8_tile_gemm` over an FP8_B128 weight's two planes ([`ByteRows`]
     /// under `Fp8B128Bytes`): each output bit for bit `q8f32::f32_gemv`'s
     /// over the dequantized rows. `k` a positive multiple of 128 and `x`
@@ -2263,6 +2312,49 @@ mod gemm32_kernels {
         unsafe {
             bf16_mma_body(
                 ByteRows::<Mxfp8Bytes>::new(qs, e),
+                F32Cols(x),
+                rows,
+                k,
+                n,
+                &mut y,
+                sh,
+            )
+        };
+    }
+
+    /// `mxfp8_mma_gemm` over an MXFP6 weight's planes, the same bits over the
+    /// same values. `k` a positive multiple of 512 (host-checked).
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            rows >= 1,
+            n >= 1,
+            16 * qs.len() >= 3 * rows * k,
+            128 * e.len() >= rows * k,
+            x.len() >= n * k,
+            y.len() >= rows * n
+        )
+    )]
+    pub fn mxfp6_mma_gemm(
+        qs: &[u32],
+        e: &[u32],
+        x: &[f32],
+        rows: u32,
+        k: u32,
+        n: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut STAGE: SharedArray<f32, { STAGES * STAGE_FLOATS }, 16> = SharedArray::UNINIT;
+        // SAFETY: this block's aligned shared allocation, accessed without a reference.
+        let sh = unsafe { SharedArray::as_raw_mut_ptr(&raw mut STAGE) };
+        // SAFETY: the checked launch supplies 256 converged threads, the grid,
+        // aligned activations and the weight and output spans in the contract.
+        unsafe {
+            bf16_mma_body(
+                ByteRows::<Mxfp6Bytes>::new(qs, e),
                 F32Cols(x),
                 rows,
                 k,

@@ -9,6 +9,9 @@
 //! it must be bit for bit equal. Which row lands on which position, across the passes, and that every other position keeps its own
 //! lookup, are all in that one equality.
 //!
+//! Two loads run every clause: the folder's matrices in eight-bit words, then, their clauses named `six_…`, in the six-bit ones a
+//! user's load holds where its card reads them (`model_file::ask`).
+//!
 //! FAIL-first: the same rows one position late, and the `[IMG]` ids with no rows, must each give logits that are not the text
 //! prompt's.
 //!
@@ -50,7 +53,7 @@ mod gate {
     use bloomery_gpu::folder::Folder;
     use bloomery_gpu::media::{MediaBody, MediaSpan};
     use bloomery_gpu::{Gpu, GpuModel};
-    use bloomery_gpu_gates::{GateError, checks_failed};
+    use bloomery_gpu_gates::{GateError, checks_failed, model_file};
     use bloomery_gpu_mistral5::body::Body;
     use model::arch::mistral5::hparams::Hparams;
     use model_hf::arch::mistral5::Checkpoint;
@@ -100,11 +103,35 @@ mod gate {
     }
 
     pub fn run() -> Result<(), GateError> {
+        let failed = run_words(false)? + run_words(true)?;
+        if failed > 0 {
+            return Err(checks_failed());
+        }
+        println!("{NAME}: PASS");
+        Ok(())
+    }
+
+    /// Every clause over a load whose matrices are in six-bit words, or (`six` false) in eight-bit ones; how many failed.
+    fn run_words(six: bool) -> Result<usize, GateError> {
         let t0 = Instant::now();
+        let (arm, ask) = if six {
+            ("six_", model_file::ask(Some(true)))
+        } else {
+            ("", Ask::default())
+        };
         let set = TapSet::named(&taps::TAPS, taps::CUT)?;
         let ids = set.prompt("p300")?.ids("prompt_ids")?;
-        let opened =
-            folder::open_untokenized::<Checkpoint>(Path::new(taps::MODEL), Ask::default())?;
+        let opened = folder::open_untokenized::<Checkpoint>(Path::new(taps::MODEL), ask)?;
+        let mut ck = Checks {
+            arm,
+            ..Checks::default()
+        };
+        let held = model_file::six_held(opened.header.iter_tensors().map(|(_, t)| t.ty));
+        ck.line(
+            "words",
+            held == six,
+            &format!("six-bit words held {held}, the arm's {six}"),
+        );
         let dim = Hparams::read(&opened.header)
             .map_err(|e| format!("{NAME}: header: {e}"))?
             .n_embd;
@@ -134,13 +161,12 @@ mod gate {
             CAP,
         )?;
         println!(
-            "{NAME}: {} loaded in {:.1} s, {} ids of p300, spans {:?} of passes of {CAP} rows",
+            "{NAME}: {arm}{} loaded in {:.1} s, {} ids of p300, spans {:?} of passes of {CAP} rows",
             taps::MODEL,
             t0.elapsed().as_secs_f64(),
             ids.len(),
             SPANS
         );
-        let mut ck = Checks::default();
 
         // The text prompt as it is.
         model.reset()?;
@@ -207,11 +233,6 @@ mod gate {
         );
 
         ck.summary(t0.elapsed().as_secs_f64());
-        if ck.failed == 0 {
-            println!("{NAME}: PASS");
-            Ok(())
-        } else {
-            Err(checks_failed())
-        }
+        Ok(ck.failed)
     }
 }

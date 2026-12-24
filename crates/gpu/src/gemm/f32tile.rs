@@ -192,12 +192,7 @@ impl<F: ByteBlocks<Scale = u32>> TileRows for ByteRows<'_, F> {
         // block at / 32 has its scale in the `e` plane: both inside the
         // planes because the values lie inside the weight's rows (this fn's
         // contract).
-        let (q, e) = unsafe {
-            (
-                *self.qs.get_unchecked(at >> 2),
-                F::scale_at(self.e, at >> 5),
-            )
-        };
+        let (q, e) = unsafe { (F::word(self.qs, at >> 2), F::scale_at(self.e, at >> 5)) };
         let d = F::scale(e, at >> 5);
         let [v0, v1, v2, v3] = F::values(q);
         // SAFETY: dst is this thread's own 16 bytes of the stage (this fn's
@@ -658,12 +653,7 @@ impl<F: ByteBlocks<Scale = u32>> MmaRows for ByteRows<'_, F> {
     unsafe fn fetch(self, _: *mut u32, at: usize) -> (u32, u32, u32) {
         // SAFETY: values at .. at + 8 are the bytes of words at / 4 and
         // at / 4 + 1, inside `qs` by this fn's contract.
-        let (lo, hi) = unsafe {
-            (
-                *self.qs.get_unchecked(at >> 2),
-                *self.qs.get_unchecked((at >> 2) + 1),
-            )
-        };
+        let (lo, hi) = unsafe { (F::word(self.qs, at >> 2), F::word(self.qs, (at >> 2) + 1)) };
         // SAFETY: their 32-value block at / 32 has its scale in the `e` plane.
         let e = unsafe { F::scale_at(self.e, at >> 5) };
         (lo, hi, e)
@@ -2206,9 +2196,9 @@ impl Gemm32Kernels {
     }
 
     /// Enqueue [`Self::enqueue_f32_tile`]'s product for an E4M3 weight in
-    /// its two planes (`rows × k` values, `k = 4 · w.qs.cols()`), its values
-    /// decoded as they are staged (module doc) by `mxfp8_tile_gemm` or
-    /// `fp8_b128_tile_gemm` as its scales say: every output bit for bit
+    /// its two planes (`rows × k` values), its values
+    /// decoded as they are staged (module doc) by `mxfp8_tile_gemm`,
+    /// `mxfp6_tile_gemm` or `fp8_b128_tile_gemm` as its scales say: every output bit for bit
     /// `Q8F32Kernels::enqueue_f32_gemv`'s over the host's dequantized rows.
     /// `k` must be a positive multiple of 128 with `e` `k / 128` words a row
     /// over the same rows, and `x` 16-byte aligned; another is a named
@@ -2230,6 +2220,10 @@ impl Gemm32Kernels {
             E4m3Scales::Mxfp8 => {
                 let prep = module.prepare_mxfp8_tile_gemm(cfg)?;
                 module.mxfp8_tile_gemm(stream, &prep, qs, e, x, t.rows, t.k, t.n, y)?;
+            }
+            E4m3Scales::Mxfp6 => {
+                let prep = module.prepare_mxfp6_tile_gemm(cfg)?;
+                module.mxfp6_tile_gemm(stream, &prep, qs, e, x, t.rows, t.k, t.n, y)?;
             }
             E4m3Scales::Fp8B128 | E4m3Scales::Fp8Rows => {
                 let prep = module.prepare_fp8_b128_tile_gemm(cfg)?;
@@ -2260,6 +2254,10 @@ impl Gemm32Kernels {
             E4m3Scales::Mxfp8 => {
                 let prep = module.prepare_mxfp8_mma_gemm(cfg)?;
                 module.mxfp8_mma_gemm(stream, &prep, qs, e, x, t.rows, t.k, t.n, y)?;
+            }
+            E4m3Scales::Mxfp6 => {
+                let prep = module.prepare_mxfp6_mma_gemm(cfg)?;
+                module.mxfp6_mma_gemm(stream, &prep, qs, e, x, t.rows, t.k, t.n, y)?;
             }
             E4m3Scales::Fp8B128 | E4m3Scales::Fp8Rows => {
                 let prep = module.prepare_fp8_b128_mma_gemm(cfg)?;

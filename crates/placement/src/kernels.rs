@@ -712,7 +712,7 @@ mod tests {
 
     /// Every `GgmlType` variant in declaration order, then one id the enum
     /// does not name.
-    const ALL: [GgmlType; 46] = [
+    const ALL: [GgmlType; 47] = [
         GgmlType::F32,
         GgmlType::F16,
         GgmlType::Q5_0,
@@ -758,6 +758,7 @@ mod tests {
         GgmlType::MLX_A8H,
         GgmlType::F8E4M3,
         GgmlType::MXFP4_ROWS,
+        GgmlType::MXFP6,
         GgmlType::Unknown(99),
     ];
 
@@ -810,7 +811,8 @@ mod tests {
             GgmlType::MLX_A8H => 42,
             GgmlType::F8E4M3 => 43,
             GgmlType::MXFP4_ROWS => 44,
-            GgmlType::Unknown(_) => 45,
+            GgmlType::MXFP6 => 45,
+            GgmlType::Unknown(_) => 46,
         }
     }
 
@@ -1190,6 +1192,8 @@ mod tests {
     // PIN(2026-10-20): and bloomery's own FP8_B128 (`fp8_b128_gemv` through
     // `site::gemv`); BF16 also uses `bf16_gemv` and `bf16_tile_gemm` over its words.
     // PIN(2026-10-26): IQ4_XS adds the existing selected GEMV as an ordinary site (UTC).
+    // PIN(2026-12-24): and MXFP6 (`mxfp6_gemv` through `site::gemv`), bloomery's own type; every
+    // other pair is unchanged. FAIL-first: without the pair here the type's row is one too many.
     #[test]
     fn dense_admits_exactly_the_pinned_pairs() {
         assert_eq!(
@@ -1207,6 +1211,7 @@ mod tests {
                 (GgmlType::IQ4_XS, SiteEntry::Iq4xs),
                 (GgmlType::MXFP8, SiteEntry::Mxfp8),
                 (GgmlType::FP8_B128, SiteEntry::Fp8B128),
+                (GgmlType::MXFP6, SiteEntry::Mxfp6),
             ]
         );
     }
@@ -1309,13 +1314,16 @@ mod tests {
     }
 
     /// The layout of each file type and its default routed layout: Q5_K,
-    /// MXFP8 and IQ4_XS require a program-specific routed rule.
+    /// MXFP8 and IQ4_XS require a program-specific routed rule, and no routed
+    /// entry reads MXFP6.
     // PIN(2026-10-23): NVFP4_ROWS loads as NVFP4's planes (its routed card
     // columns); every other pair is unchanged.
     // PIN(2026-10-25): IQ2_XS, IQ1_S, IQ2_S and IQ1_M load as the file's
     // blocks, as IQ2_XXS does; every other pair is unchanged.
     // PIN(2026-10-26): ordinary IQ4_XS matrices retain their file blocks (UTC).
     // PIN(2026-12-04): ordinary IQ4_NL matrices retain their file blocks (`embed_rows_iq4nl`).
+    // PIN(2026-12-24): MXFP6 loads as its own planes and is no routed stack's layout; every other
+    // pair is unchanged. FAIL-first: without the pair here the type's row is one too many.
     #[test]
     fn the_card_layouts_are_the_pinned_pairs() {
         assert_eq!(
@@ -1342,13 +1350,18 @@ mod tests {
                 (GgmlType::MXFP8, CardFormat::Mxfp8Planes),
                 (GgmlType::NVFP4_ROWS, CardFormat::Nvfp4Planes),
                 (GgmlType::FP8_B128, CardFormat::Fp8B128Planes),
+                (GgmlType::MXFP6, CardFormat::Mxfp6Planes),
             ]
         );
         for ty in ALL {
             let routed = CardFormat::of(ty).filter(|_| {
                 !matches!(
                     ty,
-                    GgmlType::Q5_K | GgmlType::MXFP8 | GgmlType::IQ4_XS | GgmlType::IQ4_NL
+                    GgmlType::Q5_K
+                        | GgmlType::MXFP8
+                        | GgmlType::MXFP6
+                        | GgmlType::IQ4_XS
+                        | GgmlType::IQ4_NL
                 )
             });
             assert_eq!(CardFormat::of_routed(ty), routed, "{ty:?}");
@@ -1451,6 +1464,7 @@ mod tests {
             (CardFormat::Q5_0, GgmlType::Q5_0),
             (CardFormat::Q5_1, GgmlType::Q5_1),
             (CardFormat::Fp8B128Planes, GgmlType::FP8_B128),
+            (CardFormat::Mxfp6Planes, GgmlType::MXFP6),
             (CardFormat::F32, GgmlType::F32),
             (CardFormat::Bf16Raw, GgmlType::BF16),
         ] {

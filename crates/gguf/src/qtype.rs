@@ -166,6 +166,11 @@ pub(crate) const OWN_ROWS: &[QRow] = &[
     // names the planes as its stacks' card format, the routed column stays empty.
     QRow { ty: T::MXFP8, name: "mxfp8", blck: 32, bytes: 33, dequant: true, host_act: H::Q8_2X4,
            card: card!(Mxfp8Planes   -             Mxfp8   (Mxfp8, Q8Blocks32) Mxfp8  Mxfp8   -    -) },
+    // mxfp6: E2M3 values under an E8M0 scale a 32, in groups of 512: the group's 16 scale bytes, then its 96 little-endian words
+    // of codes as a card's plane holds them (`quant::mxfp6_pack`, `dequant_mxfp6`). A code is the E4M3 byte of its value, so a
+    // dense site reads the planes as MXFP8's (`crates/gpu/src/mxfp6.rs`). No CPU matmul here, and no routed stack.
+    QRow { ty: T::MXFP6, name: "mxfp6", blck: 512, bytes: 400, dequant: true, host_act: H::None,
+           card: card!(Mxfp6Planes   -             -       -                   -      Mxfp6   -    -) },
     // nvfp4_rows: ModelOpt's NVFP4 groups of 16 values, the group's UE4M3 scale byte then its 8
     // code bytes in ModelOpt's order (value 2i in the low nibble of byte i, 2i + 1 in the high),
     // each value e2m1 x scale times its tensor's one f32 `<stem>.scale` (`quant::Nvfp4Rows`), so

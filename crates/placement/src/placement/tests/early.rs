@@ -52,6 +52,7 @@ fn a_formats_word_names_it() {
         ("bf16_as_f32", Format::Card(CardFormat::Bf16AsF32)),
         ("bf16_raw", Format::Card(CardFormat::Bf16Raw)),
         ("mxfp8_planes", Format::Card(CardFormat::Mxfp8Planes)),
+        ("mxfp6_planes", Format::Card(CardFormat::Mxfp6Planes)),
         ("fp8_b128_planes", Format::Card(CardFormat::Fp8B128Planes)),
         ("host_file", Format::HostFile),
         ("nvme_file", Format::NvmeFile),

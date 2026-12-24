@@ -44,7 +44,7 @@ impl HeadReads {
     /// entry reads.
     #[must_use]
     pub fn of_type(ty: GgmlType, k: u64) -> Option<HeadReads> {
-        if matches!(ty, GgmlType::MXFP8 | GgmlType::FP8_B128) {
+        if matches!(ty, GgmlType::MXFP8 | GgmlType::MXFP6 | GgmlType::FP8_B128) {
             return Some(HeadReads::F32);
         }
         Some(match kernels::head(ty)? {
