@@ -15,3 +15,7 @@ condition: one lease on the 5090; each arm's file wholly in the page cache befor
 decide-in: go on with the lane kernels and the bulk prices, then the pull request
 decide-below: under 15 tok/s plain, or llama.cpp at least equal: stop before more kernels and land only what serves the family
 decide-above: check that llama.cpp's experts were in memory and its threads were not oversubscribed before the number is used
+# outcome 2026-12-24, one lease, medians (ours 5 rounds plain over two starts, 3 drafted; llama.cpp 5 plain, 3 drafted; conversation, structured text, prose), tok/s:
+#   plain ours 28.16/31.35/31.88, llama.cpp 20.46/20.42/20.49; drafted ours 31.99/37.38/36.09, llama.cpp 17.15/23.08/22.68; prompt of 4,258 ids ours 983.9 (drafted 909.3),
+#   llama.cpp 95 at its default -ub 512. Our plain rounds move with what residency has on the card and what is in memory: conversation read 5.6 in the first round after a
+#   cold load (counted in the median) and 23.4 first after a warm one. flash422-lcpp.card has llama.cpp's better settings.

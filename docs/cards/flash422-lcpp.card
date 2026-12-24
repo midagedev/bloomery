@@ -16,3 +16,6 @@ condition: one lease on the 5090, the file wholly in the page cache before the f
 decide-in: publish our rates beside the best arm of each column
 decide-below: keep the 32-thread, -ub 512 rows and say -ub was tried
 decide-above: rerun our arms beside the better setting before a ratio is used
+# outcome 2026-12-24, one lease, 2 rounds, medians: prompt of 4,258 ids 257.1 tok/s at -ub 2048 and 377.8 at -ub 4096 against 95 at 512: +298 %, inside the band.
+#   Plain decode (conversation, structured, prose) 15.1/15.1/15.2 at 16 threads, 19.5/19.3/19.5 at 24, 20.6/20.7/20.8 at 32; 20.6/20.6/20.7 with -ub 4096. With its MTP
+#   draft at -ub 4096 20.8/22.6/21.7, prompt 347.9. The rates to compare with are the best of each column: -t 32 -b 4096 -ub 4096.
