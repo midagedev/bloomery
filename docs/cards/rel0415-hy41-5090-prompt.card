@@ -2,13 +2,13 @@
 # on the host, draft off. The sm_120a scan of 2026-12-25 reads spills in the new products (gemm_q4k_gate_up 56 bytes); the raster products
 # run on integrated devices alone, so this card's prompt takes the joined gate and up, the turn between sub-layers, the joined out-gate and
 # the whole-row attention. A placed prompt's wall is mostly the host's experts, so the card's gain shows small.
-# Arms old / new / new / old / old / new, a fresh server each, 4,096 ids three times (the first unread) and 512 ids three times, no prompt cache.
+# Arms old / new / new / old, twice over, a fresh server each, 4,096 ids three times (the first unread) and 512 ids three times, no prompt cache.
 kind: noninf
 question: does step 2 read a 4,096-id prompt clearly slower than the build before it on the 5090? (a loss of more than the margin)
 term: prompt tok/s @ 4,096 ids, RTX 5090, draft off, step 2 over #1452
 unit: %
 predict: 0..10
-rounds: 3
+rounds: 4
 margin: 5 % the change is for unified memory, where it doubles the rate; a loss under 5 % here is within what one build differs from another
 sd: 1.5 % assumed from the servers' second and third requests; the script prints theirs
 condition: one lease, the 5090 alone, the model file read into memory before the first arm
