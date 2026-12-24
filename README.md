@@ -112,7 +112,7 @@ Tokens per second. **Writes** is generation, **Reads** is a prompt of about 4,00
 | **RTX 5090 32 GB** | **Nemotron Cascade 3** `Q4_K_M` *(0.4.11)* | Whole card | **20,713** | **431.1** plain *(+14.0 % vs `llama.cpp`)* / **387.8** dense8 *(+15.7 %)* |
 | **RTX 5090 32 GB** | **Qwen4-35B-A3B** `NVFP4` / `UD-Q4_K_XL` | Whole card | **15,428–15,628** | 284 plain / **493** *(`UD-Q4_K_XL` with DFlash-2, conversation)* / **614** *(`UD-Q4_K_XL` with MTP, its default, structured text; the `NVFP4` folder has no MTP draft)* / **977** *(`UD-Q4_K_XL` with DFlash-2, structured text)* |
 | **RTX 5090 32 GB** | **Mistral 5 Nano** `MXFP4` folder | Card + CPU | **7,357** *(4.8k)* | 193–203 plain / **257.6** *(MTP, the default, conversation)* / **419.9** *(structured text)* |
-| **RTX 5090 32 GB** | **NemoChonk-Flash 422B** `MXFP4` folder *(0.4.15)* | Card + CPU | 984 | 28–32 plain / **32.0** *(MTP, conversation; `llama.cpp` 20.8)* / **37.4** *(structured text; 23.1)* |
+| **RTX 5090 32 GB** | **NemoChonk-Flash 422B** `MXFP4` folder *(0.4.15)* | Card + CPU | 909 *(984 with the draft off)* | 28–32 plain / **32.0** *(MTP, conversation; `llama.cpp` 20.8)* / **37.4** *(structured text; 23.1)* |
 | **RTX 5090 32 GB** | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | Card + CPU | 1,755 | **112.0** *(@ 512)* / **120.4** *(@ 4,096)* |
 | **RTX 5090 32 GB** | **DeepSeek-V4.1-Flash** `bq3km` + r8 *(0.4.6)* | Card + CPU | 494 / **1,411** *(16k, `1214` Q3_K_M)* | **68.8** *(@ 512)* / **77.1** *(@ 16k, `1214` Q3_K_M, the step alone)* |
 | **DGX Spark GB10** | **Nemotron Cascade 3** `Q4_K_M` dense8 *(0.4.11)* | Whole card | **4,456** | **64.1** *(@ 128; +2.4 % vs 0.4.10, 1.96× pp vs `llama.cpp`)* |

@@ -90,7 +90,8 @@ tokens a text, 2026-12-24. Medians, tok/s; plain is five rounds over two starts,
 | conversation, drafted | 32.0 | 20.8 | +54 % |
 | structured text, drafted | 37.4 | 23.1 | +62 % |
 | prose, drafted | 36.1 | 22.7 | +59 % |
-| prompt of 4,258 ids | 984 | 378 | 2.6x |
+| prompt of 4,258 ids, no draft | 984 | 378 | 2.6x |
+| the same, bloomery's default draft on | 909 | | |
 
 llama.cpp is main of 2026-12-23 (8fc662071) on ggml-org's MXFP4 GGUF of the same experts, with its MTP sidecar. Each of its cells is the best over 16, 24 and 32 threads and `-ub` 512, 2048 and 4096; it was timed in two leases of the same day. Its default `-ub 512` reads the prompt at 95 tok/s. Our plain rate rises over the first requests as residency moves the experts in use onto the card: a conversation read 23.4 tok/s as the first request after a warm start. Cards: `docs/cards/flash422-ab.card`, `docs/cards/flash422-lcpp.card`.
 

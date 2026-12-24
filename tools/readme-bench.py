@@ -25,7 +25,7 @@ PICTURES = {
             ("Mistral 5 Nano 95B", L("default draft", "기본 드래프트"), "258", "7,357"),
             ("Qwen3.8-Flash-Next", L("default draft", "기본 드래프트"), "112", "1,755"),
             ("DeepSeek-V4.1-Flash", L("no draft", "드래프트 없음"), "69", "494"),
-            ("NemoChonk-Flash 422B", L("default draft", "기본 드래프트"), "32", "984")])]),
+            ("NemoChonk-Flash 422B", L("default draft", "기본 드래프트"), "32", "909")])]),
     "spark-mac": (L("DGX Spark and Mac", "DGX Spark와 Mac"), [
         ("spark", [
             ("Qwen4-35B-A3B", L("DFlash 2 draft", "DFlash 2 드래프트"), "154", "4,006"),
