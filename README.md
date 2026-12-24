@@ -14,7 +14,7 @@
   <b>English</b> · <a href="README.ko.md">한국어</a>
   &nbsp;|&nbsp;
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#status-0412">Benchmarks</a> ·
+  <a href="#status-0415">Benchmarks</a> ·
   <a href="#models">Models</a> ·
   <a href="#install">Install</a> ·
   <a href="#docs">Docs</a> ·
@@ -64,33 +64,53 @@ bloomery-serve --recommend --json
 
 ## Why bloomery?
 
-- **Run models larger than your VRAM (and RAM).** Routed MoE experts automatically tier across GPU, host RAM, and NVMe — while live adaptive residency promotes hot experts onto your GPU on the fly (`DeepSeek-V4.1-Flash` **68.8 tok/s**, `Qwen3.8-Flash-Next` **120.4 tok/s**, `Mistral 5 Nano` **257.6 tok/s** on 1× RTX 5090 + RAM).
-- **Beat reference engines on whole-card models.** On RTX 5090, **Muse Glimmer 1.5** hits **260.8 tok/s** mean with DFlash-2 (**302.9** agentic / **288.1** code / **191.4** prose), **+9.4 %** faster than Meta's `muse-inference` (**238.5**), while Q4_K GGUF jumps to **231.3 tok/s** (**+42.7 %** vs 0.4.10); **Nemotron Cascade 3** hits **431.1 tok/s** plain (**+14.0 %** vs `llama.cpp` 378.3) and **387.8 tok/s** dense8 (**+15.7 %** vs `llama.cpp` 335.0); **Qwen4-35B-A3B** reaches **588 tok/s** drafted (**+40.9 %** prefill / **+19.7 %** decode vs `llama.cpp`).
-- **Load checkpoints as downloaded — zero conversion.** Open GGUF, NVIDIA NVFP4 / MXFP4 safetensors folders, and Apple MLX 4-bit folders directly in place. Vision projectors (`mmproj`) and speculative drafts are discovered automatically.
-- **Built for real coding agents & clean Korean.** Drop-in OpenAI/Anthropic HTTP APIs, persistent host-RAM prompt cache across turns, engine-wide Hadamard-rotated KV quantization (`-ctk`/`-ctv` `f16|q8_0|hq4_1|hq4|hq3`, shrinking 1M-token `Qwen4-35B-A3B` KV from **20.80 → 4.03 GB** `-80.6 %` and lifting `GLM-5.3-Flash` GPU experts by **+71–78**), `--output-lang ko` decode-time script guard (`7/10 → 0/10` stray Hanja/kana leaks on `Qwen4-35B-A3B`), and pure-Rust CUDA (`cuda-oxide`) + Metal kernels with explicit trust tiers and zero silent corruption.
+- **Run models larger than your VRAM (and RAM).** Experts are spread over the GPU, system RAM and NVMe by themselves, and the busy ones move onto the GPU while you chat.
+- **Faster than the reference engines.** On an RTX 5090, Muse Glimmer 1.5 is 9 % ahead of Meta's `muse-inference`, and Nemotron Cascade 3 is 14 % ahead of `llama.cpp`.
+- **Load checkpoints as downloaded, with no conversion.** GGUF files, NVIDIA NVFP4 / MXFP4 folders and Apple MLX 4-bit folders open in place. Image projectors and drafts beside them are found by themselves.
+- **Built for coding agents.** OpenAI and Anthropic APIs, a prompt cache that lasts across turns, and a compressed K/V cache (`-ctk`, `-ctv`) that fits 1M tokens of Qwen4-35B-A3B in 4 GB instead of 21.
+- **Clean Korean.** `--output-lang ko` keeps stray Chinese, Japanese and Cyrillic letters out of the answer.
+- **No silent failure.** The kernels are Rust, on CUDA and on Metal, and an input the engine cannot handle is refused by name.
 
 ---
 
 ## Status (0.4.15)
 
 **What's new in [v0.4.15](https://github.com/midagedev/bloomery/releases/tag/v0.4.15)** (RTX 5090, 600 W; every pair from one lease):
-- **Hy4.1-flash runs** (`--model hy4`), from Tencent's official GGUF and from the community one, with tools, thinking and (official file) images. 
-- **NemoChonk-Flash 422B runs on one RTX 5090 and system memory** (`--model mistral5`), from Mistral's own folder. With its draft, conversation reads **32.0 tok/s**, structured text **37.4** and prose **36.1**; llama.cpp's best on the same machine is 20.8, 23.1 and 22.7. A 4K prompt reads at 984 against 378.
-- **DeepSeek-V4.1-Flash writes 36 % faster after a long prompt**: 56.8 → **77.1 tok/s** at a depth of 16K (`1214` Q3_K_M, the step alone). A tie between experts of nearly the same score now goes to the one that is on the card. The answer stays close to the exact choice (KL 0.035, the same first token at 92.9 % of positions; Korean 90.2 %). `BLOOMERY_ROUTE_RESIDENT_BONUS=0.1` is the former setting and `0` the exact one.
-- **Muse Glimmer 1.5 `NVFP4` reads prompts 29 % faster**: 4,096 ids 7,067 → **9,090 tok/s**, 16,384 ids 6,661 → **8,490**. With DFlash 2 loaded, 5,732 → 6,989.
-- **Mistral 5 Nano writes 4 to 13 % faster with its draft and 13 to 15 % faster without**, from six-bit dense weights: conversation 256.6 → **268.4 tok/s**, prose 265.3 → **298.7**. KLD to the folder's 16-bit weights goes from 0.0032 to 0.0037; `BLOOMERY_MXFP6=off` keeps eight bits.
-- **Qwen4-35B-A3B with DFlash 2 writes 3 to 8 % faster**: conversation 475.5 → **492.8 tok/s**, structured text 1,075 → **1,103**, Korean 314.8 → **338.7**.
+- **New models:** Hy4.1-flash (`--model hy4`) and NemoChonk-Flash 422B (`--model mistral5`), each on one RTX 5090 and system memory. NemoChonk-Flash writes 54 % faster than `llama.cpp` in conversation.
+- **DeepSeek-V4.1-Flash** writes **36 % faster** after a long prompt. An expert that is already on the card wins a near tie; [the exact choice is one setting away](docs/serving.md).
+- **Muse Glimmer 1.5** reads prompts **29 % faster**.
+- **Mistral 5 Nano** writes **4 to 13 % faster** with its draft.
+- **Qwen4-35B-A3B** writes **3 to 8 % faster** with DFlash 2.
+
+Every number, with its conditions: [release notes](https://github.com/midagedev/bloomery/releases/tag/v0.4.15) · [`docs/numbers.md`](docs/numbers.md).
 
 ### Headline Benchmarks
 
-Measured throughput in **tok/s** across representative machines (lease-guarded `tools/ref/` runs or contributor evidence; RTX 5090, DGX Spark, and Apple Silicon measured independently). Full corpus splits, cards, and same-lease A/B proofs live in [`docs/numbers.md`](docs/numbers.md) and [`docs/performance.md`](docs/performance.md).
+Tokens per second. **Writes** is generation, **Reads** is a prompt of about 4,000 tokens. Measured on our machines and contributors', one job at a time.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-rtx5090-dark.svg">
+    <img src="docs/assets/bench-rtx5090.svg" width="560" alt="RTX 5090: tokens per second for seven models. The same numbers are in the table below.">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-spark-mac-dark.svg">
+    <img src="docs/assets/bench-spark-mac.svg" width="560" alt="DGX Spark and Mac: tokens per second for six rows. The same numbers are in the table below.">
+  </picture>
+</p>
+
+<details>
+<summary><b>The full table</b>: formats, placement, drafts and other engines</summary>
 
 | Machine | Model | Placement | Prefill (4k) | Decode (tok/s) |
 |---|---|---|---:|---:|
 | **RTX 5090 32 GB** | **Muse Glimmer 1.5** `NVFP4` *(draft 0.4.11)* | Whole card | **9,090** | 95.6 plain / **260.8** *(DFlash-2; +9.4 % vs `muse-inference` 238.5)* |
 | **RTX 5090 32 GB** | **Muse Glimmer 1.5** `Q4_K` GGUF *(0.4.11)* | Whole card | **3,700** | 89.1 plain / **231.3** *(NVFP4 draft, +42.7 %)* / **222.0** *(Q8_0 draft, +53.0 %)* |
 | **RTX 5090 32 GB** | **Nemotron Cascade 3** `Q4_K_M` *(0.4.11)* | Whole card | **20,713** | **431.1** plain *(+14.0 % vs `llama.cpp`)* / **387.8** dense8 *(+15.7 %)* |
-| **RTX 5090 32 GB** | **Qwen4-35B-A3B** `NVFP4` / `UD-Q4_K_XL` | Whole card | **15,428–15,628** | 284 plain / **614** *(`UD-Q4_K_XL` with MTP, its default, structured text; the `NVFP4` folder has no MTP draft)* / **977** *(`UD-Q4_K_XL` with DFlash-2, structured text)* |
+| **RTX 5090 32 GB** | **Qwen4-35B-A3B** `NVFP4` / `UD-Q4_K_XL` | Whole card | **15,428–15,628** | 284 plain / **493** *(`UD-Q4_K_XL` with DFlash-2, conversation)* / **614** *(`UD-Q4_K_XL` with MTP, its default, structured text; the `NVFP4` folder has no MTP draft)* / **977** *(`UD-Q4_K_XL` with DFlash-2, structured text)* |
 | **RTX 5090 32 GB** | **Mistral 5 Nano** `MXFP4` folder | Card + CPU | **7,357** *(4.8k)* | 193–203 plain / **257.6** *(MTP, the default, conversation)* / **419.9** *(structured text)* |
 | **RTX 5090 32 GB** | **NemoChonk-Flash 422B** `MXFP4` folder *(0.4.15)* | Card + CPU | 984 | 28–32 plain / **32.0** *(MTP, conversation; `llama.cpp` 20.8)* / **37.4** *(structured text; 23.1)* |
 | **RTX 5090 32 GB** | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | Card + CPU | 1,755 | **112.0** *(@ 512)* / **120.4** *(@ 4,096)* |
@@ -100,6 +120,8 @@ Measured throughput in **tok/s** across representative machines (lease-guarded `
 | **DGX Spark GB10** | **Qwen4-35B-A3B** `NVFP4` folder | Whole card | 4,006 *(pp2k)* | 61.0 plain / **153.9** *(DFlash-2)* |
 | **DGX Spark GB10** | **Mistral 5 Nano** `MXFP4` folder | Whole card | 851 | **25.9** *(@ 0)* / **25.7** *(@ 4k)* |
 | **Apple Silicon** | **Qwen3.6-35B-A3B** *(Metal)* | Unified mem | 1,077 *(M4 Pro)* / **5,972** *(M5 Ultra)* | **101.2** *(M4 Pro MLX)* / **211–212** *(M5 Ultra)* |
+
+</details>
 
 ---
 
