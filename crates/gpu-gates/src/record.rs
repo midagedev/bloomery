@@ -2508,7 +2508,7 @@ pub static LISTENING_SOLAR2: Kind = Kind {
 pub static LOAD_HYBRID: Kind = Kind {
     name: "load_hybrid",
     head: "load",
-    doc: "A hybrid seat's architecture, resident bytes, per-slot context, resident slots, layers, host and card expert counts, captured step nodes, prompt group, caller pin, the rows of the prompt pass the loaded body holds (pass_rows; absent for a body loaded with none, whose prompt is stepped or batched), the arms of a pass that has a choice of them (proj_act, `BLOOMERY_PROJ_ACT`'s word for its attention projections, and pass_attn, `BLOOMERY_PASS_ATTN`'s for its attention, each followed by why where the lever is unset and the load cannot run the faster word) and load wall.",
+    doc: "A hybrid seat's architecture, resident bytes, per-slot context, resident slots, layers, host and card expert counts, captured step nodes, prompt group, caller pin, the rows of the prompt pass the loaded body holds (pass_rows; absent for a body loaded with none, whose prompt is stepped or batched), the arms of a pass that has a choice of them (proj_act, `BLOOMERY_PROJ_ACT`'s word for its attention projections, pass_attn, `BLOOMERY_PASS_ATTN`'s for its attention, pass_mlp, `BLOOMERY_PASS_MLP`'s for its dense blocks, and pass_join, `BLOOMERY_PASS_JOIN`'s for its joins, each followed by why where the lever is unset and the load does not run the faster word) and load wall.",
     parts: &[
         key("arch", Word, ""),
         key("resident_bytes", U64, "B"),
@@ -2527,6 +2527,7 @@ pub static LOAD_HYBRID: Kind = Kind {
         opt("pass_attn", Word, ""),
         opt("pass_attn_why", Word, ""),
         opt("pass_mlp", Word, ""),
+        opt("pass_mlp_why", Word, ""),
         opt("pass_join", Word, ""),
         opt("pass_join_why", Word, ""),
         lit(" in "),

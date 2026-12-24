@@ -36,6 +36,7 @@ use model::placement::Plan;
 use models::{Ffn, LayerSpec, Mixer, ModelSpec, RopeMode};
 
 use crate::host::HostRows;
+use crate::pass::fused_unset;
 use crate::seq::RingMark;
 use crate::wide::DenseArm;
 use bloomery_gpu::dspark::ring::CUT_REACH;
@@ -339,7 +340,7 @@ pub struct GlimmerBody {
     pub(crate) taps: Option<Taps>,
     /// The rows a block draft reads ([`crate::rows::set_draft_taps`]), laid in by every walk.
     pub(crate) draft: Option<DraftTaps>,
-    /// The prompt pass's buffers once made ([`crate::pass::attach`]); `None` steps a prompt.
+    /// The prompt pass's buffers once made ([`crate::pass::attach_shaped`]); `None` steps a prompt.
     pub(crate) pass: Option<crate::pass::Pass>,
     /// The trunk's layers before the body's, on the host ([`crate::host::attach`]); `None` where
     /// the body is the whole trunk.
@@ -627,7 +628,7 @@ impl GlimmerBody {
             + self.rope.table.num_bytes()
             + self.ones.num_bytes()
     }
-    /// The prompt pass's buffers once made ([`crate::pass::attach`]); `None` steps a prompt.
+    /// The prompt pass's buffers once made ([`crate::pass::attach_shaped`]); `None` steps a prompt.
     pub fn pass(&self) -> Option<&crate::pass::Pass> {
         self.pass.as_ref()
     }
@@ -979,14 +980,13 @@ pub fn set_attention_tiles(m: &mut GlimmerModel, on: bool) -> Result<(), GpuErro
 /// name on a load that cannot run it, the setting as it was. Changeable between calls, as [`set_attention_fp4`].
 pub fn set_pass_dense(m: &mut GlimmerModel, arm: DenseArm) -> Result<(), GpuError> {
     let (_, _, body) = m.body_parts(WHAT)?;
-    if let Some(p) = body.pass.as_ref().filter(|p| p.shape().ff_rows() < p.rows)
+    if let Some(p) = body.pass.as_ref().filter(|p| p.ff_rows < p.rows)
         && arm == DenseArm::Split
     {
         return Err(shape(format!(
             "BLOOMERY_PASS_MLP=split on a prompt pass of {} rows a unit made for the fused launch: its gate and up rows hold \
              {}",
-            p.rows,
-            p.shape().ff_rows()
+            p.rows, p.ff_rows
         )));
     }
     if arm != DenseArm::Split && !body.pass.as_ref().is_some_and(|p| p.wide.holds(arm)) {
@@ -1042,7 +1042,8 @@ fn pass_join_missing(m: &GlimmerModel) -> Result<Option<(&'static str, &'static 
 }
 
 /// The prompt pass's three switches as a load serves them: a named word (`Some`) through its setter, refused by name where the load
-/// cannot run it; an unset one (`None`) the faster arm where the load can run it, else the other. The arms as they stand.
+/// cannot run it; an unset one (`None`) the faster arm where the load can run it, else the other, the joins' unset word on an
+/// integrated card staying `split` ([`fused_unset`]). The arms as they stand.
 pub fn set_prompt_arms(
     m: &mut GlimmerModel,
     fp4: Option<bool>,
@@ -1050,7 +1051,13 @@ pub fn set_prompt_arms(
     join: Option<bool>,
 ) -> Result<PromptArms, GpuError> {
     let (no_fp4, no_tiles) = (attention_fp4_missing(m)?, attention_tiles_missing(m)?);
-    let no_join = pass_join_missing(m)?;
+    let integrated = bloomery_gpu::device_integrated(m.gpu().context().ordinal())?;
+    let no_join = pass_join_missing(m)?.or_else(|| {
+        (!fused_unset(integrated)).then_some((
+            "integrated-card",
+            "an integrated card keeps the joins split",
+        ))
+    });
     let arms = PromptArms {
         fp4: fp4.unwrap_or(no_fp4.is_none()),
         tiles: tiles.unwrap_or(no_tiles.is_none()),

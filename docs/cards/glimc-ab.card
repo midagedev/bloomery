@@ -41,4 +41,5 @@ decide-above: the launches' waits were longer than derived: read rows alone, and
 #   its own: a launch's wait for its last blocks and the f32 rows between a join and its norm are cheaper than derived. The three together save 96 % of the
 #   sum of the three alone.
 # Decision (the lead's): all three are the unset words where the load can run them, a GGUF stays as it is. The off arm is now BLOOMERY_PASS_MLP=split,
-#   BLOOMERY_PASS_ROWS=512,BLOOMERY_PASS_JOIN=split. rows and join change no value; what mlp changes, and the bar it missed, is in glimc-kld.card.
+#   BLOOMERY_PASS_ROWS=512,BLOOMERY_PASS_JOIN=split. join changes no value, and rows none but the last 1 to 47 rows of a prompt whose last unit holds more than
+#   512 rows and ends that far past a multiple of 512 (gate_glimmer_body's tail_517); what mlp changes, and the bar it missed, is in glimc-kld.card.

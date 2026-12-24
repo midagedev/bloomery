@@ -67,7 +67,7 @@ impl Rows for GlimmerBody {
         self.run_host(stream, tokens, pos, HostRows::Step)?;
         let pass = self.pass.as_mut().ok_or(GpuError::State {
             what: WHAT,
-            missing: "the load's prompt pass (pass::attach), whose buffers a verify walks",
+            missing: "the load's prompt pass (pass::attach_shaped), whose buffers a verify walks",
         })?;
         crate::pass::upload_on(stream, pass, (tokens, pos))?;
         if let Some(d) = self.draft.as_mut() {
@@ -93,7 +93,7 @@ impl Rows for GlimmerBody {
         }
         let mut pass = self.pass.take().ok_or(GpuError::State {
             what: WHAT,
-            missing: "the load's prompt pass (pass::attach), whose buffers a verify walks",
+            missing: "the load's prompt pass (pass::attach_shaped), whose buffers a verify walks",
         })?;
         let at = self
             .held

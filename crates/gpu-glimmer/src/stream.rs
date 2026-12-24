@@ -94,7 +94,7 @@ fn slots_of(split: &Split, layers: usize) -> Result<Vec<Slot>, GpuError> {
 }
 
 /// The device bytes [`attach`] makes for the first `layers` layers of `split` at `ctx` positions,
-/// at most: what the plan's prompt reserve holds beside the pass's own ([`crate::pass::pass_bytes`]).
+/// at most: what the plan's prompt reserve holds beside the pass's own ([`crate::pass::pass_bytes_of`]).
 pub fn stream_bytes(split: &Split, layers: usize, ctx: usize) -> Result<u64, GpuError> {
     if layers == 0 {
         return Ok(0);

@@ -1461,11 +1461,16 @@ both words. A named `tiles` beside `BLOOMERY_PREFILL=steps` and a word that is n
 the SwiGLU between them as one launch (`BLOOMERY_PASS_MLP=fused`), a unit holds 2,048 rows (`BLOOMERY_PASS_ROWS=2048`), and
 each residual join runs with the next norm and its FP4 rounding as one launch (`BLOOMERY_PASS_JOIN=fused`). `split` runs
 three launches in each place, and 512 rows is the unit of a load on `split`. Unset, a load runs `fused` where it can and
-`split` elsewhere (a GGUF, or a build for another card), and the rows follow the dense block's word. Decode steps and a
+`split` elsewhere (a GGUF, or a build for another card), and the rows follow the dense block's word. On an integrated card
+(GB10) the three stay `split`, 512 rows and `split` unless named: no fused arm has been run there. Decode steps and a
 draft's verify rows run the same under every word. A named `fused` the load cannot run, and a named word or count beside
 `BLOOMERY_PREFILL=steps`, stop the start by name.
 
-The wider unit and the joined launch change no value. `BLOOMERY_PASS_MLP=fused` rounds the rows of the down product to FP4
+The joined launch changes no value. A wider unit changes values only for a prompt whose last unit holds more than 512 rows
+and ends 1 to 47 rows past a multiple of 512 (517 ids, 2,565 ids): those rows ran as a unit of their own, on the
+row-at-a-time attention (at 2 to 8 rows on BF16 products too), and now run with the rest of their unit, on the tensor-core
+attention and FP4 products. Every other prompt gives the values units of 512 give, bit for bit.
+`BLOOMERY_PASS_MLP=fused` rounds the rows of the down product to FP4
 under a power of two where `split` takes each row's largest scale, so a prompt's first token and the cache it leaves differ
 slightly between the two words. Each word stands about as far from the exact rows as the other: over 54 documents of 512 to
 16,384 prompt ids, the mean KL divergence from the exact rows is 0.0063 nat for `fused` and 0.0061 for `split`, a paired
@@ -1476,7 +1481,8 @@ The fused launch keeps no gate and up rows in the card's memory, so its 2,048-ro
 runs every one of these as separate launches over units of 512 rows.
 
 The load line names them (`proj_act=fp4 pass_attn=tiles pass_mlp=fused pass_join=fused`, and `pass_rows=2048`), with the
-reason after a word the load fell back to (`proj_act=q8 proj_act_why=projections-not-nvfp4`).
+reason after a word the load fell back to (`proj_act=q8 proj_act_why=projections-not-nvfp4`,
+`pass_mlp=split pass_mlp_why=integrated-card`).
 What the first two change in speed and quality is measured, on an RTX 5090 only, in [`numbers.md`](numbers.md#muse-glimmer-15-the-prompt-pass-on-the-tensor-cores-main-after-0413).
 For 8-bit projection rows and the attention a decode step runs, set `BLOOMERY_PROJ_ACT=q8 BLOOMERY_PASS_ATTN=rows`;
 `BLOOMERY_PROJ_ACT=q8` alone keeps the faster attention, whose rounding the quality check could not see.

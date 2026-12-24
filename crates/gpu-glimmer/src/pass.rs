@@ -8,7 +8,7 @@
 //! one-column launch bit for bit. The attention projections take the by-name gemv up to [`BY_NAME_COLS`] rows (their
 //! fastest arm there) and their wide arm past it, under their own switch either way.
 //!
-//! The pass's buffers are made once ([`attach`]) and counted before the plan by [`pass_bytes`],
+//! The pass's buffers are made once ([`attach_shaped`]) and counted before the plan by [`pass_bytes_of`],
 //! the plan's prompt reserve; a load refuses a pass the reserve does not hold, by that count
 //! before the first buffer is made and again by the buffers made. A call refuses every id past
 //! the vocabulary before its first unit runs, so a refused call leaves the stores as it found
@@ -56,7 +56,8 @@ pub const PASS_ROWS_MAX: usize = 4 * PASS_ROWS;
 const PART_ROWS: usize = 64;
 
 /// How a load's prompt pass is made: the rows a unit holds and the arm of its dense block, which says what a unit wider than
-/// [`PASS_ROWS`] holds of the gate, up and SwiGLU rows.
+/// [`PASS_ROWS`] holds of the gate, up and SwiGLU rows. These are the counts asked for, the plan's; a load cuts the unit to
+/// its context ([`PassShape::held`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PassShape {
     /// The rows a unit holds: 1 to [`PASS_ROWS_MAX`].
@@ -73,28 +74,57 @@ impl PassShape {
     };
 
     /// The shape a load of `inputs` serves, a named `rows` or `dense` as given. Unset: the fused launch where the build and
-    /// every dense block take it ([`fused_fits`]), else the split ones; and [`PASS_ROWS_MAX`] rows a unit beside a fused arm,
-    /// which holds no gate and up rows of them, else [`PASS_ROWS`].
+    /// every dense block take it ([`fused_why_not`]) and the card is not an integrated one ([`fused_unset`]), else the split
+    /// ones; and [`PASS_ROWS_MAX`] rows a unit beside a fused arm, which holds no gate and up rows of them, else
+    /// [`PASS_ROWS`], as on an integrated card.
     pub fn served(
         inputs: &PlanInputs,
         rows: Option<usize>,
         dense: Option<DenseArm>,
     ) -> Result<PassShape, GpuError> {
-        let dense = match dense {
-            Some(arm) => arm,
-            None if fused_fits(inputs)? => DenseArm::Fused(BlockOrder::Rows),
-            None => DenseArm::Split,
-        };
-        let rows = rows.unwrap_or(match dense {
-            DenseArm::Split => PASS_ROWS,
-            DenseArm::Fused(_) => PASS_ROWS_MAX,
+        Ok(PassShape::served_on(
+            fused_why_not(inputs)?.is_none(),
+            device_integrated()?,
+            rows,
+            dense,
+        ))
+    }
+
+    /// [`PassShape::served`]'s rule, for a load whose dense blocks all take the fused launch or not (`fits`) on a card that
+    /// is integrated or not.
+    fn served_on(
+        fits: bool,
+        integrated: bool,
+        rows: Option<usize>,
+        dense: Option<DenseArm>,
+    ) -> PassShape {
+        let dense = dense.unwrap_or(if fits && fused_unset(integrated) {
+            DenseArm::Fused(BlockOrder::Rows)
+        } else {
+            DenseArm::Split
         });
-        Ok(PassShape { rows, dense })
+        let rows = rows.unwrap_or(match dense {
+            DenseArm::Fused(_) if fused_unset(integrated) => PASS_ROWS_MAX,
+            _ => PASS_ROWS,
+        });
+        PassShape { rows, dense }
+    }
+
+    /// What a pass of this shape holds with its unit cut to `most` rows: the asked shape's gate and up rows and partial
+    /// rows, each capped at the unit's. The cut unit's counts are never above the asked shape's, so no context needs more
+    /// than the reserve the plan counts for the asked shape.
+    fn held(self, most: usize) -> Held {
+        let rows = self.rows.min(most);
+        Held {
+            rows,
+            ff_rows: self.ff_rows().min(rows),
+            part_rows: self.part_rows().min(rows),
+        }
     }
 
     /// The gate, up and SwiGLU rows held: the unit's, or the narrow arms' alone where a wider unit's dense blocks run the
     /// fused launch, which writes none of them. They are the pass's widest rows.
-    pub(crate) fn ff_rows(self) -> usize {
+    fn ff_rows(self) -> usize {
         if self.rows > PASS_ROWS && self.dense != DenseArm::Split {
             BY_NAME_COLS
         } else {
@@ -112,18 +142,52 @@ impl PassShape {
     }
 }
 
-/// Whether every dense block of `inputs` can run its gate and up in one launch ([`DenseArm::Fused`]) on this build: NVFP4 at
-/// every site of it and a width the launch takes. [`FfnWide`] reads the same off the loaded sites.
-fn fused_fits(inputs: &PlanInputs) -> Result<bool, GpuError> {
-    let ff = Geometry::of(inputs)?.ff;
-    Ok(bloomery_gpu::NATIVE_FP4
-        && Gemm32Kernels::gate_up_fused_takes(ff, BlockOrder::Rows)
-        && inputs
-            .model
-            .tensors
-            .iter()
-            .filter(|t| t.role == Role::DenseFfn)
-            .all(|t| inputs.model.card_format(t) == Some(CardFormat::Nvfp4Planes)))
+/// The rows a pass's buffers hold: its unit's, and of those the gate and up rows and the attention's partial rows
+/// ([`PassShape::held`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    rows: usize,
+    ff_rows: usize,
+    part_rows: usize,
+}
+
+/// Whether an unset prompt-pass lever takes its fused arm on a card of this kind: one with its own memory does. An
+/// integrated one (`CU_DEVICE_ATTRIBUTE_INTEGRATED`, GB10's unified memory) keeps the split launches, [`PASS_ROWS`] rows a
+/// unit and split joins, no fused arm having been run on one. The one rule of the three words: `BLOOMERY_PASS_MLP` and
+/// `BLOOMERY_PASS_ROWS` ([`PassShape::served`]) and `BLOOMERY_PASS_JOIN` ([`crate::body::set_prompt_arms`]).
+pub(crate) const fn fused_unset(integrated: bool) -> bool {
+    !integrated
+}
+
+/// Whether device 0 is an integrated card. A machine with one has no other device (GB10, Jetson), so it says the same of
+/// whichever card a load picks.
+fn device_integrated() -> Result<bool, GpuError> {
+    bloomery_gpu::device_integrated(0)
+}
+
+/// Why the dense blocks of `inputs` cannot run their gate and up in one launch ([`DenseArm::Fused`]) on this build, one word:
+/// no native FP4 product, a dense site that is not NVFP4, or a width the launch does not take. `None` where they can.
+/// [`FfnWide`] reads the same off the loaded sites.
+fn fused_why_not(inputs: &PlanInputs) -> Result<Option<&'static str>, GpuError> {
+    let g = Geometry::of(inputs)?;
+    Ok(if !bloomery_gpu::NATIVE_FP4 {
+        Some("no-fp4-product")
+    } else if !g.nvfp4_dense {
+        Some("dense-not-nvfp4")
+    } else if !Gemm32Kernels::gate_up_fused_takes(g.ff, BlockOrder::Rows) {
+        Some("ff-width")
+    } else {
+        None
+    })
+}
+
+/// Why an unset `BLOOMERY_PASS_MLP` of a load of `inputs` runs `split`, one word; `None` where it runs `fused`: the device
+/// kind ([`fused_unset`]) or what the dense blocks lack ([`fused_why_not`]).
+pub fn dense_fallback(inputs: &PlanInputs) -> Result<Option<&'static str>, GpuError> {
+    Ok(match fused_why_not(inputs)? {
+        None if !fused_unset(device_integrated()?) => Some("integrated-card"),
+        why => why,
+    })
 }
 
 /// The widths the pass's buffers are made of, read off the description.
@@ -133,6 +197,8 @@ struct Geometry {
     heads: usize,
     kv: usize,
     segments: usize,
+    /// Whether every dense site is NVFP4: the fused launch's output columns are held only then.
+    nvfp4_dense: bool,
 }
 
 impl Geometry {
@@ -168,17 +234,27 @@ impl Geometry {
             heads,
             kv,
             segments,
+            nvfp4_dense: inputs
+                .model
+                .tensors
+                .iter()
+                .filter(|t| t.role == Role::DenseFfn)
+                .all(|t| inputs.model.card_format(t) == Some(CardFormat::Nvfp4Planes)),
         })
     }
 
-    /// The device bytes the pass makes for units of `rows` rows, at most: the unit's rows and the
+    /// The device bytes the pass makes for what `held` holds, at most: the unit's rows and the
     /// dense block's, the attention's scratch with every activation form a site may read (the
     /// scratch holds those its sites read) and its gemv arm for walks of up to `rows` or
     /// `BY_NAME_COLS` rows, the by-name forms of the two input widths at four bytes a value for
     /// each column count `1 ..= BY_NAME_COLS` with the staging of the widest output, and the dense
     /// block's wide arm: its one-expert table and every form a site may read of the two input widths.
-    fn bytes(&self, shape_of: PassShape) -> Result<u64, GpuError> {
-        let (rows, ff_rows) = (shape_of.rows, shape_of.ff_rows());
+    fn bytes(&self, held: Held) -> Result<u64, GpuError> {
+        let Held {
+            rows,
+            ff_rows,
+            part_rows,
+        } = held;
         let every = Forms {
             q128: true,
             q32: true,
@@ -195,7 +271,7 @@ impl Geometry {
             gate: true,
         };
         let attention = head128
-            .bytes_parts(rows as u64, shape_of.part_rows() as u64)
+            .bytes_parts(rows as u64, part_rows as u64)
             .and_then(|n| n.checked_add(head128.narrow_bytes(rows.min(BY_NAME_COLS) as u64)?))
             .ok_or_else(|| shape("the attention scratch's bytes overflow"))?;
         let (h, f) = (self.hidden, self.ff);
@@ -205,8 +281,9 @@ impl Geometry {
         let r = rows as u64;
         // The wide arm's W4A16 BF16 stage (`FfnWide::stage_words`).
         let stage = FfnWide::stage_words(rows, (h, f)) * size_of::<f32>();
-        // The fused gate and up launch's columns beside the split arm's forms.
-        let fused = if bloomery_gpu::NATIVE_FP4 {
+        // The fused gate and up launch's columns beside the split arm's forms, held where [`FfnWide::new`] makes them.
+        let fused = if self.nvfp4_dense && Gemm32Kernels::gate_up_fused_takes(f, BlockOrder::Tiles)
+        {
             r * gate_up_fp4_col_bytes(f as u64)
         } else {
             0
@@ -221,26 +298,8 @@ impl Geometry {
     }
 }
 
-/// The device bytes [`attach`] makes for a load of `inputs` with units of up to `rows` rows (at
-/// most [`PASS_ROWS`]): the plan's prompt reserve for a load that runs the pass
-/// (`PlanInputs::with_prompt_reserve`). Refused by name: `rows` outside `1 ..= PASS_ROWS` and the
-/// description refusals of the pass's widths.
-pub fn pass_bytes(inputs: &PlanInputs, rows: usize) -> Result<u64, GpuError> {
-    if !(1..=PASS_ROWS).contains(&rows) {
-        return Err(shape(format!(
-            "a pass of {rows} rows a unit; a unit holds 1 to {PASS_ROWS}"
-        )));
-    }
-    pass_bytes_of(
-        inputs,
-        PassShape {
-            rows,
-            ..PassShape::SPLIT
-        },
-    )
-}
-
-/// [`pass_bytes`] of a pass made as `shape_of` says ([`attach_shaped`]), of 1 to [`PASS_ROWS_MAX`] rows a unit.
+/// The device bytes of a pass made as `shape_of` says ([`attach_shaped`]), its rows uncut: the plan's prompt reserve
+/// (`PlanInputs::with_prompt_reserve`), of 1 to [`PASS_ROWS_MAX`] rows a unit.
 pub fn pass_bytes_of(inputs: &PlanInputs, shape_of: PassShape) -> Result<u64, GpuError> {
     if !(1..=PASS_ROWS_MAX).contains(&shape_of.rows) {
         return Err(shape(format!(
@@ -248,13 +307,13 @@ pub fn pass_bytes_of(inputs: &PlanInputs, shape_of: PassShape) -> Result<u64, Gp
             shape_of.rows
         )));
     }
-    Geometry::of(inputs)?.bytes(shape_of)
+    Geometry::of(inputs)?.bytes(shape_of.held(shape_of.rows))
 }
 
 /// The rows a unit of the pass of a load of `inputs` at `ctx` positions holds, made of at most `most` ([`PassShape::rows`]):
-/// past [`PASS_ROWS`] `most` or the context, else `most`, or fewer where a layer's store keeps a shorter chunk (a window layer's ring, the reach it takes
-/// back below its written end; a ring as long as its context, a plane) or the context is
-/// shorter. [`attach`] reads this rule off the load's bindings (`Binding::chunk_rows`); this is
+/// past [`PASS_ROWS`] `most` or the context, else `most`, or fewer where a layer's store keeps a shorter chunk (a window
+/// layer's ring, the reach it takes back below its written end; a ring as long as its context, a plane) or the context is
+/// shorter. [`attach_shaped`] reads this rule off the load's bindings (`Binding::chunk_rows`); this is
 /// it before any load, for the record a serving run prints of the pass its load will make.
 #[must_use]
 pub fn unit_rows(inputs: &PlanInputs, most: usize, ctx: usize) -> usize {
@@ -286,6 +345,8 @@ pub fn unit_rows(inputs: &PlanInputs, most: usize, ctx: usize) -> usize {
 /// columns, and the ids' host stage.
 pub struct Pass {
     pub(crate) rows: usize,
+    /// The gate, up and SwiGLU rows the buffers hold ([`Held::ff_rows`]).
+    pub(crate) ff_rows: usize,
     pub(crate) b: Bufs,
     pub(crate) by: ByName,
     pub(crate) wide: FfnWide,
@@ -300,7 +361,7 @@ impl Pass {
     pub fn rows(&self) -> usize {
         self.rows
     }
-    /// How the pass was made, its rows cut to the load's.
+    /// How the pass was asked for, its rows cut to the load's.
     #[must_use]
     pub fn shape(&self) -> PassShape {
         self.shape
@@ -310,30 +371,25 @@ impl Pass {
     pub fn bytes(&self) -> usize {
         self.b.bytes() + self.by.bytes() + self.wide.bytes()
     }
-    /// The bytes [`pass_bytes`] counted for the pass's rows.
+    /// The bytes counted for what the pass holds, before the first buffer.
     #[must_use]
     pub fn planned(&self) -> u64 {
         self.planned
     }
 }
 
-/// Make the load's prompt pass over `inputs`' description, the buffers counted against the plan's
-/// reserve (`PlanInputs::prompt_reserve`) before the first is made and after. Refused by name: a
-/// second pass on one load, a description whose widths the load's do not match, and a reserve the
-/// pass does not fit. The pass is [`PassShape::SPLIT`]'s.
-pub fn attach(m: &mut GlimmerModel, inputs: &PlanInputs) -> Result<(), GpuError> {
-    attach_shaped(m, inputs, PassShape::SPLIT)
-}
-
-/// [`attach`] of a pass made as `shape_of` says, its dense block starting at the shape's arm. Refused by name besides: rows
-/// outside 1 to [`PASS_ROWS_MAX`], a unit wider than [`PASS_ROWS`] on a load with host layers (their page holds
+/// Make the load's prompt pass over `inputs`' description as `shape_of` says, its dense block starting at the shape's arm,
+/// the buffers counted against the plan's reserve (`PlanInputs::prompt_reserve`) before the first is made and after. The
+/// unit is cut to the load's context, and to the least chunk a layer's ring keeps where it is no wider than [`PASS_ROWS`].
+/// Refused by name: a second pass on one load, a description whose widths the load's do not match, a reserve the pass does
+/// not fit, rows outside 1 to [`PASS_ROWS_MAX`], a unit wider than [`PASS_ROWS`] on a load with host layers (their page holds
 /// [`PASS_ROWS`]), and an arm the load cannot run.
 pub fn attach_shaped(
     m: &mut GlimmerModel,
     inputs: &PlanInputs,
     shape_of: PassShape,
 ) -> Result<(), GpuError> {
-    const WHAT_A: &str = "glimmer::pass::attach";
+    const WHAT_A: &str = "glimmer::pass::attach_shaped";
     const PARTS: &str = "a unit's rows, the dense block's rows, the attention scratch, the by-name forms and the \
          dense block's wide arm";
     let (gpu, w, body) = m.body_parts(WHAT_A)?;
@@ -371,12 +427,13 @@ pub fn attach_shaped(
     } else {
         shape_of.rows.min(chunk)
     };
+    let held = shape_of.held(most.min(body.ctx));
     let shape_of = PassShape {
-        rows: most.min(body.ctx),
+        rows: held.rows,
         ..shape_of
     };
-    let rows = shape_of.rows;
-    let planned = g.bytes(shape_of)?;
+    let rows = held.rows;
+    let planned = g.bytes(held)?;
     // The plan's reserve against the count, before the first buffer is made: on a card with no
     // room the driver's own refusal would come first otherwise, and name no reserve. The check
     // after the buffers are made is the measured one.
@@ -385,20 +442,21 @@ pub fn attach_shaped(
         "prompt pass buffers",
         inputs.prompt_reserve,
         planned,
-        &format!("{PARTS}, as pass_bytes counts them before the first is made"),
+        &format!("{PARTS}, as pass_bytes_of counts them before the first is made"),
     )?;
     let sites = body
         .layers
         .iter()
         .flat_map(|l| l.sites.iter())
         .map(String::as_str);
-    let ff_rows = shape_of.ff_rows();
+    let ff_rows = held.ff_rows;
     let pass = Pass {
         rows,
+        ff_rows,
         b: Bufs::shaped(
             gpu,
             &body.bindings,
-            (rows, ff_rows, shape_of.part_rows()),
+            (rows, ff_rows, held.part_rows),
             (body.hidden, body.ff),
         )?,
         by: ByName::for_sites(gpu, w, sites, BY_NAME_COLS)?,
@@ -462,7 +520,7 @@ fn prompt_with(
     let body = m.body(CALL)?;
     let rows = body.pass.as_ref().map(Pass::rows).ok_or(GpuError::State {
         what: CALL,
-        missing: "the load's prompt pass (pass::attach)",
+        missing: "the load's prompt pass (pass::attach_shaped)",
     })?;
     refuse_past_vocab(body.vocab, ids, "unit")?;
     let start = m.pos();
@@ -474,7 +532,7 @@ fn prompt_with(
         body.run_host(gpu.stream(), ids, at, HostRows::Unit)?;
         let mut pass = body.pass.take().ok_or(GpuError::State {
             what: CALL,
-            missing: "the load's prompt pass (pass::attach)",
+            missing: "the load's prompt pass (pass::attach_shaped)",
         })?;
         upload_on(gpu.stream(), &mut pass, (ids, at))?;
         let r = walk_unit(
@@ -495,14 +553,22 @@ fn prompt_with(
             // go to the sink, the earlier ones are left.
             let from = (start + n).saturating_sub(u32::try_from(*window).unwrap_or(u32::MAX));
             let skip = from.saturating_sub(at).min(m);
-            if skip < m {
-                let rows = body.read_taps(gpu, skip as usize, (m - skip) as usize)?;
-                (**sink)(at + skip, rows)?;
+            // [`PASS_ROWS`] rows a call, so the pinned read buffer and its host copy are the common batch's whatever the unit.
+            for (first, count) in chunks(skip as usize, m as usize, PASS_ROWS) {
+                let rows = body.read_taps(gpu, first, count)?;
+                (**sink)(at + first as u32, rows)?;
             }
         }
         Ok(())
     })?;
     token.ok_or_else(|| shape("a prompt pass that read no token"))
+}
+
+/// The `(first, count)` of the chunks of at most `most` rows that cover `from .. to`.
+fn chunks(from: usize, to: usize, most: usize) -> impl Iterator<Item = (usize, usize)> {
+    (from..to)
+        .step_by(most)
+        .map(move |first| (first, (to - first).min(most)))
 }
 
 /// A unit's `ids` at positions `at ..` into the pass's id and position words: host work, never
@@ -553,10 +619,10 @@ pub(crate) fn walk_unit(
     let joins = body.join_fused && wide;
     if wide {
         p.wide.fill(gpu, m)?;
-    } else if m > p.shape.ff_rows() {
+    } else if m > p.ff_rows {
         return Err(shape(format!(
             "a unit of {m} rows held to the step's arms (set_rows_exact) on a pass whose gate and up rows hold {}",
-            p.shape.ff_rows()
+            p.ff_rows
         )));
     }
     let GlimmerBody {
@@ -625,4 +691,115 @@ pub(crate) fn walk_unit(
         head.enqueue_softcapped(gpu, w, body.epilogue)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Muse Glimmer 1.5's widths with the attention's partial segments of its full-attention layers.
+    fn glimmer() -> Geometry {
+        Geometry {
+            hidden: 6656,
+            ff: 19968,
+            heads: 32,
+            kv: 2,
+            segments: window_segments(0).max(window_segments(2048)),
+            nvfp4_dense: true,
+        }
+    }
+
+    const SHAPES: [PassShape; 6] = [
+        PassShape::SPLIT,
+        PassShape {
+            rows: 512,
+            dense: DenseArm::Fused(BlockOrder::Rows),
+        },
+        PassShape {
+            rows: 1024,
+            dense: DenseArm::Split,
+        },
+        PassShape {
+            rows: 1024,
+            dense: DenseArm::Fused(BlockOrder::Rows),
+        },
+        PassShape {
+            rows: PASS_ROWS_MAX,
+            dense: DenseArm::Split,
+        },
+        PassShape {
+            rows: PASS_ROWS_MAX,
+            dense: DenseArm::Fused(BlockOrder::Rows),
+        },
+    ];
+
+    /// A unit cut to a context never needs more than the reserve the plan counts for the asked shape
+    /// ([`pass_bytes_of`]): every context from 1 to past the widest unit.
+    #[test]
+    fn a_cut_unit_fits_the_reserve_of_the_asked_shape() {
+        let g = glimmer();
+        for shape_of in SHAPES {
+            let reserve = g.bytes(shape_of.held(shape_of.rows)).expect("the reserve");
+            for ctx in 1..=PASS_ROWS_MAX {
+                let held = shape_of.held(ctx);
+                assert_eq!(held.rows, shape_of.rows.min(ctx), "{shape_of:?} at {ctx}");
+                let bytes = g.bytes(held).expect("the cut pass");
+                assert!(
+                    bytes <= reserve,
+                    "{shape_of:?} at {ctx} positions holds {held:?}: {bytes} bytes, the reserve {reserve}"
+                );
+            }
+        }
+    }
+
+    /// The fused gate and up launch's columns are counted where the dense sites are NVFP4, else not at all.
+    #[test]
+    fn the_fused_columns_are_counted_for_nvfp4_sites_alone() {
+        let (nvfp4, other) = (
+            glimmer(),
+            Geometry {
+                nvfp4_dense: false,
+                ..glimmer()
+            },
+        );
+        let held = PassShape::SPLIT.held(PASS_ROWS);
+        let want = if Gemm32Kernels::gate_up_fused_takes(nvfp4.ff, BlockOrder::Tiles) {
+            PASS_ROWS as u64 * gate_up_fp4_col_bytes(nvfp4.ff as u64)
+        } else {
+            0
+        };
+        assert_eq!(
+            nvfp4.bytes(held).expect("nvfp4") - other.bytes(held).expect("other"),
+            want
+        );
+    }
+
+    /// The three unset words on each kind of card ([`fused_unset`]): an integrated one keeps the split launches, 512 rows and
+    /// (in `set_prompt_arms`) split joins; a named word or count is taken as given on either.
+    #[test]
+    fn an_integrated_card_keeps_the_unset_words_as_they_were() {
+        let fused = DenseArm::Fused(BlockOrder::Rows);
+        let served =
+            |fits, integrated, rows, dense| PassShape::served_on(fits, integrated, rows, dense);
+        let shape = |rows, dense| PassShape { rows, dense };
+        assert_eq!(served(true, false, None, None), shape(PASS_ROWS_MAX, fused));
+        assert_eq!(served(true, true, None, None), PassShape::SPLIT);
+        assert_eq!(served(false, false, None, None), PassShape::SPLIT);
+        assert_eq!(
+            served(true, true, None, Some(fused)),
+            shape(PASS_ROWS, fused)
+        );
+        assert_eq!(
+            served(true, true, Some(PASS_ROWS_MAX), Some(fused)),
+            shape(PASS_ROWS_MAX, fused)
+        );
+        assert!(fused_unset(false) && !fused_unset(true));
+    }
+
+    #[test]
+    fn a_tapped_unit_is_handed_over_a_batch_at_a_time() {
+        let got: Vec<_> = chunks(3, 1030, PASS_ROWS).collect();
+        assert_eq!(got, [(3, 512), (515, 512), (1027, 3)]);
+        assert_eq!(chunks(5, 5, PASS_ROWS).count(), 0);
+    }
 }

@@ -29,7 +29,7 @@
 //!   sequence's, while plain and `BLOOMERY_DRAFT=lookup` serve every resident slot).
 //! - The prompt is the body's pass ([`bloomery_gpu_glimmer::pass`]), under `BLOOMERY_PREFILL` as
 //!   `generate` reads it: unset or `batch`, the bytes of the pass ([`shape_of`]) are the plan's
-//!   prompt reserve ([`bloomery_gpu_glimmer::prefill_inputs`]), so the context is chosen on a plan
+//!   prompt reserve ([`bloomery_gpu_glimmer::prefill_inputs_shaped`]), so the context is chosen on a plan
 //!   that holds them; `steps`, one decode step an id and no reserve. The `prompt_pass` record or the
 //!   line `prompt steps: BLOOMERY_PREFILL=steps` says which.
 //! - A prompt call ends on its last id: the pass (the steps feed alike) leaves the stores and the
@@ -77,10 +77,10 @@ use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::{GateError, llama_launch};
 use bloomery_gpu_glimmer::pass::Pass;
 use bloomery_gpu_glimmer::{
-    GlimmerBody, GlimmerSeq, HostHead, HostSeq, HostShape, PassShape, PrefillMode, VERIFY_ROWS,
-    attach_host, attach_pass_shaped, attach_stream, pass_shape, prefill_inputs_shaped,
-    prefill_mode, prompt, seq_bytes, seq_mark, seq_prompt_end, seq_resume, seq_resume_prefix,
-    seq_save, set_draft_taps, set_prompt_arms, stream_bytes, unit_rows,
+    GlimmerBody, GlimmerSeq, HostHead, HostSeq, HostShape, PASS_ROWS, PassShape, PrefillMode,
+    VERIFY_ROWS, attach_host, attach_pass_shaped, attach_stream, dense_fallback, pass_shape,
+    prefill_inputs_shaped, prefill_mode, prompt, seq_bytes, seq_mark, seq_prompt_end, seq_resume,
+    seq_resume_prefix, seq_save, set_draft_taps, set_prompt_arms, stream_bytes, unit_rows,
 };
 use bloomery_levers::{Levers, ResidencyPick};
 use gguf::Split;
@@ -294,8 +294,9 @@ fn shape_of(inputs: &PlanInputs<<Glimmer as Tiered>::H>) -> Result<PassShape, Ga
 }
 
 /// Refuse `BLOOMERY_PREFILL=steps` beside a lever that needs the prompt pass: a draft, whose verify pass walks the pass's
-/// buffers, a named `BLOOMERY_PASS_ROWS`, `BLOOMERY_PASS_MLP` or `BLOOMERY_PASS_JOIN=fused`, and a named `BLOOMERY_PROJ_ACT=fp4` or `BLOOMERY_PASS_ATTN=tiles`, which only a pass's units read (unset, both
-/// levers fall back to the steps' arms).
+/// buffers, a named `BLOOMERY_PASS_ROWS`, `BLOOMERY_PASS_MLP` or `BLOOMERY_PASS_JOIN` (any word), and a named
+/// `BLOOMERY_PROJ_ACT=fp4` or `BLOOMERY_PASS_ATTN=tiles`, which only a pass's units read (unset, both levers fall back to the
+/// steps' arms).
 fn refuse_beside_steps() -> Result<(), GateError> {
     let levers = Levers::from_env().map_err(|e| e.to_string())?;
     if prefill_mode(&levers)? != PrefillMode::Steps {
@@ -310,10 +311,10 @@ fn refuse_beside_steps() -> Result<(), GateError> {
     }
     if levers.pass_rows().is_some()
         || levers.pass_mlp().is_some()
-        || levers.pass_join_fused() == Some(true)
+        || levers.pass_join_fused().is_some()
     {
         return Err(
-            "BLOOMERY_PREFILL=steps with BLOOMERY_PASS_ROWS, BLOOMERY_PASS_MLP or BLOOMERY_PASS_JOIN=fused: they shape \
+            "BLOOMERY_PREFILL=steps with BLOOMERY_PASS_ROWS, BLOOMERY_PASS_MLP or BLOOMERY_PASS_JOIN: they shape \
              the prompt pass, which this load makes none of; serve BLOOMERY_PREFILL=batch (default) or unset them"
                 .into(),
         );
@@ -444,6 +445,11 @@ impl Glimmer {
             levers.pass_attn_tiles(),
             levers.pass_join_fused(),
         )?;
+        // Why an unset `BLOOMERY_PASS_MLP` runs `split`, one word for the load line.
+        let mlp_why = match levers.pass_mlp() {
+            None => dense_fallback(&inputs)?,
+            Some(_) => None,
+        };
         // Open the DFlash2 draft and arm the target's feature taps BEFORE capturing the step graph
         // so the captured step and verify graphs record the tap copies.
         let dspark = match a.draft {
@@ -559,9 +565,11 @@ impl Glimmer {
                 if let Some(why) = arms.tiles_fallback {
                     r = r.w("pass_attn_why", why);
                 }
-                r = r
-                    .w("pass_mlp", shape.dense.word())
-                    .w("pass_join", arms.pass_join());
+                r = r.w("pass_mlp", shape.dense.word());
+                if let Some(why) = mlp_why {
+                    r = r.w("pass_mlp_why", why);
+                }
+                r = r.w("pass_join", arms.pass_join());
                 match arms.join_fallback {
                     Some(why) => r.w("pass_join_why", why),
                     None => r,
@@ -945,12 +953,20 @@ impl Tiered for Glimmer {
     }
 
     /// The DFlash2 draft's card bytes beside `path` (`$BLOOMERY_DSPARK_MODEL`: a GGUF file or an
-    /// NVFP4 assistant folder), reserved on the stage card before the context is fitted.
-    fn dspark_bytes(path: &Path, _split: &Split) -> Result<DraftCardBytes, GateError> {
+    /// NVFP4 assistant folder), reserved on the stage card before the context is fitted, with the
+    /// target's taps a prompt unit wider than [`PASS_ROWS`] lays beyond them (`split`: the target).
+    fn dspark_bytes(path: &Path, split: &Split) -> Result<DraftCardBytes, GateError> {
         let dpath = dflash2_path()?;
-        let (_, bytes) = dflash2_open::reserve_path(&dpath, path.is_dir())?;
+        let (hp, bytes) = dflash2_open::reserve_path(&dpath, path.is_dir())?;
+        // The taps' buffer holds a unit's rows of every tapped layer (`set_draft_taps`); the draft's
+        // reserve was sized with [`PASS_ROWS`] of them, so the rows past that are counted here, from
+        // the pass's asked rows, a load cutting them to its context.
+        let past = shape_of(&Self::read(split)?)?
+            .rows
+            .saturating_sub(PASS_ROWS);
+        let taps = (past * hp.fc_in() * size_of::<f32>()) as u64;
         Ok(DraftCardBytes {
-            weights: bytes,
+            weights: bytes + taps,
             kv: 0,
             rounding: 0,
             scratch: 0,

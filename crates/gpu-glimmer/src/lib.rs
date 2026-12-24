@@ -28,12 +28,11 @@ pub use body::{
 };
 pub use host::{HostHead, HostSeq, HostShape, attach as attach_host};
 pub use pass::{
-    PASS_ROWS, PASS_ROWS_MAX, PassShape, attach as attach_pass,
-    attach_shaped as attach_pass_shaped, pass_bytes, pass_bytes_of, prompt_tapped, unit_rows,
+    PASS_ROWS, PASS_ROWS_MAX, PassShape, attach_shaped as attach_pass_shaped, dense_fallback,
+    pass_bytes_of, prompt_tapped, unit_rows,
 };
 pub use prefill::{
-    PrefillMode, pass_shape, prefill_inputs, prefill_inputs_shaped, prefill_mode, prompt,
-    prompt_steps,
+    PrefillMode, pass_shape, prefill_inputs_shaped, prefill_mode, prompt, prompt_steps,
 };
 pub use rows::{VERIFY_ROWS, draft_tap_width, draft_taps, set_draft_taps};
 pub use seq::{

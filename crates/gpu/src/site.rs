@@ -3014,7 +3014,7 @@ fn gate_up_fused(
             }
             _ => Err(GpuError::tensor(WHAT, name, "an NVFP4 weight")),
         },
-        _ => Err(GpuError::shape(
+        SiteWeight::Part { .. } => Err(GpuError::shape(
             WHAT,
             format!("{} is {ty}, not a resident NVFP4 weight", src.name()),
         )),

@@ -2489,6 +2489,12 @@ fn raw_device_integrated(dev: cuda_core::sys::CUdevice) -> Result<bool, GpuError
     Ok(integrated != 0)
 }
 
+/// Whether the visible device at `ordinal` is an integrated card ([`raw_device_integrated`]: GB10, Jetson), asked of the
+/// driver without a context. Load-time only.
+pub fn device_integrated(ordinal: usize) -> Result<bool, GpuError> {
+    raw_device_integrated(cuda_core::Device::new(ordinal)?.cu_device())
+}
+
 /// Device `dev`'s compute capability, `(major, minor)`, asked of the driver
 /// without a context.
 fn raw_device_compute_capability(dev: cuda_core::sys::CUdevice) -> Result<(u32, u32), GpuError> {

@@ -28,7 +28,8 @@ decide-above: fused is off unset, the wider units and the joined norms stay on; 
 #   against split      KLD 0.0077 +- 0.0007   top-1 97.22 +- 0.22 %   PPL ratio 1.0005 [0.9967..1.0044]     code 0.0119, English 0.0063, Korean 0.0049
 #   against exact      split 0.0061 +- 0.0005, 97.55 %, 1.0044 [1.0008..1.0081]     mlp 0.0063 +- 0.0005, 97.51 %, 1.0050 [1.0015..1.0084]
 #                      paired, mlp - split +0.00015 +- 0.00031 [-0.00047..+0.00077], larger on 29 of 54 documents
-#   the binary's unset arm, fused with 2,048-row units and joined norms, equals mlp on every document: the wider unit and the joined norm move nothing.
+#   the binary's unset arm, fused with 2,048-row units and joined norms, equals mlp on every document: on these, of whole multiples of 512 ids, the wider unit
+#   and the joined norm move nothing (a prompt ending 1 to 47 rows past one, inside a unit of more than 512, moves those rows: tail_517).
 #   the same pair by kind, 18 documents each, mean KLD against exact, mlp - split:
 #                      code    -0.00020 +- 0.00077 [-0.00182..+0.00141], larger on 6 of 18
 #                      English +0.00005 +- 0.00024 [-0.00046..+0.00055], larger on 11 of 18

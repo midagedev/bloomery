@@ -1,9 +1,9 @@
-//! The prompt walk: on a load with the prompt pass ([`crate::pass::attach`]) the prompt's ids as
+//! The prompt walk: on a load with the prompt pass ([`crate::pass::attach_shaped`]) the prompt's ids as
 //! units of the pass's rows ([`crate::pass::prompt`]); on a load without it the ids one step each,
 //! the captured step's chain, from the model's position ([`prompt_steps`]: the last row's logits
 //! are the step's and every store row is what the steps write). Which of the two a load takes is
 //! [`PrefillMode`]'s (`BLOOMERY_PREFILL`, [`prefill_mode`]): a load that feeds in batches plans
-//! the pass's bytes as its prompt reserve ([`prefill_inputs`]) and takes [`crate::pass::attach`].
+//! the pass's bytes as its prompt reserve ([`prefill_inputs_shaped`]) and takes [`crate::pass::attach_shaped`].
 
 use bloomery_gpu::GpuError;
 use bloomery_gpu::gemm::BlockOrder;
@@ -11,7 +11,7 @@ use bloomery_levers::{Levers, PassMlp};
 use model::arch::glimmer::place::PlanInputs;
 
 use crate::body::{GlimmerModel, WHAT, shape};
-use crate::pass::{PassShape, pass_bytes, pass_bytes_of};
+use crate::pass::{PassShape, pass_bytes_of};
 use crate::wide::DenseArm;
 
 pub use runtime::prompt::PrefillMode;
@@ -53,7 +53,7 @@ pub(crate) fn refuse_past_vocab(vocab: usize, ids: &[u32], launch: &str) -> Resu
 }
 
 /// How a load feeds its prompt, as `levers` read `BLOOMERY_PREFILL` (`Levers::prefill`; unset is
-/// `batch`): the feed [`prefill_inputs`] plans for. Refused by name for a word that is neither
+/// `batch`): the feed [`prefill_inputs_shaped`] plans for. Refused by name for a word that is neither
 /// feed's.
 pub fn prefill_mode(levers: &Levers) -> Result<PrefillMode, GpuError> {
     PrefillMode::from_name(levers.prefill()).ok_or_else(|| {
@@ -75,24 +75,9 @@ pub fn pass_shape(levers: &Levers, inputs: &PlanInputs) -> Result<PassShape, Gpu
     PassShape::served(inputs, levers.pass_rows(), dense)
 }
 
-/// `inputs` as a load that feeds its prompt as `prefill` plans with: under
-/// [`PrefillMode::Batch`] the pass's bytes of units of up to `rows` rows ([`pass_bytes`]) are the
-/// plan's prompt reserve, and the load then makes the pass ([`crate::pass::attach`]); under
-/// [`PrefillMode::Steps`] the load makes none and the reserve is 0.
-pub fn prefill_inputs(
-    inputs: PlanInputs,
-    prefill: PrefillMode,
-    rows: usize,
-) -> Result<PlanInputs, GpuError> {
-    let reserve = match prefill {
-        PrefillMode::Batch => pass_bytes(&inputs, rows)?,
-        PrefillMode::Steps => 0,
-    };
-    Ok(inputs.with_prompt_reserve(reserve))
-}
-
 /// `inputs` as a load that makes its prompt pass as `shape_of` says plans with ([`crate::pass::attach_shaped`]): that pass's
-/// bytes ([`pass_bytes_of`]) are the plan's prompt reserve.
+/// bytes ([`pass_bytes_of`]) are the plan's prompt reserve. A load that steps its prompt ([`PrefillMode::Steps`]) plans with
+/// no reserve.
 pub fn prefill_inputs_shaped(
     inputs: PlanInputs,
     shape_of: PassShape,

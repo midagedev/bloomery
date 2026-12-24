@@ -183,8 +183,9 @@ impl Fixed<'_> {
         let (gpu, binding, layer) = (self.gpu, &self.bindings[l], &self.layers[l]);
         let m = walk.m;
         // SAFETY: `Fixed::embed` writes consecutive positions from `walk.at` and
-        // key counts `pos + 1`; `walk.m` fits one append-then-attend chunk of
-        // every layer's ring, and `walk.stores[l]` holds every retained position.
+        // key counts `pos + 1`; `walk.stores[l]` holds every retained position, and a
+        // walk longer than a layer's ring keeps is appended and attended in such
+        // chunks (`Binding::enqueue_attend`).
         unsafe {
             binding.enqueue_branch_bf16(
                 gpu,
@@ -289,9 +290,10 @@ impl Fixed<'_> {
         let (gpu, binding, layer) = (self.gpu, &self.bindings[l], &self.layers[l]);
         let m = walk.m;
         // The contract both arms below rest on: the rows' positions are consecutive from `at` and
-        // each key count is its position + 1 (the embedding lookup writes both); the unit fits one
-        // append-then-attend chunk of every layer (the pass's rows are the least chunk, the step's
-        // is one row) and the stores hold every earlier position the call continues from.
+        // each key count is its position + 1 (the embedding lookup writes both); a unit longer
+        // than a layer's ring keeps is appended and attended in chunks of it
+        // (`Binding::enqueue_attend`, whose chunk writes over no key a row of it reads; the step's
+        // unit is one row) and the stores hold every earlier position the call continues from.
         let staged = walk.taps.is_some();
         if !staged
             && self.joins
