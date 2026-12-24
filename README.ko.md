@@ -18,7 +18,7 @@
   <a href="#지원-모델">지원 모델</a> ·
   <a href="#설치">설치</a> ·
   <a href="#문서">문서</a> ·
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.14">v0.4.14</a>
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.15">v0.4.15</a>
 </p>
 
 ---
@@ -71,14 +71,15 @@ bloomery-serve --recommend --json
 
 ---
 
-## 현황 및 벤치마크 (0.4.14)
+## 현황 및 벤치마크 (0.4.15)
 
-**[v0.4.14](https://github.com/midagedev/bloomery/releases/tag/v0.4.14) 주요 변경** (RTX 5090, 600 W. 전후 비교는 같은 조건에서 연달아 잰 값입니다):
-- **DeepSeek-V4.1-Flash가 긴 프롬프트를 두 배 넘게 빨리 읽습니다.** 프롬프트에 필요한 expert를 프롬프트 전체에 한 번만 카드로 올립니다. 16K 프롬프트가 590 → **1,411 tok/s**가 되어 첫 토큰이 27.8초 대신 11.6초에 나옵니다. 8,192토큰부터 저절로 켜지며, 이런 프롬프트 바로 뒤의 생성은 조금 느려집니다([측정값](docs/numbers.md)).
-- **Muse Glimmer 1.5 `NVFP4`가 기본 설정에서 프롬프트를 두 배쯤 빨리 읽습니다**(4,096토큰: 3,390 → **7,310 tok/s**, 16,384토큰: 2,621 → **6,800**). `Q4_K` GGUF는 2,771 → 3,700입니다. NVFP4 쪽은 프롬프트를 더 거칠게 반올림합니다(perplexity +0.4 %, 16K 코드에서는 최대 +2.4 %). 예전 방식은 `BLOOMERY_PROJ_ACT=q8 BLOOMERY_PASS_ATTN=rows`로 돌아갑니다.
-- **Mistral 5 Nano가 기본으로 드래프트하고, 긴 프롬프트를 세 배 빨리 읽습니다.** 대화가 193.1 → **257.6 tok/s**, 구조화된 텍스트가 203.2 → **419.9**가 됐습니다. 3,737토큰 프롬프트는 드래프트 없이 2,351 → **7,161 tok/s**이고, 드래프트를 켠 기본 설정에서는 4,848토큰 프롬프트를 **7,357 tok/s**로 읽습니다.
-- **Qwen4-35B-A3B의 생성이 어떤 드래프트에서든 빨라졌습니다.** 드래프트 없이 16–17 %(대화 **283.8 tok/s**), 기본 MTP에서 6–9 %(구조화된 텍스트 **614.0**), DFlash 2에서 14–16 %(구조화된 텍스트 **977.3**. 0.4.13은 앞선 측정에서 688.7)입니다.
-- **카드에 다 들어가지 않는 Muse Glimmer GGUF도 돌아갑니다.** 앞쪽 층을 CPU에 두며(`--host-layers`, 저절로 정해짐), 이어지는 대화에서 프롬프트 전체를 다시 읽지 않습니다. [@arkady-emelyanov](https://github.com/arkady-emelyanov) 님의 기여입니다.
+**[v0.4.15](https://github.com/midagedev/bloomery/releases/tag/v0.4.15) 주요 변경** (RTX 5090, 600 W. 전후 비교는 같은 조건에서 연달아 잰 값입니다):
+- **Hy4.1-flash를 지원합니다**(`--model hy4`). Tencent 공식 GGUF와 커뮤니티 GGUF를 모두 열고, 도구 호출과 생각 모드를 씁니다. 이미지는 공식 파일에서 됩니다. 
+- **NemoChonk-Flash 422B가 RTX 5090 한 장과 시스템 메모리에서 돌아갑니다**(`--model mistral5`). 드래프트를 켜면 대화 **32.0 tok/s**, 구조화된 텍스트 **37.4**, 산문 **36.1**입니다. 같은 기계에서 llama.cpp의 가장 좋은 값은 20.8, 23.1, 22.7입니다. 4K 프롬프트는 984 대 378입니다.
+- **DeepSeek-V4.1-Flash가 긴 프롬프트 뒤에 36 % 빨리 씁니다.** 16K 깊이에서 56.8 → **77.1 tok/s**입니다(`1214` Q3_K_M, 생성 단계만 잰 값). 점수가 거의 같은 expert끼리는 이미 카드에 있는 쪽을 고릅니다. 정확한 선택과의 차이는 KL 0.035이고, 첫 번째로 고르는 토큰이 92.9 %(한국어 90.2 %) 같습니다. `BLOOMERY_ROUTE_RESIDENT_BONUS=0.1`이 예전 설정, `0`이 정확한 설정입니다.
+- **Muse Glimmer 1.5 `NVFP4`가 프롬프트를 29 % 빨리 읽습니다.** 4,096토큰 7,067 → **9,090 tok/s**, 16,384토큰 6,661 → **8,490**. DFlash 2를 함께 올리면 5,732 → 6,989입니다.
+- **Mistral 5 Nano가 드래프트를 켜고 4–13 %, 끄고 13–15 % 빨리 씁니다.** 통째로 읽는 가중치를 6비트로 둡니다. 대화 256.6 → **268.4 tok/s**, 산문 265.3 → **298.7**. 16비트 가중치와의 KLD는 0.0032에서 0.0037이 됩니다. `BLOOMERY_MXFP6=off`로 8비트를 씁니다.
+- **Qwen4-35B-A3B가 DFlash 2와 함께 3–8 % 빨리 씁니다.** 대화 475.5 → **492.8 tok/s**, 구조화된 텍스트 1,075 → **1,103**, 한국어 314.8 → **338.7**.
 
 ### 대표 벤치마크
 
@@ -86,13 +87,14 @@ bloomery-serve --recommend --json
 
 | 머신 | 모델 | 배치 | Prefill (4k) | Decode (tok/s) |
 |---|---|---|---:|---:|
-| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `NVFP4` *(드래프트 0.4.11)* | 전체 GPU | **7,310** | 95.6 일반 / **260.8** *(DFlash-2, `muse-inference` 238.5 대비 +9.4 %)* |
+| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `NVFP4` *(드래프트 0.4.11)* | 전체 GPU | **9,090** | 95.6 일반 / **260.8** *(DFlash-2, `muse-inference` 238.5 대비 +9.4 %)* |
 | **RTX 5090 32 GB** | **Muse Glimmer 1.5** `Q4_K` GGUF *(0.4.11)* | 전체 GPU | **3,700** | 89.1 일반 / **231.3** *(NVFP4 드래프트, +42.7 %)* / **222.0** *(Q8_0 드래프트, +53.0 %)* |
 | **RTX 5090 32 GB** | **Nemotron Cascade 3** `Q4_K_M` *(0.4.11)* | 전체 GPU | **20,713** | **431.1** 일반 *(`llama.cpp` 대비 +14.0 %)* / **387.8** dense8 *(+15.7 %)* |
 | **RTX 5090 32 GB** | **Qwen4-35B-A3B** `NVFP4` / `UD-Q4_K_XL` | 전체 GPU | **15,428–15,628** | 284 일반 / **614** *(기본 MTP, 구조화된 텍스트)* / **977** *(DFlash-2, 구조화된 텍스트)* |
 | **RTX 5090 32 GB** | **Mistral 5 Nano** `MXFP4` 폴더 | GPU + CPU | **7,357** *(4.8k)* | 193–203 일반 / **257.6** *(기본 MTP, 대화)* / **419.9** *(구조화된 텍스트)* |
+| **RTX 5090 32 GB** | **NemoChonk-Flash 422B** `MXFP4` 폴더 *(0.4.15)* | GPU + CPU | 984 | 28–32 일반 / **32.0** *(MTP, 대화. `llama.cpp` 20.8)* / **37.4** *(구조화된 텍스트. 23.1)* |
 | **RTX 5090 32 GB** | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | GPU + CPU | 1,755 | **112.0** *(@ 512)* / **120.4** *(@ 4,096)* |
-| **RTX 5090 32 GB** | **DeepSeek-V4.1-Flash** `bq3km` + r8 *(0.4.6)* | GPU + CPU | 494 / **1,411** *(16k, `1214` Q3_K_M)* | **68.8** *(@ 512)* / **51.1** *(@ 4,096)* |
+| **RTX 5090 32 GB** | **DeepSeek-V4.1-Flash** `bq3km` + r8 *(0.4.6)* | GPU + CPU | 494 / **1,411** *(16k, `1214` Q3_K_M)* | **68.8** *(@ 512)* / **77.1** *(@ 16k, `1214` Q3_K_M, 생성 단계만)* |
 | **DGX Spark GB10** | **Nemotron Cascade 3** `Q4_K_M` dense8 *(0.4.11)* | 전체 GPU | **4,456** | **64.1** *(@ 128, `0.4.10` 대비 +2.4 %, `llama.cpp` 대비 pp 1.96배)* |
 | **DGX Spark GB10** | **Muse Glimmer 1.5** `NVFP4` *(0.4.11)* | 전체 GPU | 550 | 14.3 일반 / **43.6** *(DFlash-2 평균, Code **53.8**, 3.06배)* |
 | **DGX Spark GB10** | **Qwen4-35B-A3B** `NVFP4` 폴더 | 전체 GPU | 4,006 *(pp2k)* | 61.0 일반 / **153.9** *(DFlash-2)* |
@@ -108,7 +110,7 @@ bloomery-serve --recommend --json
 | 구분 | 지원 모델 계열 | 지원 포맷 |
 |---|---|---|
 | **30B–95B 주력 모델** | **Muse Glimmer 1.5 30B**, **Nemotron Cascade 3 30B-A3B**, **Qwen4-35B-A3B**, **Qwen3.6 / Qwen3 30B-A3B**, **Mistral 5 Nano 95B**, **Nemotron 3.5 Bolt 74B**, **Inkling 2 Mini** | GGUF, NVFP4, MXFP4, MLX 4-bit *(Mac)* |
-| **100B–816B 프론티어 MoE** | **DeepSeek-V4.1-Flash**, **Qwen3.8-Flash-Next**, **GLM-5.3-Flash**, **MiMo-V2.6-Flash**, **MiniMax-M3.1-Flash**, **Inkling 2 Small**, **Muse Spark Open 816B**, **Mistral Large 4**, **Solar-Open2 250B**, **Amazon Ergo** | GGUF, NVFP4, FP4-Local |
+| **100B–816B 프론티어 MoE** | **DeepSeek-V4.1-Flash**, **Hy4.1-flash / Hy4-flash**, **NemoChonk-Flash 422B**, **Qwen3.8-Flash-Next**, **GLM-5.3-Flash**, **MiMo-V2.6-Flash**, **MiniMax-M3.1-Flash**, **Inkling 2 Small**, **Muse Spark Open 816B**, **Mistral Large 4**, **Solar-Open2 250B**, **Amazon Ergo** | GGUF, NVFP4, FP4-Local |
 | **비전 & 멀티모달** | **Qwen4 / Qwen3.8**, **Mistral 5 Nano**, **MiniCPM-V 4.7**, **Sage-A1.5**, **Inkling 2 Mini** | `mmproj` 자동 탐지 또는 `--mmproj` |
 | **의사결정 & 표준 GGUF** | **Nemotron 3.5 Decision 8B**, **Clef-Flash**, **lev**, 표준 GGUF 방언 *(Mistral, Mixtral, Yi, OLMo, SmolLM, StarCoder2 등)* | GGUF, NVFP4 *(커널 능력 매칭 로더)* |
 
@@ -136,7 +138,7 @@ bloomery-quantize --help   # docs/quantize.md 참고
 
 ## 설치
 
-미리 빌드된 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.14](https://github.com/midagedev/bloomery/releases/tag/v0.4.14))에 있습니다. 소스 빌드: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+미리 빌드된 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.15](https://github.com/midagedev/bloomery/releases/tag/v0.4.15))에 있습니다. 소스 빌드: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | 플랫폼 | 요구 사양 | 권장 설치 | 가이드 |
 |---|---|---|---|
@@ -154,7 +156,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # 타르볼 직접 설치 (RTX 50 / Blackwell 카드는 sm120a 아카이브 권장)
-tar -xzf bloomery-0.4.14-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.14-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.15-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.15-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 

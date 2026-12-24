@@ -1,0 +1,13 @@
+# 0.4.15's release sitting on the shipped sm_120a archive's bloomery-serve: the core models' README rows on one RTX 5090 32 GB with nothing set, D = 512 and 4096 (16384 on V4.1), two rounds, the
+# first-request checks with toktape's tapes. The term is V4.1's decode after a 16,384-id prompt, which this release's resident bonus of 0.3 moves: 56.8 at 0.1 and 77.1 at 0.3 in the depth runner,
+# never timed on the server. The other row this release moves: Glimmer NVFP4's prompt at 4,096 (9,090 on the tree). Hy4.1-flash (official Q4_K_M) is new: 45 to 46 tok/s and 460 to 490 on Hy4-flash of the same trunk [read then, another file]. A row more than 3 % under its README row is read before the tag.
+kind: baseline
+question: does the 0.4.15 archive, started with nothing set, decode V4.1-Flash-1214 after a 16,384-id prompt faster than 0.4.14's 56.1 and 35.5 tok/s?
+term: tg tok/s @ n=128, depth 16384, bloomery-serve at the serving defaults, RTX 5090 32 GB
+unit: tok/s
+predict: 58..82
+condition: one lease, the 5090 alone, tools/release/sitting.sh --binary portable on the 0.4.15 sm_120a archive, two rounds
+reason: the depth runner's 77.1 less what a server's 128 tokens spend on faults of the page cache, which held 0.4.14's second round at 35.5
+decide-in: the README's rows for these cells take the means
+decide-below: under 58: read the round's page faults and the load's `resident bonus` line before the tag; the README keeps the depth runner's figure under its own name only
+decide-above: over 82: read the generated text's length and whether a draft ran

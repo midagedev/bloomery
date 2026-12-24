@@ -18,7 +18,7 @@
   <a href="#models">Models</a> ·
   <a href="#install">Install</a> ·
   <a href="#docs">Docs</a> ·
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.14">v0.4.14</a>
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.15">v0.4.15</a>
 </p>
 
 ---
@@ -71,14 +71,15 @@ bloomery-serve --recommend --json
 
 ---
 
-## Status (0.4.14)
+## Status (0.4.15)
 
-**What's new in [v0.4.14](https://github.com/midagedev/bloomery/releases/tag/v0.4.14)** (RTX 5090, 600 W; every pair from one lease):
-- **DeepSeek-V4.1-Flash reads long prompts more than twice as fast.** The experts a prompt needs are streamed to the card once for the whole prompt. A 16K prompt goes from 590 to **1,411 tok/s**, so its first token comes after 11.6 s instead of 27.8. It runs by itself from 8,192 ids on; the tokens right after such a prompt come a little slower ([numbers](docs/numbers.md)).
-- **Muse Glimmer 1.5 `NVFP4` reads prompts about twice as fast by default** (4,096 ids: 3,390 → **7,310 tok/s**; 16,384: 2,621 → **6,800**). The `Q4_K` GGUF goes from 2,771 to 3,700. The NVFP4 path rounds the prompt more coarsely (perplexity +0.4 %, up to +2.4 % on code at 16K); `BLOOMERY_PROJ_ACT=q8 BLOOMERY_PASS_ATTN=rows` is the old path.
-- **Mistral 5 Nano drafts by default and reads long prompts three times as fast.** Conversation goes from 193.1 to **257.6 tok/s** and structured text from 203.2 to **419.9**. A 3,737-id prompt goes from 2,351 to **7,161 tok/s** without the draft; with it, a 4,848-id prompt reads at **7,357**.
-- **Qwen4-35B-A3B decodes faster with every draft.** Without one +16 to +17 % (conversation **283.8 tok/s**), with the default MTP +6 to +9 % (structured **614.0**), with DFlash 2 +14 to +16 % (structured **977.3**; 0.4.13 read 688.7 in an earlier lease).
-- **Muse Glimmer GGUF files run on cards too small for the whole model**, with the first layers on the CPU (`--host-layers`, set by itself), and follow-up chat turns no longer read the whole prompt again. By [@arkady-emelyanov](https://github.com/arkady-emelyanov).
+**What's new in [v0.4.15](https://github.com/midagedev/bloomery/releases/tag/v0.4.15)** (RTX 5090, 600 W; every pair from one lease):
+- **Hy4.1-flash runs** (`--model hy4`), from Tencent's official GGUF and from the community one, with tools, thinking and (official file) images. 
+- **NemoChonk-Flash 422B runs on one RTX 5090 and system memory** (`--model mistral5`), from Mistral's own folder. With its draft, conversation reads **32.0 tok/s**, structured text **37.4** and prose **36.1**; llama.cpp's best on the same machine is 20.8, 23.1 and 22.7. A 4K prompt reads at 984 against 378.
+- **DeepSeek-V4.1-Flash writes 36 % faster after a long prompt**: 56.8 → **77.1 tok/s** at a depth of 16K (`1214` Q3_K_M, the step alone). A tie between experts of nearly the same score now goes to the one that is on the card. The answer stays close to the exact choice (KL 0.035, the same first token at 92.9 % of positions; Korean 90.2 %). `BLOOMERY_ROUTE_RESIDENT_BONUS=0.1` is the former setting and `0` the exact one.
+- **Muse Glimmer 1.5 `NVFP4` reads prompts 29 % faster**: 4,096 ids 7,067 → **9,090 tok/s**, 16,384 ids 6,661 → **8,490**. With DFlash 2 loaded, 5,732 → 6,989.
+- **Mistral 5 Nano writes 4 to 13 % faster with its draft and 13 to 15 % faster without**, from six-bit dense weights: conversation 256.6 → **268.4 tok/s**, prose 265.3 → **298.7**. KLD to the folder's 16-bit weights goes from 0.0032 to 0.0037; `BLOOMERY_MXFP6=off` keeps eight bits.
+- **Qwen4-35B-A3B with DFlash 2 writes 3 to 8 % faster**: conversation 475.5 → **492.8 tok/s**, structured text 1,075 → **1,103**, Korean 314.8 → **338.7**.
 
 ### Headline Benchmarks
 
@@ -86,13 +87,14 @@ Measured throughput in **tok/s** across representative machines (lease-guarded `
 
 | Machine | Model | Placement | Prefill (4k) | Decode (tok/s) |
 |---|---|---|---:|---:|
-| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `NVFP4` *(draft 0.4.11)* | Whole card | **7,310** | 95.6 plain / **260.8** *(DFlash-2; +9.4 % vs `muse-inference` 238.5)* |
+| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `NVFP4` *(draft 0.4.11)* | Whole card | **9,090** | 95.6 plain / **260.8** *(DFlash-2; +9.4 % vs `muse-inference` 238.5)* |
 | **RTX 5090 32 GB** | **Muse Glimmer 1.5** `Q4_K` GGUF *(0.4.11)* | Whole card | **3,700** | 89.1 plain / **231.3** *(NVFP4 draft, +42.7 %)* / **222.0** *(Q8_0 draft, +53.0 %)* |
 | **RTX 5090 32 GB** | **Nemotron Cascade 3** `Q4_K_M` *(0.4.11)* | Whole card | **20,713** | **431.1** plain *(+14.0 % vs `llama.cpp`)* / **387.8** dense8 *(+15.7 %)* |
 | **RTX 5090 32 GB** | **Qwen4-35B-A3B** `NVFP4` / `UD-Q4_K_XL` | Whole card | **15,428–15,628** | 284 plain / **614** *(`UD-Q4_K_XL` with MTP, its default, structured text; the `NVFP4` folder has no MTP draft)* / **977** *(`UD-Q4_K_XL` with DFlash-2, structured text)* |
 | **RTX 5090 32 GB** | **Mistral 5 Nano** `MXFP4` folder | Card + CPU | **7,357** *(4.8k)* | 193–203 plain / **257.6** *(MTP, the default, conversation)* / **419.9** *(structured text)* |
+| **RTX 5090 32 GB** | **NemoChonk-Flash 422B** `MXFP4` folder *(0.4.15)* | Card + CPU | 984 | 28–32 plain / **32.0** *(MTP, conversation; `llama.cpp` 20.8)* / **37.4** *(structured text; 23.1)* |
 | **RTX 5090 32 GB** | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | Card + CPU | 1,755 | **112.0** *(@ 512)* / **120.4** *(@ 4,096)* |
-| **RTX 5090 32 GB** | **DeepSeek-V4.1-Flash** `bq3km` + r8 *(0.4.6)* | Card + CPU | 494 / **1,411** *(16k, `1214` Q3_K_M)* | **68.8** *(@ 512)* / **51.1** *(@ 4,096)* |
+| **RTX 5090 32 GB** | **DeepSeek-V4.1-Flash** `bq3km` + r8 *(0.4.6)* | Card + CPU | 494 / **1,411** *(16k, `1214` Q3_K_M)* | **68.8** *(@ 512)* / **77.1** *(@ 16k, `1214` Q3_K_M, the step alone)* |
 | **DGX Spark GB10** | **Nemotron Cascade 3** `Q4_K_M` dense8 *(0.4.11)* | Whole card | **4,456** | **64.1** *(@ 128; +2.4 % vs 0.4.10, 1.96× pp vs `llama.cpp`)* |
 | **DGX Spark GB10** | **Muse Glimmer 1.5** `NVFP4` *(0.4.11)* | Whole card | 550 | 14.3 plain / **43.6** *(DFlash-2 mean; **53.8** code, 3.06×)* |
 | **DGX Spark GB10** | **Qwen4-35B-A3B** `NVFP4` folder | Whole card | 4,006 *(pp2k)* | 61.0 plain / **153.9** *(DFlash-2)* |
@@ -108,7 +110,7 @@ Run `bloomery-serve --support` (or `bloomery-serve-metal --support`) to see ever
 | Category | Model families | Formats |
 |---|---|---|
 | **30B–95B Daily Drivers** | **Muse Glimmer 1.5 30B**, **Nemotron-Labs-Cascade-3-30B-A3B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B / Qwen3-30B-A3B**, **Mistral 5 Nano**, **Nemotron 3.5 Bolt 74B-A9B**, **Inkling 2 Mini** | GGUF, NVFP4, MXFP4, MLX 4-bit *(Mac)* |
-| **100B–816B Frontier MoE** | **DeepSeek-V4.1-Flash**, **Qwen3.8-Flash-Next**, **GLM-5.3-Flash**, **MiMo-V2.6-Flash**, **MiniMax-M3.1-Flash**, **Inkling 2 Small**, **Muse Spark Open 816B-A42B**, **Mistral Large 4**, **Solar-Open2-250B**, **Amazon Ergo** | GGUF, NVFP4, FP4-Local |
+| **100B–816B Frontier MoE** | **DeepSeek-V4.1-Flash**, **Hy4.1-flash / Hy4-flash**, **NemoChonk-Flash 422B**, **Qwen3.8-Flash-Next**, **GLM-5.3-Flash**, **MiMo-V2.6-Flash**, **MiniMax-M3.1-Flash**, **Inkling 2 Small**, **Muse Spark Open 816B-A42B**, **Mistral Large 4**, **Solar-Open2-250B**, **Amazon Ergo** | GGUF, NVFP4, FP4-Local |
 | **Vision & Multimodal** | **Qwen4-35B-A3B / Qwen3.8-Flash-Next**, **Mistral 5 Nano**, **MiniCPM-V 4.7 35B-A3B**, **Sage-A1.5**, **Inkling 2 Mini** | Auto-discovered `mmproj` or `--mmproj` |
 | **Decision & Standard GGUF** | **Nemotron 3.5 Decision 8B**, **Clef-Flash**, **lev**, plus standard GGUF dialects *(Mistral, Mixtral, Yi, OLMo, SmolLM, StarCoder2, …)* | GGUF, NVFP4 *(capability-matched loader)* |
 
@@ -136,7 +138,7 @@ bloomery-quantize --help   # see docs/quantize.md
 
 ## Install
 
-Prebuilt archives are on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.14](https://github.com/midagedev/bloomery/releases/tag/v0.4.14)). Build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+Prebuilt archives are on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.15](https://github.com/midagedev/bloomery/releases/tag/v0.4.15)). Build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | Platform | Requirements | Recommended | Guide |
 |---|---|---|---|
@@ -154,7 +156,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # Plain tarball (RTX 50 / Blackwell users should pick the sm120a archive)
-tar -xzf bloomery-0.4.14-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.14-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.15-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.15-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 

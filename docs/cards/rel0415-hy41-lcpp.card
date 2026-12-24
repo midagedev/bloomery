@@ -1,0 +1,12 @@
+# Hy4.1-flash, Tencent's official Q4_K_M GGUF, on one RTX 5090 and 251 GB of host memory: 0.4.15's archive beside llama.cpp (main of 2026-12-23, 8fc662071; the five commits after it do not touch this
+# model), the same chats at temperature 0 on both servers. llama.cpp picks its own split, runs with 16 and 32 threads, then the faster of them with -ub 2048 and 4096; its best row of each column counts.
+kind: baseline
+question: does 0.4.15 decode Hy4.1-flash's conversation text faster than llama.cpp's best setting on the same file and machine?
+term: tg tok/s (timings.predicted_per_second) of the conversation, 256 ids, no draft, ours, RTX 5090 32 GB
+unit: tok/s
+predict: 40..48
+condition: one lease, the 5090 alone, the file (on a disk array) read into the page cache before the lease, ctx 16384, one slot
+reason: 45 to 46 tok/s read on Hy4-flash of the same trunk at depths 512 and 4,096
+decide-in: the README's row and the notes take our reading, with llama.cpp's best beside it
+decide-below: under 40: read the plan line (card experts) and the host leg's time before the tag
+decide-above: over 48: read the generated text's length
