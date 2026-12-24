@@ -25,13 +25,15 @@
 //! K-quant one accumulates in another order over the same quantized input, a Q8_0 one also reads
 //! its input as signed bytes where the step's gemv keeps the f32 values.
 //!
-//! A unit's expert slots are at most [`GEMM_MAX_SLOTS`], so [`Cfg::ffn_rows`] is at most 2,560 at the
+//! A unit's expert slots are at most [`GEMM_SLOT_CAP`], so [`Cfg::ffn_rows`] is at most 4,096 at the
 //! top 16. A walk over a tier's experts (the host union, the expert stream) is the tier's port on this
 //! walk's routed block, which this file does not carry.
 
 use std::ops::Range;
 
-use bloomery_gpu::arch::hybrid::{Acts, Site, WideCx, project_wide, wide_acts_at};
+use bloomery_gpu::arch::hybrid::{
+    Acts, Site, WideCx, project_wide, project_wide_filled, wide_acts_at,
+};
 use bloomery_gpu::card_leg::{LegStacks, RouteIo, RouteW};
 use bloomery_gpu::card_slots::{CardAcc, CardSlotKernels};
 use bloomery_gpu::engram_delta::{DeltaArgs, GateOnlyArgs, KeyNormArgs, RowsArgs};
@@ -39,10 +41,11 @@ use bloomery_gpu::flash::{
     FlashGeom, FlashSelArgs, FlashWindowArgs, RingCommitArgs, partials_ms_len, partials_v_len,
     window_partials_lens,
 };
-use bloomery_gpu::gemm::{GEMM_MAX_SLOTS, GemmAct, GemmAct32, GemmKernels, GemmRoute};
+use bloomery_gpu::flash_chunk::{ChunkOut, ChunkRows, ListedKeys, WindowKeys};
+use bloomery_gpu::gemm::{GEMM_SLOT_CAP, GemmAct, GemmAct32, GemmKernels, GemmRoute};
 use bloomery_gpu::hc_ident::{HC, HeadArgs, MIX, PostArgs, PreArgs};
 use bloomery_gpu::head::Head;
-use bloomery_gpu::heads_gemm::{HeadRowsCopy, HeadRowsKernels, HeadsGemm, HeadsGemmArgs};
+use bloomery_gpu::heads_gemm::{HeadCols, HeadInput, HeadRowsKernels, HeadsGemm, HeadsGemmArgs};
 use bloomery_gpu::kpool::{TailScoreArgs, weights_scale};
 use bloomery_gpu::kquant::Act;
 use bloomery_gpu::latent::{INDEX_HEAD, IndexKeyRmsArgs, IndexPoolRopeArgs, IndexProj, POOL, Rows};
@@ -105,7 +108,7 @@ pub struct Cfg {
     /// The rows of an engram or attention chunk, at most [`Q_MAX`].
     pub q_rows: usize,
     /// The rows of a feed-forward unit: its experts' slots (`rows × 16`) are at most
-    /// [`GEMM_MAX_SLOTS`].
+    /// [`GEMM_SLOT_CAP`].
     pub ffn_rows: usize,
 }
 
@@ -114,7 +117,7 @@ impl Cfg {
     pub const PROMPT: Cfg = Cfg {
         cap: 4096,
         q_rows: Q_MAX,
-        ffn_rows: GEMM_MAX_SLOTS / N_USED,
+        ffn_rows: GEMM_SLOT_CAP / N_USED,
     };
 
     fn check(self) -> Result<(), GpuError> {
@@ -131,9 +134,9 @@ impl Cfg {
                 "{self:?}: an attention chunk holds at most {Q_MAX} rows (the index ring's)"
             )));
         }
-        if ffn_rows * N_USED > GEMM_MAX_SLOTS {
+        if ffn_rows * N_USED > GEMM_SLOT_CAP {
             return Err(shape(format!(
-                "{self:?}: {ffn_rows} rows of {N_USED} slots pass the GEMM's {GEMM_MAX_SLOTS}"
+                "{self:?}: {ffn_rows} rows of {N_USED} slots pass the GEMM's {GEMM_SLOT_CAP}"
             )));
         }
         Ok(())
@@ -171,8 +174,9 @@ struct Buf {
     qa: DeviceBuffer<f32>,
     qr: DeviceBuffer<f32>,
     q: DeviceBuffer<f32>,
-    q_rope: DeviceBuffer<f32>,
-    q_cur: DeviceBuffer<f32>,
+    /// Each head's `k_b · q_nope`, the latent part of its query, where the wide form's launch leaves
+    /// it.
+    q_lat: DeviceBuffer<f32>,
     kv_a: DeviceBuffer<f32>,
     kv_s: DeviceBuffer<f32>,
     kvr: DeviceBuffer<f32>,
@@ -183,9 +187,6 @@ struct Buf {
     /// the score pass reads (`iq`, `wi` are a token a row, as the projections write them).
     iq_cols: DeviceBuffer<f32>,
     wi_cols: DeviceBuffer<f32>,
-    part_v: DeviceBuffer<f32>,
-    part_ms: DeviceBuffer<f32>,
-    att: DeviceBuffer<f32>,
     av: DeviceBuffer<f32>,
     g: DeviceBuffer<f32>,
     gated: DeviceBuffer<f32>,
@@ -254,6 +255,68 @@ pub struct WalkTaps {
     pub sel: Vec<Option<Selection>>,
 }
 
+/// The key rows (f16 bits, [`ROW`] a row) one attention launch read.
+pub enum KeyRows {
+    /// A window layer's: the ring before the chunk, the chunk's own rows and its first position.
+    Window {
+        ring: Vec<u16>,
+        stage: Vec<u16>,
+        base: u32,
+    },
+    /// A sparse layer's: the cache, each token's list ([`Shape::top_k`] rows) and its count.
+    Listed {
+        cache: Vec<u16>,
+        list: Vec<u32>,
+        counts: Vec<u32>,
+    },
+}
+
+/// One attention launch as it ran, for a gate that sets its output beside a reference
+/// ([`Prompt::hold_attention`]): `tokens` rows of `heads` queries, a query the [`ROPE`] values
+/// before the rotation by its token's `cs` and the [`LATENT`] ones, a sink a head, the outputs `y`.
+pub struct HeldAttention {
+    pub layer: usize,
+    pub chunk: usize,
+    pub tokens: usize,
+    pub heads: usize,
+    pub kq_scale: f32,
+    pub rope: Vec<f32>,
+    pub cs: Vec<f32>,
+    pub latent: Vec<f32>,
+    pub sinks: Vec<f32>,
+    pub y: Vec<f32>,
+    pub keys: KeyRows,
+}
+
+/// A gate's own attention: the outputs of a launch from what it read ([`Prompt::attend_by`]).
+pub type AttentionSource = Box<dyn FnMut(&HeldAttention) -> Vec<f32>>;
+
+/// The launches ([`HeldAttention`]) a gate asked for by layer and chunk, and those that ran; or the
+/// source that answers every launch in the kernel's place.
+#[derive(Default)]
+struct Held {
+    asked: Vec<(usize, usize)>,
+    ran: Vec<HeldAttention>,
+    source: Option<AttentionSource>,
+}
+
+impl Held {
+    fn wants(&self, at: (usize, usize)) -> bool {
+        self.source.is_some() || self.asked.contains(&at)
+    }
+
+    /// Keep a launch; with a source, its outputs instead.
+    fn take(&mut self, launch: HeldAttention) -> Option<Vec<f32>> {
+        match self.source.as_mut() {
+            Some(source) => Some(source(&launch)),
+            None => {
+                self.ran.push(launch);
+                None
+            }
+        }
+    }
+}
+
 /// The prompt batch's state: its kernels, the route tables, the wide forms and the rows.
 pub struct Prompt {
     cfg: Cfg,
@@ -283,6 +346,7 @@ pub struct Prompt {
     /// Leave each sparse layer's list of the walk's last row where the step leaves its own
     /// ([`crate::body::Sparse`]), for an armed draft's tap.
     keep_sel: bool,
+    held: Held,
     bytes: usize,
 }
 
@@ -430,14 +494,9 @@ impl Prompt {
             a.bytes += gemm.bytes();
             HeadProducts::Wide(gemm, HeadRowsKernels::load(gpu.context())?)
         } else {
-            let (tables, bytes) = tail_gathers(stream, sh, &counts, q)?;
-            a.bytes += bytes;
-            HeadProducts::Cols(tables)
+            HeadProducts::Cols(Box::new(ColHeads::new(&mut a, sh, &counts, q)?))
         };
 
-        let (wv, wms) = window_partials_lens(q * heads, sh.window);
-        let part_v = partials_v_len(q * heads, sh.top_k).max(wv);
-        let part_ms = partials_ms_len(q * heads, sh.top_k).max(wms);
         let chunks = cfg.cap.div_ceil(q);
         let buf = Buf {
             hs: [a.f(cfg.cap * HC * n)?, a.f(cfg.cap * HC * n)?],
@@ -464,8 +523,7 @@ impl Prompt {
             qa: a.f(q * sh.q_lora)?,
             qr: a.f(q * sh.q_lora)?,
             q: a.f(q * heads * sh.head_k)?,
-            q_rope: a.f(q * heads * sh.head_k)?,
-            q_cur: a.f(q * heads * ROW)?,
+            q_lat: a.f(if wide { q * heads * LATENT } else { 0 })?,
             kv_a: a.f(q * ROW)?,
             kv_s: a.f(q * ROW)?,
             kvr: a.f(q * ROW)?,
@@ -474,9 +532,6 @@ impl Prompt {
             wi: a.f(q * sh.idx_heads)?,
             iq_cols: a.f(q * sh.idx_heads * INDEX_HEAD)?,
             wi_cols: a.f(q * sh.idx_heads)?,
-            part_v: a.f(part_v)?,
-            part_ms: a.f(part_ms)?,
-            att: a.f(q * heads * LATENT)?,
             av: a.f(q * heads * sh.head_v)?,
             g: a.f(q * heads * sh.head_v)?,
             gated: a.f(q * heads * sh.head_v)?,
@@ -545,6 +600,7 @@ impl Prompt {
             taps: None,
             hold_ring: false,
             keep_sel: false,
+            held: Held::default(),
             bytes: a.bytes,
         })
     }
@@ -596,6 +652,29 @@ impl Prompt {
     /// Drop the taps.
     pub fn disarm_taps(&mut self) {
         self.taps = None;
+    }
+
+    /// Read back the attention launches of `asked`'s (layer, chunk of the walk) in every later
+    /// walk, each stopping the walk while it is read; [`Prompt::take_held`] gives them.
+    pub fn hold_attention(&mut self, asked: Vec<(usize, usize)>) {
+        self.held = Held {
+            asked,
+            ..Held::default()
+        };
+    }
+
+    /// Every later walk's values read `source`'s attention outputs in place of the kernel's, each
+    /// launch stopping the walk while the source reads it.
+    pub fn attend_by(&mut self, source: AttentionSource) {
+        self.held = Held {
+            source: Some(source),
+            ..Held::default()
+        };
+    }
+
+    /// The launches held since the last call, in the order they ran.
+    pub fn take_held(&mut self) -> Vec<HeldAttention> {
+        std::mem::take(&mut self.held.ran)
     }
 
     /// The last walk's taps for its first `rows` rows, read back. Synchronizes `stream`.
@@ -699,6 +778,9 @@ struct Env<'a> {
     layers: &'a [Layer],
     k: &'a Kernels,
     rope_rows: &'a RopeRows,
+    /// The position of the walk's first row; `None` where the walk is captured, whose replays stand
+    /// at others.
+    pos0: Option<usize>,
 }
 
 /// One chunk or unit of a layer: the streams' buffer (`cur` holds its input) and the rows.
@@ -723,13 +805,14 @@ enum Arms {
     Cols(Acts),
 }
 
-/// The launches of a chunk's per-head products, a form with [`Arms`]' own.
+/// The launches of a chunk's per-head products and of the attention between them, a form with
+/// [`Arms`]' own.
 enum HeadProducts {
-    /// One grouped GEMM over the chunk a product, a table a head count, and the copies into and out
-    /// of its packed columns.
+    /// One grouped GEMM over the chunk a product, a table a head count, and its columns' packing;
+    /// the chunk's flash writes the values' columns.
     Wide(HeadsGemm, HeadRowsKernels),
-    /// The step's gemv with the chunk's rows its columns, and the rope tail's tables ([`tail_gathers`]).
-    Cols(Vec<TailGather>),
+    /// The step's own launches with the chunk's rows their columns.
+    Cols(Box<ColHeads>),
 }
 
 /// A head count and the source and destination of each value of its rotated tails over a chunk.
@@ -769,8 +852,8 @@ fn tail_gathers(
 }
 
 /// The bytes [`tail_gathers`] makes at the head counts `counts`.
-fn tail_gather_bytes(counts: impl Iterator<Item = usize>, q: usize) -> usize {
-    let mut counts: Vec<usize> = counts.collect();
+fn tail_gather_bytes(counts: &[usize], q: usize) -> usize {
+    let mut counts = counts.to_vec();
     counts.sort_unstable();
     counts.dedup();
     counts
@@ -782,152 +865,132 @@ fn tail_gather_bytes(counts: impl Iterator<Item = usize>, q: usize) -> usize {
 /// A chunk of layer `l`, for its per-head products.
 struct Heads<'a> {
     env: &'a Env<'a>,
-    gemm: &'a GemmKernels,
     l: usize,
     heads: usize,
     n: usize,
 }
 
-impl HeadProducts {
-    /// The flash's query a head, `[q_rope | k_b · q_nope]`, into `q_cur`. The wide form packs the
-    /// heads' leading parts slot after slot in `packed` and writes their products to `products`,
-    /// then sets the products and the rotated tails into the cache-width rows.
+/// The step's per-head gemvs and its flash over a chunk's rows as columns: what they read and write
+/// beside the walk's rows, which the wide form's launches do not.
+struct ColHeads {
+    /// The rope tail's tables ([`tail_gathers`]).
+    tails: Vec<TailGather>,
+    /// The turned queries; the flash's, `[q_rope | k_b · q_nope]` a head at the cache's width; its
+    /// partials; its latent rows.
+    q_rope: DeviceBuffer<f32>,
+    q_cur: DeviceBuffer<f32>,
+    part_v: DeviceBuffer<f32>,
+    part_ms: DeviceBuffer<f32>,
+    att: DeviceBuffer<f32>,
+}
+
+impl ColHeads {
+    /// The values of `[q_rope, q_cur, part_v, part_ms, att]` over `q` rows of `heads` heads.
+    fn lens(sh: &Shape, heads: usize, q: usize) -> [usize; 5] {
+        let slots = q * heads;
+        let (wv, wms) = window_partials_lens(slots, sh.window);
+        [
+            slots * sh.head_k,
+            slots * ROW,
+            partials_v_len(slots, sh.top_k).max(wv),
+            partials_ms_len(slots, sh.top_k).max(wms),
+            slots * LATENT,
+        ]
+    }
+
+    /// The buffers for chunks of `q` rows at the head counts `counts`, counted in `a`.
+    fn new(
+        a: &mut Alloc<'_>,
+        sh: &Shape,
+        counts: &[usize],
+        q: usize,
+    ) -> Result<ColHeads, GpuError> {
+        let (tails, bytes) = tail_gathers(a.stream, sh, counts, q)?;
+        a.bytes += bytes;
+        let [q_rope, q_cur, part_v, part_ms, att] = ColHeads::lens(sh, sh.max_heads, q);
+        Ok(ColHeads {
+            tails,
+            q_rope: a.f(q_rope)?,
+            q_cur: a.f(q_cur)?,
+            part_v: a.f(part_v)?,
+            part_ms: a.f(part_ms)?,
+            att: a.f(att)?,
+        })
+    }
+
+    /// The device bytes [`ColHeads::new`] allocates.
+    fn bytes_at(sh: &Shape, counts: &[usize], q: usize) -> usize {
+        let f32s: usize = ColHeads::lens(sh, sh.max_heads, q).iter().sum();
+        tail_gather_bytes(counts, q) + f32s * size_of::<f32>()
+    }
+
+    /// The flash's query a head, `[q_rope | k_b · q_nope]`, into `q_cur`: the queries `q` turned by
+    /// their rows' `cs`, the per-head gemv over their leading parts and the turned tails beside it.
     fn query(
         &mut self,
         c: &Heads<'_>,
-        (q, q_rope): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
-        (packed, products): (&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>),
-        q_cur: &mut DeviceBuffer<f32>,
+        q: &DeviceBuffer<f32>,
+        cs: &Window<'_, f32>,
     ) -> Result<(), GpuError> {
         let Env { gpu, w, sh, k, .. } = *c.env;
         let (stream, heads, n) = (gpu.stream(), c.heads, c.n);
+        let runs = u32::try_from(heads * sh.head_k / ROPE)
+            .map_err(|_| shape("a query past u32 rope runs"))?;
+        gpu.elem()
+            .enqueue_rope(stream, q, cs, ROPE, runs, n, &mut self.q_rope)?;
         let (qs, d) = w.q8_planes(WHAT, &names::attn_k_b(c.l))?;
-        let slots = n * heads;
-        match self {
-            HeadProducts::Wide(gemm, rows) => {
-                rows.enqueue_copy(
-                    stream,
-                    HeadRowsCopy {
-                        x: q,
-                        x_stride: sh.head_k,
-                        x_off: 0,
-                        width: sh.nope,
-                        rows: slots,
-                        y_stride: sh.nope,
-                        y_off: 0,
-                        y: packed,
-                    },
-                )?;
-                gemm.enqueue(
-                    stream,
-                    (c.gemm, &k.g32),
-                    HeadsGemmArgs {
-                        qs,
-                        d,
-                        heads,
-                        rows_per_head: LATENT,
-                        m: n,
-                        x: packed,
-                        y: products,
-                        fault: gpu.layer_sink(c.l)?,
-                    },
-                )?;
-                for (x, x_stride, x_off, width, y_off) in [
-                    (&*products, LATENT, 0, LATENT, ROPE),
-                    (q_rope, sh.head_k, sh.nope, ROPE, 0),
-                ] {
-                    rows.enqueue_copy(
-                        stream,
-                        HeadRowsCopy {
-                            x,
-                            x_stride,
-                            x_off,
-                            width,
-                            rows: slots,
-                            y_stride: ROW,
-                            y_off,
-                            y: q_cur,
-                        },
-                    )?;
-                }
-                Ok(())
-            }
-            HeadProducts::Cols(tables) => {
-                let x = win(q, 0, n, heads * sh.head_k)?;
-                let mut y = win_mut(q_cur, 0, n, heads * ROW)?;
-                gpu.q8f32().enqueue_q8_0_gemv_heads_mcol(
-                    stream,
-                    Q8_0GemvHeadsMcolArgs {
-                        qs,
-                        d,
-                        x: &x,
-                        rows_per_head: LATENT,
-                        x_head_stride: sh.head_k,
-                        y_head_stride: ROW,
-                        y_off: ROPE,
-                        m: n,
-                        x_col_stride: heads * sh.head_k,
-                        y_col_stride: heads * ROW,
-                        y: &mut y,
-                    },
-                )?;
-                drop(y);
-                let (_, src, dst) = tables
-                    .iter()
-                    .find(|g| g.0 == heads)
-                    .ok_or_else(|| shape(format!("no gather table of {heads} heads")))?;
-                k.step
-                    .enqueue_gather(stream, q_rope, src, dst, slots * ROPE, q_cur)
-            }
-        }
+        let x = win(q, 0, n, heads * sh.head_k)?;
+        let mut y = win_mut(&mut self.q_cur, 0, n, heads * ROW)?;
+        gpu.q8f32().enqueue_q8_0_gemv_heads_mcol(
+            stream,
+            Q8_0GemvHeadsMcolArgs {
+                qs,
+                d,
+                x: &x,
+                rows_per_head: LATENT,
+                x_head_stride: sh.head_k,
+                y_head_stride: ROW,
+                y_off: ROPE,
+                m: n,
+                x_col_stride: heads * sh.head_k,
+                y_col_stride: heads * ROW,
+                y: &mut y,
+            },
+        )?;
+        drop(y);
+        let (_, src, dst) = self
+            .tails
+            .iter()
+            .find(|g| g.0 == heads)
+            .ok_or_else(|| shape(format!("no gather table of {heads} heads")))?;
+        let values = n * heads * ROPE;
+        k.step
+            .enqueue_gather(stream, &self.q_rope, src, dst, values, &mut self.q_cur)
     }
 
-    /// Each head's values of the attention's latent rows `att`, into `av`.
-    fn values(
-        &mut self,
-        c: &Heads<'_>,
-        att: &DeviceBuffer<f32>,
-        av: &mut DeviceBuffer<f32>,
-    ) -> Result<(), GpuError> {
-        let Env { gpu, w, sh, k, .. } = *c.env;
-        let (stream, heads, n) = (gpu.stream(), c.heads, c.n);
+    /// Each head's values of the attention's latent rows, into `av`.
+    fn values(&self, c: &Heads<'_>, av: &mut DeviceBuffer<f32>) -> Result<(), GpuError> {
+        let Env { gpu, w, sh, .. } = *c.env;
+        let (heads, n) = (c.heads, c.n);
         let (qs, d) = w.q8_planes(WHAT, &names::attn_v_b(c.l))?;
-        match self {
-            HeadProducts::Wide(gemm, _) => gemm.enqueue(
-                stream,
-                (c.gemm, &k.g32),
-                HeadsGemmArgs {
-                    qs,
-                    d,
-                    heads,
-                    rows_per_head: sh.head_v,
-                    m: n,
-                    x: att,
-                    y: av,
-                    fault: gpu.layer_sink(c.l)?,
-                },
-            ),
-            HeadProducts::Cols(_) => {
-                let x = win(att, 0, n, heads * LATENT)?;
-                let mut y = win_mut(av, 0, n, heads * sh.head_v)?;
-                gpu.q8f32().enqueue_q8_0_gemv_heads_mcol(
-                    stream,
-                    Q8_0GemvHeadsMcolArgs {
-                        qs,
-                        d,
-                        x: &x,
-                        rows_per_head: sh.head_v,
-                        x_head_stride: LATENT,
-                        y_head_stride: sh.head_v,
-                        y_off: 0,
-                        m: n,
-                        x_col_stride: heads * LATENT,
-                        y_col_stride: heads * sh.head_v,
-                        y: &mut y,
-                    },
-                )
-            }
-        }
+        let x = win(&self.att, 0, n, heads * LATENT)?;
+        let mut y = win_mut(av, 0, n, heads * sh.head_v)?;
+        gpu.q8f32().enqueue_q8_0_gemv_heads_mcol(
+            gpu.stream(),
+            Q8_0GemvHeadsMcolArgs {
+                qs,
+                d,
+                x: &x,
+                rows_per_head: sh.head_v,
+                x_head_stride: LATENT,
+                y_head_stride: sh.head_v,
+                y_off: 0,
+                m: n,
+                x_col_stride: heads * LATENT,
+                y_col_stride: heads * sh.head_v,
+                y: &mut y,
+            },
+        )
     }
 }
 
@@ -955,6 +1018,20 @@ impl<'a> Proj<'a> {
             gemm,
             dense,
         })
+    }
+
+    /// The wide projections' context over `m` rows.
+    fn cx(&self, m: usize) -> WideCx<'a> {
+        WideCx {
+            what: WHAT,
+            gpu: self.env.gpu,
+            w: self.env.w,
+            wk: WideKernels {
+                gemm: self.gemm,
+                g32: Some(&self.env.k.g32),
+            },
+            m,
+        }
     }
 }
 
@@ -995,27 +1072,20 @@ fn project(
         .first()
         .map(|s| s.0.k())
         .ok_or_else(|| shape("a projection of no site"))?;
-    let acts = wide
-        .iter_mut()
-        .find(|a| a.0 == k_in)
-        .map(|a| &mut a.1)
-        .ok_or_else(|| shape(format!("no wide forms of width {k_in}")))?;
     if let Some(c) = bloomery_gpu::imatrix::collector() {
         for (site, ..) in sites.iter() {
             c.feed_dense(gpu, site.name(), x, (m, k_in))?;
         }
     }
-    let cx = WideCx {
-        what: WHAT,
-        gpu,
-        w,
-        wk: WideKernels {
-            gemm: pr.gemm,
-            g32: Some(&k.g32),
-        },
-        m,
-    };
-    project_wide(&cx, (acts, pr.dense), l, x, sites)
+    project_wide(&pr.cx(m), (forms_of(wide, k_in)?, pr.dense), l, x, sites)
+}
+
+/// The wide forms of the width `k` among a walk's.
+fn forms_of(wide: &mut [(usize, WideActs)], k: usize) -> Result<&mut WideActs, GpuError> {
+    wide.iter_mut()
+        .find(|a| a.0 == k)
+        .map(|a| &mut a.1)
+        .ok_or_else(|| shape(format!("no wide forms of width {k}")))
 }
 
 /// Copy the first `n` rows of `src`, from row `src_r0`, into the tap of `stage` of layer `l` at
@@ -1121,6 +1191,7 @@ fn walk(
         layers,
         k,
         rope_rows,
+        pos0: Some(pos0 as usize),
     };
     let mut cur = 0usize;
     for (l, layer) in layers.iter().enumerate() {
@@ -1512,6 +1583,7 @@ fn attention(
         layers,
         k,
         rope_rows,
+        pos0,
     } = *env;
     let (stream, elem) = (gpu.stream(), gpu.elem());
     let fault = gpu.layer_sink(l)?;
@@ -1527,6 +1599,7 @@ fn attention(
         taps,
         hold_ring,
         keep_sel,
+        held,
         ..
     } = p;
     let wp = Proj::open(env, (&*gemm, dense), wide, (l, n))?;
@@ -1544,8 +1617,7 @@ fn attention(
         qa,
         qr,
         q,
-        q_rope,
-        q_cur,
+        q_lat,
         kv_a,
         kv_s,
         kvr,
@@ -1554,9 +1626,6 @@ fn attention(
         wi,
         iq_cols,
         wi_cols,
-        part_v,
-        part_ms,
-        att,
         av,
         g,
         gated,
@@ -1589,7 +1658,8 @@ fn attention(
     }
     project(&wp, wide, l, n, xn, &mut sites)?;
     drop(sites);
-    // 2. The query: the down's norm (the q residual), the up, and every head's rotated tail.
+    // 2. The query: the down's norm (the q residual) and the up. Its rope part is turned where the
+    //    attention stages it.
     elem.enqueue_rms_norm(
         stream,
         qa,
@@ -1608,9 +1678,6 @@ fn attention(
     drop(sites);
     let kind = usize::from(!a.dsa);
     let cs_rows = win(&cs[kind], sp.r0, n, ROPE)?;
-    let runs =
-        u32::try_from(heads * sh.head_k / ROPE).map_err(|_| shape("a query past u32 rope runs"))?;
-    elem.enqueue_rope(stream, q, &cs_rows, ROPE, runs, n, q_rope)?;
     // 3. The key: the latent and the rotated part, normed, turned and appended as one f16 row
     //    `[k_rope | latent]` per row, at its position on a sparse layer and into the stage on a
     //    window layer.
@@ -1679,6 +1746,7 @@ fn attention(
                 heads: sh.idx_heads,
                 tokens: n,
                 ctx: sh.ctx,
+                keys: pos0.map_or(sh.ctx, |p| p + sp.r0 + n),
                 kept: sh.kept,
                 scale: weights_scale(sh.idx_heads, INDEX_HEAD),
                 fault,
@@ -1712,89 +1780,250 @@ fn attention(
             tap_words(gpu, dst, scores, ((n - 1) * pools, top_k + 1, pools))?;
         }
     }
-    // 5. The flash's query a head. The wide form's packed columns stand in the values' rows and its
-    //    products in the attention's, both written later in the chunk.
-    let chunk = Heads {
-        env,
-        gemm,
-        l,
-        heads,
-        n,
-    };
-    per_head.query(&chunk, (q, q_rope), (av, att), q_cur)?;
-    // 6. The latent attention with a sink a head: over each row's list on a sparse layer, over
-    //    the ring and the stage on a window layer, the ring taking the stage after.
+    // 5. The flash's query a head, the latent attention with a sink a head and each head's values:
+    //    the attention over each row's list on a sparse layer, over the ring and the stage on a
+    //    window layer, the ring taking the stage after. `filled`: the output projection ran too.
     let sinks = w.f32_buf(WHAT, &names::attn_sinks(l))?;
-    let geom = FlashGeom {
-        tokens: n,
-        heads,
-        rope_dims: ROPE,
-        latent_dims: LATENT,
-    };
-    match &mut stores[l] {
-        Store::Dsa(d) => k.flash.enqueue_flash_latent_sel_sink(
-            stream,
-            FlashSelArgs {
-                q: q_cur,
-                kv: &d.cache,
-                list,
-                counts: n_sel,
-                stride: sh.top_k,
-                kq_scale: sh.kq_scale(),
-                geom,
-                part_v,
-                part_ms,
-                fault,
-            },
-            sinks,
-            att,
-        )?,
-        Store::Swa { ring } => {
-            let base = winu(bases, sp.index, 1)?;
-            k.flash.enqueue_flash_window(
+    let filled = match per_head {
+        HeadProducts::Wide(per_head, rows) => {
+            // The latent part of the flash's query a head, `k_b · q_nope`: each head's column read
+            // where it lies in the query's row.
+            let (qs, d) = w.q8_planes(WHAT, &names::attn_k_b(l))?;
+            per_head.enqueue(
                 stream,
-                FlashWindowArgs {
-                    q: q_cur,
-                    ring,
-                    staged: Some(stage),
-                    pos: &base,
-                    sinks,
-                    kq_scale: sh.kq_scale(),
-                    geom,
-                    part_v,
-                    part_ms,
-                    y: att,
+                (rows, gemm, &k.g32),
+                HeadsGemmArgs {
+                    qs,
+                    d,
+                    heads,
+                    rows_per_head: LATENT,
+                    m: n,
+                    x: HeadInput::Rows(HeadCols {
+                        x: q,
+                        stride: sh.head_k,
+                        off: 0,
+                    }),
+                    y: q_lat,
+                    fault,
                 },
             )?;
-            if !*hold_ring {
-                k.flash.enqueue_kv_ring_commit(
-                    stream,
-                    RingCommitArgs {
-                        stage,
-                        base: &base,
-                        tokens: n,
+            // The launch writes the columns the value product reads.
+            let chunk = |y| ChunkRows {
+                q,
+                q_stride: sh.head_k,
+                q_at: sh.nope,
+                cs: &cs_rows,
+                latent: q_lat,
+                sinks,
+                tokens: n,
+                heads,
+                kq_scale: sh.kq_scale(),
+                y,
+                fault,
+            };
+            let columns = ChunkOut::Blocks32(per_head.columns(LATENT)?);
+            // A launch a gate holds runs once more for its rows in f32.
+            let mut f32_rows = if held.wants((l, sp.index)) {
+                Some(DeviceBuffer::zeroed(stream, n * heads * LATENT)?)
+            } else {
+                None
+            };
+            let hold = |y: &DeviceBuffer<f32>, keys: KeyRows| -> Result<HeldAttention, GpuError> {
+                let rows = n * heads;
+                Ok(HeldAttention {
+                    layer: l,
+                    chunk: sp.index,
+                    tokens: n,
+                    heads,
+                    kq_scale: sh.kq_scale(),
+                    rope: q.to_host_vec(stream)?[..rows * sh.head_k]
+                        .chunks_exact(sh.head_k)
+                        .flat_map(|r| r[sh.nope..sh.nope + ROPE].iter().copied())
+                        .collect(),
+                    cs: cs_rows.to_host_vec(stream)?,
+                    latent: q_lat.to_host_vec(stream)?[..rows * LATENT].to_vec(),
+                    sinks: sinks.to_host_vec(stream)?,
+                    y: y.to_host_vec(stream)?[..rows * LATENT].to_vec(),
+                    keys,
+                })
+            };
+            let mut given = None;
+            match &mut stores[l] {
+                Store::Dsa(d) => {
+                    let keys = || ListedKeys {
+                        kv: &d.cache,
+                        list,
+                        counts: n_sel,
+                        stride: sh.top_k,
+                    };
+                    k.flash_chunk
+                        .enqueue_listed(stream, chunk(columns), keys())?;
+                    if let Some(y) = f32_rows.as_mut() {
+                        k.flash_chunk
+                            .enqueue_listed(stream, chunk(ChunkOut::Rows(y)), keys())?;
+                        let keys = KeyRows::Listed {
+                            cache: d.cache.buf().to_host_vec(stream)?,
+                            list: list.to_host_vec(stream)?[..n * sh.top_k].to_vec(),
+                            counts: n_sel.to_host_vec(stream)?[..n].to_vec(),
+                        };
+                        given = held.take(hold(y, keys)?);
+                    }
+                }
+                Store::Swa { ring } => {
+                    let base = winu(bases, sp.index, 1)?;
+                    let keys = || WindowKeys {
                         ring,
-                    },
-                )?;
+                        stage,
+                        pos: &base,
+                    };
+                    k.flash_chunk
+                        .enqueue_window(stream, chunk(columns), keys())?;
+                    if let Some(y) = f32_rows.as_mut() {
+                        k.flash_chunk
+                            .enqueue_window(stream, chunk(ChunkOut::Rows(y)), keys())?;
+                        let keys = KeyRows::Window {
+                            ring: ring.buf().to_host_vec(stream)?,
+                            stage: stage.buf().to_host_vec(stream)?[..n * ROW].to_vec(),
+                            base: base.to_host_vec(stream)?[0],
+                        };
+                        given = held.take(hold(y, keys)?);
+                    }
+                    if !*hold_ring {
+                        k.flash.enqueue_kv_ring_commit(
+                            stream,
+                            RingCommitArgs {
+                                stage,
+                                base: &base,
+                                tokens: n,
+                                ring,
+                            },
+                        )?;
+                    }
+                }
             }
+            let given = given
+                .map(|y| DeviceBuffer::from_host(stream, &y))
+                .transpose()?;
+            // The gate's launch writes the columns the output projection reads; a projection of
+            // another form, or one whose rows an importance collector reads, takes the gated rows
+            // below, through `project`.
+            let (qs, d) = w.q8_planes(WHAT, &names::attn_v_b(l))?;
+            per_head.enqueue(
+                stream,
+                (rows, gemm, &k.g32),
+                HeadsGemmArgs {
+                    qs,
+                    d,
+                    heads,
+                    rows_per_head: sh.head_v,
+                    m: n,
+                    x: match &given {
+                        Some(y) => HeadInput::Rows(HeadCols {
+                            x: y,
+                            stride: LATENT,
+                            off: 0,
+                        }),
+                        None => HeadInput::Filled,
+                    },
+                    y: av,
+                    fault,
+                },
+            )?;
+            let Arms::Wide(forms) = &mut *wide else {
+                return Err(shape("a chunk's head GEMMs beside the step's projections"));
+            };
+            project_wide_filled(
+                &wp.cx(n),
+                (forms_of(forms, a.wo.k())?, wp.dense),
+                l,
+                |act, fault| k.gate_quant.enqueue(stream, (av, g), n, act, fault),
+                &mut [(&a.wo, hid, o)],
+            )?
         }
+        HeadProducts::Cols(cols) => {
+            if held.wants((l, sp.index)) {
+                return Err(shape(
+                    "a walk of the step's launches holds no attention for a gate",
+                ));
+            }
+            let c = Heads { env, l, heads, n };
+            cols.query(&c, q, &cs_rows)?;
+            let geom = FlashGeom {
+                tokens: n,
+                heads,
+                rope_dims: ROPE,
+                latent_dims: LATENT,
+            };
+            match &mut stores[l] {
+                Store::Dsa(d) => k.flash.enqueue_flash_latent_sel_sink(
+                    stream,
+                    FlashSelArgs {
+                        q: &cols.q_cur,
+                        kv: &d.cache,
+                        list,
+                        counts: n_sel,
+                        stride: sh.top_k,
+                        kq_scale: sh.kq_scale(),
+                        geom,
+                        part_v: &mut cols.part_v,
+                        part_ms: &mut cols.part_ms,
+                        fault,
+                    },
+                    sinks,
+                    &mut cols.att,
+                )?,
+                Store::Swa { ring } => {
+                    let base = winu(bases, sp.index, 1)?;
+                    k.flash.enqueue_flash_window(
+                        stream,
+                        FlashWindowArgs {
+                            q: &cols.q_cur,
+                            ring,
+                            staged: Some(stage),
+                            pos: &base,
+                            sinks,
+                            kq_scale: sh.kq_scale(),
+                            geom,
+                            part_v: &mut cols.part_v,
+                            part_ms: &mut cols.part_ms,
+                            y: &mut cols.att,
+                        },
+                    )?;
+                    if !*hold_ring {
+                        k.flash.enqueue_kv_ring_commit(
+                            stream,
+                            RingCommitArgs {
+                                stage,
+                                base: &base,
+                                tokens: n,
+                                ring,
+                            },
+                        )?;
+                    }
+                }
+            }
+            cols.values(&c, av)?;
+            false
+        }
+    };
+    // 6. The output gate and projection where the launches above left the values, then its sandwich
+    //    norm.
+    if !filled {
+        k.out_gate.enqueue_out_gate_head(
+            stream,
+            OutGateArgs {
+                kind: OutGate::Proj,
+                attn: av,
+                gate: g,
+                n_head: heads,
+                m: n,
+                fault,
+                y: gated,
+            },
+            sh.head_v,
+        )?;
+        project(&wp, wide, l, n, gated, &mut [(&a.wo, hid, o)])?;
     }
-    // 7. Each head's values, the output gate, the output projection and its sandwich norm.
-    per_head.values(&chunk, att, av)?;
-    k.out_gate.enqueue_out_gate_head(
-        stream,
-        OutGateArgs {
-            kind: OutGate::Proj,
-            attn: av,
-            gate: g,
-            n_head: heads,
-            m: n,
-            fault,
-            y: gated,
-        },
-        sh.head_v,
-    )?;
-    project(&wp, wide, l, n, gated, &mut [(&a.wo, hid, o)])?;
     elem.enqueue_rms_norm(
         stream,
         o,

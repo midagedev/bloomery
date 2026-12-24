@@ -15,11 +15,11 @@ use super::grouped::{
     iq3xxs_lane, iq4xs_scale, q3k_code, q3k_scale_word, q5k_code, sbyte, ubyte, win,
 };
 use super::route::{
-    GEMM_MAX_EXPERTS, NO_EXPERT, ROUTE_HIST, ROUTE_THREADS, ROUTE_WARPS, route_id, tile_parts,
-    tile_word,
+    GEMM_MAX_EXPERTS, NO_EXPERT, ROUTE_HIST, ROUTE_THREADS, ROUTE_WARPS, route_id, scan_parts,
+    scan_word, tile_parts, tile_word,
 };
 use super::swiglu::swiglu_quant_block;
-use super::{GEMM_BN, GEMM_MAX_SLOTS};
+use super::{GEMM_BN, GEMM_SLOT_CAP};
 use crate::GpuError;
 use crate::fault::{FaultSink, FaultSite};
 use cuda_core::CudaContext;
@@ -104,7 +104,7 @@ mod gemm_kernels {
         let tid = thread::threadIdx_x() as usize;
         let lane = warp::lane_id() as usize;
         let wid = tid / 32;
-        let s_n = (n_slots as usize).min(GEMM_MAX_SLOTS);
+        let s_n = (n_slots as usize).min(GEMM_SLOT_CAP);
         let e_n = (n_experts as usize).clamp(1, GEMM_MAX_EXPERTS);
         let chunks = (ROUTE_HIST / e_n).min(ROUTE_WARPS);
         // Each chunk a whole number of passes; the last ones may be short or
@@ -217,12 +217,12 @@ mod gemm_kernels {
             0
         };
 
-        // Exclusive scan over experts of (count | tiles << 16): the low half
-        // is the expert's first index into `cols`, the high half its first
-        // tile. Neither half's sum reaches 1 << 16 (GEMM_MAX_SLOTS, and
-        // gemm_max_tiles's bound), so no carry crosses.
+        // Exclusive scan over experts of a count and its tiles ([`scan_word`]):
+        // the count part is the expert's first index into `cols`, the tile part
+        // its first tile. No sum of either part reaches the end of its bits
+        // (GEMM_SLOT_CAP, and gemm_max_tiles's bound), so no carry crosses.
         let tc = c.div_ceil(GEMM_BN as u32);
-        let v = c | (tc << 16);
+        let v = scan_word(c, tc);
         let mut incl = v;
         let mut o = 1u32;
         while o < 32 {
@@ -256,11 +256,10 @@ mod gemm_kernels {
         thread::sync_threads();
         // SAFETY: wid < 32, published by the barrier above.
         let excl = incl - v + unsafe { *wt.add(wid) };
-        let off = excl & 0xffff;
-        let toff = excl >> 16;
+        let (off, toff) = scan_parts(excl);
         if tid == ROUTE_THREADS - 1 {
             // SAFETY: n_tiles.len() >= 2; one thread writes it.
-            unsafe { *n_tiles.get_unchecked_mut(0) = (excl + v) >> 16 };
+            unsafe { *n_tiles.get_unchecked_mut(0) = scan_parts(excl + v).1 };
         }
         if tid < e_n {
             let mut i = 0u32;

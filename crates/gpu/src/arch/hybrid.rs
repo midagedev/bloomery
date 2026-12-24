@@ -30,7 +30,7 @@ use crate::fault::FaultSink;
 use crate::flash::PlaneAppend;
 use crate::flash_gqa::{FlashGqaKernels, GROUP, GqaArgs, HEAD, partials_ms_len, partials_v_len};
 use crate::flash_gqa_prefill::{FlashGqaPrefill, GqaPrefillArgs};
-use crate::gemm::{Gemm32Kernels, GemmInput, GemmKernels, GemmRoute};
+use crate::gemm::{Gemm32Kernels, GemmAct32, GemmInput, GemmKernels, GemmRoute};
 use crate::graph::Branch;
 use crate::head::Head;
 use crate::linear::out_gate::{OutGateArgs, OutGateKernels};
@@ -38,7 +38,7 @@ use crate::mamba2::{Mamba2Kernels, Mamba2Scratch, StepArgs};
 use crate::model::{ChainBody, Rollback};
 use crate::q5::Q8Blocks32;
 use crate::recur::RecStore;
-use crate::site::{self, Form, KGemvKernels, SiteTy, SiteWeight, WideActs, WideKernels};
+use crate::site::{self, Form, KGemvKernels, SiteTy, SiteWeight, WideActs, WideIn, WideKernels};
 use crate::tensor::{Pitched, dtod_2d};
 use crate::weights::{DevWeight, Weights};
 use crate::{DeviceTensor, Gpu, GpuError, Q8Act, Window};
@@ -1482,6 +1482,43 @@ pub fn project_wide(
     sites: &mut [(&Site, usize, &mut DeviceBuffer<f32>)],
 ) -> Result<(), GpuError> {
     project_wide_on(cx, acts, layer, x, sites, &mut [])
+}
+
+/// [`project_wide`] of the rows a launch of the caller's leaves in the sites' own form: `fill`
+/// writes the q8 blocks of 32 of the batch's `m` columns, and each site is one GEMM over them.
+/// `false`, with nothing enqueued, where a site reads another form, the unit holds the native FP4
+/// columns beside the blocks, or a collector reads the f32 rows: the caller writes those rows and
+/// takes [`project_wide`].
+pub fn project_wide_filled(
+    cx: &WideCx<'_>,
+    (acts, route): (&mut WideActs, &GemmRoute),
+    layer: usize,
+    fill: impl FnOnce(&mut GemmAct32, FaultSink) -> Result<(), GpuError>,
+    sites: &mut [(&Site, usize, &mut DeviceBuffer<f32>)],
+) -> Result<bool, GpuError> {
+    let tys: Vec<SiteTy> = sites.iter().map(|s| s.0.ty).collect();
+    let Some(act) = acts.blocks32_only(&tys) else {
+        return Ok(false);
+    };
+    fill(act, cx.gpu.layer_sink(layer)?)?;
+    let input = WideIn {
+        q128: None,
+        q32: acts.q32.as_ref(),
+        f32: None,
+    };
+    for (s, rows, y) in sites.iter_mut() {
+        site::gemm(
+            cx.gpu,
+            &cx.wk,
+            (s.ty, cx.w, SiteWeight::Resident(&s.name)),
+            *rows,
+            &input,
+            (route, GemmInput::PerSlot),
+            cx.m,
+            y,
+        )?;
+    }
+    Ok(true)
 }
 
 /// [`project_wide`] with the sites after the first enqueued each on its own of `branches` and the

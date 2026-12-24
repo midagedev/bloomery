@@ -455,6 +455,7 @@ pub(crate) fn attention_keys(
         k.kpool.enqueue_score_tail(
             stream,
             TailScoreArgs {
+                keys: sh.ctx,
                 q: &s.iq,
                 w: &s.wi,
                 n_keys: &words.n_keys,

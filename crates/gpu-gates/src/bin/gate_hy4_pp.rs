@@ -25,6 +25,10 @@
 //! - `forced_ffn_is_decode`: each layer's feed-forward block run alone by the decode chain on the
 //!   batch's own normed row (`ffn_norm`) of every position gives the batch's output within
 //!   [`FFN_BAND`], and a routed layer's picks are the batch's for every row.
+//! - `forced_engram_is_decode`: the decode chain steps the same ids, then runs each engram site
+//!   alone, over the rows its last step gathered, on the batch's own input streams of the last row:
+//!   the batch's output within [`ENGRAM_BAND`]. A site given another site's or another row's table
+//!   rows moves it; no other clause reads what the batch gathered.
 //! - `stores_are_read_by_decode`: after the batch walks a prompt, each layer's attention at the next
 //!   position run by the decode chain over the stores the batch left (the window ring, the cache,
 //!   the index ring, the pooled keys) against the same attention over stores the decode chain
@@ -42,7 +46,7 @@
 //! - `chunking_is_invariant`: the same prompt through a batch whose walks, attention chunks and
 //!   feed-forward units are a few rows each gives the large geometry's logits and continuation
 //!   within [`CHUNK_BAND`]: on set `e`, on the long prompt and on a prompt of [`BIG`] ids at the
-//!   released geometry (4,096 rows a walk, 2,560 a feed-forward unit).
+//!   released geometry (4,096 rows a walk and a feed-forward unit).
 //! - `refusals_are_named`: a geometry the kernels cannot hold, a prompt of no id and a prompt past
 //!   the context end by name, and the model keeps decoding after the last one.
 //!
@@ -50,8 +54,8 @@
 //! rows over the host tier's batch port) is held on the same file with the gate card's budget
 //! planned to half the experts, so every routed layer has a host share (`placed_load::levers`):
 //!
-//! - `placed_attention_is_decode` and `placed_ffn_is_decode`: the five sets through the placed
-//!   pass, each layer's attention and feed-forward block run alone by the whole-card decode chain on
+//! - `placed_attention_is_decode`, `placed_ffn_is_decode` and `placed_engram_is_decode`: the five sets
+//!   through the placed pass, each layer's attention, feed-forward block and engram site run alone by the whole-card decode chain on
 //!   the pass's own rows, within [`ATTN_BAND`] and [`FFN_BAND`] with the router's picks the pass's:
 //!   a hosted layer's block is the card's slots and the host's sum added, so a back that leaves the
 //!   host's sum out moves every hosted layer's output far past the band.
@@ -101,7 +105,12 @@
 
 #[cfg(feature = "hy4")]
 fn main() -> std::process::ExitCode {
-    bloomery_gpu_gates::exit_with("gate_hy4_pp", gate::run())
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let run = match args.first().map(String::as_str) {
+        Some("--lab") => gate::lab(&args[1..]),
+        _ => gate::run(),
+    };
+    bloomery_gpu_gates::exit_with("gate_hy4_pp", run)
 }
 
 #[cfg(feature = "hy4")]
@@ -140,11 +149,13 @@ mod gate {
     use bloomery_gpu::host::xstream::{Costs, XLayer, XMode, XReport, XStreamBody};
     use bloomery_gpu::latent::POOL;
     use bloomery_gpu::{Gpu, GpuModel};
-    use bloomery_gpu_gates::hy4_pass;
     use bloomery_gpu_gates::rel::rel;
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
     use bloomery_gpu_gates::{GateError, RefManifest, checks_failed, open_split, verdict};
-    use bloomery_gpu_hy4::batch::{Cfg, Prompt, Q_MAX, WalkTaps, stage_width};
+    use bloomery_gpu_gates::{hy4_pass, hy4_rows};
+    use bloomery_gpu_hy4::batch::{
+        Cfg, HeldAttention, KeyRows, Prompt, Q_MAX, WalkTaps, stage_width,
+    };
     use bloomery_gpu_hy4::{
         Body, PASS_ROWS, PassShape, SHAPES, TAP_STAGES, WHOLE_SHAPE, prompt, prompt_placed,
     };
@@ -177,12 +188,12 @@ mod gate {
     /// The ids of the long prompt: set `e` repeated, past the index ring (259 rows) and many
     /// windows of 64.
     const LONG: usize = 300;
-    /// The ids of the big prompt: two walks of the released geometry (4,096 rows, then 104), and
-    /// two feed-forward units in the first (2,560 rows, then 1,536).
+    /// The ids of the big prompt: two walks of the released geometry (4,096 rows, then 104), the
+    /// first's experts over a full route table.
     const BIG: usize = 4200;
     /// The ids of the placed pass's census prompt: three walks of the pass's rows (512, 512, 76).
     const PLACED_IDS: usize = 1_100;
-    /// The card-whole pass's ids: one walk of [`WHOLE_SHAPE`] whose second unit is short.
+    /// The card-whole pass's ids: one walk of [`WHOLE_SHAPE`], short of its unit.
     const WHOLE_IDS: usize = 3_000;
     /// The streaming clause's walks: four units of a quarter of the pass's rows, so a walk of the
     /// fronts order holds four units in flight and its last is short.
@@ -226,6 +237,10 @@ mod gate {
     /// the same rounding.
     /// PIN(2026-11-19): 1.5 x the worst measured, 1.18e-2 over five sets and five layers.
     const ATTN_BAND: f64 = 1.8e-2;
+
+    /// An engram site run alone by the decode chain on the batch's streams, against the batch's
+    /// output, relative L2 of a row's four streams: one projection's activation rounding.
+    const ENGRAM_BAND: f64 = 4.0e-3;
 
     /// A layer's attention at the position after the prompt, over the batch's stores, against the
     /// decode chain's over stores it built from the same rows, relative L2: the cache rows carry
@@ -391,9 +406,50 @@ mod gate {
     /// model it is given is the whole-card one, whose decode chain the clause runs each block on.
     type TapSource<'a> = dyn FnMut(&mut GpuModel<Body>, &[u32]) -> Result<WalkTaps, GateError> + 'a;
 
-    /// Clauses `{kind}_attention_is_decode` and `{kind}_ffn_is_decode` of set `name`: a walk (`source`:
-    /// the whole-card batch for `forced`, the placed pass for `placed`) runs `ids`, then the
-    /// whole-card model's decode chain runs each block alone on the walk's inputs.
+    /// Clause `{kind}_engram_is_decode` of set `name`: the whole-card model decodes `ids`, then runs
+    /// every engram site alone, over the rows its last step gathered from the table, on the walk's
+    /// input streams of the last row.
+    fn engram_is_decode(
+        m: &mut GpuModel<Body>,
+        name: &str,
+        ids: &[u32],
+        (kind, taps): (&str, &WalkTaps),
+    ) -> Result<bool, GateError> {
+        let sites: Vec<usize> = (0..KINDS.len()).filter(|&l| KINDS[l].1).collect();
+        let (input, out) = (slot("l_out"), slot("engram_out"));
+        let hidden = m.body(NAME)?.hidden();
+        m.reset()?;
+        for &id in ids {
+            m.step(&[id])?;
+        }
+        let last = ids.len() - 1;
+        let (gpu, w, body) = m.body_parts(NAME)?;
+        let worst = sites
+            .iter()
+            .map(|&l| {
+                let got = body.engram_alone(gpu, w, l, row(taps, (l - 1, input), last, hidden))?;
+                Ok(rel(&got, row(taps, (l, out), last, hidden)))
+            })
+            .collect::<Result<Vec<f64>, GateError>>()?;
+        let pass = !sites.is_empty() && worst.iter().all(|&r| r <= ENGRAM_BAND);
+        let cells: Vec<String> = sites
+            .iter()
+            .zip(&worst)
+            .map(|(l, r)| format!("{l}={r:.2e}"))
+            .collect();
+        println!(
+            "{kind}_engram_is_decode set={name} rows={} engram_out_rel=[{}] band={ENGRAM_BAND:.1e} {}",
+            ids.len(),
+            cells.join(" "),
+            verdict(pass)
+        );
+        Ok(pass)
+    }
+
+    /// Clauses `{kind}_attention_is_decode`, `{kind}_ffn_is_decode` and
+    /// `{kind}_engram_is_decode` of set `name`: a walk (`source`: the whole-card batch for `forced`,
+    /// the placed pass for `placed`) runs `ids`, then the whole-card model's decode chain runs each
+    /// block alone on the walk's inputs.
     fn forced_is_decode(
         m: &mut GpuModel<Body>,
         name: &str,
@@ -408,11 +464,16 @@ mod gate {
             &format!("{kind}_ffn_is_decode set={name}"),
             Tag::SelfConsistency,
         )?;
-        if !attn && !ffn {
+        let engram = tier::run_clause(
+            &format!("{kind}_engram_is_decode set={name}"),
+            Tag::SelfConsistency,
+        )?;
+        if !attn && !ffn && !engram {
             return Ok(true);
         }
         let t = ids.len();
         let taps = source(m, ids)?;
+        let sites_ok = !engram || engram_is_decode(m, name, ids, (kind, &taps))?;
         let hidden = m.body(NAME)?.hidden();
         let (gpu, w, body) = m.body_parts(NAME)?;
         let mut ok = true;
@@ -475,7 +536,7 @@ mod gate {
             );
             ok &= pass;
         }
-        Ok(ok)
+        Ok(ok && sites_ok)
     }
 
     /// Clause `stores_are_read_by_decode` of the prompt `name`: after the batch walks `ids`, each
@@ -688,7 +749,7 @@ mod gate {
         check(
             "a feed-forward unit past the GEMM's slots",
             try_cfg(Cfg {
-                ffn_rows: 4096,
+                ffn_rows: Cfg::PROMPT.ffn_rows + 1,
                 ..SMALL
             }),
             "slots",
@@ -1293,6 +1354,174 @@ mod gate {
             verdict(named)
         );
         Ok(held && within && named)
+    }
+
+    /// `v` as the little-endian file `path`.
+    fn write<const N: usize, T: Copy>(
+        path: &std::path::Path,
+        v: &[T],
+        le: impl Fn(T) -> [u8; N],
+    ) -> Result<(), GateError> {
+        let bytes: Vec<u8> = v.iter().flat_map(|&x| le(x)).collect();
+        Ok(std::fs::write(path, bytes)?)
+    }
+
+    /// The outputs of a held launch with no card kernel's arithmetic in them.
+    fn exact_attention(h: &HeldAttention) -> Vec<f32> {
+        let keys = match &h.keys {
+            KeyRows::Window { ring, stage, base } => hy4_rows::Keys::Window {
+                ring,
+                stage,
+                base: *base as usize,
+            },
+            KeyRows::Listed {
+                cache,
+                list,
+                counts,
+            } => hy4_rows::Keys::Listed {
+                cache,
+                list,
+                counts,
+            },
+        };
+        let q = hy4_rows::Queries {
+            heads: h.heads,
+            scale: h.kq_scale,
+            rope: &h.rope,
+            cs: &h.cs,
+            latent: &h.latent,
+            sinks: &h.sinks,
+        };
+        hy4_rows::exact(&q, &keys.rows(), &|t| keys.of(t))
+    }
+
+    /// The lab mode, off the gate's clauses: the whole-card body of any Hy4 file whose card holds it,
+    /// over prompts of a file of ids, each from one of the first ids named
+    /// (`<ids file>:<first id>[,<first id>...]`; `rows` reads the first alone).
+    ///
+    /// - `rows <model> <ids> <dir> <n> <l>:<c>...`: the prompt batch over `n` ids, the attention launch
+    ///   of layer `l`'s chunk `c` written under `<dir>/l<l>c<c>.*`, which `gate_hy4_attn --rows`
+    ///   reads.
+    /// - `pass <model> <ids> <out> <n>...`: the logits row after the prompt batch over each `n` ids, one
+    ///   after another in `<out>`, a prompt's counts together.
+    /// - `exact <model> <ids> <out> <n>...`: the same rows with every attention launch answered by the
+    ///   host's f32 products ([`hy4_rows::exact`]).
+    /// - `chain <model> <ids> <out> <n>...`: the same rows from the decode chain, one id a step, the
+    ///   counts ascending.
+    pub fn lab(args: &[String]) -> Result<(), GateError> {
+        const USAGE: &str =
+            "--lab rows|pass|exact|chain <model> <ids>:<first>[,<first>...] <out> <n>...";
+        let [mode, model, ids, out, rest @ ..] = args else {
+            return Err(USAGE.into());
+        };
+        let (path, first) = ids.rsplit_once(':').ok_or(USAGE)?;
+        let text: Vec<u32> = std::fs::read_to_string(path)?
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<Result<_, _>>()?;
+        let out = std::path::Path::new(out);
+        let split = gguf::Split::open(std::path::Path::new(model))?;
+        bloomery_gpu_gates::expect_arch(&split, Arch::Hy4, RECIPE)?;
+        let most: usize = if mode == "rows" { &rest[..1] } else { rest }
+            .iter()
+            .map(|n| n.parse::<usize>())
+            .try_fold(0, |a, n| n.map(|n| a.max(n)))?;
+        let prompts = first
+            .split(',')
+            .map(|f| {
+                let ids = text.get(f.parse()?..).and_then(|t| t.get(..most));
+                Ok(ids.ok_or("fewer ids than the prompt")?)
+            })
+            .collect::<Result<Vec<&[u32]>, GateError>>()?;
+        let ids = prompts[0];
+        let mut m = Body::open(Gpu::new()?, split, most.next_multiple_of(1024) + 1024)?;
+        println!("lab: open, resident_bytes={}", m.resident_bytes());
+        let batch = |m: &mut GpuModel<Body>| -> Result<Prompt, GateError> {
+            let (gpu, w, body) = m.body_parts(NAME)?;
+            Ok(Prompt::new(gpu, w, body, Cfg::PROMPT)?)
+        };
+        match mode.as_str() {
+            "rows" => {
+                let asked = rest[1..]
+                    .iter()
+                    .map(|a| {
+                        let (l, c) = a.split_once(':').ok_or(USAGE)?;
+                        Ok((l.parse()?, c.parse()?))
+                    })
+                    .collect::<Result<Vec<(usize, usize)>, GateError>>()?;
+                let mut p = batch(&mut m)?;
+                p.hold_attention(asked);
+                let token = batch_prompt(&mut m, &mut p, ids)?;
+                std::fs::create_dir_all(out)?;
+                for h in p.take_held() {
+                    let name = format!("l{}c{}", h.layer, h.chunk);
+                    let at = |part: &str| out.join(format!("{name}.{part}"));
+                    for (part, v) in [
+                        ("rope", &h.rope),
+                        ("cs", &h.cs),
+                        ("latent", &h.latent),
+                        ("sinks", &h.sinks),
+                        ("y", &h.y),
+                    ] {
+                        write(&at(part), v, f32::to_le_bytes)?;
+                    }
+                    let kind = match &h.keys {
+                        KeyRows::Window { ring, stage, base } => {
+                            write(&at("ring"), ring, u16::to_le_bytes)?;
+                            write(&at("stage"), stage, u16::to_le_bytes)?;
+                            format!("window {base}")
+                        }
+                        KeyRows::Listed {
+                            cache,
+                            list,
+                            counts,
+                        } => {
+                            write(&at("cache"), cache, u16::to_le_bytes)?;
+                            write(&at("list"), list, u32::to_le_bytes)?;
+                            write(&at("counts"), counts, u32::to_le_bytes)?;
+                            "listed 0".to_string()
+                        }
+                    };
+                    let meta = format!("{} {} {} {kind}\n", h.tokens, h.heads, h.kq_scale);
+                    print!("lab: {name}: {meta}");
+                    std::fs::write(at("meta"), meta)?;
+                }
+                println!("lab: greedy id after {} ids: {token}", ids.len());
+            }
+            "pass" | "exact" | "chain" => {
+                let mut rows = Vec::new();
+                let mut p = (mode != "chain").then(|| batch(&mut m)).transpose()?;
+                if let (Some(p), "exact") = (p.as_mut(), mode.as_str()) {
+                    p.attend_by(Box::new(exact_attention));
+                }
+                for (first, ids) in first.split(',').zip(prompts) {
+                    let (t, mut done) = (std::time::Instant::now(), 0);
+                    m.reset()?;
+                    for n in rest {
+                        let n: usize = n.parse()?;
+                        let token = match p.as_mut() {
+                            Some(p) => batch_prompt(&mut m, p, &ids[..n])?,
+                            None => {
+                                let mut token = 0;
+                                for &id in ids.get(done..n).ok_or("the counts do not ascend")? {
+                                    token = m.step(&[id])?;
+                                }
+                                done = n;
+                                token
+                            }
+                        };
+                        println!(
+                            "lab: {mode} {n} ids from {first}: greedy {token}, {:.0} s",
+                            t.elapsed().as_secs_f64()
+                        );
+                        rows.extend(m.logits()?);
+                    }
+                    write(out, &rows, f32::to_le_bytes)?;
+                }
+            }
+            _ => return Err(USAGE.into()),
+        }
+        Ok(())
     }
 
     pub fn run() -> Result<(), GateError> {

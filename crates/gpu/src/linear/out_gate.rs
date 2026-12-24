@@ -30,11 +30,12 @@
 use super::{HEAD, sigmoid};
 use crate::GpuError;
 use crate::fault::{FaultSink, FaultSite};
+use crate::gemm::{GemmAct32, quant32_group};
 use crate::launch_u32;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::convert::cvt_bf16x2_f32;
 use cuda_device::float::mul_rn_f32;
-use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread};
+use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread, warp};
 use cuda_host::cuda_module;
 use model::arch::models::OutGate;
 use std::sync::Arc;
@@ -196,6 +197,160 @@ pub struct OutGateArgs<'a> {
     pub m: usize,
     pub fault: FaultSink,
     pub y: &'a mut DeviceBuffer<f32>,
+}
+
+#[cuda_module]
+mod out_gate_quant_kernels {
+    use super::*;
+
+    /// `q8_1_32(attn · sigmoid(gate))` over `n_cols` columns of `32 · blocks` values, the gate's
+    /// shape the attention's ([`OutGate::Proj`]): each value as [`attn_out_gate_sigmoid`] computes
+    /// it, a value that is not finite NaN and raised as that entry's, the columns quantized by the
+    /// 32-value quantizer's own body in its geometry (one warp a column and group of four blocks,
+    /// eight warps a block).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            attn.len() >= n_cols * 32 * blocks,
+            gate.len() >= n_cols * 32 * blocks,
+            2 * steps >= blocks,
+            q.len() >= n_cols * 16 * steps,
+            d.len() >= n_cols * 2 * steps,
+            s.len() >= n_cols * 2 * steps
+        )
+    )]
+    pub fn attn_out_gate_sigmoid_quant32(
+        attn: &[f32],
+        gate: &[f32],
+        n_cols: u32,
+        blocks: u32,
+        groups: u32,
+        steps: u32,
+        mut q: DisjointSlice<u32>,
+        mut d: DisjointSlice<f32>,
+        mut s: DisjointSlice<i32>,
+        fault: FaultSink,
+    ) {
+        let grp = thread::index_1d().get() / 32;
+        let groups = groups as usize;
+        if grp >= n_cols as usize * groups {
+            return; // warp-uniform
+        }
+        let col = grp / groups;
+        let gi = grp - col * groups;
+        let lane = warp::lane_id() as usize;
+        let blocks = blocks as usize;
+        let b = (4 * gi + (lane >> 3)).min(blocks - 1);
+        let base = col * 32 * blocks + 32 * b + 4 * (lane & 7);
+        let mut v = [0.0f32; 4];
+        let mut ok = true;
+        let mut i = 0usize;
+        #[unroll]
+        while i < 4 {
+            // SAFETY: b < blocks, so base + 3 < (col + 1)·32·blocks, inside both inputs by the
+            // launch contract.
+            let (a, g) = unsafe { (*attn.get_unchecked(base + i), *gate.get_unchecked(base + i)) };
+            let out = mul_rn_f32(a, sigmoid(g));
+            let fine = a.is_finite() & g.is_finite() & out.is_finite();
+            ok &= fine;
+            v[i] = if fine { out } else { f32::NAN };
+            i += 1;
+        }
+        if !ok {
+            fault.raise(FaultSite::F32Product);
+        }
+        // SAFETY: the warp enters with one (col, gi), col < n_cols and gi < groups =
+        // ceil(blocks / 4) (the launcher's); the planes' bounds are the launch contract's.
+        let refused = unsafe {
+            quant32_group(
+                v,
+                col,
+                gi,
+                blocks,
+                steps as usize,
+                lane,
+                &mut q,
+                &mut d,
+                &mut s,
+            )
+        };
+        if refused && lane & 7 == 0 {
+            fault.raise(FaultSite::QuantColumn);
+        }
+    }
+}
+
+/// The gate and the 32-value quantizer of its product in one launch, loaded into a context: the
+/// input of an output projection that reads q8 blocks of 32 ([`GemmAct32`]), with the product's f32
+/// rows written nowhere.
+pub struct OutGateQuantKernels {
+    module: out_gate_quant_kernels::LoadedModule,
+}
+
+impl OutGateQuantKernels {
+    /// Load this file's device bundle into `ctx`. Load-time only.
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<OutGateQuantKernels, GpuError> {
+        // SAFETY: this package owns the embedded device bundle produced for the module above; the
+        // launcher checks its launch contract.
+        let module = unsafe { crate::shared_module!(out_gate_quant_kernels, ctx)? };
+        Ok(OutGateQuantKernels { module })
+    }
+
+    /// Enqueue `act = q8_1_32(attn · sigmoid(gate))` over the first `m` columns of `act.k()` values:
+    /// the planes [`OutGateKernels::enqueue_out_gate_head`] under [`OutGate::Proj`] and then
+    /// `Gemm32Kernels::enqueue_quantize_gemm32` leave, bit for bit, and the faults they raise. Refused
+    /// by name: a short input and what `GemmAct32::planes_mut` refuses. Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue(
+        &self,
+        stream: &CudaStream,
+        (attn, gate): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
+        m: usize,
+        act: &mut GemmAct32,
+        fault: FaultSink,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "out_gate::enqueue_quant";
+        let n = m * act.k();
+        if attn.len() < n || gate.len() < n {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "attn.len() {} / gate.len() {} (need {m} columns of {})",
+                    attn.len(),
+                    gate.len(),
+                    act.k()
+                ),
+            ));
+        }
+        let (blocks, steps) = (act.blocks(), act.steps());
+        let groups = blocks.div_ceil(4);
+        let warps = launch_u32(WHAT, "warps", m * groups)?;
+        let p = act.planes_mut(WHAT, m)?;
+        let cfg = LaunchConfig1D::new(warps.div_ceil(8), OUT_GATE_THREADS, 0);
+        let prep = self.module.prepare_attn_out_gate_sigmoid_quant32(cfg)?;
+        self.module.attn_out_gate_sigmoid_quant32(
+            stream,
+            &prep,
+            attn,
+            gate,
+            launch_u32(WHAT, "columns", m)?,
+            launch_u32(WHAT, "blocks", blocks)?,
+            launch_u32(WHAT, "groups", groups)?,
+            launch_u32(WHAT, "steps", steps)?,
+            p.q,
+            p.d,
+            p.s,
+            fault,
+        )?;
+        Ok(())
+    }
 }
 
 /// The loaded module. Owns no stream: each enqueue takes the engine stream.

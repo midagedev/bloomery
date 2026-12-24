@@ -44,11 +44,11 @@ use model::placement::kernels::DownForms;
 use runtime::sched::{self, At, LayerProgram, Overlap, PortKind};
 
 use super::{
-    Buf, Cfg, Env, FFN_NORM, FFN_OUT, INDEX_RING, L_OUT, N_EXPERT, N_USED, PassShape, Proj, Prompt,
-    Span, WalkTaps, attention, engram, ffn, io, post, pre_norm, project, stage, tap, tap_words,
-    win, winu,
+    Buf, Cfg, ColHeads, Env, FFN_NORM, FFN_OUT, INDEX_RING, L_OUT, N_EXPERT, N_USED, PassShape,
+    Proj, Prompt, Span, WalkTaps, attention, engram, ffn, io, post, pre_norm, project, stage, tap,
+    tap_words, win, winu,
 };
-use crate::body::{Body, Ffn, Layer, ROW, Store};
+use crate::body::{Body, Ffn, Layer, ROW, Shape, Store};
 use crate::draft_tap::DraftTap;
 
 /// The most rows one verify runs.
@@ -105,16 +105,18 @@ pub struct RowsPass {
 /// The device bytes the verify holds on a load of `ctx` positions, never below what
 /// [`RowsPass::new`] makes: the prompt batch's buffers at [`MAX_ROWS`] rows
 /// ([`super::pass_bytes`], whose wide forms and routed GEMM rows, which the verify does not make,
-/// stand for its one-row forms and its card leg), its rope tails' tables and a stage a window layer. A plan counts them as
-/// `PlanInputs::verify_reserve`, and the load holds the made bytes to it.
+/// stand for its one-row forms and its card leg), the step's per-head launches' ([`ColHeads`]) and a
+/// stage a window layer. A plan counts them as `PlanInputs::verify_reserve`, and the load holds the
+/// made bytes to it.
 ///
 /// # Errors
 /// [`GpuError`] by name for a shape the body is not built for.
 pub fn verify_bytes(hp: &Hparams, ctx: usize) -> Result<u64, GpuError> {
     let batch = super::pass_bytes(hp, ctx, PassShape::of(MAX_ROWS))?;
     let stages = hp.n_layer * MAX_ROWS * ROW * size_of::<u16>();
-    let tails = super::tail_gather_bytes((0..hp.n_layer).map(|l| hp.heads(l)), MAX_ROWS);
-    Ok(batch + (stages + tails) as u64)
+    let counts: Vec<usize> = (0..hp.n_layer).map(|l| hp.heads(l)).collect();
+    let heads = ColHeads::bytes_at(&Shape::of(hp, ctx)?, &counts, MAX_ROWS);
+    Ok(batch + (stages + heads) as u64)
 }
 
 impl RowsPass {
@@ -560,6 +562,7 @@ fn enqueue(gpu: &Gpu, w: &Weights, body: &mut Body, head: &mut Head) -> Result<(
         layers,
         k,
         rope_rows,
+        pos0: None,
     };
     let n_layers = layers.len();
     let cur = match placed.as_mut() {

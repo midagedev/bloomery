@@ -37,7 +37,7 @@
 
 use bloomery_gpu::card_leg::LegStacks;
 use bloomery_gpu::card_slots::CardAcc;
-use bloomery_gpu::gemm::{GEMM_MAX_SLOTS, GemmRoute, RouteSet};
+use bloomery_gpu::gemm::{GEMM_SLOT_CAP, GemmRoute, RouteSet};
 use bloomery_gpu::hc_ident::{HC, HeadArgs, MIX};
 use bloomery_gpu::head::Head;
 use bloomery_gpu::heads_gemm::HeadsGemm;
@@ -82,13 +82,13 @@ pub const PASS_ROWS: usize = model::moe::UNION_MAX_COLS;
 /// What this file's refusals name.
 const PASS: &str = "hy4 placed pass";
 
-/// The rows of a unit on a load whose card holds every routed expert ([`WHOLE_SHAPE`]): half the
-/// widest walk, whose slots fit one grouped GEMM. No host union reads its rows.
-pub const WHOLE_ROWS: usize = Cfg::PROMPT.cap / 2;
+/// The rows of a unit on a load whose card holds every routed expert ([`WHOLE_SHAPE`]): the
+/// widest walk, whose slots fill one route table. No host union reads its rows.
+pub const WHOLE_ROWS: usize = Cfg::PROMPT.cap;
 
 /// The pass a load with every routed expert on the card takes: a routed layer's experts are read
-/// once a unit, so the walk is cut into as few units as the GEMM's slots let.
-pub const WHOLE_SHAPE: PassShape = PassShape::walk(WHOLE_ROWS, 2);
+/// once a unit, so the walk is one unit.
+pub const WHOLE_SHAPE: PassShape = PassShape::walk(WHOLE_ROWS, 1);
 
 /// A pass shape: the rows of a unit, the rows of its attention chunk (the engram and attention
 /// sub-layers run `q_rows` rows a launch) and the units a walk holds.
@@ -217,7 +217,7 @@ fn pass_cfg(shape: PassShape) -> Result<Cfg, GpuError> {
 }
 
 // The unit's slots fit one grouped GEMM.
-const _: () = assert!(PASS_ROWS <= WHOLE_ROWS && WHOLE_ROWS * N_USED <= GEMM_MAX_SLOTS);
+const _: () = assert!(PASS_ROWS <= WHOLE_ROWS && WHOLE_ROWS * N_USED <= GEMM_SLOT_CAP);
 
 /// The device bytes a placed pass of `shape` holds on a load of `ctx` positions, never below
 /// what [`PlacedPass::new`] makes: the plan's prompt reserve ([`PlanInputs::with_prompt_reserve`]),
@@ -245,25 +245,20 @@ pub fn pass_bytes(hp: &Hparams, ctx: usize, shape: PassShape) -> Result<u64, Gpu
         .as_ref()
         .map_or((0, 1), |e| (e.layers.len(), e.n_cols()));
     let ff = hp.dense_ff.max(hp.experts.shared_width);
-    let (wv, wms) = bloomery_gpu::flash::window_partials_lens(q * heads, sh.window);
-    let part_v = bloomery_gpu::flash::partials_v_len(q * heads, sh.top_k).max(wv);
-    let part_ms = bloomery_gpu::flash::partials_ms_len(q * heads, sh.top_k).max(wms);
     let f32s = 2 * cap * HC * n
         + 2 * cap * ROPE
         + sites * cap * cols * (ENGRAM_W + 1)
         + r * MIX
         + 2 * r * n
         + 2 * q * sh.q_lora
-        + 2 * q * heads * sh.head_k
-        + q * heads * ROW
+        + q * heads * sh.head_k
+        + q * heads * LATENT
         + 3 * q * ROW
         + q * sh.idx_heads * INDEX_HEAD
         + q * INDEX_HEAD
         + q * sh.idx_heads
         + q * sh.idx_heads * INDEX_HEAD
         + q * sh.idx_heads
-        + part_v
-        + part_ms
         + q * heads * LATENT
         + 3 * q * heads * sh.head_v
         + 2 * r * n
@@ -1020,6 +1015,7 @@ fn walk_pass(
         layers,
         k,
         rope_rows,
+        pos0: Some(pos0 as usize),
     };
     let n_layers = layers.len();
     let mut leg = BatchLeg::new(gpu.stream(), &mut shell.hybrid, hsum, rows);

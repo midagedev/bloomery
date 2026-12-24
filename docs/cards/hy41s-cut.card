@@ -1,0 +1,25 @@
+# Decomposition (2026-12-24, before the run). Hy4's prompt attention at 4,096 ids, chunks of 256 rows, medians-free means of one nsys trace:
+#   window (30 layers x 16 chunks, 64 heads): segment pass 3.02 ms + merge 1.17 ms = 2.0 s a pass
+#   sparse (12 x 16, 32 heads):               segment pass 5.27 ms + merge 1.74 ms = 1.35 s a pass
+# Its cut is the decode step's: 64 keys a segment, so a block stages 16 query rows again for every segment and writes 16 x 512 f32 of
+# partial a segment, which the merge reads back. Bytes a chunk: window 268 MB of partials + 38 MB of queries x 8 segments = 570 MB in
+# 3.02 ms = 189 GB/s, merge 302 MB in 1.17 ms = 259 GB/s; sparse (1,536 live keys a row, the mean over the first 4,096 rows) 403 + 453 MB in
+# 5.27 ms = 162 GB/s, merge 420 MB in 1.74 ms = 242 GB/s. All four are the card's memory (235.6 GB/s measured, 273 the part's): the
+# launches write and read partials, they do not compute. The arithmetic (576 clocks of f16 mma + 2,048 of f32 V a 16 x 32 tile) is 0.35 and
+# 0.53 ms a chunk on 48 SMs.
+# One segment a row (BLOOMERY_FLASH_SEG=8192, an existing lever; it cuts the decode step alike, which this card does not read): window 138 MB
+# and sparse 69 MB a chunk in all, 0.6 and 0.3 ms. A block then walks 16 or 48 tiles one after another; 1,024 and 512 blocks on 48 SMs x 4.
+# The one term no derivation fixes is a tile's latency. At 1..2.5 x the arithmetic: window 0.6..1.3 ms, sparse 0.9..2.0 ms a chunk, for 4.18
+# and 7.01: 7.72 s -> 5.0..5.7 s.
+kind: ab
+question: is Hy4.1-flash's prompt attention on GB10 bound by the partials its decode cut writes, and what does one segment a row give?
+term: prompt tok/s, 4,096 ids, warm engram rows, Hy4.1-flash Q4_K_M (the community file) whole on GB10, bloomery-serve, units of 2,048 rows: BLOOMERY_FLASH_SEG=8192 over unset
+unit: %
+predict: +35..+55
+rounds: 3
+sd: 0.6 % the first A/B's three warm 4,096-id prompts of the edited arm (13,660, 13,657, 13,577 ms)
+condition: one packed binary, a fresh server an arm, the order turned each round, no other compute process on the card, no bench hold; run by
+  plain ssh (spark-run.sh, the shared lock taken with flock -s), its spark-box probe line printed before and after
+decide-in: make one segment a row the prompt chunk's cut in crates/gpu/src/flash.rs, then trace what is left of the tile's latency
+decide-below: trace one launch of each and read the tile's latency before any kernel is written
+decide-above: make it the prompt chunk's cut, and re-price the shared-key tile against the shorter launch

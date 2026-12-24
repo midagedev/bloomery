@@ -27,6 +27,7 @@ use bloomery_gpu::card_leg::{CardLeg, LegBufs, LegShape, LegStacks};
 use bloomery_gpu::checkpoint::{Checkpoints, Marked};
 use bloomery_gpu::engram_delta::EngramDeltaKernels;
 use bloomery_gpu::flash::{FlashKernels, partials_ms_len, partials_v_len, window_partials_lens};
+use bloomery_gpu::flash_chunk::FlashChunkKernels;
 use bloomery_gpu::flash_gqa::FlashGqaKernels;
 use bloomery_gpu::fused::FusedKernels;
 use bloomery_gpu::gemm::Gemm32Kernels;
@@ -40,7 +41,7 @@ use bloomery_gpu::host::swap_source::{ResidencySpec, hosted_stacks};
 use bloomery_gpu::hybrid::{Chain, Hybrid, SlotMap};
 use bloomery_gpu::kpool::KpoolKernels;
 use bloomery_gpu::latent::{INDEX_HEAD, INDEX_ROW, LatentKernels, POOL};
-use bloomery_gpu::linear::out_gate::OutGateKernels;
+use bloomery_gpu::linear::out_gate::{OutGateKernels, OutGateQuantKernels};
 use bloomery_gpu::model::{
     ChainBody, HostServed, Resident, Rollback, Slots, StepKernels, refuse_reserve_past, stage_run,
 };
@@ -308,10 +309,13 @@ pub(crate) struct Kernels {
     pub(crate) step: StepKernels,
     pub(crate) fused: FusedKernels,
     pub(crate) flash: FlashKernels,
+    /// A prompt chunk's attention, whole rows a block.
+    pub(crate) flash_chunk: FlashChunkKernels,
     pub(crate) latent: LatentKernels,
     pub(crate) kpool: KpoolKernels,
     pub(crate) qsa: QsaKernels,
     pub(crate) out_gate: OutGateKernels,
+    pub(crate) gate_quant: OutGateQuantKernels,
     pub(crate) hc: HcIdentKernels,
     pub(crate) engram: EngramDeltaKernels,
     pub(crate) router: Router,
@@ -722,10 +726,12 @@ impl Kernels {
             step: StepKernels::load(ctx)?,
             fused: FusedKernels::load(ctx)?,
             flash: FlashKernels::load(ctx)?,
+            flash_chunk: FlashChunkKernels::load(ctx)?,
             latent: LatentKernels::load(ctx)?,
             kpool: KpoolKernels::load(ctx)?,
             qsa: QsaKernels::load(ctx)?,
             out_gate: OutGateKernels::load(ctx)?,
+            gate_quant: OutGateQuantKernels::load(ctx)?,
             hc: HcIdentKernels::load(ctx)?,
             engram: EngramDeltaKernels::load(ctx)?,
             router: Router::load(ctx)?,
@@ -837,7 +843,8 @@ impl Body {
         let embd = names::token_embd();
         let host_side =
             |name: &str| name == names::ENGRAM_TABLE || name == embd || nextn(&hp, name);
-        let (free, total) = gpu.mem_info()?;
+        // On unified memory the driver's free bytes leave the page cache out; the room counts it.
+        let (free, total) = (gpu.alloc_room()?, gpu.mem_info()?.1);
         let bytes: u64 = file
             .iter_tensors()
             .filter(|(_, t)| !host_side(&t.name))

@@ -22,7 +22,7 @@
 //! cycled from the ref-synth dump) and an IQ3_XXS stack of 400 rows an
 //! expert, each under the four routings — at T ∈ {1, 15, 16, 17, 64, 511,
 //! 512, 4096} for the top-10 cases, the card route's run of a whole ubatch
-//! at the route table's 40,960-slot cap — with the same checks, the T = 1 outputs against
+//! at 40,960 slots — with the same checks, the T = 1 outputs against
 //! the i-quant row cores (`iq3_xxs_rows`, `iq4_xs_rows`) over the repacked
 //! stack as a diagnostic, a NaN `d` super-block's outputs NaN, and
 //! `from_ggml`'s acceptance of the two types.
@@ -98,8 +98,9 @@
 //! Qwen3 stack's shape (128 experts, top-8: up to 32,768 slots), a Qwen3.6
 //! one's (257 experts — the shared expert joined as the last — and nine
 //! slots a token: up to 36,864 slots in 31 chunks), a Qwen3.8 card route's
-//! (512 experts, ten slots a token: up to 40,960 slots, the route's cap, in
-//! 16 chunks) and a V4.1 one's (384 experts, top-6), and the dense table (`enqueue_route_dense`)
+//! (512 experts, ten slots a token: up to 40,960 slots in 16 chunks), a Hy4
+//! one's (512 experts, top-16: up to 65,536 slots, the route's cap) and a
+//! V4.1 one's (384 experts, top-6), and the dense table (`enqueue_route_dense`)
 //! at the same counts: the slot list and the tiles bit for bit the host's
 //! stable grouping — experts ascending, each expert's slots ascending, runs
 //! cut into tiles of at most `GEMM_BN`. Then at 32,768 slots: three ids past
@@ -399,7 +400,7 @@ mod bench_arm;
 mod gate {
     use bloomery_gpu::arch::qwen3moe::ubatch::UBATCH;
     use bloomery_gpu::gemm::{
-        GEMM_BN, GEMM_MAX_SLOTS, GemmAct, GemmArgs, GemmInput, GemmKernels, GemmRoute, GemmTile,
+        GEMM_BN, GEMM_SLOT_CAP, GemmAct, GemmArgs, GemmInput, GemmKernels, GemmRoute, GemmTile,
         GemmWeight,
     };
     use bloomery_gpu::hybrid::HOST;
@@ -1839,11 +1840,11 @@ mod gate {
             ("k_not_256", GemmAct::new(stream, 8, 1000).is_err()),
             (
                 "slots_over_limit",
-                GemmRoute::new(stream, GEMM_MAX_SLOTS + 1, n_exp).is_err(),
+                GemmRoute::new(stream, GEMM_SLOT_CAP + 1, n_exp).is_err(),
             ),
             (
                 "act_over_limit",
-                GemmAct::new(stream, GEMM_MAX_SLOTS + 1, k).is_err(),
+                GemmAct::new(stream, GEMM_SLOT_CAP + 1, k).is_err(),
             ),
             (
                 "unfilled_route",
@@ -2154,6 +2155,7 @@ mod gate {
             ("qwen35", q35.logits(), q35.slots()),
             ("qwen38", 512usize, 10usize),
             ("v41", 384usize, 6usize),
+            ("hy4", 512usize, 16usize),
         ] {
             let max_slots = max_tok * top_k;
             let mut route = GemmRoute::new(stream, max_slots, n_exp)?;
@@ -3699,7 +3701,9 @@ mod gate {
         // The grouped int8 GEMM (`bloomery_gpu::gemm`): Qwen3-30B-A3B's routed
         // gate shape — 128 experts of 768 x 2048 Q4_K, top-8, every slot reading
         // its token's column — and the dense 2048 x 2048 Q4_K case, each at T
-        // tokens up to the largest ubatch (4096: 32,768 routed slots). The route
+        // tokens up to the largest ubatch (4096: 32,768 routed slots), and Hy4's
+        // routed gate shape, 512 experts of 1536 x 1536, top-16, at the prompt
+        // pass's two unit sizes (2048: 32,768 slots, 64 an expert). The route
         // table is built once per T and its launch priced on its own; the GEMM
         // arm is the GEMM alone. Beside the usual row: the
         // arithmetic rate `2 * slots * rows * K` over the graph minimum, and that
@@ -3719,9 +3723,11 @@ mod gate {
                 peak.map_or_else(|| "?".to_string(), |p| format!("{p}"))
             );
             let sink = gpu.unlabelled_sink();
-            for (label, n_exp, top_k, rows, k) in [
-                ("moe", 128usize, 8usize, 768usize, 2048usize),
-                ("dense", 1, 1, 2048, 2048),
+            const TS: &[usize] = &[16, 64, 256, 512, 1024, 2048, 4096];
+            for (label, n_exp, top_k, rows, k, ts) in [
+                ("moe", 128usize, 8usize, 768usize, 2048usize, TS),
+                ("dense", 1, 1, 2048, 2048, TS),
+                ("hy4", 512, 16, 1536, 1536, &[512, 2048, 4096]),
             ] {
                 if only.is_some_and(|o| !o.starts_with(&format!("gemm_q4k_{label}_t"))) {
                     continue;
@@ -3734,7 +3740,7 @@ mod gate {
                     n_rows,
                     cols,
                 )?;
-                for t in [16usize, 64, 256, 512, 1024, 2048, 4096] {
+                for &t in ts {
                     let op = format!("gemm_q4k_{label}_t{t}");
                     if only.is_some_and(|o| o != op) {
                         continue;
@@ -3956,7 +3962,10 @@ mod gate {
         /// 19968), at T ∈ {8, 16} (the draft's block is 16 rows), each beside
         /// the row kernel the draft runs today over the same planes and f32
         /// columns (`gemv_q8_0_<label>_t<T>`, `enqueue_q8_0_gemv_wide`: two
-        /// launches of eight columns at T 16). Then K 2560 stacks around
+        /// launches of eight columns at T 16). Hy4's two largest attention
+        /// matrices, the output gate `hy4gate` (16384 × 3072) and the output
+        /// `hy4wo` (3072 × 16384), at the prompt pass's attention chunk (256)
+        /// and at 2048. Then K 2560 stacks around
         /// one resident-block wave read from the loaded slab entry, a block per
         /// 128-row slab and tile: at T 16 (one tile) one block under (`wavem1`),
         /// one wave (`wave`) and one block over (`wavep1`); at T 65 (two tiles,
@@ -3995,6 +4004,8 @@ mod gate {
                 ("dfo", 6656, 4096, &[8, 16]),
                 ("dfgu", 19968, 6656, &[8, 16]),
                 ("dfdown", 6656, 19968, &[8, 16]),
+                ("hy4gate", 16384, 3072, &[256, 2048]),
+                ("hy4wo", 3072, 16384, &[256, 2048]),
                 ("wavem1", 128 * (wave - 1), 2560, &[16]),
                 ("wave", 128 * wave, 2560, &[16]),
                 ("wavep1", 128 * (wave + 1), 2560, &[16]),

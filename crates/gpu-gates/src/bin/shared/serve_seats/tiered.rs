@@ -688,6 +688,21 @@ pub fn residency_pick(
     residency::at_plan(carry, plan, 0, pick)
 }
 
+/// The word a load runs: `chosen`, the word its stream was chosen under, resolved by `at_load`
+/// again on the plan the load runs where that plan holds a prompt pass (`passed`), whose bytes may
+/// leave a layer fewer card slots than the plan `chosen` read. An `off` stays: the load keeps no
+/// ring for a machine.
+fn loaded_pick(
+    chosen: Option<ResidencyPick>,
+    passed: bool,
+    at_load: impl FnOnce() -> Result<Option<ResidencyPick>, GateError>,
+) -> Result<Option<ResidencyPick>, GateError> {
+    match chosen {
+        Some(pick) if passed && pick.word != "off" => at_load(),
+        kept => Ok(kept),
+    }
+}
+
 /// After the plan's record: a set word's room check, the hosted churn pool's `residency host`
 /// record under `mid`, and the load's word with the pool's host bytes.
 pub fn settle_pick(plan: &Plan<'_>, pick: ResidencyPick) -> Result<(Residency, u64), GateError> {
@@ -1324,13 +1339,6 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         |p| S::residency(&levers, &flags, place, &p.plan),
         |pick| pick.word == "off",
     )?;
-    if let Some(pick) = pick {
-        record::require(record::groups::tiered::LEVER, "tiered::run");
-        record::residency_lever(pick).eprint();
-        if let Some(detail) = pick.why.detail() {
-            eprintln!("{detail}");
-        }
-    }
     eprintln!("{}", asked.line());
     let slot_ctx = usize::try_from(asked.slot_ctx)?;
     S::check_ctx(&inputs, slot_ctx)?;
@@ -1400,6 +1408,16 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             .map_err(|e| format!("--place {}: the prompt pass's plan: {e}", place.name()))?,
         None => asked.plan,
     };
+    let pick = loaded_pick(pick, passed.is_some(), || {
+        S::residency(&levers, &flags, place, &plan)
+    })?;
+    if let Some(pick) = pick {
+        record::require(record::groups::tiered::LEVER, "tiered::run");
+        record::residency_lever(pick).eprint();
+        if let Some(detail) = pick.why.detail() {
+            eprintln!("{detail}");
+        }
+    }
     record::plan(place.name(), plan.machine, &plan).eprint();
     if let Some((pass, _, rows, wider)) = &passed {
         record::require(record::groups::tiered::PASS, "tiered::run");
@@ -1626,7 +1644,7 @@ mod tests {
 
         use bloomery_gpu_gates::bind::AutoSlots;
         use bloomery_gpu_gates::record::{self, Log};
-        use bloomery_levers::{Levers, UnhostedPool};
+        use bloomery_levers::{Levers, ResidencyWhy, UnhostedPool};
         use model::arch::place_hybrid::PlaceError;
         use model::placement::ctx_ask::Rule;
         use model::placement::{Host, HostGrow, HostTotals, Machine, ModelTensors, Node, Plan};
@@ -1690,6 +1708,29 @@ mod tests {
             kv_host: bloomery_levers::KvHost::Off,
             card_experts_cap: None,
         };
+        // The word chosen on two card experts a layer is `off` on a load whose prompt pass leaves
+        // one; a load without a pass keeps it, and an `off` is not asked again.
+        let on = |card_experts| {
+            let mut plan = plan.clone();
+            plan.n_l[0] = card_experts;
+            super::residency_pick(
+                &levers,
+                super::Place::A,
+                &plan,
+                (false, bloomery_levers::RESIDENCY_SERVING),
+                UnhostedPool::NotCarried,
+            )
+            .map(Some)
+        };
+        let word = |chosen, passed, card_experts| {
+            super::loaded_pick(on(chosen).unwrap(), passed, || on(card_experts))
+                .unwrap()
+                .map(|pick| (pick.word, pick.why))
+        };
+        let no_room = Some(("off", ResidencyWhy::NoRoom { fewest: 1 }));
+        assert_eq!(word(2, true, 1), no_room);
+        assert_eq!(word(2, false, 1), Some(("mid-p0-s1", ResidencyWhy::Place)));
+        assert_eq!(word(1, true, 2), no_room);
         let select = |n| {
             let mut plan = plan.clone();
             plan.n_l[0] = if n == 1 { 2 } else { 1 };

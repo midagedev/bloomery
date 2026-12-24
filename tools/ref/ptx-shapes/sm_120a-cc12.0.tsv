@@ -1007,13 +1007,20 @@ generate_ds41 gdn_conv_delta 0 0
 generate_ds41 hc_gated_enter_4x256 0 0
 generate_ds41 q5k_down_join 0 0
 generate_ds41 q6k_down_join 0 0
-# PIN(2026-12-24): Hy4's per-head prompt copy (crates/gpu/src/heads_gemm.rs) and the six entries an integrated card launches in their
-# plain entry's place (its rows' cache lines asked for first; hc_ident_pre_prefetch also reads all its gates' weights before it sums)
+# PIN(2026-12-24): the six entries an integrated card launches in their plain entry's place (its rows' cache lines asked for first; hc_ident_pre_prefetch also reads all its gates' weights before it sums)
 # at 0/0, measured by a scan of generate_ds41 at sm_120a (ptxas 13.3.73, JIT on the RTX 5090, cc 12.0).
-generate_ds41 copy_head_rows 0 0
 generate_ds41 hc_ident_pre_prefetch 0 0
 generate_ds41 kq_gate_up_act_q4k_prefetch 0 0
 generate_ds41 kq_gate_up_act_q5k_prefetch 0 0
 generate_ds41 kq_gate_up_act_q8_0_prefetch 0 0
 generate_ds41 q8_0_gemv_prefetch 0 0
 generate_ds41 q8_0_gemv_w2_prefetch 0 0
+# PIN(2026-12-25): Hy4's prompt attention over whole chunks (crates/gpu/src/flash_chunk.rs), its per-head rows quantized where they lie
+# (heads_gemm.rs) and the output gate that writes the output projection's q8 columns (linear/out_gate.rs),
+# at 0/0, measured by gate-ptx-spill on an RTX 5090 (sm_120a, cc 12.0).
+generate_ds41 attn_out_gate_sigmoid_quant32 0 0
+generate_ds41 flash_chunk_listed 0 0
+generate_ds41 flash_chunk_listed_q32 0 0
+generate_ds41 flash_chunk_window 0 0
+generate_ds41 flash_chunk_window_q32 0 0
+generate_ds41 quantize_head_rows 0 0

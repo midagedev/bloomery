@@ -1902,6 +1902,17 @@ impl WideActs {
         })
     }
 
+    /// The q8 blocks of 32 a launch of the caller's may write in place of [`WideActs::quantize`] for
+    /// sites of types `tys`: where the sites read no other form, the unit holds the blocks with no
+    /// native FP4 columns beside them, and no collector reads the f32 rows.
+    pub fn blocks32_only(&mut self, tys: &[SiteTy]) -> Option<&mut GemmAct32> {
+        let want = Self::wants_of(tys);
+        let only = want.q32 && !want.q128 && !want.f32 && !want.mxfp8 && !want.fp4;
+        self.q32
+            .as_mut()
+            .filter(|a| only && !a.has_native_form() && crate::imatrix::collector().is_none())
+    }
+
     /// The forms as views.
     pub(crate) fn views_mut(&mut self) -> WideActsMut<'_> {
         WideActsMut {

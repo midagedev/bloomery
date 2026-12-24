@@ -40,6 +40,7 @@ pub mod host_stats;
 #[cfg(feature = "hy4")]
 #[path = "arch/hy4_pass.rs"]
 pub mod hy4_pass;
+pub mod hy4_rows;
 pub mod ik_norm;
 pub mod ik_q8_2;
 pub mod image_plan;
