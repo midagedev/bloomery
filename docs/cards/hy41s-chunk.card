@@ -1,0 +1,23 @@
+# Decomposition (2026-12-24, before the run). The 4,096-id prompt of Hy4.1-flash reads 7,662..7,718 ms on GB10 with the decode step's cut
+# (64 keys a segment) and 6,069..6,156 with one segment a row (hy41s-cut.card). At one segment a row the bound is the value half: a
+# thread reads its 512 weights from shared memory a 32-key tile, 8,704 warp-loads, against 576 clocks for the scores on the tensor cores.
+# flash_chunk (crates/gpu/src/flash_chunk.rs) takes one token's 32 heads over its whole key range a block of 512 threads, scores and values
+# both on mma.sync.m16n8k16 (PTX ISA, "mma.sync"; 4 clocks a launch of 1,024 FLOP [derived]), the weights split into two f16 parts, no
+# partials and no merge launch. A 256-row chunk of a window layer reads 0.2..0.3 ms and of a sparse one 0.3..0.45 [derived: 48 SMs, one
+# block an SM, 88,192 B of shared memory], 16 chunks a layer, 30 + 12 layers: 0.10..0.14 + 0.06..0.09 s, where the trace of the present pass
+# holds 3.3 s of attention. What stays: experts ~1.6 s, dense GEMMs ~1.0, the rest ~1.8 [derived from the trace]. The term a derivation
+# cannot fix: what a block of 88 KB alone on its SM really gets from the tensor cores.
+kind: ab
+question: how much faster is Hy4.1-flash's 4,096-id prompt on GB10 when the attention runs its scores and values on the tensor cores?
+term: prompt tok/s, 4,096 ids, warm engram rows, Hy4.1-flash Q4_K_M (the community file) whole on GB10, bloomery-serve: flash_chunk over the
+  segment kernels (serve-last, commit 1be924d35)
+unit: %
+predict: +45..+75
+rounds: 3
+sd: 0.6 % the first A/B's three warm 4,096-id prompts of the edited arm (13,660, 13,657, 13,577 ms)
+condition: packed binaries, a fresh server an arm at a 65,536 context (15 GB stay free), the order turned each round, the second request of a server read, no other compute process on
+  the card, no bench hold; run by plain ssh (spark-run.sh, the shared lock taken with flock -s), its spark-box probe line printed before and
+  after
+decide-in: keep flash_chunk for both layer kinds, run its gates, then price the dense Q8_0 GEMMs
+decide-below: trace one prompt; keep the kind whose launch is shorter than its present pair and drop the other
+decide-above: keep both, and offer the kernel to the other latent prompts (mistrallarge4, ernie55) by their owners

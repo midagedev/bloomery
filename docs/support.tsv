@@ -438,15 +438,15 @@ cell	mistrallarge4	cuda	cut	attached	crates/app/src/arch/mod.rs	keep_positions(
 row	hy4	cuda	crates/gpu-hy4/ crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs crates/model/src/arch/hy4/ crates/app/src/arch/hy4/ crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs
 name	hy4	cuda	--model hy4	Hy4-Flash	Hy4.1-Flash
 cell	hy4	cuda	host	attached	crates/gpu-hy4/src/body.rs	Hybrid<HostRun>
-cell	hy4	cuda	nvme	attached	crates/gpu-hy4/src/placed.rs	hosted_hybrid_at(
+cell	hy4	cuda	nvme	attached	crates/gpu-hy4/src/placed.rs	hosted_hybrid_cols(
 cell	hy4	cuda	node	missing	no LegFamily: the tier card and the Spark node do not serve its experts	
 cell	hy4	cuda	xstream	attached	crates/gpu-hy4/src/batch/pass.rs	XStreamBody
 cell	hy4	cuda	residency	attached	crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs	residency: Residency
 cell	hy4	cuda	prompt_stream	attached	crates/gpu-hy4/src/body.rs	StreamSide
 cell	hy4	cuda	checkpoint	attached	crates/gpu-hy4/src/body.rs	Checkpoints
 cell	hy4	cuda	draft_mtp	na	the file carries no next-token layer (the reader's mtp is empty)	
-cell	hy4	cuda	draft_block	missing	no DSpark/DFlash draft is served for this family	
-cell	hy4	cuda	draft_lookup	missing	the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)	
+cell	hy4	cuda	draft_block	attached	crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs	DraftWord::Dspark
+cell	hy4	cuda	draft_lookup	attached	crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs	DraftWord::Lookup
 cell	hy4	cuda	parallel	attached	crates/app/src/arch/hy4/mod.rs	type Sequences = ResidentSequences
 cell	hy4	cuda	ctx	attached	crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs	choose_ctx(
 cell	hy4	cuda	ctx_floor	attached	crates/gpu-hy4/src/rooms.rs	fit_rooms(
@@ -456,7 +456,7 @@ cell	hy4	cuda	prompt_cache	missing	the one-chain seat's snapshot is the shared r
 cell	hy4	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
 cell	hy4	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	hy4	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
-cell	hy4	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
+cell	hy4	cuda	draft_sampled	attached	crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs	fn drafts_sampled(&self) -> bool
 cell	hy4	cuda	giveback	attached	crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs	set_kv_giveback(mode)
 cell	hy4	cuda	cut	attached	crates/app/src/arch/hy4/mod.rs	cut_checkpointed(
 row	ernie55	cuda	crates/gpu-ernie55/ crates/gpu-gates/src/bin/shared/serve_seats/ernie55.rs crates/model/src/arch/ernie55/ crates/app/src/arch/ernie55/ crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs

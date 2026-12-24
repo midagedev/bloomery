@@ -232,11 +232,11 @@ suite; Inkling 2 Mini UD-Q4_K_XL on an RTX 5090). `BLOOMERY_DRAFT` chooses the d
 
 | `BLOOMERY_DRAFT` | What drafts |
 |---|---|
-| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Mistral 5 Nano, its next-token block at one slot; on Inkling 2, the DSpark draft where its file is found, else the recall draft (under `--mmproj`, the recall draft on text requests and no draft on image requests); no draft on V4.1 |
+| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Mistral 5 Nano, its next-token block at one slot; on Inkling 2, the DSpark draft where its file is found, else the recall draft (under `--mmproj`, the recall draft on text requests and no draft on image requests); on Hy4.1-Flash, its DFly2.1 draft where the folder is beside the model; no draft on V4.1 |
 | `mtp` | the MTP draft, kept on whatever the context |
 | `off` | nothing |
-| `dspark` | DeepSeek's DSpark head on V4.1 (`BLOOMERY_DSPARK_MODEL` names it); on the qwen3 seat, an HF draft directory for a whole-card `qwen35moe` target |
-| `lookup` | the n-gram lookup draft (Qwen3.8, and on the qwen3 seat a whole-card verifying load) |
+| `dspark` | DeepSeek's DSpark head on V4.1 (`BLOOMERY_DSPARK_MODEL` names it); on the qwen3 seat, an HF draft directory for a whole-card `qwen35moe` target; on Hy4.1-Flash, its DFly2.1 draft beside the model |
+| `lookup` | the n-gram lookup draft (Qwen3.8, Hy4-Flash and Hy4.1-Flash, and on the qwen3 seat a whole-card verifying load) |
 | `recall` | the recall draft: the ids that followed the longest earlier match of the context's tail (Inkling 2's whole-card load, and on the qwen3 seat a whole-card verifying load); no file |
 
 **The yield rule (Qwen3.8, GLM-5.3 and the qwen3 seat).** Unset, the MTP draft yields to the context. It goes off when the plan with it leaves a slot half
@@ -306,8 +306,10 @@ continues such an answer (`cache_prompt`) starts from the same rows whether the 
 same ids and log-probabilities bit for bit at every continuation length, fresh or after a slot file or the prompt cache
 put the state back. Not covered: an answer that a `stop` string, the loop guard, an error or a closed connection ends can
 still leave a drafted window's rows past it (one id more than the plain run feeds, in the case the tests pin), and a
-continuation of that answer can return other bits; closing it is a separate change. The other models' drafted passes start
-wherever `n_predict` holds one id. Separately, a Qwen3.8 continuation of
+continuation of that answer can return other bits; closing it is a separate change. Hy4 keeps no
+row past either end under its drafts, and answers such a continuation as its undrafted run does with the same card experts
+and `BLOOMERY_RESIDENCY=off`. The other models served by the placed hybrid seat keep none past an end id; their drafted
+passes, and the rest of the models', start wherever `n_predict` holds one id. Separately, a Qwen3.8 continuation of
 fewer than 9 ids runs as passes and returns what the answer's own run would have returned next; one of 9 or more ids,
 or one that ends on a multiple of 4096 positions, runs as ubatches and returns other bits than that run. A Qwen3.8
 slot file saved by 0.4.3–0.4.5 (format 2) still loads: its rows are read as prompt rows, so its next request runs as
@@ -483,6 +485,11 @@ card's; the call's second line prints the bytes and how long the copies still wa
 memory at the load, and refuses by name a load that cannot run the pass; `off` turns it off. Unset, a load that cannot lend its slots runs without the pass and says why:
 `BLOOMERY_RESIDENCY=off` or an unset residency that resolves to `off`, an expert tier card (`--place bp`), and stacks other than Q3_K gates and ups beside
 a Q4_K or Q5_K down.
+
+**How a Hy4 prompt's attention runs.** `BLOOMERY_PROMPT_ATTENTION` takes one of two words, for Hy4-Flash and Hy4.1-Flash prompts only.
+`segments`, the default, runs the launches a decode step runs. `rows` is faster: one launch over whole key rows on the tensor cores.
+The two add the same products in another order, so the logits differ by rounding, and a greedy first token may. The load's
+`prompt pass shape` line names the word, and the plan counts the buffers of the word that runs.
 
 **Why a Qwen layer stays on the host.** Under the card expert rule, each printed plan is followed by `host only
 layer=… tensor=… why=…` records for routed tensors whose kernel contract keeps their layer off the card (the tensor's
@@ -1714,17 +1721,55 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   before the context is fitted: the unset context is the largest that leaves the draft its room, and a `--ctx` that
   leaves none is refused by name with the largest that fits. Unset serves the plain path.
 - **The hy4 seat (Hy4-Flash and Hy4.1-Flash).** One seat serves both; `--model hy4` with `-m` or `--hf` names the file.
-  It opens Tencent's `Q4_K_M` files (AngelSlim) and the `Q4_K_M` files llama.cpp's own converter makes; the `IQ2_M` of
-  that converter passes the header checks and has not been run. A converted file's template takes the efforts `no_think`
-  and `high` alone, and answers another with a 400. A
-  file whose routed gate or up experts are Q3_K, or whose dense weights and embedding are BF16 (Tencent's `IQ2_AH`), is
-  refused before anything loads, by the tensor's name. The n-gram table stays in the file: a token reads 64 of its rows
-  (54 or 96 bytes each) from wherever the file is. On an SSD the seat asks the drive for those rows alone. On a hard
-  disk, or an array with one in it, it lets the drive read ahead: the first long prompt waits while most of the table
-  comes in, and later ones find it in memory for as long as the host keeps it there. The load prints which it does
-  (`engram table: drive=rotational advice=read-around`). A converted file writes rope sections that place an image's
-  rows by grid, which this seat does not do: such a file serves text, `--mmproj` with it is refused, and a projector
-  found beside it is left out with one line that says so. The draft in the Hy4 files is not served.
+  It opens Tencent's `Q4_K_M` files (AngelSlim), the `Q4_K_M` files llama.cpp's own converter makes and bloomery's own
+  file, whose dense weights and head are Q4_K, Q5_K and Q6_K
+  ([quantize.md](quantize.md#bloomerys-own-hy41-flash-file)); the `IQ2_M` of that converter passes the header checks
+  and has not been run. The template of a converted file and of bloomery's own takes the efforts `no_think` and `high`
+  alone, and answers another with a 400. A file whose routed gate or up experts are Q3_K, or whose token embedding is
+  BF16 (Tencent's `IQ2_AH`), is refused before anything loads, by the tensor's name. The n-gram table stays in the
+  file: a token reads 64 of its rows (54 or 96 bytes each) from wherever the file is. On an SSD the seat asks the
+  drive for those rows alone. On a hard disk, or an array with one in it, it lets the drive read ahead: the first long
+  prompt waits while most of the table comes in, and later ones find it in memory for as long as the host keeps it
+  there. The load prints which it does (`engram table: drive=rotational advice=read-around`). A converted file writes
+  rope sections that place an image's rows by grid, which this seat does not do: such a file serves text, `--mmproj`
+  with it is refused, and a projector found beside it is left out with one line that says so. Tencent's file and
+  bloomery's own have no such key and take a projector: an image's rows run at the sequence's own positions, as in
+  llama.cpp, and not by grid as the model was trained.
+  With `BLOOMERY_DRAFT` unset the seat drafts Hy4.1-Flash with its DFly2.1 checkpoint where that lies beside the
+  model, and says so; `BLOOMERY_DRAFT=dspark` asks for that draft and stops the load where none fits. It looks for a
+  `config.json` with
+  `model-00132-of-00132.safetensors` in the model file's own folder, then for a folder whose name ends in `-DFly2.1` in
+  or beside that folder, then for a folder beside it that holds the released checkpoint's last file.
+  `--draft-model DIR` names the folder, or the safetensors file, instead. It drafts from one slot, so an unset
+  `--parallel` is then 1; one above 1, or `auto`, runs a found draft's seat plain, and is refused by name beside a
+  draft asked for. A round proposes
+  up to seven ids from the caches, the picked rows and the last hidden row the model's own pass left on the card, with a
+  confidence each, and one pass of the model verifies them behind the last id. The width of that pass follows the
+  measured walls of this machine's windows and the confidences: where most experts run on the host a wide window costs
+  several steps. A round whose first id the draft doubts runs the plain step, and a draft that does not pay on the last
+  twenty rounds closes: plain steps, with one proposal in sixteen to see whether it would pay again
+  (`BLOOMERY_MTP_WIDTH=fixed` always verifies all).
+  Read untimed (no timing lease) with bloomery's own Hy4.1-Flash file, ten texts, greedy, 256 ids each, `--ctx-size 8192`:
+  on a DGX Spark, one run each way, the draft gave 1.03 to 1.54 times the plain rate, mean 1.23, with the plain run's ids
+  on all ten. On an RTX 5090 with seven experts in ten on the host, one hold of the card (plain, drafted, plain) while
+  builds ran beside it: mean 1.10 over both plain runs, whose own means lie 6 % apart. Six texts were faster than both
+  plain runs and none slower than both. Single texts are not settled there: the plain run repeated, with the same ids,
+  read 0.85 to 1.35 of itself, and one of the two code texts read 1.00 of the first plain run and 0.74 of the second.
+  `BLOOMERY_DRAFT=off` is the way back.
+  The draft's weights and the verify's buffers are a reserve of the
+  plan, so a drafted load holds fewer card experts; its embedding rows, 742 MB, are pinned host memory. The load prints what
+  the draft takes (`draft cost`: its bytes, and the card experts and the context with it and without). A draft of other
+  shapes, or a file a download has not filled, is refused by name, as are the word with no draft beside the model and a
+  reserve the plan cannot hold. Hy4-Flash has the same shapes, so the file's names tell the two apart: beside a model
+  that states another release, or none, a draft the flag names runs with a warning and a found one does not. A found
+  draft never stops the server: refused, with a reserve the plan cannot hold, or with one that leaves the prompt pass no
+  room, it leaves plain steps and a `draft unset` line that says why. An image request drafts too. `BLOOMERY_DRAFT=off` runs plain steps whatever is beside the
+  model or named. `BLOOMERY_DRAFT=lookup` serves the n-gram draft, one id a
+  window, also from one slot: `--parallel` above 1 under either is refused by name, as are the two together. A greedy request keeps the drafted ids that are its rows'
+  best ids; a request that samples draws each id from its verified row with the generator the plain steps use. With no
+  expert moving and one count of card experts the ids are the plain path's, seed for seed. The last ids of an answer
+  `max_tokens` bounds are stepped. `off`, or unset with no draft found or named, serves plain steps, and `mtp` is refused: the
+  draft inside Tencent's files is not served.
 - **The mistral5 seat (Mistral 5 Nano and Flash).** Unset or `mtp`, `BLOOMERY_DRAFT` drafts the model's own next-token block, up to
   three ids a window (another while the block's own chance that all are kept is 0.7), on one slot; `off` serves plain
   steps, and so does an unset lever above one slot, where a set `mtp` is refused. The plan reserves the block's card

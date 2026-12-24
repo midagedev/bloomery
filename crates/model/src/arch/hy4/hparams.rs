@@ -372,6 +372,7 @@ impl Hparams {
         )?;
         hp.model_dims_agree(split)?;
         types_agree(split, hp.n_block)?;
+        trunk_types_agree(split, hp.n_layer)?;
         Ok(hp)
     }
 
@@ -723,4 +724,10 @@ fn sections(split: &Split, rotated: usize) -> Result<Option<[u32; 4]>, Placement
 /// ([`released::allowed_types`]), refused as the Hy4-flash reader ([`classify::types_agree`]).
 fn types_agree(split: &Split, n_block: usize) -> Result<(), PlacementError> {
     classify::types_agree(split, n_block, "Hy4-flash", released::allowed_types)
+}
+
+/// Every tensor of the trunk's blocks is in a type its site runs, where the next-token block's BF16
+/// has none ([`released::trunk_types`]).
+fn trunk_types_agree(split: &Split, n_layer: usize) -> Result<(), PlacementError> {
+    classify::types_agree(split, n_layer, "Hy4-flash trunk", released::trunk_types)
 }

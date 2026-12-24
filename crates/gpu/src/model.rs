@@ -1304,10 +1304,17 @@ impl<B: ChainBody> GpuModel<B> {
         }
     }
 
-    /// Whether any chain is captured.
+    /// Whether any chain of the selected slot is captured.
     #[must_use]
     pub fn has_capture(&self) -> bool {
         self.graphs.any()
+    }
+
+    /// Whether any chain is captured on the model: the selected slot's, a parked one's or a pass of
+    /// several slots'. What a load-time change to the buffers a capture addresses asks.
+    #[must_use]
+    pub fn holds_capture(&self) -> bool {
+        self.graphs.any() || self.slot_graphs.any() || self.parked.iter().any(|p| p.graphs.any())
     }
 
     /// Rewind to position 0 with empty caches — the fresh-context state for

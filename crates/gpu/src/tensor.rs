@@ -596,6 +596,13 @@ impl<T: DeviceCopy> PinnedRead<T> {
         stream: &CudaStream,
         src: &DeviceBuffer<T>,
     ) -> Result<&[T], GpuError> {
+        self.start(stream, src)?;
+        self.landed()
+    }
+
+    /// Enqueue the copy of the whole device buffer `src` into the pinned buffer; its values are
+    /// [`PinnedRead::landed`]'s.
+    pub fn start(&mut self, stream: &CudaStream, src: &DeviceBuffer<T>) -> Result<(), GpuError> {
         if src.len() != self.host.len() {
             return Err(GpuError::shape(
                 "PinnedRead::read_all",
@@ -606,11 +613,15 @@ impl<T: DeviceCopy> PinnedRead<T> {
                 ),
             ));
         }
-        // SAFETY: `self.host` has exact length `src.len()`; we synchronize
-        // `self.copied` immediately below before returning a reference to it,
-        // and `Drop` synchronizes `self.copied` before freeing.
+        // SAFETY: `self.host` has exact length `src.len()`; its values are read behind
+        // `self.copied` alone ([`PinnedRead::landed`]), and `Drop` synchronizes
+        // `self.copied` before freeing.
         unsafe { src.copy_to_pinned_host_async(stream, &mut self.host)? };
-        self.copied.record(stream)?;
+        Ok(self.copied.record(stream)?)
+    }
+
+    /// Wait for the last copy enqueued and return the host slice.
+    pub fn landed(&mut self) -> Result<&[T], GpuError> {
         self.copied.synchronize()?;
         Ok(self.host.as_slice())
     }
@@ -1234,6 +1245,18 @@ impl Q8Act {
 
     pub(crate) fn k(&self) -> usize {
         self.k
+    }
+
+    /// The device bytes of a form of `m` columns of `k` values, as the constructors allocate it
+    /// and [`Q8Act::device_bytes`] reads it: a plan's count before any is made. `k` is a whole
+    /// number of super-blocks.
+    #[must_use]
+    pub const fn bytes_at(m: usize, k: usize) -> usize {
+        let n_sb = k / Q8ACT_SB;
+        m * (64 * n_sb.div_ceil(2) * size_of::<u64>()
+            + (256 * n_sb.div_ceil(4) + 128 * n_sb.div_ceil(2)) * size_of::<u32>()
+            + 8 * n_sb * size_of::<i32>()
+            + 2 * n_sb * size_of::<f32>())
     }
 
     /// Device bytes of the five planes, as allocated.

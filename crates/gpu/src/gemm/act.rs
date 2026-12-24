@@ -1,7 +1,7 @@
 //! The GEMM's q8_1 activations, the quantizer launch that fills them, and
 //! the launch that fills them from a `Q8Act`'s q3 plane and scales alone.
 
-use super::{GEMM_MAX_SLOTS, GemmKernels};
+use super::{GEMM_SLOT_CAP, GemmKernels};
 use crate::cores::{q3_slot, q4_slot, q6_slot};
 use crate::fault::FaultSink;
 use crate::host::bulk::Rooms;
@@ -40,7 +40,7 @@ pub(crate) struct GemmActPlanesMut<'a> {
 }
 
 impl GemmAct {
-    /// Scratch for `cols` (1..=[`GEMM_MAX_SLOTS`]) columns of `k` values, `k`
+    /// Scratch for `cols` (1..=[`GEMM_SLOT_CAP`]) columns of `k` values, `k`
     /// a multiple of 256 up to the quantizer's cap. Load-time only.
     pub fn new(stream: &CudaStream, cols: usize, k: usize) -> Result<GemmAct, GpuError> {
         let [q3, q4, q6, s8, d8] = Self::lens(cols, k)?;
@@ -74,10 +74,10 @@ impl GemmAct {
     /// The planes' lengths at `cols` columns of `k` values.
     fn lens(cols: usize, k: usize) -> Result<[usize; 5], GpuError> {
         let what = "GemmAct::new";
-        if !(1..=GEMM_MAX_SLOTS).contains(&cols) {
+        if !(1..=GEMM_SLOT_CAP).contains(&cols) {
             return Err(GpuError::shape(
                 what,
-                format!("1 <= cols <= {GEMM_MAX_SLOTS}, got {cols}"),
+                format!("1 <= cols <= {GEMM_SLOT_CAP}, got {cols}"),
             ));
         }
         if !k.is_multiple_of(256) || !(256..=Q8ACT_MAX_K).contains(&k) {

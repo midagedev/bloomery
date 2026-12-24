@@ -51,7 +51,6 @@ use crate::Gpu;
 use crate::GpuError;
 use crate::argmax_spread::ArgmaxSpread;
 use crate::fault::{Fault, FaultSink, LAYER_HEAD};
-use crate::kquant::SelDown;
 use crate::mxfp4::{Nvfp4Kernels, W4A16_COLS};
 use crate::q5::Q8Blocks32;
 use crate::q8f32::{E4m3GemvArgs, E4m3Weight, GemvOut};
@@ -1122,21 +1121,15 @@ impl Head {
                         "a Q5_K head's kernels (made with the head)",
                     )
                 })?;
-                let down = SelDown {
-                    w: out_w,
-                    act: &*act,
-                    sel: &q.one,
-                    n_slots: self.m,
-                    rows_per_expert: out_w.rows(),
-                };
+                let dense = (out_w, &*act, &q.one);
                 match q.rows.as_mut() {
                     None => {
                         q.kernels
-                            .enqueue_gemv_q5k_sel(stream, &down, fault, &mut self.logits)?
+                            .enqueue_gemv_q5k_dense(stream, dense, fault, &mut self.logits)?
                     }
                     Some(r) => {
                         q.kernels
-                            .enqueue_gemv_q5k_sel(stream, &down, fault, &mut r.cols)?;
+                            .enqueue_gemv_q5k_dense(stream, dense, fault, &mut r.cols)?;
                         // `logits[v · m + c] = cols[c · n_vocab + v]`: the
                         // copy of an `m`-row, `n_vocab`-column matrix with
                         // the two counts as `token_major`'s `rows` and `m`.

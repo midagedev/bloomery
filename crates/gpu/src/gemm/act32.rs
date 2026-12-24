@@ -13,7 +13,7 @@ use super::f32tile::FORM_THREADS;
 #[cfg(not(bloomery_nvfp4_mma))]
 use super::f32tile::NATIVE_BUILD;
 use super::kernels32::Gemm32Kernels;
-use super::{GEMM_MAX_SLOTS, GEMM32_STEP};
+use super::{GEMM_SLOT_CAP, GEMM32_STEP};
 use crate::DeviceBufferRaw;
 use crate::fault::FaultSink;
 use crate::host::bulk::Rooms;
@@ -115,7 +115,7 @@ pub struct JoinNorm32Args<'a> {
 }
 
 impl GemmAct32 {
-    /// Scratch for `cols` (1..=[`GEMM_MAX_SLOTS`]) columns of `k` values, `k`
+    /// Scratch for `cols` (1..=[`GEMM_SLOT_CAP`]) columns of `k` values, `k`
     /// a positive multiple of 32 up to the quantizer's cap. Load-time only.
     pub fn new(stream: &CudaStream, cols: usize, k: usize) -> Result<GemmAct32, GpuError> {
         Self::with_planes(stream, cols, k, true)
@@ -165,10 +165,10 @@ impl GemmAct32 {
     /// refused by name.
     fn steps_of(cols: usize, k: usize) -> Result<usize, GpuError> {
         let what = "GemmAct32::new";
-        if !(1..=GEMM_MAX_SLOTS).contains(&cols) {
+        if !(1..=GEMM_SLOT_CAP).contains(&cols) {
             return Err(GpuError::shape(
                 what,
-                format!("1 <= cols <= {GEMM_MAX_SLOTS}, got {cols}"),
+                format!("1 <= cols <= {GEMM_SLOT_CAP}, got {cols}"),
             ));
         }
         if !k.is_multiple_of(32) || !(32..=Q8ACT_MAX_K).contains(&k) {

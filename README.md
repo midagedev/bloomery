@@ -89,7 +89,7 @@ Measured throughput in **tok/s** across representative machines (lease-guarded `
 | **RTX 5090 32 GB** | **Muse Glimmer 1.5** `NVFP4` *(draft 0.4.11)* | Whole card | **7,310** | 95.6 plain / **260.8** *(DFlash-2; +9.4 % vs `muse-inference` 238.5)* |
 | **RTX 5090 32 GB** | **Muse Glimmer 1.5** `Q4_K` GGUF *(0.4.11)* | Whole card | **3,700** | 89.1 plain / **231.3** *(NVFP4 draft, +42.7 %)* / **222.0** *(Q8_0 draft, +53.0 %)* |
 | **RTX 5090 32 GB** | **Nemotron Cascade 3** `Q4_K_M` *(0.4.11)* | Whole card | **20,713** | **431.1** plain *(+14.0 % vs `llama.cpp`)* / **387.8** dense8 *(+15.7 %)* |
-| **RTX 5090 32 GB** | **Qwen4-35B-A3B** `NVFP4` / `UD-Q4_K_XL` | Whole card | **15,428–15,628** | 284 plain / **614** *(MTP, the default, structured text)* / **977** *(DFlash-2, structured text)* |
+| **RTX 5090 32 GB** | **Qwen4-35B-A3B** `NVFP4` / `UD-Q4_K_XL` | Whole card | **15,428–15,628** | 284 plain / **614** *(`UD-Q4_K_XL` with MTP, its default, structured text; the `NVFP4` folder has no MTP draft)* / **977** *(`UD-Q4_K_XL` with DFlash-2, structured text)* |
 | **RTX 5090 32 GB** | **Mistral 5 Nano** `MXFP4` folder | Card + CPU | **7,357** *(4.8k)* | 193–203 plain / **257.6** *(MTP, the default, conversation)* / **419.9** *(structured text)* |
 | **RTX 5090 32 GB** | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | Card + CPU | 1,755 | **112.0** *(@ 512)* / **120.4** *(@ 4,096)* |
 | **RTX 5090 32 GB** | **DeepSeek-V4.1-Flash** `bq3km` + r8 *(0.4.6)* | Card + CPU | 494 / **1,411** *(16k, `1214` Q3_K_M)* | **68.8** *(@ 512)* / **51.1** *(@ 4,096)* |

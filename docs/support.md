@@ -6,7 +6,7 @@ not edit it by hand. `python3 tools/support.py render` rewrites it, and `python3
 tools/support.py check` fails when it is stale. `bloomery-serve --support` prints the same
 table without reading a model.
 
-27 rows, 594 cells: 277 yes, 154 n/a, 163 no.
+27 rows, 594 cells: 280 yes, 153 n/a, 161 no.
 
 ## How to read it
 
@@ -44,7 +44,7 @@ table without reading a model.
 | Muse Spark Open 816B-A42B (`--model musespark`) | yes | yes | yes | yes | yes | yes | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
 | K-EXAONE-2.0-750B-A37B, Flint (`--model flint`) | yes | yes | yes | no [2] | yes | no [6] | yes | no [4] | yes | no [7] | no [8] | yes |
 | Mistral Large 4 (`--model mistrallarge4`) | yes | yes | yes | yes | yes | yes | yes | no [4] | n/a [1] | yes | yes | yes |
-| Hy4-Flash, Hy4.1-Flash (`--model hy4`) | yes | yes | no [13] | yes | yes | yes | yes | yes | n/a [1] | no [7] | no [8] | n/a [11] |
+| Hy4-Flash, Hy4.1-Flash (`--model hy4`) | yes | yes | no [13] | yes | yes | yes | yes | yes | n/a [1] | yes | yes | yes |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | yes | yes | no [13] | yes | yes | yes | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
 | Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes | no [19] | yes | yes | yes | yes | no [20] | yes | n/a [21] | no [22] | yes |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | yes | no [13] | yes | yes | yes | yes | yes | n/a [1] | yes | yes | yes |
@@ -155,7 +155,7 @@ Why a model holds one slot, as its own refusal says it:
 
 - **DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`)**: the host target holds one sequence (host_seat.rs); --parallel above 1 is refused by name
 
-The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own card, so `--parallel` above 1 is refused by name while it runs (`draft_slots` in `serve_seats/served.rs`). The MTP and lookup drafts keep the slots. It holds for: DeepSeek-V4.1-Flash (`--model ds41`), Qwen3-30B-A3B-Instruct-2507 (`--model qwen3`), Qwen3.8-27B, Ornith-1.5-122B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B (`--model qwen3`), Qwen4-35B-A3B, Qwen3.8-Flash-Next (`--model qwen38`), Raon-1-mini-preview (`--model raon1`), Mistral Large 4 (`--model mistrallarge4`), Inkling 2 Small, Inkling 2 Mini (`--model inkling2`), Muse Glimmer 1.5 30B (`--model glimmer`).
+The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own card, so `--parallel` above 1 is refused by name while it runs (`draft_slots` in `serve_seats/served.rs`). The MTP and lookup drafts keep the slots. It holds for: DeepSeek-V4.1-Flash (`--model ds41`), Qwen3-30B-A3B-Instruct-2507 (`--model qwen3`), Qwen3.8-27B, Ornith-1.5-122B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B (`--model qwen3`), Qwen4-35B-A3B, Qwen3.8-Flash-Next (`--model qwen38`), Raon-1-mini-preview (`--model raon1`), Mistral Large 4 (`--model mistrallarge4`), Hy4-Flash, Hy4.1-Flash (`--model hy4`), Inkling 2 Small, Inkling 2 Mini (`--model inkling2`), Muse Glimmer 1.5 30B (`--model glimmer`).
 
 ## What the columns mean
 
@@ -212,7 +212,7 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 - **Muse Spark Open 816B-A42B (`--model musespark`)**, 6 missing: Block draft [7], Lookup draft [8], K/V floor [4], Slot files [42], Cache files [43], K/V share between slots [66]
 - **K-EXAONE-2.0-750B-A37B, Flint (`--model flint`)**, 10 missing: Expert stream [2], Prompt stream [6], Checkpoints [49], Block draft [7], Lookup draft [8], K/V floor [4], Prompt cache [46], Slot files [42], Cache files [43], K/V share between slots [66]
 - **Mistral Large 4 (`--model mistrallarge4`)**, 2 missing: K/V floor [4], K/V share between slots [66]
-- **Hy4-Flash, Hy4.1-Flash (`--model hy4`)**, 7 missing: Spark node [13], Block draft [7], Lookup draft [8], Prompt cache [46], Slot files [42], Cache files [43], K/V share between slots [66]
+- **Hy4-Flash, Hy4.1-Flash (`--model hy4`)**, 5 missing: Spark node [13], Prompt cache [46], Slot files [42], Cache files [43], K/V share between slots [66]
 - **ERNIE 5.5 Flash Preview (`--model ernie55`)**, 8 missing: Spark node [13], Block draft [7], Lookup draft [8], K/V floor [4], Prompt cache [46], Slot files [42], Cache files [43], K/V share between slots [66]
 - **Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`)**, 4 missing: Spark node [19], Lookup draft [22], K/V floor [20], K/V share between slots [66]
 - **Inkling 2 Small, Inkling 2 Mini (`--model inkling2`)**, 5 missing: Spark node [13], Prompt cache [40], Slot files [42], Cache files [43], K/V share between slots [66]

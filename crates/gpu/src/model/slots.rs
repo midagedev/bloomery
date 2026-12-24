@@ -449,6 +449,10 @@ impl SlotGraphs {
             .map(|(_, g)| g)
     }
 
+    pub(super) fn any(&self) -> bool {
+        !self.0.is_empty()
+    }
+
     pub(super) fn clear(&mut self) {
         self.0.clear();
     }

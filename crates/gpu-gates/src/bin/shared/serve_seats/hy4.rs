@@ -10,6 +10,7 @@
 //!                    [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache]
 //!                    [--api-key KEY] [--api-key-file FNAME]
 //!                    [--mmproj FILE [--image-min-tokens N] [--image-max-tokens N]]
+//!                    [--draft-model FOLDER]
 //!
 //! What this file holds is what Hy4-flash's architecture forces. A window layer's ring, a sparse
 //! layer's index ring and the engram history hold the position they stand at alone, so the body
@@ -52,8 +53,25 @@
 //! Hy4.1-flash file of llama.cpp's converter) places an image's rows by grid, which this seat does
 //! not: `--mmproj` is refused with it, and a projector found beside it leaves the text served.
 //!
+//! `BLOOMERY_DRAFT=lookup` drafts one id a window from the prompt's and the answer's own ids and
+//! verifies it beside the last id in one pass of two rows (`bloomery_gpu_hy4::batch::rows`), one
+//! slot; the plan then keeps the verify's buffers out of the expert budget
+//! (`PlanInputs::verify_reserve`).
+//!
+//! `--draft-model FOLDER` drafts with Hy4.1-flash's DFly2.1 checkpoint (`bloomery_gpu_hy4::dfly`):
+//! up to seven ids a window from the caches, the lists and the hidden row the last pass left on the
+//! card, a confidence each, the rows a window verifies chosen by the common width chooser from the
+//! windows' measured walls (`BLOOMERY_MTP_WIDTH`). One slot; its weights, its tap and its embedding
+//! rows are set aside before the experts are placed. `BLOOMERY_DRAFT=off` runs plain steps. Without
+//! the flag and with `BLOOMERY_DRAFT` unset the seat looks for the checkpoint beside the model
+//! ([`dfly_set::BESIDE`]): one that is the model's drafts the same, one that is not is named on a
+//! `draft unset` record and the seat steps, as it does where there is none.
+//!
 //! The seat itself is the common owner's ([`super::hybrid`]); its records are the common hybrid
 //! seat's (`record::BLOOMERY_SERVE_HYBRID`).
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::host::xstream::{XMode, XStreamBody};
@@ -62,17 +80,35 @@ use bloomery_gpu_gates::generate::Place;
 use bloomery_gpu_gates::hy4_pass::{self, Picked};
 use bloomery_gpu_gates::vision_seat::{PleImage, TextFacts};
 use bloomery_gpu_gates::{GateError, record, side_seat};
-use bloomery_levers::Levers;
+use bloomery_gpu_hy4::dfly::{self, Dfly};
+use bloomery_gpu_hy4::{MAX_ROWS, arm_draft, draft_tap_bytes};
+use bloomery_levers::{DraftWord, Levers};
 use gguf::Split;
 use model::arch::Arch;
 use model::arch::hy4::hparams::Hparams;
 use model::arch::hy4::place::PlanInputs;
 use model::placement::PlacementError;
+use model::placement::workstation::BlockDraftBytes;
+use refset::arch::hy4::dfly as dfly_set;
+use runtime::width::{Mode as WidthMode, Seed};
 use serve::ServeError;
 
-use super::hybrid::{Family, Passed};
+use super::hybrid::{Family, NamedBy, Passed};
+use super::hybrid_draft::{BlockDraft, BlockName, DraftFile, LookupDraft, SeatDraft};
 use super::tiered::{BuildMachine, PassAttempt, PassPlan};
 use super::xstream_rule::{Stage, plans_ring, xstream_rule};
+
+#[path = "../hy4_draft.rs"]
+mod hy4_draft;
+
+/// Where the DFly2.1 draft's width costs start, in plain steps: a block and a verify of `k` drafted
+/// ids cost `1.11 + 0.32 k`.
+/// PIN(2026-12-24): [derived] from one untimed look at the community Q4_K_M file on an RTX 5090, most
+/// experts on the host: a step of 21.8 ms, a block of 2.44 and a verify of 8 rows of 61 to 79.
+const VERIFY_LINE: Seed = Seed {
+    pass: 0.11,
+    row: 0.32,
+};
 
 /// The binary's name, its records' owner and the `note` line's.
 const NAME: &str = "bloomery-serve-hy4";
@@ -80,14 +116,16 @@ const USAGE: &str = "usage: bloomery-serve --model hy4 [-m PATH | --hf <repo>[:<
                      [--host H] [--port P] [--ctx C] [--parallel N] [--alias NAME] \
                      [--chat-template-file PATH] [--place W] [--plan] [--prefill pass|steps] \
                      [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] [--output-lang LANG] \
-                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--kv-giveback off|reset] [--checkpoint-budget SIZE] [--api-key KEY] \
+                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--draft-model FOLDER] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--kv-giveback off|reset] [--checkpoint-budget SIZE] [--api-key KEY] \
                      [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget and margin, the residency machine's word,
 /// the host set's load settings, the engine thread's pin, the host legs' lane
 /// rule, the start screen, the schema jump and the K/V's floor and host backing. There is no prompt
 /// group: a prompt runs as passes of the plan's shape, or stepped. `BLOOMERY_XSTREAM` is the
-/// expert stream's word (the common rule).
+/// expert stream's word (the common rule). `BLOOMERY_DRAFT=lookup` drafts from the sequence's own
+/// ids on one slot, unset from the DFly2.1 checkpoint found beside the model, `BLOOMERY_MTP_WIDTH`
+/// the width chooser's mode of either.
 pub const ACTS_ON: &[&str] = &[
     bloomery_levers::CARD_BUDGET,
     bloomery_levers::CARD_MARGIN,
@@ -103,6 +141,8 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::KV_FLOOR,
     bloomery_levers::KV_HOST,
     bloomery_levers::XSTREAM,
+    bloomery_levers::DRAFT,
+    bloomery_levers::MTP_WIDTH,
 ];
 
 /// Architecture-specific facts; the common owner plans and serves the slots.
@@ -119,6 +159,10 @@ impl Family for Hy4 {
     const FAMILY: &'static str = "hy4";
     const SERVES: &'static str = "hy-v4-flash";
     const PASS: bool = true;
+    /// The lookup draft over the body's verify (`bloomery_gpu_hy4::batch::rows`); the file has no
+    /// next-token layer.
+    const DRAFT_WORDS: &'static [DraftWord] =
+        &[DraftWord::Lookup, DraftWord::Dspark, DraftWord::Off];
 
     /// The widest pass shape the seat's plan holds at `ctx` ([`hy4_pass::pick`]) on the seat's
     /// machine (no expert tier card hangs, so one machine serves every shape), and its open
@@ -219,6 +263,77 @@ impl Family for Hy4 {
         Ok(m.body(NAME)?.pass_rows())
     }
 
+    fn lookup(
+        s: &mut app::Session<bloomery_gpu_hy4::Body>,
+        width: WidthMode,
+    ) -> Result<Box<dyn SeatDraft<bloomery_gpu_hy4::Body>>, GateError> {
+        Ok(Box::new(LookupDraft::open(s, width)?))
+    }
+
+    /// Hy4.1-flash's DFly2.1 checkpoint ([`HeldDraft`]).
+    const BLOCK_DRAFT: bool = true;
+    const BLOCK_DRAFT_UNSET: bool = true;
+
+    /// The DFly2.1 folders beside the model file ([`dfly_set::BESIDE`]).
+    fn block_drafts_beside(split: &Split) -> Vec<PathBuf> {
+        split
+            .shard_path(0)
+            .map(|p| dfly_set::BESIDE.places(p))
+            .unwrap_or_default()
+    }
+
+    fn block_draft(
+        path: &Path,
+        by: NamedBy,
+        split: &Split,
+        inputs: &PlanInputs,
+    ) -> Result<Box<dyn DraftFile<bloomery_gpu_hy4::Body>>, GateError> {
+        let hp = &inputs.hp;
+        let arch = split
+            .value("general.architecture")
+            .and_then(gguf::Value::as_str)
+            .ok_or("the target states no general.architecture")?;
+        let sparse: Vec<bool> = (0..hp.n_layer).map(|l| hp.dsa(l)).collect();
+        let shard = split.shard_path(0);
+        let stated: Vec<&str> = split
+            .value("general.name")
+            .and_then(gguf::Value::as_str)
+            .into_iter()
+            .chain(shard.and_then(Path::file_name).and_then(OsStr::to_str))
+            .chain(
+                shard
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .and_then(OsStr::to_str),
+            )
+            .collect();
+        let target = hy4_draft::Target {
+            arch,
+            hidden: hp.n_embd,
+            vocab: inputs.spec.vocab as usize,
+            top_k: hp.indexer.top_k,
+            sparse: &sparse,
+            names: &stated,
+        };
+        let unpaired = target.unpaired();
+        let file = hy4_draft::open(path, &target)?;
+        if let Some(why) = unpaired {
+            match by {
+                NamedBy::Flag => eprintln!("warning: --draft-model: {why}"),
+                NamedBy::Search => return Err(format!("{why} (--draft-model takes it)").into()),
+            }
+        }
+        let (card, host) = dfly::weight_bytes(&file.d, &dfly::dims(&file.d)?);
+        let tap = draft_tap_bytes(hp, file.d.layers.len());
+        Ok(Box::new(HeldDraft {
+            room: BlockDraftBytes {
+                card: card + tap + dfly::SCRATCH_ALLOWANCE,
+                host,
+            },
+            file,
+        }))
+    }
+
     fn accepts(arch: Arch) -> bool {
         matches!(arch, Arch::Hy4)
     }
@@ -298,6 +413,50 @@ impl Family for Hy4 {
         feeds: &[serve::media::MediaFeed],
     ) -> Result<u32, GateError> {
         super::hybrid::media_prompt(s, v, ids, feeds)
+    }
+
+    /// The body's word on a load made without the placed pass, which has no place for the rows.
+    #[cfg(feature = "vision")]
+    fn media_refusal(s: &app::Session<bloomery_gpu_hy4::Body>) -> Option<String> {
+        use bloomery_gpu::media::MediaBody;
+        bloomery_gpu_hy4::Body::media_refusal(s.model(), 1)
+    }
+}
+
+/// The DFly2.1 checkpoint `--draft-model` names, held to the target.
+struct HeldDraft {
+    file: hy4_draft::DflyFile,
+    room: BlockDraftBytes,
+}
+
+impl DraftFile<bloomery_gpu_hy4::Body> for HeldDraft {
+    fn room(&self) -> BlockDraftBytes {
+        self.room
+    }
+
+    fn arm(&self, m: &mut GpuModel<bloomery_gpu_hy4::Body>) -> Result<(), GateError> {
+        Ok(arm_draft(m, &self.file.d.layers)?)
+    }
+
+    fn open(
+        self: Box<Self>,
+        s: &mut app::Session<bloomery_gpu_hy4::Body>,
+        width: WidthMode,
+    ) -> Result<Box<dyn SeatDraft<bloomery_gpu_hy4::Body>>, GateError> {
+        let HeldDraft { file, .. } = *self;
+        let (gpu, _, body) = s.model_mut().body_parts(NAME)?;
+        let draft = Dfly::beside((gpu, body), &file.d, &file)?;
+        let name = BlockName {
+            kind: "dfly",
+            file: file.file,
+        };
+        const { assert!(MAX_ROWS == dfly::WIDTH + 1) };
+        Ok(Box::new(BlockDraft::<_, MAX_ROWS>::open(
+            s,
+            draft,
+            (width, VERIFY_LINE),
+            name,
+        )?))
     }
 }
 

@@ -25,9 +25,9 @@ use crate::GateError;
 /// stay distinguishable in a log both write.
 const WHAT: &str = "imatrix_walk";
 
-/// One entry of a partial collection ([`partial_of`]): its weight name, `ne0`, `n_mat`, the sums
-/// and the counts, as [`imatrix::Collector::seed`] takes it.
-type Partial = (String, usize, usize, Vec<f32>, Vec<f32>);
+/// One entry of a collection's file ([`read`]): its weight name, `ne0`, `n_mat`, the sums and the
+/// counts, as [`imatrix::Collector::seed`] takes it.
+pub type Entry = (String, usize, usize, Vec<f32>, Vec<f32>);
 
 /// The text of `path` as ids: `llama-imatrix`'s reading of a plain-text corpus.
 fn ids_of(tok: &Tokenizer, path: &str) -> Result<Vec<u32>, GateError> {
@@ -74,30 +74,25 @@ fn chunks_of(
         .collect())
 }
 
-/// The partial collection at `path` as [`imatrix::Collector::seed`] takes it, and the chunk it
-/// ends at (the file's `imatrix.chunk_count`): every `<name>.in_sum2` with its `.counts`, the
-/// entry's shape the tensors' own. Refused by name: a file that is no GGUF, a name whose sums
+/// The collection at `path` as [`imatrix::Collector::seed`] takes it, and the chunk it ends at
+/// (the file's `imatrix.chunk_count`): every `<name>.in_sum2` with its `.counts`, the entry's shape
+/// the tensors' own. Refused by name: a file that is no GGUF, a name whose sums
 /// and counts do not split evenly, and a missing `imatrix.chunk_count`.
-fn partial_of(path: &Path) -> Result<(usize, Vec<Partial>), GateError> {
-    let g =
-        gguf::Gguf::open(path).map_err(|e| format!("{WHAT}: --resume {}: {e}", path.display()))?;
+pub fn read(path: &Path) -> Result<(usize, Vec<Entry>), GateError> {
+    let g = gguf::Gguf::open(path).map_err(|e| format!("{WHAT}: {}: {e}", path.display()))?;
     let count = match g.value("imatrix.chunk_count") {
         Some(Value::U32(n)) => *n as usize,
         _ => {
-            return Err(format!(
-                "{WHAT}: --resume {}: no u32 imatrix.chunk_count",
-                path.display()
-            )
-            .into());
+            return Err(format!("{WHAT}: {}: no u32 imatrix.chunk_count", path.display()).into());
         }
     };
     let floats = |name: &str| -> Result<Vec<f32>, GateError> {
         let t = g
             .find(name)
-            .ok_or_else(|| format!("{WHAT}: --resume {}: no {name}", path.display()))?;
+            .ok_or_else(|| format!("{WHAT}: {}: no {name}", path.display()))?;
         let bytes = g
             .data(t)
-            .map_err(|e| format!("{WHAT}: --resume {}: {name}: {e}", path.display()))?;
+            .map_err(|e| format!("{WHAT}: {}: {name}: {e}", path.display()))?;
         Ok(bytes
             .as_chunks::<4>()
             .0
@@ -116,14 +111,14 @@ fn partial_of(path: &Path) -> Result<(usize, Vec<Partial>), GateError> {
         );
         let (Ok(sums), Ok(counts)) = (sums, counts) else {
             return Err(format!(
-                "{WHAT}: --resume {}: {name} lacks its in_sum2 or counts",
+                "{WHAT}: {}: {name} lacks its in_sum2 or counts",
                 path.display()
             )
             .into());
         };
         if counts.is_empty() || sums.len() % counts.len() != 0 {
             return Err(format!(
-                "{WHAT}: --resume {}: {name}: {} sums over {} counts do not split evenly",
+                "{WHAT}: {}: {name}: {} sums over {} counts do not split evenly",
                 path.display(),
                 sums.len(),
                 counts.len()
@@ -144,9 +139,9 @@ fn partial_of(path: &Path) -> Result<(usize, Vec<Partial>), GateError> {
 /// Seed the collector from the partial collection at `out` (`--resume`, module doc) and return
 /// the chunk it ends at, the count the file's own `imatrix.chunk_count` names. The caller holds
 /// the model open on `gpu` and runs [`collect`] from the chunk returned. Refused by name:
-/// everything [`partial_of`] refuses, and a seed beside a collection already under way.
+/// everything [`read`] refuses, and a seed beside a collection already under way.
 pub fn resume(gpu: &Gpu, out: &str) -> Result<usize, GateError> {
-    let (at, rows) = partial_of(Path::new(out))?;
+    let (at, rows) = read(Path::new(out))?;
     let collector = imatrix::attach();
     for (name, ne0, n_mat, sums, counts) in rows {
         collector
@@ -182,10 +177,31 @@ pub fn collect<M>(
     (ctx, chunks): (usize, Option<usize>),
     save_every: Option<usize>,
     done: usize,
-    mut run: impl FnMut(&mut M, &[u32]) -> Result<(), GateError>,
+    run: impl FnMut(&mut M, &[u32]) -> Result<(), GateError>,
 ) -> Result<(), GateError> {
     let ids = ids_of(tok, text)?;
     let chunks = chunks_of(tok, (text, &ids), (ctx, chunks))?;
+    collect_chunks(m, (&chunks, text, out), save_every, done, run)
+}
+
+/// [`collect`] of `chunks` as their caller cut them (ids with a chat template's special tokens in
+/// place, which a text's own never are), all of one length and at least two; `text` names their
+/// source in the file.
+pub fn collect_chunks<M>(
+    m: &mut M,
+    (chunks, text, out): (&[Vec<u32>], &str, &str),
+    save_every: Option<usize>,
+    done: usize,
+    mut run: impl FnMut(&mut M, &[u32]) -> Result<(), GateError>,
+) -> Result<(), GateError> {
+    let ctx = chunks.first().map_or(0, Vec::len);
+    if chunks.len() < 2 || ctx == 0 || chunks.iter().any(|c| c.len() != ctx) {
+        return Err(format!(
+            "{WHAT}: {text} gives {} chunks, not two or more of one length",
+            chunks.len()
+        )
+        .into());
+    }
     if done > chunks.len() {
         return Err(format!(
             "{WHAT}: continuing at chunk {done} of a text that holds {}",

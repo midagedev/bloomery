@@ -1,0 +1,41 @@
+# AGENTS.md — bloomery
+
+An LLM inference engine for one workstation: Rust host, CUDA-Rust kernels (cuda-oxide today, cutile-rs later), AVX2
+kernels for the CPU expert tier, Metal backend on Apple Silicon. This file is the working contract for everyone who
+changes the code, people and their agents alike.
+
+To run or evaluate bloomery rather than develop it, read the README's "Status" section and `docs/evaluating.md`. How a
+change is checked and merged is in `CONTRIBUTING.md`.
+
+## Never
+
+- **Never build a device crate with plain `cargo`.** `crates/gpu` and every crate that links it (`gpu-deepseek41`,
+  `gpu-glm5next`, `gpu-vision`, `gpu-gates` with its `gpu` feature, etc.) hold `#[cuda_module]`/`#[kernel]` code that
+  needs the CUDA codegen backend. Use `cargo oxide` (the recipes do). `crates/metal` links no cuda-oxide, so plain
+  cargo builds it on macOS.
+- **Never run a Linux/CUDA gate on a Mac.** On Apple Silicon run `just mac-static` (fast fmt + `check-recipes` +
+  changed pure-crate tests), `just mac-check` / `just mac-lint` (x86_64-linux cross-check), or `just lab-metal` for the
+  Metal backend.
+- **Never time by hand.** Published performance numbers come from the runners in `tools/ref/` (`decode-measure.sh`,
+  `ab-decode.sh`, `depth-gpu.sh`, `depth-ds41.sh`, `nsys-gpu.sh`, `ncu-gpu.sh`) under the timing lease, or carry
+  `CONTRIBUTING.md`'s evidence list (card, driver, commits, model file, commands, output).
+- **Never make a gate read a live reference tree.** `gate-*` recipes compare with frozen reference sets (`crates/refset`)
+  or engine invariants; live reference comparisons stay in opt-in `lab-*` recipes.
+- **Never write a number you did not measure.** If it is derived, say so.
+
+## Fast Verification (Default Contract)
+
+Verification is split strictly into a **fast synchronous loop (seconds to ~1 min)** and **opt-in / async deeper checks**:
+
+- **Every commit / PR (blocking, ~15 s–2 min):**
+  1. `just mac-static` (macOS) or `just contrib-check --tier t0 --base origin/main` (Linux/CI):
+     `cargo fmt --all -- --check` + `<0.2 s` `just check-recipes` + `cargo test` for **changed pure crates only** (single
+     `cargo` invocation).
+  2. Scoped `cargo clippy` on **changed crates only** (`.github/workflows/pr.yml` skips cargo/CUDA entirely for non-Rust
+     diffs).
+  3. **If GPU/model code changed:** run **only** `just smoke` (single fixture smoke gate, ~15–30 s) or the **1–2 targeted
+     `just gate-<name>` recipes** directly covering what you changed.
+- **No merge train, no ledger, no PTX narrowing/canon-check, no automatic AI review wait.** Do not run multi-family
+  batches or full real-model suites on every edit.
+- **Full / real-model verification** (specific `just gate-*`, `just gate-ptx-spill`, `just release-sitting`, full
+  workspace `just lint`) is opt-in before a release or when explicitly investigating a regression.

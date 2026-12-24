@@ -1,0 +1,4 @@
+^blk\.[0-9]+\.attn_gate\.weight$=q4_k
+^blk\.[0-9]+\.(attn_output|attn_q_b|attn_q_a|attn_kv_a_mqa|ffn_(gate|up|down)(_shexp)?|ffn_routed_(down|up))\.weight$=q5_k
+^output\.weight$=q6_k
+^blk\.[0-9]+\.ffn_(gate|up|down)_exps\.weight$=q4_k

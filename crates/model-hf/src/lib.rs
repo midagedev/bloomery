@@ -90,6 +90,15 @@ mod test_support {
                             })
                             .collect(),
                     ),
+                    Some(Value::F32(_)) => (
+                        "F32",
+                        a.iter()
+                            .map(|x| match x {
+                                Value::F32(v) => json!(f64::from(*v)),
+                                _ => unreachable!(),
+                            })
+                            .collect(),
+                    ),
                     Some(Value::Bool(_)) => (
                         "BOOL",
                         a.iter()

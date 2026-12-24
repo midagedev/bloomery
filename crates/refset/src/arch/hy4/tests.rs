@@ -1,4 +1,4 @@
-use super::{ARCH, LCPP, LCPP_BUILD, MODEL, SETS, fixture};
+use super::{ARCH, LCPP, LCPP_BUILD, MODEL, SETS, dfly, fixture};
 use crate::RefError;
 use crate::arch::node_dump_contract::{self as contract, Row};
 use crate::family::Identity;
@@ -78,10 +78,39 @@ fn the_family_holds_the_dump_recipes_sets() {
     let names: Vec<&str> = crate::arch::families(ARCH).iter().map(|f| f.name).collect();
     assert_eq!(
         names,
-        ["lcpp-hy4", "fx-lcpp-hy4", "hy4-vis-preproc", "hy4-vis-taps"]
+        [
+            "lcpp-hy4",
+            "fx-lcpp-hy4",
+            "hy4-vis-preproc",
+            "hy4-vis-taps",
+            "seeded-hy4-dfly",
+            "hy4-dfly"
+        ]
     );
     assert_eq!(
         crate::arch::node_dumps(ARCH).map(|f| f.name),
         Some("lcpp-hy4")
     );
+}
+
+#[test]
+fn the_writer_pin_is_the_source_in_the_tree() {
+    let at = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/ref/hy4/dfly_ref.py"
+    );
+    let sha = gguf::digest::sha256_file(std::path::Path::new(at)).expect("the writer");
+    assert_eq!(
+        dfly::WRITER,
+        format!("dfly_ref-{}", &sha[..12]),
+        "the set is dumped again with the writer it states"
+    );
+}
+
+#[test]
+fn a_seeded_row_is_the_writers() {
+    let mut row = [0f32; 8];
+    dfly::seeded_row(dfly::Seeded::Embed, 5, &mut row);
+    let ints = row.map(|v| v * 32.0);
+    assert_eq!(ints, [88.0, -1.0, 76.0, -87.0, 36.0, -8.0, 44.0, -96.0]);
 }

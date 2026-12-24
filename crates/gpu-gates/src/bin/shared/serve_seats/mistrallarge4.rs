@@ -528,6 +528,12 @@ impl Seat for MistralLarge4 {
         self.vision.as_ref().map(vision_seat::Resident::media)
     }
 
+    /// The draft's word on an image beside it ([`ServedDraft::media_refusal`]).
+    #[cfg(feature = "vision")]
+    fn media_refusal(&self) -> Option<String> {
+        self.draft.media_refusal()
+    }
+
     /// Each feed's image encoded on the resident encoder and read back as bf16, one row a
     /// position of its span with the break rows between grid rows the tower's own
     /// ([`vision_seat::Resident::encode_whole`]), then one prompt call with the rows in place of

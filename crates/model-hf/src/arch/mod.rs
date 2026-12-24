@@ -12,6 +12,7 @@ pub mod ernie55;
 pub mod exaone_moe;
 pub mod glimmer;
 pub mod glm5next;
+pub mod hy_v4_flash;
 pub mod inkling2;
 pub mod kimi_k3;
 pub mod lfm3;
@@ -105,6 +106,11 @@ pub const MAPS: &[MapRow] = &[
         open: folder::open_as::<glimmer::Checkpoint>,
         architecture: folder::architecture_as::<glimmer::Checkpoint>,
     },
+    MapRow {
+        model_types: <hy_v4_flash::Checkpoint as FolderMap>::MODEL_TYPES,
+        open: folder::open_as::<hy_v4_flash::Checkpoint>,
+        architecture: folder::architecture_as::<hy_v4_flash::Checkpoint>,
+    },
 ];
 
 /// A program's work with one folder map `M`, which [`with_split_map`] picks by the folder's
@@ -129,6 +135,7 @@ pub fn split_model_types() -> Vec<&'static str> {
         <ergo::Checkpoint as FolderMap>::MODEL_TYPES,
         <inkling2::Checkpoint as FolderMap>::MODEL_TYPES,
         <deepseek41::Ds41Map as FolderMap>::MODEL_TYPES,
+        <hy_v4_flash::Checkpoint as FolderMap>::MODEL_TYPES,
     ]
     .concat()
 }
@@ -152,6 +159,8 @@ pub fn with_split_map<U: MapUse>(model_type: &str, user: U) -> Option<U::Out> {
         Some(user.with::<inkling2::Checkpoint>())
     } else if <deepseek41::Ds41Map as FolderMap>::MODEL_TYPES.contains(&model_type) {
         Some(user.with::<deepseek41::Ds41Map>())
+    } else if <hy_v4_flash::Checkpoint as FolderMap>::MODEL_TYPES.contains(&model_type) {
+        Some(user.with::<hy_v4_flash::Checkpoint>())
     } else {
         None
     }

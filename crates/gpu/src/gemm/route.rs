@@ -3,7 +3,7 @@
 //! card by `gemm_route` (declared in `kernels.rs`) and read by every GEMM
 //! over the same slots and stack.
 
-use super::{GEMM_BN, GEMM_MAX_SLOTS, GemmKernels};
+use super::{GEMM_BN, GEMM_SLOT_CAP, GemmKernels};
 use crate::fault::FaultSink;
 use crate::{GpuError, launch_u32};
 use cuda_core::{CudaStream, DeviceBuffer, LaunchConfig1D};
@@ -45,9 +45,30 @@ const _: () = assert!(GEMM_MAX_EXPERTS <= ROUTE_THREADS);
 // At the expert cap the counts still hold one chunk; at the chunk cap one
 // warp per chunk.
 const _: () = assert!(ROUTE_HIST >= GEMM_MAX_EXPERTS && ROUTE_WARPS * 32 == ROUTE_THREADS);
-// The route packs a count and a tile count into one scanned u32, 16 bits
-// each, and a tile's start and length into another (`tile_word`).
-const _: () = assert!(GEMM_MAX_SLOTS < 1 << 16 && GEMM_MAX_EXPERTS + GEMM_MAX_SLOTS < 1 << 16);
+/// Bits of the slot count in a word the route scans; its tile count takes the
+/// rest.
+const SCAN_COUNT_BITS: u32 = 17;
+// Every slot listed is GEMM_SLOT_CAP of them, and the most tiles are
+// `gemm_max_tiles`'s. A tile's first index is below the slots, its length at
+// most GEMM_BN (`tile_word`).
+const _: () = assert!(
+    GEMM_SLOT_CAP < 1 << SCAN_COUNT_BITS
+        && GEMM_SLOT_CAP / GEMM_BN + GEMM_MAX_EXPERTS < 1 << (32 - SCAN_COUNT_BITS)
+        && GEMM_SLOT_CAP <= 1 << 16
+        && GEMM_BN < 1 << 16
+);
+
+/// An expert's slots and tiles as the one word the route scans over experts.
+#[inline(always)]
+pub(super) const fn scan_word(slots: u32, tiles: u32) -> u32 {
+    slots | (tiles << SCAN_COUNT_BITS)
+}
+
+/// A sum of [`scan_word`]s as `(slots, tiles)`.
+#[inline(always)]
+pub(super) const fn scan_parts(word: u32) -> (u32, u32) {
+    (word & ((1 << SCAN_COUNT_BITS) - 1), word >> SCAN_COUNT_BITS)
+}
 
 /// A tile's word in the route table: its first index into the slot list in
 /// the low 16 bits, its length in the high 16.
@@ -137,7 +158,7 @@ pub struct GemmRoute {
 }
 
 impl GemmRoute {
-    /// A table for up to `max_slots` (1..=[`GEMM_MAX_SLOTS`]) slots over a
+    /// A table for up to `max_slots` (1..=[`GEMM_SLOT_CAP`]) slots over a
     /// stack of `n_experts` (1..=[`GEMM_MAX_EXPERTS`]) experts. Load-time
     /// only.
     pub fn new(
@@ -146,10 +167,10 @@ impl GemmRoute {
         n_experts: usize,
     ) -> Result<GemmRoute, GpuError> {
         let what = "GemmRoute::new";
-        if !(1..=GEMM_MAX_SLOTS).contains(&max_slots) {
+        if !(1..=GEMM_SLOT_CAP).contains(&max_slots) {
             return Err(GpuError::shape(
                 what,
-                format!("1 <= max_slots <= {GEMM_MAX_SLOTS}, got {max_slots}"),
+                format!("1 <= max_slots <= {GEMM_SLOT_CAP}, got {max_slots}"),
             ));
         }
         if !(1..=GEMM_MAX_EXPERTS).contains(&n_experts) {

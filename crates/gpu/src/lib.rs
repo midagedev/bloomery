@@ -59,6 +59,7 @@ pub mod engram_gate;
 mod expert_input;
 pub mod fault;
 pub mod flash;
+pub mod flash_chunk;
 pub mod flash_gqa;
 mod flash_gqa_h128_prefill;
 pub mod flash_gqa_h128_swa;
@@ -2542,6 +2543,16 @@ pub const NATIVE_FP4: bool = cfg!(bloomery_nvfp4_mma);
 /// where the prefetch costs more than it hides and the plain entries run.
 /// Load-time only.
 pub(crate) fn row_prefetch(ctx: &CudaContext) -> Result<bool, GpuError> {
+    raw_device_integrated(ctx.cu_device())
+}
+
+/// Whether several columns against one weight run, on `ctx`'s device, the
+/// entries that read each weight once where the default is a launch that reads
+/// it a column: true on an integrated device, where a repeated read is DRAM
+/// time (timed on GB10); false on a card with its own memory, whose larger L2
+/// can serve the repeat and on which the two are not timed against each other.
+/// Load-time only.
+pub(crate) fn reads_once(ctx: &CudaContext) -> Result<bool, GpuError> {
     raw_device_integrated(ctx.cu_device())
 }
 

@@ -5,12 +5,15 @@
 //! then).
 
 use bloomery_gpu::hc_ident::{HC, HeadArgs};
+use bloomery_gpu::latent::{INDEX_HEAD, INDEX_ROW, POOL};
 use bloomery_gpu::routed_block::RouterEntry;
 use bloomery_gpu::weights::Weights;
-use bloomery_gpu::{Gpu, GpuError};
+use bloomery_gpu::{Gpu, GpuError, Window};
+use cuda_core::DeviceBuffer;
 use model::arch::hy4::names::{self, Sub};
 
-use crate::body::{Body, Router, Store};
+use crate::batch::INDEX_RING;
+use crate::body::{Body, ROW, Router, Store};
 use crate::step;
 
 /// What the runs' refusals name.
@@ -28,6 +31,28 @@ pub type Selection = (Vec<u32>, Vec<f32>);
 pub struct MixAlone {
     pub normed: Vec<f32>,
     pub streams: Vec<f32>,
+}
+
+/// The rows of every store that a launch at position `pos` may read ([`Body::live_stores`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct LiveStores {
+    pub pos: u32,
+    pub layers: Vec<LiveStore>,
+    /// The engram history's tokens and the position its next one takes.
+    pub history: Option<(Vec<u32>, u64)>,
+}
+
+/// One layer's of [`LiveStores`], f16 bits.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LiveStore {
+    /// The cache row of every position, the open pool's index rows, every closed pool's key.
+    Dsa {
+        cache: Vec<u16>,
+        index: Vec<u16>,
+        pooled: Vec<u16>,
+    },
+    /// The ring's rows, all of them once it wrapped.
+    Swa { ring: Vec<u16> },
 }
 
 impl Body {
@@ -310,6 +335,50 @@ impl Body {
                 format!("layer {l} is not a sparse layer of the model"),
             )),
         }
+    }
+
+    /// What the stores hold that a launch at the position they stand at may read, for a gate that
+    /// holds two ways to the same position bit for bit ([`LiveStores`]).
+    pub fn live_stores(&self, gpu: &Gpu) -> Result<LiveStores, GpuError> {
+        let stream = gpu.stream();
+        let held = self.held as usize;
+        let layers = self
+            .stores
+            .iter()
+            .map(|store| match store {
+                Store::Dsa(d) => {
+                    let rows = |t: &DeviceBuffer<u16>, at, n| -> Result<Vec<u16>, GpuError> {
+                        let at = at * size_of::<u16>();
+                        Ok(Window::<u16>::of(t, at, n)?.to_host_vec(stream)?)
+                    };
+                    let open = (held - held % POOL..held).map(|p| p % INDEX_RING);
+                    let mut index = Vec::with_capacity(POOL * INDEX_ROW);
+                    for at in open {
+                        index.extend(rows(d.index.buf(), at * INDEX_ROW, INDEX_ROW)?);
+                    }
+                    Ok(LiveStore::Dsa {
+                        cache: rows(d.cache.buf(), 0, held * ROW)?,
+                        index,
+                        pooled: rows(d.pooled.buf(), 0, held / POOL * INDEX_HEAD)?,
+                    })
+                }
+                Store::Swa { ring } => {
+                    let mut all = ring.buf().to_host_vec(stream)?;
+                    all.truncate(held * ROW);
+                    Ok(LiveStore::Swa { ring: all })
+                }
+            })
+            .collect::<Result<Vec<_>, GpuError>>()?;
+        let history = self
+            .host
+            .hash
+            .as_ref()
+            .map(|(_, h)| (h.tokens().to_vec(), h.next_pos()));
+        Ok(LiveStores {
+            pos: self.held,
+            layers,
+            history,
+        })
     }
 
     /// Refuses a layer past the model and marks the stores as left by an alone run: the next step

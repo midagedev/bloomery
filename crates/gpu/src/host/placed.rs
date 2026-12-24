@@ -24,9 +24,11 @@ use runtime::sched::At;
 
 use super::BatchLeg;
 use super::handoff::{Handoff, HandoffKernels, HandoffSlots, TierSink};
+use super::page::HandoffLayout;
 use super::run::HostRun;
 use super::served::{ResidencyParts, TierBody};
 use super::shell::TierShell;
+use super::step::HandoffTarget;
 use super::swap::{FillPhases, ResetPhases};
 use crate::card_leg::{LegRun, LegStacks};
 use crate::card_slots::Places;
@@ -272,6 +274,88 @@ impl PlacedSide {
         match sink {
             Some(sink) => handoff.enqueue_handoff_sunk(stream, &h, target, sink, fault, sel)?,
             None => handoff.enqueue_handoff(stream, &h, target, fault, sel)?,
+        }
+        hy.boundary().enqueue_go_of(stream, l, 0)
+    }
+
+    /// [`PlacedSide::go`] of a pass of `m` consecutive positions as the columns of the host
+    /// tier's row 0 (`Chain::Cols`): row `r`'s picks (`n_used` words a row, row-major), the
+    /// activation its `width` values from `r · width` of the boundary's hold, into column `r` of
+    /// the image, and its slots' places into `sel` from `r · n_used`; then the one go. A page of
+    /// fewer columns ([`crate::model::hosted_hybrid_cols`]) and a `sel` short of the rows are
+    /// refused by name, nothing launched. One launch a row and the go. Asynchronous,
+    /// allocation-free, capturable.
+    pub fn go_cols(
+        &mut self,
+        gpu: &Gpu,
+        picks: (&DeviceBuffer<u32>, &DeviceBuffer<f32>),
+        hy: &mut Hybrid<HostRun>,
+        (l, m): (usize, usize),
+        sel: &mut DeviceBuffer<u32>,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "PlacedSide::go_cols";
+        let SideShape { n_used, width, .. } = self.shape;
+        let page = hy.boundary().layout();
+        let (base, cols) = (page.handoff(), page.cols());
+        if m == 0 || m > cols || (base.n_used, base.hidden) != (n_used, width) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "layer {l}: {m} rows of {n_used} slots and {width} values on a page of {cols} \
+                     columns of {} and {}",
+                    base.n_used, base.hidden
+                ),
+            ));
+        }
+        if sel.len() < m * n_used {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("layer {l}: {} places for {m} rows of {n_used}", sel.len()),
+            ));
+        }
+        let stream = gpu.stream();
+        let fault = gpu.layer_sink(l)?;
+        let row_off = self.row_off(l);
+        let PlacedSide {
+            shape,
+            slots,
+            handoff,
+            sink,
+            ..
+        } = self;
+        let word = size_of::<u32>();
+        let HandoffTarget { x, seq, image, .. } = hy.boundary_mut().handoff_target_of(0)?;
+        for r in 0..m {
+            let ids = Window::<u32>::of(picks.0, r * n_used * word, n_used)?;
+            let weights = Window::<f32>::of(picks.1, r * n_used * word, n_used)?;
+            let x_r = Window::<f32>::of(x, r * width * word, width)?;
+            let mut sel_r = WindowMut::<u32>::of_mut(sel, r * n_used * word, n_used)?;
+            let h = Handoff {
+                ids: &ids,
+                weights: &weights,
+                map: slots.buf(),
+                row_off,
+                n_expert: shape.n_expert,
+            };
+            let target = HandoffTarget {
+                x: &x_r,
+                seq,
+                image: &mut *image,
+                layout: HandoffLayout {
+                    seq: base.seq,
+                    ids: base.ids + r * n_used,
+                    weights: base.weights + r * n_used,
+                    x: base.x + r * width,
+                    n_used,
+                    hidden: width,
+                },
+            };
+            match sink.as_mut() {
+                Some(sink) => {
+                    handoff.enqueue_handoff_sunk(stream, &h, target, sink, fault, &mut sel_r)?;
+                }
+                None => handoff.enqueue_handoff(stream, &h, target, fault, &mut sel_r)?,
+            }
         }
         hy.boundary().enqueue_go_of(stream, l, 0)
     }
@@ -576,6 +660,13 @@ impl PlacedHost {
     /// Load-time only.
     pub fn prepare_step_union(&mut self) -> Result<(), GpuError> {
         self.shell.hybrid.host_mut().prepare_union(1)
+    }
+
+    /// The host tier's union slabs for a load that steps its prompt and serves passes of up to
+    /// `cols` columns a go ([`PlacedSide::go_cols`]); they also serve the one-column step.
+    /// Load-time only.
+    pub fn prepare_cols_union(&mut self, cols: usize) -> Result<(), GpuError> {
+        self.shell.hybrid.host_mut().prepare_union(cols)
     }
 
     /// The host tier's batch sets and union slabs for prompt passes of up to `rows` rows

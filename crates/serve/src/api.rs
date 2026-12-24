@@ -477,6 +477,7 @@ impl Server {
         let cache_identity = props.cache_identity.clone();
         let engine_props = engine_object(&props);
         let media = engine.media_model();
+        let no_media_prompt = media.as_ref().and_then(|_| engine.media_refusal());
         let (video, video_line) = VideoSupport::detect();
         if media.as_ref().is_some_and(|m| m.video_rule().is_some()) {
             eprintln!("bloomery-serve: {video_line}");
@@ -553,6 +554,7 @@ impl Server {
             engine_props,
             cache_identity,
             media,
+            no_media_prompt,
             images: media::PreparedImages::new(media::PREPARED_IMAGE_BYTES),
             video,
             slot_save_path: config.slot_save_path,
@@ -973,6 +975,9 @@ struct State {
     /// image part is rendered as the model's placeholder only when it exists,
     /// and refused by name otherwise. Read without the engine.
     media: Option<SharedMediaModel>,
+    /// Why the load runs no prompt with media though the engine holds an image input
+    /// ([`crate::Engine::media_refusal`]).
+    no_media_prompt: Option<String>,
     /// The images this server has already prepared for its model
     /// ([`media::PreparedImages`]): a request's already-sent images it still
     /// holds are served without a decode or a prepare and draw on none of the
@@ -1069,6 +1074,11 @@ impl SlotQueue {
 }
 
 impl State {
+    /// Whether a prompt may carry an image: the engine holds an image input and its load runs it.
+    fn takes_media(&self) -> bool {
+        self.media.is_some() && self.no_media_prompt.is_none()
+    }
+
     /// The 501 text of a route that needs the slot save directory (`what`, held by `part`) the
     /// server has none of: the caller's reason it can have none ([`Server::with_no_slot_files`]),
     /// else the flag its command line starts one with, else that it has none.
@@ -3061,7 +3071,7 @@ fn show(state: &State, b: &Map<String, Value>) -> Result<Value, ApiError> {
     if state.caps.tools() {
         capabilities.push("tools");
     }
-    if state.media.is_some() {
+    if state.takes_media() {
         capabilities.push("vision");
     }
     Ok(json!({
@@ -3088,7 +3098,7 @@ fn props(state: &State) -> Value {
         "bos_token": state.info.bos_text,
         "eos_token": state.info.eos_text,
         "modalities": {
-            "vision": state.media.is_some(),
+            "vision": state.takes_media(),
             "audio": false,
             "video": state.takes_video(),
         },
@@ -4983,8 +4993,19 @@ fn media_error(e: &MediaError, field: &str) -> ApiError {
 /// The prompt of a rendered chat: its ids, and on an engine that takes images
 /// each image expanded to its span with its feed ([`media::expand_prompt_with`]
 /// over the server's prepared images), which also refuses a placeholder no
-/// image part made.
+/// image part made. A load that runs no such prompt ([`State::no_media_prompt`])
+/// answers one 501 here, before the engine.
 fn chat_prompt(state: &State, rendered: &Rendered) -> Result<Prompt, ApiError> {
+    if let (Some(why), false) = (&state.no_media_prompt, rendered.media.is_empty()) {
+        return Err(ApiError {
+            retry_after: false,
+            param: None,
+            code: 501,
+            kind: "not_supported_error",
+            message: format!("This server does not support an image in a prompt: {why}"),
+        }
+        .at("messages"));
+    }
     let ids = rendered.ids(&*state.tok);
     let Some(model) = &state.media else {
         return Ok(Prompt::from(ids));
@@ -14870,6 +14891,85 @@ mod tests {
                 json!({"vision": vision, "audio": false, "video": takes}),
                 "{body}"
             );
+        }
+    }
+
+    /// A load whose engine runs no prompt with an image ([`Engine::media_refusal`]) answers an
+    /// image request 501 with the engine's own words, behind a swap engine too, says it takes no
+    /// image, and goes on serving text. Mutants: a chat whose image reaches the engine (whose
+    /// refusal ends the server, so the text after it is a 503), and a swap engine that leaves
+    /// `media_refusal` to the trait's default.
+    #[test]
+    fn a_load_that_runs_no_image_prompt_says_so_and_serves_on() {
+        struct Stepped(MediaEngine);
+        impl Engine for Stepped {
+            fn tokenizer(&self) -> Arc<dyn crate::engine::Tokenizer> {
+                self.0.tokenizer()
+            }
+            fn media_model(&self) -> Option<crate::media::SharedMediaModel> {
+                self.0.media_model()
+            }
+            fn media_refusal(&self) -> Option<String> {
+                Some("this load steps its prompt".to_owned())
+            }
+            fn prefill(&mut self, ids: &[u32]) -> Result<(), crate::engine::EngineError> {
+                self.0.prefill(ids)
+            }
+            fn next(
+                &mut self,
+                last: u32,
+                logits_out: Option<&mut [f32]>,
+            ) -> Result<u32, crate::engine::EngineError> {
+                self.0.next(last, logits_out)
+            }
+            fn reset(&mut self) -> Result<(), crate::engine::EngineError> {
+                self.0.reset()
+            }
+            fn ctx_max(&self) -> usize {
+                self.0.ctx_max()
+            }
+            fn describe(&self) -> String {
+                self.0.describe()
+            }
+        }
+        let stepped = || {
+            Box::new(Stepped(MediaEngine(
+                crate::MockEngine::new(256),
+                Arc::new(crate::media::ClipMedia),
+            )))
+        };
+        let swapped = crate::SwapEngine::new(stepped(), 2, crate::Park::Ids).expect("one slot");
+        let engines: [Box<dyn Engine>; 2] = [stepped(), Box::new(swapped)];
+        for engine in engines {
+            let (addr, _state, _ended) =
+                super::testserve::spawn(engine, super::testserve::mock_config());
+            let post = |body: &Value| {
+                super::testserve::roundtrip(
+                    addr,
+                    "POST",
+                    "/v1/chat/completions",
+                    &[],
+                    &body.to_string(),
+                )
+            };
+            let image = json!({"max_tokens": 2, "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "text", "text": "what is it"},
+            ]}]});
+            let (status, body) = post(&image);
+            assert_eq!(status, 501, "{body}");
+            let said: Value = serde_json::from_str(&body).expect("JSON");
+            assert_eq!(said["error"]["type"], "not_supported_error");
+            assert_eq!(
+                said["error"]["message"],
+                "This server does not support an image in a prompt: this load steps its prompt"
+            );
+            let text = json!({"max_tokens": 2, "messages": [{"role": "user", "content": "hi"}]});
+            let (status, body) = post(&text);
+            assert_eq!(status, 200, "{body}");
+            let (_, body) = super::testserve::roundtrip(addr, "GET", "/props", &[], "");
+            let props: Value = serde_json::from_str(&body).expect("JSON");
+            assert_eq!(props["modalities"]["vision"], false, "{body}");
         }
     }
 

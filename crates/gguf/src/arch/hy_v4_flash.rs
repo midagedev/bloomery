@@ -47,8 +47,18 @@ pub fn tag_of(source: &str) -> Option<&'static str> {
 }
 
 const F32: &[GgmlType] = &[GgmlType::F32];
-/// A projection the dense gemv sites run: the file's Q8_0 and the next-token block's BF16.
-const DENSE: &[GgmlType] = &[GgmlType::Q8_0, GgmlType::BF16];
+/// A projection the dense gemv sites run: the released files' Q8_0, the next-token block's BF16, and
+/// the K-quants a narrower set of the family is written with.
+const DENSE: &[GgmlType] = &[
+    GgmlType::Q8_0,
+    GgmlType::Q6_K,
+    GgmlType::Q5_K,
+    GgmlType::Q4_K,
+    GgmlType::BF16,
+];
+/// The two per-head latent matrices, which the body reads as Q8_0 planes: a row of `attn_k_b` holds
+/// 192 values, no whole super-block of a K-quant. BF16 is the next-token block's ([`trunk_types`]).
+const PER_HEAD: &[GgmlType] = &[GgmlType::Q8_0, GgmlType::BF16];
 /// The pooled compressor's value and gate projections: the file's Q8_0, the next-token block's BF16,
 /// and the F32 a llama.cpp-converted file keeps them in.
 const COMPRESSOR: &[GgmlType] = &[GgmlType::Q8_0, GgmlType::BF16, GgmlType::F32];
@@ -89,8 +99,15 @@ const DOWN: &[GgmlType] = &[
 ];
 /// The token embedding: the card's row lookups read Q8_0.
 const EMBED: &[GgmlType] = &[GgmlType::Q8_0];
-/// The head: BF16.
-const HEAD: &[GgmlType] = &[GgmlType::BF16];
+/// The head: the released files' BF16, and the types of the common head's kernels a narrower set
+/// holds it in.
+const HEAD: &[GgmlType] = &[
+    GgmlType::BF16,
+    GgmlType::Q8_0,
+    GgmlType::Q6_K,
+    GgmlType::Q5_K,
+    GgmlType::Q4_K,
+];
 /// The per-layer n-gram table: Tencent's F8_E4M3 rows with no tensor scale, or llama.cpp's IQ4_NL.
 const TABLE: &[GgmlType] = &[GgmlType::F8E4M3, GgmlType::IQ4_NL];
 
@@ -112,8 +129,8 @@ pub const STEM_TYPES: &[(&str, &[GgmlType])] = &[
     ("attn_q_b.weight", DENSE),
     ("attn_kv_a_mqa.weight", DENSE),
     ("attn_kv_a_norm.weight", F32),
-    ("attn_k_b.weight", DENSE),
-    ("attn_v_b.weight", DENSE),
+    ("attn_k_b.weight", PER_HEAD),
+    ("attn_v_b.weight", PER_HEAD),
     ("attn_gate.weight", DENSE),
     ("attn_output.weight", DENSE),
     ("post_attention_norm.weight", F32),
@@ -175,11 +192,25 @@ pub fn allowed_types(stem: &str) -> Option<&'static [GgmlType]> {
         .map(|&(_, types)| types)
 }
 
+/// The types a trunk block may hold a tensor of stem `stem` in, where the table also lists BF16 for the
+/// next-token block's sake alone: the per-head latent matrices and the pooled compressor's two
+/// projections, whose kernels read Q8_0 planes. `None` for a stem whose list holds for every block.
+#[must_use]
+pub fn trunk_types(stem: &str) -> Option<&'static [GgmlType]> {
+    match stem {
+        "attn_k_b.weight" | "attn_v_b.weight" => Some(&[GgmlType::Q8_0]),
+        "indexer_compressor_gate.weight" | "indexer_compressor_value.weight" => {
+            Some(&[GgmlType::Q8_0, GgmlType::F32])
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ARCH, ENGRAM_TABLE, STEM_TYPES, allowed_types};
     use crate::GgmlType::{
-        BF16, F8E4M3, F8E4M3_ROWS, F32, IQ2_S, IQ3_S, IQ4_NL, Q3_K, Q4_K, Q6_K, Q8_0,
+        BF16, F8E4M3, F8E4M3_ROWS, F32, IQ2_S, IQ3_S, IQ4_NL, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0,
     };
 
     /// The table holds every stem of the Q4_K_M file once, in the types that file carries them in:
@@ -194,7 +225,12 @@ mod tests {
         assert_eq!(allowed_types(ENGRAM_TABLE), Some(&[F8E4M3, IQ4_NL][..]));
         assert!(!allowed_types(ENGRAM_TABLE).unwrap().contains(&F8E4M3_ROWS));
         assert_eq!(allowed_types("token_embd.weight"), Some(&[Q8_0][..]));
-        assert_eq!(allowed_types("output.weight"), Some(&[BF16][..]));
+        // PIN(2026-12-24): was BF16 alone; derivation: the common head multiplies by each of these
+        // (`bloomery_gpu::head`), and the family's narrower sets hold it so.
+        assert_eq!(
+            allowed_types("output.weight"),
+            Some(&[BF16, Q8_0, Q6_K, Q5_K, Q4_K][..])
+        );
         let down = allowed_types("ffn_down_exps.weight").unwrap();
         assert!(down.contains(&Q6_K) && down.contains(&Q4_K) && down.contains(&BF16));
         assert!(
@@ -247,5 +283,29 @@ mod tests {
         ] {
             assert_eq!(allowed_types(stem), None, "{stem:?}");
         }
+    }
+
+    /// The narrower sets of the family: a dense projection and the head may be Q6_K, Q5_K or Q4_K, and
+    /// the per-head latent matrices are none of the K-quants. Mutant: `attn_k_b` back on
+    /// `DENSE`, a K-quant out of `DENSE`, Q6_K out of `HEAD`.
+    #[test]
+    fn a_narrower_set_holds_k_quants_off_the_per_head_matrices() {
+        use crate::GgmlType as T;
+        let holds = |stem: &str, ty| allowed_types(stem).is_some_and(|l| l.contains(&ty));
+        for ty in [T::Q6_K, T::Q5_K, T::Q4_K] {
+            for stem in [
+                "attn_gate.weight",
+                "attn_output.weight",
+                "attn_q_b.weight",
+                "ffn_routed_up.weight",
+                "engram_kv.weight",
+            ] {
+                assert!(holds(stem, ty), "{stem} {ty}");
+            }
+            for stem in ["attn_k_b.weight", "attn_v_b.weight"] {
+                assert!(!holds(stem, ty), "{stem} {ty}");
+            }
+        }
+        assert!(!holds("output.weight", T::Q3_K));
     }
 }

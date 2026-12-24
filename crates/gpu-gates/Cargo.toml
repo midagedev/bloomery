@@ -199,7 +199,7 @@ mistral5 = ["gpu", "dep:bloomery-gpu-mistral5", "bloomery-app/mistral5"]
 mistral5-chat = ["mistral5", "hf", "vision", "dep:bloomery-tokenizer", "dep:bloomery-jinja", "dep:bloomery-models"]
 # --- end mistral5-vision ---
 # The Hy4-flash program and its session (serve_seats/hy4.rs, the e2e and serve gates).
-hy4 = ["gpu", "dep:bloomery-gpu-hy4", "bloomery-app/hy4"]
+hy4 = ["gpu", "dep:bloomery-gpu-hy4", "bloomery-app/hy4", "dspark-hf"]
 # The ERNIE 5.5 Flash program and its session (serve_seats/ernie55.rs, the component, e2e and serve gates).
 ernie55 = ["gpu", "dep:bloomery-gpu-ernie55", "bloomery-app/ernie55"]
 
@@ -1099,6 +1099,28 @@ required-features = ["ernie55"]
 name = "gate_hy4_e2e"
 required-features = ["hy4"]
 
+# ppl_hy4: Hy4-flash's loss tool — the engine's run of a GGUF over a fixed id file, written as ik's KL-divergence base file,
+# which kld_diff reads. generate_hy4: the collector of its importance matrix, the plan's print and a greedy look, on the same load.
+[[bin]]
+name = "ppl_hy4"
+required-features = ["hy4"]
+
+[[bin]]
+name = "generate_hy4"
+required-features = ["hy4"]
+
+# hy4-imatrix: Hy4-flash's importance collection on the fixture, by the prompt pass and by steps, against the file's weights
+# and each other.
+[[bin]]
+name = "gate_hy4_imatrix"
+required-features = ["hy4"]
+
+# hy4-dfly: Hy4.1-flash's DFly2.1 block draft on the card, over the common latent draft and the correction head, against its
+# f64 host reference's frozen seeded cut (refset family seeded-hy4-dfly). No target model.
+[[bin]]
+name = "gate_hy4_dfly"
+required-features = ["hy4", "dspark-hf"]
+
 # ernie55-e2e: ERNIE 5.5 Flash Preview's whole program on one card over the fixture cut (the card arm with the prompt pass,
 # the hosted arm through the common host tier) against the numpy writer's sets `fx-np-ernie55`. Fixture tier only.
 [[bin]]
@@ -1116,6 +1138,18 @@ required-features = ["hy4"]
 [[bin]]
 name = "gate_ernie55_moe"
 required-features = ["ernie55"]
+
+# The verify-cost bench of a placed Hy4-flash load (`just bench-hy4-verify`): ms a pass at each width, the host leg's share and
+# the distinct host experts of a pass.
+[[bin]]
+name = "bench_hy4_verify"
+required-features = ["hy4"]
+
+# hy4-verify: a verify of 2 to 8 rows against as many decode steps, bit for bit, and the take-back of refused rows, on the
+# fixture file (the placed load with experts on both sides, the whole-card load).
+[[bin]]
+name = "gate_hy4_verify"
+required-features = ["hy4"]
 
 # hy4-dsa: Hy4-flash's k-pool selector on the card (the key append, the pool, the forced-tail score
 # and top-k) against each kernel's host rule and the exact f64 rule, on synthetic inputs.

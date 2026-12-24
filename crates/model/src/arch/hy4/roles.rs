@@ -214,15 +214,45 @@ pub fn classify(split: &Split, hp: &Hparams) -> Result<ModelTensors, PlacementEr
             t.gathered_rows = hp.engram.as_ref().map(|g| g.rows_a_token() as u64);
         }
     }
+    model.bf16_words = |t| reads_words(&t.name);
     Ok(model)
 }
 
+/// The dense projections, whose sites run a BF16 matrix in the file's words.
+const PROJECTIONS: [&str; 16] = [
+    ".attn_gate.weight",
+    ".attn_output.weight",
+    ".attn_q_a.weight",
+    ".attn_q_b.weight",
+    ".attn_kv_a_mqa.weight",
+    ".indexer.attn_q_b.weight",
+    ".indexer.attn_k.weight",
+    ".engram_kv.weight",
+    ".ffn_gate.weight",
+    ".ffn_up.weight",
+    ".ffn_down.weight",
+    ".ffn_gate_shexp.weight",
+    ".ffn_up_shexp.weight",
+    ".ffn_down_shexp.weight",
+    ".ffn_routed_down.weight",
+    ".ffn_routed_up.weight",
+];
+
+/// Whether the body reads tensor `name`, where the file holds it in BF16, in its words
+/// ([`ModelTensors::bf16_words`]): a dense projection. Every other BF16 tensor widens to f32.
+fn reads_words(name: &str) -> bool {
+    PROJECTIONS.iter().any(|p| name.ends_with(p))
+}
+
 /// The format a card holds tensor `name` of type `ty` in where its role asks another than its type's
-/// own: an f32 compressor projection's Q8_0 planes. `None` keeps the type's own, the loader's rule
-/// for a whole-card load as [`ModelTensors::card_format`] is a plan's.
+/// own: an f32 compressor projection's Q8_0 planes, a BF16 projection's words. `None` keeps the type's
+/// own. It is the loader's rule for a whole-card load as [`ModelTensors::card_format`] is a plan's.
 #[must_use]
 pub fn card_format(hp: &Hparams, name: &str, ty: GgmlType) -> Option<CardFormat> {
     let (role, _) = role_of(name, hp)?;
+    if ty == GgmlType::BF16 && role != Role::Unused && reads_words(name) {
+        return Some(CardFormat::Bf16Raw);
+    }
     card_format_of_role(ty, role).filter(|&f| CardFormat::of(ty) != Some(f))
 }
 

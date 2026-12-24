@@ -53,6 +53,13 @@ pub fn reserve_on(machine: &mut Machine, beside: Beside) {
     }
 }
 
+/// Give back the image encoder's reserve on `machine`'s stage card: the load runs without it.
+pub fn free_image(machine: &mut Machine) {
+    if let Some(card) = machine.cards.first_mut() {
+        card.reserves.retain(|(name, _)| name != IMAGE_ENCODER);
+    }
+}
+
 /// The reserves [`reserve_on`] put on `machine`'s stage card: what a plan built on it refuses
 /// beside ([`refusal`]).
 #[must_use]
@@ -168,6 +175,12 @@ mod tests {
         reserve_on(&mut none, Beside::default());
         assert_eq!(none, plain);
         assert_eq!(with_reserve(plan_a, Beside::default())(40), plain);
+        let mut freed = probe.clone();
+        free_image(&mut freed);
+        assert_eq!(
+            freed, plain,
+            "the reserve given back leaves the plain machine"
+        );
         assert_eq!(note(&plain.cards[0]), "");
         assert_eq!(
             note(&probe.cards[0]),
