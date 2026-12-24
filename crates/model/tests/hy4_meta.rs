@@ -33,7 +33,10 @@ use runtime::stores::{Access, PosBuf};
 
 #[path = "common/hy4_header.rs"]
 mod hy4_header;
-use hy4_header::{KV, PAD_MAPPED, TENSORS, VOCAB, header, header_tables, kv_with, token_map};
+use hy4_header::{
+    KV, PAD_MAPPED, TENSORS, VOCAB, converted_header, converted_kv, converted_tensors, header,
+    header_tables, kv_with, retag, token_map,
+};
 
 /// The layers 0-based that run sparse attention: 0, 1 and every fourth from 5 through 41.
 fn dsa(l: usize) -> bool {
@@ -823,4 +826,191 @@ fn hy4_engram_rows_are_llamacpps() {
         }
     }
     assert!(bad.is_empty(), "hy4 hash pins differ:\n{}", bad.join("\n"));
+}
+
+/// The file llama.cpp's converter makes of Hy4.1-flash reads as the same 42 layers with no next-token
+/// block, its rope sections read and not listed as unread, and the body covers it: the same
+/// description but the quant types, every need met. A card holds its two f32 compressor projections a
+/// sparse layer as Q8_0 planes, beside the bf16 head both files' cards hold as MXFP8 planes.
+/// Mutants: `nextn_predict_layers` required (no read), `rope.dimension_sections` out of `READ` (the
+/// unread list differs), the compressor's role back to `Attention` (no requantized line).
+#[test]
+fn a_converted_hy41_file_reads_as_the_same_trunk() {
+    const HEAD: &str = "output.weight:bf16:mxfp8_planes";
+    let (ours, theirs) = (header("hy4-official"), converted_header("hy41-converted"));
+    let hp = Hparams::read(&theirs).unwrap_or_else(|e| panic!("hparams: {e}"));
+    assert_eq!((hp.n_block, hp.n_layer), (42, 42));
+    assert_eq!(theirs.tensor_count(), 1380);
+    assert_eq!(hp.sections, Some([12, 10, 10, 0]));
+    let official = Hparams::read(&ours).unwrap_or_else(|e| panic!("hparams: {e}"));
+    assert_eq!((official.sections, official.n_layer), (None, 42));
+    assert!(
+        !unread_keys(&theirs)
+            .iter()
+            .any(|k| k.contains("dimension_sections")),
+        "{:?}",
+        unread_keys(&theirs)
+    );
+    let read = model::arch::hy4::spec::read(&theirs).unwrap_or_else(|e| panic!("read: {e}"));
+    let twin = model::arch::hy4::spec::read(&ours).unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(
+        format!("{:?}", read.spec.layers),
+        format!("{:?}", twin.spec.layers),
+        "the layers' description"
+    );
+    let missing = model::arch::coverage::check(&read.spec, &read.tensors);
+    assert!(missing.is_empty(), "{missing:?}");
+    let requantized: Vec<String> = read
+        .tensors
+        .requantized()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let want: Vec<String> = (0..42)
+        .filter(|&l| dsa(l))
+        .flat_map(|l| {
+            ["gate", "value"]
+                .map(|s| format!("blk.{l}.indexer_compressor_{s}.weight:f32:q8_0_planes"))
+        })
+        .chain([HEAD.to_string()])
+        .collect();
+    let mut got = requantized;
+    got.sort();
+    let mut want = want;
+    want.sort();
+    assert_eq!(got, want);
+    let ours: Vec<String> = twin
+        .tensors
+        .requantized()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(ours, [HEAD]);
+}
+
+/// The description names the think span under the tag the file's own template writes: Tencent's
+/// `:6124c78e`, a converted Hy4.1-flash file's `:opensource`. Under the other's tag the span never closes and every answer
+/// is reasoning, so a template with a third tag is refused by the template's name. Mutant: the span
+/// fixed at Hy4-flash's.
+#[test]
+fn the_think_span_has_the_templates_tag() {
+    use model::arch::hy4::spec::{REASONING, REASONING_41, read};
+    let span = |split: &Split| read(split).map(|r| r.spec.chat.reasoning);
+    assert_eq!(
+        span(&header("hy4-span")).expect("reads"),
+        Some(REASONING),
+        "Hy4-flash"
+    );
+    assert_eq!(
+        span(&converted_header("hy41-span")).expect("reads"),
+        Some(REASONING_41),
+        "Hy4.1-flash"
+    );
+    let third =
+        header_tables::header_of("hy4-third-tag", &kv_with(|m| retag(m, ":third")), TENSORS);
+    let e = span(&third).expect_err("a third tag").to_string();
+    assert!(e.contains("tokenizer.chat_template"), "{e}");
+}
+
+/// Rope sections that are not four counts of the rotated pairs are refused by the key's name: three
+/// values, a sum that is not half `rope.dimension_count`, a value that is no count. Mutant: the sum
+/// check removed.
+#[test]
+fn rope_sections_that_do_not_fill_the_rope_are_refused() {
+    for (tag, v) in [
+        ("three", serde_json::json!([12, 10, 10])),
+        ("sum", serde_json::json!([12, 10, 12, 0])),
+        ("text", serde_json::json!(["12", "10", "10", "0"])),
+    ] {
+        let kv = converted_kv(|m| {
+            m.insert("hy_v4_flash.rope.dimension_sections".into(), v);
+        });
+        let split = header_tables::header_of(
+            &format!("hy41-sections-{tag}"),
+            &kv,
+            &converted_tensors(|_, _| None),
+        );
+        let got = refusal(&split);
+        assert!(got.contains("rope.dimension_sections"), "{tag}: {got:?}");
+    }
+}
+
+/// The stack types a file may carry are the ones both legs of the body run: a gate, an up and a down
+/// the card's leg has an arm and a prompt GEMM for, on rows the host's fused kernels read at the
+/// stacks' width (1536; a down of 32-value blocks then runs on the host alone, as the plan holds no card format for it), and BF16, which the next-token block's stacks hold and no leg loads. A type
+/// a kernel is added for turns this red until the list takes it. Mutant: Q3_K in the gate's list, or
+/// IQ4_XS out of the down's.
+#[test]
+fn the_stack_types_are_the_ones_both_legs_run() {
+    use gguf::arch::hy_v4_flash::allowed_types;
+    use model::placement::kernels;
+    let types: Vec<GgmlType> = gguf::qtype::QROWS.iter().map(|r| r.ty).collect();
+    let both = |arm: fn(GgmlType) -> bool| -> Vec<GgmlType> {
+        types
+            .iter()
+            .copied()
+            .filter(|&ty| {
+                ty == GgmlType::BF16
+                    || (arm(ty) && kernels::gemm(ty).is_some() && qdot::fuses(ty, 1536))
+            })
+            .collect()
+    };
+    let listed = |stem: &str| -> Vec<GgmlType> {
+        let l = allowed_types(stem).expect("a stem of the table");
+        types.iter().copied().filter(|ty| l.contains(ty)).collect()
+    };
+    for stem in ["ffn_gate_exps.weight", "ffn_up_exps.weight"] {
+        assert_eq!(listed(stem), both(kernels::card_gate_up_runs), "{stem}");
+    }
+    let down = "ffn_down_exps.weight";
+    assert_eq!(listed(down), both(kernels::card_down_runs), "{down}");
+}
+
+/// Of the other published files' stacks, the IQ2_M's (IQ2_S gate and up, IQ2_S and IQ3_S down) read
+/// and are covered; a Q3_K gate or up, which the card's leg has no arm for, is refused by the tensor's
+/// name and its type. Mutant: IQ2_S out of the table's list; Q3_K put in.
+#[test]
+fn the_published_stacks_open_or_are_refused_by_name() {
+    let iq2_m = |part: &str, l: usize| {
+        Some(if part == "down" && l < 6 {
+            "IQ3_S"
+        } else {
+            "IQ2_S"
+        })
+    };
+    let split = header_tables::header_of(
+        "hy41-iq2m",
+        &converted_kv(|_| {}),
+        &converted_tensors(iq2_m),
+    );
+    let read = model::arch::hy4::spec::read(&split).unwrap_or_else(|e| panic!("read: {e}"));
+    let missing = model::arch::coverage::check(&read.spec, &read.tensors);
+    assert!(missing.is_empty(), "{missing:?}");
+    let q3 = |part: &str, _: usize| (part != "down").then_some("Q3_K");
+    let split =
+        header_tables::header_of("hy41-q3km", &converted_kv(|_| {}), &converted_tensors(q3));
+    let got = refusal(&split);
+    assert!(
+        got.contains("ffn_gate_exps.weight is q3_K") && got.contains("82 such"),
+        "{got}"
+    );
+}
+
+/// A whole-card load holds every tensor in the format a placed plan gives it, on Tencent's header and
+/// on the converted one: the loader's rule for the file's type, and the role's where it differs
+/// (`roles::card_format`). Mutant: `roles::card_format` answering `None` (the two f32 projections of a
+/// sparse layer load as f32 rows, which the pool kernels refuse).
+#[test]
+fn a_whole_load_takes_the_plans_formats() {
+    use model::arch::hy4::roles;
+    use model::placement::file_card_format;
+    for split in [header("hy4-formats"), converted_header("hy41-formats")] {
+        let hp = Hparams::read(&split).unwrap_or_else(|e| panic!("hparams: {e}"));
+        let model = roles::classify(&split, &hp).unwrap_or_else(|e| panic!("roles: {e}"));
+        for t in model.tensors.iter().filter(|t| t.role != Role::EngramTable) {
+            let whole = roles::card_format(&hp, &t.name, t.ty)
+                .or_else(|| file_card_format(&t.name, t.ty, t.dims[0]));
+            assert_eq!(whole, model.card_format(t), "{}", t.name);
+        }
+    }
 }

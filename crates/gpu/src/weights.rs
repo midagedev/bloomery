@@ -3228,6 +3228,64 @@ mod tests {
         );
     }
 
+    /// An index pool's f32 projection in the card format its role gives it
+    /// ([`CardFormat::Q8_0Planes`], `placement::card_format_of_role`) uploads as the Q8_0 planes
+    /// [`gguf::requant`] makes of its rows, at the plan's device bytes: the 128 x 128 compressor
+    /// matrices a llama.cpp-converted Hy4.1-flash file keeps in f32. Mutant: the format left to the
+    /// file's type (an f32 weight, which `Weights::q8_planes` refuses).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_an_f32_index_pool_projection_uploads_as_q8_0_planes() {
+        let (_ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let (rows, k) = (128usize, 128usize);
+        let mut state = 0x2545_f491_u32;
+        let mut file = Vec::with_capacity(rows * k * 4);
+        for _ in 0..rows * k {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = (f64::from(state) / f64::from(u32::MAX) - 0.5) as f32;
+            file.extend_from_slice(&v.to_le_bytes());
+        }
+        let t = TensorInfo {
+            name: "blk.0.indexer_compressor_gate.weight".into(),
+            ty: GgmlType::F32,
+            dims: vec![k as u64, rows as u64],
+            offset: 0,
+            nbytes: file.len() as u64,
+        };
+        let format = ::model::placement::card_format_of_role(
+            GgmlType::F32,
+            ::model::placement::Role::IndexPool,
+        )
+        .expect("a card format");
+        let planned = format
+            .resident_bytes(GgmlType::F32, k as u64, rows as u64)
+            .expect("the plan sizes an f32 matrix in q8_0 planes");
+        assert_eq!(planned, 17_408);
+        let mut ring = UploadRing::new(&stream, file.len()).expect("a ring");
+        let spans = [&file[..]];
+        let w = upload_rows(&stream, &mut ring, "test", format, &t, rows, &spans, None)
+            .expect("an f32 matrix uploads in q8_0 planes");
+        ring.finish(&stream).expect("the copies");
+        assert_eq!(w.resident_bytes() as u64, planned, "the plan's bytes");
+        let DevWeight::Q8_0 { qs, d, k: width } = &w else {
+            panic!("a q8_0 weight, not another resident form");
+        };
+        assert_eq!(*width, k, "the row width");
+        let want = gguf::requant::q8_0_of_rows(GgmlType::F32, &file, rows, k)
+            .expect("the file's rows requantize");
+        // Half a code of the block's step and the f16 scale's rounding, at |v| of a half at most.
+        assert!(
+            want.max_abs_err <= 0.5625 * 0.5 / 127.0,
+            "{}",
+            want.max_abs_err
+        );
+        let blocks = want.bytes.as_chunks::<34>().0.iter();
+        let blocks: Vec<Q8Block> = blocks.map(Q8Block::from_bytes).collect();
+        let (want_q, want_d) = q8_0_planes(&blocks);
+        assert_eq!(qs.buf().to_host_vec(&stream).expect("the codes"), want_q);
+        assert_eq!(d.buf().to_host_vec(&stream).expect("the scales"), want_d);
+    }
+
     /// The head is `output.weight` when the file has it, the token embedding
     /// when it has no output (tied), and `output.weight` again when it has
     /// neither, which every reader refuses by name as absent.

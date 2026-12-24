@@ -1712,6 +1712,16 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   weights, the target's `output` it copies, its rings and a scratch allowance) are a reserve of the plan on its card
   before the context is fitted: the unset context is the largest that leaves the draft its room, and a `--ctx` that
   leaves none is refused by name with the largest that fits. Unset serves the plain path.
+- **The hy4 seat (Hy4-Flash and Hy4.1-Flash).** One seat serves both; `--model hy4` with `-m` or `--hf` names the file.
+  It opens Tencent's `Q4_K_M` files (AngelSlim) and the `Q4_K_M` files llama.cpp's own converter makes; the `IQ2_M` of
+  that converter passes the header checks and has not been run. A converted file's template takes the efforts `no_think`
+  and `high` alone, and answers another with a 400. A
+  file whose routed gate or up experts are Q3_K, or whose dense weights and embedding are BF16 (Tencent's `IQ2_AH`), is
+  refused before anything loads, by the tensor's name. The n-gram table stays in the file: a token reads 64 of its rows
+  (54 or 96 bytes each) from wherever the file is, so a prompt's first pass over a table on a hard disk waits for the
+  disk. A converted file writes rope sections that place an image's rows by grid, which this seat does not do: such a
+  file serves text, `--mmproj` with it is refused, and a projector found beside it is left out with one line that says so.
+  The draft in the Hy4 files is not served.
 - **The mistral5 seat (Mistral 5 Nano and Flash).** Unset or `mtp`, `BLOOMERY_DRAFT` drafts the model's own next-token block, up to
   three ids a window (another while the block's own chance that all are kept is 0.7), on one slot; `off` serves plain
   steps, and so does an unset lever above one slot, where a set `mtp` is refused. The plan reserves the block's card

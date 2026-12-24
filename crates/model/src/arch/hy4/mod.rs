@@ -8,7 +8,8 @@
 //! the routed gate clamped before the activation. Four layers also run an engram site before their
 //! mixer: rows of one fused per-layer table gathered by a hash of the last three mapped tokens.
 //! The file's keys (`hparams`), every tensor's role (`roles`), the tensor names a step reads
-//! (`names`), the typed description (`spec`) and the by-position buffers the plan sizes (`place`).
+//! (`names`), the typed description (`spec`), the by-position buffers the plan sizes (`place`) and
+//! the per-layer table's rows (`table`). Hy4.1-flash is the same architecture: its files read here.
 //! The dialect's authority is llama.cpp's `src/models/hy-v4-flash.cpp` (PR #32517).
 
 /// `general.architecture` of a Hy4-flash file, the registry's canonical name.
@@ -20,3 +21,4 @@ pub mod names;
 pub mod place;
 pub mod roles;
 pub mod spec;
+pub mod table;

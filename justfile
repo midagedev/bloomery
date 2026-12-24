@@ -5778,6 +5778,13 @@ gate-inkling2v-serve:
 gate-gpu-hy4-serve:
     BLOOMERY_MODEL=hy_v4_flash ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-hy4-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_hy4_serve && D=target/hy4-serve-gate && rm -rf $D && mkdir -p $D && M=/models/mmproj/AngelSlim--Hy4-flash-GGUF/mmproj-Hy4-flash-bf16.gguf && if test -f $M; then P="--mmproj $M"; else P=""; fi && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_serve --dir $D $P'
 
+# gate-gpu-hy4-serve's clauses (the image one aside) on the fixture in the form llama.cpp's converter gives a Hy4.1-flash file: an IQ4_NL
+# n-gram table, F32 compressor projections loaded as Q8_0 planes, rope sections, no next-token block (the hy_v4_flash-conv profile's hy41
+# fixture; `fixture fetch hy41 /models/fixtures/hy41` writes it from the header of Xylolabs' file, nothing else downloaded). The bytes are
+# held against the engine itself (one slot against two, pass against steps): no llama.cpp set is dumped from this fixture.
+gate-gpu-hy41-serve:
+    BLOOMERY_MODEL=hy_v4_flash-conv ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-hy41-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_hy4_serve && D=target/hy41-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_serve --dir $D'
+
 # --- end hy4serve ---
 # --- hy4vis (Hy4-flash's image tower) ---
 # Hy4-flash image input, the oracle's binary: dump_mtmd (the tower arm) linked against PR #32517's head 0a054d0b0 in /home/user/llama.cpp-hy4

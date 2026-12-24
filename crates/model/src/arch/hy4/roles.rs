@@ -12,7 +12,7 @@
 //! The latent experts' pair and the router are matrices of the routed block every token reads on
 //! the layer's card, serial with the experts, so they sit with the router.
 
-use gguf::Split;
+use gguf::{GgmlType, Split};
 
 use super::hparams::Hparams;
 use super::names::{ENGRAM_TABLE, OUTPUT_HC_BASE, OUTPUT_HC_FN, OUTPUT_HC_SCALE};
@@ -20,7 +20,7 @@ use crate::arch::classify::{Counts, block_stem, classify_with, model_level_role}
 use crate::arch::delta_mla::MLA;
 use crate::arch::noaux;
 use crate::arch::stems::{DENSE, HC, Stem, join, req};
-use crate::placement::{ModelTensors, PlacementError, Role};
+use crate::placement::{CardFormat, ModelTensors, PlacementError, Role, card_format_of_role};
 
 /// The mixer's sink and the norm on its output, beside the latent layer's own stems.
 const MIXER_EXTRA: &[Stem] = &[
@@ -33,14 +33,16 @@ pub(super) const MIXER: &[Stem] = &join::<12>(&[MLA, MIXER_EXTRA]);
 
 /// A sparse-attention layer's indexer: the query and key projections, the head weights, the key's
 /// gain, and the pooling compressor's value and score projections, position table and gain. Read
-/// every token on the layer's card beside the attention rows, so they sit with them.
+/// every token on the layer's card beside the attention rows, so they sit with them; the compressor's
+/// two projections have a role of their own ([`Role::IndexPool`]: a file's f32 ones load as the Q8_0
+/// planes the pool kernels read).
 pub(super) const INDEXER: &[Stem] = &[
     req("indexer.attn_q_b.weight", Role::Attention),
     req("indexer.attn_k.weight", Role::Attention),
     req("indexer.proj.weight", Role::Attention),
     req("indexer.k_norm.weight", Role::Attention),
-    req("indexer_compressor_value.weight", Role::Attention),
-    req("indexer_compressor_gate.weight", Role::Attention),
+    req("indexer_compressor_value.weight", Role::IndexPool),
+    req("indexer_compressor_gate.weight", Role::IndexPool),
     req("indexer_compressor_ape.weight", Role::Attention),
     req("indexer_compressor_norm.weight", Role::Attention),
 ];
@@ -215,6 +217,15 @@ pub fn classify(split: &Split, hp: &Hparams) -> Result<ModelTensors, PlacementEr
     Ok(model)
 }
 
+/// The format a card holds tensor `name` of type `ty` in where its role asks another than its type's
+/// own: an f32 compressor projection's Q8_0 planes. `None` keeps the type's own, the loader's rule
+/// for a whole-card load as [`ModelTensors::card_format`] is a plan's.
+#[must_use]
+pub fn card_format(hp: &Hparams, name: &str, ty: GgmlType) -> Option<CardFormat> {
+    let (role, _) = role_of(name, hp)?;
+    card_format_of_role(ty, role).filter(|&f| CardFormat::of(ty) != Some(f))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -307,6 +318,13 @@ mod tests {
             role("blk.1.indexer_compressor_ape.weight"),
             Some((Role::Attention, Some(1)))
         );
+        for stem in ["value", "gate"] {
+            assert_eq!(
+                role(&format!("blk.1.indexer_compressor_{stem}.weight")),
+                Some((Role::IndexPool, Some(1))),
+                "{stem}"
+            );
+        }
         assert_eq!(
             role("blk.1.engram_kv.weight"),
             Some((Role::EngramDense, Some(1)))

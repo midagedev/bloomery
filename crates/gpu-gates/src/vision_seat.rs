@@ -368,6 +368,10 @@ pub struct Rule {
     pub ids: &'static [(u32, &'static str)],
     /// The IMROPE sections the text model must rotate by; `None` asks nothing of its rope.
     pub text_rope: Option<[u32; 4]>,
+    /// Whether the seat puts each image row at the sequence's next position, on one axis: a text file
+    /// that writes position sections (`rope.dimension_sections`) places an image's rows by grid
+    /// instead, so its images are not this seat's.
+    pub sequence_rows: bool,
     /// Whether the image-token limits steer the projector's plan: V4.1 plans from its file's own
     /// grid, so a limit given for it is refused by name.
     pub takes_limits: bool,
@@ -393,6 +397,7 @@ pub fn rules() -> &'static [Rule] {
                 (qwen3vl::media::IMAGE_TOKEN_ID, "<|image_pad|>"),
             ],
             text_rope: Some([11, 11, 10, 0]),
+            sequence_rows: false,
             takes_limits: true,
             out_dim: |f| Ok(qwen3vl::Hparams::read(f)?.out_dim),
             default_limits: |_| Ok(TokenLimits::DEFAULT),
@@ -405,6 +410,7 @@ pub fn rules() -> &'static [Rule] {
                 deepseek41v::media::IMAGE_PLACEHOLDER,
             )],
             text_rope: None,
+            sequence_rows: false,
             takes_limits: false,
             out_dim: |f| Ok(deepseek41v::Hparams::read(f)?.out_dim),
             default_limits: |_| Ok(TokenLimits::DEFAULT),
@@ -418,6 +424,7 @@ pub fn rules() -> &'static [Rule] {
                 (glm5v::media::IMAGE_TOKEN_ID, "<|image|>"),
             ],
             text_rope: None,
+            sequence_rows: false,
             takes_limits: true,
             out_dim: |f| Ok(glm5v::Hparams::read(f)?.out_dim),
             default_limits: |f| glm5v::Hparams::read(f)?.default_limits(),
@@ -430,6 +437,7 @@ pub fn rules() -> &'static [Rule] {
             ids: &[],
             // The sections are the text file's own, read in its `rope.section_order`.
             text_rope: None,
+            sequence_rows: false,
             takes_limits: false,
             out_dim: |f| Ok(minicpmv::Hparams::read(f)?.out_dim),
             // The tower is sized for [`MINICPM_TILE_TOKENS`]. Flags do not steer it.
@@ -446,6 +454,7 @@ pub fn rules() -> &'static [Rule] {
                 (pixtral::media::IMAGE_END_ID, "[IMG_END]"),
             ],
             text_rope: None,
+            sequence_rows: false,
             takes_limits: true,
             out_dim: |f| Ok(pixtral::Hparams::read(f)?.out_dim),
             default_limits: |f| pixtral::Hparams::read(f)?.default_limits(),
@@ -455,6 +464,7 @@ pub fn rules() -> &'static [Rule] {
             projector: gemma4v::PROJECTOR_TYPE,
             ids: &[],
             text_rope: None,
+            sequence_rows: false,
             takes_limits: true,
             out_dim: |f| Ok(gemma4v::Hparams::read(f)?.out_dim),
             default_limits: |f| gemma4v::Hparams::read(f)?.default_limits(),
@@ -463,13 +473,12 @@ pub fn rules() -> &'static [Rule] {
         Rule {
             projector: hy4v::PROJECTOR_TYPE,
             // The newline rows after each grid row are the tower's own, so the prompt holds the
-            // start mark, the pad id (expanded to one copy per row) and the end mark.
-            ids: &[
-                (hy4v::media::IMAGE_START_ID, hy4v::media::IMAGE_START),
-                (hy4v::media::IMAGE_END_ID, hy4v::media::IMAGE_END),
-                (hy4v::media::IMAGE_PAD_ID, hy4v::media::IMAGE_PAD),
-            ],
+            // start mark, the pad id (expanded to one copy per row) and the end mark. The releases
+            // spell the three with a tag of their own, so the media holds them to the vocabulary
+            // (`MediaModel::respelled`).
+            ids: &[],
             text_rope: None,
+            sequence_rows: true,
             takes_limits: true,
             out_dim: |f| Ok(hy4v::Hparams::read(f)?.out_dim),
             default_limits: |f| hy4v::Hparams::read(f)?.default_limits(),
@@ -488,6 +497,7 @@ pub fn rules() -> &'static [Rule] {
                 (inkling2v::media::IMAGE_PAD_ID, inkling2v::media::IMAGE_PAD),
             ],
             text_rope: None,
+            sequence_rows: false,
             takes_limits: true,
             out_dim: |f| Ok(inkling2v::Hparams::read(f)?.out_dim),
             default_limits: |f| inkling2v::Hparams::read(f)?.default_limits(),
@@ -707,6 +717,29 @@ impl Projector {
         }
     }
 
+    /// The image input under the text model's own spelling of the projector's marks
+    /// ([`MediaModel::respelled`]); a vocabulary that does not hold them is refused by name.
+    fn respell(&mut self, token: &dyn Fn(u32) -> Option<String>) -> Result<(), GateError> {
+        let spelled = self
+            .media
+            .respelled(token)
+            .map_err(|e| format!("--mmproj {}: {e}", self.path.display()))?;
+        if let Some(media) = spelled {
+            self.media = media;
+        }
+        Ok(())
+    }
+
+    /// Why an image's rows would not stand where the text file places them ([`Rule::sequence_rows`]).
+    fn rows_refused(&self, text: &TextFacts) -> Option<String> {
+        let sections = text.imrope.filter(|_| self.rule.sequence_rows)?;
+        Some(format!(
+            "the text file places image rows by rope sections {sections:?}, and this engine places \
+             the {} projector's rows at the sequence's own positions",
+            self.rule.projector
+        ))
+    }
+
     /// The projector against the text model: every mismatch refused by name. `token` is the
     /// text model's vocabulary, an id's string.
     pub fn check_text(
@@ -747,6 +780,9 @@ impl Projector {
                     "IMROPE sections {s:?}"
                 ))
             )));
+        }
+        if let Some(why) = self.rows_refused(text) {
+            return Err(at(&why));
         }
         match text.ple {
             PleImage::Absent => {}
@@ -892,7 +928,17 @@ pub fn open_seat(
         }
         return Ok(None);
     };
-    let projector = Projector::open(path, flags, takes)?;
+    let mut projector = Projector::open(path, flags, takes)?;
+    // A projector nobody asked for by name (found beside the model or in its `--hf` repo) that the
+    // text file cannot use leaves the text served, and says so.
+    if flags.mmproj()?.is_none()
+        && !flags.sets_limits()
+        && let Some(why) = projector.rows_refused(text)
+    {
+        eprintln!("vision: images are off: {}: {why}", path.display());
+        return Ok(None);
+    }
+    projector.respell(token)?;
     projector.check_text(text, token)?;
     let seat = seat_for_flags(
         flags,
@@ -3843,6 +3889,69 @@ mod tests {
         assert_eq!(
             err,
             "1 tile groups among 2 images: a call's images are all grids or all canvas groups"
+        );
+    }
+
+    /// The seat serves a Hy4 projector under the marks the text file's vocabulary holds: with the
+    /// Hy4.1-flash checkpoint's tag the prompt's placeholder is that tag's, and a vocabulary without the marks is
+    /// refused by the file's name. Mutant: [`Projector::respell`] left out of [`open_seat`]'s order,
+    /// or keeping the media it got.
+    #[test]
+    fn a_hy4v_projector_takes_the_vocabularys_marks() {
+        let i = rules()
+            .iter()
+            .position(|r| r.projector == hy4v::PROJECTOR_TYPE)
+            .expect("the table's row");
+        let mut p = projector(i, 3072, hy4v::media::IMAGE_PAD_ID);
+        let rule = vision::size::SizeRule::new(16, 2, p.limits).expect("a rule");
+        p.media = Arc::new(hy4v::Media::new(
+            rule,
+            vision::preprocess::ChannelStats::HALF,
+        ));
+        let theirs = hy4v::media::IMAGE_PLACEHOLDER.replace(":6124c78e", ":opensource");
+        let marks: Vec<String> = theirs.split_inclusive('>').map(str::to_owned).collect();
+        let vocab = |id: u32| {
+            let at = [
+                hy4v::media::IMAGE_START_ID,
+                hy4v::media::IMAGE_PAD_ID,
+                hy4v::media::IMAGE_END_ID,
+            ];
+            Some(marks[at.iter().position(|&i| i == id)?].clone())
+        };
+        let e = p.respell(&|_| None).unwrap_err().to_string();
+        assert!(e.starts_with("--mmproj /m/mmproj.gguf: "), "{e}");
+        p.respell(&vocab).expect("the marks are the vocabulary's");
+        assert_eq!(p.media.image_marker(), theirs);
+    }
+
+    /// Hy4's image rows stand at the sequence's own positions, so its projector takes a text file
+    /// that writes no rope sections and refuses one that does (llama.cpp's converter writes them) by
+    /// naming them; no other row of the table asks that. Mutant: `sequence_rows` false on its row, or
+    /// true on MiniCPM-V's, whose text file's sections place its rows.
+    #[test]
+    fn a_hy4v_projector_is_refused_by_a_text_file_with_rope_sections() {
+        let i = rules()
+            .iter()
+            .position(|r| r.projector == hy4v::PROJECTOR_TYPE)
+            .expect("the table's row");
+        let asks: Vec<&str> = rules()
+            .iter()
+            .filter(|r| r.sequence_rows)
+            .map(|r| r.projector)
+            .collect();
+        assert_eq!(asks, [hy4v::PROJECTOR_TYPE]);
+        let p = projector(i, 3072, hy4v::media::IMAGE_PAD_ID);
+        p.check_text(&facts(3072, None, PleImage::Absent), &|_| None)
+            .unwrap();
+        let sections = facts(3072, Some([12, 10, 10, 0]), PleImage::Absent);
+        assert_eq!(
+            p.check_text(&sections, &|_| None).unwrap_err().to_string(),
+            format!(
+                "--mmproj /m/mmproj.gguf: the text file places image rows by rope sections \
+                 [12, 10, 10, 0], and this engine places the {} projector's rows at the sequence's \
+                 own positions",
+                hy4v::PROJECTOR_TYPE
+            )
         );
     }
 

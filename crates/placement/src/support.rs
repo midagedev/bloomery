@@ -1061,7 +1061,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/mod.rs", "keep_positions("),
     }),
-    row!(Hy4Body, Cuda, "--model hy4", ["Hy4-Flash"], [
+    row!(Hy4Body, Cuda, "--model hy4", ["Hy4-Flash", "Hy4.1-Flash"], [
         "crates/gpu-hy4/",
         "crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs",
         "crates/model/src/arch/hy4/",

@@ -630,6 +630,7 @@ const SPLIT_TENSORS: &str = "split.tensors.count";
 /// `llama_split_prefix`, :13904, strips). The set is one model or it is
 /// refused: every shard's `split.no` is its place, every `split.count`
 /// agrees, the tensor counts sum to the first shard's `split.tensors.count`,
+/// which every shard that holds the key repeats,
 /// and no tensor name appears twice — the ik loader's checks
 /// (src/llama-model-loader.cpp:361-431) plus the per-shard keys it does not
 /// read.
@@ -895,6 +896,17 @@ impl Split {
         if got != want {
             let detail = format!("is {want}, but the {count} shards hold {got} tensors");
             return Err(split_key(&paths[0], SPLIT_TENSORS, detail));
+        }
+        // Shards of two quantizations of one model can sum to a total that fits: each says its own.
+        for (g, path) in shards.iter().zip(&paths).skip(1) {
+            let Some(total) = g.value(SPLIT_TENSORS) else {
+                continue;
+            };
+            let theirs = split_int(path, SPLIT_TENSORS, Some(total))?;
+            if theirs != want {
+                let detail = format!("is {theirs}, the first shard's is {want}");
+                return Err(split_key(path, SPLIT_TENSORS, detail));
+            }
         }
         Split::assemble(shards, paths, None)
     }
@@ -2677,6 +2689,21 @@ mod split_tests {
             LoadError::SplitKey { path, key, .. } => {
                 assert_eq!(key, "split.tensors.count");
                 assert_eq!(path, shard_path(&d, 0).display().to_string());
+            }
+            other => panic!("wrong refusal: {other}"),
+        }
+    }
+
+    /// A later shard of another set, whose tensors still sum to the first shard's total. Mutant: the
+    /// later shards' totals not read.
+    #[test]
+    fn a_shard_of_another_total_is_refused_where_the_sum_fits() {
+        let d = good_set("other-set");
+        write_shard(&d, 1, 1, 3, 9, &["c"]);
+        match refusal(&d) {
+            LoadError::SplitKey { path, key, .. } => {
+                assert_eq!(key, "split.tensors.count");
+                assert_eq!(path, shard_path(&d, 1).display().to_string());
             }
             other => panic!("wrong refusal: {other}"),
         }

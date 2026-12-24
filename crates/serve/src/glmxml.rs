@@ -11,7 +11,8 @@
 //! Hy4    <tool_calls:H><tool_call:H>NAME<arg_key:H>KEY</arg_key:H><arg_value:H>VALUE</arg_value:H>…</tool_call:H>…</tool_calls:H>
 //! ```
 //!
-//! Hy4 spells every tag with its template's suffix (`H` is `:6124c78e`) and writes
+//! Hy4 spells every tag with its template's suffix (`H` is `:6124c78e` in Tencent's files and `:opensource`
+//! in one converted from the Hy4.1-flash checkpoint: `gguf::arch::hy_v4_flash::TAGS`) and writes
 //! all the calls of a message between one group's tags. The group's tags are markup, never content
 //! (a spelling with none has no group): inside a group only whitespace stands between the calls,
 //! any other text is a [`KvError::GroupText`], and a group the generation ends after its calls is
@@ -71,23 +72,26 @@ pub enum KvSpelling {
     /// Hy4-flash's: every GLM tag with the template's suffix before its `>`, all the calls of a message
     /// between `<tool_calls:H>` and `</tool_calls:H>`.
     Hy4,
+    /// The Hy4.1-flash checkpoint's: Hy4-flash's markup under the suffix `:opensource`.
+    Hy41,
 }
 
-/// The suffix Hy4-flash's chat template (`HYTK`) and its vocabulary put in every special tag, spelled
-/// once for every marker of [`KvSpelling::Hy4`].
-macro_rules! hy_suffix {
-    () => {
-        ":6124c78e"
-    };
-}
-
-/// A Hy4 tag: `<NAME` and the suffix and `>`, or `</NAME` and them.
-macro_rules! hy_tag {
-    ($name:literal) => {
-        concat!("<", $name, hy_suffix!(), ">")
-    };
-    (/ $name:literal) => {
-        concat!("</", $name, hy_suffix!(), ">")
+/// The markers of the Hy4 markup under one template's suffix: every tag is `<NAME`, the suffix and
+/// `>`, or `</NAME` and them.
+macro_rules! hy_markers {
+    ($family:literal, $suffix:literal) => {
+        Markers {
+            family: $family,
+            group_open: concat!("<tool_calls", $suffix, ">"),
+            group_close: concat!("</tool_calls", $suffix, ">"),
+            call_open: concat!("<tool_call", $suffix, ">"),
+            call_close: concat!("</tool_call", $suffix, ">"),
+            key_open: concat!("<arg_key", $suffix, ">"),
+            key_close: concat!("</arg_key", $suffix, ">"),
+            value_open: concat!("<arg_value", $suffix, ">"),
+            value_close: concat!("</arg_value", $suffix, ">"),
+            newline: false,
+        }
     };
 }
 
@@ -144,18 +148,9 @@ static SOLAR: Markers = Markers {
     newline: true,
 };
 
-static HY4: Markers = Markers {
-    family: "Hy4",
-    group_open: hy_tag!("tool_calls"),
-    group_close: hy_tag!(/ "tool_calls"),
-    call_open: hy_tag!("tool_call"),
-    call_close: hy_tag!(/ "tool_call"),
-    key_open: hy_tag!("arg_key"),
-    key_close: hy_tag!(/ "arg_key"),
-    value_open: hy_tag!("arg_value"),
-    value_close: hy_tag!(/ "arg_value"),
-    newline: false,
-};
+static HY4: Markers = hy_markers!("Hy4", ":6124c78e");
+
+static HY41: Markers = hy_markers!("Hy4.1", ":opensource");
 
 impl Markers {
     /// Whether the calls of a message stand in a group.
@@ -208,13 +203,19 @@ impl Markers {
 }
 
 impl KvSpelling {
-    const ALL: [KvSpelling; 3] = [KvSpelling::Glm, KvSpelling::Solar, KvSpelling::Hy4];
+    const ALL: [KvSpelling; 4] = [
+        KvSpelling::Glm,
+        KvSpelling::Solar,
+        KvSpelling::Hy4,
+        KvSpelling::Hy41,
+    ];
 
     fn markers(self) -> &'static Markers {
         match self {
             KvSpelling::Glm => &GLM,
             KvSpelling::Solar => &SOLAR,
             KvSpelling::Hy4 => &HY4,
+            KvSpelling::Hy41 => &HY41,
         }
     }
 
