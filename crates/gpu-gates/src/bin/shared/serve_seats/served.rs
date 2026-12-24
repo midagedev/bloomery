@@ -622,6 +622,14 @@ where
         }
     }
 
+    /// Why no image prompt runs beside this draft ([`ServedDraft::prefill_media`]'s refusal), for
+    /// the seat's `media_refusal`; `None` where one runs.
+    #[cfg(feature = "vision")]
+    #[must_use]
+    pub fn media_refusal(&self) -> Option<String> {
+        self.dspark.is_some().then(|| MEDIA_UNDER_DSPARK.to_owned())
+    }
+
     /// Whether a draft is attached (`dspark` or `history_drafts`).
     #[allow(
         dead_code,

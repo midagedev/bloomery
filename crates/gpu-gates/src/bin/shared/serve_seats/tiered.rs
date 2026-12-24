@@ -275,7 +275,7 @@ pub enum Walk<H> {
     /// The plan holds a pass.
     Pass(Box<PassPlan<H>>),
     /// The load steps the prompt, one id a decode step, for the reason given. A load that takes
-    /// images is refused there by name.
+    /// images by name is refused there, and an encoder nobody named is left out.
     Steps(String),
 }
 
@@ -1180,7 +1180,13 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         None => None,
     };
     let image_file = match (S::vision(&flags), image_facts.as_ref()) {
-        (Some(v), Some(facts)) => v.encoder_for(true, &path, facts.n_embd, S::PROJECTORS)?,
+        // A projector nobody named is looked for only where a span's rows can enter.
+        (Some(v), Some(facts)) => v.encoder_for(
+            !S::prefill_steps(&flags),
+            &path,
+            facts.n_embd,
+            S::PROJECTORS,
+        )?,
         _ => None,
     };
     let early_vocab = if image_file.is_some() {
@@ -1192,7 +1198,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     } else {
         None
     };
-    let image = match (S::vision(&flags), image_facts) {
+    let mut image = match (S::vision(&flags), image_facts) {
         (Some(v), Some(facts)) => {
             let token = |id: u32| {
                 early_vocab
@@ -1319,7 +1325,11 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     // A draft the unset word turned on yields to the load: where the plan with its reserve is refused, or holds the step and no
     // prompt pass that the plan without it holds, its reserve goes, from the ring's inputs and machine too, and the plan is
     // made again, once.
-    let mut yielded = false;
+    // Then an encoder nobody named, for a load that has no pass ([`vision_seat::without_a_pass`]).
+    let (mut yielded, mut blind) = (false, false);
+    // The context of the plan a draft left no pass, for the plan without the draft where the larger context it chooses
+    // leaves the pass none either.
+    let (mut asking, mut passed_at) = (asking, None);
     let (asked, ring, pick, walk) = loop {
         if std::mem::take(&mut yielded) {
             if block.take().is_some() {
@@ -1327,6 +1337,11 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             }
             inputs = undrafted(&flags)?;
             ring_inputs = ring_of(&flags, &plan_levers)?;
+            staged = staged_of(&machine, &ring_inputs);
+        }
+        if std::mem::take(&mut blind) {
+            image = None;
+            beside::free_image(&mut machine);
             staged = staged_of(&machine, &ring_inputs);
         }
         let plain = match plan_at(&split, asking, &inputs, (&machine, &plan_levers, n, place)) {
@@ -1355,13 +1370,20 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
                     move || plan_at(split, asking, inputs, on),
                 )
             });
-        let (asked, ring, pick) = streamed(
+        let chosen = streamed(
             set,
             plain,
             staging,
             |p| S::residency(&levers, &flags, place, &p.plan),
             |pick| pick.word == "off",
-        )?;
+        );
+        let (asked, ring, pick) = match chosen {
+            Err(e) if S::found_draft(&flags) && S::drop_unset_draft(&mut flags, &e) => {
+                yielded = true;
+                continue;
+            }
+            r => r?,
+        };
         eprintln!("{}", asked.line());
         let slot_ctx = usize::try_from(asked.slot_ctx)?;
         S::check_ctx(&inputs, slot_ctx)?;
@@ -1410,7 +1432,28 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             pass.plan_with_slots(m, at, &plan_levers, n).map(drop)
         };
         let kept = ring_inputs.as_ref().filter(|_| ring);
-        let walk = S::pass_plan(&mut flags, &inputs, kept, place, slot_ctx, &build, &attempt)?;
+        let walk = match S::pass_plan(&mut flags, &inputs, kept, place, slot_ctx, &build, &attempt)
+        {
+            Err(e) if S::found_draft(&flags) && S::drop_unset_draft(&mut flags, &e) => {
+                (yielded, passed_at) = (true, Some(slot_ctx * slots));
+                continue;
+            }
+            r => r,
+        };
+        if !matches!(walk, Ok(None | Some(Walk::Pass(_))))
+            && let Some(ctx) = passed_at.take()
+        {
+            asking.0 = Some(ctx);
+            continue;
+        }
+        let walk = walk?;
+        if let (Some(Walk::Steps(why)), Some(v), Some(asks)) = (&walk, &image, S::vision(&flags))
+            && !asks.named()?
+        {
+            vision_seat::without_a_pass(v, asks, why, &[])?;
+            blind = true;
+            continue;
+        }
         if let (Some(Walk::Steps(why)), true) = (&walk, block.is_some() && S::found_draft(&flags)) {
             let bare = undrafted(&flags)?;
             let freed = |tier_batch| {
@@ -1422,7 +1465,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             let holds = matches!(alone, Some(Walk::Pass(_)));
             let why = format!("it holds no prompt pass ({why})");
             if holds && S::drop_unset_draft(&mut flags, &why) {
-                yielded = true;
+                (yielded, passed_at) = (true, Some(slot_ctx * slots));
                 continue;
             }
         }
@@ -1441,21 +1484,19 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             } = *p;
             (Some((inputs, machine, rows, wider)), None)
         }
-        // An image's rows are staged in a pass: a load that takes images and steps its prompt would refuse each one at its
-        // request.
-        Some(Walk::Steps(why)) if image.is_some() => {
-            let draft = if block.is_some() {
-                "the draft (BLOOMERY_DRAFT=off), "
-            } else {
-                ""
-            };
-            return Err(format!(
-                "--mmproj: an image needs the prompt pass, and this load steps its prompt: {why}; what gives the pass \
-                 room is to give up {draft}context (a smaller --ctx-size) or the projector (no --mmproj)"
-            )
-            .into());
+        Some(Walk::Steps(why)) => {
+            // An image's rows are staged in a pass: a load that takes images and steps its prompt would refuse each one at
+            // its request.
+            if let (Some(v), Some(asks)) = (&image, S::vision(&flags)) {
+                let others: &[&str] = match (S::prefill_steps(&flags), block.is_some()) {
+                    (true, _) => &["--prefill steps"],
+                    (false, true) => &["the draft (BLOOMERY_DRAFT=off)", "context (--ctx-size)"],
+                    (false, false) => &["context (--ctx-size)"],
+                };
+                vision_seat::without_a_pass(v, asks, &why, others)?;
+            }
+            (None, Some(why))
         }
-        Some(Walk::Steps(why)) => (None, Some(why)),
         None => (None, None),
     };
     let plan = match &passed {

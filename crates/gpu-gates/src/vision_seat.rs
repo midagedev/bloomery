@@ -316,6 +316,12 @@ impl Flags {
         Ok(discovered)
     }
 
+    /// Whether the start asks for images by name: `--mmproj`, or a token limit, which only an encoder
+    /// reads. A projector found without either ([`Flags::encoder_for`]) gives way to the text model.
+    pub fn named(&self) -> Result<bool, GateError> {
+        Ok(self.mmproj()?.is_some() || self.sets_limits())
+    }
+
     /// Whether `--image-min-tokens` or `--image-max-tokens` was given.
     #[must_use]
     pub fn sets_limits(&self) -> bool {
@@ -931,8 +937,7 @@ pub fn open_seat(
     let mut projector = Projector::open(path, flags, takes)?;
     // A projector nobody asked for by name (found beside the model or in its `--hf` repo) that the
     // text file cannot use leaves the text served, and says so.
-    if flags.mmproj()?.is_none()
-        && !flags.sets_limits()
+    if !flags.named()?
         && let Some(why) = projector.rows_refused(text)
     {
         eprintln!("vision: images are off: {}: {why}", path.display());
@@ -1026,7 +1031,7 @@ pub fn kept(
     if v.seat.is_zero_reserve() || flags.offload() == OffloadPolicy::Gpu {
         return Ok(Some(v));
     }
-    if flags.mmproj()?.is_some() || flags.sets_limits() {
+    if flags.named()? {
         if v.seat.reserve.is_some() && vision::cpu::supports(v.projector) && cost(Some(&v)).is_err()
         {
             let on_demand = v.to_on_demand();
@@ -1069,6 +1074,40 @@ pub fn kept(
         said.push(line);
     }
     Ok(None)
+}
+
+/// What a load that has no prompt pass (`why`) does with the encoder `v`, whose rows a pass stages: one
+/// nobody named goes, with a line; one named by `flags` is refused with what gives the pass its room,
+/// `others` first (what the seat can give up besides, each a clause).
+pub fn without_a_pass(
+    v: &Opened,
+    flags: &Flags,
+    why: &str,
+    others: &[&str],
+) -> Result<(), GateError> {
+    let path = v.path.display();
+    if !flags.named()? {
+        eprintln!(
+            "vision: images are off: {path}: an image needs the prompt pass, and this load steps its prompt: {why}; \
+             --mmproj {path} asks for it"
+        );
+        return Ok(());
+    }
+    let off_card = if v.seat.reserve.is_some() && vision::cpu::supports(v.projector) {
+        ", --mmproj-offload on-demand"
+    } else {
+        ""
+    };
+    let none = if flags.mmproj()?.is_some() {
+        "no --mmproj"
+    } else {
+        "--no-mmproj and no --image-*-tokens"
+    };
+    Err(format!(
+        "--mmproj: an image needs the prompt pass, and this load steps its prompt: {why}; give up one of: {}{none}{off_card}",
+        others.iter().map(|o| format!("{o}, ")).collect::<String>()
+    )
+    .into())
 }
 
 /// What the encoder's reserve costs the text model.
@@ -2807,6 +2846,30 @@ mod tests {
         assert_eq!(
             said(cost_of(placed(940, 4096), Err("no room".to_owned()))),
             format!("{head} cost_experts=0 cost_ctx=0 why=plan-refused refusal=no room")
+        );
+    }
+
+    /// A load with no prompt pass drops an encoder nobody named and refuses one the start names,
+    /// with the flags that give the pass its room. Mutant: a refusal for both, which stops the
+    /// text model over a projector its user never gave.
+    #[test]
+    fn a_load_without_a_pass_keeps_the_text_unless_images_were_asked_for() {
+        let one = [device(0, "NVIDIA GeForce RTX 3090", 24, 1)];
+        let v = opened(seat_of(&one, &[on(RTX_3090, 0, 1)], "a", BYTES).unwrap());
+        let asks = |f: &[&str], others: &[&str]| {
+            without_a_pass(&v, &flags(f).unwrap(), "no room", others).map_err(|e| e.to_string())
+        };
+        assert_eq!(asks(&[], &["context (--ctx-size)"]), Ok(()));
+        let named = asks(&["--mmproj", "/m/x"], &["context (--ctx-size)"]).unwrap_err();
+        assert_eq!(
+            named,
+            "--mmproj: an image needs the prompt pass, and this load steps its prompt: no room; give up \
+             one of: context (--ctx-size), no --mmproj, --mmproj-offload on-demand"
+        );
+        let limit = asks(&["--image-max-tokens", "64"], &[]).unwrap_err();
+        assert!(
+            limit.contains("one of: --no-mmproj and no --image-*-tokens"),
+            "{limit}"
         );
     }
 

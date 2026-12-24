@@ -94,7 +94,8 @@
 //!   file whose name is Hy4-flash's, and on a card with room for the model alone. The last three with
 //!   nothing named listen, run plain and say why; the pair of the names drafts under a warning where the
 //!   flag names it. So do two slots with a width set for the draft, and a card where the draft leaves
-//!   the step its room and the prompt pass none; there a draft asked for stays and the prompt is stepped.
+//!   the step its room and the prompt pass none, `--prefill pass` or not; there a draft asked for stays and
+//!   the prompt is stepped.
 //! - `image_request_is_served` (with `--mmproj`): a server of one slot at [`CTX`] with the
 //!   projector, undrafted and under each draft, prints the `vision_seat` and `vision` records, and a
 //!   greedy chat request holding a 448 × 448 image, then one that samples, answer 200 with [`IMAGE_N`]
@@ -112,6 +113,10 @@
 //!   room and the pass none, a found draft goes and the images are answered, and one asked for is refused
 //!   at start by name. FAIL-first: a load that steps its prompt under a projector listens, answers 500 to
 //!   its first image and stops.
+//! - `a_projector_nobody_named_leaves_the_text` (with `--mmproj`): the projector in the model's own folder
+//!   and no flag that names it, on a load that steps its prompt, by `--prefill steps` and by the least card
+//!   of the plain load: the server listens, refuses an image as a server of text alone does and answers the
+//!   text after it. FAIL-first: a start refused for a projector its user never gave.
 
 #[cfg(all(feature = "deepseek41", feature = "hy4"))]
 fn main() -> std::process::ExitCode {
@@ -683,6 +688,14 @@ mod gate {
             (off, "holds no prompt pass"),
             false,
         )?;
+        // `--prefill pass` refuses a plan with no pass, and a found draft is no reason for one.
+        good &= names_its_draft(
+            c,
+            (dir, "found-asked-pass"),
+            (Beside::Folder(&found, None), at_floor),
+            (off, "--prefill pass"),
+            false,
+        )?;
         good &= names_its_draft(
             c,
             (dir, "asked-pass"),
@@ -709,12 +722,12 @@ mod gate {
     ) -> Result<bool, GateError> {
         // A width no draft is left to use stops a found draft's server no more than the draft does.
         let width: &[_] = &[(bloomery_levers::MTP_WIDTH, "fixed")];
-        let env = if name == "found-two-slots" {
-            width
-        } else {
-            &[]
+        let (env, args): (&[(&str, &str)], &[&str]) = match name {
+            "found-two-slots" => (width, &[]),
+            "found-asked-pass" => (&[], &["--prefill", "pass"]),
+            _ => (&[], &[]),
         };
-        let (mut s, d) = start(c, (dir, name), beside, size, (env, &[]))?;
+        let (mut s, d) = start(c, (dir, name), beside, size, (env, args))?;
         let err_log = d.join("server.err");
         let addr = match s.address(&err_log, LISTEN_POLLS, Duration::from_secs(1)) {
             Ok(addr) => addr,
@@ -1028,7 +1041,65 @@ mod gate {
             "a_load_with_images_holds_the_pass",
             gave && !listened && said,
         );
+        // The projector in the model's own folder, named by no flag, on a load that steps its prompt as asked and on the
+        // least card of the plain load.
+        let at = dir.join("eyes");
+        std::fs::create_dir_all(&at)?;
+        let file = at.join("Hy4.1-flash-00001-of-00001.gguf");
+        linked(&file)?;
+        let eye = at.join("mmproj.gguf");
+        if eye.symlink_metadata().is_err() {
+            std::os::unix::fs::symlink(std::fs::canonicalize(mmproj)?, &eye)?;
+        }
+        let all = ["--no-mmproj", "--ctx", ctx.as_str()];
+        let (status, _, text) = seat(c).plan_under((dir, "plan-plain"), &file, &all, &least)?;
+        if status.success() {
+            return Err("a card budget of 1 MiB planned a load: the floor is not read".into());
+        }
+        let alone = floor_of(&text)?;
+        let mut text_on = true;
+        for (name, budget, args) in [
+            ("eyes-steps", None, &["--prefill", "steps"][..]),
+            ("eyes-tight", Some(alone), &[]),
+        ] {
+            text_on &= steps_without_images(c, (dir, name), (&file, budget), args)?;
+        }
+        check(&mut ok, "a_projector_nobody_named_leaves_the_text", text_on);
         Ok(ok)
+    }
+
+    /// Whether the server `name` of `file`, a projector beside it, steps its prompt, answers an image
+    /// request 400 as a server of text alone does, and a text request after it.
+    fn steps_without_images(
+        c: &serve_gate::Clauses,
+        (dir, name): (&Path, &str),
+        (file, budget): (&Path, Option<u64>),
+        args: &[&str],
+    ) -> Result<bool, GateError> {
+        let beside = Beside::Folder(file, None);
+        let (mut s, d) = start(c, (dir, name), beside, ("1", budget), (&[], args))?;
+        let err_log = d.join("server.err");
+        let addr = match s.address(&err_log, LISTEN_POLLS, Duration::from_secs(1)) {
+            Ok(addr) => addr,
+            Err(e) => {
+                println!("{name}: the server never listened: {e}");
+                return Ok(false);
+            }
+        };
+        let url = format!("http://{addr}/v1/chat/completions");
+        let image = json!({"max_tokens": 2, "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ]}]});
+        let (refused, said) = curl(&url, Some(&image), false)?;
+        let words = json!({"max_tokens": 2, "messages": [{"role": "user", "content": IMAGE_ASK}]});
+        let (answered, _) = curl(&url, Some(&words), false)?;
+        let steps = std::fs::read_to_string(&err_log)?.contains("prompt steps: ");
+        println!(
+            "{name} server stopped: {}; steps its prompt {steps}; the image: HTTP {refused} {said}; the text after \
+             it: HTTP {answered}",
+            s.stop()?
+        );
+        Ok(steps && refused == 400 && said.contains("reads text only") && answered == 200)
     }
 
     /// Whether the server `name` under `beside` with `args`' projector, at a card budget where one is
