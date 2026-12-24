@@ -35,8 +35,8 @@ use runtime::stores::{F32_BYTES, kv_plane_bytes_pair};
 /// ([`crate::placement::accepts::prompt_leg_gate_up`],
 /// [`crate::placement::accepts::prompt_leg_down`]: the same arms as Qwen3.6's
 /// program, whose body shares the placed side). A layer with a stack of another
-/// type (a Q3_K, a Q2_K), or of one of these in a part no launch runs it in (a
-/// Q6_K gate over a Q3_K down), keeps its experts on the host.
+/// type (a Q2_K), or of one of these in a part no launch runs it in (a Q3_K
+/// gate), keeps its experts on the host.
 pub const PROGRAM: Program = Program::Qwen3moeBody;
 
 /// Tokens one chunk of the tier's prompt-batch service runs: the stage gemv

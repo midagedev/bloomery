@@ -6,9 +6,12 @@
 //! every routed visit's picks, then the last positions' logits and the greedy ids under the
 //! reference's own tokens. The experts are the card's (`card`), the host's (`host`), half of each
 //! (`split`), and the card's again at a selection of 64 rows (`card-k64`), the one set whose lists cut a
-//! short prompt; a second file, the cut in the released file's mix, has them on the host (`mix-host`)
-//! and read through the NVMe tier for half of each layer (`mix-paged`). One prompt's last logits are
-//! then compared between the loads, and the importance collector's counts with the picks the taps saw.
+//! short prompt; a second file, a cut of Q3_K experts, has them on the host (`mix-host`) and read
+//! through the NVMe tier for half of each layer (`mix-paged`); a third, the cut in the served file's
+//! experts (IQ2_XXS gate and up, Q3_K down), has them on the host (`low-host`) and half on the card
+//! (`low-split`). One prompt's last logits are then compared between the loads, the third file's two
+//! loads visit by visit too ([`visits_agree`]), and the importance collector's counts with the picks the
+//! taps saw.
 //!
 //! Each set's prompt is then fed again in units of rows, cut inside the second walk's window, at its edge
 //! and past it ([`unit_widths`]). The units' rows, damp values, lists and picks are held to the same
@@ -22,9 +25,9 @@
 //! carry it: a file of Q8_0 experts, all of them on the host, reads the same rows (a median of 1.02e-2
 //! against 1.04e-2). Each of its bands stands between the largest value that distance reads over the
 //! loads and the smallest a wrong program reads in the same clause, both stated beside the value. The
-//! second file's 4-bit projections and 3-bit experts read further from the reference than some wrong
-//! programs read from the first's, so its bands hold the reading of its types and the first file's hold
-//! the program.
+//! second and third files' 4-bit projections and 3- and 2-bit experts read further from the reference
+//! than some wrong programs read from the first's, so their bands hold the reading of their types; the
+//! first file's hold the program, and the third's two loads hold each other to the legs' rounding.
 //!
 //! A list is a cut of a ranking, so two arithmetics part at its edge: the reference states the score
 //! gap its cut fell in, and a position whose gap is under [`CLEAR_GAP`] is held to a count of moved
@@ -43,6 +46,7 @@ mod gate {
     use bloomery_gpu::GpuModel;
     use bloomery_gpu::checkpoint::prompt_marked;
     use bloomery_gpu::host::served::TierBody;
+    use bloomery_gpu::hybrid::Slot;
     use bloomery_gpu::imatrix::Collector;
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_gates::imatrix_walk;
@@ -108,7 +112,9 @@ mod gate {
 
     /// The cut in the released mix, whose Q4_K projections and Q3_K experts carry the distance: what it
     /// holds is that every type of that mix is read as what it is, and that the experts a layer pages
-    /// are the ones it picked.
+    /// are the ones it picked. The cut in the served file's experts is held to it too, over the same
+    /// projections: at most 1.29e-1 a row, 2.06e-1 a parted one, 3.46e-3 and 1.09e-2 a damp value,
+    /// 2.05e-1 the logits and 2 picks, by its host load and its split one alike.
     const MIX: Bands = Bands {
         row: 1.8e-1,
         parted: 3.5e-1,
@@ -123,6 +129,10 @@ mod gate {
     /// The host's and the split load's last logits against the card's, relative L2: 9.65e-4; 1.97e-2 (one
     /// layer's host sum left out).
     const LEGS_BAND: f64 = 4.0e-3;
+    /// A routed visit's expert sum in a file's split load against its host load's, relative L2, where the
+    /// visit picked alike in both: 6.18e-2, the last visit of the third file's units, whose input the
+    /// 8-bit rows of the visits before it moved; 5.14e-1 (the second walk on another layer's map row).
+    const VISIT_SUM_BAND: f64 = 1.0e-1;
     /// The reference margin a greedy step is held to its id at, over twice what the two arithmetics
     /// move a top-two gap by (1.19e-1). The set's 16 margins are 0.267 and over, so each is held.
     const GAP_FLOOR: f32 = 2.5e-1;
@@ -186,56 +196,96 @@ mod gate {
         Paged,
     }
 
-    /// A load: its name, which of the two files it opens, where its experts lie, the selection its
+    /// The cut's GGUF a load opens, by the types of its experts.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum File {
+        /// Q5_K gates and ups, Q6_K downs, every other matrix Q8_0.
+        Wide,
+        /// Q3_K experts over 4-bit projections.
+        Mix,
+        /// IQ2_XXS gates and ups, Q3_K downs, over the same projections.
+        Low,
+    }
+
+    impl File {
+        /// Whether the greedy ids are held to the reference's: the other two files move the top-two gap past
+        /// the margins it decides by.
+        fn greedy(self) -> bool {
+            self == File::Wide
+        }
+
+        fn bands(self) -> &'static Bands {
+            match self {
+                File::Wide => &WIDE,
+                File::Mix | File::Low => &MIX,
+            }
+        }
+    }
+
+    /// A load: its name, which of the files it opens, where its experts lie, the selection its
     /// indexers make, and the sets it runs.
     struct Load {
         name: &'static str,
-        released_mix: bool,
+        file: File,
         experts: Experts,
         top_k: Option<usize>,
         sets: &'static [&'static str],
     }
 
     /// The last load is the one the importance collector walks, attached for the rest of the process.
-    const LOADS: [Load; 6] = [
+    const LOADS: [Load; 8] = [
         Load {
             name: "card",
-            released_mix: false,
+            file: File::Wide,
             experts: Experts::Card,
             top_k: None,
             sets: &[SHORT, MID, LONG],
         },
         Load {
             name: "host",
-            released_mix: false,
+            file: File::Wide,
             experts: Experts::Host,
             top_k: None,
             sets: &[SHORT, MID],
         },
         Load {
             name: "split",
-            released_mix: false,
+            file: File::Wide,
             experts: Experts::Split,
             top_k: None,
             sets: &[SHORT, MID],
         },
         Load {
             name: "card-k64",
-            released_mix: false,
+            file: File::Wide,
             experts: Experts::Card,
             top_k: Some(64),
             sets: &[MID_K64],
         },
         Load {
+            name: "low-host",
+            file: File::Low,
+            experts: Experts::Host,
+            top_k: None,
+            sets: &[SHORT],
+        },
+        Load {
+            name: "low-split",
+            file: File::Low,
+            experts: Experts::Split,
+            top_k: None,
+            sets: &[SHORT],
+        },
+        Load {
             name: "mix-host",
-            released_mix: true,
+            file: File::Mix,
             experts: Experts::Host,
             top_k: None,
             sets: &[SHORT],
         },
         Load {
             name: "mix-paged",
-            released_mix: true,
+            file: File::Mix,
             experts: Experts::Paged,
             top_k: None,
             sets: &[SHORT, MID],
@@ -255,7 +305,7 @@ mod gate {
     }
 
     /// The largest value of a clause and where it was read.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct Worst {
         value: f64,
         at: String,
@@ -275,12 +325,15 @@ mod gate {
         }
     }
 
-    /// The cut's two GGUFs, the gate's two arguments: the widest types, then the released mix.
-    fn gguf_paths() -> Result<[PathBuf; 2], GateError> {
+    /// The cut's three GGUFs, the gate's arguments in [`File`]'s order.
+    fn gguf_paths() -> Result<[PathBuf; 3], GateError> {
         let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
         args.try_into().map_err(|_| {
-            format!("{NAME} takes two arguments, the cut's GGUF and its GGUF in the released mix")
-                .into()
+            format!(
+                "{NAME} takes three arguments, the cut's GGUF, its GGUF of Q3_K experts and its GGUF \
+                 in the served file's experts"
+            )
+            .into()
         })
     }
 
@@ -857,6 +910,89 @@ mod gate {
         Ok(pass)
     }
 
+    /// What visit `k`'s experts added to its row.
+    fn expert_sum(t: &StepTaps, k: usize) -> Vec<f32> {
+        t.outs[k]
+            .iter()
+            .zip(&t.ins[k])
+            .map(|(o, i)| o - i)
+            .collect()
+    }
+
+    /// A file's split load against its host load, visit by visit over the steps and the units: each routed
+    /// visit's expert sum at the dumped positions that picked alike in both. The sum is the row a visit
+    /// leaves less the row its block read, so what the trunk's rounding moved before the visit reaches it
+    /// only through the block's input. A loop layer's two visits read one row of the slot map, so the
+    /// clause holds only a prompt whose picks lie on both sides in every visit, and a map whose loop
+    /// layers' rows are not the other layers'.
+    fn visits_agree(
+        load: &str,
+        m: &mut GpuModel<Body>,
+        split: &[Read; 2],
+        host: &[Read; 2],
+    ) -> Result<bool, GateError> {
+        if !tier::run_clause("visits_agree", Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let (_, _, body) = m.body_parts(NAME)?;
+        let visits = body.visits().to_vec();
+        let map = body.hybrid().slots();
+        let on_card = |l: usize, id: u32| matches!(map.slot(l, id), Some(Slot::Card(_)));
+        let mut pass = true;
+        for (walked, a, b) in [
+            ("steps", &split[0], &host[0]),
+            ("units", &split[1], &host[1]),
+        ] {
+            let mut sides = vec![[0usize; 2]; visits.len()];
+            let (mut worst, mut parted) = (vec![Worst::default(); visits.len()], 0);
+            for (i, (a, b)) in a.taps.iter().zip(&b.taps).enumerate() {
+                for (k, v) in visits.iter().enumerate() {
+                    for id in &a.picks[k] {
+                        sides[k][usize::from(on_card(v.layer as usize, *id))] += 1;
+                    }
+                    if a.picks[k].is_empty() {
+                        continue;
+                    }
+                    if a.picks[k] == b.picks[k] {
+                        worst[k].add(rel(&expert_sum(a, k), &expert_sum(b, k)), || format!("{i}"));
+                    } else {
+                        parted += 1;
+                    }
+                }
+            }
+            let routed: Vec<usize> = (0..visits.len()).filter(|&k| sides[k] != [0, 0]).collect();
+            let sums: Vec<String> = routed
+                .iter()
+                .map(|&k| format!("{:.2e}@{}", worst[k].value, worst[k].at))
+                .collect();
+            let one = !routed.is_empty()
+                && routed.iter().all(|&k| !sides[k].contains(&0))
+                && routed.iter().all(|&k| worst[k].within(VISIT_SUM_BAND))
+                && a.taps.len() == b.taps.len();
+            println!(
+                "visits_agree load={load} {walked} sums={sums:?} band={VISIT_SUM_BAND:.1e} parted={parted} \
+                 [host, card] picks={sides:?} {}",
+                verdict(one)
+            );
+            pass &= one;
+        }
+        let rows: Vec<Option<&[u32]>> = visits.iter().map(|v| map.row(v.layer as usize)).collect();
+        let second = visits.iter().zip(&rows).filter(|(v, _)| v.pass > 0);
+        let own = second.clone().count() > 0
+            && second.into_iter().all(|(v, row)| {
+                let others = visits
+                    .iter()
+                    .zip(&rows)
+                    .filter(|(o, r)| o.layer != v.layer && r.is_some());
+                others.filter(|(o, _)| o.pass == 0).any(|(_, r)| r != row)
+            });
+        println!(
+            "visits_agree load={load} the loop layers' map rows are their own {}",
+            verdict(own)
+        );
+        Ok(pass && own)
+    }
+
     /// The block matrices of the file at `path` the collector feeds: all of the trunk's but [`UNFED`].
     fn fed_names(path: &Path, layers: usize) -> Result<BTreeSet<String>, GateError> {
         let split = Split::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -1131,16 +1267,13 @@ mod gate {
         if Tier::from_env()? != Tier::Fixture {
             return Err(format!("{NAME} runs on the fixture tier: its sets are the cut's").into());
         }
-        let [cut, mix] = gguf_paths()?;
+        let files = gguf_paths()?;
         let mut ok = true;
         let mut declared = 0;
         let mut shorts: Vec<(&str, Vec<f32>)> = Vec::new();
+        let mut hosts: Vec<(File, [Read; 2])> = Vec::new();
         for (i, load) in LOADS.iter().enumerate() {
-            let (path, bands) = if load.released_mix {
-                (&mix, &MIX)
-            } else {
-                (&cut, &WIDE)
-            };
+            let (path, bands) = (&files[load.file as usize], load.file.bands());
             let mut m = open(path, load)?;
             for name in load.sets {
                 let man = RefManifest::open(&tier::fixture_set("reference", &TF, name)?, &TF)?;
@@ -1162,8 +1295,7 @@ mod gate {
                 ok &= units_are_steps(&unit_tag, &units, &r)?;
                 declared += SET_CLAUSES;
                 if *name == SHORT {
-                    // The released mix moves the top-two gap past the margins the reference decides by.
-                    if !load.released_mix {
+                    if load.file.greedy() {
                         // Over what the units left, then over what the steps leave.
                         if tier::run_clause("greedy", Tag::FixtureOracle)? {
                             ok &= greedy(&unit_tag, &mut m, &s, units.last)?;
@@ -1176,7 +1308,17 @@ mod gate {
                         declared += 2;
                     }
                     ok &= graph_is_eager(&tag, &mut m, s.tokens)?;
-                    shorts.push((load.name, r.logits));
+                    shorts.push((load.name, r.logits.clone()));
+                    let reads = [r, units];
+                    if load.experts == Experts::Host {
+                        hosts.push((load.file, reads));
+                    } else if load.experts == Experts::Split {
+                        let (_, host) =
+                            hosts.iter().find(|(f, _)| *f == load.file).ok_or_else(|| {
+                                format!("{NAME}: {} ran before its host load", load.name)
+                            })?;
+                        ok &= visits_agree(load.name, &mut m, &reads, host)?;
+                    }
                 }
                 if *name == LONG {
                     ok &= cut_keeps_the_ring(&mut m, s.tokens)?;

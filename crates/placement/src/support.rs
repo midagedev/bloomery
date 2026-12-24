@@ -1136,7 +1136,7 @@ pub const ROWS: &[Row] = &[
         nvme: at("crates/gpu-glmloop/src/body.rs", "hosted_hybrid_tiered("),
         node: missing("no LegFamily: the tier card and the Spark node do not serve its experts"),
         xstream: missing("no XStreamBody: BLOOMERY_XSTREAM split does not reach this body"),
-        residency: missing("the experts stay where the plan put them: the machine counts a stored layer once a unit, and this trunk walks half of its layers twice"),
+        residency: missing("the experts stay where the plan put them: the body starts no residency machine over its looped trunk"),
         prompt_stream: missing("host experts are served per layer, never moved onto the card during a prompt call"),
         checkpoint: at("crates/gpu-glmloop/src/rings.rs", "Checkpoints"),
         draft_mtp: missing("the file's next-token layer is not run"),

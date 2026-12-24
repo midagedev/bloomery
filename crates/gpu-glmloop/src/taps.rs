@@ -15,6 +15,8 @@ const WHAT: &str = "glm_loop taps";
 pub(crate) struct Taps {
     /// The rows of the last pass.
     held: usize,
+    /// The rows each routed visit's block read, the ones of a dense layer never written.
+    ins: Vec<DeviceBuffer<f32>>,
     /// The rows a visit, before a walk's exit.
     outs: Vec<DeviceBuffer<f32>>,
     /// The router's picks of each visit, the ones of a dense layer never written.
@@ -29,6 +31,9 @@ pub(crate) struct Taps {
 /// One row's values, read back.
 #[derive(Clone, Debug)]
 pub struct StepTaps {
+    /// The row each routed visit's block read, so `outs` less it is the visit's expert sum; empty on a
+    /// dense layer's.
+    pub ins: Vec<Vec<f32>>,
     /// The row after each visit's layer.
     pub outs: Vec<Vec<f32>>,
     /// The experts each routed visit picked, ascending; empty on a dense layer's.
@@ -56,6 +61,7 @@ impl Taps {
         };
         Ok(Taps {
             held: 0,
+            ins: floats(visits, rows * n)?,
             outs: floats(visits, rows * n)?,
             picks: (0..visits)
                 .map(|_| DeviceBuffer::zeroed(stream, rows * N_USED))
@@ -73,7 +79,7 @@ impl Taps {
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        let floats = [&self.outs, &self.exits, &self.betas];
+        let floats = [&self.ins, &self.outs, &self.exits, &self.betas];
         let words = self.picks.iter().chain(self.lists.iter().flatten());
         floats
             .into_iter()
@@ -81,6 +87,16 @@ impl Taps {
             .map(DeviceBuffer::num_bytes)
             .sum::<usize>()
             + words.map(DeviceBuffer::num_bytes).sum::<usize>()
+    }
+
+    /// The `m` rows of `n` values routed visit `k`'s block reads.
+    pub(crate) fn block_in(
+        &mut self,
+        stream: &CudaStream,
+        (k, m, n): (usize, usize, usize),
+        x1: &DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        copy_row(stream, x1, &mut self.ins[k], m * n)
     }
 
     /// Visit `k`'s `m` rows of `n` values, and the router's picks where its layer routes.
@@ -195,18 +211,21 @@ impl Body {
             ids.sort_unstable();
             Ok::<_, GpuError>(ids)
         };
-        let (mut picks, mut lists) = (Vec::new(), Vec::new());
+        let (mut ins, mut picks, mut lists) = (Vec::new(), Vec::new(), Vec::new());
         for (k, v) in self.visits.iter().enumerate() {
             let l = v.layer as usize;
-            picks.push(if self.kinds[l].host_leg() {
-                ascending(&taps.picks[k], N_USED)?
+            if self.kinds[l].host_leg() {
+                ins.push(taps.ins[k].to_host_vec(stream)?);
+                picks.push(ascending(&taps.picks[k], N_USED)?);
             } else {
-                Vec::new()
-            });
+                ins.push(Vec::new());
+                picks.push(Vec::new());
+            }
             let own = self.stores[l].index.as_ref().filter(|_| v.pass == 0);
             lists.push(own.map(|i| ascending(&i.list, listed)).transpose()?);
         }
         Ok(StepTaps {
+            ins,
             outs: rows(&taps.outs)?,
             picks,
             betas: self.step_betas(gpu)?,
@@ -276,6 +295,7 @@ impl Body {
         for &r in rows {
             let listed = (first as usize + r + 1).min(top_k);
             let mut one = StepTaps {
+                ins: Vec::new(),
                 outs: Vec::new(),
                 picks: Vec::new(),
                 betas: betas.iter().map(|b| b[r]).collect(),
@@ -284,11 +304,14 @@ impl Body {
             };
             for (k, v) in self.visits.iter().enumerate() {
                 one.outs.push(row_of(&taps.outs[k], r)?);
-                one.picks.push(if self.kinds[v.layer as usize].host_leg() {
-                    ascending(&taps.picks[k], (r * N_USED, N_USED))?
+                if self.kinds[v.layer as usize].host_leg() {
+                    one.ins.push(row_of(&taps.ins[k], r)?);
+                    one.picks
+                        .push(ascending(&taps.picks[k], (r * N_USED, N_USED))?);
                 } else {
-                    Vec::new()
-                });
+                    one.ins.push(Vec::new());
+                    one.picks.push(Vec::new());
+                }
                 let own = taps.lists[k].as_ref();
                 one.lists
                     .push(own.map(|b| ascending(b, (r * top_k, listed))).transpose()?);

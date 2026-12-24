@@ -15,9 +15,9 @@
 //! the host. On the
 //! card each part of slot `s` is the file's bytes of that expert at byte
 //! `s · part` of its layer's stack, which the placed load uploads as file
-//! bytes in slot order — no convert step, and no r8 sidecar (that format is
-//! Q3_K's alone, and no GLM stack is one), so a staged part is its slot's
-//! bytes as it stands. An NVFP4 stack loads in its planes, which no staged
+//! bytes in slot order — no convert step, and an r8 sidecar beside the file
+//! (a Q3_K down's rows in another layout) is refused by name, so a staged
+//! part is its slot's bytes as it stands. An NVFP4 stack loads in its planes, which no staged
 //! part writes; the common file source takes a carded layer's stacks in the
 //! file's blocks alone and refuses an NVFP4 one by name
 //! (`bloomery_gpu::host::swap_source::FileSwap`), so no machine starts over

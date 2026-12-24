@@ -478,7 +478,11 @@ impl BatchAttention for Attention<'_> {
         self.output(a, l, m)?;
         let cells = m * self.sh.hidden;
         let elem = self.gpu.elem();
-        elem.enqueue_add(stream, io.x, &self.p.rows.out, cells, io.x1)
+        elem.enqueue_add(stream, io.x, &self.p.rows.out, cells, io.x1)?;
+        match self.taps.as_deref_mut() {
+            Some(taps) => taps.block_in(stream, (k, m, self.sh.hidden), io.x1),
+            None => Ok(()),
+        }
     }
 
     /// The visit's rows tapped, and the walk committed after its last visit.

@@ -296,7 +296,9 @@ routed layers as the file's three (up, down) pairs (`tools/quant-rules/ergo-fixt
 
 The per-head latent matrices (`attn_k_b`, `attn_v_b`) take Q8_0 under every file type: the body reads them in that form alone, and
 `attn_k_b`'s 192-value rows hold no 256-value super-block. `tools/quant-rules/glm54-q3k.rules` puts the routed stacks at Q3_K over
-the Q4_K_M trunk. Q3_K experts have no card launch, so a load of that file holds every routed expert on the host and the NVMe tier.
+the Q4_K_M trunk. A Q3_K gate or up has no card launch, so a load of that file holds every routed expert on the host and the NVMe
+tier. A file of IQ2_XXS gates and ups beside Q3_K downs has both, and the plan puts experts of it on the card
+(`tools/quant-rules/glm54-cut-iq2q3.rules` is that mix over the fixture cut, whose next-token layer is block 6).
 
 The importance matrix is the engine's own: `generate_glmloop --imatrix OUT --text TEXT --ctx 2048 --chunks 6`, with
 `BLOOMERY_REF_MODEL` at the first shard, steps the body over the text with the collector attached

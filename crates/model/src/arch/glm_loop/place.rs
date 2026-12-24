@@ -306,8 +306,8 @@ mod tests {
     ///
     /// - A routed layer whose stacks the common leg runs holds card experts, a loop layer twice one
     ///   outside it to within the rounding of a slot, so the card takes more of a token's picks than
-    ///   an even spread of as many experts would. The leg runs no Q3_K stack, so a file with one
-    ///   holds every expert on the host.
+    ///   an even spread of as many experts would. The leg runs a Q3_K down beside a gate·up it runs
+    ///   and no Q3_K gate·up, so a file of all three holds every expert on the host.
     /// - The dense lead holds none, and every expert is on the card, the host or the NVMe tier, which
     ///   pages where the experts pass the host's room.
     /// - f16 rows at 262,144 positions do not fit beside the trunk, and are refused by the card's
@@ -321,7 +321,7 @@ mod tests {
         let mixes = [
             (Ty::Iq1S, Ty::Iq1S, true, false),
             (Ty::Iq2Xxs, Ty::Iq2Xxs, true, false),
-            (Ty::Iq2Xxs, Ty::Q3K, false, false),
+            (Ty::Iq2Xxs, Ty::Q3K, true, false),
             (Ty::Iq2Xxs, Ty::Q4K, true, false),
             (Ty::Q3K, Ty::Q3K, false, true),
             (Ty::Q4K, Ty::Q4K, true, true),
@@ -333,7 +333,8 @@ mod tests {
             let base = inputs(&format!("plan-{gate_up:?}-{down:?}"), gate_up, down);
             let machine = workstation::plan_on(CARD, base.model.layers);
             for (ctx, fmt) in [
-                (32_768u64, KvSideFmt::F16),
+                (4_096u64, KvSideFmt::F16),
+                (32_768, KvSideFmt::F16),
                 (131_072, KvSideFmt::F16),
                 (131_072, KvSideFmt::Hq4),
                 (262_144, KvSideFmt::Q8_0),
@@ -395,7 +396,7 @@ mod tests {
                         card.experts
                     );
                 } else {
-                    assert_eq!(card.experts, 0, "{at}: the leg runs no Q3_K stack");
+                    assert_eq!(card.experts, 0, "{at}: the leg runs no Q3_K gate·up");
                 }
             }
             let refused = base

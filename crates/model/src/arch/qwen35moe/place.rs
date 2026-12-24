@@ -5925,6 +5925,7 @@ mod tests {
                 GgmlType::Q4_K,
                 GgmlType::Q5_K,
                 GgmlType::Q5_1,
+                GgmlType::Q3_K,
                 GgmlType::Q6_K,
                 GgmlType::Q8_0,
                 GgmlType::IQ2_XS,
@@ -5938,8 +5939,9 @@ mod tests {
                 assert_eq!(card_routed(ty), Some(CardFormat::KQuant), "{ty}");
             }
             // PIN(2026-12-04): q6_K joined the card list for Qwen4-35B-A3B UD-Q4_K_XL
-            // routed experts; q5_0, q3_K and tq2_0 have no card routed kernels.
-            for ty in [GgmlType::Q5_0, GgmlType::Q3_K, GgmlType::TQ2_0] {
+            // routed experts; q5_0 and tq2_0 have no card routed kernels.
+            // PIN(2026-12-24): q3_K joined it by its down (`q3k_down_sel`).
+            for ty in [GgmlType::Q5_0, GgmlType::TQ2_0] {
                 assert_eq!(card_routed(ty), None, "{ty}");
             }
             for n in [1, 3, 323] {

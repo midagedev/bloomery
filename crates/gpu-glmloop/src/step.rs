@@ -231,6 +231,9 @@ impl<'a> LayerProgram for Step<'a> {
         if self.kinds[l].host_leg() {
             let x1 = &self.rows.ffn_inp;
             shared_routed::front(gpu, w, self.ffn, x1, (port.hybrid(), l))?;
+            if let Some(taps) = self.taps.as_deref_mut() {
+                taps.block_in(gpu.stream(), (k, 1, self.cx.sh.hidden), x1)?;
+            }
             let read = (port.hybrid().boundary().normed(), self.ffn.route_ids());
             return collect::routed(gpu, l, read, self.cx.sh.hidden);
         }

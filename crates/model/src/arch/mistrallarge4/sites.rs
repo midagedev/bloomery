@@ -80,7 +80,8 @@ pub enum Launch {
 }
 
 /// The launch family of down entry `entry`, `None` for an entry no per-head launch runs: the
-/// 32-value-form entries (Q5_0, Q5_1, Q8_0 in the file's blocks, IQ4_NL, NVFP4) and MXFP4's.
+/// 32-value-form entries (Q5_0, Q5_1, Q8_0 in the file's blocks, IQ4_NL, NVFP4), MXFP4's and
+/// Q3_K's.
 const fn sel_up(entry: DownEntry) -> Option<SelUp> {
     match entry {
         DownEntry::Q4k => Some(SelUp::Q4k),
@@ -94,7 +95,8 @@ const fn sel_up(entry: DownEntry) -> Option<SelUp> {
         | DownEntry::Iq3xxs
         | DownEntry::Iq3s
         | DownEntry::Iq4xs => Some(SelUp::IQuant),
-        DownEntry::Q5_0
+        DownEntry::Q3k
+        | DownEntry::Q5_0
         | DownEntry::Q5_1
         | DownEntry::Q8_0
         | DownEntry::Iq4nl
@@ -517,12 +519,13 @@ mod tests {
 
     /// A routed stack of a type the table gives no gate·up or down entry is refused by name, and
     /// a type it names runs. Mutant: `Reader::GateUp` answers with the dense table.
+    // PIN(2026-12-24): the refused down is Q2_K; Q3_K, refused before, has the entry `q3k_down_sel`.
     #[test]
     fn a_stack_without_its_entry_is_refused_by_name() {
         for (name, ty) in [
             ("blk.4.ffn_gate_exps.weight", GgmlType::Q3_K),
             ("blk.4.ffn_up_exps.weight", GgmlType::F32),
-            ("blk.4.ffn_down_exps.weight", GgmlType::Q3_K),
+            ("blk.4.ffn_down_exps.weight", GgmlType::Q2_K),
         ] {
             match launch(name, ty) {
                 Err(e) if e.contains(name) && e.contains(&ty.to_string()) => {}
@@ -536,6 +539,10 @@ mod tests {
         assert_eq!(
             launch("blk.4.ffn_down_exps.weight", GgmlType::IQ2_XS),
             Ok(Launch::Down(DownEntry::Iq2xs))
+        );
+        assert_eq!(
+            launch("blk.4.ffn_down_exps.weight", GgmlType::Q3_K),
+            Ok(Launch::Down(DownEntry::Q3k))
         );
     }
 

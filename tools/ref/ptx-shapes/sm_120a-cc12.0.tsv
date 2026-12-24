@@ -548,6 +548,9 @@ generate_ds41 q38_tier_rank 0 0
 generate_ds41 q38_tier_rows_pack 0 0
 # PIN(2026-11-14): q2_0_gemv_sel32: unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned (the sm_86 cc 8.6 scan reads 0/0), not a measured no-spill claim.
 generate_ds41   q2_0_gemv_sel32                          0           0
+# PIN(2026-12-24): q3k_down_sel (crates/gpu/src/q3k_sel.rs), the Q3_K down a slot against its own column, a new entry: 0/0 [measured: a
+# gate-ptx-spill scan of sm_120a on an RTX 5090, driver 615.71.09].
+generate_ds41 q3k_down_sel 0 0
 generate_ds41 q3k_gemv 0 0
 generate_ds41 q3k_gemv_groups 0 0
 generate_ds41 q3k_gemv_heads_pair 0 0

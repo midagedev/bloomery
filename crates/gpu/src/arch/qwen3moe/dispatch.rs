@@ -1391,7 +1391,8 @@ fn slots_down(
                 c.sink,
                 &mut s.down,
             )?,
-            DownEntry::Q5_0
+            DownEntry::Q3k
+            | DownEntry::Q5_0
             | DownEntry::Q5_1
             | DownEntry::Q8_0
             | DownEntry::Iq2xxs
@@ -1603,7 +1604,8 @@ fn apart_down(
             c.sink,
             down,
         )?,
-        DownEntry::Q5_0
+        DownEntry::Q3k
+        | DownEntry::Q5_0
         | DownEntry::Q5_1
         | DownEntry::Q8_0
         | DownEntry::Iq2xxs

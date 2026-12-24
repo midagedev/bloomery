@@ -249,7 +249,7 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 16. an encoder: one pass a request, no token generated: a request's text is one pass of at most the trained context
 17. an encoder: one pass a request, no token generated
 18. whole on the card: its plan keeps nothing on the host tier
-19. the experts stay where the plan put them: the machine counts a stored layer once a unit, and this trunk walks half of its layers twice
+19. the experts stay where the plan put them: the body starts no residency machine over its looped trunk
 20. the file's next-token layer is not run
 21. no LegFamily: the tier card and the Spark node do not serve its experts (waived by lead 2026-12-19: 0.4.9 ships the family on one card with host experts; the Spark leg (a LegFamily for the MXFP4 experts) is its next step)
 22. no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed) (waived by lead 2026-12-19: the DSA stores take every K/V byte at the context's cap (676 B a position a block, small beside the experts); rooms are not built)

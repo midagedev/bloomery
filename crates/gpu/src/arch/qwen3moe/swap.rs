@@ -150,17 +150,20 @@ mod tests {
     /// PIN(2026-10-25): the IQ2_XS, IQ2_S, IQ1_S and IQ1_M gate and up and down
     /// joined both arms with their prompt GEMMs; an MXFP4 gate and up stand for
     /// the type with none.
+    /// PIN(2026-12-24): a Q3_K down joined it, which the common leg launches
+    /// (`q3k_down_sel`) and whose prompt GEMM the table named before.
     /// Mutant: the dispatch's arms (`accepts::qwen35_gate_up`/`qwen35_down`)
     /// for the common ones in `leg_arms` — the IQ4_XS, Q6_K, Q8_0 and IQ3_XXS
     /// layers are refused.
     #[test]
     fn qwen36s_leg_checks_a_card_layer_against_its_launches() {
         use GgmlType::{
-            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, Q4_K,
-            Q5_1, Q5_K, Q6_K, Q8_0,
+            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, Q3_K,
+            Q4_K, Q5_1, Q5_K, Q6_K, Q8_0,
         };
         for ok in [
             [Q4_K, Q4_K, Q4_K],
+            [Q4_K, Q4_K, Q3_K],
             [Q4_K, Q4_K, Q6_K],
             [Q5_K, Q5_K, Q5_K],
             [Q5_K, Q5_K, Q6_K],
@@ -181,6 +184,7 @@ mod tests {
         }
         for bad in [
             [MXFP4, MXFP4, Q4_K],
+            [Q3_K, Q3_K, Q3_K],
             [Q4_K, Q4_K, MXFP4],
             [Q4_K, Q5_K, Q4_K],
             [Q4_K, Q6_K, Q4_K],
@@ -196,7 +200,7 @@ mod tests {
                 text.contains("layer 0's gate")
                     && text.ends_with(
                         "a gate and an up of one type, [Q8_0, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, \
-                         IQ3_S, IQ2_S, IQ4_XS, IQ1_M], and a down of [Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ2_XXS, \
+                         IQ3_S, IQ2_S, IQ4_XS, IQ1_M], and a down of [Q5_1, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, \
                          IQ2_XS, IQ3_XXS, IQ1_S, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, IQ1_M, Q2_0]"
                     ),
                 "{text}"
@@ -209,9 +213,9 @@ mod tests {
     /// IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M or NVFP4 gate and up
     /// of one type with a down of the down arm's types (the 32-value Q5_1,
     /// Q8_0, IQ4_NL, NVFP4 and Q2_0 and the 128-value K-quants and i-quants,
-    /// Q4_K, Q5_K and Q6_K among them) is a card layer, and the refusal's text
+    /// Q3_K, Q4_K, Q5_K and Q6_K among them) is a card layer, and the refusal's text
     /// lists those types; a gate and up of two types, a gate type no part
-    /// reads (Q5_1) and a down type with no prompt GEMM (MXFP4, Q3_K) are
+    /// reads (Q5_1) and a down type with no prompt GEMM (MXFP4) are
     /// refused. A checkpoint folder's NVFP4 rows layer is a card layer whose
     /// leg runs NVFP4's planes (`card38::leg_types`), every other its listed
     /// types. Mutants: `qwen38_down` as it was before 2026-12-04 (the
@@ -242,6 +246,9 @@ mod tests {
             ([Q4_K, Q4_K, Q4_K], (Q4_K, Q4_K)),
             ([Q4_K, Q4_K, Q5_K], (Q4_K, Q5_K)),
             ([Q4_K, Q4_K, Q6_K], (Q4_K, Q6_K)),
+            // PIN(2026-12-24): Q3_K moved here from the refused downs: the common leg's
+            // `q3k_down_sel` is its decode arm beside the prompt GEMM it had.
+            ([Q4_K, Q4_K, Q3_K], (Q4_K, Q3_K)),
         ] {
             assert_eq!(layer::<Leg38>(ok), Ok(()), "{ok:?}");
             let table = stacks::<Leg38>(&model(1, |_| ok), |_| Ok(true)).unwrap();
@@ -251,12 +258,7 @@ mod tests {
                 "{ok:?}"
             );
         }
-        for bad in [
-            [Q4_K, Q4_K, MXFP4],
-            [Q4_K, Q4_K, Q3_K],
-            [Q4_K, Q5_K, Q5_1],
-            [Q5_1, Q5_1, Q5_1],
-        ] {
+        for bad in [[Q4_K, Q4_K, MXFP4], [Q4_K, Q5_K, Q5_1], [Q5_1, Q5_1, Q5_1]] {
             let text = layer::<Leg38>(bad).expect_err(&format!("{bad:?} is refused"));
             // PIN(2026-11-14): Q2_0 joined the down list (`gemm_q2_0` its prompt GEMM, the common
             // leg's `q2_0_gemv_sel32` its decode arm).
@@ -272,7 +274,7 @@ mod tests {
                 format!(
                     "layer 0's gate {}, up {} and down {}: the card leg runs a gate and an up \
                      of one type, [Q4_K, Q5_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, \
-                     IQ1_M, NVFP4], and a down of [Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, \
+                     IQ1_M, NVFP4], and a down of [Q5_1, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, \
                      IQ3_XXS, IQ1_S, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, IQ1_M, NVFP4, Q2_0]",
                     bad[0], bad[1], bad[2]
                 )

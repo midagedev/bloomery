@@ -119,6 +119,7 @@ pub mod ple;
 pub mod probe;
 pub mod prompt_timing;
 pub mod q38;
+pub mod q3k_sel;
 pub mod q4k_sel;
 pub mod q5;
 pub mod q5_1_sel;

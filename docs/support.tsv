@@ -489,7 +489,7 @@ cell	glm-loop	cuda	host	attached	crates/gpu-glmloop/src/body.rs	HostResidency
 cell	glm-loop	cuda	nvme	attached	crates/gpu-glmloop/src/body.rs	hosted_hybrid_tiered(
 cell	glm-loop	cuda	node	missing	no LegFamily: the tier card and the Spark node do not serve its experts	
 cell	glm-loop	cuda	xstream	missing	no XStreamBody: BLOOMERY_XSTREAM split does not reach this body	
-cell	glm-loop	cuda	residency	missing	the experts stay where the plan put them: the machine counts a stored layer once a unit, and this trunk walks half of its layers twice	
+cell	glm-loop	cuda	residency	missing	the experts stay where the plan put them: the body starts no residency machine over its looped trunk	
 cell	glm-loop	cuda	prompt_stream	missing	host experts are served per layer, never moved onto the card during a prompt call	
 cell	glm-loop	cuda	checkpoint	attached	crates/gpu-glmloop/src/rings.rs	Checkpoints
 cell	glm-loop	cuda	draft_mtp	missing	the file's next-token layer is not run	
