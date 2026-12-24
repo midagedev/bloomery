@@ -1,12 +1,13 @@
 # tools/ref/mistral5 — oracle taps and fixture cut for Mistral 5 Nano (`mistral5`)
 
 Reference numbers for NemoChonk-Nano-95B-A7B-Preview (consolidated checkpoint, `params.json` + `consolidated-*.safetensors`).
-Four scripts, one machine each (a CUDA card with 20 GB free, the checkpoint in the page cache or on NVMe):
+The scripts, one machine each (a CUDA card with 20 GB free, the checkpoint in the page cache or on NVMe):
 
 | file | what it does |
 |---|---|
 | `dump_taps.py` | `prompts` (token ids), `dump` (taps), `stats` (router statistics), `compare` (two dumps), `selfcheck` (the fork's Triton kernels against this code) |
-| `cut.py` | numpy only: writes a small real-value folder in the same consolidated format |
+| `cut.py` | numpy only: writes a small real-value folder in the same consolidated format; its usage has the command of the Flash's fixture (`mistral5-flash`) |
+| `synth_flash.py` | numpy only: the Flash's fixture with seeded weights, through `cut.py`'s own cut over the recorded names, types and shapes, for a machine without the checkpoint |
 | `tap_spread.py` | how far two dumps of one prompt are from each other, in the statistics the host gate judges by (an oracle against its rerun or a variant) |
 | `idx_oracle.py` | the DSA indexer and the listed-row attention past 2,048 positions, run from the fork's own kernels (see "The indexer past 2,048 positions"); `selftest`, `report`, `compare` |
 | `idx_prompts.py` + `idx_text/` | the 2,500- and 5,000-id prompts (`prompts_idx.json`): English, code, Korean and (8 short paragraphs written for this) French, German, Spanish, Japanese |

@@ -515,7 +515,7 @@ fn run_gate() -> Vec<String> {
     );
     let first = Oracle::open(&taps_dir, &prompts[0]);
     let options = Options {
-        residual: first.residual(),
+        residual: Some(first.residual()),
     };
     let t1 = Instant::now();
     let tensors = SourceTensors::new(&opened.source).expect("plan");
@@ -531,7 +531,7 @@ fn run_gate() -> Vec<String> {
     for (pi, prompt) in prompts.iter().enumerate() {
         let oracle = Oracle::open(&taps_dir, prompt);
         assert_eq!(
-            oracle.residual(),
+            Some(oracle.residual()),
             options.residual,
             "{prompt}: the tap sets of one run share a residual precision"
         );

@@ -24,7 +24,7 @@
 //! `--slot-save-path dir` enables `POST /slots/{id}?action=save|restore` on
 //! files in `dir`, which must exist (the process exits 64 otherwise). With it the server also keeps its
 //! cache across a restart: the orderly stop writes every slot's state and every named cache to
-//! `restart.bcache` in `dir`, and the start reads it back before `ready`; `--no-keep-cache` turns that off.
+//! the model's restart file in `dir`, and the start reads it back before `ready`; `--no-keep-cache` turns that off.
 //!
 //! `--parallel n` (`-np n`) serves `n` slots, each with the whole `--ctx-size`,
 //! on a mock of `n` slots; `--queue-depth q` lets at most `q` requests wait past

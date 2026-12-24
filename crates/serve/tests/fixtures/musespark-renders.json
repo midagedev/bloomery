@@ -252,15 +252,17 @@
     {
       "name": "an effort the template does not know is refused",
       "body": {
+        "chat_template_kwargs": {
+          "reasoning_effort": "loud"
+        },
         "messages": [
           {
             "content": "Hi",
             "role": "user"
           }
-        ],
-        "reasoning_effort": "max"
+        ]
       },
-      "error": "TemplateError: Unsupported reasoning_effort: max. Expected one of: low, medium, high, xhigh."
+      "error": "TemplateError: Unsupported reasoning_effort: loud. Expected one of: low, medium, high, xhigh."
     },
     {
       "name": "the date and the cutoff as template kwargs",

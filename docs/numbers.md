@@ -61,6 +61,23 @@ including unquantized RoPE/index planes).
 | `hq4` | 450.3 | **40.8** / 53.9 | 4/4 |
 | `hq3` | **508.7** | 40.1 / 48.6 | 4/4 |
 
+## NemoChonk-Flash 422B on one RTX 5090 (main after 0.4.14)
+
+One RTX 5090 (32 GB, 600 W) and 251 GB of host memory, the released `MXFP4` folder, `--ctx 32768`, one slot, greedy, 256
+tokens a text, 2026-12-24. Medians, tok/s; plain is five rounds over two starts, drafted three (MTP, the default).
+
+| | bloomery | llama.cpp, its best setting | |
+|---|---:|---:|---:|
+| conversation | 28.2 | 20.6 | +36 % |
+| structured text | 31.4 | 20.7 | +52 % |
+| prose | 31.9 | 20.8 | +53 % |
+| conversation, drafted | 32.0 | 20.8 | +54 % |
+| structured text, drafted | 37.4 | 23.1 | +62 % |
+| prose, drafted | 36.1 | 22.7 | +59 % |
+| prompt of 4,258 ids | 984 | 378 | 2.6x |
+
+llama.cpp is main of 2026-12-23 (8fc662071) on ggml-org's MXFP4 GGUF of the same experts, with its MTP sidecar. Each of its cells is the best over 16, 24 and 32 threads and `-ub` 512, 2048 and 4096; it was timed in two leases of the same day. Its default `-ub 512` reads the prompt at 95 tok/s. Our plain rate rises over the first requests as residency moves the experts in use onto the card: a conversation read 23.4 tok/s as the first request after a warm start. Cards: `docs/cards/flash422-ab.card`, `docs/cards/flash422-lcpp.card`.
+
 ## Mistral 5 Nano drafts by default (main after 0.4.13)
 
 One RTX 5090 32 GB (600 W, driver 615.71.09), Threadripper PRO 5975WX, the `MXFP4` folder, `bloomery-serve` with nothing set but `--ctx-size 14900`, one lease

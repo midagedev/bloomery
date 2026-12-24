@@ -180,7 +180,7 @@ impl Family for Mistral5 {
     const NAME: &'static str = self::NAME;
     const USAGE: &'static str = self::USAGE;
     const ACTS_ON: &'static [&'static str] = self::ACTS_ON;
-    const ALIAS: &'static str = "mistral-5-nano";
+    const ALIAS: &'static str = "mistral-5";
     const FAMILY: &'static str = self::FAMILY;
     const SERVES: &'static str = model::arch::mistral5::ARCH;
 
@@ -314,7 +314,21 @@ impl Family for Mistral5 {
     /// The model as the plan reads it at the session's pass rows (`app::arch::mistral5`): every
     /// part the program does not run is refused by name.
     fn read(split: &Split) -> Result<PlanInputs, PlacementError> {
-        plan_inputs(split, bloomery_gpu_mistral5::body::PASS_ROWS)
+        let inputs = plan_inputs(split, bloomery_gpu_mistral5::body::PASS_ROWS)?;
+        if let Some(note) = inputs.hp.floor_note() {
+            eprintln!("{}: {note}", Self::FAMILY);
+        }
+        Ok(inputs)
+    }
+
+    /// The Nano and the Flash answer under their own names.
+    fn alias(inputs: &PlanInputs) -> &'static str {
+        inputs.hp.release_name()
+    }
+
+    /// A config whose stream is f32 (`residual_in_fp32`) runs another state over the same weights.
+    fn identity_word(inputs: &PlanInputs) -> Option<&'static str> {
+        inputs.hp.wide.fp32.then_some("residual_in_fp32")
     }
 
     /// A context of no position or past the one the file trains is refused by name.

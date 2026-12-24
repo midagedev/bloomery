@@ -29,7 +29,9 @@
 //! 6. `e2e`: the same rows with the token's projections on the card.
 //! 7. `faults`: a NaN query raises `PoolSelect`, a NaN key `CacheValue`, a position past the cache `CachePos` (both appends).
 //! 8. `f16 planes`: the f16 planes' entry over the same lists (K and V through the f16 cache's append), against the same rule.
-//! 9. `shape`: the new entries compile with no local depot.
+//! 9. `flash ...`: clauses 2 to 6 at the Flash's heads (32 query heads, 8 index heads) through
+//!    `gqa_flash_seg_mma_256_p16x2_sel_q8` and `m5_indexer_score_h8`.
+//! 10. `shape`: the new entries compile with no local depot.
 
 #[cfg(feature = "gpu")]
 fn main() -> std::process::ExitCode {
@@ -57,7 +59,7 @@ mod gate {
     use gguf::quant::{f32_to_f16_bits, half_to_f32};
     use model::arch::mistral5::attn::{Layer, Row, Shape, is_valid_top_k};
     use model::arch::mistral5::attn_fixture::{
-        FxCase, HIDDEN, Owned, SHAPE, fixture, gen_x, precision_of,
+        FxCase, HIDDEN, Owned, SHAPE, SHAPE_FLASH, fixture, gen_x, precision_of,
     };
 
     const N_HEAD: usize = 16;
@@ -146,14 +148,17 @@ mod gate {
     /// `max|got - want| / max|want|` (`max|got - want|` where the reference is all zero).
     fn max_rel(got: &[f32], want: &[f32]) -> f64 {
         let scale = want.iter().fold(0.0f64, |m, v| m.max(f64::from(v.abs())));
+        // `f64::max` drops a NaN, so a value with no distance is infinitely far.
         let diff = got.iter().zip(want).fold(0.0f64, |m, (g, w)| {
-            m.max((f64::from(*g) - f64::from(*w)).abs())
+            let d = (f64::from(*g) - f64::from(*w)).abs();
+            if d.is_nan() { f64::INFINITY } else { m.max(d) }
         });
         if scale == 0.0 { diff } else { diff / scale }
     }
 
-    /// One case's seeded rows and the host's projections of each, `[n][..]` row-major.
+    /// One case's seeded rows and the host's projections of each at `shape`'s heads, `[n][..]` row-major.
     struct Data {
+        shape: Shape,
         n: usize,
         x: Vec<f32>,
         owned: Owned,
@@ -165,9 +170,9 @@ mod gate {
         qa: Vec<f32>,
     }
 
-    fn build(case: &FxCase) -> Data {
+    fn build(case: &FxCase, shape: Shape) -> Data {
         let x = gen_x(case.kind, case.n, case.period);
-        let owned = Owned::generate(case.kind == 2);
+        let owned = Owned::generate_at(shape, case.kind == 2);
         let eps = SHAPE.index_norm_eps;
         let per = par_map(case.n, |t| {
             let xr = &x[t * HIDDEN..(t + 1) * HIDDEN];
@@ -179,15 +184,16 @@ mod gate {
             project(&owned.wv, xr, &mut v);
             let mut q_in = vec![0.0f32; HIDDEN];
             layer_norm(xr, &owned.q_nw, &owned.q_nb, eps, &mut q_in);
-            let mut qi = vec![0.0f32; NIH * NID];
+            let mut qi = vec![0.0f32; shape.index_heads * NID];
             project(&owned.wq_b, &q_in, &mut qi);
-            let mut wi = vec![0.0f32; NIH];
+            let mut wi = vec![0.0f32; shape.index_heads];
             project(&owned.wp, xr, &mut wi);
-            let mut qa = vec![0.0f32; N_HEAD * HD];
+            let mut qa = vec![0.0f32; shape.n_heads * HD];
             project(&owned.wq, xr, &mut qa);
             (ikey, k, v, qi, wi, qa)
         });
         let mut d = Data {
+            shape,
             n: case.n,
             x,
             owned,
@@ -212,12 +218,32 @@ mod gate {
     // ---------------------------------------------------------------- the card's pieces
 
     struct Kern {
+        /// The heads the indexer's kernels were loaded for, and the attention's.
+        shape: Shape,
         ix: IndexerFp8Kernels,
         fl: FlashGqaKernels,
         q8: Q8F32Kernels,
         elem: ElemKernels,
         /// The f16 cache's append (`kv_append`).
         f16: FlashKernels,
+    }
+
+    impl Kern {
+        fn load(gpu: &Gpu, shape: Shape) -> Result<Kern, GateError> {
+            Ok(Kern {
+                shape,
+                ix: IndexerFp8Kernels::load(gpu.context(), shape.index_heads, NID)?,
+                fl: FlashGqaKernels::load(gpu.context())?,
+                q8: Q8F32Kernels::load(gpu.context(), gpu.fault_word())?,
+                elem: ElemKernels::load(gpu.context(), gpu.fault_word())?,
+                f16: FlashKernels::load(gpu.context())?,
+            })
+        }
+
+        /// What the clauses of this shape's cases are named under: nothing at the Nano's.
+        fn arm(&self) -> &'static str {
+            if self.shape == SHAPE { "" } else { "flash " }
+        }
     }
 
     /// One layer's cache on the card for `ctx` rows.
@@ -313,10 +339,11 @@ mod gate {
 
     fn host_inputs(gpu: &Gpu, d: &Data, t0: usize, m: usize) -> Result<Inputs, GateError> {
         let stream = gpu.stream();
+        let (nh, nih) = (d.shape.n_heads, d.shape.index_heads);
         Ok(Inputs {
-            q: DeviceBuffer::from_host(stream, &d.qi[t0 * NIH * NID..(t0 + m) * NIH * NID])?,
-            w: DeviceBuffer::from_host(stream, &d.wi[t0 * NIH..(t0 + m) * NIH])?,
-            qa: DeviceBuffer::from_host(stream, &d.qa[t0 * N_HEAD * HD..(t0 + m) * N_HEAD * HD])?,
+            q: DeviceBuffer::from_host(stream, &d.qi[t0 * nih * NID..(t0 + m) * nih * NID])?,
+            w: DeviceBuffer::from_host(stream, &d.wi[t0 * nih..(t0 + m) * nih])?,
+            qa: DeviceBuffer::from_host(stream, &d.qa[t0 * nh * HD..(t0 + m) * nh * HD])?,
         })
     }
 
@@ -364,7 +391,7 @@ mod gate {
         ints.push(top_k as u32);
         let ints = DeviceBuffer::from_host(stream, &ints)?;
         let n_sel = DeviceBuffer::from_host(stream, &n_sel)?;
-        let mut scratch = IndexerFp8Scratch::new(stream, m + spare, n)?;
+        let mut scratch = IndexerFp8Scratch::new(stream, kn.shape.index_heads, m + spare, n)?;
         scratch.scores =
             DeviceBuffer::from_host(stream, &vec![f32::from_bits(SENTINEL); (m + spare) * n])?;
         kn.ix.enqueue_score(
@@ -399,11 +426,15 @@ mod gate {
                 list: &mut list,
             },
         )?;
-        let mut y = DeviceBuffer::<f32>::zeroed(stream, m * N_HEAD * HD)?;
-        let mut part_v =
-            DeviceBuffer::<f32>::zeroed(stream, listed_partials_v_len_256(m, N_HEAD, width))?;
-        let mut part_ms =
-            DeviceBuffer::<f32>::zeroed(stream, listed_partials_ms_len(m, N_HEAD, width))?;
+        let mut y = DeviceBuffer::<f32>::zeroed(stream, m * kn.shape.n_heads * HD)?;
+        let mut part_v = DeviceBuffer::<f32>::zeroed(
+            stream,
+            listed_partials_v_len_256(m, kn.shape.n_heads, width),
+        )?;
+        let mut part_ms = DeviceBuffer::<f32>::zeroed(
+            stream,
+            listed_partials_ms_len(m, kn.shape.n_heads, width),
+        )?;
         kn.fl.enqueue_pass_256_p16_sel(
             stream,
             GqaSelArgs {
@@ -432,7 +463,7 @@ mod gate {
                 part_ms: &mut part_ms,
                 gate: None,
             },
-            N_HEAD,
+            kn.shape.n_heads,
         )?;
         stream.synchronize()?;
         let hist_zero = scratch.hist.to_host_vec(stream)?.iter().all(|&h| h == 0);
@@ -514,10 +545,10 @@ mod gate {
     /// `k` and `v` (`[rows][256]`, the card's staged values), scale 1/16, in f64: softmax over the listed rows, then the
     /// weighted sum of V.
     fn attend_ref(q: &[f32], list: &[u32], k: &[f32], v: &[f32]) -> Vec<f32> {
-        let mut out = vec![0.0f32; N_HEAD * HD];
+        let mut out = vec![0.0f32; q.len()];
         let mut p = vec![0.0f64; list.len()];
         let mut acc = vec![0.0f64; HD];
-        for h in 0..N_HEAD {
+        for h in 0..q.len() / HD {
             let qh: Vec<f64> = q[h * HD..(h + 1) * HD]
                 .iter()
                 .map(|&e| f64::from(f16r(e)))
@@ -637,11 +668,11 @@ mod gate {
             st.same_list += 1;
         }
         st.rows += 1;
-        let attn = &r.attn[i * N_HEAD * HD..(i + 1) * N_HEAD * HD];
+        let attn = &r.attn[i * d.shape.n_heads * HD..(i + 1) * d.shape.n_heads * HD];
         let k = top_k.min(n_vis);
         let card_list = &list[..k];
         let want = attend_ref(
-            &d.qa[pos * N_HEAD * HD..(pos + 1) * N_HEAD * HD],
+            &d.qa[pos * d.shape.n_heads * HD..(pos + 1) * d.shape.n_heads * HD],
             card_list,
             &state.kdq,
             &state.vdq,
@@ -761,7 +792,7 @@ mod gate {
         ints.push(1);
         let ints = DeviceBuffer::from_host(stream, &ints)?;
         let keys = DeviceBuffer::<u32>::zeroed(stream, 2 * KEY_WORDS_M5)?;
-        let mut scratch = IndexerFp8Scratch::new(stream, tokens, 2)?;
+        let mut scratch = IndexerFp8Scratch::new(stream, NIH, tokens, 2)?;
         kn.ix.enqueue_score(
             stream,
             ScoreFp8Args {
@@ -876,16 +907,16 @@ mod gate {
         st_total: &mut Stats,
     ) -> Result<bool, GateError> {
         let mut ok = true;
-        let d = build(case);
+        let d = build(case, kn.shape);
         let n = d.n;
         let mut state = State::new(gpu, n)?;
         for t0 in (0..n).step_by(1024) {
             append(gpu, kn, &mut state, &d, t0, 1024.min(n - t0))?;
         }
-        ok &= fault_clean(gpu, &format!("{} append", case.name))?;
+        ok &= fault_clean(gpu, &format!("{}{} append", kn.arm(), case.name))?;
         let host_digest = {
             let layer = Layer::full(
-                SHAPE,
+                kn.shape,
                 d.owned.weights(),
                 d.owned.indexer(),
                 precision_of(true, false),
@@ -894,7 +925,14 @@ mod gate {
             layer.append(&mut cache, &d.x)?;
             cache.index_digest()
         };
-        ok &= cache_rows(gpu, &mut state, &d, case, host_digest, &case.name)?;
+        ok &= cache_rows(
+            gpu,
+            &mut state,
+            &d,
+            case,
+            host_digest,
+            &format!("{}{}", kn.arm(), case.name),
+        )?;
         let pos = positions(case);
         let exact: Vec<(usize, Vec<u32>)> = case
             .combos
@@ -909,8 +947,8 @@ mod gate {
             })
             .unwrap_or_default();
         for &top_k in top_ks {
-            let tag = format!("{}/k{top_k}", case.name);
-            let shape = Shape { top_k, ..SHAPE };
+            let tag = format!("{}{}/k{top_k}", kn.arm(), case.name);
+            let shape = Shape { top_k, ..kn.shape };
             let build_layer = |fp8_kv: bool| {
                 Layer::full(
                     shape,
@@ -952,7 +990,7 @@ mod gate {
                 )?;
                 let oracle = exact
                     .iter()
-                    .find(|(q, _)| *q == p && top_k == SHAPE.top_k)
+                    .find(|(q, _)| *q == p && top_k == SHAPE.top_k && kn.shape == SHAPE)
                     .map(|(_, l)| l.as_slice());
                 let refs = Refs {
                     exact: &host[i].0,
@@ -1023,8 +1061,8 @@ mod gate {
                     let (a, s) = (&r, &step[i]);
                     let row = p - c0;
                     let k = top_k.min(p + 1);
-                    same &= a.attn[row * N_HEAD * HD..(row + 1) * N_HEAD * HD]
-                        == s.attn[..N_HEAD * HD]
+                    same &= a.attn[row * kn.shape.n_heads * HD..(row + 1) * kn.shape.n_heads * HD]
+                        == s.attn[..kn.shape.n_heads * HD]
                         && a.list[row * a.width..row * a.width + k] == s.list[..k]
                         && a.scores[row * n..row * n + p + 1]
                             .iter()
@@ -1046,15 +1084,15 @@ mod gate {
     fn e2e(gpu: &Gpu, kn: &Kern, case: &FxCase) -> Result<bool, GateError> {
         let stream = gpu.stream();
         let mut ok = true;
-        let d = build(case);
+        let d = build(case, kn.shape);
         let n = d.n;
         let mut state = State::new(gpu, n)?;
         for t0 in (0..n).step_by(1024) {
             append(gpu, kn, &mut state, &d, t0, 1024.min(n - t0))?;
         }
-        let top_k = SHAPE.top_k;
+        let top_k = kn.shape.top_k;
         let layer = Layer::full(
-            SHAPE,
+            kn.shape,
             d.owned.weights(),
             d.owned.indexer(),
             precision_of(true, false),
@@ -1067,16 +1105,16 @@ mod gate {
             &d,
             case,
             cache.index_digest(),
-            &format!("{} e2e", case.name),
+            &format!("{}{} e2e", kn.arm(), case.name),
         )?;
         let w = &d.owned;
         let up =
             |data: &[f32], rows: usize, cols: usize| DeviceTensor::upload(stream, data, rows, cols);
         let (wq_b, wp, wq, wo) = (
-            up(&w.wq_b, NIH * NID, HIDDEN)?,
-            up(&w.wp, NIH, HIDDEN)?,
-            up(&w.wq, N_HEAD * HD, HIDDEN)?,
-            up(&w.wo, HIDDEN, N_HEAD * HD)?,
+            up(&w.wq_b, kn.shape.index_heads * NID, HIDDEN)?,
+            up(&w.wp, kn.shape.index_heads, HIDDEN)?,
+            up(&w.wq, kn.shape.n_heads * HD, HIDDEN)?,
+            up(&w.wo, HIDDEN, kn.shape.n_heads * HD)?,
         );
         let (qn_w, qn_b) = (
             DeviceBuffer::from_host(stream, &w.q_nw)?,
@@ -1092,16 +1130,16 @@ mod gate {
                 &x,
                 &qn_w,
                 &qn_b,
-                SHAPE.index_norm_eps,
+                kn.shape.index_norm_eps,
                 HIDDEN,
                 1,
                 gpu.unlabelled_sink(),
                 &mut q_in,
             )?;
             let mut inp = Inputs {
-                q: DeviceBuffer::zeroed(stream, NIH * NID)?,
-                w: DeviceBuffer::zeroed(stream, NIH)?,
-                qa: DeviceBuffer::zeroed(stream, N_HEAD * HD)?,
+                q: DeviceBuffer::zeroed(stream, kn.shape.index_heads * NID)?,
+                w: DeviceBuffer::zeroed(stream, kn.shape.index_heads)?,
+                qa: DeviceBuffer::zeroed(stream, kn.shape.n_heads * HD)?,
             };
             for (wt, xin, y) in [
                 (&wq_b, &q_in, &mut inp.q),
@@ -1133,9 +1171,9 @@ mod gate {
             )?;
             let host = layer.row(&cache, p, &d.x[p * HIDDEN..(p + 1) * HIDDEN], None)?;
             let n_vis = p + 1;
-            let attn = &r.attn[..N_HEAD * HD];
+            let attn = &r.attn[..kn.shape.n_heads * HD];
             let want = attend_ref(
-                &d.qa[p * N_HEAD * HD..(p + 1) * N_HEAD * HD],
+                &d.qa[p * kn.shape.n_heads * HD..(p + 1) * kn.shape.n_heads * HD],
                 &r.list[..top_k.min(n_vis)],
                 &state.kdq,
                 &state.vdq,
@@ -1176,13 +1214,18 @@ mod gate {
                 ));
                 pass &= own;
             }
-            ok &= clause(&format!("{} e2e {line}", case.name), pass, "");
+            ok &= clause(&format!("{}{} e2e {line}", kn.arm(), case.name), pass, "");
         }
         println!(
-            "info {} e2e: max attention {:.3e}, y {:.3e}, vs exact K/V {:.3e}, scores {:.3e}",
-            case.name, stats.attn, y_worst, stats.exact, stats.score
+            "info {}{} e2e: max attention {:.3e}, y {:.3e}, vs exact K/V {:.3e}, scores {:.3e}",
+            kn.arm(),
+            case.name,
+            stats.attn,
+            y_worst,
+            stats.exact,
+            stats.score
         );
-        ok &= fault_clean(gpu, &format!("{} e2e", case.name))?;
+        ok &= fault_clean(gpu, &format!("{}{} e2e", kn.arm(), case.name))?;
         Ok(ok)
     }
 
@@ -1250,7 +1293,7 @@ mod gate {
     fn f16_planes(gpu: &Gpu, kn: &Kern, case: &FxCase, top_k: usize) -> Result<bool, GateError> {
         let stream = gpu.stream();
         let mut ok = true;
-        let d = build(case);
+        let d = build(case, SHAPE);
         let n = d.n;
         let mut state = State::new(gpu, n)?;
         for t0 in (0..n).step_by(1024) {
@@ -1315,7 +1358,7 @@ mod gate {
         let stream = gpu.stream();
         let mut ok = true;
         let case = fixture().case("n64");
-        let d = build(case);
+        let d = build(case, SHAPE);
         let mut state = State::new(gpu, d.n)?;
         append(gpu, kn, &mut state, &d, 0, d.n)?;
         ok &= fault_clean(gpu, "faults setup")?;
@@ -1412,13 +1455,7 @@ mod gate {
 
     pub fn run_gate() -> Result<bool, GateError> {
         let gpu = Gpu::new()?;
-        let kn = Kern {
-            ix: IndexerFp8Kernels::load(gpu.context(), NIH, NID)?,
-            fl: FlashGqaKernels::load(gpu.context())?,
-            q8: Q8F32Kernels::load(gpu.context(), gpu.fault_word())?,
-            elem: ElemKernels::load(gpu.context(), gpu.fault_word())?,
-            f16: FlashKernels::load(gpu.context())?,
-        };
+        let kn = Kern::load(&gpu, SHAPE)?;
         let fx = fixture();
         let mut ok = true;
         ok &= codec(&gpu, &kn)?;
@@ -1442,11 +1479,29 @@ mod gate {
         ok &= f16_planes(&gpu, &kn, fx.case("n64"), 16)?;
         ok &= f16_planes(&gpu, &kn, fx.case("n3000"), SHAPE.top_k)?;
         ok &= faults(&gpu, &kn)?;
+        // The Flash's heads (32 of 256, 8 index heads) over the same rows: two packs a key head, and the B tile's
+        // eight columns live. The oracle's fixture lists are the Nano's, so its lists are held to the host's scores.
+        let flash = Kern::load(&gpu, SHAPE_FLASH)?;
+        let mut total = Stats::default();
+        for (name, top_ks) in [
+            ("n64", vec![2048usize, 16]),
+            ("n3000", vec![2048]),
+            ("zero3000", vec![2048]),
+        ] {
+            ok &= case_clauses(&gpu, &flash, fx.case(name), &top_ks, &mut total)?;
+        }
+        println!(
+            "info flash measured maxima: scores {:.3e}, attention {:.3e}, y {:.3e}; against the host's exact K/V {:.3e}",
+            total.score, total.attn, total.y, total.exact
+        );
+        ok &= e2e(&gpu, &flash, fx.case("n3000"))?;
         ok &= no_local_depot(&[
             "m5_index_key_append",
             "m5_indexer_score",
+            "m5_indexer_score_h8",
             "gqa_flash_seg_mma_256_p16_sel",
             "gqa_flash_seg_mma_256_p16_sel_q8",
+            "gqa_flash_seg_mma_256_p16x2_sel_q8",
             "gqa_kv_append_256_q8",
         ])?;
         Ok(ok)

@@ -1,5 +1,5 @@
-//! Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`): the consolidated folder read as the family
-//! `mistral5`. The folder holds `params.json`, `consolidated-0000N-of-0000M.safetensors` with
+//! Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`, `NemoChonk-Flash-422B-A24B-Preview`): the
+//! consolidated folder read as the family `mistral5`. The folder holds `params.json`, `consolidated-0000N-of-0000M.safetensors` with
 //! their `consolidated.safetensors.index.json`, and `tekken.json`; it has no `config.json`, so the
 //! folder's config is `params.json` wrapped as `{"model_type": "mistral5", "params": ...}`
 //! ([`from_params`]).
@@ -9,7 +9,7 @@
 //! name). The model crate's `mistral5` reads the header this map writes
 //! (`model::arch::mistral5`).
 //!
-//! - **Sublayers.** `hybrid_layer_pattern` has 72 characters; a mixer (`M`, `*`) with the
+//! - **Sublayers.** `hybrid_layer_pattern` has a character a sublayer (72 and 92); a mixer (`M`, `*`) with the
 //!   feed-forward character after it (`-`, `E`) is one block ([`Layout`]). The checkpoint numbers
 //!   its tensors by sublayer: a block's mixer tensors and its MoE tensors both sit under the
 //!   mixer's index, a dense block's under the `-`'s own, and an `E` index holds nothing. The
@@ -27,7 +27,9 @@
 //!   `qscale_weight` a 32 values of a row. The BF16 values are master weights, not dequantized
 //!   FP8: measured on the released folder, 94.1 % of `weight / scale` lie off the E4M3 grid. The
 //!   reference loader rounds them to E4M3 under the power-of-two scale at load
-//!   (`quantize_weight_to_mxfp8`), and so does [`Use::Mxfp8Scaled`], written as MXFP8.
+//!   (`quantize_weight_to_mxfp8`), and so does [`Use::Mxfp8Scaled`], written as MXFP8. The params
+//!   say so in a `quantization` section. A folder without one (the Flash's) holds the same matrices
+//!   as plain BF16 with no scale beside them, and the map fits them as the mixers' below.
 //! - **The delta-product mixers' matrices** are BF16 and no scale sits beside them. A step reads
 //!   all of them, so the map fits them to MXFP8 ([`Plain::Mxfp8`]: a power-of-two scale a 32
 //!   values), 33 bytes a 32 weights for 64. The fit rounds: decoding
@@ -47,6 +49,7 @@ use hf::quant_config::{Config, ModuleClass};
 use hf::schema::{Fields, Rule::*, Type};
 use model::arch::mistral5::ARCH as ARCHITECTURE;
 use model::arch::mistral5::hparams::{Attn, Gdp, Hparams, Indexer, Moe, Mtp, Wide};
+use model::arch::mistral5::moe::BiasSpace;
 use model::arch::mistral5::names;
 use model::arch::mistral5::roles;
 use model::arch::mistral5::spec::{Ffn, Layout, Owner};
@@ -109,6 +112,7 @@ const ROOT: &Fields = &[
     ("ffn_type", Need(r#"["squared_relu"]"#)),
     ("squared_relu_tanh_clamp_scale", Read),
     ("unemb_logits_in_fp32", Read),
+    ("residual_in_fp32", Read),
     ("gdp", Read),
     ("residual", Read),
     ("quantization", Read),
@@ -160,7 +164,7 @@ const MOE: &Fields = &[
     ("experts_fake_quant", Need(r#"["mxfp4"]"#)),
     ("renorm_strategy", Need(r#"["NORMALIZED_SIGMOID"]"#)),
     ("use_load_balancing_bias", Need("[true]")),
-    ("router_bias_space", Need(r#"["score"]"#)),
+    ("router_bias_space", Read),
 ];
 
 const MTP: &Fields = &[
@@ -172,7 +176,7 @@ const MTP: &Fields = &[
     ("dspark", Only("[null]")),
     ("is_moe", Need("[true]")),
     ("nope", Need(r#"["nope"]"#)),
-    ("shortcut_moe", Need("[true]")),
+    ("shortcut_moe", Read),
     ("dsa", Read),
 ];
 
@@ -188,7 +192,7 @@ const GDP: &Fields = &[
 ];
 const GDP_DECAY: &Fields = &[
     ("activation", Need(r#"["softplus"]"#)),
-    ("lower_bound", Only("[null]")),
+    ("lower_bound", Read),
 ];
 
 const RESIDUAL: &Fields = &[
@@ -249,7 +253,8 @@ enum How {
     Bf16,
     /// A vector, a norm, a convolution or a logit: F32.
     F32,
-    /// A BF16 matrix with an F32 `qscale_weight`, written MXFP8 ([`Use::Mxfp8Scaled`]).
+    /// A BF16 matrix with an F32 `qscale_weight`, written MXFP8 ([`Use::Mxfp8Scaled`]); in a folder
+    /// whose params have no `quantization` section it has no scale and is a [`How::Fit`].
     Scaled,
 }
 
@@ -453,6 +458,9 @@ pub struct Checkpoint {
     keys: Vec<(String, Value)>,
     /// Every BF16 matrix keeps its stored words ([`Stored`]).
     stored: bool,
+    /// The params have a `quantization` section: the FP8-trained matrices ([`How::Scaled`]) carry
+    /// their scales.
+    scaled: bool,
 }
 
 fn flag(s: &Section<'_, Error>, key: &str) -> Result<bool, Error> {
@@ -564,7 +572,8 @@ impl FolderMap for Checkpoint {
 
         let gdp_s = Section::<Error>::new(root.field("gdp")?, "params.json gdp")?;
         gdp_s.check(&[GDP])?;
-        let decay = Section::<Error>::new(gdp_s.field("decay")?, "params.json gdp.decay")?;
+        let decay_json = gdp_s.field("decay")?;
+        let decay = Section::<Error>::new(decay_json, "params.json gdp.decay")?;
         decay.check(&[GDP_DECAY])?;
         let gdp = Gdp {
             n_qk_heads: count(&gdp_s, "n_qk_heads")?,
@@ -573,6 +582,19 @@ impl FolderMap for Checkpoint {
             v_dim: count(&gdp_s, "v_head_dim")?,
             conv_kernel: count(&gdp_s, "conv_kernel_size")?,
             steps: count(&gdp_s, "num_householder")?,
+            // Absent is null: the reference reads it with `get`.
+            decay_floor: match decay_json.get("lower_bound") {
+                None | Some(Json::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_f64()
+                        .map(|f| f as f32)
+                        .filter(|f| f.is_finite() && *f <= 0.0)
+                        .ok_or_else(|| {
+                            decay.bad("lower_bound", "must be null or a finite number at most 0")
+                        })?,
+                ),
+            },
         };
 
         let moe_s = Section::<Error>::new(root.field("moe")?, "params.json moe")?;
@@ -589,6 +611,8 @@ impl FolderMap for Checkpoint {
                     moe_s.bad("num_shared_experts", "times expert_hidden_dim overflows")
                 })?,
             routed_scale: moe_s.number("routed_scale")?,
+            bias_space: BiasSpace::of(text(&moe_s, "router_bias_space")?)
+                .ok_or_else(|| moe_s.bad("router_bias_space", "must be \"score\" or \"logit\""))?,
         };
         if moe.top_k > moe.n_expert {
             return Err(moe_s.bad(
@@ -612,13 +636,20 @@ impl FolderMap for Checkpoint {
         let wide = Wide {
             streams: count(&wide_s, "num_residuals")?,
             max_forget: retention.number("max_forget")?,
+            fp32: params.get("residual_in_fp32").is_some() && flag(&root, "residual_in_fp32")?,
         };
         if wide.max_forget >= 1.0 {
             return Err(retention.bad("max_forget", "must be below 1"));
         }
 
-        Section::<Error>::new(root.field("quantization")?, "params.json quantization")?
-            .check(&[QUANTIZATION])?;
+        let scaled = match params.get("quantization") {
+            None => false,
+            Some(section) => {
+                Section::<Error>::new(section, "params.json quantization")?
+                    .check(&[QUANTIZATION])?;
+                true
+            }
+        };
         Section::<Error>::new(root.field("converted")?, "params.json converted")?
             .check(&[CONVERTED])?;
 
@@ -645,6 +676,7 @@ impl FolderMap for Checkpoint {
                 Some(Mtp {
                     depth: count(&mtp_s, "depth")?,
                     fp8_kv_cache: mtp_fp8_kv_cache,
+                    shortcut: value.get("shortcut_moe").is_some() && flag(&mtp_s, "shortcut_moe")?,
                 })
             }
         };
@@ -682,6 +714,7 @@ impl FolderMap for Checkpoint {
             vocab,
             keys,
             stored: false,
+            scaled,
         })
     }
 
@@ -713,6 +746,10 @@ impl FolderMap for Checkpoint {
             }
             match self.place(name)? {
                 Place::Tensor { to, how, origin } => {
+                    let how = match how {
+                        How::Scaled if !self.scaled => How::Fit,
+                        how => how,
+                    };
                     let dims: Vec<u64> = shape.iter().rev().map(|&d| d as u64).collect();
                     let stem = to.strip_prefix("blk.").map_or(to.as_str(), |t| {
                         t.split_once('.').map_or(t, |(_, stem)| stem)
@@ -953,6 +990,13 @@ impl Checkpoint {
                 });
             }
             return match find(&[MIXER_NORM, DSA_ROWS, FFN_NORM, MOE_ROWS], rest) {
+                Some((names::SHORTCUT_NORM, _)) if !hp.mtp.is_some_and(|m| m.shortcut) => {
+                    Err(refuse(
+                        name,
+                        "the params give the next-token block no shortcut (mtp.shortcut_moe): its \
+                         routed branch reads the feed-forward block's row",
+                    ))
+                }
                 Some((stem, how)) => Ok(model(to(stem), how, Origin::Made)),
                 None => Err(refuse(
                     name,

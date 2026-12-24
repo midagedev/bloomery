@@ -3,14 +3,14 @@
 //! Reference: `nvidia/moe.py` (`MistralLatentMoE`, `sigmoid_bias_routing`, `clamped_relu2`), `nvidia/mlp.py`
 //! (`ClampedReLU2FeedForward`) and `nvidia/model.py:447-685`.
 //!
-//! The routed branch reads the **block-start row** (the shortcut: the block's input streams mixed by
+//! A trunk block's routed branch reads the **block-start row** (the shortcut: the block's input streams mixed by
 //! `shortcut_moe_reader.read_logit` and normed by `shortcut_moe_pre_norm`), never the post-mixer row. Its router (`gate`), its latent
 //! down-projection, its experts, `routed_expert_norm` and `routed_expert_up_proj` are therefore a function of the block's input
 //! streams alone; only the shared expert reads the FFN input (after the mixer's write). A host expert call can start the moment the
-//! previous block has written.
+//! previous block has written. A next-token block without the shortcut norm (`mtp.shortcut_moe` false) routes on the FFN input.
 //!
 //! One branch, in the reference's order: `logits = gate @ shortcut` (f32); `latent = down_proj @ shortcut`; the router picks
-//! `n_used` of `n_experts` by `sigmoid(logit) + bias` (`router_bias_space "score"`; ties go to the lower expert), weighs them by the
+//! `n_used` of `n_experts` by `sigmoid(logit) + bias` or `logit + bias` ([`BiasSpace`]; ties go to the lower expert), weighs them by the
 //! unbiased `sigmoid(logit)` renormalised to 1 and scaled by `routed_scale`; each picked expert is the non-gated
 //! `w2 @ clamped_relu2(w1 @ latent)` in the latent width; the weighted sum over the slots goes through one RMS norm (`routed_expert_norm`)
 //! and `up_proj` back to `dim`.
@@ -32,6 +32,36 @@ pub enum BiasSpace {
     Score,
     /// The selection key is `logit + bias`.
     Logit,
+}
+
+impl BiasSpace {
+    /// The space the header's `expert_bias_space` and the params' `router_bias_space` spell `name`.
+    #[must_use]
+    pub fn of(name: &str) -> Option<BiasSpace> {
+        match name {
+            "score" => Some(BiasSpace::Score),
+            "logit" => Some(BiasSpace::Logit),
+            _ => None,
+        }
+    }
+
+    /// [`BiasSpace::of`]'s word.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            BiasSpace::Score => "score",
+            BiasSpace::Logit => "logit",
+        }
+    }
+
+    /// The selection key of an expert of router logit `logit` and bias `bias`.
+    #[must_use]
+    pub fn key(self, logit: f32, bias: f32) -> f32 {
+        match self {
+            BiasSpace::Score => sigmoid(logit) + bias,
+            BiasSpace::Logit => logit + bias,
+        }
+    }
 }
 
 /// The shapes and scalars of one MoE block (`params.json` `moe` and `dim`, `norm_eps`, `squared_relu_tanh_clamp_scale`).
@@ -107,10 +137,7 @@ pub fn route(spec: &MoeSpec, logits: &[f32], biases: Option<&[f32]>) -> Result<P
         .enumerate()
         .map(|(e, &l)| match biases {
             None => sigmoid(l),
-            Some(b) => match spec.bias_space {
-                BiasSpace::Score => sigmoid(l) + b[e],
-                BiasSpace::Logit => l + b[e],
-            },
+            Some(b) => spec.bias_space.key(l, b[e]),
         })
         .collect();
     let n = u32::try_from(spec.n_experts).map_err(|_| RefError::Spec {

@@ -12,6 +12,7 @@
 
 use gguf::{Split, Value};
 
+use super::moe::BiasSpace;
 use super::names;
 use super::roles;
 use super::spec::{Block, Layout};
@@ -22,7 +23,7 @@ use crate::arch::{
 use crate::placement::PlacementError;
 
 /// The delta-product mixer's widths.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gdp {
     /// `gdp.head_count`: query and key heads.
     pub n_qk_heads: usize,
@@ -36,6 +37,9 @@ pub struct Gdp {
     pub conv_kernel: usize,
     /// `gdp.householder_steps`: the delta updates a token makes after one decay.
     pub steps: usize,
+    /// `gdp.decay_floor`: the least a head's log decay is, finite and at or below zero; a header
+    /// without the key runs none.
+    pub decay_floor: Option<f32>,
 }
 
 /// The DSA indexer's widths.
@@ -82,6 +86,9 @@ pub struct Moe {
     pub shared_ff: usize,
     /// `expert_weights_scale`: the factor on the renormalized sigmoid weights.
     pub routed_scale: f32,
+    /// `expert_bias_space`: where the selection bias is added, `"score"` (the sigmoid) or
+    /// `"logit"`.
+    pub bias_space: BiasSpace,
 }
 
 /// The residual of several streams.
@@ -91,6 +98,9 @@ pub struct Wide {
     pub streams: usize,
     /// `residual.max_forget`: a stream keeps at least `1 - max_forget` of itself.
     pub max_forget: f32,
+    /// `residual.fp32`: the streams are f32, and nothing on the way into or out of them rounds to
+    /// bf16. A header without the key is false: bf16 streams.
+    pub fp32: bool,
 }
 
 /// The next-token block's own settings.
@@ -101,6 +111,10 @@ pub struct Mtp {
     /// `mtp.fp8_kv_cache`: the draft's K/V rows are FP8 (the released file's are not, where the
     /// trunk's are).
     pub fp8_kv_cache: bool,
+    /// `mtp.shortcut_moe`: the draft's routed branch reads the block-start row under a norm of its
+    /// own, as a trunk block's does; false, it reads the feed-forward block's normed row and the
+    /// block holds no such norm. A header without the key is true.
+    pub shortcut: bool,
 }
 
 /// The hyperparameters of one `mistral5` file.
@@ -158,6 +172,7 @@ pub const READ: &[&str] = &[
     "gdp.value_length",
     "gdp.conv_kernel",
     "gdp.householder_steps",
+    "gdp.decay_floor",
     "feed_forward_length",
     "ffn_clamp_scale",
     "expert_count",
@@ -171,9 +186,11 @@ pub const READ: &[&str] = &[
     "expert_bias_space",
     "residual.streams",
     "residual.max_forget",
+    "residual.fp32",
     "logits_fp32",
     "mtp.depth",
     "mtp.fp8_kv_cache",
+    "mtp.shortcut_moe",
 ];
 
 /// The architecture keys and `general.sampling.*` keys of `split` that [`Hparams::read`] does
@@ -200,6 +217,27 @@ fn held(split: &Split, suffix: &str, want: bool) -> Result<(), PlacementError> {
 }
 
 impl Hparams {
+    /// The id the model is served under where nothing names one: the two releases by their trunk's width, the Nano's 3,072
+    /// and the Flash's 5,632, and the family for any other (a cut, a synthetic file).
+    #[must_use]
+    pub fn release_name(&self) -> &'static str {
+        match self.n_embd {
+            3072 => "mistral-5-nano",
+            5632 => "mistral-5-flash",
+            _ => "mistral-5",
+        }
+    }
+
+    /// What a load says where the GDP decay has no floor, which a config that lost its `lower_bound` leaves as
+    /// quietly as one that never set it.
+    #[must_use]
+    pub fn floor_note(&self) -> Option<&'static str> {
+        self.gdp.decay_floor.is_none().then_some(
+            "no decay floor (params.json gdp.decay.lower_bound is null or absent): the GDP decay's softplus has no \
+             lower bound",
+        )
+    }
+
     /// Every value from `split`'s header. A missing key, a value the description cannot hold, a
     /// pattern it does not know, a tensor the pattern's blocks do not hold, a block's missing
     /// tensor and a tensor of other dims than the keys give it are errors naming the key or the
@@ -246,19 +284,35 @@ impl Hparams {
         }
         held(split, "expert_weights_norm", true)?;
         let space = meta_str(split, "expert_bias_space")?;
-        if space != "score" {
-            return Err(metadata(
+        let bias_space = BiasSpace::of(space).ok_or_else(|| {
+            metadata(
                 split,
                 "expert_bias_space",
                 format!(
-                    "is {space:?}; the selection bias is added to the sigmoid score (\"score\")"
+                    "is {space:?}; the selection bias is added to the sigmoid score (\"score\") or \
+                     to its logit (\"logit\")"
                 ),
-            ));
-        }
+            )
+        })?;
+        let has = |suffix: &str| split.value(&split.arch_key(suffix)).is_some();
+        let decay_floor = if has("gdp.decay_floor") {
+            let floor = meta_f32(split, "gdp.decay_floor")?;
+            if !(floor.is_finite() && floor <= 0.0) {
+                return Err(metadata(
+                    split,
+                    "gdp.decay_floor",
+                    format!("is {floor}, not a finite log decay at or below zero"),
+                ));
+            }
+            Some(floor)
+        } else {
+            None
+        };
         let mtp = if nextn.past_trunk == 1 {
             Some(Mtp {
                 depth: n("mtp.depth")?,
                 fp8_kv_cache: meta_bool(split, "mtp.fp8_kv_cache")?,
+                shortcut: !has("mtp.shortcut_moe") || meta_bool(split, "mtp.shortcut_moe")?,
             })
         } else {
             None
@@ -270,6 +324,7 @@ impl Hparams {
             v_dim: n("gdp.value_length")?,
             conv_kernel: n("gdp.conv_kernel")?,
             steps: n("gdp.householder_steps")?,
+            decay_floor,
         };
         let indexer = Indexer {
             n_head: n("indexer.head_count")?,
@@ -304,6 +359,7 @@ impl Hparams {
             latent: n("moe_latent_size")?,
             shared_ff: shared * ff,
             routed_scale: finite_positive(split, "expert_weights_scale")?,
+            bias_space,
         };
         if moe.top_k > moe.n_expert {
             return Err(metadata(
@@ -337,6 +393,7 @@ impl Hparams {
             wide: Wide {
                 streams: n("residual.streams")?,
                 max_forget,
+                fp32: has("residual.fp32") && meta_bool(split, "residual.fp32")?,
             },
             logits_fp32: meta_bool(split, "logits_fp32")?,
             mtp,
@@ -369,7 +426,8 @@ impl Hparams {
             push(b, roles::trunk_stems(block));
         }
         if self.n_nextn == 1 {
-            push(self.n_trunk, roles::nextn_stems());
+            let shortcut = self.mtp.is_none_or(|m| m.shortcut);
+            push(self.n_trunk, roles::nextn_stems(shortcut));
         }
         out
     }
@@ -477,7 +535,7 @@ impl Hparams {
             ("expert_weights_norm".to_string(), Value::Bool(true)),
             (
                 "expert_bias_space".to_string(),
-                Value::String("score".to_string()),
+                Value::String(self.moe.bias_space.name().to_string()),
             ),
             (
                 "residual.max_forget".to_string(),
@@ -490,6 +548,15 @@ impl Hparams {
                 "mtp.fp8_kv_cache".to_string(),
                 Value::Bool(mtp.fp8_kv_cache),
             ));
+            if !mtp.shortcut {
+                out.push(("mtp.shortcut_moe".to_string(), Value::Bool(false)));
+            }
+        }
+        if let Some(floor) = self.gdp.decay_floor {
+            out.push(("gdp.decay_floor".to_string(), Value::F32(floor)));
+        }
+        if self.wide.fp32 {
+            out.push(("residual.fp32".to_string(), Value::Bool(true)));
         }
         Ok(out)
     }
@@ -607,6 +674,7 @@ pub(super) mod tests {
                 v_dim: 16,
                 conv_kernel: 4,
                 steps: 3,
+                decay_floor: None,
             },
             attn: Attn {
                 n_head: 4,
@@ -630,15 +698,18 @@ pub(super) mod tests {
                 latent: 32,
                 shared_ff: 64,
                 routed_scale: 3.16,
+                bias_space: BiasSpace::Score,
             },
             wide: Wide {
                 streams: 3,
                 max_forget: 0.1,
+                fp32: false,
             },
             logits_fp32: true,
             mtp: nextn.map(|_| Mtp {
                 depth: 3,
                 fp8_kv_cache: false,
+                shortcut: true,
             }),
         };
         let mut ts = tensors(&probe);
@@ -663,7 +734,8 @@ pub(super) mod tests {
             with.mtp,
             Some(Mtp {
                 depth: 3,
-                fp8_kv_cache: false
+                fp8_kv_cache: false,
+                shortcut: true,
             })
         );
         // The released pattern's block count is the checkpoint's 40.
@@ -735,6 +807,60 @@ pub(super) mod tests {
         assert!(extra.contains("blk.0.attn_q.weight"), "{extra}");
     }
 
+    /// A header that names the bias on the logit, a decay floor, f32 streams and a draft with no shortcut norm reads as those, and
+    /// writes back the same keys; one that names none of the three optional keys is the reading without them. A floor above
+    /// zero and a draft tensor the shortcut key denies are refused by name.
+    #[test]
+    fn the_optional_keys_read_and_write_back() {
+        let set = |kv: &mut Vec<(&'static str, V)>, key: &'static str, v: V| {
+            kv.retain(|(k, _)| *k != key);
+            kv.push((key, v));
+        };
+        let short = "blk.4.shortcut_norm.weight";
+        assert_eq!(names::block_tensor(4, names::SHORTCUT_NORM), short);
+        let hp = write("mistral5_opt", PATTERN, Some(1), |kv, ts| {
+            set(kv, "expert_bias_space", V::Str("logit"));
+            set(kv, "gdp.decay_floor", V::F32(-20.0));
+            set(kv, "residual.fp32", V::Bool(true));
+            set(kv, "mtp.shortcut_moe", V::Bool(false));
+            ts.retain(|t| t.0 != short);
+        })
+        .unwrap();
+        assert_eq!(hp.moe.bias_space, BiasSpace::Logit);
+        assert_eq!(hp.gdp.decay_floor, Some(-20.0));
+        assert!(!hp.mtp.unwrap().shortcut);
+        assert!(hp.wide.fp32);
+        let keys = hp.keys().unwrap();
+        let of = |k: &str| keys.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(of("gdp.decay_floor"), Some(Value::F32(-20.0)));
+        assert_eq!(of("mtp.shortcut_moe"), Some(Value::Bool(false)));
+        assert_eq!(of("residual.fp32"), Some(Value::Bool(true)));
+        assert_eq!(
+            of("expert_bias_space"),
+            Some(Value::String("logit".to_string()))
+        );
+        let plain = write("mistral5_opt_off", PATTERN, Some(1), |_, _| {}).unwrap();
+        assert_eq!(plain.gdp.decay_floor, None);
+        assert!(plain.mtp.unwrap().shortcut);
+        assert!(!plain.wide.fp32);
+        let keys = plain.keys().unwrap();
+        assert!(!keys.iter().any(|(n, _)| {
+            ["gdp.decay_floor", "mtp.shortcut_moe", "residual.fp32"].contains(&n.as_str())
+        }));
+        let e = write("mistral5_opt_floor", PATTERN, None, |kv, _| {
+            set(kv, "gdp.decay_floor", V::F32(0.5));
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("mistral5.gdp.decay_floor"), "{e}");
+        let e = write("mistral5_opt_short", PATTERN, Some(1), |kv, _| {
+            set(kv, "mtp.shortcut_moe", V::Bool(false));
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains(short), "{e}");
+    }
+
     #[test]
     fn a_key_the_body_does_not_run_is_refused_by_name() {
         let e = write("mistral5_gating", PATTERN, None, |kv, _| {
@@ -750,7 +876,7 @@ pub(super) mod tests {
         let e = write("mistral5_space", PATTERN, None, |kv, _| {
             for (k, v) in kv.iter_mut() {
                 if *k == "expert_bias_space" {
-                    *v = V::Str("logit");
+                    *v = V::Str("softmax");
                 }
             }
         })
