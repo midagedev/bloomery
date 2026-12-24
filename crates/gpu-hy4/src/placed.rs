@@ -232,6 +232,7 @@ fn front(
     k.router.route(gpu.stream(), &s.xn, &r, route)?;
     down_lat.project(&cx, acts, l, &s.xn, hy.boundary_mut().normed_mut())?;
     let picks = (Router::out_ids(route), Router::out_weights(route));
+    crate::collect::routed(gpu, l, (hy.boundary().normed(), picks.0), (1, sh.latent))?;
     side.go(gpu, picks, hy, l)
 }
 

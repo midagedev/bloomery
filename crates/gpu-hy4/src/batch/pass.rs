@@ -703,6 +703,7 @@ impl PassWalk<'_> {
             tap_words(gpu, &mut t.picks[l], ids, (0, r0 * N_USED, n * N_USED))?;
         }
         project(&wp, wide, l, n, xn, &mut [(down_lat, sh.latent, lat)])?;
+        crate::collect::routed(gpu, l, (&*lat, &*ids), (n, sh.latent))?;
         self.side
             .download_rows(port, at, (&*lat, &*weights, &*ids), &[])
     }

@@ -238,6 +238,7 @@ fn the_architecture_rows_read_their_sets_and_refuse_another() {
         "ernie5_5",
         "qwen4exp",
         "ergo",
+        "hy_v4_flash",
     ] {
         let m = Model::read(&set(arch)).unwrap();
         assert_eq!(
@@ -254,9 +255,126 @@ fn the_architecture_rows_read_their_sets_and_refuse_another() {
             && e.contains("deepseek41")
             && e.contains("ernie5_5")
             && e.contains("qwen4exp")
-            && e.contains("ergo"),
+            && e.contains("ergo")
+            && e.contains("hy_v4_flash"),
         "{e}"
     );
+}
+
+/// A hy_v4_flash set: the mixes, the engram site's gate, bias and scales, the n-gram table, the
+/// router, the indexer's head weights and its pooled compressor keep their type, `engram_kv` and every
+/// other dense projection takes the file type, and the per-head latent matrices take Q8_0 under every
+/// file type; a rule moves the big dense stems alone, and one that names another type for `attn_v_b`
+/// or `attn_k_b` is refused by tensor name. Mutants (each red here): a row of `ARCH_KEPT` out, a row of
+/// `ARCH_TYPED` out, the refusal of a rule's type out.
+#[test]
+fn a_hy_v4_flash_set_keeps_its_mixes_and_types_its_per_head_latent_matrices_q8_0() {
+    use GgmlType::*;
+    let m = Model {
+        arch: "hy_v4_flash",
+        n_layer_all: 42,
+        n_expert: 512,
+    };
+    let kept: Vec<(&str, &[u64], GgmlType)> = vec![
+        ("output_hc_fn.weight", &[12288, 4], F32),
+        ("blk.1.hc_attn_fn.weight", &[12288, 8], F32),
+        ("blk.1.engram_gate.weight", &[3072, 4], F32),
+        ("blk.1.engram_hc_scale.weight", &[3072, 4], F32),
+        ("blk.1.engram_kv_b.weight", &[3072, 5], F32),
+        ("blk.1.engram_lookup_norm.weight", &[96, 16], F32),
+        ("blk.1.indexer.proj.weight", &[3072, 16], F32),
+        ("blk.1.indexer_compressor_ape.weight", &[128, 4], F32),
+        ("blk.1.indexer_compressor_gate.weight", &[128, 128], F32),
+        ("blk.1.indexer_compressor_value.weight", &[128, 128], F32),
+        ("blk.1.ffn_gate_inp.weight", &[3072, 512], F32),
+        ("blk.1.attn_sinks.weight", &[32], F32),
+        ("blk.1.exp_probs_b.bias", &[512], F32),
+        ("per_layer_token_embd.weight", &[96, 660_006_416], IQ4_NL),
+    ];
+    for ftype in [Ftype::Q4KM, Ftype::Q8_0] {
+        let got = run(&kept, "", &m, &opts(ftype)).unwrap();
+        let want: Vec<GgmlType> = kept.iter().map(|t| t.2).collect();
+        assert_eq!(got, want, "{ftype:?}");
+    }
+    let moved: Vec<(&str, &[u64], GgmlType)> = vec![
+        ("output.weight", &[3072, 120_832], BF16),
+        ("blk.5.attn_gate.weight", &[3072, 8192], Q8_0),
+        ("blk.5.attn_k_b.weight", &[192, 512, 32], Q8_0),
+        ("blk.5.attn_kv_a_mqa.weight", &[3072, 576], Q8_0),
+        ("blk.5.attn_output.weight", &[8192, 3072], Q8_0),
+        ("blk.5.attn_q_b.weight", &[1024, 8192], Q8_0),
+        ("blk.5.attn_v_b.weight", &[512, 256, 32], Q8_0),
+        ("blk.11.engram_kv.weight", &[1536, 15360], Q8_0),
+        ("blk.5.ffn_routed_down.weight", &[3072, 1536], Q8_0),
+        ("blk.5.ffn_routed_up.weight", &[1536, 3072], Q8_0),
+        ("blk.5.ffn_gate_exps.weight", &[1536, 1536, 512], Q4_K),
+    ];
+    assert_eq!(
+        run(&moved, "", &m, &opts(Ftype::Q5KM)).unwrap(),
+        [
+            Q6_K, Q5_K, Q8_0, Q5_K, Q5_K, Q5_K, Q8_0, Q5_K, Q5_K, Q5_K, Q5_K
+        ]
+    );
+    let rules = "^output\\.=bf16 exps=q4_k attn_(gate|output|q_b)\\.weight$=q6_k";
+    assert_eq!(
+        run(&moved, rules, &m, &opts(Ftype::Q8_0)).unwrap(),
+        [
+            BF16, Q6_K, Q8_0, Q8_0, Q6_K, Q6_K, Q8_0, Q8_0, Q8_0, Q8_0, Q4_K
+        ]
+    );
+    for (at, rule, name) in [
+        (2, r"attn_k_b\.weight$=bf16", "blk.5.attn_k_b.weight"),
+        (6, r"attn_v_b\.weight$=q6_k", "blk.5.attn_v_b.weight"),
+    ] {
+        let e = run(&moved[at..=at], rule, &m, &opts(Ftype::Q8_0))
+            .expect_err(rule)
+            .to_string();
+        assert!(e.contains(name) && e.contains("Q8_0"), "{rule}: {e}");
+    }
+}
+
+/// The rules of bloomery's own Hy4.1-flash file, read from the tree, on a layer of each kind: `attn_gate`
+/// and the experts Q4_K, the other dense projections Q5_K, the head Q6_K, and Q8_0 for everything the
+/// rules do not name, the index's query projection among it. Mutant: the rules' `^blk` anchor out (the
+/// index's `attn_q_b` goes to Q5_K), or a stem out of the second rule.
+#[test]
+fn the_hy41_fast_rules_type_the_dense_part_and_the_experts() {
+    use GgmlType::*;
+    let m = Model {
+        arch: "hy_v4_flash",
+        n_layer_all: 42,
+        n_expert: 512,
+    };
+    let set: Vec<(&str, &[u64], GgmlType, GgmlType)> = vec![
+        ("token_embd.weight", &[3072, 120_832], BF16, Q8_0),
+        ("output.weight", &[3072, 120_832], BF16, Q6_K),
+        ("blk.0.ffn_gate.weight", &[3072, 12_288], BF16, Q5_K),
+        ("blk.0.ffn_down.weight", &[12_288, 3072], BF16, Q5_K),
+        ("blk.5.attn_gate.weight", &[3072, 8192], BF16, Q4_K),
+        ("blk.5.attn_output.weight", &[8192, 3072], BF16, Q5_K),
+        ("blk.5.attn_q_a.weight", &[3072, 1024], BF16, Q5_K),
+        ("blk.5.attn_q_b.weight", &[1024, 8192], BF16, Q5_K),
+        ("blk.5.attn_kv_a_mqa.weight", &[3072, 576], BF16, Q5_K),
+        ("blk.5.attn_k_b.weight", &[192, 512, 32], BF16, Q8_0),
+        ("blk.5.attn_v_b.weight", &[512, 256, 32], BF16, Q8_0),
+        ("blk.5.indexer.attn_q_b.weight", &[1024, 2048], BF16, Q8_0),
+        ("blk.5.indexer.attn_k.weight", &[3072, 128], BF16, Q8_0),
+        ("blk.11.engram_kv.weight", &[1536, 15_360], BF16, Q8_0),
+        ("blk.5.ffn_routed_down.weight", &[3072, 1536], BF16, Q5_K),
+        ("blk.5.ffn_routed_up.weight", &[1536, 3072], BF16, Q5_K),
+        ("blk.5.ffn_gate_shexp.weight", &[3072, 3072], BF16, Q5_K),
+        ("blk.5.ffn_down_shexp.weight", &[3072, 3072], BF16, Q5_K),
+        ("blk.5.ffn_gate_exps.weight", &[1536, 1536, 512], BF16, Q4_K),
+        ("blk.5.ffn_up_exps.weight", &[1536, 1536, 512], BF16, Q4_K),
+        ("blk.5.ffn_down_exps.weight", &[1536, 1536, 512], BF16, Q4_K),
+        ("blk.5.ffn_gate_inp.weight", &[3072, 512], F32, F32),
+    ];
+    let given: Vec<(&str, &[u64], GgmlType)> = set.iter().map(|t| (t.0, t.1, t.2)).collect();
+    let rules = include_str!("../../../tools/quant-rules/hy41-flash-fast.rules");
+    let got = run(&given, rules, &m, &opts(Ftype::Q8_0)).unwrap();
+    for (t, ty) in set.iter().zip(got) {
+        assert_eq!(ty, t.3, "{}", t.0);
+    }
 }
 
 /// An ergo set under Q8_0 with llama-quantize's rule that keeps the routed stacks
@@ -1001,9 +1119,9 @@ mod stored {
         (0..rows * 144).map(|_| rng.below(256) as u8).collect()
     }
 
-    /// The two-shard set: the qwen4exp header on the first shard and the per-layer table alone on the second, as the
-    /// released file splits them.
-    fn write_set(work: &Path, shard1: &[SetTensor], table: &SetTensor) {
+    /// The two-shard set: `arch`'s header on the first shard and the per-layer table alone on the second, as the
+    /// released files split them.
+    fn write_set(work: &Path, arch: &str, shard1: &[SetTensor], table: &SetTensor) {
         let dir = work.join("in");
         std::fs::create_dir_all(&dir).unwrap();
         let split = |no: u16| {
@@ -1019,10 +1137,10 @@ mod stored {
         let mut kvs = vec![
             (
                 gguf::GENERAL_ARCHITECTURE.to_string(),
-                Value::String("qwen4exp".to_string()),
+                Value::String(arch.to_string()),
             ),
-            ("qwen4exp.block_count".to_string(), Value::U32(2)),
-            ("qwen4exp.expert_count".to_string(), Value::U32(2)),
+            (format!("{arch}.block_count"), Value::U32(2)),
+            (format!("{arch}.expert_count"), Value::U32(2)),
         ];
         kvs.extend(split(0));
         write_gguf(&dir.join("in-00001-of-00002.gguf"), &kvs, shard1);
@@ -1075,8 +1193,8 @@ mod stored {
         quantize::run(&a, prep, &mut HostBackend::new(), &mut |_| {})?;
         let mut written = Vec::new();
         for no in 1..=2 {
-            let g =
-                gguf::Gguf::open(out.with_file_name(format!("out-{no:05}-of-00002.gguf"))).unwrap();
+            let shard = out.with_file_name(format!("out-{no:05}-of-00002.gguf"));
+            let g = gguf::Gguf::open_split_shard(shard).unwrap();
             written.extend(
                 g.iter_tensors()
                     .map(|t| (t.name.clone(), t.ty, g.data(t).unwrap().to_vec())),
@@ -1130,7 +1248,7 @@ mod stored {
             .chain(std::iter::once(&table))
             .map(|(n, _, ty, b)| (n.clone(), *ty, b.clone()))
             .collect();
-        write_set(&work, &shard1, &table);
+        write_set(&work, "qwen4exp", &shard1, &table);
         let moved = format!("{HELD} ^blk\\.0\\.ssm_out\\.weight$=q6_k");
 
         // The rules that hold and one that moves: the flag is the moved tensor's, and it makes no held tensor convert.
@@ -1208,6 +1326,38 @@ mod stored {
                 && e.contains("not one this quantizer writes"),
             "{e}"
         );
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// Hy4-flash's n-gram table in Tencent's F8_E4M3 is copied, and the written header names the type by ggml's
+    /// file id, 43: bloomery's own id for the type (2008) is one no other reader knows, and this reader takes both.
+    /// Mutant: the writer's `file_id` back to `as_u32`.
+    #[test]
+    fn a_copied_f8_e4m3_table_is_written_under_ggmls_file_id() {
+        let work = scratch("file-id");
+        let mut rng = Rng(0x5eed_0005);
+        let dense = (
+            "blk.0.attn_gate.weight".to_string(),
+            vec![256, 2],
+            GgmlType::Q8_0,
+            q8_0(&mut rng, 2),
+        );
+        let name = "per_layer_token_embd.weight";
+        let rows = (0..3 * 96).map(|_| rng.below(0x7f) as u8).collect();
+        let table = (name.to_string(), vec![96, 3], GgmlType::F8E4M3, rows);
+        write_set(&work, "hy_v4_flash", &[dense], &table);
+        let ran = quantize(&work, "copied", "attn_gate=q6_k", true).unwrap();
+        assert_eq!(ran.fates[1].2, Fate::Copy);
+        assert_eq!((ran.out[1].1, &ran.out[1].2), (table.2, &table.3));
+        let file = std::fs::read(work.join("copied/out-00002-of-00002.gguf")).unwrap();
+        let at = file
+            .windows(name.len())
+            .position(|w| w == name.as_bytes())
+            .unwrap()
+            + name.len();
+        // The tensor's row: its name, a u32 count of dims, two u64 dims, the u32 type.
+        assert_eq!(file[at..at + 4], 2u32.to_le_bytes());
+        assert_eq!(file[at + 20..at + 24], 43u32.to_le_bytes());
         let _ = std::fs::remove_dir_all(&work);
     }
 }

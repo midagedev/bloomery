@@ -3,7 +3,7 @@
 //! vocabulary in f64 from both files' stored levels, argmax agreement, and
 //! the NLL of the scored id under each.
 //!
-//!     kld_diff <P.kld> <Q.kld> [--ubatch N]... [--ik TAG]
+//!     kld_diff <P.kld> <Q.kld> [--ubatch N]... [--groups N[,N...]] [--ik TAG]
 //!
 //! P is taken as the truth, Q is scored against it (ik's `--kl-divergence`
 //! order, P its base file). The two must share `n_ctx`, `n_vocab` and every
@@ -16,7 +16,9 @@
 //! chunk, in bins of 64; the 20 worst positions. A bin prints its mean with
 //! its standard error (none at ten positions or fewer, ik's rule) and its
 //! median: the KLD is heavy-tailed, and one position can carry a small bin's
-//! mean.
+//! mean. `--groups 8,16` prints one line for each run of that many chunks in
+//! the file's order (an id file that holds several kinds of text, each a group);
+//! the groups cover the chunks compared exactly, or the call is refused.
 //!
 //! `--ik TAG` judges the file pair against the summary ik printed when it
 //! scored Q's split against P itself: TAG is that `tools/ref/ik-ppl.sh --kld`
@@ -62,17 +64,19 @@ struct Args {
     p: PathBuf,
     q: PathBuf,
     ubatch: Vec<usize>,
+    groups: Vec<usize>,
     ik: Option<String>,
 }
 
-const USAGE: &str = "usage: kld_diff <P.kld> <Q.kld> [--ubatch N]... [--ik TAG]";
+const USAGE: &str =
+    "usage: kld_diff <P.kld> <Q.kld> [--ubatch N]... [--groups N[,N...]] [--ik TAG]";
 
 fn args() -> Result<Args, GateError> {
     let mut it = std::env::args().skip(1);
     let (Some(p), Some(q)) = (it.next(), it.next()) else {
         return Err(USAGE.into());
     };
-    let (mut ubatch, mut ik) = (Vec::new(), None);
+    let (mut ubatch, mut groups, mut ik) = (Vec::new(), Vec::new(), None);
     while let Some(flag) = it.next() {
         let value = it
             .next()
@@ -82,6 +86,14 @@ fn args() -> Result<Args, GateError> {
                 Ok(n) if n > 0 => ubatch.push(n),
                 _ => return Err(format!("--ubatch {value}: a positive integer").into()),
             },
+            "--groups" => {
+                for n in value.split(',') {
+                    match n.parse::<usize>() {
+                        Ok(n) if n > 0 => groups.push(n),
+                        _ => return Err(format!("--groups {value}: positive integers").into()),
+                    }
+                }
+            }
             "--ik" => ik = Some(value),
             _ => return Err(format!("{flag}: unknown; {USAGE}").into()),
         }
@@ -90,6 +102,7 @@ fn args() -> Result<Args, GateError> {
         p: PathBuf::from(p),
         q: PathBuf::from(q),
         ubatch,
+        groups,
         ik,
     })
 }
@@ -117,6 +130,7 @@ fn run() -> Result<(), GateError> {
     );
     let all = Stats::of(d.iter());
     summary(&d, &all);
+    group_profile(&d, pair.n_chunk(), &args.groups)?;
     for &n in &args.ubatch {
         distance_profile(&d, n, all.kld);
     }
@@ -207,6 +221,37 @@ fn percentile(sorted: &[f64], fraction: f64) -> f64 {
     let (i, frac) = (at.floor() as usize, at.fract());
     let j = (i + 1).min(sorted.len() - 1);
     (1.0 - frac) * sorted[i] + frac * sorted[j]
+}
+
+/// One line for each run of `groups` chunks, which cover the `n_chunk` compared.
+fn group_profile(d: &[PosDiff], n_chunk: usize, groups: &[usize]) -> Result<(), GateError> {
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let held: usize = groups.iter().sum();
+    if held != n_chunk {
+        return Err(format!("--groups holds {held} chunk(s), {n_chunk} are compared").into());
+    }
+    let mut from = 0;
+    for (g, &n) in groups.iter().enumerate() {
+        let s = Stats::of(d.iter().filter(|x| (from..from + n).contains(&x.chunk)));
+        println!(
+            "group {g} chunks {from}..{} positions {} kld {:.6} ± {:.6} p50 {:.6} same top {:.2} % \
+             ± {:.2} ln(PPL_Q/PPL_P) {:+.5} ± {:.5} PPL_P {:.3}",
+            from + n,
+            s.n,
+            s.kld,
+            s.kld_se,
+            s.kld_p50,
+            s.same_top_pct().0,
+            s.same_top_pct().1,
+            s.nll_q - s.nll_p,
+            s.dnll_se,
+            s.nll_p.exp(),
+        );
+        from += n;
+    }
+    Ok(())
 }
 
 fn summary(d: &[PosDiff], all: &Stats) {

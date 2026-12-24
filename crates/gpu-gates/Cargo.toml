@@ -1099,6 +1099,22 @@ required-features = ["ernie55"]
 name = "gate_hy4_e2e"
 required-features = ["hy4"]
 
+# ppl_hy4: Hy4-flash's loss tool — the engine's run of a GGUF over a fixed id file, written as ik's KL-divergence base file,
+# which kld_diff reads. generate_hy4: the collector of its importance matrix, the plan's print and a greedy look, on the same load.
+[[bin]]
+name = "ppl_hy4"
+required-features = ["hy4"]
+
+[[bin]]
+name = "generate_hy4"
+required-features = ["hy4"]
+
+# hy4-imatrix: Hy4-flash's importance collection on the fixture, by the prompt pass and by steps, against the file's weights
+# and each other.
+[[bin]]
+name = "gate_hy4_imatrix"
+required-features = ["hy4"]
+
 # ernie55-e2e: ERNIE 5.5 Flash Preview's whole program on one card over the fixture cut (the card arm with the prompt pass,
 # the hosted arm through the common host tier) against the numpy writer's sets `fx-np-ernie55`. Fixture tier only.
 [[bin]]

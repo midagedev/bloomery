@@ -32,6 +32,7 @@
 mod alone;
 pub mod batch;
 pub mod body;
+pub mod collect;
 mod placed;
 mod rooms;
 mod step;

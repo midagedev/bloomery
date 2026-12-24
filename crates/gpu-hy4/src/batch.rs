@@ -688,6 +688,11 @@ fn project(
         .find(|a| a.0 == k)
         .map(|a| &mut a.1)
         .ok_or_else(|| shape(format!("no wide forms of width {k}")))?;
+    if let Some(c) = bloomery_gpu::imatrix::collector() {
+        for (site, ..) in sites.iter() {
+            c.feed_dense(wp.gpu, site.name(), x, (m, k))?;
+        }
+    }
     let cx = WideCx {
         what: WHAT,
         gpu: wp.gpu,

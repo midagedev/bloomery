@@ -340,7 +340,7 @@ impl Plan {
                     TensorDecl {
                         name: it.name.clone(),
                         dims: ggml_dims(&it.dims),
-                        type_id: it.dst.as_u32(),
+                        type_id: it.dst.file_id(),
                         nbytes: it.bytes_out,
                     }
                 })

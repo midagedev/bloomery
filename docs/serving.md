@@ -1714,17 +1714,20 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   before the context is fitted: the unset context is the largest that leaves the draft its room, and a `--ctx` that
   leaves none is refused by name with the largest that fits. Unset serves the plain path.
 - **The hy4 seat (Hy4-Flash and Hy4.1-Flash).** One seat serves both; `--model hy4` with `-m` or `--hf` names the file.
-  It opens Tencent's `Q4_K_M` files (AngelSlim) and the `Q4_K_M` files llama.cpp's own converter makes; the `IQ2_M` of
-  that converter passes the header checks and has not been run. A converted file's template takes the efforts `no_think`
-  and `high` alone, and answers another with a 400. A
-  file whose routed gate or up experts are Q3_K, or whose dense weights and embedding are BF16 (Tencent's `IQ2_AH`), is
-  refused before anything loads, by the tensor's name. The n-gram table stays in the file: a token reads 64 of its rows
-  (54 or 96 bytes each) from wherever the file is. On an SSD the seat asks the drive for those rows alone. On a hard
-  disk, or an array with one in it, it lets the drive read ahead: the first long prompt waits while most of the table
-  comes in, and later ones find it in memory for as long as the host keeps it there. The load prints which it does
-  (`engram table: drive=rotational advice=read-around`). A converted file writes rope sections that place an image's
-  rows by grid, which this seat does not do: such a file serves text, `--mmproj` with it is refused, and a projector
-  found beside it is left out with one line that says so. The draft in the Hy4 files is not served.
+  It opens Tencent's `Q4_K_M` files (AngelSlim), the `Q4_K_M` files llama.cpp's own converter makes and bloomery's own
+  file, whose dense weights and head are Q4_K, Q5_K and Q6_K
+  ([quantize.md](quantize.md#bloomerys-own-hy41-flash-file)); the `IQ2_M` of that converter passes the header checks
+  and has not been run. The template of a converted file and of bloomery's own takes the efforts `no_think` and `high`
+  alone, and answers another with a 400. A file whose routed gate or up experts are Q3_K, or whose token embedding is
+  BF16 (Tencent's `IQ2_AH`), is refused before anything loads, by the tensor's name. The n-gram table stays in the
+  file: a token reads 64 of its rows (54 or 96 bytes each) from wherever the file is. On an SSD the seat asks the
+  drive for those rows alone. On a hard disk, or an array with one in it, it lets the drive read ahead: the first long
+  prompt waits while most of the table comes in, and later ones find it in memory for as long as the host keeps it
+  there. The load prints which it does (`engram table: drive=rotational advice=read-around`). A converted file writes
+  rope sections that place an image's rows by grid, which this seat does not do: such a file serves text, `--mmproj`
+  with it is refused, and a projector found beside it is left out with one line that says so. Tencent's file and
+  bloomery's own have no such key and take a projector: an image's rows run at the sequence's own positions, as in
+  llama.cpp, and not by grid as the model was trained. The draft in the Hy4 files is not served.
 - **The mistral5 seat (Mistral 5 Nano and Flash).** Unset or `mtp`, `BLOOMERY_DRAFT` drafts the model's own next-token block, up to
   three ids a window (another while the block's own chance that all are kept is 0.7), on one slot; `off` serves plain
   steps, and so does an unset lever above one slot, where a set `mtp` is refused. The plan reserves the block's card
