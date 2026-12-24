@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use gguf::{Gguf, Split};
 use os::Populated;
 
+use super::load_progress::{self, Tally};
 use super::{Device, ExpertList, Format, ModelTensor, PlacementError, Plan, Segment};
 use crate::ops::{StackRuns, stack_runs};
 use crate::r8file::{R8Error, R8Source, Sidecar};
@@ -48,6 +49,10 @@ pub fn page_bytes() -> Result<u64, PlacementError> {
 /// times the reads one thread keeps in flight, so that the device, not one
 /// thread, bounds the walk.
 pub(crate) const WALK_CHUNKS: u64 = 16;
+
+/// The bytes of a span a populate reads in before it says so ([`HostSet::populate`]): a span of consecutive
+/// experts is gigabytes, and a load's progress would stand still over it. A multiple of every page size.
+const WALK_PIECE: usize = 256 << 20;
 
 /// A file of a host set: a shard of the split, or the r8 sidecar, which
 /// messages name by its path.
@@ -305,17 +310,54 @@ impl HostSet {
     /// one thread per chunk. A page already cached costs its page-table entry
     /// only. A kernel without `MADV_POPULATE_READ` prints one line.
     pub fn populate(&self, src: R8Source<'_>) -> Result<Walk, PlacementError> {
+        self.populate_told(src, &load_progress::LOAD)
+    }
+
+    /// [`HostSet::populate`], counting into `tally` as a load's bytes do: the set's whole pages expected
+    /// before the walk, and each [`WALK_PIECE`] of a span placed once it is in.
+    fn populate_told(&self, src: R8Source<'_>, tally: &Tally) -> Result<Walk, PlacementError> {
         let said = AtomicBool::new(false);
+        tally.expect(self.bytes());
         walk(src, self, |span| {
-            if populate_span(span, self.page, advise_populate)? == Populated::Touched
-                && !said.swap(true, Ordering::Relaxed)
-            {
-                eprintln!("{NO_POPULATE_READ}");
+            for piece in span.chunks(WALK_PIECE) {
+                if populate_span(piece, self.page, advise_populate)? == Populated::Touched
+                    && !said.swap(true, Ordering::Relaxed)
+                {
+                    eprintln!("{NO_POPULATE_READ}");
+                }
+                tally.placed((piece.len() as u64).next_multiple_of(self.page));
             }
             Ok(0)
         })
         .1
         .map(|(w, _)| w)
+    }
+
+    /// The set's pages and how many of them the page cache holds now ([`HostSet::resident`] summed over the
+    /// files); `None` for an empty set. Refused by name where a mapped file of the set is one `mincore` does
+    /// not tell this process the truth about ([`os::mincore_truthful`]): every page of it would read resident.
+    pub fn resident_total(&self, src: R8Source<'_>) -> Result<Option<(u64, u64)>, PlacementError> {
+        let split = src.split();
+        let mapped = self
+            .shards
+            .iter()
+            .filter(|(s, _)| split.shard(*s).is_some_and(Gguf::file_backed))
+            .filter_map(|(s, _)| split.shard_path(*s))
+            .chain(self.side.as_ref().map(|(s, _)| s.path()));
+        for path in mapped {
+            let truthful = os::mincore_truthful(path)
+                .map_err(|e| PlacementError::Host(format!("{}: {e}", path.display())))?;
+            if !truthful {
+                return Err(PlacementError::Host(format!(
+                    "{} is a file this process neither owns, holds CAP_FOWNER for nor may write, so \
+                     Linux answers every page of it resident to mincore (mm/mincore.c, can_do_mincore)",
+                    path.display()
+                )));
+            }
+        }
+        let files = self.resident(src)?;
+        let pages: u64 = files.iter().map(|f| f.pages).sum();
+        Ok((pages > 0).then(|| (files.iter().map(|f| f.resident).sum(), pages)))
     }
 
     /// Per file, the pages of the set `mincore` reports resident in the page
@@ -1539,6 +1581,7 @@ mod tests {
     use super::{HostSet, Populated, cut, located_pages, populate_span, walk};
     use crate::ops::{RowLayout, StackRuns};
     use crate::placement::PlacementError;
+    use crate::placement::load_progress::Tally;
     use crate::r8file::{self, HostR8, R8Error, R8Source, Sidecar};
     use std::fs::File;
     use std::io::BufWriter;
@@ -1669,6 +1712,47 @@ mod tests {
         let files = set.resident(R8Source::of(&split, &held).unwrap()).unwrap();
         assert_eq!(files.len(), 1, "the set's one file");
         assert_eq!(files[0].pages, 1, "the set's one page");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A populate counts the set's whole pages into the load's progress, expected before the walk and placed as
+    /// the pieces go in, so the count ends at its total; after it every page of the set reads resident. Mutant: a
+    /// piece placed at its length, not its whole pages, which stops short where a file ends inside a page.
+    #[test]
+    fn a_populate_counts_the_set_into_the_loads_progress() {
+        let page = super::page_bytes().unwrap();
+        let dir = std::env::temp_dir().join(format!("host-lock-told-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("told.gguf");
+        let n = usize::try_from(3 * page + 7).unwrap();
+        let decl = TensorDecl {
+            name: "w".to_string(),
+            dims: vec![n as u64],
+            type_id: 24,
+            nbytes: n as u64,
+        };
+        let layout = Layout::new(&[], vec![decl]).unwrap();
+        let mut w = Writer::new(BufWriter::new(File::create(&path).unwrap()), layout).unwrap();
+        w.tensor("w", &vec![1u8; n]).unwrap();
+        w.finish().unwrap();
+        let split = Split::open(&path).unwrap();
+        let len = split.shard(0).unwrap().mapping().len() as u64;
+        assert_ne!(len % page, 0, "the file ends inside a page");
+        let pages = len.div_ceil(page);
+        let set = HostSet {
+            page,
+            shards: vec![(0, std::iter::once(0..pages).collect())],
+            side: None,
+            held: None,
+        };
+        let tally = Tally::new();
+        set.populate_told(R8Source::rows(&split), &tally).unwrap();
+        let count = tally.count();
+        assert_eq!((count.done, count.total), (pages * page, pages * page));
+        assert_eq!(
+            set.resident_total(R8Source::rows(&split)).unwrap(),
+            Some((pages, pages))
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

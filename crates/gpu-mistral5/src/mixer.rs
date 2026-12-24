@@ -36,12 +36,13 @@ use std::ops::Range;
 use crate::gdp::{GDP_V, GdpConvArgs, GdpDeltaArgs, GdpKernels, GdpShape};
 use bloomery_gpu::checkpoint::saved::Spans;
 use bloomery_gpu::flash_gqa::{
-    CachePlanes, FlashGqaKernels, GqaListArgs, GqaSelArgs, HEAD_256, KvAppendQ8Args,
-    listed_partials_ms_len, listed_partials_v_len_256,
+    CachePlanes, FlashGqaKernels, GqaListArgs, GqaSelArgs, HEAD_256, KvAppendQ8Args, PACK_16,
+    PACK_16X2, listed_partials_ms_len, listed_partials_v_len_256,
 };
 use bloomery_gpu::indexer::TopkArgs;
 use bloomery_gpu::indexer_fp8::{
-    HEADS_M5, IndexerFp8Kernels, IndexerFp8Scratch, KEY_WORDS_M5, KeyAppendFp8Args, ScoreFp8Args,
+    HEADS_M5, HEADS_M5X2, IndexerFp8Kernels, IndexerFp8Scratch, KEY_WORDS_M5, KeyAppendFp8Args,
+    ScoreFp8Args,
 };
 use bloomery_gpu::rope_neox::q8_plane_lens;
 use bloomery_gpu::weights::Weights;
@@ -55,8 +56,11 @@ const WHAT: &str = "mistral5::Mixers";
 
 /// The indexer's head width (`index_head_dim`).
 pub const INDEX_DIM: usize = 128;
-/// The attention's query heads (16 of [`HEAD_256`] on one key/value head).
-pub const ATTN_HEADS: usize = 16;
+/// The attention's query heads the card runs, of [`HEAD_256`] on one key/value head: the Nano's and
+/// the Flash's ([`FlashGqaKernels::enqueue_pass_256_p16_sel`]).
+pub const ATTN_HEADS: [usize; 2] = [PACK_16, PACK_16X2];
+/// The indexer's heads the card runs, of [`INDEX_DIM`].
+pub const INDEX_HEADS: [usize; 2] = [HEADS_M5, HEADS_M5X2];
 /// The GDP short convolution's taps the card's ring holds.
 pub const CONV_TAPS: usize = 4;
 
@@ -87,6 +91,12 @@ pub struct Dims {
     pub gdp: GdpShape,
     /// The GDP gated norm's epsilon.
     pub gdp_eps: f32,
+    /// The least a GDP head's log decay is, where the header names a floor.
+    pub gdp_floor: Option<f32>,
+    /// The attention's query heads, one of [`ATTN_HEADS`].
+    pub attn_heads: usize,
+    /// The indexer's heads, one of [`INDEX_HEADS`].
+    pub index_heads: usize,
     /// The indexer's LayerNorm epsilon.
     pub index_eps: f32,
     /// The indexer's `top_k`.
@@ -427,7 +437,16 @@ impl Mixers {
                 ),
             ));
         }
-        let d = dims.dim;
+        let (d, ah, ih) = (dims.dim, dims.attn_heads, dims.index_heads);
+        if !ATTN_HEADS.contains(&ah) || !INDEX_HEADS.contains(&ih) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{ah} query heads and {ih} index heads; the card runs {ATTN_HEADS:?} and \
+                     {INDEX_HEADS:?}"
+                ),
+            ));
+        }
         let stream = gpu.stream();
         let (q_len, d_len) = q8_plane_lens(HEAD_256, 1, ctx);
         let mut out = Vec::with_capacity(layers.len());
@@ -489,7 +508,7 @@ impl Mixers {
             });
         }
         let width = dims.top_k.next_multiple_of(64);
-        let qkv_w = (ATTN_HEADS + 2) * HEAD_256;
+        let qkv_w = (ah + 2) * HEAD_256;
         let rows = |n: usize| zeros(gpu, cap * n);
         // A model with no attention block keeps one-row stand-ins for the attention scratch.
         let (acap, actx) = if any_attn { (cap, ctx) } else { (1, 1) };
@@ -502,18 +521,18 @@ impl Mixers {
             o: zeros(gpu, gcap * g.out_width())?,
             yg: zeros(gpu, gcap * g.out_width())?,
             lnq: zeros(gpu, acap * d)?,
-            ikw: zeros(gpu, acap * (INDEX_DIM + HEADS_M5))?,
-            iq: zeros(gpu, acap * HEADS_M5 * INDEX_DIM)?,
-            q: zeros(gpu, acap * ATTN_HEADS * HEAD_256)?,
+            ikw: zeros(gpu, acap * (INDEX_DIM + ih))?,
+            iq: zeros(gpu, acap * ih * INDEX_DIM)?,
+            q: zeros(gpu, acap * ah * HEAD_256)?,
             k: zeros(gpu, acap * HEAD_256)?,
             v: zeros(gpu, acap * HEAD_256)?,
             ik: zeros(gpu, acap * INDEX_DIM)?,
-            iw: zeros(gpu, acap * HEADS_M5)?,
+            iw: zeros(gpu, acap * ih)?,
             list: DeviceBuffer::zeroed(stream, acap * width)?,
-            ix: IndexerFp8Scratch::new(stream, acap, actx)?,
-            part_v: zeros(gpu, listed_partials_v_len_256(acap, ATTN_HEADS, width))?,
-            part_ms: zeros(gpu, listed_partials_ms_len(acap, ATTN_HEADS, width))?,
-            att: zeros(gpu, acap * ATTN_HEADS * HEAD_256)?,
+            ix: IndexerFp8Scratch::new(stream, ih, acap, actx)?,
+            part_v: zeros(gpu, listed_partials_v_len_256(acap, ah, width))?,
+            part_ms: zeros(gpu, listed_partials_ms_len(acap, ah, width))?,
+            att: zeros(gpu, acap * ah * HEAD_256)?,
         };
         let at = WordsAt { cap };
         let mut words = vec![0u32; at.total()];
@@ -528,7 +547,7 @@ impl Mixers {
             layers: out,
             k: Kernels {
                 gdp: GdpKernels::load(ctx_dev)?,
-                ix: IndexerFp8Kernels::load(ctx_dev, HEADS_M5, INDEX_DIM)?,
+                ix: IndexerFp8Kernels::load(ctx_dev, ih, INDEX_DIM)?,
                 fl: FlashGqaKernels::load(ctx_dev)?,
             },
             s,
@@ -861,7 +880,7 @@ impl Mixers {
                 conv_w: &l.conv_w,
                 dt_bias: &l.dt_bias,
                 ssm_a: &l.ssm_a,
-                floor: None,
+                floor: self.dims.gdp_floor,
                 pos: &pos,
                 fault,
                 qkv: &mut s.qkv,
@@ -906,7 +925,7 @@ impl Mixers {
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let (gpu, stream, m) = (cx.gpu, cx.stream, cx.m);
-        let d = self.dims.dim;
+        let (d, ah, ih) = (self.dims.dim, self.dims.attn_heads, self.dims.index_heads);
         let fault = gpu.layer_sink(b)?;
         let Some(Some(Layer::Attn(l))) = self.layers.get_mut(b) else {
             return Err(GpuError::shape(
@@ -932,9 +951,9 @@ impl Mixers {
             .enqueue_on((gpu, stream), (w, &l.ikw), x, m, &mut s.ikw)?;
         cx.lin
             .enqueue_on((gpu, stream), (w, &l.wq_b), &s.lnq, m, &mut s.iq)?;
-        let qw = ATTN_HEADS * HEAD_256;
+        let qw = ah * HEAD_256;
         let qkv_w = qw + 2 * HEAD_256;
-        let ikw_w = INDEX_DIM + HEADS_M5;
+        let ikw_w = INDEX_DIM + ih;
         // The joined rows' parts: windows at one row, strided copies past it.
         let cut = |src: &DeviceBuffer<f32>,
                    (src_w, off, n): (usize, usize, usize),
@@ -958,7 +977,7 @@ impl Mixers {
             cut(&s.proj, (qkv_w, qw, HEAD_256), &mut s.k)?;
             cut(&s.proj, (qkv_w, qw + HEAD_256, HEAD_256), &mut s.v)?;
             cut(&s.ikw, (ikw_w, 0, INDEX_DIM), &mut s.ik)?;
-            cut(&s.ikw, (ikw_w, INDEX_DIM, HEADS_M5), &mut s.iw)?;
+            cut(&s.ikw, (ikw_w, INDEX_DIM, ih), &mut s.iw)?;
         }
         fn win(buf: &DeviceBuffer<f32>, off: usize, n: usize) -> Result<Window<'_, f32>, GpuError> {
             Window::<f32>::of(buf, off * 4, n)
@@ -967,7 +986,7 @@ impl Mixers {
         let k_one = win(&s.proj, qw, if one { HEAD_256 } else { 1 })?;
         let v_one = win(&s.proj, qw + HEAD_256, if one { HEAD_256 } else { 1 })?;
         let ik_one = win(&s.ikw, 0, if one { INDEX_DIM } else { 1 })?;
-        let iw_one = win(&s.ikw, INDEX_DIM, if one { HEADS_M5 } else { 1 })?;
+        let iw_one = win(&s.ikw, INDEX_DIM, if one { ih } else { 1 })?;
         let [q, k, v, ik, iw]: [&DeviceBuffer<f32>; 5] = if one {
             [&*q_one, &*k_one, &*v_one, &*ik_one, &*iw_one]
         } else {
@@ -1062,7 +1081,7 @@ impl Mixers {
                 part_ms: &mut s.part_ms,
                 gate: None,
             },
-            ATTN_HEADS,
+            ah,
         )?;
         cx.lin.enqueue_on((gpu, stream), (w, &l.wo), &s.att, m, y)
     }

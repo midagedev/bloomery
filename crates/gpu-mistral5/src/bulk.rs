@@ -54,13 +54,16 @@ use crate::moe::{N_EXPERT, N_USED};
 
 const WHAT: &str = "mistral5 bulk prompt";
 
+/// Rows of a full pass's chunk.
+const CHUNK: usize = 4032;
+
 /// The bulk prompt's limits on this family: a chunk's routed slots fill one route table, five
 /// chunks of 4,032 rows fill a pass, chunks are cut at multiples of 192 rows (10 slots a row: whole
 /// tiles of 64 slots), and the shortest pass is where the copies its rows need still end under the
 /// small passes.
 pub const BULK_LIMITS: BulkLimits = BulkLimits {
     chunk_rows: GEMM_MAX_SLOTS / N_USED,
-    pass_rows: 5 * 4032,
+    pass_rows: 5 * CHUNK,
     grain: 192,
     least: 768,
 };
@@ -70,6 +73,9 @@ pub const BULK_LIMITS: BulkLimits = BulkLimits {
 ///
 /// [`HostRun::widen_union`]: bloomery_gpu::host::run::HostRun::widen_union
 const SHARE_SLOTS: usize = 2;
+
+/// The bytes of the Nano's expert, which [`SHARE_PRICES`] and [`PART`] are stated for.
+const NANO_EXPERT: usize = 3_342_336;
 
 /// What the split of a pass's host experts prices them at. [derived] the lane's 27.9 GB/s; a host
 /// expert's 3.34 MB beside the lane's three passes over the same DRAM, 60 us, or 6.8 us a row at
@@ -88,10 +94,50 @@ const SHARE_PRICES: Constants = Constants {
     top_k: N_USED,
 };
 
-/// The most experts a copy holds, and the copies the ring holds: a block's experts pass in parts,
-/// each read by every chunk as soon as it has landed.
+/// [`SHARE_PRICES`] for experts of `expert` bytes: the host's terms are passes over an expert's weights, so they grow with it.
+fn share_prices(expert: usize) -> Constants {
+    let x = expert as f64 / NANO_EXPERT as f64;
+    Constants {
+        host_us_per_col: SHARE_PRICES.host_us_per_col * x,
+        host_us_fixed: SHARE_PRICES.host_us_fixed * x,
+        ..SHARE_PRICES
+    }
+}
+
+/// The most experts a copy holds, the bytes it holds at most, and the copies the ring holds: a block's experts pass in
+/// parts, each read by every chunk as soon as it has landed. The bytes are 64 of the Nano's experts (3.34 MB each); of the
+/// Flash's (11.70 MB) a copy holds 18, or the ring alone would borrow 2.2 GB.
 const PART: usize = 64;
+const PART_BYTES: usize = PART * NANO_EXPERT;
 const PARTS: usize = 3;
+
+/// Experts of `expert` bytes a copy holds, two at least: a lone expert is copied as two ([`copy_of`]), so a copy's room
+/// holds two.
+fn part_of(expert: usize) -> usize {
+    (PART_BYTES / expert.max(1)).clamp(2, PART)
+}
+
+/// Why a load runs no bulk pass where its stacks lend less than the pass borrows.
+const NO_ROOM: &str = "too few experts on the card to lend a pass its room";
+
+/// The limits to try where the card's experts cannot lend `l` its room: a pass of one chunk fewer while it takes more
+/// than one, then a chunk, and so the pass, `grain` rows shorter, down to the least pass worth running. A chunk is the
+/// rows [`runtime::bulk::passes`] cuts, `chunk_rows` in whole grains. `None` where the next chunk would be shorter than
+/// the least pass: the load runs no bulk pass.
+fn narrower(l: BulkLimits) -> Option<BulkLimits> {
+    let grain = l.grain.clamp(1, l.chunk_rows.max(1));
+    let chunk = l.chunk_rows / grain * grain;
+    if l.pass_rows > chunk {
+        let pass_rows = (l.pass_rows - 1) / chunk * chunk;
+        return Some(BulkLimits { pass_rows, ..l });
+    }
+    let next = chunk.checked_sub(grain)?;
+    (next >= l.least).then_some(BulkLimits {
+        chunk_rows: next,
+        pass_rows: next,
+        ..l
+    })
+}
 
 /// The alignment slack of a room's views, past what their own counts hold.
 const SLACK: usize = 64 * 256;
@@ -100,6 +146,8 @@ const SLACK: usize = 64 * 256;
 /// ([`BulkHost`]).
 pub(crate) struct Bulk {
     limits: BulkLimits,
+    /// The most experts a copy holds ([`part_of`]).
+    part: usize,
     widths: BulkWidths,
     tile: BulkKernels,
     lin: Lin,
@@ -264,7 +312,7 @@ impl Bulk {
         w: &Weights,
         body: &Body,
         placed: &PlacedHost,
-        limits: BulkLimits,
+        (limits, part): (BulkLimits, Option<usize>),
     ) -> Result<Result<(Bulk, BulkHost), &'static str>, GpuError> {
         let blocks = body.walk.len();
         let Some(tile) = BulkKernels::load(gpu.context())? else {
@@ -287,6 +335,12 @@ impl Bulk {
         if !body.prog.bulk_runs(w) {
             return Ok(Err("the card's experts are not MXFP4 file blocks"));
         }
+        if part.is_some_and(|p| p < 2) {
+            return Err(GpuError::shape(
+                WHAT,
+                "copies of fewer than two experts: a lone expert is copied as two",
+            ));
+        }
         if limits.chunk_rows == 0 || limits.chunk_rows * N_USED > GEMM_MAX_SLOTS {
             return Err(GpuError::shape(
                 WHAT,
@@ -308,10 +362,12 @@ impl Bulk {
                     .to_vec(),
             })
             .collect();
-        let need = need(body, |b| source.part_bytes(b), (&widest, &widths));
+        let expert = expert_bytes(body, |b| source.part_bytes(b));
+        let part = part.unwrap_or_else(|| part_of(expert));
+        let need = need(body, |b| source.part_bytes(b), (part, &widest, &widths));
         let loan = Loan::new(gpu.stream(), w, &lenders, |l| source.part_bytes(l), need)?;
         let Some(loan) = loan else {
-            return Ok(Err("too few experts on the card to lend a pass its room"));
+            return Ok(Err(NO_ROOM));
         };
         let lane = BulkLane::new(
             gpu.context(),
@@ -324,16 +380,17 @@ impl Bulk {
             hidden: body.prog.latent(),
             used: N_USED,
             experts: N_EXPERT,
-            part: PART,
+            part,
         };
         let stream = gpu.stream();
         let words = WordsAt {
             cap: limits.pass_rows,
         }
         .total();
-        let maps = blocks * (1 + N_EXPERT.div_ceil(PART)) * N_EXPERT;
+        let maps = blocks * (1 + N_EXPERT.div_ceil(part)) * N_EXPERT;
         let bulk = Bulk {
             limits,
+            part,
             widths,
             tile,
             lin: Lin::new(gpu, limits.chunk_rows)?,
@@ -348,7 +405,7 @@ impl Bulk {
             share: BulkShare::new(
                 gpu,
                 share,
-                SHARE_PRICES,
+                share_prices(expert),
                 (limits.chunk_rows, widest.chunks()),
             )?,
             held: None,
@@ -410,7 +467,7 @@ impl Bulk {
         room: &mut Rooms,
         shape: &BulkPass,
     ) -> Result<(Ring, Views), GpuError> {
-        let segment = segment_bytes(body, |b| lane.part_bytes(b));
+        let segment = segment_bytes(body, |b| lane.part_bytes(b), self.part);
         let segs = (0..PARTS)
             .map(|_| Segment::new(gpu.context(), room.take::<u32>(segment.div_ceil(4))?))
             .collect::<Result<Vec<_>, _>>()?;
@@ -445,7 +502,7 @@ impl Bulk {
     ) -> Result<(), GpuError> {
         // What a refused call left down.
         self.share.abandon();
-        let items = lent_copies(body, placed, &host.loan);
+        let items = lent_copies(body, placed, &host.loan, self.part);
         self.stage_places(gpu, (body, placed, &host.loan), &items)?;
         let (ring, mut v) = self.cut(gpu, (body, &host.lane), &mut room, &shapes[0])?;
         let mut feed = Feed {
@@ -692,8 +749,8 @@ fn failed(gpu: &Gpu, lane: &BulkLane, e: GpuError) -> GpuError {
     }
 }
 
-/// Every `E` block's experts under the loan, in block order, as copies of at most [`PART`].
-fn lent_copies(body: &Body, placed: &PlacedHost, loan: &Loan) -> Vec<Lent> {
+/// Every `E` block's experts under the loan, in block order, as copies of at most `part`.
+fn lent_copies(body: &Body, placed: &PlacedHost, loan: &Loan, part: usize) -> Vec<Lent> {
     let slots = placed.shell.hybrid.slots();
     let mut out = Vec::new();
     for b in (0..body.walk.len()).filter(|&b| body.walk[b].moe) {
@@ -703,7 +760,7 @@ fn lent_copies(body: &Body, placed: &PlacedHost, loan: &Loan) -> Vec<Lent> {
                 _ => false,
             })
             .collect();
-        out.extend(ids.chunks(PART).map(|ids| Lent {
+        out.extend(ids.chunks(part).map(|ids| Lent {
             block: b,
             ids: copy_of(ids),
         }));
@@ -711,26 +768,35 @@ fn lent_copies(body: &Body, placed: &PlacedHost, loan: &Loan) -> Vec<Lent> {
     out
 }
 
-/// The bytes of a segment that holds [`PART`] experts of any `E` block, whose parts take
-/// `parts(b)` bytes an expert.
-fn segment_bytes<'a>(body: &Body, parts: impl Fn(usize) -> &'a [usize]) -> usize {
+/// The bytes of the largest expert of an `E` block, whose parts take `parts(b)` bytes.
+fn expert_bytes<'a>(body: &Body, parts: impl Fn(usize) -> &'a [usize]) -> usize {
     (0..body.walk.len())
         .filter(|&b| body.walk[b].moe)
-        .map(|b| Segment::bytes_of(parts(b), PART))
+        .map(|b| parts(b).iter().sum())
+        .max()
+        .unwrap_or(0)
+}
+
+/// The bytes of a segment that holds `part` experts of any `E` block, whose parts take
+/// `parts(b)` bytes an expert.
+fn segment_bytes<'a>(body: &Body, parts: impl Fn(usize) -> &'a [usize], part: usize) -> usize {
+    (0..body.walk.len())
+        .filter(|&b| body.walk[b].moe)
+        .map(|b| Segment::bytes_of(parts(b), part))
         .max()
         .unwrap_or(0)
         .max(4)
 }
 
-/// The card bytes a pass of `shape` borrows: the ring's segments, the carries, the routed rows and
+/// The card bytes a pass of `shape` borrows with copies of `part` experts: the ring's segments, the carries, the routed rows and
 /// one chunk's scratch.
 fn need<'a>(
     body: &Body,
     parts: impl Fn(usize) -> &'a [usize],
-    (shape, widths): (&BulkPass, &BulkWidths),
+    (part, shape, widths): (usize, &BulkPass, &BulkWidths),
 ) -> usize {
     let row = Carry::row_bytes(body.dim, body.prog.streams()) + Routed::row_bytes(widths);
-    PARTS * (segment_bytes(body, parts) + 256)
+    PARTS * (segment_bytes(body, parts, part) + 256)
         + shape.rows * row
         + shape.chunks() * 12 * 256
         + BulkRows::bytes(shape.chunk, widths)
@@ -755,7 +821,9 @@ impl Body {
     /// Whether long prompts run in bulk from here on, as `set` asks (`BLOOMERY_BULK_PROMPT`):
     /// unset, they do where the load can. The load line's words, with why. `on` where the load
     /// cannot is refused by name; unset there, or where making the buffers fails for any reason
-    /// (the line names it), every prompt runs in small passes.
+    /// (the line names it), every prompt runs in small passes. A pass is [`BULK_LIMITS`]' five chunks where the card's experts
+    /// lend them their room, the most chunks they do where not, and one shorter chunk, down to the least pass, where
+    /// they lend no full one ([`narrower`]).
     pub fn arm_bulk(
         &mut self,
         gpu: &Gpu,
@@ -766,19 +834,19 @@ impl Body {
             let _ = self.set_bulk(gpu, w, None)?;
             return Ok("bulk_prompt=off (set)".to_owned());
         }
-        let made = match self.set_bulk(gpu, w, Some(BULK_LIMITS)) {
+        let made = match self.fit_bulk(gpu, w, BULK_LIMITS, None) {
             Err(e) if set.is_none() && is_card_oom(&e) => Err(format!("no memory for it: {e}")),
             Err(e) if set.is_none() => Err(e.to_string()),
             made => made?.map_err(str::to_owned),
         };
         match made {
-            Ok(()) => {
+            Ok(limits) => {
                 let (held, lent) = self.bulk_bytes();
                 let why = if set.is_some() { "set" } else { "default" };
                 Ok(format!(
                     "bulk_prompt=on ({why}) least={} pass_rows={} held_bytes={held} \
                      lent_bytes={lent}",
-                    BULK_LIMITS.least, BULK_LIMITS.pass_rows
+                    limits.least, limits.pass_rows
                 ))
             }
             Err(why) if set.is_some() => Err(GpuError::shape(
@@ -786,6 +854,29 @@ impl Body {
                 format!("BLOOMERY_BULK_PROMPT=on: {why}"),
             )),
             Err(why) => Ok(format!("bulk_prompt=off ({why})")),
+        }
+    }
+
+    /// Make the bulk prompt's buffers for passes under `from`, narrowed until the card's experts lend their room
+    /// ([`narrower`]), with copies of `part` experts (`None`, the family's own, [`part_of`]): the limits they were made
+    /// for, or why there are none.
+    pub fn fit_bulk(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        from: BulkLimits,
+        part: Option<usize>,
+    ) -> Result<Result<BulkLimits, &'static str>, GpuError> {
+        let mut limits = from;
+        loop {
+            match self.set_bulk_of(gpu, w, Some((limits, part)))? {
+                Ok(()) => return Ok(Ok(limits)),
+                Err(NO_ROOM) => match narrower(limits) {
+                    Some(l) => limits = l,
+                    None => return Ok(Err(NO_ROOM)),
+                },
+                Err(why) => return Ok(Err(why)),
+            }
         }
     }
 
@@ -797,6 +888,16 @@ impl Body {
         w: &Weights,
         limits: Option<BulkLimits>,
     ) -> Result<Result<(), &'static str>, GpuError> {
+        self.set_bulk_of(gpu, w, limits.map(|l| (l, None)))
+    }
+
+    /// [`Body::set_bulk`], with the copies' experts where given.
+    fn set_bulk_of(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        limits: Option<(BulkLimits, Option<usize>)>,
+    ) -> Result<Result<(), &'static str>, GpuError> {
         self.bulk = None;
         let Some(mut placed) = self.placed.take() else {
             return Ok(Err("every expert is on the card"));
@@ -806,10 +907,10 @@ impl Body {
                 b.settle()?;
             }
             placed.bulk = None;
-            let Some(l) = limits else {
+            let Some((l, part)) = limits else {
                 return Ok(Err("set off"));
             };
-            let made = Bulk::new(gpu, w, self, &placed, l)?;
+            let made = Bulk::new(gpu, w, self, &placed, (l, part))?;
             if made.is_ok() {
                 let run = placed.shell.hybrid.host_mut();
                 run.widen_union(l.chunk_rows, SHARE_SLOTS)?;
@@ -930,7 +1031,7 @@ impl Body {
         let bytes = need(
             self,
             |b| host.lane.part_bytes(b),
-            (&shapes[0], &bulk.widths),
+            (bulk.part, &shapes[0], &bulk.widths),
         );
         let room = host.open(machine, gpu.stream(), bytes)?;
         // Launches run from here on: the state is the call's end or a reset's.
@@ -993,7 +1094,57 @@ impl Body {
 
 #[cfg(test)]
 mod tests {
-    use super::Feed;
+    use super::{BULK_LIMITS, Feed, SHARE_PRICES, narrower, part_of, share_prices};
+
+    /// Where no room is lent, a pass loses a chunk at a time, then the one chunk shrinks by the grain to the least pass,
+    /// and there the load gives up: the sizes it tries, in order.
+    #[test]
+    fn a_pass_that_cannot_borrow_loses_chunks_then_rows_down_to_the_least() {
+        let mut l = BULK_LIMITS;
+        let mut tried = vec![(l.chunk_rows, l.pass_rows)];
+        while let Some(next) = narrower(l) {
+            l = next;
+            tried.push((l.chunk_rows, l.pass_rows));
+        }
+        // The family's chunk of 4,096 rows is cut at 4,032, the whole grains in it.
+        let chunks = [
+            (4096, 20160),
+            (4096, 16128),
+            (4096, 12096),
+            (4096, 8064),
+            (4096, 4032),
+        ];
+        let rows = (1..=17).map(|k| (4032 - 192 * k, 4032 - 192 * k));
+        assert_eq!(tried, chunks.into_iter().chain(rows).collect::<Vec<_>>());
+        assert_eq!(tried.last(), Some(&(768, 768)), "the least pass");
+        assert!(
+            tried.windows(2).all(|w| w[1].1 < w[0].1),
+            "each try is shorter"
+        );
+    }
+
+    /// A copy holds 64 of the Nano's experts, fewer of a larger one so its bytes stay under theirs, and two at least.
+    #[test]
+    fn a_copy_holds_the_nanos_bytes_at_most() {
+        assert_eq!(part_of(3_342_336), 64, "the Nano's");
+        assert_eq!(part_of(1_000_000), 64, "a smaller expert");
+        assert_eq!(part_of(11_698_176), 18, "the Flash's");
+        assert_eq!(part_of(1 << 30), 2, "a copy holds two at least");
+    }
+
+    /// The rows an expert needs before its copy is the cheaper side are the same at every size: both sides are its bytes.
+    #[test]
+    fn the_split_turns_at_the_same_rows_at_every_expert() {
+        let turn = |bytes: usize| {
+            let c = share_prices(bytes);
+            (bytes as f64 / c.lane_b_per_us - c.host_us_fixed) / c.host_us_per_col
+        };
+        assert_eq!(
+            share_prices(3_342_336).host_us_per_col,
+            SHARE_PRICES.host_us_per_col
+        );
+        assert!((turn(11_698_176) - turn(3_342_336)).abs() < 1e-9);
+    }
 
     /// A block that lent nothing stands between two that did: the copies queued ahead at its turn
     /// are the next block's alone, and the last block's turn is followed by the next pass's first.

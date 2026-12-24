@@ -100,12 +100,13 @@ pub fn trunk_stems(block: &Block) -> Vec<&'static str> {
 }
 
 /// Every stem the next-token block holds: an attention mixer and a MoE block on the one stream
-/// the draft runs, joined by [`NEXTN`].
+/// the draft runs, joined by [`NEXTN`]. `shortcut`: its routed branch has a norm of its own
+/// ([`super::hparams::Mtp::shortcut`]); without it the block holds no [`SHORTCUT_NORM`].
 #[must_use]
-pub fn nextn_stems() -> Vec<&'static str> {
+pub fn nextn_stems(shortcut: bool) -> Vec<&'static str> {
     let mut stems = vec![ATTN_NORM, FFN_NORM];
     stems.extend(DSA);
-    stems.extend(MOE);
+    stems.extend(MOE.iter().filter(|s| shortcut || **s != SHORTCUT_NORM));
     stems.extend(NEXTN);
     stems
 }
@@ -276,6 +277,9 @@ mod tests {
                 "a stem twice"
             );
         }
-        assert_eq!(nextn_stems().len(), 2 + 11 + 10 + 4);
+        assert_eq!(nextn_stems(true).len(), 2 + 11 + 10 + 4);
+        let without = nextn_stems(false);
+        assert_eq!(without.len(), 2 + 11 + 9 + 4);
+        assert!(!without.contains(&SHORTCUT_NORM));
     }
 }

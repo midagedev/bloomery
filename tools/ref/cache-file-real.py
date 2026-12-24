@@ -8,7 +8,7 @@
 
 The server is `bloomery-serve --model <seat, default qwen38> -m <model file> --ctx-size N --parallel 1 --slot-save-path <out>/save --no-keep-cache`, every
 lever unset (the serving defaults) and the one flag the routes need, --slot-save-path. --no-keep-cache turns the restart keep off
-(a stop with --slot-save-path writes restart.bcache and the next start reads it back by default): this script saves and loads its own
+(a stop with --slot-save-path writes the model's restart file and the next start reads it back by default): this script saves and loads its own
 file by name, and a kept cache of server A's stop would sit in server B's cache before its /cache/load. What the script does:
 
   server A  a document of --prompt-ids ids (default 8192) as ids, one token asked (the slot holds the document and

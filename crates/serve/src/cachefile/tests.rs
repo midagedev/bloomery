@@ -3962,3 +3962,23 @@ mod bounds;
 mod fix2;
 mod fuzz;
 mod paging;
+
+/// A config word makes another model's digest of the same files, in the form of any digest: another word or
+/// other files give another one, and the same pair the same. Mutant: the word alone hashed, which gives two
+/// models that share a word one digest.
+#[test]
+fn a_config_word_makes_the_digest_another_models() {
+    let files = identity();
+    let said = files.clone().with_config("residual_in_fp32");
+    assert_ne!(said.digest, files.digest);
+    assert!(
+        said.digest.starts_with("sha256:") && said.digest.len() == 71,
+        "{}",
+        said.digest
+    );
+    assert_eq!(said, files.clone().with_config("residual_in_fp32"));
+    assert_ne!(said.digest, files.clone().with_config("other").digest);
+    let mut twin = files;
+    twin.digest = format!("sha256:{}", "1".repeat(64));
+    assert_ne!(said.digest, twin.with_config("residual_in_fp32").digest);
+}

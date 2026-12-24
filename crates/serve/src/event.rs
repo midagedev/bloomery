@@ -168,6 +168,9 @@ pub enum Event<'a> {
         slots: u64,
         /// The placement's word, when the seat names one.
         place: Option<&'a str>,
+        /// The share of the host set the page cache held when the load's card part was over, in whole
+        /// percent; `None` where there is no host set, or the server cannot say.
+        host_resident_pct: Option<u64>,
     },
     /// The machine a `--recommend` picks for, the first line of its stream, before any hub
     /// request.
@@ -255,6 +258,7 @@ pub fn render(event: &Event<'_>) -> String {
             ctx,
             slots,
             place,
+            host_resident_pct,
         } => {
             put("event", json!("ready"));
             put("url", json!(url));
@@ -262,6 +266,7 @@ pub fn render(event: &Event<'_>) -> String {
             put("ctx", json!(ctx));
             put("slots", json!(slots));
             put("place", json!(place));
+            put("host_resident_pct", json!(host_resident_pct));
         }
         Event::Machine {
             machine,
@@ -441,10 +446,11 @@ mod tests {
             ctx: 4096,
             slots: 2,
             place: None,
+            host_resident_pct: Some(99),
         });
         assert_eq!(
             line,
-            r#"{"schema":"bloomery.event/1","event":"ready","url":"http://127.0.0.1:8080","model":"m","ctx":4096,"slots":2,"place":null}"#
+            r#"{"schema":"bloomery.event/1","event":"ready","url":"http://127.0.0.1:8080","model":"m","ctx":4096,"slots":2,"place":null,"host_resident_pct":99}"#
         );
         let line = render(&Event::Stopped {
             cause: Cause::Engine,

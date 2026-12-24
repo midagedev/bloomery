@@ -309,6 +309,19 @@ pub trait Tiered: Seat + Sized + 'static {
 
     /// The alias a file that names none serves under.
     const ALIAS: &'static str;
+
+    /// The served id of the file `inputs` were read from: [`Tiered::ALIAS`], unless the family's files are releases of
+    /// more than one size.
+    fn alias(_inputs: &PlanInputs<Self::H>) -> &'static str {
+        Self::ALIAS
+    }
+
+    /// What the config of the files `inputs` were read from sets that their bytes do not show, for a cache file's
+    /// identity ([`serve::cachefile::Identity::with_config`]); `None` where it sets nothing, the files' own.
+    fn identity_word(_inputs: &PlanInputs<Self::H>) -> Option<&'static str> {
+        None
+    }
+
     /// The seat word a foreign file's refusal names, and the files it serves.
     const FAMILY: &'static str;
     const SERVES: &'static str;
@@ -946,14 +959,14 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     }
     // A model that carries no template is served the seat's own where it has one.
     let own = S::TEMPLATE.map(|t| gguf::Value::String(t.to_owned()));
+    let mut inputs = S::read(&split)?;
     let chat = ChatSurface::read(
         &path,
         split.value("tokenizer.chat_template").or(own.as_ref()),
         split.value("general.name"),
         a.template_file.path(),
-        S::ALIAS,
+        S::alias(&inputs),
     )?;
-    let mut inputs = S::read(&split)?;
     S::unset_draft_slots(a.parallel, a.auto.is_some());
     S::configure_flags(&mut inputs, &flags, levers.prefill_group())?;
     if let Some(ctx) = a.ctx {
@@ -1337,13 +1350,17 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             let shards: Vec<PathBuf> = (0..split.shard_count())
                 .filter_map(|i| split.shard_path(i).map(Path::to_path_buf))
                 .collect();
-            Some(bloomery_gpu_gates::bind::cache_identity(
+            let identity = bloomery_gpu_gates::bind::cache_identity(
                 S::FAMILY,
                 &shards,
                 &model,
                 (inputs.spec.vocab as u64, slot_ctx as u64),
                 format,
-            )?)
+            )?;
+            Some(match S::identity_word(&inputs) {
+                Some(word) => identity.with_config(word),
+                None => identity,
+            })
         }
         None => None,
     };

@@ -169,7 +169,7 @@ CASES = [
     ("the effort as a template kwarg", {"messages": [{"content": "Hi", "role": "user"}],
                                         "chat_template_kwargs": {"reasoning_effort": "medium"}}),
     ("an effort the template does not know is refused", {"messages": [{"content": "Hi", "role": "user"}],
-                                                          "reasoning_effort": "max"}),
+                                                          "chat_template_kwargs": {"reasoning_effort": "loud"}}),
     ("the date and the cutoff as template kwargs", {"messages": [{"content": "Hi", "role": "user"}],
                                                     "chat_template_kwargs": {"current_date": "2026-10-23",
                                                                              "cutoff_date": "2025-12-01"}}),

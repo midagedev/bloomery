@@ -1,4 +1,4 @@
-//! The whole `mistral5` host forward: Mistral 5 Nano ("NemoChonk") from a model file's tensors to logits, in f32, one token at a
+//! The whole `mistral5` host forward: a Mistral 5 ("NemoChonk") model from a model file's tensors to logits, in f32, one token at a
 //! time or as a prompt pass. It is the in-repo oracle a card body is gated against: it composes the owners of the pieces
 //! ([`super::wide`], [`super::block`], [`super::gdp`], [`super::attn`], [`super::moe`]) and adds nothing to their math.
 //!
@@ -26,9 +26,9 @@
 //!
 //! # Precision
 //!
-//! Nano's params name no `residual_in_fp32` and the reference defaults it to False, so its streams are bf16: [`Options::residual`]
-//! is [`Precision::Bf16Served`] by default ([`wide`] states the rounding points) and [`Precision::F32`] is the other reading: the
-//! reference's torch branch, which rounds nowhere. A tap set made with the oracle's `--streams fp32` is not that arithmetic: it keeps
+//! The header's `residual.fp32` (`params.json` `residual_in_fp32`, which the reference defaults to False) says where the streams
+//! round, and [`Options::residual`] overrides it: [`Precision::Bf16Served`] ([`wide`] states the rounding points) for bf16 streams,
+//! [`Precision::F32`] for f32 ones: the reference's torch branch, which rounds nowhere. A tap set made with the oracle's `--streams fp32` is not that arithmetic: it keeps
 //! bf16 weights and still rounds the read's mix and normed output to bf16 (`tools/ref/mistral5/dump_taps.py` `wide_read`), so a gate
 //! that runs [`Precision::F32`] on such taps meets those two roundings in its bands. Everything inside a sublayer is f32 with
 //! f64-accumulated dots, as the owners state; none of
@@ -54,10 +54,10 @@ use super::block::{
 };
 use super::gdp::{self, GdpError};
 use super::hparams::Hparams;
-use super::moe::{self, BiasSpace, FfnWeights, MoeSpec, RoutedWeights};
+use super::moe::{self, FfnWeights, MoeSpec, RoutedWeights};
 use super::names;
 use super::spec::{Block, Ffn, Mixer};
-use super::wide::{Precision, Reader, RefError, WideSpec, Writer, sigmoid};
+use super::wide::{Precision, Reader, RefError, WideSpec, Writer};
 use crate::part::{Part, Planned, Source, Take};
 
 // ------------------------------------------------------------------------------------------------ the pool
@@ -408,19 +408,11 @@ struct BlockW<'s> {
 }
 
 /// What the forward varies: where the residual rounds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
-    /// The residual streams' rounding ([`wide`]): [`Precision::Bf16Served`] is the reference's default for a config that names no
-    /// `residual_in_fp32`, which is Nano's.
-    pub residual: Precision,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Options {
-            residual: Precision::Bf16Served,
-        }
-    }
+    /// The residual streams' rounding ([`wide`]) in the place of the header's: without it, `residual.fp32` is [`Precision::F32`]
+    /// and a header that does not set it [`Precision::Bf16Served`], as the reference reads a config with no `residual_in_fp32`.
+    pub residual: Option<Precision>,
 }
 
 /// The model: the header's values and the weights as the owners take them. Immutable; every sequence's state is a [`Session`].
@@ -470,7 +462,7 @@ impl<'s> Model<'s> {
             steps: hp.gdp.steps,
             conv_taps: hp.gdp.conv_kernel,
             norm_eps: hp.rms_eps,
-            decay_floor: None,
+            decay_floor: hp.gdp.decay_floor,
         })
         .map_err(|e| ForwardError::Unsupported(e.to_string()))?;
 
@@ -679,7 +671,11 @@ impl<'s> Model<'s> {
             streams: self.hp.wide.streams,
             norm_eps: self.hp.rms_eps,
             max_forget: self.hp.wide.max_forget,
-            precision: self.options.residual,
+            precision: self.options.residual.unwrap_or(if self.hp.wide.fp32 {
+                Precision::F32
+            } else {
+                Precision::Bf16Served
+            }),
         }
     }
 
@@ -693,7 +689,7 @@ impl<'s> Model<'s> {
             routed_scale: self.hp.moe.routed_scale,
             clamp_scale: self.hp.clamp_scale,
             norm_eps: self.hp.rms_eps,
-            bias_space: BiasSpace::Score,
+            bias_space: self.hp.moe.bias_space,
         }
     }
 
@@ -908,7 +904,7 @@ pub struct Out {
 
 /// The key of the last pick less the best key outside the picks.
 fn margin(spec: &MoeSpec, logits: &[f32], biases: &[f32], ids: &[u32]) -> f32 {
-    let key = |e: usize| sigmoid(logits[e]) + biases[e];
+    let key = |e: usize| spec.bias_space.key(logits[e], biases[e]);
     let last = ids.last().map_or(0.0, |&e| key(e as usize));
     let best_out = (0..spec.n_experts)
         .filter(|e| !ids.contains(&(*e as u32)))
@@ -1310,6 +1306,7 @@ impl fmt::Debug for Model<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::hparams::{Attn, Gdp, Indexer, Moe, Wide};
+    use super::super::moe::BiasSpace;
     use super::super::spec::Layout;
     use super::*;
     use gguf::TensorInfo;
@@ -1333,6 +1330,7 @@ mod tests {
                 v_dim: 4,
                 conv_kernel: 4,
                 steps: 3,
+                decay_floor: None,
             },
             attn: Attn {
                 n_head: 2,
@@ -1356,10 +1354,12 @@ mod tests {
                 latent: 32,
                 shared_ff: 64,
                 routed_scale: 3.16,
+                bias_space: BiasSpace::Score,
             },
             wide: Wide {
                 streams: 3,
                 max_forget: 0.1,
+                fp32: false,
             },
             logits_fp32: true,
             mtp: None,
@@ -1462,7 +1462,7 @@ mod tests {
         for options in [
             Options::default(),
             Options {
-                residual: Precision::F32,
+                residual: Some(Precision::F32),
             },
         ] {
             let m = model(options);
@@ -1495,6 +1495,33 @@ mod tests {
             assert_eq!(pass.final_hidden.len(), d);
             assert_eq!(pass.logits.len(), 40);
         }
+    }
+
+    /// The header's bias space and decay floor reach the router and the delta-product mixers: the same weights pick by the
+    /// key of the space named (each margin the gap of that key, so not negative), and a floor above a head's log decay moves
+    /// the first mixer's update where one far below it moves nothing. Mutants: the space fixed to the score in `Model::moe`
+    /// leaves the picks equal; the floor left out of `Model::bind` leaves the update equal.
+    #[test]
+    fn the_bias_space_and_the_decay_floor_are_the_headers() {
+        let run = |edit: &dyn Fn(&mut Hparams)| {
+            let mut hp = tiny();
+            let made = Made::new(&hp, 0x9E37_79B9_7F4A_7C15);
+            edit(&mut hp);
+            let m = Model::bind(hp, &made, Options::default()).unwrap();
+            let out = m.pass(&mut m.new_session(), &IDS, ALL).unwrap();
+            out.taps.unwrap()
+        };
+        let score = run(&|_| {});
+        let logit = run(&|hp| hp.moe.bias_space = BiasSpace::Logit);
+        let ids = |t: &Taps| -> Vec<Vec<u32>> {
+            t.router[0].rows.iter().map(|r| r.ids.clone()).collect()
+        };
+        assert_ne!(ids(&score), ids(&logit));
+        assert!(logit.router[0].rows.iter().all(|r| r.margin >= 0.0));
+        let far = run(&|hp| hp.gdp.decay_floor = Some(-20.0));
+        let near = run(&|hp| hp.gdp.decay_floor = Some(-1e-3));
+        assert_eq!(score.update[0], far.update[0]);
+        assert_ne!(score.update[0], near.update[0]);
     }
 
     /// The taps are the oracle's layout: one entry per sublayer of the pattern, the router's rows at the `E` sublayer, picks
@@ -1668,8 +1695,12 @@ mod tests {
     fn the_residual_precision_is_an_option() {
         let served = model(Options::default());
         let exact = model(Options {
-            residual: Precision::F32,
+            residual: Some(Precision::F32),
         });
+        let mut hp = tiny();
+        hp.wide.fp32 = true;
+        let made = Made::new(&hp, 0x9E37_79B9_7F4A_7C15);
+        let by_header = Model::bind(hp, &made, Options::default()).unwrap();
         let a = served
             .pass(&mut served.new_session(), &IDS, Capture::default())
             .unwrap();
@@ -1681,6 +1712,13 @@ mod tests {
             .unwrap();
         assert_eq!(a.logits, a2.logits);
         assert_ne!(a.logits, b.logits);
+        let c = by_header
+            .pass(&mut by_header.new_session(), &IDS, Capture::default())
+            .unwrap();
+        assert_eq!(
+            b.logits, c.logits,
+            "the header's f32 streams are the option's"
+        );
         let worst = a
             .logits
             .iter()

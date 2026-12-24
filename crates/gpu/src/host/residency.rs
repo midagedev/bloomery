@@ -17,6 +17,8 @@ use model::r8file::{HostR8, R8Source};
 /// its owner keeps the split's mappings alive longer.
 pub struct HostResidency {
     set: HostSet,
+    /// The sidecar's answer the set was made beside, which a count of its pages reads it through again.
+    r8: HostR8,
     populate: Option<Walk>,
     lock: Option<HostLock>,
     arena: ArenaGrant,
@@ -83,6 +85,7 @@ impl HostResidency {
             .map_err(|e| GpuError::plan(WHAT, e))?;
         Ok(HostResidency {
             set,
+            r8,
             populate,
             lock,
             arena: ArenaGrant::whole(plan.host.nvme_arena_bytes),
@@ -103,6 +106,17 @@ impl HostResidency {
     #[must_use]
     pub fn set(&self) -> &HostSet {
         &self.set
+    }
+
+    /// The set's pages and how many of them the page cache holds now ([`HostSet::resident_total`]), over
+    /// `split`, the split the set was made from; `None` for an empty set, refused by name where the answer
+    /// would not be the truth.
+    pub fn resident_total(&self, split: &Split) -> Result<Option<(u64, u64)>, GpuError> {
+        const WHAT: &str = "HostResidency::resident_total";
+        let src = R8Source::of(split, &self.r8)?;
+        self.set
+            .resident_total(src)
+            .map_err(|e| GpuError::plan(WHAT, e))
     }
 
     /// The populate walk; `None` with `BLOOMERY_HOST_POPULATE=0`.
