@@ -749,8 +749,11 @@ mod gate {
     ) -> Result<bool, GateError> {
         let fixed: &[_] = &[(bloomery_levers::MTP_WIDTH, "fixed")];
         let mut answers = Vec::new();
-        for (name, (beside, floor)) in [("bare-off", plain), ("bare-block", block)] {
-            let (mut s, d) = start(c, (dir, name), beside, ("1", Some(floor)), (fixed, &[]))?;
+        // The width is a draft's: a server with none refuses the word.
+        for (name, (beside, floor), env) in
+            [("bare-off", plain, &[][..]), ("bare-block", block, fixed)]
+        {
+            let (mut s, d) = start(c, (dir, name), beside, ("1", Some(floor)), (env, &[]))?;
             let err_log = d.join("server.err");
             let addr = s.address(&err_log, LISTEN_POLLS, Duration::from_secs(1))?;
             let load = server_log(&err_log, c.kinds)?.one(c.load)?;
