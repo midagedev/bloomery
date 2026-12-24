@@ -345,7 +345,13 @@ impl Sampler {
         }
         if k > 0 && k < row.len() {
             top_k(&mut self.cand, row, k);
+        } else if let Some(id) = (p.min_p <= 0.0 && row.len() >= 4 * HEAD)
+            .then(|| draw_head(&mut self.cand, &mut self.cum, &mut self.rng, row, p))
+            .flatten()
+        {
+            return id;
         } else {
+            self.cand.clear();
             self.cand.extend(ids(row).map(|(id, v)| Candidate {
                 id,
                 logit: sanitize(v),
@@ -412,7 +418,8 @@ impl Sampler {
 
     /// The candidates the last [`sample`](Self::sample) drew from, best first
     /// (logit descending, id ascending). After a greedy call this is the one
-    /// token it chose.
+    /// token it chose; of a long row that nothing cuts, the best 1024 when the
+    /// draw fell among them.
     #[must_use]
     pub fn candidates(&self) -> &[Candidate] {
         &self.cand
@@ -577,6 +584,63 @@ impl Sampler {
 
 /// Rows are cut here: ids stop at `u32::MAX`.
 const ID_SPAN: usize = (u32::MAX as usize).saturating_add(1);
+
+/// The best candidates [`draw_head`] sorts of a row no top-k cuts.
+const HEAD: usize = 1024;
+
+/// The draw over a whole row that neither top-k nor min-p cuts, from its [`HEAD`] best alone: the
+/// id the full sort's draw gives, or `None`, nothing drawn, when the normalizer's bounds
+/// ([`norm`]) cannot place top-p's cut or the draw inside the head. `cand` is left the sorted
+/// head, or top-p's cut of it.
+#[inline(never)]
+fn draw_head(
+    cand: &mut Vec<Candidate>,
+    cum: &mut Vec<f64>,
+    rng: &mut Xoshiro256,
+    row: &[f32],
+    p: SamplerParams,
+) -> Option<u32> {
+    top_k(cand, row, HEAD);
+    let max = cand[0].logit;
+    if !max.is_finite() {
+        return None;
+    }
+    let inv_t = 1.0 / f64::from(p.temperature);
+    let whole = p.top_p >= 1.0;
+    if !whole {
+        let norm = norm::Bracket::of_row(row, max, 1.0);
+        let keep = norm::keep_bracketed(cand, max, f64::from(p.top_p), norm)?;
+        if keep == HEAD {
+            return None;
+        }
+        cand.truncate(keep);
+        if keep == 1 {
+            return Some(cand[0].id);
+        }
+    }
+    cum.clear();
+    let mut total = 0.0;
+    for c in &*cand {
+        total += weight(c.logit, max, inv_t);
+        cum.push(total);
+    }
+    let (lo, hi) = if whole {
+        norm::Bracket::of_row(row, max, inv_t).bounds()
+    } else {
+        (total, total)
+    };
+    // The full sort's running sums open on `cum`, and its total lies in `lo..=hi`: a draw both
+    // ends place at one index is that index.
+    let mut next = rng.clone();
+    let r = next.next_f64();
+    let at = |norm: f64| cum.partition_point(|&c| c <= r * norm);
+    let i = at(lo);
+    if i != at(hi) || (whole && i == HEAD) {
+        return None;
+    }
+    *rng = next;
+    Some(cand[i.min(cand.len() - 1)].id)
+}
 
 /// Logits per reject test of the top-k scan.
 const LANES: usize = 16;
