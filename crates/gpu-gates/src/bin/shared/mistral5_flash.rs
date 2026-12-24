@@ -18,7 +18,9 @@
 //! - `draft`: a load with half the experts on the host and the next-token block armed: its greedy windows' ids are the plain
 //!   walk's and the step after them bit for bit (the block loads and runs without the shortcut; `gate_mistral5_block` holds its
 //!   routed input);
-//! - `singles`: one-id prompts on that load, the host's routes forced: what each `E` sublayer wrote and the logits in the
+//! - `singles`: one-id prompts on that load, each first on the card's own routes, its picks of the `E` blocks held to the
+//!   host's on the rows above the noise, in block order up to the first set that differs (mutant: the router launched before
+//!   the boundary that writes its row); then with the host's routes forced: what each `E` sublayer wrote and the logits in the
 //!   forced arm's bands of the host's, the logits over the head the load stores (it rounds the file's BF16 head to MXFP8, and the
 //!   reference takes the same rounding).
 //!
@@ -38,7 +40,7 @@ use bloomery_gpu_mistral5::body::Body;
 use bloomery_gpu_mistral5::body::draft::draft_source;
 use bloomery_gpu_mistral5::moe::N_USED;
 use model::arch::mistral5::forward::{
-    Capture, ForwardError, Model, Options, Out, SourceTensors, Taps, Tensors,
+    Capture, ForwardError, Model, Options, Out, RouterTap, SourceTensors, Taps, Tensors,
 };
 use model::arch::mistral5::hparams::Hparams;
 use model::arch::mistral5::moe::BiasSpace;
@@ -521,7 +523,7 @@ pub fn run() -> Result<usize, GateError> {
         one.defect = moe_updates(&hp, single(&defect, one.id)?)?;
     }
     drop(defect);
-    placed(&mut ck, at, &dir, &ids[..64], &singles)?;
+    placed(&mut ck, &dir, &ids[..64], &singles)?;
     ck.summary(t0.elapsed().as_secs_f64());
     Ok(ck.failed)
 }
@@ -532,6 +534,8 @@ struct One {
     id: u32,
     /// The host's picks and weights, `[blocks][N_USED]`, as `PlacedTaps::force` takes them.
     routes: (Vec<u32>, Vec<f32>),
+    /// The host's router rows, by sublayer: each with its margin, what the card's own picks are held to.
+    router: Vec<RouterTap>,
     /// The host's logits over the file's head, and over the head a placed load stores ([`RoundedHead`]).
     logits: Vec<f32>,
     rounded: Vec<f32>,
@@ -559,9 +563,16 @@ impl One {
         if !by_sublayer.is_empty() {
             return Err("a routed sublayer no block of the layout names".into());
         }
+        let router = out
+            .taps
+            .as_ref()
+            .ok_or("a host pass without taps")?
+            .router
+            .clone();
         Ok(Self {
             id,
             routes: forced,
+            router,
             logits: out.logits.clone(),
             rounded: Vec::new(),
             moe: moe_updates(hp, out)?,
@@ -589,14 +600,71 @@ fn single(host: &Model<'_>, id: u32) -> Result<Out, GateError> {
     Ok(host.pass(&mut host.new_session(), &[id], capture)?)
 }
 
-/// Each of `singles` from a reset on a load with experts on the host, the host's routes forced: what its `E` sublayers
-/// wrote and its logits, over the head that load stores, in the forced arm's bands of the host's.
+/// The card's own picks of `one`'s row, `[blocks][N_USED]`, against the host's, added to `p`: block by block, up to the
+/// first whose set differs. Past it the card's streams are not the host's, so its later rows are other rows.
+fn own_picks(
+    p: &mut Picks,
+    hp: &Hparams,
+    one: &One,
+    (ids, weights): (&[u32], &[f32]),
+) -> Result<(), GateError> {
+    let (ids, _) = ids.as_chunks::<N_USED>();
+    let (weights, _) = weights.as_chunks::<N_USED>();
+    for (b, block) in hp.layout.blocks().iter().enumerate() {
+        let Some(tap) = one.router.iter().find(|t| Some(t.sublayer) == block.ffn_at) else {
+            continue;
+        };
+        let (Some(row), Some(ids), Some(weights)) = (tap.rows.first(), ids.get(b), weights.get(b))
+        else {
+            return Err(format!("block {b}: no row of picks").into());
+        };
+        let judged = row.margin > BANDS.router_margin;
+        p.rows += 1;
+        p.judged += usize::from(judged);
+        let Some(gap) = pick_weights((&ids[..], &weights[..]), (&row.ids, &row.weights)) else {
+            p.other += 1;
+            p.wrong += usize::from(judged);
+            p.other_margin = p.other_margin.max(row.margin);
+            break;
+        };
+        p.weight = p.weight.max(gap);
+    }
+    Ok(())
+}
+
+/// Each of `singles` from a reset on a load with experts on the host. First on the card's own routes, its picks against
+/// the host's ([`own_picks`]). Then with the host's routes forced: what its `E` sublayers wrote and its logits, over the
+/// head that load stores, in the forced arm's bands of the host's.
 fn ones(
     ck: &mut Checks,
-    (dim, sublayers): (usize, usize),
+    hp: &Hparams,
     model: &mut GpuModel<Body>,
     singles: &[One],
 ) -> Result<(), GateError> {
+    let (dim, sublayers) = (hp.n_embd, hp.layout.sublayers());
+    {
+        let (gpu, _, body) = model.body_parts(NAME)?;
+        body.arm_taps(gpu, (sublayers, STREAMS), false)?;
+    }
+    model.capture_step()?;
+    let mut own = Picks::default();
+    for one in singles {
+        model.reset()?;
+        model.step(&[one.id])?;
+        let read = model.body(NAME)?.read_taps(model.gpu().stream())?;
+        own_picks(&mut own, hp, one, (&read.ids, &read.weights))?;
+    }
+    ck.line(
+        "placed_own_picks_judged",
+        own.judged > 0 && own.wrong == 0,
+        &format!(
+            "the card's own routes: {} of {} rows of margin above {} pick another set; {} of {} rows in all, at margins up \
+             to {:.3e}",
+            own.wrong, own.judged, BANDS.router_margin, own.other, own.rows, own.other_margin
+        ),
+    );
+    let class = "placed_own_route_weights";
+    ck.band(class, class, own.weight, BANDS.weight_max_abs);
     {
         let (gpu, _, body) = model.body_parts(NAME)?;
         body.arm_taps(gpu, (sublayers, STREAMS), true)?;
@@ -703,13 +771,7 @@ fn mutants<'s>(
 
 /// A load with half the experts on the host that drafts with the folder's next-token block: its greedy windows against
 /// its plain walk, then its one-id steps against the host's (`singles`).
-fn placed(
-    ck: &mut Checks,
-    at: (usize, usize),
-    dir: &Path,
-    ids: &[u32],
-    singles: &[One],
-) -> Result<(), GateError> {
+fn placed(ck: &mut Checks, dir: &Path, ids: &[u32], singles: &[One]) -> Result<(), GateError> {
     let block = draft_source(dir)?.ok_or("the Flash fixture holds no next-token block")?;
     let side = open(dir)?;
     let hp = Hparams::read(&side.header).map_err(|e| format!("{NAME}: header: {e}"))?;
@@ -761,5 +823,5 @@ fn placed(
         &format!("the step after the walk bit for bit (max |delta| {d:.2e})"),
     );
     // The taps stay armed and hold one row, so no pass of more rows comes after them.
-    ones(ck, at, &mut model, singles)
+    ones(ck, &hp, &mut model, singles)
 }

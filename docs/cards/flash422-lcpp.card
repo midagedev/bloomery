@@ -1,0 +1,18 @@
+# llama.cpp (main of 2026-12-23, 8fc662071) on NemoChonk-Flash 422B, ggml-org's MXFP4 GGUF, one RTX 5090 and 251 GB of host memory: is there a setting of its
+# own that is faster than the one flash422-ab.card compared with (32 threads, -ub 512)? There its 16-thread row (8 to 15 tok/s) ran while the file was still
+# coming into memory, and a 4,096-id prompt read 95 tok/s.
+# [derived] a prompt's micro-batch sends the host experts it uses over PCIe: about 220 GB at 45 to 55 GB/s is 4 to 5 s, so 512 ids read ~105 to 128 tok/s
+# (95 measured) and one micro-batch of 4,096 ids 4 to 8 times that, less the card's own work. Plain decode is bound by the host memory's bytes: 16 or 24
+# threads are within a few percent of 32.
+kind: ab
+question: how much faster does llama.cpp read a 4,258-id prompt with -b 4096 -ub 4096 than with its default -ub 512?
+term: prompt tok/s, llama-server, one slot, ctx 32768, 32 threads, (ub 4096 - ub 512) / ub 512 with 512's 95 from flash422-ab.card's sitting; beside it the plain
+  decode rate at 16, 24 and 32 threads and at -ub 2048 and 4096 (a wider micro-batch takes card memory from the experts)
+unit: %
+predict: +200..+650
+rounds: 2
+sd: 5 % assumed for a prompt's rate
+condition: one lease on the 5090, the file wholly in the page cache before the first timed request
+decide-in: publish our rates beside the best arm of each column
+decide-below: keep the 32-thread, -ub 512 rows and say -ub was tried
+decide-above: rerun our arms beside the better setting before a ratio is used

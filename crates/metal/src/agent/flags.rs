@@ -80,7 +80,7 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
                             is held whole: a request restores all of it or none of it
   --slot-save-path DIR      the directory POST /cache/save and /cache/load and the slot actions keep files in
                             (it must exist; every family whose session keeps a byte form of its sequence)
-  --no-keep-cache           with --slot-save-path, do not write the cache to restart.bcache at the stop and
+  --no-keep-cache           with --slot-save-path, do not write the cache to its restart file at the stop and
                             do not read it back at the start (default: kept)
   --cache-ttl SECONDS       drop a cached sequence and the one the idle slot holds after SECONDS without a
                             request; the next request prefills again; 0, the default, keeps them until room

@@ -176,6 +176,7 @@ pub fn bind_server<E: Engine + 'static>(engine: E, l: Listen<'_>) -> Result<Serv
         Some(place) => server.with_place(place),
         None => server,
     }
+    .with_host_resident(model::placement::load_progress::host_share())
     .with_starts(STARTS)
     .with_cache_keep(l.cache_keep)
     .with_sampling_defaults(sampling);

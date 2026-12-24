@@ -398,7 +398,11 @@ fn hw_a_stop_keeps_the_cache_and_the_next_start_reads_it_back() {
     let kept = next_event(&lines, "cache_kept", Duration::from_secs(70));
     assert_eq!(
         (&kept["ok"], &kept["file"], &kept["entries"]),
-        (&json!(true), &json!("restart.bcache"), &json!(1)),
+        (
+            &json!(true),
+            &json!("restart-000000000000.bcache"),
+            &json!(1)
+        ),
         "{kept}"
     );
     let tokens = kept["tokens"].as_u64().expect("tokens");
@@ -408,7 +412,10 @@ fn hw_a_stop_keeps_the_cache_and_the_next_start_reads_it_back() {
     );
     let stopped = next_event(&lines, "stopped", Duration::from_secs(10));
     assert_eq!(stopped["exit"], 0, "{stopped}");
-    assert!(dir.join("restart.bcache").is_file(), "the file is there");
+    assert!(
+        dir.join("restart-000000000000.bcache").is_file(),
+        "the file is there"
+    );
     assert_eq!(first.0.wait().expect("wait").code(), Some(0));
 
     let (mut second, lines) = run(&[]);

@@ -2,11 +2,14 @@
 //! and which step of the load it is in.
 //!
 //! The loader owns the count. Its staging ring says how many bytes it will place when it is made
-//! ([`expect`]) and how many it has staged as each piece goes ([`placed`]); the load's own steps
-//! say where it is ([`step`]). The start that answers `/health` meanwhile installs one hook
-//! ([`on_change`]), which every change calls with the whole count, so what the answer says is what
-//! the loader counted, never a clock's estimate. The hook runs under the count's lock, so it sees
-//! the counts in the order they were made; it must not call back in here.
+//! ([`expect`]) and how many it has staged as each piece goes ([`placed`]), and the walk that reads
+//! the host set in counts its bytes the same way; the load's own steps say where it is ([`step`]).
+//! A load with a host set also says how much of it the page cache holds ([`host_set`]), which the
+//! start that serves reads as one share ([`host_share`]). The start that answers `/health`
+//! meanwhile installs one hook ([`on_change`]), which every change calls with the whole count, so
+//! what the answer says is what the loader counted, never a clock's estimate. The hook runs under
+//! the count's lock, so it sees the counts in the order they were made; it must not call back in
+//! here.
 
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -51,6 +54,8 @@ type Hook = Box<dyn Fn(Count) + Send + Sync>;
 pub struct Tally {
     count: Mutex<Count>,
     hook: OnceLock<Hook>,
+    /// The host sets' pages the page cache held, and their pages.
+    host: Mutex<(u64, u64)>,
 }
 
 impl Tally {
@@ -64,7 +69,23 @@ impl Tally {
                 step: None,
             }),
             hook: OnceLock::new(),
+            host: Mutex::new((0, 0)),
         }
+    }
+
+    /// A load's host set of `pages` pages has `resident` of them in the page cache.
+    pub fn host_set(&self, resident: u64, pages: u64) {
+        let mut held = self.host.lock().unwrap_or_else(PoisonError::into_inner);
+        held.0 = held.0.saturating_add(resident.min(pages));
+        held.1 = held.1.saturating_add(pages);
+    }
+
+    /// The share of the host sets' pages in the page cache as their loads saw them, in whole percent
+    /// rounded down, so 100 is every page; `None` where no load said it had one.
+    #[must_use]
+    pub fn host_share(&self) -> Option<u64> {
+        let (resident, pages) = *self.host.lock().unwrap_or_else(PoisonError::into_inner);
+        (pages > 0).then(|| (u128::from(resident) * 100 / u128::from(pages)) as u64)
     }
 
     /// Installs what runs at every change (once; a second call is ignored), first with the count
@@ -145,6 +166,17 @@ pub fn step(step: Step) {
     LOAD.step(step);
 }
 
+/// [`Tally::host_set`] of the process's count.
+pub fn host_set(resident: u64, pages: u64) {
+    LOAD.host_set(resident, pages);
+}
+
+/// [`Tally::host_share`] of the process's count.
+#[must_use]
+pub fn host_share() -> Option<u64> {
+    LOAD.host_share()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +219,23 @@ mod tests {
             ]
         );
         assert_eq!(tally.count(), at(100, 150, Step::Weights));
+    }
+
+    /// The host sets' share is every load's together, rounded down, so one page short of all reads under
+    /// 100, and a load without one says nothing.
+    #[test]
+    fn the_host_sets_share_is_whole_percent_over_every_load() {
+        let tally = Tally::new();
+        assert_eq!(tally.host_share(), None);
+        tally.host_set(0, 0);
+        assert_eq!(tally.host_share(), None, "a set of no pages is none");
+        tally.host_set(999, 1000);
+        assert_eq!(tally.host_share(), Some(99));
+        tally.host_set(1000, 1000);
+        assert_eq!(tally.host_share(), Some(99));
+        let all = Tally::new();
+        all.host_set(7, 7);
+        assert_eq!(all.host_share(), Some(100));
     }
 
     /// A hook installed after the load began is called at once with the count held, so a start

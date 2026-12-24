@@ -1,0 +1,17 @@
+# NemoChonk-Flash 422B on one RTX 5090 and 251 GB of host memory: our server on the MXFP4 folder against llama.cpp (main of 2026-12-23, 8fc662071)
+# on ggml-org's MXFP4 GGUF of the same experts. Untimed views [observed, no lease]: plain 22.9 tok/s, drafted 30 to 34.
+# [derived] a plain step reads about 4.0 GB of experts from host memory, 30 to 40 ms, and 13 to 18 ms on the card, partly beside it: 19 to 28 tok/s.
+# llama.cpp runs its host experts from the same memory: its bound is the same bytes, less what its card share holds.
+kind: ab
+question: is our plain decode faster than llama.cpp's on the same precision, and above the 15 tok/s the plan stops under?
+term: decode tok/s, server, greedy, n=256, one slot, ctx 32768, conversation, code and prose texts, (ours - llama.cpp) / llama.cpp paired by round,
+  both plain; the drafted arms (our MTP default, llama.cpp's MTP sidecar if its build takes it) and a 4,096-id prompt are recorded beside it
+unit: %
+predict: +5..+40
+rounds: 5
+sd: 3 % assumed: host memory bound, experts in the page cache
+condition: one lease on the 5090; each arm's file wholly in the page cache before its first timed request (one of the two fits at a time, so arms
+  run in the server order ours, llama.cpp, ours, the rounds split over the two of ours, and the warm-up is not timed); llama.cpp at its best --n-cpu-moe that loads, 32 and 16 threads tried once
+decide-in: go on with the lane kernels and the bulk prices, then the pull request
+decide-below: under 15 tok/s plain, or llama.cpp at least equal: stop before more kernels and land only what serves the family
+decide-above: check that llama.cpp's experts were in memory and its threads were not oversubscribed before the number is used

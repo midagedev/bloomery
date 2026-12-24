@@ -768,6 +768,7 @@ impl DecideServer {
             ctx: ctx as u64,
             slots: 1,
             place: None,
+            host_resident_pct: None,
         });
         // The decision server has no slots and no counters for a live view.
         crate::screen::draw(false);
@@ -779,7 +780,7 @@ impl DecideServer {
                 emit_stopped(&e);
                 e
             }
-            Ended::Stop(cause) => exit_shutdown(&cause, false, |bound| {
+            Ended::Stop(cause) => exit_shutdown(&cause, None, |bound| {
                 shared.answers.wait(Instant::now() + bound)
             }),
         }

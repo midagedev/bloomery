@@ -321,6 +321,7 @@ fn the_header_reads_as_the_model_crates_hparams() {
     let split = gguf::Split::header_only(PathBuf::from("mistral5.gguf"), &layout).unwrap();
     let read = Hparams::read(&split).unwrap();
     assert_eq!(read, ck.hp);
+    assert_eq!(read.release_name(), "mistral-5-nano");
     assert_eq!((read.n_trunk, read.n_nextn, read.n_layer), (40, 1, 41));
     assert_eq!(read.layout.ffn_counts(), [8, 4, 28]);
     assert_eq!(
@@ -688,16 +689,24 @@ mod flash {
         assert_eq!((hp.attn.indexer.n_head, hp.attn.indexer.dim), (8, 128));
         assert_eq!((hp.gdp.n_qk_heads, hp.gdp.n_v_heads), (40, 40));
         assert_eq!(hp.gdp.decay_floor, Some(-20.0));
+        assert_eq!(hp.floor_note(), None, "a floor says nothing");
         assert_eq!((hp.moe.ff, hp.moe.latent), (7168, 1536));
         assert_eq!(hp.moe.bias_space, BiasSpace::Logit);
         assert_eq!(hp.dense_ff, 22_528);
         assert!(!hp.mtp.unwrap().shortcut);
+        // The two releases answer under their own names, and a size that is neither under the family's.
+        assert_eq!(hp.release_name(), "mistral-5-flash");
+        let mut other = checkpoint().hp;
+        assert_eq!(other.release_name(), "mistral-5-nano");
+        other.n_embd = 128;
+        assert_eq!(other.release_name(), "mistral-5");
         // Neither release names the streams' type, and the reference reads that as bf16.
         assert!(!hp.wide.fp32);
         // The Nano's params name the other reading of each.
         let nano = checkpoint().hp;
         assert_eq!(nano.moe.bias_space, BiasSpace::Score);
         assert_eq!(nano.gdp.decay_floor, None);
+        assert!(nano.floor_note().is_some_and(|n| n.contains("lower_bound")));
         assert!(nano.mtp.unwrap().shortcut);
     }
 

@@ -38,6 +38,9 @@ const PROMPT: &str = "the cat sat on the mat and the dog sat on the log and the 
 /// The prompt cache's room: 1 MiB, far past what a mock state holds.
 const ROOM: u64 = 1 << 20;
 
+/// The file the mock's model keeps: its digest's digits are all zeros.
+const KEPT: &str = "restart-000000000000.bcache";
+
 /// A new empty folder for one test.
 fn fresh(test: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("bloomery-keep-{}-{test}", std::process::id()));
@@ -99,22 +102,22 @@ fn stop(state: &State) {
     );
 }
 
-/// The entries of `restart.bcache` in `dir`: name and tokens, in file order.
+/// The entries of [`KEPT`] in `dir`: name and tokens, in file order.
 fn kept(dir: &Path) -> Vec<(String, u64)> {
     let root = CacheRoot::new(dir).expect("the folder");
-    let file = root.open("restart.bcache").expect("the kept file");
+    let file = root.open(KEPT).expect("the kept file");
     match &file.listing().contents {
         Contents::Container(m) => m
             .entries
             .iter()
             .map(|e| (e.name.clone().expect("a named entry"), e.tokens))
             .collect(),
-        Contents::Bare(_) => panic!("restart.bcache is a bare slot file"),
+        Contents::Bare(_) => panic!("{KEPT} is a bare slot file"),
     }
 }
 
 fn file_bytes(dir: &Path) -> Vec<u8> {
-    std::fs::read(dir.join("restart.bcache")).expect("the kept file")
+    std::fs::read(dir.join(KEPT)).expect("the kept file")
 }
 
 /// The names `GET /cache` lists as named caches.
@@ -138,7 +141,7 @@ fn lines(state: &State) -> String {
     state.shared.notes().join("\n")
 }
 
-/// The restart chain, whole: a stop with a slot holding a state writes `restart.bcache` (one entry named for the
+/// The restart chain, whole: a stop with a slot holding a state writes [`KEPT`] (one entry named for the
 /// slot, the tokens the slot held, a line saying what was kept); the next start puts it back before it serves (the
 /// entry is a named, pinned cache the moment `start` returns, a line says what came back); a request that begins
 /// with the slot's prompt and its answer reports the saved tokens as `cache_n`; a slot's state at the next stop
@@ -153,7 +156,7 @@ fn a_stop_writes_the_file_a_start_reads_it_back_and_the_slot_replaces_its_restor
     let asked = ask(first, PROMPT, 4);
     let held = asked["timings"]["prompt_n"].as_u64().expect("prompt_n");
     assert!(
-        !dir.join("restart.bcache").exists(),
+        !dir.join(KEPT).exists(),
         "nothing is written before the stop"
     );
     stop(&a);
@@ -166,7 +169,7 @@ fn a_stop_writes_the_file_a_start_reads_it_back_and_the_slot_replaces_its_restor
         "the slot's {tokens} tokens hold the prompt's {held}: {entries:?}"
     );
     assert!(
-        said(&a, "cache keep: kept 1 entry (") && said(&a, "in restart.bcache in "),
+        said(&a, "cache keep: kept 1 entry (") && said(&a, &format!("in {KEPT} in ")),
         "the line says what was kept: {}",
         lines(&a)
     );
@@ -175,7 +178,7 @@ fn a_stop_writes_the_file_a_start_reads_it_back_and_the_slot_replaces_its_restor
     assert_eq!(named(second), ["restart-slot-0"], "{}", lines(&b));
     assert!(
         said(&b, &format!("restored 1 entry ({tokens} tokens, "))
-            && said(&b, "from restart.bcache"),
+            && said(&b, &format!("from {KEPT}")),
         "the line says what came back: {}",
         lines(&b)
     );
@@ -244,7 +247,7 @@ fn a_file_of_another_context_starts_empty_and_names_the_reason_and_the_flag_leav
         .shared
         .notes()
         .into_iter()
-        .find(|l| l.contains("restart.bcache not restored"))
+        .find(|l| l.contains(&format!("{KEPT} not restored")))
         .unwrap_or_else(|| panic!("a line names the refusal: {}", lines(&b)));
     assert!(
         line.contains("the cache starts empty")
@@ -258,7 +261,7 @@ fn a_file_of_another_context_starts_empty_and_names_the_reason_and_the_flag_leav
         said(
             &b,
             "nothing kept: no slot holds a state a file can keep and no cache is named"
-        ) && said(&b, "restart.bcache is left as it is"),
+        ) && said(&b, &format!("{KEPT} is left as it is")),
         "{}",
         lines(&b)
     );
@@ -276,6 +279,99 @@ fn a_file_of_another_context_starts_empty_and_names_the_reason_and_the_flag_leav
     stop(&c);
     assert_eq!(file_bytes(&dir), before, "the file is not written over");
     assert!(!said(&c, "kept "), "{}", lines(&c));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The file the other model keeps ([`other_model`]).
+const OTHER: &str = "restart-111111111111.bcache";
+
+/// A mock of another model: its cache files are of a digest of ones.
+fn other_model() -> MockEngine {
+    let engine = mock();
+    let mut identity = engine.own_identity();
+    identity.digest = format!("sha256:{}", "1".repeat(64));
+    engine.with_cache_identity(identity)
+}
+
+/// Two models over one folder keep two files: the second starts with none, its stop leaves the first's as it was, and the
+/// first's next start takes its own back. Mutant: one name for every model (the second's stop writes over the first's).
+#[test]
+fn two_models_over_one_folder_keep_two_files() {
+    let dir = fresh("twomodels");
+    let (first, a) = start(Box::new(mock()), &dir, 1, true);
+    ask(first, PROMPT, 4);
+    stop(&a);
+    let of_a = file_bytes(&dir);
+
+    let (second, b) = start(Box::new(other_model()), &dir, 1, true);
+    assert_eq!(named(second), Vec::<String>::new(), "{}", lines(&b));
+    assert!(
+        said(&b, &format!("no {OTHER} in the cache folder yet")),
+        "{}",
+        lines(&b)
+    );
+    ask(second, "another model's own conversation", 4);
+    stop(&b);
+    assert!(dir.join(OTHER).exists(), "{}", lines(&b));
+    assert_eq!(
+        file_bytes(&dir),
+        of_a,
+        "the first model's file is as it was"
+    );
+
+    let (third, c) = start(Box::new(mock()), &dir, 1, true);
+    assert_eq!(named(third), ["restart-slot-0"], "{}", lines(&c));
+    stop(&c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The old name's file of this model is read where the model's own is not there, and the stop that writes the model's own
+/// removes it and says so. Mutants: the old name never read (an empty start); the old file left beside the new one.
+#[test]
+fn a_file_of_the_old_name_moves_to_the_models_own() {
+    let dir = fresh("oldname");
+    let (first, a) = start(Box::new(mock()), &dir, 1, true);
+    ask(first, PROMPT, 4);
+    stop(&a);
+    std::fs::rename(dir.join(KEPT), dir.join("restart.bcache")).expect("an old file");
+
+    let (second, b) = start(Box::new(mock()), &dir, 1, true);
+    assert_eq!(named(second), ["restart-slot-0"], "{}", lines(&b));
+    assert!(said(&b, "from restart.bcache"), "{}", lines(&b));
+    stop(&b);
+    assert!(dir.join(KEPT).exists(), "{}", lines(&b));
+    assert!(!dir.join("restart.bcache").exists(), "{}", lines(&b));
+    assert!(said(&b, "removed restart.bcache"), "{}", lines(&b));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The old name's file of another model is neither read nor removed, and the line says why nothing came back. Mutants:
+/// the removal without the digest (the other model's file is gone after this model's stop); the old file loaded as this
+/// model's (a refusal of its identity).
+#[test]
+fn a_file_of_the_old_name_of_another_model_is_left() {
+    let dir = fresh("oldother");
+    let (first, a) = start(Box::new(other_model()), &dir, 1, true);
+    ask(first, "another model's own conversation", 4);
+    stop(&a);
+    std::fs::rename(dir.join(OTHER), dir.join("restart.bcache")).expect("an old file");
+    let theirs = std::fs::read(dir.join("restart.bcache")).expect("their file");
+
+    let (second, b) = start(Box::new(mock()), &dir, 1, true);
+    assert_eq!(named(second), Vec::<String>::new(), "{}", lines(&b));
+    assert!(
+        said(&b, "restart.bcache is another model's and is left as it is"),
+        "{}",
+        lines(&b)
+    );
+    assert!(!said(&b, "not restored"), "{}", lines(&b));
+    ask(second, PROMPT, 4);
+    stop(&b);
+    assert!(dir.join(KEPT).exists(), "{}", lines(&b));
+    assert_eq!(
+        std::fs::read(dir.join("restart.bcache")).expect("their file"),
+        theirs
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -327,7 +423,7 @@ fn a_seat_that_grows_its_context_restores_a_smaller_contexts_file_and_names_a_la
         .shared
         .notes()
         .into_iter()
-        .find(|l| l.contains("restart.bcache not restored"))
+        .find(|l| l.contains(&format!("{KEPT} not restored")))
         .unwrap_or_else(|| panic!("a line names the refusal: {}", lines(&c)));
     assert!(
         line.contains("cache_identity_mismatch")
@@ -363,7 +459,7 @@ fn a_seat_with_no_cache_file_says_so_and_keeps_nothing() {
         "{}",
         lines(&state)
     );
-    assert!(!dir.join("restart.bcache").exists(), "nothing is written");
+    assert!(!dir.join(KEPT).exists(), "nothing is written");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -733,26 +829,22 @@ fn a_stop_inside_an_engine_call_says_the_cache_was_not_kept_and_writes_nothing_l
         .expect("the stop told");
     assert_eq!(
         (&told["ok"], &told["code"], &told["file"]),
-        (
-            &json!(false),
-            &json!("engine_busy"),
-            &json!("restart.bcache")
-        ),
+        (&json!(false), &json!("engine_busy"), &json!(KEPT)),
         "{told:?}"
     );
-    let line = stop_line(&Stop::Sigterm, waited, true);
+    let line = stop_line(&Stop::Sigterm, waited, Some(KEPT));
     assert!(
-        line.contains("cache not kept") && line.contains("restart.bcache stays"),
+        line.contains("cache not kept") && line.contains(&format!("{KEPT} stays")),
         "{line}"
     );
     assert!(
-        !stop_line(&Stop::Sigterm, Waited::Loop, false).contains("cache not kept"),
+        !stop_line(&Stop::Sigterm, Waited::Loop, None).contains("cache not kept"),
         "a server that keeps nothing says nothing of a cache"
     );
     // The loop leaves once its call ends; the keep, told already, writes nothing.
     assert!(state.shared.wait_loop_end(Duration::from_secs(10)));
     assert!(
-        !dir.join("restart.bcache").exists(),
+        !dir.join(KEPT).exists(),
         "no file written after the stop gave up"
     );
     let _ = client.join();
@@ -786,14 +878,11 @@ fn a_save_that_outruns_its_bound_is_told_not_kept_once() {
         (&json!(false), &json!("save_timeout")),
         "{told:?}"
     );
-    let line = stop_line(&Stop::Sigterm, waited, true);
+    let line = stop_line(&Stop::Sigterm, waited, Some(KEPT));
     assert!(line.contains("cache not kept"), "{line}");
     // The late save finishes and tells nothing more: the answer given stays the answer.
     assert!(state.shared.wait_loop_end(Duration::from_secs(10)));
-    assert!(
-        dir.join("restart.bcache").exists(),
-        "the save ran to its end"
-    );
+    assert!(dir.join(KEPT).exists(), "the save ran to its end");
     let after = plan.said.lock().expect("said").clone().expect("told");
     assert_eq!(after["code"], json!("save_timeout"), "{after:?}");
     assert!(!said(&state, "cache keep: kept "), "{}", lines(&state));
@@ -832,7 +921,7 @@ fn a_panic_while_gathering_is_a_stop_that_kept_nothing_and_ended() {
         "{}",
         lines(&state)
     );
-    assert!(!dir.join("restart.bcache").exists());
+    assert!(!dir.join(KEPT).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -865,7 +954,7 @@ fn a_server_that_keeps_nothing_begins_no_copy_at_its_stop() {
 // ------------------------------------------------------------------- the start's reads
 
 /// A partial file a killed save left (a process that is gone) is swept at the start, where the keep resolves the
-/// folder, though no `restart.bcache` is there to read. Mutant: the folder resolved without the sweep (the
+/// folder, though no kept file is there to read. Mutant: the folder resolved without the sweep (the
 /// partial stays until a `/cache` route is used).
 #[test]
 fn a_partial_a_killed_save_left_is_swept_at_the_start() {
@@ -874,7 +963,7 @@ fn a_partial_a_killed_save_left_is_swept_at_the_start() {
     std::fs::write(&partial, b"half a file").expect("a partial");
     let (_addr, state) = start(Box::new(mock()), &dir, 1, true);
     assert!(
-        said(&state, "no restart.bcache in the cache folder yet"),
+        said(&state, &format!("no {KEPT} in the cache folder yet")),
         "{}",
         lines(&state)
     );
@@ -882,7 +971,7 @@ fn a_partial_a_killed_save_left_is_swept_at_the_start() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Only a file that is not there reads as "no restart.bcache yet": a look that fails (here the folder was
+/// Only a file that is not there reads as "no file yet": a look that fails (here the folder was
 /// replaced by a file, ENOTDIR) is named with its error and the cache starts empty. Mutant: every stat error read
 /// as absence.
 #[cfg(unix)]
@@ -897,12 +986,14 @@ fn a_folder_that_cannot_be_looked_in_is_named_and_not_called_empty() {
     assert!(
         said(
             &state,
-            "not restored, the cache starts empty: cannot look for restart.bcache in the cache folder"
+            &format!(
+                "not restored, the cache starts empty: cannot look for {KEPT} in the cache folder"
+            )
         ),
         "{}",
         lines(&state)
     );
-    assert!(!said(&state, "no restart.bcache"), "{}", lines(&state));
+    assert!(!said(&state, &format!("no {KEPT}")), "{}", lines(&state));
     let _ = std::fs::remove_file(&dir);
 }
 
@@ -1040,11 +1131,11 @@ fn streamed(text: &str) -> String {
         .collect()
 }
 
-/// The ids and the state bytes' ids of entry `i` of `restart.bcache`: what the slot said it held and what the
+/// The ids and the state bytes' ids of entry `i` of [`KEPT`]: what the slot said it held and what the
 /// engine's own bytes hold.
 fn entry_ids(dir: &Path, i: usize, ctx: usize) -> (Vec<u32>, Vec<u32>) {
     let root = CacheRoot::new(dir).expect("the folder");
-    let mut file = root.open("restart.bcache").expect("the kept file");
+    let mut file = root.open(KEPT).expect("the kept file");
     let mut r = file.entry(i).expect("the entry");
     let held = r.read_held(ctx).expect("the ids");
     let n = r.remaining();

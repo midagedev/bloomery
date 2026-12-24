@@ -117,6 +117,15 @@ pub trait Family: Sized + 'static {
     const ACTS_ON: &'static [&'static str];
     /// The alias a file that names none serves under.
     const ALIAS: &'static str;
+
+    /// [`tiered::Tiered::alias`].
+    fn alias(_inputs: &PlanInputs<Self::H>) -> &'static str {
+        Self::ALIAS
+    }
+    /// [`tiered::Tiered::identity_word`].
+    fn identity_word(_inputs: &PlanInputs<Self::H>) -> Option<&'static str> {
+        None
+    }
     /// The seat word a foreign file's refusal names.
     const FAMILY: &'static str;
     /// The files the seat serves.
@@ -1256,6 +1265,13 @@ impl<F: Family> Tiered for Hybrid<F> {
     const USAGE: &'static str = F::USAGE;
     const ACTS_ON: &'static [&'static str] = F::ACTS_ON;
     const ALIAS: &'static str = F::ALIAS;
+
+    fn alias(inputs: &PlanInputs<F::H>) -> &'static str {
+        F::alias(inputs)
+    }
+    fn identity_word(inputs: &PlanInputs<F::H>) -> Option<&'static str> {
+        F::identity_word(inputs)
+    }
     const FAMILY: &'static str = F::FAMILY;
     const SERVES: &'static str = F::SERVES;
     const TIER_RULE: TierRule = F::TIER_RULE;

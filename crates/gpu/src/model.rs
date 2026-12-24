@@ -3143,6 +3143,12 @@ fn placed_pre(
     let residency = host_side
         .ok_or_else(|| GpuError::shape(what, "the host set's walk did not run"))??
         .with_arena(grant);
+    // What `ready` says of the host set, read once the card's part of the load is over too.
+    match residency.resident_total(file) {
+        Ok(Some((resident, pages))) => load_progress::host_set(resident, pages),
+        Ok(None) => {}
+        Err(e) => eprintln!("host set: its share resident is not read: {e}"),
+    }
     Ok((
         PlacedPre {
             gpu,

@@ -217,6 +217,27 @@ fn held(split: &Split, suffix: &str, want: bool) -> Result<(), PlacementError> {
 }
 
 impl Hparams {
+    /// The id the model is served under where nothing names one: the two releases by their trunk's width, the Nano's 3,072
+    /// and the Flash's 5,632, and the family for any other (a cut, a synthetic file).
+    #[must_use]
+    pub fn release_name(&self) -> &'static str {
+        match self.n_embd {
+            3072 => "mistral-5-nano",
+            5632 => "mistral-5-flash",
+            _ => "mistral-5",
+        }
+    }
+
+    /// What a load says where the GDP decay has no floor, which a config that lost its `lower_bound` leaves as
+    /// quietly as one that never set it.
+    #[must_use]
+    pub fn floor_note(&self) -> Option<&'static str> {
+        self.gdp.decay_floor.is_none().then_some(
+            "no decay floor (params.json gdp.decay.lower_bound is null or absent): the GDP decay's softplus has no \
+             lower bound",
+        )
+    }
+
     /// Every value from `split`'s header. A missing key, a value the description cannot hold, a
     /// pattern it does not know, a tensor the pattern's blocks do not hold, a block's missing
     /// tensor and a tensor of other dims than the keys give it are errors naming the key or the
