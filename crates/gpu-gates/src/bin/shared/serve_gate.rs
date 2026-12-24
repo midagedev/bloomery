@@ -173,7 +173,7 @@ const PREFIX_TOKENS: u64 = 8;
 /// The tokens the first request of [`Cut::Checkpoint`]'s prefix clause asks for: past the 128
 /// positions a window ring and a compressor's block hold, so the positions a cut takes back
 /// overwrite every row of both.
-const CHECKPOINT_REPLY: u64 = 144;
+pub const CHECKPOINT_REPLY: u64 = 144;
 
 /// The tokens the requests that follow it ask for at most: more than the 128 positions a window
 /// ring and a compressor's block hold, so the positions after the restored one pass the next

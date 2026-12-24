@@ -15,6 +15,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bloomery_gpu::arch::hybrid::{Acts, DecodeInput};
+use bloomery_gpu::checkpoint::Checkpoints;
 use bloomery_gpu::damp_gate::DampGateKernels;
 use bloomery_gpu::head::{Head, HeadNorm};
 use bloomery_gpu::host::run::{HostRun, HostWidths};
@@ -24,12 +25,13 @@ use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::host::swap_source::{ResidencyGlue, ResidencySpec, hosted_stacks};
 use bloomery_gpu::hybrid::{Chain, HostResidency, Hybrid, SlotMap};
 use bloomery_gpu::model::{
-    ChainBody, GpuModel, Rollback, hosted_hybrid_tiered, refuse_scratch_past, stage_run,
+    ChainBody, GpuModel, hosted_hybrid_tiered, refuse_scratch_past, stage_run,
 };
 use bloomery_gpu::ring_list::{Ring, RingListKernels};
 use bloomery_gpu::rope_table::{Direction, RopeSpec, RopeTable};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{DeviceTensor, Gpu, GpuError, PinnedStage, write_u32_async};
+use bloomery_gpu_deepseek41::prompt_walk::{self, BatchBufs};
 use bloomery_gpu_deepseek41::shared_routed::RoutedDims;
 use bloomery_levers::{HostCfg, UnhostedPool};
 use cuda_core::{CudaStream, DeviceBuffer};
@@ -43,10 +45,11 @@ use model::embed::EmbedTable;
 use model::placement::Plan;
 use models::Visit;
 use runtime::layer::{Layer as LayerKind, hosted};
-use runtime::stores::cut_depth_keeps;
 
 use crate::attn::{IndexStore, Kernels, LayerStore, Scratch, Words};
 use crate::ffn::{self, Routed};
+use crate::prefill::{Prefill, T_MAX};
+use crate::rings;
 use crate::taps::Taps;
 use crate::tensors::{Gate, Layer};
 
@@ -136,12 +139,18 @@ pub struct Body {
     pub(crate) ffn: Routed,
     pub(crate) shell: TierShell<HostRun>,
     pub(crate) taps: Option<Taps>,
+    /// The prompt batch: its attention's buffers, the walk's unit and its armed taps.
+    pub(crate) prefill: Prefill,
+    pub(crate) units: BatchBufs,
+    pub(crate) unit_taps: Option<Taps>,
     slots: Arc<DeviceTensor<u32>>,
-    embed: EmbedTable,
-    table: RopeTable,
+    pub(crate) embed: EmbedTable,
+    pub(crate) table: RopeTable,
     stages: Stages,
-    /// One past the highest position any step wrote, whatever was cut since.
-    written: u32,
+    /// The ring rows a cut past the ring's reach goes back to ([`crate::rings`]).
+    pub(crate) ckpt: Checkpoints,
+    /// One past the highest position a step or a prompt unit wrote, whatever was cut since.
+    pub(crate) written: u32,
 }
 
 impl Shape {
@@ -304,7 +313,7 @@ impl Body {
             ));
         }
         let visits = described.visits();
-        let listers = spec::list_visits(described)
+        let listers: Vec<usize> = spec::list_visits(described)
             .into_iter()
             .map(|k| visits[k].layer as usize)
             .collect();
@@ -334,7 +343,7 @@ impl Body {
             RoutedDims {
                 embd: sh.hidden,
                 rms_eps: sh.eps,
-                batch_rows: 1,
+                batch_rows: T_MAX,
             },
             ffn::CARD,
         )?;
@@ -354,8 +363,8 @@ impl Body {
                     .collect::<Result<Vec<_>, _>>()
             },
         )?;
-        // The host's resident path serves a one-row step through the union's slabs.
-        hybrid.host_mut().prepare_union(1)?;
+        // The host's resident path serves a one-row step through the union's slabs too.
+        prompt_walk::prepare_host(gpu, &mut hybrid, T_MAX)?;
         let embed = EmbedTable::new(Arc::clone(file), &names::token_embd(), sh.hidden)?;
         if embed.n_vocab() != hp.n_vocab {
             return Err(GpuError::shape(
@@ -368,10 +377,15 @@ impl Body {
             ));
         }
         let pinned = gpu.context();
+        let joins = spec::list_joins(described);
+        let prefill = Prefill::new(gpu, &sh, &layers, (&listers, &joins))?;
         let body = Body {
             visits,
             listers,
-            joins: spec::list_joins(described),
+            joins,
+            prefill,
+            units: BatchBufs::new(gpu, sh.hidden, T_MAX, 1)?,
+            unit_taps: None,
             kinds: described.layers.iter().map(LayerKind::of).collect(),
             k: Kernels::load(gpu, &sh)?,
             acts: Acts::new(stream, layers.iter().flat_map(Layer::sites))?,
@@ -394,6 +408,7 @@ impl Body {
                 cs_bits: PinnedStage::new(pinned, sh.rope)?,
                 host_cs: Vec::with_capacity(sh.rope),
             },
+            ckpt: rings::checkpoints(gpu.context(), &sh, &(hp.region.start..hp.region.end))?,
             written: 0,
             sh,
         };
@@ -403,12 +418,17 @@ impl Body {
             card,
             body.scratch_bytes(),
             "step rows, attention, activation forms, lists and scores, routed blocks, host \
-             boundary and slot map",
+             boundary, slot map and the prompt batch's scores",
         )?;
+        let reserve = inputs
+            .prompt_batch_bytes(plan.machine)
+            .map_err(|e| GpuError::plan(WHAT, e))?;
+        body.check_prompt_reserve(reserve)?;
         Ok(body)
     }
 
-    /// The step's device bytes beside the weights and the stores.
+    /// The step's device bytes beside the weights and the stores, and the prompt batch's index scores,
+    /// which the context sizes.
     #[must_use]
     pub fn scratch_bytes(&self) -> usize {
         let lists: usize = self
@@ -425,6 +445,7 @@ impl Body {
             + self.ffn.bytes()
             + self.shell.hybrid.boundary().device_bytes()
             + self.slots.buf().num_bytes()
+            + self.prefill.scratch_bytes()
     }
 
     /// The device bytes of the cache rows and the index keys.
@@ -444,21 +465,6 @@ impl Body {
     pub fn card_experts(&self, l: usize) -> bool {
         self.ffn.card_has(l)
     }
-
-    /// The positions a cut at or below `n` keeps, for a model standing at `pos`: every one while the
-    /// ring still holds the window a step at `n` reads, else none. The ring's depth is counted from
-    /// the highest position ever written, since a cut restores no row.
-    #[must_use]
-    pub fn keepable(&self, pos: u32, n: u32) -> u32 {
-        let n = n.min(pos);
-        let depth = u64::from(self.written.max(pos) - n);
-        let (rows, window) = (u64::from(self.sh.ring.len), self.sh.window as u64);
-        if cut_depth_keeps(depth, rows, self.sh.ctx as u64, window) {
-            n
-        } else {
-            0
-        }
-    }
 }
 
 impl ChainBody for Body {
@@ -477,13 +483,15 @@ impl ChainBody for Body {
 
     fn refresh(&mut self, stream: &CudaStream, input: &DecodeInput) -> Result<(), GpuError> {
         let DecodeInput { pos, .. } = *input;
-        let (sh, words, st) = (&self.sh, &mut self.words, &mut self.stages);
-        if pos as usize >= sh.ctx {
+        if pos as usize >= self.sh.ctx {
             return Err(GpuError::shape(
                 "glm_loop Body::refresh",
-                format!("position {pos} of a context of {}", sh.ctx),
+                format!("position {pos} of a context of {}", self.sh.ctx),
             ));
         }
+        self.apply_cut(stream)?;
+        self.fence(pos + 1)?;
+        let (sh, words, st) = (&self.sh, &mut self.words, &mut self.stages);
         let (seen, top_k) = (pos + 1, sh.top_k as u32);
         st.host_cs.clear();
         self.table.push(pos, Direction::Forward, &mut st.host_cs);
@@ -512,6 +520,7 @@ impl ChainBody for Body {
     /// and the ring's rows of its window, each written since the reset.
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
         self.shell.hybrid.settle(gpu.stream())?;
+        self.ckpt.clear();
         self.written = 0;
         Ok(())
     }
@@ -554,21 +563,5 @@ impl TierBody for Body {
 
     fn serve_chain(&mut self, chain: Chain) -> Result<(), GpuError> {
         self.shell.hybrid.serve_captured_of(chain)
-    }
-}
-
-impl Rollback for Body {
-    fn rollback(&mut self, pos: u32) -> Result<(), GpuError> {
-        if self.keepable(self.written, pos) == pos {
-            return Ok(());
-        }
-        Err(GpuError::shape(
-            "glm_loop Body::rollback",
-            format!(
-                "a cut to {pos} under {} written positions: the second walk's ring of {} rows no \
-                 longer holds the {} a step there reads; reset and feed again",
-                self.written, self.sh.ring.len, self.sh.window
-            ),
-        ))
     }
 }

@@ -1,26 +1,32 @@
-//! Copies of what each visit and each walk of the loop leaves, for a gate to read after a step. They
-//! are launches of the chain, so a chain captured with them holds them.
+//! Copies of what each visit and each walk of the loop leaves, for a gate to read after a step or a
+//! prompt unit. They are launches of the chain, so a chain captured with them holds them.
 
 use bloomery_gpu::{DeviceBufferRaw, Gpu, GpuError, GpuModel, copy_row};
+use bloomery_gpu_deepseek41::span::{span, span_mut};
 use cuda_core::{CudaStream, DeviceBuffer};
 
 use crate::body::Body;
 use crate::ffn::N_USED;
+use crate::prefill::T_MAX;
 
 const WHAT: &str = "glm_loop taps";
 
-/// The armed copies.
+/// The armed copies, of one row for the step and of a unit's for the prompt batch.
 pub(crate) struct Taps {
-    /// A row a visit, before a walk's exit.
+    /// The rows of the last pass.
+    held: usize,
+    /// The rows a visit, before a walk's exit.
     outs: Vec<DeviceBuffer<f32>>,
     /// The router's picks of each visit, the ones of a dense layer never written.
     picks: Vec<DeviceBuffer<u32>>,
     /// Each walk's committed row and damp value.
     exits: Vec<DeviceBuffer<f32>>,
     betas: Vec<DeviceBuffer<f32>>,
+    /// A unit's lists where the visit ran an indexer; the step's own stay in its stores.
+    lists: Vec<Option<DeviceBuffer<u32>>>,
 }
 
-/// One step's values, read back.
+/// One row's values, read back.
 #[derive(Clone, Debug)]
 pub struct StepTaps {
     /// The row after each visit's layer.
@@ -35,61 +41,101 @@ pub struct StepTaps {
 }
 
 impl Taps {
-    fn new(stream: &CudaStream, visits: usize, walks: usize, n: usize) -> Result<Taps, GpuError> {
-        let rows = |count: usize, len: usize| {
+    /// Copies for passes of up to `rows` rows of `n` values, with the lists of the visits `listed`
+    /// names, `top_k` cells a row.
+    fn new(
+        stream: &CudaStream,
+        (visits, walks): (usize, usize),
+        (rows, n): (usize, usize),
+        (listed, top_k): (&[bool], usize),
+    ) -> Result<Taps, GpuError> {
+        let floats = |count: usize, len: usize| {
             (0..count)
                 .map(|_| DeviceBuffer::zeroed(stream, len))
                 .collect::<Result<Vec<DeviceBuffer<f32>>, _>>()
         };
         Ok(Taps {
-            outs: rows(visits, n)?,
+            held: 0,
+            outs: floats(visits, rows * n)?,
             picks: (0..visits)
-                .map(|_| DeviceBuffer::zeroed(stream, N_USED))
+                .map(|_| DeviceBuffer::zeroed(stream, rows * N_USED))
                 .collect::<Result<_, _>>()?,
-            exits: rows(walks, n)?,
-            betas: rows(walks, 1)?,
+            exits: floats(walks, rows * n)?,
+            betas: floats(walks, rows)?,
+            lists: listed
+                .iter()
+                .map(|&own| {
+                    own.then(|| DeviceBuffer::zeroed(stream, rows * top_k))
+                        .transpose()
+                })
+                .collect::<Result<_, _>>()?,
         })
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        [&self.outs, &self.exits, &self.betas]
+        let floats = [&self.outs, &self.exits, &self.betas];
+        let words = self.picks.iter().chain(self.lists.iter().flatten());
+        floats
             .into_iter()
             .flatten()
             .map(DeviceBuffer::num_bytes)
             .sum::<usize>()
-            + self
-                .picks
-                .iter()
-                .map(DeviceBuffer::num_bytes)
-                .sum::<usize>()
+            + words.map(DeviceBuffer::num_bytes).sum::<usize>()
     }
 
-    /// Visit `k`'s output, and the router's picks where its layer routes.
+    /// Visit `k`'s `m` rows of `n` values, and the router's picks where its layer routes.
     pub(crate) fn visit(
         &mut self,
         stream: &CudaStream,
-        k: usize,
+        (k, m, n): (usize, usize, usize),
         out: &DeviceBuffer<f32>,
         picks: Option<&DeviceBuffer<u32>>,
     ) -> Result<(), GpuError> {
-        let n = self.outs[k].len();
-        copy_row(stream, out, &mut self.outs[k], n)?;
-        if let Some(ids) = picks {
-            self.picks[k].copy_from_device_raw(ids, stream)?;
+        self.held = m;
+        copy_row(stream, out, &mut self.outs[k], m * n)?;
+        match picks {
+            Some(ids) => self.picks(stream, (k, m), ids),
+            None => Ok(()),
         }
-        Ok(())
     }
 
-    /// Walk `cycle`'s damp value and committed row.
+    /// The router's picks of visit `k`'s `m` rows.
+    pub(crate) fn picks(
+        &mut self,
+        stream: &CudaStream,
+        (k, m): (usize, usize),
+        ids: &DeviceBuffer<u32>,
+    ) -> Result<(), GpuError> {
+        let ids = span(WHAT, ids, 0, m * N_USED)?;
+        Ok(
+            span_mut(WHAT, &mut self.picks[k], 0, m * N_USED)?
+                .copy_from_device_raw(&ids, stream)?,
+        )
+    }
+
+    /// Visit `k`'s lists of a unit's `m` rows.
+    pub(crate) fn list(
+        &mut self,
+        stream: &CudaStream,
+        (k, cells): (usize, usize),
+        lists: &DeviceBuffer<u32>,
+    ) -> Result<(), GpuError> {
+        let Some(own) = self.lists.get_mut(k).and_then(Option::as_mut) else {
+            return Ok(());
+        };
+        let lists = span(WHAT, lists, 0, cells)?;
+        Ok(span_mut(WHAT, own, 0, cells)?.copy_from_device_raw(&lists, stream)?)
+    }
+
+    /// Walk `cycle`'s damp values and committed rows, `m` of `n` values.
     pub(crate) fn exit(
         &mut self,
         stream: &CudaStream,
-        cycle: usize,
+        (cycle, m, n): (usize, usize, usize),
         (beta, out): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
     ) -> Result<(), GpuError> {
-        let n = self.exits[cycle].len();
-        copy_row(stream, beta, &mut self.betas[cycle], 1)?;
-        copy_row(stream, out, &mut self.exits[cycle], n)
+        copy_row(stream, beta, &mut self.betas[cycle], m)?;
+        copy_row(stream, out, &mut self.exits[cycle], m * n)
     }
 }
 
@@ -103,7 +149,8 @@ impl Body {
         let (gpu, _, body) = m.body_parts(WHAT)?;
         let (visits, walks) = (body.visits.len(), body.looped.gates.len());
         body.taps = if on {
-            Some(Taps::new(gpu.stream(), visits, walks, body.sh.hidden)?)
+            let row = (1, body.sh.hidden);
+            Some(Taps::new(gpu.stream(), (visits, walks), row, (&[], 0))?)
         } else {
             None
         };
@@ -166,5 +213,125 @@ impl Body {
             exits: rows(&taps.exits)?,
             lists,
         })
+    }
+
+    /// Arm or disarm the taps of `m`'s prompt units, which hold the rows of the last unit fed.
+    ///
+    /// # Errors
+    /// A device allocation's.
+    pub fn arm_unit_taps(m: &mut GpuModel<Body>, on: bool) -> Result<(), GpuError> {
+        let (gpu, _, body) = m.body_parts(WHAT)?;
+        let (visits, walks) = (body.visits.len(), body.looped.gates.len());
+        let listed: Vec<bool> = body
+            .visits
+            .iter()
+            .map(|v| v.pass == 0 && body.stores[v.layer as usize].index.is_some())
+            .collect();
+        body.unit_taps = if on {
+            let rows = (T_MAX, body.sh.hidden);
+            let lists = (listed.as_slice(), body.sh.top_k);
+            Some(Taps::new(gpu.stream(), (visits, walks), rows, lists)?)
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    /// Of the last prompt unit, which started at position `first`: every row's damp value of each
+    /// walk, and the tapped values and lists of the rows `rows` names. Blocking.
+    ///
+    /// # Errors
+    /// Taps that are not armed and a row past the unit, by name.
+    pub fn unit_taps(
+        &self,
+        gpu: &Gpu,
+        first: u32,
+        rows: &[usize],
+    ) -> Result<(Vec<Vec<f32>>, Vec<StepTaps>), GpuError> {
+        let taps = self.unit_taps.as_ref().ok_or(GpuError::State {
+            what: WHAT,
+            missing: "armed unit taps (Body::arm_unit_taps)",
+        })?;
+        let (stream, n, top_k) = (gpu.stream(), self.sh.hidden, self.sh.top_k);
+        if let Some(r) = rows.iter().find(|&&r| r >= taps.held) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("row {r} of a unit of {}", taps.held),
+            ));
+        }
+        let betas = taps
+            .betas
+            .iter()
+            .map(|b| Ok(span(WHAT, b, 0, taps.held)?.to_host_vec(stream)?))
+            .collect::<Result<Vec<_>, GpuError>>()?;
+        let row_of = |b: &DeviceBuffer<f32>, r: usize| {
+            Ok::<_, GpuError>(span(WHAT, b, r * n, n)?.to_host_vec(stream)?)
+        };
+        let ascending = |b: &DeviceBuffer<u32>, (at, len): (usize, usize)| {
+            let mut ids = span(WHAT, b, at, len)?.to_host_vec(stream)?;
+            ids.sort_unstable();
+            Ok::<_, GpuError>(ids)
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for &r in rows {
+            let listed = (first as usize + r + 1).min(top_k);
+            let mut one = StepTaps {
+                outs: Vec::new(),
+                picks: Vec::new(),
+                betas: betas.iter().map(|b| b[r]).collect(),
+                exits: Vec::new(),
+                lists: Vec::new(),
+            };
+            for (k, v) in self.visits.iter().enumerate() {
+                one.outs.push(row_of(&taps.outs[k], r)?);
+                one.picks.push(if self.kinds[v.layer as usize].host_leg() {
+                    ascending(&taps.picks[k], (r * N_USED, N_USED))?
+                } else {
+                    Vec::new()
+                });
+                let own = taps.lists[k].as_ref();
+                one.lists
+                    .push(own.map(|b| ascending(b, (r * top_k, listed))).transpose()?);
+            }
+            for exit in &taps.exits {
+                one.exits.push(row_of(exit, r)?);
+            }
+            out.push(one);
+        }
+        Ok((betas, out))
+    }
+
+    /// Every store's name and the bytes a later step may read once `pos` positions are held: a layer's
+    /// cache rows and index keys by position, and behind a looped layer's the ring rows of the window.
+    /// Blocking.
+    ///
+    /// # Errors
+    /// Positions past the context, by name.
+    pub fn store_rows(&self, gpu: &Gpu, pos: usize) -> Result<Vec<(String, Vec<u16>)>, GpuError> {
+        if pos > self.sh.ctx {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("{pos} positions of a context of {}", self.sh.ctx),
+            ));
+        }
+        let mut out = Vec::new();
+        for (l, st) in self.stores.iter().enumerate() {
+            let (all, n) = (st.latent.buf().to_host_vec(gpu.stream())?, st.latent.cols());
+            out.push((format!("blk.{l}.latent"), all[..pos * n].to_vec()));
+            if self.looped.layers.contains(&l) {
+                let window = pos.saturating_sub(self.sh.window)..pos;
+                let rows = window.flat_map(|q| {
+                    let at = self.sh.ring.row(q as u32) as usize * n;
+                    all[at..at + n].iter().copied()
+                });
+                out.push((format!("blk.{l}.ring"), rows.collect()));
+            }
+            if let Some(index) = &st.index {
+                let keys = index.keys.buf().to_host_vec(gpu.stream())?;
+                let held = keys[..pos * index.keys.cols()].to_vec();
+                out.push((format!("blk.{l}.index_keys"), held));
+            }
+        }
+        Ok(out)
     }
 }

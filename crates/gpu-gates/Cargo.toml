@@ -81,7 +81,7 @@ bloomery-gpu-nemotron-decision = { path = "../gpu-nemotron-decision", optional =
 bloomery-gpu-gemma4a = { path = "../gpu-gemma4a", optional = true }
 # The Mistral Large 4 program, reached only through the `mistrallarge4` feature (its end-to-end gate).
 bloomery-gpu-mistrallarge4 = { path = "../gpu-mistrallarge4", optional = true }
-# The GLM-5.4 program, reached only through the `glmloop` feature (its end-to-end gate).
+# The GLM-5.4 program, reached only through the `glmloop` feature (its gates, command-line tools and seat).
 bloomery-gpu-glmloop = { path = "../gpu-glmloop", optional = true }
 # The Mistral 5 card blocks, reached only through the `mistral5` feature (their block gate).
 bloomery-gpu-mistral5 = { path = "../gpu-mistral5", optional = true }
@@ -455,6 +455,12 @@ required-features = ["deepseek41", "hy4"]
 [[bin]]
 name = "gate_ernie55_serve"
 required-features = ["deepseek41", "ernie55"]
+
+# glmloop-serve: the GLM-5.4 seat of bloomery-serve over the cut's GGUF: the load at the context asked, one chat turn answered, the
+# cut that keeps a prefix by the ring's reach or a checkpoint, the template's call markup parsed.
+[[bin]]
+name = "gate_glmloop_serve"
+required-features = ["deepseek41", "glmloop"]
 
 # slots-serve: the shared slot clauses over the seats of bloomery-serve with no serve gate of their own (raon1, glimmer, flint): two
 # slots planned and loaded, two requests in flight answering the ids each answers alone.

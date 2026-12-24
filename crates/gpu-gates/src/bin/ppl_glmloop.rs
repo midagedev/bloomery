@@ -3,7 +3,7 @@
 //! quantization of the model sits from another on the same text.
 //!
 //!     BLOOMERY_REF_MODEL=<first shard> ppl_glmloop (--ids FILE | --ids-of BASE.kld) --run CTX[xCHUNKS]=OUT.kld ...
-//!                            [--plan-ctx C] [--host-only]
+//!                            [--plan-ctx C] [--host-only] [--units]
 //!     kld_diff A.kld B.kld                    mean KLD ± SE, p50/p99/max, same top, PPL of A and of B
 //!
 //! The command line is `bloomery_gpu_gates::kld::cli`'s, and so is what a run scores: a chunk runs from an
@@ -11,6 +11,10 @@
 //! it. The `kld_base` line's `ppl` is the exponential of the mean loss over those positions. The model is
 //! planned as `generate_glmloop` plans it, at `--plan-ctx` positions, `--host-only` with no routed expert
 //! on the card.
+//!
+//! `--units` feeds a chunk's ids through the first scored one in the prompt batch's units and steps the
+//! rest: `kld_diff` of that base and the same file's without it reads how far a prompt's rows sit from the
+//! steps' at the whole depth of a file.
 
 #[cfg(feature = "glmloop")]
 fn main() -> std::process::ExitCode {
@@ -32,6 +36,7 @@ mod cli {
     use bloomery_gpu_gates::kld::cli::{Args, Spec};
     use bloomery_gpu_gates::{GateError, ref_model_path};
     use bloomery_gpu_glmloop::GlmLoopModel;
+    use bloomery_gpu_glmloop::prefill::prompt;
     use bloomery_levers::{CARD_BUDGET, HOST_LOCK, HOST_POPULATE};
 
     use crate::glmloop_open::{Ask, open};
@@ -39,26 +44,49 @@ mod cli {
     const SPEC: Spec = Spec {
         tool: "ppl_glmloop",
         own: &[],
-        switches: &["--host-only"],
+        switches: &["--host-only", "--units"],
         plan_only: None,
     };
 
     struct Walked {
         m: GlmLoopModel,
         vocab: usize,
+        /// Under `--units`, the ids asked for and not fed: they run at the next read of the logits, more
+        /// than one of them as a prompt.
+        held: Option<Vec<u32>>,
     }
 
     impl PplModel for Walked {
         fn reset(&mut self) -> Result<(), GateError> {
+            if let Some(held) = &mut self.held {
+                held.clear();
+            }
             Ok(self.m.reset()?)
         }
 
         fn step(&mut self, token: u32) -> Result<(), GateError> {
-            self.m.step(&[token])?;
+            match &mut self.held {
+                Some(held) => held.push(token),
+                None => {
+                    self.m.step(&[token])?;
+                }
+            }
             Ok(())
         }
 
         fn logits(&mut self) -> Result<Vec<f32>, GateError> {
+            if let Some(held) = &mut self.held {
+                match held.as_slice() {
+                    [] => {}
+                    [one] => {
+                        self.m.step(&[*one])?;
+                    }
+                    ids => {
+                        prompt(&mut self.m, ids)?;
+                    }
+                }
+                held.clear();
+            }
             let mut row = vec![0.0; self.vocab];
             self.m.logits_into(&mut row)?;
             Ok(row)
@@ -80,7 +108,9 @@ mod cli {
             .ok_or("ppl_glmloop: the open stopped at its plan")?
             .into_model();
         let vocab = m.n_vocab()?;
-        args.walk(&mut Walked { m, vocab }, &ids.for_vocab(vocab)?, vocab)
+        let held = args.switch("--units").then(Vec::new);
+        let ids = ids.for_vocab(vocab)?;
+        args.walk(&mut Walked { m, vocab, held }, &ids, vocab)
     }
 }
 

@@ -128,7 +128,7 @@ impl Step<'_> {
         let out = dest(&mut self.rows.x, self.head, (k, n));
         if let Some(taps) = self.taps.as_deref_mut() {
             let picks = self.kinds[l].host_leg().then(|| self.ffn.route_ids());
-            taps.visit(stream, k, out, picks)?;
+            taps.visit(stream, (k, 1, self.cx.sh.hidden), out, picks)?;
         }
         if l + 1 != self.looped.layers.end {
             return Ok(());
@@ -144,7 +144,10 @@ impl Step<'_> {
             out,
         )?;
         match self.taps.as_deref_mut() {
-            Some(taps) => taps.exit(stream, v.pass as usize, (&self.rows.beta, out)),
+            Some(taps) => {
+                let walk = (v.pass as usize, 1, self.cx.sh.hidden);
+                taps.exit(stream, walk, (&self.rows.beta, out))
+            }
             None => Ok(()),
         }
     }

@@ -288,6 +288,9 @@ pub struct BatchLeg<'a, H: HostExperts> {
     /// Each unit's rows of the block, when the walk set them: the leg's own
     /// copy, so a walk that cuts its rows as it starts can name them.
     unit_rows: Option<Vec<Range<usize>>>,
+    /// The stored layer of each layer of the walk, when the walk set them
+    /// ([`BatchLeg::set_stored`]).
+    stored: Option<&'a [usize]>,
     /// The walk's timing, when it set one ([`BatchLeg::set_timer`]).
     timer: Option<&'a mut dyn LegTimer>,
 }
@@ -310,8 +313,32 @@ impl<'a, H: HostExperts> BatchLeg<'a, H> {
             cols: 0,
             unit_cols: None,
             unit_rows: None,
+            stored: None,
             timer: None,
         }
+    }
+
+    /// The stored layer of each layer of the walk, for a trunk that walks some
+    /// of its stored layers more than once: an exchange is keyed by the stored
+    /// layer, whose experts the host serves, and the timer's marks stay the
+    /// walk's own. Without it the walk's layers are the stored ones.
+    pub fn set_stored(&mut self, stored: &'a [usize]) {
+        self.stored = Some(stored);
+    }
+
+    /// The stored layer `at` runs ([`BatchLeg::set_stored`]). Panics by name on a layer past the
+    /// walk the leg was given.
+    #[must_use]
+    pub fn layer(&self, at: At) -> usize {
+        self.stored.map_or(at.layer, |stored| {
+            *stored.get(at.layer).unwrap_or_else(|| {
+                panic!(
+                    "{WHAT_BATCH}: layer {} of a walk of {} layers",
+                    at.layer,
+                    stored.len()
+                )
+            })
+        })
     }
 
     /// The walk's timing, `timer`'s ([`LegTimer`]): its serves timed, its
@@ -364,11 +391,13 @@ impl<'a, H: HostExperts> BatchLeg<'a, H> {
         self.hsum
     }
 
-    /// `at`'s exchange key over its unit's rows: the unit is the batch's
-    /// label within its group, and the port picks its exchange set in turn.
+    /// `at`'s exchange key over its unit's rows, its layer the stored one
+    /// ([`BatchLeg::layer`]): the unit is the batch's label within its group,
+    /// and the port picks its exchange set in turn.
     #[must_use]
     pub fn key(&self, at: At) -> BatchKey {
-        self.shape().key(at)
+        let layer = self.layer(at);
+        self.shape().key(At { layer, ..at })
     }
 
     /// Mark `site` of `at`'s part on the stream, in the architecture's own
@@ -452,17 +481,17 @@ impl<'a, H: HostExperts> BatchLeg<'a, H> {
         at: At,
         join: impl FnOnce(&CudaStream, &DeviceBuffer<f32>) -> Result<(), GpuError>,
     ) -> Result<(), GpuError> {
-        if !self.tiered(at.layer)? {
+        let key = self.key(at);
+        if !self.tiered(key.layer)? {
             return Err(GpuError::Shape {
                 what: WHAT_BATCH,
                 detail: format!(
                     "a tiered join of layer {}, which no expert tier holds an expert of",
-                    at.layer
+                    key.layer
                 ),
             });
         }
         super::refuse_tier_count(WHAT_BATCH, self.hybrid.tiers().len())?;
-        let key = self.key(at);
         let rows = self.hybrid.tier_rows_of(key, 0)?;
         join(self.stream, rows)?;
         self.hybrid.enqueue_upload(self.stream, self.hsum, key)?;
@@ -503,7 +532,7 @@ impl<H: HostExperts> Port for BatchLeg<'_, H> {
     /// tier's rows: the program's back calls [`BatchLeg::join_tiered`].
     fn serve(&mut self, at: At) -> Result<(), GpuError> {
         let key = self.key(at);
-        let tiered = self.tiered(at.layer)?;
+        let tiered = self.tiered(key.layer)?;
         let Some(t) = self.timer.as_deref_mut() else {
             self.hybrid.serve_key(key)?;
             if tiered {

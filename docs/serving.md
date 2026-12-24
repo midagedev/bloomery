@@ -186,7 +186,7 @@ round advances every busy slot by one token or one drafted pass. A seat runs a r
   eight rows on the qwen38 and qwen3 seats (a plain step is one row, a drafted window several) and two slots on the
   glm, ds41 and mimo2 seats. With three busy slots or more, the glm, ds41 and mimo2 seats run a round as several
   passes, and each pass reads the weights.
-- **Turns.** All other generative CUDA seats (`minimaxm3`, `mistrallarge4`, `hy4`, `flint`, `glimmer`, `musespark`,
+- **Turns.** All other generative CUDA seats that take several slots (`minimaxm3`, `mistrallarge4`, `hy4`, `flint`, `glimmer`, `musespark`,
   `ergo`, `solar2`, `nemotron`, `raon1`, `kimik3`, `ernie55`, `mistral5`, `inkling2`) step their slots in turn, and so
   do the other seats in the cases section 9.1 names (the qwen38 seat under `--place bp`, for one): a round is one
   select and one step for each busy slot. The slots' combined rate is about one slot's. A second slot there lets a
@@ -201,9 +201,10 @@ unless `--mmproj` loads an image encoder, a prompt with more than 4,096 ids past
 calls that end at multiples of 4,096 positions, one a round between the other streams' rounds. The cut calls give the
 same bits and the same cached prefixes as the one call.
 
-**Seats with one slot.** Every generative CUDA seat supports `--parallel N` and `--parallel auto`. Only the CPU host
-seat (`--model host`, the CPU engine with no card) holds one sequence and no resident slots; `--parallel` above 1 or
-`auto` is refused there by name before any plan:
+**Seats with one slot.** The generative CUDA seats support `--parallel N` and `--parallel auto`, except `glmloop`
+(GLM-5.4, whose looped layers' rings hold the end of one sequence). It and the CPU host seat (`--model host`, the CPU
+engine with no card) hold one sequence and no resident slots; `--parallel` above 1 or `auto` is refused there by name
+before any plan:
 
     --parallel 2: the host body holds one sequence and no resident slots; the seat serves --parallel 1
 
@@ -1596,6 +1597,7 @@ with the seat's usage, before `--hf` downloads anything.
 | `solar2`, `nemotron`, `raon1`, `kimik3`, `ernie55` | N or `auto` | no, slots step in turn | no | no | no | |
 | `mistral5` | N or `auto` | no, slots step in turn | yes | no | yes | |
 | `inkling2` | N or `auto` | no, slots step in turn | no | no | yes | |
+| `glmloop` | 1 | | no | no | no | |
 | `host` | 1 | | no | no | no | |
 | `decide` | one request at a time | | no | yes | Clef only | `--head`, `--head-config` |
 

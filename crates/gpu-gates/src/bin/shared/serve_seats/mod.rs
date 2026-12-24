@@ -127,6 +127,7 @@ pub mod mistrallarge4;
         feature = "kimik3",
         feature = "hy4",
         feature = "ernie55",
+        feature = "glmloop",
         feature = "mistral5"
     )
 ))]
@@ -140,6 +141,7 @@ pub mod hybrid;
         feature = "kimik3",
         feature = "hy4",
         feature = "ernie55",
+        feature = "glmloop",
         feature = "mistral5"
     )
 ))]
@@ -147,6 +149,10 @@ pub mod hybrid_draft;
 // The Kimi K3 seat, on the hybrid seat's owner: one sequence, its prompt stepped one id at a time.
 #[cfg(all(feature = "deepseek41", feature = "kimik3"))]
 pub mod kimi_k3;
+// The GLM-5.4 seat, on the hybrid seat's owner: one sequence, its prompt in units of rows, its prefix
+// kept by the rings' reach and at each prompt call's checkpoints.
+#[cfg(all(feature = "deepseek41", feature = "glmloop"))]
+pub mod glmloop;
 // The Hy4-flash seat, on the hybrid seat's owner: resident sequences, the prompt stepped one id at
 // a time.
 #[cfg(all(feature = "deepseek41", feature = "hy4"))]
@@ -426,6 +432,14 @@ pub const SEATS: &[Seat] = &[
         "ergo",
         Serves::Arch(&[Arch::Ergo]),
         ["  ergo    Amazon Ergo                  -m <path>"]
+    ),
+    // The row with its module: a build without the `glmloop` feature serves no glmloop seat.
+    #[cfg(feature = "glmloop")]
+    seat!(
+        glmloop,
+        "glmloop",
+        Serves::Arch(&[Arch::GlmLoop]),
+        ["  glmloop GLM-5.4                      -m <path>"]
     ),
     // The row with its module: a build without the `glimmer` feature serves no glimmer seat.
     #[cfg(feature = "glimmer")]

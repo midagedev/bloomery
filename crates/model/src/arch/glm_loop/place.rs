@@ -52,10 +52,11 @@ pub const FLASH_SEGMENTS: u64 = 80;
 pub const SEG_KEYS: u64 = 64;
 
 /// The bytes of indexer scores a position of the context takes on the card: one f32 a row an indexer
-/// launch scores, on one scratch every full layer uses in turn.
+/// launch scores, on the prompt batch's scratch and the step's own row of one, each of which every
+/// full layer uses in turn.
 #[must_use]
 pub fn index_scores_row_bytes() -> u64 {
-    4 * IDX_CHUNK as u64
+    4 * (IDX_CHUNK as u64 + 1)
 }
 
 fn overflow() -> PlacementError {
@@ -65,16 +66,29 @@ fn overflow() -> PlacementError {
     }
 }
 
-/// The prompt batch's attention buffers over `rows` rows, in f32 values a row unless said: the
-/// residual, the normed input and the output (three hidden rows), the query latent and its norm, the
-/// projected heads, the queries absorbed into the latent beside their roped part, the cached row
-/// (projected, normed, roped), the index queries and their token-per-column copy, the index heads'
-/// weights, the index key before and after its norm, and the heads' values; then a sub-block's
-/// latent outputs, their q8 form and the flash partials over the widest list, which is the first
-/// walk's `top_k` beside the second's window; each row's list, positions and counts; and the q8
-/// forms the projections read at each of their three widths.
+/// The lists a prompt unit keeps, `top_k` cells a row each: one of its own for every full layer whose
+/// list a later walk joins, which that walk reads after the layers between wrote theirs, and one the
+/// other full layers write in turn.
+#[must_use]
+pub fn held_lists(spec: &ModelSpec) -> usize {
+    1 + spec::list_joins(spec)
+        .iter()
+        .filter(|&&joins| joins)
+        .count()
+}
+
+/// The prompt batch's attention buffers over `rows` rows, in f32 or u32 values a row unless said: the
+/// normed input and the output (two hidden rows), the query latent and its norm, the projected heads
+/// and their roped form, the queries absorbed into the latent beside their roped part, the cached row
+/// (projected, normed, roped), the index queries, heads' weights and key, and the heads' values; each
+/// row's rope row and its bits, the lists the unit keeps ([`held_lists`]) and the second walk's, and
+/// its ring row and three counts. Then an indexer launch's queries and weights a token per column with
+/// the list's width, a sub-block's latent outputs and the flash partials over the widest list, which is
+/// the first walk's `top_k` beside the second's window; and the q8 forms the projections read at each
+/// of their three widths.
 pub fn attention_bytes(
     hp: &Hparams,
+    spec: &ModelSpec,
     model: &ModelTensors,
     rows: u64,
 ) -> Result<u64, PlacementError> {
@@ -83,17 +97,19 @@ pub fn attention_bytes(
         (w(hp.n_embd), w(hp.n_head), w(hp.kv_lora), w(hp.rope_dims));
     let (q_lora, idx_heads, idx_d) = (w(hp.q_lora), w(hp.indexer_heads), w(hp.indexer_d));
     let values = heads * w(hp.head_v);
-    let listed = w(hp.indexer_top_k) + w(hp.region.window);
-    let row_values = 3 * hidden
+    let top_k = w(hp.indexer_top_k);
+    let listed = top_k + w(hp.region.window);
+    let index = idx_heads * (idx_d + 1);
+    let row_values = 2 * hidden
         + 2 * q_lora
-        + heads * w(hp.head_k)
+        + 2 * heads * w(hp.head_k)
         + heads * (latent + rope)
         + 3 * (latent + rope)
-        + 2 * idx_heads * idx_d
-        + idx_heads
-        + 2 * idx_d
+        + index
+        + idx_d
         + values
         + 2 * rope
+        + w(held_lists(spec)) * top_k
         + listed
         + 4;
     let q_rows = w(ATTN_ROWS) * heads;
@@ -102,7 +118,7 @@ pub fn attention_bytes(
     } else {
         FLASH_SEGMENTS
     };
-    let sub_values = q_rows * (latent + 1 + segments * (latent + 2));
+    let launch_values = w(IDX_CHUNK) * index + 1 + q_rows * (latent + segments * (latent + 2));
     let (mut from_hidden, mut from_query, mut from_values) =
         (Forms::default(), Forms::default(), Forms::default());
     for l in 0..hp.n_trunk {
@@ -119,20 +135,14 @@ pub fn attention_bytes(
             from_query = from_query.with(reads(stems::INDEXER_ATTN_Q_B)?);
         }
     }
-    let outputs = Forms {
-        q128: true,
-        q32: false,
-        fp4: false,
-    };
     let terms = [
         row_values
             .checked_mul(rows)
-            .and_then(|v| v.checked_add(sub_values))
+            .and_then(|v| v.checked_add(launch_values))
             .and_then(|v| v.checked_mul(4)),
         from_hidden.bytes(rows, hidden),
         from_query.bytes(rows, q_lora),
         from_values.bytes(rows, values),
-        outputs.bytes(q_rows, latent),
         dense_route_bytes(rows),
     ];
     terms
@@ -159,7 +169,7 @@ pub fn prompt_reserve_bytes(
     let ffn = routed_batch(spec, model, rows, false)?.bytes(rows);
     [walk, damp, ffn]
         .into_iter()
-        .try_fold(attention_bytes(hp, model, rows)?, |sum, t| {
+        .try_fold(attention_bytes(hp, spec, model, rows)?, |sum, t| {
             sum.checked_add(t?)
         })
         .ok_or_else(overflow)
@@ -429,19 +439,25 @@ mod tests {
     }
 
     /// The prompt batch's bytes by the released widths, at Q4_K projections and 512 rows: the
-    /// attention's float rows are 104,676 values a row and 41,633 a query head of a sub-block of 8
-    /// rows [derived], and beside them the q8 columns the projections read of the hidden row, the
-    /// query latent and the heads' values, those of a sub-block's latent outputs and the route; the
-    /// scores are 16 f32 a position. Mutant: a term of the front left out, or the list counted
-    /// without the second walk's window.
+    /// attention's rows are 127,076 values a row, 4,128 a row of an indexer launch of 16 beside the
+    /// list's width, and 41,632 a query head of a sub-block of 8 rows [derived], and beside them the q8
+    /// columns the projections read of the hidden row, the query latent and the heads' values, and the
+    /// route; the scores are 16 f32 a position and the step's one. Mutants: a term of the front left
+    /// out, the list counted without the second walk's window, or one list held for the whole trunk.
     #[test]
     fn the_prompt_reserve_counts_the_front() {
         let inputs = inputs("reserve", Ty::Iq2Xxs, Ty::Iq2Xxs);
         let rows = PROMPT_ROWS as u64;
-        let attention = attention_bytes(&inputs.hp, &inputs.model, rows).expect("sized");
-        let floats = 4 * (104_676 * rows + 8 * 64 * (512 + 1 + 80 * 514));
+        let attention =
+            attention_bytes(&inputs.hp, &inputs.spec, &inputs.model, rows).expect("sized");
+        assert_eq!(
+            held_lists(&inputs.spec),
+            8,
+            "the loop's seven full layers and the rest's one"
+        );
+        let floats = 4 * (127_076 * rows + 16 * 4_128 + 1 + 8 * 64 * (512 + 80 * 514));
         let q8 = q8_act_bytes;
-        let forms = q8(rows, 6_144) + q8(rows, 2_048) + q8(rows, 64 * 256) + q8(8 * 64, 512);
+        let forms = q8(rows, 6_144) + q8(rows, 2_048) + q8(rows, 64 * 256);
         assert_eq!(
             attention,
             floats + forms + dense_route_bytes(rows).expect("a route")
@@ -451,12 +467,12 @@ mod tests {
         println!("prompt reserve: attention {attention} B, whole {whole} B");
         assert_eq!(inputs.prompt_reserve, whole);
         assert!(whole > attention);
-        assert_eq!(index_scores_row_bytes(), 64);
+        assert_eq!(index_scores_row_bytes(), 68);
         let kv = &inputs.kv;
         let rope_rows = kv
             .clone()
             .with_position_scratch(0)
             .stage_position_bytes(4_096);
-        assert_eq!(kv.stage_position_bytes(4_096) - rope_rows, 64 * 4_096);
+        assert_eq!(kv.stage_position_bytes(4_096) - rope_rows, 68 * 4_096);
     }
 }

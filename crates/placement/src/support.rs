@@ -63,8 +63,6 @@ pub const fn backends(p: Program) -> &'static [Backend] {
             &[Backend::Cuda, Backend::Metal]
         }
         Program::Host => &[Backend::Cpu],
-        // Described and planned, served by no backend.
-        Program::GlmLoopBody => &[],
         Program::Deepseek41Chain
         | Program::Qwen3moeBody
         | Program::Glm5nextBody
@@ -84,6 +82,7 @@ pub const fn backends(p: Program) -> &'static [Backend] {
         | Program::Ernie55Body
         | Program::ErgoBody
         | Program::Mistral5Body
+        | Program::GlmLoopBody
         | Program::GlimmerBody => &[Backend::Cuda],
     }
 }
@@ -1124,6 +1123,37 @@ pub const ROWS: &[Row] = &[
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/ernie55/mod.rs", "cut_checkpointed("),
+    }),
+    row!(GlmLoopBody, Cuda, "--model glmloop", ["GLM-5.4"], [
+        "crates/gpu-glmloop/",
+        "crates/gpu-gates/src/bin/shared/serve_seats/glmloop.rs",
+        "crates/model/src/arch/glm_loop/",
+        "crates/app/src/arch/glmloop/",
+        "crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs",
+        "crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs",
+    ], {
+        host: at("crates/gpu-glmloop/src/body.rs", "HostResidency"),
+        nvme: at("crates/gpu-glmloop/src/body.rs", "hosted_hybrid_tiered("),
+        node: missing("no LegFamily: the tier card and the Spark node do not serve its experts"),
+        xstream: missing("no XStreamBody: BLOOMERY_XSTREAM split does not reach this body"),
+        residency: missing("the experts stay where the plan put them: the machine counts a stored layer once a unit, and this trunk walks half of its layers twice"),
+        prompt_stream: missing("host experts are served per layer, never moved onto the card during a prompt call"),
+        checkpoint: at("crates/gpu-glmloop/src/rings.rs", "Checkpoints"),
+        draft_mtp: missing("the file's next-token layer is not run"),
+        draft_block: missing("no DSpark/DFlash draft is served for this family"),
+        draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
+        parallel: missing("one sequence: the looped layers' rings hold the end of one, so --parallel above 1 is refused by name"),
+        ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
+        ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
+        tools: at("crates/model/src/arch/glm_loop/spec.rs", "chat_of("),
+        images: missing("the checkpoint's vision tower is not read"),
+        prompt_cache: missing(HYBRID_NO_CACHE),
+        slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
+        kv_share: na(ONE_SLOT_NO_SHARE),
+        draft_sampled: na(NO_DRAFT),
+        giveback: na(NO_ROOMS),
+        cut: at("crates/app/src/arch/glmloop/mod.rs", "cut_checkpointed("),
     }),
     row!(Mistral5Body, Cuda, "--model mistral5", ["Mistral 5 Nano"], [
         "crates/gpu-mistral5/",

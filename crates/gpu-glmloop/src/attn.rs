@@ -33,15 +33,15 @@ const _: () = assert!(place::SEG_KEYS as usize == bloomery_gpu::flash::MMA_SEG_K
 
 /// The kernels an attention half launches beyond the `Gpu`'s own.
 pub(crate) struct Kernels {
-    fused: FusedKernels,
-    flash: FlashKernels,
-    index_key: IndexKeyKernels,
-    indexer: IndexerKernels,
-    step: StepKernels,
-    kgemv: KGemvKernels,
-    g32: Gemm32Kernels,
+    pub(crate) fused: FusedKernels,
+    pub(crate) flash: FlashKernels,
+    pub(crate) index_key: IndexKeyKernels,
+    pub(crate) indexer: IndexerKernels,
+    pub(crate) step: StepKernels,
+    pub(crate) kgemv: KGemvKernels,
+    pub(crate) g32: Gemm32Kernels,
     /// Read by [`GqaCx`], which every [`Site`] takes; no launch here runs it.
-    gqa: FlashGqaKernels,
+    pub(crate) gqa: FlashGqaKernels,
 }
 
 /// A full layer's index keys, one a context position, and the list its last step picked.
@@ -281,7 +281,7 @@ impl<'a> Cx<'a> {
     ) -> Result<(), GpuError> {
         let cx = self.site_cx();
         if site.reads() == Form::Q8x128 {
-            crate::collect::site(self.gpu, site, x)?;
+            crate::collect::site(self.gpu, site, x, 1)?;
             let act = acts.q8_1_at(STEP, site.k(), 1)?;
             site.kgemv(&cx, act, l, y)
         } else {

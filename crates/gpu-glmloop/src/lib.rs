@@ -2,17 +2,22 @@
 //! lists shared layers read, a sigmoid-routed block over the common host tier, and a trunk that
 //! walks one region of its layers twice, each walk damped by a gate of its own.
 //!
-//! The body runs one token a step ([`Body`]). It has no prompt batch, no next-token draft, no
-//! adaptive residency, no expert tier card and no parked sequences; an open that asks for one of
-//! the last three is refused by name.
+//! The body runs one token a step ([`Body`]) and a prompt in units of rows ([`prefill`]). It has no
+//! next-token draft, no adaptive residency, no expert tier card and no parked sequences; an open that
+//! asks for one of the last three is refused by name.
 
 mod attn;
 pub mod body;
 pub mod collect;
 mod ffn;
+pub mod prefill;
+pub mod rings;
 mod step;
 mod taps;
 mod tensors;
 
 pub use body::{Body, GlmLoopModel};
 pub use taps::StepTaps;
+
+/// The rows from which a unit's shared expert runs over the unit; under them it runs a row at a time.
+pub use bloomery_gpu_deepseek41::shared_routed::GATED_FROM;

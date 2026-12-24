@@ -22,6 +22,7 @@ use crate::media::SharedMediaModel;
 use crate::{Engine, MockEngine};
 
 const SOLAR_TEMPLATE: &str = include_str!("../tests/fixtures/solar-chat-template.jinja");
+const GLM54_TEMPLATE: &str = include_str!("../../jinja/tests/fixtures/glm54-chat-template.jinja");
 const V41_SPACED_TEMPLATE: &str =
     include_str!("../tests/fixtures/v41-dsml-spaced-chat-template.jinja");
 const INKLING_TEMPLATE: &str = include_str!("../tests/fixtures/inkling2-mini-chat-template.jinja");
@@ -124,7 +125,7 @@ const INKLING: Specials = &[
 fn specials_of(name: &str) -> Specials {
     match name {
         "qwen3" | "qwen36" | "qwen38" => QWEN,
-        "glm5" => GLM,
+        "glm5" | "glm54" => GLM,
         "v41" | "v41-spaced" | "v41-official" => V41,
         "nemotron" | "nemotron-bolt" | "nemotron-super" => NEMOTRON,
         "solar" => SOLAR,
@@ -132,11 +133,12 @@ fn specials_of(name: &str) -> Specials {
     }
 }
 
-/// Every chat template family the serve tests render: the shared fixtures, Solar's and the V4.1
-/// release's spaced DSML spelling.
+/// Every chat template family the serve tests render: the shared fixtures, Solar's, GLM-5.4's and the
+/// V4.1 release's spaced DSML spelling.
 fn templates() -> Vec<(&'static str, &'static str)> {
     let mut all: Vec<_> = FIXTURE_TEMPLATES.to_vec();
     all.push(("solar", SOLAR_TEMPLATE));
+    all.push(("glm54", GLM54_TEMPLATE));
     all.push(("v41-spaced", V41_SPACED_TEMPLATE));
     all.push(("v41-official", crate::v41::TEMPLATE));
     all

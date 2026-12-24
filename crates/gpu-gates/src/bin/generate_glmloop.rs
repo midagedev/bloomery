@@ -15,7 +15,7 @@
 //! `--plan` prints the plan's lines and ends before the load: it reads the shards' headers alone.
 //!
 //! `--imatrix` collects instead of generating (`bloomery_gpu_gates::imatrix_walk`): FILE cut into chunks of
-//! C ids, each run from an empty model a step an id, the collector attached
+//! C ids, each run from an empty model in units of rows, the collector attached
 //! (`bloomery_gpu_glmloop::collect`), on a plan with no routed expert on the card. `--save-every K` writes
 //! the collection so far every K chunks and `--resume` goes on from OUT at the chunk it names.
 //!
@@ -46,6 +46,7 @@ mod cli {
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_gates::{GateError, imatrix_walk, ref_model_path};
     use bloomery_gpu_glmloop::collect;
+    use bloomery_gpu_glmloop::prefill::{T_MAX, prompt};
     use bloomery_levers::{CARD_BUDGET, HOST_LOCK, HOST_POPULATE};
     use gguf::{Split, Value};
     use runtime::{Target, Want};
@@ -68,9 +69,6 @@ mod cli {
         "--save-every",
     ];
     const SWITCHES: [&str; 3] = ["--host-only", "--plan", "--resume"];
-
-    /// A collecting walk's step line comes every this many steps of a chunk.
-    const PROGRESS_EVERY: usize = 128;
 
     fn refuse(what: impl std::fmt::Display) -> GateError {
         format!("{NAME}: {what}").into()
@@ -303,17 +301,16 @@ mod cli {
         imatrix_walk::collect(m, tok, files, cut, save_every, done, |m, chunk| {
             m.reset()?;
             let t = Instant::now();
-            for (i, &id) in chunk.iter().enumerate() {
-                m.step(&[id])?;
-                if (i + 1) % PROGRESS_EVERY == 0 {
-                    let s = t.elapsed().as_secs_f64();
-                    eprintln!(
-                        "imatrix step {}/{} wall_s={s:.1} chunk_projected_s={:.0}",
-                        i + 1,
-                        chunk.len(),
-                        s / (i + 1) as f64 * chunk.len() as f64
-                    );
-                }
+            let mut fed = 0;
+            for unit in chunk.chunks(T_MAX) {
+                prompt(m, unit)?;
+                fed += unit.len();
+                let s = t.elapsed().as_secs_f64();
+                eprintln!(
+                    "imatrix row {fed}/{} wall_s={s:.1} chunk_projected_s={:.0}",
+                    chunk.len(),
+                    s / fed as f64 * chunk.len() as f64
+                );
             }
             Ok(())
         })

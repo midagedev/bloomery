@@ -1,4 +1,4 @@
-//! The `glm_loop` one-token body end to end on the fixture cut, against the reference sets of the
+//! The `glm_loop` body, a token a step and a prompt in units, end to end on the fixture cut, against the reference sets of the
 //! Hugging Face forward (`refset::arch::glm_loop`, CPU f32 over the cut's stored FP8 bits).
 //!
 //! A set's prompt is fed one token a step, and at each position the set dumps the step's taps are
@@ -9,6 +9,12 @@
 //! short prompt; a second file, the cut in the released file's mix, has them on the host (`mix-host`)
 //! and read through the NVMe tier for half of each layer (`mix-paged`). One prompt's last logits are
 //! then compared between the loads, and the importance collector's counts with the picks the taps saw.
+//!
+//! Each set's prompt is then fed again in units of rows, cut inside the second walk's window, at its edge
+//! and past it ([`unit_widths`]). The units' rows, damp values, lists and picks are held to the same
+//! reference bands, and to the steps' own beside the logits at each unit's end and every row a later step
+//! reads. From [`GATED_FROM`] rows up a row's bits are the same at any width of its unit, and a unit's
+//! collected entries count the unit's own picks.
 //!
 //! What a band allows is the distance between the two arithmetics, not an error of the program: the
 //! kernels quantize each projection's input to 8 bits and read the FP8 values as Q8_0 blocks, where
@@ -35,20 +41,23 @@ mod gate_card;
 mod gate {
     use crate::gate_card;
     use bloomery_gpu::GpuModel;
+    use bloomery_gpu::checkpoint::prompt_marked;
     use bloomery_gpu::host::served::TierBody;
+    use bloomery_gpu::imatrix::Collector;
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_gates::imatrix_walk;
     use bloomery_gpu_gates::prompts::{GreedyRow, compare_forced};
     use bloomery_gpu_gates::rel::rel;
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
     use bloomery_gpu_gates::{GateError, RefManifest, bits_equal, checks_failed, verdict};
-    use bloomery_gpu_glmloop::{Body, StepTaps, collect};
+    use bloomery_gpu_glmloop::prefill::{T_MAX, prompt as feed};
+    use bloomery_gpu_glmloop::{Body, GATED_FROM, StepTaps, collect};
     use bloomery_levers::HostCfg;
     use gguf::Split;
     use model::arch::glm_loop::place::PlanInputs;
     use model::arch::names;
     use model::placement::{ArenaFloor, PlanLevers, expert_nvme_tier_at, workstation};
-    use models::{Mixer, Selector};
+    use models::{Mixer, Selector, Visit};
     use refset::arch::glm_loop::fixture::{LONG, MID, MID_K64, SHORT, TF};
     use refset::arch::glm_loop::set::GlmSet;
     use std::collections::BTreeSet;
@@ -124,6 +133,9 @@ mod gate {
     const EDGE_SWAPS: usize = 6;
     /// A collected sum against the same squares in f64: `prompt` f32 additions' rounding.
     const SUM_BAND: f64 = 1.0e-4;
+    /// A weight's collected sums over units against the steps', relative L2: 4.05e-2, where a row's pick
+    /// moved to another expert; 1.48 (the second walk reading the first's rows).
+    const UNIT_SUM_BAND: f64 = 1.0e-1;
 
     /// The block matrices whose input's f32 row the step does not hold, or which stay Q8_0
     /// (`bloomery_gpu_glmloop::collect`).
@@ -145,9 +157,12 @@ mod gate {
     /// The ids [`cut_keeps_the_ring`] cuts and feeds again.
     const CUT: usize = 24;
 
-    /// The reference clauses a set has: rows, damp values, lists, picks, logits; `short` adds its
-    /// greedy ids.
-    const SET_CLAUSES: usize = 5;
+    /// The reference clauses a set has, a token a step: rows, damp values, lists, picks, logits; and in
+    /// units, whose logits are the last row's alone, the first four. `short` adds its greedy ids to each.
+    const SET_CLAUSES: usize = 9;
+    /// The widths of a prompt's first units: one that ends inside the second walk's window of 128 rows,
+    /// one at its edge, one a row longer than it, and one row.
+    const FIRST_UNITS: [usize; 4] = [100, 28, 129, 1];
 
     const HOST_CFG: HostCfg = HostCfg {
         populate: false,
@@ -234,6 +249,9 @@ mod gate {
         betas: Vec<Vec<f32>>,
         logits: Vec<f32>,
         last: u32,
+        /// The logits after each of [`unit_widths`]'s units, and every store's rows after the prompt.
+        ends: Vec<Vec<f32>>,
+        stores: Vec<(String, Vec<u16>)>,
     }
 
     /// The largest value of a clause and where it was read.
@@ -328,7 +346,22 @@ mod gate {
         }
         let mut m = Body::open_placed(split, &plan, &inputs, 0, HOST_CFG)?;
         Body::arm_taps(&mut m, true)?;
+        Body::arm_unit_taps(&mut m, true)?;
         Ok(m)
+    }
+
+    /// The units a prompt of `n` ids is fed in: `first`, then as many of the widest as fit.
+    fn unit_widths(first: &[usize], n: usize) -> Vec<usize> {
+        let (mut out, mut left) = (Vec::new(), n);
+        let widths = first.iter().copied().chain(std::iter::repeat(T_MAX));
+        for w in widths {
+            if left == 0 {
+                break;
+            }
+            out.push(w.min(left));
+            left -= w.min(left);
+        }
+        out
     }
 
     /// `s`'s prompt from position 0, a token a step.
@@ -340,7 +373,17 @@ mod gate {
             betas: vec![Vec::new(); s.regions.cycles],
             logits: Vec::new(),
             last: 0,
+            ends: Vec::new(),
+            stores: Vec::new(),
         };
+        let mut end = 0;
+        let ends: Vec<usize> = unit_widths(&FIRST_UNITS, s.tokens.len())
+            .into_iter()
+            .map(|w| {
+                end += w;
+                end
+            })
+            .collect();
         for (p, id) in s.tokens.iter().enumerate() {
             out.last = m.step(&[*id])?;
             let (gpu, _, body) = m.body_parts(NAME)?;
@@ -353,8 +396,146 @@ mod gate {
             if p >= from {
                 out.logits.extend(m.logits()?);
             }
+            if ends.contains(&(p + 1)) {
+                out.ends.push(m.logits()?);
+            }
         }
+        let (gpu, _, body) = m.body_parts(NAME)?;
+        out.stores = body.store_rows(gpu, s.tokens.len())?;
         Ok(out)
+    }
+
+    /// `s`'s prompt from position 0 in [`unit_widths`]'s units, one a call.
+    fn read_units(m: &mut GpuModel<Body>, s: &GlmSet<'_>) -> Result<Read, GateError> {
+        m.reset()?;
+        let mut out = Read {
+            taps: Vec::new(),
+            betas: vec![Vec::new(); s.regions.cycles],
+            logits: Vec::new(),
+            last: 0,
+            ends: Vec::new(),
+            stores: Vec::new(),
+        };
+        let mut at = 0;
+        for w in unit_widths(&FIRST_UNITS, s.tokens.len()) {
+            out.last = feed(m, &s.tokens[at..at + w])?;
+            out.ends.push(m.logits()?);
+            let held = s.positions.iter().filter(|p| (at..at + w).contains(p));
+            let rows: Vec<usize> = held.map(|p| p - at).collect();
+            let (gpu, _, body) = m.body_parts(NAME)?;
+            let (betas, taps) = body.unit_taps(gpu, at as u32, &rows)?;
+            out.taps.extend(taps);
+            for (all, unit) in out.betas.iter_mut().zip(betas) {
+                all.extend(unit);
+            }
+            at += w;
+        }
+        let (gpu, _, body) = m.body_parts(NAME)?;
+        out.stores = body.store_rows(gpu, at)?;
+        Ok(out)
+    }
+
+    /// The relative L2 of two stores' rows, which hold binary16 values.
+    fn store_rel(ours: &[u16], theirs: &[u16]) -> f64 {
+        let wide =
+            |v: &[u16]| -> Vec<f32> { v.iter().map(|&h| gguf::quant::half_to_f32(h)).collect() };
+        rel(&wide(ours), &wide(theirs))
+    }
+
+    /// The first row of each store that is not the other's bits, over `n` positions; a ring's rows are its
+    /// window's.
+    fn first_parted(
+        ours: &[(String, Vec<u16>)],
+        theirs: &[(String, Vec<u16>)],
+        n: usize,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for ((name, a), (_, b)) in ours.iter().zip(theirs) {
+            let rows = if name.ends_with(".ring") {
+                n.min(128)
+            } else {
+                n
+            };
+            let cols = a.len() / rows.max(1);
+            if let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) {
+                out.push(format!("{name} row {}", i / cols.max(1)));
+            }
+        }
+        out
+    }
+
+    /// A prompt in units leaves what it leaves a token a step: each dumped row of every visit and walk,
+    /// each damp value, each list and pick, the logits after each unit, and every row a later step reads.
+    /// The two run other kernels (a GEMM's quantized columns, a step's row), each as far from the
+    /// reference as from the other, so what parts them is held to the bands that hold each to the
+    /// reference ([`WIDE`], [`EDGE_SWAPS`]). Read here, and with the second walk reading the first's rows:
+    /// a row 6.4e-2, 7.8e-1; the logits 2.7e-2, 4.4e-1; a store 3.1e-2, 2.6e-1; the picks two, five. A damp
+    /// value reads 6.2e-3.
+    fn units_are_steps(tag: &str, units: &Read, steps: &Read) -> Result<bool, GateError> {
+        if !tier::run_clause("units_are_steps", Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let mut rows = Worst::default();
+        let (mut lists, mut picks) = (0, 0);
+        for (i, (u, s)) in units.taps.iter().zip(&steps.taps).enumerate() {
+            let pairs = u
+                .outs
+                .iter()
+                .zip(&s.outs)
+                .chain(u.exits.iter().zip(&s.exits));
+            for (k, (a, b)) in pairs.enumerate() {
+                rows.add(rel(a, b), || format!("dump {i} row {k}"));
+            }
+            for (a, b) in u.lists.iter().zip(&s.lists) {
+                if let (Some(a), Some(b)) = (a, b) {
+                    lists = lists.max(missing(a, b).max(missing(b, a)));
+                }
+            }
+            for (a, b) in u.picks.iter().zip(&s.picks) {
+                picks = picks.max(missing(a, b));
+            }
+        }
+        let mut betas = Worst::default();
+        for (walk, (a, b)) in units.betas.iter().zip(&steps.betas).enumerate() {
+            for (p, (a, b)) in a.iter().zip(b).enumerate() {
+                betas.add(f64::from((a - b).abs()), || format!("walk {walk} p{p}"));
+            }
+        }
+        let mut logits = Worst::default();
+        for (i, (a, b)) in units.ends.iter().zip(&steps.ends).enumerate() {
+            logits.add(rel(a, b), || format!("unit {i}"));
+        }
+        let mut stores = Worst::default();
+        for ((name, a), (_, b)) in units.stores.iter().zip(&steps.stores) {
+            stores.add(store_rel(a, b), || name.clone());
+        }
+        let shapes = |r: &Read| {
+            let lens: Vec<usize> = r.stores.iter().map(|s| s.1.len()).collect();
+            let betas: Vec<usize> = r.betas.iter().map(Vec::len).collect();
+            (r.taps.len(), betas, r.ends.len(), lens)
+        };
+        let whole = shapes(units) == shapes(steps);
+        let pass = whole
+            && rows.within(WIDE.parted)
+            && betas.within(WIDE.beta)
+            && logits.within(WIDE.logits)
+            && stores.within(WIDE.parted)
+            && lists <= EDGE_SWAPS
+            && picks <= WIDE.picks;
+        println!(
+            "units_are_steps {tag} rows={:.3e} at {} betas={:.3e} at {} logits={:.3e} at {} stores={:.3e} \
+             at {} lists_moved={lists} picks_moved={picks} whole={whole} {}",
+            rows.value,
+            rows.at,
+            betas.value,
+            betas.at,
+            logits.value,
+            logits.at,
+            stores.value,
+            stores.at,
+            verdict(pass)
+        );
+        Ok(pass)
     }
 
     /// The members of `a` that `b` lacks; both ascending.
@@ -690,10 +871,67 @@ mod gate {
         Ok(names.map(|(_, t)| t.name.clone()).collect())
     }
 
+    /// The entries the collector holds, written as its file is and read back.
+    fn collected(
+        collector: &Collector,
+        prompt: &[u32],
+    ) -> Result<Vec<imatrix_walk::Entry>, GateError> {
+        let dir = std::env::temp_dir().join(format!("{NAME}.{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let out = dir.join("imatrix.gguf");
+        collector.write(&out, (prompt.len() as u32, 1), SHORT)?;
+        let (_, entries) = imatrix_walk::read(&out)?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(entries)
+    }
+
+    /// One row's picks of every visit added to its layer's counts.
+    fn count_picks(counts: &mut [Vec<u32>], visits: &[Visit], picks: &[Vec<u32>]) {
+        for (v, ids) in visits.iter().zip(picks) {
+            for e in ids {
+                counts[v.layer as usize][*e as usize] += 1;
+            }
+        }
+    }
+
+    /// The entries that do not count what they were fed over `n` positions: each dense weight a row a
+    /// visit of its layer, each expert its picks.
+    fn miscounted(
+        entries: &[imatrix_walk::Entry],
+        visits: &[Visit],
+        n: usize,
+        picks: &[Vec<u32>],
+    ) -> Result<Vec<String>, GateError> {
+        let mut wrong = Vec::new();
+        for (name, _, n_mat, _, counts) in entries {
+            let layer = name.strip_prefix("blk.").and_then(|r| r.split('.').next());
+            let l: usize = layer
+                .ok_or_else(|| format!("{name}: no layer's"))?
+                .parse()?;
+            let walks = visits.iter().filter(|v| v.layer as usize == l).count();
+            // The indexer runs on a layer's first visit alone.
+            let rows = if name.contains(".indexer.") { 1 } else { walks };
+            let as_fed = if *n_mat == 1 {
+                f64::from(counts[0]) == (rows * n) as f64
+            } else {
+                counts.len() == picks[l].len()
+                    && counts
+                        .iter()
+                        .zip(&picks[l])
+                        .all(|(c, p)| f64::from(*c) == f64::from(*p))
+            };
+            if !as_fed {
+                wrong.push(name.clone());
+            }
+        }
+        Ok(wrong)
+    }
+
     /// The importance collector over `prompt` on the load of `path`: its file names the weights
     /// [`fed_names`] lists, each dense weight counts a row and each expert its picks at every visit of its
     /// layer, so a looped layer's two visits are one entry, and the last layer's gate sums are the squares of
-    /// the rows it was handed.
+    /// the rows it was handed. Then the same prompt in units: the same entries, each expert's count its picks
+    /// over the units' own rows, and each weight's sums the steps' within [`UNIT_SUM_BAND`].
     fn collector_counts_each_visit(
         m: &mut GpuModel<Body>,
         path: &Path,
@@ -713,11 +951,7 @@ mod gate {
             m.step(&[*id])?;
             let (gpu, _, body) = m.body_parts(NAME)?;
             let taps = body.step_taps(gpu)?;
-            for (v, ids) in visits.iter().zip(&taps.picks) {
-                for e in ids {
-                    picks[v.layer as usize][*e as usize] += 1;
-                }
-            }
+            count_picks(&mut picks, &visits, &taps.picks);
             let row = body
                 .hybrid()
                 .boundary()
@@ -730,39 +964,26 @@ mod gate {
                 }
             }
         }
-        let dir = std::env::temp_dir().join(format!("{NAME}.{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        let out = dir.join("imatrix.gguf");
-        collector.write(&out, (prompt.len() as u32, 1), SHORT)?;
-        let (_, entries) = imatrix_walk::read(&out)?;
-        std::fs::remove_dir_all(&dir)?;
+        let entries = collected(collector, prompt)?;
+        collector.reset();
+        m.reset()?;
+        let (mut unit_picks, mut at) = (vec![vec![0u32; N_EXPERT]; layers], 0);
+        for w in unit_widths(&FIRST_UNITS, prompt.len()) {
+            feed(m, &prompt[at..at + w])?;
+            let (gpu, _, body) = m.body_parts(NAME)?;
+            let every: Vec<usize> = (0..w).collect();
+            let (_, taps) = body.unit_taps(gpu, at as u32, &every)?;
+            for row in &taps {
+                count_picks(&mut unit_picks, &visits, &row.picks);
+            }
+            at += w;
+        }
+        let in_units = collected(collector, prompt)?;
 
         let named: BTreeSet<String> = entries.iter().map(|e| e.0.clone()).collect();
         let fed = fed_names(path, layers)?;
         let unlike: Vec<&String> = named.symmetric_difference(&fed).collect();
-        let mut wrong = Vec::new();
-        for (name, _, n_mat, _, counts) in &entries {
-            let layer = name.strip_prefix("blk.").and_then(|r| r.split('.').next());
-            let l: usize = layer
-                .ok_or_else(|| format!("{name}: no layer's"))?
-                .parse()?;
-            let walks = visits.iter().filter(|v| v.layer as usize == l).count();
-            // The indexer runs on a layer's first visit alone.
-            let rows = if name.contains(".indexer.") { 1 } else { walks };
-            let as_picked = if *n_mat == 1 {
-                f64::from(counts[0]) == (rows * prompt.len()) as f64
-            } else {
-                let picks = &picks[l];
-                counts.len() == picks.len()
-                    && counts
-                        .iter()
-                        .zip(picks)
-                        .all(|(c, p)| f64::from(*c) == f64::from(*p))
-            };
-            if !as_picked {
-                wrong.push(name.clone());
-            }
-        }
+        let wrong = miscounted(&entries, &visits, prompt.len(), &picks)?;
         let gate = &names::routed_stacks(last)[0];
         let held = entries.iter().find(|e| e.0 == *gate);
         let off = held.map_or(f64::INFINITY, |(_, _, _, held, _)| {
@@ -771,19 +992,36 @@ mod gate {
                 .map(|(a, b)| (f64::from(*a) - b).abs() / b.max(1e-12))
                 .fold(0.0, f64::max)
         });
-        let pass = unlike.is_empty() && wrong.is_empty() && off <= SUM_BAND;
+        let uncounted = miscounted(&in_units, &visits, prompt.len(), &unit_picks)?;
+        let (mut units, mut unfed) = (Worst::default(), Vec::new());
+        for (name, _, _, sums, _) in &entries {
+            match in_units.iter().find(|e| e.0 == *name) {
+                Some(own) => units.add(rel(&own.3, sums), || name.clone()),
+                None => unfed.push(name),
+            }
+        }
+        let as_steps = in_units.len() == entries.len()
+            && unfed.is_empty()
+            && uncounted.is_empty()
+            && units.within(UNIT_SUM_BAND);
+        let pass = unlike.is_empty() && wrong.is_empty() && off <= SUM_BAND && as_steps;
         println!(
             "collector_counts_each_visit entries={} of the file's {} unlike={unlike:?} miscounted={wrong:?} \
-             last gate's sums off by {off:.2e} (band {SUM_BAND:.0e}) {}",
+             last gate's sums off by {off:.2e} (band {SUM_BAND:.0e}); in units entries={} \
+             unfed={unfed:?} miscounted={uncounted:?} sums off by {:.2e} at {} (band {UNIT_SUM_BAND:.0e}) {}",
             named.len(),
             fed.len(),
+            in_units.len(),
+            units.value,
+            units.at,
             verdict(pass)
         );
         Ok(pass)
     }
 
     /// A model cut back by [`CUT`] positions and fed the same ids again reads the logits it read
-    /// before, and a cut past what the ring keeps is refused.
+    /// before, and a cut past what the ring keeps is refused. The ids
+    /// after the cut read in a unit of their own what they read at the end of a longer one.
     fn cut_keeps_the_ring(m: &mut GpuModel<Body>, prompt: &[u32]) -> Result<bool, GateError> {
         if !tier::run_clause("cut_keeps_the_ring", Tag::SelfConsistency)? {
             return Ok(true);
@@ -792,16 +1030,97 @@ mod gate {
         m.step(prompt)?;
         let (want, end) = (m.logits()?, m.pos());
         let at = end - CUT as u32;
-        let keeps = m.body(NAME)?.keepable(end, at);
+        let keeps = m.body(NAME)?.kept(at, end).at;
         m.rollback(at)?;
         m.step(&prompt[at as usize..])?;
         let same = bits_equal(&want, &m.logits()?);
-        let deep = m.body(NAME)?.keepable(end, 1);
+        // The same prompt in one call of units, cut back and its end fed again as a unit of its own.
+        m.reset()?;
+        feed(m, prompt)?;
+        let in_units = m.logits()?;
+        m.rollback(at)?;
+        feed(m, &prompt[at as usize..])?;
+        let again = bits_equal(&m.logits()?, &in_units);
+        let units = rel(&in_units, &want);
+        let deep = m.body(NAME)?.kept(1, end).at;
         let refused = m.rollback(1).is_err();
-        let pass = keeps == at && same && deep == 0 && refused;
+        let fed = units <= WIDE.logits && again;
+        let pass = keeps == at && same && fed && deep == 0 && refused;
         println!(
-            "cut_keeps_the_ring end={end} at={at} keepable={keeps} same_bits={same} to_1={deep} \
-             refused={refused} {}",
+            "cut_keeps_the_ring end={end} at={at} keepable={keeps} same_bits={same} in_units={units:.3e} \
+             band={:.1e} again_same_bits={again} to_1={deep} refused={refused} {}",
+            WIDE.logits,
+            verdict(pass)
+        );
+        m.reset()?;
+        Ok(pass)
+    }
+
+    /// A row's bits are not its unit's width's: a prompt whose first units end at other positions leaves the
+    /// same stores and logits. Units of fewer than [`GATED_FROM`] rows run the step's launches in the
+    /// shared expert, so none is among them.
+    fn units_of_any_width(m: &mut GpuModel<Body>, prompt: &[u32]) -> Result<bool, GateError> {
+        if !tier::run_clause("units_of_any_width", Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let mut in_units = |first: &[usize]| -> Result<_, GateError> {
+            m.reset()?;
+            let mut at = 0;
+            for w in unit_widths(first, prompt.len()) {
+                feed(m, &prompt[at..at + w])?;
+                at += w;
+            }
+            let logits = m.logits()?;
+            let (gpu, _, body) = m.body_parts(NAME)?;
+            Ok((logits, body.store_rows(gpu, at)?))
+        };
+        let (want, stores) = in_units(&[])?;
+        let [a, b, c, _] = FIRST_UNITS;
+        let first = [a, b, c, GATED_FROM];
+        let (got, others) = in_units(&first)?;
+        let parted = first_parted(&others, &stores, prompt.len());
+        let pass = parted.is_empty() && bits_equal(&got, &want);
+        println!(
+            "units_of_any_width ids={} first={first:?} parted={parted:?} {}",
+            prompt.len(),
+            verdict(pass)
+        );
+        m.reset()?;
+        Ok(pass)
+    }
+
+    /// A cut deeper than the ring's reach goes back to the point a prompt call took where its last unit
+    /// starts, whose ring rows a later call wrote over: the ids after it read there what they read on a
+    /// model that never went past it.
+    fn cut_restores_a_checkpoint(
+        m: &mut GpuModel<Body>,
+        prompt: &[u32],
+    ) -> Result<bool, GateError> {
+        if !tier::run_clause("cut_restores_a_checkpoint", Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let point = 2 * T_MAX;
+        let next = &prompt[point..point + CUT];
+        m.reset()?;
+        feed(m, &prompt[..point])?;
+        feed(m, next)?;
+        let want = m.logits()?;
+        m.reset()?;
+        let (first, rest) = prompt.split_at(point + T_MAX / 2);
+        prompt_marked(m, first, feed)?;
+        prompt_marked(m, rest, feed)?;
+        let kept = m.body(NAME)?.kept(first.len() as u32 - 1, m.pos());
+        let past = kept.past(prompt.len() as u32);
+        m.rollback(kept.at)?;
+        feed(m, next)?;
+        let same = bits_equal(&want, &m.logits()?);
+        let pass = kept.at as usize == point && past.is_some() && same;
+        println!(
+            "cut_restores_a_checkpoint asked={} of {} kept={} ({:?}) past={past:?} same_bits={same} {}",
+            kept.asked,
+            kept.held,
+            kept.at,
+            kept.why,
             verdict(pass)
         );
         m.reset()?;
@@ -833,20 +1152,36 @@ mod gate {
                         ok &= check(&tag, &s, &r, bands)?;
                     }
                 }
+                let units = read_units(&mut m, &s)?;
+                let unit_tag = format!("{tag} units");
+                for check in [rows, betas, lists, picks] {
+                    if tier::run_clause("reference", Tag::FixtureOracle)? {
+                        ok &= check(&unit_tag, &s, &units, bands)?;
+                    }
+                }
+                ok &= units_are_steps(&unit_tag, &units, &r)?;
                 declared += SET_CLAUSES;
                 if *name == SHORT {
                     // The released mix moves the top-two gap past the margins the reference decides by.
                     if !load.released_mix {
+                        // Over what the units left, then over what the steps leave.
+                        if tier::run_clause("greedy", Tag::FixtureOracle)? {
+                            ok &= greedy(&unit_tag, &mut m, &s, units.last)?;
+                        }
+                        m.reset()?;
+                        m.step(s.tokens)?;
                         if tier::run_clause("greedy", Tag::FixtureOracle)? {
                             ok &= greedy(&tag, &mut m, &s, r.last)?;
                         }
-                        declared += 1;
+                        declared += 2;
                     }
                     ok &= graph_is_eager(&tag, &mut m, s.tokens)?;
                     shorts.push((load.name, r.logits));
                 }
                 if *name == LONG {
                     ok &= cut_keeps_the_ring(&mut m, s.tokens)?;
+                    ok &= units_of_any_width(&mut m, s.tokens)?;
+                    ok &= cut_restores_a_checkpoint(&mut m, s.tokens)?;
                 }
                 if i + 1 == LOADS.len() && *name == SHORT {
                     ok &= collector_counts_each_visit(&mut m, path, s.tokens)?;

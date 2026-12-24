@@ -21,8 +21,9 @@ use crate::ffn::{N_EXPERT, N_USED};
 
 const WHAT: &str = "glm_loop collect";
 
-/// Attach the collector to `m` for a walk of steps: eager steps, since an entry is allocated at its
-/// first feed, and the host tier summing the rows its routed downs read.
+/// Attach the collector to `m` for a walk of prompt units or of steps: eager steps, since an entry is
+/// allocated at its first feed, and the host tier summing the rows its routed downs read. A unit of `m`
+/// rows feeds what `m` steps feed.
 ///
 /// # Errors
 /// A load with a routed expert on the card, by name: the step's card leg hands no f32 row of its downs over.
@@ -40,16 +41,25 @@ pub fn attach(m: &mut GlmLoopModel) -> Result<&'static Collector, GpuError> {
         ));
     }
     let collector = imatrix::attach();
-    let host = body.shell.hybrid_mut().host_mut();
-    host.set_down_tap(Some(collector.host_downs()));
+    // A unit's rows are served by the tier's batch, a step's by its host run.
+    let downs = Some(collector.host_downs());
+    let tier = body.shell.hybrid_mut();
+    tier.set_down_tap(downs);
+    tier.host_mut().set_down_tap(downs);
     m.set_mode(StepMode::Eager);
     Ok(collector)
 }
 
-/// The row `x` a site reads through an activation its caller quantized; [`Site::project`] feeds its own.
-pub(crate) fn site(gpu: &Gpu, site: &Site, x: &DeviceBuffer<f32>) -> Result<(), GpuError> {
+/// The `m` rows `x` a site reads through an activation its caller quantized, or through a batch's wide
+/// forms; [`Site::project`] feeds its own.
+pub(crate) fn site(
+    gpu: &Gpu,
+    site: &Site,
+    x: &DeviceBuffer<f32>,
+    m: usize,
+) -> Result<(), GpuError> {
     match imatrix::collector() {
-        Some(c) => c.feed_dense(gpu, site.name(), x, (1, site.k())),
+        Some(c) => c.feed_dense(gpu, site.name(), x, (m, site.k())),
         None => Ok(()),
     }
 }

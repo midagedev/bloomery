@@ -171,6 +171,26 @@ pub fn marks(from: u32, to: u32, every: u32) -> Vec<u32> {
     v
 }
 
+/// `marks` ([`marks`]' of a prompt call from `from`) with the start of the call's last unit of up to
+/// `unit` positions beside them: the units of a walk start over at each mark, so this one is where the
+/// walk ends a unit anyway. As it is where a mark stands there already, and for a call of one unit.
+#[must_use]
+pub fn with_last_unit(mut marks: Vec<u32>, from: u32, unit: u32) -> Vec<u32> {
+    let Some(to) = marks.pop() else {
+        return marks;
+    };
+    let last = marks.last().copied().unwrap_or(from);
+    let whole = to
+        .saturating_sub(last.saturating_add(1))
+        .checked_div(unit)
+        .unwrap_or(0);
+    if whole > 0 {
+        marks.push(last + whole * unit);
+    }
+    marks.push(to);
+    marks
+}
+
 /// Whether a point at `pos` is an anchor of checkpoints spaced `every`
 /// positions: `every` times a power of two (`every`, 2·`every`, 4·`every`,
 /// …). None when `every` is 0.
@@ -1545,6 +1565,53 @@ mod tests {
             Err(PassError::RewindPast { to: 9, end: 8 })
         );
         assert_eq!(r.rewind(5, Tail::push), Ok(h));
+    }
+
+    /// A call's points are its start where the model holds a position, the last unit's start and its
+    /// end; a call of one unit has no start inside it, and a call that ends at a unit's edge names the
+    /// unit that ends there. Mutant: the start of a unit past the call's last id (`to - last` in whole
+    /// units).
+    #[test]
+    fn a_call_marks_its_last_unit() {
+        let of = |from, to, every| with_last_unit(marks(from, to, every), from, 512);
+        assert_eq!(of(0, 120, 0), [120]);
+        assert_eq!(of(0, 512, 0), [512]);
+        assert_eq!(of(0, 513, 0), [512, 513]);
+        assert_eq!(of(0, 1_024, 0), [512, 1_024]);
+        assert_eq!(of(0, 2_300, 0), [2_048, 2_300]);
+        assert_eq!(of(100, 700, 0), [100, 612, 700]);
+        assert_eq!(of(0, 17_000, 16_384), [16_384, 16_896, 17_000]);
+        assert_eq!(of(0, 16_400, 16_384), [16_384, 16_400]);
+        assert_eq!(of(7, 7, 0), []);
+    }
+
+    /// A family whose calls also mark their last unit's start, and whose cuts by position leave a chat's
+    /// later turn to start where no point stands, makes its ledger at the budget of a context two spacings
+    /// longer: such a turn's points are a reply's, which leave first, and beside the first point and the
+    /// first prompt's end its last unit's start and its end then both stand, turn after turn, so a cut
+    /// under the rings' reach returns to that start. With a slot less the turn's end displaces it.
+    #[test]
+    fn a_later_turns_last_unit_stands_in_a_ledger_two_spacings_longer() {
+        const EVERY: u32 = 16_384;
+        let kept = |positions: u32| {
+            let cap = capacity(budget_for(positions, EVERY, 1).expect("a budget"), 1);
+            let mut l = Ledger::new(cap.expect("a capacity"), EVERY).expect("a ledger");
+            let mut kept = Vec::new();
+            for (from, to) in [(0, 600), (700, 2_235), (2_300, 3_900)] {
+                l.call(from);
+                for at in with_last_unit(marks(from, to, EVERY), from, 512) {
+                    l.take(at).expect("a point");
+                }
+                let floors = Floors {
+                    by_position: to,
+                    restore: 0,
+                };
+                kept.push(l.keep_floored(to - 1, to + 50, floors).at);
+            }
+            kept
+        };
+        assert_eq!(kept(4_096 + 2 * EVERY), [512, 1_724, 3_836]);
+        assert_eq!(kept(4_096 + EVERY), [512, 600, 600]);
     }
 
     /// The call's start (when the model holds any position), the multiples
