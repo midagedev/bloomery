@@ -5854,8 +5854,8 @@ gate-gpu-hy41-serve:
 # The narrower Hy4.1-flash set's types on the card: the hy_v4_flash-conv fixture written again by bloomery-quantize under
 # tools/quant-rules/hy41-flash-fast.rules (`attn_gate` and the experts Q4_K, the other dense projections Q5_K, the head Q6_K), then
 # gate_hy4_pp (each layer's prompt pass, the grouped int8 GEMMs, against the decode chain's gemvs over the same words: two kernel paths
-# a type), gate_hy4_verify (a draft's rows bit for bit the step's: the K-quant sites' one launch over several rows, and a Q6_K head under
-# the draft tap, which the family's own fixture does not hold) and gate_hy4_serve (the seat, the slots, the tools) over that file. No llama.cpp set is dumped of it, so gate_hy4_e2e's node
+# a type), gate_hy4_verify (a draft's rows bit for bit the step's: the K-quant sites' one launch over several rows,
+# which the family's own fixture does not hold) and gate_hy4_serve (the seat, the slots, the tools) over that file. No llama.cpp set is dumped of it, so gate_hy4_e2e's node
 # bands, which are of the fixture's own words, do not read it. The joiner that writes the set's shards (tools/gguf-shards.py) runs its
 # self-test first. Fixture-only. One card. [predicted wall: the write ~20 s, the three gates
 # as gate-gpu-hy4-pp, gate-gpu-hy4-verify and gate-gpu-hy41-serve]
