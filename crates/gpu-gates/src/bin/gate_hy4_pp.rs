@@ -1052,10 +1052,11 @@ mod gate {
             let first = prompt_placed(&mut m, &ids)?;
             continuation(&mut m, first, feed)
         };
-        let narrow_shape = SHAPES[0];
-        let narrow = hy4_pass::inputs_for(inputs, ctx, narrow_shape)?;
-        let (feed, a) = walk(&narrow, narrow_shape, None)?;
         for attention in ATTENTIONS {
+            // The narrow walk runs the same word: the two words' logits differ by their rounding.
+            let narrow_shape = SHAPES[0].attending(attention);
+            let narrow = hy4_pass::inputs_for(inputs, ctx, narrow_shape)?;
+            let (feed, a) = walk(&narrow, narrow_shape, None)?;
             let shape = WHOLE_SHAPE.attending(attention);
             let whole = hy4_pass::inputs_for(inputs, ctx, shape)?.card_whole();
             let (got, b) = walk(&whole, shape, Some(&feed))?;
