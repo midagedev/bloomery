@@ -77,6 +77,35 @@ server an arm, the n-gram table dropped from the page cache before each server (
 
 Hy4.1-flash `Q4_K_M` (the community file), 4,096 ids again, units of 512 rows against units of 2,048: 10,825 → 7,715 ms, 378 → 531 tok/s.
 
+## Hy4.1-flash with its draft (0.4.15)
+
+The shipped archives, 2026-12-25, our file [`Hy4.1-flash-bloomery-FAST`](https://huggingface.co/midagedev/Hy4.1-flash-GGUF) with the DFly2.1 draft beside it. Tokens per second.
+
+**One DGX Spark, beside Tencent's llama.cpp** with its `SPARK-4Bit` file and draft, at the settings of its README. The same texts, context 65,536, 256 tokens an answer, greedy, one request at a time. Two servers an engine in turned order, two rounds a server: medians of four, the range in brackets. The two files are different quantizations.
+
+| | bloomery, draft on | llama.cpp, draft on | bloomery, draft off | llama.cpp, draft off |
+|---|---:|---:|---:|---:|
+| conversation | **28.1** (24.8–28.4) | 22.2 (22.1–22.4) | 24.4 | 19.3 |
+| code | **31.4** (29.6–32.4) | 23.6 (23.4–23.7) | 24.4 | 19.3 |
+| structured text | **31.3** (29.2–32.3) | 23.9 (23.5–24.3) | 24.4 | 19.4 |
+| maths | **41.1** (39.5–42.9) | 24.9 (24.6–25.1) | 24.4 | 19.4 |
+| prose | **28.1** (26.1–28.6) | 22.7 (22.5–22.9) | 24.4 | 19.4 |
+| Korean | 26.6 (23.9–27.9) | 25.5 (25.1–25.6) | 24.4 | 19.4 |
+| prompt, 3,035 ids | **1,266** (1,253–1,275) | 811 (794–829) | 1,267 | 816 |
+| prompt, 12,235 ids | **1,152** (990–1,313) | 806 (801–809) | 1,311 | 814 |
+
+The low ends of the drafted column are one server: it read both of its 12K prompts at 990. On four later servers at the same settings, a prompt of that length read at 1,276 to 1,319 (ten runs, four of them with the page cache filled first). The cause is open.
+
+**One RTX 5090** (600 W) and system memory, ten texts of 256 tokens, greedy, context 8,192, draft on and off in alternating servers, two of each. The file's pages were held in memory, so no server read the drive. Mean 58.8 → **69.0** (the mean of the ten ratios is 1.18).
+
+| | draft off | draft on |
+|---|---:|---:|
+| maths | 49.5 / 58.7 | 61.1 / 73.4 |
+| chat | 57.0 / 61.3 | 63.8 / 65.0 |
+| code | 57.4 / 58.0 | 71.3 / 88.6 |
+| prose | 58.4 / 64.2 | 65.6 / 70.9 |
+| Korean | 60.0 / 63.1 | 64.8 / 65.9 |
+
 ## NemoChonk-Flash 422B on one RTX 5090 (main after 0.4.14)
 
 One RTX 5090 (32 GB, 600 W) and 251 GB of host memory, the released `MXFP4` folder, `--ctx 32768`, one slot, greedy, 256
@@ -281,6 +310,39 @@ of one fresh server an arm, mean of the six warm repetitions, decode tok/s ([`q4
 | DFlash 2 | conversation | 406.5 | **461.9** | +13.6 % |
 | DFlash 2 | structured | 845.8 | **977.3** | +15.5 % |
 | DFlash 2 | prose | 321.4 | **367.8** | +14.4 % |
+
+## 0.4.15 release sitting — RTX 5090 32 GB (39c41f67a)
+
+The shipped `sm_120a` archive's `bloomery-serve` at the serving defaults, one fresh server a row, 128 generated tokens, mean of 2 rounds, tok/s. RTX 5090 (600 W), driver
+`615.71.09`, 2026-12-25. Downloads ran on the host the whole time. Where two values stand in a cell they are the two rounds.
+
+| Model | Prompt 512 | Prompt 4,096 | Decode @ 512 | Decode @ 4,096 |
+|---|---:|---:|---:|---:|
+| **Muse Glimmer 1.5** `NVFP4` *(plain)* | 9,283 | 9,428 | 95.4 | 94.3 |
+| **Muse Glimmer 1.5** `INT4-Q4_K` *(plain)* | | 3,678 | | 87.5 |
+| **Nemotron Cascade 3** `Q4_K_M` dense8 *(plain)* | 8,059 | 20,524 | 389.1 | 383.3 |
+| **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | 920 | 1,821 | 114.9 | 127.6 |
+| **Qwen4-35B-A3B** `UD-Q4_K_XL` *(MTP)* | 7,857 | 14,075 | 357.5 | 374.1 |
+| **Qwen4-35B-A3B** `NVFP4` folder *(plain)* | 7,409 | 13,587 | 282.2 | 272.3 |
+| **DeepSeek-V4.1-Flash-1214** `Q3_K_M` + engram `Q8_0` *(plain)* | 316 | 519 | 90.9 | 64.8 |
+| **Hy4.1-flash** our `FAST` file *(DFly2.1)* | 689 | 627 | 78.2 | 58.3 |
+| **Hy4.1-flash** official `Q4_K_M` *(DFly2.1)*, on hard disks | 4.9 / 598 | 411 / 558 | 24.7 / 76.0 | 50.1 / 50.8 |
+
+- **DeepSeek-V4.1-Flash-1214, 16,384 ids**: 1,562, 1,381, 1,614 and 1,270 tok/s (mean 1,457), and 75.1, 83.2, 81.4 and 69.3 tok/s after it (mean 77.2). It ran in two sittings, two
+  rounds each; its other cells are the means of the three warm rows of four. A first request took page faults from the disk (59 tok/s at 512 ids), as did one 4,096-id row (308 and
+  31.4) and every 16,384-id row, which the runner marks cold.
+- **Hy4.1-flash's official file** lies on hard disks here. Its first request, 512 ids, waited 105 s for the n-gram table's rows; the later rows read them from memory. Our own file ran in a sitting of its own, read into memory before it.
+- **Mistral 5 Nano** (`MXFP4` folder, `--ctx-size 14900`, [`rel0415-m5`](cards/rel0415-m5.card)), second request, two servers an arm: conversation / structured / prose at
+  290.1 / 448.4 / 288.5 with the default draft, 225.1 / 244.4 / 230.1 with `BLOOMERY_DRAFT=off`; a prompt of 4,879 ids at 7,016 and 7,500, and at 7,832 and 7,836 with the draft off.
+- **NemoChonk-Flash 422B** (`MXFP4` folder, `--ctx-size 32768`, the same card and texts, 1,200 tokens of conversation and prose, 6,589 of structured text): 33.5 / 48.8 / 39.7 with the
+  default draft, 30.9 / 35.6 / 36.5 without; a prompt of 4,879 ids at 772, and at 1,170 with the draft off.
+- **Greedy ids** of the structured text part between the arms and between two requests of one arm on both Mistral models. {{IDSNOTE}}
+- **Qwen4-35B-A3B** `UD-Q4_K_XL`, second request, two servers an arm ([`rel0415-q4`](cards/rel0415-q4.card)): conversation / structured / prose / Korean at 492.5 / 1,109.3 / 396.0 / 339.6 with
+  DFlash 2 and 289.6 / 312.2 / 289.3 / 284.2 without a draft. A prompt of 4,125 ids reads at 14,098 without a draft and
+  at 11,760 with DFlash 2 loaded ([`rel0415-dpp`](cards/rel0415-dpp.card)).
+- The first-request checks passed on every cell. The other archives ran a short and a > 4K prompt: `sm_86` on this RTX 5090 (Glimmer, Qwen4), `sm_121a` on a DGX Spark (Hy4.1, Qwen4,
+  Inkling 2 Mini), the Mac one on an M1 Pro (Qwen3 8B).
+- **Prediction card**: `docs/cards/rel0415-sitting.card` (58..82 for V4.1's decode after 16,384 ids; the mean, 77.2, is inside).
 
 ## 0.4.14 release sitting — RTX 5090 32 GB (71dcdeb42fbc)
 

@@ -1,0 +1,9 @@
+file/profile	place	cards	ctx	D	checks	load_s	pp	tg
+muse-glimmer=/models/Muse-Glimmer-1.5-30B-NVFP4	-	5090		512,4096	--client toktape --tag glimmer-nvfp4-5090	5	9090	95
+muse-glimmer=/models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf	-	5090		4096	--client toktape --tag glimmer-q4k-5090	6	3700	88
+nemotron_h_moe=/models/Nemotron-Labs-Cascade-3-30B-A3B-GGUF/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M-dense8.gguf	-	5090		512,4096	--client toktape --tag cascade3-5090	11	15000	380
+qwen4exp	-	5090		512,4096	--client toktape --tag qwen38-5090	35	1739	118
+qwen4exp=/models/Qwen4-35B-A3B-GGUF-1207/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf	-	5090		512,4096	--client toktape --tag qwen4-ud-5090	20	11440	390
+qwen4exp=/models/Qwen4-35B-A3B-NVFP4	-	5090		512,4096	--client toktape --tag qwen4-nvfp4-5090	20	15000	390
+deepseek41=/models/DeepSeek-V4.1-Flash-1214-Q3_K_M-engram-Q8_0/DeepSeek-V4.1-Flash-1214-Q3_K_M-engram-Q8_0-00001-of-00010.gguf	-	5090		512,4096,16384	--client toktape --tag ds41-1214-5090	110	900	70
+hy_v4_flash=/data/models/Hy4.1-flash-GGUF/Hy4.1-flash-Q4_K_M-00001-of-00002.gguf	-	5090		512,4096	--client toktape --tag hy41-5090	60	475	46

@@ -91,14 +91,14 @@ Tokens per second. **Writes** is generation, **Reads** is a prompt of about 4,00
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-rtx5090-dark.svg">
-    <img src="docs/assets/bench-rtx5090.svg" width="560" alt="RTX 5090: tokens per second for seven models. The same numbers are in the table below.">
+    <img src="docs/assets/bench-rtx5090.svg" width="560" alt="RTX 5090: tokens per second for eight models. The same numbers are in the table below.">
   </picture>
 </p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-spark-mac-dark.svg">
-    <img src="docs/assets/bench-spark-mac.svg" width="560" alt="DGX Spark and Mac: tokens per second for six rows. The same numbers are in the table below.">
+    <img src="docs/assets/bench-spark-mac.svg" width="560" alt="DGX Spark and Mac: tokens per second for seven rows. The same numbers are in the table below.">
   </picture>
 </p>
 
@@ -107,14 +107,16 @@ Tokens per second. **Writes** is generation, **Reads** is a prompt of about 4,00
 
 | Machine | Model | Placement | Prefill (4k) | Decode (tok/s) |
 |---|---|---|---:|---:|
-| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `NVFP4` *(draft 0.4.11)* | Whole card | **9,090** | 95.6 plain / **260.8** *(DFlash-2; +9.4 % vs `muse-inference` 238.5)* |
+| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `NVFP4` *(draft 0.4.11)* | Whole card | **9,428** *(6,989 with DFlash-2 loaded)* | 95.4 plain / **260.8** *(DFlash-2; +9.4 % vs `muse-inference` 238.5)* |
 | **RTX 5090 32 GB** | **Muse Glimmer 1.5** `Q4_K` GGUF *(0.4.11)* | Whole card | **3,700** | 89.1 plain / **231.3** *(NVFP4 draft, +42.7 %)* / **222.0** *(Q8_0 draft, +53.0 %)* |
 | **RTX 5090 32 GB** | **Nemotron Cascade 3** `Q4_K_M` *(0.4.11)* | Whole card | **20,713** | **431.1** plain *(+14.0 % vs `llama.cpp`)* / **387.8** dense8 *(+15.7 %)* |
-| **RTX 5090 32 GB** | **Qwen4-35B-A3B** `NVFP4` / `UD-Q4_K_XL` | Whole card | **15,428–15,628** | 284 plain / **493** *(`UD-Q4_K_XL` with DFlash-2, conversation)* / **614** *(`UD-Q4_K_XL` with MTP, its default, structured text; the `NVFP4` folder has no MTP draft)* / **977** *(`UD-Q4_K_XL` with DFlash-2, structured text)* |
-| **RTX 5090 32 GB** | **Mistral 5 Nano** `MXFP4` folder | Card + CPU | **7,357** *(4.8k)* | 193–203 plain / **257.6** *(MTP, the default, conversation)* / **419.9** *(structured text)* |
-| **RTX 5090 32 GB** | **NemoChonk-Flash 422B** `MXFP4` folder *(0.4.15)* | Card + CPU | 909 *(984 with the draft off)* | 28–32 plain / **32.0** *(MTP, conversation; `llama.cpp` 20.8)* / **37.4** *(structured text; 23.1)* |
-| **RTX 5090 32 GB** | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | Card + CPU | 1,755 | **112.0** *(@ 512)* / **120.4** *(@ 4,096)* |
-| **RTX 5090 32 GB** | **DeepSeek-V4.1-Flash** `bq3km` + r8 *(0.4.6)* | Card + CPU | 494 / **1,411** *(16k, `1214` Q3_K_M)* | **68.8** *(@ 512)* / **77.1** *(@ 16k, `1214` Q3_K_M, the step alone)* |
+| **RTX 5090 32 GB** | **Qwen4-35B-A3B** `NVFP4` / `UD-Q4_K_XL` | Whole card | **13,587–14,097** *(11,760 with DFlash-2 loaded)* | 282–290 plain / **493** *(`UD-Q4_K_XL` with DFlash-2, conversation)* / **614** *(`UD-Q4_K_XL` with MTP, its default, structured text; the `NVFP4` folder has no MTP draft)* / **1,109** *(`UD-Q4_K_XL` with DFlash-2, structured text)* |
+| **RTX 5090 32 GB** | **Mistral 5 Nano** `MXFP4` folder | Card + CPU | **7,258** *(4.9k)* | 225–244 plain / **290.1** *(MTP, the default, conversation)* / **448.4** *(structured text)* |
+| **RTX 5090 32 GB** | **NemoChonk-Flash 422B** `MXFP4` folder *(0.4.15)* | Card + CPU | 772 *(4.9k; 1,170 with the draft off)* | 31–37 plain / **33.5** *(MTP, the default, conversation)* / **48.8** *(structured text)*; side by side on short texts 32.0 against `llama.cpp`'s 20.8 |
+| **RTX 5090 32 GB** | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | Card + CPU | 1,821 | **114.9** *(@ 512)* / **127.6** *(@ 4,096)* |
+| **RTX 5090 32 GB** | **DeepSeek-V4.1-Flash** `1214` Q3_K_M *(0.4.15)* | Card + CPU | 519 / **1,457** *(16k)* | **90.9** *(@ 512)* / **64.8** *(@ 4k)* / **77.2** *(@ 16k)* |
+| **RTX 5090 32 GB** | **Hy4.1-flash** [our file](https://huggingface.co/midagedev/Hy4.1-flash-GGUF) *(0.4.15)* | Card + CPU | 627 | 58.8 plain / **69.0** *(DFly2.1, the default; the mean of ten texts)* / 64.4 *(conversation)* |
+| **DGX Spark GB10** | **Hy4.1-flash** [our file](https://huggingface.co/midagedev/Hy4.1-flash-GGUF) *(0.4.15)* | Whole card | **1,266** *(3k; `llama.cpp` 811)* | 24.4 plain *(19.3)* / **28.1** *(DFly2.1, the default, conversation; 22.2)* / **31.4** *(code; 23.6)* / **41.1** *(maths; 24.9)*, against Tencent's `llama.cpp` and its `SPARK-4Bit` file |
 | **DGX Spark GB10** | **Nemotron Cascade 3** `Q4_K_M` dense8 *(0.4.11)* | Whole card | **4,456** | **64.1** *(@ 128; +2.4 % vs 0.4.10, 1.96× pp vs `llama.cpp`)* |
 | **DGX Spark GB10** | **Muse Glimmer 1.5** `NVFP4` *(0.4.11)* | Whole card | 550 | 14.3 plain / **43.6** *(DFlash-2 mean; **53.8** code, 3.06×)* |
 | **DGX Spark GB10** | **Qwen4-35B-A3B** `NVFP4` folder | Whole card | 4,006 *(pp2k)* | 61.0 plain / **153.9** *(DFlash-2)* |

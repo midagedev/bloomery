@@ -18,19 +18,21 @@ def L(en, ko): return {"en": en, "ko": ko}
 PICTURES = {
     "rtx5090": (L("RTX 5090", "RTX 5090"), [
         ("fit", [
-            ("Qwen4-35B-A3B", L("DFlash 2 draft", "DFlash 2 드래프트"), "493", "15,628"),
+            ("Qwen4-35B-A3B", L("DFlash 2 draft", "DFlash 2 드래프트"), "493", "11,760"),
             ("Nemotron Cascade 3 30B", L("no draft", "드래프트 없음"), "431", "20,713"),
-            ("Muse Glimmer 1.5 30B", L("DFlash 2 draft", "DFlash 2 드래프트"), "261", "9,090")]),
+            ("Muse Glimmer 1.5 30B", L("DFlash 2 draft", "DFlash 2 드래프트"), "261", "6,989")]),
         ("big", [
-            ("Mistral 5 Nano 95B", L("default draft", "기본 드래프트"), "258", "7,357"),
-            ("Qwen3.8-Flash-Next", L("default draft", "기본 드래프트"), "112", "1,755"),
-            ("DeepSeek-V4.1-Flash", L("no draft", "드래프트 없음"), "69", "494"),
-            ("NemoChonk-Flash 422B", L("default draft", "기본 드래프트"), "32", "909")])]),
+            ("Mistral 5 Nano 95B", L("default draft", "기본 드래프트"), "290", "7,258"),
+            ("Qwen3.8-Flash-Next", L("default draft", "기본 드래프트"), "115", "1,821"),
+            ("DeepSeek-V4.1-Flash", L("no draft", "드래프트 없음"), "91", "519"),
+            ("Hy4.1-flash", L("our file, default draft", "직접 만든 파일, 기본 드래프트"), "64", "627"),
+            ("NemoChonk-Flash 422B", L("default draft", "기본 드래프트"), "34", "772")])]),
     "spark-mac": (L("DGX Spark and Mac", "DGX Spark와 Mac"), [
         ("spark", [
             ("Qwen4-35B-A3B", L("DFlash 2 draft", "DFlash 2 드래프트"), "154", "4,006"),
             ("Nemotron Cascade 3 30B", L("no draft", "드래프트 없음"), "64", "4,456"),
             ("Muse Glimmer 1.5 30B", L("DFlash 2 draft", "DFlash 2 드래프트"), "44", "550"),
+            ("Hy4.1-flash", L("our file, default draft", "직접 만든 파일, 기본 드래프트"), "28", "1,266"),
             ("Mistral 5 Nano 95B", L("no draft", "드래프트 없음"), "26", "851")]),
         ("mac", [
             ("Qwen3.6-35B-A3B", L("M5 Ultra", "M5 Ultra"), "211", "5,972"),

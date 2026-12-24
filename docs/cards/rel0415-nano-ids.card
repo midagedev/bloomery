@@ -1,0 +1,12 @@
+# 0.4.15, Mistral 5 Nano on the shipped sm_120a archive: rel0415-m5's two arms parted on the greedy structured text, the undrafted arm from itself too. With the experts held where the load put them
+# (BLOOMERY_RESIDENCY=off) and as many of them on the card in both arms (BLOOMERY_CARD_EXPERTS_CAP=7000; the draft's block otherwise takes the room of 604) every step computes each expert on the same side, so the drafted and the undrafted server owe the same ids, request after request.
+kind: baseline
+question: with residency off and 7,000 experts on the card in both arms, are the greedy structured text's ids one text over the drafted and the undrafted arm and over two requests each?
+term: tg tok/s (timings.predicted_per_second) of the structured text, temperature 0, second request, drafted arm with residency off, RTX 5090 32 GB
+unit: tok/s
+predict: 270..340
+condition: one lease, the 5090 alone, tools/ref/fixture-serve.py on the 0.4.15 sm_120a archive's server, one round
+reason: 0.4.14 read one text and 282.2 tok/s at 7,175 card experts; six-bit dense weights take a few percent off a round
+decide-in: read the [ids] lines: one text means the difference is the residency's rounding; two means the draft changes the greedy text, and the tag waits
+decide-below: under 270: read the plan line; the ids still decide
+decide-above: over 340: read the generated text's length
