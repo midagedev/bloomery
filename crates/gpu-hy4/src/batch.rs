@@ -45,7 +45,9 @@ use bloomery_gpu::flash_chunk::{ChunkOut, ChunkRows, ListedKeys, WindowKeys};
 use bloomery_gpu::gemm::{GEMM_SLOT_CAP, GemmAct, GemmAct32, GemmKernels, GemmRoute};
 use bloomery_gpu::hc_ident::{HC, HeadArgs, MIX, PostArgs, PreArgs};
 use bloomery_gpu::head::Head;
-use bloomery_gpu::heads_gemm::{HeadCols, HeadInput, HeadRowsKernels, HeadsGemm, HeadsGemmArgs};
+use bloomery_gpu::heads_gemm::{
+    HeadCols, HeadInput, HeadRowsCopy, HeadRowsKernels, HeadsGemm, HeadsGemmArgs,
+};
 use bloomery_gpu::kpool::{TailScoreArgs, weights_scale};
 use bloomery_gpu::kquant::Act;
 use bloomery_gpu::latent::{INDEX_HEAD, IndexKeyRmsArgs, IndexPoolRopeArgs, IndexProj, POOL, Rows};
@@ -60,6 +62,7 @@ use bloomery_gpu::site::{self, Form, WideActs, WideKernels};
 use bloomery_gpu::token_major::TokenMajor;
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{DeviceTensor, Gpu, GpuError, GpuModel, Q8Act, Window, WindowMut, copy_row};
+use bloomery_levers::PromptAttention;
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::arch::hy4::names::{self, Sub};
 use model::arch::models::OutGate;
@@ -111,6 +114,9 @@ pub struct Cfg {
     /// The rows of a feed-forward unit: its experts' slots (`rows × 16`) are at most
     /// [`GEMM_SLOT_CAP`].
     pub ffn_rows: usize,
+    /// How a chunk's latent attention runs. A walk of the step's launches ([`Prompt::of_step`]) runs the
+    /// step's whatever it says.
+    pub attention: PromptAttention,
 }
 
 impl Cfg {
@@ -119,6 +125,7 @@ impl Cfg {
         cap: 4096,
         q_rows: Q_MAX,
         ffn_rows: GEMM_SLOT_CAP / N_USED,
+        attention: PromptAttention::Segments,
     };
 
     fn check(self) -> Result<(), GpuError> {
@@ -126,6 +133,7 @@ impl Cfg {
             cap,
             q_rows,
             ffn_rows,
+            ..
         } = self;
         if cap == 0 || q_rows == 0 || ffn_rows == 0 {
             return Err(shape(format!("{self:?}: a walk needs rows")));
@@ -178,6 +186,8 @@ struct Buf {
     /// Each head's `k_b · q_nope`, the latent part of its query, where the wide form's launch leaves
     /// it.
     q_lat: DeviceBuffer<f32>,
+    /// [`PromptAttention::Segments`]' own; `None` under `Rows` and in the walk of the step's launches.
+    segments: Option<Segments>,
     kv_a: DeviceBuffer<f32>,
     kv_s: DeviceBuffer<f32>,
     kvr: DeviceBuffer<f32>,
@@ -351,6 +361,110 @@ pub struct Prompt {
     bytes: usize,
     /// Of `bytes`, the forms and route tables the file's types decide.
     form_bytes: usize,
+}
+
+/// The segment launches' buffers for chunks of `q` rows of `heads` heads.
+struct Segments {
+    /// The queries with their tails turned.
+    q_rope: DeviceBuffer<f32>,
+    /// `[q_rope | k_b · q_nope]`, a cache-width row a head.
+    q_cur: DeviceBuffer<f32>,
+    part_v: DeviceBuffer<f32>,
+    part_ms: DeviceBuffer<f32>,
+    y: DeviceBuffer<f32>,
+}
+
+/// The f32 values of [`Segments`]' buffers, in its order.
+pub(crate) fn segment_lens(sh: &Shape, q: usize, heads: usize) -> [usize; 5] {
+    let (rows, sparse) = (q * heads, q * sh.sparse_heads);
+    let (wv, wms) = window_partials_lens(rows, sh.window);
+    [
+        rows * sh.head_k,
+        rows * ROW,
+        partials_v_len(sparse, sh.top_k).max(wv),
+        partials_ms_len(sparse, sh.top_k).max(wms),
+        rows * LATENT,
+    ]
+}
+
+impl Segments {
+    /// Layer `l`'s attention over a chunk's rows (`a`'s, its output unread) into `self.y`: the queries turned
+    /// and laid beside their latent parts, then the segment launches over the store, a ring as it stood.
+    fn run(
+        &mut self,
+        env: &Env<'_>,
+        rows: &HeadRowsKernels,
+        a: ChunkRows<'_>,
+        store: &Store,
+        (list, n_sel): (&DeviceBuffer<u32>, &DeviceBuffer<u32>),
+        (stage, base): (&DeviceTensor<u16>, &DeviceBuffer<u32>),
+    ) -> Result<(), GpuError> {
+        let Env { gpu, sh, k, .. } = *env;
+        let stream = gpu.stream();
+        let slots = a.tokens * a.heads;
+        let runs = u32::try_from(a.heads * a.q_stride / ROPE)
+            .map_err(|_| shape("a query past u32 rope runs"))?;
+        gpu.elem()
+            .enqueue_rope(stream, a.q, a.cs, ROPE, runs, a.tokens, &mut self.q_rope)?;
+        for (x, x_stride, x_off, width, y_off) in [
+            (a.latent, LATENT, 0, LATENT, ROPE),
+            (&self.q_rope, a.q_stride, a.q_at, ROPE, 0),
+        ] {
+            rows.enqueue_copy(
+                stream,
+                HeadRowsCopy {
+                    x,
+                    x_stride,
+                    x_off,
+                    width,
+                    rows: slots,
+                    y_stride: ROW,
+                    y_off,
+                    y: &mut self.q_cur,
+                },
+            )?;
+        }
+        let geom = FlashGeom {
+            tokens: a.tokens,
+            heads: a.heads,
+            rope_dims: ROPE,
+            latent_dims: LATENT,
+        };
+        match store {
+            Store::Dsa(d) => k.flash.enqueue_flash_latent_sel_sink(
+                stream,
+                FlashSelArgs {
+                    q: &self.q_cur,
+                    kv: &d.cache,
+                    list,
+                    counts: n_sel,
+                    stride: sh.top_k,
+                    kq_scale: a.kq_scale,
+                    geom,
+                    part_v: &mut self.part_v,
+                    part_ms: &mut self.part_ms,
+                    fault: a.fault,
+                },
+                a.sinks,
+                &mut self.y,
+            ),
+            Store::Swa { ring } => k.flash.enqueue_flash_window(
+                stream,
+                FlashWindowArgs {
+                    q: &self.q_cur,
+                    ring,
+                    staged: Some(stage),
+                    pos: base,
+                    sinks: a.sinks,
+                    kq_scale: a.kq_scale,
+                    geom,
+                    part_v: &mut self.part_v,
+                    part_ms: &mut self.part_ms,
+                    y: &mut self.y,
+                },
+            ),
+        }
+    }
 }
 
 struct Alloc<'a> {
@@ -529,6 +643,18 @@ impl Prompt {
             qr: a.f(q * sh.q_lora)?,
             q: a.f(q * heads * sh.head_k)?,
             q_lat: a.f(if wide { q * heads * LATENT } else { 0 })?,
+            segments: if wide && cfg.attention == PromptAttention::Segments {
+                let [q_rope, q_cur, part_v, part_ms, y] = segment_lens(sh, q, heads);
+                Some(Segments {
+                    q_rope: a.f(q_rope)?,
+                    q_cur: a.f(q_cur)?,
+                    part_v: a.f(part_v)?,
+                    part_ms: a.f(part_ms)?,
+                    y: a.f(y)?,
+                })
+            } else {
+                None
+            },
             kv_a: a.f(q * ROW)?,
             kv_s: a.f(q * ROW)?,
             kvr: a.f(q * ROW)?,
@@ -1690,6 +1816,7 @@ fn attention(
         qr,
         q,
         q_lat,
+        segments,
         kv_a,
         kv_s,
         kvr,
@@ -1920,56 +2047,91 @@ fn attention(
                 })
             };
             let mut given = None;
-            match &mut stores[l] {
-                Store::Dsa(d) => {
-                    let keys = || ListedKeys {
-                        kv: &d.cache,
-                        list,
-                        counts: n_sel,
-                        stride: sh.top_k,
-                    };
-                    k.flash_chunk
-                        .enqueue_listed(stream, chunk(columns), keys())?;
-                    if let Some(y) = f32_rows.as_mut() {
-                        k.flash_chunk
-                            .enqueue_listed(stream, chunk(ChunkOut::Rows(y)), keys())?;
-                        let keys = KeyRows::Listed {
-                            cache: d.cache.buf().to_host_vec(stream)?,
-                            list: list.to_host_vec(stream)?[..n * sh.top_k].to_vec(),
-                            counts: n_sel.to_host_vec(stream)?[..n].to_vec(),
-                        };
-                        given = held.take(hold(y, keys)?);
-                    }
+            let mut segments = segments.as_mut();
+            if let Some(s) = segments.as_mut() {
+                if held.wants((l, sp.index)) {
+                    return Err(shape("a walk of segments holds no attention for a gate"));
                 }
-                Store::Swa { ring } => {
-                    let base = winu(bases, sp.index, 1)?;
-                    let keys = || WindowKeys {
-                        ring,
-                        stage,
-                        pos: &base,
-                    };
-                    k.flash_chunk
-                        .enqueue_window(stream, chunk(columns), keys())?;
-                    if let Some(y) = f32_rows.as_mut() {
-                        k.flash_chunk
-                            .enqueue_window(stream, chunk(ChunkOut::Rows(y)), keys())?;
-                        let keys = KeyRows::Window {
-                            ring: ring.buf().to_host_vec(stream)?,
-                            stage: stage.buf().to_host_vec(stream)?[..n * ROW].to_vec(),
-                            base: base.to_host_vec(stream)?[0],
+                let base = winu(bases, sp.index, 1)?;
+                s.run(
+                    env,
+                    rows,
+                    chunk(columns),
+                    &stores[l],
+                    (list, n_sel),
+                    (stage, &base),
+                )?;
+                if let Store::Swa { ring } = &mut stores[l]
+                    && !*hold_ring
+                {
+                    k.flash.enqueue_kv_ring_commit(
+                        stream,
+                        RingCommitArgs {
+                            stage,
+                            base: &base,
+                            tokens: n,
+                            ring,
+                        },
+                    )?;
+                }
+            } else {
+                match &mut stores[l] {
+                    Store::Dsa(d) => {
+                        let keys = || ListedKeys {
+                            kv: &d.cache,
+                            list,
+                            counts: n_sel,
+                            stride: sh.top_k,
                         };
-                        given = held.take(hold(y, keys)?);
+                        k.flash_chunk
+                            .enqueue_listed(stream, chunk(columns), keys())?;
+                        if let Some(y) = f32_rows.as_mut() {
+                            k.flash_chunk.enqueue_listed(
+                                stream,
+                                chunk(ChunkOut::Rows(y)),
+                                keys(),
+                            )?;
+                            let keys = KeyRows::Listed {
+                                cache: d.cache.buf().to_host_vec(stream)?,
+                                list: list.to_host_vec(stream)?[..n * sh.top_k].to_vec(),
+                                counts: n_sel.to_host_vec(stream)?[..n].to_vec(),
+                            };
+                            given = held.take(hold(y, keys)?);
+                        }
                     }
-                    if !*hold_ring {
-                        k.flash.enqueue_kv_ring_commit(
-                            stream,
-                            RingCommitArgs {
-                                stage,
-                                base: &base,
-                                tokens: n,
-                                ring,
-                            },
-                        )?;
+                    Store::Swa { ring } => {
+                        let base = winu(bases, sp.index, 1)?;
+                        let keys = || WindowKeys {
+                            ring,
+                            stage,
+                            pos: &base,
+                        };
+                        k.flash_chunk
+                            .enqueue_window(stream, chunk(columns), keys())?;
+                        if let Some(y) = f32_rows.as_mut() {
+                            k.flash_chunk.enqueue_window(
+                                stream,
+                                chunk(ChunkOut::Rows(y)),
+                                keys(),
+                            )?;
+                            let keys = KeyRows::Window {
+                                ring: ring.buf().to_host_vec(stream)?,
+                                stage: stage.buf().to_host_vec(stream)?[..n * ROW].to_vec(),
+                                base: base.to_host_vec(stream)?[0],
+                            };
+                            given = held.take(hold(y, keys)?);
+                        }
+                        if !*hold_ring {
+                            k.flash.enqueue_kv_ring_commit(
+                                stream,
+                                RingCommitArgs {
+                                    stage,
+                                    base: &base,
+                                    tokens: n,
+                                    ring,
+                                },
+                            )?;
+                        }
                     }
                 }
             }
@@ -1989,7 +2151,7 @@ fn attention(
                     heads,
                     rows_per_head: sh.head_v,
                     m: n,
-                    x: match &given {
+                    x: match given.as_ref().or(segments.as_deref().map(|s| &s.y)) {
                         Some(y) => HeadInput::Rows(HeadCols {
                             x: y,
                             stride: LATENT,

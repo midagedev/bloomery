@@ -47,6 +47,10 @@
 //!   feed-forward units are a few rows each gives the large geometry's logits and continuation
 //!   within [`CHUNK_BAND`]: on set `e`, on the long prompt and on a prompt of [`BIG`] ids at the
 //!   released geometry (4,096 rows a walk and a feed-forward unit).
+//!
+//! These run twice, a chunk's attention as the decode step's segment launches and as whole rows
+//! ([`ATTENTIONS`], `BLOOMERY_PROMPT_ATTENTION`'s words).
+//!
 //! - `refusals_are_named`: a geometry the kernels cannot hold, a prompt of no id and a prompt past
 //!   the context end by name, and the model keeps decoding after the last one.
 //!
@@ -96,7 +100,8 @@
 //!   the survey's skip of a layer with no stack on the card, the load is refused.
 //! - `whole_pass_is_the_narrow_one`: a load whose card holds every routed expert walks
 //!   [`WHOLE_IDS`] ids in units of [`WHOLE_SHAPE`], and its logits and [`CONT_STEPS`] fed steps are
-//!   those of the same load in units of the host union's columns within [`CHUNK_BAND`]; a plan and
+//!   those of the same load in units of the host union's columns within [`CHUNK_BAND`], in both of
+//!   [`ATTENTIONS`], each pass's row buffers the bytes the plan counts for its word; a plan and
 //!   a load that leave experts on the host refuse the wide unit by name.
 //!
 //! The prompt sets only supply ids: the vendor's dumps are not read as an oracle here. The fixture
@@ -160,6 +165,7 @@ mod gate {
         Body, PASS_ROWS, PassShape, SHAPES, TAP_STAGES, WHOLE_SHAPE, pass_terms, prompt,
         prompt_placed,
     };
+    use bloomery_levers::PromptAttention;
     use model::arch::Arch;
     use model::arch::hy4::place::PlanInputs;
     use model::placement::workstation;
@@ -215,6 +221,9 @@ mod gate {
     /// Positions of every store: the big prompt and the continuation.
     const CTX: usize = BIG + 64;
 
+    /// Both ways a chunk attends, the lever's words in its order.
+    const ATTENTIONS: [PromptAttention; 2] = [PromptAttention::Segments, PromptAttention::Rows];
+
     /// The rows the tapped batch holds: the long prompt in one walk.
     const TAP_ROWS: usize = LONG;
 
@@ -223,6 +232,7 @@ mod gate {
         cap: 1,
         q_rows: 1,
         ffn_rows: 1,
+        attention: PromptAttention::Segments,
     };
 
     /// The small geometry of `chunking_is_invariant`: walks of 40 rows, attention chunks of 16 and
@@ -231,6 +241,7 @@ mod gate {
         cap: 40,
         q_rows: 16,
         ffn_rows: 24,
+        attention: PromptAttention::Segments,
     };
 
     /// A layer's attention run alone by the decode chain over the batch's rows, against the batch's
@@ -1017,9 +1028,25 @@ mod gate {
                 HOST_CFG,
                 (Some(shape), Residency::Off),
             )?;
-            let hosted = m.body(NAME)?.hosted_layers();
+            let body = m.body(NAME)?;
+            let hosted = body.hosted_layers();
             if hosted != 0 {
                 return Err(format!("{CLAUSE}: {hosted} layers of a whole plan are hosted").into());
+            }
+            let pass = body.pass().ok_or("the placed load carries its pass")?;
+            let (rows, [counted, _]) =
+                (pass.row_bytes() as u64, pass_terms(&inputs.hp, ctx, shape)?);
+            println!(
+                "  {CLAUSE}: attention={} units={} rows={} row_bytes={rows} counted={counted}",
+                shape.attention.word(),
+                shape.units,
+                shape.rows
+            );
+            if rows != counted {
+                return Err(format!(
+                    "{CLAUSE}: the pass of {shape:?} makes {rows} bytes of rows, the plan counts {counted}"
+                )
+                .into());
             }
             m.reset()?;
             let first = prompt_placed(&mut m, &ids)?;
@@ -1028,19 +1055,25 @@ mod gate {
         let narrow_shape = SHAPES[0];
         let narrow = hy4_pass::inputs_for(inputs, ctx, narrow_shape)?;
         let (feed, a) = walk(&narrow, narrow_shape, None)?;
-        let (got, b) = walk(&whole, WHOLE_SHAPE, Some(&feed))?;
-        let (w, at) = worst(&b, &a);
-        ok &= w <= CHUNK_BAND && got == feed;
-        println!(
-            "{CLAUSE} ids={WHOLE_IDS} wide={}x{} narrow={}x{} ids_equal={} worst_logits_rel={w:.3e} \
-             (step {at}) band={CHUNK_BAND:.1e} {}",
-            WHOLE_SHAPE.units,
-            WHOLE_SHAPE.rows,
-            narrow_shape.units,
-            narrow_shape.rows,
-            got == feed,
-            verdict(ok)
-        );
+        for attention in ATTENTIONS {
+            let shape = WHOLE_SHAPE.attending(attention);
+            let whole = hy4_pass::inputs_for(inputs, ctx, shape)?.card_whole();
+            let (got, b) = walk(&whole, shape, Some(&feed))?;
+            let (w, at) = worst(&b, &a);
+            let held = w <= CHUNK_BAND && got == feed;
+            ok &= held;
+            println!(
+                "{CLAUSE} ids={WHOLE_IDS} attention={} wide={}x{} narrow={}x{} ids_equal={} \
+                 worst_logits_rel={w:.3e} (step {at}) band={CHUNK_BAND:.1e} {}",
+                attention.word(),
+                shape.units,
+                shape.rows,
+                narrow_shape.units,
+                narrow_shape.rows,
+                got == feed,
+                verdict(held)
+            );
+        }
         Ok(ok)
     }
 
@@ -1447,7 +1480,15 @@ mod gate {
         println!("lab: open, resident_bytes={}", m.resident_bytes());
         let batch = |m: &mut GpuModel<Body>| -> Result<Prompt, GateError> {
             let (gpu, w, body) = m.body_parts(NAME)?;
-            Ok(Prompt::new(gpu, w, body, Cfg::PROMPT)?)
+            Ok(Prompt::new(
+                gpu,
+                w,
+                body,
+                Cfg {
+                    attention: PromptAttention::Rows,
+                    ..Cfg::PROMPT
+                },
+            )?)
         };
         match mode.as_str() {
             "rows" => {
@@ -1533,6 +1574,75 @@ mod gate {
         Ok(())
     }
 
+    /// The clauses of the whole-card batch whose chunks attend by `attention`: `m` the fixture's whole-card
+    /// body, `sets` the ids by name, the last of them set `e`.
+    fn batch_clauses(
+        m: &mut GpuModel<Body>,
+        sets: &[(&str, Vec<u32>)],
+        attention: PromptAttention,
+    ) -> Result<bool, GateError> {
+        let e = &sets[sets.len() - 1].1;
+        let tapped = Cfg {
+            cap: TAP_ROWS,
+            q_rows: Q_MAX,
+            ffn_rows: Cfg::PROMPT.ffn_rows,
+            attention,
+        };
+        let (mut p, mut one) = {
+            let (gpu, w, body) = m.body_parts(NAME)?;
+            (
+                Prompt::new(gpu, w, body, tapped)?,
+                Prompt::new(gpu, w, body, Cfg { attention, ..ONE })?,
+            )
+        };
+        p.arm_taps(m.gpu())?;
+        one.arm_taps(m.gpu())?;
+        let mut ok = true;
+        for (name, ids) in sets {
+            ok &= forced_is_decode(
+                m,
+                name,
+                ids,
+                ("forced", &mut |m, ids| {
+                    batch_prompt(m, &mut p, ids)?;
+                    Ok(p.taps(m.gpu().stream(), ids.len())?)
+                }),
+            )?;
+        }
+        let long = repeated(e, LONG);
+        for (name, ids) in sets.iter().map(|(n, i)| (*n, i)).chain([("long", &long)]) {
+            ok &= stores_are_read_by_decode(m, &mut p, name, ids)?;
+        }
+        for (name, ids) in sets.iter().map(|(n, i)| (*n, i)).chain([("long", &long)]) {
+            ok &= batch_is_single(m, (&mut p, &mut one), name, ids)?;
+        }
+        drop(one);
+        p.disarm_taps();
+        let mut small = {
+            let (gpu, w, body) = m.body_parts(NAME)?;
+            Prompt::new(gpu, w, body, Cfg { attention, ..SMALL })?
+        };
+        ok &= chunking_is_invariant(m, (&mut p, &mut small), "e", e)?;
+        ok &= chunking_is_invariant(m, (&mut p, &mut small), "long", &long)?;
+        drop(p);
+        let mut big_p = {
+            let (gpu, w, body) = m.body_parts(NAME)?;
+            Prompt::new(
+                gpu,
+                w,
+                body,
+                Cfg {
+                    attention,
+                    ..Cfg::PROMPT
+                },
+            )?
+        };
+        println!("batch bytes at the released geometry: {}", big_p.bytes());
+        let big = repeated(e, BIG);
+        ok &= chunking_is_invariant(m, (&mut big_p, &mut small), "big", &big)?;
+        Ok(ok)
+    }
+
     pub fn run() -> Result<(), GateError> {
         if Tier::from_env()? != Tier::Fixture {
             return Err(format!(
@@ -1565,55 +1675,11 @@ mod gate {
             m.body(NAME)?.store_bytes(),
             t.elapsed().as_secs_f64()
         );
-        let tapped = Cfg {
-            cap: TAP_ROWS,
-            q_rows: Q_MAX,
-            ffn_rows: Cfg::PROMPT.ffn_rows,
-        };
-        let (mut p, mut one) = {
-            let (gpu, w, body) = m.body_parts(NAME)?;
-            (
-                Prompt::new(gpu, w, body, tapped)?,
-                Prompt::new(gpu, w, body, ONE)?,
-            )
-        };
-        p.arm_taps(m.gpu())?;
-        one.arm_taps(m.gpu())?;
         let mut ok = true;
-        for (name, ids) in &sets {
-            ok &= forced_is_decode(
-                &mut m,
-                name,
-                ids,
-                ("forced", &mut |m, ids| {
-                    batch_prompt(m, &mut p, ids)?;
-                    Ok(p.taps(m.gpu().stream(), ids.len())?)
-                }),
-            )?;
+        for attention in ATTENTIONS {
+            println!("the prompt batch with attention {}", attention.word());
+            ok &= batch_clauses(&mut m, &sets, attention)?;
         }
-        let long = repeated(e, LONG);
-        for (name, ids) in sets.iter().map(|(n, i)| (*n, i)).chain([("long", &long)]) {
-            ok &= stores_are_read_by_decode(&mut m, &mut p, name, ids)?;
-        }
-        for (name, ids) in sets.iter().map(|(n, i)| (*n, i)).chain([("long", &long)]) {
-            ok &= batch_is_single(&mut m, (&mut p, &mut one), name, ids)?;
-        }
-        drop(one);
-        p.disarm_taps();
-        let mut small = {
-            let (gpu, w, body) = m.body_parts(NAME)?;
-            Prompt::new(gpu, w, body, SMALL)?
-        };
-        ok &= chunking_is_invariant(&mut m, (&mut p, &mut small), "e", e)?;
-        ok &= chunking_is_invariant(&mut m, (&mut p, &mut small), "long", &long)?;
-        drop(p);
-        let mut big_p = {
-            let (gpu, w, body) = m.body_parts(NAME)?;
-            Prompt::new(gpu, w, body, Cfg::PROMPT)?
-        };
-        println!("batch bytes at the released geometry: {}", big_p.bytes());
-        let big = repeated(e, BIG);
-        ok &= chunking_is_invariant(&mut m, (&mut big_p, &mut small), "big", &big)?;
         ok &= refusals_are_named(&mut m, e)?;
         ok &= placed_pass_clauses(&mut m, &sets, e)?;
         println!("{}", tier::tally_line());

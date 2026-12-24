@@ -486,6 +486,11 @@ memory at the load, and refuses by name a load that cannot run the pass; `off` t
 `BLOOMERY_RESIDENCY=off` or an unset residency that resolves to `off`, an expert tier card (`--place bp`), and stacks other than Q3_K gates and ups beside
 a Q4_K or Q5_K down.
 
+**How a Hy4 prompt's attention runs.** `BLOOMERY_PROMPT_ATTENTION` takes one of two words, for Hy4-Flash and Hy4.1-Flash prompts only.
+`segments`, the default, runs the launches a decode step runs. `rows` is faster: one launch over whole key rows on the tensor cores.
+The two add the same products in another order, so the logits differ by rounding, and a greedy first token may. The load's
+`prompt pass shape` line names the word, and the plan counts the buffers of the word that runs.
+
 **Why a Qwen layer stays on the host.** Under the card expert rule, each printed plan is followed by `host only
 layer=… tensor=… why=…` records for routed tensors whose kernel contract keeps their layer off the card (the tensor's
 gate, up or down role, and matching gate and up types). A byte limit alone, a dense model and an explicit all-host

@@ -63,6 +63,7 @@ use bloomery_gpu::routed_block::{RouteIn, RoutedRows, RouterEntry};
 use bloomery_gpu::site::WideForms;
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
+use bloomery_levers::PromptAttention;
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::arch::hy4::hparams::Hparams;
 use model::arch::hy4::names::{self, Sub};
@@ -106,6 +107,8 @@ pub struct PassShape {
     pub rows: usize,
     pub q_rows: usize,
     pub units: usize,
+    /// How a chunk's latent attention runs.
+    pub attention: PromptAttention,
 }
 
 impl PassShape {
@@ -116,6 +119,7 @@ impl PassShape {
             rows,
             q_rows: if rows < Q_MAX { rows } else { Q_MAX },
             units: 1,
+            attention: PromptAttention::Segments,
         }
     }
 
@@ -126,6 +130,12 @@ impl PassShape {
             units,
             ..PassShape::of(rows)
         }
+    }
+
+    /// The shape with its chunks' attention run as `attention`.
+    #[must_use]
+    pub const fn attending(self, attention: PromptAttention) -> PassShape {
+        PassShape { attention, ..self }
     }
 
     /// The rows a walk of the shape holds: its units' rows.
@@ -192,6 +202,7 @@ fn pass_cfg(shape: PassShape) -> Result<Cfg, GpuError> {
         rows,
         q_rows,
         units,
+        attention,
     } = shape;
     if !(1..=WHOLE_ROWS).contains(&rows) {
         return Err(GpuError::shape(
@@ -222,6 +233,7 @@ fn pass_cfg(shape: PassShape) -> Result<Cfg, GpuError> {
         cap: shape.walk_rows(),
         q_rows,
         ffn_rows: rows,
+        attention,
     })
 }
 
@@ -312,6 +324,12 @@ pub fn pass_terms(hp: &Hparams, ctx: usize, shape: PassShape) -> Result<[u64; 2]
         + q * HC * n
         + q * HC
         + HC * n;
+    // The segment launches' own rows; the whole rows' launch has none.
+    let segments: usize = match cfg.attention {
+        PromptAttention::Segments => super::segment_lens(&sh, q, heads).iter().sum(),
+        PromptAttention::Rows => 0,
+    };
+    let f32s = f32s + segments;
     let u32s = 2 * cap + cap.div_ceil(q) + q + q * sh.top_k + q + slots;
     let u16s = q * ROW;
     // The per-head products' tables and columns at each head count a layer has.

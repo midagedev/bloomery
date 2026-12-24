@@ -7,7 +7,8 @@
 //! ([`inputs_for`]), and plain inputs take it by [`streaming_for`].
 //! `bloomery-serve --model hy4` and `gate_hy4_pp` pick their shape here ([`pick`]'s `attempt` is the
 //! caller's plan of a shape). The family hangs no expert tier card, so every shape plans on one
-//! machine.
+//! machine. The chunks' attention is `BLOOMERY_PROMPT_ATTENTION`'s ([`bloomery_levers::prompt_attention`]),
+//! so a shape's bytes are those of the launches that run.
 
 use bloomery_gpu_hy4::{PassShape, SHAPES, WHOLE_SHAPES, pass_bytes};
 use model::arch::hy4::place::{PlaceError, PlanInputs, stream_ring};
@@ -53,12 +54,14 @@ pub fn streaming_for(
     inputs_for(&with_ring(inputs.clone())?, ctx, shape)
 }
 
-/// A shape's name in the pick's lines: its rows, and its units when a walk holds several.
+/// A shape's name in the pick's lines: its rows, its units when a walk holds several, and the word of
+/// its attention.
 #[must_use]
 pub fn shape_name(s: PassShape) -> String {
+    let attention = s.attention.word();
     match s.units {
-        1 => format!("{} rows", s.rows),
-        u => format!("{u} units of {} rows", s.rows),
+        1 => format!("{} rows, attention {attention}", s.rows),
+        u => format!("{u} units of {} rows, attention {attention}", s.rows),
     }
 }
 
@@ -73,8 +76,9 @@ pub fn pick(
     machine: &Machine,
     attempt: &dyn Fn(&PlanInputs, &Machine) -> Result<(), PlaceError>,
 ) -> Result<Result<Picked, NoShape>, GateError> {
+    let attention = bloomery_levers::prompt_attention()?;
     let mut wider = None;
-    for shape in WHOLE_SHAPES {
+    for shape in WHOLE_SHAPES.map(|s| s.attending(attention)) {
         let whole = inputs_for(inputs, ctx, shape)?.card_whole();
         match attempt(&whole, machine) {
             Ok(()) => return Ok(Ok(Picked { shape, wider })),
@@ -86,7 +90,7 @@ pub fn pick(
         }
     }
     pass_pick::pick(
-        SHAPES,
+        SHAPES.map(|s| s.attending(attention)),
         ctx,
         &shape_name,
         &|s| Ok((inputs_for(inputs, ctx, s)?, machine.clone())),

@@ -20,16 +20,70 @@ use crate::gemm::{
     GEMM_SLOT_CAP, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct32, GemmInput, GemmKernels,
     GemmRoute, quant32_group,
 };
-use crate::tensor::DeviceTensor;
+use crate::tensor::{DeviceTensor, check_alignment};
 use crate::{FaultSink, GpuError, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
+use cuda_device::vector::F32x4;
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread, warp};
 use cuda_host::cuda_module;
 use std::sync::Arc;
 
+/// Values one thread of the copy moves.
+const QUAD: usize = 4;
+/// The copy's block width.
+const COPY_THREADS: u32 = 256;
+
 #[cuda_module]
 mod head_rows_kernels {
     use super::*;
+
+    /// `y[r · y_stride + y_off + j] = x[r · x_stride + x_off + j]` for `r < rows` and `j < 4 ·
+    /// quads`, four values a thread. Every stride and offset is a multiple of four and both buffers
+    /// are 16-byte aligned (the launcher checks both), so each access is one aligned vector. A
+    /// thread whose four values would leave either buffer moves nothing.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            x.len() >= 1,
+            y.len() >= 1,
+            quads >= 1
+        )
+    )]
+    pub fn copy_head_rows(
+        x: &[f32],
+        rows: u32,
+        quads: u32,
+        x_stride: u32,
+        x_off: u32,
+        y_stride: u32,
+        y_off: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let i = thread::index_1d().get() as u32;
+        if i >= rows * quads {
+            return;
+        }
+        let r = i / quads;
+        let at = 4 * (i - r * quads);
+        let s = (r * x_stride + x_off + at) as usize;
+        let d = (r * y_stride + y_off + at) as usize;
+        if s + 4 <= x.len() && d + 4 <= y.len() {
+            // SAFETY: the four values from `s` and to `d` are inside their buffers, 16-byte aligned
+            // by the launcher's checks; the launcher holds `y_off + 4 · quads <= y_stride`, so no two
+            // threads name one destination.
+            unsafe {
+                let v = *x.as_ptr().add(s).cast::<F32x4>();
+                *y.as_mut_ptr().add(d).cast::<F32x4>() = v;
+            }
+        }
+    }
 
     /// The 32-value quantization (`gemm::kernels32`'s `quantize_gemm32`, its planes and its rule)
     /// of `slots` columns of `32 · blocks` values, column `s` at `x[s · stride + off ..]`: a warp a
@@ -110,7 +164,70 @@ mod head_rows_kernels {
     }
 }
 
-/// The strided rows' quantizer, loaded into a context.
+/// [`HeadRowsKernels::enqueue_copy`]'s arguments: `rows` rows of `width` values, row `r` from
+/// `x[r · x_stride + x_off ..]` to `y[r · y_stride + y_off ..]`.
+pub struct HeadRowsCopy<'a> {
+    pub x: &'a DeviceBuffer<f32>,
+    pub x_stride: usize,
+    pub x_off: usize,
+    pub width: usize,
+    pub rows: usize,
+    pub y_stride: usize,
+    pub y_off: usize,
+    pub y: &'a mut DeviceBuffer<f32>,
+}
+
+impl HeadRowsCopy<'_> {
+    /// The copy's launch: its blocks, then `rows` and the quads a row as the kernel takes them.
+    fn launch(&self) -> Result<(u32, u32, u32), GpuError> {
+        const WHAT: &str = "heads_gemm::enqueue_copy";
+        let HeadRowsCopy {
+            x_stride,
+            x_off,
+            width,
+            rows,
+            y_stride,
+            y_off,
+            ..
+        } = *self;
+        let quad = [x_stride, x_off, width, y_stride, y_off]
+            .iter()
+            .all(|v| v.is_multiple_of(QUAD));
+        let end = |stride: usize, off: usize| rows.saturating_sub(1) * stride + off + width;
+        let (x_end, y_end) = (end(x_stride, x_off), end(y_stride, y_off));
+        if rows == 0
+            || width == 0
+            || !quad
+            || x_off + width > x_stride
+            || y_off + width > y_stride
+            || self.x.len() < x_end
+            || self.y.len() < y_end
+        {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{rows} rows of {width} values from {x_off} of {x_stride} to {y_off} of \
+                     {y_stride}: x holds {} of {x_end}, y {} of {y_end}, and every width, offset \
+                     and stride is a multiple of {QUAD}",
+                    self.x.len(),
+                    self.y.len()
+                ),
+            ));
+        }
+        // Every index the kernel forms in u32 is below these.
+        launch_u32(WHAT, "x values", x_end)?;
+        launch_u32(WHAT, "y values", y_end)?;
+        let quads = width / QUAD;
+        let threads = launch_u32(WHAT, "threads", rows * quads)?;
+        Ok((
+            threads.div_ceil(COPY_THREADS),
+            launch_u32(WHAT, "rows", rows)?,
+            launch_u32(WHAT, "quads", quads)?,
+        ))
+    }
+}
+
+/// The strided rows' quantizer and copy, loaded into a context.
 pub struct HeadRowsKernels {
     module: head_rows_kernels::LoadedModule,
 }
@@ -122,6 +239,32 @@ impl HeadRowsKernels {
         // launcher checks its launch contract.
         let module = unsafe { crate::shared_module!(head_rows_kernels, ctx)? };
         Ok(HeadRowsKernels { module })
+    }
+
+    /// Enqueue the copy. Refused by name: a row, offset or stride that is not whole quads, a run
+    /// that leaves its row, a buffer short of the last row or not 16-byte aligned. Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue_copy(&self, stream: &CudaStream, a: HeadRowsCopy<'_>) -> Result<(), GpuError> {
+        const WHAT: &str = "heads_gemm::enqueue_copy";
+        let (grid, rows, quads) = a.launch()?;
+        check_alignment::<F32x4, _>(WHAT, "x", a.x)?;
+        check_alignment::<F32x4, _>(WHAT, "y", a.y)?;
+        let prep =
+            self.module
+                .prepare_copy_head_rows(LaunchConfig1D::new(grid, COPY_THREADS, 0))?;
+        self.module.copy_head_rows(
+            stream,
+            &prep,
+            a.x,
+            rows,
+            quads,
+            a.x_stride as u32,
+            a.x_off as u32,
+            a.y_stride as u32,
+            a.y_off as u32,
+            a.y,
+        )?;
+        Ok(())
     }
 }
 

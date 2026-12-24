@@ -73,6 +73,9 @@ pub const TP_NODES: &str = "BLOOMERY_TP_NODES";
 pub const LINK_PUMP: &str = "BLOOMERY_LINK_PUMP";
 pub const WORD_OPS: &str = "BLOOMERY_WORD_OPS";
 pub const OVERLAP: &str = "BLOOMERY_OVERLAP";
+pub const PROMPT_ATTENTION: &str = "BLOOMERY_PROMPT_ATTENTION";
+/// The word an unset [`PROMPT_ATTENTION`] stands for.
+pub const PROMPT_ATTENTION_UNSET: &str = "segments";
 pub const SCREEN: &str = "BLOOMERY_SCREEN";
 pub const SCHEMAJUMP: &str = "BLOOMERY_SCHEMAJUMP";
 pub const PREPARE_Q8: &str = "BLOOMERY_PREPARE_Q8";
@@ -813,6 +816,23 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               programmatic where it is its only edge and comes from a kernel, on a build for sm_90 or later; `off` \
               keeps the edges as captured, the same-binary arm. Both write the same bits. Read once, where the first \
               graph is captured.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: PROMPT_ATTENTION,
+        class: Class::A,
+        kind: Kind::Words(&["segments", "rows"]),
+        default: Unset::Is(PROMPT_ATTENTION_UNSET),
+        doc: "How a Hy4 prompt chunk's latent attention runs on the card. `segments` is the decode step's own launches: \
+              each query row's keys cut into 64-key segments, a softmax a segment, the segments merged. `rows` is one \
+              launch over whole key rows with both products on the tensor cores (`crates/gpu/src/flash_chunk.rs`), \
+              the faster one. Both compute the same sums over the same rows in f32, added in another order, so the \
+              logits differ by rounding and a greedy token may. `docs/serving.md` gives what each costs. The decode \
+              step, a draft's verify and every other family take no part. The pass's plan counts the buffers of the \
+              word that runs. Read where the pass's shape is picked.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

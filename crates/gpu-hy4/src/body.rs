@@ -151,6 +151,8 @@ pub(crate) struct Shape {
     pub(crate) head_v: usize,
     /// The widest layer's heads (the window layers').
     pub(crate) max_heads: usize,
+    /// The widest sparse layer's heads.
+    pub(crate) sparse_heads: usize,
     /// The window layers' ring rows (`attention.sliding_window`).
     pub(crate) window: usize,
     /// A sparse layer's list width (`attention.indexer.top_k`) and the pools it keeps beside its
@@ -224,6 +226,11 @@ impl Shape {
             nope: m.head_k - m.pe,
             head_v: m.head_v,
             max_heads: hp.heads.iter().copied().max().unwrap_or(0),
+            sparse_heads: (0..hp.n_layer)
+                .filter(|&l| hp.dsa(l))
+                .map(|l| hp.heads(l))
+                .max()
+                .unwrap_or(0),
             window: hp.window,
             top_k,
             kept: top_k / POOL - 1,

@@ -36,6 +36,7 @@ use bloomery_gpu::model::{RowHeads, Rows};
 use bloomery_gpu::routed_block::{RouteIn, RoutedRows, RouterEntry};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{DeviceTensor, Gpu, GpuError, GpuModel, WindowMut};
+use bloomery_levers::PromptAttention;
 use cuda_core::{CudaStream, DeviceBuffer};
 use engram::hash::History;
 use model::arch::hy4::hparams::Hparams;
@@ -63,6 +64,7 @@ const CFG: Cfg = Cfg {
     cap: MAX_ROWS,
     q_rows: MAX_ROWS,
     ffn_rows: MAX_ROWS,
+    attention: PromptAttention::Segments,
 };
 
 /// A store the take-back leaves as the refused rows would: a gate's instrument, which shows that
@@ -114,7 +116,9 @@ pub struct RowsPass {
 /// # Errors
 /// [`GpuError`] by name for a shape the body is not built for.
 pub fn verify_bytes(hp: &Hparams, ctx: usize) -> Result<u64, GpuError> {
-    let batch = super::pass_bytes(hp, ctx, PassShape::of(MAX_ROWS))?;
+    // The verify's attention is the step's, whose rows `ColHeads` holds: none of a chunk's beside them.
+    let shape = PassShape::of(MAX_ROWS).attending(PromptAttention::Rows);
+    let batch = super::pass_bytes(hp, ctx, shape)?;
     let stages = hp.n_layer * MAX_ROWS * ROW * size_of::<u16>();
     let counts: Vec<usize> = (0..hp.n_layer).map(|l| hp.heads(l)).collect();
     let sh = Shape::of(hp, ctx)?;
