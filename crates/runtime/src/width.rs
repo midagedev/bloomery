@@ -74,7 +74,12 @@
 //! in place of its width's median, would move the gate starts that width's
 //! readings over from it: the width runs again until it holds
 //! [`Rule::min_timings`] readings taken since, and the gate decides on their
-//! median. A chain draft's probe past an open gate refreshes the means of
+//! median. So does, for a draft that proposes in one call, a probe of an open
+//! gate whose reading is below its width's median by more than
+//! [`Seed::DRIFT`]: windows cut to that width on its cost whether or not the
+//! gate would move, and a cost held too high keeps them from reading it (one
+//! held too low is read by the windows it draws). A chain draft's probe past
+//! an open gate refreshes the means of
 //! the positions past it, because no other pass reaches them; its costs
 //! start over only if the refreshed profile would move the gate at either
 //! the held median or the new reading.
@@ -1489,7 +1494,11 @@ impl<D, C: Clock> Choosing<D, C> {
         }
         let k = f.width;
         let ms = positive(self.costs[k].what, ms)?;
-        if f.probe && (self.moves_on(k, ms) || self.decision().is_some_and(|w| w != self.width)) {
+        if f.probe
+            && (self.moves_on(k, ms)
+                || self.decision().is_some_and(|w| w != self.width)
+                || self.drifted(k, ms))
+        {
             // The median read before gives way to readings from this one on.
             self.start_over(k);
         }
@@ -1736,6 +1745,13 @@ impl<D, C: Clock> Choosing<D, C> {
         let moves = self.decision().is_some_and(|w| w != self.width);
         self.medians[k] = held;
         moves
+    }
+
+    /// Whether a probe's reading `ms` is below width `k`'s median by more than [`Seed::DRIFT`] while
+    /// the gate stands open on a draft that proposes in one call: its windows cut to other widths
+    /// than the gate's, each on its own cost, and one held too high keeps them from reading it.
+    fn drifted(&self, k: usize, ms: f64) -> bool {
+        !self.chain && self.width > 0 && self.medians[k].is_some_and(|m| ms * Seed::DRIFT < m)
     }
 
     /// Width `k`'s reading told the check of the rotation's readings (the
@@ -3021,7 +3037,10 @@ mod tests {
 
     /// The rules without [`Rule::follow_step`] and [`Rule::cut_to_step`], the recall draft's seeded
     /// one and the default, choose what they chose before those two were made.
-    /// PIN(2026-12-25): this test's output over the chooser of 1be924d35, which had neither.
+    /// PIN(2026-12-25): this test's output over the chooser of 1be924d35, which had neither. The rows
+    /// under the walls that start slow were pinned again the same day, when a probe far below its
+    /// median began to start its width over ([`Choosing::drifted`]): their first readings are the
+    /// slow ones. The other rows are 1be924d35's.
     #[test]
     fn the_other_rules_choose_as_before_the_step_was_followed() {
         let walls: [Slow; 3] = [
@@ -3042,16 +3061,16 @@ mod tests {
     const BEFORE: [(usize, u64, u64); 12] = [
         (991, 27_466_360, 12_935_732_217_725_284_487),
         (960, 30_735_123, 1_079_400_353_724_382_254),
-        (931, 34_380_749, 5_436_751_023_350_005_462),
+        (930, 33_899_793, 7_457_866_947_402_797_840),
         (2674, 75_134_420, 16_996_667_640_224_594_209),
         (2671, 85_245_821, 15_499_137_742_445_769_026),
-        (2672, 84_618_566, 8_749_991_865_147_980_099),
+        (2615, 84_892_886, 4_988_645_698_946_581_137),
         (958, 27_347_520, 4_010_638_028_723_450_405),
         (982, 30_706_468, 3_794_001_900_965_336_785),
-        (949, 35_158_690, 17_481_669_819_203_971_563),
+        (939, 35_502_651, 17_963_231_144_578_517_948),
         (2601, 78_052_980, 10_887_434_155_595_359_643),
         (2560, 87_993_631, 6_717_911_087_611_344_090),
-        (2704, 86_062_379, 2_344_319_042_101_415_716),
+        (2705, 86_459_219, 970_198_820_748_416_316),
     ];
 
     /// The µs an id costs over the first `ids` ids at the best one width under the same walls.
@@ -3682,6 +3701,39 @@ mod tests {
             "{:.4} of the best fixed width's rate",
             rate / best
         );
+    }
+
+    /// A width whose median holds a slow stretch's walls, under a gate its true
+    /// cost does not move: the windows' own cuts read that cost, so one probe
+    /// far below the median starts the width over, and the median is the true
+    /// wall after [`Rule::min_timings`] passes. A probe near the median runs once.
+    #[test]
+    fn a_probe_far_from_its_median_starts_the_width_over() {
+        let rule = Rule::DEFAULT;
+        let mut r = Rig::of([0.97, 0.96, 0.95], &LINEAR);
+        r.run(600);
+        let c = r.choosing();
+        let (gate, wall) = (c.width(), c.medians[2].unwrap());
+        assert_eq!(gate, 3);
+        let probe = |r: &mut Rig| {
+            let c = r.choosing();
+            c.read_at[2] = 0;
+            c.since_probe = rule.probe_every;
+            let from = r.rows().len();
+            r.run(rule.min_timings + 2);
+            r.rows()[from..].iter().filter(|&&m| m == 3).count()
+        };
+        assert_eq!(probe(&mut r), 1, "a probe near its median ran again");
+
+        let c = r.choosing();
+        for _ in 0..rule.timings {
+            c.costs[2].push(1.7 * wall);
+        }
+        c.medians[2] = c.costs[2].median();
+        assert_eq!(probe(&mut r), rule.min_timings, "the slow median was kept");
+        let c = r.choosing();
+        assert!((c.medians[2].unwrap() / wall - 1.0).abs() < 0.02);
+        assert_eq!(c.width(), gate);
     }
 
     /// A wider probe that still loses reads its cost once and leaves the
