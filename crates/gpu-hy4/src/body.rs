@@ -72,7 +72,9 @@ use runtime::layer::hosted;
 use runtime::seqstate::{Kept, Take};
 use runtime::stores::PosBuf;
 
+use crate::batch::rows::{MAX_ROWS, RowsPass};
 use crate::batch::{PassShape, PlacedPass};
+use crate::draft_tap::DraftTap;
 use crate::placed::{LOAD_ROWS, Open, Placed};
 
 /// What the refusals of this file name.
@@ -474,6 +476,10 @@ pub struct Body {
     pub(crate) kv_floor: Option<usize>,
     /// The reset K/V give-back's mode, counters, moves ring, and phase wall timings.
     pub(crate) giveback: GiveBackState,
+    /// The verify of a load opened with one ([`crate::batch::rows`]).
+    pub(crate) rows: Option<Box<RowsPass>>,
+    /// What a draft over the stores reads of each pass, once armed ([`crate::draft_tap`]).
+    pub(crate) tap: Option<DraftTap>,
 }
 
 /// What one resident sequence owns ([`Slots`]): every layer's stores, the engram history, the
@@ -921,7 +927,10 @@ impl Body {
     /// by name as those refuse, and a machine beside a routed layer the card holds whole
     /// ([`PlacedHost::new`]). The plan's ring term ([`model::arch::hy4::place::stream_ring`])
     /// caps the ring a `split` stream makes ([`place_hybrid::planned_room_cap`]: none for a plan
-    /// that counts none, whose stream the ring's start refuses by name).
+    /// that counts none, whose stream the ring's start refuses by name). Inputs that reserve a
+    /// draft's verify ([`PlanInputs::verify_reserve`], [`crate::verify_bytes`]) make it: the
+    /// verify's buffers, the host boundary's page as many columns a row as the widest verify, and
+    /// the host tier's union slabs for them ([`crate::batch::rows`]).
     ///
     /// [`PlacedHost::new`]: bloomery_gpu::host::placed::PlacedHost::new
     /// [`PlacedHost::prepare_pass_walk`]: bloomery_gpu::host::placed::PlacedHost::prepare_pass_walk
@@ -933,6 +942,7 @@ impl Body {
         (pass, residency): (Option<PassShape>, Residency),
     ) -> Result<GpuModel<Body>, GpuError> {
         const PLAN: &str = "hy4::Body::open_placed";
+        let verify = inputs.verify_reserve > 0;
         let hp = &inputs.hp;
         let (_, ctx) = stage_run(PLAN, plan, card, hp.n_layer)?;
         let run = hosted(&inputs.spec.layers)
@@ -940,7 +950,8 @@ impl Body {
         let spec = ResidencySpec::hosted(
             residency,
             hp.experts.n_used,
-            LOAD_ROWS,
+            // The most rows one pass runs.
+            if verify { MAX_ROWS } else { LOAD_ROWS },
             Arc::new(hosted_stacks(&inputs.model, PLAN, (run.len(), true))?),
         );
         GpuModel::load_placed_with(
@@ -961,8 +972,15 @@ impl Body {
                     host,
                     set,
                     glue,
+                    cols: if verify { MAX_ROWS } else { 1 },
                 };
                 let mut placed = crate::placed::load((gpu, w), &body.layers, map, open)?;
+                let mut made_bytes = 0;
+                if verify {
+                    let rows = RowsPass::new(gpu, w, &body)?;
+                    made_bytes += rows.bytes() as u64;
+                    body.rows = Some(Box::new(rows));
+                }
                 match pass {
                     Some(shape) => {
                         // The batch sets and union slabs for the pass's rows, which also serve
@@ -971,24 +989,28 @@ impl Body {
                         let served = shape.rows.min(crate::PASS_ROWS);
                         placed.prepare_pass_walk(gpu, (served, shape.units))?;
                         let made = PlacedPass::new(gpu, w, &body, &placed.side, shape)?;
-                        let reserve = inputs
-                            .prompt_batch_bytes(plan.machine)
-                            .map_err(|e| GpuError::plan(PLAN, e))?;
-                        refuse_reserve_past(
-                            PLAN,
-                            "placed pass buffers",
-                            reserve,
-                            made.bytes() as u64,
-                            "the prompt batch's rows, the host's sums, the layer's map, the \
-                             slots' places and the card slots' route tables",
-                        )?;
+                        made_bytes += made.bytes() as u64;
                         body.pass = Some(Box::new(made));
                         body.xs
                             .set_ring_room(place_hybrid::planned_room_cap(plan, inputs));
                     }
-                    // The step's union slabs for one column: the host tier's resident path runs
-                    // only through them.
+                    // The union slabs for the step's one column, or for the verify's: the host
+                    // tier's resident path runs only through them.
+                    None if verify => placed.prepare_cols_union(MAX_ROWS)?,
                     None => placed.prepare_step_union()?,
+                }
+                if made_bytes > 0 {
+                    let reserve = inputs
+                        .prompt_batch_bytes(plan.machine)
+                        .map_err(|e| GpuError::plan(PLAN, e))?;
+                    refuse_reserve_past(
+                        PLAN,
+                        "placed pass buffers",
+                        reserve,
+                        made_bytes,
+                        "the prompt batch's rows, the host's sums, the layer's map, the slots' \
+                         places, the card slots' route tables, and a draft's verify's rows",
+                    )?;
                 }
                 placed.start_residency(gpu)?;
                 body.placed = Some(placed);
@@ -1184,6 +1206,8 @@ impl Body {
             xs: StreamSide::default(),
             kv_floor: None,
             giveback: GiveBackState::default(),
+            rows: None,
+            tap: None,
         })
     }
 
@@ -1286,15 +1310,15 @@ impl Body {
         let n = self.sh.hidden;
         let h = &mut self.host;
         // 1. The embedding row, dequantized from the file, repeated into the four streams.
-        let (ty, row_bytes) = h.embd;
-        let embd = h.file.data(&names::token_embd())?;
-        let at = token as usize * row_bytes;
-        let src = embd.get(at..at + row_bytes).ok_or_else(|| {
-            GpuError::shape(WHAT, format!("token {token} past the embedding's rows"))
-        })?;
         {
-            let streams = h.streams.host_mut()?;
-            gguf::dequant_row(ty, src, &mut streams[..n]).map_err(|e| GpuError::plan(WHAT, e))?;
+            let HostIn {
+                file,
+                embd,
+                streams,
+                ..
+            } = &mut *h;
+            let streams = streams.host_mut()?;
+            embed_row(file, *embd, token, &mut streams[..n])?;
             let (first, rest) = streams.split_at_mut(n);
             for c in rest.chunks_mut(n) {
                 c.copy_from_slice(first);
@@ -1334,6 +1358,48 @@ impl Body {
         }
         Ok(())
     }
+}
+
+impl HostIn {
+    /// Token `token`'s embedding row into `out`, the model's width.
+    pub(crate) fn embed_into(&self, token: u32, out: &mut [f32]) -> Result<(), GpuError> {
+        embed_row(&self.file, self.embd, token, out)
+    }
+}
+
+impl Body {
+    /// The output norm's gain, the file's `output_norm.weight` read on the host.
+    pub(crate) fn output_gain(&self) -> Result<Vec<f32>, GpuError> {
+        let (file, name) = (&self.host.file, names::output_norm());
+        let Some((_, t)) = file.find(&name) else {
+            return Err(GpuError::tensor(WHAT, name, "the output norm"));
+        };
+        let ty = t.ty;
+        let mut gain = vec![0f32; self.sh.hidden];
+        gguf::dequant_row(ty, file.data(&name)?, &mut gain).map_err(|e| GpuError::plan(WHAT, e))?;
+        Ok(gain)
+    }
+
+    /// [`Body::embed_into`] over the file alone, for a load that reads its rows on many threads.
+    pub(crate) fn embedding(&self) -> impl Fn(u32, &mut [f32]) -> Result<(), GpuError> + Sync + '_ {
+        let (file, embd) = (&*self.host.file, self.host.embd);
+        move |token, out| embed_row(file, embd, token, out)
+    }
+}
+
+/// Row `token` of the embedding of `embd`'s type and bytes a row in `file`, dequantized into `out`.
+fn embed_row(
+    file: &Split,
+    (ty, row_bytes): (GgmlType, usize),
+    token: u32,
+    out: &mut [f32],
+) -> Result<(), GpuError> {
+    let embd = file.data(&names::token_embd())?;
+    let at = token as usize * row_bytes;
+    let src = embd
+        .get(at..at + row_bytes)
+        .ok_or_else(|| GpuError::shape(WHAT, format!("token {token} past the embedding's rows")))?;
+    gguf::dequant_row(ty, src, out).map_err(|e| GpuError::plan(WHAT, e))
 }
 
 /// The embedding's type and bytes a row: `[hidden, vocab]`, read on the host; another shape, and a
@@ -1413,6 +1479,9 @@ impl ChainBody for Body {
         self.fit(input.pos as usize, 1)?;
         self.host_inputs(stream, input.token, input.pos)?;
         self.held = input.pos + 1;
+        if let Some(t) = self.tap.as_mut() {
+            t.stand(input.pos, 1);
+        }
         Ok(())
     }
 
@@ -1446,6 +1515,8 @@ impl ChainBody for Body {
         }
         self.held = 0;
         self.ckpt.clear();
+        self.drop_verify();
+        self.untap();
         self.giveback.phases.body = t0.elapsed();
         Ok(())
     }
@@ -1473,6 +1544,8 @@ impl ChainBody for Body {
             + self.s.leg.bytes()
             + self.placed.as_ref().map_or(0, Placed::device_bytes)
             + self.pass_device_bytes()
+            + self.verify_device_bytes()
+            + self.tap.as_ref().map_or(0, DraftTap::bytes)
     }
 
     fn layers(&self) -> Range<usize> {
@@ -1555,8 +1628,12 @@ impl Body {
 
     /// The waiting cut carried out: each ring from its checkpoint's slot, or zeroed for the empty
     /// model. Nothing, and no allocation, when no cut waits. Waits for the copies; the first
-    /// device call after a cut runs it ([`ChainBody::refresh`], a prompt call).
+    /// device call after a cut runs it ([`ChainBody::refresh`], a prompt call). A verify that still
+    /// waits for its commit is committed whole first: the model stands past every row of it.
     pub(crate) fn apply_cut(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        if let Some((_, m)) = self.verify_waits() {
+            self.settle_verify(stream, m)?;
+        }
         if !self.ckpt.copies.pending() {
             return Ok(());
         }
@@ -1575,6 +1652,9 @@ impl Body {
         if pos == was {
             return Ok(());
         }
+        // Every ring and the history come from the checkpoint: a verify past it is gone whole.
+        self.drop_verify();
+        self.untap();
         let back = match self.host.hash.as_ref() {
             None => None,
             Some((hash, _)) if pos == 0 => Some(
@@ -1648,6 +1728,19 @@ impl Rollback for Body {
     fn rollback(&mut self, pos: u32) -> Result<(), GpuError> {
         self.cut(pos)
     }
+
+    /// The commit of the verify that waits when `pos` lies in it: the rows below `pos` kept, the
+    /// others taken back ([`Body::settle_verify`]). Any other position is a cut
+    /// ([`Rollback::rollback`]).
+    fn rollback_on(&mut self, gpu: &Gpu, pos: u32) -> Result<(), GpuError> {
+        if let Some((pos0, m)) = self.verify_waits()
+            && let Some(kept) = pos.checked_sub(pos0)
+            && kept as usize <= m
+        {
+            return self.settle_verify(gpu.stream(), kept as usize);
+        }
+        self.cut(pos)
+    }
 }
 
 impl Slots for Body {
@@ -1689,8 +1782,9 @@ impl Slots for Body {
     }
 
     /// The stores, the engram history, the position and the checkpoints exchanged: pointer moves
-    /// only. A parked sequence of another layout is refused by name.
-    fn swap_seq(&mut self, _gpu: &Gpu, seq: &mut Seq) -> Result<(), GpuError> {
+    /// only, after a verify that still waits is committed whole. A parked sequence of another
+    /// layout is refused by name.
+    fn swap_seq(&mut self, gpu: &Gpu, seq: &mut Seq) -> Result<(), GpuError> {
         let same = self.stores.len() == seq.stores.len()
             && self
                 .stores
@@ -1704,6 +1798,11 @@ impl Slots for Body {
                 "a parked sequence of another store layout",
             ));
         }
+        // The verify's rows are the live sequence's alone.
+        if let Some((_, m)) = self.verify_waits() {
+            self.settle_verify(gpu.stream(), m)?;
+        }
+        self.untap();
         std::mem::swap(&mut self.stores, &mut seq.stores);
         if let (Some((_, hist)), Some(other)) = (self.host.hash.as_mut(), seq.hist.as_mut()) {
             std::mem::swap(hist, other);

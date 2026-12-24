@@ -20,7 +20,7 @@
 
 use std::io::{Read, Write};
 use std::marker::PhantomData;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -45,21 +45,21 @@ use model::arch::Arch;
 use model::arch::kv_quant::{KvPair, KvSideFmt};
 use model::arch::place_hybrid::PlanInputs;
 use model::placement::ctx_ask::DEFAULT_SLOTS;
-use model::placement::workstation::TierBatchBytes;
+use model::placement::workstation::{BlockDraftBytes, TierBatchBytes};
 use model::placement::{Machine, PlacementError, Plan, PlanLevers};
 use runtime::Target as _;
 use runtime::prompt::CallEnd;
 use runtime::width::Mode as WidthMode;
 use serve::StateError;
 use serve::reasoning::ThinkTags;
-use serve::{CacheNote, DraftProps, Drafted, EngineProps, Saved, ServeError};
+use serve::{CacheNote, Drafted, EngineProps, Saved, ServeError};
 #[cfg(feature = "vision")]
 use {
     bloomery_gpu::media::{MediaBody, MediaSpan},
     serve::media::{MediaFeed, SharedMediaModel},
 };
 
-use super::hybrid_draft::SeatDraft;
+use super::hybrid_draft::{DraftFile, SeatDraft};
 use super::tiered::{self, BuildMachine, Open, PassAttempt, PassPlan, Tiered, Walk};
 
 // The engine thread's pin, the seats' one owner, by path: every seat that pins includes it the
@@ -93,10 +93,19 @@ pub enum UnsetDraft {
     /// Unset runs the plain path.
     Plain,
     /// Unset drafts with the file's MTP layer on one slot; a `--parallel` above 1, `auto` or a refused reserve runs plain,
-    /// with a `draft unset` record naming why ([`Hybrid::unset_draft_slots`]).
+    /// with a `draft unset` record naming why ([`Hybrid::settle_unset_draft`]).
     Layer,
     /// The family drafts unset and this file carries no MTP layer: the plain path, with that record.
     NoLayer,
+}
+
+/// What named a block draft's path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamedBy {
+    /// `--draft-model`: the user's word for the pair.
+    Flag,
+    /// The seat's search beside the model ([`Family::block_drafts_beside`]).
+    Search,
 }
 
 /// What a hybrid seat's family gives the common owner: its body, its plan
@@ -217,6 +226,11 @@ pub trait Family: Sized + 'static {
     /// taken or put back under a draft is refused by name.
     const DRAFT_IN_STATE: bool = false;
 
+    /// The words `BLOOMERY_DRAFT` takes on the seat. `lookup` ([`DraftWord::Lookup`]) is the common
+    /// history draft over the body's verify, which the family's [`Batch::configure_draft`] reserves
+    /// and [`Family::lookup`] opens.
+    const DRAFT_WORDS: &'static [DraftWord] = &[DraftWord::Mtp, DraftWord::Off];
+
     /// What an unset `BLOOMERY_DRAFT` does on the seat. Asked only after [`Family::read_model`]. The default is the plain
     /// path.
     fn unset_draft() -> UnsetDraft {
@@ -237,6 +251,45 @@ pub trait Family: Sized + 'static {
         _width: WidthMode,
     ) -> Result<Box<dyn SeatDraft<Self::Body>>, GateError> {
         Err(format!("the {} seat has no in-file MTP draft", Self::FAMILY).into())
+    }
+
+    /// The lookup draft of the session `s` ([`super::hybrid_draft::LookupDraft`], over a body with a
+    /// verify), behind the width chooser `width`. Asked only of a family whose
+    /// [`Family::DRAFT_WORDS`] hold [`DraftWord::Lookup`].
+    fn lookup(
+        _s: &mut Session<Self::Body>,
+        _width: WidthMode,
+    ) -> Result<Box<dyn SeatDraft<Self::Body>>, GateError> {
+        Err(format!("the {} seat has no lookup draft", Self::FAMILY).into())
+    }
+
+    /// Whether the family's body has a block draft, a checkpoint of its own that `--draft-model`
+    /// names or that lies beside the model ([`Family::block_draft`]); the flag is refused by name
+    /// where this is false.
+    const BLOCK_DRAFT: bool = false;
+
+    /// Whether an unset `BLOOMERY_DRAFT` drafts with the block draft found beside the model. False
+    /// (the default): `BLOOMERY_DRAFT=dspark` or `--draft-model` asks for it, and an unset lever names
+    /// one that lies there and runs plain steps.
+    const BLOCK_DRAFT_UNSET: bool = false;
+
+    /// The paths around the model file `split` that go by the family's block draft, in the order the
+    /// seat tries them.
+    fn block_drafts_beside(_split: &Split) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// The block draft at `path`, opened and held to the target `split` and `inputs` state, before
+    /// the plan that sets its bytes aside. A draft of another target is refused by what differs, and
+    /// one the seat came by itself (`by` [`NamedBy::Search`]) also where nothing says whose it is.
+    /// Asked only of a family with [`Family::BLOCK_DRAFT`].
+    fn block_draft(
+        _path: &Path,
+        _by: NamedBy,
+        _split: &Split,
+        _inputs: &PlanInputs<Self::H>,
+    ) -> Result<Box<dyn DraftFile<Self::Body>>, GateError> {
+        Err(format!("the {} seat has no block draft", Self::FAMILY).into())
     }
 
     /// Whether `arch` is a file this seat serves.
@@ -478,6 +531,9 @@ where
     encoded.prompt::<B, _>(s, ids, |rows| rows.media_spans())
 }
 
+/// The block draft's checkpoint, as this server and as llama-server spell the flag.
+const DRAFT_MODEL: [&str; 3] = ["--draft-model", "--model-draft", "-md"];
+
 /// `--prefill`: how a family with a prompt pass runs a prompt.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Prefill {
@@ -488,9 +544,15 @@ enum Prefill {
 }
 
 /// The hybrid seat's own flags and what its plan hands the open: `--prefill` as given, the pass
-/// the plan holds with its open ([`Family::pass`]), and the image input's flags for a family that
-/// takes images ([`Family::PROJECTORS`]).
+/// the plan holds with its open ([`Family::pass`]), `--draft-model` with the draft opened from it
+/// ([`Family::block_draft`]), and the image input's flags for a family that takes images
+/// ([`Family::PROJECTORS`]).
 pub struct Flags<F: Family> {
+    draft_model: Option<PathBuf>,
+    /// `draft_model` is the seat's own find ([`find_block_draft`]), which yields where the plan
+    /// cannot hold it.
+    found: bool,
+    block: Option<Box<dyn DraftFile<F::Body>>>,
     prefill: Option<Prefill>,
     pass: Option<(PlanInputs<F::H>, PassOpen<F>)>,
     vision: vision_seat::Flags,
@@ -511,6 +573,9 @@ impl<F: Family> Flags<F> {
 impl<F: Family> Default for Flags<F> {
     fn default() -> Self {
         Flags {
+            draft_model: None,
+            found: false,
+            block: None,
             prefill: None,
             pass: None,
             vision: vision_seat::Flags::default(),
@@ -525,9 +590,9 @@ impl<F: Family> Default for Flags<F> {
 pub struct Hybrid<F: Family> {
     s: Session<F::Body>,
     ctx: usize,
-    /// The in-file MTP draft under `BLOOMERY_DRAFT=mtp` ([`mtp_asked`]); `None` the plain path.
+    /// The draft the run asks for ([`draft_asked`]); `None` the plain path.
     drafted: Option<Box<dyn SeatDraft<F::Body>>>,
-    /// The model file, which `/props`' `engine.draft` names under a draft.
+    /// The model file, which `/props`' `engine.draft` names under a draft of its own layer.
     path: std::path::PathBuf,
     /// The `tier census` records' span start ([`record::host_tier::CensusSpan`]): each
     /// prompt prints the steps since the last one's, then its own.
@@ -636,7 +701,7 @@ impl<F: Family> Log<F> {
 }
 
 /// Set where this run's unset draft, taken by the family's default, is off: before a plan that would reserve for it is made
-/// ([`Tiered::unset_draft_slots`]) or after that plan was refused ([`Tiered::drop_unset_draft`]). One seat runs in a process.
+/// ([`Tiered::settle_unset_draft`]) or after that plan was refused ([`Tiered::drop_unset_draft`]). One seat runs in a process.
 static UNSET_DRAFT_OFF: OnceLock<()> = OnceLock::new();
 
 /// Turns the unset draft off and prints why, once.
@@ -649,10 +714,69 @@ fn unset_draft_off(why: &str) {
     }
 }
 
-/// Whether `BLOOMERY_DRAFT` is unset (a word it refuses is [`mtp_asked`]'s).
+/// The first block draft beside the model that is the target's, or why each that lies there is not.
+#[allow(clippy::type_complexity)]
+fn block_draft_beside<F: Family>(
+    split: &Split,
+    inputs: &PlanInputs<F::H>,
+) -> Result<(PathBuf, Box<dyn DraftFile<F::Body>>), Vec<String>> {
+    let mut refused = Vec::new();
+    for path in F::block_drafts_beside(split) {
+        match F::block_draft(&path, NamedBy::Search, split, inputs) {
+            Ok(draft) => return Ok((path, draft)),
+            Err(e) => refused.push(format!("{}: {e}", path.display())),
+        }
+    }
+    Err(refused)
+}
+
+/// Under an unset `BLOOMERY_DRAFT`, drafts with the block draft found beside the model
+/// ([`block_draft_beside`]) on one slot, a pair the draft refuses named and run plain; on a family that
+/// leaves it to be asked for ([`Family::BLOCK_DRAFT_UNSET`]), names the first that lies there.
+fn find_block_draft<F: Family>(
+    flags: &mut Flags<F>,
+    (split, inputs): (&Split, &PlanInputs<F::H>),
+    (parallel, auto): (Option<usize>, bool),
+) {
+    if !F::BLOCK_DRAFT_UNSET {
+        if let Some(path) = F::block_drafts_beside(split).first() {
+            eprintln!(
+                "draft: {} lies beside the model (BLOOMERY_DRAFT=dspark drafts with it)",
+                path.display()
+            );
+        }
+        return;
+    }
+    match block_draft_beside::<F>(split, inputs) {
+        Ok((path, draft)) => match parallel.filter(|&n| n > 1) {
+            Some(n) => unset_draft_off(&format!("--parallel {n}: the draft serves one slot")),
+            None if auto => unset_draft_off("--parallel auto: the draft serves one slot"),
+            None => {
+                eprintln!(
+                    "draft: {} found beside the model (BLOOMERY_DRAFT=off runs plain steps)",
+                    path.display()
+                );
+                (flags.found, flags.draft_model, flags.block) = (true, Some(path), Some(draft));
+            }
+        },
+        Err(refused) if !refused.is_empty() => unset_draft_off(&refused.join("; ")),
+        Err(_) => {}
+    }
+}
+
+/// The draft a run of a hybrid seat serves, behind the width chooser `BLOOMERY_MTP_WIDTH` names.
+enum Asked {
+    /// The file's in-file MTP layer.
+    Mtp(WidthMode),
+    /// The lookup draft.
+    Lookup(WidthMode),
+    /// The block draft `--draft-model` names, or the one found beside the model.
+    Block(WidthMode),
+}
+
+/// Whether `BLOOMERY_DRAFT` is unset (a word it refuses is [`draft_asked`]'s).
 fn draft_unset() -> bool {
-    Levers::from_env()
-        .is_ok_and(|l| matches!(l.draft_word(&[DraftWord::Mtp, DraftWord::Off]), Ok(None)))
+    Levers::from_env().is_ok_and(|l| matches!(l.draft_word(&DraftWord::ALL), Ok(None)))
 }
 
 /// Whether this run drafts because the family does so unset.
@@ -663,44 +787,86 @@ fn unset_draft_on<F: Family>() -> bool {
         && UNSET_DRAFT_OFF.get().is_none()
 }
 
-/// `BLOOMERY_DRAFT` as a hybrid seat reads it: `mtp` (with the width mode `BLOOMERY_MTP_WIDTH`
+/// The draft `flags` and `BLOOMERY_DRAFT` ask of a hybrid seat. `--draft-model`, or the draft found
+/// beside the model ([`find_block_draft`]), drafts with that checkpoint unless the lever says `off`;
+/// another draft's word beside it is refused by name. Without the flag, `BLOOMERY_DRAFT`: `dspark`
+/// drafts with the block draft beside the model on a family that has one ([`Family::BLOCK_DRAFT`]);
+/// `mtp` (with the width mode `BLOOMERY_MTP_WIDTH`
 /// names) drafts with the file's MTP layer, `off` runs the plain path, and unset drafts where the
-/// family drafts by default ([`Family::unset_draft`]), else runs the plain path; any other word,
-/// and `mtp` on a family with no MTP layer, are refused by name.
-fn mtp_asked<F: Family>() -> Result<Option<WidthMode>, GateError> {
+/// family drafts by default ([`Family::unset_draft`]), else runs the plain path; `lookup` drafts
+/// from the sequence's own ids on a family that takes it ([`Family::DRAFT_WORDS`]). Any other word,
+/// `mtp` on a family with no MTP layer, and a width beside no draft on a family of the lookup are
+/// refused by name.
+fn draft_asked<F: Family>(flags: &Flags<F>) -> Result<Option<Asked>, GateError> {
     let levers = Levers::from_env().map_err(|e| e.to_string())?;
-    match levers.draft_word(&[DraftWord::Mtp, DraftWord::Off]) {
-        Ok(Some(DraftWord::Mtp)) if F::MTP => Ok(Some(
+    let word = levers.draft_word(F::DRAFT_WORDS);
+    if let Some(path) = &flags.draft_model {
+        match word {
+            Ok(None | Some(DraftWord::Dspark)) => {
+                return Ok(Some(Asked::Block(
+                    WidthMode::of(levers.mtp_width()).map_err(|e| e.to_string())?,
+                )));
+            }
+            Ok(Some(DraftWord::Off)) | Err(_) => {}
+            Ok(Some(word)) => {
+                return Err(format!(
+                    "--draft-model {} beside BLOOMERY_DRAFT={}: a load serves one draft (unset the \
+                     lever, or drop the flag)",
+                    path.display(),
+                    word.as_str()
+                )
+                .into());
+            }
+        }
+    }
+    match word {
+        Ok(Some(DraftWord::Mtp)) if F::MTP => Ok(Some(Asked::Mtp(
             WidthMode::of(levers.mtp_width()).map_err(|e| e.to_string())?,
-        )),
+        ))),
+        Ok(Some(DraftWord::Lookup)) => Ok(Some(Asked::Lookup(
+            WidthMode::of(levers.mtp_width()).map_err(|e| e.to_string())?,
+        ))),
+        Ok(Some(DraftWord::Dspark)) if F::BLOCK_DRAFT => Ok(Some(Asked::Block(
+            WidthMode::of(levers.mtp_width()).map_err(|e| e.to_string())?,
+        ))),
         Ok(None)
             if F::MTP
                 && F::unset_draft() == UnsetDraft::Layer
                 && UNSET_DRAFT_OFF.get().is_none() =>
         {
-            Ok(Some(
+            Ok(Some(Asked::Mtp(
                 WidthMode::of(levers.mtp_width()).map_err(|e| e.to_string())?,
-            ))
+            )))
         }
         Ok(Some(DraftWord::Mtp)) => Err(format!(
             "BLOOMERY_DRAFT=mtp: the {} seat has no in-file MTP layer to draft with",
             F::FAMILY
         )
         .into()),
-        Ok(_) => Ok(None),
-        Err(e) => Err(format!(
-            "BLOOMERY_DRAFT is mtp or off on the {} seat, not {:?}",
-            F::FAMILY,
-            e.word.as_str()
-        )
-        .into()),
+        Ok(_) => {
+            if F::DRAFT_WORDS.contains(&DraftWord::Lookup) {
+                let why = "BLOOMERY_DRAFT is unset or off";
+                bloomery_gpu_gates::bind::refuse_plain_width(&levers, Some(why))?;
+            }
+            Ok(None)
+        }
+        Err(e) => {
+            let words: Vec<&str> = F::DRAFT_WORDS.iter().map(|w| w.as_str()).collect();
+            Err(format!(
+                "BLOOMERY_DRAFT is {} on the {} seat, not {:?}",
+                words.join(" or "),
+                F::FAMILY,
+                e.word.as_str()
+            )
+            .into())
+        }
     }
 }
 
-/// Whether this run drafts ([`mtp_asked`]); a word it refuses, which the open names, drafts nothing.
+/// Whether this run drafts ([`draft_asked`]); a word it refuses, which the open names, drafts nothing.
 #[cfg(feature = "mistral5")]
 pub(super) fn drafting<F: Family>() -> bool {
-    mtp_asked::<F>().is_ok_and(|w| w.is_some())
+    draft_asked::<F>(&Flags::default()).is_ok_and(|w| w.is_some())
 }
 
 /// The session of the model at `a.path` (a file, or the folder `a.folder` the common run opened)
@@ -730,12 +896,21 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         _family: PhantomData,
     };
     let machine = a.machine;
-    let mtp = mtp_asked::<F>()?;
-    if mtp.is_some() && a.slots.get() != 1 {
+    let mut asked = draft_asked(&a.flags)?;
+    if let Some(asked) = &asked
+        && a.slots.get() != 1
+    {
+        let draft = match asked {
+            Asked::Mtp(_) => format!(
+                "the MTP draft (BLOOMERY_DRAFT=mtp, or unset where the {} seat drafts by default)",
+                F::FAMILY
+            ),
+            Asked::Lookup(_) => "the lookup draft (BLOOMERY_DRAFT=lookup)".to_owned(),
+            Asked::Block(_) => "the block draft (--draft-model)".to_owned(),
+        };
         return Err(format!(
-            "the MTP draft (BLOOMERY_DRAFT=mtp, or unset where the {} seat drafts by default) \
-             drafts one slot: --parallel {} is refused (--parallel 1, or BLOOMERY_DRAFT=off)",
-            F::FAMILY,
+            "{draft} drafts one slot: --parallel {} is refused (--parallel 1, or \
+             BLOOMERY_DRAFT=off)",
             a.slots
         )
         .into());
@@ -748,13 +923,14 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         group: a.group,
         slots: a.slots,
         pages: a.room_pages,
-        draft: mtp.is_some(),
+        draft: asked.is_some(),
         full_kv,
     };
     if !full_kv.is_f16() {
         eprintln!("kv cache: full_layers={full_kv}");
     }
-    let loaded = match a.flags.pass.take() {
+    let mut block = a.flags.block.take();
+    let mut loaded = match a.flags.pass.take() {
         Some((inputs, open)) => open_pass(file, (&inputs, open), &machine, (a.ctx, cfg), &mut log)?,
         None if a.ring => open_stepped_ring(file, &machine, (a.ctx, cfg), &mut log)?,
         None => {
@@ -768,24 +944,78 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
             Loaded::<F::Body>::open(file, args, &mut log)?.ok_or("the open stopped at its plan")?
         }
     };
+    // A draft nobody named stops no start: its failure is stated and the seat steps.
+    let found = a.flags.found;
+    let yielded = |what: &str, e: GateError| -> Result<(), GateError> {
+        if !found {
+            return Err(e);
+        }
+        unset_draft_off(&format!("the draft found beside the model, {what}: {e}"));
+        Ok(())
+    };
+    if let Some(d) = &block
+        && let Err(e) = d.arm(loaded.model_mut())
+    {
+        yielded("its tap on the model", e)?;
+        (block, asked) = (None, None);
+    }
     let mut s = loaded.ready(&mut log)?;
     if a.giveback == KvGiveback::Reset {
         F::set_kv_giveback(s.model_mut(), KvGiveback::Reset)?;
     }
     <F::Body as Batch>::Sequences::add(&mut s, a.slots)?;
+    // The block draft's own buffers, like the slots', before the ring.
+    let block = match (&asked, block) {
+        (Some(Asked::Block(width)), Some(d)) => {
+            let t = Instant::now();
+            match d.open(&mut s, *width) {
+                Ok(d) => Some((d, t.elapsed())),
+                Err(e) => {
+                    yielded("its open", e)?;
+                    None
+                }
+            }
+        }
+        (Some(Asked::Block(_)), None) => {
+            return Err("--draft-model: the start opened no draft before its plan".into());
+        }
+        _ => None,
+    };
     // The expert stream after every buffer the open makes: a started ring takes the card's free
     // bytes past its keep.
     if let Some(line) = F::xstream(s.model_mut(), a.xstream, a.place, a.residency)? {
         eprintln!("{line}");
     }
     log.record(s.model())?;
-    let drafted = match mtp {
-        Some(width) => {
+    let drafted: Option<Box<dyn SeatDraft<F::Body>>> = match asked {
+        Some(Asked::Lookup(width)) => {
+            let d = F::lookup(&mut s, width)?;
+            eprintln!(
+                "draft: lookup, {} id a window from the prompt's and the answer's own ids \
+                 (BLOOMERY_DRAFT=off runs plain steps)",
+                d.width()
+            );
+            Some(d)
+        }
+        Some(Asked::Mtp(width)) => {
             let t = Instant::now();
             let d = F::mtp(&mut s, width)?;
             F::draft_record(s.model(), t.elapsed())?.eprint();
             Some(d)
         }
+        Some(Asked::Block(_)) => block.map(|(d, took)| {
+            eprintln!(
+                "draft: {}, up to {} ids a window, opened in {:.1} s (BLOOMERY_DRAFT=off runs \
+                 plain steps)",
+                a.flags
+                    .draft_model
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.display().to_string()),
+                d.width(),
+                took.as_secs_f64()
+            );
+            d
+        }),
         None => None,
     };
     let mut census = record::host_tier::CensusSpan::default();
@@ -1039,8 +1269,11 @@ impl<F: Family> Seat for Hybrid<F> {
         self.drafted.as_ref().is_some_and(|d| d.steps_answer_tail())
     }
 
-    /// Told to the draft ([`SeatDraft::answer_ends`]); nothing on the plain path.
+    /// The vocabulary's end ids into the session, whose windows keep no row past one they take
+    /// (`app::Session::set_answer_ends`), and to a draft that walks its own
+    /// ([`SeatDraft::answer_ends`]): a drafted answer that ends on one leaves its steps' sequence.
     fn answer_ends(&mut self, ids: &[u32]) {
+        self.s.set_answer_ends(ids);
         if let Some(d) = self.drafted.as_mut() {
             d.answer_ends(ids);
         }
@@ -1111,23 +1344,12 @@ impl<F: Family> Seat for Hybrid<F> {
         }
     }
 
-    /// `/props`' `engine.draft` under a draft: the target file, whose next-token layer it is, and
-    /// whether a request that samples drafts too (`sampled`, [`SeatDraft::drafts_sampled`]).
+    /// `/props`' `engine.draft` under a draft ([`SeatDraft::props`]), and whether a request that
+    /// samples drafts too (`sampled`, [`SeatDraft::drafts_sampled`]).
     fn props(&self, mut p: EngineProps) -> EngineProps {
         if let Some(d) = &self.drafted {
+            p = d.props(p, &self.path);
             p.draft_sampled = Some(d.drafts_sampled());
-        }
-        if self.drafted.is_some() {
-            p.draft = Some(DraftProps {
-                model: self.path.file_name().map_or_else(
-                    || self.path.display().to_string(),
-                    |n| n.to_string_lossy().into_owned(),
-                ),
-                n_max: self.drafted.as_ref().map(|d| d.width()),
-                kind: Some("mtp".to_owned()),
-                path: Some(self.path.display().to_string()),
-                device: None,
-            });
         }
         p
     }
@@ -1294,19 +1516,10 @@ impl<F: Family> Tiered for Hybrid<F> {
     const TEMPLATE: Option<&'static str> = F::TEMPLATE;
 
     fn configure(inputs: &mut PlanInputs<Self::H>, group: usize) -> Result<(), GateError> {
-        F::configure(inputs, group)?;
-        if mtp_asked::<F>()?.is_some() {
-            match <F::Body as Batch>::configure_draft(inputs) {
-                Err(e) if unset_draft_on::<F>() => {
-                    unset_draft_off(&format!("the draft's reserve is refused: {e}"));
-                }
-                r => r?,
-            }
-        }
-        Ok(())
+        F::configure(inputs, group)
     }
 
-    fn configure_flags(
+    fn configure_undrafted(
         inputs: &mut PlanInputs<Self::H>,
         flags: &Flags<F>,
         group: usize,
@@ -1318,13 +1531,68 @@ impl<F: Family> Tiered for Hybrid<F> {
         Self::configure(inputs, group)
     }
 
+    fn configure_flags(
+        inputs: &mut PlanInputs<Self::H>,
+        flags: &Flags<F>,
+        group: usize,
+    ) -> Result<(), GateError> {
+        Self::configure_undrafted(inputs, flags, group)?;
+        if draft_asked(flags)?.is_some() {
+            match <F::Body as Batch>::configure_draft(inputs) {
+                Err(e) if unset_draft_on::<F>() => {
+                    unset_draft_off(&format!("the draft's reserve is refused: {e}"));
+                }
+                r => r?,
+            }
+        }
+        Ok(())
+    }
+
+    fn block_draft(
+        flags: &mut Flags<F>,
+        split: &Split,
+        inputs: &PlanInputs<F::H>,
+    ) -> Result<Option<BlockDraftBytes>, GateError> {
+        let Some(Asked::Block(_)) = draft_asked(flags)? else {
+            return Ok(None);
+        };
+        match (&flags.block, &flags.draft_model) {
+            (Some(_), _) => {}
+            (None, Some(path)) => {
+                let d = F::block_draft(path, NamedBy::Flag, split, inputs)
+                    .map_err(|e| format!("--draft-model {}: {e}", path.display()))?;
+                flags.block = Some(d);
+            }
+            (None, None) => {
+                let (path, d) = block_draft_beside::<F>(split, inputs).map_err(|refused| {
+                    let why = match refused.is_empty() {
+                        true => "no draft lies beside the model".to_owned(),
+                        false => refused.join("; "),
+                    };
+                    format!("BLOOMERY_DRAFT=dspark: {why} (--draft-model names one)")
+                })?;
+                eprintln!("draft: {} found beside the model", path.display());
+                (flags.draft_model, flags.block) = (Some(path), Some(d));
+            }
+        }
+        Ok(flags.block.as_ref().map(|d| d.room()))
+    }
+
     fn check_ctx(inputs: &PlanInputs<Self::H>, ctx: usize) -> Result<(), GateError> {
         F::check_ctx(inputs, ctx)
     }
 
-    fn unset_draft_slots(parallel: Option<usize>, auto: bool) {
+    fn settle_unset_draft(
+        flags: &mut Flags<F>,
+        split: &Split,
+        inputs: &PlanInputs<F::H>,
+        (parallel, auto): (Option<usize>, bool),
+    ) {
         if !draft_unset() {
             return;
+        }
+        if F::BLOCK_DRAFT && flags.draft_model.is_none() {
+            find_block_draft(flags, (split, inputs), (parallel, auto));
         }
         match F::unset_draft() {
             UnsetDraft::Plain => {}
@@ -1340,8 +1608,12 @@ impl<F: Family> Tiered for Hybrid<F> {
         }
     }
 
-    fn drop_unset_draft(why: &dyn std::fmt::Display) -> bool {
-        let on = unset_draft_on::<F>();
+    fn drop_unset_draft(flags: &mut Flags<F>, why: &dyn std::fmt::Display) -> bool {
+        let found = flags.found;
+        if found {
+            (flags.found, flags.draft_model, flags.block) = (false, None, None);
+        }
+        let on = found || unset_draft_on::<F>();
         if on {
             unset_draft_off(&format!(
                 "the plan with the draft's reserve is refused: {why}"
@@ -1350,9 +1622,9 @@ impl<F: Family> Tiered for Hybrid<F> {
         on
     }
 
-    /// One slot under `BLOOMERY_DRAFT=mtp`: the draft holds one sequence's store.
-    fn default_slots() -> Result<usize, GateError> {
-        Ok(if mtp_asked::<F>()?.is_some() {
+    /// One slot under a draft: it follows one sequence.
+    fn default_slots(flags: &Flags<F>) -> Result<usize, GateError> {
+        Ok(if draft_asked(flags)?.is_some() {
             1
         } else {
             DEFAULT_SLOTS
@@ -1379,8 +1651,9 @@ impl<F: Family> Tiered for Hybrid<F> {
         tiered::residency_pick(levers, place, plan, feed, Self::UNHOSTED_POOL).map(Some)
     }
 
-    /// `--prefill pass|steps`, for a family whose body has a prompt pass; any other word, and the
-    /// flag on a family with none, refused by name.
+    /// `--prefill pass|steps`, for a family whose body has a prompt pass, and `--draft-model`
+    /// ([`DRAFT_MODEL`]) for one with a block draft; any other word, and either flag on a family
+    /// without its part, refused by name.
     fn flags(flag: &str, value: &str, out: &mut Flags<F>) -> Result<bool, GateError> {
         // A family that keeps a prompt cache takes `--cache-ram`, the common parser's to hold.
         if F::CACHE_FORMAT.is_some() && tiered::takes_cache_ram(flag) {
@@ -1410,6 +1683,15 @@ impl<F: Family> Tiered for Hybrid<F> {
                 }
                 _ => {}
             }
+        }
+        if DRAFT_MODEL.contains(&flag) {
+            if !F::BLOCK_DRAFT {
+                return Err(
+                    format!("{flag}: the {} seat takes no draft checkpoint", F::FAMILY).into(),
+                );
+            }
+            out.draft_model = Some(value.into());
+            return Ok(true);
         }
         if flag != "--prefill" {
             // The image flags are llama-server's; a family with no projector takes none of them.

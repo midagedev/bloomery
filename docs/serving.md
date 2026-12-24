@@ -232,11 +232,11 @@ suite; Inkling 2 Mini UD-Q4_K_XL on an RTX 5090). `BLOOMERY_DRAFT` chooses the d
 
 | `BLOOMERY_DRAFT` | What drafts |
 |---|---|
-| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Mistral 5 Nano, its next-token block at one slot; on Inkling 2, the DSpark draft where its file is found, else the recall draft (under `--mmproj`, the recall draft on text requests and no draft on image requests); no draft on V4.1 |
+| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Mistral 5 Nano, its next-token block at one slot; on Inkling 2, the DSpark draft where its file is found, else the recall draft (under `--mmproj`, the recall draft on text requests and no draft on image requests); no draft on V4.1, nor on Hy4.1-Flash, whose DFly2.1 draft `dspark` asks for |
 | `mtp` | the MTP draft, kept on whatever the context |
 | `off` | nothing |
-| `dspark` | DeepSeek's DSpark head on V4.1 (`BLOOMERY_DSPARK_MODEL` names it); on the qwen3 seat, an HF draft directory for a whole-card `qwen35moe` target |
-| `lookup` | the n-gram lookup draft (Qwen3.8, and on the qwen3 seat a whole-card verifying load) |
+| `dspark` | DeepSeek's DSpark head on V4.1 (`BLOOMERY_DSPARK_MODEL` names it); on the qwen3 seat, an HF draft directory for a whole-card `qwen35moe` target; on Hy4.1-Flash, its DFly2.1 draft beside the model |
+| `lookup` | the n-gram lookup draft (Qwen3.8, Hy4-Flash and Hy4.1-Flash, and on the qwen3 seat a whole-card verifying load) |
 | `recall` | the recall draft: the ids that followed the longest earlier match of the context's tail (Inkling 2's whole-card load, and on the qwen3 seat a whole-card verifying load); no file |
 
 **The yield rule (Qwen3.8, GLM-5.3 and the qwen3 seat).** Unset, the MTP draft yields to the context. It goes off when the plan with it leaves a slot half
@@ -306,8 +306,10 @@ continues such an answer (`cache_prompt`) starts from the same rows whether the 
 same ids and log-probabilities bit for bit at every continuation length, fresh or after a slot file or the prompt cache
 put the state back. Not covered: an answer that a `stop` string, the loop guard, an error or a closed connection ends can
 still leave a drafted window's rows past it (one id more than the plain run feeds, in the case the tests pin), and a
-continuation of that answer can return other bits; closing it is a separate change. The other models' drafted passes start
-wherever `n_predict` holds one id. Separately, a Qwen3.8 continuation of
+continuation of that answer can return other bits; closing it is a separate change. Hy4 keeps no
+row past either end under its drafts, and answers such a continuation as its undrafted run does with the same card experts
+and `BLOOMERY_RESIDENCY=off`. The other models served by the placed hybrid seat keep none past an end id; their drafted
+passes, and the rest of the models', start wherever `n_predict` holds one id. Separately, a Qwen3.8 continuation of
 fewer than 9 ids runs as passes and returns what the answer's own run would have returned next; one of 9 or more ids,
 or one that ends on a multiple of 4096 positions, runs as ubatches and returns other bits than that run. A Qwen3.8
 slot file saved by 0.4.3–0.4.5 (format 2) still loads: its rows are read as prompt rows, so its next request runs as
@@ -1727,7 +1729,31 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   rope sections that place an image's rows by grid, which this seat does not do: such a file serves text, `--mmproj`
   with it is refused, and a projector found beside it is left out with one line that says so. Tencent's file and
   bloomery's own have no such key and take a projector: an image's rows run at the sequence's own positions, as in
-  llama.cpp, and not by grid as the model was trained. The draft in the Hy4 files is not served.
+  llama.cpp, and not by grid as the model was trained.
+  `BLOOMERY_DRAFT=dspark` drafts Hy4.1-Flash with its DFly2.1 checkpoint beside the model; unset, the seat runs plain
+  steps and names the folder where one lies there. It looks for a `config.json` with
+  `model-00132-of-00132.safetensors` in the model file's own folder, then for a folder whose name ends in `-DFly2.1` in
+  or beside that folder, then for a folder beside it that holds the released checkpoint's last file.
+  `--draft-model DIR` names the folder, or the safetensors file, instead, and asks for the draft by itself. It drafts
+  from one slot, so an unset `--parallel` is then 1, and one above 1 is refused by name. A round proposes
+  up to seven ids from the caches, the picked rows and the last hidden row the model's own pass left on the card, with a
+  confidence each, and one pass of the model verifies them behind the last id. The width of that pass follows the
+  measured walls of this machine's windows and the confidences: where most experts run on the host a wide window costs
+  several steps. A round whose first id the draft doubts runs the plain step, and a draft that does not pay on the last
+  twenty rounds closes: plain steps, with one proposal in sixteen to see whether it would pay again
+  (`BLOOMERY_MTP_WIDTH=fixed` always verifies all). The draft's weights and the verify's buffers are a reserve of the
+  plan, so a drafted load holds fewer card experts; its embedding rows, 742 MB, are pinned host memory. The load prints what
+  the draft takes (`draft cost`: its bytes, and the card experts and the context with it and without). A draft of other
+  shapes, or a file a download has not filled, is refused by name, as are the word with no draft beside the model and a
+  reserve the plan cannot hold. Hy4-Flash has the same shapes, so the file's names tell the two apart: beside a model
+  that states another release, or none, a draft the flag names runs with a warning and a found one is refused. An image
+  request drafts too.
+  `BLOOMERY_DRAFT=off` runs plain steps whatever is named. `BLOOMERY_DRAFT=lookup` serves the n-gram draft, one id a
+  window, also from one slot: `--parallel` above 1 under either is refused by name, as are the two together. A greedy request keeps the drafted ids that are its rows'
+  best ids; a request that samples draws each id from its verified row with the generator the plain steps use. With no
+  expert moving and one count of card experts the ids are the plain path's, seed for seed. The last ids of an answer
+  `max_tokens` bounds are stepped. `off`, or unset with no draft named, serves plain steps, and `mtp` is refused: the
+  draft inside Tencent's files is not served.
 - **The mistral5 seat (Mistral 5 Nano and Flash).** Unset or `mtp`, `BLOOMERY_DRAFT` drafts the model's own next-token block, up to
   three ids a window (another while the block's own chance that all are kept is 0.7), on one slot; `off` serves plain
   steps, and so does an unset lever above one slot, where a set `mtp` is refused. The plan reserves the block's card

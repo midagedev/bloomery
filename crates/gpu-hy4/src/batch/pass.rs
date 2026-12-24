@@ -70,8 +70,8 @@ use model::arch::place_hybrid::RingForms;
 use runtime::sched::{self, At, BatchOrder, LayerProgram, Overlap, PortKind};
 
 use super::{
-    Buf, Cfg, Env, ExpertIo, FFN_NORM, FFN_OUT, L_OUT, N_EXPERT, N_USED, Prompt, Q_MAX, Span, WHAT,
-    WalkTaps, WideP, attention, chunks, engram, expert_rows, ffn, io, post, pre_norm, project,
+    Buf, Cfg, Env, ExpertIo, FFN_NORM, FFN_OUT, L_OUT, N_EXPERT, N_USED, Proj, Prompt, Q_MAX, Span,
+    WHAT, WalkTaps, attention, chunks, engram, expert_rows, ffn, io, post, pre_norm, project,
     shape, stage, tap, tap_words,
 };
 use crate::body::{ENGRAM_W, Ffn, LATENT, ROPE, ROW, Shape, Store};
@@ -654,14 +654,7 @@ impl PassWalk<'_> {
             taps,
             ..
         } = &mut *self.p;
-        gemm.enqueue_route_dense(stream, n, dense, fault)?;
-        let wp = WideP {
-            gpu,
-            w,
-            g32: &k.g32,
-            gemm,
-            dense,
-        };
+        let wp = Proj::open(&env, (&*gemm, dense), wide, (l, n))?;
         let Buf {
             hs,
             mix,
@@ -750,14 +743,7 @@ impl PassWalk<'_> {
             buf,
             ..
         } = &mut *self.p;
-        gemm.enqueue_route_dense(stream, n, dense, fault)?;
-        let wp = WideP {
-            gpu,
-            w,
-            g32: &k.g32,
-            gemm,
-            dense,
-        };
+        let wp = Proj::open(&env, (&*gemm, dense), wide, (l, n))?;
         let Buf {
             xn,
             lat,
@@ -871,14 +857,9 @@ impl PassWalk<'_> {
         self.xs.stream.unit_join(at)?;
         let env = self.env;
         let Env {
-            gpu,
-            w,
-            sh,
-            layers,
-            k,
-            ..
+            gpu, w, sh, layers, ..
         } = env;
-        let (stream, fault) = (gpu.stream(), gpu.layer_sink(l)?);
+        let stream = gpu.stream();
         let hid = sh.hidden;
         let sp = self.span(at.unit)?;
         let (r0, n) = (sp.r0, sp.n);
@@ -896,14 +877,7 @@ impl PassWalk<'_> {
             taps,
             ..
         } = &mut *self.p;
-        gemm.enqueue_route_dense(stream, n, dense, fault)?;
-        let wp = WideP {
-            gpu,
-            w,
-            g32: &k.g32,
-            gemm,
-            dense,
-        };
+        let wp = Proj::open(&env, (&*gemm, dense), wide, (l, n))?;
         let Buf {
             hs,
             mix,
@@ -1003,6 +977,7 @@ fn walk_pass(
         pass,
         taps,
         xs,
+        tap: draft,
         ..
     } = body;
     if taps.is_some() {
@@ -1032,6 +1007,7 @@ fn walk_pass(
             prompt.cfg.cap
         )));
     }
+    prompt.keep_sel = draft.is_some();
     let rows = pass_shape.rows;
     let units: Vec<(usize, usize)> = chunks(t, rows).map(|r| (r.start, r.len())).collect();
     let cols: Vec<usize> = units.iter().map(|&(_, m)| m).collect();
@@ -1050,7 +1026,7 @@ fn walk_pass(
     leg.set_unit_cols(&cols);
     let mut prog = PassWalk {
         env,
-        stores,
+        stores: &mut *stores,
         p: &mut *prompt,
         later,
         side: &*side,
@@ -1089,6 +1065,9 @@ fn walk_pass(
                 fault: gpu.unlabelled_sink(),
             },
         )?;
+        if let Some(d) = draft.as_mut() {
+            super::tap_last(gpu, d, stores, (head.input(), pos0 + t as u32))?;
+        }
         head.enqueue(gpu, w)?;
     }
     Ok(())

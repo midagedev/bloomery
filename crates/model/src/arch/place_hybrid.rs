@@ -456,6 +456,9 @@ pub struct PlanInputs<H> {
     /// card keeps them out of the expert budget ([`placement::plan_routed_reserving`]), and the
     /// body refuses a load whose made bytes pass them. 0 for a family whose body makes none.
     pub prompt_reserve: u64,
+    /// The card bytes of the verify a draft's window runs, which the load then makes beside the
+    /// prompt pass's ([`PlanInputs::prompt_batch_bytes`] counts both); 0 for a load with none.
+    pub verify_reserve: u64,
     /// `None` for a family whose body hangs no expert tier card: a machine that names one is
     /// refused by name ([`PlaceError::Tier`]). `Some(bytes)` for a body that serves one: the card
     /// keeps `bytes` more than [`PlanInputs::prompt_reserve`] on a machine that names a tier card,
@@ -636,6 +639,7 @@ impl<H> PlanInputs<H> {
             room,
             arena,
             prompt_reserve: 0,
+            verify_reserve: 0,
             card_whole: false,
             tier_reserve: None,
             stream_slot: 0,
@@ -677,6 +681,16 @@ impl<H> PlanInputs<H> {
     pub fn with_prompt_reserve(self, bytes: u64) -> PlanInputs<H> {
         PlanInputs {
             prompt_reserve: bytes,
+            ..self
+        }
+    }
+
+    /// `self` with a load that makes a draft's verify in `bytes` of card buffers
+    /// ([`PlanInputs::verify_reserve`]), whatever its prompt pass reserves.
+    #[must_use]
+    pub fn with_verify_reserve(self, bytes: u64) -> PlanInputs<H> {
+        PlanInputs {
+            verify_reserve: bytes,
             ..self
         }
     }
@@ -816,17 +830,19 @@ impl<H> PlanInputs<H> {
         }
     }
 
-    /// The card bytes the load of `machine` makes beside the plan's terms: the prompt batch's, and
-    /// a tiered load's more. A machine that names an expert tier card where the body serves none
-    /// is refused by name ([`PlaceError::Tier`]); a reserve-only member is no tier card.
+    /// The card bytes the load of `machine` makes beside the plan's terms: the prompt batch's, a
+    /// draft's verify's ([`PlanInputs::verify_reserve`]) and a tiered load's more. A machine that
+    /// names an expert tier card where the body serves none is refused by name
+    /// ([`PlaceError::Tier`]); a reserve-only member is no tier card.
     pub fn prompt_batch_bytes(&self, machine: &Machine) -> Result<u64, PlaceError> {
+        let reserve = self.prompt_reserve.saturating_add(self.verify_reserve);
         match (machine.expert_tiers().next(), self.tier_reserve) {
             (Some(card), None) => Err(PlaceError::Tier {
                 card: card.name.clone(),
                 tier: 0,
             }),
-            (Some(_), Some(more)) => Ok(self.prompt_reserve.saturating_add(more)),
-            (None, _) => Ok(self.prompt_reserve),
+            (Some(_), Some(more)) => Ok(reserve.saturating_add(more)),
+            (None, _) => Ok(reserve),
         }
     }
 

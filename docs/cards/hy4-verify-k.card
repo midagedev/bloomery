@@ -1,0 +1,22 @@
+# Hy4-flash's verify: what a pass of k rows costs against one decode step on the released Q4_K_M, one RTX 5090 with 16,377 of
+# 20,992 experts on the host. The step is 21.7 ms at depth 512 (45.92 tok/s, docs/numbers.md) = card serial 6.3 + host protocol 1.2 +
+# host experts 14.2 [derived split]. The host leg is byte-bound up to about four columns an expert, so it grows with the distinct
+# experts the rows pick, not with the rows; the card part grows by 1.0 to 1.3 at 8 rows. The one term no derivation fixes is how many
+# of the rows' host picks are the same expert: 0.44 to 0.71 distinct on Qwen4 at 8 rows (docs/cards/q4dec-ncu.card), Hy4's unread.
+# c_v [derived] at a low / middle / high overlap (0.80 / 0.60 / 0.44 distinct at 8 rows): k=2 1.57 / 1.46 / 1.35, k=4 2.64 / 2.24 /
+# 1.88, k=6 3.65 / 2.94 / 2.31, k=8 4.62 / 3.57 / 2.69.
+kind: profile
+question: how many decode steps does a verify of 4 rows cost on Hy4-flash with most experts on the host, and how wide may a draft go?
+term: c_v(4) = median wall of a verify and commit of 4 rows / median wall of one step, depth 512, greedy text, graph replay
+  (bench_hy4_verify)
+unit: ratio
+predict: 1.88..2.64
+condition: bench-verify-rows.sh holds the lease for the whole run; every arm runs the same 240 greedy ids after the same 512-id
+  prompt, three interleaved rounds after an untimed one; the witness blocks show no other compute process; the step arm reads
+  20.5 to 23 ms, else the row is void
+decide-in: the block draft's width is 3 to 4 behind its confidence head, a row kept only while its chance passes the marginal row's
+  c_v over the kept ids a step; the lookup goes to a same-lease A/B on repeated text
+decide-below: under 1.88 the rows share more experts than Qwen4's: widths 6 and 8 are priced from this run's own c_v before the
+  draft's width is fixed
+decide-above: over 2.64 the rows share almost none or the card part grows: read the distinct share and the host leg beside it; with
+  the share near 1 the draft stays at 2 rows and the lookup stays off

@@ -14,20 +14,23 @@
 use std::num::NonZeroUsize;
 
 use bloomery_gpu::checkpoint::prompt_marked;
+use bloomery_gpu::dspark::latent_draft::BlockTarget;
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::head::Head;
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
-use bloomery_gpu_hy4::{Body, prompt_placed};
+use bloomery_gpu_hy4::dfly::{DflyTarget, Tapped};
+use bloomery_gpu_hy4::{Body, MAX_ROWS, prompt_placed, verify_bytes};
 use bloomery_levers::HostCfg;
 use gguf::Split;
 use model::arch::hy4::place::PlanInputs;
 use model::placement::Plan;
+use model::placement::heads::{HeadLayout, model_row_heads};
 use runtime::seqstate::Kept;
 
 use super::{Batch, ResidentSequences, cut_checkpointed};
-use crate::Keep;
+use crate::{Keep, Session, SessionError};
 
 const WHAT: &str = "hy4 session";
 
@@ -60,6 +63,29 @@ impl Batch for Body {
             host,
             (None, residency),
         )
+    }
+
+    /// [`Batch::open_placed`]: the inputs' verify term, which [`Batch::configure_draft`] set, makes
+    /// the draft's verify.
+    fn open_placed_drafted(
+        file: Model,
+        plan: &Plan<'_>,
+        inputs: &PlanInputs,
+        host: HostCfg,
+        residency: Residency,
+        slots: NonZeroUsize,
+    ) -> Result<GpuModel<Body>, GpuError> {
+        <Body as Batch>::open_placed(file, plan, inputs, host, residency, slots)
+    }
+
+    /// The file has no next-token layer the engine runs; a draft beside it (the lookup, a block
+    /// draft) runs the body's verify, whose bytes at the file's longest context the plan reserves
+    /// ([`verify_bytes`]), with the head of each width a window captures.
+    fn configure_draft(inputs: &mut PlanInputs) -> Result<(), GpuError> {
+        let heads = model_row_heads(&inputs.model, true, HeadLayout::One, 2..=MAX_ROWS)
+            .map_err(|e| GpuError::plan(WHAT, format!("the verify's heads: {e}")))?;
+        inputs.verify_reserve = verify_bytes(&inputs.hp, inputs.hp.n_ctx_train)? + heads.bytes();
+        Ok(())
     }
 
     /// Refused by name: the placed pass is the body's own walk ([`Batch::prompt`]), so nothing
@@ -115,5 +141,20 @@ impl Batch for Body {
     /// [`cut_checkpointed`]: the checkpoints are the only positions a cut takes back.
     fn cut(m: &mut GpuModel<Body>, n: u32) -> Result<(), GpuError> {
         cut_checkpointed(m, n)
+    }
+}
+
+/// The DFly2.1 block draft's target: the body's tapped stores and rows on the session's card
+/// ([`Tapped`], armed by [`bloomery_gpu_hy4::arm_draft`] before the first capture). Refused by name
+/// with a call of the session in flight.
+impl DflyTarget for Session<Body> {
+    fn with_block<R>(
+        &mut self,
+        layers: &[usize],
+        f: impl FnOnce(&Gpu, &mut dyn BlockTarget) -> Result<R, GpuError>,
+    ) -> Result<R, SessionError> {
+        self.idle("a draft's block")?;
+        let (gpu, _, body) = self.model_mut().body_parts(WHAT)?;
+        Ok(f(gpu, &mut Tapped::new(body, layers))?)
     }
 }

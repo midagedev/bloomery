@@ -939,9 +939,9 @@ mod gate {
             .map_err(|e| e.to_string()),
         );
         let ids = repeated(e, WHOLE_IDS);
-        let mut walk = |inputs: &PlanInputs,
-                        shape: PassShape,
-                        feed: Option<&[u32]>|
+        let walk = |inputs: &PlanInputs,
+                    shape: PassShape,
+                    feed: Option<&[u32]>|
          -> Result<(Vec<u32>, Vec<Vec<f32>>), GateError> {
             let plan = inputs.plan(
                 machine,

@@ -53,7 +53,7 @@
 //!    and a projection that is not 128×128 q8_0.
 //! 9. `shape`: the four entries compile with no local depot.
 //! 10. `prefetch`: of every entry and its `_prefetch` twin in the bundle, the twin alone asks L2 for
-//!    lines: the bits are the same either way, so only the PTX shows an exchanged pair.
+//!     lines: the bits are the same either way, so only the PTX shows an exchanged pair.
 //!
 //! Tiers (`BLOOMERY_TIER`): every clause is synthetic (`tier::sc`) and reads no file; it runs on
 //! either tier.

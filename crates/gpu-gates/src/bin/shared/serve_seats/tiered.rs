@@ -57,7 +57,7 @@ use model::arch::dspark::DraftCardBytes;
 use model::arch::models::ReasoningFormat;
 use model::arch::place_hybrid::{PlaceError, PlanInputs, RoomPages, reserve_room};
 use model::placement::ctx_ask::{Chosen, DEFAULT_SLOTS, probe_of};
-use model::placement::workstation::{self, HostNeed, TierBatchBytes};
+use model::placement::workstation::{self, BlockDraftBytes, HostNeed, TierBatchBytes};
 use model::placement::{Machine, PlacementError, Plan, PlanLevers};
 use runtime::width::Mode as WidthMode;
 use serve::reasoning::{ResponseTags, ThinkTags};
@@ -344,9 +344,9 @@ pub trait Tiered: Seat + Sized + 'static {
     const TIER_SLOTS: bool = true;
 
     /// The slots a server with neither `--parallel` nor `--ctx` serves: [`DEFAULT_SLOTS`], or the
-    /// one a seat's draft holds (the hybrid seat under `BLOOMERY_DRAFT=mtp`). A `--parallel` that
+    /// one a seat's draft holds (the hybrid seat under a draft). A `--parallel` that
     /// names more is the draft's own refusal.
-    fn default_slots() -> Result<usize, GateError> {
+    fn default_slots(_flags: &Self::Flags) -> Result<usize, GateError> {
         Ok(DEFAULT_SLOTS)
     }
 
@@ -421,13 +421,31 @@ pub trait Tiered: Seat + Sized + 'static {
         Ok(())
     }
 
-    /// The `--parallel` count and whether `--parallel auto` was asked, before [`Tiered::configure_flags`]: a seat whose unset
-    /// draft serves one slot turns it off here. The default does nothing.
-    fn unset_draft_slots(_parallel: Option<usize>, _auto: bool) {}
+    /// What an unset `BLOOMERY_DRAFT` drafts with, settled before [`Tiered::configure_flags`] from the file `split` (its
+    /// `inputs`), the `--parallel` count and whether `--parallel auto` was asked: a seat whose unset draft serves one slot
+    /// turns it off here, and one whose draft is a folder of its own looks for it. The default does nothing.
+    fn settle_unset_draft(
+        _flags: &mut Self::Flags,
+        _split: &Split,
+        _inputs: &PlanInputs<Self::H>,
+        _slots: (Option<usize>, bool),
+    ) {
+    }
+
+    /// [`Tiered::configure_flags`] with no draft: what the draft's own inputs are held against. The default is a seat whose
+    /// flags name no draft of its own.
+    fn configure_undrafted(
+        inputs: &mut PlanInputs<Self::H>,
+        flags: &Self::Flags,
+        group: usize,
+    ) -> Result<(), GateError> {
+        Self::configure_flags(inputs, flags, group)
+    }
 
     /// Whether the plan's refusal `why` met a draft the unset word turned on: the seat turns it off, and the caller reads and
-    /// configures the inputs again and plans once more. The default is false: every refusal stands.
-    fn drop_unset_draft(_why: &dyn std::fmt::Display) -> bool {
+    /// configures the inputs again, gives a block draft's bytes back and plans once more. The default is false: every refusal
+    /// stands.
+    fn drop_unset_draft(_flags: &mut Self::Flags, _why: &dyn std::fmt::Display) -> bool {
         false
     }
 
@@ -475,6 +493,18 @@ pub trait Tiered: Seat + Sized + 'static {
     /// it; the default refuses by name.
     fn dspark_bytes(_path: &Path, _split: &Split) -> Result<DraftCardBytes, GateError> {
         Err(format!("the {} seat serves no DSpark draft", Self::FAMILY).into())
+    }
+
+    /// The block draft the seat's flags name (`--draft-model`) or [`Tiered::settle_unset_draft`] found, its file opened, held
+    /// to the target `split` and `inputs` state and kept in `flags` for the open: what it takes beside the plan's own tensors. Every machine the run plans on sets that aside
+    /// ([`workstation::reserve_block_draft`]), so a load with the draft holds it. `None` (the
+    /// default) is a seat, or a start, with none.
+    fn block_draft(
+        _flags: &mut Self::Flags,
+        _split: &Split,
+        _inputs: &PlanInputs<Self::H>,
+    ) -> Result<Option<BlockDraftBytes>, GateError> {
+        Ok(None)
     }
 
     /// The seat of the DSpark draft of card bytes `spark` on `place`'s plan: by default on the
@@ -967,8 +997,14 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         a.template_file.path(),
         S::alias(&inputs),
     )?;
-    S::unset_draft_slots(a.parallel, a.auto.is_some());
-    S::configure_flags(&mut inputs, &flags, levers.prefill_group())?;
+    S::settle_unset_draft(&mut flags, &split, &inputs, (a.parallel, a.auto.is_some()));
+    if let Err(e) = S::configure_flags(&mut inputs, &flags, levers.prefill_group()) {
+        if !S::drop_unset_draft(&mut flags, &e) {
+            return Err(e);
+        }
+        inputs = S::read(&split)?;
+        S::configure_undrafted(&mut inputs, &flags, levers.prefill_group())?;
+    }
     if let Some(ctx) = a.ctx {
         S::check_ctx(&inputs, ctx)?;
     }
@@ -986,7 +1022,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         None
     };
     // Under `--parallel auto` the placement is chosen at one slot, and the count below.
-    let default_slots = S::default_slots()?;
+    let default_slots = S::default_slots(&flags)?;
     let (slots, from) = slots_under(draft, a.parallel, || {
         if S::RESIDENT {
             slots_given(a.parallel, a.ctx, a.auto.is_some(), default_slots)
@@ -1004,6 +1040,8 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         }) => Some(S::dspark_bytes(&path, &split)?),
         _ => None,
     };
+    // A block draft's bytes, from its own file's header: every machine below sets them aside.
+    let mut block = S::block_draft(&mut flags, &split, &inputs)?;
     // The common unset rule, once, on one census reading.
     let census = gpu_census::census()?;
     let chosen = if S::TIER_RULE.tiers == 0 {
@@ -1024,15 +1062,17 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     // The plan's inputs on this placement where the seat streams, read again from the headers and
     // priced for the prompt group as `inputs` are (the ring's bytes join the group's reserve): the
     // stream's ring out of the expert budget. Whether the load keeps them is settled below.
-    let ring_inputs = if S::ring(&levers, place) && !S::prefill_steps(&flags) {
+    let ring_of = |flags: &S::Flags, plan_levers: &PlanLevers| -> Result<_, GateError> {
+        if !S::ring(&levers, place) || S::prefill_steps(flags) {
+            return Ok(None);
+        }
         let mut read = S::read(&split)?;
-        S::configure_flags(&mut read, &flags, levers.prefill_group())?;
+        S::configure_flags(&mut read, flags, levers.prefill_group())?;
         let mut read = S::with_ring(read)?;
         room_pages(&mut read, &mut plan_levers.clone(), place, &levers)?;
-        Some(read)
-    } else {
-        None
+        Ok(Some(read))
     };
+    let mut ring_inputs = ring_of(&flags, &plan_levers)?;
     // The side model's seat before the plan, which holds its bytes when it sits on the stage card.
     let side_seat = side.as_ref().map(|s| s.seat(place)).transpose()?;
     let embedding = side_seat.as_ref().and_then(|s| s.reserve);
@@ -1049,6 +1089,9 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         S::draft_seat(place, spark.as_ref())?,
         inputs.model.layers,
     )?;
+    if let Some(bytes) = block {
+        workstation::reserve_block_draft(&mut machine, bytes)?;
+    }
     beside::reserve_on(
         &mut machine,
         Beside {
@@ -1058,6 +1101,48 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     );
     let n = NonZeroUsize::new(slots).ok_or("--parallel 0: the server serves no slot")?;
     let asking = (a.ctx, slots);
+    // What a block draft takes from the model, stated once before anything else is seated: the card
+    // experts and the context of the plan with it and of the one without. One the start found yields
+    // here to a plan that does not hold it; one a flag named is refused by the plan below.
+    if let Some(bytes) = block {
+        let mut bare = S::read(&split)?;
+        S::configure_undrafted(&mut bare, &flags, levers.prefill_group())?;
+        bare.set_room_pages(pages);
+        let mut free = machine.clone();
+        workstation::free_block_draft(&mut free);
+        let with = plan_at(&split, asking, &inputs, (&machine, &plan_levers, n, place))
+            .map(|c| Cost::of(&c.plan, c.slot_ctx));
+        match with {
+            Err(e) if S::drop_unset_draft(&mut flags, &e) => {
+                (block, inputs, machine) = (None, bare, free);
+                ring_inputs = ring_of(&flags, &plan_levers)?;
+            }
+            // The refusal below counts the whole load; whether the draft is what does not fit is said here.
+            Err(_) => {
+                if plan_at(&split, asking, &bare, (&free, &plan_levers, n, place)).is_ok() {
+                    eprintln!(
+                        "draft: this load fits without the block draft (BLOOMERY_DRAFT=off), which takes {} card and {} \
+                         host bytes of the plan refused next",
+                        bytes.card + inputs.verify_reserve,
+                        bytes.host
+                    );
+                }
+            }
+            Ok(with) => {
+                let c = plan_at(&split, asking, &bare, (&free, &plan_levers, n, place))?;
+                let without = Cost::of(&c.plan, c.slot_ctx);
+                record::require(record::groups::tiered::DRAFT, "tiered::run");
+                Record::new(&record::DRAFT_COST)
+                    .u("card", bytes.card + inputs.verify_reserve)
+                    .u("host", bytes.host)
+                    .u("card_experts", with.card_experts)
+                    .u("card_experts_without", without.card_experts)
+                    .u("ctx", with.ctx)
+                    .u("ctx_without", without.ctx)
+                    .eprint();
+            }
+        }
+    }
     // The encoder `--mmproj` names, or the `--hf` repo's projector, held against the text model's
     // width and vocabulary and seated for this placement, before anything is planned: its refusal
     // is read here by name, not as the plan's. The vocabulary is built here only for a start that
@@ -1141,11 +1226,14 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     }
     // A load that streams pins the stream's lane staging for its life: its plan reserves it on
     // the host (`workstation::reserve_stream_staging`).
-    let staged = ring_inputs.as_ref().map(|r| {
-        let mut staged = machine.clone();
-        workstation::reserve_stream_staging(&mut staged, r.stream_slot);
-        staged
-    });
+    let staged_of = |machine: &Machine, ring: &Option<PlanInputs<S::H>>| {
+        ring.as_ref().map(|r| {
+            let mut staged = machine.clone();
+            workstation::reserve_stream_staging(&mut staged, r.stream_slot);
+            staged
+        })
+    };
+    let mut staged = staged_of(&machine, &ring_inputs);
     let set = levers.xstream().is_some();
     // `--parallel auto`'s count ([`AutoSlots::count`]) over the plans the load runs: the plain
     // plan and the staged plans chosen by the same stream and residency rules as the load. A body
@@ -1192,15 +1280,20 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     // experts and a budget that binds are refused here by name, before any load; the load plans
     // the same.
     let asking = (ctx, slots);
-    // A draft the unset word turned on yields to the load: its reserve goes and the plan is made again, once. No seat with a
-    // stream ring takes a draft by default, so `ring_inputs` carries no reserve of it.
+    // A draft the unset word turned on yields to the load: its reserve goes, from the ring's inputs and machine too, and the
+    // plan is made again, once.
     let plain = match plan_at(&split, asking, &inputs, (&machine, &plan_levers, n, place)) {
-        Err(e) if S::drop_unset_draft(&e) => {
+        Err(e) if S::drop_unset_draft(&mut flags, &e) => {
+            if block.take().is_some() {
+                workstation::free_block_draft(&mut machine);
+            }
             // The pages `room_pages` found stand: the placement and the levers are the first plan's.
             let (room_page, host_page) = (inputs.room_page, inputs.kv_host_page);
             inputs = S::read(&split)?;
             S::configure_flags(&mut inputs, &flags, levers.prefill_group())?;
             (inputs.room_page, inputs.kv_host_page) = (room_page, host_page);
+            ring_inputs = ring_of(&flags, &plan_levers)?;
+            staged = staged_of(&machine, &ring_inputs);
             plan_at(&split, asking, &inputs, (&machine, &plan_levers, n, place))?
         }
         r => r?,
@@ -1263,6 +1356,9 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             S::draft_seat(place, spark.as_ref())?,
             inputs.model.layers,
         )?;
+        if let Some(bytes) = block {
+            workstation::reserve_block_draft(&mut m, bytes)?;
+        }
         beside::reserve_on(
             &mut m,
             Beside {

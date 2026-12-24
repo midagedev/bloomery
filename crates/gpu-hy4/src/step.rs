@@ -82,6 +82,9 @@ pub(crate) fn enqueue(
     if let Some(t) = body.taps.as_mut() {
         copy_row(gpu.stream(), head.input(), &mut t.head, sh.hidden)?;
     }
+    if let Some(t) = body.tap.as_mut() {
+        t.keep_hidden(gpu, head.input(), 1)?;
+    }
     head.enqueue(gpu, w)
 }
 
@@ -317,6 +320,9 @@ pub(crate) fn attention(
     fault: FaultSink,
 ) -> Result<(), GpuError> {
     attention_keys(gpu, w, body, l, fault)?;
+    if let (Some(t), Store::Dsa(d)) = (body.tap.as_mut(), &body.stores[l]) {
+        t.keep_list(gpu, l, (&d.list, &d.n_sel), 1)?;
+    }
     attention_read(gpu, w, body, l, fault)
 }
 

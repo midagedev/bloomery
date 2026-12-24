@@ -1,0 +1,852 @@
+//! The verify: `m` consecutive positions ([`MAX_ROWS`] at most) as one captured pass, each row bit
+//! for bit the decode step's at its position, and the take-back of the rows a caller refuses.
+//!
+//! The walk is the prompt batch's at `m` rows with the step's own launches in the two places the
+//! batch runs a wide GEMM: a projection is the step's gemv over the rows as columns
+//! ([`super::Arms::Cols`]), and the routed experts are the step's card leg over `m · 16` slots. On a
+//! placed load a hosted layer hands its rows to the host tier as the columns of one image: one go,
+//! one union serve and one wait a layer ([`Chain::Cols`]), so an expert two rows pick is read once.
+//!
+//! What a pass writes and how a refused row leaves it ([`Body::settle_verify`]):
+//! - a **window ring** is not written by the pass. The rows stay in a stage a layer, the flash
+//!   reads ring then stage, and the commit writes the accepted rows alone, so no row a refused one
+//!   would have overwritten is ever lost;
+//! - a **sparse layer's cache row, index row and pooled key** sit at their position. A row past the
+//!   position is written again before any launch reads it: the cache by its own step, the index row
+//!   before the pool that holds it is formed, a pooled key when its pool closes again. The index
+//!   ring holds [`super::INDEX_RING`] rows, so the slots a refused row took are of positions no open
+//!   pool holds. The count of live keys is the position's word, laid anew each call;
+//! - the **engram history** goes back to its copy from before the pass and takes the accepted ids.
+//!
+//! The pass's buffers exist only on a load whose plan reserves them
+//! (`PlanInputs::verify_reserve`) or that [`arm_verify`] gave them; the step and the prompt pass
+//! are the same with and without them.
+
+use bloomery_gpu::card_leg::{LegBufs, LegRun, LegShape, LegStacks, LegSum};
+use bloomery_gpu::flash::RingCommitArgs;
+use bloomery_gpu::hc_ident::{HC, HeadArgs};
+use bloomery_gpu::head::Head;
+use bloomery_gpu::host::StepLeg;
+use bloomery_gpu::host::placed::{PlacedHost, PlacedSide};
+use bloomery_gpu::host::run::HostRun;
+use bloomery_gpu::hybrid::{Chain, Hybrid};
+use bloomery_gpu::kquant::Act;
+use bloomery_gpu::latent::{INDEX_ROW, POOL};
+use bloomery_gpu::model::{RowHeads, Rows};
+use bloomery_gpu::routed_block::{RouteIn, RoutedRows, RouterEntry};
+use bloomery_gpu::weights::Weights;
+use bloomery_gpu::{DeviceTensor, Gpu, GpuError, GpuModel, WindowMut};
+use cuda_core::{CudaStream, DeviceBuffer};
+use engram::hash::History;
+use model::arch::hy4::hparams::Hparams;
+use model::arch::hy4::names::{self, Sub};
+use model::placement::kernels::DownForms;
+use runtime::sched::{self, At, LayerProgram, Overlap, PortKind};
+
+use super::{
+    Buf, Cfg, Env, FFN_NORM, FFN_OUT, INDEX_RING, L_OUT, N_EXPERT, N_USED, PassShape, Proj, Prompt,
+    Span, WalkTaps, attention, engram, ffn, io, post, pre_norm, project, stage, tap, tap_words,
+    win, winu,
+};
+use crate::body::{Body, Ffn, Layer, ROW, Store};
+use crate::draft_tap::DraftTap;
+
+/// The most rows one verify runs.
+pub const MAX_ROWS: usize = bloomery_gpu::model::MAX_PASS_ROWS;
+
+/// What this file's refusals name.
+const WHAT: &str = "hy4 verify";
+
+/// The pass's geometry: one chunk and one unit of the most rows.
+const CFG: Cfg = Cfg {
+    cap: MAX_ROWS,
+    q_rows: MAX_ROWS,
+    ffn_rows: MAX_ROWS,
+};
+
+/// A store the take-back leaves as the refused rows would: a gate's instrument, which shows that
+/// the gate reads that store. Nothing but a gate sets one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaveOut {
+    /// Every row of the pass goes into the window rings, the refused ones over the rows they
+    /// overwrite.
+    Ring,
+    /// The index rows go back by whole pools: the accepted rows of the pool left open are cleared
+    /// with the refused ones.
+    Pool,
+    /// The engram history keeps the refused ids.
+    History,
+}
+
+/// A verify whose rows wait for their commit.
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    pos0: u32,
+    m: usize,
+    toks: [u32; MAX_ROWS],
+}
+
+/// The verify's buffers and the state of the pass that waits for its commit.
+pub struct RowsPass {
+    /// The prompt batch's rows at [`CFG`], its projections the step's.
+    p: Prompt,
+    leg: LegBufs,
+    /// The places of the rows' routed slots in the card's stacks, on a placed load.
+    sel: DeviceBuffer<u32>,
+    /// A window layer's rows until the commit; `None` on a sparse layer.
+    stages: Vec<Option<DeviceTensor<u16>>>,
+    /// The engram history from before the pass.
+    before: Option<History>,
+    pending: Option<Pending>,
+    leave_out: Option<LeaveOut>,
+    bytes: usize,
+}
+
+/// The device bytes the verify holds on a load of `ctx` positions, never below what
+/// [`RowsPass::new`] makes: the prompt batch's buffers at [`MAX_ROWS`] rows
+/// ([`super::pass_bytes`], whose wide forms and routed GEMM rows, which the verify does not make,
+/// stand for its one-row forms and its card leg), its rope tails' tables and a stage a window layer. A plan counts them as
+/// `PlanInputs::verify_reserve`, and the load holds the made bytes to it.
+///
+/// # Errors
+/// [`GpuError`] by name for a shape the body is not built for.
+pub fn verify_bytes(hp: &Hparams, ctx: usize) -> Result<u64, GpuError> {
+    let batch = super::pass_bytes(hp, ctx, PassShape::of(MAX_ROWS))?;
+    let stages = hp.n_layer * MAX_ROWS * ROW * size_of::<u16>();
+    let tails = super::tail_gather_bytes((0..hp.n_layer).map(|l| hp.heads(l)), MAX_ROWS);
+    Ok(batch + (stages + tails) as u64)
+}
+
+impl RowsPass {
+    /// The verify's buffers over `body`'s layers. Load-time only.
+    pub(crate) fn new(gpu: &Gpu, w: &Weights, body: &Body) -> Result<RowsPass, GpuError> {
+        let stream = gpu.stream();
+        let mut p = Prompt::of_step(gpu, w, body, CFG)?;
+        p.hold_ring = true;
+        let mut downs = DownForms::NONE;
+        for layer in &body.layers {
+            if let Ffn::Routed { stacks, .. } = &layer.ffn
+                && w.get(&stacks[2]).is_some()
+            {
+                let st = LegStacks::of(w, stacks.each_ref().map(String::as_str))?;
+                let act = st.down_act().ok_or_else(|| {
+                    GpuError::tensor(WHAT, stacks[2].clone(), "a down stack the card leg reads")
+                })?;
+                downs = downs.with(act);
+            }
+        }
+        let shape = LegShape {
+            cap: MAX_ROWS,
+            slots_per_col: N_USED,
+            n: body.sh.latent,
+            ff: body.sh.expert_ff,
+        };
+        let leg = LegBufs::for_downs(stream, shape, downs)?;
+        let sel = DeviceBuffer::zeroed(stream, MAX_ROWS * N_USED)?;
+        let stages = body
+            .layers
+            .iter()
+            .map(|l| {
+                (!l.dsa)
+                    .then(|| DeviceTensor::zeroed(stream, MAX_ROWS, ROW))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let bytes = p.bytes()
+            + leg.bytes()
+            + sel.num_bytes()
+            + stages
+                .iter()
+                .flatten()
+                .map(|s| s.buf().num_bytes())
+                .sum::<usize>();
+        Ok(RowsPass {
+            p,
+            leg,
+            sel,
+            stages,
+            before: None,
+            pending: None,
+            leave_out: None,
+            bytes,
+        })
+    }
+
+    /// The device bytes the verify holds.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Have every later take-back leave a store out ([`LeaveOut`]), or none. A gate's instrument.
+    pub fn leave_out(&mut self, store: Option<LeaveOut>) {
+        self.leave_out = store;
+    }
+
+    /// Arm the taps of the passes captured after ([`Prompt::arm_taps`]).
+    pub fn arm_taps(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        self.p.arm_taps(gpu)
+    }
+
+    /// The last pass's taps for its first `rows` rows ([`Prompt::taps`]).
+    pub fn taps(&self, stream: &CudaStream, rows: usize) -> Result<WalkTaps, GpuError> {
+        self.p.taps(stream, rows)
+    }
+}
+
+/// Make the verify's buffers on the whole-card load `model`, whose passes [`GpuModel::step_rows`]
+/// then captures. A placed load is refused by name: its host boundary's columns are made with the
+/// load (`PlanInputs::verify_reserve`). So is a second call: a captured pass addresses the first
+/// one's buffers.
+pub fn arm_verify(model: &mut GpuModel<Body>) -> Result<(), GpuError> {
+    let (gpu, w, body) = model.body_parts(WHAT)?;
+    if body.placed.is_some() {
+        return Err(GpuError::shape(
+            WHAT,
+            "a placed load opened without its verify: its host page holds one column a row \
+             (a plan with a verify_reserve makes both)",
+        ));
+    }
+    if body.rows.is_some() {
+        return Err(GpuError::shape(
+            WHAT,
+            "a load whose verify is armed: its captured passes address the buffers it holds",
+        ));
+    }
+    body.rows = Some(Box::new(RowsPass::new(gpu, w, body)?));
+    Ok(())
+}
+
+/// The walk of one pass of `m` rows: each layer's attention sub-layer, then its feed-forward block
+/// up to the host's go (the front), the card's work under the host's (the shadow) and the join on
+/// (the back). A layer the card holds whole runs the three parts in turn.
+struct RowsWalk<'a> {
+    env: Env<'a>,
+    stores: &'a mut [Store],
+    p: &'a mut Prompt,
+    leg: &'a mut LegBufs,
+    sel: &'a mut DeviceBuffer<u32>,
+    stages: &'a mut [Option<DeviceTensor<u16>>],
+    tap: Option<&'a mut DraftTap>,
+    side: Option<&'a mut PlacedSide>,
+    m: usize,
+    /// The streams' buffer that holds the next sub-layer's input.
+    cur: usize,
+}
+
+/// Layer `l`'s routed block, or a named refusal.
+struct Routed<'a> {
+    down_lat: &'a super::Site,
+    up_lat: &'a super::Site,
+    stacks: &'a [String; 3],
+    shared: &'a crate::body::Glu,
+    clamp: f32,
+}
+
+fn routed(layers: &[Layer], l: usize) -> Result<Routed<'_>, GpuError> {
+    match &layers[l].ffn {
+        Ffn::Routed {
+            down_lat,
+            up_lat,
+            stacks,
+            shared,
+            clamp,
+        } => Ok(Routed {
+            down_lat,
+            up_lat,
+            stacks,
+            shared,
+            clamp: *clamp,
+        }),
+        Ffn::Dense(_) => Err(GpuError::shape(
+            WHAT,
+            format!("layer {l}: a routed part of a dense block"),
+        )),
+    }
+}
+
+impl RowsWalk<'_> {
+    fn span(&self) -> Span {
+        Span {
+            cur: self.cur,
+            r0: 0,
+            index: 0,
+            n: self.m,
+        }
+    }
+
+    fn hosted(&self, l: usize) -> bool {
+        self.side.as_ref().is_some_and(|s| s.hosted(l))
+    }
+
+    /// Layer `l`'s engram site and attention sub-layer, a window layer's rows left in its stage.
+    fn attention_half(&mut self, l: usize) -> Result<(), GpuError> {
+        if self.env.layers[l].engram.is_some() {
+            engram(&self.env, self.p, l, self.span())?;
+            self.cur ^= 1;
+        }
+        let sp = self.span();
+        if let Some(held) = self.stages[l].as_mut() {
+            std::mem::swap(&mut self.p.buf.stage, held);
+        }
+        let done = attention(&self.env, self.stores, self.p, l, sp);
+        if let Some(held) = self.stages[l].as_mut() {
+            std::mem::swap(&mut self.p.buf.stage, held);
+        }
+        done?;
+        self.cur ^= 1;
+        if let Some(t) = self.tap.as_deref_mut() {
+            let list = (&self.p.buf.list, &self.p.buf.n_sel);
+            t.keep_list(self.env.gpu, l, list, self.m)?;
+        }
+        Ok(())
+    }
+
+    /// A routed layer's block from the feed-forward norm to the experts' input: the router over the
+    /// rows and the latent down, into the boundary on a hosted layer (`hy`), whose handoff and go
+    /// follow.
+    fn routed_front(&mut self, l: usize, hy: Option<&mut Hybrid<HostRun>>) -> Result<(), GpuError> {
+        let env = self.env;
+        let Env { gpu, w, sh, k, .. } = env;
+        let (sp, m) = (self.span(), self.m);
+        let down_lat = routed(env.layers, l)?.down_lat;
+        let Prompt {
+            gemm,
+            dense,
+            wide,
+            buf,
+            taps,
+            ..
+        } = &mut *self.p;
+        let pr = Proj::open(&env, (&*gemm, dense), wide, (l, m))?;
+        let Buf {
+            hs,
+            mix,
+            y,
+            xn,
+            lat,
+            probs,
+            ids,
+            weights,
+            ..
+        } = buf;
+        pre_norm(
+            &env,
+            (l, Sub::Ffn),
+            sp,
+            (&hs[sp.cur], mix, y, xn),
+            &names::ffn_norm(l),
+        )?;
+        tap(gpu, taps, (l, FFN_NORM), (&*xn, 0), (0, m, sh.hidden))?;
+        let r = RouteIn {
+            w: w.f32_tensor(WHAT, &names::ffn_gate_inp(l))?,
+            bias: Some(w.f32_buf(WHAT, &names::exp_probs_b(l))?),
+            scale: sh.weights_scale,
+            fault: gpu.layer_sink(l)?,
+        };
+        k.router.route_rows(
+            (gpu.stream(), gpu, &k.g32),
+            xn,
+            &r,
+            m,
+            RoutedRows {
+                probs,
+                logits: None,
+                ids,
+                weights,
+            },
+        )?;
+        if let Some(t) = taps.as_mut() {
+            tap_words(gpu, &mut t.picks[l], ids, (0, 0, m * N_USED))?;
+        }
+        let (Some(hy), Some(side)) = (hy, self.side.as_deref_mut()) else {
+            return project(&pr, wide, l, m, xn, &mut [(down_lat, sh.latent, lat)]);
+        };
+        let normed = hy.boundary_mut().normed_mut();
+        project(&pr, wide, l, m, xn, &mut [(down_lat, sh.latent, normed)])?;
+        side.go_cols(gpu, (&*ids, &*weights), hy, (l, m), self.sel)
+    }
+
+    /// The card's work of a routed layer: the shared expert over the rows, and the card's slots
+    /// over the latent rows (the boundary's on a hosted layer), summed in slot order.
+    fn routed_shadow(&mut self, l: usize, hy: Option<&Hybrid<HostRun>>) -> Result<(), GpuError> {
+        let env = self.env;
+        let Env { gpu, w, sh, k, .. } = env;
+        let m = self.m;
+        let Routed {
+            stacks,
+            shared: glu,
+            clamp,
+            ..
+        } = routed(env.layers, l)?;
+        let Prompt {
+            gemm,
+            dense,
+            wide,
+            buf,
+            ..
+        } = &mut *self.p;
+        let pr = Proj::open(&env, (&*gemm, dense), wide, (l, m))?;
+        let Buf {
+            xn,
+            fg,
+            fu,
+            fa,
+            lat,
+            routed: acc,
+            shared,
+            ids,
+            weights,
+            ..
+        } = buf;
+        project(
+            &pr,
+            wide,
+            l,
+            m,
+            xn,
+            &mut [(&glu.gate, glu.ff, fg), (&glu.up, glu.ff, fu)],
+        )?;
+        gpu.elem()
+            .enqueue_swiglu(gpu.stream(), fg, fu, m * glu.ff, fa)?;
+        project(&pr, wide, l, m, fa, &mut [(&glu.down, sh.hidden, shared)])?;
+        let (normed, sel, n_card) = match (hy, self.side.as_deref()) {
+            (Some(hy), Some(side)) => (hy.boundary().normed(), &*self.sel, side.n_card(l)),
+            _ => (&*lat, &*ids, N_EXPERT),
+        };
+        if n_card == 0 {
+            return Ok(());
+        }
+        let st = LegStacks::of(w, stacks.each_ref().map(String::as_str))?;
+        k.leg.enqueue(
+            gpu,
+            self.leg,
+            &LegRun {
+                layer: l,
+                stacks: &st,
+                normed,
+                m,
+                sel,
+                n_card,
+                rule: Act::SwigluGateClamp { limit: clamp },
+            },
+            Some(LegSum { w: weights, acc }),
+        )
+    }
+
+    /// A routed layer from its sums on: the card's and the host's added on a hosted layer, the
+    /// latent up, the shared expert, the sandwich norm and the identity mix's post.
+    fn routed_back(&mut self, l: usize, hsum: Option<&DeviceBuffer<f32>>) -> Result<(), GpuError> {
+        let env = self.env;
+        let Env { gpu, w, sh, .. } = env;
+        let (stream, elem) = (gpu.stream(), gpu.elem());
+        let (sp, m, hid) = (self.span(), self.m, sh.hidden);
+        let up_lat = routed(env.layers, l)?.up_lat;
+        let on_card = self.side.as_ref().map_or(N_EXPERT, |s| s.n_card(l)) > 0;
+        let Prompt {
+            gemm,
+            dense,
+            wide,
+            buf,
+            taps,
+            ..
+        } = &mut *self.p;
+        let pr = Proj::open(&env, (&*gemm, dense), wide, (l, m))?;
+        let Buf {
+            hs,
+            mix,
+            lat,
+            routed: acc,
+            lat_up,
+            shared,
+            f,
+            out,
+            ..
+        } = buf;
+        let sum: &DeviceBuffer<f32> = match hsum {
+            None => &*acc,
+            Some(hsum) if on_card => {
+                elem.enqueue_add(stream, acc, hsum, m * sh.latent, lat)?;
+                &*lat
+            }
+            Some(hsum) => hsum,
+        };
+        project(&pr, wide, l, m, sum, &mut [(up_lat, hid, lat_up)])?;
+        elem.enqueue_add(stream, lat_up, shared, m * hid, f)?;
+        let gain = w.f32_buf(WHAT, &names::post_ffw_norm(l))?;
+        elem.enqueue_rms_norm(stream, f, gain, sh.eps, hid, m, out)?;
+        tap(gpu, taps, (l, FFN_OUT), (&*out, 0), (0, m, hid))?;
+        post(&env, hs, sp, (out, mix))?;
+        let (_, after) = io(hs, sp.cur);
+        tap(gpu, taps, (l, L_OUT), (after, 0), (0, m, HC * hid))?;
+        self.cur ^= 1;
+        Ok(())
+    }
+
+    /// Layer `l` with no host share, whole.
+    fn whole(&mut self, l: usize) -> Result<(), GpuError> {
+        self.attention_half(l)?;
+        if let Ffn::Dense(_) = &self.env.layers[l].ffn {
+            ffn(&self.env, self.p, l, self.span())?;
+            self.cur ^= 1;
+            return Ok(());
+        }
+        self.routed_front(l, None)?;
+        self.routed_shadow(l, None)?;
+        self.routed_back(l, None)
+    }
+}
+
+impl<'a> LayerProgram for RowsWalk<'a> {
+    type Port = StepLeg<'a, HostRun>;
+
+    fn host_leg(&self, at: At) -> bool {
+        self.hosted(at.layer)
+    }
+
+    fn front(&mut self, leg: &mut StepLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
+        let l = at.layer;
+        if !self.hosted(l) {
+            return self.whole(l);
+        }
+        self.attention_half(l)?;
+        self.routed_front(l, Some(leg.hybrid()))
+    }
+
+    fn shadow(&mut self, leg: &mut StepLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
+        if !self.hosted(at.layer) {
+            return Ok(());
+        }
+        self.routed_shadow(at.layer, Some(&*leg.hybrid()))
+    }
+
+    fn back(&mut self, leg: &mut StepLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
+        let l = at.layer;
+        if !self.hosted(l) {
+            return Ok(());
+        }
+        let hy = leg.hybrid();
+        hy.boundary().enqueue_back_of(self.env.gpu.stream(), 0, l)?;
+        self.routed_back(l, Some(hy.boundary().hsum_of(0)?))?;
+        hy.row_enqueued(l, 0)
+    }
+}
+
+/// Enqueue the staged pass of `head`'s rows: the walk, the head's fold of every row and the head.
+fn enqueue(gpu: &Gpu, w: &Weights, body: &mut Body, head: &mut Head) -> Result<(), GpuError> {
+    let m = head.m();
+    let Body {
+        sh,
+        layers,
+        k,
+        stores,
+        rope_rows,
+        placed,
+        rows,
+        tap,
+        ..
+    } = body;
+    let RowsPass {
+        p,
+        leg,
+        sel,
+        stages,
+        ..
+    } = rows.as_deref_mut().ok_or(NO_VERIFY)?;
+    let env = Env {
+        gpu,
+        w,
+        sh: *sh,
+        layers,
+        k,
+        rope_rows,
+    };
+    let n_layers = layers.len();
+    let cur = match placed.as_mut() {
+        None => {
+            let mut prog = RowsWalk {
+                env,
+                stores,
+                p: &mut *p,
+                leg,
+                sel,
+                stages,
+                tap: tap.as_mut(),
+                side: None,
+                m,
+                cur: 0,
+            };
+            for l in 0..n_layers {
+                prog.whole(l)?;
+            }
+            prog.cur
+        }
+        Some(PlacedHost { shell, side, .. }) => {
+            let mut port = StepLeg::new(gpu.stream(), &mut shell.hybrid);
+            let mut prog = RowsWalk {
+                env,
+                stores,
+                p: &mut *p,
+                leg,
+                sel,
+                stages,
+                tap: tap.as_mut(),
+                side: Some(side),
+                m,
+                cur: 0,
+            };
+            let walk = Overlap {
+                units: 1,
+                cols: m,
+                port: PortKind::Step,
+            };
+            sched::walk(walk, n_layers, &mut port, &mut prog)?;
+            prog.cur
+        }
+    };
+    let n = sh.hidden;
+    let x = win(&p.buf.hs[cur], 0, m, HC * n)?;
+    k.hc.enqueue_head(
+        gpu.stream(),
+        HeadArgs {
+            x: &x,
+            w: w.f32_buf(WHAT, names::OUTPUT_HC_FN)?,
+            scale: w.f32_buf(WHAT, names::OUTPUT_HC_SCALE)?,
+            base: w.f32_buf(WHAT, names::OUTPUT_HC_BASE)?,
+            eps_norm: sh.eps,
+            eps_hc: sh.hc_eps,
+            n,
+            m,
+            y: head.input_mut(),
+            fault: gpu.unlabelled_sink(),
+        },
+    )?;
+    if let Some(t) = tap.as_mut() {
+        t.keep_hidden(gpu, head.input(), m)?;
+    }
+    head.enqueue(gpu, w)
+}
+
+/// The refusal of a verify on a load made without one.
+const NO_VERIFY: GpuError = GpuError::State {
+    what: WHAT,
+    missing: "the verify's buffers (a load opened with its verify)",
+};
+
+impl Rows for Body {
+    const MAX_ROWS: usize = self::MAX_ROWS;
+    /// Unread: the pass's chain is its rows' ([`Rows::chain_of`]).
+    const CHAIN: Chain = Chain::Step;
+    const HEADS: RowHeads = RowHeads::One;
+
+    /// One go a hosted layer, its image the pass's rows as columns.
+    fn chain_of(m: usize) -> Chain {
+        Chain::Cols(m)
+    }
+
+    /// The rows' host inputs, one upload each, after a waiting cut and a verify that waits for its
+    /// commit (all of its rows kept: the model stands past them) and with the cache rooms fitted
+    /// through the last row. Refused by name: a load without its verify, a position the stores do
+    /// not stand at.
+    fn plan_rows(&mut self, stream: &CudaStream, tokens: &[u32], pos: u32) -> Result<(), GpuError> {
+        if self.rows.is_none() {
+            return Err(NO_VERIFY);
+        }
+        let m = tokens.len();
+        if pos != self.held || m == 0 || m > self::MAX_ROWS || pos as usize + m > self.sh.ctx {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{m} rows from position {pos}: the stores stand at {} of {} positions and a \
+                     pass holds {} rows",
+                    self.held,
+                    self.sh.ctx,
+                    self::MAX_ROWS
+                ),
+            ));
+        }
+        self.apply_cut(stream)?;
+        self.fit(pos as usize, m)?;
+        let Body {
+            sh,
+            host,
+            rows,
+            tap,
+            held,
+            ..
+        } = self;
+        let rows = rows.as_deref_mut().ok_or(NO_VERIFY)?;
+        if let Some((_, hist)) = host.hash.as_ref() {
+            match rows.before.as_mut() {
+                Some(b) => b.clone_from(hist),
+                None => rows.before = Some(hist.clone()),
+            }
+        }
+        stage(host, &mut rows.p, stream, sh, (tokens, pos), None)?;
+        let mut toks = [0; self::MAX_ROWS];
+        toks[..m].copy_from_slice(tokens);
+        rows.pending = Some(Pending { pos0: pos, m, toks });
+        // `m` is at most MAX_ROWS.
+        *held = pos + m as u32;
+        if let Some(t) = tap.as_mut() {
+            t.stand(pos, m);
+        }
+        Ok(())
+    }
+
+    fn enqueue_rows(&mut self, gpu: &Gpu, w: &Weights, heads: &mut [Head]) -> Result<(), GpuError> {
+        let [head] = heads else {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("a pass into {} heads: one of its rows", heads.len()),
+            ));
+        };
+        if self.taps.is_some() {
+            return Err(GpuError::shape(
+                WHAT,
+                "the step's taps are armed: a verify taps through its own (RowsPass::arm_taps)",
+            ));
+        }
+        enqueue(gpu, w, self, head)
+    }
+}
+
+impl Body {
+    /// The load's verify, for a gate that arms its taps or leaves a store out of the take-back.
+    pub fn verify_mut(&mut self) -> Option<&mut RowsPass> {
+        self.rows.as_deref_mut()
+    }
+
+    /// The load's verify, for an instrument that reads its taps.
+    #[must_use]
+    pub fn verify(&self) -> Option<&RowsPass> {
+        self.rows.as_deref()
+    }
+
+    /// The device bytes the verify holds; 0 on a load made without it.
+    #[must_use]
+    pub fn verify_device_bytes(&self) -> usize {
+        self.rows.as_deref().map_or(0, RowsPass::bytes)
+    }
+
+    /// The first position and the rows of the verify that waits for its commit.
+    pub(crate) fn verify_waits(&self) -> Option<(u32, usize)> {
+        self.rows
+            .as_deref()
+            .and_then(|r| r.pending)
+            .map(|v| (v.pos0, v.m))
+    }
+
+    /// The verify that waits is of a sequence that is gone (a reset, a cut below it).
+    pub(crate) fn drop_verify(&mut self) {
+        if let Some(r) = self.rows.as_deref_mut() {
+            r.pending = None;
+        }
+    }
+
+    /// Commit the first `kept` rows of the verify that waits and take the others back (module doc);
+    /// nothing when none waits. The stores then hold what `kept` steps from the pass's position
+    /// leave. A commit that fails part-way leaves the stores at no position: a reset or a cut to a
+    /// checkpoint follows.
+    pub(crate) fn settle_verify(
+        &mut self,
+        stream: &CudaStream,
+        kept: usize,
+    ) -> Result<(), GpuError> {
+        let Body {
+            k,
+            stores,
+            host,
+            rows,
+            held,
+            tap,
+            ..
+        } = self;
+        let Some(rows) = rows.as_deref_mut() else {
+            return Ok(());
+        };
+        let Some(v) = rows.pending else {
+            return Ok(());
+        };
+        if kept > v.m {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("{kept} rows kept of a verify of {}", v.m),
+            ));
+        }
+        rows.pending = None;
+        *held = u32::MAX;
+        let to_ring = match rows.leave_out {
+            Some(LeaveOut::Ring) => v.m,
+            _ => kept,
+        };
+        if to_ring > 0 {
+            let base = winu(&rows.p.buf.bases, 0, 1)?;
+            for (store, stage) in stores.iter_mut().zip(&rows.stages) {
+                if let (Store::Swa { ring }, Some(stage)) = (store, stage) {
+                    k.flash.enqueue_kv_ring_commit(
+                        stream,
+                        RingCommitArgs {
+                            stage,
+                            base: &base,
+                            tokens: to_ring,
+                            ring,
+                        },
+                    )?;
+                }
+            }
+        }
+        // `kept` is at most `m`, which is at most MAX_ROWS.
+        let pos = v.pos0 + kept as u32;
+        if kept < v.m && rows.leave_out == Some(LeaveOut::Pool) {
+            clear_open_pool(stream, stores, pos)?;
+        }
+        if kept < v.m
+            && rows.leave_out != Some(LeaveOut::History)
+            && let Some((hash, hist)) = host.hash.as_mut()
+        {
+            let before = rows.before.as_ref().ok_or(GpuError::State {
+                what: WHAT,
+                missing: "the engram history from before the pass",
+            })?;
+            hist.clone_from(before);
+            if kept > 0 {
+                let toks: Vec<Option<u32>> = v.toks[..kept].iter().map(|&t| Some(t)).collect();
+                let ids = rows.p.buf.e_rows.len() * kept * rows.p.cols;
+                let h = &mut rows.p.host;
+                hash.mapped_rows_into(
+                    hist,
+                    u64::from(v.pos0),
+                    &toks,
+                    &mut h.ids[..ids],
+                    &mut h.live[..kept],
+                )
+                .map_err(|e| GpuError::plan(WHAT, e))?;
+            }
+        }
+        *held = pos;
+        if let Some(t) = tap.as_mut() {
+            t.keep(kept);
+        }
+        Ok(())
+    }
+}
+
+/// [`LeaveOut::Pool`]: the index rows of the pool open at `pos` cleared in every sparse layer.
+fn clear_open_pool(stream: &CudaStream, stores: &mut [Store], pos: u32) -> Result<(), GpuError> {
+    let zeros = [0u16; INDEX_ROW];
+    let pos = pos as usize;
+    for store in stores {
+        if let Store::Dsa(d) = store {
+            for p in pos - pos % POOL..pos {
+                let at = (p % INDEX_RING) * INDEX_ROW * size_of::<u16>();
+                WindowMut::<u16>::of_mut(d.index.buf_mut(), at, INDEX_ROW)?
+                    .copy_from_host(stream, &zeros)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// A pass's appends never reach an index row its own pools read.
+const _: () = assert!(INDEX_RING >= MAX_ROWS + POOL - 1);

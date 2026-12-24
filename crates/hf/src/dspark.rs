@@ -1,6 +1,7 @@
 //! A DSpark draft directory's geometry: `config.json` (and the `d2t` tensor of a reduced
 //! vocabulary) read into the runtime's [`DsparkShape`], and the dense backbone's own numbers
-//! ([`Backbone`]). A draft its target's own config states, Inkling 2's, is [`inkling2`]'s.
+//! ([`Backbone`]). The drafts a target's own config states are [`inkling2`]'s and
+//! [`hy4`]'s.
 //!
 //! Two layouts of the same draft are read here:
 //! - **speculators** (`algorithm: dspark`, RedHatAI's Qwen3.6 draft): `aux_hidden_state_layer_ids`,
@@ -45,6 +46,8 @@
 use runtime::dspark::{Context, DraftVocab, DsparkError, DsparkShape, HeadKind};
 use serde_json::Value;
 
+#[path = "arch/hy4/dfly.rs"]
+pub mod hy4;
 #[path = "arch/inkling2/dspark.rs"]
 pub mod inkling2;
 

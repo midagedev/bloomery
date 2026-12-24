@@ -252,6 +252,78 @@ impl BesideDraft {
     }
 }
 
+/// How a draft that ships as a checkpoint folder is known on a disk: the folder's own name, or the
+/// file of the released checkpoint that holds the draft, which may lie in that checkpoint's folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BesideFolder {
+    /// The end of the name of a folder that holds the draft alone.
+    pub end: &'static str,
+    /// The released checkpoint's file with the draft's tensors.
+    pub file: &'static str,
+}
+
+impl BesideFolder {
+    /// The folders around `target` that go by the draft, in the order a run tries them: the
+    /// target's own directory when it holds the file, then the folders of the draft's name in that
+    /// directory and beside it, then the folders beside it that hold the file. Each directory of
+    /// [`sibling_dirs`] is searched so, and a folder counts when it holds a `config.json`; whether
+    /// its draft is the target's is the opener's to say.
+    #[must_use]
+    pub fn places(&self, target: &Path) -> Vec<PathBuf> {
+        let folders = |dir: &Path| -> Vec<PathBuf> {
+            let mut all: Vec<PathBuf> = std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| Some(e.ok()?.path()))
+                .filter(|p| p.join("config.json").is_file())
+                .collect();
+            all.sort();
+            all
+        };
+        let named = |p: &PathBuf| {
+            p.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|n| n.ends_with(self.end))
+        };
+        let mut out: Vec<PathBuf> = Vec::new();
+        for dir in sibling_dirs(target) {
+            let own = dir.join("config.json").is_file() && dir.join(self.file).is_file();
+            // The directory above, as the path spells it and with its symlinks resolved.
+            let real = dir.canonicalize().ok();
+            let above = [dir.parent(), real.as_deref().and_then(Path::parent)];
+            let beside: Vec<PathBuf> = above
+                .into_iter()
+                .flatten()
+                .filter(|p| !p.as_os_str().is_empty())
+                .flat_map(folders)
+                .collect();
+            let inside = folders(&dir);
+            let found = own
+                .then(|| dir.clone())
+                .into_iter()
+                .chain(
+                    inside
+                        .into_iter()
+                        .chain(beside.iter().cloned())
+                        .filter(named),
+                )
+                .chain(
+                    beside
+                        .iter()
+                        .filter(|p| p.join(self.file).is_file())
+                        .cloned(),
+                );
+            for p in found {
+                let same = |q: &PathBuf| p.canonicalize().ok() == q.canonicalize().ok();
+                if !out.iter().any(same) {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Beside paths in the pick's order: the draft's name in the target's
 /// directory, then that name in the resolved directory when it differs.
 /// [`BesideDraft::places`] and [`pick_path`] both walk this, so a search
@@ -762,9 +834,9 @@ pub fn beside_draft(arch: &str) -> Option<&'static BesideDraft> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BesideDraft, Candidate, DSPARK_FOLDER_FILE, DSPARK_LEVER, DraftFile, DraftFrom,
-        DsparkBeside, DsparkForm, MIMO2_BESIDE, MTP_LEVER, UnknownCheckpoint, beside_draft,
-        beside_drafts, dspark_beside, dspark_pick,
+        BesideDraft, BesideFolder, Candidate, DSPARK_FOLDER_FILE, DSPARK_LEVER, DraftFile,
+        DraftFrom, DsparkBeside, DsparkForm, MIMO2_BESIDE, MTP_LEVER, UnknownCheckpoint,
+        beside_draft, beside_drafts, dspark_beside, dspark_pick,
     };
     use crate::arch::all;
     use std::path::{Path, PathBuf};
@@ -1045,6 +1117,43 @@ mod tests {
         assert_eq!(
             ROW.places(target),
             vec![PathBuf::from(ROW_NAME), PathBuf::from(ROW_PATH)]
+        );
+    }
+
+    #[test]
+    fn a_folder_draft_is_found_in_the_order_of_its_places() {
+        const ROW: BesideFolder = BesideFolder {
+            end: "-Draft",
+            file: "last.safetensors",
+        };
+        let s = Scratch::new("folder");
+        let target = s.file("models/x-GGUF", "x.gguf");
+        let dir = |d: &str| s.0.join("models").join(d);
+        assert_eq!(ROW.places(&target), Vec::<PathBuf>::new());
+        // A folder with no config, and one that goes by neither the name nor the file.
+        s.file("models/w-Draft", "last.safetensors");
+        s.file("models/other", "config.json");
+        assert_eq!(ROW.places(&target), Vec::<PathBuf>::new());
+        // The released checkpoint beside it, whole or a part of it with the file.
+        s.file("models/x", "config.json");
+        s.file("models/x", "last.safetensors");
+        assert_eq!(ROW.places(&target), vec![dir("x")]);
+        // A folder of the draft's name comes first, one inside the target's directory before it.
+        s.file("models/x-Draft", "config.json");
+        s.file("models/x-Draft", "last.safetensors");
+        assert_eq!(ROW.places(&target), vec![dir("x-Draft"), dir("x")]);
+        s.file("models/x-GGUF/x-Draft", "config.json");
+        let inside = dir("x-GGUF/x-Draft");
+        assert_eq!(
+            ROW.places(&target),
+            vec![inside.clone(), dir("x-Draft"), dir("x")]
+        );
+        // The file and its config beside the target itself, before every folder; named once.
+        s.file("models/x-GGUF", "config.json");
+        s.file("models/x-GGUF", "last.safetensors");
+        assert_eq!(
+            ROW.places(&target),
+            vec![dir("x-GGUF"), inside, dir("x-Draft"), dir("x")]
         );
     }
 

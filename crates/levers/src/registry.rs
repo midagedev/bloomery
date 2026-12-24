@@ -862,7 +862,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              (`$BLOOMERY_DATA/derived/<folder name>.draft.gguf`, `--write-draft`), else the \
              plain path, a `draft:` line naming why; the Flint seat of `bloomery-serve` on an exaone-moe file: `mtp` on one slot where \
              the file has the MTP layer, else the plain path, a `draft unset` record naming why \
-             (the plain path on a `flint` file); the Mistral 5 seat of `bloomery-serve`: \
+             (the plain path on a `flint` file); the Hy4 seat of `bloomery-serve`: the \
+             plain path, a line naming the DFly2.1 draft where one lies beside the file; the Mistral 5 seat of `bloomery-serve`: \
              the plain path (the seat drafts only under `mtp`: its saved state does not carry \
              the draft's store); `mtp` at `DEFAULT_DRAFT_DEPTH` drafts a window on one slot where the model's \
              next-token block is found (`bloomery_gpu_mistral5::body::walk::draft_source`), with \
@@ -874,7 +875,10 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               n-gram lookup draft, one context a resident slot, and `dspark` the DSpark draft \
               (`$BLOOMERY_DSPARK_MODEL`, the file whose `target_layers` the target taps) on \
               one slot, each through the body's two-row verify pass, the DSpark draft's bytes \
-              reserved on its card by the plan before the context is fitted; the qwen3 seat of `bloomery-serve` on a \
+              reserved on its card by the plan before the context is fitted; the Hy4 seat of `bloomery-serve`: \
+              `lookup` serves the n-gram lookup draft on one slot, and `dspark` the DFly2.1 block draft \
+              found beside a Hy4.1-flash file, on one slot (`--draft-model` names it and asks for it \
+              unset; `off` leaves it out, `lookup` beside the flag is refused by name); the qwen3 seat of `bloomery-serve` on a \
               qwen35moe or qwen35 file: `dspark` serves the HF DSpark draft \
               (`$BLOOMERY_DSPARK_MODEL`) on a whole-card load of one slot, and `lookup` serves \
               the n-gram lookup draft on the same whole-card verifying load, one context a \
@@ -1074,7 +1078,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         doc: "A run that drafts (the MTP draft of `generate_qwen3moe`, `generate_glm5next` and \
               their serve seats, and the Flint seat's; the lookup and DSpark drafts of `generate_ds41` and \
               `bloomery-serve-ds41`; the lookup and DSpark drafts of `bloomery-serve`'s qwen3 \
-              seat; the DFlash2 draft of `bloomery-serve`'s raon1 seat; the lookup and MTP drafts of \
+              seat; the DFlash2 draft of `bloomery-serve`'s raon1 seat; the lookup and block drafts of \
+              its Hy4 seat; the lookup and MTP drafts of \
               `generate_metal`, the MTP draft of `bloomery-serve-metal`): how \
               many of a proposal's ids a pass verifies. `cost` \
               (unset) puts the draft behind the width chooser (`runtime::width`): each window \
@@ -4329,6 +4334,12 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         "The card a timed run takes, the A6000 when unset; in `tools/box.sh`'s local mode a \
          UUID `nvidia-smi` lists, the machine's one card when unset \
          (`tools/ref/timing-card.sh`).",
+    ),
+    runner(
+        "BLOOMERY_VERIFY_BIN",
+        Some("ref/bench-verify-rows.sh"),
+        "The verify bench of `target/release` `tools/ref/bench-verify-rows.sh` runs, \
+         `bench_verify_rows` when unset (`just bench-hy4-verify` names `bench_hy4_verify`).",
     ),
     runner(
         "BLOOMERY_VISION_BOUND",

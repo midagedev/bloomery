@@ -19,6 +19,7 @@
 //! the shared stack's `ffn_shexp`; and the head's unnumbered `hc_head_mixes`, `hc_head_pre`, `hc_head`, `result_norm` and, always,
 //! `result_output` (the last position's logits row).
 
+pub mod dfly;
 pub mod fixture;
 pub mod vis;
 
@@ -87,5 +88,12 @@ pub static LCPP: Family = Family {
 };
 
 /// The architecture's families, in the order `refset-check` lists them: the real file's, the fixture's, then the image input's
-/// ([`vis`]).
-pub static FAMILIES: &[&Family] = &[&LCPP, &fixture::LCPP, &vis::PREPROC, &vis::TAPS];
+/// ([`vis`]) and the block draft's ([`dfly`]).
+pub static FAMILIES: &[&Family] = &[
+    &LCPP,
+    &fixture::LCPP,
+    &vis::PREPROC,
+    &vis::TAPS,
+    &dfly::SEEDED,
+    &dfly::RELEASED,
+];
