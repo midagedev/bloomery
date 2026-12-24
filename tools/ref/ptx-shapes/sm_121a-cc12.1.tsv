@@ -953,6 +953,13 @@ generate_ds41 flash_chunk_window 0 0
 generate_ds41 flash_chunk_window_q32 0 0
 generate_ds41 copy_head_rows 0 0
 generate_ds41 quantize_head_rows 0 0
+# PIN(2026-12-25): DFly2.1's correction head (crates/gpu), derived: no spill and no local depot, as the sm_120a scan of 2026-12-25 read them.
+generate_ds41 correction_embed 0 0
+generate_ds41 correction_fuse 0 0
+generate_ds41 correction_gated 0 0
+generate_ds41 correction_lists 0 0
+generate_ds41 correction_low 0 0
+generate_ds41 correction_sum 0 0
 # PIN(2026-12-25): the entries a run of tokens takes where a repeated expert is read once (crates/gpu/src/kquant/cols.rs) and the Q5_K
 # gemv over several columns. The Walk A ones keep four blocks an SM (64 registers) and spill for it: timed on a cc 12.1 card with these
 # spills, they are 0.67 to 0.89 of the slot-local launches' time at 3 to 8 tokens.
