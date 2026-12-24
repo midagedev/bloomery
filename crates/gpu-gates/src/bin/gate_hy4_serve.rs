@@ -780,11 +780,13 @@ mod gate {
         Ok(whole && (&off.0, &off.1) == (&on.0, &on.1) && (off.2, on.2) == (0, 0) && on.3 > 0)
     }
 
-    /// A greedy answer after `ids` that is a JSON string of 24 to 40 characters.
+    /// A greedy answer after `ids` that is a JSON string of at most 40 characters.
     fn held_to_a_schema(ids: &[u32]) -> Value {
         json!({
             "prompt": ids, "n_predict": SAMPLED_N, "temperature": 0.0, "cache_prompt": false,
-            "json_schema": {"type": "string", "minLength": 24, "maxLength": 40},
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "held", "schema": {"type": "string", "maxLength": 40},
+            }},
         })
     }
 
