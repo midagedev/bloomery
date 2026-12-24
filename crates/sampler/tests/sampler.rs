@@ -922,7 +922,8 @@ fn random_params(g: &mut Gen, n: usize) -> SamplerParams {
 }
 
 /// Each call of `s` answers what the frozen chain answers: the same id and the same
-/// survivors, bit for bit and in the same order.
+/// survivors, bit for bit and in the same order. Of a row neither top-k nor min-p cuts, the
+/// sampler may hold the first [`HEAD`] survivors alone.
 fn same_as_frozen(
     s: &mut Sampler,
     f: &mut frozen::Chain,
@@ -936,9 +937,60 @@ fn same_as_frozen(
         .iter()
         .map(|c| (c.id, c.logit.to_bits()))
         .collect();
-    let want_kept: Vec<(u32, u32)> = f.cand.iter().map(|c| (c.id, c.logit.to_bits())).collect();
+    let mut want_kept: Vec<(u32, u32)> = f.cand.iter().map(|c| (c.id, c.logit.to_bits())).collect();
+    let p = s.params();
+    let uncut = p.min_p <= 0.0 && (p.top_k == 0 || p.top_k as usize >= row.len());
+    if uncut && row.len() >= 4 * HEAD && kept.len() == HEAD {
+        want_kept.truncate(HEAD);
+    }
     assert_eq!(kept, want_kept, "kept set: {}", what());
     assert_eq!(got, want, "drawn id: {}", what());
+}
+
+/// The best candidates the sampler sorts of a long row that neither top-k nor min-p cuts.
+const HEAD: usize = 1024;
+
+/// A long row that neither top-k nor min-p cuts (a model file with `top_k` 0, `top_p` 1 and
+/// `min_p` 0) is drawn from its head: the frozen chain's ids, with the row sorted only when a
+/// draw falls past the head.
+#[test]
+fn an_uncut_row_draws_the_frozen_ids_from_its_head() {
+    const N: usize = 200_058;
+    const DRAWS: usize = 40;
+    let mut g = Gen(12);
+    let recent: Vec<u32> = (0..64).map(|_| g.below(N as u64) as u32).collect();
+    let (mut whole, mut beyond) = (0, 0);
+    for (peaked, top_p, temperature, repeat_penalty) in [
+        (true, 1.0, 1.0, 1.0),
+        (true, 1.0, 0.7, 1.1),
+        (true, 0.95, 1.0, 1.0),
+        (false, 1.0, 1.0, 1.0),
+        (false, 1.0, 0.3, 1.0),
+        (false, 0.9, 1.0, 1.0),
+    ] {
+        let p = SamplerParams {
+            top_k: 0,
+            min_p: 0.0,
+            top_p,
+            temperature,
+            repeat_penalty,
+            ..open(g.u64())
+        };
+        let (mut s, mut f) = (sampler(p), frozen::Chain::new(p));
+        for d in 0..DRAWS {
+            let row = bench_row(peaked, N, d as u64 % 4);
+            same_as_frozen(&mut s, &mut f, &row, &recent, || format!("draw {d}: {p:?}"));
+            let sorted = s.candidates().len() > HEAD;
+            whole += usize::from(peaked && sorted);
+            beyond += usize::from(!peaked && sorted);
+        }
+    }
+    assert!(
+        whole <= DRAWS / 4,
+        "{whole} of {} peaked rows sorted whole",
+        3 * DRAWS
+    );
+    assert!(beyond > 0, "no draw fell past the head of a flat row");
 }
 
 /// A long top_k = 0 row whose top_p sits on a prefix's mass, closer than the normalizer's

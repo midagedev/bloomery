@@ -104,7 +104,8 @@ draw is the plain one; the `samplers` echoed in `generation_settings` then lacks
 with `adaptive_p` is a 400 (the sampler is not implemented). Mirostat replaces the chain and ignores the others, as in
 llama.cpp. A request that sets none of these draws the ids it drew before they existed; with one on, the draw reads the
 whole logits row (one row copy per token). A drafted request draws the same ids as an undrafted one of the same seed.
-Two exceptions, both on the Qwen3.8 seat, where a text can part from the undrafted one, greedy ones too. DFlash 2 on Qwen3.8 and
+Three exceptions, where a text can part from the undrafted one, greedy ones too. DFlash 2 on Muse Glimmer 1.5 verifies its rows
+together, and a sum over several rows rounds otherwise than a step's own. The other two are on the Qwen3.8 seat. DFlash 2 on Qwen3.8 and
 Qwen4-35B-A3B runs the prompt's last id as a step of its own, where the plain and the MTP loads read it with the rest of the prompt: that
 row is rounded another way. And a Qwen4-35B-A3B GGUF that drafts by DFlash 2 runs its short passes' Q8_0 products over BF16 rows,
 where the plain and the MTP loads run them over f32 rows (`BLOOMERY_QWEN38_NARROW`; the load prints `load dense=bf16` or `f32`): the rows a draft's
