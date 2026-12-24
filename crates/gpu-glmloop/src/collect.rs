@@ -2,7 +2,8 @@
 //! handed over by, a feed a launch of the step, and the load a collecting walk needs ([`attach`]).
 //!
 //! A looped layer's two visits run the same weights, so both feed the same entries: a dense weight
-//! there counts two rows a token, a routed stack sixteen picks.
+//! there counts two rows a token, a routed stack sixteen picks. The indexer's weights run on a layer's
+//! first visit only and count one row a token.
 //!
 //! Collected: the attention's projections and the indexer's, the router, the routed stacks, and the gate
 //! and up of the shared and the dense blocks. Not collected, as no f32 row of their input is held: the

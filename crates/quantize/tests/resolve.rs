@@ -265,8 +265,10 @@ fn the_architecture_rows_read_their_sets_and_refuse_another() {
 /// routers, the correction bias, the index key's norm and the one-row damp gates keep theirs, and
 /// the per-head latent matrices take Q8_0 under every file type, the one form the body reads them in.
 /// A rule that types `attn_k_b`, 192 columns, in super-blocks is refused by name and another
-/// architecture's is refused as ever. The all-Q3_K file is the Q4_K_M trunk under one rule. Mutants
-/// (red at every file type): either row of `ARCH_TYPED` out.
+/// architecture's is refused as ever; a rule that names any type but Q8_0 for either matrix, one its
+/// columns hold included, is refused in the plan by tensor name, since the body would refuse the
+/// written file at load. The all-Q3_K file is the Q4_K_M trunk under one rule. Mutants (red at every
+/// file type): either row of `ARCH_TYPED` out; (red at the named types) the refusal of a rule's type out.
 #[test]
 fn a_glm_loop_set_types_its_per_head_latent_matrices_q8_0() {
     use GgmlType::*;
@@ -312,10 +314,27 @@ fn a_glm_loop_set_types_its_per_head_latent_matrices_q8_0() {
         let m = Model { arch, ..m };
         run(&tensors[5..6], rule, &m, &opts(Ftype::Q4KM))
     };
-    assert_eq!(
-        narrow("glm_loop", r"attn_k_b\.weight$=bf16").unwrap(),
-        [BF16]
-    );
+    // The matrix a rule names a type for, and the type it names: `attn_v_b`'s 512 columns hold a
+    // super-block, `attn_k_b`'s 192 hold the copied types alone.
+    for (at, rule, name) in [
+        (5, r"attn_k_b\.weight$=bf16", "blk.6.attn_k_b.weight"),
+        (6, r"attn_v_b\.weight$=q4_k", "blk.6.attn_v_b.weight"),
+        (6, r"attn_v_b\.weight$=f16", "blk.6.attn_v_b.weight"),
+    ] {
+        let e = run(&tensors[at..=at], rule, &m, &opts(Ftype::Q4KM))
+            .expect_err(rule)
+            .to_string();
+        assert!(e.contains(name) && e.contains("Q8_0"), "{rule}: {e}");
+    }
+    // The type the body reads, named by a rule, is taken.
+    let got = run(
+        &tensors[5..=6],
+        r"attn_[kv]_b\.weight$=q8_0",
+        &m,
+        &opts(Ftype::Q4KM),
+    )
+    .unwrap();
+    assert_eq!(got, [Q8_0, Q8_0]);
     for (arch, rule) in [("glm_loop", r"\.attn_.*=q4_k"), ("exaone-moe", "")] {
         let e = narrow(arch, rule).unwrap_err().to_string();
         assert!(e.contains("attn_k_b.weight: 192 columns"), "{arch}: {e}");

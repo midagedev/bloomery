@@ -637,7 +637,7 @@ name = "gate_glmloop_e2e"
 required-features = ["glmloop"]
 
 # generate_glmloop: GLM-5.4's greedy CLI through the file's chat template, its plan print, and the collector of its
-# importance matrix over the engine's own steps.
+# importance matrix over the engine's own prompt units.
 [[bin]]
 name = "generate_glmloop"
 required-features = ["glmloop"]

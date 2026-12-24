@@ -34,9 +34,10 @@ const NAME: &str = "bloomery-serve-glmloop";
 
 const USAGE: &str = "usage: bloomery-serve --model glmloop [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
-                     [--place W] [--plan] [--queue-depth Q] [--no-keep-cache] [--output-lang LANG] \
-                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] \
-                     [--checkpoint-budget SIZE] [--api-key KEY] [--api-key-file FNAME]";
+                     [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] \
+                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] \
+                     [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--checkpoint-budget SIZE] \
+                     [--api-key KEY] [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget, the host set's load settings, the engine
 /// thread's pin, the host legs' lane rule, the start screen and the schema jump.

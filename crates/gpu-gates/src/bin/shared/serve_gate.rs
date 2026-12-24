@@ -207,14 +207,29 @@ pub fn dir_of(c: &Clauses) -> Result<std::path::PathBuf, GateError> {
 
 /// The gate's end: the `PASSED` line, or the failed clauses' own error.
 pub fn finish(c: &Clauses, ok: bool) -> Result<(), GateError> {
+    finished(
+        c,
+        ok,
+        "serves two slots that answer as each does alone",
+        "answers a chat turn with its reasoning split at the model's tags",
+    )
+}
+
+/// [`finish`] for a seat whose body holds one sequence: no two-slot clause runs for it. Its line claims
+/// no reasoning split, which is file-bound: a run on a cut prints that clause as skipped.
+pub fn finish_one_slot(c: &Clauses, ok: bool) -> Result<(), GateError> {
+    finished(c, ok, "serves one slot", "answers a chat turn")
+}
+
+/// [`finish`]'s line: `slots` and `chat` are its words for the slots the seat serves and for what the
+/// chat turn held.
+fn finished(c: &Clauses, ok: bool, slots: &str, chat: &str) -> Result<(), GateError> {
     if !ok {
         return Err(checks_failed());
     }
     println!(
-        "PASSED: {} the seat serves two slots that answer as each does alone, loads at the \
-         context it was asked for, answers a chat turn with its reasoning split at the model's \
-         tags, and keeps the prefix a request shares with the slot by its cut's rule \
-         (live_slot_keeps_the_prefix)",
+        "PASSED: {} the seat {slots}, loads at the context it was asked for, {chat}, and keeps the \
+         prefix a request shares with the slot by its cut's rule (live_slot_keeps_the_prefix)",
         c.gate
     );
     Ok(())

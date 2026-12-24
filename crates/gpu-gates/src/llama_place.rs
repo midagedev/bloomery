@@ -983,6 +983,7 @@ pub(crate) const SEAT_FAMILIES: &[(&str, &[&str])] = &[
     ("ernie55", &["ernie55"]),
     ("mistrallarge4", &["mistrallarge4"]),
     ("mistral5", &["mistral5"]),
+    ("glmloop", &["glm-loop"]),
     ("ergo", &["ergo"]),
     ("glimmer", &["glimmer"]),
     (HOST_SEAT, &["host"]),
@@ -2379,6 +2380,34 @@ mod tests {
         assert_eq!(support_of("ds41", Owner::CtxFloor), Support::Attached);
         assert_eq!(support_of("kimik3", Owner::CtxFloor), Support::Attached);
         assert_eq!(support_of("nosuch", Owner::CtxFloor), Support::NoRow);
+    }
+
+    /// Every `--model` word of the support table has its entry, and an entry names exactly the families
+    /// whose card or host rows the word starts. `tools/support.py check` and the seats'
+    /// `every_seat_word_starts_its_support_rows` hold the table's words equal to the server's seat
+    /// words, so a seat added without an entry here is red. The decide seat reads its flags itself and
+    /// holds no cache flag, so its word has none. Mutant: any entry out, or a family on another word.
+    #[test]
+    fn every_seat_word_of_the_support_table_has_its_families() {
+        let mut table = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+        for r in ROWS.iter().filter(|r| r.backend != Backend::Metal) {
+            if let Some(word) = r.start.strip_prefix("--model ")
+                && word != "decide"
+            {
+                table.entry(word).or_default().push(r.family());
+            }
+        }
+        let mut entries: std::collections::BTreeMap<&str, Vec<&str>> = SEAT_FAMILIES
+            .iter()
+            .map(|(word, families)| (*word, families.to_vec()))
+            .collect();
+        for families in table.values_mut().chain(entries.values_mut()) {
+            families.sort_unstable();
+        }
+        assert_eq!(
+            entries, table,
+            "SEAT_FAMILIES (left) against the table's `--model` rows (right)"
+        );
     }
 
     /// A seat of two families with different cells: `support_of` says what every family attaches

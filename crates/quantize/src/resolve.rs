@@ -85,13 +85,14 @@ pub const ARCHS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The tensors of one architecture that do not follow the file type, by their name's ending, and the
-/// type they take where neither a rule nor a flag types them.
+/// The tensors of one architecture whose type does not follow the file type, by their name's ending, and
+/// the one type they take: where no rule types them they take it, and a rule that names another is
+/// refused by name.
 ///
 /// `attn_k_b`'s rows hold no whole 256-value super-block: llama-quantize falls back there to a type of
-/// 32-value blocks this port does not write (Q4_0, Q5_0), and Q8_0 is the one such type it does. Every
-/// other such tensor is refused by name. `attn_v_b`'s rows hold two, but the body reads the two
-/// per-head latent matrices as Q8_0 planes alone, so a set of another type would load on nothing.
+/// 32-value blocks this port does not write (Q4_0, Q5_0), and Q8_0 is the one such type it does.
+/// `attn_v_b`'s rows hold two, but the body reads the two per-head latent matrices as Q8_0 planes alone,
+/// so a set of another type would load on nothing.
 const ARCH_TYPED: &[(&str, &str, GgmlType)] = &[
     ("glm_loop", ".attn_k_b.weight", GgmlType::Q8_0),
     ("glm_loop", ".attn_v_b.weight", GgmlType::Q8_0),
@@ -608,16 +609,27 @@ pub fn resolve(
             }
             None => false,
         };
+        let typed = ARCH_TYPED
+            .iter()
+            .find(|&&(arch, end, _)| arch == m.arch && t.name.ends_with(end))
+            .map(|&(_, _, ty)| ty);
         if !manual {
-            let typed = ARCH_TYPED
-                .iter()
-                .find(|&&(arch, end, _)| arch == m.arch && t.name.ends_with(end));
             new_type = match typed {
-                Some(&(_, _, ty)) => ty,
+                Some(ty) => ty,
                 None => type_impl(&mut st, m, o, t, new_type, cat)?,
             };
         }
-        out.push(fallback(t.name, t.dims[0], new_type)?);
+        let ty = fallback(t.name, t.dims[0], new_type)?;
+        if let Some(only) = typed
+            && ty != only
+        {
+            return Err(Error::refused(format!(
+                "{}: a rule types it {ty:?}, and a {} set's per-head latent matrices are {only:?} alone, the one form \
+                 the body reads: a set written with another type is refused at its load",
+                t.name, m.arch
+            )));
+        }
+        out.push(ty);
     }
     Ok(out)
 }
