@@ -1,7 +1,12 @@
 //! The prefilled state kept across a restart, by itself: with a cache folder (`--slot-save-path`) the server
-//! writes what it holds to one file of a fixed name ([`FILE`]) when it stops in order, and reads it back
+//! writes what it holds to one file of its model's name ([`stem_of`]) when it stops in order, and reads it back
 //! before it says `ready`. A long agent session that sat at 150,000 tokens of context is served from the
 //! state it left, not read again.
+//!
+//! **The name.** `restart-` and the first hex digits of the model's digest, so that two models over one folder keep
+//! two files. A server before this named every model's file `restart.bcache` ([`LEGACY`]): a start reads that file
+//! where the model's own is not there and it holds this model's state, and the stop that writes the model's own file
+//! removes it then. A `restart.bcache` of another model is never read as this one's and never removed.
 //!
 //! **The stop.** The first `SIGINT` or `SIGTERM` (or `POST /shutdown`) halts the running requests as it always
 //! did, and then, on the engine thread and before the engine is closed ([`crate::worker::serve`]), the state of
@@ -40,7 +45,7 @@ use serde_json::{Map, Value, json};
 
 use super::State;
 use super::cachestore::{self, Gathered, Refusal};
-use crate::cachefile::{self, CacheRoot, Identity};
+use crate::cachefile::{self, CacheRoot, Contents, Identity};
 use crate::event::{self, Event};
 use crate::genloop::{SaveRefused, ms_since};
 use crate::promptcache::Saveable;
@@ -50,9 +55,32 @@ use crate::worker::Shared;
 #[cfg(test)]
 use std::sync::Mutex;
 
-/// The file's name in the cache folder, without the container's suffix: `restart.bcache`. Reserved for the
-/// keep: `POST /cache/save` can write the name too, and the next stop replaces it.
-pub(crate) const FILE: &str = "restart";
+/// The name every model's file had, without the container's suffix: `restart.bcache` ([module doc](self)).
+pub(crate) const LEGACY: &str = "restart";
+
+/// The hex digits of the model's digest a kept file's name carries.
+const NAME_DIGITS: usize = 12;
+
+/// The file a server of the model `digest` keeps, without the container's suffix. Reserved for the keep:
+/// `POST /cache/save` can write the name too, and the next stop replaces it.
+fn stem_of(digest: &str) -> String {
+    let hex = digest.rsplit(':').next().unwrap_or(digest);
+    let short: String = hex
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(NAME_DIGITS)
+        .collect();
+    format!("{LEGACY}-{short}")
+}
+
+/// The model digest the cache file `file_name` of the folder was made with; `None` where it cannot be read as a
+/// cache file of a manifest.
+fn made_by(root: &CacheRoot, file_name: &str) -> Option<String> {
+    match &root.open(file_name).ok()?.listing().contents {
+        Contents::Container(m) => Some(m.identity.digest.clone()),
+        Contents::Bare(_) => None,
+    }
+}
 
 /// The longest the stop waits for the save, after the engine thread's loop has left, before the process exits
 /// with the save cut short.
@@ -70,6 +98,9 @@ pub(crate) struct Plan {
     root: CacheRoot,
     /// What the file is of: this server's identity, or why the engine has none to give.
     identity: Result<Identity, String>,
+    /// The file's name without the suffix ([`stem_of`] the identity's model digest); [`LEGACY`] where there is no
+    /// identity, which reads and writes nothing.
+    stem: String,
     /// Whether the stop's one `cache_kept` answer was given ([`Plan::tell`]): by the save, or by the wait that
     /// gave up on it.
     told: AtomicBool,
@@ -112,17 +143,22 @@ impl Plan {
                 state.alias
             )
         });
+        let stem = identity
+            .as_ref()
+            .map_or_else(|_| LEGACY.to_owned(), |i| stem_of(&i.digest));
         Some(Plan {
             root,
             identity,
+            stem,
             told: AtomicBool::new(false),
             #[cfg(test)]
             said: Mutex::new(None),
         })
     }
 
-    pub(crate) fn file_name() -> String {
-        format!("{FILE}{}", cachefile::SUFFIX)
+    /// The kept file's name, with the suffix.
+    pub(crate) fn file_name(&self) -> String {
+        format!("{}{}", self.stem, cachefile::SUFFIX)
     }
 
     /// Gives the stop's `cache_kept` line (where it has one) and event, the first time only: the save and the
@@ -144,11 +180,11 @@ impl Plan {
 
     /// The stop that keeps nothing, with the reason: the file of the stop before is left as it is.
     fn not_kept(&self, sh: &Shared, why: &str, code: &str) {
-        let name = Self::file_name();
+        let name = self.file_name();
         self.tell(
             sh,
             Some(format!("nothing kept: {why}; {name} is left as it is")),
-            refused(code, why),
+            refused(&name, code, why),
         );
     }
 }
@@ -157,7 +193,7 @@ impl Plan {
 /// or the save past its bound): the one `cache_kept` event says `ok` false with the reason. The stop line says it
 /// in words ([`crate::api::stop_line`]); a save that ends after this finds the answer given and says nothing.
 pub(crate) fn gave_up(sh: &Shared, plan: &Plan, code: &str, why: &str) {
-    plan.tell(sh, None, refused(code, why));
+    plan.tell(sh, None, refused(&plan.file_name(), code, why));
 }
 
 /// Bytes as the lines say them: MiB with one decimal, GiB from a GiB up.
@@ -182,17 +218,18 @@ fn ago(d: Duration) -> String {
     }
 }
 
-/// The keys of an event's line: `ok` and the file's name.
-fn fields(ok: bool) -> Map<String, Value> {
+/// The keys of an event's line: `ok` and the name of the file it is of.
+fn fields(name: &str, ok: bool) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("ok".to_owned(), json!(ok));
-    m.insert("file".to_owned(), json!(Plan::file_name()));
+    m.insert("file".to_owned(), json!(name));
     m
 }
 
-/// A not-ok line and event: `code` names the refusal (`cache_identity_mismatch`, ...), `why` says it.
-fn refused(code: &str, why: &str) -> Map<String, Value> {
-    let mut m = fields(false);
+/// A not-ok line and event of the file `name`: `code` names the refusal (`cache_identity_mismatch`, ...), `why`
+/// says it.
+fn refused(name: &str, code: &str, why: &str) -> Map<String, Value> {
+    let mut m = fields(name, false);
     m.insert("code".to_owned(), json!(code));
     m.insert("why".to_owned(), json!(why));
     m
@@ -217,38 +254,81 @@ fn present(stat: io::Result<std::fs::Metadata>) -> io::Result<Option<std::fs::Me
     }
 }
 
+/// The file a start reads: its name without the suffix, the name with it, and its metadata.
+type Kept = (String, String, std::fs::Metadata);
+
+/// The file the last stop left this server: the model's own, else the one of the old name where it is not another
+/// model's (a file that cannot be read is loaded and refused in the load's own words). `Ok(None)` where there is
+/// neither, with the old name's file when it is another model's; the name and the error where a look failed.
+fn last_kept(
+    plan: &Plan,
+    digest: &str,
+) -> Result<Result<Kept, Option<String>>, (String, io::Error)> {
+    let look = |stem: &str| {
+        let name = format!("{stem}{}", cachefile::SUFFIX);
+        match present(std::fs::symlink_metadata(plan.root.dir().join(&name))) {
+            Ok(m) => Ok(m.map(|m| (stem.to_owned(), name, m))),
+            Err(e) => Err((name, e)),
+        }
+    };
+    if let Some(own) = look(&plan.stem)? {
+        return Ok(Ok(own));
+    }
+    Ok(match look(LEGACY)? {
+        Some((_, name, _)) if made_by(&plan.root, &name).is_some_and(|d| d != digest) => {
+            Err(Some(name))
+        }
+        Some(legacy) => Ok(legacy),
+        None => Err(None),
+    })
+}
+
 /// The cache file the last stop kept, put into the cache before the server says `ready`: one line and one
 /// `cache_restored` event say what came of it, and how long ago the file was written (a stop that could not save
 /// leaves the one before it). Never an error: the server starts with whatever the file gave and an empty cache
 /// otherwise.
 pub(super) fn restore(state: &State, plan: &Plan) {
     let t = Instant::now();
-    let name = Plan::file_name();
+    let own = plan.file_name();
     let note = |line: String| {
         state
             .shared
             .note(format!("bloomery-serve: cache keep: {line}"))
     };
-    if let Err(why) = &plan.identity {
-        note(format!("not restored: {why}"));
-        event::emit(&Event::CacheRestored(&refused("cache_unsupported", why)));
-        return;
-    }
-    let meta = match present(std::fs::symlink_metadata(plan.root.dir().join(&name))) {
-        Ok(Some(m)) => m,
-        Ok(None) => {
+    let identity = match &plan.identity {
+        Ok(i) => i,
+        Err(why) => {
+            note(format!("not restored: {why}"));
+            event::emit(&Event::CacheRestored(&refused(
+                &own,
+                "cache_unsupported",
+                why,
+            )));
+            return;
+        }
+    };
+    let (stem, name, meta) = match last_kept(plan, &identity.digest) {
+        Ok(Ok(found)) => found,
+        Ok(Err(other)) => {
+            let other = other.map_or_else(String::new, |o| {
+                format!("{o} is another model's and is left as it is; ")
+            });
             note(format!(
-                "on: no {name} in the cache folder yet; the stop writes it and the next start reads it"
+                "on: {other}no {own} in the cache folder yet; the stop writes it and the next start reads it"
             ));
-            let mut m = fields(true);
+            let mut m = fields(&own, true);
             m.insert("found".to_owned(), json!(false));
             event::emit(&Event::CacheRestored(&m));
             return;
         }
-        Err(e) => {
+        Err((name, e)) => {
             let why = format!("cannot look for {name} in the cache folder: {e}");
             note(format!("not restored, the cache starts empty: {why}"));
-            event::emit(&Event::CacheRestored(&refused("cache_unreadable", &why)));
+            event::emit(&Event::CacheRestored(&refused(
+                &name,
+                "cache_unreadable",
+                &why,
+            )));
             return;
         }
     };
@@ -256,7 +336,7 @@ pub(super) fn restore(state: &State, plan: &Plan) {
         .modified()
         .ok()
         .and_then(|t| SystemTime::now().duration_since(t).ok());
-    match cachestore::load_file(state, FILE, None, false) {
+    match cachestore::load_file(state, &stem, None, false) {
         Ok(v) => {
             let loaded = v["loaded"].as_array().map_or(&[][..], Vec::as_slice);
             let (n, tokens, bytes) = totals(loaded);
@@ -267,7 +347,7 @@ pub(super) fn restore(state: &State, plan: &Plan) {
                 if n == 1 { "y" } else { "ies" },
                 size(bytes)
             ));
-            let mut m = fields(true);
+            let mut m = fields(&name, true);
             m.insert("found".to_owned(), json!(true));
             m.insert("entries".to_owned(), json!(n));
             m.insert("tokens".to_owned(), json!(tokens));
@@ -288,7 +368,7 @@ fn not_restored(state: &State, name: &str, r: &Refusal) {
         "bloomery-serve: cache keep: {name} not restored, the cache starts empty: {} ({})",
         r.message, r.name
     ));
-    event::emit(&Event::CacheRestored(&refused(r.name, &r.message)));
+    event::emit(&Event::CacheRestored(&refused(name, r.name, &r.message)));
 }
 
 // ---------------------------------------------------------------------- stop
@@ -477,14 +557,14 @@ pub(crate) fn keep(sh: &Shared, plan: &Plan, budget: u64, gather: impl FnOnce() 
         plan.tell(
             sh,
             Some(format!("not saved: the keep panicked: {why}")),
-            refused("panicked", &why),
+            refused(&plan.file_name(), "panicked", &why),
         );
     }
 }
 
 /// The save of the stop: the gathered states written to the file, then one line and one `cache_kept` event.
 fn save(sh: &Shared, plan: &Plan, identity: Identity, g: Gather) {
-    let name = Plan::file_name();
+    let name = plan.file_name();
     if let Some(why) = &g.failed {
         return plan.not_kept(sh, &format!("the engine failed: {why}"), "engine_failed");
     }
@@ -530,9 +610,10 @@ fn save(sh: &Shared, plan: &Plan, identity: Identity, g: Gather) {
         items,
         unnamed: g.unnamed,
     };
+    let digest = identity.digest.clone();
     match cachestore::write_file(
         &plan.root,
-        FILE,
+        &plan.stem,
         identity,
         gathered,
         true,
@@ -562,7 +643,11 @@ fn save(sh: &Shared, plan: &Plan, identity: Identity, g: Gather) {
             if !left.is_empty() {
                 line.push_str(&format!("; left out: {}", left.join("; ")));
             }
-            let mut m = fields(true);
+            let removed = remove_legacy(plan, &digest);
+            if let Some(said) = &removed {
+                line.push_str(said);
+            }
+            let mut m = fields(&name, true);
             m.insert("entries".to_owned(), json!(n));
             m.insert("tokens".to_owned(), json!(tokens));
             m.insert("bytes".to_owned(), json!(bytes));
@@ -586,10 +671,24 @@ fn save(sh: &Shared, plan: &Plan, identity: Identity, g: Gather) {
                     "not saved: {} ({}); {name} of the stop before is kept",
                     r.message, r.name
                 )),
-                refused(r.name, &r.message),
+                refused(&name, r.name, &r.message),
             );
         }
     }
+}
+
+/// The file of the old name, removed once the model's own holds the state, where it is this model's; what the stop's
+/// line says of it, `None` where there is no such file of this model.
+fn remove_legacy(plan: &Plan, digest: &str) -> Option<String> {
+    let name = format!("{LEGACY}{}", cachefile::SUFFIX);
+    let _lock = cachestore::lock_file(&plan.root.dir().join(&name));
+    if made_by(&plan.root, &name).is_none_or(|d| d != digest) {
+        return None;
+    }
+    Some(match plan.root.remove(&name) {
+        Ok(()) => format!("; removed {name}, this model's file under its old name"),
+        Err(e) => format!("; {name}, this model's file under its old name, stays: {e}"),
+    })
 }
 
 #[cfg(test)]
@@ -609,10 +708,15 @@ mod tests {
         assert_eq!(size(5 << 29), "2.5 GiB");
     }
 
-    /// The file's name is the container's suffix after the reserved word.
+    /// The file's name is the reserved word, then the model digest's first digits, then the container's suffix.
     #[test]
-    fn the_file_is_restart_bcache() {
-        assert_eq!(Plan::file_name(), "restart.bcache");
+    fn the_file_carries_the_models_digest() {
+        let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(stem_of(digest), "restart-0123456789ab");
+        assert_eq!(
+            cachefile::file_name_of(&stem_of(digest)).unwrap(),
+            "restart-0123456789ab.bcache"
+        );
         assert_eq!(slot_name(3), "restart-slot-3");
     }
 }

@@ -1,8 +1,9 @@
 //! The teacher-forced logits walk of Muse Glimmer 1.5 for `tools/quality.sh`: every document of `--score-docs` from a reset,
 //! its rows written by `shared/score_walk.rs` for `tools/logits-kld.py --boot`. `--score-path warm` runs a document's prompt
 //! by the prompt pass and then one step a token, so its rows show what the pass's arms (`BLOOMERY_PROJ_ACT`, `BLOOMERY_PASS_ATTN`,
-//! each unset as a load serves it) leave in the K/V; `decode` steps every token. `--rows-exact` holds the pass to the step's arms
-//! (`set_rows_exact`, both levers' slower word unless one is named), the reference arm.
+//! `BLOOMERY_PASS_ROWS`, `BLOOMERY_PASS_MLP`, `BLOOMERY_PASS_JOIN`, each unset as a load serves it) leave in the K/V; `decode`
+//! steps every token. `--rows-exact` holds the pass to the step's arms (`set_rows_exact`, each lever's slower word unless one is
+//! named), the reference arm.
 //!
 //! PATH is the NVFP4 folder or a GGUF file.
 //!
@@ -33,8 +34,8 @@ mod score {
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_gates::GateError;
     use bloomery_gpu_glimmer::{
-        GlimmerBody, PASS_ROWS, PrefillMode, attach_pass, prefill_inputs, prompt, set_prompt_arms,
-        set_rows_exact,
+        GlimmerBody, PassShape, attach_pass_shaped, pass_shape, prefill_inputs_shaped, prompt,
+        set_prompt_arms, set_rows_exact,
     };
     use gguf::Split;
     use model::arch::glimmer::place::plan_inputs;
@@ -67,8 +68,13 @@ mod score {
             );
         };
         let docs = score_walk::read_docs(Path::new(&docs))?;
-        let levers =
-            bloomery_levers::at_main(&[bloomery_levers::PROJ_ACT, bloomery_levers::PASS_ATTN])?;
+        let levers = bloomery_levers::at_main(&[
+            bloomery_levers::PROJ_ACT,
+            bloomery_levers::PASS_ATTN,
+            bloomery_levers::PASS_ROWS,
+            bloomery_levers::PASS_MLP,
+            bloomery_levers::PASS_JOIN,
+        ])?;
         let path_of = Path::new(&folder);
         let (mut inputs, file): (_, Model) = if path_of.is_file() {
             let split = Split::open(path_of).map_err(|e| format!("open {folder}: {e}"))?;
@@ -79,7 +85,14 @@ mod score {
             (inputs, Folder::new(opened.header, opened.source).into())
         };
         inputs.room = (PLAN_ROOM, HostRead::Given);
-        let inputs = prefill_inputs(inputs, PrefillMode::Batch, PASS_ROWS)?;
+        // Unset under --rows-exact: the split launches, whose unit holds the step's gate and up rows.
+        let named = levers.pass_rows().is_some() || levers.pass_mlp().is_some();
+        let shape = if exact && !named {
+            PassShape::SPLIT
+        } else {
+            pass_shape(&levers, &inputs)?
+        };
+        let inputs = prefill_inputs_shaped(inputs, shape)?;
         if let Some(d) = docs.iter().find(|d| {
             d.ids.len() > ctx
                 || d.ids
@@ -98,21 +111,25 @@ mod score {
         let place = PlanLevers::from_levers(&levers)?;
         let plan = inputs.plan(&machine, ctx as u64, &place)?;
         let mut m = GlimmerBody::open_placed(file, &plan, &inputs, 0, levers.host())?;
-        attach_pass(&mut m, &inputs)?;
+        attach_pass_shaped(&mut m, &inputs, shape)?;
         // Unset under --rows-exact: the step's own arms, not the faster ones a load serves.
         let step = exact.then_some(false);
         let arms = set_prompt_arms(
             &mut m,
             levers.proj_act_fp4().or(step),
             levers.pass_attn_tiles().or(step),
+            levers.pass_join_fused().or(step),
         )?;
         set_rows_exact(&mut m, exact)?;
         m.set_mode(StepMode::Graph);
         m.capture_step()?;
         let (act, attn) = (arms.proj_act(), arms.pass_attn());
         let head = format!(
-            "arch=glimmer model={folder} vocab={} path={path} proj_act={act} pass_attn={attn} rows_exact={exact}",
-            inputs.spec.vocab
+            "arch=glimmer model={folder} vocab={} path={path} proj_act={act} pass_attn={attn} pass_rows={} pass_mlp={} pass_join={} rows_exact={exact}",
+            inputs.spec.vocab,
+            shape.rows,
+            shape.dense.word(),
+            arms.pass_join()
         );
         println!("score: {head}");
         let mut dump = score_walk::Dump::open(Path::new(&out), &head, top, &docs)?;

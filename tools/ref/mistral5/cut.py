@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cut a small real-value fixture folder out of the Mistral 5 Nano consolidated checkpoint (numpy only).
+"""Cut a small real-value fixture folder out of a Mistral 5 consolidated checkpoint, Nano or Flash (numpy only).
 
 The cut keeps the checkpoint's own format: `params.json`, `consolidated-0000I-of-0000J.safetensors` shards and
 `consolidated.safetensors.index.json`, with the original tensor names and the original sublayer indices (a prefix
@@ -18,10 +18,22 @@ of the pattern, so no renumbering). What it changes, and records in `cut.json` b
                       prompts use plus the first 1000 (special) ids plus every id in the dumps' top-20 lists, renumbered
                       in ascending original order (`vocab_map` in cut.json); `prompts.cut.json` holds the prompts
                       in the new id space. Without it the full 262,144-row embedding and head are copied (3.2 GB).
-  * `vision_encoder` and `mtp` are set to null in params.json and their tensors are not copied.
+  * `--expert-width W`  keeps the first W hidden rows of every expert, routed and shared (`w1` rows, `w2` columns; a multiple
+                      of 32, the MXFP4 block), params.json `moe.expert_hidden_dim` becomes W. The router, the latent and
+                      every other width stay the model's; the experts' values are the model's, their outputs are not.
+  * `--topk K`        params.json `dsa.topk` becomes K, so that a short prompt runs past the indexer's cut.
+  * `--vocab-rows N`  keeps the first N embedding and head rows (ids 0..N-1), for a cut whose ids no dump gives.
+  * `--mtp`           keeps the next-token block (`mtp_*`, params.json `mtp`), cut in expert width with the others.
+  * `vision_encoder`, and `mtp` without `--mtp`, are set to null in params.json and their tensors are not copied.
 
 usage: cut.py --src DIR --dst DIR --sublayers N [--experts all|K] [--pick-from TAPS:PROMPT]
-              [--vocab-from TAPS:p8,p64,p300 --prompts P.json] [--shard-bytes 1000000000]
+              [--vocab-from TAPS:p8,p64,p300 --prompts P.json | --vocab-rows N] [--expert-width W] [--topk K] [--mtp]
+              [--shard-bytes 1000000000]
+
+The Flash's fixture (`mistral5-flash`: every block kind, `M- M- M *E ME`, and the next-token block):
+  cut.py --src FLASH_DIR --dst $BLOOMERY_FIXTURE_ROOT/mistral5-flash --sublayers 9 --expert-width 512 --topk 128 \
+         --vocab-rows 4096 --mtp
+`synth_flash.py` writes the same folder with seeded weights, for a machine without the checkpoint.
 """
 import argparse
 import json
@@ -81,7 +93,7 @@ def walk_pattern(pat):
 ATTN = ("attention.", "attention_connection.", "attention_norm.")
 
 
-def plan_tensors(src, n_sub):
+def plan_tensors(src, n_sub, mtp=False):
     """-> (kept tensor names in the source index order, dict moe_layers {mixer idx: ffn idx})."""
     blocks = walk_pattern(src.params["hybrid_layer_pattern"])
     owner = {}  # layer index -> (block, role)
@@ -94,7 +106,7 @@ def plan_tensors(src, n_sub):
         if b["mi"] < n_sub and b["fk"] == "E" and b["fi"] < n_sub:
             moe[b["mi"]] = b["fi"]
     for name in src.map:
-        if name in GLOBALS:
+        if name in GLOBALS or (mtp and name.startswith("mtp_")):
             keep.append(name)
             continue
         m = re.match(r"layers\.(\d+)\.(.*)$", name)
@@ -137,7 +149,20 @@ def pick_experts(a, moe, n_exp):
     return out
 
 
+def narrow(name, rows, shape, width):
+    """`rows` ([shape[0]][bytes]) of an expert's matrix `name` cut to `width` hidden rows -> (rows, shape)."""
+    if ".w1." in name:  # [hidden][in]: the packed values and their block scales alike
+        return rows[:width], [width] + shape[1:]
+    routed = ".experts." in name  # two MXFP4 values a byte, a scale byte a 32; the shared expert is BF16
+    n = width // 32 if name.endswith("_scale") else width // 2 if routed else width
+    return rows[:, : n * (rows.shape[1] // shape[1])], [shape[0], n]
+
+
 def pick_vocab(a, src):
+    if a.vocab_rows is not None:
+        if not 0 < a.vocab_rows <= src.params["vocab_size"]:
+            raise SystemExit(f"cut.py: --vocab-rows {a.vocab_rows} outside 1..{src.params['vocab_size']}")
+        return list(range(a.vocab_rows))
     if not a.vocab_from:
         return None
     from safetensors.numpy import load_file
@@ -201,7 +226,7 @@ class Writer:
         return total
 
 
-def main():
+def main(argv=None, open_src=Src):
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True)
     ap.add_argument("--dst", required=True)
@@ -210,14 +235,29 @@ def main():
     ap.add_argument("--pick-from")
     ap.add_argument("--vocab-from")
     ap.add_argument("--prompts")
+    ap.add_argument("--vocab-rows", type=int)
+    ap.add_argument("--expert-width", type=int)
+    ap.add_argument("--topk", type=int)
+    ap.add_argument("--mtp", action="store_true")
     ap.add_argument("--shard-bytes", type=int, default=1_000_000_000)
-    a = ap.parse_args()
-    src = Src(a.src)
+    a = ap.parse_args(argv)
+    src = open_src(a.src)
     p = json.loads(json.dumps(src.params))
     n_sub = a.sublayers
     if not 0 < n_sub <= p["n_layers"]:
         raise SystemExit(f"cut.py: --sublayers {n_sub} outside 1..{p['n_layers']} (the checkpoint's n_layers)")
-    keep, moe = plan_tensors(src, n_sub)
+    if a.mtp and not p.get("mtp"):
+        raise SystemExit("cut.py: --mtp given, but params.json holds no mtp")
+    if a.mtp and a.experts != "all":
+        raise SystemExit("cut.py: --mtp keeps the next-token block's experts whole, so it needs --experts all")
+    if a.vocab_rows is not None and a.vocab_from:
+        raise SystemExit("cut.py: --vocab-rows and --vocab-from both name the vocabulary's rows")
+    ff = p["moe"]["expert_hidden_dim"]
+    if a.expert_width is not None and (a.expert_width % 32 or not 0 < a.expert_width <= ff):
+        raise SystemExit(f"cut.py: --expert-width {a.expert_width} is not a multiple of 32 in 32..{ff}")
+    if a.topk is not None and not 0 < a.topk <= p["dsa"]["topk"]:
+        raise SystemExit(f"cut.py: --topk {a.topk} outside 1..{p['dsa']['topk']}")
+    keep, moe = plan_tensors(src, n_sub, a.mtp)
     n_exp = p["moe"]["num_experts"]
     if a.experts != "all":
         if not a.experts.isdigit() or not 0 < int(a.experts) <= n_exp:
@@ -234,12 +274,19 @@ def main():
     dst.mkdir(parents=True, exist_ok=True)
     w = Writer(dst, a.shard_bytes)
     exp_re = re.compile(r"layers\.(\d+)\.experts\.(\d+)\.(.*)$")
+    any_exp = re.compile(r"(mtp_)?layers\.\d+\.(shared_experts|experts\.\d+)\.")
     # a MoE layer's tensors are stored under the mixer index; `sel` is keyed by the E index
     by_mixer = {mi: sel[fi] for mi, fi in moe.items()}
     for name in keep:
         dt, shape = src.meta(name)
         m = exp_re.match(name)
-        if m:
+        if a.expert_width is not None and any_exp.match(name):
+            if m and a.experts != "all":
+                raise SystemExit("cut.py: --expert-width with --experts K is not written")
+            probe = np.broadcast_to(np.uint8(0), (shape[0], int(np.prod(shape[1:])) * DT[dt]))
+            w.add(name, dt, narrow(name, probe, shape, a.expert_width)[1],
+                  lambda n=name, s=shape: narrow(n, src.rows(n)[0], s, a.expert_width)[0])
+        elif m:
             mi, e = int(m[1]), int(m[2])
             ids = by_mixer[mi]
             if e not in ids:
@@ -261,7 +308,13 @@ def main():
     p["hybrid_layer_pattern"] = p["hybrid_layer_pattern"][:n_sub]
     p["dsa"]["sharing"] = ",".join(p["dsa"]["sharing"].split(",")[:n_sub])
     p["vision_encoder"] = None
-    p["mtp"] = None
+    if not a.mtp:
+        p["mtp"] = None
+    if a.expert_width is not None:
+        p["moe"]["expert_hidden_dim"] = a.expert_width
+    if a.topk is not None:
+        for dsa in [p["dsa"]] + ([p["mtp"]["dsa"]] if a.mtp else []):
+            dsa["topk"] = a.topk
     if a.experts != "all":
         p["moe"]["num_experts"] = int(a.experts)
     if vocab is not None:
@@ -270,11 +323,12 @@ def main():
     total = w.flush()
     man = dict(
         source=str(a.src), sublayers=n_sub, pattern=p["hybrid_layer_pattern"], experts=a.experts, total_bytes=total,
+        expert_width=p["moe"]["expert_hidden_dim"], topk=p["dsa"]["topk"], mtp=a.mtp,
         moe_layers={str(fi): ids for fi, ids in sel.items()},
         vocab_map=vocab, note="tensor names and sublayer indices are the checkpoint's; experts are renumbered 0..K-1 when K < 512 (moe_layers lists the original ids, keyed by the E sublayer index)",
     )
     (dst / "cut.json").write_text(json.dumps(man))
-    if vocab is not None and a.prompts:
+    if a.vocab_from and a.prompts:
         inv = {o: i for i, o in enumerate(vocab)}
         pr = json.loads(Path(a.prompts).read_text())
         out = {k: dict(ids=[inv[i] for i in v["ids"]], orig_ids=v["ids"]) for k, v in pr.items() if k in a.vocab_from.split(":")[1].split(",")}

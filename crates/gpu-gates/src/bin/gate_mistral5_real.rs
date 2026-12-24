@@ -173,7 +173,7 @@ mod gate {
     use super::mistral5_loan::{from_seed, loan_clauses, seed_experts};
     use super::mistral5_mtp::{Acceptance, greedy_mtp};
     use super::mistral5_taps::{
-        Checks, bits, cosine, drafted_clauses, judge_drafted, max_abs, rel, top20,
+        Checks, bits, cosine, drafted_clauses, judge_drafted, max_abs, pick_weights, rel, top20,
     };
     use bloomery_gpu_mistral5::body::draft::{
         DraftSource, Mutant, draft_source, draft_source_file,
@@ -579,21 +579,13 @@ mod gate {
                 let theirs = last * N_USED..(last + 1) * N_USED;
                 let own = blk * N_USED..(blk + 1) * N_USED;
                 let (oi, ow) = (&s.taps.ids[own.clone()], &s.taps.weights[own]);
-                let (mut a, mut c) = (oi.to_vec(), want_ids[theirs.clone()].to_vec());
-                a.sort_unstable();
-                c.sort_unstable();
+                let gap = pick_weights((oi, ow), (&want_ids[theirs.clone()], &want_w[theirs]));
                 rows += 1;
                 let judged_row = margin[last] > ROUTER_MARGIN;
                 judged += usize::from(judged_row);
-                if a == c {
+                if let Some(gap) = gap {
                     agree += 1;
-                    for (id, w) in oi.iter().zip(ow) {
-                        let j = want_ids[theirs.clone()]
-                            .iter()
-                            .position(|e| e == id)
-                            .unwrap_or(0);
-                        wmax = wmax.max(f64::from((w - want_w[theirs.start + j]).abs()));
-                    }
+                    wmax = wmax.max(gap);
                 } else if !forced {
                     ck.max("free_flipped_margin", f64::from(margin[last]));
                     if judged_row {

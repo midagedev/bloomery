@@ -3476,6 +3476,15 @@ pub struct GatedJoinRmsBf16Args<'a> {
 }
 
 impl GatedJoin {
+    /// The gain row, the stream's scale row and the epsilon: what a launch outside this module joins by.
+    #[cfg_attr(
+        not(bloomery_nvfp4_mma),
+        allow(dead_code, reason = "the native FP4 joined norm reads them")
+    )]
+    pub(crate) fn rows(&self) -> (&DeviceBuffer<f32>, &DeviceBuffer<f32>, f32) {
+        (&self.gain, &self.scale, self.eps)
+    }
+
     /// Upload the two rows. A row that is empty, two rows of different widths, or an epsilon that is not finite
     /// and positive is refused by name. Load-time only.
     pub fn load(

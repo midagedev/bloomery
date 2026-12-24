@@ -34,6 +34,8 @@
 //!    lanes raises `delta_lane` alone. The word is clean before and after each. In a launch of 4
 //!    tokens and in one of 40, whose delta and gate are the batch's kernels
 //!    (`gdp_delta_bulk`, `gdp_norm_bulk`).
+//!    Clauses 1 to 4 run again at the Flash's shape (dim 5,632, 40 heads, a floor of -20 that binds on part of the
+//!    rows: `gdp-floor`).
 //! 5. `refusal`: a value head 128 wide, two lanes, a pitch short of the row, a floor above zero,
 //!    a zero-token call and a call keeping as many row states as it has tokens, each refused by
 //!    name before any launch.
@@ -71,14 +73,41 @@ mod gate {
     /// Float32 unit roundoff.
     const U: f64 = 1.0 / 16_777_216.0;
 
-    /// The reference's geometry, and the card's shape of it.
-    const GEOM: Geom = Geom::MISTRAL5_NANO;
-    const SHAPE: GdpShape = GdpShape {
-        heads: 24,
-        v_dim: GDP_V,
-        steps: 3,
-    };
-    const DIM: usize = 3072;
+    /// A release's `M` layer: the reference's geometry, the card's shape of it, and the top of the `e^A_log` its seeded
+    /// weights draw.
+    trait Arm {
+        const NAME: &'static str;
+        const GEOM: Geom;
+        const SHAPE: GdpShape = GdpShape {
+            heads: Self::GEOM.heads,
+            v_dim: GDP_V,
+            steps: 3,
+        };
+        const DIM: usize = Self::GEOM.dim;
+        const A_MAX: f32;
+    }
+
+    struct Nano;
+    impl Arm for Nano {
+        const NAME: &'static str = "nano";
+        const GEOM: Geom = Geom::MISTRAL5_NANO;
+        const A_MAX: f32 = 8.0;
+    }
+
+    /// The Flash's: 5,632 wide, 40 heads, a decay floor of -20. `e^A_log` reaches 200, so the floor binds on part of the
+    /// rows.
+    struct Flash;
+    impl Arm for Flash {
+        const NAME: &'static str = "flash";
+        const GEOM: Geom = Geom {
+            dim: 5632,
+            heads: 40,
+            decay_floor: Some(-20.0),
+            ..Geom::MISTRAL5_NANO
+        };
+        const A_MAX: f32 = 200.0;
+    }
+
     const TOKENS: usize = 300;
 
     /// The call boundaries every clause compares at: the reference's taps run once over the
@@ -106,6 +135,13 @@ mod gate {
     // an absolute error of U in the softplus, times |ssm_a| <= 8 in g, is <= 8 U of the decay
     // (whose scale is 1). So a stage tap is <= ~16 U of its scale; the band holds 4x that.
     const STAGE_BAND: f64 = 64.0 * U;
+    /// The decay's band at an arm's largest `|ssm_a|`, [`Arm::A_MAX`]: the softplus' U times it and the 8 U of the other
+    /// roundings, times four, which at the Nano's 8 is [`STAGE_BAND`]. The Flash arm's 200 gives 832 U [derived]; measured
+    /// on the RTX 5090: 139 U.
+    const fn decay_band(a_max: f32) -> f64 {
+        4.0 * (a_max as f64 + 8.0) * U
+    }
+    const _: () = assert!(decay_band(Nano::A_MAX) == STAGE_BAND);
     // The recurrence (o, the state). Each token injects into a column's state row at most one
     // rounding of the decay and, per step, the dot's (a lane's fma chain of four, its four
     // partials summed, the 8-lane butterfly: 9 roundings of Σ|S_i k_i| <= |S_row|, as |k| = 1)
@@ -144,7 +180,7 @@ mod gate {
         a_log: Vec<f32>,
         dt_bias: Vec<f32>,
         o_norm: Vec<f32>,
-        /// The token inputs, `[TOKENS][DIM]`.
+        /// The token inputs, `[TOKENS][A::DIM]`.
         x: Vec<f32>,
     }
 
@@ -161,38 +197,38 @@ mod gate {
 
     impl Synth {
         /// The layer of this gate. Projections of unit variance (`x` uniform on ±1, rows uniform
-        /// on ±√(9/k)), conv taps on ±0.5, `e^A_log` on 0.05 to 8 and `dt_bias` on −4 to −1 (so
+        /// on ±√(9/k)), conv taps on ±0.5, `e^A_log` on 0.05 to [`Arm::A_MAX`] (the Nano's 8) and `dt_bias` on −4 to −1 (so
         /// the slowest head keeps ~0.999 of its state a token and the fastest ~0.3), gains on 0.5
         /// to 1.5.
-        fn new() -> Synth {
-            let g = GEOM;
+        fn new<A: Arm>() -> Synth {
+            let g = A::GEOM;
             let (q, k, v, out) = (
                 g.heads * g.qk_dim,
                 g.heads * g.steps * g.qk_dim,
                 g.heads * g.steps * g.v_dim,
                 g.heads * g.v_dim,
             );
-            let s_in = (9.0f32 / DIM as f32).sqrt();
+            let s_in = (9.0f32 / A::DIM as f32).sqrt();
             let s_out = (9.0f32 / out as f32).sqrt();
-            let a_log = draw(0x5eed_0d0a, g.heads, 0.05, 8.0)
+            let a_log = draw(0x5eed_0d0a, g.heads, 0.05, A::A_MAX)
                 .into_iter()
                 .map(|e| bf16(e.ln()))
                 .collect();
             Synth {
-                wq: draw(0x5eed_0d01, q * DIM, -s_in, s_in),
-                wk: draw(0x5eed_0d02, k * DIM, -s_in, s_in),
-                wv: draw(0x5eed_0d03, v * DIM, -s_in, s_in),
-                wo_gate: draw(0x5eed_0d04, out * DIM, -s_in, s_in),
-                wo: draw(0x5eed_0d05, DIM * out, -s_out, s_out),
-                w_decay: draw(0x5eed_0d06, g.heads * DIM, -s_in, s_in),
-                w_beta: draw(0x5eed_0d07, g.heads * g.steps * DIM, -s_in, s_in),
+                wq: draw(0x5eed_0d01, q * A::DIM, -s_in, s_in),
+                wk: draw(0x5eed_0d02, k * A::DIM, -s_in, s_in),
+                wv: draw(0x5eed_0d03, v * A::DIM, -s_in, s_in),
+                wo_gate: draw(0x5eed_0d04, out * A::DIM, -s_in, s_in),
+                wo: draw(0x5eed_0d05, A::DIM * out, -s_out, s_out),
+                w_decay: draw(0x5eed_0d06, g.heads * A::DIM, -s_in, s_in),
+                w_beta: draw(0x5eed_0d07, g.heads * g.steps * A::DIM, -s_in, s_in),
                 q_conv: draw(0x5eed_0d08, q * g.conv_taps, -0.5, 0.5),
                 k_conv: draw(0x5eed_0d09, k * g.conv_taps, -0.5, 0.5),
                 v_conv: draw(0x5eed_0d0b, v * g.conv_taps, -0.5, 0.5),
                 a_log,
                 dt_bias: draw(0x5eed_0d0c, g.heads, -4.0, -1.0),
                 o_norm: draw(0x5eed_0d0d, out, 0.5, 1.5),
-                x: draw(0x5eed_0d0e, TOKENS * DIM, -1.0, 1.0),
+                x: draw(0x5eed_0d0e, TOKENS * A::DIM, -1.0, 1.0),
             }
         }
 
@@ -216,7 +252,7 @@ mod gate {
 
         /// The joined in-projection's rows in the card's row order (module doc of
         /// `linear::gdp`): wq, wk, wv, wo_gate, w_beta, w_decay.
-        fn joined_rows(&self) -> Vec<&[f32]> {
+        fn joined_rows<A: Arm>(&self) -> Vec<&[f32]> {
             [
                 &self.wq,
                 &self.wk,
@@ -226,7 +262,7 @@ mod gate {
                 &self.w_decay,
             ]
             .into_iter()
-            .flat_map(|w| w.as_chunks::<DIM>().0.iter().map(|r| r.as_slice()))
+            .flat_map(|w| w.chunks_exact(A::DIM))
             .collect()
         }
 
@@ -254,13 +290,11 @@ mod gate {
     }
 
     /// The joined in-projection of every token, `[TOKENS][row_width]`.
-    fn joined_projection(s: &Synth) -> Vec<f32> {
-        let rows = s.joined_rows();
+    fn joined_projection<A: Arm>(s: &Synth) -> Vec<f32> {
+        let rows = s.joined_rows::<A>();
         let width = rows.len();
         let cols: Vec<Vec<f32>> = par_map(width, |r| {
-            s.x.as_chunks::<DIM>()
-                .0
-                .iter()
+            s.x.chunks_exact(A::DIM)
                 .map(|x| dot_f64(x, rows[r]))
                 .collect()
         });
@@ -286,7 +320,7 @@ mod gate {
             let mut taps: Option<Taps> = None;
             let mut states = vec![(0, state.delta().to_vec(), state.conv().to_vec())];
             for w in MARKS.windows(2) {
-                let t = layer.pass_with_taps(&mut state, rows(x, DIM, w[0], w[1]))?;
+                let t = layer.pass_with_taps(&mut state, rows(x, x.len() / TOKENS, w[0], w[1]))?;
                 taps = Some(match taps {
                     None => t,
                     Some(mut all) => {
@@ -370,20 +404,20 @@ mod gate {
     }
 
     impl Seq {
-        fn new(gpu: &Gpu) -> Result<Seq, GateError> {
+        fn new<A: Arm>(gpu: &Gpu) -> Result<Seq, GateError> {
             let s = gpu.stream();
             Ok(Seq {
-                ring: DeviceBuffer::from_host(s, &vec![0.0f32; SHAPE.ring_len()])?,
-                state: DeviceBuffer::from_host(s, &vec![0.0f32; SHAPE.state_len()])?,
+                ring: DeviceBuffer::from_host(s, &vec![0.0f32; A::SHAPE.ring_len()])?,
+                state: DeviceBuffer::from_host(s, &vec![0.0f32; A::SHAPE.state_len()])?,
                 lane: DeviceBuffer::from_host(s, &[0u32])?,
             })
         }
 
         /// The conv state as the reference keeps it after a call that ended at position `end`:
         /// channel `c`'s last three inputs, oldest first, `age + 3·c`.
-        fn conv_state(&self, gpu: &Gpu, end: usize) -> Result<Vec<f32>, GateError> {
+        fn conv_state<A: Arm>(&self, gpu: &Gpu, end: usize) -> Result<Vec<f32>, GateError> {
             let ring = self.ring.to_host_vec(gpu.stream())?;
-            let ch = SHAPE.channels();
+            let ch = A::SHAPE.channels();
             let mut out = vec![0.0f32; ch * 3];
             for c in 0..ch {
                 for age in 0..3 {
@@ -417,7 +451,7 @@ mod gate {
 
     /// The two launches over `m` joined rows `x_dev` from position `p0`, on `seq`, with `sink`,
     /// keeping the first `keep` tokens' row states.
-    fn launch(
+    fn launch<A: Arm>(
         gpu: &Gpu,
         card: &Card,
         seq: &mut Seq,
@@ -429,23 +463,26 @@ mod gate {
         let pos = DeviceBuffer::from_host(s, &pos)?;
         let nan = |n: usize| DeviceBuffer::from_host(s, &vec![f32::NAN; n]);
         let (mut qkv, mut beta, mut decay) = (
-            nan(m * SHAPE.channels())?,
-            nan(m * SHAPE.betas())?,
-            nan(m * SHAPE.heads)?,
+            nan(m * A::SHAPE.channels())?,
+            nan(m * A::SHAPE.betas())?,
+            nan(m * A::SHAPE.heads)?,
         );
-        let (mut o, mut y) = (nan(m * SHAPE.out_width())?, nan(m * SHAPE.out_width())?);
-        let mut rows_dev = nan(keep.max(1) * SHAPE.state_len())?;
+        let (mut o, mut y) = (
+            nan(m * A::SHAPE.out_width())?,
+            nan(m * A::SHAPE.out_width())?,
+        );
+        let mut rows_dev = nan(keep.max(1) * A::SHAPE.state_len())?;
         card.k.enqueue_conv_prep(
             s,
             GdpConvArgs {
-                shape: SHAPE,
+                shape: A::SHAPE,
                 m,
                 x: x_dev,
-                pitch: SHAPE.row_width(),
+                pitch: A::SHAPE.row_width(),
                 conv_w: &card.conv_w,
                 dt_bias: &card.dt_bias,
                 ssm_a: &card.ssm_a,
-                floor: GEOM.decay_floor,
+                floor: A::GEOM.decay_floor,
                 pos: &pos,
                 fault: sink,
                 qkv: &mut qkv,
@@ -457,15 +494,15 @@ mod gate {
         card.k.enqueue_delta(
             s,
             GdpDeltaArgs {
-                shape: SHAPE,
+                shape: A::SHAPE,
                 m,
                 qkv: &qkv,
                 beta: &beta,
                 decay: &decay,
                 x: x_dev,
-                pitch: SHAPE.row_width(),
+                pitch: A::SHAPE.row_width(),
                 gain: &card.gain,
-                eps: GEOM.norm_eps,
+                eps: A::GEOM.norm_eps,
                 lane: &seq.lane,
                 lane_at: 0,
                 lanes: 1,
@@ -479,7 +516,7 @@ mod gate {
         )?;
         s.synchronize()?;
         let mut rows_host = rows_dev.to_host_vec(s)?;
-        rows_host.truncate(keep * SHAPE.state_len());
+        rows_host.truncate(keep * A::SHAPE.state_len());
         Ok(Outs {
             qkv: qkv.to_host_vec(s)?,
             beta: beta.to_host_vec(s)?,
@@ -496,15 +533,15 @@ mod gate {
     }
 
     /// Clause 1's comparison of one call over tokens `t0 .. t1` (module doc).
-    fn compare(
+    fn compare<A: Arm>(
         gpu: &Gpu,
         tag: &str,
         (r, seq): (&Reference, &Seq),
         out: &Outs,
         (t0, t1): (usize, usize),
     ) -> Result<bool, GateError> {
-        let (heads, steps) = (SHAPE.heads, SHAPE.steps);
-        let (ch, qw, kw) = (SHAPE.channels(), heads * 128, heads * steps * 128);
+        let (heads, steps) = (A::SHAPE.heads, A::SHAPE.steps);
+        let (ch, qw, kw) = (A::SHAPE.channels(), heads * 128, heads * steps * 128);
         let m = t1 - t0;
         let pick = |from: usize, width: usize| -> Vec<f32> {
             out.qkv
@@ -520,9 +557,28 @@ mod gate {
             .iter()
             .map(|&g| f64::from(g).exp() as f32)
             .collect();
+        // A floored decay is `exp(floor)`, 2e-9 at -20: under every absolute band, so it is held relative to itself.
+        let mut floored = 0usize;
+        let mut off = 0usize;
+        if let Some(floor) = A::GEOM.decay_floor {
+            let want = f64::from(floor).exp();
+            let g = rows(&tp.log_decay, heads, t0, t1);
+            for (_, d) in g.iter().zip(&out.decay).filter(|(g, _)| **g <= floor) {
+                floored += 1;
+                off += usize::from((f64::from(*d) / want - 1.0).abs() > 1e-5);
+            }
+        }
         let vw = ch - qw - kw;
-        let ow = SHAPE.out_width();
+        let ow = A::SHAPE.out_width();
         let mut ok = true;
+        if A::GEOM.decay_floor.is_some() && t1 - t0 >= 64 {
+            ok &= off == 0 && floored > 0;
+            println!(
+                "gdp-floor [{t0}, {t1}): {floored} of {} decays at the floor, {off} not exp(floor) {}",
+                heads * (t1 - t0),
+                verdict(off == 0 && floored > 0)
+            );
+        }
         for (name, got, want, band) in [
             ("q", pick(0, qw), want_q, STAGE_BAND),
             ("k", pick(qw, kw), want_k, STAGE_BAND),
@@ -538,7 +594,7 @@ mod gate {
                 rows(&tp.beta, heads * steps, t0, t1).to_vec(),
                 STAGE_BAND,
             ),
-            ("decay", out.decay.clone(), want_decay, STAGE_BAND),
+            ("decay", out.decay.clone(), want_decay, decay_band(A::A_MAX)),
             (
                 "o",
                 out.o.clone(),
@@ -557,7 +613,7 @@ mod gate {
         let (delta, conv) = r.state_at(t1)?;
         let s = seq.state.to_host_vec(gpu.stream())?;
         ok &= judge(&format!("{tag}.state m={m}"), &s, delta, DELTA_BAND);
-        let c = seq.conv_state(gpu, t1)?;
+        let c = seq.conv_state::<A>(gpu, t1)?;
         ok &= judge(&format!("{tag}.conv_state m={m}"), &c, conv, STAGE_BAND);
         Ok(ok)
     }
@@ -571,24 +627,29 @@ mod gate {
     }
 
     /// Clauses 1 and 2.
-    fn passes(gpu: &Gpu, card: &Card, r: &Reference, proj: &[f32]) -> Result<bool, GateError> {
-        let width = SHAPE.row_width();
+    fn passes<A: Arm>(
+        gpu: &Gpu,
+        card: &Card,
+        r: &Reference,
+        proj: &[f32],
+    ) -> Result<bool, GateError> {
+        let width = A::SHAPE.row_width();
         let upload =
             |t0: usize, t1: usize| DeviceBuffer::from_host(gpu.stream(), rows(proj, width, t0, t1));
         let unl = gpu.unlabelled_sink();
         let mut ok = true;
         let mut whole: Option<(Outs, Vec<f32>, Vec<f32>)> = None;
         for m in [1usize, 4, 64, TOKENS] {
-            let mut seq = Seq::new(gpu)?;
+            let mut seq = Seq::new::<A>(gpu)?;
             let x = upload(0, m)?;
-            let out = launch(gpu, card, &mut seq, (&x, 0, m, 0), unl)?;
-            ok &= compare(gpu, "pass", (r, &seq), &out, (0, m))?;
+            let out = launch::<A>(gpu, card, &mut seq, (&x, 0, m, 0), unl)?;
+            ok &= compare::<A>(gpu, "pass", (r, &seq), &out, (0, m))?;
             if m == TOKENS {
                 let s = gpu.stream();
                 whole = Some((out, seq.state.to_host_vec(s)?, seq.ring.to_host_vec(s)?));
             } else if m == 4 {
                 // Four one-token calls chained: the 4-token call bit for bit.
-                let mut one = Seq::new(gpu)?;
+                let mut one = Seq::new::<A>(gpu)?;
                 let mut cat = Outs {
                     qkv: vec![],
                     beta: vec![],
@@ -602,7 +663,7 @@ mod gate {
                 let mut chain = Vec::new();
                 for t in 0..4 {
                     let xt = upload(t, t + 1)?;
-                    let o1 = launch(gpu, card, &mut one, (&xt, t, 1, 0), unl)?;
+                    let o1 = launch::<A>(gpu, card, &mut one, (&xt, t, 1, 0), unl)?;
                     cat.o.extend(o1.o);
                     cat.y.extend(o1.y);
                     chain.extend(one.state.to_host_vec(s)?);
@@ -615,9 +676,13 @@ mod gate {
                     &seq.state.to_host_vec(s)?,
                 );
                 // The same call keeping three row states (a verify of four rows).
-                let mut kept = Seq::new(gpu)?;
-                let ko = launch(gpu, card, &mut kept, (&x, 0, m, 3), unl)?;
-                ok &= bits("rows row states", &ko.rows, &chain[..3 * SHAPE.state_len()]);
+                let mut kept = Seq::new::<A>(gpu)?;
+                let ko = launch::<A>(gpu, card, &mut kept, (&x, 0, m, 3), unl)?;
+                ok &= bits(
+                    "rows row states",
+                    &ko.rows,
+                    &chain[..3 * A::SHAPE.state_len()],
+                );
                 ok &= bits("rows o", &ko.o, &out.o);
                 ok &= bits("rows y", &ko.y, &out.y);
                 ok &= bits(
@@ -628,7 +693,7 @@ mod gate {
             }
         }
         let (whole, state300, ring300) = whole.ok_or("no 300-token call")?;
-        let mut seq = Seq::new(gpu)?;
+        let mut seq = Seq::new::<A>(gpu)?;
         let mut cat = Outs {
             qkv: vec![],
             beta: vec![],
@@ -640,8 +705,8 @@ mod gate {
         let mut t0 = 0;
         for m in [7usize, 100, 1, 192] {
             let x = upload(t0, t0 + m)?;
-            let out = launch(gpu, card, &mut seq, (&x, t0, m, 0), unl)?;
-            ok &= compare(gpu, "split", (r, &seq), &out, (t0, t0 + m))?;
+            let out = launch::<A>(gpu, card, &mut seq, (&x, t0, m, 0), unl)?;
+            ok &= compare::<A>(gpu, "split", (r, &seq), &out, (t0, t0 + m))?;
             cat.qkv.extend(out.qkv);
             cat.beta.extend(out.beta);
             cat.decay.extend(out.decay);
@@ -664,11 +729,11 @@ mod gate {
         // Calls too short for the staged recurrence: `gdp_delta` over every token.
         const SHORT: usize = 20;
         const { assert!(SHORT < gdp_bulk::MIN_TOKENS && TOKENS.is_multiple_of(SHORT)) };
-        let mut seq = Seq::new(gpu)?;
+        let mut seq = Seq::new::<A>(gpu)?;
         let (mut o, mut y) = (vec![], vec![]);
         for t0 in (0..TOKENS).step_by(SHORT) {
             let x = upload(t0, t0 + SHORT)?;
-            let out = launch(gpu, card, &mut seq, (&x, t0, SHORT, 0), unl)?;
+            let out = launch::<A>(gpu, card, &mut seq, (&x, t0, SHORT, 0), unl)?;
             o.extend(out.o);
             y.extend(out.y);
         }
@@ -718,26 +783,26 @@ mod gate {
     }
 
     /// Clause 3: the layer through the card's own projections (module doc).
-    fn sublayer(
+    fn sublayer<A: Arm>(
         gpu: &Gpu,
         card: &Card,
         (s, r): (&Synth, &Reference),
         dir: &Path,
     ) -> Result<bool, GateError> {
-        let width = SHAPE.row_width();
-        let out_w = SHAPE.out_width();
-        let joined = s.joined_rows();
+        let width = A::SHAPE.row_width();
+        let out_w = A::SHAPE.out_width();
+        let joined = s.joined_rows::<A>();
         let wo_rows: Vec<&[f32]> = s.wo.chunks_exact(out_w).collect();
         let decls = vec![
             (
                 W_IN.to_string(),
-                vec![DIM as u64, width as u64],
+                vec![A::DIM as u64, width as u64],
                 GgmlType::BF16,
                 bf16_bytes(&joined),
             ),
             (
                 W_OUT.to_string(),
-                vec![out_w as u64, DIM as u64],
+                vec![out_w as u64, A::DIM as u64],
                 GgmlType::BF16,
                 bf16_bytes(&wo_rows),
             ),
@@ -746,21 +811,21 @@ mod gate {
         write_gguf(&path, &[], &decls)?;
         let split = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let w = load_placed(gpu, &split)?;
-        site::site(&w, WHAT, W_IN, (width, DIM), SiteTy::Bf16)?;
-        site::site(&w, WHAT, W_OUT, (DIM, out_w), SiteTy::Bf16)?;
+        site::site(&w, WHAT, W_IN, (width, A::DIM), SiteTy::Bf16)?;
+        site::site(&w, WHAT, W_OUT, (A::DIM, out_w), SiteTy::Bf16)?;
         let g32 = Gemm32Kernels::load(gpu.context())?;
         let stream = gpu.stream();
         let unl = gpu.unlabelled_sink();
-        let mut seq = Seq::new(gpu)?;
+        let mut seq = Seq::new::<A>(gpu)?;
         let mut got: Vec<f32> = Vec::new();
         let mut t0 = 0;
         for m in [1usize, 1, 1, 1, 1, 1, 1, 1, 4] {
-            let x = DeviceBuffer::from_host(stream, rows(&s.x, DIM, t0, t0 + m))?;
+            let x = DeviceBuffer::from_host(stream, rows(&s.x, A::DIM, t0, t0 + m))?;
             let mut proj = DeviceBuffer::from_host(stream, &vec![f32::NAN; m * width])?;
             site::gemv(gpu, &g32, (SiteTy::Bf16, &w, W_IN), &x, m, &mut proj)?;
-            let out = launch(gpu, card, &mut seq, (&proj, t0, m, 0), unl)?;
+            let out = launch::<A>(gpu, card, &mut seq, (&proj, t0, m, 0), unl)?;
             let yn = DeviceBuffer::from_host(stream, &out.y)?;
-            let mut y = DeviceBuffer::from_host(stream, &vec![f32::NAN; m * DIM])?;
+            let mut y = DeviceBuffer::from_host(stream, &vec![f32::NAN; m * A::DIM])?;
             site::gemv(gpu, &g32, (SiteTy::Bf16, &w, W_OUT), &yn, m, &mut y)?;
             stream.synchronize()?;
             got.extend(y.to_host_vec(stream)?);
@@ -769,20 +834,20 @@ mod gate {
         Ok(judge(
             "sublayer.y 8 steps + 4",
             &got,
-            rows(&r.taps.y, DIM, 0, t0),
+            rows(&r.taps.y, A::DIM, 0, t0),
             SUBLAYER_BAND,
         ))
     }
 
     /// Clause 4: a planted fault, with layer 7's sink (module doc), in a launch of `m` tokens.
-    fn faults(gpu: &Gpu, card: &Card, proj: &[f32], m: usize) -> Result<bool, GateError> {
+    fn faults<A: Arm>(gpu: &Gpu, card: &Card, proj: &[f32], m: usize) -> Result<bool, GateError> {
         const LAYER: u32 = 7;
-        let width = SHAPE.row_width();
+        let width = A::SHAPE.row_width();
         let sink = gpu.layer_sink(LAYER as usize)?;
         let stream = gpu.stream();
         let (t_bad, h_bad) = (m - 2, 5usize);
         let mut ok = true;
-        let gates = SHAPE.channels() + SHAPE.out_width();
+        let gates = A::SHAPE.channels() + A::SHAPE.out_width();
         // The sites each planted value reaches: a NaN decay is the conv's input, its decay the
         // delta's (that head's o from the token on) and that o the gate's mean, so all three
         // raise, the conv's first.
@@ -794,12 +859,12 @@ mod gate {
         for (what, at, sites) in [
             (
                 "nan decay logit",
-                t_bad * width + gates + SHAPE.betas() + h_bad,
+                t_bad * width + gates + A::SHAPE.betas() + h_bad,
                 &reach_decay[..],
             ),
             (
                 "nan z",
-                t_bad * width + SHAPE.channels() + h_bad * GDP_V + 9,
+                t_bad * width + A::SHAPE.channels() + h_bad * GDP_V + 9,
                 &[FaultSite::LinearGate][..],
             ),
             (
@@ -810,20 +875,20 @@ mod gate {
         ] {
             let before = gpu.take_fault()?;
             let mut x = rows(proj, width, 0, m).to_vec();
-            let mut seq = Seq::new(gpu)?;
+            let mut seq = Seq::new::<A>(gpu)?;
             if at == usize::MAX {
                 seq.lane = DeviceBuffer::from_host(stream, &[1u32])?;
             } else {
                 x[at] = f32::NAN;
             }
             let x_dev = DeviceBuffer::from_host(stream, &x)?;
-            let out = launch(gpu, card, &mut seq, (&x_dev, 0, m, 0), sink)?;
+            let out = launch::<A>(gpu, card, &mut seq, (&x_dev, 0, m, 0), sink)?;
             let word = gpu.take_fault()?;
             let after = gpu.fault()?;
             let hit = match sites[0] {
-                FaultSite::LinearConv => out.decay[t_bad * SHAPE.heads + h_bad].is_nan(),
+                FaultSite::LinearConv => out.decay[t_bad * A::SHAPE.heads + h_bad].is_nan(),
                 FaultSite::LinearGate => {
-                    let row = t_bad * SHAPE.out_width() + h_bad * GDP_V;
+                    let row = t_bad * A::SHAPE.out_width() + h_bad * GDP_V;
                     out.y[row..row + GDP_V].iter().all(|v| !v.is_finite())
                 }
                 _ => true,
@@ -841,14 +906,14 @@ mod gate {
     }
 
     /// Clause 5: each launcher refusal by name (module doc).
-    fn refusals(gpu: &Gpu, card: &Card, proj: &[f32]) -> Result<bool, GateError> {
+    fn refusals<A: Arm>(gpu: &Gpu, card: &Card, proj: &[f32]) -> Result<bool, GateError> {
         let stream = gpu.stream();
-        let width = SHAPE.row_width();
+        let width = A::SHAPE.row_width();
         let x = DeviceBuffer::from_host(stream, rows(proj, width, 0, 1))?;
         let mut ok = true;
         let wide = GdpShape {
             v_dim: 128,
-            ..SHAPE
+            ..A::SHAPE
         };
         // Which launcher owns the check. Only the owners are called, so a refused call launches
         // nothing and leaves the fault word clean.
@@ -873,7 +938,7 @@ mod gate {
         // One field differs from a call the launchers take, and that launcher refuses by name.
         let ok_call = Refusal {
             what: "",
-            shape: SHAPE,
+            shape: A::SHAPE,
             pitch: width,
             lanes: 1,
             floor: None,
@@ -936,15 +1001,15 @@ mod gate {
             owner,
         } in cases
         {
-            let mut seq = Seq::new(gpu)?;
+            let mut seq = Seq::new::<A>(gpu)?;
             let nan = |n: usize| DeviceBuffer::from_host(stream, &vec![f32::NAN; n.max(1)]);
             let (mut qkv, mut beta, mut decay) = (
-                nan(SHAPE.channels())?,
-                nan(SHAPE.betas())?,
-                nan(SHAPE.heads)?,
+                nan(A::SHAPE.channels())?,
+                nan(A::SHAPE.betas())?,
+                nan(A::SHAPE.heads)?,
             );
-            let (mut o, mut y) = (nan(SHAPE.out_width())?, nan(SHAPE.out_width())?);
-            let mut rows_dev = nan(keep * SHAPE.state_len())?;
+            let (mut o, mut y) = (nan(A::SHAPE.out_width())?, nan(A::SHAPE.out_width())?);
+            let mut rows_dev = nan(keep * A::SHAPE.state_len())?;
             let pos = DeviceBuffer::from_host(stream, &[0u32])?;
             let conv = (owner != Owner::Delta).then(|| {
                 card.k.enqueue_conv_prep(
@@ -979,7 +1044,7 @@ mod gate {
                         x: &x,
                         pitch,
                         gain: &card.gain,
-                        eps: GEOM.norm_eps,
+                        eps: A::GEOM.norm_eps,
                         lane: &seq.lane,
                         lane_at: 0,
                         lanes,
@@ -1013,14 +1078,14 @@ mod gate {
         Ok(ok && clean)
     }
 
-    pub fn run() -> Result<(), GateError> {
-        bloomery_levers::at_main(&[])?;
-        let gpu = Gpu::new()?;
-        println!("gdp device={}", gpu.device_name()?);
-        let synth = Synth::new();
-        let layer = Layer::new(gdp::check(GEOM)?, synth.weights())?;
+    /// The passes and the placed sublayer of one release's shape; the Nano's also runs the faults and the refusals, which
+    /// no width enters.
+    fn arm<A: Arm>(gpu: &Gpu, nano: bool) -> Result<bool, GateError> {
+        println!("gdp arm={}", A::NAME);
+        let synth = Synth::new::<A>();
+        let layer = Layer::new(gdp::check(A::GEOM)?, synth.weights())?;
         let reference = Reference::run(&layer, &synth.x)?;
-        let proj = joined_projection(&synth);
+        let proj = joined_projection::<A>(&synth);
         let stream = gpu.stream();
         let card = Card {
             k: GdpKernels::load(gpu.context())?,
@@ -1029,18 +1094,31 @@ mod gate {
             ssm_a: DeviceBuffer::from_host(stream, &synth.ssm_a())?,
             gain: DeviceBuffer::from_host(stream, &synth.o_norm)?,
         };
-        let mut ok = passes(&gpu, &card, &reference, &proj)?;
-        let dir = std::env::temp_dir().join(format!("bloomery-gdp-{}", std::process::id()));
+        let mut ok = passes::<A>(gpu, &card, &reference, &proj)?;
+        let dir =
+            std::env::temp_dir().join(format!("bloomery-gdp-{}-{}", A::NAME, std::process::id()));
         std::fs::create_dir_all(&dir)?;
-        let sub = sublayer(&gpu, &card, (&synth, &reference), &dir);
+        let sub = sublayer::<A>(gpu, &card, (&synth, &reference), &dir);
         let cleanup = std::fs::remove_dir_all(&dir).map_err(|e| format!("cleanup: {e}"));
         ok &= sub?;
         cleanup?;
-        // The token-major kernels, and the batch's own (`gdp_delta_bulk`, `gdp_norm_bulk`).
-        for m in [4, 40] {
-            ok &= faults(&gpu, &card, &proj, m)?;
+        if nano {
+            // The token-major kernels, and the batch's own (`gdp_delta_bulk`, `gdp_norm_bulk`).
+            for m in [4, 40] {
+                ok &= faults::<A>(gpu, &card, &proj, m)?;
+            }
+            ok &= refusals::<A>(gpu, &card, &proj)?;
         }
-        ok &= refusals(&gpu, &card, &proj)?;
+        println!("gdp arm={} {}", A::NAME, verdict(ok));
+        Ok(ok)
+    }
+
+    pub fn run() -> Result<(), GateError> {
+        bloomery_levers::at_main(&[])?;
+        let gpu = Gpu::new()?;
+        println!("gdp device={}", gpu.device_name()?);
+        let mut ok = arm::<Nano>(&gpu, true)?;
+        ok &= arm::<Flash>(&gpu, false)?;
         ok &= no_local_depot(&[
             "gdp_conv_prep",
             "gdp_delta",

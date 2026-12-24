@@ -27,6 +27,11 @@
 //! - `bulk_<arm>_shape`: the cut's one `E` block lends alone, and `c1` runs [`BULK_ARMS`]' two passes: the case where a
 //!   pass's first copies follow its last ones in the call's order with no other block between, so a feed that reads on
 //!   past its pass takes the next pass's copies (a device fault in block 3).
+//! - `bulk_tight_*`, the clauses of an arm, on a load of its own of [`TIGHT_CARD_EXPERTS`]: [`TIGHT_CHUNKS`] chunks a pass
+//!   asked of it with copies of [`TIGHT_PART`] experts, narrowed to what its experts lend ([`Body::fit_bulk`]), so chunks
+//!   drop and the block's experts pass as many copies as the ring's three hold in turns. Mutant: a copy's places counted
+//!   over the block's lent experts modulo the family's copy size, not from the copy's start, which only small copies
+//!   show.
 //! - `bulk_unset_says_why`, on that load, whose one lending block cannot lend the family's own pass its room: the lever unset
 //!   ([`Body::arm_bulk`] of `None`) makes no buffers, lends nothing and says so with the reason, and the prompt reads the small
 //!   passes' rows bit for bit; `on` is refused by name with the same reason, and `off` says it was set.
@@ -130,6 +135,12 @@ mod gate {
     const BULK_IDS: usize = 2 * BULK_ROWS + 40;
     /// The arms: chunks a pass, and the passes they make of [`BULK_IDS`].
     const BULK_ARMS: [(&str, (usize, usize)); 2] = [("c1", (1, 2)), ("c2", (2, 1))];
+    /// The tight arm's card experts, whose upper halves lend about 160 MB of the block's stacks. [derived]
+    const TIGHT_CARD_EXPERTS: u64 = 96;
+    /// The chunks a pass the tight arm asks for, more than its experts lend room to.
+    const TIGHT_CHUNKS: usize = 8;
+    /// The experts of the tight arm's copies, far under [`TIGHT_CARD_EXPERTS`]'s lent half so the ring turns over.
+    const TIGHT_PART: usize = 4;
     /// The logits of a bulk prompt against the small passes', max |delta|. PIN(2026-12-22): twice 0.116, the largest the same
     /// cut's one-step walk moves over 15 lengths of 32 to 428 ids when its GDP projections go from BF16 to MXFP8
     /// activations: the two ways part by which rows share a scale, in the experts' activations and in those projections'.
@@ -484,32 +495,38 @@ mod gate {
         }
     }
 
-    /// Clause `bulk_<arm>_matches_units` (module doc) on `m`, its bulk prompt off again after.
+    /// Clause `bulk_<arm>_matches_units` (module doc) on `m`, its bulk prompt off again after: `chunks` chunks a pass
+    /// asked, with copies of `part` experts where given, which the card's experts narrow to fewer, and `passes` passes.
     fn bulk_matches_units(
         ck: &mut Checks,
         m: &mut GpuModel<Body>,
         ids: &[u32],
-        (arm, (chunks, passes)): (&str, (usize, usize)),
+        (arm, chunks, part, passes): (&str, usize, Option<usize>, usize),
     ) -> Result<(), GateError> {
-        let limits = bulk_limits(chunks);
-        let runs = runtime::bulk::passes(ids.len(), &limits).len();
+        let asked = bulk_limits(chunks);
         let lenders = m.body(NAME)?.hosted_blocks();
-        ck.line(
-            &format!("bulk_{arm}_shape"),
-            runs == passes && lenders.len() == 1,
-            &format!("{runs} passes (want {passes}); lending blocks {lenders:?}"),
-        );
         if m.body(NAME)?.bulk_bytes() != (0, 0) {
             return Err(
                 format!("{NAME}: {arm}: the bulk prompt is armed before the units' walk").into(),
             );
         }
         let units = walk(m, ids, None)?;
-        {
+        let armed = {
             let (gpu, w, body) = m.body_parts(NAME)?;
-            body.set_bulk(gpu, w, Some(limits))?
-                .map_err(|why| format!("the bulk prompt's buffers: {why}"))?;
-        }
+            body.fit_bulk(gpu, w, asked, part)?
+                .map_err(|why| format!("the bulk prompt's buffers: {why}"))?
+        };
+        let runs = runtime::bulk::passes(ids.len(), &armed).len();
+        ck.line(
+            &format!("bulk_{arm}_shape"),
+            runs == passes
+                && lenders.len() == 1
+                && (armed.pass_rows < asked.pass_rows) == part.is_some(),
+            &format!(
+                "{runs} passes (want {passes}) of {} rows of {} asked; lending blocks {lenders:?}",
+                armed.pass_rows, asked.pass_rows
+            ),
+        );
         let bulk = walk(m, ids, Some(&units.0[..STEPS]));
         let stats = {
             let (gpu, w, body) = m.body_parts(NAME)?;
@@ -611,8 +628,8 @@ mod gate {
                 // Refused by name, as asked.
                 let _ = body.set_bulk(gpu, w, None)?;
             }
-            for arm in BULK_ARMS {
-                bulk_matches_units(&mut ck, &mut m, &ids, arm)?;
+            for (arm, (chunks, passes)) in BULK_ARMS {
+                bulk_matches_units(&mut ck, &mut m, &ids, (arm, chunks, None, passes))?;
             }
             bulk_unset_says_why(&mut ck, &mut m, &ids)?;
             bulk_floor_is_units(&mut ck, &mut m, &ids)?;
@@ -620,6 +637,10 @@ mod gate {
             drop(m);
             let mut m = open(folder, BULK_CARD_EXPERTS, RESIDENT)?;
             bulk_two_slots(&mut ck, &mut m, &ids)?;
+            drop(m);
+            let mut m = open(folder, TIGHT_CARD_EXPERTS, RESIDENT)?;
+            let tight = ("tight", TIGHT_CHUNKS, Some(TIGHT_PART), 1);
+            bulk_matches_units(&mut ck, &mut m, &ids, tight)?;
         }
 
         let path: PathBuf =

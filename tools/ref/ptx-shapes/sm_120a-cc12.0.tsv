@@ -259,6 +259,9 @@ generate_ds41 gap_coop 0 0
 generate_ds41 gap_coop_sync 0 0
 generate_ds41 gap_plain 0 0
 generate_ds41 gate_up_nvfp4_mma 0 0
+# PIN(2026-12-24): gate_up_nvfp4_mma_dense and gated_join_rms_nvfp4_32 (crates/gpu/src/gemm/nvfp4mma.rs) at 0/0 [measured: gate-ptx-spill's check of generate_ds41 on the RTX 5090 at cc 12.0; ptxas 13.3.73 sm_120a: 128 registers and 41,984 B shared at two blocks an SM, and 64 registers with a row of K floats shared].
+generate_ds41 gate_up_nvfp4_mma_dense 0 0
+generate_ds41 gated_join_rms_nvfp4_32 0 0
 generate_ds41 gate_up_swiglu_q3k 0 0
 generate_ds41 gather_pairs 0 0
 generate_ds41 gdn_carry_keep 0 0

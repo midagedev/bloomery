@@ -642,6 +642,20 @@ impl Identity {
         self
     }
 
+    /// The identity of a load whose engine runs these files under a config that says `word`, which their bytes do
+    /// not (a tensor type the config names): a state of the config's other setting is another model's. The digest
+    /// becomes sha256 over a domain tag, the digest and the word, so a load with no word keeps the files' own.
+    #[must_use]
+    pub fn with_config(mut self, word: &str) -> Identity {
+        let mut sha = Sha256::new();
+        sha.update(b"bloomery-model-config-v1");
+        sha.update(len64(self.digest.len()).to_le_bytes());
+        sha.update(self.digest.as_bytes());
+        sha.update(word.as_bytes());
+        self.digest = format!("sha256:{}", hex(&sha.finalize()));
+        self
+    }
+
     /// The fields in which this file identity differs from `server`'s, in the order family, arch, quant,
     /// n_vocab, state_format, digest, ctx ([`Identity::ctx_grows`]), then the encoder's; empty when they agree. `media` is whether any
     /// entry of the file holds an image: then the file must name its encoder ([`Encoder`]) and the server's

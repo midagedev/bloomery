@@ -279,10 +279,10 @@ Read stdout line by line. Every line has `"schema":"bloomery.event/1"`; refuse a
 | `{"event":"pick",...}` | a start by name chose a file: the pick block above |
 | `{"event":"bound","url":"http://H:P","phase":"loading"}` | the port is bound and answers 503 `loading` |
 | `{"event":"plan","place":"a","tiers":[...]}` | once, after the plan and before `ready`: where the load puts the weights (below); a seat whose plan states no tiers prints none |
-| `{"event":"ready","url":"http://H:P","model":...,"ctx":...,"slots":...,"place":...}` | requests are served: send them now; `model` is the name the server answers to, and `/v1/models` lists it |
+| `{"event":"ready","url":"http://H:P","model":...,"ctx":...,"slots":...,"place":...,"host_resident_pct":...}` | requests are served: send them now; `model` is the name the server answers to, and `/v1/models` lists it; `host_resident_pct` is the share of the host tier's part of the model the page cache held once the cards were loaded, in whole percent (`null` with no host tier, or where the server cannot tell) |
 | `{"event":"error","exit":N,"code":"...","message":"...","hint":"...","next":[[...]],"need":N,"room":N,"short":N,"ctx_fits":N}` | before every non-zero exit; the last four keys only for a `no-fit` that is a lack of room, one refusal's figures (below), and `ctx_fits` only where a smaller context holds |
 | `{"event":"cache_restored","ok":true,"found":true,"entries":N,"tokens":T,"bytes":B,"age_s":S,"ms":M}` | with `--slot-save-path`, before `ready`: the cache the last stop kept is back, and how many seconds ago the file was written (`found:false` when there is no file yet; `ok:false` with `code` and `message` when the file was refused or could not be looked for, and the cache starts empty) |
-| `{"event":"cache_kept","ok":true,"file":"restart.bcache","entries":N,"tokens":T,"bytes":B,"file_bytes":F,"ms":M,"replaced":[...],"renamed":[...],"left_out":[...]}` | once at an orderly stop with `--slot-save-path`, before `stopped`: what was written, what a slot's later state replaced, what was kept under a new name, what did not fit `--cache-ram` (`ok:false` with `code` and `message` when nothing was kept and why: `engine_busy` for a stop that came inside a long engine call, `save_timeout` for a save past its 60 s bound; the file of the stop before stays) |
+| `{"event":"cache_kept","ok":true,"file":"restart-ID.bcache","entries":N,"tokens":T,"bytes":B,"file_bytes":F,"ms":M,"replaced":[...],"renamed":[...],"left_out":[...]}` | once at an orderly stop with `--slot-save-path`, before `stopped`: what was written, what a slot's later state replaced, what was kept under a new name, what did not fit `--cache-ram` (`ok:false` with `code` and `message` when nothing was kept and why: `engine_busy` for a stop that came inside a long engine call, `save_timeout` for a save past its 60 s bound; the file of the stop before stays) |
 | `{"event":"stopped","cause":"...","exit":N}` | the server ended, or a stop request ended its start |
 
 A start by name whose target asks one row (`--model NAME:VARIANT`, or a name with one automatic row) runs no plan child
@@ -308,13 +308,13 @@ Until `ready`, every route answers 503, and `GET /health` says where the start i
 `phase` is `fetch` (the download, with `bytes_done` of `bytes_total`), `plan` or `load`. A start reports them in the
 order `plan` (the pick), `fetch` (0 of 0 when the files are cached), `plan` (the fit check of the resolved file) and
 `load`, so `plan` comes twice. In `load`, `bytes_done` and
-`bytes_total` are the loader's own count of the weights it uploads to the cards (a count it keeps as each piece lands,
-not a clock's estimate), `bytes_done` never past `bytes_total`, and `"step"` names what the load does now: `weights`
-(the upload, which the bytes count), `kv` (the KV cache and the buffers beside it are allocated) or `graphs` (the
+`bytes_total` are the loader's own count of the weights it uploads to the cards and of the pages the host tier reads
+into memory (a count it keeps as each piece lands, not a clock's estimate), `bytes_done` never past `bytes_total`, and
+`"step"` names what the load does now: `weights` (the upload and the host tier's read, which the bytes count), `kv` (the KV cache and the buffers beside it are allocated) or `graphs` (the
 step's graphs are captured); an allocation has no progress, so `bytes_done` stays at `bytes_total` through `kv` and
 `graphs`. The figures start from 0 when the phase becomes `load`. `bytes_total` is what the loads that began so far
 place, so a model that loads in several rounds grows it once, and `step` returns to `weights`, as each round begins. A
-load whose weights stay on the host or the NVMe tier (not uploaded) counts only what it uploads. After `ready`, `/health` is 200
+load does not count the weights that stay on the NVMe tier, neither uploaded nor read in. After `ready`, `/health` is 200
 `{"status":"ok","slots_idle":N,"slots_processing":M}` while a slot is free, and 200 `{"status":"no slot available",...}`
 while a request holds every slot (503 under `/health?fail_on_no_slot`); both servers answer so.
 

@@ -111,8 +111,8 @@ mod gate {
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_gates::{GateError, verdict};
     use bloomery_gpu_glimmer::{
-        GlimmerBody, GlimmerModel, PASS_ROWS, PrefillMode, VERIFY_ROWS, attach_pass,
-        prefill_inputs, set_prompt_arms, set_rows_exact,
+        DenseArm, GlimmerBody, GlimmerModel, PassShape, VERIFY_ROWS, attach_pass_shaped,
+        prefill_inputs_shaped, set_pass_dense, set_prompt_arms, set_rows_exact,
     };
     use gguf::Split;
     use model::arch::glimmer::place::{PlanInputs, plan_inputs};
@@ -299,15 +299,30 @@ mod gate {
         let vocab = inputs.spec.vocab;
         let mut inputs = inputs;
         inputs.room = (PLAN_ROOM, HostRead::Given);
-        let inputs = prefill_inputs(inputs, PrefillMode::Batch, PASS_ROWS)?;
+        // The served unit and arms on a load that also holds the split launches' rows: the twin (`exact`) runs the step's arms,
+        // which write a whole unit's gate and up rows. A load made for the fused launch alone is `gate_glimmer_body`'s
+        // `wide_unit_*_fused`.
+        let served = PassShape::served(&inputs, None, None)?;
+        let shape = PassShape {
+            dense: DenseArm::Split,
+            ..served
+        };
+        let inputs = prefill_inputs_shaped(inputs, shape)?;
         gate_card::init()?;
         let mut machine = gate_card::plan_gate(inputs.model.layers);
         workstation::token_on_stage(&mut machine);
         let place = PlanLevers::from_levers(&levers)?;
         let plan = inputs.plan(&machine, ctx as u64, &place)?;
         let mut m = GlimmerBody::open_placed(model, &plan, &inputs, 0, levers.host())?;
-        attach_pass(&mut m, &inputs)?;
-        set_prompt_arms(&mut m, None, None)?; // the arms a load serves
+        attach_pass_shaped(&mut m, &inputs, shape)?;
+        set_prompt_arms(&mut m, None, None, None)?; // the arms a load serves
+        set_pass_dense(&mut m, served.dense)?;
+        println!(
+            "pass: {} rows a unit, {:?}, {:?}",
+            served.rows,
+            served.dense,
+            m.body(NAME)?.pass().map(|p| p.shape())
+        );
         m.set_mode(StepMode::Graph);
         m.capture_step()?;
         Ok((m, vocab))
@@ -504,12 +519,17 @@ mod gate {
     /// `dflash2_head`: the last block's head logits against a host twin. The twin reads the head's own normed rows (so a head
     /// fed other rows than its norm's is caught) and decodes the target's output rows from the resident matrix on the host
     /// (Q4_K by the GGUF reader's rule, NVFP4 by `dflash2_open`'s decode, the one the NVFP4 folder's embedding takes, so a
-    /// fault in that decode is caught too). Each row's argmax and [`HEAD_IDS`] ids spread over the vocabulary are scored.
+    /// fault in that decode is caught too). Each row's argmax and [`HEAD_IDS`] ids spread over the ones the head scored are held.
     fn head_twin(
         target: &GlimmerModel,
         draft: &mut dflash2_open::Dflash2Draft,
     ) -> Result<bool, GateError> {
-        let (normed, logits, m) = draft.head_to_host()?;
+        let app::dspark::HeadRead {
+            normed,
+            logits,
+            ids: scored,
+            rows: m,
+        } = draft.head_to_host()?;
         target.gpu().context().bind_to_thread()?;
         let name = model::arch::names::output();
         let w = target
@@ -517,19 +537,21 @@ mod gate {
             .get(&name)
             .ok_or_else(|| format!("dflash2_head: the target holds no {name}"))?;
         let hidden = normed.len() / m;
-        let vocab = logits.len() / m;
-        let mut ids: Vec<usize> = (0..HEAD_IDS).map(|i| i * (vocab / HEAD_IDS) + 7).collect();
+        let n = scored.len();
+        // Rows of the logits: some spread over what the head scored, and each column's largest.
+        let mut at: Vec<usize> = (0..HEAD_IDS).map(|i| i * (n / HEAD_IDS) + 7).collect();
         for c in 0..m {
-            let top = (0..vocab)
+            let top = (0..n)
                 .max_by(|&a, &b| logits[a * m + c].total_cmp(&logits[b * m + c]))
                 .unwrap_or(0);
-            ids.push(top);
+            at.push(top);
         }
-        ids.sort_unstable();
-        ids.dedup();
+        at.sort_unstable();
+        at.dedup();
+        let ids: Vec<usize> = at.iter().map(|&v| scored[v] as usize).collect();
         let rows = dflash2_open::host_rows(target, w, &ids, hidden)?;
         let (mut num, mut den) = (0.0f64, 0.0f64);
-        for (j, &id) in ids.iter().enumerate() {
+        for (j, &v) in at.iter().enumerate() {
             let row = &rows[j * hidden..][..hidden];
             for c in 0..m {
                 let x = &normed[c * hidden..][..hidden];
@@ -538,7 +560,7 @@ mod gate {
                     .zip(row)
                     .map(|(&a, &b)| f64::from(a) * f64::from(b))
                     .sum();
-                let got = f64::from(logits[id * m + c]);
+                let got = f64::from(logits[v * m + c]);
                 num += (got - want).powi(2);
                 den += want.powi(2);
             }
@@ -546,7 +568,7 @@ mod gate {
         let dist = (num / den.max(f64::MIN_POSITIVE)).sqrt();
         let held = dist < HEAD_BAND;
         println!(
-            "dflash2_head: {} ids x {m} rows against the host twin, distance {dist:.3e} (band {HEAD_BAND:.0e}) {}",
+            "dflash2_head: {} ids of {n} scored x {m} rows against the host twin, distance {dist:.3e} (band {HEAD_BAND:.0e}) {}",
             ids.len(),
             verdict(held)
         );
@@ -558,6 +580,10 @@ mod gate {
         d: D,
         propose: Duration,
         calls: usize,
+        /// Whether the draft hears of a verify only once it is read, so its append waits for the kept rows.
+        late: bool,
+        /// Every proposal's ids, in turn.
+        proposed: Vec<u32>,
     }
 
     impl<D: Draft<Seat>> Draft<Seat> for Timed<D> {
@@ -583,6 +609,8 @@ mod gate {
             let n = self.d.propose(t, last, out);
             self.propose += at.elapsed();
             self.calls += 1;
+            self.proposed
+                .extend(out.iter().take(*n.as_ref().unwrap_or(&0)));
             n
         }
 
@@ -597,11 +625,20 @@ mod gate {
             let n = self.d.propose_p(t, last, out, p);
             self.propose += at.elapsed();
             self.calls += 1;
+            self.proposed
+                .extend(out.iter().take(*n.as_ref().unwrap_or(&0)));
             n
         }
 
         fn unproposed(&mut self) {
             self.d.unproposed();
+        }
+
+        fn launched(&mut self, t: &mut Seat, rows: usize) -> Result<(), SessionError> {
+            match self.late {
+                true => Ok(()),
+                false => self.d.launched(t, rows),
+            }
         }
 
         fn accept(
@@ -720,6 +757,8 @@ mod gate {
             d: spark,
             propose: Duration::ZERO,
             calls: 0,
+            late: false,
+            proposed: Vec::new(),
         };
         let mut spec =
             seat.with_draft::<Timed<dflash2_open::Dflash2Draft>, VERIFY_ROWS>(timed, &mut Quiet)?;
@@ -736,6 +775,23 @@ mod gate {
             verdict(kept)
         );
         ok &= kept;
+        // The rows appended behind the verify and cut, against the kept rows appended once they are known: one context, so one
+        // list of proposals.
+        let early = std::mem::take(&mut spec.draft_mut().proposed);
+        spec.draft_mut().late = true;
+        let run = drafted(&mut spec, seat, prompt, n)?;
+        spec.draft_mut().late = false;
+        let late = std::mem::take(&mut spec.draft_mut().proposed);
+        let first = early.iter().zip(&late).position(|(a, b)| a != b);
+        let held = early == late;
+        println!(
+            "dflash2_early: {} proposed ids early, {} late over {} passes, first difference {first:?} {}",
+            early.len(),
+            late.len(),
+            run.passes,
+            verdict(held)
+        );
+        ok &= held;
         // The served arms: the same run, its agreement with the plain ids printed, the floor kept, and the timings below.
         exact(seat, false)?;
         spec.draft_mut().propose = Duration::ZERO;

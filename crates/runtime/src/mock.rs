@@ -299,6 +299,16 @@ impl Verify for Mock {
         self.verified(rows)
     }
 
+    fn verify_behind<const M: usize>(
+        &mut self,
+        rows: [u32; M],
+        behind: &mut dyn FnMut(&mut Self) -> Result<(), MockError>,
+    ) -> Result<[u32; M], MockError> {
+        let ids = self.verified(rows)?;
+        behind(self)?;
+        Ok(ids)
+    }
+
     fn verify_wide<const M: usize>(&mut self, rows: [u32; M]) -> Result<[u32; M], MockError> {
         self.verified(rows)
     }

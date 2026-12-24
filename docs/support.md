@@ -47,7 +47,7 @@ table without reading a model.
 | Hy4-Flash (`--model hy4`) | yes | yes | no [13] | yes | yes | yes | yes | yes | n/a [1] | no [7] | no [8] | n/a [11] |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | yes | yes | no [13] | yes | yes | yes | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
 | GLM-5.4 (`--model glmloop`) | yes | yes | no [13] | no [2] | no [19] | no [6] | yes | no [4] | no [20] | no [7] | no [8] | n/a [11] |
-| Mistral 5 Nano (`--model mistral5`) | yes | yes | no [21] | yes | yes | yes | yes | no [22] | yes | n/a [23] | no [24] | yes |
+| Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes | no [21] | yes | yes | yes | yes | no [22] | yes | n/a [23] | no [24] | yes |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | yes | no [13] | yes | yes | yes | yes | yes | n/a [1] | yes | yes | yes |
 | Amazon Ergo (`--model ergo`) | yes | yes | no [13] | no [2] | no [25] | no [6] | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
 | Muse Glimmer 1.5 30B (`--model glimmer`) | no [26] | no [27] | no [28] | no [29] | n/a [30] | n/a [31] | yes | no [32] | n/a [1] | yes | yes | yes |
@@ -80,7 +80,7 @@ table without reading a model.
 | Hy4-Flash (`--model hy4`) | no [48] | yes | no [44] | no [45] | yes | yes |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | no [48] | yes | no [44] | no [45] | yes | n/a [46] |
 | GLM-5.4 (`--model glmloop`) | no [48] | yes | no [44] | no [45] | yes | n/a [46] |
-| Mistral 5 Nano (`--model mistral5`) | yes | yes | yes | yes | yes | n/a [46] |
+| Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes | yes | yes | yes | n/a [46] |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | no [42] | yes | no [44] | no [45] | yes | yes |
 | Amazon Ergo (`--model ergo`) | no [42] | no [53] | no [44] | no [45] | yes | n/a [46] |
 | Muse Glimmer 1.5 30B (`--model glimmer`) | yes | no [54] | no [55] | no [56] | yes | n/a [46] |
@@ -113,7 +113,7 @@ table without reading a model.
 | Hy4-Flash (`--model hy4`) | yes | yes |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | yes | n/a [63] |
 | GLM-5.4 (`--model glmloop`) | yes | no [66] |
-| Mistral 5 Nano (`--model mistral5`) | yes | yes |
+| Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | yes |
 | Amazon Ergo (`--model ergo`) | yes | n/a [63] |
 | Muse Glimmer 1.5 30B (`--model glimmer`) | yes | no [67] |
@@ -146,7 +146,7 @@ table without reading a model.
 | Hy4-Flash (`--model hy4`) | yes | no [69] |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | yes | no [69] |
 | GLM-5.4 (`--model glmloop`) | no [70] | n/a [71] |
-| Mistral 5 Nano (`--model mistral5`) | yes | no [69] |
+| Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | no [69] |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | no [69] |
 | Amazon Ergo (`--model ergo`) | yes | no [69] |
 | Muse Glimmer 1.5 30B (`--model glimmer`) | yes | no [69] |
@@ -220,7 +220,7 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 - **Hy4-Flash (`--model hy4`)**, 7 missing: Spark node [13], Block draft [7], Lookup draft [8], Prompt cache [48], Slot files [44], Cache files [45], K/V share between slots [69]
 - **ERNIE 5.5 Flash Preview (`--model ernie55`)**, 8 missing: Spark node [13], Block draft [7], Lookup draft [8], K/V floor [4], Prompt cache [48], Slot files [44], Cache files [45], K/V share between slots [69]
 - **GLM-5.4 (`--model glmloop`)**, 13 missing: Spark node [13], Expert stream [2], Residency [19], Prompt stream [6], MTP draft [20], Block draft [7], Lookup draft [8], Parallel slots [70], K/V floor [4], Images [66], Prompt cache [48], Slot files [44], Cache files [45]
-- **Mistral 5 Nano (`--model mistral5`)**, 4 missing: Spark node [21], Lookup draft [24], K/V floor [22], K/V share between slots [69]
+- **Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`)**, 4 missing: Spark node [21], Lookup draft [24], K/V floor [22], K/V share between slots [69]
 - **Inkling 2 Small, Inkling 2 Mini (`--model inkling2`)**, 5 missing: Spark node [13], Prompt cache [42], Slot files [44], Cache files [45], K/V share between slots [69]
 - **Amazon Ergo (`--model ergo`)**, 12 missing: Spark node [13], Expert stream [2], Residency [25], Prompt stream [6], Checkpoints [53], Block draft [7], Lookup draft [8], K/V floor [4], Prompt cache [42], Slot files [44], Cache files [45], K/V share between slots [69]
 - **Muse Glimmer 1.5 30B (`--model glimmer`)**, 10 missing: Host tier [26], NVMe tier [27], Spark node [28], Expert stream [29], Checkpoints [54], K/V floor [32], Images [67], Slot files [55], Cache files [56], K/V share between slots [69]

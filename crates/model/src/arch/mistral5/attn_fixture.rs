@@ -19,6 +19,12 @@ pub const SHAPE: Shape = Shape {
     hidden: HIDDEN,
     ..Shape::NANO
 };
+/// [`SHAPE`] at the Flash's heads: 32 query heads and 8 indexer heads.
+pub const SHAPE_FLASH: Shape = Shape {
+    n_heads: 32,
+    index_heads: 8,
+    ..SHAPE
+};
 
 // The generator both sides use: SplitMix64 outputs `seed + 1 ..= seed + n`, top 24 bits centred, over 2^23 (exact in f32).
 const SEED_W: u64 = 0x4D35_A77E_0000_0000;
@@ -66,8 +72,15 @@ pub struct Owned {
 impl Owned {
     /// With `zero_ties` the four indexer heads read one query, so a key whose dot is `<= 0` scores exactly 0.
     pub fn generate(zero_ties: bool) -> Owned {
+        Owned::generate_at(SHAPE, zero_ties)
+    }
+
+    /// [`Owned::generate`] at the heads of `shape`: a matrix's rows are the seeded stream's, so the first heads are
+    /// [`SHAPE`]'s own rows and the K, V and index-key weights are the same.
+    pub fn generate_at(shape: Shape, zero_ties: bool) -> Owned {
+        let (nh, nih) = (shape.n_heads, shape.index_heads);
         let s_in = (3.0f64 / HIDDEN as f64).sqrt() as f32;
-        let s_o = (3.0f64 / (16.0 * 256.0)).sqrt() as f32;
+        let s_o = (3.0f64 / (nh as f64 * 256.0)).sqrt() as f32;
         let mat = |id: u64, n: usize, s: f32| -> Vec<f32> {
             uniform(SEED_W + id, n).into_iter().map(|u| u * s).collect()
         };
@@ -83,22 +96,22 @@ impl Owned {
                 .map(|u| u * 0.25)
                 .collect()
         };
-        let mut wq_b = mat(7, 4 * 128 * HIDDEN, s_in);
+        let mut wq_b = mat(7, nih * 128 * HIDDEN, s_in);
         if zero_ties {
-            for h in 1..4 {
+            for h in 1..nih {
                 wq_b.copy_within(0..128 * HIDDEN, h * 128 * HIDDEN);
             }
         }
         Owned {
-            wq: mat(1, 16 * 256 * HIDDEN, s_in),
+            wq: mat(1, nh * 256 * HIDDEN, s_in),
             wk: mat(2, 256 * HIDDEN, s_in),
             wv: mat(3, 256 * HIDDEN, s_in),
-            wo: mat(4, HIDDEN * 16 * 256, s_o),
+            wo: mat(4, HIDDEN * nh * 256, s_o),
             q_nw: ln_w(5, HIDDEN),
             q_nb: ln_b(6, HIDDEN),
             wq_b,
             iwk: mat(8, 128 * HIDDEN, s_in),
-            wp: mat(9, 4 * HIDDEN, s_in),
+            wp: mat(9, nih * HIDDEN, s_in),
             k_nw: ln_w(10, 128),
             k_nb: ln_b(11, 128),
         }

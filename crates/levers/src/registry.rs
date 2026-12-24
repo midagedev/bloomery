@@ -82,6 +82,9 @@ pub const INK2_PASSES: &str = "BLOOMERY_INK2_PASSES";
 pub const INK2_PASS_ACT: &str = "BLOOMERY_INK2_PASS_ACT";
 pub const PROJ_ACT: &str = "BLOOMERY_PROJ_ACT";
 pub const PASS_ATTN: &str = "BLOOMERY_PASS_ATTN";
+pub const PASS_MLP: &str = "BLOOMERY_PASS_MLP";
+pub const PASS_JOIN: &str = "BLOOMERY_PASS_JOIN";
+pub const PASS_ROWS: &str = "BLOOMERY_PASS_ROWS";
 pub const REPLAY_POISON: &str = "BLOOMERY_REPLAY_POISON";
 pub const ROUTE_RESIDENT_BONUS: &str = "BLOOMERY_ROUTE_RESIDENT_BONUS";
 pub const ROUTE_TOPK: &str = "BLOOMERY_ROUTE_TOPK";
@@ -2084,6 +2087,88 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
                 setter: Setter {
                     file: "crates/gpu-glimmer/src/body.rs",
                     item: "set_attention_fp4",
+                },
+            },
+        },
+    },
+    LeverSpec {
+        name: PASS_ROWS,
+        class: Class::A,
+        kind: Kind::Words(&["512", "1024", "2048"]),
+        default: Unset::Means(
+            "2048 where `BLOOMERY_PASS_MLP` runs a fused word, else 512; 512 on an integrated card",
+        ),
+        doc: "The rows a unit of the prompt pass holds (the Glimmer seat reads it). `512` is the common \
+              prompt batch, which a window layer's ring keeps room for. A wider unit is \
+              appended to the K/V stores and attended in chunks of 512 rows where the layer has a ring, and \
+              every matrix product runs over all its rows. Beside `BLOOMERY_PASS_MLP=split` it holds the \
+              gate, up and SwiGLU rows of the whole unit, about 430 MB more than 512 rows; beside a fused \
+              word it holds none of them and takes less than 512 rows on `split`. Unset is 2,048 rows \
+              beside a fused word and 512 beside `split`, and 512 on an integrated card (GB10), where no \
+              fused arm has been run; the seat's load line prints the count (`pass_rows`). Refused by name beside host layers and \
+              beside `BLOOMERY_PREFILL=steps`.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: PASS_JOIN,
+        class: Class::A,
+        kind: Kind::Words(&["split", "fused"]),
+        default: Unset::Means(
+            "`fused` where the load can run it, else `split`; `split` on an integrated card",
+        ),
+        doc: "How a prompt pass ends a sub-layer where the next one's NVFP4 products read FP4 rows (the \
+              Glimmer seat reads it; units of more than 8 rows). `split` runs the residual join, the next \
+              norm and its FP4 rounding as three launches with the normed rows written between them; \
+              `fused` runs them as one, which writes the joined rows and the FP4 columns, bit for bit the \
+              three launches'. Unset runs `fused` where the load can (a prompt pass, the native FP4 \
+              product and NVFP4 at every dense site) on a card with memory of its own, and `split` on an \
+              integrated one (GB10), where no fused arm has been run; the seat's load line names the word \
+              that runs (`pass_join`). The join before an attention on 8-bit rows \
+              (`BLOOMERY_PROJ_ACT=q8`) stays split. A named `fused` stops the load by name where the load \
+              cannot run it, and a named word of either kind stops it beside `BLOOMERY_PREFILL=steps`. Changeable between calls of one loaded model through \
+              `bloomery_gpu_glimmer::set_pass_join`, the environment value the initial one.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Runtime {
+                setter: Setter {
+                    file: "crates/gpu-glimmer/src/body.rs",
+                    item: "set_pass_join",
+                },
+            },
+        },
+    },
+    LeverSpec {
+        name: PASS_MLP,
+        class: Class::A,
+        kind: Kind::Words(&["split", "fused", "fused-tiles"]),
+        default: Unset::Means(
+            "`fused` where the load can run it, else `split`; `split` on an integrated card",
+        ),
+        doc: "How a prompt pass's dense block runs its gate, up and SwiGLU where its sites are NVFP4 and \
+              the build has the native FP4 product (the Glimmer seat reads it; units of more than 8 \
+              rows). `split` runs the gate GEMM, the up GEMM and the SwiGLU with the down's quantizer as \
+              three launches. `fused` runs them as one, which stores the down's \
+              FP4 rows alone, its blocks ordered so that each weight byte leaves the card's memory once \
+              a unit; `fused-tiles` is the same launch in the order a routed expert block takes, for the \
+              A/B. An accuracy lever: the fused launch rounds the same 8-bit SwiGLU rows to FP4 under a \
+              power-of-two scale a row, the split one under the row's largest scale, so a prompt's K/V \
+              differs slightly. `fused` and `fused-tiles` write the same bytes. Unset runs \
+              `fused` where the load can on a card with memory of its own, and `split` on an integrated \
+              one (GB10), where no fused arm has been run; the seat's load line names the word that runs \
+              (`pass_mlp`), and why where unset runs `split` (`pass_mlp_why`). A \
+              named fused word stops \
+              the load by name where the load cannot run it, and any named word beside \
+              `BLOOMERY_PREFILL=steps`. Changeable between calls of one loaded \
+              model through `bloomery_gpu_glimmer::set_pass_dense`, the environment value the initial one.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Runtime {
+                setter: Setter {
+                    file: "crates/gpu-glimmer/src/body.rs",
+                    item: "set_pass_dense",
                 },
             },
         },

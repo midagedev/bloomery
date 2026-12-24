@@ -138,6 +138,13 @@ pub trait Draft<T: Verify> {
     /// that ran. The default keeps nothing, so does nothing.
     fn unproposed(&mut self) {}
 
+    /// A verify of `rows` rows is launched and none of its ids are read yet ([`Verify::verify_behind`]): work of the draft
+    /// that takes every row as if it were kept goes behind it here, and [`Draft::accept`], which follows, takes the rest
+    /// back. Not called by a target that has no such moment. The default does nothing.
+    fn launched(&mut self, _t: &mut T, _rows: usize) -> Result<(), T::Error> {
+        Ok(())
+    }
+
     /// The verify of `rows` keeps its first `accepted` rows; `out` holds one
     /// id a row, the id the pass took at each kept row ([`Pick`]: the
     /// argmax on a greedy pass, the draw on a sampled one, the stream's id
@@ -634,7 +641,8 @@ impl<T: Verify, D: Draft<T>, P: Pick<T>> Width for VerifyRows<'_, T, D, P> {
         let rows: [u32; R] = self.rows[..R]
             .try_into()
             .expect("a slice of R ids is an array of R");
-        let argmax = self.t.verify(rows)?;
+        let draft = &mut *self.draft;
+        let argmax = self.t.verify_behind(rows, &mut |t| draft.launched(t, R))?;
         self.keep(rows, argmax)
     }
 
@@ -1118,6 +1126,9 @@ mod tests {
         /// Each accept's rows (the token at the target's position, then the
         /// proposal) and the rows it kept.
         accepts: Vec<(Vec<u32>, usize)>,
+        /// The rows of a launched verify no accept has followed, and how many accepts followed one of their rows.
+        launched: Option<usize>,
+        behind: usize,
     }
 
     impl Heard {
@@ -1129,6 +1140,8 @@ mod tests {
                 whole: 0,
                 cut: 0,
                 accepts: Vec::new(),
+                launched: None,
+                behind: 0,
             }
         }
     }
@@ -1153,6 +1166,11 @@ mod tests {
             Ok(n)
         }
 
+        fn launched(&mut self, _t: &mut Mock, rows: usize) -> Result<(), MockError> {
+            assert_eq!(self.launched.replace(rows), None, "a launch heard twice");
+            Ok(())
+        }
+
         fn accept(
             &mut self,
             _t: &mut Mock,
@@ -1160,6 +1178,7 @@ mod tests {
             out: &[u32],
             accepted: usize,
         ) -> Result<(), MockError> {
+            self.behind += usize::from(self.launched.take() == Some(rows.len()));
             self.heard.extend_from_slice(&out[..accepted]);
             self.accepts.push((rows.to_vec(), accepted));
             if accepted == rows.len() {
@@ -1283,7 +1302,7 @@ mod tests {
 
     /// The draft hears the taken ids: every accept's kept ids and every
     /// step's next, in order, are the ids the passes took after the first —
-    /// a cut window's last kept id the draw, not its row's argmax.
+    /// a cut window's last kept id the draw, not its row's argmax. Each accept follows the launch of its own rows.
     #[test]
     fn a_draft_hears_the_taken_ids() {
         let prompt = [1, 2, 3, 1, 2];
@@ -1292,6 +1311,12 @@ mod tests {
             let (got, _, _) = drafted_sampled(&mut spec, &prompt, seed, 40);
             assert!(spec.draft().cut > 0, "seed {seed}: no window was cut");
             assert_eq!(spec.draft().heard, got[1..], "seed {seed}");
+            let d = spec.draft();
+            assert_eq!(
+                (d.behind, d.launched),
+                (d.accepts.len(), None),
+                "seed {seed}"
+            );
         }
     }
 

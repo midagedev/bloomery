@@ -1,0 +1,17 @@
+# q4gap-reach: the DFlash 2 draft's head over a list of ids in place of all 248,320 (Qwen4-35B-A3B, Q6_K): the first 98,304 and the last 1,024 context ids they lack, or the shipped 76,000 CJK ids and theirs, or every id, by what the last 64 context ids lacked.
+# Follows q4gap-rows (65,536 rows lost 5.7 % of a conv round's kept ids). Its first form, the first 98,304 rows and a switch to the whole head, one round: conv 479.5 to 478.6, kept ids 2.81 to 2.72; struct +2.9 %; prose +2.3 %.
+# Counted on the texts' own output, ids the picked rows cannot propose: conv 0.27 %, struct 0, prose 0.33 %, Korean answers 1.84 % with the CJK list picked 93 % of the time and the whole head never.
+# [derived] head 313 us + part top-k 21 us at 248,320 rows: x 0.6 = -200 us a round, of 5.9 ms (conv, prose) -3.4 %, of 7.1 ms (struct) -2.8 %; the CJK list x 0.69 = -230 us; kept ids -0.3 % on conv and prose, -2 % on Korean.
+kind: ab
+question: does a draft head over a list of ids pay on conversation, once the list ends in the context's own rare ids and Korean has a list of its own?
+term: DFlash 2 tok/s @ conv.ids, Basalt's settings, the lists on over off in one binary, UD-Q4_K_XL, RTX 5090 600 W
+unit: %
+rounds: 5
+predict: 1..4
+condition: one lease; one binary, the lists by an env var; the greedy ids of the arms are the same (the runner exits 2 when they differ); the first repetition of a server is cold and left out; TIMING_GPU names the card
+decide-in: land it for every selector head
+decide-below: read the kept ids a round against the count above before the rule is changed
+decide-above: try 81,920 rows in the leading list
+# outcome 2026-12-24, 5 rounds, medians, tok/s: neither -> the early append alone -> with the lists. conv 475.5 [471.4..478.9] -> 480.9 [474.9..485.4] -> 492.8 [484.3..499.3]; struct 1,075.0 -> 1,078.3 -> 1,102.7;
+#  prose 376.5 [376.0..377.3] -> 380.5 -> 395.2 [394.6..395.5]; a Korean answer 314.8 [313.8..315.8] -> 318.1 -> 338.7 [337.2..340.7]. The lists: +2.5, +2.3, +3.9, +6.5 %; the two together: +3.6, +2.6, +5.0, +7.6 %.
+#  The greedy ids of the thirty runs of a text are one list. Inside the band: both on for every selector head.

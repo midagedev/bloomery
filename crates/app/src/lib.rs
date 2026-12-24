@@ -1533,15 +1533,26 @@ impl<B: Prompt + Keep + Rows + Rollback> Verify for Session<B> {
     const WINDOW_ROWS: usize = B::WINDOW_ROWS;
 
     fn verify<const M: usize>(&mut self, rows: [u32; M]) -> Result<[u32; M], SessionError> {
+        self.verify_behind(rows, &mut |_| Ok(()))
+    }
+
+    fn verify_behind<const M: usize>(
+        &mut self,
+        rows: [u32; M],
+        behind: &mut dyn FnMut(&mut Self) -> Result<(), SessionError>,
+    ) -> Result<[u32; M], SessionError> {
         self.idle("verify")?;
         let first = self.model.pos();
-        let out = self.model.step_rows::<M>(rows)?;
+        self.model.launch_rows::<M>(rows)?;
+        let queued = behind(self);
+        let out = self.model.read_rows::<M>()?;
         self.rows = Some(RowsInFlight {
             first,
             m: M,
             fetched: false,
             best_fetched: false,
         });
+        queued?;
         self.card_check(CardPhase::FirstStep)?;
         Ok(out)
     }

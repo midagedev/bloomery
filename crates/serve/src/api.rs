@@ -350,6 +350,9 @@ pub struct Server {
     /// The placement's word the `ready` event names, when a seat says one
     /// ([`Server::with_place`]).
     place: Option<String>,
+    /// The share of the host set the page cache holds, in whole percent, which the `ready` event names
+    /// ([`Server::with_host_resident`]).
+    host_resident_pct: Option<u64>,
     /// Whether a server with a cache folder keeps its cache across a restart ([`restartcache`]); on unless
     /// [`Server::with_cache_keep`] turns it off.
     keep: bool,
@@ -568,6 +571,7 @@ impl Server {
                 .schema_jump(slots.schema_jump)
                 .with_cache_ttl(slots.cache_ttl),
             place: None,
+            host_resident_pct: None,
             keep: true,
         })
     }
@@ -585,9 +589,17 @@ impl Server {
         self
     }
 
+    /// The server with `pct` as the share of its host set the page cache holds, which its `ready` event
+    /// names; `None` where the load has no host set, or cannot say.
+    #[must_use]
+    pub fn with_host_resident(mut self, pct: Option<u64>) -> Server {
+        self.host_resident_pct = pct;
+        self
+    }
+
     /// The server with the keep of its cache across a restart on (`true`, what a server with a cache folder
     /// does unless told otherwise) or off: on, the orderly stop writes every slot's state and every named cache
-    /// to `restart.bcache` in the cache folder, and the start reads it back before `ready`
+    /// to the model's restart file in the cache folder, and the start reads it back before `ready`
     /// ([`restartcache`]); off, neither happens and one line says so. A server with no cache folder keeps
     /// nothing either way.
     #[must_use]
@@ -696,6 +708,7 @@ impl Server {
             state,
             slot,
             place: _,
+            host_resident_pct: _,
             keep,
         } = self;
         let shared = Arc::clone(&state.shared);
@@ -755,6 +768,7 @@ impl Server {
         let addr = self.local_addr();
         let url = event::url(self.listener.local_addr());
         let place = self.place.take();
+        let host_resident_pct = self.host_resident_pct;
         let (state, ended) = match self.start() {
             Ok(s) => s,
             Err(e) => return ServeError::Io(e),
@@ -768,6 +782,7 @@ impl Server {
                 ctx: state.info.ctx_max as u64,
                 slots: state.parallel as u64,
                 place: place.as_deref(),
+                host_resident_pct,
             });
             let live = match addr {
                 Ok(addr) => crate::live::keys().then_some(addr),
@@ -791,7 +806,8 @@ impl Server {
                 e
             }
             Ended::Stop(cause) => {
-                exit_shutdown(&cause, state.shared.keep.get().is_some(), |bound| {
+                let keeps = state.shared.keep.get().map(|p| p.file_name());
+                exit_shutdown(&cause, keeps.as_deref(), |bound| {
                     state.shared.wait_stop(bound)
                 })
             }
@@ -1436,7 +1452,11 @@ pub(crate) enum Waited {
 /// wait that ran out, the engine thread or an answer can still be inside a
 /// driver call, and the driver torn down beside it can corrupt the heap: the
 /// process then ends at once, stdout flushed first.
-pub(crate) fn exit_shutdown(cause: &Stop, keeps: bool, wait: impl FnOnce(Duration) -> Waited) -> ! {
+pub(crate) fn exit_shutdown(
+    cause: &Stop,
+    keeps: Option<&str>,
+    wait: impl FnOnce(Duration) -> Waited,
+) -> ! {
     crate::live::restore();
     let waited = wait(ENGINE_STOP);
     let ended = waited == Waited::Done;
@@ -1460,17 +1480,18 @@ pub(crate) fn exit_shutdown(cause: &Stop, keeps: bool, wait: impl FnOnce(Duratio
 /// The stop's stderr line: its cause, and what the wait left undone when
 /// [`ENGINE_STOP`] ran out first.
 ///
-/// `keeps` is whether the server keeps its cache across a restart ([`restartcache`]): a wait that ran out then says
-/// that the cache was not kept, and that the file of the stop before it stays.
-pub(crate) fn stop_line(cause: &Stop, waited: Waited, keeps: bool) -> String {
+/// `keeps` is the name of the file the server keeps its cache in across a restart ([`restartcache`]), `None` where it
+/// keeps none: a wait that ran out then says that the cache was not kept, and that the file of the stop before it stays.
+pub(crate) fn stop_line(cause: &Stop, waited: Waited, keeps: Option<&str>) -> String {
     let s = ENGINE_STOP.as_secs();
     let tail = match waited {
-        Waited::Loop if keeps => format!(
-            "; the engine thread did not end within {s} s; cache not kept: no slot's state was read, \
-             and {} stays as the stop before it left it",
-            restartcache::Plan::file_name()
-        ),
-        Waited::Loop => format!("; the engine thread did not end within {s} s"),
+        Waited::Loop => match keeps {
+            Some(file) => format!(
+                "; the engine thread did not end within {s} s; cache not kept: no slot's state was read, \
+                 and {file} stays as the stop before it left it"
+            ),
+            None => format!("; the engine thread did not end within {s} s"),
+        },
         Waited::Answers(n) => {
             format!("; {n} answer(s) were still being written at the {s} s bound")
         }
@@ -1478,7 +1499,7 @@ pub(crate) fn stop_line(cause: &Stop, waited: Waited, keeps: bool) -> String {
             "; cache not kept: the save was still running at its {} s bound, and {} stays as the \
              stop before it left it",
             restartcache::SAVE_BOUND.as_secs(),
-            restartcache::Plan::file_name()
+            keeps.unwrap_or("the kept file")
         ),
         Waited::Done => String::new(),
     };
@@ -11962,7 +11983,7 @@ mod tests {
                 "the loop was inside the call the stop arrived in"
             );
             assert_eq!(
-                stop_line(&Stop::Sigint, waited, false),
+                stop_line(&Stop::Sigint, waited, None),
                 "bloomery-serve: shutdown (SIGINT); the engine thread did not end within 5 s"
             );
             drop(go);
@@ -12344,7 +12365,7 @@ mod tests {
             let waited = sh.wait_stop(BOUND);
             assert_eq!(waited, Waited::Answers(1), "an answer was being written");
             assert_eq!(
-                stop_line(&Stop::Sigint, waited, false),
+                stop_line(&Stop::Sigint, waited, None),
                 "bloomery-serve: shutdown (SIGINT); 1 answer(s) were still being written at \
                  the 5 s bound"
             );
@@ -12352,7 +12373,7 @@ mod tests {
             let waited = sh.wait_stop(BOUND);
             assert_eq!(waited, Waited::Done, "the answer was written");
             assert_eq!(
-                stop_line(&Stop::Sigint, waited, false),
+                stop_line(&Stop::Sigint, waited, None),
                 "bloomery-serve: shutdown (SIGINT)"
             );
         }
@@ -12381,7 +12402,7 @@ mod tests {
                     "answers" => Waited::Answers(1),
                     other => panic!("no wait ends as {other}"),
                 };
-                exit_shutdown(&Stop::Sigterm, false, |_| waited);
+                exit_shutdown(&Stop::Sigterm, None, |_| waited);
             }
             let exe = std::env::current_exe().expect("the test binary");
             for (case, torn_down) in [("done", true), ("loop", false), ("answers", false)] {

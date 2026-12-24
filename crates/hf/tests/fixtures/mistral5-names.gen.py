@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Writes mistral5-names.tsv from the released folder's tensor table.
+"""Writes mistral5-names.tsv (and mistral5-flash-names.tsv) from a released folder's tensor table.
 
     python3 mistral5-names.gen.py tensors.json > mistral5-names.tsv
 
 `tensors.json` maps each tensor name to [dtype, shape, bytes, shard], read off the four
 `consolidated-0000N-of-00004.safetensors` headers of NemoChonk-Nano-95B-A7B-Preview (60,861
-tensors, 63,283,851,710 bytes). A line is `name<TAB>dtype<TAB>d0,d1`; a run of experts with one
+tensors, 63,283,851,710 bytes), or off the thirteen of NemoChonk-Flash-422B-A24B-Preview (77,432
+tensors, 258,257,436,246 bytes). A line is `name<TAB>dtype<TAB>d0,d1`; a run of experts with one
 dtype and shape is one line with the id written `0..512` (the first id and one past the last).
 """
 import json

@@ -9,9 +9,8 @@
 //! below its own count alone, so the batches change no row.
 
 use super::{
-    ATTN_HEADS, CachePlanes, GdpConvArgs, GdpDeltaArgs, GqaListArgs, GqaSelArgs, HEAD_256,
-    HEADS_M5, INDEX_DIM, KeyAppendFp8Args, KvAppendQ8Args, Layer, Mixers, ScoreFp8Args, TopkArgs,
-    WordsAt,
+    CachePlanes, GdpConvArgs, GdpDeltaArgs, GqaListArgs, GqaSelArgs, HEAD_256, INDEX_DIM,
+    KeyAppendFp8Args, KvAppendQ8Args, Layer, Mixers, ScoreFp8Args, TopkArgs, WordsAt,
 };
 use bloomery_gpu::{GpuError, Pitched, Window, WindowMut, dtod_2d};
 use cuda_core::DeviceBuffer;
@@ -56,8 +55,8 @@ impl Mixers {
             betas: g.betas(),
             heads: g.heads,
             gdp_out: g.out_width(),
-            qkv: (ATTN_HEADS + 2) * HEAD_256,
-            att: ATTN_HEADS * HEAD_256,
+            qkv: (self.dims.attn_heads + 2) * HEAD_256,
+            att: self.dims.attn_heads * HEAD_256,
         }
     }
 
@@ -103,7 +102,7 @@ impl Mixers {
                 conv_w: &l.conv_w,
                 dt_bias: &l.dt_bias,
                 ssm_a: &l.ssm_a,
-                floor: None,
+                floor: self.dims.gdp_floor,
                 pos: &pos,
                 fault,
                 qkv: &mut rows.qkv,
@@ -166,8 +165,8 @@ impl Mixers {
         } = rows;
         cx.dense(&l.qkv, mixer_in, x, proj)?;
         cx.dense(&l.ikw, mixer_in, x, ikw)?;
-        let qw = ATTN_HEADS * HEAD_256;
-        let (qkv_w, ikw_w) = (qw + 2 * HEAD_256, INDEX_DIM + HEADS_M5);
+        let qw = self.dims.attn_heads * HEAD_256;
+        let (qkv_w, ikw_w) = (qw + 2 * HEAD_256, INDEX_DIM + self.dims.index_heads);
         let cut = |src: &DeviceBuffer<f32>,
                    (src_w, off, w): (usize, usize, usize),
                    dst: &mut DeviceBuffer<f32>|
@@ -237,8 +236,9 @@ impl Mixers {
             ));
         };
         let s = &mut self.s;
-        let (qw, iqw) = (ATTN_HEADS * HEAD_256, HEADS_M5 * INDEX_DIM);
-        let (qkv_w, ikw_w) = (qw + 2 * HEAD_256, INDEX_DIM + HEADS_M5);
+        let (ah, ih) = (self.dims.attn_heads, self.dims.index_heads);
+        let (qw, iqw) = (ah * HEAD_256, ih * INDEX_DIM);
+        let (qkv_w, ikw_w) = (qw + 2 * HEAD_256, INDEX_DIM + ih);
         // The chunk's projections. The FFN's input rows, the router's scores and the join's sum
         // are free while a block's mixer runs: they take the normed query, the joined key and
         // weight rows and the index queries. The routed rows ([`crate::block::bulk::Routed`]) are
@@ -291,7 +291,7 @@ impl Mixers {
             cut(proj, (qkv_w, qw, HEAD_256), &mut s.k)?;
             cut(proj, (qkv_w, qw + HEAD_256, HEAD_256), &mut s.v)?;
             cut(ikw, (ikw_w, 0, INDEX_DIM), &mut s.ik)?;
-            cut(ikw, (ikw_w, INDEX_DIM, HEADS_M5), &mut s.iw)?;
+            cut(ikw, (ikw_w, INDEX_DIM, ih), &mut s.iw)?;
             let iq = Window::<f32>::of(iq, row * iqw * 4, n * iqw)?;
             let pos = words.pos(row, n)?;
             let first = words.off + row;
@@ -383,7 +383,7 @@ impl Mixers {
                     part_ms: &mut s.part_ms,
                     gate: None,
                 },
-                ATTN_HEADS,
+                ah,
             )?;
             row += n;
         }

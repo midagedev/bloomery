@@ -11,6 +11,20 @@ use cuda_core::{CudaStream, DeviceBuffer, LaunchConfig1D};
 /// Experts one stack may have — the route kernel's counters live in shared
 /// memory, one per (chunk, expert), at least one chunk's.
 pub(super) const GEMM_MAX_EXPERTS: usize = 1024;
+/// The order a launch's blocks take the pairs of a route tile and a tile of
+/// the weight's rows. Every block's output is the same under either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockOrder {
+    /// Every row tile of a route tile, then the next route tile's: a table
+    /// over many experts, whose tiles each read their own matrix.
+    Tiles,
+    /// Every route tile of a row tile, then the next row tile's: a table whose
+    /// tiles all read one matrix, so the blocks that read one row tile run
+    /// side by side and each weight byte leaves the card's memory once,
+    /// whatever the matrix's size beside the L2.
+    Rows,
+}
+
 /// Threads of the route kernel.
 pub(super) const ROUTE_THREADS: usize = 1024;
 /// [`ROUTE_THREADS`] as the block width a launch takes.

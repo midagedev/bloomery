@@ -38,7 +38,12 @@ type Entries = Vec<(String, Dtype, Vec<usize>)>;
 
 /// The committed names of the released folder, experts written as a range `0..512`.
 fn released() -> Entries {
-    let tsv = String::from_utf8(fixture("mistral5-names.tsv")).unwrap();
+    names_of("mistral5-names.tsv")
+}
+
+/// The names of the folder the fixture `file` lists.
+fn names_of(file: &str) -> Entries {
+    let tsv = String::from_utf8(fixture(file)).unwrap();
     let mut out = Vec::new();
     for line in tsv.lines() {
         let mut f = line.split('\t');
@@ -316,6 +321,7 @@ fn the_header_reads_as_the_model_crates_hparams() {
     let split = gguf::Split::header_only(PathBuf::from("mistral5.gguf"), &layout).unwrap();
     let read = Hparams::read(&split).unwrap();
     assert_eq!(read, ck.hp);
+    assert_eq!(read.release_name(), "mistral-5-nano");
     assert_eq!((read.n_trunk, read.n_nextn, read.n_layer), (40, 1, 41));
     assert_eq!(read.layout.ffn_counts(), [8, 4, 28]);
     assert_eq!(
@@ -648,4 +654,149 @@ fn a_cut_with_no_draft_and_no_image_path_parses() {
 fn a_draft_that_is_no_object_is_refused() {
     let e = params_refused(|p| p["mtp"] = json!(3));
     assert!(e.contains("mtp") && e.contains("object"), "{e}");
+}
+
+/// The Flash folder (`NemoChonk-Flash-422B-A24B-Preview`): its names off its 13 shards' headers, its params as released.
+mod flash {
+    use super::*;
+    use model::arch::mistral5::moe::BiasSpace;
+
+    /// The folder's tensor count and bytes, the index's `total_size`.
+    const TENSORS: usize = 77_432;
+    const FOLDER_BYTES: u64 = 258_257_436_246;
+    /// The header's bytes by type, derived from the table by `mistral5-header-bytes.py`. [derived]
+    const MXFP4_BYTES: u64 = 221_610_246_144;
+    const MXFP8_BYTES: u64 = 13_314_723_840;
+    const BF16_BYTES: u64 = 7_419_191_296;
+    const F32_BYTES: u64 = 22_369_452;
+
+    fn params() -> Json {
+        from_params(json("mistral5-flash-params.json")).unwrap()
+    }
+
+    fn planned(entries: &Entries) -> Result<Planning<Infallible>, folder::Error> {
+        let ck = Checkpoint::parse(&params()).unwrap();
+        let config = ck.quant_config(Path::new("")).unwrap();
+        folder::plan_tensors(&ck, &config, entries, false, Keep::InPlace)
+    }
+
+    #[test]
+    fn the_params_read_as_the_released_values() {
+        let hp = Checkpoint::parse(&params()).unwrap().hp;
+        assert_eq!((hp.n_embd, hp.n_trunk, hp.n_nextn), (5632, 52, 1));
+        assert_eq!(hp.layout.ffn_counts(), [12, 4, 36]);
+        assert_eq!((hp.attn.n_head, hp.attn.n_kv), (32, 1));
+        assert_eq!((hp.attn.indexer.n_head, hp.attn.indexer.dim), (8, 128));
+        assert_eq!((hp.gdp.n_qk_heads, hp.gdp.n_v_heads), (40, 40));
+        assert_eq!(hp.gdp.decay_floor, Some(-20.0));
+        assert_eq!(hp.floor_note(), None, "a floor says nothing");
+        assert_eq!((hp.moe.ff, hp.moe.latent), (7168, 1536));
+        assert_eq!(hp.moe.bias_space, BiasSpace::Logit);
+        assert_eq!(hp.dense_ff, 22_528);
+        assert!(!hp.mtp.unwrap().shortcut);
+        // The two releases answer under their own names, and a size that is neither under the family's.
+        assert_eq!(hp.release_name(), "mistral-5-flash");
+        let mut other = checkpoint().hp;
+        assert_eq!(other.release_name(), "mistral-5-nano");
+        other.n_embd = 128;
+        assert_eq!(other.release_name(), "mistral-5");
+        // Neither release names the streams' type, and the reference reads that as bf16.
+        assert!(!hp.wide.fp32);
+        // The Nano's params name the other reading of each.
+        let nano = checkpoint().hp;
+        assert_eq!(nano.moe.bias_space, BiasSpace::Score);
+        assert_eq!(nano.gdp.decay_floor, None);
+        assert!(nano.floor_note().is_some_and(|n| n.contains("lower_bound")));
+        assert!(nano.mtp.unwrap().shortcut);
+    }
+
+    /// Every name maps or is skipped with a reason, no weight has a scale of its own to read, and the header holds the
+    /// bytes a type the table gives; the header reads back as the params' hyperparameters. Mutant: `How::Scaled` kept for
+    /// a folder with no `quantization` section is refused at the first attention matrix.
+    #[test]
+    fn every_released_name_maps_and_the_header_reads_back() {
+        let entries = names_of("mistral5-flash-names.tsv");
+        assert_eq!(entries.len(), TENSORS);
+        assert_eq!(
+            entries.iter().map(|(_, d, s)| bytes_of(*d, s)).sum::<u64>(),
+            FOLDER_BYTES
+        );
+        let p = planned(&entries).unwrap();
+        let mut by_type: BTreeMap<GgmlType, u64> = BTreeMap::new();
+        for t in &p.planned {
+            *by_type
+                .entry(GgmlType::from_u32(t.decl.type_id))
+                .or_default() += t.decl.nbytes;
+        }
+        assert_eq!(
+            by_type,
+            BTreeMap::from([
+                (GgmlType::MXFP4_ROWS, MXFP4_BYTES),
+                (GgmlType::MXFP8, MXFP8_BYTES),
+                (GgmlType::BF16, BF16_BYTES),
+                (GgmlType::F32, F32_BYTES),
+            ])
+        );
+        let ck = Checkpoint::parse(&params()).unwrap();
+        let kvs = super::super::super::trunk::header(ARCHITECTURE, &ck.keys);
+        let decls = p.planned.iter().map(|t| t.decl.clone()).collect();
+        let layout = Layout::new(&kvs, decls).unwrap();
+        let split = gguf::Split::header_only(PathBuf::from("flash.gguf"), &layout).unwrap();
+        assert_eq!(Hparams::read(&split).unwrap(), ck.hp);
+        assert_eq!(
+            model::arch::mistral5::hparams::unread_keys(&split),
+            Vec::<String>::new()
+        );
+    }
+
+    /// `residual_in_fp32` is the streams' type where the params name it.
+    #[test]
+    fn the_params_name_the_streams_type() {
+        for (named, fp32) in [(json!(true), true), (json!(false), false)] {
+            let mut p = json("mistral5-flash-params.json");
+            p["residual_in_fp32"] = named;
+            let ck = Checkpoint::parse(&from_params(p).unwrap()).unwrap();
+            assert_eq!(ck.hp.wide.fp32, fp32);
+        }
+        let mut p = json("mistral5-flash-params.json");
+        p["residual_in_fp32"] = json!("bf16");
+        let e = Checkpoint::parse(&from_params(p).unwrap()).unwrap_err();
+        assert!(e.to_string().contains("residual_in_fp32"), "{e}");
+    }
+
+    /// A value the engine does not run is refused by name, and so is a draft norm the params deny.
+    #[test]
+    fn a_value_past_the_two_releases_is_refused_by_name() {
+        let refused = |edit: &dyn Fn(&mut Json)| {
+            let mut p = json("mistral5-flash-params.json");
+            edit(&mut p);
+            Checkpoint::parse(&from_params(p).unwrap())
+                .unwrap_err()
+                .to_string()
+        };
+        let e = refused(&|p| p["moe"]["router_bias_space"] = json!("softmax"));
+        assert!(e.contains("router_bias_space"), "{e}");
+        let mut p = json("mistral5-flash-params.json");
+        p["gdp"]["decay"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lower_bound");
+        let absent = Checkpoint::parse(&from_params(p).unwrap()).unwrap();
+        assert_eq!(absent.hp.gdp.decay_floor, None, "absent is null: no floor");
+        let e = refused(&|p| p["gdp"]["decay"]["lower_bound"] = json!(0.5));
+        assert!(e.contains("lower_bound"), "{e}");
+        let e = refused(&|p| p["quantization"] = json!({"qscheme_act": "TENSOR"}));
+        assert!(e.contains("qscheme_act"), "{e}");
+        let mut entries = names_of("mistral5-flash-names.tsv");
+        entries.push((
+            "mtp_layers.0.shortcut_moe_pre_norm.weight".to_string(),
+            Dtype::Bf16,
+            vec![5632],
+        ));
+        let e = planned(&entries).err().unwrap().to_string();
+        assert!(
+            e.contains("mtp_layers.0.shortcut_moe_pre_norm.weight"),
+            "{e}"
+        );
+    }
 }

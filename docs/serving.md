@@ -33,7 +33,12 @@ does not do what you expected.
 **When it is ready.** The server binds `127.0.0.1:8080` (`--host`, `--port`; `--port 0` takes a free port) before it
 downloads or loads anything. Until the model is loaded, every request answers 503 `loading` with the phase (`fetch`,
 `plan` or `load`). `GET /health` answers 200 once the server takes requests. The first start on a card also compiles
-the GPU code for it once, which takes tens of seconds; the GB10 archive carries that code compiled already.
+the GPU code for it once, which takes tens of seconds; the GB10 archive carries that code compiled already. The
+load's `bytes_done` of `bytes_total` counts both what goes onto the cards and what the host tier reads into memory.
+The `ready` event's `host_resident_pct` is how much of the host tier's share of the model the page cache held once the
+cards were loaded, in whole percent: under 100, the machine does not hold it all and the first decode reads the rest
+from disk. It is `null` with no host tier, and where the server cannot tell (a model file it neither owns nor may
+write; the start says so on stderr).
 
 **Check a start without loading.** `bloomery-serve --plan ...` prints the plan records for the same flags and exits
 before any weight is read onto a card. It still needs the model file (`--hf` downloads it first), the driver and the
@@ -124,8 +129,9 @@ below 1, `adaptive_target` of 0 or more, and an `id_slot` that picks a slot
 served, so a client that sends every default still works. The list is `crates/serve/src/fields.rs`.
 
 **The model's name** in `/v1/models` and in every answer is `--alias`, else the GGUF's `general.name`, else the seat's
-default. llama-server uses the file name instead; this name stays the same when a file is renamed or split. A file
-whose `general.name` is a placeholder is named with `--alias`. The qwen3 and decide seats refuse `--alias`.
+default (the mistral5 seat's is `mistral-5-nano` or `mistral-5-flash`, by the model's size). llama-server uses the file
+name instead; this name stays the same when a file is renamed or split. A file whose `general.name` is a placeholder is
+named with `--alias`. The qwen3 and decide seats refuse `--alias`.
 
 ## 3. Slots and context
 
@@ -1027,8 +1033,12 @@ run beside it.
 
 *Kept across a restart by itself.* With `--slot-save-path DIR` the server keeps its cache over a restart with no
 request: **an orderly stop (SIGTERM or SIGINT, or `POST /shutdown`) writes every slot that holds a state, and every named
-cache, to one file, `DIR/restart.bcache`, and the next start over the same `DIR` reads it back before it says `ready`**,
-through the code `POST /cache/load` runs (the identity check first, all of the file or none of it). A slot's sequence is
+cache, to one file, `DIR/restart-ID.bcache`, and the next start over the same `DIR` reads it back before it says
+`ready`**, through the code `POST /cache/load` runs (the identity check first, all of the file or none of it). `ID` is
+the first 12 characters of the model's digest (the one the file's identity holds), so servers of different models that
+share a `DIR` keep a file each. A file of the older name `DIR/restart.bcache` whose digest is this model's is read, and
+removed once the next stop has written it under the new name; one of another model is left as it is and the start
+says so. A slot's sequence is
 saved as the named, pinned cache `restart-slot-N` (`N` the slot's number; `restart-slot-N` and `restart-before-slot-N`
 are the server's names: a cache you save under one is the server's to drop or rename at the next stop), so after the start `GET /cache` lists it and a request that begins
 with its ids (the prompt and the answer's tokens: a conversation continued as it was) reports them as
@@ -1056,7 +1066,7 @@ cache you named yourself is written as it is. Its particulars:
   (`written 2 h 5 min ago`, and `age_s` in the `cache_restored` event). The file is not removed, because an older state
   that holds a long prefix is worth more to the next start than an empty cache, and the age is what keeps it from
   reading as the last stop's.
-- **What the stop says.** One line on stderr, `cache keep: kept N entries (T tokens, X MiB) in restart.bcache in M ms`,
+- **What the stop says.** One line on stderr, `cache keep: kept N entries (T tokens, X MiB) in restart-ID.bcache in M ms`,
   and the same fields in a `{"event":"cache_kept",...}` event on the event stream (`ok`, `file`, `entries`, `tokens`,
   `bytes`, `file_bytes`, `ms`, `left_out`; `ok: false` with `code` and `message` when nothing was kept, and the line
   says why: `--cache-ram 0` (the prompt cache is off), a seat with no cache file, a failed engine, nothing held, no
@@ -1070,11 +1080,12 @@ cache you named yourself is written as it is. Its particulars:
   A start with a smaller `--cache-ram` than the stop's is a changed setting and still refuses the file whole, naming
   the budget.
 - **A stop with nothing to keep leaves the file as it is** and says so (a cache cleared by the user is not
-  written over a file with an empty one; delete it with `POST /cache/files/delete {"file":"restart"}`). Unnamed
+  written over a file with an empty one; delete it with `POST /cache/files/delete {"file":"restart-ID"}`, the name
+  `GET /cache/files` lists). Unnamed
   prompt-cache states (what a request left behind with no name) are not kept in a file; the line counts them.
 - **A file that does not match starts empty, and says why.** A file of another model, another `--ctx-size`
   (a server started with no `--ctx-size` fits one to the memory free at that start, which can differ from the stop's),
-  another card's state bytes or a seat with no cache file is one line (`cache keep: restart.bcache not restored, the
+  another card's state bytes or a seat with no cache file is one line (`cache keep: restart-ID.bcache not restored, the
   cache starts empty: <the refusal>`) and the server starts and serves; the file is left in place and is replaced at
   the next stop that has something to keep. The keep never stops a start.
 - **A larger `--ctx-size` keeps the file on the DeepSeek V4.1 seat.** Its state bytes depend on the context only through
@@ -1457,11 +1468,36 @@ so on a long prompt, and rounds the query rows and the attention weights to 16 b
 cache it leaves differ slightly. Decode steps, a draft's verify rows and layers with a quantized cache run the same under
 both words. A named `tiles` beside `BLOOMERY_PREFILL=steps` and a word that is neither stop the start by name.
 
-The load line names both (`proj_act=fp4 pass_attn=tiles`), with the reason after a word the load fell back to
-(`proj_act=q8 proj_act_why=projections-not-nvfp4`).
-What the two change in speed and quality is measured, on an RTX 5090 only, in [`numbers.md`](numbers.md#muse-glimmer-15-the-prompt-pass-on-the-tensor-cores-main-after-0413).
-For the pass as it was, set `BLOOMERY_PROJ_ACT=q8 BLOOMERY_PASS_ATTN=rows`; `BLOOMERY_PROJ_ACT=q8` alone
-keeps the faster attention, whose rounding the quality check could not see.
+**The dense block in the prompt pass: `BLOOMERY_PASS_MLP`, `BLOOMERY_PASS_ROWS`, `BLOOMERY_PASS_JOIN`.** On Muse Glimmer
+1.5's NVFP4 folder and a build for a card with FP4 tensor cores, the dense block of a prompt unit runs its gate, its up and
+the SwiGLU between them as one launch (`BLOOMERY_PASS_MLP=fused`), a unit holds 2,048 rows (`BLOOMERY_PASS_ROWS=2048`), and
+each residual join runs with the next norm and its FP4 rounding as one launch (`BLOOMERY_PASS_JOIN=fused`). `split` runs
+three launches in each place, and 512 rows is the unit of a load on `split`. Unset, a load runs `fused` where it can and
+`split` elsewhere (a GGUF, or a build for another card), and the rows follow the dense block's word. On an integrated card
+(GB10) the three stay `split`, 512 rows and `split` unless named: no fused arm has been run there. Decode steps and a
+draft's verify rows run the same under every word. A named `fused` the load cannot run, and a named word or count beside
+`BLOOMERY_PREFILL=steps`, stop the start by name.
+
+The joined launch changes no value. A wider unit changes values only for a prompt whose last unit holds more than 512 rows
+and ends 1 to 47 rows past a multiple of 512 (517 ids, 2,565 ids): those rows ran as a unit of their own, on the
+row-at-a-time attention (at 2 to 8 rows on BF16 products too), and now run with the rest of their unit, on the tensor-core
+attention and FP4 products. Every other prompt gives the values units of 512 give, bit for bit.
+`BLOOMERY_PASS_MLP=fused` rounds the rows of the down product to FP4
+under a power of two where `split` takes each row's largest scale, so a prompt's first token and the cache it leaves differ
+slightly between the two words. Each word stands about as far from the exact rows as the other: over 54 documents of 512 to
+16,384 prompt ids, the mean KL divergence from the exact rows is 0.0063 nat for `fused` and 0.0061 for `split`, a paired
+difference of +0.00015 with a 95 % interval of -0.00047 to +0.00077. The two words stand 0.0077 from each other.
+
+The fused launch keeps no gate and up rows in the card's memory, so its 2,048-row pass takes about 250 MB less than the
+512-row pass on `split`; `BLOOMERY_PASS_ROWS=2048` beside `split` takes about 430 MB more. `BLOOMERY_PASS_MLP=split BLOOMERY_PASS_JOIN=split`
+runs every one of these as separate launches over units of 512 rows.
+
+The load line names them (`proj_act=fp4 pass_attn=tiles pass_mlp=fused pass_join=fused`, and `pass_rows=2048`), with the
+reason after a word the load fell back to (`proj_act=q8 proj_act_why=projections-not-nvfp4`,
+`pass_mlp=split pass_mlp_why=integrated-card`).
+What the first two change in speed and quality is measured, on an RTX 5090 only, in [`numbers.md`](numbers.md#muse-glimmer-15-the-prompt-pass-on-the-tensor-cores-main-after-0413).
+For 8-bit projection rows and the attention a decode step runs, set `BLOOMERY_PROJ_ACT=q8 BLOOMERY_PASS_ATTN=rows`;
+`BLOOMERY_PROJ_ACT=q8` alone keeps the faster attention, whose rounding the quality check could not see.
 
 ## 8. Running it as a service
 
@@ -1658,7 +1694,7 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   weights, the target's `output` it copies, its rings and a scratch allowance) are a reserve of the plan on its card
   before the context is fitted: the unset context is the largest that leaves the draft its room, and a `--ctx` that
   leaves none is refused by name with the largest that fits. Unset serves the plain path.
-- **The mistral5 seat (Mistral 5 Nano).** Unset or `mtp`, `BLOOMERY_DRAFT` drafts the model's own next-token block, up to
+- **The mistral5 seat (Mistral 5 Nano and Flash).** Unset or `mtp`, `BLOOMERY_DRAFT` drafts the model's own next-token block, up to
   three ids a window (another while the block's own chance that all are kept is 0.7), on one slot; `off` serves plain
   steps, and so does an unset lever above one slot, where a set `mtp` is refused. The plan reserves the block's card
   bytes before the context and the experts are fitted, so a drafted load holds fewer card experts than a plain one. A
@@ -1674,8 +1710,9 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   there. With `BLOOMERY_RESIDENCY` unset the seat runs `quick-p0-s2`: experts move to the card after one miss, planned at
   every id.
   A prompt of 768 ids or more runs in chunks of thousands of rows where the card has FP8 tensor cores (RTX 50, GB10) and
-  shares the experts with the host; the load line's `bulk_prompt=` says whether, and why not.
-  `BLOOMERY_BULK_PROMPT=off` keeps the plain passes, and a load that cannot run it refuses `on` by name. A long prompt's
+  shares the experts with the host; the load line's `bulk_prompt=` says whether, and why not. A pass borrows the room
+  of experts the card holds: where they cannot lend a whole pass, it takes shorter ones (`pass_rows=`), and it is off
+  where even the shortest does not fit. `BLOOMERY_BULK_PROMPT=off` keeps the plain passes, and a load that cannot run it refuses `on` by name. A long prompt's
   logits differ from the plain passes' by the card's activation format, and the second token waits until the card
   holds its own experts again (75 to 130 ms on an RTX 5090).
 

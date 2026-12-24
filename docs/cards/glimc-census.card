@@ -1,0 +1,30 @@
+# Where the time of Glimmer's prompt pass sits with the fused gate and up launch, 2,048-row units and joined norms all on: one nsys trace through
+# tools/ref/nsys-serve.sh and tools/ref/kernel-census.py, 4,096 ids, the second of two requests. A profile, not a timing: no lease, the card's gate lock
+# only, and no rate is quoted from it.
+# Unit [derived]: 4,096 ids are 2 units of 2,048 rows over 52 layers, 104 layer-units; 9,140 tok/s (glimc-ab.card) is 448 ms, 4.3 ms a layer-unit.
+# Prediction, share of the kernels' sum [derived: FP4 multiply-adds of a layer-unit are 399 M weights in the dense block, gate and up two thirds of them,
+#   and 85 M in the projections, at one rate; the attention from the 512-row terms]: gate and up 28..36 %, down 14..18 %, projections 8..12 %, attention
+#   20..28 %, joined norms 5..9 %, the rest under 8 %; the card idle under 5 % of the prompt window.
+kind: profile
+question: which kernels hold the time of a 4,096-id prompt pass with every pass arm on?
+term: share of the prompt window's kernel time in the fused gate and up launch, Muse Glimmer 1.5 NVFP4 folder, RTX 5090
+unit: %
+predict: 28..36
+condition: the second request of one server (captures and first touches are in the first), 4,096 ids, --ctx-size 40960, no other process on the card
+decide-in: the dense block's two GEMMs are half of the pass; the next lever is their tile rate
+decide-below: another kernel or a gap holds the time; name it from the table and price it before any kernel work
+decide-above: the fused launch runs under its derived rate at 2,048 rows; read its blocks an SM and its launch overhead first
+# Outcome (2026-12-24, bloomery-serve sha256 84c5e9d0ef06, no lever set; its load line: pass_rows=2048 proj_act=fp4 pass_attn=tiles pass_mlp=fused
+# pass_join=fused). The second request's prompt: 1,834 kernels on one stream, 443.7 ms from the first to the last, 0.5 ms of it between kernels.
+#   ms      share   launches   what
+#   185.2   41.8 %  104        gate and up, fused: 1,781 us a launch, 3.06e14 FP4 multiply-adds a second [derived from the launch's shape]
+#   113     25 %    104        down: ~1,085 us, 2.5e14 a second [derived: it shares its block count, 1,664, with the output projection; the pair is 134.9 ms]
+#    73     17 %    520        the five projections: query and output gate 46.0, output ~22, key and value 5.5; 2.5e14 a second for the large three
+#    37.0    8.4 %  338        attention: window layers 27.7, global layers 9.3
+#    21.3    4.8 %  206        joined norms, 103 us a launch
+#    14      3 %               K/V appends 6.7, the output gate's sigmoid 3.4, its FP4 rounding 2.3, the last row's head 0.5, the rest
+# Over the band: gate and up are 41.8 %, not 28..36; down and the projections are over theirs too, and the attention, put at 20..28 %, is 8.4. The attention
+#   was scaled from 512-row terms and is that much cheaper at this depth. The five kinds of GEMM are 84 % of the pass, and the card is never idle.
+# What moves it: the rate of the FP4 GEMM and nothing else of size. The weights are read at ~76 GB/s [derived], far under the card's memory, so a wider unit or
+#   a better block order for reuse is worth little more, and no gap is left to overlap. The down and the projections run 18 % under the fused launch's own
+#   rate; at that rate they would take ~34 ms less [derived], 8 % of the pass.

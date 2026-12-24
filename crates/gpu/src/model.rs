@@ -707,6 +707,8 @@ pub struct GpuModel<B: ChainBody> {
     /// wide verify ([`GpuModel::step_wide`]) its rows, more than
     /// [`MAX_PASS_ROWS`]: no head holds them, and every readback refuses.
     one_pass: Option<usize>,
+    /// The rows of a pass launched and not read yet ([`GpuModel::launch_rows`]).
+    unread: Option<usize>,
     /// The rows of the last call when it was a pass of several slots: what
     /// [`GpuModel::slots_logits`] reads.
     slot_rows: Option<usize>,
@@ -796,6 +798,7 @@ impl<B: ChainBody> GpuModel<B> {
             heads: head.into_iter().collect(),
             pass_heads: (0..MAX_PASS_ROWS).map(|_| None).collect(),
             one_pass: None,
+            unread: None,
             slot_rows: None,
             logits_stage: Vec::new(),
             best: None,
@@ -1356,6 +1359,7 @@ impl<B: ChainBody> GpuModel<B> {
         // From here the sequence is gone: the position and the calls in flight go with it,
         // before anything that can fail.
         self.one_pass = None;
+        self.unread = None;
         self.slot_rows = None;
         // The pass's other slots keep their waiting rows: each is refused by
         // its body until its own commit or reset.
@@ -3139,6 +3143,12 @@ fn placed_pre(
     let residency = host_side
         .ok_or_else(|| GpuError::shape(what, "the host set's walk did not run"))??
         .with_arena(grant);
+    // What `ready` says of the host set, read once the card's part of the load is over too.
+    match residency.resident_total(file) {
+        Ok(Some((resident, pages))) => load_progress::host_set(resident, pages),
+        Ok(None) => {}
+        Err(e) => eprintln!("host set: its share resident is not read: {e}"),
+    }
     Ok((
         PlacedPre {
             gpu,
@@ -3346,6 +3356,14 @@ impl<B: Rows> GpuModel<B> {
     /// before the next pass: the host tier refuses the next boundary
     /// without it, with or without a residency machine.
     pub fn step_rows<const M: usize>(&mut self, tokens: [u32; M]) -> Result<[u32; M], GpuError> {
+        self.launch_rows(tokens)?;
+        self.read_rows()
+    }
+
+    /// [`GpuModel::step_rows`] up to its readback: the pass launched, the copy of its ids to the host queued behind it, and
+    /// the model `M` positions on. [`GpuModel::read_rows`] of the same `M` is the next call of a pass or a step; between
+    /// them the caller may queue work that needs none of the ids (a draft's append of the pass's tapped rows).
+    pub fn launch_rows<const M: usize>(&mut self, tokens: [u32; M]) -> Result<(), GpuError> {
         const WHAT: &str = "GpuModel::step_rows";
         const { rows_fit::<B>(M) };
         let _busy = watchdog::busy(&self.watch, watchdog::STEP_ROWS, self.reads);
@@ -3358,15 +3376,31 @@ impl<B: Rows> GpuModel<B> {
             self.capture_rows::<M>()?;
         }
         self.body.plan_rows(self.gpu.stream(), &tokens, pos)?;
-        let tokens = self.run_pass::<M>(pos);
-        self.note_fault(WHAT, tokens)
+        let launched = self.launch_pass::<M>(pos);
+        self.note_fault(WHAT, launched)
     }
 
-    /// [`GpuModel::step_rows`]'s pass at `pos` once its rows are planned:
-    /// the enqueue or replay, then every row's readback, in row order. An
+    /// The ids of the pass [`GpuModel::launch_rows`] launched last, each row's greedy next token; a fault the pass raised is
+    /// the error. Refused by name when no pass of `M` rows waits for its read.
+    pub fn read_rows<const M: usize>(&mut self) -> Result<[u32; M], GpuError> {
+        const WHAT: &str = "GpuModel::step_rows";
+        const { rows_fit::<B>(M) };
+        let _busy = watchdog::busy(&self.watch, watchdog::STEP_ROWS, self.reads);
+        if self.unread.take() != Some(M) {
+            return Err(GpuError::state(
+                WHAT,
+                "no launched pass of these rows waits for its read",
+            ));
+        }
+        let ids = self.read_pass::<M>();
+        self.note_fault(WHAT, ids)
+    }
+
+    /// [`GpuModel::launch_rows`]'s pass at `pos` once its rows are planned:
+    /// the enqueue or replay, then the copy of every card head's ids. An
     /// error here can follow launches, so the caller passes it through
     /// [`GpuModel::note_fault`].
-    fn run_pass<const M: usize>(&mut self, pos: u32) -> Result<[u32; M], GpuError> {
+    fn launch_pass<const M: usize>(&mut self, pos: u32) -> Result<(), GpuError> {
         const WHAT: &str = "GpuModel::step_rows";
         self.one_pass = (B::HEADS == RowHeads::One).then_some(M);
         self.slot_rows = None;
@@ -3388,15 +3422,35 @@ impl<B: Rows> GpuModel<B> {
         self.name_host_refusal(r)?;
         self.stand_at(pos + crate::launch_u32(WHAT, "rows", M)?);
         self.reads += 1;
+        self.unread = Some(M);
+        let heads = pass_slice(&mut self.heads, &mut self.pass_heads, M, B::HEADS, WHAT)?;
+        for head in heads.iter_mut().filter(|h| !h.reads_on_host()) {
+            head.copy_tokens(&self.gpu)?;
+        }
+        Ok(())
+    }
+
+    /// The ids of the pass [`GpuModel::launch_pass`] launched, in row order: a card head's from the copy it queued, a host
+    /// head's from its own read.
+    fn read_pass<const M: usize>(&mut self) -> Result<[u32; M], GpuError> {
+        const WHAT: &str = "GpuModel::step_rows";
         let mut out = [0u32; M];
-        match B::HEADS {
-            RowHeads::PerRow => {
-                let heads = self.heads.get_mut(..M).ok_or(no_head(WHAT))?;
-                Head::read_rows(heads, &self.gpu, &mut out)?;
+        let heads = pass_slice(&mut self.heads, &mut self.pass_heads, M, B::HEADS, WHAT)?;
+        let read = |head: &Head| match head.reads_on_host() {
+            true => head.tokens(&self.gpu),
+            false => head.copied_tokens(),
+        };
+        match (B::HEADS, &*heads) {
+            (RowHeads::PerRow, heads) => {
+                for (o, head) in out.iter_mut().zip(heads) {
+                    let ids = read(head)?;
+                    *o = *ids
+                        .first()
+                        .ok_or(GpuError::state(WHAT, "the readback holds no tokens"))?;
+                }
             }
-            RowHeads::One => {
-                let head = one_head(&self.pass_heads, self.one_pass, M, WHAT)?;
-                let tokens = head.tokens(&self.gpu)?;
+            (RowHeads::One, [head]) => {
+                let tokens = read(head)?;
                 if tokens.len() != M {
                     return Err(GpuError::shape(
                         WHAT,
@@ -3405,6 +3459,7 @@ impl<B: Rows> GpuModel<B> {
                 }
                 out.copy_from_slice(&tokens);
             }
+            (RowHeads::One, _) => return Err(no_head(WHAT)),
         }
         Ok(out)
     }

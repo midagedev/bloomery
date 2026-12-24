@@ -104,17 +104,29 @@ impl Head128Scratch {
     /// ([`Head128Scratch::narrow_bytes`]).
     #[must_use]
     pub fn bytes(self, rows: u64) -> Option<u64> {
-        let partial = self.heads.checked_mul(self.segments)?.checked_mul(130)?;
+        self.bytes_parts(rows, rows)
+    }
+
+    /// [`Head128Scratch::bytes`] of a scratch whose partial segments hold `parts` rows, the rest `rows`: the row-at-a-time
+    /// attention of a longer walk runs `parts` rows a launch, and the tensor-core walk writes no partial.
+    #[must_use]
+    pub fn bytes_parts(self, rows: u64, parts: u64) -> Option<u64> {
+        let partial = self
+            .heads
+            .checked_mul(self.segments)?
+            .checked_mul(130)?
+            .checked_mul(parts)?
+            .checked_mul(4)?;
         let gate = if self.gate { 2 } else { 0 };
         let values = self
             .hidden
             .checked_mul(2)?
             .checked_add(self.query.checked_mul(2 + gate)?)?
-            .checked_add(self.key_value.checked_mul(2)?)?
-            .checked_add(partial)?;
+            .checked_add(self.key_value.checked_mul(2)?)?;
         let floats = values.checked_mul(rows)?.checked_mul(4)?;
         let route = super::ffn::dense_route_bytes(rows)?;
         floats
+            .checked_add(partial)?
             .checked_add(self.input.bytes(rows, self.hidden)?)?
             .checked_add(self.output.bytes(rows, self.query)?)?
             .checked_add(route)
