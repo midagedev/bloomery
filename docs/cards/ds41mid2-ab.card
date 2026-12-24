@@ -1,0 +1,19 @@
+# DeepSeek V4.1 Flash 1214 on one RTX 5090: the resident bonus alone, on the uniform spread of card experts. In the first sitting (ds41mid-ab,
+# 2026-12-24) the arms with per-layer counts 0.6:1.4 lost residency (pool_unhostable: the churn pool of the smallest layer's count is past the host's
+# free room), so they ran 43 to 53 tok/s; on the uniform spread 0.3 read 79.7 at 512 ids and 75.3 (two rounds) at 16,384, 0.1 read 58.1 and 56.8.
+# [derived] a miss costs the host about the same at each bonus, and the misses a step fall about evenly from 0.1 to 0.3: 0.2 sits near the middle.
+kind: ab
+question: what decode rate does bonus 0.2 on the uniform spread have over bonus 0.1?
+term: tok/s @ n=256, depth 16,384 ids (corpus-prose.ids), context 32,768, RTX 5090, residency at its default; (0.2 - 0.1) / 0.1 paired by round; 0.3 and
+  depth 512 are recorded beside it
+unit: %
+predict: +12..+25
+rounds: 3
+sd: 3 % assumed from the first sitting's spread at 512 ids
+condition: one lease, no other compute process on the card, no quantizer running
+decide-in: offer the user 0.2 beside 0.3 with both rates and both KLs
+decide-below: offer 0.3 or 0.1 only
+decide-above: check the residency word and the card experts of the three arms before the rate is used
+# outcome 2026-12-24: one clean pair at 16,384 ids (round 3): 61.2, 70.6, 78.8 tok/s at 0.1, 0.2, 0.3. Round 1 ran with experts still on disk; in round 2 the
+#   16,384-id arm came first in a shared load and the state check refused the next arm (72 MiB more held). A server sent 5 prompts of 10,000 and 16,000 ids holds
+#   40 MiB more after the first of each length and no more after that: no leak. Superseded by ds41mid3-ab.

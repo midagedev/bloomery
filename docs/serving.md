@@ -446,6 +446,26 @@ its cost in speed. `POST /residency/reset` returns to the load's placement.
 The swaps need a pool of host RAM, 1.6 GB for V4.1. Where RAM holds every expert and not the pool beside them, the V4.1 plan leaves the
 coldest experts to the disk and keeps the swaps (the load prints `host room ... -> ...`): faster than every expert in RAM with the residency off.
 
+**V4.1 steers its routing toward the card's experts** (on by default on one card). With experts on the host, each decode
+step of a file of one mix (`Q3_K_M`, `bq3km`) adds 0.3 to the router's score of every expert the card holds before it takes the top six, so it reads less on the host:
+on one RTX 5090, 256 ids after 16,384 came at 77.1 tok/s in the depth runner (`generate_ds41`, not the server), against 56.8 at 0.1, the
+default through 0.4.14. The trade is that
+the picks are not the file's own. Set `BLOOMERY_ROUTE_RESIDENT_BONUS` for a stricter one (2,048 positions of 16 texts, the
+1214 Q3_K_M file against itself at 0; the KL has a 95 % interval):
+
+| value | tok/s at 16K | KL divergence | same first pick | |
+|---|---|---|---|---|
+| 0.3 | 77.1 | 0.035 (0.026 to 0.046) | 92.9 % | the default |
+| 0.2 | 68.5 | 0.025 (0.018 to 0.033) | 95.2 % | |
+| 0.1 | 56.8 | 0.014 (0.010 to 0.019) | 96.3 % | the default through 0.4.14 |
+| 0 | not timed | 0 | 100 % | the file's own routing |
+
+By kind of text 0.3 read 0.017 on code, 0.046 on English and 0.036 on Korean, where 90.2 % of the first picks are the same. The older
+`bq3km` file loses more: its perplexity rose 7.1 % at 0.3 and 1.5 % at 0.2 (`docs/research/route-dials.md`). A pyramid file
+(`PyramidB`) keeps its own bonus, 0.15 on the first routed layer to 0.70 on the last. Beside an expert tier card
+(`--place bp`) the unset bonus is 0.1. A load with a draft takes none, and a card that holds every expert picks what it
+would without it.
+
 **A long prompt in one pass** (V4.1, on by default). A text prompt of 8,192 ids or more is read layer by layer over up to 16,384 rows at
 once: each host expert crosses the link once a pass instead of being read by the CPU every 512 rows. Behind a server with nothing set, on
 one RTX 5090, a 16K prompt of the 1214 file with its r8 sidecar read at 1,401 and 1,422 tok/s against 587 and 594, and an

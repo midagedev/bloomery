@@ -1,0 +1,25 @@
+# DeepSeek V4.1 Flash 1214 on one RTX 5090: the resident bonus alone, on the uniform spread of card experts. In the first sitting (ds41mid-ab,
+# 2026-12-24) the arms with per-layer counts 0.6:1.4 lost residency (pool_unhostable: the churn pool of the smallest layer's count is past the host's
+# free room), so they ran 43 to 53 tok/s; on the uniform spread 0.3 read 79.7 at 512 ids and 75.3 (two rounds) at 16,384, 0.1 read 58.1 and 56.8.
+# The second sitting (ds41mid2-ab) kept one clean pair at 16,384 ids (61.2, 70.6, 78.8 tok/s): its first round ran before the experts were in memory, its second
+# failed where the 16,384-id arm came first in a shared load (72 MiB more held on the card). So this one runs the deep arms only, one load each.
+# [derived] a miss costs the host about the same at each bonus, and the misses a step fall about evenly from 0.1 to 0.3: 0.2 sits near the middle.
+kind: ab
+question: what decode rate does bonus 0.2 on the uniform spread have over bonus 0.1, each arm in its own load?
+term: tok/s @ n=256, depth 16,384 ids (corpus-prose.ids), context 32,768, RTX 5090, residency at its default; (0.2 - 0.1) / 0.1 paired by round; 0.3 and
+  depth 512 are recorded beside it
+unit: %
+predict: +12..+25
+rounds: 4
+sd: 3 % assumed from the first sitting's spread at 512 ids
+condition: one lease, no other compute process on the card, no quantizer running
+decide-in: offer the user 0.2 beside 0.3 with both rates and both KLs
+decide-below: offer 0.3 or 0.1 only
+decide-above: check the residency word and the card experts of the three arms before the rate is used
+# outcome 2026-12-24, 4 rounds, one load a row, residency on in every row: 0.1 56.84 [56.39..57.25], 0.2 68.52 [68.04..69.09], 0.3 77.12 [74.90..78.49] tok/s,
+#   mean over 256 ids after 16,384: 0.2 is +20.6 % over 0.1 and 0.3 +35.7 %, inside the band. KL to bonus 0 at 2,048 positions: 0.0143, 0.0251, 0.0352.
+# decision 2026-12-24: 0.3 is the unset value on one card (the fast setting is the default, the stricter ones an option); 0.2 and 0.1 are listed beside it in docs/serving.md.
+# quality 2026-12-24 (kl.py over the top 100 log-probabilities the server returned at 128 positions of each of 16 texts, against bonus 0; ppl, same first pick, KL [95 %]):
+#   0.1 all 3.645 96.3 % 0.0143 [0.0103, 0.0185]; English 3.248 96.0 % 0.0158; Korean 6.185 95.8 % 0.0172; code 1.960 97.7 % 0.0078
+#   0.2 all 3.653 95.2 % 0.0251 [0.0178, 0.0329]; English 3.263 95.1 % 0.0288; Korean 6.175 94.0 % 0.0304; code 1.969 97.3 % 0.0115
+#   0.3 all 3.682 92.9 % 0.0352 [0.0255, 0.0462]; English 3.312 93.1 % 0.0464; Korean 6.185 90.2 % 0.0360; code 1.982 96.7 % 0.0171

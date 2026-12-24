@@ -3737,7 +3737,7 @@ weekly-gpu-ds41-flowcounts:
 # identical and the draft arm both kept and rejected a proposal (0 < accepts < proposals in its draft summary).
 # The draft arm runs at BLOOMERY_MTP_WIDTH=fixed: the gate pins the draft's tokens, and the width chooser's `cost` mode
 # decides on host wall time, so under load it verifies only its warm-up passes.
-# The plain arm runs at BLOOMERY_ROUTE_RESIDENT_BONUS=0: an unset bonus is 0.1 on a V4.1 decode with a hot subset on the card and 0
+# The plain arm runs at BLOOMERY_ROUTE_RESIDENT_BONUS=0: an unset bonus is not 0 on a V4.1 decode with a hot subset on the card and 0
 # beside a draft (its verify rows pick without it), so the plain arm is pinned to the draft arm's picks; gate_serve_start's (s11)
 # holds the unset default and the draft's 0.
 # Two loads, each its own tools/gpu-gate.sh run: the gate compares the CLI's two arms as shipped; logs in target/draft-gate/.
@@ -4802,9 +4802,9 @@ weekly-gpu-glm5next-media-serve:
 # meets: an unknown name 64, a path given as a name 64 with `-m` in `next`, an embedding file 65, a card budget below the floor 80, a bad
 # lever 78, a held port 83 found before the load, each ending in an `error` event of its code. The launcher's checks (`gate_serve_preflight`) run beside it: the normal inputs reaching the fetch, and a seat word alone starting by name and refusing offline as `network`. Each of (s1) to (s3) is preceded by a `--plan`
 # run of its arguments. It holds the image-flag starts at the fixture tier, which the real-tier seat gates do not. The bloomery-serve built is the release's
-# (--features glm5next,clef,vision,mimo2,solar2). Both cards in view
-# (BLOOMERY_CARD=both: both gate locks, alone in a batch): with `--place a` the other card is off the plan, so the tower sits there and no
-# fixture card budget has to hold its reserve; one card in view would drop the repo's projector or refuse the reserve. Fixture-only
+# (--features glm5next,clef,vision,mimo2,solar2). One card in view: the tower's bytes are a reserve of the stage card's plan, and a projector
+# the repo brought runs on demand. With `BLOOMERY_CARD=both` (both gate locks, alone in a batch) `--place a` leaves the other card off the
+# plan and the tower sits there; the gate reads the cards in view and wants the seat that goes with them. Fixture-only
 # (tools/ref/fixture-only.sh): the real tier would hash the real shards and start the real model three times, so a real-tier batch
 # defers the recipe by name. Predicted wall [derived from gate-times.tsv: glm5next-twocard at the fixture tier is 49 s median over eight
 # loads, qwen38-serve 89 s over ten-plus spawns]: four starts of about 8 s, three `--plan` runs of about 2 s, a warm build, the sha256 of the
@@ -4815,7 +4815,7 @@ weekly-gpu-glm5next-media-serve:
 # (`--bin`: no other bin of the package is compiled or linked) against the `bloomery-serve` the first command built.
 [group('solo')]
 gate-gpu-serve-start-glm:
-    BLOOMERY_MODEL=glm5next BLOOMERY_CARD=both ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-serve-start-glm && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_serve_start && D=target/serve-start-gate/glm && rm -rf $D && mkdir -p $D && bash tools/gpu-gate.sh gate_serve_start --family glm --dir $D'
+    BLOOMERY_MODEL=glm5next ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-serve-start-glm && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_serve_start && D=target/serve-start-gate/glm && rm -rf $D && mkdir -p $D && bash tools/gpu-gate.sh gate_serve_start --family glm --dir $D'
     ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-serve-start-glm && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --bin gate_serve_preflight -- --ignored --exact preflight::hw_a_device_list_alias_reaches_the_selected_seat'
     ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-serve-start-glm && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --bin gate_serve_preflight -- --ignored --exact preflight::hw_preflight_normal_inputs_reach_the_fetch'
     ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-serve-start-glm && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --bin gate_serve_preflight -- --ignored --exact preflight::hw_a_seat_word_alone_starts_by_name_and_refuses_offline'
@@ -4832,7 +4832,7 @@ gate-gpu-serve-start-glm:
 # `--plan` runs of about 3 s over the same set, 14 s + 10 s + 6 s]; the bound is the runner's 900 s.
 [group('solo')]
 gate-gpu-serve-start-ds41:
-    BLOOMERY_MODEL=deepseek41 BLOOMERY_CARD=both ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-serve-start-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_serve_start && D=target/serve-start-gate/ds41 && rm -rf $D && mkdir -p $D && bash tools/gpu-gate.sh gate_serve_start --family ds41 --dir $D'
+    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-serve-start-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_serve_start && D=target/serve-start-gate/ds41 && rm -rf $D && mkdir -p $D && bash tools/gpu-gate.sh gate_serve_start --family ds41 --dir $D'
 
 # The MiMo seat of `bloomery-serve` (gate_mimo2_serve): the refusals before any load (--plan's default context, the one
 # slot, the tier card), one server at --ctx 4160 --parallel 1 holding its load and listening records, the three prompts'
@@ -4879,7 +4879,7 @@ gate-qwen4exp-meta:
 # and every request under an HTTP timeout, so the driver ends when the server does.
 # The server starts at BLOOMERY_ROUTE_RESIDENT_BONUS=0: the trace is the reference of the router's own picks (the
 # set D2 trains on), bloomery-serve-ds41 acts on the lever, and under plan (a), which leaves host experts, an
-# unset bonus is 0.1 where the load keeps a hot subset on the card and no draft runs, which moves the picks the
+# unset bonus is 0.3 (0.1 beside a tier card) where the load keeps a hot subset on the card and no draft runs, which moves the picks the
 # trace records (docs/research/route-dials.md says the same of a census). A reference trace, not a gate: its
 # defaults twins row is a dated none.
 route-trace-chat OUT PROMPTS='tools/ref/data/d2-prompts-ko.tsv,tools/ref/data/d2-prompts-en-code.tsv':
