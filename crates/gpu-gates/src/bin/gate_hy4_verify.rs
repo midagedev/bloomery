@@ -40,6 +40,12 @@
 //!   of the prompt, whose proposals are kept. The same ids both times.
 //! - `whole_card_verify_is_steps`: `verify_is_steps` and `commit_takes_back` at the widest pass on
 //!   the load with no host share (`arm_verify`, whose second call is refused by name).
+//! - `second_stream_is_steps`: the same on a whole-card load whose passes run the output gate's projection and the
+//!   shared expert on a stream beside the chain, as an integrated device's do unasked, opened here on any card
+//!   (`Body::set_verify_stream`): every width as the card runs it, then the narrowest and the widest pass with each
+//!   fork held back past what the chain runs beside it ([`SecondStream::Late`]), so that a launch of the chain that
+//!   reads the fork's rows ahead of the join reads old ones however the card orders the two. The forms the fork
+//!   writes are inside the reserve, and the stream is not changed after a pass.
 //! - `draft_tap_is_the_step`: the draft's tap (`arm_draft`) on the sparse layers: each verified row's
 //!   selected list and hidden row the step's at that position; after a prompt call, of more ids than
 //!   a list is wide and of fewer, lists of the call's last row (every row before it where they fit)
@@ -107,8 +113,8 @@ mod gate {
     };
     use bloomery_gpu_hy4::dfly::Tapped;
     use bloomery_gpu_hy4::{
-        Body, LeaveOut, LiveStore, LiveStores, MAX_ROWS, PASS_ROWS, PassShape, arm_draft,
-        arm_verify, draft_tap_bytes, verify_bytes,
+        Body, LeaveOut, LiveStore, LiveStores, MAX_ROWS, PASS_ROWS, PassShape, SecondStream,
+        arm_draft, arm_verify, draft_tap_bytes, verify_bytes,
     };
     use model::arch::Arch;
     use model::arch::hy4::place::PlanInputs;
@@ -958,6 +964,42 @@ mod gate {
         Ok(Session::from_model(m, u32::try_from(CTX)?))
     }
 
+    /// Clause `second_stream_is_steps`: the whole-card load with the verify's second stream `how`, over the widths `ms`.
+    fn second_stream_is_steps(
+        ids: &[u32],
+        how: SecondStream,
+        ms: &[usize],
+        reserve: u64,
+    ) -> Result<bool, GateError> {
+        let tag = format!("second_stream_is_steps {how:?}");
+        let mut m = Body::open(Gpu::new()?, open_split(Arch::Hy4, RECIPE)?, CARD_CTX)?;
+        arm_verify(&mut m)?;
+        let one = m.body(NAME)?.verify_device_bytes();
+        let (gpu, w, body) = m.body_parts(NAME)?;
+        body.set_verify_stream(gpu, w, how)?;
+        let made = body.verify_device_bytes();
+        let mut ok = made as u64 <= reserve;
+        println!(
+            "{tag}: the verify's {made} bytes ({one} as loaded) inside its reserve of {reserve} {}",
+            verdict(ok)
+        );
+        m.set_mode(StepMode::Graph);
+        let mut s = Session::from_model(m, u32::try_from(CARD_CTX)?);
+        let cs = cases(&mut s, ids, &STARTS[..2])?;
+        ok &= verify_is_steps(&mut s, &cs, ms, &tag)?;
+        ok &= commit_takes_back(&mut s, &cs[..1], &[MAX_ROWS], &tag)?;
+        s.reset()?;
+        s.model_mut().set_mode(StepMode::Eager);
+        ok &= verify_is_steps(&mut s, &cs[..1], &[4], &format!("{tag} eager"))?;
+        let (gpu, w, body) = s.model_mut().body_parts(NAME)?;
+        let late = body.set_verify_stream(gpu, w, SecondStream::Off).err();
+        let good = late
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("a second stream set after a pass"));
+        println!("{tag}: set after a pass: {late:?} {}", verdict(good));
+        Ok(ok && good)
+    }
+
     pub fn run() -> Result<(), GateError> {
         if Tier::from_env()? != Tier::Fixture {
             return Err(format!(
@@ -1077,6 +1119,11 @@ mod gate {
         let tag = "whole_card_verify_is_steps";
         ok &= verify_is_steps(&mut s, &cs, &[2, MAX_ROWS], tag)?;
         ok &= commit_takes_back(&mut s, &cs, &[MAX_ROWS], tag)?;
+        drop(s);
+
+        let reserve = verify_bytes(&read.hp, CARD_CTX)?;
+        ok &= second_stream_is_steps(&ids, SecondStream::On, &widths, reserve)?;
+        ok &= second_stream_is_steps(&ids, SecondStream::Late, &[2, MAX_ROWS], reserve)?;
 
         println!("{}", tier::tally_line());
         if !ok {
@@ -1084,7 +1131,8 @@ mod gate {
         }
         println!(
             "PASSED: {NAME}: a verify of 2 to {MAX_ROWS} rows is as many decode steps bit for bit \
-             in every row and every store, on the placed load and the whole-card one; a commit of \
+             in every row and every store, on the placed load and the whole-card one, there with \
+             the second stream too; a commit of \
              every accepted count leaves the undrafted run's stores and next {AFTER} steps, over a \
              page's end, up to the context's end, before a cut and across a slot swap; the \
              take-back of the window ring, of the open pool and of the engram history is each seen \

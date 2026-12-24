@@ -18,6 +18,9 @@
 //!   pool holds. The count of live keys is the position's word, laid anew each call;
 //! - the **engram history** goes back to its copy from before the pass and takes the accepted ids.
 //!
+//! Where the step runs work beside its chain ([`crate::body::Side`]) the pass does too, the same two
+//! parts on a stream of its own ([`ColSide`]).
+//!
 //! The pass's buffers exist only on a load whose plan reserves them
 //! (`PlanInputs::verify_reserve`) or that [`arm_verify`] gave them; the step and the prompt pass
 //! are the same with and without them.
@@ -35,7 +38,7 @@ use bloomery_gpu::latent::{INDEX_HEAD, INDEX_ROW, POOL};
 use bloomery_gpu::model::{RowHeads, Rows};
 use bloomery_gpu::routed_block::{RouteIn, RoutedRows, RouterEntry};
 use bloomery_gpu::weights::Weights;
-use bloomery_gpu::{DeviceTensor, Gpu, GpuError, GpuModel, WindowMut};
+use bloomery_gpu::{Branch, DeviceTensor, Gpu, GpuError, GpuModel, Q8Act, WindowMut, copy_row};
 use bloomery_levers::PromptAttention;
 use cuda_core::{CudaStream, DeviceBuffer};
 use engram::hash::History;
@@ -46,11 +49,11 @@ use runtime::sched::{self, At, LayerProgram, Overlap, PortKind};
 
 use super::pass::site_widths;
 use super::{
-    Buf, Cfg, ColForms, ColHeads, Env, FFN_NORM, FFN_OUT, INDEX_RING, L_OUT, N_EXPERT, N_USED,
-    PassShape, Proj, Prompt, Span, Turn, WalkTaps, attention, engram, ffn, io, post, pre_norm,
-    project, stage, tap, tap_words, win, winu,
+    Arms, Buf, Cfg, ColForms, ColHeads, Env, FFN_NORM, FFN_OUT, INDEX_RING, L_OUT, N_EXPERT,
+    N_USED, PassShape, Proj, Prompt, Span, Turn, WalkTaps, attention, engram, ffn, io, post,
+    pre_norm, project, project_cols, stage, tap, tap_words, win, winu,
 };
-use crate::body::{Body, Ffn, Layer, ROW, Shape, Store};
+use crate::body::{Body, Ffn, Glu, Layer, ROW, Shape, Store};
 use crate::draft_tap::DraftTap;
 
 /// The most rows one verify runs.
@@ -81,6 +84,92 @@ pub enum LeaveOut {
     History,
 }
 
+/// The verify's second stream, as a gate or a bench sets it ([`Body::set_verify_stream`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecondStream {
+    /// One stream, on any device.
+    Off,
+    /// The second stream, on any device. A load has it where its step has one.
+    On,
+    /// [`SecondStream::On`], each fork behind [`LATE_COPIES`] copies that outlast what the chain runs
+    /// beside it: a launch of the chain that reads the fork's rows before the join reads old ones.
+    Late,
+}
+
+/// The copies a late fork runs first, and the values of each.
+const LATE_COPIES: usize = 8;
+const LATE_VALUES: usize = 1 << 25;
+
+/// What a pass runs beside its chain, on a stream behind the chain's: the output gate's projection
+/// beside the launches from the query to the heads' values, and the shared expert beside the router
+/// and the routed experts. Its forms and its stage are its own, and no launch of the chain writes
+/// them: the chain fills the form the latent up reads while the fork fills the one the shared
+/// expert's down reads, and the released model has the two at one width.
+pub(super) struct ColSide {
+    branch: Branch,
+    forms: ColForms,
+    /// Whether the layer being walked forks. One with a host share keeps one stream: its shared
+    /// expert already runs beside the host's experts.
+    pub(super) lent: bool,
+    late: Option<[DeviceBuffer<f32>; 2]>,
+}
+
+impl ColSide {
+    /// The second stream of passes over `layers`. Load-time only.
+    fn new(gpu: &Gpu, w: &Weights, layers: &[Layer], late: bool) -> Result<ColSide, GpuError> {
+        let stream = gpu.stream();
+        let sites: Vec<&super::Site> = layers.iter().flat_map(ColSide::sites).collect();
+        let copy = || DeviceBuffer::zeroed(stream, LATE_VALUES);
+        Ok(ColSide {
+            branch: Branch::behind(gpu.stream_handle())?,
+            forms: ColForms::new(stream, w, &sites, MAX_ROWS)?,
+            lent: false,
+            late: if late { Some([copy()?, copy()?]) } else { None },
+        })
+    }
+
+    /// The sites whose launches a fork holds.
+    fn sites(layer: &Layer) -> Vec<&super::Site> {
+        let mut sites = vec![&layer.gate];
+        if let Ffn::Routed { shared, .. } = &layer.ffn {
+            sites.extend([&shared.gate, &shared.up, &shared.down]);
+        }
+        sites
+    }
+
+    /// The device bytes of [`ColSide::new`], whatever the sites' types.
+    fn bytes_at(hp: &Hparams, sh: &Shape) -> usize {
+        let ins = [sh.hidden, hp.experts.shared_width];
+        let one_row: usize = ins.iter().map(|&k| Q8Act::bytes_at(1, k)).sum();
+        let widest = (sh.max_heads * sh.head_v)
+            .max(sh.hidden)
+            .max(hp.experts.shared_width);
+        one_row + ColForms::bytes_at(&ins, widest, MAX_ROWS)
+    }
+
+    /// Run `launches` beside the chain from here to [`ColSide::rejoin`]. The rows they write are the
+    /// chain's to read only after it.
+    pub(super) fn fork(
+        &mut self,
+        launches: impl FnOnce(&CudaStream, &mut ColForms) -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        let fork = self.branch.fork()?;
+        if let Some([from, to]) = self.late.as_mut() {
+            for _ in 0..LATE_COPIES {
+                copy_row(fork.stream(), from, to, LATE_VALUES)?;
+            }
+        }
+        launches(fork.stream(), &mut self.forms)?;
+        fork.leave();
+        Ok(())
+    }
+
+    /// Have the chain wait for the fork's launches.
+    pub(super) fn rejoin(&mut self) -> Result<(), GpuError> {
+        self.branch.rejoin()
+    }
+}
+
 /// A verify whose rows wait for their commit.
 #[derive(Clone, Copy, Debug)]
 struct Pending {
@@ -102,6 +191,9 @@ pub struct RowsPass {
     before: Option<History>,
     pending: Option<Pending>,
     leave_out: Option<LeaveOut>,
+    /// A pass was enqueued: a graph may address the second stream's forms.
+    walked: bool,
+    /// The bytes beside the second stream's.
     bytes: usize,
 }
 
@@ -109,9 +201,9 @@ pub struct RowsPass {
 /// [`RowsPass::new`] makes: the prompt batch's buffers at [`MAX_ROWS`] rows
 /// ([`super::pass_bytes`], whose wide forms and routed GEMM rows, which the verify does not make,
 /// stand for its one-row forms and its card leg), the forms a K-quant site reads several rows in
-/// ([`ColForms::bytes_at`]), the step's per-head launches' ([`ColHeads`]) and a stage a window
-/// layer. A plan counts them as `PlanInputs::verify_reserve`, and the load holds the
-/// made bytes to it.
+/// ([`ColForms::bytes_at`]), the step's per-head launches' ([`ColHeads`]), a stage a window layer and
+/// the second stream's forms ([`ColSide`]), which a load on a card with its own memory leaves out. A
+/// plan counts them as `PlanInputs::verify_reserve`, and the load holds the made bytes to it.
 ///
 /// # Errors
 /// [`GpuError`] by name for a shape the body is not built for.
@@ -129,7 +221,8 @@ pub fn verify_bytes(hp: &Hparams, ctx: usize) -> Result<u64, GpuError> {
         .max((HC + 1) * sh.hidden)
         .max(hp.dense_ff);
     let cols = ColForms::bytes_at(&site_widths(hp, &sh), widest, MAX_ROWS);
-    Ok(batch + (stages + heads + cols) as u64)
+    let side = ColSide::bytes_at(hp, &sh);
+    Ok(batch + (stages + heads + cols + side) as u64)
 }
 
 impl RowsPass {
@@ -138,6 +231,11 @@ impl RowsPass {
         let stream = gpu.stream();
         let mut p = Prompt::of_step(gpu, w, body, CFG)?;
         p.hold_ring = true;
+        if body.side.is_some()
+            && let Arms::Cols(_, side) = &mut p.wide
+        {
+            *side = Some(Box::new(ColSide::new(gpu, w, &body.layers, false)?));
+        }
         let mut downs = DownForms::NONE;
         for layer in &body.layers {
             if let Ffn::Routed { stacks, .. } = &layer.ffn
@@ -183,6 +281,7 @@ impl RowsPass {
             before: None,
             pending: None,
             leave_out: None,
+            walked: false,
             bytes,
         })
     }
@@ -190,7 +289,18 @@ impl RowsPass {
     /// The device bytes the verify holds.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.bytes
+        let side = match &self.p.wide {
+            Arms::Cols(_, Some(side)) => side.forms.bytes(),
+            _ => 0,
+        };
+        self.bytes + side
+    }
+
+    /// Join a fork that a failed pass left open.
+    pub(crate) fn join(&mut self) {
+        if let Arms::Cols(_, Some(side)) = &mut self.p.wide {
+            drop(side.branch.walk());
+        }
     }
 
     /// Have every later take-back leave a store out ([`LeaveOut`]), or none. A gate's instrument.
@@ -254,7 +364,7 @@ struct Routed<'a> {
     down_lat: &'a super::Site,
     up_lat: &'a super::Site,
     stacks: &'a [String; 3],
-    shared: &'a crate::body::Glu,
+    shared: &'a Glu,
     clamp: f32,
 }
 
@@ -280,6 +390,23 @@ fn routed(layers: &[Layer], l: usize) -> Result<Routed<'_>, GpuError> {
     }
 }
 
+/// The shared expert `glu` over `m` rows of `xn` into `shared` by way of `fg`, `fu` and `fa`, on `stream`
+/// through `forms`.
+fn shared_expert(
+    at: (&Env<'_>, &CudaStream),
+    forms: &mut ColForms,
+    (l, m, glu): (usize, usize, &Glu),
+    xn: &DeviceBuffer<f32>,
+    [fg, fu, fa, shared]: [&mut DeviceBuffer<f32>; 4],
+) -> Result<(), GpuError> {
+    let (env, stream) = at;
+    let (ff, hidden) = (glu.ff, env.sh.hidden);
+    let halves = &mut [(&glu.gate, ff, &mut *fg), (&glu.up, ff, &mut *fu)];
+    project_cols(at, forms, (l, m), xn, halves)?;
+    env.gpu.elem().enqueue_swiglu(stream, fg, fu, m * ff, fa)?;
+    project_cols(at, forms, (l, m), fa, &mut [(&glu.down, hidden, shared)])
+}
+
 impl RowsWalk<'_> {
     fn span(&self) -> Span {
         Span {
@@ -294,8 +421,13 @@ impl RowsWalk<'_> {
         self.side.as_ref().is_some_and(|s| s.hosted(l))
     }
 
-    /// Layer `l`'s engram site and attention sub-layer, a window layer's rows left in its stage.
+    /// Layer `l`'s engram site and attention sub-layer, a window layer's rows left in its stage. From
+    /// here on the layer's launches take the second stream or not.
     fn attention_half(&mut self, l: usize) -> Result<(), GpuError> {
+        let lent = !self.hosted(l);
+        if let Arms::Cols(_, Some(side)) = &mut self.p.wide {
+            side.lent = lent;
+        }
         if self.env.layers[l].engram.is_some() {
             engram(&self.env, self.p, l, self.span())?;
             self.cur ^= 1;
@@ -319,12 +451,16 @@ impl RowsWalk<'_> {
 
     /// A routed layer's block from the feed-forward norm to the experts' input: the router over the
     /// rows and the latent down, into the boundary on a hosted layer (`hy`), whose handoff and go
-    /// follow.
+    /// follow. The shared expert starts beside them where the layer takes the second stream.
     fn routed_front(&mut self, l: usize, hy: Option<&mut Hybrid<HostRun>>) -> Result<(), GpuError> {
         let env = self.env;
         let Env { gpu, w, sh, k, .. } = env;
         let (sp, m) = (self.span(), self.m);
-        let down_lat = routed(env.layers, l)?.down_lat;
+        let Routed {
+            down_lat,
+            shared: glu,
+            ..
+        } = routed(env.layers, l)?;
         let Prompt {
             gemm,
             dense,
@@ -343,6 +479,10 @@ impl RowsWalk<'_> {
             probs,
             ids,
             weights,
+            fg,
+            fu,
+            fa,
+            shared,
             ..
         } = buf;
         pre_norm(
@@ -353,6 +493,11 @@ impl RowsWalk<'_> {
             &names::ffn_norm(l),
         )?;
         tap(gpu, taps, (l, FFN_NORM), (&*xn, 0), (0, m, sh.hidden))?;
+        if let Some(side) = wide.side() {
+            side.fork(|stream, forms| {
+                shared_expert((&env, stream), forms, (l, m, glu), xn, [fg, fu, fa, shared])
+            })?;
+        }
         let r = RouteIn {
             w: w.f32_tensor(WHAT, &names::ffn_gate_inp(l))?,
             bias: Some(w.f32_buf(WHAT, &names::exp_probs_b(l))?),
@@ -382,11 +527,12 @@ impl RowsWalk<'_> {
         side.go_cols(gpu, (&*ids, &*weights), hy, (l, m), self.sel)
     }
 
-    /// The card's work of a routed layer: the shared expert over the rows, and the card's slots
-    /// over the latent rows (the boundary's on a hosted layer), summed in slot order.
+    /// The card's work of a routed layer: the shared expert over the rows, unless the second stream
+    /// has it, and the card's slots over the latent rows (the boundary's on a hosted layer), summed in
+    /// slot order.
     fn routed_shadow(&mut self, l: usize, hy: Option<&Hybrid<HostRun>>) -> Result<(), GpuError> {
         let env = self.env;
-        let Env { gpu, w, sh, k, .. } = env;
+        let Env { gpu, w, k, .. } = env;
         let m = self.m;
         let Routed {
             stacks,
@@ -394,14 +540,7 @@ impl RowsWalk<'_> {
             clamp,
             ..
         } = routed(env.layers, l)?;
-        let Prompt {
-            gemm,
-            dense,
-            wide,
-            buf,
-            ..
-        } = &mut *self.p;
-        let pr = Proj::open(&env, (&*gemm, dense), wide, (l, m))?;
+        let Prompt { wide, buf, .. } = &mut *self.p;
         let Buf {
             xn,
             fg,
@@ -414,17 +553,12 @@ impl RowsWalk<'_> {
             weights,
             ..
         } = buf;
-        project(
-            &pr,
-            wide,
-            l,
-            m,
-            xn,
-            &mut [(&glu.gate, glu.ff, fg), (&glu.up, glu.ff, fu)],
-        )?;
-        gpu.elem()
-            .enqueue_swiglu(gpu.stream(), fg, fu, m * glu.ff, fa)?;
-        project(&pr, wide, l, m, fa, &mut [(&glu.down, sh.hidden, shared)])?;
+        if wide.side().is_none()
+            && let Arms::Cols(forms, _) = wide
+        {
+            let at = (&env, gpu.stream());
+            shared_expert(at, forms, (l, m, glu), xn, [fg, fu, fa, shared])?;
+        }
         let (normed, sel, n_card) = match (hy, self.side.as_deref()) {
             (Some(hy), Some(side)) => (hy.boundary().normed(), &*self.sel, side.n_card(l)),
             _ => (&*lat, &*ids, N_EXPERT),
@@ -487,6 +621,9 @@ impl RowsWalk<'_> {
             Some(hsum) => hsum,
         };
         project(&pr, wide, l, m, sum, &mut [(up_lat, hid, lat_up)])?;
+        if let Some(side) = wide.side() {
+            side.rejoin()?;
+        }
         elem.enqueue_add(stream, lat_up, shared, m * hid, f)?;
         let gain = w.f32_buf(WHAT, &names::post_ffw_norm(l))?;
         elem.enqueue_rms_norm(stream, f, gain, sh.eps, hid, m, out)?;
@@ -566,8 +703,10 @@ fn enqueue(gpu: &Gpu, w: &Weights, body: &mut Body, head: &mut Head) -> Result<(
         leg,
         sel,
         stages,
+        walked,
         ..
     } = rows.as_deref_mut().ok_or(NO_VERIFY)?;
+    *walked = true;
     let env = Env {
         gpu,
         w,
@@ -731,6 +870,33 @@ impl Body {
     /// The load's verify, for a gate that arms its taps or leaves a store out of the take-back.
     pub fn verify_mut(&mut self) -> Option<&mut RowsPass> {
         self.rows.as_deref_mut()
+    }
+
+    /// Set the verify's second stream, before its first pass: a gate runs it on a card whose step has
+    /// none, a bench times the pass without it. Refused by name once a pass ran, whose graph
+    /// addresses the forms this would drop, and on a load made without a verify. Load-time only.
+    pub fn set_verify_stream(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        how: SecondStream,
+    ) -> Result<(), GpuError> {
+        let Body { layers, rows, .. } = self;
+        let rows = rows.as_deref_mut().ok_or(NO_VERIFY)?;
+        if rows.walked {
+            return Err(GpuError::shape(
+                WHAT,
+                "a second stream set after a pass: the graphs address the first one's forms",
+            ));
+        }
+        if let Arms::Cols(_, side) = &mut rows.p.wide {
+            *side = match how {
+                SecondStream::Off => None,
+                SecondStream::On => Some(Box::new(ColSide::new(gpu, w, layers, false)?)),
+                SecondStream::Late => Some(Box::new(ColSide::new(gpu, w, layers, true)?)),
+            };
+        }
+        Ok(())
     }
 
     /// The load's verify, for an instrument that reads its taps.

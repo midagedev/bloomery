@@ -1551,6 +1551,9 @@ impl ChainBody for Body {
         if let Some(side) = self.side.as_mut() {
             drop(side.branch.walk());
         }
+        if let Some(rows) = self.rows.as_deref_mut() {
+            rows.join();
+        }
         self.settle_rooms()?;
         if let Some(p) = self.placed.as_mut() {
             let t_settle = Instant::now();
