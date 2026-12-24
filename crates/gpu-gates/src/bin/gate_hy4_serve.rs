@@ -81,8 +81,10 @@
 //! - `a_draft_reads_logprobs_and_a_schema`: on the same two servers the draw asked with `n_probs`, whose
 //!   ids and probabilities are the plain server's with proposals kept, and a greedy answer held to a
 //!   JSON schema, whose text is the plain server's with ids proposed.
-//! - `a_draft_with_no_expert_on_the_card`: both servers again, each at its plan's floor, where no layer
-//!   holds an expert on the card: the plain server's greedy and drawn ids, proposals kept.
+//! - `a_draft_with_no_expert_on_the_card`: both servers again, each at its plan's floor, where layers with
+//!   no expert on the card stand (counted; every layer, unless an expert is smaller than what the floor's
+//!   rounding leaves) and both servers hold one split: the plain server's greedy and drawn ids, proposals
+//!   kept.
 //! - `a_draft_beside_the_model_is_found`: the same with nothing named, the seeded folder under a
 //!   `-DFly2.1` name beside the model's, behind the width chooser, which may turn the draft off before
 //!   the draw.
@@ -106,6 +108,10 @@
 //!   name and the clause is red; so does a stream ring the plan does not count (the tower's
 //!   reserve leaves the fixture plan no ring term, and a ring sized from the card's free bytes
 //!   is past the plan at the first prompt, `refuse_card_past_plan`).
+//! - `a_load_with_images_holds_the_pass` (with `--mmproj`): on a card where the draft leaves the step its
+//!   room and the pass none, a found draft goes and the images are answered, and one asked for is refused
+//!   at start by name. FAIL-first: a load that steps its prompt under a projector listens, answers 500 to
+//!   its first image and stops.
 
 #[cfg(all(feature = "deepseek41", feature = "hy4"))]
 fn main() -> std::process::ExitCode {
@@ -201,6 +207,8 @@ mod gate {
     const IMAGE_ASK: &str = "Describe this image in one short sentence.";
     /// The ids an image request is answered with, more than the widest window keeps.
     const IMAGE_N: usize = 16;
+    /// How a load that takes images and has no room for the prompt pass is refused.
+    const IMAGE_NEEDS_THE_PASS: &str = "--mmproj: an image needs the prompt pass";
 
     /// The greedy ids of the drafts' clauses, the ids of their seeded draw, and how often their prompt
     /// repeats [`P_TEXT`].
@@ -362,19 +370,7 @@ mod gate {
         let mut ok = true;
         let block = Beside::Block(named, folder);
         let ask = Some("dspark");
-        let beside_model = |model: &str| {
-            let near = dir.join("near");
-            let at = near.join(format!("{model}-GGUF"));
-            std::fs::create_dir_all(&at)?;
-            let draft = near.join(format!("Hy4.1-flash{}", BESIDE.end));
-            if draft.symlink_metadata().is_err() {
-                std::os::unix::fs::symlink(std::fs::canonicalize(folder)?, draft)?;
-            }
-            let file = at.join(format!("{model}-00001-of-00001.gguf"));
-            linked(&file)?;
-            Ok::<_, GateError>(file)
-        };
-        let found = beside_model("Hy4.1-flash")?;
+        let found = beside_model(dir, folder, "Hy4.1-flash")?;
         let mut plain: Option<Answers> = None;
         let mut floors = Vec::new();
         let fixed: &[_] = &[(bloomery_levers::MTP_WIDTH, "fixed")];
@@ -603,7 +599,7 @@ mod gate {
                 ("warning: --draft-model:", "state Hy4,"),
                 true,
             )?;
-            let near = beside_model("Hy4-flash")?;
+            let near = beside_model(dir, folder, "Hy4-flash")?;
             good &= refused(
                 "asked-hy4",
                 Beside::Folder(&near, ask),
@@ -774,7 +770,9 @@ mod gate {
         schema: Value,
     }
 
-    /// `a_draft_with_no_expert_on_the_card` (the module header): each server at its own floor.
+    /// `a_draft_with_no_expert_on_the_card` (the module header): each server at its own floor. The plan
+    /// hands what the floor's rounding leaves to the experts one at a time, each to the layer that holds
+    /// the fewest, so a file of small experts holds a few there and the other layers none.
     fn no_expert_on_the_card(
         c: &serve_gate::Clauses,
         dir: &Path,
@@ -790,7 +788,17 @@ mod gate {
             let (mut s, d) = start(c, (dir, name), beside, ("1", Some(floor)), (env, &[]))?;
             let err_log = d.join("server.err");
             let addr = s.address(&err_log, LISTEN_POLLS, Duration::from_secs(1))?;
-            let load = server_log(&err_log, c.kinds)?.one(c.load)?;
+            let log = server_log(&err_log, c.kinds)?;
+            let plan = log
+                .first(&record::PLAN)?
+                .ok_or("the load printed no plan line")?;
+            let card = log.one(c.load)?.u64("card_experts")?;
+            let (n_l, layers) = (plan.word("n_l")?.to_owned(), plan.u64("n_l_layers")?);
+            let bare = if n_l.starts_with("0..") {
+                layers.saturating_sub(card)
+            } else {
+                0
+            };
             let url = |p: &str| format!("http://{addr}{p}");
             let ids = tokenized(&url, &P_TEXT.repeat(LOOKUP_REPEATS))?;
             let (greedy, v) = greedy(&url, ids.clone(), DRAFTED_N, &d, name, false)?;
@@ -798,12 +806,17 @@ mod gate {
             let sampled: Value = serde_json::from_str(&text)?;
             println!("{name} server stopped: {}", s.stop()?);
             let kept = sampled["timings"]["draft_n_accepted"].as_u64().unwrap_or(0);
-            let card = load.u64("card_experts")?;
             println!(
-                "{name}: {card} card experts, HTTP {st}; draft_n {} and {}, kept {kept} of the draw",
+                "{name}: {card} card experts, a layer {n_l}: {bare} of {layers} layers hold none; HTTP {st}; draft_n \
+                 {} and {}, kept {kept} of the draw",
                 v["timings"]["draft_n"], sampled["timings"]["draft_n"]
             );
-            answers.push((greedy.tokens, sampled["tokens"].clone(), card, kept));
+            answers.push((
+                greedy.tokens,
+                sampled["tokens"].clone(),
+                (card, n_l, bare),
+                kept,
+            ));
         }
         let [off, on] = answers.as_slice() else {
             return Ok(false);
@@ -811,10 +824,11 @@ mod gate {
         let whole =
             off.0.len() == DRAFTED_N && off.1.as_array().is_some_and(|a| a.len() == SAMPLED_N);
         println!(
-            "bare-block: the plain server's ids {:?}",
+            "bare-block: one split of both servers {}, the plain server's ids {:?}",
+            off.2 == on.2,
             (off.0 == on.0, off.1 == on.1)
         );
-        Ok(whole && (&off.0, &off.1) == (&on.0, &on.1) && (off.2, on.2) == (0, 0) && on.3 > 0)
+        Ok(whole && (&off.0, &off.1, &off.2) == (&on.0, &on.1, &on.2) && on.2.2 > 0 && on.3 > 0)
     }
 
     /// A greedy answer after `ids` that is a JSON string of at most 40 characters.
@@ -903,6 +917,20 @@ mod gate {
         }
     }
 
+    /// The gate's file under a name of `model`'s, in a folder whose neighbour is the draft of `folder`.
+    fn beside_model(dir: &Path, folder: &Path, model: &str) -> Result<PathBuf, GateError> {
+        let near = dir.join("near");
+        let at = near.join(format!("{model}-GGUF"));
+        std::fs::create_dir_all(&at)?;
+        let draft = near.join(format!("Hy4.1-flash{}", BESIDE.end));
+        if draft.symlink_metadata().is_err() {
+            std::os::unix::fs::symlink(std::fs::canonicalize(folder)?, draft)?;
+        }
+        let file = at.join(format!("{model}-00001-of-00001.gguf"));
+        linked(&file)?;
+        Ok(file)
+    }
+
     /// The gate's file by another name.
     fn linked(to: &Path) -> Result<(), GateError> {
         if to.symlink_metadata().is_ok() {
@@ -946,7 +974,8 @@ mod gate {
     }
 
     /// `image_request_is_served` (the module header): a server with `mmproj` under each draft, one
-    /// greedy image request and one that samples.
+    /// greedy image request and one that samples; then the card where the draft leaves the pass no
+    /// room.
     fn image_request_is_served(
         c: &serve_gate::Clauses,
         dir: &Path,
@@ -959,6 +988,58 @@ mod gate {
         // image is [`IMAGE_ROWS`] rows, so the cap that still holds it keeps the plan inside the budget.
         let cap = IMAGE_MAX_TOKENS.to_string();
         let args = ["--mmproj", m, "--image-max-tokens", &cap];
+        let block = Beside::Block(named, folder);
+        // The least card the draft, the projector and the step take: there the pass has no room.
+        let (file, _, flags) = block.parts()?;
+        let ctx = c.ctx.to_string();
+        let mut all = vec!["--ctx", ctx.as_str()];
+        all.extend(flags.iter().map(String::as_str));
+        all.extend(args);
+        let least = [(bloomery_levers::CARD_BUDGET, Some("1M"))];
+        let (status, _, text) = seat(c).plan_under((dir, "plan-image"), &file, &all, &least)?;
+        if status.success() {
+            return Err("a card budget of 1 MiB planned a load: the floor is not read".into());
+        }
+        let floor = floor_of(&text)?;
+        let (alone, pass) = image_answers(c, (dir, "image"), (Beside::Nothing, None), &args)?;
+        let mut served = alone;
+        served &= image_answers(c, (dir, "image-lookup"), (Beside::Lookup, None), &args)?.0;
+        // Room for the draft and, beside it, the pass the undrafted server ran.
+        let both = floor + pass.ok_or("the undrafted server printed no prompt pass")?;
+        served &= image_answers(c, (dir, "image-block"), (block, Some(both)), &args)?.0;
+        check(&mut ok, "image_request_is_served", served);
+        let found = Beside::Folder(&beside_model(dir, folder, "Hy4.1-flash")?, None);
+        let gave = image_answers(c, (dir, "image-found"), (found, Some(floor)), &args)?.0;
+        let (mut s, d) = start(
+            c,
+            (dir, "image-asked"),
+            block,
+            ("1", Some(floor)),
+            (&[], &args),
+        )?;
+        let err_log = d.join("server.err");
+        let listened = s
+            .address(&err_log, LISTEN_POLLS, Duration::from_secs(1))
+            .is_ok();
+        let said = std::fs::read_to_string(&err_log)?.contains(IMAGE_NEEDS_THE_PASS);
+        println!("image-asked: listened {listened}, refused with {IMAGE_NEEDS_THE_PASS:?} {said}");
+        check(
+            &mut ok,
+            "a_load_with_images_holds_the_pass",
+            gave && !listened && said,
+        );
+        Ok(ok)
+    }
+
+    /// Whether the server `name` under `beside` with `args`' projector, at a card budget where one is
+    /// given, answers a greedy image request and one that samples, proposing exactly where its draft
+    /// reads what the prompt's pass left; and the card bytes of the pass its plan holds.
+    fn image_answers(
+        c: &serve_gate::Clauses,
+        (dir, name): (&Path, &str),
+        (beside, budget): (Beside<'_>, Option<u64>),
+        args: &[&str],
+    ) -> Result<(bool, Option<u64>), GateError> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(IMAGE);
         let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut ask = json!({
@@ -969,56 +1050,51 @@ mod gate {
             ] }],
             "temperature": 0, "max_tokens": IMAGE_N, "cache_prompt": false,
         });
-        let mut served = true;
-        for (name, beside) in [
-            ("image", Beside::Nothing),
-            ("image-lookup", Beside::Lookup),
-            ("image-block", Beside::Block(named, folder)),
-        ] {
-            let (mut s, d) = start(c, (dir, name), beside, ("1", None), (&[], &args))?;
-            let err_log = d.join("server.err");
-            let addr = match s.address(&err_log, LISTEN_POLLS, Duration::from_secs(1)) {
-                Ok(addr) => addr,
-                Err(e) => {
-                    println!(
-                        "{name}: the server never listened: {e}; stopped: {}",
-                        s.stop()?
-                    );
-                    served = false;
-                    continue;
-                }
-            };
-            let url = format!("http://{addr}/v1/chat/completions");
-            let log = server_log(&err_log, c.kinds)?;
-            let records =
-                log.first(&record::VISION)?.is_some() && log.first(&record::VISION_SEAT)?.is_some();
-            served &= records;
-            for temperature in [0.0, 0.9] {
-                ask["temperature"] = json!(temperature);
-                let (st, text) = curl(&url, Some(&ask), false)?;
-                let reply: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-                let prompt = reply["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
-                let completion = reply["usage"]["completion_tokens"].as_u64().unwrap_or(0);
-                let proposed = reply["timings"]["draft_n"].as_u64().unwrap_or(0);
-                // The lookup reads the prompt's ids, which an image has none of; the block reads what
-                // the prompt's pass left.
-                let drafts = matches!(beside, Beside::Block(..)) == (proposed > 0);
-                let good = st == 200 && prompt >= IMAGE_ROWS && completion > 1 && drafts;
+        let (mut s, d) = start(c, (dir, name), beside, ("1", budget), (&[], args))?;
+        let err_log = d.join("server.err");
+        let addr = match s.address(&err_log, LISTEN_POLLS, Duration::from_secs(1)) {
+            Ok(addr) => addr,
+            Err(e) => {
                 println!(
-                    "{name} at temperature {temperature}: HTTP {st}, prompt tokens {prompt} (the image's \
-                     span is {IMAGE_ROWS}) in {:?} ms, {completion} completion tokens, draft_n \
-                     {proposed}; vision and vision_seat records {records}",
-                    reply["timings"]["prompt_ms"].as_f64()
+                    "{name}: the server never listened: {e}; stopped: {}",
+                    s.stop()?
                 );
-                if !good {
-                    println!("{name} answer: {text}");
-                }
-                served &= good;
+                return Ok((false, None));
             }
-            println!("{name} server stopped: {}", s.stop()?);
+        };
+        let url = format!("http://{addr}/v1/chat/completions");
+        let log = server_log(&err_log, c.kinds)?;
+        let pass = match log.first(&record::PROMPT_PASS)? {
+            Some(p) => Some(p.u64("reserve")?),
+            None => None,
+        };
+        let records =
+            log.first(&record::VISION)?.is_some() && log.first(&record::VISION_SEAT)?.is_some();
+        let mut served = records;
+        for temperature in [0.0, 0.9] {
+            ask["temperature"] = json!(temperature);
+            let (st, text) = curl(&url, Some(&ask), false)?;
+            let reply: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let prompt = reply["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+            let completion = reply["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+            let proposed = reply["timings"]["draft_n"].as_u64().unwrap_or(0);
+            // The lookup reads the prompt's ids, which an image has none of; the block reads what
+            // the prompt's pass left.
+            let drafts = matches!(beside, Beside::Block(..)) == (proposed > 0);
+            let good = st == 200 && prompt >= IMAGE_ROWS && completion > 1 && drafts;
+            println!(
+                "{name} at temperature {temperature}: HTTP {st}, prompt tokens {prompt} (the image's \
+                 span is {IMAGE_ROWS}) in {:?} ms, {completion} completion tokens, draft_n \
+                 {proposed}; vision and vision_seat records {records}",
+                reply["timings"]["prompt_ms"].as_f64()
+            );
+            if !good {
+                println!("{name} answer: {text}");
+            }
+            served &= good;
         }
-        check(&mut ok, "image_request_is_served", served);
-        Ok(ok)
+        println!("{name} server stopped: {}", s.stop()?);
+        Ok((served, pass))
     }
 
     /// The gate's arguments: `--dir`, the logs' directory, and `--mmproj`, the projector of the

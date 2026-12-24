@@ -434,6 +434,13 @@ pub trait Family: Sized + 'static {
         Err(format!("the {} seat takes no image", Self::FAMILY).into())
     }
 
+    /// Why this load runs no media prompt ([`Family::prompt_media`]) though it holds an encoder,
+    /// `None` (the default) where every load of the family runs one.
+    #[cfg(feature = "vision")]
+    fn media_refusal(_s: &Session<Self::Body>) -> Option<String> {
+        None
+    }
+
     /// The name of the byte form this family's cached states are written in ([`Tiered::CACHE_FORMAT`]);
     /// a family that names one keeps a prompt cache and takes the slot and cache files through the
     /// hooks below, and the seat takes `--cache-ram`. `None` (the default): the seat keeps no
@@ -1192,6 +1199,20 @@ impl<F: Family> Seat for Hybrid<F> {
         self.vision.as_ref().map(vision_seat::Resident::media)
     }
 
+    /// The draft that has no media call ([`SeatDraft::takes_media`]), else the family's word on its
+    /// load ([`Family::media_refusal`]).
+    #[cfg(feature = "vision")]
+    fn media_refusal(&self) -> Option<String> {
+        self.vision.as_ref()?;
+        if self.drafted.as_ref().is_some_and(|d| !d.takes_media()) {
+            return Some(format!(
+                "the {} seat's draft has no media call; start with BLOOMERY_DRAFT=off",
+                F::FAMILY
+            ));
+        }
+        F::media_refusal(&self.s)
+    }
+
     /// The family's media prompt call ([`Family::prompt_media`]) with the records and the card
     /// check of [`Seat::prefill`]. Refused by name: no `--mmproj`, and the in-file draft, whose
     /// window has no media call.
@@ -1200,16 +1221,12 @@ impl<F: Family> Seat for Hybrid<F> {
         if feeds.is_empty() {
             return self.prefill(ids);
         }
+        if let Some(why) = self.media_refusal() {
+            return Err(why.into());
+        }
         let Some(v) = self.vision.as_mut() else {
             return Err("no --mmproj: this seat serves no image".into());
         };
-        if self.drafted.as_ref().is_some_and(|d| !d.takes_media()) {
-            return Err(format!(
-                "an image prompt under BLOOMERY_DRAFT=mtp: the {} seat's draft has no media call",
-                F::FAMILY
-            )
-            .into());
-        }
         self.census.steps(self.s.model().body(F::NAME)?.host_tier());
         if let Some(stats) = self.stats.as_mut() {
             stats.flush();

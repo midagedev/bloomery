@@ -296,6 +296,14 @@ pub trait Engine: Send {
     fn media_model(&self) -> Option<SharedMediaModel> {
         None
     }
+    /// Why this load runs no prompt with media though the engine holds an image input
+    /// ([`Engine::media_model`]); `None` where it runs them. The server answers every such request
+    /// 501 with these words before the engine sees it, and tells its clients the model takes no
+    /// media: a refusal by [`Engine::prefill_media`] is an engine's failure and ends the server.
+    /// Taken once when the server binds.
+    fn media_refusal(&self) -> Option<String> {
+        None
+    }
     /// Evaluates `ids` from the current position without producing a token.
     /// An empty slice is a no-op.
     fn prefill(&mut self, ids: &[u32]) -> Result<(), EngineError>;

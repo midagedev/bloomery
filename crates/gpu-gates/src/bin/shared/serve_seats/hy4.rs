@@ -414,6 +414,13 @@ impl Family for Hy4 {
     ) -> Result<u32, GateError> {
         super::hybrid::media_prompt(s, v, ids, feeds)
     }
+
+    /// The body's word on a load made without the placed pass, which has no place for the rows.
+    #[cfg(feature = "vision")]
+    fn media_refusal(s: &app::Session<bloomery_gpu_hy4::Body>) -> Option<String> {
+        use bloomery_gpu::media::MediaBody;
+        bloomery_gpu_hy4::Body::media_refusal(s.model(), 1)
+    }
 }
 
 /// The DFly2.1 checkpoint `--draft-model` names, held to the target.

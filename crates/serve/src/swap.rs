@@ -219,6 +219,9 @@ impl Engine for SwapEngine {
     fn media_model(&self) -> Option<SharedMediaModel> {
         self.inner.media_model()
     }
+    fn media_refusal(&self) -> Option<String> {
+        self.inner.media_refusal()
+    }
     /// The inner engine's call, its own last row where it has one.
     fn prefill_next(
         &mut self,

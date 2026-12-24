@@ -274,7 +274,8 @@ pub type BuildMachine<'a> = dyn Fn(Option<TierBatchBytes>) -> Result<Machine, Ga
 pub enum Walk<H> {
     /// The plan holds a pass.
     Pass(Box<PassPlan<H>>),
-    /// The load steps the prompt, one id a decode step, for the reason given.
+    /// The load steps the prompt, one id a decode step, for the reason given. A load that takes
+    /// images is refused there by name.
     Steps(String),
 }
 
@@ -1439,6 +1440,20 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
                 wider,
             } = *p;
             (Some((inputs, machine, rows, wider)), None)
+        }
+        // An image's rows are staged in a pass: a load that takes images and steps its prompt would refuse each one at its
+        // request.
+        Some(Walk::Steps(why)) if image.is_some() => {
+            let draft = if block.is_some() {
+                "the draft (BLOOMERY_DRAFT=off), "
+            } else {
+                ""
+            };
+            return Err(format!(
+                "--mmproj: an image needs the prompt pass, and this load steps its prompt: {why}; what gives the pass \
+                 room is to give up {draft}context (a smaller --ctx-size) or the projector (no --mmproj)"
+            )
+            .into());
         }
         Some(Walk::Steps(why)) => (None, Some(why)),
         None => (None, None),
