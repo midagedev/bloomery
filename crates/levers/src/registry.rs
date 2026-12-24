@@ -2321,10 +2321,10 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
             max: ROUTE_RESIDENT_BONUS_MAX,
         },
         default: Unset::Means(
-            "0.1 on a DeepSeek V4.1 decode whose layers keep some of their experts on the stage \
-             card, beside no draft; 0 beside a draft, on a load that keeps all or none of a \
-             layer's experts on the stage card, in the other families and in a binary that does \
-             not act on the lever",
+            "0.2 on a DeepSeek V4.1 decode whose layers keep some of their experts on the stage \
+             card, beside no draft and no expert tier card (0.1 beside a tier card); 0 beside a \
+             draft, on a load that keeps all or none of a layer's experts on the stage card, in \
+             the other families and in a binary that does not act on the lever",
         ),
         doc: "Routed MoE decode on a load that keeps a hot subset of experts on the card \
               (DeepSeek V4.1's step and pair rows today): a bias toward the experts that are on \
@@ -2347,9 +2347,10 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               `BLOOMERY_DRAFT` and a draft's verify (its rows would pick without the bonus) and \
               on a router that selects by probability alone (a softmax entry, which has no selection bias: \
               Mistral-Large-4's; ERNIE 5.5's split sigmoid router takes the bias in place). \
-              Unset, a V4.1 load takes 0.1 when some routed layer keeps some, not all and not \
-              none, of its experts on the stage card and no draft runs; the picks leave the \
-              trained router's, more with λ. Unset resolves to 0, with no launch and no refusal, \
+              Unset, a V4.1 load takes 0.2 (0.1 beside an expert tier card) when some routed \
+              layer keeps some, not all and not none, of its experts on the stage card and no \
+              draft runs; the picks leave the trained router's, more with λ. Unset resolves to \
+              0, with no launch and no refusal, \
               beside a draft, on a load whose layers keep every expert or none on the stage card, \
               in every other family (ERNIE 5.5 takes no default: one score only, at one bonus) and in \
               a binary that does not list the lever among those it acts on; the `route bonus` record after the load names λ and why. \

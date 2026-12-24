@@ -2,7 +2,7 @@
 
 An experiment report. Two levers change which experts a routed MoE decode step runs, to trade a little closeness to
 the model's own routing for decode speed on a load that keeps only part of the experts on the card. The top-k cut is
-off by default. The resident bonus is on at 0.1 by default on DeepSeek V4.1 (below) and off by default elsewhere;
+off by default. The resident bonus is on at 0.2 by default on DeepSeek V4.1 (0.1 until 2026-12-24; below) and off by default elsewhere;
 `BLOOMERY_ROUTE_RESIDENT_BONUS=0` turns it off. A third and fourth lever (an expert mask and a route census) are tools
 for the same line of work.
 
@@ -111,11 +111,28 @@ ERNIE 5.5 Flash Preview F8M4 on the same card took the same levers, and its eval
 69.0 %, HumanEval 98.8 %, HumanEval+ 93.9 %, 43.4 decode ids/s (look); bonus 0.1 KMMLU 69.3 %, its other suites not
 run. ERNIE has no timed row and no perplexity yet.
 
+### The 1214 file, one RTX 5090 (2026-12-24)
+
+DeepSeek V4.1 Flash 1214 Q3_K_M over 251 GB of host memory. Speed: `docs/cards/ds41mid3-ab.card`, one lease, four rounds,
+one load a row, 256 tokens at depth 16,384. Quality: next-token distributions at 2,048 positions of 16 texts (six English
+and six Korean prose texts, four of code) against the same file at bonus 0; the KL has a 95 % bootstrap interval over the
+texts.
+
+| bonus | decode tok/s, mean [range] | vs 0.1 | KL to bonus 0 | same first pick | perplexity |
+|---|---|---|---|---|---|
+| 0.1 | 56.84 [56.39..57.25] | | 0.0143 [0.0103, 0.0185] | 96.3 % | 3.645 |
+| 0.2 | 68.52 [68.04..69.09] | +20.6 % | 0.0251 [0.0178, 0.0329] | 95.2 % | 3.653 |
+| 0.3 | 77.12 [74.90..78.49] | +35.7 % | 0.0352 [0.0255, 0.0462] | 92.9 % | 3.682 |
+
+Per-layer card counts (`BLOOMERY_NL_WEIGHTS=0.6:1.4`) beside a bonus of 0.2 and 0.3 turned residency off on this host
+(`residency=off why=pool_unhostable`: the churn pool of the layer with the fewest card experts does not fit the free room)
+and decoded at 43 to 53 tok/s, slower than the uniform spread at 0.1. They are no default.
+
 ## What is not known
 
 - The serving path gained less than the runner measured (+14 % against +37 % at bonus 0.1). The eval's requests are
   short and the server runs at its serving defaults; which of the two explains the gap is not measured.
-- Perplexity is from one English prose corpus. Code and Korean text are unread.
+- The perplexity of the first tables is from one English prose corpus; the 1214 table reads Korean and code too.
 - The prediction card expected 20–45 % for the whole dial range; bonuses of 1 and more gave over 2x. The term that
   was wrong is not identified (the step is more bound by host picks than the 85 % assumed, or the residency flips
   themselves cost).

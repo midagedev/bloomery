@@ -82,8 +82,8 @@
 //!
 //! - (s11) the resident bonus (`BLOOMERY_ROUTE_RESIDENT_BONUS`) of a seat that registers the `route bonus` record
 //!   (V4.1's), the fixture's plan holding some of its experts on the card and some on the host: (s1)'s plain start,
-//!   every lever unset, prints one `route bonus` record, `lambda=0.100 why=default`, and its decode step's graph holds
-//!   one launch more per routed layer than a start under `BLOOMERY_ROUTE_RESIDENT_BONUS=0` (which prints no `route
+//!   every lever unset, prints one `route bonus` record, the family's bonus (`S11_BONUS`) `why=default`, and its decode
+//!   step's graph holds one launch more per routed layer than a start under `BLOOMERY_ROUTE_RESIDENT_BONUS=0` (which prints no `route
 //!   bonus` record); a start under `BLOOMERY_DRAFT=lookup` listens and prints `lambda=0.000 why=draft` (a draft's
 //!   verify rows pick without the bonus, so an unset one is not applied beside it); a start with no card budget (the
 //!   card holds every expert, so no layer keeps only some) prints `lambda=0.000 why=no_hot_subset`; a bonus set
@@ -1209,9 +1209,11 @@ impl Gate {
             "s11: plain start: route bonus {default:?}, graph nodes {}",
             nodes(&plain)?
         );
+        // PIN(2026-12-24): the family's unset bonus on one card over the host is 0.2; it was 0.1.
+        const S11_BONUS: f64 = 0.2;
         ok &= check(
-            "s11_unset_with_a_hot_subset_runs_the_bonus_at_0_1",
-            matches!(default.as_slice(), [(l, w)] if (l - 0.1).abs() < 1e-9 && w == "default"),
+            "s11_unset_with_a_hot_subset_runs_the_family_bonus",
+            matches!(default.as_slice(), [(l, w)] if (l - S11_BONUS).abs() < 1e-9 && w == "default"),
         );
         let zero = record::Log::of(
             &self.log_under("s11_zero", (&[(ROUTE_RESIDENT_BONUS, "0")], &[]))?,

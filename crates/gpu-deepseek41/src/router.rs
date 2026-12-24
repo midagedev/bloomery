@@ -79,9 +79,13 @@ pub const N_EXPERT: usize = 384;
 pub const N_USED: usize = 6;
 
 /// The resident bonus an unset `BLOOMERY_ROUTE_RESIDENT_BONUS` takes on a decode whose layers
-/// keep some of their experts on the stage card: the value its row names, 0.1, in the arithmetic
-/// of a set `0.1`.
-pub const ROUTE_BONUS_DEFAULT: f32 = 0.1;
+/// keep some of their experts on the one stage card and the rest on the host: the value its row
+/// names, in the arithmetic of the same value set.
+pub const ROUTE_BONUS_DEFAULT: f32 = 0.2;
+
+/// The one it takes beside an expert tier card, whose experts the bonus steers away from as it
+/// does the host's: [`ROUTE_BONUS_DEFAULT`]'s readings are of one card over the host.
+pub const ROUTE_BONUS_TIER_DEFAULT: f32 = 0.1;
 
 /// The per-layer linear resident bonus ramp an unset `BLOOMERY_ROUTE_RESIDENT_BONUS` takes on a
 /// sensitivity-pyramid DeepSeek V4.1 file (late routed layers quantized lighter than early ones).

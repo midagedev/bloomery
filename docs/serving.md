@@ -440,6 +440,16 @@ its cost in speed. `POST /residency/reset` returns to the load's placement.
 The swaps need a pool of host RAM, 1.6 GB for V4.1. Where RAM holds every expert and not the pool beside them, the V4.1 plan leaves the
 coldest experts to the disk and keeps the swaps (the load prints `host room ... -> ...`): faster than every expert in RAM with the residency off.
 
+**V4.1 steers its routing toward the card's experts** (on by default on one card). With experts on the host, each decode
+step adds 0.2 to the router's score of every expert the card holds before it takes the top six, so it reads less on the host:
+on one RTX 5090, 256 ids after 16,384 came at 68.5 tok/s, against 56.8 at 0.1, the default until 0.4.14. The trade is that
+the picks are not the file's own. On 2,048 positions of 16 texts, the 1214 Q3_K_M file against itself at bonus 0 read a KL
+divergence of 0.025 (95 % interval 0.018 to 0.033) with the same first pick on 95.2 % of them; 0.1 read 0.014 and 96.3 %.
+By kind of text 0.2 read 0.012 on code, 0.029 on English and 0.030 on Korean. `BLOOMERY_ROUTE_RESIDENT_BONUS=0` gives the
+file's own routing, 0.1 the old default, and 0.3 is faster still (77.1 tok/s, KL 0.035). Beside an expert tier card
+(`--place bp`) the unset bonus is 0.1. A load with a draft takes none, and a card that holds every expert picks what it
+would without it.
+
 **A long prompt in one pass** (V4.1, on by default). A text prompt of 8,192 ids or more is read layer by layer over up to 16,384 rows at
 once: each host expert crosses the link once a pass instead of being read by the CPU every 512 rows. Behind a server with nothing set, on
 one RTX 5090, a 16K prompt of the 1214 file with its r8 sidecar read at 1,401 and 1,422 tok/s against 587 and 594, and an

@@ -1595,7 +1595,8 @@ pub static ROUTE_BONUS: Kind = Kind {
     head: "route bonus",
     doc: "The resident bonus the load runs on a DeepSeek V4.1 decode (BLOOMERY_ROUTE_RESIDENT_BONUS): \
           lambda (0 when none runs) and why: set (a value above 0 was given), default (unset, and the \
-          load keeps some of a layer's experts on the stage card with no draft: 0.1), draft (unset \
+          load keeps some of a layer's experts on the stage card with no draft: the lever's unset \
+          value, which its registry row states), draft (unset \
           beside a draft, whose verify rows pick without the bonus: none) or no_hot_subset (unset, \
           and no layer keeps some, and not all, of its experts on the stage card: none) or off (set \
           to 0 while the cut, the mask or the census is set; none). Printed after the load line by a \
