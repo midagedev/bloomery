@@ -807,7 +807,10 @@ mod gate {
                 .ok_or("the load printed no plan line")?;
             let card = log.one(c.load)?.u64("card_experts")?;
             let (n_l, layers) = (plan.word("n_l")?.to_owned(), plan.u64("n_l_layers")?);
-            let bare = if n_l.starts_with("0..") {
+            // A load with no card expert states a split of no layer: each of its layers is bare.
+            let bare = if card == 0 {
+                u64::MAX
+            } else if n_l.starts_with("0..") {
                 layers.saturating_sub(card)
             } else {
                 0
@@ -820,9 +823,15 @@ mod gate {
             println!("{name} server stopped: {}", s.stop()?);
             let kept = sampled["timings"]["draft_n_accepted"].as_u64().unwrap_or(0);
             println!(
-                "{name}: {card} card experts, a layer {n_l}: {bare} of {layers} layers hold none; HTTP {st}; draft_n \
+                "{name}: {card} card experts, a layer {n_l}: {} of {layers} layers hold none; HTTP {st}; draft_n \
                  {} and {}, kept {kept} of the draw",
-                v["timings"]["draft_n"], sampled["timings"]["draft_n"]
+                if card == 0 {
+                    "every".to_owned()
+                } else {
+                    bare.to_string()
+                },
+                v["timings"]["draft_n"],
+                sampled["timings"]["draft_n"]
             );
             answers.push((
                 greedy.tokens,

@@ -1447,13 +1447,6 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             continue;
         }
         let walk = walk?;
-        if let (Some(Walk::Steps(why)), Some(v), Some(asks)) = (&walk, &image, S::vision(&flags))
-            && !asks.named()?
-        {
-            vision_seat::without_a_pass(v, asks, why, &[])?;
-            blind = true;
-            continue;
-        }
         if let (Some(Walk::Steps(why)), true) = (&walk, block.is_some() && S::found_draft(&flags)) {
             let bare = undrafted(&flags)?;
             let freed = |tier_batch| {
@@ -1468,6 +1461,14 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
                 (yielded, passed_at) = (true, Some(slot_ctx * slots));
                 continue;
             }
+        }
+        // The draft went first: an image a load can take is worth more than a draft nobody named.
+        if let (Some(Walk::Steps(why)), Some(v), Some(asks)) = (&walk, &image, S::vision(&flags))
+            && !asks.named()?
+        {
+            vision_seat::without_a_pass(v, asks, why, &[])?;
+            blind = true;
+            continue;
         }
         break (asked, ring, pick, walk);
     };
