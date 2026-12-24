@@ -2985,6 +2985,12 @@ mod gate {
                     dev.gk
                         .enqueue_route(stream, &res.ids, n_slots, &mut res.route, sink)?;
                 }
+                // The three launches quantize a host's column too, whose products no launch of this run writes: zeros, not
+                // what an earlier run left there.
+                if what == "remap" {
+                    res.y = DeviceBuffer::zeroed(stream, res.y.len())?;
+                    u = DeviceBuffer::zeroed(stream, u.len())?;
+                }
                 // The quantizer's and the route's own faults, before either side.
                 let before = gpu.take_fault()?;
                 for (w, y) in [(&res.w, &mut res.y), (&up, &mut u)] {
