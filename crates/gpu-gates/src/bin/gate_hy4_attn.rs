@@ -1163,19 +1163,22 @@ mod gate {
         ] {
             let (a, g) = (dev.up(attn)?, dev.up(gate)?);
             let mut y = DeviceBuffer::<f32>::zeroed(s, attn.len())?;
-            og.enqueue_out_gate_head(
-                s,
-                OutGateArgs {
-                    kind: OutGate::Proj,
-                    attn: &a,
-                    gate: &g,
-                    n_head: SWA_HEADS,
-                    m,
-                    fault: dev.gpu.unlabelled_sink(),
-                    y: &mut y,
-                },
-                k / SWA_HEADS,
-            )?;
+            let gated = |y: &mut DeviceBuffer<f32>| {
+                og.enqueue_out_gate_head(
+                    s,
+                    OutGateArgs {
+                        kind: OutGate::Proj,
+                        attn: &a,
+                        gate: &g,
+                        n_head: SWA_HEADS,
+                        m,
+                        fault: dev.gpu.unlabelled_sink(),
+                        y,
+                    },
+                    k / SWA_HEADS,
+                )
+            };
+            gated(&mut y)?;
             let mut two = GemmAct32::new(s, m, k)?;
             g32.enqueue_quantize_gemm32(s, &y, m, &mut two, dev.gpu.unlabelled_sink())?;
             let want = dev.planes(&two)?;
@@ -1199,6 +1202,8 @@ mod gate {
                 raised_one == raised_two && raised_one.is_some() == (refused > 0),
                 &format!("{raised_one:?}, the two launches' {raised_two:?}"),
             ));
+            // Both launches again: the word the joined one is held to is theirs together.
+            gated(&mut y)?;
             let mut two = GemmAct::new(s, m, k)?;
             dev.gpu
                 .enqueue_quantize_gemm(&y, m, &mut two, dev.gpu.unlabelled_sink())?;
