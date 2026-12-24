@@ -175,6 +175,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     use bloomery_gpu::Gpu;
     use bloomery_gpu::folder::Folder;
     use bloomery_gpu_gates::host_stats::{Probe, print_stats};
+    use bloomery_gpu_gates::model_file;
     use bloomery_gpu_mistral5::body::draft::{draft_source, draft_source_file};
     use bloomery_gpu_mistral5::body::{Body, PASS_ROWS};
     use bloomery_levers::DraftWord;
@@ -305,10 +306,7 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
             .map(|f| draft_source_file(Path::new(f)))
             .transpose()?
     } else if asks || !probing {
-        draft_source(
-            Path::new(&path),
-            bloomery_gpu_gates::model_file::ask(levers.mxfp6()),
-        )?
+        draft_source(Path::new(&path), model_file::ask(levers.mxfp6()))?
     } else {
         None
     };
@@ -347,6 +345,9 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
     // A `.gguf` path is a split of the family's header names (no tool writes one of a folder yet:
     // `prepare` has no tekken reader); anything else a checkpoint folder.
     let stored_words = args.iter().any(|a| a == "--stored-words");
+    let writes = ["--write-split", "--write-draft"]
+        .iter()
+        .any(|w| args.iter().any(|a| a == w));
     let (header, source): (gguf::Split, Option<_>) = if path.ends_with(".gguf") {
         if stored_words {
             return Err(format!("--stored-words reads a folder's words; {path} is a file").into());
@@ -360,18 +361,34 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
             folder::open_untokenized::<Stored>(dir, Ask::default())?
         } else {
             // A written file holds the words every card reads.
-            let writes = ["--write-split", "--write-draft"]
-                .iter()
-                .any(|w| args.iter().any(|a| a == w));
             let ask = if writes {
                 Ask::default()
             } else {
-                bloomery_gpu_gates::model_file::ask(levers.mxfp6())
+                model_file::ask(levers.mxfp6())
             };
             folder::open_untokenized::<Checkpoint>(dir, ask)?
         };
         (opened.header, Some(opened.source))
     };
+    let words = match levers.mxfp6() {
+        Some(set) if stored_words => Some(model_file::not_applied(
+            set,
+            "--stored-words keeps the folder's BF16",
+        )),
+        Some(true) if writes => Some(model_file::not_applied(
+            true,
+            "a written file holds the eight-bit words every card reads",
+        )),
+        _ if stored_words || writes => None,
+        set => Some(model_file::step_words_line(
+            model_file::six_held(header.iter_tensors().map(|(_, t)| t.ty)),
+            source.is_some(),
+            set,
+        )),
+    };
+    if let Some(words) = words {
+        println!("weights: {words}");
+    }
     let hp = model::arch::mistral5::hparams::Hparams::read(&header)
         .map_err(|e| format!("{path}: header: {e}"))?;
     if let Some(out) = flag_value(&args, "--write-split")? {

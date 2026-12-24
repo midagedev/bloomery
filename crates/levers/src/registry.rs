@@ -1646,8 +1646,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               weights, fitted at the load from the folder's 16-bit values; `off` holds them as \
               the eight-bit words, 33 bytes, and the output projection by the load's own rule. \
               The two hold different values, so their bits differ. A folder whose params have \
-              no `quantization` section, and a `.gguf` split, keep the words they have either \
-              way.",
+              no `quantization` section, a `.gguf` split, and the file `generate_mistral5` \
+              writes keep the words they have either way, and the start names a value that \
+              changed nothing.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

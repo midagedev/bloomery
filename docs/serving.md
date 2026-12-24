@@ -1737,7 +1737,8 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   feed-forward, the draft's and the output) are held as E2M3 words, six bits a weight and an 8-bit power of two for
   every 32: 25 bytes where MXFP8 takes 33. The load fits them from the folder's 16-bit values. `BLOOMERY_MXFP6=off`
   holds MXFP8 instead; the two round differently, so their answers may part. What each costs in KLD is in
-  [numbers.md](numbers.md).
+  [numbers.md](numbers.md). A line at the start says which words are held and why. A cache saved under one is another
+  model's to a server that holds the other: a cache file is refused by name, and a restart starts with an empty cache.
 
 ### 9.4 Nemotron
 

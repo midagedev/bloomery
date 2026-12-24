@@ -211,7 +211,7 @@ mod gate {
     /// (the relu2 flush, the MXFP4 host leg, the drafts' GDP kernels, the image rows' overlay point) move nothing here; the plan
     /// with the pass's reserve, still walked as steps (6 experts a block go from the card to the host), reads 1.811e-2 / 3.273 /
     /// 17; the pass over that plan reads 2.093e-2 / 3.177 / 17 (the card's GEMM against its gemv and the host union over a
-    /// unit's columns move the router's near-tie rows, as `gate_mistral5_real`'s `GDP_STATE_REL` says). The free routes make
+    /// unit's columns round apart from the steps', which moves the router's near-tie rows). The free routes make
     /// this arm's worst value one image's one pass (tall, pass 0, in every arm), which a different rounding moves by tens of
     /// percent. Each band is 1.5 times its distance from the perfect value: cosine 1 - 1.5 * 2.093e-2 = 0.9686, max |delta|
     /// 1.5 * 3.177 = 4.77, overlap 20 - 1.5 * 3 = 15.5, taken as 15 (the integer below). FAIL-first, measured on the small image

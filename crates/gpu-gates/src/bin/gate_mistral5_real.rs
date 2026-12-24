@@ -34,8 +34,8 @@
 //!
 //! The prompt pass: each prompt as the load's pass (units of [`PASS_ROWS`] through the host tier's batch port,
 //! [`Body::prompt`]) and four steps after it against the prompt as steps (the first GDP blocks' recurrent states within a band,
-//! greedy ids equal, the logits' distance printed), and p300's pass at the two smaller card shares (at 0 every routed slot is
-//! the host union's) against the plan's steps. Its FAIL-first: the GDP state zeroed inside p300, at the first unit's boundary
+//! greedy ids equal, p8's logits bit for bit, the others' distance printed), and p300's pass at the two smaller card shares (at 0
+//! every routed slot is the host union's) against the plan's steps. Its FAIL-first: the GDP state zeroed inside p300, at the first unit's boundary
 //! and at three quarters, turns the state clause red.
 //!
 //! The shipped default (`admit`): a load of the plan as `generate_mistral5 --placed` opens it with its levers unset
@@ -163,6 +163,7 @@ mod gate {
     use bloomery_gpu_mistral5::body::Body;
     use bloomery_gpu_mistral5::body::bulk::BULK_LIMITS;
     use bloomery_gpu_mistral5::body::placed::TapRead;
+    use bloomery_gpu_mistral5::lin::GEMV_COLS;
     use bloomery_gpu_mistral5::moe::N_USED;
     use model::arch::mistral5::hparams::Hparams;
     use model::arch::mistral5::spec::{Ffn, Mixer};
@@ -325,9 +326,11 @@ mod gate {
     /// block's on, where the free arm's steps do not, so its band is its own; the cosine, the top-1, the top 20 and the greedy
     /// ids stay judged as the free arm's.
     /// PIN(2026-12-24): 1.5 times the largest of 30 readings at each word (RTX 5090, p300's fourth pass in chunks of 64): 1.655
-    /// with six-bit words, 1.504 with eight-bit ones. The next largest is 1.380. The reference's planted defects are red under
-    /// it at either word: p8's bulk logits read 7.3 to 18.1 from theirs (`failfirst_bulk_*`).
-    const BULK_REF_LOGIT_MAX_ABS: f64 = 2.48;
+    /// with six-bit words, 1.504 with eight-bit ones; the next largest are 1.380 and 1.256. The reference's planted defects are
+    /// red under it at either word: p8's bulk logits read 7.3 to 18.1 from theirs (`failfirst_bulk_*`).
+    fn bulk_ref_logit_max_abs(six: bool) -> f64 {
+        if six { 2.48 } else { 2.26 }
+    }
 
     /// The model's `E` blocks: `(block, sublayer)`.
     struct Layout {
@@ -521,9 +524,14 @@ mod gate {
     }
 
     /// The pass arm's clauses: `got` (the prompt as the pass and its steps) against `want` (the prompt as steps): the GDP states
-    /// after the prompt within [`GDP_STATE_REL`] and each pass's greedy id equal. The logits' largest difference is printed; at
-    /// p8 (one unit inside the gemv's eight columns) they are bit for bit.
-    fn judge_pass(ck: &mut Checks, at: &str, got: &Walked, want: &Walked) -> Result<(), GateError> {
+    /// after the prompt within [`GDP_STATE_REL`] and each pass's greedy id equal. The logits are bit for bit under `exact`, a
+    /// prompt that is one unit inside the gemv's eight columns; else their largest difference is printed.
+    fn judge_pass(
+        ck: &mut Checks,
+        (at, exact): (&str, bool),
+        got: &Walked,
+        want: &Walked,
+    ) -> Result<(), GateError> {
         let (state, deep) = state_dist(got, want)?;
         ck.band(
             &format!("{at}_gdp_state_rel"),
@@ -539,7 +547,17 @@ mod gate {
                 &format!("pass {ga} steps {wa}"),
             );
             let (same, d) = bits(gl, wl);
-            println!("{at}_pass{k} (information): logits bit for bit {same} (max |delta| {d:.3e})");
+            if exact {
+                ck.line(
+                    &format!("{at}_pass{k}_bits"),
+                    same,
+                    &format!("logits bit for bit the steps' (max |delta| {d:.3e})"),
+                );
+            } else {
+                println!(
+                    "{at}_pass{k} (information): logits bit for bit {same} (max |delta| {d:.3e})"
+                );
+            }
         }
         Ok(())
     }
@@ -1042,7 +1060,7 @@ mod gate {
                 records.len()
             );
             admitted += n;
-            judge_pass(ck, &format!("admit_{name}"), &got, want)?;
+            judge_pass(ck, (&format!("admit_{name}"), false), &got, want)?;
             let band = Some(("admit_ref_logit_max_abs", FREE.logit_max_abs));
             judge_ref_logits(ck, &format!("admit_{name}"), p, &got.passes, band)?;
         }
@@ -1696,8 +1714,9 @@ mod gate {
                 let tag = format!("bulk_{arm}_{name}");
                 let (ids, fed) = (p.ids("prompt_ids")?, p.ids("gen_ids")?);
                 let got = walk_pass(&mut m, (&ids, &fed), None)?;
-                judge_pass(ck, &tag, &got, want)?;
-                let band = Some(("bulk_ref_logit_max_abs", BULK_REF_LOGIT_MAX_ABS));
+                judge_pass(ck, (&tag, false), &got, want)?;
+                let most = bulk_ref_logit_max_abs(file.six);
+                let band = Some(("bulk_ref_logit_max_abs", most));
                 judge_ref_logits(ck, &tag, p, &got.passes, band)?;
                 // FAIL-first: the reference's planted defects, whose sets hold p8's prompt alone.
                 let words = if file.six { &SIX } else { &EIGHT };
@@ -1706,8 +1725,8 @@ mod gate {
                     let d = max_abs(&got.passes[0].0, &mutant.f32s("pass0.logits")?);
                     ck.line(
                         &format!("failfirst_bulk_{arm}_{set}"),
-                        d > BULK_REF_LOGIT_MAX_ABS,
-                        &format!("logit max |delta| {d:.3e} over {BULK_REF_LOGIT_MAX_ABS} red"),
+                        d > most,
+                        &format!("logit max |delta| {d:.3e} over {most} red"),
                     );
                 }
                 m.reset()?;
@@ -2428,7 +2447,9 @@ mod gate {
             let t = Instant::now();
             let got = walk_pass(&mut model, (&ids, &fed), None)?;
             println!("{name}: pass walk in {:.2} s", t.elapsed().as_secs_f64());
-            judge_pass(&mut ck, &format!("pass_{name}"), &got, want)?;
+            // p8 alone is a unit the gemv's columns hold, whose arithmetic is the steps' own.
+            let exact = ids.len() <= GEMV_COLS;
+            judge_pass(&mut ck, (&format!("pass_{name}"), exact), &got, want)?;
             judge_ref_logits(&mut ck, &format!("pass_{name}"), p, &got.passes, None)?;
         }
         // FAIL-first: the GDP state dropped inside p300 must turn the pass's state clause red, wherever it is dropped.

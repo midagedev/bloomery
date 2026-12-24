@@ -3590,11 +3590,11 @@ mod tests {
     }
 
     /// A unit holds the forms its sites read, f32 rows included: the SwiGLU
-    /// rows of a down that reads f32 (MXFP8, BF16, F32, FP8_B128) are held by
+    /// rows of a down that reads f32 (MXFP8, MXFP6, BF16, F32, FP8_B128) are held by
     /// the `WideActs` that `wants_of` the down sizes, and counted in its bytes,
     /// so a caller never supplies them ad hoc. An input's f32 rows are the
     /// caller's (`without_f32`). Mutant: `wants` ignoring `Form::F32`, which
-    /// puts the MXFP8, BF16 and F32 rows below out of their forms.
+    /// puts the MXFP8, MXFP6, BF16 and F32 rows below out of their forms.
     #[test]
     fn a_down_that_reads_f32_wants_f32_rows_in_the_units_forms_and_bytes() {
         let q8 = WideForms::q8;
@@ -3610,16 +3610,16 @@ mod tests {
             assert_eq!(w.f32, reads_wide(ty) == Form::F32, "{ty}");
             assert_eq!(w.q128, reads_wide(ty) == Form::Q8x128, "{ty}");
         }
-        for ty in [SiteTy::Mxfp8, SiteTy::Bf16, SiteTy::F32] {
+        for ty in [SiteTy::Mxfp8, SiteTy::Mxfp6, SiteTy::Bf16, SiteTy::F32] {
             let wants = WideActs::wants_of(&[ty]);
             assert_eq!(wants.without_native(), f32_rows, "{ty}");
             assert_eq!(wants.without_native().without_f32(), WideForms::NONE);
         }
-        // The MXFP8 form beside them is an E4M3 site's alone, and counted only where the build has
-        // the product that reads it.
+        // The MXFP8 form beside them is the W8A8 tile's alone, whose weights are E4M3 or, in an MXFP6 site,
+        // E2M3 (`mxfp8_w8a8_reads`), and counted only where the build has the product that reads it.
         for &ty in SiteTy::ALL {
-            let e4m3 = matches!(ty, SiteTy::Mxfp8 | SiteTy::Fp8B128);
-            assert_eq!(WideActs::wants(ty).mxfp8, e4m3, "{ty}");
+            let w8a8 = matches!(ty, SiteTy::Mxfp8 | SiteTy::Mxfp6 | SiteTy::Fp8B128);
+            assert_eq!(WideActs::wants(ty).mxfp8, w8a8, "{ty}");
         }
         assert_eq!(WideActs::wants(SiteTy::Fp8B128).of_swiglu(), f32_rows);
         let native = usize::from(crate::NATIVE_FP4) * 3 * (256 + 256 / 32 + 4);

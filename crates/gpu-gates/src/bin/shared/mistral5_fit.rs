@@ -10,7 +10,8 @@ use refset::arch::mistral5::{FIT_SHA256, Prompt};
 
 /// The matrices the reference rounded (`tap`'s digests, [`FIT_SHA256`], by the checkpoint's names) whose values the load of
 /// `source` does not hold bit for bit, of how many. An error: a tap with no digest, a digest no one tensor of the load is made
-/// of, a tensor of another type than MXFP8 or MXFP6, and an MXFP6 one with no digest.
+/// of, a tensor of another type than MXFP8 or MXFP6, and a fitted matrix with no digest: every MXFP6 one, and every MXFP8 one
+/// but those the checkpoint holds a scale of its own for (`qscale_weight`), which the load writes under it and no side rounds.
 pub fn unlike_fits(source: &Checkpoint, tap: &Prompt) -> Result<(Vec<String>, usize), GateError> {
     let digests: Vec<String> = tap
         .names()
@@ -20,20 +21,25 @@ pub fn unlike_fits(source: &Checkpoint, tap: &Prompt) -> Result<(Vec<String>, us
     if digests.is_empty() {
         return Err("the tap holds no fitted matrix's digest".into());
     }
-    let six = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    let scaled: std::collections::BTreeSet<&str> = source
+        .folder()
+        .names()
+        .filter_map(|n| source.made_of(&format!("{}weight", n.strip_suffix("qscale_weight")?)))
+        .collect();
+    let fitted = std::cell::RefCell::new(std::collections::BTreeSet::new());
     source.plan(|n, ty, _| {
-        if ty == GgmlType::MXFP6 {
-            six.borrow_mut().insert(n.to_owned());
+        if ty == GgmlType::MXFP6 || (ty == GgmlType::MXFP8 && !scaled.contains(n)) {
+            fitted.borrow_mut().insert(n.to_owned());
         }
         Ok::<_, std::convert::Infallible>(Take::Skip)
     })?;
-    let mut six = six.into_inner();
+    let mut fitted = fitted.into_inner();
     let mut unlike = Vec::new();
     for stored in &digests {
         let name = source
             .made_of(stored)
             .ok_or_else(|| format!("{stored}: no one tensor of the load is made of it"))?;
-        six.remove(name);
+        fitted.remove(name);
         let planned = source.plan(|n, _, _| {
             Ok::<_, std::convert::Infallible>(if n == name { Take::Whole } else { Take::Skip })
         })?;
@@ -68,8 +74,8 @@ pub fn unlike_fits(source: &Checkpoint, tap: &Prompt) -> Result<(Vec<String>, us
             unlike.push(stored.clone());
         }
     }
-    if !six.is_empty() {
-        return Err(format!("no digest of the reference's for {six:?}").into());
+    if !fitted.is_empty() {
+        return Err(format!("no digest of the reference's for {fitted:?}").into());
     }
     Ok((unlike, digests.len()))
 }

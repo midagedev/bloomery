@@ -29,9 +29,9 @@
 //! model then stands where it did (`refusal_clauses`): the position unmoved and the next step bit for bit the step of a run that
 //! never saw the refusal (`Body::poison_if_staged`; a refusal used to poison the position and end every later call until a reset).
 //!
-//! Three arms, each a load of its own with every clause above in the same bands. The first holds the
-//! delta-product matrices fitted to MXFP8 (`model_hf::arch::mistral5`), against taps whose reference multiplies by
-//! the values it rounded itself (`ref_mistral5_fit_*`). `fit_values` holds the two roundings together bit for bit: the digest of
+//! Three arms, each a load of its own with every clause above, in the same bands but for the six-bit arm's own logit cosine
+//! (`SIX_BANDS`). The first holds the delta-product matrices fitted to MXFP8 (`model_hf::arch::mistral5`), against taps whose
+//! reference multiplies by the values it rounded itself (`ref_mistral5_fit_*`). `fit_values` holds the two roundings together bit for bit: the digest of
 //! every fitted matrix's values, 21 of them. The second, its clauses named `six_…`, is the load a user gets where the card's
 //! decode reads six-bit words: every dense matrix of a step and the head fitted to MXFP6, against `ref_mistral5_fit6_*`,
 //! whose digests hold them all. The third, `stored_…`, keeps the folder's BF16 words

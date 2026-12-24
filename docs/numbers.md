@@ -116,6 +116,7 @@ greedy ids, one lease of 2026-12-24, four rounds, paired ([`m5six-ab`](cards/m5s
 
 - **What it costs in quality.** KL divergence from the folder's own 16-bit words, 48 texts (12 each of English, Korean, code and tool calls), 8,740 positions, the same experts on the card in
   every arm. The 16-bit arm's output projection is in MXFP8 as every load's is, so the rows leave that rounding out for MXFP8 and count it against the six-bit one.
+  These readings, the host rooms and the seated experts below are in the card, under READINGS.
 
   | | MXFP8 | E2M3 words | paired by text |
   |---|---:|---:|---:|

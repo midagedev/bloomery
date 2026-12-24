@@ -31,8 +31,8 @@ pub const BULK_LINE: usize = 128;
 
 /// Batch rows from which an MXFP6 weight's product is shorter by way of MXFP8's plane
 /// ([`Gemm32Kernels::enqueue_mxfp6_w8a8_unpacked`]) than over its own words, measured on 18,536 rows of
-/// 3,072 values: the copy adds 42 us to a launch at any row count, the packed words 37 us at 512
-/// rows and 128 at 2,048.
+/// 3,072 values (`docs/cards/m5six-ab.card`): the copy adds 41 to 43 us to a launch at 512 rows and 40 at
+/// 768, the packed words 37 to 38 and 63 to 64.
 pub const UNPACKED_ROWS: usize = 640;
 
 /// `cols` batch rows of `k` values as MXFP8 planes: the codes, `k / 4` words a
