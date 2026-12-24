@@ -61,6 +61,22 @@ including unquantized RoPE/index planes).
 | `hq4` | 450.3 | **40.8** / 53.9 | 4/4 |
 | `hq3` | **508.7** | 40.1 / 48.6 | 4/4 |
 
+## Hy4 on a DGX Spark: the step and the prompt pass (main after 0.4.14)
+
+DGX Spark (GB10), driver `580.178.04`, 2026-12-24, `Hy4-flash` `Q4_K_M` whole on the card, `bloomery-serve`: main `3ba0f1df3` against an earlier build of #1450. Three rounds, the order turned, a fresh
+server an arm, the n-gram table dropped from the page cache before each server ([`hy41s-final`](cards/hy41s-final.card)). Medians; "again" is the same ids sent a second time.
+
+| | Before | After |
+|---|---:|---:|
+| 512 ids, first request | 10,044 ms | **1,217 ms** |
+| 512 ids, again | 1,527 ms (335 tok/s) | **1,191 ms** (430) |
+| 4,096 ids, first request | 61,856 ms | **7,907 ms** |
+| 4,096 ids, again | 16,237 ms (252), the best round; the others had not settled (20,868 and 46,167) | **7,697 ms** (532) |
+| one token after 512 ids | 56.52 ms (17.7 tok/s) | **50.44 ms** (19.8) |
+| one token after 4,096 ids | 59.24 ms (16.9) | **50.49 ms** (19.8) |
+
+Hy4.1-flash `Q4_K_M` (the community file), 4,096 ids again, units of 512 rows against units of 2,048: 10,825 → 7,715 ms, 378 → 531 tok/s.
+
 ## NemoChonk-Flash 422B on one RTX 5090 (main after 0.4.14)
 
 One RTX 5090 (32 GB, 600 W) and 251 GB of host memory, the released `MXFP4` folder, `--ctx 32768`, one slot, greedy, 256
