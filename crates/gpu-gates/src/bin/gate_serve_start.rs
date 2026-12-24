@@ -8,7 +8,7 @@
 //! met these paths with no test. This gate starts the shipped binary (`bloomery-serve`, built with the
 //! release's features and beside this binary) on the family's fixture (`ref_model_path`: GLM-5.3 or V4.1) and
 //! reads each server's stderr through the seat's own record kinds. One server runs at a time, each in its own
-//! directory under `--dir`, the card pick `BLOOMERY_CARD=both` (the recipe's), every lever unset but the
+//! directory under `--dir`, the card pick the recipe's (every card in view), every lever unset but the
 //! fixture tier's `BLOOMERY_CARD_BUDGET` (`bloomery_levers::at_main` refuses any other).
 //!
 //! - (s1) the plain start: `-m <fixture>` with the serving defaults, no `--model` word (the file's
@@ -17,9 +17,9 @@
 //!   printed, never asserted.
 //! - (s2) `--place a --mmproj <projector>`: the family's projector file (GLM: the pinned
 //!   `refset::arch::glm5next::vis::MMPROJ_BF16`; V4.1: the `# mmproj` line of the vision set the V4.1 image
-//!   gates read). With both cards in view the placement `a` leaves one card off the plan, so the tower sits
+//!   gates read). With two cards in view the placement `a` leaves one card off the plan, so the tower sits
 //!   there and no reserve enters the plan (`vision_seat::encoder_seat`): it loads whatever the fixture's
-//!   card budget leaves. The server prints exactly one `vision` record, and it is the record the tower's
+//!   card budget leaves. With one card the tower's bytes are a reserve of the stage card's plan. The server prints exactly one `vision` record, and it is the record the tower's
 //!   own seat rule and card figure give (card, seat word, weights, scratch, the most image tokens one image
 //!   takes). One image chat sends `tools/ref/clefvis/images/free-448x448.png` (its sha256 checked) twice in one
 //!   user message: two `image_url` parts with a lone `.` text part between them, then the question. It is a
@@ -38,7 +38,7 @@
 //!   and one for the projector, all `offline-cached`. Whether the seat keeps the repo's projector is the
 //!   plan's word (`vision_seat::kept`): the GLM seat's `--plan` run of the same arguments says so before the
 //!   start, the V4.1 seat (which has no `--plan`) says so in its own start's log. Kept, the checks of (s2)
-//!   follow; dropped, `/props` names no image input, no `vision` record is printed and an image chat is
+//!   follow, the tower on demand where one card is in view and its reserve would cost card experts; dropped, `/props` names no image input, no `vision` record is printed and an image chat is
 //!   the 400 "image input is not supported". The cache is removed whatever the outcome.
 //! - (s4) no unregistered kind: across every server stderr of the run, `--plan` runs included, no line holds
 //!   "does not print this kind" or "panicked".
@@ -271,9 +271,10 @@ struct Images {
     file: PathBuf,
     proj: Projector,
     png: Vec<u8>,
-    /// Where the seat rule puts the tower under `--place a` with both cards in view, read before any
-    /// server holds a card.
+    /// Where the seat rule puts the tower under `--place a`, read before any server holds a card.
     seat: EncoderSeat,
+    /// Whether a card is in view that the placement `a` leaves off its plan.
+    spare_card: bool,
     /// The positions the projector's own preparation gives the image's placeholder.
     span: usize,
     /// The id the placeholder is.
@@ -309,6 +310,7 @@ fn open_images(family: Family) -> Result<Images, GateError> {
     }
     let proj = Projector::open(&file, &Flags::default(), &[family.projector_type()])?;
     let seat = vision_seat::encoder_seat(Place::A, proj.card.total())?;
+    let spare_card = bloomery_gpu::census()?.len() > 1;
     let png = read_image()?;
     let span = proj.media.prepare(&vision::Rgb8::from_png(&png)?)?.span_len;
     let token = proj
@@ -320,6 +322,7 @@ fn open_images(family: Family) -> Result<Images, GateError> {
         proj,
         png,
         seat,
+        spare_card,
         span,
         token,
     })
@@ -1461,20 +1464,33 @@ impl Gate {
         Ok(ok)
     }
 
-    /// The tower's seat and bytes: both cards in view and the placement `a` leave the tower off the
-    /// plan, and the `vision` record is the one the seat rule and the projector's card figure give.
+    /// The tower's seat and bytes, by the cards in view. With a card off the plan of the placement `a`
+    /// the tower sits there, and the `vision` record is the one the seat rule and the projector's card
+    /// figure give. With one card the seat is the stage card's reserve: a projector named by flag (s2)
+    /// keeps it, and one the repo brought (s3) runs on demand, because the reserve would take the place
+    /// of card experts (`vision_seat::kept`).
     fn tower_checks(&self, tag: &str, rec: &Fields, im: &Images) -> Result<bool, GateError> {
         let want = &im.seat;
         let mut ok = check(
-            &format!("{tag}_tower_sits_off_plan"),
-            want.word() == "off-plan",
+            &format!("{tag}_tower_seat_is_the_cards_in_view"),
+            want.word()
+                == if im.spare_card {
+                    "off-plan"
+                } else {
+                    "stage-reserve"
+                },
         );
+        let (seat, weights, scratch) = if im.spare_card || tag == "s2" {
+            (want.word(), im.proj.card.weights, im.proj.card.scratch)
+        } else {
+            ("on-demand", 0, 0)
+        };
         ok &= check(
             &format!("{tag}_vision_record_is_the_towers"),
             rec.word("card")? == want.name.replace(' ', "_")
-                && rec.word("seat")? == want.word()
-                && rec.u64("weights")? == im.proj.card.weights
-                && rec.u64("scratch")? == im.proj.card.scratch
+                && rec.word("seat")? == seat
+                && rec.u64("weights")? == weights
+                && rec.u64("scratch")? == scratch
                 && rec.u64("cap")? == u64::try_from(im.proj.cap)?,
         );
         Ok(ok)
