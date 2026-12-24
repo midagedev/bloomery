@@ -450,6 +450,60 @@ fn hy4_plan_counts_its_rooms_at_the_floor() {
     );
 }
 
+/// A pass of a card-whole load ([`PlanInputs::card_whole`]) plans on a card that holds every routed
+/// expert, the ring's inputs or not, and is refused by name on one that leaves any on the host; the
+/// same inputs without the word plan on both. FAIL-first: the refusal read off `Plan::host_experts`
+/// over every layer counts the dense lead, which holds no stack, as 512 experts on the host and
+/// refused the whole load.
+#[test]
+fn hy4_card_whole_pass_plans_only_on_a_whole_load() {
+    use model::arch::hy4::place::{PlaceError, stream_ring};
+    const MIB: u64 = 1 << 20;
+    const PASS: u64 = 600 * MIB;
+    const CTX: u64 = 8_192;
+    let card = |total_bytes| CardSpec {
+        name: "CARD",
+        total_bytes,
+        driver_reserve_bytes: 550 * MIB,
+        device: None,
+        free_bytes: None,
+        held_by: None,
+        integrated: false,
+        margin_bytes: None,
+        granule_bytes: workstation::GRANULE,
+    };
+    let split = header("hy4-card-whole");
+    let mut inputs = PlanInputs::describe(&split).expect("the real header describes");
+    inputs.room = (workstation::HOST_USABLE, workstation::HostRead::Given);
+    let layers = inputs.model.layers;
+    let ringed = inputs
+        .clone()
+        .streaming(stream_ring(&inputs).expect("the ring"));
+    for inputs in [inputs, ringed] {
+        let plain = inputs.with_pass_reserve(PASS);
+        let whole = plain.clone().card_whole();
+        // The file is 124 GB: twice its bytes hold every expert, 32 GiB does not.
+        for (total, fits) in [(256 * 1024 * MIB, true), (32_607 * MIB, false)] {
+            let machine = workstation::plan_on(card(total), layers);
+            let levers = PlanLevers::default();
+            let base = plain
+                .plan(&machine, CTX, &levers)
+                .unwrap_or_else(|e| panic!("{total} B plan {CTX} positions: {e}"));
+            assert_eq!(base.host.expert_bytes == 0, fits, "{total} B");
+            match whole.plan(&machine, CTX, &levers) {
+                Ok(plan) => assert!(fits && plan.n_l == base.n_l, "{total} B planned"),
+                Err(PlaceError::HostExperts { host }) => {
+                    assert!(
+                        !fits && host == base.host.expert_bytes,
+                        "{total} B: {host} B"
+                    );
+                }
+                Err(e) => panic!("{total} B: {e}"),
+            }
+        }
+    }
+}
+
 /// A streaming load's inputs keep the stream's ring beside a pass's bytes
 /// ([`PlanInputs::with_pass_reserve`]): the pass's bytes replace the prompt reserve, and the ring's
 /// floor joins after them, so the plan keeps the card experts of the reserve that is their sum,

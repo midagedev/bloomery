@@ -40,6 +40,7 @@ use bloomery_gpu::card_slots::CardAcc;
 use bloomery_gpu::gemm::{GEMM_MAX_SLOTS, GemmRoute, RouteSet};
 use bloomery_gpu::hc_ident::{HC, HeadArgs, MIX};
 use bloomery_gpu::head::Head;
+use bloomery_gpu::heads_gemm::HeadsGemm;
 use bloomery_gpu::host::census::TierCensus;
 use bloomery_gpu::host::costs::ExpertShape;
 use bloomery_gpu::host::placed::{PlacedHost, PlacedSide};
@@ -80,6 +81,14 @@ pub const PASS_ROWS: usize = model::moe::UNION_MAX_COLS;
 
 /// What this file's refusals name.
 const PASS: &str = "hy4 placed pass";
+
+/// The rows of a unit on a load whose card holds every routed expert ([`WHOLE_SHAPE`]): half the
+/// widest walk, whose slots fit one grouped GEMM. No host union reads its rows.
+pub const WHOLE_ROWS: usize = Cfg::PROMPT.cap / 2;
+
+/// The pass a load with every routed expert on the card takes: a routed layer's experts are read
+/// once a unit, so the walk is cut into as few units as the GEMM's slots let.
+pub const WHOLE_SHAPE: PassShape = PassShape::walk(WHOLE_ROWS, 2);
 
 /// A pass shape: the rows of a unit, the rows of its attention chunk (the engram and attention
 /// sub-layers run `q_rows` rows a launch) and the units a walk holds.
@@ -148,7 +157,7 @@ pub const SHAPES: [PassShape; WALK_STEPS + UNIT_STEPS] = {
 };
 
 // A walk's units start on an attention chunk, so the stage's chunk bases index them.
-const _: () = assert!(PASS_ROWS.is_multiple_of(Q_MAX));
+const _: () = assert!(PASS_ROWS.is_multiple_of(Q_MAX) && WHOLE_ROWS.is_multiple_of(Q_MAX));
 const _: () = assert!(WALK_UNITS >= 1);
 
 // The list runs from the widest walk to one unit of the full rows to the narrowest unit, each
@@ -166,18 +175,19 @@ const _: () = {
 };
 
 /// The prompt batch's geometry for walks of `shape`: the streams a walk wide, the rest a unit
-/// wide. Refused by name: a unit of no rows or more than [`PASS_ROWS`], no units, units that do
-/// not start on an attention chunk, and a walk past the prompt batch's rows.
+/// wide. Refused by name: a unit of no rows or more than [`WHOLE_ROWS`], no units, units that do
+/// not start on an attention chunk, and a walk past the prompt batch's rows. A unit past
+/// [`PASS_ROWS`] is a card-whole load's alone ([`PlacedPass::new`]).
 fn pass_cfg(shape: PassShape) -> Result<Cfg, GpuError> {
     let PassShape {
         rows,
         q_rows,
         units,
     } = shape;
-    if !(1..=PASS_ROWS).contains(&rows) {
+    if !(1..=WHOLE_ROWS).contains(&rows) {
         return Err(GpuError::shape(
             PASS,
-            format!("a pass of {rows} rows a unit: 1 to {PASS_ROWS} rows"),
+            format!("a pass of {rows} rows a unit: 1 to {WHOLE_ROWS} rows"),
         ));
     }
     if units == 0 || (units > 1 && !rows.is_multiple_of(q_rows)) {
@@ -207,7 +217,7 @@ fn pass_cfg(shape: PassShape) -> Result<Cfg, GpuError> {
 }
 
 // The unit's slots fit one grouped GEMM.
-const _: () = assert!(PASS_ROWS * N_USED <= GEMM_MAX_SLOTS);
+const _: () = assert!(PASS_ROWS <= WHOLE_ROWS && WHOLE_ROWS * N_USED <= GEMM_MAX_SLOTS);
 
 /// The device bytes a placed pass of `shape` holds on a load of `ctx` positions, never below
 /// what [`PlacedPass::new`] makes: the plan's prompt reserve ([`PlanInputs::with_prompt_reserve`]),
@@ -272,11 +282,11 @@ pub fn pass_bytes(hp: &Hparams, ctx: usize, shape: PassShape) -> Result<u64, Gpu
         + HC * n;
     let u32s = 2 * cap + cap.div_ceil(q) + q + q * sh.top_k + q + slots;
     let u16s = q * ROW;
-    // The rope tail's gather tables at each head count a layer has.
+    // The per-head products' tables and columns at each head count a layer has.
     let mut counts: Vec<usize> = (0..hp.n_layer).map(|l| hp.heads(l)).collect();
     counts.sort_unstable();
     counts.dedup();
-    let gather: usize = counts.iter().map(|hd| 2 * q * hd * ROPE).sum();
+    let per_head = HeadsGemm::bytes_at(q, &counts, &[sh.nope, LATENT]);
     // The wide forms at each input width a site reads, in both forms.
     let mut widths = vec![
         n,
@@ -305,7 +315,7 @@ pub fn pass_bytes(hp: &Hparams, ctx: usize, shape: PassShape) -> Result<u64, Gpu
     // latent rows, the router's weights and ids.
     let later = (shape.units - 1) * 4 * (r * n + r * MIX + r * sh.latent + 2 * slots);
     let total =
-        4 * f32s + 4 * u32s + 2 * u16s + 4 * gather + wide + experts + routes + beside + later;
+        4 * f32s + 4 * u32s + 2 * u16s + per_head + wide + experts + routes + beside + later;
     u64::try_from(total).map_err(|_| GpuError::shape(PASS, "a pass past u64 bytes"))
 }
 
@@ -421,6 +431,15 @@ impl PlacedPass {
         shape: PassShape,
     ) -> Result<PlacedPass, GpuError> {
         let rows = shape.rows;
+        if rows > PASS_ROWS && !side.hosted_set().is_empty() {
+            return Err(GpuError::shape(
+                PASS,
+                format!(
+                    "a pass of {rows} rows a unit on a load with host experts, whose union holds \
+                     {PASS_ROWS}"
+                ),
+            ));
+        }
         let cfg = pass_cfg(shape)?;
         let prompt = Prompt::new(gpu, w, body, cfg)?;
         let stream = gpu.stream();

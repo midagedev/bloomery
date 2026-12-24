@@ -28,6 +28,7 @@ compile_error!(
 mod clock;
 #[cfg(windows)]
 pub mod console;
+mod drive;
 #[cfg(test)]
 mod fresh;
 mod home;
@@ -40,6 +41,7 @@ mod stop;
 mod tty;
 
 pub use clock::{LocalTime, local_time};
+pub use drive::Drive;
 pub use home::{HOME_VAR, home_dir};
 pub use names::thread_names;
 pub use net::{Peer, peer, reset_on_close, try_clone};

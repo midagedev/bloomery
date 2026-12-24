@@ -103,6 +103,7 @@
 
 use crate::GpuError;
 use crate::autotune::{Mcol, McolSig, Picks};
+use crate::cores::l2_prefetch;
 use crate::fault::{FaultSink, FaultSite, LAYER_NONE};
 use crate::flash::half_bits_to_f32;
 use crate::gemm::{
@@ -1187,6 +1188,24 @@ pub unsafe fn q8_0_lane_partials_mcol<const M: usize>(
 ) -> [f32; 8] {
     // SAFETY: this fn's contract is the body's under Q8_0Bytes.
     unsafe { blocks_lane_partials_mcol::<Q8_0Bytes, M>(qs, d, x, k, row, x0, x_col, lane) }
+}
+
+/// The code bytes of a row a `_prefetch` gemv asks for. A row of 16,384 values asked for whole is
+/// slower than one asked for not at all (every resident warp's row at once is more than L2 holds),
+/// and so is one asked for this many bytes at a time from inside the walk
+/// (`docs/perf-tried.md`).
+const ASK: usize = 2048;
+
+/// The bytes a Q8_0 row's walk reads in each plane, `[(byte0, bytes); 2]` for
+/// the codes `qs` and then the scales `d`: row `row` of `k` values holds `k`
+/// code bytes from byte `row * k` of `qs` and `k / 32` scales (two bytes each)
+/// from byte `row * k / 16` of `d`, every one of them read once
+/// ([`blocks_lane_partial_1col`] under [`Q8_0Bytes`]). The
+/// `_prefetch` gemvs' warps ask L2 for lines of these spans before the walk
+/// ([`crate::cores::l2_prefetch`]): the scales whole, the codes' first [`ASK`] bytes.
+#[inline(always)]
+pub(crate) const fn q8_0_row_spans(row: usize, k: usize) -> [(usize, usize); 2] {
+    [(row * k, k), (row * (k >> 4), k >> 4)]
 }
 
 /// Step `s` of lane `lane`'s walk: the lane's code word `qs[wq + 32s]`, the
@@ -2930,6 +2949,50 @@ mod q8f32_kernels {
         }
     }
 
+    /// `q8_0_gemv` with the head of the warp's row asked of L2 first ([`l2_prefetch`]): its first
+    /// [`ASK`] code bytes and its scales ([`q8_0_row_spans`]). The entry an integrated device
+    /// launches.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            4 * qs.len() >= n_rows * k,
+            32 * d.len() >= n_rows * k,
+            x.len() >= k,
+            y.len() >= n_rows
+        )
+    )]
+    pub fn q8_0_gemv_prefetch(
+        qs: &[u32],
+        d: &[u16],
+        x: &[f32],
+        n_rows: u32,
+        k: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let t = thread::index_1d().get() % 256;
+        let row = (thread::index_1d().get() / 256) * 8 + t / 32;
+        if row >= n_rows as usize {
+            return;
+        }
+        let lane = warp::lane_id() as usize;
+        let [(q0, qn), (d0, dn)] = q8_0_row_spans(row, k as usize);
+        l2_prefetch(qs, q0, qn.min(ASK), lane);
+        l2_prefetch(d, d0, dn, lane);
+        // SAFETY: row < n_rows puts the row's words and scales inside qs and
+        // d (the contract's 4·qs.len() and 32·d.len() bounds), and x.len() >= k
+        // is the one column the body reads from x0 = 0.
+        let f = unsafe { q8_0_lane_partial_1col(qs, d, x, k, row, 0, lane) };
+        let s = warp::reduce_sum_f32(f);
+        if lane == 0 {
+            // SAFETY: row < n_rows <= y.len() by the launch contract, and only
+            // lane 0 of the row's warp writes slot row.
+            unsafe { *y.get_unchecked_mut(row) = s };
+        }
+    }
+
     /// [`q8_0_gemv`] at two warps (two rows) per 64-thread block: bit for bit
     /// `q8_0_gemv`, with 4× as many blocks so mid-size projections (256..16,384
     /// rows) saturate wide GPUs without wave tails.
@@ -2959,6 +3022,47 @@ mod q8f32_kernels {
             return;
         }
         let lane = warp::lane_id() as usize;
+        // SAFETY: row < n_rows puts the row's words and scales inside qs and
+        // d (the contract's 4·qs.len() and 32·d.len() bounds), and x.len() >= k.
+        let f = unsafe { q8_0_lane_partial_1col(qs, d, x, k, row, 0, lane) };
+        let s = warp::reduce_sum_f32(f);
+        if lane == 0 {
+            // SAFETY: row < n_rows <= y.len() by the launch contract.
+            unsafe { *y.get_unchecked_mut(row) = s };
+        }
+    }
+
+    /// `q8_0_gemv_w2` with the warp's row asked of L2 first, as `q8_0_gemv_prefetch` asks for its
+    /// own: the entry an integrated device launches for a matrix of few rows.
+    #[kernel]
+    #[launch_bounds(64)]
+    #[launch_contract(
+        domain = 1,
+        block = (64, 1, 1),
+        requires = (
+            4 * qs.len() >= n_rows * k,
+            32 * d.len() >= n_rows * k,
+            x.len() >= k,
+            y.len() >= n_rows
+        )
+    )]
+    pub fn q8_0_gemv_w2_prefetch(
+        qs: &[u32],
+        d: &[u16],
+        x: &[f32],
+        n_rows: u32,
+        k: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let g = thread::index_1d().get();
+        let row = g / 32;
+        if row >= n_rows as usize {
+            return;
+        }
+        let lane = warp::lane_id() as usize;
+        let [(q0, qn), (d0, dn)] = q8_0_row_spans(row, k as usize);
+        l2_prefetch(qs, q0, qn.min(ASK), lane);
+        l2_prefetch(d, d0, dn, lane);
         // SAFETY: row < n_rows puts the row's words and scales inside qs and
         // d (the contract's 4·qs.len() and 32·d.len() bounds), and x.len() >= k.
         let f = unsafe { q8_0_lane_partial_1col(qs, d, x, k, row, 0, lane) };
@@ -4406,6 +4510,9 @@ pub struct Q8F32Kernels {
     /// The fault word of the `Gpu` that owns the context: what the BF16 vector gemvs
     /// (`bf16_gemv_1col_vec`, `bf16_gemv_mcol_vec`) raise into, unlabelled.
     fault: Arc<DeviceBuffer<u32>>,
+    /// [`crate::row_prefetch`] of the context's device: the one-column Q8_0 gemvs launch their
+    /// `_prefetch` entries.
+    row_prefetch: bool,
 }
 
 impl Q8F32Kernels {
@@ -4426,6 +4533,7 @@ impl Q8F32Kernels {
             dense_mma: crate::dense_mma(ctx)?,
             picks: OnceLock::new(),
             fault,
+            row_prefetch: crate::row_prefetch(ctx)?,
         })
     }
 
@@ -4758,18 +4866,33 @@ impl Q8F32Kernels {
             );
         }
         let (n_rows, k) = q8_0_launch_dims("enqueue_q8_0_gemv", qs, d, x.len(), m, y.len())?;
-        if n_rows <= 3072 {
-            let prep =
-                self.module
-                    .prepare_q8_0_gemv_w2(LaunchConfig1D::new(n_rows.div_ceil(2), 64, 0))?;
-            self.module
-                .q8_0_gemv_w2(stream, &prep, qs.buf(), d.buf(), x, n_rows, k, y)?;
-        } else {
-            let prep =
-                self.module
-                    .prepare_q8_0_gemv(LaunchConfig1D::new(n_rows.div_ceil(8), 256, 0))?;
-            self.module
-                .q8_0_gemv(stream, &prep, qs.buf(), d.buf(), x, n_rows, k, y)?;
+        let (m, qs, d) = (&self.module, qs.buf(), d.buf());
+        let narrow = LaunchConfig1D::new(n_rows.div_ceil(2), 64, 0);
+        let wide = LaunchConfig1D::new(n_rows.div_ceil(8), 256, 0);
+        match (n_rows <= 3072, self.row_prefetch) {
+            (true, false) => {
+                m.q8_0_gemv_w2(
+                    stream,
+                    &m.prepare_q8_0_gemv_w2(narrow)?,
+                    qs,
+                    d,
+                    x,
+                    n_rows,
+                    k,
+                    y,
+                )?;
+            }
+            (true, true) => {
+                let prep = m.prepare_q8_0_gemv_w2_prefetch(narrow)?;
+                m.q8_0_gemv_w2_prefetch(stream, &prep, qs, d, x, n_rows, k, y)?;
+            }
+            (false, false) => {
+                m.q8_0_gemv(stream, &m.prepare_q8_0_gemv(wide)?, qs, d, x, n_rows, k, y)?;
+            }
+            (false, true) => {
+                let prep = m.prepare_q8_0_gemv_prefetch(wide)?;
+                m.q8_0_gemv_prefetch(stream, &prep, qs, d, x, n_rows, k, y)?;
+            }
         }
         Ok(())
     }
@@ -6273,7 +6396,7 @@ mod tests {
         ByteBlocks, DeviceBuffer, E4m3Scales, FaultSite, Fp8B128Bytes, LAYER_NONE, LaunchConfig1D,
         Mxfp8Bytes, Window, bf16_mxfp8_planes, bf16_vec_walk, check_gemv_geometry, e4m3_planes,
         f32_lane_partial_1col_w32, f32_lane_partials, q8_0_lane_partial_1col,
-        q8_0_lane_partials_mcol,
+        q8_0_lane_partials_mcol, q8_0_row_spans,
     };
     use gguf::quant::{GgmlType, dequant_row};
 
@@ -6942,5 +7065,142 @@ mod tests {
                 assert!(rel <= 4e-3, "{rows}x{k} m={m}: rel_rms {rel:.3e}");
             }
         }
+    }
+
+    /// The prefetch span of a Q8_0 row ([`q8_0_row_spans`]) covers exactly the
+    /// code words and the scales the row's walk reads, for every width the
+    /// walk's trip structure distinguishes (one word a lane, a hoisted pair,
+    /// a partial word, the Cascade-3 and Qwen widths): flipping one word of
+    /// the codes or one scale of the plane changes the row's sum iff the span
+    /// names it, in the host walk the device entries run.
+    #[test]
+    fn q8_0_row_spans_are_the_walks_read_set() {
+        use crate::span_test::{FLIP, Lcg, check_read_set};
+        let mut rng = Lcg(0x5eed_0001);
+        for k in [32, 96, 128, 160, 288, 1056, 2688, 3712, 4096] {
+            let (rows, words, blocks) = (7, k / 4, k / 32);
+            let qs: Vec<u32> = (0..rows * words).map(|_| rng.word_before_flip()).collect();
+            let d: Vec<u16> = (0..rows * blocks).map(|_| rng.f16_scale_bits()).collect();
+            let x: Vec<f32> = (0..k + 8).map(|_| rng.half_to_one_and_a_half()).collect();
+            let sums = |qs: &[u32], d: &[u16]| -> Vec<f32> {
+                (0..rows)
+                    .map(|r| {
+                        (0..32)
+                            .map(|lane| {
+                                // SAFETY: qs and d hold `rows` whole rows of k
+                                // values, x holds k + 8 >= 0 + k, k is a multiple
+                                // of 32 and lane < 32: the body's contract.
+                                unsafe { q8_0_lane_partial_1col(qs, d, &x, k as u32, r, 0, lane) }
+                            })
+                            .sum()
+                    })
+                    .collect()
+            };
+            check_read_set(
+                &format!("q8_0 codes, k={k}"),
+                (rows, words),
+                |r| {
+                    let (b, n) = q8_0_row_spans(r, k)[0];
+                    (b / 4, (b + n).div_ceil(4))
+                },
+                |flips| {
+                    let mut qs = qs.clone();
+                    for &i in flips {
+                        qs[i] ^= FLIP;
+                    }
+                    sums(&qs, &d)
+                },
+            );
+            check_read_set(
+                &format!("q8_0 scales, k={k}"),
+                (rows, blocks),
+                |r| {
+                    let (b, n) = q8_0_row_spans(r, k)[1];
+                    (b / 2, (b + n).div_ceil(2))
+                },
+                |flips| {
+                    let mut d = d.clone();
+                    for &i in flips {
+                        d[i] ^= FLIP as u16;
+                    }
+                    sums(&qs, &d)
+                },
+            );
+        }
+    }
+
+    /// The two `_prefetch` gemvs and `q8_0_gemv_w2`, each launched by name, are `q8_0_gemv` bit for bit, on the widths the walk ends differently
+    /// in (one word a lane, a hoisted pair, a single step, a partial word), row counts that fill no
+    /// block and fewer rows than one: the prefetch moves no value. The outputs start as a sentinel, so
+    /// a row a twin skips shows.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
+    fn hw_q8_0_prefetch_gemvs_are_the_plain_entry_bit_for_bit() {
+        use crate::Gpu;
+        use crate::span_test::Lcg;
+        let gpu = Gpu::new().expect("card");
+        let (stream, m) = (gpu.stream(), &gpu.q8f32().module);
+        let mut rng = Lcg(0x5eed_0002);
+        let mut failures = Vec::new();
+        for (k, n_rows) in [
+            (32usize, 21usize),
+            (96, 13),
+            (128, 8),
+            (160, 5),
+            (288, 77),
+            (1056, 21),
+            (3072, 301),
+            (8192, 95),
+        ] {
+            let qs: Vec<u32> = (0..n_rows * k / 4).map(|_| rng.next_u32()).collect();
+            let d: Vec<u16> = (0..n_rows * k / 32).map(|_| rng.f16_scale_bits()).collect();
+            let x: Vec<f32> = (0..k).map(|_| rng.half_to_one_and_a_half() - 1.0).collect();
+            let qs = DeviceBuffer::from_host(stream, &qs).expect("qs");
+            let d = DeviceBuffer::from_host(stream, &d).expect("d");
+            let x = DeviceBuffer::from_host(stream, &x).expect("x");
+            let (rows, kk) = (n_rows as u32, k as u32);
+            let wide = LaunchConfig1D::new(rows.div_ceil(8), 256, 0);
+            let narrow = LaunchConfig1D::new(rows.div_ceil(2), 64, 0);
+            let run = |entry: usize| -> Vec<f32> {
+                let mut y = DeviceBuffer::from_host(stream, &vec![7.5f32; n_rows]).expect("y");
+                match entry {
+                    0 => {
+                        let prep = m.prepare_q8_0_gemv(wide).expect("prepare");
+                        m.q8_0_gemv(stream, &prep, &qs, &d, &x, rows, kk, &mut y)
+                    }
+                    3 => {
+                        let prep = m.prepare_q8_0_gemv_w2(narrow).expect("prepare");
+                        m.q8_0_gemv_w2(stream, &prep, &qs, &d, &x, rows, kk, &mut y)
+                    }
+                    1 => {
+                        let prep = m.prepare_q8_0_gemv_prefetch(wide).expect("prepare");
+                        m.q8_0_gemv_prefetch(stream, &prep, &qs, &d, &x, rows, kk, &mut y)
+                    }
+                    _ => {
+                        let prep = m.prepare_q8_0_gemv_w2_prefetch(narrow).expect("prepare");
+                        m.q8_0_gemv_w2_prefetch(stream, &prep, &qs, &d, &x, rows, kk, &mut y)
+                    }
+                }
+                .expect("launch");
+                stream.synchronize().expect("sync");
+                y.to_host_vec(stream).expect("outputs")
+            };
+            let plain = run(0);
+            for (name, entry) in [
+                ("q8_0_gemv_prefetch", 1),
+                ("q8_0_gemv_w2_prefetch", 2),
+                ("q8_0_gemv_w2", 3),
+            ] {
+                let got = run(entry);
+                let bad = (0..n_rows)
+                    .filter(|&r| plain[r].to_bits() != got[r].to_bits() || plain[r] == 7.5)
+                    .count();
+                println!("{name} k={k} rows={n_rows}: {bad} rows differ or untouched");
+                if bad != 0 {
+                    failures.push(format!("{name} k={k} rows={n_rows}: {bad} rows"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 }

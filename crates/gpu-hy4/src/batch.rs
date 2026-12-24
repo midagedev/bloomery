@@ -12,16 +12,18 @@
 //!   each row's own position and rope row, on a sparse layer the selector over the chunk's rows (the
 //!   index rows appended first, then each row's pool, score and list: one launch each) and the flash
 //!   over each row's list, on a window layer the chunk's rows staged beside the ring (the flash reads
-//!   ring then stage, the ring takes the stage after) and the per-head q8_0 gemvs of the absorbed
-//!   query and of the values, [`MCOL`] rows a launch;
+//!   ring then stage, the ring takes the stage after) and the per-head products of the absorbed
+//!   query and of the values, each one grouped GEMM over the chunk with an expert a head
+//!   ([`HeadsGemm`]);
 //! - the feed-forward sub-layer in units of [`Cfg::ffn_rows`] rows: the dense lead's block, or the
 //!   routed block, whose experts are one grouped GEMM over the unit's `rows × 16` slots (the common
 //!   `RouteBlock`: the route table, the gate and up GEMMs, the gate-first clamp into the down's form
 //!   and the down GEMM) summed in slot order by the card sum the decode step uses.
 //!
-//! The head runs on the call's last row alone. Every launch is a kernel the decode step runs, over
-//! `m` rows, so a row's values differ from the step's only where a wide GEMM accumulates in another
-//! order than the gemv (both quantize their input the same way).
+//! The head runs on the call's last row alone. Every other launch is a kernel the decode step runs,
+//! over `m` rows, so a row's values differ from the step's where a GEMM takes a gemv's place: a
+//! K-quant one accumulates in another order over the same quantized input, a Q8_0 one also reads
+//! its input as signed bytes where the step's gemv keeps the f32 values.
 //!
 //! A unit's expert slots are at most [`GEMM_MAX_SLOTS`], so [`Cfg::ffn_rows`] is at most 2,560 at the
 //! top 16. A walk over a tier's experts (the host union, the expert stream) is the tier's port on this
@@ -42,13 +44,13 @@ use bloomery_gpu::gemm::{
 };
 use bloomery_gpu::hc_ident::{HC, HeadArgs, MIX, PostArgs, PreArgs};
 use bloomery_gpu::head::Head;
+use bloomery_gpu::heads_gemm::{HeadRowsCopy, HeadRowsKernels, HeadsGemm, HeadsGemmArgs};
 use bloomery_gpu::kpool::{TailScoreArgs, weights_scale};
 use bloomery_gpu::kquant::Act;
 use bloomery_gpu::latent::{INDEX_HEAD, IndexKeyRmsArgs, IndexPoolRopeArgs, IndexProj, POOL, Rows};
 use bloomery_gpu::linear::out_gate::OutGateArgs;
 use bloomery_gpu::media::{CallRows, widen_bf16};
 use bloomery_gpu::pass_call::PassCall;
-use bloomery_gpu::q8f32::Q8_0GemvHeadsMcolArgs;
 use bloomery_gpu::qsa::TopkTailArgs;
 use bloomery_gpu::rope_table::{Direction, RopeRows};
 use bloomery_gpu::routed_block::{RouteIn, RoutedRows, RouterEntry};
@@ -62,14 +64,16 @@ use model::arch::models::OutGate;
 
 use crate::alone::Selection;
 use crate::body::{
-    Body, ENGRAM_EPS, ENGRAM_W, Ffn, HostIn, Kernels, LATENT, Layer, ROPE, ROW, Router, Shape,
-    Store, TAP_STAGES, no_table,
+    Body, ENGRAM_EPS, ENGRAM_READ, ENGRAM_W, Ffn, HostIn, Kernels, LATENT, Layer, ROPE, ROW,
+    Router, Shape, Store, TAP_STAGES,
 };
 use crate::step::{ATTN_NORM, ATTN_OUT, ENGRAM_OUT, FFN_NORM, FFN_OUT, HC_ATTN_OUT, L_OUT};
 
 mod pass;
 
-pub use pass::{PASS_ROWS, PassShape, PlacedPass, SHAPES, WALK_UNITS, pass_bytes, prompt_placed};
+pub use pass::{
+    PASS_ROWS, PassShape, PlacedPass, SHAPES, WALK_UNITS, WHOLE_SHAPE, pass_bytes, prompt_placed,
+};
 
 /// What this file's refusals name.
 const WHAT: &str = "hy4::batch";
@@ -80,9 +84,6 @@ pub const Q_MAX: usize = 256;
 /// The rows of a sparse layer's index ring: a chunk's appends and the three positions before them,
 /// which the pool a chunk's first rows complete reads (`latent::enqueue_index_pool_norm_rope`).
 pub(crate) const INDEX_RING: usize = Q_MAX + POOL - 1;
-
-/// The columns of one per-head q8_0 launch: the launcher's most.
-const MCOL: usize = 8;
 
 /// The router's picks a token and its experts.
 const N_USED: usize = <Router as RouterEntry>::N_USED;
@@ -267,9 +268,9 @@ pub struct Prompt {
     /// The wide forms at each input width a site reads.
     wide: Vec<(usize, WideActs)>,
     acts: ExpertActs,
-    /// The rope tail's gather tables of a chunk at each head count a layer has: source and
-    /// destination.
-    gather: Vec<(usize, DeviceBuffer<u32>, DeviceBuffer<u32>)>,
+    /// The per-head products of a chunk (the query's latent part, the values), a table a head count.
+    heads: HeadsGemm,
+    rows: HeadRowsKernels,
     cols: usize,
     buf: Buf,
     host: HostRows,
@@ -337,6 +338,10 @@ impl Prompt {
             let Ffn::Routed { stacks, .. } = &layer.ffn else {
                 continue;
             };
+            // A placed load's layer whose experts the host serves whole holds no stack here.
+            if w.get(&stacks[2]).is_none() {
+                continue;
+            }
             let st = LegStacks::of(w, stacks.each_ref().map(String::as_str))?;
             let blk = st.block(sh.expert_ff, sh.latent)?;
             match (blk.gate, blk.up) {
@@ -377,30 +382,9 @@ impl Prompt {
         let experts = GemmRoute::new(stream, slots, N_EXPERT)?;
         a.bytes += dense.bytes() + experts.bytes();
 
-        // The rope tail's gather: head `h`'s value `j` of row `t` from the rotated query's
-        // `(t·heads + h)·head_k + nope + j` to the cache-width query's `(t·heads + h)·ROW + j`.
-        let index = |v: usize| u32::try_from(v).map_err(|_| shape("a query index past u32"));
-        let mut counts: Vec<usize> = body.layers.iter().map(|l| l.heads).collect();
-        counts.sort_unstable();
-        counts.dedup();
-        let mut gather = Vec::new();
-        for hd in counts {
-            let (mut src, mut dst) = (Vec::new(), Vec::new());
-            for t in 0..q {
-                for h in 0..hd {
-                    for j in 0..ROPE {
-                        src.push(index((t * hd + h) * sh.head_k + sh.nope + j)?);
-                        dst.push(index((t * hd + h) * ROW + j)?);
-                    }
-                }
-            }
-            let (s, d) = (
-                DeviceBuffer::from_host(stream, &src)?,
-                DeviceBuffer::from_host(stream, &dst)?,
-            );
-            a.bytes += s.num_bytes() + d.num_bytes();
-            gather.push((hd, s, d));
-        }
+        let counts: Vec<usize> = body.layers.iter().map(|l| l.heads).collect();
+        let per_head = HeadsGemm::new(stream, q, &counts, &[sh.nope, LATENT])?;
+        a.bytes += per_head.bytes();
 
         let (wv, wms) = window_partials_lens(q * heads, sh.window);
         let part_v = partials_v_len(q * heads, sh.top_k).max(wv);
@@ -494,7 +478,8 @@ impl Prompt {
             experts,
             wide,
             acts,
-            gather,
+            heads: per_head,
+            rows: HeadRowsKernels::load(gpu.context())?,
             cols,
             buf,
             host: HostRows {
@@ -925,7 +910,7 @@ fn stage(
     }
     // 4. The engram rows: every token's hash over the history, each site's rows dequantized from
     //    the table, and the token's mask on every column.
-    if let Some((hash, hist)) = host.hash.as_mut() {
+    if let (Some((hash, hist)), Some(table)) = (host.hash.as_mut(), host.table.as_mut()) {
         let sites = p.buf.e_rows.len();
         let cols = p.cols;
         let h = &mut p.host;
@@ -939,20 +924,32 @@ fn stage(
         h.live.resize(t, false);
         hash.mapped_rows_into(hist, u64::from(pos0), &h.tokens, &mut h.ids, &mut h.live)
             .map_err(|e| GpuError::plan(WHAT, e))?;
-        let table = host.file.data(names::ENGRAM_TABLE)?;
-        let lay = host.table.ok_or_else(no_table)?;
+        // Every site's rows in reads of at most ENGRAM_READ, in site order: each read's pages are
+        // asked for together, and the next read runs while this one is decoded.
+        let per_site = t * cols;
+        let (lay, table) = (table.lay, &mut table.read);
+        table.restart()?;
+        for ids in h.ids.chunks(per_site).flat_map(|s| s.chunks(ENGRAM_READ)) {
+            table.read_ahead((pos0, t, ids.len()), |out| {
+                out.copy_from_slice(ids);
+                true
+            });
+        }
+        table.start_front()?;
         h.vals.resize(t * cols * ENGRAM_W, 0.0);
         h.valid.resize(t * cols, 0.0);
         for (e, (rows, mask)) in p.buf.e_rows.iter_mut().zip(&mut p.buf.e_valid).enumerate() {
-            for i in 0..t {
-                let live = if h.live[i] { 1.0 } else { 0.0 };
-                for c in 0..cols {
-                    h.valid[i * cols + c] = live;
-                    let r = h.ids[(e * t + i) * cols + c] as usize;
-                    let at = (i * cols + c) * ENGRAM_W;
-                    lay.read(table, r, &mut h.vals[at..at + ENGRAM_W])
-                        .map_err(|e| GpuError::plan(WHAT, e))?;
-                }
+            for (valid, &live) in h.valid.chunks_mut(cols).zip(&h.live) {
+                valid.fill(if live { 1.0 } else { 0.0 });
+            }
+            let ids = &h.ids[e * per_site..(e + 1) * per_site];
+            for (ids, vals) in ids
+                .chunks(ENGRAM_READ)
+                .zip(h.vals.chunks_mut(ENGRAM_READ * ENGRAM_W))
+            {
+                table.start(pos0, t, ids)?;
+                let raw = table.finish()?;
+                gguf::dequant_row(lay.ty(), raw, vals).map_err(|e| GpuError::plan(WHAT, e))?;
             }
             let mut w = win_mut(rows, 0, t, cols * ENGRAM_W)?;
             w.copy_from_host(stream, &h.vals)?;
@@ -1180,7 +1177,8 @@ fn attention(
         cols_of,
         dense,
         wide,
-        gather,
+        heads: per_head,
+        rows,
         buf,
         taps,
         ..
@@ -1370,37 +1368,57 @@ fn attention(
             tap_words(gpu, dst, scores, ((n - 1) * pools, top_k + 1, pools))?;
         }
     }
-    // 5. The flash's query a head, `[q_rope | k_b · q_nope]`, MCOL rows a launch.
+    // 5. The flash's query a head, `[q_rope | k_b · q_nope]`: the heads' leading parts packed slot
+    //    after slot, their products over the chunk, then the products and the rotated tails set into
+    //    the cache-width rows. The packed columns stand in the values' rows and the products in the
+    //    attention's, both written later in the chunk.
+    let slots = n * heads;
     let (qs, d) = w.q8_planes(WHAT, &names::attn_k_b(l))?;
-    let q8 = gpu.q8f32();
-    for r in chunks(n, MCOL) {
-        let (xw, mut yw) = (
-            win(q, r.start, r.len(), heads * sh.head_k)?,
-            win_mut(q_cur, r.start, r.len(), heads * ROW)?,
-        );
-        q8.enqueue_q8_0_gemv_heads_mcol(
+    rows.enqueue_copy(
+        stream,
+        HeadRowsCopy {
+            x: q,
+            x_stride: sh.head_k,
+            x_off: 0,
+            width: sh.nope,
+            rows: slots,
+            y_stride: sh.nope,
+            y_off: 0,
+            y: av,
+        },
+    )?;
+    per_head.enqueue(
+        stream,
+        (gemm, &k.g32),
+        HeadsGemmArgs {
+            qs,
+            d,
+            heads,
+            rows_per_head: LATENT,
+            m: n,
+            x: av,
+            y: att,
+            fault,
+        },
+    )?;
+    for (x, x_stride, x_off, width, y_off) in [
+        (&*att, LATENT, 0, LATENT, ROPE),
+        (&*q_rope, sh.head_k, sh.nope, ROPE, 0),
+    ] {
+        rows.enqueue_copy(
             stream,
-            Q8_0GemvHeadsMcolArgs {
-                qs,
-                d,
-                x: &xw,
-                rows_per_head: LATENT,
-                x_head_stride: sh.head_k,
-                y_head_stride: ROW,
-                y_off: ROPE,
-                m: r.len(),
-                x_col_stride: heads * sh.head_k,
-                y_col_stride: heads * ROW,
-                y: &mut yw,
+            HeadRowsCopy {
+                x,
+                x_stride,
+                x_off,
+                width,
+                rows: slots,
+                y_stride: ROW,
+                y_off,
+                y: q_cur,
             },
         )?;
     }
-    let (_, src, dst) = gather
-        .iter()
-        .find(|g| g.0 == heads)
-        .ok_or_else(|| shape(format!("no gather table of {heads} heads")))?;
-    k.step
-        .enqueue_gather(stream, q_rope, src, dst, n * heads * ROPE, q_cur)?;
     // 6. The latent attention with a sink a head: over each row's list on a sparse layer, over
     //    the ring and the stage on a window layer, the ring taking the stage after.
     let sinks = w.f32_buf(WHAT, &names::attn_sinks(l))?;
@@ -1458,28 +1476,20 @@ fn attention(
     }
     // 7. Each head's values, the output gate, the output projection and its sandwich norm.
     let (qs, d) = w.q8_planes(WHAT, &names::attn_v_b(l))?;
-    for r in chunks(n, MCOL) {
-        let (xw, mut yw) = (
-            win(att, r.start, r.len(), heads * LATENT)?,
-            win_mut(av, r.start, r.len(), heads * sh.head_v)?,
-        );
-        q8.enqueue_q8_0_gemv_heads_mcol(
-            stream,
-            Q8_0GemvHeadsMcolArgs {
-                qs,
-                d,
-                x: &xw,
-                rows_per_head: sh.head_v,
-                x_head_stride: LATENT,
-                y_head_stride: sh.head_v,
-                y_off: 0,
-                m: r.len(),
-                x_col_stride: heads * LATENT,
-                y_col_stride: heads * sh.head_v,
-                y: &mut yw,
-            },
-        )?;
-    }
+    per_head.enqueue(
+        stream,
+        (gemm, &k.g32),
+        HeadsGemmArgs {
+            qs,
+            d,
+            heads,
+            rows_per_head: sh.head_v,
+            m: n,
+            x: att,
+            y: av,
+            fault,
+        },
+    )?;
     k.out_gate.enqueue_out_gate_head(
         stream,
         OutGateArgs {

@@ -91,7 +91,7 @@ pub fn step_census(
 /// One node of a captured template, as a gate reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepNode {
-    /// A kernel launch and its entry name.
+    /// A kernel launch and the entry its launch counts as ([`bloomery_gpu::KernelNode::family`]).
     Kernel(String),
     /// A stream memory-operation batch and its operation count.
     Memop(u32),
@@ -241,7 +241,7 @@ fn describe(node: sys::CUgraphNode) -> Result<StepNode, GateError> {
     let info = unsafe { bloomery_gpu::node_info(node) }?;
     let kind = info.kind;
     if let Some(k) = info.kernel {
-        Ok(StepNode::Kernel(k.name))
+        Ok(StepNode::Kernel(k.family().to_string()))
     } else if kind == sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_BATCH_MEM_OP {
         // SAFETY: all-zero is a valid value of this plain C struct (a
         // context, a count, a nullable array pointer, flags), which the call

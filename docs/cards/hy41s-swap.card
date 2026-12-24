@@ -1,0 +1,21 @@
+# Decomposition (2026-12-24, before the run). The review of the part's diff found q8_0_gemv_w2 and q8_0_gemv_w2_prefetch holding each
+# other's walk (crates/gpu/src/q8f32.rs): the Spark's attn_output (3,072 rows of 16,384 values, 53.5 MB, 42 launches a step) asked for its
+# first 2 KB of codes and nothing after them. The fixed tree asks for the next 2 KB as the walk reaches it. The launch read 259 us at
+# 206 GB/s without a whole-row ask (the ladder's trace); at the 210..235 GB/s the step's best launches read it is 228..255 us
+# [derived]: -4..-31 us a launch, -0.2..-1.3 ms of the 50.5 ms step. The same tree puts the head's mix (one launch) back to a row at a time:
+# +0..+0.01 ms [derived]. The term a derivation cannot fix: the rate the paced ask gives that launch.
+# Outcome (2026-12-24, 4 rounds): 52.04 ms the fixed tree, 50.88 serve-wide: -2.2 %, below the band and on the other side of zero. The
+# exchanged tree had launched the first 2 KB and the plain walk, and that is the better form: the paced ask left the walk (decide-below).
+kind: ab
+question: how much of Hy4.1-flash's step on GB10 did the exchanged walks cost?
+term: decode tok/s @ n=128, depth 512, warm engram rows, Hy4.1-flash Q4_K_M (the community file) whole on GB10, bloomery-serve: the fixed
+  tree over the binary of the final sitting (serve-wide)
+unit: %
+predict: +0.4..+2.6
+rounds: 4
+sd: 0.2 % the final sitting's warm steps at depth 512 (hy41s-final, 50.43..50.61 ms over its edited arms)
+condition: packed binaries, a fresh server an arm, the order turned each round, no other compute process on the card, no bench hold; run by
+  plain ssh (spark-run.sh, the shared lock taken with flock -s), its spark-box probe line printed before and after
+decide-in: keep the paced ask and write its gain in docs/perf-tried.md in place of the ladder's 0.47 ms
+decide-below: take the paced ask out of the walk, so that both widths ask for their first 2 KB alone
+decide-above: keep it, and price a paced ask for the 25,088-row head

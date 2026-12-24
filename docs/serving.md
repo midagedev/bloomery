@@ -1718,10 +1718,12 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   and `high` alone, and answers another with a 400. A
   file whose routed gate or up experts are Q3_K, or whose dense weights and embedding are BF16 (Tencent's `IQ2_AH`), is
   refused before anything loads, by the tensor's name. The n-gram table stays in the file: a token reads 64 of its rows
-  (54 or 96 bytes each) from wherever the file is, so a prompt's first pass over a table on a hard disk waits for the
-  disk. A converted file writes rope sections that place an image's rows by grid, which this seat does not do: such a
-  file serves text, `--mmproj` with it is refused, and a projector found beside it is left out with one line that says so.
-  The draft in the Hy4 files is not served.
+  (54 or 96 bytes each) from wherever the file is. On an SSD the seat asks the drive for those rows alone. On a hard
+  disk, or an array with one in it, it lets the drive read ahead: the first long prompt waits while most of the table
+  comes in, and later ones find it in memory for as long as the host keeps it there. The load prints which it does
+  (`engram table: drive=rotational advice=read-around`). A converted file writes rope sections that place an image's
+  rows by grid, which this seat does not do: such a file serves text, `--mmproj` with it is refused, and a projector
+  found beside it is left out with one line that says so. The draft in the Hy4 files is not served.
 - **The mistral5 seat (Mistral 5 Nano and Flash).** Unset or `mtp`, `BLOOMERY_DRAFT` drafts the model's own next-token block, up to
   three ids a window (another while the block's own chance that all are kept is 0.7), on one slot; `off` serves plain
   steps, and so does an unset lever above one slot, where a set `mtp` is refused. The plan reserves the block's card

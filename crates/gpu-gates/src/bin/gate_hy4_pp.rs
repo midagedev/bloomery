@@ -86,6 +86,14 @@
 //!   expert's rows the card's sum leaves out move every streamed layer far past the band.
 //!   FAIL-first (box), the call's stream never opened (`.mutants/hy4r5s-stream-begin-skipped.patch`):
 //!   `streamed` 0, red.
+//! - `placed_pass_beside_bare_layers`: a card budget under which the plan leaves some routed layers
+//!   with card experts and some with none (a small card, a long context): the load makes its pass,
+//!   and set `e`'s walk passes the two forced halves, then [`CONT_STEPS`] steps. FAIL-first: without
+//!   the survey's skip of a layer with no stack on the card, the load is refused.
+//! - `whole_pass_is_the_narrow_one`: a load whose card holds every routed expert walks
+//!   [`WHOLE_IDS`] ids in units of [`WHOLE_SHAPE`], and its logits and [`CONT_STEPS`] fed steps are
+//!   those of the same load in units of the host union's columns within [`CHUNK_BAND`]; a plan and
+//!   a load that leave experts on the host refuse the wide unit by name.
 //!
 //! The prompt sets only supply ids: the vendor's dumps are not read as an oracle here. The fixture
 //! tier only: the released file (124 GB) does not fit one card and this gate opens the whole-card
@@ -128,6 +136,7 @@ mod gate {
     use crate::placed_load::{self, CTX as PLACED_CTX, HOST_CFG};
     use crate::residency_clauses;
     use bloomery_gpu::host::served::TierBody;
+    use bloomery_gpu::host::swap::Residency;
     use bloomery_gpu::host::xstream::{Costs, XLayer, XMode, XReport, XStreamBody};
     use bloomery_gpu::latent::POOL;
     use bloomery_gpu::{Gpu, GpuModel};
@@ -136,7 +145,9 @@ mod gate {
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
     use bloomery_gpu_gates::{GateError, RefManifest, checks_failed, open_split, verdict};
     use bloomery_gpu_hy4::batch::{Cfg, Prompt, Q_MAX, WalkTaps, stage_width};
-    use bloomery_gpu_hy4::{Body, PASS_ROWS, PassShape, TAP_STAGES, prompt, prompt_placed};
+    use bloomery_gpu_hy4::{
+        Body, PASS_ROWS, PassShape, SHAPES, TAP_STAGES, WHOLE_SHAPE, prompt, prompt_placed,
+    };
     use model::arch::Arch;
     use model::arch::hy4::place::PlanInputs;
     use model::placement::workstation;
@@ -171,6 +182,8 @@ mod gate {
     const BIG: usize = 4200;
     /// The ids of the placed pass's census prompt: three walks of the pass's rows (512, 512, 76).
     const PLACED_IDS: usize = 1_100;
+    /// The card-whole pass's ids: one walk of [`WHOLE_SHAPE`] whose second unit is short.
+    const WHOLE_IDS: usize = 3_000;
     /// The streaming clause's walks: four units of a quarter of the pass's rows, so a walk of the
     /// fronts order holds four units in flight and its last is short.
     const STREAM_SHAPE: PassShape = PassShape::walk(PASS_ROWS / 4, 4);
@@ -777,6 +790,195 @@ mod gate {
             ok &= placed_residency_follows_the_map((&plan, &pass_inputs), e, &off)?;
         }
         ok &= placed_pass_streams(m, (&inputs, &machine), e)?;
+        ok &= placed_pass_beside_bare_layers(m, (&inputs, &machine), e)?;
+        ok &= whole_pass_is_the_narrow_one((&inputs, &machine), e)?;
+        Ok(ok)
+    }
+
+    /// Clause `placed_pass_beside_bare_layers` (the module header): `m` the whole-card model whose
+    /// decode chain the forced halves run on, `inputs` and `machine` the fixture's, `e` set `e`'s
+    /// ids.
+    fn placed_pass_beside_bare_layers(
+        m: &mut GpuModel<Body>,
+        (inputs, machine): (&PlanInputs, &model::placement::Machine),
+        e: &[u32],
+    ) -> Result<bool, GateError> {
+        const CLAUSE: &str = "placed_pass_beside_bare_layers";
+        if !tier::run_clause(CLAUSE, Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let shape = PassShape::of(PASS_ROWS);
+        let pass_inputs = hy4_pass::inputs_for(inputs, usize::try_from(PLACED_CTX)?, shape)?;
+        // The routed layers are those the whole card holds experts of: the dense lead holds none
+        // under any plan, so it is never a bare one.
+        let whole = pass_inputs.plan(
+            machine,
+            PLACED_CTX,
+            &model::placement::PlanLevers::default(),
+        )?;
+        let routed: Vec<usize> = (0..whole.n_l.len()).filter(|&l| whole.n_l[l] > 0).collect();
+        // The planner fills the layer with the fewest experts first, so between the budgets that
+        // leave every routed layer bare and none of them lies one that leaves some.
+        let (mut lo, mut hi) = (0u64, machine.cards[0].usable_bytes);
+        let (plan, bare) = loop {
+            if hi - lo <= 1 {
+                return Err(format!(
+                    "{CLAUSE}: no card budget under {hi} B leaves some of the routed layers \
+                     {routed:?} bare and some not"
+                )
+                .into());
+            }
+            let mid = lo + (hi - lo) / 2;
+            let levers = model::placement::PlanLevers {
+                card_budget_bytes: Some(mid).into(),
+                ..model::placement::PlanLevers::default()
+            };
+            match pass_inputs.plan(machine, PLACED_CTX, &levers) {
+                Err(_) => lo = mid,
+                Ok(plan) => {
+                    let bare: Vec<usize> = routed
+                        .iter()
+                        .copied()
+                        .filter(|&l| plan.n_l[l] == 0)
+                        .collect();
+                    match bare.len() {
+                        0 => hi = mid,
+                        n if n == routed.len() => lo = mid,
+                        _ => break (plan, bare),
+                    }
+                }
+            }
+        };
+        println!(
+            "  {CLAUSE}: card experts a layer {:?}, bare {bare:?} of the routed {routed:?} at a \
+             card budget of {} B",
+            plan.n_l,
+            lo + (hi - lo) / 2
+        );
+        let opened = Body::open_placed_pass(
+            open_split(Arch::Hy4, RECIPE)?,
+            &plan,
+            &pass_inputs,
+            0,
+            HOST_CFG,
+            shape.rows,
+        );
+        let mut pm = match opened {
+            Ok(pm) => pm,
+            Err(e) => {
+                println!("{CLAUSE} the load is refused: {e} {}", verdict(false));
+                return Ok(false);
+            }
+        };
+        {
+            let (gpu, _w, body) = pm.body_parts(NAME)?;
+            body.pass_mut()
+                .ok_or("the placed load carries its pass")?
+                .arm_taps(gpu)?;
+        }
+        let mut first = 0;
+        let halves = forced_is_decode(
+            m,
+            "e",
+            e,
+            ("bare", &mut |_m, ids| {
+                pm.reset()?;
+                first = prompt_placed(&mut pm, ids)?;
+                let pass = pm
+                    .body(NAME)?
+                    .pass()
+                    .ok_or("the placed load carries its pass")?;
+                Ok(pass.taps(pm.gpu().stream(), ids.len())?)
+            }),
+        )?;
+        let steps = continuation(&mut pm, first, None)?.0.len() - 1;
+        println!("{CLAUSE} ids={} steps={steps} {}", e.len(), verdict(halves));
+        Ok(halves)
+    }
+
+    /// Clause `whole_pass_is_the_narrow_one` (the module header): `inputs` and `machine` the
+    /// fixture's, `e` set `e`'s ids.
+    fn whole_pass_is_the_narrow_one(
+        (inputs, machine): (&PlanInputs, &model::placement::Machine),
+        e: &[u32],
+    ) -> Result<bool, GateError> {
+        const CLAUSE: &str = "whole_pass_is_the_narrow_one";
+        if !tier::run_clause(CLAUSE, Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let ctx = usize::try_from(PLACED_CTX)?;
+        let whole = hy4_pass::inputs_for(inputs, ctx, WHOLE_SHAPE)?.card_whole();
+        let half = placed_load::levers(&whole, machine, Tier::Fixture)?;
+        let refused = |what: &str, want: &str, got: Result<(), String>| {
+            let text = got.err().unwrap_or_else(|| "accepted".to_string());
+            println!("  {CLAUSE}: {what}: {text}");
+            text.contains(want)
+        };
+        let mut ok = refused(
+            "a plan with a host share",
+            "routed experts on the host",
+            whole
+                .plan(machine, PLACED_CTX, &half)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+        );
+        // The same split without the pass's word: the load itself refuses the wide unit.
+        let plain = hy4_pass::inputs_for(inputs, ctx, WHOLE_SHAPE)?;
+        let hosted = plain.plan(machine, PLACED_CTX, &half)?;
+        ok &= refused(
+            "a load with a host share",
+            "on a load with host experts",
+            Body::open_placed_with(
+                open_split(Arch::Hy4, RECIPE)?,
+                (&hosted, &plain),
+                0,
+                HOST_CFG,
+                (Some(WHOLE_SHAPE), Residency::Off),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        );
+        let ids = repeated(e, WHOLE_IDS);
+        let mut walk = |inputs: &PlanInputs,
+                        shape: PassShape,
+                        feed: Option<&[u32]>|
+         -> Result<(Vec<u32>, Vec<Vec<f32>>), GateError> {
+            let plan = inputs.plan(
+                machine,
+                PLACED_CTX,
+                &model::placement::PlanLevers::default(),
+            )?;
+            let mut m = Body::open_placed_with(
+                open_split(Arch::Hy4, RECIPE)?,
+                (&plan, inputs),
+                0,
+                HOST_CFG,
+                (Some(shape), Residency::Off),
+            )?;
+            let hosted = m.body(NAME)?.hosted_layers();
+            if hosted != 0 {
+                return Err(format!("{CLAUSE}: {hosted} layers of a whole plan are hosted").into());
+            }
+            m.reset()?;
+            let first = prompt_placed(&mut m, &ids)?;
+            continuation(&mut m, first, feed)
+        };
+        let narrow_shape = SHAPES[0];
+        let narrow = hy4_pass::inputs_for(inputs, ctx, narrow_shape)?;
+        let (feed, a) = walk(&narrow, narrow_shape, None)?;
+        let (got, b) = walk(&whole, WHOLE_SHAPE, Some(&feed))?;
+        let (w, at) = worst(&b, &a);
+        ok &= w <= CHUNK_BAND && got == feed;
+        println!(
+            "{CLAUSE} ids={WHOLE_IDS} wide={}x{} narrow={}x{} ids_equal={} worst_logits_rel={w:.3e} \
+             (step {at}) band={CHUNK_BAND:.1e} {}",
+            WHOLE_SHAPE.units,
+            WHOLE_SHAPE.rows,
+            narrow_shape.units,
+            narrow_shape.rows,
+            got == feed,
+            verdict(ok)
+        );
         Ok(ok)
     }
 

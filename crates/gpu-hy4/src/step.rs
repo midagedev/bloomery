@@ -20,6 +20,7 @@ use bloomery_gpu::qsa::TopkTailArgs;
 use bloomery_gpu::routed_block::{RouteIn, RouterEntry};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{FaultSink, Gpu, GpuError, copy_row};
+use cuda_core::CudaStream;
 use model::arch::hy4::names::{self, Sub};
 use model::arch::models::OutGate;
 
@@ -339,6 +340,7 @@ pub(crate) fn attention_keys(
         words,
         stores,
         rope_rows,
+        side,
         ..
     } = body;
     let sh = *sh;
@@ -348,6 +350,14 @@ pub(crate) fn attention_keys(
     // 1. The query: q_a, its norm (the q residual), q_b; every head's rotated tail turned at the
     //    layer's base (the rope runs over each 64-value run of the head, the gather keeps the
     //    tail's).
+    //    On an integrated device the output gate's projection starts beside it, joined where the
+    //    attention output is gated ([`attention_read`]).
+    if let Some(side) = side.as_mut() {
+        let fork = side.branch.fork()?;
+        a.gate
+            .project_on(fork.stream(), &cx, &mut side.acts, l, &s.xn, &mut s.g)?;
+        fork.leave();
+    }
     a.q_a.project(&cx, acts, l, &s.xn, &mut s.qa)?;
     elem.enqueue_rms_norm(
         stream,
@@ -490,6 +500,7 @@ pub(crate) fn attention_read(
         s,
         words,
         stores,
+        side,
         ..
     } = body;
     let sh = *sh;
@@ -577,7 +588,10 @@ pub(crate) fn attention_read(
             y: &mut s.av,
         },
     )?;
-    a.gate.project(&cx, acts, l, &s.xn, &mut s.g)?;
+    match side.as_mut() {
+        Some(side) => side.branch.rejoin()?,
+        None => a.gate.project(&cx, acts, l, &s.xn, &mut s.g)?,
+    }
     k.out_gate.enqueue_out_gate_head(
         stream,
         OutGateArgs {
@@ -612,12 +626,25 @@ pub(crate) fn glu(
     s: &mut Scratch,
     shared: bool,
 ) -> Result<(), GpuError> {
-    g.gate.project(cx, acts, l, &s.xn, &mut s.fg)?;
-    g.up.project(cx, acts, l, &s.xn, &mut s.fu)?;
+    glu_on(gpu, gpu.stream(), (cx, acts), l, g, s, shared)
+}
+
+/// [`glu`] on `stream`.
+fn glu_on(
+    gpu: &Gpu,
+    stream: &CudaStream,
+    (cx, acts): (&GqaCx<'_>, &mut Acts),
+    l: usize,
+    g: &Glu,
+    s: &mut Scratch,
+    shared: bool,
+) -> Result<(), GpuError> {
+    g.gate.project_on(stream, cx, acts, l, &s.xn, &mut s.fg)?;
+    g.up.project_on(stream, cx, acts, l, &s.xn, &mut s.fu)?;
     gpu.elem()
-        .enqueue_swiglu(gpu.stream(), &s.fg, &s.fu, g.ff, &mut s.fa)?;
+        .enqueue_swiglu(stream, &s.fg, &s.fu, g.ff, &mut s.fa)?;
     let y = if shared { &mut s.shared } else { &mut s.f };
-    g.down.project(cx, acts, l, &s.fa, y)
+    g.down.project_on(stream, cx, acts, l, &s.fa, y)
 }
 
 /// Layer `l`'s feed-forward block over the normed row `s.xn` into `s.out`: the dense SiLU block,
@@ -638,6 +665,7 @@ pub(crate) fn ffn(
         acts,
         s,
         routes,
+        side,
         ..
     } = body;
     let sh = *sh;
@@ -661,6 +689,21 @@ pub(crate) fn ffn(
                 scale: sh.weights_scale,
                 fault,
             };
+            // The shared expert starts beside the routed block where the device has the side stream.
+            let mut side = side.as_mut();
+            if let Some(side) = side.as_mut() {
+                let fork = side.branch.fork()?;
+                glu_on(
+                    gpu,
+                    fork.stream(),
+                    (&cx, &mut side.acts),
+                    l,
+                    shared,
+                    s,
+                    true,
+                )?;
+                fork.leave();
+            }
             k.router.route(stream, &s.xn, &r, route)?;
             down_lat.project(&cx, acts, l, &s.xn, &mut s.lat)?;
             let st = LegStacks::of(w, stacks.each_ref().map(String::as_str))?;
@@ -683,7 +726,10 @@ pub(crate) fn ffn(
                 }),
             )?;
             up_lat.project(&cx, acts, l, &s.routed, &mut s.lat_up)?;
-            glu(gpu, (&cx, acts), l, shared, s, true)?;
+            match side {
+                Some(side) => side.branch.rejoin()?,
+                None => glu(gpu, (&cx, acts), l, shared, s, true)?,
+            }
             elem.enqueue_add(stream, &s.lat_up, &s.shared, sh.hidden, &mut s.f)?;
         }
     }
