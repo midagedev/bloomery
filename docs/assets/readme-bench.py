@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The README's benchmark pictures: docs/assets/bench-*.svg from the rows below, light and dark, English and Korean.
 
-    python3 tools/readme-bench.py [OUT_DIR]
+    python3 docs/assets/readme-bench.py [OUT_DIR]
 
 A phone shows the README about 360 px wide, half of the 720 drawn here: nothing is set smaller than 24 (12 on the phone).
 Every number is a row of docs/numbers.md."""
