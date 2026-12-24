@@ -31,7 +31,7 @@ use bloomery_gpu::host::placed::{PlacedHost, PlacedSide};
 use bloomery_gpu::host::run::HostRun;
 use bloomery_gpu::hybrid::{Chain, Hybrid};
 use bloomery_gpu::kquant::Act;
-use bloomery_gpu::latent::{INDEX_ROW, POOL};
+use bloomery_gpu::latent::{INDEX_HEAD, INDEX_ROW, POOL};
 use bloomery_gpu::model::{RowHeads, Rows};
 use bloomery_gpu::routed_block::{RouteIn, RoutedRows, RouterEntry};
 use bloomery_gpu::weights::Weights;
@@ -43,10 +43,11 @@ use model::arch::hy4::names::{self, Sub};
 use model::placement::kernels::DownForms;
 use runtime::sched::{self, At, LayerProgram, Overlap, PortKind};
 
+use super::pass::site_widths;
 use super::{
-    Buf, Cfg, ColHeads, Env, FFN_NORM, FFN_OUT, INDEX_RING, L_OUT, N_EXPERT, N_USED, PassShape,
-    Proj, Prompt, Span, WalkTaps, attention, engram, ffn, io, post, pre_norm, project, stage, tap,
-    tap_words, win, winu,
+    Buf, Cfg, ColForms, ColHeads, Env, FFN_NORM, FFN_OUT, INDEX_RING, L_OUT, N_EXPERT, N_USED,
+    PassShape, Proj, Prompt, Span, WalkTaps, attention, engram, ffn, io, post, pre_norm, project,
+    stage, tap, tap_words, win, winu,
 };
 use crate::body::{Body, Ffn, Layer, ROW, Shape, Store};
 use crate::draft_tap::DraftTap;
@@ -105,8 +106,9 @@ pub struct RowsPass {
 /// The device bytes the verify holds on a load of `ctx` positions, never below what
 /// [`RowsPass::new`] makes: the prompt batch's buffers at [`MAX_ROWS`] rows
 /// ([`super::pass_bytes`], whose wide forms and routed GEMM rows, which the verify does not make,
-/// stand for its one-row forms and its card leg), the step's per-head launches' ([`ColHeads`]) and a
-/// stage a window layer. A plan counts them as `PlanInputs::verify_reserve`, and the load holds the
+/// stand for its one-row forms and its card leg), the forms a K-quant site reads several rows in
+/// ([`ColForms::bytes_at`]), the step's per-head launches' ([`ColHeads`]) and a stage a window
+/// layer. A plan counts them as `PlanInputs::verify_reserve`, and the load holds the
 /// made bytes to it.
 ///
 /// # Errors
@@ -115,8 +117,15 @@ pub fn verify_bytes(hp: &Hparams, ctx: usize) -> Result<u64, GpuError> {
     let batch = super::pass_bytes(hp, ctx, PassShape::of(MAX_ROWS))?;
     let stages = hp.n_layer * MAX_ROWS * ROW * size_of::<u16>();
     let counts: Vec<usize> = (0..hp.n_layer).map(|l| hp.heads(l)).collect();
-    let heads = ColHeads::bytes_at(&Shape::of(hp, ctx)?, &counts, MAX_ROWS);
-    Ok(batch + (stages + heads) as u64)
+    let sh = Shape::of(hp, ctx)?;
+    let heads = ColHeads::bytes_at(&sh, &counts, MAX_ROWS);
+    // The widest output of a site: a layer's queries, the index's or the engram's.
+    let widest = (sh.max_heads * sh.head_k.max(sh.head_v))
+        .max(sh.idx_heads * INDEX_HEAD)
+        .max((HC + 1) * sh.hidden)
+        .max(hp.dense_ff);
+    let cols = ColForms::bytes_at(&site_widths(hp, &sh), widest, MAX_ROWS);
+    Ok(batch + (stages + heads + cols) as u64)
 }
 
 impl RowsPass {

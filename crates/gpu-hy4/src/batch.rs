@@ -59,7 +59,7 @@ use bloomery_gpu::routed_block::{RouteIn, RoutedRows, RouterEntry};
 use bloomery_gpu::site::{self, Form, WideActs, WideKernels};
 use bloomery_gpu::token_major::TokenMajor;
 use bloomery_gpu::weights::Weights;
-use bloomery_gpu::{DeviceTensor, Gpu, GpuError, GpuModel, Window, WindowMut, copy_row};
+use bloomery_gpu::{DeviceTensor, Gpu, GpuError, GpuModel, Q8Act, Window, WindowMut, copy_row};
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::arch::hy4::names::{self, Sub};
 use model::arch::models::OutGate;
@@ -433,7 +433,7 @@ impl Prompt {
             a.bytes += forms.iter().map(|(_, a)| a.bytes()).sum::<usize>();
             Arms::Wide(forms)
         } else {
-            let forms = Acts::new(stream, sites.iter().copied())?;
+            let forms = ColForms::new(stream, w, &sites, r)?;
             a.bytes += forms.bytes();
             Arms::Cols(forms)
         };
@@ -799,10 +799,55 @@ enum Arms {
     /// are the step's up to the order the GEMM accumulates in.
     Wide(Vec<(usize, WideActs)>),
     /// The step's own launch over the rows as columns, at most [`MCOL`] of them: a row's values
-    /// are the step's bit for bit. A site whose gemv reads the f32 rows takes every column in one
-    /// launch; one that reads a quantized form runs the step's launch a row, through these
-    /// one-row forms.
-    Cols(Acts),
+    /// are the step's bit for bit. A site whose gemv reads the f32 rows or the q8_1 form (a
+    /// K-quant) takes every column in one launch and so reads its weight once; one that reads the
+    /// q8 blocks of 32 runs the step's launch a row.
+    Cols(ColForms),
+}
+
+/// The activation forms the sites of [`Arms::Cols`] read.
+struct ColForms {
+    /// The step's one-row forms, and the q8_1 form of every width a K-quant site reads at two
+    /// columns to the most a chunk holds.
+    acts: Acts,
+    /// A row-major gemv's rows before their token-major copy.
+    stage: DeviceBuffer<f32>,
+}
+
+impl ColForms {
+    /// The forms `sites`, resident in `w`, read over chunks of at most `cols` rows. Load-time
+    /// only.
+    fn new(
+        stream: &CudaStream,
+        w: &Weights,
+        sites: &[&Site],
+        cols: usize,
+    ) -> Result<ColForms, GpuError> {
+        let mut acts = Acts::new(stream, sites.iter().copied())?;
+        let mut widest = 0;
+        for s in sites.iter().filter(|s| s.reads() == Form::Q8x128) {
+            widest = widest.max(w.resident(WHAT, s.name())?.rows());
+            for m in 2..=cols {
+                acts.add_q8_1(stream, s.k(), m)?;
+            }
+        }
+        Ok(ColForms {
+            acts,
+            stage: DeviceBuffer::zeroed(stream, (widest * cols).max(1))?,
+        })
+    }
+
+    /// The most device bytes [`ColForms::new`] makes past the one-row forms at chunks of `cols`
+    /// rows, whatever the sites' types: every width of `ins` read by a K-quant site, and a site of
+    /// `widest` rows among them. The plan's count of the forms before any is made.
+    fn bytes_at(ins: &[usize], widest: usize, cols: usize) -> usize {
+        let columns = |&k: &usize| (2..=cols).map(|m| Q8Act::bytes_at(m, k)).sum::<usize>();
+        ins.iter().map(columns).sum::<usize>() + widest * cols * size_of::<f32>()
+    }
+
+    fn bytes(&self) -> usize {
+        self.acts.bytes() + self.stage.num_bytes()
+    }
 }
 
 /// The launches of a chunk's per-head products and of the attention between them, a form with
@@ -1048,15 +1093,26 @@ fn project(
     let Env { gpu, w, sh, k, .. } = pr.env;
     let wide = match arms {
         Arms::Wide(wide) => wide,
-        Arms::Cols(acts) => {
-            let cx = crate::body::cx(gpu, w, k, &sh);
+        Arms::Cols(ColForms { acts, stage }) => {
+            let (cx, stream) = (crate::body::cx(gpu, w, k, &sh), gpu.stream());
+            // The width whose q8_1 form holds `x`: the sites of one input share it.
+            let mut formed = None;
             for (s, width, y) in sites.iter_mut() {
+                let key = (s.ty(), w, s.name());
                 match s.reads() {
                     Form::F32 | Form::Q8x32 => {
-                        let key = (s.ty(), w, s.name());
-                        site::gemv_on(gpu, gpu.stream(), &k.g32, key, x, m, y)?;
+                        site::gemv_on(gpu, stream, &k.g32, key, x, m, y)?;
                     }
-                    Form::Q8Blocks32 | Form::Q8x128 => {
+                    Form::Q8x128 => {
+                        let act = acts.q8_1_at(WHAT, s.k(), m)?;
+                        let fault = gpu.layer_sink(l)?;
+                        if formed != Some(s.k()) {
+                            gpu.enqueue_quantize_q8_1_on(stream, x, act, fault)?;
+                            formed = Some(s.k());
+                        }
+                        site::kgemv_tokens_on(gpu, stream, &k.by_name, key, act, fault, stage, y)?;
+                    }
+                    Form::Q8Blocks32 => {
                         for r in 0..m {
                             let xr = win(x, r, 1, s.k())?;
                             let mut yr = win_mut(y, r, 1, *width)?;

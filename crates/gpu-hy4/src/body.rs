@@ -50,7 +50,7 @@ use bloomery_gpu::rope_table::{Direction, RopeRows, RopeSpec, RopeTable};
 use bloomery_gpu::route_body::sigmoid_512_16;
 use bloomery_gpu::routed_block::RouterEntry;
 use bloomery_gpu::rows::RowRead;
-use bloomery_gpu::site::{KGemvKernels, SiteTy};
+use bloomery_gpu::site::{ByNameKernels, SiteTy};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{
     Branch, DeviceTensor, GiveBackState, GivePhases, Gpu, GpuError, GpuModel, KvBackings,
@@ -303,7 +303,8 @@ pub(crate) struct Sparse {
 
 /// The kernels the step launches beside the `Gpu`'s own.
 pub(crate) struct Kernels {
-    pub(crate) kgemv: KGemvKernels,
+    /// The K-quant sites' gemvs and the copy that turns a row-major one's rows token-major.
+    pub(crate) by_name: ByNameKernels,
     pub(crate) g32: Gemm32Kernels,
     pub(crate) flash_gqa: FlashGqaKernels,
     pub(crate) step: StepKernels,
@@ -720,7 +721,7 @@ impl Kernels {
     fn load(gpu: &Gpu) -> Result<Kernels, GpuError> {
         let ctx = gpu.context();
         Ok(Kernels {
-            kgemv: KGemvKernels::load(gpu)?,
+            by_name: ByNameKernels::load(gpu)?,
             g32: Gemm32Kernels::load(ctx)?,
             flash_gqa: FlashGqaKernels::load(ctx)?,
             step: StepKernels::load(ctx)?,
@@ -1436,7 +1437,7 @@ pub(crate) fn cx<'a>(gpu: &'a Gpu, w: &'a Weights, k: &'a Kernels, sh: &Shape) -
         what: WHAT,
         gpu,
         w,
-        kgemv: &k.kgemv,
+        kgemv: k.by_name.kgemv(),
         g32: &k.g32,
         flash: &k.flash_gqa,
         mma: false,

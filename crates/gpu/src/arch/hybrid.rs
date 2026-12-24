@@ -166,12 +166,7 @@ impl Acts {
 
     /// A q8_1 form of `m` columns of `k` values, unless one is there.
     /// Load-time only.
-    pub(crate) fn add_q8_1(
-        &mut self,
-        stream: &CudaStream,
-        k: usize,
-        m: usize,
-    ) -> Result<(), GpuError> {
+    pub fn add_q8_1(&mut self, stream: &CudaStream, k: usize, m: usize) -> Result<(), GpuError> {
         if !self.q8_1.iter().any(|a| a.k() == k && a.m() == m) {
             // More than one column is a slot form: column `s` is slot `s`'s.
             self.q8_1.push(if m == 1 {

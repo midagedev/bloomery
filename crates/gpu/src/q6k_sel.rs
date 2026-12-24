@@ -16,14 +16,22 @@
 //! are addressed by byte offset in the stack's word stream, so any
 //! super-block count serves, odd ones included (a 768-value row is 630
 //! bytes and every other row starts at 2 mod 4).
+//!
+//! `q6k_gemv_sel_cols` and `q6k_gate_up_sel_cols` serve a run of tokens whose
+//! slots can name one expert ([`crate::kquant::cols`]) over this module's walk
+//! (`Q6kWalk`): each distinct expert's rows read once a run, each slot's row
+//! its slot-local entry's bit for bit.
 
 use crate::cores::{funnel16, half_to_f32, l2_prefetch, q6k_chain, q6k_dequant, q6k_sub_scale};
 use crate::fault::{FaultSink, FaultSite, LAYER_NONE};
 use crate::hybrid::HOST;
 use crate::kquant::act;
+use crate::kquant::cols::{
+    DOWN_WARP_ROWS, RowWalk, Run, down_cols_body, down_cols_grid, gate_up_cols_body,
+};
 use crate::kquant::sel::{
-    ARENA_PARTS, ARENA_SKIP, GateUpAct, PART_DOWN, SelDownAt, arena_part, check_gate_up_slots,
-    down_at_dims,
+    ARENA_PARTS, ARENA_SKIP, GateUpAct, PART_DOWN, SelDownAt, arena_part, down_at_dims,
+    gate_up_stream_dims,
 };
 use crate::tensor::{DeviceTensor, Q8Act};
 use crate::{GpuError, launch_u32};
@@ -147,6 +155,31 @@ macro_rules! q6k_sel_row_dot {
         }
         warp::reduce_sum_f32(f0)
     }};
+}
+
+/// The q6 and d8 planes of a `Q8Act` of `n_sb` super-blocks a column under this
+/// module's walk, `iters = ceil(n_sb / 2)`.
+struct Q6kWalk<'a> {
+    q: &'a [u32],
+    d8: &'a [f32],
+    n_sb: usize,
+    iters: u32,
+}
+
+impl RowWalk for Q6kWalk<'_> {
+    #[inline(always)]
+    fn row_bytes(&self) -> usize {
+        210 * self.n_sb
+    }
+
+    #[inline(always)]
+    unsafe fn dot(&self, w: &[u32], row: usize, col: usize, lane: usize) -> f32 {
+        let (q, d8, n_sb, iters) = (self.q, self.d8, self.n_sb, self.iters);
+        // SAFETY: the row lies inside `w` and column `col` inside the planes
+        // by this fn's contract, iters is the struct's, and all 32 lanes are
+        // here.
+        q6k_sel_row_dot!(w, row * 210 * n_sb, q, d8, n_sb, iters, col, lane)
+    }
 }
 
 #[cuda_module]
@@ -384,6 +417,145 @@ mod q6k_sel_kernels {
         }
     }
 
+    /// [`q6k_gemv_sel`] over a run whose slots can name one expert (module
+    /// doc, [`down_cols_body`]): a warp takes `warp_rows` rows of a slot, and
+    /// returns when an earlier slot names the slot's expert. `ahead` asks L2
+    /// for the warp's rows first ([`l2_prefetch`]).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            4 * w.len() >= n_experts * rows_per_expert * 210 * n_sb,
+            q.len() >= n_slots * 128 * iters,
+            d8.len() >= n_slots * 2 * n_sb,
+            sel.len() >= n_slots,
+            y.len() >= n_slots * rows_per_expert,
+            warp_rows >= 1,
+            rows_per_expert == slot_warps * warp_rows
+        )
+    )]
+    pub fn q6k_gemv_sel_cols(
+        w: &[u32],
+        q: &[u32],
+        d8: &[f32],
+        sel: &[u32],
+        n_experts: u32,
+        rows_per_expert: u32,
+        n_slots: u32,
+        n_sb: u32,
+        iters: u32,
+        slot_warps: u32,
+        warp_rows: u32,
+        ahead: u32,
+        fault: FaultSink,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let t = thread::index_1d().get() % 256;
+        let at = (thread::index_1d().get() / 256) * 8 + t / 32;
+        let walk = Q6kWalk {
+            q,
+            d8,
+            n_sb: n_sb as usize,
+            iters,
+        };
+        let run = Run {
+            sel,
+            n_experts,
+            rows_per_expert,
+            n_slots,
+            ahead: ahead != 0,
+            fault,
+        };
+        // SAFETY: the launch contract is the body's; the host passes iters =
+        // ceil(n_sb/2).
+        unsafe { down_cols_body(&walk, w, &run, (at, slot_warps, warp_rows), &mut y) };
+    }
+
+    /// [`q6k_gate_up_sel`] over a run whose slots can name one expert (module
+    /// doc): as [`q6k_gemv_sel_cols`], slot `s` against column `s /
+    /// slots_per_col` of both stacks. An id past the stack writes NaN to its
+    /// slot's rows.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            4 * wg.len() >= n_experts * rows_per_expert * 210 * n_sb,
+            4 * wu.len() >= n_experts * rows_per_expert * 210 * n_sb,
+            slots_per_col >= 1,
+            n_slots <= m_cols * slots_per_col,
+            q.len() >= m_cols * 128 * iters,
+            d8.len() >= m_cols * 2 * n_sb,
+            sel.len() >= n_slots,
+            h.len() >= n_slots * rows_per_expert
+        )
+    )]
+    pub fn q6k_gate_up_sel_cols(
+        wg: &[u32],
+        wu: &[u32],
+        q: &[u32],
+        d8: &[f32],
+        sel: &[u32],
+        n_experts: u32,
+        rows_per_expert: u32,
+        n_slots: u32,
+        m_cols: u32,
+        slots_per_col: u32,
+        n_sb: u32,
+        iters: u32,
+        act: u32,
+        limit: f32,
+        ahead: u32,
+        fault: FaultSink,
+        mut h: DisjointSlice<f32>,
+    ) {
+        let _ = m_cols;
+        let t = thread::index_1d().get() % 256;
+        let row = (thread::index_1d().get() / 256) * 8 + t / 32;
+        if row >= n_slots as usize * rows_per_expert as usize {
+            return;
+        }
+        let walk = Q6kWalk {
+            q,
+            d8,
+            n_sb: n_sb as usize,
+            iters,
+        };
+        let run = Run {
+            sel,
+            n_experts,
+            rows_per_expert,
+            n_slots,
+            ahead: ahead != 0,
+            fault,
+        };
+        // SAFETY: the launch contract is the body's; the host passes iters =
+        // ceil(n_sb/2) and one of Act::code's codes; the return above is
+        // warp-uniform and keeps row in range.
+        unsafe {
+            gate_up_cols_body(
+                &walk,
+                (wg, wu),
+                &run,
+                slots_per_col,
+                (act, limit),
+                row,
+                &mut h,
+            );
+        }
+    }
+
     /// The Q6_K down arena entry: [`q6k_gemv_sel`] with slot `slot`'s
     /// expert read from its down part in `arena` (word
     /// `offs[slot · ARENA_PARTS + PART_DOWN]`, the expert's rows as its file
@@ -520,7 +692,45 @@ impl Q6kSelKernels {
         rows_per_expert: usize,
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
-        let what = "enqueue_gemv_q6k_sel";
+        self.enqueue_down(stream, (w, act, sel), n_slots, rows_per_expert, false, y)
+    }
+
+    /// [`Self::enqueue_gemv_q6k_sel`] over a run whose slots can name one
+    /// expert (`q6k_gemv_sel_cols`, module doc): the same rows bit for bit,
+    /// each distinct expert's weights read once, with the same refusals.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "host launcher, the shape of enqueue_gemv_q4k_sel"
+    )]
+    pub fn enqueue_gemv_q6k_sel_cols(
+        &self,
+        stream: &CudaStream,
+        w: &DeviceTensor<u32>,
+        act: &Q8Act,
+        sel: &DeviceBuffer<u32>,
+        n_slots: usize,
+        rows_per_expert: usize,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        self.enqueue_down(stream, (w, act, sel), n_slots, rows_per_expert, true, y)
+    }
+
+    /// The down launch over `(w, act, sel)`, slot-local or, under `cols`, each
+    /// distinct expert once a run.
+    fn enqueue_down(
+        &self,
+        stream: &CudaStream,
+        (w, act, sel): (&DeviceTensor<u32>, &Q8Act, &DeviceBuffer<u32>),
+        n_slots: usize,
+        rows_per_expert: usize,
+        cols: bool,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = if cols {
+            "enqueue_gemv_q6k_sel_cols"
+        } else {
+            "enqueue_gemv_q6k_sel"
+        };
         let n_sb = act.n_sb();
         if act.m() < n_slots {
             return Err(GpuError::shape(
@@ -574,12 +784,39 @@ impl Q6kSelKernels {
                 ),
             ));
         }
-        let grid = launch_u32(what, "grid", (n_slots * rows_per_expert).div_ceil(8))?;
+        let (grid, slot_warps) = if cols {
+            down_cols_grid(what, n_slots, rows_per_expert)?
+        } else {
+            let grid = (n_slots * rows_per_expert).div_ceil(8);
+            (launch_u32(what, "grid", grid)?, 0)
+        };
         let n_experts = launch_u32(what, "n_experts", w.rows() / rows_per_expert)?;
         let rows_per_expert = launch_u32(what, "rows_per_expert", rows_per_expert)?;
         let n_slots = launch_u32(what, "n_slots", n_slots)?;
         let n_sb = launch_u32(what, "n_sb", n_sb)?;
-        if self.row_prefetch {
+        if cols {
+            let prep = self
+                .module
+                .prepare_q6k_gemv_sel_cols(LaunchConfig1D::new(grid, 256, 0))?;
+            self.module.q6k_gemv_sel_cols(
+                stream,
+                &prep,
+                w.buf(),
+                &act.q6,
+                &act.d8,
+                sel,
+                n_experts,
+                rows_per_expert,
+                n_slots,
+                n_sb,
+                n_sb.div_ceil(2),
+                slot_warps,
+                DOWN_WARP_ROWS,
+                u32::from(self.row_prefetch),
+                crate::sink_over(&self.fault, LAYER_NONE),
+                y,
+            )?;
+        } else if self.row_prefetch {
             let prep = self
                 .module
                 .prepare_q6k_gemv_sel_prefetch(LaunchConfig1D::new(grid, 256, 0))?;
@@ -637,71 +874,87 @@ impl Q6kSelKernels {
         fault: FaultSink,
         h: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
-        let what = "enqueue_gate_up_q6k";
-        let n_sb = a.act.n_sb();
-        let (rpe, rows) = (a.rows_per_expert, a.wg.rows());
-        if a.wu.rows() != rows || a.wu.cols() != a.wg.cols() {
-            return Err(GpuError::shape(
-                what,
-                format!(
-                    "the up stack {} x {} must be the gate stack's {rows} x {}",
-                    a.wu.rows(),
-                    a.wu.cols(),
-                    a.wg.cols()
-                ),
-            ));
+        self.launch_gate_up(stream, a, false, fault, h)
+    }
+
+    /// [`Self::enqueue_gate_up`] over a run whose slots can name one expert
+    /// (`q6k_gate_up_sel_cols`, module doc): the same rows bit for bit, each
+    /// distinct expert's weights read once, with the same refusals.
+    pub fn enqueue_gate_up_cols(
+        &self,
+        stream: &CudaStream,
+        a: &GateUpAct<'_>,
+        fault: FaultSink,
+        h: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        self.launch_gate_up(stream, a, true, fault, h)
+    }
+
+    /// The gate·up launch of `a`, slot-local or, under `cols`, each distinct
+    /// expert once a run.
+    fn launch_gate_up(
+        &self,
+        stream: &CudaStream,
+        a: &GateUpAct<'_>,
+        cols: bool,
+        fault: FaultSink,
+        h: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = if cols {
+            "enqueue_gate_up_q6k_cols"
+        } else {
+            "enqueue_gate_up_q6k"
+        };
+        let d = gate_up_stream_dims(what, 210, a, h.len())?;
+        let iters = launch_u32(what, "iters", a.act.n_sb().div_ceil(2))?;
+        let cfg = LaunchConfig1D::new(d.grid, 256, 0);
+        let (wg, wu, q, d8) = (a.wg.buf(), a.wu.buf(), &a.act.q6, &a.act.d8);
+        if cols {
+            let prep = self.module.prepare_q6k_gate_up_sel_cols(cfg)?;
+            self.module.q6k_gate_up_sel_cols(
+                stream,
+                &prep,
+                wg,
+                wu,
+                q,
+                d8,
+                a.sel,
+                d.n_experts,
+                d.rows_per_expert,
+                d.n_slots,
+                d.m_cols,
+                d.slots_per_col,
+                d.n_sb,
+                iters,
+                d.act,
+                d.limit,
+                u32::from(self.row_prefetch),
+                fault,
+                h,
+            )?;
+        } else {
+            let prep = self.module.prepare_q6k_gate_up_sel(cfg)?;
+            self.module.q6k_gate_up_sel(
+                stream,
+                &prep,
+                wg,
+                wu,
+                q,
+                d8,
+                a.sel,
+                d.n_experts,
+                d.rows_per_expert,
+                d.n_slots,
+                d.m_cols,
+                d.slots_per_col,
+                d.n_sb,
+                iters,
+                d.act,
+                d.limit,
+                fault,
+                h,
+            )?;
         }
-        if rpe == 0 || !rows.is_multiple_of(rpe) {
-            return Err(GpuError::shape(
-                what,
-                format!("w.rows() {rows} must be a positive multiple of rows_per_expert {rpe}"),
-            ));
-        }
-        let need = (rows * 210 * n_sb).div_ceil(4);
-        if a.wg.buf().len() < need || a.wu.buf().len() < need {
-            return Err(GpuError::shape(
-                what,
-                format!(
-                    "{rows} rows of 210*{n_sb} bytes need {need} words, got {} and {}",
-                    a.wg.buf().len(),
-                    a.wu.buf().len()
-                ),
-            ));
-        }
-        let slot_rows = check_gate_up_slots(
-            what,
-            a.n_slots,
-            rpe,
-            a.act.m(),
-            a.slots_per_col,
-            a.sel.len(),
-            h.len(),
-        )?;
-        let (code, limit) = a.rule.code(what)?;
-        let grid = launch_u32(what, "grid", slot_rows.div_ceil(8))?;
-        let prep = self
-            .module
-            .prepare_q6k_gate_up_sel(LaunchConfig1D::new(grid, 256, 0))?;
-        self.module.q6k_gate_up_sel(
-            stream,
-            &prep,
-            a.wg.buf(),
-            a.wu.buf(),
-            &a.act.q6,
-            &a.act.d8,
-            a.sel,
-            launch_u32(what, "n_experts", rows / rpe)?,
-            launch_u32(what, "rows_per_expert", rpe)?,
-            launch_u32(what, "n_slots", a.n_slots)?,
-            launch_u32(what, "m_cols", a.act.m())?,
-            launch_u32(what, "slots_per_col", a.slots_per_col)?,
-            launch_u32(what, "n_sb", n_sb)?,
-            launch_u32(what, "iters", n_sb.div_ceil(2))?,
-            code,
-            limit,
-            fault,
-            h,
-        )?;
         Ok(())
     }
 

@@ -5854,12 +5854,13 @@ gate-gpu-hy41-serve:
 # The narrower Hy4.1-flash set's types on the card: the hy_v4_flash-conv fixture written again by bloomery-quantize under
 # tools/quant-rules/hy41-flash-fast.rules (`attn_gate` and the experts Q4_K, the other dense projections Q5_K, the head Q6_K), then
 # gate_hy4_pp (each layer's prompt pass, the grouped int8 GEMMs, against the decode chain's gemvs over the same words: two kernel paths
-# a type) and gate_hy4_serve (the seat, the slots, the tools) over that file. No llama.cpp set is dumped of it, so gate_hy4_e2e's node
+# a type), gate_hy4_verify (a draft's rows bit for bit the step's: the K-quant sites' one launch over several rows, and a Q6_K head under
+# the draft tap, which the family's own fixture does not hold) and gate_hy4_serve (the seat, the slots, the tools) over that file. No llama.cpp set is dumped of it, so gate_hy4_e2e's node
 # bands, which are of the fixture's own words, do not read it. The joiner that writes the set's shards (tools/gguf-shards.py) runs its
-# self-test first. Fixture-only. One card. [predicted wall: the write ~20 s, the two gates
-# as gate-gpu-hy4-pp and gate-gpu-hy41-serve]
+# self-test first. Fixture-only. One card. [predicted wall: the write ~20 s, the three gates
+# as gate-gpu-hy4-pp, gate-gpu-hy4-verify and gate-gpu-hy41-serve]
 gate-gpu-hy41-fast:
-    BLOOMERY_MODEL=hy_v4_flash-conv ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-hy41-fast && python3 tools/gguf-shards.py --self-test && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-quantize --bin bloomery-serve --bin gate_hy4_pp --bin gate_hy4_serve && D=target/hy41-fast-gate && rm -rf $D && mkdir -p $D && target/release/bloomery-quantize --cpu --allow-requantize --tensor-type-file tools/quant-rules/hy41-flash-fast.rules "$BLOOMERY_REF_MODEL" $D/fast.gguf q8_0 && export BLOOMERY_REF_MODEL=$PWD/$D/fast.gguf BLOOMERY_FIXTURE_MODEL=$PWD/$D/fast.gguf && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_pp && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_serve --dir $D'
+    BLOOMERY_MODEL=hy_v4_flash-conv ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-hy41-fast && python3 tools/gguf-shards.py --self-test && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-quantize --bin bloomery-serve --bin gate_hy4_pp --bin gate_hy4_verify --bin gate_hy4_serve && D=target/hy41-fast-gate && rm -rf $D && mkdir -p $D && target/release/bloomery-quantize --cpu --allow-requantize --tensor-type-file tools/quant-rules/hy41-flash-fast.rules "$BLOOMERY_REF_MODEL" $D/fast.gguf q8_0 && export BLOOMERY_REF_MODEL=$PWD/$D/fast.gguf BLOOMERY_FIXTURE_MODEL=$PWD/$D/fast.gguf && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_pp && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_verify && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_serve --dir $D'
 
 # --- end hy4serve ---
 # --- hy4vis (Hy4-flash's image tower) ---

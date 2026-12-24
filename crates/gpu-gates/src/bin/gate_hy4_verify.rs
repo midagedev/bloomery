@@ -114,6 +114,7 @@ mod gate {
         Body, LeaveOut, LiveStore, LiveStores, MAX_ROWS, PASS_ROWS, PassShape, arm_draft,
         arm_verify, draft_tap_bytes, target_head, verify_bytes,
     };
+    use gguf::quant::GgmlType;
     use model::arch::Arch;
     use model::arch::hy4::names;
     use model::arch::hy4::place::PlanInputs;
@@ -890,6 +891,9 @@ mod gate {
             Some(DevWeight::Bf16 { .. }) => Some(HeadMatrix::Bf16),
             Some(DevWeight::Mxfp8 { .. }) => Some(HeadMatrix::Mxfp8),
             Some(DevWeight::Q8_0 { .. }) => Some(HeadMatrix::Q8_0),
+            Some(DevWeight::KQuant {
+                ty: GgmlType::Q6_K, ..
+            }) => Some(HeadMatrix::Q6K),
             _ => None,
         };
         // SAFETY: the head is dropped before the session, whose model holds the matrix.

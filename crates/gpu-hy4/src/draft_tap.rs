@@ -326,10 +326,19 @@ pub unsafe fn target_head(gpu: &Gpu, w: &Weights) -> Result<TargetHead, GpuError
             let (qs, e) = unsafe { (InPlace::new(qs, ctx), InPlace::new(e, ctx)) };
             Ok(TargetHead::Mxfp8InPlace { qs, e })
         }
+        Some(DevWeight::KQuant {
+            ty: GgmlType::Q6_K,
+            w,
+            ..
+        }) => {
+            // SAFETY: the caller's contract is `InPlace::new`'s, for the matrix's one plane.
+            let rows = unsafe { InPlace::new(w, ctx) };
+            Ok(TargetHead::Q6KInPlace(rows))
+        }
         Some(_) => Err(GpuError::shape(
             WHAT,
-            "the target's output.weight is resident as none of BF16, MXFP8 and Q8_0, the forms a \
-             draft's head reads in place here",
+            "the target's output.weight is resident as none of BF16, MXFP8, Q8_0 and Q6_K, \
+             the forms a draft's head reads in place here",
         )),
         None => Err(GpuError::shape(
             WHAT,

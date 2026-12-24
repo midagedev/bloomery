@@ -23,6 +23,7 @@
 
 use crate::cores::{Q4K_ITER_UNROLL, q4k_a_chain, q4k_acc, q4k_sb_decode_words, q4k_sub_value};
 use cuda_device::float::{add_rn_f32, mul_rn_f32};
+use cuda_device::{DisjointSlice, warp};
 
 /// One K-quant format's super-block decode for Walk A.
 pub trait SbDecode {
@@ -334,4 +335,37 @@ pub unsafe fn row_dot<D: SbDecode>(
         it += 1;
     }
     f
+}
+
+/// Reduce the partials `f` of row `row` over the warp and write column `c <
+/// m_cols` to `y[c · rows + row]`, from lane 0.
+///
+/// # Safety
+///
+/// `f` is [`row_dot`]'s for `m_cols` (1..=8, warp-uniform) columns, all 32
+/// lanes of the warp are here, `row < rows`, `y.len() >= rows · m_cols`, and no
+/// other warp writes row `row`.
+#[inline(always)]
+pub(crate) unsafe fn store_token_major(
+    f: &[f32; 8],
+    m_cols: usize,
+    (rows, row): (usize, usize),
+    lane: usize,
+    y: &mut DisjointSlice<f32>,
+) {
+    macro_rules! each {
+        ($($c:literal)*) => {
+            $(
+                if m_cols > $c {
+                    let v = warp::reduce_sum_f32(f[$c]);
+                    if lane == 0 {
+                        // SAFETY: $c < m_cols and row < rows keep the index
+                        // inside y; lane 0 of this warp alone writes it.
+                        unsafe { *y.get_unchecked_mut($c * rows + row) = v };
+                    }
+                }
+            )*
+        };
+    }
+    each!(0 1 2 3 4 5 6 7);
 }

@@ -2546,6 +2546,16 @@ pub(crate) fn row_prefetch(ctx: &CudaContext) -> Result<bool, GpuError> {
     raw_device_integrated(ctx.cu_device())
 }
 
+/// Whether several columns against one weight run, on `ctx`'s device, the
+/// entries that read each weight once where the default is a launch that reads
+/// it a column: true on an integrated device, where a repeated read is DRAM
+/// time (timed on GB10); false on a card with its own memory, whose larger L2
+/// can serve the repeat and on which the two are not timed against each other.
+/// Load-time only.
+pub(crate) fn reads_once(ctx: &CudaContext) -> Result<bool, GpuError> {
+    raw_device_integrated(ctx.cu_device())
+}
+
 /// Whether `ctx`'s device runs the dense prompt sites and the wide BF16
 /// router on the BF16 tensor-core tile (`gemm::bf16_mma_body`): the Blackwell
 /// consumer parts, compute capability 12 (the RTX 50 series, GB10), whose

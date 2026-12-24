@@ -927,3 +927,17 @@ generate_ds41 flash_chunk_listed_q32 0 0
 generate_ds41 flash_chunk_window 0 0
 generate_ds41 flash_chunk_window_q32 0 0
 generate_ds41 quantize_head_rows 0 0
+# PIN(2026-12-25): the entries a run of tokens takes where a repeated expert is read once (crates/gpu/src/kquant/cols.rs) and the Q5_K
+# gemv over several columns. The Walk A ones keep four blocks an SM (64 registers) and spill for it: timed on a cc 12.1 card with these
+# spills, they are 0.67 to 0.89 of the slot-local launches' time at 3 to 8 tokens.
+# spill: ptxas 13.3.73 for this arch. jit_local: a cc 12.1 card's JIT of the sm_121a binary's same bodies; the first scan of this arch
+# confirms the rows or turns them red.
+generate_ds41 kq_gate_up_act_q4k_cols 152 48
+generate_ds41 kq_gate_up_act_q5k_cols 216 64
+generate_ds41 kq_gemv_q4k_cols 104 56
+generate_ds41 kq_gemv_q5k_cols 164 72
+generate_ds41 kq_gemv_q5k_mcol 0 0
+generate_ds41 mxfp4_gate_up_sel_cols 0 0
+generate_ds41 mxfp4_gemv_sel_cols 0 0
+generate_ds41 q6k_gate_up_sel_cols 0 0
+generate_ds41 q6k_gemv_sel_cols 0 0

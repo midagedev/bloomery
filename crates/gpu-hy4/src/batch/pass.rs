@@ -219,6 +219,24 @@ fn pass_cfg(shape: PassShape) -> Result<Cfg, GpuError> {
 // The unit's slots fit one grouped GEMM.
 const _: () = assert!(PASS_ROWS <= WHOLE_ROWS && WHOLE_ROWS * N_USED <= GEMM_SLOT_CAP);
 
+/// The input widths the layers' sites read, each once.
+pub(super) fn site_widths(hp: &Hparams, sh: &Shape) -> Vec<usize> {
+    let mut widths = vec![
+        sh.hidden,
+        sh.q_lora,
+        sh.latent,
+        hp.dense_ff,
+        hp.experts.shared_width,
+    ];
+    widths.extend((0..hp.n_layer).map(|l| hp.heads(l) * sh.head_v));
+    if let Some(e) = &hp.engram {
+        widths.push(e.n_cols() * e.key_length);
+    }
+    widths.sort_unstable();
+    widths.dedup();
+    widths
+}
+
 /// The device bytes a placed pass of `shape` holds on a load of `ctx` positions, never below
 /// what [`PlacedPass::new`] makes: the plan's prompt reserve ([`PlanInputs::with_prompt_reserve`]),
 /// which the load holds the made bytes to. Every buffer of the prompt batch at the pass's
@@ -283,19 +301,7 @@ pub fn pass_bytes(hp: &Hparams, ctx: usize, shape: PassShape) -> Result<u64, Gpu
     counts.dedup();
     let per_head = HeadsGemm::bytes_at(q, &counts, &[sh.nope, LATENT]);
     // The wide forms at each input width a site reads, in both forms.
-    let mut widths = vec![
-        n,
-        sh.q_lora,
-        sh.latent,
-        hp.dense_ff,
-        hp.experts.shared_width,
-    ];
-    widths.extend(counts.iter().map(|hd| hd * sh.head_v));
-    if let Some(e) = &hp.engram {
-        widths.push(e.n_cols() * e.key_length);
-    }
-    widths.sort_unstable();
-    widths.dedup();
+    let widths = site_widths(hp, &sh);
     let both = WideForms::q8(true, true);
     let wide: usize = widths.iter().map(|&k| both.bytes(r, k)).sum();
     let experts = both.bytes(cfg.ffn_rows, sh.latent) + both.bytes(slots, sh.expert_ff);

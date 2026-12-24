@@ -1247,6 +1247,18 @@ impl Q8Act {
         self.k
     }
 
+    /// The device bytes of a form of `m` columns of `k` values, as the constructors allocate it
+    /// and [`Q8Act::device_bytes`] reads it: a plan's count before any is made. `k` is a whole
+    /// number of super-blocks.
+    #[must_use]
+    pub const fn bytes_at(m: usize, k: usize) -> usize {
+        let n_sb = k / Q8ACT_SB;
+        m * (64 * n_sb.div_ceil(2) * size_of::<u64>()
+            + (256 * n_sb.div_ceil(4) + 128 * n_sb.div_ceil(2)) * size_of::<u32>()
+            + 8 * n_sb * size_of::<i32>()
+            + 2 * n_sb * size_of::<f32>())
+    }
+
     /// Device bytes of the five planes, as allocated.
     #[must_use]
     pub fn device_bytes(&self) -> usize {

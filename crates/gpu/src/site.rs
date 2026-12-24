@@ -691,8 +691,9 @@ impl KGemvKernels {
 
 /// `y = W · act` for site `name` of type `ty` over the `act.m()` columns of
 /// the q8_1 rows `act`, laid out as [`kgemv_order`] says: Q4_K, Q6_K
-/// and Q3_K their gemvs, row-major; Q5_K and IQ4_XS the down `_sel` over the site as
-/// one expert, token-major, an id past it raising on `fault`; NVFP4 its gemv
+/// and Q3_K their gemvs, row-major; Q5_K its dense launch
+/// ([`QuantSelKernels::enqueue_gemv_q5k_dense`]) and IQ4_XS the down `_sel` over the site as
+/// one expert, both token-major, an id past it raising on `fault`; NVFP4 its gemv
 /// times the tensor's scale, token-major. Q8_0, F32, MXFP8, MXFP6, FP8_B128 and BF16 are [`gemv`];
 /// Q5_0 is [`blocks32_gemv`]. Each is refused here by name.
 pub fn kgemv(
@@ -746,18 +747,8 @@ pub fn kgemv_on(
         SiteTy::Q3K => gpu.enqueue_gemv_q3k_on(stream, kq(w, WHAT, name)?, act, y),
         SiteTy::Q5K => {
             let wt = kq(w, WHAT, name)?;
-            kk.kq.enqueue_gemv_q5k_sel(
-                stream,
-                &SelDown {
-                    w: wt,
-                    act,
-                    sel: &kk.one,
-                    n_slots: act.m(),
-                    rows_per_expert: wt.rows(),
-                },
-                fault,
-                y,
-            )
+            kk.kq
+                .enqueue_gemv_q5k_dense(stream, (wt, act, &kk.one), fault, y)
         }
         SiteTy::Iq4Xs => {
             let wt = kq(w, WHAT, name)?;
@@ -1300,6 +1291,12 @@ impl ByNameKernels {
     #[must_use]
     pub fn device_bytes(&self) -> usize {
         self.kgemv.device_bytes()
+    }
+
+    /// The K-quant family's kernels, what a one-row site's [`kgemv`] takes.
+    #[must_use]
+    pub fn kgemv(&self) -> &KGemvKernels {
+        &self.kgemv
     }
 }
 
@@ -3596,6 +3593,121 @@ mod tests {
             };
             assert_eq!(held(m), crate::NATIVE_FP4, "{tys:?}");
             assert!(!held(m + 1), "{tys:?}");
+        }
+        assert!(gpu.take_fault().expect("the fault word").is_none());
+    }
+
+    /// [`super::kgemv_tokens_on`] over several columns is each column's own launch ([`super::kgemv`]
+    /// at one column), bit for bit and token-major, for every K-quant a dense site runs: a pass of
+    /// several rows takes a site in one launch and stays the steps it stands for. Q5_K runs both
+    /// forms a device picks from. Rows past the columns stay as they were.
+    ///
+    /// Mutants: the token-major copy left out (Q3_K, Q4_K and Q6_K rows land across the columns); a
+    /// column's partial taken for another's in `walk::store_token_major` (Q5_K read once).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_k_quant_site_over_several_columns_is_each_columns_launch() {
+        const COLS: usize = super::BY_NAME_COLS;
+        const ROWS: usize = 61;
+        const SENT: f32 = 7.5;
+        // The super-block's bytes and where its f16 scales stand: Q4_K and Q5_K lead with two, Q3_K
+        // and Q6_K close with one.
+        let types = [
+            (GgmlType::Q3_K, 110, &[108][..]),
+            (GgmlType::Q4_K, 144, &[0, 2]),
+            (GgmlType::Q5_K, 176, &[0, 2]),
+            (GgmlType::Q6_K, 210, &[208]),
+        ];
+        let gpu = crate::Gpu::new().expect("a card");
+        let stream = gpu.stream();
+        let load = |once| {
+            let mut kernels = super::ByNameKernels::load(&gpu).expect("the kernels");
+            kernels.kgemv.kq.read_once = once;
+            kernels
+        };
+        let forms = [("a slot a column", load(false)), ("read once", load(true))];
+        let mut rng = crate::span_test::Lcg(0x5eed_0051);
+        for (ty, sb, scales) in types {
+            let site = SiteTy::of_ggml(ty).expect("a site's type");
+            for n_sb in [2usize, 6, 12] {
+                let k = 256 * n_sb;
+                let mut bytes: Vec<u8> = (0..ROWS * n_sb * sb)
+                    .map(|_| (rng.next_u32() >> 24) as u8)
+                    .collect();
+                for block in bytes.chunks_mut(sb) {
+                    for &at in scales {
+                        // An f16 in [2^-10, 2^-9): finite rows.
+                        block[at + 1] = 0x14 | (block[at + 1] & 3);
+                    }
+                }
+                bytes.resize(bytes.len().next_multiple_of(4), 0);
+                let words: Vec<u32> = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&b| u32::from_le_bytes(b))
+                    .collect();
+                let name = "derived.site".to_string();
+                let mut w = crate::weights::Weights::default();
+                let held = crate::weights::DevWeight::KQuant {
+                    ty,
+                    w: crate::DeviceTensor::upload(stream, &words, ROWS, words.len() / ROWS)
+                        .expect("the matrix"),
+                    k,
+                };
+                w.insert_derived(name.clone(), held).expect("a free name");
+                let x: Vec<f32> = (0..COLS * k)
+                    .map(|_| rng.half_to_one_and_a_half() - 1.0)
+                    .collect();
+                let run = |kernels: &super::ByNameKernels, x: &[f32], m: usize| -> Vec<u32> {
+                    let x = cuda_core::DeviceBuffer::from_host(stream, x).expect("x");
+                    let mut act = crate::Q8Act::with_slots(stream, m, k).expect("the form");
+                    assert_eq!(
+                        act.device_bytes(),
+                        crate::Q8Act::bytes_at(m, k),
+                        "{m} x {k}"
+                    );
+                    gpu.enqueue_quantize_q8_1(&x, &mut act).expect("quantize");
+                    let rows = vec![SENT; (m + 1) * ROWS];
+                    let mut stage =
+                        cuda_core::DeviceBuffer::from_host(stream, &rows).expect("the stage");
+                    let mut y = cuda_core::DeviceBuffer::from_host(stream, &rows).expect("y");
+                    super::kgemv_tokens_on(
+                        &gpu,
+                        stream,
+                        kernels,
+                        (site, &w, &name),
+                        &act,
+                        gpu.unlabelled_sink(),
+                        &mut stage,
+                        &mut y,
+                    )
+                    .expect("the launch");
+                    let y = y.to_host_vec(stream).expect("rows");
+                    let past = &y[m * ROWS..];
+                    assert!(past.iter().all(|&v| v == SENT), "{ty} {n_sb} {m}: past");
+                    y[..m * ROWS].iter().map(|v| v.to_bits()).collect()
+                };
+                let alone: Vec<Vec<u32>> = (0..COLS)
+                    .map(|c| run(&forms[0].1, &x[c * k..(c + 1) * k], 1))
+                    .collect();
+                assert!(
+                    alone[0] != alone[1],
+                    "{ty} {n_sb}: two columns of one value"
+                );
+                for (form, kernels) in &forms {
+                    for m in 1..=COLS {
+                        let got = run(kernels, &x[..m * k], m);
+                        for (c, want) in alone.iter().take(m).enumerate() {
+                            assert!(
+                                got[c * ROWS..(c + 1) * ROWS] == want[..],
+                                "{ty}, {n_sb} super-blocks, {m} columns, {form}: column {c} is \
+                                 not its own launch"
+                            );
+                        }
+                    }
+                }
+            }
         }
         assert!(gpu.take_fault().expect("the fault word").is_none());
     }
