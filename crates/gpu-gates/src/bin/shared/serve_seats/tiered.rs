@@ -688,19 +688,25 @@ pub fn residency_pick(
     residency::at_plan(carry, plan, 0, pick)
 }
 
-/// The word a load runs: `chosen`, the word its stream was chosen under, resolved by `at_load`
-/// again on the plan the load runs where that plan holds a prompt pass (`passed`), whose bytes may
-/// leave a layer fewer card slots than the plan `chosen` read. An `off` stays: the load keeps no
-/// ring for a machine.
+/// The word a load runs: `chosen`, the word its stream was chosen under, unless that word is unset
+/// and `pass`, the plan with a prompt pass the load runs, keeps a layer fewer card slots than the
+/// word needs ([`residency_room`]), which the machine refuses at the open: then `at_load` resolves it
+/// again on that plan. A word the plan's slots hold is kept whatever else the pass's bytes moved, and
+/// an `off` stays: the load keeps no ring for a machine.
 fn loaded_pick(
     chosen: Option<ResidencyPick>,
-    passed: bool,
+    pass: Option<&Plan<'_>>,
     at_load: impl FnOnce() -> Result<Option<ResidencyPick>, GateError>,
 ) -> Result<Option<ResidencyPick>, GateError> {
-    match chosen {
-        Some(pick) if passed && pick.word != "off" => at_load(),
-        kept => Ok(kept),
+    let (Some(pick), Some(plan)) = (chosen, pass) else {
+        return Ok(chosen);
+    };
+    if pick.why == ResidencyWhy::Set
+        || residency_room(plan, Residency::parse(pick.word)?, pick.word).is_ok()
+    {
+        return Ok(chosen);
     }
+    at_load()
 }
 
 /// After the plan's record: a set word's room check, the hosted churn pool's `residency host`
@@ -1408,7 +1414,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             .map_err(|e| format!("--place {}: the prompt pass's plan: {e}", place.name()))?,
         None => asked.plan,
     };
-    let pick = loaded_pick(pick, passed.is_some(), || {
+    let pick = loaded_pick(pick, passed.is_some().then_some(&plan), || {
         S::residency(&levers, &flags, place, &plan)
     })?;
     if let Some(pick) = pick {
@@ -1709,28 +1715,40 @@ mod tests {
             card_experts_cap: None,
         };
         // The word chosen on two card experts a layer is `off` on a load whose prompt pass leaves
-        // one; a load without a pass keeps it, and an `off` is not asked again.
-        let on = |card_experts| {
+        // one; a load without a pass keeps it, one whose pass leaves the slots keeps it though the
+        // host has no room for its pool, and an `off` is not asked again. Mutant: the word resolved
+        // again on every pass's plan (the pool case turns `off`).
+        let at = |card_experts, headroom_bytes| {
             let mut plan = plan.clone();
             plan.n_l[0] = card_experts;
+            plan.host.headroom_bytes = headroom_bytes;
+            plan
+        };
+        let on = |plan: &model::placement::Plan<'_>| {
             super::residency_pick(
                 &levers,
                 super::Place::A,
-                &plan,
+                plan,
                 (false, bloomery_levers::RESIDENCY_SERVING),
                 UnhostedPool::NotCarried,
             )
             .map(Some)
         };
-        let word = |chosen, passed, card_experts| {
-            super::loaded_pick(on(chosen).unwrap(), passed, || on(card_experts))
+        const ROOM: i128 = 1 << 30;
+        let word = |chosen, passed, plan: &model::placement::Plan<'_>| {
+            let chosen = on(&at(chosen, ROOM)).unwrap();
+            super::loaded_pick(chosen, bool::then_some(passed, plan), || on(plan))
                 .unwrap()
                 .map(|pick| (pick.word, pick.why))
         };
         let no_room = Some(("off", ResidencyWhy::NoRoom { fewest: 1 }));
-        assert_eq!(word(2, true, 1), no_room);
-        assert_eq!(word(2, false, 1), Some(("mid-p0-s1", ResidencyWhy::Place)));
-        assert_eq!(word(1, true, 2), no_room);
+        let kept = Some(("mid-p0-s1", ResidencyWhy::Place));
+        assert_eq!(word(2, true, &at(1, ROOM)), no_room);
+        assert_eq!(word(2, false, &at(1, ROOM)), kept);
+        assert_eq!(word(1, true, &at(2, ROOM)), no_room);
+        let poor = at(2, -1);
+        assert_eq!(on(&poor).unwrap().map(|p| p.word), Some("off"));
+        assert_eq!(word(2, true, &poor), kept);
         let select = |n| {
             let mut plan = plan.clone();
             plan.n_l[0] = if n == 1 { 2 } else { 1 };

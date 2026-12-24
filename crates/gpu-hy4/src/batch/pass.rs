@@ -90,6 +90,15 @@ pub const WHOLE_ROWS: usize = Cfg::PROMPT.cap;
 /// once a unit, so the walk is one unit.
 pub const WHOLE_SHAPE: PassShape = PassShape::walk(WHOLE_ROWS, 1);
 
+/// The shapes a load with every routed expert on the card may take, widest first: [`WHOLE_SHAPE`],
+/// then the same rows in two units, whose slots' buffers are half as large, then half the rows. A
+/// card that holds the experts and not the widest pass steps down here before it hosts an expert.
+pub const WHOLE_SHAPES: [PassShape; 3] = [
+    WHOLE_SHAPE,
+    PassShape::walk(WHOLE_ROWS / 2, 2),
+    PassShape::walk(WHOLE_ROWS / 2, 1),
+];
+
 /// A pass shape: the rows of a unit, the rows of its attention chunk (the engram and attention
 /// sub-layers run `q_rows` rows a launch) and the units a walk holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,6 +259,17 @@ pub(super) fn site_widths(hp: &Hparams, sh: &Shape) -> Vec<usize> {
 ///
 /// [`PlanInputs::with_prompt_reserve`]: model::arch::place_hybrid::PlanInputs::with_prompt_reserve
 pub fn pass_bytes(hp: &Hparams, ctx: usize, shape: PassShape) -> Result<u64, GpuError> {
+    let [rows, forms] = pass_terms(hp, ctx, shape)?;
+    Ok(rows + forms)
+}
+
+/// [`pass_bytes`]' two parts: the buffers every load makes at these widths, whose sum is
+/// [`PlacedPass::row_bytes`] of the pass, and the quantized forms with the route tables, counted at
+/// the most a load can make.
+///
+/// # Errors
+/// [`pass_bytes`]'s.
+pub fn pass_terms(hp: &Hparams, ctx: usize, shape: PassShape) -> Result<[u64; 2], GpuError> {
     let rows = shape.rows;
     let cfg = pass_cfg(shape)?;
     let sh = Shape::of(hp, ctx)?;
@@ -277,7 +297,6 @@ pub fn pass_bytes(hp: &Hparams, ctx: usize, shape: PassShape) -> Result<u64, Gpu
         + q * sh.idx_heads
         + q * sh.idx_heads * INDEX_HEAD
         + q * sh.idx_heads
-        + q * heads * LATENT
         + 3 * q * heads * sh.head_v
         + 2 * r * n
         + q * pools
@@ -315,9 +334,10 @@ pub fn pass_bytes(hp: &Hparams, ctx: usize, shape: PassShape) -> Result<u64, Gpu
     // Each later unit's rows from its front to its back: the norm's output and the mix, the
     // latent rows, the router's weights and ids.
     let later = (shape.units - 1) * 4 * (r * n + r * MIX + r * sh.latent + 2 * slots);
-    let total =
-        4 * f32s + 4 * u32s + 2 * u16s + per_head + wide + experts + routes + beside + later;
-    u64::try_from(total).map_err(|_| GpuError::shape(PASS, "a pass past u64 bytes"))
+    let made = 4 * f32s + 4 * u32s + 2 * u16s + per_head + beside + later;
+    let bytes =
+        |n: usize| u64::try_from(n).map_err(|_| GpuError::shape(PASS, "a pass past u64 bytes"));
+    Ok([bytes(made)?, bytes(wide + experts + routes)?])
 }
 
 /// The placed pass's buffers: the prompt batch at the pass's geometry, each later unit's rows, the
@@ -499,6 +519,13 @@ impl PlacedPass {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// The device bytes of the pass's buffers that no file's types change: [`PlacedPass::bytes`] less
+    /// the quantized forms and the route tables, which [`pass_terms`] counts to the byte.
+    #[must_use]
+    pub fn row_bytes(&self) -> usize {
+        self.bytes - self.prompt.form_bytes - self.routes.bytes()
     }
 }
 

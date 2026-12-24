@@ -157,7 +157,8 @@ mod gate {
         Cfg, HeldAttention, KeyRows, Prompt, Q_MAX, WalkTaps, stage_width,
     };
     use bloomery_gpu_hy4::{
-        Body, PASS_ROWS, PassShape, SHAPES, TAP_STAGES, WHOLE_SHAPE, prompt, prompt_placed,
+        Body, PASS_ROWS, PassShape, SHAPES, TAP_STAGES, WHOLE_SHAPE, pass_terms, prompt,
+        prompt_placed,
     };
     use model::arch::Arch;
     use model::arch::hy4::place::PlanInputs;
@@ -1325,11 +1326,19 @@ mod gate {
             .ok_or("the placed load carries its pass")?
             .bytes();
         let within = pass as u64 <= pass_inputs.prompt_reserve;
+        // The buffers the widths alone decide are counted to the byte: one the pass no longer makes
+        // is one the plan no longer reserves.
+        let body = pm.body(NAME)?;
+        let made = body.pass().ok_or("the placed load carries its pass")?;
+        let rows = made.row_bytes() as u64;
+        let [counted, forms] = pass_terms(&inputs.hp, usize::try_from(PLACED_CTX)?, made.shape())?;
         println!(
-            "placed_pass_is_reserved pass_bytes={pass} reserve={} {}",
+            "placed_pass_is_reserved pass_bytes={pass} reserve={} row_bytes={rows} counted={counted} \
+             forms_at_most={forms} {}",
             pass_inputs.prompt_reserve,
-            verdict(within)
+            verdict(within && rows == counted)
         );
+        let within = within && rows == counted;
         // A plan with no reserve for the pass: the load refuses, naming the pass's buffers.
         let none = inputs.clone().with_prompt_reserve(0);
         let plan0 = none.plan(machine, PLACED_CTX, levers)?;

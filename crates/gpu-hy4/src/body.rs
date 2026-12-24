@@ -27,7 +27,7 @@ use bloomery_gpu::card_leg::{CardLeg, LegBufs, LegShape, LegStacks};
 use bloomery_gpu::checkpoint::{Checkpoints, Marked};
 use bloomery_gpu::engram_delta::EngramDeltaKernels;
 use bloomery_gpu::flash::{FlashKernels, partials_ms_len, partials_v_len, window_partials_lens};
-use bloomery_gpu::flash_chunk::FlashChunkKernels;
+use bloomery_gpu::flash_chunk::{FlashChunkKernels, ROWS};
 use bloomery_gpu::flash_gqa::FlashGqaKernels;
 use bloomery_gpu::fused::FusedKernels;
 use bloomery_gpu::gemm::Gemm32Kernels;
@@ -180,6 +180,14 @@ impl Shape {
                     format!("{key} is {have}; this body is built for {want}"),
                 ));
             }
+        }
+        if let Some(h) = hp.heads.iter().find(|h| !h.is_multiple_of(ROWS)) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "attention.head_count is {h}; the prompt's attention takes heads in blocks of {ROWS}"
+                ),
+            ));
         }
         let top_k = hp.indexer.top_k;
         if m.head_k <= m.pe || top_k < 2 * POOL || !top_k.is_multiple_of(POOL) {

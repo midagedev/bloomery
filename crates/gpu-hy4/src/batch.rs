@@ -76,7 +76,8 @@ mod pass;
 pub(crate) mod rows;
 
 pub use pass::{
-    PASS_ROWS, PassShape, PlacedPass, SHAPES, WALK_UNITS, WHOLE_SHAPE, pass_bytes, prompt_placed,
+    PASS_ROWS, PassShape, PlacedPass, SHAPES, WALK_UNITS, WHOLE_SHAPE, WHOLE_SHAPES, pass_bytes,
+    pass_terms, prompt_placed,
 };
 
 /// What this file's refusals name.
@@ -348,6 +349,8 @@ pub struct Prompt {
     keep_sel: bool,
     held: Held,
     bytes: usize,
+    /// Of `bytes`, the forms and route tables the file's types decide.
+    form_bytes: usize,
 }
 
 struct Alloc<'a> {
@@ -487,6 +490,8 @@ impl Prompt {
         let dense = GemmRoute::new(stream, r, 1)?;
         let experts = GemmRoute::new(stream, slots, N_EXPERT)?;
         a.bytes += dense.bytes() + experts.bytes();
+        // What the file's types decide: the forms of the rows, and the tables beside them.
+        let form_bytes = a.bytes;
 
         let counts: Vec<usize> = body.layers.iter().map(|l| l.heads).collect();
         let per_head = if wide {
@@ -602,6 +607,7 @@ impl Prompt {
             keep_sel: false,
             held: Held::default(),
             bytes: a.bytes,
+            form_bytes,
         })
     }
 
