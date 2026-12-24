@@ -41,8 +41,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use gguf::quant::{
-    E4m3Rows, GgmlType, Nvfp4Rows, Q8Block, QuantError, check_fp8_b128, check_mlx_affine,
-    check_mxfp8, dequant_row, e8m0_to_f32_half, fp4_pair, nvfp4_group_to_block, ue4m3_to_f32_half,
+    E4m3Rows, GgmlType, MXFP6_BYTES, Nvfp4Rows, Q8Block, QuantError, check_fp8_b128,
+    check_mlx_affine, check_mxfp8, dequant_row, e8m0_to_f32_half, fp4_pair, mxfp6_pack,
+    nvfp4_group_to_block, ue4m3_to_f32_half,
 };
 
 use crate::csf;
@@ -84,6 +85,10 @@ pub enum Plain {
     /// [`GgmlType::MXFP8`] under the smallest power-of-two scale a block of 32 values fits E4M3
     /// at ([`mxfp8_fit`]).
     Mxfp8,
+    /// [`GgmlType::MXFP6`]: the E2M3 value nearest each stored one under the power-of-two scale a
+    /// block of 32 values loses least at ([`mxfp6_fit`]). A `qscale_weight` beside the matrix is
+    /// another grid's and is not read.
+    Mxfp6,
 }
 
 /// How a role reads its tensor, which with the tensor's format picks its GGUF type.
@@ -151,7 +156,7 @@ pub struct Normal {
 /// | NVFP4 or MXFP8 experts of an `inkling2` checkpoint, one 3-D tensor a matrix ([`Format::Nvfp4Amax`], [`Format::Mxfp8Stacked`]) | NVFP4 (40), `.scale` an expert (its `amax` over the outer denominator), or [`GgmlType::MXFP8`], the stack's experts written one after another (`stacked_experts`) | none |
 /// | MXFP4 (OCP): E2M1 pairs, one E8M0 a 32 values; as a stack of experts one bare 3-D tensor beside its scale plane ([`Format::Mxfp4Stacked`]) | [`GgmlType::MXFP4`], each block's scale byte as stored and its codes moved to ggml's order (`mxfp4_append`), a stack one matrix an expert | [`GgmlType::MXFP4_ROWS`] for a per-expert stack kept in place ([`Format::Mxfp4`] alone), its code and scale planes as stored ([`mxfp4_rows_scale`]); no made form, so a plan that would make them is refused (`folder::planned_tensors`) |
 /// | MLX affine, 4 or 8 bits, groups of 64 | the card type the format is held in: [`GgmlType::MLX_A4`] or [`GgmlType::MLX_A8`] for BF16 scales and biases, [`GgmlType::MLX_A4H`] or [`GgmlType::MLX_A8H`] for F16 ones, each group's words, scale and bias as stored, a stack one tensor `[k, rows, n_expert]` (`mlx_affine`) | none |
-/// | BF16, F32 | Q8_0, F32 or BF16 as [`Plain`] says | none |
+/// | BF16, F32 | Q8_0, F32, BF16, MXFP8 or MXFP6 as [`Plain`] says | none |
 /// | BF16 with a `qscale_weight` companion | [`Use::Mxfp8Scaled`]: [`GgmlType::MXFP8`], the values rounded to E4M3 under the block's power-of-two scale ([`mxfp8_scaled`]) | none |
 /// | F16 | F32 only, each value widened exactly; Q8_0 and BF16 have no type for it | none |
 /// | BF16, F32, or F8_E4M3 held as FP8_B128 | [`Use::Q8_0`]: Q8_0, an FP8 weight decoded exactly and quantized again | none |
@@ -195,6 +200,7 @@ pub fn type_of(format: Format, role: Use) -> Option<u32> {
             Some(GgmlType::Q8_0.as_u32())
         }
         (Format::Bf16 | Format::F32, Use::Matrix(Plain::Mxfp8)) => Some(GgmlType::MXFP8.as_u32()),
+        (Format::Bf16 | Format::F32, Use::Matrix(Plain::Mxfp6)) => Some(GgmlType::MXFP6.as_u32()),
         (Format::Bf16 | Format::F32 | Format::F16, Use::Matrix(Plain::F32)) => {
             Some(GgmlType::F32.as_u32())
         }
@@ -2012,6 +2018,166 @@ fn mxfp8_fit(values: &[f32; 32]) -> [u8; 33] {
     out
 }
 
+/// The E2M3 magnitude code, `ee mmm`, nearest `q >= 0`: ties to the even code, past 7.5 its code.
+#[inline(always)]
+fn e2m3_rne(q: f32) -> u32 {
+    let bits = q.to_bits();
+    // Below 1 the values are the eighths: adding 1.5 * 2^23 rounds to a whole number, ties to
+    // even, and leaves it in the low bits.
+    let eighths = (q * 8.0 + 12_582_912.0).to_bits() & 0xff;
+    // From 1 the 3 mantissa bits kept, the 20 dropped ones rounded to even in the integer; E2M3's
+    // exponent bias 1 is f32's 127 less 126.
+    let normal = ((bits + 0x7_ffff + ((bits >> 20) & 1)) >> 20).wrapping_sub(126 << 3);
+    if q < 1.0 { eighths } else { normal.min(31) }
+}
+
+/// The value of the magnitude code `c`.
+#[inline(always)]
+fn e2m3_value(c: u32) -> f32 {
+    if c < 8 {
+        c as f32 * 0.125
+    } else {
+        f32::from_bits((c + (126 << 3)) << 20)
+    }
+}
+
+/// The scales a fit tries: the smallest that keeps every value on E2M3's range, then each half
+/// the one before, where the largest values saturate and the rest are finer.
+const E2M3_SCALES: usize = 3;
+
+/// The 32 finite values of a block as E2M3 codes and the E8M0 byte they are read under as F8_E4M3
+/// ([`GgmlType::MXFP6`]): of [`E2M3_SCALES`] powers of two, the one of least squared error, the
+/// largest where two lose the same. `None` for a block whose scale passes E8M0's largest.
+#[inline(always)]
+fn e2m3_block(values: &[f32; 32], codes: &mut [u8; 32]) -> Option<u8> {
+    let max = values.iter().fold(0.0f32, |m, v| m.max(v.abs())).to_bits();
+    // 7.5 = 1.875 * 2^2: a mantissa above 1.875 takes the next power. The scale is a normal f32,
+    // and so is its reciprocal.
+    let above = i32::from(max & 0x7f_ffff > 0x70_0000);
+    let first = (max >> 23) as i32 - 127 + above - 2;
+    let mut best = (f64::INFINITY, 0);
+    for i in 0..E2M3_SCALES as i32 {
+        let exp = (first - i).max(-126);
+        let up = f32::from_bits(((127 - exp) as u32) << 23);
+        let mut picked = [0u8; 32];
+        let mut err = [0.0f64; 4];
+        for (v, p) in values
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(picked.as_chunks_mut::<4>().0)
+        {
+            for j in 0..4 {
+                let q = v[j].abs() * up;
+                let c = e2m3_rne(q);
+                let off = q - e2m3_value(c);
+                p[j] = ((v[j].to_bits() >> 24) & 0x80 | c) as u8;
+                err[j] += f64::from(off * off);
+            }
+        }
+        // In the first scale's units.
+        let err = (err[0] + err[1] + err[2] + err[3])
+            * f64::from_bits(((1023 - 2 * (first - exp)) as u64) << 52);
+        if err < best.0 {
+            best = (err, exp);
+            *codes = picked;
+        }
+    }
+    // A code is the F8_E4M3 byte of its value times 2^-6.
+    u8::try_from(best.1 + 127 + 6).ok().filter(|b| *b < 255)
+}
+
+/// The 512 values of `group` as the [`GgmlType::MXFP6`] record `out`; the block no scale holds is the
+/// error.
+fn mxfp6_fit(group: &[f32; 512], out: &mut [u8]) -> Result<(), usize> {
+    let (heads, planes) = out.split_at_mut(16);
+    let mut codes = [0u8; 512];
+    let blocks = group.as_chunks::<32>().0.iter();
+    for (b, (v, c)) in blocks.zip(codes.as_chunks_mut::<32>().0).enumerate() {
+        heads[b] = e2m3_block(v, c).ok_or(b)?;
+    }
+    let words = codes.as_chunks::<4>().0;
+    let words = mxfp6_pack(&std::array::from_fn(|i| u32::from_le_bytes(words[i])))
+        .expect("an E2M3 code leaves the two bits under its sign clear");
+    for (o, w) in planes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *o = w.to_le_bytes();
+    }
+    Ok(())
+}
+
+/// Values a thread of [`fit_groups`] is worth starting for, and the most threads of one tensor.
+const FIT_PART: usize = 4 << 20;
+const FIT_THREADS: usize = 16;
+/// Values [`fit_groups`] widens at a time: whole groups of either format, inside a core's cache.
+const FIT_STEP: usize = 1 << 15;
+/// The most host bytes a fit of a plain matrix widens at once: a step a thread, never the matrix.
+pub const FIT_SCRATCH: usize = FIT_THREADS * FIT_STEP * 4;
+
+/// The threads a fit of `raw` runs over: one [`FIT_PART`] values, within [`FIT_THREADS`] and the cpus
+/// the caller may run on, which its threads inherit.
+fn fit_parts(raw: &Raw<'_>) -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    (raw.bytes.len() / raw.dtype.size() / FIT_PART).clamp(1, cpus.min(FIT_THREADS))
+}
+
+/// The stored values of `raw`, `N` at a time, each group fitted by `fit` into its record of `unit`
+/// bytes: the records in order, over `parts` threads that each take a run of whole groups. The inner
+/// error is the first group `fit` refuses, whatever the threads. A last group `raw` does not fill is not
+/// written: the caller refuses such a shape.
+fn fit_groups<const N: usize>(
+    name: &str,
+    raw: &Raw<'_>,
+    (unit, parts): (usize, usize),
+    fit: impl Fn(&[f32; N], &mut [u8]) -> Result<(), usize> + Sync,
+) -> Result<Result<Vec<u8>, usize>, Error> {
+    const { assert!(FIT_STEP.is_multiple_of(N)) };
+    let size = raw.dtype.size();
+    let groups = raw.bytes.len() / size / N;
+    let mut out = vec![0u8; groups * unit];
+    let run = |at: usize, out: &mut [u8]| -> Result<Result<(), usize>, Error> {
+        for (s, out) in out.chunks_mut(FIT_STEP / N * unit).enumerate() {
+            let first = at + s * (FIT_STEP / N);
+            let shape = [out.len() / unit * N];
+            let values = safetensors::f32_values(
+                name,
+                &Raw {
+                    shape: &shape,
+                    bytes: &raw.bytes[first * N * size..][..shape[0] * size],
+                    ..*raw
+                },
+            )?;
+            let records = out.chunks_exact_mut(unit);
+            for (i, (v, o)) in values.as_chunks::<N>().0.iter().zip(records).enumerate() {
+                if fit(v, o).is_err() {
+                    return Ok(Err(first + i));
+                }
+            }
+        }
+        Ok(Ok(()))
+    };
+    let each = groups.div_ceil(parts.max(1)).max(1);
+    let ran: Vec<_> = std::thread::scope(|scope| {
+        let mut runs = out.chunks_mut(each * unit).enumerate();
+        // The first run is the caller's own.
+        let own = runs.next();
+        let rest: Vec<_> = runs
+            .map(|(i, out)| scope.spawn(move || run(i * each, out)))
+            .collect();
+        let own = own.map(|(_, out)| run(0, out));
+        let rest = rest.into_iter().map(|t| {
+            t.join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+        own.into_iter().chain(rest).collect()
+    });
+    for ran in ran {
+        if let Err(at) = ran? {
+            return Ok(Err(at));
+        }
+    }
+    Ok(Ok(out))
+}
+
 /// A pow2-scaled matrix as its place reads it: the BF16 weight `[rows, k]` and its F32
 /// `qscale_weight` `[rows, k/32]`.
 struct Scaled<'a> {
@@ -2583,12 +2749,25 @@ fn plain<'a>(
                     raw.shape
                 )));
             }
-            let values = safetensors::f32_values(name, &raw)?;
-            let mut bytes = Vec::with_capacity(values.len() / 32 * 33);
-            for b in values.as_chunks::<32>().0 {
-                bytes.extend(mxfp8_fit(b));
+            let fit = |b: &[f32; 32], out: &mut [u8]| {
+                out.copy_from_slice(&mxfp8_fit(b));
+                Ok(())
+            };
+            fit_groups(name, &raw, (33, fit_parts(&raw)), fit)?
+                .map_err(|at| refuse(format!("group {at} of 32 values does not fit")))?
+        }
+        Use::Matrix(Plain::Mxfp6) => {
+            if !raw.shape.last().is_some_and(|k| k.is_multiple_of(512)) {
+                return Err(refuse(format!(
+                    "shape {:?}: a row is not whole 512-value MXFP6 groups",
+                    raw.shape
+                )));
             }
-            bytes
+            fit_groups(name, &raw, (MXFP6_BYTES, fit_parts(&raw)), mxfp6_fit)?.map_err(|at| {
+                refuse(format!(
+                    "group {at} of 512 values has a block past the largest MXFP6 scale"
+                ))
+            })?
         }
         _ => {
             if !raw.shape.last().is_some_and(|k| k.is_multiple_of(32)) {
@@ -3425,6 +3604,12 @@ mod tests {
             placed(Format::Bf16, &[]),
             Use::Matrix(Plain::Mxfp8),
             "a row is not whole 32-value MXFP8 blocks",
+        );
+        refused(
+            &["odd.weight"],
+            placed(Format::Bf16, &[]),
+            Use::Matrix(Plain::Mxfp6),
+            "a row is not whole 512-value MXFP6 groups",
         );
         refused(&["nan.weight"], placed(Format::Bf16, &[]), m, "nan.weight");
         let mut missed = vec![];
@@ -6380,6 +6565,177 @@ mod mxfp8_scaled_tests {
             }
         }
         out
+    }
+
+    /// `mxfp6_fit` by the definition, a block at a time: each of three powers of two from the
+    /// smallest that keeps the block's largest value at or below 7.5, every value at the nearest of
+    /// E2M3's 32 magnitudes under it (ties to the even one), and of the three the scale of least
+    /// squared error, the largest on a tie. The bytes decode to those values.
+    ///
+    /// FAIL-first: with [`E2M3_SCALES`] 1 the blocks of one large value and 31 small ones differ,
+    /// and with the tie rule dropped from `e2m3_rne` the half-way values do.
+    #[test]
+    fn mxfp6_fit_is_the_least_error_e2m3_block() {
+        let grid: Vec<f64> = (0..32u32)
+            .map(|c| match c >> 3 {
+                0 => f64::from(c) / 8.0,
+                e => (1.0 + f64::from(c & 7) / 8.0) * 2f64.powi(e as i32 - 1),
+            })
+            .collect();
+        let want = |b: &[f32]| -> Vec<f32> {
+            let max = b.iter().fold(0.0f64, |m, v| m.max(f64::from(v.abs())));
+            let mut first = -126;
+            while max > 7.5 * 2f64.powi(first) {
+                first += 1;
+            }
+            let mut best = (f64::INFINITY, vec![]);
+            for exp in [first, first - 1, first - 2] {
+                let scale = 2f64.powi(exp.max(-126));
+                let mut err = 0.0;
+                let held: Vec<f32> = b
+                    .iter()
+                    .map(|&v| {
+                        let q = f64::from(v.abs()) / scale;
+                        let at = (0..32)
+                            .min_by(|&i, &j| {
+                                let off = |c: usize| (grid[c] - q).abs();
+                                off(i).total_cmp(&off(j)).then((i & 1).cmp(&(j & 1)))
+                            })
+                            .unwrap();
+                        err += (grid[at] * scale - f64::from(v.abs())).powi(2);
+                        ((grid[at] * scale) as f32).copysign(v)
+                    })
+                    .collect();
+                if err < best.0 {
+                    best = (err, held);
+                }
+            }
+            best.1
+        };
+        let mut z = 7u32;
+        let mut next = move || {
+            z = z.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            z ^ (z >> 13)
+        };
+        // Stored weights are BF16: values of 8 significant bits, here over a span of exponents a
+        // block, with a large one among small ones, halves of the grid's steps and a zero block.
+        let mut values = Vec::new();
+        for block in 0..512u32 {
+            let span = 1 + block % 9;
+            for i in 0..32 {
+                let r = next();
+                let exp = 100 + block % 40 - (r >> 8) % span;
+                let v = f32::from_bits((r & 1) << 31 | exp << 23 | (r >> 16 & 0x7f) << 16);
+                values.push(match block % 16 {
+                    3 if i == 5 => v * 64.0,
+                    7 => (i as f32 - 16.0) / 16.0,
+                    11 => 0.0,
+                    _ => v,
+                });
+            }
+        }
+        let mut bytes = vec![0u8; values.len() / 512 * MXFP6_BYTES];
+        let groups = values.as_chunks::<512>().0;
+        for (g, o) in groups.iter().zip(bytes.as_chunks_mut::<MXFP6_BYTES>().0) {
+            mxfp6_fit(g, o).unwrap();
+        }
+        let mut got = vec![0f32; values.len()];
+        dequant_row(GgmlType::MXFP6, &bytes, &mut got).unwrap();
+        for (b, (v, g)) in values.chunks(32).zip(got.chunks(32)).enumerate() {
+            let want = want(v);
+            assert!(
+                g.iter().zip(&want).all(|(g, w)| g.to_bits() == w.to_bits()),
+                "block {b} {v:?}:\n{g:?}\n{want:?}"
+            );
+        }
+        let mut huge = [0f32; 512];
+        huge[40] = 3.0e38;
+        assert_eq!(mxfp6_fit(&huge, &mut [0; MXFP6_BYTES]), Err(1));
+    }
+
+    /// A tensor's records are the ones its groups fit to alone, however many threads fit it and in whichever
+    /// stored type, and the group named is the first refused, counted over the tensor.
+    ///
+    /// FAIL-first: with a run's groups counted from the run's own first, the values of the later runs are the
+    /// first run's and the named group is off by the run.
+    #[test]
+    fn a_fit_over_threads_is_the_fit_of_each_group() {
+        // Three widening steps and a part of one, no two groups alike.
+        let groups = 3 * FIT_STEP / 512 + 5;
+        let half = |i: usize| 0x3c00 + (i.wrapping_mul(0x9e37_79b1) >> 13 & 0x3ff) as u16;
+        let mut stored: Vec<u8> = (0..groups * 512)
+            .flat_map(|i| (half(i) ^ (i as u16 & 1) << 15).to_le_bytes())
+            .collect();
+        let shape = [groups, 512];
+        fn bf16<'a>(shape: &'a [usize], bytes: &'a [u8]) -> Raw<'a> {
+            let dtype = Dtype::Bf16;
+            Raw {
+                dtype,
+                shape,
+                bytes,
+            }
+        }
+        let values = safetensors::f32_values("t", &bf16(&shape, &stored)).unwrap();
+        let mut six = vec![0u8; groups * MXFP6_BYTES];
+        for (g, o) in (values.as_chunks::<512>().0.iter()).zip(six.as_chunks_mut::<MXFP6_BYTES>().0)
+        {
+            mxfp6_fit(g, o).unwrap();
+        }
+        let eight: Vec<u8> = (values.as_chunks::<32>().0.iter())
+            .flat_map(mxfp8_fit)
+            .collect();
+        for parts in [1, 2, 3, 7, groups + 1] {
+            let got =
+                fit_groups("t", &bf16(&shape, &stored), (MXFP6_BYTES, parts), mxfp6_fit).unwrap();
+            assert!(got.as_ref() == Ok(&six), "mxfp6 over {parts}");
+            let got = fit_groups(
+                "t",
+                &bf16(&shape, &stored),
+                (33, parts),
+                |b: &[f32; 32], o| {
+                    o.copy_from_slice(&mxfp8_fit(b));
+                    Ok(())
+                },
+            );
+            assert!(got.unwrap().as_ref() == Ok(&eight), "mxfp8 over {parts}");
+        }
+        for bad in [groups - 2, groups / 2] {
+            stored[(bad * 512 + 40) * 2..][..2].copy_from_slice(&0x7f61u16.to_le_bytes());
+            for parts in [1, 2, 7] {
+                let got = fit_groups("t", &bf16(&shape, &stored), (MXFP6_BYTES, parts), mxfp6_fit)
+                    .unwrap();
+                assert_eq!(got.err(), Some(bad), "over {parts}");
+            }
+        }
+    }
+
+    /// A fit's rate on one core, printed: `cargo test --release -p bloomery-hf --lib
+    /// mxfp6_fit_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing, read by eye"]
+    fn mxfp6_fit_cost() {
+        let values: Vec<f32> = (0..1 << 24)
+            .map(|i: u32| (i.wrapping_mul(2_654_435_761) >> 16) as f32 / 65536.0 - 0.5)
+            .collect();
+        let mut out = vec![0u8; values.len() / 512 * MXFP6_BYTES];
+        let t = std::time::Instant::now();
+        for (g, o) in (values.as_chunks::<512>().0.iter()).zip(out.as_chunks_mut::<MXFP6_BYTES>().0)
+        {
+            mxfp6_fit(g, o).unwrap();
+        }
+        let six = t.elapsed();
+        let t = std::time::Instant::now();
+        let eight: usize = values
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(|b| usize::from(mxfp8_fit(b)[1]))
+            .sum();
+        println!(
+            "{} values: mxfp6_fit {six:?}, mxfp8_fit {:?} ({eight})",
+            values.len(),
+            t.elapsed()
+        );
     }
 
     /// `mxfp8_fit` is OCP MXFP8 by the definition: the scale is the smallest power of two under

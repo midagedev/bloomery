@@ -41,6 +41,11 @@ pub const REAL_MODEL: &str = "/models/NemoChonk-Nano-95B-A7B-Preview";
 // the dumper rounds by the format's rule on its own (`fit.sha256.*` are their digests). A changed dumper writes new sets.
 pub const DUMPER: &str = "dump_taps-8237b11c04d4";
 
+/// The dumper of the [`SIX_TAPS`] and [`SIX_REAL`] sets, over the six-bit words.
+// PIN(2026-12-24): d48e7397f4c7162e6362bf268689d292e20779e2d33b9b5c724a186877ce04bf, the first dumper with `--weights e2m3`: a load
+// whose card reads MXFP6 holds every dense matrix of a step so, and the dumper fits them by the format's rule on its own.
+pub const SIX_DUMPER: &str = "dump_taps-d48e7397f4c7";
+
 /// The dumper of the [`STORED_TAPS`] and [`STORED_REAL`] sets, over the checkpoint's own BF16 words.
 // PIN(2026-12-18): the dumper the chonk oracle round ran (477ab1d2388258d34f42eb3696ab03e0594c33c69762afbe9b17fc7b094b5544). A
 // changed dumper writes new sets.
@@ -68,6 +73,23 @@ pub const MUT_SHORTCUT_POST: &str = "ref_mistral5_fit_mut_shortcut_post";
 /// The cut with one MXFP8 block of block 0's query matrix under a scale one power too high (p8, the prompt pass).
 pub const MUT_FIT_SCALE: &str = "ref_mistral5_fit_mut_scale";
 
+/// [`CUT`] over the six-bit words (`tools/ref/mistral5/dump-six.sh` writes this set and the others over them).
+pub const SIX_CUT: &str = "ref_mistral5_fit6_cut";
+/// [`MUT_FIT_SCALE`] over the six-bit words.
+pub const SIX_MUT_FIT_SCALE: &str = "ref_mistral5_fit6_mut_scale";
+/// [`REAL_SERVED`] over the six-bit words.
+pub const SIX_REAL_SERVED: &str = "ref_mistral5_fit6_real";
+/// [`ACTS_OFF`] over the six-bit words.
+pub const SIX_ACTS_OFF: &str = "ref_mistral5_fit6_acts_off";
+/// [`MUT_GDP_STEPS1`] over the six-bit words.
+pub const SIX_MUT_GDP_STEPS1: &str = "ref_mistral5_fit6_mut_gdp_steps1";
+/// [`MUT_NIBBLE`] over the six-bit words.
+pub const SIX_MUT_NIBBLE: &str = "ref_mistral5_fit6_mut_nibble";
+/// [`MUT_NO_RETENTION`] over the six-bit words.
+pub const SIX_MUT_NO_RETENTION: &str = "ref_mistral5_fit6_mut_no_retention";
+/// [`MUT_SHORTCUT_POST`] over the six-bit words.
+pub const SIX_MUT_SHORTCUT_POST: &str = "ref_mistral5_fit6_mut_shortcut_post";
+
 /// [`CUT`] over the stored BF16 words.
 pub const STORED_CUT: &str = "ref_mistral5_cut";
 /// [`REAL_SERVED`] over the stored words.
@@ -89,10 +111,16 @@ pub const STORED_MUT_SHORTCUT_POST: &str = "ref_mistral5_mut_shortcut_post";
 // trunk's fitted matrices, as [`DUMPER`]). A changed dumper writes new sets.
 pub const MTP_DUMPER: &str = "dump_taps-e527ff7436a7";
 
+/// The dumper of the [`SIX_MTP`] set.
+// PIN(2026-12-24): 6623b88c4b77a6ef2890655b62a4e65e407ebf265aa9d74be5fb4258d9535662, the first with `--weights e2m3`.
+pub const SIX_MTP_DUMPER: &str = "dump_taps-6623b88c4b77";
+
 /// The next-token block's taps over the whole model's trunk on the served path (p8, p64, p300): its output rows and logits at
 /// depths 1..=3 off the prompt's last row and the trunk's first id (`mtp.out.d<j>`, `mtp.logits.d<j>`, `mtp.draft_ids`), its
 /// prompt pass's output rows (`mtp.out_all`) and the trunk's first id (`trunk.first`).
 pub const MTP_SERVED: &str = "ref_mistral5_fit_mtp";
+/// [`MTP_SERVED`] over the six-bit words, the block's own among them.
+pub const SIX_MTP_SERVED: &str = "ref_mistral5_fit6_mtp";
 
 /// The cut's prompts, in the order the dump writes them.
 pub const PROMPTS: &[&str] = &["p8", "p64", "p300"];
@@ -119,6 +147,15 @@ pub static TAPS: Family = Family {
     runs: Some(cut),
     draft_runs: None,
     consumers: &["gate-gpu-mistral5-body"],
+};
+
+/// The cut's taps over the six-bit words, which the body gate's six arm compares whole.
+pub static SIX_TAPS: Family = Family {
+    name: "taps-mistral5-six",
+    sets: &[SIX_CUT, SIX_MUT_FIT_SCALE],
+    recipe: "bash tools/ref/mistral5/dump-six.sh",
+    build: Some(Build::Is(SIX_DUMPER)),
+    ..TAPS
 };
 
 /// The cut's taps over the stored words, which the body gate's stored arm compares whole.
@@ -150,6 +187,22 @@ pub static REAL: Family = Family {
     runs: Some(real),
     draft_runs: None,
     consumers: &["gate-gpu-mistral5-body", "gate-gpu-mistral5-real"],
+};
+
+/// [`REAL`] over the six-bit words: the two gates' six arms.
+pub static SIX_REAL: Family = Family {
+    name: "taps-mistral5-real-six",
+    sets: &[
+        SIX_REAL_SERVED,
+        SIX_ACTS_OFF,
+        SIX_MUT_GDP_STEPS1,
+        SIX_MUT_NIBBLE,
+        SIX_MUT_NO_RETENTION,
+        SIX_MUT_SHORTCUT_POST,
+    ],
+    recipe: "bash tools/ref/mistral5/dump-six.sh",
+    build: Some(Build::Is(SIX_DUMPER)),
+    ..REAL
 };
 
 /// [`REAL`] over the stored words: the two gates' stored arms.
@@ -240,8 +293,27 @@ pub static MTP: Family = Family {
     consumers: &["gate-gpu-mistral5-real"],
 };
 
+/// [`MTP`] over the six-bit words.
+pub static SIX_MTP: Family = Family {
+    name: "taps-mistral5-mtp-six",
+    sets: &[SIX_MTP_SERVED],
+    recipe: "bash tools/ref/mistral5/dump-six.sh",
+    build: Some(Build::Is(SIX_MTP_DUMPER)),
+    ..MTP
+};
+
 /// The architecture's families, in the order `refset-check` lists them.
-pub static FAMILIES: &[&Family] = &[&TAPS, &REAL, &STORED_TAPS, &STORED_REAL, &VISION_TAPS, &MTP];
+pub static FAMILIES: &[&Family] = &[
+    &TAPS,
+    &REAL,
+    &SIX_TAPS,
+    &SIX_REAL,
+    &STORED_TAPS,
+    &STORED_REAL,
+    &VISION_TAPS,
+    &MTP,
+    &SIX_MTP,
+];
 
 /// A tap set's `MANIFEST.tsv`, checked against its family.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -418,6 +490,11 @@ impl Prompt {
                 })
             })
             .collect()
+    }
+
+    /// The names of the prompt's tensors.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.st.names()
     }
 
     /// Whether the prompt holds the tensor `name`.

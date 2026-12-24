@@ -29,6 +29,8 @@ pub enum SiteTy {
     Nvfp4,
     /// bloomery's MXFP8 in its two planes, read on the f32 rows, narrow and wide.
     Mxfp8,
+    /// bloomery's MXFP6 in its planes of six-bit codes, read as MXFP8 is.
+    Mxfp6,
     /// bloomery's FP8_B128 in the same two planes, read as MXFP8 is.
     Fp8B128,
     /// BF16 in its words, read on the f32 rows, narrow and wide.
@@ -64,6 +66,7 @@ impl SiteTy {
         SiteTy::Fp8B128,
         SiteTy::Bf16,
         SiteTy::Iq4Xs,
+        SiteTy::Mxfp6,
     ];
 
     /// The family of a file tensor of type `ty`, the one that launches the
@@ -105,6 +108,7 @@ impl SiteTy {
             SiteTy::F32 => Some(SiteEntry::F32),
             SiteTy::Nvfp4 => Some(SiteEntry::Nvfp4),
             SiteTy::Mxfp8 => Some(SiteEntry::Mxfp8),
+            SiteTy::Mxfp6 => Some(SiteEntry::Mxfp6),
             SiteTy::Fp8B128 => Some(SiteEntry::Fp8B128),
             SiteTy::Bf16 => Some(SiteEntry::Bf16),
             SiteTy::Iq4Xs => Some(SiteEntry::Iq4xs),

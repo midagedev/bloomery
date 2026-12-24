@@ -2,11 +2,12 @@
 //! prompt pass ([`Body::enqueue_pass`]) and the sequence state, as a [`ChainBody`] the shared
 //! skeleton captures and replays.
 //!
-//! The load reads every tensor of the file or folder onto the card. The GDP projections, the
-//! latent projections, the indexer's key and weight projections, the embedding and the head stay
-//! in their stored BF16 words (`Bf16Raw`: two bytes a weight, which the BF16 site, embedding and
-//! head kernels read); the router's gate widens to the F32 its launch reads; the MXFP8 sites load
-//! in their planes; the routed MXFP4 stacks in the file's blocks, the common leg's form. Three
+//! The load reads every tensor of the file or folder onto the card, each matrix in the words the
+//! folder's map gives it (`model_hf::arch::mistral5`): MXFP6 or MXFP8 planes for the mixers' and
+//! attention's projections, the dense and shared feed-forward and, in six bits, the head; the
+//! stored BF16 words (`Bf16Raw`: two bytes a weight, which the BF16 site, embedding and head
+//! kernels read) for the embedding and what the map does not fit; the router's gate widens to the F32 its
+//! launch reads; the routed MXFP4 stacks in the file's blocks, the common leg's form. Three
 //! joins then stack the projections that read one input into one weight (`q | k | v | z | beta |
 //! decay` of a GDP block; `wq | wk | wv` and the indexer's `wk | weights_proj` of an attention
 //! block), so each is one launch; the joins move the rows, the resident bytes are unchanged.

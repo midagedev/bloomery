@@ -76,6 +76,7 @@ pub const OVERLAP: &str = "BLOOMERY_OVERLAP";
 pub const SCREEN: &str = "BLOOMERY_SCREEN";
 pub const SCHEMAJUMP: &str = "BLOOMERY_SCHEMAJUMP";
 pub const PREPARE_Q8: &str = "BLOOMERY_PREPARE_Q8";
+pub const MXFP6: &str = "BLOOMERY_MXFP6";
 pub const AUTOTUNE: &str = "BLOOMERY_AUTOTUNE";
 pub const INK2_DENSE: &str = "BLOOMERY_INK2_DENSE";
 pub const INK2_PASSES: &str = "BLOOMERY_INK2_PASSES";
@@ -1628,6 +1629,26 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               expert on the card, no residency machine, a card without the MXFP8 tile, too few \
               card experts to lend, no memory for its buffers) unset runs units and `on` is \
               refused by name.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: MXFP6,
+        class: Class::A,
+        kind: Kind::OnOff,
+        default: Unset::Means("`on` in a build whose card runs the W8A8 tile, else `off`"),
+        doc: "Mistral 5 from its checkpoint folder (`generate_mistral5`, the Mistral 5 seat of \
+              `bloomery-serve`): `on` holds the matrices every decode step reads (the \
+              delta-product and attention projections, the dense and shared feed-forward, the \
+              next-token block's and the output projection) as six-bit words, 25 bytes a 32 \
+              weights, fitted at the load from the folder's 16-bit values; `off` holds them as \
+              the eight-bit words, 33 bytes, and the output projection by the load's own rule. \
+              The two hold different values, so their bits differ. A folder whose params have \
+              no `quantization` section, a `.gguf` split, and the file `generate_mistral5` \
+              writes keep the words they have either way, and the start names a value that \
+              changed nothing.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

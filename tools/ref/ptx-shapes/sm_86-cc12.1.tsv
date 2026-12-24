@@ -451,6 +451,15 @@ generate_ds41   mxfp8_gemv_mcol_staged                   0           0
 generate_ds41   mxfp8_gemv_mcol_staged_wide              0           0
 generate_ds41   mxfp8_mma_gemm                           0           0
 generate_ds41   mxfp8_tile_gemm                          0           0
+# PIN(2026-12-24): the kernels over MXFP6 planes (mxfp6_*), new entries, at 0 spill bytes, measured by ptxas in a scan of generate_ds41 at sm_86, and at 0 JIT local bytes [derived: 32 to 208 registers of 255 there and no local array; the driver JIT has not read them at this capability].
+generate_ds41   mxfp6_gemv                               0           0
+generate_ds41   mxfp6_gemv_ids                           0           0
+generate_ds41   mxfp6_gemv_mcol                          0           0
+generate_ds41   mxfp6_gemv_mcol_staged                   0           0
+generate_ds41   mxfp6_gemv_mcol_staged_wide              0           0
+generate_ds41   mxfp6_mma_gemm                           0           0
+generate_ds41   mxfp6_tile_gemm                          0           0
+generate_ds41   mxfp6_unpack                             0           0
 generate_ds41   neox_append_k192                         0           0
 generate_ds41   neox_append_k192_ring                    0           0
 generate_ds41   norm_quant                               0           0

@@ -34,7 +34,7 @@ mod registry;
 use registry::REGISTRY;
 pub use registry::{
     AUTOTUNE, BULK_PROMPT, ELASTIC, INK2_DENSE, INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES,
-    INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES, INK2_PASSES_MAX, METAL_MX8, NL_WEIGHTS,
+    INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES, INK2_PASSES_MAX, METAL_MX8, MXFP6, NL_WEIGHTS,
     NL_WEIGHTS_MAX, NL_WEIGHTS_MIN, NL_WEIGHTS_PLACES, PASS_ATTN, PASS_JOIN, PASS_MLP, PASS_ROWS,
     PREPARE_Q8, PROJ_ACT, RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, ROUTE_CENSUS, ROUTE_MASK,
     ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX, ROUTE_RESIDENT_BONUS_PLACES, ROUTE_TOPK,
@@ -2058,6 +2058,17 @@ impl Levers {
             None => None,
             Some(Value::Flag(b)) => Some(b),
             ref v => panic!("{BULK_PROMPT} holds {v:?}, not a flag"),
+        }
+    }
+
+    /// `BLOOMERY_MXFP6`: a checkpoint folder's map fits the matrices of a decode step to six-bit
+    /// words where it can; `None` when unset, which is on where the build's card runs their tile.
+    #[must_use]
+    pub fn mxfp6(&self) -> Option<bool> {
+        match self.entry(MXFP6).value {
+            None => None,
+            Some(Value::Flag(b)) => Some(b),
+            ref v => panic!("{MXFP6} holds {v:?}, not a flag"),
         }
     }
 

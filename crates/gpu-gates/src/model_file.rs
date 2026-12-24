@@ -99,17 +99,89 @@ pub fn open_folder(path: &Path) -> Result<model_hf::folder::Opened, GateError> {
 }
 
 /// Whether this build's card runs FP8 products, which a folder's FP8 matrices are then kept for.
-#[cfg(all(feature = "checkpoint", feature = "gpu"))]
+#[cfg(all(feature = "hf", feature = "gpu"))]
 const FP8: bool = bloomery_gpu::NATIVE_FP4;
-#[cfg(all(feature = "checkpoint", not(feature = "gpu")))]
+#[cfg(all(feature = "hf", not(feature = "gpu")))]
 const FP8: bool = false;
+
+/// What a load on this build's card asks of a folder's map: the FP8 matrices kept where it runs
+/// their products, and the matrices of a decode step in six-bit words as `mxfp6` says
+/// (`BLOOMERY_MXFP6` as set), unset where it runs their tile.
+#[cfg(feature = "hf")]
+#[must_use]
+pub fn ask(mxfp6: Option<bool>) -> model_hf::folder::Ask {
+    model_hf::folder::Ask {
+        q8: false,
+        fp8: FP8,
+        six: mxfp6.unwrap_or(FP8),
+    }
+}
+
+/// Whether a load of tensors of `types` holds the matrices of a decode step in six-bit words ([`ask`]).
+#[cfg(feature = "hf")]
+#[must_use]
+pub fn six_held(types: impl IntoIterator<Item = gguf::GgmlType>) -> bool {
+    types.into_iter().any(|t| t == gguf::GgmlType::MXFP6)
+}
+
+/// The line a Mistral 5 start says of those words: the ones held (`six`, [`six_held`]) and why, from a checkpoint folder or
+/// (`folder` false) a `.gguf`, with `BLOOMERY_MXFP6` as set; a lever that changed nothing is named.
+#[cfg(feature = "hf")]
+#[must_use]
+pub fn step_words_line(six: bool, folder: bool, mxfp6: Option<bool>) -> String {
+    let lever = bloomery_levers::MXFP6;
+    let why = match (folder, mxfp6) {
+        (false, None) => IN_A_FILE.to_owned(),
+        (false, Some(set)) => not_applied(set, IN_A_FILE),
+        (true, Some(set)) if set == six => format!("{lever}={}", word(set)),
+        (true, Some(set)) => not_applied(set, NO_SECTION),
+        (true, None) if six => {
+            format!(
+                "the default where this build's card has the FP8 tile; {lever}=off holds eight-bit ones"
+            )
+        }
+        (true, None) if ask(None).six => NO_SECTION.to_owned(),
+        (true, None) => {
+            format!(
+                "the default where this build's card has no FP8 tile; {lever}=on holds six-bit ones"
+            )
+        }
+    };
+    let held = match (six, folder) {
+        (true, _) => "six-bit words (MXFP6)",
+        (false, true) => "eight-bit words (MXFP8)",
+        (false, false) => "the words of the file",
+    };
+    format!("the matrices of a decode step are held in {held}: {why}")
+}
+
+/// Why `BLOOMERY_MXFP6` changes nothing of a `.gguf`.
+#[cfg(feature = "hf")]
+const IN_A_FILE: &str = "a .gguf's words are the file's own";
+
+/// Why a folder's matrices stay eight-bit where six were asked (`model_hf::arch::mistral5`'s `for_six`).
+#[cfg(feature = "hf")]
+const NO_SECTION: &str = "this folder's params have no `quantization` section";
+
+#[cfg(feature = "hf")]
+fn word(set: bool) -> &'static str {
+    if set { "on" } else { "off" }
+}
+
+/// What a start says of `BLOOMERY_MXFP6` where the load's words do not follow it.
+#[cfg(feature = "hf")]
+#[must_use]
+pub fn not_applied(set: bool, why: &str) -> String {
+    format!(
+        "{}={} is not applied: {why}",
+        bloomery_levers::MXFP6,
+        word(set)
+    )
+}
 
 #[cfg(feature = "checkpoint")]
 fn read_folder(path: &Path) -> Result<model_hf::folder::Opened, GateError> {
-    let ask = model_hf::folder::Ask {
-        q8: false,
-        fp8: FP8,
-    };
+    let ask = ask(bloomery_levers::Levers::from_env()?.mxfp6());
     model_hf::folder::open_for(path, ask)
         .map_err(|e| format!("checkpoint folder {}: {e}", path.display()).into())
 }
@@ -285,6 +357,36 @@ mod tests {
             .map(|m| vec![("fixture.decision.type".to_owned(), m)])
             .unwrap_or_default();
         test_header(path, "fixture", keys)
+    }
+
+    /// The words line says which words are held and whose choice they are, and names a `BLOOMERY_MXFP6` that changed nothing:
+    /// `on` for a folder with no `quantization` section, either word for a `.gguf`. Mutant: a set lever read as followed.
+    #[cfg(feature = "hf")]
+    #[test]
+    fn a_words_lever_that_changed_nothing_is_named() {
+        use super::{ask, step_words_line};
+        for (six, set) in [(true, "on"), (false, "off")] {
+            let line = step_words_line(six, true, Some(six));
+            assert!(
+                line.contains(if six { "six-bit" } else { "eight-bit" }),
+                "{line}"
+            );
+            assert!(line.ends_with(&format!("BLOOMERY_MXFP6={set}")), "{line}");
+        }
+        let flash = step_words_line(false, true, Some(true));
+        assert!(
+            flash
+                .contains("eight-bit words (MXFP8): BLOOMERY_MXFP6=on is not applied: this folder"),
+            "{flash}"
+        );
+        for set in [true, false] {
+            let file = step_words_line(false, false, Some(set));
+            assert!(file.contains(" is not applied: a .gguf's words"), "{file}");
+        }
+        for (six, folder) in [(ask(None).six, true), (false, true), (false, false)] {
+            let line = step_words_line(six, folder, None);
+            assert!(!line.contains("not applied"), "{line}");
+        }
     }
 
     /// A path that is no model file is refused naming it, and a directory is a checkpoint folder:

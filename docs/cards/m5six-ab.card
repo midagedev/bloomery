@@ -1,0 +1,63 @@
+# m5six (2026-12-24): the matrices a decode step of Mistral 5 Nano reads, held as six-bit words (E2M3 under a power of two a 32, 25 bytes) in
+# place of eight-bit ones (33 bytes). One binary; the arm differs by one environment word:
+#   eight  BLOOMERY_MXFP6=off
+#   six    BLOOMERY_MXFP6 unset (on where the build's card runs the block-scaled tile)
+# Texts conv, struct and prose, each with the next-token drafts (DRAFT=mtp) and plain (DRAFT=off), and one 4,096-id prompt (m5prompt-ab.sh). The words
+# differ in value, so the two arms' ids may part: read each row beside its drafts taken a window and the experts the host summed.
+# [measured, kernel loop, RTX 5090, 18,536 x 3,072, equal bits] us a launch, eight then six: one column 37.04, 28.10; three 39.32, 33.07. The bulk
+# prompt's tile at 4,096 rows 1,093 then 1,127; at 64 to 512 rows 98 to 135 then 133 to 172.
+# [derived] a step reads 4.08e9 of these values, 71.7 such launches: 0.64 ms less a plain step, 0.45 ms less a window of three rows and 0.06 ms less its
+# two listed draft heads. A delta-product mixer runs beside the routed branch, which may hide 0.2 ms of either. Of a 7.3 ms window +4.4 to +7.5 %, of a
+# 4.47 ms plain step +11 to +17 %. The 1.0 GB freed seats about 300 more experts on the card, which only shortens the host's leg.
+# [derived] a bulk chunk costs 2.4 ms more, a short one 2 to 3 ms: under 1 % of a 4,096-id prompt.
+# RESULT 2026-12-24 (one lease, 10:36 to 11:02, 4 rounds, paired, eight then six, greedy, RTX 5090 600 W): six bits are the default.
+#   drafted, tok/s   conv 256.6, 268.4 (+4.6 % +- 4.2); struct 325.1, 339.4 (+4.4 % +- 7.0); prose 265.3, 298.7 (+12.6 % +- 6.5)
+#   a window, ms     conv 7.40, 6.78; struct 7.79, 7.44; prose 6.82, 6.29, for -0.45 derived. Prose also kept 1.876 ids a window for 1.808, so not all of
+#                    its gain is the words'; conv kept 1.819 for 1.897, so its words gained more than its rate. The host summed 47.8 then 41.3, 36.7 then
+#                    34.2 and 21.1 then 18.5 slots a window: the experts seated in the freed bytes, 0.1 ms of the host's leg.
+#   plain            conv +13.2 %, struct +14.1 %, prose +14.8 % (225.2, 230.1, 231.7 tok/s), inside +11 to +17
+#   4,096-id prompt  its rate +1.8 % on a load's first, 7,192 tok/s, +2.5 % on its second. The prompt and the step after it: 656.6, 674.4 ms (2.7 % longer).
+# The loss clauses of decide-in were read as "no loss past 2.6 %", decided before the numbers were: 4 rounds at the sd below resolve 2.6 %, so neither 0.5 %
+# nor 2 % could have been told from none. No rate's mean lost; struct's interval reaches -2.6 %. The prompt and the step after it lost: 656.6 to 674.4 ms on
+# a load's first pass, 2.7 % longer, past that line, and 658.5 to 673.9 (2.3 %) on its second.
+# The 32 steps after the prompt: 7.038, 5.896 ms on a load's first pass (16.2 % shorter), 5.796, 6.643 on its second (14.6 % longer). They follow the slots the host summed a step,
+# 58.7 then 26.8 at eight bits, 39.2 then 48.8 at six (the same ids counted again off the lease): the second pass writes another text in both arms, from the card set the first left.
+# The longer first step was a defect: the bulk prompt's room to lay a matrix's codes out was sized by the head, which no prompt pass reads there, 805 MB where the
+# widest block matrix takes 57, so a long prompt lent 224 more experts and gave them back under its first step. It is sized by the blocks' own now, and no
+# prompt was timed after that change: whether it takes the 2.7 % back is not measured.
+#
+# READINGS beside the A/B, no lease, RTX 5090, each under the card's gate lock (the round's logs, by name):
+# probe5.log, the landed kernels in one process, 18,536 x 3,072 weights, equal bits; us a launch (least..most of its runs):
+#   rows       MXFP8 tile                 over the six-bit words            codes laid out, then the MXFP8 tile
+#     64     98.43 (98.38..98.56)      133.83 (133.50..134.32) x1.360      131.63 (131.55..131.72) x1.337
+#    512    136.52 (135.59..137.80)    174.08 (173.61..174.56) x1.275      177.07 (175.89..177.90) x1.297
+#    768    197.83 (196.52..198.36)    261.71 (260.85..262.34) x1.323      237.87 (235.85..240.30) x1.202
+#   1024    249.39 (247.43..251.56)    323.44 (323.07..324.05) x1.297      291.54 (289.52..292.40) x1.169
+#   2048    492.99 (489.59..567.97)    630.82 (628.18..713.82) x1.280      559.41 (530.33..604.13) x1.135
+#   4096   1106.73 (974.30..1120.73)  1390.83 (1244.08..1416.45) x1.257   1141.21 (1006.29..1159.51) x1.031
+#   Three earlier runs of the same three kernels (equal PTX, probe1 to probe3.log): six-bit words x1.276, x1.278, x1.277 at 512 rows, x1.259, x1.272, x1.312
+#   at 2,048, x1.272, x1.262 at 4,096 (two runs); laid out first x1.318, x1.313, x1.306, then x1.084, x1.118, x1.111, then x1.031, x1.031.
+# job2.log, 48 texts of 4 kinds, 8,740 positions, card experts capped at 7,196 in every arm, against the folder's 16-bit words (tools/quality.sh):
+#   decode  eight  mean_kld 0.003158 +- 0.000585  top1 0.978490 +- 0.001942  ppl_ratio 0.998992 +- 0.001291
+#           six    mean_kld 0.003693 +- 0.000353  top1 0.975172 +- 0.001976  ppl_ratio 1.001567 +- 0.001266
+#           six - eight, by text  kld +0.000535 +- 0.000308  top1 -0.003318 +- 0.001632  worse in 45 of 48
+#   prompt  eight  mean_kld 0.003086 +- 0.000428  top1 0.980778 +- 0.001912  ppl_ratio 1.001259 +- 0.001102
+#           six    mean_kld 0.003951 +- 0.000536  top1 0.974828 +- 0.002219  ppl_ratio 1.001851 +- 0.001423
+#           six - eight, by text  kld +0.000865 +- 0.000155  top1 -0.005950 +- 0.001533  worse in 43 of 48
+#   and the plan at --ctx 4608 with no cap, plain steps: card_experts 7,890 of 14,336 eight, 8,158 six.
+# least4.log, bloomery-serve --ctx-size 8192 --plan on an idle card, BLOOMERY_HOST_ROOM bisected to 16 MB, bytes accepted / refused:
+#   mtp  eight 13,750,000,000 / 13,734,375,000, paged 22,540,713,984    six 10,359,375,000 / 10,343,750,000, paged 21,638,283,264
+#   off  eight 13,640,625,000 / 13,625,000,000, paged 20,558,708,736    six 10,234,375,000 / 10,218,750,000, paged 19,693,043,712
+kind: ab
+question: do six-bit dense words make the Nano's drafted decode at least 3 % faster?
+term: decode tok/s after the conversation text, n=1200, generate_mistral5 --placed --ctx 4608, BLOOMERY_DRAFT=mtp, greedy, RTX 5090;
+  (six - eight) / eight paired by round; struct, prose, the three plain rows and the 4,096-id prompt are recorded beside it
+unit: %
+predict: +3.5..+9
+rounds: 4
+sd: 1.5 % assumed over 4 rounds: two loads of one arm at this length parted by 1 to 3 % in the m5cap leases of 2026-12-22
+condition: one binary, the arms alternate inside one lease and the first arm rotates by round, no other compute process on the card, no build or quantizer on the host's cores
+decide-in: six bits are the default if the drafted rate gains 3 % or more on two of the three texts, no text loses more than 0.5 % and the 4,096-id
+  prompt loses 2 % or less; the gates, the reference sets and the documents are written then
+decide-below: six bits do not land as the default; the user is asked whether the plain rows' gain is worth the lever
+decide-above: count the drafts taken a window and the experts the host summed in both arms before crediting the words

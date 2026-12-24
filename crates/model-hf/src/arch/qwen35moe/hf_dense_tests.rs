@@ -854,8 +854,8 @@ fn for_a_card_with_fp8_products(dir: &std::path::Path, plain: &gguf::Split) {
     use model::part::{Source, Take};
 
     let ask = folder::Ask {
-        q8: false,
         fp8: true,
+        ..folder::Ask::default()
     };
     let opened = folder::open_for(dir, ask).unwrap_or_else(|e| panic!("{e}"));
     let kept = [

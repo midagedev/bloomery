@@ -3300,8 +3300,11 @@ impl Mtp38 {
                 Some(ids) => gpu.q8f32().enqueue_mxfp8_gemv_ids(
                     stream,
                     Mxfp8GemvIdsArgs {
-                        qs,
-                        e,
+                        w: E4m3Weight {
+                            qs,
+                            e,
+                            scales: E4m3Scales::Mxfp8,
+                        },
                         ids,
                         rows,
                         x: &a.head_x,

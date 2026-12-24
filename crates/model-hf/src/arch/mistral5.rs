@@ -36,6 +36,13 @@
 //!   8,740 text positions on the card, a KL divergence of 0.0029 +- 0.0003 from the stored words,
 //!   the same first token at 98.2 % and a perplexity ratio of 0.9995 (2026-12-22). [`Stored`] is
 //!   the map without it.
+//! - **Six-bit words.** A load whose card reads them ([`crate::folder::Ask::six`]) holds the
+//!   matrices of the two rows above and the output projection as MXFP6 ([`Plain::Mxfp6`]), 25
+//!   bytes a 32 weights, each fitted from the folder's BF16 values: the `qscale_weight` of an
+//!   FP8-trained one belongs to E4M3's grid and is not read. Of the two released folders the one
+//!   with a `quantization` section alone. The same 8,740 positions: a KL divergence of 0.0037 +-
+//!   0.0004 from the stored words, the same first token at 97.5 % and a perplexity ratio of 1.0016
+//!   (2026-12-24), where MXFP8 beside it read 0.0032 +- 0.0006, 97.8 % and 0.9990.
 //! - The vision tower and the patch merger and adapter are skipped with the reason (the image
 //!   path is its own round); the next-token block is carried as `blk.{trunk}` with the `nextn.*`
 //!   stems; `tekken.json` has no reader yet (the tokenizer's round).
@@ -245,29 +252,42 @@ const CONVERTED: &Fields = &[("PackMxfp4RoutedExperts", Need("[true]"))];
 enum How {
     /// A big matrix: Q8_0 where the rewrite is asked, else its stored BF16.
     Matrix,
-    /// A BF16 matrix every token reads, written as MXFP8 ([`Plain::Mxfp8`]): 33 bytes a 32 weights
-    /// for 64. [`Stored`] keeps its words.
+    /// The output projection: a [`How::Matrix`], MXFP6 under [`Words::Six`].
+    Head,
+    /// A BF16 matrix every token reads, in the words the load holds such matrices in ([`Words`]).
     Fit,
     /// A matrix kept BF16 whatever the rewrite: a router, an indexer's key or weights projection,
     /// which the rewrite's rounding would move.
     Bf16,
     /// A vector, a norm, a convolution or a logit: F32.
     F32,
-    /// A BF16 matrix with an F32 `qscale_weight`, written MXFP8 ([`Use::Mxfp8Scaled`]); in a folder
-    /// whose params have no `quantization` section it has no scale and is a [`How::Fit`].
+    /// A BF16 matrix with an F32 `qscale_weight`, written MXFP8 ([`Use::Mxfp8Scaled`]), or fitted
+    /// from its master values under [`Words::Six`]; in a folder whose params have no `quantization`
+    /// section it has no scale and is a [`How::Fit`].
     Scaled,
 }
 
+/// The words a load holds the matrices of every step in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Words {
+    /// The folder's own BF16 for a [`How::Fit`] ([`Stored`]).
+    Stored,
+    /// MXFP8: 33 bytes a 32 weights for BF16's 64.
+    Eight,
+    /// MXFP6, 25 bytes, for the output projection too.
+    Six,
+}
+
 impl How {
-    /// The role, a fitted matrix's words kept under `stored`.
-    fn role(self, stored: bool) -> Use {
-        match self {
-            How::Matrix => Use::Matrix(Plain::Q8_0),
-            How::Fit if stored => Use::Matrix(Plain::Bf16),
-            How::Fit => Use::Matrix(Plain::Mxfp8),
-            How::Bf16 => Use::Matrix(Plain::Bf16),
-            How::F32 => Use::Matrix(Plain::F32),
-            How::Scaled => Use::Mxfp8Scaled,
+    /// The role under `words`.
+    fn role(self, words: Words) -> Use {
+        match (self, words) {
+            (How::Head | How::Fit | How::Scaled, Words::Six) => Use::Matrix(Plain::Mxfp6),
+            (How::Matrix | How::Head, _) => Use::Matrix(Plain::Q8_0),
+            (How::Bf16, _) | (How::Fit, Words::Stored) => Use::Matrix(Plain::Bf16),
+            (How::Fit, Words::Eight) => Use::Matrix(Plain::Mxfp8),
+            (How::F32, _) => Use::Matrix(Plain::F32),
+            (How::Scaled, _) => Use::Mxfp8Scaled,
         }
     }
 }
@@ -456,8 +476,7 @@ pub struct Checkpoint {
     vocab: VocabSpec,
     /// The header's model keys by suffix, under the architecture's name.
     keys: Vec<(String, Value)>,
-    /// Every BF16 matrix keeps its stored words ([`Stored`]).
-    stored: bool,
+    words: Words,
     /// The params have a `quantization` section: the FP8-trained matrices ([`How::Scaled`]) carry
     /// their scales.
     scaled: bool,
@@ -713,9 +732,18 @@ impl FolderMap for Checkpoint {
             hp,
             vocab,
             keys,
-            stored: false,
+            words: Words::Eight,
             scaled,
         })
+    }
+
+    /// Six-bit words for the folder whose params have a `quantization` section, the one their loss
+    /// is measured on; another keeps its eight.
+    fn for_six(self) -> Self {
+        Checkpoint {
+            words: if self.scaled { Words::Six } else { self.words },
+            ..self
+        }
     }
 
     fn architecture(&self) -> &'static str {
@@ -767,7 +795,7 @@ impl FolderMap for Checkpoint {
                     }
                     let mapped = Mapped {
                         sources: vec![name.to_string()],
-                        role: how.role(self.stored),
+                        role: how.role(self.words),
                         steps: vec![],
                         dims,
                         origin,
@@ -873,7 +901,7 @@ impl FolderMap for Stored {
 
     fn parse(config: &Json) -> Result<Self, Error> {
         Ok(Stored(Checkpoint {
-            stored: true,
+            words: Words::Stored,
             ..Checkpoint::parse(config)?
         }))
     }
@@ -939,7 +967,7 @@ impl Checkpoint {
                     Origin::File(GgmlType::BF16),
                 ));
             }
-            "output.weight" => return Ok(model(names::output(), How::Matrix, Origin::Made)),
+            "output.weight" => return Ok(model(names::output(), How::Head, Origin::Made)),
             "norm.weight" => return Ok(model(names::output_norm(), How::F32, Origin::Made)),
             "wide_residual_readout.read_logit" => {
                 return Ok(model(names::output_conn_read(), How::F32, Origin::Made));

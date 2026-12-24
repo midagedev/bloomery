@@ -11,7 +11,8 @@
 # A load runs the prompt twice with a reset between (`--again`): cold is a load's first prompt, warm its second, and the two are
 # never averaged together. The prompt's rate is the binary's own wall from the call to its first id; "prompt and first step"
 # ends with the second id, so it holds what the prompt left for the step to wait for (a bulk prompt's give-back). Every load's ids are
-# hashed: arms whose ids differ are named. An arm that fails or prints no rate ends the run with its last lines and exit 1; the
+# hashed: arms whose ids differ are named, and each load says whether its second pass gave the first's. The steps after a prompt
+# are the experts' moves as much as the kernels', so each pass's residency and host counts stand under its rates. An arm that fails or prints no rate ends the run with its last lines and exit 1; the
 # first arm is the base of the paired ratios.
 set -uo pipefail
 [ $# -ge 3 ] || { echo "usage: m5prompt-ab.sh <model> <ids file> <label=[NAME=value ...]binary>..." >&2; exit 64; }
@@ -50,14 +51,15 @@ for r in $(seq 0 $((rounds - 1))); do
       wtg=$(sed -n 's/^again: .* steps in .* ms (\([0-9.]*\) tok\/s.*/\1/p' "$log")
       thru=$(sed -n 's/^through: .* \([0-9.]*\) ms$/\1/p' "$log")
       wthru=$(sed -n 's/^again: .* through the first step \([0-9.]*\) ms.*/\1/p' "$log")
+      same=$(sed -n 's/^again: .*same ids: \([a-z]*\)).*/\1/p' "$log")
       if [ $rc -ne 0 ] || [ -z "$pp" ] || [ -z "$tg" ] || [ -z "$wpp" ] || [ -z "$wtg" ] || [ -z "$thru" ] || [ -z "$wthru" ]; then
         echo "m5prompt-ab: arm $label at $len failed (rc $rc)"
         tail -15 "$log"
         exit 1
       fi
       sum=$(grep '^step [0-9]' "$log" | head -"$n" | sha256sum | cut -c1-8)
-      echo "round $r n=$len $label cold pp $pp tg $tg thru $thru ms | warm pp $wpp tg $wtg thru $wthru ms | ids $sum"
-      grep '^bulk: \|^again bulk: ' "$log"
+      echo "round $r n=$len $label cold pp $pp tg $tg thru $thru ms | warm pp $wpp tg $wtg thru $wthru ms | ids $sum, warm the same: ${same:-?}"
+      grep -E '^(again )?(bulk|residency|host a step): ' "$log"
       echo "$len $label $r $pp $tg $sum $wpp $wtg $thru $wthru" >> "$out/rates"
     done
   done

@@ -772,7 +772,8 @@ fn mutants<'s>(
 /// A load with half the experts on the host that drafts with the folder's next-token block: its greedy windows against
 /// its plain walk, then its one-id steps against the host's (`singles`).
 fn placed(ck: &mut Checks, dir: &Path, ids: &[u32], singles: &[One]) -> Result<(), GateError> {
-    let block = draft_source(dir)?.ok_or("the Flash fixture holds no next-token block")?;
+    let block =
+        draft_source(dir, Ask::default())?.ok_or("the Flash fixture holds no next-token block")?;
     let side = open(dir)?;
     let hp = Hparams::read(&side.header).map_err(|e| format!("{NAME}: header: {e}"))?;
     let mut inputs = plan_inputs_drafted(&side.header, CAP, DRAFT_K + 1)?;

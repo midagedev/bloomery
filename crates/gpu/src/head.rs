@@ -167,9 +167,9 @@ fn head_out_w(w: &Weights) -> Result<(OutW<'_>, usize), GpuError> {
         },
         Some(DevWeight::Q8_0 { qs, d, k }) => Ok((OutW::Q8_0 { qs, d }, *k)),
         Some(DevWeight::Bf16 { w, k }) => Ok((OutW::Bf16(w), *k)),
-        Some(DevWeight::Mxfp8 { k, .. } | DevWeight::Fp8B128 { k, .. }) => {
-            Ok((OutW::E4m3(w.e4m3("head_out_w", HEAD_TENSOR)?), *k))
-        }
+        Some(
+            DevWeight::Mxfp8 { k, .. } | DevWeight::Mxfp6 { k, .. } | DevWeight::Fp8B128 { k, .. },
+        ) => Ok((OutW::E4m3(w.e4m3("head_out_w", HEAD_TENSOR)?), *k)),
         Some(DevWeight::Nvfp4 { qs, k, .. }) => {
             let form = site::reads_at(SiteTy::Nvfp4, *k);
             Ok((

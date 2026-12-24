@@ -169,6 +169,16 @@ impl Checkpoint {
         &self.made
     }
 
+    /// The name of the tensor made of the checkpoint tensor `source` alone, `None` where none is or it is
+    /// one of several.
+    #[must_use]
+    pub fn made_of(&self, source: &str) -> Option<&str> {
+        self.made
+            .iter()
+            .find(|(_, m)| matches!(m.sources.as_slice(), [one] if one == source))
+            .map(|(name, _)| name.as_str())
+    }
+
     /// The tensors no folder tensor holds, by name.
     #[cfg(test)]
     pub(crate) fn constants(&self) -> &BTreeMap<String, Constant> {
@@ -457,8 +467,11 @@ impl Source for Checkpoint {
                 | hf::quant_config::Format::F16
                 | hf::quant_config::Format::F32
         );
+        // A plain matrix fitted to MXFP6 is widened a step a thread (`modelopt::FIT_SCRATCH`).
+        let fitted = plain && m.role == Use::Matrix(Plain::Mxfp6) && !cut && m.step.is_none();
         // One BF16 matrix read whole is copied as stored (`modelopt::normalize`): no values widen.
         let widened = plain
+            && !fitted
             && !(matches!(format, hf::quant_config::Format::Bf16)
                 && m.role == Use::Matrix(Plain::Bf16)
                 && m.sources.len() == 1
@@ -498,7 +511,12 @@ impl Source for Checkpoint {
         // Direct inputs, or growing cut buffers; decoded companion words and widened plain
         // values coexist with them. A step may shrink the tensor, so its pre-step output is
         // bounded from the stored bytes too. Output capacity can grow to twice its length.
-        let mut bytes = direct;
+        let mut bytes = direct
+            + if fitted {
+                modelopt::FIT_SCRATCH as u64
+            } else {
+                0
+            };
         for n in stored(&placed) {
             let companion = !m.sources.iter().any(|source| source == n);
             let factor = if cut { 2u64 } else { 1 }
@@ -1967,6 +1985,47 @@ pub(crate) mod tests {
             assert!(read_bytes >= held, "{format}: {read_bytes} < {held}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    /// A BF16 matrix fitted to MXFP6 holds its stored copy, its words and the fit's scratch, and its
+    /// read bytes count no widened matrix: the output projection is the largest part of a load, and
+    /// its read bytes are what the least host room is counted from.
+    ///
+    /// FAIL-first: under the widened rule the read bytes are 25,907,208, past the bound of 14,680,064.
+    #[test]
+    fn a_six_bit_fits_read_bytes_widen_no_whole_matrix() {
+        let dir = temp_dir("read-peak-six");
+        let (rows, k) = (512, 4096);
+        let stored = bytes(rows * k * 2, |i| if i % 2 == 0 { i as u8 } else { 0x3f });
+        let shape = [rows, k];
+        let file = safetensors::write(&[("m.w", "BF16", &shape, &stored)]);
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+        let index = serde_json::json!({ "weight_map": { "m.w": "model.safetensors" } });
+        std::fs::write(dir.join(Folder::INDEX), index.to_string()).unwrap();
+        let placed = Placed {
+            format: Format::Bf16,
+            companions: vec![],
+        };
+        let plan = Plan {
+            placed: BTreeMap::from([("m.w".to_string(), placed)]),
+            ..Plan::default()
+        };
+        let made = Made {
+            sources: vec!["m.w".into()],
+            role: Use::Matrix(Plain::Mxfp6),
+            dims: vec![k as u64, rows as u64],
+            step: None,
+        };
+        let made = BTreeMap::from([("m.weight".to_string(), made)]);
+        let c = Checkpoint::new(Folder::open(&dir).unwrap(), plan, made).unwrap();
+        let planned = c.plan(|_, _, _| Ok::<_, String>(Take::Whole)).unwrap();
+        let read_bytes = c.read_bytes(&planned[0]).unwrap();
+        let (held, part) = peak(|| c.read(&planned[0]).unwrap());
+        assert_eq!(part.spans().concat().len(), rows * k / 512 * 400);
+        assert!(read_bytes >= held, "{read_bytes} < {held}");
+        let bound = 7 * stored.len() as u64 / 2;
+        assert!(read_bytes <= bound, "{read_bytes} > {bound}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

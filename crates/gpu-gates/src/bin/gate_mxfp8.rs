@@ -103,6 +103,13 @@
 //! an entry that names a way its signature does not race is timed again and
 //! every other read (`bad_entry`).
 //!
+//! MXFP6 (`GgmlType::MXFP6`, MXFP8's values with codes of six bits, three words for four): every
+//! kernel that reads its planes (`six`: the gemv at one to eight columns in both layouts, the
+//! listed rows, the exact tile, and where the card runs them the BF16-operand MMA and the bulk
+//! W8A8 product, its codes read as they lie and laid out first) gives bit for bit what its MXFP8 twin gives over the same codes and scales. The
+//! planes with each fourth word's bits of the last plane taken from the one before must read
+//! unequal in every one (`failfirst_six_crossed`).
+//!
 //! And the load's refusals, each naming the tensor: an MXFP8 scale byte 0xFF
 //! (E8M0's NaN), a value byte 0x7F (E4M3's NaN) of either type, an FP8_B128
 //! scale that is not finite, and an FP8_B128 scale a value times leaves f32's
@@ -143,7 +150,9 @@ fn main() -> std::process::ExitCode {
 mod gate {
     use crate::dense_file::{by_name, check, columns, decl, host_rows, mma_neighbours, q8_0_bytes};
     use bloomery_gpu::autotune::{self, Mcol, Tuned};
-    use bloomery_gpu::gemm::{Gemm32Kernels, GemmInput, GemmKernels, GemmRoute};
+    use bloomery_gpu::gemm::{
+        BulkForm, BulkKernels, Gemm32Kernels, GemmInput, GemmKernels, GemmRoute,
+    };
     use bloomery_gpu::head::{Head, HeadNorm};
     use bloomery_gpu::host::costs::{Source, Store};
     use bloomery_gpu::q8f32::{
@@ -571,7 +580,158 @@ mod gate {
         ok &= normalized_head(gpu, dir)?;
         ok &= row_scales(gpu, dir)?;
         ok &= autotune_case(gpu, &split, dir)?;
+        for (rows, k) in SIX {
+            ok &= six_case(gpu, &g32, (rows, k))?;
+        }
         Ok(ok)
+    }
+
+    /// The six-bit planes' matrices, `(rows, k)`: rows that leave the last block of eight partly
+    /// empty, of one group of 512 values and of six.
+    const SIX: [(usize, usize); 2] = [(1001, 3072), (77, 512)];
+
+    /// Every kernel that reads MXFP6 planes against its MXFP8 twin over the same codes and scales
+    /// (module doc, `six`).
+    fn six_case(
+        gpu: &Gpu,
+        g32: &Gemm32Kernels,
+        (rows, k): (usize, usize),
+    ) -> Result<bool, GateError> {
+        let st = gpu.stream();
+        let mut rng = GateRng(0x5eed_0870 + k as u64);
+        let mut word = |of: &mut dyn FnMut(&mut GateRng) -> u8| {
+            u32::from_le_bytes(std::array::from_fn(|_| of(&mut rng)))
+        };
+        // Every E2M3 code: a sign and five magnitude bits.
+        let mut code = |r: &mut GateRng| ((r.below(2) as u8) << 7) | r.below(32) as u8;
+        let codes: Vec<u32> = (0..rows * k / 4).map(|_| word(&mut code)).collect();
+        let mut scale = |r: &mut GateRng| 112 + r.below(25) as u8;
+        let scales: Vec<u32> = (0..rows * k / 128).map(|_| word(&mut scale)).collect();
+        let packed: Vec<u32> = codes
+            .as_chunks::<128>()
+            .0
+            .iter()
+            .flat_map(|g| gguf::quant::mxfp6_pack(g).expect("codes of six bits"))
+            .collect();
+        // The planes a kernel would read that takes a fourth word's bits of plane C from plane B.
+        const TOP: u32 = 0x6060_6060;
+        let mut crossed = packed.clone();
+        for group in crossed.as_chunks_mut::<96>().0 {
+            for i in 0..32 {
+                group[64 + i] = group[64 + i] & !TOP | group[32 + i] & TOP;
+            }
+        }
+        let e = DeviceTensor::upload(st, &scales, rows, k / 128)?;
+        let eight = DeviceTensor::upload(st, &codes, rows, k / 4)?;
+        let six = DeviceTensor::upload(st, &packed, rows, k / 16 * 3)?;
+        let crossed = DeviceTensor::upload(st, &crossed, rows, k / 16 * 3)?;
+        let of = |qs, scales| E4m3Weight { qs, e: &e, scales };
+        let eight = of(&eight, E4m3Scales::Mxfp8);
+        let six = of(&six, E4m3Scales::Mxfp6);
+        let crossed = of(&crossed, E4m3Scales::Mxfp6);
+        let (_, x, _) = columns(gpu, (WIDE, k, rows), 0x5eed_0871, 1.0)?;
+        let ids: Vec<u32> = (0..rows as u32).rev().step_by(3).collect();
+        let listed = ids.len();
+        let ids = DeviceBuffer::from_host(st, &ids)?;
+        let form = match BulkKernels::load(gpu.context())? {
+            None => None,
+            Some(bulk) => {
+                let mut form = BulkForm::new(st, WIDE, k)?;
+                bulk.enqueue_form(st, &x, WIDE, &mut form, gpu.unlabelled_sink())?;
+                Some(form)
+            }
+        };
+        type Launch<'a> =
+            Box<dyn Fn(E4m3Weight<'_>, &mut DeviceBuffer<f32>) -> Result<(), GpuError> + 'a>;
+        let (x, ids) = (&x, &ids);
+        let mut launches: Vec<(String, usize, Launch<'_>)> = Vec::new();
+        for m in [1usize, 2, 3, 4, 5, 6, 8] {
+            for out in [GemvOut::TokenMajor, GemvOut::RowMajor] {
+                let go = move |w: E4m3Weight<'_>, y: &mut DeviceBuffer<f32>| {
+                    gpu.q8f32()
+                        .enqueue_e4m3_gemv(st, E4m3GemvArgs { w, x, m, out, y })
+                };
+                launches.push((format!("gemv m={m} out={out:?}"), m * rows, Box::new(go)));
+            }
+        }
+        for m in [1usize, 4, 8] {
+            let go = move |w: E4m3Weight<'_>, y: &mut DeviceBuffer<f32>| {
+                let rows = listed;
+                gpu.q8f32().enqueue_mxfp8_gemv_ids(
+                    st,
+                    Mxfp8GemvIdsArgs {
+                        w,
+                        ids,
+                        rows,
+                        x,
+                        m,
+                        y,
+                    },
+                    gpu.unlabelled_sink(),
+                )
+            };
+            launches.push((format!("ids m={m} rows={listed}"), m * listed, Box::new(go)));
+        }
+        launches.push((
+            format!("tile n={WIDE}"),
+            WIDE * rows,
+            Box::new(move |w, y| g32.enqueue_e4m3_tile(st, w, x, WIDE, y)),
+        ));
+        if bloomery_gpu::dense_mma(gpu.context())? {
+            launches.push((
+                format!("mma n={WIDE}"),
+                WIDE * rows,
+                Box::new(move |w, y| g32.enqueue_e4m3_mma(st, w, x, WIDE, y)),
+            ));
+        }
+        if let Some(form) = &form {
+            launches.push((
+                format!("w8a8 n={WIDE}"),
+                WIDE * rows,
+                Box::new(move |w, y| g32.enqueue_mxfp8_w8a8_bulk(st, w, (x, form), WIDE, y)),
+            ));
+            // The six-bit codes laid out a byte a value first, then the same product.
+            let go = move |w: E4m3Weight<'_>, y: &mut DeviceBuffer<f32>| {
+                if w.scales == E4m3Scales::Mxfp8 {
+                    return g32.enqueue_mxfp8_w8a8_bulk(st, w, (x, form), WIDE, y);
+                }
+                let mut plane = DeviceBuffer::zeroed(st, rows * k / 4)?;
+                let at = (st, gpu.q8f32());
+                g32.enqueue_mxfp6_w8a8_unpacked(at, w, &mut plane, (x, form), WIDE, y)
+            };
+            launches.push((format!("w8a8 unpacked n={WIDE}"), WIDE * rows, Box::new(go)));
+        }
+        gpu.clear_fault()?;
+        let mut ok = true;
+        for (what, len, go) in &launches {
+            let read = |w: E4m3Weight<'_>| -> Result<Vec<u32>, GateError> {
+                let mut y = DeviceBuffer::from_host(st, &vec![f32::NAN; *len])?;
+                go(w, &mut y)?;
+                let y = y.to_host_vec(st)?;
+                Ok(y.into_iter().map(f32::to_bits).collect())
+            };
+            let want = read(eight)?;
+            let apart = |got: Vec<u32>| got.iter().zip(&want).filter(|(g, w)| g != w).count();
+            let written = want.iter().all(|v| f32::from_bits(*v).is_finite());
+            let (same, off) = (apart(read(six)?), apart(read(crossed)?));
+            let pass = written && same == 0;
+            println!(
+                "mxfp6 clause=six rows={rows} k={k} {what} differ={same} of {len} written={written} {}",
+                verdict(pass)
+            );
+            let red = off > len / 2;
+            println!(
+                "mxfp6 clause=failfirst_six_crossed rows={rows} k={k} {what} differ={off} of {len} {}",
+                verdict(red)
+            );
+            ok &= pass && red;
+        }
+        let fault = gpu.take_fault()?;
+        println!(
+            "mxfp6 clause=six.fault rows={rows} k={k} fault={fault:?} {}",
+            verdict(fault.is_none())
+        );
+        Ok(ok && fault.is_none())
     }
 
     /// The picker over this file's MXFP8 weights (`autotune::tune`) on a
@@ -1099,8 +1259,7 @@ mod gate {
         gpu.q8f32().enqueue_mxfp8_gemv_ids(
             stream,
             Mxfp8GemvIdsArgs {
-                qs: w.qs,
-                e: w.e,
+                w,
                 ids: &ids_dev,
                 rows: ids.len(),
                 x,
@@ -1114,8 +1273,7 @@ mod gate {
             gpu.q8f32().enqueue_mxfp8_gemv_ids(
                 stream,
                 Mxfp8GemvIdsArgs {
-                    qs: w.qs,
-                    e: w.e,
+                    w,
                     ids: &ids_dev,
                     rows: ids.len(),
                     x,

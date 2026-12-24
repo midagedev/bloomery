@@ -1,7 +1,7 @@
 //! The one splitter of a file tensor's records into the two planes a card
 //! kernel reads.
 //!
-//! Five file formats (Q8_0, NVFP4, MXFP4, MXFP8, FP8_B128) store a tensor as
+//! Six file formats (Q8_0, NVFP4, MXFP4, MXFP8, MXFP6, FP8_B128) store a tensor as
 //! records of `sub` blocks, each block its `head` scale bytes and then its
 //! `code` value bytes. The card layout keeps the two apart: a plane of the
 //! codes in record order and a plane of the scale bytes in record order, each
@@ -10,7 +10,7 @@
 //! ([`Format::head_align`]). The split is a byte
 //! de-interleave with a validity check, never arithmetic, and [`Format`] names
 //! the record: [`split_rows`] is the one routine that does it, over whole rows,
-//! in 32 to 128 byte moves per block the compiler keeps as vector loads and
+//! in 32 to 384 byte moves per block the compiler keeps as vector loads and
 //! stores. The two callers differ in where the planes go: [`split_vecs`] into
 //! two host vectors (a host packing for a caller with no ring), and
 //! [`fill_piece`] into one upload slot's two regions, so the load's bytes are
@@ -20,7 +20,7 @@
 use crate::GpuError;
 use crate::mxfp4::{Fp4, Mxfp4, Nvfp4};
 use crate::upload::{TEAM_MIN, pool_map};
-use gguf::quant::{check_fp8_b128, check_mxfp8};
+use gguf::quant::{check_fp8_b128, check_mxfp6, check_mxfp8};
 
 /// A file format's record and its two planes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +34,8 @@ pub enum Format {
     /// 33 bytes: the E8M0 scale byte, 32 codes (32 values). A row's scale
     /// plane is its blocks' bytes padded to whole words, `ceil(k / 128)` words.
     Mxfp8,
+    /// 400 bytes: 16 E8M0 scale bytes, 96 words of codes (512 values).
+    Mxfp6,
     /// 132 bytes: the f32 block scale, 128 codes.
     Fp8B128,
 }
@@ -46,6 +48,7 @@ impl Format {
             Format::Nvfp4 => (1, 4, 32),
             Format::Mxfp4 => (1, 1, 16),
             Format::Mxfp8 => (1, 1, 32),
+            Format::Mxfp6 => (1, 16, 384),
             Format::Fp8B128 => (1, 4, 128),
         }
     }
@@ -58,7 +61,7 @@ impl Format {
     pub const fn head_align(self) -> usize {
         match self {
             Format::Mxfp8 => 4,
-            Format::Q8_0 | Format::Nvfp4 | Format::Mxfp4 | Format::Fp8B128 => 1,
+            Format::Q8_0 | Format::Nvfp4 | Format::Mxfp4 | Format::Mxfp6 | Format::Fp8B128 => 1,
         }
     }
 
@@ -129,6 +132,7 @@ fn check_row(format: Format, row: usize, bytes: &[u8]) -> Result<(), String> {
         Format::Nvfp4 => fp4_scales::<Nvfp4>(row, bytes),
         Format::Mxfp4 => fp4_scales::<Mxfp4>(row, bytes),
         Format::Mxfp8 => check_mxfp8(bytes).map_err(|why| format!("row {row}: {why}")),
+        Format::Mxfp6 => check_mxfp6(bytes).map_err(|why| format!("row {row}: {why}")),
         Format::Fp8B128 => check_fp8_b128(bytes).map_err(|why| format!("row {row}: {why}")),
     }
 }
@@ -190,6 +194,7 @@ pub(crate) fn split_rows(
             Format::Nvfp4 => deinterleave::<1, 4, 32>(file, c, h),
             Format::Mxfp4 => deinterleave::<1, 1, 16>(file, c, h),
             Format::Mxfp8 => deinterleave::<1, 1, 32>(file, c, h),
+            Format::Mxfp6 => deinterleave::<1, 16, 384>(file, c, h),
             Format::Fp8B128 => deinterleave::<1, 4, 128>(file, c, h),
         }
         h[held..].fill(0);
@@ -533,6 +538,7 @@ mod tests {
                     }
                 }
                 Format::Mxfp4 => h[0] = 2 + h[0] % 200,
+                Format::Mxfp6 => h.iter_mut().for_each(|b| *b = 100 + *b % 20),
                 Format::Mxfp8 | Format::Fp8B128 => {
                     if format == Format::Mxfp8 {
                         h[0] = 100 + h[0] % 20;
@@ -585,6 +591,12 @@ mod tests {
                     let (head, codes) = blk.split_at(scales);
                     e.extend_from_slice(head);
                     qs.extend(le(codes));
+                }
+            }
+            Format::Mxfp6 => {
+                for blk in src.as_chunks::<400>().0 {
+                    e.extend_from_slice(&blk[..16]);
+                    qs.extend(le(&blk[16..]));
                 }
             }
             Format::Mxfp8 => {
@@ -656,6 +668,8 @@ mod tests {
             (Format::Mxfp8, 32, 2500),
             (Format::Mxfp8, 18, 2500),
             (Format::Mxfp8, 1, 7),
+            (Format::Mxfp6, 6, 2500),
+            (Format::Mxfp6, 1, 7),
             (Format::Fp8B128, 32, 2500),
         ] {
             let src = file(format, row_recs, rows, 0x5eed + rows as u64);
@@ -730,6 +744,7 @@ mod tests {
             (Format::Nvfp4, 64, 5000),
             (Format::Nvfp4, 2, 3),
             (Format::Mxfp8, 18, 2500),
+            (Format::Mxfp6, 6, 2500),
             (Format::Fp8B128, 32, 2500),
         ] {
             let src = file(format, row_recs, rows, 0xf11e + rows as u64);

@@ -194,13 +194,14 @@ impl DraftSource {
 
 /// The draft block of the model at `model_path`, `None` when it holds none. A checkpoint folder:
 /// its next-token block read in place from the folder's own files (the part source of the trunk's
-/// load; the block is checked against the folder's header here, before any card byte is touched).
+/// load, asked as `ask`, the trunk's own ask, so the block has the types the plan counted; it is
+/// checked against the folder's header here, before any card byte is touched).
 /// A `.gguf` file: its own `blk.{n_trunk}` when it holds one, else the derived draft file
 /// (`$BLOOMERY_DATA/derived/<file name>.draft.gguf`, `generate_mistral5 --write-draft`) when that
 /// is there. Refused by name: a folder or file that cannot be opened as this family's, and a block
 /// with a tensor missing, of other dims than the header gives it, or that the part source makes in
 /// another type or size than the header states.
-pub fn draft_source(model_path: &Path) -> Result<Option<DraftSource>, GpuError> {
+pub fn draft_source(model_path: &Path, ask: Ask) -> Result<Option<DraftSource>, GpuError> {
     let from = model_path.display().to_string();
     if model_path.extension().is_some_and(|e| e == "gguf") {
         let split = Split::open(model_path)?;
@@ -218,7 +219,7 @@ pub fn draft_source(model_path: &Path) -> Result<Option<DraftSource>, GpuError> 
             None => Ok(None),
         };
     }
-    let opened = folder::open_untokenized::<Mistral5Folder>(model_path, Ask::default())
+    let opened = folder::open_untokenized::<Mistral5Folder>(model_path, ask)
         .map_err(|e| GpuError::plan(WHAT, format!("{from}: {e}")))?;
     let hp = Hparams::read(&opened.header)
         .map_err(|e| GpuError::plan(WHAT, format!("{from}: header: {e}")))?;

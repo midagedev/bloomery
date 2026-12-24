@@ -30,6 +30,11 @@ const MXFP4_BYTES: u64 = 49_627_004_928;
 // words stored, which `STORED_*` hold for the map that keeps them.
 const MXFP8_BYTES: u64 = 3_380_281_344;
 const BF16_BYTES: u64 = 3_593_428_992;
+/// The scaled, the fitted and the output projection's 805,306,368 values at 25 bytes a 32, for a
+/// load whose card reads six-bit words; the BF16 bytes are the ones above less the projection's.
+/// [derived]
+const SIX_MXFP6_BYTES: u64 = 3_189_964_800;
+const SIX_BF16_BYTES: u64 = 1_982_816_256;
 const STORED_MXFP8_BYTES: u64 = 1_346_273_280;
 const STORED_BF16_BYTES: u64 = 7_538_171_904;
 const F32_BYTES: u64 = 10_550_140;
@@ -243,6 +248,98 @@ fn the_stored_map_differs_in_the_fitted_matrices_alone() {
     assert_eq!(moved, 7 * 32);
     assert_eq!(bytes[&GgmlType::MXFP8], STORED_MXFP8_BYTES);
     assert_eq!(bytes[&GgmlType::BF16], STORED_BF16_BYTES);
+}
+
+/// A load whose card reads six-bit words holds every matrix a decode step reads as MXFP6 — the
+/// ones the map else holds as MXFP8, and the output projection — and no other tensor changes.
+///
+/// FAIL-first: with [`How::Head`] read as a [`How::Matrix`] under [`Words::Six`] the projection
+/// stays BF16 and the bytes differ.
+#[test]
+fn the_six_bit_map_holds_the_matrices_of_a_step_in_mxfp6() {
+    let entries = released();
+    let eight = plan(&entries).unwrap();
+    let ck = checkpoint().for_six();
+    let config = ck.quant_config(Path::new("")).unwrap();
+    let six = folder::plan_tensors(&ck, &config, &entries, false, Keep::InPlace).unwrap();
+    let mut bytes = BTreeMap::<GgmlType, u64>::new();
+    let mut moved = BTreeMap::<GgmlType, usize>::new();
+    assert_eq!(six.planned.len(), eight.planned.len());
+    for (s, e) in six.planned.iter().zip(&eight.planned) {
+        let ty = GgmlType::from_u32(s.decl.type_id);
+        *bytes.entry(ty).or_default() += s.decl.nbytes;
+        assert_eq!((&s.decl.name, &s.decl.dims), (&e.decl.name, &e.decl.dims));
+        if s.decl.type_id != e.decl.type_id {
+            assert_eq!(ty, GgmlType::MXFP6, "{}", s.decl.name);
+            *moved.entry(GgmlType::from_u32(e.decl.type_id)).or_default() += 1;
+        }
+    }
+    assert_eq!(
+        moved,
+        BTreeMap::from([(GgmlType::MXFP8, 112 + 7 * 32), (GgmlType::BF16, 1)])
+    );
+    assert_eq!(
+        bytes,
+        BTreeMap::from([
+            (GgmlType::MXFP4_ROWS, MXFP4_BYTES),
+            (GgmlType::MXFP6, SIX_MXFP6_BYTES),
+            (GgmlType::BF16, SIX_BF16_BYTES),
+            (GgmlType::F32, F32_BYTES),
+        ])
+    );
+}
+
+/// An FP8-trained weight fitted to six bits is read whole and cut along its rows to the bytes the
+/// fit gives its BF16 values alone, whatever its `qscale_weight` holds.
+#[test]
+fn a_six_bit_weight_is_fitted_from_its_master_values() {
+    let dir = temp_dir("mistral5-six");
+    let (rows, k) = (4usize, 512usize);
+    let weights: Vec<u8> = (0..rows * k)
+        .flat_map(|i| {
+            gguf::quant::fp32_to_bf16_bits(((i * 37 % 512) as f32 - 200.0) * 0.003).to_le_bytes()
+        })
+        .collect();
+    let scales = vec![0u8; rows * k / 32 * 4];
+    let file = safetensors::write(&[
+        ("m.weight", "BF16", &[rows, k][..], &weights[..]),
+        ("m.qscale_weight", "F32", &[rows, k / 32][..], &scales[..]),
+    ]);
+    std::fs::write(dir.join("a.safetensors"), file).unwrap();
+    let role = How::Scaled.role(Words::Six);
+    let place = |companions: &[&str]| Placed {
+        format: Format::Bf16,
+        companions: companions.iter().map(|c| c.to_string()).collect(),
+    };
+    let folder = Folder::open(&dir).unwrap();
+    let alone = normalize(|n| folder.raw(n), &[("m.weight", &place(&[]))], role).unwrap();
+    assert_eq!(alone.type_id, GgmlType::MXFP6.as_u32());
+    let mut plan = Plan::default();
+    plan.placed
+        .insert("m.weight".to_string(), place(&["m.qscale_weight"]));
+    let made = BTreeMap::from([(
+        "blk.0.attn_q.weight".to_string(),
+        Made {
+            sources: vec!["m.weight".to_string()],
+            role,
+            dims: vec![k as u64, rows as u64],
+            step: None,
+        },
+    )]);
+    let src = Source::new(folder, plan, made).unwrap();
+    let read = |take: Take| {
+        let planned = src.plan(|_, _, _| Ok::<_, String>(take.clone())).unwrap();
+        let [p] = planned.as_slice() else {
+            panic!("{} parts planned", planned.len())
+        };
+        let part = src.read(p).unwrap();
+        assert_eq!(part.info.ty, GgmlType::MXFP6);
+        part.spans().concat()
+    };
+    assert_eq!(read(Take::Whole), alone.bytes);
+    assert_eq!(read(Take::Part(1, 1..3)), alone.bytes[400..3 * 400]);
+    std::fs::remove_file(dir.join("a.safetensors")).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
 }
 
 /// The split a `prepare` writes makes the expert stacks MXFP4's blocks, the bytes the card reads;
@@ -675,7 +772,8 @@ mod flash {
     }
 
     fn planned(entries: &Entries) -> Result<Planning<Infallible>, folder::Error> {
-        let ck = Checkpoint::parse(&params()).unwrap();
+        // This folder keeps its eight-bit words whatever the card reads.
+        let ck = Checkpoint::parse(&params()).unwrap().for_six();
         let config = ck.quant_config(Path::new("")).unwrap();
         folder::plan_tensors(&ck, &config, entries, false, Keep::InPlace)
     }

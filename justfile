@@ -400,7 +400,8 @@ gate-gpu-nvfp4:
 
 # MXFP8 dense gemv and wide tile (bloomery_gpu::q8f32, Gemm32Kernels) at attn_q_b / attn_output / ssm_f_b shapes of a 4,096-wide model,
 # synthetic tensors loaded through Weights::load_where: every output written, within the derived band of the host dequant, bit for
-# bit the host walk; the Q8_0 site gemv and the F32 tile bit for bit their rules; the load's refusals by name.
+# bit the host walk; the Q8_0 site gemv and the F32 tile bit for bit their rules; every kernel over six-bit words bit for bit its
+# eight-bit twin on the same codes; the load's refusals by name.
 # `gate_mxfp8 --bench-kernels` prices the gemv beside Q8_0.
 gate-gpu-mxfp8:
     ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features gpu --bin gate_mxfp8 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_mxfp8 && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mxfp8'
@@ -3437,7 +3438,8 @@ gate-q38-serve-rules:
     ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features deepseek41,gemma-embedding2,hf --lib -- serve_client:: && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features deepseek41,gemma-embedding2,hf --lib -- serve_config:: && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features deepseek41,gemma-embedding2,hf --lib -- record::tests::width_records && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features deepseek41,gemma-embedding2,hf --bin bloomery-serve-qwen38 && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features deepseek41 --bin soak_ds41_serve && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,mimo2,solar2,minimaxm3,flint,vision,gemma-embedding2,hf,checkpoint --bin gate_clef_serve'
 
 # The shared draft's prompt boundaries and per-slot costs in the other serve targets that include it, and the Raon seat's
-# unset draft rule: a request drafts while its think span is open, up to the tag that closes it. The launcher's checks
+# unset draft rule: a request drafts while its think span is open, up to the tag that closes it; and the Mistral 5 seat's own
+# (its cache files' identity, its template). The launcher's checks
 # before the fetch (`gate_serve_preflight`, `shared/serve_preflight_tests.rs`) start the seat binaries the recipe builds first, each at the feature
 # set the other gates build it at (`bloomery-serve` at the release list, with `vision`; the stand-alone ds41 and qwen38 seats at theirs), so the
 # files in target/release are the ones every lane runs. The clauses are unit tests of one bin (`--bin`): a `--test` target would compile and
@@ -3451,7 +3453,7 @@ gate-q38-serve-rules:
 # widen this gate's reach to every file of the lib. Host only, no card or gate lock.
 [group('host')]
 gate-serve-draft-rules:
-    ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --bin bloomery-serve --bin bloomery-serve-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,vision,gemma-embedding2,hf --release --bin bloomery-serve-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,gemma-embedding2,hf --release --bin bloomery-serve-qwen38 && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --bin gate_serve_preflight'
+    ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,mistral5 --bin bloomery-serve --bin bloomery-serve-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,vision,gemma-embedding2,hf --release --bin bloomery-serve-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,gemma-embedding2,hf --release --bin bloomery-serve-qwen38 && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --bin gate_serve_preflight'
 
 # The V4.1 binaries' `--place` word (`generate::Place`, behind the deepseek41 feature like bind): each alias and its card
 # list (`a6000+3090` is `bp`) planning the machine its plan function makes, a list word planning its own cards, and every
@@ -5864,7 +5866,8 @@ gate-gpu-mistral5-lib:
 # every expert) loaded whole by bloomery-gpu-mistral5's Body, its prompt pass (p8, p64, p300 as passes of 128 rows) and four
 # decode steps against the reference's frozen taps (refset taps-mistral5), free and teacher-forced routes, the captured graph bit
 # for bit the eager pass, steps against one pass, the activation path measured on the acts-off taps, and FAIL-first on the
-# reference's four mutants and a dropped state carry. Fixture tier only. One card (any idle one).
+# reference's four mutants and a dropped state carry; once with the dense matrices in eight-bit words, once in six-bit ones (sets
+# ref_mistral5_fit6_*) and once in the folder's own. Fixture tier only. One card (any idle one).
 gate-gpu-mistral5-body:
     ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-mistral5-body && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_body && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_body'
 
@@ -5881,13 +5884,15 @@ gate-gpu-mistral5-stream:
     ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-mistral5-stream && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_stream && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_stream'
 
 # The whole Mistral 5 Nano (/models/NemoChonk-Nano-95B-A7B-Preview) placed on one card and the host (gate_mistral5_real's doc)
-# against the reference's served-path taps (refset taps-mistral5-real, set ref_mistral5_fit_real): free and teacher-forced routes
+# against the reference's served-path taps over the words the card's load takes (refset taps-mistral5-real-six, set
+# ref_mistral5_fit6_real, where the card reads six-bit words, else ref_mistral5_fit_real): free and teacher-forced routes
 # over all 72 sublayers, the reference's 15 greedy ids, the captured step against the eager one, split invariance over three
 # card shares, and FAIL-first on the reference's mutants and a host tier returning zeros. The gate opens the folder itself:
 # its header holds each routed stack in place (MXFP4_ROWS planes the host reads where the folder stores them), its part
 # source makes the card's blocks. Then the next-token draft's arm: a load whose plan reserves the block, the block read from
-# the draft file tools/ref/mistral5/draft-file.sh writes once ($BLOOMERY_DATA/derived), its depths against ref_mistral5_fit_mtp,
-# its greedy windows against the steps, FAIL-first on its inputs, and p8 over the stored BF16 words (ref_mistral5_real). Real tier only; one 32 GB card (the 5090).
+# the draft file tools/ref/mistral5/draft-file.sh writes once ($BLOOMERY_DATA/derived), its depths against ref_mistral5_fit6_mtp
+# or ref_mistral5_fit_mtp, its greedy windows against the steps, FAIL-first on its inputs, and p8 over the stored BF16 words
+# (ref_mistral5_real) and, beside six-bit words, over the eight-bit ones. Real tier only; one 32 GB card (the 5090).
 gate-gpu-mistral5-real:
     ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-real && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_real --bin generate_mistral5 && draft=$(bash tools/ref/mistral5/draft-file.sh /models/NemoChonk-Nano-95B-A7B-Preview) && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_real /models/NemoChonk-Nano-95B-A7B-Preview "$draft"'
 # --- end mistral5-body ---
