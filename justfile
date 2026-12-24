@@ -3736,7 +3736,7 @@ weekly-gpu-ds41-flowcounts:
 # identical and the draft arm both kept and rejected a proposal (0 < accepts < proposals in its draft summary).
 # The draft arm runs at BLOOMERY_MTP_WIDTH=fixed: the gate pins the draft's tokens, and the width chooser's `cost` mode
 # decides on host wall time, so under load it verifies only its warm-up passes.
-# The plain arm runs at BLOOMERY_ROUTE_RESIDENT_BONUS=0: an unset bonus is 0.1 on a V4.1 decode with a hot subset on the card and 0
+# The plain arm runs at BLOOMERY_ROUTE_RESIDENT_BONUS=0: an unset bonus is not 0 on a V4.1 decode with a hot subset on the card and 0
 # beside a draft (its verify rows pick without it), so the plain arm is pinned to the draft arm's picks; gate_serve_start's (s11)
 # holds the unset default and the draft's 0.
 # Two loads, each its own tools/gpu-gate.sh run: the gate compares the CLI's two arms as shipped; logs in target/draft-gate/.
@@ -4878,7 +4878,7 @@ gate-qwen4exp-meta:
 # and every request under an HTTP timeout, so the driver ends when the server does.
 # The server starts at BLOOMERY_ROUTE_RESIDENT_BONUS=0: the trace is the reference of the router's own picks (the
 # set D2 trains on), bloomery-serve-ds41 acts on the lever, and under plan (a), which leaves host experts, an
-# unset bonus is 0.1 where the load keeps a hot subset on the card and no draft runs, which moves the picks the
+# unset bonus is 0.3 (0.1 beside a tier card) where the load keeps a hot subset on the card and no draft runs, which moves the picks the
 # trace records (docs/research/route-dials.md says the same of a census). A reference trace, not a gate: its
 # defaults twins row is a dated none.
 route-trace-chat OUT PROMPTS='tools/ref/data/d2-prompts-ko.tsv,tools/ref/data/d2-prompts-en-code.tsv':

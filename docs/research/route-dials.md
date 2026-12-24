@@ -2,7 +2,7 @@
 
 An experiment report. Two levers change which experts a routed MoE decode step runs, to trade a little closeness to
 the model's own routing for decode speed on a load that keeps only part of the experts on the card. The top-k cut is
-off by default. The resident bonus is on at 0.3 by default on DeepSeek V4.1 (0.1 until 2026-12-24; below) and off by default elsewhere;
+off by default. The resident bonus is on by default on DeepSeek V4.1 (0.3, 0.1 until 2026-12-24, on a file of one mix; below) and off by default elsewhere;
 `BLOOMERY_ROUTE_RESIDENT_BONUS=0` turns it off. A third and fourth lever (an expert mask and a route census) are tools
 for the same line of work.
 
@@ -17,8 +17,9 @@ for the same line of work.
 
 ## The default on DeepSeek V4.1
 
-Unset, `BLOOMERY_ROUTE_RESIDENT_BONUS` is 0.1 on a V4.1 decode whose load keeps some of a layer's experts on the stage
-card (a layer with some, and not all, of its experts there), and it is 0 where it would move no pick or where the
+Unset, `BLOOMERY_ROUTE_RESIDENT_BONUS` is 0.3 on a V4.1 decode whose load keeps some of a layer's experts on the one stage
+card (a layer with some, and not all, of its experts there): 0.1 beside an expert tier card, and a ramp of 0.15 to 0.70 over
+the routed layers on a file quantized as a pyramid (PyramidB). It is 0 where it would move no pick or where the
 picks are not the router's alone: a load that keeps all or none of every layer's experts on the card, a decode beside
 a draft (its verify rows pick without the bonus), a binary that does not act on the lever and every other model. A
 V4.1 server and `generate_ds41` print the value they run in a `route bonus` record (`lambda`, and `why`: `default`,
@@ -129,7 +130,7 @@ Korean (90.2 %). It is the default because speed comes first here and the strict
 
 Per-layer card counts (`BLOOMERY_NL_WEIGHTS=0.6:1.4`) beside a bonus of 0.2 and 0.3 turned residency off on this host
 (`residency=off why=pool_unhostable`: the churn pool of the layer with the fewest card experts does not fit the free room)
-and decoded at 43 to 53 tok/s, slower than the uniform spread at 0.1. They are no default.
+and decoded at 42.9 and 51.7 tok/s (`docs/cards/ds41mid-ab.card`), slower than the uniform spread at 0.1. They are no default.
 
 ## What is not known
 

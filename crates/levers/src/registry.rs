@@ -2322,7 +2322,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         },
         default: Unset::Means(
             "0.3 on a DeepSeek V4.1 decode whose layers keep some of their experts on the stage \
-             card, beside no draft and no expert tier card (0.1 beside a tier card); 0 beside a \
+             card, beside no draft and no expert tier card (0.1 beside a tier card; the ramp \
+             0.15:0.70 on a pyramid file); 0 beside a \
              draft, on a load that keeps all or none of a layer's experts on the stage card, in \
              the other families and in a binary that does not act on the lever",
         ),
@@ -2347,7 +2348,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               `BLOOMERY_DRAFT` and a draft's verify (its rows would pick without the bonus) and \
               on a router that selects by probability alone (a softmax entry, which has no selection bias: \
               Mistral-Large-4's; ERNIE 5.5's split sigmoid router takes the bias in place). \
-              Unset, a V4.1 load takes 0.3 (0.1 beside an expert tier card) when some routed \
+              Unset, a V4.1 load takes 0.3 (0.1 beside an expert tier card, the ramp 0.15:0.70 on a \
+              pyramid file) when some routed \
               layer keeps some, not all and not none, of its experts on the stage card and no \
               draft runs; the picks leave the trained router's, more with λ. Unset resolves to \
               0, with no launch and no refusal, \

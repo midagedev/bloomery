@@ -1467,8 +1467,9 @@ impl Gate {
     /// The tower's seat and bytes, by the cards in view. With a card off the plan of the placement `a`
     /// the tower sits there, and the `vision` record is the one the seat rule and the projector's card
     /// figure give. With one card the seat is the stage card's reserve: a projector named by flag (s2)
-    /// keeps it, and one the repo brought (s3) runs on demand, because the reserve would take the place
-    /// of card experts (`vision_seat::kept`).
+    /// keeps it, and one the repo brought (s3) runs on demand on this gate's fixtures and card budgets,
+    /// where the reserve would take the place of card experts (`vision_seat::kept`; a reserve that costs
+    /// the plan nothing would stay).
     fn tower_checks(&self, tag: &str, rec: &Fields, im: &Images) -> Result<bool, GateError> {
         let want = &im.seat;
         let mut ok = check(
