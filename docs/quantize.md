@@ -295,18 +295,20 @@ routed layers as the file's three (up, down) pairs (`tools/quant-rules/ergo-fixt
 ## GLM-5.4
 
 The per-head latent matrices (`attn_k_b`, `attn_v_b`) take Q8_0 under every file type: the body reads them in that form alone, and
-`attn_k_b`'s 192-value rows hold no 256-value super-block. `tools/quant-rules/glm54-q3k.rules` puts the routed stacks at Q3_K over
-the Q4_K_M trunk. A Q3_K gate or up has no card launch, so a load of that file holds every routed expert on the host and the NVMe
-tier. A file of IQ2_XXS gates and ups beside Q3_K downs has both, and the plan puts experts of it on the card
-(`tools/quant-rules/glm54-cut-iq2q3.rules` is that mix over the fixture cut, whose next-token layer is block 6).
+`attn_k_b`'s 192-value rows hold no 256-value super-block. A rule that names another type for either is refused by name, with
+`--plan` too. `tools/quant-rules/glm54-q3k.rules` puts the routed stacks at Q3_K over the Q4_K_M trunk. A Q3_K gate or up has no
+card launch, so a load of that file holds every routed expert on the host and the NVMe tier. A file of IQ2_XXS gates and ups
+beside Q3_K downs has both, and the plan puts experts of it on the card (`tools/quant-rules/glm54-cut-iq2q3.rules` is that mix
+over the fixture cut, whose next-token layer is block 6).
 
 The importance matrix is the engine's own: `generate_glmloop --imatrix OUT --text TEXT --ctx 2048 --chunks 6`, with
-`BLOOMERY_REF_MODEL` at the first shard, steps the body over the text with the collector attached
+`BLOOMERY_REF_MODEL` at the first shard, feeds the text to the body in units of up to 512 rows with the collector attached
 (`bloomery_gpu_glmloop::collect`: no routed expert on the card; `--save-every K` and `--resume` as above). A layer of the loop is
 walked twice a token and both visits feed its one entry, so its dense weights count two rows a token and its experts sixteen
-picks. The down matrices of the shared and the dense blocks have no entry: the step holds no f32 row of their input.
-The next-token layer has none either: the engine does not run it, so a rules file that puts the routed stacks under two bits
-keeps that block's at Q3_K by a rule before it (a low-bit type with no entry is refused).
+picks; the indexer's weights run on a layer's first visit only and count one row a token. The down matrices of the shared and the
+dense blocks have no entry: the step holds no f32 row of their input. The next-token layer has none either: the engine does not
+run it, so a rules file that puts the routed stacks under two bits keeps that block's at Q3_K by a rule before it (a low-bit type
+with no entry is refused).
 
 ## The importance matrix's slabs
 

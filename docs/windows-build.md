@@ -124,7 +124,7 @@ Of the `gate_*` bins, only `gate_gemm` has been built and run on Windows (`--cas
 
 ```sh
 cargo oxide build --arch "$arch" -- -p bloomery-gpu-gates --release --bin bloomery-serve \
-  --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint
+  --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,ergo,mistral5-chat,glimmer,glmloop
 ```
 
 The server keeps its caches under `%USERPROFILE%` (`HOME` first where it is set; a desktop session sets only

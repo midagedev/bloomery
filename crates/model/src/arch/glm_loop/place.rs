@@ -2,8 +2,8 @@
 //! this family's reading. What each layer keeps is read off the description
 //! ([`KvLayout::of_visits`]): a latent row a position on every layer, an index key a position on
 //! each layer that runs an indexer, and on a layer the loop walks twice a short ring of rows behind
-//! the first walk's, in the same tensor. The latent rows are f16 unless a load asks for another
-//! format ([`KvLayout::with_latent_kv`]).
+//! the first walk's, in the same tensor. The latent rows are f16, the one form the body appends and
+//! reads, so no load asks for another ([`KvLayout::with_latent_kv`] sizes them in the plan's tests).
 //!
 //! The card experts' formats are the common leg's (`Program::GlmLoopBody`'s rule): a layer whose
 //! gate and up are of one type the leg runs and whose down it reads over its 128-value form is a

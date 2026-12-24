@@ -3242,8 +3242,8 @@ gate-gpu-glmloop-e2e:
 # listens, answers a chat turn and keeps the prefix a request shares with the slot, by position within the rings' reach or back to a prompt
 # call's checkpoint; a server over a scripted engine parses a call in the template's own markup. The reasoning-split and turn-end clauses
 # read the model's text and are the real file's (Tag::FileBound). Fixture-only (tools/ref/fixture-only.sh): the real file's serve is a hand
-# check. One card (any idle one). Predicted wall [derived: two loads of the 8.8 GB cut and the first start of the server's GPU code]: under
-# 5 min after a warm build.
+# check. One card (any idle one). Wall read 2026-12-24 (RTX 5090), lock waits apart: a 29 s warm build and a 12 s gate; the first server start
+# of a newly built binary took 61 s to listen, a later one 3 s.
 gate-gpu-glmloop-serve:
     BLOOMERY_MODEL=glm_loop ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glmloop-serve && __g=$(. tools/ref/ref-paths.sh && gguf_model) && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop --release --bin bloomery-serve --bin gate_glmloop_serve && D=target/glmloop-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_REF_MODEL="$__g" BLOOMERY_GATE_BOUND=900 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glmloop_serve --dir $D'
 
@@ -3473,7 +3473,7 @@ gate-q38-serve-rules:
 # widen this gate's reach to every file of the lib. Host only, no card or gate lock.
 [group('host')]
 gate-serve-draft-rules:
-    ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --bin bloomery-serve --bin bloomery-serve-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,vision,gemma-embedding2,hf --release --bin bloomery-serve-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,gemma-embedding2,hf --release --bin bloomery-serve-qwen38 && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --bin gate_serve_preflight'
+    ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop --bin bloomery-serve --bin bloomery-serve-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop --release --bin bloomery-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,vision,gemma-embedding2,hf --release --bin bloomery-serve-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,gemma-embedding2,hf --release --bin bloomery-serve-qwen38 && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop --bin gate_serve_preflight'
 
 # The V4.1 binaries' `--place` word (`generate::Place`, behind the deepseek41 feature like bind): each alias and its card
 # list (`a6000+3090` is `bp`) planning the machine its plan function makes, a list word planning its own cards, and every

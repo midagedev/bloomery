@@ -6,14 +6,13 @@
 //! Every server is `bloomery-serve --model glmloop -m <file> …` beside this binary,
 //! `BLOOMERY_REF_MODEL` removed from its environment. Logs per server in `<dir>/<name>/`.
 //!
-//! The clauses are the shared ones (`shared/serve_gate.rs`) at the seat's facts: it refuses a second
-//! slot by name (the body's rings hold one sequence), loads the file at the context it was asked for,
-//! prints no residency word (every expert stays where the plan put it), answers a chat turn, and keeps
-//! the prefix a request shares with the slot by the body's cut: by position within the ring's reach and
-//! at a prompt call's checkpoints past it, its answers judged here
-//! ([`serve_gate::Cut::CheckpointBand`]). The reasoning split and the
-//! turn end read what the model writes, which the cut does not: they are the real file's
-//! (`Tag::FileBound`).
+//! A second slot is refused by name (the body's rings hold one sequence), which `bloomery-serve`'s own
+//! test holds. The clauses are the shared ones (`shared/serve_gate.rs`) at the seat's facts: the seat
+//! loads the file at the context it was asked for, prints no residency word (every expert stays where
+//! the plan put it), answers a chat turn, and keeps the prefix a request shares with the slot by the
+//! body's cut: by position within the ring's reach and at a prompt call's checkpoints past it, its
+//! answers judged here ([`serve_gate::Cut::CheckpointBand`]). The reasoning split and the turn end read
+//! what the model writes, which the cut does not: they are the real file's (`Tag::FileBound`).
 //!
 //! `tool_call_is_parsed`: a server over a scripted engine whose every reply is a call in the template's
 //! own markup ([`SCRIPTED_CALL`]), with the file's chat template, asked one tool turn, answers one call
@@ -23,11 +22,13 @@
 //! `stepped_rows_answer_as_a_unit`: a prompt no clause before it fed ([`STEPPED_TEXT`]: over one they
 //! fed, the slot's older rows are the same text's and hide a row that was not written), its reply's ids
 //! and a question after them, on the live slot, which keeps the rows that reply wrote a step at a time,
-//! and on an empty slot, which feeds them as one unit. A unit's row is the step's within a band
-//! (`gate_glmloop_e2e`), so up to the first id that differs every logprob the two runs both name is
-//! within the tier's ([`APART_CUT`], [`APART_FILE`]), and that id is the empty slot's runner-up within
-//! twice it, as each of the two best moves by at most that (`serve_client::ChatReply::follows`).
-//! FAIL-first: steps whose second walk writes every row to one ring slot.
+//! and on an empty slot, which feeds them as one unit. The slot keeps every id of that reply but its
+//! last, which the request after it feeds. A unit's row is the step's within a band
+//! (`gate_glmloop_e2e`), so on the cut, up to the first id that differs, every logprob the two runs
+//! both name is within [`APART_CUT`], and that id is the empty slot's runner-up within twice it, as
+//! each of the two best moves by at most that (`serve_client::ChatReply::follows`). The whole file's
+//! readings are printed and not judged ([`APART_CUT`]). FAIL-first: steps whose second walk writes
+//! every row to one ring slot.
 //!
 //! `deep_cut_returns_to_a_checkpoint`: the shared clauses' cuts lie within the ring's reach and go back
 //! by position; this one lies past it. A prompt of [`DEEP`] ids that shares its first [`DEEP_LED`] with
@@ -95,14 +96,16 @@ mod gate {
     /// The tokens each run of it makes.
     const STEPPED_TOKENS: usize = 64;
     /// The largest difference of a logprob between a row kept as steps wrote it and one a unit wrote, on
-    /// a cut and on the whole file, whose depth and expert flips carry a rounding further.
-    // PIN(2026-12-24, RTX 5090): the whole file 1.5 times the 1.227 read on the released model's Q3_K
-    // file (292 logprobs of 64 tokens, the median 0.165, the largest at an id of logprob -9); its IQ2_XXS
-    // mix reads 0.749. That spread is a rounding's and not a wrong row's: the Q3_K file's losses with a
-    // 257-id prompt as a unit against all steps move ln PPL by -0.0088 +- 0.0086 and +0.0050 +- 0.0135 on
-    // two texts of 255 positions. The cut twice the 0.0253 read; the mutant above reads 0.206.
+    /// the cut.
+    // PIN(2026-12-24, RTX 5090): twice the 0.0253 read; the mutant above reads 0.206.
+    //
+    // The whole file has no band, its readings are printed: its depth and expert flips carry a rounding
+    // further (1.227 read on the released model's Q3_K file over 292 logprobs of 64 tokens, the median
+    // 0.165, the largest at an id of logprob -9; 0.749 on its IQ2_XXS mix), and no wrong row was read
+    // there to show a band over that spread red. The spread is a rounding's: on the Q3_K file a
+    // 257-id prompt as a unit against all steps moves ln PPL by -0.0088 +- 0.0086 and +0.0050 +- 0.0135
+    // on two texts of 255 positions.
     const APART_CUT: f64 = 0.05;
-    const APART_FILE: f64 = 1.84;
 
     /// The ids the deep cut's first prompt shares with what the slot holds, where its call starts.
     const DEEP_LED: usize = 16;
@@ -180,20 +183,20 @@ mod gate {
         let n = usize::try_from(serve_gate::CHECKPOINT_REPLY)?;
         let said = probed(url, dir, "stepped_first", (&first, n, true))?;
         // The reply by its ids: its text may read as others, and the slot keeps the ids it wrote.
+        let said_ids = reply(&named(&said)?).ids;
         let mut second = first.clone();
-        second.extend(reply(&named(&said)?).ids);
+        second.extend(&said_ids);
         second.extend(tokenized(url, STEPPED_ASK)?);
         let live = probed(url, dir, "stepped_live", (&second, STEPPED_TOKENS, true))?;
         let cold = probed(url, dir, "stepped_cold", (&second, STEPPED_TOKENS, false))?;
         let kept = |v: &Value| v["timings"]["cache_n"].as_u64();
         let stepped = kept(&live).unwrap_or(0).saturating_sub(first.len() as u64);
-        let most = match tier::Tier::from_env()? {
-            tier::Tier::Fixture => APART_CUT,
-            tier::Tier::Real => APART_FILE,
-        };
+        // The reply's ids but the last, which the next request feeds.
+        let wrote = said_ids.len().saturating_sub(1) as u64;
+        let judged = matches!(tier::Tier::from_env()?, tier::Tier::Fixture);
         let (live_best, cold_best) = (named(&live)?, named(&cold)?);
         let (live_ids, cold_reply) = (reply(&live_best).ids, reply(&cold_best));
-        let (agree, gap, held) = cold_reply.follows(&live_ids, live_ids.len(), 2.0 * most);
+        let (agree, gap, held) = cold_reply.follows(&live_ids, live_ids.len(), 2.0 * APART_CUT);
         let apart = live_best
             .iter()
             .zip(&cold_best)
@@ -206,17 +209,21 @@ mod gate {
                 })
             })
             .fold(0.0, f64::max);
+        let band = if judged {
+            format!("judged: under twice {APART_CUT}, at most {APART_CUT}")
+        } else {
+            "the whole file: read, not judged".to_owned()
+        };
         println!(
-            "stepped rows: {} ids, {stepped} of them kept as the reply's steps wrote them, the empty \
-             slot kept {:?}; the answers agree on {agree} of {} ids, then the empty slot's gap to the \
-             live slot's id {gap:?} (under twice {most}); logprobs apart by {apart:.4} (at most \
-             {most})",
+            "stepped rows: {} ids, {stepped} of them kept as the reply's steps wrote them (want \
+             {wrote}), the empty slot kept {:?}; the answers agree on {agree} of {} ids, then the \
+             empty slot's gap to the live slot's id {gap:?}; logprobs apart by {apart:.4} ({band})",
             second.len(),
             kept(&cold),
             live_ids.len(),
         );
-        let rows = stepped > 0 && kept(&cold) == Some(0);
-        Ok(rows && !live_ids.is_empty() && held && apart <= most)
+        let rows = stepped > 0 && stepped == wrote && kept(&cold) == Some(0);
+        Ok(rows && !live_ids.is_empty() && (!judged || held && apart <= APART_CUT))
     }
 
     /// `deep_cut_returns_to_a_checkpoint` (the module's doc) on the running server.
@@ -311,6 +318,6 @@ mod gate {
                 Ok(held)
             },
         )?;
-        serve_gate::finish(&c, ok)
+        serve_gate::finish_one_slot(&c, ok)
     }
 }

@@ -2430,8 +2430,9 @@ models (the --model word is optional with a model file: the file's architecture 
             // check names, where the same number read as the total would leave each none.
             let e = refusal(ds41, "--hf o/r --parallel 4 --slot-ctx 1");
             assert!(e.contains("each of the 4 slots serves 1 positions"), "{e}");
-            // `--parallel auto` is every generative CUDA seat's; the CPU `host` seat holds one
-            // sequence and refuses it by name (below).
+            // `--parallel auto` is taken by each generative CUDA seat whose body keeps resident
+            // slots; the CPU `host` seat, and a seat whose body holds one sequence, refuse it by
+            // name (below).
             let seats = [
                 seat("mimo2"),
                 seat("minimaxm3"),
@@ -2463,13 +2464,22 @@ models (the --model word is optional with a model file: the file's architecture 
                     early(word, &line(s), []).unwrap_or_else(|e| panic!("{word:?} {s}: {e}"));
                 }
             }
-            let host = Some(Word::Seat(seat("host")));
-            for n in ["2", "auto"] {
-                let e = refusal(host, &format!("--hf o/r --parallel {n}"));
-                assert!(
-                    e.contains(&format!("--parallel {n}: the host body holds one sequence")),
-                    "{e}"
-                );
+            let one_sequence = [
+                "host",
+                #[cfg(feature = "glmloop")]
+                "glmloop",
+            ];
+            for name in one_sequence {
+                for n in ["2", "auto"] {
+                    let word = Some(Word::Seat(seat(name)));
+                    let e = refusal(word, &format!("--hf o/r --parallel {n}"));
+                    assert!(
+                        e.contains(&format!(
+                            "--parallel {n}: the {name} body holds one sequence"
+                        )),
+                        "{name}: {e}"
+                    );
+                }
             }
             let nemotron = Some(Word::Seat(seat("nemotron")));
             for s in [
