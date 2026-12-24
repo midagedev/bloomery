@@ -363,6 +363,10 @@ generate_ds41 gqa_flash_seg_mma_256_p12_sel_q8 0 0
 # PIN(2026-12-18): the five Mistral 5 attention entries (crates/gpu/src/indexer_fp8.rs: m5_index_key_append, m5_indexer_score; crates/gpu/src/flash_gqa.rs: gqa_flash_seg_mma_256_p16_sel, _q8, gqa_kv_append_256_q8): 0/0 measured on this arch (scan of gate_mistral5_attn, ptxas 13.3.73, sm_120a, JIT on an RTX 5090 with CUDA 13.4: spill 0, jit_local 0, depot no).
 generate_ds41 gqa_flash_seg_mma_256_p16_sel 0 0
 generate_ds41 gqa_flash_seg_mma_256_p16_sel_q8 0 0
+# PIN(2026-12-24): the two attention entries of NemoChonk-Flash's shapes (32 heads in two packs, 8 index heads; #1445 landed them
+# without rows), from the gate-ptx-spill scan of this day on an RTX 5090, driver 615.71.09.
+generate_ds41 gqa_flash_seg_mma_256_p16x2_sel_q8 0 0
+generate_ds41 m5_indexer_score_h8 0 0
 generate_ds41 gqa_kv_append_256_q8 0 0
 generate_ds41 m5_index_key_append 0 0
 generate_ds41 m5_indexer_score 0 0
