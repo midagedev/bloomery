@@ -1748,7 +1748,15 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   measured walls of this machine's windows and the confidences: where most experts run on the host a wide window costs
   several steps. A round whose first id the draft doubts runs the plain step, and a draft that does not pay on the last
   twenty rounds closes: plain steps, with one proposal in sixteen to see whether it would pay again
-  (`BLOOMERY_MTP_WIDTH=fixed` always verifies all). The draft's weights and the verify's buffers are a reserve of the
+  (`BLOOMERY_MTP_WIDTH=fixed` always verifies all).
+  Read untimed (no timing lease) with bloomery's own Hy4.1-Flash file, ten texts, greedy, 256 ids each, `--ctx-size 8192`:
+  on a DGX Spark, one run each way, the draft gave 1.03 to 1.54 times the plain rate, mean 1.23, with the plain run's ids
+  on all ten. On an RTX 5090 with seven experts in ten on the host, one hold of the card (plain, drafted, plain) while
+  builds ran beside it: mean 1.10 over both plain runs, whose own means lie 6 % apart. Six texts were faster than both
+  plain runs and none slower than both. Single texts are not settled there: the plain run repeated, with the same ids,
+  read 0.85 to 1.35 of itself, and one of the two code texts read 1.00 of the first plain run and 0.74 of the second.
+  `BLOOMERY_DRAFT=off` is the way back.
+  The draft's weights and the verify's buffers are a reserve of the
   plan, so a drafted load holds fewer card experts; its embedding rows, 742 MB, are pinned host memory. The load prints what
   the draft takes (`draft cost`: its bytes, and the card experts and the context with it and without). A draft of other
   shapes, or a file a download has not filled, is refused by name, as are the word with no draft beside the model and a
