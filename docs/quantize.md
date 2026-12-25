@@ -366,6 +366,14 @@ into four shards (the dense part, two of experts, the table), it carries name, l
 the model's rope sections under `bloomery.rope.dimension_sections` and not under the converter's
 `hy_v4_flash.rope.dimension_sections`, with which the seat serves text alone ([models.md](models.md)).
 
+**The stricter form.** `tools/quant-rules/hy41-flash-strict.rules` in step 2's command: `attn_gate`, the attention output,
+`attn_q_b` and the shared experts Q6_K, every other dense matrix and the head Q8_0, the experts Q4_K but for the down
+stacks of twelve layers, Q6_K. The twelve are the layers whose down stacks lose most at Q4_K by the matrix's weights
+(6.84 to 6.92 %; the least of the 41 is 4.86 %). Its cost, computed from the headers: 8.83 GB a token for 7.48, 93.8 GB
+resident for 88.8. Its loss, measured with `ppl_hy4` over 12 windows of 512 of the model's own answers against a reference with
+BF16 dense words and wider experts: KLD 0.0194 ± 0.0012, where the published file has 0.0336 ± 0.0020 and the converter's
+`Q4_K_M` 0.0189 ± 0.0012 at 10.42 GB a token.
+
 `just gate-gpu-hy41-fast` runs the types on the card over the fixture written again under the same rules.
 
 **The disk.** The n-gram table is read at random rows, 64 a token, so its shard belongs on an SSD: with it on a hard
