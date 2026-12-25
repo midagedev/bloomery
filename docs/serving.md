@@ -1738,8 +1738,8 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   weights, the target's `output` it copies, its rings and a scratch allowance) are a reserve of the plan on its card
   before the context is fitted: the unset context is the largest that leaves the draft its room, and a `--ctx` that
   leaves none is refused by name with the largest that fits. Unset serves the plain path.
-- **The glmloop seat (GLM-5.4).** `bloomery-serve --model glmloop --hf midagedev/GLM-5.4-GGUF` serves one sequence: text
-  in, text and tool calls out. That repo is our own file, 240 GB in 6 shards, the first choice for this seat
+- **The glmloop seat (GLM-5.4).** `bloomery-serve --model glm-5.4` serves one sequence: text in, text and tool calls
+  out. The name fetches `midagedev/GLM-5.4-GGUF`, our own file, 240 GB in 6 shards, the first choice for this seat
   ([models.md](models.md)); `-m <first shard>` names a copy on disk. The seat reads llama.cpp's form of the model
   (architecture word `glm-loop`), which the published file is in, and the form `bloomery-quantize` writes
   ([quantize.md](quantize.md#glm-54)); the gates hold a cut of the model in both to the same bits. A key the reader
@@ -1754,7 +1754,8 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   left for them to follow the text. The start prints which gave way (`ctx note`). Not served: an image, a draft (no
   next-token layer is run, and the published file holds none), a second slot, `--cache-ram` and slot files; the support
   table ([support.md](support.md)) has a line for each.
-- **The hy4 seat (Hy4-Flash and Hy4.1-Flash).** One seat serves both; `--model hy4` with `-m` or `--hf` names the file.
+- **The hy4 seat (Hy4-Flash and Hy4.1-Flash).** One seat serves both: `--model hy4.1-flash` (or `hy4`) and
+  `--model hy4-flash` start them by name, and `-m` or `--hf` names another file.
   It opens Tencent's `Q4_K_M` files (AngelSlim), the `Q4_K_M` files llama.cpp's own converter makes and bloomery's own
   file, whose dense weights and head are Q4_K, Q5_K and Q6_K
   ([quantize.md](quantize.md#bloomerys-own-hy41-flash-file)); the `IQ2_M` of that converter passes the header checks
@@ -1804,7 +1805,8 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   expert moving and one count of card experts the ids are the plain path's, seed for seed. The last ids of an answer
   `max_tokens` bounds are stepped. `off`, or unset with no draft found or named, serves plain steps, and `mtp` is refused: the
   draft inside Tencent's files is not served.
-- **The mistral5 seat (Mistral 5 Nano and Flash).** Unset or `mtp`, `BLOOMERY_DRAFT` drafts the model's own next-token block, up to
+- **The mistral5 seat (Mistral 5 Nano and Flash).** `--model mistral-5-nano` starts the Nano by name.
+  Unset or `mtp`, `BLOOMERY_DRAFT` drafts the model's own next-token block, up to
   three ids a window (another while the block's own chance that all are kept is 0.7), on one slot; `off` serves plain
   steps, and so does an unset lever above one slot, where a set `mtp` is refused. The plan reserves the block's card
   bytes before the context and the experts are fitted, so a drafted load holds fewer card experts than a plain one. A

@@ -44,7 +44,7 @@ pub enum Format {
     Fp4Local,
     /// A ModelOpt NVFP4 folder.
     Nvfp4,
-    /// A GGUF set of MXFP4 weights.
+    /// A GGUF set or a checkpoint folder whose routed experts are MXFP4.
     Mxfp4,
     /// A GGUF set of 8-bit weights (`Q8_0`).
     Gguf8,
@@ -170,7 +170,7 @@ impl Status {
 /// One file of a repo a model can start from.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Row {
-    /// The quant tag of a GGUF set, or the folder's short name (`nvfp4`, `fp4-local`).
+    /// The quant tag of a GGUF set, or the folder's short name (`nvfp4`, `fp4-local`, `mxfp4`).
     pub variant: &'static str,
     pub kind: Kind,
     /// The Hugging Face repo, `<owner>/<name>`.
@@ -1129,6 +1129,18 @@ pub fn pick_fields(picked: &Picked) -> serde_json::Map<String, serde_json::Value
     )
 }
 
+/// What a start by name says of a pick the host's memory does not hold whole, before its download
+/// begins: the bytes `plan` leaves on the drive. `None` for a plan that pages nothing.
+pub fn paged_note(plan: &Plan) -> Option<String> {
+    (plan.paged_bytes > 0).then(|| {
+        format!(
+            "this machine's memory does not hold all of it: {} bytes stay on the drive and are \
+             read as it answers, which is slower",
+            plan.paged_bytes
+        )
+    })
+}
+
 /// The chosen row as the JSON contract's `pick` object.
 pub fn pick_json(picked: &Picked) -> serde_json::Value {
     serde_json::Value::Object(pick_fields(picked))
@@ -1688,6 +1700,22 @@ mod tests {
         );
         assert_eq!(q.to_string(), "qwen3.8-flash-next:UD-Q3_K_XL");
 
+        // A model beside a seat's default is named by its own name; the seat word stays the default's.
+        for (name, seat, word) in [
+            ("glm-5.4", "glmloop", "glm-5.4"),
+            ("qwen4-35b-a3b", "qwen38", "qwen3.8-flash-next"),
+            ("mistral-5-nano", "mistral5", "mistral-5-nano"),
+            ("muse-glimmer-1.5", "glimmer", "muse-glimmer-1.5-30b"),
+            ("hy4.1-flash", "hy4", "hy4.1-flash"),
+            ("hy4-flash", "hy4", "hy4.1-flash"),
+            ("amazon-ergo", "ergo", "amazon-ergo"),
+        ] {
+            assert_eq!(by(name).model.seat, seat, "{name}");
+            assert_eq!(by(seat).model.name, word, "{seat}");
+        }
+        let glm54 = by("GLM-5.4:iq2_xxs-q3_k");
+        assert_eq!(glm54.to_string(), "glm-5.4:IQ2_XXS-Q3_K");
+
         let e = CatalogRef::parse("qwen9")
             .expect_err("unknown name")
             .to_string();
@@ -1892,6 +1920,100 @@ mod tests {
             .unwrap_or_else(|e| panic!("{model}: {e}"))
             .row(variant)
             .unwrap_or_else(|| panic!("{model} has no {variant}"))
+    }
+
+    /// GLM-5.4's start on two small machines. A volume of 100 GB is refused before a byte is
+    /// fetched, with the bytes it lacks. A host of 64 GB plans it on the NVMe tier, so the start
+    /// goes on, and says before the download how much is read from the drive.
+    #[test]
+    fn glm_5_4_on_a_small_volume_is_refused_and_on_a_small_host_says_what_it_pages() {
+        const DOWNLOAD: u64 = 240_252_006_112;
+        let variant = "IQ2_XXS-Q3_K";
+        assert_eq!(row_of("glm-5.4", variant).bytes, Some(DOWNLOAD));
+        let absent = Avail::Present {
+            download_bytes: DOWNLOAD,
+            held: 0,
+        };
+        // The plan of a room of 60 GiB, as the seat printed it for this file on an RTX 5090.
+        let paged = Plan {
+            host_bytes: 212_619_264_000,
+            paged_bytes: 209_728_831_488,
+            ..plan(Tier::Paged).expect("a plan")
+        };
+        let on = |free: u64| {
+            let (o, _) = run(
+                "glm-5.4",
+                CardClass::Blackwell,
+                free,
+                &[(variant, absent)],
+                &[(variant, Ok(paged.clone()))],
+            );
+            o.picked.expect("the one row is the pick")
+        };
+        let small = on(100_000_000_000);
+        assert_eq!(
+            recommend::disk_refusal(
+                "glm-5.4",
+                small.row.variant,
+                small.disk_short,
+                100_000_000_000,
+                Path::new("/m")
+            )
+            .as_deref(),
+            Some(
+                "glm-5.4: IQ2_XXS-Q3_K has 240252006112 bytes left to write; the models volume /m \
+                 has 100000000000 bytes free, 140252006112 bytes short. Free 140252006112 bytes \
+                 there, or set BLOOMERY_CACHE to a larger drive"
+            )
+        );
+        let held = on(ROOM);
+        assert_eq!(held.disk_short, None);
+        assert_eq!(
+            paged_note(&held.plan).as_deref(),
+            Some(
+                "this machine's memory does not hold all of it: 209728831488 bytes stay on the \
+                 drive and are read as it answers, which is slower"
+            )
+        );
+        for tier in [Tier::Cards, Tier::Host] {
+            assert_eq!(paged_note(&plan(tier).expect("a plan")), None);
+        }
+    }
+
+    /// Mistral 5 Nano's repo is a consolidated folder: the row's files are its shards, its index,
+    /// `params.json` and `tekken.json`, and their sizes add up to the row's bytes.
+    #[test]
+    fn the_mistral_5_nano_row_is_its_consolidated_folder() {
+        let row = row_of("mistral-5-nano", "mxfp4");
+        // The repo's listing at the row's revision.
+        let listed: Vec<Entry> = [
+            (".gitattributes", 1_567),
+            ("LICENSE.md", 3_010),
+            ("README.md", 15_310),
+            ("consolidated-00001-of-00004.safetensors", 19_998_636_842),
+            ("consolidated-00002-of-00004.safetensors", 19_978_548_978),
+            ("consolidated-00003-of-00004.safetensors", 19_998_712_196),
+            ("consolidated-00004-of-00004.safetensors", 3_314_684_526),
+            ("consolidated.safetensors.index.json", 5_169_469),
+            ("params.json", 3_908),
+            ("tekken.json", 33_528_416),
+        ]
+        .map(|(path, size)| entry(path, size, "d"))
+        .into();
+        assert_eq!(
+            row_files(row, &listed, None).unwrap().unwrap(),
+            &listed[3..]
+        );
+        let whole = |cached: &[Entry]| {
+            availability(row, &listed, cached, None, &|_| Ok(0)).expect("the listing")
+        };
+        assert_eq!(
+            whole(&[]),
+            Avail::Present {
+                download_bytes: row.bytes.expect("the row's bytes"),
+                held: 0
+            }
+        );
     }
 
     /// Inkling 2 Mini's start serves the recall draft: the seat that serves the architecture takes
