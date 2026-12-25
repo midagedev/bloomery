@@ -25,7 +25,7 @@
 //! K-quant one accumulates in another order over the same quantized input, a Q8_0 one also reads
 //! its input as signed bytes where the step's gemv keeps the f32 values.
 //!
-//! A unit's expert slots are at most [`GEMM_SLOT_CAP`], so [`Cfg::ffn_rows`] is at most 4,096 at the
+//! A unit's expert slots are at most [`GEMM_SLOT_CAP`], so [`Cfg::ffn_rows`] is at most 8,192 at the
 //! top 16. A walk over a tier's experts (the host union, the expert stream) is the tier's port on this
 //! walk's routed block, which this file does not carry.
 
@@ -83,17 +83,19 @@ pub(crate) mod rows;
 use rows::ColSide;
 
 pub use pass::{
-    PASS_ROWS, PassShape, PlacedPass, SHAPES, WALK_UNITS, WHOLE_SHAPE, WHOLE_SHAPES, pass_bytes,
-    pass_terms, prompt_placed,
+    PASS_ROWS, PassShape, PlacedPass, SHAPES, WALK_UNITS, WHOLE_SHAPE, WIDE_SHAPE, pass_bytes,
+    pass_host_bytes, pass_terms, prompt_placed, whole_shapes,
 };
 
 /// What this file's refusals name.
 const WHAT: &str = "hy4::batch";
 
-/// The most rows an attention chunk holds: as many as a slot table holds columns of every head
-/// (`HeadsGemm`, 64 heads a row at the released model's widest layer). A chunk's dense products read
-/// their weights once, so a whole-card pass takes it ([`WHOLE_SHAPE`]).
-pub const Q_MAX: usize = GEMM_SLOT_CAP / 64;
+/// The most rows an attention chunk holds. A chunk's dense products read their weights once, so a
+/// whole-card pass takes it ([`WHOLE_SHAPE`]).
+pub const Q_MAX: usize = 1024;
+// A slot table holds a chunk's columns of every head (`HeadsGemm`, 64 heads a row at the released
+// model's widest layer).
+const _: () = assert!(Q_MAX * 64 <= GEMM_SLOT_CAP);
 
 /// The rows of an attention chunk of a pass beside a placement ([`PassShape::of`]), whose every
 /// buffer takes the room of card experts.
@@ -134,7 +136,7 @@ impl Cfg {
     pub const PROMPT: Cfg = Cfg {
         cap: 4096,
         q_rows: Q_MAX,
-        ffn_rows: GEMM_SLOT_CAP / N_USED,
+        ffn_rows: 4096,
         attention: PromptAttention::Segments,
     };
 
@@ -1682,7 +1684,7 @@ fn stage(
         // once, whatever it holds.
         let per_site = t * cols;
         let (lay, table) = (table.lay, &mut table.read);
-        table.restart()?;
+        table.restart();
         let per_read = if h.ids.len() <= ENGRAM_ONE_READ {
             h.ids.len()
         } else {

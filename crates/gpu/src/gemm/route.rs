@@ -47,15 +47,17 @@ const _: () = assert!(GEMM_MAX_EXPERTS <= ROUTE_THREADS);
 const _: () = assert!(ROUTE_HIST >= GEMM_MAX_EXPERTS && ROUTE_WARPS * 32 == ROUTE_THREADS);
 /// Bits of the slot count in a word the route scans; its tile count takes the
 /// rest.
-const SCAN_COUNT_BITS: u32 = 17;
+const SCAN_COUNT_BITS: u32 = 18;
+/// Bits of a tile's first index in its word ([`tile_word`]); its length takes the rest.
+const TILE_START_BITS: u32 = 25;
 // Every slot listed is GEMM_SLOT_CAP of them, and the most tiles are
 // `gemm_max_tiles`'s. A tile's first index is below the slots, its length at
 // most GEMM_BN (`tile_word`).
 const _: () = assert!(
     GEMM_SLOT_CAP < 1 << SCAN_COUNT_BITS
         && GEMM_SLOT_CAP / GEMM_BN + GEMM_MAX_EXPERTS < 1 << (32 - SCAN_COUNT_BITS)
-        && GEMM_SLOT_CAP <= 1 << 16
-        && GEMM_BN < 1 << 16
+        && GEMM_SLOT_CAP <= 1 << TILE_START_BITS
+        && GEMM_BN < 1 << (32 - TILE_START_BITS)
 );
 
 /// An expert's slots and tiles as the one word the route scans over experts.
@@ -71,16 +73,16 @@ pub(super) const fn scan_parts(word: u32) -> (u32, u32) {
 }
 
 /// A tile's word in the route table: its first index into the slot list in
-/// the low 16 bits, its length in the high 16.
+/// the low [`TILE_START_BITS`], its length in the high ones.
 #[inline(always)]
 pub(super) const fn tile_word(start: u32, len: u32) -> u32 {
-    start | (len << 16)
+    start | (len << TILE_START_BITS)
 }
 
 /// A [`tile_word`]'s two halves, `(start, len)`.
 #[inline(always)]
 pub(super) const fn tile_parts(word: u32) -> (u32, u32) {
-    (word & 0xffff, word >> 16)
+    (word & ((1 << TILE_START_BITS) - 1), word >> TILE_START_BITS)
 }
 
 /// The most tiles `n_slots` slots over `n_experts` experts can make: an

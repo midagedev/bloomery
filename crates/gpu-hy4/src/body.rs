@@ -1533,7 +1533,8 @@ impl ChainBody for Body {
         crate::step::enqueue(gpu, w, self, head)
     }
 
-    /// The engram history back to a fresh sequence, the position to 0, the cache rooms' pages
+    /// The engram history back to a fresh sequence, the table's rows a stopped call left read ahead
+    /// dropped, the position to 0, the cache rooms' pages
     /// given back, the host tier settled, a fork a failed step left open joined and every
     /// checkpoint dropped. The other stores need nothing: a window layer's flash
     /// reads only the slots its position reaches, a sparse layer's selector only the pools and
@@ -1545,6 +1546,9 @@ impl ChainBody for Body {
             *hist = hash
                 .new_mapped_history()
                 .map_err(|e| GpuError::plan(WHAT, e))?;
+        }
+        if let Some(table) = self.host.table.as_mut() {
+            table.read.restart();
         }
         self.giveback.phases.clear = t0.elapsed();
         self.join_forks();

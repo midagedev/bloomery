@@ -71,6 +71,10 @@
 //!   layer once a walk (`batch_served` = hosted layers x ceil(ids / 512)) over every column
 //!   (`batch_cols`), its picks the card's and the host file's (`picks` = `card` + `file`, none
 //!   streamed), and the same ids stepped leave the batch counters where they were.
+//! - `placed_refusal_leaves_no_rows`: a prompt of other ids refused in its second walk, by an id
+//!   past the vocabulary, after that walk's engram reads began, and a reset: the next prompt and
+//!   its [`CONT_STEPS`] steps are those of the same prompt before the refusal within
+//!   [`SINGLE_BAND`].
 //! - `placed_pass_is_reserved`: the load's resident bytes stand inside the plan's terms with the
 //!   pass's bytes as the prompt reserve, and a plan that reserves none refuses the load by name.
 //! - `placed_residency_follows_the_map`: the same plan loaded under a `mid` word
@@ -105,11 +109,17 @@
 //! - `placed_pass_attends_by_its_word`: the two words' loads make different bytes of rows, since only
 //!   the segment launches keep partials. Without it a word that never reached the pass would walk one
 //!   attention twice and pass every clause above.
-//! - `whole_pass_is_the_narrow_one`: a load whose card holds every routed expert walks
-//!   [`WHOLE_IDS`] ids in units of [`WHOLE_SHAPE`], and its logits and [`CONT_STEPS`] fed steps are
+//! - `whole_pass_is_the_narrow_one`: a load whose card holds every routed expert walks the ids of
+//!   each of [`WHOLES`] in units of its shape, and its logits and [`CONT_STEPS`] fed steps are
 //!   those of the same load in units of the host union's columns within [`CHUNK_BAND`], in both of
 //!   [`ATTENTIONS`], each pass's row buffers the bytes the plan counts for its word; a plan and
 //!   a load that leave experts on the host refuse the wide unit by name.
+//! - `wide_unit_yields_to_the_experts`: plans only, no load. The seat's pick (`hy4_pass::pick`)
+//!   takes [`WIDE_SHAPE`] on a machine whose card shares the host's memory and [`WHOLE_SHAPE`] on
+//!   one whose card has its own. At the least pool that holds the wide unit, and at the least part
+//!   of a roomy pool the card may use, no routed expert is on the host; a byte under either it takes
+//!   a narrower unit and still leaves none there. FAIL-first: a pick that does not ask for the whole
+//!   card (`card_whole`) keeps the wide unit on a smaller part of the pool and hosts every expert.
 //!
 //! The prompt sets only supply ids: the vendor's dumps are not read as an oracle here. The fixture
 //! tier only: the released file (124 GB) does not fit one card and this gate opens the whole-card
@@ -169,13 +179,13 @@ mod gate {
         Cfg, HeldAttention, KeyRows, Prompt, Q_MAX, WalkTaps, stage_width,
     };
     use bloomery_gpu_hy4::{
-        Body, PASS_ROWS, PassShape, SHAPES, TAP_STAGES, WHOLE_SHAPE, pass_terms, prompt,
-        prompt_placed,
+        Body, PASS_ROWS, PassShape, SHAPES, TAP_STAGES, WHOLE_SHAPE, WIDE_SHAPE, pass_terms,
+        prompt, prompt_placed,
     };
     use bloomery_levers::PromptAttention;
     use model::arch::Arch;
     use model::arch::hy4::place::PlanInputs;
-    use model::placement::workstation;
+    use model::placement::{UnifiedPool, workstation};
     use refset::arch::hy4::fixture::{self, A, B, C, D, E};
     use refset::arch::prompt_tables;
 
@@ -207,8 +217,13 @@ mod gate {
     const BIG: usize = 4200;
     /// The ids of the placed pass's census prompt: three walks of the pass's rows (512, 512, 76).
     const PLACED_IDS: usize = 1_100;
-    /// The card-whole pass's ids: one walk of [`WHOLE_SHAPE`], short of its unit.
-    const WHOLE_IDS: usize = 3_000;
+    /// The card-whole passes, each with its ids and its load's positions: one walk of
+    /// [`WHOLE_SHAPE`], short of its unit; and a full walk of [`WIDE_SHAPE`], whose slots fill a
+    /// route table, with a short one after it.
+    const WHOLES: [(PassShape, usize, u64); 2] = [
+        (WHOLE_SHAPE, 3_000, PLACED_CTX),
+        (WIDE_SHAPE, WIDE_SHAPE.rows + 904, 3 * PLACED_CTX),
+    ];
     /// The streaming clause's walks: four units of a quarter of the pass's rows, so a walk of the
     /// fronts order holds four units in flight and its last is short.
     const STREAM_SHAPE: PassShape = PassShape::walk(PASS_ROWS / 4, 4);
@@ -317,6 +332,41 @@ mod gate {
         populate: true,
         ..HOST_CFG
     };
+
+    /// Clause `placed_refusal_leaves_no_rows` (the module header): `pm` a placed load, `e` set `e`'s
+    /// ids.
+    fn placed_refusal_leaves_no_rows(
+        pm: &mut GpuModel<Body>,
+        e: &[u32],
+    ) -> Result<bool, GateError> {
+        const CLAUSE: &str = "placed_refusal_leaves_no_rows";
+        if !tier::run_clause(CLAUSE, Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let ids = repeated(e, PLACED_IDS);
+        pm.reset()?;
+        let first = prompt_placed(pm, &ids)?;
+        let (feed, before) = continuation(pm, first, None)?;
+        let mut other: Vec<u32> = ids.iter().rev().copied().collect();
+        other[PASS_ROWS + 1] = u32::MAX;
+        pm.reset()?;
+        let refusal = prompt_placed(pm, &other)
+            .err()
+            .map_or_else(|| "accepted".to_string(), |e| e.to_string());
+        let named = refusal.contains("past the embedding's rows");
+        pm.reset()?;
+        let first = prompt_placed(pm, &ids)?;
+        let (got, after) = continuation(pm, first, Some(&feed))?;
+        let (w, at) = worst(&after, &before);
+        let held = named && got == feed && w <= SINGLE_BAND;
+        println!(
+            "{CLAUSE} ids={PLACED_IDS} refusal=\"{refusal}\" ids_equal={} \
+             worst_logits_rel={w:.3e} (step {at}) band={SINGLE_BAND:.1e} {}",
+            got == feed,
+            verdict(held)
+        );
+        Ok(held)
+    }
 
     /// The ids of set `name`.
     fn set_ids(name: &'static str) -> Result<Vec<u32>, GateError> {
@@ -827,7 +877,7 @@ mod gate {
         check(
             "a feed-forward unit past the GEMM's slots",
             try_cfg(Cfg {
-                ffn_rows: Cfg::PROMPT.ffn_rows + 1,
+                ffn_rows: WIDE_SHAPE.rows + 1,
                 ..SMALL
             }),
             "slots",
@@ -893,6 +943,7 @@ mod gate {
         );
         ok &= told;
         ok &= whole_pass_is_the_narrow_one((&inputs, &machine), e)?;
+        ok &= wide_unit_yields_to_the_experts((&inputs, &machine))?;
         Ok(ok)
     }
 
@@ -951,6 +1002,7 @@ mod gate {
             )?;
         }
         ok &= placed_pass_is_census(&mut pm, e, hosted)?;
+        ok &= placed_refusal_leaves_no_rows(&mut pm, e)?;
         ok &= placed_pass_is_reserved(&pm, (&plan, &pass_inputs), (inputs, machine, &levers))?;
         let made = pm
             .body(NAME)?
@@ -1111,14 +1163,13 @@ mod gate {
             .map(|_| ())
             .map_err(|e| e.to_string()),
         );
-        let ids = repeated(e, WHOLE_IDS);
-        let walk = |inputs: &PlanInputs,
+        let walk = |(inputs, ctx): (&PlanInputs, usize),
                     shape: PassShape,
-                    feed: Option<&[u32]>|
+                    (ids, feed): (&[u32], Option<&[u32]>)|
          -> Result<(Vec<u32>, Vec<Vec<f32>>), GateError> {
             let plan = inputs.plan(
                 machine,
-                PLACED_CTX,
+                u64::try_from(ctx)?,
                 &model::placement::PlanLevers::default(),
             )?;
             let mut m = Body::open_placed_with(
@@ -1143,32 +1194,105 @@ mod gate {
                 .into());
             }
             m.reset()?;
-            let first = prompt_placed(&mut m, &ids)?;
+            let first = prompt_placed(&mut m, ids)?;
             continuation(&mut m, first, feed)
         };
-        for attention in ATTENTIONS {
-            // The narrow walk runs the same word: the two words' logits differ by their rounding.
-            let narrow_shape = SHAPES[0].attending(attention);
-            let narrow = hy4_pass::inputs_for(inputs, ctx, narrow_shape)?;
-            let (feed, a) = walk(&narrow, narrow_shape, None)?;
-            let shape = WHOLE_SHAPE.attending(attention);
-            let whole = hy4_pass::inputs_for(inputs, ctx, shape)?.card_whole();
-            let (got, b) = walk(&whole, shape, Some(&feed))?;
-            let (w, at) = worst(&b, &a);
-            let held = w <= CHUNK_BAND && got == feed;
-            ok &= held;
-            println!(
-                "{CLAUSE} ids={WHOLE_IDS} attention={} wide={}x{} narrow={}x{} ids_equal={} \
-                 worst_logits_rel={w:.3e} (step {at}) band={CHUNK_BAND:.1e} {}",
-                attention.word(),
-                shape.units,
-                shape.rows,
-                narrow_shape.units,
-                narrow_shape.rows,
-                got == feed,
-                verdict(held)
-            );
+        for (wide, n, ctx) in WHOLES {
+            let (ids, ctx) = (repeated(e, n), usize::try_from(ctx)?);
+            for attention in ATTENTIONS {
+                // The narrow walk runs the same word: the two words' logits differ by their rounding.
+                let narrow_shape = SHAPES[0].attending(attention);
+                let narrow = hy4_pass::inputs_for(inputs, ctx, narrow_shape)?;
+                let (feed, a) = walk((&narrow, ctx), narrow_shape, (&ids, None))?;
+                let shape = wide.attending(attention);
+                let whole = hy4_pass::inputs_for(inputs, ctx, shape)?.card_whole();
+                let (got, b) = walk((&whole, ctx), shape, (&ids, Some(&feed)))?;
+                let (w, at) = worst(&b, &a);
+                let held = w <= CHUNK_BAND && got == feed;
+                ok &= held;
+                println!(
+                    "{CLAUSE} ids={n} attention={} wide={}x{} narrow={}x{} ids_equal={} \
+                     worst_logits_rel={w:.3e} (step {at}) band={CHUNK_BAND:.1e} {}",
+                    attention.word(),
+                    shape.units,
+                    shape.rows,
+                    narrow_shape.units,
+                    narrow_shape.rows,
+                    got == feed,
+                    verdict(held)
+                );
+            }
         }
+        Ok(ok)
+    }
+
+    /// Clause `wide_unit_yields_to_the_experts` (the module header): `inputs` and `machine` the
+    /// fixture's.
+    fn wide_unit_yields_to_the_experts(
+        (inputs, machine): (&PlanInputs, &model::placement::Machine),
+    ) -> Result<bool, GateError> {
+        const CLAUSE: &str = "wide_unit_yields_to_the_experts";
+        if !tier::run_clause(CLAUSE, Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let ctx = usize::try_from(PLACED_CTX)?;
+        let levers = model::placement::PlanLevers::default();
+        // The pick on a pool of `bytes` (the card's own memory where `None`) of which the card may use
+        // `usable`, and the experts its plan leaves on the host.
+        let pick = |bytes: Option<u64>, usable: u64| -> Result<(PassShape, u64), GateError> {
+            let mut machine = machine.clone();
+            *machine.unified_mut() = bytes.map(|bytes| UnifiedPool { bytes });
+            machine.cards[0].usable_bytes = usable;
+            let picked = hy4_pass::pick(inputs, ctx, &machine, &|i, m| {
+                i.plan(m, PLACED_CTX, &levers).map(|_| ())
+            })?
+            .map_err(|no| no.to_string())?;
+            let held = hy4_pass::inputs_for(inputs, ctx, picked.shape)?;
+            let plan = held.plan(&machine, PLACED_CTX, &levers)?;
+            Ok((picked.shape, plan.host.experts))
+        };
+        // The least of `0..=hi` bytes at which `at` picks the wide unit, that pick, and the one a byte
+        // under it.
+        let edge = |mut hi: u64, at: &dyn Fn(u64) -> Result<(PassShape, u64), GateError>| {
+            let mut lo = 0u64;
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                match at(mid) {
+                    Ok((shape, _)) if shape.rows == WIDE_SHAPE.rows => hi = mid,
+                    _ => lo = mid,
+                }
+            }
+            Ok::<_, GateError>((hi, at(hi)?, at(lo)?))
+        };
+        let card = machine.cards[0].usable_bytes;
+        let pool = 2 * card;
+        let own = pick(None, card)?;
+        let roomy = pick(Some(pool), card)?;
+        let (pool_least, pool_held, pool_short) = edge(pool, &|bytes| pick(Some(bytes), card))?;
+        let (card_least, card_held, card_short) = edge(card, &|usable| pick(Some(pool), usable))?;
+        let wide = (WIDE_SHAPE.attending(own.0.attention), 0);
+        let yields =
+            |(shape, hosted): (PassShape, u64)| shape.rows < WIDE_SHAPE.rows && hosted == 0;
+        let ok = own.0.rows == WHOLE_SHAPE.rows
+            && [roomy, pool_held, card_held]
+                .iter()
+                .all(|held| *held == wide)
+            && yields(pool_short)
+            && yields(card_short);
+        println!(
+            "{CLAUSE} own_memory={} (host experts {}) shared={} least_pool={pool_least}B (host experts {}), a byte less={} \
+             (host experts {}) least_card={card_least}B (host experts {}), a byte less={} (host experts {}) {}",
+            hy4_pass::shape_name(own.0),
+            own.1,
+            hy4_pass::shape_name(roomy.0),
+            pool_held.1,
+            hy4_pass::shape_name(pool_short.0),
+            pool_short.1,
+            card_held.1,
+            hy4_pass::shape_name(card_short.0),
+            card_short.1,
+            verdict(ok)
+        );
         Ok(ok)
     }
 

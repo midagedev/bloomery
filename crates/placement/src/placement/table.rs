@@ -294,7 +294,7 @@ pub struct HostTotals {
     /// the position rows beside it); 0 with a stage card.
     pub stage_kv_bytes: u64,
     /// Host memory a prompt pass makes at the first call that runs it and keeps
-    /// ([`Plan::host_prompt`]); 0 where no pass runs or the room holds none, and a load makes
+    /// ([`Plan::host_prompt`]), or makes at the load ([`Plan::host_prompt_at_load`]); 0 where no pass runs or the room holds none, and a load makes
     /// no more of it than this. Counted with the shadows in the plan's host need, and on a plan
     /// that charges its host K/V at the floor inside the growth ([`HostTotals::grow`]).
     pub prompt_bytes: u64,

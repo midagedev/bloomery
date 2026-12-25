@@ -870,9 +870,10 @@ fn common(a: &[u32], b: &[u32]) -> usize {
 /// A body that keeps a checkpoint ([`Cut::Checkpoint`]) runs a second shape of
 /// the clause: the first request asks [`CHECKPOINT_REPLY`] tokens, so the
 /// positions the cut takes back wrap every ring of the state, the second
-/// prompt extends the first and keeps its call's end (the prompt but its last
-/// id, which the server steps), and the same second prompt on the cache-off
-/// run answers the same ids; the shorter third prompt
+/// prompt extends the first, leaves its reply at the first id and keeps its
+/// call's end (the prompt but its last id, which the server steps), and the
+/// same second prompt on the cache-off run answers the same ids; the shorter
+/// third prompt
 /// is asked after it, keeps no more than it shares (no checkpoint stands at
 /// or below the shared prefix, so the model starts over) and answers the ids
 /// of its cache-off run.
@@ -939,7 +940,18 @@ fn live_slot_keeps_the_prefix(
     } else {
         format!("{PREFIX_TEXT} {Q1} {answer} {Q2}")
     };
-    let ids2 = tokenized(url, &p2)?;
+    let mut ids2 = tokenized(url, &p2)?;
+    // The same-answer hold below reads the checkpoint at the first prompt's end. Where the answer's
+    // text tokenizes back into the ids the reply took, the second prompt would resume at the reply's
+    // end instead, on rows the decode steps wrote and the cache-off run's pass does not: another
+    // arithmetic (2026-12-25: six of six such answers part on the build before the change that met
+    // it). So the second prompt leaves the reply at its first id.
+    if matches!(c.cut, Cut::Checkpoint) {
+        while ids2.len() > ids1.len() + 1 && ids2.get(ids1.len()) == first.tokens.first() {
+            ids2.remove(ids1.len());
+        }
+    }
+    let ids2 = ids2;
     if matches!(
         c.cut,
         Cut::EveryPosition | Cut::Checkpoint | Cut::CheckpointBand

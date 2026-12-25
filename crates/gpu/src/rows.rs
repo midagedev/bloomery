@@ -40,7 +40,7 @@
 use crate::GpuError;
 use crate::launch_u32;
 use crate::q8f32::{ByteBlocks, Mxfp8Bytes};
-use crate::tensor::WindowMut;
+use crate::tensor::{PinnedStage, Window, WindowMut};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::float::{fma_rn_f32, mul_rn_f32};
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread};
@@ -52,6 +52,7 @@ use gguf::quant::{E4m3Rows, Nvfp4Rows, QuantError, dequant_row};
 use gguf::{GgmlType, Split};
 use model::part::StoredRows;
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -74,7 +75,8 @@ pub enum RowFormat {
     Q5_1,
     /// GGML's BF16 values ([`GgmlType::BF16`]), a u16 a value.
     Bf16,
-    /// bloomery's F8 rows ([`GgmlType::F8E4M3_ROWS`]) at the table's scale.
+    /// E4M3 bytes: bloomery's F8 rows ([`GgmlType::F8E4M3_ROWS`]) at the table's scale, or a table
+    /// of a type that has none ([`GgmlType::F8E4M3`]) at 1.
     F8(Box<E4m3Rows>),
     /// bloomery's NVFP4 rows ([`GgmlType::NVFP4_ROWS`]) at the table's scale.
     Nvfp4(Box<Nvfp4Rows>),
@@ -102,6 +104,7 @@ impl RowFormat {
             GgmlType::Q5_0 => Some(RowFormat::Q5_0),
             GgmlType::Q5_1 => Some(RowFormat::Q5_1),
             GgmlType::BF16 => Some(RowFormat::Bf16),
+            GgmlType::F8E4M3 => Some(RowFormat::F8(Box::new(E4m3Rows::new(1.0)))),
             GgmlType::F8E4M3_ROWS => Some(RowFormat::F8(Box::new(E4m3Rows::new(scale()?)))),
             GgmlType::NVFP4_ROWS => Some(RowFormat::Nvfp4(Box::new(Nvfp4Rows::new(scale()?)))),
             _ => None,
@@ -571,58 +574,137 @@ impl RowKernels {
             ));
         }
         for (k, part) in raw.chunks(step).enumerate() {
-            let units = part.len() / unit;
             let from = launch_u32(WHAT, "at", at + k * step / unit * per)?;
-            let grid = launch_u32(WHAT, "grid", units.div_ceil(BLOCK as usize))?;
-            let n = launch_u32(WHAT, "units", units)?;
             WindowMut::<u8>::of_mut(staging, 0, part.len())?.copy_from_host(stream, part)?;
-            let cfg = LaunchConfig1D::new(grid, BLOCK, 0);
-            match (format, laid) {
-                (RowFormat::Nvfp4(fp4), Laid::Planes) => {
-                    let prep = self.module.prepare_rows_nvfp4_planes(cfg)?;
-                    self.module.rows_nvfp4_planes(
-                        stream,
-                        &prep,
-                        staging,
-                        n,
-                        fp4.scale(),
-                        from,
-                        e,
-                    )?;
-                }
-                (RowFormat::Nvfp4(fp4), Laid::Rows) => {
-                    let prep = self.module.prepare_rows_nvfp4(cfg)?;
-                    self.module
-                        .rows_nvfp4(stream, &prep, staging, n, fp4.scale(), from, e)?;
-                }
-                (RowFormat::Iq4Nl, _) => {
-                    let prep = self.module.prepare_rows_iq4nl(cfg)?;
-                    self.module.rows_iq4nl(stream, &prep, staging, n, from, e)?;
-                }
-                (RowFormat::Q8_0, _) => {
-                    let prep = self.module.prepare_rows_q8_0(cfg)?;
-                    self.module.rows_q8_0(stream, &prep, staging, n, from, e)?;
-                }
-                (RowFormat::Q5_0, _) => {
-                    let prep = self.module.prepare_rows_q5_0(cfg)?;
-                    self.module.rows_q5_0(stream, &prep, staging, n, from, e)?;
-                }
-                (RowFormat::Q5_1, _) => {
-                    let prep = self.module.prepare_rows_q5_1(cfg)?;
-                    self.module.rows_q5_1(stream, &prep, staging, n, from, e)?;
-                }
-                (RowFormat::Bf16, _) => {
-                    let prep = self.module.prepare_rows_bf16(cfg)?;
-                    self.module.rows_bf16(stream, &prep, staging, n, from, e)?;
-                }
-                (RowFormat::F8(f8), _) => {
-                    let prep = self.module.prepare_rows_f8(cfg)?;
-                    self.module
-                        .rows_f8(stream, &prep, staging, n, f8.scale(), from, e)?;
-                }
+            self.launch(stream, (format, laid, part.len() / unit), staging, from, e)?;
+        }
+        Ok(())
+    }
+
+    /// The decode of `units` whole units of `format` laid as `laid` at the front of `raw`, on the
+    /// card, into `e` from value `from` on: one launch behind what `stream` holds. The caller made
+    /// the refusals ([`RowFormat::check`], the values inside `e`).
+    fn launch(
+        &self,
+        stream: &CudaStream,
+        (format, laid, units): (&RowFormat, Laid, usize),
+        raw: &DeviceBuffer<u8>,
+        from: u32,
+        e: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "rows enqueue";
+        let grid = launch_u32(WHAT, "grid", units.div_ceil(BLOCK as usize))?;
+        let n = launch_u32(WHAT, "units", units)?;
+        let cfg = LaunchConfig1D::new(grid, BLOCK, 0);
+        match (format, laid) {
+            (RowFormat::Nvfp4(fp4), Laid::Planes) => {
+                let prep = self.module.prepare_rows_nvfp4_planes(cfg)?;
+                self.module
+                    .rows_nvfp4_planes(stream, &prep, raw, n, fp4.scale(), from, e)?;
+            }
+            (RowFormat::Nvfp4(fp4), Laid::Rows) => {
+                let prep = self.module.prepare_rows_nvfp4(cfg)?;
+                self.module
+                    .rows_nvfp4(stream, &prep, raw, n, fp4.scale(), from, e)?;
+            }
+            (RowFormat::Iq4Nl, _) => {
+                let prep = self.module.prepare_rows_iq4nl(cfg)?;
+                self.module.rows_iq4nl(stream, &prep, raw, n, from, e)?;
+            }
+            (RowFormat::Q8_0, _) => {
+                let prep = self.module.prepare_rows_q8_0(cfg)?;
+                self.module.rows_q8_0(stream, &prep, raw, n, from, e)?;
+            }
+            (RowFormat::Q5_0, _) => {
+                let prep = self.module.prepare_rows_q5_0(cfg)?;
+                self.module.rows_q5_0(stream, &prep, raw, n, from, e)?;
+            }
+            (RowFormat::Q5_1, _) => {
+                let prep = self.module.prepare_rows_q5_1(cfg)?;
+                self.module.rows_q5_1(stream, &prep, raw, n, from, e)?;
+            }
+            (RowFormat::Bf16, _) => {
+                let prep = self.module.prepare_rows_bf16(cfg)?;
+                self.module.rows_bf16(stream, &prep, raw, n, from, e)?;
+            }
+            (RowFormat::F8(f8), _) => {
+                let prep = self.module.prepare_rows_f8(cfg)?;
+                self.module
+                    .rows_f8(stream, &prep, raw, n, f8.scale(), from, e)?;
             }
         }
         Ok(())
+    }
+}
+
+/// Rows on their way to the card behind the work it already holds: page-locked bytes the caller
+/// fills and a card buffer they land in, for a decode launched on the same stream. Nothing here
+/// waits for the stream's work: [`RowStage::host_mut`] waits only until the card has taken the
+/// bytes landed last, so a walk's rows are staged while the card runs the walk before it.
+/// Load-time buffers, held for the load's life.
+pub struct RowStage {
+    host: PinnedStage<u8>,
+    raw: DeviceBuffer<u8>,
+}
+
+impl RowStage {
+    /// A stage of `bytes` bytes, on the host and on the card. Load-time only.
+    pub fn new(stream: &CudaStream, bytes: usize) -> Result<RowStage, GpuError> {
+        Ok(RowStage {
+            host: PinnedStage::new(stream.context(), bytes)?,
+            raw: DeviceBuffer::zeroed(stream, bytes)?,
+        })
+    }
+
+    /// The bytes a stage holds, on the card and as many page-locked on the host.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.raw.len()
+    }
+
+    /// The host bytes to fill, once the card has taken what was landed from them last.
+    pub fn host_mut(&mut self) -> Result<&mut [u8], GpuError> {
+        self.host.host_mut()
+    }
+
+    /// The bytes `at` of the stage, whole rows of `format`, decoded into `e` from value `to` on: one
+    /// copy and one launch behind what `stream` holds. Refused by name before anything is enqueued:
+    /// bytes past the stage, values past `e`, what [`RowFormat::decode`] refuses. The host bytes
+    /// stay as they are until the next [`RowStage::host_mut`].
+    pub fn land(
+        &mut self,
+        stream: &CudaStream,
+        kernels: &RowKernels,
+        (format, at): (&RowFormat, Range<usize>),
+        e: &mut DeviceBuffer<f32>,
+        to: usize,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "rows land";
+        let bytes = at.len();
+        let past = || {
+            GpuError::shape(
+                WHAT,
+                format!("bytes {at:?} of a stage of {}", self.raw.len()),
+            )
+        };
+        let raw = self.host.as_slice().get(at.clone()).ok_or_else(past)?;
+        let values = format.values(Laid::Rows, bytes)?;
+        if to.checked_add(values).is_none_or(|end| end > e.len()) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("{values} values from {to} into {} decoded", e.len()),
+            ));
+        }
+        format.check(raw, Laid::Rows)?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        let from = launch_u32(WHAT, "at", to)?;
+        self.host
+            .upload_range(stream, at.start, &mut self.raw, at.start, bytes)?;
+        let raw = Window::<u8>::of(&self.raw, at.start, bytes)?;
+        let units = bytes / format.unit().0;
+        kernels.launch(stream, (format, Laid::Rows, units), &raw, from, e)
     }
 }
 
@@ -784,13 +866,14 @@ impl RowRead {
         }
     }
 
-    /// Every read held ahead dropped, the one on the helper drained first:
-    /// a new prompt call's reads start from none.
-    pub fn restart(&mut self) -> Result<(), GpuError> {
-        self.drain()?;
+    /// Every read held ahead dropped, the one on the helper waited out: a new prompt call's reads
+    /// start from none, whatever stopped the call before it. The rows of a dropped read are taken by
+    /// nobody, so a read of them that failed is not this call's to refuse: a call that names those
+    /// rows reads them itself and is refused then.
+    pub fn restart(&mut self) {
+        let _dropped = self.drain();
         self.recycle_front();
         self.ahead.clear();
-        Ok(())
     }
 
     /// A read held ahead, `n` positions at `pos`, its row ids written by
@@ -826,7 +909,7 @@ impl RowRead {
     /// The fill of `n` positions at `pos` naming `ids` taken in: the read
     /// held ahead when it is this fill's, else every read held ahead
     /// dropped. Whether the fill's rows are then on the helper.
-    fn take_in(&mut self, pos: u32, n: usize, ids: &[u32]) -> Result<bool, GpuError> {
+    fn take_in(&mut self, pos: u32, n: usize, ids: &[u32]) -> bool {
         self.read = false;
         let own = self
             .ahead
@@ -835,16 +918,16 @@ impl RowRead {
         if own {
             self.recycle_front();
         } else {
-            self.restart()?;
+            self.restart();
         }
-        Ok(self.flight)
+        self.flight
     }
 
     /// `ids`, the rows of the fill of `n` positions at `pos`, on the helper:
     /// the read held ahead when it is this fill's, else submitted now.
     /// [`RowRead::finish`] takes them.
     pub fn start(&mut self, pos: u32, n: usize, ids: &[u32]) -> Result<(), GpuError> {
-        if !self.take_in(pos, n, ids)? {
+        if !self.take_in(pos, n, ids) {
             self.rows
                 .submit(std::iter::repeat_n(ids, self.planes()))
                 .map_err(|e| GpuError::plan(WHAT, e))?;
@@ -857,7 +940,7 @@ impl RowRead {
     /// read held ahead when it is this fill's, else the rows read now
     /// ([`Prefetcher::read_now`]). [`RowRead::finish`] takes them.
     pub fn read_now(&mut self, pos: u32, n: usize, ids: &[u32]) -> Result<(), GpuError> {
-        if !self.take_in(pos, n, ids)? {
+        if !self.take_in(pos, n, ids) {
             let planes = self.planes();
             let t = Instant::now();
             let r = self.rows.read_now(std::iter::repeat_n(ids, planes));
@@ -887,5 +970,123 @@ impl RowRead {
         }
         self.start_front()?;
         Ok(self.rows.filled())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RowRead;
+    use engram::{EngramError, RowTable};
+    use std::sync::Arc;
+
+    /// A table of [`Table::ROWS`] rows of 4 bytes, each its id's; a row past them fails its read as
+    /// a drive's error does.
+    struct Table;
+
+    impl Table {
+        const ROWS: u32 = 64;
+
+        fn bytes(ids: &[u32]) -> Vec<u8> {
+            ids.iter()
+                .flat_map(|id| (id * 0x0101_0101).to_le_bytes())
+                .collect()
+        }
+    }
+
+    impl RowTable for Table {
+        fn row_bytes(&self) -> u64 {
+            4
+        }
+        fn prefetch(&self, _: &[u32]) -> Result<(), EngramError> {
+            Ok(())
+        }
+        fn populate(&self, _: &[u32]) -> Result<(), EngramError> {
+            Ok(())
+        }
+        fn resident_rows(&self, _: &[u32]) -> Result<u64, EngramError> {
+            Ok(0)
+        }
+        fn copy_rows(&self, ids: &[u32], out: &mut [u8]) -> Result<(), EngramError> {
+            if ids.iter().any(|&id| id >= Table::ROWS) {
+                return Err(EngramError::Prefetch("the drive gave no such row"));
+            }
+            out.copy_from_slice(&Table::bytes(ids));
+            Ok(())
+        }
+    }
+
+    fn reader() -> RowRead {
+        RowRead::over(Arc::new(vec![Table]), (8, 2)).expect("a reader of 8 rows")
+    }
+
+    /// Hold the reads `calls` (each at its position, one position a row) and start the first.
+    fn hold(r: &mut RowRead, calls: &[(u32, &[u32])]) {
+        for &(pos, ids) in calls {
+            assert!(r.read_ahead((pos, ids.len(), ids.len()), |out| {
+                out.copy_from_slice(ids);
+                true
+            }));
+        }
+        r.start_front().expect("the front read starts");
+    }
+
+    fn take(r: &mut RowRead, pos: u32, ids: &[u32]) -> Result<Vec<u8>, String> {
+        r.read_now(pos, ids.len(), ids).map_err(|e| e.to_string())?;
+        r.finish().map(<[u8]>::to_vec).map_err(|e| e.to_string())
+    }
+
+    /// A prompt call takes the reads held ahead for it in order, each read's bytes its own ids'.
+    #[test]
+    fn a_calls_reads_come_in_order() {
+        let mut r = reader();
+        hold(&mut r, &[(0, &[3, 1]), (0, &[9, 9]), (2, &[63])]);
+        assert_eq!(take(&mut r, 0, &[3, 1]).unwrap(), Table::bytes(&[3, 1]));
+        assert_eq!(take(&mut r, 0, &[9, 9]).unwrap(), Table::bytes(&[9, 9]));
+        assert_eq!(take(&mut r, 2, &[63]).unwrap(), Table::bytes(&[63]));
+        assert!(r.ahead.is_empty() && !r.flight);
+    }
+
+    /// A call stopped with reads held ahead leaves none of them to the next one, at the same
+    /// position and of the same length or not, dropped first or not.
+    #[test]
+    fn a_stopped_calls_rows_are_not_the_next_calls() {
+        for restarted in [false, true] {
+            let mut r = reader();
+            hold(&mut r, &[(0, &[3, 1]), (0, &[5, 6])]);
+            if restarted {
+                r.restart();
+                assert!(r.ahead.is_empty() && !r.flight);
+            }
+            assert_eq!(take(&mut r, 0, &[7, 2]).unwrap(), Table::bytes(&[7, 2]));
+            assert!(r.ahead.is_empty() && !r.flight, "restarted {restarted}");
+            assert_eq!(take(&mut r, 0, &[5, 6]).unwrap(), Table::bytes(&[5, 6]));
+        }
+    }
+
+    /// A stopped call's read that failed on the helper is dropped with its call: the next call's rows
+    /// come, and a call that names the failing row is itself refused. FAIL-first: a restart that hands
+    /// the dropped read's error on refuses the next call for a row it never named.
+    #[test]
+    fn a_stopped_calls_failed_read_is_not_the_next_calls_error() {
+        let mut r = reader();
+        hold(&mut r, &[(0, &[3, 99]), (0, &[5, 6])]);
+        assert_eq!(take(&mut r, 0, &[7, 2]), Ok(Table::bytes(&[7, 2])));
+        assert!(r.ahead.is_empty() && !r.flight);
+        let named = take(&mut r, 0, &[3, 99]).unwrap_err();
+        assert!(named.contains("no such row"), "{named}");
+    }
+
+    /// A read held ahead that failed ends its own fill by name, never with bytes: none are handed
+    /// out, and the fill after it reads its own.
+    #[test]
+    fn a_failed_read_is_a_named_error_and_no_bytes() {
+        let mut r = reader();
+        hold(&mut r, &[(0, &[3, 1]), (0, &[64])]);
+        assert_eq!(take(&mut r, 0, &[3, 1]).unwrap(), Table::bytes(&[3, 1]));
+        let named = take(&mut r, 0, &[64]).unwrap_err();
+        assert!(named.contains("no such row"), "{named}");
+        assert!(r.rows.filled().is_empty());
+        assert!(r.finish().is_err(), "a fill that was never started");
+        assert_eq!(take(&mut r, 1, &[8]).unwrap(), Table::bytes(&[8]));
     }
 }
