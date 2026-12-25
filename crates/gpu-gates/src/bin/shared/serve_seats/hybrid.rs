@@ -346,6 +346,9 @@ pub trait Family: Sized + 'static {
     /// ([`bloomery_levers::ResidencyPick::serving`]).
     const RESIDENCY_SERVING: &'static str = bloomery_levers::RESIDENCY_SERVING;
 
+    /// [`Tiered::CTX_KEEPS`]; read only by a family that runs a residency word unset.
+    const CTX_KEEPS: Option<(u64, u64)> = None;
+
     /// The records the seat prints, registered once at `main`.
     fn register(args: &[String]);
 
@@ -1040,6 +1043,9 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
     );
     // The lever's value is read here, once: off, the seat keeps no statistics.
     let stats = if Levers::from_env().map_err(|e| e.to_string())?.step_stats() {
+        if let Some(r) = s.model_mut().body_parts(F::NAME)?.2.residency_parts() {
+            r.glue.log_passes(0);
+        }
         Some(SeatStats::open(
             s.model().body(F::NAME)?.host_tier(),
             s.model().gpu(),
@@ -1125,9 +1131,23 @@ impl<F: Family> Hybrid<F> {
         self.stats.is_some().then(Instant::now)
     }
 
-    /// The `stat step` record of the pass that began at `began` ([`Hybrid::clock`]); nothing
-    /// with the lever off.
+    /// The `residency pass` records of the boundaries the last call made, on stderr; nothing on a
+    /// load with no machine, or with `BLOOMERY_STEP_STATS` off, which keeps no report.
+    fn print_passes(&mut self) -> Result<(), GateError> {
+        if let Some(r) = (self.s.model_mut().body_parts(F::NAME)?.2).residency_parts() {
+            for (kind, report) in r.glue.take_passes() {
+                record::residency_pass_of(kind, &report).eprint();
+            }
+        }
+        Ok(())
+    }
+
+    /// The `stat step` record of the pass that began at `began` ([`Hybrid::clock`]) and its
+    /// residency boundaries; nothing with the lever off.
     fn counted(&mut self, began: Option<Instant>) -> Result<(), GateError> {
+        if self.stats.is_some() {
+            self.print_passes()?;
+        }
         let (Some(stats), Some(began)) = (self.stats.as_mut(), began) else {
             return Ok(());
         };
@@ -1145,8 +1165,11 @@ impl<F: Family> Hybrid<F> {
     }
 
     /// After a prompt call: the statistics read again, so the next pass's deltas leave the
-    /// call's counters out.
+    /// call's counters out; the call's residency boundaries first.
     fn rebase_stats(&mut self) -> Result<(), GateError> {
+        if self.stats.is_some() {
+            self.print_passes()?;
+        }
         let Some(stats) = self.stats.as_mut() else {
             return Ok(());
         };
@@ -1520,6 +1543,7 @@ impl<F: Family> Tiered for Hybrid<F> {
     const SERVES: &'static str = F::SERVES;
     const TIER_RULE: TierRule = F::TIER_RULE;
     const CACHE_FORMAT: Option<&'static str> = F::CACHE_FORMAT;
+    const CTX_KEEPS: Option<(u64, u64)> = F::CTX_KEEPS;
     const RESIDENT: bool = <<F::Body as Batch>::Sequences as SequenceSlots<F::Body>>::RESIDENT;
     const ONE_PASS: bool = false;
 

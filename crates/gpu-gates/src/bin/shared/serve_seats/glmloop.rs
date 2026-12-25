@@ -68,6 +68,9 @@ impl Family for GlmLoop {
     const ALIAS: &'static str = "glm-5.4";
     const FAMILY: &'static str = "glmloop";
     const SERVES: &'static str = "glm_loop";
+    /// Seven eighths. A policy: a position costs the card what 1/126 of an expert does, and the
+    /// experts on the card are what the residency moves.
+    const CTX_KEEPS: Option<(u64, u64)> = Some((7, 8));
 
     fn accepts(arch: Arch) -> bool {
         matches!(arch, Arch::GlmLoop)

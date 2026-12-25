@@ -5,8 +5,8 @@
 use super::*;
 use crate::placement::churn::ChurnPool;
 use crate::placement::ctx_ask::{
-    Ask, Limit, Probe, Rule, Short, Side, Steps, card_experts_floor, choose, residency_pool_floor,
-    short_of,
+    Ask, Limit, Probe, Rule, Short, Side, Steps, card_experts_floor, choose, experts_share,
+    residency_pool_floor, short_of,
 };
 use crate::placement::workstation::{HostNeed, HostRead};
 
@@ -119,6 +119,25 @@ fn the_floor_asks_no_more_than_a_layers_stack_holds() {
     let plan = plan_with(&model, &machine, 80, &Kv, None).expect("a plan");
     assert_eq!(plan.n_l, [8, 8, 8, 8], "a card with room for every expert");
     card_experts_floor(&plan, 0, 9).expect("a layer holds its eight, all it has");
+}
+
+/// The share is read of the layer the card gives the fewest, rounds down,
+/// never falls under what the word runs on, and is none where that layer
+/// holds less than the word needs. FAIL-first: the most a layer holds read in
+/// the fewest's place gives 5 in the first case; a share with no lower bound
+/// gives 1 in the second.
+#[test]
+fn a_share_of_the_floor_plans_experts_is_what_a_default_keeps() {
+    let model = layered(4);
+    let share = |spare, share, fewest| {
+        let machine = card_of(spare);
+        let plan = plan_with(&model, &machine, 80, &Kv, None).expect("a plan");
+        experts_share(&plan, 0, share, fewest)
+    };
+    assert_eq!(share(21, (7, 8), 2), Some(4), "layers of 6, 5, 5, 5");
+    assert_eq!(share(12, (1, 2), 2), Some(2), "layers of 3");
+    assert_eq!(share(5, (7, 8), 2), None, "a layer of one");
+    assert_eq!(share(0, (7, 8), 0), Some(0), "nothing held, nothing needed");
 }
 
 /// A stage with no routed stack has no experts to ask for.

@@ -3886,6 +3886,7 @@ pub static BLOOMERY_SERVE_HYBRID: &[&Kind] = kinds![
     groups::host_tier::ARENA,
     groups::host_tier::CENSUS,
     groups::host_stats::STATS,
+    &[&RESIDENCY_PASS],
     groups::bind::CACHE,
     groups::bind::SLOTS,
     groups::elastic::GROUP,

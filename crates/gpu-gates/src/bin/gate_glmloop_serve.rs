@@ -40,6 +40,14 @@
 //! not depend on where it is cut. FAIL-first: a checkpoint put back without its rows keeps the same
 //! count and writes other probabilities; a sequence of the common budget alone has no slot for that
 //! start and keeps [`DEEP_LED`].
+//!
+//! `requests_move_experts`: a server of its own with `BLOOMERY_RESIDENCY` unset, on a card budget that
+//! leaves about half of a small file's experts to the host. It resolves the serving word; a second turn
+//! keeps every id of the first and its reply but the last; a deep cut goes back to its checkpoint as
+//! above; a stream whose client hangs up ends short of its tokens and the next request is answered; and
+//! over the requests flips landed (`BLOOMERY_STEP_STATS`'s `residency pass` records). It compares no ids:
+//! a value depends on which leg summed it. FAIL-first: a server under `BLOOMERY_RESIDENCY=off` resolves
+//! no serving word and lands none.
 
 #[cfg(all(feature = "deepseek41", feature = "glmloop"))]
 fn main() -> std::process::ExitCode {
@@ -62,10 +70,14 @@ mod serve_gate;
 
 #[cfg(all(feature = "deepseek41", feature = "glmloop"))]
 mod gate {
+    use std::io::{BufRead, BufReader, Write};
     use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
 
     use bloomery_gpu_gates::serve_client::{
-        ChatReply, check, curl, file_template, json_of, repeated_ids, scripted_call, tokenized,
+        ChatReply, SeatGate, Served, check, completion, curl, file_template, json_of, metric,
+        repeated_ids, residency_lever_resolved, scripted_call, server_log, tokenized,
     };
     use bloomery_gpu_gates::{GateError, record, ref_model_path, tier};
     use gguf::Split;
@@ -123,6 +135,9 @@ mod gate {
     /// What the second request adds to the shared ids, and the tokens it makes.
     const DEEP_TAIL: usize = 64;
     const DEEP_TOKENS: usize = 16;
+    /// The tokens the hung-up stream asks, and the event its client leaves at.
+    const HUNG_ASKED: usize = 1024;
+    const HUNG_AT: usize = 8;
     const DEEP_TEXT: &str = "A ship left the harbour at dawn with a cargo of salt and copper.";
     const DEEP_OTHER: &str = "Seven quiet lamps burned above the empty station platform.";
 
@@ -227,18 +242,19 @@ mod gate {
         Ok(rows && !live_ids.is_empty() && (!judged || held && apart <= APART_CUT))
     }
 
-    /// `deep_cut_returns_to_a_checkpoint` (the module's doc) on the running server.
-    fn deep_cut(url: &dyn Fn(&str) -> String, dir: &Path) -> Result<bool, GateError> {
-        let ask = |name: &str, ids: &[u32], n: usize, cache: bool| {
-            probed(url, dir, name, (ids, n, cache))
-        };
-        // `stepped_rows` leaves its prompt in the slot.
+    /// The deep cut's two requests, the slot holding [`STEPPED_TEXT`]'s prompt: the first's answer,
+    /// the second's ids and its answer.
+    fn deep_asks(
+        url: &dyn Fn(&str) -> String,
+        dir: &Path,
+    ) -> Result<(Value, Vec<u32>, Value), GateError> {
+        let ask = |name: &str, ids: &[u32], n: usize| probed(url, dir, name, (ids, n, true));
         let mut first = tokenized(url, STEPPED_TEXT)?;
         first.truncate(DEEP_LED);
         first.extend(repeated_ids(url, DEEP_TEXT, DEEP - DEEP_LED)?);
         let mut second = first[..DEEP_SHARED].to_vec();
         second.extend(repeated_ids(url, DEEP_OTHER, DEEP_TAIL)?);
-        let opened = ask("deep_first", &first, DEEP_REPLY, true)?;
+        let opened = ask("deep_first", &first, DEEP_REPLY)?;
         let made = opened["tokens"].as_array().map_or(0, Vec::len);
         if made < DEEP_REPLY_LEAST {
             return Err(format!(
@@ -247,16 +263,23 @@ mod gate {
             )
             .into());
         }
-        let back = ask("deep_back", &second, DEEP_TOKENS, true)?;
-        let fresh = ask("deep_fresh", &second, DEEP_TOKENS, false)?;
+        let back = ask("deep_back", &second, DEEP_TOKENS)?;
+        Ok((opened, second, back))
+    }
+
+    /// `deep_cut_returns_to_a_checkpoint` (the module's doc) on the running server, after
+    /// `stepped_rows`, which leaves its prompt in the slot.
+    fn deep_cut(url: &dyn Fn(&str) -> String, dir: &Path) -> Result<bool, GateError> {
+        let (opened, second, back) = deep_asks(url, dir)?;
+        let made = opened["tokens"].as_array().map_or(0, Vec::len);
+        let fresh = probed(url, dir, "deep_fresh", (&second, DEEP_TOKENS, false))?;
         let kept = |v: &Value| v["timings"]["cache_n"].as_u64();
         let probs = |v: &Value| v["completion_probabilities"].as_array().map_or(0, Vec::len);
         let same = back["completion_probabilities"] == fresh["completion_probabilities"];
         println!(
-            "deep cut: {} ids, {:?} of them kept (want {DEEP_LED}), and {made} tokens, then {} ids that share {DEEP_SHARED}: kept {:?} (want \
+            "deep cut: {DEEP} ids, {:?} of them kept (want {DEEP_LED}), and {made} tokens, then {} ids that share {DEEP_SHARED}: kept {:?} (want \
              {DEEP_KEPT}), the cache-off run {:?} (want 0); {} and {} tokens with probabilities, the \
              same values {same}",
-            first.len(),
             kept(&opened),
             second.len(),
             kept(&back),
@@ -269,6 +292,141 @@ mod gate {
             && kept(&fresh) == Some(0)
             && probs(&back) > 0
             && same)
+    }
+
+    /// A streamed `/completion` of `ids` whose client hangs up at its [`HUNG_AT`]th token.
+    fn hung_up(url: &dyn Fn(&str) -> String, ids: &[u32]) -> Result<(), GateError> {
+        let body = json!({
+            "prompt": ids, "n_predict": HUNG_ASKED, "temperature": 0, "ignore_eos": true,
+            "stream": true, "cache_prompt": true,
+        });
+        let mut client = Command::new("curl")
+            .args(["-sSN", "--max-time", "600", "--data-binary", "@-"])
+            .args(["-H", "Content-Type: application/json"])
+            .arg(url("/completion"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut stdin = client.stdin.take().ok_or("curl: no stdin")?;
+        stdin.write_all(body.to_string().as_bytes())?;
+        drop(stdin);
+        let stdout = client.stdout.take().ok_or("curl: no stdout")?;
+        let mut events = 0;
+        for line in BufReader::new(stdout).lines() {
+            events += usize::from(line?.starts_with("data:"));
+            if events == HUNG_AT {
+                break;
+            }
+        }
+        client.kill()?;
+        client.wait()?;
+        if events < HUNG_AT {
+            return Err(format!("the stream ended after {events} events").into());
+        }
+        Ok(())
+    }
+
+    /// The card budget that leaves about half of the card's experts to the host, `None` where the
+    /// plan already leaves the host some: the bytes the plan takes of the card less half its experts'.
+    fn split_budget(seat: &SeatGate, dir: &Path, file: &Path) -> Result<Option<String>, GateError> {
+        let ctx = CTX.to_string();
+        let unset = [
+            (bloomery_levers::CARD_BUDGET, None),
+            (bloomery_levers::RESIDENCY, None),
+        ];
+        let at = (dir, "residency-plan");
+        let (status, log, text) = seat.plan_under(at, file, &["--ctx", &ctx], &unset)?;
+        if !status.success() {
+            return Err("the plan of the residency clause failed".into());
+        }
+        let plan = log.one(&record::PLAN)?;
+        if plan.u64("host_experts")? > 0 {
+            return Ok(None);
+        }
+        let takes = text
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("need ")?
+                    .split_once("cards=[")?
+                    .1
+                    .split_once(']')
+            })
+            .and_then(|(cards, _)| cards.rsplit_once(':')?.1.parse::<u64>().ok())
+            .ok_or("the plan prints no card bytes")?;
+        Ok(Some(
+            (takes - plan.u64("card_expert_bytes")? / 2).to_string(),
+        ))
+    }
+
+    /// `requests_move_experts` (the module's doc).
+    fn moves_experts(c: &serve_gate::Clauses, dir: &Path, file: &Path) -> Result<bool, GateError> {
+        let seat = SeatGate {
+            model: c.model,
+            kinds: c.kinds,
+        };
+        let budget = split_budget(&seat, dir, file)?;
+        let d = dir.join("residency");
+        std::fs::create_dir_all(&d)?;
+        let (mut cmd, mut args) = seat.command(file)?;
+        cmd.env_remove(bloomery_levers::RESIDENCY)
+            .env(bloomery_levers::STEP_STATS, "1");
+        match &budget {
+            Some(bytes) => cmd.env(bloomery_levers::CARD_BUDGET, bytes),
+            None => cmd.env_remove(bloomery_levers::CARD_BUDGET),
+        };
+        args.extend(["--port", "0", "--ctx"].map(str::to_owned));
+        args.push(CTX.to_string());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut server = Served::spawn_cmd(cmd, &args, &d)?;
+        let err = d.join("server.err");
+        let addr = server.address(&err, 1000, Duration::from_secs(1))?;
+        let url = |p: &str| format!("http://{addr}{p}");
+        let log = server_log(&err, c.kinds)?;
+        let word = match log.first(&record::RESIDENCY_LEVER)? {
+            Some(l) => l.word("residency")?.to_owned(),
+            None => "none".to_owned(),
+        };
+        let resolved =
+            word == bloomery_levers::RESIDENCY_SERVING && residency_lever_resolved(&log)?;
+
+        let kept = |v: &Value| v["timings"]["cache_n"].as_u64();
+        let mut turn = tokenized(&url, STEPPED_TEXT)?;
+        let n = usize::try_from(serve_gate::CHECKPOINT_REPLY)?;
+        let said = probed(&url, &d, "turn_first", (&turn, n, true))?;
+        turn.extend(reply(&named(&said)?).ids);
+        let held = turn.len() as u64 - 1;
+        turn.extend(tokenized(&url, STEPPED_ASK)?);
+        let second = probed(&url, &d, "turn_second", (&turn, DEEP_TOKENS, true))?;
+        let (_, _, back) = deep_asks(&url, &d)?;
+
+        let made = || metric(&url, "tokens_predicted_total");
+        let before = made()?.ok_or("/metrics carries no tokens_predicted_total")?;
+        hung_up(&url, &turn)?;
+        let after = completion(&url, &turn, DEEP_TOKENS, true)?;
+        let wrote = after["tokens"].as_array().map_or(0, Vec::len);
+        let ran = made()?.unwrap_or(f64::NAN) - before;
+        let (health, _) = curl(&url("/health"), None, false)?;
+        server.stop()?;
+
+        let mut landed = 0;
+        for pass in server_log(&err, c.kinds)?.all(&record::RESIDENCY_PASS)? {
+            landed += pass.u64("landed")?;
+        }
+        println!(
+            "requests under residency {word} (card budget {budget:?}): the second turn kept {:?} (want \
+             {held}); the deep cut kept {:?} (want {DEEP_KEPT}); a stream of {HUNG_ASKED} hung up at \
+             {HUNG_AT} and the request after it, {wrote} tokens: {ran} tokens made; /health {health}; \
+             {landed} flips landed",
+            kept(&second),
+            kept(&back),
+        );
+        Ok(resolved
+            && kept(&second) == Some(held)
+            && kept(&back) == Some(DEEP_KEPT as u64)
+            && wrote > 0
+            && ran < HUNG_ASKED as f64
+            && health == 200
+            && landed > 0)
     }
 
     pub fn run() -> Result<(), GateError> {
@@ -319,6 +477,11 @@ mod gate {
                 Ok(held)
             },
         )?;
+        check(
+            &mut ok,
+            "requests_move_experts",
+            moves_experts(&c, &dir, &file)?,
+        );
         serve_gate::finish_one_slot(&c, ok)
     }
 }
