@@ -1,0 +1,3 @@
+^blk\.[0-9]+\.(attn_gate|attn_output|attn_q_b|ffn_(gate|up|down)_shexp)\.weight$=q6_k
+^blk\.(20|23|24|25|26|27|31|33|34|35|36|38)\.ffn_down_exps\.weight$=q6_k
+^blk\.[0-9]+\.ffn_(gate|up|down)_exps\.weight$=q4_k
