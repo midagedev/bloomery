@@ -78,6 +78,9 @@ pub struct BulkCfg {
     /// How long any host wait of the lane may take before it is a named error. A wait for the
     /// copies to land starts it again while the threads stage experts: a slow disk is slow.
     pub deadline: Duration,
+    /// A gate's: a thread waits this long before each expert it stages, so that the reader outruns
+    /// the copies and a read that does not wait for them shows. Zero in every load that serves.
+    pub pace: Duration,
 }
 
 impl Default for BulkCfg {
@@ -90,6 +93,7 @@ impl Default for BulkCfg {
             groups: 6,
             fill_threads: 6,
             deadline: Duration::from_secs(30),
+            pace: Duration::ZERO,
         }
     }
 }
@@ -363,6 +367,9 @@ impl Shared {
                 "BulkLane",
                 "the expert's bytes (a gate's planted failure, held)",
             ));
+        }
+        if !self.cfg.pace.is_zero() {
+            std::thread::sleep(self.cfg.pace);
         }
         let ran = os::thread_cpu();
         self.source.stage_expert(job.layer, job.id, dst, scratch)?;
@@ -994,6 +1001,12 @@ fn tail_bytes(slots: u32, per: usize, page: usize) -> (usize, usize) {
     ((n.div_ceil(2) * per).next_multiple_of(page), n * per)
 }
 
+/// The bytes of the pages [`tail_bytes`] spans.
+pub(super) fn tail_room(slots: u32, per: usize, page: usize) -> usize {
+    let (from, to) = tail_bytes(slots, per, page);
+    to.next_multiple_of(page).saturating_sub(from)
+}
+
 /// Lower the first lent slot of every lender `pages` name (a lender and a slot a page) and take
 /// what `lend(layer, first)` says the lent slots of each hold: all of the lenders, or on an error
 /// none of them, whose slots nothing has written yet.
@@ -1135,16 +1148,13 @@ impl Loan {
     /// Bytes [`Loan::fit`] would map with `slots(layer)` slots a layer, mapping none.
     #[must_use]
     pub fn holds(&self, slots: impl Fn(usize) -> usize) -> usize {
-        let pages: usize = self
+        let room: usize = self
             .lenders
             .iter()
             .flat_map(|l| l.parts.iter().map(|p| (slots(l.layer) as u32, p.bytes)))
-            .map(|(n, per)| {
-                let (from, to) = tail_bytes(n, per, self.page);
-                to.div_ceil(self.page).saturating_sub(from / self.page)
-            })
+            .map(|(n, per)| tail_room(n, per, self.page))
             .sum();
-        pages.min(self.want.div_ceil(self.page)) * self.page
+        room.min(self.want.next_multiple_of(self.page))
     }
 
     /// Bytes a call can borrow now, `slots(layer)` the slots each layer's stacks hold: at most

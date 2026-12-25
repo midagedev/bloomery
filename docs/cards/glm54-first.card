@@ -10,6 +10,9 @@
 # once a row, so a rate a multiple of that is possible and was never read. A look, no term of this card.
 # The look this sitting has to explain: 95 steps in 11.9 s = 8.0 tok/s (host wall, no lease, other rounds on the machine, the first
 # request of a fresh load). The first repetition of each server is that request; the second is the warm one.
+# Outcome (one lease, 3 rounds, second request of each server): card experts on 11.48 tok/s, none 10.76: +2.7, +8.0, +9.5 %, a mean of
+# +6.7 % +- 8.9, inside the band with a size the three rounds do not settle. Both arms run faster than derived. The 4,126-id prompt:
+# 47.8 against 43.8 tok/s.
 kind: ab
 question: do 1,591 card experts make GLM-5.4's steps 5 to 10 % faster than an all-host expert set on the RTX 5090?
 term: tg tok/s (timings.predicted_per_second) over 256 ids after a 57 to 77 id chat prompt, second request of each server, mean of

@@ -9,16 +9,19 @@
 
 mod attn;
 pub mod body;
+mod bulk;
 pub mod collect;
 mod ffn;
 pub mod prefill;
 pub mod resid;
 pub mod rings;
 mod step;
+pub mod stream;
 mod taps;
 mod tensors;
 
 pub use body::{Body, GlmLoopModel};
+pub use bulk::{BulkArm, WALK_UNITS, bulk_least, plan_short};
 pub use ffn::N_USED;
 pub use taps::StepTaps;
 

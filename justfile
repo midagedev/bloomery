@@ -3252,7 +3252,9 @@ gate-gpu-glmloop-e2e:
 
 # The GLM-5.4 seat of bloomery-serve on the cut's GGUF (gate_glmloop_serve's doc): one server at ctx 4096 loads (arch glm_loop, one slot),
 # listens, answers a chat turn and keeps the prefix a request shares with the slot, by position within the rings' reach or back to a prompt
-# call's checkpoint; a server over a scripted engine parses a call in the template's own markup. The reasoning-split and turn-end clauses
+# call's checkpoint; a server at the serving defaults with a sixth of the experts on the host reads long prompts by whole layers (from the
+# least length on, on a kept prefix, after a client that left), against one with every expert on the card; a server over a scripted
+# engine parses a call in the template's own markup. The reasoning-split and turn-end clauses
 # read the model's text and are the real file's (Tag::FileBound). Fixture-only (tools/ref/fixture-only.sh): the real file's serve is a hand
 # check. One card (any idle one). Wall read 2026-12-24 (RTX 5090), lock waits apart: a 29 s warm build and a 12 s gate; the first server start
 # of a newly built binary took 61 s to listen, a later one 3 s.

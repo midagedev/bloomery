@@ -1709,12 +1709,20 @@ impl Levers {
     }
 
     /// `BLOOMERY_PREFILL_GROUP`: batches a V4.1, GLM-5.3, MiMo-V2.6-Flash,
-    /// MiniMax-M3 or Mistral Large 4 prompt group holds, 1 to
+    /// MiniMax-M3, Mistral Large 4 or GLM-5.4 prompt group holds, 1 to
     /// [`PREFILL_GROUP_MAX`].
     #[must_use]
     pub fn prefill_group(&self) -> usize {
         let n = Levers::defaulted(PREFILL_GROUP, self.count(PREFILL_GROUP));
         Levers::usize_of(PREFILL_GROUP, n)
+    }
+
+    /// `BLOOMERY_PREFILL_GROUP` as set; `None` when unset, for a family whose own default is not the
+    /// row's ([`Levers::prefill_group`]).
+    #[must_use]
+    pub fn prefill_group_set(&self) -> Option<usize> {
+        self.entry(PREFILL_GROUP).set.as_ref()?;
+        Some(self.prefill_group())
     }
 
     /// `BLOOMERY_PREFILL_BULK` as set: [`PrefillBulk::Rows`] its positions,

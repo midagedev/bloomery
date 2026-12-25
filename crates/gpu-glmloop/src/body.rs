@@ -40,6 +40,7 @@ use gguf::Split;
 use model::arch::Arch;
 use model::arch::glm_loop::hparams::Hparams;
 use model::arch::glm_loop::place::PlanInputs;
+use model::arch::glm_loop::stream::stream_room_cap;
 use model::arch::glm_loop::{host, place, spec};
 use model::arch::names;
 use model::embed::EmbedTable;
@@ -144,9 +145,11 @@ pub struct Body {
     pub(crate) ffn: Routed,
     pub(crate) shell: TierShell<HostRun>,
     pub(crate) taps: Option<Taps>,
-    /// The prompt batch: its attention's buffers, the walk's unit and its armed taps.
+    /// The prompt batch: its attention's buffers, the walk's units, the card bytes the plan reserved for
+    /// both and its armed taps.
     pub(crate) prefill: Prefill,
     pub(crate) units: BatchBufs,
+    pub(crate) prompt_reserve: u64,
     pub(crate) unit_taps: Option<Taps>,
     slots: Arc<DeviceTensor<u32>>,
     pub(crate) embed: EmbedTable,
@@ -435,12 +438,18 @@ impl Body {
         let pinned = gpu.context();
         let joins = spec::list_joins(described);
         let prefill = Prefill::new(gpu, &sh, &layers, (&listers, &joins))?;
+        let mut units = BatchBufs::new(gpu, sh.hidden, T_MAX, 1)?;
+        units.set_ring_cap(Some(stream_room_cap(plan, inputs)));
+        let prompt_reserve = inputs
+            .prompt_batch_bytes(plan.machine)
+            .map_err(|e| GpuError::plan(WHAT, e))?;
         let body = Body {
             visits,
             listers,
             joins,
             prefill,
-            units: BatchBufs::new(gpu, sh.hidden, T_MAX, 1)?,
+            units,
+            prompt_reserve,
             unit_taps: None,
             kinds: described.layers.iter().map(LayerKind::of).collect(),
             k: Kernels::load(gpu, &sh)?,
@@ -476,10 +485,7 @@ impl Body {
             "step rows, attention, activation forms, lists and scores, routed blocks, host \
              boundary, slot map and the prompt batch's scores",
         )?;
-        let reserve = inputs
-            .prompt_batch_bytes(plan.machine)
-            .map_err(|e| GpuError::plan(WHAT, e))?;
-        body.check_prompt_reserve(reserve)?;
+        body.check_prompt_reserve(prompt_reserve)?;
         Ok(body)
     }
 
@@ -611,6 +617,10 @@ impl TierBody for Body {
 
     fn hybrid_mut(&mut self) -> &mut Hybrid<HostRun> {
         self.shell.hybrid_mut()
+    }
+
+    fn residency_ready(&mut self) -> Result<(), GpuError> {
+        self.units.settle_bulk()
     }
 
     fn residency_parts(&mut self) -> Option<ResidencyParts<'_, HostRun>> {

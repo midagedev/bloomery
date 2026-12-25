@@ -590,6 +590,7 @@ fn accessors_read_their_rows() {
     assert!(unset.ced());
     assert_eq!(unset.prefill(), "batch");
     assert_eq!(unset.prefill_group(), 2);
+    assert_eq!(unset.prefill_group_set(), None);
     assert_eq!(unset.prefill_cut(), 512);
     assert!(unset.engram_helper());
     assert!(!unset.step_stats());
@@ -698,6 +699,7 @@ fn accessors_read_their_rows() {
     assert!(!set.ced());
     assert_eq!(set.prefill(), "steps");
     assert_eq!(set.prefill_group(), 8);
+    assert_eq!(set.prefill_group_set(), Some(8));
     assert_eq!(set.prefill_cut(), 256);
     assert!(!set.engram_helper());
     assert!(set.step_stats());

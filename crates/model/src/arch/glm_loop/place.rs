@@ -21,6 +21,7 @@ use models::ModelSpec;
 use super::hparams::Hparams;
 use super::names as stems;
 use super::spec;
+use super::stream::{bulk_host_bytes, bulk_pass_bytes};
 use crate::arch::names::blk;
 use crate::arch::place_hybrid::{self, routed_batch, site_reads};
 use crate::placement::kernels::SiteAct;
@@ -100,21 +101,23 @@ pub fn head_stacks(hp: &Hparams, model: &ModelTensors) -> Result<bool, Placement
     Ok(stacks)
 }
 
-/// The prompt batch's attention buffers over `rows` rows, in f32 or u32 values a row unless said: the
+/// The prompt batch's attention buffers over `rows` rows a unit and `sets` units a walk, in f32 or u32
+/// values a row unless said: the
 /// normed input and the output (two hidden rows), the query latent and its norm, the projected heads
 /// and their roped form, the queries absorbed into the latent beside their roped part, the cached row
-/// (projected, normed, roped), the index queries, heads' weights and key, and the heads' values; each
-/// row's rope row and its bits, the lists the unit keeps ([`held_lists`]) and the second walk's, and
-/// its ring row and three counts. Then an indexer launch's queries and weights a token per column with
-/// the list's width, a sub-block's latent outputs and the flash partials over the widest list, which is
-/// the first walk's `top_k` beside the second's window; the q8 forms the projections read at each of
-/// their three widths; and, where a layer's values are read off a stack of the heads
-/// ([`head_stacks`]), a sub-block's latent outputs in the q8_1 form with each column's head.
+/// (projected, normed, roped), the index queries, heads' weights and key, and the heads' values. A unit
+/// holds its own of what a later layer or launch of the walk reads after another unit ran: each row's
+/// rope row and its bits, the lists it keeps ([`held_lists`]) and the second walk's, its ring row and
+/// three counts, and the list's width. Then an indexer launch's queries and weights a token per column,
+/// a sub-block's latent outputs and the flash partials over the widest list, which is the first walk's
+/// `top_k` beside the second's window; the q8 forms the projections read at each of their three widths;
+/// and, where a layer's values are read off a stack of the heads ([`head_stacks`]), a sub-block's latent
+/// outputs in the q8_1 form with each column's head.
 pub fn attention_bytes(
     hp: &Hparams,
     spec: &ModelSpec,
     model: &ModelTensors,
-    rows: u64,
+    (rows, sets): (u64, u64),
 ) -> Result<u64, PlacementError> {
     let w = |v: usize| v as u64;
     let (hidden, heads, latent, rope) =
@@ -131,18 +134,19 @@ pub fn attention_bytes(
         + 3 * (latent + rope)
         + index
         + idx_d
-        + values
-        + 2 * rope
-        + w(held_lists(spec)) * top_k
-        + listed
-        + 4;
+        + values;
+    let unit_values = (2 * rope + w(held_lists(spec)) * top_k + listed + 4)
+        .checked_mul(rows)
+        .and_then(|v| v.checked_add(1))
+        .and_then(|v| v.checked_mul(sets))
+        .ok_or_else(overflow)?;
     let q_rows = w(ATTN_ROWS) * heads;
     let segments = if listed <= SEG_KEYS {
         1
     } else {
         FLASH_SEGMENTS
     };
-    let launch_values = w(IDX_CHUNK) * index + 1 + q_rows * (latent + segments * (latent + 2));
+    let launch_values = w(IDX_CHUNK) * index + q_rows * (latent + segments * (latent + 2));
     let (mut from_hidden, mut from_query, mut from_values) =
         (Forms::default(), Forms::default(), Forms::default());
     for l in 0..hp.n_trunk {
@@ -172,6 +176,7 @@ pub fn attention_bytes(
         row_values
             .checked_mul(rows)
             .and_then(|v| v.checked_add(launch_values))
+            .and_then(|v| v.checked_add(unit_values))
             .and_then(|v| v.checked_mul(4)),
         from_hidden.bytes(rows, hidden),
         from_query.bytes(rows, q_lora),
@@ -184,28 +189,58 @@ pub fn attention_bytes(
         .ok_or_else(overflow)
 }
 
-/// The prompt batch's card bytes over `rows` rows: the attention's ([`attention_bytes`]), the walk's
-/// rows with the row each walk of the loop starts from beside its damp value, and the routed block's
-/// batch ([`routed_batch`]).
+/// The prompt batch's card bytes over `rows` rows a unit and `sets` units a walk: the attention's
+/// ([`attention_bytes`]), each unit's rows with the row each walk of the loop starts from beside its
+/// damp value, and the routed block's batch ([`routed_batch`]), which the units run in turn.
 pub fn prompt_reserve_bytes(
     hp: &Hparams,
     spec: &ModelSpec,
     model: &ModelTensors,
-    rows: u64,
+    (rows, sets): (u64, u64),
 ) -> Result<u64, PlacementError> {
     let hidden = hp.n_embd as u64;
-    let walk = PromptWalk { hidden, sets: 1 }.bytes(rows);
+    let walk = PromptWalk { hidden, sets }.bytes(rows);
     let damp = hidden
         .checked_add(1)
         .and_then(|v| v.checked_mul(rows))
+        .and_then(|v| v.checked_mul(sets))
         .and_then(|v| v.checked_mul(4));
     let ffn = routed_batch(spec, model, rows, false)?.bytes(rows);
     [walk, damp, ffn]
         .into_iter()
-        .try_fold(attention_bytes(hp, spec, model, rows)?, |sum, t| {
+        .try_fold(attention_bytes(hp, spec, model, (rows, sets))?, |sum, t| {
             sum.checked_add(t?)
         })
         .ok_or_else(overflow)
+}
+
+/// Price the prompt group `group` before the plan borrows the inputs: each unit of the group takes its
+/// own rows, words and lists, and the rest is shared. A group of more than one also takes the buffers of the
+/// pass that reads a layer's experts whole ([`bulk_pass_bytes`]) and, on the host, the pinned staging they
+/// cross in ([`bulk_host_bytes`]). Refused by name for a group outside 1 to the lever's most; the reserves
+/// are left as they were then.
+pub fn configure_group(inputs: &mut PlanInputs, group: usize) -> Result<(), PlacementError> {
+    runtime::prompt::check_group(group, bloomery_levers::PREFILL_GROUP_MAX as usize).map_err(
+        |error| PlacementError::Metadata {
+            key: runtime::prompt::GROUP_LEVER.into(),
+            detail: error.to_string(),
+        },
+    )?;
+    let sets = runtime::prompt::group_sets(group) as u64;
+    let units = prompt_reserve_bytes(
+        &inputs.hp,
+        &inputs.spec,
+        &inputs.model,
+        (PROMPT_ROWS as u64, sets),
+    )?;
+    let (pass, staging) = if group > 1 {
+        (bulk_pass_bytes(inputs)?, bulk_host_bytes(inputs)?)
+    } else {
+        (0, 0)
+    };
+    inputs.prompt_reserve = units.checked_add(pass).ok_or_else(overflow)?;
+    inputs.prompt_host = staging;
+    Ok(())
 }
 
 impl PlanInputs {
@@ -216,11 +251,13 @@ impl PlanInputs {
     }
 
     /// The file as it is, whatever the coverage list holds, and the host's room and the arena's
-    /// given bytes, a room that cannot be read refused by name.
+    /// given bytes, a room that cannot be read refused by name. The prompt reserve is the batch of one
+    /// unit a walk; a load that runs a prompt group of more prices it by [`configure_group`].
     pub fn describe(split: &Split) -> Result<PlanInputs, PlacementError> {
         let hp = Hparams::read(split)?;
         let read = spec::read(split)?;
-        let reserve = prompt_reserve_bytes(&hp, &read.spec, &read.tensors, PROMPT_ROWS as u64)?;
+        let reserve =
+            prompt_reserve_bytes(&hp, &read.spec, &read.tensors, (PROMPT_ROWS as u64, 1))?;
         Ok(PlanInputs::new(ENGINE, hp, read.tensors, read.spec)?
             .with_position_scratch(index_scores_row_bytes())
             .with_prompt_reserve(reserve)
@@ -237,6 +274,9 @@ mod tests {
     };
     use super::*;
     use crate::arch::kv_quant::KvSideFmt;
+    use crate::arch::names::routed_stacks;
+    use crate::arch::place_hybrid::assert_ring_cap;
+    use crate::arch::place_hybrid::stream_slot_bytes;
     use crate::arch::synthetic::Ty;
     use crate::placement::kernels::ffn::{WideBlock, WideForms};
     use crate::placement::kernels::{DownAct, DownForms, q8_act_bytes};
@@ -505,7 +545,7 @@ mod tests {
                 "{tag}"
             );
             let sized = |model: &ModelTensors| {
-                attention_bytes(&inputs.hp, &inputs.spec, model, 512).expect("sized")
+                attention_bytes(&inputs.hp, &inputs.spec, model, (512, 1)).expect("sized")
             };
             let mut planes = inputs.model.clone();
             for t in &mut planes.tensors {
@@ -566,7 +606,7 @@ mod tests {
         let inputs = inputs("reserve", Ty::Iq2Xxs, Ty::Iq2Xxs);
         let rows = PROMPT_ROWS as u64;
         let attention =
-            attention_bytes(&inputs.hp, &inputs.spec, &inputs.model, rows).expect("sized");
+            attention_bytes(&inputs.hp, &inputs.spec, &inputs.model, (rows, 1)).expect("sized");
         assert_eq!(
             held_lists(&inputs.spec),
             8,
@@ -579,11 +619,35 @@ mod tests {
             attention,
             floats + forms + dense_route_bytes(rows).expect("a route")
         );
-        let whole =
-            prompt_reserve_bytes(&inputs.hp, &inputs.spec, &inputs.model, rows).expect("sized");
+        let whole = prompt_reserve_bytes(&inputs.hp, &inputs.spec, &inputs.model, (rows, 1))
+            .expect("sized");
         println!("prompt reserve: attention {attention} B, whole {whole} B");
         assert_eq!(inputs.prompt_reserve, whole);
         assert!(whole > attention);
+        // A unit past the first: its rows in and out of a layer with their positions and counts, the row
+        // and damp value of a walk's start, its eight lists and the second walk's of a window more, its rope
+        // rows and its counts.
+        let lists = 8 * 2_048 + 2_048 + 128;
+        let unit = 4 * ((2 * 6_144 + 2 + 6_145 + lists + 2 * 64 + 4) * rows + 1);
+        let pass = bulk_pass_bytes(&inputs).expect("the stacks read a pass");
+        assert!(pass > 2 * 4 * 512 * 8 * 2_048, "{pass}");
+        let slot = stream_slot_bytes(&inputs.model, routed_stacks, 256).expect("the stacks");
+        for (group, sets) in [(1, 1), (2, 3), (4, 5), (8, 9)] {
+            let mut inputs = inputs.clone();
+            configure_group(&mut inputs, group).expect("priced");
+            let pass = if group > 1 { pass } else { 0 };
+            assert_eq!(
+                inputs.prompt_reserve,
+                whole + (sets - 1) * unit + pass,
+                "{group}"
+            );
+            let staged = if group > 1 { 48 * slot } else { 0 };
+            assert_eq!(inputs.prompt_host, staged, "{group}");
+        }
+        let mut refused = inputs.clone();
+        let e = configure_group(&mut refused, 9).expect_err("past the lever's most");
+        assert!(e.to_string().contains("BLOOMERY_PREFILL_GROUP"), "{e}");
+        assert_eq!(refused.prompt_reserve, whole);
         assert_eq!(index_scores_row_bytes(), 68);
         let kv = &inputs.kv;
         let rope_rows = kv
@@ -591,5 +655,30 @@ mod tests {
             .with_position_scratch(0)
             .stage_position_bytes(4_096);
         assert_eq!(kv.stage_position_bytes(4_096) - rope_rows, 68 * 4_096);
+    }
+
+    /// A plan that streams keeps the ring at its floor out of the expert budget by the one rule, 128 slots
+    /// of 11.9 MB and the pass, whatever the group; a plan that does not gives the ring no room. Mutants:
+    /// the ring left out of the budget, or a half of another floor.
+    #[test]
+    fn a_streaming_plan_keeps_the_ring_out_of_the_expert_budget() {
+        use super::super::stream::{STREAM_HALF_SLOTS, stream_ring, stream_room_cap};
+        let mut inputs = inputs("ring", Ty::Iq2Xxs, Ty::Q3K);
+        configure_group(&mut inputs, 4).expect("priced");
+        let machine = workstation::plan_on(CARD, inputs.model.layers);
+        let ring = stream_ring(&inputs).expect("a ring");
+        assert_eq!((ring.floor, ring.slot), (STREAM_HALF_SLOTS, 11_894_784));
+        let (stage, n_l) = assert_ring_cap(&inputs, ring, &machine, 8_192);
+        println!(
+            "ring half {} slots, experts a layer {n_l:?}",
+            stage.ring_half
+        );
+        assert!(stage.ring_half >= STREAM_HALF_SLOTS);
+        let levers = PlanLevers::default();
+        let plain = inputs.plan(&machine, 8_192, &levers).expect("plans");
+        assert_eq!(stream_room_cap(&plain, &inputs), 0);
+        let streamed = inputs.clone().with_stream().expect("a ring");
+        let plan = streamed.plan(&machine, 8_192, &levers).expect("plans");
+        assert!(stream_room_cap(&plan, &streamed) >= 2 * STREAM_HALF_SLOTS * 11_894_784);
     }
 }

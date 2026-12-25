@@ -1,0 +1,23 @@
+# glm54-prompt-ring: GLM-5.4's streamed prompt with a wider ring: halves of 128 and 160 experts against 64, walks of 4 and 8 units of
+# 512 rows against 2. Three binaries that differ in the half alone, one file, one RTX 5090.
+# [measured, glm54-prompt, glm54-prompt-kern] at a half of 64: 40.6 / 41.0 s at two units; a host pick 27.8 us, the lane 24.5 GB/s, a card
+# pick 1.1 us; the wall past the host's picks 5 to 7 s.
+# [derived] from the 4,126-id prompt's own routes, a visit streaming its hottest experts up to the half, host and lane beside each other:
+# 14.0 s at 128 and four units, 14.0 at 128 and eight, 13.1 at 160 and four, 8.8 at 160 and eight; with the 5 s past them 14 to 19 s.
+# The rings take 128 and 192 seats more than the half of 64 does (of 1,296): decode is read beside the term on three texts.
+# Outcome (the sitting was ended from outside in its first round: one row an arm, no row of the half of 160, no interval): the
+# 4,126-id prompt 40.7 s at 64 and two units, 37.8 at 128 and four, 31.2 at 128 and eight (+30 %, far under the band); decode over three
+# texts 15.1, 14.7 and 14.7 tok/s. Host picks 1.23, 1.04 and 0.87 M. The derivation had each visit stream its hottest experts; the rule
+# ranks them by the first unit of the walk, and its balance stops near 70 of them, so a half past 128 is not what binds.
+kind: ab
+question: does a wider ring bring GLM-5.4's 4,126-id prompt under 20 s, and what does decode pay for its seats?
+term: pp tok/s (timings.prompt_per_second) of a 4,126-id prompt no request before it shares, RTX 5090, ctx 20480, a half of 160 at 8
+  units a walk over a half of 64 at 2
+unit: %
+predict: 110..200
+rounds: 2
+condition: one lease, the 5090 alone, tools/ref/fixture-serve.py, a server an arm; the 16,384-id prompt and 256 ids after three chat
+  prompts beside it; each arm's log says its xstream_half= and group=
+decide-in: the family's half and group, the smallest ring within 5 % of the best 4K wall whose decode stays level
+decide-below: under +110 %: the tier census says whether host picks fell; if they did, the wall past the host's picks is the next term
+decide-above: over +200 %: read the ids after the prompt against the half of 64
