@@ -965,3 +965,9 @@ generate_ds41 gemm_q6k_raster 444 48
 generate_ds41 gemm_q8_0p_slab_f16 24 16
 generate_ds41 gemm_q8_0p_slab_raster 24 16
 generate_ds41 hc_ident_turn 0 0
+# PIN(2026-12-25): the damp gate of a looped region (crates/gpu/src/damp_gate.rs) and the list of its second walk's attention
+# (crates/gpu/src/ring_list.rs), at 0/0 [derived: measured so at sm_120a, and no entry holds a local array]. The first scan on this
+# arch confirms the rows or turns them red.
+generate_ds41 damp_enter 0 0
+generate_ds41 damp_exit 0 0
+generate_ds41 ring_list_join 0 0

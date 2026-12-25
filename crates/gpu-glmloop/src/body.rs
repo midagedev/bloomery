@@ -250,7 +250,7 @@ impl Body {
     }
 
     /// `file` resident by `plan`, which `inputs` made: the trunk on card `card`, the routed experts
-    /// where the plan put them and, under a `lever` other than [`Residency::Off`], moved between the
+    /// where the plan put them and, under a `residency` other than [`Residency::Off`], moved between the
     /// card and the host by the common machine, whose rule counts a looped layer's picks at each of
     /// its visits.
     ///
@@ -263,7 +263,7 @@ impl Body {
         inputs: &PlanInputs,
         card: usize,
         host: HostCfg,
-        lever: Residency,
+        residency: Residency,
     ) -> Result<GlmLoopModel, GpuError> {
         if !plan.machine.tiers.is_empty() {
             return Err(GpuError::plan(
@@ -273,7 +273,7 @@ impl Body {
         }
         let run = hosted(&inputs.spec.layers).map_err(|e| GpuError::shape(WHAT, e.to_string()))?;
         let stacks = Arc::new(hosted_stacks(&inputs.model, WHAT, (run.len(), true))?);
-        let moved = ResidencySpec::hosted(lever, ffn::N_USED, 1, stacks);
+        let moved = ResidencySpec::hosted(residency, ffn::N_USED, 1, stacks);
         let mut m = GpuModel::load_placed_with(
             file,
             plan,

@@ -1619,7 +1619,9 @@ mod gate {
                 [
                     QUANTIZE.to_string(),
                     gemv.to_string(),
-                    "argmax_fault".to_string(),
+                    // PIN(2026-12-25): was `argmax_fault`; derivation: the shared head's argmax is
+                    // one launch spread over blocks (`gpu::head`, `argmax_spread`), still one a step.
+                    "argmax_spread_fault".to_string(),
                 ],
             );
             Ok(out)

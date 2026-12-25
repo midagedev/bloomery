@@ -18,7 +18,7 @@
 //!
 //! The routed stacks may carry every type both legs of the body run (the card's gate, up and down
 //! arms with a prompt GEMM, and the host's fused rows; `model::arch::hy4` pins the lists to that
-//! rule). Q3_K has no card arm, so a file whose stacks hold it is refused.
+//! rule). A Q3_K down is one of them; no card arm reads a Q3_K gate or up, so a file that holds one is refused.
 //!
 //! A type outside a stem's list is a file this table was not written for, and the reader refuses it by
 //! name; a type a later quantization of this family writes is added here with the kernel that reads it.
@@ -81,6 +81,7 @@ const GATE_UP: &[GgmlType] = &[
 /// on 22), and BF16 in the next-token block.
 const DOWN: &[GgmlType] = &[
     GgmlType::Q6_K,
+    GgmlType::Q3_K,
     GgmlType::Q4_K,
     GgmlType::Q5_K,
     GgmlType::Q5_1,
@@ -249,8 +250,10 @@ mod tests {
 
     /// The types a llama.cpp-converted Hy4.1-flash file holds where Tencent's differ: the engram
     /// table IQ4_NL, the pooled compressor's two projections F32, and the stacks of its IQ2_M file;
-    /// a Q3_K stack, which no card arm reads as a gate, an up or a down, is in no stack's list.
-    /// Mutant: the compressor's stems back on `DENSE`, IQ2_S out of `GATE_UP`, Q3_K added to `DOWN`.
+    /// a Q3_K gate or up, which no card arm reads, is in no list, and a Q3_K down is in the downs'.
+    /// Mutant: the compressor's stems back on `DENSE`, IQ2_S out of `GATE_UP`, Q3_K out of `DOWN`.
+    // PIN(2026-12-25): Q3_K was in no stack's list; derivation: the common card leg launches a Q3_K
+    // down (`q3k_down_sel`) beside its prompt GEMM, so both legs run it (`model`'s hy4_meta test).
     #[test]
     fn the_table_holds_the_converted_files_types() {
         let holds = |stem: &str, ty| allowed_types(stem).unwrap().contains(&ty);
@@ -266,7 +269,7 @@ mod tests {
             assert!(holds(stem, IQ2_S) && !holds(stem, Q3_K), "{stem}");
         }
         let down = "ffn_down_exps.weight";
-        assert!(holds(down, IQ2_S) && holds(down, IQ3_S) && !holds(down, Q3_K));
+        assert!(holds(down, IQ2_S) && holds(down, IQ3_S) && holds(down, Q3_K));
     }
 
     /// A stem no Hy4-flash file holds is no stem: another family's spelling, a fused projection and a

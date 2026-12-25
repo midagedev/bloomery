@@ -1734,7 +1734,8 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   ([quantize.md](quantize.md#glm-54)). The template opens the think span on every reply, so thinking is not switched
   off; `reasoning_effort` `low` or `high` sets its effort, and anything else is the template's `max`. A chat's next
   turn keeps the prefix it shares with the slot, and one that parts deep inside it goes back to the nearest checkpoint.
-  The routed experts stay where the plan put them. Not served: an image, a draft (the file's next-token layer is not
+  The card's routed experts follow the text (`BLOOMERY_RESIDENCY`, on by default, `off` keeps the plan's), and a looped
+  layer's picks count at both of its visits. Not served: an image, a draft (the file's next-token layer is not
   run), a second slot, `--cache-ram` and slot files; the support table ([support.md](support.md)) has a line for each.
 - **The hy4 seat (Hy4-Flash and Hy4.1-Flash).** One seat serves both; `--model hy4` with `-m` or `--hf` names the file.
   It opens Tencent's `Q4_K_M` files (AngelSlim), the `Q4_K_M` files llama.cpp's own converter makes and bloomery's own
