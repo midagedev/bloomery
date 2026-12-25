@@ -11,8 +11,8 @@ W, PAD, C1, C2 = 720, 28, 560, 692          # the width, the margin, the right e
 FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI','Apple SD Gothic Neo','Malgun Gothic','Noto Sans KR','Noto Sans',Helvetica,Arial,sans-serif"
 INK = {"light": dict(bg="#ffffff", edge="#e4e0dc", ink="#1b1715", dim="#665f5a", hot="#d9541e"),
        "dark": dict(bg="#161210", edge="#3a322d", ink="#f3eeea", dim="#a89f98", hot="#f0713a")}
-T = {"en": dict(write="Writes", read="Reads", unit="tok/s", fit="Fits on the card", big="Bigger than the card, with system RAM", spark="DGX Spark", mac="Mac"),
-     "ko": dict(write="쓰기", read="읽기", unit="tok/s", fit="카드에 다 들어가는 모델", big="카드보다 큰 모델, 시스템 RAM과 함께", spark="DGX Spark", mac="Mac")}
+T = {"en": dict(write="Writes", read="Reads", unit="tok/s", fit="Fits on the card", big="Bigger than the card, with system RAM", spark="DGX Spark", mac="Mac, measured with 0.3.9 to 0.4.2"),
+     "ko": dict(write="쓰기", read="읽기", unit="tok/s", fit="카드에 다 들어가는 모델", big="카드보다 큰 모델, 시스템 RAM과 함께", spark="DGX Spark", mac="Mac, 0.3.9–0.4.2에서 잰 값")}
 def L(en, ko): return {"en": en, "ko": ko}
 # model, what ran, generation, a 4K prompt
 PICTURES = {
@@ -36,7 +36,11 @@ PICTURES = {
             ("Mistral 5 Nano 95B", L("no draft", "드래프트 없음"), "26", "851")]),
         ("mac", [
             ("Qwen3.6-35B-A3B", L("M5 Ultra", "M5 Ultra"), "211", "5,972"),
-            ("Qwen3.6-35B-A3B", L("M4 Pro", "M4 Pro"), "101", "1,077")])]),
+            ("Qwen3.6-35B-A3B", L("M3 Ultra", "M3 Ultra"), "141", "3,300"),
+            ("Qwen3.6-35B-A3B", L("M4 Pro", "M4 Pro"), "101", "1,077"),
+            ("Qwen4-35B-A3B", L("M4 Pro, 2K prompt", "M4 Pro, 2K 프롬프트"), "51", "406"),
+            ("Inkling 2 Mini", L("M4 Pro, 512-token prompt", "M4 Pro, 512토큰 프롬프트"), "40", "450"),
+            ("LFM3-1.7B", L("M1 Pro", "M1 Pro"), "141", "1,138")])]),
 }
 def draw(name, lang, mode):
     title, groups = PICTURES[name]; c, t, o = INK[mode], T[lang], []
