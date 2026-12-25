@@ -931,10 +931,11 @@ mod tests {
 
     /// The rows behind a tensor's positions are backed whole by its first position, on the card where a
     /// spill sends later positions' pages to the host, and stay through a settle within that position.
-    /// A stage brings over the rows asked for, the card's and the host's, and is no visit's after a
-    /// refusal. Runs alone (`hw_held_`): the keep is counted from the device's free bytes. Mutants: the
-    /// tail's rows a position's each, the tail fitted after the positions, and a stage that stops at the
-    /// first page of the other side.
+    /// A stage brings over the rows asked for, the card's and the host's, and with a visit's next ask the
+    /// rows past its last; it is no visit's after a refusal. Runs alone (`hw_held_`): the keep is counted
+    /// from the device's free bytes. Mutants: the tail's rows a position's each, the tail fitted after the
+    /// positions, a stage that stops at the first page of the other side, and one that brings a visit it
+    /// holds its rows `again` alone.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_held_a_tail_is_backed_with_the_first_position_and_on_the_card() {
@@ -993,14 +994,17 @@ mod tests {
                 .expect("a write");
         }
         let mut stage = KvStage::<u16>::new(&stream, POSITIONS + TAIL, cols).expect("a stage");
-        let live = [1..POSITIONS, POSITIONS + 1..POSITIONS + TAIL];
+        let again = POSITIONS + 1..POSITIONS + TAIL;
         assert!(stage_pays(&t, POSITIONS, POSITIONS + 1));
         assert!(!stage_pays(&t, POSITIONS, POSITIONS));
-        stage.open(7, &t, &live).expect("the live rows");
-        assert!(stage.holds(7) && !stage.holds(6));
+        for through in [1, POSITIONS] {
+            let brought = stage.bring(7, &t, through, again.clone());
+            brought.expect("the rows asked for");
+        }
+        assert!(stage.holds(7) && !stage.holds(6) && stage.opened() == 1);
         let read = stage.buf().to_host_vec(&stream).expect("a read");
         for (row, values) in read.chunks(cols).enumerate() {
-            let held = live.iter().any(|r| r.contains(&row));
+            let held = row < POSITIONS || again.contains(&row);
             let same = values == &words[row * cols..][..cols];
             assert!(
                 if held {
@@ -1017,7 +1021,7 @@ mod tests {
         assert_eq!(card + host, 2 * page);
         assert!(!stage_pays(&t, 1, POSITIONS), "every page on the card");
         let refused = stage
-            .open(8, &t, std::slice::from_ref(&(0..POSITIONS)))
+            .bring(8, &t, POSITIONS, 0..0)
             .expect_err("rows no fit backs");
         assert!(refused.to_string().contains("a fit through"), "{refused}");
         assert!(!stage.holds(8) && !stage.holds(7));

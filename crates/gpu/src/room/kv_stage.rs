@@ -1,10 +1,10 @@
 //! A card copy of one store's rows, which a prompt pass reads while pages of the store lie on the host.
 //!
 //! A step reads the rows one list names, which cross the link once. A prompt's rows read a list each, so
-//! in place they would cross it again and again. [`KvStage::open`] brings a store's rows over once and
-//! [`KvStage::load`] the rows the pass has since written; the pass writes the store itself, so the stage
-//! holds nothing of its own. One stage serves every store of its width in turn; nothing here names a
-//! model.
+//! in place they would cross it again and again. [`KvStage::bring`] brings a store's rows over once, and for
+//! a later launch of the same visit those the stage lacks; the pass writes the store itself, so the stage
+//! holds nothing of its own. One stage serves every store of its width in turn, so what it has not brought
+//! of one is another's; nothing here names a model.
 
 use std::ops::{Deref, Range};
 
@@ -21,6 +21,8 @@ pub struct KvStage<T: DeviceCopy> {
     rows: DeviceTensor<T>,
     /// The visit whose store the rows are, by the pass's own number for it.
     visit: Option<usize>,
+    /// The positions of that store whose rows are here, from the first.
+    through: usize,
     opened: u64,
 }
 
@@ -41,6 +43,7 @@ impl<T: DeviceCopy> KvStage<T> {
         Ok(KvStage {
             rows: DeviceTensor::zeroed(stream, rows, cols)?,
             visit: None,
+            through: 0,
             opened: 0,
         })
     }
@@ -63,37 +66,39 @@ impl<T: DeviceCopy> KvStage<T> {
         self.visit == Some(visit)
     }
 
-    /// The rows here are no visit's from now on: a store may be written without [`KvStage::load`].
+    /// The rows here are no visit's from now on: a store's positions may be written again.
     pub fn close(&mut self) {
         self.visit = None;
     }
 
-    /// `store`'s rows in `live` brought here for visit `visit`, in the order of the room's stream.
+    /// The rows of `store`'s first `through` positions and its rows `again` here for visit `visit`, in the
+    /// order of the room's stream. A position's row is written once, so where the rows here are that
+    /// visit's already, only those of the positions past them cross; the rows `again` are written anew by
+    /// every launch and cross each time.
     ///
     /// # Errors
     ///
-    /// As [`KvStage::load`], after which the rows here are no visit's.
-    pub fn open(
+    /// By name, after which the rows here are no visit's: a store of another width, rows past either, and
+    /// a row no fit backs.
+    pub fn bring(
         &mut self,
         visit: usize,
         store: &RoomTensor<T>,
-        live: &[Range<usize>],
+        through: usize,
+        again: Range<usize>,
     ) -> Result<(), GpuError> {
+        let held = self.holds(visit).then_some(self.through);
         self.close();
-        for rows in live {
-            self.load(store, rows.clone())?;
-        }
+        self.load(store, held.map_or(0, |h| h.min(through))..through)?;
+        self.load(store, again)?;
         self.visit = Some(visit);
-        self.opened += 1;
+        self.through = held.map_or(through, |h| h.max(through));
+        self.opened += u64::from(held.is_none());
         Ok(())
     }
 
     /// Rows `rows` of `store` copied to the same rows here, in the order of the room's stream.
-    ///
-    /// # Errors
-    ///
-    /// By name: a store of another width, rows past either, and a row no fit backs.
-    pub fn load(&mut self, store: &RoomTensor<T>, rows: Range<usize>) -> Result<(), GpuError> {
+    fn load(&mut self, store: &RoomTensor<T>, rows: Range<usize>) -> Result<(), GpuError> {
         let (ours, theirs) = (&self.rows, &**store);
         let shapes = [(ours.rows(), ours.cols()), (theirs.rows(), theirs.cols())];
         let most = ours.rows().min(theirs.rows());

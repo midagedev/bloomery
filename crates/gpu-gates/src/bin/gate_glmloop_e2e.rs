@@ -25,7 +25,8 @@
 //! ([`forms_agree`]).
 //!
 //! The stores lie in rooms, backed as far as a prompt reaches; with the cache rows' pages on the host
-//! instead of the card, the longest prompt reads the same bits ([`rooms_read_alike`]).
+//! instead of the card, the longest prompt reads the same bits, a token a step, in units and in a walk of
+//! several ([`rooms_read_alike`]).
 //!
 //! Each set's prompt is then fed again in units of rows, cut inside the second walk's window, at its edge
 //! and past it ([`unit_widths`]). The units' rows, damp values, lists and picks are held to the same
@@ -564,12 +565,16 @@ mod gate {
     }
 
     fn open(path: &Path, load: &Load) -> Result<GpuModel<Body>, GateError> {
-        open_backed(path, load, KvHost::Off)
+        open_backed(path, load, (None, KvHost::Off))
     }
 
-    /// [`open`] with the stores' pages where `kv_host` puts them.
-    fn open_backed(path: &Path, load: &Load, kv_host: KvHost) -> Result<GpuModel<Body>, GateError> {
-        let mut m = open_with(path, load, (HOST_CFG, Residency::Off), (None, kv_host))?;
+    /// [`open`] with the prompt group and the place of the stores' pages of [`open_with`].
+    fn open_backed(
+        path: &Path,
+        load: &Load,
+        of: (Option<usize>, KvHost),
+    ) -> Result<GpuModel<Body>, GateError> {
+        let mut m = open_with(path, load, (HOST_CFG, Residency::Off), of)?;
         Body::arm_taps(&mut m, true)?;
         Body::arm_unit_taps(&mut m, true)?;
         Ok(m)
@@ -726,6 +731,25 @@ mod gate {
         let (gpu, _, body) = m.body_parts(NAME)?;
         out.stores = body.store_rows(gpu, at)?;
         Ok(out)
+    }
+
+    /// `s`'s prompt from position 0 in one call, whose walks take [`GROUP`] units: the last id and its
+    /// logits, and every row a later step reads.
+    fn read_walk(m: &mut GpuModel<Body>, s: &GlmSet<'_>) -> Result<Read, GateError> {
+        set_prefill_group(m, GROUP)?;
+        m.reset()?;
+        let last = feed(m, s.tokens)?;
+        let logits = m.logits()?;
+        let (gpu, _, body) = m.body_parts(NAME)?;
+        Ok(Read {
+            taps: Vec::new(),
+            betas: Vec::new(),
+            logits,
+            last,
+            ends: Vec::new(),
+            stores: body.store_rows(gpu, s.tokens.len())?,
+            kv: body.latent_kv(),
+        })
     }
 
     /// The values the rows of a store `name` hold: binary16 ones, but for a latent of another form
@@ -1339,17 +1363,18 @@ mod gate {
         Ok(pass)
     }
 
-    /// What a load read of a prompt by steps and by units; its rooms' (card, host) bytes at the first position
-    /// and after both; and its visits that read a copy.
-    type OverRooms = ([Read; 2], [(usize, usize); 2], u64);
+    /// What a load read of a prompt by steps, by units and in a walk of several; its rooms' (card, host) bytes
+    /// at the first position and after all three; and the visits that read a copy, before the walk and in it.
+    type OverRooms = ([Read; 3], [(usize, usize); 2], [u64; 2]);
 
     /// The cache rows' pages on the host read as those on the card do: the first file's card load fed the
-    /// longest prompt by steps and by units, over rooms of each kind, reads the same bits. The rooms hold
-    /// what the prompt reached and no more: over the card's, none on the host; over the host's, the index
-    /// keys and the rings alone on the card, and the units read their rows from a copy there. Mutants: the
-    /// host's word not passed to the rooms, a room left at the first position a prompt fits, every room
-    /// fitted to its context at the load, a unit's own rows left out of the copy, and the copy kept from
-    /// one visit to the next.
+    /// longest prompt by steps, by units and in a walk of several units, over rooms of each kind, reads the
+    /// same bits. The rooms hold what the prompt reached and no more: over the card's, none on the host; over
+    /// the host's, the index keys and the rings alone on the card, and the units read their rows from a copy
+    /// there. Mutants: the host's word not passed to the rooms, a room left at the first position a prompt
+    /// fits, every room fitted to its context at the load, a unit's own rows left out of the copy, a second
+    /// walk's copy left at the positions of the walk's first unit, and the copy kept from one visit to the
+    /// next.
     fn rooms_read_alike(path: &Path) -> Result<bool, GateError> {
         if !tier::run_clause("rooms_read_alike", Tag::SelfConsistency)? {
             return Ok(true);
@@ -1365,25 +1390,28 @@ mod gate {
                 kv: KvSideFmt::F16,
                 sets: &[],
             };
-            let mut m = open_backed(path, &load, kv_host)?;
+            let mut m = open_backed(path, &load, (Some(GROUP), kv_host))?;
             m.step(&s.tokens[..1])?;
             let first = m.body(NAME)?.room_mapped();
-            let reads = [read(&mut m, &s)?, read_units(&mut m, &s)?];
+            let (steps, units) = (read(&mut m, &s)?, read_units(&mut m, &s)?);
+            let alone = m.body(NAME)?.staged_visits();
+            let reads = [steps, units, read_walk(&mut m, &s)?];
             let body = m.body(NAME)?;
-            Ok((reads, [first, body.room_mapped()], body.staged_visits()))
+            let copies = [alone, body.staged_visits() - alone];
+            Ok((reads, [first, body.room_mapped()], copies))
         };
         let (card, on_card, no_copies) = over(KvHost::Off)?;
         let (host, on_host, copies) = over(KvHost::All)?;
-        let at = [parted(&card[0], &host[0]), parted(&card[1], &host[1])];
+        let at = [0, 1, 2].map(|i| parted(&card[i], &host[i]));
         let [c, h] = [on_card, on_host].map(|m| m.map(|(card, host)| card + host));
         let grown = c[0] < c[1] && h[0] < h[1];
         let placed = on_card.iter().all(|m| m.1 == 0)
             && on_host.iter().all(|&(card, host)| 0 < card && card < host);
-        let copied = no_copies == 0 && copies > 0;
-        let pass = at == [None, None] && grown && placed && copied;
+        let copied = no_copies == [0, 0] && copies.iter().all(|&n| n > 0);
+        let pass = at == [None, None, None] && grown && placed && copied;
         println!(
-            "rooms_read_alike ids={} parted=[steps, units]={at:?} (card, host) bytes at 1 and at the end: \
-             off={on_card:?} all={on_host:?} visits read from a copy: {no_copies} {copies} {}",
+            "rooms_read_alike ids={} parted=[steps, units, walk]={at:?} (card, host) bytes at 1 and at the end: \
+             off={on_card:?} all={on_host:?} visits read from a copy: {no_copies:?} {copies:?} {}",
             s.tokens.len(),
             verdict(pass)
         );
