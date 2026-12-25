@@ -484,7 +484,7 @@ cell	ernie55	cuda	draft_sampled	na	no draft is attached (the three draft cells a
 cell	ernie55	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
 cell	ernie55	cuda	cut	attached	crates/app/src/arch/ernie55/mod.rs	cut_checkpointed(
 row	mistral5	cuda	crates/gpu-mistral5/ crates/gpu-gates/src/bin/shared/serve_seats/mistral5.rs crates/model/src/arch/mistral5/ crates/app/src/arch/mistral5.rs crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs
-name	mistral5	cuda	--model mistral5	Mistral 5 Nano	Mistral 5 Flash
+name	mistral5	cuda	--model mistral5	NemoChonk-Flash 422B	Mistral 5 Nano	Mistral 5 Flash
 cell	mistral5	cuda	host	attached	crates/gpu-mistral5/src/seat.rs	Hybrid<HostRun>
 cell	mistral5	cuda	nvme	attached	crates/gpu-mistral5/src/placed.rs	hosted_hybrid_cols(
 cell	mistral5	cuda	node	waived	no LegFamily: the tier card and the Spark node do not serve its experts	lead|2026-12-19|0.4.9 ships the family on one card with host experts; the Spark leg (a LegFamily for the MXFP4 experts) is its next step

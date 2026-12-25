@@ -1123,7 +1123,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/ernie55/mod.rs", "cut_checkpointed("),
     }),
-    row!(Mistral5Body, Cuda, "--model mistral5", ["Mistral 5 Nano", "Mistral 5 Flash"], [
+    row!(Mistral5Body, Cuda, "--model mistral5", ["NemoChonk-Flash 422B", "Mistral 5 Nano", "Mistral 5 Flash"], [
         "crates/gpu-mistral5/",
         "crates/gpu-gates/src/bin/shared/serve_seats/mistral5.rs",
         "crates/model/src/arch/mistral5/",

@@ -46,7 +46,7 @@ table without reading a model.
 | Mistral Large 4 (`--model mistrallarge4`) | yes | yes | yes | yes | yes | yes | yes | no [4] | n/a [1] | yes | yes | yes |
 | Hy4-Flash, Hy4.1-Flash (`--model hy4`) | yes | yes | no [13] | yes | yes | yes | yes | yes | n/a [1] | yes | yes | yes |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | yes | yes | no [13] | yes | yes | yes | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
-| Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes | no [19] | yes | yes | yes | yes | no [20] | yes | n/a [21] | no [22] | yes |
+| NemoChonk-Flash 422B, Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes | no [19] | yes | yes | yes | yes | no [20] | yes | n/a [21] | no [22] | yes |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | yes | no [13] | yes | yes | yes | yes | yes | n/a [1] | yes | yes | yes |
 | Amazon Ergo (`--model ergo`) | yes | yes | no [13] | no [2] | no [23] | no [6] | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
 | Muse Glimmer 1.5 30B (`--model glimmer`) | no [24] | no [25] | no [26] | no [27] | n/a [28] | n/a [29] | yes | no [30] | n/a [1] | yes | yes | yes |
@@ -78,7 +78,7 @@ table without reading a model.
 | Mistral Large 4 (`--model mistrallarge4`) | yes | n/a [50] | yes | yes | yes | n/a [44] |
 | Hy4-Flash, Hy4.1-Flash (`--model hy4`) | no [46] | yes | no [42] | no [43] | yes | yes |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | no [46] | yes | no [42] | no [43] | yes | n/a [44] |
-| Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes | yes | yes | yes | n/a [44] |
+| NemoChonk-Flash 422B, Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes | yes | yes | yes | n/a [44] |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | no [40] | yes | no [42] | no [43] | yes | yes |
 | Amazon Ergo (`--model ergo`) | no [40] | no [51] | no [42] | no [43] | yes | n/a [44] |
 | Muse Glimmer 1.5 30B (`--model glimmer`) | yes | no [52] | no [53] | no [54] | yes | n/a [44] |
@@ -110,7 +110,7 @@ table without reading a model.
 | Mistral Large 4 (`--model mistrallarge4`) | yes | yes |
 | Hy4-Flash, Hy4.1-Flash (`--model hy4`) | yes | yes |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | yes | n/a [61] |
-| Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes |
+| NemoChonk-Flash 422B, Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | yes |
 | Amazon Ergo (`--model ergo`) | yes | n/a [61] |
 | Muse Glimmer 1.5 30B (`--model glimmer`) | yes | no [64] |
@@ -142,7 +142,7 @@ table without reading a model.
 | Mistral Large 4 (`--model mistrallarge4`) | yes | no [66] |
 | Hy4-Flash, Hy4.1-Flash (`--model hy4`) | yes | no [66] |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | yes | no [66] |
-| Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | no [66] |
+| NemoChonk-Flash 422B, Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | no [66] |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | no [66] |
 | Amazon Ergo (`--model ergo`) | yes | no [66] |
 | Muse Glimmer 1.5 30B (`--model glimmer`) | yes | no [66] |
@@ -214,7 +214,7 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 - **Mistral Large 4 (`--model mistrallarge4`)**, 2 missing: K/V floor [4], K/V share between slots [66]
 - **Hy4-Flash, Hy4.1-Flash (`--model hy4`)**, 5 missing: Spark node [13], Prompt cache [46], Slot files [42], Cache files [43], K/V share between slots [66]
 - **ERNIE 5.5 Flash Preview (`--model ernie55`)**, 8 missing: Spark node [13], Block draft [7], Lookup draft [8], K/V floor [4], Prompt cache [46], Slot files [42], Cache files [43], K/V share between slots [66]
-- **Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`)**, 4 missing: Spark node [19], Lookup draft [22], K/V floor [20], K/V share between slots [66]
+- **NemoChonk-Flash 422B, Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`)**, 4 missing: Spark node [19], Lookup draft [22], K/V floor [20], K/V share between slots [66]
 - **Inkling 2 Small, Inkling 2 Mini (`--model inkling2`)**, 5 missing: Spark node [13], Prompt cache [40], Slot files [42], Cache files [43], K/V share between slots [66]
 - **Amazon Ergo (`--model ergo`)**, 12 missing: Spark node [13], Expert stream [2], Residency [23], Prompt stream [6], Checkpoints [51], Block draft [7], Lookup draft [8], K/V floor [4], Prompt cache [40], Slot files [42], Cache files [43], K/V share between slots [66]
 - **Muse Glimmer 1.5 30B (`--model glimmer`)**, 10 missing: Host tier [24], NVMe tier [25], Spark node [26], Expert stream [27], Checkpoints [52], K/V floor [30], Images [64], Slot files [53], Cache files [54], K/V share between slots [66]
