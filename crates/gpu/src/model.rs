@@ -504,6 +504,12 @@ pub trait WideRows: Rows {
 
 /// A body that can take positions back.
 pub trait Rollback: ChainBody {
+    /// Whether the body knows the position its stores stand at, so a take back to the position the
+    /// model stands at can be asked of it: nothing where the two agree, and the stores put back
+    /// where a call that failed part-way left them elsewhere. `false`: the body would look for a
+    /// checkpoint there and refuse a sound model.
+    const KNOWS_POS: bool = true;
+
     /// Take back the positions from `pos` on, so the next step runs at `pos`.
     fn rollback(&mut self, pos: u32) -> Result<(), GpuError>;
 
@@ -3784,6 +3790,20 @@ impl<B: Rollback> GpuModel<B> {
         self.stand_at(pos);
         Ok(())
     }
+
+    /// The model cut to `pos`, for a body whose state holds the position it stands at and its
+    /// checkpoints' alone: the empty model at 0 ([`GpuModel::reset`]), else the body's take back
+    /// ([`GpuModel::rollback`]), which refuses by name a position that holds neither. The position
+    /// the model stands at is the body's to answer too: a call that failed part-way leaves the
+    /// model where the call began and the stores elsewhere. Only a body that does not know where
+    /// its stores stand ([`Rollback::KNOWS_POS`]) is asked nothing there.
+    pub fn cut_checkpointed(&mut self, pos: u32) -> Result<(), GpuError> {
+        match pos {
+            0 => self.reset(),
+            pos if pos == self.pos && !B::KNOWS_POS => Ok(()),
+            pos => self.rollback(pos),
+        }
+    }
 }
 
 impl<B: Instrumented> GpuModel<B> {
@@ -3927,7 +3947,7 @@ impl<B: Instrumented> Engine for GpuModel<B> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChainBody, GpuModel, NoHost, PoisonWhy, Resident, SlotFault, SlotSet, beside,
+        ChainBody, GpuModel, NoHost, PoisonWhy, Resident, Rollback, SlotFault, SlotSet, beside,
         refuse_partial_folder, refuse_reserve_past, refuse_tier_cols, sidecar_unread_note,
     };
     use crate::head::Head;
@@ -3949,16 +3969,29 @@ mod tests {
     }
 
     /// A body of no layer whose reset and reset tail each fail on request: what
-    /// [`GpuModel::reset`] does around them is the thing under test.
+    /// [`GpuModel::reset`] does around them is the thing under test. It keeps the position its
+    /// stores stand at and the take backs asked of it; `KNOWS` is its [`Rollback::KNOWS_POS`].
     #[derive(Default)]
-    struct Toy {
+    struct Toy<const KNOWS: bool = true> {
         fail_reset: bool,
         fail_tail: bool,
         resets: u32,
         tails: u32,
+        held: u32,
+        cuts: Vec<u32>,
     }
 
-    impl ChainBody for Toy {
+    impl<const KNOWS: bool> Rollback for Toy<KNOWS> {
+        const KNOWS_POS: bool = KNOWS;
+
+        fn rollback(&mut self, pos: u32) -> Result<(), GpuError> {
+            self.cuts.push(pos);
+            self.held = pos;
+            Ok(())
+        }
+    }
+
+    impl<const KNOWS: bool> ChainBody for Toy<KNOWS> {
         type Input = ();
         type Host = NoHost;
         const UNHOSTED_POOL: bloomery_levers::UnhostedPool =
@@ -4016,16 +4049,25 @@ mod tests {
         }
     }
 
-    /// A model over [`Toy`] standing at position 5 with one slot poisoned.
-    fn toy_at_5() -> GpuModel<Toy> {
+    /// A model over [`Toy`] standing at position 5, its stores at `held`.
+    fn toy<const KNOWS: bool>(held: u32) -> GpuModel<Toy<KNOWS>> {
         let mut model = GpuModel::new(Resident {
             gpu: Gpu::new().expect("a Gpu on device 0"),
             weights: Weights::empty(),
-            body: Toy::default(),
+            body: Toy {
+                held,
+                ..Toy::default()
+            },
             head: None,
             ctx_max: 16,
         });
         model.stand_at(5);
+        model
+    }
+
+    /// [`toy`] with one slot poisoned.
+    fn toy_at_5() -> GpuModel<Toy> {
+        let mut model = toy(5);
         model.poisoned = Some(SlotFault {
             slots: SlotSet::every(1, "test").expect("one slot"),
             why: PoisonWhy::SlotKeep {
@@ -4071,6 +4113,31 @@ mod tests {
         assert_eq!(model.pos(), 5, "a body that did not empty its caches");
         assert!(model.poisoned.is_some(), "and no lift");
         assert_eq!(model.body.tails, 0, "no tail after a failed reset");
+    }
+
+    /// A cut to the position the model stands at reaches the body: after a call that failed
+    /// part-way the stores stand nowhere while the model stands where the call began, and the cut
+    /// puts them back. A body that does not know where its stores stand is asked nothing there,
+    /// and is asked for a position below. A cut to 0 is the reset. Mutants: every body asked
+    /// nothing at the model's position (the stores stay nowhere); every body asked there.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_cut_to_where_the_model_stands_reaches_the_body() {
+        let mut model = toy::<true>(u32::MAX);
+        model.cut_checkpointed(5).expect("a cut to the position");
+        assert_eq!(model.body.cuts, [5], "the body was asked");
+        assert_eq!((model.pos(), model.body.held), (5, 5));
+        model.cut_checkpointed(3).expect("a cut below");
+        assert_eq!((model.pos(), model.body.held), (3, 3));
+        model.cut_checkpointed(0).expect("a cut to 0");
+        assert_eq!((model.pos(), model.body.resets), (0, 1));
+        assert_eq!(model.body.cuts, [5, 3], "0 is the reset, no take back");
+
+        let mut model = toy::<false>(5);
+        model.cut_checkpointed(5).expect("a cut to the position");
+        assert!(model.body.cuts.is_empty(), "nothing to ask");
+        model.cut_checkpointed(3).expect("a cut below");
+        assert_eq!((model.pos(), &model.body.cuts[..]), (3, &[3][..]));
     }
 
     /// A sidecar the load leaves unread is named: no sidecar directory, no paged bytes or an
