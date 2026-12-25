@@ -453,7 +453,7 @@ impl PromptStream {
         walk_end: usize,
         card: impl Fn(usize) -> bool,
     ) -> Result<(Option<RingLayer>, Vec<LandBatch>), GpuError> {
-        let l = at.layer;
+        let l = port.layer(at);
         if !self.on || !card(l) {
             return Ok((None, Vec::new()));
         }
@@ -511,7 +511,7 @@ impl PromptStream {
             .xstream_layer(stream, key, group, &self.counts, admitted)?;
         self.xlayers.push((self.ubatch, x));
         for unit in 1..units {
-            let other = port.key(At { unit, layer: l });
+            let other = port.key(At { unit, ..at });
             port.hybrid().xstream_share(l, other)?;
         }
         Ok((port.hybrid().xstream_ring(l), land))
@@ -638,7 +638,7 @@ impl PromptStream {
         if at.unit == 0 {
             return self.pick(port, at, (m, units), walk_end, card);
         }
-        let l = at.layer;
+        let l = port.layer(at);
         let held = self.held.take().filter(|h| h.layer == l).ok_or_else(|| {
             GpuError::protocol(
                 WHAT,
@@ -692,12 +692,12 @@ impl PromptStream {
         let last = at.unit + 1 == units;
         if !last {
             self.held = Some(Held {
-                layer: at.layer,
+                layer: port.layer(at),
                 land,
                 streams: joined.is_some(),
             });
         }
-        self.read(port, at.layer, last, card)
+        self.read(port, port.layer(at), last, card)
     }
 
     /// At unit `at.unit`'s back of layer `at.layer`: the streamed experts its

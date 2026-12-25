@@ -5,7 +5,7 @@
 //! that compresses) and delta-rule layers (a state and a conv ring), routes every layer's experts and
 //! puts the rest of them on the host. A
 //! family reads its headers into a [`ModelSpec`] and its tensors' roles ([`PlanInputs::new`]); what
-//! the layers hold is read off the description ([`KvLayout::of`]), the program off its architecture
+//! the layers hold is read off the description ([`KvLayout::of_visits`]), the program off its architecture
 //! ([`program_of`]), and the placement runs the expert rule on the layers whose stacks the card
 //! experts read ([`placement::plan_routed`]). What stays in a family is what an architecture fact
 //! forces: the keys it reads, the layers it refuses, the engine's name in the refusals that name it.
@@ -22,22 +22,23 @@
 //! card's prompt term ([`CardTotals::grow_prompt`]). The family that makes the buffers
 //! owns the formula of their bytes; the body holds its allocation to the same figure.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 
 use bloomery_levers::{KvFloor, KvHost};
 use bloomery_placement::slots::{SeqTerms, Stores, kv_host_room, layer_padding, room_spare};
 use models::{
-    Compress, Compressor, DeltaRule, Gqa, IndexKeys, Latent, Mixer, ModelSpec, PoolRule, RopeMode,
-    Selector, Source,
+    Compress, Compressor, DeltaRule, Ffn, Gqa, IndexKeys, Latent, LoopSpec, Mixer, ModelSpec,
+    PoolRule, RopeMode, Selector, Source,
 };
 use runtime::stores::{self, PosLayout, Rows};
 
-use crate::arch::coverage;
-use crate::arch::kv_quant::KvPair;
-use crate::placement::accepts::{program_of, routed_rule};
+use crate::arch::kv_quant::{KvPair, KvSideFmt};
+use crate::arch::{coverage, names};
+use crate::placement::accepts::{leg_down_forms, program_of, routed_rule};
 use crate::placement::ctx_ask::{PlanRefusal, Short, Side};
-use crate::placement::workstation::{self, HostNeed, HostRead};
+use crate::placement::kernels::ffn::{RoutedBatch, WideBlock, WideForms};
+use crate::placement::workstation::{self, HostNeed, HostRead, TierLegScratch};
 use crate::placement::{
     self, Card, CardFormat, KvBytes, KvDefault, Machine, ModelTensors, PlacementError, Plan,
     PlanLevers, Unimplemented, Violation, checked_beside, joined, kernels,
@@ -622,7 +623,7 @@ impl PlanRefusal for PlaceError {
 
 impl<H> PlanInputs<H> {
     /// The inputs of a file whose `hp`, roles `model` and description `spec` a family read: what
-    /// each trunk layer holds ([`KvLayout::of`]), then the host's room
+    /// each trunk layer holds ([`KvLayout::of_visits`]), then the host's room
     /// ([`workstation::host_available_read`]) and the arena's given bytes, a room that cannot be
     /// read refused by name. `engine` is the name the refusals that name one use.
     pub fn new(
@@ -631,7 +632,7 @@ impl<H> PlanInputs<H> {
         model: ModelTensors,
         spec: ModelSpec,
     ) -> Result<PlanInputs<H>, PlacementError> {
-        let kv = KvLayout::of(spec.layers.iter().map(|l| &l.mixer))?;
+        let kv = KvLayout::of_visits(&spec)?;
         let room = workstation::host_available_read().map_err(PlacementError::HostRoom)?;
         let arena = workstation::nvtier_arena_given().map_err(PlacementError::HostRoom)?;
         Ok(PlanInputs {
@@ -904,6 +905,10 @@ impl<H> PlanInputs<H> {
     /// the host need runs the common NVMe tier split ([`placement::expert_nvme_tier`], which refuses
     /// a room under the tier's floor by name). A plan paging any routed expert is refused
     /// ([`PlaceError::NoNvmeTier`]) unless the loader serves it ([`PlanInputs::with_nvme_tier`]).
+    ///
+    /// The cards' experts are spread by the reads a token makes of each layer's: a layer a loop runs
+    /// twice weighs twice one it runs once ([`PlanLevers::weighing_visits`]), unless the levers name
+    /// weights of their own.
     pub fn plan_with_slots<'a>(
         &'a self,
         machine: &'a Machine,
@@ -930,7 +935,7 @@ impl<H> PlanInputs<H> {
             machine,
             ctx_max,
             &kv,
-            levers,
+            &levers.weighing_visits(&self.spec),
             routed_rule(program),
             reserve,
         )?;
@@ -1186,6 +1191,116 @@ impl KvBytes for RoomPadded<'_> {
     }
 }
 
+/// The activation form the dense site of tensor `name` reads, by its type in the description.
+///
+/// # Errors
+/// A name the description does not hold, or a type no dense projection reads, by the name.
+pub fn site_reads(model: &ModelTensors, name: &str) -> Result<kernels::SiteAct, PlacementError> {
+    let refuse = |detail: String| PlacementError::Tensor {
+        name: name.to_string(),
+        detail,
+    };
+    let tensor = model
+        .tensors
+        .iter()
+        .find(|t| t.name == name)
+        .ok_or_else(|| refuse("is not in the description".to_string()))?;
+    kernels::dense(tensor.ty)
+        .map(|site| site.reads())
+        .ok_or_else(|| refuse(format!("type {:?} has no dense projection site", tensor.ty)))
+}
+
+/// The common routed and shared block's batch over `rows` rows of the file `spec` and `model`
+/// describe: the widest of its routed blocks and of its dense ones, the wide forms their
+/// projections read by their types, and the card leg's chunk scratch in the down forms the
+/// architecture's rule admits, which a load reserves whenever a card serves routed experts.
+/// `router_logits` is the body's: whether its router keeps the rows' logits beside the scores.
+///
+/// # Errors
+/// A routed layer without a shared expert, a tensor no dense site reads, or an architecture no
+/// program places, by name.
+pub fn routed_batch(
+    spec: &ModelSpec,
+    model: &ModelTensors,
+    rows: u64,
+    router_logits: bool,
+) -> Result<RoutedBatch, PlacementError> {
+    let program = program_of(spec.arch).ok_or_else(|| PlacementError::Metadata {
+        key: "general.architecture".to_string(),
+        detail: format!(
+            "{} has no program a prompt batch is priced for",
+            spec.arch.name()
+        ),
+    })?;
+    let hidden = u64::from(spec.hidden);
+    let empty = WideBlock {
+        hidden,
+        ff: 0,
+        input: WideForms::default(),
+        down: WideForms::default(),
+    };
+    let (mut shared, mut dense) = (empty, empty);
+    let widen = |block: &mut WideBlock, ff: u32, names: [String; 3]| {
+        let [gate, up, down] = names;
+        block.ff = block.ff.max(u64::from(ff));
+        block.input = block
+            .input
+            .with(site_reads(model, &gate)?)
+            .with(site_reads(model, &up)?);
+        block.down = block.down.with(site_reads(model, &down)?);
+        Ok::<(), PlacementError>(())
+    };
+    let (mut experts, mut used, mut expert_ff) = (0, 0, 0);
+    for (l, layer) in spec.layers.iter().enumerate() {
+        match &layer.ffn {
+            Ffn::Dense { ff, .. } => widen(
+                &mut dense,
+                *ff,
+                [names::ffn_gate(l), names::ffn_up(l), names::ffn_down(l)],
+            )?,
+            Ffn::Moe(moe) => {
+                experts = experts.max(u64::from(moe.experts));
+                used = used.max(u64::from(moe.top_k));
+                expert_ff = expert_ff.max(u64::from(moe.expert_ff));
+                let sh = moe
+                    .shared
+                    .as_ref()
+                    .ok_or_else(|| PlacementError::Metadata {
+                        key: format!("layer {l} shared block"),
+                        detail: "is absent; the batch is a routed block beside a shared expert"
+                            .to_string(),
+                    })?;
+                widen(
+                    &mut shared,
+                    sh.ff,
+                    [
+                        names::ffn_gate_shexp(l),
+                        names::ffn_up_shexp(l),
+                        names::ffn_down_shexp(l),
+                    ],
+                )?;
+            }
+        }
+    }
+    Ok(RoutedBatch {
+        hidden,
+        experts,
+        used,
+        shared,
+        dense: (dense.ff > 0).then_some(dense),
+        card: Some(TierLegScratch {
+            n_embd: hidden,
+            ff: expert_ff,
+            n_used: used,
+            chunk: rows,
+            downs: leg_down_forms(program, model),
+            input_scales: false,
+        }),
+        tiered: false,
+        router_logits,
+    })
+}
+
 /// What card `card` of `plan` leaves past its terms for the buffers a load makes beside them: its
 /// usable bytes less its margin and [`bytes_beside_prompt`](crate::placement::CardTotals::bytes_beside_prompt), 0 for a card the terms fill or a plan with no
 /// card `card`. The room term a prompt reserve is fitted under ([`PlaceError::PromptOver`]'s
@@ -1219,6 +1334,38 @@ pub(crate) fn refuse_reserve<E>(
     }
 }
 
+/// The values of a latent layer's cached row: the latent, which a storage format may quantize, and
+/// the key values beside it, which stay f16.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LatentRow {
+    latent: u64,
+    beside: u64,
+}
+
+impl LatentRow {
+    /// The row of `a`.
+    fn of(a: &Latent) -> LatentRow {
+        LatentRow {
+            latent: u64::from(a.latent),
+            beside: u64::from(a.pe),
+        }
+    }
+
+    /// The row's bytes with the latent in `fmt`; `None` for a latent `fmt` has no whole blocks of.
+    fn bytes(self, fmt: KvSideFmt) -> Option<u64> {
+        let beside = self.beside * stores::F16_BYTES;
+        match fmt {
+            KvSideFmt::F16 => Some(self.latent * stores::F16_BYTES + beside),
+            fmt => fmt.row_bytes(self.latent)?.checked_add(beside),
+        }
+    }
+
+    /// The row's bytes in f16, which every latent width holds.
+    fn f16_bytes(self) -> u64 {
+        (self.latent + self.beside) * stores::F16_BYTES
+    }
+}
+
 /// What one trunk layer holds per sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hold {
@@ -1233,9 +1380,24 @@ enum Hold {
         /// [`KvLayout::with_full_kv`] to re-price full-attention GQA layers cleanly without
         /// re-reading the model spec.
         gqa: Option<(u64, u64, u64)>,
+        /// The row's values for a latent layer (`None` for GQA layers), for
+        /// [`KvLayout::with_latent_kv`] to re-price.
+        latent: Option<LatentRow>,
         index: u64,
         pooled: Pooled,
         window: Option<u64>,
+    },
+    /// A latent layer a loop runs more than once, its later passes attending the first pass's rows
+    /// beside a window of their own ([`models::LoopSpec::later_window`]): one tensor of `row` bytes
+    /// a row, a row a position for the first pass and behind them a ring for each of the `later`
+    /// passes past it ([`stores::later_rows`] over `window`), and `index` bytes of index key a
+    /// position, which the first pass alone writes.
+    Banks {
+        row: u64,
+        latent: LatentRow,
+        index: u64,
+        window: u64,
+        later: u64,
     },
     /// A latent layer that reads the rows another layer wrote ([`Source::From`]): no cached row of
     /// its own, and `index` bytes of index key a position when its indexer writes keys of its own.
@@ -1290,7 +1452,9 @@ enum Hold {
 /// compressor's state. A delta-rule layer holds a
 /// state of `v_heads` heads of `d × d` f32 in each of its stamped lanes, and the conv ring
 /// (`runtime::stores::recurrent_bytes`, `delta_lane_bytes`): one lane, or the lanes of a load that
-/// verifies ([`KvLayout::with_lanes`]).
+/// verifies ([`KvLayout::with_lanes`]). A latent layer inside a loop whose later passes read the
+/// first pass's rows ([`models::LoopSpec::later_window`]) holds the first pass's rows and index keys
+/// as above and one short ring of rows a later pass ([`KvLayout::of_visits`]).
 #[derive(Clone, Debug)]
 pub struct KvLayout {
     /// Per trunk layer.
@@ -1323,6 +1487,9 @@ pub struct KvLayout {
     /// Storage format of full-attention GQA layers (`window == None`); sliding-window layers stay
     /// in lossless FP16.
     full_kv: KvPair,
+    /// The rows the body's widest launch appends, which the rings of a loop's later passes keep
+    /// room for beside their window ([`KvLayout::with_pass_rows`]).
+    pass_rows: u64,
 }
 
 impl KvLayout {
@@ -1348,13 +1515,18 @@ impl KvLayout {
     /// short-conv state a visit, its visits the loop's passes inside the core and one outside it,
     /// the state the trunk's widest layer's channels ([`conv_state_bytes`]: the reference keeps one
     /// recurrent state buffer a cache slot, its channels the widest layer's,
-    /// src/models/inkling2.cpp:70-87). Every other mixer's hold is [`KvLayout::of`]'s, at its
-    /// stored layer; the plan reads a layer's visits' stores at its stored index, beside the
-    /// weights it holds once. The conv state counts the reach alone: `taps − 1` rows a visit.
+    /// src/models/inkling2.cpp:70-87). A latent layer of the core whose later passes read the first
+    /// pass's rows ([`models::LoopSpec::later_window`]) holds one tensor: the first pass's row a
+    /// position, and behind them a ring of [`stores::later_rows`] rows a later pass, its index keys
+    /// the first pass's alone. A layer a loop runs once is [`KvLayout::of`]'s, and any other mixer a
+    /// loop runs again is refused by name: what its passes keep is not named here. The plan reads a
+    /// layer's visits' stores at its stored index, beside the weights it holds once. The conv state
+    /// counts the reach alone: `taps − 1` rows a visit.
     ///
     /// # Errors
     ///
-    /// A layer whose stores [`KvLayout::of`] does not size, by layer.
+    /// A layer whose stores [`KvLayout::of`] does not size, or whose later passes' this does not, by
+    /// layer.
     pub fn of_visits(spec: &ModelSpec) -> Result<KvLayout, PlacementError> {
         KvLayout::of_visits_with_pass(spec, None)
     }
@@ -1366,7 +1538,7 @@ impl KvLayout {
     ///
     /// # Errors
     ///
-    /// A layer whose stores [`KvLayout::of`] does not size, by layer.
+    /// As [`KvLayout::of_visits`].
     pub fn of_visits_with_pass(
         spec: &ModelSpec,
         pass: Option<usize>,
@@ -1381,9 +1553,15 @@ impl KvLayout {
                     row: u64::from(a.kv_heads) * 2 * u64::from(a.head_dim) * stores::F16_BYTES,
                     window: a.window.map(u64::from),
                     conv,
-                    visits: visit_count(layer, spec.loop_),
+                    visits: u64::from(spec.passes_of(layer)),
                 },
-                other => hold_of(layer, other, &mut ropes, &mut sink_row)?,
+                other => {
+                    let once = hold_of(layer, other, &mut ropes, &mut sink_row)?;
+                    match (spec.passes_of(layer), spec.loop_) {
+                        (2.., Some(loop_)) => looped_hold(layer, once, loop_)?,
+                        _ => once,
+                    }
+                }
             });
         }
         Ok(built(holds, ropes, sink_row))
@@ -1456,6 +1634,45 @@ impl KvLayout {
         })
     }
 
+    /// The same layout with every latent layer's rows in `fmt`, the latent quantized and the key
+    /// values beside it (the rope part) f16, a loop's later rings in the same tensor's format;
+    /// index keys and pools are as before, and a latent layer over a window keeps its f16 ring, as
+    /// a GQA window layer does. Refused by name for a latent `fmt` has no whole blocks of.
+    pub fn with_latent_kv(self, fmt: KvSideFmt) -> Result<KvLayout, PlacementError> {
+        let mut holds = self.holds;
+        for (layer, hold) in holds.iter_mut().enumerate() {
+            let (Hold::Attention {
+                row,
+                latent: Some(latent),
+                window: None,
+                ..
+            }
+            | Hold::Banks { row, latent, .. }) = hold
+            else {
+                continue;
+            };
+            *row = latent.bytes(fmt).ok_or_else(|| PlacementError::Metadata {
+                key: format!("layer {layer} kv format {}", fmt.name()),
+                detail: format!(
+                    "a latent of {} values is not whole blocks of the format",
+                    latent.latent
+                ),
+            })?;
+        }
+        Ok(KvLayout { holds, ..self })
+    }
+
+    /// The same layout for a body whose widest launch appends `batch` rows, which the rings of a
+    /// loop's later passes hold beside their window ([`stores::later_rows`]); without it a prompt
+    /// batch's rows ([`stores::PROMPT_BATCH`]).
+    #[must_use]
+    pub fn with_pass_rows(self, batch: NonZeroU64) -> KvLayout {
+        KvLayout {
+            pass_rows: batch.get(),
+            ..self
+        }
+    }
+
     /// Storage format of full-attention GQA layers (`KvPair::F16` by default).
     #[must_use]
     pub const fn full_kv(&self) -> KvPair {
@@ -1476,15 +1693,30 @@ impl KvLayout {
                 Hold::Attention {
                     row,
                     gqa,
+                    latent,
                     index,
                     pooled,
                     window,
                 } => Hold::Attention {
                     row,
                     gqa,
+                    latent,
                     index: wide(index),
                     pooled,
                     window,
+                },
+                Hold::Banks {
+                    row,
+                    latent,
+                    index,
+                    window,
+                    later,
+                } => Hold::Banks {
+                    row,
+                    latent,
+                    index: wide(index),
+                    window,
+                    later,
                 },
                 Hold::Reader { index } => Hold::Reader { index: wide(index) },
                 other => other,
@@ -1522,7 +1754,7 @@ impl KvLayout {
             .enumerate()
             .map(|(layer, l)| match &l.mixer {
                 Mixer::RelBias(a) if a.window.is_none() => {
-                    let visits = visit_count(layer, spec.loop_);
+                    let visits = spec.passes_of(layer);
                     let plane = |what| stores::PosBuf {
                         what,
                         row: u64::from(a.head_dim) * stores::F16_BYTES,
@@ -1571,12 +1803,18 @@ impl KvLayout {
     /// past the trunk, holds none. The index keys of a layer that selects blocks are not counted
     /// here: it has no window, so they are one for each of the `ctx_max` positions
     /// ([`KvBytes::layer_bytes`] adds them). A relative-position bias layer's rows are its visits'
-    /// — the loop's passes inside its core. A compressing latent layer's are its ring's, every
-    /// slot whatever the context; its pooled rows are not raw rows.
+    /// — the loop's passes inside its core. A looped latent layer's are its first pass's and its
+    /// later passes' rings. A compressing latent layer's are its ring's, every slot whatever the
+    /// context; its pooled rows are not raw rows.
     #[must_use]
     pub fn rows_at(&self, layer: usize, ctx_max: u64) -> u64 {
         match self.holds.get(layer) {
             Some(Hold::Attention { window, .. }) => self.rows.count(*window, ctx_max),
+            Some(Hold::Banks { window, later, .. }) => {
+                stores::later_rows(*window, self.pass_rows, ctx_max)
+                    .saturating_mul(*later)
+                    .saturating_add(ctx_max)
+            }
             Some(Hold::Compressed { window, .. }) => *window,
             Some(Hold::RelBias { window, visits, .. }) => {
                 self.rows.count(*window, ctx_max).saturating_mul(*visits)
@@ -1636,6 +1874,7 @@ fn hold_of(
                     u64::from(g.head_dim),
                     u64::from(g.value_dim),
                 )),
+                latent: None,
                 index,
                 pooled: NO_POOL,
                 window: g.window.map(u64::from),
@@ -1652,8 +1891,9 @@ fn hold_of(
             };
             match (a.cache, pooled) {
                 (Source::Own(()), pooled) => Hold::Attention {
-                    row: (u64::from(a.latent) + u64::from(a.pe)) * stores::F16_BYTES,
+                    row: LatentRow::of(a).f16_bytes(),
                     gqa: None,
+                    latent: Some(LatentRow::of(a)),
                     index,
                     pooled,
                     window: None,
@@ -1677,8 +1917,9 @@ fn hold_of(
             if a.compress.is_none() && a.select.is_none() && matches!(a.cache, Source::Own(())) =>
         {
             Hold::Attention {
-                row: (u64::from(a.latent) + u64::from(a.pe)) * stores::F16_BYTES,
+                row: LatentRow::of(a).f16_bytes(),
                 gqa: None,
+                latent: Some(LatentRow::of(a)),
                 index: 0,
                 pooled: NO_POOL,
                 window: a.window.map(u64::from),
@@ -1701,6 +1942,40 @@ fn hold_of(
     })
 }
 
+/// What stored layer `layer` holds when `loop_` runs it more than once, `once` being its hold for
+/// one run ([`hold_of`]). A layer that keeps nothing keeps nothing however often it runs. A latent
+/// layer that keeps a row and an index key a position is the two-bank form
+/// ([`models::LoopSpec::later_window`]). Any other hold, and a latent layer whose later passes are
+/// not said to read the first's rows, is refused by name: sized as one run, its later passes' stores
+/// would be missing from the plan.
+fn looped_hold(layer: usize, once: Hold, loop_: LoopSpec) -> Result<Hold, PlacementError> {
+    match (once, loop_.later_window) {
+        (Hold::Nothing, _) => Ok(Hold::Nothing),
+        (
+            Hold::Attention {
+                row,
+                latent: Some(latent),
+                index,
+                pooled: NO_POOL,
+                window: None,
+                ..
+            },
+            Some(window),
+        ) => Ok(Hold::Banks {
+            row,
+            latent,
+            index,
+            window: u64::from(window),
+            later: u64::from(loop_.passes) - 1,
+        }),
+        _ => Err(unsized_store(
+            layer,
+            "a mixer a loop runs more than once, whose later passes' stores are not a window of \
+             latent rows beside the first pass's",
+        )),
+    }
+}
+
 /// The layout of a walk's `holds`: the ring rows, one rope table a distinct rope, the widest
 /// selector's sink row and the plain defaults of the fields a family's own builder sets.
 fn built(holds: Vec<Hold>, ropes: Vec<(u32, u32)>, sink_row: u64) -> KvLayout {
@@ -1718,6 +1993,7 @@ fn built(holds: Vec<Hold>, ropes: Vec<(u32, u32)>, sink_row: u64) -> KvLayout {
         lanes: NonZeroUsize::MIN,
         host_yields: false,
         full_kv: KvPair::F16,
+        pass_rows: stores::PROMPT_BATCH,
     }
 }
 
@@ -1741,17 +2017,6 @@ fn conv_state_bytes(spec: &ModelSpec, pass: Option<usize>) -> u64 {
     match pass {
         Some(pass) if taps > 0 => stores::conv_ring_bytes_for(taps as usize, pass, channels),
         _ => channels * taps.saturating_sub(1) * stores::F32_BYTES,
-    }
-}
-
-/// How many times a loop runs stored layer `layer`: the loop's `passes` inside its core, once
-/// outside it and where no loop runs.
-fn visit_count(layer: usize, loop_: Option<models::LoopSpec>) -> u64 {
-    match loop_ {
-        Some(loop_) if (loop_.core_start as usize..loop_.core_end as usize).contains(&layer) => {
-            u64::from(loop_.passes)
-        }
-        _ => 1,
     }
 }
 
@@ -1902,8 +2167,9 @@ fn unsized_store(layer: usize, what: &str) -> PlacementError {
         feature: format!(
             "{what}: this plan sizes the stores of a GQA layer (plain, or selecting blocks), a latent \
              layer (plain, over a window, selecting by the stream top-k over keys of the layer \
-             input or by the gated token pool, or compressing by a gated compressor of its own \
-             beside a window) and a delta-rule layer"
+             input or by the gated token pool, compressing by a gated compressor of its own \
+             beside a window, or looped with its later passes over a window beside the first's \
+             rows) and a delta-rule layer"
         ),
     }])
 }
@@ -1928,6 +2194,10 @@ impl KvBytes for KvLayout {
                 .saturating_mul(*row)
                 .saturating_add(ctx_max.saturating_mul(*index))
                 .saturating_add(ctx_max.div_ceil(*per).saturating_mul(*pool_bytes)),
+            Some(Hold::Banks { row, index, .. }) => self
+                .rows_at(layer, ctx_max)
+                .saturating_mul(*row)
+                .saturating_add(ctx_max.saturating_mul(*index)),
             Some(Hold::Reader { index }) => ctx_max.saturating_mul(*index),
             Some(Hold::Compressed {
                 row,
@@ -2478,6 +2748,114 @@ mod tests {
         assert_eq!(kv.stage_position_bytes(9), 0);
     }
 
+    /// A trunk of three latent layers of 32 latent values and 4 key values (a row of 72 B), the first
+    /// selecting by keys of its own and the others by its list, the last two walked by `loop_`.
+    fn looped(loop_: LoopSpec) -> models::ModelSpec {
+        let wide = |select| match latent(4, Source::Own(()), Some(select)) {
+            Mixer::Latent(a) => Mixer::Latent(Latent { latent: 32, ..a }),
+            _ => unreachable!("a latent layer"),
+        };
+        let own = stream(
+            12,
+            Source::Own(IndexKeys::FromInput { norm_eps: 1e-6 }),
+            None,
+        );
+        let shared = stream(12, Source::From(0), None);
+        let base = mini_spec();
+        let layers = [own.clone(), own, shared].map(|select| models::LayerSpec {
+            mixer: wide(select),
+            ..base.layers[0].clone()
+        });
+        models::ModelSpec {
+            layers: layers.to_vec(),
+            loop_: Some(loop_),
+            ..base
+        }
+    }
+
+    /// The looped layers 1 and 2 of [`looped`], three passes, later ones over a window of 8.
+    const THREE_PASSES: LoopSpec = LoopSpec {
+        core_start: 1,
+        core_end: 3,
+        passes: 3,
+        gate_rank: None,
+        damp: true,
+        later_window: Some(8),
+    };
+
+    /// A latent layer a loop runs three times, its later passes over a window of 8 beside the first
+    /// pass's rows, is one tensor: a row a position, and two rings of the window's rows and one
+    /// fewer than the widest launch's. Its index keys are the first pass's alone. A layer outside
+    /// the loop, and every layer of a loopless trunk, is a row a position. The same rule whatever
+    /// the row's format: q8_0 packs the 32 latent values in 34 B and leaves the 4 key values f16.
+    /// Mutants: a ring a pass counted for the first too, the ring padded as a window layer's, the
+    /// index keys a pass, `with_latent_kv` skipping the looped layers.
+    #[test]
+    fn a_looped_latent_layer_is_its_rows_and_a_ring_a_later_pass() {
+        let one = NonZeroU64::MIN;
+        let spec = looped(THREE_PASSES);
+        let kv = KvLayout::of_visits(&spec).expect("the looped form is sized");
+        let at = |kv: &KvLayout, ctx| [0, 1, 2].map(|l| kv.layer_bytes(l, ctx));
+        let step = kv.clone().with_pass_rows(one);
+        assert_eq!([0, 1, 2].map(|l| step.rows_at(l, 100)), [100, 116, 116]);
+        assert_eq!(
+            at(&step, 100),
+            [100 * (72 + 24), 116 * 72 + 100 * 24, 116 * 72]
+        );
+        // A prompt batch's launch, where no body names its own: 8 + 511 rows a ring.
+        assert_eq!(kv.rows_at(1, 4_096), 4_096 + 2 * 519);
+        // A context under the ring holds a position a row.
+        assert_eq!(kv.rows_at(1, 100), 300);
+        let q8 = step
+            .clone()
+            .with_latent_kv(KvSideFmt::Q8_0)
+            .expect("32 values are whole blocks");
+        assert_eq!(
+            at(&q8, 100),
+            [100 * (42 + 24), 116 * 42 + 100 * 24, 116 * 42]
+        );
+        let wide = step.with_f32_index_keys();
+        assert_eq!(wide.layer_bytes(1, 100), 116 * 72 + 100 * 48);
+        let plain = models::ModelSpec {
+            loop_: None,
+            ..spec
+        };
+        let kv = KvLayout::of_visits(&plain).expect("sized");
+        assert_eq!([0, 1, 2].map(|l| kv.rows_at(l, 100)), [100; 3]);
+    }
+
+    /// A latent row is quantized in whole blocks of the latent or refused by the layer and the
+    /// format, and a looped layer whose later passes are not said to read the first's rows is
+    /// refused rather than sized as one pass. Mutant: the refusal dropped, so its later passes' rows
+    /// are missing from the plan.
+    #[test]
+    fn a_looped_latent_layer_without_its_banks_is_refused() {
+        let kv = KvLayout::of([&latent(4, Source::Own(()), None)]).expect("sized");
+        let e = kv
+            .with_latent_kv(KvSideFmt::Q8_0)
+            .expect_err("16 values are half a block")
+            .to_string();
+        assert!(e.contains("layer 0 kv format q8_0"), "{e}");
+        let unsaid = LoopSpec {
+            later_window: None,
+            ..THREE_PASSES
+        };
+        let Err(PlacementError::Unimplemented(items)) = KvLayout::of_visits(&looped(unsaid)) else {
+            panic!("a loop whose later passes' stores are not named was sized");
+        };
+        assert_eq!(items[0].layer, Some(1));
+        assert!(
+            items[0].feature.contains("a loop runs more than once"),
+            "{items:?}"
+        );
+        // One pass is no loop.
+        let once = LoopSpec {
+            passes: 1,
+            ..unsaid
+        };
+        assert!(KvLayout::of_visits(&looped(once)).is_ok());
+    }
+
     /// A latent layer over a window of positions that compresses nothing, selects nothing and owns
     /// its rows holds them on the ring as a GQA window layer does: the same row of the latent and
     /// the key values (here 16 + 4 values, 40 B), `ring_rows` of them past the pad and every
@@ -2879,7 +3257,9 @@ mod tests {
                 core_start: 6,
                 core_end: 18,
                 passes: 3,
-                gate_rank: 64,
+                gate_rank: Some(64),
+                damp: false,
+                later_window: None,
             }),
             chat: models::ChatSpec {
                 pre: "inkling2".to_string(),
@@ -3030,12 +3410,14 @@ mod tests {
         ] {
             assert_eq!(arms(ty), (k, k), "{ty}");
         }
-        assert_eq!(arms(GgmlType::Q6_K), (None, k), "Q6_K");
+        // PIN(2026-12-24): Q3_K with Q6_K, a down and no gate·up (`q3k_down_sel`).
+        for ty in [GgmlType::Q3_K, GgmlType::Q6_K] {
+            assert_eq!(arms(ty), (None, k), "{ty}");
+        }
         for ty in [
             GgmlType::Q8_0,
             GgmlType::IQ4_NL,
             GgmlType::Q2_K,
-            GgmlType::Q3_K,
             GgmlType::F32,
             GgmlType::BF16,
         ] {

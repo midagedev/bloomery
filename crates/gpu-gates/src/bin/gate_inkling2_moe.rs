@@ -234,7 +234,9 @@ mod gate {
             core_start: l.core_start as u32,
             core_end: l.core_end as u32,
             passes: l.passes as u32,
-            gate_rank: l.gate_rank as u32,
+            gate_rank: Some(l.gate_rank as u32),
+            damp: false,
+            later_window: None,
         })
     }
 

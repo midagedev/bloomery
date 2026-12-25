@@ -1962,7 +1962,7 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::RoutedExperts,
         matrices: true,
         names: Some(routed_down),
-        what: "routed experts down (the body reads q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
+        what: "routed experts down (the body reads q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
         row: prompt_leg_down,
     },
     RowPin {
@@ -1986,7 +1986,7 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::RoutedExperts,
         matrices: true,
         names: Some(routed_down),
-        what: "routed experts down (the body reads q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
+        what: "routed experts down (the body reads q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
         row: prompt_leg_down,
     },
     RowPin {
@@ -2435,7 +2435,7 @@ fn check_for(
                         at(t.layer, Need::RoutedFormat(t.ty));
                     }
                 }
-                // The mimo2, solar2, mistral-large4, hy4 and ernie55 bodies' rule: the
+                // The mimo2, solar2, mistral-large4, hy4, ernie55 and glm_loop bodies' rule: the
                 // same — a stack passes when the common card leg runs its type
                 // (`kernels::card_runs`) or the host runs it by a qdot fused
                 // kernel at the stack's row width.
@@ -2444,7 +2444,8 @@ fn check_for(
                     | Program::Solar2Body
                     | Program::MistralLarge4Body
                     | Program::Hy4Body
-                    | Program::Ernie55Body,
+                    | Program::Ernie55Body
+                    | Program::GlmLoopBody,
                 ) => {
                     if routed_unrun(t, crate::placement::kernels::card_runs) {
                         at(t.layer, Need::RoutedFormat(t.ty));
@@ -3061,6 +3062,8 @@ mod tests {
     // PIN(2026-10-25): and iq2_xs, iq2_s, iq1_s and iq1_m, whose prompt GEMMs
     // (`gemm_iq2xs`, `gemm_iq2s`, `gemm_iq1s`, `gemm_iq1m`) give the table's
     // gemm rows; an mxfp4 gate and up stand for the refused types.
+    // PIN(2026-12-24): both bodies' down gains q3_K, which the common leg launches
+    // (`q3k_down_sel`) beside its prompt GEMM; red on the tree before the move by that type.
     #[test]
     fn the_qwen3moe_bodies_read_routed_stacks_by_part() {
         use GgmlType::{
@@ -3077,12 +3080,12 @@ mod tests {
                 &[Q3_K, MXFP4],
             ),
             (
-                "q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0",
+                "q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0",
                 &[
-                    Q4_K, Q5_K, Q6_K, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M, Q5_1,
-                    Q8_0, IQ4_NL, Q2_0,
+                    Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M,
+                    Q5_1, Q8_0, IQ4_NL, Q2_0,
                 ],
-                &[Q3_K, MXFP4],
+                &[MXFP4],
             ),
         );
         let bodies = [Program::Qwen3moeBody, Program::Qwen35Body].map(|p| (p, rows.0, rows.1));
@@ -3268,6 +3271,7 @@ mod tests {
     // PIN(2026-10-22): the q8_0 routed gate·up and down it held as items run on
     // the common card leg now; the routed items it keeps are types that leg has
     // no prompt GEMM for (an iq2_xs gate·up, an mxfp4 down).
+    // PIN(2026-12-24): the down's list of types gains q3_K (`q3k_down_sel`).
     #[test]
     fn the_hf_qwen36_layer_shapes_are_no_items() {
         use GgmlType::{Q4_K, Q5_K, Q6_K, Q8_0};
@@ -3318,7 +3322,7 @@ mod tests {
                 "ffn_down_exps.weight",
                 Role::RoutedExperts,
                 GgmlType::MXFP4,
-                "mxfp4 routed experts down (the body reads q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
+                "mxfp4 routed experts down (the body reads q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
             ),
             (
                 "ffn_gate_shexp.weight",

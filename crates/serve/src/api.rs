@@ -8960,6 +8960,10 @@ mod tests {
                 "low_effort",
             ),
             (
+                include_str!("../../jinja/tests/fixtures/glm54-chat-template.jinja"),
+                "low_effort",
+            ),
+            (
                 include_str!("../tests/fixtures/hy4-chat-template.jinja"),
                 "off_word",
             ),

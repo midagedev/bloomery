@@ -1317,14 +1317,18 @@ mod tests {
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_the_ring_passes_card_slots_run_as_route_gemms() {
-        use GgmlType::{Q5_K, Q6_K, Q8_0};
+        use GgmlType::{IQ2_XXS, Q3_K, Q5_K, Q6_K, Q8_0};
         use model::arch::place_hybrid::ring_pass_bytes_in;
         const HALF: usize = 8;
         const SENTINEL: f32 = 1.0e30;
         let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
         let stream = gpu.stream();
         let g32 = Gemm32Kernels::load(gpu.context()).expect("the 32-value GEMM kernels");
-        for triples in [vec![[Q5_K, Q5_K, Q6_K]; 2], vec![[Q5_K, Q5_K, Q8_0]; 2]] {
+        for triples in [
+            vec![[Q5_K, Q5_K, Q6_K]; 2],
+            vec![[Q5_K, Q5_K, Q8_0]; 2],
+            vec![[IQ2_XXS, IQ2_XXS, Q3_K]; 2],
+        ] {
             let w = weights(&gpu, &triples);
             let specs = layers(triples.len());
             let map = SlotMap::prefix(0..triples.len(), EXPERTS, CARD).expect("a map");
@@ -1442,7 +1446,7 @@ mod tests {
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_mixed_card_and_tier_wrappers_conserve_forms_and_rows() {
-        use GgmlType::{IQ3_S, IQ4_XS, Q5_K, Q6_K, Q8_0};
+        use GgmlType::{IQ2_XXS, IQ3_S, IQ4_XS, Q3_K, Q5_K, Q6_K, Q8_0};
         let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
         let stream = gpu.stream();
         let leg = CardLeg::load(&gpu).expect("the reference leg");
@@ -1450,6 +1454,7 @@ mod tests {
             vec![[IQ3_S, IQ3_S, Q5_K], [IQ4_XS; 3]],
             vec![[Q5_K, Q5_K, Q8_0]],
             vec![[Q5_K, Q5_K, Q6_K]],
+            vec![[IQ2_XXS, IQ2_XXS, Q3_K]],
             vec![
                 [IQ3_S, IQ3_S, Q5_K],
                 [Q5_K, Q5_K, Q8_0],

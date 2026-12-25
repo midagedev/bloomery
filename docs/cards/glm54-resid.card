@@ -1,0 +1,29 @@
+# glm54-resid: GLM-5.4 (glm_loop, 78 stored layers, 28 of them walked twice), the IQ2_XXS gate and up, Q3_K down file, placed on one
+# RTX 5090: the common residency machine over the plan's 1,531 card experts, a looped layer's picks counted at both of its visits,
+# against the plan's fixed id prefix. Two words of the machine: mid-p0-s1, the common serving word, and quick-p0-s1.
+# [measured, glm54-first] no card expert 10.76 tok/s = 92.9 ms a step; the fixed prefix 11.48 = 87.1 ms, 85.7 on the two servers whose
+# file was in the page cache. The census counts 8.5 to 9.7 % of the picks on the card.
+# [derived] the share of a step's 824 expert reads the card takes, from the file's own routes over 12 texts (English, Korean, code)
+# replayed through the engine's rule (every 4 kept rows, cap 24, margin 3, decay 0.9; quick every row, margin 1, decay 0.98), each text
+# from the id prefix, its first 255 steps: fixed 0.094, mid 0.337 (code 0.272, Korean 0.386), quick 0.413. Flips a step: 5.9 and 20.9
+# of 11.9 MB, 70 and 249 MB on the copy stream beside 8.9 GB the host reads.
+# [derived] the step falls by 62..80 ms a unit of share (the two readings of glm54-first): mid 87.1 -> 67.7..72.0 ms, and 74.4 where 0.84
+# of the low saving is realised (what the Small's first sitting realised): +17..+29 %. quick 61.6..70.5 ms: +23..+41 %, 5 to 10 % over mid.
+# Outcome (one lease, 3 rounds, 256 ids, second request of each server): off 11.61, 11.68, 11.69; mid-p0-s1 14.71, 14.70, 14.64;
+# quick-p0-s1 14.48, 14.36, 14.52 tok/s. mid over off +25.9 % +- 1.9, inside the band; quick over off +23.9 % +- 2.2. The census's card
+# share: off 0.085 to 0.097, mid 0.306 to 0.379, quick 0.348 to 0.458, as replayed. quick takes more of the reads and is no faster.
+# The seat's unset word is mid-p0-s1.
+kind: ab
+question: does moving the hot routed experts onto the card as decode runs raise GLM-5.4's decode rate on the RTX 5090 by the reads it
+  takes off the host?
+term: tg tok/s (timings.predicted_per_second) over 256 ids after a 57 to 77 id chat prompt, second request of each server, mean of
+  a conversation, a code and a Korean prompt, RTX 5090, ctx 8192
+unit: %
+predict: 17..29
+rounds: 3
+condition: one lease, the 5090 alone, tools/ref/fixture-serve.py on one binary, env=BLOOMERY_RESIDENCY=off against mid-p0-s1 and
+  quick-p0-s1, three servers an arm in turned order, two requests a text a server; paged=0 in every plan line
+decide-in: the machine is the seat's default under the faster of its two words, the gates of the family run over it
+decide-below: under +17 %: read the census (the card's share against the replay's) before the default changes; a share as replayed
+  and a slower step says the card's own dots or the flips stand outside the host's shadow
+decide-above: over +29 %: read the census share; the served text changes its experts less than the traced ones

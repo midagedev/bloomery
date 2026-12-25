@@ -383,10 +383,13 @@ fn hw_glm_fixtures_are_the_templates_markup() {
 #[test]
 #[ignore = "gate: just gate-serve"]
 fn hw_tool_format_follows_the_template() {
-    assert_eq!(
-        ToolFormat::of_template(TEMPLATE),
-        ToolFormat::KvMarkup(KvSpelling::Glm)
-    );
+    let glm54 = include_str!("../../jinja/tests/fixtures/glm54-chat-template.jinja");
+    for template in [TEMPLATE, glm54] {
+        assert_eq!(
+            ToolFormat::of_template(template),
+            ToolFormat::KvMarkup(KvSpelling::Glm)
+        );
+    }
     assert_eq!(
         ToolFormat::of_template(common::V41_TEMPLATE),
         ToolFormat::Dsml(Spelling::Joined)

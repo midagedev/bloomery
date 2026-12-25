@@ -562,6 +562,9 @@ generate_ds41 q38_tier_rank 0 0
 generate_ds41 q38_tier_rows_pack 0 0
 # PIN(2026-11-14): q2_0_gemv_sel32: unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned (the sm_86 cc 8.6 scan reads 0/0), not a measured no-spill claim.
 generate_ds41   q2_0_gemv_sel32                          0           0
+# PIN(2026-12-24): q3k_down_sel (crates/gpu/src/q3k_sel.rs), the Q3_K down a slot against its own column, a new entry: 0/0 [measured: a
+# gate-ptx-spill scan of sm_120a on an RTX 5090, driver 615.71.09].
+generate_ds41 q3k_down_sel 0 0
 generate_ds41 q3k_gemv 0 0
 generate_ds41 q3k_gemv_groups 0 0
 generate_ds41 q3k_gemv_heads_pair 0 0
@@ -1007,6 +1010,11 @@ generate_ds41 gdn_conv_delta 0 0
 generate_ds41 hc_gated_enter_4x256 0 0
 generate_ds41 q5k_down_join 0 0
 generate_ds41 q6k_down_join 0 0
+# PIN(2026-12-25): the damp gate of a looped region (crates/gpu/src/damp_gate.rs) and the list of its second walk's attention
+# (crates/gpu/src/ring_list.rs), at 0/0, measured by gate-ptx-spill on an RTX 5090 (sm_120a, cc 12.0).
+generate_ds41 damp_enter 0 0
+generate_ds41 damp_exit 0 0
+generate_ds41 ring_list_join 0 0
 # PIN(2026-12-24): the six entries an integrated card launches in their plain entry's place (its rows' cache lines asked for first; hc_ident_pre_prefetch also reads all its gates' weights before it sums)
 # at 0/0, measured by a scan of generate_ds41 at sm_120a (ptxas 13.3.73, JIT on the RTX 5090, cc 12.0).
 generate_ds41 hc_ident_pre_prefetch 0 0

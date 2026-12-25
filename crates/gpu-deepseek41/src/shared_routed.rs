@@ -1437,7 +1437,25 @@ impl<R: RouterEntry> Routed<R> {
             weights: &mut b.weights,
         };
         self.route
-            .route_rows((gpu, w), (l, m), x1, (&mut b.normed, rows))
+            .route_rows((gpu, w), (l, m), x1, (&mut b.normed, rows))?;
+        // A layer with a card expert feeds its stacks in its card route.
+        if self.card.has(l) {
+            return Ok(());
+        }
+        if let Some(c) = bloomery_gpu::imatrix::collector() {
+            let [gate, up, _] = names::routed_stacks(l);
+            let dims = (m, R::N_USED, self.d.embd, R::N_EXPERT);
+            for name in [gate, up] {
+                c.feed_routed(gpu, &name, (&b.normed, &b.ids), dims, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The last unit's routed ids, the router's picks of each row in rank order.
+    #[must_use]
+    pub fn batch_route_ids(&self) -> Option<&DeviceBuffer<u32>> {
+        self.batch.as_ref().map(|b| &b.ids)
     }
 
     /// The copies of [`Routed::front_rows`]'s normed rows, weights and ids to

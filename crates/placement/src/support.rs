@@ -82,6 +82,7 @@ pub const fn backends(p: Program) -> &'static [Backend] {
         | Program::Ernie55Body
         | Program::ErgoBody
         | Program::Mistral5Body
+        | Program::GlmLoopBody
         | Program::GlimmerBody => &[Backend::Cuda],
     }
 }
@@ -1122,6 +1123,37 @@ pub const ROWS: &[Row] = &[
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/ernie55/mod.rs", "cut_checkpointed("),
+    }),
+    row!(GlmLoopBody, Cuda, "--model glmloop", ["GLM-5.4"], [
+        "crates/gpu-glmloop/",
+        "crates/gpu-gates/src/bin/shared/serve_seats/glmloop.rs",
+        "crates/model/src/arch/glm_loop/",
+        "crates/app/src/arch/glmloop/",
+        "crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs",
+        "crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs",
+    ], {
+        host: at("crates/gpu-glmloop/src/body.rs", "HostResidency"),
+        nvme: at("crates/gpu-glmloop/src/body.rs", "hosted_hybrid_tiered("),
+        node: waived("no LegFamily: the tier card and the Spark node do not serve its experts", "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; node is not built"),
+        xstream: waived("no XStreamBody: BLOOMERY_XSTREAM split does not reach this body", "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; xstream is not built"),
+        residency: at("crates/gpu-glmloop/src/body.rs", "residency: Residency"),
+        prompt_stream: missing("host experts are served per layer, never moved onto the card during a prompt call"),
+        checkpoint: at("crates/gpu-glmloop/src/rings.rs", "Checkpoints"),
+        draft_mtp: waived("the file's next-token layer is not run", "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; draft_mtp is not built"),
+        draft_block: waived("no DSpark/DFlash draft is served for this family", "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; draft_block is not built"),
+        draft_lookup: waived("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)", "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; draft_lookup is not built"),
+        parallel: waived("one sequence: the looped layers' rings hold the end of one, so --parallel above 1 is refused by name", "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; parallel is not built"),
+        ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
+        ctx_floor: waived("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)", "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; ctx_floor is not built"),
+        tools: at("crates/model/src/arch/glm_loop/spec.rs", "chat_of("),
+        images: waived("the checkpoint's vision tower is not read", "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; images is not built"),
+        prompt_cache: waived(HYBRID_NO_CACHE, "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; prompt_cache is not built"),
+        slot_file: waived(NO_SLOT_FILE, "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; slot_file is not built"),
+        cache_file: waived(NO_CACHE_FILE, "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; cache_file is not built"),
+        kv_share: na(ONE_SLOT_NO_SHARE),
+        draft_sampled: na(NO_DRAFT),
+        giveback: na(NO_ROOMS),
+        cut: at("crates/app/src/arch/glmloop/mod.rs", "cut_checkpointed("),
     }),
     row!(Mistral5Body, Cuda, "--model mistral5", ["NemoChonk-Flash 422B", "Mistral 5 Nano", "Mistral 5 Flash"], [
         "crates/gpu-mistral5/",

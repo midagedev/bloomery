@@ -12,13 +12,13 @@ so the Mac archive has no binary of it (`--cpu` included).
 
 ## Scope
 
-The architectures are `kimi-k3`, `exaone-moe`, `deepseek41`, `ernie5_5`, `qwen4exp` and `hy_v4_flash`; the file types are Q3_K_M,
-Q4_K_M, Q5_K_M, Q6_K, Q8_0, IQ2_XXS and IQ1_S. Any other architecture, type, or a type resolution that lands on a type
-not ported (Q2_K, ...) is refused by name before anything is written. Q3_K is also a rule type: `--tensor-type-file`
-rules, `--output-tensor-type` or `--token-embedding-type` may name it (ggml's `quantize_row_q3_K_ref` without an
-importance matrix, `_impl` with one). A rule may also name a type the quantizer copies and does not write (F16, BF16,
-MXFP4, FP8_B128, IQ4_NL): a tensor already in it is copied, any other is refused by name (the ERNIE 5.5 and Qwen4
-sections, below).
+The architectures are `kimi-k3`, `exaone-moe`, `deepseek41`, `ernie5_5`, `qwen4exp`, `ergo`, `hy_v4_flash` and `glm_loop`;
+the file types are Q3_K_M, Q4_K_M, Q5_K_M, Q6_K, Q8_0, IQ2_XXS and IQ1_S. Any other architecture, type, or a type
+resolution that lands on a type not ported (Q2_K, ...) is refused by name before anything is written. Q3_K is also a
+rule type: `--tensor-type-file` rules, `--output-tensor-type` or `--token-embedding-type` may name it (ggml's
+`quantize_row_q3_K_ref` without an importance matrix, `_impl` with one). A rule may also name a type the quantizer
+copies and does not write (F16, BF16, MXFP4, FP8_B128, IQ4_NL): a tensor already in it is copied, any other is refused
+by name (the ERNIE 5.5 and Qwen4 sections, below).
 
 Q3_K_M is `llama_tensor_get_type_impl`'s Q3_K_M branches, and a rules file is not needed to reach them: the first two
 `attn_v`-like tensors Q5_K and the rest Q4_K (Q8_0 at eight experts), `attn_output` Q4_K (Q5_K at eight experts),
@@ -291,6 +291,33 @@ tier reads the I-quant stacks (`qdot`'s IQ1_S and IQ2_XXS dots); the relu² card
 every expert on the host (`placement::accepts::ergo_leg_card`). `tools/ref/ergo-iq-fixture.sh` retypes the fixture cut's three
 routed layers as the file's three (up, down) pairs (`tools/quant-rules/ergo-fixture-iq.rules`), the file the `iq_*` arms of
 `just gate-gpu-ergo-e2e` open.
+
+## GLM-5.4
+
+The per-head latent matrices (`attn_k_b`, `attn_v_b`) take Q8_0 under every file type: the body reads them in that form alone, and
+`attn_k_b`'s 192-value rows hold no 256-value super-block. A rule that names another type for either is refused by name, with
+`--plan` too. `tools/quant-rules/glm54-q3k.rules` puts the routed stacks at Q3_K over the Q4_K_M trunk. A Q3_K gate or up has no
+card launch, so a load of that file holds every routed expert on the host and the NVMe tier. A file of IQ2_XXS gates and ups
+beside Q3_K downs has both, and the plan puts experts of it on the card: `tools/quant-rules/glm54-iq2q3.rules` writes it, 245 GB, the file
+the seat is run on (`glm54-cut-iq2q3.rules` is that mix over the fixture cut, whose next-token layer is block 6).
+
+The importance matrix is the engine's own: `generate_glmloop --imatrix OUT --text TEXT --ctx 2048 --chunks 6`, with
+`BLOOMERY_REF_MODEL` at the first shard, feeds the text to the body in units of up to 512 rows with the collector attached
+(`bloomery_gpu_glmloop::collect`: no routed expert on the card; `--save-every K` and `--resume` as above). A layer of the loop is
+walked twice a token and both visits feed its one entry, so its dense weights count two rows a token and its experts sixteen
+picks; the indexer's weights run on a layer's first visit only and count one row a token. The down matrices of the shared and the
+dense blocks have no entry: the step holds no f32 row of their input. The next-token layer has none either: the engine does not
+run it, so a rules file that puts the routed stacks under two bits keeps that block's at Q3_K by a rule before it (a low-bit type
+with no entry is refused).
+
+With `DIR` the folder of [zai-org/GLM-5.4](https://huggingface.co/zai-org/GLM-5.4) (safetensors, 780 GB), three commands write
+the mix; the first file (327 GB) is only what the matrix is collected over, and `--resume` continues a write that stopped.
+`generate_glmloop` is built from source, with `--features glmloop`:
+
+    bloomery-quantize --cpu --hf DIR --keep-split --tensor-type-file tools/quant-rules/glm54-q3k.rules OUT/Q3_K q4_k_m
+    BLOOMERY_REF_MODEL=OUT/Q3_K-00001-of-00033.gguf generate_glmloop --imatrix M.gguf --text TEXT --ctx 2048 --chunks 4
+    bloomery-quantize --cpu --hf DIR --imatrix M.gguf --keep-split \
+      --tensor-type-file tools/quant-rules/glm54-iq2q3.rules OUT/IQ2_XXS-Q3_K q4_k_m
 
 ## Hy4-flash and Hy4.1-flash (`hy_v4_flash`)
 

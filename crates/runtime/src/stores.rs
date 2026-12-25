@@ -127,6 +127,17 @@ pub fn ring_rows(window: u64, ctx_max: u64) -> u64 {
     window_rows(span.div_ceil(RING_ALIGN) * RING_ALIGN, ctx_max)
 }
 
+/// Rows the ring of a loop pass past the first holds at `ctx_max` positions, for a pass that
+/// attends its own last `window` rows beside another bank
+/// ([`models::LoopSpec::later_window`]): the window and one fewer than the `batch` rows its widest
+/// launch appends, so a launch's rows never land on one its first row still reads, and never past
+/// `ctx_max`. Exact, where [`ring_rows`] pads: the ring sits behind the first pass's rows in one
+/// tensor, and its rows are named by a list, not walked as a ring.
+#[must_use]
+pub fn later_rows(window: u64, batch: u64, ctx_max: u64) -> u64 {
+    window_rows(window.saturating_add(batch.saturating_sub(1)), ctx_max)
+}
+
 /// How many rows a window layer holds. A full layer holds `ctx_max` under
 /// either choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -762,10 +773,10 @@ mod tests {
         conv_cut_reach_for, conv_ring_bytes, conv_ring_bytes_for, conv_ring_rows,
         conv_ring_rows_for, cut_depth_keeps, delta_carry_bytes, delta_lane_bytes,
         delta_record_bytes, delta_record_words, dense_kv_bytes, index_ring_bytes, index_ring_rows,
-        kv_plane_bytes, kv_row_bytes, mamba2_bytes, mamba2_lens, ple_ring_bytes, ple_ring_rows,
-        pooled_rows, recurrent_bytes, ring_cut_reach, ring_floor, ring_rows, ring_written_end,
-        rollback_floor, rollback_reach, rollback_reach_for, selecting_bytes, selecting_rows_bytes,
-        window_keep_runs, window_rows,
+        kv_plane_bytes, kv_row_bytes, later_rows, mamba2_bytes, mamba2_lens, ple_ring_bytes,
+        ple_ring_rows, pooled_rows, recurrent_bytes, ring_cut_reach, ring_floor, ring_rows,
+        ring_written_end, rollback_floor, rollback_reach, rollback_reach_for, selecting_bytes,
+        selecting_rows_bytes, window_keep_runs, window_rows,
     };
 
     /// A GQA layer's planes over `ctx` positions are `ctx` rows of the layout asked for: f16 K and V,
@@ -775,6 +786,20 @@ mod tests {
         assert_eq!(kv_plane_bytes(4, 128, false, 32_768), 32_768 * 2048);
         assert_eq!(kv_plane_bytes(4, 128, true, 32_768), 32_768 * 1088);
         assert_eq!(kv_plane_bytes(4, 128, false, 0), 0);
+    }
+
+    /// A later pass's ring keeps its window through the widest launch: a launch of `batch` rows ends
+    /// `batch - 1` past its first row, whose window starts `window - 1` before it, so
+    /// `window + batch - 1` rows hold both. A one-row launch holds the window alone, and no ring
+    /// passes the context. Mutant: the window alone at any launch (the 4,096-row launch's last rows
+    /// then land on the window of its first), or the multiple-of-`RING_ALIGN` pad of a window layer.
+    #[test]
+    fn a_later_passes_ring_is_its_window_and_the_launch() {
+        assert_eq!(later_rows(128, 1, 1 << 20), 128);
+        assert_eq!(later_rows(128, 512, 1 << 20), 639);
+        assert_eq!(later_rows(128, 4_096, 1 << 20), 4_223);
+        assert_eq!(later_rows(128, 512, 100), 100);
+        assert_eq!(later_rows(u64::MAX, 2, 7), 7);
     }
 
     /// A conv ring is `conv_ring_rows` rows of `channels` f32: a seven-tap conv over 2,048 channels

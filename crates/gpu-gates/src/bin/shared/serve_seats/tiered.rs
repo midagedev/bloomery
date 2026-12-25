@@ -37,7 +37,7 @@ use bloomery_gpu_gates::bind::{
     eprint_noted, model_props, parallel_line, placement_of, slots_given, slots_of,
 };
 use bloomery_gpu_gates::generate::{
-    DraftSeat, Lane, Place, TierRule, choose_ctx, lane_at, stage_host_page, stage_page,
+    DraftSeat, Lane, Place, SEAT_STEPS, TierRule, choose_ctx, lane_at, stage_host_page, stage_page,
 };
 use bloomery_gpu_gates::need;
 use bloomery_gpu_gates::record::{self, Record};
@@ -56,7 +56,9 @@ use model::arch::Arch;
 use model::arch::dspark::DraftCardBytes;
 use model::arch::models::ReasoningFormat;
 use model::arch::place_hybrid::{PlaceError, PlanInputs, RoomPages, reserve_room};
-use model::placement::ctx_ask::{Chosen, DEFAULT_SLOTS, probe_of};
+use model::placement::ctx_ask::{
+    Chosen, DEFAULT_SLOTS, card_experts_floor, experts_share, probe_of,
+};
 use model::placement::workstation::{self, BlockDraftBytes, HostNeed, TierBatchBytes};
 use model::placement::{Machine, PlacementError, Plan, PlanLevers};
 use runtime::width::Mode as WidthMode;
@@ -360,6 +362,13 @@ pub trait Tiered: Seat + Sized + 'static {
     /// draft its one slot. The default serves none, and the levers are refused by name as
     /// unacted.
     const DRAFTS: bool = false;
+
+    /// The share (a numerator and a denominator) of the card's experts an unset `--ctx-size` keeps
+    /// where the load runs a residency word: of the experts the plan at the least context tried
+    /// gives its fewest layer ([`experts_share`]). A default that fits under it stops at the
+    /// largest context that leaves them, and says so ([`gave_way`]). `None`, the default, spends
+    /// the card's room on context first.
+    const CTX_KEEPS: Option<(u64, u64)> = None;
 
     /// Whether the seat's prompt pass is planned beside a checkpoint folder's part reads: its
     /// machine then carries the same host reserve for them as the step's plan does. The default
@@ -831,16 +840,78 @@ fn refuse_tier_slots<S: Tiered>(place: Place, slots: usize) -> Result<(), GateEr
 
 /// The context and the plan of every slot around it over `inputs` ([`choose_ctx`], every seat's):
 /// `asked` the context and slots the flags asked, then the machine, the plan's levers, the slots
-/// the plan counts and the placement its refusals name.
+/// the plan counts and the placement its refusals name. An unset context keeps the card the experts
+/// of [`Asking::keeps`].
 fn plan_at<'a, H>(
     split: &Split,
-    asked: (Option<usize>, usize),
+    asked: Asking,
     inputs: &'a PlanInputs<H>,
     (machine, levers, slots, place): (&'a Machine, &PlanLevers, NonZeroUsize, Place),
 ) -> Result<Chosen<Plan<'a>>, GateError> {
-    choose_ctx(split, asked, (None, None), |c| {
-        probe_of(inputs.plan_with_slots(machine, c, levers, slots))
-            .map_err(|e| format!("--place {}: {e}", place.name()))
+    let plan = |c| inputs.plan_with_slots(machine, c, levers, slots);
+    let least = asked.least(|| plan(SEAT_STEPS.floor).ok());
+    choose_ctx(split, (asked.ctx, asked.slots), (None, None), |c| {
+        let planned = plan(c).and_then(|p| {
+            if let Some(least) = least {
+                card_experts_floor(&p, 0, least)?;
+            }
+            Ok(p)
+        });
+        probe_of(planned).map_err(|e| format!("--place {}: {e}", place.name()))
+    })
+}
+
+/// What the flags ask of the context: `--ctx-size`, the total over `slots`, and what an unset one
+/// keeps of the card's experts.
+#[derive(Clone, Copy)]
+struct Asking {
+    ctx: Option<usize>,
+    slots: usize,
+    keeps: Option<Keeps>,
+}
+
+/// The card's experts an unset context keeps: [`Tiered::CTX_KEEPS`]'s share, never under `fewest`,
+/// the experts a layer the load's residency word runs on.
+#[derive(Clone, Copy)]
+struct Keeps {
+    share: (u64, u64),
+    fewest: u64,
+}
+
+impl Keeps {
+    /// What the load keeps: nothing where it runs no residency word to keep them for.
+    fn of<S: Tiered>(levers: &Levers, place: Place) -> Option<Keeps> {
+        let word = match levers.residency() {
+            Some(word) => word,
+            None if place == Place::Gate => return None,
+            None => bloomery_levers::RESIDENCY_SERVING,
+        };
+        Some(Keeps {
+            share: S::CTX_KEEPS?,
+            fewest: bloomery_levers::residency_word_least_fewest(word)?,
+        })
+    }
+}
+
+impl Asking {
+    /// The experts a layer the default leaves the card, read of the plan `at_floor`; `None` for a
+    /// set context and for a floor no context can meet.
+    fn least<'a>(&self, at_floor: impl FnOnce() -> Option<Plan<'a>>) -> Option<u64> {
+        let keeps = self.keeps.filter(|_| self.ctx.is_none())?;
+        experts_share(&at_floor()?, 0, keeps.share, keeps.fewest)
+    }
+}
+
+/// The line that says a default context stopped for the card's experts, and how to ask for more:
+/// `kept` the total it serves and the fewest experts a layer it leaves, `free` the total the
+/// default would serve with none kept. `None` where they are one context.
+fn gave_way((kept, fewest): (u64, u64), free: u64) -> Option<String> {
+    (free > kept).then(|| {
+        format!(
+            "ctx note: --ctx-size unset keeps at least {fewest} experts a layer on the card for \
+             speed and serves at {kept} positions; --ctx-size N asks for more, and at {free} the \
+             card's room goes to context"
+        )
     })
 }
 
@@ -1128,7 +1199,12 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         },
     );
     let n = NonZeroUsize::new(slots).ok_or("--parallel 0: the server serves no slot")?;
-    let asking = (a.ctx, slots);
+    let keeps = Keeps::of::<S>(&levers, place);
+    let asking = Asking {
+        ctx: a.ctx,
+        slots,
+        keeps,
+    };
     // What a block draft takes from the model, stated once before anything else is seated: the card
     // experts and the context of the plan with it and of the one without. One the start found yields
     // here to a plan that does not hold it; one a flag named is refused by the plan below.
@@ -1282,7 +1358,12 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             false,
             |set| {
                 let one = (&machine, &plan_levers, NonZeroUsize::MIN, place);
-                let chosen = plan_at(&split, (set, 1), &inputs, one)?;
+                let ask = Asking {
+                    ctx: set,
+                    slots: 1,
+                    keeps,
+                };
+                let chosen = plan_at(&split, ask, &inputs, one)?;
                 Ok((usize::try_from(chosen.slot_ctx)?, chosen.rule, ()))
             },
             |(), n, ctx| {
@@ -1313,7 +1394,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     // card, a second card, a context the card cannot hold, a host room that cannot hold the host
     // experts and a budget that binds are refused here by name, before any load; the load plans
     // the same.
-    let asking = (ctx, slots);
+    let asking = Asking { ctx, slots, keeps };
     // The inputs of a plan with no draft. The pages `room_pages` found stand: the placement and the levers are the first plan's.
     let pages_found = (inputs.room_page, inputs.kv_host_page);
     let undrafted = |flags: &S::Flags| -> Result<PlanInputs<S::H>, GateError> {
@@ -1344,7 +1425,20 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             beside::free_image(&mut machine);
             staged = staged_of(&machine, &ring_inputs);
         }
-        let plain = match plan_at(&split, asking, &inputs, (&machine, &plan_levers, n, place)) {
+        // The context a default that keeps nothing would take, for the line that says what gave way;
+        // asked first, for the start screen notes the last context chosen.
+        let on = (&machine, &plan_levers, n, place);
+        let free = match (asking.ctx, asking.keeps) {
+            (None, Some(_)) => {
+                let bare = Asking {
+                    keeps: None,
+                    ..asking
+                };
+                plan_at(&split, bare, &inputs, on).ok().map(|c| c.total)
+            }
+            _ => None,
+        };
+        let plain = match plan_at(&split, asking, &inputs, on) {
             Err(e) if S::drop_unset_draft(&mut flags, &e) => {
                 yielded = true;
                 continue;
@@ -1385,6 +1479,11 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             r => r?,
         };
         eprintln!("{}", asked.line());
+        let fewest = asked.plan.n_l.iter().copied().filter(|&n| n > 0).min();
+        let kept = (asked.total, fewest.unwrap_or(0));
+        if let Some(note) = free.and_then(|free| gave_way(kept, free)) {
+            eprintln!("{note}");
+        }
         let slot_ctx = usize::try_from(asked.slot_ctx)?;
         S::check_ctx(&inputs, slot_ctx)?;
         // The prompt walk of a body that has a pass, at the context the step's plan chose: the run's
@@ -1443,7 +1542,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         if !matches!(walk, Ok(None | Some(Walk::Pass(_))))
             && let Some(ctx) = passed_at.take()
         {
-            asking.0 = Some(ctx);
+            asking.ctx = Some(ctx);
             continue;
         }
         let walk = walk?;
@@ -1885,6 +1984,22 @@ mod tests {
             "only the selected load is reported: {lines}"
         );
         assert_eq!(records[0].word("residency").unwrap(), "off");
+    }
+
+    /// The note names both contexts and the experts kept, and is absent where keeping them cost no
+    /// context. Mutant: `>=` in [`super::gave_way`] prints it for one context.
+    #[test]
+    fn a_default_that_stops_for_experts_says_what_gave_way() {
+        let note = super::gave_way((32_768, 13), 196_608).expect("context gave way");
+        for part in [
+            "at least 13 experts",
+            "at 32768",
+            "--ctx-size N",
+            "at 196608",
+        ] {
+            assert!(note.contains(part), "{part}: {note}");
+        }
+        assert_eq!(super::gave_way((262_144, 40), 262_144), None);
     }
 
     /// A streaming seat's refused staged plans under an unset lever load the plain plan where its

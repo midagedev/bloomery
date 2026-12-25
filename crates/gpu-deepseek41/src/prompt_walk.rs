@@ -129,9 +129,33 @@ pub struct UnitRows<'a> {
 }
 
 /// What a family gives the prompt batch's walk: the attention of every layer over a unit's rows, and the
-/// kind of every layer's feed-forward. Both families implement it the same way: the attention over the
-/// unit's rows, and the feed-forward's kind as the layer's description names it.
+/// kind of every layer's feed-forward, as the layer's description names it. A layer here is one of the
+/// walk; a family that walks some of its stored layers more than once names the stored one
+/// ([`BatchAttention::stored`]), whose weights, slot map row and host service every visit of it uses.
 pub trait BatchAttention {
+    /// The stored layer the walk's layer `k` runs.
+    fn stored(&self, k: usize) -> usize {
+        k
+    }
+
+    /// What follows layer `k` over unit `u`'s `m` rows `x`, after the layer's output is in them (and
+    /// tapped) and before any later layer reads them: a loop's commit, say.
+    fn left(
+        &mut self,
+        _k: usize,
+        _u: usize,
+        _m: usize,
+        _x: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        Ok(())
+    }
+
+    /// The router's picks `ids` of layer `k` over a unit's `m` rows, in rank order a row, once they are
+    /// made: a gate's tap of them, say.
+    fn routed(&mut self, _k: usize, _m: usize, _ids: &DeviceBuffer<u32>) -> Result<(), GpuError> {
+        Ok(())
+    }
+
     /// The family's own staging of unit `u`: the records its attention reads beside the unit's rows
     /// (a GQA layer's word record, say). The walk calls it once a unit, before the layers run.
     fn stage(&mut self, _u: usize, _at: u32, _m: usize) -> Result<(), GpuError> {
@@ -612,7 +636,7 @@ pub struct Batch<'a, R: RouterEntry, A: BatchAttention> {
     pub embd: usize,
     /// The positions the stores hold.
     pub ctx: usize,
-    /// The layers' count.
+    /// The walk's layers.
     pub layers: usize,
 }
 
@@ -682,7 +706,10 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
             returns,
             facts.floor,
             facts.tail_us_per_card_pick,
-            self.layers,
+            (0..self.layers)
+                .map(|k| self.attention.stored(k) + 1)
+                .max()
+                .unwrap_or(0),
         )
     }
 
@@ -788,9 +815,11 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
             })
             .collect();
         units.truncate(g);
+        let stored: Vec<usize> = (0..layers).map(|k| attention.stored(k)).collect();
         let mut walk = Walk {
             gpu,
             w,
+            stored: &stored,
             ffn,
             attention,
             units,
@@ -809,6 +838,7 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
         };
         let mut leg = BatchLeg::new(stream, hybrid, &mut bufs.hsum, bufs.t_max);
         leg.set_unit_cols(&ts);
+        leg.set_stored(&stored);
         leg.set_timer(bufs.timing.as_mut().map(|(t, _)| t));
         leg.begin_walk(g)?;
         sched::walk(o, layers, &mut leg, &mut walk)?;
@@ -854,6 +884,8 @@ impl Unit<'_> {
 struct Walk<'a, R: RouterEntry, A: BatchAttention> {
     gpu: &'a Gpu,
     w: &'a Weights,
+    /// The stored layer of each layer of the walk ([`BatchAttention::stored`]).
+    stored: &'a [usize],
     ffn: &'a mut Routed<R>,
     attention: &'a mut A,
     units: Vec<Unit<'a>>,
@@ -899,6 +931,13 @@ impl<R: RouterEntry, A: BatchAttention> Walk<'_, R, A> {
         Ok(())
     }
 
+    /// Layer `k`'s output of unit `u` tapped, then what the family does after the layer
+    /// ([`BatchAttention::left`]).
+    fn leave(&mut self, k: usize, u: usize) -> Result<(), GpuError> {
+        self.tap(k, u)?;
+        self.attention.left(k, u, self.ts[u], &mut *self.units[u].x)
+    }
+
     /// Layer `l`'s output at the call's last position, copied into its tap: the group's last unit's last
     /// row, and a later group, if any, overwrites what this one copied.
     fn tap(&mut self, l: usize, u: usize) -> Result<(), GpuError> {
@@ -930,20 +969,23 @@ impl<'a, R: RouterEntry, A: BatchAttention> LayerProgram for Walk<'a, R, A> {
     /// The attention, then the feed-forward up to its download. A routed layer's card marks
     /// (front, front's end, downloads) and enqueue wall go to the walk's timer when it has one.
     fn front(&mut self, port: &mut BatchLeg<'a, HostRun>, at: At) -> Result<(), GpuError> {
-        let (l, u) = (at.layer, at.unit);
-        let t = self.ts[u];
+        let (k, u) = (at.layer, at.unit);
+        let (l, t) = (self.stored[k], self.ts[u]);
         self.entering
-            .enter(self.gpu.stream(), l, u, (&*self.units[u].x, t))?;
-        let routed = self.attention.ffn(l) == FfnKind::Moe;
+            .enter(self.gpu.stream(), k, u, (&*self.units[u].x, t))?;
+        let routed = self.attention.ffn(k) == FfnKind::Moe;
         let enq = if routed { port.part_start() } else { None };
         if routed {
             port.mark(at, Mark::Front as usize)?;
         }
         let rows = self.units[u].rows();
-        self.attention.attend(l, u, t, rows)?;
+        self.attention.attend(k, u, t, rows)?;
         if routed {
             let gw = (self.gpu, self.w);
             self.ffn.front_rows(gw, (l, t), &*self.units[u].x1)?;
+            if let Some(ids) = self.ffn.batch_route_ids() {
+                self.attention.routed(k, t, ids)?;
+            }
             port.mark(at, Mark::FrontEnd as usize)?;
             let key = port.key(at);
             self.ffn.download_rows(self.gpu, port.hybrid(), (key, t))?;
@@ -955,7 +997,7 @@ impl<'a, R: RouterEntry, A: BatchAttention> LayerProgram for Walk<'a, R, A> {
             let unit = &mut self.units[u];
             let (x1, x) = (&*unit.x1, &mut *unit.x);
             self.ffn.dense_rows((self.gpu, self.w), (l, t), (x1, x))?;
-            self.tap(l, u)
+            self.leave(k, u)
         }
     }
 
@@ -972,7 +1014,7 @@ impl<'a, R: RouterEntry, A: BatchAttention> LayerProgram for Walk<'a, R, A> {
         }
         let enq = port.part_start();
         let gw = (self.gpu, self.w);
-        let lm = (at.layer, self.ts[at.unit]);
+        let lm = (self.stored[at.layer], self.ts[at.unit]);
         if !self.stream.streaming() {
             self.ffn.shadow_rows(gw, lm, &*self.units[at.unit].x1)?;
             port.mark(at, Mark::Shadow as usize)?;
@@ -1007,7 +1049,7 @@ impl<'a, R: RouterEntry, A: BatchAttention> LayerProgram for Walk<'a, R, A> {
         }
         let enq = port.part_start();
         let t = self.ts[at.unit];
-        let (gpu, l) = (self.gpu, at.layer);
+        let (gpu, l) = (self.gpu, self.stored[at.layer]);
         let streamed = self.stream.unit_join(at)?.unwrap_or(0);
         if self.ffn.batch_tier_k(l) > 0 {
             let ffn = &mut *self.ffn;
@@ -1020,8 +1062,8 @@ impl<'a, R: RouterEntry, A: BatchAttention> LayerProgram for Walk<'a, R, A> {
         port.part_end(at, enq);
         let card = self.ffn.card_has(l);
         self.stream
-            .unit_back((at, self.ts.len()), self.walk_end, card);
-        self.tap(at.layer, at.unit)
+            .unit_back((At { layer: l, ..at }, self.ts.len()), self.walk_end, card);
+        self.leave(at.layer, at.unit)
     }
 }
 

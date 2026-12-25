@@ -378,6 +378,9 @@ pub fn of(arch: model::arch::Arch) -> StepOrder {
         // The glimmer body (`crates/gpu-glimmer`) launches no ordered table of its own: the listing
         // is neutral, every site once, so a fault word still decodes.
         Arch::MuseGlimmer => ("MuseGlimmer", FaultSite::ALL),
+        // The glm_loop body (`crates/gpu-glmloop`) launches no ordered table of its own: the listing
+        // is neutral, every site once, so a fault word still decodes.
+        Arch::GlmLoop => ("GlmLoop", FaultSite::ALL),
     };
     StepOrder { arch: name, sites }
 }
@@ -389,7 +392,7 @@ mod tests {
 
     /// Every architecture; a new one is a compile error here until it is
     /// listed (and [`of`] gives it a table).
-    fn every_arch() -> [Arch; 24] {
+    fn every_arch() -> [Arch; 25] {
         let all = [
             Arch::Deepseek2,
             Arch::Deepseek41,
@@ -415,6 +418,7 @@ mod tests {
             Arch::Ergo,
             Arch::Mistral5,
             Arch::MuseGlimmer,
+            Arch::GlmLoop,
         ];
         for a in all {
             match a {
@@ -441,7 +445,8 @@ mod tests {
                 | Arch::Ernie55
                 | Arch::Ergo
                 | Arch::Mistral5
-                | Arch::MuseGlimmer => {}
+                | Arch::MuseGlimmer
+                | Arch::GlmLoop => {}
             }
         }
         all

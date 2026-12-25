@@ -330,10 +330,20 @@ pub fn view(s: &ModelSpec) -> Vec<String> {
     // The loop joins the lines only where the file carries one, so every attached model's pins
     // keep theirs.
     if let Some(loop_) = &s.loop_ {
-        v.push(format!(
-            "loop core [{}, {}) passes {} rank {}",
-            loop_.core_start, loop_.core_end, loop_.passes, loop_.gate_rank
-        ));
+        let mut line = format!(
+            "loop core [{}, {}) passes {}",
+            loop_.core_start, loop_.core_end, loop_.passes
+        );
+        if let Some(rank) = loop_.gate_rank {
+            line.push_str(&format!(" rank {rank}"));
+        }
+        if loop_.damp {
+            line.push_str(" damped");
+        }
+        if let Some(window) = loop_.later_window {
+            line.push_str(&format!(" later window {window}"));
+        }
+        v.push(line);
     }
     if let Some(e) = &s.logit_epilogue
         && let Some(cut) = e.cut

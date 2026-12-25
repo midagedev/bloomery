@@ -117,6 +117,12 @@ pub enum Use {
     /// scale's exponent the block's E8M0 byte ([`mxfp8_scaled`]). The values are the master
     /// weights, not FP8 ones: the rounding is the conversion, and most values move by it.
     Mxfp8Scaled,
+    /// The weight's own values as [`GgmlType::BF16`], for a map that moves single values or a
+    /// quantizer that searches them: BF16 as stored, an MXFP8 weight each value its E4M3 byte
+    /// times its block's power of two, which BF16 holds exactly (four significant bits) down to
+    /// its own smallest step; a value under that step is refused, never rounded. A stack of
+    /// experts is one matrix an expert.
+    Exact,
 }
 
 impl Use {
@@ -161,6 +167,7 @@ pub struct Normal {
 /// | F16 | F32 only, each value widened exactly; Q8_0 and BF16 have no type for it | none |
 /// | BF16, F32, or F8_E4M3 held as FP8_B128 | [`Use::Q8_0`]: Q8_0, an FP8 weight decoded exactly and quantized again | none |
 /// | as the row above | [`Use::Fp8Rows`]: as [`Use::of`] settles it | none |
+/// | BF16, or F8_E4M3 with one E8M0 a 32 values, a weight or a stack | [`Use::Exact`]: BF16, every value the stored one | none |
 /// | FP8 with one tensor scale (its companion) | as above | [`GgmlType::F8E4M3_ROWS`], bytes as stored |
 ///
 /// Every other pair has no GGUF type here yet.
@@ -204,7 +211,9 @@ pub fn type_of(format: Format, role: Use) -> Option<u32> {
         (Format::Bf16 | Format::F32 | Format::F16, Use::Matrix(Plain::F32)) => {
             Some(GgmlType::F32.as_u32())
         }
-        (Format::Bf16, Use::Matrix(Plain::Bf16)) => Some(GgmlType::BF16.as_u32()),
+        (Format::Bf16, Use::Matrix(Plain::Bf16)) | (Format::Bf16 | Format::Mxfp8, Use::Exact) => {
+            Some(GgmlType::BF16.as_u32())
+        }
         (Format::Mxfp4 | Format::Mxfp4Stacked, Use::Matrix(_)) => Some(GgmlType::MXFP4.as_u32()),
         (Format::Bf16, Use::Mxfp8Scaled) => Some(GgmlType::MXFP8.as_u32()),
         (Format::Fp8Tensor, Use::Rows) => Some(GgmlType::F8E4M3_ROWS.as_u32()),
@@ -929,8 +938,8 @@ fn compressed_scales_of<'p>(weight: &str, placed: &'p Placed) -> Result<(&'p str
 
 /// A tensor its type writes one source at a time, into one allocation reserved at its length on
 /// the first push: an NVFP4 or MXFP4 linear or stack, an F8_E4M3 weight or stack in the block
-/// type its format is held in (an MXFP8 row table one weight), and a stack of unquantized experts
-/// read as F32 or BF16. Each source is read
+/// type its format is held in (an MXFP8 row table one weight) or as its exact values, and a stack
+/// of unquantized experts read as F32 or BF16. Each source is read
 /// only for its own push, an expert's decoded scales with it, so a reader may hold the sources of
 /// the next pushes alone ([`Stack::scratch`]); a stack of several sources is `[k, rows, n_expert]`.
 pub struct Stack {
@@ -952,6 +961,8 @@ enum Writer {
     Fp8(GgmlType),
     /// The values as [`Plain`] writes them ([`plain_values`]).
     Plain(Plain),
+    /// An MXFP8 weight's values as BF16 ([`exact_append`]).
+    Exact,
 }
 
 impl Stack {
@@ -978,6 +989,8 @@ impl Stack {
             {
                 Writer::Plain(plain)
             }
+            (Format::Bf16, Use::Exact) if experts > 1 => Writer::Plain(Plain::Bf16),
+            (Format::Mxfp8, Use::Exact) => Writer::Exact,
             _ => return None,
         };
         Some(Stack::new(writer, type_id, experts))
@@ -1020,6 +1033,7 @@ impl Stack {
             Writer::Mxfp4 => mxfp4_append(&get, source, &mut self.out.bytes, left)?,
             Writer::Fp8(ty) => fp8_append(&get, source, ty, &mut self.out.bytes, left)?,
             Writer::Plain(plain) => plain_append(&get, source, plain, &mut self.out.bytes, left)?,
+            Writer::Exact => exact_append(&get, source, &mut self.out.bytes, left)?,
         };
         let dims = vec![k as u64, rows as u64];
         match &self.first {
@@ -1045,7 +1059,8 @@ impl Stack {
 
     /// The most bytes one push of `source` holds beside its stored inputs and the stack's
     /// output, from the headers `get` gives: a compressed NVFP4 scale decoded and its companion
-    /// words widened, and an FP8 weight's block scales widened to the type's.
+    /// words widened, an FP8 weight's block scales widened to the type's, and the blocks an exact
+    /// decode reads its values from.
     ///
     /// # Errors
     ///
@@ -1066,7 +1081,9 @@ impl Stack {
             let widened = match self.writer {
                 Writer::Nvfp4 if size > 1 => (len / size).checked_mul(4).ok_or_else(over)?,
                 // The scales as f32 values and as their bytes, both held while the second is made.
-                Writer::Fp8(_) => (len / size.max(1)).checked_mul(8).ok_or_else(over)?,
+                Writer::Fp8(_) | Writer::Exact => {
+                    (len / size.max(1)).checked_mul(8).ok_or_else(over)?
+                }
                 _ => 0,
             };
             words = words.checked_add(widened).ok_or_else(over)?;
@@ -1077,6 +1094,11 @@ impl Stack {
                 words.checked_add(decoded).ok_or_else(over)
             }
             (Writer::Nvfp4 | Writer::Mxfp4, _) => Ok(0),
+            // The weight's MXFP8 blocks, 33 bytes for 32 values.
+            (Writer::Exact, _) => (get(weight)?.bytes.len() as u64 / 32)
+                .checked_mul(33)
+                .and_then(|n| n.checked_add(words))
+                .ok_or_else(over),
             _ => Ok(words),
         }
     }
@@ -1979,6 +2001,75 @@ fn fp8_append<'a>(
     Ok([rows, k])
 }
 
+/// Appends the values of the MXFP8 weight `source` as BF16 to `out`, which holds room for `left`
+/// weights of its shape once it returns: [`fp8_append`] reads it as MXFP8's blocks, with every
+/// refusal it makes, and each block's values are [`exact_block`]'s. A value BF16 does not hold is
+/// refused by its row and block. Returns `[rows, k]`.
+fn exact_append<'a>(
+    get: &impl Fn(&str) -> Result<Raw<'a>, safetensors::Error>,
+    (weight, placed): (&str, &Placed),
+    out: &mut Vec<u8>,
+    left: usize,
+) -> Result<[usize; 2], Error> {
+    let refuse = |what: String| Error::Format {
+        name: weight.to_string(),
+        format: placed.format,
+        what,
+    };
+    let mut blocks = Vec::new();
+    let [rows, k] = fp8_append(get, (weight, placed), GgmlType::MXFP8, &mut blocks, 1)?;
+    let more = rows
+        .checked_mul(k)
+        .and_then(|n| n.checked_mul(2))
+        .and_then(|n| n.checked_mul(left))
+        .ok_or_else(|| refuse("BF16 byte count overflows usize".into()))?;
+    out.try_reserve_exact(more)
+        .map_err(|e| refuse(format!("{more} BF16 bytes: {e}")))?;
+    os::advise_huge_within(out.spare_capacity_mut());
+    for (i, block) in blocks.as_chunks::<33>().0.iter().enumerate() {
+        let values = exact_block(block)
+            .map_err(|e| refuse(format!("row {} block {}: {e}", i / (k / 32), i % (k / 32))))?;
+        let mut bytes = [[0u8; 2]; 32];
+        for (b, v) in bytes.iter_mut().zip(values) {
+            *b = v.to_le_bytes();
+        }
+        out.extend_from_slice(bytes.as_flattened());
+    }
+    Ok([rows, k])
+}
+
+/// The 32 values of the MXFP8 block `block`, its E8M0 scale byte before its E4M3 ones, as the BF16
+/// that is each value. E4M3 has four significant bits and BF16 eight, so the product with a power
+/// of two is a BF16 value unless it falls under BF16's smallest step, which is refused.
+fn exact_block(block: &[u8; 33]) -> Result<[u16; 32], String> {
+    let e = u16::from(block[0]);
+    let mut out = [0u16; 32];
+    // A normal code's product is a normal BF16 number at these scales: its exponent, biased by 7,
+    // and the scale's, biased by 127, add to one biased by 127, and its three mantissa bits are
+    // BF16's first. A block that holds a zero or a subnormal code is decoded below.
+    if (7..=246).contains(&e) {
+        let (up, mut small) = ((e - 7) << 7, false);
+        for (o, &b) in out.iter_mut().zip(&block[1..]) {
+            let b = u16::from(b);
+            *o = ((b & 0x80) << 8) | (((b & 0x7f) << 4) + up);
+            small |= b & 0x78 == 0;
+        }
+        if !small {
+            return Ok(out);
+        }
+    }
+    let mut values = [0.0f32; 32];
+    dequant_row(GgmlType::MXFP8, block, &mut values).map_err(|e| e.to_string())?;
+    for (at, (o, v)) in out.iter_mut().zip(values).enumerate() {
+        let bits = v.to_bits();
+        if bits & 0xffff != 0 {
+            return Err(format!("value {at}, {v:e}, is under BF16's smallest step"));
+        }
+        *o = (bits >> 16) as u16;
+    }
+    Ok(out)
+}
+
 /// The byte of `x` in E4M3 (`float8_e4m3fn`: no infinity, S.1111.111 is NaN, the largest value
 /// 448), rounded to the nearest value with ties to even, as PyTorch's cast rounds. `x` is finite
 /// and `|x| <= 448`.
@@ -2740,6 +2831,11 @@ fn plain<'a>(
         Use::Matrix(plain @ (Plain::Bf16 | Plain::F32)) => {
             let mut bytes = Vec::new();
             plain_values(name, &raw, plain, &mut bytes, 1)?;
+            bytes
+        }
+        Use::Exact => {
+            let mut bytes = Vec::new();
+            plain_values(name, &raw, Plain::Bf16, &mut bytes, 1)?;
             bytes
         }
         Use::Matrix(Plain::Mxfp8) => {
@@ -3802,6 +3898,144 @@ mod tests {
             &two[..1],
             "F8_E4M3 [4, 48] (192 bytes), not F8_E4M3 rows of whole 32-value blocks",
         );
+    }
+
+    /// [`Use::Exact`] of an MXFP8 weight is BF16 holding each value the MXFP8 blocks decode to,
+    /// bit for bit; a stack is its experts one after another; a run of rows is that run of the
+    /// whole; a BF16 weight and a BF16 stack are their stored bytes. A value under BF16's smallest
+    /// step, one of its bits lost, is refused by its row and column.
+    #[test]
+    fn exact_values_are_the_stored_ones_in_bf16() {
+        let (rows, k) = (3usize, 64usize);
+        let byte = |i: usize| {
+            let b = (i * 37 % 256) as u8;
+            if b & 0x7F == 0x7F { b ^ 1 } else { b }
+        };
+        let a: Vec<u8> = (0..rows * k).map(byte).collect();
+        let b: Vec<u8> = (0..rows * k).map(|i| byte(i + 91)).collect();
+        let (sa, sb) = (
+            [127u8, 114, 134, 119, 140, 20],
+            [120u8, 10, 127, 200, 90, 33],
+        );
+        let plain: Vec<u8> = (0..rows * k)
+            .flat_map(|i| ((i * 131) as u16 & 0x7f7f).to_le_bytes())
+            .collect();
+        let shape = [rows, k];
+        let st = Safetensors::parse(write(&[
+            ("a.weight", "F8_E4M3", &shape[..], &a),
+            ("a.weight_scale_inv", "U8", &[rows, 2], &sa),
+            ("b.weight", "F8_E4M3", &shape, &b),
+            ("b.weight_scale_inv", "U8", &[rows, 2], &sb),
+            ("p.weight", "BF16", &shape, &plain),
+        ]))
+        .unwrap();
+        let get = |n: &str| st.raw(n);
+        let fp8 = |stem: &str| Placed {
+            format: Format::Mxfp8,
+            companions: vec![format!("{stem}.weight_scale_inv")],
+        };
+        let (pa, pb) = (fp8("a"), fp8("b"));
+        // The oracle: the MXFP8 blocks' own decode.
+        let decoded = |name: &str, p: &Placed| -> Vec<u8> {
+            let n = normalize(get, &[(name, p)], Use::Matrix(Plain::Q8_0)).unwrap();
+            let mut v = vec![0f32; rows * k];
+            dequant_row(GgmlType::MXFP8, &n.bytes, &mut v).unwrap();
+            v.iter()
+                .flat_map(|v| {
+                    assert_eq!(v.to_bits() & 0xffff, 0, "{v:e}");
+                    ((v.to_bits() >> 16) as u16).to_le_bytes()
+                })
+                .collect()
+        };
+        let (da, db) = (decoded("a.weight", &pa), decoded("b.weight", &pb));
+        let bf16 = GgmlType::BF16.as_u32();
+        let one = normalize(get, &[("a.weight", &pa)], Use::Exact).unwrap();
+        assert_eq!((one.type_id, &one.dims), (bf16, &vec![64, 3]));
+        assert_eq!(one.bytes, da);
+        let two = [("a.weight", &pa), ("b.weight", &pb)];
+        let stack = normalize(get, &two, Use::Exact).unwrap();
+        assert_eq!((stack.type_id, &stack.dims), (bf16, &vec![64, 3, 2]));
+        assert_eq!(stack.bytes, [&da[..], &db[..]].concat());
+        // Parts: a run of rows of each expert, whole blocks of each row, and one expert.
+        let part = |dim, at| normalize_part(get, &two, Use::Exact, &[64, 3, 2], (dim, at)).unwrap();
+        let row = 2 * k;
+        assert_eq!(part(1, 1..3).bytes, [&da[row..], &db[row..]].concat());
+        assert_eq!(part(2, 1..2).bytes, db);
+        let halves =
+            |d: &[u8]| -> Vec<u8> { d.chunks(row).flat_map(|r| r[row / 2..].to_vec()).collect() };
+        assert_eq!(part(0, 32..64).bytes, [halves(&da), halves(&db)].concat());
+        // BF16 is as stored, alone and stacked.
+        let p = Placed {
+            format: Format::Bf16,
+            companions: vec![],
+        };
+        let n = normalize(get, &[("p.weight", &p)], Use::Exact).unwrap();
+        assert_eq!((n.type_id, &n.bytes), (bf16, &plain));
+        let n = normalize(get, &[("p.weight", &p), ("p.weight", &p)], Use::Exact).unwrap();
+        assert_eq!(n.bytes, [&plain[..], &plain[..]].concat());
+
+        // 2^-9 (E4M3's byte 1) times 2^(0 - 127) is 2^-136, under BF16's 2^-133.
+        let mut low = a;
+        low[k + 3] = 1;
+        let mut scale = sa;
+        scale[2] = 0;
+        let st = Safetensors::parse(write(&[
+            ("a.weight", "F8_E4M3", &shape[..], &low),
+            ("a.weight_scale_inv", "U8", &[rows, 2], &scale),
+        ]))
+        .unwrap();
+        let e = normalize(|n| st.raw(n), &[("a.weight", &pa)], Use::Exact)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("a.weight: MXFP8 row 1 block 0") && e.contains("smallest step"),
+            "{e}"
+        );
+    }
+
+    /// [`exact_block`] of every code under every scale is the product computed in f64, or a refusal
+    /// where that product is no BF16 value: the bit move of a block of normal codes and the decode of
+    /// one that holds a small code are held to one answer.
+    #[test]
+    fn an_exact_block_is_the_f64_product_of_every_code_and_scale() {
+        let mut refused = 0;
+        for scale in 0..=254u8 {
+            for codes in (0..=255u8).collect::<Vec<_>>().as_chunks::<8>().0 {
+                // Thirty-two codes of one exponent and sign, so a block is all normal or all small.
+                let mut block = [0u8; 33];
+                block[0] = scale;
+                for (b, &c) in block[1..].iter_mut().zip(codes.iter().cycle()) {
+                    *b = if c & 0x7f == 0x7f { c ^ 1 } else { c };
+                }
+                let want: Vec<f64> = block[1..]
+                    .iter()
+                    .map(|&b| {
+                        let (exp, man) = (i32::from(b >> 3 & 15), f64::from(b & 7) / 8.0);
+                        let mag = match exp {
+                            0 => man * 2f64.powi(-6),
+                            _ => (1.0 + man) * 2f64.powi(exp - 7),
+                        };
+                        let sign = if b & 0x80 == 0 { 1.0 } else { -1.0 };
+                        sign * mag * 2f64.powi(i32::from(scale) - 127)
+                    })
+                    .collect();
+                let holds =
+                    |v: &f64| v.abs() <= f64::from(f32::MAX) && v * 2f64.powi(133) % 1.0 == 0.0;
+                match exact_block(&block) {
+                    Ok(got) => {
+                        for (g, w) in got.iter().zip(&want) {
+                            let g = f64::from(f32::from_bits(u32::from(*g) << 16));
+                            assert_eq!(g.to_bits(), w.to_bits(), "scale {scale} block {block:?}");
+                        }
+                    }
+                    Err(_) => {
+                        assert!(!want.iter().all(holds), "scale {scale} block {block:?}");
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        assert!(refused > 0);
     }
 
     /// The rows of an MXFP8 row table are cut as a matrix's are: each run of rows, made as an MXFP8 matrix's part, is

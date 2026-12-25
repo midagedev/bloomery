@@ -42,7 +42,8 @@
 //! - Q3_K gate·up. `ds41_expert_gate_up` in `crates/gpu-deepseek41` is that
 //!   family's own. `crates/gpu/src/moe_fused.rs` holds a Q3_K gate·up with the
 //!   SiLU rule fixed and one token. `Gpu::enqueue_gemv_q3k_sel` in
-//!   `crates/gpu/src/lib.rs` is a gemv over one shared column with no rule.
+//!   `crates/gpu/src/lib.rs` is a gemv over one shared column with no rule; the
+//!   Q3_K down, a column a slot, is [`DownEntry::Q3k`].
 //! - Q4_K gate·up in `crates/gpu/src/arch/qwen3moe/experts.rs`
 //!   (`qwen3moe_gate_up_swiglu_q4k`): the whole-card qwen3moe body's own, with
 //!   the SiLU rule fixed. The common Q4_K gate·up is its entry.
@@ -133,6 +134,9 @@ pub enum GateUpEntry {
 /// `sel[s]` dotted with activation column `s`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DownEntry {
+    /// `Q3kSelKernels::enqueue_down` (`q3k_down_sel`) in
+    /// `crates/gpu/src/q3k_sel.rs`.
+    Q3k,
     /// `Q4kSelKernels::enqueue_gemv_q4k_sel` (`q4k_gemv_sel`) in
     /// `crates/gpu/src/q4k_sel.rs`.
     Q4k,
@@ -499,7 +503,8 @@ impl DownEntry {
             DownEntry::Q5_0 => CardFormat::Q5_0,
             DownEntry::Nvfp4 => CardFormat::Nvfp4Planes,
             DownEntry::Mxfp8 => CardFormat::Mxfp8Planes,
-            DownEntry::Q4k
+            DownEntry::Q3k
+            | DownEntry::Q4k
             | DownEntry::Q5k
             | DownEntry::Q6k
             | DownEntry::Q5_1

@@ -74,6 +74,16 @@ pub const ARCHS: &[(&str, &str)] = &[
          stacks included, which a rule keeps MXFP4 (`ffn_(up|down)_exps\\.weight$=mxfp4`)",
     ),
     (
+        "glm_loop",
+        "llama.cpp has no word for it, so no branch of `llama-quant.cpp` names it: \
+         `exp_probs_b.bias` and `indexer.k_norm.bias` fail the `weight` ending, every norm the \
+         norm rule, `ffn_gate_inp.weight` the gate rule and the damp gates are one row, which it \
+         never quantizes; the latent attention's projections, the indexer's and \
+         `nextn.eh_proj` are OTHER, the file type's type, and the rest takes the standard logic. \
+         `attn_k_b`, whose rows hold no whole super-block, and `attn_v_b` have rows of \
+         [`ARCH_TYPED`]",
+    ),
+    (
         "hy_v4_flash",
         "no branch of `llama_tensor_get_type_impl` is keyed to it. The rows of [`ARCH_KEPT`] keep the \
          hyper-connection mixes, the engram site's bias and scales, the n-gram table and the pooled \
@@ -94,6 +104,8 @@ pub const ARCHS: &[(&str, &str)] = &[
 /// `attn_v_b`'s rows hold two, but the body reads the two per-head latent matrices as Q8_0 planes alone,
 /// so a set of another type would load on nothing.
 const ARCH_TYPED: &[(&str, &str, GgmlType)] = &[
+    ("glm_loop", ".attn_k_b.weight", GgmlType::Q8_0),
+    ("glm_loop", ".attn_v_b.weight", GgmlType::Q8_0),
     ("hy_v4_flash", ".attn_k_b.weight", GgmlType::Q8_0),
     ("hy_v4_flash", ".attn_v_b.weight", GgmlType::Q8_0),
 ];

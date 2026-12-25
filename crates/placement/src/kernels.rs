@@ -437,7 +437,7 @@ pub const fn card_gate_up_runs(ty: GgmlType) -> bool {
 /// Whether the common card leg launches the down entry of a routed down stack
 /// of type `ty` in the file's blocks: the table's [`down`] row, for the entries whose launchers take
 /// an activation of more columns than a run uses, with the form the leg
-/// quantizes for them: the 128-value [`DownAct::Q8Act`] (Q4_K, Q5_K, Q6_K,
+/// quantizes for them: the 128-value [`DownAct::Q8Act`] (Q3_K, Q4_K, Q5_K, Q6_K,
 /// MXFP4, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ4_XS) or the 32-value [`DownAct::Q8Blocks32`]
 /// (Q5_1, Q8_0, IQ4_NL, Q2_0). A Q6_K down reads [`DownAct::Q8Act`], the form the
 /// common families' down buffers hold. The Q5_0 row reads the packed layout,
@@ -447,7 +447,8 @@ pub const fn card_down_runs(ty: GgmlType) -> bool {
     matches!(
         down(ty),
         Some((
-            DownEntry::Q4k
+            DownEntry::Q3k
+                | DownEntry::Q4k
                 | DownEntry::Q5k
                 | DownEntry::Q6k
                 | DownEntry::Mxfp4
@@ -483,7 +484,7 @@ pub const fn card_sel32_runs(ty: GgmlType) -> bool {
 
 /// Whether a type runs in every role the common leg launches
 /// ([`card_gate_up_runs`] and [`card_down_runs`]). The plans do not read
-/// this: each role has its own arm, so a Q6_K down (in [`card_down_runs`],
+/// this: each role has its own arm, so a Q3_K or Q6_K down (in [`card_down_runs`],
 /// not here) is on the card beside a gate and up [`card_gate_up_runs`] admits.
 #[must_use]
 pub const fn card_runs(ty: GgmlType) -> bool {
@@ -493,7 +494,7 @@ pub const fn card_runs(ty: GgmlType) -> bool {
 /// Whether the common card leg runs a routed down stack of `ty` over the
 /// 128-value [`DownAct::Q8Act`]: the one form the mimo2 and solar2 bodies'
 /// leg buffers and an expert tier card's leg hold, so their plans place a
-/// down only by this. Q6_K is one; the 32-value downs (Q5_1, Q8_0, IQ4_NL)
+/// down only by this. Q3_K and Q6_K are two; the 32-value downs (Q5_1, Q8_0, IQ4_NL)
 /// are not.
 #[must_use]
 pub const fn card_q8act_down_runs(ty: GgmlType) -> bool {
@@ -876,6 +877,10 @@ mod tests {
     // MXFP4 blocks the part source makes of the folder's planes
     // (`modelopt::mxfp4_append`), so every column of its row is MXFP4's. Every
     // other pair is unchanged. Each pin test failed first on the list without it.
+    // PIN(2026-12-24): the down and activation-form pairs and the leg's down run set gain
+    // Q3_K (`q3k_down_sel`, a column a slot over the q8_1 blocks of 128 the K-quant downs
+    // read); it has no gate·up row, so `card_runs` is unchanged, as is every other pair.
+    // Each pin test failed first on the list without it.
     #[test]
     fn gate_up_admits_exactly_the_pinned_pairs() {
         assert_eq!(
@@ -914,6 +919,7 @@ mod tests {
                 (GgmlType::Q5_0, DownEntry::Q5_0),
                 (GgmlType::Q5_1, DownEntry::Q5_1),
                 (GgmlType::Q8_0, DownEntry::Q8_0),
+                (GgmlType::Q3_K, DownEntry::Q3k),
                 (GgmlType::Q4_K, DownEntry::Q4k),
                 (GgmlType::Q5_K, DownEntry::Q5k),
                 (GgmlType::Q6_K, DownEntry::Q6k),
@@ -936,7 +942,7 @@ mod tests {
         );
     }
 
-    /// The K-quant, MXFP4 and i-quant (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S,
+    /// The K-quant (Q3_K among them), MXFP4 and i-quant (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S,
     /// IQ2_S, IQ4_XS, IQ1_M) downs read the 128-value `Q8Act`; every other down reads the 32-value
     /// `Q8Blocks32`.
     #[test]
@@ -951,6 +957,7 @@ mod tests {
                 (GgmlType::Q5_0, DownAct::Q8Blocks32),
                 (GgmlType::Q5_1, DownAct::Q8Blocks32),
                 (GgmlType::Q8_0, DownAct::Q8Blocks32),
+                (GgmlType::Q3_K, DownAct::Q8Act),
                 (GgmlType::Q4_K, DownAct::Q8Act),
                 (GgmlType::Q5_K, DownAct::Q8Act),
                 (GgmlType::Q6_K, DownAct::Q8Act),
@@ -1518,12 +1525,13 @@ mod tests {
     }
 
     /// The leg checks each role by its own rule: the gate·up and down sets
-    /// differ (Q5_1, Q8_0, IQ4_NL and Q6_K run only as downs; Q8_0's gate·up
+    /// differ (Q5_1, Q8_0, IQ4_NL, Q3_K and Q6_K run only as downs; Q8_0's gate·up
     /// row has no arm) and the Q5_0 down row has no arm. A rank's downs are
     /// that same down set.
     // PIN(2026-10-22): Q6_K joined `card_down_runs` (the Q8Act down the leg
     // already launches), so the rank-only extra is empty. It was `[Q6_K]`
     // while the common down set left Q6_K out.
+    // PIN(2026-12-24): Q3_K joined the down set alone (`q3k_down_sel`).
     #[test]
     fn the_leg_admits_each_role_by_its_own_rule() {
         let gate_up_runs: Vec<GgmlType> = ALL
@@ -1553,6 +1561,7 @@ mod tests {
             [
                 GgmlType::Q5_1,
                 GgmlType::Q8_0,
+                GgmlType::Q3_K,
                 GgmlType::Q4_K,
                 GgmlType::Q5_K,
                 GgmlType::Q6_K,
@@ -1572,6 +1581,7 @@ mod tests {
         );
         assert!(gate_up(GgmlType::Q8_0).is_some() && !card_gate_up_runs(GgmlType::Q8_0));
         assert!(down(GgmlType::Q6_K).is_some() && card_down_runs(GgmlType::Q6_K));
+        assert!(card_down_runs(GgmlType::Q3_K) && gate_up(GgmlType::Q3_K).is_none());
         assert!(down(GgmlType::Q5_0).is_some() && !card_down_runs(GgmlType::Q5_0));
     }
 

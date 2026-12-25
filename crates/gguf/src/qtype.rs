@@ -90,7 +90,7 @@ pub const QROWS: &[QRow] = &[
     // q5_K :367-373, q6_K :388-393; ggml.c:912/938/998.
     QRow { ty: T::Q2_K, name: "q2_K", blck: 256, bytes: 84, dequant: true, host_act: H::Q8K, card: Card::NONE },
     QRow { ty: T::Q3_K, name: "q3_K", blck: 256, bytes: 110, dequant: true, host_act: H::Q8K,
-           card: card!(KQuant        KQuant        -       -                   Q3k    Q3k     -    Q3k) },
+           card: card!(KQuant        KQuant        -       (Q3k, Q8Act)        Q3k    Q3k     -    Q3k) },
     QRow { ty: T::Q4_K, name: "q4_K", blck: 256, bytes: 144, dequant: true, host_act: H::Q8_2X4,
            card: card!(KQuant        KQuant        Q4k     (Q4k, Q8Act)        Q4k    Q4k     Q4k  Q4k) },
     QRow { ty: T::Q5_K, name: "q5_K", blck: 256, bytes: 176, dequant: true, host_act: H::Q8_2X4,

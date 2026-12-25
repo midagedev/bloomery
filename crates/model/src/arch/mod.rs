@@ -27,6 +27,7 @@ mod gemma_encoder;
 pub mod generic;
 pub mod glimmer;
 pub mod glm5next;
+pub mod glm_loop;
 pub mod hy4;
 pub mod hybrid;
 pub mod inkling2;
@@ -303,6 +304,11 @@ pub enum Arch {
     /// block-start shortcut row beside a shared expert, and dense squared-ReLU blocks. Its card
     /// program is `crates/gpu-mistral5`.
     Mistral5,
+    /// GLM-5.4 (`glm_loop`): latent attention under a lightning indexer whose lists shared layers
+    /// reuse, sigmoid-routed experts beside a shared one, and a run of layers walked twice, the
+    /// second walk attending the first's rows beside a window of its own. Its card program is
+    /// `crates/gpu-glmloop`.
+    GlmLoop,
 }
 
 impl Arch {
@@ -347,6 +353,7 @@ impl Arch {
             gguf::arch::ernie55::ARCH => Ok(Arch::Ernie55),
             "ergo" => Ok(Arch::Ergo),
             mistral5::ARCH => Ok(Arch::Mistral5),
+            glm_loop::hparams::ARCH => Ok(Arch::GlmLoop),
             other => Err(ModelError::UnknownArchitecture(other.to_string())),
         }
     }
@@ -384,6 +391,7 @@ impl Arch {
             Arch::Ernie55 => gguf::arch::ernie55::ARCH,
             Arch::Ergo => "ergo",
             Arch::Mistral5 => mistral5::ARCH,
+            Arch::GlmLoop => glm_loop::hparams::ARCH,
         }
     }
 }
@@ -1202,6 +1210,8 @@ pub(crate) mod synthetic {
         Q5K,
         /// Blocks of 256 values in 144 bytes; any first dim.
         Q4K,
+        /// Blocks of 256 values in 110 bytes; any first dim.
+        Q3K,
         /// IQ4_NL: blocks of 32 values in 18 bytes; the first dim a multiple of 32.
         Iq4Nl,
         /// NVFP4: blocks of 64 values in 36 bytes; the first dim a multiple of 64.
@@ -1218,6 +1228,11 @@ pub(crate) mod synthetic {
     }
 
     impl Ty {
+        /// The bytes of `n` values.
+        pub(crate) fn bytes(self, n: u64) -> u64 {
+            self.id_and_bytes(n).1
+        }
+
         /// The ggml type id and the bytes of `n` values.
         fn id_and_bytes(self, n: u64) -> (u32, u64) {
             match self {
@@ -1235,6 +1250,7 @@ pub(crate) mod synthetic {
                 Ty::Q6K => (14, n.div_ceil(256) * 210),
                 Ty::Q5K => (13, n.div_ceil(256) * 176),
                 Ty::Q4K => (12, n.div_ceil(256) * 144),
+                Ty::Q3K => (11, n.div_ceil(256) * 110),
                 Ty::Iq4Nl => {
                     assert!(
                         n.is_multiple_of(32),
@@ -1481,6 +1497,7 @@ mod tests {
             Arch::Ernie55,
             Arch::Ergo,
             Arch::Mistral5,
+            Arch::GlmLoop,
         ] {
             assert_eq!(Arch::from_name(a.name()).unwrap(), a);
         }

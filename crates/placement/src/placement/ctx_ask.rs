@@ -518,6 +518,28 @@ pub fn card_experts_floor(plan: &Plan<'_>, card: usize, least: u64) -> Result<()
     })
 }
 
+/// The floor ([`card_experts_floor`]) of a default context that keeps the
+/// residency real room: `share` (a numerator and a denominator) of the
+/// experts that stage card `card` of `plan`, the plan at the least context the
+/// default tries, holds in the layer it gives the fewest, and never under
+/// `fewest`, the count the residency word runs on. `None` where that layer
+/// holds under `fewest`: no context gives the word its room, so the default
+/// has none to keep. The plan it reads leaves the floor itself, so a default
+/// under it always finds a context.
+#[must_use]
+pub fn experts_share(plan: &Plan<'_>, card: usize, share: (u64, u64), fewest: u64) -> Option<u64> {
+    let routed = |l: usize| {
+        (plan.model.tensors.iter()).any(|t| t.role == Role::RoutedExperts && t.layer == Some(l))
+    };
+    let stage = plan.machine.cards.get(card)?;
+    let held = (stage.layers.clone())
+        .filter(|&l| routed(l))
+        .map(|l| plan.n_l.get(l).copied().unwrap_or(0))
+        .min()?;
+    let kept = held.saturating_mul(share.0).checked_div(share.1)?;
+    (held >= fewest).then(|| kept.clamp(fewest, held))
+}
+
 /// A default context's floor on the host's room for the unset residency's
 /// churn pool: the pool of stage card `card` of `plan` at the highest count of
 /// pinned experts a layer its card slots hold

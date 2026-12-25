@@ -36,6 +36,9 @@ pub mod flint;
 pub mod glimmer;
 #[cfg(feature = "glm5next")]
 pub mod glm5next;
+/// The GLM-5.4 session (`glm_loop`).
+#[cfg(feature = "glmloop")]
+pub mod glmloop;
 #[cfg(feature = "hy4")]
 pub mod hy4;
 /// Inkling 2's session pieces: the body lives in the gpu crate's own inkling2

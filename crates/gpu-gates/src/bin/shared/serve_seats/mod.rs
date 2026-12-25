@@ -127,6 +127,7 @@ pub mod mistrallarge4;
         feature = "kimik3",
         feature = "hy4",
         feature = "ernie55",
+        feature = "glmloop",
         feature = "mistral5"
     )
 ))]
@@ -140,6 +141,7 @@ pub mod hybrid;
         feature = "kimik3",
         feature = "hy4",
         feature = "ernie55",
+        feature = "glmloop",
         feature = "mistral5"
     )
 ))]
@@ -147,6 +149,10 @@ pub mod hybrid_draft;
 // The Kimi K3 seat, on the hybrid seat's owner: one sequence, its prompt stepped one id at a time.
 #[cfg(all(feature = "deepseek41", feature = "kimik3"))]
 pub mod kimi_k3;
+// The GLM-5.4 seat, on the hybrid seat's owner: one sequence, its prompt in units of rows, its prefix
+// kept by the rings' reach and at each prompt call's checkpoints.
+#[cfg(all(feature = "deepseek41", feature = "glmloop"))]
+pub mod glmloop;
 // The Hy4-flash seat, on the hybrid seat's owner: resident sequences, the prompt stepped one id at
 // a time.
 #[cfg(all(feature = "deepseek41", feature = "hy4"))]
@@ -426,6 +432,14 @@ pub const SEATS: &[Seat] = &[
         "ergo",
         Serves::Arch(&[Arch::Ergo]),
         ["  ergo    Amazon Ergo                  -m <path>"]
+    ),
+    // The row with its module: a build without the `glmloop` feature serves no glmloop seat.
+    #[cfg(feature = "glmloop")]
+    seat!(
+        glmloop,
+        "glmloop",
+        Serves::Arch(&[Arch::GlmLoop]),
+        ["  glmloop GLM-5.4                      -m <path>"]
     ),
     // The row with its module: a build without the `glimmer` feature serves no glimmer seat.
     #[cfg(feature = "glimmer")]
@@ -949,40 +963,58 @@ mod tests {
             .expect("no budget flag, nothing to hold");
     }
 
+    /// Every `--model` word the server takes, whatever features this build has: the words the rows of
+    /// [`super::SEATS`] declare, read from this file's text (a row gated off the build is in the table
+    /// and not in the compiled [`super::SEATS`]), and the decide seat's, a module of its own with no row.
+    fn declared_seat_words() -> Vec<&'static str> {
+        let text = include_str!("mod.rs");
+        let (_, table) = text
+            .split_once("pub const SEATS: &[Seat] = &[")
+            .expect("the seat table");
+        let (table, _) = table.split_once("\n];").expect("its end");
+        // Each row is `seat!(<module>, [source,] "<word>", ..)`: its first string is its word.
+        table
+            .split("seat!(")
+            .skip(1)
+            .map(|row| row.split('"').nth(1).expect("a row's word"))
+            .chain([serve::decide::WORD])
+            .collect()
+    }
+
     /// The support table's `--model` words and the seat table's are one set: a card row the table
     /// starts with `--model W` is a seat of [`super::SEATS`] or the decide seat (`decide`, a module with no row
     /// of `SEATS`), and every seat starts a row, so a page
     /// built from the table never sends a reader to a word the server does not take, and a seat
-    /// never serves a model the table does not name. A build without the `ergo` feature has no ergo
-    /// seat, and the table's `--model ergo` row waits for it (the `glimmer` feature's the same). `tools/support.py check` holds the same
-    /// two sets on the source text (`seat_reds`). Mutants: a row's start word changed, a seat's
-    /// word changed.
+    /// never serves a model the table does not name. A row's word need only be declared: a seat behind
+    /// a feature (`mistral5`, `ergo`, `glmloop`, `glimmer`) has no row in the compiled table of a build
+    /// without it, and the table's row waits for it. `tools/support.py check` holds the same two sets
+    /// on the source text (`seat_reds`). Mutants: a row's start word changed, a seat's word changed.
     #[test]
     fn every_seat_word_starts_its_support_rows() {
         use model::placement::support::{Backend, ROWS};
-        let words: Vec<&str> = super::SEATS
-            .iter()
-            .map(|s| s.word)
-            .chain(["decide"])
-            .collect();
-        let ergo_off = !cfg!(feature = "ergo");
-        let glimmer_off = !cfg!(feature = "glimmer");
+        let words: Vec<&str> = super::SEATS.iter().map(|s| s.word).collect();
+        let declared = declared_seat_words();
         let mut bad: Vec<String> = Vec::new();
+        for word in &words {
+            if !declared.contains(word) {
+                bad.push(format!(
+                    "the seat {word} is not among the words read from the table's text ({declared:?})"
+                ));
+            }
+        }
         for r in ROWS.iter().filter(|r| r.backend != Backend::Metal) {
             if let Some(word) = r.start.strip_prefix("--model ")
-                && !words.contains(&word)
-                && !(ergo_off && word == "ergo")
-                && !(glimmer_off && word == "glimmer")
+                && !declared.contains(&word)
             {
                 bad.push(format!(
-                    "{} {}: `{}` starts a seat the server does not have ({words:?})",
+                    "{} {}: `{}` starts a seat the server does not have ({declared:?})",
                     r.family(),
                     r.backend.word(),
                     r.start
                 ));
             }
         }
-        for word in &words {
+        for word in &declared {
             let start = format!("--model {word}");
             if !ROWS
                 .iter()

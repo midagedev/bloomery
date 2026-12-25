@@ -179,7 +179,9 @@ pub fn target_of(hp: &Hparams) -> Result<config::Target, GateError> {
                 core_start: w(l.core_start)?,
                 core_end: w(l.core_end)?,
                 passes: w(l.passes)?,
-                gate_rank: w(l.gate_rank)?,
+                gate_rank: Some(w(l.gate_rank)?),
+                damp: false,
+                later_window: None,
             })
         })
         .transpose()?;

@@ -1,0 +1,26 @@
+# glm54-first: GLM-5.4 (glm_loop, 78 stored layers, 28 of them walked twice) IQ2_XXS gate and up, Q3_K down, 33 shards, 245 GB, on
+# one RTX 5090 beside a host of 251 GiB: the family's first timing under a lease. The arms are one binary and one file, the
+# plan's 1,591 card experts (18.92 GB, 15 or 16 a layer outside the loop and 30 or 31 inside) against none (a card budget that
+# holds the trunk alone).
+# [derived] a step makes 103 routed visits x 8 = 824 expert reads of 11,894,784 B = 9.80 GB. Host at 104..120 GB/s 82..94 ms, the
+# card's own work 20..27 ms [estimate], PCIe under 1 ms, NVMe 0; the wall is the sum, 102..121 ms = 8.3..9.8 tok/s with no card expert.
+# [derived] card experts take 9.3 % of the reads under uniform routing: 7.6..8.7 ms off the host leg, whose shadow holds the card's
+# own dots: 9.3 -> 9.8..10.2 tok/s, +5.4..+9.7 %.
+# [derived] a 4,096-id prompt: 23..25 tok/s read on 32..40 ids; a 512-row unit reads each expert once a visit from DRAM instead of
+# once a row, so a rate a multiple of that is possible and was never read. A look, no term of this card.
+# The look this sitting has to explain: 95 steps in 11.9 s = 8.0 tok/s (host wall, no lease, other rounds on the machine, the first
+# request of a fresh load). The first repetition of each server is that request; the second is the warm one.
+kind: ab
+question: do 1,591 card experts make GLM-5.4's steps 5 to 10 % faster than an all-host expert set on the RTX 5090?
+term: tg tok/s (timings.predicted_per_second) over 256 ids after a 57 to 77 id chat prompt, second request of each server, mean of
+  a conversation, a code and a Korean prompt, RTX 5090, ctx 8192
+unit: %
+predict: 5.4..9.7
+rounds: 3
+condition: one lease, the 5090 alone, tools/ref/fixture-serve.py on one binary, three servers an arm in turned order, two requests a
+  text and one 4,096-id prompt a server; both arms' plan lines read (paged=0 in both), the major faults and the CPU pressure sampled
+  beside every request
+decide-in: the plan's card experts stay the default and the next arms (loop first, by picks) are timed against the on arm
+decide-below: under +5.4 %: read the step's split (the host leg's wall against the card's) before any split of the experts is built;
+  the card's own dots may stand outside the host's shadow
+decide-above: over +9.7 %: read the picks the card's experts take in the route trace; the routing is skewed towards low ids

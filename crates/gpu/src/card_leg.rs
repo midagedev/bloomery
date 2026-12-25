@@ -75,7 +75,8 @@
 //! hold is refused by name before the first launch.
 //! A stack of any other type is refused by name when the stacks are read
 //! ([`LegStacks::of`]), and an entry the table names but the run has no arm
-//! for is refused by name at the launch. A Q6_K down is in
+//! for is refused by name at the launch. A Q3_K or Q6_K down, whose type has
+//! no gate·up entry in [`kernels::card_gate_up_runs`], is in
 //! [`kernels::card_down_runs`] and runs over the 128-value columns
 //! ([`DownAct::Q8Act`]), the form [`LegBufs::new`] holds.
 //!
@@ -102,6 +103,7 @@ use crate::kquant::down_join::{DownJoin, DownJoinKernels, DownJoinTy};
 use crate::kquant::{Act, GateUpAct, SelDown};
 use crate::mxfp4_sel::{Mxfp4SelKernels, Nvfp4Down, Nvfp4GateUp, Nvfp4SelKernels, Nvfp4Stack};
 use crate::mxfp8_sel::{Mxfp8Down, Mxfp8GateUp, Mxfp8SelKernels, Mxfp8Stack};
+use crate::q3k_sel::Q3kSelKernels;
 use crate::q4k_sel::QuantSel;
 use crate::q5::{Q5Kernels, Q8Blocks32};
 use crate::q5_1_sel::{Q51SelDown, Q51SelKernels};
@@ -1211,6 +1213,7 @@ pub struct LegSum<'a> {
 /// The modules the leg's launches run on.
 pub struct CardLeg {
     quant: QuantSelKernels,
+    q3k: Q3kSelKernels,
     q6k: Q6kSelKernels,
     mxfp4: Mxfp4SelKernels,
     nvfp4: Nvfp4SelKernels,
@@ -1239,6 +1242,7 @@ impl CardLeg {
         let (ctx, word) = (gpu.context(), gpu.fault_word());
         Ok(CardLeg {
             quant: QuantSelKernels::load(ctx, word)?,
+            q3k: Q3kSelKernels::load(ctx)?,
             q6k: Q6kSelKernels::load(ctx, word)?,
             mxfp4: Mxfp4SelKernels::load(ctx, word)?,
             nvfp4: Nvfp4SelKernels::load(ctx, word)?,
@@ -1791,6 +1795,16 @@ impl CardLeg {
         };
         let (sel, rows_per_expert) = (run.sel, n);
         match (kernels::down(st.down.ty), &act_h) {
+            (Some((DownEntry::Q3k, DownAct::Q8Act)), ActH::Q8Act(act)) => {
+                let d = SelDown {
+                    w: st.down.words()?,
+                    act,
+                    sel,
+                    n_slots: slots,
+                    rows_per_expert,
+                };
+                self.q3k.enqueue_down(stream, &d, fault, down)?;
+            }
             (Some((DownEntry::Q4k, DownAct::Q8Act)), ActH::Q8Act(act)) if shared => {
                 let d = SelDown {
                     w: st.down.words()?,
@@ -2883,7 +2897,7 @@ pub(crate) mod tests {
     /// `rows` rows of `k` values of `ty` in the file's block bytes: every
     /// byte random but each block's scales, which are finite and small, so no
     /// dot is NaN or infinite — the f16 `d` (and `dmin` of Q4_K and Q5_K, `m`
-    /// of Q5_1; Q6_K's last in its block), IQ1_M's, which [`put_d`] spreads over its scale
+    /// of Q5_1; Q3_K's and Q6_K's last in the block), IQ1_M's, which [`put_d`] spreads over its scale
     /// halfwords, or MXFP4's E8M0 byte. Every other byte of these types is a valid code, so any
     /// draw is a valid block.
     pub(crate) fn stack_bytes(ty: GgmlType, rows: usize, k: usize, seed: u64) -> Vec<u8> {
@@ -2910,8 +2924,12 @@ pub(crate) mod tests {
                 put_d(ty, b, u16::try_from(exp << 10 | mant).expect("an f16"));
                 continue;
             }
-            // Q6_K's `d` closes its block; every other type's scales open it.
-            let at = if ty == GgmlType::Q6_K { block - 2 } else { 0 };
+            // Q3_K's and Q6_K's `d` closes its block; every other type's scales open it.
+            let at = if matches!(ty, GgmlType::Q3_K | GgmlType::Q6_K) {
+                block - 2
+            } else {
+                0
+            };
             for scale in b[at..at + 2 * f16s].chunks_mut(2) {
                 let (exp, mant) = (5 + next(&mut state) % 4, next(&mut state) & 0x3ff);
                 let half = u16::try_from(exp << 10 | mant).expect("an f16");
@@ -4068,7 +4086,7 @@ pub(crate) mod tests {
     const WIDE_RUNS: [usize; 3] = [1, 9, WIDE_CAP];
     /// The wide test's cases, `(gate·up type, down type)`: the eleven types of
     /// `kernels::card_gate_up_runs` each as a gate·up beside a down of its own
-    /// type, then the three 32-value downs and the Q6_K down
+    /// type, then the 32-value downs and the Q6_K and Q3_K downs
     /// (`kernels::card_down_runs`) beside a gate·up that ran before.
     // PIN(2026-10-22): Q6_K joined `card_down_runs`, so the cases gain a Q5_K
     // gate·up over a Q6_K down. The set was the ten rows without that pair.
@@ -4080,7 +4098,9 @@ pub(crate) mod tests {
     // PIN(2026-11-14): Q2_0 joined `card_down_runs` (`q2_0_gemv_sel32`, a 32-value down), so the
     // cases gain an IQ4_XS gate·up over a Q2_0 down, the pair a Dynamic V3.1 low-bit file holds; the
     // set was the fifteen rows without it.
-    const WIDE_CASES: [(GgmlType, GgmlType); 16] = [
+    // PIN(2026-12-24): Q3_K joined `card_down_runs` (`q3k_down_sel`), so the cases gain an IQ2_XXS
+    // gate·up over a Q3_K down, the pair of GLM-5.4's experts; the set was the sixteen rows without it.
+    const WIDE_CASES: [(GgmlType, GgmlType); 17] = [
         (GgmlType::Q4_K, GgmlType::Q4_K),
         (GgmlType::Q5_K, GgmlType::Q5_K),
         (GgmlType::MXFP4, GgmlType::MXFP4),
@@ -4097,6 +4117,7 @@ pub(crate) mod tests {
         (GgmlType::IQ4_XS, GgmlType::IQ4_NL),
         (GgmlType::Q5_K, GgmlType::Q6_K),
         (GgmlType::IQ4_XS, GgmlType::Q2_0),
+        (GgmlType::IQ2_XXS, GgmlType::Q3_K),
     ];
     /// The wide test's case of a stack in its planes (`kernels::card_planes_runs`):
     /// NVFP4, whose runs of more than one token run each expert's rows on the
@@ -4232,7 +4253,7 @@ pub(crate) mod tests {
 
     /// A slot's rows are what a one-token run writes for it, whatever `m`
     /// (the module doc), for every type [`kernels::card_gate_up_runs`] and
-    /// [`kernels::card_down_runs`] admit, in sixteen cases (`WIDE_CASES`), and for
+    /// [`kernels::card_down_runs`] admit, in seventeen cases (`WIDE_CASES`), and for
     /// NVFP4's planes (`WIDE_PLANES`). Runs of
     /// `m` in `WIDE_RUNS` tokens of eight slots go through fresh buffers of
     /// `WIDE_CAP` tokens, so the run's columns beyond the eighth, and beyond a

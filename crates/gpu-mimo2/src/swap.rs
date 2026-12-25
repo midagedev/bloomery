@@ -23,8 +23,9 @@
 //! layer's own type as the file holds it. On the card each part of slot `s` is
 //! the file's bytes of that expert at byte `s · part` of its layer's stack,
 //! which the placed load uploads as file bytes in slot order — no convert
-//! step, and no r8 sidecar (that format is Q3_K's alone), so a staged part is
-//! its slot's bytes as it stands.
+//! step, and an r8 sidecar beside the file (a Q3_K down's rows in another
+//! layout) is refused by name, so a staged part is its slot's bytes as it
+//! stands.
 
 use bloomery_gpu::GpuError;
 use bloomery_gpu::host::swap_source::{PlanStacks, hosted_stacks};

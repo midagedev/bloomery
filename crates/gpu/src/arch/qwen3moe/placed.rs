@@ -2130,9 +2130,10 @@ fn down_arm(ty: GgmlType) -> Result<DownArm, GpuError> {
                 DownAct::Q8Act
             )));
         }
-        // These read `Q8Act` columns (the i-quant downs of `iq_sel.rs`, MXFP4)
+        // These read `Q8Act` columns (Q3_K, the i-quant downs of `iq_sel.rs`, MXFP4)
         // and have no launch on the placed side.
-        DownEntry::Iq2xxs
+        DownEntry::Q3k
+        | DownEntry::Iq2xxs
         | DownEntry::Iq2xs
         | DownEntry::Iq2s
         | DownEntry::Iq1s
@@ -3320,7 +3321,10 @@ mod tests {
         // (`iq_sel.rs`'s `Q8Act` downs), which the placed side has no launch
         // for; they were in the no-entry list below.
         // PIN(2026-10-25): and IQ2_S, IQ1_S and IQ1_M, whose card entries are the same kind.
+        // PIN(2026-12-24): and Q3_K, whose down entry (`q3k_down_sel`) the common leg launches;
+        // it was in the no-entry list below.
         for ty in [
+            GgmlType::Q3_K,
             GgmlType::IQ2_XS,
             GgmlType::IQ2_S,
             GgmlType::IQ1_S,
@@ -3336,7 +3340,7 @@ mod tests {
                 "{ty}: {why:?}"
             );
         }
-        for ty in [GgmlType::Q3_K, GgmlType::F16] {
+        for ty in [GgmlType::Q2_K, GgmlType::F16] {
             let why = down_arm(ty).err().map(|e| e.to_string());
             assert!(
                 why.as_deref()

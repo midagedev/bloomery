@@ -21,20 +21,18 @@
 //! its scores beside the other terms is the one the plan serves.
 
 use gguf::Split;
-use models::{Ffn, ModelSpec};
+use models::ModelSpec;
 
 use super::hparams::Hparams;
 use super::names as stems;
 use super::spec;
-use crate::arch::names::{self, blk};
-use crate::arch::place_hybrid;
+use crate::arch::names::blk;
+use crate::arch::place_hybrid::{self, routed_batch, site_reads};
 use crate::placement::accepts::{Program, leg_down_forms};
 use crate::placement::kernels::attention::Forms;
-use crate::placement::kernels::ffn::{
-    PromptWalk, RoutedBatch, WideBlock, WideForms, dense_route_bytes,
-};
-use crate::placement::workstation::{self, TierBatchBytes, TierLegScratch};
-use crate::placement::{ModelTensors, PlacementError, kernels};
+use crate::placement::kernels::ffn::{PromptWalk, dense_route_bytes};
+use crate::placement::workstation::{self, TierBatchBytes};
+use crate::placement::{ModelTensors, PlacementError};
 
 pub use place_hybrid::{KvLayout, PlaceError};
 
@@ -109,24 +107,6 @@ fn overflow() -> PlacementError {
     }
 }
 
-/// The activation form the dense site `name` reads, by its type in the description.
-fn reads(model: &ModelTensors, name: &str) -> Result<kernels::SiteAct, PlacementError> {
-    let tensor = model
-        .tensors
-        .iter()
-        .find(|t| t.name == name)
-        .ok_or_else(|| PlacementError::Tensor {
-            name: name.into(),
-            detail: "is not in the description".into(),
-        })?;
-    kernels::dense(tensor.ty)
-        .map(|site| site.reads())
-        .ok_or_else(|| PlacementError::Tensor {
-            name: name.into(),
-            detail: format!("type {:?} has no dense projection site", tensor.ty),
-        })
-}
-
 /// The prompt batch's attention buffers over `rows` rows and `sets` units of a group, from the
 /// widths the body cuts them at: the rows every front shares (the norms, the projections, the
 /// absorbed queries, the key path, the index heads, the values and the residual's delta), a
@@ -178,9 +158,9 @@ pub fn attention_bytes(
             sites.push(blk(l, stems::INDEXER_PROJ));
         }
         for name in sites {
-            input = input.with(reads(model, &name)?);
+            input = input.with(site_reads(model, &name)?);
         }
-        let o = reads(model, &blk(l, stems::ATTN_OUTPUT))?;
+        let o = site_reads(model, &blk(l, stems::ATTN_OUTPUT))?;
         // The output projection reads the heads' values: at the model's width its forms are
         // the input's, at any other its own.
         if hv == hidden {
@@ -211,92 +191,10 @@ pub fn attention_bytes(
         .ok_or_else(overflow)
 }
 
-fn block_forms(
-    model: &ModelTensors,
-    names: [String; 3],
-    block: &mut WideBlock,
-) -> Result<(), PlacementError> {
-    block.input = block
-        .input
-        .with(reads(model, &names[0])?)
-        .with(reads(model, &names[1])?);
-    block.down = block.down.with(reads(model, &names[2])?);
-    Ok(())
-}
-
-/// The common routed and shared block's batch over `rows` rows: the router's logits rows beside
-/// its scores (the family's router keeps them), the shared expert's and the dense lead's wide
-/// forms by their types, and the card leg's chunk scratch, which a load reserves whenever a card
-/// serves routed experts.
-pub fn routed_batch(
-    spec: &ModelSpec,
-    model: &ModelTensors,
-    rows: u64,
-) -> Result<RoutedBatch, PlacementError> {
-    let empty = WideBlock {
-        hidden: u64::from(spec.hidden),
-        ff: 0,
-        input: WideForms::default(),
-        down: WideForms::default(),
-    };
-    let (mut shared, mut dense) = (empty, empty);
-    let (mut experts, mut used, mut expert_ff) = (0, 0, 0);
-    for (l, layer) in spec.layers.iter().enumerate() {
-        match &layer.ffn {
-            Ffn::Dense { ff, .. } => {
-                dense.ff = dense.ff.max(u64::from(*ff));
-                block_forms(
-                    model,
-                    [names::ffn_gate(l), names::ffn_up(l), names::ffn_down(l)],
-                    &mut dense,
-                )?;
-            }
-            Ffn::Moe(moe) => {
-                experts = experts.max(u64::from(moe.experts));
-                used = used.max(u64::from(moe.top_k));
-                expert_ff = expert_ff.max(u64::from(moe.expert_ff));
-                let sh = moe
-                    .shared
-                    .as_ref()
-                    .ok_or_else(|| PlacementError::Metadata {
-                        key: format!("layer {l} shared block"),
-                        detail: "Mistral Large 4 has one shared expert a routed layer".into(),
-                    })?;
-                shared.ff = shared.ff.max(u64::from(sh.ff));
-                block_forms(
-                    model,
-                    [
-                        names::ffn_gate_shexp(l),
-                        names::ffn_up_shexp(l),
-                        names::ffn_down_shexp(l),
-                    ],
-                    &mut shared,
-                )?;
-            }
-        }
-    }
-    Ok(RoutedBatch {
-        hidden: u64::from(spec.hidden),
-        experts,
-        used,
-        shared,
-        dense: (dense.ff > 0).then_some(dense),
-        card: Some(TierLegScratch {
-            n_embd: u64::from(spec.hidden),
-            ff: expert_ff,
-            n_used: used,
-            chunk: rows,
-            downs: leg_down_forms(Program::MistralLarge4Body, model),
-            input_scales: false,
-        }),
-        tiered: false,
-        router_logits: true,
-    })
-}
-
 /// The prompt batch's card bytes over `rows` rows and `sets` units of a group: the attention's
 /// ([`attention_bytes`]), the common walk's units ([`PromptWalk`]) and the routed block's batch
-/// ([`routed_batch`]), from the same widths and types the body allocates by.
+/// ([`routed_batch`], its router keeping the rows' logits), from the same widths and types the body
+/// allocates by.
 pub fn prompt_reserve_bytes(
     hp: &Hparams,
     spec: &ModelSpec,
@@ -311,7 +209,7 @@ pub fn prompt_reserve_bytes(
     }
     .bytes(rows)
     .ok_or_else(overflow)?;
-    let ffn = routed_batch(spec, model, rows)?
+    let ffn = routed_batch(spec, model, rows, true)?
         .bytes(rows)
         .ok_or_else(overflow)?;
     attention

@@ -193,7 +193,7 @@ round advances every busy slot by one token or one drafted pass. A seat runs a r
   eight rows on the qwen38 and qwen3 seats (a plain step is one row, a drafted window several) and two slots on the
   glm, ds41 and mimo2 seats. With three busy slots or more, the glm, ds41 and mimo2 seats run a round as several
   passes, and each pass reads the weights.
-- **Turns.** All other generative CUDA seats (`minimaxm3`, `mistrallarge4`, `hy4`, `flint`, `glimmer`, `musespark`,
+- **Turns.** All other generative CUDA seats that take several slots (`minimaxm3`, `mistrallarge4`, `hy4`, `flint`, `glimmer`, `musespark`,
   `ergo`, `solar2`, `nemotron`, `raon1`, `kimik3`, `ernie55`, `mistral5`, `inkling2`) step their slots in turn, and so
   do the other seats in the cases section 9.1 names (the qwen38 seat under `--place bp`, for one): a round is one
   select and one step for each busy slot. The slots' combined rate is about one slot's. A second slot there lets a
@@ -208,9 +208,10 @@ unless `--mmproj` loads an image encoder, a prompt with more than 4,096 ids past
 calls that end at multiples of 4,096 positions, one a round between the other streams' rounds. The cut calls give the
 same bits and the same cached prefixes as the one call.
 
-**Seats with one slot.** Every generative CUDA seat supports `--parallel N` and `--parallel auto`. Only the CPU host
-seat (`--model host`, the CPU engine with no card) holds one sequence and no resident slots; `--parallel` above 1 or
-`auto` is refused there by name before any plan:
+**Seats with one slot.** The generative CUDA seats support `--parallel N` and `--parallel auto`, except `glmloop`
+(GLM-5.4, whose looped layers' rings hold the end of one sequence). It and the CPU host seat (`--model host`, the CPU
+engine with no card) hold one sequence and no resident slots; `--parallel` above 1 or `auto` is refused there by name
+before any plan:
 
     --parallel 2: the host body holds one sequence and no resident slots; the seat serves --parallel 1
 
@@ -1667,6 +1668,7 @@ with the seat's usage, before `--hf` downloads anything.
 | `solar2`, `nemotron`, `raon1`, `kimik3`, `ernie55` | N or `auto` | no, slots step in turn | no | no | no | |
 | `mistral5` | N or `auto` | no, slots step in turn | yes | no | yes | |
 | `inkling2` | N or `auto` | no, slots step in turn | no | no | yes | |
+| `glmloop` | 1 | | no | no | no | |
 | `host` | 1 | | no | no | no | |
 | `decide` | one request at a time | | no | yes | Clef only | `--head`, `--head-config` |
 
@@ -1727,6 +1729,18 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   weights, the target's `output` it copies, its rings and a scratch allowance) are a reserve of the plan on its card
   before the context is fitted: the unset context is the largest that leaves the draft its room, and a `--ctx` that
   leaves none is refused by name with the largest that fits. Unset serves the plain path.
+- **The glmloop seat (GLM-5.4).** `bloomery-serve --model glmloop -m <first shard>` serves one sequence: text in, text
+  and tool calls out. The file is one `bloomery-quantize` writes from the checkpoint folder
+  ([quantize.md](quantize.md#glm-54)). The template opens the think span on every reply, so thinking is not switched
+  off; `reasoning_effort` `low` or `high` sets its effort, and anything else is the template's `max`. A chat's next
+  turn keeps the prefix it shares with the slot, and one that parts deep inside it goes back to the nearest checkpoint.
+  The card's routed experts follow the text (`BLOOMERY_RESIDENCY`, on by default), and a looped layer's picks count at
+  both of its visits; an answer can then depend on the requests before it, and `off` keeps the plan's experts for
+  repeatable text. With `--ctx-size` unset the context stops where the card still holds seven eighths of the experts a
+  layer that a 4,096-position context leaves it: 32,768 positions and 1,327 experts on an RTX 5090. A larger
+  `--ctx-size` takes their room: 548 experts at 131,072, and at 196,608 too few are left for them to follow the text. The
+  start prints which gave way (`ctx note`). Not served: an image, a draft (the file's next-token layer is not run), a
+  second slot, `--cache-ram` and slot files; the support table ([support.md](support.md)) has a line for each.
 - **The hy4 seat (Hy4-Flash and Hy4.1-Flash).** One seat serves both; `--model hy4` with `-m` or `--hf` names the file.
   It opens Tencent's `Q4_K_M` files (AngelSlim), the `Q4_K_M` files llama.cpp's own converter makes and bloomery's own
   file, whose dense weights and head are Q4_K, Q5_K and Q6_K

@@ -1598,7 +1598,7 @@ pub fn planned_tensors<S>(
             .reads_scale()
             .then_some(match m.role {
                 Use::Rows => 1,
-                Use::Matrix(_) | Use::Q8_0 | Use::Fp8Rows | Use::Mxfp8Scaled => {
+                Use::Matrix(_) | Use::Q8_0 | Use::Fp8Rows | Use::Mxfp8Scaled | Use::Exact => {
                     if m.dims.len() == 3 {
                         m.dims[2] as usize
                     } else {

@@ -101,6 +101,10 @@
 //! the number branch (the contraction needs `'` and the letter branch refuses a
 //! number), so the words are the same.
 //!
+//! The `tokenizer.json` of the models whose GGUF says `glm4` (GLM-5.4's) carries this regex, and
+//! `model.ignore_merges` true, which the reference's type does not set: it is Llama 3's pipeline
+//! to the letter, so the Hugging Face reading of `glm4` is [`Pre::Llama3Hf`].
+//!
 //! ## qwen35
 //!
 //! One regex, qwen2's with `\p{M}` joined to the letter classes — the letter
@@ -1123,7 +1127,7 @@ pub(crate) enum Pre {
     /// `llama-bpe`, `lfm2`: the llama3 regex [`Pre::Glm4`] runs, and a word that is
     /// itself a token is taken whole ([`Pre::ignore_merges`]).
     Llama3,
-    /// `lfm2` as a Hugging Face `tokenizer.json` runs it: contractions fold case by Unicode,
+    /// `lfm2`, `llama-bpe` and `glm4` as a Hugging Face `tokenizer.json` runs them: contractions fold case by Unicode,
     /// classes are Unicode 14.0's, and BPE skips a byte its vocabulary lacks; a word that is itself
     /// a token is still taken whole. Never named in a header; a vocabulary with
     /// `tokenizer.bloomery.eog_token_ids` gets it.
@@ -1223,7 +1227,9 @@ impl Pre {
             Pre::Qwen2 => Some(Pre::Qwen2Hf),
             Pre::Qwen35 => Some(Pre::Qwen35Hf),
             Pre::Qwen4 => Some(Pre::Qwen4Hf),
-            Pre::Llama3 => Some(Pre::Llama3Hf),
+            // GLM-5.4's `tokenizer.json` is Llama 3's pipeline, `ignore_merges` with it, though the
+            // reference's `glm4` type runs merges on every word.
+            Pre::Llama3 | Pre::Glm4 => Some(Pre::Llama3Hf),
             Pre::Tekken => Some(Pre::TekkenHf),
             Pre::TekkenNum3 => Some(Pre::TekkenNum3Hf),
             Pre::MiniMaxM2 | Pre::Gpt4o => Some(Pre::MiniMaxM2Hf),
@@ -2638,6 +2644,9 @@ mod tests {
         }
         assert!(Pre::Llama3Hf.ignore_merges());
         assert_eq!(Pre::Llama3.hf_reading(), Some(Pre::Llama3Hf));
+        // `glm4`'s folder is the same pipeline; its header-named reading runs merges on every word.
+        assert_eq!(Pre::Glm4.hf_reading(), Some(Pre::Llama3Hf));
+        assert!(!Pre::Glm4.ignore_merges());
     }
 
     /// Every text of the pinned corpus `crates/hf/tests/fixtures/<fixture>.json.gz` is cut by

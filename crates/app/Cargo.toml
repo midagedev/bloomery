@@ -36,6 +36,8 @@ bloomery-gpu-hy4 = { path = "../gpu-hy4", optional = true }
 bloomery-gpu-ernie55 = { path = "../gpu-ernie55", optional = true }
 # The Mistral Large 4 session (`arch::mistrallarge4`).
 bloomery-gpu-mistrallarge4 = { path = "../gpu-mistrallarge4", optional = true }
+# The GLM-5.4 session (`arch::glmloop`).
+bloomery-gpu-glmloop = { path = "../gpu-glmloop", optional = true }
 # The Mistral 5 session (`arch::mistral5`).
 bloomery-gpu-mistral5 = { path = "../gpu-mistral5", optional = true }
 # The Muse Glimmer 1.5 session (`arch::glimmer`).
@@ -56,5 +58,6 @@ flint = ["dep:bloomery-gpu-flint"]
 hy4 = ["dep:bloomery-gpu-hy4"]
 ernie55 = ["dep:bloomery-gpu-ernie55"]
 mistrallarge4 = ["dep:bloomery-gpu-mistrallarge4", "dspark"]
+glmloop = ["dep:bloomery-gpu-glmloop"]
 mistral5 = ["dep:bloomery-gpu-mistral5"]
 glimmer = ["dep:bloomery-gpu-glimmer", "dspark"]
