@@ -1,0 +1,40 @@
+# glm54-lcpp-pair: our 240 GB quant of GLM-5.4 on one RTX 5090 with its experts in host RAM, bloomery-serve at its defaults beside
+# llama.cpp main (237d04487) at its best fit, the same shards, temperature 0. bloomery names no context and offers its default, 262,144
+# positions, whose cache rows take the experts' room as a chat reaches them; llama.cpp makes its rows at the start and is given 32,768.
+# llama.cpp's best fit for experts that stay in RAM is its expert cache: --moe-cache-fit keeps them pinned, gives the cache what the card has
+# left, and picks the ubatch (up to 8,192, whose buffers hold cached experts while it generates, so a large one costs no decode).
+# [derived] 103 routed visits a token (75 layers, 28 twice) x 8 experts x 11.89 MB. The card has about 17 GB for its cache, 1,460 experts of
+# 19,200; bloomery at 1,275 to 1,327 leaves 500 to 560 of the 824 to the host [measured], so about 480 misses a token here, 5.7 GB.
+# bloomery at its default starts from 1,509 (its plan at 8,192 positions, the latent rows in 4 bits, hq4) and holds about 1,480 at 16,000. llama.cpp
+# keeps its rows in its own default, f16, 3.6 GB at 32,768; in q8_0 it would have 1.7 GB more for its cache, 145 experts, about 3 % of its decode.
+# The share s of them on the CPU at 45 to 100 GB/s [assumed], the rest over the link at 24.5 GB/s [measured on our own copies], both at once:
+#   CPU rate   best share   its ms   at 0.80   at 0.65
+#   45 GB/s    0.65         82       101       82
+#   60 GB/s    0.71         68       76        82
+#   100 GB/s   0.80         46       46        82
+# so 0.80 and 0.65 lie within 13 % of the best share's miss time over that range. With 20 to 45 ms of the card
+# and 103 hand-overs, and its two-bit kernels at 45 to 70 GB/s: 7.5 to 11 tok/s. At 100 GB/s, our own rate, it would reach ours.
+# [measured] bloomery at 32,768 positions: 13.6 to 15.4 tok/s over 256 tokens, 5 to 9 % more expected at 1,480 to 1,509 experts [derived]; 14.4 s for 4,126 ids, 55.5 s for 16,414, 11.7 s for 542. In the 4,126-id prompt
+# the link is busy 12.4 s and the card's kernels 12.5 s, 3.0 ms an id, at the same time.
+# [derived] llama.cpp's prompt: a ubatch reads a layer's picks, copies those experts, then computes, so link and kernels add up: up to 313 GB
+# at 24.5 GB/s a ubatch, 12.8 s, and 3.0 ms an id where its kernels match ours. 512 ids: 11 to 13 s; 4,096: 21 to 31 s; 16,000: 60 to 100 s
+# in two ubatches of 8,192, 75 to 125 s in four of 4,096. The whole chat prompt is held at 4,096 ids, not a few more: where its ubatch is 4,096 they would cost it one more round of copies.
+# [derived] last: llama.cpp at 262,144 positions, what its fit says and one row if time is left. Its rows in f16, 78 layers x (576 + 128) values, take 28.8 GB and pass the
+# card beside about 9 GB of dense weights; in q8_0, 15.3 GB, they leave 2 to 5 GB to its cache and its buffers, 170 to 400 experts of its
+# 1,460, so 5 to 8 tok/s where it loads.
+# [derived] wall: ours 3.5 to load, 2.8 its answers and a round; llama.cpp at 0.80 5 to load, 7.5 its answers and two rounds; ours again, its
+# pages gone, 4 and 2.8; 0.65 5 and 2 to its first two rows: 33 min, 39 when 0.65 stays within 5 % of 0.80 and gets its two rounds. No server
+# starts after 32.5 min and no row after 38.
+kind: ab
+question: on our own published file, how much faster does bloomery decode than llama.cpp at its best fit on the same machine?
+term: decode tok/s (timings.predicted_per_second) over 256 tokens, mean over a prompt of 512 ids, one of 4,096 and a short chat, bloomery-serve
+  at its defaults over the better of llama.cpp's two CPU shares at 32,768 positions
+unit: %
+predict: 35..105
+rounds: 2
+condition: one lease, one RTX 5090, one server at a time, temperature 0, the same texts to both, in the order ours, 0.80, ours, 0.65, llama.cpp at 262,144;
+  llama.cpp's experts pinned (its log says so) and a short question answered right by every server, at least 12 GB of RAM available
+  throughout or the server is stopped, no row whose server read more than 256 MiB from a disk, the faults and the reads printed beside each
+decide-in: both rows go on the file's page with the card, each one's context and the prompt lengths, the prompt times beside them whoever leads
+decide-below: under +35 %: the page gives the measured rows and claims no lead, and llama.cpp's hit rate is read from its exit line against ours
+decide-above: over +105 %: its log is read for experts that were not pinned or a cache that ran on the host before the row is used

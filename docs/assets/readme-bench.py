@@ -26,7 +26,8 @@ PICTURES = {
             ("Qwen3.8-Flash-Next", L("default draft", "기본 드래프트"), "115", "1,821"),
             ("DeepSeek-V4.1-Flash", L("no draft", "드래프트 없음"), "91", "519"),
             ("Hy4.1-flash", L("our file, default draft", "직접 만든 파일, 기본 드래프트"), "64", "627"),
-            ("NemoChonk-Flash 422B", L("default draft", "기본 드래프트"), "34", "772")])]),
+            ("NemoChonk-Flash 422B", L("default draft", "기본 드래프트"), "34", "772"),
+            ("GLM-5.4 754B", L("our file, no draft", "직접 만든 파일, 드래프트 없음"), "13", "269")])]),
     "spark-mac": (L("DGX Spark and Mac", "DGX Spark와 Mac"), [
         ("spark", [
             ("Qwen4-35B-A3B", L("DFlash 2 draft", "DFlash 2 드래프트"), "154", "4,006"),

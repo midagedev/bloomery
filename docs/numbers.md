@@ -321,6 +321,53 @@ of one fresh server an arm, mean of the six warm repetitions, decode tok/s ([`q4
 | DFlash 2 | structured | 845.8 | **977.3** | +15.5 % |
 | DFlash 2 | prose | 321.4 | **367.8** | +14.4 % |
 
+## GLM-5.4 on one RTX 5090, beside llama.cpp (0.4.16)
+
+Our 240 GB file ([midagedev/GLM-5.4-GGUF](https://huggingface.co/midagedev/GLM-5.4-GGUF), `IQ2_XXS`/`Q3_K`) on one RTX 5090 (600 W, driver `615.71.09`), 32 cores and 251 GiB of RAM, 2026-12-26, one
+server at a time, temperature 0, the same texts, no compiler on the host. bloomery is the shipped `sm_120a` archive with nothing set: 262,144 positions, the cache in 4 bits, 1,509 of 19,200 routed
+experts on the card. llama.cpp is main at `237d04487` with 32,768 positions. 256 generated tokens, 32 after the longest prompt; mean of two rows, on two servers for bloomery and on one for llama.cpp.
+
+| Prompt | bloomery reads | llama.cpp reads | bloomery writes | llama.cpp writes |
+|---|---:|---:|---:|---:|
+| a chat of 55 ids | 1.86 s | 5.99 s | 13.50 | 12.45 |
+| 510 ids | 10.53 s | 11.76 s | 13.17 | 12.56 |
+| 4,094 ids | 15.21 s | 16.06 s | 12.98 | 12.10 |
+| 15,998 ids | 59.96 s | 50.98 s | 14.01 | 12.24 |
+
+- **llama.cpp's arguments.** Its `--moe-cache-fit` counted 6,660 MiB of compute buffers and then asked for 8,649, so it did not open at 32,768 positions. It ran with the arguments that option printed and
+  the cache at 7,900 MiB for 9,898 (8,600 did not fit): `-cmoe --moe-cache-mib 7900 --moe-cache-cpu-share 0.80 -lm dio -t 32 -tb 32 -ub 8192 -b 8192`. With 0.65 of the misses on the CPU it wrote 10.0
+  over its first two rows, where 0.80 wrote 11.9.
+- **At 262,144 positions** llama.cpp opened by its own fit with its cache rows in `q8_0`, one row: 4,094 ids in 48.38 s, and 7.45 tok/s.
+- **No lead is claimed.** The card ([`glm54-lcpp-pair`](cards/glm54-lcpp-pair.card)) predicted 35 to 105 % more decode; the rows give 5 to 14 %, and llama.cpp reads 16,000 ids faster.
+- **The deepest run**, on a build of the same engine beside compilers: 120,452 ids in 491.5 s, two notes hidden near the start and the end both answered, the next turn's 74 ids in 2.5 s.
+
+## 0.4.16 release sitting — RTX 5090 32 GB (aad0cb216)
+
+The shipped `sm_120a` archive's `bloomery-serve` at the serving defaults, one fresh server a row, 128 generated tokens, mean of 2 rounds, tok/s. RTX 5090 (600 W), driver
+`615.71.09`, 2026-12-26. Downloads ran on the host the whole time.
+
+| Model | Prompt 512 | Prompt 4,096 | Decode @ 512 | Decode @ 4,096 |
+|---|---:|---:|---:|---:|
+| **Muse Glimmer 1.5** `NVFP4` *(plain)* | 9,370 | 9,571 | 95.5 | 94.4 |
+| **Muse Glimmer 1.5** `INT4-Q4_K` *(plain)* | | 3,730 | | 87.4 |
+| **Nemotron Cascade 3** `Q4_K_M` dense8 *(plain)* | 8,095 | 20,622 | 390.2 | 381.5 |
+| **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | 949 | 1,808 | 116.5 | 120.1 |
+| **Qwen4-35B-A3B** `UD-Q4_K_XL` *(MTP)* | 7,865 | 14,249 | 359.6 | 373.1 |
+| **Qwen4-35B-A3B** `NVFP4` folder *(plain)* | 7,897 | 13,707 | 280.7 | 271.3 |
+| **DeepSeek-V4.1-Flash-1214** `Q3_K_M` + engram `Q8_0` *(plain)* | 313 | 521 | 91.1 | 64.4 |
+| **Hy4.1-flash** our `FAST` file *(DFly2.1)* | 704 | 618 | 64.5 | 57.7 |
+
+- **V4.1 and Hy4.1 were read twice.** Another job's containers ran on the host's cores during a part of the first sitting; the table has the second one ([`rel0416-cells2`](cards/rel0416-cells2.tsv)). V4.1's 512 cell is the mean of two warm rows; its 4,096 cell and both of Hy4.1's are one row, because the other row of each took page faults from the disk or was Hy4.1's first request, which waited for its n-gram table (4.95 tok/s at 512 ids; 481 at 4,096).
+- **DeepSeek-V4.1-Flash-1214, 16,384 ids**: 1,353 and 1,494 tok/s in the second sitting, 1,517 in the first (mean 1,455), and 83.2, 74.1 and 82.5 tok/s after it (mean 79.9). The runner marks every one of these rows cold; a fourth ran beside the other job and is left out.
+- **Hy4.1-flash against 0.4.15** ([`rel0416-hy41-ab`](cards/rel0416-hy41-ab.card)): ten texts of 256 ids, greedy, new / old / new / old on one lease: arm means 66.8 / 66.4 / 67.5 / 68.0 tok/s, the mean of the ten ratios 1.001 (0.97 to 1.03 predicted). One text, a history essay, read 0.931; its two runs of 0.4.15 were 4.7 % apart. The 512-id cell above (64.5, 0.4.15's 78.2) is one text, whose draft was taken at another rate.
+- **Mistral 5 Nano** (`MXFP4` folder, `--ctx-size 14900`, [`rel0416-m5`](cards/rel0416-m5.card)), second request, two servers an arm: conversation / structured / prose at
+  290.4 / 451.1 / 289.5 with the default draft, 228.8 / 243.7 / 230.4 with `BLOOMERY_DRAFT=off`; a prompt of 4,879 ids at 7,500 and 6,983, and at 7,917 and 7,780 with the draft off.
+- **NemoChonk-Flash 422B** (`MXFP4` folder, `--ctx-size 32768`, the same card and texts): 33.5 / 48.8 / 39.4 with the default draft, 31.0 / 35.5 / 36.6 without; a prompt of 4,879 ids at 766, and at 1,166 with the draft off.
+- **Greedy ids** of the structured text part between the arms on both Mistral models at the same positions as in 0.4.15's sitting; the reason is there.
+- The first-request checks passed on every cell. The other archives ran a short and a > 4K prompt: `sm_86` on this RTX 5090 (Glimmer, Qwen4, GLM-5.4), `sm_121a` on a DGX Spark (Qwen4, Hy4.1), the Mac one on an M1 Pro
+  (LFM3 1.7B, Llama 3.1 8B, Qwen3 8B).
+- **Prediction card**: `docs/cards/rel0416-sitting.card` (1,270..1,620 for V4.1's prompt at 16,384 ids).
+
 ## 0.4.15 release sitting — RTX 5090 32 GB (39c41f67a)
 
 The shipped `sm_120a` archive's `bloomery-serve` at the serving defaults, one fresh server a row, 128 generated tokens, mean of 2 rounds, tok/s. RTX 5090 (600 W), driver

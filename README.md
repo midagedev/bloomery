@@ -75,12 +75,11 @@ bloomery-serve --recommend --json
 
 ## Status (0.4.16)
 
-**What's new in [v0.4.16](https://github.com/midagedev/bloomery/releases/tag/v0.4.16)** (RTX 5090, 600 W; every pair from one lease):
-- **New models:** Hy4.1-flash (`--model hy4`) and NemoChonk-Flash 422B (`--model mistral5`), each on one RTX 5090 and system memory. NemoChonk-Flash writes 54 % faster than `llama.cpp` in conversation.
-- **DeepSeek-V4.1-Flash** writes **36 % faster** after a long prompt. An expert that is already on the card wins a near tie; [the exact choice is one setting away](docs/serving.md).
-- **Muse Glimmer 1.5** reads prompts **29 % faster**.
-- **Mistral 5 Nano** writes **4 to 13 % faster** with its draft.
-- **Qwen4-35B-A3B** writes **3 to 8 % faster** with DFlash 2.
+**What's new in [v0.4.16](https://github.com/midagedev/bloomery/releases/tag/v0.4.16)** (one RTX 5090, 600 W, and system memory unless a line says otherwise):
+- **GLM-5.4 (754B) runs on one RTX 5090 and 256 GB of memory**, with 262,144 positions of context by default: `bloomery-serve --model glm-5.4`. It writes 13 tok/s and reads a 4,000-token prompt in 15 s. `llama.cpp` on the same file, given 32,768 positions and a cache sized by hand, writes 12 and reads it in 16 s. [Our file](https://huggingface.co/midagedev/GLM-5.4-GGUF) opens in `llama.cpp` too.
+- **256K of context in 9.9 GB.** Its cache is kept in 4 bits. `-ctk q8_0` keeps 8 bits, which reads like the uncompressed one, and offers 163,840 positions by default.
+- **Models start by name:** `glm-5.4`, `qwen4-35b-a3b`, `mistral-5-nano`, `muse-glimmer-1.5`, `hy4.1-flash`, `hy4-flash`, `amazon-ergo`.
+- **DGX Spark:** Hy4.1-flash reads prompts about **7 to 10 % faster** and writes about 3 % faster with its draft.
 
 Every number, with its conditions: [release notes](https://github.com/midagedev/bloomery/releases/tag/v0.4.16) · [`docs/numbers.md`](docs/numbers.md).
 
@@ -91,7 +90,7 @@ Tokens per second. **Writes** is generation, **Reads** is a prompt of about 4,00
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-rtx5090-dark.svg">
-    <img src="docs/assets/bench-rtx5090.svg" width="560" alt="RTX 5090: tokens per second for eight models. The same numbers are in the table below.">
+    <img src="docs/assets/bench-rtx5090.svg" width="560" alt="RTX 5090: tokens per second for nine models. The same numbers are in the table below.">
   </picture>
 </p>
 
@@ -116,6 +115,7 @@ Tokens per second. **Writes** is generation, **Reads** is a prompt of about 4,00
 | **RTX 5090 32 GB** | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | Card + CPU | 1,821 | **114.9** *(@ 512)* / **127.6** *(@ 4,096)* |
 | **RTX 5090 32 GB** | **DeepSeek-V4.1-Flash** `1214` Q3_K_M *(0.4.15)* | Card + CPU | 519 / **1,457** *(16k)* | **90.9** *(@ 512)* / **64.8** *(@ 4k)* / **77.2** *(@ 16k)* |
 | **RTX 5090 32 GB** | **Hy4.1-flash** [our file](https://huggingface.co/midagedev/Hy4.1-flash-GGUF) *(0.4.15)* | Card + CPU | 627 | 58.8 plain / **69.0** *(DFly2.1, the default; the mean of ten texts)* / 64.4 *(conversation)* |
+| **RTX 5090 32 GB** | **GLM-5.4** [our file](https://huggingface.co/midagedev/GLM-5.4-GGUF) *(0.4.16)* | Card + CPU | 269 | 13.0 plain *(262,144 positions offered; `llama.cpp` 12.1 at 32,768, its cache sized by hand)* |
 | **DGX Spark GB10** | **Hy4.1-flash** [our file](https://huggingface.co/midagedev/Hy4.1-flash-GGUF) *(0.4.15)* | Whole card | **1,266** *(3k; `llama.cpp` 811)* | 24.4 plain *(19.3)* / **28.1** *(DFly2.1, the default, conversation; 22.2)* / **44.1** *(writing code, thinking off; 32.7)*, against Tencent's `llama.cpp` and its `SPARK-4Bit` file |
 | **DGX Spark GB10** | **Nemotron Cascade 3** `Q4_K_M` dense8 *(0.4.11)* | Whole card | **4,456** | **64.1** *(@ 128; +2.4 % vs 0.4.10, 1.96× pp vs `llama.cpp`)* |
 | **DGX Spark GB10** | **Muse Glimmer 1.5** `NVFP4` *(0.4.11)* | Whole card | 550 | 14.3 plain / **43.6** *(DFlash-2 mean; **53.8** code, 3.06×)* |

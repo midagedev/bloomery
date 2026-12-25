@@ -75,12 +75,11 @@ bloomery-serve --recommend --json
 
 ## 현황 및 벤치마크 (0.4.16)
 
-**[v0.4.16](https://github.com/midagedev/bloomery/releases/tag/v0.4.16) 주요 변경** (RTX 5090, 600 W. 전후 비교는 같은 조건에서 연달아 잰 값입니다):
-- **새 모델:** Hy4.1-flash(`--model hy4`)와 NemoChonk-Flash 422B(`--model mistral5`)가 RTX 5090 한 장과 시스템 메모리에서 돌아갑니다. NemoChonk-Flash의 대화 속도는 `llama.cpp`보다 54 % 빠릅니다.
-- **DeepSeek-V4.1-Flash**가 긴 프롬프트 뒤에 **36 % 빨리** 씁니다. 점수가 거의 같은 expert끼리는 이미 카드에 있는 쪽을 고르며, [정확한 선택은 설정 하나로 되돌립니다](docs/serving.md).
-- **Muse Glimmer 1.5**가 프롬프트를 **29 % 빨리** 읽습니다.
-- **Mistral 5 Nano**가 드래프트를 켜고 **4–13 % 빨리** 씁니다.
-- **Qwen4-35B-A3B**가 DFlash 2와 함께 **3–8 % 빨리** 씁니다.
+**[v0.4.16](https://github.com/midagedev/bloomery/releases/tag/v0.4.16) 주요 변경** (따로 적지 않으면 RTX 5090 한 장, 600 W와 시스템 메모리 기준):
+- **GLM-5.4(754B)가 RTX 5090 한 장과 메모리 256 GB에서 돌아갑니다.** 기본 문맥은 262,144토큰입니다: `bloomery-serve --model glm-5.4`. 13 tok/s로 쓰고, 4,000토큰 프롬프트를 15초에 읽습니다. `llama.cpp`는 같은 파일을 32,768토큰 문맥과 손으로 맞춘 캐시로 돌렸을 때 12 tok/s로 쓰고 16초에 읽습니다. [직접 만든 파일](https://huggingface.co/midagedev/GLM-5.4-GGUF)은 `llama.cpp`에서도 열립니다.
+- **256K 문맥을 9.9 GB에 담습니다.** 앞 내용을 기억하는 캐시를 4비트로 저장합니다. `-ctk q8_0`을 주면 8비트로 저장해 압축하지 않은 것과 거의 같아지고, 기본 문맥은 163,840토큰이 됩니다.
+- **모델 이름만으로 시작합니다:** `glm-5.4`, `qwen4-35b-a3b`, `mistral-5-nano`, `muse-glimmer-1.5`, `hy4.1-flash`, `hy4-flash`, `amazon-ergo`.
+- **DGX Spark:** Hy4.1-flash가 프롬프트를 **7~10 % 빨리** 읽고, 드래프트를 켜면 약 3 % 빨리 씁니다.
 
 모든 수치와 측정 조건: [릴리스 노트](https://github.com/midagedev/bloomery/releases/tag/v0.4.16) · [`docs/numbers.md`](docs/numbers.md).
 
@@ -91,7 +90,7 @@ bloomery-serve --recommend --json
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-rtx5090-ko-dark.svg">
-    <img src="docs/assets/bench-rtx5090-ko.svg" width="560" alt="RTX 5090에서 여덟 모델의 초당 토큰 수. 같은 숫자가 아래 표에 있습니다.">
+    <img src="docs/assets/bench-rtx5090-ko.svg" width="560" alt="RTX 5090에서 아홉 모델의 초당 토큰 수. 같은 숫자가 아래 표에 있습니다.">
   </picture>
 </p>
 
@@ -116,6 +115,7 @@ bloomery-serve --recommend --json
 | **RTX 5090 32 GB** | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | GPU + CPU | 1,821 | **114.9** *(@ 512)* / **127.6** *(@ 4,096)* |
 | **RTX 5090 32 GB** | **DeepSeek-V4.1-Flash** `1214` Q3_K_M *(0.4.15)* | GPU + CPU | 519 / **1,457** *(16k)* | **90.9** *(@ 512)* / **64.8** *(@ 4k)* / **77.2** *(@ 16k)* |
 | **RTX 5090 32 GB** | **Hy4.1-flash** [직접 만든 파일](https://huggingface.co/midagedev/Hy4.1-flash-GGUF) *(0.4.15)* | GPU + CPU | 627 | 58.8 일반 / **69.0** *(기본 DFly2.1, 글 열 개의 평균)* / 64.4 *(대화)* |
+| **RTX 5090 32 GB** | **GLM-5.4** [직접 만든 파일](https://huggingface.co/midagedev/GLM-5.4-GGUF) *(0.4.16)* | GPU + CPU | 269 | 13.0 일반 *(문맥 262,144. `llama.cpp`는 문맥 32,768과 손으로 맞춘 캐시로 12.1)* |
 | **DGX Spark GB10** | **Hy4.1-flash** [직접 만든 파일](https://huggingface.co/midagedev/Hy4.1-flash-GGUF) *(0.4.15)* | 전체 GPU | **1,266** *(3k. `llama.cpp` 811)* | 24.4 일반 *(19.3)* / **28.1** *(기본 DFly2.1, 대화. 22.2)* / **44.1** *(생각을 끄고 코드 쓰기. 32.7)*. 비교 대상은 Tencent의 `llama.cpp`와 `SPARK-4Bit` 파일 |
 | **DGX Spark GB10** | **Nemotron Cascade 3** `Q4_K_M` dense8 *(0.4.11)* | 전체 GPU | **4,456** | **64.1** *(@ 128, `0.4.10` 대비 +2.4 %, `llama.cpp` 대비 pp 1.96배)* |
 | **DGX Spark GB10** | **Muse Glimmer 1.5** `NVFP4` *(0.4.11)* | 전체 GPU | 550 | 14.3 일반 / **43.6** *(DFlash-2 평균, Code **53.8**, 3.06배)* |

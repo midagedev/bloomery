@@ -1,0 +1,13 @@
+# Hy4.1-flash FAST on one RTX 5090: the 0.4.16 archive's server against 0.4.15's, both at the defaults with DFly2.1 found, new / old / new / old, ten texts of 256 ids, greedy. The 0.4.16 sitting read
+# 59.5 tok/s after 512 ids where 0.4.15's read 77.2, with another job's containers on the host's cores in the same minutes; this pair says whether the archive or the host was slower.
+# 0.4.16 changed how a prompt's last id runs (#1462) and shared K/V code, and nothing in the step's kernels
+kind: baseline
+question: does the 0.4.16 archive decode Hy4.1-flash as fast as 0.4.15's on one RTX 5090?
+term: tg tok/s (timings.predicted_per_second), mean over ten texts, 0.4.16 over 0.4.15
+unit: ratio
+predict: 0.97..1.03
+condition: one lease, the 5090 alone, no compiler or container at work, the files held in memory
+reason: no kernel of the step changed between the two archives; same-binary runs scatter by 0.6 %
+decide-in: the README keeps 0.4.15's rows and docs/numbers.md takes the pair
+decide-below: under 0.97: no tag before the cause is read
+decide-above: over 1.03: read the greedy ids, which part between the two
