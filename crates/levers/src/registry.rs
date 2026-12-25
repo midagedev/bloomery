@@ -1763,7 +1763,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               it, a family that declares its rooms (`KvBytes::rooms`): the plan of any other load refuses a set count by name \
               (`KvUnroomed`), as every other family's binary and file refuses the lever, `off` \
               too. A floor above the context of a plan made under it is refused by name, and \
-              nothing clamps it. A sequence that grows past the floor's bytes with a \
+              nothing clamps it. On a GLM-5.4 server a set context the card could not reach \
+              from the floor as a chat grows is planned whole, as `off` plans it, and the start says so. A sequence that grows past the floor's bytes with a \
               residency machine running (`BLOOMERY_RESIDENCY`) frees card bytes: the machine \
               releases the same top slots of every layer's expert stacks, the fewest that cover \
               the shortfall and one page within the floor of pinned + 1 live a layer, and the \
@@ -1782,8 +1783,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         class: Class::A,
         kind: Kind::Words(&["off", "spill", "all"]),
         default: Unset::Means(
-            "the load's own default: the Qwen3.8 server spill, the GLM-5.4 server and \
-             `generate_qwen3moe` off, the card's own memory; a family whose stores are not rooms reads it unset",
+            "the load's own default: the Qwen3.8 server spill, `generate_qwen3moe` and GLM-5.4's tools \
+             off, the card's own memory; a family whose stores are not rooms reads it unset, and the \
+             GLM-5.4 server refuses it by name",
         ),
         doc: "Qwen3.8's K/V planes' backing (`generate_qwen3moe`, `bloomery-serve-qwen38` and \
               `bloomery-serve --model qwen38`): where a selecting store's room backs \

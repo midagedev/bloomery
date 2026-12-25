@@ -1764,28 +1764,36 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   it goes back to the nearest checkpoint. The card's routed experts follow the text (`BLOOMERY_RESIDENCY`, on by
   default), and a looped layer's picks count at both of its visits; an answer can then depend on the requests before
   it, and `off` keeps the plan's experts for repeatable text. With `--ctx-size` unset it serves 262,144 positions. The
-  plan counts the cache at 8,192 of them and leaves the rest of an RTX 5090 to 1,509 experts. A conversation that
-  grows past that takes their room a little at a time: 1,318 are left at 65,536 positions, 1,106 at 131,072 and 699
-  at 262,144 (the server's `--plan` on the file, its floor set there), and the next conversation has them back
-  (`--kv-giveback`, section 6). A `--ctx-size` past 422,912 is refused with the most the card holds. The cache's form
-  sets how fast it takes them (`--cache-type-k`, section 6): 37,824 B a position in `hq4`, the default, 57,792 in
-  `q8_0` and 95,232 in `f16`, in which an unset context is 163,840 and the most is 174,080. A prompt of 668 ids and
-  more past the prefix it keeps is read with every expert on the card: the ones it does not hold cross a whole layer
-  at a time, a layer ahead of the ids, into room borrowed from its own experts, which are all back before the second
-  token. The last 32 ids, and a shorter prompt, share the experts with the host. On an RTX 5090 a prompt read this way
-  takes 14 to 16 s, whether it has 668 ids or 4,641 [derived; one of 4,126 ids took 14.4 s], and about 13 s more for
-  each further 4,096 [derived; one of 16,414 took 55.5 s, and one of 40,051 took 153 s]. From 4,642 ids to 5,121, and
-  in the same stretch each 4,096 ids further on, the ids shared are the last 33 to 512, which takes up to 10 s more
-  [derived]; just past 16,384, from 16,418 ids to 17,051, they are the last 33 to 666. The borrowed room needs about
-  1,050 experts on the card [derived], which an RTX 5090 has until a conversation is about 150,000 positions long,
-  100,000 in `q8_0` [derived]. Past it every prompt is shared until the next conversation, and the server says why once
-  (`bulk prompt:`). The load line's `bulk_prompt=` says whether whole layers cross at all.
+  plan counts the cache at 8,192 of them and leaves the rest of an RTX 5090 to 1,509 experts (the server's `--plan` on
+  the file). A conversation that grows past that takes their room a little at a time, the same count off every layer:
+  at least 1,284 are left at 65,536 positions, 1,059 at 131,072 and 684 at 262,144 [derived], and the next conversation
+  has them back (`--kv-giveback`, section 6). The cache's form sets how fast it takes them (`--cache-type-k`, section
+  6): 37,824 B a position in `hq4`, the default, 57,792 in `q8_0` and 95,232 in `f16`. An unset context is never more
+  than the card can find room for as a chat grows: on a free RTX 5090 163,840 positions in `q8_0` (1,489 experts) and
+  106,496 in `f16` (1,457), and in any form fewer where another program holds a part of the card. The host's RAM counts
+  too, since an expert that leaves the card must be in it: with 222 GB of room for the model the residency keeps more
+  of its experts in place and the default is 53,248, and with 214 GB it turns itself off and the default is 81,920 with
+  1,317 experts, laid out at the start (the same `--plan`, `BLOOMERY_HOST_ROOM` set). The start's `ctx note:` line then
+  says why, and which form or `--ctx-size` serves the whole. A `--ctx-size` past what a chat could grow to is served
+  all the same, its rows laid out at the start with the experts that leaves: 262,144 in `q8_0` with 319. The most is
+  503,808 positions in `hq4`, 330,752 in `q8_0` and 199,680 in `f16`; more is refused at the start with that number.
+  The rows stay on the card: `BLOOMERY_KV_HOST` is refused by name. A prompt of 668 ids and more past the prefix it
+  keeps is read with every expert on the card: the ones it does not hold cross a whole layer at a time, a layer ahead
+  of the ids, into room borrowed from its own experts, which are all back before the second token. The last 32 ids, and
+  a shorter prompt, share the experts with the host. On an RTX 5090 a prompt read this way takes 14 to 16 s, whether it
+  has 668 ids or 4,641 [derived; one of 4,126 ids took 14.4 s], and about 13 s more for each further 4,096 [derived;
+  one of 16,414 took 55.5 s, one of 40,051 took 153 s, and one of 120,452 took 492 s beside compilers on the host].
+  From 4,642 ids to 5,121, and in the same stretch each 4,096 ids further on, the ids shared are the last 33 to 512,
+  which takes up to 10 s more [derived]; just past 16,384, from 16,418 ids to 17,051, they are the last 33 to 666. The
+  borrowed room needs about 1,050 experts on the card [derived], which an RTX 5090 has until a conversation is about
+  150,000 positions long, 100,000 in `q8_0` [derived]. Past it every prompt is shared until the next conversation, and
+  the server says why once (`bulk prompt:`). The load line's `bulk_prompt=` says whether whole layers cross at all.
   `BLOOMERY_BULK_PROMPT=off` keeps every prompt shared, and a load that cannot run it refuses `on` by name.
   `BLOOMERY_XSTREAM=split` streams a part of a shorter prompt's experts as well: it reads 542 ids in 7.1 s instead of
   11.7 s, and the room of its ring takes 4.6 % off the settled decode. A client that leaves during its prompt is
   noticed when the prompt has run. Not served: an image, a draft (no next-token layer is run, and the published file
-  holds none), a second slot, `--cache-ram` and slot files; the support table ([support.md](support.md)) has a line
-  for each.
+  holds none), a second slot, `--cache-ram` and slot files; the support table ([support.md](support.md)) has a line for
+  each.
 - **The hy4 seat (Hy4-Flash and Hy4.1-Flash).** One seat serves both: `--model hy4.1-flash` (or `hy4`) and
   `--model hy4-flash` start them by name, and `-m` or `--hf` names another file.
   It opens Tencent's `Q4_K_M` files (AngelSlim), the `Q4_K_M` files llama.cpp's own converter makes and bloomery's own

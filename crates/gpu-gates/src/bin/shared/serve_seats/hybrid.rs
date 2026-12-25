@@ -1701,6 +1701,14 @@ impl<F: Family> Tiered for Hybrid<F> {
         Self::configure(inputs, group)
     }
 
+    fn tighter(flags: &Flags<F>) -> Vec<KvSideFmt> {
+        match flags.kv_pair().map(|kv| kv.k) {
+            Ok(KvSideFmt::F16) if F::KV_QUANT => vec![KvSideFmt::Q8_0, KvSideFmt::Hq4],
+            Ok(KvSideFmt::Q8_0) if F::KV_QUANT => vec![KvSideFmt::Hq4],
+            _ => Vec::new(),
+        }
+    }
+
     fn ctx_note(flags: &Flags<F>) -> Option<&'static str> {
         if !F::KV_QUANT {
             return None;

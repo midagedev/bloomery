@@ -45,10 +45,9 @@ const USAGE: &str = "usage: bloomery-serve --model glmloop [-m PATH | --hf <repo
                      [--kv-giveback off|reset] [--cache-ttl SECONDS] [--checkpoint-budget SIZE] \
                      [--api-key KEY] [--api-key-file FNAME]";
 
-/// The levers this seat acts on: the plan's card budget and margin, the cache's floor and host backing,
-/// the expert residency (unset, the common serving
-/// word), the host set's load settings, the engine
-/// thread's pin, the host legs' lane rule, the start screen, the schema jump and the step statistics
+/// The levers this seat acts on: the plan's card budget and margin, the cache's floor, the expert
+/// residency (unset, the common serving word), the host set's load settings, the engine thread's pin, the
+/// host legs' lane rule, the start screen, the schema jump and the step statistics
 /// (`BLOOMERY_STEP_STATS`: the common hybrid seat's `stat step` a pass), the units a prompt walk runs and
 /// the expert stream's word (the common rule).
 pub const ACTS_ON: &[&str] = &[
@@ -65,7 +64,6 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::SCHEMAJUMP,
     bloomery_levers::STEP_STATS,
     bloomery_levers::KV_FLOOR,
-    bloomery_levers::KV_HOST,
     bloomery_levers::PREFILL_GROUP,
     bloomery_levers::XSTREAM,
     bloomery_levers::BULK_PROMPT,

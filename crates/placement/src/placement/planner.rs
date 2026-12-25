@@ -157,6 +157,25 @@ impl PlanLevers {
         Ok(PlanLevers::from_levers(levers)?.resolve_kv(levers.kv_floor_set(), host, default))
     }
 
+    /// `self` with no K/V floor, set or a default: every position's rows laid out at the start.
+    #[must_use]
+    pub fn whole(&self) -> PlanLevers {
+        PlanLevers {
+            kv_floor: None,
+            kv_floor_default: None,
+            ..self.clone()
+        }
+    }
+
+    /// `self` for another plan of the load `plan` is of: with no K/V floor where `plan` stands at none.
+    #[must_use]
+    pub fn laid_as(&self, plan: &Plan<'_>) -> PlanLevers {
+        match plan.kv_floor {
+            Some(_) => self.clone(),
+            None => self.whole(),
+        }
+    }
+
     /// `self` with the K/V levers resolved against a load's `default`: a set
     /// `host` is its own, else `default.host`; a set floor is its own and
     /// `off` the whole context, else `default.floor` unless the host is `all`
@@ -907,13 +926,18 @@ impl Plan<'_> {
     /// page rounding counts it. `None` for a plan with no such stage card.
     #[must_use]
     pub fn stores_counted(&self, card: usize, kv: &dyn KvBytes) -> Option<u64> {
+        self.stores_counted_at(card, kv, self.kv_floor.unwrap_or(self.ctx_max))
+    }
+
+    /// [`Plan::stores_counted`] with the rooms read at `positions` in place of the plan's floor.
+    #[must_use]
+    pub fn stores_counted_at(&self, card: usize, kv: &dyn KvBytes, positions: u64) -> Option<u64> {
         let card = self.machine.cards.get(card)?;
         let view = KvView {
             kv,
             host: self.kv_host,
         };
-        let spread = self.kv_floor.unwrap_or(self.ctx_max);
-        Some(card_kv(card, &view, (spread, self.ctx_max)).0)
+        Some(card_kv(card, &view, (positions, self.ctx_max)).0)
     }
 }
 

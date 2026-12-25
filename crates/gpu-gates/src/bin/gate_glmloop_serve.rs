@@ -916,9 +916,10 @@ mod gate {
                 ))
             })
             .collect::<Result<Vec<_>, GateError>>()?;
-        // The load's, then each prompt's: both short ones stand at the same bytes, and so do both long ones.
-        let grown = matches!(rooms[..], [_, floor, first, short, second]
-            if floor == short && first == second && floor.1 < first.1)
+        // The load's, the floor's, the long prompt's, the reset's behind it and the second long one's: the
+        // reset leaves the floor's bytes, and both long prompts stand at the same.
+        let grown = matches!(rooms[..], [_, floor, first, reset, second]
+            if floor.1 == reset.1 && first.1 == second.1 && floor.1 < first.1)
             && rooms.iter().all(|r| r.2 == 0);
         let bytes = |kind, key| -> Result<u64, GateError> {
             log.all(kind)?

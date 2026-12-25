@@ -37,6 +37,7 @@ use crate::arch::kv_quant::{KvPair, KvSideFmt};
 use crate::arch::{coverage, names};
 use crate::placement::accepts::{leg_down_forms, program_of, routed_rule};
 use crate::placement::ctx_ask::{PlanRefusal, Short, Side};
+use crate::placement::elastic;
 use crate::placement::kernels::ffn::{RoutedBatch, WideBlock, WideForms};
 use crate::placement::workstation::{self, HostNeed, HostRead, TierLegScratch};
 use crate::placement::{
@@ -1063,39 +1064,67 @@ impl<H> PlanInputs<H> {
                 },
             )?;
         }
-        if self.kv_host_unset == Some(KvHost::Off)
-            && plan.kv_host == KvHost::Off
-            && plan.kv_floor.is_some_and(|f| f < ctx_max)
-        {
-            self.holds_the_whole(machine, ctx_max, levers, slots)?;
-        }
         Ok(plan)
     }
 
-    /// Refuses a context whose every position the card does not hold: rooms that stay on the card take
-    /// experts' bytes past the plan's floor, and the last of those a layer gives up are the ones a serving
-    /// residency word runs on. The refusal is the plan's at the whole context, so a server offers no
-    /// position a request would be refused at.
-    fn holds_the_whole(
+    /// Whether `plan` stands at a floor whose rooms have only the card to grow on: a family whose server
+    /// keeps them there ([`PlanInputs::with_kv_host_unset`]), with no host backing set.
+    #[must_use]
+    pub fn grows_on_card(&self, plan: &Plan<'_>) -> bool {
+        self.kv_host_unset == Some(KvHost::Off)
+            && plan.kv_host == KvHost::Off
+            && plan.kv_floor.is_some()
+    }
+
+    /// Whether a load of `plan` under the residency `word` reaches the context it was planned for
+    /// ([`elastic::grows`]), asked where its rooms have only the card ([`PlanInputs::grows_on_card`]): past
+    /// the floor they take experts' bytes, which the plan alone does not promise.
+    ///
+    /// # Errors
+    /// [`PlacementError::CardGrowth`] where it does not.
+    pub fn grows(
         &self,
-        machine: &Machine,
-        ctx_max: u64,
-        levers: &PlanLevers,
+        plan: &Plan<'_>,
         slots: NonZeroUsize,
-    ) -> Result<(), PlaceError> {
-        let whole = PlanLevers {
-            kv_floor: None,
-            kv_floor_default: None,
-            ..levers.clone()
+        word: &str,
+    ) -> Result<(), PlacementError> {
+        if !self.grows_on_card(plan) {
+            return Ok(());
+        }
+        let kv = self.seq_terms().slots_of(slots.get() as u64);
+        let kv = RoomPadded::new(&kv, plan.machine, self.padded_pages(), plan.kv_host);
+        for card in 0..plan.machine.cards.len() {
+            let whole = plan.stores_counted_at(card, &kv, plan.ctx_max);
+            let held = plan.stores_counted(card, &kv);
+            let past = whole.unwrap_or(0).saturating_sub(held.unwrap_or(0));
+            elastic::grows(plan, card, past, word)?;
+        }
+        Ok(())
+    }
+
+    /// The plan a server loads where `levers` gave it `plan`: `plan` itself where the load reaches its
+    /// context under the residency `word` ([`PlanInputs::grows`]); else the same context laid out whole at
+    /// the start ([`PlanLevers::whole`]), where the user `set` it or the load runs no machine that could
+    /// free a byte later.
+    ///
+    /// # Errors
+    /// [`PlacementError::CardGrowth`] for a context nobody set under a machine that runs, which a server
+    /// then fits under it, and the whole plan's own refusal.
+    pub fn served<'a>(
+        &'a self,
+        plan: Plan<'a>,
+        (levers, slots): (&PlanLevers, NonZeroUsize),
+        set: bool,
+        word: &str,
+    ) -> Result<Plan<'a>, PlaceError> {
+        let Err(short) = self.grows(&plan, slots, word) else {
+            return Ok(plan);
         };
-        let plan = self.plan_with_slots(machine, ctx_max, &whole, slots)?;
-        let least =
-            bloomery_levers::residency_word_least_fewest(bloomery_levers::RESIDENCY_SERVING);
-        Ok(placement::ctx_ask::card_experts_floor(
-            &plan,
-            0,
-            least.unwrap_or(0),
-        )?)
+        let runs = bloomery_levers::residency_word_least_fewest(word).is_some();
+        if runs && !set {
+            return Err(short.into());
+        }
+        self.plan_with_slots(plan.machine, plan.ctx_max, &levers.whole(), slots)
     }
 
     /// The by-position buffers the body holds in rooms, `None` for a layout that declares none

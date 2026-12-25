@@ -202,25 +202,26 @@ mod gate {
 
     /// The widest file with its cached latents in hq4, whose 4 bits a value carry the distance: what it
     /// holds is that a packed row is read as what was packed. Beside each value: the largest the load
-    /// reads over its three sets, in steps, in units and between the two, then what it reads where the
-    /// packer puts every code half a step low.
+    /// reads over its three sets, in steps, in units and between the two, then the largest it reads where
+    /// the packer puts every code half a step low. Two of them do not see that program, whose picks part
+    /// first: the others do.
     // PIN(2026-12-26, RTX 5090): the first bands of a load in this form.
     const HQ4: Bands = Bands {
-        // 1.11e-1; @@row@@.
+        // 1.11e-1; 3.94e-2.
         row: 1.45e-1,
-        // 2.18e-1, units against steps; @@parted@@.
+        // 2.18e-1, units against steps; 4.29e-1.
         parted: 3.0e-1,
-        // 3.36e-3; @@beta_mean@@.
+        // 3.36e-3; 9.81e-3.
         beta_mean: 5.0e-3,
-        // 1.52e-2; @@beta@@.
+        // 1.52e-2; 2.32e-2.
         beta: 2.5e-2,
-        // 6.19e-2; @@logits@@.
+        // 6.19e-2; 4.50e-1.
         logits: 8.0e-2,
-        // 1.11e-1; @@gap@@.
+        // 1.11e-1; 8.00e-1.
         gap: Some(GAP_FLOOR as f64),
-        // 3; @@picks@@.
+        // 3; 6.
         picks: 4,
-        // 9; @@swaps@@.
+        // 9; 40.
         swaps: 11,
     };
 

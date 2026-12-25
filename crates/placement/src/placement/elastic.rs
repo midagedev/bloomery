@@ -21,8 +21,15 @@
 //! by the sequence that just ended) and keeps only the floor's own unbacked pages free, since
 //! the plan already counted them.
 
+use super::{ModelTensors, PlacementError, Plan, Role, per_expert};
+
 /// Quanta of free bytes above the margin a fill leaves untouched.
 pub const FILL_KEEP_QUANTA: u64 = 2;
+
+/// Slots a layer [`grows`] leaves of those the machine may give up. A release gives back whole pages, so
+/// the stacks of a layer keep up to a page each past the slots they lost, and a fit's last page passes its
+/// last row: both together are less than one slot a layer on every model with experts of some megabytes.
+pub const GROWTH_KEEP_SLOTS: u64 = 1;
 
 /// Quiet boundaries (a sequence's end) after a give-back before a fill may run.
 pub const FILL_HOLD: u64 = 16;
@@ -256,6 +263,81 @@ pub fn reclaimable(totals: &super::CardTotals, margin: u64) -> u64 {
         .saturating_add(totals.scratch_bytes)
         .saturating_add(totals.reserve_bytes)
         .saturating_add(u64::try_from(past_margin).unwrap_or(u64::MAX))
+}
+
+/// The bytes of one card slot of layer `layer`, an expert of every routed stack it has; `None` for a layer
+/// with no routed experts.
+///
+/// # Errors
+/// A stack whose bytes its experts do not divide.
+pub fn slot_bytes(model: &ModelTensors, layer: usize) -> Result<Option<u64>, PlacementError> {
+    let stacks =
+        (model.tensors.iter()).filter(|t| t.role == Role::RoutedExperts && t.layer == Some(layer));
+    let mut per = None;
+    for t in stacks {
+        let one = per_expert(t, model.experts_of(t))?.1;
+        per = Some(per.unwrap_or(0u64).saturating_add(one));
+    }
+    Ok(per)
+}
+
+/// The card bytes the residency machine of `word` gives up of `plan`'s stage card `card`, less
+/// [`GROWTH_KEEP_SLOTS`], by the machine's own rule (`bloomery_gpu::host::swap`): one count of slots off
+/// every layer that holds any, so the layer with the fewest bounds them all, by what it holds past the
+/// word's spares, its pinned experts and one that moves. 0 for a word that runs no machine.
+///
+/// # Errors
+/// As [`slot_bytes`].
+pub fn gives_up(plan: &Plan<'_>, card: usize, word: &str) -> Result<u64, PlacementError> {
+    let Some(kept) = bloomery_levers::residency_word_least_fewest(word) else {
+        return Ok(0);
+    };
+    let layers = plan.machine.cards.get(card).map(|c| c.layers.clone());
+    let held = |l: usize| plan.n_l.get(l).copied().filter(|&n| n > 0);
+    let (mut fewest, mut quantum) = (u64::MAX, 0u64);
+    for (l, n) in layers
+        .into_iter()
+        .flatten()
+        .filter_map(|l| Some((l, held(l)?)))
+    {
+        fewest = fewest.min(n);
+        quantum = quantum.saturating_add(slot_bytes(plan.model, l)?.unwrap_or(0));
+    }
+    let slots = fewest.saturating_sub(kept + GROWTH_KEEP_SLOTS);
+    Ok(if quantum == 0 {
+        0
+    } else {
+        slots.saturating_mul(quantum)
+    })
+}
+
+/// Whether the rooms of a load of `plan` reach its context on card `card`, `past` the bytes they take past
+/// the plan's floor: the card holds them in the bytes the plan leaves over its margin and those the machine
+/// of the residency `word` gives up ([`gives_up`]). A plan with no floor laid them out already.
+///
+/// # Errors
+/// [`PlacementError::CardGrowth`] where it does not, and as [`slot_bytes`].
+pub fn grows(plan: &Plan<'_>, card: usize, past: u64, word: &str) -> Result<(), PlacementError> {
+    let Some(floor) = plan.kv_floor.filter(|&f| f < plan.ctx_max) else {
+        return Ok(());
+    };
+    let Some((on, totals)) = plan.machine.cards.get(card).zip(plan.cards.get(card)) else {
+        return Ok(());
+    };
+    let left = totals.headroom_bytes - i128::from(on.margin_bytes);
+    let free = u64::try_from(left.max(0)).unwrap_or(u64::MAX);
+    let room = free.saturating_add(gives_up(plan, card, word)?);
+    if past <= room {
+        return Ok(());
+    }
+    Err(PlacementError::CardGrowth {
+        card: on.name.clone(),
+        floor,
+        ctx: plan.ctx_max,
+        need: past,
+        room,
+        free,
+    })
 }
 
 /// The slots a layer's card stacks reserve on an elastic load: the plan's
