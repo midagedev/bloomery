@@ -870,8 +870,8 @@ impl<'a> LegStacks<'a> {
             names,
             LegArms {
                 gate_up: accepts::planes_leg_gate_up,
-                mixed: accepts::one_type,
                 down: accepts::planes_leg_down,
+                mixed: accepts::one_type,
             },
             (GATE_UP, DOWN),
         )
@@ -889,8 +889,8 @@ impl<'a> LegStacks<'a> {
             names,
             LegArms {
                 gate_up: accepts::planes_leg_gate_up,
-                mixed: accepts::one_type,
                 down: |ty| accepts::resident_down_runs(ty) || kernels::card_planes_runs(ty),
+                mixed: accepts::one_type,
             },
             (GATE_UP, DOWN),
         )

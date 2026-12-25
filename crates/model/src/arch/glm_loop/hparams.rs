@@ -51,6 +51,15 @@ impl Dialect {
             _ => None,
         }
     }
+
+    /// The dialect's architecture word, which each of the architecture's keys starts with.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Dialect::Bloomery => ARCH,
+            Dialect::LlamaCpp => ARCH_LLAMA_CPP,
+        }
+    }
 }
 
 /// The epsilon of the index key's LayerNorm in the checkpoint's own forward, for a file that states

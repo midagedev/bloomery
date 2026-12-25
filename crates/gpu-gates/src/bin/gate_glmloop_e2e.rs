@@ -31,16 +31,18 @@
 //! carry it: a file of Q8_0 experts, all of them on the host, reads the same rows (a median of 1.02e-2
 //! against 1.04e-2). Each of its bands stands between the largest value that distance reads over the
 //! loads and the smallest a wrong program reads in the same clause, both stated beside the value. The
-//! other files' 4-bit projections and 3- and 2-bit experts read further from the reference
+//! other files' projections (4-bit and Q6_K) and 3- and 2-bit experts read further from the reference
 //! than some wrong programs read from the first's, so their bands hold the reading of their types; the
-//! first file's hold the program, and the two loads of the third and the fourth hold each other to the legs'
-//! rounding.
+//! first file's hold the program, and the two loads of the third and the fourth hold each other to the
+//! legs' rounding.
 //!
-//! Two loads, of the third file and of the fourth (a gate and an up of two types), hold half of the experts on the card under the residency a server runs
-//! ([`RESIDENT`]) and takes a prompt and [`HIST_STEPS`] greedy steps ([`residency`]): the boundaries
-//! end in order, flips land, every expert they left on the card holds the file's bytes, and the history
-//! repeats bit for bit from the seed the reset restores. FAIL-first: a load that does not tell the tally of the loop's visits is refused at its
-//! first step (`noted twice`); a copy job that names the neighbour expert is red in `transform`.
+//! Two loads, of the third file and of the fourth (a gate and an up of two types), hold half of the
+//! experts on the card under the residency a server runs ([`RESIDENT`]) and take a prompt and
+//! [`HIST_STEPS`] greedy steps each ([`residency`]): the boundaries end in order, flips land, every
+//! expert they left on the card holds the file's bytes, and the history repeats bit for bit from the
+//! seed the reset restores. FAIL-first: a load that does not tell the tally of the loop's visits is
+//! refused at its first step (`noted twice`); a copy job that names the neighbour expert is red in
+//! `transform`.
 //!
 //! A list is a cut of a ranking, so two arithmetics part at its edge: the reference states the score
 //! gap its cut fell in, and a position whose gap is under [`CLEAR_GAP`] is held to a count of moved

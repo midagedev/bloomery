@@ -1729,20 +1729,22 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   weights, the target's `output` it copies, its rings and a scratch allowance) are a reserve of the plan on its card
   before the context is fitted: the unset context is the largest that leaves the draft its room, and a `--ctx` that
   leaves none is refused by name with the largest that fits. Unset serves the plain path.
-- **The glmloop seat (GLM-5.4).** `bloomery-serve --model glmloop -m <first shard>` serves one sequence: text in, text
-  and tool calls out. The file is one `bloomery-quantize` writes from the checkpoint folder
-  ([quantize.md](quantize.md#glm-54)), or one in the form llama.cpp's converter writes (architecture word `glm-loop`):
-  the gates hold a cut of the model in both forms to the same bits, and no full-size file of that form has been run.
-  A key the reader does not know, or a tensor type the engine does not run, is refused by name. The template opens the think span on every reply, so thinking is not switched
-  off; `reasoning_effort` `low` or `high` sets its effort, and anything else is the template's `max`. A chat's next
-  turn keeps the prefix it shares with the slot, and one that parts deep inside it goes back to the nearest checkpoint.
-  The card's routed experts follow the text (`BLOOMERY_RESIDENCY`, on by default), and a looped layer's picks count at
-  both of its visits; an answer can then depend on the requests before it, and `off` keeps the plan's experts for
-  repeatable text. With `--ctx-size` unset the context stops where the card still holds seven eighths of the experts a
-  layer that a 4,096-position context leaves it: 32,768 positions and 1,327 experts on an RTX 5090. A larger
-  `--ctx-size` takes their room: 548 experts at 131,072, and at 196,608 too few are left for them to follow the text. The
-  start prints which gave way (`ctx note`). Not served: an image, a draft (the file's next-token layer is not run), a
-  second slot, `--cache-ram` and slot files; the support table ([support.md](support.md)) has a line for each.
+- **The glmloop seat (GLM-5.4).** `bloomery-serve --model glmloop --hf midagedev/GLM-5.4-GGUF` serves one sequence: text
+  in, text and tool calls out. That repo is our own file, 240 GB in 6 shards, the first choice for this seat
+  ([models.md](models.md)); `-m <first shard>` names a copy on disk. The seat reads llama.cpp's form of the model
+  (architecture word `glm-loop`), which the published file is in, and the form `bloomery-quantize` writes
+  ([quantize.md](quantize.md#glm-54)); the gates hold a cut of the model in both to the same bits. A key the reader
+  does not know, or a tensor type the engine does not run, is refused by name. The template opens the think span on
+  every reply, so thinking is not switched off; `reasoning_effort` `low` or `high` sets its effort, and anything else
+  is the template's `max`. A chat's next turn keeps the prefix it shares with the slot, and one that parts deep inside
+  it goes back to the nearest checkpoint. The card's routed experts follow the text (`BLOOMERY_RESIDENCY`, on by
+  default), and a looped layer's picks count at both of its visits; an answer can then depend on the requests before
+  it, and `off` keeps the plan's experts for repeatable text. With `--ctx-size` unset the context stops where the card
+  still holds seven eighths of the experts a layer that a 4,096-position context leaves it: 32,768 positions and 1,327
+  experts on an RTX 5090. A larger `--ctx-size` takes their room: 548 experts at 131,072, and at 196,608 too few are
+  left for them to follow the text. The start prints which gave way (`ctx note`). Not served: an image, a draft (no
+  next-token layer is run, and the published file holds none), a second slot, `--cache-ram` and slot files; the support
+  table ([support.md](support.md)) has a line for each.
 - **The hy4 seat (Hy4-Flash and Hy4.1-Flash).** One seat serves both; `--model hy4` with `-m` or `--hf` names the file.
   It opens Tencent's `Q4_K_M` files (AngelSlim), the `Q4_K_M` files llama.cpp's own converter makes and bloomery's own
   file, whose dense weights and head are Q4_K, Q5_K and Q6_K

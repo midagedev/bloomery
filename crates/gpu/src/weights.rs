@@ -689,8 +689,9 @@ impl Weights {
 
     /// Upload `parts` in the place of the weights held under their names: a load that reads a
     /// tensor's rows in another order than the file's. [`Weights::add_parts`]' rules hold, but each
-    /// name must be held already, by a weight of the part's device bytes, which is dropped once the
-    /// new one is resident. After an error the weights are part-replaced and must not be used.
+    /// name must be held already, by a weight of the part's device bytes. The old weights are dropped
+    /// before the new ones go up, so the card never holds both. After an error some names are missing
+    /// or replaced, and the weights must not be used.
     /// Load-time only, before anything keeps a buffer of these weights.
     pub fn replace_parts(
         &mut self,

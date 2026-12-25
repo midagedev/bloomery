@@ -15,6 +15,9 @@
 //!
 //! Each region so holds a layer that runs an indexer and one that reads its list, and the six trunk
 //! layers are eight visits.
+//!
+//! [`write_form`] writes a file of the family, the cut's or a whole one, in the other of its two
+//! dialects ([`Dialect`]), so a gate holds both to the same bits.
 
 use std::borrow::Cow;
 use std::io::Read;
@@ -138,14 +141,6 @@ const OURS_ALONE: [&str; 3] = [
     "attention.indexer.rope_last",
     "attention.layer_norm_epsilon",
 ];
-
-/// The word and key prefix of a file in `form`.
-fn word(form: Dialect) -> &'static str {
-    match form {
-        Dialect::Bloomery => ARCH,
-        Dialect::LlamaCpp => ARCH_LLAMA_CPP,
-    }
-}
 
 /// What [`write_form`] writes of a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -355,9 +350,9 @@ fn write_file(
 /// for one [`write_form`] states itself.
 fn key_in(form: Dialect, hp: &Hparams, k: &str, v: &Value) -> Option<(String, Value)> {
     if k == "general.architecture" {
-        return Some((k.to_owned(), Value::String(word(form).to_owned())));
+        return Some((k.to_owned(), Value::String(form.word().to_owned())));
     }
-    let own = k.strip_prefix(word(hp.dialect));
+    let own = k.strip_prefix(hp.dialect.word());
     let Some(own) = own.and_then(|r| r.strip_prefix('.')) else {
         return Some((k.to_owned(), v.clone()));
     };
@@ -371,7 +366,7 @@ fn key_in(form: Dialect, hp: &Hparams, k: &str, v: &Value) -> Option<(String, Va
         }
         _ => v.clone(),
     };
-    Some((format!("{}.{own}", word(form)), v))
+    Some((format!("{}.{own}", form.word()), v))
 }
 
 /// The name, type and bytes `form`, the other one, holds the tensor `name` of a file of `hp` in.
@@ -452,7 +447,7 @@ fn gate_in(
 pub(crate) mod header {
     use gguf::Split;
 
-    use super::super::hparams::{ARCH, ARCH_LLAMA_CPP, Dialect, Hparams, Region};
+    use super::super::hparams::{Dialect, Hparams, Region};
     use super::super::names;
     use crate::arch::names::blk;
     use crate::arch::synthetic::{Ty, V, header_typed};
@@ -678,11 +673,8 @@ pub(crate) mod header {
         global: &[(&str, V)],
         tensors: &Tensors,
     ) -> Split {
-        let word = match dialect {
-            Dialect::Bloomery => ARCH,
-            Dialect::LlamaCpp => ARCH_LLAMA_CPP,
-        };
-        let path = header_typed(&format!("glm_loop-{tag}"), word, kv, global, tensors);
+        let tag = format!("glm_loop-{tag}");
+        let path = header_typed(&tag, dialect.word(), kv, global, tensors);
         let split = Split::open(&path);
         std::fs::remove_file(&path).expect("removes the header");
         split.expect("opens")
@@ -807,9 +799,8 @@ mod form_tests {
     /// next-token layer, the gates' values widened from BF16, the index heads' rows moved by the
     /// load's own rule back to this form's, and every other tensor's type and bytes. Written back,
     /// the trunk's every tensor is the first file's. A gate BF16 rounds and a file of the form asked for
-    /// are refused by name. Mutants: the roped rows moved by the
-    /// roped width in place of the plain one; one gate written under the other's name; the trunk's
-    /// last layer dropped with the next-token one.
+    /// are refused by name. Mutants: the roped rows moved by the roped width in place of the plain one;
+    /// one gate written under the other's name; the trunk's last layer dropped with the next-token one.
     #[test]
     fn the_other_form_is_the_same_model() {
         let (hp, ours) = small();
