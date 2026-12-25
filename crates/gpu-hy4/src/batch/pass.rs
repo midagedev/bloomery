@@ -593,6 +593,13 @@ impl PlacedPass {
         self.bytes
     }
 
+    /// The page-locked host bytes the pass's stages hold, as the load made them
+    /// ([`pass_host_bytes`] counts them for the plan).
+    #[must_use]
+    pub fn host_bytes(&self) -> usize {
+        self.ahead.host_bytes()
+    }
+
     /// The device bytes of the pass's buffers that no file's types change: [`PlacedPass::bytes`] less
     /// the quantized forms, the route tables and the routed GEMMs' rows, which [`pass_terms`] counts to
     /// the byte.
@@ -694,7 +701,17 @@ impl PassWalk<'_> {
         let base = r0 / q;
         let turning = self.turning(u)?;
         if let Some((site, _)) = self.env.layers[l].engram.as_ref() {
-            // The walk's first unit at the site brings the rows of them all.
+            // The walk's first unit at the site brings the rows of them all; the reader holds the
+            // sites in order, so a site is never asked for past one still to come.
+            if *site > self.sites_up {
+                return Err(GpuError::shape(
+                    PASS,
+                    format!(
+                        "layer {l}'s engram site {site} before site {}, whose rows are not up",
+                        self.sites_up
+                    ),
+                ));
+            }
             if self.sites_up == *site {
                 let (rows, pos0) = self.walk;
                 let stream = self.env.gpu.stream();

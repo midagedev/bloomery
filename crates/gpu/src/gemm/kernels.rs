@@ -51,8 +51,9 @@ mod gemm_kernels {
     /// k`) grouped by expert into `cols` — expert 0's slots first, each
     /// expert's in ascending slot order — and cut into tiles of at most
     /// GEMM_BN slots, tile i at `tiles[2i]` (its expert) and `tiles[2i + 1]`
-    /// (its `tile_word`: its first index into `cols`, and its length in the
-    /// upper 16 bits), experts ascending; `n_tiles[0]` is the tile count.
+    /// (its `tile_word`: its first index into `cols` in the low
+    /// `TILE_START_BITS`, its length in the bits above them), experts
+    /// ascending; `n_tiles[0]` is the tile count.
     ///
     /// An id at or past `n_experts` has no expert to go to: it raises
     /// [`FaultSite::ExpertId`] on `fault` and its slot is left out of the

@@ -10,16 +10,25 @@
 //! machine. The chunks' attention is `BLOOMERY_PROMPT_ATTENTION`'s ([`bloomery_levers::prompt_attention`]),
 //! so a shape's bytes are those of the launches that run.
 
-use bloomery_gpu_hy4::{PassShape, SHAPES, pass_bytes, pass_host_bytes, whole_shapes};
+use bloomery_gpu_hy4::{PassShape, SHAPES, WIDE_SHAPE, pass_bytes, pass_host_bytes, whole_shapes};
 use model::arch::hy4::place::{PlaceError, PlanInputs, stream_ring};
 use model::placement::Machine;
 
 use crate::GateError;
 use crate::pass_pick;
 
-/// The shape a plan holds, and the narrowest wider shape refused with the bytes it fell short by
-/// (`None` when the widest shape fit).
-pub type Picked = pass_pick::Picked<PassShape>;
+/// The shape a plan holds.
+#[derive(Clone, Debug)]
+pub struct Picked {
+    pub shape: PassShape,
+    /// The narrowest wider shape refused, with the bytes it fell short by (`None` when the widest
+    /// shape fit).
+    pub wider: Option<(PassShape, u64)>,
+    /// The line a load prints where the machine's widest unit ([`WIDE_SHAPE`]) was given up: the unit
+    /// and what refused it. `None` where the pick is that unit, and on a card with its own memory,
+    /// which is never offered it.
+    pub given_up: Option<String>,
+}
 
 /// Why no shape is picked.
 pub use pass_pick::NoShape;
@@ -78,24 +87,43 @@ pub fn pick(
     attempt: &dyn Fn(&PlanInputs, &Machine) -> Result<(), PlaceError>,
 ) -> Result<Result<Picked, NoShape>, GateError> {
     let attention = bloomery_levers::prompt_attention()?;
-    let mut wider = None;
+    let (mut wider, mut given_up) = (None, None);
     let shapes = whole_shapes(machine.unified().is_some());
     for shape in shapes.map(|s| s.attending(attention)) {
         let whole = inputs_for(inputs, ctx, shape)?.card_whole();
-        match attempt(&whole, machine) {
-            Ok(()) => return Ok(Ok(Picked { shape, wider })),
-            // The experts the shape's bytes would send to the host are what the card is short of.
-            Err(PlaceError::HostExperts { host: short } | PlaceError::PromptOver { short, .. }) => {
-                wider = Some((shape, short));
+        let refused = match attempt(&whole, machine) {
+            Ok(()) => {
+                return Ok(Ok(Picked {
+                    shape,
+                    wider,
+                    given_up,
+                }));
             }
-            Err(_) => {}
+            Err(e) => e,
+        };
+        if shape.rows == WIDE_SHAPE.rows {
+            given_up = Some(format!(
+                "prompt pass: units of {} rows given up: {refused}",
+                shape.rows
+            ));
+        }
+        // The experts the shape's bytes would send to the host are what the card is short of.
+        if let PlaceError::HostExperts { host: short } | PlaceError::PromptOver { short, .. } =
+            refused
+        {
+            wider = Some((shape, short));
         }
     }
-    pass_pick::pick(
+    let picked = pass_pick::pick(
         SHAPES.map(|s| s.attending(attention)),
         ctx,
         &shape_name,
         &|s| Ok((inputs_for(inputs, ctx, s)?, machine.clone())),
         attempt,
-    )
+    )?;
+    Ok(picked.map(|pass_pick::Picked { shape, wider }| Picked {
+        shape,
+        wider,
+        given_up,
+    }))
 }

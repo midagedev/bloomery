@@ -912,6 +912,13 @@ impl Body {
         Some(format!("engram table: {}", table.drive))
     }
 
+    /// The reads of the engram table's rows held ahead for a prompt call: what a call that stopped
+    /// left, and none after a reset.
+    #[must_use]
+    pub fn rows_read_ahead(&self) -> usize {
+        self.host.table.as_ref().map_or(0, |t| t.read.held())
+    }
+
     /// The placed load of `file` by `plan` on stage card `card`: every layer's dense part, the
     /// stores and each routed layer's card share of its stacks on the card, the rest of the
     /// routed experts on the host tier ([`crate::placed`]), the embedding and the engram table
@@ -1025,6 +1032,17 @@ impl Body {
                         "the prompt batch's rows, the host's sums, the layer's map, the slots' \
                          places, the card slots' route tables, and a draft's verify's rows",
                     )?;
+                }
+                let staged = body.pass.as_ref().map_or(0, |p| p.host_bytes() as u64);
+                if staged > inputs.prompt_host {
+                    return Err(GpuError::shape(
+                        PLAN,
+                        format!(
+                            "the load's placed pass stages hold {staged} page-locked host bytes; \
+                             the plan counts {} for them",
+                            inputs.prompt_host
+                        ),
+                    ));
                 }
                 placed.start_residency(gpu)?;
                 body.placed = Some(placed);

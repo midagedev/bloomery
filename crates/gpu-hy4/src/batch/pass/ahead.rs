@@ -23,14 +23,13 @@ use std::ops::Range;
 
 use bloomery_gpu::hc_ident::HC;
 use bloomery_gpu::media::CallRows;
-use bloomery_gpu::rope_table::Direction;
 use bloomery_gpu::rows::{RowFormat, RowKernels, RowStage};
 use bloomery_gpu::{Gpu, GpuError, PinnedStage, Pitched, dtod_2d};
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::GgmlType;
 use model::arch::hy4::names;
 
-use super::super::{Cfg, Prompt, shape};
+use super::super::{Cfg, HostRows, Prompt, shape};
 use super::PASS;
 use crate::body::{ENGRAM_READ, ENGRAM_W, HostIn, ROPE, Shape};
 
@@ -128,6 +127,14 @@ impl Ahead {
         self.embd.bytes() + self.table.as_ref().map_or(0, |(_, s)| s.bytes())
     }
 
+    /// The page-locked bytes held, as they were made ([`host_bytes`] counts them).
+    pub(super) fn host_bytes(&self) -> usize {
+        self.embd.host_bytes()
+            + self.table.as_ref().map_or(0, |(_, s)| s.host_bytes())
+            + size_of::<u32>() * self.words.len()
+            + size_of::<f32>() * self.values.len()
+    }
+
     /// The walk of `toks` at `pos0` staged behind what `stream` holds: its engram reads started, the
     /// embedding rows in the first stream buffer, and every row's position, live key count, rope
     /// rows and mask. A position `media` holds a row for takes that row in place of its id's
@@ -155,8 +162,8 @@ impl Ahead {
         self.words(host, p, stream, (toks.len(), pos0))
     }
 
-    /// Every token's hash over the history, and each site's rows read ahead in site order, in reads
-    /// of at most [`ENGRAM_READ`]: the first on the reader's helper before this returns.
+    /// Every token's hash over the history ([`HostRows::hash`]), and each site's rows read ahead in
+    /// site order ([`HostRows::read_ahead`]).
     fn reads(
         &self,
         host: &mut HostIn,
@@ -167,26 +174,10 @@ impl Ahead {
         let (Some((hash, hist)), Some(table)) = (host.hash.as_mut(), host.table.as_mut()) else {
             return Ok(());
         };
-        table.read.restart();
-        let (t, cols, sites) = (toks.len(), p.cols, p.buf.e_rows.len());
+        let (cols, sites) = (p.cols, p.buf.e_rows.len());
         let h = &mut p.host;
-        h.tokens.clear();
-        h.tokens.extend(
-            (pos0..)
-                .zip(toks)
-                .map(|(at, &id)| media.and_then(|m| m.row(at)).is_none().then_some(id)),
-        );
-        h.ids.resize(sites * t * cols, 0);
-        h.live.resize(t, false);
-        hash.mapped_rows_into(hist, u64::from(pos0), &h.tokens, &mut h.ids, &mut h.live)
-            .map_err(|e| GpuError::plan(PASS, e))?;
-        for ids in h.ids.chunks(t * cols).flat_map(|s| s.chunks(ENGRAM_READ)) {
-            table.read.read_ahead((pos0, t, ids.len()), |out| {
-                out.copy_from_slice(ids);
-                true
-            });
-        }
-        table.read.start_front()
+        h.hash((hash, hist), (toks, pos0), media, (sites, cols))?;
+        h.read_ahead(&mut table.read, (toks.len(), pos0), cols)
     }
 
     /// The embedding rows as the file holds them (or a media span's), decoded on the card into the
@@ -293,18 +284,13 @@ impl Ahead {
         }
 
         let out = self.values.host_mut()?;
-        for (k, (table, cs)) in host.rope.iter().zip(&mut p.host.cs).enumerate() {
-            cs.clear();
-            for pos in (pos0..).take(t) {
-                table.push(pos, Direction::Forward, cs);
-            }
+        p.host.rope(&host.rope, (t, pos0));
+        for (k, cs) in p.host.cs.iter().enumerate() {
             out[k * cap * ROPE..][..t * ROPE].copy_from_slice(cs);
         }
         let mask = 2 * cap * ROPE;
         if !p.buf.e_valid.is_empty() {
-            for (to, &live) in out[mask..].chunks_mut(cols).zip(&p.host.live) {
-                to.fill(if live { 1.0 } else { 0.0 });
-            }
+            HostRows::mask(&p.host.live, cols, &mut out[mask..]);
         }
         for (k, dst) in p.buf.cs.iter_mut().enumerate() {
             self.values

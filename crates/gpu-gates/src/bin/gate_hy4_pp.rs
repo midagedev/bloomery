@@ -72,11 +72,14 @@
 //!   (`batch_cols`), its picks the card's and the host file's (`picks` = `card` + `file`, none
 //!   streamed), and the same ids stepped leave the batch counters where they were.
 //! - `placed_refusal_leaves_no_rows`: a prompt of other ids refused in its second walk, by an id
-//!   past the vocabulary, after that walk's engram reads began, and a reset: the next prompt and
-//!   its [`CONT_STEPS`] steps are those of the same prompt before the refusal within
-//!   [`SINGLE_BAND`].
+//!   past the vocabulary, after that walk's engram reads began, and a reset: the refusal leaves
+//!   reads held ahead, the reset none, and the next prompt and its [`CONT_STEPS`] steps are those of
+//!   the same prompt before the refusal within [`SINGLE_BAND`]. The count is read before the next
+//!   prompt, which drops the held reads itself: FAIL-first, a reset that leaves the reader as it
+//!   stands answers the same rows and is red by the count alone.
 //! - `placed_pass_is_reserved`: the load's resident bytes stand inside the plan's terms with the
-//!   pass's bytes as the prompt reserve, and a plan that reserves none refuses the load by name.
+//!   pass's bytes as the prompt reserve, the page-locked bytes its stages made are the ones the plan
+//!   counts, and a plan that reserves none refuses the load by name.
 //! - `placed_residency_follows_the_map`: the same plan loaded under a `mid` word
 //!   (`residency_clauses::mid_of` over the plan's card counts, the host set read in: the machine's
 //!   source stages its parts from it) runs the common machine, each
@@ -112,7 +115,7 @@
 //! - `whole_pass_is_the_narrow_one`: a load whose card holds every routed expert walks the ids of
 //!   each of [`WHOLES`] in units of its shape, and its logits and [`CONT_STEPS`] fed steps are
 //!   those of the same load in units of the host union's columns within [`CHUNK_BAND`], in both of
-//!   [`ATTENTIONS`], each pass's row buffers the bytes the plan counts for its word; a plan and
+//!   [`ATTENTIONS`]; [`WIDE_SHAPE`]'s are [`WHOLE_SHAPE`]'s bit for bit, in both; each pass's row buffers the bytes the plan counts for its word; a plan and
 //!   a load that leave experts on the host refuse the wide unit by name.
 //! - `wide_unit_yields_to_the_experts`: plans only, no load. The seat's pick (`hy4_pass::pick`)
 //!   takes [`WIDE_SHAPE`] on a machine whose card shares the host's memory and [`WHOLE_SHAPE`] on
@@ -354,13 +357,16 @@ mod gate {
             .err()
             .map_or_else(|| "accepted".to_string(), |e| e.to_string());
         let named = refusal.contains("past the embedding's rows");
+        let left = pm.body(NAME)?.rows_read_ahead();
         pm.reset()?;
+        let kept = pm.body(NAME)?.rows_read_ahead();
         let first = prompt_placed(pm, &ids)?;
         let (got, after) = continuation(pm, first, Some(&feed))?;
         let (w, at) = worst(&after, &before);
-        let held = named && got == feed && w <= SINGLE_BAND;
+        let held = named && left > 0 && kept == 0 && got == feed && w <= SINGLE_BAND;
         println!(
-            "{CLAUSE} ids={PLACED_IDS} refusal=\"{refusal}\" ids_equal={} \
+            "{CLAUSE} ids={PLACED_IDS} refusal=\"{refusal}\" reads_held={left} \
+             after_reset={kept} ids_equal={} \
              worst_logits_rel={w:.3e} (step {at}) band={SINGLE_BAND:.1e} {}",
             got == feed,
             verdict(held)
@@ -392,6 +398,16 @@ mod gate {
                     if r > w { (r, i) } else { (w, wi) }
                 },
             )
+    }
+
+    /// Whether the logits rows `a` are `b`'s, bit for bit.
+    fn bits_equal(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
+        let bits = |rows: &[Vec<f32>]| -> Vec<Vec<u32>> {
+            rows.iter()
+                .map(|r| r.iter().map(|x| x.to_bits()).collect())
+                .collect()
+        };
+        bits(a) == bits(b)
     }
 
     /// From the model's current position: [`CONT_STEPS`] decode steps, fed `feed` where given and
@@ -1208,7 +1224,23 @@ mod gate {
                 let whole = hy4_pass::inputs_for(inputs, ctx, shape)?.card_whole();
                 let (got, b) = walk((&whole, ctx), shape, (&ids, Some(&feed)))?;
                 let (w, at) = worst(&b, &a);
-                let held = w <= CHUNK_BAND && got == feed;
+                let mut held = w <= CHUNK_BAND && got == feed;
+                if wide.rows == WIDE_SHAPE.rows {
+                    let half = WHOLE_SHAPE.attending(attention);
+                    let inputs = hy4_pass::inputs_for(inputs, ctx, half)?.card_whole();
+                    let (ids_half, c) = walk((&inputs, ctx), half, (&ids, Some(&feed)))?;
+                    let same = ids_half == got && bits_equal(&b, &c);
+                    println!(
+                        "{CLAUSE} ids={n} attention={} wide={}x{} against {}x{} bits_equal={same} {}",
+                        attention.word(),
+                        shape.units,
+                        shape.rows,
+                        half.units,
+                        half.rows,
+                        verdict(same)
+                    );
+                    held &= same;
+                }
                 ok &= held;
                 println!(
                     "{CLAUSE} ids={n} attention={} wide={}x{} narrow={}x{} ids_equal={} \
@@ -1594,7 +1626,14 @@ mod gate {
             pass_inputs.prompt_reserve,
             verdict(within && rows == counted)
         );
-        let within = within && rows == counted;
+        let (staged, planned) = (made.host_bytes() as u64, pass_inputs.prompt_host);
+        let host = staged == planned && plan.host.prompt_bytes == planned;
+        println!(
+            "placed_pass_is_reserved page_locked={staged} counted={planned} in_the_plan={} {}",
+            plan.host.prompt_bytes,
+            verdict(host)
+        );
+        let within = within && rows == counted && host;
         // A plan with no reserve for the pass: the load refuses, naming the pass's buffers.
         let none = inputs.clone().with_prompt_reserve(0);
         let plan0 = none.plan(machine, PLACED_CTX, levers)?;

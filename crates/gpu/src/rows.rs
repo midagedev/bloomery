@@ -656,10 +656,16 @@ impl RowStage {
         })
     }
 
-    /// The bytes a stage holds, on the card and as many page-locked on the host.
+    /// The bytes a stage holds on the card.
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.raw.len()
+    }
+
+    /// The page-locked bytes a stage holds on the host.
+    #[must_use]
+    pub fn host_bytes(&self) -> usize {
+        self.host.len()
     }
 
     /// The host bytes to fill, once the card has taken what was landed from them last.
@@ -876,6 +882,13 @@ impl RowRead {
         self.ahead.clear();
     }
 
+    /// The reads held ahead, one on the helper among them: none between two prompt calls, and none
+    /// after a [`RowRead::restart`].
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.ahead.len().max(usize::from(self.flight))
+    }
+
     /// A read held ahead, `n` positions at `pos`, its row ids written by
     /// `name` into storage of `len` ids (the spare kept from the last read
     /// when there is one). A read `name` refuses drops every read held ahead:
@@ -1054,8 +1067,9 @@ mod tests {
             let mut r = reader();
             hold(&mut r, &[(0, &[3, 1]), (0, &[5, 6])]);
             if restarted {
+                assert_eq!(r.held(), 2);
                 r.restart();
-                assert!(r.ahead.is_empty() && !r.flight);
+                assert_eq!(r.held(), 0);
             }
             assert_eq!(take(&mut r, 0, &[7, 2]).unwrap(), Table::bytes(&[7, 2]));
             assert!(r.ahead.is_empty() && !r.flight, "restarted {restarted}");

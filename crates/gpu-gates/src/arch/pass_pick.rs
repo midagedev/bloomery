@@ -3,11 +3,13 @@
 //! takes (its inputs with the shape's bytes as the prompt reserve, the machine at the shape's
 //! rows); the pick is the first the stage card's room holds, with the narrowest wider shape
 //! refused beside it and the bytes it fell short by. A shape the card's room does not hold steps
-//! to the next, whichever floor names it; every other refusal ends the pick.
+//! to the next, whichever floor names it, and so does one the host's room does not hold; every
+//! other refusal ends the pick, and so does a host still short at the narrowest shape.
 
 use std::fmt;
 
 use model::arch::place_hybrid::{PlaceError, PlanInputs};
+use model::placement::ctx_ask::{PlanRefusal, Side};
 use model::placement::{Machine, PlacementError};
 
 use crate::GateError;
@@ -50,8 +52,10 @@ pub type Attempt<'a, H> = dyn Fn(&PlanInputs<H>, &Machine) -> Result<(), PlaceEr
 /// refused for its reserve ([`PlaceError::PromptOver`]), for a dense trunk that, with the shape's
 /// bytes beside it, passes the card's free bytes ([`PlacementError::CardFreeFloor`]), or for a floor
 /// that, with them, passes the card's budget ([`PlacementError::CardBudgetFloor`]). The narrowest
-/// refused comes back beside the pick. Every shape refused so is [`NoShape`]; any other refusal ends
-/// the pick by name, as `label` names the shape.
+/// refused comes back beside the pick. Every shape refused so is [`NoShape`]. A plan short on the host
+/// ([`PlanRefusal::short`]) steps down too: a narrower shape makes fewer host bytes at the load and
+/// leaves the card more experts. At the narrowest shape that refusal ends the pick by name, since what
+/// it asks for is host memory; so does any other refusal at the shape that met it, as `label` names it.
 pub fn pick<S: Copy, H>(
     shapes: impl IntoIterator<Item = S>,
     ctx: usize,
@@ -73,7 +77,8 @@ fn step_down<S: Copy>(
     tried: &dyn Fn(S) -> Result<Result<(), PlaceError>, GateError>,
 ) -> Result<Result<Picked<S>, NoShape>, GateError> {
     let mut wider: Option<(S, u64)> = None;
-    for shape in shapes {
+    let mut shapes = shapes.into_iter().peekable();
+    while let Some(shape) = shapes.next() {
         match tried(shape)? {
             Ok(()) => return Ok(Ok(Picked { shape, wider })),
             Err(PlaceError::PromptOver { short, .. }) => wider = Some((shape, short)),
@@ -87,7 +92,12 @@ fn step_down<S: Copy>(
             })) => {
                 wider = Some((shape, floor.saturating_sub(budget)));
             }
-            Err(e) => return Err(format!("the pass of {}: {e}", label(shape)).into()),
+            Err(e) => match e.short() {
+                Some(s) if s.on == Side::Host && shapes.peek().is_some() => {
+                    wider = Some((shape, s.need.saturating_sub(s.room)));
+                }
+                _ => return Err(format!("the pass of {}: {e}", label(shape)).into()),
+            },
         }
     }
     Ok(Err(match wider {
@@ -155,6 +165,15 @@ mod tests {
             margin: 0,
             beside: 0,
         })
+    }
+
+    fn host_short(paged: u64) -> PlaceError {
+        PlaceError::NoNvmeTier {
+            paged,
+            need: 1_000,
+            room: String::new(),
+            engine: "test",
+        }
     }
 
     /// What [`step_down`] answers of the scripted shapes.
@@ -240,6 +259,29 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "the pass of shape 1: ctx_max 0: a plan serves at least one position"
+        );
+        assert_eq!(planned, [0, 1]);
+    }
+
+    /// A host short of a shape's bytes steps to the next shape, with the bytes the host fell short by.
+    /// Still short at the narrowest shape, the host's own refusal ends the pick: no card is what it
+    /// lacks. Mutant: the host's refusal ending the pick at the shape that met it.
+    #[test]
+    fn a_short_host_steps_down_and_is_named_at_the_narrowest() {
+        let (picked, planned) = walk(&SHAPES, vec![Some(host_short(70)), None]);
+        let picked = picked.expect("the pick").expect("a shape fits");
+        assert_eq!((picked.shape, picked.wider), (1, Some((0, 70))));
+        assert_eq!(planned, [0, 1]);
+
+        let (picked, planned) = walk(
+            &SHAPES[..2],
+            vec![Some(host_short(70)), Some(host_short(20))],
+        );
+        let e = picked.expect_err("the host is short of every shape");
+        let e = e.to_string();
+        assert!(
+            e.starts_with("the pass of shape 1: the host need 1000 B passes the room"),
+            "{e}"
         );
         assert_eq!(planned, [0, 1]);
     }
