@@ -12,6 +12,11 @@
 //! - [`Ahead::site`], before a site's own launches: that site's rows taken from the reader, which
 //!   then reads the next site's while this one is staged and the card is still layers behind.
 //!
+//! A load with experts on the host reads no site's rows early: each site reads its own when the walk
+//! comes to it. A large read starts as many threads as the worker pool holds, on the cores where the
+//! pool computes those experts while the card runs. On an RTX 5090 with 14,696 of 20,992 experts on
+//! the host, a 4,096-id prompt read early was 0.97 % slower (four rounds, 95 % 0.62 to 1.33).
+//!
 //! What stops a walk leaves its later sites' reads held ahead. They are dropped at the next walk's
 //! stage and at the model's reset ([`RowRead::restart`]), and a read is only ever taken by the walk
 //! that names its position, its rows and its ids, so no walk sees another's.
@@ -76,6 +81,8 @@ pub(super) struct Ahead {
     table: Option<(RowFormat, RowStage)>,
     words: PinnedStage<u32>,
     values: PinnedStage<f32>,
+    /// Whether a walk's sites are read before its first launch: not beside host experts.
+    early: bool,
 }
 
 /// A run of a walk's rows that are all ids' embeddings or all a media span's.
@@ -87,9 +94,15 @@ struct Run {
 }
 
 impl Ahead {
-    /// The stages of walks of `cfg` over `host`'s file. Refused by name: an embedding or a table of
-    /// a type the card decodes no rows of. Load-time only.
-    pub(super) fn new(gpu: &Gpu, host: &HostIn, cfg: &Cfg, n: usize) -> Result<Ahead, GpuError> {
+    /// The stages of walks of `cfg` over `host`'s file, rows of width `n`; `early`, whether a walk's
+    /// sites are read before its first launch. Refused by name: an embedding or a table of a type
+    /// the card decodes no rows of. Load-time only.
+    pub(super) fn new(
+        gpu: &Gpu,
+        host: &HostIn,
+        cfg: &Cfg,
+        (n, early): (usize, bool),
+    ) -> Result<Ahead, GpuError> {
         let stream = gpu.stream();
         let format = |ty: GgmlType| {
             RowFormat::of(ty, || {
@@ -119,6 +132,7 @@ impl Ahead {
             table,
             words: PinnedStage::new(gpu.context(), words(cfg))?,
             values: PinnedStage::new(gpu.context(), values(cfg.cap, host.cols))?,
+            early,
         })
     }
 
@@ -135,7 +149,7 @@ impl Ahead {
             + size_of::<f32>() * self.values.len()
     }
 
-    /// The walk of `toks` at `pos0` staged behind what `stream` holds: its engram reads started, the
+    /// The walk of `toks` at `pos0` staged behind what `stream` holds: its engram rows named, the
     /// embedding rows in the first stream buffer, and every row's position, live key count, rope
     /// rows and mask. A position `media` holds a row for takes that row in place of its id's
     /// embedding and enters the engram hash as no token, as the reference's embedding input does.
@@ -162,8 +176,8 @@ impl Ahead {
         self.words(host, p, stream, (toks.len(), pos0))
     }
 
-    /// Every token's hash over the history ([`HostRows::hash`]), and each site's rows read ahead in
-    /// site order ([`HostRows::read_ahead`]).
+    /// Every token's hash over the history ([`HostRows::hash`]), and on a load that reads early each
+    /// site's rows read ahead in site order ([`HostRows::read_ahead`]).
     fn reads(
         &self,
         host: &mut HostIn,
@@ -177,7 +191,11 @@ impl Ahead {
         let (cols, sites) = (p.cols, p.buf.e_rows.len());
         let h = &mut p.host;
         h.hash((hash, hist), (toks, pos0), media, (sites, cols))?;
-        h.read_ahead(&mut table.read, (toks.len(), pos0), cols)
+        if self.early {
+            h.read_ahead(&mut table.read, (toks.len(), pos0), cols)
+        } else {
+            Ok(())
+        }
     }
 
     /// The embedding rows as the file holds them (or a media span's), decoded on the card into the

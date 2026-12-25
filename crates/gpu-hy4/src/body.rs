@@ -913,7 +913,7 @@ impl Body {
     }
 
     /// The reads of the engram table's rows held ahead for a prompt call: what a call that stopped
-    /// left, and none after a reset.
+    /// left, none after a reset, and never one on a load with experts on the host.
     #[must_use]
     pub fn rows_read_ahead(&self) -> usize {
         self.host.table.as_ref().map_or(0, |t| t.read.held())

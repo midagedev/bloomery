@@ -532,7 +532,8 @@ impl PlacedPass {
         }
         let cfg = pass_cfg(shape)?;
         let prompt = Prompt::new(gpu, w, body, cfg)?;
-        let ahead = Ahead::new(gpu, &body.host, &cfg, body.sh.hidden)?;
+        let early = side.hosted_set().is_empty();
+        let ahead = Ahead::new(gpu, &body.host, &cfg, (body.sh.hidden, early))?;
         let stream = gpu.stream();
         let later = (1..shape.units)
             .map(|_| UnitRows::like(stream, &prompt.buf))

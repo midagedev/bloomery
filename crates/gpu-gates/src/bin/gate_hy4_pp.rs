@@ -72,11 +72,13 @@
 //!   (`batch_cols`), its picks the card's and the host file's (`picks` = `card` + `file`, none
 //!   streamed), and the same ids stepped leave the batch counters where they were.
 //! - `placed_refusal_leaves_no_rows`: a prompt of other ids refused in its second walk, by an id
-//!   past the vocabulary, after that walk's engram reads began, and a reset: the refusal leaves
-//!   reads held ahead, the reset none, and the next prompt and its [`CONT_STEPS`] steps are those of
-//!   the same prompt before the refusal within [`SINGLE_BAND`]. The count is read before the next
-//!   prompt, which drops the held reads itself: FAIL-first, a reset that leaves the reader as it
-//!   stands answers the same rows and is red by the count alone.
+//!   past the vocabulary, after that walk's engram rows were named, and a reset: the refusal leaves
+//!   reads held ahead on a load whose card holds every expert and none on a load with experts on
+//!   the host, which reads no site early, the reset leaves none on either, and the next prompt and
+//!   its [`CONT_STEPS`] steps are those of the same prompt before the refusal within
+//!   [`SINGLE_BAND`]. Run on both loads. The count is read before the next prompt, which drops the
+//!   held reads itself: FAIL-first, a reset that leaves the reader as it stands answers the same
+//!   rows and is red by the count alone, and so is a load that reads early beside host experts.
 //! - `placed_pass_is_reserved`: the load's resident bytes stand inside the plan's terms with the
 //!   pass's bytes as the prompt reserve, the page-locked bytes its stages made are the ones the plan
 //!   counts, and a plan that reserves none refuses the load by name.
@@ -357,15 +359,19 @@ mod gate {
             .err()
             .map_or_else(|| "accepted".to_string(), |e| e.to_string());
         let named = refusal.contains("past the embedding's rows");
-        let left = pm.body(NAME)?.rows_read_ahead();
+        let (hosted, left) = {
+            let body = pm.body(NAME)?;
+            (body.hosted_layers(), body.rows_read_ahead())
+        };
         pm.reset()?;
         let kept = pm.body(NAME)?.rows_read_ahead();
         let first = prompt_placed(pm, &ids)?;
         let (got, after) = continuation(pm, first, Some(&feed))?;
         let (w, at) = worst(&after, &before);
-        let held = named && left > 0 && kept == 0 && got == feed && w <= SINGLE_BAND;
+        let early = (left > 0) == (hosted == 0);
+        let held = named && early && kept == 0 && got == feed && w <= SINGLE_BAND;
         println!(
-            "{CLAUSE} ids={PLACED_IDS} refusal=\"{refusal}\" reads_held={left} \
+            "{CLAUSE} ids={PLACED_IDS} hosted_layers={hosted} refusal=\"{refusal}\" reads_held={left} \
              after_reset={kept} ids_equal={} \
              worst_logits_rel={w:.3e} (step {at}) band={SINGLE_BAND:.1e} {}",
             got == feed,
@@ -1179,16 +1185,15 @@ mod gate {
             .map(|_| ())
             .map_err(|e| e.to_string()),
         );
-        let walk = |(inputs, ctx): (&PlanInputs, usize),
-                    shape: PassShape,
-                    (ids, feed): (&[u32], Option<&[u32]>)|
-         -> Result<(Vec<u32>, Vec<Vec<f32>>), GateError> {
+        let open = |(inputs, ctx): (&PlanInputs, usize),
+                    shape: PassShape|
+         -> Result<GpuModel<Body>, GateError> {
             let plan = inputs.plan(
                 machine,
                 u64::try_from(ctx)?,
                 &model::placement::PlanLevers::default(),
             )?;
-            let mut m = Body::open_placed_with(
+            let m = Body::open_placed_with(
                 open_split(Arch::Hy4, RECIPE)?,
                 (&plan, inputs),
                 0,
@@ -1209,6 +1214,13 @@ mod gate {
                 )
                 .into());
             }
+            Ok(m)
+        };
+        let walk = |load: (&PlanInputs, usize),
+                    shape: PassShape,
+                    (ids, feed): (&[u32], Option<&[u32]>)|
+         -> Result<(Vec<u32>, Vec<Vec<f32>>), GateError> {
+            let mut m = open(load, shape)?;
             m.reset()?;
             let first = prompt_placed(&mut m, ids)?;
             continuation(&mut m, first, feed)
@@ -1255,6 +1267,8 @@ mod gate {
                 );
             }
         }
+        let mut m = open((&whole, ctx), WHOLE_SHAPE)?;
+        ok &= placed_refusal_leaves_no_rows(&mut m, e)?;
         Ok(ok)
     }
 
