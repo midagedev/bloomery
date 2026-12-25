@@ -83,6 +83,7 @@ fn pool(r: &LeverSpec) -> bool {
         || r.name == WORD_OPS
         || r.name == OVERLAP
         || r.name == PROMPT_ATTENTION
+        || r.name == PROMPT_LAST
 }
 
 /// The Direct rows `by` reads.
@@ -795,6 +796,7 @@ fn accessors_read_their_rows() {
             WORD_OPS,
             OVERLAP,
             PROMPT_ATTENTION,
+            PROMPT_LAST,
             PIN_MAIN,
             DRAFT,
             MTP_HEAD_ROWS,
@@ -3379,12 +3381,12 @@ fn overlap_is_on_unless_told_off() {
     assert!(read(&env(&[(OVERLAP, "off")]), NO_LEVER).is_ok());
 }
 
-/// The prompt attention's reading ([`Scope::PromptAttention`]): unset is the registry's word, both words parse to
+/// The prompt attention's reading ([`Scope::PromptPass`]): unset is the registry's word, both words parse to
 /// themselves, anything else is refused by name, and every binary's `main` acts on it.
 #[test]
 fn prompt_attention_reads_its_words() {
     let of = |pairs: &[(&str, &str)]| {
-        read(&env(pairs), Scope::PromptAttention).map(|l| prompt_attention_of(&l))
+        read(&env(pairs), Scope::PromptPass).map(|l| prompt_attention_of(&l))
     };
     assert_eq!(of(&[]).unwrap().word(), PROMPT_ATTENTION_UNSET);
     for want in [PromptAttention::Segments, PromptAttention::Rows] {
@@ -3393,6 +3395,21 @@ fn prompt_attention_reads_its_words() {
     let e = of(&[(PROMPT_ATTENTION, "fast")]).expect_err("a word the row does not take");
     assert!(e.to_string().contains(PROMPT_ATTENTION), "{e}");
     assert!(read(&env(&[(PROMPT_ATTENTION, "rows")]), NO_LEVER).is_ok());
+}
+
+/// The prompt's last id's reading ([`Scope::PromptPass`]): unset is the registry's word, both words parse to
+/// themselves, anything else is refused by name, and every binary's `main` acts on it.
+#[test]
+fn prompt_last_reads_its_words() {
+    let of =
+        |pairs: &[(&str, &str)]| read(&env(pairs), Scope::PromptPass).map(|l| prompt_last_of(&l));
+    assert_eq!(of(&[]).unwrap().word(), PROMPT_LAST_UNSET);
+    for want in [PromptLast::Pass, PromptLast::Step] {
+        assert_eq!(of(&[(PROMPT_LAST, want.word())]).unwrap(), want);
+    }
+    let e = of(&[(PROMPT_LAST, "off")]).expect_err("a word the row does not take");
+    assert!(e.to_string().contains(PROMPT_LAST), "{e}");
+    assert!(read(&env(&[(PROMPT_LAST, "step")]), NO_LEVER).is_ok());
 }
 
 /// The residency machine's lend ([`Scope::NodeLend`]): unset is its own state

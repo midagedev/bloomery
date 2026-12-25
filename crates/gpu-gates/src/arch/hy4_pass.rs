@@ -87,9 +87,10 @@ pub fn pick(
     attempt: &dyn Fn(&PlanInputs, &Machine) -> Result<(), PlaceError>,
 ) -> Result<Result<Picked, NoShape>, GateError> {
     let attention = bloomery_levers::prompt_attention()?;
+    let last = bloomery_levers::prompt_last()?;
     let (mut wider, mut given_up) = (None, None);
     let shapes = whole_shapes(machine.unified().is_some());
-    for shape in shapes.map(|s| s.attending(attention)) {
+    for shape in shapes.map(|s| s.attending(attention).ending(last)) {
         let whole = inputs_for(inputs, ctx, shape)?.card_whole();
         let refused = match attempt(&whole, machine) {
             Ok(()) => {

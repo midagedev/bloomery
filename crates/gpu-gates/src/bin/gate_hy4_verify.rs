@@ -27,8 +27,9 @@
 //! - `a_window_ends_the_context`: `verify_is_steps` at the widest pass whose last row takes the
 //!   context's last position; then one row more is refused by name, by a step, by a verify and by the
 //!   draft's fit.
-//! - `a_cut_after_windows`: windows with refused rows, then a cut to the prompt's checkpoint: the
-//!   steps after it and the stores are the prompt's own.
+//! - `a_cut_after_windows`: windows with refused rows, then a cut to the prompt's checkpoint, one id
+//!   before its end, and that id again: its argmax, the steps after it and the stores are the
+//!   prompt's own. From a checkpoint at a pool's end and from one inside a pool.
 //! - `a_swap_keeps_the_waiting_verify`: the session refuses a change of slot by name while a verify
 //!   waits. The model under it takes one: another slot's prompt and steps, then back: the first slot
 //!   holds every row of its verify and steps on as the steps do, the other slot what its own prompt
@@ -644,13 +645,18 @@ mod gate {
             s.commit(kept)?;
         }
         let at = s.model().pos();
-        s.cut(u32::try_from(c.prompt.len())?)?;
-        let got = greedy(s, first, AFTER)?;
+        // The closing call's checkpoint stands before its last id, which a call of one row runs again.
+        let last = c.prompt.len() - 1;
+        s.cut(u32::try_from(last)?)?;
+        let again = s
+            .prompt_call(&c.prompt[last..], CallEnd::Argmax)?
+            .ok_or("the last id's call left no argmax")?;
+        let got = greedy(s, again, AFTER)?;
         let left = differs(&got.stores, &want.stores);
         let off = row_off((&got.ids, &got.logits), (&want.ids, &want.logits));
-        let ok = left.is_empty() && off.is_none();
+        let ok = left.is_empty() && off.is_none() && again == first;
         println!(
-            "a_cut_after_windows start={}: from position {at} back to the prompt's end, {AFTER} steps \
+            "a_cut_after_windows start={}: from position {at} back to the prompt's checkpoint, {AFTER} steps \
              that part at {off:?}, stores that part [{}] {}",
             c.prompt.len(),
             left.join(", "),
@@ -1080,6 +1086,10 @@ mod gate {
         ok &= a_window_crosses_a_page(&mut s, &ids)?;
         ok &= a_window_ends_the_context(&mut s, &ids)?;
         ok &= a_cut_after_windows(&mut s, &cs[0])?;
+        // Every start is one past a pool's end, so its checkpoint, one id back, holds no row of an
+        // open pool. Two ids more and it holds two: the cut has the index rings to bring back.
+        let inside = cases(&mut s, &ids, &[("open pool", cs[0].prompt.len() + 2)])?;
+        ok &= a_cut_after_windows(&mut s, &inside[0])?;
         ok &= a_waiting_verify_is_dropped(&mut s, &cs[0])?;
         ok &= lookup_is_undrafted(&mut s, &cs[0])?;
         s.reset()?;

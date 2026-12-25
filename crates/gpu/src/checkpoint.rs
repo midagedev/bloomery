@@ -74,6 +74,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cuda_core::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer, sys};
+use runtime::prompt::fold_marks;
 use runtime::seqstate::{self, Cut, Floors, Kept, Ledger, Price, Stats, Take, Why};
 
 use crate::graph::cu;
@@ -1462,30 +1463,108 @@ pub fn prompt_marked<B: Marked>(
     mut feed: impl FnMut(&mut GpuModel<B>, &[u32]) -> Result<u32, GpuError>,
 ) -> Result<u32, GpuError> {
     const CALL: &str = "checkpoint::prompt_marked";
-    if ids.is_empty() {
-        return Err(GpuError::shape(CALL, "a prompt of no id"));
-    }
-    let from = model.pos();
-    let to = u32::try_from(ids.len())
-        .ok()
-        .and_then(|n| from.checked_add(n))
-        .ok_or_else(|| GpuError::shape(CALL, "ids past u32"))?;
+    let (from, to) = call_span(model, ids, CALL)?;
     let (_, _, body) = model.body_parts(CALL)?;
     body.call(from);
     let marks = body.marks(from, to);
-    let mut token = None;
-    let mut at = from;
-    for mark in marks {
-        if mark > at {
-            let seg = &ids[(at - from) as usize..(mark - from) as usize];
-            token = Some(feed(model, seg)?);
-            at = mark;
+    let (_, token) = walk_marks(model, ids, &marks, &mut feed, CALL)?;
+    token.ok_or_else(|| GpuError::shape(CALL, "a prompt that read no token"))
+}
+
+/// The positions a call of `ids` runs from and to. Refused by name: no id, ids past `u32`.
+fn call_span<B: Marked>(
+    model: &GpuModel<B>,
+    ids: &[u32],
+    call: &'static str,
+) -> Result<(u32, u32), GpuError> {
+    if ids.is_empty() {
+        return Err(GpuError::shape(call, "a prompt of no id"));
+    }
+    let from = model.pos();
+    u32::try_from(ids.len())
+        .ok()
+        .and_then(|n| from.checked_add(n))
+        .map(|to| (from, to))
+        .ok_or_else(|| GpuError::shape(call, "ids past u32"))
+}
+
+/// `ids` from the model's position through `feed` up to the last of `marks`, a checkpoint taken at
+/// each: the ids run, and the argmax after the last of them (`None` where every mark is the call's
+/// start).
+fn walk_marks<B: Marked>(
+    model: &mut GpuModel<B>,
+    ids: &[u32],
+    marks: &[u32],
+    feed: &mut impl FnMut(&mut GpuModel<B>, &[u32]) -> Result<u32, GpuError>,
+    call: &'static str,
+) -> Result<(usize, Option<u32>), GpuError> {
+    let from = model.pos();
+    let (mut ran, mut token) = (0, None);
+    for &mark in marks {
+        let end = (mark - from) as usize;
+        if end > ran {
+            token = Some(feed(model, &ids[ran..end])?);
+            ran = end;
         }
         let pos = model.pos();
-        let (gpu, _, body) = model.body_parts(CALL)?;
+        let (gpu, _, body) = model.body_parts(call)?;
         body.checkpoint(gpu, pos)?;
     }
-    token.ok_or_else(|| GpuError::shape(CALL, "a prompt that read no token"))
+    Ok((ran, token))
+}
+
+/// A body whose prompt call may close ([`runtime::prompt::CallEnd::Close`]): the last id runs in
+/// the call's last segment, and the call's end mark, one id before it, is taken after the segment.
+/// The stores it copies must still hold the state of that position then: a ring by position does
+/// when the slot the last id takes held a row no later position's window reads.
+pub trait Closing: Marked {
+    /// What the state one id before the call's end holds beside the stores and the last id moves.
+    type Behind;
+
+    /// [`Closing::Behind`] as `ids`, from the position the body stands at, will leave it; read
+    /// before they run.
+    fn behind(&self, ids: &[u32]) -> Result<Self::Behind, GpuError>;
+
+    /// A checkpoint at `pos`, one id before the position the stores stand at, with `behind`.
+    /// Refused by name when the stores hold another position.
+    fn checkpoint_behind(
+        &mut self,
+        gpu: &Gpu,
+        pos: u32,
+        behind: Self::Behind,
+    ) -> Result<Take, GpuError>;
+}
+
+/// [`prompt_marked`] of a closing call: the checkpoints of the call less its last id, and that id
+/// run in the last segment, so a later request keeps of the call what it keeps of that call and a
+/// step. A call of one id is that id's segment alone, after the mark at its start: a prompt asked
+/// again, of which every id but the last is kept, runs its last id through `feed` as the first time.
+/// Refused by name: no id, ids past `u32`.
+pub fn prompt_closing<B: Closing>(
+    model: &mut GpuModel<B>,
+    ids: &[u32],
+    mut feed: impl FnMut(&mut GpuModel<B>, &[u32]) -> Result<u32, GpuError>,
+) -> Result<u32, GpuError> {
+    const CALL: &str = "checkpoint::prompt_closing";
+    let (from, to) = call_span(model, ids, CALL)?;
+    let (_, _, body) = model.body_parts(CALL)?;
+    body.call(from);
+    let marks = body.marks(from, to - 1);
+    let Some(inner) = fold_marks(from, ids.len(), &marks) else {
+        // No row before the last id: the call's end mark is its start.
+        if from > 0 {
+            let (gpu, _, body) = model.body_parts(CALL)?;
+            body.checkpoint(gpu, from)?;
+        }
+        return feed(model, ids);
+    };
+    let (ran, _) = walk_marks(model, ids, inner, &mut feed, CALL)?;
+    let seg = &ids[ran..];
+    let behind = model.body(CALL)?.behind(&seg[..seg.len() - 1])?;
+    let token = feed(model, seg)?;
+    let (gpu, _, body) = model.body_parts(CALL)?;
+    body.checkpoint_behind(gpu, to - 1, behind)?;
+    Ok(token)
 }
 
 impl Drop for Checkpoints {

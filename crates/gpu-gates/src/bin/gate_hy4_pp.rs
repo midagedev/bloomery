@@ -79,6 +79,15 @@
 //!   [`SINGLE_BAND`]. Run on both loads. The count is read before the next prompt, which drops the
 //!   held reads itself: FAIL-first, a reset that leaves the reader as it stands answers the same
 //!   rows and is red by the count alone, and so is a load that reads early beside host experts.
+//! - `closing_row_is_the_step`: a closing call (`runtime::prompt::CallEnd::Close`: the prompt's last
+//!   id the pass's last row) on the five sets and on [`LONG`] ids, which cross the index ring. The
+//!   row it hands over is the row of the same id walked alone after the ids before it, within
+//!   [`SINGLE_BAND`]. The checkpoint it leaves stands one id before its end: a cut there and the
+//!   last id again, as a closing call of its own and as a step, give the rows a call of the ids
+//!   before it and that id give, within [`SINGLE_BAND`]. Against the step's own row it is held as
+//!   every pass row is: each block of the closing walk run alone by the decode chain at the last row
+//!   within [`ATTN_BAND`], [`FFN_BAND`] and [`ENGRAM_BAND`] (clauses `closing_attention_is_decode`,
+//!   `closing_ffn_is_decode`, `closing_engram_is_decode`), and the free chain's distance is printed.
 //! - `placed_pass_is_reserved`: the load's resident bytes stand inside the plan's terms with the
 //!   pass's bytes as the prompt reserve, the page-locked bytes its stages made are the ones the plan
 //!   counts, and a plan that reserves none refuses the load by name.
@@ -117,7 +126,8 @@
 //! - `whole_pass_is_the_narrow_one`: a load whose card holds every routed expert walks the ids of
 //!   each of [`WHOLES`] in units of its shape, and its logits and [`CONT_STEPS`] fed steps are
 //!   those of the same load in units of the host union's columns within [`CHUNK_BAND`], in both of
-//!   [`ATTENTIONS`]; [`WIDE_SHAPE`]'s are [`WHOLE_SHAPE`]'s bit for bit, in both; each pass's row buffers the bytes the plan counts for its word; a plan and
+//!   [`ATTENTIONS`], the narrow load's shape under `BLOOMERY_PROMPT_LAST`'s `step`, which closes no
+//!   call, and the wide one's under `pass`, which closes them; [`WIDE_SHAPE`]'s are [`WHOLE_SHAPE`]'s bit for bit, in both; each pass's row buffers the bytes the plan counts for its word; a plan and
 //!   a load that leave experts on the host refuse the wide unit by name.
 //! - `wide_unit_yields_to_the_experts`: plans only, no load. The seat's pick (`hy4_pass::pick`)
 //!   takes [`WIDE_SHAPE`] on a machine whose card shares the host's memory and [`WHOLE_SHAPE`] on
@@ -187,12 +197,13 @@ mod gate {
         Body, PASS_ROWS, PassShape, SHAPES, TAP_STAGES, WHOLE_SHAPE, WIDE_SHAPE, pass_terms,
         prompt, prompt_placed,
     };
-    use bloomery_levers::PromptAttention;
+    use bloomery_levers::{PromptAttention, PromptLast};
     use model::arch::Arch;
     use model::arch::hy4::place::PlanInputs;
     use model::placement::{UnifiedPool, workstation};
     use refset::arch::hy4::fixture::{self, A, B, C, D, E};
     use refset::arch::prompt_tables;
+    use runtime::prompt::CallEnd;
 
     /// The gate's name: the recipe's and the refusals'.
     const NAME: &str = "gate_hy4_pp";
@@ -337,6 +348,78 @@ mod gate {
         populate: true,
         ..HOST_CFG
     };
+
+    /// `ids` from a reset model as one closing call: its argmax. Refused by name where the call does
+    /// not fold.
+    fn closed(pm: &mut GpuModel<Body>, ids: &[u32]) -> Result<u32, GateError> {
+        pm.reset()?;
+        if !<Body as app::Prompt>::closes(pm, ids.len())? {
+            return Err(format!("{NAME}: a call of {} ids does not close", ids.len()).into());
+        }
+        <Body as app::Prompt>::prompt_call(pm, ids, CallEnd::Close)?
+            .ok_or_else(|| "the closing call left no argmax".into())
+    }
+
+    /// Clause `closing_row_is_the_step` (the module header) of the prompt `name`: `pm` a placed load.
+    fn closing_row_is_the_step(
+        pm: &mut GpuModel<Body>,
+        name: &str,
+        ids: &[u32],
+    ) -> Result<bool, GateError> {
+        const CLAUSE: &str = "closing_row_is_the_step";
+        if !tier::run_clause(&format!("{CLAUSE} set={name}"), Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let (&last, before) = ids.split_last().ok_or("a set of no id")?;
+        let end = u32::try_from(before.len())?;
+        let token = closed(pm, ids)?;
+        let row = pm.logits()?;
+        // The ids before the last as a call, then the last: walked alone, and as a step.
+        let mut after = |step: bool| -> Result<(u32, Vec<f32>), GateError> {
+            pm.reset()?;
+            prompt_placed(pm, before)?;
+            let token = if step {
+                pm.step(&[last])?
+            } else {
+                prompt_placed(pm, &[last])?
+            };
+            Ok((token, pm.logits()?))
+        };
+        let (walked, stepped) = (after(false)?, after(true)?);
+        // The same from the checkpoint a closing call leaves.
+        let mut resumed = |step: bool| -> Result<(u32, Vec<f32>), GateError> {
+            closed(pm, ids)?;
+            let kept = <Body as app::Keep>::kept(pm, end).at;
+            if kept != end {
+                return Err(format!("{CLAUSE}: a cut to {end} keeps {kept}").into());
+            }
+            <Body as app::Keep>::cut(pm, end)?;
+            let token = if step {
+                pm.step(&[last])?
+            } else {
+                <Body as app::Prompt>::prompt_call(pm, &[last], CallEnd::Close)?
+                    .ok_or("the last id's closing call left no argmax")?
+            };
+            Ok((token, pm.logits()?))
+        };
+        let (rewalked, restepped) = (resumed(false)?, resumed(true)?);
+        let single = rel(&row, &walked.1);
+        let kept = [rel(&rewalked.1, &walked.1), rel(&restepped.1, &stepped.1)];
+        let tokens = token == walked.0 && rewalked.0 == walked.0 && restepped.0 == stepped.0;
+        let held = tokens && single <= SINGLE_BAND && kept.iter().all(|&r| r <= SINGLE_BAND);
+        println!(
+            "{CLAUSE} set={name} ids={} closing vs the id walked alone={single:.3e} resumed \
+             walk={:.3e} resumed step={:.3e} band={SINGLE_BAND:.1e} tokens_equal={tokens} | free \
+             chain vs the step: logits_rel={:.3e} top1 closing={token} step={} {}",
+            ids.len(),
+            kept[0],
+            kept[1],
+            rel(&row, &stepped.1),
+            stepped.0,
+            verdict(held)
+        );
+        Ok(held)
+    }
 
     /// Clause `placed_refusal_leaves_no_rows` (the module header): `pm` a placed load, `e` set `e`'s
     /// ids.
@@ -1023,6 +1106,23 @@ mod gate {
                 }),
             )?;
         }
+        for (name, ids) in sets {
+            ok &= forced_is_decode(
+                m,
+                name,
+                ids,
+                ("closing", &mut |_m, ids| {
+                    closed(&mut pm, ids)?;
+                    let pass = pm
+                        .body(NAME)?
+                        .pass()
+                        .ok_or("the placed load carries its pass")?;
+                    Ok(pass.taps(pm.gpu().stream(), ids.len())?)
+                }),
+            )?;
+            ok &= closing_row_is_the_step(&mut pm, name, ids)?;
+        }
+        ok &= closing_row_is_the_step(&mut pm, "long", &repeated(e, LONG))?;
         ok &= placed_pass_is_census(&mut pm, e, hosted)?;
         ok &= placed_refusal_leaves_no_rows(&mut pm, e)?;
         ok &= placed_pass_is_reserved(&pm, (&plan, &pass_inputs), (inputs, machine, &levers))?;
@@ -1214,6 +1314,14 @@ mod gate {
                 )
                 .into());
             }
+            let closes = <Body as app::Prompt>::closes(&m, ids.len())?;
+            if closes != (shape.last == PromptLast::Pass) {
+                return Err(format!(
+                    "{CLAUSE}: a pass whose last id runs by the word {} closes a call: {closes}",
+                    shape.last.word()
+                )
+                .into());
+            }
             Ok(m)
         };
         let walk = |load: (&PlanInputs, usize),
@@ -1229,7 +1337,7 @@ mod gate {
             let (ids, ctx) = (repeated(e, n), usize::try_from(ctx)?);
             for attention in ATTENTIONS {
                 // The narrow walk runs the same word: the two words' logits differ by their rounding.
-                let narrow_shape = SHAPES[0].attending(attention);
+                let narrow_shape = SHAPES[0].attending(attention).ending(PromptLast::Step);
                 let narrow = hy4_pass::inputs_for(inputs, ctx, narrow_shape)?;
                 let (feed, a) = walk((&narrow, ctx), narrow_shape, (&ids, None))?;
                 let shape = wide.attending(attention);
@@ -1721,13 +1829,15 @@ mod gate {
     ///   reads.
     /// - `pass <model> <ids> <out> <n>...`: the logits row after the prompt batch over each `n` ids, one
     ///   after another in `<out>`, a prompt's counts together.
+    /// - `step <model> <ids> <out> <n>...`: the same rows from the batch over the ids before the last and
+    ///   a decode step of it.
     /// - `exact <model> <ids> <out> <n>...`: the same rows with every attention launch answered by the
     ///   host's f32 products ([`hy4_rows::exact`]).
     /// - `chain <model> <ids> <out> <n>...`: the same rows from the decode chain, one id a step, the
     ///   counts ascending.
     pub fn lab(args: &[String]) -> Result<(), GateError> {
         const USAGE: &str =
-            "--lab rows|pass|exact|chain <model> <ids>:<first>[,<first>...] <out> <n>...";
+            "--lab rows|pass|step|exact|chain <model> <ids>:<first>[,<first>...] <out> <n>...";
         let [mode, model, ids, out, rest @ ..] = args else {
             return Err(USAGE.into());
         };
@@ -1813,7 +1923,7 @@ mod gate {
                 }
                 println!("lab: greedy id after {} ids: {token}", ids.len());
             }
-            "pass" | "exact" | "chain" => {
+            "pass" | "step" | "exact" | "chain" => {
                 let mut rows = Vec::new();
                 let mut p = (mode != "chain").then(|| batch(&mut m)).transpose()?;
                 if let (Some(p), "exact") = (p.as_mut(), mode.as_str()) {
@@ -1825,6 +1935,12 @@ mod gate {
                     for n in rest {
                         let n: usize = n.parse()?;
                         let token = match p.as_mut() {
+                            Some(p) if mode == "step" => {
+                                let (last, before) =
+                                    ids[..n].split_last().ok_or("a row of no id")?;
+                                batch_prompt(&mut m, p, before)?;
+                                m.step(&[*last])?
+                            }
                             Some(p) => batch_prompt(&mut m, p, &ids[..n])?,
                             None => {
                                 let mut token = 0;

@@ -64,7 +64,7 @@ use bloomery_gpu::routed_block::{RouteIn, RoutedRows, RouterEntry};
 use bloomery_gpu::site::WideForms;
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
-use bloomery_levers::PromptAttention;
+use bloomery_levers::{PromptAttention, PromptLast};
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::arch::hy4::hparams::Hparams;
 use model::arch::hy4::names::{self, Sub};
@@ -122,6 +122,8 @@ pub struct PassShape {
     pub units: usize,
     /// How a chunk's latent attention runs.
     pub attention: PromptAttention,
+    /// Where a prompt's last id runs: a row of the pass, or a step of its own after it.
+    pub last: PromptLast,
 }
 
 impl PassShape {
@@ -133,6 +135,7 @@ impl PassShape {
             q_rows: if rows < Q_PLACED { rows } else { Q_PLACED },
             units: 1,
             attention: PromptAttention::Segments,
+            last: PromptLast::Pass,
         }
     }
 
@@ -153,6 +156,7 @@ impl PassShape {
             q_rows: Q_MAX,
             units,
             attention: PromptAttention::Rows,
+            last: PromptLast::Pass,
         }
     }
 
@@ -170,6 +174,12 @@ impl PassShape {
             attention,
             ..self
         }
+    }
+
+    /// The shape with a prompt's last id run as `last`. Its buffers are the same.
+    #[must_use]
+    pub const fn ending(self, last: PromptLast) -> PassShape {
+        PassShape { last, ..self }
     }
 
     /// The rows a walk of the shape holds: its units' rows.
@@ -237,6 +247,8 @@ fn pass_cfg(shape: PassShape) -> Result<Cfg, GpuError> {
         q_rows,
         units,
         attention,
+        // No buffer depends on it.
+        last: _,
     } = shape;
     if !(1..=WHOLE_ROWS).contains(&rows) {
         return Err(GpuError::shape(

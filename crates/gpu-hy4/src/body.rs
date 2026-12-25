@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use bloomery_gpu::arch::hybrid::{Acts, GqaCx, Site};
 use bloomery_gpu::card_leg::{CardLeg, LegBufs, LegShape, LegStacks};
-use bloomery_gpu::checkpoint::{Checkpoints, Marked};
+use bloomery_gpu::checkpoint::{Checkpoints, Closing, Marked};
 use bloomery_gpu::dspark::w4a16::{RowInto, bf16_round};
 use bloomery_gpu::engram_delta::EngramDeltaKernels;
 use bloomery_gpu::flash::{FlashKernels, partials_ms_len, partials_v_len, window_partials_lens};
@@ -1674,16 +1674,21 @@ impl Body {
     pub fn checkpoint(&mut self, gpu: &Gpu, pos: u32) -> Result<Take, GpuError> {
         self.held_at(pos)?;
         self.apply_cut(gpu.stream())?;
-        let Body {
-            stores, ckpt, host, ..
-        } = self;
+        let hist = self.host.hash.as_ref().map(|(_, hist)| hist.clone());
+        self.copy_rings(gpu, pos, hist)
+    }
+
+    /// The rings copied to a host slot as the checkpoint at `pos`, `hist` the engram history there;
+    /// nothing where one stands.
+    fn copy_rings(&mut self, gpu: &Gpu, pos: u32, hist: Option<History>) -> Result<Take, GpuError> {
+        let Body { stores, ckpt, .. } = self;
         let mut lent = copied(stores)?;
         let mut rings: Vec<&mut DeviceBuffer<f32>> = lent.iter_mut().map(|w| &mut **w).collect();
         let take = ckpt.copies.take(gpu.stream(), pos, &mut rings)?;
         if matches!(take, Take::Copy { .. })
-            && let Some((_, hist)) = host.hash.as_ref()
+            && let Some(hist) = hist
         {
-            ckpt.hists.push((pos, hist.clone()));
+            ckpt.hists.push((pos, hist));
         }
         ckpt.prune();
         Ok(take)
@@ -1793,6 +1798,45 @@ impl Marked for Body {
 
     fn checkpoint(&mut self, gpu: &Gpu, pos: u32) -> Result<Take, GpuError> {
         Body::checkpoint(self, gpu, pos)
+    }
+}
+
+/// The last id of a closing call writes one slot of each ring, position `p`'s own. A window layer's
+/// ring of `W` rows held `p - W` there, and the next read at `p` takes `p - W + 1 ..= p`; the index
+/// ring is longer than the open pool. So the rings still hold position `p`, and the engram history
+/// alone has moved on.
+impl Closing for Body {
+    type Behind = Option<History>;
+
+    fn behind(&self, ids: &[u32]) -> Result<Option<History>, GpuError> {
+        Ok(self.host.hash.as_ref().map(|(_, hist)| {
+            let mut hist = hist.clone();
+            for &id in ids {
+                hist.push(id);
+            }
+            hist
+        }))
+    }
+
+    fn checkpoint_behind(
+        &mut self,
+        gpu: &Gpu,
+        pos: u32,
+        behind: Option<History>,
+    ) -> Result<Take, GpuError> {
+        self.held_at(pos + 1)?;
+        if let Some(hist) = &behind
+            && hist.next_pos() != u64::from(pos)
+        {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "a checkpoint at position {pos} with the engram history of position {}",
+                    hist.next_pos()
+                ),
+            ));
+        }
+        self.copy_rings(gpu, pos, behind)
     }
 }
 
