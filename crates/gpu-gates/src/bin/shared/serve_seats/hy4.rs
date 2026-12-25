@@ -273,6 +273,8 @@ impl Family for Hy4 {
     /// Hy4.1-flash's DFly2.1 checkpoint ([`HeldDraft`]).
     const BLOCK_DRAFT: bool = true;
     const BLOCK_DRAFT_UNSET: bool = true;
+    const BLOCK_DRAFT_FILES: &'static str = "Hy4.1-flash's is config.json and model-00132-of-00132.safetensors \
+         of tencent/Hy4.1-flash, in a folder Hy4.1-flash-DFly2.1 beside the model file";
 
     /// The DFly2.1 folders beside the model file ([`dfly_set::BESIDE`]).
     fn block_drafts_beside(split: &Split) -> Vec<PathBuf> {

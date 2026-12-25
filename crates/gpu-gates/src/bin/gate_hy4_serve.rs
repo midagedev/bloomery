@@ -91,7 +91,7 @@
 //! - `a draft the seat does not run is refused by name`: two slots under either draft, the word `mtp`,
 //!   `--draft-model` beside `BLOOMERY_DRAFT=lookup`, a draft whose file holds zeros, by the flag and by
 //!   the word `dspark`, the word with no draft beside the model, with the draft of Hy4.1-flash beside a
-//!   file whose name is Hy4-flash's, and on a card with room for the model alone. The last three with
+//!   file whose name is Hy4-flash's, and on a card with room for the model alone. The last four with
 //!   nothing named listen, run plain and say why; the pair of the names drafts under a warning where the
 //!   flag names it. So do two slots with a width set for the draft, and a card where the draft leaves
 //!   the step its room and the prompt pass none, `--prefill pass` or not; there a draft asked for stays and
@@ -626,6 +626,13 @@ mod gate {
             "1",
             &[(draft, "dspark")],
             "no draft lies beside the model",
+        )?;
+        good &= names_its_draft(
+            c,
+            (dir, "unset-nothing"),
+            (Beside::Nothing, ("1", None)),
+            (off, "Hy4.1-flash-DFly2.1 beside the model file"),
+            false,
         )?;
         let unfilled = unfilled(dir, folder)?;
         good &= refused(
