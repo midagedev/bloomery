@@ -447,12 +447,27 @@ fn tag_of(name: &str) -> String {
     base[at..].to_ascii_uppercase()
 }
 
+/// The index of a Mistral consolidated folder, which has `params.json` where Hugging Face's layout
+/// has `config.json`.
+const CONSOLIDATED_INDEX: &str = "consolidated.safetensors.index.json";
+
+/// The entry of `entries` that maps a checkpoint's tensors to its shards: Hugging Face's index
+/// ([`safetensors::Folder::INDEX`]), else a Mistral consolidated folder's, whose config is its
+/// `params.json` alone. `None` for a repo with neither.
+pub fn checkpoint_index(entries: &[Entry]) -> Option<&Entry> {
+    let at = |path: &str| entries.iter().find(|e| e.path == path);
+    at(safetensors::Folder::INDEX).or_else(|| {
+        at(CONSOLIDATED_INDEX)
+            .filter(|_| at("params.json").is_some() && at("config.json").is_none())
+    })
+}
+
 /// Checkpoint candidates for a download estimate: all safetensors files, top-level JSON
 /// configs and Jinja templates, and the two files a tiktoken tokenizer reads ([`TIKTOKEN_FILES`]).
-/// Admits indexed checkpoints (`model.safetensors.index.json`) as well as single-file / unindexed
+/// Admits indexed checkpoints ([`checkpoint_index`]) as well as single-file / unindexed
 /// safetensors checkpoints carrying `config.json` and top-level `*.safetensors` with no GGUF models.
 pub fn checkpoint_files(entries: &[Entry]) -> Option<Vec<Entry>> {
-    let has_index = entries.iter().any(|e| e.path == safetensors::Folder::INDEX);
+    let has_index = checkpoint_index(entries).is_some();
     let has_unindexed_st = !has_index
         && entries.iter().any(|e| e.path == "config.json")
         && entries
@@ -1176,6 +1191,34 @@ mod tests {
                 "tiktoken.model",
                 "tokenization_kimi.py",
             ]
+        );
+    }
+
+    /// A Mistral consolidated folder is a checkpoint by its own index where `params.json` is its
+    /// config; beside a `config.json` the consolidated files are the second copy of the model, and
+    /// Hugging Face's index wins over it.
+    #[test]
+    fn a_consolidated_folder_is_a_checkpoint_by_its_own_index() {
+        let of = |paths: &[&str]| -> Vec<Entry> { paths.iter().map(|p| entry(p)).collect() };
+        let index = |paths: &[&str]| checkpoint_index(&of(paths)).map(|e| e.path.clone());
+        let consolidated = [
+            "consolidated-00001-of-00002.safetensors",
+            "consolidated-00002-of-00002.safetensors",
+            "consolidated.safetensors.index.json",
+            "params.json",
+            "tekken.json",
+        ];
+        assert_eq!(index(&consolidated).as_deref(), Some(consolidated[2]));
+        assert_eq!(
+            checkpoint_files(&of(&consolidated)).expect("a checkpoint"),
+            of(&consolidated)
+        );
+        assert_eq!(index(&consolidated[..3]), None, "no params.json");
+        let both = |more: &[&'static str]| [&consolidated[..], more].concat();
+        assert_eq!(index(&both(&["config.json"])), None);
+        assert_eq!(
+            index(&both(&["config.json", "model.safetensors.index.json"])).as_deref(),
+            Some("model.safetensors.index.json")
         );
     }
 

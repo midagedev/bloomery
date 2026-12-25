@@ -1,8 +1,8 @@
 //! The catalog's rows: data only, no per-model code. A revision is a commit read from a table the repo
-//! already carries (`tools/census/stubs.tsv`, a registry fixture row, a profile or a header README) and a
-//! row without one is [`FLOATING`](super::FLOATING) and unverified. A size is a decimal byte count: exact
-//! where one of those tables holds the file, else the docs' figure at 0.1 GB, an estimate the listing
-//! replaces.
+//! already carries (`tools/census/stubs.tsv`, a registry fixture row, a profile or a header README) or
+//! from the hub's listing, as the row's note says; a row without one is [`FLOATING`](super::FLOATING) and
+//! unverified. A size is a decimal byte count: exact where one of those holds the file, else the docs'
+//! figure at 0.1 GB, an estimate the listing replaces.
 
 use super::{Format, Kind, Model, Row, Status};
 
@@ -446,6 +446,152 @@ pub(super) static MODELS: &[Model] = &[
             bytes: Some(17_629_759_456),
             status: Status::Verified {
                 evidence: "the 0.3.18 release sitting's RTX 5090 rows (README Status) served this file, and its sha256 is the hub's at this revision (read on the maintainers' two machines); revision, size and digest from the hub listing (crates/hf/tests/fixtures/unsloth-inkling-2-mini-gguf.json)",
+            },
+        }],
+    },
+    Model {
+        name: "glm-5.4",
+        aliases: &["glmloop"],
+        seat: "glmloop",
+        arch: "glm-loop",
+        rows: &[Row {
+            variant: "IQ2_XXS-Q3_K",
+            kind: Kind::Gguf,
+            repo: "midagedev/GLM-5.4-GGUF",
+            revision: "f834a7eaa249d57b57063cd030dfe2dfe79b6495",
+            format: Format::Gguf2,
+            bytes: Some(240_252_006_112),
+            status: Status::Verified {
+                evidence: "docs/models.md recommends this file; at full size it answered five prompts in bloomery-serve on one RTX 5090 with 251 GiB of RAM (pull request 1461, docs/cards/glm54-conv-forms.card); revision and size from the hub listing, the maintainers' copy has the listed sizes and equals the hub's file in four 64 KiB reads a shard",
+            },
+        }],
+    },
+    Model {
+        name: "qwen4-35b-a3b",
+        aliases: &[],
+        seat: "qwen38",
+        arch: "qwen4exp",
+        rows: &[Row {
+            variant: "UD-Q4_K_XL",
+            kind: Kind::Gguf,
+            repo: "unsloth/Qwen4-35B-A3B-GGUF",
+            revision: "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+            format: Format::Gguf4,
+            bytes: Some(36_239_364_384),
+            status: Status::Verified {
+                evidence: "docs/models.md recommends this file; the 0.4.15 release sitting served it on one RTX 5090 (docs/numbers.md, docs/cards/rel0415-q4.card); revision and size from the hub listing, the maintainers' copy has the listed sizes and equals the hub's file in four 64 KiB reads a shard",
+            },
+        }],
+    },
+    Model {
+        name: "mistral-5-nano",
+        aliases: &["mistral5"],
+        seat: "mistral5",
+        arch: "mistral5",
+        rows: &[Row {
+            variant: "mxfp4",
+            kind: Kind::Folder,
+            repo: "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            // The hub answers mistralai/Mistral-5-Nano-95B with a redirect to this repo.
+            revision: "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
+            format: Format::Mxfp4,
+            bytes: Some(63_329_284_335),
+            status: Status::Verified {
+                evidence: "the README's RTX 5090 and DGX Spark rows and docs/models.md name this folder; the 0.4.15 release sitting served it (docs/numbers.md, docs/cards/rel0415-m5.card); revision and size from the hub listing, the four shards' sha256 are the maintainers' copy's",
+            },
+        }],
+    },
+    Model {
+        name: "muse-glimmer-1.5-30b",
+        aliases: &["muse-glimmer-1.5", "glimmer"],
+        seat: "glimmer",
+        arch: "muse-glimmer",
+        rows: &[
+            Row {
+                variant: "nvfp4",
+                kind: Kind::Folder,
+                repo: "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+                revision: "10be8b0abc62ea899ac715f7d9ad29517b203604",
+                format: Format::Nvfp4,
+                bytes: Some(17_430_112_590),
+                status: Status::Verified {
+                    evidence: "the README's RTX 5090 and DGX Spark rows and docs/models.md name this folder; the 0.4.15 release sitting served it (docs/numbers.md); revision and size from the hub listing, the shards' sha256 are the maintainers' copy's",
+                },
+            },
+            Row {
+                variant: "Q4_K",
+                kind: Kind::Gguf,
+                repo: "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+                revision: "916bf4e6737f6e99751310a7d4c569f21da516aa",
+                format: Format::Gguf4,
+                bytes: Some(15_686_273_440),
+                status: Status::Verified {
+                    evidence: "the README's RTX 5090 rows and docs/models.md name this file; the 0.4.15 release sitting served it (docs/numbers.md); revision and size from the hub listing, its sha256 is the maintainers' copy's",
+                },
+            },
+        ],
+    },
+    Model {
+        name: "hy4.1-flash",
+        aliases: &["hy4"],
+        seat: "hy4",
+        arch: "hy_v4_flash",
+        rows: &[
+            Row {
+                variant: "FAST",
+                kind: Kind::Gguf,
+                repo: "midagedev/Hy4.1-flash-GGUF",
+                revision: "592c2e9d849326a004e3840723b4ccd7b9876ed7",
+                format: Format::Gguf4,
+                bytes: Some(152_207_229_888),
+                status: Status::Verified {
+                    evidence: "docs/models.md names this file for a start by name; the 0.4.15 archives served it on one RTX 5090 and on a DGX Spark (docs/numbers.md, docs/cards/rel0415-hy41-code.card); revision and size from the hub listing, the maintainers' copy has the listed sizes and equals the hub's file in four 64 KiB reads a shard",
+                },
+            },
+            Row {
+                variant: "Q4_K_M",
+                kind: Kind::Gguf,
+                repo: "Xylolabs/Hy4.1-flash-GGUF",
+                revision: "0ae931e3a7aa20fc261a473268574b54d087a0fb",
+                format: Format::Gguf4,
+                bytes: Some(133_453_292_576),
+                status: Status::Unverified {
+                    why: "explicit only: the publisher rebuilt this file on 2026-12-25 with other expert types and the commit the maintainers ran (docs/cards/hy41s-final.card) is gone, so no run of this one is recorded; text only; revision and size from the hub listing",
+                },
+            },
+        ],
+    },
+    Model {
+        name: "hy4-flash",
+        aliases: &[],
+        seat: "hy4",
+        arch: "hy_v4_flash",
+        rows: &[Row {
+            variant: "Q4_K_M",
+            kind: Kind::Gguf,
+            repo: "AngelSlim/Hy4-flash-GGUF",
+            revision: "c50d4dd30be42f2b91138e5731de0e2f32ad56b2",
+            format: Format::Gguf4,
+            bytes: Some(168_347_133_632),
+            status: Status::Verified {
+                evidence: "docs/models.md recommends this file; it ran whole on a DGX Spark (docs/numbers.md, docs/cards/hy41s-final.card); revision and size from the hub listing, the maintainers' copy has the listed sizes and equals the hub's file in four 64 KiB reads a shard",
+            },
+        }],
+    },
+    Model {
+        name: "amazon-ergo",
+        aliases: &["ergo"],
+        seat: "ergo",
+        arch: "ergo",
+        rows: &[Row {
+            variant: "mixed",
+            kind: Kind::Gguf,
+            repo: "midagedev/Amazon-Ergo-GGUF",
+            revision: "3b681699ce8ae8101df1cf1fa5fbb3a4b4d9d3b4",
+            format: Format::Gguf2,
+            bytes: Some(336_043_776_352),
+            status: Status::Verified {
+                evidence: "docs/models.md recommends this file; it ran on one RTX 5090 with 251 GiB of RAM (docs/numbers.md, docs/cards/ergo-mixed-ws.card); revision and size from the hub listing",
             },
         }],
     },

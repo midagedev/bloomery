@@ -1572,6 +1572,9 @@ models (the --model word is optional with a model file: the file's architecture 
             revision.unwrap_or(picked.row.revision),
             picked.download_bytes
         );
+        if let Some(note) = catalog::paged_note(&picked.plan) {
+            eprintln!("{NAME}: pick: {}: {note}", target.model.name);
+        }
     }
 
     /// The row of `target` a start takes with no plan child ([`catalog::sole`] held whole by the

@@ -399,10 +399,11 @@ pub fn name(flags: &Flags) -> Result<(), GateError> {
 /// `--hf` repo `r` holds at its revision ([`Client::hub_at`]), read before any of its files is
 /// fetched, from the file a fetch
 /// ([`resolve`]) would open first: a set's first shard by its header, read by HTTP Range
-/// ([`model_hf::remote::shard_header`]), or a checkpoint's `config.json` as its folder's map
-/// reads it ([`model_hf::folder::architecture`]; a folder declares no decision type). Under
-/// `HF_HUB_OFFLINE` there is no listing to read it from.
+/// ([`model_hf::remote::shard_header`]), or a checkpoint's config (`config.json`, else a Mistral
+/// folder's `params.json`) as its folder's map reads it ([`model_hf::folder::architecture`]; a
+/// folder declares no decision type). Under `HF_HUB_OFFLINE` there is no listing to read it from.
 pub fn repo_architecture(r: &hf::RepoRef) -> Result<(String, Option<String>), GateError> {
+    use model_hf::folder::{PARAMS, architecture, architecture_of_params};
     let client = client(&r.repo)?;
     let id = r.id();
     let (repo, rev) = client.hub_at(&id);
@@ -414,12 +415,17 @@ pub fn repo_architecture(r: &hf::RepoRef) -> Result<(String, Option<String>), Ga
     if sets.is_empty()
         && let Some(files) = hf::checkpoint_files(&entries)
     {
-        let config = files
-            .iter()
-            .find(|e| e.path == "config.json")
-            .ok_or_else(|| format!("--hf {r}: the checkpoint has no config.json"))?;
+        let at = |path: &str| files.iter().find(|e| e.path == path);
+        let config = at("config.json").or_else(|| at(PARAMS)).ok_or_else(|| {
+            format!("--hf {r}: the checkpoint has no config.json and no {PARAMS}")
+        })?;
         let bytes = client.fetch_range(repo, rev, &config.path, 0, config.size)?;
-        return Ok((model_hf::folder::architecture(&bytes)?.to_owned(), None));
+        let arch = if config.path == PARAMS {
+            architecture_of_params(&bytes)?
+        } else {
+            architecture(&bytes)?
+        };
+        return Ok((arch.to_owned(), None));
     }
     let first = hf::pick(&id, &sets, r.quant.as_deref())?
         .files

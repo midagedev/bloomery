@@ -222,7 +222,7 @@ Lines of `bloomery.event/1` on stdout, one JSON object each, flushed as it is pr
 before the server asks the hub anything; then one `model` line a row as its pick is decided (the order they are
 decided, not the catalog's); the last is `done`:
 
-    {"schema":"bloomery.event/1","event":"machine","machine":{...},"disk":{"free":N,"volume":"..."},"models":17}
+    {"schema":"bloomery.event/1","event":"machine","machine":{...},"disk":{"free":N,"volume":"..."},"models":N}
     {"schema":"bloomery.event/1","event":"model","model":{"name":"...","seat":"...","pick":{...}|null,"machine_pick":{...}|null,"rejected":[...]}}
     {"schema":"bloomery.event/1","event":"done"}
 

@@ -867,9 +867,10 @@ impl Client {
             Listed::Cache(why) => return self.offline_set(r, sources, &why, events),
         };
         let sets = gguf_sets(&id, &entries)?;
-        if sets.is_empty() && entries.iter().any(|e| e.path == safetensors::Folder::INDEX) {
+        if sets.is_empty()
+            && let Some(index) = crate::checkpoint_index(&entries)
+        {
             let dir = checkpoint(r, sources, &self.root)?;
-            let index = exact(&id, &entries, &[safetensors::Folder::INDEX])?[0];
             self.mark_snapshot_if_ready(&id, std::slice::from_ref(index))?;
             let index_path = self.fetch(&id, index, &mut |_| {})?;
             let files = crate::checkpoint_manifest(&id, &entries, &index_path)?;
@@ -946,9 +947,11 @@ impl Client {
         };
         let entries = verified_entries(&self.root, &id).map_err(offline)?;
         let sets = gguf_sets(&id, &entries).map_err(offline)?;
-        if sets.is_empty() && entries.iter().any(|e| e.path == safetensors::Folder::INDEX) {
+        if sets.is_empty()
+            && let Some(index) = crate::checkpoint_index(&entries)
+        {
             let dir = checkpoint(r, sources, &self.root).map_err(offline)?;
-            let index = dir.join(safetensors::Folder::INDEX);
+            let index = dir.join(&index.path);
             let files = crate::checkpoint_manifest(&id, &entries, &index).map_err(offline)?;
             events(&Event::Offline { repo: &id, why });
             checkpoint_event(&id, &files, events);
@@ -1932,6 +1935,30 @@ pub(crate) mod tests {
         let err = open_checkpoint(&c, &mut |_| {}).expect_err("shard absent from listing");
         assert!(matches!(err, HfError::NoFile { .. }), "{err}");
         assert!(err.to_string().contains("weights/b.safetensors"), "{err}");
+    }
+
+    /// A Mistral consolidated repo is fetched as a folder, by its own index, online and offline.
+    #[test]
+    fn a_consolidated_repo_is_fetched_as_a_folder() {
+        let d = scratch("checkpoint-consolidated");
+        let index = br#"{"weight_map":{"a":"consolidated-00001-of-00002.safetensors","b":"consolidated-00002-of-00002.safetensors"}}"#;
+        let files: [(&str, &[u8]); 5] = [
+            ("consolidated-00001-of-00002.safetensors", b"one"),
+            ("consolidated-00002-of-00002.safetensors", b"two"),
+            ("consolidated.safetensors.index.json", index),
+            ("params.json", b"{}"),
+            ("tekken.json", b"{}"),
+        ];
+        let mut c = hub(&d, "a/b", &files);
+        for offline in [false, true] {
+            c.offline = offline;
+            let dir = open_checkpoint(&c, &mut |_| {})
+                .expect("the folder")
+                .remove(0);
+            for (path, bytes) in files {
+                assert_eq!(fs::read(dir.join(path)).unwrap(), bytes, "{path}");
+            }
+        }
     }
 
     #[test]

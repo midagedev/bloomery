@@ -183,14 +183,13 @@ impl Repo {
     /// The cached checkpoint index, only when it matches the revision being planned.
     fn index(&self, row: &Row, root: &Path) -> Result<Option<PathBuf>, HfError> {
         let entries = self.listed.as_deref().unwrap_or(&self.cached);
-        if row.kind == Kind::Folder
-            && entries.iter().any(|e| {
-                e.path == safetensors::Folder::INDEX && catalog::is_cached(e, &self.cached)
-            })
-        {
-            return hf::cache_path(root, row.repo, safetensors::Folder::INDEX).map(Some);
+        if row.kind != Kind::Folder {
+            return Ok(None);
         }
-        Ok(None)
+        hf::checkpoint_index(entries)
+            .filter(|index| catalog::is_cached(index, &self.cached))
+            .map(|index| hf::cache_path(root, row.repo, &index.path))
+            .transpose()
     }
 
     /// What the listing (or the cache standing in for it) and the cache say of `row`'s files.
@@ -1646,6 +1645,37 @@ mod sole_tests {
             (h.row.repo, "Q4_K_M"),
             "the sole row"
         );
+    }
+
+    /// A consolidated folder's index is found by its own name, and only once the cache holds it.
+    #[test]
+    fn a_consolidated_folder_is_planned_by_its_own_index() {
+        let model = catalog::find("mistral-5-nano").expect("model");
+        let row = model.row("mxfp4").expect("row");
+        let listed = [
+            "consolidated-00001-of-00001.safetensors",
+            "consolidated.safetensors.index.json",
+            "params.json",
+        ]
+        .map(|path| Entry {
+            path: path.to_owned(),
+            size: 10,
+            check: hf::Check::Sha256,
+            digest: "ab".repeat(32),
+        })
+        .to_vec();
+        let index = |cached: Vec<Entry>| {
+            let repo = Repo {
+                listed: Some(listed.clone()),
+                cached,
+            };
+            repo.index(row, Path::new("/c")).expect("the index")
+        };
+        assert_eq!(
+            index(listed.clone()),
+            Some(Path::new("/c").join(row.repo).join(&listed[1].path))
+        );
+        assert_eq!(index(Vec::new()), None);
     }
 
     /// A listing of a floating revision is never kept, so a start at one is the full path's.

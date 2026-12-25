@@ -472,11 +472,13 @@ pub fn read_staged<M: FolderMap>(
     })
 }
 
+/// The config of a Mistral consolidated folder, which has it where Hugging Face has `config.json`.
+pub const PARAMS: &str = "params.json";
+
 /// A folder's config, read.
 pub(crate) fn read_config(dir: &Path) -> Result<Json, Error> {
     let config = dir.join("config.json");
-    let params = dir.join("params.json");
-    // A Mistral consolidated folder has `params.json` where Hugging Face has `config.json`.
+    let params = dir.join(PARAMS);
     if !config.exists() && params.exists() {
         return crate::arch::mistral5::from_params(read_json(&params)?);
     }
@@ -767,6 +769,14 @@ pub fn architecture(config: &[u8]) -> Result<&'static str, Error> {
     let config: Json =
         serde_json::from_slice(config).map_err(|e| Error::Refused(format!("config.json: {e}")))?;
     (map_of(&config, &"config.json")?.architecture)(&config)
+}
+
+/// [`architecture`] of a Mistral consolidated folder, whose [`PARAMS`] holds `params`.
+pub fn architecture_of_params(params: &[u8]) -> Result<&'static str, Error> {
+    let params: Json =
+        serde_json::from_slice(params).map_err(|e| Error::Refused(format!("{PARAMS}: {e}")))?;
+    let config = crate::arch::mistral5::from_params(params)?;
+    (map_of(&config, &PARAMS)?.architecture)(&config)
 }
 
 /// The architecture the map `M` reads `config` as ([`architecture`]).
@@ -3095,6 +3105,21 @@ mod tests {
             e.starts_with("blk.0.attn_norm.weight: +1 of non-finite input"),
             "{e}"
         );
+    }
+
+    /// A Mistral folder's `params.json` names the architecture its map writes, and as a
+    /// `config.json` it names none.
+    #[test]
+    fn a_params_file_names_its_folders_architecture() {
+        let params = crate::test_support::json("mistral5-params.json").to_string();
+        assert_eq!(
+            architecture_of_params(params.as_bytes()).unwrap(),
+            "mistral5"
+        );
+        let e = architecture(params.as_bytes()).unwrap_err().to_string();
+        assert!(e.contains("config.json names no model_type"), "{e}");
+        let e = architecture_of_params(b"{}").unwrap_err().to_string();
+        assert!(e.contains("not the params of a mistral5 folder"), "{e}");
     }
 
     /// The folder of Mistral 5's released shape with the fixture cut of its `tekken.json` and
