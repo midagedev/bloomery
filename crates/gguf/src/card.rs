@@ -307,6 +307,10 @@ pub enum SiteEntry {
     /// (`GgmlType::MXFP8`) and the f32 rows; wide, `Gemm32Kernels::enqueue_e4m3_tile`
     /// (`mxfp8_tile_gemm`) over the f32 rows.
     Mxfp8,
+    /// The same launchers' MXFP6 entries (`mxfp6_gemv` and its kin in
+    /// `crates/gpu/src/mxfp6.rs`; wide, `mxfp6_tile_gemm`) over bloomery's
+    /// MXFP6 planes (`GgmlType::MXFP6`) and the f32 rows.
+    Mxfp6,
     /// The same launchers' FP8_B128 entries (`fp8_b128_gemv`,
     /// `fp8_b128_gemv_mcol`; wide, `fp8_b128_tile_gemm`) over bloomery's
     /// FP8_B128 planes (`GgmlType::FP8_B128`) and the f32 rows.
@@ -355,7 +359,9 @@ impl SiteEntry {
             SiteEntry::F32 => SiteAct::F32,
             SiteEntry::Q5_0 => SiteAct::Q8Blocks32,
             SiteEntry::Nvfp4 => SiteAct::Q8x128,
-            SiteEntry::Mxfp8 | SiteEntry::Fp8B128 | SiteEntry::Bf16 => SiteAct::F32,
+            SiteEntry::Mxfp8 | SiteEntry::Mxfp6 | SiteEntry::Fp8B128 | SiteEntry::Bf16 => {
+                SiteAct::F32
+            }
         }
     }
 
@@ -654,6 +660,11 @@ pub enum CardFormat {
     /// words, the last zero past the row's blocks — the file's 33 bytes a
     /// 32-value block, moved. `k` is any multiple of 32.
     Mxfp8Planes,
+    /// bloomery's mxfp6 (`GgmlType::MXFP6`) in two planes
+    /// (`crates/gpu/src/mxfp6.rs`): a row's groups of 96 code words, then its
+    /// E8M0 scale bytes four to a word, `k / 128` words — the file's 400
+    /// bytes a group of 512 values, moved. `k` is a multiple of 512.
+    Mxfp6Planes,
     /// bloomery's fp8_b128 (`GgmlType::FP8_B128`) in the same two planes
     /// (`e4m3_planes`): a row's value bytes as `k / 4` words, then its
     /// blocks' f32 scales, one word a 128 values — the file's 132 bytes a
@@ -724,10 +735,10 @@ impl CardFormat {
             CardFormat::Q8_0Planes => {
                 // The planes hold Q8_0's 32-value blocks whatever the file type's block: a Q6_K
                 // row requantized into them ([`crate::requant`]) has k / 32 scales, not k / 256.
-                // `k` is whole blocks of `ty` (checked above), and every type this format holds
-                // has a block of whole 32-value planes blocks (Q8_0's 32, Q6_K's 256: pinned by
-                // `placement::kernels`' `each_layout_holds_exactly_the_pinned_types`), so
-                // `k / Q8_0_PLANES_BLOCK` loses nothing.
+                // An f32 block is one value, so the width is held to the planes' own block too.
+                if !k.is_multiple_of(Q8_0_PLANES_BLOCK) {
+                    return None;
+                }
                 vec![
                     rows.checked_mul(k)?,
                     rows.checked_mul((k / Q8_0_PLANES_BLOCK).checked_mul(2)?)?,
@@ -750,6 +761,13 @@ impl CardFormat {
                 vec![
                     rows.checked_mul(k)?,
                     rows.checked_mul(k.div_ceil(128).checked_mul(4)?)?,
+                ]
+            }
+            CardFormat::Mxfp6Planes => {
+                // `blocks` groups of 512 values: 96 code words and 16 scale bytes each.
+                vec![
+                    rows.checked_mul(blocks.checked_mul(384)?)?,
+                    rows.checked_mul(blocks.checked_mul(16)?)?,
                 ]
             }
             CardFormat::Fp8B128Planes => {
@@ -787,8 +805,8 @@ impl CardFormat {
     /// A file tensor of type `ty` can be laid out in this format: the
     /// format [`CardFormat::of`] names for `ty`, [`CardFormat::Bf16AsF32`] for
     /// a K-quant (`placement::card_format_of_role`'s engram gain),
-    /// [`CardFormat::Q8_0Planes`] for q6_K (a hyper-connection matrix requantized at load,
-    /// `placement::card_format_of_role`), [`CardFormat::Bf16Raw`] for bf16, which only a reader that picks it
+    /// [`CardFormat::Q8_0Planes`] for q6_K and f32 (a hyper-connection matrix and an index pool's
+    /// projection requantized at load, `placement::card_format_of_role`), [`CardFormat::Bf16Raw`] for bf16, which only a reader that picks it
     /// uses, or the layout a routed card entry of `ty` reads a stack in
     /// (`DownEntry::layout`): the file's blocks
     /// ([`CardFormat::KQuant`]) of q5_1, q8_0, iq2_xs, iq2_s, iq1_s, iq1_m, iq3_xxs, iq3_s,
@@ -803,8 +821,8 @@ impl CardFormat {
             // q6_K its own `KQuant`, and `Weights::relayout`'s callers name `KQuant` or
             // `placement::relu2_relayout`'s format, which is none for q6_K. A caller that named the
             // planes for another q6_K tensor would get the requantizing upload, on its ring's
-            // line.
-            || (self == CardFormat::Q8_0Planes && ty == GgmlType::Q6_K)
+            // line. An f32 tensor's only caller is that function's index-pool arm, the same way.
+            || (self == CardFormat::Q8_0Planes && matches!(ty, GgmlType::Q6_K | GgmlType::F32))
             || (matches!(self, CardFormat::Bf16Raw | CardFormat::Mxfp8Planes)
                 && ty == GgmlType::BF16)
             || ty.card().down.is_some_and(|(e, _)| e.layout() == self)
@@ -820,6 +838,7 @@ impl CardFormat {
             CardFormat::Q8_0Planes => "q8_0_planes",
             CardFormat::Nvfp4Planes => "nvfp4_planes",
             CardFormat::Mxfp8Planes => "mxfp8_planes",
+            CardFormat::Mxfp6Planes => "mxfp6_planes",
             CardFormat::Fp8B128Planes => "fp8_b128_planes",
             CardFormat::F32 => "f32",
             CardFormat::Bf16AsF32 => "bf16_as_f32",
@@ -919,6 +938,25 @@ mod tests {
             assert_eq!(planes.buffer_bytes(ty, 48, rows), None, "{ty}");
         }
         assert_eq!(planes.buffer_bytes(GgmlType::NVFP4_ROWS, 96, rows), None);
+    }
+
+    /// An f32 matrix requantized into Q8_0's planes holds the bytes its q8_0 form holds (the 128 x
+    /// 128 compressor projection of a llama.cpp-converted Hy4.1-flash file: 16,384 B of codes, 512
+    /// scales of 2 B), and a row that is not whole 32-value blocks has no planes. An f32 block is one
+    /// value, so the type's own block check passes any width. Mutant: the planes' width check
+    /// dropped (a row of 100 values gets three scales).
+    #[test]
+    fn an_f32_matrix_in_q8_0_planes_counts_whole_blocks() {
+        let planes = CardFormat::Q8_0Planes;
+        assert_eq!(
+            planes.buffer_bytes(GgmlType::F32, 128, 128),
+            Some(vec![16_384, 1_024])
+        );
+        assert_eq!(
+            planes.resident_bytes(GgmlType::F32, 128, 128),
+            planes.resident_bytes(GgmlType::Q8_0, 128, 128)
+        );
+        assert_eq!(planes.buffer_bytes(GgmlType::F32, 100, 128), None);
     }
 
     /// A q6_K matrix requantized into Q8_0's planes counts Q8_0's blocks, not q6_K's: the Qwen4

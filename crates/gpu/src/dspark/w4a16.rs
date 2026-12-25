@@ -621,6 +621,201 @@ impl<'a> Nv4Matrix<'a> {
     }
 }
 
+/// An NVFP4 matrix quantized at load ([`Nv4Owned::from_bf16`]), its parts as ModelOpt stores them.
+pub struct Nv4Owned {
+    codes: Vec<u8>,
+    scales: Vec<u8>,
+    scale: f32,
+    rows: usize,
+    k: usize,
+}
+
+/// Row `r` of a matrix into a slice of a row's values, read by many threads at once.
+pub type RowInto<'a> = dyn Fn(usize, &mut [f32]) -> Result<(), GpuError> + Sync + 'a;
+
+/// The scale codes a block tries, from the least that holds its greatest value down: eight are an
+/// octave, and past half of it the clipped value costs more than the others gain.
+const SCALE_TRIES: u8 = 8;
+
+/// The E2M1 code nearest `a >= 0`, and its value.
+#[inline(always)]
+fn e2m1_near(a: f32) -> (u8, f32) {
+    if a < 2.0 {
+        let q = (2.0 * a + 0.5) as u8;
+        (q, 0.5 * f32::from(q))
+    } else if a < 4.0 {
+        let q = (a + 0.5) as u8;
+        (q + 2, f32::from(q))
+    } else {
+        let q = (0.5 * a + 0.5) as u8;
+        let q = if q > 3 { 3 } else { q };
+        (q + 4, 2.0 * f32::from(q))
+    }
+}
+
+/// The least UE4M3 scale byte whose value is at least `v > 0`, the greatest scale past it.
+#[inline(always)]
+fn scale_over(v: f32) -> u8 {
+    let b = if v >= 1.0 / 64.0 {
+        ((v.to_bits() + 0xF_FFFF) >> 20) - (120 << 3)
+    } else {
+        (v * 512.0).ceil() as u32
+    };
+    b.clamp(1, 0x7E) as u8
+}
+
+/// One block's scale byte and codes, `v` in units of the tensor scale: of [`SCALE_TRIES`] scales, the
+/// one of the least squared error.
+fn quantize_block(v: &[f32; BLOCK]) -> (u8, [u8; BLOCK / 2]) {
+    let top = v.iter().fold(0.0f32, |m, x| m.max(x.abs())) / 6.0;
+    if top == 0.0 {
+        return (0, [0; BLOCK / 2]);
+    }
+    let hold = scale_over(top);
+    let mut best = (f32::INFINITY, 0u8);
+    for b in hold.saturating_sub(SCALE_TRIES - 1).max(1)..=hold {
+        let s = ue4m3_host(b);
+        let inv = 1.0 / s;
+        let mut err = 0.0f32;
+        for x in v {
+            let a = x.abs() * inv;
+            let d = a - e2m1_near(a).1;
+            err += d * d;
+        }
+        err *= s * s;
+        if err <= best.0 {
+            best = (err, b);
+        }
+    }
+    let inv = 1.0 / ue4m3_host(best.1);
+    let mut codes = [0u8; BLOCK / 2];
+    for (i, x) in v.iter().enumerate() {
+        let c = e2m1_near(x.abs() * inv).0 | (u8::from(x.is_sign_negative()) << 3);
+        codes[i / 2] |= c << (4 * (i % 2));
+    }
+    (best.1, codes)
+}
+
+impl Nv4Owned {
+    /// [`Nv4Owned::from_rows`] of `rows` rows of `k` values that lie in memory as bf16; a length that
+    /// is not `rows · k` is refused by name. Load-time only.
+    pub fn from_bf16(bits: &[u16], rows: usize, k: usize) -> Result<Nv4Owned, GpuError> {
+        if k == 0 || !k.is_multiple_of(BLOCK) || bits.len() != rows * k {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{} values for {rows} rows of {k}: an NVFP4 row runs in blocks of {BLOCK}",
+                    bits.len()
+                ),
+            ));
+        }
+        Nv4Owned::from_rows(rows, k, &|r, out| {
+            for (v, &b) in out.iter_mut().zip(&bits[r * k..(r + 1) * k]) {
+                *v = f32::from_bits(u32::from(b) << 16);
+            }
+            Ok(())
+        })
+    }
+
+    /// `rows` rows of `k` values quantized on the host's pool, `k` a multiple of 16: the tensor scale
+    /// puts the greatest value at the top of the block scales, and each block takes the scale of the
+    /// least squared error. `row` reads each row twice, the greatest value first, so the host holds a
+    /// row a thread beside the codes and never the matrix. A row that does not read and a value that
+    /// is not finite are refused by name. Load-time only.
+    pub fn from_rows(rows: usize, k: usize, row: &RowInto<'_>) -> Result<Nv4Owned, GpuError> {
+        if k == 0 || !k.is_multiple_of(BLOCK) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("rows of {k} values: an NVFP4 row runs in blocks of {BLOCK}"),
+            ));
+        }
+        let refused: std::sync::Mutex<Option<GpuError>> = std::sync::Mutex::new(None);
+        let refuse = |e: GpuError| {
+            refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert(e);
+        };
+        let taken = || {
+            refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .map_or(Ok(()), Err)
+        };
+        let top = std::sync::atomic::AtomicU32::new(0);
+        threads::pool().for_each_chunk(rows, |range| {
+            let mut v = vec![0.0f32; k];
+            let mut most = 0u32;
+            for r in range {
+                if let Err(e) = row(r, &mut v) {
+                    return refuse(e);
+                }
+                most = v.iter().fold(most, |m, x| m.max(x.to_bits() & 0x7FFF_FFFF));
+            }
+            top.fetch_max(most, std::sync::atomic::Ordering::Relaxed);
+        });
+        taken()?;
+        let top = f32::from_bits(top.into_inner());
+        if !top.is_finite() {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("{rows} rows of {k} hold a value that is not finite"),
+            ));
+        }
+        let scale = if top == 0.0 {
+            1.0
+        } else {
+            top / (6.0 * ue4m3_host(0x7E))
+        };
+        let inv = 1.0 / scale;
+        type Part = (usize, Vec<u8>, Vec<u8>);
+        let parts: std::sync::Mutex<Vec<Part>> = std::sync::Mutex::new(Vec::new());
+        threads::pool().for_each_chunk(rows, |range| {
+            let first = range.start;
+            let mut codes = Vec::with_capacity(range.len() * k / 2);
+            let mut scales = Vec::with_capacity(range.len() * k / BLOCK);
+            let mut values = vec![0.0f32; k];
+            for r in range {
+                if let Err(e) = row(r, &mut values) {
+                    return refuse(e);
+                }
+                for blk in values.as_chunks::<BLOCK>().0 {
+                    let (s, c) = quantize_block(&blk.map(|x| x * inv));
+                    scales.push(s);
+                    codes.extend(c);
+                }
+            }
+            parts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((first, codes, scales));
+        });
+        taken()?;
+        let mut parts = parts
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        parts.sort_by_key(|p| p.0);
+        let mut out = Nv4Owned {
+            codes: Vec::with_capacity(rows * k / 2),
+            scales: Vec::with_capacity(rows * k / BLOCK),
+            scale,
+            rows,
+            k,
+        };
+        for (_, c, s) in parts {
+            out.codes.extend(c);
+            out.scales.extend(s);
+        }
+        Ok(out)
+    }
+
+    /// The matrix, for a pack.
+    pub fn matrix(&self) -> Result<Nv4Matrix<'_>, GpuError> {
+        Nv4Matrix::new((&self.codes, &self.scales, self.scale), self.rows, self.k)
+    }
+}
+
 /// One row of a ModelOpt NVFP4 matrix as stored: its `k / 2` code bytes and `k / 16` scale bytes.
 pub type Nv4Row<'a> = (&'a [u8], &'a [u8]);
 
@@ -1195,6 +1390,53 @@ mod tests {
             let s = ue4m3_host(b);
             assert_eq!(s.to_bits() & 0xFFFF, 0, "scale {b:#x} is exact in bf16");
         }
+    }
+
+    /// Each block's values come back within half a step of their neighbours in E2M1 or clipped at six
+    /// scales, the error of the scale the block took no more than any other try's, and zero, the
+    /// signs and the tensor's greatest value hold.
+    #[test]
+    fn a_quantized_matrix_reads_back_near_its_values() {
+        let (rows, k) = (32usize, 128usize);
+        let mut x = 0x9E37_79B9u32;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            f32::from_bits((x >> 9) | 0x3F80_0000) - 1.5
+        };
+        let bits: Vec<u16> = (0..rows * k)
+            .map(|i| {
+                let v = rnd() * rnd() * [1.0, 0.01, 30.0][i / BLOCK % 3];
+                (bf16_round(v).to_bits() >> 16) as u16
+            })
+            .collect();
+        let q = Nv4Owned::from_bf16(&bits, rows, k).unwrap();
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for (i, &b) in bits.iter().enumerate() {
+            let want = f64::from(f32::from_bits(u32::from(b) << 16));
+            let c = q.codes[i / 2] >> (4 * (i % 2)) & 15;
+            let have = f64::from(e2m1_host(c)) * f64::from(ue4m3_host(q.scales[i / BLOCK]));
+            let have = have * f64::from(q.scale);
+            assert!(have * want >= 0.0, "value {i}: {want} read back as {have}");
+            num += (have - want).powi(2);
+            den += want * want;
+        }
+        let rel = (num / den).sqrt();
+        for b in 1..=0x7Eu8 {
+            let v = ue4m3_host(b);
+            assert_eq!(scale_over(v), b);
+            assert_eq!(scale_over(v * 0.9999), b);
+        }
+        assert!(rel < 0.09, "relative error {rel}");
+        assert!(rel > 0.02, "relative error {rel}: not four bits");
+        assert!(Nv4Owned::from_bf16(&bits[1..], rows, k).is_err());
+        assert!(Nv4Owned::from_bf16(&vec![0x7F80; k], 1, k).is_err());
+        let short =
+            |r: usize, _: &mut [f32]| Err(GpuError::shape(WHAT, format!("row {r} does not read")));
+        assert!(Nv4Owned::from_rows(rows, k, &short).is_err());
+        let zeros = Nv4Owned::from_bf16(&vec![0; k], 1, k).unwrap();
+        assert!(zeros.codes.iter().chain(&zeros.scales).all(|&b| b == 0));
     }
 
     /// The permutation of a column's chunk is a bijection and its inverse is the kernel's.

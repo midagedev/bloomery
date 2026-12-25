@@ -38,7 +38,9 @@ use crate::mamba2::{Mamba2Kernels, Mamba2Scratch, StepArgs};
 use crate::model::{ChainBody, Rollback};
 use crate::q5::Q8Blocks32;
 use crate::recur::RecStore;
-use crate::site::{self, Form, KGemvKernels, SiteTy, SiteWeight, WideActs, WideKernels};
+use crate::site::{
+    self, Form, KGemvKernels, OnlyForm, SiteTy, SiteWeight, WideActs, WideIn, WideKernels,
+};
 use crate::tensor::{Pitched, dtod_2d};
 use crate::weights::{DevWeight, Weights};
 use crate::{DeviceTensor, Gpu, GpuError, Q8Act, Window};
@@ -166,12 +168,7 @@ impl Acts {
 
     /// A q8_1 form of `m` columns of `k` values, unless one is there.
     /// Load-time only.
-    pub(crate) fn add_q8_1(
-        &mut self,
-        stream: &CudaStream,
-        k: usize,
-        m: usize,
-    ) -> Result<(), GpuError> {
+    pub fn add_q8_1(&mut self, stream: &CudaStream, k: usize, m: usize) -> Result<(), GpuError> {
         if !self.q8_1.iter().any(|a| a.k() == k && a.m() == m) {
             // More than one column is a slot form: column `s` is slot `s`'s.
             self.q8_1.push(if m == 1 {
@@ -1482,6 +1479,44 @@ pub fn project_wide(
     sites: &mut [(&Site, usize, &mut DeviceBuffer<f32>)],
 ) -> Result<(), GpuError> {
     project_wide_on(cx, acts, layer, x, sites, &mut [])
+}
+
+/// [`project_wide`] of the rows a launch of the caller's leaves in the sites' own form: `fill`
+/// writes the q8 blocks the sites read, of 32 values or of 128, of the batch's `m` columns, and each
+/// site is one GEMM over them. `false`, with nothing enqueued, where the sites read more than one form
+/// ([`WideActs::only_form`]) or a collector reads the f32 rows: the caller writes those rows and takes
+/// [`project_wide`].
+pub fn project_wide_filled(
+    cx: &WideCx<'_>,
+    (acts, route): (&mut WideActs, &GemmRoute),
+    layer: usize,
+    fill: impl FnOnce(OnlyForm<'_>, FaultSink) -> Result<(), GpuError>,
+    sites: &mut [(&Site, usize, &mut DeviceBuffer<f32>)],
+) -> Result<bool, GpuError> {
+    let tys: Vec<SiteTy> = sites.iter().map(|s| s.0.ty).collect();
+    let Some(form) = acts.only_form(&tys) else {
+        return Ok(false);
+    };
+    let blocks32 = matches!(form, OnlyForm::Blocks32(_));
+    fill(form, cx.gpu.layer_sink(layer)?)?;
+    let input = WideIn {
+        q128: acts.q128.as_ref().filter(|_| !blocks32),
+        q32: acts.q32.as_ref().filter(|_| blocks32),
+        f32: None,
+    };
+    for (s, rows, y) in sites.iter_mut() {
+        site::gemm(
+            cx.gpu,
+            &cx.wk,
+            (s.ty, cx.w, SiteWeight::Resident(&s.name)),
+            *rows,
+            &input,
+            (route, GemmInput::PerSlot),
+            cx.m,
+            y,
+        )?;
+    }
+    Ok(true)
 }
 
 /// [`project_wide`] with the sites after the first enqueued each on its own of `branches` and the

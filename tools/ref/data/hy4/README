@@ -33,3 +33,6 @@ for all four: crates/tokenizer/tests/hy4.rs holds them (`hw_hy4_oracle_prompts_e
        exceed. e has 93 ids = 23 pools of 4 and one id in a partial group, so it alone reaches three clauses: the selection (23
        pools against the 15 plus the open group it picks), the window layers' truncation (the last row sees 64 of its 93 positions)
        and the pooled tail (the one-id open group). `crates/tokenizer/tests/hy4.rs` holds it as the three in a row.
+
+imatrix.txt is no prompt of a dump: English prose with code marks, 2887 bytes, the text `gate_hy4_imatrix` collects an importance matrix
+over. The gate's bands are read on its first 512 ids, so a new text needs new bands.

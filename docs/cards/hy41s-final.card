@@ -1,0 +1,28 @@
+# Decomposition (2026-12-24, before the run). Hy4-flash's 4,096-id prompt under nsys (warm rows, the probe binary, units of 512 rows):
+# 10,656 ms of wall, 10,579 ms of kernels one after another. The routed experts' grouped GEMMs are 4,579 ms of it: gemm_q4k 3,077 + 449,
+# gemm_q6k 917 + 136. A layer's 8 units each read all 512 experts of a stack (gemm_q4k: 679 MB in 4.23 ms, 161 GB/s), because a unit is
+# held to the host union's 512 columns; no expert of this load is on the host. The wide arm walks the same 4,096 rows in 2 units of 2,048.
+#   bytes   8 x 679 MB -> 2 x 679 MB a stack; at 161..235 GB/s 34 -> 5.8..8.5 ms a stack
+#   MACs    the same 19.3 G a 512-row launch, 77 G a 2,048-row one: at 15.4 T MAC/s (6,144 lanes x 2.5 GHz) 5.0 ms at least
+#   so a stack's 34 ms becomes the larger of the two: 2 x (5..10) = 10..20 ms, the lanes' real rate in this kernel the one term no
+#   derivation fixes. The GEMMs go 4,579 -> 1,350..2,700 ms and the pass 10.66 -> 7.4..8.8 s: +21..+44 % tok/s.
+# The 512-id prompt is one unit in both arms and the step is the same code: both read 0 there. The main arm (3ba0f1df3) is the report's
+# before row, read in the same sitting; no term here rests on it.
+# 2026-12-24, second writing, before the paired run. The first sitting is void for this term: the seat refused the wide shape (the
+# refusal counted the dense lead's 512 absent experts as host experts), so both arms walked 512-row units; its rounds 2 and 3 also ran
+# beside a 134 GB copy onto the same NVMe. The refusal now reads the plan's host bytes. One unpaired start on the community Hy4.1-flash
+# Q4_K_M, the file the rest of this round is timed on, read 8,337 and 7,759 ms with the wide shape. The prediction above is kept as written.
+kind: ab
+question: how much faster is Hy4.1-flash's 4,096-id prompt on GB10 when a load with no host expert walks 2 units of 2,048 rows, not 8 of 512?
+term: prompt tok/s, 4,096 ids, warm engram rows, Hy4.1-flash Q4_K_M (the community file) whole on GB10, bloomery-serve: the wide pick over the narrow one
+unit: %
+predict: +21..+44
+rounds: 3
+sd: 0.6 % the first A/B's three warm 4,096-id prompts of the edited arm (13,660, 13,657, 13,577 ms)
+condition: packed binaries, a fresh server an arm, the order turned each round, the arm's engram shard dropped from the page cache before each
+  server, no other compute process on the card, no bench hold, no copy onto the NVMe of ours; run by plain ssh (spark-run.sh, the shared
+  lock taken with flock -s), its spark-box probe line printed before and after. Two more arms on Hy4-flash Q4_K_M, main 3ba0f1df3 (which
+  cannot open the community file) and the edited tree, give the report's before and after rows
+decide-in: keep the wide shape
+decide-below: keep it only above +5 %; else take the shape and its clause out and record the lanes' rate in docs/perf-tried.md
+decide-above: keep it, and price one unit of 2,560 rows

@@ -170,7 +170,9 @@ fn weight_spans(weights: &Weights) -> Vec<(sys::CUdeviceptr, usize)> {
                 out.push(span(e));
                 out.push(span(scales));
             }
-            DevWeight::Mxfp8 { qs, e, .. } | DevWeight::Fp8B128 { qs, e, .. } => {
+            DevWeight::Mxfp8 { qs, e, .. }
+            | DevWeight::Mxfp6 { qs, e, .. }
+            | DevWeight::Fp8B128 { qs, e, .. } => {
                 out.push(span(qs));
                 out.push(span(e));
             }

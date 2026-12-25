@@ -21,6 +21,11 @@
 //! [`FaultSite::F32Product`] in both gate-up paths and writes NaN into its
 //! row of `h`: the SwiGLU clamp would map a NaN to a finite value.
 //!
+//! `mxfp4_gate_up_sel_cols` and `mxfp4_gemv_sel_cols` are the pair for a run
+//! of tokens whose slots can name one expert ([`crate::kquant::cols`]): each
+//! distinct expert's rows read once a run, each slot's row the pair's bit for
+//! bit.
+//!
 //! The route-plan kernels, in the order a layer runs them:
 //! - `dflash_quantize_q8_1`: the engine's q8_1 activation rule
 //!   ([`crate::q8_1_quant_block`]) over any number of columns — the down
@@ -92,6 +97,9 @@
 
 use crate::hybrid::HOST;
 use crate::kquant::act::{self, Act};
+use crate::kquant::cols::{
+    DOWN_WARP_ROWS, RowWalk, Run, down_cols_body, down_cols_grid, gate_up_cols_body,
+};
 use crate::kquant::{GateUpAct, SelDown};
 use crate::mxfp4::{
     self, Fp4, Mxfp4, NV_BLOCK_VALUES, Nvfp4, Planes, lane_partial_file, lane_partials,
@@ -518,6 +526,45 @@ mod mxfp4_sel_kernels {
     }
 }
 
+/// Rows of `n_blk` file blocks against the q8 planes [`lane_partial_file`]
+/// reads: `q_stride` words and `d_stride` scales a column, block `b`'s scale
+/// its column's `b >> d_shift`.
+struct Mxfp4Walk<'a> {
+    q: &'a [u32],
+    d8: &'a [f32],
+    n_blk: usize,
+    q_stride: usize,
+    d_stride: usize,
+    d_shift: usize,
+}
+
+impl RowWalk for Mxfp4Walk<'_> {
+    #[inline(always)]
+    fn row_bytes(&self) -> usize {
+        mxfp4::BLOCK_BYTES * self.n_blk
+    }
+
+    #[inline(always)]
+    unsafe fn dot(&self, w: &[u32], row: usize, col: usize, lane: usize) -> f32 {
+        let (q0, d0) = (col * self.q_stride, col * self.d_stride);
+        // lane_partial_file's boundary is this fn's contract and the struct's:
+        // row `row` inside `w`, column `col` inside the planes, all 32 lanes
+        // here.
+        let f = lane_partial_file(
+            w,
+            row,
+            self.n_blk,
+            self.q,
+            self.d8,
+            q0,
+            d0,
+            self.d_shift,
+            lane,
+        );
+        warp::reduce_sum_f32(f)
+    }
+}
+
 #[cuda_module]
 mod mxfp4_pair_kernels {
     use super::*;
@@ -695,6 +742,149 @@ mod mxfp4_pair_kernels {
             // launch contract; only lane 0 of the warp writes y[row].
             unsafe { *y.get_unchecked_mut(row) = s };
         }
+    }
+
+    /// [`mxfp4_gate_up_sel`] over a run whose slots can name one expert
+    /// ([`gate_up_cols_body`]). `ahead` asks L2 for a warp's two rows first.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 4)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            wg.len() >= n_experts * rows_per_expert * 34 * n_sb,
+            wu.len() >= n_experts * rows_per_expert * 34 * n_sb,
+            slots_per_col >= 1,
+            n_slots <= m_cols * slots_per_col,
+            q.len() >= m_cols * 256 * iters,
+            d8.len() >= m_cols * 2 * n_sb,
+            sel.len() >= n_slots,
+            h.len() >= n_slots * rows_per_expert
+        )
+    )]
+    pub fn mxfp4_gate_up_sel_cols(
+        wg: &[u32],
+        wu: &[u32],
+        q: &[u32],
+        d8: &[f32],
+        sel: &[u32],
+        n_experts: u32,
+        rows_per_expert: u32,
+        n_slots: u32,
+        m_cols: u32,
+        slots_per_col: u32,
+        n_sb: u32,
+        iters: u32,
+        act: u32,
+        limit: f32,
+        ahead: u32,
+        fault: FaultSink,
+        mut h: DisjointSlice<f32>,
+    ) {
+        let _ = m_cols;
+        let t = thread::index_1d().get() % BLOCK as usize;
+        let row = (thread::index_1d().get() / BLOCK as usize) * ROWS_PER_BLOCK + t / 32;
+        if row >= n_slots as usize * rows_per_expert as usize {
+            return;
+        }
+        let walk = Mxfp4Walk {
+            q,
+            d8,
+            n_blk: 8 * n_sb as usize,
+            q_stride: 256 * iters as usize,
+            d_stride: 2 * n_sb as usize,
+            d_shift: 2,
+        };
+        let run = Run {
+            sel,
+            n_experts,
+            rows_per_expert,
+            n_slots,
+            ahead: ahead != 0,
+            fault,
+        };
+        // SAFETY: the launch contract is the body's; the host passes iters =
+        // ceil(n_sb/4) and one of Act::code's codes; the return above is
+        // warp-uniform and keeps row in range.
+        unsafe {
+            gate_up_cols_body(
+                &walk,
+                (wg, wu),
+                &run,
+                slots_per_col,
+                (act, limit),
+                row,
+                &mut h,
+            );
+        }
+    }
+
+    /// [`mxfp4_gemv_sel`] over a run whose slots can name one expert
+    /// ([`down_cols_body`]), a warp taking `warp_rows` rows of a slot. `ahead`
+    /// asks L2 for a warp's rows first.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 4)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            4 * w.len() >= n_experts * rows_per_expert * 17 * n_blk,
+            q.len() >= n_slots * q_stride,
+            d8.len() >= n_slots * d_stride,
+            sel.len() >= n_slots,
+            y.len() >= n_slots * rows_per_expert,
+            warp_rows >= 1,
+            rows_per_expert == slot_warps * warp_rows
+        )
+    )]
+    pub fn mxfp4_gemv_sel_cols(
+        w: &[u32],
+        q: &[u32],
+        d8: &[f32],
+        sel: &[u32],
+        n_experts: u32,
+        rows_per_expert: u32,
+        n_slots: u32,
+        n_blk: u32,
+        q_stride: u32,
+        d_stride: u32,
+        d_shift: u32,
+        slot_warps: u32,
+        warp_rows: u32,
+        ahead: u32,
+        fault: FaultSink,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let t = thread::index_1d().get() % BLOCK as usize;
+        let at = (thread::index_1d().get() / BLOCK as usize) * ROWS_PER_BLOCK + t / 32;
+        let walk = Mxfp4Walk {
+            q,
+            d8,
+            n_blk: n_blk as usize,
+            q_stride: q_stride as usize,
+            d_stride: d_stride as usize,
+            d_shift: d_shift as usize,
+        };
+        let run = Run {
+            sel,
+            n_experts,
+            rows_per_expert,
+            n_slots,
+            ahead: ahead != 0,
+            fault,
+        };
+        // SAFETY: the launch contract is the body's; the host passes the
+        // activation's own strides and d_shift 0, or 2 with n_blk a multiple
+        // of 4, as mxfp4_gemv_sel's.
+        unsafe { down_cols_body(&walk, w, &run, (at, slot_warps, warp_rows), &mut y) };
     }
 }
 
@@ -1064,6 +1254,8 @@ pub struct Mxfp4SelKernels {
     /// The fault word of the `Gpu` that owns the context: the launches'
     /// sinks point into it, and the module keeps it alive.
     _fault: Arc<DeviceBuffer<u32>>,
+    /// [`crate::row_prefetch`] of the context's device.
+    row_prefetch: bool,
 }
 
 /// The experts of a stack of rows of `n_blk` file blocks, the rows' bytes one
@@ -1118,6 +1310,7 @@ impl Mxfp4SelKernels {
         Ok(Mxfp4SelKernels {
             module,
             _fault: fault,
+            row_prefetch: crate::row_prefetch(ctx)?,
         })
     }
 
@@ -1135,7 +1328,37 @@ impl Mxfp4SelKernels {
         fault: FaultSink,
         h: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
-        let what = "Mxfp4SelKernels::enqueue_gate_up";
+        self.launch_gate_up(stream, a, false, fault, h)
+    }
+
+    /// [`Self::enqueue_gate_up`] over a run whose slots can name one expert
+    /// (`mxfp4_gate_up_sel_cols`, module doc): the same rows bit for bit, each
+    /// distinct expert's weights read once, with the same refusals.
+    pub fn enqueue_gate_up_cols(
+        &self,
+        stream: &CudaStream,
+        a: &GateUpAct<'_>,
+        fault: FaultSink,
+        h: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        self.launch_gate_up(stream, a, true, fault, h)
+    }
+
+    /// The gate·up launch over `a`, slot-local or, under `cols`, each distinct
+    /// expert once a run.
+    fn launch_gate_up(
+        &self,
+        stream: &CudaStream,
+        a: &GateUpAct<'_>,
+        cols: bool,
+        fault: FaultSink,
+        h: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = if cols {
+            "Mxfp4SelKernels::enqueue_gate_up_cols"
+        } else {
+            "Mxfp4SelKernels::enqueue_gate_up"
+        };
         let n_sb = a.act.n_sb();
         let n_experts = stack_experts(what, a.wg, 8 * n_sb, a.rows_per_expert)?;
         let (n_slots, rpe, spc, m) = (a.n_slots, a.rows_per_expert, a.slots_per_col, a.act.m());
@@ -1161,30 +1384,43 @@ impl Mxfp4SelKernels {
             h.len(),
         )?;
         let grid = launch_u32(what, "grid", slot_rows.div_ceil(ROWS_PER_BLOCK))?;
-        let prep = self
-            .module
-            .prepare_mxfp4_gate_up_sel(LaunchConfig1D::new(grid, BLOCK, 0))?;
+        let cfg = LaunchConfig1D::new(grid, BLOCK, 0);
         let (act, limit) = a.rule.code(what)?;
-        self.module.mxfp4_gate_up_sel(
-            stream,
-            &prep,
-            a.wg.buf(),
-            a.wu.buf(),
-            &a.act.q4,
-            &a.act.d8,
-            a.sel,
-            launch_u32(what, "n_experts", n_experts)?,
-            launch_u32(what, "rows_per_expert", rpe)?,
-            launch_u32(what, "n_slots", n_slots)?,
-            launch_u32(what, "m_cols", m)?,
-            launch_u32(what, "slots_per_col", spc)?,
-            launch_u32(what, "n_sb", n_sb)?,
-            launch_u32(what, "iters", n_sb.div_ceil(4))?,
-            act,
-            limit,
-            fault,
-            h,
-        )?;
+        macro_rules! launch {
+            ($prepare:ident, $run:ident $(, $ahead:expr)?) => {{
+                let prep = self.module.$prepare(cfg)?;
+                self.module.$run(
+                    stream,
+                    &prep,
+                    a.wg.buf(),
+                    a.wu.buf(),
+                    &a.act.q4,
+                    &a.act.d8,
+                    a.sel,
+                    launch_u32(what, "n_experts", n_experts)?,
+                    launch_u32(what, "rows_per_expert", rpe)?,
+                    launch_u32(what, "n_slots", n_slots)?,
+                    launch_u32(what, "m_cols", m)?,
+                    launch_u32(what, "slots_per_col", spc)?,
+                    launch_u32(what, "n_sb", n_sb)?,
+                    launch_u32(what, "iters", n_sb.div_ceil(4))?,
+                    act,
+                    limit,
+                    $($ahead,)?
+                    fault,
+                    h,
+                )?;
+            }};
+        }
+        if cols {
+            launch!(
+                prepare_mxfp4_gate_up_sel_cols,
+                mxfp4_gate_up_sel_cols,
+                u32::from(self.row_prefetch)
+            );
+        } else {
+            launch!(prepare_mxfp4_gate_up_sel, mxfp4_gate_up_sel);
+        }
         Ok(())
     }
 
@@ -1202,11 +1438,42 @@ impl Mxfp4SelKernels {
         fault: FaultSink,
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
-        let what = "Mxfp4SelKernels::enqueue_down";
+        self.launch_down8(stream, a, false, fault, y)
+    }
+
+    /// [`Self::enqueue_down`] over a run whose slots can name one expert
+    /// (`mxfp4_gemv_sel_cols`, module doc): the same rows bit for bit, each
+    /// distinct expert's weights read once, with the same refusals.
+    pub fn enqueue_down_cols(
+        &self,
+        stream: &CudaStream,
+        a: &SelDown<'_>,
+        fault: FaultSink,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        self.launch_down8(stream, a, true, fault, y)
+    }
+
+    /// The down launch over the 128-value activation of `a`, slot-local or,
+    /// under `cols`, each distinct expert once a run.
+    fn launch_down8(
+        &self,
+        stream: &CudaStream,
+        a: &SelDown<'_>,
+        cols: bool,
+        fault: FaultSink,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = if cols {
+            "Mxfp4SelKernels::enqueue_down_cols"
+        } else {
+            "Mxfp4SelKernels::enqueue_down"
+        };
         let n_blk = 8 * a.act.n_sb();
         let q_stride = 256 * a.act.n_sb().div_ceil(4);
         self.launch_down(
             what,
+            cols,
             stream,
             (a.w, n_blk, a.rows_per_expert),
             (&a.act.q4, &a.act.d8, q_stride, 2, a.act.m()),
@@ -1233,10 +1500,55 @@ impl Mxfp4SelKernels {
         fault: FaultSink,
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
-        let what = "Mxfp4SelKernels::enqueue_down32";
+        self.launch_down32(
+            stream,
+            (w, act),
+            (sel, n_slots),
+            rows_per_expert,
+            false,
+            fault,
+            y,
+        )
+    }
+
+    /// [`Self::enqueue_down32`] over a run whose slots can name one expert, as
+    /// [`Self::enqueue_down_cols`].
+    pub fn enqueue_down32_cols(
+        &self,
+        stream: &CudaStream,
+        w_act: (&DeviceTensor<u32>, &Q8Blocks32),
+        slots: (&DeviceBuffer<u32>, usize),
+        rows_per_expert: usize,
+        fault: FaultSink,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        self.launch_down32(stream, w_act, slots, rows_per_expert, true, fault, y)
+    }
+
+    /// The down launch over a 32-value activation, as [`Self::launch_down8`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the stream, stack, activation, slots, form, sink and output (rust-quality R8)"
+    )]
+    fn launch_down32(
+        &self,
+        stream: &CudaStream,
+        (w, act): (&DeviceTensor<u32>, &Q8Blocks32),
+        (sel, n_slots): (&DeviceBuffer<u32>, usize),
+        rows_per_expert: usize,
+        cols: bool,
+        fault: FaultSink,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = if cols {
+            "Mxfp4SelKernels::enqueue_down32_cols"
+        } else {
+            "Mxfp4SelKernels::enqueue_down32"
+        };
         let n_blk = act.k() / mxfp4::BLOCK_VALUES;
         self.launch_down(
             what,
+            cols,
             stream,
             (w, n_blk, rows_per_expert),
             (&act.q, &act.d8, act.q_stride(), 0, act.m()),
@@ -1246,7 +1558,8 @@ impl Mxfp4SelKernels {
         )
     }
 
-    /// `mxfp4_gemv_sel` over the stack `w` of rows of `n_blk` file blocks
+    /// `mxfp4_gemv_sel`, or under `cols` `mxfp4_gemv_sel_cols`, over the stack
+    /// `w` of rows of `n_blk` file blocks
     /// and an activation of `m` columns, `q_stride` words and `n_blk >>
     /// d_shift` scales a column: the stack's rows, the slots and the ids
     /// checked, as `what`'s.
@@ -1257,6 +1570,7 @@ impl Mxfp4SelKernels {
     fn launch_down(
         &self,
         what: &'static str,
+        cols: bool,
         stream: &CudaStream,
         (w, n_blk, rpe): (&DeviceTensor<u32>, usize, usize),
         (q, d8, q_stride, d_shift, m): (
@@ -1275,27 +1589,49 @@ impl Mxfp4SelKernels {
             crate::kquant::sel::check_down_slots(what, n_slots, rpe, m, sel.len(), y.len())?;
         // The body divides thread rows in u32.
         launch_u32(what, "n_slots * rows_per_expert", slot_rows)?;
-        let grid = launch_u32(what, "grid", slot_rows.div_ceil(ROWS_PER_BLOCK))?;
-        let prep = self
-            .module
-            .prepare_mxfp4_gemv_sel(LaunchConfig1D::new(grid, BLOCK, 0))?;
-        self.module.mxfp4_gemv_sel(
-            stream,
-            &prep,
-            w.buf(),
-            q,
-            d8,
-            sel,
-            launch_u32(what, "n_experts", n_experts)?,
-            launch_u32(what, "rows_per_expert", rpe)?,
-            launch_u32(what, "n_slots", n_slots)?,
-            launch_u32(what, "n_blk", n_blk)?,
-            launch_u32(what, "q_stride", q_stride)?,
-            launch_u32(what, "d_stride", n_blk >> d_shift)?,
-            launch_u32(what, "d_shift", d_shift)?,
-            fault,
-            y,
-        )?;
+        let (grid, slot_warps) = if cols {
+            down_cols_grid(what, n_slots, rpe)?
+        } else {
+            (
+                launch_u32(what, "grid", slot_rows.div_ceil(ROWS_PER_BLOCK))?,
+                0,
+            )
+        };
+        let cfg = LaunchConfig1D::new(grid, BLOCK, 0);
+        macro_rules! launch {
+            ($prepare:ident, $run:ident $(, $more:expr)*) => {{
+                let prep = self.module.$prepare(cfg)?;
+                self.module.$run(
+                    stream,
+                    &prep,
+                    w.buf(),
+                    q,
+                    d8,
+                    sel,
+                    launch_u32(what, "n_experts", n_experts)?,
+                    launch_u32(what, "rows_per_expert", rpe)?,
+                    launch_u32(what, "n_slots", n_slots)?,
+                    launch_u32(what, "n_blk", n_blk)?,
+                    launch_u32(what, "q_stride", q_stride)?,
+                    launch_u32(what, "d_stride", n_blk >> d_shift)?,
+                    launch_u32(what, "d_shift", d_shift)?,
+                    $($more,)*
+                    fault,
+                    y,
+                )?;
+            }};
+        }
+        if cols {
+            launch!(
+                prepare_mxfp4_gemv_sel_cols,
+                mxfp4_gemv_sel_cols,
+                slot_warps,
+                DOWN_WARP_ROWS,
+                u32::from(self.row_prefetch)
+            );
+        } else {
+            launch!(prepare_mxfp4_gemv_sel, mxfp4_gemv_sel);
+        }
         Ok(())
     }
 }

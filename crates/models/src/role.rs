@@ -7,6 +7,9 @@ use std::fmt;
 pub enum Role {
     /// Attention, its compressor and its indexer: on the layer's card.
     Attention,
+    /// The value and score projections of an indexer that pools its keys, read as Q8_0 planes only:
+    /// on the layer's card, an f32 one requantized to those planes at load.
+    IndexPool,
     /// Hyper-connection mixing: on the layer's card.
     HyperConnection,
     /// The router weight and its selection bias: on the layer's card.
@@ -53,6 +56,7 @@ impl fmt::Display for Role {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Role::Attention => "attn",
+            Role::IndexPool => "index_pool",
             Role::HyperConnection => "hc",
             Role::Router => "router",
             Role::FfnNorm => "ffn_norm",

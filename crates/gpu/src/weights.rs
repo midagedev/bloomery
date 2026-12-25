@@ -143,6 +143,14 @@ pub enum DevWeight {
         e: DeviceTensor<u32>,
         k: usize,
     },
+    /// bloomery's MXFP6 file tensor (`GgmlType::MXFP6`) in the two planes of
+    /// `crate::mxfp6` (`CardFormat::Mxfp6Planes`): `qs` rows × 3k/16 words of
+    /// six-bit codes, `e` rows × k/128 scale words. `k` is a multiple of 512.
+    Mxfp6 {
+        qs: DeviceTensor<u32>,
+        e: DeviceTensor<u32>,
+        k: usize,
+    },
     /// bloomery's FP8_B128 file tensor (`GgmlType::FP8_B128`) in the same
     /// two planes (`CardFormat::Fp8B128Planes`), `e` one f32 scale a word
     /// (a 128-value block's). `k` is a multiple of 128. `scales` is
@@ -185,6 +193,7 @@ impl DevWeight {
             DevWeight::Nvfp4 { qs, .. }
             | DevWeight::Nvfp4Stack { qs, .. }
             | DevWeight::Mxfp8 { qs, .. }
+            | DevWeight::Mxfp6 { qs, .. }
             | DevWeight::Fp8B128 { qs, .. } => qs.rows(),
         }
     }
@@ -203,6 +212,7 @@ impl DevWeight {
             | DevWeight::Nvfp4 { k, .. }
             | DevWeight::Nvfp4Stack { k, .. }
             | DevWeight::Mxfp8 { k, .. }
+            | DevWeight::Mxfp6 { k, .. }
             | DevWeight::Fp8B128 { k, .. } => *k,
         }
     }
@@ -238,7 +248,9 @@ impl DevWeight {
             | DevWeight::Nvfp4Stack { qs, e, scales, .. } => {
                 vec![held(qs), held(e), held(scales)]
             }
-            DevWeight::Mxfp8 { qs, e, .. } | DevWeight::Fp8B128 { qs, e, .. } => {
+            DevWeight::Mxfp8 { qs, e, .. }
+            | DevWeight::Mxfp6 { qs, e, .. }
+            | DevWeight::Fp8B128 { qs, e, .. } => {
                 vec![held(qs), held(e)]
             }
         }
@@ -894,7 +906,7 @@ impl Weights {
                 return self.join_byte_rows(
                     stream,
                     (parts, joint),
-                    |k| k / 32,
+                    |k| (k / 4, k / 32),
                     |w| match w {
                         DevWeight::Q8_0 { qs, d, k } => Some((qs, d, *k)),
                         _ => None,
@@ -906,12 +918,24 @@ impl Weights {
                 return self.join_byte_rows(
                     stream,
                     (parts, joint),
-                    E4m3Scales::e_cols,
+                    |k| (k / 4, E4m3Scales::e_cols(k)),
                     |w| match w {
                         DevWeight::Mxfp8 { qs, e, k } => Some((qs, e, *k)),
                         _ => None,
                     },
                     |qs, e, k| DevWeight::Mxfp8 { qs, e, k },
+                );
+            }
+            Some(DevWeight::Mxfp6 { .. }) => {
+                return self.join_byte_rows(
+                    stream,
+                    (parts, joint),
+                    |k| (E4m3Scales::Mxfp6.code_cols(k), E4m3Scales::e_cols(k)),
+                    |w| match w {
+                        DevWeight::Mxfp6 { qs, e, k } => Some((qs, e, *k)),
+                        _ => None,
+                    },
+                    |qs, e, k| DevWeight::Mxfp6 { qs, e, k },
                 );
             }
             Some(DevWeight::Fp8B128 { .. }) => {
@@ -928,7 +952,7 @@ impl Weights {
                 return self.join_byte_rows(
                     stream,
                     (parts, joint),
-                    E4m3Scales::e_cols,
+                    |k| (k / 4, E4m3Scales::e_cols(k)),
                     |w| match w {
                         DevWeight::Fp8B128 { qs, e, k, .. } => Some((qs, e, *k)),
                         _ => None,
@@ -1124,9 +1148,9 @@ impl Weights {
         Ok(())
     }
 
-    /// [`Weights::join_rows`] over parts in two planes, one byte a value
-    /// (Q8_0, MXFP8 or FP8_B128): every part resident in the first part's format at its
-    /// width `k`, `scale_cols(k)` entries a row of the scale plane,
+    /// [`Weights::join_rows`] over parts in two planes, codes and scales
+    /// (Q8_0, MXFP8, MXFP6 or FP8_B128): every part resident in the first part's format at its
+    /// width `k`, `cols(k)` words and entries a row of the two planes,
     /// their rows one after another in each of the two planes (`qs` words,
     /// the scales), filed as `joint` in that format — every row the bits its
     /// own tensor holds. `planes` reads a part's planes and width, `None` for
@@ -1137,7 +1161,7 @@ impl Weights {
         &mut self,
         stream: &CudaStream,
         (parts, joint): (&[&str], String),
-        scale_cols: fn(usize) -> usize,
+        cols: fn(usize) -> (usize, usize),
         planes: PartPlanes<S>,
         wrap: impl FnOnce(DeviceTensor<u32>, DeviceTensor<S>, usize) -> DevWeight,
     ) -> Result<(), GpuError> {
@@ -1153,11 +1177,7 @@ impl Weights {
                 ));
             };
             let want = *width.get_or_insert(k);
-            if k != want
-                || qs.cols() != want / 4
-                || d.cols() != scale_cols(want)
-                || qs.rows() != d.rows()
-            {
+            if k != want || (qs.cols(), d.cols()) != cols(want) || qs.rows() != d.rows() {
                 return Err(GpuError::shape(
                     WHAT,
                     format!(
@@ -1176,21 +1196,22 @@ impl Weights {
         let Some(k) = width else {
             return Err(GpuError::shape(WHAT, "no parts to join"));
         };
+        let (code_cols, scale_cols) = cols(k);
         // SAFETY: the parts' rows sum to `rows` and each part's codes are
         // copied whole below, one after another, so every code element is
         // written on `stream`; a failed copy returns, dropping it unread.
-        let qs = unsafe { DeviceTensor::<u32>::unfilled(stream, rows, k / 4)? };
+        let qs = unsafe { DeviceTensor::<u32>::unfilled(stream, rows, code_cols)? };
         // SAFETY: as the codes, each part's scales are copied whole below, so
         // every scale element is written; a failed copy drops it unread.
-        let d = unsafe { DeviceTensor::<S>::unfilled(stream, rows, scale_cols(k))? };
+        let d = unsafe { DeviceTensor::<S>::unfilled(stream, rows, scale_cols)? };
         let (qs_base, d_base) = (qs.buf().cu_deviceptr(), d.buf().cu_deviceptr());
         let mut at = 0usize;
         for (part_qs, part_d) in found {
             let n = part_d.rows();
-            let (words, scales) = (n * (k / 4), n * scale_cols(k));
-            let qs_off = u64::try_from(at * (k / 4) * size_of::<u32>())
+            let (words, scales) = (n * code_cols, n * scale_cols);
+            let qs_off = u64::try_from(at * code_cols * size_of::<u32>())
                 .map_err(|_| GpuError::shape(WHAT, format!("row {at} passes u64")))?;
-            let d_off = u64::try_from(at * scale_cols(k) * size_of::<S>())
+            let d_off = u64::try_from(at * scale_cols * size_of::<S>())
                 .map_err(|_| GpuError::shape(WHAT, format!("row {at} passes u64")))?;
             // SAFETY: rows `at .. at + n` of each plane lie inside the joint's
             // `rows` (the parts' rows sum to `rows`), and each window over the
@@ -1346,6 +1367,18 @@ impl Weights {
                     k: *k,
                 },
                 DevWeight::Mxfp8 {
+                    qs: Self::slice_plane(WHAT, stream, qs, first_rows, second_rows)?,
+                    e: Self::slice_plane(WHAT, stream, e, first_rows, second_rows)?,
+                    k: *k,
+                },
+            ),
+            DevWeight::Mxfp6 { qs, e, k } => (
+                DevWeight::Mxfp6 {
+                    qs: Self::slice_plane(WHAT, stream, qs, 0, first_rows)?,
+                    e: Self::slice_plane(WHAT, stream, e, 0, first_rows)?,
+                    k: *k,
+                },
+                DevWeight::Mxfp6 {
                     qs: Self::slice_plane(WHAT, stream, qs, first_rows, second_rows)?,
                     e: Self::slice_plane(WHAT, stream, e, first_rows, second_rows)?,
                     k: *k,
@@ -1711,14 +1744,18 @@ impl Weights {
         }
     }
 
-    /// The planes of the resident E4M3 weight `name` (MXFP8 or FP8_B128) and
+    /// The planes of the resident E4M3 weight `name` (MXFP8, MXFP6 or FP8_B128) and
     /// the scales they hold; any other variant is refused by name as
     /// `what`'s.
     pub fn e4m3(&self, what: &'static str, name: &str) -> Result<E4m3Weight<'_>, GpuError> {
         let (qs, e, scales) = match self.resident(what, name)? {
             DevWeight::Mxfp8 { qs, e, .. } => (qs, e, E4m3Scales::Mxfp8),
+            DevWeight::Mxfp6 { qs, e, .. } => (qs, e, E4m3Scales::Mxfp6),
             DevWeight::Fp8B128 { qs, e, scales, .. } => (qs, e, *scales),
-            _ => return Err(GpuError::tensor(what, name, "an mxfp8 or fp8_b128 weight")),
+            _ => {
+                let want = "an mxfp8, mxfp6 or fp8_b128 weight";
+                return Err(GpuError::tensor(what, name, want));
+            }
         };
         Ok(E4m3Weight { qs, e, scales })
     }
@@ -2446,7 +2483,7 @@ fn upload_budget(t: &TensorInfo) -> usize {
 /// the module refuses to build otherwise) stage the slices themselves into the
 /// device buffer (a K-quant's zeroed, so its layout's tail stays zero), so no
 /// word is packed on the host; the formats that keep a
-/// file's scale bytes and code bytes in two planes (Q8_0, NVFP4, MXFP8,
+/// file's scale bytes and code bytes in two planes (Q8_0, NVFP4, MXFP8, MXFP6,
 /// FP8_B128: [`crate::planes`]) split their rows straight into the ring's
 /// slots; every other format packs its run on the host and stages the packed
 /// words. Refuses exactly where
@@ -2689,11 +2726,11 @@ fn upload_rows_in(
                 }
             }
         }
-        CardFormat::Mxfp8Planes | CardFormat::Fp8B128Planes => {
-            let scales = if format == CardFormat::Mxfp8Planes {
-                E4m3Scales::Mxfp8
-            } else {
-                E4m3Scales::Fp8B128
+        CardFormat::Mxfp8Planes | CardFormat::Mxfp6Planes | CardFormat::Fp8B128Planes => {
+            let scales = match format {
+                CardFormat::Mxfp8Planes => E4m3Scales::Mxfp8,
+                CardFormat::Mxfp6Planes => E4m3Scales::Mxfp6,
+                _ => E4m3Scales::Fp8B128,
             };
             let e_cols = E4m3Scales::e_cols(k);
             let (qs, e) = if t.ty == GgmlType::BF16 {
@@ -2704,18 +2741,18 @@ fn upload_rows_in(
                     upload_packed(stream, ring, what, name, &e, rows, e_cols)?,
                 )
             } else {
-                let format = scales.planes();
                 upload_split(
                     stream,
                     ring,
                     (what, name),
-                    (format, k / format.code_bytes()),
+                    (scales.planes(), k / scales.block()),
                     (src, take),
-                    (rows, k / 4, e_cols),
+                    (rows, scales.code_cols(k), e_cols),
                 )?
             };
             match scales {
                 E4m3Scales::Mxfp8 => DevWeight::Mxfp8 { qs, e, k },
+                E4m3Scales::Mxfp6 => DevWeight::Mxfp6 { qs, e, k },
                 E4m3Scales::Fp8B128 | E4m3Scales::Fp8Rows => {
                     // The first row refuses a tiled file before the slices are joined.
                     let row = |s: &&[u8]| one_scale_a_row(&s[..s.len().min(k / 128 * 132)], k);
@@ -3189,6 +3226,64 @@ mod tests {
             want.max_abs_err > 0.0,
             "the planes are not the q6_K values exactly"
         );
+    }
+
+    /// An index pool's f32 projection in the card format its role gives it
+    /// ([`CardFormat::Q8_0Planes`], `placement::card_format_of_role`) uploads as the Q8_0 planes
+    /// [`gguf::requant`] makes of its rows, at the plan's device bytes: the 128 x 128 compressor
+    /// matrices a llama.cpp-converted Hy4.1-flash file keeps in f32. Mutant: the format left to the
+    /// file's type (an f32 weight, which `Weights::q8_planes` refuses).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_an_f32_index_pool_projection_uploads_as_q8_0_planes() {
+        let (_ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let (rows, k) = (128usize, 128usize);
+        let mut state = 0x2545_f491_u32;
+        let mut file = Vec::with_capacity(rows * k * 4);
+        for _ in 0..rows * k {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = (f64::from(state) / f64::from(u32::MAX) - 0.5) as f32;
+            file.extend_from_slice(&v.to_le_bytes());
+        }
+        let t = TensorInfo {
+            name: "blk.0.indexer_compressor_gate.weight".into(),
+            ty: GgmlType::F32,
+            dims: vec![k as u64, rows as u64],
+            offset: 0,
+            nbytes: file.len() as u64,
+        };
+        let format = ::model::placement::card_format_of_role(
+            GgmlType::F32,
+            ::model::placement::Role::IndexPool,
+        )
+        .expect("a card format");
+        let planned = format
+            .resident_bytes(GgmlType::F32, k as u64, rows as u64)
+            .expect("the plan sizes an f32 matrix in q8_0 planes");
+        assert_eq!(planned, 17_408);
+        let mut ring = UploadRing::new(&stream, file.len()).expect("a ring");
+        let spans = [&file[..]];
+        let w = upload_rows(&stream, &mut ring, "test", format, &t, rows, &spans, None)
+            .expect("an f32 matrix uploads in q8_0 planes");
+        ring.finish(&stream).expect("the copies");
+        assert_eq!(w.resident_bytes() as u64, planned, "the plan's bytes");
+        let DevWeight::Q8_0 { qs, d, k: width } = &w else {
+            panic!("a q8_0 weight, not another resident form");
+        };
+        assert_eq!(*width, k, "the row width");
+        let want = gguf::requant::q8_0_of_rows(GgmlType::F32, &file, rows, k)
+            .expect("the file's rows requantize");
+        // Half a code of the block's step and the f16 scale's rounding, at |v| of a half at most.
+        assert!(
+            want.max_abs_err <= 0.5625 * 0.5 / 127.0,
+            "{}",
+            want.max_abs_err
+        );
+        let blocks = want.bytes.as_chunks::<34>().0.iter();
+        let blocks: Vec<Q8Block> = blocks.map(Q8Block::from_bytes).collect();
+        let (want_q, want_d) = q8_0_planes(&blocks);
+        assert_eq!(qs.buf().to_host_vec(&stream).expect("the codes"), want_q);
+        assert_eq!(d.buf().to_host_vec(&stream).expect("the scales"), want_d);
     }
 
     /// The head is `output.weight` when the file has it, the token embedding

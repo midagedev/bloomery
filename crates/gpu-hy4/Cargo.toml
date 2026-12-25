@@ -19,6 +19,8 @@ bloomery-gpu = { path = "../gpu" }
 # Host only: the header read, the host embedding and engram rows, the engram hash, the context bound.
 bloomery-engram = { path = "../engram" }
 bloomery-gguf = { path = "../gguf" }
+# Host only: the DFly2.1 draft's statement (`dfly`).
+bloomery-hf = { path = "../hf" }
 bloomery-levers = { path = "../levers" }
 bloomery-model = { path = "../model" }
 # The placed step's walk around the host leg (`runtime::sched`) and the routed run (`runtime::layer`).

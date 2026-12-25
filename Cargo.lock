@@ -382,6 +382,7 @@ dependencies = [
  "bloomery-engram",
  "bloomery-gguf",
  "bloomery-gpu",
+ "bloomery-hf",
  "bloomery-levers",
  "bloomery-model",
  "bloomery-runtime",

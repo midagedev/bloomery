@@ -64,7 +64,7 @@ use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::{GpuModel, best};
 use bloomery_gpu_gates::bind::{Cached, PutBack, byte_failure, put_back};
 use bloomery_gpu_gates::generate::Place;
-use bloomery_gpu_gates::{GateError, record, side_seat};
+use bloomery_gpu_gates::{GateError, model_file, record, side_seat};
 use bloomery_gpu_mistral5::body::Body;
 use bloomery_gpu_mistral5::body::seq::{
     SAVED_POINTS, Seq5, seq_bytes, seq_put, seq_restore, seq_resume, seq_resume_prefix, seq_save,
@@ -72,7 +72,7 @@ use bloomery_gpu_mistral5::body::seq::{
 };
 use bloomery_gpu_mistral5::body::walk::{self, MtpWalk};
 use bloomery_levers::DraftWord;
-use gguf::Split;
+use gguf::{GgmlType, Split};
 use model::arch::Arch;
 use model::arch::mistral5::hparams::Hparams;
 use model::arch::mistral5::place::{
@@ -117,6 +117,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::RESIDENCY,
     bloomery_levers::XSTREAM,
     bloomery_levers::BULK_PROMPT,
+    bloomery_levers::MXFP6,
     bloomery_levers::HOST_POPULATE,
     bloomery_levers::HOST_LOCK,
     bloomery_levers::CARD_DONTNEED,
@@ -138,6 +139,8 @@ static FOUND: OnceLock<Option<Found>> = OnceLock::new();
 struct Found {
     /// The model's path, which the block's source is found from (`walk::draft_source`).
     path: PathBuf,
+    /// What the trunk's load asked of the folder's map, which the block is asked too.
+    ask: model_hf::folder::Ask,
     /// The trunk's header facts the block is read by.
     hp: Hparams,
     /// The card bytes the drafted plan reserves beside its terms
@@ -157,9 +160,10 @@ fn found_of(path: &Path, header: &Split) -> Result<Option<Found>, GateError> {
     let word = levers
         .draft_word(&[DraftWord::Mtp, DraftWord::Off])
         .map_err(|e| e.to_string())?;
+    let ask = model_file::ask(levers.mxfp6());
     let found = word != Some(DraftWord::Off)
         && Hparams::read(header)?.n_nextn == 1
-        && walk::draft_source(path)?.is_some();
+        && walk::draft_source(path, ask)?.is_some();
     let Some(depth) = draft_depth(word, None, found).map_err(|e| format!("BLOOMERY_DRAFT: {e}"))?
     else {
         return Ok(None);
@@ -167,10 +171,28 @@ fn found_of(path: &Path, header: &Split) -> Result<Option<Found>, GateError> {
     let inputs = plan_inputs_drafted(header, bloomery_gpu_mistral5::body::PASS_ROWS, depth + 1)?;
     Ok(Some(Found {
         path: path.to_owned(),
+        ask,
         hp: inputs.hp.clone(),
         reserve: inputs.prompt_reserve,
         depth,
     }))
+}
+
+/// The types of the tensors `header` holds.
+fn types_of(header: &Split) -> impl Iterator<Item = GgmlType> {
+    header.iter_tensors().map(|(_, t)| t.ty)
+}
+
+/// The word a load of tensors of `types` adds to its cache files' identity: a state of a stream in f32
+/// (`residual_in_fp32`), or one that six-bit words wrote (`mxfp6`), continues under neither the other stream nor the other
+/// words. Eight-bit words add none, as the releases that held no others wrote their files.
+fn config_word(types: impl IntoIterator<Item = GgmlType>, fp32: bool) -> Option<&'static str> {
+    match (model_file::six_held(types), fp32) {
+        (false, false) => None,
+        (false, true) => Some("residual_in_fp32"),
+        (true, false) => Some("mxfp6"),
+        (true, true) => Some("mxfp6 residual_in_fp32"),
+    }
 }
 
 impl Family for Mistral5 {
@@ -219,6 +241,13 @@ impl Family for Mistral5 {
         };
         if FOUND.get().is_none() {
             let found = found_of(path, &read.split)?;
+            let levers = bloomery_levers::Levers::from_env().map_err(|e| e.to_string())?;
+            let six = model_file::six_held(types_of(&read.split));
+            eprintln!(
+                "{}: {}",
+                self::FAMILY,
+                model_file::step_words_line(six, path.is_dir(), levers.mxfp6())
+            );
             // A second read of the same run finds the cell set: the first read's answer stands.
             let _ = FOUND.set(found);
         }
@@ -246,7 +275,7 @@ impl Family for Mistral5 {
             )
             .into());
         };
-        let source = walk::draft_source(&found.path)?.ok_or_else(|| {
+        let source = walk::draft_source(&found.path, found.ask)?.ok_or_else(|| {
             format!(
                 "the next-token block of {} was found at the read and is gone now",
                 found.path.display()
@@ -326,9 +355,12 @@ impl Family for Mistral5 {
         inputs.hp.release_name()
     }
 
-    /// A config whose stream is f32 (`residual_in_fp32`) runs another state over the same weights.
+    /// What the files' bytes do not show of the state a load writes ([`config_word`]).
     fn identity_word(inputs: &PlanInputs) -> Option<&'static str> {
-        inputs.hp.wide.fp32.then_some("residual_in_fp32")
+        config_word(
+            inputs.model.tensors.iter().map(|t| t.ty),
+            inputs.hp.wide.fp32,
+        )
     }
 
     /// A context of no position or past the one the file trains is refused by name.
@@ -825,6 +857,56 @@ pub fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cache file's identity names six-bit words, so a file of eight-bit ones is another model's to a six-bit server and
+    /// the reverse, by the digest alone; an eight-bit load and the Flash (no six-bit tensor, an f32 stream) keep the word
+    /// they had, so files written before six-bit words load still. Mutant: the types not read.
+    #[test]
+    fn a_cache_file_names_the_words_that_wrote_it() {
+        use GgmlType::{BF16, F32, MXFP4_ROWS, MXFP6, MXFP8};
+        let eight = [BF16, MXFP8, MXFP4_ROWS, F32];
+        let six = [BF16, MXFP6, MXFP4_ROWS, F32];
+        assert_eq!(config_word(eight, false), None);
+        assert_eq!(config_word(eight, true), Some("residual_in_fp32"));
+        let id = |types: [GgmlType; 4], fp32| {
+            let files = serve::cachefile::Identity {
+                family: FAMILY.to_owned(),
+                arch: FAMILY.to_owned(),
+                quant: "MXFP4".to_owned(),
+                n_vocab: 262_144,
+                digest: "sha256:0".to_owned(),
+                shards: vec![1],
+                ctx: 8192,
+                ctx_grows: false,
+                encoder: None,
+                state_format: "mistral5-seq-2".to_owned(),
+            };
+            match config_word(types, fp32) {
+                Some(word) => files.with_config(word),
+                None => files,
+            }
+        };
+        let loads = [
+            id(eight, false),
+            id(six, false),
+            id(eight, true),
+            id(six, true),
+        ];
+        for (i, file) in loads.iter().enumerate() {
+            for (j, server) in loads.iter().enumerate() {
+                let fields: Vec<_> = file
+                    .differs(server, false)
+                    .iter()
+                    .map(|d| d.field)
+                    .collect();
+                assert_eq!(
+                    fields,
+                    if i == j { vec![] } else { vec!["digest"] },
+                    "{i} {j}"
+                );
+            }
+        }
+    }
 
     /// The row's own template passes silent; another is named, with the path.
     #[test]

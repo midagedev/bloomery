@@ -451,7 +451,7 @@ pub fn window_row(b: u32, t: usize, slot: usize, ring_rows: u32) -> usize {
 /// The segment walk reads its source only as `kvw.add(word)`, so this is what
 /// lets one walk read the two buffers in slot order without copying either.
 #[derive(Clone, Copy)]
-struct RingRows {
+pub(crate) struct RingRows {
     ring: *const u32,
     stage: *const u32,
     /// Words of the ring: the first word past it is staging word 0.
@@ -460,7 +460,7 @@ struct RingRows {
 
 impl RingRows {
     /// The ring's `ring_rows` rows of [`MMA_WIDTH`] f16, then the staging rows.
-    fn split(ring: &[u16], stage: &[u16], ring_rows: u32) -> RingRows {
+    pub(crate) fn split(ring: &[u16], stage: &[u16], ring_rows: u32) -> RingRows {
         RingRows {
             ring: ring.as_ptr().cast(),
             stage: stage.as_ptr().cast(),
@@ -474,7 +474,7 @@ impl RingRows {
     ///
     /// `word` is inside the row space: below the ring's words a word of the
     /// ring, else `word − ring_words` a word of the staging rows.
-    unsafe fn add(self, word: usize) -> *const u32 {
+    pub(crate) unsafe fn add(self, word: usize) -> *const u32 {
         let ring_words = self.ring_words as usize;
         if word < ring_words {
             // SAFETY: a word of the ring (the caller's contract).

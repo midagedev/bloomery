@@ -13,6 +13,7 @@
 //! table does not list is [`AVAILABLE`].
 
 use gguf::Split;
+use gguf::arch::hy_v4_flash::{TAGS, tag_of};
 use models::shape::rules;
 use models::{
     Act, Arch, ChatSpec, Collapse, EngramSpec, Extra, Ffn, HcKind, HcSpec, Latent, LatentOut,
@@ -43,6 +44,32 @@ pub const REASONING: ReasoningFormat = ReasoningFormat::ThinkSpan {
     open: "<think:6124c78e>",
     close: "</think:6124c78e>",
 };
+
+/// [`REASONING`] as the Hy4.1-flash checkpoint's template and vocabulary spell it, and a file
+/// converted from it.
+pub const REASONING_41: ReasoningFormat = ReasoningFormat::ThinkSpan {
+    open: "<think:opensource>",
+    close: "</think:opensource>",
+};
+
+/// The reasoning span under the tag the file's own chat template writes in every special token
+/// ([`tag_of`]). A template with another tag is refused by name: the span would never close, and
+/// every answer would read as reasoning. A file with no template renders no chat; it keeps Hy4-flash's.
+fn reasoning_of(template: Option<&str>) -> Result<ReasoningFormat, PlacementError> {
+    let Some(source) = template else {
+        return Ok(REASONING);
+    };
+    match tag_of(source) {
+        Some(tag) if tag == TAGS[0] => Ok(REASONING),
+        Some(_) => Ok(REASONING_41),
+        None => Err(PlacementError::Metadata {
+            key: "tokenizer.chat_template".to_string(),
+            detail: format!(
+                "writes its special tokens with none of the tags {TAGS:?}, or with both"
+            ),
+        }),
+    }
+}
 
 /// What the hy4 body runs that the common table ([`coverage::AVAILABLE`]) does not list for it: one
 /// row per composed owner, citing the constant or function that owns it. The widths are the
@@ -143,7 +170,8 @@ pub const AVAILABLE: &[Available] = &[
 pub fn read(split: &Split) -> Result<Read, PlacementError> {
     let hp = Hparams::read(split)?;
     let tensors = roles::classify(split, &hp)?;
-    let chat = chat_of(split, TOOLS, Some(REASONING))?;
+    let mut chat = chat_of(split, TOOLS, None)?;
+    chat.reasoning = Some(reasoning_of(chat.template.as_deref())?);
     if chat.pre != PRE {
         return Err(PlacementError::Metadata {
             key: "tokenizer.ggml.pre".to_string(),

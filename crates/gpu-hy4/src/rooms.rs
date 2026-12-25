@@ -235,13 +235,15 @@ impl ElasticBody for Body {
 }
 
 /// The rooms [`fit_rooms`] runs: every sparse layer's cache, the placed load's residency machine
-/// the one that frees expert bytes for them. The body shares no page between two sequences, so a
-/// fit only backs pages.
+/// the one that frees expert bytes for them.
 impl KvRoomBody for Body {
     const WHAT: &'static str = WHAT;
 
-    fn fit_each(&mut self, _pos: usize, through: usize) -> Result<(), GpuError> {
-        self.rooms_mut().try_for_each(|room| room.fit(through))
+    fn fit_each(&mut self, pos: usize, through: usize) -> Result<(), GpuError> {
+        self.rooms_mut().try_for_each(|room| {
+            room.fit(through)?;
+            room.own_from(pos)
+        })
     }
 
     fn asks(&self, through: usize) -> usize {

@@ -1,0 +1,22 @@
+# Hy4.1-Flash's DFly2.1 draft found beside the model against BLOOMERY_DRAFT=off on one RTX 5090, most experts on the host: the shipped
+# 0.4.15 server, bloomery's own file, ctx 8192, ten texts of 256 ids, greedy. Arms found / plain / found / plain (hy41-draft-sit.sh).
+# The reading this one replaces, build 558a64dbc on 2026-12-25: UNTIMED, one hold (plain / found / plain), builds running on the host.
+# Found over plain, mean of ten: 1.10 over both plains (1.13 and 1.08 over each), with a 6 % drift between the plains' means. A single
+# text's plain runs gave equal ids at 0.85 to 1.35 of each other. Six texts above both plains, four between, none below both. The code
+# text code0 read 1.00 of one plain and 0.74 of the other and is open.
+# The rule, fixed before the run: a text is worse if the mean of its two found runs is below 0.97 of each of its two plain runs. The
+# earlier reading's arms are not pooled in: another binary, a busy host.
+# Two rounds see 2.6 % at the default 0.6 % scatter. That scatter is not measured for these texts: a text whose two plains differ by
+# more than 3 % is one the rule cannot settle at 3 %, and the script names it.
+kind: ab
+question: with the draft on by default, is any of the ten texts slower than plain steps on the 5090, and what is the mean gain?
+term: tok/s @ n=256, depth 42 to 73, mean over ten texts, RTX 5090, found draft over BLOOMERY_DRAFT=off
+unit: %
+predict: 5..20
+rounds: 2
+condition: one lease, the 5090 alone, the model file's pages held in memory for all four arms; each found arm's log holds a
+  `draft cost` record and proposals, each plain arm's neither; the script stops with an error otherwise
+decide-in: no text worse by the rule: the draft stays on by default on both machines, and docs/serving.md takes these rates in place of the
+  untimed ones; any text worse: on by default for unified memory only (land2-unified-only.patch over the head)
+decide-below: the rule as above; besides, the release notes claim no gain on the 5090, and the verify walls are read against the step's
+decide-above: the rule as above; besides, the plain arms' plan lines and rates are read first, since a slow plain arm looks like a gain

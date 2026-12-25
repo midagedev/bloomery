@@ -11,7 +11,7 @@ use model::fixture::{FilePlan, FixtureSpec, Rule};
 
 #[path = "common/hy4_header.rs"]
 mod hy4_header;
-use hy4_header::{TENSORS, header};
+use hy4_header::{TENSORS, converted_header, header};
 
 /// Whether layer `l` of the real file runs sparse attention: 0, 1 and every fourth from 5.
 fn dsa(l: usize) -> bool {
@@ -499,4 +499,40 @@ fn hy4_fixture_cut() {
         bad.len(),
         bad.join("\n  ")
     );
+}
+
+/// The cut of the file llama.cpp's converter makes of Hy4.1-flash keeps that file's form: the same
+/// five layers, the engram table IQ4_NL (54 B a row), the compressor's two projections F32, the rope
+/// sections copied and no next-token key, and it reads through the engine's reader. Mutant:
+/// `rope.dimension_sections` out of the key table, or `nextn_predict_layers` back in the required keys
+/// (the plan is refused).
+#[test]
+fn a_converted_file_cuts_to_its_own_form() {
+    let source = converted_header("hy41-fixture-source");
+    let spec = hy4::converted_spec();
+    let plan = model::fixture::plan(&spec, &source, None, &spec.options())
+        .unwrap_or_else(|e| panic!("plan: {e}"));
+    let layouts = plan.target.layouts().expect("the plan lays out");
+    let path =
+        std::env::temp_dir().join(format!("bloomery-hy41-fixture-{}.gguf", std::process::id()));
+    let fx = Split::header_only(path, &layouts[0].1).expect("the header-only split opens");
+    let hp = Hparams::read(&fx).unwrap_or_else(|e| panic!("the fixture's hparams: {e}"));
+    assert_eq!((hp.n_block, hp.n_layer), (5, 5));
+    assert_eq!(hp.sections, Some([12, 10, 10, 0]));
+    assert!(fx.value("hy_v4_flash.nextn_predict_layers").is_none());
+    let rows = hp.engram.as_ref().expect("the sites").rows;
+    let (_, table) = fx.find("per_layer_token_embd.weight").expect("the table");
+    assert_eq!((table.ty, table.nbytes), (GgmlType::IQ4_NL, 54 * rows));
+    for l in [0, 1, 4] {
+        for part in ["value", "gate"] {
+            let name = format!("blk.{l}.indexer_compressor_{part}.weight");
+            let (_, t) = fx.find(&name).expect("a compressor projection");
+            assert_eq!(
+                (t.ty, &t.dims[..]),
+                (GgmlType::F32, &[128, 128][..]),
+                "{name}"
+            );
+        }
+    }
+    hy4::check_kinds(&spec, &fx, &source).unwrap_or_else(|e| panic!("check_kinds: {e}"));
 }

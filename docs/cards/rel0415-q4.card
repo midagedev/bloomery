@@ -1,0 +1,12 @@
+# 0.4.15, Qwen4-35B-A3B UD-Q4_K_XL with DFlash 2 on the shipped sm_120a archive's bloomery-serve (the sitting's cells time the default draft): the four texts of the q4gap A/Bs, 2,000 ids of structured
+# text, the second request of each, two servers an arm. Plain steps and DFlash 2; the default MTP is the sitting's.
+kind: baseline
+question: does the 0.4.15 archive decode Qwen4-35B-A3B's conversation text with DFlash 2 at the rate the tree's binary read?
+term: tg tok/s (timings.predicted_per_second) of the conversation, DFlash 2 arm, second request, RTX 5090 32 GB
+unit: tok/s
+predict: 475..510
+condition: one lease, the 5090 alone, tools/ref/fixture-serve.py on the 0.4.15 sm_120a archive's server, two rounds
+reason: 492.8 on the tree's binary (five rounds, one lease, PR 1441); nothing merged after it touches Qwen4's step
+decide-in: the README's DFlash 2 row takes the readings
+decide-below: under 475: read the draft's ids a window beside 1441's before the tag
+decide-above: over 510: read the generated text's length

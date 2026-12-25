@@ -1,5 +1,6 @@
 //! GPU gate for Hy4-flash's common card kernels: the identity hyper-connections
-//! (`hc_ident`: pre, head, post), the engram delta (`engram_delta`: rows norm,
+//! (`hc_ident`: pre, head, post; `hc_turn`: the four launches between two
+//! sub-layers in one, bit for bit theirs), the engram delta (`engram_delta`: rows norm,
 //! kv bias, delta and mask, with the ROW 3072 key and gate kernels of
 //! `engram_gate::row_3072`) and the 512/16 floor router
 //! (`route_body::sigmoid_512_16`). Synthetic inputs, no model file: the rules
@@ -31,6 +32,7 @@ mod gate {
     };
     use bloomery_gpu::gemm::Gemm32Kernels;
     use bloomery_gpu::hc_ident::{HcIdentKernels, HeadArgs, PostArgs, PreArgs};
+    use bloomery_gpu::hc_turn::{HcTurnKernels, TurnArgs};
     use bloomery_gpu::route_body::sigmoid_512_16::{RouterKernels, RouterOut};
     use bloomery_gpu::routed_block::{RouteIn, RoutedRows, RouterEntry};
     use bloomery_gpu::{DeviceTensor, Fault, FaultSite, Gpu, GpuError, LAYER_NONE};
@@ -58,6 +60,7 @@ mod gate {
     struct Cx {
         gpu: Gpu,
         hc: HcIdentKernels,
+        turn: HcTurnKernels,
         eng: EngramDeltaKernels,
         router: RouterKernels,
         wide: Gemm32Kernels,
@@ -429,6 +432,201 @@ mod gate {
             "hc_pre host boundary",
             named,
             "a short mix is a named Shape error",
+        );
+        Ok(ok)
+    }
+
+    /// What a turn or its chain of launches leaves: the streams, the next gates, the normed rows.
+    type Turned = (Vec<f32>, Vec<f32>, Vec<f32>);
+
+    /// `hc_turn` against the launches it stands for (the output's norm, the post, the next pre and
+    /// its norm), bit for bit at each count of tokens a block of four ends on, with the row past
+    /// the last left as it was; a NaN in one token; a replay; a refusal by name.
+    fn turn_clauses(cx: &Cx) -> Result<bool, GateError> {
+        const MOST: usize = 9;
+        const GUARD: f32 = 7.25;
+        let st = cx.gpu.stream();
+        let mut rng = Rng(0x7a11_0f7e_57ab_1e55);
+        let up = |v: &[f32]| DeviceBuffer::from_host(st, v);
+        // Each token's rows at an amplitude of its own, so a row read for another moves the bits.
+        let spread = |v: &mut [f32], width: usize| {
+            for (t, row) in v.chunks_exact_mut(width).enumerate() {
+                for x in row {
+                    *x *= 1.0 + t as f32 * 0.375;
+                }
+            }
+        };
+        let (mut o, mut res) = (rng.fill(MOST * N, 2.0), rng.fill(MOST * K, 1.0));
+        spread(&mut o, N);
+        spread(&mut res, K);
+        let mix: Vec<f32> = rng.fill(MOST * MIX, 0.5).iter().map(|v| v + 1.0).collect();
+        let gains: Vec<Vec<f32>> = (0..2)
+            .map(|_| rng.fill(N, 0.5).iter().map(|v| v + 1.25).collect())
+            .collect();
+        let (dgain_out, dgain) = (up(&gains[0])?, up(&gains[1])?);
+        let dw = up(&rng.fill(MIX * K, 0.05))?;
+        let (dscale, dbase) = (up(&[1.5f32, 0.7])?, up(&rng.fill(MIX, 1.0))?);
+        let (dmix, dres) = (up(&mix)?, up(&res)?);
+        let (eps_norm, eps_hc, magnitude) = (1e-6f32, 0.05f32, 2.0f32);
+        let fault = cx.gpu.unlabelled_sink();
+        cx.gpu.take_fault()?;
+
+        let chain = |o: &DeviceBuffer<f32>, m: usize| -> Result<Turned, GateError> {
+            let mut x = DeviceBuffer::zeroed(st, m * N)?;
+            let mut out = DeviceBuffer::zeroed(st, m * K)?;
+            let mut mix_next = DeviceBuffer::zeroed(st, m * MIX)?;
+            let mut y = DeviceBuffer::zeroed(st, m * N)?;
+            let elem = cx.gpu.elem();
+            elem.enqueue_rms_norm(st, o, &dgain_out, eps_norm, N, m, &mut x)?;
+            cx.hc.enqueue_post(
+                st,
+                PostArgs {
+                    x: &x,
+                    res: &dres,
+                    mix: &dmix,
+                    n: N,
+                    m,
+                    out: &mut out,
+                },
+            )?;
+            cx.hc.enqueue_pre(
+                st,
+                PreArgs {
+                    x: &out,
+                    w: &dw,
+                    scale: &dscale,
+                    base: &dbase,
+                    eps_norm,
+                    eps_hc,
+                    magnitude,
+                    n: N,
+                    m,
+                    mix: &mut mix_next,
+                    y: &mut y,
+                    fault,
+                },
+            )?;
+            elem.enqueue_rms_norm(st, &y, &dgain, eps_norm, N, m, &mut x)?;
+            st.synchronize()?;
+            Ok((
+                out.to_host_vec(st)?,
+                mix_next.to_host_vec(st)?,
+                x.to_host_vec(st)?,
+            ))
+        };
+        macro_rules! turn_args {
+            ($o:expr, $m:expr, $out:expr, $mix_next:expr, $xn:expr) => {
+                TurnArgs {
+                    o: $o,
+                    gain_out: &dgain_out,
+                    mix: &dmix,
+                    res: &dres,
+                    w: &dw,
+                    scale: &dscale,
+                    base: &dbase,
+                    gain: &dgain,
+                    eps_norm,
+                    eps_hc,
+                    magnitude,
+                    n: N,
+                    m: $m,
+                    out: $out,
+                    mix_next: $mix_next,
+                    xn: $xn,
+                    fault,
+                }
+            };
+        }
+        // A row of guards past the last token in every output.
+        let turned = |o: &DeviceBuffer<f32>, m: usize| -> Result<(Turned, bool), GateError> {
+            let mut out = up(&vec![GUARD; (m + 1) * K])?;
+            let mut mix_next = up(&vec![GUARD; (m + 1) * MIX])?;
+            let mut xn = up(&vec![GUARD; (m + 1) * N])?;
+            cx.turn
+                .enqueue(st, turn_args!(o, m, &mut out, &mut mix_next, &mut xn))?;
+            st.synchronize()?;
+            let mut all = [
+                (out.to_host_vec(st)?, m * K),
+                (mix_next.to_host_vec(st)?, m * MIX),
+                (xn.to_host_vec(st)?, m * N),
+            ];
+            let kept = all
+                .iter()
+                .all(|(v, at)| v[*at..].iter().all(|x| x.to_bits() == GUARD.to_bits()));
+            for (v, at) in &mut all {
+                v.truncate(*at);
+            }
+            let [(out, _), (mix_next, _), (xn, _)] = all;
+            Ok(((out, mix_next, xn), kept))
+        };
+
+        let d_o = up(&o)?;
+        let mut ok = true;
+        for m in [1usize, 3, 4, 6, MOST] {
+            let want = chain(&d_o, m)?;
+            let (got, kept) = turned(&d_o, m)?;
+            let clean = some_fault(cx)?.is_none();
+            let equal = [
+                bits_equal(&got.0, &want.0),
+                bits_equal(&got.1, &want.1),
+                bits_equal(&got.2, &want.2),
+            ];
+            ok &= clause(
+                &format!("hc_turn is the chain tokens={m}"),
+                equal == [true; 3] && kept && clean,
+                &format!("streams,gates,normed={equal:?} past_the_last_kept={kept} clean={clean}"),
+            );
+        }
+
+        // One token's output not finite: its norm has no scale, its rows are NaN and the block's
+        // other tokens are the chain's.
+        let mut bad = o.clone();
+        bad[2 * N + 700] = f32::NAN;
+        let d_bad = up(&bad)?;
+        let want = chain(&d_o, 6)?;
+        let (got, _) = turned(&d_bad, 6)?;
+        let raised = some_fault(cx)?;
+        let others = |a: &[f32], b: &[f32], w: usize| {
+            bits_equal(&a[..2 * w], &b[..2 * w]) && bits_equal(&a[3 * w..], &b[3 * w..])
+        };
+        let spared = others(&got.0, &want.0, K)
+            && others(&got.1, &want.1, MIX)
+            && others(&got.2, &want.2, N);
+        let poisoned = got.0[2 * K..3 * K].iter().all(|v| v.is_nan())
+            && got.2[2 * N..3 * N].iter().all(|v| v.is_nan());
+        ok &= clause(
+            "hc_turn refuses a NaN output",
+            raised == norm_fault() && poisoned && spared,
+            &format!("fault={raised:?} poisoned={poisoned} others_unmoved={spared}"),
+        );
+
+        // One captured launch replays the eager run bit for bit.
+        let mut out = DeviceBuffer::zeroed(st, 6 * K)?;
+        let mut mix_next = DeviceBuffer::zeroed(st, 6 * MIX)?;
+        let mut xn = DeviceBuffer::zeroed(st, 6 * N)?;
+        let graph = cx.gpu.capture(|s| {
+            cx.turn
+                .enqueue(s, turn_args!(&d_o, 6, &mut out, &mut mix_next, &mut xn))
+        })?;
+        let mut replay = graph.node_count() == 1;
+        for _ in 0..2 {
+            graph.launch(st)?;
+            st.synchronize()?;
+            replay &= bits_equal(&out.to_host_vec(st)?, &want.0)
+                && bits_equal(&mix_next.to_host_vec(st)?, &want.1)
+                && bits_equal(&xn.to_host_vec(st)?, &want.2);
+        }
+        replay &= some_fault(cx)?.is_none();
+        ok &= clause("hc_turn capture", replay, "one node, two exact replays");
+
+        let mut short = DeviceBuffer::zeroed(st, 6 * N - 1)?;
+        let e = cx
+            .turn
+            .enqueue(st, turn_args!(&d_o, 6, &mut out, &mut mix_next, &mut short));
+        ok &= clause(
+            "hc_turn host boundary",
+            matches!(e, Err(GpuError::Shape { what, .. }) if what == "hc_turn::enqueue"),
+            "a short normed row is a named Shape error",
         );
         Ok(ok)
     }
@@ -1084,12 +1282,14 @@ mod gate {
         let ctx = gpu.context();
         let cx = Cx {
             hc: HcIdentKernels::load(ctx)?,
+            turn: HcTurnKernels::load(ctx)?,
             eng: EngramDeltaKernels::load(ctx)?,
             router: RouterKernels::load(ctx)?,
             wide: Gemm32Kernels::load(ctx)?,
             gpu,
         };
         let mut ok = hc_clauses(&cx)?;
+        ok &= turn_clauses(&cx)?;
         ok &= engram_clauses(&cx)?;
 
         let normal: Vec<f32> = (0..EXPERTS)

@@ -272,7 +272,9 @@ mod tool {
             .with_host_reading(room)
             .with_bulk_of(&planned);
         // The loss and the importance counts are the router's own unless a dial is set.
-        cfg.body.route = RouteDials::of(cfg.body.route.bonus(), cfg.body.route.topk());
+        if cfg.body.route.bonus_unset() {
+            cfg.body.route = RouteDials::of(None, cfg.body.route.topk());
+        }
         if how.collect {
             // Every layer runs every position, so a weight's counts are the rows fed.
             cfg.body.ced = false;

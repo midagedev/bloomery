@@ -52,6 +52,8 @@
 //!    [`MAX_HEADS`], lists narrower than the forced tail's, a ring that cannot hold a pool launch,
 //!    and a projection that is not 128×128 q8_0.
 //! 9. `shape`: the four entries compile with no local depot.
+//! 10. `prefetch`: of every entry and its `_prefetch` twin in the bundle, the twin alone asks L2 for
+//!     lines: the bits are the same either way, so only the PTX shows an exchanged pair.
 //!
 //! Tiers (`BLOOMERY_TIER`): every clause is synthetic (`tier::sc`) and reads no file; it runs on
 //! either tier.
@@ -75,7 +77,8 @@ mod gate {
     use bloomery_gpu::{DeviceTensor, Fault, FaultSink, FaultSite, Gpu, GpuError};
     use bloomery_gpu_gates::tier;
     use bloomery_gpu_gates::{
-        GateError, NAN_F16, bits_equal, checks_failed, no_local_depot, verdict,
+        GateError, NAN_F16, bits_equal, checks_failed, no_local_depot, prefetch_only_in_twins,
+        verdict,
     };
     use cuda_core::{CudaStream, DeviceBuffer};
     use gguf::quant::{f32_to_f16_bits, half_to_f32};
@@ -366,6 +369,9 @@ mod gate {
             heads: usize,
             scale: f32,
         ) -> Result<Vec<f32>, GateError> {
+            // The grid follows the longest row; a count past the context is refused in the launch.
+            let keys = counts.iter().map(|&c| c as usize).max().unwrap_or(0);
+            let keys = keys.clamp(1, CTX);
             let s = self.stream();
             let pools = pools_for(CTX);
             let qb = DeviceBuffer::from_host(s, q)?;
@@ -385,6 +391,7 @@ mod gate {
                     heads,
                     tokens: counts.len(),
                     ctx: CTX,
+                    keys,
                     kept: KEPT,
                     scale,
                     fault: sink,
@@ -509,6 +516,17 @@ mod gate {
             "index_pool_norm_rope",
             "kpool_score_tail",
             "qsa_topk_tail",
+        ])?);
+        tier::sc(
+            "10 prefetch: of an entry and its `_prefetch` twin, the twin alone asks L2 for lines",
+        )?;
+        tally(prefetch_only_in_twins(&[
+            "hc_ident_pre",
+            "kq_gate_up_act_q4k",
+            "kq_gate_up_act_q5k",
+            "kq_gate_up_act_q8_0",
+            "q8_0_gemv",
+            "q8_0_gemv_w2",
         ])?);
         let pass = failed == 0;
         println!(
@@ -1167,6 +1185,32 @@ mod gate {
             )?;
             alone &= bits_equal(&one, &sc[t * pools..(t + 1) * pools]);
         }
+        // A prompt chunk's worth of rows, whose blocks walk several tiles a warp: the same rows over
+        // and over.
+        let many = 160usize;
+        let wide = |x: &[f32], values: usize| -> Vec<f32> {
+            (0..values * many)
+                .map(|i| x[i / many * tokens + i % many % tokens])
+                .collect()
+        };
+        let counts: Vec<u32> = (0..many).map(|t| SCORE_COUNTS[t % tokens]).collect();
+        let chunk = cx.score(
+            sink,
+            &wide(&q, IDX_HEADS * DIM),
+            &wide(&w, IDX_HEADS),
+            &counts,
+            &table,
+            &plane,
+            IDX_HEADS,
+            scale,
+        )?;
+        let chunked = (0..many).all(|t| {
+            let of = t % tokens;
+            bits_equal(
+                &chunk[t * pools..(t + 1) * pools],
+                &sc[of * pools..(of + 1) * pools],
+            )
+        });
         let word = cx.gpu.take_fault()?;
         let (mut worst, mut poison_ok, mut glm_slot_nan) = (0.0f64, true, false);
         let mut killed = [false; 3];
@@ -1224,6 +1268,7 @@ mod gate {
             && poison_ok
             && rerun
             && alone
+            && chunked
             && word.is_none()
             && killed == [true; 3]
             && glm_slot_nan;
@@ -1231,7 +1276,7 @@ mod gate {
             "score counts {SCORE_COUNTS:?} at {IDX_HEADS} heads over {pools} pools: worst |card − \
              f64 rule| / band {worst:.3} (<= 1); slots from each row's (c − 1)/4 pools on NaN \
              {poison_ok}; rerun bit for bit {rerun}; each token alone its column bit for bit \
-             {alone}; fault={}; mutants past the band (no turn, scale 1/√128, head h+1's weight) \
+             {alone}, in a chunk of {many} {chunked}; fault={}; mutants past the band (no turn, scale 1/√128, head h+1's weight) \
              {killed:?}; GLM's c/4 pools name a NaN slot {glm_slot_nan} {}",
             fault_text(word),
             verdict(pass)
@@ -1601,6 +1646,7 @@ mod gate {
                     heads,
                     tokens: 1,
                     ctx: CTX,
+                    keys: 1,
                     kept: KEPT,
                     scale: 1.0,
                     fault: cx.gpu.unlabelled_sink(),

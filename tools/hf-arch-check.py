@@ -129,7 +129,8 @@ SERVES_NO_READER = {"host": ("deepseek2",)}
 SERVES_VIA_FROM_NAME = {"glm": ("Glm5next",), "solar2": ("SolarOpen2",), "minimaxm3": ("MiniMaxM3",), "nemotron": ("NemotronH", "NemotronHMoe"),
                         "raon1": ("Raon1",), "inkling2": ("Inkling2",), "musespark": ("MuseSpark",), "flint": ("Flint", "ExaoneMoe"),
                         "mistrallarge4": ("MistralLarge4",), "kimik3": ("KimiK3",), "hy4": ("Hy4",),
-                        "ernie55": ("Ernie55",), "mistral5": ("Mistral5",), "ergo": ("Ergo",)}
+                        "ernie55": ("Ernie55",), "mistral5": ("Mistral5",), "ergo": ("Ergo",),
+                        "glmloop": ("GlmLoop",), "glimmer": ("MuseGlimmer",)}
 # crates/gpu-gates/src/qwen_seat.rs:Family::pick — the programs a program-served seat serves (the `Serves::File` row asks
 # Family::of). crates/placement/src/accepts.rs:program_of — the program that runs each crates/models Arch variant, here
 # the variants of those programs; crates/models/src/lib.rs:Arch::name — the architecture string of each variant.
@@ -142,7 +143,8 @@ MODELS_ARCH_NAME = {"Qwen3Moe": "qwen3moe", "Qwen35Moe": "qwen35moe", "Qwen35": 
 # crates/gpu-gates/src/bin/shared/serve_seats/mod.rs:SEATS — the generative seats in the order
 # the refusal of an unserved file lists them; crates/serve/src/decide.rs:WORD is the decide seat's word.
 SEAT_ORDER = ("ds41", "qwen38", "glm", "qwen3", "mimo2", "solar2", "minimaxm3", "nemotron", "raon1", "inkling2", "musespark", "flint",
-              "kimik3", "hy4", "ernie55", "mistrallarge4", "mistral5", "ergo", "host")
+              "kimik3", "hy4", "ernie55", "mistrallarge4", "mistral5", "ergo",
+              "glmloop", "glimmer", "host")
 DECIDE_WORD = "decide"
 # tools/arch-registry.tsv, the registry's print: FROM_NAME is crates/model/src/arch/mod.rs:Arch::from_name — variant -> the
 # strings that name it; SPEC is crates/model/src/arch/mod.rs:spec — the architectures the model reader takes (the
@@ -1791,10 +1793,12 @@ ARCH_DIR = os.path.dirname(ARCH_RS)
 def arch_const_paths(qualifier, mod):
     """The files that may hold `const NAME` of the module a `from_name` pattern `<qualifier>::<mod>::NAME` names:
     `gguf::arch::<mod>::NAME` is a file of the gguf crate's arch directory, a bare `<mod>::NAME` is a module
-    declared beside Arch (a `<mod>/mod.rs` or a `<mod>.rs` of its directory)."""
+    declared beside Arch (a `<mod>/mod.rs` or a `<mod>.rs` of its directory), and `glm_loop::hparams::NAME` is one
+    declared in the `glm_loop` directory there."""
     if qualifier == "gguf::arch":
         return [f"{GGUF_ARCH_DIR}/{mod}.rs"]
-    return [f"{ARCH_DIR}/{mod}/mod.rs", f"{ARCH_DIR}/{mod}.rs"]
+    home = "/".join([ARCH_DIR, *(p for p in qualifier.split("::") if p)])
+    return [f"{home}/{mod}/mod.rs", f"{home}/{mod}.rs"]
 
 
 def src_from_name(arch, read):

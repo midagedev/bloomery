@@ -1,0 +1,15 @@
+# Decomposition (2026-12-25, before the run). Both arms are step 2's server; a chunk's attention is one launch over whole key rows (rows) or the
+# decode step's segment launches (segments), over the same 1,024-row chunks. In the lab binary of the first KL run (community file, step 1's
+# body, 64 rows of logits read a prompt) a 4,096-id prompt took 4.0..4.5 s against 7.1..8.3 s, the first prompt apart: 3.1 s apart (its own
+# prints). The attention reads no weight, so the file changes nothing here: [derived] rows ~3.0..3.6 s on FAST, segments that and ~3.1 s.
+kind: ab
+question: how much of Hy4.1-flash's 4,096-id prompt speed on GB10 is the whole-row attention, on the release's FAST file?
+term: prompt tok/s, 4,096 ids, warm engram rows, the FAST file whole on GB10, bloomery-serve: BLOOMERY_PROMPT_ATTENTION=rows over segments
+unit: %
+predict: +70..+120
+rounds: 3
+sd: 1.1 % the chunk arm's three warm 4,096-id prompts of hy41s-chunk.card (4,889, 5,026, 4,900 ms)
+condition: that of hy41s-fuse.card, in its rounds
+decide-in: the word's cost goes to docs/serving.md; the KL test decides which word an unset lever stands for
+decide-below: the trace of both arms by launch before either word is named the faster one
+decide-above: as decide-in, and the segment launches' own share is written by launch

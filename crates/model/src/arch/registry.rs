@@ -676,6 +676,22 @@ pub static PROFILE_FIXTURES: &[ProfileFixture] = &[
             draft: DraftSource::None,
         }),
     },
+    ProfileFixture {
+        // The form llama.cpp's converter gives a Hy4.1-flash file: an IQ4_NL n-gram table, F32
+        // compressor projections, rope sections and no next-token block, where the `hy_v4_flash`
+        // row's fixture is Tencent's form.
+        profile: "hy_v4_flash-conv",
+        arch: "hy_v4_flash",
+        family: "hy41",
+        spec: hy4::fixture::converted_spec,
+        source: Some(FixtureRow {
+            family: "hy41",
+            repo: "Xylolabs/Hy4.1-flash-GGUF",
+            quant: "Q4_K_M",
+            rev: Some("b9eb3cf0038a213fe5e43992744593b4be3e6f40"),
+            draft: DraftSource::None,
+        }),
+    },
 ];
 
 /// The profile fixture of `profile`.

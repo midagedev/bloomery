@@ -22,7 +22,7 @@
 //! cycled from the ref-synth dump) and an IQ3_XXS stack of 400 rows an
 //! expert, each under the four routings — at T ∈ {1, 15, 16, 17, 64, 511,
 //! 512, 4096} for the top-10 cases, the card route's run of a whole ubatch
-//! at the route table's 40,960-slot cap — with the same checks, the T = 1 outputs against
+//! at 40,960 slots — with the same checks, the T = 1 outputs against
 //! the i-quant row cores (`iq3_xxs_rows`, `iq4_xs_rows`) over the repacked
 //! stack as a diagnostic, a NaN `d` super-block's outputs NaN, and
 //! `from_ggml`'s acceptance of the two types.
@@ -98,8 +98,9 @@
 //! Qwen3 stack's shape (128 experts, top-8: up to 32,768 slots), a Qwen3.6
 //! one's (257 experts — the shared expert joined as the last — and nine
 //! slots a token: up to 36,864 slots in 31 chunks), a Qwen3.8 card route's
-//! (512 experts, ten slots a token: up to 40,960 slots, the route's cap, in
-//! 16 chunks) and a V4.1 one's (384 experts, top-6), and the dense table (`enqueue_route_dense`)
+//! (512 experts, ten slots a token: up to 40,960 slots in 16 chunks), a Hy4
+//! one's (512 experts, top-16: up to 65,536 slots, the route's cap) and a
+//! V4.1 one's (384 experts, top-6), and the dense table (`enqueue_route_dense`)
 //! at the same counts: the slot list and the tiles bit for bit the host's
 //! stable grouping — experts ascending, each expert's slots ascending, runs
 //! cut into tiles of at most `GEMM_BN`. Then at 32,768 slots: three ids past
@@ -123,7 +124,9 @@
 //! `Gpu::enqueue_quantize_gemm`, a `Q8Act` fill (`enqueue_swiglu_act_quant_q8`)
 //! holding the `GemmAct`'s codes and scales, a NaN up value refused as
 //! `QuantColumn` where the clamp alone would make it the limit, a non-finite
-//! limit refused by name. Case `swiglu_gclamp`: the same launch under the
+//! limit refused by name. Case `gate_up_q4k`: a Q4_K gate and up, their rule and
+//! the down's quantizer in one launch (`GateUpKernels`), the planes and faults of
+//! the three launches it replaces. Case `swiglu_gclamp`: the same launch under the
 //! gate-first clamped SwiGLU (limit 7, rows planted past it on every side:
 //! the gate above it and below its negative, the up outside ±limit) bit for
 //! bit the CPU tier's `qdot::swiglu_gclamp`. Case `swiglu_oai`: the same launch under the OAI
@@ -235,7 +238,8 @@
 //!   the dense table — 16 columns (one tile, 33 blocks: `gemm_q8_0p`), 65 (two
 //!   tiles, 66 blocks, under one wave of the card: `gemm_q8_0p`) and 1100
 //!   (18 tiles, 594 blocks: `gemm_q8_0p_slab`, one full raster group of 16
-//!   tiles and one of 2): the entry `q8_0p_slab` names for each. Numerical checks
+//!   tiles and one of 2): the entry `q8_0p_slab` names for each; then the same through a
+//!   handle whose large stacks go in groups by their activations' bytes (`gemm_q8_0p_slab_raster`). Numerical checks
 //!   cover all outputs at 16/65 columns and a rotating quarter at 1100;
 //!   checked outputs match the band and the contract's transcription bit for bit.
 //! - `g32_nvfp4_dense`: the resident NVFP4 planes (`mxfp4`'s `repack`, the
@@ -399,7 +403,7 @@ mod bench_arm;
 mod gate {
     use bloomery_gpu::arch::qwen3moe::ubatch::UBATCH;
     use bloomery_gpu::gemm::{
-        GEMM_BN, GEMM_MAX_SLOTS, GemmAct, GemmArgs, GemmInput, GemmKernels, GemmRoute, GemmTile,
+        GEMM_BN, GEMM_SLOT_CAP, GemmAct, GemmArgs, GemmInput, GemmKernels, GemmRoute, GemmTile,
         GemmWeight,
     };
     use bloomery_gpu::hybrid::HOST;
@@ -1839,11 +1843,11 @@ mod gate {
             ("k_not_256", GemmAct::new(stream, 8, 1000).is_err()),
             (
                 "slots_over_limit",
-                GemmRoute::new(stream, GEMM_MAX_SLOTS + 1, n_exp).is_err(),
+                GemmRoute::new(stream, GEMM_SLOT_CAP + 1, n_exp).is_err(),
             ),
             (
                 "act_over_limit",
-                GemmAct::new(stream, GEMM_MAX_SLOTS + 1, k).is_err(),
+                GemmAct::new(stream, GEMM_SLOT_CAP + 1, k).is_err(),
             ),
             (
                 "unfilled_route",
@@ -1981,18 +1985,46 @@ mod gate {
         Ok(ok)
     }
 
-    /// The dense special case: a one-expert Q4_K stack at 2048 × 2048 run
-    /// through `enqueue_route_dense` for T ∈ TOKENS, against the reference.
-    fn dense_case(dev: &Dev<'_>) -> Result<bool, GateError> {
-        if !wanted("dense") {
-            return Ok(true);
+    /// The dense cases: a one-expert stack through `enqueue_route_dense`, against the reference. A Q4_K one
+    /// of 2048 × 2048 for T ∈ TOKENS; and one a type of 2064 × 8192, past the 8 MB from which the blocks of a
+    /// handle's `_raster` entries go in groups of tiles (`raster_group`: sixteen here), over two tiles and over
+    /// eighteen, its last slab ragged. `order` ends the names of a handle's cases.
+    fn dense_case(dev: &Dev<'_>, order: &str) -> Result<bool, GateError> {
+        let mut ok = true;
+        if wanted("dense") {
+            ok &= dense_stack(
+                dev,
+                (GemmWeight::Q4K, &format!("dense_q4k_2048x2048{order}")),
+                (2048, 2048),
+                &TOKENS,
+            )?;
         }
+        if wanted("dense_8mb") {
+            for (ty, word) in [
+                (GemmWeight::Q4K, "q4k"),
+                (GemmWeight::Q5K, "q5k"),
+                (GemmWeight::Q6K, "q6k"),
+            ] {
+                let name = format!("dense_8mb_{word}_2064x8192{order}");
+                ok &= dense_stack(dev, (ty, &name), (2064, 8192), &[65, 1100])?;
+            }
+        }
+        Ok(ok)
+    }
+
+    /// One stack of [`dense_case`], `rows` × `k`, over each count of `tokens`; a Q5_K one also from one word
+    /// into an allocation, off the 16 bytes its staged entry copies by: every handle takes it, with the same bits.
+    fn dense_stack(
+        dev: &Dev<'_>,
+        (ty, name): (GemmWeight, &str),
+        (rows, k): (usize, usize),
+        tokens: &[usize],
+    ) -> Result<bool, GateError> {
         let stream = dev.gpu.stream();
-        let (k, rows) = (2048usize, 2048usize);
         let st = Stack {
-            name: "dense_q4k_2048x2048".into(),
-            ty: GemmWeight::Q4K,
-            bytes: synthetic(GemmWeight::Q4K, rows * k / 256, 0xde45e).into(),
+            name: name.into(),
+            ty,
+            bytes: synthetic(ty, rows * k / 256, 0xde45e).into(),
             n_exp: 1,
             rows,
             k,
@@ -2001,12 +2033,19 @@ mod gate {
         let n_rows = rows;
         let words = bytes_to_words(&st.bytes);
         let w = DeviceTensor::upload(stream, &words, n_rows, words.len() / n_rows)?;
-        let max = TOKENS[TOKENS.len() - 1];
+        let shifted = (ty == GemmWeight::Q5K)
+            .then(|| {
+                let mut v = vec![0u32];
+                v.extend_from_slice(&words);
+                DeviceBuffer::from_host(stream, &v)
+            })
+            .transpose()?;
+        let max = tokens.iter().copied().max().unwrap_or(1);
         let mut act = GemmAct::new(stream, max, k)?;
         let mut route = GemmRoute::new(stream, max, 1)?;
         let mut y = DeviceBuffer::<f32>::zeroed(stream, max * rows)?;
         let mut ok = true;
-        for &t in &TOKENS {
+        for &t in tokens {
             let x = activations(k, t, 7001 + t as u32);
             let xd = DeviceBuffer::from_host(stream, &x)?;
             y.copy_from_host(stream, &vec![SENT; y.len()])?;
@@ -2030,6 +2069,29 @@ mod gate {
             let mut got = y.to_host_vec(stream)?;
             got.truncate(t * rows);
             let unwritten = got.iter().filter(|v| v.to_bits() == SENT.to_bits()).count();
+            let shift_ok = match &shifted {
+                Some(v) => {
+                    let w = DeviceTensor::<u32>::window_of(v, 4, n_rows, words.len() / n_rows)?;
+                    y.copy_from_host(stream, &vec![SENT; y.len()])?;
+                    dev.gk.enqueue_gemm(
+                        stream,
+                        GemmArgs {
+                            ty: st.ty,
+                            w: &w,
+                            rows_per_expert: rows,
+                            act: &act,
+                            route: &route,
+                            input: GemmInput::PerSlot,
+                            y: &mut y,
+                        },
+                    )?;
+                    let off = y.to_host_vec(stream)?;
+                    off.iter()
+                        .zip(&got)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                }
+                None => true,
+            };
             let (codes, d8): (Vec<Vec<i8>>, Vec<Vec<f32>>) =
                 (0..t).map(|c| q8_1_codes(&x[c * k..(c + 1) * k])).unzip();
             let ids = vec![0u32; t];
@@ -2041,9 +2103,11 @@ mod gate {
                 && refc.decode_ok
                 && refc.fail.is_none()
                 && refc.bits_differ == 0
+                && shift_ok
                 && table_ok;
             println!(
-                "gemm case={} T={t} tiles={} identity_table={table_ok} unwritten={unwritten} \
+                "gemm case={} T={t} tiles={} identity_table={table_ok} unaligned_stack={shift_ok} \
+                 unwritten={unwritten} \
                  checked={} worst_err_over_band={:.3} contract_bits_differ={} y_fnv={:016x} {}",
                 st.name,
                 tiles.len(),
@@ -2154,6 +2218,7 @@ mod gate {
             ("qwen35", q35.logits(), q35.slots()),
             ("qwen38", 512usize, 10usize),
             ("v41", 384usize, 6usize),
+            ("hy4", 512usize, 16usize),
         ] {
             let max_slots = max_tok * top_k;
             let mut route = GemmRoute::new(stream, max_slots, n_exp)?;
@@ -2801,6 +2866,254 @@ mod gate {
         Ok(ok)
     }
 
+    /// A Q4_K gate and up with their rule and the down's quantizer in one launch (`GateUpKernels`)
+    /// against the three launches it replaces: the planes a GEMM reads (q6, s8, d8) bit for bit and
+    /// the same fault, over tiles of one slot to full ones, a K of an even and an odd number of
+    /// super-blocks, a column a token and a column a slot, the four rules, a column far past the F32
+    /// walk's range (its tiles walk again exactly), a replayed graph; a NaN in one token's column and
+    /// an id past the stack, each with the three launches' refused blocks and faults; a remapped
+    /// route's host columns left as they were. Then the refusals by name. Red on a mutant that rounds
+    /// a slab into the next one's block, one that applies the rule with gate and up swapped, and one
+    /// that skips the refused slots.
+    fn gate_up_case(dev: &Dev<'_>) -> Result<bool, GateError> {
+        use bloomery_gpu::gemm::{GateUpArgs, GateUpKernels, Gemm32Kernels};
+        if !wanted("gate_up_q4k") {
+            return Ok(true);
+        }
+        let gpu = dev.gpu;
+        let stream = gpu.stream();
+        let sink = gpu.unlabelled_sink();
+        let kernels = GateUpKernels::load(gpu.context())?;
+        let g32 = Gemm32Kernels::load(gpu.context())?;
+        let mut ok = true;
+        gpu.clear_fault()?;
+        const MAX_T: usize = 512;
+        type Read = (Vec<u32>, Vec<i32>, Vec<f32>);
+        let read = |a: &GemmAct| -> Result<Read, GateError> {
+            Ok((
+                a.q6().to_host_vec(stream)?,
+                a.s8().to_host_vec(stream)?,
+                a.d8().to_host_vec(stream)?,
+            ))
+        };
+        let gclamp = Act::SwigluGateClamp { limit: 10.0 };
+        for (k, rows, input, n_exp) in [
+            (1536usize, 1536usize, Input::Shared(16), 24usize),
+            (2048, 256, Input::Shared(4), 16),
+            (768, 512, Input::PerSlot(4), 16),
+        ] {
+            let top_k = input.top_k();
+            let stack = |seed: u64| Stack {
+                name: "gate_up_q4k".into(),
+                ty: GemmWeight::Q4K,
+                bytes: synthetic(GemmWeight::Q4K, n_exp * rows * k / 256, seed).into(),
+                n_exp,
+                rows,
+                k,
+                input,
+            };
+            let max_slots = MAX_T * top_k;
+            let mut res = dev.resident_at(&stack(0x6a7e), max_slots)?;
+            let up = dev.resident_at(&stack(0x0b1d), top_k)?.w;
+            let mut u = DeviceBuffer::<f32>::zeroed(stream, max_slots * rows)?;
+            let mut two = GemmAct::new(stream, max_slots, rows)?;
+            let mut one = GemmAct::new(stream, max_slots, rows)?;
+            let seeds = DeviceBuffer::from_host(stream, &activations(rows, max_slots, 9820))?;
+            // Every fifth expert of the wider table a host's.
+            let n_map = n_exp + n_exp / 4;
+            let map: Vec<u32> = (0..n_map)
+                .map(|e| if e % 5 == 4 { HOST } else { (e - e / 5) as u32 })
+                .collect();
+            let map_d = DeviceBuffer::from_host(stream, &map)?;
+            let n_sb = rows / 256;
+            let half = n_sb.div_ceil(2);
+            let col = |a: &Read, b: &Read, c: usize| {
+                a.0[c * 128 * half..][..128 * half] == b.0[c * 128 * half..][..128 * half]
+                    && a.1[c * 8 * n_sb..][..8 * n_sb] == b.1[c * 8 * n_sb..][..8 * n_sb]
+                    && nan_or_bits(
+                        &a.2[c * 2 * n_sb..][..2 * n_sb],
+                        &b.2[c * 2 * n_sb..][..2 * n_sb],
+                    )
+            };
+            let runs = [
+                ("even", 1usize, gclamp),
+                ("even", 17, gclamp),
+                ("even", 17, Act::SiluMul),
+                ("even", 17, Act::SwigluClamp { limit: 10.0 }),
+                (
+                    "even",
+                    17,
+                    Act::SwigluOai {
+                        alpha: SWIGLU_OAI_ALPHA,
+                        limit: 7.0,
+                    },
+                ),
+                ("far", MAX_T, gclamp),
+                ("nan", 17, gclamp),
+                ("stray", 17, gclamp),
+                ("remap", 64, gclamp),
+            ];
+            for (what, t, rule) in runs {
+                let n_slots = t * top_k;
+                let pool = if what == "remap" { n_map } else { n_exp };
+                let mut ids = route_ids(Routing::Uniform, t, top_k, pool, 0x6a ^ (t + rows) as u64);
+                if what == "stray" {
+                    ids[top_k + 1] = n_exp as u32;
+                    ids[n_slots - 1] = u32::MAX;
+                }
+                let cols = input.cols(n_slots);
+                let mut x = activations(k, cols, 9900 + t as u32);
+                // The synthetic rows' products spread past the rules' limits on both sides.
+                match what {
+                    "far" => x[..k].iter_mut().for_each(|v| *v *= 1e35),
+                    "nan" => x[3 * k + 77] = f32::NAN,
+                    _ => {}
+                }
+                let xd = DeviceBuffer::from_host(stream, &x)?;
+                res.ids.copy_from_host(stream, &pad(&ids, max_slots))?;
+                gpu.enqueue_quantize_gemm(&xd, cols, &mut res.act, sink)?;
+                if what == "remap" {
+                    g32.enqueue_route_remap(
+                        stream,
+                        &res.ids,
+                        &map_d,
+                        n_slots,
+                        &mut res.route,
+                        sink,
+                    )?;
+                } else {
+                    dev.gk
+                        .enqueue_route(stream, &res.ids, n_slots, &mut res.route, sink)?;
+                }
+                // The three launches quantize a host's column too, whose products no launch of this run writes: zeros, not
+                // what an earlier run left there.
+                if what == "remap" {
+                    res.y = DeviceBuffer::zeroed(stream, res.y.len())?;
+                    u = DeviceBuffer::zeroed(stream, u.len())?;
+                }
+                // The quantizer's and the route's own faults, before either side.
+                let before = gpu.take_fault()?;
+                for (w, y) in [(&res.w, &mut res.y), (&up, &mut u)] {
+                    dev.gk.enqueue_gemm(
+                        stream,
+                        GemmArgs {
+                            ty: GemmWeight::Q4K,
+                            w,
+                            rows_per_expert: rows,
+                            act: &res.act,
+                            route: &res.route,
+                            input: input.gemm(),
+                            y,
+                        },
+                    )?;
+                }
+                dev.gk
+                    .enqueue_swiglu_act_quant(stream, &res.y, &u, rule, n_slots, &mut two, sink)?;
+                let want = read(&two)?;
+                let f_want = gpu.take_fault()?;
+                gpu.enqueue_quantize_gemm(&seeds, max_slots, &mut one, sink)?;
+                let seeded = read(&one)?;
+                let args = GateUpArgs {
+                    ty: GemmWeight::Q4K,
+                    gate: &res.w,
+                    up: &up,
+                    rows_per_expert: rows,
+                    act: &res.act,
+                    route: &res.route,
+                    input: input.gemm(),
+                    rule,
+                };
+                kernels.enqueue(stream, &args, &mut one, sink)?;
+                let got = read(&one)?;
+                let f_got = gpu.take_fault()?;
+                let host = |s: usize| what == "remap" && map[ids[s] as usize] == HOST;
+                let card = (0..n_slots).filter(|&s| !host(s)).count();
+                let same = (0..n_slots)
+                    .filter(|&s| !host(s))
+                    .all(|s| col(&got, &want, s));
+                // A host's column, and every column past the unit's, is the seed's.
+                let kept = (0..max_slots)
+                    .filter(|&s| s >= n_slots || host(s))
+                    .all(|s| col(&got, &seeded, s));
+                let refused = (0..n_slots)
+                    .filter(|&s| !host(s))
+                    .flat_map(|s| &want.2[s * 2 * n_sb..][..2 * n_sb])
+                    .filter(|v| v.is_nan())
+                    .count();
+                gpu.enqueue_quantize_gemm(&seeds, max_slots, &mut one, sink)?;
+                let graph = gpu.capture(|s| kernels.enqueue(s, &args, &mut one, sink))?;
+                graph.launch(stream)?;
+                let again = read(&one)?;
+                let f_again = gpu.take_fault()?;
+                let replay = (0..max_slots).all(|s| col(&again, &got, s)) && f_again == f_got;
+                let faulty = matches!(what, "nan" | "stray");
+                let pass = same
+                    && kept
+                    && replay
+                    && f_got == f_want
+                    && before.is_some() == faulty
+                    && (refused > 0) == faulty
+                    && f_got.is_some() == faulty
+                    && (what != "remap" || card < n_slots);
+                println!(
+                    "gemm case=gate_up_q4k run={what} rule={rule:?} K={k} rows={rows} T={t} \
+                     slots={n_slots} card={card} planes_eq_three_launches={same} \
+                     other_cols_untouched={kept} refused_blocks={refused} faults={:?}/{:?} \
+                     replay_eq_eager={replay} {}",
+                    f_want.map(|f| f.to_string()),
+                    f_got.map(|f| f.to_string()),
+                    verdict(pass)
+                );
+                ok &= pass;
+            }
+            // The refusals, each before any launch.
+            let mut short = GemmAct::new(stream, 64 * top_k - 1, rows)?;
+            let mut other_k = GemmAct::new(stream, max_slots, rows + 256)?;
+            let empty = GemmRoute::new(stream, max_slots, n_exp)?;
+            let args = |ty, route, rows_per_expert, rule| GateUpArgs {
+                ty,
+                gate: &res.w,
+                up: &up,
+                rows_per_expert,
+                act: &res.act,
+                route,
+                input: input.gemm(),
+                rule,
+            };
+            let q4 = GemmWeight::Q4K;
+            let bad = Act::SwigluGateClamp { limit: f32::NAN };
+            for (what, a) in [
+                ("columns", args(q4, &res.route, rows, gclamp)),
+                ("values", args(q4, &res.route, rows, gclamp)),
+                ("type", args(GemmWeight::Q6K, &res.route, rows, gclamp)),
+                ("unfilled", args(q4, &empty, rows, gclamp)),
+                ("expert_rows", args(q4, &res.route, rows / 2, gclamp)),
+                ("rule", args(q4, &res.route, rows, bad)),
+            ] {
+                let out = match what {
+                    "columns" => &mut short,
+                    "values" => &mut other_k,
+                    _ => &mut one,
+                };
+                let refused = kernels.enqueue(stream, &a, out, sink).is_err();
+                println!(
+                    "gemm case=gate_up_q4k K={k} refusal={what} refused={refused} {}",
+                    verdict(refused)
+                );
+                ok &= refused;
+            }
+        }
+        Ok(ok)
+    }
+
+    /// Whether two planes of scales are the same bits, a NaN equal to any NaN.
+    fn nan_or_bits(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()))
+    }
+
     /// The card-slots-only K-quant SwiGLU quantizer
     /// (`GemmKernels::enqueue_swiglu_act_quant_sel`) over a remapped route's
     /// places, under the clamp GLM's routed experts run (10) and the plain
@@ -2944,12 +3257,16 @@ mod gate {
             return bench::run(&gpu);
         }
         println!("gemm device={}", gpu.device_name()?);
-        let dev = Dev {
-            gpu: &gpu,
-            gk: GemmKernels::load(gpu.context())?,
-            q6s: Q6kSelKernels::load(gpu.context(), gpu.fault_word())?,
-            iqk: IqKernels::load(gpu.context())?,
+        // The handle most callers load, and the one whose large stacks go in groups of tiles (`_raster`).
+        let of = |groups| -> Result<Dev<'_>, GateError> {
+            Ok(Dev {
+                gpu: &gpu,
+                gk: GemmKernels::load(gpu.context())?.in_groups(groups),
+                q6s: Q6kSelKernels::load(gpu.context(), gpu.fault_word())?,
+                iqk: IqKernels::load(gpu.context())?,
+            })
         };
+        let (dev, raster) = (of(false)?, of(true)?);
         let mut ok = true;
 
         if matches!(
@@ -3043,7 +3360,7 @@ mod gate {
                 continue;
             }
             let syn = synthetic(ty, n_exp * rows * k / 256, 0x5e0 + i as u64);
-            let st = Stack {
+            let mut st = Stack {
                 name: format!("{name}_synth"),
                 ty,
                 bytes: syn.into(),
@@ -3053,10 +3370,12 @@ mod gate {
                 input,
             };
             ok &= run_case(&dev, &st, 0x61 + i as u64)?;
+            st.name.push_str("_raster");
+            ok &= run_case(&raster, &st, 0x61 + i as u64)?;
         }
         if wanted("qwen3_gate_shape_q5k_synth") {
             let syn = synthetic(GemmWeight::Q5K, ge * gr * gk_ / 256, 0x5e5);
-            let st = Stack {
+            let mut st = Stack {
                 name: "qwen3_gate_shape_q5k_synth".into(),
                 ty: GemmWeight::Q5K,
                 bytes: syn.into(),
@@ -3066,13 +3385,15 @@ mod gate {
                 input: Input::Shared(8),
             };
             ok &= run_case(&dev, &st, 0x71)?;
+            st.name.push_str("_raster");
+            ok &= run_case(&raster, &st, 0x71)?;
         }
         if wanted("q4k_ragged_rows_synth") {
             // 400 rows an expert: three full 128-row slabs and one of 16, whose
             // block has one warp over live rows and seven past them.
             let (n_exp, rows, k) = (16usize, 400usize, 2048usize);
             let syn = synthetic(GemmWeight::Q4K, n_exp * rows * k / 256, 0x5e6);
-            let st = Stack {
+            let mut st = Stack {
                 name: "q4k_ragged_rows_synth".into(),
                 ty: GemmWeight::Q4K,
                 bytes: syn.into(),
@@ -3082,6 +3403,8 @@ mod gate {
                 input: Input::Shared(4),
             };
             ok &= run_case(&dev, &st, 0x72)?;
+            st.name.push_str("_raster");
+            ok &= run_case(&raster, &st, 0x72)?;
         }
         drop(qwen);
 
@@ -3092,13 +3415,15 @@ mod gate {
         ok &= iq2xxs_cases(&dev)?;
         ok &= iq3s_cases(&dev)?;
         ok &= iq_card_cases(&dev)?;
-        ok &= dense_case(&dev)?;
+        ok &= dense_case(&dev, "")?;
+        ok &= dense_case(&raster, "_raster")?;
         ok &= route_table_case(&dev)?;
         ok &= swiglu_case(&dev)?;
         ok &= relu_sqr_case(&dev)?;
         ok &= act_from_q8_case(&dev)?;
         ok &= swiglu_clamp_case(&dev)?;
         ok &= swiglu_gclamp_case(&dev)?;
+        ok &= gate_up_case(&dev)?;
         ok &= swiglu_sel_case(&dev)?;
         ok &= faults(&dev)?;
         ok &= sel_faults(&dev)?;
@@ -3684,6 +4009,8 @@ mod gate {
                     || q8p_gemm_arms(gpu, Some(arm))?
                     || nvfp4_gemm_arm(gpu, arm)?
                     || nvfp4_gate_up_arm(gpu, arm)?
+                    || q4k_gate_up_arm(gpu, arm)?
+                    || kq_dense_arm(gpu, arm)?
                 {
                     Ok(())
                 } else {
@@ -3699,7 +4026,9 @@ mod gate {
         // The grouped int8 GEMM (`bloomery_gpu::gemm`): Qwen3-30B-A3B's routed
         // gate shape — 128 experts of 768 x 2048 Q4_K, top-8, every slot reading
         // its token's column — and the dense 2048 x 2048 Q4_K case, each at T
-        // tokens up to the largest ubatch (4096: 32,768 routed slots). The route
+        // tokens up to the largest ubatch (4096: 32,768 routed slots), and Hy4's
+        // routed gate shape, 512 experts of 1536 x 1536, top-16, at the prompt
+        // pass's two unit sizes (2048: 32,768 slots, 64 an expert). The route
         // table is built once per T and its launch priced on its own; the GEMM
         // arm is the GEMM alone. Beside the usual row: the
         // arithmetic rate `2 * slots * rows * K` over the graph minimum, and that
@@ -3719,22 +4048,23 @@ mod gate {
                 peak.map_or_else(|| "?".to_string(), |p| format!("{p}"))
             );
             let sink = gpu.unlabelled_sink();
-            for (label, n_exp, top_k, rows, k) in [
-                ("moe", 128usize, 8usize, 768usize, 2048usize),
-                ("dense", 1, 1, 2048, 2048),
+            const TS: &[usize] = &[16, 64, 256, 512, 1024, 2048, 4096];
+            for (label, n_exp, top_k, rows, k, ts) in [
+                ("moe", 128usize, 8usize, 768usize, 2048usize, TS),
+                ("dense", 1, 1, 2048, 2048, TS),
+                ("hy4", 512, 16, 1536, 1536, &[512, 2048, 4096]),
             ] {
                 if only.is_some_and(|o| !o.starts_with(&format!("gemm_q4k_{label}_t"))) {
                     continue;
                 }
                 let n_rows = n_exp * rows;
                 let cols = 36 * k / 256;
-                let w = DeviceTensor::<u32>::upload(
-                    stream,
-                    &fill_pattern(n_rows * cols),
-                    n_rows,
-                    cols,
-                )?;
-                for t in [16usize, 64, 256, 512, 1024, 2048, 4096] {
+                // Finite f16 steps, so no tile's range vote walks its cells again exactly.
+                let mut words = fill_pattern(n_rows * cols);
+                words.iter_mut().step_by(36).for_each(|v| *v = 0x1800_1800);
+                let w = DeviceTensor::<u32>::upload(stream, &words, n_rows, cols)?;
+                drop(words);
+                for &t in ts {
                     let op = format!("gemm_q4k_{label}_t{t}");
                     if only.is_some_and(|o| o != op) {
                         continue;
@@ -3809,6 +4139,86 @@ mod gate {
                 }
             }
             Ok(ran)
+        }
+
+        /// One K-quant matrix over the plain columns of a prompt chunk through a one-expert table: Hy4's
+        /// output projection (`hy4wo`, 3072 rows of 16384) and output gate (`hy4gate`, 16384 rows of
+        /// 3072) as Q4_K, Q5_K and Q6_K, beside the `gemm_q8_0p_hy4*` arms of the same shapes; `_raster` after the
+        /// shape is the handle whose large stacks go in groups of tiles, as on those arms.
+        fn kq_dense_arm(gpu: &bloomery_gpu::Gpu, arm: &str) -> Result<bool, GateError> {
+            use bloomery_gpu::gemm::{
+                GemmAct, GemmArgs, GemmInput, GemmKernels, GemmRoute, GemmWeight,
+            };
+            let Some((ty, shape, t)) = arm.strip_prefix("gemm_").and_then(|a| {
+                let (ty, a) = a.split_once('_')?;
+                let (shape, t) = a.split_once("_t")?;
+                Some((ty, shape, t.parse::<usize>().ok()?))
+            }) else {
+                return Ok(false);
+            };
+            let ty = match ty {
+                "q4k" => GemmWeight::Q4K,
+                "q5k" => GemmWeight::Q5K,
+                "q6k" => GemmWeight::Q6K,
+                _ => return Ok(false),
+            };
+            let (shape, groups) = match shape.strip_suffix("_raster") {
+                Some(s) => (s, true),
+                None => (shape, false),
+            };
+            let (rows, k) = match shape {
+                "hy4wo" => (3072usize, 16384usize),
+                "hy4gate" => (16384, 3072),
+                _ => return Ok(false),
+            };
+            let stream = gpu.stream();
+            let sink = gpu.unlabelled_sink();
+            let gk = GemmKernels::load(gpu.context())?.in_groups(groups);
+            let bb = ty.block_bytes();
+            let words = (rows * k / 256 * bb).div_ceil(4).div_ceil(rows);
+            // Finite f16 steps of 2^-9, so no tile's range vote walks its cells again exactly.
+            let mut v = fill_pattern(rows * words);
+            for sb in 0..rows * k / 256 {
+                if ty == GemmWeight::Q6K {
+                    let at = bb * sb + 208;
+                    let half = 16 * (at / 2 % 2) as u32;
+                    v[at / 4] = v[at / 4] & !(0xffff << half) | 0x1800 << half;
+                } else {
+                    v[bb * sb / 4] = 0x1800_1800;
+                }
+            }
+            let w = DeviceTensor::<u32>::upload(stream, &v, rows, words)?;
+            let xs = DeviceBuffer::<f32>::from_host(stream, &fill_pattern_f32(t * k))?;
+            let mut act = GemmAct::new(stream, t, k)?;
+            gpu.enqueue_quantize_gemm(&xs, t, &mut act, sink)?;
+            let mut route = GemmRoute::new(stream, t, 1)?;
+            gk.enqueue_route_dense(stream, t, &mut route, sink)?;
+            let mut y = DeviceBuffer::<f32>::zeroed(stream, t * rows)?;
+            let mut enq = |s: &CudaStream| {
+                gk.enqueue_gemm(
+                    s,
+                    GemmArgs {
+                        ty,
+                        w: &w,
+                        rows_per_expert: rows,
+                        act: &act,
+                        route: &route,
+                        input: GemmInput::PerSlot,
+                        y: &mut y,
+                    },
+                )
+            };
+            let e = burst(stream, &mut enq)?;
+            let g = gpu.capture(|s| (0..N).try_for_each(|_| enq(s)))?;
+            let r = replay(stream, &g)?;
+            let bytes = (rows * k / 256 * bb + t * k + 4 * t * rows) as u64;
+            print_arm(arm, rows, bytes, g.node_count(), e, r);
+            let ops = 2.0 * (t * rows * k) as f64;
+            println!(
+                "bench op={arm} slots={t} k={k} ops={ops:.0} tops_graph_min={:.2}",
+                ops / r.0 / 1e6
+            );
+            Ok(true)
         }
 
         /// The i-quant arms of the two GEMM families at the Qwen3.8 card
@@ -3956,7 +4366,10 @@ mod gate {
         /// 19968), at T ∈ {8, 16} (the draft's block is 16 rows), each beside
         /// the row kernel the draft runs today over the same planes and f32
         /// columns (`gemv_q8_0_<label>_t<T>`, `enqueue_q8_0_gemv_wide`: two
-        /// launches of eight columns at T 16). Then K 2560 stacks around
+        /// launches of eight columns at T 16). Hy4's two largest attention
+        /// matrices, the output gate `hy4gate` (16384 × 3072) and the output
+        /// `hy4wo` (3072 × 16384), at the prompt pass's attention chunk (256)
+        /// and at 2048. Then K 2560 stacks around
         /// one resident-block wave read from the loaded slab entry, a block per
         /// 128-row slab and tile: at T 16 (one tile) one block under (`wavem1`),
         /// one wave (`wave`) and one block over (`wavep1`); at T 65 (two tiles,
@@ -3974,9 +4387,12 @@ mod gate {
             let stream = gpu.stream();
             let mut ran = false;
             let sink = gpu.unlabelled_sink();
+            let plain = only.map(|o| o.replace("_raster", ""));
+            let groups = plain.as_deref() != only;
+            let only = plain.as_deref();
             let (gk, g32) = (
                 GemmKernels::load(gpu.context())?,
-                Gemm32Kernels::load(gpu.context())?,
+                Gemm32Kernels::load(gpu.context())?.in_groups(groups),
             );
             let wave = usize::try_from(g32.q8_0p_wave())?;
             let wave2 = wave.div_ceil(2);
@@ -3995,6 +4411,8 @@ mod gate {
                 ("dfo", 6656, 4096, &[8, 16]),
                 ("dfgu", 19968, 6656, &[8, 16]),
                 ("dfdown", 6656, 19968, &[8, 16]),
+                ("hy4gate", 16384, 3072, &[256, 1024, 2048, 4096]),
+                ("hy4wo", 3072, 16384, &[256, 1024, 2048, 4096]),
                 ("wavem1", 128 * (wave - 1), 2560, &[16]),
                 ("wave", 128 * wave, 2560, &[16]),
                 ("wavep1", 128 * (wave + 1), 2560, &[16]),
@@ -4101,8 +4519,13 @@ mod gate {
             // activations, `Some(true)` folded into one launch
             // (`enqueue_up_swiglu32`), `Some(false)` the up GEMM and then
             // `swiglu_quant32_sel`.
+            // The `hy4` arms: Hy4's shape, sixteen slots a token.
             let (rows, k, per_slot, tokens, swiglu) = match arm {
-                "gemm_nvfp4_gate_t2048" => (640usize, 2560usize, false, 2048usize, None),
+                "gemm_nvfp4_hy4_t2048" => (1536usize, 1536usize, false, 2048usize, None),
+                "gemm_nvfp4_hy4_t4096" => (1536, 1536, false, 4096, None),
+                "gemm_nvfp4_hy4down_t2048" => (1536, 1536, true, 2048, None),
+                "gemm_nvfp4_hy4down_t4096" => (1536, 1536, true, 4096, None),
+                "gemm_nvfp4_gate_t2048" => (640, 2560, false, 2048, None),
                 "gemm_nvfp4_down_t2048" => (2560, 640, true, 2048, None),
                 "gemm_nvfp4_gate_t4096" => (640, 2560, false, 4096, None),
                 "gemm_nvfp4_down_t4096" => (2560, 640, true, 4096, None),
@@ -4110,7 +4533,7 @@ mod gate {
                 "gemm_nvfp4_upsep_t4096" => (640, 2560, false, 4096, Some(false)),
                 _ => return Ok(false),
             };
-            let (experts, top_k) = (512usize, 10usize);
+            let (experts, top_k) = (512usize, if k == 1536 { 16 } else { 10usize });
             let slots = tokens * top_k;
             let cols = if per_slot { slots } else { tokens };
             let stream = gpu.stream();
@@ -4221,6 +4644,103 @@ mod gate {
             );
             if invalid != 0 || gpu.take_fault()?.is_some() {
                 return Err("NVFP4 benchmark produced invalid output".into());
+            }
+            Ok(true)
+        }
+
+        /// A routed block's gate and up with their rule and the down's quantizer at Hy4's shape (512
+        /// Q4_K experts of 1536 x 1536, top-16) for 512, 2,048 and 4,096 tokens: `hy4gu` in one
+        /// launch (`GateUpKernels`), `hy4gu3` the three launches it replaces. Each prints its
+        /// activations' hash (the `gate_up_q4k` case holds the two forms to each other).
+        fn q4k_gate_up_arm(gpu: &bloomery_gpu::Gpu, arm: &str) -> Result<bool, GateError> {
+            use bloomery_gpu::gemm::{
+                GateUpArgs, GateUpKernels, GemmAct, GemmArgs, GemmInput, GemmKernels, GemmRoute,
+                GemmWeight,
+            };
+            let Some((form, t)) = arm
+                .strip_prefix("gemm_q4k_")
+                .and_then(|a| a.split_once("_t"))
+                .and_then(|(f, t)| Some((f, t.parse::<usize>().ok()?)))
+                .filter(|(f, t)| matches!(*f, "hy4gu" | "hy4gu3") && (1..=4096).contains(t))
+            else {
+                return Ok(false);
+            };
+            let (experts, top_k, rows, k) = (512usize, 16usize, 1536usize, 1536usize);
+            let slots = t * top_k;
+            let stream = gpu.stream();
+            let sink = gpu.unlabelled_sink();
+            let gk = GemmKernels::load(gpu.context())?;
+            let fused = GateUpKernels::load(gpu.context())?;
+            let (n_rows, words) = (experts * rows, 36 * k / 256);
+            // `fill_pattern`'s words with each super-block's two scales an f16 of 2^-9: sums inside
+            // f32 and either side of the rule's limit.
+            let stack = |skip: usize| -> Result<DeviceTensor<u32>, GateError> {
+                let mut v = fill_pattern(n_rows * words + skip);
+                v.drain(..skip);
+                v.iter_mut().step_by(36).for_each(|d| *d = 0x1800_1800);
+                Ok(DeviceTensor::upload(stream, &v, n_rows, words)?)
+            };
+            let (gate, up) = (stack(0)?, stack(1)?);
+            let xs = DeviceBuffer::from_host(stream, &fill_pattern_f32(t * k))?;
+            let mut act = GemmAct::new(stream, t, k)?;
+            gpu.enqueue_quantize_gemm(&xs, t, &mut act, sink)?;
+            let ids = DeviceBuffer::from_host(stream, &gemm_ids(t, top_k, experts))?;
+            let mut route = GemmRoute::new(stream, slots, experts)?;
+            gk.enqueue_route(stream, &ids, slots, &mut route, sink)?;
+            let one = form == "hy4gu";
+            let held = if one { 1 } else { slots * rows };
+            let mut g = DeviceBuffer::<f32>::zeroed(stream, held)?;
+            let mut u = DeviceBuffer::<f32>::zeroed(stream, held)?;
+            let mut out = GemmAct::new(stream, slots, rows)?;
+            let input = GemmInput::Shared { top_k };
+            let rule = bloomery_gpu::kquant::Act::SwigluGateClamp { limit: 10.0 };
+            let mut enq = |s: &CudaStream| {
+                if one {
+                    let args = GateUpArgs {
+                        ty: GemmWeight::Q4K,
+                        gate: &gate,
+                        up: &up,
+                        rows_per_expert: rows,
+                        act: &act,
+                        route: &route,
+                        input,
+                        rule,
+                    };
+                    return fused.enqueue(s, &args, &mut out, sink);
+                }
+                for (w, y) in [(&gate, &mut g), (&up, &mut u)] {
+                    gk.enqueue_gemm(
+                        s,
+                        GemmArgs {
+                            ty: GemmWeight::Q4K,
+                            w,
+                            rows_per_expert: rows,
+                            act: &act,
+                            route: &route,
+                            input,
+                            y,
+                        },
+                    )?;
+                }
+                gk.enqueue_swiglu_act_quant(s, &g, &u, rule, slots, &mut out, sink)
+            };
+            let e = burst(stream, &mut enq)?;
+            let graph = gpu.capture(|s| (0..N).try_for_each(|_| enq(s)))?;
+            let r = replay(stream, &graph)?;
+            let bytes = (2 * n_rows * words * 4 + 2 * held * 4 + slots * rows) as u64;
+            print_arm(arm, rows, bytes, graph.node_count(), e, r);
+            use bloomery_gpu_gates::Fnv1a64;
+            println!(
+                "bench op={arm} slots={slots} k={k} experts={experts} q6_fnv={:016x} d8_fnv={:016x}",
+                Fnv1a64::default()
+                    .u32s(&out.q6().to_host_vec(stream)?)
+                    .value(),
+                Fnv1a64::default()
+                    .f32s(&out.d8().to_host_vec(stream)?)
+                    .value()
+            );
+            if let Some(f) = gpu.take_fault()? {
+                return Err(format!("the gate-up benchmark raised {f}").into());
             }
             Ok(true)
         }
@@ -6183,38 +6703,52 @@ mod gate {
             dev: &Dev<'_>,
             w: Gemm32Weight<'_>,
             rows: usize,
+            io: (&GemmAct32, &GemmRoute),
+            f32: &[f32],
+        ) -> Result<bool, GateError> {
+            half_product32(dev, w, rows, io, f32, false)
+        }
+
+        /// The product of `w` stored in f16 (`f16`, Q8_0 planes alone) or in BF16: whether each cell is its F32
+        /// one of `f32` rounded to nearest even and nothing past them is written.
+        fn half_product32(
+            dev: &Dev<'_>,
+            w: Gemm32Weight<'_>,
+            rows: usize,
             (act, route): (&GemmAct32, &GemmRoute),
             f32: &[f32],
+            f16: bool,
         ) -> Result<bool, GateError> {
             let stream = dev.gpu.stream();
             let mut yb = DeviceBuffer::from_host(stream, &vec![GUARD; f32.len() + 16])?;
-            dev.g32.enqueue_gemm32_bf16(
-                stream,
-                Gemm32Args {
-                    w,
-                    rows_per_expert: rows,
-                    act,
-                    route,
-                    input: GemmInput::PerSlot,
-                    y: &mut yb,
-                },
-            )?;
+            let args = Gemm32Args {
+                w,
+                rows_per_expert: rows,
+                act,
+                route,
+                input: GemmInput::PerSlot,
+                y: &mut yb,
+            };
+            let rounded = if f16 {
+                dev.g32.enqueue_gemm32_f16(stream, args)?;
+                gguf::quant::f32_to_f16_bits
+            } else {
+                dev.g32.enqueue_gemm32_bf16(stream, args)?;
+                cuda_device::convert::f32_to_bf16_rne
+            };
             let yb = yb.to_host_vec(stream)?;
             let (cells, guard) = yb.split_at(f32.len());
             Ok(guard.iter().all(|&b| b == GUARD)
-                && cells
-                    .iter()
-                    .zip(f32)
-                    .all(|(&b, &v)| b == cuda_device::convert::f32_to_bf16_rne(v)))
+                && cells.iter().zip(f32).all(|(&b, &v)| b == rounded(v)))
         }
 
         /// Both Q8_0-plane entries over the dense table on one stack of
         /// 4112 rows at K 2560 and K 2592 (11.2 and 11.3 MB of planes, past
-        /// `GEMM32_RASTER_BYTES`): 16, 65 and 1100 columns, each against the
+        /// `raster_group`): 16, 65 and 1100 columns, each against the
         /// reference and the contract's transcription (all outputs at 16/65
         /// columns, a rotating quarter at 1100). Captured nodes name the launched
         /// entry; a separate grid below the loaded wave checks the selector.
-        fn slab_case(dev: &Dev<'_>) -> Result<bool, GateError> {
+        fn slab_case(dev: &Dev<'_>, entry_slab: &str) -> Result<bool, GateError> {
             if !wanted("g32_slab") {
                 return Ok(true);
             }
@@ -6279,7 +6813,7 @@ mod gate {
                     // `m / 64 + 1` tiles (`gemm_max_tiles`).
                     let grid = u32::try_from(SLAB_ROWS.div_ceil(128) * (m / 64 + 1))?;
                     let expected_entry = if m > 64 && grid >= wave {
-                        "gemm_q8_0p_slab"
+                        entry_slab
                     } else {
                         "gemm_q8_0p"
                     };
@@ -6298,10 +6832,12 @@ mod gate {
                         ..
                     } = check(&w, false, SLAB_ROWS, &ha, &|_| Some(0), &|s| s, &got, m)?;
                     let bf16 = bf16_product32(dev, weight, SLAB_ROWS, (&act, &route), &got)?;
+                    let f16 = half_product32(dev, weight, SLAB_ROWS, (&act, &route), &got, true)?;
                     let fault = gpu.take_fault()?;
                     let pass = act_ok
                         && dec
                         && bf16
+                        && f16
                         // PIN(2026-10-20): captured entry and grid replace the recomputed selector assertion.
                         && entry_ok
                         && unwritten == 0
@@ -6310,7 +6846,7 @@ mod gate {
                         && fault.is_none();
                     println!(
                         "gemm32 case=g32_slab K={k} m={m} rows={SLAB_ROWS} grid={grid} \
-                         entry={} entry_ok={entry_ok} act_eq_host={act_ok} decode_vs_ggml={dec} bf16_eq_f32_rne={bf16} unwritten={unwritten} \
+                         entry={} entry_ok={entry_ok} act_eq_host={act_ok} decode_vs_ggml={dec} bf16_eq_f32_rne={bf16} f16_eq_f32_rne={f16} unwritten={unwritten} \
                          checked={checked} worst_err_over_band={worst:.3} band_off={band_off} \
                          contract_bits_differ={bits_off} y_fnv={:016x} {}",
                         entry.name,
@@ -11581,7 +12117,13 @@ mod gate {
             ok &= relu_sqr_case(&dev)?;
             ok &= relu2_clamp_case(&dev)?;
             ok &= dense_case(&dev)?;
-            ok &= slab_case(&dev)?;
+            ok &= slab_case(&dev, "gemm_q8_0p_slab")?;
+            let raster = Dev {
+                gpu,
+                gk,
+                g32: Gemm32Kernels::load(gpu.context())?.in_groups(true),
+            };
+            ok &= slab_case(&raster, "gemm_q8_0p_slab_raster")?;
             ok &= routed_case(&dev)?;
             ok &= nvfp4_dense_case(&dev)?;
             ok &= nvfp4_routed_case(&dev)?;

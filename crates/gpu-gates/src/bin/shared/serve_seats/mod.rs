@@ -982,7 +982,8 @@ mod tests {
     }
 
     /// The support table's `--model` words and the seat table's are one set: a card row the table
-    /// starts with `--model W` is a seat of [`super::SEATS`], and every seat starts a row, so a page
+    /// starts with `--model W` is a seat of [`super::SEATS`] or the decide seat (`decide`, a module with no row
+    /// of `SEATS`), and every seat starts a row, so a page
     /// built from the table never sends a reader to a word the server does not take, and a seat
     /// never serves a model the table does not name. A row's word need only be declared: a seat behind
     /// a feature (`mistral5`, `ergo`, `glmloop`, `glimmer`) has no row in the compiled table of a build

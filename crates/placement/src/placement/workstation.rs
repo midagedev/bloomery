@@ -460,6 +460,55 @@ pub const fn draft_reserve(on: Device, bytes: u64) -> Reserve {
     }
 }
 
+/// What a block draft's resident bytes on the stage card are called: a draft
+/// read from a checkpoint of its own beside the target, whose blocks read the
+/// target's caches in place ([`reserve_block_draft`]).
+pub const BLOCK_DRAFT_RESERVE: &str = "block draft";
+
+/// The host reserve of a block draft's embedding rows: pinned memory its card
+/// gathers a row from a drafted id.
+pub const BLOCK_DRAFT_ROWS_RESERVE: &str = "block draft rows";
+
+/// What a block draft takes beside the plan's own tensors, from its file's
+/// header: resident on the stage card, and pinned on the host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockDraftBytes {
+    pub card: u64,
+    pub host: u64,
+}
+
+/// Set a block draft's bytes aside on `machine`'s stage card and host, in
+/// place of any set before: every plan made on it, the prompt pass's too,
+/// leaves the draft its room.
+///
+/// # Errors
+///
+/// A machine with no stage card.
+pub fn reserve_block_draft(
+    machine: &mut Machine,
+    bytes: BlockDraftBytes,
+) -> Result<(), PlacementError> {
+    if let Some(card) = machine.cards.first_mut() {
+        card.reserves.retain(|(n, _)| n != BLOCK_DRAFT_RESERVE);
+    }
+    machine.reserve(Reserve {
+        on: Device::Card(0),
+        name: BLOCK_DRAFT_RESERVE,
+        bytes: bytes.card,
+    })?;
+    set_host_reserve(machine, BLOCK_DRAFT_ROWS_RESERVE, bytes.host);
+    Ok(())
+}
+
+/// Give back what [`reserve_block_draft`] set aside on `machine`: the load
+/// runs without the draft.
+pub fn free_block_draft(machine: &mut Machine) {
+    if let Some(card) = machine.cards.first_mut() {
+        card.reserves.retain(|(n, _)| n != BLOCK_DRAFT_RESERVE);
+    }
+    set_host_reserve(machine, BLOCK_DRAFT_ROWS_RESERVE, 0);
+}
+
 /// The prompt-batch bytes of a plan with no tier card: none is held, so the
 /// plan reserves none.
 pub const NO_TIER_BATCH: TierBatchBytes = TierBatchBytes {
@@ -1640,6 +1689,9 @@ pub enum NeedTerm {
     /// The expert stream's lane staging ([`XSTREAM_STAGING_RESERVE`]),
     /// allocated with `cuMemHostAlloc`.
     StreamStaging,
+    /// A block draft's embedding rows ([`BLOCK_DRAFT_ROWS_RESERVE`]), pinned
+    /// host memory the card reads.
+    DraftRows,
     /// The page cache the row-gathered tables on the NVMe tier are read
     /// through (`HostTotals::row_reserve_bytes`).
     RowCache,
@@ -1660,7 +1712,7 @@ pub enum NeedTerm {
 
 impl NeedTerm {
     /// Every term, in the order [`HostNeed::classes`] adds them.
-    pub const ALL: [NeedTerm; 13] = [
+    pub const ALL: [NeedTerm; 14] = [
         NeedTerm::Experts,
         NeedTerm::Tables,
         NeedTerm::Shadows,
@@ -1668,6 +1720,7 @@ impl NeedTerm {
         NeedTerm::Checkpoints,
         NeedTerm::PointRows,
         NeedTerm::StreamStaging,
+        NeedTerm::DraftRows,
         NeedTerm::RowCache,
         NeedTerm::RunAhead,
         NeedTerm::Extra,
@@ -1691,7 +1744,8 @@ impl NeedTerm {
             | NeedTerm::TierRows
             | NeedTerm::Checkpoints
             | NeedTerm::PointRows
-            | NeedTerm::StreamStaging => PageClass::Pinned,
+            | NeedTerm::StreamStaging
+            | NeedTerm::DraftRows => PageClass::Pinned,
             NeedTerm::RowCache | NeedTerm::RunAhead => PageClass::Cache,
             NeedTerm::PartReads => PageClass::Anon,
             NeedTerm::Arena => {
@@ -1716,6 +1770,7 @@ fn reserve_term(name: &str) -> Result<Option<NeedTerm>, NeedClassError> {
         CHECKPOINTS_RESERVE => Ok(Some(NeedTerm::Checkpoints)),
         POINT_ROWS_RESERVE => Ok(Some(NeedTerm::PointRows)),
         XSTREAM_STAGING_RESERVE => Ok(Some(NeedTerm::StreamStaging)),
+        BLOCK_DRAFT_ROWS_RESERVE => Ok(Some(NeedTerm::DraftRows)),
         other => Err(NeedClassError::Reserve(other.to_string())),
     }
 }

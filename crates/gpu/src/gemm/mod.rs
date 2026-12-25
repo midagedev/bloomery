@@ -62,9 +62,12 @@ mod swiglu32;
 mod kernels;
 
 mod act32;
+// After `grouped`: its entry expands that module's block.
 mod bulk;
 mod bulk_experts;
 mod f32tile;
+mod gate_up;
+pub(crate) use gate_up::round_block;
 #[cfg(bloomery_nvfp4_mma)]
 mod nvfp4mma;
 #[macro_use]
@@ -81,7 +84,7 @@ pub use act::GemmAct;
 pub(crate) use act32::quant32_group;
 pub use act32::{GemmAct32, JoinNorm32Args, MmaForm};
 pub use batch::{DownW, DownWin, GateUp, enqueue_gemm_batch};
-pub use bulk::{BULK_LINE, BulkForm, BulkKernels};
+pub use bulk::{BULK_LINE, BulkForm, BulkKernels, UNPACKED_ROWS};
 pub use bulk_experts::BulkStack;
 pub use f32tile::LINE as F32_TILE_LINE;
 pub(crate) use f32tile::mxfp8_w8a8_reads;
@@ -93,6 +96,7 @@ pub(crate) use f32tile::{
     land_values, mma_launch, mma_launch_words, mma_tile_origin, store_refused, tile_launch,
 };
 pub use f32tile::{Mxfp8NormGateArgs, ProductOut};
+pub use gate_up::{GateUpArgs, GateUpKernels};
 pub use gemm32::{GateUp32Args, Gemm32Args, Gemm32Weight, Q8_0pEntry};
 pub use grouped::{GemmArgs, GemmInput, GemmWeight};
 pub use kernels::GemmKernels;
@@ -101,9 +105,14 @@ pub use remap::place_map;
 pub use route::{BlockOrder, GemmRoute, GemmTile, RouteSet};
 pub use swiglu32::SwigluSlots;
 
-/// Slots one route and one GEMM take: a 4096-token ubatch at ten slots a
-/// token (ten routed experts, or nine and the shared one).
+/// Slots one route table and one GEMM take: a 4,096-token unit at sixteen
+/// slots a token.
+pub const GEMM_SLOT_CAP: usize = 65_536;
+/// Slots of the widest unit a family sizes its scratch by unless it names its
+/// own: a 4096-token ubatch at ten slots a token (ten routed experts, or nine
+/// and the shared one).
 pub const GEMM_MAX_SLOTS: usize = 40_960;
+const _: () = assert!(GEMM_MAX_SLOTS <= GEMM_SLOT_CAP);
 /// Columns (slots) one tile holds: eight n-tiles of eight.
 pub const GEMM_BN: usize = 64;
 /// Values one step of the 32-value family's K walk covers: two blocks. A

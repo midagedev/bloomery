@@ -34,7 +34,7 @@ mod registry;
 use registry::REGISTRY;
 pub use registry::{
     AUTOTUNE, BULK_PROMPT, ELASTIC, INK2_DENSE, INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES,
-    INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES, INK2_PASSES_MAX, METAL_MX8, NL_WEIGHTS,
+    INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES, INK2_PASSES_MAX, METAL_MX8, MXFP6, NL_WEIGHTS,
     NL_WEIGHTS_MAX, NL_WEIGHTS_MIN, NL_WEIGHTS_PLACES, PASS_ATTN, PASS_JOIN, PASS_MLP, PASS_ROWS,
     PREPARE_Q8, PROJ_ACT, RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, ROUTE_CENSUS, ROUTE_MASK,
     ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX, ROUTE_RESIDENT_BONUS_PLACES, ROUTE_TOPK,
@@ -48,8 +48,9 @@ pub use registry::{
     MTP_WINDOWS, NEED_HOOK, NODE_LEND, NVTIER_BYTES, NVTIER_EVICT, NVTIER_MEM, NVTIER_READ,
     OVERLAP, PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_BULK, PREFILL_BULK_DEFAULT,
     PREFILL_BULK_MAX, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP, PREFILL_GROUP_DEFAULT,
-    PREFILL_GROUP_MAX, QWEN3_KV, QWEN38_EXPERTS, QWEN38_NARROW, R8, RESIDENCY, ROUTE_TRACE, SCREEN,
-    SPIN, STEP_STATS, THREADS, TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
+    PREFILL_GROUP_MAX, PROMPT_ATTENTION, PROMPT_ATTENTION_UNSET, QWEN3_KV, QWEN38_EXPERTS,
+    QWEN38_NARROW, R8, RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS, THREADS, TIER_LINK,
+    TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
 };
 
 /// The trunk (layers, hidden width) whose DFlash 2 loads take the BF16 arm with
@@ -1368,6 +1369,9 @@ pub(crate) enum Scope<'a> {
     /// Whether captured kernels are set up early ([`overlap`]), read where the
     /// first graph is captured, below every binary's `main`.
     Overlap,
+    /// How a Hy4 prompt chunk's attention runs ([`prompt_attention`]), read
+    /// where the pass's shape is picked, below every binary's `main`.
+    PromptAttention,
     /// Whether the residency machine lends the experts homed on a tier
     /// ([`node_lend`]), read where a placed load builds the machine, below
     /// every binary's `main`.
@@ -1424,6 +1428,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
     let pump = |name: &str| name == LINK_PUMP;
     let words = |name: &str| name == WORD_OPS;
     let early = |name: &str| name == OVERLAP;
+    let attention = |name: &str| name == PROMPT_ATTENTION;
     let lend = |name: &str| name == NODE_LEND;
     let hook = |name: &str| name == NEED_HOOK;
     let margin = |name: &str| name == CARD_MARGIN;
@@ -1439,6 +1444,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
                     || pump(row.name)
                     || words(row.name)
                     || early(row.name)
+                    || attention(row.name)
                     || lend(row.name)
                     || hook(row.name)
                     || margin(row.name)
@@ -1461,6 +1467,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
             }
             (Site::Parsed { .. }, Scope::WordOps) if words(row.name) => true,
             (Site::Parsed { .. }, Scope::Overlap) if early(row.name) => true,
+            (Site::Parsed { .. }, Scope::PromptAttention) if attention(row.name) => true,
             (Site::Parsed { .. }, Scope::NodeLend) if lend(row.name) => true,
             (Site::Parsed { .. }, Scope::CardBudget)
                 if row.name == CARD_BUDGET || margin(row.name) =>
@@ -2058,6 +2065,17 @@ impl Levers {
             None => None,
             Some(Value::Flag(b)) => Some(b),
             ref v => panic!("{BULK_PROMPT} holds {v:?}, not a flag"),
+        }
+    }
+
+    /// `BLOOMERY_MXFP6`: a checkpoint folder's map fits the matrices of a decode step to six-bit
+    /// words where it can; `None` when unset, which is on where the build's card runs their tile.
+    #[must_use]
+    pub fn mxfp6(&self) -> Option<bool> {
+        match self.entry(MXFP6).value {
+            None => None,
+            Some(Value::Flag(b)) => Some(b),
+            ref v => panic!("{MXFP6} holds {v:?}, not a flag"),
         }
     }
 
@@ -4798,6 +4816,50 @@ fn overlap_of(levers: &Levers) -> bool {
         None => true,
         Some(Value::Flag(on)) => *on,
         v => panic!("{OVERLAP} holds {v:?}, not on or off"),
+    }
+}
+
+/// How a Hy4 prompt chunk's latent attention runs ([`PROMPT_ATTENTION`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptAttention {
+    /// `segments`: the decode step's launches, a softmax a 64-key segment and
+    /// a merge.
+    Segments,
+    /// `rows`: one launch over whole key rows.
+    Rows,
+}
+
+impl PromptAttention {
+    /// The lever's word.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            PromptAttention::Segments => "segments",
+            PromptAttention::Rows => "rows",
+        }
+    }
+}
+
+/// `BLOOMERY_PROMPT_ATTENTION` from the process environment
+/// ([`PROMPT_ATTENTION`]), parsed as [`at_main`] parses it, and refused when
+/// it is set to a value its kind does not take and when a retired name is
+/// set. Nothing else.
+pub fn prompt_attention() -> Result<PromptAttention, LeverError> {
+    let env = process_env();
+    Ok(prompt_attention_of(&read(&env, Scope::PromptAttention)?))
+}
+
+/// [`prompt_attention`] of a reading that holds the row.
+fn prompt_attention_of(levers: &Levers) -> PromptAttention {
+    let word = match &levers.entry(PROMPT_ATTENTION).value {
+        None => PROMPT_ATTENTION_UNSET,
+        Some(Value::Word(w)) => w,
+        v => panic!("{PROMPT_ATTENTION} holds {v:?}, not a word"),
+    };
+    match word {
+        "segments" => PromptAttention::Segments,
+        "rows" => PromptAttention::Rows,
+        w => panic!("{PROMPT_ATTENTION} holds {w:?}, which its row does not list"),
     }
 }
 

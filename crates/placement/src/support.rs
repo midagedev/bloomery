@@ -1062,7 +1062,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/mod.rs", "keep_positions("),
     }),
-    row!(Hy4Body, Cuda, "--model hy4", ["Hy4-Flash"], [
+    row!(Hy4Body, Cuda, "--model hy4", ["Hy4-Flash", "Hy4.1-Flash"], [
         "crates/gpu-hy4/",
         "crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs",
         "crates/model/src/arch/hy4/",
@@ -1071,15 +1071,15 @@ pub const ROWS: &[Row] = &[
         "crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs",
     ], {
         host: at("crates/gpu-hy4/src/body.rs", "Hybrid<HostRun>"),
-        nvme: at("crates/gpu-hy4/src/placed.rs", "hosted_hybrid_at("),
+        nvme: at("crates/gpu-hy4/src/placed.rs", "hosted_hybrid_cols("),
         node: missing("no LegFamily: the tier card and the Spark node do not serve its experts"),
         xstream: at("crates/gpu-hy4/src/batch/pass.rs", "XStreamBody"),
         residency: at("crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs", "residency: Residency"),
         prompt_stream: at("crates/gpu-hy4/src/body.rs", "StreamSide"),
         checkpoint: at("crates/gpu-hy4/src/body.rs", "Checkpoints"),
         draft_mtp: na("the file carries no next-token layer (the reader's mtp is empty)"),
-        draft_block: missing("no DSpark/DFlash draft is served for this family"),
-        draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
+        draft_block: at("crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs", "DraftWord::Dspark"),
+        draft_lookup: at("crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs", "DraftWord::Lookup"),
         parallel: at("crates/app/src/arch/hy4/mod.rs", "type Sequences = ResidentSequences"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
         ctx_floor: at("crates/gpu-hy4/src/rooms.rs", "fit_rooms("),
@@ -1089,7 +1089,7 @@ pub const ROWS: &[Row] = &[
         slot_file: missing(NO_SLOT_FILE),
         cache_file: missing(NO_CACHE_FILE),
         kv_share: missing(NO_SHARE),
-        draft_sampled: na(NO_DRAFT),
+        draft_sampled: at("crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs", "fn drafts_sampled(&self) -> bool"),
         giveback: at("crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs", "set_kv_giveback(mode)"),
         cut: at("crates/app/src/arch/hy4/mod.rs", "cut_checkpointed("),
     }),
@@ -1155,7 +1155,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/glmloop/mod.rs", "cut_checkpointed("),
     }),
-    row!(Mistral5Body, Cuda, "--model mistral5", ["Mistral 5 Nano", "Mistral 5 Flash"], [
+    row!(Mistral5Body, Cuda, "--model mistral5", ["NemoChonk-Flash 422B", "Mistral 5 Nano", "Mistral 5 Flash"], [
         "crates/gpu-mistral5/",
         "crates/gpu-gates/src/bin/shared/serve_seats/mistral5.rs",
         "crates/model/src/arch/mistral5/",

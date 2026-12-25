@@ -1090,10 +1090,10 @@ pub(crate) enum Pre {
     DeepseekV3,
     /// `hy_v4`: [`Pre::DeepseekV3`]'s three regexes under the strict UTF-8 reader ([`Pre::strict_utf8`]) of the tree
     /// that reads the name (llama.cpp mainline, which carries the check; the oracle's ids of an overlong form are
-    /// two replacement characters, where the older readers' are a NUL). No folder's `tokenizer.json` is run as this
-    /// name yet, so it has no Hugging Face reading.
+    /// two replacement characters, where the older readers' are a NUL). Hy4's folder spells `deepseek-v3`'s
+    /// `tokenizer.json` pipeline part for part (`hf::vocab::PRE`), so its Hugging Face reading is that one.
     HyV4,
-    /// `deepseek-v3` as a Hugging Face `tokenizer.json` runs it: classes are Unicode 14.0's, and
+    /// `deepseek-v3` and `hy_v4` as a Hugging Face `tokenizer.json` runs them: classes are Unicode 14.0's, and
     /// BPE skips a byte its vocabulary lacks. Never named in a header; a vocabulary with
     /// `tokenizer.bloomery.eog_token_ids` gets it.
     DeepseekV3Hf,
@@ -1223,7 +1223,7 @@ impl Pre {
     /// own case; `None` for a name no folder's `tokenizer.json` spells.
     pub(crate) fn hf_reading(self) -> Option<Pre> {
         match self {
-            Pre::DeepseekV3 => Some(Pre::DeepseekV3Hf),
+            Pre::DeepseekV3 | Pre::HyV4 => Some(Pre::DeepseekV3Hf),
             Pre::Qwen2 => Some(Pre::Qwen2Hf),
             Pre::Qwen35 => Some(Pre::Qwen35Hf),
             Pre::Qwen4 => Some(Pre::Qwen4Hf),
@@ -2056,7 +2056,10 @@ mod tests {
         assert!(crate::runs_pre_tokenizer("hy_v4"));
         assert!(Pre::HyV4.strict_utf8());
         assert!(!Pre::DeepseekV3.strict_utf8());
-        assert_eq!(Pre::HyV4.hf_reading(), None);
+        // PIN(2026-12-24): was `None` while no folder map wrote the name. The folder's three regexes
+        // and its ByteLevel are the `deepseek-v3` row's, held equal by `hf::vocab`'s one macro.
+        assert_eq!(Pre::HyV4.hf_reading(), Pre::DeepseekV3.hf_reading());
+        assert_eq!(Pre::HyV4.hf_reading(), Some(Pre::DeepseekV3Hf));
         for text in [
             "Hello, world! It's 12345 x1234y",
             "한국어 문장 中文123 日本語カタカナ ｶﾀｶﾅ",

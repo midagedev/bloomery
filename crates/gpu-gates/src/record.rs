@@ -1595,7 +1595,8 @@ pub static ROUTE_BONUS: Kind = Kind {
     head: "route bonus",
     doc: "The resident bonus the load runs on a DeepSeek V4.1 decode (BLOOMERY_ROUTE_RESIDENT_BONUS): \
           lambda (0 when none runs) and why: set (a value above 0 was given), default (unset, and the \
-          load keeps some of a layer's experts on the stage card with no draft: 0.1), draft (unset \
+          load keeps some of a layer's experts on the stage card with no draft: the lever's unset \
+          value, which its registry row states), draft (unset \
           beside a draft, whose verify rows pick without the bonus: none) or no_hot_subset (unset, \
           and no layer keeps some, and not all, of its experts on the stage card: none) or off (set \
           to 0 while the cut, the mask or the census is set; none). Printed after the load line by a \
@@ -2239,6 +2240,43 @@ pub static MTP_WIDTH: Kind = Kind {
     ],
 };
 
+/// What a block draft takes from the model it drafts for.
+pub static DRAFT_COST: Kind = Kind {
+    name: "draft_cost",
+    head: "draft cost",
+    doc: "What a seat's block draft (`--draft-model`, or one found beside the model) takes, read from two plans \
+          before the load: its card bytes (weights, buffers, the tap and the verify's rows) and pinned host bytes, \
+          then the experts the cards hold and the slot's context with the draft and without it.",
+    parts: &[
+        key("card", U64, "B"),
+        key("host", U64, "B"),
+        key("card_experts", U64, ""),
+        key("card_experts_without", U64, ""),
+        key("ctx", U64, "positions"),
+        key("ctx_without", U64, "positions"),
+    ],
+};
+
+/// A block draft's rounds over one request.
+pub static DRAFT_ROUNDS: Kind = Kind {
+    name: "draft_rounds",
+    head: "draft rounds",
+    doc: "A block draft's rounds over one request of a drafting server (`--draft-model`), printed where the \
+          `mtp width` record is and under either `BLOOMERY_MTP_WIDTH`: the blocks the draft proposed and their \
+          mean wall (draft_ms), then by the rows of the verify, two first: the windows, the rows they kept \
+          summed, and the mean wall from the block's ids to the kept count (`-` with no window); then the \
+          windows by the rows they kept, one first (kept_rows). A block no verify followed (the chooser's \
+          shadow, a cut to nothing) is in `blocks` alone.",
+    parts: &[
+        key("blocks", U64, ""),
+        key("draft_ms", F64(3), "ms"),
+        key("windows", Csv, "windows"),
+        key("kept", Csv, "positions"),
+        key("verify_ms", Csv, "ms"),
+        key("kept_rows", Csv, "windows"),
+    ],
+};
+
 /// The timed run's footer.
 pub static SMOKE: Kind = Kind {
     name: "smoke",
@@ -2540,9 +2578,10 @@ pub static LOAD_HYBRID: Kind = Kind {
 pub static DRAFT_UNSET_HYBRID: Kind = Kind {
     name: "draft_unset_hybrid",
     head: "draft unset",
-    doc: "A hybrid seat that drafts with its file's MTP layer by default and runs plain instead, \
-          before the plan or after its refusal: the word off and why (the file carries no MTP layer, \
-          --parallel above 1 or auto, the draft's reserve refused).",
+    doc: "A hybrid seat that drafts by default, with its file's MTP layer or a block draft found \
+          beside the model, and runs plain instead, before the plan or after its refusal: the word \
+          off and why (the file carries no MTP layer, the found draft is not the model's, --parallel \
+          above 1 or auto, the draft's reserve refused, or no room for a prompt pass beside it).",
     parts: &[key("draft", Word, ""), key("why", Text, "")],
 };
 
@@ -3353,13 +3392,16 @@ pub mod groups {
 
     /// `serve_seats/tiered.rs` (the gate bins' shared seat module).
     pub mod tiered {
-        use crate::record::{Kind, NEED, PLAN, PROMPT_PASS, RESIDENCY_LEVER};
+        use crate::record::{DRAFT_COST, Kind, NEED, PLAN, PROMPT_PASS, RESIDENCY_LEVER};
 
         /// A tiered seat's run: the plan it loads and its need (`tiered::run`).
         pub const RUN: &[&Kind] = &[&PLAN, &NEED];
 
         /// The prompt pass a seat's load opens, after its plan (`tiered::run`).
         pub const PASS: &[&Kind] = &[&PROMPT_PASS];
+
+        /// What a seat's block draft takes from the plan (`tiered::run`).
+        pub const DRAFT: &[&Kind] = &[&DRAFT_COST];
 
         /// The selected load's residency lever record (`tiered::run`).
         pub const LEVER: &[&Kind] = &[&RESIDENCY_LEVER];
@@ -3441,7 +3483,7 @@ pub mod groups {
 
     /// `bin/shared/serve_seats/drafted.rs`.
     pub mod drafted {
-        use crate::record::{Kind, MTP_PROMPT, MTP_WIDTH};
+        use crate::record::{DRAFT_ROUNDS, Kind, MTP_PROMPT, MTP_WIDTH};
 
         /// A slot draft's `mtp prompt` records: `SlotDrafts::open` builds the
         /// drafts that print them.
@@ -3450,6 +3492,9 @@ pub mod groups {
         /// The width chooser's `mtp width` record at a request's end:
         /// `print_widths`, which `SlotDrafts` runs and the V4.1 seat runs alone.
         pub const WIDTH: &[&Kind] = &[&MTP_WIDTH];
+
+        /// A block draft's `draft rounds` record beside it (`serve_seats/hybrid_draft.rs`).
+        pub const ROUNDS: &[&Kind] = &[&DRAFT_ROUNDS];
     }
 
     /// `bin/shared/serve_seats/rounds.rs`.
@@ -3836,6 +3881,8 @@ pub static BLOOMERY_SERVE_HYBRID: &[&Kind] = kinds![
     ],
     groups::drafted::PROMPT,
     groups::drafted::WIDTH,
+    groups::drafted::ROUNDS,
+    groups::tiered::DRAFT,
     groups::host_tier::ARENA,
     groups::host_tier::CENSUS,
     groups::host_stats::STATS,
@@ -5649,6 +5696,8 @@ mod tests {
                     hybrid::GROUP,
                     drafted::PROMPT,
                     drafted::WIDTH,
+                    drafted::ROUNDS,
+                    tiered::DRAFT,
                     host_tier::ARENA,
                     host_tier::CENSUS,
                     host_stats::STATS,

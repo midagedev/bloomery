@@ -12,10 +12,10 @@ so the Mac archive has no binary of it (`--cpu` included).
 
 ## Scope
 
-The architectures are `kimi-k3`, `exaone-moe`, `deepseek41`, `ernie5_5`, `qwen4exp`, `ergo` and `glm_loop`; the file
-types are Q3_K_M, Q4_K_M, Q5_K_M, Q6_K, Q8_0, IQ2_XXS and IQ1_S. Any other architecture, type, or a type resolution that
-lands on a type not ported (Q2_K, ...) is refused by name before anything is written. Q3_K is also a rule type:
-`--tensor-type-file` rules, `--output-tensor-type` or `--token-embedding-type` may name it (ggml's
+The architectures are `kimi-k3`, `exaone-moe`, `deepseek41`, `ernie5_5`, `qwen4exp`, `ergo`, `hy_v4_flash` and `glm_loop`;
+the file types are Q3_K_M, Q4_K_M, Q5_K_M, Q6_K, Q8_0, IQ2_XXS and IQ1_S. Any other architecture, type, or a type
+resolution that lands on a type not ported (Q2_K, ...) is refused by name before anything is written. Q3_K is also a
+rule type: `--tensor-type-file` rules, `--output-tensor-type` or `--token-embedding-type` may name it (ggml's
 `quantize_row_q3_K_ref` without an importance matrix, `_impl` with one). A rule may also name a type the quantizer
 copies and does not write (F16, BF16, MXFP4, FP8_B128, IQ4_NL): a tensor already in it is copied, any other is refused
 by name (the ERNIE 5.5 and Qwen4 sections, below).
@@ -298,8 +298,8 @@ The per-head latent matrices (`attn_k_b`, `attn_v_b`) take Q8_0 under every file
 `attn_k_b`'s 192-value rows hold no 256-value super-block. A rule that names another type for either is refused by name, with
 `--plan` too. `tools/quant-rules/glm54-q3k.rules` puts the routed stacks at Q3_K over the Q4_K_M trunk. A Q3_K gate or up has no
 card launch, so a load of that file holds every routed expert on the host and the NVMe tier. A file of IQ2_XXS gates and ups
-beside Q3_K downs has both, and the plan puts experts of it on the card (`tools/quant-rules/glm54-cut-iq2q3.rules` is that mix
-over the fixture cut, whose next-token layer is block 6).
+beside Q3_K downs has both, and the plan puts experts of it on the card: `tools/quant-rules/glm54-iq2q3.rules` writes it, 245 GB, the file
+the seat is run on (`glm54-cut-iq2q3.rules` is that mix over the fixture cut, whose next-token layer is block 6).
 
 The importance matrix is the engine's own: `generate_glmloop --imatrix OUT --text TEXT --ctx 2048 --chunks 6`, with
 `BLOOMERY_REF_MODEL` at the first shard, feeds the text to the body in units of up to 512 rows with the collector attached
@@ -309,6 +309,95 @@ picks; the indexer's weights run on a layer's first visit only and count one row
 dense blocks have no entry: the step holds no f32 row of their input. The next-token layer has none either: the engine does not
 run it, so a rules file that puts the routed stacks under two bits keeps that block's at Q3_K by a rule before it (a low-bit type
 with no entry is refused).
+
+With `DIR` the folder of [zai-org/GLM-5.4](https://huggingface.co/zai-org/GLM-5.4) (safetensors, 780 GB), three commands write
+the mix; the first file (327 GB) is only what the matrix is collected over, and `--resume` continues a write that stopped.
+`generate_glmloop` is built from source, with `--features glmloop`:
+
+    bloomery-quantize --cpu --hf DIR --keep-split --tensor-type-file tools/quant-rules/glm54-q3k.rules OUT/Q3_K q4_k_m
+    BLOOMERY_REF_MODEL=OUT/Q3_K-00001-of-00033.gguf generate_glmloop --imatrix M.gguf --text TEXT --ctx 2048 --chunks 4
+    bloomery-quantize --cpu --hf DIR --imatrix M.gguf --keep-split \
+      --tensor-type-file tools/quant-rules/glm54-iq2q3.rules OUT/IQ2_XXS-Q3_K q4_k_m
+
+## Hy4-flash and Hy4.1-flash (`hy_v4_flash`)
+
+The input is a GGUF of the family or the checkpoint folder (`--hf`; the map is `bloomery_model_hf::arch::hy_v4_flash`).
+No branch of `llama-quant.cpp` keys to the architecture, so a set of it takes the arch-free checks and the standard
+logic, with two lists of its own:
+
+- Kept as the input holds them (`ARCH_KEPT`): the hyper-connection mixes, an engram site's bias and scales, the
+  n-gram table and the pooled compressor.
+- Q8_0 alone (`ARCH_TYPED`): `attn_k_b`, whose rows hold no whole 256-value block, and `attn_v_b`. The body reads the
+  two as Q8_0 planes and nothing else. A rule that names another type for either is refused by name.
+
+What the engine reads the other matrices in is `gguf::arch::hy_v4_flash`'s table: the dense sites in Q8_0, Q6_K, Q5_K,
+Q4_K or BF16, the head in the same five, the router in F32. A dense stem is `attn_gate`, `attn_output`, `attn_q_b`,
+`attn_q_a`, `attn_kv_a_mqa`, the latent pair (`ffn_routed_down`, `ffn_routed_up`), the shared expert (`ffn_*_shexp`),
+`engram_kv` and layer 0's own feed-forward.
+
+A sparse layer's index (`indexer.*`) keeps 512 groups of 4 positions, so under 2,048 tokens it chooses nothing: a loss run
+with shorter windows says nothing of its type. A rule for `attn_q_b` is anchored at the block (`^blk\.[0-9]+\.attn_q_b`), or
+it takes `indexer.attn_q_b` with it.
+
+A folder's tensors become the GGUF's by four moves: the fused gate and up stack is cut into its halves, `kv_b_proj` into
+its key and value parts by head, an engram site's four key projections and its value projection are joined into
+`engram_kv`, and its norms are paired into the site's gate. The n-gram rows, the draft (`model.dfly_layers.`) and the
+vision tower (`vit.`) are skipped, each with its reason in the plan. The n-gram rows are one table of 660 million rows,
+taken from a GGUF that holds it, as a shard of its own.
+
+    bloomery-quantize --cpu --allow-requantize --keep-split --tensor-type-file RULES IN-00001-of-N.gguf OUT/prefix q8_0
+    bloomery-quantize --cpu --hf DIR --imatrix M.imatrix.gguf --keep-split --tensor-type-file RULES OUT/prefix q4_k_m   # built with `hf`
+
+The importance matrix is the engine's own: `generate_hy4 --imatrix OUT --ids FILE` runs each chunk of ids from an empty
+model through the placed prompt pass with the collector attached (`bloomery_gpu_hy4::collect`), no routed expert on the
+card. FILE holds ids and not text, because a chat turn's special tokens are never parsed out of a text. The loss tool is
+`ppl_hy4`; `kld_diff --groups N,M,...` prints the loss of each group of chunks beside the whole. The base and the other
+side of a comparison are both run with `--units` or both without it.
+
+`just hy4-kld` and `just hy4-imatrix` build and run the two on the box; `just gate-gpu-hy4-imatrix` holds the collection on
+the fixture.
+
+### bloomery's own Hy4.1-flash file
+
+`tools/quant-rules/hy41-flash-fast.rules` over Tencent's BF16 folder: `attn_gate` Q4_K, the other dense projections Q5_K,
+the head Q6_K, every routed expert Q4_K, and Q8_0 for the token embedding, the two per-head latent matrices, `engram_kv`
+and the index. A token reads every dense matrix whole and 16 experts of 512 a layer, so on a machine whose memory
+bandwidth bounds the step the dense types set the speed and the expert type mostly sets the size. The n-gram table is
+Tencent's own F8_E4M3 (63.4 GB): a token reads 64 rows of 96 bytes from the disk, so its width costs neither memory
+nor bandwidth, and a narrower table would only lose.
+
+With `DIR` the folder of [tencent/Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash) (safetensors, 440 GB):
+
+1. The importance matrix. The published one is `Hy4.1-flash.imatrix.gguf` beside the published file: 40 chunks of 4,096
+   ids, chat turns, code, mathematics and encyclopaedia text in English and Korean, collected over a `Q4_K_M` file with
+
+        BLOOMERY_REF_MODEL=Q4_K_M-00001-of-00002.gguf generate_hy4 --imatrix M.gguf --ids FILE --ctx 4096
+
+   where FILE holds one id a line. Other texts give another matrix, and so other bytes.
+2. The set without the n-gram table (the map skips its rows and says so), in shards; `--plan` prints it and writes nothing:
+
+        bloomery-quantize --cpu --hf DIR --imatrix M.gguf --keep-split \
+          --tensor-type-file tools/quant-rules/hy41-flash-fast.rules OUT/part q8_0
+
+3. The n-gram table's shard and the last keys. The table stands alone, as F8_E4M3, in
+   `Hy4.1-flash-Q4_K_M-00002-of-00002.gguf` of [AngelSlim/Hy4.1-flash-GGUF](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF)
+   (63,360,616,128 bytes). The sampling defaults are Tencent's `generation_config.json`, which the map does not write, and
+   15 is `Q4_K_M`'s id in `general.file_type`:
+
+        tools/gguf-shards.py --set general.file_type=u32:15 --set general.sampling.temp=f32:0.9 \
+          --set general.sampling.top_k=i32:-1 --set general.sampling.top_p=f32:1.0 \
+          OUT/Hy4.1-flash-bloomery-FAST OUT/part-*.gguf Hy4.1-flash-Q4_K_M-00002-of-00002.gguf
+
+This gives the published file's weights, tensor by tensor. The published set differs in what is not a weight: it is cut
+into four shards (the dense part, two of experts, the table), it carries name, licence and base-model keys, and it holds
+the model's rope sections under `bloomery.rope.dimension_sections` and not under the converter's
+`hy_v4_flash.rope.dimension_sections`, with which the seat serves text alone ([models.md](models.md)).
+
+`just gate-gpu-hy41-fast` runs the types on the card over the fixture written again under the same rules.
+
+**The disk.** The n-gram table is read at random rows, 64 a token, so its shard belongs on an SSD: with it on a hard
+disk no 480-token answer finished in five minutes. The other shards are read whole at the load; from a disk that reads
+slower than the card asks, the first prompt trips the 60 s progress check, so read them once before the run.
 
 ## The importance matrix's slabs
 

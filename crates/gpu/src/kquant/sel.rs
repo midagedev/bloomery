@@ -16,6 +16,9 @@
 //! another format in its own module (its entries then land in its own binary
 //! alone).
 //!
+//! Runs. A run of tokens whose slots can name one expert takes the `_cols`
+//! entries ([`super::cols`]), which read each distinct expert once.
+//!
 //! A non-routed FFN (a dense layer, a shared expert) is the one-expert
 //! case: a stack of one expert, every id 0, one slot per token.
 //!
@@ -32,6 +35,7 @@
 
 use super::act::{self, Act};
 use super::walk::{SbDecode, row_dot_1col};
+use crate::cores::l2_prefetch;
 use crate::fault::{FaultSink, FaultSite};
 use crate::hybrid::HOST;
 use crate::tensor::{DeviceTensor, Q8Act};
@@ -104,6 +108,35 @@ pub unsafe fn gemv_sel_body<D: SbDecode>(
         unsafe {
             *y.get_unchecked_mut(row) = s0;
         }
+    }
+}
+
+/// Ask L2 for the gate row and the up row thread row `row` of [`gate_up_act_body`] dots
+/// ([`l2_prefetch`]): the whole of both, each lane its lines of them. A slot whose id is no expert
+/// of the stack asks for nothing.
+///
+/// # Safety
+///
+/// [`gate_up_act_body`]'s over `wg`, `wu`, `sel` and `row`.
+#[inline(always)]
+pub(crate) unsafe fn prefetch_gate_up_row<D: SbDecode>(
+    wg: &[u32],
+    wu: &[u32],
+    sel: &[u32],
+    n_experts: u32,
+    rows_per_expert: u32,
+    n_sb: u32,
+    row: usize,
+) {
+    let per = rows_per_expert as usize;
+    // SAFETY: row / rows_per_expert < n_slots <= sel.len() by this fn's contract.
+    let id = unsafe { *sel.get_unchecked(row / per) };
+    if id < n_experts {
+        let lane = warp::lane_id() as usize;
+        let bytes = 4 * D::WORDS * n_sb as usize;
+        let row_abs = id as usize * per + row % per;
+        l2_prefetch(wg, row_abs * bytes, bytes, lane);
+        l2_prefetch(wu, row_abs * bytes, bytes, lane);
     }
 }
 
@@ -613,8 +646,52 @@ pub(crate) fn gate_up_dims(
     a: &GateUpAct<'_>,
     h_len: usize,
 ) -> Result<GateUpDims, GpuError> {
+    let n_experts = stack_experts(what, fmt, a.wg, a.act.n_sb(), a.rows_per_expert)?;
+    checked_gate_up(what, a, n_experts, h_len)
+}
+
+/// [`gate_up_dims`] for stacks held as a byte stream of `sb_bytes` a
+/// super-block, rows back to back, whose rows need not be whole words (Q6_K).
+/// `iters` is Walk A's, which these walks do not read.
+pub(crate) fn gate_up_stream_dims(
+    what: &'static str,
+    sb_bytes: usize,
+    a: &GateUpAct<'_>,
+    h_len: usize,
+) -> Result<GateUpDims, GpuError> {
+    let (rpe, rows, n_sb) = (a.rows_per_expert, a.wg.rows(), a.act.n_sb());
+    if rpe == 0 || rows == 0 || !rows.is_multiple_of(rpe) {
+        return Err(GpuError::shape(
+            what,
+            format!("w.rows() {rows} must be a positive multiple of rows_per_expert {rpe}"),
+        ));
+    }
+    // The widest reach is the window of the last row's last super-block, whose
+    // last word holds the stream's last bytes, so the stream's words suffice.
+    let need = (rows * sb_bytes * n_sb).div_ceil(4);
+    if a.wg.buf().len() < need || a.wu.buf().len() < need {
+        return Err(GpuError::shape(
+            what,
+            format!(
+                "{rows} rows of {sb_bytes}*{n_sb} bytes need {need} words, got {} and {}",
+                a.wg.buf().len(),
+                a.wu.buf().len()
+            ),
+        ));
+    }
+    checked_gate_up(what, a, rows / rpe, h_len)
+}
+
+/// The launch of `a` over stacks of `n_experts` experts whose width the caller
+/// checked: the up stack the gate's shape, the slots inside the activation, the
+/// ids and an output of `h_len` values.
+fn checked_gate_up(
+    what: &'static str,
+    a: &GateUpAct<'_>,
+    n_experts: usize,
+    h_len: usize,
+) -> Result<GateUpDims, GpuError> {
     let n_sb = a.act.n_sb();
-    let n_experts = stack_experts(what, fmt, a.wg, n_sb, a.rows_per_expert)?;
     let (n_slots, rpe, spc, m) = (a.n_slots, a.rows_per_expert, a.slots_per_col, a.act.m());
     if a.wu.rows() != a.wg.rows() || a.wu.cols() != a.wg.cols() {
         return Err(GpuError::shape(

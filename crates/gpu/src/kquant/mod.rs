@@ -18,6 +18,8 @@
 //!   entry's bit for bit: the gather of the entries' planes, the Q4_K and
 //!   Q5_K gate·up and the Q5_K down, the bodies every model's tile path
 //!   runs (the gather, the down), and its scratch.
+//! - `cols`: the down and the gate·up of a run of tokens, each distinct expert
+//!   read once, over any format's row walk.
 //! - [`act`]: the gate·up rules.
 //!
 //! No entry here names a model: a caller passes its stacks' rows, experts
@@ -25,6 +27,7 @@
 //! to declare; this family only adds the kernels.
 
 pub mod act;
+pub(crate) mod cols;
 pub mod down_join;
 pub mod q5k;
 pub mod q8_0;

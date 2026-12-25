@@ -47,13 +47,13 @@ Numerics contract ("path" in every manifest):
 usage:
   dump_taps.py prompts OUT.json [--tekken PATH]        write the three prompt id lists
   dump_taps.py dump --model DIR --prompts P.json --out DIR [--which p8,p64,p300] [--steps 4]
-                    [--streams auto|bf16|fp32] [--acts on|off] [--mid fp32|bf16] [--weights stored|mxfp8] [--mutate NAME] [--all-pos-p8] [--feed-from DIR]
+                    [--streams auto|bf16|fp32] [--acts on|off] [--mid fp32|bf16] [--weights stored|mxfp8|e2m3] [--mutate NAME] [--all-pos-p8] [--feed-from DIR]
                     [--indexer auto|on|off] [--no-big] [--idx-ref DIR] [--idx-work DIR] [--idx-deepgemm DIR] [--idx-scorer auto|dg|port]
   dump_taps.py stats --taps DIR --out FILE.json         router statistics from a dump's p300 pass
   dump_taps.py selfcheck --fork DIR --model DIR --taps DIR --prompts P.json --out FILE   the fork's own Triton kernels vs this code
   dump_taps.py compare A_DIR B_DIR [--which p8,..] [--sublayers N] [--passes K]   bit equality and first divergence
-Mutations (FAIL-first checks, never used for a published dump): nibble, shortcut_post, gdp_steps1, no_retention, fit_scale (one MXFP8
-block of a `--weights mxfp8` matrix under a scale one power too high), and for the indexer
+Mutations (FAIL-first checks, never used for a published dump): nibble, shortcut_post, gdp_steps1, no_retention, fit_scale (one
+block of a `--weights mxfp8|e2m3` matrix under a scale one power too high), and for the indexer
 (they change the taps only past 2048 positions): idx_heads (head weights dropped), idx_kscale (key scale read one exponent high), topk2047.
 """
 import argparse
@@ -155,7 +155,9 @@ class Opts:
     acts = "on"  # MXFP8 activation quantization of the FP8 linears and routed experts
     mid = "fp32"  # routed experts' intermediate: fp32 (fused epilogue) or bf16 (fallback rounding point)
     mutate = None
-    weights = "stored"  # the GDP's dense matrices: as stored (bf16), or `mxfp8` = after an MXFP8 round trip at load
+    # The dense matrices: `stored` = the GDP's as stored (bf16), the FP8-trained ones on their e4m3 grid; `mxfp8` = the GDP's after an
+    # MXFP8 round trip at load; `e2m3` = both, and the head, as the six-bit words fitted to the stored values.
+    weights = "stored"
     indexer = "auto"  # DSA indexer + listed-row attention through idx_oracle.py: auto = past dsa.topk positions, on = always, off = never
     big = True  # write the ws-only `<prompt>.idxbig.safetensors` (indexer inputs, ragged scores, attention rows of every row past topk)
     idx_ref = "/root/chonk/oracle/idx/ref"
@@ -196,17 +198,53 @@ def mx8_qdq(x):
 FIT_SHA = {}  # per matrix `dense_qdq` rounded: the sha256 of its bf16 words, row-major, little-endian (manifest `fit_sha256`)
 
 
+def e2m3_qdq(w):
+    """The matrix [N, K] as E2M3 values under a power of two a 32 along K, exact in bf16. E2M3 (OCP MX v1.0): sign, 2 exponent bits of
+    bias 1, 3 mantissa bits, no infinity or NaN: eighths below 2, quarters below 4, halves to 7.5. The scale is the one of three that
+    loses the least squared error over the block: the least 2^e with amax <= 7.5 * 2^e, and the two halves below it, whose values past
+    7.5 saturate; the largest where two lose the same, none below 2^-126."""
+    out = torch.empty_like(w)
+    for a in range(0, w.shape[0], 4096):
+        y = w[a : a + 4096].double().reshape(-1, w.shape[1] // 32, 32)
+        m, ex = torch.frexp(y.abs().amax(-1))
+        top = torch.where(m <= 0.9375, ex - 3, ex - 2)
+        best_err, best = None, None
+        for i in range(3):
+            s = torch.ldexp(torch.ones_like(m), torch.clamp(top - i, min=-126))[..., None]
+            q = y.abs() / s
+            step = torch.where(q < 2, 0.125, torch.where(q < 4, 0.25, 0.5))
+            r = (torch.round(q / step) * step).clamp(max=7.5) * s  # torch.round: ties to even
+            err = ((y.abs() - r) ** 2).sum(-1)
+            if best is None:
+                best_err, best = err, r
+            else:
+                better = err < best_err
+                best_err, best = torch.where(better, err, best_err), torch.where(better[..., None], r, best)
+        out[a : a + 4096] = torch.copysign(best, y).reshape(-1, w.shape[1]).to(w.dtype)
+    return out
+
+
+def fit_sha(name, r):
+    FIT_SHA[name] = hashlib.sha256(r.contiguous().view(torch.int16).cpu().numpy().tobytes()).hexdigest()
+
+
 def dense_qdq(w, name):
     """The dense bf16 matrix `name` [N, K] after an MXFP8 round trip (blocks of 32 along K, `mx8_quant`'s rule, exact in bf16): the
     values an engine that holds the GDP's projections as MXFP8 computes with. `--weights stored` leaves it alone.
     `--mutate fit_scale` reads one block of block 0's wq under a scale one power too high, its payload unchanged."""
     if Opts.weights == "stored":
         return w
+    if Opts.weights == "e2m3":
+        r = e2m3_qdq(w)
+        if Opts.mutate == "fit_scale" and name == "layers.0.attention.wq.weight":
+            r[0, :32] *= 2
+        fit_sha(name, r)
+        return r
     q, e8 = mx8_quant(w)
     if Opts.mutate == "fit_scale" and name == "layers.0.attention.wq.weight":
         e8[0, 0] += 1
     r = (q.float() * (e8 << 23).view(F32)[..., None]).reshape(w.shape).to(BF16)
-    FIT_SHA[name] = hashlib.sha256(r.contiguous().view(torch.int16).cpu().numpy().tobytes()).hexdigest()
+    fit_sha(name, r)
     return r
 
 
@@ -388,7 +426,7 @@ class Oracle:
         self.norm_w = self.f.get("norm.weight").to(DEV)
         self.emb = self.f.get("tok_embeddings.weight")
         assert self.emb.dtype == BF16, f"the stream dtype rule assumes a bf16 model dtype, embedding is {self.emb.dtype}"
-        self.head = self._w("output.weight")
+        self.head = self._fit("output.weight") if Opts.weights == "e2m3" else self._w("output.weight")
         self.vocab = self.head.shape[0]
         torch.cuda.synchronize()
         tot = sum(v[1] for v in self.fp8_off.values())
@@ -402,9 +440,11 @@ class Oracle:
     def _fit(self, name):
         return dense_qdq(self._w(name), name)
 
-    def _fp8(self, name):
+    def _fp8(self, name, off_grid=None):
+        if Opts.weights == "e2m3":
+            return self._fit(name + ".weight")
         w, off = fp8_grid(self.f.get(name + ".weight"), self.f.get(name + ".qscale_weight"))
-        self.fp8_off[name] = (w.numel(), off)
+        (self.fp8_off if off_grid is None else off_grid)[name] = (w.numel(), off)
         return w
 
     def _conn(self, b, pre, kind):
@@ -433,9 +473,7 @@ class Oracle:
             b.wo = self._fp8(a + "wo")
             ia = a + "indexer."  # REF indexer.py:570-640; wk and weights_proj are the one merged BF16 projection [128 + 4]
             b.iq_ln_w, b.iq_ln_b = self._w(ia + "q_input_norm.weight"), self._w(ia + "q_input_norm.bias")
-            w, off = fp8_grid(self.f.get(ia + "wq_b.weight"), self.f.get(ia + "wq_b.qscale_weight"))
-            b.iq_wb = w
-            self.idx_fp8_off[ia + "wq_b"] = (w.numel(), off)
+            b.iq_wb = self._fp8(ia + "wq_b", self.idx_fp8_off)
             b.ikw = torch.cat([self._w(ia + "wk.weight"), self._w(ia + "weights_proj.weight")])
             b.ik_ln_w, b.ik_ln_b = self._w(ia + "k_norm.weight"), self._w(ia + "k_norm.bias")
         fk, fi = d["fk"], d["fi"]
@@ -1028,7 +1066,7 @@ def main():
     d.add_argument("--streams", choices=["auto", "bf16", "fp32"], default="auto", help="residual stream dtype; auto follows params.json residual_in_fp32 (absent = False = bf16, as the reference)")
     d.add_argument("--acts", choices=["on", "off"], default="on")
     d.add_argument("--mid", choices=["fp32", "bf16"], default="fp32")
-    d.add_argument("--weights", choices=["stored", "mxfp8"], default="stored", help="mxfp8: the GDP's dense matrices after an MXFP8 round trip, the values bloomery's card holds")
+    d.add_argument("--weights", choices=["stored", "mxfp8", "e2m3"], default="stored", help="the values bloomery's card holds: mxfp8, the GDP's dense matrices after an MXFP8 round trip; e2m3, every dense matrix a step reads but the BF16 ones in six-bit words")
     d.add_argument("--mutate", choices=["nibble", "shortcut_post", "gdp_steps1", "no_retention", "idx_heads", "idx_kscale", "topk2047", "fit_scale"], default=None)
     d.add_argument("--indexer", choices=["auto", "on", "off"], default="auto", help="auto: reference indexer kernels past dsa.topk positions; on: at every length; off: named error past dsa.topk")
     d.add_argument("--no-big", action="store_true", help="skip the ws-only <prompt>.idxbig.safetensors (indexer inputs, ragged scores, attention of every row)")

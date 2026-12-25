@@ -60,6 +60,7 @@ pub mod engram_gate;
 mod expert_input;
 pub mod fault;
 pub mod flash;
+pub mod flash_chunk;
 pub mod flash_gqa;
 mod flash_gqa_h128_prefill;
 pub mod flash_gqa_h128_swa;
@@ -77,8 +78,10 @@ pub mod hc_f32_pieces;
 pub mod hc_gated;
 pub mod hc_ident;
 pub mod hc_narrow;
+pub mod hc_turn;
 pub mod hca;
 pub mod head;
+pub mod heads_gemm;
 pub mod host;
 pub mod hybrid;
 pub mod imatrix;
@@ -108,6 +111,7 @@ pub mod mtp;
 pub mod multimax;
 pub mod mxfp4;
 pub mod mxfp4_sel;
+mod mxfp6;
 pub mod mxfp8_sel;
 pub mod norm_proj;
 pub mod norm_proj_bf16;
@@ -154,6 +158,8 @@ pub mod router;
 pub mod rows;
 pub(crate) mod seq_rows;
 pub mod site;
+#[cfg(test)]
+mod span_test;
 pub(crate) mod tensor;
 /// The base-alignment check of a vector launch's buffers, for the family crates' launchers.
 pub use tensor::check_alignment;
@@ -2541,6 +2547,16 @@ pub const NATIVE_FP4: bool = cfg!(bloomery_nvfp4_mma);
 /// where the prefetch costs more than it hides and the plain entries run.
 /// Load-time only.
 pub(crate) fn row_prefetch(ctx: &CudaContext) -> Result<bool, GpuError> {
+    raw_device_integrated(ctx.cu_device())
+}
+
+/// Whether several columns against one weight run, on `ctx`'s device, the
+/// entries that read each weight once where the default is a launch that reads
+/// it a column: true on an integrated device, where a repeated read is DRAM
+/// time (timed on GB10); false on a card with its own memory, whose larger L2
+/// can serve the repeat and on which the two are not timed against each other.
+/// Load-time only.
+pub(crate) fn reads_once(ctx: &CudaContext) -> Result<bool, GpuError> {
     raw_device_integrated(ctx.cu_device())
 }
 

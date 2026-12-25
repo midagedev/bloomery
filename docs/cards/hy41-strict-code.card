@@ -1,0 +1,11 @@
+# STRICT Hy4.1-flash on one DGX Spark, the texts of rel0415-hy41-code: what the choice of the stricter file costs in speed.
+kind: baseline
+question: at what rate does the 0.4.15 archive write code from the STRICT file with its default draft on a DGX Spark?
+term: tg tok/s (timings.predicted_per_second), mean over the eight code prompts, 400 ids, thinking off
+unit: tok/s
+predict: 37..42
+condition: one DGX Spark, servers in the order strict, fast, strict without a draft; one round a server; spark-real.py
+reason: 8.83 GB a token for 7.48 is 4.9 ms more a pass at 273 GB/s [derived]; the drafted round of about 67 ms becomes 72, so 44.1 becomes 41; plain 41 ms becomes 46
+decide-in: the model card takes STRICT's rows
+decide-below: under 37: compare the draft's acceptance on the two files
+decide-above: over 42: the fast server of the same run was slow or the texts differ

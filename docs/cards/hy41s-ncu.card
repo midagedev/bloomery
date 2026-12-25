@@ -1,0 +1,19 @@
+# Decomposition (2026-12-24, before the run). In the 4,096-id prompt of Hy4.1-flash on GB10 one gemm_q4k launch over a unit of 2,048 rows
+# (32,768 slots, 512 experts of 1536 x 1536) takes 5.8 ms, 13 T MAC/s, and one over 512 rows 4.27 ms (nsys, 2026-12-24).
+# The bench arm gemm_q4k_hy4_t2048 is that launch over even picks: 751 tiles over 512 experts (269 full, the rest 4.5 n-tiles of 8 columns);
+# gemm_q4k_hy4_t512 has 512 tiles, one an expert [counted from gemm_ids].
+#   cores   q3gemmd's step model (A6000: 4,899 cycles a full tile's step, 1,794 + 433 a live n-tile a partial one, two blocks an SM) on
+#           48 SMs: 2.1 ms at T 2048, 1.0 at T 512 (at 2.4 GHz)
+#   bytes   a tile reads its expert's 1.327 MB: 1.00 GB at T 2048 if every tile reads from DRAM, 0.68 if tiles of one expert share it in
+#           L2; 0.68 GB at T 512 either way. At 235.6 GB/s: 4.2, 2.9 and 2.9 ms
+#   so the time is the bytes', and what no derivation fixes is which of the two byte counts the launch pays.
+kind: profile
+question: does a routed launch of Hy4's experts on GB10 read an expert's weights from DRAM once a launch or once a tile?
+term: DRAM bytes (lts__d_sectors_fill_sysmem x 32) of one gemm_q4k launch of gate_gemm's gemm_q4k_hy4_t2048 arm on GB10
+unit: GB
+predict: 0.95..1.15
+condition: ncu on the bench process alone, launches 65 and 66 (after the 64-launch warm-up), no other compute process on the card; the same
+  counters on gemm_q8_0p_hy4wo_t2048 and gemm_q4k_hy4_t512, and the bench's own microseconds for the arms without ncu
+decide-in: order the blocks so the tiles of one expert walk a slab side by side, or widen the tile, before any other change to the kernel
+decide-below: the bytes are shared already; read the stall reasons and take the instruction side (prologue, partial tiles)
+decide-above: more than the tiles' own weights: read which stream misses (activations, outputs) before any change

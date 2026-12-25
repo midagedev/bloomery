@@ -178,6 +178,29 @@ pub(crate) fn l2_prefetch<T>(w: &[T], byte0: usize, bytes: usize, lane: usize) {
     }
 }
 
+/// [`l2_prefetch`] over a whole block of `threads`: one line per thread per pass, for an entry whose
+/// one block reads many rows (a warp's 32 lines a pass would take a pass a row).
+#[inline(always)]
+pub(crate) fn l2_prefetch_block<T>(
+    w: &[T],
+    byte0: usize,
+    bytes: usize,
+    (tid, threads): (usize, usize),
+) {
+    let g = global_addr(w.as_ptr().cast::<u8>().wrapping_add(byte0));
+    let end = g + bytes as u64;
+    let mut a = (g & !127) + 128 * tid as u64;
+    while a < end {
+        // SAFETY: a prefetch hint at a global line that holds bytes of the
+        // range (caller's contract, `l2_prefetch`'s), so it lies in a mapped
+        // page; it writes no register.
+        unsafe {
+            ptx_asm!("prefetch.global.L2 [%0];", in("l") a);
+        }
+        a += 128 * threads as u64;
+    }
+}
+
 // ---- q8_1 activation quantizer (q3k_quantize_q8_1) ----
 
 /// One lane's four consecutive values of a 128-value block, quantized to

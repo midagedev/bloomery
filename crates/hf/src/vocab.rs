@@ -111,6 +111,20 @@ macro_rules! exaone_regex {
         r#""(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?(?:\\p{L}\\p{M}*(?: \\p{L}\\p{M}*)*)+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]?|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+""#
     };
 }
+// Three regex splits in turn, digits in threes, runs of CJK, the words, then ByteLevel without its
+// own regex.
+macro_rules! digits_cjk_words {
+    () => {
+        concat!(
+            r#"{"type":"Sequence","pretokenizers":["#,
+            r#"{"type":"Split","pattern":{"Regex":"\\p{N}{1,3}"},"behavior":"Isolated","invert":false},"#,
+            r#"{"type":"Split","pattern":{"Regex":"[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+"},"behavior":"Isolated","invert":false},"#,
+            r##"{"type":"Split","pattern":{"Regex":"[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},"##,
+            byte_level!(false, true, false),
+            "]}"
+        )
+    };
+}
 // One regex split, then ByteLevel without its own regex.
 macro_rules! pre_tokenizer {
     ($regex:ident, $behavior:literal, $invert:literal, $trim:literal) => {
@@ -133,7 +147,7 @@ macro_rules! pre_tokenizer {
 /// `tokenizer.json` must repeat: [`ignores_merges`]). `Removed` with `invert` keeps the regex's
 /// matches and drops what lies between them, which `Isolated` keeps as pieces of their own; both
 /// regexes match every codepoint, so no gap exists and the two split alike.
-pub const PRE: [(&str, &str, bool); 12] = [
+pub const PRE: [(&str, &str, bool); 13] = [
     (
         "qwen35",
         pre_tokenizer!(qwen35_regex, "Isolated", false, false),
@@ -192,20 +206,11 @@ pub const PRE: [(&str, &str, bool); 12] = [
         pre_tokenizer!(llama3_regex, "Isolated", false, true),
         true,
     ),
-    // DeepSeek-V3's pipeline (DeepSeek-V4.1's folder carries it): three regex splits in turn,
-    // digits in threes, then runs of CJK, then the words, before ByteLevel without its own regex.
-    (
-        "deepseek-v3",
-        concat!(
-            r#"{"type":"Sequence","pretokenizers":["#,
-            r#"{"type":"Split","pattern":{"Regex":"\\p{N}{1,3}"},"behavior":"Isolated","invert":false},"#,
-            r#"{"type":"Split","pattern":{"Regex":"[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+"},"behavior":"Isolated","invert":false},"#,
-            r##"{"type":"Split","pattern":{"Regex":"[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},"##,
-            byte_level!(false, true, false),
-            "]}"
-        ),
-        false,
-    ),
+    // DeepSeek-V3's pipeline (DeepSeek-V4.1's folder carries it).
+    ("deepseek-v3", digits_cjk_words!(), false),
+    // Hy4's folder spells the same pipeline; its GGUF names it `hy_v4`, and `MODEL_TYPE_PRE` picks
+    // this row for its `model_type`.
+    ("hy_v4", digits_cjk_words!(), false),
     // Nemotron-3.5's pipeline, under the name its GGUF twin states; the tokenizer crate runs the
     // name, and `tekken`, as the Tekken regex.
     (
@@ -240,10 +245,11 @@ fn pre_names() -> String {
 }
 
 /// The `config.json` `model_type`s that name the row a folder's pipeline gets when several rows
-/// spell it: Llama 3's and GLM-5.4's folders carry the same pipeline LFM's does, and Qwen4's
-/// carries Qwen3.5's with `ignore_merges`; the model's name tells them apart where the pipeline
-/// cannot.
-const MODEL_TYPE_PRE: [(&str, &str); 4] = [
+/// spell it: Llama 3's and GLM-5.4's folders carry the same pipeline LFM's does, Hy4's carries
+/// DeepSeek-V3's, and Qwen4's carries Qwen3.5's with `ignore_merges`; the model's name tells them
+/// apart where the pipeline cannot.
+const MODEL_TYPE_PRE: [(&str, &str); 5] = [
+    ("hy_v4_flash", "hy_v4"),
     ("llama", "llama-bpe"),
     ("glm_loop", "glm4"),
     ("qwen4_moe", "qwen4"),
@@ -534,6 +540,11 @@ const TOKENIZER_CONFIG: &Fields = &[
     ("audio_out_token", Ignore(Type::String, MEDIA)),
     ("image_token", Ignore(Type::String, MEDIA)),
     ("video_token", Ignore(Type::String, MEDIA)),
+    ("image_start_token", Ignore(Type::String, MEDIA)),
+    ("image_end_token", Ignore(Type::String, MEDIA)),
+    ("image_newline_token", Ignore(Type::String, MEDIA)),
+    ("video_start_token", Ignore(Type::String, MEDIA)),
+    ("video_end_token", Ignore(Type::String, MEDIA)),
     ("vision_bos_token", Ignore(Type::String, MEDIA)),
     ("vision_eos_token", Ignore(Type::String, MEDIA)),
     ("vision_start_token", Ignore(Type::String, MEDIA)),
@@ -2439,6 +2450,11 @@ mod tests {
             ["tokenizer_config.json", "", "audio_out_token", "<|audio_out|>", 1],
             ["tokenizer_config.json", "", "image_token", "<|image_pad|>", 1],
             ["tokenizer_config.json", "", "video_token", "<|video_pad|>", 1],
+            ["tokenizer_config.json", "", "image_start_token", "<|image_start|>", 1],
+            ["tokenizer_config.json", "", "image_end_token", "<|image_end|>", 1],
+            ["tokenizer_config.json", "", "image_newline_token", "<|image_newline|>", 1],
+            ["tokenizer_config.json", "", "video_start_token", "<|video_start|>", 1],
+            ["tokenizer_config.json", "", "video_end_token", "<|video_end|>", 1],
             ["tokenizer_config.json", "", "vision_bos_token", "<|vision_start|>", 1],
             ["tokenizer_config.json", "", "vision_eos_token", "<|vision_end|>", 1],
             ["tokenizer_config.json", "", "vision_start_token", "<|vision_start|>", 1],
@@ -3488,6 +3504,21 @@ mod tests {
         );
         super::keys(&dir, &spec_of(&dir).with_pre("llama-bpe").unwrap()).unwrap();
         remove(&dir);
+    }
+
+    /// Hy4's folder spells DeepSeek-V3's pipeline, and each folder's GGUF names its own row: the
+    /// `model_type` tells the two apart. Mutant: the `hy_v4_flash` row of `MODEL_TYPE_PRE` out.
+    #[test]
+    fn hy4s_folder_names_its_own_row_of_the_deepseek_pipeline() {
+        let spelled = |row: &str| {
+            let (_, text, _) = PRE.iter().find(|(name, ..)| *name == row).unwrap();
+            serde_json::from_str::<Json>(text).unwrap()
+        };
+        assert_eq!(spelled("hy_v4"), spelled("deepseek-v3"));
+        let named = |model_type| pre_row(Some(&spelled("hy_v4")), model_type).unwrap().0;
+        assert_eq!(named(Some("hy_v4_flash")), "hy_v4");
+        assert_eq!(named(Some("deepseek_v41")), "deepseek-v3");
+        assert_eq!(named(None), "deepseek-v3");
     }
 
     /// The post-processor's BOS template is read or refused by name: a single template of

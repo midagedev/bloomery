@@ -33,7 +33,7 @@ use bloomery_gpu::host::shell::TierShell;
 use bloomery_gpu::host::swap_source::ResidencyGlue;
 use bloomery_gpu::hybrid::{HostResidency, Hybrid, SlotMap};
 use bloomery_gpu::kquant::Act;
-use bloomery_gpu::model::hosted_hybrid_at;
+use bloomery_gpu::model::hosted_hybrid_cols;
 use bloomery_gpu::routed_block::{RouteIn, RouterEntry};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError};
@@ -75,6 +75,8 @@ pub(crate) struct Open<'a> {
     pub(crate) host: HostCfg,
     pub(crate) set: HostResidency,
     pub(crate) glue: ResidencyGlue,
+    /// The columns of the host boundary's page: the step's one, or the widest verify's rows.
+    pub(crate) cols: usize,
 }
 
 /// The placed side of the load `open` describes over `layers` and the slot map `map` of the
@@ -97,6 +99,7 @@ pub(crate) fn load(
         host,
         set,
         glue,
+        cols,
     } = open;
     if let Some(card) = plan.machine.expert_tiers().next() {
         return Err(GpuError::shape(
@@ -144,7 +147,7 @@ pub(crate) fn load(
     // experts of a hosted layer.
     side.sink_any_count(gpu.stream())?;
     let hosted_set = side.hosted_set();
-    let hybrid = hosted_hybrid_at(
+    let hybrid = hosted_hybrid_cols(
         (gpu, file, plan),
         (&hosted_set, n, map),
         (host, set, &glue),
@@ -155,6 +158,7 @@ pub(crate) fn load(
                 n_used,
             },
             LOAD_ROWS,
+            cols,
         ),
         None,
         |src| {
@@ -232,6 +236,7 @@ fn front(
     k.router.route(gpu.stream(), &s.xn, &r, route)?;
     down_lat.project(&cx, acts, l, &s.xn, hy.boundary_mut().normed_mut())?;
     let picks = (Router::out_ids(route), Router::out_weights(route));
+    crate::collect::routed(gpu, l, (hy.boundary().normed(), picks.0), (1, sh.latent))?;
     side.go(gpu, picks, hy, l)
 }
 

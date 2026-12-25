@@ -635,7 +635,7 @@ impl RowKernels {
 /// waits for its rows at once and finds none read ahead reads them with
 /// [`Prefetcher::read_now`]: on the calling thread when the helper would
 /// read them alone, so no thread wakes for them.
-pub(crate) struct RowRead {
+pub struct RowRead {
     rows: Prefetcher,
     laid: Laid,
     /// A prompt call's reads not yet filled, in order; while `flight` holds,
@@ -665,7 +665,7 @@ impl RowRead {
     /// so a prompt's large read spreads over the pool's cpus (a new row costs
     /// its thread a page fault; on one pinned cpu 65,536 of them took 200 ms).
     /// The calling thread's waits for rows go to [`crate::waits::ple`].
-    pub(crate) fn open(
+    pub fn open(
         file: &Arc<Split>,
         stored: Option<&StoredRows>,
         name: &str,
@@ -697,6 +697,33 @@ impl RowRead {
                 }
             }
         };
+        RowRead::over(table, (max_rows, step_rows))
+    }
+
+    /// [`RowRead::open`] of `file`'s own table under the advice of the drive its shard lies on
+    /// ([`PageAdvice::for_rows_on`]), and that choice as a load line's words.
+    pub fn open_by_drive(
+        file: &Arc<Split>,
+        name: &str,
+        (max_rows, step_rows): (usize, usize),
+    ) -> Result<(RowRead, String), GpuError> {
+        let drive = file
+            .find(name)
+            .and_then(|(shard, _)| file.shard_path(shard))
+            .map_or(os::Drive::Unknown, os::Drive::of);
+        let advice = PageAdvice::for_rows_on(drive);
+        let table = SplitTable::open_with(Arc::clone(file), name, advice)
+            .map_err(|e| GpuError::plan(WHAT, e))?;
+        let read = RowRead::over(Arc::new(table), (max_rows, step_rows))?;
+        let words = format!("drive={} advice={}", drive.name(), advice.name());
+        Ok((read, words))
+    }
+
+    /// The reader over `table`: its helper, and no read in flight.
+    fn over(
+        table: Arc<dyn RowTables>,
+        (max_rows, step_rows): (usize, usize),
+    ) -> Result<RowRead, GpuError> {
         let laid = match table.count() {
             1 => Laid::Rows,
             _ => Laid::Planes,
@@ -759,7 +786,7 @@ impl RowRead {
 
     /// Every read held ahead dropped, the one on the helper drained first:
     /// a new prompt call's reads start from none.
-    pub(crate) fn restart(&mut self) -> Result<(), GpuError> {
+    pub fn restart(&mut self) -> Result<(), GpuError> {
         self.drain()?;
         self.recycle_front();
         self.ahead.clear();
@@ -770,7 +797,7 @@ impl RowRead {
     /// `name` into storage of `len` ids (the spare kept from the last read
     /// when there is one). A read `name` refuses drops every read held ahead:
     /// its fill names it again and refuses it by name.
-    pub(crate) fn read_ahead(
+    pub fn read_ahead(
         &mut self,
         (pos, n, len): (u32, usize, usize),
         name: impl FnOnce(&mut [u32]) -> bool,
@@ -786,7 +813,7 @@ impl RowRead {
     }
 
     /// The front read held ahead on the helper, when there is one.
-    pub(crate) fn start_front(&mut self) -> Result<(), GpuError> {
+    pub fn start_front(&mut self) -> Result<(), GpuError> {
         if let Some(next) = self.ahead.front() {
             self.rows
                 .submit(std::iter::repeat_n(next.ids.as_slice(), self.planes()))
@@ -816,7 +843,7 @@ impl RowRead {
     /// `ids`, the rows of the fill of `n` positions at `pos`, on the helper:
     /// the read held ahead when it is this fill's, else submitted now.
     /// [`RowRead::finish`] takes them.
-    pub(crate) fn start(&mut self, pos: u32, n: usize, ids: &[u32]) -> Result<(), GpuError> {
+    pub fn start(&mut self, pos: u32, n: usize, ids: &[u32]) -> Result<(), GpuError> {
         if !self.take_in(pos, n, ids)? {
             self.rows
                 .submit(std::iter::repeat_n(ids, self.planes()))
@@ -829,7 +856,7 @@ impl RowRead {
     /// [`RowRead::start`] for a fill that waits for its rows at once: the
     /// read held ahead when it is this fill's, else the rows read now
     /// ([`Prefetcher::read_now`]). [`RowRead::finish`] takes them.
-    pub(crate) fn read_now(&mut self, pos: u32, n: usize, ids: &[u32]) -> Result<(), GpuError> {
+    pub fn read_now(&mut self, pos: u32, n: usize, ids: &[u32]) -> Result<(), GpuError> {
         if !self.take_in(pos, n, ids)? {
             let planes = self.planes();
             let t = Instant::now();
@@ -845,7 +872,7 @@ impl RowRead {
     /// copied, returned as read; then the next read held ahead goes to the
     /// helper, to run while this one is decoded and computed. The bytes stay
     /// until the next read is taken.
-    pub(crate) fn finish(&mut self) -> Result<&[u8], GpuError> {
+    pub fn finish(&mut self) -> Result<&[u8], GpuError> {
         let (helper, read) = (
             std::mem::take(&mut self.flight),
             std::mem::take(&mut self.read),

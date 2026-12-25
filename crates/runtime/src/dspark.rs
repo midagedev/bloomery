@@ -78,6 +78,11 @@ pub enum HeadKind {
     /// anchor and drafts nothing, and the draft's attention is non-causal
     /// over the block, so a block always runs whole.
     Selector { rank: usize, top_k: usize },
+    /// Hy4.1-flash's correction: each row's logits take a product of `rank` values, made from the
+    /// row itself and the embedding of the id the row before took and scaled by the row's own scale
+    /// (`slots` of them, a scale a drafting row); the row's argmax is its id (serial over the rows).
+    /// The same values and the row give the confidence of that id.
+    Correction { rank: usize, slots: usize },
 }
 
 /// The facts a recurrent Markov head's row is built from, each its file's.
@@ -407,8 +412,14 @@ impl DsparkShape {
     pub fn rows(&self, width: usize) -> usize {
         match self.head {
             HeadKind::Selector { .. } => self.block,
-            HeadKind::Markov { .. } | HeadKind::MarkovRnn { .. } if self.row0_drafts => width,
-            HeadKind::Markov { .. } | HeadKind::MarkovRnn { .. } => width + 1,
+            HeadKind::Markov { .. } | HeadKind::MarkovRnn { .. } | HeadKind::Correction { .. }
+                if self.row0_drafts =>
+            {
+                width
+            }
+            HeadKind::Markov { .. } | HeadKind::MarkovRnn { .. } | HeadKind::Correction { .. } => {
+                width + 1
+            }
         }
     }
 
@@ -517,6 +528,14 @@ impl DsparkShape {
                     return Err(DsparkError::Rnn(
                         "folds its correction into Q8_0 rows: a rank that is a multiple of 32",
                     ));
+                }
+            }
+            HeadKind::Correction { rank: 0, .. } => {
+                return Err(DsparkError::Zero("correction rank"));
+            }
+            HeadKind::Correction { slots, .. } => {
+                if slots < self.ids_per_block() {
+                    return Err(DsparkError::Zero("correction scale for a drafting row"));
                 }
             }
             HeadKind::Selector { rank: 0, .. } => {

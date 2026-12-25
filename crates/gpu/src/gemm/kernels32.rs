@@ -10,24 +10,26 @@
 
 use super::act32::quant32_group;
 use super::f32tile::{
-    Bf16Cols, Bf16Rows, ByteRows, F32Cols, F32Rows, STAGE_FLOATS, STAGES, bf16_cols_body,
+    Bf16Cols, Bf16Rows, ByteRows, F16Out, F32Cols, F32Rows, STAGE_FLOATS, STAGES, bf16_cols_body,
     bf16_mma_body, bf16_mma_norm_gate_body, f32_tile_body,
 };
 use super::gemm32::{
-    B32_ROW, B32_STAGE_W, D32_ROW, D32_STAGE_W, GEMM32_GROUP, GEMM32_RASTER_BYTES,
-    GEMM32_THREADS_U32, IQ4_NL_BLOCK_BYTES, MXFP4_BLOCK_BYTES, NV_CODE_W, NV_STAGE_W, NV_STAGES,
-    Q2_0_BLOCK_BYTES, Q5_1_BLOCK_WORDS, Q8_0_BLOCK_BYTES, W32_ROW, W32_STAGE_W, iq4_nl_file_block,
+    B32_ROW, B32_STAGE_W, D32_ROW, D32_STAGE_W, GEMM32_GROUP, GEMM32_THREADS_U32,
+    IQ4_NL_BLOCK_BYTES, MXFP4_BLOCK_BYTES, NV_CODE_W, NV_STAGE_W, NV_STAGES, Q2_0_BLOCK_BYTES,
+    Q5_1_BLOCK_WORDS, Q8_0_BLOCK_BYTES, RASTER_BYTES, W32_ROW, W32_STAGE_W, iq4_nl_file_block,
     mma_m16n8k16_s32_s8_zero, mxfp4_file_block, nv_half, nv_scale, q2_0_file_half, q8_0_file_block,
-    raster32,
+    raster_group, raster32,
 };
 use super::grouped::{GEMM_BM, GEMM_NT, GEMM_THREADS, VOTE_WORDS};
 use super::remap::remap_id;
 use super::route::{
-    GEMM_MAX_EXPERTS, NO_EXPERT, ROUTE_HIST, ROUTE_THREADS, ROUTE_WARPS, tile_parts, tile_word,
+    GEMM_MAX_EXPERTS, NO_EXPERT, ROUTE_HIST, ROUTE_THREADS, ROUTE_WARPS, scan_parts, scan_word,
+    tile_parts, tile_word,
 };
-use super::{GEMM_BN, GEMM_MAX_SLOTS};
+use super::{GEMM_BN, GEMM_SLOT_CAP};
 use crate::GpuError;
 use crate::fault::{FaultSink, FaultSite};
+use crate::mxfp6::Mxfp6Bytes;
 use crate::q8f32::{Fp8B128Bytes, Mxfp8Bytes};
 use cuda_core::{CudaContext, LaunchConfig1D};
 use cuda_device::{
@@ -589,7 +591,7 @@ mod gemm32_kernels {
     /// each step reading a slab row's codes in one request and the pair's
     /// scales eight blocks at a time; block `b` is the `(tile, row slab)`
     /// [`raster32`] gives it, in groups of `GEMM32_GROUP` tiles for an
-    /// expert of `GEMM32_RASTER_BYTES` or more, else tile by tile.
+    /// expert of `RASTER_BYTES` or more, else tile by tile.
     #[allow(
         clippy::too_many_arguments,
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
@@ -688,6 +690,113 @@ mod gemm32_kernels {
             wt: slab(qs, wd),
             mins: false,
             epi: plain,
+            params: (q, d, s, cols, tiles, n_tiles, n_experts, rows, blocks, steps, act_cols,
+                n_slots, max_tiles, slot_div, row_tiles, y),
+        );
+    }
+
+    /// [`gemm_q8_0p_slab`] of a handle that takes large stacks in groups of tiles
+    /// (`Gemm32Kernels::load_in_groups`): the same operands, outputs and bits, its group as many tiles as the
+    /// activations' share of the L2 holds ([`raster_group`]) and its full tiles' steps one straight stretch.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            qs.len() >= n_experts * rows * 8 * blocks,
+            wd.len() >= n_experts * rows * blocks,
+            2 * steps >= blocks,
+            q.len() >= act_cols * 16 * steps,
+            d.len() >= act_cols * 2 * steps,
+            cols.len() >= n_slots,
+            tiles.len() >= 2 * max_tiles,
+            n_tiles.len() >= 2,
+            y.len() >= n_slots * rows
+        )
+    )]
+    pub fn gemm_q8_0p_slab_raster(
+        qs: &[u32],
+        wd: &[u16],
+        q: &[u32],
+        d: &[f32],
+        s: &[i32],
+        cols: &[u32],
+        tiles: &[u32],
+        n_tiles: &[u32],
+        n_experts: u32,
+        rows: u32,
+        blocks: u32,
+        steps: u32,
+        act_cols: u32,
+        n_slots: u32,
+        max_tiles: u32,
+        slot_div: u32,
+        row_tiles: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        gemm32_block!(
+            wt: slab(qs, wd),
+            mins: false,
+            epi: straight,
+            params: (q, d, s, cols, tiles, n_tiles, n_experts, rows, blocks, steps, act_cols,
+                n_slots, max_tiles, slot_div, row_tiles, y),
+        );
+    }
+
+    /// [`gemm_q8_0p_slab_raster`] storing each output as its f16 bits, the F32 output
+    /// rounded to nearest even (`F16Cell`), a refused slot's as a NaN:
+    /// the same walk, so each cell is the F32 entry's rounded.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            qs.len() >= n_experts * rows * 8 * blocks,
+            wd.len() >= n_experts * rows * blocks,
+            2 * steps >= blocks,
+            q.len() >= act_cols * 16 * steps,
+            d.len() >= act_cols * 2 * steps,
+            cols.len() >= n_slots,
+            tiles.len() >= 2 * max_tiles,
+            n_tiles.len() >= 2,
+            y.len() >= n_slots * rows
+        )
+    )]
+    pub fn gemm_q8_0p_slab_f16(
+        qs: &[u32],
+        wd: &[u16],
+        q: &[u32],
+        d: &[f32],
+        s: &[i32],
+        cols: &[u32],
+        tiles: &[u32],
+        n_tiles: &[u32],
+        n_experts: u32,
+        rows: u32,
+        blocks: u32,
+        steps: u32,
+        act_cols: u32,
+        n_slots: u32,
+        max_tiles: u32,
+        slot_div: u32,
+        row_tiles: u32,
+        y: DisjointSlice<u16>,
+    ) {
+        let mut y = F16Out(y);
+        gemm32_block!(
+            wt: slab(qs, wd),
+            mins: false,
+            epi: straight,
             params: (q, d, s, cols, tiles, n_tiles, n_experts, rows, blocks, steps, act_cols,
                 n_slots, max_tiles, slot_div, row_tiles, y),
         );
@@ -1648,7 +1757,7 @@ mod gemm32_kernels {
         let tid = thread::threadIdx_x() as usize;
         let lane = warp::lane_id() as usize;
         let wid = tid / 32;
-        let s_n = (n_slots as usize).min(GEMM_MAX_SLOTS);
+        let s_n = (n_slots as usize).min(GEMM_SLOT_CAP);
         let e_n = (n_experts as usize).clamp(1, GEMM_MAX_EXPERTS);
         let chunks = (ROUTE_HIST / e_n).min(ROUTE_WARPS);
         // Each chunk a whole number of passes; the last ones may be short or
@@ -1762,12 +1871,12 @@ mod gemm32_kernels {
             0
         };
 
-        // Exclusive scan over experts of (count | tiles << 16): the low half
-        // is the expert's first index into `cols`, the high half its first
-        // tile. Neither half's sum reaches 1 << 16 (GEMM_MAX_SLOTS, and
-        // gemm_max_tiles's bound), so no carry crosses.
+        // Exclusive scan over experts of a count and its tiles ([`scan_word`]):
+        // the count part is the expert's first index into `cols`, the tile part
+        // its first tile. No sum of either part reaches the end of its bits
+        // (GEMM_SLOT_CAP, and gemm_max_tiles's bound), so no carry crosses.
         let tc = c.div_ceil(GEMM_BN as u32);
-        let v = c | (tc << 16);
+        let v = scan_word(c, tc);
         let mut incl = v;
         let mut o = 1u32;
         while o < 32 {
@@ -1801,11 +1910,10 @@ mod gemm32_kernels {
         thread::sync_threads();
         // SAFETY: wid < 32, published by the barrier above.
         let excl = incl - v + unsafe { *wt.add(wid) };
-        let off = excl & 0xffff;
-        let toff = excl >> 16;
+        let (off, toff) = scan_parts(excl);
         if tid == ROUTE_THREADS - 1 {
             // SAFETY: n_tiles.len() >= 2; one thread writes it.
-            unsafe { *n_tiles.get_unchecked_mut(0) = (excl + v) >> 16 };
+            unsafe { *n_tiles.get_unchecked_mut(0) = scan_parts(excl + v).1 };
         }
         if tid < e_n {
             let mut i = 0u32;
@@ -1994,6 +2102,54 @@ mod gemm32_kernels {
         unsafe {
             f32_tile_body(
                 ByteRows::<Mxfp8Bytes>::new(qs, e),
+                x,
+                rows,
+                k,
+                n,
+                &mut y,
+                sh,
+            )
+        };
+    }
+
+    /// `mxfp8_tile_gemm` over an MXFP6 weight's planes ([`ByteRows`] under
+    /// `Mxfp6Bytes`), the same bits over the same values. `k` a positive
+    /// multiple of 512 and `x` 16-byte aligned (host-checked).
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            rows >= 1,
+            n >= 1,
+            16 * qs.len() >= 3 * rows * k,
+            128 * e.len() >= rows * k,
+            x.len() >= n * k,
+            y.len() >= rows * n
+        )
+    )]
+    pub fn mxfp6_tile_gemm(
+        qs: &[u32],
+        e: &[u32],
+        x: &[f32],
+        rows: u32,
+        k: u32,
+        n: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut STAGE: SharedArray<f32, { STAGES * STAGE_FLOATS }, 16> = SharedArray::UNINIT;
+        // SAFETY: STAGE is this block's own shared allocation of STAGES ·
+        // STAGE_FLOATS values, 16-byte aligned; the raw form reaches the
+        // `static mut` without a reference.
+        let sh = unsafe { SharedArray::as_raw_mut_ptr(&raw mut STAGE) };
+        // SAFETY: every thread of the 256-wide block calls it converged; the
+        // host sized the grid, checked k and x's alignment; the planes hold
+        // rows · k values by the launch contract, the other lengths are the
+        // contract's.
+        unsafe {
+            f32_tile_body(
+                ByteRows::<Mxfp6Bytes>::new(qs, e),
                 x,
                 rows,
                 k,
@@ -2273,6 +2429,49 @@ mod gemm32_kernels {
         };
     }
 
+    /// `mxfp8_mma_gemm` over an MXFP6 weight's planes, the same bits over the
+    /// same values. `k` a positive multiple of 512 (host-checked).
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            rows >= 1,
+            n >= 1,
+            16 * qs.len() >= 3 * rows * k,
+            128 * e.len() >= rows * k,
+            x.len() >= n * k,
+            y.len() >= rows * n
+        )
+    )]
+    pub fn mxfp6_mma_gemm(
+        qs: &[u32],
+        e: &[u32],
+        x: &[f32],
+        rows: u32,
+        k: u32,
+        n: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut STAGE: SharedArray<f32, { STAGES * STAGE_FLOATS }, 16> = SharedArray::UNINIT;
+        // SAFETY: this block's aligned shared allocation, accessed without a reference.
+        let sh = unsafe { SharedArray::as_raw_mut_ptr(&raw mut STAGE) };
+        // SAFETY: the checked launch supplies 256 converged threads, the grid,
+        // aligned activations and the weight and output spans in the contract.
+        unsafe {
+            bf16_mma_body(
+                ByteRows::<Mxfp6Bytes>::new(qs, e),
+                F32Cols(x),
+                rows,
+                k,
+                n,
+                &mut y,
+                sh,
+            )
+        };
+    }
+
     /// Dense prompt product with BF16 operands and F32 accumulation.
     #[kernel]
     #[launch_bounds(256)]
@@ -2431,6 +2630,8 @@ pub struct Gemm32Kernels {
     pub(super) mx8: super::mxfp8gemm::Mxfp8GemmKernels,
     /// One wave of `gemm_q8_0p_slab` on the card ([`q8_0p_wave`]).
     pub(super) q8_0p_wave: u32,
+    /// A wide Q8_0 stack goes in groups of tiles ([`Gemm32Kernels::load_in_groups`]).
+    pub(super) groups: bool,
 }
 
 impl Gemm32Kernels {
@@ -2444,9 +2645,26 @@ impl Gemm32Kernels {
             module,
             mx8: super::mxfp8gemm::Mxfp8GemmKernels::load(ctx)?,
             q8_0p_wave,
+            groups: false,
             #[cfg(bloomery_nvfp4_mma)]
             native: super::nvfp4mma::Kernels::load(ctx)?,
         })
+    }
+
+    /// [`Gemm32Kernels::load`] for a caller whose products are of matrices larger than the L2, in the order
+    /// of [`GemmKernels::load_in_groups`]: the Q8_0 planes' slab entry with groups by the activations' bytes,
+    /// `gemm_q8_0p_slab_raster`, on an integrated device; the common entries on any other. The same bits.
+    ///
+    /// [`GemmKernels::load_in_groups`]: super::GemmKernels::load_in_groups
+    pub fn load_in_groups(ctx: &Arc<CudaContext>) -> Result<Gemm32Kernels, GpuError> {
+        Ok(Gemm32Kernels::load(ctx)?.in_groups(crate::reads_once(ctx)?))
+    }
+
+    /// The handle with [`Gemm32Kernels::load_in_groups`]'s order named, whatever the device: a gate's or a
+    /// bench's.
+    #[must_use]
+    pub fn in_groups(self, groups: bool) -> Gemm32Kernels {
+        Gemm32Kernels { groups, ..self }
     }
 }
 

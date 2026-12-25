@@ -457,6 +457,9 @@ pub struct PlanInputs<H> {
     /// card keeps them out of the expert budget ([`placement::plan_routed_reserving`]), and the
     /// body refuses a load whose made bytes pass them. 0 for a family whose body makes none.
     pub prompt_reserve: u64,
+    /// The card bytes of the verify a draft's window runs, which the load then makes beside the
+    /// prompt pass's ([`PlanInputs::prompt_batch_bytes`] counts both); 0 for a load with none.
+    pub verify_reserve: u64,
     /// `None` for a family whose body hangs no expert tier card: a machine that names one is
     /// refused by name ([`PlaceError::Tier`]). `Some(bytes)` for a body that serves one: the card
     /// keeps `bytes` more than [`PlanInputs::prompt_reserve`] on a machine that names a tier card,
@@ -478,6 +481,9 @@ pub struct PlanInputs<H> {
     /// Whether a split plan takes at least the arena's floor when the lever leaves it unset
     /// ([`PlanInputs::with_pass_arena`]); off, the split dial's default.
     pass_arena: bool,
+    /// Whether the pass the reserve is of runs only on a load whose routed experts are all on the
+    /// cards ([`PlanInputs::card_whole`]).
+    card_whole: bool,
     /// The engine the refusals that name one name.
     engine: &'static str,
     /// The page a host-capable room takes on the stage card (`gpu`'s `host_page`): what a plan
@@ -543,6 +549,16 @@ pub enum PlaceError {
         left: u64,
         /// `reserve - left`.
         short: u64,
+    },
+    /// The plan leaves routed experts on the host, and its inputs' pass runs only on a load that
+    /// keeps them all on the cards ([`PlanInputs::card_whole`]).
+    #[error(
+        "the plan leaves {host} B of routed experts on the host, and its prompt pass runs only on a \
+         load that keeps every expert on the cards"
+    )]
+    HostExperts {
+        /// The bytes of the routed experts on the host and its NVMe tier.
+        host: u64,
     },
     /// The host room cannot hold the host experts, so the plan pages some to the NVMe expert tier.
     /// The body builds its host run without that tier (`HostRun::build`, not the common `host_run`
@@ -624,6 +640,8 @@ impl<H> PlanInputs<H> {
             room,
             arena,
             prompt_reserve: 0,
+            verify_reserve: 0,
+            card_whole: false,
             tier_reserve: None,
             stream_slot: 0,
             ring: None,
@@ -668,6 +686,16 @@ impl<H> PlanInputs<H> {
         }
     }
 
+    /// `self` with a load that makes a draft's verify in `bytes` of card buffers
+    /// ([`PlanInputs::verify_reserve`]), whatever its prompt pass reserves.
+    #[must_use]
+    pub fn with_verify_reserve(self, bytes: u64) -> PlanInputs<H> {
+        PlanInputs {
+            verify_reserve: bytes,
+            ..self
+        }
+    }
+
     /// `self` with a pass that makes `bytes` of card buffers: [`PlanInputs::with_prompt_reserve`]
     /// replaces the reserve, so the ring a streaming load keeps ([`PlanInputs::streaming`]) joins
     /// it after the pass's bytes, its floor counted once.
@@ -678,6 +706,17 @@ impl<H> PlanInputs<H> {
         match ring {
             Some(ring) => passed.streaming(ring),
             None => passed,
+        }
+    }
+
+    /// `self` with a pass no host expert joins, so its units are not held to the host union's
+    /// columns: a plan that leaves a routed expert on the host is refused by name
+    /// ([`PlaceError::HostExperts`]).
+    #[must_use]
+    pub fn card_whole(self) -> PlanInputs<H> {
+        PlanInputs {
+            card_whole: true,
+            ..self
         }
     }
 
@@ -792,17 +831,19 @@ impl<H> PlanInputs<H> {
         }
     }
 
-    /// The card bytes the load of `machine` makes beside the plan's terms: the prompt batch's, and
-    /// a tiered load's more. A machine that names an expert tier card where the body serves none
-    /// is refused by name ([`PlaceError::Tier`]); a reserve-only member is no tier card.
+    /// The card bytes the load of `machine` makes beside the plan's terms: the prompt batch's, a
+    /// draft's verify's ([`PlanInputs::verify_reserve`]) and a tiered load's more. A machine that
+    /// names an expert tier card where the body serves none is refused by name
+    /// ([`PlaceError::Tier`]); a reserve-only member is no tier card.
     pub fn prompt_batch_bytes(&self, machine: &Machine) -> Result<u64, PlaceError> {
+        let reserve = self.prompt_reserve.saturating_add(self.verify_reserve);
         match (machine.expert_tiers().next(), self.tier_reserve) {
             (Some(card), None) => Err(PlaceError::Tier {
                 card: card.name.clone(),
                 tier: 0,
             }),
-            (Some(_), Some(more)) => Ok(self.prompt_reserve.saturating_add(more)),
-            (None, _) => Ok(self.prompt_reserve),
+            (Some(_), Some(more)) => Ok(reserve.saturating_add(more)),
+            (None, _) => Ok(reserve),
         }
     }
 
@@ -934,6 +975,12 @@ impl<H> PlanInputs<H> {
                 room: plan.host.room_clause(),
                 engine: self.engine,
             });
+        }
+        if self.card_whole {
+            let host = plan.host.expert_bytes + plan.host.nvme_expert_bytes;
+            if host > 0 {
+                return Err(PlaceError::HostExperts { host });
+            }
         }
         let plan = checked_beside(plan, reserve).map_err(PlaceError::Broken)?;
         for (card, totals) in machine.cards.iter().zip(&plan.cards) {

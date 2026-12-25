@@ -83,6 +83,8 @@ use crate::qtype::HostAct;
 /// storage of the same bytes with a scale beside them. MXFP4_ROWS=2009 is OCP's MXFP4 as a checkpoint
 /// folder stores it (E2M1 pairs `2i`, `2i + 1` in one byte, one E8M0 byte a 32 values, no tensor
 /// scale): MXFP4's block size and bytes, in its own nibble order, which only the planes layout holds.
+/// MXFP6=2010 is E2M3 values under an E8M0 scale a 32, in groups of 512 values a card reads as they lie
+/// ([`mxfp6_pack`]).
 ///
 /// A named type is one this build can size ([`GgmlType::blck_size`],
 /// [`GgmlType::type_size`]): it has a row in [`crate::QROWS`], the one owner
@@ -142,6 +144,7 @@ pub enum GgmlType {
     MLX_A8H,
     F8E4M3,
     MXFP4_ROWS,
+    MXFP6,
     Unknown(u32),
 }
 
@@ -194,6 +197,7 @@ impl GgmlType {
             2007 => GgmlType::MLX_A8H,
             2008 => GgmlType::F8E4M3,
             2009 => GgmlType::MXFP4_ROWS,
+            2010 => GgmlType::MXFP6,
             other => GgmlType::Unknown(other),
         }
     }
@@ -245,6 +249,7 @@ impl GgmlType {
             GgmlType::MLX_A8H => 2007,
             GgmlType::F8E4M3 => 2008,
             GgmlType::MXFP4_ROWS => 2009,
+            GgmlType::MXFP6 => 2010,
             GgmlType::Unknown(v) => v,
         }
     }
@@ -462,6 +467,7 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Quan
         GgmlType::IQ4_XS => dequant_iq4_xs(&src[..need], dst),
         GgmlType::Q2_0 => dequant_q2_0(&src[..need], dst),
         GgmlType::MXFP8 => dequant_mxfp8(&src[..need], dst)?,
+        GgmlType::MXFP6 => dequant_mxfp6(&src[..need], dst)?,
         GgmlType::FP8_B128 => dequant_fp8_b128(&src[..need], dst)?,
         GgmlType::MLX_A4 => dequant_mlx_a4(ty, AffinePair::Bf16, &src[..need], dst)?,
         GgmlType::MLX_A8 => dequant_mlx_a8(ty, AffinePair::Bf16, &src[..need], dst)?,
@@ -1405,6 +1411,114 @@ fn dequant_mxfp8(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
         let d = 2.0 * e8m0_to_f32_half(blk[0]);
         for (o, &b) in out.iter_mut().zip(&blk[1..]) {
             *o = e4m3.table[usize::from(b)] * d;
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------- MXFP6
+
+/// The code words of an MXFP6 group: 512 values, four codes a word.
+pub const MXFP6_CODE_WORDS: usize = 128;
+/// The words those codes pack into.
+pub const MXFP6_WORDS: usize = 96;
+/// The bytes of an MXFP6 group: its 16 blocks' scale bytes, then its words.
+pub const MXFP6_BYTES: usize = 16 + 4 * MXFP6_WORDS;
+
+/// The bits of an MXFP6 code, `s 00 ee mmm`, four to a word.
+const MXFP6_CODES: u32 = 0x9F9F_9F9F;
+
+/// The 96 words of an MXFP6 group ([`GgmlType::MXFP6`]) from its 512 codes, four to a word in value
+/// order. A code is the E4M3 byte `s 00 ee mmm`: the E2M3 value `s ee mmm` times `2^-6`, bits 5 and 6
+/// zero. Words 0..96 of `codes` keep their places, and each word `96 + l` lies in the free bits of
+/// words `l`, `32 + l` and `64 + l`: of its byte, bits 0 and 1 in the first's bits 5 and 6, bits 2 and
+/// 3 in the second's, bit 4 in the third's bit 5 and bit 7 in the third's bit 6. `None` where a code
+/// has bit 5 or 6 set.
+#[must_use]
+pub fn mxfp6_pack(codes: &[u32; MXFP6_CODE_WORDS]) -> Option<[u32; MXFP6_WORDS]> {
+    if codes.iter().any(|w| w & !MXFP6_CODES != 0) {
+        return None;
+    }
+    let (own, fourth) = codes.split_at(MXFP6_WORDS);
+    let mut out = [0u32; MXFP6_WORDS];
+    out.copy_from_slice(own);
+    for (l, &d) in fourth.iter().enumerate() {
+        out[l] |= (d & 0x0303_0303) << 5;
+        out[32 + l] |= (d & 0x0C0C_0C0C) << 3;
+        out[64 + l] |= ((d & 0x1010_1010) << 1) | ((d & 0x8080_8080) >> 1);
+    }
+    Some(out)
+}
+
+/// The codes [`mxfp6_pack`] packed.
+#[must_use]
+pub fn mxfp6_unpack(words: &[u32; MXFP6_WORDS]) -> [u32; MXFP6_CODE_WORDS] {
+    std::array::from_fn(|i| {
+        if i < MXFP6_WORDS {
+            return words[i] & MXFP6_CODES;
+        }
+        let l = i - MXFP6_WORDS;
+        let (a, b, c) = (words[l], words[32 + l], words[64 + l]);
+        ((a >> 5) & 0x0303_0303)
+            | ((b >> 3) & 0x0C0C_0C0C)
+            | ((c >> 1) & 0x1010_1010)
+            | ((c << 1) & 0x8080_8080)
+    })
+}
+
+/// Whether bloomery's MXFP6 groups `src` ([`GgmlType::MXFP6`], whole [`MXFP6_BYTES`]-byte groups)
+/// hold only values: a scale byte 0xFF (E8M0's NaN) is [`QuantError::UndefinedScale`] naming its
+/// 32-value block, a partial last group [`QuantError::ShortSrc`]. Every code is a value, and none
+/// leaves f32's range under any other scale.
+///
+/// # Errors
+///
+/// The first such byte, or the partial group.
+pub fn check_mxfp6(src: &[u8]) -> Result<(), QuantError> {
+    let ty = GgmlType::MXFP6;
+    let (groups, tail) = src.as_chunks::<MXFP6_BYTES>();
+    if !tail.is_empty() {
+        return Err(QuantError::ShortSrc {
+            ty,
+            src: src.len(),
+            need: src.len().next_multiple_of(MXFP6_BYTES),
+            n: 4 * MXFP6_CODE_WORDS * (groups.len() + 1),
+        });
+    }
+    for (g, group) in groups.iter().enumerate() {
+        if let Some(b) = group[..16].iter().position(|&e| e == 0xFF) {
+            return Err(QuantError::UndefinedScale {
+                ty,
+                block: 16 * g + b,
+                sub: 0,
+                byte: 0xFF,
+                why: "E8M0's NaN",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// bloomery's MXFP6 groups decoded: value `j` is its code ([`mxfp6_unpack`]) as F8_E4M3 times the
+/// scale `2^(E − 127)` of its block `j / 32`, the product [`dequant_mxfp8`] forms.
+/// [`check_mxfp6`]'s refusals come before any value is written.
+fn dequant_mxfp6(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    check_mxfp6(src)?;
+    let e4m3 = e4m3_unit();
+    for (group, out) in src
+        .as_chunks::<MXFP6_BYTES>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<{ 4 * MXFP6_CODE_WORDS }>().0)
+    {
+        let (scales, words) = group.split_at(16);
+        let words = words.as_chunks::<4>().0;
+        let codes = mxfp6_unpack(&std::array::from_fn(|i| u32::from_le_bytes(words[i])));
+        for ((values, word), at) in out.as_chunks_mut::<4>().0.iter_mut().zip(codes).zip(0..) {
+            let d = 2.0 * e8m0_to_f32_half(scales[at / 8]);
+            for (v, code) in values.iter_mut().zip(word.to_le_bytes()) {
+                *v = e4m3.table[usize::from(code)] * d;
+            }
         }
     }
     Ok(())
@@ -3232,6 +3346,53 @@ mod tests {
                 assert_eq!(g.to_bits(), bits, "row {r} value {i} byte {b:#04x}");
             }
         }
+    }
+
+    /// An MXFP6 row decodes to the MXFP8 row of the same codes and scales, bit for bit, every code of
+    /// the format at every place of a group among them; a code past six bits is not packed, and a NaN
+    /// scale, a partial group and a row off the group are refused by name.
+    ///
+    /// FAIL-first: `mxfp6_unpack` with the fourth word's bits of `c` taken from `b` differs from the
+    /// MXFP8 row at value 384.
+    #[test]
+    fn mxfp6_rows_decode_to_the_mxfp8_rows_of_their_codes() {
+        use super::{MXFP6_CODE_WORDS, check_mxfp6, mxfp6_pack, mxfp6_unpack};
+        let codes: Vec<u8> = (0..=u8::MAX).filter(|b| b & 0x60 == 0).collect();
+        assert_eq!(codes.len(), 64, "six bits");
+        let groups = 64;
+        let (mut six, mut eight) = (Vec::new(), Vec::new());
+        for g in 0..groups {
+            let code = |v: usize| codes[(v * 7 + g) % 64];
+            let scale = |b: usize| ((16 * g + b) % 255) as u8;
+            let words: [u32; MXFP6_CODE_WORDS] = std::array::from_fn(|w| {
+                u32::from_le_bytes(std::array::from_fn(|i| code(4 * w + i)))
+            });
+            six.extend((0..16).map(scale));
+            let packed = mxfp6_pack(&words).expect("codes of six bits");
+            assert_eq!(mxfp6_unpack(&packed), words, "group {g}");
+            six.extend(packed.iter().flat_map(|w| w.to_le_bytes()));
+            for b in 0..16 {
+                eight.push(scale(b));
+                eight.extend((0..32).map(|v| code(32 * b + v)));
+            }
+        }
+        let n = 512 * groups;
+        let (mut got, mut want) = (vec![0.0f32; n], vec![0.0f32; n]);
+        dequant_row(GgmlType::MXFP6, &six, &mut got).unwrap();
+        dequant_row(GgmlType::MXFP8, &eight, &mut want).unwrap();
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "value {i}");
+        }
+        assert_eq!(mxfp6_pack(&[0x20; MXFP6_CODE_WORDS]), None);
+        assert_eq!(mxfp6_pack(&[0x4000; MXFP6_CODE_WORDS]), None);
+        six[400 + 3] = 0xFF;
+        let err = dequant_row(GgmlType::MXFP6, &six, &mut got).unwrap_err();
+        assert!(
+            matches!(err, QuantError::UndefinedScale { block: 19, .. }),
+            "{err}"
+        );
+        assert!(check_mxfp6(&six[..399]).is_err(), "a partial group");
+        assert!(dequant_row(GgmlType::MXFP6, &six[..400], &mut got[..256]).is_err());
     }
 
     /// bloomery's MXFP8 blocks read through a split (its row sizes the type

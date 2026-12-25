@@ -1,0 +1,20 @@
+# DeepSeek V4.1 Flash, middle quality setting: the resident bonus 0.3 with the per-layer counts 0.6:1.4
+# against the 0.1 and uniform counts it replaces, one binary, explicit lever values on every arm.
+kind: ab
+question: what decode rate the setting bonus 0.3 with counts 0.6:1.4 has over bonus 0.1 with uniform counts
+  on the Q3_K_M 1214 file on one card, how much of it is the counts (bonus 0.3 with uniform counts), and what
+  bonus 0.2 with counts gives of it, at depths 512 and 16,384 ids
+term: tok/s @ n=256, depth 16,384 ids (corpus-prose.ids), context 32,768, RTX 5090, residency at its default
+unit: %
+predict: 10..35 %
+rounds: 3
+condition: every arm in one lease, the same binary and file, the levers set on the arm (none inherited),
+  residency at its default, no major fault in any timed window (the runner prints the count) and no other
+  compute process on the card (the runner's witness lines)
+decide-in: keep the defaults and quote the two rates with these conditions in docs/serving.md
+decide-below: keep the defaults only if the counts arm is at least 10 % over the 0.1 arm, else take the
+  census of both (host slots per step) before changing the quality setting again
+decide-above: check the residency picks and majflt of the fast arm against the slow one, then quote the measured
+  rates and re-derive the card-hit share the rates imply
+# outcome 2026-12-24: the arms with 0.6:1.4 ran with residency off (pool_unhostable): 42.9 (0.2) and 51.7 (0.3) tok/s at 512 ids against 58.1 at 0.1; 0.3 on the
+#   uniform spread read 79.7. The counts are out; ds41mid2-ab and ds41mid3-ab time the bonus alone. The GLM-5.4 conversion may have run beside a part of it.

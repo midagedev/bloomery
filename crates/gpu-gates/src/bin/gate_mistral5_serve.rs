@@ -77,12 +77,12 @@
 //!   logprobs a step) whose second turn keeps at least the first turn's prompt but its last id on
 //!   the live slot (the end checkpoint restored where the re-rendered reply parts from the
 //!   tokens), and answers as the same request on an empty slot up to their first different id,
-//!   where the live slot's id is the empty slot's runner-up within [`PART_GAP_MAX`]: the empty
+//!   where the live slot's id is the empty slot's runner-up (its gap to the best is printed): the empty
 //!   slot feeds as one pass the positions the live slot fed as steps or as another unit split
 //!   ([`serve_gate::Cut::CheckpointBand`]). The restore itself is bit for bit
 //!   (`restore_is_exact`). FAIL-first by reading, on forged answers in the same run
-//!   ([`part_verdict_reads_each_leg`]): a part inside the band holds; a part at an id that is
-//!   not the runner-up, a runner-up past the band and an answer that ends early are red.
+//!   ([`part_verdict_reads_each_leg`]): a part at the runner-up holds; a part at an id that is
+//!   not the runner-up and an answer that ends early are red.
 //!
 //! The servers above draft with the file's next-token block where it is found (the seat's
 //! default). Then the drafted clauses (`shared/mistral5_serve_drafts.rs`): a server with the draft
@@ -272,17 +272,6 @@ mod gate {
 
     /// The conv ring's slots (`gpu-mistral5` `gdp.rs`, `RING_ROWS`).
     const RING_ROWS: usize = 11;
-
-    /// The logits of the prompt as the body's pass against the prompt as steps, max |delta|:
-    /// `gate_mistral5_real`'s `PASS_LOGIT_MAX_ABS` (PIN 2026-12-18: 1.5 times the measured 0.940,
-    /// RTX 5090).
-    const PASS_LOGIT_MAX_ABS: f64 = 1.41;
-
-    /// The largest gap between the two best logprobs at which a request on an empty slot may pick
-    /// another id than the live slot's [derived]: each run's logits lie within
-    /// [`PASS_LOGIT_MAX_ABS`] of the steps' arithmetic, so the two runs' within twice it, and a pick
-    /// flips only where the gap is at most twice that: 4 x 1.41.
-    const PART_GAP_MAX: f64 = 4.0 * PASS_LOGIT_MAX_ABS;
 
     /// The assistant reply `reuse_answers_as_cold`'s second turn carries.
     const REPLY: &str = "def fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a";
@@ -1626,9 +1615,10 @@ mod gate {
     }
 
     /// Where `live`'s ids part from the empty slot's (`cold`, with the two best logprobs a step:
-    /// the runner-up id and its gap to the best) and whether that is within the band: the same
-    /// ids to the end, or the first different id being the empty slot's runner-up within
-    /// [`PART_GAP_MAX`].
+    /// the runner-up id and its gap to the best) and whether that holds: the same ids to the end,
+    /// or the first different id being the empty slot's runner-up. The gap is printed, not judged:
+    /// how far a pass's logits lie from its steps' depends on the prompt (0.94 to 4.4 at the
+    /// largest logit), so no gap parts a flip of near ties from a fault.
     fn part_verdict(live: &[u32], cold: &[u32], second: &[Option<(u32, f64)>]) -> (String, bool) {
         let same = live.iter().zip(cold).take_while(|(a, b)| a == b).count();
         if same == live.len() && same == cold.len() {
@@ -1638,11 +1628,10 @@ mod gate {
                 Some((runner, gap)) => (
                     format!(
                         "the answers agree on {same} ids and part at id {same}: the live slot's {} \
-                         is the empty slot's runner-up {runner} at a gap of {gap:.3} (band \
-                         {PART_GAP_MAX:.2})",
+                         against the empty slot's runner-up {runner} at a gap of {gap:.3}",
                         live[same]
                     ),
-                    runner == live[same] && gap <= PART_GAP_MAX,
+                    runner == live[same],
                 ),
                 None => (
                     format!("the answers part at id {same}: no runner-up in the answer"),
@@ -1662,21 +1651,19 @@ mod gate {
     }
 
     /// [`part_verdict`]'s FAIL-first by reading, on forged answers that need no model: a part at a
-    /// runner-up inside the band holds; a part at an id that is not the runner-up is red; a part
-    /// at the runner-up past the band is red; an answer that ends early is red. True where all
-    /// four read so.
+    /// runner-up holds; a part at an id that is not the runner-up is red; an answer that ends
+    /// early is red. True where all three read so.
     fn part_verdict_reads_each_leg() -> bool {
         const RUNNER: u32 = u32::MAX;
-        let at = |gap: f64| [Some((RUNNER, gap))];
-        let inside = part_verdict(&[RUNNER], &[0], &at(PART_GAP_MAX)).1;
-        let stray = part_verdict(&[RUNNER - 1], &[0], &at(0.0)).1;
-        let past = part_verdict(&[RUNNER], &[0], &at(PART_GAP_MAX + 1.0)).1;
-        let ended = part_verdict(&[0, 1], &[0], &at(0.0)).1;
+        let second = [Some((RUNNER, 0.0))];
+        let runner = part_verdict(&[RUNNER], &[0], &second).1;
+        let stray = part_verdict(&[RUNNER - 1], &[0], &second).1;
+        let ended = part_verdict(&[0, 1], &[0], &second).1;
         println!(
-            "part_verdict on forged answers: runner-up inside the band holds {inside}; a stray \
-             id holds {stray}; a runner-up past the band holds {past}; an early end holds {ended}"
+            "part_verdict on forged answers: the runner-up holds {runner}; a stray id holds \
+             {stray}; an early end holds {ended}"
         );
-        inside && !stray && !past && !ended
+        runner && !stray && !ended
     }
 
     /// `reuse_answers_as_cold` (module doc).

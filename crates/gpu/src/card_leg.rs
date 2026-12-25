@@ -17,9 +17,15 @@
 //! - optionally the card slots' weighted sum ([`LegSum`], `crate::card_slots`):
 //!   a token's slots in slot order, written to a caller's `acc`.
 //!
-//! A slot's rows are what a one-token run writes for it, whatever `m`: the
-//! launches are slot-local and read their columns by slot, so a unit of a
-//! prompt batch and a decode step leave the same bits for the same slot.
+//! A slot's rows are what a one-token run writes for it, whatever `m`, so a
+//! unit of a prompt batch and a decode step leave the same bits for the same
+//! slot. One token's slots name each expert once and run slot-local launches.
+//! Among several tokens' slots an expert can repeat, and a run of more than
+//! one token takes the entries that read each distinct expert once and walk it
+//! for every slot that names it: Q8_0, NVFP4 and MXFP8 on every device, Q4_K,
+//! Q5_K, Q6_K and MXFP4 in the file's blocks (`crate::kquant::cols`) on a
+//! device that allocates from host memory ([`CardLeg::read_once`]). The
+//! i-quants, Q5_1, IQ4_NL and Q2_0 stay slot-local at every `m`.
 //!
 //! The relu² form ([`Relu2Leg`]) is the same four launches for an expert with
 //! no gate, `h = relu(up · x)²`, over the types [`kernels::relu2_leg_runs`]
@@ -88,8 +94,8 @@ use crate::card_slots::{CardAcc, CardSlotKernels, CardSlots, ExpertNorm, ExpertN
 use crate::expert_input::{Protection, Slots};
 use crate::fault::FaultSink;
 use crate::gemm::{
-    Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput, GemmKernels,
-    GemmRoute, GemmWeight, RouteSet, place_map,
+    GateUpArgs, GateUpKernels, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32,
+    GemmArgs, GemmInput, GemmKernels, GemmRoute, GemmWeight, RouteSet, place_map,
 };
 use crate::host::xstream::RingLayer;
 use crate::iq_sel::{IqDown, IqGateUp, Q20Down};
@@ -389,6 +395,14 @@ pub enum RouteW<'a> {
     Blocks32(Gemm32Weight<'a>),
 }
 
+/// Where [`RouteBlock::enqueue_fused`] leaves the down's rows, a slot each: F32, or its BF16 bits
+/// (`GemmKernels::enqueue_gemm_bf16`; the sum over them is
+/// `CardSlotKernels::enqueue_card_acc_bf16`).
+pub enum DownOut<'a> {
+    F32(&'a mut DeviceBuffer<f32>),
+    Bf16(&'a mut DeviceBuffer<u16>),
+}
+
 /// A routed block over a route table, the wide arm of a prompt walk that runs
 /// a layer's card experts: the gate and up GEMMs, the SwiGLU into the form the
 /// down GEMM reads, and the down GEMM, each as the kernel table's GEMM entry
@@ -446,6 +460,74 @@ impl RouteBlock<'_> {
             (io, Act::SiluMul),
             fault,
         )
+    }
+
+    /// Whether [`RouteBlock::enqueue_fused`] runs this block: a gate and up of one type the fused
+    /// launch reads, and a down over q8_1 blocks of 128.
+    #[must_use]
+    pub fn fuses(&self) -> bool {
+        matches!(
+            (self.gate, self.up, self.down),
+            (RouteW::Grouped(ty, _), RouteW::Grouped(tu, _), RouteW::Grouped(..))
+                if ty == tu && GateUpKernels::fuses(ty, self.ff)
+        )
+    }
+
+    /// The block with the gate, the up, their rule and the down's quantizer in one launch
+    /// (`gemm::GateUpKernels`) and the down in a second, the down rows [`RouteBlock::enqueue_rule`]
+    /// leaves, or those rounded to BF16 ([`DownOut`]): `x` the unit's columns, `h` the slots' for the down. The gate and up rows are written
+    /// nowhere. A block [`RouteBlock::fuses`] does not take is refused by name before the first
+    /// launch. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_fused(
+        &self,
+        gpu: &Gpu,
+        (fused, gemm): (&GateUpKernels, &GemmKernels),
+        (route, top_k): (&GemmRoute, usize),
+        (x, h, y): (&GemmAct, &mut GemmAct, DownOut<'_>),
+        rule: Act,
+        fault: FaultSink,
+    ) -> Result<(), GpuError> {
+        let (RouteW::Grouped(ty, gate), RouteW::Grouped(_, up), RouteW::Grouped(td, down), true) =
+            (self.gate, self.up, self.down, self.fuses())
+        else {
+            return Err(GpuError::shape(
+                "card_leg::RouteBlock::enqueue_fused",
+                "a gate and up the fused launch does not read, or a down over blocks of 32",
+            ));
+        };
+        let stream = gpu.stream();
+        fused.enqueue(
+            stream,
+            &GateUpArgs {
+                ty,
+                gate,
+                up,
+                rows_per_expert: self.ff,
+                act: x,
+                route,
+                input: GemmInput::Shared { top_k },
+                rule,
+            },
+            h,
+            fault,
+        )?;
+        macro_rules! args {
+            ($y:expr) => {
+                GemmArgs {
+                    ty: td,
+                    w: down,
+                    rows_per_expert: self.hidden,
+                    act: h,
+                    route,
+                    input: GemmInput::PerSlot,
+                    y: $y,
+                }
+            };
+        }
+        match y {
+            DownOut::F32(y) => gemm.enqueue_gemm(stream, args!(y)),
+            DownOut::Bf16(y) => gemm.enqueue_gemm_bf16(stream, args!(y)),
+        }
     }
 
     /// [`RouteBlock::enqueue`] under the gate·up rule `rule` (`kquant::act`:
@@ -1140,6 +1222,9 @@ pub struct CardLeg {
     q80: Q80SelKernels,
     down_join: DownJoinKernels,
     slots: CardSlotKernels,
+    /// Whether a run of several tokens reads a repeated expert once for the
+    /// types of `crate::kquant::cols` ([`crate::reads_once`]).
+    read_once: bool,
 }
 
 /// The buffers of a [`LegBufs`] a run writes besides its down rows.
@@ -1166,6 +1251,7 @@ impl CardLeg {
             q80: Q80SelKernels::load(ctx, word)?,
             down_join: DownJoinKernels::load(ctx)?,
             slots: CardSlotKernels::load(ctx)?,
+            read_once: crate::reads_once(ctx)?,
         })
     }
 
@@ -1576,25 +1662,43 @@ impl CardLeg {
                 rule: run.rule,
             })
         };
+        // A run of more than one token, whose slots can name one expert, reads
+        // each distinct expert once (the `_cols` entries), the slot-local
+        // launch's rows bit for bit.
+        let shared = run.m > 1 && self.read_once;
         match kernels::gate_up(st.gate.ty) {
+            Some(GateUpEntry::Q4k) if shared => {
+                self.quant
+                    .enqueue_gate_up_q4k_cols(stream, &words()?, fault, h)?
+            }
             Some(GateUpEntry::Q4k) => {
                 self.quant
                     .enqueue_gate_up_q4k(stream, &words()?, fault, h)?
+            }
+            Some(GateUpEntry::Q5k) if shared => {
+                self.quant
+                    .enqueue_gate_up_q5k_cols(stream, &words()?, fault, h)?
             }
             Some(GateUpEntry::Q5k) => {
                 self.quant
                     .enqueue_gate_up_q5k(stream, &words()?, fault, h)?
             }
-            // A run whose slots can name one expert reads each once (`_cols`),
-            // the slot-local launch's rows bit for bit.
-            Some(GateUpEntry::Q8_0) if slots > slots_per_col => self
-                .q80
-                .enqueue_gate_up_q8_0_cols(stream, &words()?, fault, h)?,
+            Some(GateUpEntry::Q8_0) if run.m > 1 => {
+                self.q80
+                    .enqueue_gate_up_q8_0_cols(stream, &words()?, fault, h)?
+            }
             Some(GateUpEntry::Q8_0) => {
                 self.quant
                     .enqueue_gate_up_q8_0(stream, &words()?, fault, h)?
             }
+            Some(GateUpEntry::Q6k) if shared => {
+                self.q6k.enqueue_gate_up_cols(stream, &words()?, fault, h)?
+            }
             Some(GateUpEntry::Q6k) => self.q6k.enqueue_gate_up(stream, &words()?, fault, h)?,
+            Some(GateUpEntry::Mxfp4) if shared => {
+                self.mxfp4
+                    .enqueue_gate_up_cols(stream, &words()?, fault, h)?
+            }
             Some(GateUpEntry::Mxfp4) => self.mxfp4.enqueue_gate_up(stream, &words()?, fault, h)?,
             Some(GateUpEntry::Nvfp4) => {
                 let a = Nvfp4GateUp {
@@ -1701,6 +1805,16 @@ impl CardLeg {
                 };
                 self.q3k.enqueue_down(stream, &d, fault, down)?;
             }
+            (Some((DownEntry::Q4k, DownAct::Q8Act)), ActH::Q8Act(act)) if shared => {
+                let d = SelDown {
+                    w: st.down.words()?,
+                    act,
+                    sel,
+                    n_slots: slots,
+                    rows_per_expert,
+                };
+                self.quant.enqueue_gemv_q4k_cols(stream, &d, fault, down)?;
+            }
             (Some((DownEntry::Q4k, DownAct::Q8Act)), ActH::Q8Act(act)) => {
                 gpu.q4k_sel().enqueue_gemv_q4k_sel(
                     stream,
@@ -1720,7 +1834,22 @@ impl CardLeg {
                     n_slots: slots,
                     rows_per_expert,
                 };
-                self.quant.enqueue_gemv_q5k_sel(stream, &d, fault, down)?;
+                if shared {
+                    self.quant.enqueue_gemv_q5k_cols(stream, &d, fault, down)?;
+                } else {
+                    self.quant.enqueue_gemv_q5k_sel(stream, &d, fault, down)?;
+                }
+            }
+            (Some((DownEntry::Q6k, DownAct::Q8Act)), ActH::Q8Act(act)) if shared => {
+                self.q6k.enqueue_gemv_q6k_sel_cols(
+                    stream,
+                    st.down.words()?,
+                    act,
+                    sel,
+                    slots,
+                    rows_per_expert,
+                    down,
+                )?;
             }
             (Some((DownEntry::Q6k, DownAct::Q8Act)), ActH::Q8Act(act)) => {
                 self.q6k.enqueue_gemv_q6k_sel(
@@ -1741,7 +1870,21 @@ impl CardLeg {
                     n_slots: slots,
                     rows_per_expert,
                 };
-                self.mxfp4.enqueue_down(stream, &d, fault, down)?;
+                if shared {
+                    self.mxfp4.enqueue_down_cols(stream, &d, fault, down)?;
+                } else {
+                    self.mxfp4.enqueue_down(stream, &d, fault, down)?;
+                }
+            }
+            (Some((DownEntry::Mxfp4, DownAct::Q8Act)), ActH::Blocks32(act)) if shared => {
+                self.mxfp4.enqueue_down32_cols(
+                    stream,
+                    (st.down.words()?, act),
+                    (sel, slots),
+                    rows_per_expert,
+                    fault,
+                    down,
+                )?;
             }
             (Some((DownEntry::Mxfp4, DownAct::Q8Act)), ActH::Blocks32(act)) => {
                 self.mxfp4.enqueue_down32(
@@ -4126,7 +4269,10 @@ pub(crate) mod tests {
     ///
     /// The K-quant test above holds the leg's Q4_K and Q5_K arms to the launches
     /// the table names at one `m`; this one holds each arm's slots to the
-    /// one-token run across `m`.
+    /// one-token run across `m`. For the types whose runs read an expert once
+    /// (`kquant::cols`) the slots after an expert's first are the ones at
+    /// stake: a walk that keeps the first slot's column, or that stops after
+    /// it, fails here on a slot whose place an earlier slot already names.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_the_leg_writes_each_slots_one_token_rows_at_any_m() {
@@ -4162,7 +4308,7 @@ pub(crate) mod tests {
 
         let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
         let stream = gpu.stream();
-        let leg = CardLeg::load(&gpu).expect("the leg");
+        let mut leg = CardLeg::load(&gpu).expect("the leg");
         let mut tys: Vec<GgmlType> = WIDE_CASES.iter().flat_map(|&(g, d)| [g, d]).collect();
         tys.sort_by_key(|ty| ty.as_u32());
         tys.dedup();
@@ -4211,7 +4357,11 @@ pub(crate) mod tests {
                 })
                 .collect();
 
-            for m in WIDE_RUNS {
+            for (read_once, m) in [true, false]
+                .into_iter()
+                .flat_map(|once| WIDE_RUNS.map(|m| (once, m)))
+            {
+                leg.read_once = read_once;
                 let mut bufs = LegBufs::for_downs(stream, WIDE_SHAPE, BOTH).expect("the buffers");
                 let got = leg_rows(&gpu, &leg, &mut bufs, &stacks, &normed, &sel, m);
                 let slots = m * SPC;
@@ -4245,10 +4395,13 @@ pub(crate) mod tests {
                     bad.push("the run wrote past its slots".to_string());
                 }
                 let verdict = if bad.is_empty() { "ok" } else { "FAIL" };
-                println!("leg_wide[gate·up {gu}, down {dn}, m = {m}] {verdict}");
+                println!(
+                    "leg_wide[gate·up {gu}, down {dn}, m = {m}, read once {read_once}] {verdict}"
+                );
                 if let Some(first) = bad.first() {
                     failures.push(format!(
-                        "gate·up {gu}, down {dn}, m = {m}: {} of {slots} slots; first: {first}",
+                        "gate·up {gu}, down {dn}, m = {m}, read once {read_once}: {} of {slots} \
+                         slots; first: {first}",
                         bad.len()
                     ));
                 }

@@ -83,6 +83,16 @@ pub const ARCHS: &[(&str, &str)] = &[
          `attn_k_b`, whose rows hold no whole super-block, and `attn_v_b` have rows of \
          [`ARCH_TYPED`]",
     ),
+    (
+        "hy_v4_flash",
+        "no branch of `llama_tensor_get_type_impl` is keyed to it. The rows of [`ARCH_KEPT`] keep the \
+         hyper-connection mixes, the engram site's bias and scales, the n-gram table and the pooled \
+         compressor as converted (its gate is in the arch-free list), `exp_probs_b.bias` and \
+         `attn_sinks.weight` fail the `weight` ending or the two dimensions, and the rest takes the \
+         standard logic: `attn_gate` is its own category and, with the latent attention's projections, the indexer's, the latent pair and \
+         `engram_kv`, takes the file type's type. `attn_k_b`, whose rows hold no whole super-block, and \
+         `attn_v_b` have rows of [`ARCH_TYPED`]",
+    ),
 ];
 
 /// The tensors of one architecture whose type does not follow the file type, by their name's ending, and
@@ -96,38 +106,56 @@ pub const ARCHS: &[(&str, &str)] = &[
 const ARCH_TYPED: &[(&str, &str, GgmlType)] = &[
     ("glm_loop", ".attn_k_b.weight", GgmlType::Q8_0),
     ("glm_loop", ".attn_v_b.weight", GgmlType::Q8_0),
+    ("hy_v4_flash", ".attn_k_b.weight", GgmlType::Q8_0),
+    ("hy_v4_flash", ".attn_v_b.weight", GgmlType::Q8_0),
 ];
 
 /// What a set of one architecture keeps as converted: `tensor_allows_quantization`'s rows keyed to an architecture,
 /// each a fragment a tensor's name holds or a tensor's whole name. A set of an architecture no row names takes the
 /// arch-free checks alone.
-const ARCH_KEPT: &[(&str, &[Kept])] = &[(
-    "ernie5_5",
-    &[
-        // The conversion's rows, in the spelling of the names the ernie55 map writes: the
-        // mHC mixers and the head's fold, the head mix (`attn_vha_u`, `attn_vha_v`), the
-        // compressor's position table.
-        Kept::Fragment("hc_"),
-        Kept::Fragment("attn_vha_"),
-        Kept::Fragment("attn_compressor_ape"),
-        // The indexer's rows, cut to the tensors the checkpoint stores BF16 and F32: its
-        // FP8 query projection takes the file type with every dense projection.
-        Kept::Fragment("indexer.attn_k."),
-        Kept::Fragment("indexer.proj."),
-        Kept::Fragment("indexer.k_norm"),
-        // The tensors the reader's table holds in their stored type alone (`gguf::arch::ernie55`):
-        // the embedding, the head and the two routers BF16, the routed stacks MXFP4; and the
-        // compressor's two matrices, BF16 as the folder load keeps them.
-        Kept::Whole("token_embd.weight"),
-        Kept::Whole("output.weight"),
-        Kept::Fragment("ffn_gate_inp_1."),
-        Kept::Fragment("ffn_gate_exps."),
-        Kept::Fragment("ffn_up_exps."),
-        Kept::Fragment("ffn_down_exps."),
-        Kept::Fragment("attn_compressor_kv."),
-        Kept::Fragment("attn_compressor_gate."),
-    ],
-)];
+const ARCH_KEPT: &[(&str, &[Kept])] = &[
+    (
+        "ernie5_5",
+        &[
+            // The conversion's rows, in the spelling of the names the ernie55 map writes: the
+            // mHC mixers and the head's fold, the head mix (`attn_vha_u`, `attn_vha_v`), the
+            // compressor's position table.
+            Kept::Fragment("hc_"),
+            Kept::Fragment("attn_vha_"),
+            Kept::Fragment("attn_compressor_ape"),
+            // The indexer's rows, cut to the tensors the checkpoint stores BF16 and F32: its
+            // FP8 query projection takes the file type with every dense projection.
+            Kept::Fragment("indexer.attn_k."),
+            Kept::Fragment("indexer.proj."),
+            Kept::Fragment("indexer.k_norm"),
+            // The tensors the reader's table holds in their stored type alone (`gguf::arch::ernie55`):
+            // the embedding, the head and the two routers BF16, the routed stacks MXFP4; and the
+            // compressor's two matrices, BF16 as the folder load keeps them.
+            Kept::Whole("token_embd.weight"),
+            Kept::Whole("output.weight"),
+            Kept::Fragment("ffn_gate_inp_1."),
+            Kept::Fragment("ffn_gate_exps."),
+            Kept::Fragment("ffn_up_exps."),
+            Kept::Fragment("ffn_down_exps."),
+            Kept::Fragment("attn_compressor_kv."),
+            Kept::Fragment("attn_compressor_gate."),
+        ],
+    ),
+    (
+        "hy_v4_flash",
+        &[
+            // The identity mixes of a layer and of the head, and the engram site's stream scales.
+            Kept::Fragment("hc_"),
+            // The bias rows of the engram site's projection, which the delta adds.
+            Kept::Fragment("engram_kv_b."),
+            // The n-gram table, whose stored type its reader decodes row by row on the host.
+            Kept::Whole("per_layer_token_embd.weight"),
+            // The indexer's head weights and its pooled compressor: rows of 16, 4 and 128 values.
+            Kept::Fragment("indexer.proj."),
+            Kept::Fragment("indexer_compressor_"),
+        ],
+    ),
+];
 
 /// One row keyed to an architecture: a fragment the tensor's name holds, or the tensor's whole name.
 enum Kept {

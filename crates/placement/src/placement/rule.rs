@@ -329,6 +329,7 @@ pub(super) fn place_whole(
     let stage = stages.stage_of(t, layers)?;
     let (segment, read_bytes) = match t.role {
         Role::Attention
+        | Role::IndexPool
         | Role::HyperConnection
         | Role::Router
         | Role::FfnNorm

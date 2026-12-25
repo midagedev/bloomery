@@ -17,7 +17,8 @@
 //!   column count, the F32 tile past eight, `Gemm32Kernels::enqueue_f32_cols`
 //!   picking), MXFP8 (`GgmlType::MXFP8`) the
 //!   q8f32 MXFP8 gemv (`mxfp8_gemv` at one column, `mxfp8_gemv_mcol`
-//!   token-major past it, bit for bit equal on a column), FP8_B128
+//!   token-major past it, bit for bit equal on a column), MXFP6
+//!   (`GgmlType::MXFP6`) its `mxfp6_*` twins, FP8_B128
 //!   (`GgmlType::FP8_B128`) the same walk's FP8_B128 entries
 //!   (`fp8_b128_gemv`, `fp8_b128_gemv_mcol`). BF16 uses `bf16_gemv`
 //!   token-major over widened words: bit for bit the F32 entries where it runs the row
@@ -48,8 +49,8 @@
 //!   q8f32 planes, Q5_0 the same GEMM on the packed weight the gemv reads
 //!   (`gemm_q5_0p`, on the unit's one-expert table only), F32 the F32 tile
 //!   over the f32 rows (one column a slot, on the unit's one-expert table
-//!   only), MXFP8 and FP8_B128 the same tile over their planes
-//!   (`mxfp8_tile_gemm`, `fp8_b128_tile_gemm`, the values decoded as they
+//!   only), MXFP8, MXFP6 and FP8_B128 the same tile over their planes
+//!   (`mxfp8_tile_gemm`, `mxfp6_tile_gemm`, `fp8_b128_tile_gemm`, the values decoded as they
 //!   are staged), BF16 the same tile over widened words (`bf16_tile_gemm`).
 //!   On a compute capability 12 device, BF16 and the E4M3 formats instead use
 //!   BF16 tensor-core operands
@@ -162,6 +163,7 @@ pub fn of_resident(w: &DevWeight) -> Option<SiteTy> {
         DevWeight::F32 { .. } => GgmlType::F32,
         DevWeight::Nvfp4 { .. } => GgmlType::NVFP4,
         DevWeight::Mxfp8 { .. } => GgmlType::MXFP8,
+        DevWeight::Mxfp6 { .. } => GgmlType::MXFP6,
         DevWeight::Fp8B128 { .. } => GgmlType::FP8_B128,
         DevWeight::Bf16 { .. } => GgmlType::BF16,
         DevWeight::Q8_0Derived { .. } | DevWeight::Nvfp4Stack { .. } => return None,
@@ -170,7 +172,7 @@ pub fn of_resident(w: &DevWeight) -> Option<SiteTy> {
 }
 
 /// How [`kgemv`] lays a site out: Q3_K, Q4_K and Q6_K row-major, Q5_K, IQ4_XS and NVFP4 token-major.
-/// `None` for a type [`kgemv`] does not run: Q8_0, F32, MXFP8, FP8_B128 and BF16 ([`gemv`]), Q5_0
+/// `None` for a type [`kgemv`] does not run: Q8_0, F32, MXFP8, MXFP6, FP8_B128 and BF16 ([`gemv`]), Q5_0
 /// ([`blocks32_gemv`], whose row-major layout `y[r · m + c]` is that function's own), and the MLX
 /// affine kinds, a backend's families no card launch reads.
 #[must_use]
@@ -182,6 +184,7 @@ pub fn kgemv_order(ty: SiteTy) -> Option<Order> {
         | SiteTy::Q8_0
         | SiteTy::F32
         | SiteTy::Mxfp8
+        | SiteTy::Mxfp6
         | SiteTy::Fp8B128
         | SiteTy::Bf16
         | SiteTy::MlxA4
@@ -192,7 +195,7 @@ pub fn kgemv_order(ty: SiteTy) -> Option<Order> {
 }
 
 /// The grouped GEMM's type of a K-quant, the one the kernel table's GEMM entry for the file type names
-/// (`kernels::gemm`); `None` for Q5_0, Q8_0, F32, MXFP8, FP8_B128, BF16 and NVFP4, whose wide GEMM is the
+/// (`kernels::gemm`); `None` for Q5_0, Q8_0, F32, MXFP8, MXFP6, FP8_B128, BF16 and NVFP4, whose wide GEMM is the
 /// 32-value family's ([`gemm`]).
 #[must_use]
 pub fn gemm_weight(ty: SiteTy) -> Option<GemmWeight> {
@@ -266,10 +269,11 @@ pub fn resident_site(
 /// arms, the gemv over `m` columns ([`resident_gemv_cols`]) and the wide
 /// GEMM ([`resident_gemm`]): those whose launch reads the f32 rows or the q8
 /// blocks of 32 ([`SiteTy::reads`]; a unit test holds the list to it).
-pub(crate) const BY_NAME: [SiteTy; 5] = [
+pub(crate) const BY_NAME: [SiteTy; 6] = [
     SiteTy::Q8_0,
     SiteTy::F32,
     SiteTy::Mxfp8,
+    SiteTy::Mxfp6,
     SiteTy::Fp8B128,
     SiteTy::Bf16,
 ];
@@ -278,7 +282,7 @@ pub(crate) const BY_NAME: [SiteTy; 5] = [
 /// [`BY_NAME_COLS`] columns: [`BY_NAME`] and the families that read the q8_1
 /// blocks of 128 (the K-quants, IQ4_XS, NVFP4), every dense family but Q5_0. A unit
 /// test holds the list to `placement::accepts::dense_projected`.
-pub(crate) const PROJECTED: [SiteTy; 11] = [
+pub(crate) const PROJECTED: [SiteTy; 12] = [
     SiteTy::Q3K,
     SiteTy::Q4K,
     SiteTy::Q5K,
@@ -288,6 +292,7 @@ pub(crate) const PROJECTED: [SiteTy; 11] = [
     SiteTy::F32,
     SiteTy::Nvfp4,
     SiteTy::Mxfp8,
+    SiteTy::Mxfp6,
     SiteTy::Fp8B128,
     SiteTy::Bf16,
 ];
@@ -307,7 +312,7 @@ pub(crate) fn kq<'w>(
 
 /// `y = W · x` for site `name` of type `ty` over the first `m` (1..=8)
 /// columns of the f32 rows `x`, token-major (module doc): Q8_0, F32,
-/// MXFP8, FP8_B128 and BF16; an F32 site takes any `m`, the F32 tile of `g32`
+/// MXFP8, MXFP6, FP8_B128 and BF16; an F32 site takes any `m`, the F32 tile of `g32`
 /// past eight. A K-quant site is
 /// [`kgemv`] and a Q5_0 site is [`blocks32_gemv`]; each is refused here by
 /// name.
@@ -501,7 +506,7 @@ fn launch(
 /// f32 rows `x`, token-major: Q8_0 `q8_0_gemv` at one column and
 /// `q8_0_gemv_mcol` past it, F32 the common owner's pick
 /// (`Gemm32Kernels::enqueue_f32_cols`: `f32_gemv`, `f32_gemv_mcol` to eight
-/// columns, the tile of `g32` past them), BF16 `bf16_gemv`, MXFP8 and
+/// columns, the tile of `g32` past them), BF16 `bf16_gemv`, MXFP8, MXFP6 and
 /// FP8_B128 their gemvs.
 fn gemv_planes(
     gpu: &Gpu,
@@ -599,7 +604,7 @@ pub(crate) fn view<'t, T: DeviceCopy>(
 }
 
 /// The planes of a dense site whose launch reads the f32 rows or q8 blocks
-/// of 32 (Q8_0, F32, MXFP8, FP8_B128, BF16).
+/// of 32 (Q8_0, F32, MXFP8, MXFP6, FP8_B128, BF16).
 enum Planes<'p> {
     Q8_0(&'p DeviceTensor<u32>, &'p DeviceTensor<u16>),
     F32(&'p DeviceTensor<f32>),
@@ -626,9 +631,11 @@ fn with_planes<R>(
         (SiteTy::F32, DevWeight::F32 { w, .. }) => f(Planes::F32(&*view(what, at, w)?)),
         (SiteTy::Bf16, DevWeight::Bf16 { w, .. }) => f(Planes::Bf16(&*view(what, at, w)?)),
         (SiteTy::Mxfp8, DevWeight::Mxfp8 { qs, e, .. })
+        | (SiteTy::Mxfp6, DevWeight::Mxfp6 { qs, e, .. })
         | (SiteTy::Fp8B128, DevWeight::Fp8B128 { qs, e, .. }) => {
             let scales = match w {
                 DevWeight::Fp8B128 { scales, .. } => *scales,
+                DevWeight::Mxfp6 { .. } => E4m3Scales::Mxfp6,
                 _ => E4m3Scales::Mxfp8,
             };
             let (qs, e) = (view(what, at, qs)?, view(what, at, e)?);
@@ -684,9 +691,10 @@ impl KGemvKernels {
 
 /// `y = W · act` for site `name` of type `ty` over the `act.m()` columns of
 /// the q8_1 rows `act`, laid out as [`kgemv_order`] says: Q4_K, Q6_K
-/// and Q3_K their gemvs, row-major; Q5_K and IQ4_XS the down `_sel` over the site as
-/// one expert, token-major, an id past it raising on `fault`; NVFP4 its gemv
-/// times the tensor's scale, token-major. Q8_0, F32, MXFP8, FP8_B128 and BF16 are [`gemv`];
+/// and Q3_K their gemvs, row-major; Q5_K its dense launch
+/// ([`QuantSelKernels::enqueue_gemv_q5k_dense`]) and IQ4_XS the down `_sel` over the site as
+/// one expert, both token-major, an id past it raising on `fault`; NVFP4 its gemv
+/// times the tensor's scale, token-major. Q8_0, F32, MXFP8, MXFP6, FP8_B128 and BF16 are [`gemv`];
 /// Q5_0 is [`blocks32_gemv`]. Each is refused here by name.
 pub fn kgemv(
     gpu: &Gpu,
@@ -739,18 +747,8 @@ pub fn kgemv_on(
         SiteTy::Q3K => gpu.enqueue_gemv_q3k_on(stream, kq(w, WHAT, name)?, act, y),
         SiteTy::Q5K => {
             let wt = kq(w, WHAT, name)?;
-            kk.kq.enqueue_gemv_q5k_sel(
-                stream,
-                &SelDown {
-                    w: wt,
-                    act,
-                    sel: &kk.one,
-                    n_slots: act.m(),
-                    rows_per_expert: wt.rows(),
-                },
-                fault,
-                y,
-            )
+            kk.kq
+                .enqueue_gemv_q5k_dense(stream, (wt, act, &kk.one), fault, y)
         }
         SiteTy::Iq4Xs => {
             let wt = kq(w, WHAT, name)?;
@@ -769,12 +767,15 @@ pub fn kgemv_on(
             )
         }
         SiteTy::Nvfp4 => kk.nv.enqueue_gemv(stream, w.nvfp4(WHAT, name)?, act, y),
-        SiteTy::Q8_0 | SiteTy::F32 | SiteTy::Mxfp8 | SiteTy::Fp8B128 | SiteTy::Bf16 => {
-            Err(GpuError::shape(
-                WHAT,
-                format!("{name} is {ty}: its gemv is `site::gemv`, on the f32 rows"),
-            ))
-        }
+        SiteTy::Q8_0
+        | SiteTy::F32
+        | SiteTy::Mxfp8
+        | SiteTy::Mxfp6
+        | SiteTy::Fp8B128
+        | SiteTy::Bf16 => Err(GpuError::shape(
+            WHAT,
+            format!("{name} is {ty}: its gemv is `site::gemv`, on the f32 rows"),
+        )),
         SiteTy::Q5_0 => Err(GpuError::shape(
             WHAT,
             format!("{name} is {ty}: its gemv is `site::blocks32_gemv`, on the Q8Blocks32 rows"),
@@ -1291,6 +1292,12 @@ impl ByNameKernels {
     pub fn device_bytes(&self) -> usize {
         self.kgemv.device_bytes()
     }
+
+    /// The K-quant family's kernels, what a one-row site's [`kgemv`] takes.
+    #[must_use]
+    pub fn kgemv(&self) -> &KGemvKernels {
+        &self.kgemv
+    }
 }
 
 /// [`kgemv_on`] into token-major rows, `y[c · rows + r]` (the layout [`gemm`]
@@ -1699,10 +1706,10 @@ impl WideKernels<'_> {
 
 /// Which forms of one wide input the sites of a unit read: q8_1 blocks of 128
 /// for a K-quant site, q8 blocks of 32 for a Q8_0, Q5_0 or NVFP4 site, the f32
-/// rows for an F32, MXFP8, FP8_B128 or BF16 site ([`reads_wide`]). `fp4` asks
+/// rows for an F32, MXFP8, MXFP6, FP8_B128 or BF16 site ([`reads_wide`]). `fp4` asks
 /// the q8 blocks of 32 for the native FP4 columns beside them, which an NVFP4
 /// site's GEMM reads where the build has it ([`GemmAct32::new_routed`]);
-/// `mxfp8` asks for the rows' MXFP8 form, which an MXFP8 site's GEMM, and an
+/// `mxfp8` asks for the rows' MXFP8 form, which an MXFP8 or MXFP6 site's GEMM, and an
 /// FP8_B128 one's with one scale a row, reads in place of the f32 rows there
 /// ([`MmaForm::Mxfp8`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1783,6 +1790,14 @@ impl WideForms {
     }
 }
 
+/// The one form [`WideActs::only_form`] hands a launch to fill.
+pub enum OnlyForm<'a> {
+    /// q8 blocks of 32 values.
+    Blocks32(&'a mut GemmAct32),
+    /// q8_1 blocks of 128.
+    Blocks128(&'a mut GemmAct),
+}
+
 /// One wide input's forms, each held when a site of the unit reads it: q8_1
 /// blocks of 128 for a K-quant site, q8 blocks of 32 for a Q8_0, Q5_0 or NVFP4
 /// site (the scratch `q32`, which also holds the rows' MXFP8 form, with no q8
@@ -1809,7 +1824,7 @@ impl WideActs {
             q128: reads == Form::Q8x128,
             q32: matches!(reads, Form::Q8x32 | Form::Q8Blocks32),
             fp4: ty == SiteTy::Nvfp4,
-            mxfp8: matches!(ty, SiteTy::Mxfp8 | SiteTy::Fp8B128),
+            mxfp8: matches!(ty, SiteTy::Mxfp8 | SiteTy::Mxfp6 | SiteTy::Fp8B128),
             f32: reads == Form::F32,
         }
     }
@@ -1890,6 +1905,23 @@ impl WideActs {
         self.q32.as_mut().filter(|a| {
             only && Gemm32Kernels::joins_into(a) && crate::imatrix::collector().is_none()
         })
+    }
+
+    /// The one q8 form a launch of the caller's may write in place of [`WideActs::quantize`] for
+    /// sites of types `tys`: where the sites read no other form, the unit holds it (blocks of 32
+    /// with no native FP4 columns beside them), and no collector reads the f32 rows.
+    pub fn only_form(&mut self, tys: &[SiteTy]) -> Option<OnlyForm<'_>> {
+        let want = Self::wants_of(tys);
+        if want.f32 || want.mxfp8 || want.fp4 || crate::imatrix::collector().is_some() {
+            return None;
+        }
+        match (want.q32, want.q128) {
+            (true, false) => (self.q32.as_mut())
+                .filter(|a| !a.has_native_form())
+                .map(OnlyForm::Blocks32),
+            (false, true) => self.q128.as_mut().map(OnlyForm::Blocks128),
+            _ => None,
+        }
     }
 
     /// The forms as views.
@@ -2203,7 +2235,12 @@ fn gemm_into(
                 ),
             }
         }
-        SiteTy::Q8_0 | SiteTy::F32 | SiteTy::Mxfp8 | SiteTy::Fp8B128 | SiteTy::Bf16 => {
+        SiteTy::Q8_0
+        | SiteTy::F32
+        | SiteTy::Mxfp8
+        | SiteTy::Mxfp6
+        | SiteTy::Fp8B128
+        | SiteTy::Bf16 => {
             dense()?;
             let (site, part) = src.rows();
             let weight = w.resident(WHAT, site)?;
@@ -2517,12 +2554,14 @@ fn wide_by_name(
 
 /// Whether a site of the resident weight `w` copies its input's `form` on the
 /// dense MMA tile when the input holds it ([`GemmAct32::with_form`]): a BF16
-/// site the BF16 form; on a native block-scaled build an MXFP8 site, or an
+/// site the BF16 form; on a native block-scaled build an MXFP8 or MXFP6 site, or an
 /// FP8_B128 one with one scale a row, the MXFP8 form.
 fn copies_form(gpu: &Gpu, w: &DevWeight, form: MmaForm) -> bool {
     let reads = match (form, w) {
         (MmaForm::Bf16, DevWeight::Bf16 { .. }) => true,
-        (MmaForm::Mxfp8, DevWeight::Mxfp8 { .. }) => cfg!(bloomery_nvfp4_mma),
+        (MmaForm::Mxfp8, DevWeight::Mxfp8 { .. } | DevWeight::Mxfp6 { .. }) => {
+            cfg!(bloomery_nvfp4_mma)
+        }
         (MmaForm::Mxfp8, DevWeight::Fp8B128 { scales, .. }) => {
             cfg!(bloomery_nvfp4_mma) && scales.native()
         }
@@ -2536,7 +2575,10 @@ fn copies_form(gpu: &Gpu, w: &DevWeight, form: MmaForm) -> bool {
 /// (`held`, [`copies_form`]) and `bf16` where the tile converts the f32 rows, at
 /// half that rate; another type has one tile.
 pub(crate) fn tile_name(gpu: &Gpu, w: &DevWeight, held: &[MmaForm]) -> &'static str {
-    let fp8 = matches!(w, DevWeight::Mxfp8 { .. } | DevWeight::Fp8B128 { .. });
+    let fp8 = matches!(
+        w,
+        DevWeight::Mxfp8 { .. } | DevWeight::Mxfp6 { .. } | DevWeight::Fp8B128 { .. }
+    );
     match fp8 {
         true if held.contains(&MmaForm::Mxfp8) && copies_form(gpu, w, MmaForm::Mxfp8) => "w8a8",
         true if gpu.q8f32().dense_mma => "bf16",
@@ -3248,6 +3290,7 @@ mod tests {
             (SiteTy::F32, 0, 0),
             (SiteTy::Bf16, 0, 0),
             (SiteTy::Mxfp8, 0, 0),
+            (SiteTy::Mxfp6, 0, 0),
             (SiteTy::Fp8B128, 0, 0),
             (SiteTy::Q3K, 1, 2),
             (SiteTy::Q4K, 1, 2),
@@ -3278,6 +3321,7 @@ mod tests {
             GgmlType::MXFP8,
             GgmlType::NVFP4_ROWS,
             GgmlType::FP8_B128,
+            GgmlType::MXFP6,
         ];
         for ty in gguf::QROWS.iter().map(|r| r.ty).chain(own) {
             let family = SiteTy::of_ggml(ty);
@@ -3313,6 +3357,7 @@ mod tests {
                 "IQ4_XS",
                 Some(GemmWeight::Iq4Xs),
             ),
+            (SiteTy::Mxfp6, GgmlType::MXFP6, "MXFP6", None),
         ];
         assert_eq!(SiteTy::ALL.len(), expected.len());
         for (&s, (want, ty, label, grouped)) in SiteTy::ALL.iter().zip(expected) {
@@ -3566,12 +3611,127 @@ mod tests {
         assert!(gpu.take_fault().expect("the fault word").is_none());
     }
 
+    /// [`super::kgemv_tokens_on`] over several columns is each column's own launch ([`super::kgemv`]
+    /// at one column), bit for bit and token-major, for every K-quant a dense site runs: a pass of
+    /// several rows takes a site in one launch and stays the steps it stands for. Q5_K runs both
+    /// forms a device picks from. Rows past the columns stay as they were.
+    ///
+    /// Mutants: the token-major copy left out (Q3_K, Q4_K and Q6_K rows land across the columns); a
+    /// column's partial taken for another's in `walk::store_token_major` (Q5_K read once).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_k_quant_site_over_several_columns_is_each_columns_launch() {
+        const COLS: usize = super::BY_NAME_COLS;
+        const ROWS: usize = 61;
+        const SENT: f32 = 7.5;
+        // The super-block's bytes and where its f16 scales stand: Q4_K and Q5_K lead with two, Q3_K
+        // and Q6_K close with one.
+        let types = [
+            (GgmlType::Q3_K, 110, &[108][..]),
+            (GgmlType::Q4_K, 144, &[0, 2]),
+            (GgmlType::Q5_K, 176, &[0, 2]),
+            (GgmlType::Q6_K, 210, &[208]),
+        ];
+        let gpu = crate::Gpu::new().expect("a card");
+        let stream = gpu.stream();
+        let load = |once| {
+            let mut kernels = super::ByNameKernels::load(&gpu).expect("the kernels");
+            kernels.kgemv.kq.read_once = once;
+            kernels
+        };
+        let forms = [("a slot a column", load(false)), ("read once", load(true))];
+        let mut rng = crate::span_test::Lcg(0x5eed_0051);
+        for (ty, sb, scales) in types {
+            let site = SiteTy::of_ggml(ty).expect("a site's type");
+            for n_sb in [2usize, 6, 12] {
+                let k = 256 * n_sb;
+                let mut bytes: Vec<u8> = (0..ROWS * n_sb * sb)
+                    .map(|_| (rng.next_u32() >> 24) as u8)
+                    .collect();
+                for block in bytes.chunks_mut(sb) {
+                    for &at in scales {
+                        // An f16 in [2^-10, 2^-9): finite rows.
+                        block[at + 1] = 0x14 | (block[at + 1] & 3);
+                    }
+                }
+                bytes.resize(bytes.len().next_multiple_of(4), 0);
+                let words: Vec<u32> = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&b| u32::from_le_bytes(b))
+                    .collect();
+                let name = "derived.site".to_string();
+                let mut w = crate::weights::Weights::default();
+                let held = crate::weights::DevWeight::KQuant {
+                    ty,
+                    w: crate::DeviceTensor::upload(stream, &words, ROWS, words.len() / ROWS)
+                        .expect("the matrix"),
+                    k,
+                };
+                w.insert_derived(name.clone(), held).expect("a free name");
+                let x: Vec<f32> = (0..COLS * k)
+                    .map(|_| rng.half_to_one_and_a_half() - 1.0)
+                    .collect();
+                let run = |kernels: &super::ByNameKernels, x: &[f32], m: usize| -> Vec<u32> {
+                    let x = cuda_core::DeviceBuffer::from_host(stream, x).expect("x");
+                    let mut act = crate::Q8Act::with_slots(stream, m, k).expect("the form");
+                    assert_eq!(
+                        act.device_bytes(),
+                        crate::Q8Act::bytes_at(m, k),
+                        "{m} x {k}"
+                    );
+                    gpu.enqueue_quantize_q8_1(&x, &mut act).expect("quantize");
+                    let rows = vec![SENT; (m + 1) * ROWS];
+                    let mut stage =
+                        cuda_core::DeviceBuffer::from_host(stream, &rows).expect("the stage");
+                    let mut y = cuda_core::DeviceBuffer::from_host(stream, &rows).expect("y");
+                    super::kgemv_tokens_on(
+                        &gpu,
+                        stream,
+                        kernels,
+                        (site, &w, &name),
+                        &act,
+                        gpu.unlabelled_sink(),
+                        &mut stage,
+                        &mut y,
+                    )
+                    .expect("the launch");
+                    let y = y.to_host_vec(stream).expect("rows");
+                    let past = &y[m * ROWS..];
+                    assert!(past.iter().all(|&v| v == SENT), "{ty} {n_sb} {m}: past");
+                    y[..m * ROWS].iter().map(|v| v.to_bits()).collect()
+                };
+                let alone: Vec<Vec<u32>> = (0..COLS)
+                    .map(|c| run(&forms[0].1, &x[c * k..(c + 1) * k], 1))
+                    .collect();
+                assert!(
+                    alone[0] != alone[1],
+                    "{ty} {n_sb}: two columns of one value"
+                );
+                for (form, kernels) in &forms {
+                    for m in 1..=COLS {
+                        let got = run(kernels, &x[..m * k], m);
+                        for (c, want) in alone.iter().take(m).enumerate() {
+                            assert!(
+                                got[c * ROWS..(c + 1) * ROWS] == want[..],
+                                "{ty}, {n_sb} super-blocks, {m} columns, {form}: column {c} is \
+                                 not its own launch"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(gpu.take_fault().expect("the fault word").is_none());
+    }
+
     /// A unit holds the forms its sites read, f32 rows included: the SwiGLU
-    /// rows of a down that reads f32 (MXFP8, BF16, F32, FP8_B128) are held by
+    /// rows of a down that reads f32 (MXFP8, MXFP6, BF16, F32, FP8_B128) are held by
     /// the `WideActs` that `wants_of` the down sizes, and counted in its bytes,
     /// so a caller never supplies them ad hoc. An input's f32 rows are the
     /// caller's (`without_f32`). Mutant: `wants` ignoring `Form::F32`, which
-    /// puts the MXFP8, BF16 and F32 rows below out of their forms.
+    /// puts the MXFP8, MXFP6, BF16 and F32 rows below out of their forms.
     #[test]
     fn a_down_that_reads_f32_wants_f32_rows_in_the_units_forms_and_bytes() {
         let q8 = WideForms::q8;
@@ -3587,16 +3747,16 @@ mod tests {
             assert_eq!(w.f32, reads_wide(ty) == Form::F32, "{ty}");
             assert_eq!(w.q128, reads_wide(ty) == Form::Q8x128, "{ty}");
         }
-        for ty in [SiteTy::Mxfp8, SiteTy::Bf16, SiteTy::F32] {
+        for ty in [SiteTy::Mxfp8, SiteTy::Mxfp6, SiteTy::Bf16, SiteTy::F32] {
             let wants = WideActs::wants_of(&[ty]);
             assert_eq!(wants.without_native(), f32_rows, "{ty}");
             assert_eq!(wants.without_native().without_f32(), WideForms::NONE);
         }
-        // The MXFP8 form beside them is an E4M3 site's alone, and counted only where the build has
-        // the product that reads it.
+        // The MXFP8 form beside them is the W8A8 tile's alone, whose weights are E4M3 or, in an MXFP6 site,
+        // E2M3 (`mxfp8_w8a8_reads`), and counted only where the build has the product that reads it.
         for &ty in SiteTy::ALL {
-            let e4m3 = matches!(ty, SiteTy::Mxfp8 | SiteTy::Fp8B128);
-            assert_eq!(WideActs::wants(ty).mxfp8, e4m3, "{ty}");
+            let w8a8 = matches!(ty, SiteTy::Mxfp8 | SiteTy::Mxfp6 | SiteTy::Fp8B128);
+            assert_eq!(WideActs::wants(ty).mxfp8, w8a8, "{ty}");
         }
         assert_eq!(WideActs::wants(SiteTy::Fp8B128).of_swiglu(), f32_rows);
         let native = usize::from(crate::NATIVE_FP4) * 3 * (256 + 256 / 32 + 4);

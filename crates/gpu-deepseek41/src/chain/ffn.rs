@@ -112,7 +112,8 @@ use crate::chain::join::TRUNK;
 use crate::dense::{Dense, DenseKernels};
 use crate::experts::{ExpertGateUp, ExpertKernels};
 use crate::router::{
-    N_EXPERT, N_USED, ROUTE_BONUS_DEFAULT, ROUTE_BONUS_PYRAMID_DEFAULT, RouterKernels, RouterOut,
+    N_EXPERT, N_USED, ROUTE_BONUS_DEFAULT, ROUTE_BONUS_PYRAMID_DEFAULT, ROUTE_BONUS_TIER_DEFAULT,
+    RouterKernels, RouterOut,
 };
 use bloomery_gpu::hc::{
     HC_MAX_TOKENS, HC_MIX, HC_PIECE, HC_STREAMS, HcFn, HcFnArgs, HcKernels, HcPostArgs,
@@ -1422,7 +1423,8 @@ impl FfnPiece {
     /// [`runtime::routedial::BAN`] on the banned experts) that the decode router and the prompt
     /// batch's both read, and the base the bonus adds to; a media call's `exp_probs_b_vl` picks
     /// are not masked. The census counts the picks of both. An unset bonus takes
-    /// [`ROUTE_BONUS_DEFAULT`] when some layer keeps some, not all and not none, of its experts
+    /// [`ROUTE_BONUS_DEFAULT`] (beside an expert tier card [`ROUTE_BONUS_TIER_DEFAULT`]) when some
+    /// layer keeps some, not all and not none, of its experts
     /// on the stage card ([`RouteDials::pick_bonus`], which also holds a draft's decline) and no
     /// bonus otherwise; [`FfnPiece::route_bonus`] says which and why. Refused by name above the
     /// model's `k`, beside what `beside` says, and a mask line on a layer this piece does not
@@ -1447,7 +1449,12 @@ impl FfnPiece {
                 hot_subset,
             )
         } else {
-            setup.dials.pick_bonus(ROUTE_BONUS_DEFAULT, hot_subset)
+            let family = if beside.tier {
+                ROUTE_BONUS_TIER_DEFAULT
+            } else {
+                ROUTE_BONUS_DEFAULT
+            };
+            setup.dials.pick_bonus(family, hot_subset)
         };
         self.bonus_pick = Some(pick);
         if !setup.any() && pick.lambda.is_none() {

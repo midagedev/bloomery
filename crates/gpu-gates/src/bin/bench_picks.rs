@@ -16,6 +16,15 @@
 //!   `kcal few` row carries each arm's µs a launch and its ratio to the same walk's m = 1 (`<arm>_vs_<m1 arm>`), plus every
 //!   arm over `eng_m1`. `--check` holds every width's column c bit-equal to the one-column launch of x column c.
 //!
+//! - `moerun_<type>_<what>`: a mixture layer's selected experts, sixteen slots a token of a 512-expert stack (1,536 rows of
+//!   1,536 values an expert), for runs of one, two, three, four and eight tokens whose picks overlap as a drafted
+//!   verify's do (`MOE_FRESH`): the slot-local entry (`sel_m<m>`, a slot's rows read for that slot alone) against the entry
+//!   that reads each distinct expert once a run (`cols_m<m>`). A launch reads other experts than the ones before it, so
+//!   the rows come from memory. The `kcal moe` row is `kcal few`'s.
+//! - `dense_<type>_<shape>`: a dense matrix of Q8_0, Q6_K, Q5_K or Q4_K against one, two, three, four, six and eight rows
+//!   at once, the launch a site of the type runs (`eng_m<m>`) and, for Q5_K, the entry that reads the matrix once for
+//!   them (`once_m<m>`). The `kcal dense` row is `kcal few`'s.
+//!
 //! Every candidate of a configuration gives the same bits (checked on their first launch, a mismatch is a named error, an
 //! all-zero result too; a `fewrow` group's arms of unequal widths are held to the one-column oracle, non-finite bits and
 //! columns that do not differ being named errors). `--check` stops there and needs no timing lease. `--time` (lead-only, through
@@ -46,10 +55,13 @@ mod picks {
         GEMM_BN, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct32, GemmInput, GemmKernels,
         GemmRoute, Q8_0pEntry,
     };
+    use bloomery_gpu::kquant::{Act, GateUpAct, SelDown};
+    use bloomery_gpu::mxfp4_sel::Mxfp4SelKernels;
     use bloomery_gpu::q6k_sel::Q6kSelKernels;
     use bloomery_gpu::q8f32::{
-        E4m3GemvArgs, E4m3Scales, E4m3Weight, GemvOut, Q8F32Kernels, e4m3_planes,
+        E4m3GemvArgs, E4m3Scales, E4m3Weight, GemvOut, Q8_0GemvMcolArgs, Q8F32Kernels, e4m3_planes,
     };
+    use bloomery_gpu::quant_sel::QuantSelKernels;
     use bloomery_gpu::{DeviceTensor, Gpu, GpuError, Q8Act, Window, WindowMut};
     use bloomery_gpu_gates::{GateError, GateRng};
     use cuda_core::{CudaStream, DeviceBuffer};
@@ -441,6 +453,10 @@ mod picks {
         // A `fewrow` group's row is its own kind: `tools/ref/kernel-model.py` reads `pair` and `single` rows by family.
         let kind = if cfg.family == "fewrow" {
             "few"
+        } else if cfg.family == "moerun" {
+            "moe"
+        } else if cfg.family == "densecols" {
+            "dense"
         } else if cands.len() == 1 {
             "single"
         } else {
@@ -976,17 +992,53 @@ mod picks {
         w
     }
 
-    /// `rows` Q6_K rows of `k` values (`k / 256` even): the pattern with each super-block's `d` finite.
-    fn q6k_words(rows: usize, k: usize) -> Vec<u32> {
+    /// `words` words of Q5_K super-blocks: the pattern with each super-block's `d` and `dmin` finite.
+    fn q5k_words(words: usize, salt: u32) -> Vec<u32> {
+        let mut w = fill_pattern(words);
+        for (i, v) in w.iter_mut().enumerate() {
+            *v ^= salt;
+            if i % 44 == 0 {
+                *v = f16_scale(*v) | (f16_scale(*v >> 3) << 16);
+            }
+        }
+        w
+    }
+
+    /// `rows` rows of `k` values in super-blocks of `sb` bytes that end in their `d` (Q6_K), whole words in all: the
+    /// pattern with each `d` finite.
+    fn stream_rows(rows: usize, k: usize, sb: usize, salt: u32) -> Vec<u32> {
         let n_sb = k / 256;
-        let mut w = fill_pattern(rows * 210 * n_sb / 4);
-        for sb in 0..rows * n_sb {
-            // `d` is the last two bytes of the 210-byte super-block, so on a 2-byte boundary of a word.
-            let at = sb * 210 + 208;
+        let mut w = fill_pattern(rows * sb * n_sb / 4);
+        for v in &mut w {
+            *v ^= salt;
+        }
+        for i in 0..rows * n_sb {
+            // `d` is the last two bytes of the super-block, so on a 2-byte boundary of a word.
+            let at = i * sb + sb - 2;
             let (i, shift) = (at / 4, (at % 4) * 8);
             w[i] = (w[i] & !(0xFFFF << shift)) | (f16_scale(w[i].rotate_left(7)) << shift);
         }
         w
+    }
+
+    /// `rows` MXFP4 rows of `k` values in the file's 17-byte blocks, whole words in all: the pattern with each block's
+    /// scale byte in `2^-7 .. 2^0`.
+    fn mxfp4_rows(rows: usize, k: usize, salt: u32) -> Vec<u32> {
+        let blocks = rows * k / 32;
+        let mut w = fill_pattern(17 * blocks / 4);
+        for v in &mut w {
+            *v ^= salt;
+        }
+        for at in (0..blocks).map(|b| 17 * b) {
+            let (i, shift) = (at / 4, (at % 4) * 8);
+            w[i] = (w[i] & !(0xFF << shift)) | ((120 + (w[i].rotate_left(5) & 7)) << shift);
+        }
+        w
+    }
+
+    /// `rows` Q6_K rows of `k` values (`k / 256` even): the pattern with each super-block's `d` finite.
+    fn q6k_words(rows: usize, k: usize) -> Vec<u32> {
+        stream_rows(rows, k, 210, 0)
     }
 
     /// The activation's `FEW_COLS` columns on the card, its q8_1 form at each width of [`FEW_MS`] and column by column.
@@ -1336,6 +1388,357 @@ mod picks {
         Ok(())
     }
 
+    /// The `moerun` stacks: experts, an expert's rows and values, a token's slots.
+    const MOE_EXPERTS: usize = 512;
+    const MOE_ROWS: usize = 1536;
+    const MOE_K: usize = 1536;
+    const MOE_SLOTS: usize = 16;
+    /// The runs a `moerun` group times, in tokens, and the experts each token of a run picks that no token before it did:
+    /// 26, 34, 42 and 66 distinct ones at two, three, four and eight tokens (0.81, 0.71, 0.66 and 0.52 of the slots).
+    const MOE_MS: [usize; 5] = [1, 2, 3, 4, 8];
+    const MOE_FRESH: [usize; 8] = [16, 10, 8, 8, 6, 6, 6, 6];
+    /// Slot tables a graph cycles through, each over other experts.
+    const MOE_TABLES: usize = 4;
+    const MOE_SEL: [&str; 5] = ["sel_m1", "sel_m2", "sel_m3", "sel_m4", "sel_m8"];
+    const MOE_COLS: [&str; 5] = ["cols_m1", "cols_m2", "cols_m3", "cols_m4", "cols_m8"];
+
+    /// What a `moerun` group launches.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Moe {
+        GateUpQ4k,
+        GateUpQ5k,
+        GateUpMxfp4,
+        DownQ4k,
+        DownQ6k,
+        DownMxfp4,
+    }
+
+    impl Moe {
+        /// File bytes of a super-block.
+        const fn sb(self) -> usize {
+            match self {
+                Moe::GateUpQ4k | Moe::DownQ4k => 144,
+                Moe::GateUpQ5k => 176,
+                Moe::GateUpMxfp4 | Moe::DownMxfp4 => 136,
+                Moe::DownQ6k => 210,
+            }
+        }
+
+        const fn is_down(self) -> bool {
+            matches!(self, Moe::DownQ4k | Moe::DownQ6k | Moe::DownMxfp4)
+        }
+    }
+
+    const MOE_GROUPS: [(&str, Moe); 6] = [
+        ("q4k_gateup", Moe::GateUpQ4k),
+        ("mxfp4_gateup", Moe::GateUpMxfp4),
+        ("q5k_gateup", Moe::GateUpQ5k),
+        ("q4k_down", Moe::DownQ4k),
+        ("q6k_down", Moe::DownQ6k),
+        ("mxfp4_down", Moe::DownMxfp4),
+    ];
+
+    /// The places of the `table`-th run of the widest of [`MOE_MS`], a token's slots distinct ([`MOE_FRESH`]).
+    fn moe_places(table: usize) -> Vec<u32> {
+        // 7 is coprime to the expert count, so the first 512 of these are distinct.
+        let expert = |i: usize| ((table * MOE_EXPERTS / MOE_TABLES + 7 * i) % MOE_EXPERTS) as u32;
+        let (mut out, mut seen) = (Vec::new(), 0usize);
+        for fresh in MOE_FRESH {
+            out.extend((0..MOE_SLOTS - fresh).map(|j| expert((3 * j) % seen)));
+            out.extend((seen..seen + fresh).map(expert));
+            seen += fresh;
+        }
+        out
+    }
+
+    /// The mixture layer's runs: each group of [`MOE_GROUPS`] at the widths of [`MOE_MS`].
+    fn moerun(gpu: &Gpu, o: &Opts) -> Result<(), GateError> {
+        let stream = gpu.stream();
+        let sink = gpu.unlabelled_sink();
+        let wide = MOE_MS[MOE_MS.len() - 1];
+        for (what, kind) in MOE_GROUPS {
+            let label = format!("moerun_{what}");
+            if !o.keeps(&label) {
+                continue;
+            }
+            let (kq, mx, q6) = (
+                QuantSelKernels::load(gpu.context(), gpu.fault_word())?,
+                Mxfp4SelKernels::load(gpu.context(), gpu.fault_word())?,
+                Q6kSelKernels::load(gpu.context(), gpu.fault_word())?,
+            );
+            let (n_sb, rows) = (MOE_K / 256, MOE_EXPERTS * MOE_ROWS);
+            let row_words = kind.sb() * n_sb / 4;
+            let stack = |salt: u32| -> Result<DeviceTensor<u32>, GpuError> {
+                let words = match kind {
+                    Moe::GateUpQ4k | Moe::DownQ4k => q4k_words(rows, MOE_K, salt),
+                    Moe::GateUpQ5k => q5k_words(rows * row_words, salt),
+                    Moe::GateUpMxfp4 | Moe::DownMxfp4 => mxfp4_rows(rows, MOE_K, salt),
+                    Moe::DownQ6k => stream_rows(rows, MOE_K, kind.sb(), salt),
+                };
+                DeviceTensor::upload(stream, &words, rows, row_words)
+            };
+            let wg = stack(0x1111_1111)?;
+            let wu = if kind.is_down() {
+                None
+            } else {
+                Some(stack(0x2222_2222)?)
+            };
+            let sel = (0..MOE_TABLES)
+                .map(|t| DeviceBuffer::from_host(stream, &moe_places(t)))
+                .collect::<Result<Vec<_>, _>>()?;
+            // A gate·up reads a column a token, a down a column a slot.
+            let act_cols = if kind.is_down() {
+                wide * MOE_SLOTS
+            } else {
+                wide
+            };
+            let host = fill_pattern_f32(act_cols * MOE_K);
+            let x = DeviceBuffer::from_host(stream, &host)?;
+            let mut act = Q8Act::with_tier_cols(stream, act_cols, MOE_K)?;
+            gpu.enqueue_quantize_q8_1_cols(&x, &mut act, act_cols, 0)?;
+            // The one-token runs of the oracle: token `t`'s places and columns alone.
+            let one = (0..wide)
+                .map(|t| {
+                    let places = &moe_places(0)[t * MOE_SLOTS..(t + 1) * MOE_SLOTS];
+                    let per = act_cols / wide;
+                    let x = DeviceBuffer::from_host(
+                        stream,
+                        &host[t * per * MOE_K..(t + 1) * per * MOE_K],
+                    )?;
+                    let mut a = Q8Act::with_tier_cols(stream, per, MOE_K)?;
+                    gpu.enqueue_quantize_q8_1_cols(&x, &mut a, per, 0)?;
+                    stream.synchronize()?;
+                    Ok((DeviceBuffer::from_host(stream, places)?, a))
+                })
+                .collect::<Result<Vec<_>, GpuError>>()?;
+            let (kq, mx, q6) = (&kq, &mx, &q6);
+            let (wg, wu, sel, act) = (&wg, wu.as_ref(), &sel, &act);
+            let launch = move |s: &CudaStream,
+                               act: &Q8Act,
+                               sel: &DeviceBuffer<u32>,
+                               m: usize,
+                               cols: bool,
+                               y: &mut DeviceBuffer<f32>|
+                  -> Result<(), GpuError> {
+                let n_slots = m * MOE_SLOTS;
+                if let Some(wu) = wu {
+                    let a = GateUpAct {
+                        wg,
+                        wu,
+                        act,
+                        sel,
+                        n_slots,
+                        rows_per_expert: MOE_ROWS,
+                        slots_per_col: MOE_SLOTS,
+                        rule: Act::SiluMul,
+                    };
+                    return match (kind, cols) {
+                        (Moe::GateUpQ4k, true) => kq.enqueue_gate_up_q4k_cols(s, &a, sink, y),
+                        (Moe::GateUpQ4k, false) => kq.enqueue_gate_up_q4k(s, &a, sink, y),
+                        (Moe::GateUpMxfp4, true) => mx.enqueue_gate_up_cols(s, &a, sink, y),
+                        (Moe::GateUpMxfp4, false) => mx.enqueue_gate_up(s, &a, sink, y),
+                        (_, true) => kq.enqueue_gate_up_q5k_cols(s, &a, sink, y),
+                        (_, false) => kq.enqueue_gate_up_q5k(s, &a, sink, y),
+                    };
+                }
+                let d = SelDown {
+                    w: wg,
+                    act,
+                    sel,
+                    n_slots,
+                    rows_per_expert: MOE_ROWS,
+                };
+                match (kind, cols) {
+                    (Moe::DownMxfp4, true) => mx.enqueue_down_cols(s, &d, sink, y),
+                    (Moe::DownMxfp4, false) => mx.enqueue_down(s, &d, sink, y),
+                    (Moe::DownQ4k, true) => kq.enqueue_gemv_q4k_cols(s, &d, sink, y),
+                    (Moe::DownQ4k, false) => gpu
+                        .q4k_sel()
+                        .enqueue_gemv_q4k_sel(s, wg, act, sel, n_slots, MOE_ROWS, y),
+                    (_, true) => {
+                        q6.enqueue_gemv_q6k_sel_cols(s, wg, act, sel, n_slots, MOE_ROWS, y)
+                    }
+                    (_, false) => q6.enqueue_gemv_q6k_sel(s, wg, act, sel, n_slots, MOE_ROWS, y),
+                }
+            };
+            let mut cands: Vec<Cand<'_>> = Vec::new();
+            for (names, cols) in [(MOE_SEL, false), (MOE_COLS, true)] {
+                for (i, m) in MOE_MS.into_iter().enumerate() {
+                    let mut c = Cand::new(
+                        names[i],
+                        Layout::Col,
+                        Box::new(move |s, n, y| launch(s, act, &sel[n % MOE_TABLES], m, cols, y)),
+                    );
+                    c.cols = m * MOE_SLOTS;
+                    c.base = if i == 0 { "" } else { names[0] };
+                    cands.push(c);
+                }
+            }
+            let one = &one;
+            let oracle: Oracle<'_> = Box::new(move |s| {
+                let mut out = Vec::with_capacity(wide * MOE_SLOTS * MOE_ROWS);
+                for (sel, act) in one {
+                    let mut y = DeviceBuffer::<f32>::zeroed(s, MOE_SLOTS * MOE_ROWS)?;
+                    launch(s, act, sel, 1, false, &mut y)?;
+                    s.synchronize()?;
+                    out.extend(y.to_host_vec(s)?.iter().map(|v| v.to_bits()));
+                }
+                Ok(out)
+            });
+            let halves = if kind.is_down() { 1 } else { 2 };
+            let cfg = Cfg {
+                label,
+                family: "moerun",
+                fields: format!(
+                    "shape={what} rows={MOE_ROWS} k={MOE_K} experts={MOE_EXPERTS} slots={MOE_SLOTS} ms=1,2,3,4,8 \
+                     distinct=16,26,34,42,66"
+                ),
+                rows: MOE_ROWS,
+                m: wide * MOE_SLOTS,
+                copies: MOE_TABLES,
+                bytes: (halves * MOE_SLOTS * MOE_ROWS * kind.sb() * n_sb) as u64,
+                rule: "-",
+            };
+            run_cfg_with(gpu, o, &cfg, &cands, Some(&oracle))?;
+        }
+        Ok(())
+    }
+
+    const DENSE_MS: [usize; 6] = [1, 2, 3, 4, 6, 8];
+    const DENSE_ENG: [&str; 6] = ["eng_m1", "eng_m2", "eng_m3", "eng_m4", "eng_m6", "eng_m8"];
+    const DENSE_ONCE: [&str; 6] = [
+        "once_m1", "once_m2", "once_m3", "once_m4", "once_m6", "once_m8",
+    ];
+    /// `(shape, rows, k)`: Hy4.1's output gate and output projection of a 64-head layer.
+    const DENSE_SHAPES: [(&str, usize, usize); 2] = [("gate", 16_384, 3072), ("out", 3072, 16_384)];
+    const DENSE_TYPES: [&str; 4] = ["q8_0", "q6k", "q5k", "q4k"];
+
+    /// A dense matrix against a few rows at once, by type: the engine's launch at each width (`eng_m<m>`: a site's
+    /// several-column gemv) and, for Q5_K, the entry that reads the matrix once for all of them (`once_m<m>`; the
+    /// engine's is the down over the matrix as one expert, a slot a column).
+    fn densecols(gpu: &Gpu, o: &Opts) -> Result<(), GateError> {
+        let stream = gpu.stream();
+        let (q8, sink) = (gpu.q8f32(), gpu.unlabelled_sink());
+        let kq = QuantSelKernels::load(gpu.context(), gpu.fault_word())?;
+        let sel = DeviceBuffer::<u32>::from_host(stream, &[0u32; FEW_COLS])?;
+        let (kq, sel) = (&kq, &sel);
+        for (shape, rows, k) in DENSE_SHAPES {
+            let n_sb = k / 256;
+            let host = fill_pattern_f32(FEW_COLS * k);
+            let x = DeviceBuffer::from_host(stream, &host)?;
+            let (mut by_m, mut by_col, mut cols) = (Vec::new(), Vec::new(), Vec::new());
+            for m in DENSE_MS {
+                let mut a = Q8Act::with_k(stream, m, k)?;
+                gpu.enqueue_quantize_q8_1(&x, &mut a)?;
+                by_m.push(a);
+            }
+            for c in 0..FEW_COLS {
+                let xc = DeviceBuffer::from_host(stream, &host[c * k..(c + 1) * k])?;
+                let mut a = Q8Act::with_k(stream, 1, k)?;
+                gpu.enqueue_quantize_q8_1(&xc, &mut a)?;
+                by_col.push(a);
+                cols.push(xc);
+            }
+            stream.synchronize()?;
+            let (x, by_m, by_col, cols) = (&x, &by_m, &by_col, &cols);
+            for ty in DENSE_TYPES {
+                let label = format!("dense_{ty}_{shape}");
+                if !o.keeps(&label) {
+                    continue;
+                }
+                let (planes, words, row_bytes) = match ty {
+                    "q8_0" => (q8_planes(gpu, rows, k)?, Vec::new(), k + 2 * (k / 32)),
+                    _ => {
+                        let (host, sb) = match ty {
+                            "q6k" => (q6k_words(rows, k), 210),
+                            "q5k" => (q5k_words(rows * 44 * n_sb, 0), 176),
+                            _ => (q4k_words(rows, k, 0), 144),
+                        };
+                        let ws = (0..copies((rows * sb * n_sb) as u64))
+                            .map(|_| DeviceTensor::upload(stream, &host, rows, sb * n_sb / 4))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        (Vec::new(), ws, sb * n_sb)
+                    }
+                };
+                let (planes, words) = (&planes, &words);
+                let launch = move |s: &CudaStream,
+                                   n: usize,
+                                   (m, act, x): (usize, &Q8Act, &DeviceBuffer<f32>),
+                                   once: bool,
+                                   y: &mut DeviceBuffer<f32>|
+                      -> Result<(), GpuError> {
+                    if ty == "q8_0" {
+                        let (qs, d) = &planes[n % planes.len()];
+                        if m == 1 {
+                            return q8.enqueue_q8_0_gemv(s, qs, d, x, 1, y);
+                        }
+                        let out = GemvOut::TokenMajor;
+                        let a = Q8_0GemvMcolArgs {
+                            qs,
+                            d,
+                            x,
+                            m,
+                            out,
+                            y,
+                        };
+                        return q8.enqueue_q8_0_gemv_mcol(s, a);
+                    }
+                    let w = &words[n % words.len()];
+                    match ty {
+                        "q6k" => gpu.enqueue_gemv_q6k_on(s, w, act, y),
+                        "q4k" => gpu.enqueue_gemv_q4k_on(s, w, act, y),
+                        _ if once => kq.enqueue_gemv_q5k_mcol(s, w, act, y),
+                        _ => {
+                            let d = SelDown {
+                                w,
+                                act,
+                                sel,
+                                n_slots: m,
+                                rows_per_expert: rows,
+                            };
+                            kq.enqueue_gemv_q5k_sel(s, &d, sink, y)
+                        }
+                    }
+                };
+                let layout = match ty {
+                    "q6k" | "q4k" => Layout::Chunked,
+                    _ => Layout::Col,
+                };
+                let mut cands: Vec<Cand<'_>> = Vec::new();
+                for (names, once) in [(DENSE_ENG, false), (DENSE_ONCE, true)] {
+                    if once && ty != "q5k" {
+                        continue;
+                    }
+                    for (i, m) in DENSE_MS.into_iter().enumerate() {
+                        let mut c = Cand::new(
+                            names[i],
+                            layout,
+                            Box::new(move |s, n, y| launch(s, n, (m, &by_m[i], x), once, y)),
+                        );
+                        c.cols = m;
+                        c.base = if i == 0 { "" } else { names[0] };
+                        cands.push(c);
+                    }
+                }
+                let oracle = few_oracle(rows, move |s, c, y| {
+                    launch(s, 0, (1, &by_col[c], &cols[c]), false, y)
+                });
+                let cfg = Cfg {
+                    label,
+                    family: "densecols",
+                    fields: format!("shape={shape} type={ty} rows={rows} k={k} ms=1,2,3,4,6,8"),
+                    rows,
+                    m: FEW_COLS,
+                    copies: planes.len().max(words.len()),
+                    bytes: (rows * row_bytes) as u64,
+                    rule: "-",
+                };
+                run_cfg_with(gpu, o, &cfg, &cands, Some(&oracle))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn run() -> Result<(), GateError> {
         let o = opts()?;
         let gpu = Gpu::new()?;
@@ -1345,6 +1748,8 @@ mod picks {
         q8(&gpu, &o, &g32)?;
         wide(&gpu, &o, &g32)?;
         fewrow(&gpu, &o)?;
+        moerun(&gpu, &o)?;
+        densecols(&gpu, &o)?;
         Ok(())
     }
 }

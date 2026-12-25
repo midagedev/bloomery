@@ -17,7 +17,7 @@
 //! The GGUF's fixture tier is a cut of the file itself (`tools/ref/glimmer-q4k-cut.py`): layers 0 to 3, the embedding and
 //! the head in the file's stored bytes. Layer l of the cut is layer l of the file, so these sets hold the cut's `embd_norm` and
 //! each kept layer's taps, and the body gate reads them as the cut's oracle on the GGUF route; the cut's `result_output` is the
-//! four-layer head's, which none of these 52-layer sets holds. The NVFP4 folder's cut is [`nvfp4::FX`]'s.
+//! four-layer head's, which none of these 52-layer sets holds. The host layers' gate reads them the same way on a cut of ten layers. The NVFP4 folder's cut is [`nvfp4::FX`]'s.
 
 pub mod nvfp4;
 
@@ -89,7 +89,7 @@ pub static LCPP: Family = Family {
     build: Some(Build::Is(LCPP_BUILD)),
     runs: Some(model),
     draft_runs: None,
-    consumers: &["gate-gpu-glimmer-body"],
+    consumers: &["gate-gpu-glimmer-body", "gate-gpu-glimmer-host"],
 };
 
 /// The architecture's families, in the order `refset-check` lists them: mainline's node dumps first ([`super::node_dumps`] answers

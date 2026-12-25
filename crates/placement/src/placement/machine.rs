@@ -670,6 +670,7 @@ fn requantizes(file: GgmlType, card: CardFormat) -> bool {
                 | CardFormat::Q8_0Planes
                 | CardFormat::Nvfp4Planes
                 | CardFormat::Mxfp8Planes
+                | CardFormat::Mxfp6Planes
                 | CardFormat::Fp8B128Planes
         )
 }
@@ -696,7 +697,9 @@ impl fmt::Display for Requantized {
 /// matrix is requantized to Q8_0 planes at load ([`gguf::requant`]): the hyper-connection
 /// kernels read Q8_0 planes and BF16 words, and Unsloth's `UD-IQ4_XS` Qwen4 file stores the
 /// trunk's `hc_*_up` as q6_K. Every other hyper-connection K-quant keeps the file's blocks (a
-/// program that reads none refuses it by its type pin).
+/// program that reads none refuses it by its type pin). An index pool's f32 projection is
+/// requantized to Q8_0 planes the same way: the pool kernels read those planes only, and
+/// llama.cpp's converter writes the two 128-wide projections of `hy_v4_flash` in f32.
 // PIN(2026-12-05): q6_K joined the hyper-connection role's requantized types, through
 // `CardFormat::holds`; derivation: the file's 80 q6_K `hc_*_up` (8192 rows of 256 values,
 // 1,720,320 B) hold 2,228,224 B as Q8_0 planes, the bytes of the file's own q8_0 `output_hc_up`.
@@ -707,6 +710,7 @@ pub fn card_format_of_role(ty: GgmlType, role: Role) -> Option<CardFormat> {
         (Role::HyperConnection, Some(CardFormat::KQuant)) if ty == GgmlType::Q6_K => {
             Some(CardFormat::Q8_0Planes)
         }
+        (Role::IndexPool, Some(CardFormat::F32)) => Some(CardFormat::Q8_0Planes),
         (_, f) => f,
     }
 }
@@ -779,7 +783,7 @@ pub enum Format {
 
 impl Format {
     /// Every format, at its rank ([`Format::rank`]).
-    const ALL: [Format; 13] = [
+    const ALL: [Format; 14] = [
         Format::Card(CardFormat::KQuant),
         Format::Card(CardFormat::Q5_0),
         Format::Card(CardFormat::Q5_1),
@@ -790,6 +794,7 @@ impl Format {
         Format::Card(CardFormat::Nvfp4Planes),
         Format::Card(CardFormat::Mxfp8Planes),
         Format::Card(CardFormat::Fp8B128Planes),
+        Format::Card(CardFormat::Mxfp6Planes),
         Format::HostFile,
         Format::NvmeFile,
         Format::Unused,
@@ -810,9 +815,10 @@ impl Format {
             Format::Card(CardFormat::Nvfp4Planes) => 7,
             Format::Card(CardFormat::Mxfp8Planes) => 8,
             Format::Card(CardFormat::Fp8B128Planes) => 9,
-            Format::HostFile => 10,
-            Format::NvmeFile => 11,
-            Format::Unused => 12,
+            Format::Card(CardFormat::Mxfp6Planes) => 10,
+            Format::HostFile => 11,
+            Format::NvmeFile => 12,
+            Format::Unused => 13,
         }
     }
 

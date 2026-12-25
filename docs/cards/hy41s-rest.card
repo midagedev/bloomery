@@ -1,0 +1,23 @@
+# Decomposition (2026-12-24, before the run). The 4,096-id prompt with flash_chunk reads 4,889..5,026 ms (hy41s-chunk.card, three servers).
+# Gone in this arm: the staging copies of the per-head rows and the query's rope launch (243 + 59 ms in the trace of one 7,676 ms prompt),
+# the route table's fills a chunk (~30 of 59), and one of the two readings of every expert's weights: the unit is 4,096 rows, its slots
+# 65,536, where it was 2 x 2,048. The gate, up and down stacks are ~2.35 GB a layer-pass read twice a walk [derived], 41 layers; at the
+# DRAM's 235 GB/s one reading less is up to 380 ms, less where the launch is bound by its instructions. The last is what the paper cannot fix.
+# Also gone: the attention's latent rows in f32 (flash_chunk stores the value product's columns itself: 36 window-layer equivalents x 4,096
+# rows x 64 heads x 512 f32, written once and read once, 38.7 GB, ~164 ms) and the output gate's (the gate's launch stores the output
+# projection's columns: 19.3 GB, ~82 ms). Sum: 578 ms certain in bytes, 0..380 more: 4,940 -> 4,362..3,982 ms; the floor allows a third
+# of the bytes to have been hidden under other work.
+kind: ab
+question: how much faster is Hy4.1-flash's 4,096-id prompt on GB10 without the staging copies and the f32 rows between two launches, and with the experts over one 4,096-row unit?
+term: prompt tok/s, 4,096 ids, warm engram rows, Hy4.1-flash Q4_K_M (the community file) whole on GB10, bloomery-serve: the present tree
+  over serve-chunk (flash_chunk with the copies)
+unit: %
+predict: +9..+24
+rounds: 3
+sd: 1.1 % the chunk arm's three warm 4,096-id prompts of hy41s-chunk.card (4,889, 5,026, 4,900 ms)
+condition: packed binaries, a fresh server an arm at a 65,536 context (15 GB stay free), order chunk rest rest chunk chunk rest, requests 2 and
+  3 of a server read, no other compute process on the card, no bench hold; run by plain ssh (spark-run.sh, the shared lock taken with flock
+  -s), its spark-box probe line printed before and after
+decide-in: keep both, next the gate and up of the experts in one launch
+decide-below: time the 2,048-row unit alone with the copies gone; keep the unit that reads less
+decide-above: keep both, and read the experts' launches in one trace before their next lever

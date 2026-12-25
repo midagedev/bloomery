@@ -346,7 +346,8 @@ pub fn qwen35_leg([gate, up, down]: [GgmlType; 3]) -> Option<LegSplit> {
 /// per-arm form choice, so it is `None`. A BF16 site
 /// reads the words only a load under `ModelTensors::bf16_words` keeps, which
 /// the qwen3moe files do not set, and is `None`. Its legacy shared-expert
-/// dispatch does not feed IQ4_XS sites either. The body's load and the
+/// dispatch does not feed IQ4_XS sites either, and no file of the family
+/// holds MXFP6. The body's load and the
 /// coverage census both read this, so a site the arena cannot feed is
 /// refused at load and listed together.
 #[must_use]
@@ -354,7 +355,7 @@ pub const fn qwen3moe_dense(ty: GgmlType) -> Option<SiteEntry> {
     let Some(entry) = kernels::dense(ty) else {
         return None;
     };
-    if let SiteEntry::Nvfp4 | SiteEntry::Bf16 | SiteEntry::Iq4xs = entry {
+    if let SiteEntry::Nvfp4 | SiteEntry::Bf16 | SiteEntry::Iq4xs | SiteEntry::Mxfp6 = entry {
         return None;
     }
     match entry.reads() {

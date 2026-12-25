@@ -33,6 +33,7 @@
 //! round-to-nearest intrinsic: the compiler contracts a plain `a·b + c` into a
 //! fused multiply-add.
 
+use crate::cores::l2_prefetch_block;
 use crate::elem::{RMS_THREADS, RMS_WARPS, rms_scale_checked, rms_warp_tree};
 use crate::{FaultSink, GpuError, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
@@ -58,7 +59,7 @@ const RED: usize = (MIX + 1) * RMS_WARPS;
 
 /// `1/(1 + e^(−v))`, the exponential in f64 rounded once.
 #[inline(always)]
-fn sigmoid_rn(v: f32) -> f32 {
+pub(crate) fn sigmoid_rn(v: f32) -> f32 {
     let e = f64::from(-v).exp() as f32;
     div_rn_f32(1.0, add_rn_f32(1.0, e))
 }
@@ -117,13 +118,133 @@ unsafe fn partial(
     }
 }
 
+/// Strides of a row (values `tid + j · RMS_THREADS`) one turn of [`partials`] loads before it uses
+/// any of them.
+const TURN: usize = 4;
+
+/// [`partial`] of every quantity of one token at once: for `r < ROWS` the dot of `w`'s row `r`
+/// with the token's flat streams, for `r == ROWS` their squares, each as `fma(a, b, acc)` over
+/// `i = tid, tid + RMS_THREADS, …` from 0, the warp butterfly and the warp's slot `r·RMS_WARPS +
+/// tid/32` of `red`.
+///
+/// The strides are the outer loop and the quantities the inner one: a turn issues the loads of
+/// [`TURN`] strides of every row (36 a thread at eight rows) before the first of them is used, so
+/// the block waits on `k / (TURN · RMS_THREADS)` trips to memory. A row at a time it waits on one
+/// a stride and row, 432 in a row at Hy4-flash's 12,288 values. Each quantity adds the same
+/// products in the same order either way, so its sum is the same bits.
+///
+/// # Safety
+///
+/// `xb + k <= x.len()`, `ROWS·k <= w.len()`, `ROWS` is [`HC`] or [`MIX`], `red` points at this
+/// block's [`RED`]-slot shared array, and every thread of the block calls this.
+#[inline(always)]
+unsafe fn partials<const ROWS: usize>(
+    x: &[f32],
+    w: &[f32],
+    xb: usize,
+    k: usize,
+    tid: usize,
+    red: *mut f32,
+) {
+    // Named scalars, never an array: an array indexed in a loop is placed in a local depot.
+    let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut a4, mut a5, mut a6, mut a7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut sq = 0.0f32;
+    // The value of the streams and the mix rows' weights at stride value `$i`; the rows past
+    // `ROWS` are zeros no quantity reads.
+    macro_rules! at {
+        ($i:expr) => {{
+            let i = $i;
+            // SAFETY: the callers below pass i < k, so xb + i < xb + k <= x.len() and r·k + i <
+            // ROWS·k <= w.len() for every r < ROWS by this function's contract.
+            unsafe {
+                let v = *x.get_unchecked(xb + i);
+                let lo = (
+                    *w.get_unchecked(i),
+                    *w.get_unchecked(k + i),
+                    *w.get_unchecked(2 * k + i),
+                    *w.get_unchecked(3 * k + i),
+                );
+                let hi = if ROWS > HC {
+                    (
+                        *w.get_unchecked(4 * k + i),
+                        *w.get_unchecked(5 * k + i),
+                        *w.get_unchecked(6 * k + i),
+                        *w.get_unchecked(7 * k + i),
+                    )
+                } else {
+                    (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                };
+                (v, lo, hi)
+            }
+        }};
+    }
+    macro_rules! add {
+        ($t:expr) => {{
+            let (v, lo, hi) = $t;
+            a0 = fma_rn_f32(lo.0, v, a0);
+            a1 = fma_rn_f32(lo.1, v, a1);
+            a2 = fma_rn_f32(lo.2, v, a2);
+            a3 = fma_rn_f32(lo.3, v, a3);
+            if ROWS > HC {
+                a4 = fma_rn_f32(hi.0, v, a4);
+                a5 = fma_rn_f32(hi.1, v, a5);
+                a6 = fma_rn_f32(hi.2, v, a6);
+                a7 = fma_rn_f32(hi.3, v, a7);
+            }
+            sq = fma_rn_f32(v, v, sq);
+        }};
+    }
+    let mut i = tid;
+    while i + (TURN - 1) * RMS_THREADS < k {
+        let t0 = at!(i);
+        let t1 = at!(i + RMS_THREADS);
+        let t2 = at!(i + 2 * RMS_THREADS);
+        let t3 = at!(i + 3 * RMS_THREADS);
+        add!(t0);
+        add!(t1);
+        add!(t2);
+        add!(t3);
+        i += TURN * RMS_THREADS;
+    }
+    while i < k {
+        let t = at!(i);
+        add!(t);
+        i += RMS_THREADS;
+    }
+    let (wi, lead) = (tid / 32, warp::lane_id() == 0);
+    macro_rules! put {
+        ($r:expr, $acc:expr) => {{
+            let p = warp::reduce_sum_f32($acc);
+            if lead {
+                // SAFETY: r·RMS_WARPS + tid/32 < (MIX + 1)·RMS_WARPS = RED; one lane per warp
+                // writes its own slot before the caller's barrier.
+                unsafe {
+                    *red.add($r * RMS_WARPS + wi) = p;
+                }
+            }
+        }};
+    }
+    put!(0, a0);
+    put!(1, a1);
+    put!(2, a2);
+    put!(3, a3);
+    if ROWS > HC {
+        put!(4, a4);
+        put!(5, a5);
+        put!(6, a6);
+        put!(7, a7);
+    }
+    put!(ROWS, sq);
+}
+
 /// The eight warp partials of quantity `r` in `rms_warp_tree`'s order.
 ///
 /// # Safety
 ///
 /// Every slot of `r` was written and published by a barrier.
 #[inline(always)]
-unsafe fn tree(red: *const f32, r: usize) -> f32 {
+pub(crate) unsafe fn tree(red: *const f32, r: usize) -> f32 {
     // SAFETY: r·RMS_WARPS + 7 < RED by this function's contract.
     let sums = unsafe {
         [
@@ -144,6 +265,7 @@ unsafe fn tree(red: *const f32, r: usize) -> f32 {
 /// pre entry, [`HC`] for the head): thread 0 leaves the gates in `gates`
 /// (`pre[HC]`, then `post[HC]` when `ROWS` is [`MIX`]), published by the
 /// barrier this function ends on. Every thread of the block calls this.
+/// `LOADS_FIRST` takes the dots by [`partials`] instead of a row at a time, the same bits.
 ///
 /// # Safety
 ///
@@ -155,7 +277,7 @@ unsafe fn tree(red: *const f32, r: usize) -> f32 {
     reason = "a kernel body's arguments and the shared arrays it declares (rust-quality R8)"
 )]
 #[inline(always)]
-unsafe fn gates_of<const ROWS: usize>(
+unsafe fn gates_of<const ROWS: usize, const LOADS_FIRST: bool>(
     x: &[f32],
     w: &[f32],
     scale: &[f32],
@@ -168,11 +290,17 @@ unsafe fn gates_of<const ROWS: usize>(
     red: *mut f32,
     gates: *mut f32,
 ) {
-    let mut r = 0;
-    while r <= ROWS {
-        // SAFETY: partial's contract, from this function's.
-        unsafe { partial(x, w, xb, k, ROWS, r, tid, red) };
-        r += 1;
+    const { assert!(TURN == 4 && (ROWS == HC || ROWS == MIX)) };
+    if LOADS_FIRST {
+        // SAFETY: partials' contract, from this function's.
+        unsafe { partials::<ROWS>(x, w, xb, k, tid, red) };
+    } else {
+        let mut r = 0;
+        while r <= ROWS {
+            // SAFETY: partial's contract, from this function's.
+            unsafe { partial(x, w, xb, k, ROWS, r, tid, red) };
+            r += 1;
+        }
     }
     thread::sync_threads();
     // SAFETY: every slot of the squares was written before the barrier above.
@@ -311,7 +439,100 @@ mod hc_ident_kernels {
         // scale.len() >= 2 and base.len() >= 8 by the launch contract; red
         // and gates are this block's, every thread arrives.
         unsafe {
-            gates_of::<MIX>(
+            gates_of::<MIX, false>(
+                x,
+                w,
+                scale,
+                base,
+                (eps_norm, eps_hc, magnitude),
+                t * k,
+                k,
+                tid,
+                fault,
+                red,
+                gates,
+            );
+        }
+        if tid < MIX {
+            // SAFETY: tid < MIX, t < m, so t·MIX + tid < m·8 <= mix.len(); the
+            // slot is this thread's alone; gates was published by the barrier
+            // `gates_of` ends on.
+            unsafe {
+                *mix.get_unchecked_mut(t * MIX + tid) = *gates.add(tid);
+            }
+        }
+        // SAFETY: t < m, so t·k + k <= x.len() and t·n + n <= y.len() by the
+        // launch contract; gates is published; row t of y is this block's.
+        unsafe { fold(x, t * k, n, tid, gates, &mut y, t * n) };
+    }
+
+    /// [`hc_ident_pre`] with the block asking L2 for the eight mix rows first
+    /// ([`l2_prefetch_block`]): one SM holds few of its own loads on their way to DRAM, and the
+    /// rows are 393 KB at Hy4-flash's 12,288 values. The same operands, outputs and bits; the
+    /// entry an integrated device launches, its dots loaded before they are used ([`partials`]).
+    ///
+    /// HC pre for token `t = blockIdx.x`: the gates (`mix[t·MIX ..]`, `pre`
+    /// then `post`) and the fold of the four streams into `y[t·n ..]`, by the
+    /// module's contract. `w` is `hc_fn` (eight rows of `4·n`), `scale` its
+    /// two scales (`pre`, `post`), `base` its eight offsets. The block guard
+    /// is uniform, so no barrier and no warp collective is skipped.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            x.len() >= m * 4 * n,
+            w.len() >= 8 * 4 * n,
+            scale.len() >= 2,
+            base.len() >= 8,
+            mix.len() >= m * 8,
+            y.len() >= m * n
+        )
+    )]
+    pub fn hc_ident_pre_prefetch(
+        x: &[f32],
+        w: &[f32],
+        scale: &[f32],
+        base: &[f32],
+        eps_norm: f32,
+        eps_hc: f32,
+        magnitude: f32,
+        n: u32,
+        m: u32,
+        fault: FaultSink,
+        mut mix: DisjointSlice<f32>,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut RED_S: SharedArray<f32, RED> = SharedArray::UNINIT;
+        static mut GATES: SharedArray<f32, MIX> = SharedArray::UNINIT;
+
+        let t = thread::blockIdx_x() as usize;
+        if t >= m as usize {
+            return;
+        }
+        let tid = thread::threadIdx_x() as usize;
+        let n = n as usize;
+        let k = HC * n;
+        // The rows' bytes are inside `w`: w.len() >= MIX·k by the launch contract.
+        l2_prefetch_block(w, 0, 4 * MIX * k, (tid, RMS_THREADS));
+        // SAFETY: RED_S and GATES are this block's own shared allocations,
+        // reached only through these pointers.
+        let (red, gates) = unsafe {
+            (
+                SharedArray::as_raw_mut_ptr(&raw mut RED_S),
+                SharedArray::as_raw_mut_ptr(&raw mut GATES),
+            )
+        };
+        // SAFETY: t < m, so t·k + k <= m·4n <= x.len(), MIX·k <= w.len(),
+        // scale.len() >= 2 and base.len() >= 8 by the launch contract; red
+        // and gates are this block's, every thread arrives.
+        unsafe {
+            gates_of::<MIX, true>(
                 x,
                 w,
                 scale,
@@ -393,7 +614,7 @@ mod hc_ident_kernels {
         // this block's, every thread arrives. The head has no post rows, so
         // the magnitude is never read.
         unsafe {
-            gates_of::<HC>(
+            gates_of::<HC, false>(
                 x,
                 w,
                 scale,
@@ -509,6 +730,9 @@ pub struct PostArgs<'a> {
 /// engine stream, so its launches order with the rest of the step and capture.
 pub struct HcIdentKernels {
     module: hc_ident_kernels::LoadedModule,
+    /// [`crate::row_prefetch`] of the context's device: the pre launches the twin that asks for its
+    /// mix rows.
+    row_prefetch: bool,
 }
 
 impl HcIdentKernels {
@@ -517,7 +741,10 @@ impl HcIdentKernels {
         // SAFETY: this crate owns the embedded device bundle produced for the
         // module above; the launchers check its launch contracts.
         let module = unsafe { crate::shared_module!(hc_ident_kernels, ctx)? };
-        Ok(HcIdentKernels { module })
+        Ok(HcIdentKernels {
+            module,
+            row_prefetch: crate::row_prefetch(ctx)?,
+        })
     }
 
     /// Enqueue HC pre over `a.m` tokens: the gates into `a.mix` and the fold
@@ -534,9 +761,28 @@ impl HcIdentKernels {
         need(WHAT, "y", a.y.len(), a.m * a.n)?;
         let m = launch_u32(WHAT, "m", a.m)?;
         let n = launch_u32(WHAT, "n", a.n)?;
-        let prep = self
-            .module
-            .prepare_hc_ident_pre(LaunchConfig1D::new(m, BLOCK, 0))?;
+        let cfg = LaunchConfig1D::new(m, BLOCK, 0);
+        if self.row_prefetch {
+            let prep = self.module.prepare_hc_ident_pre_prefetch(cfg)?;
+            self.module.hc_ident_pre_prefetch(
+                stream,
+                &prep,
+                a.x,
+                a.w,
+                a.scale,
+                a.base,
+                a.eps_norm,
+                a.eps_hc,
+                a.magnitude,
+                n,
+                m,
+                a.fault,
+                a.mix,
+                a.y,
+            )?;
+            return Ok(());
+        }
+        let prep = self.module.prepare_hc_ident_pre(cfg)?;
         self.module.hc_ident_pre(
             stream,
             &prep,
@@ -626,4 +872,80 @@ fn need(what: &'static str, name: &str, len: usize, want: usize) -> Result<(), G
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod prefetch_tests {
+    use super::{HC, HcIdentKernels, MIX, PreArgs};
+    use crate::Gpu;
+    use crate::span_test::Lcg;
+    use cuda_core::DeviceBuffer;
+
+    /// The mixes and folds of one token, and of a prompt's five, are the plain entry's bit for bit.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
+    fn hw_hc_ident_pre_prefetch_is_the_plain_entry_bit_for_bit() {
+        let gpu = Gpu::new().expect("card");
+        let stream = gpu.stream();
+        let load = |rows| HcIdentKernels {
+            row_prefetch: rows,
+            ..HcIdentKernels::load(gpu.context()).expect("module")
+        };
+        let (plain, twin) = (load(false), load(true));
+        let mut rng = Lcg(0x5eed_0005);
+        for (n, m) in [
+            (256usize, 1usize),
+            (1024, 1),
+            (3072, 1),
+            (256, 5),
+            (3072, 5),
+        ] {
+            let k = HC * n;
+            let mut fill = |len: usize, amp: f32| -> DeviceBuffer<f32> {
+                let v: Vec<f32> = (0..len)
+                    .map(|_| (rng.half_to_one_and_a_half() - 1.0) * amp)
+                    .collect();
+                DeviceBuffer::from_host(stream, &v).expect("upload")
+            };
+            let (x, w) = (fill(m * k, 2.0), fill(MIX * k, 0.05));
+            let (scale, base) = (fill(2, 1.0), fill(MIX, 1.0));
+            let run = |kernels: &HcIdentKernels| {
+                let host = |len| DeviceBuffer::from_host(stream, &vec![7.5f32; len]).expect("out");
+                let (mut mix, mut y) = (host(m * MIX), host(m * n));
+                kernels
+                    .enqueue_pre(
+                        stream,
+                        PreArgs {
+                            x: &x,
+                            w: &w,
+                            scale: &scale,
+                            base: &base,
+                            eps_norm: 1e-6,
+                            eps_hc: 0.05,
+                            magnitude: 2.0,
+                            n,
+                            m,
+                            mix: &mut mix,
+                            y: &mut y,
+                            fault: gpu.unlabelled_sink(),
+                        },
+                    )
+                    .expect("launch");
+                stream.synchronize().expect("sync");
+                let mut out = mix.to_host_vec(stream).expect("mix");
+                out.extend(y.to_host_vec(stream).expect("y"));
+                out.into_iter().map(f32::to_bits).collect::<Vec<u32>>()
+            };
+            let (a, b) = (run(&plain), run(&twin));
+            assert!(
+                gpu.take_fault().expect("fault word").is_none(),
+                "n={n} m={m}: a fault"
+            );
+            assert!(
+                a.iter().all(|&v| v != 7.5f32.to_bits()),
+                "n={n} m={m}: an output untouched"
+            );
+            assert!(a == b, "n={n} m={m}: the twin differs from the plain pre");
+        }
+    }
 }

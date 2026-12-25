@@ -29,17 +29,19 @@
 //! model then stands where it did (`refusal_clauses`): the position unmoved and the next step bit for bit the step of a run that
 //! never saw the refusal (`Body::poison_if_staged`; a refusal used to poison the position and end every later call until a reset).
 //!
-//! Two arms, each a load of its own with every clause above in the same bands. The first is the load a user gets: the
-//! delta-product matrices fitted to MXFP8 (`model_hf::arch::mistral5`), against taps whose reference multiplies by
-//! the values it rounded itself (`ref_mistral5_fit_*`). `fit_values` holds the two roundings together bit for bit: the digest of
-//! every fitted matrix's values, 21 of them. The second, its clauses named `stored_…`, keeps the folder's BF16 words
+//! Three arms, each a load of its own with every clause above, in the same bands but for the six-bit arm's own logit cosine
+//! (`SIX_BANDS`). The first holds the delta-product matrices fitted to MXFP8 (`model_hf::arch::mistral5`), against taps whose
+//! reference multiplies by the values it rounded itself (`ref_mistral5_fit_*`). `fit_values` holds the two roundings together bit for bit: the digest of
+//! every fitted matrix's values, 21 of them. The second, its clauses named `six_…`, is the load a user gets where the card's
+//! decode reads six-bit words: every dense matrix of a step and the head fitted to MXFP6, against `ref_mistral5_fit6_*`,
+//! whose digests hold them all. The third, `stored_…`, keeps the folder's BF16 words
 //! (`model_hf::arch::mistral5::Stored`) against the taps over them (`ref_mistral5_cut` and its variants).
 //!
 //! FAIL-first: the reference with one defect each (`ref_mistral5_fit_mut_*`, `ref_mistral5_mut_*`: one Householder step, the
 //! MXFP4 nibbles swapped, no retention, the shortcut read after the mixer) must turn a clause red, and so must a dropped state
 //! carry between calls (the GDP state zeroed between the prompt pass and the first step) and a draft's take-back that leaves the
-//! GDP state where the verify left it. One MXFP8 block under a scale one power too high in the reference (`ref_mistral5_fit_mut_scale`) must turn
-//! `fit_values` red for that matrix alone.
+//! GDP state where the verify left it. One block under a scale one power too high in the reference (`ref_mistral5_fit_mut_scale`,
+//! `ref_mistral5_fit6_mut_scale`) must turn `fit_values` red for that matrix alone.
 //!
 //! The argument `flash` runs another gate in the place of these arms: the Flash's shapes on a cut of its folder against the host
 //! forward (`shared/mistral5_flash.rs`; `just gate-gpu-mistral5-flash`).
@@ -167,6 +169,18 @@ mod gate {
         router_margin: 0.01,
         weight_max_abs: 0.033,
         forced_moe_l2: 0.088,
+    };
+
+    /// The six-bit arm's: [`BANDS`], its cosine apart.
+    /// PIN(2026-12-24): 1.5 times 1 - cosine 1.723e-3, the largest of the arm's 30 readings (RTX 5090, `ref_mistral5_fit6_cut`,
+    /// p300's pass 3 with routes forced; the free walk reads 1.719e-3 there and the other 28 at most 5.1e-4). The band before it
+    /// was 7.6e-4, [`BANDS`]' own. The row is the cause: its hidden row lies as near the reference's as under eight-bit words
+    /// (`l2` 2.157e-2 and 2.129e-2), and the reference over the eight-bit words against the one over the stored words, no card in
+    /// it, already parts by 1.49e-3 on that row and by at most 4.7e-4 on the others. The GDP state dropped before a step is red
+    /// at this band (`failfirst_dropped_carry_cosine`).
+    const SIX_BANDS: Bands = Bands {
+        cosine_min: 0.9974,
+        ..BANDS
     };
 
     /// Every row's routes of a pass, ids and weights, by the `E` sublayer that made them.
@@ -390,12 +404,11 @@ mod gate {
     /// Every clause of one arm's walk against the cut's taps.
     fn judge(
         ck: &mut Checks,
-        (prompt, arm): (&str, Arm),
+        (prompt, arm, b): (&str, Arm, &Bands),
         p: &Prompt,
         seen: &[Seen],
         tag: usize,
     ) -> Result<(), GateError> {
-        let b = &BANDS;
         let mut rows = (0usize, 0usize, 0usize, 0usize);
         for (k, s) in seen.iter().enumerate() {
             let at = format!("{prompt}_{arm:?}_pass{k}");
@@ -593,8 +606,10 @@ mod gate {
         acts_off: &'static str,
         /// Each mutant set with the measure it must turn red.
         mutants: [(&'static str, &'static str); 4],
-        /// The map fits its dense matrices, and the cut's set holds their digests.
-        fitted: bool,
+        /// Where the map fits its dense matrices, whose digests the cut's set holds: the set with one block of one of them
+        /// under a wrong scale.
+        fit_scale: Option<&'static str>,
+        bands: Bands,
     }
 
     const FITTED: Words = Words {
@@ -609,7 +624,27 @@ mod gate {
             (taps::MUT_NO_RETENTION, "resid_l2"),
             (taps::MUT_SHORTCUT_POST, "update_moe_l2"),
         ],
-        fitted: true,
+        fit_scale: Some(taps::MUT_FIT_SCALE),
+        bands: BANDS,
+    };
+
+    const SIX: Words = Words {
+        arm: "six_",
+        open: |dir, _| {
+            let ask = bloomery_gpu_gates::model_file::ask(Some(true));
+            folder::open_untokenized::<Checkpoint>(dir, ask)
+        },
+        cut: (&taps::SIX_TAPS, taps::SIX_CUT),
+        real: &taps::SIX_REAL,
+        acts_off: taps::SIX_ACTS_OFF,
+        mutants: [
+            (taps::SIX_MUT_GDP_STEPS1, "resid_l2"),
+            (taps::SIX_MUT_NIBBLE, "update_moe_l2"),
+            (taps::SIX_MUT_NO_RETENTION, "resid_l2"),
+            (taps::SIX_MUT_SHORTCUT_POST, "update_moe_l2"),
+        ],
+        fit_scale: Some(taps::SIX_MUT_FIT_SCALE),
+        bands: SIX_BANDS,
     };
 
     const STORED: Words = Words {
@@ -624,21 +659,26 @@ mod gate {
             (taps::STORED_MUT_NO_RETENTION, "resid_l2"),
             (taps::STORED_MUT_SHORTCUT_POST, "update_moe_l2"),
         ],
-        fitted: false,
+        fit_scale: None,
+        bands: BANDS,
     };
 
     /// The fitted matrices' values against the reference's digests, and against the mutant's: one block of block 0's query
     /// matrix under a wrong scale is that matrix's digest and no other's.
-    fn fit_clauses(ck: &mut Checks, opened: &OpenedHeader, set: &TapSet) -> Result<(), GateError> {
+    fn fit_clauses(
+        ck: &mut Checks,
+        opened: &OpenedHeader,
+        (family, set, mutant): (&Family, &TapSet, &str),
+    ) -> Result<(), GateError> {
         const MUTATED: &str = "layers.0.attention.wq.weight";
-        let (unlike, of) = unlike_fits(&opened.header, &opened.source, &set.prompt("p8")?)?;
+        let (unlike, of) = unlike_fits(&opened.source, &set.prompt("p8")?)?;
         ck.line(
             "fit_values",
             unlike.is_empty(),
-            &format!("{} of {of} fitted matrices hold the reference's own MXFP8 values, the others {unlike:?}", of - unlike.len()),
+            &format!("{} of {of} fitted matrices hold the reference's own rounding, the others {unlike:?}", of - unlike.len()),
         );
-        let mutant = TapSet::named(&taps::TAPS, taps::MUT_FIT_SCALE)?.prompt("p8")?;
-        let (unlike, _) = unlike_fits(&opened.header, &opened.source, &mutant)?;
+        let mutant = TapSet::named(family, mutant)?.prompt("p8")?;
+        let (unlike, _) = unlike_fits(&opened.source, &mutant)?;
         ck.line(
             "failfirst_fit_scale",
             unlike == [MUTATED],
@@ -649,7 +689,7 @@ mod gate {
 
     pub fn run() -> Result<(), GateError> {
         let failed = match std::env::args().nth(1).as_deref() {
-            None => run_words(&FITTED)? + run_words(&STORED)?,
+            None => run_words(&FITTED)? + run_words(&SIX)? + run_words(&STORED)?,
             Some("flash") => crate::mistral5_flash::run()?,
             Some(other) => {
                 return Err(format!("{NAME}: `{other}`: the one argument is `flash`").into());
@@ -671,8 +711,8 @@ mod gate {
             arm: words.arm,
             ..Checks::default()
         };
-        if words.fitted {
-            fit_clauses(&mut ck, &opened, &set)?;
+        if let Some(mutant) = words.fit_scale {
+            fit_clauses(&mut ck, &opened, (words.cut.0, &set, mutant))?;
         }
         let hp = Hparams::read(&opened.header).map_err(|e| format!("{NAME}: header: {e}"))?;
         let tag = hp
@@ -715,9 +755,15 @@ mod gate {
             let t = Instant::now();
             let free = walk(&mut model, CUT, (&ids, &fed), Arm::Free, &routes)?;
             println!("{prompt}: free walk in {:.2} s", t.elapsed().as_secs_f64());
-            judge(&mut ck, (prompt, Arm::Free), &p, &free, tag)?;
+            judge(&mut ck, (prompt, Arm::Free, &words.bands), &p, &free, tag)?;
             let forced = walk(&mut model, CUT, (&ids, &fed), Arm::Forced, &routes)?;
-            judge(&mut ck, (prompt, Arm::Forced), &p, &forced, tag)?;
+            judge(
+                &mut ck,
+                (prompt, Arm::Forced, &words.bands),
+                &p,
+                &forced,
+                tag,
+            )?;
             // The serving path: the prompt with no probe, the steps by the captured graph.
             model.reset()?;
             Body::prompt(&mut model, &ids)?;
@@ -847,6 +893,15 @@ mod gate {
             "failfirst_dropped_carry",
             resid > BANDS.resid_l2,
             &format!("the GDP state zeroed before step 1: resid_l2 {resid:.3e}@{sub} red"),
+        );
+        let cos = cosine(&dropped[1].logits, &p.f32s("pass1.logits")?);
+        ck.line(
+            "failfirst_dropped_carry_cosine",
+            cos < words.bands.cosine_min,
+            &format!(
+                "the same step's logits: cosine {cos:.6} red (at least {})",
+                words.bands.cosine_min
+            ),
         );
         ck.summary(t0.elapsed().as_secs_f64());
         Ok(ck.failed)

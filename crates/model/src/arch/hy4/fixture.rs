@@ -39,6 +39,10 @@
 //! [`BIAS_HALF_WIDTH`]), per element, so a body that broadcasts one value or skips one fails and
 //! the router's top-16 is not a set of ties.
 //!
+//! A Hy4.1-flash file of llama.cpp's converter as the source gives the cut in that file's form: the
+//! table IQ4_NL, the compressor's projections F32 (spreads of the matrix rule's σ,
+//! [`POOL_HALF_WIDTH`]), the rope sections, no next-token key. The layers and the widths are the same.
+//!
 //! The card budget is fixed, not planned: the architecture has no placement yet, so no plan of the
 //! written file chooses a cap; the recorded value keeps the whole fixture resident. No draft file
 //! and no r8 sidecar.
@@ -95,11 +99,22 @@ pub const SINK_HALF_WIDTH: f32 = 0.5;
 /// enough that it steers the pick, narrow enough that the sigmoid scores still decide it.
 pub const BIAS_HALF_WIDTH: f32 = 0.05;
 
+/// The half-width of the compressor's two projections where the source holds them in F32: uniform
+/// values of the matrix rule's σ, `√3 / √128`.
+pub const POOL_HALF_WIDTH: f32 = 0.153;
+
 /// The target file is `<STEM>-00001-of-00001.gguf`.
 pub const STEM: &str = "hy4-fixture";
 
 /// The real first shard `verify` opens when none is named: the profile's file.
 pub const DEFAULT_MODEL: &str = "/data/models/Hy4-flash-GGUF/Hy4-flash-Q4_K_M-00001-of-00002.gguf";
+
+/// The converted cut's file is `<CONVERTED_STEM>-00001-of-00001.gguf`.
+pub const CONVERTED_STEM: &str = "hy41-fixture";
+
+/// The converted file's first shard, `verify`'s source of that cut when none is named.
+pub const CONVERTED_MODEL: &str =
+    "/data/models/Hy4.1-flash-Xylolabs-GGUF/Hy4.1-flash-Q4_K_M-00001-of-00002.gguf";
 
 const ARCH: &str = super::ARCH;
 
@@ -169,6 +184,16 @@ pub fn spec() -> FixtureSpec {
     }
 }
 
+/// [`spec`] under a stem of its own ([`CONVERTED_STEM`]): the profile fixture cut from the header of a
+/// Hy4.1-flash file llama.cpp's converter wrote (`arch::registry::PROFILE_FIXTURES`).
+pub fn converted_spec() -> FixtureSpec {
+    FixtureSpec {
+        stem: CONVERTED_STEM,
+        default_source: || CONVERTED_MODEL.to_string(),
+        ..spec()
+    }
+}
+
 fn default_source() -> String {
     DEFAULT_MODEL.to_string()
 }
@@ -195,6 +220,7 @@ pub fn key_rule(suffix: &str) -> Option<KeyRule> {
         "attention.indexer.kpool",
         "attention.indexer.kpool_select_tail",
         "rope.dimension_count",
+        "rope.dimension_sections",
         "rope.freq_base",
         "rope.freq_base_swa",
         "expert_count",
@@ -261,12 +287,16 @@ pub fn const_value(leaf: &str) -> Option<f32> {
     RULES.iter().find(|(n, _)| *n == leaf).map(|&(_, v)| v)
 }
 
-/// The spread of an F32 tensor the family names: the attention sinks ([`SINK_HALF_WIDTH`]) and the
-/// router's selection bias ([`BIAS_HALF_WIDTH`]).
+/// The spread of an F32 tensor the family names: the attention sinks ([`SINK_HALF_WIDTH`]), the
+/// router's selection bias ([`BIAS_HALF_WIDTH`]) and a converted file's compressor projections
+/// ([`POOL_HALF_WIDTH`]).
 pub fn spread_value(leaf: &str) -> Option<f32> {
     match leaf {
         "attn_sinks.weight" => Some(SINK_HALF_WIDTH),
         "exp_probs_b.bias" => Some(BIAS_HALF_WIDTH),
+        "indexer_compressor_value.weight" | "indexer_compressor_gate.weight" => {
+            Some(POOL_HALF_WIDTH)
+        }
         _ => None,
     }
 }
@@ -288,10 +318,10 @@ impl Family for Hy4 {
     }
 
     /// The keys a [`KeyRule::Set`] rewrites, which the plan walks only if the source has them: a
-    /// source without one is a file whose header the fixture would not match.
+    /// source without one is a file whose header the fixture would not match. `nextn_predict_layers`
+    /// is not one: a converted file has no next-token block, and neither has its cut.
     fn required_keys(&self) -> &'static [&'static str] {
         &[
-            "nextn_predict_layers",
             "feed_forward_length",
             "attention.sliding_window",
             "attention.indexer.top_k",

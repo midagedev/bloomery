@@ -8,7 +8,7 @@
 //! met these paths with no test. This gate starts the shipped binary (`bloomery-serve`, built with the
 //! release's features and beside this binary) on the family's fixture (`ref_model_path`: GLM-5.3 or V4.1) and
 //! reads each server's stderr through the seat's own record kinds. One server runs at a time, each in its own
-//! directory under `--dir`, the card pick `BLOOMERY_CARD=both` (the recipe's), every lever unset but the
+//! directory under `--dir`, the card pick the recipe's (every card in view), every lever unset but the
 //! fixture tier's `BLOOMERY_CARD_BUDGET` (`bloomery_levers::at_main` refuses any other).
 //!
 //! - (s1) the plain start: `-m <fixture>` with the serving defaults, no `--model` word (the file's
@@ -17,9 +17,10 @@
 //!   printed, never asserted.
 //! - (s2) `--place a --mmproj <projector>`: the family's projector file (GLM: the pinned
 //!   `refset::arch::glm5next::vis::MMPROJ_BF16`; V4.1: the `# mmproj` line of the vision set the V4.1 image
-//!   gates read). With both cards in view the placement `a` leaves one card off the plan, so the tower sits
+//!   gates read). With two cards in view the placement `a` leaves one card off the plan, so the tower sits
 //!   there and no reserve enters the plan (`vision_seat::encoder_seat`): it loads whatever the fixture's
-//!   card budget leaves. The server prints exactly one `vision` record, and it is the record the tower's
+//!   card budget leaves. With one card the tower's bytes are a reserve of the stage card's plan, given up for a tower on
+//!   demand where the plan refuses it or, for the repo's own projector, loses card experts to it. The server prints exactly one `vision` record, and it is the record the tower's
 //!   own seat rule and card figure give (card, seat word, weights, scratch, the most image tokens one image
 //!   takes). One image chat sends `tools/ref/clefvis/images/free-448x448.png` (its sha256 checked) twice in one
 //!   user message: two `image_url` parts with a lone `.` text part between them, then the question. It is a
@@ -82,8 +83,8 @@
 //!
 //! - (s11) the resident bonus (`BLOOMERY_ROUTE_RESIDENT_BONUS`) of a seat that registers the `route bonus` record
 //!   (V4.1's), the fixture's plan holding some of its experts on the card and some on the host: (s1)'s plain start,
-//!   every lever unset, prints one `route bonus` record, `lambda=0.100 why=default`, and its decode step's graph holds
-//!   one launch more per routed layer than a start under `BLOOMERY_ROUTE_RESIDENT_BONUS=0` (which prints no `route
+//!   every lever unset, prints one `route bonus` record, the family's bonus (`S11_BONUS`) `why=default`, and its decode
+//!   step's graph holds one launch more per routed layer than a start under `BLOOMERY_ROUTE_RESIDENT_BONUS=0` (which prints no `route
 //!   bonus` record); a start under `BLOOMERY_DRAFT=lookup` listens and prints `lambda=0.000 why=draft` (a draft's
 //!   verify rows pick without the bonus, so an unset one is not applied beside it); a start with no card budget (the
 //!   card holds every expert, so no layer keeps only some) prints `lambda=0.000 why=no_hot_subset`; a bonus set
@@ -216,6 +217,18 @@ impl Family {
         }
     }
 
+    /// Why the start `tag` runs its tower on demand on a box with one card; `None` where the tower keeps
+    /// its reserve (`vision_seat::kept`). A projector named by flag (s2) keeps it unless the plan refuses
+    /// it, one the repo brought (s3) only where it costs the plan nothing. Beside the fixture's card
+    /// budget the GLM tower's 3.0 GiB are refused, and V4.1's 1.2 GiB cost card experts.
+    fn on_demand_why(self, tag: &str) -> Option<&'static str> {
+        match (self, tag) {
+            (Family::Glm, _) => Some("plan-refused"),
+            (Family::Ds41, "s2") => None,
+            (Family::Ds41, _) => Some("plan-cost"),
+        }
+    }
+
     /// The `--hf` repo the cache stands for.
     fn repo(self) -> &'static str {
         match self {
@@ -271,9 +284,10 @@ struct Images {
     file: PathBuf,
     proj: Projector,
     png: Vec<u8>,
-    /// Where the seat rule puts the tower under `--place a` with both cards in view, read before any
-    /// server holds a card.
+    /// Where the seat rule puts the tower under `--place a`, read before any server holds a card.
     seat: EncoderSeat,
+    /// Whether a card is in view that the placement `a` leaves off its plan.
+    spare_card: bool,
     /// The positions the projector's own preparation gives the image's placeholder.
     span: usize,
     /// The id the placeholder is.
@@ -309,6 +323,7 @@ fn open_images(family: Family) -> Result<Images, GateError> {
     }
     let proj = Projector::open(&file, &Flags::default(), &[family.projector_type()])?;
     let seat = vision_seat::encoder_seat(Place::A, proj.card.total())?;
+    let spare_card = bloomery_gpu::census()?.len() > 1;
     let png = read_image()?;
     let span = proj.media.prepare(&vision::Rgb8::from_png(&png)?)?.span_len;
     let token = proj
@@ -320,6 +335,7 @@ fn open_images(family: Family) -> Result<Images, GateError> {
         proj,
         png,
         seat,
+        spare_card,
         span,
         token,
     })
@@ -1209,9 +1225,11 @@ impl Gate {
             "s11: plain start: route bonus {default:?}, graph nodes {}",
             nodes(&plain)?
         );
+        // PIN(2026-12-24): the family's unset bonus on one card over the host is 0.3; it was 0.1.
+        const S11_BONUS: f64 = 0.3;
         ok &= check(
-            "s11_unset_with_a_hot_subset_runs_the_bonus_at_0_1",
-            matches!(default.as_slice(), [(l, w)] if (l - 0.1).abs() < 1e-9 && w == "default"),
+            "s11_unset_with_a_hot_subset_runs_the_family_bonus",
+            matches!(default.as_slice(), [(l, w)] if (l - S11_BONUS).abs() < 1e-9 && w == "default"),
         );
         let zero = record::Log::of(
             &self.log_under("s11_zero", (&[(ROUTE_RESIDENT_BONUS, "0")], &[]))?,
@@ -1428,7 +1446,7 @@ impl Gate {
         ok &= check(&format!("{tag}_one_vision_record"), records.len() == 1);
         if let [rec] = records.as_slice() {
             println!("{tag}: {}", rec.line());
-            ok &= self.tower_checks(tag, rec, im)?;
+            ok &= self.tower_checks(tag, rec, im, &std::fs::read_to_string(&up.err)?)?;
         }
         let messages = image_messages(&im.png, IMAGES);
         let ids = rendered(&url, messages.clone())?;
@@ -1459,20 +1477,50 @@ impl Gate {
         Ok(ok)
     }
 
-    /// The tower's seat and bytes: both cards in view and the placement `a` leave the tower off the
-    /// plan, and the `vision` record is the one the seat rule and the projector's card figure give.
-    fn tower_checks(&self, tag: &str, rec: &Fields, im: &Images) -> Result<bool, GateError> {
+    /// The tower's seat and bytes, by the cards in view. With a card off the plan of the placement `a`
+    /// the tower sits there, and the `vision` record is the one the seat rule and the projector's card
+    /// figure give. With one card the seat is a reserve of the stage card, kept or given up for the
+    /// reason [`Family::on_demand_why`] names, which the server's `log` states.
+    fn tower_checks(
+        &self,
+        tag: &str,
+        rec: &Fields,
+        im: &Images,
+        log: &str,
+    ) -> Result<bool, GateError> {
         let want = &im.seat;
+        let (rule, why) = if im.spare_card {
+            ("off-plan", None)
+        } else {
+            ("stage-reserve", self.family.on_demand_why(tag))
+        };
         let mut ok = check(
-            &format!("{tag}_tower_sits_off_plan"),
-            want.word() == "off-plan",
+            &format!("{tag}_tower_seat_is_the_cards_in_view"),
+            want.word() == rule,
         );
+        let said: Vec<&str> = log
+            .lines()
+            .filter(|l| l.starts_with("vision: auto-selected on-demand"))
+            .collect();
+        ok &= check(
+            &format!("{tag}_the_server_says_why_the_tower_gave_up_its_reserve"),
+            match why {
+                Some(why) => {
+                    matches!(said.as_slice(), [l] if l.contains(&format!("stage-reserve caused {why};")))
+                }
+                None => said.is_empty(),
+            },
+        );
+        let (seat, weights, scratch) = match why {
+            Some(_) => ("on-demand", 0, 0),
+            None => (want.word(), im.proj.card.weights, im.proj.card.scratch),
+        };
         ok &= check(
             &format!("{tag}_vision_record_is_the_towers"),
             rec.word("card")? == want.name.replace(' ', "_")
-                && rec.word("seat")? == want.word()
-                && rec.u64("weights")? == im.proj.card.weights
-                && rec.u64("scratch")? == im.proj.card.scratch
+                && rec.word("seat")? == seat
+                && rec.u64("weights")? == weights
+                && rec.u64("scratch")? == scratch
                 && rec.u64("cap")? == u64::try_from(im.proj.cap)?,
         );
         Ok(ok)

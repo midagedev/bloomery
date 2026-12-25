@@ -40,6 +40,7 @@ pub mod host_stats;
 #[cfg(feature = "hy4")]
 #[path = "arch/hy4_pass.rs"]
 pub mod hy4_pass;
+pub mod hy4_rows;
 pub mod ik_norm;
 pub mod ik_q8_2;
 pub mod image_plan;
@@ -926,6 +927,40 @@ pub fn no_local_depot(entries: &[&str]) -> Result<bool, GateError> {
             ),
         ))
     })
+}
+
+/// Every pair of entries `X` and `X_prefetch` in this executable's PTX: the twin asks L2 for lines
+/// (`prefetch.global`) and `X`, which a discrete card launches, asks for none. The two give the same
+/// bits, so an exchanged pair changes the time alone and no output check sees it. Prints one line a
+/// pair. A twin with no plain entry fails, and so does a name of `must` with no pair.
+pub fn prefetch_only_in_twins(must: &[&str]) -> Result<bool, GateError> {
+    let bundles = ptx::current_exe_bundles()?;
+    let modules = ptx::modules(&bundles)?;
+    let asks = |name: &str| ptx::body(&modules, name).map(|b| ptx::count(b, b"prefetch.global"));
+    let twins = ptx::entries(&modules);
+    let pairs: Vec<&str> = twins
+        .iter()
+        .filter_map(|e| e.strip_suffix("_prefetch"))
+        .collect();
+    let mut ok = true;
+    for &name in &pairs {
+        let (plain, twin) = (asks(name), asks(&format!("{name}_prefetch")));
+        let pass = plain == Some(0) && twin.is_some_and(|n| n > 0);
+        println!(
+            "prefetch kernel={name} asks={} twin_asks={} {}",
+            plain.map_or("no such entry".to_owned(), |n| n.to_string()),
+            twin.unwrap_or(0),
+            verdict(pass)
+        );
+        ok &= pass;
+    }
+    for &name in must {
+        if !pairs.contains(&name) {
+            println!("prefetch kernel={name} has no twin here {}", verdict(false));
+            ok = false;
+        }
+    }
+    Ok(ok)
 }
 
 /// Replace the `N` bytes at byte `at_bytes` of `buf` with `new` and return

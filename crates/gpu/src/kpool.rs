@@ -134,6 +134,23 @@ pub fn blocks_for(pools: usize) -> usize {
     pools.div_ceil(TILE_POOLS * SCORE_WARPS).max(1)
 }
 
+/// Tiles a warp of a forced-tail score block walks when the launch's rows fill the card: a block
+/// stages its row's query once, whatever its tiles.
+const TAIL_TILES: usize = 4;
+/// Rows from which they do: with one block a row, more blocks than a card's SMs run at once.
+const TAIL_ROWS: usize = 128;
+
+/// The blocks a row of the forced-tail score pass over `tokens` rows of at most `keys` live keys:
+/// one tile a warp for a few rows, [`TAIL_TILES`] from [`TAIL_ROWS`] up.
+fn tail_blocks(tokens: usize, keys: usize) -> usize {
+    let blocks = blocks_for(pools_for(keys));
+    if tokens < TAIL_ROWS {
+        blocks
+    } else {
+        blocks.div_ceil(TAIL_TILES)
+    }
+}
+
 /// `x` where it is above zero, `+0` elsewhere (NaN included).
 #[inline(always)]
 fn relu(x: f32) -> f32 {
@@ -690,7 +707,9 @@ pub struct ScoreArgs<'a> {
 /// head count a launch fact (`q` `[heads·DIM × tokens]`, `w` `[heads ×
 /// tokens]`) and the layer's rope table (`ctx` rows of [`ROT`] f32, row `p`
 /// the position `p`'s `[cos_0, sin_0, …]`), from which a row of live count
-/// `c` turns its query by row `c − 1`.
+/// `c` turns its query by row `c − 1`. `keys` is the most live keys any row has as far as the host
+/// knows, at most `ctx`: the launch's grid grows with it and not with the context. It chooses the
+/// blocks alone; a row past it is still scored whole.
 pub struct TailScoreArgs<'a> {
     pub q: &'a DeviceBuffer<f32>,
     pub w: &'a DeviceBuffer<f32>,
@@ -700,6 +719,7 @@ pub struct TailScoreArgs<'a> {
     pub heads: usize,
     pub tokens: usize,
     pub ctx: usize,
+    pub keys: usize,
     pub kept: usize,
     pub scale: f32,
     pub fault: FaultSink,
@@ -791,15 +811,22 @@ impl KpoolKernels {
         let what = "kpool::enqueue_score_tail";
         let pools = pools_for(a.ctx);
         let heads_ok = a.heads >= 8 && a.heads <= MAX_HEADS && a.heads.is_multiple_of(8);
-        if a.tokens == 0 || a.kept == 0 || a.ctx == 0 || !heads_ok || a.pooled.cols() != DIM {
+        if a.tokens == 0
+            || a.kept == 0
+            || a.ctx == 0
+            || a.keys == 0
+            || !heads_ok
+            || a.pooled.cols() != DIM
+        {
             return Err(GpuError::shape(
                 what,
                 format!(
-                    "need tokens, kept and ctx >= 1, heads a multiple of 8 in 8..={MAX_HEADS} and \
-                     a {DIM}-wide plane; got tokens={} kept={} ctx={} heads={} plane {}x{}",
+                    "need tokens, kept, ctx and keys >= 1, heads a multiple of 8 in 8..={MAX_HEADS} and \
+                     a {DIM}-wide plane; got tokens={} kept={} ctx={} keys={} heads={} plane {}x{}",
                     a.tokens,
                     a.kept,
                     a.ctx,
+                    a.keys,
                     a.heads,
                     a.pooled.rows(),
                     a.pooled.cols()
@@ -817,7 +844,7 @@ impl KpoolKernels {
                 ("scores", a.scores.len(), a.tokens * pools),
             ],
         )?;
-        let blocks = blocks_for(pools);
+        let blocks = tail_blocks(a.tokens, a.keys.min(a.ctx));
         let grid = launch_u32(what, "grid", blocks * a.tokens)?;
         let prep =
             self.module
@@ -857,6 +884,15 @@ mod tests {
         for pools in 1..5000 {
             assert!(blocks_for(pools) * SCORE_WARPS * TILE_POOLS >= pools);
         }
+    }
+
+    #[test]
+    fn the_forced_tails_grid_grows_with_the_keys() {
+        // One row at 4,096 keys: 1,024 pools, a tile a warp. A chunk walks four tiles a warp.
+        assert_eq!(tail_blocks(1, 4_096), 8);
+        assert_eq!(tail_blocks(256, 4_096), 2);
+        assert_eq!(tail_blocks(256, 262_144), 128);
+        assert_eq!(tail_blocks(256, 1), 1);
     }
 
     #[test]

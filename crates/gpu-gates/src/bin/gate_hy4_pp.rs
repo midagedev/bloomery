@@ -25,6 +25,10 @@
 //! - `forced_ffn_is_decode`: each layer's feed-forward block run alone by the decode chain on the
 //!   batch's own normed row (`ffn_norm`) of every position gives the batch's output within
 //!   [`FFN_BAND`], and a routed layer's picks are the batch's for every row.
+//! - `forced_engram_is_decode`: the decode chain steps the same ids, then runs each engram site
+//!   alone, over the rows its last step gathered, on the batch's own input streams of the last row:
+//!   the batch's output within [`ENGRAM_BAND`]. A site given another site's or another row's table
+//!   rows moves it; no other clause reads what the batch gathered.
 //! - `stores_are_read_by_decode`: after the batch walks a prompt, each layer's attention at the next
 //!   position run by the decode chain over the stores the batch left (the window ring, the cache,
 //!   the index ring, the pooled keys) against the same attention over stores the decode chain
@@ -37,21 +41,29 @@
 //!   stores read through [`CONT_STEPS`] decode steps fed the same ids, each logits row within the
 //!   band. This reads every store the batch writes (the cache rows, the index ring, the pooled
 //!   keys, the window ring, the engram history, the position). It runs on the five sets and on a
-//!   prompt of [`LONG`] ids (the index ring of 259 rows and the window ring wrap, a call of several
+//!   prompt of [`LONG`] ids (the index ring of 1,027 rows and the window ring wrap, a call of several
 //!   walks).
+//! - `turns_are_the_chain`: a walk without taps ends each sub-layer in one launch with the next
+//!   one's start; its logits after the prompt and after the ids decoded from its stores are the
+//!   separate launches' bit for bit, and it counts the turns the layers' kinds give.
 //! - `chunking_is_invariant`: the same prompt through a batch whose walks, attention chunks and
 //!   feed-forward units are a few rows each gives the large geometry's logits and continuation
 //!   within [`CHUNK_BAND`]: on set `e`, on the long prompt and on a prompt of [`BIG`] ids at the
-//!   released geometry (4,096 rows a walk, 2,560 a feed-forward unit).
+//!   released geometry (4,096 rows a walk and a feed-forward unit).
+//!
+//! These run twice, a chunk's attention as the decode step's segment launches and as whole rows
+//! ([`ATTENTIONS`], `BLOOMERY_PROMPT_ATTENTION`'s words).
+//!
 //! - `refusals_are_named`: a geometry the kernels cannot hold, a prompt of no id and a prompt past
 //!   the context end by name, and the model keeps decoding after the last one.
 //!
 //! The placed pass (`bloomery_gpu_hy4::prompt_placed`: a placed load's prompt as passes of up to 512
 //! rows over the host tier's batch port) is held on the same file with the gate card's budget
-//! planned to half the experts, so every routed layer has a host share (`placed_load::levers`):
+//! planned to half the experts, so every routed layer has a host share (`placed_load::levers`), each
+//! clause in both of [`ATTENTIONS`], a load a word:
 //!
-//! - `placed_attention_is_decode` and `placed_ffn_is_decode`: the five sets through the placed
-//!   pass, each layer's attention and feed-forward block run alone by the whole-card decode chain on
+//! - `placed_attention_is_decode`, `placed_ffn_is_decode` and `placed_engram_is_decode`: the five sets
+//!   through the placed pass, each layer's attention, feed-forward block and engram site run alone by the whole-card decode chain on
 //!   the pass's own rows, within [`ATTN_BAND`] and [`FFN_BAND`] with the router's picks the pass's:
 //!   a hosted layer's block is the card's slots and the host's sum added, so a back that leaves the
 //!   host's sum out moves every hosted layer's output far past the band.
@@ -86,6 +98,18 @@
 //!   expert's rows the card's sum leaves out move every streamed layer far past the band.
 //!   FAIL-first (box), the call's stream never opened (`.mutants/hy4r5s-stream-begin-skipped.patch`):
 //!   `streamed` 0, red.
+//! - `placed_pass_beside_bare_layers`: a card budget under which the plan leaves some routed layers
+//!   with card experts and some with none (a small card, a long context): the load makes its pass,
+//!   and set `e`'s walk passes the two forced halves, then [`CONT_STEPS`] steps. FAIL-first: without
+//!   the survey's skip of a layer with no stack on the card, the load is refused.
+//! - `placed_pass_attends_by_its_word`: the two words' loads make different bytes of rows, since only
+//!   the segment launches keep partials. Without it a word that never reached the pass would walk one
+//!   attention twice and pass every clause above.
+//! - `whole_pass_is_the_narrow_one`: a load whose card holds every routed expert walks
+//!   [`WHOLE_IDS`] ids in units of [`WHOLE_SHAPE`], and its logits and [`CONT_STEPS`] fed steps are
+//!   those of the same load in units of the host union's columns within [`CHUNK_BAND`], in both of
+//!   [`ATTENTIONS`], each pass's row buffers the bytes the plan counts for its word; a plan and
+//!   a load that leave experts on the host refuse the wide unit by name.
 //!
 //! The prompt sets only supply ids: the vendor's dumps are not read as an oracle here. The fixture
 //! tier only: the released file (124 GB) does not fit one card and this gate opens the whole-card
@@ -93,7 +117,12 @@
 
 #[cfg(feature = "hy4")]
 fn main() -> std::process::ExitCode {
-    bloomery_gpu_gates::exit_with("gate_hy4_pp", gate::run())
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let run = match args.first().map(String::as_str) {
+        Some("--lab") => gate::lab(&args[1..]),
+        _ => gate::run(),
+    };
+    bloomery_gpu_gates::exit_with("gate_hy4_pp", run)
 }
 
 #[cfg(feature = "hy4")]
@@ -128,15 +157,22 @@ mod gate {
     use crate::placed_load::{self, CTX as PLACED_CTX, HOST_CFG};
     use crate::residency_clauses;
     use bloomery_gpu::host::served::TierBody;
+    use bloomery_gpu::host::swap::Residency;
     use bloomery_gpu::host::xstream::{Costs, XLayer, XMode, XReport, XStreamBody};
     use bloomery_gpu::latent::POOL;
     use bloomery_gpu::{Gpu, GpuModel};
-    use bloomery_gpu_gates::hy4_pass;
     use bloomery_gpu_gates::rel::rel;
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
     use bloomery_gpu_gates::{GateError, RefManifest, checks_failed, open_split, verdict};
-    use bloomery_gpu_hy4::batch::{Cfg, Prompt, Q_MAX, WalkTaps, stage_width};
-    use bloomery_gpu_hy4::{Body, PASS_ROWS, PassShape, TAP_STAGES, prompt, prompt_placed};
+    use bloomery_gpu_gates::{hy4_pass, hy4_rows};
+    use bloomery_gpu_hy4::batch::{
+        Cfg, HeldAttention, KeyRows, Prompt, Q_MAX, WalkTaps, stage_width,
+    };
+    use bloomery_gpu_hy4::{
+        Body, PASS_ROWS, PassShape, SHAPES, TAP_STAGES, WHOLE_SHAPE, pass_terms, prompt,
+        prompt_placed,
+    };
+    use bloomery_levers::PromptAttention;
     use model::arch::Arch;
     use model::arch::hy4::place::PlanInputs;
     use model::placement::workstation;
@@ -163,14 +199,16 @@ mod gate {
     /// The pools the fixture's selector keeps beside the open one: top-k 64 rows over pools of 4.
     const KEPT: usize = 15;
 
-    /// The ids of the long prompt: set `e` repeated, past the index ring (259 rows) and many
+    /// The ids of the long prompt: set `e` repeated, past the index ring (1,027 rows) and many
     /// windows of 64.
-    const LONG: usize = 300;
-    /// The ids of the big prompt: two walks of the released geometry (4,096 rows, then 104), and
-    /// two feed-forward units in the first (2,560 rows, then 1,536).
+    const LONG: usize = 1_100;
+    /// The ids of the big prompt: two walks of the released geometry (4,096 rows, then 104), the
+    /// first's experts over a full route table.
     const BIG: usize = 4200;
     /// The ids of the placed pass's census prompt: three walks of the pass's rows (512, 512, 76).
     const PLACED_IDS: usize = 1_100;
+    /// The card-whole pass's ids: one walk of [`WHOLE_SHAPE`], short of its unit.
+    const WHOLE_IDS: usize = 3_000;
     /// The streaming clause's walks: four units of a quarter of the pass's rows, so a walk of the
     /// fronts order holds four units in flight and its last is short.
     const STREAM_SHAPE: PassShape = PassShape::walk(PASS_ROWS / 4, 4);
@@ -190,6 +228,9 @@ mod gate {
     /// Positions of every store: the big prompt and the continuation.
     const CTX: usize = BIG + 64;
 
+    /// Both ways a chunk attends, the lever's words in its order.
+    const ATTENTIONS: [PromptAttention; 2] = [PromptAttention::Segments, PromptAttention::Rows];
+
     /// The rows the tapped batch holds: the long prompt in one walk.
     const TAP_ROWS: usize = LONG;
 
@@ -198,6 +239,16 @@ mod gate {
         cap: 1,
         q_rows: 1,
         ffn_rows: 1,
+        attention: PromptAttention::Segments,
+    };
+
+    /// The geometry of `turns_are_the_chain`: [`LONG`] rows in one feed-forward unit and nine
+    /// attention chunks, the last of them short.
+    const TURNS: Cfg = Cfg {
+        cap: TAP_ROWS,
+        q_rows: 128,
+        ffn_rows: Cfg::PROMPT.ffn_rows,
+        attention: PromptAttention::Segments,
     };
 
     /// The small geometry of `chunking_is_invariant`: walks of 40 rows, attention chunks of 16 and
@@ -206,6 +257,7 @@ mod gate {
         cap: 40,
         q_rows: 16,
         ffn_rows: 24,
+        attention: PromptAttention::Segments,
     };
 
     /// A layer's attention run alone by the decode chain over the batch's rows, against the batch's
@@ -213,6 +265,12 @@ mod gate {
     /// the same rounding.
     /// PIN(2026-11-19): 1.5 x the worst measured, 1.18e-2 over five sets and five layers.
     const ATTN_BAND: f64 = 1.8e-2;
+
+    /// An engram site run alone by the decode chain on the batch's streams, against the batch's
+    /// output, relative L2 of a row's four streams: one projection's activation rounding.
+    /// PIN(2026-12-24): 1.5 x the worst measured, 2.67e-3 over two sites, five sets and the
+    /// forced, placed, streamed and bare walks.
+    const ENGRAM_BAND: f64 = 4.0e-3;
 
     /// A layer's attention at the position after the prompt, over the batch's stores, against the
     /// decode chain's over stores it built from the same rows, relative L2: the cache rows carry
@@ -378,9 +436,50 @@ mod gate {
     /// model it is given is the whole-card one, whose decode chain the clause runs each block on.
     type TapSource<'a> = dyn FnMut(&mut GpuModel<Body>, &[u32]) -> Result<WalkTaps, GateError> + 'a;
 
-    /// Clauses `{kind}_attention_is_decode` and `{kind}_ffn_is_decode` of set `name`: a walk (`source`:
-    /// the whole-card batch for `forced`, the placed pass for `placed`) runs `ids`, then the
-    /// whole-card model's decode chain runs each block alone on the walk's inputs.
+    /// Clause `{kind}_engram_is_decode` of set `name`: the whole-card model decodes `ids`, then runs
+    /// every engram site alone, over the rows its last step gathered from the table, on the walk's
+    /// input streams of the last row.
+    fn engram_is_decode(
+        m: &mut GpuModel<Body>,
+        name: &str,
+        ids: &[u32],
+        (kind, taps): (&str, &WalkTaps),
+    ) -> Result<bool, GateError> {
+        let sites: Vec<usize> = (0..KINDS.len()).filter(|&l| KINDS[l].1).collect();
+        let (input, out) = (slot("l_out"), slot("engram_out"));
+        let hidden = m.body(NAME)?.hidden();
+        m.reset()?;
+        for &id in ids {
+            m.step(&[id])?;
+        }
+        let last = ids.len() - 1;
+        let (gpu, w, body) = m.body_parts(NAME)?;
+        let worst = sites
+            .iter()
+            .map(|&l| {
+                let got = body.engram_alone(gpu, w, l, row(taps, (l - 1, input), last, hidden))?;
+                Ok(rel(&got, row(taps, (l, out), last, hidden)))
+            })
+            .collect::<Result<Vec<f64>, GateError>>()?;
+        let pass = !sites.is_empty() && worst.iter().all(|&r| r <= ENGRAM_BAND);
+        let cells: Vec<String> = sites
+            .iter()
+            .zip(&worst)
+            .map(|(l, r)| format!("{l}={r:.2e}"))
+            .collect();
+        println!(
+            "{kind}_engram_is_decode set={name} rows={} engram_out_rel=[{}] band={ENGRAM_BAND:.1e} {}",
+            ids.len(),
+            cells.join(" "),
+            verdict(pass)
+        );
+        Ok(pass)
+    }
+
+    /// Clauses `{kind}_attention_is_decode`, `{kind}_ffn_is_decode` and
+    /// `{kind}_engram_is_decode` of set `name`: a walk (`source`: the whole-card batch for `forced`,
+    /// the placed pass for `placed`) runs `ids`, then the whole-card model's decode chain runs each
+    /// block alone on the walk's inputs.
     fn forced_is_decode(
         m: &mut GpuModel<Body>,
         name: &str,
@@ -395,11 +494,16 @@ mod gate {
             &format!("{kind}_ffn_is_decode set={name}"),
             Tag::SelfConsistency,
         )?;
-        if !attn && !ffn {
+        let engram = tier::run_clause(
+            &format!("{kind}_engram_is_decode set={name}"),
+            Tag::SelfConsistency,
+        )?;
+        if !attn && !ffn && !engram {
             return Ok(true);
         }
         let t = ids.len();
         let taps = source(m, ids)?;
+        let sites_ok = !engram || engram_is_decode(m, name, ids, (kind, &taps))?;
         let hidden = m.body(NAME)?.hidden();
         let (gpu, w, body) = m.body_parts(NAME)?;
         let mut ok = true;
@@ -462,7 +566,7 @@ mod gate {
             );
             ok &= pass;
         }
-        Ok(ok)
+        Ok(ok && sites_ok)
     }
 
     /// Clause `stores_are_read_by_decode` of the prompt `name`: after the batch walks `ids`, each
@@ -643,6 +747,54 @@ mod gate {
         Ok(pass)
     }
 
+    /// A walk's first id, the ids decoded after it, and the logits after each as bits.
+    type Walked = (u32, Vec<u32>, Vec<Vec<u32>>);
+
+    /// `ids` through `p`, then the ids `feed`, or the greedy ones.
+    fn walked_bits(
+        m: &mut GpuModel<Body>,
+        p: &mut Prompt,
+        ids: &[u32],
+        feed: Option<&[u32]>,
+    ) -> Result<Walked, GateError> {
+        let first = batch_prompt(m, p, ids)?;
+        let (feed, logits) = continuation(m, first, feed)?;
+        let bits = |v: &Vec<f32>| v.iter().map(|x| x.to_bits()).collect();
+        Ok((first, feed, logits.iter().map(bits).collect()))
+    }
+
+    /// Clause `turns_are_the_chain` of the prompt `name`: a walk whose sub-layers end in one launch
+    /// with the next one's start gives the walk of separate launches (`chain`, read under taps) bit
+    /// for bit, in the logits after the prompt and in those the stores give after it.
+    fn turns_are_the_chain(
+        m: &mut GpuModel<Body>,
+        p: &mut Prompt,
+        (name, ids): (&str, &[u32]),
+        chain: &Walked,
+    ) -> Result<bool, GateError> {
+        if !tier::run_clause(
+            &format!("turns_are_the_chain set={name}"),
+            Tag::SelfConsistency,
+        )? {
+            return Ok(true);
+        }
+        let got = walked_bits(m, p, ids, Some(&chain.1))?;
+        // Each chunk of a layer's attention into the feed-forward block, and each block into the
+        // next layer's attention but where an engram site stands between.
+        let want = KINDS.len() * ids.len().div_ceil(TURNS.q_rows)
+            + (1..KINDS.len()).filter(|&l| !KINDS[l].1).count();
+        let equal = got.0 == chain.0 && got.2 == chain.2;
+        let pass = equal && p.turns() == want;
+        println!(
+            "turns_are_the_chain set={name} ids={} turns={} want={want} logits={} bits_equal={equal} {}",
+            ids.len(),
+            p.turns(),
+            got.2.len(),
+            verdict(pass)
+        );
+        Ok(pass)
+    }
+
     /// Clause `refusals_are_named`: the geometries and calls the batch refuses, each by its own
     /// name, and the model decoding after a refused call.
     fn refusals_are_named(m: &mut GpuModel<Body>, ids: &[u32]) -> Result<bool, GateError> {
@@ -675,7 +827,7 @@ mod gate {
         check(
             "a feed-forward unit past the GEMM's slots",
             try_cfg(Cfg {
-                ffn_rows: 4096,
+                ffn_rows: Cfg::PROMPT.ffn_rows + 1,
                 ..SMALL
             }),
             "slots",
@@ -710,8 +862,9 @@ mod gate {
         Ok(ok)
     }
 
-    /// The placed pass's clauses on the fixture with a host share: `m` is the whole-card model whose
-    /// decode chain the forced clauses run on, `sets` the prompt sets, `e` set `e`'s ids.
+    /// The placed pass's clauses on the fixture: a load with a host share in each of [`ATTENTIONS`],
+    /// then the card-whole one. `m` is the whole-card model whose decode chain the forced clauses run
+    /// on, `sets` the prompt sets, `e` set `e`'s ids.
     fn placed_pass_clauses(
         m: &mut GpuModel<Body>,
         sets: &[(&str, Vec<u32>)],
@@ -721,19 +874,49 @@ mod gate {
         let inputs = PlanInputs::read(&split)?;
         let machine =
             workstation::placed_on(gate_card::card()?, inputs.hp.n_layer, workstation::SCRATCH);
-        let shape = PassShape::of(PASS_ROWS);
+        let mut ok = true;
+        let mut made = [0usize; ATTENTIONS.len()];
+        for (attention, bytes) in ATTENTIONS.into_iter().zip(&mut made) {
+            println!("the placed pass with attention {}", attention.word());
+            let held;
+            (held, *bytes) = placed_pass_attending(m, sets, (&inputs, &machine), (e, attention))?;
+            ok &= held;
+        }
+        let told = made[0] != made[1];
+        println!(
+            "placed_pass_attends_by_its_word row_bytes {}={} {}={} {}",
+            ATTENTIONS[0].word(),
+            made[0],
+            ATTENTIONS[1].word(),
+            made[1],
+            verdict(told)
+        );
+        ok &= told;
+        ok &= whole_pass_is_the_narrow_one((&inputs, &machine), e)?;
+        Ok(ok)
+    }
+
+    /// The clauses of the placed pass whose chunks attend by `attention` on loads with a host share, and
+    /// the bytes of rows the first load's pass makes: `m` and `sets` as [`placed_pass_clauses`]' own,
+    /// `inputs` and `machine` the fixture's, `e` set `e`'s ids.
+    fn placed_pass_attending(
+        m: &mut GpuModel<Body>,
+        sets: &[(&str, Vec<u32>)],
+        (inputs, machine): (&PlanInputs, &model::placement::Machine),
+        (e, attention): (&[u32], PromptAttention),
+    ) -> Result<(bool, usize), GateError> {
+        let shape = PassShape::of(PASS_ROWS).attending(attention);
         let ctx = usize::try_from(PLACED_CTX)?;
-        let pass_inputs = hy4_pass::inputs_for(&inputs, ctx, shape)?;
-        let levers = placed_load::levers(&pass_inputs, &machine, Tier::Fixture)?;
-        let plan = pass_inputs.plan(&machine, PLACED_CTX, &levers)?;
+        let pass_inputs = hy4_pass::inputs_for(inputs, ctx, shape)?;
+        let levers = placed_load::levers(&pass_inputs, machine, Tier::Fixture)?;
+        let plan = pass_inputs.plan(machine, PLACED_CTX, &levers)?;
         let t = std::time::Instant::now();
-        let mut pm = Body::open_placed_pass(
+        let mut pm = Body::open_placed_with(
             open_split(Arch::Hy4, RECIPE)?,
-            &plan,
-            &pass_inputs,
+            (&plan, &pass_inputs),
             0,
             HOST_CFG,
-            shape.rows,
+            (Some(shape), Residency::Off),
         )?;
         placed_load::load_line(pm.resident_bytes(), inputs.hp.n_layer, t.elapsed());
         let hosted = pm.body(NAME)?.hosted_layers();
@@ -768,31 +951,242 @@ mod gate {
             )?;
         }
         ok &= placed_pass_is_census(&mut pm, e, hosted)?;
-        ok &= placed_pass_is_reserved(&pm, (&plan, &pass_inputs), (&inputs, &machine, &levers))?;
+        ok &= placed_pass_is_reserved(&pm, (&plan, &pass_inputs), (inputs, machine, &levers))?;
+        let made = pm
+            .body(NAME)?
+            .pass()
+            .ok_or("the placed load carries its pass")?
+            .row_bytes();
         if tier::run_clause("placed_residency_follows_the_map", Tag::SelfConsistency)? {
             pm.reset()?;
             let first = prompt_placed(&mut pm, e)?;
             let off = continuation(&mut pm, first, None)?;
             drop(pm);
-            ok &= placed_residency_follows_the_map((&plan, &pass_inputs), e, &off)?;
+            ok &= placed_residency_follows_the_map((&plan, &pass_inputs), shape, e, &off)?;
         }
-        ok &= placed_pass_streams(m, (&inputs, &machine), e)?;
+        ok &= placed_pass_streams(m, (inputs, machine), (e, attention))?;
+        ok &= placed_pass_beside_bare_layers(m, (inputs, machine), (e, attention))?;
+        Ok((ok, made))
+    }
+
+    /// Clause `placed_pass_beside_bare_layers` (the module header): `m` the whole-card model whose
+    /// decode chain the forced halves run on, `inputs` and `machine` the fixture's, `e` set `e`'s
+    /// ids, `attention` the pass's word.
+    fn placed_pass_beside_bare_layers(
+        m: &mut GpuModel<Body>,
+        (inputs, machine): (&PlanInputs, &model::placement::Machine),
+        (e, attention): (&[u32], PromptAttention),
+    ) -> Result<bool, GateError> {
+        const CLAUSE: &str = "placed_pass_beside_bare_layers";
+        if !tier::run_clause(CLAUSE, Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let shape = PassShape::of(PASS_ROWS).attending(attention);
+        let pass_inputs = hy4_pass::inputs_for(inputs, usize::try_from(PLACED_CTX)?, shape)?;
+        // The routed layers are those the whole card holds experts of: the dense lead holds none
+        // under any plan, so it is never a bare one.
+        let whole = pass_inputs.plan(
+            machine,
+            PLACED_CTX,
+            &model::placement::PlanLevers::default(),
+        )?;
+        let routed: Vec<usize> = (0..whole.n_l.len()).filter(|&l| whole.n_l[l] > 0).collect();
+        // The planner fills the layer with the fewest experts first, so between the budgets that
+        // leave every routed layer bare and none of them lies one that leaves some.
+        let (mut lo, mut hi) = (0u64, machine.cards[0].usable_bytes);
+        let (plan, bare) = loop {
+            if hi - lo <= 1 {
+                return Err(format!(
+                    "{CLAUSE}: no card budget under {hi} B leaves some of the routed layers \
+                     {routed:?} bare and some not"
+                )
+                .into());
+            }
+            let mid = lo + (hi - lo) / 2;
+            let levers = model::placement::PlanLevers {
+                card_budget_bytes: Some(mid).into(),
+                ..model::placement::PlanLevers::default()
+            };
+            match pass_inputs.plan(machine, PLACED_CTX, &levers) {
+                Err(_) => lo = mid,
+                Ok(plan) => {
+                    let bare: Vec<usize> = routed
+                        .iter()
+                        .copied()
+                        .filter(|&l| plan.n_l[l] == 0)
+                        .collect();
+                    match bare.len() {
+                        0 => hi = mid,
+                        n if n == routed.len() => lo = mid,
+                        _ => break (plan, bare),
+                    }
+                }
+            }
+        };
+        println!(
+            "  {CLAUSE}: card experts a layer {:?}, bare {bare:?} of the routed {routed:?} at a \
+             card budget of {} B",
+            plan.n_l,
+            lo + (hi - lo) / 2
+        );
+        let opened = Body::open_placed_with(
+            open_split(Arch::Hy4, RECIPE)?,
+            (&plan, &pass_inputs),
+            0,
+            HOST_CFG,
+            (Some(shape), Residency::Off),
+        );
+        let mut pm = match opened {
+            Ok(pm) => pm,
+            Err(e) => {
+                println!("{CLAUSE} the load is refused: {e} {}", verdict(false));
+                return Ok(false);
+            }
+        };
+        {
+            let (gpu, _w, body) = pm.body_parts(NAME)?;
+            body.pass_mut()
+                .ok_or("the placed load carries its pass")?
+                .arm_taps(gpu)?;
+        }
+        let mut first = 0;
+        let halves = forced_is_decode(
+            m,
+            "e",
+            e,
+            ("bare", &mut |_m, ids| {
+                pm.reset()?;
+                first = prompt_placed(&mut pm, ids)?;
+                let pass = pm
+                    .body(NAME)?
+                    .pass()
+                    .ok_or("the placed load carries its pass")?;
+                Ok(pass.taps(pm.gpu().stream(), ids.len())?)
+            }),
+        )?;
+        let steps = continuation(&mut pm, first, None)?.0.len() - 1;
+        println!("{CLAUSE} ids={} steps={steps} {}", e.len(), verdict(halves));
+        Ok(halves)
+    }
+
+    /// Clause `whole_pass_is_the_narrow_one` (the module header): `inputs` and `machine` the
+    /// fixture's, `e` set `e`'s ids.
+    fn whole_pass_is_the_narrow_one(
+        (inputs, machine): (&PlanInputs, &model::placement::Machine),
+        e: &[u32],
+    ) -> Result<bool, GateError> {
+        const CLAUSE: &str = "whole_pass_is_the_narrow_one";
+        if !tier::run_clause(CLAUSE, Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let ctx = usize::try_from(PLACED_CTX)?;
+        let whole = hy4_pass::inputs_for(inputs, ctx, WHOLE_SHAPE)?.card_whole();
+        let half = placed_load::levers(&whole, machine, Tier::Fixture)?;
+        let refused = |what: &str, want: &str, got: Result<(), String>| {
+            let text = got.err().unwrap_or_else(|| "accepted".to_string());
+            println!("  {CLAUSE}: {what}: {text}");
+            text.contains(want)
+        };
+        let mut ok = refused(
+            "a plan with a host share",
+            "routed experts on the host",
+            whole
+                .plan(machine, PLACED_CTX, &half)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+        );
+        // The same split without the pass's word: the load itself refuses the wide unit.
+        let plain = hy4_pass::inputs_for(inputs, ctx, WHOLE_SHAPE)?;
+        let hosted = plain.plan(machine, PLACED_CTX, &half)?;
+        ok &= refused(
+            "a load with a host share",
+            "on a load with host experts",
+            Body::open_placed_with(
+                open_split(Arch::Hy4, RECIPE)?,
+                (&hosted, &plain),
+                0,
+                HOST_CFG,
+                (Some(WHOLE_SHAPE), Residency::Off),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        );
+        let ids = repeated(e, WHOLE_IDS);
+        let walk = |inputs: &PlanInputs,
+                    shape: PassShape,
+                    feed: Option<&[u32]>|
+         -> Result<(Vec<u32>, Vec<Vec<f32>>), GateError> {
+            let plan = inputs.plan(
+                machine,
+                PLACED_CTX,
+                &model::placement::PlanLevers::default(),
+            )?;
+            let mut m = Body::open_placed_with(
+                open_split(Arch::Hy4, RECIPE)?,
+                (&plan, inputs),
+                0,
+                HOST_CFG,
+                (Some(shape), Residency::Off),
+            )?;
+            let body = m.body(NAME)?;
+            let hosted = body.hosted_layers();
+            if hosted != 0 {
+                return Err(format!("{CLAUSE}: {hosted} layers of a whole plan are hosted").into());
+            }
+            let pass = body.pass().ok_or("the placed load carries its pass")?;
+            let (rows, [counted, _]) =
+                (pass.row_bytes() as u64, pass_terms(&inputs.hp, ctx, shape)?);
+            if rows != counted {
+                return Err(format!(
+                    "{CLAUSE}: the pass of {shape:?} makes {rows} bytes of rows, the plan counts {counted}"
+                )
+                .into());
+            }
+            m.reset()?;
+            let first = prompt_placed(&mut m, &ids)?;
+            continuation(&mut m, first, feed)
+        };
+        for attention in ATTENTIONS {
+            // The narrow walk runs the same word: the two words' logits differ by their rounding.
+            let narrow_shape = SHAPES[0].attending(attention);
+            let narrow = hy4_pass::inputs_for(inputs, ctx, narrow_shape)?;
+            let (feed, a) = walk(&narrow, narrow_shape, None)?;
+            let shape = WHOLE_SHAPE.attending(attention);
+            let whole = hy4_pass::inputs_for(inputs, ctx, shape)?.card_whole();
+            let (got, b) = walk(&whole, shape, Some(&feed))?;
+            let (w, at) = worst(&b, &a);
+            let held = w <= CHUNK_BAND && got == feed;
+            ok &= held;
+            println!(
+                "{CLAUSE} ids={WHOLE_IDS} attention={} wide={}x{} narrow={}x{} ids_equal={} \
+                 worst_logits_rel={w:.3e} (step {at}) band={CHUNK_BAND:.1e} {}",
+                attention.word(),
+                shape.units,
+                shape.rows,
+                narrow_shape.units,
+                narrow_shape.rows,
+                got == feed,
+                verdict(held)
+            );
+        }
         Ok(ok)
     }
 
     /// Clause `placed_pass_streams` (the module header): `m` the whole-card model whose decode chain
-    /// the forced halves run on, `inputs` and `machine` the fixture's, `e` set `e`'s ids.
+    /// the forced halves run on, `inputs` and `machine` the fixture's, `e` set `e`'s ids, `attention`
+    /// the pass's word.
     fn placed_pass_streams(
         m: &mut GpuModel<Body>,
         (inputs, machine): (&PlanInputs, &model::placement::Machine),
-        e: &[u32],
+        (e, attention): (&[u32], PromptAttention),
     ) -> Result<bool, GateError> {
         const CLAUSE: &str = "placed_pass_streams";
         if !tier::run_clause(CLAUSE, Tag::SelfConsistency)? {
             return Ok(true);
         }
         let ctx = usize::try_from(PLACED_CTX)?;
-        let pass_inputs = hy4_pass::streaming_for(inputs, ctx, STREAM_SHAPE)?;
+        let shape = STREAM_SHAPE.attending(attention);
+        let pass_inputs = hy4_pass::streaming_for(inputs, ctx, shape)?;
         let levers = placed_load::levers(&pass_inputs, machine, Tier::Fixture)?;
         let plan = pass_inputs.plan(machine, PLACED_CTX, &levers)?;
         let residency = residency_clauses::mid_of(&plan.n_l).ok_or_else(|| {
@@ -803,7 +1197,7 @@ mod gate {
             (&plan, &pass_inputs),
             0,
             HOST_RESIDENCY,
-            (Some(STREAM_SHAPE), residency),
+            (Some(shape), residency),
         )?;
         let hosted = sm.body(NAME)?.hosted_layers();
         {
@@ -811,7 +1205,7 @@ mod gate {
             body.set_xstream(gpu, XMode::Split)?;
             body.set_xstream_costs(SPLIT_COSTS)?;
             println!(
-                "{CLAUSE} load shape={STREAM_SHAPE:?} hosted_layers={hosted} xstream={}",
+                "{CLAUSE} load shape={shape:?} hosted_layers={hosted} xstream={}",
                 body.xstream_word()
             );
             body.pass_mut()
@@ -925,9 +1319,11 @@ mod gate {
     }
 
     /// Clause `placed_residency_follows_the_map` (the module header): `off` the history of the
-    /// plan's load with no machine, set `e` (`prompt`) through its pass and its own greedy ids.
+    /// plan's load with no machine, set `e` (`prompt`) through its pass of `shape` and its own greedy
+    /// ids.
     fn placed_residency_follows_the_map(
         (plan, pass_inputs): (&model::placement::Plan<'_>, &PlanInputs),
+        shape: PassShape,
         prompt: &[u32],
         off: &(Vec<u32>, Vec<Vec<f32>>),
     ) -> Result<bool, GateError> {
@@ -940,7 +1336,7 @@ mod gate {
             (plan, pass_inputs),
             0,
             HOST_RESIDENCY,
-            (Some(PassShape::of(PASS_ROWS)), residency),
+            (Some(shape), residency),
         )?;
         let layers = {
             let b = mm.body(NAME)?;
@@ -1062,21 +1458,28 @@ mod gate {
             .ok_or("the placed load carries its pass")?
             .bytes();
         let within = pass as u64 <= pass_inputs.prompt_reserve;
+        // The buffers the widths alone decide are counted to the byte: one the pass no longer makes
+        // is one the plan no longer reserves.
+        let body = pm.body(NAME)?;
+        let made = body.pass().ok_or("the placed load carries its pass")?;
+        let rows = made.row_bytes() as u64;
+        let [counted, forms] = pass_terms(&inputs.hp, usize::try_from(PLACED_CTX)?, made.shape())?;
         println!(
-            "placed_pass_is_reserved pass_bytes={pass} reserve={} {}",
+            "placed_pass_is_reserved pass_bytes={pass} reserve={} row_bytes={rows} counted={counted} \
+             forms_at_most={forms} {}",
             pass_inputs.prompt_reserve,
-            verdict(within)
+            verdict(within && rows == counted)
         );
+        let within = within && rows == counted;
         // A plan with no reserve for the pass: the load refuses, naming the pass's buffers.
         let none = inputs.clone().with_prompt_reserve(0);
         let plan0 = none.plan(machine, PLACED_CTX, levers)?;
-        let refused = Body::open_placed_pass(
+        let refused = Body::open_placed_with(
             open_split(Arch::Hy4, RECIPE)?,
-            &plan0,
-            &none,
+            (&plan0, &none),
             0,
             HOST_CFG,
-            PASS_ROWS,
+            (Some(made.shape()), Residency::Off),
         );
         let named = match refused {
             Ok(_) => false,
@@ -1091,6 +1494,265 @@ mod gate {
             verdict(named)
         );
         Ok(held && within && named)
+    }
+
+    /// `v` as the little-endian file `path`.
+    fn write<const N: usize, T: Copy>(
+        path: &std::path::Path,
+        v: &[T],
+        le: impl Fn(T) -> [u8; N],
+    ) -> Result<(), GateError> {
+        let bytes: Vec<u8> = v.iter().flat_map(|&x| le(x)).collect();
+        Ok(std::fs::write(path, bytes)?)
+    }
+
+    /// The outputs of a held launch with no card kernel's arithmetic in them.
+    fn exact_attention(h: &HeldAttention) -> Vec<f32> {
+        let keys = match &h.keys {
+            KeyRows::Window { ring, stage, base } => hy4_rows::Keys::Window {
+                ring,
+                stage,
+                base: *base as usize,
+            },
+            KeyRows::Listed {
+                cache,
+                list,
+                counts,
+            } => hy4_rows::Keys::Listed {
+                cache,
+                list,
+                counts,
+            },
+        };
+        let q = hy4_rows::Queries {
+            heads: h.heads,
+            scale: h.kq_scale,
+            rope: &h.rope,
+            cs: &h.cs,
+            latent: &h.latent,
+            sinks: &h.sinks,
+        };
+        hy4_rows::exact(&q, &keys.rows(), &|t| keys.of(t))
+    }
+
+    /// The lab mode, off the gate's clauses: the whole-card body of any Hy4 file whose card holds it,
+    /// over prompts of a file of ids, each from one of the first ids named
+    /// (`<ids file>:<first id>[,<first id>...]`; `rows` reads the first alone).
+    ///
+    /// - `rows <model> <ids> <dir> <n> <l>:<c>...`: the prompt batch over `n` ids, the attention launch
+    ///   of layer `l`'s chunk `c` written under `<dir>/l<l>c<c>.*`, which `gate_hy4_attn --rows`
+    ///   reads.
+    /// - `pass <model> <ids> <out> <n>...`: the logits row after the prompt batch over each `n` ids, one
+    ///   after another in `<out>`, a prompt's counts together.
+    /// - `exact <model> <ids> <out> <n>...`: the same rows with every attention launch answered by the
+    ///   host's f32 products ([`hy4_rows::exact`]).
+    /// - `chain <model> <ids> <out> <n>...`: the same rows from the decode chain, one id a step, the
+    ///   counts ascending.
+    pub fn lab(args: &[String]) -> Result<(), GateError> {
+        const USAGE: &str =
+            "--lab rows|pass|exact|chain <model> <ids>:<first>[,<first>...] <out> <n>...";
+        let [mode, model, ids, out, rest @ ..] = args else {
+            return Err(USAGE.into());
+        };
+        let (path, first) = ids.rsplit_once(':').ok_or(USAGE)?;
+        let text: Vec<u32> = std::fs::read_to_string(path)?
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<Result<_, _>>()?;
+        let out = std::path::Path::new(out);
+        let split = gguf::Split::open(std::path::Path::new(model))?;
+        bloomery_gpu_gates::expect_arch(&split, Arch::Hy4, RECIPE)?;
+        let most: usize = if mode == "rows" { &rest[..1] } else { rest }
+            .iter()
+            .map(|n| n.parse::<usize>())
+            .try_fold(0, |a, n| n.map(|n| a.max(n)))?;
+        let prompts = first
+            .split(',')
+            .map(|f| {
+                let ids = text.get(f.parse()?..).and_then(|t| t.get(..most));
+                Ok(ids.ok_or("fewer ids than the prompt")?)
+            })
+            .collect::<Result<Vec<&[u32]>, GateError>>()?;
+        let ids = prompts[0];
+        let mut m = Body::open(Gpu::new()?, split, most.next_multiple_of(1024) + 1024)?;
+        println!("lab: open, resident_bytes={}", m.resident_bytes());
+        let batch = |m: &mut GpuModel<Body>| -> Result<Prompt, GateError> {
+            let (gpu, w, body) = m.body_parts(NAME)?;
+            Ok(Prompt::new(
+                gpu,
+                w,
+                body,
+                Cfg {
+                    attention: PromptAttention::Rows,
+                    ..Cfg::PROMPT
+                },
+            )?)
+        };
+        match mode.as_str() {
+            "rows" => {
+                let asked = rest[1..]
+                    .iter()
+                    .map(|a| {
+                        let (l, c) = a.split_once(':').ok_or(USAGE)?;
+                        Ok((l.parse()?, c.parse()?))
+                    })
+                    .collect::<Result<Vec<(usize, usize)>, GateError>>()?;
+                let mut p = batch(&mut m)?;
+                p.hold_attention(asked);
+                let token = batch_prompt(&mut m, &mut p, ids)?;
+                std::fs::create_dir_all(out)?;
+                for h in p.take_held() {
+                    let name = format!("l{}c{}", h.layer, h.chunk);
+                    let at = |part: &str| out.join(format!("{name}.{part}"));
+                    for (part, v) in [
+                        ("rope", &h.rope),
+                        ("cs", &h.cs),
+                        ("latent", &h.latent),
+                        ("sinks", &h.sinks),
+                        ("y", &h.y),
+                    ] {
+                        write(&at(part), v, f32::to_le_bytes)?;
+                    }
+                    let kind = match &h.keys {
+                        KeyRows::Window { ring, stage, base } => {
+                            write(&at("ring"), ring, u16::to_le_bytes)?;
+                            write(&at("stage"), stage, u16::to_le_bytes)?;
+                            format!("window {base}")
+                        }
+                        KeyRows::Listed {
+                            cache,
+                            list,
+                            counts,
+                        } => {
+                            write(&at("cache"), cache, u16::to_le_bytes)?;
+                            write(&at("list"), list, u32::to_le_bytes)?;
+                            write(&at("counts"), counts, u32::to_le_bytes)?;
+                            "listed 0".to_string()
+                        }
+                    };
+                    let meta = format!("{} {} {} {kind}\n", h.tokens, h.heads, h.kq_scale);
+                    print!("lab: {name}: {meta}");
+                    std::fs::write(at("meta"), meta)?;
+                }
+                println!("lab: greedy id after {} ids: {token}", ids.len());
+            }
+            "pass" | "exact" | "chain" => {
+                let mut rows = Vec::new();
+                let mut p = (mode != "chain").then(|| batch(&mut m)).transpose()?;
+                if let (Some(p), "exact") = (p.as_mut(), mode.as_str()) {
+                    p.attend_by(Box::new(exact_attention));
+                }
+                for (first, ids) in first.split(',').zip(prompts) {
+                    let (t, mut done) = (std::time::Instant::now(), 0);
+                    m.reset()?;
+                    for n in rest {
+                        let n: usize = n.parse()?;
+                        let token = match p.as_mut() {
+                            Some(p) => batch_prompt(&mut m, p, &ids[..n])?,
+                            None => {
+                                let mut token = 0;
+                                for &id in ids.get(done..n).ok_or("the counts do not ascend")? {
+                                    token = m.step(&[id])?;
+                                }
+                                done = n;
+                                token
+                            }
+                        };
+                        println!(
+                            "lab: {mode} {n} ids from {first}: greedy {token}, {:.0} s",
+                            t.elapsed().as_secs_f64()
+                        );
+                        rows.extend(m.logits()?);
+                    }
+                    write(out, &rows, f32::to_le_bytes)?;
+                }
+            }
+            _ => return Err(USAGE.into()),
+        }
+        Ok(())
+    }
+
+    /// The clauses of the whole-card batch whose chunks attend by `attention`: `m` the fixture's whole-card
+    /// body, `sets` the ids by name, the last of them set `e`.
+    fn batch_clauses(
+        m: &mut GpuModel<Body>,
+        sets: &[(&str, Vec<u32>)],
+        attention: PromptAttention,
+    ) -> Result<bool, GateError> {
+        let e = &sets[sets.len() - 1].1;
+        let tapped = Cfg {
+            cap: TAP_ROWS,
+            q_rows: Q_MAX,
+            ffn_rows: Cfg::PROMPT.ffn_rows,
+            attention,
+        };
+        let (mut p, mut one) = {
+            let (gpu, w, body) = m.body_parts(NAME)?;
+            (
+                Prompt::new(gpu, w, body, tapped)?,
+                Prompt::new(gpu, w, body, Cfg { attention, ..ONE })?,
+            )
+        };
+        p.arm_taps(m.gpu())?;
+        one.arm_taps(m.gpu())?;
+        let mut ok = true;
+        for (name, ids) in sets {
+            ok &= forced_is_decode(
+                m,
+                name,
+                ids,
+                ("forced", &mut |m, ids| {
+                    batch_prompt(m, &mut p, ids)?;
+                    Ok(p.taps(m.gpu().stream(), ids.len())?)
+                }),
+            )?;
+        }
+        let long = repeated(e, LONG);
+        for (name, ids) in sets.iter().map(|(n, i)| (*n, i)).chain([("long", &long)]) {
+            ok &= stores_are_read_by_decode(m, &mut p, name, ids)?;
+        }
+        for (name, ids) in sets.iter().map(|(n, i)| (*n, i)).chain([("long", &long)]) {
+            ok &= batch_is_single(m, (&mut p, &mut one), name, ids)?;
+        }
+        drop(one);
+        p.disarm_taps();
+        {
+            let mut p = {
+                let (gpu, w, body) = m.body_parts(NAME)?;
+                Prompt::new(gpu, w, body, Cfg { attention, ..TURNS })?
+            };
+            p.arm_taps(m.gpu())?;
+            let chains = [
+                walked_bits(m, &mut p, e, None)?,
+                walked_bits(m, &mut p, &long, None)?,
+            ];
+            p.disarm_taps();
+            ok &= turns_are_the_chain(m, &mut p, ("e", e), &chains[0])?;
+            ok &= turns_are_the_chain(m, &mut p, ("long", &long), &chains[1])?;
+        }
+        let mut small = {
+            let (gpu, w, body) = m.body_parts(NAME)?;
+            Prompt::new(gpu, w, body, Cfg { attention, ..SMALL })?
+        };
+        ok &= chunking_is_invariant(m, (&mut p, &mut small), "e", e)?;
+        ok &= chunking_is_invariant(m, (&mut p, &mut small), "long", &long)?;
+        drop(p);
+        let mut big_p = {
+            let (gpu, w, body) = m.body_parts(NAME)?;
+            Prompt::new(
+                gpu,
+                w,
+                body,
+                Cfg {
+                    attention,
+                    ..Cfg::PROMPT
+                },
+            )?
+        };
+        println!("batch bytes at the released geometry: {}", big_p.bytes());
+        let big = repeated(e, BIG);
+        ok &= chunking_is_invariant(m, (&mut big_p, &mut small), "big", &big)?;
+        Ok(ok)
     }
 
     pub fn run() -> Result<(), GateError> {
@@ -1125,55 +1787,11 @@ mod gate {
             m.body(NAME)?.store_bytes(),
             t.elapsed().as_secs_f64()
         );
-        let tapped = Cfg {
-            cap: TAP_ROWS,
-            q_rows: Q_MAX,
-            ffn_rows: Cfg::PROMPT.ffn_rows,
-        };
-        let (mut p, mut one) = {
-            let (gpu, w, body) = m.body_parts(NAME)?;
-            (
-                Prompt::new(gpu, w, body, tapped)?,
-                Prompt::new(gpu, w, body, ONE)?,
-            )
-        };
-        p.arm_taps(m.gpu())?;
-        one.arm_taps(m.gpu())?;
         let mut ok = true;
-        for (name, ids) in &sets {
-            ok &= forced_is_decode(
-                &mut m,
-                name,
-                ids,
-                ("forced", &mut |m, ids| {
-                    batch_prompt(m, &mut p, ids)?;
-                    Ok(p.taps(m.gpu().stream(), ids.len())?)
-                }),
-            )?;
+        for attention in ATTENTIONS {
+            println!("the prompt batch with attention {}", attention.word());
+            ok &= batch_clauses(&mut m, &sets, attention)?;
         }
-        let long = repeated(e, LONG);
-        for (name, ids) in sets.iter().map(|(n, i)| (*n, i)).chain([("long", &long)]) {
-            ok &= stores_are_read_by_decode(&mut m, &mut p, name, ids)?;
-        }
-        for (name, ids) in sets.iter().map(|(n, i)| (*n, i)).chain([("long", &long)]) {
-            ok &= batch_is_single(&mut m, (&mut p, &mut one), name, ids)?;
-        }
-        drop(one);
-        p.disarm_taps();
-        let mut small = {
-            let (gpu, w, body) = m.body_parts(NAME)?;
-            Prompt::new(gpu, w, body, SMALL)?
-        };
-        ok &= chunking_is_invariant(&mut m, (&mut p, &mut small), "e", e)?;
-        ok &= chunking_is_invariant(&mut m, (&mut p, &mut small), "long", &long)?;
-        drop(p);
-        let mut big_p = {
-            let (gpu, w, body) = m.body_parts(NAME)?;
-            Prompt::new(gpu, w, body, Cfg::PROMPT)?
-        };
-        println!("batch bytes at the released geometry: {}", big_p.bytes());
-        let big = repeated(e, BIG);
-        ok &= chunking_is_invariant(&mut m, (&mut big_p, &mut small), "big", &big)?;
         ok &= refusals_are_named(&mut m, e)?;
         ok &= placed_pass_clauses(&mut m, &sets, e)?;
         println!("{}", tier::tally_line());

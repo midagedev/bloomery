@@ -6,7 +6,7 @@ not edit it by hand. `python3 tools/support.py render` rewrites it, and `python3
 tools/support.py check` fails when it is stale. `bloomery-serve --support` prints the same
 table without reading a model.
 
-28 rows, 616 cells: 283 yes, 157 n/a, 176 no.
+28 rows, 616 cells: 286 yes, 156 n/a, 174 no.
 
 ## How to read it
 
@@ -44,10 +44,10 @@ table without reading a model.
 | Muse Spark Open 816B-A42B (`--model musespark`) | yes | yes | yes | yes | yes | yes | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
 | K-EXAONE-2.0-750B-A37B, Flint (`--model flint`) | yes | yes | yes | no [2] | yes | no [6] | yes | no [4] | yes | no [7] | no [8] | yes |
 | Mistral Large 4 (`--model mistrallarge4`) | yes | yes | yes | yes | yes | yes | yes | no [4] | n/a [1] | yes | yes | yes |
-| Hy4-Flash (`--model hy4`) | yes | yes | no [13] | yes | yes | yes | yes | yes | n/a [1] | no [7] | no [8] | n/a [11] |
+| Hy4-Flash, Hy4.1-Flash (`--model hy4`) | yes | yes | no [13] | yes | yes | yes | yes | yes | n/a [1] | yes | yes | yes |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | yes | yes | no [13] | yes | yes | yes | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
 | GLM-5.4 (`--model glmloop`) | yes | yes | no [13] | no [2] | no [19] | no [6] | yes | no [4] | no [20] | no [7] | no [8] | n/a [11] |
-| Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes | no [21] | yes | yes | yes | yes | no [22] | yes | n/a [23] | no [24] | yes |
+| NemoChonk-Flash 422B, Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes | no [21] | yes | yes | yes | yes | no [22] | yes | n/a [23] | no [24] | yes |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | yes | no [13] | yes | yes | yes | yes | yes | n/a [1] | yes | yes | yes |
 | Amazon Ergo (`--model ergo`) | yes | yes | no [13] | no [2] | no [25] | no [6] | yes | no [4] | n/a [1] | no [7] | no [8] | n/a [11] |
 | Muse Glimmer 1.5 30B (`--model glimmer`) | no [26] | no [27] | no [28] | no [29] | n/a [30] | n/a [31] | yes | no [32] | n/a [1] | yes | yes | yes |
@@ -77,10 +77,10 @@ table without reading a model.
 | Muse Spark Open 816B-A42B (`--model musespark`) | yes | n/a [50] | no [44] | no [45] | yes | n/a [46] |
 | K-EXAONE-2.0-750B-A37B, Flint (`--model flint`) | no [48] | no [51] | no [44] | no [45] | yes | n/a [46] |
 | Mistral Large 4 (`--model mistrallarge4`) | yes | n/a [52] | yes | yes | yes | n/a [46] |
-| Hy4-Flash (`--model hy4`) | no [48] | yes | no [44] | no [45] | yes | yes |
+| Hy4-Flash, Hy4.1-Flash (`--model hy4`) | no [48] | yes | no [44] | no [45] | yes | yes |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | no [48] | yes | no [44] | no [45] | yes | n/a [46] |
 | GLM-5.4 (`--model glmloop`) | no [48] | yes | no [44] | no [45] | yes | n/a [46] |
-| Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes | yes | yes | yes | n/a [46] |
+| NemoChonk-Flash 422B, Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes | yes | yes | yes | n/a [46] |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | no [42] | yes | no [44] | no [45] | yes | yes |
 | Amazon Ergo (`--model ergo`) | no [42] | no [53] | no [44] | no [45] | yes | n/a [46] |
 | Muse Glimmer 1.5 30B (`--model glimmer`) | yes | no [54] | no [55] | no [56] | yes | n/a [46] |
@@ -110,10 +110,10 @@ table without reading a model.
 | Muse Spark Open 816B-A42B (`--model musespark`) | yes | n/a [63] |
 | K-EXAONE-2.0-750B-A37B, Flint (`--model flint`) | yes | n/a [63] |
 | Mistral Large 4 (`--model mistrallarge4`) | yes | yes |
-| Hy4-Flash (`--model hy4`) | yes | yes |
+| Hy4-Flash, Hy4.1-Flash (`--model hy4`) | yes | yes |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | yes | n/a [63] |
 | GLM-5.4 (`--model glmloop`) | yes | no [66] |
-| Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes |
+| NemoChonk-Flash 422B, Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | yes |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | yes |
 | Amazon Ergo (`--model ergo`) | yes | n/a [63] |
 | Muse Glimmer 1.5 30B (`--model glimmer`) | yes | no [67] |
@@ -143,10 +143,10 @@ table without reading a model.
 | Muse Spark Open 816B-A42B (`--model musespark`) | yes | no [69] |
 | K-EXAONE-2.0-750B-A37B, Flint (`--model flint`) | yes | no [69] |
 | Mistral Large 4 (`--model mistrallarge4`) | yes | no [69] |
-| Hy4-Flash (`--model hy4`) | yes | no [69] |
+| Hy4-Flash, Hy4.1-Flash (`--model hy4`) | yes | no [69] |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | yes | no [69] |
 | GLM-5.4 (`--model glmloop`) | no [70] | n/a [71] |
-| Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | no [69] |
+| NemoChonk-Flash 422B, Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | no [69] |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | no [69] |
 | Amazon Ergo (`--model ergo`) | yes | no [69] |
 | Muse Glimmer 1.5 30B (`--model glimmer`) | yes | no [69] |
@@ -160,7 +160,7 @@ Why a model holds one slot, as its own refusal says it:
 - **GLM-5.4 (`--model glmloop`)**: one sequence: the looped layers' rings hold the end of one, so --parallel above 1 is refused by name
 - **DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`)**: the host target holds one sequence (host_seat.rs); --parallel above 1 is refused by name
 
-The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own card, so `--parallel` above 1 is refused by name while it runs (`draft_slots` in `serve_seats/served.rs`). The MTP and lookup drafts keep the slots. It holds for: DeepSeek-V4.1-Flash (`--model ds41`), Qwen3-30B-A3B-Instruct-2507 (`--model qwen3`), Qwen3.8-27B, Ornith-1.5-122B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B (`--model qwen3`), Qwen4-35B-A3B, Qwen3.8-Flash-Next (`--model qwen38`), Raon-1-mini-preview (`--model raon1`), Mistral Large 4 (`--model mistrallarge4`), Inkling 2 Small, Inkling 2 Mini (`--model inkling2`), Muse Glimmer 1.5 30B (`--model glimmer`).
+The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own card, so `--parallel` above 1 is refused by name while it runs (`draft_slots` in `serve_seats/served.rs`). The MTP and lookup drafts keep the slots. It holds for: DeepSeek-V4.1-Flash (`--model ds41`), Qwen3-30B-A3B-Instruct-2507 (`--model qwen3`), Qwen3.8-27B, Ornith-1.5-122B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B (`--model qwen3`), Qwen4-35B-A3B, Qwen3.8-Flash-Next (`--model qwen38`), Raon-1-mini-preview (`--model raon1`), Mistral Large 4 (`--model mistrallarge4`), Hy4-Flash, Hy4.1-Flash (`--model hy4`), Inkling 2 Small, Inkling 2 Mini (`--model inkling2`), Muse Glimmer 1.5 30B (`--model glimmer`).
 
 ## What the columns mean
 
@@ -217,10 +217,10 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 - **Muse Spark Open 816B-A42B (`--model musespark`)**, 6 missing: Block draft [7], Lookup draft [8], K/V floor [4], Slot files [44], Cache files [45], K/V share between slots [69]
 - **K-EXAONE-2.0-750B-A37B, Flint (`--model flint`)**, 10 missing: Expert stream [2], Prompt stream [6], Checkpoints [51], Block draft [7], Lookup draft [8], K/V floor [4], Prompt cache [48], Slot files [44], Cache files [45], K/V share between slots [69]
 - **Mistral Large 4 (`--model mistrallarge4`)**, 2 missing: K/V floor [4], K/V share between slots [69]
-- **Hy4-Flash (`--model hy4`)**, 7 missing: Spark node [13], Block draft [7], Lookup draft [8], Prompt cache [48], Slot files [44], Cache files [45], K/V share between slots [69]
+- **Hy4-Flash, Hy4.1-Flash (`--model hy4`)**, 5 missing: Spark node [13], Prompt cache [48], Slot files [44], Cache files [45], K/V share between slots [69]
 - **ERNIE 5.5 Flash Preview (`--model ernie55`)**, 8 missing: Spark node [13], Block draft [7], Lookup draft [8], K/V floor [4], Prompt cache [48], Slot files [44], Cache files [45], K/V share between slots [69]
 - **GLM-5.4 (`--model glmloop`)**, 13 missing: Spark node [13], Expert stream [2], Residency [19], Prompt stream [6], MTP draft [20], Block draft [7], Lookup draft [8], Parallel slots [70], K/V floor [4], Images [66], Prompt cache [48], Slot files [44], Cache files [45]
-- **Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`)**, 4 missing: Spark node [21], Lookup draft [24], K/V floor [22], K/V share between slots [69]
+- **NemoChonk-Flash 422B, Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`)**, 4 missing: Spark node [21], Lookup draft [24], K/V floor [22], K/V share between slots [69]
 - **Inkling 2 Small, Inkling 2 Mini (`--model inkling2`)**, 5 missing: Spark node [13], Prompt cache [42], Slot files [44], Cache files [45], K/V share between slots [69]
 - **Amazon Ergo (`--model ergo`)**, 12 missing: Spark node [13], Expert stream [2], Residency [25], Prompt stream [6], Checkpoints [53], Block draft [7], Lookup draft [8], K/V floor [4], Prompt cache [42], Slot files [44], Cache files [45], K/V share between slots [69]
 - **Muse Glimmer 1.5 30B (`--model glimmer`)**, 10 missing: Host tier [26], NVMe tier [27], Spark node [28], Expert stream [29], Checkpoints [54], K/V floor [32], Images [67], Slot files [55], Cache files [56], K/V share between slots [69]

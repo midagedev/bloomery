@@ -73,9 +73,13 @@ pub const TP_NODES: &str = "BLOOMERY_TP_NODES";
 pub const LINK_PUMP: &str = "BLOOMERY_LINK_PUMP";
 pub const WORD_OPS: &str = "BLOOMERY_WORD_OPS";
 pub const OVERLAP: &str = "BLOOMERY_OVERLAP";
+pub const PROMPT_ATTENTION: &str = "BLOOMERY_PROMPT_ATTENTION";
+/// The word an unset [`PROMPT_ATTENTION`] stands for.
+pub const PROMPT_ATTENTION_UNSET: &str = "rows";
 pub const SCREEN: &str = "BLOOMERY_SCREEN";
 pub const SCHEMAJUMP: &str = "BLOOMERY_SCHEMAJUMP";
 pub const PREPARE_Q8: &str = "BLOOMERY_PREPARE_Q8";
+pub const MXFP6: &str = "BLOOMERY_MXFP6";
 pub const AUTOTUNE: &str = "BLOOMERY_AUTOTUNE";
 pub const INK2_DENSE: &str = "BLOOMERY_INK2_DENSE";
 pub const INK2_PASSES: &str = "BLOOMERY_INK2_PASSES";
@@ -818,6 +822,23 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         },
     },
     LeverSpec {
+        name: PROMPT_ATTENTION,
+        class: Class::A,
+        kind: Kind::Words(&["segments", "rows"]),
+        default: Unset::Is(PROMPT_ATTENTION_UNSET),
+        doc: "How a Hy4 prompt chunk's latent attention runs on the card. `segments` is the decode step's own launches: \
+              each query row's keys cut into 64-key segments, a softmax a segment, the segments merged. `rows` is one \
+              launch over whole key rows with both products on the tensor cores (`crates/gpu/src/flash_chunk.rs`), \
+              the faster one. Both compute the same sums over the same rows in f32, added in another order, so the \
+              logits differ by rounding and a greedy token may. `docs/serving.md` gives what each costs. The decode \
+              step, a draft's verify and every other family take no part. The pass's plan counts the buffers of the \
+              word that runs. Read where the pass's shape is picked.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
         name: PIN_MAIN,
         class: Class::A,
         kind: Kind::Flag,
@@ -861,7 +882,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              (`$BLOOMERY_DATA/derived/<folder name>.draft.gguf`, `--write-draft`), else the \
              plain path, a `draft:` line naming why; the Flint seat of `bloomery-serve` on an exaone-moe file: `mtp` on one slot where \
              the file has the MTP layer, else the plain path, a `draft unset` record naming why \
-             (the plain path on a `flint` file); the Mistral 5 seat of `bloomery-serve`: \
+             (the plain path on a `flint` file); the Hy4 seat of `bloomery-serve`: the DFly2.1 \
+             draft found beside a Hy4.1-flash file on one slot, else the plain path, a `draft unset` \
+             record naming why where one was found and not used; the Mistral 5 seat of `bloomery-serve`: \
              the plain path (the seat drafts only under `mtp`: its saved state does not carry \
              the draft's store); `mtp` at `DEFAULT_DRAFT_DEPTH` drafts a window on one slot where the model's \
              next-token block is found (`bloomery_gpu_mistral5::body::walk::draft_source`), with \
@@ -873,7 +896,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               n-gram lookup draft, one context a resident slot, and `dspark` the DSpark draft \
               (`$BLOOMERY_DSPARK_MODEL`, the file whose `target_layers` the target taps) on \
               one slot, each through the body's two-row verify pass, the DSpark draft's bytes \
-              reserved on its card by the plan before the context is fitted; the qwen3 seat of `bloomery-serve` on a \
+              reserved on its card by the plan before the context is fitted; the Hy4 seat of `bloomery-serve`: \
+              `lookup` serves the n-gram lookup draft on one slot, and `dspark`, or unset, the DFly2.1 block draft \
+              found beside a Hy4.1-flash file, on one slot (`--draft-model` names it; `off` leaves it out, `lookup` beside the flag is refused by name); the qwen3 seat of `bloomery-serve` on a \
               qwen35moe or qwen35 file: `dspark` serves the HF DSpark draft \
               (`$BLOOMERY_DSPARK_MODEL`) on a whole-card load of one slot, and `lookup` serves \
               the n-gram lookup draft on the same whole-card verifying load, one context a \
@@ -1073,7 +1098,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         doc: "A run that drafts (the MTP draft of `generate_qwen3moe`, `generate_glm5next` and \
               their serve seats, and the Flint seat's; the lookup and DSpark drafts of `generate_ds41` and \
               `bloomery-serve-ds41`; the lookup and DSpark drafts of `bloomery-serve`'s qwen3 \
-              seat; the DFlash2 draft of `bloomery-serve`'s raon1 seat; the lookup and MTP drafts of \
+              seat; the DFlash2 draft of `bloomery-serve`'s raon1 seat; the lookup and block drafts of \
+              its Hy4 seat; the lookup and MTP drafts of \
               `generate_metal`, the MTP draft of `bloomery-serve-metal`): how \
               many of a proposal's ids a pass verifies. `cost` \
               (unset) puts the draft behind the width chooser (`runtime::width`): each window \
@@ -1628,6 +1654,26 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               expert on the card, no residency machine, a card without the MXFP8 tile, too few \
               card experts to lend, no memory for its buffers) unset runs units and `on` is \
               refused by name.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: MXFP6,
+        class: Class::A,
+        kind: Kind::OnOff,
+        default: Unset::Means("`on` in a build whose card runs the W8A8 tile, else `off`"),
+        doc: "Mistral 5 from its checkpoint folder (`generate_mistral5`, the Mistral 5 seat of \
+              `bloomery-serve`): `on` holds the matrices every decode step reads (the \
+              delta-product and attention projections, the dense and shared feed-forward, the \
+              next-token block's and the output projection) as six-bit words, 25 bytes a 32 \
+              weights, fitted at the load from the folder's 16-bit values; `off` holds them as \
+              the eight-bit words, 33 bytes, and the output projection by the load's own rule. \
+              The two hold different values, so their bits differ. A folder whose params have \
+              no `quantization` section, a `.gguf` split, and the file `generate_mistral5` \
+              writes keep the words they have either way, and the start names a value that \
+              changed nothing.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,
@@ -2321,10 +2367,11 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
             max: ROUTE_RESIDENT_BONUS_MAX,
         },
         default: Unset::Means(
-            "0.1 on a DeepSeek V4.1 decode whose layers keep some of their experts on the stage \
-             card, beside no draft; 0 beside a draft, on a load that keeps all or none of a \
-             layer's experts on the stage card, in the other families and in a binary that does \
-             not act on the lever",
+            "0.3 on a DeepSeek V4.1 decode whose layers keep some of their experts on the stage \
+             card, beside no draft and no expert tier card (0.1 beside a tier card; the ramp \
+             0.15:0.70 on a pyramid file); 0 beside a \
+             draft, on a load that keeps all or none of a layer's experts on the stage card, in \
+             the other families and in a binary that does not act on the lever",
         ),
         doc: "Routed MoE decode on a load that keeps a hot subset of experts on the card \
               (DeepSeek V4.1's step and pair rows today): a bias toward the experts that are on \
@@ -2347,9 +2394,11 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               `BLOOMERY_DRAFT` and a draft's verify (its rows would pick without the bonus) and \
               on a router that selects by probability alone (a softmax entry, which has no selection bias: \
               Mistral-Large-4's; ERNIE 5.5's split sigmoid router takes the bias in place). \
-              Unset, a V4.1 load takes 0.1 when some routed layer keeps some, not all and not \
-              none, of its experts on the stage card and no draft runs; the picks leave the \
-              trained router's, more with λ. Unset resolves to 0, with no launch and no refusal, \
+              Unset, a V4.1 load takes 0.3 (0.1 beside an expert tier card, the ramp 0.15:0.70 on a \
+              pyramid file) when some routed \
+              layer keeps some, not all and not none, of its experts on the stage card and no \
+              draft runs; the picks leave the trained router's, more with λ. Unset resolves to \
+              0, with no launch and no refusal, \
               beside a draft, on a load whose layers keep every expert or none on the stage card, \
               in every other family (ERNIE 5.5 takes no default: one score only, at one bonus) and in \
               a binary that does not list the lever among those it acts on; the `route bonus` record after the load names λ and why. \
@@ -4305,6 +4354,12 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         "The card a timed run takes, the A6000 when unset; in `tools/box.sh`'s local mode a \
          UUID `nvidia-smi` lists, the machine's one card when unset \
          (`tools/ref/timing-card.sh`).",
+    ),
+    runner(
+        "BLOOMERY_VERIFY_BIN",
+        Some("ref/bench-verify-rows.sh"),
+        "The verify bench of `target/release` `tools/ref/bench-verify-rows.sh` runs, \
+         `bench_verify_rows` when unset (`just bench-hy4-verify` names `bench_hy4_verify`).",
     ),
     runner(
         "BLOOMERY_VISION_BOUND",

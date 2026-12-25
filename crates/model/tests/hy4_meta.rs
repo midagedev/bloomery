@@ -33,7 +33,10 @@ use runtime::stores::{Access, PosBuf};
 
 #[path = "common/hy4_header.rs"]
 mod hy4_header;
-use hy4_header::{KV, PAD_MAPPED, TENSORS, VOCAB, header, header_tables, kv_with, token_map};
+use hy4_header::{
+    KV, PAD_MAPPED, TENSORS, VOCAB, converted_header, converted_kv, converted_tensors, header,
+    header_tables, kv_with, retag, token_map,
+};
 
 /// The layers 0-based that run sparse attention: 0, 1 and every fourth from 5 through 41.
 fn dsa(l: usize) -> bool {
@@ -447,6 +450,60 @@ fn hy4_plan_counts_its_rooms_at_the_floor() {
     );
 }
 
+/// A pass of a card-whole load ([`PlanInputs::card_whole`]) plans on a card that holds every routed
+/// expert, the ring's inputs or not, and is refused by name on one that leaves any on the host; the
+/// same inputs without the word plan on both. FAIL-first: the refusal read off `Plan::host_experts`
+/// over every layer counts the dense lead, which holds no stack, as 512 experts on the host and
+/// refused the whole load.
+#[test]
+fn hy4_card_whole_pass_plans_only_on_a_whole_load() {
+    use model::arch::hy4::place::{PlaceError, stream_ring};
+    const MIB: u64 = 1 << 20;
+    const PASS: u64 = 600 * MIB;
+    const CTX: u64 = 8_192;
+    let card = |total_bytes| CardSpec {
+        name: "CARD",
+        total_bytes,
+        driver_reserve_bytes: 550 * MIB,
+        device: None,
+        free_bytes: None,
+        held_by: None,
+        integrated: false,
+        margin_bytes: None,
+        granule_bytes: workstation::GRANULE,
+    };
+    let split = header("hy4-card-whole");
+    let mut inputs = PlanInputs::describe(&split).expect("the real header describes");
+    inputs.room = (workstation::HOST_USABLE, workstation::HostRead::Given);
+    let layers = inputs.model.layers;
+    let ringed = inputs
+        .clone()
+        .streaming(stream_ring(&inputs).expect("the ring"));
+    for inputs in [inputs, ringed] {
+        let plain = inputs.with_pass_reserve(PASS);
+        let whole = plain.clone().card_whole();
+        // The file is 124 GB: twice its bytes hold every expert, 32 GiB does not.
+        for (total, fits) in [(256 * 1024 * MIB, true), (32_607 * MIB, false)] {
+            let machine = workstation::plan_on(card(total), layers);
+            let levers = PlanLevers::default();
+            let base = plain
+                .plan(&machine, CTX, &levers)
+                .unwrap_or_else(|e| panic!("{total} B plan {CTX} positions: {e}"));
+            assert_eq!(base.host.expert_bytes == 0, fits, "{total} B");
+            match whole.plan(&machine, CTX, &levers) {
+                Ok(plan) => assert!(fits && plan.n_l == base.n_l, "{total} B planned"),
+                Err(PlaceError::HostExperts { host }) => {
+                    assert!(
+                        !fits && host == base.host.expert_bytes,
+                        "{total} B: {host} B"
+                    );
+                }
+                Err(e) => panic!("{total} B: {e}"),
+            }
+        }
+    }
+}
+
 /// A streaming load's inputs keep the stream's ring beside a pass's bytes
 /// ([`PlanInputs::with_pass_reserve`]): the pass's bytes replace the prompt reserve, and the ring's
 /// floor joins after them, so the plan keeps the card experts of the reserve that is their sum,
@@ -823,4 +880,344 @@ fn hy4_engram_rows_are_llamacpps() {
         }
     }
     assert!(bad.is_empty(), "hy4 hash pins differ:\n{}", bad.join("\n"));
+}
+
+/// The file llama.cpp's converter makes of Hy4.1-flash reads as the same 42 layers with no next-token
+/// block, its rope sections read and not listed as unread, and the body covers it: the same
+/// description but the quant types, every need met. A card holds its two f32 compressor projections a
+/// sparse layer as Q8_0 planes, beside the bf16 head both files' cards hold as MXFP8 planes.
+/// Mutants: `nextn_predict_layers` required (no read), `rope.dimension_sections` out of `READ` (the
+/// unread list differs), the compressor's role back to `Attention` (no requantized line).
+#[test]
+fn a_converted_hy41_file_reads_as_the_same_trunk() {
+    const HEAD: &str = "output.weight:bf16:mxfp8_planes";
+    let (ours, theirs) = (header("hy4-official"), converted_header("hy41-converted"));
+    let hp = Hparams::read(&theirs).unwrap_or_else(|e| panic!("hparams: {e}"));
+    assert_eq!((hp.n_block, hp.n_layer), (42, 42));
+    assert_eq!(theirs.tensor_count(), 1380);
+    assert_eq!(hp.sections, Some([12, 10, 10, 0]));
+    let official = Hparams::read(&ours).unwrap_or_else(|e| panic!("hparams: {e}"));
+    assert_eq!((official.sections, official.n_layer), (None, 42));
+    assert!(
+        !unread_keys(&theirs)
+            .iter()
+            .any(|k| k.contains("dimension_sections")),
+        "{:?}",
+        unread_keys(&theirs)
+    );
+    let read = model::arch::hy4::spec::read(&theirs).unwrap_or_else(|e| panic!("read: {e}"));
+    let twin = model::arch::hy4::spec::read(&ours).unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(
+        format!("{:?}", read.spec.layers),
+        format!("{:?}", twin.spec.layers),
+        "the layers' description"
+    );
+    let missing = model::arch::coverage::check(&read.spec, &read.tensors);
+    assert!(missing.is_empty(), "{missing:?}");
+    let requantized: Vec<String> = read
+        .tensors
+        .requantized()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let want: Vec<String> = (0..42)
+        .filter(|&l| dsa(l))
+        .flat_map(|l| {
+            ["gate", "value"]
+                .map(|s| format!("blk.{l}.indexer_compressor_{s}.weight:f32:q8_0_planes"))
+        })
+        .chain([HEAD.to_string()])
+        .collect();
+    let mut got = requantized;
+    got.sort();
+    let mut want = want;
+    want.sort();
+    assert_eq!(got, want);
+    let ours: Vec<String> = twin
+        .tensors
+        .requantized()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(ours, [HEAD]);
+}
+
+/// The description names the think span under the tag the file's own template writes: Tencent's
+/// `:6124c78e`, a converted Hy4.1-flash file's `:opensource`. Under the other's tag the span never closes and every answer
+/// is reasoning, so a template with a third tag is refused by the template's name. Mutant: the span
+/// fixed at Hy4-flash's.
+#[test]
+fn the_think_span_has_the_templates_tag() {
+    use model::arch::hy4::spec::{REASONING, REASONING_41, read};
+    let span = |split: &Split| read(split).map(|r| r.spec.chat.reasoning);
+    assert_eq!(
+        span(&header("hy4-span")).expect("reads"),
+        Some(REASONING),
+        "Hy4-flash"
+    );
+    assert_eq!(
+        span(&converted_header("hy41-span")).expect("reads"),
+        Some(REASONING_41),
+        "Hy4.1-flash"
+    );
+    let third =
+        header_tables::header_of("hy4-third-tag", &kv_with(|m| retag(m, ":third")), TENSORS);
+    let e = span(&third).expect_err("a third tag").to_string();
+    assert!(e.contains("tokenizer.chat_template"), "{e}");
+}
+
+/// Rope sections that are not four counts of the rotated pairs are refused by the key's name: three
+/// values, a sum that is not half `rope.dimension_count`, a value that is no count. Mutant: the sum
+/// check removed.
+#[test]
+fn rope_sections_that_do_not_fill_the_rope_are_refused() {
+    for (tag, v) in [
+        ("three", serde_json::json!([12, 10, 10])),
+        ("sum", serde_json::json!([12, 10, 12, 0])),
+        ("text", serde_json::json!(["12", "10", "10", "0"])),
+    ] {
+        let kv = converted_kv(|m| {
+            m.insert("hy_v4_flash.rope.dimension_sections".into(), v);
+        });
+        let split = header_tables::header_of(
+            &format!("hy41-sections-{tag}"),
+            &kv,
+            &converted_tensors(|_, _| None),
+        );
+        let got = refusal(&split);
+        assert!(got.contains("rope.dimension_sections"), "{tag}: {got:?}");
+    }
+}
+
+/// The stack types a file may carry are the ones both legs of the body run: a gate, an up and a down
+/// the card's leg has an arm and a prompt GEMM for, on rows the host's fused kernels read at the
+/// stacks' width (1536; a down of 32-value blocks then runs on the host alone, as the plan holds no card format for it), and BF16, which the next-token block's stacks hold and no leg loads. A type
+/// a kernel is added for turns this red until the list takes it. Mutant: Q3_K in the gate's list, or
+/// IQ4_XS out of the down's.
+#[test]
+fn the_stack_types_are_the_ones_both_legs_run() {
+    use gguf::arch::hy_v4_flash::allowed_types;
+    use model::placement::kernels;
+    let types: Vec<GgmlType> = gguf::qtype::QROWS.iter().map(|r| r.ty).collect();
+    let both = |arm: fn(GgmlType) -> bool| -> Vec<GgmlType> {
+        types
+            .iter()
+            .copied()
+            .filter(|&ty| {
+                ty == GgmlType::BF16
+                    || (arm(ty) && kernels::gemm(ty).is_some() && qdot::fuses(ty, 1536))
+            })
+            .collect()
+    };
+    let listed = |stem: &str| -> Vec<GgmlType> {
+        let l = allowed_types(stem).expect("a stem of the table");
+        types.iter().copied().filter(|ty| l.contains(ty)).collect()
+    };
+    for stem in ["ffn_gate_exps.weight", "ffn_up_exps.weight"] {
+        assert_eq!(listed(stem), both(kernels::card_gate_up_runs), "{stem}");
+    }
+    let down = "ffn_down_exps.weight";
+    assert_eq!(listed(down), both(kernels::card_down_runs), "{down}");
+}
+
+/// Of the other published files' stacks, the IQ2_M's (IQ2_S gate and up, IQ2_S and IQ3_S down) read
+/// and are covered; a Q3_K gate or up, which the card's leg has no arm for, is refused by the tensor's
+/// name and its type. Mutant: IQ2_S out of the table's list; Q3_K put in.
+#[test]
+fn the_published_stacks_open_or_are_refused_by_name() {
+    let iq2_m = |part: &str, l: usize| {
+        Some(if part == "down" && l < 6 {
+            "IQ3_S"
+        } else {
+            "IQ2_S"
+        })
+    };
+    let split = header_tables::header_of(
+        "hy41-iq2m",
+        &converted_kv(|_| {}),
+        &converted_tensors(iq2_m),
+    );
+    let read = model::arch::hy4::spec::read(&split).unwrap_or_else(|e| panic!("read: {e}"));
+    let missing = model::arch::coverage::check(&read.spec, &read.tensors);
+    assert!(missing.is_empty(), "{missing:?}");
+    let q3 = |part: &str, _: usize| (part != "down").then_some("Q3_K");
+    let split =
+        header_tables::header_of("hy41-q3km", &converted_kv(|_| {}), &converted_tensors(q3));
+    let got = refusal(&split);
+    assert!(
+        got.contains("ffn_gate_exps.weight is q3_K") && got.contains("82 such"),
+        "{got}"
+    );
+}
+
+/// A whole-card load holds every tensor in the format a placed plan gives it, on Tencent's header and
+/// on the converted one: the loader's rule for the file's type, and the role's where it differs
+/// (`roles::card_format`). Mutant: `roles::card_format` answering `None` (the two f32 projections of a
+/// sparse layer load as f32 rows, which the pool kernels refuse).
+#[test]
+fn a_whole_load_takes_the_plans_formats() {
+    use model::arch::hy4::roles;
+    use model::placement::file_card_format;
+    for split in [header("hy4-formats"), converted_header("hy41-formats")] {
+        let hp = Hparams::read(&split).unwrap_or_else(|e| panic!("hparams: {e}"));
+        let model = roles::classify(&split, &hp).unwrap_or_else(|e| panic!("roles: {e}"));
+        for t in model.tensors.iter().filter(|t| t.role != Role::EngramTable) {
+            let whole = roles::card_format(&hp, &t.name, t.ty)
+                .or_else(|| file_card_format(&t.name, t.ty, t.dims[0]));
+            assert_eq!(whole, model.card_format(t), "{}", t.name);
+        }
+    }
+}
+
+/// A file whose dense part is BF16 loads each projection in the file's words, the form its site runs,
+/// on a whole card and in a plan alike: every stem the type table lists for the dense sites, and no
+/// other. Mutant: a stem out of `roles::PROJECTIONS` (that projection loads as f32 rows, which its
+/// BF16 site refuses), or `roles::classify` without its `bf16_words`.
+#[test]
+fn a_bf16_dense_part_keeps_its_words() {
+    use gguf::arch::hy_v4_flash::allowed_types;
+    use model::arch::hy4::roles;
+    use model::placement::CardFormat;
+    // The dense sites' list is the one of `attn_output`: the K types beside Q8_0 and BF16.
+    let dense = allowed_types("attn_output.weight").expect("a stem of the table");
+    let stem_of = |name: &str| name.splitn(3, '.').nth(2).unwrap_or(name).to_string();
+    let is_dense =
+        |name: &str| name.starts_with("blk.") && allowed_types(&stem_of(name)) == Some(dense);
+    let table: String = converted_tensors(|_, _| None)
+        .lines()
+        .map(|line| {
+            let mut col: Vec<&str> = line.split('\t').collect();
+            if is_dense(col[0]) {
+                col[1] = "BF16";
+            }
+            format!("{}\n", col.join("\t"))
+        })
+        .collect();
+    let split = header_tables::header_of("hy41-bf16", &converted_kv(|_| {}), &table);
+    let hp = Hparams::read(&split).unwrap_or_else(|e| panic!("hparams: {e}"));
+    let model = roles::classify(&split, &hp).unwrap_or_else(|e| panic!("roles: {e}"));
+    let mut words = 0;
+    for t in model.tensors.iter().filter(|t| t.ty == GgmlType::BF16) {
+        assert!(is_dense(&t.name) || t.name == "output.weight", "{}", t.name);
+        if is_dense(&t.name) {
+            let whole = roles::card_format(&hp, &t.name, t.ty);
+            assert_eq!(whole, Some(CardFormat::Bf16Raw), "{}", t.name);
+            assert_eq!(model.card_format(t), whole, "{}", t.name);
+            words += 1;
+        }
+    }
+    assert!(words > 42 * 5, "{words}");
+}
+
+/// BF16 where only the next-token block has a use for it is refused at the header, by the tensor's name
+/// and the types its trunk site runs: the per-head latent matrices and the pooled compressor, on a
+/// trunk layer. The same types on block 42 read. Mutant: `hparams::read` without `trunk_types_agree`
+/// (the file reads, plans and loads, and stops at its first token).
+#[test]
+fn a_trunk_block_in_bf16_where_no_site_reads_it_is_refused() {
+    for stem in [
+        "attn_k_b.weight",
+        "attn_v_b.weight",
+        "indexer_compressor_gate.weight",
+        "indexer_compressor_value.weight",
+    ] {
+        let name = format!("blk.5.{stem}");
+        let split = header_edited(
+            "hy4-trunk-bf16",
+            |_| {},
+            |line| {
+                let mut col: Vec<&str> = line.split('\t').collect();
+                if col[0] == name {
+                    col[1] = "BF16";
+                }
+                Some(col.join("\t"))
+            },
+        );
+        let got = refusal(&split);
+        assert!(
+            got.contains(&name) && got.contains("trunk reader runs") && got.contains("q8_0"),
+            "{name}: {got}"
+        );
+    }
+}
+
+/// The type `tools/quant-rules/hy41-flash-fast.rules` gives tensor `name` where the written set holds
+/// another than the converted file: the rules' stems, and the n-gram table as Tencent stores it.
+fn fast_type(name: &str) -> Option<&'static str> {
+    let stem = name
+        .strip_prefix("blk.")
+        .and_then(|r| r.split_once('.'))
+        .map_or(name, |(_, stem)| stem);
+    match stem.strip_suffix(".weight")? {
+        "attn_gate" | "ffn_gate_exps" | "ffn_up_exps" | "ffn_down_exps" => Some("Q4_K"),
+        "attn_output" | "attn_q_a" | "attn_q_b" | "attn_kv_a_mqa" | "ffn_gate" | "ffn_up"
+        | "ffn_down" | "ffn_gate_shexp" | "ffn_up_shexp" | "ffn_down_shexp" | "ffn_routed_down"
+        | "ffn_routed_up" => Some("Q5_K"),
+        "output" => Some("Q6_K"),
+        "per_layer_token_embd" => Some("F8E4M3"),
+        _ => None,
+    }
+}
+
+/// The narrower set (`tools/quant-rules/hy41-flash-fast.rules`: `attn_gate` and the experts Q4_K, the
+/// other dense projections Q5_K, the head Q6_K, the n-gram table F8_E4M3) reads, is covered by the
+/// body and plans on one card with a host share and on a card that holds every expert, each dense
+/// projection counted at its file's own bytes. Mutants: Q5_K or Q4_K out of the type table's `DENSE`, or
+/// Q6_K out of its `HEAD` (the header is refused by the first such tensor's name); a Q5_K projection
+/// counted at Q8_0's bytes.
+#[test]
+fn the_narrower_set_reads_and_plans() {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    /// What the written file's header sums to over every tensor but the experts, the embedding and the
+    /// n-gram table (4,871,022,900 bytes), less what the compressor's 24 f32 projections shed as Q8_0
+    /// planes (1,572,864 to 417,792).
+    const DENSE: u64 = 4_871_022_900 - 1_572_864 + 417_792;
+    let table: String = converted_tensors(|_, _| None)
+        .lines()
+        .map(|line| {
+            let mut col: Vec<&str> = line.split('\t').collect();
+            if let Some(ty) = fast_type(col[0]) {
+                col[1] = ty;
+            }
+            format!("{}\n", col.join("\t"))
+        })
+        .collect();
+    let split = header_tables::header_of("hy41-fast", &converted_kv(|_| {}), &table);
+    let read = model::arch::hy4::spec::read(&split).unwrap_or_else(|e| panic!("read: {e}"));
+    let missing = model::arch::coverage::check(&read.spec, &read.tensors);
+    assert!(missing.is_empty(), "{missing:?}");
+    let mut inputs = PlanInputs::describe(&split)
+        .and_then(|i| i.runnable())
+        .unwrap_or_else(|e| panic!("inputs: {e}"));
+    inputs.room = (workstation::HOST_USABLE, workstation::HostRead::Given);
+    let on = |total: u64| {
+        let card = CardSpec {
+            name: "card",
+            total_bytes: total,
+            driver_reserve_bytes: 550 * MIB,
+            device: None,
+            free_bytes: None,
+            held_by: None,
+            integrated: false,
+            margin_bytes: None,
+            granule_bytes: workstation::GRANULE,
+        };
+        let machine = workstation::plan_on(card, inputs.model.layers);
+        let plan = inputs
+            .plan(&machine, 32_768, &PlanLevers::default())
+            .unwrap_or_else(|e| panic!("a card of {total} B: {e}"));
+        assert_eq!(
+            plan.cards[0].dense_bytes, DENSE,
+            "dense bytes on a card of {total} B"
+        );
+        (plan.n_l.iter().sum::<u64>(), plan.host.expert_bytes)
+    };
+    let (small, whole) = (on(32 * GIB), on(120 * GIB));
+    println!(
+        "the narrower set at 32,768 positions: {} experts on a card of 32 GiB with {} B on the host, {} on one of 120 GiB",
+        small.0, small.1, whole.0
+    );
+    assert!(small.0 > 0 && small.1 > 0);
+    assert_eq!(whole, (41 * 512, 0));
 }

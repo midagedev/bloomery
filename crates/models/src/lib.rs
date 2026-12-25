@@ -1318,8 +1318,8 @@ pub enum ToolFormat {
     /// Mistral's `[TOOL_CALLS]NAME[ARGS]{json}`, one markup per call with no
     /// call id and nothing between calls (Mistral Large 4's template).
     Mistral,
-    /// Hy4-flash's call markup: GLM's key and value tags with the template's token suffix on
-    /// every tag and a `<tool_calls>` wrapper around the calls.
+    /// Hy4-flash's call markup, and Hy4.1-flash's: GLM's key and value tags with the template's
+    /// token suffix on every tag (one of two, by file) and a `<tool_calls>` wrapper around the calls.
     Hy4,
     /// Inkling 2's call blocks: the assistant turn is a list of blocks, each opened by
     /// `<|message_model|>` and closed by `<|end_message|>`, and a call is

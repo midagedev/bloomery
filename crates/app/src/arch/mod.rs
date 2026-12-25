@@ -86,9 +86,9 @@ pub struct HybridCfg {
     /// The pages the run read from the stage card for the K/V levers: the load's plan of inputs
     /// read again from the file counts the rooms' rounding and host pages as the run's did.
     pub pages: RoomPages,
-    /// Whether the load carries the file's in-file MTP layer beside the target: its card bytes are
-    /// the plan's reserve ([`Batch::configure_draft`]) and the body opens by
-    /// [`Batch::open_placed_drafted`]. A family with no such layer refuses it by name.
+    /// Whether the load carries what a draft needs beside the target, the file's in-file MTP layer
+    /// or the body's verify: its card bytes are the plan's reserve ([`Batch::configure_draft`]) and
+    /// the body opens by [`Batch::open_placed_drafted`]. A family with neither refuses it by name.
     pub draft: bool,
     /// Full-attention `(K, V)` cache storage format (`KvPair::F16` by default).
     pub full_kv: KvPair,
@@ -185,8 +185,9 @@ pub trait Batch: ChainBody + Rollback + Sized {
         slots: NonZeroUsize,
     ) -> Result<GpuModel<Self>, GpuError>;
 
-    /// [`Batch::open_placed`] with the file's in-file MTP layer loaded beside the target. A family
-    /// whose body has none refuses by name (the default).
+    /// [`Batch::open_placed`] with what a draft needs loaded beside the target: the file's in-file
+    /// MTP layer, or the body's verify. A family whose body has neither refuses by name (the
+    /// default).
     fn open_placed_drafted(
         _file: Model,
         _plan: &Plan<'_>,
@@ -201,9 +202,11 @@ pub trait Batch: ChainBody + Rollback + Sized {
         ))
     }
 
-    /// The plan inputs with the MTP layer's card bytes kept out of the expert budget, called once
-    /// after [`Batch::configure`] when the load drafts ([`HybridCfg::draft`]). A family whose body
-    /// has no layer refuses by name (the default).
+    /// The plan inputs with the card bytes a drafted load makes beside its trunk kept out of the
+    /// expert budget, called once after [`Batch::configure`] when the load drafts
+    /// ([`HybridCfg::draft`]): the in-file MTP layer's and its verify's, or the verify's alone where
+    /// the draft is the session's own or a file beside the target. A family whose body verifies no
+    /// draft refuses by name (the default).
     fn configure_draft(_inputs: &mut Self::Inputs) -> Result<(), GpuError> {
         Err(GpuError::plan(
             Self::WHAT,

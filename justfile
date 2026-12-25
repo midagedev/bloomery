@@ -400,7 +400,8 @@ gate-gpu-nvfp4:
 
 # MXFP8 dense gemv and wide tile (bloomery_gpu::q8f32, Gemm32Kernels) at attn_q_b / attn_output / ssm_f_b shapes of a 4,096-wide model,
 # synthetic tensors loaded through Weights::load_where: every output written, within the derived band of the host dequant, bit for
-# bit the host walk; the Q8_0 site gemv and the F32 tile bit for bit their rules; the load's refusals by name.
+# bit the host walk; the Q8_0 site gemv and the F32 tile bit for bit their rules; every kernel over six-bit words bit for bit its
+# eight-bit twin on the same codes; the load's refusals by name.
 # `gate_mxfp8 --bench-kernels` prices the gemv beside Q8_0.
 gate-gpu-mxfp8:
     ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features gpu --bin gate_mxfp8 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_mxfp8 && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mxfp8'
@@ -1030,6 +1031,15 @@ bench-picks *ARGS:
 verify_card := env_var_or_default('BLOOMERY_VERIFY_CARD', 'docs/cards/dspine-verify-k.card')
 bench-verify-rows *ARGS:
     ./tools/box.sh '{{precheck}} {{verify_card}} && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin bench_verify_rows && BLOOMERY_LEASE_CARD={{verify_card}} bash tools/ref/bench-verify-rows.sh {{ARGS}}'
+
+# The verify-cost bench of a placed Hy4-flash load (lead-only on the box): a decode step and `runtime::Verify` passes of 2, 4, 6 and 8
+# rows with their commits over the same greedy ids after a 512-id prompt, on the seat's plan (`bench_hy4_verify`'s doc), under the lease
+# and the prediction card docs/cards/hy4-verify-k.card (BLOOMERY_HY4_VERIFY_CARD names another). Prints a `verify rows` record a width
+# and a `hy4 verify` line (the host leg's ms, the host picks and the distinct host experts of a pass). ARGS go to the bin: `--model`
+# (the released file; BLOOMERY_REF_MODEL otherwise), `--ctx`, `--depth`, `--ids`, `--ks`, `--text`.
+hy4_verify_card := env_var_or_default('BLOOMERY_HY4_VERIFY_CARD', 'docs/cards/hy4-verify-k.card')
+bench-hy4-verify *ARGS:
+    BLOOMERY_MODEL=hy_v4_flash ./tools/box.sh '{{precheck}} {{hy4_verify_card}} && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features hy4 --release --bin bench_hy4_verify && BLOOMERY_LEASE_CARD={{hy4_verify_card}} BLOOMERY_VERIFY_BIN=bench_hy4_verify bash tools/ref/bench-verify-rows.sh {{ARGS}}'
 
 # The bench's bit check alone, on any card and with no timing lease: every pair's candidates give the same bits.
 bench-picks-check *ARGS:
@@ -3459,7 +3469,8 @@ gate-q38-serve-rules:
     ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features deepseek41,gemma-embedding2,hf --lib -- serve_client:: && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features deepseek41,gemma-embedding2,hf --lib -- serve_config:: && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features deepseek41,gemma-embedding2,hf --lib -- record::tests::width_records && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features deepseek41,gemma-embedding2,hf --bin bloomery-serve-qwen38 && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features deepseek41 --bin soak_ds41_serve && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,mimo2,solar2,minimaxm3,flint,vision,gemma-embedding2,hf,checkpoint --bin gate_clef_serve'
 
 # The shared draft's prompt boundaries and per-slot costs in the other serve targets that include it, and the Raon seat's
-# unset draft rule: a request drafts while its think span is open, up to the tag that closes it. The launcher's checks
+# unset draft rule: a request drafts while its think span is open, up to the tag that closes it; and the Mistral 5 seat's own
+# (its cache files' identity, its template). The launcher's checks
 # before the fetch (`gate_serve_preflight`, `shared/serve_preflight_tests.rs`) start the seat binaries the recipe builds first, each at the feature
 # set the other gates build it at (`bloomery-serve` at the release list, with `vision`; the stand-alone ds41 and qwen38 seats at theirs), so the
 # files in target/release are the ones every lane runs. The clauses are unit tests of one bin (`--bin`): a `--test` target would compile and
@@ -3473,7 +3484,7 @@ gate-q38-serve-rules:
 # widen this gate's reach to every file of the lib. Host only, no card or gate lock.
 [group('host')]
 gate-serve-draft-rules:
-    ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop --bin bloomery-serve --bin bloomery-serve-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop --release --bin bloomery-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,vision,gemma-embedding2,hf --release --bin bloomery-serve-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,gemma-embedding2,hf --release --bin bloomery-serve-qwen38 && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop --bin gate_serve_preflight'
+    ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop,mistral5 --bin bloomery-serve --bin bloomery-serve-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop --release --bin bloomery-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,vision,gemma-embedding2,hf --release --bin bloomery-serve-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,gemma-embedding2,hf --release --bin bloomery-serve-qwen38 && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop --bin gate_serve_preflight'
 
 # The V4.1 binaries' `--place` word (`generate::Place`, behind the deepseek41 feature like bind): each alias and its card
 # list (`a6000+3090` is `bp`) planning the machine its plan function makes, a list word planning its own cards, and every
@@ -3759,7 +3770,7 @@ weekly-gpu-ds41-flowcounts:
 # identical and the draft arm both kept and rejected a proposal (0 < accepts < proposals in its draft summary).
 # The draft arm runs at BLOOMERY_MTP_WIDTH=fixed: the gate pins the draft's tokens, and the width chooser's `cost` mode
 # decides on host wall time, so under load it verifies only its warm-up passes.
-# The plain arm runs at BLOOMERY_ROUTE_RESIDENT_BONUS=0: an unset bonus is 0.1 on a V4.1 decode with a hot subset on the card and 0
+# The plain arm runs at BLOOMERY_ROUTE_RESIDENT_BONUS=0: an unset bonus is not 0 on a V4.1 decode with a hot subset on the card and 0
 # beside a draft (its verify rows pick without it), so the plain arm is pinned to the draft arm's picks; gate_serve_start's (s11)
 # holds the unset default and the draft's 0.
 # Two loads, each its own tools/gpu-gate.sh run: the gate compares the CLI's two arms as shipped; logs in target/draft-gate/.
@@ -4824,9 +4835,9 @@ weekly-gpu-glm5next-media-serve:
 # meets: an unknown name 64, a path given as a name 64 with `-m` in `next`, an embedding file 65, a card budget below the floor 80, a bad
 # lever 78, a held port 83 found before the load, each ending in an `error` event of its code. The launcher's checks (`gate_serve_preflight`) run beside it: the normal inputs reaching the fetch, and a seat word alone starting by name and refusing offline as `network`. Each of (s1) to (s3) is preceded by a `--plan`
 # run of its arguments. It holds the image-flag starts at the fixture tier, which the real-tier seat gates do not. The bloomery-serve built is the release's
-# (--features glm5next,clef,vision,mimo2,solar2). Both cards in view
-# (BLOOMERY_CARD=both: both gate locks, alone in a batch): with `--place a` the other card is off the plan, so the tower sits there and no
-# fixture card budget has to hold its reserve; one card in view would drop the repo's projector or refuse the reserve. Fixture-only
+# (--features glm5next,clef,vision,mimo2,solar2). One card in view: the tower's bytes are a reserve of the stage card's plan, and a projector
+# the repo brought runs on demand. With `BLOOMERY_CARD=both` (both gate locks, alone in a batch) `--place a` leaves the other card off the
+# plan and the tower sits there; the gate reads the cards in view and wants the seat that goes with them. Fixture-only
 # (tools/ref/fixture-only.sh): the real tier would hash the real shards and start the real model three times, so a real-tier batch
 # defers the recipe by name. Predicted wall [derived from gate-times.tsv: glm5next-twocard at the fixture tier is 49 s median over eight
 # loads, qwen38-serve 89 s over ten-plus spawns]: four starts of about 8 s, three `--plan` runs of about 2 s, a warm build, the sha256 of the
@@ -4837,7 +4848,7 @@ weekly-gpu-glm5next-media-serve:
 # (`--bin`: no other bin of the package is compiled or linked) against the `bloomery-serve` the first command built.
 [group('solo')]
 gate-gpu-serve-start-glm:
-    BLOOMERY_MODEL=glm5next BLOOMERY_CARD=both ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-serve-start-glm && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_serve_start && D=target/serve-start-gate/glm && rm -rf $D && mkdir -p $D && bash tools/gpu-gate.sh gate_serve_start --family glm --dir $D'
+    BLOOMERY_MODEL=glm5next ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-serve-start-glm && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_serve_start && D=target/serve-start-gate/glm && rm -rf $D && mkdir -p $D && bash tools/gpu-gate.sh gate_serve_start --family glm --dir $D'
     ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-serve-start-glm && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --bin gate_serve_preflight -- --ignored --exact preflight::hw_a_device_list_alias_reaches_the_selected_seat'
     ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-serve-start-glm && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --bin gate_serve_preflight -- --ignored --exact preflight::hw_preflight_normal_inputs_reach_the_fetch'
     ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-serve-start-glm && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --bin gate_serve_preflight -- --ignored --exact preflight::hw_a_seat_word_alone_starts_by_name_and_refuses_offline'
@@ -4854,7 +4865,7 @@ gate-gpu-serve-start-glm:
 # `--plan` runs of about 3 s over the same set, 14 s + 10 s + 6 s]; the bound is the runner's 900 s.
 [group('solo')]
 gate-gpu-serve-start-ds41:
-    BLOOMERY_MODEL=deepseek41 BLOOMERY_CARD=both ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-serve-start-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_serve_start && D=target/serve-start-gate/ds41 && rm -rf $D && mkdir -p $D && bash tools/gpu-gate.sh gate_serve_start --family ds41 --dir $D'
+    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-serve-start-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_serve_start && D=target/serve-start-gate/ds41 && rm -rf $D && mkdir -p $D && bash tools/gpu-gate.sh gate_serve_start --family ds41 --dir $D'
 
 # The MiMo seat of `bloomery-serve` (gate_mimo2_serve): the refusals before any load (--plan's default context, the one
 # slot, the tier card), one server at --ctx 4160 --parallel 1 holding its load and listening records, the three prompts'
@@ -4901,7 +4912,7 @@ gate-qwen4exp-meta:
 # and every request under an HTTP timeout, so the driver ends when the server does.
 # The server starts at BLOOMERY_ROUTE_RESIDENT_BONUS=0: the trace is the reference of the router's own picks (the
 # set D2 trains on), bloomery-serve-ds41 acts on the lever, and under plan (a), which leaves host experts, an
-# unset bonus is 0.1 where the load keeps a hot subset on the card and no draft runs, which moves the picks the
+# unset bonus is 0.3 (0.1 beside a tier card) where the load keeps a hot subset on the card and no draft runs, which moves the picks the
 # trace records (docs/research/route-dials.md says the same of a census). A reference trace, not a gate: its
 # defaults twins row is a dated none.
 route-trace-chat OUT PROMPTS='tools/ref/data/d2-prompts-ko.tsv,tools/ref/data/d2-prompts-en-code.tsv':
@@ -5089,6 +5100,14 @@ gate-gpu-ergo-prefill:
 gate-gpu-glimmer-body:
     BLOOMERY_MODEL=muse-glimmer ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glimmer-body && bash tools/gate.sh --oxide --release -p bloomery-gpu-glimmer --lib && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glimmer --release --bin gate_glimmer_body && env -u BLOOMERY_CARD_BUDGET -u BLOOMERY_FIXTURE_MODEL BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glimmer_body'
 # --- end glimmer-body ---
+
+# --- glimmer-host ---
+# Muse Glimmer's first layers on the host (`--host-layers`, gate_glimmer_host's doc): a ten-layer cut of Meta's Q4_K file
+# (tools/ref/glimmer-q4k-cut.py --layers 10, /models/fixtures/glimmer-q4k/) split five and five, against the same file whole on the
+# card and mainline llama.cpp's frozen node dumps (refset family lcpp-glimmer). Fixture tier only. One card (any idle one, 12 GB or more).
+gate-gpu-glimmer-host:
+    BLOOMERY_MODEL=muse-glimmer ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glimmer-host && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glimmer --release --bin gate_glimmer_host && env -u BLOOMERY_CARD_BUDGET -u BLOOMERY_FIXTURE_MODEL BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glimmer_host'
+# --- end glimmer-host ---
 
 # --- glimmer-dflash (round g5) ---------------------------------------------------------------------------------------------------------
 # Muse Glimmer's verify of 8 rows behind the session (gate_glimmer_dflash's doc): on the NVFP4 fixture cut, a replay draft that
@@ -5383,6 +5402,26 @@ exaone-kld IDS +RUNS:
 ds41-kld +ARGS:
     BLOOMERY_MODEL=deepseek41 BLOOMERY_CARD=a6000 ./tools/box.sh 'bash tools/ref/real-only.sh ds41-kld && export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin ppl_ds41 && BLOOMERY_GATE_BOUND=${BLOOMERY_GATE_BOUND:-3600} bash tools/gpu-gate.sh ppl_ds41 {{ARGS}}'
 
+# Hy4-flash's and Hy4.1-flash's loss tool (ppl_hy4's doc): the file BLOOMERY_REF_MODEL names (its first shard) over the ids of
+# `--ids FILE` (one id a line) or of another base (`--ids-of BASE.kld`) for each `--run CTX[xCHUNKS]=OUT.kld`, written as ik's
+# KL-divergence base files on the box. `kld_diff A.kld B.kld [--groups N[,N...]]` prints the loss of B against A, and each group of
+# chunks beside the whole. The n-gram table is read at random rows for every id, so its shard belongs on an SSD. One card (its gate
+# lock, not the timing lease; no number of it is a timing). Real tier only. The run is bounded at 60 minutes (BLOOMERY_GATE_BOUND).
+hy4-kld +ARGS:
+    BLOOMERY_MODEL=hy_v4_flash ./tools/box.sh 'bash tools/ref/real-only.sh hy4-kld && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features hy4 --release --bin ppl_hy4 --bin kld_diff && BLOOMERY_GATE_BOUND=${BLOOMERY_GATE_BOUND:-3600} BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh ppl_hy4 {{ARGS}}'
+
+# Hy4-flash's importance collection on the fixture (gate_hy4_imatrix's doc): two chunks of 256 ids by the prompt pass and by steps, each
+# file's names, counts and sums against the fixture's own weights, and the two files against each other. Fixture-only. One card.
+# [predicted wall: two loads of the fixture and 512 steps of a few ms; under a minute after a warm build]
+gate-gpu-hy4-imatrix:
+    BLOOMERY_MODEL=hy_v4_flash ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-hy4-imatrix && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features hy4 --release --bin gate_hy4_imatrix --bin generate_hy4 && D=target/hy4-imatrix-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_imatrix --dir $D'
+
+# Hy4-flash's and Hy4.1-flash's importance matrix (generate_hy4's doc): `--imatrix OUT --ids IDS --ctx N` over the file
+# BLOOMERY_REF_MODEL names, written every `--save-every K` chunks and taken up again with `--resume`. One card (its gate lock). Real
+# tier only. The run is bounded at 60 minutes (BLOOMERY_GATE_BOUND); a collection longer than that goes on with `--resume`.
+hy4-imatrix +ARGS:
+    BLOOMERY_MODEL=hy_v4_flash ./tools/box.sh 'bash tools/ref/real-only.sh hy4-imatrix && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features hy4 --release --bin generate_hy4 && BLOOMERY_GATE_BOUND=${BLOOMERY_GATE_BOUND:-3600} BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh generate_hy4 {{ARGS}}'
+
 # The verify pass's cost in decode steps (gate_exaone_verify's `--time`): one plain step and one pass of two rows over the plain
 # run's own next ids, medians, c_v = pass / step, under the timing lease (tools/ref/time-gate.sh) on the timing card. The model is
 # the profile's file, or the real one through BLOOMERY_REF_MODEL (a prediction card in BLOOMERY_BOX_ENV names the run).
@@ -5661,6 +5700,17 @@ build-ref-hy4:
 dump-ref-hy4:
     BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S=20 BLOOMERY_MODEL=hy_v4_flash ./tools/box.sh 'bash tools/ref/hy4-dump.sh'
 
+# The DFly2.1 draft's host reference (tools/ref/hy4/dfly_ref.py, written from SGLang's definition): a seeded cut of the draft's file, a cut
+# target and one block's stages on two cases, into $BLOOMERY_DATA/fx_ref_hy4_dfly_nvfp4. numpy on the CPU for a second: no card, no lease, no
+# model file. A set already there is refused.
+dump-ref-hy4-dfly:
+    BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S=5 ./tools/box.sh 'python3 -I tools/ref/hy4/dfly_ref.py fixture "${BLOOMERY_DATA:-/root/bloomery-data}/fx_ref_hy4_dfly_nvfp4"'
+
+# The same reference over the released draft's folder on a seeded target, into $BLOOMERY_DATA/ref_hy4_dfly_nvfp4 (about 8 MB). numpy in f64 over
+# the 1.70 GB file, one block an anchor until no id turns on the card's rounding: about 6 min on the workstation, no card, no lease.
+dump-ref-hy4-dfly-real FOLDER='/data/models/Hy4.1-flash-DFly2.1':
+    BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S=350 ./tools/box.sh 'python3 -I tools/ref/hy4/dfly_ref.py real "${BLOOMERY_DATA:-/root/bloomery-data}/ref_hy4_dfly_nvfp4" {{FOLDER}}'
+
 # --- end hy4-ref ---
 
 
@@ -5684,6 +5734,14 @@ gate-gpu-hy4-attn:
 gate-gpu-hy4-e2e:
     BLOOMERY_MODEL=hy_v4_flash ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-hy4-e2e && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features hy4 --release --bin gate_hy4_e2e && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_e2e'
 
+# Hy4.1-flash's DFly2.1 block draft on one card (gate_hy4_dfly's doc): the fused rows, five layers over the target's own cache rows at its
+# listed positions, the head and the seven-slot correction with its confidences, against the f64 host reference's frozen seeded cut
+# (refset family seeded-hy4-dfly, `just dump-ref-hy4-dfly`): every stage by its band, the ids, the graph's replay at another position, the store
+# rows written, the draft folder's discovery and the refusals. No target model, so the fixture tier only. With `--draft FOLDER`, the
+# released draft's folder instead, against its own set (`just dump-ref-hy4-dfly-real`).
+gate-gpu-hy4-dfly *ARGS:
+    ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-hy4-dfly && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features hy4,dspark-hf --release --bin gate_hy4_dfly && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_dfly {{ARGS}}'
+
 # Hy4-flash's prompt batch on one card (gate_hy4_pp's doc): a prompt as one pass a layer over every row (the projections and the latent
 # routed experts as grouped int8 GEMMs, the sparse layers' selector and the window layers' staged ring over the call's rows) against the
 # decode chain over the same ids, on the fixture file. On the five prompt sets (set e at 93 ids) and a 300-id prompt (index ring and
@@ -5695,6 +5753,16 @@ gate-gpu-hy4-e2e:
 # batches milliseconds; ~25 s after a warm build]
 gate-gpu-hy4-pp:
     BLOOMERY_MODEL=hy_v4_flash ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-hy4-pp && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features hy4 --release --bin gate_hy4_pp && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_pp'
+
+# Hy4-flash's verify (gate_hy4_verify's doc): a pass of 2 to 8 rows against as many decode steps on the fixture file, bit for bit in
+# every row's argmax and logits and in every store a later launch reads, and the commit of every accepted count from 1 to the pass's
+# rows with 20 steps after it, from positions whose rows wrap the window ring, split a pool and wrap the index ring. On a placed load
+# with experts on the card and on the host, the whole-card load, and a load under a residency machine (a band). Negative controls: the
+# window ring, the open pool's rows and the engram history each left out of the take-back must be seen. Also passes one after another,
+# the lookup draft against plain steps, and the block draft's tap. Fixture-only (tools/ref/fixture-only.sh): the whole-card load.
+# [predicted wall: ~130 prompt calls and ~4,000 steps and passes of 1 to 3 ms and four fixture loads; ~60 s after a warm build]
+gate-gpu-hy4-verify:
+    BLOOMERY_MODEL=hy_v4_flash ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-hy4-verify && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features hy4 --release --bin gate_hy4_verify && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_verify'
 
 # --- end hy4-attn ---
 # --- hy4dsa ---
@@ -5798,6 +5866,24 @@ gate-inkling2v-serve:
 gate-gpu-hy4-serve:
     BLOOMERY_MODEL=hy_v4_flash ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-hy4-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_hy4_serve && D=target/hy4-serve-gate && rm -rf $D && mkdir -p $D && M=/models/mmproj/AngelSlim--Hy4-flash-GGUF/mmproj-Hy4-flash-bf16.gguf && if test -f $M; then P="--mmproj $M"; else P=""; fi && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_serve --dir $D $P'
 
+# gate-gpu-hy4-serve's clauses (the image one aside) on the fixture in the form llama.cpp's converter gives a Hy4.1-flash file: an IQ4_NL
+# n-gram table, F32 compressor projections loaded as Q8_0 planes, rope sections, no next-token block (the hy_v4_flash-conv profile's hy41
+# fixture; `fixture fetch hy41 /models/fixtures/hy41` writes it from the header of Xylolabs' file, nothing else downloaded). The bytes are
+# held against the engine itself (one slot against two, pass against steps): no llama.cpp set is dumped from this fixture.
+gate-gpu-hy41-serve:
+    BLOOMERY_MODEL=hy_v4_flash-conv ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-hy41-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_hy4_serve && D=target/hy41-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_serve --dir $D'
+
+# The narrower Hy4.1-flash set's types on the card: the hy_v4_flash-conv fixture written again by bloomery-quantize under
+# tools/quant-rules/hy41-flash-fast.rules (`attn_gate` and the experts Q4_K, the other dense projections Q5_K, the head Q6_K), then
+# gate_hy4_pp (each layer's prompt pass, the grouped int8 GEMMs, against the decode chain's gemvs over the same words: two kernel paths
+# a type), gate_hy4_verify (a draft's rows bit for bit the step's: the K-quant sites' one launch over several rows,
+# which the family's own fixture does not hold) and gate_hy4_serve (the seat, the slots, the tools) over that file. No llama.cpp set is dumped of it, so gate_hy4_e2e's node
+# bands, which are of the fixture's own words, do not read it. The joiner that writes the set's shards (tools/gguf-shards.py) runs its
+# self-test first. Fixture-only. One card. [predicted wall: the write ~20 s, the three gates
+# as gate-gpu-hy4-pp, gate-gpu-hy4-verify and gate-gpu-hy41-serve]
+gate-gpu-hy41-fast:
+    BLOOMERY_MODEL=hy_v4_flash-conv ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-hy41-fast && python3 tools/gguf-shards.py --self-test && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-quantize --bin bloomery-serve --bin gate_hy4_pp --bin gate_hy4_verify --bin gate_hy4_serve && D=target/hy41-fast-gate && rm -rf $D && mkdir -p $D && env -u BLOOMERY_CARD_BUDGET target/release/bloomery-quantize --cpu --allow-requantize --tensor-type-file tools/quant-rules/hy41-flash-fast.rules "$BLOOMERY_REF_MODEL" $D/fast.gguf q8_0 && export BLOOMERY_REF_MODEL=$PWD/$D/fast.gguf BLOOMERY_FIXTURE_MODEL=$PWD/$D/fast.gguf && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_pp && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_verify && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_serve --dir $D'
+
 # --- end hy4serve ---
 # --- hy4vis (Hy4-flash's image tower) ---
 # Hy4-flash image input, the oracle's binary: dump_mtmd (the tower arm) linked against PR #32517's head 0a054d0b0 in /home/user/llama.cpp-hy4
@@ -5886,7 +5972,8 @@ gate-gpu-mistral5-lib:
 # every expert) loaded whole by bloomery-gpu-mistral5's Body, its prompt pass (p8, p64, p300 as passes of 128 rows) and four
 # decode steps against the reference's frozen taps (refset taps-mistral5), free and teacher-forced routes, the captured graph bit
 # for bit the eager pass, steps against one pass, the activation path measured on the acts-off taps, and FAIL-first on the
-# reference's four mutants and a dropped state carry. Fixture tier only. One card (any idle one).
+# reference's four mutants and a dropped state carry; once with the dense matrices in eight-bit words, once in six-bit ones (sets
+# ref_mistral5_fit6_*) and once in the folder's own. Fixture tier only. One card (any idle one).
 gate-gpu-mistral5-body:
     ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-mistral5-body && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_body && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_body'
 
@@ -5903,13 +5990,15 @@ gate-gpu-mistral5-stream:
     ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-mistral5-stream && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_stream && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_stream'
 
 # The whole Mistral 5 Nano (/models/NemoChonk-Nano-95B-A7B-Preview) placed on one card and the host (gate_mistral5_real's doc)
-# against the reference's served-path taps (refset taps-mistral5-real, set ref_mistral5_fit_real): free and teacher-forced routes
+# against the reference's served-path taps over the words the card's load takes (refset taps-mistral5-real-six, set
+# ref_mistral5_fit6_real, where the card reads six-bit words, else ref_mistral5_fit_real): free and teacher-forced routes
 # over all 72 sublayers, the reference's 15 greedy ids, the captured step against the eager one, split invariance over three
 # card shares, and FAIL-first on the reference's mutants and a host tier returning zeros. The gate opens the folder itself:
 # its header holds each routed stack in place (MXFP4_ROWS planes the host reads where the folder stores them), its part
 # source makes the card's blocks. Then the next-token draft's arm: a load whose plan reserves the block, the block read from
-# the draft file tools/ref/mistral5/draft-file.sh writes once ($BLOOMERY_DATA/derived), its depths against ref_mistral5_fit_mtp,
-# its greedy windows against the steps, FAIL-first on its inputs, and p8 over the stored BF16 words (ref_mistral5_real). Real tier only; one 32 GB card (the 5090).
+# the draft file tools/ref/mistral5/draft-file.sh writes once ($BLOOMERY_DATA/derived), its depths against ref_mistral5_fit6_mtp
+# or ref_mistral5_fit_mtp, its greedy windows against the steps, FAIL-first on its inputs, and p8 over the stored BF16 words
+# (ref_mistral5_real) and, beside six-bit words, over the eight-bit ones. Real tier only; one 32 GB card (the 5090).
 gate-gpu-mistral5-real:
     ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-real && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_real --bin generate_mistral5 && draft=$(bash tools/ref/mistral5/draft-file.sh /models/NemoChonk-Nano-95B-A7B-Preview) && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_real /models/NemoChonk-Nano-95B-A7B-Preview "$draft"'
 # --- end mistral5-body ---

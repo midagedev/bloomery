@@ -451,6 +451,15 @@ generate_ds41   mxfp8_gemv_mcol_staged                   0           0
 generate_ds41   mxfp8_gemv_mcol_staged_wide              0           0
 generate_ds41   mxfp8_mma_gemm                           0           0
 generate_ds41   mxfp8_tile_gemm                          0           0
+# PIN(2026-12-24): the kernels over MXFP6 planes (mxfp6_*), new entries, at 0 spill bytes, measured by ptxas in a scan of generate_ds41 at sm_86, and at 0 JIT local bytes [derived: 32 to 208 registers of 255 there and no local array; the driver JIT has not read them at this capability].
+generate_ds41   mxfp6_gemv                               0           0
+generate_ds41   mxfp6_gemv_ids                           0           0
+generate_ds41   mxfp6_gemv_mcol                          0           0
+generate_ds41   mxfp6_gemv_mcol_staged                   0           0
+generate_ds41   mxfp6_gemv_mcol_staged_wide              0           0
+generate_ds41   mxfp6_mma_gemm                           0           0
+generate_ds41   mxfp6_tile_gemm                          0           0
+generate_ds41   mxfp6_unpack                             0           0
 generate_ds41   neox_append_k192                         0           0
 generate_ds41   neox_append_k192_ring                    0           0
 generate_ds41   norm_quant                               0           0
@@ -909,3 +918,58 @@ generate_ds41 to_bf16_pairs 0 0
 # derived, not measured on this card: gqa_prefill_flash_h128 is gqa_prefill_flash's walk with a window, a ring and more than one pack of 8 heads;
 # measured 0/0 on sm_120a (cc 12.0, 2026-12-23). The first scan on this card confirms the row or turns it red.
 generate_ds41   gqa_prefill_flash_h128                   0           0
+# PIN(2026-12-24): the six entries an integrated card launches in their plain entry's place (its rows' cache lines asked for first; hc_ident_pre_prefetch also reads all its gates' weights before it sums)
+# at 0/0 [derived: both measured at sm_120a and sm_121a, no local array, and each plain entry's row here is 0/0]. The first scan on this
+# arch confirms the rows or turns them red.
+generate_ds41 hc_ident_pre_prefetch 0 0
+generate_ds41 kq_gate_up_act_q4k_prefetch 0 0
+generate_ds41 kq_gate_up_act_q5k_prefetch 0 0
+generate_ds41 kq_gate_up_act_q8_0_prefetch 0 0
+generate_ds41 q8_0_gemv_prefetch 0 0
+generate_ds41 q8_0_gemv_w2_prefetch 0 0
+# PIN(2026-12-25): Hy4's prompt attention over whole chunks (crates/gpu/src/flash_chunk.rs), its per-head rows quantized where they lie
+# (heads_gemm.rs) and the output gate that writes the output projection's q8 columns (linear/out_gate.rs),
+# at 0/0 [derived: measured so at sm_120a, and no entry holds a local array]. The first scan on this arch confirms the
+# rows or turns them red.
+generate_ds41 attn_out_gate_sigmoid_quant32 0 0
+generate_ds41 flash_chunk_listed 0 0
+generate_ds41 flash_chunk_listed_q32 0 0
+generate_ds41 flash_chunk_window 0 0
+generate_ds41 flash_chunk_window_q32 0 0
+generate_ds41 copy_head_rows 0 0
+generate_ds41 quantize_head_rows 0 0
+# PIN(2026-12-25): DFly2.1's correction head (crates/gpu), derived: no spill and no local depot, as the sm_120a scan of 2026-12-25 read them.
+generate_ds41 correction_embed 0 0
+generate_ds41 correction_fuse 0 0
+generate_ds41 correction_gated 0 0
+generate_ds41 correction_lists 0 0
+generate_ds41 correction_low 0 0
+generate_ds41 correction_sum 0 0
+# PIN(2026-12-25): the entries a run of tokens takes where a repeated expert is read once (crates/gpu/src/kquant/cols.rs) and the Q5_K
+# gemv over several columns. The Walk A ones keep four blocks an SM (64 registers) and spill for it: timed on a cc 12.1 card with these
+# spills, they are 0.67 to 0.89 of the slot-local launches' time at 3 to 8 tokens.
+# spill: ptxas 13.3.73 for this arch. jit_local: a cc 12.1 card's JIT of the sm_121a binary's same bodies, not of this arch's; the first
+# scan here confirms the rows or turns them red.
+generate_ds41 kq_gate_up_act_q4k_cols 100 48
+generate_ds41 kq_gate_up_act_q5k_cols 144 64
+generate_ds41 kq_gemv_q4k_cols 96 56
+generate_ds41 kq_gemv_q5k_cols 132 72
+generate_ds41 kq_gemv_q5k_mcol 0 0
+generate_ds41 mxfp4_gate_up_sel_cols 0 0
+generate_ds41 mxfp4_gemv_sel_cols 0 0
+generate_ds41 q6k_gate_up_sel_cols 0 0
+generate_ds41 q6k_gemv_sel_cols 0 0
+# PIN(2026-12-25): Hy4's prompt pass: the experts' gate and up in one launch (crates/gpu/src/gemm/gate_up.rs), the launch between two
+# sub-layers (hc_turn.rs), the output gate that writes blocks of 128 (linear/out_gate.rs), the slab product stored in f16, the
+# products whose large stacks go in groups of tiles (gemm/kernels32.rs, gemm/kernels.rs) and the sum of sixteen slots over BF16 rows (card_slots.rs). Not scanned here: 0/0 until a
+# scan on this arch says otherwise; on sm_120a (2026-12-25) gemm_q4k_gate_up, the three gemm_*_raster, gemm_q8_0p_slab_f16 and gemm_q8_0p_slab_raster
+# spill 24..444 bytes.
+generate_ds41 attn_out_gate_sigmoid_quant128 0 0
+generate_ds41 card_acc_16_bf16 0 0
+generate_ds41 gemm_q4k_gate_up 0 0
+generate_ds41 gemm_q4k_raster 0 0
+generate_ds41 gemm_q5k_raster 0 0
+generate_ds41 gemm_q6k_raster 0 0
+generate_ds41 gemm_q8_0p_slab_f16 0 0
+generate_ds41 gemm_q8_0p_slab_raster 0 0
+generate_ds41 hc_ident_turn 0 0

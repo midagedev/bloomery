@@ -106,7 +106,8 @@ fn plan_of<'a>(
 /// A plan refusal as an outcome: the placement's own are named by
 /// [`refused_of`], a room that pages experts to the NVMe tier the body does
 /// not serve and a card that cannot hold the prompt batch's reserve are named
-/// here; a tier card, a context of no position or an invariant break is red.
+/// here; a tier card, a pass of a card-whole load, a context of no position or an invariant break is
+/// red.
 fn place_of(p: &PlaceError) -> Outcome {
     match p {
         PlaceError::Placement(e) => refused_of(e),
@@ -120,8 +121,9 @@ fn place_of(p: &PlaceError) -> Outcome {
             floor: None,
             text: p.to_string(),
         }),
-        PlaceError::Tier { .. } | PlaceError::Broken(_) | PlaceError::CtxZero => {
-            Outcome::Red(p.to_string())
-        }
+        PlaceError::Tier { .. }
+        | PlaceError::HostExperts { .. }
+        | PlaceError::Broken(_)
+        | PlaceError::CtxZero => Outcome::Red(p.to_string()),
     }
 }

@@ -14,19 +14,20 @@
 //! part in turn, so a block's streamed experts meet every chunk's slots.
 //!
 //! **Bits against [`super::Program`]'s pass.** The boundary, the router, the BF16 projections and
-//! the join are its launches at more rows. An MXFP8 projection runs the bulk W8A8 tile, whose
+//! the join are its launches at more rows. An MXFP8 or MXFP6 projection runs the bulk W8A8 tile, whose
 //! cells are the small W8A8 tile's bit for bit (`gate_bulk`, `band`). The experts differ: their
 //! rows and activations enter the products as MXFP8 (E4M3 codes under a power-of-two scale a 32
 //! values) where the pass's route GEMM quantizes them to eight-bit integers, and a routed row's sum
 //! takes its slots in slot order whatever serves them, as a load with every expert on the card
 //! sums them.
 
-use bloomery_gpu::gemm::{BulkForm, BulkKernels, BulkStack, GemmRoute};
+use bloomery_gpu::gemm::{BulkForm, BulkKernels, BulkStack, GemmRoute, UNPACKED_ROWS};
 use bloomery_gpu::host::bulk::{Rooms, StackView};
 use bloomery_gpu::q8f32::E4m3Scales;
-use bloomery_gpu::weights::{DevWeight, Weights};
+use bloomery_gpu::weights::{DevWeight, HEAD_TENSOR, Weights};
 use bloomery_gpu::{FaultSink, Gpu, GpuError, Pitched, dtod_2d};
 use cuda_core::DeviceBuffer;
+use gguf::quant::{MXFP6_CODE_WORDS, MXFP6_WORDS};
 
 use super::{
     FfnPlan, Join, JoinHosted, KindPlan, MoePlan, N_EXPERT, N_USED, Pending, Program, ReadPlan,
@@ -53,21 +54,36 @@ pub(crate) struct BulkCx<'a> {
 }
 
 impl BulkCx<'_> {
-    /// `y = W · x` over the chunk's rows: an MXFP8 weight's W8A8 product through `form`, which takes
-    /// `x`'s planes; any other through [`Lin`].
+    /// `y = W · x` over the chunk's rows: an MXFP8 or MXFP6 weight's W8A8 product through `form`, which takes
+    /// `x`'s planes; any other through [`Lin`]. An MXFP6 weight of [`UNPACKED_ROWS`] rows or more goes
+    /// through `plane` where it has the room: the same bits, sooner.
     pub(crate) fn dense(
         &self,
         name: &str,
         x: &DeviceBuffer<f32>,
-        form: &mut BulkForm,
+        (form, plane): (&mut BulkForm, &mut Option<DeviceBuffer<u32>>),
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let (gpu, w, m) = (self.gpu, self.w, self.m);
-        if let DevWeight::Mxfp8 { k, .. } = w.resident(WHAT, name)? {
+        if let DevWeight::Mxfp8 { k, .. } | DevWeight::Mxfp6 { k, .. } = w.resident(WHAT, name)? {
             let planes = w.e4m3(WHAT, name)?;
-            if planes.scales == E4m3Scales::Mxfp8 && *k == form.k() {
+            if *k == form.k() {
                 self.tile
                     .enqueue_form(gpu.stream(), x, m, form, self.fault)?;
+                if let Some(plane) = plane.as_mut()
+                    && planes.scales == E4m3Scales::Mxfp6
+                    && m >= UNPACKED_ROWS
+                    && plane.len() >= planes.qs.rows() * k / 4
+                {
+                    return self.lin.g32().enqueue_mxfp6_w8a8_unpacked(
+                        (gpu.stream(), gpu.q8f32()),
+                        planes,
+                        plane,
+                        (x, form),
+                        m,
+                        y,
+                    );
+                }
                 return self.lin.g32().enqueue_mxfp8_w8a8_bulk(
                     gpu.stream(),
                     planes,
@@ -183,6 +199,21 @@ pub(crate) struct BulkWidths {
     pub expert_ff: usize,
     pub shared_ff: usize,
     pub dense_ff: usize,
+    /// Words of [`plane_words`]'s plane.
+    pub plane: usize,
+}
+
+/// Words of the plane [`BulkCx::dense`] lays an MXFP6 weight's codes out in, a byte a value: the widest
+/// of the weights it multiplies, of a load's MXFP6 weights `(name, words)`. 0 for a load with none. The
+/// head is not one of them (a bulk pass reads out one row, through the head's own kernels), and it is the
+/// widest matrix of a load: a plane of its size borrows that many bytes of experts more, each copied out
+/// of the slots' way and back.
+pub(crate) fn plane_words<'a>(weights: impl Iterator<Item = (&'a str, usize)>) -> usize {
+    weights
+        .filter(|(name, _)| *name != HEAD_TENSOR)
+        .map(|(_, words)| words / MXFP6_WORDS * MXFP6_CODE_WORDS)
+        .max()
+        .unwrap_or(0)
 }
 
 /// The scratch of a chunk of up to `cap` rows. Two regions hold what never lives at once: `a` the
@@ -192,6 +223,8 @@ pub(crate) struct BulkRows {
     pub mixer_in: DeviceBuffer<f32>,
     pub shortcut: DeviceBuffer<f32>,
     pub ffn_in: DeviceBuffer<f32>,
+    /// Where a dense product lays an MXFP6 weight's codes out ([`BulkCx::dense`]).
+    pub plane: Option<DeviceBuffer<u32>>,
     /// The planes of a hidden-width row.
     pub x: BulkForm,
     pub logits: DeviceBuffer<f32>,
@@ -265,7 +298,7 @@ impl BulkRows {
             + 2 * f(w.gdp_out)
             + a
             + b;
-        rows * row + 64 * 256
+        rows * row + 4 * w.plane + 64 * 256
     }
 
     /// The scratch cut from `room`.
@@ -274,6 +307,7 @@ impl BulkRows {
         let mixer_in = room.take(rows * d)?;
         let shortcut = room.take(rows * d)?;
         let ffn_in = room.take(rows * d)?;
+        let plane = (w.plane > 0).then(|| room.take(w.plane)).transpose()?;
         let x = form(room, rows, d)?;
         let logits = room.take(rows * N_EXPERT)?;
         let latent_sum = room.take(rows * w.latent)?;
@@ -302,6 +336,7 @@ impl BulkRows {
             mixer_in,
             shortcut,
             ffn_in,
+            plane,
             x,
             logits,
             latent_sum,
@@ -353,7 +388,15 @@ pub(crate) struct Streamed<'a> {
 
 impl Program {
     /// The rows' widths of this program and `mixer`'s.
-    pub(crate) fn bulk_widths(&self, mixer: crate::mixer::bulk::MixerWidths) -> BulkWidths {
+    pub(crate) fn bulk_widths(
+        &self,
+        w: &Weights,
+        mixer: crate::mixer::bulk::MixerWidths,
+    ) -> BulkWidths {
+        let plane = plane_words(w.names().filter_map(|n| {
+            let p = w.e4m3(WHAT, n).ok()?;
+            (p.scales == E4m3Scales::Mxfp6).then(|| (n, p.qs.buf().len()))
+        }));
         let dense_ff = self
             .blocks
             .iter()
@@ -376,6 +419,7 @@ impl Program {
             expert_ff: self.moe.expert_ff,
             shared_ff: self.moe.shared_ff,
             dense_ff,
+            plane,
         }
     }
 
@@ -490,7 +534,12 @@ impl Program {
         let Routed {
             latent, latent_x, ..
         } = routed;
-        cx.dense(&p.down_proj, &rows.shortcut, &mut rows.x, latent)?;
+        cx.dense(
+            &p.down_proj,
+            &rows.shortcut,
+            (&mut rows.x, &mut rows.plane),
+            latent,
+        )?;
         cx.tile
             .enqueue_form(gpu.stream(), latent, m, latent_x, fault)
     }
@@ -619,7 +668,7 @@ impl Program {
         cx.dense(
             &p.up_proj,
             &rows.latent_normed,
-            &mut routed.latent_x,
+            (&mut routed.latent_x, &mut rows.plane),
             &mut c.upd,
         )?;
         c.pending = Pending::Upd { extra: true, at };
@@ -670,7 +719,12 @@ impl Program {
             KindPlan::Dense { w: names, ff } => (names, *ff, 1),
             KindPlan::Moe(p) => (&p.shared, self.moe.shared_ff, 0),
         };
-        cx.dense(&names[0], &rows.ffn_in, &mut rows.x, &mut rows.hidden)?;
+        cx.dense(
+            &names[0],
+            &rows.ffn_in,
+            (&mut rows.x, &mut rows.plane),
+            &mut rows.hidden,
+        )?;
         self.k.clamp.enqueue_rows(
             gpu.stream(),
             &rows.hidden,
@@ -680,7 +734,12 @@ impl Program {
             &mut rows.act,
         )?;
         let out = if dense == 1 { &mut c.upd } else { &mut c.extra };
-        cx.dense(&names[1], &rows.act, &mut rows.act_x[dense], out)?;
+        cx.dense(
+            &names[1],
+            &rows.act,
+            (&mut rows.act_x[dense], &mut rows.plane),
+            out,
+        )?;
         if dense == 1 {
             c.pending = Pending::Upd {
                 extra: false,
@@ -759,7 +818,12 @@ impl Program {
             .blocks
             .first()
             .ok_or_else(|| order(0, "a block of the program"))?;
-        cx.dense(proj, &rows.act, &mut rows.pair_x, &mut rows.ffn_in)?;
+        cx.dense(
+            proj,
+            &rows.act,
+            (&mut rows.pair_x, &mut rows.plane),
+            &mut rows.ffn_in,
+        )?;
         self.k.wide.enqueue(
             cx.gpu.stream(),
             &self.wide,
@@ -770,5 +834,29 @@ impl Program {
             (None, &mut rows.shortcut),
             cx.fault,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bloomery_gpu::weights::HEAD_TENSOR;
+
+    use super::plane_words;
+
+    /// The plane holds the widest matrix the bulk pass multiplies, a byte a value, and never the head, which is
+    /// fourteen times it on this load.
+    ///
+    /// FAIL-first: with the head's filter gone the plane is the head's 805,306,368 bytes.
+    #[test]
+    fn the_unpack_plane_is_the_widest_block_weights() {
+        let words = |rows: usize, k: usize| rows * k / 512 * 96;
+        let load = [
+            ("blk.0.gdp_in.weight", words(18_536, 3_072)),
+            (HEAD_TENSOR, words(262_144, 3_072)),
+            ("blk.3.ffn_down_proj.weight", words(1_024, 3_072)),
+        ];
+        assert_eq!(plane_words(load.into_iter()) * 4, 18_536 * 3_072);
+        assert_eq!(plane_words([load[1]].into_iter()), 0);
+        assert_eq!(plane_words(std::iter::empty()), 0);
     }
 }

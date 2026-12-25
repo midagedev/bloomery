@@ -25,12 +25,15 @@ use std::time::Instant;
 use bloomery_gpu::arch::hybrid::{Acts, GqaCx, Site};
 use bloomery_gpu::card_leg::{CardLeg, LegBufs, LegShape, LegStacks};
 use bloomery_gpu::checkpoint::{Checkpoints, Marked};
+use bloomery_gpu::dspark::w4a16::{RowInto, bf16_round};
 use bloomery_gpu::engram_delta::EngramDeltaKernels;
 use bloomery_gpu::flash::{FlashKernels, partials_ms_len, partials_v_len, window_partials_lens};
+use bloomery_gpu::flash_chunk::{FlashChunkKernels, ROWS};
 use bloomery_gpu::flash_gqa::FlashGqaKernels;
 use bloomery_gpu::fused::FusedKernels;
-use bloomery_gpu::gemm::Gemm32Kernels;
+use bloomery_gpu::gemm::{GateUpKernels, Gemm32Kernels};
 use bloomery_gpu::hc_ident::{HC, HcIdentKernels, MIX};
+use bloomery_gpu::hc_turn::HcTurnKernels;
 use bloomery_gpu::head::Head;
 use bloomery_gpu::host::run::HostRun;
 use bloomery_gpu::host::served::{ResidencyParts, TierBody};
@@ -40,7 +43,7 @@ use bloomery_gpu::host::swap_source::{ResidencySpec, hosted_stacks};
 use bloomery_gpu::hybrid::{Chain, Hybrid, SlotMap};
 use bloomery_gpu::kpool::KpoolKernels;
 use bloomery_gpu::latent::{INDEX_HEAD, INDEX_ROW, LatentKernels, POOL};
-use bloomery_gpu::linear::out_gate::OutGateKernels;
+use bloomery_gpu::linear::out_gate::{OutGateKernels, OutGateQuantKernels};
 use bloomery_gpu::model::{
     ChainBody, HostServed, Resident, Rollback, Slots, StepKernels, refuse_reserve_past, stage_run,
 };
@@ -48,11 +51,12 @@ use bloomery_gpu::qsa::QsaKernels;
 use bloomery_gpu::rope_table::{Direction, RopeRows, RopeSpec, RopeTable};
 use bloomery_gpu::route_body::sigmoid_512_16;
 use bloomery_gpu::routed_block::RouterEntry;
-use bloomery_gpu::site::{KGemvKernels, SiteTy};
+use bloomery_gpu::rows::RowRead;
+use bloomery_gpu::site::{ByNameKernels, SiteTy};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{
-    DeviceTensor, GiveBackState, GivePhases, Gpu, GpuError, GpuModel, KvBackings, RoomTensor,
-    WindowMut,
+    Branch, DeviceTensor, GiveBackState, GivePhases, Gpu, GpuError, GpuModel, KvBackings,
+    RoomTensor, WindowMut,
 };
 use bloomery_levers::HostCfg;
 use cuda_core::{CudaStream, DeviceBuffer};
@@ -62,6 +66,8 @@ use model::arch::Arch;
 use model::arch::hy4::hparams::Hparams;
 use model::arch::hy4::names;
 use model::arch::hy4::place::{CACHE_ROWS, PlanInputs};
+use model::arch::hy4::roles;
+use model::arch::hy4::table::TableRows;
 use model::arch::place_hybrid;
 use model::placement::Plan;
 use model::placement::kernels::DownForms;
@@ -69,7 +75,9 @@ use runtime::layer::hosted;
 use runtime::seqstate::{Kept, Take};
 use runtime::stores::PosBuf;
 
+use crate::batch::rows::{MAX_ROWS, RowsPass};
 use crate::batch::{PassShape, PlacedPass};
+use crate::draft_tap::DraftTap;
 use crate::placed::{LOAD_ROWS, Open, Placed};
 
 /// What the refusals of this file name.
@@ -96,8 +104,15 @@ pub(crate) const ROPE: usize = 64;
 pub(crate) const LATENT: usize = 512;
 /// A cache row: the rotated part, then the latent.
 pub(crate) const ROW: usize = ROPE + LATENT;
-/// Values in one engram table row (`embedding_length_per_layer_input`): one byte each.
+/// Values in one engram table row (`embedding_length_per_layer_input`).
 pub(crate) const ENGRAM_W: usize = 96;
+/// The most engram rows one read of the table takes ([`RowRead`]'s buffers): a decode step's rows are
+/// one read, a prompt call's a run of them, each asked for while the one before it is decoded.
+pub(crate) const ENGRAM_READ: usize = 1 << 16;
+/// The most rows of every site together a walk reads at once instead of a site at a time: under what
+/// the reader splits over its threads (1,024 rows a thread), so the calling thread reads them, and no
+/// more than a verify's (8 rows of 4 sites' 16 columns are 512).
+pub(crate) const ENGRAM_ONE_READ: usize = 1 << 10;
 /// The engram path's norm epsilon: the reference's RMSNorm with eps unset (fp32's epsilon).
 pub(crate) const ENGRAM_EPS: f32 = bloomery_gpu::engram_delta::EPS;
 
@@ -137,6 +152,8 @@ pub(crate) struct Shape {
     pub(crate) head_v: usize,
     /// The widest layer's heads (the window layers').
     pub(crate) max_heads: usize,
+    /// The widest sparse layer's heads.
+    pub(crate) sparse_heads: usize,
     /// The window layers' ring rows (`attention.sliding_window`).
     pub(crate) window: usize,
     /// A sparse layer's list width (`attention.indexer.top_k`) and the pools it keeps beside its
@@ -172,6 +189,14 @@ impl Shape {
                 ));
             }
         }
+        if let Some(h) = hp.heads.iter().find(|h| !h.is_multiple_of(ROWS)) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "attention.head_count is {h}; the prompt's attention takes heads in blocks of {ROWS}"
+                ),
+            ));
+        }
         let top_k = hp.indexer.top_k;
         if m.head_k <= m.pe || top_k < 2 * POOL || !top_k.is_multiple_of(POOL) {
             return Err(GpuError::shape(
@@ -202,6 +227,11 @@ impl Shape {
             nope: m.head_k - m.pe,
             head_v: m.head_v,
             max_heads: hp.heads.iter().copied().max().unwrap_or(0),
+            sparse_heads: (0..hp.n_layer)
+                .filter(|&l| hp.dsa(l))
+                .map(|l| hp.heads(l))
+                .max()
+                .unwrap_or(0),
             window: hp.window,
             top_k,
             kept: top_k / POOL - 1,
@@ -294,17 +324,25 @@ pub(crate) struct Sparse {
 
 /// The kernels the step launches beside the `Gpu`'s own.
 pub(crate) struct Kernels {
-    pub(crate) kgemv: KGemvKernels,
+    /// The K-quant sites' gemvs and the copy that turns a row-major one's rows token-major.
+    pub(crate) by_name: ByNameKernels,
     pub(crate) g32: Gemm32Kernels,
     pub(crate) flash_gqa: FlashGqaKernels,
     pub(crate) step: StepKernels,
     pub(crate) fused: FusedKernels,
     pub(crate) flash: FlashKernels,
+    /// A prompt chunk's attention, whole rows a block.
+    pub(crate) flash_chunk: FlashChunkKernels,
     pub(crate) latent: LatentKernels,
     pub(crate) kpool: KpoolKernels,
     pub(crate) qsa: QsaKernels,
     pub(crate) out_gate: OutGateKernels,
+    pub(crate) gate_quant: OutGateQuantKernels,
+    /// The routed gate and up with the down's activations, in one launch.
+    pub(crate) gate_up: GateUpKernels,
     pub(crate) hc: HcIdentKernels,
+    /// A sub-layer's end and the next one's start in one launch, the prompt batch's.
+    pub(crate) turn: HcTurnKernels,
     pub(crate) engram: EngramDeltaKernels,
     pub(crate) router: Router,
     pub(crate) leg: CardLeg,
@@ -357,6 +395,24 @@ pub(crate) struct Scratch {
     pub(crate) e_ones: DeviceBuffer<f32>,
 }
 
+/// The stream an integrated device's step runs the output gate's projection on beside the query's
+/// chain, and the shared expert beside the routed ones: behind the chain, whose blocks the card
+/// places first ([`Branch::behind`]). It has quantized forms of its own, since the chain's
+/// projections of the same row write theirs.
+pub(crate) struct Side {
+    pub(crate) branch: Branch,
+    pub(crate) acts: Acts,
+}
+
+/// The engram table: how its rows lie in the file, and their reader, which asks the drive for a
+/// read's pages together and not one fault at a time.
+pub(crate) struct EngramTable {
+    pub(crate) lay: TableRows,
+    pub(crate) read: RowRead,
+    /// The drive the table lies on and the advice its pages took, in a load line's words.
+    drive: String,
+}
+
 /// The step's words and rows the host writes before every eager enqueue or replay
 /// ([`ChainBody::refresh`]).
 pub(crate) struct Words {
@@ -380,6 +436,8 @@ pub(crate) struct HostIn {
     pub(crate) embd: (GgmlType, usize),
     pub(crate) rope: [RopeTable; 2],
     pub(crate) hash: Option<(Hash, History)>,
+    /// The engram table's rows; `None` on a file with no engram sites.
+    pub(crate) table: Option<EngramTable>,
     /// The engram sites' columns.
     pub(crate) cols: usize,
     streams: bloomery_gpu::PinnedStage<f32>,
@@ -416,6 +474,8 @@ pub struct Body {
     pub(crate) layers: Vec<Layer>,
     pub(crate) k: Kernels,
     pub(crate) acts: Acts,
+    /// What runs beside the step's chain on an integrated device ([`Side`]).
+    pub(crate) side: Option<Side>,
     pub(crate) s: Scratch,
     /// Each routed layer's router output (`None` on a dense layer), so a step's picks stay
     /// readable.
@@ -446,6 +506,10 @@ pub struct Body {
     pub(crate) kv_floor: Option<usize>,
     /// The reset K/V give-back's mode, counters, moves ring, and phase wall timings.
     pub(crate) giveback: GiveBackState,
+    /// The verify of a load opened with one ([`crate::batch::rows`]).
+    pub(crate) rows: Option<Box<RowsPass>>,
+    /// What a draft over the stores reads of each pass, once armed ([`crate::draft_tap`]).
+    pub(crate) tap: Option<DraftTap>,
 }
 
 /// What one resident sequence owns ([`Slots`]): every layer's stores, the engram history, the
@@ -682,17 +746,21 @@ impl Kernels {
     fn load(gpu: &Gpu) -> Result<Kernels, GpuError> {
         let ctx = gpu.context();
         Ok(Kernels {
-            kgemv: KGemvKernels::load(gpu)?,
-            g32: Gemm32Kernels::load(ctx)?,
+            by_name: ByNameKernels::load(gpu)?,
+            g32: Gemm32Kernels::load_in_groups(ctx)?,
             flash_gqa: FlashGqaKernels::load(ctx)?,
             step: StepKernels::load(ctx)?,
             fused: FusedKernels::load(ctx)?,
             flash: FlashKernels::load(ctx)?,
+            flash_chunk: FlashChunkKernels::load(ctx)?,
             latent: LatentKernels::load(ctx)?,
             kpool: KpoolKernels::load(ctx)?,
             qsa: QsaKernels::load(ctx)?,
             out_gate: OutGateKernels::load(ctx)?,
+            gate_quant: OutGateQuantKernels::load(ctx)?,
+            gate_up: GateUpKernels::load(ctx)?,
             hc: HcIdentKernels::load(ctx)?,
+            turn: HcTurnKernels::load(ctx)?,
             engram: EngramDeltaKernels::load(ctx)?,
             router: Router::load(ctx)?,
             leg: CardLeg::load(gpu)?,
@@ -803,7 +871,8 @@ impl Body {
         let embd = names::token_embd();
         let host_side =
             |name: &str| name == names::ENGRAM_TABLE || name == embd || nextn(&hp, name);
-        let (free, total) = gpu.mem_info()?;
+        // On unified memory the driver's free bytes leave the page cache out; the room counts it.
+        let (free, total) = (gpu.alloc_room()?, gpu.mem_info()?.1);
         let bytes: u64 = file
             .iter_tensors()
             .filter(|(_, t)| !host_side(&t.name))
@@ -818,7 +887,10 @@ impl Body {
                 ),
             ));
         }
-        let weights = Weights::load_where(gpu.stream(), &file, |name| !host_side(name))?;
+        // Each tensor in the format its role gives it, as a placed plan loads it.
+        let weights = Weights::load_where_as(gpu.stream(), &file, |name| !host_side(name), &|t| {
+            roles::card_format(&hp, &t.name, t.ty)
+        })?;
         let body = Body::load(&gpu, Arc::new(file), &weights, (&hp, ctx), kv)?;
         let head = Head::of(&gpu, &weights, body.head_eps(), body.head_norm())?;
         Ok(GpuModel::new(Resident {
@@ -832,6 +904,14 @@ impl Body {
 }
 
 impl Body {
+    /// The drive the engram table lies on and the advice its pages took, as a load line; `None` on
+    /// a file with no engram sites.
+    #[must_use]
+    pub fn engram_line(&self) -> Option<String> {
+        let table = self.host.table.as_ref()?;
+        Some(format!("engram table: {}", table.drive))
+    }
+
     /// The placed load of `file` by `plan` on stage card `card`: every layer's dense part, the
     /// stores and each routed layer's card share of its stacks on the card, the rest of the
     /// routed experts on the host tier ([`crate::placed`]), the embedding and the engram table
@@ -850,39 +930,21 @@ impl Body {
         Body::open_placed_with(file, (plan, inputs), card, host, (None, Residency::Off))
     }
 
-    /// [`Body::open_placed`] with the placed prompt pass of one unit of `rows` rows
-    /// ([`crate::batch`]'s `PlacedPass`): its buffers made beside the placed side and the host
-    /// tier's batch sets and union slabs for its rows, so a prompt runs as passes of up to `rows`
-    /// rows ([`crate::batch::prompt_placed`]). The plan's prompt reserve holds the pass's bytes
-    /// ([`crate::batch::pass_bytes`] at the plan's context). Refused by name as
-    /// [`Body::open_placed`] refuses, and the pass's buffers past the plan's reserve for them. The
-    /// load runs no residency machine.
-    pub fn open_placed_pass(
-        file: Split,
-        plan: &Plan<'_>,
-        inputs: &PlanInputs,
-        card: usize,
-        host: HostCfg,
-        rows: usize,
-    ) -> Result<GpuModel<Body>, GpuError> {
-        Body::open_placed_with(
-            file,
-            (plan, inputs),
-            card,
-            host,
-            (Some(PassShape::of(rows)), Residency::Off),
-        )
-    }
-
-    /// [`Body::open_placed`], or with the placed pass of `pass` ([`Body::open_placed_pass`]; a walk
-    /// of several units holds one batch set a unit, [`PlacedHost::prepare_pass_walk`]), under
+    /// [`Body::open_placed`], or with the placed pass of `pass` ([`crate::batch`]'s `PlacedPass`): its
+    /// buffers beside the placed side and the host tier's batch sets and union slabs, one set a unit
+    /// ([`PlacedHost::prepare_pass_walk`]), so a prompt runs as passes
+    /// ([`crate::batch::prompt_placed`]). The plan's prompt reserve holds the pass's bytes
+    /// ([`crate::batch::pass_bytes`] at the plan's context); buffers past it are refused. Under
     /// `residency`: a `mid` word runs the common machine over the stage card's routed
     /// stacks, held as rooms, and the slot map's card copy the step and the pass read
     /// ([`bloomery_gpu::host::placed`]), its churn pool hosted beside the plan's host set. Refused
     /// by name as those refuse, and a machine beside a routed layer the card holds whole
     /// ([`PlacedHost::new`]). The plan's ring term ([`model::arch::hy4::place::stream_ring`])
     /// caps the ring a `split` stream makes ([`place_hybrid::planned_room_cap`]: none for a plan
-    /// that counts none, whose stream the ring's start refuses by name).
+    /// that counts none, whose stream the ring's start refuses by name). Inputs that reserve a
+    /// draft's verify ([`PlanInputs::verify_reserve`], [`crate::verify_bytes`]) make it: the
+    /// verify's buffers, the host boundary's page as many columns a row as the widest verify, and
+    /// the host tier's union slabs for them ([`crate::batch::rows`]).
     ///
     /// [`PlacedHost::new`]: bloomery_gpu::host::placed::PlacedHost::new
     /// [`PlacedHost::prepare_pass_walk`]: bloomery_gpu::host::placed::PlacedHost::prepare_pass_walk
@@ -894,6 +956,7 @@ impl Body {
         (pass, residency): (Option<PassShape>, Residency),
     ) -> Result<GpuModel<Body>, GpuError> {
         const PLAN: &str = "hy4::Body::open_placed";
+        let verify = inputs.verify_reserve > 0;
         let hp = &inputs.hp;
         let (_, ctx) = stage_run(PLAN, plan, card, hp.n_layer)?;
         let run = hosted(&inputs.spec.layers)
@@ -901,7 +964,8 @@ impl Body {
         let spec = ResidencySpec::hosted(
             residency,
             hp.experts.n_used,
-            LOAD_ROWS,
+            // The most rows one pass runs.
+            if verify { MAX_ROWS } else { LOAD_ROWS },
             Arc::new(hosted_stacks(&inputs.model, PLAN, (run.len(), true))?),
         );
         GpuModel::load_placed_with(
@@ -922,32 +986,45 @@ impl Body {
                     host,
                     set,
                     glue,
+                    cols: if verify { MAX_ROWS } else { 1 },
                 };
                 let mut placed = crate::placed::load((gpu, w), &body.layers, map, open)?;
+                let mut made_bytes = 0;
+                if verify {
+                    let rows = RowsPass::new(gpu, w, &body)?;
+                    made_bytes += rows.bytes() as u64;
+                    body.rows = Some(Box::new(rows));
+                }
                 match pass {
                     Some(shape) => {
                         // The batch sets and union slabs for the pass's rows, which also serve
                         // the step's one column.
-                        placed.prepare_pass_walk(gpu, (shape.rows, shape.units))?;
+                        // A wider unit is a card-whole load's, which no host union reads.
+                        let served = shape.rows.min(crate::PASS_ROWS);
+                        placed.prepare_pass_walk(gpu, (served, shape.units))?;
                         let made = PlacedPass::new(gpu, w, &body, &placed.side, shape)?;
-                        let reserve = inputs
-                            .prompt_batch_bytes(plan.machine)
-                            .map_err(|e| GpuError::plan(PLAN, e))?;
-                        refuse_reserve_past(
-                            PLAN,
-                            "placed pass buffers",
-                            reserve,
-                            made.bytes() as u64,
-                            "the prompt batch's rows, the host's sums, the layer's map, the \
-                             slots' places and the card slots' route tables",
-                        )?;
+                        made_bytes += made.bytes() as u64;
                         body.pass = Some(Box::new(made));
                         body.xs
                             .set_ring_room(place_hybrid::planned_room_cap(plan, inputs));
                     }
-                    // The step's union slabs for one column: the host tier's resident path runs
-                    // only through them.
+                    // The union slabs for the step's one column, or for the verify's: the host
+                    // tier's resident path runs only through them.
+                    None if verify => placed.prepare_cols_union(MAX_ROWS)?,
                     None => placed.prepare_step_union()?,
+                }
+                if made_bytes > 0 {
+                    let reserve = inputs
+                        .prompt_batch_bytes(plan.machine)
+                        .map_err(|e| GpuError::plan(PLAN, e))?;
+                    refuse_reserve_past(
+                        PLAN,
+                        "placed pass buffers",
+                        reserve,
+                        made_bytes,
+                        "the prompt batch's rows, the host's sums, the layer's map, the slots' \
+                         places, the card slots' route tables, and a draft's verify's rows",
+                    )?;
                 }
                 placed.start_residency(gpu)?;
                 body.placed = Some(placed);
@@ -979,6 +1056,14 @@ impl Body {
             .map(|l| Layer::load(&file, w, hp, l))
             .collect::<Result<Vec<_>, _>>()?;
         let acts = Acts::new(stream, layers.iter().flat_map(Layer::sites))?;
+        let side = if gpu.row_prefetch() {
+            Some(Side {
+                branch: Branch::behind(gpu.stream_handle())?,
+                acts: Acts::new(stream, layers.iter().flat_map(Layer::sites))?,
+            })
+        } else {
+            None
+        };
         // The leg's buffers hold the form each routed layer's down stack reads.
         let mut downs = DownForms::NONE;
         for layer in &layers {
@@ -1025,9 +1110,10 @@ impl Body {
         ];
         let rope_rows = RopeRows::new(stream, &rope[0], ROPE, ctx)?;
         let embd = embd_rows(&file, sh.hidden, hp.n_vocab)?;
-        let (hash, cols, sites) = match &hp.engram {
+        let (hash, table, cols, sites) = match &hp.engram {
             Some(e) => {
-                check_table(&file, e.rows)?;
+                let lay =
+                    TableRows::of(&file, ENGRAM_W, e.rows).map_err(|e| GpuError::plan(WHAT, e))?;
                 if e.key_length != ENGRAM_W {
                     return Err(GpuError::shape(
                         WHAT,
@@ -1061,9 +1147,20 @@ impl Body {
                         ),
                     ));
                 }
-                (Some((hash, hist)), e.n_cols(), e.layers.len())
+                let step = e.layers.len() * e.n_cols();
+                let (read, drive) = RowRead::open_by_drive(
+                    &file,
+                    names::ENGRAM_TABLE,
+                    (ENGRAM_READ.max(step), step),
+                )?;
+                (
+                    Some((hash, hist)),
+                    Some(EngramTable { lay, read, drive }),
+                    e.n_cols(),
+                    e.layers.len(),
+                )
             }
-            None => (None, 1, 0),
+            None => (None, None, 1, 0),
         };
         let words = Words {
             pos: DeviceBuffer::zeroed(stream, 1)?,
@@ -1084,6 +1181,7 @@ impl Body {
             layers,
             k,
             acts,
+            side,
             s,
             routes,
             words,
@@ -1095,6 +1193,7 @@ impl Body {
                 embd,
                 rope,
                 hash,
+                table,
                 cols,
                 streams: bloomery_gpu::PinnedStage::new(gpu.context(), HC * sh.hidden)?,
                 pos: bloomery_gpu::PinnedStage::new(gpu.context(), 1)?,
@@ -1121,6 +1220,8 @@ impl Body {
             xs: StreamSide::default(),
             kv_floor: None,
             giveback: GiveBackState::default(),
+            rows: None,
+            tap: None,
         })
     }
 
@@ -1223,15 +1324,15 @@ impl Body {
         let n = self.sh.hidden;
         let h = &mut self.host;
         // 1. The embedding row, dequantized from the file, repeated into the four streams.
-        let (ty, row_bytes) = h.embd;
-        let embd = h.file.data(&names::token_embd())?;
-        let at = token as usize * row_bytes;
-        let src = embd.get(at..at + row_bytes).ok_or_else(|| {
-            GpuError::shape(WHAT, format!("token {token} past the embedding's rows"))
-        })?;
         {
-            let streams = h.streams.host_mut()?;
-            gguf::dequant_row(ty, src, &mut streams[..n]).map_err(|e| GpuError::plan(WHAT, e))?;
+            let HostIn {
+                file,
+                embd,
+                streams,
+                ..
+            } = &mut *h;
+            let streams = streams.host_mut()?;
+            embed_row(file, *embd, token, &mut streams[..n])?;
             let (first, rest) = streams.split_at_mut(n);
             for c in rest.chunks_mut(n) {
                 c.copy_from_slice(first);
@@ -1243,11 +1344,13 @@ impl Body {
         let h = &mut self.host;
         // 3. The engram rows: the hash of the token and its history, each site's rows dequantized
         //    from the table, and the token's mask on every column.
-        if let Some((hash, hist)) = h.hash.as_mut() {
+        if let (Some((hash, hist)), Some(table)) = (h.hash.as_mut(), h.table.as_mut()) {
             let mut live = [false];
             hash.mapped_rows_into(hist, u64::from(pos), &[Some(token)], &mut h.rows, &mut live)
                 .map_err(|e| GpuError::plan(WHAT, e))?;
-            let table = h.file.data(names::ENGRAM_TABLE)?;
+            let lay = table.lay;
+            table.read.read_now(pos, 1, &h.rows)?;
+            let raw = table.read.finish()?;
             let mask_val = if live[0] { 1.0 } else { 0.0 };
             let sites = self
                 .words
@@ -1256,25 +1359,91 @@ impl Body {
                 .zip(self.words.e_valid.iter_mut())
                 .zip(h.e_vals.iter_mut().zip(h.e_valid.iter_mut()));
             for (e, ((rows, mask), (vals_stage, valid_stage))) in sites.enumerate() {
-                {
-                    let vals = vals_stage.host_mut()?;
-                    for c in 0..h.cols {
-                        let r = h.rows[e * h.cols + c] as usize;
-                        let src = table.get(r * ENGRAM_W..(r + 1) * ENGRAM_W).ok_or_else(|| {
-                            GpuError::shape(WHAT, format!("engram row {r} past the table"))
-                        })?;
-                        let dst = &mut vals[c * ENGRAM_W..(c + 1) * ENGRAM_W];
-                        gguf::dequant_row(GgmlType::F8E4M3, src, dst)
-                            .map_err(|e| GpuError::plan(WHAT, e))?;
-                    }
-                }
-                vals_stage.upload_into(stream, rows, h.cols * ENGRAM_W)?;
+                let (site, vals) = (h.cols * lay.row_bytes(), h.cols * ENGRAM_W);
+                let src = raw
+                    .get(e * site..(e + 1) * site)
+                    .ok_or_else(|| GpuError::shape(WHAT, "an engram read short of its rows"))?;
+                gguf::dequant_row(lay.ty(), src, &mut vals_stage.host_mut()?[..vals])
+                    .map_err(|e| GpuError::plan(WHAT, e))?;
+                vals_stage.upload_into(stream, rows, vals)?;
                 valid_stage.host_mut()?.fill(mask_val);
                 valid_stage.upload_into(stream, mask, h.cols)?;
             }
         }
         Ok(())
     }
+}
+
+impl HostIn {
+    /// Token `token`'s embedding row into `out`, the model's width.
+    pub(crate) fn embed_into(&self, token: u32, out: &mut [f32]) -> Result<(), GpuError> {
+        embed_row(&self.file, self.embd, token, out)
+    }
+}
+
+impl Body {
+    /// The output norm's gain, the file's `output_norm.weight` read on the host.
+    pub(crate) fn output_gain(&self) -> Result<Vec<f32>, GpuError> {
+        let (file, name) = (&self.host.file, names::output_norm());
+        let Some((_, t)) = file.find(&name) else {
+            return Err(GpuError::tensor(WHAT, name, "the output norm"));
+        };
+        let ty = t.ty;
+        let mut gain = vec![0f32; self.sh.hidden];
+        gguf::dequant_row(ty, file.data(&name)?, &mut gain).map_err(|e| GpuError::plan(WHAT, e))?;
+        Ok(gain)
+    }
+
+    /// The file's `output.weight` read a row at a time on the host: its rows, a row's values and the
+    /// reader, each value the nearest bf16.
+    pub(crate) fn output_rows(&self) -> Result<(usize, usize, Box<RowInto<'_>>), GpuError> {
+        let (file, name, k) = (&self.host.file, names::output(), self.sh.hidden);
+        let Some((_, t)) = file.find(&name) else {
+            return Err(GpuError::tensor(WHAT, name, "the output matrix"));
+        };
+        let ty = t.ty;
+        let raw = file.data(&name)?;
+        let rows = usize::try_from(t.dims[1])
+            .map_err(|_| GpuError::shape(WHAT, "the output matrix's rows are past usize"))?;
+        if rows == 0 || !raw.len().is_multiple_of(rows) {
+            return Err(GpuError::tensor(
+                WHAT,
+                name,
+                "an output matrix of whole rows",
+            ));
+        }
+        let bytes = raw.len() / rows;
+        let read = move |r: usize, out: &mut [f32]| {
+            gguf::dequant_row(ty, &raw[r * bytes..(r + 1) * bytes], out)
+                .map_err(|e| GpuError::plan(WHAT, e))?;
+            for v in out {
+                *v = bf16_round(*v);
+            }
+            Ok(())
+        };
+        Ok((rows, k, Box::new(read)))
+    }
+
+    /// [`Body::embed_into`] over the file alone, for a load that reads its rows on many threads.
+    pub(crate) fn embedding(&self) -> impl Fn(u32, &mut [f32]) -> Result<(), GpuError> + Sync + '_ {
+        let (file, embd) = (&*self.host.file, self.host.embd);
+        move |token, out| embed_row(file, embd, token, out)
+    }
+}
+
+/// Row `token` of the embedding of `embd`'s type and bytes a row in `file`, dequantized into `out`.
+fn embed_row(
+    file: &Split,
+    (ty, row_bytes): (GgmlType, usize),
+    token: u32,
+    out: &mut [f32],
+) -> Result<(), GpuError> {
+    let embd = file.data(&names::token_embd())?;
+    let at = token as usize * row_bytes;
+    let src = embd
+        .get(at..at + row_bytes)
+        .ok_or_else(|| GpuError::shape(WHAT, format!("token {token} past the embedding's rows")))?;
+    gguf::dequant_row(ty, src, out).map_err(|e| GpuError::plan(WHAT, e))
 }
 
 /// The embedding's type and bytes a row: `[hidden, vocab]`, read on the host; another shape, and a
@@ -1298,30 +1467,13 @@ fn embd_rows(file: &Split, hidden: usize, vocab: usize) -> Result<(GgmlType, usi
     Ok((t.ty, bytes / vocab))
 }
 
-/// The engram table as the step reads it: scale-less F8 E4M3 rows of [`ENGRAM_W`] bytes, `rows`
-/// of them; another type or shape is refused by name.
-fn check_table(file: &Split, rows: u64) -> Result<(), GpuError> {
-    let name = names::ENGRAM_TABLE;
-    let Some((_, t)) = file.find(name) else {
-        return Err(GpuError::tensor(WHAT, name, "the engram table"));
-    };
-    if t.ty != GgmlType::F8E4M3 || t.dims != [ENGRAM_W as u64, rows] {
-        return Err(GpuError::tensor(
-            WHAT,
-            name,
-            "scale-less F8 E4M3 rows of 96 values, as many as the header's engram rows",
-        ));
-    }
-    Ok(())
-}
-
 /// The composition context the shared sites take: the gemv kernels and the model's widths.
 pub(crate) fn cx<'a>(gpu: &'a Gpu, w: &'a Weights, k: &'a Kernels, sh: &Shape) -> GqaCx<'a> {
     GqaCx {
         what: WHAT,
         gpu,
         w,
-        kgemv: &k.kgemv,
+        kgemv: k.by_name.kgemv(),
         g32: &k.g32,
         flash: &k.flash_gqa,
         mma: false,
@@ -1371,6 +1523,9 @@ impl ChainBody for Body {
         self.fit(input.pos as usize, 1)?;
         self.host_inputs(stream, input.token, input.pos)?;
         self.held = input.pos + 1;
+        if let Some(t) = self.tap.as_mut() {
+            t.stand(input.pos, 1);
+        }
         Ok(())
     }
 
@@ -1379,8 +1534,8 @@ impl ChainBody for Body {
     }
 
     /// The engram history back to a fresh sequence, the position to 0, the cache rooms' pages
-    /// given back, the host tier settled and every checkpoint dropped. The other stores need
-    /// nothing: a window layer's flash
+    /// given back, the host tier settled, a fork a failed step left open joined and every
+    /// checkpoint dropped. The other stores need nothing: a window layer's flash
     /// reads only the slots its position reaches, a sparse layer's selector only the pools and
     /// rows before its count, and each row below the count is written by its own step first.
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
@@ -1392,6 +1547,10 @@ impl ChainBody for Body {
                 .map_err(|e| GpuError::plan(WHAT, e))?;
         }
         self.giveback.phases.clear = t0.elapsed();
+        // A step an error stopped between a fork and its join left the branch open: joined here.
+        if let Some(side) = self.side.as_mut() {
+            drop(side.branch.walk());
+        }
         self.settle_rooms()?;
         if let Some(p) = self.placed.as_mut() {
             let t_settle = Instant::now();
@@ -1400,6 +1559,8 @@ impl ChainBody for Body {
         }
         self.held = 0;
         self.ckpt.clear();
+        self.drop_verify();
+        self.untap();
         self.giveback.phases.body = t0.elapsed();
         Ok(())
     }
@@ -1423,9 +1584,12 @@ impl ChainBody for Body {
     fn resident_bytes(&self) -> usize {
         self.store_bytes()
             + self.acts.bytes()
+            + self.side.as_ref().map_or(0, |s| s.acts.bytes())
             + self.s.leg.bytes()
             + self.placed.as_ref().map_or(0, Placed::device_bytes)
             + self.pass_device_bytes()
+            + self.verify_device_bytes()
+            + self.tap.as_ref().map_or(0, DraftTap::bytes)
     }
 
     fn layers(&self) -> Range<usize> {
@@ -1508,8 +1672,12 @@ impl Body {
 
     /// The waiting cut carried out: each ring from its checkpoint's slot, or zeroed for the empty
     /// model. Nothing, and no allocation, when no cut waits. Waits for the copies; the first
-    /// device call after a cut runs it ([`ChainBody::refresh`], a prompt call).
+    /// device call after a cut runs it ([`ChainBody::refresh`], a prompt call). A verify that still
+    /// waits for its commit is committed whole first: the model stands past every row of it.
     pub(crate) fn apply_cut(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        if let Some((_, m)) = self.verify_waits() {
+            self.settle_verify(stream, m)?;
+        }
         if !self.ckpt.copies.pending() {
             return Ok(());
         }
@@ -1528,6 +1696,9 @@ impl Body {
         if pos == was {
             return Ok(());
         }
+        // Every ring and the history come from the checkpoint: a verify past it is gone whole.
+        self.drop_verify();
+        self.untap();
         let back = match self.host.hash.as_ref() {
             None => None,
             Some((hash, _)) if pos == 0 => Some(
@@ -1601,6 +1772,19 @@ impl Rollback for Body {
     fn rollback(&mut self, pos: u32) -> Result<(), GpuError> {
         self.cut(pos)
     }
+
+    /// The commit of the verify that waits when `pos` lies in it: the rows below `pos` kept, the
+    /// others taken back ([`Body::settle_verify`]). Any other position is a cut
+    /// ([`Rollback::rollback`]).
+    fn rollback_on(&mut self, gpu: &Gpu, pos: u32) -> Result<(), GpuError> {
+        if let Some((pos0, m)) = self.verify_waits()
+            && let Some(kept) = pos.checked_sub(pos0)
+            && kept as usize <= m
+        {
+            return self.settle_verify(gpu.stream(), kept as usize);
+        }
+        self.cut(pos)
+    }
 }
 
 impl Slots for Body {
@@ -1642,8 +1826,9 @@ impl Slots for Body {
     }
 
     /// The stores, the engram history, the position and the checkpoints exchanged: pointer moves
-    /// only. A parked sequence of another layout is refused by name.
-    fn swap_seq(&mut self, _gpu: &Gpu, seq: &mut Seq) -> Result<(), GpuError> {
+    /// only, after a verify that still waits is committed whole. A parked sequence of another
+    /// layout is refused by name.
+    fn swap_seq(&mut self, gpu: &Gpu, seq: &mut Seq) -> Result<(), GpuError> {
         let same = self.stores.len() == seq.stores.len()
             && self
                 .stores
@@ -1657,6 +1842,11 @@ impl Slots for Body {
                 "a parked sequence of another store layout",
             ));
         }
+        // The verify's rows are the live sequence's alone.
+        if let Some((_, m)) = self.verify_waits() {
+            self.settle_verify(gpu.stream(), m)?;
+        }
+        self.untap();
         std::mem::swap(&mut self.stores, &mut seq.stores);
         if let (Some((_, hist)), Some(other)) = (self.host.hash.as_mut(), seq.hist.as_mut()) {
             std::mem::swap(hist, other);

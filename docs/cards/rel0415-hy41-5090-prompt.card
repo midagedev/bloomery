@@ -1,0 +1,17 @@
+# Hy4.1-Flash's prompt on one RTX 5090 with step 2 of the prompt work over the build before it (#1452), bloomery's own file, most experts
+# on the host, draft off. The sm_120a scan of 2026-12-25 reads spills in the new products (gemm_q4k_gate_up 56 bytes); the raster products
+# run on integrated devices alone, so this card's prompt takes the joined gate and up, the turn between sub-layers, the joined out-gate and
+# the whole-row attention. A placed prompt's wall is mostly the host's experts, so the card's gain shows small.
+# Arms old / new / new / old, twice over, a fresh server each, 4,096 ids three times (the first unread) and 512 ids three times, no prompt cache.
+kind: noninf
+question: does step 2 read a 4,096-id prompt clearly slower than the build before it on the 5090? (a loss of more than the margin)
+term: prompt tok/s @ 4,096 ids, RTX 5090, draft off, step 2 over #1452
+unit: %
+predict: 0..10
+rounds: 4
+margin: 5 % the change is for unified memory, where it doubles the rate; a loss under 5 % here is within what one build differs from another
+sd: 1.5 % assumed from the servers' second and third requests; the script prints theirs
+condition: one lease, the 5090 alone, the model file read into memory before the first arm
+decide-in: step 2 ships on this card as it is
+decide-below: a loss past the margin: the joined gate and up is taken on unified memory only, and the archives are built after that change
+decide-above: as decide-in; the notes give the reading

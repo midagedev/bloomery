@@ -41,6 +41,9 @@ payload E4M3 with ties to even, the rule the activations take (`mx8_quant`), wri
 packer. The result is exact in bf16, so every product stays the one above. `path.weights` in the manifest names it, and the taps hold
 `fit.sha256.<tensor>`: the sha256 of each rounded matrix's bf16 words (row-major, little-endian) as eight i32. `fit_scale` puts one
 block of `layers.0.attention.wq.weight` under a scale one power too high. The default, `stored`, multiplies by the checkpoint's words.
+`--weights e2m3` holds every matrix of the six-bit load (the seven of an `M` mixer, the FP8-trained ones, the draft's, the head) as
+E2M3 under a power of two a 32, fitted from the checkpoint's bf16 values (`e2m3_qdq`: the scale of least squared error of three), with
+their digests beside; the frozen sets over it are `ref_mistral5_fit6_*`.
 The frozen sets over `mxfp8` are `ref_mistral5_fit_*`; those over `stored` keep their names (`ref_mistral5_cut`, `_real`, ...).
 
 ## Tap layout (`<dump>/<prompt>.safetensors`, manifest `<prompt>.json`)

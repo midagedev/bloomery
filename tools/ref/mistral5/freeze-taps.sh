@@ -33,7 +33,7 @@ seen = set()
 for f in sys.argv[1:]:
     j = json.load(open(f))
     p = j["path"]
-    seen.add((j["source_sha256"][:12], f"streams={p['streams']} acts={p['acts']} mid={p['mid']}{' weights=mxfp8' if p.get('weights') == 'mxfp8' else ''} mutate={p.get('mutate') or '-'}"))
+    seen.add((j["source_sha256"][:12], f"streams={p['streams']} acts={p['acts']} mid={p['mid']}{' weights=' + p['weights'] if p.get('weights', 'stored') != 'stored' else ''} mutate={p.get('mutate') or '-'}"))
 if len(seen) != 1:
     sys.stderr.write(f"freeze-taps.sh: the JSONs name {len(seen)} dumpers or paths: {sorted(seen)}\n")
     sys.exit(66)

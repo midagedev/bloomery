@@ -40,22 +40,38 @@ impl Bracket {
     /// Bounds on the normalizer of `cand` about `max`, the largest logit (finite). One pass,
     /// without a library `exp`.
     pub(crate) fn of(cand: &[Candidate], max: f32) -> Self {
+        Self::over(cand, |c| f64::from(c.logit - max))
+    }
+
+    /// Bounds on `Σ weight(v, max, inv_t)` over a row's logits, in any order of the sum; a NaN
+    /// counts as `-inf`.
+    pub(crate) fn of_row(row: &[f32], max: f32, inv_t: f64) -> Self {
+        Self::over(row, |&v| f64::from(v - max) * inv_t)
+    }
+
+    /// `(lo, hi)`.
+    pub(crate) fn bounds(self) -> (f64, f64) {
+        (self.lo, self.hi)
+    }
+
+    #[inline(always)]
+    fn over<T>(items: &[T], arg: impl Fn(&T) -> f64) -> Self {
         const LANES: usize = 8;
         let mut acc = [0.0f64; LANES];
-        let (blocks, rest) = cand.as_chunks::<LANES>();
+        let (blocks, rest) = items.as_chunks::<LANES>();
         for block in blocks {
             for (a, c) in acc.iter_mut().zip(block) {
-                *a += exp_approx(c.logit - max);
+                *a += exp_approx(arg(c));
             }
         }
         for c in rest {
-            acc[0] += exp_approx(c.logit - max);
+            acc[0] += exp_approx(arg(c));
         }
         let approx: f64 = acc.iter().sum();
         // Each approximate term is within TERM_REL of its real value, and so is each of the
         // reference's `exp`s (correctly rounded to an ulp); both sums of n positive terms round
         // within n·EPSILON. The clamped terms add at most `e^FLOOR` each to `approx`.
-        let n = cand.len() as f64;
+        let n = items.len() as f64;
         let rel = 2.0 * TERM_REL + 2.0 * (n + 8.0) * f64::EPSILON;
         Self {
             lo: approx * (1.0 - rel) - 2.0 * n * FLOOR.exp(),
@@ -68,8 +84,8 @@ impl Bracket {
 /// integer to `d / ln 2` and `|f| <= ln 2 / 2`, `e^f` from its degree-8 Taylor polynomial.
 /// Straight-line `f64` arithmetic and integer bit moves, so a loop over it vectorizes.
 #[inline(always)]
-fn exp_approx(d: f32) -> f64 {
-    let x = f64::from(d).max(FLOOR) * std::f64::consts::LOG2_E;
+fn exp_approx(d: f64) -> f64 {
+    let x = d.max(FLOOR) * std::f64::consts::LOG2_E;
     let t = x + ROUND;
     let k = t - ROUND;
     let f = (x - k) * std::f64::consts::LN_2;
@@ -158,7 +174,7 @@ mod tests {
         let mut d = 0.0f32;
         while d > -745.0 {
             let want = f64::from(d).exp();
-            let got = exp_approx(d);
+            let got = exp_approx(f64::from(d));
             if f64::from(d) >= FLOOR {
                 assert!(
                     (got - want).abs() <= TERM_REL * want,
@@ -170,7 +186,7 @@ mod tests {
             d -= 0.013_7;
         }
         assert_eq!(exp_approx(0.0), 1.0);
-        assert_eq!(exp_approx(f32::NEG_INFINITY), exp_approx(-700.0));
+        assert_eq!(exp_approx(f64::NEG_INFINITY), exp_approx(-700.0));
     }
 
     #[test]

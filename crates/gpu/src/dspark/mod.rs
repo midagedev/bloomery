@@ -28,12 +28,14 @@ use crate::{DeviceTensor, Gpu, GpuError, Graph, WindowMut};
 pub mod anchor_draft;
 pub mod block_attn;
 pub mod conv;
+pub mod correction;
 pub mod ctx_dense;
 pub mod dense;
 pub mod fold;
 pub mod fuse;
 pub mod head;
 pub mod kv_planes;
+pub mod latent_draft;
 pub mod ring;
 pub mod rnn;
 pub mod selector;
@@ -457,6 +459,8 @@ pub enum HeadSource {
     Target(TargetHead),
     /// The draft's own projection over its head's rows.
     Own(Q8Rows),
+    /// The same in NVFP4: the draft's own, or its narrower copy of the target's matrix.
+    Own4(Nv4Rows),
 }
 
 /// How a [`DsparkBody`] call reaches the card.

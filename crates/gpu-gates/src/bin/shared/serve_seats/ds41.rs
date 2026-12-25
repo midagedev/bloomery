@@ -1700,6 +1700,12 @@ impl Seat for V41 {
         self.vision.as_ref().map(|v| v.resident.media())
     }
 
+    /// The draft's word on an image beside it ([`ServedDraft::media_refusal`]).
+    #[cfg(feature = "vision")]
+    fn media_refusal(&self) -> Option<String> {
+        self.draft.media_refusal()
+    }
+
     /// Each feed's image encoded on the resident encoder, its aligner rows
     /// read back as bf16 and spliced — the one assembly [`ds41_media`] gives
     /// the media gate — ([`Vision::encode`]), then one prompt call over the

@@ -120,6 +120,9 @@ pub struct Hparams {
     pub rope_base: f32,
     /// `rope.freq_base_swa`: a window layer's rope base.
     pub rope_base_swa: f32,
+    /// `rope.dimension_sections`: the rotated pairs of each position axis of an image's rows, where
+    /// the file writes them. A text token's axes hold one position, so its rope is the plain one.
+    pub sections: Option<[u32; 4]>,
     pub indexer: Indexer,
     /// The routed blocks' router and experts.
     pub experts: Experts,
@@ -161,6 +164,7 @@ const READ: &[&str] = &[
     "attention.indexer.kpool",
     "attention.indexer.kpool_select_tail",
     "rope.dimension_count",
+    "rope.dimension_sections",
     "rope.freq_base",
     "rope.freq_base_swa",
     "expert_latent_length",
@@ -334,6 +338,7 @@ impl Hparams {
             magnitude: finite_positive(split, "hyper_connection.magnitude")?,
         };
         let n_vocab = n_vocab(split)?;
+        let sections = sections(split, mla.pe)?;
         let hp = Hparams {
             n_block,
             n_layer,
@@ -349,6 +354,7 @@ impl Hparams {
             window: positive(split, "attention.sliding_window")?,
             rope_base: finite_positive(split, "rope.freq_base")?,
             rope_base_swa: finite_positive(split, "rope.freq_base_swa")?,
+            sections,
             indexer,
             experts,
             latent: positive(split, "expert_latent_length")?,
@@ -366,6 +372,7 @@ impl Hparams {
         )?;
         hp.model_dims_agree(split)?;
         types_agree(split, hp.n_block)?;
+        trunk_types_agree(split, hp.n_layer)?;
         Ok(hp)
     }
 
@@ -682,8 +689,45 @@ impl Engram {
     }
 }
 
+/// `rope.dimension_sections`, where the file writes it: the pairs of the `rotated` values each
+/// position axis turns, four counts that fill them. The step turns every pair by the row's one
+/// position, which is every text token's on all of the axes, so the sections move no text row; an
+/// image's rows are the seat's to refuse on such a file. Another count of values, and counts that do
+/// not fill the rotated pairs, are refused by name.
+fn sections(split: &Split, rotated: usize) -> Result<Option<[u32; 4]>, PlacementError> {
+    const KEY: &str = "rope.dimension_sections";
+    if split.value(&split.arch_key(KEY)).is_none() {
+        return Ok(None);
+    }
+    let v = unsigned_arr(split, KEY)?;
+    let four: Option<[u32; 4]> = v
+        .iter()
+        .map(|&n| u32::try_from(n).ok())
+        .collect::<Option<Vec<_>>>()
+        .and_then(|v| v.try_into().ok());
+    match four {
+        Some(s) if s.iter().map(|&n| u64::from(n)).sum::<u64>() == rotated as u64 / 2 => {
+            Ok(Some(s))
+        }
+        _ => Err(metadata(
+            split,
+            KEY,
+            format!(
+                "is {v:?}, not four counts that sum to the {} pairs of rope.dimension_count",
+                rotated / 2
+            ),
+        )),
+    }
+}
+
 /// Every tensor of `split` is held in a type the engine reads its stem in
 /// ([`released::allowed_types`]), refused as the Hy4-flash reader ([`classify::types_agree`]).
 fn types_agree(split: &Split, n_block: usize) -> Result<(), PlacementError> {
     classify::types_agree(split, n_block, "Hy4-flash", released::allowed_types)
+}
+
+/// Every tensor of the trunk's blocks is in a type its site runs, where the next-token block's BF16
+/// has none ([`released::trunk_types`]).
+fn trunk_types_agree(split: &Split, n_layer: usize) -> Result<(), PlacementError> {
+    classify::types_agree(split, n_layer, "Hy4-flash trunk", released::trunk_types)
 }

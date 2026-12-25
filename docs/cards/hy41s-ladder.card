@@ -1,0 +1,28 @@
+# Decomposition (2026-12-24, before the run). The first A/B (docs/cards/hy41s-levers1.card) read the warm step at 55.74 against 56.22 ms
+# where the card had -5.5..-8.2: its nsys table by launch medians (124 replays, sum 56.7 ms) shows why. attn_output, 3,072 rows of
+# 16,384 values, went 259 -> 294 us: the 48 SMs hold all 3,072 rows' warps at once and each asked for its whole row, 53.5 MB on the way.
+# The other Q8_0 gemvs went 5-12 % down, hc_ident_pre 52 -> 34 us. What this binary adds, each behind one word of HY41S_OFF:
+#   q8wide  the paced ask (2 KB, the next 2 KB as the walk reaches it): attn_output 294 -> 235..259 us, 30 window + 12 half layers: -1.3..-2.1 ms
+#   hc      the block asks L2 for its 393 KB of mix rows first: 34 -> 8..20 us, 84 launches: -1.2..-2.2 ms
+#   gateup  239 us at 178 GB/s -> 200..215 us at 200..210 GB/s, 41 launches: -1.0..-1.6 ms
+#   router  49 us at 128 GB/s -> 31..38 us, 41 launches: -0.45..-0.75 ms
+#   gatefork, shfork  the output gate (236 us) beside the query's chain (220 us), the shared expert (79 us) beside the routed block
+#           (459 us): the bytes stay, the chain's short launches and each launch's first trip to memory are hidden: -1..-3 ms, or
+#           nothing where the card hands out one kernel's blocks before the next one's
+# Together -5..-9.6 of 55.7 ms: +10..+21 %. One term a derivation cannot fix: how the card shares its slots and its memory
+# between two launches; the forks are read on their own against the arm without them.
+# Note (2026-12-24, after the review): HY41S_OFF was a switch of the round's own binary, taken out with the router's twin after the
+# sitting, so no tree that landed repeats these arms. The binary also held the walks of q8_0_gemv_w2 and its twin exchanged, so its
+# q8wide arm does not price the paced ask; docs/cards/hy41s-swap.card does (it loses 2.2 %).
+kind: ab
+question: with every lever on, how much shorter is Hy4-flash's warm step on GB10 than with all of them off, and which words carry it?
+term: decode tok/s @ n=128, depth 512, warm engram rows, Hy4-flash Q4_K_M whole on GB10, bloomery-serve, one binary: HY41S_OFF empty over all words
+unit: %
+predict: +10..+21
+rounds: 3
+sd: 0.6 % the first A/B's largest warm SD at depth 512 (0.36 of 56.2 ms)
+condition: one packed binary, a fresh server an arm, the order turned each round, no other compute process on the card, no bench hold;
+  run by plain ssh (spark-run.sh, the shared lock taken with flock -s), its spark-box probe line printed before and after
+decide-in: keep the words whose own arm loses when switched off; drop the others and their kernels
+decide-below: read the edited arm's launch medians and keep only launches that got shorter
+decide-above: keep all, and price the next launches by the same table

@@ -47,7 +47,9 @@
 //!   verifying the width each cuts to, another draft's verifying it. An
 //!   open chooser closes only once the plain step's rate is above every
 //!   drafted width's by [`Rule::margin_close`] and, when it opened after a
-//!   close, every width's cost holds [`Rule::dwell`] readings taken since;
+//!   close, every width's cost holds [`Rule::dwell`] readings taken since
+//!   (under [`Rule::follow_step`] the plain step's and the held width's,
+//!   the plain step read again for it);
 //!   a closed one opens only once a drafted width beats the plain step by
 //!   [`Rule::margin`], and an open one's width moves to a rival only past
 //!   the margin, or, for a chain draft whose windows mostly cut below its
@@ -57,7 +59,9 @@
 //!   width's own cost: the gate's width, or another its profile rates above
 //!   it by the margin. The ids a chain draft walked past a width are spent
 //!   whatever the pass verifies, and charged to every width alike they would
-//!   rate the wider widths up.
+//!   rate the wider widths up. Under [`Rule::cut_to_step`] a window that
+//!   doubts its first id drops the proposal and runs the plain step, whose
+//!   token scores that id, and the gate rates its windows each at its cut.
 //!
 //! After [`Rule::probe_every`] passes the width read longest ago runs once,
 //! so no cost goes stale. An open or a close rests on the readings of the
@@ -92,6 +96,16 @@
 //! readings from before the change). The check runs once: it ends at that
 //! rotation, or without one once no median rests on the first one's
 //! readings.
+//!
+//! A seeded start's readings can be the slowest of all, a file still paged
+//! in, and only the width the gate holds is read as the walls come down. So
+//! under [`Rule::follow_step`] every width's cost stands beside the plain
+//! step's, a reading of a width takes the place of one of its seeds, a
+//! reading of the plain step scales the readings of each width not read
+//! since the one before by what the plain step moved, and a verify whose
+//! median leaves [`Seed::DRIFT`] around what it was beside the plain step
+//! has the plain step read again, [`Rule::min_timings`] passes, before
+//! anything more is decided.
 //!
 //! A draft proposes into the room the chooser hands it, and the pass
 //! verifies the front `k` ids. A draft that makes its whole proposal in one
@@ -221,6 +235,12 @@ impl Seed {
         pass: 0.09,
         row: 0.2,
     };
+
+    /// How far a verify's median may move from what it was beside the plain step's last readings
+    /// before the plain step is read again: 1.5 σ of the ratio of two medians of 8 readings at the
+    /// 0.25 spread a paged plan's walls have ([`Rule::margin_close`]) [derived], four plain steps
+    /// the price of a false one.
+    pub const DRIFT: f64 = 1.25;
 }
 
 /// The chooser's numbers.
@@ -264,7 +284,11 @@ pub struct Rule {
     /// probe, and the probes take the widths in turn, so the dwell lasts at
     /// least `dwell · probe_every · (widths − 1)` passes. A chooser that
     /// starts open has no such evidence to wait out: the dwell follows a
-    /// close that opened again.
+    /// close that opened again. Under [`Rule::follow_step`], where the other
+    /// widths' costs follow it, the pair a close compares is enough: a gate
+    /// behind the plain step after an open reads that step again at once, and
+    /// closes on [`Rule::min_timings`] readings of it and of the width it
+    /// holds.
     pub dwell: usize,
     /// Readings a width's cost median holds.
     pub timings: usize,
@@ -298,6 +322,17 @@ pub struct Rule {
     pub probe_closed: u32,
     /// A closed chooser's shadow proposal after this many plain passes.
     pub shadow_every: u32,
+    /// Whether an open gate's window may drop its proposal and run the plain
+    /// step, where the window's own profile rates that, the proposal's wall
+    /// and the step's, above every verify. For a draft that proposes in one
+    /// call; refused for a chain draft, whose window is cut by its walks.
+    pub cut_to_step: bool,
+    /// Whether the verify widths' costs follow the plain step's under a
+    /// [`Seed`] (the module): each reading takes a seed's place, the plain
+    /// step's carries the widths not read since, and a close after a reopen
+    /// rests on the pair it compares. For a target whose walls come down for
+    /// minutes after a load, a file still paged in; refused without a seed.
+    pub follow_step: bool,
 }
 
 impl Rule {
@@ -308,7 +343,7 @@ impl Rule {
     /// The periods price what they buy: a closed chooser pays a shadow's
     /// whole chain and a probe's verify where its plain pass is cheaper, and
     /// a draft that stays closed pays one verify in 256 passes once its first
-    /// two probes are spent.
+    /// two probes are spent. A window of an open gate verifies an id at least.
     pub const DEFAULT: Rule = Rule {
         margin: 1.03,
         margin_close: 1.05,
@@ -321,6 +356,8 @@ impl Rule {
         probe_every: 64,
         probe_closed: 256,
         shadow_every: 16,
+        cut_to_step: false,
+        follow_step: false,
     };
 
     /// A close's first probe period: [`Rule::probe_every`], never past
@@ -357,6 +394,8 @@ impl Rule {
             "the calibration's prior must be finite and not negative"
         } else if self.probe_every == 0 || self.probe_closed == 0 || self.shadow_every == 0 {
             "a period of zero passes"
+        } else if self.follow_step && self.seed.is_none() {
+            "costs that follow the plain step's start from a seed"
         } else {
             return Ok(());
         };
@@ -405,12 +444,25 @@ impl fmt::Display for WidthError {
 
 impl std::error::Error for WidthError {}
 
+/// One width's cost as it stood beside the plain step's ([`Rule::follow_step`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct Beside {
+    /// The pass its last reading landed at.
+    landed: u64,
+    /// The plain step's median its readings are beside.
+    step: Option<f64>,
+    /// Its own median when the plain step was last read, or when the last of its seeds left.
+    then: Option<f64>,
+}
+
 /// The last readings of one width's pass walls, in milliseconds.
 #[derive(Clone, Debug)]
 struct Timings {
     what: &'static str,
     ring: VecDeque<f64>,
     cap: usize,
+    /// The ring's oldest readings that are a [`Seed`]'s, no pass's: a reading takes the place of one.
+    seeds: usize,
     /// The median's sort, held so a reading allocates nothing.
     sorted: Vec<f64>,
 }
@@ -421,6 +473,7 @@ impl Timings {
             what,
             ring: VecDeque::with_capacity(cap),
             cap,
+            seeds: 0,
             sorted: Vec::with_capacity(cap),
         }
     }
@@ -428,10 +481,28 @@ impl Timings {
     /// A reading its caller has checked: a wall is positive, a walk's share
     /// of one at least 0.
     fn push(&mut self, ms: f64) {
-        if self.ring.len() == self.cap {
+        if self.ring.len() == self.cap || self.seeds > 0 {
             self.ring.pop_front();
+            self.seeds = self.seeds.saturating_sub(1);
         }
         self.ring.push_back(ms);
+    }
+
+    /// `n` readings of `ms` that no pass took, over none.
+    fn seed(&mut self, ms: f64, n: usize) {
+        self.clear();
+        self.ring.resize(n, ms);
+        self.seeds = n;
+    }
+
+    /// Every reading as the machine's speed moved by `by` since would have left it.
+    fn scale(&mut self, by: f64) {
+        self.ring.iter_mut().for_each(|ms| *ms *= by);
+    }
+
+    fn clear(&mut self) {
+        self.ring.clear();
+        self.seeds = 0;
     }
 
     fn len(&self) -> usize {
@@ -826,6 +897,8 @@ struct Shadow {
     n: usize,
     /// Leading ids the target's tokens have matched so far.
     matched: usize,
+    /// The proposal is an open gate's window, in the recent ones already.
+    window: bool,
 }
 
 /// The passes since the last take ([`Choosing::take_tally`]): what a
@@ -989,6 +1062,10 @@ pub struct Choosing<D, C = Wall> {
     /// holds [`Rule::min_timings`] readings.
     walk: Timings,
     walk_ms: f64,
+    /// The last walls of the draft's own call under [`Rule::cut_to_step`],
+    /// and their median.
+    block: Timings,
+    block_ms: Option<f64>,
     /// The widths the window runs, index `k` the passes that verify `k` ids:
     /// every width when the chooser is built, the window's own after
     /// [`Choosing::on_window`] (index 0, the plain step, always). Every pass
@@ -1017,6 +1094,8 @@ pub struct Choosing<D, C = Wall> {
     warm: VecDeque<usize>,
     /// The verify widths' costs have been seeded ([`Rule::seed`]), once.
     seeded: bool,
+    /// Under [`Rule::follow_step`], each width's cost beside the plain step's (the module).
+    beside: Vec<Beside>,
     /// The rotation's readings as the check that drops them sees them (the
     /// module).
     start: Start,
@@ -1065,6 +1144,11 @@ where
         clock: C,
     ) -> Result<Choosing<D, C>, WidthError> {
         rule.check()?;
+        if rule.cut_to_step && D::CHAIN {
+            return Err(WidthError::Rule(
+                "a chain draft's window is cut by its walks, not to the plain step",
+            ));
+        }
         let widths = D::WIDTH + 1;
         let windows = rule.recent();
         let too_many = || {
@@ -1103,6 +1187,8 @@ where
             gated: vec![0.0; D::WIDTH],
             walk: Timings::new("walk", rule.timings),
             walk_ms: 0.0,
+            block: Timings::new("block", rule.timings),
+            block_ms: None,
             keyed: vec![true; widths],
             sparse: false,
             costs: (0..widths)
@@ -1118,6 +1204,7 @@ where
                 (0..widths).rev().collect()
             },
             seeded: false,
+            beside: vec![Beside::default(); widths],
             start: if rule.seed.is_some() {
                 Start::Settled
             } else {
@@ -1133,6 +1220,7 @@ where
                 p: vec![0.0; D::WIDTH],
                 n: 0,
                 matched: 0,
+                window: false,
             },
             tally: Tally::new(widths),
         })
@@ -1408,11 +1496,8 @@ impl<D, C: Clock> Choosing<D, C> {
         self.costs[k].push(ms);
         self.read_at[k] = self.passes;
         self.fresh[k] += 1;
-        self.medians[k] = if self.costs[k].len() >= self.rule.min_timings {
-            self.costs[k].median()
-        } else {
-            None
-        };
+        self.medians[k] = self.median(k);
+        self.follow(k);
         self.settle(k);
         let warming = !self.warm.is_empty();
         while let Some(&w) = self.warm.front()
@@ -1436,6 +1521,48 @@ impl<D, C: Clock> Choosing<D, C> {
         Ok(())
     }
 
+    /// Width `k`'s cost: the median of its readings once they are [`Rule::min_timings`].
+    fn median(&mut self, k: usize) -> Option<f64> {
+        if self.costs[k].len() >= self.rule.min_timings {
+            self.costs[k].median()
+        } else {
+            None
+        }
+    }
+
+    /// Width `k`'s reading told the other widths' costs, under [`Rule::follow_step`]: the plain
+    /// step's carries every width not read since the plain step's last, and a verify's that left
+    /// [`Seed::DRIFT`] around what it cost beside the plain step reads the plain step again.
+    fn follow(&mut self, k: usize) {
+        if !self.rule.follow_step {
+            return;
+        }
+        let last = std::mem::replace(&mut self.beside[k].landed, self.passes);
+        if k > 0 {
+            let Some(now) = self.medians[k].filter(|_| self.costs[k].seeds == 0) else {
+                return;
+            };
+            let then = *self.beside[k].then.get_or_insert(now);
+            if self.warm.is_empty() && !(then / Seed::DRIFT..=then * Seed::DRIFT).contains(&now) {
+                self.start_over(0);
+            }
+            return;
+        }
+        let Some(step) = self.medians[0] else {
+            // The readings that start the plain step over are one reading of it.
+            self.beside[0].landed = last;
+            return;
+        };
+        for w in 1..self.costs.len() {
+            let beside = self.beside[w].step.replace(step);
+            if let Some(beside) = beside.filter(|_| self.beside[w].landed <= last) {
+                self.costs[w].scale(step / beside);
+                self.medians[w] = self.median(w);
+            }
+            self.beside[w].then = self.medians[w].filter(|_| self.costs[w].seeds == 0);
+        }
+    }
+
     /// The verify widths' costs seeded from the plain step's median once it
     /// holds its readings ([`Rule::seed`]); nothing for a rule with no seed.
     fn seed_costs(&mut self) {
@@ -1445,8 +1572,13 @@ impl<D, C: Clock> Choosing<D, C> {
         self.seeded = true;
         for k in (1..self.costs.len()).filter(|&k| self.keyed[k]) {
             let ms = step * (1.0 + seed.pass + seed.row * k as f64);
-            for _ in 0..self.rule.min_timings {
-                self.costs[k].push(ms);
+            if self.rule.follow_step {
+                self.costs[k].seed(ms, self.rule.min_timings);
+                self.beside[k].step = Some(step);
+            } else {
+                for _ in 0..self.rule.min_timings {
+                    self.costs[k].push(ms);
+                }
             }
             self.medians[k] = self.costs[k].median();
         }
@@ -1485,14 +1617,33 @@ impl<D, C: Clock> Choosing<D, C> {
         })
     }
 
+    /// The plain step's wall behind a dropped proposal ([`Rule::cut_to_step`]);
+    /// `None` for a rule without the cut or while a wall is unread.
+    fn dropped_ms(&self) -> Option<f64> {
+        Some(self.medians[0]? + self.block_ms.filter(|_| self.rule.cut_to_step)?)
+    }
+
+    /// The width a window of profile `a` runs under a gate of `w`:
+    /// [`Choosing::cut_of`]'s, or 0 where the plain step behind the dropped
+    /// proposal rates above it; `None` while a verify's cost is unread.
+    fn window_of(&self, a: &[f64], w: usize) -> Option<usize> {
+        let k = self.cut_of(a, w)?;
+        let held = self.rate(a, k)?;
+        Some(match self.dropped_ms() {
+            Some(ms) if held * ms < 1.0 => 0,
+            _ => k,
+        })
+    }
+
     /// The rate a gate of `w` held over the recent windows: the rows they
     /// keep over the walls they cost. A chain draft's windows walk `w` and
     /// verify the width each cuts to ([`Choosing::cut_of`]), each wall the
     /// cut's cost and the walks past it at the walk's median, paid whatever
     /// the cut; another draft's verify `w` at its cost, its proposal in
-    /// every width's cost, a window's cut its own. With the rate, the
-    /// windows that cut below `w`. `None` while no window is in or a cost is
-    /// unread.
+    /// every width's cost, a window's cut its own, or, under
+    /// [`Rule::cut_to_step`], each its own cut ([`Choosing::window_of`]).
+    /// With the rate, the windows that cut below `w`. `None` while no window
+    /// is in or a cost is unread.
     fn gate_rate(&self, w: usize, a: &mut [f64]) -> Option<(f64, usize)> {
         if self.recent_len == 0 {
             return None;
@@ -1511,11 +1662,16 @@ impl<D, C: Clock> Choosing<D, C> {
             }
             let k = if self.chain {
                 self.cut_of(&a[..n], w)?
+            } else if self.rule.cut_to_step {
+                self.window_of(a, w)?
             } else {
                 w
             };
             kept += expected(a, k);
-            ms += self.medians[k]? + self.walk_ms * walked.saturating_sub(k) as f64;
+            ms += match self.dropped_ms() {
+                Some(dropped) if k == 0 => dropped,
+                _ => self.medians[k]? + self.walk_ms * walked.saturating_sub(k) as f64,
+            };
             below += usize::from(k < w);
         }
         Some((kept / ms, below))
@@ -1549,7 +1705,28 @@ impl<D, C: Clock> Choosing<D, C> {
                 }
             }
             self.width = next;
+        } else if self.rule.follow_step && self.dwelling && self.behind() {
+            self.start_over(0);
         }
+    }
+
+    /// Whether only the dwell keeps the gate open and the plain step's readings are from before the
+    /// open.
+    fn behind(&mut self) -> bool {
+        let dwelling = std::mem::take(&mut self.dwelling);
+        let closes = self.decision() == Some(0);
+        self.dwelling = dwelling;
+        closes && self.fresh[0] < self.rule.min_timings
+    }
+
+    /// Whether the readings taken since the gate opened may close it ([`Rule::dwell`]).
+    fn rested(&self) -> bool {
+        if self.rule.follow_step {
+            return [0, self.width]
+                .iter()
+                .all(|&k| self.fresh[k] >= self.rule.min_timings);
+        }
+        self.widths().all(|k| self.fresh[k] >= self.rule.dwell)
     }
 
     /// Whether the gate moves with `ms` in place of width `k`'s median, the
@@ -1595,7 +1772,7 @@ impl<D, C: Clock> Choosing<D, C> {
     /// Width `k`'s readings started over: it runs until it holds
     /// [`Rule::min_timings`] again, and nothing is decided meanwhile.
     fn start_over(&mut self, k: usize) {
-        self.costs[k].ring.clear();
+        self.costs[k].clear();
         self.medians[k] = None;
         self.warm.push_back(k);
     }
@@ -1605,7 +1782,7 @@ impl<D, C: Clock> Choosing<D, C> {
     /// no window is in or a cost is unread.
     fn decision(&mut self) -> Option<usize> {
         let mut a = std::mem::take(&mut self.gated);
-        self.dwelling = self.dwelling && self.widths().any(|k| self.fresh[k] < self.rule.dwell);
+        self.dwelling = self.dwelling && !self.rested();
         let decided = self.decided(&mut a);
         self.gated = a;
         decided
@@ -1640,9 +1817,10 @@ impl<D, C: Clock> Choosing<D, C> {
     }
 
     /// The width this window verifies while open: the gate's, unless the
-    /// window's own profile `a[..n]` rates another by the margin above it.
+    /// window's own profile `a[..n]` rates another by the margin above it or
+    /// the plain step above both.
     fn cut(&self, n: usize) -> usize {
-        self.cut_of(&self.a[..n], self.width)
+        self.window_of(&self.a[..n], self.width)
             .unwrap_or_else(|| self.fit(self.width.min(n)))
     }
 
@@ -1757,12 +1935,40 @@ impl<D, C: Clock> Choosing<D, C> {
         s.n = 0;
         self.p[..n].copy_from_slice(&self.shadow.p[..n]);
         self.calibrate(n, j);
-        if n == self.gains.len() {
+        if n == self.gains.len() && !self.shadow.window {
             self.learn(n);
             if self.opening == 0 {
                 self.gate();
             }
         }
+    }
+
+    /// The draft's proposal of up to `depth` ids and their probabilities, its
+    /// wall read for the windows that drop it ([`Rule::cut_to_step`]).
+    fn ask<T>(&mut self, t: &mut T, last: u32, depth: usize) -> Result<usize, T::Error>
+    where
+        T: Verify,
+        D: Draft<T>,
+    {
+        let at = self.rule.cut_to_step.then(|| self.clock.now());
+        let n = self
+            .draft
+            .propose_p(t, last, &mut self.ids[..depth], &mut self.p)?;
+        if let Some(at) = at {
+            let wall = self.clock.now().saturating_sub(at);
+            self.block.push(wall.as_secs_f64() * 1e3);
+            self.block_ms = self.block.median();
+        }
+        Ok(n)
+    }
+
+    /// The proposal's first `n` ids and probabilities a shadow the target's
+    /// next tokens score; `window` one of an open gate's.
+    fn shade(&mut self, n: usize, window: bool) {
+        let s = &mut self.shadow;
+        s.ids[..n].copy_from_slice(&self.ids[..n]);
+        s.p[..n].copy_from_slice(&self.p[..n]);
+        (s.n, s.matched, s.window) = (n, 0, window);
     }
 
     /// This pass a plain step of `kind`; `probe` a probe of the plain step.
@@ -1890,16 +2096,12 @@ where
             }
             self.since_shadow = 0;
             self.opening = self.opening.saturating_sub(1);
-            let n = self
-                .draft
-                .propose_p(t, last, &mut self.ids[..room], &mut self.p)?;
+            let n = self.ask(t, last, room)?;
             if n == 0 {
                 return Ok(self.plain(Kind::Step, pos, at, false));
             }
             check_p(&self.p[..n])?;
-            self.shadow.ids[..n].copy_from_slice(&self.ids[..n]);
-            self.shadow.p[..n].copy_from_slice(&self.p[..n]);
-            (self.shadow.n, self.shadow.matched) = (n, 0);
+            self.shade(n, false);
             self.draft.unproposed();
             return Ok(self.plain(Kind::Walked, pos, at, false));
         }
@@ -1908,9 +2110,7 @@ where
         } else {
             room
         };
-        let n = self
-            .draft
-            .propose_p(t, last, &mut self.ids[..depth], &mut self.p)?;
+        let n = self.ask(t, last, depth)?;
         if n == 0 {
             return Ok(self.plain(Kind::Step, pos, at, false));
         }
@@ -1930,6 +2130,10 @@ where
             }
         };
         if k == 0 {
+            if self.rule.cut_to_step && self.width > 0 {
+                // The step's own token scores the id the window doubted.
+                self.shade(1, true);
+            }
             self.draft.unproposed();
             return Ok(self.plain(Kind::Walked, pos, at, false));
         }
@@ -2614,6 +2818,322 @@ mod tests {
             "{}",
             r.spec.draft().width()
         );
+    }
+
+    /// A block draft of seven ids, each kept while a draw stays under its probability, which it
+    /// reports: `keep` of every id, or, `split`, 0.9 of the share of ids that keeps the mean at
+    /// `keep` and 0.1 of the others.
+    struct Block {
+        clock: Rc<Clockwork>,
+        keep: f64,
+        split: bool,
+        draw: u64,
+    }
+
+    impl Block {
+        /// A draw in `[0, 1)`: an LCG's top bits.
+        fn draw(&mut self) -> f64 {
+            self.draw = self
+                .draw
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.draw >> 32) as f64 / 4_294_967_296.0
+        }
+    }
+
+    impl Draft<Mock> for Block {
+        const WIDTH: usize = 7;
+        const TAPS: TapNeed = TapNeed::None;
+
+        fn begin(&mut self, _t: &Mock, _prompt: &[u32], _first: u32) -> Result<(), MockError> {
+            Ok(())
+        }
+
+        fn propose(
+            &mut self,
+            t: &mut Mock,
+            last: u32,
+            out: &mut [u32],
+        ) -> Result<usize, MockError> {
+            self.propose_p(t, last, out, &mut [])
+        }
+
+        fn propose_p(
+            &mut self,
+            t: &mut Mock,
+            last: u32,
+            out: &mut [u32],
+            p: &mut [f32],
+        ) -> Result<usize, MockError> {
+            self.clock.advance(BLOCK_US);
+            let truth = t.greedy_after(last, out.len());
+            let mut kept = true;
+            for ((o, p), t) in out.iter_mut().zip(p).zip(truth) {
+                let keep = if !self.split {
+                    self.keep
+                } else if self.draw() < (self.keep - 0.1) / 0.8 {
+                    0.9
+                } else {
+                    0.1
+                };
+                *p = keep as f32;
+                kept = kept && self.draw() < keep;
+                *o = if kept { t } else { (t + 1) % 5 };
+            }
+            Ok(out.len())
+        }
+
+        fn accept(
+            &mut self,
+            _t: &mut Mock,
+            _rows: &[u32],
+            _out: &[u32],
+            _accepted: usize,
+        ) -> Result<(), MockError> {
+            Ok(())
+        }
+
+        fn stepped(&mut self, _t: &mut Mock, _last: u32, _next: u32) -> Result<(), MockError> {
+            Ok(())
+        }
+    }
+
+    /// Hy4.1-flash with its DFly2.1 draft on an RTX 5090 with most experts on the host, µs: the
+    /// plain step, the block, and the verify of `rows` rows on a line to the 70 ms its 8 rows took.
+    const HOSTED_US: u64 = 21_800;
+    const BLOCK_US: u64 = 2_440;
+
+    fn hosted_costs() -> Vec<u64> {
+        (2..=8).map(|r| HOSTED_US + (r - 1) * 6_900).collect()
+    }
+
+    /// How many times its own wall pass `p` of a server takes.
+    type Slow = fn(u64) -> f64;
+
+    /// The seeded rule at this machine's line: [`BLOCK_US`] and 6.9 ms a row over [`HOSTED_US`].
+    fn hosted_rule() -> Rule {
+        Rule {
+            seed: Some(Seed {
+                pass: 0.11,
+                row: 0.32,
+            }),
+            cut_to_step: true,
+            follow_step: true,
+            ..Rule::DEFAULT
+        }
+    }
+
+    /// The µs an id costs over `ids` ids of a server past its first `warm`, the mean of 40 draws of
+    /// a draft that keeps an id at the rate `keep` over the first `warm` and at `then` past them.
+    fn served_us(
+        rule: Rule,
+        (keep, then): (f64, f64),
+        (warm, ids): (usize, usize),
+        slow: Slow,
+    ) -> f64 {
+        texts_us(rule, false, &[(keep, warm), (then, ids)], slow)
+    }
+
+    /// The µs an id costs over the last of `texts`, one after another on one server, each the rate
+    /// its ids are kept at and how many it has: the mean of 40 draws. `split` is [`Block`]'s.
+    fn texts_us(rule: Rule, split: bool, texts: &[(f64, usize)], slow: Slow) -> f64 {
+        let draws = 40;
+        let mut sum = 0.0;
+        for draw in 0..draws {
+            let clock = Clockwork::new(HOSTED_US, 0);
+            let draft = Block {
+                clock: Rc::clone(&clock),
+                keep: texts[0].0,
+                split,
+                draw: draw * 7_919 + 1,
+            };
+            let choosing = draft
+                .choosing_by(Mode::Cost, rule, Rc::clone(&clock))
+                .unwrap()
+                .on_window::<8>()
+                .unwrap();
+            let mut spec = Speculative::<_, 8>::new(choosing);
+            let mut t = Mock::new()
+                .with_ctx(1_000_000)
+                .with_clock(Rc::clone(&clock));
+            let prompt = [1, 2, 3, 1, 2];
+            let mut last = spec.prompt(&mut t, &prompt).unwrap();
+            spec.begin(&t, &prompt, last).unwrap();
+            let (mut pass, mut out, mut us) = (0, Vec::with_capacity(8), 0.0);
+            for &(keep, ids) in texts {
+                spec.draft_mut().draft_mut().keep = keep;
+                let (mut n, from) = (0, clock.now.get());
+                while n < ids {
+                    let by = |us: u64| (us as f64 * slow(pass)) as u64;
+                    clock.step.set(by(HOSTED_US));
+                    clock.verify_rows(&hosted_costs().into_iter().map(by).collect::<Vec<_>>());
+                    out.clear();
+                    spec.pass(&mut t, last, &mut out).unwrap();
+                    n += out.len();
+                    pass += 1;
+                    last = *out.last().unwrap();
+                }
+                us = (clock.now.get() - from) as f64 / n.max(1) as f64;
+            }
+            sum += us;
+        }
+        sum / draws as f64
+    }
+
+    /// What a chooser did over texts of 700 ids, each kept at its rate of `keeps`, one after another
+    /// under the walls `slow` makes: its passes, their µs, and an FNV-1a of every pass's own µs, which
+    /// tell its width.
+    fn choices(rule: Rule, keeps: &[f64], slow: Slow) -> (usize, u64, u64) {
+        let clock = Clockwork::new(HOSTED_US, 0);
+        let draft = Block {
+            clock: Rc::clone(&clock),
+            keep: keeps[0],
+            split: false,
+            draw: 1,
+        };
+        let choosing = draft
+            .choosing_by(Mode::Cost, rule, Rc::clone(&clock))
+            .unwrap()
+            .on_window::<8>()
+            .unwrap();
+        let mut spec = Speculative::<_, 8>::new(choosing);
+        let mut t = Mock::new()
+            .with_ctx(1_000_000)
+            .with_clock(Rc::clone(&clock));
+        let prompt = [1, 2, 3, 1, 2];
+        let mut last = spec.prompt(&mut t, &prompt).unwrap();
+        spec.begin(&t, &prompt, last).unwrap();
+        let (from, mut out) = (clock.now.get(), Vec::with_capacity(8));
+        let (mut n, mut pass, mut hash) = (0, 0usize, 0xCBF2_9CE4_8422_2325_u64);
+        while n < 700 * keeps.len() {
+            spec.draft_mut().draft_mut().keep = keeps[n / 700];
+            let by = |us: u64| (us as f64 * slow(pass as u64)) as u64;
+            clock.step.set(by(HOSTED_US));
+            clock.verify_rows(&hosted_costs().into_iter().map(by).collect::<Vec<_>>());
+            let at = clock.now.get();
+            out.clear();
+            spec.pass(&mut t, last, &mut out).unwrap();
+            (n, pass, last) = (n + out.len(), pass + 1, *out.last().unwrap());
+            hash = (hash ^ (clock.now.get() - at)).wrapping_mul(0x100_0000_01B3);
+        }
+        (pass, clock.now.get() - from, hash)
+    }
+
+    /// The rules without [`Rule::follow_step`] and [`Rule::cut_to_step`], the recall draft's seeded
+    /// one and the default, choose what they chose before those two were made.
+    /// PIN(2026-12-25): this test's output over the chooser of 1be924d35, which had neither.
+    #[test]
+    fn the_other_rules_choose_as_before_the_step_was_followed() {
+        let walls: [Slow; 3] = [
+            |_| 1.0,
+            |p| 1.0 + 0.25 * f64::from(((p * 2_654_435_761) >> 7) as u8) / 255.0,
+            |p| 1.0 + 3.0 * (-(p as f64) / 40.0).exp(),
+        ];
+        let mut got = Vec::new();
+        for rule in [crate::recall::Recall::<7>::RULE, Rule::DEFAULT] {
+            for keep in [&[0.75, 0.2][..], &[0.2, 0.85, 0.1, 0.6, 0.3]] {
+                got.extend(walls.map(|slow| choices(rule, keep, slow)));
+            }
+        }
+        assert_eq!(got, BEFORE);
+    }
+
+    /// The recall draft's rule and then the default, each over two pairs of texts by three walls.
+    const BEFORE: [(usize, u64, u64); 12] = [
+        (991, 27_466_360, 12_935_732_217_725_284_487),
+        (960, 30_735_123, 1_079_400_353_724_382_254),
+        (931, 34_380_749, 5_436_751_023_350_005_462),
+        (2674, 75_134_420, 16_996_667_640_224_594_209),
+        (2671, 85_245_821, 15_499_137_742_445_769_026),
+        (2672, 84_618_566, 8_749_991_865_147_980_099),
+        (958, 27_347_520, 4_010_638_028_723_450_405),
+        (982, 30_706_468, 3_794_001_900_965_336_785),
+        (949, 35_158_690, 17_481_669_819_203_971_563),
+        (2601, 78_052_980, 10_887_434_155_595_359_643),
+        (2560, 87_993_631, 6_717_911_087_611_344_090),
+        (2704, 86_062_379, 2_344_319_042_101_415_716),
+    ];
+
+    /// The µs an id costs over the first `ids` ids at the best one width under the same walls.
+    fn best_us(keep: f64, ids: usize, slow: Slow) -> f64 {
+        (0..=7i32)
+            .map(|k| {
+                let kept: f64 = (0..=k).map(|j| keep.powi(j)).sum();
+                let us = match k {
+                    0 => HOSTED_US,
+                    _ => BLOCK_US + hosted_costs()[k as usize - 1],
+                };
+                let (mut n, mut at, mut pass) = (0.0, 0.0, 0);
+                while n < ids as f64 {
+                    n += kept;
+                    at += us as f64 * slow(pass);
+                    pass += 1;
+                }
+                at / n
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// A seeded server's first answer of 64 ids costs what the best one width would, whatever the
+    /// draft keeps. Simulated over 200 draws: 0.97 to 1.00 of the best width's rate, where the
+    /// rotation through the widths reads 0.70 to 0.96; the bound leaves the 40 draws' spread.
+    #[test]
+    fn a_seeded_start_settles_inside_a_short_answer() {
+        for keep in [0.3, 0.5, 0.62, 0.75, 0.85] {
+            let us = served_us(hosted_rule(), (keep, keep), (0, 64), |_| 1.0);
+            let rate = best_us(keep, 64, |_| 1.0) / us;
+            assert!(rate > 0.95, "keep {keep}: {rate:.3} of the best width");
+        }
+    }
+
+    /// Walls read while the file was still paged in hold no width after it: the first passes cost
+    /// ten times theirs, all at once or fading, the text pays at 0.85 kept, and past 512 ids it
+    /// turns to 0.3, where no width pays. The next 256 ids run at the plain step's rate, short of
+    /// the windows the gate rates over. Simulated over 200 draws: 0.98 and 0.92 of it; a chooser
+    /// that keeps the first plain readings beside the later verifies' reads 0.66.
+    #[test]
+    fn a_cold_start_leaves_no_cost_behind() {
+        let walls: [Slow; 2] = [
+            |pass| if pass < 10 { 10.0 } else { 1.0 },
+            |pass| 1.0 + 9.0 * (-(pass as f64) / 20.0).exp(),
+        ];
+        for (at, slow) in walls.into_iter().enumerate() {
+            let us = served_us(hosted_rule(), (0.85, 0.3), (512, 256), slow);
+            let rate = HOSTED_US as f64 / us;
+            assert!(
+                rate > 0.88,
+                "walls {at}: {rate:.3} of the plain step's rate"
+            );
+            // The answer inside the slow passes: never the widest widths first.
+            let first = served_us(hosted_rule(), (0.3, 0.3), (0, 64), slow);
+            let first = best_us(0.3, 64, slow) / first;
+            assert!(first > 0.95, "walls {at}: {first:.3} of the best width");
+        }
+    }
+
+    /// A text no width pays on closes a gate that opened again as it closes one that never did: four
+    /// texts of 256 ids in turn at 0.85 and at 0.3 kept, the second losing one after the gate has
+    /// closed on the first and opened on the third.
+    #[test]
+    fn a_losing_text_closes_a_gate_that_opened_again() {
+        let texts = [(0.85, 256), (0.3, 256), (0.85, 256), (0.3, 256)];
+        let rate =
+            |n: usize| HOSTED_US as f64 / texts_us(hosted_rule(), false, &texts[..n], |_| 1.0);
+        let (first, again) = (rate(2), rate(4));
+        assert!(
+            again > 0.9 && again > first - 0.03,
+            "the losing text at {first:.3} of the plain step's rate, and at {again:.3} after a reopen"
+        );
+    }
+
+    /// The windows a draft doubts from their first id cost its block and the plain step, and no
+    /// verify: of a text that keeps 0.45 of its ids, 0.9 of some and 0.1 of the others, no fixed
+    /// width gains over the plain step, and the windows apart do.
+    #[test]
+    fn a_doubted_window_runs_the_plain_step() {
+        let us = texts_us(hosted_rule(), true, &[(0.45, 256), (0.45, 512)], |_| 1.0);
+        let rate = HOSTED_US as f64 / us;
+        assert!(rate > 1.1, "{rate:.3} of the plain step's rate");
     }
 
     /// A closed gate re-reads the stale cost it closed on: a warm-up whose
@@ -4139,6 +4659,17 @@ mod tests {
             .expect("a pass of no time is refused");
         assert!(
             matches!(e, MockError::Width(WidthError::Time { .. })),
+            "{e}"
+        );
+
+        // The cut to the plain step on a chain draft.
+        let (acc, p) = (Rc::new(Cell::new([0.8; 3])), Rc::new(Cell::new([0.8; 3])));
+        let chain = Scored::<true>::new(&acc, &p);
+        let e = Chosen::<Mock>::choosing_by(chain, Mode::Cost, hosted_rule(), Wall::new())
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(e, WidthError::Rule(why) if why.contains("chain draft")),
             "{e}"
         );
 

@@ -145,6 +145,13 @@ pub trait FolderMap: Sized {
         self
     }
 
+    /// The map for a load whose card reads six-bit words ([`Ask::six`]): a map that holds the
+    /// matrices a decode step reads as MXFP8 asks [`Plain::Mxfp6`] of them.
+    #[must_use]
+    fn for_six(self) -> Self {
+        self
+    }
+
     /// The tensors of the header that no folder tensor holds, by the program's name: values the
     /// map makes of the config. A name a mapped tensor has is refused.
     fn constants(&self) -> Result<BTreeMap<String, Constant>, Error> {
@@ -503,6 +510,17 @@ pub struct Ask {
     /// The card has FP8 products: an FP8 one keeps its values where the map's body reads them
     /// ([`FolderMap::for_fp8`]).
     pub fp8: bool,
+    /// The card's kernels read MXFP6: the matrices a decode step reads are fitted to it where the
+    /// map says so ([`FolderMap::for_six`]), else to the map's eight-bit words.
+    pub six: bool,
+}
+
+impl Ask {
+    /// `map` as this load asks for it.
+    fn of<M: FolderMap>(self, map: M) -> M {
+        let map = if self.fp8 { map.for_fp8() } else { map };
+        if self.six { map.for_six() } else { map }
+    }
 }
 
 /// What a `prepare` run asks of the split beyond the folder's own plan.
@@ -728,7 +746,13 @@ pub fn open(dir: &Path) -> Result<Opened, Error> {
 /// [`open`], with each BF16 or F32 matrix the map reads as Q8_0 written as Q8_0 at load where
 /// `q8` asks ([`read`]'s `q8`), and every other part in its stored format.
 pub fn open_with(dir: &Path, q8: bool) -> Result<Opened, Error> {
-    open_for(dir, Ask { q8, fp8: false })
+    open_for(
+        dir,
+        Ask {
+            q8,
+            ..Ask::default()
+        },
+    )
 }
 
 /// [`open`], the matrices a map reads as Q8_0 written as `ask` says.
@@ -792,12 +816,7 @@ fn model_type_of(config: &Json) -> Option<&str> {
 /// places the map's tensors ask for is the folder's; one of the draft is the draft's, held in
 /// [`Opened::draft`].
 pub fn open_as<M: FolderMap>(dir: &Path, config: &Json, ask: Ask) -> Result<Opened, Error> {
-    let checkpoint = M::parse(config)?;
-    let checkpoint = if ask.fp8 {
-        checkpoint.for_fp8()
-    } else {
-        checkpoint
-    };
+    let checkpoint = ask.of(M::parse(config)?);
     let Folded {
         checkpoint,
         folder,
@@ -846,12 +865,7 @@ pub struct OpenedHeader {
 /// The folder `dir` opened as the map `M` reads it, with no tokenizer read ([`OpenedHeader`]); `ask` as in [`open_for`]. Any
 /// refusal of the map, of [`plan_tensors`] or of the places its tensors ask for is the folder's.
 pub fn open_untokenized<M: FolderMap>(dir: &Path, ask: Ask) -> Result<OpenedHeader, Error> {
-    let checkpoint = M::parse(&read_config(dir)?)?;
-    let checkpoint = if ask.fp8 {
-        checkpoint.for_fp8()
-    } else {
-        checkpoint
-    };
+    let checkpoint = ask.of(M::parse(&read_config(dir)?)?);
     let Folded {
         checkpoint,
         folder,
@@ -1486,8 +1500,9 @@ pub fn planned_tensors<S>(
             ));
         }
         // The scale a BF16 weight was placed with ([`quant_config::plan`]'s `qscale_weight` branch) is read by one role. Any
-        // other would write the weight alone and drop its scale: a conversion that looks whole and is not.
-        if m.role != Use::Mxfp8Scaled
+        // other would write the weight alone and drop its scale: a conversion that looks whole and is not. A fit to MXFP6
+        // takes a scale of its own from the master values, on a grid the checkpoint's scale is not of.
+        if !matches!(m.role, Use::Mxfp8Scaled | Use::Matrix(Plain::Mxfp6))
             && m.placed(plan)?
                 .iter()
                 .any(|(_, p)| p.format == Format::Bf16 && !p.companions.is_empty())

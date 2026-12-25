@@ -1272,7 +1272,7 @@ pub fn note_line(name: &str, note: &CacheNote) {
 /// routed experts and every engram tensor with the n-gram tables.
 fn class_of(role: Role) -> &'static str {
     match role {
-        Role::Attention => "attention",
+        Role::Attention | Role::IndexPool => "attention",
         Role::Router | Role::HashTable | Role::SharedExpert | Role::RoutedExperts => "experts",
         Role::FfnNorm | Role::DenseFfn => "ffn",
         Role::EngramDense | Role::EngramGain | Role::EngramTable | Role::EngramHash => "ngram",
@@ -1975,6 +1975,12 @@ pub trait Seat: 'static {
     fn media_model(&self) -> Option<SharedMediaModel> {
         None
     }
+    /// Why this load runs no prompt with images though it holds an encoder
+    /// ([`Engine::media_refusal`]): read once, at the load. The default is
+    /// `None`, for a seat whose every load with an encoder runs them.
+    fn media_refusal(&self) -> Option<String> {
+        None
+    }
     /// One step on `last` at `pos`, the draft fed its row; the argmax after it.
     fn step(&mut self, last: u32) -> Result<u32, GateError>;
     /// [`Seat::step`] of a greedy request that feeds the answer back unless
@@ -2314,6 +2320,8 @@ pub struct SeatEngine {
     steps_answer_tail: bool,
     /// [`Seat::media_model`], the opened seat's.
     media: Option<SharedMediaModel>,
+    /// [`Seat::media_refusal`], the opened seat's.
+    media_refusal: Option<String>,
     /// [`Seat::prompt_quantum`], the opened seat's.
     quantum: Option<NonZeroUsize>,
     card: String,
@@ -2380,6 +2388,7 @@ impl SeatEngine {
                     bool,
                     bool,
                     Option<SharedMediaModel>,
+                    Option<String>,
                     Option<NonZeroUsize>,
                     EngineProps,
                     bool,
@@ -2411,6 +2420,7 @@ impl SeatEngine {
                         g.steps_answer_tail(),
                         g.step_stats() && g.slots() >= 2,
                         g.media_model(),
+                        g.media_refusal(),
                         g.prompt_quantum(),
                         g.props(props),
                         g.gave_back_bytes().is_some(),
@@ -2612,14 +2622,14 @@ impl SeatEngine {
                     }
                 }
             })?;
-        let (ctx_max, rows, slots, drafts, media, quantum, props, counts, has_giveback) =
+        let (ctx_max, rows, slots, drafts, (media, refusal), quantum, props, counts, has_giveback) =
             match loaded.recv() {
-                Ok(Ok((c, rows, n, d, ds, sa, st, counts, m, q, props, has_giveback))) => (
+                Ok(Ok((c, rows, n, d, ds, sa, st, counts, m, why, q, props, has_giveback))) => (
                     c.min(defined),
                     rows,
                     n,
                     [d, ds, sa, st],
-                    m,
+                    (m, why),
                     q,
                     props,
                     counts,
@@ -2652,6 +2662,7 @@ impl SeatEngine {
             snapshots_async: drafts[2],
             steps_answer_tail: drafts[3],
             media,
+            media_refusal: refusal,
             quantum,
             card,
             props,
@@ -4150,6 +4161,11 @@ impl Engine for SeatEngine {
     /// handle, the same one every request thread prepares images on.
     fn media_model(&self) -> Option<SharedMediaModel> {
         self.media.clone()
+    }
+
+    /// The seat's ([`Seat::media_refusal`]), read once at the load.
+    fn media_refusal(&self) -> Option<String> {
+        self.media_refusal.clone()
     }
 
     fn prefill(&mut self, ids: &[u32]) -> Result<(), EngineError> {
