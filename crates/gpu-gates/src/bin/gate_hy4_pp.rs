@@ -1314,6 +1314,13 @@ mod gate {
                 )
                 .into());
             }
+            Ok(m)
+        };
+        let walk = |load: (&PlanInputs, usize),
+                    shape: PassShape,
+                    (ids, feed): (&[u32], Option<&[u32]>)|
+         -> Result<(Vec<u32>, Vec<Vec<f32>>), GateError> {
+            let mut m = open(load, shape)?;
             let closes = <Body as app::Prompt>::closes(&m, ids.len())?;
             if closes != (shape.last == PromptLast::Pass) {
                 return Err(format!(
@@ -1322,13 +1329,6 @@ mod gate {
                 )
                 .into());
             }
-            Ok(m)
-        };
-        let walk = |load: (&PlanInputs, usize),
-                    shape: PassShape,
-                    (ids, feed): (&[u32], Option<&[u32]>)|
-         -> Result<(Vec<u32>, Vec<Vec<f32>>), GateError> {
-            let mut m = open(load, shape)?;
             m.reset()?;
             let first = prompt_placed(&mut m, ids)?;
             continuation(&mut m, first, feed)
