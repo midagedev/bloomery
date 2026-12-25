@@ -501,7 +501,7 @@ prompts, so neither reading shows one word closer than the other. The load's
 
 **Where a Hy4 prompt's last id runs.** `BLOOMERY_PROMPT_LAST` takes one of two words, for Hy4-Flash and Hy4.1-Flash prompts only.
 `pass`, the default, makes the last id the last row of the prompt pass. `step` runs it as a decode step after the pass, as builds
-before the lever did. `pass` saves that step on every request: on a DGX Spark with bloomery's own Hy4.1-Flash file and its draft,
+before the lever did. `pass` saves that step on a text request (a call that ends in an image still steps): on a DGX Spark with bloomery's own Hy4.1-Flash file and its draft,
 4,096 ids read at 1,364 tok/s in `pass` and 1,343 in `step`, 16,384 ids at 1,391 and 1,364 (medians of a server's first request,
 three servers a word, a development build). The pass's kernels round otherwise than the step's, so a greedy answer may part: of
 six prompts' 64-id greedy answers, four parted from the ones `step` gives. Against the step's own row, 15 such last rows gave a

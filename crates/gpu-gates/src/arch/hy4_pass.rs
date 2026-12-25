@@ -11,6 +11,7 @@
 //! so a shape's bytes are those of the launches that run.
 
 use bloomery_gpu_hy4::{PassShape, SHAPES, WIDE_SHAPE, pass_bytes, pass_host_bytes, whole_shapes};
+use bloomery_levers::PromptLast;
 use model::arch::hy4::place::{PlaceError, PlanInputs, stream_ring};
 use model::placement::Machine;
 
@@ -64,15 +65,20 @@ pub fn streaming_for(
     inputs_for(&with_ring(inputs.clone())?, ctx, shape)
 }
 
-/// A shape's name in the pick's lines: its rows, its units when a walk holds several, and the word of
-/// its attention.
+/// A shape's name in the pick's lines: its rows, its units when a walk holds several, the word of its
+/// attention, and the prompt's last id where it runs as a step of its own.
 #[must_use]
 pub fn shape_name(s: PassShape) -> String {
     let attention = s.attention.word();
-    match s.units {
-        1 => format!("{} rows, attention {attention}", s.rows),
-        u => format!("{u} units of {} rows, attention {attention}", s.rows),
-    }
+    let units = match s.units {
+        1 => String::new(),
+        u => format!("{u} units of "),
+    };
+    let last = match s.last {
+        PromptLast::Pass => "",
+        PromptLast::Step => ", last id in a step of its own",
+    };
+    format!("{units}{} rows, attention {attention}{last}", s.rows)
 }
 
 /// The widest of [`whole_shapes`] the plan holds with every routed expert on the card
@@ -89,8 +95,8 @@ pub fn pick(
     let attention = bloomery_levers::prompt_attention()?;
     let last = bloomery_levers::prompt_last()?;
     let (mut wider, mut given_up) = (None, None);
-    let shapes = whole_shapes(machine.unified().is_some());
-    for shape in shapes.map(|s| s.attending(attention).ending(last)) {
+    let worded = |s: PassShape| s.attending(attention).ending(last);
+    for shape in whole_shapes(machine.unified().is_some()).map(worded) {
         let whole = inputs_for(inputs, ctx, shape)?.card_whole();
         let refused = match attempt(&whole, machine) {
             Ok(()) => {
@@ -116,7 +122,7 @@ pub fn pick(
         }
     }
     let picked = pass_pick::pick(
-        SHAPES.map(|s| s.attending(attention)),
+        SHAPES.map(worded),
         ctx,
         &shape_name,
         &|s| Ok((inputs_for(inputs, ctx, s)?, machine.clone())),
