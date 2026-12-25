@@ -439,13 +439,10 @@ pub fn one_card_ctx(what: &'static str, machine: &Machine, ctx: usize) -> Result
 }
 
 /// [`crate::Keep::cut`] of a body whose recurrent state has its history only
-/// in checkpoints: nothing to take back at the model's position; back to
-/// empty at 0 (a reset); else the checkpoint at `n` ([`Rollback`]), any other
-/// position refused by name.
+/// in checkpoints ([`GpuModel::cut_checkpointed`]): back to empty at 0 (a
+/// reset); else the checkpoint at `n`, any other position refused by name. At
+/// the model's own position the body has nothing to take back, unless a call
+/// failed part-way and left its stores elsewhere.
 pub fn cut_checkpointed<B: Rollback>(m: &mut GpuModel<B>, n: u32) -> Result<(), GpuError> {
-    match n {
-        n if n == m.pos() => Ok(()),
-        0 => m.reset(),
-        n => m.rollback(n),
-    }
+    m.cut_checkpointed(n)
 }

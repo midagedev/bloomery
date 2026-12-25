@@ -121,7 +121,11 @@ bloomery-serve --recommend --json
 | **DGX Spark GB10** | **Muse Glimmer 1.5** `NVFP4` *(0.4.11)* | 전체 GPU | 550 | 14.3 일반 / **43.6** *(DFlash-2 평균, Code **53.8**, 3.06배)* |
 | **DGX Spark GB10** | **Qwen4-35B-A3B** `NVFP4` 폴더 | 전체 GPU | 4,006 *(pp2k)* | 61.0 일반 / **153.9** *(DFlash-2)* |
 | **DGX Spark GB10** | **Mistral 5 Nano** `MXFP4` 폴더 | 전체 GPU | 851 | **25.9** *(@ 0)* / **25.7** *(@ 4k)* |
-| **Apple Silicon** | **Qwen3.6-35B-A3B** *(Metal)* | 통합 메모리 | 1,077 *(M4 Pro)* / **5,972** *(M5 Ultra)* | **101.2** *(M4 Pro MLX)* / **211–212** *(M5 Ultra)* |
+| **Apple Silicon** | **Qwen3.6-35B-A3B** *(Metal, 0.3.9)* | 통합 메모리 | 1,077 *(M4 Pro)* / **5,972** *(M5 Ultra)* | **101.2** *(M4 Pro MLX)* / **211–212** *(M5 Ultra)* |
+| **Apple M4 Pro 48 GB** | **Qwen4-35B-A3B** `UD-Q4_K_XL` *(0.4.2)* | 통합 메모리 | 406 *(2k)* | **50.6** *(일반. 이미지도 읽음)* |
+| **Apple M4 Pro 48 GB** | **Inkling 2 Mini** `MLX 4-bit` *(0.3.16. 같은 요청에서 `mlx-lm`은 29.0)* | 통합 메모리 | 450 *(512)* | **39.9** *(일반. 이미지도 읽음)* |
+| **Apple M3 Ultra** | **Qwen3.6-35B-A3B** `Q4_K_M` *([@avlp12](https://github.com/avlp12) 측정)* | 통합 메모리 | **3,300** | **141–142** |
+| **Apple M1 Pro 32 GB** | **LFM3-1.7B** `MLX 4-bit` *(0.3.11. 같은 자리에서 `mlx-vlm`은 119.6, 912)* | 통합 메모리 | **1,138** | **141.4** |
 
 </details>
 

@@ -459,6 +459,63 @@ fn the_hy41_fast_rules_type_the_dense_part_and_the_experts() {
     }
 }
 
+/// The stricter Hy4.1-flash rules (`tools/quant-rules/hy41-flash-strict.rules`, file type Q8_0) over
+/// the checkpoint's BF16 matrices: the gate, the attention output, `attn_q_b` and the shared experts
+/// Q6_K; the down stacks of the twelve layers the file names Q6_K, every other routed stack Q4_K; the
+/// head and every other matrix the file type, layer 0's own feed-forward and the index with them.
+/// Mutants (red): the down stacks' rule after the general one (`blk.20.ffn_down_exps` Q4_K); a layer
+/// number out of the list (`blk.38.ffn_down_exps` Q4_K).
+#[test]
+fn the_hy41_strict_rules_widen_twelve_down_stacks_and_the_large_dense_stems() {
+    use GgmlType::*;
+    let m = Model {
+        arch: "hy_v4_flash",
+        n_layer_all: 42,
+        n_expert: 512,
+    };
+    let wide = [20, 23, 24, 25, 26, 27, 31, 33, 34, 35, 36, 38];
+    let mut set: Vec<(String, Vec<u64>, GgmlType)> = vec![
+        ("token_embd.weight".into(), vec![3072, 120_832], Q8_0),
+        ("output.weight".into(), vec![3072, 120_832], Q8_0),
+        ("blk.0.ffn_gate.weight".into(), vec![3072, 12_288], Q8_0),
+        ("blk.0.ffn_down.weight".into(), vec![12_288, 3072], Q8_0),
+        ("blk.5.attn_gate.weight".into(), vec![3072, 8192], Q6_K),
+        ("blk.5.attn_output.weight".into(), vec![8192, 3072], Q6_K),
+        ("blk.5.attn_q_b.weight".into(), vec![1024, 8192], Q6_K),
+        ("blk.5.attn_q_a.weight".into(), vec![3072, 1024], Q8_0),
+        ("blk.5.attn_kv_a_mqa.weight".into(), vec![3072, 576], Q8_0),
+        (
+            "blk.5.indexer.attn_q_b.weight".into(),
+            vec![1024, 2048],
+            Q8_0,
+        ),
+        (
+            "blk.5.ffn_routed_down.weight".into(),
+            vec![3072, 1536],
+            Q8_0,
+        ),
+        ("blk.5.ffn_gate_shexp.weight".into(), vec![3072, 3072], Q6_K),
+        ("blk.5.ffn_down_shexp.weight".into(), vec![3072, 3072], Q6_K),
+    ];
+    for il in 1..42 {
+        for part in ["gate", "up", "down"] {
+            let ty = if part == "down" && wide.contains(&il) {
+                Q6_K
+            } else {
+                Q4_K
+            };
+            let name = format!("blk.{il}.ffn_{part}_exps.weight");
+            set.push((name, vec![1536, 1536, 512], ty));
+        }
+    }
+    let given: Vec<(&str, &[u64], GgmlType)> = set.iter().map(|t| (&*t.0, &*t.1, BF16)).collect();
+    let rules = include_str!("../../../tools/quant-rules/hy41-flash-strict.rules");
+    let got = run(&given, rules, &m, &opts(Ftype::Q8_0)).unwrap();
+    for (t, ty) in set.iter().zip(got) {
+        assert_eq!(ty, t.2, "{}", t.0);
+    }
+}
+
 /// An ergo set under Q8_0 with llama-quantize's rule that keeps the routed stacks
 /// (`ffn_(up|down)_exps\.weight$=mxfp4`, Amazon Ergo's released experts): the stacks stay MXFP4; the
 /// attention, the head, the embedding, the dense block's and the shared experts' projections take the

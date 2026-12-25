@@ -1547,10 +1547,7 @@ impl ChainBody for Body {
                 .map_err(|e| GpuError::plan(WHAT, e))?;
         }
         self.giveback.phases.clear = t0.elapsed();
-        // A step an error stopped between a fork and its join left the branch open: joined here.
-        if let Some(side) = self.side.as_mut() {
-            drop(side.branch.walk());
-        }
+        self.join_forks();
         self.settle_rooms()?;
         if let Some(p) = self.placed.as_mut() {
             let t_settle = Instant::now();
@@ -1687,10 +1684,22 @@ impl Body {
         ckpt.copies.apply(stream, &mut rings)
     }
 
+    /// Join the fork a step or a verify left open when an error stopped it between a fork and its
+    /// join: the next one could not fork. Nothing, and no driver call, when none is open.
+    fn join_forks(&mut self) {
+        if let Some(side) = self.side.as_mut() {
+            drop(side.branch.walk());
+        }
+        if let Some(rows) = self.rows.as_deref_mut() {
+            rows.join();
+        }
+    }
+
     /// A cut to `pos`: nothing at the position the stores stand at; the empty model at 0; else the
     /// checkpoint at `pos`, its rings copied back at the next device call and its engram history
     /// now. Any other position is refused by name ([`Body::kept`] says what a cut keeps).
     pub fn cut(&mut self, pos: u32) -> Result<(), GpuError> {
+        self.join_forks();
         self.ckpt.copies.cut(pos, self.held)?;
         let was = std::mem::replace(&mut self.held, pos);
         if pos == was {

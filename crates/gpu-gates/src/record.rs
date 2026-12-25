@@ -2580,7 +2580,7 @@ pub static DRAFT_UNSET_HYBRID: Kind = Kind {
     head: "draft unset",
     doc: "A hybrid seat that drafts by default, with its file's MTP layer or a block draft found \
           beside the model, and runs plain instead, before the plan or after its refusal: the word \
-          off and why (the file carries no MTP layer, the found draft is not the model's, --parallel \
+          off and why (the file carries no MTP layer, no draft lies there, the found draft is not the model's, --parallel \
           above 1 or auto, the draft's reserve refused, or no room for a prompt pass beside it).",
     parts: &[key("draft", Word, ""), key("why", Text, "")],
 };

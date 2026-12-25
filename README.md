@@ -98,7 +98,7 @@ Tokens per second. **Writes** is generation, **Reads** is a prompt of about 4,00
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-spark-mac-dark.svg">
-    <img src="docs/assets/bench-spark-mac.svg" width="560" alt="DGX Spark and Mac: tokens per second for seven rows. The same numbers are in the table below.">
+    <img src="docs/assets/bench-spark-mac.svg" width="560" alt="DGX Spark and Mac: tokens per second for eleven rows. The same numbers are in the table below.">
   </picture>
 </p>
 
@@ -121,7 +121,11 @@ Tokens per second. **Writes** is generation, **Reads** is a prompt of about 4,00
 | **DGX Spark GB10** | **Muse Glimmer 1.5** `NVFP4` *(0.4.11)* | Whole card | 550 | 14.3 plain / **43.6** *(DFlash-2 mean; **53.8** code, 3.06×)* |
 | **DGX Spark GB10** | **Qwen4-35B-A3B** `NVFP4` folder | Whole card | 4,006 *(pp2k)* | 61.0 plain / **153.9** *(DFlash-2)* |
 | **DGX Spark GB10** | **Mistral 5 Nano** `MXFP4` folder | Whole card | 851 | **25.9** *(@ 0)* / **25.7** *(@ 4k)* |
-| **Apple Silicon** | **Qwen3.6-35B-A3B** *(Metal)* | Unified mem | 1,077 *(M4 Pro)* / **5,972** *(M5 Ultra)* | **101.2** *(M4 Pro MLX)* / **211–212** *(M5 Ultra)* |
+| **Apple Silicon** | **Qwen3.6-35B-A3B** *(Metal, 0.3.9)* | Unified mem | 1,077 *(M4 Pro)* / **5,972** *(M5 Ultra)* | **101.2** *(M4 Pro MLX)* / **211–212** *(M5 Ultra)* |
+| **Apple M4 Pro 48 GB** | **Qwen4-35B-A3B** `UD-Q4_K_XL` *(0.4.2)* | Unified mem | 406 *(2k)* | **50.6** *(plain; reads images too)* |
+| **Apple M4 Pro 48 GB** | **Inkling 2 Mini** `MLX 4-bit` *(0.3.16; `mlx-lm` 29.0 on the same request)* | Unified mem | 450 *(512)* | **39.9** *(plain; reads images too)* |
+| **Apple M3 Ultra** | **Qwen3.6-35B-A3B** `Q4_K_M` *(by [@avlp12](https://github.com/avlp12))* | Unified mem | **3,300** | **141–142** |
+| **Apple M1 Pro 32 GB** | **LFM3-1.7B** `MLX 4-bit` *(0.3.11; `mlx-vlm` 119.6 and 912 in the same sitting)* | Unified mem | **1,138** | **141.4** |
 
 </details>
 

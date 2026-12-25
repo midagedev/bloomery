@@ -902,6 +902,13 @@ Ultra and 5,972 on an M5 Ultra, whose neural accelerators run the prompt's GEMMs
 and 211–212 tok/s ([#593](https://github.com/midagedev/bloomery/issues/593)). The conditions of each row:
 [`docs/mac.md`](mac.md#numbers).
 
+Inkling 2 Mini's MLX 4-bit folder on the same M4 Pro (development measurements, 0.3.16): decode 39.90 tok/s against mlx-lm's 29.03
+on the same 64-token greedy request, three interleaved rounds; a 512-id prompt at 449.5 against 307.6 (commit 7f400c2f2).
+
+LFM3-1.7B's MLX 4-bit folder on an M1 Pro 32 GB (development measurements, 0.3.11, six interleaved rounds): decode 141.4
+tok/s against mlx-vlm 0.7.11's 119.6, a 512-id prompt at 1,225.3 against 916.1 and a 4,096-id prompt at 1,137.5 against
+911.6 ([#972](https://github.com/midagedev/bloomery/pull/972)).
+
 ## Qwen4-35B-A3B cross-engine & causal DFlash2 (0.4.2 / 0.4.3)
 
 Measured on the 0.4.2 build (`--ctx-size 32768 --autotune on`, all 40 layers and 10,240 experts on card, RTX 5090 32 GB,

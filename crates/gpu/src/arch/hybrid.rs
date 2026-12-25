@@ -552,7 +552,9 @@ impl Site {
                 let fault = gpu.layer_sink(layer)?;
                 gpu.q5().enqueue_quantize_q8(stream, x, act, fault)?;
                 match self.ty {
-                    SiteTy::Nvfp4 => site::nvfp4_sel32_gemv(gpu, cx.kgemv, key, act, fault, y),
+                    SiteTy::Nvfp4 => {
+                        site::nvfp4_sel32_gemv_on(stream, cx.kgemv, key, act, fault, y)
+                    }
                     _ => site::blocks32_gemv_on(gpu, stream, key, act, y),
                 }
             }
@@ -1698,6 +1700,9 @@ impl<B: Scans> Marked for B {
 }
 
 impl<B: Scans> Rollback for B {
+    /// A scan body is not told the position the model stands at ([`Checkpoints::restore`]).
+    const KNOWS_POS: bool = false;
+
     /// Refused by name: the restore is a copy onto the card ([`Rollback::rollback_on`]).
     fn rollback(&mut self, pos: u32) -> Result<(), GpuError> {
         Err(GpuError::shape(

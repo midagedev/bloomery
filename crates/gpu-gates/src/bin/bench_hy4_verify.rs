@@ -2,13 +2,16 @@
 //! wall of the pass and its commit, the host leg's share of it, and how many distinct host experts the rows read.
 //!
 //!     bench_hy4_verify --model PATH [--ctx 8192] [--depth 512] [--ids 240] [--ks 2,4,6,8] [--text README.md] [--rounds 3]
+//!         [--second-stream off|on]
 //!
 //! The load is the seat's: the prompt pass of the widest shape the plan holds (`hy4_pass::pick`) beside the verify's
 //! buffers, under `BLOOMERY_RESIDENCY` (unset, the serving word). The rows are real text's: the first `--depth` ids of
 //! `--text` are the prompt, and `--ids` greedy ids after it are what every arm runs, so all rows are accepted and a
 //! pass's picks are those of the tokens a draft would have to guess. Arm `k = 1` steps them, arm `k` verifies them `k`
 //! at a time and commits all `k`. Each arm stands at the prompt's end again (its prompt call untimed); the arms are
-//! interleaved over [`ROUNDS`] rounds after one untimed round, which captures the graphs.
+//! interleaved over [`ROUNDS`] rounds after one untimed round, which captures the graphs and holds every row of the
+//! first [`CHECKED`] ids to the step's bits: a pass that differs is not timed. `--second-stream` sets the verify's
+//! second stream (`Body::set_verify_stream`); unset, the pass runs as the load made it.
 //!
 //! It prints a `verify rows` record an arm (the median, least and greatest wall of one pass in ms, `c_v` = its median
 //! over the step's) and a `hy4 verify` line an arm: the host leg's ms a pass, the host picks of a pass and the distinct
@@ -50,12 +53,12 @@ mod bench {
     use bloomery_gpu_gates::hy4_pass::{self, Picked};
     use bloomery_gpu_gates::record::{Record, VERIFY_ROWS};
     use bloomery_gpu_gates::{GateError, ref_model_path};
-    use bloomery_gpu_hy4::{Body, MAX_ROWS, verify_bytes};
+    use bloomery_gpu_hy4::{Body, MAX_ROWS, SecondStream, verify_bytes};
     use gguf::Split;
     use model::arch::hy4::place::PlanInputs;
     use model::placement::{PlanLevers, workstation};
     use runtime::prompt::CallEnd;
-    use runtime::{Target, Verify, Want};
+    use runtime::{RowLogits as _, Target, Verify, Want};
     use tokenizer::Tokenizer;
 
     use crate::gate_card;
@@ -63,6 +66,8 @@ mod bench {
     const NAME: &str = "bench_hy4_verify";
     /// The timed rounds of every arm, unset.
     const ROUNDS: usize = 3;
+    /// The ids whose rows are compared with the steps' bits before the timed rounds.
+    const CHECKED: usize = 24;
 
     type S = Session<Body>;
 
@@ -74,6 +79,7 @@ mod bench {
         ks: Vec<usize>,
         text: PathBuf,
         rounds: usize,
+        second: Option<SecondStream>,
     }
 
     fn parse() -> Result<Args, GateError> {
@@ -85,6 +91,7 @@ mod bench {
             ks: vec![2, 4, 6, 8],
             text: PathBuf::from("README.md"),
             rounds: ROUNDS,
+            second: None,
         };
         let mut a = std::env::args().skip(1);
         while let Some(flag) = a.next() {
@@ -100,6 +107,13 @@ mod bench {
                 "--ids" => args.ids = n()?,
                 "--rounds" => args.rounds = n()?,
                 "--text" => args.text = PathBuf::from(&v),
+                "--second-stream" => {
+                    args.second = Some(match v.as_str() {
+                        "off" => SecondStream::Off,
+                        "on" => SecondStream::On,
+                        _ => return Err(format!("--second-stream {v:?}: off or on").into()),
+                    });
+                }
                 "--ks" => {
                     args.ks = v
                         .split(',')
@@ -135,9 +149,18 @@ mod bench {
 
     /// One pass over `rows`, all of them committed: a step for one row, else the verify.
     fn pass(s: &mut S, rows: &[u32]) -> Result<(), GateError> {
+        run_rows(s, rows)?;
+        match rows.len() {
+            1 => Ok(()),
+            m => Ok(s.commit(m)?),
+        }
+    }
+
+    /// [`pass`] up to the commit, its rows' logits still to be read.
+    fn run_rows(s: &mut S, rows: &[u32]) -> Result<(), GateError> {
         fn of<const M: usize>(s: &mut S, rows: &[u32]) -> Result<(), GateError> {
             s.verify::<M>(rows.try_into()?)?;
-            Ok(s.commit(M)?)
+            Ok(())
         }
         match rows.len() {
             1 => s
@@ -153,6 +176,42 @@ mod bench {
             8 => of::<8>(s, rows),
             m => Err(format!("a pass of {m} rows").into()),
         }
+    }
+
+    /// Holds every row of the passes of `k` over `ids` to the steps' argmax and logits, bit for bit. `want` is the
+    /// steps' logits, a row an id.
+    fn rows_are_steps(
+        s: &mut S,
+        prompt: &[u32],
+        (ids, want): (&[u32], &[Vec<f32>]),
+        k: usize,
+    ) -> Result<(), GateError> {
+        stand(s, prompt)?;
+        for (at, rows) in ids.chunks_exact(k).enumerate() {
+            run_rows(s, rows)?;
+            for r in 0..k {
+                let (got, want) = (s.row_logits(r)?, &want[at * k + r]);
+                let off = got
+                    .iter()
+                    .zip(want)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                if off > 0 || got.len() != want.len() {
+                    return Err(format!(
+                        "a pass of {k} rows, id {}: {off} of {} logits are not the step's",
+                        at * k + r,
+                        want.len()
+                    )
+                    .into());
+                }
+            }
+            s.commit(k)?;
+        }
+        println!(
+            "hy4 verify bits k={k}: {} rows, each the step's logits bit for bit",
+            ids.len() / k * k
+        );
+        Ok(())
     }
 
     /// The host leg's nanoseconds and host slots since load.
@@ -293,6 +352,11 @@ mod bench {
         }
         prompt.truncate(args.depth);
         let mut s = open(&path, args.ctx)?;
+        if let Some(how) = args.second {
+            let (gpu, w, body) = s.model_mut().body_parts(NAME)?;
+            body.set_verify_stream(gpu, w, how)?;
+            println!("the verify's second stream: {how:?}");
+        }
         let card = s.model().gpu().device_name()?;
         let mut ids = vec![stand(&mut s, &prompt)?];
         while ids.len() < args.ids {
@@ -300,8 +364,15 @@ mod bench {
             ids.push(s.step(last, Want::Argmax)?.argmax());
         }
         let ks: Vec<usize> = std::iter::once(1).chain(args.ks).collect();
-        for &k in &ks {
-            arm(&mut s, &prompt, &ids[..k], k)?;
+        let checked = &ids[..CHECKED.min(ids.len())];
+        stand(&mut s, &prompt)?;
+        let mut want = Vec::with_capacity(checked.len());
+        for &id in checked {
+            pass(&mut s, &[id])?;
+            want.push(s.row_logits(0)?.to_vec());
+        }
+        for &k in &ks[1..] {
+            rows_are_steps(&mut s, &prompt, (checked, &want), k)?;
         }
         let mut arms: Vec<Vec<Arm>> = ks.iter().map(|_| Vec::new()).collect();
         for _ in 0..args.rounds {

@@ -5757,10 +5757,11 @@ gate-gpu-hy4-pp:
 # Hy4-flash's verify (gate_hy4_verify's doc): a pass of 2 to 8 rows against as many decode steps on the fixture file, bit for bit in
 # every row's argmax and logits and in every store a later launch reads, and the commit of every accepted count from 1 to the pass's
 # rows with 20 steps after it, from positions whose rows wrap the window ring, split a pool and wrap the index ring. On a placed load
-# with experts on the card and on the host, the whole-card load, and a load under a residency machine (a band). Negative controls: the
+# with experts on the card and on the host, the whole-card load, the whole-card load with the pass's second stream opened as on an
+# integrated device and with its forks held back, and a load under a residency machine (a band). Negative controls: the
 # window ring, the open pool's rows and the engram history each left out of the take-back must be seen. Also passes one after another,
 # the lookup draft against plain steps, and the block draft's tap. Fixture-only (tools/ref/fixture-only.sh): the whole-card load.
-# [predicted wall: ~130 prompt calls and ~4,000 steps and passes of 1 to 3 ms and four fixture loads; ~60 s after a warm build]
+# [predicted wall: ~170 prompt calls and ~6,000 steps and passes of 1 to 10 ms and six fixture loads; ~80 s after a warm build]
 gate-gpu-hy4-verify:
     BLOOMERY_MODEL=hy_v4_flash ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-hy4-verify && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features hy4 --release --bin gate_hy4_verify && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_verify'
 

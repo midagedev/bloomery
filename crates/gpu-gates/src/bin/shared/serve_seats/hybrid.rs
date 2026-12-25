@@ -273,6 +273,10 @@ pub trait Family: Sized + 'static {
     /// one that lies there and runs plain steps.
     const BLOCK_DRAFT_UNSET: bool = false;
 
+    /// What the family's block draft is and where its files go, for the line a load prints when an unset
+    /// `BLOOMERY_DRAFT` finds none ([`Family::BLOCK_DRAFT_UNSET`]).
+    const BLOCK_DRAFT_FILES: &'static str = "--draft-model names one";
+
     /// The paths around the model file `split` that go by the family's block draft, in the order the
     /// seat tries them.
     fn block_drafts_beside(_split: &Split) -> Vec<PathBuf> {
@@ -744,7 +748,7 @@ fn block_draft_beside<F: Family>(
 }
 
 /// Under an unset `BLOOMERY_DRAFT`, drafts with the block draft found beside the model
-/// ([`block_draft_beside`]) on one slot, a pair the draft refuses named and run plain; on a family that
+/// ([`block_draft_beside`]) on one slot, a pair the draft refuses, or no draft there, named and run plain; on a family that
 /// leaves it to be asked for ([`Family::BLOCK_DRAFT_UNSET`]), names the first that lies there.
 fn find_block_draft<F: Family>(
     flags: &mut Flags<F>,
@@ -773,7 +777,10 @@ fn find_block_draft<F: Family>(
             }
         },
         Err(refused) if !refused.is_empty() => unset_draft_off(&refused.join("; ")),
-        Err(_) => {}
+        Err(_) => unset_draft_off(&format!(
+            "no draft lies beside the model ({})",
+            F::BLOCK_DRAFT_FILES
+        )),
     }
 }
 
