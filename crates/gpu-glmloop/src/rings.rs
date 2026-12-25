@@ -15,7 +15,7 @@ use bloomery_gpu::ring_list::Ring;
 use bloomery_gpu::{Gpu, GpuError, WindowMut};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
 use runtime::seqstate::{Floors, Kept, Take, with_last_unit};
-use runtime::stores::ring_floor;
+use runtime::stores::{ring_floor, ring_written_end};
 use std::sync::Arc;
 
 use crate::attn::LayerStore;
@@ -76,11 +76,15 @@ impl Body {
         &self.ckpt
     }
 
-    /// The lowest position a cut takes back to by position: the ring's reach below the highest position
-    /// ever written, since a cut restores no row and a restored checkpoint leaves the rows past it.
+    /// The ring's `(rows, window)`, what the common ring rules are asked with.
+    fn ring_rows(&self) -> [(u64, u64); 1] {
+        [(u64::from(self.sh.ring.len), self.sh.window as u64)]
+    }
+
+    /// The lowest position a cut takes back to by position: the ring's reach below the end it stands at.
+    /// The position a sound model stands at is never below it.
     fn by_position(&self) -> u32 {
-        let ring = (u64::from(self.sh.ring.len), self.sh.window as u64);
-        ring_floor(self.written, [ring])
+        ring_floor(self.written, self.ring_rows())
     }
 
     /// What a cut to at most `n` of the `pos` positions the model stands at keeps, and why: `n` itself
@@ -142,7 +146,9 @@ impl Rollback for Body {
         if pos >= self.by_position() {
             self.ckpt.by_position(pos, self.written)
         } else {
-            self.ckpt.restore(pos)
+            self.ckpt.restore(pos)?;
+            self.written = ring_written_end(pos, self.ring_rows());
+            Ok(())
         }
     }
 }

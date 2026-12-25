@@ -149,7 +149,9 @@ pub struct Body {
     stages: Stages,
     /// The ring rows a cut past the ring's reach goes back to ([`crate::rings`]).
     pub(crate) ckpt: Checkpoints,
-    /// One past the highest position a step or a prompt unit wrote, whatever was cut since.
+    /// The end the ring's rows stand at: one past the highest position a step or a prompt unit wrote,
+    /// whatever was cut by position since; after a checkpoint is put back, its
+    /// [`runtime::stores::ring_written_end`].
     pub(crate) written: u32,
 }
 

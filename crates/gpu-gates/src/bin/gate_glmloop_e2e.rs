@@ -1284,9 +1284,21 @@ mod gate {
         m.rollback(kept.at)?;
         feed(m, next)?;
         let same = bits_equal(&want, &m.logits()?);
-        let pass = kept.at as usize == point && past.is_some() && same;
+        // Past the restored point the ring is the new branch's: a cut to where the model stands takes
+        // nothing back, one a row past the point goes by position, and the row below it is gone.
+        let stands = m.cut_checkpointed(m.pos());
+        let near = m.body(NAME)?.kept(kept.at + 1, m.pos()).at;
+        let by_position = near == kept.at + 1 && {
+            m.rollback(near)?;
+            feed(m, &next[1..])?;
+            bits_equal(&want, &m.logits()?)
+        };
+        let below = m.body(NAME)?.kept(kept.at - 1, m.pos()).at;
+        let branch = stands.is_ok() && by_position && below < kept.at - 1;
+        let pass = kept.at as usize == point && past.is_some() && same && branch;
         println!(
-            "cut_restores_a_checkpoint asked={} of {} kept={} ({:?}) past={past:?} same_bits={same} {}",
+            "cut_restores_a_checkpoint asked={} of {} kept={} ({:?}) past={past:?} same_bits={same} \
+             stands={stands:?} by_position={by_position} below={below} {}",
             kept.asked,
             kept.held,
             kept.at,

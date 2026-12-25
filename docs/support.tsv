@@ -487,22 +487,22 @@ row	glm-loop	cuda	crates/gpu-glmloop/ crates/gpu-gates/src/bin/shared/serve_seat
 name	glm-loop	cuda	--model glmloop	GLM-5.4
 cell	glm-loop	cuda	host	attached	crates/gpu-glmloop/src/body.rs	HostResidency
 cell	glm-loop	cuda	nvme	attached	crates/gpu-glmloop/src/body.rs	hosted_hybrid_tiered(
-cell	glm-loop	cuda	node	missing	no LegFamily: the tier card and the Spark node do not serve its experts	
-cell	glm-loop	cuda	xstream	missing	no XStreamBody: BLOOMERY_XSTREAM split does not reach this body	
+cell	glm-loop	cuda	node	waived	no LegFamily: the tier card and the Spark node do not serve its experts	lead|2026-12-25|0.4.16 ships the family on one card with one slot; node is not built
+cell	glm-loop	cuda	xstream	waived	no XStreamBody: BLOOMERY_XSTREAM split does not reach this body	lead|2026-12-25|0.4.16 ships the family on one card with one slot; xstream is not built
 cell	glm-loop	cuda	residency	attached	crates/gpu-glmloop/src/body.rs	residency: Residency
 cell	glm-loop	cuda	prompt_stream	missing	host experts are served per layer, never moved onto the card during a prompt call	
 cell	glm-loop	cuda	checkpoint	attached	crates/gpu-glmloop/src/rings.rs	Checkpoints
-cell	glm-loop	cuda	draft_mtp	missing	the file's next-token layer is not run	
-cell	glm-loop	cuda	draft_block	missing	no DSpark/DFlash draft is served for this family	
-cell	glm-loop	cuda	draft_lookup	missing	the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)	
-cell	glm-loop	cuda	parallel	missing	one sequence: the looped layers' rings hold the end of one, so --parallel above 1 is refused by name	
+cell	glm-loop	cuda	draft_mtp	waived	the file's next-token layer is not run	lead|2026-12-25|0.4.16 ships the family on one card with one slot; draft_mtp is not built
+cell	glm-loop	cuda	draft_block	waived	no DSpark/DFlash draft is served for this family	lead|2026-12-25|0.4.16 ships the family on one card with one slot; draft_block is not built
+cell	glm-loop	cuda	draft_lookup	waived	the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)	lead|2026-12-25|0.4.16 ships the family on one card with one slot; draft_lookup is not built
+cell	glm-loop	cuda	parallel	waived	one sequence: the looped layers' rings hold the end of one, so --parallel above 1 is refused by name	lead|2026-12-25|0.4.16 ships the family on one card with one slot; parallel is not built
 cell	glm-loop	cuda	ctx	attached	crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs	choose_ctx(
-cell	glm-loop	cuda	ctx_floor	missing	no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)	
+cell	glm-loop	cuda	ctx_floor	waived	no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)	lead|2026-12-25|0.4.16 ships the family on one card with one slot; ctx_floor is not built
 cell	glm-loop	cuda	tools	attached	crates/model/src/arch/glm_loop/spec.rs	chat_of(
-cell	glm-loop	cuda	images	missing	the checkpoint's vision tower is not read	
-cell	glm-loop	cuda	prompt_cache	missing	the one-chain seat's snapshot is the shared refusal stub (serve_seats/hybrid.rs no_cache) and its cache budget is 0: it runs no prompt cache	
-cell	glm-loop	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
-cell	glm-loop	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
+cell	glm-loop	cuda	images	waived	the checkpoint's vision tower is not read	lead|2026-12-25|0.4.16 ships the family on one card with one slot; images is not built
+cell	glm-loop	cuda	prompt_cache	waived	the one-chain seat's snapshot is the shared refusal stub (serve_seats/hybrid.rs no_cache) and its cache budget is 0: it runs no prompt cache	lead|2026-12-25|0.4.16 ships the family on one card with one slot; prompt_cache is not built
+cell	glm-loop	cuda	slot_file	waived	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	lead|2026-12-25|0.4.16 ships the family on one card with one slot; slot_file is not built
+cell	glm-loop	cuda	cache_file	waived	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	lead|2026-12-25|0.4.16 ships the family on one card with one slot; cache_file is not built
 cell	glm-loop	cuda	kv_share	na	one sequence: there is no second slot to share with	
 cell	glm-loop	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	glm-loop	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
