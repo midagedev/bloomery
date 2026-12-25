@@ -18,6 +18,7 @@ use bloomery_gpu::arch::hybrid::{Acts, DecodeInput};
 use bloomery_gpu::checkpoint::Checkpoints;
 use bloomery_gpu::damp_gate::DampGateKernels;
 use bloomery_gpu::head::{Head, HeadNorm};
+use bloomery_gpu::head_up::HeadCols;
 use bloomery_gpu::host::run::{HostRun, HostWidths};
 use bloomery_gpu::host::served::{ResidencyParts, TierBody};
 use bloomery_gpu::host::shell::TierShell;
@@ -39,7 +40,7 @@ use gguf::Split;
 use model::arch::Arch;
 use model::arch::glm_loop::hparams::Hparams;
 use model::arch::glm_loop::place::PlanInputs;
-use model::arch::glm_loop::{host, spec};
+use model::arch::glm_loop::{host, place, spec};
 use model::arch::names;
 use model::embed::EmbedTable;
 use model::placement::Plan;
@@ -51,7 +52,7 @@ use crate::ffn::{self, Routed};
 use crate::prefill::{Prefill, T_MAX};
 use crate::rings;
 use crate::taps::Taps;
-use crate::tensors::{Gate, Layer};
+use crate::tensors::{self, Gate, Layer};
 
 const WHAT: &str = "glm_loop Body::load";
 pub(crate) const STEP: &str = "glm_loop Body::enqueue_chain";
@@ -79,6 +80,10 @@ pub(crate) struct Shape {
     pub eps: f32,
     pub idx_eps: f32,
     pub ctx: usize,
+    /// Some layer's `attn_v_b` is read as a stack of the heads ([`HeadStack`]).
+    ///
+    /// [`HeadStack`]: bloomery_gpu::head_up::HeadStack
+    pub head_stacks: bool,
     /// Where a looped layer's second-walk rows lie in its cache tensor.
     pub ring: Ring,
 }
@@ -191,11 +196,25 @@ impl Shape {
             eps: hp.rms_eps,
             idx_eps: hp.idx_norm_eps,
             ctx,
+            head_stacks: place::head_stacks(hp, &inputs.model)
+                .map_err(|e| GpuError::plan(WHAT, e))?,
             ring: Ring {
                 base: word("the context", ctx as u64)?,
                 len: word("the ring", ring)?,
             },
         })
+    }
+
+    /// The columns `rows` rows of a value projection read as a stack take; `None` where no layer
+    /// reads one so.
+    pub(crate) fn head_cols(
+        &self,
+        stream: &CudaStream,
+        rows: usize,
+    ) -> Result<Option<HeadCols>, GpuError> {
+        self.head_stacks
+            .then(|| HeadCols::new(stream, (rows, self.heads, self.latent)))
+            .transpose()
     }
 
     /// The cells of a second-walk list.
@@ -282,7 +301,9 @@ impl Body {
             card,
             host,
             moved,
-            |_, _, _, _| Ok(()),
+            |stream, file, layers, w| {
+                tensors::index_heads_to_tail(stream, file, &inputs.hp, layers, w)
+            },
             |gpu, file, w, set, glue| {
                 Body::load(gpu, (file, w), (plan, inputs, card), host, (set, glue))
             },
@@ -355,7 +376,7 @@ impl Body {
         let looped = LoopParts {
             layers: hp.region.start..hp.region.end,
             gates: (0..hp.region.walks)
-                .map(|cycle| Gate::of((file, w), sh.hidden, cycle))
+                .map(|cycle| Gate::of((file, w), hp, cycle))
                 .collect::<Result<_, _>>()?,
             damp: DampGateKernels::load(gpu.context())?,
             ring: RingListKernels::load(gpu.context())?,

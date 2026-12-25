@@ -1,0 +1,19 @@
+# glm54-conv-forms: our GLM-5.4 file in its two forms, this workspace's (33 shards) and llama.cpp's (the shards to publish), and the published one
+# asked four questions and a tool call in bloomery-serve and in llama.cpp main (237d04487).
+# [derived] the forms hold the same bits (every tensor's sha256, the index heads turned back and the BF16 gates widened), the reader turns and widens
+# them at load, and both files are planned alike, so every logit is the same bit: KLD 0 and byte-equal base files. The fixture's `forms_agree`
+# clause holds the same at seven layers.
+# [derived] wall: the source form's load 1 min from the page cache or 5 to 9 cold, the published one's 5 to 9 cold (240 GB at 450 to 900 MB/s);
+# 2 x 256 prompt rows and 2 x 255 steps a file, 1 min each; five questions of at most 500 ids an engine at 14.7 and at 5 to 8 tok/s, 2 to 9 min;
+# two loads from the page cache, 2 to 4 min: 12 to 33 min, 20 when the source form is cached and the answers end by themselves.
+kind: calibration
+question: do the two forms of the file give the same logits in our engine, and do both engines answer from the published one?
+term: mean KL divergence of the published form against the source form, ppl_glmloop --run 512x2 --units, an English and a Korean text, one RTX 5090 and host RAM
+unit: nat
+predict: 0..0
+condition: one lease, one binary, the same 1024 ids and --plan-ctx 4096 for both files; the source form first, so that the published one is in the page
+  cache for the questions
+reason: the published file's page states that it holds the same model as the file our quality numbers were measured on; why now: before the upload
+decide-in: the file goes up once the answers of both engines read right
+decide-below: a KLD below 0 is the tool's error; read kld_diff before anything else
+decide-above: no upload; the first layer whose rows part is found with gate_glmloop_e2e's reads on the two files

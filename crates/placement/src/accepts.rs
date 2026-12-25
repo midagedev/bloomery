@@ -10,7 +10,7 @@ use models::Arch;
 use crate::kernels::{
     self, DownAct, DownEntry, EmbedEntry, GateUpEntry, HeadEntry, SiteAct, SiteEntry,
 };
-use crate::placement::{CardFormat, ExpertPart, LegPair, RoutedRule};
+use crate::placement::{CardFormat, ExpertPart, LegPair, MixedGateUp, RoutedRule};
 
 /// A layer program: the chain that runs a family's layers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -581,6 +581,23 @@ pub fn leg_pair(p: Program) -> Option<LegPair> {
     }
 }
 
+/// Which gates and ups of two types program `p`'s leg runs ([`RoutedRule::Leg`]'s `mixed`): the
+/// common leg's pairs ([`kernels::gate_up_pair`]) for a body whose every card expert, a step's and a
+/// prompt's, is that leg's launch. A body with a route GEMM over the pair, or a leg of its own, runs
+/// a gate and an up of one type.
+#[must_use]
+pub fn leg_mixed(p: Program) -> MixedGateUp {
+    match p {
+        Program::GlmLoopBody => |gate, up| kernels::gate_up_pair(gate, up).is_some(),
+        _ => one_type,
+    }
+}
+
+/// No gate and up of two types.
+pub fn one_type(_: GgmlType, _: GgmlType) -> bool {
+    false
+}
+
 /// The format a whole-card load of the latent MoE body uploads a routed stack
 /// of `ty` in again, for the card leg's relu² form: the leg's card format
 /// ([`leg_card_format`]) where the file's own layout ([`CardFormat::of`]) is
@@ -614,11 +631,13 @@ pub const fn latent_leg_runs(ty: GgmlType) -> bool {
 pub const MUSESPARK_LEG: GgmlType = GgmlType::IQ2_XXS;
 
 /// A card leg's arms: the types its gate·up launches read a gate or an up
-/// stack in, and the types its down launches read a down stack in.
+/// stack in, the types its down launches read a down stack in, and which gates
+/// and ups of two types it runs.
 #[derive(Clone, Copy, Debug)]
 pub struct LegArms {
     pub gate_up: fn(GgmlType) -> bool,
     pub down: fn(GgmlType) -> bool,
+    pub mixed: MixedGateUp,
 }
 
 /// Program `p`'s card leg arms, as its load checks each layer it gives card
@@ -629,14 +648,17 @@ pub fn leg_arms(p: Program) -> Option<LegArms> {
         Program::Qwen3moeBody | Program::Qwen35Body | Program::FlintBody => Some(LegArms {
             gate_up: prompt_leg_gate_up,
             down: prompt_leg_down,
+            mixed: leg_mixed(p),
         }),
         Program::Qwen38Body => Some(LegArms {
             gate_up: |ty| qwen38_gate_up(ty).is_some(),
             down: |ty| qwen38_down(ty).is_some(),
+            mixed: leg_mixed(p),
         }),
         Program::Glm5nextBody | Program::MiniMaxM3Body => Some(LegArms {
             gate_up: planes_leg_gate_up,
             down: planes_leg_down,
+            mixed: leg_mixed(p),
         }),
         Program::Mimo2Body
         | Program::Solar2Body
@@ -646,30 +668,37 @@ pub fn leg_arms(p: Program) -> Option<LegArms> {
         | Program::GlmLoopBody => Some(LegArms {
             gate_up: kernels::card_gate_up_runs,
             down: kernels::card_down_runs,
+            mixed: leg_mixed(p),
         }),
         Program::Deepseek41Chain => Some(LegArms {
             gate_up: ds41_gate_up,
             down: ds41_down,
+            mixed: leg_mixed(p),
         }),
         Program::NemotronHMoeBody => Some(LegArms {
             gate_up: latent_leg_runs,
             down: latent_leg_runs,
+            mixed: leg_mixed(p),
         }),
         Program::Raon1Body | Program::KimiK3Body => Some(LegArms {
             gate_up: kernels::card_gate_up_runs,
             down: resident_down_runs,
+            mixed: leg_mixed(p),
         }),
         Program::MuseSparkBody => Some(LegArms {
             gate_up: |ty| ty == MUSESPARK_LEG,
             down: |ty| ty == MUSESPARK_LEG,
+            mixed: leg_mixed(p),
         }),
         Program::Inkling2Body => Some(LegArms {
             gate_up: fused_gate_up_leg,
             down: fused_down_leg,
+            mixed: leg_mixed(p),
         }),
         Program::ErgoBody | Program::Mistral5Body => Some(LegArms {
             gate_up: kernels::relu2_leg_runs,
             down: kernels::relu2_leg_runs,
+            mixed: leg_mixed(p),
         }),
         // The host stage holds every stack on the host: no card leg.
         Program::NemotronHBody
@@ -682,13 +711,14 @@ pub fn leg_arms(p: Program) -> Option<LegArms> {
 
 /// Whether program `p`'s card leg runs a layer of routed gate, up and down
 /// stacks of these types ([`leg_arms`]): a gate and an up of one type its
-/// gate·up launches read, and a down its down launches read. `None` for a
-/// program with no card leg.
+/// gate·up launches read, or of two types it runs together, and a down its down
+/// launches read. `None` for a program with no card leg.
 #[must_use]
 pub fn leg_runs(p: Program, [gate, up, down]: [GgmlType; 3]) -> Option<bool> {
     leg_arms(p).map(|a| {
-        gate == up
+        (gate == up || (a.mixed)(gate, up))
             && (a.gate_up)(gate)
+            && (a.gate_up)(up)
             && (a.down)(down)
             && leg_pair(p).is_none_or(|pair| pair(gate, down, false))
     })
@@ -703,13 +733,14 @@ pub fn leg_runs(p: Program, [gate, up, down]: [GgmlType; 3]) -> Option<bool> {
 pub fn leg_down_forms(p: Program, model: &crate::placement::ModelTensors) -> kernels::DownForms {
     use crate::placement::{ExpertPart, ModelTensor, Role};
 
-    let (gate_up, down, pair) = match routed_rule(p) {
+    let (gate_up, down, pair, mixed) = match routed_rule(p) {
         RoutedRule::Leg {
             gate_up,
             down,
             pair,
-        } => (gate_up, down, pair),
-        RoutedRule::Fused { gate_up, down } => (gate_up, down, None),
+            mixed,
+        } => (gate_up, down, pair, mixed),
+        RoutedRule::Fused { gate_up, down } => (gate_up, down, None, one_type as MixedGateUp),
         RoutedRule::PerType(_) => return kernels::DownForms::NONE,
     };
     // A stack's type and its row width.
@@ -737,8 +768,9 @@ pub fn leg_down_forms(p: Program, model: &crate::placement::ModelTensors) -> ker
             parts[part] = at(t);
         }
         if let [Some((g, _)), Some((u, _)), Some((d, k))] = parts
-            && g == u
+            && (g == u || mixed(g, u))
             && gate_up(g).is_some()
+            && gate_up(u).is_some()
             && down(d).is_some()
             && pair.is_none_or(|pair| pair(g, d, false))
             && kernels::down_form_runs(d, k)
@@ -768,16 +800,19 @@ pub fn routed_rule(p: Program) -> RoutedRule {
             gate_up: |ty| prompt_leg_gate_up(ty).then(|| leg_card_format(ty)),
             down: |ty| prompt_leg_down(ty).then(|| leg_card_format(ty)),
             pair: leg_pair(p),
+            mixed: leg_mixed(p),
         },
         Program::Qwen38Body => RoutedRule::Leg {
             gate_up: |ty| qwen38_gate_up(ty).map(|_| leg_card_format(ty)),
             down: |ty| qwen38_down(ty).map(|_| leg_card_format(ty)),
             pair: leg_pair(p),
+            mixed: leg_mixed(p),
         },
         Program::Glm5nextBody | Program::MiniMaxM3Body => RoutedRule::Leg {
             gate_up: |ty| planes_leg_gate_up(ty).then(|| leg_card_format(ty)),
             down: |ty| planes_leg_down(ty).then(|| leg_card_format(ty)),
             pair: leg_pair(p),
+            mixed: leg_mixed(p),
         },
         Program::Mimo2Body
         | Program::Solar2Body
@@ -788,26 +823,31 @@ pub fn routed_rule(p: Program) -> RoutedRule {
             gate_up: common_leg_gate_up,
             down: common_leg_down,
             pair: leg_pair(p),
+            mixed: leg_mixed(p),
         },
         Program::Deepseek41Chain => RoutedRule::Leg {
             gate_up: |ty| ds41_gate_up(ty).then(|| leg_card_format(ty)),
             down: |ty| ds41_down(ty).then(|| leg_card_format(ty)),
             pair: leg_pair(p),
+            mixed: leg_mixed(p),
         },
         Program::NemotronHMoeBody => RoutedRule::Leg {
             gate_up: bolt_leg_card,
             down: bolt_leg_card,
             pair: leg_pair(p),
+            mixed: leg_mixed(p),
         },
         Program::Raon1Body | Program::KimiK3Body => RoutedRule::Leg {
             gate_up: |ty| kernels::card_gate_up_runs(ty).then(|| leg_card_format(ty)),
             down: resident_down_card,
             pair: leg_pair(p),
+            mixed: leg_mixed(p),
         },
         Program::MuseSparkBody => RoutedRule::Leg {
             gate_up: musespark_leg_card,
             down: musespark_leg_card,
             pair: leg_pair(p),
+            mixed: leg_mixed(p),
         },
         // The fused gate·up stack by the gate·up arm, the down by the down arm.
         Program::Inkling2Body => RoutedRule::Fused {
@@ -820,6 +860,7 @@ pub fn routed_rule(p: Program) -> RoutedRule {
             gate_up: ergo_leg_card,
             down: ergo_leg_card,
             pair: leg_pair(p),
+            mixed: leg_mixed(p),
         },
         // No routed stack: every one is refused by name.
         Program::NemotronHBody

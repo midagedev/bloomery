@@ -86,6 +86,7 @@ use bloomery_gpu::flash_gqa::FlashGqaKernels;
 use bloomery_gpu::fused::FusedKernels;
 use bloomery_gpu::gemm::Gemm32Kernels;
 use bloomery_gpu::head::{Head, HeadNorm};
+use bloomery_gpu::head_up::{HeadCols, HeadUp, HeadUpKernels};
 use bloomery_gpu::host::leg_tier::{Hang, LegOpen, TierSide};
 use bloomery_gpu::host::run::{HostRun, HostWidths};
 use bloomery_gpu::host::served::{ResidencyParts, TierBody};
@@ -96,31 +97,26 @@ use bloomery_gpu::host::tier::TierOpen;
 use bloomery_gpu::hybrid::{Chain, HostResidency, Hybrid, SlotMap};
 use bloomery_gpu::index_key::{IndexKeyInputArgs, IndexKeyKernels};
 use bloomery_gpu::indexer::{IndexerArgs, IndexerKernels, IndexerScratch};
-use bloomery_gpu::kquant::SelDown;
 use bloomery_gpu::latent::{KvGatherSelArgs, LatentAppendArgs, LatentKernels, Rows as LatentRows};
 use bloomery_gpu::model::{
     CardBytes, ChainBody, GpuModel, HostServed, Q8_0GemvHeadsArgs, StepKernels,
     hosted_hybrid_tiered, refuse_scratch_past, stage_run,
 };
-use bloomery_gpu::q6k_sel::Q6kSelKernels;
-use bloomery_gpu::quant_sel::QuantSelKernels;
 use bloomery_gpu::rope_table::{Direction, RopeSpec, RopeTable};
 use bloomery_gpu::route_softmax::RouterOut;
 use bloomery_gpu::routed_block::{RouteIn, RouterEntry};
 use bloomery_gpu::site::{Form, KGemvKernels};
 use bloomery_gpu::token_major::TokenMajor;
-use bloomery_gpu::weights::{DevWeight, Weights};
-use bloomery_gpu::{DeviceTensor, FaultSink, FaultSite, Gpu, GpuError, Q8Act, copy_row};
+use bloomery_gpu::weights::Weights;
+use bloomery_gpu::{DeviceTensor, FaultSink, FaultSite, Gpu, GpuError, copy_row};
 use bloomery_gpu_deepseek41::attn::{AttnArgs, AttnKernels, SelectedRows, segments};
 use bloomery_gpu_deepseek41::prompt_walk::{self, BatchBufs};
 use bloomery_levers::HostCfg;
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::Split;
-use gguf::quant::GgmlType;
 use model::arch::mistrallarge4::host;
 use model::arch::mistrallarge4::hparams::Hparams;
 use model::arch::mistrallarge4::place::{IDX_STEP_ROWS, PROMPT_ROWS, PlanInputs};
-use model::arch::mistrallarge4::sites::SelUp;
 use model::arch::names;
 use model::embed::EmbedTable;
 use model::placement::Plan;
@@ -131,7 +127,7 @@ use crate::features::FeatureTap;
 use crate::ffn::{self, Routed, RoutedDims, Router};
 use crate::prefill::{Prefill, T_MAX};
 use crate::resid;
-use crate::tensors::{self, Kind, Layer, VUp};
+use crate::tensors::{self, Kind, Layer};
 use crate::tier;
 
 /// The sequence a server saves, parks and cuts, and the media rows a prompt takes
@@ -176,13 +172,12 @@ pub(crate) struct Kernels {
     /// The prompt batch's layout change before an indexer launch: its rows' index queries and
     /// head weights, written a row a token, into the score pass's token per column.
     pub(crate) transpose: TokenMajor,
-    iq: QuantSelKernels,
+    /// The heads' up-projection of an `attn_v_b` read as a stack.
+    pub(crate) up: HeadUpKernels,
     step: StepKernels,
     pub(crate) kgemv: KGemvKernels,
     pub(crate) g32: Gemm32Kernels,
     pub(crate) flash_gqa: FlashGqaKernels,
-    /// The Q6_K down `_sel`, the heads' up-projection of a Q6_K `attn_v_b`.
-    q6: Q6kSelKernels,
 }
 
 impl Kernels {
@@ -198,12 +193,11 @@ impl Kernels {
             indexer_rope: IndexerKernels::with_shape(ctx, heads, dim, rope)?,
             indexer_nope: IndexerKernels::with_shape(ctx, heads, dim, 0)?,
             transpose: TokenMajor::load(ctx)?,
-            iq: QuantSelKernels::load(ctx, gpu.fault_word())?,
+            up: HeadUpKernels::load(gpu)?,
             step: StepKernels::load(ctx)?,
             kgemv: KGemvKernels::load(gpu)?,
             g32: Gemm32Kernels::load(ctx)?,
             flash_gqa: FlashGqaKernels::load(ctx)?,
-            q6: Q6kSelKernels::load(ctx, gpu.fault_word())?,
         })
     }
 }
@@ -264,10 +258,8 @@ pub(crate) struct Scratch {
     kidx: DeviceBuffer<f32>,
     kidx_moved: DeviceBuffer<f32>,
     att: DeviceBuffer<f32>,
-    /// The heads' latent outputs in the q8_1 form a down `_sel` v_b reads,
-    /// one column a head, and the ids that make each head its own expert.
-    v_act: Q8Act,
-    v_ids: DeviceBuffer<u32>,
+    /// The heads' latent outputs as a stack of the heads reads them.
+    v_cols: HeadCols,
     av: DeviceBuffer<f32>,
     /// The attention's output projection, the residual's delta.
     pub(crate) r: DeviceBuffer<f32>,
@@ -975,8 +967,7 @@ impl Scratch {
             kidx: z(idx_d)?,
             kidx_moved: z(idx_d)?,
             att: z(sh.heads * sh.latent)?,
-            v_act: Q8Act::with_slots(stream, sh.heads, sh.latent)?,
-            v_ids: DeviceBuffer::from_host(stream, &(0..sh.heads as u32).collect::<Vec<u32>>())?,
+            v_cols: HeadCols::new(stream, (1, sh.heads, sh.latent))?,
             av: z(sh.heads * sh.head_v)?,
             r: z(sh.hidden)?,
             ffn_inp: z(sh.hidden)?,
@@ -1064,50 +1055,6 @@ impl Perm {
 /// (`kq_scale` of its graph — YaRN without magnitude scaling).
 pub(crate) fn kq_scale(sh: Shape) -> f32 {
     1.0 / (sh.head_k as f32).sqrt()
-}
-
-/// The resident i-quant stack `name`'s word tensor.
-pub(crate) fn stack<'w>(w: &'w Weights, name: &str) -> Result<&'w DeviceTensor<u32>, GpuError> {
-    match w.resident(STEP, name)? {
-        DevWeight::KQuant { w: t, .. } => Ok(t),
-        _ => Err(GpuError::tensor(STEP, name, "an i-quant stack")),
-    }
-}
-
-/// The down `_sel` of `family` over `down`'s stack, for the heads' up-projection:
-/// the launcher the table's entry for the stack's type names (`ty` is the file's
-/// type, which the i-quant launcher takes).
-pub(crate) fn up_sel(
-    gpu: &Gpu,
-    k: &Kernels,
-    (family, ty): (SelUp, GgmlType),
-    down: &SelDown<'_>,
-    fault: FaultSink,
-    y: &mut DeviceBuffer<f32>,
-) -> Result<(), GpuError> {
-    let stream = gpu.stream();
-    match family {
-        SelUp::Q4k => gpu.q4k_sel().enqueue_gemv_q4k_sel(
-            stream,
-            down.w,
-            down.act,
-            down.sel,
-            down.n_slots,
-            down.rows_per_expert,
-            y,
-        ),
-        SelUp::Q5k => k.iq.enqueue_gemv_q5k_sel(stream, down, fault, y),
-        SelUp::Q6k => k.q6.enqueue_gemv_q6k_sel(
-            stream,
-            down.w,
-            down.act,
-            down.sel,
-            down.n_slots,
-            down.rows_per_expert,
-            y,
-        ),
-        SelUp::IQuant => k.iq.enqueue_gemv_sel(stream, ty, down, fault, y),
-    }
 }
 
 /// The attention half of layer `l` (the module doc's stages 2–8): `x` in,
@@ -1456,7 +1403,7 @@ pub(crate) fn attention(
     }
     // 8. the heads' values up-projected, the output projection.
     match &a.v_b {
-        VUp::Planes(name) => {
+        HeadUp::Planes(name) => {
             let (qs, dd) = w.q8_planes(STEP, name)?;
             k.step.enqueue_q8_0_gemv_heads(
                 stream,
@@ -1472,20 +1419,14 @@ pub(crate) fn attention(
                 },
             )?;
         }
-        // The heads are the experts of the stack, each reading its own column
-        // of the latent outputs: slot `h` writes head `h`'s `head_v` values
-        // where the per-head gemv would.
-        VUp::Sel { name, ty, family } => {
-            gpu.enqueue_quantize_q8_1_layer(&s.att, &mut s.v_act, l)?;
-            let down = SelDown {
-                w: stack(w, name)?,
-                act: &s.v_act,
-                sel: &s.v_ids,
-                n_slots: sh.heads,
-                rows_per_expert: sh.head_v,
-            };
-            up_sel(gpu, k, (*family, *ty), &down, fault, &mut s.av)?;
-        }
+        HeadUp::Sel(heads) => k.up.enqueue(
+            gpu,
+            (w, heads),
+            &mut s.v_cols,
+            (&s.att, 1, sh.head_v, l),
+            fault,
+            &mut s.av,
+        )?,
     }
     a.o.project(cx, acts, l, &s.av, &mut s.r)
 }
@@ -1937,8 +1878,7 @@ impl Scratch {
             self.kidx.num_bytes(),
             self.kidx_moved.num_bytes(),
             self.att.num_bytes(),
-            self.v_act.device_bytes(),
-            self.v_ids.num_bytes(),
+            self.v_cols.device_bytes(),
             self.av.num_bytes(),
             self.r.num_bytes(),
             self.ffn_inp.num_bytes(),

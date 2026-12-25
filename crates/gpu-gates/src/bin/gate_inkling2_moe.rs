@@ -112,7 +112,7 @@ mod gate {
     use model::arch::inkling2::hparams::{Hparams, Loop};
     use model::arch::models::{LoopSpec, visits};
     use model::placement::CardFormat;
-    use model::placement::accepts::LegArms;
+    use model::placement::accepts::{self, LegArms};
     use model::placement::kernels::DownAct;
     use refset::arch::inkling2;
     use refset::family::Family;
@@ -955,6 +955,7 @@ mod gate {
             LegArms {
                 gate_up: gate_up_arm,
                 down: down_arm,
+                mixed: accepts::one_type,
             },
             (GATE_UP_ROLE, DOWN_ROLE),
         )?;

@@ -336,7 +336,8 @@ pub(super) fn place_whole(
         | Role::SharedExpert
         | Role::DenseFfn
         | Role::EngramDense
-        | Role::EngramGain => {
+        | Role::EngramGain
+        | Role::DampGate => {
             layer_of(t, layers)?;
             (stage_segment(model, t, stages, stage)?, t.file_bytes)
         }
@@ -582,7 +583,8 @@ pub enum RoutedRule {
     PerType(RoutedFormat),
     /// A card leg of a fused gate·up kernel and a down kernel: a gate and an
     /// up of one type in `gate_up`'s format, a down in `down`'s. A layer whose
-    /// gate and up differ in type has no card format; a routed stack whose
+    /// gate and up differ in type has a card format only where `mixed(gate, up)`
+    /// holds; a routed stack whose
     /// name names no part is refused by name. With a `pair`, a layer also
     /// runs only where `pair(gate and up type, down type, on a tier)` holds: a
     /// leg whose launches read the down's type by the gate·up's, or whose
@@ -591,6 +593,7 @@ pub enum RoutedRule {
         gate_up: RoutedFormat,
         down: RoutedFormat,
         pair: Option<LegPair>,
+        mixed: MixedGateUp,
     },
     /// A card leg over a file that fuses the gate and the up into one stack
     /// (`ffn_gate_up_exps`): that stack, and a gate or an up where a file keeps them apart, in
@@ -606,6 +609,27 @@ pub enum RoutedRule {
 /// first type and whose down is of the second runs on a stage card, or, for
 /// `true`, on an expert tier.
 pub type LegPair = fn(GgmlType, GgmlType, bool) -> bool;
+
+/// Whether a card leg runs a gate of the first type and an up of the second, two types.
+pub type MixedGateUp = fn(GgmlType, GgmlType) -> bool;
+
+/// A layer's gate and up as its stacks are read one by one: the first of the two seen.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GateUpSeen(Option<(ExpertPart, GgmlType)>);
+
+impl GateUpSeen {
+    /// Whether the gate or up `part` of type `ty` and the other one, once both are seen, are of two
+    /// types `mixed` does not run.
+    fn differs(&mut self, part: ExpertPart, ty: GgmlType, mixed: MixedGateUp) -> bool {
+        let (first, seen) = *self.0.get_or_insert((part, ty));
+        seen != ty
+            && !match (first, part) {
+                (ExpertPart::Gate, ExpertPart::Up) => mixed(seen, ty),
+                (ExpertPart::Up, ExpertPart::Gate) => mixed(ty, seen),
+                _ => false,
+            }
+    }
+}
 
 impl RoutedRule {
     /// A card leg's format for the down stack `t` under its `down` arm: the arm's format where
@@ -645,7 +669,7 @@ impl RoutedRule {
     fn refusal(
         self,
         tensor: &ModelTensor,
-        gate_up_ty: &mut Option<GgmlType>,
+        gate_up: &mut GateUpSeen,
     ) -> Result<Option<&'static str>, PlacementError> {
         let unsupported = self.format(tensor)?.is_none();
         // A down the table names an entry for, at a row width no launch of that entry reads
@@ -654,12 +678,16 @@ impl RoutedRule {
             && ExpertPart::of_name(&tensor.name) == Some(ExpertPart::Down)
             && kernels::down(tensor.ty).is_some()
             && !kernels::down_form_runs(tensor.ty, tensor.dims.first().copied().unwrap_or(0));
-        let mismatched = matches!(self, Self::Leg { .. } | Self::Fused { .. })
-            && matches!(
-                ExpertPart::of_name(&tensor.name),
-                Some(ExpertPart::Gate | ExpertPart::Up)
-            )
-            && *gate_up_ty.get_or_insert(tensor.ty) != tensor.ty;
+        let mixed: Option<MixedGateUp> = match self {
+            Self::Leg { mixed, .. } => Some(mixed),
+            Self::Fused { .. } => Some(|_, _| false),
+            Self::PerType(_) => None,
+        };
+        let part = ExpertPart::of_name(&tensor.name)
+            .filter(|p| matches!(p, ExpertPart::Gate | ExpertPart::Up));
+        let mismatched = part
+            .zip(mixed)
+            .is_some_and(|(p, mixed)| gate_up.differs(p, tensor.ty, mixed));
         Ok(if off_unit {
             Some(
                 "no card expert launch for this routed down at its row width: its entry reads \
@@ -668,7 +696,9 @@ impl RoutedRule {
         } else if unsupported {
             Some("no card expert kernel for this routed part")
         } else if mismatched {
-            Some("the routed gate and up have different types")
+            Some(
+                "the routed gate and up have different types, which this card leg does not run together",
+            )
         } else {
             None
         })
@@ -678,7 +708,7 @@ impl RoutedRule {
     /// order, independent of the card's byte budget. Uses the same refusal
     /// as the planner's layer eligibility.
     pub fn host_only(self, model: &ModelTensors) -> Result<Vec<HostOnly<'_>>, PlacementError> {
-        let mut gate_up_types = vec![None; model.layers];
+        let mut gate_up_types = vec![GateUpSeen::default(); model.layers];
         let mut by_layer: Vec<Vec<&ModelTensor>> = vec![Vec::new(); model.layers];
         let mut held = vec![false; model.layers];
         let mut out = Vec::new();
@@ -743,9 +773,9 @@ impl RoutedRule {
         tier: bool,
     ) -> Result<bool, PlacementError> {
         let mut runs = true;
-        let mut gate_up_ty = None;
+        let mut gate_up = GateUpSeen::default();
         for &i in stacks {
-            runs &= self.refusal(&model.tensors[i], &mut gate_up_ty)?.is_none();
+            runs &= self.refusal(&model.tensors[i], &mut gate_up)?.is_none();
         }
         if runs {
             let layer: Vec<&ModelTensor> = stacks.iter().map(|&i| &model.tensors[i]).collect();

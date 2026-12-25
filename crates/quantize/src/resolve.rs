@@ -95,19 +95,29 @@ pub const ARCHS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The tensors of one architecture whose type does not follow the file type, by their name's ending, and
-/// the one type they take: where no rule types them they take it, and a rule that names another is
-/// refused by name.
+/// The tensors of one architecture whose type does not follow the file type, by their name's ending, the
+/// type they take where no rule types them, and the others a rule may name; a rule that names any other
+/// type is refused by name.
 ///
 /// `attn_k_b`'s rows hold no whole 256-value super-block: llama-quantize falls back there to a type of
 /// 32-value blocks this port does not write (Q4_0, Q5_0), and Q8_0 is the one such type it does.
-/// `attn_v_b`'s rows hold two, but the body reads the two per-head latent matrices as Q8_0 planes alone,
-/// so a set of another type would load on nothing.
-const ARCH_TYPED: &[(&str, &str, GgmlType)] = &[
-    ("glm_loop", ".attn_k_b.weight", GgmlType::Q8_0),
-    ("glm_loop", ".attn_v_b.weight", GgmlType::Q8_0),
-    ("hy_v4_flash", ".attn_k_b.weight", GgmlType::Q8_0),
-    ("hy_v4_flash", ".attn_v_b.weight", GgmlType::Q8_0),
+/// `attn_v_b`'s rows hold two. The hy_v4_flash body reads both matrices as Q8_0 planes alone; the glm_loop
+/// body also reads `attn_v_b` as a stack of the heads in the super-block types of [`HEAD_STACK`].
+const ARCH_TYPED: &[(&str, &str, GgmlType, &[GgmlType])] = &[
+    ("glm_loop", ".attn_k_b.weight", GgmlType::Q8_0, &[]),
+    ("glm_loop", ".attn_v_b.weight", GgmlType::Q8_0, HEAD_STACK),
+    ("hy_v4_flash", ".attn_k_b.weight", GgmlType::Q8_0, &[]),
+    ("hy_v4_flash", ".attn_v_b.weight", GgmlType::Q8_0, &[]),
+];
+
+/// The types this quantizer writes that a body reads a stack of heads in
+/// (`placement::kernels::heads::v_b`).
+const HEAD_STACK: &[GgmlType] = &[
+    GgmlType::Q4_K,
+    GgmlType::Q5_K,
+    GgmlType::Q6_K,
+    GgmlType::IQ1_S,
+    GgmlType::IQ2_XXS,
 ];
 
 /// What a set of one architecture keeps as converted: `tensor_allows_quantization`'s rows keyed to an architecture,
@@ -639,21 +649,22 @@ pub fn resolve(
         };
         let typed = ARCH_TYPED
             .iter()
-            .find(|&&(arch, end, _)| arch == m.arch && t.name.ends_with(end))
-            .map(|&(_, _, ty)| ty);
+            .find(|&&(arch, end, ..)| arch == m.arch && t.name.ends_with(end));
         if !manual {
             new_type = match typed {
-                Some(ty) => ty,
+                Some(&(_, _, ty, _)) => ty,
                 None => type_impl(&mut st, m, o, t, new_type, cat)?,
             };
         }
         let ty = fallback(t.name, t.dims[0], new_type)?;
-        if let Some(only) = typed
-            && ty != only
+        if let Some(&(_, _, own, also)) = typed
+            && ty != own
+            && !also.contains(&ty)
         {
+            let also: String = also.iter().map(|ty| format!(", {ty:?}")).collect();
             return Err(Error::refused(format!(
-                "{}: a rule types it {ty:?}, and a {} set's per-head latent matrices are {only:?} alone, the one form \
-                 the body reads: a set written with another type is refused at its load",
+                "{}: a rule types it {ty:?}, and the body of a {} set reads that per-head latent matrix in {own:?}{also} \
+                 and no other type: a set written with another is refused at its load",
                 t.name, m.arch
             )));
         }

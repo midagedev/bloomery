@@ -10,6 +10,7 @@
 
 use bloomery_gpu::GpuError;
 use bloomery_gpu::arch::hybrid::Site;
+use bloomery_gpu::head_up::HeadUp;
 use bloomery_gpu::site::{SiteTy, vector};
 use bloomery_gpu::weights::{DevWeight, Weights};
 use cuda_core::CudaStream;
@@ -18,10 +19,9 @@ use gguf::Split;
 use gguf::quant::GgmlType;
 use model::arch::mistrallarge4::hparams::Hparams;
 use model::arch::mistrallarge4::names as stems;
-use model::arch::mistrallarge4::sites::{
-    SelUp, UpProj, k_b as k_b_entry, launch, v_b as v_b_entry,
-};
+use model::arch::mistrallarge4::sites::launch;
 use model::arch::names::blk;
+use model::placement::kernels::heads::k_b as k_b_entry;
 
 const WHAT: &str = "mistrallarge4 tensors";
 
@@ -75,22 +75,6 @@ pub(crate) struct Idx {
     pub ssmax_b: String,
 }
 
-/// How `attn_v_b` up-projects each head's latent output, by the file's type
-/// ([`UpProj`]).
-pub(crate) enum VUp {
-    /// The file's Q8_0 planes, `heads · head_v` rows of the latent's width,
-    /// through the per-head q8_0 gemv.
-    Planes(String),
-    /// A stack of `heads · head_v` rows, the heads its experts, through the
-    /// down `_sel` launch of `family` (`ty` the file's type, which the
-    /// i-quant launch takes).
-    Sel {
-        name: String,
-        ty: GgmlType,
-        family: SelUp,
-    },
-}
-
 /// One layer's tensors, by name and site; the stores (the caches, the lists,
 /// the scratch) live in the body, which sizes them.
 pub(crate) struct Layer {
@@ -108,7 +92,7 @@ pub(crate) struct Layer {
     /// `attn_k_b`, the per-head absorption into the latent: q8_0 planes.
     pub k_b: String,
     /// `attn_v_b`, the per-head up-projection of the latent to the values.
-    pub v_b: VUp,
+    pub v_b: HeadUp,
     /// `attn_output`.
     pub o: Site,
     pub idx: Option<Idx>,
@@ -258,25 +242,8 @@ pub(crate) fn layer(
     };
     let v_b = {
         let name = blk(l, stems::ATTN_V_B);
-        let (rows, k) = (heads * head_v, kv_lora);
-        match v_b_entry(&name, file_ty(&name)?).map_err(|e| GpuError::shape(WHAT, e))? {
-            UpProj::Planes => VUp::Planes(q8_planes(&name, rows, k)?),
-            UpProj::Sel(family) => match w.resident(WHAT, &name)? {
-                DevWeight::KQuant { ty, w: t, k: got } if t.rows() == rows && *got == k => {
-                    VUp::Sel {
-                        ty: *ty,
-                        family,
-                        name,
-                    }
-                }
-                _ => {
-                    return Err(GpuError::shape(
-                        WHAT,
-                        format!("{name} is not a down `_sel` weight of {rows} rows of {k} values"),
-                    ));
-                }
-            },
-        }
+        let ty = file_ty(&name)?;
+        HeadUp::of(w, name, ty, (heads * head_v, kv_lora))?
     };
     Ok(Layer {
         kind,

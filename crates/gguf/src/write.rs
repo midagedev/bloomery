@@ -48,6 +48,18 @@ pub fn file_alignment(kvs: &[(String, Value)]) -> Result<u64, WriteError> {
         .map_or(Ok(DEFAULT_ALIGNMENT), |(_, v)| alignment_value(v))
 }
 
+/// The keys every file of a split carries.
+pub const SPLIT_KEYS: [&str; 3] = ["split.no", "split.count", "split.tensors.count"];
+
+/// [`SPLIT_KEYS`] of file `no` of `count`, which hold `tensors` tensors in all, in the value types
+/// llama.cpp's `gguf-split` writes and its loader reads.
+#[must_use]
+pub fn split_kvs(no: u16, count: u16, tensors: i32) -> [(String, Value); 3] {
+    let values = [Value::U16(no), Value::U16(count), Value::I32(tensors)];
+    let mut values = values.into_iter();
+    SPLIT_KEYS.map(|k| (k.to_owned(), values.next().expect("a value a key")))
+}
+
 /// One tensor as the header declares it: `dims` in ggml's `ne[]` order
 /// (`dims[0]` the contiguous axis), its ggml type id, and the bytes its data
 /// holds.

@@ -30,4 +30,4 @@ inkling2,inkling2_loop	Inkling2	yes	no	inkling2
 ergo	Ergo	yes	no	ergo
 muse-glimmer	MuseGlimmer	yes	no	glimmer-nvfp4
 mistral5	Mistral5	yes	no	-
-glm_loop	GlmLoop	yes	no	glm54
+glm_loop,glm-loop	GlmLoop	yes	no	glm54

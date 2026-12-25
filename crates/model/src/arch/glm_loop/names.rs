@@ -1,5 +1,7 @@
-//! Every tensor name a `glm_loop` file spells: llama.cpp's `glm-dsa` stems, `blk.{l}.{stem}` over the stored layers, and the
-//! loop region's two damp gates at the model level.
+//! Every tensor name a GLM-5.4 file spells: llama.cpp's `glm-dsa` stems, `blk.{l}.{stem}` over the stored layers, and the
+//! loop region's two damp gates at the model level, the one name the two dialects ([`Dialect`]) spell apart.
+
+use super::hparams::Dialect;
 
 pub use crate::arch::names::{INDEXER_K_NORM_B, output, output_norm, token_embd};
 
@@ -55,12 +57,19 @@ pub const NEXTN_SHARED_HEAD_NORM: &str = "nextn.shared_head_norm.weight";
 
 /// The damp gate of walk `cycle` over the loop region: one row over the hidden width.
 #[must_use]
-pub fn loop_gate(cycle: usize) -> String {
-    format!("loop_gate.{cycle}.weight")
+pub fn loop_gate(dialect: Dialect, cycle: usize) -> String {
+    format!("{}.weight", gate_stem(dialect, cycle))
 }
 
 /// The damp gate's bias, one value.
 #[must_use]
-pub fn loop_gate_bias(cycle: usize) -> String {
-    format!("loop_gate.{cycle}.bias")
+pub fn loop_gate_bias(dialect: Dialect, cycle: usize) -> String {
+    format!("{}.bias", gate_stem(dialect, cycle))
+}
+
+fn gate_stem(dialect: Dialect, cycle: usize) -> String {
+    match dialect {
+        Dialect::Bloomery => format!("loop_gate.{cycle}"),
+        Dialect::LlamaCpp => format!("loop_gate_{cycle}"),
+    }
 }

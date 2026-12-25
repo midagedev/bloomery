@@ -16,6 +16,8 @@
 //!     fixture rebudget <fixture first shard> [--card-budget B]
 //!     fixture reach [--root DIR] [--table FILE]
 //!     fixture reach-check [--root DIR] [--table FILE]
+//!     fixture other-form <glm_loop GGUF> <out> [--shard-bytes B] [--header FILE]
+//!     fixture next-token <glm_loop GGUF> <out> [--header FILE]
 //!     fixture registry
 //!
 //! The spec is the family's whose architecture the first file declares (for `verify`, the
@@ -72,7 +74,14 @@
 //! (`model_hf::arch::deepseek41::fixture::write`): the GGUF fixture's layers, a narrower inner width and
 //! small Engram tables in the source's own formats, every value drawn from `--seed`. `verify` of a
 //! directory (or its first shard) holds such a cut to its record and to its source folder, the one the
-//! record names unless `--source` says another (`cut::verify`). `registry` prints the architecture registry's rows (the text of
+//! record names unless `--source` says another (`cut::verify`). `other-form` writes the trunk of a `glm_loop`
+//! file in the family's other form (`glm_loop::fixture::write_form`), this workspace's or the one
+//! llama.cpp's converter gives the same model; with `--shard-bytes` as a split, `<out>` standing before
+//! each shard's suffix. `next-token` writes that file's next-token layer alone, in the source's form.
+//! `--header` names a file of lines `key<TAB>str|u32|f32<TAB>value`, a key both state in place of the
+//! source's, or `key<TAB>drop`, one they leave out. A file is renamed to its name when it is whole, and
+//! one that is there already is kept when its header is the one asked for and refused when it is not,
+//! so a stopped run is given again. `registry` prints the architecture registry's rows (the text of
 //! `tools/arch-registry.tsv`). A flag its verb does not take, a flag given twice,
 //! `--draft-tensors` without `--draft` and `--draft-source` with no draft fixture are refused. One
 //! line per tensor, a summary line, and exit status 1 with the error on any failure.
@@ -84,7 +93,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use gguf::Split;
+use gguf::{Split, Value};
 use hf::fetch::Client;
 use hf::{Entry, RepoRef};
 use model::arch::registry::{self, DraftSource};
@@ -107,6 +116,8 @@ const USAGE: &str = "usage: fixture plan <real first shard> [--draft <real draft
        fixture variant-check <variant first shard> --source <fixture first shard> --tag T [--table FILE]
        fixture variant-budget <variant first shard>
        fixture rebudget <fixture first shard> [--card-budget B]
+       fixture other-form <glm_loop GGUF> <out> [--shard-bytes B] [--header FILE]
+       fixture next-token <glm_loop GGUF> <out> [--header FILE]
        fixture reach [--root DIR] [--table FILE]
        fixture reach-check [--root DIR] [--table FILE]
        fixture registry
@@ -173,6 +184,8 @@ fn run(args: &[String]) -> Res<()> {
         "variant-budget" => &[],
         "rebudget" => &["--card-budget"],
         "registry" => &[],
+        "other-form" => &["--shard-bytes", "--header"],
+        "next-token" => &["--header"],
         "reach" | "reach-check" => &REACH_FLAGS,
         _ => return Err(USAGE.into()),
     };
@@ -189,6 +202,8 @@ fn run(args: &[String]) -> Res<()> {
         ("variant-check", [variant]) => variant_check(variant, &a),
         ("variant-budget", [variant]) => variant_budget(variant),
         ("rebudget", [first]) => rebudget(first, a.card_budget),
+        ("other-form", [from, out]) => glm_form(from, out, false, &a),
+        ("next-token", [from, out]) => glm_form(from, out, true, &a),
         ("reach", []) => reach(&a, false),
         ("reach-check", []) => reach(&a, true),
         ("registry", []) => {
@@ -197,6 +212,59 @@ fn run(args: &[String]) -> Res<()> {
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// The trunk of the `glm_loop` GGUF `from` written to `out` in the family's other form, or its
+/// next-token layer in its own.
+fn glm_form(from: &str, out: &str, next_token: bool, a: &Args) -> Res<()> {
+    use model::arch::glm_loop::fixture::{Keep, Output, write_form};
+    use model::arch::glm_loop::hparams::Dialect;
+    let split = Split::open(from)?;
+    let word = split.architecture();
+    let keep = match word.and_then(Dialect::of) {
+        Some(_) if next_token => Keep::NextToken,
+        Some(Dialect::Bloomery) => Keep::Trunk(Dialect::LlamaCpp),
+        Some(Dialect::LlamaCpp) => Keep::Trunk(Dialect::Bloomery),
+        None => return Err(format!("a glm_loop file is asked for, not {word:?}").into()),
+    };
+    let header = match &a.header {
+        Some(path) => header_edits(&std::fs::read_to_string(path)?)?,
+        None => Vec::new(),
+    };
+    let out = Output {
+        path: Path::new(out),
+        shard_bytes: a.shard_bytes,
+        header: &header,
+    };
+    let from_start = std::time::Instant::now();
+    write_form(&split, keep, &out, &mut |path, kept| {
+        println!(
+            "{keep:?} {} {} at {:.0} s",
+            if kept { "kept" } else { "wrote" },
+            path.display(),
+            from_start.elapsed().as_secs_f64()
+        );
+    })
+    .map_err(Into::into)
+}
+
+/// The lines of a `--header` file: a key with the value it states, or with none to be left out.
+fn header_edits(text: &str) -> Res<Vec<(String, Option<Value>)>> {
+    let edit = |line: &str| {
+        let mut parts = line.splitn(3, '\t');
+        let (key, ty, v) = (parts.next()?, parts.next()?, parts.next());
+        let v = match (ty, v) {
+            ("drop", None) => None,
+            ("str", Some(v)) => Some(Value::String(v.to_owned())),
+            ("u32", Some(v)) => Some(Value::U32(v.parse().ok()?)),
+            ("f32", Some(v)) => Some(Value::F32(v.parse().ok()?)),
+            _ => return None,
+        };
+        Some((key.to_owned(), v))
+    };
+    text.lines()
+        .map(|line| edit(line).ok_or_else(|| format!("--header: {line:?}").into()))
+        .collect()
 }
 
 /// The command line after the verb.
@@ -211,6 +279,7 @@ struct Args {
     tag: Option<String>,
     table: Option<String>,
     rev: Option<String>,
+    header: Option<String>,
     seed: Option<u64>,
     card_budget: Option<u64>,
     shard_bytes: Option<u64>,
@@ -232,6 +301,7 @@ impl Args {
             tag: None,
             table: None,
             rev: None,
+            header: None,
             seed: None,
             card_budget: None,
             shard_bytes: None,
@@ -263,6 +333,7 @@ impl Args {
                 "--tag" => a.tag = Some(value()?),
                 "--table" => a.table = Some(value()?),
                 "--rev" => a.rev = Some(value()?),
+                "--header" => a.header = Some(value()?),
                 "--seed" => {
                     let v = value()?;
                     a.seed = Some(

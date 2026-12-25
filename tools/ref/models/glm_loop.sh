@@ -23,6 +23,15 @@
 #             generate_glmloop --imatrix <IM> --text AGENTS.md --ctx 512 --chunks 2   (BLOOMERY_REF_MODEL at GGUF_FIXTURE_MIX)
 #             bloomery-quantize --hf <the cut> --cpu --imatrix <IM> --tensor-type-file tools/quant-rules/glm54-cut-iq2q3.rules
 #               <this file> Q4_K_M
+#           GGUF_FIXTURE_LLAMA_CPP is the cut's trunk as published files hold it, the gate's fifth file: llama.cpp's form of the
+#           model, written by llama.cpp's own quantizer in their types (IQ2_S gate, IQ2_XS up and down, every projection Q6_K, the
+#           values' heads too, the keys' at Q8_0) from the cut in Q8_0 (<Q8>: GGUF_FIXTURE's command with no rules), with the
+#           importance matrix above:
+#             fixture other-form <Q8> <Q8 in llama.cpp's form>
+#             llama-quantize --allow-requantize --imatrix <IM> --tensor-type ffn_gate_exps=iq2_s --tensor-type ffn_up_exps=iq2_xs
+#               --tensor-type ffn_down_exps=iq2_xs <Q8 in llama.cpp's form> <this file> Q6_K
+#           GGUF_FIXTURE_PUBLISHED is that file in this workspace's form, the gate's fourth:
+#             fixture other-form <GGUF_FIXTURE_LLAMA_CPP> <this file>
 #   IK      empty: ik has no `glm_loop`, so no reference of the family is ik's.
 #
 # SC2034: every name here is read by the file that sources this one.
@@ -34,3 +43,5 @@ GGUF_MODEL=${BLOOMERY_REF_GGUF_MODEL:-}
 GGUF_FIXTURE=glm54-gguf/glm54-cut.q5k.gguf
 GGUF_FIXTURE_MIX=glm54-gguf/glm54-cut.q3k.gguf
 GGUF_FIXTURE_LOWBIT=glm54-gguf/glm54-cut.iq2q3.gguf
+GGUF_FIXTURE_PUBLISHED=glm54-gguf/glm54-cut.pub.gguf
+GGUF_FIXTURE_LLAMA_CPP=glm54-gguf/glm54-cut.pub-llama-cpp.gguf

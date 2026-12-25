@@ -1,4 +1,4 @@
-//! The role of every tensor in a `glm_loop` file, by exact name. A trunk layer's stems follow its
+//! The role of every tensor in a GLM-5.4 file, by exact name. A trunk layer's stems follow its
 //! kind: every layer the attention block and the pre-FFN norm, a full indexer layer the indexer's
 //! five besides, a dense lead layer the gate, up and down, a routed layer the router with its
 //! selection bias, the three routed stacks and the shared expert's three. The damp gates are the
@@ -84,9 +84,12 @@ pub fn nextn_role(stem: &str) -> Option<Role> {
 
 /// The role and layer of `name` in the file `hp` was read from; `None` for a name it does not hold.
 fn role_of(name: &str, hp: &Hparams) -> Option<(Role, Option<usize>)> {
-    let gate = |walk| name == names::loop_gate(walk) || name == names::loop_gate_bias(walk);
+    let gate = |walk| {
+        name == names::loop_gate(hp.dialect, walk)
+            || name == names::loop_gate_bias(hp.dialect, walk)
+    };
     if (0..hp.region.walks).any(gate) {
-        return Some((Role::Attention, Some(hp.region.start)));
+        return Some((Role::DampGate, Some(hp.region.start)));
     }
     if let Some((l, stem)) = block_stem(name, hp.n_trunk + hp.n_nextn)
         && l >= hp.n_trunk
@@ -130,15 +133,19 @@ mod tests {
         );
         let count = |role| model.tensors.iter().filter(|t| t.role == role).count();
         assert_eq!(count(Role::RoutedExperts), 3 * 75);
-        assert_eq!(count(Role::Attention), 9 * 78 + 5 * 21 + 4);
+        assert_eq!(count(Role::Attention), 9 * 78 + 5 * 21);
+        assert_eq!(count(Role::DampGate), 4);
         assert_eq!(count(Role::SharedExpert), 3 * 75);
         assert_eq!(count(Role::Router), 2 * 75);
         assert_eq!(count(Role::DenseFfn), 3 * 3);
         assert_eq!(count(Role::FfnNorm), 78);
         for walk in 0..2 {
-            for name in [names::loop_gate(walk), names::loop_gate_bias(walk)] {
+            for name in [
+                names::loop_gate(hp.dialect, walk),
+                names::loop_gate_bias(hp.dialect, walk),
+            ] {
                 let t = model.tensors.iter().find(|t| t.name == name).expect(&name);
-                assert_eq!((t.role, t.layer), (Role::Attention, Some(26)), "{name}");
+                assert_eq!((t.role, t.layer), (Role::DampGate, Some(26)), "{name}");
             }
         }
         let unused: Vec<_> = model

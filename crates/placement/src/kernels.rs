@@ -21,11 +21,36 @@ use crate::placement::{ModelTensor, PlacementError};
 
 pub mod attention;
 pub mod ffn;
+pub mod heads;
 
 /// The common card gate·up `_sel` entry that runs a stack of type `ty`.
 #[must_use]
 pub const fn gate_up(ty: GgmlType) -> Option<GateUpEntry> {
     ty.card().gate_up
+}
+
+/// The common card gate·up `_sel` entries over a gate and an up of two types
+/// (`crates/gpu/src/gate_up_pair.rs`), the gate's type first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateUpPair {
+    /// `iq2_xxs_iq1_m_gate_up_sel`.
+    Iq2xxsIq1m,
+    /// `iq2_s_iq2_xs_gate_up_sel`.
+    Iq2sIq2xs,
+    /// `iq1_m_iq1_s_gate_up_sel`.
+    Iq1mIq1s,
+}
+
+/// The entry that runs a gate stack of type `gate` and an up stack of type `up`, two types; `None`
+/// for a pair no entry reads and for one type, which is [`gate_up`]'s.
+#[must_use]
+pub const fn gate_up_pair(gate: GgmlType, up: GgmlType) -> Option<GateUpPair> {
+    match (gate, up) {
+        (GgmlType::IQ2_XXS, GgmlType::IQ1_M) => Some(GateUpPair::Iq2xxsIq1m),
+        (GgmlType::IQ2_S, GgmlType::IQ2_XS) => Some(GateUpPair::Iq2sIq2xs),
+        (GgmlType::IQ1_M, GgmlType::IQ1_S) => Some(GateUpPair::Iq1mIq1s),
+        _ => None,
+    }
 }
 
 /// The common card down `_sel` entry that runs a stack of type `ty`, and the
@@ -1410,10 +1435,15 @@ mod tests {
         // blocks; PIN(2026-11-14): and Q2_0, a down read in the file's blocks.
         // PIN(2026-12-05): and IQ4_NL, whose matrices keep their file blocks since
         // 942b71302 (Qwen4's unsloth files; `embed_rows_iq4nl`).
+        // PIN(2026-12-25): and Q8_0, the type published looped files store their damp gates in,
+        // which `card_format_of_role` decodes. Derivation: the gate is one row a layer the damp
+        // entry reads as f32, whatever the file's type. FAIL-first: without Q8_0 here the held
+        // list is one too many.
         assert_eq!(
             held(CardFormat::Bf16AsF32),
             [
                 GgmlType::F16,
+                GgmlType::Q8_0,
                 GgmlType::Q3_K,
                 GgmlType::Q4_K,
                 GgmlType::Q5_K,

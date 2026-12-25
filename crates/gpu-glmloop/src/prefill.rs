@@ -26,6 +26,7 @@ use bloomery_gpu::flash::{
 };
 use bloomery_gpu::gemm::{GemmKernels, GemmRoute};
 use bloomery_gpu::head::Head;
+use bloomery_gpu::head_up::{HeadCols, HeadUp};
 use bloomery_gpu::index_key::IndexKeyInputArgs;
 use bloomery_gpu::indexer::{IndexerArgs, IndexerScratch};
 use bloomery_gpu::model::refuse_reserve_past;
@@ -114,6 +115,8 @@ struct Rows {
     wi_cols: DeviceBuffer<f32>,
     /// A sub-block's latent outputs and flash partials.
     att: DeviceBuffer<f32>,
+    /// `att` as a stack of the heads reads it ([`Shape::head_stacks`]).
+    v_cols: Option<HeadCols>,
     part_v: DeviceBuffer<f32>,
     part_ms: DeviceBuffer<f32>,
 }
@@ -185,6 +188,7 @@ impl Rows {
             qi_cols: z(IDX_CHUNK * index)?,
             wi_cols: z(IDX_CHUNK * sh.idx_heads)?,
             att: z(q_rows * sh.latent)?,
+            v_cols: sh.head_cols(stream, ATTN_ROWS)?,
             part_v: z(partials_v_len(q_rows, sh.joined()))?,
             part_ms: z(partials_ms_len(q_rows, sh.joined()))?,
         })
@@ -216,7 +220,8 @@ impl Rows {
         ]
         .into_iter()
         .map(DeviceBuffer::num_bytes)
-        .sum()
+        .sum::<usize>()
+            + self.v_cols.as_ref().map_or(0, HeadCols::device_bytes)
     }
 }
 
@@ -753,7 +758,6 @@ impl Attention<'_> {
         } else {
             (&p.joined, &p.live, sh.joined())
         };
-        let (qs, d) = self.w.q8_planes(WHAT, &a.v_b)?;
         let q_row = sh.heads * (sh.latent + sh.rope);
         let values = sh.heads * sh.head_v;
         for s0 in (0..m).step_by(ATTN_ROWS) {
@@ -795,6 +799,20 @@ impl Attention<'_> {
                 },
             )?;
             let mut y = span_mut(WHAT, &mut b.av, s0 * values, n * values)?;
+            let planes = match &a.v_b {
+                HeadUp::Planes(name) => name,
+                HeadUp::Sel(stack) => {
+                    self.k.stack_up(
+                        (gpu, self.w, &sh),
+                        (stack, l),
+                        (&b.att, n, b.v_cols.as_mut()),
+                        fault,
+                        &mut y,
+                    )?;
+                    continue;
+                }
+            };
+            let (qs, d) = self.w.q8_planes(WHAT, planes)?;
             gpu.q8f32().enqueue_q8_0_gemv_heads_mcol(
                 stream,
                 Q8_0GemvHeadsMcolArgs {

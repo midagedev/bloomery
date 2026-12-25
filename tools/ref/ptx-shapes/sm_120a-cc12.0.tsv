@@ -437,6 +437,10 @@ generate_ds41 index_key_rms_append 0 0
 generate_ds41 index_pool 0 0
 generate_ds41 index_pool_norm_rope 0 0
 generate_ds41 iq1_m_gate_up_sel 0 0
+# PIN(2026-12-25): the gate·up pairs of two i-quant types (crates/gpu/src/gate_up_pair.rs), their first scan: gate-ptx-spill, ptxas 13.3.73 sm_120a, RTX 5090 cc 12.0 JIT, driver 615.71.09.
+generate_ds41 iq1_m_iq1_s_gate_up_sel 0 0
+generate_ds41 iq2_s_iq2_xs_gate_up_sel 0 0
+generate_ds41 iq2_xxs_iq1_m_gate_up_sel 0 0
 generate_ds41 iq1_m_gemv_sel 0 0
 generate_ds41 iq1_s_gate_up_sel 0 0
 # PIN(2026-12-05): iq1_s_gemv_sel32 and iq2_xxs_gemv_sel32 (crates/gpu/src/quant_sel.rs over iq_sel.rs down_sel32_body), the relu² card leg's 32-value _sel of the two i-quants: 0/0 [derived: the shape of iq1_s_gemv_sel / iq2_xxs_gemv_sel (one warp a row, the same sub-block decode, the q8_1 column's scale a 32-value block in place of a 128-value group's), each 0/0 in this table]; measured 0/0 here by gate-ptx-spill (ptxas 13.3.73 sm_120a, RTX 5090 driver 615.71.09: 40 and 39 registers, no local depot), a plain jit_local provisional for 595.99.02.

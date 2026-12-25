@@ -187,8 +187,9 @@ mod gate {
     use model::arch::mistrallarge4::hparams::Hparams;
     use model::arch::mistrallarge4::names as stems;
     use model::arch::mistrallarge4::place::PlanInputs;
-    use model::arch::mistrallarge4::sites::{self, Launch, SelUp, UpProj};
+    use model::arch::mistrallarge4::sites::{self, Launch};
     use model::arch::names::blk;
+    use model::placement::kernels::heads::{SelUp, UpProj};
     use model::placement::kernels::{HeadEntry, SiteAct, SiteEntry};
     use model::placement::{Machine, PlanLevers, workstation};
     use refset::arch::mistrallarge4::{self as real_sets, fixture};

@@ -1488,7 +1488,8 @@ fn index_shard(
 
 /// `-%05d-of-%05d.gguf` for shard `i` of `count`, the part `llama_split_path`
 /// appends to the prefix (numbered from 1).
-fn shard_suffix(i: u64, count: u64) -> String {
+#[must_use]
+pub fn shard_suffix(i: u64, count: u64) -> String {
     format!("-{:05}-of-{count:05}.gguf", i + 1)
 }
 

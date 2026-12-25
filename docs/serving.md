@@ -1731,7 +1731,9 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   leaves none is refused by name with the largest that fits. Unset serves the plain path.
 - **The glmloop seat (GLM-5.4).** `bloomery-serve --model glmloop -m <first shard>` serves one sequence: text in, text
   and tool calls out. The file is one `bloomery-quantize` writes from the checkpoint folder
-  ([quantize.md](quantize.md#glm-54)). The template opens the think span on every reply, so thinking is not switched
+  ([quantize.md](quantize.md#glm-54)), or one in the form llama.cpp's converter writes (architecture word `glm-loop`):
+  the gates hold a cut of the model in both forms to the same bits, and no full-size file of that form has been run.
+  A key the reader does not know, or a tensor type the engine does not run, is refused by name. The template opens the think span on every reply, so thinking is not switched
   off; `reasoning_effort` `low` or `high` sets its effort, and anything else is the template's `max`. A chat's next
   turn keeps the prefix it shares with the slot, and one that parts deep inside it goes back to the nearest checkpoint.
   The card's routed experts follow the text (`BLOOMERY_RESIDENCY`, on by default), and a looped layer's picks count at

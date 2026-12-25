@@ -687,6 +687,37 @@ impl Weights {
         Ok(())
     }
 
+    /// Upload `parts` in the place of the weights held under their names: a load that reads a
+    /// tensor's rows in another order than the file's. [`Weights::add_parts`]' rules hold, but each
+    /// name must be held already, by a weight of the part's device bytes, which is dropped once the
+    /// new one is resident. After an error the weights are part-replaced and must not be used.
+    /// Load-time only, before anything keeps a buffer of these weights.
+    pub fn replace_parts(
+        &mut self,
+        stream: &CudaStream,
+        parts: &[TensorPart<'_>],
+    ) -> Result<(), GpuError> {
+        let mut old = BTreeMap::new();
+        for p in parts {
+            let name = &p.info.name;
+            let dw = self.by_name.remove(name).ok_or_else(|| {
+                GpuError::shape(PARTS, format!("{name} replaces a weight that is not held"))
+            })?;
+            old.insert(name.clone(), dw.resident_bytes());
+        }
+        self.add_parts(stream, parts)?;
+        for (name, bytes) in old {
+            let new = self.resident(PARTS, &name)?.resident_bytes();
+            if new != bytes {
+                return Err(GpuError::shape(
+                    PARTS,
+                    format!("{name} is {new} device bytes in the place of {bytes}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// No tensor yet, for a load that files its parts one by one ([`Weights::stage_part`]) and
     /// holds the stacks `rooms` names as rooms.
     pub(crate) fn staging(rooms: Option<&StackRooms>) -> Weights {

@@ -1,0 +1,21 @@
+# glm54-conv-pair: our 245 GB quant of GLM-5.4 in llama.cpp's form (IQ2_XXS gate and up, Q3_K down, Q4_K trunk) on one RTX 5090 and host
+# RAM: bloomery-serve at its defaults beside llama.cpp main (237d04487), both reading the same shards.
+# [derived] 103 routed visits a token (75 layers, 28 twice) x 8 experts x 11.89 MB = 9.8 GB a token. The card holds the 11.9 GB trunk and head,
+# so 6 layers' experts (3.045 GB each) fit beside the KV at 20480 and the compute buffer: 97 visits stay on the host with the last layers on the
+# card, 91 with six looped ones, 8.7 to 9.2 GB a token. At 45 to 70 GB/s through its two-bit kernels [assumed]: 5 to 8 tok/s.
+# [measured, glm54-default] bloomery 14.7 tok/s over three texts and 48 tok/s on a 4,126-id prompt, at its defaults, on the source form.
+# [derived] llama.cpp's prompt at -ub 4096: one pass copies the picked experts of 91 to 97 visits, up to 277 GB at 10 to 25 GB/s pageable: 11 to
+# 28 s, 150 to 370 tok/s. It may beat bloomery's prompt unless the whole-layer prompt pass is in the build.
+# [derived] wall: the search's six llama.cpp arms at 2.5 min each (load from the page cache 45 s, 192 ids, one 4K prompt), then llama.cpp twice at
+# 5 min an arm (one or two arms) and ours twice at 5 min: 35 to 45 min; one cold read of 240 GB more, 5 to 9 min, if the file left the page cache.
+kind: ab
+question: on our own published file, how much faster does bloomery decode than llama.cpp's best setting on the same machine?
+term: decode tok/s (timings.predicted_per_second), mean over three chats of 256 ids, bloomery-serve at its defaults over llama.cpp's best row
+unit: %
+predict: 80..190
+rounds: 2
+condition: one lease, one RTX 5090, ctx 20480, temperature 0, the same chats to both; llama.cpp's row is its best over its own fit, six looped
+  layers' experts on the card, 16, 24 and 32 threads, and -ub 512, 2048 and 4096; the prompt row is its best for the prompt
+decide-in: both rows go on the file's page with the card, ctx and prompt length
+decide-below: under +80 %: llama.cpp's host rate is read from its row and the page says the measured ratio, no more
+decide-above: over +190 %: llama.cpp's load is read again for a layer left on the host or a thread count past the cores

@@ -9,9 +9,15 @@
 //! short prompt; a second file, a cut of Q3_K experts, has them on the host (`mix-host`) and read
 //! through the NVMe tier for half of each layer (`mix-paged`); a third, the cut in the served file's
 //! experts (IQ2_XXS gate and up, Q3_K down), has them on the host (`low-host`) and half on the card
-//! (`low-split`). One prompt's last logits are then compared between the loads, the third file's two
-//! loads visit by visit too ([`visits_agree`]), and the importance collector's counts with the picks the
-//! taps saw.
+//! (`low-split`); a fourth, the cut in the types published files hold (IQ2_S gate, IQ2_XS up and down,
+//! every projection Q6_K, the values' heads too), the same two ways (`pub-host`, `pub-split`). One
+//! prompt's last logits are then compared between the loads, the third and fourth files' two loads each
+//! visit by visit too ([`visits_agree`]), and the importance collector's counts with the picks the taps
+//! saw.
+//!
+//! The fourth file is also held in the form llama.cpp's converter writes the same model in
+//! (`glm_loop::fixture::write_form`): both forms leave the same bits everywhere a read looks
+//! ([`forms_agree`]).
 //!
 //! Each set's prompt is then fed again in units of rows, cut inside the second walk's window, at its edge
 //! and past it ([`unit_widths`]). The units' rows, damp values, lists and picks are held to the same
@@ -25,11 +31,12 @@
 //! carry it: a file of Q8_0 experts, all of them on the host, reads the same rows (a median of 1.02e-2
 //! against 1.04e-2). Each of its bands stands between the largest value that distance reads over the
 //! loads and the smallest a wrong program reads in the same clause, both stated beside the value. The
-//! second and third files' 4-bit projections and 3- and 2-bit experts read further from the reference
+//! other files' 4-bit projections and 3- and 2-bit experts read further from the reference
 //! than some wrong programs read from the first's, so their bands hold the reading of their types; the
-//! first file's hold the program, and the third's two loads hold each other to the legs' rounding.
+//! first file's hold the program, and the two loads of the third and the fourth hold each other to the legs'
+//! rounding.
 //!
-//! A last load holds half of the third file's experts on the card under the residency a server runs
+//! Two loads, of the third file and of the fourth (a gate and an up of two types), hold half of the experts on the card under the residency a server runs
 //! ([`RESIDENT`]) and takes a prompt and [`HIST_STEPS`] greedy steps ([`residency`]): the boundaries
 //! end in order, flips land, every expert they left on the card holds the file's bytes, and the history
 //! repeats bit for bit from the seed the reset restores. FAIL-first: a load that does not tell the tally of the loop's visits is refused at its
@@ -76,6 +83,7 @@ mod gate {
     use bloomery_gpu_glmloop::{Body, GATED_FROM, StepTaps, collect};
     use bloomery_levers::HostCfg;
     use gguf::Split;
+    use model::arch::glm_loop::hparams::{ARCH, ARCH_LLAMA_CPP};
     use model::arch::glm_loop::place::PlanInputs;
     use model::arch::names;
     use model::placement::{ArenaFloor, PlanLevers, expert_nvme_tier_at, workstation};
@@ -228,6 +236,10 @@ mod gate {
         Mix,
         /// IQ2_XXS gates and ups, Q3_K downs, over the same projections.
         Low,
+        /// IQ2_S gates, IQ2_XS ups and downs, over Q6_K projections with the values' heads among them.
+        Published,
+        /// [`File::Published`]'s model in llama.cpp's form.
+        LlamaCpp,
     }
 
     impl File {
@@ -240,7 +252,7 @@ mod gate {
         fn bands(self) -> &'static Bands {
             match self {
                 File::Wide => &WIDE,
-                File::Mix | File::Low => &MIX,
+                _ => &MIX,
             }
         }
     }
@@ -256,7 +268,7 @@ mod gate {
     }
 
     /// The last load is the one the importance collector walks, attached for the rest of the process.
-    const LOADS: [Load; 8] = [
+    const LOADS: [Load; 10] = [
         Load {
             name: "card",
             file: File::Wide,
@@ -300,6 +312,20 @@ mod gate {
             sets: &[SHORT],
         },
         Load {
+            name: "pub-host",
+            file: File::Published,
+            experts: Experts::Host,
+            top_k: None,
+            sets: &[SHORT],
+        },
+        Load {
+            name: "pub-split",
+            file: File::Published,
+            experts: Experts::Split,
+            top_k: None,
+            sets: &[SHORT],
+        },
+        Load {
             name: "mix-host",
             file: File::Mix,
             experts: Experts::Host,
@@ -313,6 +339,13 @@ mod gate {
             top_k: None,
             sets: &[SHORT, MID],
         },
+    ];
+
+    /// The loads each of the two forms of one model runs ([`forms_agree`]): the experts of both legs, and
+    /// a selection that cuts its prompt's lists, so that the order of an index head's values is read.
+    const FORMS: [(&str, Experts, Option<usize>, &str); 2] = [
+        ("forms-split", Experts::Split, None, SHORT),
+        ("forms-k64", Experts::Card, Some(64), MID_K64),
     ];
 
     /// What a set's prompt read of the model: the taps at each dumped position, the damp values at
@@ -348,13 +381,14 @@ mod gate {
         }
     }
 
-    /// The cut's three GGUFs, the gate's arguments in [`File`]'s order.
-    fn gguf_paths() -> Result<[PathBuf; 3], GateError> {
+    /// The cut's five GGUFs, the gate's arguments in [`File`]'s order.
+    fn gguf_paths() -> Result<[PathBuf; 5], GateError> {
         let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
         args.try_into().map_err(|_| {
             format!(
-                "{NAME} takes three arguments, the cut's GGUF, its GGUF of Q3_K experts and its GGUF \
-                 in the served file's experts"
+                "{NAME} takes five arguments, the cut's GGUF, its GGUF of Q3_K experts, its GGUF in the \
+                 served file's experts, its GGUF in the published files' types and that one as \
+                 llama.cpp's converter writes it"
             )
             .into()
         })
@@ -1027,6 +1061,94 @@ mod gate {
         Ok(pass && own)
     }
 
+    /// Where two reads of one prompt part, by the first value whose bits do; `None` where none does.
+    fn parted(a: &Read, b: &Read) -> Option<String> {
+        fn floats<'r>(
+            what: &str,
+            a: impl IntoIterator<Item = &'r Vec<f32>>,
+            b: impl IntoIterator<Item = &'r Vec<f32>>,
+        ) -> Option<String> {
+            let (a, b): (Vec<_>, Vec<_>) = (a.into_iter().collect(), b.into_iter().collect());
+            if a.len() != b.len() {
+                return Some(format!("{what}: {} of them and {}", a.len(), b.len()));
+            }
+            let at = a.iter().zip(&b).position(|(a, b)| !bits_equal(a, b))?;
+            Some(format!("{what} {at}"))
+        }
+        let one = |(i, (a, b)): (usize, (&StepTaps, &StepTaps))| {
+            let ids = (a.picks != b.picks)
+                .then_some("picks")
+                .or_else(|| (a.lists != b.lists).then_some("lists"))
+                .map(str::to_owned);
+            floats("the row of visit", &a.outs, &b.outs)
+                .or_else(|| floats("the block's input of visit", &a.ins, &b.ins))
+                .or_else(|| floats("the committed row of walk", &a.exits, &b.exits))
+                .or_else(|| floats("the damp values", [&a.betas], [&b.betas]))
+                .or(ids)
+                .map(|at| format!("tap {i}: {at}"))
+        };
+        (a.taps.len() != b.taps.len())
+            .then(|| "the taps' count".to_string())
+            .or_else(|| a.taps.iter().zip(&b.taps).enumerate().find_map(one))
+            .or_else(|| floats("the damp values of walk", &a.betas, &b.betas))
+            .or_else(|| floats("the last logits", [&a.logits], [&b.logits]))
+            .or_else(|| floats("the logits after unit", &a.ends, &b.ends))
+            .or_else(|| (a.stores != b.stores).then(|| "a store's rows".into()))
+            .or_else(|| (a.last != b.last).then(|| "the last id".into()))
+    }
+
+    /// The published types' file and the same model in llama.cpp's form, loaded alike and fed the same
+    /// prompts by steps and by units: every bit the reads hold is the same. The second file keeps an
+    /// index head's roped values first, names and stores the damp gates its own way and holds no
+    /// next-token layer, so a load that misses one of them parts here.
+    fn forms_agree([ours, theirs]: [&Path; 2]) -> Result<bool, GateError> {
+        if !tier::run_clause("forms_agree", Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let arch = |p: &Path| -> Result<Option<String>, GateError> {
+            Ok(Split::open(p)?.architecture().map(str::to_owned))
+        };
+        let words = (arch(ours)?, arch(theirs)?);
+        let mut pass =
+            words.0.as_deref() == Some(ARCH) && words.1.as_deref() == Some(ARCH_LLAMA_CPP);
+        println!("forms_agree words={words:?} {}", verdict(pass));
+        for (name, experts, top_k, set) in FORMS {
+            let man = RefManifest::open(&tier::fixture_set("reference", &TF, set)?, &TF)?;
+            let s = GlmSet::read(&man)?;
+            let reads = |path, file| -> Result<[Read; 2], GateError> {
+                let load = Load {
+                    name,
+                    file,
+                    experts,
+                    top_k,
+                    sets: &[],
+                };
+                let mut m = open(path, &load)?;
+                Ok([read(&mut m, &s)?, read_units(&mut m, &s)?])
+            };
+            let (a, b) = (
+                reads(ours, File::Published)?,
+                reads(theirs, File::LlamaCpp)?,
+            );
+            let at = [parted(&a[0], &b[0]), parted(&a[1], &b[1])];
+            // The shortest list of the last position: under the prompt's length, it is a cut.
+            let shortest = a[0].taps.last().and_then(|t| {
+                let lists = t.lists.iter().flatten();
+                lists.map(Vec::len).min()
+            });
+            let cuts = top_k.is_none_or(|k| shortest == Some(k) && s.tokens.len() > k);
+            let one = at == [None, None] && cuts;
+            println!(
+                "forms_agree load={name} set={set} taps={} list={shortest:?} of {} parted=[steps, units]={at:?} {}",
+                a[0].taps.len(),
+                s.tokens.len(),
+                verdict(one)
+            );
+            pass &= one;
+        }
+        Ok(pass)
+    }
+
     /// The block matrices of the file at `path` the collector feeds: all of the trunk's but [`UNFED`].
     fn fed_names(path: &Path, layers: usize) -> Result<BTreeSet<String>, GateError> {
         let split = Split::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -1343,10 +1465,15 @@ mod gate {
 
     /// The common machine over a load of `path` with half of each layer's experts on the card
     /// ([`RESIDENT`]; the module's doc names the clauses).
-    fn residency(path: &Path, ids: &[u32]) -> Result<bool, GateError> {
+    fn residency(
+        name: &'static str,
+        file: File,
+        path: &Path,
+        ids: &[u32],
+    ) -> Result<bool, GateError> {
         let load = Load {
-            name: "low-resident",
-            file: File::Low,
+            name,
+            file,
             experts: Experts::Split,
             top_k: None,
             sets: &[],
@@ -1356,6 +1483,7 @@ mod gate {
             populate: true,
             ..HOST_CFG
         };
+        println!("residency load={name}");
         tier::sc("residency")?;
         let mut m = open_with(path, &load, host, RESIDENT)?;
         m.body_parts(NAME)?.2.log_residency(2 * HIST_STEPS);
@@ -1390,6 +1518,16 @@ mod gate {
         let mut declared = 0;
         let mut shorts: Vec<(&str, Vec<f32>)> = Vec::new();
         let mut hosts: Vec<(File, [Read; 2])> = Vec::new();
+        // Before the loads: the last one attaches the collector, which feeds from one stream alone.
+        ok &= forms_agree([File::Published, File::LlamaCpp].map(|f| files[f as usize].as_path()))?;
+        let man = RefManifest::open(&tier::fixture_set("reference", &TF, SHORT)?, &TF)?;
+        let ids = GlmSet::read(&man)?.tokens;
+        for (name, file) in [
+            ("low-resident", File::Low),
+            ("pub-resident", File::Published),
+        ] {
+            ok &= residency(name, file, &files[file as usize], ids)?;
+        }
         for (i, load) in LOADS.iter().enumerate() {
             let (path, bands) = (&files[load.file as usize], load.file.bands());
             let mut m = open(path, load)?;
@@ -1449,8 +1587,6 @@ mod gate {
             }
         }
         ok &= legs_agree(&shorts)?;
-        let man = RefManifest::open(&tier::fixture_set("reference", &TF, SHORT)?, &TF)?;
-        ok &= residency(&files[File::Low as usize], GlmSet::read(&man)?.tokens)?;
         tier::expect_fixture_oracle(NAME, declared)?;
         println!("{}", tier::tally_line());
         if !ok {

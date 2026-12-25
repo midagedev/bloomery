@@ -5,12 +5,15 @@
 
 use bloomery_gpu::GpuError;
 use bloomery_gpu::arch::hybrid::Site;
+use bloomery_gpu::head_up::HeadUp;
 use bloomery_gpu::site::{SiteTy, vector};
-use bloomery_gpu::weights::{DevWeight, Weights};
-use gguf::Split;
+use bloomery_gpu::weights::{DevWeight, TensorPart, Weights};
+use cuda_core::CudaStream;
 use gguf::quant::GgmlType;
+use gguf::{Gguf, Split, TensorInfo};
 use model::arch::glm_loop::hparams::Hparams;
 use model::arch::glm_loop::names as stems;
+use model::arch::mistrallarge4::rows::rope_rows_to_tail;
 use model::arch::names::blk;
 
 const WHAT: &str = "glm_loop tensors";
@@ -35,9 +38,9 @@ pub(crate) struct Layer {
     pub q_b: Site,
     pub kv_a: Site,
     pub kv_a_norm: String,
-    /// The per-head absorption into the latent and the per-head values out of it, both Q8_0 planes.
+    /// The per-head absorption into the latent, Q8_0 planes, and the per-head values out of it.
     pub k_b: String,
-    pub v_b: String,
+    pub v_b: HeadUp,
     pub o: Site,
     /// `None` on a layer that reads another's list.
     pub idx: Option<Idx>,
@@ -97,6 +100,11 @@ impl Layer {
         } else {
             None
         };
+        let v_b = {
+            let name = blk(l, stems::ATTN_V_B);
+            let ty = file_tensor(file, &name)?.1.ty;
+            HeadUp::of(w, name, ty, (heads * hp.head_v, latent))?
+        };
         Ok(Layer {
             attn_norm: vec_name(stems::ATTN_NORM, hidden)?,
             q_a: site(stems::ATTN_Q_A, hp.q_lora, hidden)?,
@@ -105,7 +113,7 @@ impl Layer {
             kv_a: site(stems::ATTN_KV_A_MQA, latent + hp.rope_dims, hidden)?,
             kv_a_norm: vec_name(stems::ATTN_KV_A_NORM, latent)?,
             k_b: planes(stems::ATTN_K_B, heads * latent, hp.head_k - hp.rope_dims)?,
-            v_b: planes(stems::ATTN_V_B, heads * hp.head_v, latent)?,
+            v_b,
             o: site(stems::ATTN_OUTPUT, hidden, heads * hp.head_v)?,
             idx,
         })
@@ -113,25 +121,74 @@ impl Layer {
 }
 
 impl Gate {
-    /// The gate of walk `cycle` over rows of `hidden` values.
+    /// The gate of walk `cycle` over the hidden rows.
     pub(crate) fn of(
         (file, w): (&Split, &Weights),
-        hidden: usize,
+        hp: &Hparams,
         cycle: usize,
     ) -> Result<Gate, GpuError> {
         Ok(Gate {
-            w: vector(w, WHAT, stems::loop_gate(cycle), hidden)?,
-            b: file_scalar(file, &stems::loop_gate_bias(cycle))?,
+            w: vector(w, WHAT, stems::loop_gate(hp.dialect, cycle), hp.n_embd)?,
+            b: file_scalar(file, &stems::loop_gate_bias(hp.dialect, cycle))?,
         })
     }
 }
 
+/// The indexers of `layers` as the kernels read them. The index key and score kernels turn the last
+/// `rope` values of each index head; a file that keeps a head as the checkpoint does has them first
+/// (`Hparams::index_rope_last`), so each head's rows of the query and key projections and its values
+/// of the key norm move, whole rows of whatever type, in the place of the weights the load just
+/// made. Scores sum over a head's values, so the order changes none. Load-time only.
+pub(crate) fn index_heads_to_tail(
+    stream: &CudaStream,
+    file: &Split,
+    hp: &Hparams,
+    layers: impl IntoIterator<Item = usize>,
+    w: &mut Weights,
+) -> Result<(), GpuError> {
+    if hp.index_rope_last {
+        return Ok(());
+    }
+    let (head, rope) = (hp.indexer_d, hp.rope_dims);
+    for l in layers.into_iter().filter(|&l| hp.runs_indexer(l)) {
+        let moved = [
+            (stems::INDEXER_ATTN_Q_B, hp.indexer_heads),
+            (stems::INDEXER_ATTN_K, 1),
+            (stems::INDEXER_K_NORM_W, 1),
+            (stems::INDEXER_K_NORM_B, 1),
+        ]
+        .into_iter()
+        .map(|(stem, heads)| {
+            let (shard, t) = file_tensor(file, &blk(l, stem))?;
+            let mut bytes = shard.data(t)?.to_vec();
+            let row = bytes.len() / (heads * head);
+            rope_rows_to_tail(&mut bytes, head * row, rope * row);
+            Ok((t.clone(), bytes))
+        })
+        .collect::<Result<Vec<_>, GpuError>>()?;
+        let parts: Vec<_> = moved
+            .iter()
+            .map(|(info, bytes)| TensorPart {
+                info: info.clone(),
+                spans: vec![bytes.as_slice()],
+                scale: None,
+            })
+            .collect();
+        w.replace_parts(stream, &parts)?;
+    }
+    Ok(())
+}
+
+/// The file tensor `name` and the shard that holds it.
+fn file_tensor<'f>(file: &'f Split, name: &str) -> Result<(&'f Gguf, &'f TensorInfo), GpuError> {
+    file.find(name)
+        .and_then(|(s, t)| Some((file.shard(s)?, t)))
+        .ok_or_else(|| GpuError::shape(WHAT, format!("{name} is not in the model file")))
+}
+
 /// The one f32 value of the file tensor `name`.
 fn file_scalar(file: &Split, name: &str) -> Result<f32, GpuError> {
-    let (shard, t) = file
-        .find(name)
-        .and_then(|(s, t)| Some((file.shard(s)?, t)))
-        .ok_or_else(|| GpuError::shape(WHAT, format!("{name} is not in the model file")))?;
+    let (shard, t) = file_tensor(file, name)?;
     let bytes = shard.data(t)?;
     match <[u8; 4]>::try_from(bytes) {
         Ok(v) if t.ty == GgmlType::F32 => Ok(f32::from_le_bytes(v)),

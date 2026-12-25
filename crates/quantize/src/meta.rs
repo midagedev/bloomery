@@ -8,10 +8,10 @@ use crate::cli::Args;
 use crate::imatrix::Imatrix;
 use crate::source::Source;
 use gguf::Value;
+use gguf::write::{SPLIT_KEYS, split_kvs};
 
 /// `GGML_QNT_VERSION`.
 const QNT_VERSION: u32 = 2;
-const SPLIT_KEYS: [&str; 3] = ["split.no", "split.count", "split.tensors.count"];
 
 /// `gguf_set_val_*`: remove the key's pair if there is one, then append, so a key set again moves to the end.
 fn put(kvs: &mut Vec<(String, Value)>, key: &str, v: Value) {
@@ -72,9 +72,7 @@ pub fn output_kvs(
     for i in 0..n_split {
         let mut kv = if i == 0 { kvs.clone() } else { Vec::new() };
         if n_split > 1 {
-            put(&mut kv, "split.no", Value::U16(i as u16));
-            put(&mut kv, "split.count", Value::U16(n_split as u16));
-            put(&mut kv, "split.tensors.count", Value::I32(n_tensors as i32));
+            kv.extend(split_kvs(i as u16, n_split as u16, n_tensors as i32));
         }
         out.push(kv);
     }
