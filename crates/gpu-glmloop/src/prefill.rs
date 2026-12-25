@@ -704,31 +704,21 @@ impl Attention<'_> {
     /// and the unit's lists name more rows than the copy brings over. The copy then holds every row they
     /// name: the positions through the unit's end, and on the second walk the ring.
     fn staged(&mut self, k: usize, u: usize, m: usize) -> Result<bool, GpuError> {
-        let (v, sh, at) = (self.visits[k], &self.sh, self.p.units[u].at);
+        let (v, sh, end) = (self.visits[k], &self.sh, self.p.units[u].at + m);
         let store = &self.stores[v.layer as usize].latent;
         let Some(stage) = self.stage.as_deref_mut() else {
             return Ok(false);
         };
-        let (end, ring) = (at + m, sh.ctx..store.rows());
-        let first = v.pass == 0;
-        let (listed, live) = if first {
-            (sh.top_k, end)
+        let (listed, ring) = if v.pass == 0 {
+            (sh.top_k, 0..0)
         } else {
-            (sh.joined(), end + ring.len())
+            (sh.joined(), sh.ctx..store.rows())
         };
-        if stage.holds(k) {
-            // The rows this unit's append wrote.
-            let wrote = if first { at..end } else { ring };
-            stage.load(store, wrote)?;
-            return Ok(true);
+        if !stage.holds(k) && !stage_pays(store, end + ring.len(), m * listed) {
+            return Ok(false);
         }
-        let pays = stage_pays(store, live, m * listed);
-        if pays && first {
-            stage.open(k, store, std::slice::from_ref(&(0..end)))?;
-        } else if pays {
-            stage.open(k, store, &[0..end, ring])?;
-        }
-        Ok(pays)
+        stage.bring(k, store, end, ring)?;
+        Ok(true)
     }
 
     /// Every row's index key stored at its position, then each row's list of the positions up to its
