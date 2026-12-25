@@ -1700,6 +1700,9 @@ impl<B: Scans> Marked for B {
 }
 
 impl<B: Scans> Rollback for B {
+    /// A scan body is not told the position the model stands at ([`Checkpoints::restore`]).
+    const KNOWS_POS: bool = false;
+
     /// Refused by name: the restore is a copy onto the card ([`Rollback::rollback_on`]).
     fn rollback(&mut self, pos: u32) -> Result<(), GpuError> {
         Err(GpuError::shape(
