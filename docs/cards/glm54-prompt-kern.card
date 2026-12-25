@@ -1,0 +1,18 @@
+# glm54-prompt-kern: where the card's time goes in a 4,126-id prompt of GLM-5.4 on one RTX 5090 whose host experts stream
+# (BLOOMERY_XSTREAM=split, four units of 512 rows a walk, 64 streamed experts a visit at most).
+# [measured, glm54-prompt round 1] 42.3 s at that point; the card busy 41 % of it by a 2 s sampler (17 s), and 12 % of the 86.4 s of the
+# unstreamed prompt (10 s), whose card serves 8 % of the picks: attention and the fronts are most of those 10 s [derived].
+# [derived] the experts' 2.05 M card picks take the rest, 3.5 to 7 us a pick. The same run records the prompt's routes (host only, no
+# timing), from which the ring's size is derived again at the widths a walk really has.
+# Outcome: kernels busy 9.2 s of 43.1 s, under the band. Attention over the lists 3.1 s, the heads' products 1.9 s, the experts' three
+# products 2.4 s for 2.05 M picks (1.1 us a pick); 197 GB to the card in 8.1 s. The host's picks are the bound, and the ring's half
+# keeps them there.
+kind: profile
+question: which kernels hold the card's time in a streamed prompt, and what does a card pick cost?
+term: seconds of the card's kernels busy (union over streams) in the one 4,126-id prompt, bloomery-serve under nsys, ctx 20480
+unit: s
+predict: 14..24
+condition: one lease, the 5090 alone, one server, a 600-id prompt before the traced one; the traced wall is not a speed
+decide-in: the ring's half and the kernel to shorten first, by seconds a prompt
+decide-below: the host union is the whole bound: widen the ring before any kernel
+decide-above: the card is the bound at the present width: the largest kernel first, the ring after

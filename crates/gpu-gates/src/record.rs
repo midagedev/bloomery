@@ -1979,6 +1979,23 @@ pub static STAT_SUMMARY: Kind = Kind {
     ],
 };
 
+/// A prompt call's walks that streamed whole layers of experts.
+pub static STAT_BULK: Kind = Kind {
+    name: "stat_bulk",
+    head: "stat bulk",
+    doc: "BLOOMERY_STEP_STATS: a prompt call whose long walks streamed whole layers of experts (BLOOMERY_BULK_PROMPT; the hybrid seat of bloomery-serve on GLM-5.4): the ids those walks took, 0 where every walk was under the least length, the experts and bytes the copy lane moved, its threads' time staging them summed over the threads and how much of it they slept for the file's pages, and the host's walls until the first copy was asked for, over the walks, and until the lent slots' way back was asked for.",
+    parts: &[
+        key("ids", U64, ""),
+        key("experts", U64, ""),
+        key("bytes", U64, "B"),
+        key("fill_us", U64, "us"),
+        key("asleep_us", U64, "us"),
+        key("open_us", U64, "us"),
+        key("walk_us", U64, "us"),
+        key("back_us", U64, "us"),
+    ],
+};
+
 /// One generated step's host-tier counters on a body with a host tier and
 /// no engram rows.
 pub static STAT_STEP_HOST: Kind = Kind {
@@ -3887,6 +3904,7 @@ pub static BLOOMERY_SERVE_HYBRID: &[&Kind] = kinds![
     groups::host_tier::CENSUS,
     groups::host_stats::STATS,
     &[&RESIDENCY_PASS],
+    &[&STAT_BULK],
     groups::bind::CACHE,
     groups::bind::SLOTS,
     groups::elastic::GROUP,

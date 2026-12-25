@@ -65,6 +65,7 @@ use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread}
 use cuda_host::cuda_module;
 use gguf::Split;
 use model::arch::names;
+use model::arch::place_hybrid::RingForms;
 use model::placement::kernels::ffn;
 use models::{Act as ActRule, Ffn, LayerSpec};
 
@@ -1710,6 +1711,40 @@ impl<R: RouterEntry> Routed<R> {
         };
         gpu.elem()
             .enqueue_add(gpu.stream(), hsum, shadowed, m * self.d.embd, x)
+    }
+
+    /// The one pair of forms a ring pass reads the card's stacks in ([`CardExperts::ring_forms`]).
+    #[must_use]
+    pub fn ring_forms(&self) -> Option<RingForms> {
+        self.card.ring_forms()
+    }
+
+    /// Layer `l`'s card experts of the stage card ([`CardExperts::n_card`]).
+    #[must_use]
+    pub fn n_card(&self, l: usize) -> usize {
+        self.card.n_card(l)
+    }
+
+    /// [`Routed::back_rows`] of a layer whose every slot ran on the card: the card sum plus the base
+    /// [`Routed::card_rows`] wrote, into `x`. Refused by name on a load that keeps the residual apart.
+    pub fn back_card_rows(
+        &self,
+        gpu: &Gpu,
+        (l, m): (usize, usize),
+        x: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let b = self.batch.as_ref().ok_or_else(no_batch)?;
+        b.check(l, m)?;
+        let (None, Some(cb)) = (&self.k.residual, b.card.as_ref()) else {
+            return Err(GpuError::State {
+                what: WHAT,
+                missing: "the batch's card sum with its base, for a layer with no host sum",
+            });
+        };
+        let n = m * self.d.embd;
+        let from = span(WHAT, cb.pre(), 0, n)?;
+        span_mut(WHAT, x, 0, n)?.copy_from_device_raw(&*from, gpu.stream())?;
+        Ok(())
     }
 
     /// Enqueue dense layer `l`'s feed-forward over the unit's `m` rows:

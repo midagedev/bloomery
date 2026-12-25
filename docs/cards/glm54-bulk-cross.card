@@ -1,0 +1,50 @@
+# glm54-bulk-cross: from how many ids of a walk GLM-5.4's whole-layer copies beat the split stream, and what 16K costs at 8 and at 16 units.
+# One RTX 5090, ctx 32768 (the unset context), the serving defaults, 1,136 card experts, GLM-5.4-IQ2_XXS-Q3_K (11.9 MB an expert, 75 routed layers, 103 routed visits a walk, 8 of 256 a row).
+# A prompt of depth P is P + 30 ids: a walk of P rows and one of the last 30 on the common path (1.3 s [derived], 14.0 less 12.65).
+# [measured, 4,126 ids] bulk at 8 units 14.0 s twice, its walk 12.3 s and the seats' way back 0.35 s, 25.5k experts at 24.7 GB/s;
+# split at 1, 2 and 4 units a walk 49.3, 40.6 and 42.3 s: 6.0 s a walk of 512 rows, 9.8 s of 1,024, 20.4 s of 2,048.
+# [derived] a bulk walk is the lane's whatever its rows, up to 4,096: 12.7 s at every depth here, 14.0 s with the short walk.
+#   depth   split at 2 units   bulk
+#   512      7.3 s             14.0 s
+#   1,024   11.1 s             14.0 s
+#   1,536   15 to 17 s         14.0 s   (three units are one group)
+#   2,048   20.8 s             14.0 s
+#   4,696   45 to 48 s         14 to 16 s (nine units are one group: a lone last unit joins the group before it)
+# The line through 9.8 s at 1,024 rows and 15 s at 1,536 meets 12.7 s at 1,300 rows.
+# 16,414 ids: four walks of 8 units 50 to 54 s; two walks of 16 units, card-bound at 1.1 us a pick, 46 to 50 s, for 608 MB more of
+# units on the card (51 experts).
+# The host's own pass, no stream: 47.8 tok/s at 4,126 ids [measured], so 11.3 s at 512 and 22 s at 1,024 [derived].
+# The split's ring holds 1.5 GB, 128 experts, in every load. An expert at the edge of the card's set draws 1 to 3 times the mean of
+# 824 picks over 19,200 experts, so the ring costs a step 5 to 16 of about 700 host picks: 0.8 to 2.4 % of the decode [derived].
+# The ring goes, and the split with it but by its lever, if the host's own pass or the whole-layer copy is within 15 % of the split at 512
+# and at 1,024 rows, or if the decode loses more than 2 % to it.
+# Outcome (one lease, every row's server read nothing from a disk), seconds a prompt, two rows a depth where two are given:
+#   depth   host alone       split, 2 units   bulk, 8 units
+#   512     11.77  11.68      7.13   6.95     13.92  13.95
+#   1,024   21.00  21.01     11.36  11.26     14.06  13.75
+#   1,536                    16.58  16.52     13.86  14.03
+#   2,048                    21.16  21.05     14.15  13.99
+#   4,096                                     14.20
+#   4,696                    47.59            17.54
+#   16,384                                    55.50
+# No lever set: 14.37 and 14.49 s for 4,126 ids, then 256 tokens at 13.59 and 13.82 tok/s.
+# The lines of the split and of bulk cross at 1,267 rows, inside the band, and those of the host's own pass and of bulk at 635 [derived: a
+# line through each path's first and last depth, bulk the 13.96 s its eight rows at 512 to 2,048 average].
+# Decode, 256 tokens after 57 ids, ms a step: with the ring 70.1 68.1 68.1 and 67.0 68.1 68.9, without 71.1 64.9 65.4 and 71.9 65.1 65.9:
+# the ring costs 4.6 % from a server's second request on, 1.5 % over all six. So no ring is held unless the lever asks, and whole layers
+# stream from 635 rows, or from 1,267 beside the split. 16 units were refused at the start (the server before still held the card's memory) and not timed.
+kind: profile
+question: from how many rows of a walk is the whole-layer copy the shorter one?
+term: the rows at which the walls (timings.prompt_ms) of bulk at 8 units and of split at 2 units cross, read between the depths 512, 1,024,
+  1,536 and 2,048, two repetitions each
+unit: rows
+predict: 1100..1536
+condition: one lease, the RTX 5090 alone: the file's experts read into the page cache first and their cached share printed (about 7
+  minutes), then at most 30 minutes of rows, a server and a free port an arm, the card empty before each; no row starts while the server
+  takes major faults, and a row whose server read more than 256 MiB from a disk is run again; the arms in order: the tree's server with no
+  lever set, twice 4,126 ids and 256 tokens; the split at 2 units and the host's own pass, 256 tokens after a chat prompt three times
+  a server in the order split, host, host, split; whole layers at 8 units; one 4,126-id prompt under nsys; 16 units last. The server of the
+  other arms streams whole layers from 256 rows and takes 16 units, the tree's from 1,025 and 8
+decide-in: the threshold is three units' rows, a walk past 1,024 ids; a tail group under it takes the common path
+decide-below: the threshold is two units' rows, and every tail group is bulk, since none but a lone short unit is under two units
+decide-above: the threshold is the crossing read, and the split's pick at 8 units is worth its own round for chats of 1,000 to 2,000 ids

@@ -14,7 +14,7 @@ use bloomery_gpu::model::Rollback;
 use bloomery_gpu::ring_list::Ring;
 use bloomery_gpu::{Gpu, GpuError, WindowMut};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
-use runtime::seqstate::{Floors, Kept, Take, with_last_unit};
+use runtime::seqstate::{Floors, Kept, Take, with_tail};
 use runtime::stores::{ring_floor, ring_written_end};
 use std::sync::Arc;
 
@@ -22,10 +22,17 @@ use crate::attn::LayerStore;
 use crate::body::{Body, Shape};
 use crate::prefill::T_MAX;
 
-/// The spacing of a prompt call's checkpoints inside it, beside those at its ends and at its last unit's
-/// start: at a context of 262,144 positions a sequence holds 19 of them, 78 MB of host memory at the
-/// released widths [derived].
+/// The spacing of a prompt call's checkpoints inside it, beside those at its ends and at its tail's start
+/// ([`CHECKPOINT_TAIL`]): at a context of 262,144 positions a sequence holds 19 of them, 78 MB of host
+/// memory at the released widths [derived].
 pub const CHECKPOINT_EVERY: u32 = 16_384;
+
+/// The ids a call of more than one unit walks past its last checkpoint before its end
+/// ([`Marked::marks`] says where that is a unit instead). A chat's next request shares the prompt but for
+/// its last few ids, so it feeds these again and its own, and no more; and since each stretch between
+/// checkpoints is a walk of its own, which the host sums where it is short, they are as few as cover a
+/// template's last ids.
+pub const CHECKPOINT_TAIL: u32 = 32;
 
 /// The rings of `looped` as the checkpoints copy them, one plane a layer.
 fn ring_window(sh: &Shape, looped: &Range<usize>) -> RingWindow {
@@ -41,7 +48,7 @@ fn ring_window(sh: &Shape, looped: &Range<usize>) -> RingWindow {
 /// The checkpoints of a sequence of `sh`'s context, none taken. The common budget holds a prompt's marks
 /// over the whole context and one point more. A chat's later turn here starts where no point stands, since
 /// a cut within the ring's reach takes none, so its marks leave first (`runtime::seqstate::Ledger::call`),
-/// and it takes two that must stand together: its last unit's start ([`Marked::marks`]) and its end. So
+/// and it takes two that must stand together: its tail's start ([`Marked::marks`]) and its end. So
 /// the budget is that of a context two spacings longer, which is two points more.
 pub(crate) fn checkpoints(
     cuda: &Arc<CudaContext>,
@@ -121,10 +128,14 @@ impl Body {
 }
 
 impl Marked for Body {
-    /// The common rule's, and the last unit's start: a chat's next request shares the prompt less its last
-    /// few ids, so the point at the call's end lies past what they share, and this one does not.
+    /// The common rule's, and the start of the call's last [`CHECKPOINT_TAIL`] ids: a chat's next request
+    /// shares the prompt less its last few, so the point at the call's end lies past what they share, and
+    /// this one does not. A walk that streams whole layers costs the same however few its ids, so it ends at
+    /// the last unit's start instead where the ids up to the tail would take one more ([`with_tail`]).
     fn marks(&self, from: u32, to: u32) -> Vec<u32> {
-        with_last_unit(self.ckpt.marks(from, to), from, T_MAX as u32)
+        let walk = self.units.bulk_least().map(|_| self.units.group());
+        let marks = self.ckpt.marks(from, to);
+        with_tail(marks, from, (T_MAX as u32, CHECKPOINT_TAIL), walk)
     }
 
     fn call(&mut self, from: u32) {

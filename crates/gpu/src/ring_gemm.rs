@@ -174,9 +174,18 @@ impl RingGemm {
             + self.protection.as_ref().map_or(0, Protection::bytes)
     }
 
-    /// The slots of the half the buffers were made for.
-    pub(crate) fn half_slots(&self) -> usize {
-        self.route.n_experts()
+    /// Whether the buffers take a half of `half_slots` slots.
+    pub(crate) fn takes(&self, half_slots: usize) -> bool {
+        self.route.takes(half_slots)
+    }
+
+    /// The batches from here on are of a half of `half_slots` slots ([`GemmRoute::over_experts`]):
+    /// a load whose prompts stream through rings of two sizes shares one set of buffers.
+    pub(crate) fn over(&mut self, half_slots: usize) -> Result<(), GpuError> {
+        if self.route.n_experts() == half_slots {
+            return Ok(());
+        }
+        self.route.over_experts(half_slots)
     }
 
     /// The batch's `m` normed rows `x` in the gate's and up's form, once a layer before its

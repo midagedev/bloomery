@@ -1,0 +1,30 @@
+# glm54-prompt-lengths: does a prompt of about 4,000 ids take under 17 s at any length, where its last unit is short and where it is whole?
+# One RTX 5090, the serving defaults at --ctx-size 32768 (1,275 card experts), GLM-5.4-IQ2_XXS-Q3_K, no expert stream's ring.
+# A prompt call used to end its long walk at its last unit's start: the last 1 to 512 ids went by the host's own pass, 0.7 s and 0.02 s an id
+# [derived from 11.7 s at 512 rows and 21.0 s at 1,024, `glm54-bulk-cross.card`], so 4,126 ids took 14.4 s and 4,609 were to take 24 s.
+# Now the long walk ends 32 ids before the call's end, and those take 1.35 s [derived].
+#   ids     walk                   its time [derived]   the prompt [derived]   before [derived]
+#   4,127   4,094 rows, 8 units    12.9 s               14.2 s                 14.4 s (its last unit 30 ids)
+#   4,347   4,314 rows, 9 units    13.4 s               14.8 s                 19 s   (250 ids)
+#   4,609   4,576 rows, 9 units    13.9 s               15.2 s                 24 s   (512 ids)
+# A walk of nine units took 13.9 s at 4,608 rows and one of eight 12.9 s at 4,096: 17.54 and 14.20 s less their last ids' host pass.
+# From 4,642 ids to 5,121 the ids up to the last 32 are a unit too many for one walk, so it ends at 4,608 and the host sums the last 33 to
+# 512: 15 to 25 s [derived], against 25 to 27 s in two walks. The same comes back every 4,096 ids (8,738 to 9,217). The row at 4,850 ids: 13.9 s and 241 ids at the host, 5.5 s: 19.4 s [derived].
+# The pair beside it: BLOOMERY_BULK_PROMPT=off is the plan and the path of a build without the walk (1,327 card experts, a group of one
+# unit), against the defaults (1,275; the group of eight costs 52 experts), 4,127 ids and 256 tokens after them, in the order off, new,
+# new, off. Off: 4,126 ids at 47.8 tok/s, 86 s. Decode after it: 52 of 1,327 card experts, about 1.7 % slower [derived], which four rows
+# bound and do not resolve.
+# A chat's second turn, after a reply longer than the ring's reach of 512, feeds the first turn's last 32 ids and its own.
+kind: profile
+question: does the wall of a prompt of about 4,000 ids hold at any length?
+term: the longest prompt wall (timings.prompt_ms) of six rows, two at each of 4,127, 4,347 and 4,609 ids
+unit: s
+predict: 14.0..17.0
+condition: one lease of at most fifteen minutes, the RTX 5090 alone, one server at a time: the experts' share in the page cache printed
+  before it starts (a load pages in the rest), no row while the server takes major faults, and a row whose server read more than 256 MiB
+  from a disk is run again; then a chat turn of 620 tokens and its second turn, with the ids each fed
+decide-in: the documents state the prompt as one range over the three lengths, and the checkpoint stays 32 ids before the end
+decide-below: as in, with the derived host cost of the last ids lowered to what the rows read
+decide-above: the row's `stat bulk` line says whether the walk or the last ids took it, and the documents keep a time by length until that is mended
+# Not read yet. Two takes ended before a row: 36 GB of pages waiting for a slow disk stood in RAM, the 228 GB of experts did not fit beside
+# them, and the server of the first arm read 476 MiB/s from the disk through its whole prompt. It runs again where those are under 15 GB.

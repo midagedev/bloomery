@@ -315,7 +315,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
             trim: false,
         },
         default: Unset::Is("2"),
-        doc: "V4.1, GLM-5.3, MiMo-V2.6-Flash, MiniMax-M3 and Mistral Large 4: the batches a \
+        doc: "V4.1, GLM-5.3, GLM-5.4, MiMo-V2.6-Flash, MiniMax-M3 and Mistral Large 4: the batches a \
               prompt group runs layer by layer, each layer-batch's route enqueued ahead of \
               the previous one's host serve; 1 runs each batch alone, the same-binary arm, \
               and both write the same bits. The `load` line prints `group=`. GLM-5.3's plan \
@@ -325,11 +325,14 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               free. MiMo-V2.6-Flash's plan reserves none: every unit of its group, the \
               default's too, comes out of the card's margin and is refused by name past its \
               free bytes. MiniMax-M3's plan reserves the first unit's buffers; a group past 1 \
-              takes its further units out of the card's margin. Mistral Large 4's plan \
-              reserves the units, records and lists of the group asked, and a group past that \
-              reserve is refused by name. GLM-5.3, MiMo-V2.6-Flash, MiniMax-M3 and Mistral \
-              Large 4 change it between calls through `set_prefill_group`; V4.1 fixes it at \
-              load, so the row's phase is `load` until every family carries a setter.",
+              takes its further units out of the card's margin. Mistral Large 4's and GLM-5.4's plans \
+              reserve the units, records and lists of the group asked, and a group past that \
+              reserve is refused by name. GLM-5.4's unset group is 8, the walk of its bulk \
+              prompt; where that is off (`BLOOMERY_BULK_PROMPT`, `BLOOMERY_RESIDENCY`, or a plan \
+              whose card experts cannot lend it room) it is 1, and 2 under `BLOOMERY_XSTREAM=split`. \
+              GLM-5.3, MiMo-V2.6-Flash, MiniMax-M3, Mistral Large 4 and GLM-5.4 change it \
+              between calls through `set_prefill_group`; V4.1 fixes it at load, so the row's \
+              phase is `load` until every family carries a setter.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,
@@ -1557,9 +1560,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              else; the Inkling 2 seat's mixed load and a Mistral 5 placed load \
              (`generate_mistral5 --placed` and the Mistral 5 seat of `bloomery-serve`): `admit` with a \
              residency and the prompt pass (their passes stream no ring, `split` refused by name), `off` \
-             otherwise",
+             otherwise; the GLM-5.4 seat: `off`",
         ),
-        doc: "Qwen3.8, Muse Spark, MiniMax-M3.1, Mistral Large 4, Hy4-flash, ERNIE 5.5, \
+        doc: "Qwen3.8, Muse Spark, MiniMax-M3.1, Mistral Large 4, GLM-5.4, Hy4-flash, ERNIE 5.5, \
               Inkling 2 and Mistral 5 prompt calls fed by ubatches or passes under adaptive residency \
               (`BLOOMERY_RESIDENCY=mid-…`): what each card layer's walk moves before its card \
               route. `admit` moves the residency's pool toward the ubatch's hottest host experts \
@@ -1578,7 +1581,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               keeps a prompt call bit for bit the decode steps' state, the same-binary arm. \
               Unset is `split` under `--place a` with a residency (`admit` when the card has no \
               room for the ring or it cannot hold the stack layout, the load line saying so), \
-              `admit` under `--place bp` (the ring serves no expert tier), `off` everywhere else; \
+              `admit` under `--place bp` (the ring serves no expert tier), `off` everywhere else, and \
+              on GLM-5.4, where the room of `split`'s ring holds card experts a step reads; \
               `admit` and `split` are refused by name beside `BLOOMERY_RESIDENCY=off` and on a \
               qwen3moe or qwen35moe file, `split` on a Qwen3.8 load with an expert tier. The load \
               line prints `xstream=`, every streamed layer an `xstream` record, every call \
@@ -1671,7 +1675,14 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               prompt as units, the same-binary arm and the way back. Where the load cannot (every \
               expert on the card, no residency machine, a card without the MXFP8 tile, too few \
               card experts to lend, no memory for its buffers) unset runs units and `on` is \
-              refused by name.",
+              refused by name. GLM-5.4 (the glmloop seat of `bloomery-serve`): `on` copies whole \
+              layers under a prompt walk of 635 ids and more, or 1,267 beside `split`, where it \
+              takes less time than the other path: every expert the card does not \
+              keep crosses a layer ahead of the walk into room for two layers, borrowed from the \
+              residency's tail slots and given back behind the call (`host::bulk_layers`), and \
+              the host sums none. A shorter walk runs under `BLOOMERY_XSTREAM`. Unset is off \
+              there with no residency machine, too few card experts to lend, experts paged on the \
+              drive or no memory for its buffers; `on` is then refused by name.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

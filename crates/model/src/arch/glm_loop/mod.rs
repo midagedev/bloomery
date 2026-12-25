@@ -16,3 +16,4 @@ pub mod names;
 pub mod place;
 pub mod roles;
 pub mod spec;
+pub mod stream;

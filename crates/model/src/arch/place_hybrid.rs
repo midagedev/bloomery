@@ -121,6 +121,17 @@ impl RingForms {
             _ => None,
         }
     }
+
+    /// The one pair of forms a ring pass reads every layer in, by each one's gate, up and down types;
+    /// `None` where two layers' differ, where a layer's gate and up are of two types, which no half of
+    /// a ring holds, where no route GEMM reads a type, and over no layer.
+    #[must_use]
+    pub fn shared(layers: &[[gguf::GgmlType; 3]]) -> Option<RingForms> {
+        let of =
+            |&[gate, up, down]: &[_; 3]| (gate == up).then(|| RingForms::of(gate, down)).flatten();
+        let first = of(layers.first()?);
+        first.filter(|_| layers.iter().all(|l| of(l) == first))
+    }
 }
 
 /// The forms a plan prices a ring pass in over `model`'s routed layers (`stacks(l)`, the gate, up
@@ -3538,6 +3549,21 @@ mod tests {
             RingForms::BLOCKS32
         );
         assert_eq!(planned(&[]), RingForms::BLOCKS32);
+    }
+
+    /// One pass reads every layer's stacks where each one's gate and up are of one type and all of them
+    /// in one form. Mutant: a gate's type taken for its up's.
+    #[test]
+    fn a_ring_pass_over_every_layer_reads_one_form() {
+        use GgmlType::{IQ1_M, IQ2_S, IQ2_XS, IQ2_XXS, Q3_K, Q8_0};
+        let low = [IQ2_XXS, IQ2_XXS, Q3_K];
+        let one = RingForms::of(IQ2_XXS, Q3_K);
+        assert!(one.is_some());
+        assert_eq!(RingForms::shared(&[low, low]), one);
+        assert_eq!(RingForms::shared(&[low, [IQ2_S, IQ2_XS, IQ2_XS]]), None);
+        assert_eq!(RingForms::shared(&[[IQ2_XXS, IQ1_M, Q3_K]]), None);
+        assert_eq!(RingForms::shared(&[low, [Q8_0; 3]]), None);
+        assert_eq!(RingForms::shared(&[]), None);
     }
 
     /// The refusals of a hybrid plan the host's room asks a smaller context for, as every

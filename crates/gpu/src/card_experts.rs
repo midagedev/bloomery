@@ -60,7 +60,7 @@ use crate::card_leg::{self, CardLeg, LegBufs, LegRun, LegShape, LegStacks, LegSu
 use crate::card_slots::{CardSlotKernels, Places};
 use crate::gemm::{Gemm32Kernels, GemmKernels, RouteSet};
 use crate::host::slots::BatchSlots;
-use crate::host::xstream::RingLayer;
+use crate::host::xstream::{self, RingLayer};
 use crate::hybrid::SlotMap;
 use crate::kquant::Act;
 use crate::ring_gemm::RingGemm;
@@ -332,7 +332,7 @@ pub struct CardExperts {
     /// The union of the resident layers' selected down activation forms.
     downs: DownForms,
     /// The one pair of forms every resident layer's stacks read a ring pass
-    /// in ([`RingForms::of`]); `None` when the layers' forms differ or a type
+    /// in ([`RingForms::shared`]); `None` when the layers' forms differ or a type
     /// has no route GEMM.
     ring_forms: Option<RingForms>,
     expert_input: ExpertInput,
@@ -401,7 +401,7 @@ impl CardExperts {
         let mut per = Vec::with_capacity(layers.len());
         let mut tier_k = Vec::with_capacity(layers.len());
         let mut downs = DownForms::NONE;
-        let mut ring_forms: Option<Option<RingForms>> = None;
+        let mut types = Vec::new();
         let mut mixed = false;
         for (l, spec) in layers.iter().enumerate() {
             // A dense block is outside the host run and has no row: no card
@@ -447,15 +447,8 @@ impl CardExperts {
                 "the selected card down's activation form",
             ))?;
             downs = downs.with(act);
-            // The ring's halves hold a gate and an up of one type.
-            let forms = (!stacks.mixed())
-                .then(|| RingForms::of(stacks.gate_up_ty(), stacks.down_ty()))
-                .flatten();
             mixed |= stacks.mixed();
-            ring_forms = Some(match ring_forms {
-                None => forms,
-                Some(seen) => seen.filter(|_| seen == forms),
-            });
+            types.push(stacks.types());
             per.push(Some(layer));
         }
         let downs = card_downs(downs);
@@ -473,7 +466,7 @@ impl CardExperts {
             ff,
             n,
             downs,
-            ring_forms: ring_forms.flatten(),
+            ring_forms: RingForms::shared(&types),
             expert_input: ExpertInput::Direct,
             step: CardBufs::new(gpu.stream(), &family, (n, ff, 1), downs)?,
             rows: Vec::new(),
@@ -559,6 +552,13 @@ impl CardExperts {
             *batch = if held > 0 { view.on_tier(l)? } else { 0 };
         }
         Ok(())
+    }
+
+    /// The one pair of forms every resident layer's stacks read a ring pass in ([`RingForms::shared`]):
+    /// what [`Self::arm_ring`] needs.
+    #[must_use]
+    pub fn ring_forms(&self) -> Option<RingForms> {
+        self.ring_forms
     }
 
     /// The stage card's experts of layer `l`: 0 off the card.
@@ -699,9 +699,10 @@ impl CardExperts {
     /// The ring pass's GEMM buffers in `cb` for a half of `half_slots` slots
     /// of the expert stream's ring ([`RingGemm`], in the forms the resident
     /// stacks' route GEMMs read, with the grouped GEMM's kernels where one is
-    /// its q8_1 blocks of 128): made once, when the stream starts; a second
-    /// arming at the same half is nothing. Refused by name: a re-arming at
-    /// another half, resident layers whose stacks read different forms, and
+    /// its q8_1 blocks of 128): made when the stream starts; a second arming
+    /// at a half the buffers take is nothing ([`RingGemm::over`]), and one at
+    /// a larger half makes them anew, so the larger is best armed first.
+    /// Refused by name: resident layers whose stacks read different forms, and
     /// buffers whose made bytes are not `place_hybrid::ring_pass_bytes_in` of
     /// their widths and forms. The resident stacks' own slots run through the
     /// same buffers ([`CardExperts::enqueue_rows_ring`]), over a route table a
@@ -715,17 +716,8 @@ impl CardExperts {
         half_slots: usize,
     ) -> Result<(), GpuError> {
         let what = self.family.what;
-        if let Some(r) = &cb.ring {
-            if r.half_slots() == half_slots {
-                return Ok(());
-            }
-            return Err(GpuError::shape(
-                what,
-                format!(
-                    "the ring pass's buffers armed for a half of {} slots, asked for {half_slots}",
-                    r.half_slots()
-                ),
-            ));
+        if cb.ring.as_ref().is_some_and(|r| r.takes(half_slots)) {
+            return Ok(());
         }
         let forms = self.ring_forms.ok_or_else(|| {
             GpuError::shape(
@@ -913,7 +905,7 @@ impl CardExperts {
     /// the layer's join ([`CardBatch::join`]), which sums them with the tier's
     /// rows over `n_card + r.n` places. Refused by name: a half holding more
     /// experts than its slots, a batch whose ring pass buffers were not armed
-    /// ([`CardExperts::arm_ring`]) or were armed for another half.
+    /// ([`CardExperts::arm_ring`]) or were armed for a smaller half.
     pub fn enqueue_rows_ring(
         &self,
         (gpu, w, g32): (&Gpu, &Weights, &Gemm32Kernels),
@@ -941,6 +933,13 @@ impl CardExperts {
                 ),
             ));
         }
+        // Both read the slot map's row, where a slot the call borrowed still has its expert.
+        if r.card_map.is_some() && (tiered || crate::imatrix::collector().is_some()) {
+            return Err(GpuError::state(
+                what,
+                "a load with no expert tier and no importance collector, for a call that borrows slots",
+            ));
+        }
         let CardBatch {
             bufs,
             sel,
@@ -956,17 +955,7 @@ impl CardExperts {
             what,
             missing: "the card's route tables (CardExperts::arm_ring at the stream's start)",
         })?;
-        if rg.half_slots() != r.half_slots {
-            return Err(GpuError::shape(
-                what,
-                format!(
-                    "layer {l}: the ring pass's buffers armed for a half of {} slots, the ring's \
-                         is {}",
-                    rg.half_slots(),
-                    r.half_slots
-                ),
-            ));
-        }
+        rg.over(r.half_slots)?;
         let (stream, ctx) = (gpu.stream(), gpu.context());
         let fault = gpu.layer_sink(l)?;
         let (n_expert, n_used) = (self.family.n_expert, self.family.n_used);
@@ -1009,7 +998,7 @@ impl CardExperts {
                 &stacks,
                 (l, layer.n_card, rule),
                 io,
-                (ids, map, row_off),
+                (ids, PlacesRow::of(r, map, row_off)),
             )?;
         }
         card_leg::with_ring(&stacks, layer.n_card, r, ctx, (self.ff, self.n), |blk| {
@@ -1047,12 +1036,27 @@ impl CardExperts {
     }
 }
 
+/// Where a batch reads the card's own places of a layer's experts.
+#[derive(Clone, Copy)]
+enum PlacesRow<'a> {
+    /// The slot map from this word on.
+    Map(&'a DeviceTensor<u32>, usize),
+    /// The call's own row ([`RingLayer::card_map`]).
+    Call(cuda_core::sys::CUdeviceptr),
+}
+
+impl<'a> PlacesRow<'a> {
+    fn of(r: &RingLayer, map: &'a DeviceTensor<u32>, row_off: usize) -> PlacesRow<'a> {
+        r.card_map
+            .map_or(PlacesRow::Map(map, row_off), PlacesRow::Call)
+    }
+}
+
 impl CardExperts {
     /// Layer `l`'s card slots over `io.m` tokens as one route block over the card's stacks
     /// `stacks` (`n_card` experts each): the route table of the layer's count from `routes`,
-    /// filled from the router's picks `ids` through the slot map's row at `row_off` (a window of
-    /// `map`, `n_expert` experts: a slot the card does not hold gets no tile and its rows stay as
-    /// they were), then the gate, up, SwiGLU under `rule` and down GEMMs through `rg`'s buffers,
+    /// filled from the router's picks `ids` through the row `places` (`n_expert` experts: a slot
+    /// the card does not hold gets no tile and its rows stay as they were), then the gate, up, SwiGLU under `rule` and down GEMMs through `rg`'s buffers,
     /// whose rows [`RingGemm::enqueue_rows`] quantized from the batch's normed rows first, each
     /// slot's down row into its row of `down`. The leg's `_sel` launches write the same rows by
     /// the step's sum order; these are the GEMM's. Refused by name: a layer whose count `routes`
@@ -1069,14 +1073,21 @@ impl CardExperts {
         stacks: &LegStacks<'_>,
         (l, n_card, rule): (usize, usize, Act),
         io: &Io<'_>,
-        (ids, map, row_off): (&DeviceBuffer<u32>, &DeviceTensor<u32>, usize),
+        (ids, places): (&DeviceBuffer<u32>, PlacesRow<'_>),
     ) -> Result<(), GpuError> {
-        let n_used = self.family.n_used;
+        let (n_used, n_expert) = (self.family.n_used, self.family.n_expert);
         let n_slots = io.m * n_used;
         let fault = gpu.layer_sink(l)?;
         let table = routes.of_mut(self.family.what, l, n_card)?;
-        let row = Window::<u32>::of(map.buf(), row_off * size_of::<u32>(), self.family.n_expert)?;
-        g32.enqueue_route_remap(gpu.stream(), ids, &row, n_slots, &mut *table, fault)?;
+        match places {
+            PlacesRow::Call(row) => xstream::with_row(row, gpu.context(), n_expert, |row| {
+                g32.enqueue_route_remap(gpu.stream(), ids, row, n_slots, &mut *table, fault)
+            })?,
+            PlacesRow::Map(map, row_off) => {
+                let row = Window::<u32>::of(map.buf(), row_off * size_of::<u32>(), n_expert)?;
+                g32.enqueue_route_remap(gpu.stream(), ids, &row, n_slots, &mut *table, fault)?;
+            }
+        }
         let blk = stacks.block(self.ff, self.n)?;
         rg.enqueue_over(
             gpu,
@@ -1421,7 +1432,7 @@ mod tests {
                         &stacks,
                         (l, CARD, rule),
                         &io,
-                        (&ids, &places, l * EXPERTS),
+                        (&ids, PlacesRow::Map(&places, l * EXPERTS)),
                     )
                     .expect("the card slots as route GEMMs");
                     let got = down.to_host_vec(stream).expect("the GEMM's rows");

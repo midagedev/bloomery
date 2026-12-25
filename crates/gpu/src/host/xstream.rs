@@ -445,6 +445,9 @@ pub struct RingLayer {
     /// router's experts of `u32`.
     pub ring_map: sys::CUdeviceptr,
     pub union_map: sys::CUdeviceptr,
+    /// The card's own places in place of the slot map's row, `experts` host-mapped words: a call that
+    /// borrows slots routes to none of them ([`super::bulk_layers`]). `None` reads the slot map.
+    pub card_map: Option<sys::CUdeviceptr>,
     /// Per part the half's first slot, in the source's part order: gate, up
     /// and down, each one part or [`RingLayer::planes`] parts in a row; 0
     /// past the source's parts.
@@ -479,7 +482,7 @@ impl RingLayer {
 /// `f` over `experts` words of the stream's host-mapped rows at `row`
 /// ([`LandBatch::with_map`], [`RingLayer::with_union`]) as a non-owning
 /// window, given back after `f` on every path. `f`'s error is returned whole.
-fn with_row<T>(
+pub(crate) fn with_row<T>(
     row: sys::CUdeviceptr,
     ctx: &Arc<CudaContext>,
     experts: usize,
@@ -1702,6 +1705,7 @@ impl XStream {
             half_slots: self.ring.half,
             ring_map: self.rows.dev_at(2 * b.half * e * 4),
             union_map: self.rows.dev_at((2 * b.half + 1) * e * 4),
+            card_map: None,
             parts: at,
             planes: self.ring.widest.len() / PARTS,
             batches: (0..self.land_n.get(layer).copied().unwrap_or(0))

@@ -10,16 +10,21 @@
 //! - a full layer's lists are kept for the visits that read them. The second walk reads a list of the
 //!   first after the layers between wrote theirs, so each list a later walk joins has a buffer of its
 //!   own ([`ListSlots`]), and the others share one;
+//! - a walk runs its units in turn at every layer ([`prompt_walk::group_sets`]), so what a later layer
+//!   reads of a unit is the unit's own ([`UnitState`]): its words, its lists of both walks, and the rows and damp
+//!   values the loop's walk started from. The other rows live inside one layer's attention, and the
+//!   units share them ([`Rows`]). A unit's rows of a ring are read before the next unit's go in, so the
+//!   ring of one unit serves a group;
 //! - the second walk's rows go to the ring at [`Ring::row`], which keeps a window behind the widest
 //!   unit's first row, and its lists are joined for all of the unit's rows at once;
 //! - the attention runs over [`ATTN_ROWS`] rows a launch and the indexer over [`IDX_CHUNK`].
 //!
-//! A unit runs alone: the plan's reserve holds the buffers of one ([`place::prompt_reserve_bytes`]), and
-//! a unit's kept rows, damp values and lists are not a group's.
+//! The plan's reserve holds the units of the group it was priced for ([`place::configure_group`]).
 //!
 //! [`Ring::row`]: bloomery_gpu::ring_list::Ring::row
 
 use bloomery_gpu::arch::hybrid::{Site, WideCx, project_wide, wide_acts_at};
+use bloomery_gpu::checkpoint::prompt_marked;
 use bloomery_gpu::damp_gate::{DampEnterArgs, DampExitArgs};
 use bloomery_gpu::flash::{
     FlashGeom, FlashMergeSelArgs, FlashSelArgs, partials_ms_len, partials_v_len,
@@ -27,6 +32,7 @@ use bloomery_gpu::flash::{
 use bloomery_gpu::gemm::{GemmKernels, GemmRoute};
 use bloomery_gpu::head::Head;
 use bloomery_gpu::head_up::{HeadCols, HeadUp};
+use bloomery_gpu::host::served::prompt_pass;
 use bloomery_gpu::index_key::IndexKeyInputArgs;
 use bloomery_gpu::indexer::{IndexerArgs, IndexerScratch};
 use bloomery_gpu::model::refuse_reserve_past;
@@ -37,7 +43,7 @@ use bloomery_gpu::site::{WideActs, WideKernels};
 use bloomery_gpu::token_major::TokenMajor;
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{FaultSink, Gpu, GpuError, Pitched, dtod_2d};
-use bloomery_gpu_deepseek41::prompt_walk::{Batch, BatchAttention, UnitRows};
+use bloomery_gpu_deepseek41::prompt_walk::{self, Batch, BatchAttention, UnitRows};
 use bloomery_gpu_deepseek41::span::{span, span_mut};
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::arch::glm_loop::place;
@@ -90,7 +96,7 @@ impl ListSlots {
     }
 }
 
-/// The attention's rows of a unit and, past them, of one launch over a part of it.
+/// The attention's rows of the unit at hand and, past them, of one launch over a part of it.
 struct Rows {
     xn: DeviceBuffer<f32>,
     qa: DeviceBuffer<f32>,
@@ -107,9 +113,6 @@ struct Rows {
     kidx: DeviceBuffer<f32>,
     av: DeviceBuffer<f32>,
     out: DeviceBuffer<f32>,
-    /// The rows a walk of the loop started from, and the walk's damp values.
-    kept: DeviceBuffer<f32>,
-    beta: DeviceBuffer<f32>,
     /// An indexer launch's queries and head weights, a token per column.
     qi_cols: DeviceBuffer<f32>,
     wi_cols: DeviceBuffer<f32>,
@@ -141,17 +144,55 @@ struct HostWords {
     cs_bits: Vec<u32>,
 }
 
+/// What a unit of a group holds from one layer of the walk to a later one.
+struct UnitState {
+    words: Words,
+    /// The unit's first-walk lists by [`ListSlots`], `[T_MAX × top_k]` each.
+    lists: Vec<DeviceBuffer<u32>>,
+    /// The second walk's list and the rows it holds: made at a visit that joins, read by the visits after
+    /// it up to the next.
+    joined: DeviceBuffer<u32>,
+    live: DeviceBuffer<u32>,
+    /// The rows a walk of the loop started from, and the walk's damp values.
+    kept: DeviceBuffer<f32>,
+    beta: DeviceBuffer<f32>,
+}
+
+impl UnitState {
+    fn new(stream: &CudaStream, sh: &Shape, lists: usize) -> Result<UnitState, GpuError> {
+        Ok(UnitState {
+            words: Words::new(stream, sh)?,
+            lists: (0..lists)
+                .map(|_| DeviceBuffer::zeroed(stream, T_MAX * sh.top_k))
+                .collect::<Result<_, _>>()?,
+            joined: DeviceBuffer::zeroed(stream, T_MAX * sh.joined())?,
+            live: DeviceBuffer::zeroed(stream, T_MAX)?,
+            kept: DeviceBuffer::zeroed(stream, T_MAX * sh.hidden)?,
+            beta: DeviceBuffer::zeroed(stream, T_MAX)?,
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        self.words.bytes()
+            + self
+                .lists
+                .iter()
+                .map(DeviceBuffer::num_bytes)
+                .sum::<usize>()
+            + self.joined.num_bytes()
+            + self.live.num_bytes()
+            + self.kept.num_bytes()
+            + self.beta.num_bytes()
+    }
+}
+
 /// The prompt batch's buffers beyond the walk's units. Made once, so that a prompt allocates nothing.
 pub(crate) struct Prefill {
     rows: Rows,
-    words: Words,
+    /// The units of a group, in the walk's order.
+    units: Vec<UnitState>,
     host: HostWords,
     slots: ListSlots,
-    /// The unit's first-walk lists by [`ListSlots`], `[T_MAX × top_k]` each.
-    lists: Vec<DeviceBuffer<u32>>,
-    /// The second walk's list and the rows it holds.
-    joined: DeviceBuffer<u32>,
-    live: DeviceBuffer<u32>,
     /// The projections' quantized inputs, by width.
     wide: Vec<(usize, WideActs)>,
     gemm: GemmKernels,
@@ -183,8 +224,6 @@ impl Rows {
             kidx: z(t * sh.idx_d)?,
             av: z(t * sh.heads * sh.head_v)?,
             out: z(t * sh.hidden)?,
-            kept: z(t * sh.hidden)?,
-            beta: z(t)?,
             qi_cols: z(IDX_CHUNK * index)?,
             wi_cols: z(IDX_CHUNK * sh.idx_heads)?,
             att: z(q_rows * sh.latent)?,
@@ -210,8 +249,6 @@ impl Rows {
             &self.kidx,
             &self.av,
             &self.out,
-            &self.kept,
-            &self.beta,
             &self.qi_cols,
             &self.wi_cols,
             &self.att,
@@ -247,7 +284,7 @@ impl Words {
 }
 
 impl Prefill {
-    /// The buffers of one unit over `layers`' sites. Load-time only.
+    /// The buffers of a group of one unit over `layers`' sites. Load-time only.
     pub(crate) fn new(
         gpu: &Gpu,
         sh: &Shape,
@@ -268,14 +305,9 @@ impl Prefill {
         let slots = ListSlots::new(layers.len(), listers, joins);
         Ok(Prefill {
             rows: Rows::new(stream, sh)?,
-            words: Words::new(stream, sh)?,
+            units: vec![UnitState::new(stream, sh, slots.count)?],
             host: HostWords::default(),
-            lists: (0..slots.count)
-                .map(|_| DeviceBuffer::zeroed(stream, T_MAX * sh.top_k))
-                .collect::<Result<_, _>>()?,
             slots,
-            joined: DeviceBuffer::zeroed(stream, T_MAX * sh.joined())?,
-            live: DeviceBuffer::zeroed(stream, T_MAX)?,
             wide,
             gemm: GemmKernels::load(gpu.context())?,
             transpose: TokenMajor::load(gpu.context())?,
@@ -284,17 +316,20 @@ impl Prefill {
         })
     }
 
+    /// The units a group of `group` lacks made here, between calls; whether any was.
+    fn set_group(&mut self, gpu: &Gpu, sh: &Shape, group: usize) -> Result<bool, GpuError> {
+        let (have, sets) = (self.units.len(), prompt_walk::group_sets(group));
+        for _ in have..sets {
+            let unit = UnitState::new(gpu.stream(), sh, self.slots.count)?;
+            self.units.push(unit);
+        }
+        Ok(sets > have)
+    }
+
     /// The device bytes the plan's prompt reserve holds.
     fn bytes(&self) -> usize {
         self.rows.bytes()
-            + self.words.bytes()
-            + self
-                .lists
-                .iter()
-                .map(DeviceBuffer::num_bytes)
-                .sum::<usize>()
-            + self.joined.num_bytes()
-            + self.live.num_bytes()
+            + self.units.iter().map(UnitState::bytes).sum::<usize>()
             + self.wide.iter().map(|w| w.1.bytes()).sum::<usize>()
             + self.route.bytes()
     }
@@ -320,9 +355,24 @@ impl Body {
             "prompt batch buffers",
             reserve,
             self.prompt_bytes() as u64,
-            "attention rows, words and lists, the walk's unit and the routed block's batch",
+            "attention rows, each unit's words, lists and rows, and the routed block's batch, for the \
+             group `place::configure_group` prices before the plan",
         )
     }
+}
+
+/// Set the units a prompt walk runs to groups of `g` (`BLOOMERY_PREFILL_GROUP`), between calls: the units
+/// it lacks are made here. Returns whether it made any.
+///
+/// # Errors
+/// By name: a group outside the lever's range, and units past the plan's prompt reserve.
+pub fn set_prefill_group(m: &mut GlmLoopModel, g: usize) -> Result<bool, GpuError> {
+    let (gpu, _, body) = m.body_parts(WHAT)?;
+    let sh = body.sh;
+    let walk = body.units.set_group(gpu, sh.hidden, g)?;
+    let own = body.prefill.set_group(gpu, &sh, g)?;
+    body.check_prompt_reserve(body.prompt_reserve)?;
+    Ok(walk || own)
 }
 
 /// Feed `ids` to `m` from its position in units and return the greedy token after the last.
@@ -337,10 +387,21 @@ pub fn prompt(m: &mut GlmLoopModel, ids: &[u32]) -> Result<u32, GpuError> {
         .ok_or_else(|| missing("the head's token after the prompt"))
 }
 
-/// Feed `ids` from position `at` in units of up to [`T_MAX`] positions and enqueue the head after the
-/// last: the pass `GpuModel::run_rows` runs, returning whether the head was enqueued (always, on
-/// success). Refused by name before anything runs: no id, and ids past the stores' positions. A unit
-/// waits for its launches and reads the fault word at its end, so a fault ends the call before the next.
+/// A session's prompt call: [`prompt`] over the segments between the call's checkpoints
+/// ([`prompt_marked`]), each segment one residency pass ([`prompt_pass`]), without which a load that
+/// streams its host experts refuses the call.
+///
+/// # Errors
+/// As [`prompt`]'s, and a checkpoint or a residency boundary that failed.
+pub fn prompt_call(m: &mut GlmLoopModel, ids: &[u32]) -> Result<u32, GpuError> {
+    prompt_marked(m, ids, |m, seg| prompt_pass(m, |m| prompt(m, seg)))
+}
+
+/// Feed `ids` from position `at` in units of up to [`T_MAX`] positions, a group of them a walk, and
+/// enqueue the head after the last: the pass `GpuModel::run_rows` runs, returning whether the head was
+/// enqueued (always, on success). Refused by name before anything runs: no id, and ids past the stores'
+/// positions. A group waits for its launches and reads the fault word at its end, so a fault ends the
+/// call before the next.
 pub fn prefill(
     gpu: &Gpu,
     w: &Weights,
@@ -419,13 +480,14 @@ impl BatchAttention for Attention<'_> {
     /// The unit's words. The rows of the last indexer launch past the unit's see no position, so they
     /// score and pick nothing.
     fn stage(&mut self, u: usize, at: u32, m: usize) -> Result<(), GpuError> {
-        if u > 0 || m == 0 || m > T_MAX {
+        let units = self.p.units.len();
+        if u >= units || m == 0 || m > T_MAX {
             return Err(GpuError::shape(
                 WHAT,
-                format!("unit {u} of {m} rows: one unit a walk, of 1 to {T_MAX}"),
+                format!("unit {u} of {m} rows: {units} units a walk, of 1 to {T_MAX} rows"),
             ));
         }
-        let (sh, h, words) = (&self.sh, &mut self.p.host, &mut self.p.words);
+        let (sh, h, words) = (&self.sh, &mut self.p.host, &mut self.p.units[u].words);
         let top_k = sh.top_k as u32;
         for v in [&mut h.seen, &mut h.listed, &mut h.ring_row, &mut h.cs_bits] {
             v.clear();
@@ -452,7 +514,7 @@ impl BatchAttention for Attention<'_> {
         Ok(())
     }
 
-    fn attend(&mut self, k: usize, _u: usize, m: usize, io: UnitRows<'_>) -> Result<(), GpuError> {
+    fn attend(&mut self, k: usize, u: usize, m: usize, io: UnitRows<'_>) -> Result<(), GpuError> {
         let (v, stream) = (self.visits[k], self.gpu.stream());
         let (l, lister) = (v.layer as usize, self.listers[k]);
         let fault = self.gpu.layer_sink(l)?;
@@ -461,25 +523,25 @@ impl BatchAttention for Attention<'_> {
             .gemm
             .enqueue_route_dense(stream, m, &mut self.p.route, table)?;
         if l == self.looped.layers.start {
-            self.enter(v, m, io.x)?;
+            self.enter(v, (u, m), io.x)?;
         }
         let a = &self.layers[l];
         let idx = a.idx.as_ref().filter(|_| v.pass == 0);
         self.project(a, l, idx, m, io.x)?;
         let first = v.pass == 0;
-        self.append(a, l, (first, m), io.pos, fault)?;
+        self.append(a, l, (first, u, m), io.pos, fault)?;
         if let Some(idx) = idx {
-            self.list(idx, l, m, io.pos, fault)?;
+            self.list(idx, l, (u, m), io.pos, fault)?;
             if let Some(taps) = self.taps.as_deref_mut() {
-                let lists = &self.p.lists[self.p.slots.of[l]];
+                let lists = &self.p.units[u].lists[self.p.slots.of[l]];
                 taps.list(stream, (k, m * self.sh.top_k), lists)?;
             }
         }
         if self.joins[k] {
-            self.join(lister, m, io.pos)?;
+            self.join(lister, (u, m), io.pos)?;
         }
-        self.absorb(a, m)?;
-        self.flash(a, l, (first, lister), m, fault)?;
+        self.absorb(a, (u, m))?;
+        self.flash(a, l, (first, lister), (u, m), fault)?;
         self.output(a, l, m)?;
         let cells = m * self.sh.hidden;
         let elem = self.gpu.elem();
@@ -494,7 +556,7 @@ impl BatchAttention for Attention<'_> {
     fn left(
         &mut self,
         k: usize,
-        _u: usize,
+        u: usize,
         m: usize,
         x: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
@@ -505,7 +567,7 @@ impl BatchAttention for Attention<'_> {
         if v.layer as usize + 1 != self.looped.layers.end {
             return Ok(());
         }
-        let Rows { kept, beta, .. } = &self.p.rows;
+        let UnitState { kept, beta, .. } = &self.p.units[u];
         let kept = DampExitArgs {
             x: kept,
             beta,
@@ -529,8 +591,14 @@ impl BatchAttention for Attention<'_> {
 
 impl Attention<'_> {
     /// The rows a walk starts from kept and their damp values made, ahead of the walk's first visit.
-    fn enter(&mut self, v: Visit, m: usize, h: &DeviceBuffer<f32>) -> Result<(), GpuError> {
+    fn enter(
+        &mut self,
+        v: Visit,
+        (u, m): (usize, usize),
+        h: &DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
         let gate = &self.looped.gates[v.pass as usize];
+        let unit = &mut self.p.units[u];
         let args = DampEnterArgs {
             h,
             w: self.w.f32_buf(WHAT, &gate.w)?,
@@ -538,8 +606,8 @@ impl Attention<'_> {
             n: self.sh.hidden,
             m,
             fault: self.gpu.layer_sink(v.layer as usize)?,
-            x: &mut self.p.rows.kept,
-            beta: &mut self.p.rows.beta,
+            x: &mut unit.kept,
+            beta: &mut unit.beta,
         };
         self.looped.damp.enqueue_enter(self.gpu.stream(), args)
     }
@@ -588,11 +656,11 @@ impl Attention<'_> {
         &mut self,
         a: &Layer,
         l: usize,
-        (first, m): (bool, usize),
+        (first, u, m): (bool, usize, usize),
         pos: &DeviceBuffer<u32>,
         fault: FaultSink,
     ) -> Result<(), GpuError> {
-        let (sh, b, words) = (&self.sh, &mut self.p.rows, &self.p.words);
+        let (sh, b, words) = (&self.sh, &mut self.p.rows, &self.p.units[u].words);
         self.k.fused.enqueue_kv_norm_rope_append_rows(
             self.gpu.stream(),
             &b.kv_a,
@@ -616,13 +684,14 @@ impl Attention<'_> {
         &mut self,
         idx: &Idx,
         l: usize,
-        m: usize,
+        (u, m): (usize, usize),
         pos: &DeviceBuffer<u32>,
         fault: FaultSink,
     ) -> Result<(), GpuError> {
         let (stream, sh) = (self.gpu.stream(), self.sh);
         let p = &mut *self.p;
-        let (b, words) = (&mut p.rows, &p.words);
+        let UnitState { words, lists, .. } = &mut p.units[u];
+        let b = &mut p.rows;
         let store = self.stores[l]
             .index
             .as_mut()
@@ -642,7 +711,7 @@ impl Attention<'_> {
                 fault,
             },
         )?;
-        let lists = &mut p.lists[p.slots.of[l]];
+        let lists = &mut lists[p.slots.of[l]];
         let index = sh.idx_heads * sh.idx_d;
         for c0 in (0..m).step_by(IDX_CHUNK) {
             // The indexer reads a token per column, and the projections write a token per row.
@@ -674,30 +743,36 @@ impl Attention<'_> {
     }
 
     /// The second walk's lists: `lister`'s of the first, each joined with its row's window of the ring.
-    fn join(&mut self, lister: usize, m: usize, pos: &DeviceBuffer<u32>) -> Result<(), GpuError> {
+    fn join(
+        &mut self,
+        lister: usize,
+        (u, m): (usize, usize),
+        pos: &DeviceBuffer<u32>,
+    ) -> Result<(), GpuError> {
         let (sh, p) = (&self.sh, &mut *self.p);
+        let unit = &mut p.units[u];
         self.looped.ring.enqueue(
             self.gpu.stream(),
             RingListArgs {
-                list: &p.lists[p.slots.of[lister]],
-                counts: &p.words.listed,
+                list: &unit.lists[p.slots.of[lister]],
+                counts: &unit.words.listed,
                 pos,
                 m,
                 top_k: sh.top_k,
                 window: sh.window,
                 ring: sh.ring,
                 fault: self.gpu.layer_sink(lister)?,
-                out: &mut p.joined,
-                live: &mut p.live,
+                out: &mut unit.joined,
+                live: &mut unit.live,
             },
         )
     }
 
     /// The flash rows: each head's roped tail, then its unrotated values absorbed into the latent.
-    fn absorb(&mut self, a: &Layer, m: usize) -> Result<(), GpuError> {
+    fn absorb(&mut self, a: &Layer, (u, m): (usize, usize)) -> Result<(), GpuError> {
         let (gpu, sh) = (self.gpu, self.sh);
         let stream = gpu.stream();
-        let (b, words) = (&mut self.p.rows, &self.p.words);
+        let (b, words) = (&mut self.p.rows, &self.p.units[u].words);
         let (queries, row) = (sh.heads * sh.head_k, sh.latent + sh.rope);
         let vectors = (queries / sh.rope) as u32;
         gpu.elem()
@@ -746,17 +821,18 @@ impl Attention<'_> {
         a: &Layer,
         l: usize,
         (first, lister): (bool, usize),
-        m: usize,
+        (u, m): (usize, usize),
         fault: FaultSink,
     ) -> Result<(), GpuError> {
         let (gpu, sh) = (self.gpu, self.sh);
         let stream = gpu.stream();
         let p = &mut *self.p;
-        let b = &mut p.rows;
+        let (b, unit) = (&mut p.rows, &p.units[u]);
         let (lists, counts, stride) = if first {
-            (&p.lists[p.slots.of[lister]], &p.words.listed, sh.top_k)
+            let lists = &unit.lists[p.slots.of[lister]];
+            (lists, &unit.words.listed, sh.top_k)
         } else {
-            (&p.joined, &p.live, sh.joined())
+            (&unit.joined, &unit.live, sh.joined())
         };
         let q_row = sh.heads * (sh.latent + sh.rope);
         let values = sh.heads * sh.head_v;

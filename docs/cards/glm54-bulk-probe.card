@@ -1,0 +1,22 @@
+# glm54-bulk-probe: GLM-5.4's prompt with whole layers of experts sent to the card, a layer ahead of the walk, no slot left to the host.
+# One RTX 5090, ctx 20480, GLM-5.4-IQ2_XXS-Q3_K (11.9 MB an expert, 75 routed layers, 103 routed visits a walk, 8 of 256 a row).
+# [measured, glm54-prompt, glm54-prompt-kern, glm54-prompt-ring] the common stream: 41 s at 2 units a walk, 31 s at 8 units and a half of
+# 128; the lane 24.5 GB/s, 0.486 ms an expert; the card's kernels 9.2 s for 2.05 M of the 3.4 M picks, 1.1 us a pick.
+# [derived] per walk of 4,096 rows, each resource alone:
+#   link  103 visits x ~245 experts (the lent seats' too) x 0.486 ms = 12.2 s, 300 GB
+#   card  9.2 s + the other 1.35 M picks x 1.1 us = 10.7 s
+#   DRAM  the page cache read, the staging written, the copy read: 900 to 1,200 GB at ~130 GB/s = 7 to 9 s
+#   host  no pick; the fill threads 300 GB at 8 to 10 GB/s a thread = 5 to 6 s on six; the enqueue under 1 s
+# The link and the card overlap (the copies run a layer ahead over two segments), so the wall is the link's 12.2 s, the visits whose
+# card time passes their copies (the indexer's), and the seats' way back 0.3 s: 13 to 17 s.
+# 16,414 ids: four walks of 8 units, 49 s of link and 44 s of card: 50 to 60 s; two walks of 16 units and a short tail, card-bound: 46 to 54 s.
+kind: profile
+question: does a prompt whose host experts all cross the link a layer ahead of the walk run under 20 s at 4K?
+term: wall (timings.prompt_ms) of a 4,126-id prompt no request before it shares, BLOOMERY_BULK_PROMPT=on, 8 units a walk, RTX 5090, ctx 20480
+unit: s
+predict: 13..17
+condition: one lease, the 5090 alone, tools/ref/fixture-serve.py, a server an arm; the 16,384-id prompt beside it, the common stream at 2
+  units as the arm to read ids against; then one 4,126-id prompt under nsys for the lane's, the card's and the staging's seconds
+decide-in: build the family's bulk prompt (loan, threshold, gates) on this owner
+decide-below: the same, and price a third segment or a longer chunk for 16K first
+decide-above: over 22 s stop and name the term from the nsys run: the lane under 24 GB/s, the card past 11 s, or the two not overlapping

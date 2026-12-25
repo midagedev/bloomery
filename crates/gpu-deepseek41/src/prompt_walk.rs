@@ -52,6 +52,8 @@ use std::time::{Duration, Instant};
 
 use bloomery_gpu::head::{Head, LogitMap};
 use bloomery_gpu::host::BatchLeg;
+use bloomery_gpu::host::bulk::BulkStats;
+use bloomery_gpu::host::bulk_layers::{BulkCall, BulkLayers};
 use bloomery_gpu::host::costs::ExpertShape;
 use bloomery_gpu::host::prompt_stream::PromptStream;
 use bloomery_gpu::host::run::HostRun;
@@ -400,6 +402,29 @@ pub struct BatchBufs {
     ring_cap: Option<u64>,
     /// The media rows of the next call ([`BatchBufs::set_media`]); the call takes them.
     media: Option<CallMedia>,
+    /// Whole layers of experts streamed under a walk of [`BatchBufs::bulk_least`] ids or more.
+    bulk: Option<Bulk>,
+}
+
+/// The long calls' whole-layer streaming ([`BulkLayers`]).
+struct Bulk {
+    layers: BulkLayers,
+    /// The fewest ids of a walk worth a walk of whole-layer copies, by the stream mode that would run it.
+    least: fn(XMode) -> usize,
+    /// What the calls since the last reading took ([`BatchBufs::take_bulk`]).
+    took: BulkTook,
+}
+
+/// The ids walked under whole-layer copies, the host's walls of those calls (until the first copy was
+/// asked for, over the walks, and until the lent slots' way back was asked for) and what the copy lane
+/// did for them, the way back with it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BulkTook {
+    pub ids: usize,
+    pub open: Duration,
+    pub walk: Duration,
+    pub back: Duration,
+    pub lane: BulkStats,
 }
 
 impl BatchBufs {
@@ -433,6 +458,7 @@ impl BatchBufs {
             softcap: None,
             ring_cap: None,
             media: None,
+            bulk: None,
         };
         if buffers.bytes() != expected {
             return Err(GpuError::shape(
@@ -441,6 +467,47 @@ impl BatchBufs {
             ));
         }
         Ok(buffers)
+    }
+
+    /// Walks of `least` ids or more, asked with the stream mode of the call, stream whole layers of experts
+    /// through `layers`.
+    pub fn set_bulk(&mut self, layers: BulkLayers, least: fn(XMode) -> usize) {
+        self.bulk = Some(Bulk {
+            layers,
+            least,
+            took: BulkTook::default(),
+        });
+    }
+
+    /// The fewest ids of a walk that streams whole layers under the stream mode that stands; `None` where
+    /// none is armed.
+    #[must_use]
+    pub fn bulk_least(&self) -> Option<usize> {
+        let least = self.bulk.as_ref()?.least;
+        Some(least(self.stream.mode()))
+    }
+
+    /// Wait until the slots the last bulk call lent hold their experts again
+    /// ([`BulkLayers::settle`]): what a family with bulk calls answers
+    /// [`bloomery_gpu::host::served::TierBody::residency_ready`] with.
+    pub fn settle_bulk(&mut self) -> Result<(), GpuError> {
+        match &mut self.bulk {
+            Some(b) => b.layers.settle(),
+            None => Ok(()),
+        }
+    }
+
+    /// The bulk owner, for a gate that reads the slots it lent ([`BulkLayers::card_digests`]).
+    pub fn bulk_mut(&mut self) -> Option<&mut BulkLayers> {
+        self.bulk.as_mut().map(|b| &mut b.layers)
+    }
+
+    /// What the bulk calls since the last reading took; `None` where none is armed.
+    pub fn take_bulk(&mut self) -> Option<BulkTook> {
+        self.bulk.as_mut().map(|b| BulkTook {
+            lane: b.layers.take_stats(),
+            ..std::mem::take(&mut b.took)
+        })
     }
 
     /// What the next prompt calls move (`BLOOMERY_XSTREAM`), behind the guards every family shares
@@ -670,7 +737,25 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
         if let Some(m) = &media {
             m.check_call(from, to, self.embd)?;
         }
+        // Read once, at the call's start, whichever way it goes: a call at position 0 clears the heat of
+        // the sequence before it.
         let history = self.hybrid.call_history(from);
+        let mut done = 0;
+        if media.is_none()
+            && let Some(least) = self.bufs.bulk_least()
+            && ids.len() >= least
+            && let Some(mut b) = self.bufs.bulk.take()
+        {
+            let ran = self.bulk_call((&mut b, least), ids, (from, to), &mut *entering);
+            self.bufs.bulk = Some(b);
+            done = ran?;
+            *at = from + done as u32;
+            if done == ids.len() {
+                return Ok(true);
+            }
+        }
+        // What is left is shorter than a bulk walk, the whole call where none ran.
+        let (ids, from) = (&ids[done..], from + done as u32);
         heat_call(
             self,
             history,
@@ -683,6 +768,62 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
         }
         *at = (*at).max(to);
         Ok(true)
+    }
+
+    /// The call's groups of `least` ids or more from its first, with every routed slot on the
+    /// card ([`BulkLayers`]): the ids they took, fewer than the call's where a short group is left.
+    fn bulk_call(
+        &mut self,
+        (b, least): (&mut Bulk, usize),
+        ids: &[u32],
+        (from, to): (u32, u32),
+        entering: &mut dyn Entering,
+    ) -> Result<usize, GpuError> {
+        let units = call_batches(from, to, &[to], self.bufs.t_max);
+        let mut groups = call_groups(&units, from, to, self.bufs.group);
+        let long = groups.iter().take_while(|g| g.ids.len() >= least);
+        groups.truncate(long.count());
+        let done = groups.last().map_or(0, |g| g.ids.end);
+        if done == 0 {
+            return Ok(0);
+        }
+        let stream = self.gpu.stream();
+        let machine = self.hybrid.swap().ok_or(GpuError::State {
+            what: WHAT,
+            missing: "the residency machine whose slots a bulk call borrows",
+        })?;
+        let walk: Vec<usize> = (0..self.layers)
+            .filter(|&k| self.attention.ffn(k) == FfnKind::Moe)
+            .map(|k| self.attention.stored(k))
+            .collect();
+        let visits = walk.repeat(groups.len());
+        let t0 = Instant::now();
+        let ffn = &*self.ffn;
+        let slots = self.hybrid.slots();
+        let mut call = b
+            .layers
+            .open(machine, slots, stream, visits, |l| ffn.n_card(l))?;
+        let opened = t0.elapsed();
+        let mut ran = Ok(());
+        for gr in groups {
+            let bulk = Some((&mut b.layers, &mut call));
+            let runs = &units[gr.units];
+            ran = self.enqueue_group(&ids[gr.ids], runs, gr.last, (&mut None, entering), bulk);
+            if ran.is_err() {
+                break;
+            }
+        }
+        let walked = t0.elapsed();
+        b.layers.close(self.gpu, call, ran)?;
+        // The rest of the call reads the card's slots with no pass boundary before it.
+        if done < ids.len() {
+            b.layers.settle()?;
+        }
+        b.took.ids += done;
+        b.took.open += opened;
+        b.took.walk += walked - opened;
+        b.took.back += t0.elapsed() - walked;
+        Ok(done)
     }
 
     /// Open the call's streaming over `n` ids ending at `end` ([`PromptStream::begin`]), returning to
@@ -724,7 +865,7 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
         let units = call_batches(from, to, &[to], self.bufs.t_max);
         for gr in call_groups(&units, from, to, self.bufs.group) {
             let runs = &units[gr.units];
-            self.enqueue_group(&ids[gr.ids], runs, gr.last, (media, &mut *entering))?;
+            self.enqueue_group(&ids[gr.ids], runs, gr.last, (media, &mut *entering), None)?;
         }
         Ok(())
     }
@@ -737,6 +878,7 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
         runs: &[Range<u32>],
         last: bool,
         (media, entering): (&mut Option<CallMedia>, &mut dyn Entering),
+        bulk: Option<(&mut BulkLayers, &mut BulkCall)>,
     ) -> Result<(), GpuError> {
         let Batch {
             gpu,
@@ -831,6 +973,15 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
             softcap: bufs.softcap,
             entering: &mut *entering,
         };
+        if let Some(bulk) = bulk {
+            walk.bulk(layers, bulk)?;
+            walk.entered_last(layers)?;
+            if last {
+                walk.head(head)?;
+            }
+            read_fault(WHAT, gpu, hybrid, last)?;
+            return entering.done(stream);
+        }
         let o = Overlap {
             units: g,
             cols: ts.iter().copied().max().unwrap_or(1),
@@ -901,6 +1052,48 @@ struct Walk<'a, R: RouterEntry, A: BatchAttention> {
 }
 
 impl<R: RouterEntry, A: BatchAttention> Walk<'_, R, A> {
+    /// The group through every layer with no host leg: a routed layer's experts are the card's kept
+    /// slots and the layer's copies, which land under the attention of the layer.
+    fn bulk(
+        &mut self,
+        layers: usize,
+        (b, call): (&mut BulkLayers, &mut BulkCall),
+    ) -> Result<(), GpuError> {
+        let (gw, stream) = ((self.gpu, self.w), self.gpu.stream());
+        for k in 0..layers {
+            let l = self.stored[k];
+            let routed = self.attention.ffn(k) == FfnKind::Moe;
+            let mut ring = None;
+            for u in 0..self.ts.len() {
+                let t = self.ts[u];
+                self.entering.enter(stream, k, u, (&*self.units[u].x, t))?;
+                let rows = self.units[u].rows();
+                self.attention.attend(k, u, t, rows)?;
+                let unit = &mut self.units[u];
+                if routed {
+                    self.ffn.front_rows(gw, (l, t), &*unit.x1)?;
+                    if let Some(ids) = self.ffn.batch_route_ids() {
+                        self.attention.routed(k, t, ids)?;
+                    }
+                    self.ffn.shared_rows(gw, (l, t), &*unit.x1)?;
+                    if ring.is_none() {
+                        ring = Some(b.land(call, stream, l)?);
+                    }
+                    self.ffn.card_rows(gw, (l, t), (&[], ring.as_ref()))?;
+                    self.ffn.back_card_rows(self.gpu, (l, t), &mut *unit.x)?;
+                } else {
+                    let (x1, x) = (&*unit.x1, &mut *unit.x);
+                    self.ffn.dense_rows(gw, (l, t), (x1, x))?;
+                }
+                self.leave(k, u)?;
+            }
+            if routed {
+                b.read(call, stream)?;
+            }
+        }
+        Ok(())
+    }
+
     /// After the last layer: the last unit's last row into the head's input, and the head, with the
     /// family's softcap between its projection and its argmax when the family set one.
     fn head(&mut self, head: &mut Head) -> Result<(), GpuError> {

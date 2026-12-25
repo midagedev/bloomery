@@ -103,6 +103,7 @@
 pub mod arena_leg;
 pub mod batch;
 pub mod bulk;
+pub mod bulk_layers;
 pub mod bulk_share;
 pub mod census;
 pub mod costs;

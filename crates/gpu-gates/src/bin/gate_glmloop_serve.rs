@@ -35,11 +35,12 @@
 //! by position; this one lies past it. A prompt of [`DEEP`] ids that shares its first [`DEEP_LED`] with
 //! the slot, as a chat's later turn does, runs one call from there, and it and its reply leave the ring
 //! without the rows a request that shares [`DEEP_SHARED`] of them reads next. So that request keeps the
-//! call's checkpoint at its last unit's start, [`DEEP_KEPT`], and its tokens' probabilities are the
+//! call's checkpoint at its tail's start, [`DEEP_KEPT`], and feeds again no more than the call's last
+//! [`CHECKPOINT_TAIL`] ids and the one stepped after them, and its tokens' probabilities are the
 //! ones the same request writes with the cache off, value for value: from nine rows up a unit's bits do
 //! not depend on where it is cut. FAIL-first: a checkpoint put back without its rows keeps the same
 //! count and writes other probabilities; a sequence of the common budget alone has no slot for that
-//! start and keeps [`DEEP_LED`].
+//! start and keeps [`DEEP_LED`]; a checkpoint at the last unit's start keeps 479 ids fewer.
 //!
 //! `requests_move_experts`: a server of its own with `BLOOMERY_RESIDENCY` unset, on a card budget that
 //! leaves about half of a small file's experts to the host. It resolves the serving word; a second turn
@@ -48,6 +49,22 @@
 //! over the requests flips landed (`BLOOMERY_STEP_STATS`'s `residency pass` records). It compares no ids:
 //! a value depends on which leg summed it. FAIL-first: a server under `BLOOMERY_RESIDENCY=off` resolves
 //! no serving word and lands none.
+//!
+//! `a_plan_without_bulk_keeps_no_room_for_it`: on a card budget that leaves half the experts to the host, too
+//! few to lend a long prompt its segments, a plan with every lever unset holds as many experts as one with
+//! the bulk prompt, its walk's units and the expert stream off, and says why on one line. FAIL-first: a seat
+//! that keeps the walk's units there.
+//!
+//! `long_prompts_stream_whole_layers`: a server at the serving defaults on a card budget that leaves about a
+//! sixth of the experts to the host, so that a long walk borrows most of the card's slots. A prompt whose
+//! walk is an id under the least length ([`bloomery_gpu_glmloop::bulk_least`]) copies nothing and one an id
+//! longer streams whole layers (`stat bulk`), all of its ids but the [`CHECKPOINT_TAIL`] past its last
+//! checkpoint, at the units a walk of such a load; so does a second turn, from the prefix the slot kept; a request whose client leaves while its prompt runs makes no answer, and the
+//! request after it has the same prompt. Each answer's logprobs, all of them decoded after the slots came
+//! back, are within [`BULK_APART`] of a server's that holds every expert on the card and runs no such walk,
+//! and flips land after the first loan. FAIL-first: steps that do not wait for the lent slots' experts, a
+//! long walk that takes its positions from 0, a least length an id off either way, a loan never given back,
+//! a server that does not see its client leave, and residency boundaries that end at the first loan.
 
 #[cfg(all(feature = "deepseek41", feature = "glmloop"))]
 fn main() -> std::process::ExitCode {
@@ -72,14 +89,17 @@ mod serve_gate;
 mod gate {
     use std::io::{BufRead, BufReader, Write};
     use std::path::Path;
-    use std::process::{Command, Stdio};
-    use std::time::Duration;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
 
+    use bloomery_gpu::host::xstream::XMode;
     use bloomery_gpu_gates::serve_client::{
         ChatReply, SeatGate, Served, check, completion, curl, file_template, json_of, metric,
         repeated_ids, residency_lever_resolved, scripted_call, server_log, tokenized,
     };
     use bloomery_gpu_gates::{GateError, record, ref_model_path, tier};
+    use bloomery_gpu_glmloop::rings::CHECKPOINT_TAIL;
+    use bloomery_gpu_glmloop::{WALK_UNITS, bulk_least};
     use gguf::Split;
     use model::arch::glm_loop::place::PlanInputs;
     use serde_json::{Value, json};
@@ -124,20 +144,38 @@ mod gate {
     const DEEP_LED: usize = 16;
     /// The deep cut's first prompt: past them three units of 512 less one, the last id stepped.
     const DEEP: usize = DEEP_LED + 1536;
-    /// The start of that call's last unit, the checkpoint the cut returns to.
-    const DEEP_KEPT: usize = DEEP_LED + 1024;
+    /// The start of that call's tail, the checkpoint the cut returns to.
+    const DEEP_KEPT: usize = DEEP - 1 - CHECKPOINT_TAIL as usize;
     /// The ids the second request shares with the first: past the checkpoint, and short of the ring's
     /// reach (512 positions below the highest written) once [`DEEP_REPLY_LEAST`] tokens are written.
     const DEEP_SHARED: usize = DEEP_KEPT + 6;
     /// The first request's reply, and the least of it the cut needs.
-    const DEEP_REPLY: usize = 160;
-    const DEEP_REPLY_LEAST: usize = 16;
+    const DEEP_REPLY: usize = 560;
+    const DEEP_REPLY_LEAST: usize = 512;
     /// What the second request adds to the shared ids, and the tokens it makes.
     const DEEP_TAIL: usize = 64;
     const DEEP_TOKENS: usize = 16;
     /// The tokens the hung-up stream asks, and the event its client leaves at.
     const HUNG_ASKED: usize = 1024;
     const HUNG_AT: usize = 8;
+
+    /// The rows of the shortest walk that streams whole layers where the host is the other path.
+    const BULK_LEAST: usize = bulk_least(XMode::Off);
+    /// The ids of a prompt past its first walk: its tail, and the last one, stepped.
+    const BULK_REST: usize = CHECKPOINT_TAIL as usize + 1;
+    /// The positions of the bulk clause's servers: a prompt and a second turn, a long walk each.
+    const BULK_CTX: usize = 3 * BULK_LEAST + 1024;
+    /// The start of the line a plan prints where its card experts cannot lend the segments.
+    const PLANNED_WITHOUT: &str = "bulk prompt: planned without its walk of 8 units:";
+    /// The tokens each of its answers makes.
+    const BULK_TOKENS: usize = 24;
+    /// The share of the card's experts its budget leaves to the host, one in so many: near the most that
+    /// leaves the card two layers' room to lend, so that the host has experts for the residency to move.
+    const BULK_HOST_SHARE: u64 = 6;
+    /// The largest difference of a logprob between its two servers, which sum the experts by other
+    /// kernels. PIN(2026-12-25): the most of 31 answers read 0.0025, and one whose walk took its positions
+    /// from 0 read 0.1007.
+    const BULK_APART: f64 = 5e-3;
     const DEEP_TEXT: &str = "A ship left the harbour at dawn with a cargo of salt and copper.";
     const DEEP_OTHER: &str = "Seven quiet lamps burned above the empty station platform.";
 
@@ -193,6 +231,50 @@ mod gate {
         }
     }
 
+    /// Two answers of [`probed`] to one prompt.
+    struct Apart {
+        /// The first answer's ids, and the second as [`reply`] reads it.
+        ids: Vec<u32>,
+        want: ChatReply,
+        /// The largest difference of a logprob both name, up to the first id that differs.
+        logprob: f64,
+    }
+
+    impl Apart {
+        fn of(a: &Value, b: &Value) -> Result<Apart, GateError> {
+            let (a, b) = (named(a)?, named(b)?);
+            let (ids, want) = (reply(&a).ids, reply(&b));
+            let agree = ids
+                .iter()
+                .zip(&want.ids)
+                .take_while(|(x, y)| x == y)
+                .count();
+            let logprob = a
+                .iter()
+                .zip(&b)
+                .take(agree + 1)
+                .flat_map(|(a, b)| {
+                    a.iter().filter_map(|(id, x)| {
+                        b.iter()
+                            .find(|(other, _)| other == id)
+                            .map(|(_, y)| (x - y).abs())
+                    })
+                })
+                .fold(0.0, f64::max);
+            Ok(Apart { ids, want, logprob })
+        }
+
+        /// [`ChatReply::follows`] of the first answer in the second, each of whose two best moves by at
+        /// most `band`.
+        fn follows(&self, band: f64) -> (usize, Option<f64>, bool) {
+            self.want.follows(&self.ids, self.ids.len(), 2.0 * band)
+        }
+
+        fn within(&self, band: f64) -> bool {
+            !self.ids.is_empty() && self.follows(band).2 && self.logprob <= band
+        }
+    }
+
     /// `stepped_rows_answer_as_a_unit` (the module's doc) on the running server.
     fn stepped_rows(url: &dyn Fn(&str) -> String, dir: &Path) -> Result<bool, GateError> {
         let first = tokenized(url, STEPPED_TEXT)?;
@@ -210,21 +292,9 @@ mod gate {
         // The reply's ids but the last, which the next request feeds.
         let wrote = said_ids.len().saturating_sub(1) as u64;
         let judged = matches!(tier::Tier::from_env()?, tier::Tier::Fixture);
-        let (live_best, cold_best) = (named(&live)?, named(&cold)?);
-        let (live_ids, cold_reply) = (reply(&live_best).ids, reply(&cold_best));
-        let (agree, gap, held) = cold_reply.follows(&live_ids, live_ids.len(), 2.0 * APART_CUT);
-        let apart = live_best
-            .iter()
-            .zip(&cold_best)
-            .take(agree + 1)
-            .flat_map(|(a, b)| {
-                a.iter().filter_map(|(id, x)| {
-                    b.iter()
-                        .find(|(other, _)| other == id)
-                        .map(|(_, y)| (x - y).abs())
-                })
-            })
-            .fold(0.0, f64::max);
+        let read = Apart::of(&live, &cold)?;
+        let (agree, gap, held) = read.follows(APART_CUT);
+        let apart = read.logprob;
         let band = if judged {
             format!("judged: under twice {APART_CUT}, at most {APART_CUT}")
         } else {
@@ -236,10 +306,10 @@ mod gate {
              empty slot's gap to the live slot's id {gap:?}; logprobs apart by {apart:.4} ({band})",
             second.len(),
             kept(&cold),
-            live_ids.len(),
+            read.ids.len(),
         );
         let rows = stepped > 0 && stepped == wrote && kept(&cold) == Some(0);
-        Ok(rows && !live_ids.is_empty() && (!judged || held && apart <= APART_CUT))
+        Ok(rows && !read.ids.is_empty() && (!judged || held && apart <= APART_CUT))
     }
 
     /// The deep cut's two requests, the slot holding [`STEPPED_TEXT`]'s prompt: the first's answer,
@@ -294,8 +364,8 @@ mod gate {
             && same)
     }
 
-    /// A streamed `/completion` of `ids` whose client hangs up at its [`HUNG_AT`]th token.
-    fn hung_up(url: &dyn Fn(&str) -> String, ids: &[u32]) -> Result<(), GateError> {
+    /// The client of a streamed `/completion` of `ids`, [`HUNG_ASKED`] tokens.
+    fn streaming(url: &dyn Fn(&str) -> String, ids: &[u32]) -> Result<Child, GateError> {
         let body = json!({
             "prompt": ids, "n_predict": HUNG_ASKED, "temperature": 0, "ignore_eos": true,
             "stream": true, "cache_prompt": true,
@@ -309,7 +379,24 @@ mod gate {
             .spawn()?;
         let mut stdin = client.stdin.take().ok_or("curl: no stdin")?;
         stdin.write_all(body.to_string().as_bytes())?;
-        drop(stdin);
+        Ok(client)
+    }
+
+    /// Waits until the server runs `n` requests.
+    fn until_running(url: &dyn Fn(&str) -> String, n: f64) -> Result<(), GateError> {
+        let asked = Instant::now();
+        while metric(url, "requests_processing")? != Some(n) {
+            if asked.elapsed() > Duration::from_secs(60) {
+                return Err(format!("the server never ran {n} requests").into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+
+    /// A [`streaming`] client that hangs up at its [`HUNG_AT`]th token.
+    fn hung_up(url: &dyn Fn(&str) -> String, ids: &[u32]) -> Result<(), GateError> {
+        let mut client = streaming(url, ids)?;
         let stdout = client.stdout.take().ok_or("curl: no stdout")?;
         let mut events = 0;
         for line in BufReader::new(stdout).lines() {
@@ -326,21 +413,41 @@ mod gate {
         Ok(())
     }
 
-    /// The card budget that leaves about half of the card's experts to the host, `None` where the
-    /// plan already leaves the host some: the bytes the plan takes of the card less half its experts'.
-    fn split_budget(seat: &SeatGate, dir: &Path, file: &Path) -> Result<Option<String>, GateError> {
-        let ctx = CTX.to_string();
-        let unset = [
-            (bloomery_levers::CARD_BUDGET, None),
-            (bloomery_levers::RESIDENCY, None),
-        ];
-        let at = (dir, "residency-plan");
-        let (status, log, text) = seat.plan_under(at, file, &["--ctx", &ctx], &unset)?;
-        if !status.success() {
-            return Err("the plan of the residency clause failed".into());
-        }
-        let plan = log.one(&record::PLAN)?;
-        if plan.u64("host_experts")? > 0 {
+    /// The card budget that leaves about one in `share` of the card's experts to the host at `ctx`
+    /// positions, `None` where the plan already leaves the host some. A budget keeps room of its own
+    /// beside the experts, so the bytes the free plan takes less the share are a first guess: a plan under it
+    /// says how many experts it is off. A plan that cannot lend a long prompt its segments gives its walk's
+    /// reserve back; one with the walk's `units` set keeps it, and its budget is one that lends them.
+    fn split_budget(
+        seat: &SeatGate,
+        dir: &Path,
+        file: &Path,
+        (ctx, share): (u64, u64),
+        units: Option<usize>,
+    ) -> Result<Option<String>, GateError> {
+        let ctx = ctx.to_string();
+        let units = units.map(|n| n.to_string());
+        let planned = |budget: Option<&str>| -> Result<(u64, u64, u64, String), GateError> {
+            let levers = [
+                (bloomery_levers::CARD_BUDGET, budget),
+                (bloomery_levers::RESIDENCY, None),
+                (bloomery_levers::PREFILL_GROUP, units.as_deref()),
+            ];
+            let at = (dir, "residency-plan");
+            let (status, log, text) = seat.plan_under(at, file, &["--ctx", &ctx], &levers)?;
+            if !status.success() {
+                return Err(format!("the plan under a card budget of {budget:?} failed").into());
+            }
+            let plan = log.one(&record::PLAN)?;
+            Ok((
+                plan.u64("card_experts")?,
+                plan.u64("host_experts")?,
+                plan.u64("card_expert_bytes")?,
+                text,
+            ))
+        };
+        let (all, host, bytes, text) = planned(None)?;
+        if host > 0 {
             return Ok(None);
         }
         let takes = text
@@ -353,9 +460,43 @@ mod gate {
             })
             .and_then(|(cards, _)| cards.rsplit_once(':')?.1.parse::<u64>().ok())
             .ok_or("the plan prints no card bytes")?;
-        Ok(Some(
-            (takes - plan.u64("card_expert_bytes")? / 2).to_string(),
-        ))
+        let guess = takes - bytes / share;
+        let want = all - all / share;
+        let (got, ..) = planned(Some(&guess.to_string()))?;
+        let budget = (guess + want * (bytes / all) - got * (bytes / all)).to_string();
+        let (got, host, ..) = planned(Some(&budget))?;
+        println!(
+            "a card budget of {budget} B: {got} experts on the card (want {want}), {host} on the host"
+        );
+        if host == 0 {
+            return Err(format!("a budget of {budget} B leaves the host no expert").into());
+        }
+        Ok(Some(budget))
+    }
+
+    /// A server of the seat on `file` at `ctx` positions with `levers` set or, at `None`, not set, its
+    /// logs in `d`, and the address it listens on.
+    fn start(
+        seat: &SeatGate,
+        d: &Path,
+        file: &Path,
+        ctx: u64,
+        levers: &[(&str, Option<&str>)],
+    ) -> Result<(Served, String), GateError> {
+        std::fs::create_dir_all(d)?;
+        let (mut cmd, mut args) = seat.command(file)?;
+        for &(lever, value) in levers {
+            match value {
+                Some(v) => cmd.env(lever, v),
+                None => cmd.env_remove(lever),
+            };
+        }
+        args.extend(["--port", "0", "--ctx"].map(str::to_owned));
+        args.push(ctx.to_string());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut server = Served::spawn_cmd(cmd, &args, d)?;
+        let addr = server.address(&d.join("server.err"), 1000, Duration::from_secs(1))?;
+        Ok((server, addr))
     }
 
     /// `requests_move_experts` (the module's doc).
@@ -364,22 +505,15 @@ mod gate {
             model: c.model,
             kinds: c.kinds,
         };
-        let budget = split_budget(&seat, dir, file)?;
+        let budget = split_budget(&seat, dir, file, (CTX, 2), None)?;
         let d = dir.join("residency");
-        std::fs::create_dir_all(&d)?;
-        let (mut cmd, mut args) = seat.command(file)?;
-        cmd.env_remove(bloomery_levers::RESIDENCY)
-            .env(bloomery_levers::STEP_STATS, "1");
-        match &budget {
-            Some(bytes) => cmd.env(bloomery_levers::CARD_BUDGET, bytes),
-            None => cmd.env_remove(bloomery_levers::CARD_BUDGET),
-        };
-        args.extend(["--port", "0", "--ctx"].map(str::to_owned));
-        args.push(CTX.to_string());
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut server = Served::spawn_cmd(cmd, &args, &d)?;
+        let levers = [
+            (bloomery_levers::RESIDENCY, None),
+            (bloomery_levers::CARD_BUDGET, budget.as_deref()),
+            (bloomery_levers::STEP_STATS, Some("1")),
+        ];
+        let (mut server, addr) = start(&seat, &d, file, CTX, &levers)?;
         let err = d.join("server.err");
-        let addr = server.address(&err, 1000, Duration::from_secs(1))?;
         let url = |p: &str| format!("http://{addr}{p}");
         let log = server_log(&err, c.kinds)?;
         let word = match log.first(&record::RESIDENCY_LEVER)? {
@@ -426,6 +560,158 @@ mod gate {
             && wrote > 0
             && ran < HUNG_ASKED as f64
             && health == 200
+            && landed > 0)
+    }
+
+    /// `a_plan_without_bulk_keeps_no_room_for_it` (the module's doc).
+    fn plans_without_bulk(
+        c: &serve_gate::Clauses,
+        dir: &Path,
+        file: &Path,
+    ) -> Result<bool, GateError> {
+        let seat = SeatGate {
+            model: c.model,
+            kinds: c.kinds,
+        };
+        let budget = split_budget(&seat, dir, file, (CTX, 2), None)?;
+        let ctx = CTX.to_string();
+        let planned = |name: &str, off: bool| -> Result<(u64, bool), GateError> {
+            let word = |w| off.then_some(w);
+            let levers = [
+                (bloomery_levers::RESIDENCY, None),
+                (bloomery_levers::CARD_BUDGET, budget.as_deref()),
+                (bloomery_levers::BULK_PROMPT, word("off")),
+                (bloomery_levers::PREFILL_GROUP, word("1")),
+                (bloomery_levers::XSTREAM, word("off")),
+            ];
+            let (status, log, text) =
+                seat.plan_under((dir, name), file, &["--ctx", &ctx], &levers)?;
+            if !status.success() {
+                return Err(format!("the plan {name} failed").into());
+            }
+            let experts = log.one(&record::PLAN)?.u64("card_experts")?;
+            let says = |l: &str| l.starts_with(PLANNED_WITHOUT) && l.contains("card experts");
+            Ok((experts, text.lines().filter(|l| says(l)).count() == 1))
+        };
+        let (unset, told) = planned("bulk-unset", false)?;
+        let (without, silent) = planned("bulk-none", true)?;
+        println!(
+            "half the experts on the card (budget {budget:?}): {unset} with every lever unset (told why: \
+             {told}), {without} with the bulk prompt, its walk and the ring off (told: {silent})"
+        );
+        Ok(unset == without && told && !silent)
+    }
+
+    /// `long_prompts_stream_whole_layers` (the module's doc).
+    fn long_prompts(c: &serve_gate::Clauses, dir: &Path, file: &Path) -> Result<bool, GateError> {
+        let seat = SeatGate {
+            model: c.model,
+            kinds: c.kinds,
+        };
+        let ctx = BULK_CTX as u64;
+        let dir = dir.join("bulk");
+        std::fs::create_dir_all(&dir)?;
+        let budget = split_budget(&seat, &dir, file, (ctx, BULK_HOST_SHARE), Some(WALK_UNITS))?;
+        let levers = [
+            (bloomery_levers::RESIDENCY, None),
+            (bloomery_levers::BULK_PROMPT, None),
+            (bloomery_levers::PREFILL_GROUP, None),
+            (bloomery_levers::XSTREAM, None),
+            (bloomery_levers::CARD_BUDGET, budget.as_deref()),
+            (bloomery_levers::STEP_STATS, Some("1")),
+        ];
+        let d = dir.join("served");
+        let (mut server, addr) = start(&seat, &d, file, ctx, &levers)?;
+        let url = |p: &str| format!("http://{addr}{p}");
+        let ask =
+            |name: &str, ids: &[u32], cache| probed(&url, &d, name, (ids, BULK_TOKENS, cache));
+        let long = BULK_LEAST + BULK_REST;
+
+        let mut turn = repeated_ids(&url, DEEP_TEXT, long)?;
+        let mut asked = vec![("first", turn.clone())];
+        let first = ask("first", &turn, true)?;
+        turn.extend(reply(&named(&first)?).ids);
+        let held = turn.len() as u64 - 1;
+        turn.extend(repeated_ids(&url, DEEP_OTHER, long - 1)?);
+        let second = ask("second", &turn, true)?;
+        asked.push(("second", turn));
+        let under = repeated_ids(&url, STEPPED_ASK, long - 1)?;
+        let short = ask("under", &under, false)?;
+        asked.push(("under", under));
+
+        // The client leaves as soon as the server runs its request, whose prompt takes longer.
+        let left = repeated_ids(&url, STEPPED_TEXT, long)?;
+        let made = || metric(&url, "tokens_predicted_total");
+        let before = made()?.ok_or("/metrics carries no tokens_predicted_total")?;
+        let mut client = streaming(&url, &left)?;
+        until_running(&url, 1.0)?;
+        client.kill()?;
+        client.wait()?;
+        until_running(&url, 0.0)?;
+        let ran = made()?.unwrap_or(f64::NAN) - before;
+        let after = ask("after", &left, true)?;
+        asked.push(("after", left));
+        server.stop()?;
+
+        let log = server_log(&d.join("server.err"), c.kinds)?;
+        let group = log.one(&record::LOAD_HYBRID)?.u64("group")?;
+        let bulks = log.all(&record::STAT_BULK)?;
+        let walked = bulks
+            .iter()
+            .map(|b| b.u64("ids"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let lent = bulks.iter().zip(&walked).find(|(_, ids)| **ids > 0);
+        let mut landed = 0;
+        for pass in log.all(&record::RESIDENCY_PASS)? {
+            if lent.is_some_and(|(b, _)| pass.at() > b.at()) {
+                landed += pass.u64("landed")?;
+            }
+        }
+
+        // The same prompts of a server that holds every expert, none of them with the cache.
+        let d = dir.join("whole");
+        let levers = [
+            (bloomery_levers::RESIDENCY, Some("off")),
+            (bloomery_levers::BULK_PROMPT, Some("off")),
+            (bloomery_levers::PREFILL_GROUP, None),
+            (bloomery_levers::XSTREAM, None),
+            (bloomery_levers::CARD_BUDGET, None),
+        ];
+        let (mut server, addr) = start(&seat, &d, file, ctx, &levers)?;
+        let url = |p: &str| format!("http://{addr}{p}");
+        let mut alike = true;
+        for ((name, ids), got) in asked.iter().zip([&first, &second, &short, &after]) {
+            let want = probed(&url, &d, name, (ids, BULK_TOKENS, false))?;
+            let read = Apart::of(got, &want)?;
+            let (agree, gap, _) = read.follows(BULK_APART);
+            let within = read.within(BULK_APART);
+            println!(
+                "long prompts, {name}: {} ids, {:?} of them kept; {agree} of {} ids agree, then a gap \
+                 of {gap:?}; logprobs apart by {:.4} (at most {BULK_APART}) {within}",
+                ids.len(),
+                got["timings"]["cache_n"].as_u64(),
+                read.ids.len(),
+                read.logprob,
+            );
+            alike &= within;
+        }
+        server.stop()?;
+        let over = BULK_LEAST as u64;
+        println!(
+            "long prompts at the least length {BULK_LEAST} (card budget {budget:?}), {group} units a walk \
+             (want {WALK_UNITS}): walks that streamed \
+             whole layers {walked:?} (want {over}, {over}, 0, {over} and none after); the second turn \
+             kept {:?} (want {held}); the client that left at its prompt: {ran} tokens made; {landed} \
+             flips landed after the first loan",
+            second["timings"]["cache_n"].as_u64(),
+        );
+        let streamed = walked.starts_with(&[over, over, 0, over])
+            && walked.iter().skip(4).all(|&ids| ids == 0);
+        Ok(alike
+            && streamed
+            && group == WALK_UNITS as u64
+            && second["timings"]["cache_n"].as_u64() == Some(held)
+            && ran < HUNG_AT as f64
             && landed > 0)
     }
 
@@ -481,6 +767,16 @@ mod gate {
             &mut ok,
             "requests_move_experts",
             moves_experts(&c, &dir, &file)?,
+        );
+        check(
+            &mut ok,
+            "a_plan_without_bulk_keeps_no_room_for_it",
+            plans_without_bulk(&c, &dir, &file)?,
+        );
+        check(
+            &mut ok,
+            "long_prompts_stream_whole_layers",
+            long_prompts(&c, &dir, &file)?,
         );
         serve_gate::finish_one_slot(&c, ok)
     }

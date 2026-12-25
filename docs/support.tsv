@@ -488,9 +488,9 @@ name	glm-loop	cuda	--model glmloop	GLM-5.4
 cell	glm-loop	cuda	host	attached	crates/gpu-glmloop/src/body.rs	HostResidency
 cell	glm-loop	cuda	nvme	attached	crates/gpu-glmloop/src/body.rs	hosted_hybrid_tiered(
 cell	glm-loop	cuda	node	waived	no LegFamily: the tier card and the Spark node do not serve its experts	lead|2026-12-25|0.4.16 ships the family on one card with one slot; node is not built
-cell	glm-loop	cuda	xstream	waived	no XStreamBody: BLOOMERY_XSTREAM split does not reach this body	lead|2026-12-25|0.4.16 ships the family on one card with one slot; xstream is not built
+cell	glm-loop	cuda	xstream	attached	crates/gpu-glmloop/src/stream.rs	XStreamBody
 cell	glm-loop	cuda	residency	attached	crates/gpu-glmloop/src/body.rs	residency: Residency
-cell	glm-loop	cuda	prompt_stream	missing	host experts are served per layer, never moved onto the card during a prompt call	
+cell	glm-loop	cuda	prompt_stream	attached	crates/gpu-glmloop/src/stream.rs	StreamFacts
 cell	glm-loop	cuda	checkpoint	attached	crates/gpu-glmloop/src/rings.rs	Checkpoints
 cell	glm-loop	cuda	draft_mtp	waived	the file's next-token layer is not run	lead|2026-12-25|0.4.16 ships the family on one card with one slot; draft_mtp is not built
 cell	glm-loop	cuda	draft_block	waived	no DSpark/DFlash draft is served for this family	lead|2026-12-25|0.4.16 ships the family on one card with one slot; draft_block is not built

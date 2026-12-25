@@ -1,0 +1,26 @@
+# glm54-prompt: GLM-5.4's prompt on one RTX 5090 with its host experts streamed to the card (BLOOMERY_XSTREAM=split) over walks of
+# 1, 2, 4 and 8 units of 512 rows (BLOOMERY_PREFILL_GROUP), against the walk of one unit that streams nothing. One binary, one file.
+# [derived] from recorded routes: a host pick 27.6 us, an expert of 11.9 MB over the lane at 27.7 GB/s 0.43 ms (the port is PCIe 4 x16),
+# a card pick 3.8 or 7.6 us (assumed: no record prices this file's types), the three beside each other. A 4,096-id prompt:
+# 20.5 / 22.2 s at one unit, 14.3 / 20.2 at two, 11.5 / 20.1 at four, 11.3 / 20.1 at eight. From four units on the lane is no longer
+# the bound, the host's and the card's picks are, so eight adds nothing. A call is cut at its last unit's start for a checkpoint,
+# which walks that unit alone: about 1 s of a 4K prompt on top.
+# The ring (two halves of 64 experts) takes 128 seats and each unit past the first 72 MB: about 150 of 1,531 seats at four units, which
+# [derived] costs a step 2 to 3 %.
+# Outcome (one lease, 2 rounds): the 4,126-id prompt 86.4 and 87.0 s unstreamed; streamed 49.3 / 49.8 s at one unit, 40.6 / 41.0 at two,
+# 42.3 / 42.2 at four, 43.3 / 43.5 at eight: +112 % at two units, +105 % at four, under the band. The 16,414-id prompt 345 / 347 s
+# against 167 / 167 at two. The ring's half is the bound: 1.23 to 1.38 M of 3.40 M picks stay with the host at every width. The routes
+# the derivation read held 430 positions a text, too few for a walk's width. Decode over three texts 14.2 / 14.3 tok/s unstreamed,
+# 15.3 / 15.2 at two units: the ring's 136 seats cost it nothing.
+kind: ab
+question: does a 4,096-id prompt of GLM-5.4 come under 20 s once its host experts stream, and from how many units a walk?
+term: pp tok/s (timings.prompt_per_second) of a 4,126-id prompt no request before it shares, RTX 5090, ctx 20480, split at 4 units a walk
+  over the unstreamed walk of one unit (47.7 tok/s at ctx 8192 [measured, glm54-default])
+unit: %
+predict: 320..650
+rounds: 2
+condition: one lease, the 5090 alone, tools/ref/fixture-serve.py, a server an arm; the 16,384-id prompt and the 256 ids after three
+  chat prompts beside it; each arm's log says its xstream= word
+decide-in: the walk's width that becomes the family's default
+decide-below: under +320 % (about 200 tok/s, 20 s): the stream records of the arm (experts a layer, issue and backlog walls) name the term that binds
+decide-above: over +650 %: read the ids of the prompt's end against the unstreamed arm's

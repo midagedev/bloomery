@@ -930,6 +930,12 @@ impl<'a> LegStacks<'a> {
         self.gate.ty
     }
 
+    /// The gate's, the up's and the down's types.
+    #[must_use]
+    pub fn types(&self) -> [GgmlType; 3] {
+        [self.gate.ty, self.up.ty, self.down.ty]
+    }
+
     /// Whether the gate and the up are of two types, which only the arms of
     /// [`CardLeg::load_pairs`] launch.
     #[must_use]

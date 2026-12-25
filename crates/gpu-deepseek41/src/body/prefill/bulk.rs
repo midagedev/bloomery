@@ -71,7 +71,7 @@
 
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bloomery_gpu::host::bulk::{
     BulkCfg, BulkHost, BulkLane, BulkStats, HeldFailure, Loan, LoanLayer, Ring, Rooms, Segment,
@@ -388,7 +388,7 @@ fn lane_over(gpu: &Gpu, source: &Arc<FileExperts>, layers: usize) -> Result<Bulk
             group: batch41::BULK_STAGE_GROUP,
             groups: batch41::BULK_STAGE_GROUPS,
             fill_threads: 8,
-            deadline: Duration::from_secs(30),
+            ..BulkCfg::default()
         },
     )
 }

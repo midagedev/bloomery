@@ -1749,11 +1749,24 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   it goes back to the nearest checkpoint. The card's routed experts follow the text (`BLOOMERY_RESIDENCY`, on by
   default), and a looped layer's picks count at both of its visits; an answer can then depend on the requests before
   it, and `off` keeps the plan's experts for repeatable text. With `--ctx-size` unset the context stops where the card
-  still holds seven eighths of the experts a layer that a 4,096-position context leaves it: 32,768 positions and 1,327
+  still holds seven eighths of the experts a layer that a 4,096-position context leaves it: 40,960 positions and 1,214
   experts on an RTX 5090. A larger `--ctx-size` takes their room: 548 experts at 131,072, and at 196,608 too few are
-  left for them to follow the text. The start prints which gave way (`ctx note`). Not served: an image, a draft (no
-  next-token layer is run, and the published file holds none), a second slot, `--cache-ram` and slot files; the support
-  table ([support.md](support.md)) has a line for each.
+  left for them to follow the text. The start prints which gave way (`ctx note`). A prompt of 668 ids and more past
+  the prefix it keeps is read with every expert on the card: the ones it does not hold cross a whole layer at a time,
+  a layer ahead of the ids, into room borrowed from its own experts, which are all back before the second token. The
+  last 32 ids, and a shorter prompt, share the experts with the host. On an RTX 5090 a prompt read this way takes 14
+  to 16 s, whether it has 668 ids or 4,641 [derived; one of 4,126 ids took 14.4 s], and about 13 s more for each
+  further 4,096 [derived; one of 16,414 took 55.5 s]. From 4,642 ids to 5,121, and in the same stretch each 4,096 ids
+  further on, the ids shared are the last 33 to 512, which takes up to 10 s more [derived]; just past 16,384, from
+  16,418 ids to 17,051, they are the last 33 to 666. The borrowed room needs about 1,050 experts on the card
+  [derived], which an RTX 5090 holds up to a context of about 61,000. Past it every prompt is shared, no room is kept
+  for the rest, and the start says why (`bulk prompt:`); the load line's `bulk_prompt=` says whether it runs.
+  `BLOOMERY_BULK_PROMPT=off` keeps every prompt shared, and a load that cannot run it refuses `on` by name.
+  `BLOOMERY_XSTREAM=split` streams a part of a shorter prompt's experts as well: it reads 542 ids in 7.1 s instead of
+  11.7 s, and the room of its ring takes 4.6 % off the settled decode. A client that leaves during its prompt is
+  noticed when the prompt has run. Not served: an image, a draft (no next-token layer is run, and the published file
+  holds none), a second slot, `--cache-ram` and slot files; the support table ([support.md](support.md)) has a line
+  for each.
 - **The hy4 seat (Hy4-Flash and Hy4.1-Flash).** One seat serves both: `--model hy4.1-flash` (or `hy4`) and
   `--model hy4-flash` start them by name, and `-m` or `--hf` names another file.
   It opens Tencent's `Q4_K_M` files (AngelSlim), the `Q4_K_M` files llama.cpp's own converter makes and bloomery's own

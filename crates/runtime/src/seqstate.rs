@@ -35,6 +35,7 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 
+use crate::prompt::groups;
 use crate::stores::PASS_ROWS;
 
 /// The host bytes one model's checkpoints may hold unless its load names
@@ -171,21 +172,31 @@ pub fn marks(from: u32, to: u32, every: u32) -> Vec<u32> {
     v
 }
 
-/// `marks` ([`marks`]' of a prompt call from `from`) with the start of the call's last unit of up to
-/// `unit` positions beside them: the units of a walk start over at each mark, so this one is where the
-/// walk ends a unit anyway. As it is where a mark stands there already, and for a call of one unit.
+/// `marks` ([`marks`]' of a prompt call from `from`) with a point `tail` positions before the call's end
+/// beside them: a request that shares all but the call's last `tail` ids or fewer feeds those again and
+/// no others, and the call walks them alone. As they are where the ids past the last mark before the end
+/// are one unit of `unit` or less, which such a point would make two walks of.
+///
+/// `walk` is the units a walk runs together ([`groups`]) where a walk costs the same however few its ids.
+/// There the point is the start of the call's last unit where that is reached in a walk fewer.
 #[must_use]
-pub fn with_last_unit(mut marks: Vec<u32>, from: u32, unit: u32) -> Vec<u32> {
+pub fn with_tail(
+    mut marks: Vec<u32>,
+    from: u32,
+    (unit, tail): (u32, u32),
+    walk: Option<usize>,
+) -> Vec<u32> {
     let Some(to) = marks.pop() else {
         return marks;
     };
+    let unit = unit.max(1);
     let last = marks.last().copied().unwrap_or(from);
-    let whole = to
-        .saturating_sub(last.saturating_add(1))
-        .checked_div(unit)
-        .unwrap_or(0);
-    if whole > 0 {
-        marks.push(last + whole * unit);
+    let n = to.saturating_sub(last);
+    if n > unit.max(tail) {
+        let walks = |n: u32| walk.map_or(0, |g| groups(n.div_ceil(unit) as usize, g).len());
+        let (tail_at, unit_at) = (n - tail, (n - 1) / unit * unit);
+        let fewer = walks(unit_at) < walks(tail_at);
+        marks.push(last + if fewer { unit_at } else { tail_at });
     }
     marks.push(to);
     marks
@@ -1567,31 +1578,44 @@ mod tests {
         assert_eq!(r.rewind(5, Tail::push), Ok(h));
     }
 
-    /// A call's points are its start where the model holds a position, the last unit's start and its
-    /// end; a call of one unit has no start inside it, and a call that ends at a unit's edge names the
-    /// unit that ends there. Mutant: the start of a unit past the call's last id (`to - last` in whole
-    /// units).
+    /// A call's points are its start where the model holds a position, the start of its tail and its end,
+    /// whatever its length; a call of one unit has none inside it, and neither has the last stretch past a
+    /// multiple of the spacing where it is one. Where a walk of 8 units has its price, a stretch that
+    /// passes a whole walk and its joined unit by no more than one ends that walk there, and its last unit
+    /// is the tail. Mutants: the start of the call's last unit in place of its tail's, and a walk's price
+    /// left out.
     #[test]
-    fn a_call_marks_its_last_unit() {
-        let of = |from, to, every| with_last_unit(marks(from, to, every), from, 512);
+    fn a_call_marks_its_tail() {
+        let by = |from, to, every, walk| with_tail(marks(from, to, every), from, (512, 32), walk);
+        let of = |from, to, every| by(from, to, every, None);
         assert_eq!(of(0, 120, 0), [120]);
         assert_eq!(of(0, 512, 0), [512]);
-        assert_eq!(of(0, 513, 0), [512, 513]);
-        assert_eq!(of(0, 1_024, 0), [512, 1_024]);
-        assert_eq!(of(0, 2_300, 0), [2_048, 2_300]);
-        assert_eq!(of(100, 700, 0), [100, 612, 700]);
-        assert_eq!(of(0, 17_000, 16_384), [16_384, 16_896, 17_000]);
+        assert_eq!(of(0, 513, 0), [481, 513]);
+        assert_eq!(of(0, 1_024, 0), [992, 1_024]);
+        assert_eq!(of(0, 2_300, 0), [2_268, 2_300]);
+        assert_eq!(of(100, 700, 0), [100, 668, 700]);
+        assert_eq!(of(0, 17_000, 16_384), [16_384, 16_968, 17_000]);
         assert_eq!(of(0, 16_400, 16_384), [16_384, 16_400]);
         assert_eq!(of(7, 7, 0), []);
+        for to in 513..6_000 {
+            assert_eq!(of(0, to, 0), [to - 32, to]);
+            let at = if (4_641..=5_120).contains(&to) {
+                4_608
+            } else {
+                to - 32
+            };
+            assert_eq!(by(0, to, 0, Some(8)), [at, to]);
+        }
+        assert_eq!(by(0, 21_100, 16_384, Some(8)), [16_384, 20_992, 21_100]);
     }
 
-    /// A family whose calls also mark their last unit's start, and whose cuts by position leave a chat's
-    /// later turn to start where no point stands, makes its ledger at the budget of a context two spacings
+    /// A family whose calls also mark their tail's start, and whose cuts by position leave a chat's later
+    /// turn to start where no point stands, makes its ledger at the budget of a context two spacings
     /// longer: such a turn's points are a reply's, which leave first, and beside the first point and the
-    /// first prompt's end its last unit's start and its end then both stand, turn after turn, so a cut
-    /// under the rings' reach returns to that start. With a slot less the turn's end displaces it.
+    /// first prompt's end its tail's start and its end then both stand, turn after turn, so a cut under
+    /// the rings' reach returns to that start. With a slot less the turn's end displaces it.
     #[test]
-    fn a_later_turns_last_unit_stands_in_a_ledger_two_spacings_longer() {
+    fn a_later_turns_tail_stands_in_a_ledger_two_spacings_longer() {
         const EVERY: u32 = 16_384;
         let kept = |positions: u32| {
             let cap = capacity(budget_for(positions, EVERY, 1).expect("a budget"), 1);
@@ -1599,7 +1623,7 @@ mod tests {
             let mut kept = Vec::new();
             for (from, to) in [(0, 600), (700, 2_235), (2_300, 3_900)] {
                 l.call(from);
-                for at in with_last_unit(marks(from, to, EVERY), from, 512) {
+                for at in with_tail(marks(from, to, EVERY), from, (512, 32), None) {
                     l.take(at).expect("a point");
                 }
                 let floors = Floors {
@@ -1610,8 +1634,8 @@ mod tests {
             }
             kept
         };
-        assert_eq!(kept(4_096 + 2 * EVERY), [512, 1_724, 3_836]);
-        assert_eq!(kept(4_096 + EVERY), [512, 600, 600]);
+        assert_eq!(kept(4_096 + 2 * EVERY), [568, 2_203, 3_868]);
+        assert_eq!(kept(4_096 + EVERY), [568, 600, 600]);
     }
 
     /// The call's start (when the model holds any position), the multiples

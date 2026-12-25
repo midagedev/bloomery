@@ -60,7 +60,7 @@ use {
 };
 
 use super::hybrid_draft::{DraftFile, SeatDraft};
-use super::tiered::{self, BuildMachine, Open, PassAttempt, PassPlan, Tiered, Walk};
+use super::tiered::{self, BuildMachine, Open, PassAttempt, PassPlan, PromptKeep, Tiered, Walk};
 
 // The engine thread's pin, the seats' one owner, by path: every seat that pins includes it the
 // same way, the per-model seat binaries' root modules among them ([`pin::engine`]).
@@ -237,6 +237,12 @@ pub trait Family: Sized + 'static {
         UnsetDraft::Plain
     }
 
+    /// What a prompt call did beside the host tier's counters, printed after it under
+    /// `BLOOMERY_STEP_STATS`; `None` for a family that says nothing.
+    fn prompt_stat(_m: &mut GpuModel<Self::Body>) -> Result<Option<Record>, GateError> {
+        Ok(None)
+    }
+
     /// The `load draft=mtp` record of the loaded model `m`, `took` the draft window's open. Asked
     /// only of a family with [`Family::MTP`].
     fn draft_record(_m: &GpuModel<Self::Body>, _took: Duration) -> Result<Record, GateError> {
@@ -317,6 +323,21 @@ pub trait Family: Sized + 'static {
     /// as given, before any plan, and of the context the plan chose ([`Tiered::check_ctx`]).
     fn check_ctx(_inputs: &PlanInputs<Self::H>, _ctx: usize) -> Result<(), GateError> {
         Ok(())
+    }
+
+    /// The units a prompt walk runs ([`Tiered::group`]).
+    fn group(levers: &Levers) -> usize {
+        levers.prefill_group()
+    }
+
+    /// The prompt reserve to plan in place of `now` ([`Tiered::narrower`]).
+    fn narrower<'a>(
+        _levers: &Levers,
+        _now: PromptKeep,
+        _inputs: &'a PlanInputs<Self::H>,
+        _plan: impl FnOnce() -> Option<(Plan<'a>, bool)>,
+    ) -> Result<Option<(PromptKeep, String)>, GateError> {
+        Ok(None)
     }
 
     /// Price the chosen prompt group before the common context probes.
@@ -1180,6 +1201,9 @@ impl<F: Family> Hybrid<F> {
         let Some(stats) = self.stats.as_mut() else {
             return Ok(());
         };
+        if let Some(said) = F::prompt_stat(self.s.model_mut())? {
+            said.eprint();
+        }
         let m = self.s.model();
         stats.rebase(m.body(F::NAME)?.host_tier(), m.gpu())
     }
@@ -1588,6 +1612,19 @@ impl<F: Family> Tiered for Hybrid<F> {
     }
 
     const TEMPLATE: Option<&'static str> = F::TEMPLATE;
+
+    fn group(levers: &Levers) -> usize {
+        F::group(levers)
+    }
+
+    fn narrower<'a>(
+        levers: &Levers,
+        now: PromptKeep,
+        inputs: &'a PlanInputs<Self::H>,
+        plan: impl FnOnce() -> Option<(Plan<'a>, bool)>,
+    ) -> Result<Option<(PromptKeep, String)>, GateError> {
+        F::narrower(levers, now, inputs, plan)
+    }
 
     fn configure(inputs: &mut PlanInputs<Self::H>, group: usize) -> Result<(), GateError> {
         F::configure(inputs, group)

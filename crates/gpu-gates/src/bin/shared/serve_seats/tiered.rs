@@ -425,6 +425,24 @@ pub trait Tiered: Seat + Sized + 'static {
     /// The file's plan inputs, its own `place::read`.
     fn read(split: &Split) -> Result<PlanInputs<Self::H>, PlacementError>;
 
+    /// The units a prompt walk of the seat runs: `BLOOMERY_PREFILL_GROUP`, whose unset value a family
+    /// may hold for itself.
+    fn group(levers: &Levers) -> usize {
+        levers.prefill_group()
+    }
+
+    /// The prompt reserve to plan in place of `now`, with why, where the load of `plan` (`None`: refused;
+    /// beside it whether its residency moves experts) does not run what `now` holds room for; `None` where
+    /// `now` stands. Asked again of each it names.
+    fn narrower<'a>(
+        _levers: &Levers,
+        _now: PromptKeep,
+        _inputs: &'a PlanInputs<Self::H>,
+        _plan: impl FnOnce() -> Option<(Plan<'a>, bool)>,
+    ) -> Result<Option<(PromptKeep, String)>, GateError> {
+        Ok(None)
+    }
+
     /// Price the selected prompt schedule before any context probe or allocation.
     /// A family whose schedule has fixed buffers keeps its header-derived inputs.
     fn configure(_inputs: &mut PlanInputs<Self::H>, _group: usize) -> Result<(), GateError> {
@@ -861,6 +879,14 @@ fn plan_at<'a, H>(
     })
 }
 
+/// What a plan keeps out of the card's experts for prompt calls: the units a walk runs
+/// ([`Tiered::group`]) and whether the expert stream's ring is beside them ([`Tiered::ring`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptKeep {
+    pub group: usize,
+    pub ring: bool,
+}
+
 /// What the flags ask of the context: `--ctx-size`, the total over `slots`, and what an unset one
 /// keeps of the card's experts.
 #[derive(Clone, Copy)]
@@ -1097,12 +1123,12 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         S::alias(&inputs),
     )?;
     S::settle_unset_draft(&mut flags, &split, &inputs, (a.parallel, a.auto.is_some()));
-    if let Err(e) = S::configure_flags(&mut inputs, &flags, levers.prefill_group()) {
+    if let Err(e) = S::configure_flags(&mut inputs, &flags, S::group(&levers)) {
         if !S::drop_unset_draft(&mut flags, &e) {
             return Err(e);
         }
         inputs = S::read(&split)?;
-        S::configure_undrafted(&mut inputs, &flags, levers.prefill_group())?;
+        S::configure_undrafted(&mut inputs, &flags, S::group(&levers))?;
     }
     if let Some(ctx) = a.ctx {
         S::check_ctx(&inputs, ctx)?;
@@ -1161,17 +1187,22 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     // The plan's inputs on this placement where the seat streams, read again from the headers and
     // priced for the prompt group as `inputs` are (the ring's bytes join the group's reserve): the
     // stream's ring out of the expert budget. Whether the load keeps them is settled below.
-    let ring_of = |flags: &S::Flags, plan_levers: &PlanLevers| -> Result<_, GateError> {
-        if !S::ring(&levers, place) || S::prefill_steps(flags) {
-            return Ok(None);
-        }
-        let mut read = S::read(&split)?;
-        S::configure_flags(&mut read, flags, levers.prefill_group())?;
-        let mut read = S::with_ring(read)?;
-        room_pages(&mut read, &mut plan_levers.clone(), place, &levers)?;
-        Ok(Some(read))
+    let mut prompt = PromptKeep {
+        group: S::group(&levers),
+        ring: S::ring(&levers, place),
     };
-    let mut ring_inputs = ring_of(&flags, &plan_levers)?;
+    let ring_of =
+        |flags: &S::Flags, plan_levers: &PlanLevers, prompt: PromptKeep| -> Result<_, GateError> {
+            if !prompt.ring || S::prefill_steps(flags) {
+                return Ok(None);
+            }
+            let mut read = S::read(&split)?;
+            S::configure_flags(&mut read, flags, prompt.group)?;
+            let mut read = S::with_ring(read)?;
+            room_pages(&mut read, &mut plan_levers.clone(), place, &levers)?;
+            Ok(Some(read))
+        };
+    let mut ring_inputs = ring_of(&flags, &plan_levers, prompt)?;
     // The side model's seat before the plan, which holds its bytes when it sits on the stage card.
     let side_seat = side.as_ref().map(|s| s.seat(place)).transpose()?;
     let embedding = side_seat.as_ref().and_then(|s| s.reserve);
@@ -1205,12 +1236,39 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         slots,
         keeps,
     };
+    // A reserve whose prompt calls the load would not run goes back to the experts, before any plan
+    // that counts them ([`Tiered::narrower`]).
+    let mut narrowed = None;
+    loop {
+        let reserved = ring_inputs.as_ref().unwrap_or(&inputs);
+        let mut at = machine.clone();
+        if ring_inputs.is_some() {
+            workstation::reserve_stream_staging(&mut at, reserved.stream_slot);
+        }
+        let planned = || {
+            let on = (&at, &plan_levers, n, place);
+            let plan = plan_at(&split, asking, reserved, on).ok()?.plan;
+            let pick = S::residency(&levers, &flags, place, &plan).ok().flatten();
+            Some((plan, pick.is_some_and(|k| k.word != "off")))
+        };
+        let Some((next, why)) = S::narrower(&levers, prompt, reserved, planned)? else {
+            break;
+        };
+        (prompt, narrowed) = (next, Some(why));
+        inputs = S::read(&split)?;
+        S::configure_flags(&mut inputs, &flags, prompt.group)?;
+        inputs.set_room_pages(pages);
+        ring_inputs = ring_of(&flags, &plan_levers, prompt)?;
+    }
+    if let Some(why) = narrowed {
+        eprintln!("{why}");
+    }
     // What a block draft takes from the model, stated once before anything else is seated: the card
     // experts and the context of the plan with it and of the one without. One the start found yields
     // here to a plan that does not hold it; one a flag named is refused by the plan below.
     if let Some(bytes) = block {
         let mut bare = S::read(&split)?;
-        S::configure_undrafted(&mut bare, &flags, levers.prefill_group())?;
+        S::configure_undrafted(&mut bare, &flags, prompt.group)?;
         bare.set_room_pages(pages);
         let mut free = machine.clone();
         workstation::free_block_draft(&mut free);
@@ -1219,7 +1277,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         match with {
             Err(e) if S::drop_unset_draft(&mut flags, &e) => {
                 (block, inputs, machine) = (None, bare, free);
-                ring_inputs = ring_of(&flags, &plan_levers)?;
+                ring_inputs = ring_of(&flags, &plan_levers, prompt)?;
             }
             // The refusal below counts the whole load; whether the draft is what does not fit is said here.
             Err(_) => {
@@ -1399,7 +1457,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     let pages_found = (inputs.room_page, inputs.kv_host_page);
     let undrafted = |flags: &S::Flags| -> Result<PlanInputs<S::H>, GateError> {
         let mut bare = S::read(&split)?;
-        S::configure_undrafted(&mut bare, flags, levers.prefill_group())?;
+        S::configure_undrafted(&mut bare, flags, prompt.group)?;
         (bare.room_page, bare.kv_host_page) = pages_found;
         Ok(bare)
     };
@@ -1417,7 +1475,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
                 workstation::free_block_draft(&mut machine);
             }
             inputs = undrafted(&flags)?;
-            ring_inputs = ring_of(&flags, &plan_levers)?;
+            ring_inputs = ring_of(&flags, &plan_levers, prompt)?;
             staged = staged_of(&machine, &ring_inputs);
         }
         if std::mem::take(&mut blind) {
@@ -1715,7 +1773,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         plan: plan_levers,
         host: levers.host(),
         pin_main: levers.pin_main(),
-        group: levers.prefill_group(),
+        group: prompt.group,
         room_pages: pages,
         residency,
         cache_ram,
