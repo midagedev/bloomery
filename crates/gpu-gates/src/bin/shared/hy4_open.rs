@@ -47,8 +47,12 @@ pub fn open(path: &Path, levers: &Levers, ask: &Ask) -> Result<Option<GpuModel<B
     }
     let shape = if ask.pass {
         let fits = |i: &PlanInputs, m: &_| i.plan(m, ctx, &place).map(|_| ());
-        let picked = hy4_pass::pick(&read, ask.ctx, &machine, &fits)?;
-        Some(picked.map_err(|no| no.to_string())?.shape)
+        let picked =
+            hy4_pass::pick(&read, ask.ctx, &machine, &fits)?.map_err(|no| no.to_string())?;
+        if let Some(why) = picked.given_up {
+            eprintln!("{why}");
+        }
+        Some(picked.shape)
     } else {
         None
     };

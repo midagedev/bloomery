@@ -1,0 +1,21 @@
+# Hy4.1-Flash's prompt on one RTX 5090 with most experts on the host: the engram rows read ahead of the pass, against each site reading its own
+# when it comes. The reader's large reads go in parts over the worker pool's threads, and on this load the pool also runs the host's experts,
+# so the read may take cpu time from them.
+# Terms at 4,096 ids, one walk: 4 sites x 65,536 rows x 96 B = 262,144 rows, 25 MB. The wall is ~4,600 ms (890 tok/s, prompt5090.log of
+# 2026-12-24, warm requests). [derived] The judged requests are a server's second and third with the same ids, so every row's page is mapped:
+# a row costs a cache miss, 262,144 x ~0.2 us = 52 ms of cpu time, 3 ms over 16 to 24 threads, 0.07 % of the wall. That is the most the
+# read can gain by going under the card's and the host's work, and about the most it can take from the experts.
+# [derived] The first request, printed apart: a row's page is mapped then (65,536 took 200 ms on one cpu, crates/gpu/src/rows.rs), 800 ms of cpu
+# time, 35 to 50 ms over the pool, up to 1.1 % either way.
+kind: noninf
+question: does reading the engram rows ahead make a 4,096-id prompt slower on a card whose experts are mostly on the host?
+term: prompt tok/s @ 4,096 ids, RTX 5090, Hy4.1-flash FAST file, draft off, rows read ahead over rows read at each site
+unit: %
+predict: -0.3..0.3
+rounds: 4
+margin: 1 % the bar the reader was given: a larger loss turns it off on a card with host experts
+sd: 0.3 % prompt5090.log of 2026-12-24, rounds 5 to 8, after the download beside it had ended: the warm means of two servers an arm, 855.6 and 853.1, 889.9 and 887.1 (0.2 %), rounded up
+condition: one lease, the 5090 alone, the model file read into memory before the first arm; arms off on on off, twice, a fresh server each, 4,096 ids three times, the first printed apart
+decide-in: the reader stays ahead on every card
+decide-below: past the margin the reader is off where the plan keeps experts on the host, read off the placement and not the card, with a clause
+decide-above: the reader stays ahead; the notes give the reading

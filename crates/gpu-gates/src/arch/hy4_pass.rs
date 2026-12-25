@@ -1,5 +1,5 @@
 //! The placed prompt pass a Hy4-flash placed load opens beside its step: the widest of the body's
-//! pass shapes (on a load that keeps every routed expert on the card of [`WHOLE_SHAPES`]; else of
+//! pass shapes (on a load that keeps every routed expert on the card of [`whole_shapes`]; else of
 //! [`SHAPES`]: the widest walk of several units, then fewer units, then one unit of
 //! fewer rows) whose bytes the stage card's room holds as the prompt reserve; a load whose prompt
 //! calls stream their host experts (`BLOOMERY_XSTREAM=split`) reserves the stream's ring at its
@@ -10,23 +10,32 @@
 //! machine. The chunks' attention is `BLOOMERY_PROMPT_ATTENTION`'s ([`bloomery_levers::prompt_attention`]),
 //! so a shape's bytes are those of the launches that run.
 
-use bloomery_gpu_hy4::{PassShape, SHAPES, WHOLE_SHAPES, pass_bytes};
+use bloomery_gpu_hy4::{PassShape, SHAPES, WIDE_SHAPE, pass_bytes, pass_host_bytes, whole_shapes};
 use model::arch::hy4::place::{PlaceError, PlanInputs, stream_ring};
 use model::placement::Machine;
 
 use crate::GateError;
 use crate::pass_pick;
 
-/// The shape a plan holds, and the narrowest wider shape refused with the bytes it fell short by
-/// (`None` when the widest shape fit).
-pub type Picked = pass_pick::Picked<PassShape>;
+/// The shape a plan holds.
+#[derive(Clone, Debug)]
+pub struct Picked {
+    pub shape: PassShape,
+    /// The narrowest wider shape refused, with the bytes it fell short by (`None` when the widest
+    /// shape fit).
+    pub wider: Option<(PassShape, u64)>,
+    /// The line a load prints where the machine's widest unit ([`WIDE_SHAPE`]) was given up: the unit
+    /// and what refused it. `None` where the pick is that unit, and on a card with its own memory,
+    /// which is never offered it.
+    pub given_up: Option<String>,
+}
 
 /// Why no shape is picked.
 pub use pass_pick::NoShape;
 
 /// `inputs` for the plan of a pass of `shape` at `ctx` positions: the shape's bytes
-/// ([`pass_bytes`]) the prompt reserve, and the stream's ring where `inputs` carry one
-/// ([`PlanInputs::with_pass_reserve`]).
+/// ([`pass_bytes`]) the prompt reserve, its page-locked bytes ([`pass_host_bytes`]) the host's
+/// prompt term, and the stream's ring where `inputs` carry one ([`PlanInputs::with_pass_reserve`]).
 pub fn inputs_for(
     inputs: &PlanInputs,
     ctx: usize,
@@ -34,7 +43,8 @@ pub fn inputs_for(
 ) -> Result<PlanInputs, GateError> {
     Ok(inputs
         .clone()
-        .with_pass_reserve(pass_bytes(&inputs.hp, ctx, shape)?))
+        .with_pass_reserve(pass_bytes(&inputs.hp, ctx, shape)?)
+        .with_prompt_host(pass_host_bytes(&inputs.hp, ctx, shape)?))
 }
 
 /// `inputs` for a load whose prompt calls stream their host experts: the stream's ring at its
@@ -65,7 +75,7 @@ pub fn shape_name(s: PassShape) -> String {
     }
 }
 
-/// The widest of [`WHOLE_SHAPES`] the plan holds with every routed expert on the card
+/// The widest of [`whole_shapes`] the plan holds with every routed expert on the card
 /// ([`PlanInputs::card_whole`]); else the widest of [`SHAPES`] whose pass the plan holds at `ctx` on
 /// `machine` ([`pass_pick::pick`]): each shape's [`inputs_for`], planned by `attempt`. What refused a
 /// whole load's shape is no refusal of the pick: a plan that cannot stand is named by the shapes
@@ -77,23 +87,43 @@ pub fn pick(
     attempt: &dyn Fn(&PlanInputs, &Machine) -> Result<(), PlaceError>,
 ) -> Result<Result<Picked, NoShape>, GateError> {
     let attention = bloomery_levers::prompt_attention()?;
-    let mut wider = None;
-    for shape in WHOLE_SHAPES.map(|s| s.attending(attention)) {
+    let (mut wider, mut given_up) = (None, None);
+    let shapes = whole_shapes(machine.unified().is_some());
+    for shape in shapes.map(|s| s.attending(attention)) {
         let whole = inputs_for(inputs, ctx, shape)?.card_whole();
-        match attempt(&whole, machine) {
-            Ok(()) => return Ok(Ok(Picked { shape, wider })),
-            // The experts the shape's bytes would send to the host are what the card is short of.
-            Err(PlaceError::HostExperts { host: short } | PlaceError::PromptOver { short, .. }) => {
-                wider = Some((shape, short));
+        let refused = match attempt(&whole, machine) {
+            Ok(()) => {
+                return Ok(Ok(Picked {
+                    shape,
+                    wider,
+                    given_up,
+                }));
             }
-            Err(_) => {}
+            Err(e) => e,
+        };
+        if shape.rows == WIDE_SHAPE.rows {
+            given_up = Some(format!(
+                "prompt pass: units of {} rows given up: {refused}",
+                shape.rows
+            ));
+        }
+        // The experts the shape's bytes would send to the host are what the card is short of.
+        if let PlaceError::HostExperts { host: short } | PlaceError::PromptOver { short, .. } =
+            refused
+        {
+            wider = Some((shape, short));
         }
     }
-    pass_pick::pick(
+    let picked = pass_pick::pick(
         SHAPES.map(|s| s.attending(attention)),
         ctx,
         &shape_name,
         &|s| Ok((inputs_for(inputs, ctx, s)?, machine.clone())),
         attempt,
-    )
+    )?;
+    Ok(picked.map(|pass_pick::Picked { shape, wider }| Picked {
+        shape,
+        wider,
+        given_up,
+    }))
 }

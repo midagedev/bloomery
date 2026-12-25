@@ -4570,11 +4570,12 @@ mod context_tests {
     /// reads after the open: in a fresh process (no other test's `Gpu`
     /// holding the device), `Gpu::hold_card` brings more than
     /// [`HELD_FLOOR`] of the process's own held pages (`os::held_pages_bytes`) — the
-    /// first open's, its context and the bundle — and the room read after
-    /// `Gpu::open_card` on the held card is the held one, and its pages the
-    /// held ones, to within [`OPEN_BAND`]. The hold's floor is read off the
-    /// process's pages, which no other process moves over the bundle's load;
-    /// the open's band off the room too, over a window of a few calls.
+    /// first open's, its context and the bundle — and its pages after
+    /// `Gpu::open_card` on the held card are the held ones, to within
+    /// [`OPEN_BAND`]. Both are read off the process's pages, which no other
+    /// process moves. The room is printed and not held: every process on the
+    /// machine moves it (2026-12-25: it rose 16,781,312 B over an open that
+    /// brought 2,093,056 B of this process's pages).
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_a_held_card_leaves_the_room_its_open_reads() {
@@ -4629,10 +4630,8 @@ mod context_tests {
             pages_held - pages_before
         );
         assert!(
-            (room_held - room_opened).abs() < OPEN_BAND
-                && (pages_opened - pages_held).abs() < OPEN_BAND,
-            "the open took {} B of the room and brought {} B of pages past the held card's",
-            room_held - room_opened,
+            (pages_opened - pages_held).abs() < OPEN_BAND,
+            "the open brought {} B of pages past the held card's",
             pages_opened - pages_held
         );
     }
@@ -4640,7 +4639,7 @@ mod context_tests {
     /// Under the host pages a card's context alone holds.
     const HELD_FLOOR: i128 = 32 << 20;
 
-    /// The open's own host bytes past a held card, and a reading's drift.
+    /// The open's own host bytes past a held card.
     const OPEN_BAND: i128 = 16 << 20;
 
     /// A device loads this crate's bundle once per process: two `Gpu`s on

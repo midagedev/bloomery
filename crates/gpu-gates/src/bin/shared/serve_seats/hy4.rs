@@ -178,10 +178,17 @@ impl Family for Hy4 {
         attempt: &PassAttempt<'_, Hparams>,
     ) -> Result<Passed<Self>, GateError> {
         let machine = build(None)?;
-        let Picked { shape, wider } = match hy4_pass::pick(inputs, ctx, &machine, attempt)? {
+        let Picked {
+            shape,
+            wider,
+            given_up,
+        } = match hy4_pass::pick(inputs, ctx, &machine, attempt)? {
             Ok(picked) => picked,
             Err(no) => return Ok(Err(no.to_string())),
         };
+        if let Some(why) = given_up {
+            eprintln!("{why}");
+        }
         eprintln!("prompt pass shape: {}", hy4_pass::shape_name(shape));
         let plan = PassPlan {
             inputs: hy4_pass::inputs_for(inputs, ctx, shape)?,

@@ -99,7 +99,8 @@
 //! one's (257 experts — the shared expert joined as the last — and nine
 //! slots a token: up to 36,864 slots in 31 chunks), a Qwen3.8 card route's
 //! (512 experts, ten slots a token: up to 40,960 slots in 16 chunks), a Hy4
-//! one's (512 experts, top-16: up to 65,536 slots, the route's cap) and a
+//! one's (512 experts, top-16: up to 65,536 slots, and 8,192 tokens more: the
+//! route's cap, 131,072, whose tiles start past every 16-bit index) and a
 //! V4.1 one's (384 experts, top-6), and the dense table (`enqueue_route_dense`)
 //! at the same counts: the slot list and the tiles bit for bit the host's
 //! stable grouping — experts ascending, each expert's slots ascending, runs
@@ -2197,7 +2198,6 @@ mod gate {
         let gpu = dev.gpu;
         let stream = gpu.stream();
         let sink = gpu.unlabelled_sink();
-        let max_tok = ROUTE_TOKENS[ROUTE_TOKENS.len() - 1];
         let mut ok = true;
         gpu.clear_fault()?;
         // Qwen3's and Qwen3.6's routers, each at its model's shape through
@@ -2220,10 +2220,14 @@ mod gate {
             ("v41", 384usize, 6usize),
             ("hy4", 512usize, 16usize),
         ] {
+            // The most slots a table takes, on the stack whose unit fills one: its tiles start past
+            // every 16-bit index.
+            let full = (stack == "hy4").then_some(GEMM_SLOT_CAP / top_k);
+            let max_tok = full.unwrap_or(ROUTE_TOKENS[ROUTE_TOKENS.len() - 1]);
             let max_slots = max_tok * top_k;
             let mut route = GemmRoute::new(stream, max_slots, n_exp)?;
             let mut ids_d = DeviceBuffer::<u32>::zeroed(stream, max_slots)?;
-            for &t in &ROUTE_TOKENS {
+            for t in ROUTE_TOKENS.into_iter().chain(full) {
                 for (ri, &r) in ROUTINGS.iter().enumerate() {
                     let ids = route_ids(r, t, top_k, n_exp, 0x7a61e ^ (t as u64) << 8 ^ ri as u64);
                     ids_d.copy_from_host(stream, &pad(&ids, max_slots))?;
@@ -2274,7 +2278,7 @@ mod gate {
             ok &= route_matches(dev, &route, &ids, n_exp, "graph_replay")?;
         }
         // The dense table: every slot on expert 0, the identity list.
-        let mut dense = GemmRoute::new(stream, max_tok, 1)?;
+        let mut dense = GemmRoute::new(stream, ROUTE_TOKENS[ROUTE_TOKENS.len() - 1], 1)?;
         for &t in &ROUTE_TOKENS {
             dev.gk.enqueue_route_dense(stream, t, &mut dense, sink)?;
             ok &= route_matches(

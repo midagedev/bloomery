@@ -47,7 +47,8 @@
 //!    negative zero, subnormals and the largest finite values, through a
 //!    staging that takes them in parts), at a unit and at a small tensor scale
 //!    and from a position past the first, is the host decode
-//!    (`RowFormat::decode`) bit for bit, the values before that position
+//!    (`RowFormat::decode`) bit for bit, whole rows a second time through
+//!    the page-locked stage (`RowStage::land`), the values before that position
 //!    untouched; planes past the staging, planes of another row type, an
 //!    undefined scale byte, an E4M3 NaN past the first part, a BF16 NaN past
 //!    the first part and a value past f32's range are refused by name before
@@ -66,7 +67,7 @@ mod gate {
         CLAMP_MIN, ConvOut, DILATION, GateOut, PleConvArgs, PleGateArgs, PleKernels, RING_ROWS,
         ROW, TAPS, conv_host, gate_host, ring_len,
     };
-    use bloomery_gpu::rows::{Laid, RowFormat, RowKernels};
+    use bloomery_gpu::rows::{Laid, RowFormat, RowKernels, RowStage};
     use bloomery_gpu::{Fault, FaultSink, FaultSite, Gpu};
     use bloomery_gpu_gates::rounding::bf16_round;
     use bloomery_gpu_gates::{GateError, bits_equal, checks_failed, no_local_depot, verdict};
@@ -1023,6 +1024,9 @@ mod gate {
         let mut staging = DeviceBuffer::<u8>::zeroed(s, 9 * groups)?;
         let at = 3 * ROW;
         let mut e = DeviceBuffer::<f32>::zeroed(s, at + values)?;
+        // The page-locked stage of the widest rows (BF16's), landed from past its front.
+        let front = 100;
+        let mut stage = RowStage::new(s, front + 2 * values)?;
         let mut out = Vec::new();
         // The card's decode of one read against the host's, `e` reset to -1 first so the values
         // before `at` are checked untouched; `scale`, the tensor scale the line names.
@@ -1036,7 +1040,14 @@ mod gate {
             format.decode(raw, laid, &mut want[at..])?;
             e.copy_from_host(s, &vec![-1.0f32; at + values])?;
             k.enqueue(s, (format, laid, raw), &mut staging, &mut e, at)?;
-            let pass = bits_equal(&e.to_host_vec(s)?, &want);
+            let mut pass = bits_equal(&e.to_host_vec(s)?, &want);
+            if laid == Laid::Rows {
+                e.copy_from_host(s, &vec![-1.0f32; at + values])?;
+                let span = front..front + raw.len();
+                stage.host_mut()?[span.clone()].copy_from_slice(raw);
+                stage.land(s, k, (format, span), &mut e, at)?;
+                pass &= bits_equal(&e.to_host_vec(s)?, &want);
+            }
             let scale = scale.map_or_else(String::new, |scale| format!(" scale={scale:e}"));
             println!(
                 "rows {what}{scale} values={values} at={at} bits={pass} {}",

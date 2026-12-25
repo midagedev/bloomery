@@ -25,7 +25,7 @@
 //! K-quant one accumulates in another order over the same quantized input, a Q8_0 one also reads
 //! its input as signed bytes where the step's gemv keeps the f32 values.
 //!
-//! A unit's expert slots are at most [`GEMM_SLOT_CAP`], so [`Cfg::ffn_rows`] is at most 4,096 at the
+//! A unit's expert slots are at most [`GEMM_SLOT_CAP`], so [`Cfg::ffn_rows`] is at most 8,192 at the
 //! top 16. A walk over a tier's experts (the host union, the expert stream) is the tier's port on this
 //! walk's routed block, which this file does not carry.
 
@@ -57,14 +57,16 @@ use bloomery_gpu::media::{CallRows, widen_bf16};
 use bloomery_gpu::pass_call::PassCall;
 use bloomery_gpu::q8f32::Q8_0GemvHeadsMcolArgs;
 use bloomery_gpu::qsa::TopkTailArgs;
-use bloomery_gpu::rope_table::{Direction, RopeRows};
+use bloomery_gpu::rope_table::{Direction, RopeRows, RopeTable};
 use bloomery_gpu::routed_block::{RouteIn, RoutedRows, RouterEntry};
+use bloomery_gpu::rows::RowRead;
 use bloomery_gpu::site::{self, Form, OnlyForm, WideActs, WideKernels};
 use bloomery_gpu::token_major::TokenMajor;
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{DeviceTensor, Gpu, GpuError, GpuModel, Q8Act, Window, WindowMut, copy_row};
 use bloomery_levers::PromptAttention;
 use cuda_core::{CudaStream, DeviceBuffer};
+use engram::hash::{Hash, History};
 use gguf::quant::half_to_f32;
 use model::arch::hy4::names::{self, Sub};
 use model::arch::models::OutGate;
@@ -83,17 +85,19 @@ pub(crate) mod rows;
 use rows::ColSide;
 
 pub use pass::{
-    PASS_ROWS, PassShape, PlacedPass, SHAPES, WALK_UNITS, WHOLE_SHAPE, WHOLE_SHAPES, pass_bytes,
-    pass_terms, prompt_placed,
+    PASS_ROWS, PassShape, PlacedPass, SHAPES, WALK_UNITS, WHOLE_SHAPE, WIDE_SHAPE, pass_bytes,
+    pass_host_bytes, pass_terms, prompt_placed, whole_shapes,
 };
 
 /// What this file's refusals name.
 const WHAT: &str = "hy4::batch";
 
-/// The most rows an attention chunk holds: as many as a slot table holds columns of every head
-/// (`HeadsGemm`, 64 heads a row at the released model's widest layer). A chunk's dense products read
-/// their weights once, so a whole-card pass takes it ([`WHOLE_SHAPE`]).
-pub const Q_MAX: usize = GEMM_SLOT_CAP / 64;
+/// The most rows an attention chunk holds. A chunk's dense products read their weights once, so a
+/// whole-card pass takes it ([`WHOLE_SHAPE`]).
+pub const Q_MAX: usize = 1024;
+// A slot table holds a chunk's columns of every head (`HeadsGemm`, 64 heads a row at the released
+// model's widest layer).
+const _: () = assert!(Q_MAX * 64 <= GEMM_SLOT_CAP);
 
 /// The rows of an attention chunk of a pass beside a placement ([`PassShape::of`]), whose every
 /// buffer takes the room of card experts.
@@ -134,7 +138,7 @@ impl Cfg {
     pub const PROMPT: Cfg = Cfg {
         cap: 4096,
         q_rows: Q_MAX,
-        ffn_rows: GEMM_SLOT_CAP / N_USED,
+        ffn_rows: 4096,
         attention: PromptAttention::Segments,
     };
 
@@ -262,6 +266,77 @@ struct HostRows {
     live: Vec<bool>,
     vals: Vec<f32>,
     valid: Vec<f32>,
+}
+
+impl HostRows {
+    /// The table rows a walk names: every token of `toks` (positions `pos0 ..`) hashed over the
+    /// history, its `cols` row ids in each of the `sites` sites, site by site, and whether its columns
+    /// are live. A position `media` holds a row for enters the hash as no token, as the reference's
+    /// embedding input does.
+    fn hash(
+        &mut self,
+        (hash, hist): (&Hash, &mut History),
+        (toks, pos0): (&[u32], u32),
+        media: Option<&CallRows<'_>>,
+        (sites, cols): (usize, usize),
+    ) -> Result<(), GpuError> {
+        self.tokens.clear();
+        self.tokens.extend(
+            (pos0..)
+                .zip(toks)
+                .map(|(at, &id)| media.and_then(|m| m.row(at)).is_none().then_some(id)),
+        );
+        self.ids.resize(sites * toks.len() * cols, 0);
+        self.live.resize(toks.len(), false);
+        hash.mapped_rows_into(
+            hist,
+            u64::from(pos0),
+            &self.tokens,
+            &mut self.ids,
+            &mut self.live,
+        )
+        .map_err(|e| GpuError::plan(WHAT, e))
+    }
+
+    /// The hashed rows of a walk of `t` rows at `pos0` held ahead on `read` in site order, in reads of
+    /// at most [`ENGRAM_READ`]: the first is on the reader's helper before this returns, and each read
+    /// taken sends the next. Whatever a call before left held is dropped first.
+    fn read_ahead(
+        &self,
+        read: &mut RowRead,
+        (t, pos0): (usize, u32),
+        cols: usize,
+    ) -> Result<(), GpuError> {
+        read.restart();
+        for ids in self
+            .ids
+            .chunks(t * cols)
+            .flat_map(|s| s.chunks(ENGRAM_READ))
+        {
+            read.read_ahead((pos0, t, ids.len()), |out| {
+                out.copy_from_slice(ids);
+                true
+            });
+        }
+        read.start_front()
+    }
+
+    /// The mask of a site over the hashed walk: every column of a live token 1, of any other 0.
+    fn mask(live: &[bool], cols: usize, out: &mut [f32]) {
+        for (to, &live) in out.chunks_mut(cols).zip(live) {
+            to.fill(if live { 1.0 } else { 0.0 });
+        }
+    }
+
+    /// The cos/sin rows of both rope bases, `tables`, at the `t` positions from `pos0`.
+    fn rope(&mut self, tables: &[RopeTable; 2], (t, pos0): (usize, u32)) {
+        for (table, cs) in tables.iter().zip(&mut self.cs) {
+            cs.clear();
+            for pos in (pos0..).take(t) {
+                table.push(pos, Direction::Forward, cs);
+            }
+        }
+    }
 }
 
 /// The gate's copies of a walk's stages ([`TAP_STAGES`], every layer) for every row, of the head's
@@ -1652,11 +1727,8 @@ fn stage(
         w.copy_from_host(stream, v)?;
     }
     // 3. The cos/sin rows of both rope bases.
-    for ((table, dst), cs) in host.rope.iter().zip(&mut p.buf.cs).zip(&mut p.host.cs) {
-        cs.clear();
-        for pos in pos0..pos0 + t as u32 {
-            table.push(pos, Direction::Forward, cs);
-        }
+    p.host.rope(&host.rope, (t, pos0));
+    for (dst, cs) in p.buf.cs.iter_mut().zip(&p.host.cs) {
         let mut w = win_mut(dst, 0, t, ROPE)?;
         w.copy_from_host(stream, cs)?;
     }
@@ -1666,40 +1738,23 @@ fn stage(
         let sites = p.buf.e_rows.len();
         let cols = p.cols;
         let h = &mut p.host;
-        h.tokens.clear();
-        h.tokens.extend(
-            toks.iter()
-                .enumerate()
-                .map(|(i, &x)| row_of(i).is_none().then_some(x)),
-        );
-        h.ids.resize(sites * t * cols, 0);
-        h.live.resize(t, false);
-        hash.mapped_rows_into(hist, u64::from(pos0), &h.tokens, &mut h.ids, &mut h.live)
-            .map_err(|e| GpuError::plan(WHAT, e))?;
+        h.hash((hash, hist), (toks, pos0), media, (sites, cols))?;
         // Every site's rows in reads of at most ENGRAM_READ, in site order: each read's pages are
         // asked for together, and the next read runs while this one is decoded. The few rows of a
         // verify are one read of every site, as the step's are: a read costs its wait for the drive
         // once, whatever it holds.
         let per_site = t * cols;
         let (lay, table) = (table.lay, &mut table.read);
-        table.restart()?;
         let per_read = if h.ids.len() <= ENGRAM_ONE_READ {
+            table.restart();
             h.ids.len()
         } else {
-            for ids in h.ids.chunks(per_site).flat_map(|s| s.chunks(ENGRAM_READ)) {
-                table.read_ahead((pos0, t, ids.len()), |out| {
-                    out.copy_from_slice(ids);
-                    true
-                });
-            }
-            table.start_front()?;
+            h.read_ahead(table, (t, pos0), cols)?;
             per_site
         };
         h.vals.resize(per_read * ENGRAM_W, 0.0);
         h.valid.resize(per_site, 0.0);
-        for (valid, &live) in h.valid.chunks_mut(cols).zip(&h.live) {
-            valid.fill(if live { 1.0 } else { 0.0 });
-        }
+        HostRows::mask(&h.live, cols, &mut h.valid);
         let mut site = p.buf.e_rows.iter_mut().zip(&mut p.buf.e_valid);
         for ids in h.ids.chunks(per_read) {
             for (ids, vals) in ids

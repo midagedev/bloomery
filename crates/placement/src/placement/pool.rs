@@ -377,6 +377,15 @@ impl Plan<'_> {
         self.host.headroom_bytes -= i128::from(bytes);
     }
 
+    /// [`Plan::host_prompt`] for a pass whose host memory is made at the load: `bytes` out of the
+    /// same headroom and in the same term, and on a plan that charges its host K/V at the floor a
+    /// part of the floor, since no later call makes it and no expert is kept in its place.
+    pub fn host_prompt_at_load(&mut self, bytes: u64) {
+        self.host.prompt_bytes = bytes;
+        self.host.grow.add_pages(bytes, bytes);
+        self.host.headroom_bytes -= i128::from(bytes);
+    }
+
     pub(super) fn reserve_beside(&mut self, reserve: u64) -> Result<(), PlacementError> {
         if self.machine.unified().is_some() {
             let here = (0..self.machine.all_cards().count())
