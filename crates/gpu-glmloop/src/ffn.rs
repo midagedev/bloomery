@@ -14,7 +14,7 @@ pub(crate) type Router = sigmoid_256_8::RouterKernels;
 
 /// The experts a layer routes over, and the experts a token routes to.
 pub(crate) const N_EXPERT: usize = <Router as RouterEntry>::N_EXPERT;
-pub(crate) const N_USED: usize = <Router as RouterEntry>::N_USED;
+pub const N_USED: usize = <Router as RouterEntry>::N_USED;
 
 /// The card experts' family: the common stack names under the router's counts.
 pub(crate) const CARD: CardFamily = CardFamily {

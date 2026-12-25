@@ -1,6 +1,5 @@
 //! The `glm_loop` program's session: [`Batch`] over the placed body, one sequence, a prompt fed in
-//! units of rows ([`bloomery_gpu_glmloop::prefill`]), one unit a walk. The body has no adaptive
-//! residency, so an open that asks for one is refused by name.
+//! units of rows ([`bloomery_gpu_glmloop::prefill`]), one unit a walk.
 //!
 //! A cut keeps the positions below it while the ring behind each looped layer's rows still holds the
 //! window a later step reads; a deeper one goes back to the nearest checkpoint a prompt call took
@@ -48,13 +47,8 @@ impl Batch for Body {
         word: Residency,
         _slots: NonZeroUsize,
     ) -> Result<GpuModel<Body>, GpuError> {
-        if word != Residency::Off {
-            return Err(GpuError::plan(
-                WHAT,
-                format!("residency {word:?}: this program's experts stay where the plan put them"),
-            ));
-        }
-        Body::open_placed(crate::split_of(file, WHAT)?, plan, inputs, 0, host)
+        let file = crate::split_of(file, WHAT)?;
+        Body::open_placed_with(file, plan, inputs, 0, host, word)
     }
 
     fn batch(

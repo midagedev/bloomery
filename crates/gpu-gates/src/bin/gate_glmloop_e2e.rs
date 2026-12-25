@@ -29,6 +29,12 @@
 //! than some wrong programs read from the first's, so their bands hold the reading of their types; the
 //! first file's hold the program, and the third's two loads hold each other to the legs' rounding.
 //!
+//! A last load holds half of the third file's experts on the card under the residency a server runs
+//! ([`RESIDENT`]) and takes a prompt and [`HIST_STEPS`] greedy steps ([`residency`]): the boundaries
+//! end in order, flips land, every expert they left on the card holds the file's bytes, and the history
+//! repeats bit for bit from the seed the reset restores. FAIL-first: a load that does not tell the tally of the loop's visits is refused at its
+//! first step (`noted twice`); a copy job that names the neighbour expert is red in `transform`.
+//!
 //! A list is a cut of a ranking, so two arithmetics part at its edge: the reference states the score
 //! gap its cut fell in, and a position whose gap is under [`CLEAR_GAP`] is held to a count of moved
 //! rows ([`EDGE_SWAPS`]) instead of the exact list. A gap of zero is a tie the reference itself broke
@@ -41,11 +47,23 @@ fn main() -> std::process::ExitCode {
 #[path = "shared/gate_card.rs"]
 mod gate_card;
 
+#[allow(
+    dead_code,
+    reason = "the residency clauses serve several gates; each takes the helpers it reads"
+)]
+#[path = "shared/residency_clauses.rs"]
+mod residency_clauses;
+
 mod gate {
     use crate::gate_card;
+    use crate::residency_clauses::{
+        c1_clause, c7_clause, layer_seeds, passes_clause, seeds, transform_check, transform_verdict,
+    };
     use bloomery_gpu::GpuModel;
     use bloomery_gpu::checkpoint::prompt_marked;
-    use bloomery_gpu::host::served::TierBody;
+    use bloomery_gpu::host::PassKind;
+    use bloomery_gpu::host::served::{TierBody, prompt_pass};
+    use bloomery_gpu::host::swap::{PassReport, Residency};
     use bloomery_gpu::hybrid::Slot;
     use bloomery_gpu::imatrix::Collector;
     use bloomery_gpu::model::StepMode;
@@ -164,6 +182,11 @@ mod gate {
 
     /// The greedy steps [`graph_is_eager`] takes after the prompt.
     const GRAPH_STEPS: usize = 8;
+    /// The residency a server runs over this body.
+    const RESIDENT: Residency = Residency::mid(0, 1);
+    /// The greedy steps of a residency history: 16 planning passes of the rule, which plans every 4
+    /// kept rows.
+    const HIST_STEPS: usize = 64;
     /// The ids [`cut_keeps_the_ring`] cuts and feeds again.
     const CUT: usize = 24;
 
@@ -353,6 +376,18 @@ mod gate {
     }
 
     fn open(path: &Path, load: &Load) -> Result<GpuModel<Body>, GateError> {
+        let mut m = open_with(path, load, HOST_CFG, Residency::Off)?;
+        Body::arm_taps(&mut m, true)?;
+        Body::arm_unit_taps(&mut m, true)?;
+        Ok(m)
+    }
+
+    fn open_with(
+        path: &Path,
+        load: &Load,
+        host: HostCfg,
+        lever: Residency,
+    ) -> Result<GpuModel<Body>, GateError> {
         let split = Split::open(path).map_err(|e| format!("{NAME}: {}: {e}", path.display()))?;
         Tier::from_env()?.check_file(path, split.iter_kv().map(|(k, _)| k))?;
         let mut inputs = PlanInputs::read(&split)?;
@@ -397,10 +432,9 @@ mod gate {
         if !as_named {
             return Err(checks_failed());
         }
-        let mut m = Body::open_placed(split, &plan, &inputs, 0, HOST_CFG)?;
-        Body::arm_taps(&mut m, true)?;
-        Body::arm_unit_taps(&mut m, true)?;
-        Ok(m)
+        Ok(Body::open_placed_with(
+            split, &plan, &inputs, 0, host, lever,
+        )?)
     }
 
     /// The units a prompt of `n` ids is fed in: `first`, then as many of the widest as fit.
@@ -1263,6 +1297,78 @@ mod gate {
         Ok(pass)
     }
 
+    /// One history of a residency load: its ids, its last logits, each boundary's pass kind and kept
+    /// rows, and the flips that landed.
+    #[derive(PartialEq)]
+    struct Hist {
+        ids: Vec<u32>,
+        logits: Vec<u32>,
+        passes: Vec<(PassKind, usize)>,
+        landed: usize,
+    }
+
+    /// `ids` as one prompt call from the seed, then [`HIST_STEPS`] greedy steps.
+    fn history(m: &mut GpuModel<Body>, ids: &[u32]) -> Result<Hist, GateError> {
+        let take = |m: &mut GpuModel<Body>| -> Result<Vec<(PassKind, PassReport)>, GateError> {
+            Ok(m.body_parts(NAME)?.2.take_residency_passes())
+        };
+        m.reset()?;
+        m.residency_reset()?
+            .ok_or("the load runs no residency machine")?;
+        take(m)?;
+        let mut out = vec![prompt_pass(m, |m| feed(m, ids))?];
+        for i in 0..HIST_STEPS {
+            out.push(m.step(&[out[i]])?);
+        }
+        let ended = take(m)?;
+        Ok(Hist {
+            ids: out,
+            logits: m.logits()?.into_iter().map(f32::to_bits).collect(),
+            passes: ended.iter().map(|(k, r)| (*k, r.kept)).collect(),
+            landed: ended.iter().map(|(_, r)| r.landed).sum(),
+        })
+    }
+
+    /// The common machine over a load of `path` with half of each layer's experts on the card
+    /// ([`RESIDENT`]; the module's doc names the clauses).
+    fn residency(path: &Path, ids: &[u32]) -> Result<bool, GateError> {
+        let load = Load {
+            name: "low-resident",
+            file: File::Low,
+            experts: Experts::Split,
+            top_k: None,
+            sets: &[],
+        };
+        // The machine's victims are served from resident pages.
+        let host = HostCfg {
+            populate: true,
+            ..HOST_CFG
+        };
+        tier::sc("residency")?;
+        let mut m = open_with(path, &load, host, RESIDENT)?;
+        m.body_parts(NAME)?.2.log_residency(2 * HIST_STEPS);
+        let first = history(&mut m, ids)?;
+        let mut ok = passes_clause(&first.passes, HIST_STEPS);
+        {
+            let body = m.body(NAME)?;
+            let machine = body.hybrid().swap().ok_or("the load runs no machine")?;
+            let source = body.residency_source().ok_or("the load holds no source")?;
+            let layers = layer_seeds(machine, body.hybrid().slots().layers())?;
+            let (checked, bad) = transform_check(m.gpu(), machine, source, &layers)?;
+            ok &= transform_verdict(checked, &bad);
+        }
+        let again = history(&mut m, ids)?;
+        ok &= c1_clause(first.ids.len(), first.landed, first == again);
+        let reset = m
+            .residency_reset()?
+            .ok_or("the load runs no residency machine")?;
+        let body = m.body(NAME)?;
+        let machine = body.hybrid().swap().ok_or("the load runs no machine")?;
+        let lists = seeds(machine, body.hybrid().slots().layers())?;
+        ok &= c7_clause(&reset, machine, &lists);
+        Ok(ok)
+    }
+
     pub(super) fn run() -> Result<(), GateError> {
         if Tier::from_env()? != Tier::Fixture {
             return Err(format!("{NAME} runs on the fixture tier: its sets are the cut's").into());
@@ -1331,6 +1437,8 @@ mod gate {
             }
         }
         ok &= legs_agree(&shorts)?;
+        let man = RefManifest::open(&tier::fixture_set("reference", &TF, SHORT)?, &TF)?;
+        ok &= residency(&files[File::Low as usize], GlmSet::read(&man)?.tokens)?;
         tier::expect_fixture_oracle(NAME, declared)?;
         println!("{}", tier::tally_line());
         if !ok {

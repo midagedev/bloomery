@@ -13,7 +13,8 @@ longer) and the ids after it. Runs on the box under the lease:
 An arm is NAME:K=V[,K=V...], its levers, on `--bin` or on the server `--arm-bin NAME=PATH` names for it. A round starts one server an arm, in an order that rotates by one a round, and asks every
 fixture `--reps` times (a server's first repetition is its cold one and is marked so). A line a request: decode tok/s and prompt tok/s are the
 server's own timings (`other-busy` names a compute process of someone else's on the card before or after it), `rounds` its generated ids over its accepted drafts. The table at the end holds the mean of the warm requests.
-conv0 and prose0 are conv's and prose's prompts at temperature 0. The table ends with each text's ids by arm: at temperature 0, and at any with
+conv0, prose0 and ko0 are conv's, prose's and ko's prompts at temperature 0. `--n` gives every text one count of ids in place of its own, and
+`--prefill-reps` asks each prefill in that many of the repetitions, the last ones. The table ends with each text's ids by arm: at temperature 0, and at any with
 `--by-steps`, arms that differ are named with the first position that does, and the exit code is 2; another sampled text's difference is printed as
 information (an arm that steps the prompt's last id rounds its first row otherwise than one that reads it in the last ubatch).
 An arm whose server ends or does not come up is a REFUSED row with the server's last lines; the other arms run on, and the exit code is 1.
@@ -35,7 +36,7 @@ from pathlib import Path
 
 DECODE = {"conv": (1200, 0.6), "struct": (8192, 0.0), "prose": (1200, 0.6), "ko": (1200, 0.6)}
 # The sampled texts' prompts at temperature 0, where every arm of one build owes the same ids.
-GREEDY = {"conv0": "conv", "prose0": "prose"}
+GREEDY = {"conv0": "conv", "prose0": "prose", "ko0": "ko"}
 DECODE |= {k: (DECODE[of][0], 0.0) for k, of in GREEDY.items()}
 
 
@@ -152,7 +153,12 @@ def main():
     p.add_argument("--by-steps", action="store_true", help="grow a text's prompt by one id a request: every arm "
                    "steps every prompt id alone, so the arms of one build owe the same ids at any temperature")
     p.add_argument("--struct-n", type=int, default=DECODE["struct"][0])
+    p.add_argument("--n", type=int, help="ids of every decode request, --struct-n's too; unset, each text's own")
+    p.add_argument("--prefill-reps", type=int, help="repetitions that ask the prefills, the last ones; unset, all")
     a = p.parse_args()
+    prefill_reps = a.reps if a.prefill_reps is None else a.prefill_reps
+    if not 0 <= prefill_reps <= a.reps:
+        raise SystemExit(f"--prefill-reps {prefill_reps} of --reps {a.reps}")
     fx = Path(a.fixtures)
     tests = [t for t in a.t.split(",") if t]
     depths = [int(d) for d in a.p.split(",") if d]
@@ -192,17 +198,18 @@ def main():
                 for k in range(a.reps):
                     for t in tests:
                         n, temp = DECODE[t]
+                        n = a.n or (a.struct_n if t == "struct" else n)
                         if a.by_steps:
                             for m in range(1, len(prompts[t])):
                                 ask(a, srv.p.pid, prompts[t][:m], 1, 0.0, 1)
-                        v, tm, beside = ask(a, srv.p.pid, prompts[t], a.struct_n if t == "struct" else n, temp, 1 if a.by_steps else None)
+                        v, tm, beside = ask(a, srv.p.pid, prompts[t], n, temp, 1 if a.by_steps else None)
                         row(warm, r, name, t, k, tm, f"tok/s {tm['predicted_per_second']:8.1f}", tm["predicted_per_second"], a.reps, beside)
                         ids = v.get("tokens") or []
                         h = hashlib.sha256(json.dumps(ids).encode()).hexdigest()[:10]
                         texts.setdefault((t, h), []).append(f"{name}/r{r + 1}/{k + 1}")
                         kept.setdefault(t, {})[h] = ids
                         (out / f"{name}-r{r + 1}-{k + 1}-{t}.json").write_text(json.dumps({"ids": ids, "text": v.get("content"), "timings": tm}))
-                    for d in depths:
+                    for d in depths if k >= a.reps - prefill_reps else []:
                         v, tm, beside = ask(a, srv.p.pid, nonced[(d, k)], 2, 0.0)
                         row(warm, r, name, f"pp{d}", k, tm, f"pp {tm['prompt_per_second']:8.0f}", tm["prompt_per_second"], a.reps, beside)
             finally:

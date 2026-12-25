@@ -11,12 +11,14 @@ pub mod body;
 pub mod collect;
 mod ffn;
 pub mod prefill;
+pub mod resid;
 pub mod rings;
 mod step;
 mod taps;
 mod tensors;
 
 pub use body::{Body, GlmLoopModel};
+pub use ffn::N_USED;
 pub use taps::StepTaps;
 
 /// The rows from which a unit's shared expert runs over the unit; under them it runs a row at a time.

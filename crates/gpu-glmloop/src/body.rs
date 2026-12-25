@@ -25,7 +25,7 @@ use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::host::swap_source::{ResidencyGlue, ResidencySpec, hosted_stacks};
 use bloomery_gpu::hybrid::{Chain, HostResidency, Hybrid, SlotMap};
 use bloomery_gpu::model::{
-    ChainBody, GpuModel, hosted_hybrid_tiered, refuse_scratch_past, stage_run,
+    ChainBody, GpuModel, HostServed, hosted_hybrid_tiered, refuse_scratch_past, stage_run,
 };
 use bloomery_gpu::ring_list::{Ring, RingListKernels};
 use bloomery_gpu::rope_table::{Direction, RopeSpec, RopeTable};
@@ -43,7 +43,7 @@ use model::arch::glm_loop::{host, spec};
 use model::arch::names;
 use model::embed::EmbedTable;
 use model::placement::Plan;
-use models::Visit;
+use models::{ModelSpec, Visit};
 use runtime::layer::{Layer as LayerKind, hosted};
 
 use crate::attn::{IndexStore, Kernels, LayerStore, Scratch, Words};
@@ -235,18 +235,35 @@ impl Rows {
 }
 
 impl Body {
-    /// `file` resident by `plan`, which `inputs` made: the trunk on card `card`, the routed experts
-    /// where the plan put them.
+    /// [`Body::open_placed_with`] with every expert staying where the plan put it.
     ///
     /// # Errors
-    /// By name: a plan with an expert tier card or more than one stage card, a tensor of a type no
-    /// launch reads, a context past the trained one, and buffers past the plan's counts.
+    /// [`Body::open_placed_with`]'s.
     pub fn open_placed(
         file: Split,
         plan: &Plan<'_>,
         inputs: &PlanInputs,
         card: usize,
         host: HostCfg,
+    ) -> Result<GlmLoopModel, GpuError> {
+        Body::open_placed_with(file, plan, inputs, card, host, Residency::Off)
+    }
+
+    /// `file` resident by `plan`, which `inputs` made: the trunk on card `card`, the routed experts
+    /// where the plan put them and, under a `lever` other than [`Residency::Off`], moved between the
+    /// card and the host by the common machine, whose rule counts a looped layer's picks at each of
+    /// its visits.
+    ///
+    /// # Errors
+    /// By name: a plan with an expert tier card or more than one stage card, a tensor of a type no
+    /// launch reads, a context past the trained one, and buffers past the plan's counts.
+    pub fn open_placed_with(
+        file: Split,
+        plan: &Plan<'_>,
+        inputs: &PlanInputs,
+        card: usize,
+        host: HostCfg,
+        lever: Residency,
     ) -> Result<GlmLoopModel, GpuError> {
         if !plan.machine.tiers.is_empty() {
             return Err(GpuError::plan(
@@ -256,18 +273,34 @@ impl Body {
         }
         let run = hosted(&inputs.spec.layers).map_err(|e| GpuError::shape(WHAT, e.to_string()))?;
         let stacks = Arc::new(hosted_stacks(&inputs.model, WHAT, (run.len(), true))?);
-        let fixed = ResidencySpec::hosted(Residency::Off, ffn::N_USED, 1, stacks);
-        GpuModel::load_placed_with(
+        let moved = ResidencySpec::hosted(lever, ffn::N_USED, 1, stacks);
+        let mut m = GpuModel::load_placed_with(
             file,
             plan,
             card,
             host,
-            fixed,
+            moved,
             |_, _, _, _| Ok(()),
             |gpu, file, w, set, glue| {
                 Body::load(gpu, (file, w), (plan, inputs, card), host, (set, glue))
             },
-        )
+        )?;
+        let (gpu, _, body) = m.body_parts(WHAT)?;
+        body.start_residency(gpu)?;
+        body.count_visits(&inputs.spec, run)?;
+        Ok(m)
+    }
+
+    /// The machine's tally told how often a pass visits each layer of `run`, and a prompt call that
+    /// gives back what it moved told to do so whole at its end: its last walk picks a looped layer
+    /// again after the visit a layer's own return would follow. Nothing on a load with no machine.
+    fn count_visits(&mut self, spec: &ModelSpec, run: Range<usize>) -> Result<(), GpuError> {
+        let Some(tally) = self.shell.hybrid_mut().swap_tally() else {
+            return Ok(());
+        };
+        let visits: Vec<u32> = run.map(|l| spec.passes_of(l)).collect();
+        tally.set_visits(&visits)?;
+        self.units.stream_mut().set_return_at_end(true)
     }
 
     fn load(

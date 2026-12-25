@@ -7,9 +7,7 @@
 //!   `--parallel` above 1 is refused by name;
 //! - a request keeps the prefix it shares with the slot where the ring still holds the window, else
 //!   back to the nearest checkpoint a prompt call took (`app::arch::glmloop`);
-//! - every expert stays where the plan put it, so the seat resolves no residency word and a set
-//!   `BLOOMERY_RESIDENCY` is refused by name, as is `BLOOMERY_PREFILL_GROUP`: a prompt runs one unit
-//!   of rows a walk;
+//! - `BLOOMERY_PREFILL_GROUP` is refused by name: a prompt runs one unit of rows a walk;
 //! - no draft: the file's next-token layer is not run.
 //!
 //! The chat surface is the file's own template: its calls are GLM's key/value markup
@@ -39,10 +37,13 @@ const USAGE: &str = "usage: bloomery-serve --model glmloop [-m PATH | --hf <repo
                      [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--checkpoint-budget SIZE] \
                      [--api-key KEY] [--api-key-file FNAME]";
 
-/// The levers this seat acts on: the plan's card budget, the host set's load settings, the engine
-/// thread's pin, the host legs' lane rule, the start screen and the schema jump.
+/// The levers this seat acts on: the plan's card budget, the expert residency (unset, the common serving
+/// word), the host set's load settings, the engine
+/// thread's pin, the host legs' lane rule, the start screen, the schema jump and the step statistics
+/// (`BLOOMERY_STEP_STATS`: the common hybrid seat's `stat step` a pass).
 pub const ACTS_ON: &[&str] = &[
     bloomery_levers::CARD_BUDGET,
+    bloomery_levers::RESIDENCY,
     bloomery_levers::HOST_POPULATE,
     bloomery_levers::HOST_LOCK,
     bloomery_levers::CARD_DONTNEED,
@@ -51,6 +52,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::HOST_LANES,
     bloomery_levers::SCREEN,
     bloomery_levers::SCHEMAJUMP,
+    bloomery_levers::STEP_STATS,
 ];
 
 /// Architecture-specific facts; the common owner plans and serves the slot.
@@ -66,7 +68,6 @@ impl Family for GlmLoop {
     const ALIAS: &'static str = "glm-5.4";
     const FAMILY: &'static str = "glmloop";
     const SERVES: &'static str = "glm_loop";
-    const RESIDENCY: bool = false;
 
     fn accepts(arch: Arch) -> bool {
         matches!(arch, Arch::GlmLoop)

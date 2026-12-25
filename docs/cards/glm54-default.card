@@ -1,0 +1,21 @@
+# glm54-default: GLM-5.4 on one RTX 5090 as the seat serves it with no lever set (the residency machine at mid-p0-s1) against the
+# family's first build, whose experts stay where the plan put them. Two binaries, one file, one plan (1,531 card experts at ctx 8192).
+# [measured, glm54-resid] the machine over a fixed set on one binary: +25.9 % +- 1.9. The two builds' fixed sets read 11.62 and 11.71
+# (glm54-first, page cache warm) against 11.61 to 11.69 (glm54-resid): no difference of the builds is expected.
+# [derived] the 4,126-id prompt: a prompt call moves no expert, so it runs over the set the requests before it left. The first build
+# reads 47.8 tok/s with 8 % of the experts on the card; a hot set takes up to 34 % of the picks where the text is alike and 8 %
+# where it is not: 47 to 60 tok/s. Read beside the term, no part of it.
+# Outcome (one lease, 3 rounds, second request of each server): the first build 11.71, 11.60, 11.63; default 14.64, 14.62, 14.72 tok/s:
+# +25.9 % +- 1.8, inside the band. The 4,126-id prompt: 47.7 against 48.1 tok/s, 86 s in both; the derived 47 to 60 is at its low edge.
+kind: ab
+question: does GLM-5.4 as served by default decode faster than the family's first build by the residency machine's gain?
+term: tg tok/s (timings.predicted_per_second) over 256 ids after a 57 to 77 id chat prompt, second request of each server, mean of
+  a conversation, a code and a Korean prompt, RTX 5090, ctx 8192
+unit: %
+predict: 22..29
+rounds: 3
+condition: one lease, the 5090 alone, tools/ref/fixture-serve.py with a binary an arm, no lever set, three servers an arm in turned
+  order, two requests a text and one 4,096-id prompt a server; the default arm's log says residency=mid-p0-s1
+decide-in: the number the family's row quotes
+decide-below: under +22 %: read the census share and the plan lines of both arms
+decide-above: over +29 %: read the first build's rows for faults

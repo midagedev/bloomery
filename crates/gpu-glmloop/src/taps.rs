@@ -234,6 +234,43 @@ impl Body {
         })
     }
 
+    /// The stored layer of each routed visit, in the walk's order.
+    #[must_use]
+    pub fn routed_visits(&self) -> Vec<usize> {
+        let layers = self.visits.iter().map(|v| v.layer as usize);
+        layers.filter(|&l| self.kinds[l].host_leg()).collect()
+    }
+
+    /// The experts each routed visit picked, `N_USED` a row, over the rows of the last step or, with
+    /// `unit`, of the last prompt unit: the routed visits alone, in the walk's order. Blocking.
+    ///
+    /// # Errors
+    /// By name: taps that are not armed, and armed ones no pass has written since.
+    pub fn picks(&self, gpu: &Gpu, unit: bool) -> Result<Vec<Vec<u32>>, GpuError> {
+        let taps = match (unit, self.unit_taps.as_ref()) {
+            (false, _) => self.armed()?,
+            (true, Some(taps)) => taps,
+            (true, None) => {
+                return Err(GpuError::State {
+                    what: WHAT,
+                    missing: "armed unit taps (Body::arm_unit_taps)",
+                });
+            }
+        };
+        if taps.held == 0 {
+            return Err(GpuError::State {
+                what: WHAT,
+                missing: "a pass that wrote the armed taps (a step writes them under StepMode::Eager alone)",
+            });
+        }
+        let routed = |v: &&models::Visit| self.kinds[v.layer as usize].host_leg();
+        let visits = self.visits.iter().zip(&taps.picks);
+        visits
+            .filter(|(v, _)| routed(v))
+            .map(|(_, ids)| Ok(span(WHAT, ids, 0, taps.held * N_USED)?.to_host_vec(gpu.stream())?))
+            .collect()
+    }
+
     /// Arm or disarm the taps of `m`'s prompt units, which hold the rows of the last unit fed.
     ///
     /// # Errors

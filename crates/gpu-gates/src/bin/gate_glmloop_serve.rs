@@ -8,8 +8,9 @@
 //!
 //! A second slot is refused by name (the body's rings hold one sequence), which `bloomery-serve`'s own
 //! test holds. The clauses are the shared ones (`shared/serve_gate.rs`) at the seat's facts: the seat
-//! loads the file at the context it was asked for, prints no residency word (every expert stays where
-//! the plan put it), answers a chat turn, and keeps the prefix a request shares with the slot by the
+//! loads the file at the context it was asked for, prints its residency word (the servers run
+//! `BLOOMERY_RESIDENCY=off`: the machine moves experts with the history of requests, and a value then
+//! differs by which leg summed it), answers a chat turn, and keeps the prefix a request shares with the slot by the
 //! body's cut: by position within the ring's reach and at a prompt call's checkpoints past it, its
 //! answers judged here ([`serve_gate::Cut::CheckpointBand`]). The reasoning split and the turn end read
 //! what the model writes, which the cut does not: they are the real file's (`Tag::FileBound`).
@@ -297,12 +298,12 @@ mod gate {
             "tool_call_is_parsed",
             scripted_call(&template, SCRIPTED_CALL, &dir)?,
         );
-        // The seat resolves no residency word, so its log must hold no `residency lever` record.
+        // The clauses compare values, which hold where every expert stays where the plan put it.
         ok &= serve_gate::served_with_more(
             &c,
             &dir,
             serve_gate::Ask::THINK_SPAN,
-            (false, &[]),
+            (true, &[(bloomery_levers::RESIDENCY, Some("off"))]),
             &mut |url: &dyn Fn(&str) -> String, d: &Path| {
                 let mut held = true;
                 check(

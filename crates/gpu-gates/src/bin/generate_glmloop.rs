@@ -2,6 +2,7 @@
 //! session of the `glm_loop` body (`crates/gpu-glmloop`).
 //!
 //!     generate_glmloop (--chat TEXT)... | --tokens a,b,c [-n N] [--ctx C] [--effort low|high] [--host-only]
+//!                      [--routes DIR]
 //!     generate_glmloop --plan [--ctx C] [--host-only]
 //!     generate_glmloop --imatrix OUT --text FILE [--ctx C] [--chunks N] [--save-every K] [--resume]
 //!
@@ -12,6 +13,10 @@
 //! `--chat` renders its text as one user turn by the file's own chat template, `--effort` the template's
 //! `reasoning_effort` (its own default without it), and each `--chat` runs from an empty model on one load.
 //! `--tokens` feeds ids as they are. A run is greedy and stops after N ids or at an end-of-generation id.
+//! `--routes` also writes what the router picked, a file a prompt: `DIR/<k>.u16`, for every position run
+//! the 8 experts of each routed visit in the walk's order, little-endian (`[positions][visits][8]`); its
+//! `routes` line on stdout names the file, its positions, how many of them were the prompt's and the
+//! stored layer of each visit. The copies cost a launch a visit, so such a run's `look` times nothing.
 //! `--plan` prints the plan's lines and ends before the load: it reads the shards' headers alone.
 //!
 //! `--imatrix` collects instead of generating (`bloomery_gpu_gates::imatrix_walk`): FILE cut into chunks of
@@ -45,8 +50,8 @@ mod cli {
     use bloomery_gpu::host::served::TierBody;
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_gates::{GateError, imatrix_walk, ref_model_path};
-    use bloomery_gpu_glmloop::collect;
     use bloomery_gpu_glmloop::prefill::{T_MAX, prompt};
+    use bloomery_gpu_glmloop::{Body, GlmLoopModel, N_USED, collect};
     use bloomery_levers::{CARD_BUDGET, HOST_LOCK, HOST_POPULATE};
     use gguf::{Split, Value};
     use runtime::{Target, Want};
@@ -57,7 +62,7 @@ mod cli {
     const NAME: &str = "generate_glmloop";
 
     /// The flags that take a value, then those that take none.
-    const VALUED: [&str; 9] = [
+    const VALUED: [&str; 10] = [
         "--chat",
         "--tokens",
         "-n",
@@ -67,6 +72,7 @@ mod cli {
         "--text",
         "--chunks",
         "--save-every",
+        "--routes",
     ];
     const SWITCHES: [&str; 3] = ["--host-only", "--plan", "--resume"];
 
@@ -185,6 +191,7 @@ mod cli {
                 "--ctx",
                 "--effort",
                 "--host-only",
+                "--routes",
             ],
         )?;
         let n = args.count("-n")?.unwrap_or(64);
@@ -198,17 +205,101 @@ mod cli {
                 )));
             }
         }
+        let dir = args.text("--routes").map(Path::new);
+        if dir.is_some() {
+            // A replayed step writes no tap.
+            ask.mode = StepMode::Eager;
+        }
         let mut s = opened(&ask)?;
-        for ids in &prompts {
-            greedy(&mut s, &tok, ids, n)?;
+        let Some(dir) = dir else {
+            for ids in &prompts {
+                greedy(&mut s, &tok, ids, n)?;
+            }
+            return Ok(());
+        };
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        Body::arm_taps(s.model_mut(), true)?;
+        Body::arm_unit_taps(s.model_mut(), true)?;
+        for (k, ids) in prompts.iter().enumerate() {
+            routes(&mut s, &tok, ids, n, &dir.join(format!("{k}.u16")))?;
         }
         Ok(())
+    }
+
+    /// `n` greedy ids after `ids` from an empty model, every position's picks into `out`.
+    fn routes(
+        s: &mut GlmLoopSession,
+        tok: &Tokenizer,
+        ids: &[u32],
+        n: usize,
+        out: &Path,
+    ) -> Result<(), GateError> {
+        let m = s.model_mut();
+        m.reset()?;
+        // Positions, then visits, then ranks.
+        let mut rows: Vec<u16> = Vec::new();
+        let mut keep = |m: &GlmLoopModel, unit: bool| -> Result<usize, GateError> {
+            let picks = m.body(NAME)?.picks(m.gpu(), unit)?;
+            let held = picks.first().map_or(0, |p| p.len() / N_USED);
+            for row in 0..held {
+                for visit in &picks {
+                    let of = &visit[row * N_USED..][..N_USED];
+                    for &id in of {
+                        rows.push(u16::try_from(id)?);
+                    }
+                }
+            }
+            Ok(held)
+        };
+        let (mut next, mut fed) = (0, 0);
+        for unit in ids.chunks(T_MAX) {
+            next = prompt(m, unit)?;
+            fed += keep(m, true)?;
+        }
+        if fed != ids.len() {
+            return Err(refuse(format!("{fed} rows of picks for {} ids", ids.len())));
+        }
+        let (mut said, mut row) = (vec![next], vec![0.0; m.n_vocab()?]);
+        while said.len() < n && !tok.eog().contains(&next) {
+            m.step(&[next])?;
+            fed += keep(m, false)?;
+            m.logits_into(&mut row)?;
+            next = argmax(&row)?;
+            said.push(next);
+        }
+        let bytes: Vec<u8> = rows.iter().flat_map(|id| id.to_le_bytes()).collect();
+        std::fs::write(out, bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+        println!("text {:?}", tok.decode(&said));
+        let layers = m.body(NAME)?.routed_visits();
+        println!(
+            "routes {} positions={fed} prompt={} visits={layers:?}",
+            out.display(),
+            ids.len()
+        );
+        Ok(())
+    }
+
+    /// The first of the largest logits; a row with one that is no number is refused by name.
+    fn argmax(row: &[f32]) -> Result<u32, GateError> {
+        if let Some(i) = row.iter().position(|v| v.is_nan()) {
+            return Err(refuse(format!("logit {i} is not a number")));
+        }
+        let mut best = 0;
+        for (i, v) in row.iter().enumerate() {
+            if *v > row[best] {
+                best = i;
+            }
+        }
+        Ok(u32::try_from(best)?)
     }
 
     /// The runs' ids: `--tokens`, or each `--chat` as the file's template renders it.
     fn prompts(args: &Args, path: &Path, tok: &Tokenizer) -> Result<Vec<Vec<u32>>, GateError> {
         if let Some(ids) = args.text("--tokens") {
-            args.only("--tokens", &["--tokens", "-n", "--ctx", "--host-only"])?;
+            args.only(
+                "--tokens",
+                &["--tokens", "-n", "--ctx", "--host-only", "--routes"],
+            )?;
             let ids = ids.split(',').map(|id| id.trim().parse());
             return Ok(vec![ids.collect::<Result<_, _>>()?]);
         }
