@@ -40,12 +40,17 @@
 //!   of the prompt, whose proposals are kept. The same ids both times.
 //! - `whole_card_verify_is_steps`: `verify_is_steps` and `commit_takes_back` at the widest pass on
 //!   the load with no host share (`arm_verify`, whose second call is refused by name).
-//! - `second_stream_is_steps`: the same on a whole-card load whose passes run the output gate's projection and the
-//!   shared expert on a stream beside the chain, as an integrated device's do unasked, opened here on any card
-//!   (`Body::set_verify_stream`): every width as the card runs it, then the narrowest and the widest pass with each
-//!   fork held back past what the chain runs beside it ([`SecondStream::Late`]), so that a launch of the chain that
-//!   reads the fork's rows ahead of the join reads old ones however the card orders the two. The forms the fork
-//!   writes are inside the reserve, and the stream is not changed after a pass.
+//! - `second_stream_is_steps`: the same with passes that run the output gate's projection and the shared expert on a
+//!   stream beside the chain, as an integrated device's do unasked, opened here on any card
+//!   (`Body::set_verify_stream`): every width as the card runs it on a whole-card load and on the placed one, whose
+//!   layers with a host share keep one stream while the others fork (the forks of a pass are counted: two a routed
+//!   layer with no host share, one a dense layer), then on a whole-card load the narrowest and the widest pass with
+//!   each fork held back past what the chain runs beside it ([`SecondStream::Late`]), so that a launch of the chain
+//!   that reads the fork's rows ahead of the join reads old ones. The forms the fork writes are inside the reserve,
+//!   and the stream is not changed after a pass. Two things it does not see. The fixture's shared expert is 256 wide
+//!   beside latent rows of 1,536, where the released model has both at 1,536: a fork that wrote the chain's forms
+//!   would pass here, and only on the released file part from the steps. And a late fork reads the chain's rows
+//!   later, never sooner: a launch of the fork that does not wait for the chain's is not shown.
 //! - `draft_tap_is_the_step`: the draft's tap (`arm_draft`) on the sparse layers: each verified row's
 //!   selected list and hidden row the step's at that position; after a prompt call, of more ids than
 //!   a list is wide and of fewer, lists of the call's last row (every row before it where they fit)
@@ -113,10 +118,11 @@ mod gate {
     };
     use bloomery_gpu_hy4::dfly::Tapped;
     use bloomery_gpu_hy4::{
-        Body, LeaveOut, LiveStore, LiveStores, MAX_ROWS, PASS_ROWS, PassShape, SecondStream,
-        arm_draft, arm_verify, draft_tap_bytes, verify_bytes,
+        Body, LeaveOut, LiveStore, LiveStores, MAX_ROWS, PASS_ROWS, PassShape, RowsPass,
+        SecondStream, arm_draft, arm_verify, draft_tap_bytes, verify_bytes,
     };
     use model::arch::Arch;
+    use model::arch::hy4::hparams::Hparams;
     use model::arch::hy4::place::PlanInputs;
     use model::placement::{Plan, workstation};
     use refset::arch::hy4::fixture::{self, E};
@@ -964,18 +970,26 @@ mod gate {
         Ok(Session::from_model(m, u32::try_from(CTX)?))
     }
 
-    /// Clause `second_stream_is_steps`: the whole-card load with the verify's second stream `how`, over the widths `ms`.
-    fn second_stream_is_steps(
-        ids: &[u32],
-        how: SecondStream,
-        ms: &[usize],
-        reserve: u64,
-    ) -> Result<bool, GateError> {
-        let tag = format!("second_stream_is_steps {how:?}");
+    /// A whole-card load with its verify, in graph mode.
+    fn open_whole() -> Result<S, GateError> {
         let mut m = Body::open(Gpu::new()?, open_split(Arch::Hy4, RECIPE)?, CARD_CTX)?;
         arm_verify(&mut m)?;
-        let one = m.body(NAME)?.verify_device_bytes();
-        let (gpu, w, body) = m.body_parts(NAME)?;
+        m.set_mode(StepMode::Graph);
+        Ok(Session::from_model(m, u32::try_from(CARD_CTX)?))
+    }
+
+    /// Clause `second_stream_is_steps` on `s`, a load that ran no pass, `on` its name: the verify's second stream
+    /// `how`, over the widths `ms`.
+    fn second_stream_is_steps(
+        (mut s, on): (S, &str),
+        (hp, ids): (&Hparams, &[u32]),
+        how: SecondStream,
+        ms: &[usize],
+    ) -> Result<bool, GateError> {
+        let tag = format!("second_stream_is_steps {how:?} {on}");
+        let reserve = verify_bytes(hp, usize::try_from(s.ctx())?)?;
+        let (gpu, w, body) = s.model_mut().body_parts(NAME)?;
+        let (one, hosted) = (body.verify_device_bytes(), body.hosted_layers());
         body.set_verify_stream(gpu, w, how)?;
         let made = body.verify_device_bytes();
         let mut ok = made as u64 <= reserve;
@@ -983,14 +997,30 @@ mod gate {
             "{tag}: the verify's {made} bytes ({one} as loaded) inside its reserve of {reserve} {}",
             verdict(ok)
         );
-        m.set_mode(StepMode::Graph);
-        let mut s = Session::from_model(m, u32::try_from(CARD_CTX)?);
+        // Every layer's attention and every routed layer's shared expert, but on a layer with a host share, which is
+        // routed.
+        let routed = (0..hp.n_layer).filter(|&l| !hp.dense(l)).count();
+        let want = hp.n_layer + routed - 2 * hosted;
+        let forks = |s: &S, mode: &str| -> Result<bool, GateError> {
+            let ran = s.model().body(NAME)?.verify().map_or(0, RowsPass::forks);
+            let good = ran > 0 && ran == want;
+            println!(
+                "{tag} {mode}: {ran} forks a pass of {} layers, {routed} routed, {hosted} with a host share; \
+                 {want} expected {}",
+                hp.n_layer,
+                verdict(good)
+            );
+            Ok(good)
+        };
         let cs = cases(&mut s, ids, &STARTS[..2])?;
         ok &= verify_is_steps(&mut s, &cs, ms, &tag)?;
         ok &= commit_takes_back(&mut s, &cs[..1], &[MAX_ROWS], &tag)?;
+        ok &= forks(&s, "graph")?;
         s.reset()?;
         s.model_mut().set_mode(StepMode::Eager);
-        ok &= verify_is_steps(&mut s, &cs[..1], &[4], &format!("{tag} eager"))?;
+        let eager = format!("{tag} eager");
+        ok &= verify_is_steps(&mut s, &cs[..1], &[4, MAX_ROWS], &eager)?;
+        ok &= forks(&s, "eager")?;
         let (gpu, w, body) = s.model_mut().body_parts(NAME)?;
         let late = body.set_verify_stream(gpu, w, SecondStream::Off).err();
         let good = late
@@ -1121,9 +1151,13 @@ mod gate {
         ok &= commit_takes_back(&mut s, &cs, &[MAX_ROWS], tag)?;
         drop(s);
 
-        let reserve = verify_bytes(&read.hp, CARD_CTX)?;
-        ok &= second_stream_is_steps(&ids, SecondStream::On, &widths, reserve)?;
-        ok &= second_stream_is_steps(&ids, SecondStream::Late, &[2, MAX_ROWS], reserve)?;
+        let text = (&read.hp, ids.as_slice());
+        let placed = (open((&plan, &inputs), Residency::Off, &[])?, "placed");
+        ok &= second_stream_is_steps(placed, text, SecondStream::On, &widths)?;
+        let whole = (open_whole()?, "whole card");
+        ok &= second_stream_is_steps(whole, text, SecondStream::On, &widths)?;
+        let whole = (open_whole()?, "whole card");
+        ok &= second_stream_is_steps(whole, text, SecondStream::Late, &[2, MAX_ROWS])?;
 
         println!("{}", tier::tally_line());
         if !ok {
@@ -1131,7 +1165,7 @@ mod gate {
         }
         println!(
             "PASSED: {NAME}: a verify of 2 to {MAX_ROWS} rows is as many decode steps bit for bit \
-             in every row and every store, on the placed load and the whole-card one, there with \
+             in every row and every store, on the placed load and the whole-card one, on each with \
              the second stream too; a commit of \
              every accepted count leaves the undrafted run's stores and next {AFTER} steps, over a \
              page's end, up to the context's end, before a cut and across a slot swap; the \

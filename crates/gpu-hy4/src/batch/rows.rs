@@ -92,12 +92,14 @@ pub enum SecondStream {
     /// The second stream, on any device. A load has it where its step has one.
     On,
     /// [`SecondStream::On`], each fork behind [`LATE_COPIES`] copies that outlast what the chain runs
-    /// beside it: a launch of the chain that reads the fork's rows before the join reads old ones.
+    /// beside it: a launch of the chain that reads the fork's rows before the join reads old ones. It
+    /// cannot show a fork that reads the chain's rows too early: the copies only put that read off.
     Late,
 }
 
-/// The copies a late fork runs first, and the values of each.
-const LATE_COPIES: usize = 8;
+/// The copies a late fork runs first, and the values of each: past the longest chain a gate puts
+/// beside a fork, the attention of [`MAX_ROWS`] rows launched one by one.
+const LATE_COPIES: usize = 64;
 const LATE_VALUES: usize = 1 << 25;
 
 /// What a pass runs beside its chain, on a stream behind the chain's: the output gate's projection
@@ -111,6 +113,8 @@ pub(super) struct ColSide {
     /// Whether the layer being walked forks. One with a host share keeps one stream: its shared
     /// expert already runs beside the host's experts.
     pub(super) lent: bool,
+    /// The forks of the last walk.
+    forks: usize,
     late: Option<[DeviceBuffer<f32>; 2]>,
 }
 
@@ -124,6 +128,7 @@ impl ColSide {
             branch: Branch::behind(gpu.stream_handle())?,
             forms: ColForms::new(stream, w, &sites, MAX_ROWS)?,
             lent: false,
+            forks: 0,
             late: if late { Some([copy()?, copy()?]) } else { None },
         })
     }
@@ -161,6 +166,7 @@ impl ColSide {
         }
         launches(fork.stream(), &mut self.forms)?;
         fork.leave();
+        self.forks += 1;
         Ok(())
     }
 
@@ -296,7 +302,17 @@ impl RowsPass {
         self.bytes + side
     }
 
-    /// Join a fork that a failed pass left open.
+    /// The forks of the last pass enqueued (a graph's, when it was captured); 0 on one stream. Two a
+    /// routed layer with no host share, one a dense layer, none a layer with one.
+    #[must_use]
+    pub fn forks(&self) -> usize {
+        match &self.p.wide {
+            Arms::Cols(_, Some(side)) => side.forks,
+            _ => 0,
+        }
+    }
+
+    /// Join a fork that a failed pass left open; nothing when none is.
     pub(crate) fn join(&mut self) {
         if let Arms::Cols(_, Some(side)) = &mut self.p.wide {
             drop(side.branch.walk());
@@ -553,11 +569,22 @@ impl RowsWalk<'_> {
             weights,
             ..
         } = buf;
-        if wide.side().is_none()
-            && let Arms::Cols(forms, _) = wide
-        {
-            let at = (&env, gpu.stream());
-            shared_expert(at, forms, (l, m, glu), xn, [fg, fu, fa, shared])?;
+        match wide {
+            // On the second stream since the router.
+            Arms::Cols(_, Some(side)) if side.lent => {}
+            Arms::Cols(forms, _) => {
+                let at = (&env, gpu.stream());
+                shared_expert(at, forms, (l, m, glu), xn, [fg, fu, fa, shared])?;
+            }
+            Arms::Wide(_) => {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!(
+                        "layer {l}: the shared expert of a verify over a prompt pass's wide forms \
+                         (the verify's rows are the step's launches)"
+                    ),
+                ));
+            }
         }
         let (normed, sel, n_card) = match (hy, self.side.as_deref()) {
             (Some(hy), Some(side)) => (hy.boundary().normed(), &*self.sel, side.n_card(l)),
@@ -707,6 +734,9 @@ fn enqueue(gpu: &Gpu, w: &Weights, body: &mut Body, head: &mut Head) -> Result<(
         ..
     } = rows.as_deref_mut().ok_or(NO_VERIFY)?;
     *walked = true;
+    if let Arms::Cols(_, Some(side)) = &mut p.wide {
+        side.forks = 0;
+    }
     let env = Env {
         gpu,
         w,
