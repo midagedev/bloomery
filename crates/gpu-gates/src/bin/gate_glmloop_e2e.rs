@@ -15,9 +15,17 @@
 //! visit by visit too ([`visits_agree`]), and the importance collector's counts with the picks the taps
 //! saw.
 //!
+//! The first file's card load runs once more with its cached latents packed in q8_0 (`card-q8_0`): the
+//! same sets, clauses and bands as the f16 load's. In hq4 (`card-hq4`) a row's 4 bits a value move it past
+//! the first file's bands, so that load has its own ([`HQ4`]). The 3-bit form takes the same path with
+//! another word, and the kernels' own test (`kv_quant_mla512`) holds its rows bit for bit.
+//!
 //! The fourth file is also held in the form llama.cpp's converter writes the same model in
 //! (`glm_loop::fixture::write_form`): both forms leave the same bits everywhere a read looks
 //! ([`forms_agree`]).
+//!
+//! The stores lie in rooms, backed as far as a prompt reaches; with the cache rows' pages on the host
+//! instead of the card, the longest prompt reads the same bits ([`rooms_read_alike`]).
 //!
 //! Each set's prompt is then fed again in units of rows, cut inside the second walk's window, at its edge
 //! and past it ([`unit_widths`]). The units' rows, damp values, lists and picks are held to the same
@@ -63,14 +71,16 @@
 //! a call before it was refused with its slots lent (FAIL-first: a refused call that keeps them). On that load a
 //! call is also held to the units' walk in more than one walk ([`PARTS`]): a long one with a short rest behind it,
 //! which reads the slots the walk lent, and two long ones. The lent slots leave the bits of the card's own
-//! (FAIL-first: a rest that does not wait for them). A long prompt at position 0 clears the heat of the
+//! (FAIL-first: a rest that does not wait for them). Where the card refuses to map the slots into one span the
+//! call is the units' own and says why once, and the next one streams again (FAIL-first: a refusal that ends
+//! the call). A long prompt at position 0 clears the heat of the
 //! sequence before it, as every other call there does (FAIL-first: a walk that asks for no history).
 //! A prompt under the least length reads the units' own bits on
 //! that load, copies nothing, and reads them again after a bulk one.
 //!
 //! A list is a cut of a ranking, so two arithmetics part at its edge: the reference states the score
 //! gap its cut fell in, and a position whose gap is under [`CLEAR_GAP`] is held to a count of moved
-//! rows ([`EDGE_SWAPS`]) instead of the exact list. A gap of zero is a tie the reference itself broke
+//! rows ([`Bands::swaps`]) instead of the exact list. A gap of zero is a tie the reference itself broke
 //! by order, and is not compared.
 
 fn main() -> std::process::ExitCode {
@@ -94,6 +104,7 @@ mod gate {
     };
     use bloomery_gpu::checkpoint::prompt_marked;
     use bloomery_gpu::host::PassKind;
+    use bloomery_gpu::host::bulk::LoanStep;
     use bloomery_gpu::host::bulk_layers::Seats;
     use bloomery_gpu::host::served::{TierBody, prompt_pass};
     use bloomery_gpu::host::swap::{PassReport, Residency};
@@ -102,6 +113,7 @@ mod gate {
     use bloomery_gpu::imatrix::Collector;
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu::{GpuError, GpuModel};
+    use bloomery_gpu_gates::generate::stage_pages;
     use bloomery_gpu_gates::imatrix_walk;
     use bloomery_gpu_gates::prompts::{GreedyRow, compare_forced};
     use bloomery_gpu_gates::rel::rel;
@@ -110,10 +122,11 @@ mod gate {
     use bloomery_gpu_glmloop::prefill::{T_MAX, prompt as feed, prompt_call, set_prefill_group};
     use bloomery_gpu_glmloop::rings::CHECKPOINT_TAIL;
     use bloomery_gpu_glmloop::{Body, BulkArm, GATED_FROM, StepTaps, collect, plan_short};
-    use bloomery_levers::HostCfg;
+    use bloomery_levers::{HostCfg, KvHost};
     use gguf::Split;
     use model::arch::glm_loop::hparams::{ARCH, ARCH_LLAMA_CPP};
     use model::arch::glm_loop::place::{self, PlanInputs};
+    use model::arch::kv_quant::{KvSideFmt, unpack_latent_512_host};
     use model::arch::names;
     use model::placement::{ArenaFloor, PlanLevers, expert_nvme_tier_at, workstation};
     use models::{Mixer, Selector, Visit};
@@ -144,6 +157,8 @@ mod gate {
         gap: Option<f64>,
         /// The picks of a routed row that may part, of the eight.
         picks: usize,
+        /// The rows of a list a cut in a smaller gap than [`CLEAR_GAP`] may move.
+        swaps: usize,
     }
 
     /// The cut's widest file. Beside each value: the largest the program reads over its loads, then the
@@ -164,6 +179,8 @@ mod gate {
         gap: Some(GAP_FLOOR as f64),
         // 1; 3 (the shared layers' own list).
         picks: 2,
+        // 6; 7 (the shared layers' own list).
+        swaps: 6,
     };
 
     /// The cut in the released mix, whose Q4_K projections and Q3_K experts carry the distance: what it
@@ -180,6 +197,31 @@ mod gate {
         // The mix moves a gap by up to 9.6e-1, past every margin the greedy clause reads.
         gap: None,
         picks: 4,
+        swaps: WIDE.swaps,
+    };
+
+    /// The widest file with its cached latents in hq4, whose 4 bits a value carry the distance: what it
+    /// holds is that a packed row is read as what was packed. Beside each value: the largest the load
+    /// reads over its three sets, in steps, in units and between the two, then what it reads where the
+    /// packer puts every code half a step low.
+    // PIN(2026-12-26, RTX 5090): the first bands of a load in this form.
+    const HQ4: Bands = Bands {
+        // 1.11e-1; @@row@@.
+        row: 1.45e-1,
+        // 2.18e-1, units against steps; @@parted@@.
+        parted: 3.0e-1,
+        // 3.36e-3; @@beta_mean@@.
+        beta_mean: 5.0e-3,
+        // 1.52e-2; @@beta@@.
+        beta: 2.5e-2,
+        // 6.19e-2; @@logits@@.
+        logits: 8.0e-2,
+        // 1.11e-1; @@gap@@.
+        gap: Some(GAP_FLOOR as f64),
+        // 3; @@picks@@.
+        picks: 4,
+        // 9; @@swaps@@.
+        swaps: 11,
     };
 
     /// The host's and the split load's last logits against the card's, relative L2: 9.65e-4; 1.97e-2 (one
@@ -200,8 +242,6 @@ mod gate {
     /// The score gap of a cut both arithmetics place alike: twice the largest gap a list row crossed,
     /// 4.17e-2.
     const CLEAR_GAP: f32 = 1.0e-1;
-    /// The rows of a list a cut in a smaller gap may move: 5; 7 (the shared layers on a list of their own).
-    const EDGE_SWAPS: usize = 6;
     /// A collected sum against the same squares in f64: `prompt` f32 additions' rounding.
     const SUM_BAND: f64 = 1.0e-4;
     /// A weight's collected sums over units against the steps', relative L2: 4.05e-2, where a row's pick
@@ -219,6 +259,9 @@ mod gate {
 
     /// The experts a layer keeps on the host under [`Experts::Paged`], of 256.
     const PAGED_KEEP: u64 = 128;
+
+    /// The roped values of a latent row, ahead of the latent.
+    const ROPE: usize = 64;
 
     /// The experts a layer routes over.
     const N_EXPERT: usize = 256;
@@ -327,16 +370,36 @@ mod gate {
         file: File,
         experts: Experts,
         top_k: Option<usize>,
+        /// The form the cached latents are stored in.
+        kv: KvSideFmt,
         sets: &'static [&'static str],
     }
 
+    impl Load {
+        fn bands(&self) -> &'static Bands {
+            match self.kv {
+                KvSideFmt::Hq4 => &HQ4,
+                _ => self.file.bands(),
+            }
+        }
+
+        /// What the load's units may lie from its own steps ([`units_are_steps`]).
+        fn own_bands(&self) -> &'static Bands {
+            match self.kv {
+                KvSideFmt::Hq4 => &HQ4,
+                _ => &WIDE,
+            }
+        }
+    }
+
     /// The last load is the one the importance collector walks, attached for the rest of the process.
-    const LOADS: [Load; 10] = [
+    const LOADS: [Load; 12] = [
         Load {
             name: "card",
             file: File::Wide,
             experts: Experts::Card,
             top_k: None,
+            kv: KvSideFmt::F16,
             sets: &[SHORT, MID, LONG],
         },
         Load {
@@ -344,6 +407,7 @@ mod gate {
             file: File::Wide,
             experts: Experts::Host,
             top_k: None,
+            kv: KvSideFmt::F16,
             sets: &[SHORT, MID],
         },
         Load {
@@ -351,6 +415,7 @@ mod gate {
             file: File::Wide,
             experts: Experts::Split,
             top_k: None,
+            kv: KvSideFmt::F16,
             sets: &[SHORT, MID],
         },
         Load {
@@ -358,13 +423,31 @@ mod gate {
             file: File::Wide,
             experts: Experts::Card,
             top_k: Some(64),
+            kv: KvSideFmt::F16,
             sets: &[MID_K64],
+        },
+        Load {
+            name: "card-q8_0",
+            file: File::Wide,
+            experts: Experts::Card,
+            top_k: None,
+            kv: KvSideFmt::Q8_0,
+            sets: &[SHORT, MID, LONG],
+        },
+        Load {
+            name: "card-hq4",
+            file: File::Wide,
+            experts: Experts::Card,
+            top_k: None,
+            kv: KvSideFmt::Hq4,
+            sets: &[SHORT, MID, LONG],
         },
         Load {
             name: "low-host",
             file: File::Low,
             experts: Experts::Host,
             top_k: None,
+            kv: KvSideFmt::F16,
             sets: &[SHORT],
         },
         Load {
@@ -372,6 +455,7 @@ mod gate {
             file: File::Low,
             experts: Experts::Split,
             top_k: None,
+            kv: KvSideFmt::F16,
             sets: &[SHORT],
         },
         Load {
@@ -379,6 +463,7 @@ mod gate {
             file: File::Published,
             experts: Experts::Host,
             top_k: None,
+            kv: KvSideFmt::F16,
             sets: &[SHORT],
         },
         Load {
@@ -386,6 +471,7 @@ mod gate {
             file: File::Published,
             experts: Experts::Split,
             top_k: None,
+            kv: KvSideFmt::F16,
             sets: &[SHORT],
         },
         Load {
@@ -393,6 +479,7 @@ mod gate {
             file: File::Mix,
             experts: Experts::Host,
             top_k: None,
+            kv: KvSideFmt::F16,
             sets: &[SHORT],
         },
         Load {
@@ -400,6 +487,7 @@ mod gate {
             file: File::Mix,
             experts: Experts::Paged,
             top_k: None,
+            kv: KvSideFmt::F16,
             sets: &[SHORT, MID],
         },
     ];
@@ -421,6 +509,8 @@ mod gate {
         /// The logits after each of [`unit_widths`]'s units, and every store's rows after the prompt.
         ends: Vec<Vec<f32>>,
         stores: Vec<(String, Vec<u16>)>,
+        /// The form the stores' latents are in.
+        kv: KvSideFmt,
     }
 
     /// The largest value of a clause and where it was read.
@@ -473,7 +563,12 @@ mod gate {
     }
 
     fn open(path: &Path, load: &Load) -> Result<GpuModel<Body>, GateError> {
-        let mut m = open_with(path, load, (HOST_CFG, Residency::Off), None)?;
+        open_backed(path, load, KvHost::Off)
+    }
+
+    /// [`open`] with the stores' pages where `kv_host` puts them.
+    fn open_backed(path: &Path, load: &Load, kv_host: KvHost) -> Result<GpuModel<Body>, GateError> {
+        let mut m = open_with(path, load, (HOST_CFG, Residency::Off), (None, kv_host))?;
         Body::arm_taps(&mut m, true)?;
         Body::arm_unit_taps(&mut m, true)?;
         Ok(m)
@@ -485,7 +580,7 @@ mod gate {
         path: &Path,
         load: &Load,
         (host, lever): (HostCfg, Residency),
-        group: Option<usize>,
+        (group, kv_host): (Option<usize>, KvHost),
     ) -> Result<GpuModel<Body>, GateError> {
         let split = Split::open(path).map_err(|e| format!("{NAME}: {}: {e}", path.display()))?;
         Tier::from_env()?.check_file(path, split.iter_kv().map(|(k, _)| k))?;
@@ -493,6 +588,7 @@ mod gate {
         if let Some(k) = load.top_k {
             select(&mut inputs, k)?;
         }
+        inputs.kv = inputs.kv.with_latent_kv(load.kv)?;
         if let Some(g) = group {
             place::configure_group(&mut inputs, g)?;
             inputs = inputs.with_stream()?;
@@ -507,9 +603,12 @@ mod gate {
         };
         let levers = PlanLevers {
             card_experts_cap: cap,
+            kv_host,
             ..PlanLevers::default()
         };
-        let machine = workstation::plan_on(gate_card::room()?, inputs.spec.layers.len());
+        let card = gate_card::room()?;
+        inputs.set_room_pages(stage_pages(card, &levers)?);
+        let machine = workstation::plan_on(card, inputs.spec.layers.len());
         let mut plan = inputs.plan(&machine, CTX, &levers)?;
         if load.experts == Experts::Paged {
             let room = inputs.room.0;
@@ -566,6 +665,7 @@ mod gate {
             last: 0,
             ends: Vec::new(),
             stores: Vec::new(),
+            kv: m.body(NAME)?.latent_kv(),
         };
         let mut end = 0;
         let ends: Vec<usize> = unit_widths(&FIRST_UNITS, s.tokens.len())
@@ -606,6 +706,7 @@ mod gate {
             last: 0,
             ends: Vec::new(),
             stores: Vec::new(),
+            kv: m.body(NAME)?.latent_kv(),
         };
         let mut at = 0;
         for w in unit_widths(&FIRST_UNITS, s.tokens.len()) {
@@ -626,11 +727,22 @@ mod gate {
         Ok(out)
     }
 
-    /// The relative L2 of two stores' rows, which hold binary16 values.
-    fn store_rel(ours: &[u16], theirs: &[u16]) -> f64 {
-        let wide =
+    /// The values the rows of a store `name` hold: binary16 ones, but for a latent of another form
+    /// behind its row's [`ROPE`] rope values.
+    fn wide(name: &str, kv: KvSideFmt, v: &[u16]) -> Result<Vec<f32>, GateError> {
+        let half =
             |v: &[u16]| -> Vec<f32> { v.iter().map(|&h| gguf::quant::half_to_f32(h)).collect() };
-        rel(&wide(ours), &wide(theirs))
+        if name.ends_with(".index_keys") {
+            return Ok(half(v));
+        }
+        let packed = kv.packed_row_u16s(512).ok_or("a latent of whole blocks")?;
+        let mut out = Vec::new();
+        for row in v.chunks(ROPE + packed) {
+            let (rope, latent) = row.split_at(ROPE);
+            out.extend(half(rope));
+            out.extend(unpack_latent_512_host(kv, latent).ok_or("a store of whole rows")?);
+        }
+        Ok(out)
     }
 
     /// The first row of each store that is not the other's bits, over `n` positions; a ring's rows are its
@@ -659,10 +771,14 @@ mod gate {
     /// each damp value, each list and pick, the logits after each unit, and every row a later step reads.
     /// The two run other kernels (a GEMM's quantized columns, a step's row), each as far from the
     /// reference as from the other, so what parts them is held to the bands that hold each to the
-    /// reference ([`WIDE`], [`EDGE_SWAPS`]). Read here, and with the second walk reading the first's rows:
+    /// reference: `own`, the first file's ([`WIDE`]) whatever the file, and [`HQ4`] in that form. Read here, and with the second walk reading the first's rows:
     /// a row 6.4e-2, 7.8e-1; the logits 2.7e-2, 4.4e-1; a store 3.1e-2, 2.6e-1; the picks two, five. A damp
     /// value reads 6.2e-3.
-    fn units_are_steps(tag: &str, units: &Read, steps: &Read) -> Result<bool, GateError> {
+    fn units_are_steps(
+        tag: &str,
+        (units, steps): (&Read, &Read),
+        own: &Bands,
+    ) -> Result<bool, GateError> {
         if !tier::run_clause("units_are_steps", Tag::SelfConsistency)? {
             return Ok(true);
         }
@@ -698,7 +814,8 @@ mod gate {
         }
         let mut stores = Worst::default();
         for ((name, a), (_, b)) in units.stores.iter().zip(&steps.stores) {
-            stores.add(store_rel(a, b), || name.clone());
+            let off = rel(&wide(name, units.kv, a)?, &wide(name, steps.kv, b)?);
+            stores.add(off, || name.clone());
         }
         let shapes = |r: &Read| {
             let lens: Vec<usize> = r.stores.iter().map(|s| s.1.len()).collect();
@@ -707,12 +824,12 @@ mod gate {
         };
         let whole = shapes(units) == shapes(steps);
         let pass = whole
-            && rows.within(WIDE.parted)
-            && betas.within(WIDE.beta)
-            && logits.within(WIDE.logits)
-            && stores.within(WIDE.parted)
-            && lists <= EDGE_SWAPS
-            && picks <= WIDE.picks;
+            && rows.within(own.parted)
+            && betas.within(own.beta)
+            && logits.within(own.logits)
+            && stores.within(own.parted)
+            && lists <= own.swaps
+            && picks <= own.picks;
         println!(
             "units_are_steps {tag} rows={:.3e} at {} betas={:.3e} at {} logits={:.3e} at {} stores={:.3e} \
              at {} lists_moved={lists} picks_moved={picks} whole={whole} {}",
@@ -848,7 +965,7 @@ mod gate {
 
     /// Every full layer's list at the dumped positions: the reference's exactly where nothing was
     /// left out or its cut fell in a clear gap.
-    fn lists(tag: &str, s: &GlmSet<'_>, r: &Read, _bands: &Bands) -> Result<bool, GateError> {
+    fn lists(tag: &str, s: &GlmSet<'_>, r: &Read, bands: &Bands) -> Result<bool, GateError> {
         let (mut exact, mut wrong, mut edges, mut ties) = (0, Vec::new(), Vec::new(), 0);
         let mut cut = 0;
         for &slot in &s.full_slots {
@@ -878,12 +995,13 @@ mod gate {
         let pass = wrong.is_empty()
             && exact + edges.len() > 0
             && (cut > 0 || !cuts)
-            && moved <= EDGE_SWAPS;
+            && moved <= bands.swaps;
         println!(
-            "lists {tag} exact={}/{exact} (cut in a clear gap {cut}) edges={} most_moved={moved} (cap {EDGE_SWAPS}) ties={ties} \
+            "lists {tag} exact={}/{exact} (cut in a clear gap {cut}) edges={} most_moved={moved} (cap {}) ties={ties} \
              clear_gap={CLEAR_GAP:.1e} {}",
             exact - wrong.len(),
             edges.len(),
+            bands.swaps,
             verdict(pass)
         );
         for w in wrong.iter().take(6) {
@@ -1191,6 +1309,7 @@ mod gate {
                     file,
                     experts,
                     top_k,
+                    kv: KvSideFmt::F16,
                     sets: &[],
                 };
                 let mut m = open(path, &load)?;
@@ -1216,6 +1335,57 @@ mod gate {
             );
             pass &= one;
         }
+        Ok(pass)
+    }
+
+    /// What a load read of a prompt by steps and by units; its rooms' (card, host) bytes at the first position
+    /// and after both; and its visits that read a copy.
+    type OverRooms = ([Read; 2], [(usize, usize); 2], u64);
+
+    /// The cache rows' pages on the host read as those on the card do: the first file's card load fed the
+    /// longest prompt by steps and by units, over rooms of each kind, reads the same bits. The rooms hold
+    /// what the prompt reached and no more: over the card's, none on the host; over the host's, the index
+    /// keys and the rings alone on the card, and the units read their rows from a copy there. Mutants: the
+    /// host's word not passed to the rooms, a room left at the first position a prompt fits, every room
+    /// fitted to its context at the load, a unit's own rows left out of the copy, and the copy kept from
+    /// one visit to the next.
+    fn rooms_read_alike(path: &Path) -> Result<bool, GateError> {
+        if !tier::run_clause("rooms_read_alike", Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let man = RefManifest::open(&tier::fixture_set("reference", &TF, LONG)?, &TF)?;
+        let s = GlmSet::read(&man)?;
+        let over = |kv_host| -> Result<OverRooms, GateError> {
+            let load = Load {
+                name: "rooms",
+                file: File::Wide,
+                experts: Experts::Card,
+                top_k: None,
+                kv: KvSideFmt::F16,
+                sets: &[],
+            };
+            let mut m = open_backed(path, &load, kv_host)?;
+            m.step(&s.tokens[..1])?;
+            let first = m.body(NAME)?.room_mapped();
+            let reads = [read(&mut m, &s)?, read_units(&mut m, &s)?];
+            let body = m.body(NAME)?;
+            Ok((reads, [first, body.room_mapped()], body.staged_visits()))
+        };
+        let (card, on_card, no_copies) = over(KvHost::Off)?;
+        let (host, on_host, copies) = over(KvHost::All)?;
+        let at = [parted(&card[0], &host[0]), parted(&card[1], &host[1])];
+        let [c, h] = [on_card, on_host].map(|m| m.map(|(card, host)| card + host));
+        let grown = c[0] < c[1] && h[0] < h[1];
+        let placed = on_card.iter().all(|m| m.1 == 0)
+            && on_host.iter().all(|&(card, host)| 0 < card && card < host);
+        let copied = no_copies == 0 && copies > 0;
+        let pass = at == [None, None] && grown && placed && copied;
+        println!(
+            "rooms_read_alike ids={} parted=[steps, units]={at:?} (card, host) bytes at 1 and at the end: \
+             off={on_card:?} all={on_host:?} visits read from a copy: {no_copies} {copies} {}",
+            s.tokens.len(),
+            verdict(pass)
+        );
         Ok(pass)
     }
 
@@ -1546,6 +1716,7 @@ mod gate {
             file,
             experts: Experts::Split,
             top_k: None,
+            kv: KvSideFmt::F16,
             sets: &[],
         };
         // The machine's victims are served from resident pages.
@@ -1555,7 +1726,7 @@ mod gate {
         };
         println!("residency load={name}");
         tier::sc("residency")?;
-        let mut m = open_with(path, &load, (host, RESIDENT), None)?;
+        let mut m = open_with(path, &load, (host, RESIDENT), (None, KvHost::Off))?;
         m.body_parts(NAME)?.2.log_residency(2 * HIST_STEPS);
         let first = history(&mut m, ids)?;
         let mut ok = passes_clause(&first.passes, HIST_STEPS);
@@ -1731,13 +1902,14 @@ mod gate {
             file: File::Low,
             experts: Experts::Few,
             top_k: None,
+            kv: KvSideFmt::F16,
             sets: &[],
         };
         let host = HostCfg {
             populate: true,
             ..HOST_CFG
         };
-        let mut m = open_with(path, &load, (host, RESIDENT), Some(GROUP))?;
+        let mut m = open_with(path, &load, (host, RESIDENT), (Some(GROUP), KvHost::Off))?;
         let units = groups_are_units(&mut m, ids)?;
         Ok(streams(&mut m, ids)? && units)
     }
@@ -1762,13 +1934,14 @@ mod gate {
             file: File::Low,
             experts,
             top_k: None,
+            kv: KvSideFmt::F16,
             sets: &[],
         };
         let host = HostCfg {
             populate: true,
             ..HOST_CFG
         };
-        let open = |l: &Load| open_with(path, l, (host, RESIDENT), Some(GROUP));
+        let open = |l: &Load| open_with(path, l, (host, RESIDENT), (Some(GROUP), KvHost::Off));
         let short = &ids[..BULK_LEAST - 1];
         let arm = |m: &mut GpuModel<Body>, seats: Seats| -> Result<String, GateError> {
             let (gpu, w, body) = m.body_parts(NAME)?;
@@ -1865,6 +2038,29 @@ mod gate {
                 );
                 alike &= ok;
             }
+            // The card refuses the span's mapping: nothing is lent, and the call is the units' own.
+            let planted = m.body_parts(NAME)?.2.fail_next_loan(LoanStep::Fit, 0);
+            let shared = from_seed(&mut m, ids)?;
+            let (_, _, body) = m.body_parts(NAME)?;
+            let none = body.take_bulk().unwrap_or_default().ids;
+            let why = body.bulk_went().unwrap_or_default();
+            let told = body.bulk_went().is_none();
+            let again = from_seed(&mut m, ids)?;
+            let walked = m.body_parts(NAME)?.2.take_bulk().unwrap_or_default().ids;
+            let unmapped = planted
+                && none == 0
+                && bits_equal(&shared.0, &units.0)
+                && first_parted(&shared.1, &units.1, ids.len()).is_empty()
+                && why.contains("map into no span")
+                && told
+                && walked == ids.len()
+                && bits_equal(&again.0, &want.0);
+            println!(
+                "bulk_prompt_unmapped walked={none} (want 0) then={walked} (want {}) why={why:?} once={told} {}",
+                ids.len(),
+                verdict(unmapped)
+            );
+            alike &= unmapped;
             let (tailed, ..) = own_parts.swap_remove(0);
             (want, tailed.0, far, still, lent && alike)
         };
@@ -1955,6 +2151,7 @@ mod gate {
         let mut hosts: Vec<(File, [Read; 2])> = Vec::new();
         // Before the loads: the last one attaches the collector, which feeds from one stream alone.
         ok &= forms_agree([File::Published, File::LlamaCpp].map(|f| files[f as usize].as_path()))?;
+        ok &= rooms_read_alike(&files[File::Wide as usize])?;
         let man = RefManifest::open(&tier::fixture_set("reference", &TF, SHORT)?, &TF)?;
         let ids = GlmSet::read(&man)?.tokens;
         for (name, file) in [
@@ -1967,7 +2164,7 @@ mod gate {
         ok &= prompt_walks(&files[File::Low as usize], GlmSet::read(&man)?.tokens)?;
         ok &= bulk_prompt(&files[File::Low as usize], GlmSet::read(&man)?.tokens)?;
         for (i, load) in LOADS.iter().enumerate() {
-            let (path, bands) = (&files[load.file as usize], load.file.bands());
+            let (path, bands) = (&files[load.file as usize], load.bands());
             let mut m = open(path, load)?;
             for name in load.sets {
                 let man = RefManifest::open(&tier::fixture_set("reference", &TF, name)?, &TF)?;
@@ -1986,7 +2183,7 @@ mod gate {
                         ok &= check(&unit_tag, &s, &units, bands)?;
                     }
                 }
-                ok &= units_are_steps(&unit_tag, &units, &r)?;
+                ok &= units_are_steps(&unit_tag, (&units, &r), load.own_bands())?;
                 declared += SET_CLAUSES;
                 if *name == SHORT {
                     if load.file.greedy() {

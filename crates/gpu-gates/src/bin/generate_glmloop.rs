@@ -2,8 +2,8 @@
 //! session of the `glm_loop` body (`crates/gpu-glmloop`).
 //!
 //!     generate_glmloop (--chat TEXT)... | --tokens a,b,c [-n N] [--ctx C] [--effort low|high] [--host-only]
-//!                      [--routes DIR]
-//!     generate_glmloop --plan [--ctx C] [--host-only]
+//!                      [--routes DIR] [--cache-type-k FMT]
+//!     generate_glmloop --plan [--ctx C] [--host-only] [--cache-type-k FMT]
 //!     generate_glmloop --imatrix OUT --text FILE [--ctx C] [--chunks N] [--save-every K] [--resume]
 //!
 //! Defaults: N 64, C 4096. The model is `$BLOOMERY_REF_MODEL` (its first shard), planned on the one card in
@@ -17,6 +17,9 @@
 //! the 8 experts of each routed visit in the walk's order, little-endian (`[positions][visits][8]`); its
 //! `routes` line on stdout names the file, its positions, how many of them were the prompt's and the
 //! stored layer of each visit. The copies cost a launch a visit, so such a run's `look` times nothing.
+//! `--cache-type-k` stores the cached latents in the form the server's flag of that name takes (`f16`
+//! without it), and `BLOOMERY_KV_FLOOR` and `BLOOMERY_KV_HOST` place them as on the server (unset, the
+//! whole context's on the card).
 //! `--plan` prints the plan's lines and ends before the load: it reads the shards' headers alone.
 //!
 //! `--imatrix` collects instead of generating (`bloomery_gpu_gates::imatrix_walk`): FILE cut into chunks of
@@ -52,17 +55,17 @@ mod cli {
     use bloomery_gpu_gates::{GateError, imatrix_walk, ref_model_path};
     use bloomery_gpu_glmloop::prefill::{T_MAX, prompt};
     use bloomery_gpu_glmloop::{Body, GlmLoopModel, N_USED, collect};
-    use bloomery_levers::{CARD_BUDGET, HOST_LOCK, HOST_POPULATE};
+    use bloomery_levers::{CARD_BUDGET, HOST_LOCK, HOST_POPULATE, KV_FLOOR, KV_HOST};
     use gguf::{Split, Value};
     use runtime::{Target, Want};
     use tokenizer::Tokenizer;
 
-    use crate::glmloop_open::{Ask, open};
+    use crate::glmloop_open::{Ask, cache_type, open};
 
     const NAME: &str = "generate_glmloop";
 
     /// The flags that take a value, then those that take none.
-    const VALUED: [&str; 10] = [
+    const VALUED: [&str; 11] = [
         "--chat",
         "--tokens",
         "-n",
@@ -73,6 +76,7 @@ mod cli {
         "--chunks",
         "--save-every",
         "--routes",
+        "--cache-type-k",
     ];
     const SWITCHES: [&str; 3] = ["--host-only", "--plan", "--resume"];
 
@@ -137,7 +141,8 @@ mod cli {
     }
 
     pub fn run() -> Result<(), GateError> {
-        let levers = bloomery_levers::at_main(&[CARD_BUDGET, HOST_POPULATE, HOST_LOCK])?;
+        let acts_on = [CARD_BUDGET, HOST_POPULATE, HOST_LOCK, KV_FLOOR, KV_HOST];
+        let levers = bloomery_levers::at_main(&acts_on)?;
         let args = Args::read()?;
         let path = ref_model_path()?;
         let mut ask = Ask {
@@ -145,9 +150,13 @@ mod cli {
             mode: StepMode::Graph,
             host_only: args.has("--host-only"),
             plan_only: args.has("--plan"),
+            kv: cache_type(args.text("--cache-type-k"))?,
         };
         if ask.plan_only {
-            args.only("--plan", &["--plan", "--ctx", "--host-only"])?;
+            args.only(
+                "--plan",
+                &["--plan", "--ctx", "--host-only", "--cache-type-k"],
+            )?;
             open(&path, &levers, &ask)?;
             return Ok(());
         }
@@ -192,6 +201,7 @@ mod cli {
                 "--effort",
                 "--host-only",
                 "--routes",
+                "--cache-type-k",
             ],
         )?;
         let n = args.count("-n")?.unwrap_or(64);

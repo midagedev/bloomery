@@ -110,6 +110,7 @@ use cuda_device::{
     warp,
 };
 use cuda_host::cuda_module;
+use model::arch::kv_quant::KvSideFmt;
 use std::sync::Arc;
 
 /// The CPU oracle's f32 -> f16 conversion, reused as this module's device
@@ -529,7 +530,10 @@ const _: () = assert!(COMMIT_THREADS_U32 as usize == COMMIT_THREADS);
 /// block's first; `n_seg`/`seg`, the partial slots per row and this block's;
 /// `lo`/`hi`, the key range; `width_rt`, `rope`, `lat`, the row's width and
 /// its split (the value is the last `lat` dims, one per thread); `scale`;
-/// `tid`; `part_v`/`part_ms`, the partial outputs.
+/// `tid`; `part_v`/`part_ms`, the partial outputs. Two optional arguments name a source whose
+/// latent is packed ([`crate::kv_quant_mla512`]): `comp_quant`, whether this block's rows are the
+/// f16 window's, else the packed rows and their format; and `roped_quant`, packed rows behind 64
+/// f16 rope values each, their width in u16 values and their format.
 ///
 /// The fragment coordinates, masking and reduction order are
 /// `flash_latent_mma`'s, documented there. The expansion's `unsafe` blocks
@@ -562,7 +566,8 @@ macro_rules! mma_segment_walk {
         tid: $tid:ident,
         part_v: $part_v:ident,
         part_ms: $part_ms:ident $(,
-        comp_quant: ($q_is_win:expr, $q_comp:ident, $q_fmt:ident))? $(,)?
+        comp_quant: ($q_is_win:expr, $q_comp:ident, $q_fmt:ident))? $(,
+        roped_quant: ($q_roped:ident, $q_roped_u16s:ident, $q_roped_fmt:ident))? $(,)?
     ) => {{
         // The group's query rows, f32 pairs rounded to one f16 pair each:
         // warp `wid` stages row `wid`, its lanes walking the row's words. The
@@ -639,6 +644,7 @@ macro_rules! mma_segment_walk {
                     live: live,
                     lane: lane,
                     $(comp_quant: ($q_is_win, $q_comp, $q_fmt))?
+                    $(roped_quant: ($q_roped, $q_roped_u16s, $q_roped_fmt))?
                 );
                 for i in 0..const { $width / 64 } {
                     ::cuda_device::thread::__unroll_config::<{ 0 }>();
@@ -923,11 +929,51 @@ macro_rules! mma_segment_walk {
             // SAFETY: `!window` segment reads packed quantized rows of `$q_comp`; all 32 lanes
             // call together with warp-uniform `$live`.
             unsafe {
-                $crate::kv_quant_mla512::stage_quant_row_warp(
+                $crate::kv_quant_mla512::stage_quant_row_warp::<0>(
                     $q_fmt, $q_comp, src_row, $live, $lane,
                 )
             }
         }
+    }};
+    (
+        @stage_row
+        width: $width:expr,
+        width_rt: $width_rt:ident,
+        kvw: $kvw:ident,
+        key: $key:ident => $row:expr,
+        live: $live:ident,
+        lane: $lane:ident,
+        roped_quant: ($q_roped:ident, $q_roped_u16s:ident, $q_roped_fmt:ident)
+    ) => {{
+        // The row's 64 f16 rope values are the walk's first word a lane, the unpacked latent the
+        // eight behind it.
+        const { assert!($width == 64 + 512) };
+        let mut raw = [0u32; $width / 64];
+        let src_row: usize = if $live { $row } else { 0 };
+        if $live {
+            // SAFETY: key < hi, so `src_row` names a row of `$q_roped`, `$q_roped_u16s` (even)
+            // values wide, whose first 32 u32 words are the rope part, word `lane` this lane's;
+            // `$kvw` is the same buffer.
+            unsafe {
+                raw[0] = *$kvw.add(src_row * ($q_roped_u16s / 2) + $lane);
+            }
+        }
+        // SAFETY: `$q_roped` holds packed rows behind 64 rope values each; all 32 lanes call
+        // together with warp-uniform `$live`.
+        let latent = unsafe {
+            $crate::kv_quant_mla512::stage_quant_row_warp::<64>(
+                $q_roped_fmt,
+                $q_roped,
+                src_row,
+                $live,
+                $lane,
+            )
+        };
+        for i in 0..8 {
+            ::cuda_device::thread::__unroll_config::<{ 0 }>();
+            raw[1 + i] = latent[i];
+        }
+        raw
     }};
 }
 
@@ -1403,6 +1449,154 @@ mod flash_kernels {
         }
     }
 
+    /// The selected segment pass's body, expanded by [`flash_latent_mma_sel`] and
+    /// [`flash_latent_mma_sel_quant`]: the grid, the list's bounds and the walk, over f16 rows or,
+    /// with `packed`, over rows whose latent is packed behind their rope values.
+    macro_rules! sel_pass {
+        (
+            q: $q:ident,
+            kv: $kv:ident,
+            list: $list:ident,
+            counts: $counts:ident,
+            scale: $scale:ident,
+            tokens: $tokens:ident,
+            n_heads: $n_heads:ident,
+            rope_dims: $rope_dims:ident,
+            latent: $latent:ident,
+            cache_rows: $cache_rows:ident,
+            stride: $stride:ident,
+            segs: $segs:ident,
+            seg_keys: $seg_keys:ident,
+            part_v: $part_v:ident,
+            part_ms: $part_ms:ident,
+            fault: $fault:ident $(,
+            packed: ($packed:ident, $row_u16s:ident, $fmt:ident))? $(,)?
+        ) => {{
+            // Per head, the tile's scaled logits and then its weights.
+            static mut KLOG: SharedArray<f32, MMA_TILE> = SharedArray::UNINIT;
+            static mut KW: SharedArray<f32, MMA_TILE> = SharedArray::UNINIT;
+            // Per head, the tile's max-bump rescale and the token's key limit.
+            static mut VMS: SharedArray<f32, MMA_ROWS> = SharedArray::UNINIT;
+            static mut LIM: SharedArray<u32, MMA_ROWS> = SharedArray::UNINIT;
+
+            let b = thread::blockIdx_x() as usize;
+            let tid = thread::threadIdx_x() as usize;
+            let heads = $n_heads as usize;
+            let rows = $tokens as usize * heads;
+            let n_seg = $segs as usize;
+            // The host requires `heads % MMA_ROWS == 0`: a group is sixteen heads
+            // of one token and every row of it is live.
+            let groups = rows / MMA_ROWS;
+            if b >= groups * n_seg {
+                return; // block-uniform: no barrier and no warp collective is skipped
+            }
+            let seg = b / groups;
+            let grp = b - seg * groups;
+            let base_row = grp * MMA_ROWS;
+            let t = base_row / heads;
+            let rope = $rope_dims as usize;
+            let lat = $latent as usize;
+            let width = rope + lat;
+            let cap = $stride as usize;
+            // SAFETY: t < tokens <= counts.len() (launch contract).
+            let count = unsafe { *$counts.get_unchecked(t) } as usize;
+            // A count past the list's width names entries that do not exist, and a
+            // count of 0 no key of a causal row: one thread raises, and the walk
+            // stays inside the list.
+            if (count == 0 || count > cap) && tid == 0 {
+                $fault.raise(FaultSite::KeyCount);
+            }
+            let limit = count.min(cap);
+            let span = seg_span(limit, n_seg, $seg_keys as usize);
+            let lo = seg * span;
+            if lo >= limit {
+                if tid < MMA_ROWS {
+                    let idx = (base_row + tid) * n_seg + seg;
+                    // SAFETY: base_row + tid < rows and seg < segs, so both slots
+                    // are inside part_ms (launch contract).
+                    unsafe {
+                        *$part_ms.get_unchecked_mut(2 * idx) = f32::NEG_INFINITY;
+                        *$part_ms.get_unchecked_mut(2 * idx + 1) = 0.0;
+                    }
+                }
+                return; // block-uniform, and no key row of this segment is read
+            }
+            let hi_max = (lo + span).min(limit);
+
+            // A list entry past the cache raises before the walk, from the
+            // thread that owns its key, with no barrier: the walk's row load
+            // below keeps its access inside the cache, so no value built on the
+            // raise is read. The span may exceed the block (a `seg_keys` lever),
+            // so the threads stride over it.
+            let mut ck = lo + tid;
+            while ck < hi_max {
+                // SAFETY: t < tokens and ck < limit <= stride put the load inside
+                // list (launch contract).
+                if unsafe { *$list.get_unchecked(t * cap + ck) } >= $cache_rows {
+                    $fault.raise(FaultSite::CachePos);
+                }
+                ck += MMA_BLOCK;
+            }
+
+            // The group's query rows and the tile's key rows as f16, both in the
+            // block's dynamic shared memory: the query tile first, the key tile
+            // at its end. The launch contract declares exactly
+            // [`MMA_DYN_BYTES`], which is the two word counts.
+            // SAFETY: each pointer below is this block's own shared allocation;
+            // every access is bounded by the declared word count and ordered by
+            // `sync_threads`.
+            let (qs, kt, klog, kw, vms_sh, lim_sh) = unsafe {
+                (
+                    DynamicSharedArray::<u32, 16>::get(),
+                    DynamicSharedArray::<u32, 16>::offset(MMA_QWORDS * 4),
+                    SharedArray::as_raw_mut_ptr(&raw mut KLOG),
+                    SharedArray::as_raw_mut_ptr(&raw mut KW),
+                    SharedArray::as_raw_mut_ptr(&raw mut VMS),
+                    SharedArray::as_raw_mut_ptr(&raw mut LIM),
+                )
+            };
+            // The cache row pair-wise. `width` and `rope` are even and the
+            // buffer is device-allocated, so every u32 read below is aligned.
+            let kvw = $kv.as_ptr().cast::<u32>();
+
+            // Every head of the group is one token's, so all share its limit.
+            if tid < MMA_ROWS {
+                // SAFETY: tid < MMA_ROWS bounds the store.
+                unsafe {
+                    *lim_sh.add(tid) = limit as u32;
+                }
+            }
+            crate::mma_segment_walk! {
+                width: MMA_WIDTH,
+                q: $q,
+                kvw: kvw,
+                key: key => {
+                    // SAFETY: t < tokens and key < hi_max <= limit <= stride put
+                    // the load inside list (launch contract).
+                    let r = unsafe { *$list.get_unchecked(t * cap + key) } as usize;
+                    // The check pass has raised for an entry past the cache; row
+                    // 0 keeps the access inside it.
+                    if r < $cache_rows as usize { r } else { 0 }
+                },
+                scratch: (qs, kt, klog, kw, vms_sh, lim_sh),
+                rows: rows,
+                base_row: base_row,
+                n_seg: n_seg,
+                seg: seg,
+                lo: lo,
+                hi: hi_max,
+                width_rt: width,
+                rope: rope,
+                lat: lat,
+                scale: $scale,
+                tid: tid,
+                part_v: $part_v,
+                part_ms: $part_ms,
+                $(roped_quant: ($packed, $row_u16s, $fmt),)?
+            }
+        }};
+    }
+
     /// [`flash_latent_mma`] over the rows a selection list picks, with no
     /// gather: the segment pass of `tokens` query tokens at once, token `t`'s
     /// keys the cache rows `list[t·stride + i]` for `i < counts[t]` — the
@@ -1468,126 +1662,90 @@ mod flash_kernels {
         mut part_ms: DisjointSlice<f32>,
         fault: FaultSink,
     ) {
-        // Per head, the tile's scaled logits and then its weights.
-        static mut KLOG: SharedArray<f32, MMA_TILE> = SharedArray::UNINIT;
-        static mut KW: SharedArray<f32, MMA_TILE> = SharedArray::UNINIT;
-        // Per head, the tile's max-bump rescale and the token's key limit.
-        static mut VMS: SharedArray<f32, MMA_ROWS> = SharedArray::UNINIT;
-        static mut LIM: SharedArray<u32, MMA_ROWS> = SharedArray::UNINIT;
-
-        let b = thread::blockIdx_x() as usize;
-        let tid = thread::threadIdx_x() as usize;
-        let heads = n_heads as usize;
-        let rows = tokens as usize * heads;
-        let n_seg = segs as usize;
-        // The host requires `heads % MMA_ROWS == 0`: a group is sixteen heads
-        // of one token and every row of it is live.
-        let groups = rows / MMA_ROWS;
-        if b >= groups * n_seg {
-            return; // block-uniform: no barrier and no warp collective is skipped
-        }
-        let seg = b / groups;
-        let grp = b - seg * groups;
-        let base_row = grp * MMA_ROWS;
-        let t = base_row / heads;
-        let rope = rope_dims as usize;
-        let lat = latent as usize;
-        let width = rope + lat;
-        let cap = stride as usize;
-        // SAFETY: t < tokens <= counts.len() (launch contract).
-        let count = unsafe { *counts.get_unchecked(t) } as usize;
-        // A count past the list's width names entries that do not exist, and a
-        // count of 0 no key of a causal row: one thread raises, and the walk
-        // stays inside the list.
-        if (count == 0 || count > cap) && tid == 0 {
-            fault.raise(FaultSite::KeyCount);
-        }
-        let limit = count.min(cap);
-        let span = seg_span(limit, n_seg, seg_keys as usize);
-        let lo = seg * span;
-        if lo >= limit {
-            if tid < MMA_ROWS {
-                let idx = (base_row + tid) * n_seg + seg;
-                // SAFETY: base_row + tid < rows and seg < segs, so both slots
-                // are inside part_ms (launch contract).
-                unsafe {
-                    *part_ms.get_unchecked_mut(2 * idx) = f32::NEG_INFINITY;
-                    *part_ms.get_unchecked_mut(2 * idx + 1) = 0.0;
-                }
-            }
-            return; // block-uniform, and no key row of this segment is read
-        }
-        let hi_max = (lo + span).min(limit);
-
-        // A list entry past the cache raises before the walk, from the
-        // thread that owns its key, with no barrier: the walk's row load
-        // below keeps its access inside the cache, so no value built on the
-        // raise is read. The span may exceed the block (a `seg_keys` lever),
-        // so the threads stride over it.
-        let mut ck = lo + tid;
-        while ck < hi_max {
-            // SAFETY: t < tokens and ck < limit <= stride put the load inside
-            // list (launch contract).
-            if unsafe { *list.get_unchecked(t * cap + ck) } >= cache_rows {
-                fault.raise(FaultSite::CachePos);
-            }
-            ck += MMA_BLOCK;
-        }
-
-        // The group's query rows and the tile's key rows as f16, both in the
-        // block's dynamic shared memory: the query tile first, the key tile
-        // at its end. The launch contract declares exactly
-        // [`MMA_DYN_BYTES`], which is the two word counts.
-        // SAFETY: each pointer below is this block's own shared allocation;
-        // every access is bounded by the declared word count and ordered by
-        // `sync_threads`.
-        let (qs, kt, klog, kw, vms_sh, lim_sh) = unsafe {
-            (
-                DynamicSharedArray::<u32, 16>::get(),
-                DynamicSharedArray::<u32, 16>::offset(MMA_QWORDS * 4),
-                SharedArray::as_raw_mut_ptr(&raw mut KLOG),
-                SharedArray::as_raw_mut_ptr(&raw mut KW),
-                SharedArray::as_raw_mut_ptr(&raw mut VMS),
-                SharedArray::as_raw_mut_ptr(&raw mut LIM),
-            )
-        };
-        // The cache row pair-wise. `width` and `rope` are even and the
-        // buffer is device-allocated, so every u32 read below is aligned.
-        let kvw = kv.as_ptr().cast::<u32>();
-
-        // Every head of the group is one token's, so all share its limit.
-        if tid < MMA_ROWS {
-            // SAFETY: tid < MMA_ROWS bounds the store.
-            unsafe {
-                *lim_sh.add(tid) = limit as u32;
-            }
-        }
-        crate::mma_segment_walk! {
-            width: MMA_WIDTH,
+        sel_pass! {
             q: q,
-            kvw: kvw,
-            key: key => {
-                // SAFETY: t < tokens and key < hi_max <= limit <= stride put
-                // the load inside list (launch contract).
-                let r = unsafe { *list.get_unchecked(t * cap + key) } as usize;
-                // The check pass has raised for an entry past the cache; row
-                // 0 keeps the access inside it.
-                if r < cache_rows as usize { r } else { 0 }
-            },
-            scratch: (qs, kt, klog, kw, vms_sh, lim_sh),
-            rows: rows,
-            base_row: base_row,
-            n_seg: n_seg,
-            seg: seg,
-            lo: lo,
-            hi: hi_max,
-            width_rt: width,
-            rope: rope,
-            lat: lat,
+            kv: kv,
+            list: list,
+            counts: counts,
             scale: scale,
-            tid: tid,
+            tokens: tokens,
+            n_heads: n_heads,
+            rope_dims: rope_dims,
+            latent: latent,
+            cache_rows: cache_rows,
+            stride: stride,
+            segs: segs,
+            seg_keys: seg_keys,
             part_v: part_v,
             part_ms: part_ms,
+            fault: fault,
+        }
+    }
+
+    /// [`flash_latent_mma_sel`] over a cache whose rows are `row_u16s` values wide: 64 f16 rope
+    /// values, then the latent packed in format `fmt` ([`crate::kv_quant_mla512`]), unpacked as the
+    /// key tile is staged. The grid, the lists, the walk and the partials are that entry's, so
+    /// [`flash_merge_sel`] folds them the same way.
+    #[kernel]
+    #[launch_bounds(512)]
+    #[launch_contract(
+        domain = 1,
+        block = (512, 1, 1),
+        dynamic_shared = 56064,
+        requires = (
+            segs >= 1,
+            q.len() >= tokens * n_heads * (rope_dims + latent),
+            kv.len() >= cache_rows * row_u16s,
+            list.len() >= tokens * stride,
+            counts.len() >= tokens,
+            part_v.len() >= tokens * n_heads * segs * latent,
+            part_ms.len() >= tokens * n_heads * segs * 2
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::needless_range_loop,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8), and a range `for` is the loop the unroller recognizes"
+    )]
+    pub fn flash_latent_mma_sel_quant(
+        q: &[f32],
+        kv: &[u16],
+        list: &[u32],
+        counts: &[u32],
+        scale: f32,
+        tokens: u32,
+        n_heads: u32,
+        rope_dims: u32,
+        latent: u32,
+        cache_rows: u32,
+        row_u16s: u32,
+        fmt: u32,
+        stride: u32,
+        segs: u32,
+        seg_keys: u32,
+        mut part_v: DisjointSlice<f32>,
+        mut part_ms: DisjointSlice<f32>,
+        fault: FaultSink,
+    ) {
+        let row_u16s = row_u16s as usize;
+        sel_pass! {
+            q: q,
+            kv: kv,
+            list: list,
+            counts: counts,
+            scale: scale,
+            tokens: tokens,
+            n_heads: n_heads,
+            rope_dims: rope_dims,
+            latent: latent,
+            cache_rows: cache_rows,
+            stride: stride,
+            segs: segs,
+            seg_keys: seg_keys,
+            part_v: part_v,
+            part_ms: part_ms,
+            fault: fault,
+            packed: (kv, row_u16s, fmt),
         }
     }
 
@@ -3280,6 +3438,19 @@ impl FlashKernels {
         stream: &CudaStream,
         a: FlashSelArgs<'_>,
     ) -> Result<(), GpuError> {
+        self.enqueue_flash_latent_mma_sel_fmt(stream, a, KvSideFmt::F16)
+    }
+
+    /// [`FlashKernels::enqueue_flash_latent_mma_sel`] over a cache whose latent is stored in `fmt`:
+    /// rows of the rope values in f16, then the latent packed
+    /// ([`KvSideFmt::packed_row_u16s`]), which
+    /// [`crate::fused::FusedKernels::enqueue_kv_norm_rope_append_fmt`] writes. `F16` is that entry itself. Refused as it refuses, the cache's width `fmt`'s.
+    pub fn enqueue_flash_latent_mma_sel_fmt(
+        &self,
+        stream: &CudaStream,
+        a: FlashSelArgs<'_>,
+        fmt: KvSideFmt,
+    ) -> Result<(), GpuError> {
         let FlashSelArgs {
             q,
             kv,
@@ -3301,12 +3472,14 @@ impl FlashKernels {
         let what = "enqueue_flash_latent_mma_sel";
         let (q_rows, segs) = check_sel(what, (tokens, n_heads, latent), stride, counts.len())?;
         let width = rope_dims + latent;
-        if width != MMA_WIDTH || kv.cols() != width || kv.rows() == 0 {
+        let row_u16s = fmt.packed_row_u16s(latent).map(|w| rope_dims + w);
+        if width != MMA_WIDTH || Some(kv.cols()) != row_u16s || kv.rows() == 0 {
             return Err(GpuError::shape(
                 what,
                 format!(
-                    "rope_dims + latent = {width} over a {}x{} cache — this kernel's staged \
-                     tiles are sized for {MMA_WIDTH}-wide rows, and the cache needs a row",
+                    "rope_dims + latent = {width} over a {}x{} {fmt} cache — this kernel's staged \
+                     tiles are sized for {MMA_WIDTH}-wide rows, and the cache needs a row of \
+                     {row_u16s:?} values",
                     kv.rows(),
                     kv.cols()
                 ),
@@ -3343,13 +3516,35 @@ impl FlashKernels {
         let stride = launch_u32(what, "stride", stride)?;
         let segs = launch_u32(what, "segs", segs)?;
         let seg_keys = launch_u32(what, "seg_keys", seg_keys())?;
-        let prep = self
-            .module
-            .prepare_flash_latent_mma_sel(LaunchConfig1D::new(
-                grid,
-                MMA_BLOCK_U32,
-                MMA_DYN_BYTES_U32,
-            ))?;
+        let config = LaunchConfig1D::new(grid, MMA_BLOCK_U32, MMA_DYN_BYTES_U32);
+        if fmt != KvSideFmt::F16 {
+            let row_u16s = launch_u32(what, "kv.cols()", kv.cols())?;
+            let prep = self.module.prepare_flash_latent_mma_sel_quant(config)?;
+            self.module.flash_latent_mma_sel_quant(
+                stream,
+                &prep,
+                q,
+                kv.buf(),
+                list,
+                counts,
+                scale,
+                tokens,
+                n_heads,
+                rope_dims,
+                latent,
+                cache_rows,
+                row_u16s,
+                fmt.tag(),
+                stride,
+                segs,
+                seg_keys,
+                part_v,
+                part_ms,
+                fault,
+            )?;
+            return Ok(());
+        }
+        let prep = self.module.prepare_flash_latent_mma_sel(config)?;
         self.module.flash_latent_mma_sel(
             stream,
             &prep,

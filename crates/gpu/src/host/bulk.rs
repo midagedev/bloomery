@@ -1305,9 +1305,11 @@ enum Owed {
     Lost(String),
 }
 
-/// The two walks over a loan's lenders that can stop part-way.
+/// Where a loan can stop: its span's mapping, and the two walks over its lenders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoanStep {
+    /// [`BulkHost::fit`], ahead of the first lender.
+    Fit,
     /// [`BulkHost::open`].
     Open,
     /// [`BulkHost::give_back`].
@@ -1331,6 +1333,9 @@ impl BulkHost {
     /// ([`BulkHost::settle`]).
     pub fn fit(&mut self, machine: &SwapMachine, stream: &CudaStream) -> Result<usize, GpuError> {
         self.settle()?;
+        if let Some(at) = self.planted(LoanStep::Fit) {
+            return Err(planted("BulkHost::fit", at));
+        }
         self.loan.fit(stream, |l| machine.standing_slots(l))
     }
 

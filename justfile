@@ -3238,8 +3238,8 @@ gate-gpu-ernie55-e2e:
 # The glm_loop body (crates/gpu-glmloop) end to end on the cut's GGUF, against the four reference sets of the Hugging Face forward
 # (`fx-tf-glm54`; tools/ref/glm54-dump.sh), a token a step and a prompt in units of up to 512 rows: every visit's row, both walks' damp
 # values and committed rows, each full layer's list, the routed picks, the last logits and the 16 greedy ids, over the experts on the card,
-# on the host, half on each, and a selection of 64 rows; the cut of Q3_K experts (GGUF_FIXTURE_MIX) with them on the host and half of each
-# layer paged through the NVMe tier; the cut in the served file's experts (GGUF_FIXTURE_LOWBIT: IQ2_XXS gate and up, Q3_K down) on the host
+# on the host, half on each, a selection of 64 rows, and the card's again with the cached latents in q8_0; the cut of Q3_K experts
+# (GGUF_FIXTURE_MIX) with them on the host and half of each layer paged through the NVMe tier; the cut in the served file's experts (GGUF_FIXTURE_LOWBIT: IQ2_XXS gate and up, Q3_K down) on the host
 # and half on the card, visit by visit; the cut in the published files' types (GGUF_FIXTURE_PUBLISHED: IQ2_S gate, IQ2_XS up and down,
 # Q6_K projections) the same two ways, and that model as llama.cpp's converter writes it (GGUF_FIXTURE_LLAMA_CPP) to the same bits; the
 # units against the steps, and the same bits at any width of a unit; one prompt's logits between the loads; the captured chain against

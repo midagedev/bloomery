@@ -37,7 +37,8 @@ use bloomery_gpu_gates::bind::{
     eprint_noted, model_props, parallel_line, placement_of, slots_given, slots_of,
 };
 use bloomery_gpu_gates::generate::{
-    DraftSeat, Lane, Place, SEAT_STEPS, TierRule, choose_ctx, lane_at, stage_host_page, stage_page,
+    DraftSeat, Lane, Place, SEAT_STEPS, TierRule, choose_ctx, lane_at, noting, stage_host_page,
+    stage_page,
 };
 use bloomery_gpu_gates::need;
 use bloomery_gpu_gates::record::{self, Record};
@@ -370,6 +371,10 @@ pub trait Tiered: Seat + Sized + 'static {
     /// the card's room on context first.
     const CTX_KEEPS: Option<(u64, u64)> = None;
 
+    /// Whether an unset `--kv-giveback` restores at a reset the experts a long sequence took room from,
+    /// on a load that can.
+    const GIVES_BACK: bool = false;
+
     /// Whether the seat's prompt pass is planned beside a checkpoint folder's part reads: its
     /// machine then carries the same host reserve for them as the step's plan does. The default
     /// refuses a pass beside them by name (a seat whose `pass_plan` falls back to steps on that
@@ -481,6 +486,11 @@ pub trait Tiered: Seat + Sized + 'static {
     /// pass the plan holds only without it. The default is a seat that finds none.
     fn found_draft(_flags: &Self::Flags) -> bool {
         false
+    }
+
+    /// What a refused context says after its words of the flags that hold more positions.
+    fn ctx_note(_flags: &Self::Flags) -> Option<&'static str> {
+        None
     }
 
     /// Like [`Tiered::configure`], with access to the seat's parsed flags (for example,
@@ -1138,6 +1148,10 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     // the type's default otherwise ([`PlanInputs::plan_levers`]); the levers still act where the
     // family's [`Tiered::ACTS_ON`] names them and its stores declare rooms.
     let mut plan_levers = inputs.plan_levers(&levers)?;
+    // Past a floor, rooms that stay on the card take experts' bytes, which only a residency machine frees.
+    if levers.residency() == Some("off") && plan_levers.kv_host == KvHost::Off {
+        plan_levers.kv_floor_default = None;
+    }
     S::plan_levers(&inputs, &mut plan_levers)?;
     // The slot count and what named it (`from` on the `parallel` line); a seat of one sequence
     // reads `--parallel` as the one slot it holds, with no note about a count it cannot offer.
@@ -1501,7 +1515,10 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
                 yielded = true;
                 continue;
             }
-            r => r?,
+            r => r.map_err(|e| match S::ctx_note(&flags) {
+                Some(note) => noting(e, note),
+                None => e,
+            })?,
         };
         // Where the seat streams, the ring's plan on the staged machine beside it, and the pick is
         // fitted to the plan the load runs. An unset `BLOOMERY_XSTREAM` keeps no ring where the plan
@@ -1688,10 +1705,12 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         Some(pick) => S::settle(&plan, pick)?,
         None => (Residency::Off, 0),
     };
-    let giveback = match a.cache.giveback() {
-        serve::cachepolicy::Giveback::Off => bloomery_gpu::KvGiveback::Off,
-        serve::cachepolicy::Giveback::Reset => {
-            if plan.kv_floor.is_none() || residency == Residency::Off {
+    let able = plan.kv_floor.is_some() && residency != Residency::Off;
+    let giveback = match a.cache.giveback_set() {
+        None if S::GIVES_BACK && able => bloomery_gpu::KvGiveback::Reset,
+        None | Some(serve::cachepolicy::Giveback::Off) => bloomery_gpu::KvGiveback::Off,
+        Some(serve::cachepolicy::Giveback::Reset) => {
+            if !able {
                 return Err(format!(
                     "--kv-giveback reset: the {} seat gives card experts back only on a placed \
                      load whose residency machine runs and that plans its experts at a K/V floor \

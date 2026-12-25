@@ -13,6 +13,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bloomery_gpu::arch::hybrid::{Acts, DecodeInput};
 use bloomery_gpu::checkpoint::Checkpoints;
@@ -31,10 +32,12 @@ use bloomery_gpu::model::{
 use bloomery_gpu::ring_list::{Ring, RingListKernels};
 use bloomery_gpu::rope_table::{Direction, RopeSpec, RopeTable};
 use bloomery_gpu::weights::Weights;
-use bloomery_gpu::{DeviceTensor, Gpu, GpuError, PinnedStage, write_u32_async};
+use bloomery_gpu::{
+    DeviceTensor, GivePhases, Gpu, GpuError, KvStage, PinnedStage, RoomTensor, write_u32_async,
+};
 use bloomery_gpu_deepseek41::prompt_walk::{self, BatchBufs};
 use bloomery_gpu_deepseek41::shared_routed::RoutedDims;
-use bloomery_levers::{HostCfg, UnhostedPool};
+use bloomery_levers::{HostCfg, KvHost, UnhostedPool};
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::Split;
 use model::arch::Arch;
@@ -42,7 +45,9 @@ use model::arch::glm_loop::hparams::Hparams;
 use model::arch::glm_loop::place::PlanInputs;
 use model::arch::glm_loop::stream::stream_room_cap;
 use model::arch::glm_loop::{host, place, spec};
+use model::arch::kv_quant::KvSideFmt;
 use model::arch::names;
+use model::arch::place_hybrid::{INDEX_ROOM, LATENT_ROOM};
 use model::embed::EmbedTable;
 use model::placement::Plan;
 use models::{ModelSpec, Visit};
@@ -52,6 +57,7 @@ use crate::attn::{IndexStore, Kernels, LayerStore, Scratch, Words};
 use crate::ffn::{self, Routed};
 use crate::prefill::{Prefill, T_MAX};
 use crate::rings;
+use crate::rooms::{self, Rooms};
 use crate::taps::Taps;
 use crate::tensors::{self, Gate, Layer};
 
@@ -70,9 +76,12 @@ pub(crate) struct Shape {
     /// A query head's whole width, its roped values the last `rope` of it.
     pub head_k: usize,
     pub head_v: usize,
-    /// The cached latent's width; a cache row is the roped key values, then the latent.
+    /// The latent's width; a cache row is the roped key values in f16, then the latent in `kv`.
     pub latent: usize,
     pub rope: usize,
+    /// The form the cached latent is stored in, and a cache row's u16 values in it.
+    pub kv: KvSideFmt,
+    pub kv_row: usize,
     pub idx_heads: usize,
     pub idx_d: usize,
     pub top_k: usize,
@@ -136,6 +145,13 @@ pub struct Body {
     pub(crate) kinds: Vec<LayerKind>,
     pub(crate) layers: Vec<Layer>,
     pub(crate) stores: Vec<LayerStore>,
+    /// The card copy a prompt pass reads a layer's cached rows from; `None` where no page of them may
+    /// leave the card.
+    pub(crate) stage: Option<KvStage<u16>>,
+    /// What the stores' rooms are fitted and given back by ([`crate::rooms`]).
+    pub(crate) rooms: Rooms,
+    /// The step's stream, which the residency machine frees slots on.
+    pub(crate) engine: Arc<CudaStream>,
     pub(crate) looped: LoopParts,
     pub(crate) k: Kernels,
     pub(crate) acts: Acts,
@@ -184,6 +200,16 @@ impl Shape {
             u32::try_from(v)
                 .map_err(|_| GpuError::shape(WHAT, format!("{what} {v} is past a u32 row")))
         };
+        let kv = inputs.kv.latent_kv();
+        let latent_row = kv.packed_row_u16s(hp.kv_lora).ok_or_else(|| {
+            GpuError::shape(
+                WHAT,
+                format!(
+                    "a latent of {} values is not whole blocks of {kv}",
+                    hp.kv_lora
+                ),
+            )
+        })?;
         Ok(Shape {
             hidden: hp.n_embd,
             heads: hp.n_head,
@@ -192,6 +218,8 @@ impl Shape {
             head_v: hp.head_v,
             latent: hp.kv_lora,
             rope: hp.rope_dims,
+            kv,
+            kv_row: hp.rope_dims + latent_row,
             idx_heads: hp.indexer_heads,
             idx_d: hp.indexer_d,
             top_k: hp.indexer_top_k,
@@ -346,21 +374,39 @@ impl Body {
         let layers = (0..n)
             .map(|l| Layer::of((file, w), hp, l))
             .collect::<Result<Vec<_>, _>>()?;
+        let engine = gpu.stream_handle();
+        let backings = rooms::backings(gpu, plan, card, glue.source().is_some());
+        let decl = inputs.rooms().ok_or(GpuError::State {
+            what: WHAT,
+            missing: "the plan's declaration of the stores' rooms",
+        })?;
         let stores = layers
             .iter()
             .enumerate()
             .map(|(l, a)| {
-                let rows = inputs.kv.rows_at(l, plan.ctx_max) as usize;
-                let index = a.idx.as_ref().map(|_| {
+                let (rows, decl) = (inputs.kv.rows_at(l, plan.ctx_max), decl.buffers(l));
+                let ring = (rows as usize).saturating_sub(ctx);
+                let latent: RoomTensor<u16> =
+                    backings.room_with_tail(&engine, decl, LATENT_ROOM, ctx, ring)?;
+                let keys = |_| {
                     Ok::<_, GpuError>(IndexStore {
-                        keys: DeviceTensor::zeroed(stream, ctx, sh.idx_d)?,
+                        keys: backings.room(&engine, decl, INDEX_ROOM, ctx)?,
                         list: DeviceBuffer::zeroed(stream, sh.top_k)?,
                     })
-                });
-                Ok(LayerStore {
-                    latent: DeviceTensor::zeroed(stream, rows, sh.latent + sh.rope)?,
-                    index: index.transpose()?,
-                })
+                };
+                let index = a.idx.as_ref().map(keys).transpose()?;
+                let cols = (latent.cols(), index.as_ref().map(|i| i.keys.cols()));
+                if cols != (sh.kv_row, a.idx.as_ref().map(|_| sh.idx_d)) {
+                    return Err(GpuError::shape(
+                        WHAT,
+                        format!(
+                            "layer {l}: the plan declares rows of {cols:?} u16 values; the launches \
+                             write {} and {}",
+                            sh.kv_row, sh.idx_d
+                        ),
+                    ));
+                }
+                Ok(LayerStore { latent, index })
             })
             .collect::<Result<Vec<_>, GpuError>>()?;
         let held: usize = stores.iter().map(LayerStore::bytes).sum();
@@ -371,6 +417,10 @@ impl Body {
                 format!("the stores hold {held} bytes; the plan counts {planned}"),
             ));
         }
+        let stage = (backings.word != KvHost::Off).then(|| {
+            let rows = stores.iter().map(|st| st.latent.rows()).max().unwrap_or(0);
+            KvStage::new(stream, rows, sh.kv_row)
+        });
         let visits = described.visits();
         let listers: Vec<usize> = spec::list_visits(described)
             .into_iter()
@@ -459,6 +509,12 @@ impl Body {
             rows: Rows::new(stream, &sh)?,
             layers,
             stores,
+            stage: stage.transpose()?,
+            rooms: Rooms {
+                floor: plan.kv_floor.map(|f| f as usize),
+                ..Rooms::default()
+            },
+            engine,
             looped,
             ffn,
             shell: TierShell::new(hybrid, glue, sh.hidden, WHAT),
@@ -489,8 +545,8 @@ impl Body {
         Ok(body)
     }
 
-    /// The step's device bytes beside the weights and the stores, and the prompt batch's index scores,
-    /// which the context sizes.
+    /// The step's device bytes beside the weights and the stores, and what of the prompt batch's the
+    /// context sizes: its index scores and the card copy of a layer's rows.
     #[must_use]
     pub fn scratch_bytes(&self) -> usize {
         let lists: usize = self
@@ -508,9 +564,23 @@ impl Body {
             + self.shell.hybrid.boundary().device_bytes()
             + self.slots.buf().num_bytes()
             + self.prefill.scratch_bytes()
+            + self.stage.as_ref().map_or(0, KvStage::bytes)
     }
 
-    /// The device bytes of the cache rows and the index keys.
+    /// The visits whose units read their cached rows from the card copy, over the load's life.
+    #[must_use]
+    pub fn staged_visits(&self) -> u64 {
+        self.stage.as_ref().map_or(0, KvStage::opened)
+    }
+
+    /// The form the cached latents are stored in, the plan's.
+    #[must_use]
+    pub fn latent_kv(&self) -> KvSideFmt {
+        self.sh.kv
+    }
+
+    /// The bytes of the cache rows and the index keys over the whole context, whatever the rooms back of
+    /// them ([`Body::room_mapped`]).
     #[must_use]
     pub fn store_bytes(&self) -> usize {
         self.stores.iter().map(LayerStore::bytes).sum()
@@ -553,6 +623,7 @@ impl ChainBody for Body {
         }
         self.apply_cut(stream)?;
         self.fence(pos + 1)?;
+        self.fit(pos as usize, 1)?;
         let (sh, words, st) = (&self.sh, &mut self.words, &mut self.stages);
         let (seen, top_k) = (pos + 1, sh.top_k as u32);
         st.host_cs.clear();
@@ -578,13 +649,30 @@ impl ChainBody for Body {
         crate::step::enqueue(gpu, w, self, head)
     }
 
-    /// Back to no position held. No store is cleared: a step reads the rows below its own position
-    /// and the ring's rows of its window, each written since the reset.
+    /// Back to no position held, the rooms' pages past what it reached given back. No store is cleared:
+    /// a step reads the rows below its own position and the ring's rows of its window, each written
+    /// since the reset.
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        let start = Instant::now();
+        self.rooms.giveback.phases = GivePhases::default();
         self.shell.hybrid.settle(gpu.stream())?;
+        self.rooms.giveback.phases.settle = start.elapsed();
+        self.settle_rooms()?;
         self.ckpt.clear();
         self.written = 0;
+        self.rooms.giveback.phases.body = start.elapsed();
         Ok(())
+    }
+
+    fn reset_tail(&mut self, gpu: &Gpu, parked_keep: u64) -> Result<(), GpuError> {
+        let start = Instant::now();
+        let done = self.give_back(gpu, parked_keep);
+        self.rooms.giveback.phases.body += start.elapsed();
+        done
+    }
+
+    fn free_card_room(&mut self, site: &'static str, want: u64) -> Result<bool, GpuError> {
+        self.free_card(site, want)
     }
 
     fn head_eps(&self) -> f32 {

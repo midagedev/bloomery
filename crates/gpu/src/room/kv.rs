@@ -215,13 +215,31 @@ impl KvBackings {
         what: &'static str,
         positions: usize,
     ) -> Result<RoomTensor<T>, GpuError> {
+        self.room_with_tail(stream, decl, what, positions, 0)
+    }
+
+    /// [`KvBackings::room`] with `tail` rows behind the positions' own
+    /// ([`RoomTensor::with_tail`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`KvBackings::room`].
+    pub fn room_with_tail<T: DeviceCopy>(
+        self,
+        stream: &Arc<CudaStream>,
+        decl: &[PosBuf],
+        what: &'static str,
+        positions: usize,
+        tail: usize,
+    ) -> Result<RoomTensor<T>, GpuError> {
         let buf = decl.iter().find(|b| b.what == what).ok_or_else(|| {
             GpuError::shape(
                 WHAT,
                 format!("{what}: not a buffer the plan's declaration holds"),
             )
         })?;
-        RoomTensor::new(stream, buf, positions, what, self.backing(buf.access))
+        let backing = self.backing(buf.access);
+        RoomTensor::with_tail(stream, buf, (positions, tail), what, backing)
     }
 }
 
@@ -248,6 +266,24 @@ impl<T: DeviceCopy> RoomTensor<T> {
         what: &'static str,
         backing: KvBacking,
     ) -> Result<RoomTensor<T>, GpuError> {
+        RoomTensor::with_tail(stream, buf, (positions, 0), what, backing)
+    }
+
+    /// [`RoomTensor::new`] with `tail` more rows of the same width behind the positions' own, which no
+    /// position names: a store of its own in the same tensor, so that one list of rows can name both.
+    /// Every fit of a position backs the whole tail, and backs it first: under a spill it takes the
+    /// card's bytes ahead of the positions' rows.
+    ///
+    /// # Errors
+    ///
+    /// As [`RoomTensor::new`].
+    pub fn with_tail(
+        stream: &Arc<CudaStream>,
+        buf: &PosBuf,
+        (positions, tail): (usize, usize),
+        what: &'static str,
+        backing: KvBacking,
+    ) -> Result<RoomTensor<T>, GpuError> {
         let size = size_of::<T>();
         let row =
             usize::try_from(buf.row).map_err(|_| GpuError::shape(WHAT, "a row past usize"))?;
@@ -261,22 +297,34 @@ impl<T: DeviceCopy> RoomTensor<T> {
             ));
         }
         let per = usize::try_from(buf.per).map_err(|_| GpuError::shape(WHAT, "per past usize"))?;
-        let rows = positions.div_ceil(per.max(1));
-        let (cols, len) = (
-            row / size,
-            rows.checked_mul(row / size)
-                .ok_or_else(|| GpuError::shape(WHAT, format!("{rows} rows pass usize")))?,
-        );
-        let run = Run {
+        let own = positions.div_ceil(per.max(1));
+        let past = || GpuError::shape(WHAT, format!("{own} + {tail} rows of {row} B pass usize"));
+        let rows = own.checked_add(tail).ok_or_else(past)?;
+        // The tail's bytes and the buffer's are both products of rows this one bounds.
+        rows.checked_mul(row).ok_or_else(past)?;
+        let (cols, len) = (row / size, rows * (row / size));
+        let own_run = Run {
             at: 0,
             row,
             per,
-            rows,
+            rows: own,
+        };
+        let tail_run = Run {
+            at: own * row,
+            row: tail * row,
+            per: positions.max(1),
+            rows: 1,
+        };
+        // In the order a fit backs them.
+        let runs: &[Run] = if tail == 0 {
+            &[own_run]
+        } else {
+            &[tail_run, own_run]
         };
         let room = Roomed::with_backing(
             Arc::clone(stream),
             len,
-            &[run],
+            runs,
             what,
             backing.into(),
             // The buffer holds exactly `rows · cols` values, which `from_buf` checks.
@@ -346,11 +394,23 @@ impl<T: DeviceCopy> RoomTensor<T> {
         self.room.unbacked_within(positions)
     }
 
+    /// The device bytes of the backed pages past the first `positions` positions
+    /// ([`Roomed::backed_past`]).
+    #[must_use]
+    pub fn backed_past(&self, positions: usize) -> u64 {
+        self.room.backed_past(positions)
+    }
+
     /// Bytes of the pages on the card and on the host the tensor's room backs with memory of
     /// its own.
     #[must_use]
     pub fn mapped(&self) -> (usize, usize) {
         (self.room.mapped(), self.room.host_mapped())
+    }
+
+    /// The one room the tensor lies in.
+    pub(super) fn room(&self) -> &super::Room {
+        &self.room.rooms[0]
     }
 }
 
@@ -580,9 +640,11 @@ impl<V: Views> Views for Option<V> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CardKeep, FillHeld, FreedBytes, GpuError, KvBacking, KvBackings, KvRoomBody, fit_rooms,
-        kv_backing,
+        CardKeep, FillHeld, FreedBytes, GpuError, KvBacking, KvBackings, KvRoomBody, PosBuf,
+        RoomTensor, fit_rooms, kv_backing,
     };
+    use crate::room::kv_stage::{KvStage, stage_pays};
+    use crate::tensor::WindowMut;
     use bloomery_levers::KvHost;
     use runtime::stores::Access;
 
@@ -865,5 +927,99 @@ mod tests {
         let mut none = body(1, false, false);
         let e = fit_rooms(&mut none, 0, 1).expect_err("no machine");
         assert!(e.to_string().contains("freed 0 B of the 11 B"), "{e}");
+    }
+
+    /// The rows behind a tensor's positions are backed whole by its first position, on the card where a
+    /// spill sends later positions' pages to the host, and stay through a settle within that position.
+    /// A stage brings over the rows asked for, the card's and the host's, and is no visit's after a
+    /// refusal. Runs alone (`hw_held_`): the keep is counted from the device's free bytes. Mutants: the
+    /// tail's rows a position's each, the tail fitted after the positions, and a stage that stops at the
+    /// first page of the other side.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_a_tail_is_backed_with_the_first_position_and_on_the_card() {
+        const PAGES: usize = 64;
+        const POSITIONS: usize = 4 * PAGES;
+        const TAIL: usize = 2;
+        // What the card may give the room, which the device's own tables for it come out of.
+        const ON_CARD: usize = 9;
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        ctx.bind_to_thread().expect("the context binds");
+        let page = crate::room::host::page_for(ctx.ordinal()).expect("a page both sides back");
+        let row = page / 4;
+        let cols = row / 2;
+        let buf = PosBuf {
+            what: "rows",
+            row: row as u64,
+            per: 1,
+            runs: 1,
+            access: SELECT,
+        };
+        let build = |backing| {
+            let cut = (POSITIONS, TAIL);
+            RoomTensor::<u16>::with_tail(&stream, &buf, cut, "the tests' rows", backing)
+                .expect("a tensor of whole pages and a tail")
+        };
+        // Holds the device's one spare page through the reading.
+        let _spare = build(KvBacking::Card);
+        let free = crate::current_mem_info()
+            .expect("the device's free bytes")
+            .0;
+        let keep = CardKeep {
+            margin: (free - ON_CARD * page) as u64,
+            ..CardKeep::default()
+        };
+        let mut t = build(KvBacking::Spill { keep });
+        assert_eq!((t.rows(), t.cols()), (POSITIONS + TAIL, cols));
+        assert_eq!(t.asks(1), 2 * page, "a position's page and the tail's");
+        t.fit(1).expect("a fit");
+        let on_host = |t: &RoomTensor<u16>, i: usize| t.room.rooms[0].own(i).map(|o| o.is_host());
+        assert_eq!(on_host(&t, PAGES), Some(false), "the tail's page");
+        assert_eq!(on_host(&t, 1), None, "a page no position reached");
+        t.fit(POSITIONS).expect("a fit past the card's bytes");
+        assert_eq!(on_host(&t, PAGES), Some(false), "the tail's page");
+        assert_eq!(on_host(&t, PAGES - 1), Some(true), "the last position's");
+        let (card, host) = t.mapped();
+        assert!(card <= ON_CARD * page, "{card} B on the card");
+        assert_eq!(card + host, (PAGES + 1) * page);
+
+        let words: Vec<u16> = (0..(POSITIONS + TAIL) * cols)
+            .map(|i| (i % 65_521) as u16)
+            .collect();
+        for (row, values) in words.chunks(cols).enumerate() {
+            WindowMut::<u16>::of_mut(t.buf_mut(), row * page / 4, cols)
+                .expect("a row")
+                .copy_from_host(&stream, values)
+                .expect("a write");
+        }
+        let mut stage = KvStage::<u16>::new(&stream, POSITIONS + TAIL, cols).expect("a stage");
+        let live = [1..POSITIONS, POSITIONS + 1..POSITIONS + TAIL];
+        assert!(stage_pays(&t, POSITIONS, POSITIONS + 1));
+        assert!(!stage_pays(&t, POSITIONS, POSITIONS));
+        stage.open(7, &t, &live).expect("the live rows");
+        assert!(stage.holds(7) && !stage.holds(6));
+        let read = stage.buf().to_host_vec(&stream).expect("a read");
+        for (row, values) in read.chunks(cols).enumerate() {
+            let held = live.iter().any(|r| r.contains(&row));
+            let same = values == &words[row * cols..][..cols];
+            assert!(
+                if held {
+                    same
+                } else {
+                    values.iter().all(|&v| v == 0)
+                },
+                "row {row}"
+            );
+        }
+
+        t.settle_within(1).expect("a settle");
+        let (card, host) = t.mapped();
+        assert_eq!(card + host, 2 * page);
+        assert!(!stage_pays(&t, 1, POSITIONS), "every page on the card");
+        let refused = stage
+            .open(8, &t, std::slice::from_ref(&(0..POSITIONS)))
+            .expect_err("rows no fit backs");
+        assert!(refused.to_string().contains("a fit through"), "{refused}");
+        assert!(!stage.holds(8) && !stage.holds(7));
     }
 }

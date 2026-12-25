@@ -413,6 +413,8 @@ struct Bulk {
     least: fn(XMode) -> usize,
     /// What the calls since the last reading took ([`BatchBufs::take_bulk`]).
     took: BulkTook,
+    /// Why the long calls run without it now, and whether that was read ([`BatchBufs::bulk_went`]).
+    short: Option<(String, bool)>,
 }
 
 /// The ids walked under whole-layer copies, the host's walls of those calls (until the first copy was
@@ -476,6 +478,7 @@ impl BatchBufs {
             layers,
             least,
             took: BulkTook::default(),
+            short: None,
         });
     }
 
@@ -500,6 +503,13 @@ impl BatchBufs {
     /// The bulk owner, for a gate that reads the slots it lent ([`BulkLayers::card_digests`]).
     pub fn bulk_mut(&mut self) -> Option<&mut BulkLayers> {
         self.bulk.as_mut().map(|b| &mut b.layers)
+    }
+
+    /// Why the last long call ran without the whole-layer streaming that is armed, the card's experts being
+    /// too few to lend it their slots: read once, until a call streams again.
+    pub fn bulk_went(&mut self) -> Option<String> {
+        let (why, said) = self.bulk.as_mut()?.short.as_mut()?;
+        (!std::mem::replace(said, true)).then(|| why.clone())
     }
 
     /// What the bulk calls since the last reading took; `None` where none is armed.
@@ -771,7 +781,8 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
     }
 
     /// The call's groups of `least` ids or more from its first, with every routed slot on the
-    /// card ([`BulkLayers`]): the ids they took, fewer than the call's where a short group is left.
+    /// card ([`BulkLayers`]): the ids they took, fewer than the call's where a short group is left, and
+    /// none where the experts on the card are too few now to lend the segments ([`BatchBufs::bulk_went`]).
     fn bulk_call(
         &mut self,
         (b, least): (&mut Bulk, usize),
@@ -792,6 +803,11 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
             what: WHAT,
             missing: "the residency machine whose slots a bulk call borrows",
         })?;
+        if let Some(why) = b.layers.short(machine, stream)? {
+            b.short.get_or_insert((why, false));
+            return Ok(0);
+        }
+        b.short = None;
         let walk: Vec<usize> = (0..self.layers)
             .filter(|&k| self.attention.ffn(k) == FfnKind::Moe)
             .map(|k| self.attention.stored(k))

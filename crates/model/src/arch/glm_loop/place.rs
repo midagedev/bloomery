@@ -2,8 +2,11 @@
 //! this family's reading. What each layer keeps is read off the description
 //! ([`KvLayout::of_visits`]): a latent row a position on every layer, an index key a position on
 //! each layer that runs an indexer, and on a layer the loop walks twice a short ring of rows behind
-//! the first walk's, in the same tensor. The latent rows are f16, the one form the body appends and
-//! reads, so no load asks for another ([`KvLayout::with_latent_kv`] sizes them in the plan's tests).
+//! the first walk's, in the same tensor, the latent in the form the load asks for
+//! ([`KvLayout::with_cache_kv`]). The body holds them in rooms ([`KvLayout::with_latent_rooms`]): a list
+//! names the rows a step reads, so their pages may live on the host, which a server leaves to the experts
+//! there unless the lever asks ([`PlanInputs::with_kv_host_unset`]): the pages past the plan's floor take
+//! card experts' room.
 //!
 //! The card experts' formats are the common leg's (`Program::GlmLoopBody`'s rule): a layer whose
 //! gate and up are of one type the leg runs and whose down it reads over its 128-value form is a
@@ -22,6 +25,7 @@ use super::hparams::Hparams;
 use super::names as stems;
 use super::spec;
 use super::stream::{bulk_host_bytes, bulk_pass_bytes};
+use crate::arch::kv_quant::{KvPair, KvSideFmt};
 use crate::arch::names::blk;
 use crate::arch::place_hybrid::{self, routed_batch, site_reads};
 use crate::placement::kernels::SiteAct;
@@ -29,6 +33,7 @@ use crate::placement::kernels::attention::Forms;
 use crate::placement::kernels::ffn::{PromptWalk, dense_route_bytes};
 use crate::placement::kernels::heads::{UpProj, k_b, v_b};
 use crate::placement::{ModelTensors, PlacementError};
+use bloomery_levers::KvHost;
 
 pub use place_hybrid::{KvLayout, PlaceError};
 
@@ -41,6 +46,13 @@ const ENGINE: &str = "GLM-5.4";
 /// The rows of a prompt block the reserve is sized for, the host union's columns: the widest launch
 /// a second walk's ring keeps room for beside its window.
 pub const PROMPT_ROWS: usize = crate::moe::UNION_MAX_COLS;
+
+/// The form a server keeps the cached latents in where its flags name none; `q8_0` and `f16` stay
+/// values of `--cache-type-k`.
+pub const LATENT_KV: KvPair = KvPair {
+    k: KvSideFmt::Hq4,
+    v: KvSideFmt::Hq4,
+};
 
 /// Rows one attention launch of the prompt batch reads: the partials' rows, which a unit's rows
 /// walk a sub-block at a time.
@@ -258,8 +270,11 @@ impl PlanInputs {
         let read = spec::read(split)?;
         let reserve =
             prompt_reserve_bytes(&hp, &read.spec, &read.tensors, (PROMPT_ROWS as u64, 1))?;
+        let listed = hp.indexer_top_k as u64;
         Ok(PlanInputs::new(ENGINE, hp, read.tensors, read.spec)?
             .with_position_scratch(index_scores_row_bytes())
+            .with_latent_rooms(listed)
+            .with_kv_host_unset(KvHost::Off)
             .with_prompt_reserve(reserve)
             .with_nvme_tier())
     }
@@ -273,7 +288,6 @@ mod tests {
         Mix, file, keys, open, open_in, released, released_llama_cpp, tensors,
     };
     use super::*;
-    use crate::arch::kv_quant::KvSideFmt;
     use crate::arch::names::routed_stacks;
     use crate::arch::place_hybrid::assert_ring_cap;
     use crate::arch::place_hybrid::stream_slot_bytes;
@@ -282,6 +296,7 @@ mod tests {
     use crate::placement::kernels::{DownAct, DownForms, q8_act_bytes};
     use crate::placement::workstation::{self, CardSpec, HostRead};
     use crate::placement::{self, KvBytes, PlanLevers};
+    use bloomery_levers::KvFloor;
 
     const MIB: u64 = 1 << 20;
 
@@ -680,5 +695,59 @@ mod tests {
         let streamed = inputs.clone().with_stream().expect("a ring");
         let plan = streamed.plan(&machine, 8_192, &levers).expect("plans");
         assert!(stream_room_cap(&plan, &streamed) >= 2 * STREAM_HALF_SLOTS * 11_894_784);
+    }
+
+    /// A server with no lever and no flag set offers 262,144 positions at the experts of the plan's floor:
+    /// the pages past it stay on the card and take experts' room as a chat reaches them, fewer in a packed form
+    /// than in f16, whose rows of every position the card does not hold, so f16 is refused there. Mutants: the
+    /// family's backing left to the common server's, the rooms left undeclared, and the refusal dropped.
+    #[test]
+    fn an_unset_server_offers_its_whole_context_at_the_floors_experts() {
+        const WHOLE: u64 = 262_144;
+        let mut inputs = inputs("whole-context", Ty::Iq2Xxs, Ty::Q3K);
+        configure_group(&mut inputs, 8).expect("priced");
+        let machine = workstation::plan_on(CARD, inputs.model.layers);
+        let unset = inputs.resolve_kv(PlanLevers::default(), KvFloor::Unset, None);
+        assert_eq!(
+            (unset.kv_floor_default, unset.kv_host),
+            (Some(8_192), KvHost::Off)
+        );
+        let spill = inputs.resolve_kv(PlanLevers::default(), KvFloor::Unset, Some(KvHost::Spill));
+        assert_eq!(spill.kv_host, KvHost::Spill, "a set word stands");
+        let form = |fmt| {
+            let kv = KvPair { k: fmt, v: fmt };
+            let layout = inputs.kv.clone().with_cache_kv(kv).expect("a form");
+            let mut inputs = inputs.clone();
+            inputs.kv = layout;
+            inputs
+        };
+        let experts = |inputs: &PlanInputs, ctx: u64, floor: KvFloor| -> Option<u64> {
+            let levers = inputs.resolve_kv(PlanLevers::default(), floor, None);
+            let plan = inputs.plan(&machine, ctx, &levers).ok()?;
+            Some(plan.n_l.iter().sum())
+        };
+        let mut deep = Vec::new();
+        for fmt in [KvSideFmt::F16, KvSideFmt::Q8_0, KvSideFmt::Hq4] {
+            let inputs = form(fmt);
+            let short = experts(&inputs, 8_192, KvFloor::Unset).expect("plans");
+            let offered = experts(&inputs, WHOLE, KvFloor::Unset);
+            assert_eq!(offered.is_some(), fmt != KvSideFmt::F16, "{fmt:?}");
+            let most = if fmt == KvSideFmt::F16 {
+                131_072
+            } else {
+                WHOLE
+            };
+            let whole = experts(&inputs, most, KvFloor::Unset).expect("plans");
+            let filled =
+                [32_768, 65_536, 131_072, WHOLE].map(|n| experts(&inputs, n, KvFloor::At(n)));
+            println!(
+                "{fmt:?}: {short} experts at 8,192 positions; {most} offered: {whole}, filled {filled:?}"
+            );
+            assert!(whole * 100 >= short * 97, "{fmt:?}: {whole} of {short}");
+            assert!(filled.is_sorted_by(|a, b| a > b), "{filled:?}");
+            deep.push(filled[3]);
+        }
+        assert_eq!(deep[0], None, "f16 rows of every position pass the card");
+        assert!(deep.is_sorted_by(|a, b| a < b), "{deep:?}");
     }
 }

@@ -3,7 +3,9 @@
 //! on the same rule — `norm_quant`'s f32 side-output (the norm's two
 //! consumers from one launch) and the MLA key path's `rope + rms_norm +
 //! gather + kv_append` as one launch, which has a rows form for a prompt's
-//! tokens: block `r` is the one-row body at its own row, table and position.
+//! tokens: block `r` is the one-row body at its own row, table and position. A
+//! cache whose latent is packed takes the key path as two launches, since the
+//! packer's block is another width: the same norm and rope, then the store.
 
 use crate::GpuError;
 use crate::cores::q3k_row_dot;
@@ -13,6 +15,7 @@ use crate::elem::{
 };
 use crate::fault::{FaultSink, FaultSite};
 use crate::flash::{f16_finite, f32_to_f16_bits};
+use crate::latent::{LATENT, ROT};
 use crate::launch_u32;
 use crate::q5::{Q8Blocks32, q5_row_dot};
 use crate::q8_1_quant_vals;
@@ -22,6 +25,7 @@ use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
 };
 use cuda_host::cuda_module;
+use model::arch::kv_quant::KvSideFmt;
 use std::sync::Arc;
 
 // Fusion rule (docs/gpu-design.md "P0b의 모양"): merge launches wherever
@@ -71,9 +75,20 @@ pub const NORM_QUANT_SPLIT: u32 = 4;
 // kernel's `launch_bounds` and `launch_contract` spell the width out.
 const _: () = assert!(NORM_QUANT_THREADS >= RMS_THREADS && NORM_QUANT_THREADS == 1024);
 
+/// Values of a roped latent's row before a packed format stores it: [`ROT`] roped key values,
+/// then the latent.
+const ROPED_ROW: usize = ROT + LATENT;
+/// Threads of a [`fused_kernels::roped_latent_pack`] block, the packer's own.
+const PACK_THREADS: usize = 128;
+const PACK_THREADS_U32: u32 = 128;
+const _: () = assert!(PACK_THREADS_U32 as usize == PACK_THREADS);
+// The kernel's `launch_contract` and shared array spell these out.
+const _: () = assert!(ROPED_ROW == 576 && ROT == 64 && LATENT == 512);
+
 /// The MLA key path's body for one row, written once and expanded by
-/// [`fused_kernels::kv_norm_rope_append`] (row 0 of a one-row launch) and
-/// [`fused_kernels::kv_norm_rope_append_rows`] (row `r` in block `r`): the
+/// [`fused_kernels::kv_norm_rope_append`] (row 0 of a one-row launch),
+/// [`fused_kernels::kv_norm_rope_append_rows`] and
+/// [`fused_kernels::kv_norm_rope_rows`] (row `r` in block `r`): the
 /// latent norm, the rope of the tail, the `[k_rope | kv_compressed]`
 /// permutation and the f16 cache append, in the order the one-row entry
 /// documents. A macro, not a function: the body holds the block's shared sum
@@ -81,12 +96,12 @@ const _: () = assert!(NORM_QUANT_THREADS >= RMS_THREADS && NORM_QUANT_THREADS ==
 /// [`crate::mma_segment_walk`] does.
 ///
 /// Arguments: the kernel's own buffers and scalars by name (`kv_a`, `gain`,
-/// `cs`, `eps`, `latent`, `rope`, `dst_rows`, `kv_s`, `kvr`, `cache`,
-/// `fault`); `row`, the row of `kv_a`, `cs`, `kv_s` and `kvr` the block owns
+/// `cs`, `eps`, `latent`, `rope`, `kv_s`, `kvr`, `fault`); `row`, the row of `kv_a`, `cs`, `kv_s` and `kvr` the block owns
 /// (`kv_a`, `kv_s` and `kvr` rows are `latent + rope` wide, `cs` rows `rope`);
-/// `pos`, the cache row to append, evaluated once the norm's scale is known
-/// and outside any `unsafe` block, so a device load in it keeps its own
-/// `SAFETY`.
+/// and, for an entry that stores the row in f16 itself, `append`: the cache, its
+/// rows, its fault sink and `pos`, the cache row to append, evaluated once the
+/// norm's scale is known and outside any `unsafe` block, so a device load in it
+/// keeps its own `SAFETY`.
 ///
 /// The expansion's `unsafe` blocks rest on the caller's contract: the launch
 /// contract bounds `kv_a`, `kv_s` and `kvr` at `(row + 1) · (latent + rope)`,
@@ -103,13 +118,16 @@ macro_rules! kv_norm_rope_row {
         eps: $eps:ident,
         latent: $latent:ident,
         rope: $rope:ident,
-        dst_rows: $dst_rows:ident,
         kv_s: $kv_s:ident,
         kvr: $kvr:ident,
-        cache: $cache:ident,
         fault: $fault:ident,
-        row: $row:expr,
-        pos: $pos:expr $(,)?
+        row: $row:expr $(,
+        append: (
+            cache: $cache:ident,
+            dst_rows: $dst_rows:ident,
+            fault: $cache_fault:ident,
+            pos: $pos:expr $(,)?
+        ))? $(,)?
     ) => {{
         static mut WSUM: SharedArray<f32, RMS_WARPS> = SharedArray::UNINIT;
 
@@ -159,21 +177,23 @@ macro_rules! kv_norm_rope_row {
         // cache row, not the zeros an infinite sum would scale them to.
         let scale = rms_scale_checked(rms_warp_tree(sums), $latent, $eps, $fault, tid == 0);
 
+        $(
         let pos: usize = $pos;
         // The append's own bound: `pos` comes from device memory, so a row
         // at or past the cache's height is refused, not clamped. Row
         // uniform — every thread reads the same slot.
         let live = pos < $dst_rows as usize;
         if !live && tid == 0 {
-            $fault.raise(FaultSite::CachePos);
+            $cache_fault.raise(FaultSite::CachePos);
         }
         let crow = pos * width;
+        let mut past_f16 = false;
+        )?
 
         // The latent half, on `elem::rms_norm`'s own loop order. Each value
         // lands in `kv_s` (the norm's output), at `kvr`'s permuted slot and,
         // rounded once, in the cache row.
         let mut not_finite = false;
-        let mut past_f16 = false;
         let mut it = tid;
         while it < k {
             // SAFETY: it < k bounds the gain and kv_a reads by the caller's
@@ -190,11 +210,13 @@ macro_rules! kv_norm_rope_row {
                 *$kv_s.get_unchecked_mut(base + it) = nv;
                 *$kvr.get_unchecked_mut(base + nd + it) = nv;
                 not_finite |= !nv.is_finite();
+                $(
                 if live {
                     let h = f32_to_f16_bits(nv);
                     *$cache.get_unchecked_mut(crow + nd + it) = h;
                     past_f16 |= nv.is_finite() & !f16_finite(h);
                 }
+                )?
             }
             it += RMS_THREADS;
         }
@@ -223,6 +245,7 @@ macro_rules! kv_norm_rope_row {
                 *$kvr.get_unchecked_mut(base + d + 1) = y1;
                 let (finite0, finite1) = (y0.is_finite(), y1.is_finite());
                 not_finite |= !(finite0 & finite1);
+                $(
                 if live {
                     let (h0, h1) = (f32_to_f16_bits(y0), f32_to_f16_bits(y1));
                     *$cache.get_unchecked_mut(crow + d) = h0;
@@ -231,6 +254,7 @@ macro_rules! kv_norm_rope_row {
                     // finite past f16 raises both sites.
                     past_f16 |= (finite0 & !f16_finite(h0)) | (finite1 & !f16_finite(h1));
                 }
+                )?
             }
         }
 
@@ -240,9 +264,11 @@ macro_rules! kv_norm_rope_row {
         if not_finite {
             $fault.raise(FaultSite::F32Product);
         }
+        $(
         if past_f16 {
-            $fault.raise(FaultSite::CacheValue);
+            $cache_fault.raise(FaultSite::CacheValue);
         }
+        )?
     }};
 }
 
@@ -526,14 +552,17 @@ mod fused_kernels {
             eps: eps,
             latent: latent,
             rope: rope,
-            dst_rows: dst_rows,
             kv_s: kv_s,
             kvr: kvr,
-            cache: cache,
             fault: fault,
             row: 0usize,
-            // SAFETY: pos_buf.len() >= 1 by the launch contract.
-            pos: unsafe { *pos_buf.get_unchecked(0) } as usize,
+            append: (
+                cache: cache,
+                dst_rows: dst_rows,
+                fault: fault,
+                // SAFETY: pos_buf.len() >= 1 by the launch contract.
+                pos: unsafe { *pos_buf.get_unchecked(0) } as usize,
+            ),
         }
     }
 
@@ -595,15 +624,152 @@ mod fused_kernels {
             eps: eps,
             latent: latent,
             rope: rope,
-            dst_rows: dst_rows,
             kv_s: kv_s,
             kvr: kvr,
-            cache: cache,
             fault: fault,
             row: r,
-            // SAFETY: r < rows <= pos_buf.len() by the guard above and the
-            // launch contract.
-            pos: unsafe { *pos_buf.get_unchecked(r) } as usize,
+            append: (
+                cache: cache,
+                dst_rows: dst_rows,
+                fault: fault,
+                // SAFETY: r < rows <= pos_buf.len() by the guard above and the
+                // launch contract.
+                pos: unsafe { *pos_buf.get_unchecked(r) } as usize,
+            ),
+        }
+    }
+
+    /// [`kv_norm_rope_append_rows`] without its store: row `r` of `kv_a` normed and roped into row
+    /// `r` of `kv_s` and `kvr`, the same bits, for a cache whose format is not f16
+    /// ([`roped_latent_pack`] stores `kvr`'s rows).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            kv_a.len() >= rows * (latent + rope),
+            gain.len() >= latent,
+            cs.len() >= rows * rope,
+            kv_s.len() >= rows * (latent + rope),
+            kvr.len() >= rows * (latent + rope)
+        )
+    )]
+    pub fn kv_norm_rope_rows(
+        kv_a: &[f32],
+        gain: &[f32],
+        cs: &[f32],
+        eps: f32,
+        latent: u32,
+        rope: u32,
+        rows: u32,
+        mut kv_s: DisjointSlice<f32>,
+        mut kvr: DisjointSlice<f32>,
+        fault: FaultSink,
+    ) {
+        // Block `r` owns row `r`. A block past the rows leaves before any
+        // access or barrier, block-uniform.
+        let r = thread::blockIdx_x() as usize;
+        if r >= rows as usize {
+            return;
+        }
+        kv_norm_rope_row! {
+            kv_a: kv_a,
+            gain: gain,
+            cs: cs,
+            eps: eps,
+            latent: latent,
+            rope: rope,
+            kv_s: kv_s,
+            kvr: kvr,
+            fault: fault,
+            row: r,
+        }
+    }
+
+    /// The cached rows of a roped latent in format `fmt`, one block per row: row `t` of `rows`
+    /// ([`ROPED_ROW`] f32: 64 roped key values, then the normed latent, what [`kv_norm_rope_rows`]
+    /// leaves in `kvr`) goes to row `pos[t]` of `cache` (`cache_rows` rows of `row_u16s` values),
+    /// the rope values rounded to f16, then the latent packed as [`crate::kv_quant_mla512`] packs
+    /// it. A position at or past the cache's height writes nothing and raises `CachePos`; a rope
+    /// value f16 cannot hold raises `CacheValue`, and a latent block with a value that is not
+    /// finite `KvQuant`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        requires = (
+            rows.len() >= m * 576,
+            pos.len() >= m,
+            cache.len() >= cache_rows * row_u16s
+        )
+    )]
+    pub fn roped_latent_pack(
+        rows: &[f32],
+        pos: &[u32],
+        cache_rows: u32,
+        row_u16s: u32,
+        fmt: u32,
+        m: u32,
+        fault: FaultSink,
+        mut cache: DisjointSlice<u16>,
+    ) {
+        static mut ROW: SharedArray<f32, 512> = SharedArray::UNINIT;
+
+        let t = thread::blockIdx_x() as usize;
+        if t >= m as usize {
+            return; // block-uniform
+        }
+        let tid = thread::threadIdx_x() as usize;
+        // SAFETY: t < m <= pos.len() by the launch contract.
+        let p = unsafe { *pos.get_unchecked(t) } as usize;
+        if p >= cache_rows as usize {
+            if tid == 0 {
+                fault.raise(FaultSite::CachePos);
+            }
+            return; // block-uniform: p is the row's
+        }
+        let base = t * ROPED_ROW;
+        if tid < ROT {
+            // SAFETY: base + tid < (t + 1) * 576 <= rows.len(), and the slot is inside row
+            // p < cache_rows, whose first 64 values this block's first 64 threads own.
+            let h = unsafe {
+                let h = f32_to_f16_bits(*rows.get_unchecked(base + tid));
+                *cache.get_unchecked_mut(p * row_u16s as usize + tid) = h;
+                h
+            };
+            if !f16_finite(h) {
+                fault.raise(FaultSite::CacheValue);
+            }
+        }
+        // SAFETY: ROW is this block's own shared allocation; the raw form is the only way to reach
+        // it without a reference to a `static mut`.
+        let smem = unsafe { SharedArray::as_raw_mut_ptr(&raw mut ROW) };
+        let mut i = 0usize;
+        #[unroll]
+        while i < LATENT / PACK_THREADS {
+            let at = tid + PACK_THREADS * i;
+            // SAFETY: at < LATENT, so the load is inside row t and the store inside smem[0..512],
+            // owned by this thread alone.
+            unsafe { *smem.add(at) = *rows.get_unchecked(base + ROT + at) };
+            i += 1;
+        }
+        thread::sync_threads();
+        // SAFETY: all 128 threads published smem[0..512] above, p < cache_rows, and a cache row is
+        // the 64 rope values and the packed latent (host-checked), so `cache` holds row p.
+        unsafe {
+            crate::kv_quant_mla512::write_latent_row_128t_from_smem::<ROT>(
+                fmt, tid, p, &mut cache, smem, fault,
+            );
         }
     }
 
@@ -739,7 +905,8 @@ mod fused_kernels {
 }
 
 /// What the buffers of one key-path launch hold, as [`check_key_path`] reads
-/// them: lengths in elements, and the cache's row width.
+/// them: lengths in elements, and the row width of the cache a launch stores f16 rows in, `None`
+/// for one that stores none.
 struct KeyLens {
     kv_a: usize,
     gain: usize,
@@ -747,7 +914,7 @@ struct KeyLens {
     pos: usize,
     kv_s: usize,
     kvr: usize,
-    cache_cols: usize,
+    cache_cols: Option<usize>,
 }
 
 /// The shape checks of both key-path launchers, for `rows` rows of one launch
@@ -779,13 +946,14 @@ fn check_key_path(
             ),
         ));
     }
-    if lens.cache_cols != width {
+    if let Some(cols) = lens.cache_cols
+        && cols != width
+    {
         return Err(GpuError::shape(
             what,
             format!(
-                "cache rows are {} wide, the kvr row is \
-                 latent + rope = {width}",
-                lens.cache_cols
+                "cache rows are {cols} wide, the kvr row is \
+                 latent + rope = {width}"
             ),
         ));
     }
@@ -962,7 +1130,7 @@ impl FusedKernels {
                 pos: pos_buf.len(),
                 kv_s: kv_s.len(),
                 kvr: kvr.len(),
-                cache_cols: cache.cols(),
+                cache_cols: Some(cache.cols()),
             },
             (latent, rope),
             1,
@@ -1035,7 +1203,7 @@ impl FusedKernels {
                 pos: pos_buf.len(),
                 kv_s: kv_s.len(),
                 kvr: kvr.len(),
-                cache_cols: cache.cols(),
+                cache_cols: Some(cache.cols()),
             },
             (latent, rope),
             rows,
@@ -1063,6 +1231,111 @@ impl FusedKernels {
             kvr,
             cache.buf_mut(),
             fault,
+        )?;
+        Ok(())
+    }
+
+    /// The MLA key path of `rows` tokens into a cache whose latent is stored in `fmt`
+    /// ([`KvSideFmt::packed_row_u16s`]) behind the row's rope values, which stay f16. `F16` is
+    /// [`FusedKernels::enqueue_kv_norm_rope_append`] or its rows form. Any other format takes two
+    /// launches: the norm and the rope into `kv_s` and `kvr`, the f16 path's own bits, then the
+    /// store of `kvr`'s rows, which
+    /// [`crate::flash::FlashKernels::enqueue_flash_latent_mma_sel_fmt`] reads. Refused before a
+    /// launch as the f16 path refuses, and for a row that is not [`ROT`] rope values and
+    /// [`LATENT`] latent ones or a cache of another width. A position at or past the cache's
+    /// height writes nothing and raises [`FaultSite::CachePos`]. Asynchronous, allocation-free,
+    /// capturable.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "host launcher; folding these into a *Args struct is the R8 round"
+    )]
+    pub fn enqueue_kv_norm_rope_append_fmt(
+        &self,
+        stream: &CudaStream,
+        kv_a: &DeviceBuffer<f32>,
+        gain: &DeviceBuffer<f32>,
+        cs: &DeviceBuffer<f32>,
+        pos_buf: &DeviceBuffer<u32>,
+        eps: f32,
+        latent: usize,
+        rope: usize,
+        rows: usize,
+        kv_s: &mut DeviceBuffer<f32>,
+        kvr: &mut DeviceBuffer<f32>,
+        cache: &mut DeviceTensor<u16>,
+        fault: FaultSink,
+        fmt: KvSideFmt,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_kv_norm_rope_append_fmt";
+        if fmt == KvSideFmt::F16 {
+            return if rows == 1 {
+                self.enqueue_kv_norm_rope_append(
+                    stream, kv_a, gain, cs, pos_buf, eps, latent, rope, kv_s, kvr, cache, fault,
+                )
+            } else {
+                self.enqueue_kv_norm_rope_append_rows(
+                    stream, kv_a, gain, cs, pos_buf, eps, latent, rope, rows, kv_s, kvr, cache,
+                    fault,
+                )
+            };
+        }
+        if rows == 0 {
+            return Err(GpuError::shape(what, "need rows >= 1"));
+        }
+        check_key_path(
+            what,
+            &KeyLens {
+                kv_a: kv_a.len(),
+                gain: gain.len(),
+                cs: cs.len(),
+                pos: pos_buf.len(),
+                kv_s: kv_s.len(),
+                kvr: kvr.len(),
+                cache_cols: None,
+            },
+            (latent, rope),
+            rows,
+        )?;
+        let row_u16s = fmt.packed_row_u16s(latent).map(|w| rope + w);
+        if (rope, latent) != (ROT, LATENT) || cache.rows() == 0 || Some(cache.cols()) != row_u16s {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "rows of {rope} rope values and a latent of {latent} in {fmt} over a {}x{} \
+                     cache: the packed store takes {ROT} and {LATENT}, and rows of {row_u16s:?} \
+                     values",
+                    cache.rows(),
+                    cache.cols()
+                ),
+            ));
+        }
+        let latent = launch_u32(what, "latent", latent)?;
+        let rope = launch_u32(what, "rope", rope)?;
+        let rows = launch_u32(what, "rows", rows)?;
+        let cache_rows = launch_u32(what, "cache.rows()", cache.rows())?;
+        let row_u16s = launch_u32(what, "cache.cols()", cache.cols())?;
+        let prep =
+            self.module
+                .prepare_kv_norm_rope_rows(LaunchConfig1D::new(rows, RMS_THREADS_U32, 0))?;
+        self.module.kv_norm_rope_rows(
+            stream, &prep, kv_a, gain, cs, eps, latent, rope, rows, kv_s, kvr, fault,
+        )?;
+        let prep = self.module.prepare_roped_latent_pack(LaunchConfig1D::new(
+            rows,
+            PACK_THREADS_U32,
+            0,
+        ))?;
+        self.module.roped_latent_pack(
+            stream,
+            &prep,
+            kvr,
+            pos_buf,
+            cache_rows,
+            row_u16s,
+            fmt.tag(),
+            rows,
+            fault,
+            cache.buf_mut(),
         )?;
         Ok(())
     }

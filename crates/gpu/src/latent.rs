@@ -375,7 +375,7 @@ mod latent_kernels {
         // SAFETY: all 128 threads populated smem[0..512] above, p < rows, and cache holds
         // rows * packed_row_u16s(512) u16s.
         unsafe {
-            crate::kv_quant_mla512::write_latent_row_128t_from_smem(
+            crate::kv_quant_mla512::write_latent_row_128t_from_smem::<0>(
                 fmt, tid, p, &mut cache, smem, fault,
             );
         }

@@ -15,6 +15,7 @@ mod ffn;
 pub mod prefill;
 pub mod resid;
 pub mod rings;
+mod rooms;
 mod step;
 pub mod stream;
 mod taps;
