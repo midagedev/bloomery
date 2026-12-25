@@ -80,6 +80,8 @@ use crate::step::{ATTN_NORM, ATTN_OUT, ENGRAM_OUT, FFN_NORM, FFN_OUT, HC_ATTN_OU
 mod pass;
 pub(crate) mod rows;
 
+use rows::ColSide;
+
 pub use pass::{
     PASS_ROWS, PassShape, PlacedPass, SHAPES, WALK_UNITS, WHOLE_SHAPE, WHOLE_SHAPES, pass_bytes,
     pass_terms, prompt_placed,
@@ -583,7 +585,7 @@ impl Prompt {
         } else {
             let forms = ColForms::new(stream, w, &sites, r)?;
             a.bytes += forms.bytes();
-            Arms::Cols(forms)
+            Arms::Cols(forms, None)
         };
 
         // The forms the routed blocks of the file's stacks read, where the routed GEMMs write here, and
@@ -1031,8 +1033,19 @@ enum Arms {
     /// The step's own launch over the rows as columns, at most [`MCOL`] of them: a row's values
     /// are the step's bit for bit. A site whose gemv reads the f32 rows or the q8_1 form (a
     /// K-quant) takes every column in one launch and so reads its weight once; one that reads the
-    /// q8 blocks of 32 runs the step's launch a row.
-    Cols(ColForms),
+    /// q8 blocks of 32 runs the step's launch a row. Beside the chain's forms the verify's second
+    /// stream, on a load that runs one.
+    Cols(ColForms, Option<Box<ColSide>>),
+}
+
+impl Arms {
+    /// The second stream, where the layer being walked forks onto it.
+    fn side(&mut self) -> Option<&mut ColSide> {
+        match self {
+            Arms::Cols(_, side) => side.as_deref_mut().filter(|s| s.lent),
+            Arms::Wide(_) => None,
+        }
+    }
 }
 
 /// The activation forms the sites of [`Arms::Cols`] read.
@@ -1320,38 +1333,11 @@ fn project(
     x: &DeviceBuffer<f32>,
     sites: &mut [(&Site, usize, &mut DeviceBuffer<f32>)],
 ) -> Result<(), GpuError> {
-    let Env { gpu, w, sh, k, .. } = pr.env;
+    let gpu = pr.env.gpu;
     let wide = match arms {
         Arms::Wide(wide) => wide,
-        Arms::Cols(ColForms { acts, stage }) => {
-            let (cx, stream) = (crate::body::cx(gpu, w, k, &sh), gpu.stream());
-            // The width whose q8_1 form holds `x`: the sites of one input share it.
-            let mut formed = None;
-            for (s, width, y) in sites.iter_mut() {
-                let key = (s.ty(), w, s.name());
-                match s.reads() {
-                    Form::F32 | Form::Q8x32 => {
-                        site::gemv_on(gpu, stream, &k.g32, key, x, m, y)?;
-                    }
-                    Form::Q8x128 => {
-                        let act = acts.q8_1_at(WHAT, s.k(), m)?;
-                        let fault = gpu.layer_sink(l)?;
-                        if formed != Some(s.k()) {
-                            gpu.enqueue_quantize_q8_1_on(stream, x, act, fault)?;
-                            formed = Some(s.k());
-                        }
-                        site::kgemv_tokens_on(gpu, stream, &k.by_name, key, act, fault, stage, y)?;
-                    }
-                    Form::Q8Blocks32 => {
-                        for r in 0..m {
-                            let xr = win(x, r, 1, s.k())?;
-                            let mut yr = win_mut(y, r, 1, *width)?;
-                            s.project(&cx, acts, l, &xr, &mut yr)?;
-                        }
-                    }
-                }
-            }
-            return Ok(());
+        Arms::Cols(forms, _) => {
+            return project_cols((&pr.env, gpu.stream()), forms, (l, m), x, sites);
         }
     };
     let k_in = sites
@@ -1364,6 +1350,47 @@ fn project(
         }
     }
     project_wide(&pr.cx(m), (forms_of(wide, k_in)?, pr.dense), l, x, sites)
+}
+
+/// [`project`] by the step's launches over the rows as columns ([`Arms::Cols`]), on `stream` through
+/// `forms`, which no launch that may run beside this one on another stream writes.
+fn project_cols(
+    (env, stream): (&Env<'_>, &CudaStream),
+    forms: &mut ColForms,
+    (l, m): (usize, usize),
+    x: &DeviceBuffer<f32>,
+    sites: &mut [(&Site, usize, &mut DeviceBuffer<f32>)],
+) -> Result<(), GpuError> {
+    let Env { gpu, w, sh, k, .. } = *env;
+    let ColForms { acts, stage } = forms;
+    let cx = crate::body::cx(gpu, w, k, &sh);
+    // The width whose q8_1 form holds `x`: the sites of one input share it.
+    let mut formed = None;
+    for (s, width, y) in sites.iter_mut() {
+        let key = (s.ty(), w, s.name());
+        match s.reads() {
+            Form::F32 | Form::Q8x32 => {
+                site::gemv_on(gpu, stream, &k.g32, key, x, m, y)?;
+            }
+            Form::Q8x128 => {
+                let act = acts.q8_1_at(WHAT, s.k(), m)?;
+                let fault = gpu.layer_sink(l)?;
+                if formed != Some(s.k()) {
+                    gpu.enqueue_quantize_q8_1_on(stream, x, act, fault)?;
+                    formed = Some(s.k());
+                }
+                site::kgemv_tokens_on(gpu, stream, &k.by_name, key, act, fault, stage, y)?;
+            }
+            Form::Q8Blocks32 => {
+                for r in 0..m {
+                    let xr = win(x, r, 1, s.k())?;
+                    let mut yr = win_mut(y, r, 1, *width)?;
+                    s.project_on(stream, &cx, acts, l, &xr, &mut yr)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The wide forms of the width `k` among a walk's.
@@ -2012,11 +2039,22 @@ fn attention(
         )?;
     }
     tap(gpu, taps, (l, ATTN_NORM), (&a_xn, 0), (sp.r0, n, hid))?;
-    let mut sites: Vec<(&Site, usize, &mut DeviceBuffer<f32>)> = vec![
-        (&a.q_a, sh.q_lora, qa),
-        (&a.kv_a, ROW, kv_a),
-        (&a.gate, heads * sh.head_v, g),
-    ];
+    //    A verify's second stream takes the gate's, beside the chain to the heads' values.
+    let mut sites: Vec<(&Site, usize, &mut DeviceBuffer<f32>)> =
+        vec![(&a.q_a, sh.q_lora, qa), (&a.kv_a, ROW, kv_a)];
+    let gate = (&a.gate, heads * sh.head_v, &mut *g);
+    let beside = match wide.side() {
+        Some(side) => {
+            side.fork(|stream, forms| {
+                project_cols((env, stream), forms, (l, n), &a_xn, &mut [gate])
+            })?;
+            true
+        }
+        None => {
+            sites.push(gate);
+            false
+        }
+    };
     if let Some(ix) = a.idx.as_ref() {
         sites.push((&ix.k, INDEX_HEAD, ik));
         sites.push((&ix.proj, sh.idx_heads, wi));
@@ -2420,6 +2458,9 @@ fn attention(
     // 6. The output gate and projection where the launches above left the values, then its sandwich
     //    norm.
     if !filled {
+        if beside && let Some(side) = wide.side() {
+            side.rejoin()?;
+        }
         k.out_gate.enqueue_out_gate_head(
             stream,
             OutGateArgs {

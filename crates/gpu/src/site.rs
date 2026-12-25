@@ -1220,6 +1220,18 @@ pub fn nvfp4_sel32_gemv(
     fault: FaultSink,
     y: &mut DeviceBuffer<f32>,
 ) -> Result<(), GpuError> {
+    nvfp4_sel32_gemv_on(gpu.stream(), kk, (ty, w, name), act, fault, y)
+}
+
+/// [`nvfp4_sel32_gemv`] on `stream`, ordered by the caller before its consumers.
+pub fn nvfp4_sel32_gemv_on(
+    stream: &cuda_core::CudaStream,
+    kk: &KGemvKernels,
+    (ty, w, name): (SiteTy, &Weights, &str),
+    act: &Q8Blocks32,
+    fault: FaultSink,
+    y: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
     const WHAT: &str = "site::nvfp4_sel32_gemv";
     let SiteTy::Nvfp4 = ty else {
         return Err(GpuError::shape(
@@ -1238,7 +1250,7 @@ pub fn nvfp4_sel32_gemv(
         ));
     }
     kk.nvsel.enqueue_sel32(
-        gpu.stream(),
+        stream,
         &Nvfp4Down {
             w: Nvfp4Stack { qs, e, scales },
             act,
