@@ -562,7 +562,7 @@ pub static ROWS: &[ArchRow] = &[
         // shared indexer layer before, in and after the loop, and the next-token layer), and
         // `glm_loop::fixture` states what the cut reads as.
         arch: Some(Arch::GlmLoop),
-        names: &[glm_loop::hparams::ARCH],
+        names: &[glm_loop::hparams::ARCH, glm_loop::hparams::ARCH_LLAMA_CPP],
         read: Some(glm_loop::spec::read),
         draft: None,
         coverage: Some(glm_loop::spec::AVAILABLE),
@@ -792,7 +792,7 @@ mod tests {
             "ernie5_5" => ernie55::spec::read,
             "ergo" => ergo::spec::read,
             "muse-glimmer" => glimmer::spec::read,
-            "glm_loop" => glm_loop::spec::read,
+            "glm_loop" | "glm-loop" => glm_loop::spec::read,
             other => panic!("{other}: no reader is named for it"),
         }
     }

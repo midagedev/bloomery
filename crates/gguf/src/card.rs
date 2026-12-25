@@ -673,7 +673,7 @@ pub enum CardFormat {
     /// f32: the file's values.
     F32,
     /// Decoded to f32 at load (`dequant_row`): bf16 by its type, and a
-    /// K-quant that `placement::card_format_of_role` gives it by its role.
+    /// K-quant or a q8_0 row that `placement::card_format_of_role` gives it by its role.
     Bf16AsF32,
     /// bf16 as the file stores it, two values to a little-endian u32 word
     /// (value `2j` in the low half of word `j`), for a kernel that widens on
@@ -804,7 +804,7 @@ impl CardFormat {
 
     /// A file tensor of type `ty` can be laid out in this format: the
     /// format [`CardFormat::of`] names for `ty`, [`CardFormat::Bf16AsF32`] for
-    /// a K-quant (`placement::card_format_of_role`'s engram gain),
+    /// a K-quant (`placement::card_format_of_role`'s engram gain) and for q8_0 (its damp gate),
     /// [`CardFormat::Q8_0Planes`] for q6_K and f32 (a hyper-connection matrix and an index pool's
     /// projection requantized at load, `placement::card_format_of_role`), [`CardFormat::Bf16Raw`] for bf16, which only a reader that picks it
     /// uses, or the layout a routed card entry of `ty` reads a stack in
@@ -815,7 +815,11 @@ impl CardFormat {
     #[must_use]
     pub fn holds(self, ty: GgmlType) -> bool {
         CardFormat::of(ty) == Some(self)
-            || (self == CardFormat::Bf16AsF32 && CardFormat::of(ty) == Some(CardFormat::KQuant))
+            || (self == CardFormat::Bf16AsF32
+                && matches!(
+                    CardFormat::of(ty),
+                    Some(CardFormat::KQuant | CardFormat::Q8_0Planes)
+                ))
             // `holds` takes any role. The only caller that emits `Q8_0Planes` for a q6_K tensor is
             // `placement::card_format_of_role`'s hyper-connection arm: `file_card_format` gives
             // q6_K its own `KQuant`, and `Weights::relayout`'s callers name `KQuant` or

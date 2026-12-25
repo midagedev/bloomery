@@ -261,7 +261,7 @@ macro_rules! quant_sel_module {
                         // and one of Act::code's codes; the return above is
                         // warp-uniform (a warp's lanes share `row`) and keeps
                         // row in range.
-                        gate_up_sel_body::<$RTy>(
+                        gate_up_sel_body::<$RTy, $RTy>(
                             wg,
                             wu,
                             q,
@@ -277,7 +277,7 @@ macro_rules! quant_sel_module {
                             fault,
                             row,
                             &mut h,
-                            (),
+                            ((), ()),
                         );
                     }
                 )?
@@ -342,7 +342,7 @@ macro_rules! quant_sel_module {
                         // and one of Act::code's codes; the return above is
                         // warp-uniform (a warp's lanes share `row`) and keeps
                         // row in range.
-                        gate_up_sel_body::<$RTy>(
+                        gate_up_sel_body::<$RTy, $RTy>(
                             wg,
                             wu,
                             q,
@@ -358,7 +358,7 @@ macro_rules! quant_sel_module {
                             fault,
                             row,
                             &mut h,
-                            tab,
+                            (tab, tab),
                         );
                     }
                 )?

@@ -688,6 +688,7 @@ impl<'a> CardStacks<'a> {
             LegArms {
                 gate_up: accepts::ds41_gate_up,
                 down: accepts::ds41_down,
+                mixed: accepts::one_type,
             },
             (
                 "a resident routed gate or up stack of a type V4.1's card experts run \

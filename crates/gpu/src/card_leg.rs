@@ -93,6 +93,7 @@ use crate::arch::qwen3moe::routed::{RoutedGateUp, RoutedKernels, RoutedTy};
 use crate::card_slots::{CardAcc, CardSlotKernels, CardSlots, ExpertNorm, ExpertNormKernels};
 use crate::expert_input::{Protection, Slots};
 use crate::fault::FaultSink;
+use crate::gate_up_pair::GateUpPairKernels;
 use crate::gemm::{
     GateUpArgs, GateUpKernels, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32,
     GemmArgs, GemmInput, GemmKernels, GemmRoute, GemmWeight, RouteSet, place_map,
@@ -845,7 +846,8 @@ pub(crate) const STACK_ROLES: (&str, &str) = (
     "a resident routed down stack the selected program's down arm runs",
 );
 
-/// A layer's three resident routed stacks, the gate and up of one type.
+/// A layer's three resident routed stacks, the gate and up of one type or of a pair the arms run
+/// together ([`LegArms`]' `mixed`).
 #[derive(Clone, Copy)]
 pub struct LegStacks<'a> {
     gate: LegStack<'a>,
@@ -869,6 +871,7 @@ impl<'a> LegStacks<'a> {
             LegArms {
                 gate_up: accepts::planes_leg_gate_up,
                 down: accepts::planes_leg_down,
+                mixed: accepts::one_type,
             },
             (GATE_UP, DOWN),
         )
@@ -887,6 +890,7 @@ impl<'a> LegStacks<'a> {
             LegArms {
                 gate_up: accepts::planes_leg_gate_up,
                 down: |ty| accepts::resident_down_runs(ty) || kernels::card_planes_runs(ty),
+                mixed: accepts::one_type,
             },
             (GATE_UP, DOWN),
         )
@@ -910,20 +914,27 @@ impl<'a> LegStacks<'a> {
             LegStack::of(w, up, arms.gate_up, roles.0)?,
             LegStack::of(w, down, arms.down, roles.1)?,
         );
-        if up.ty != gate.ty {
+        if up.ty != gate.ty && !(arms.mixed)(gate.ty, up.ty) {
             return Err(GpuError::Tensor {
                 what: WHAT,
                 name: up.name.to_owned(),
-                need: "the gate stack's type",
+                need: "the gate stack's type, or one the selected program's leg runs beside it",
             });
         }
         Ok(LegStacks { gate, up, down })
     }
 
-    /// The gate's and the up's type.
+    /// The gate's type, which is the up's unless [`Self::mixed`].
     #[must_use]
     pub fn gate_up_ty(&self) -> GgmlType {
         self.gate.ty
+    }
+
+    /// Whether the gate and the up are of two types, which only the arms of
+    /// [`CardLeg::load_pairs`] launch.
+    #[must_use]
+    pub fn mixed(&self) -> bool {
+        self.gate.ty != self.up.ty
     }
 
     /// The down's type.
@@ -1222,6 +1233,8 @@ pub struct CardLeg {
     q80: Q80SelKernels,
     down_join: DownJoinKernels,
     slots: CardSlotKernels,
+    /// The gate·ups over two types, on a leg [`CardLeg::load_pairs`] loaded.
+    pairs: Option<GateUpPairKernels>,
     /// Whether a run of several tokens reads a repeated expert once for the
     /// types of `crate::kquant::cols` ([`crate::reads_once`]).
     read_once: bool,
@@ -1251,8 +1264,19 @@ impl CardLeg {
             q80: Q80SelKernels::load(ctx, word)?,
             down_join: DownJoinKernels::load(ctx)?,
             slots: CardSlotKernels::load(ctx)?,
+            pairs: None,
             read_once: crate::reads_once(ctx)?,
         })
+    }
+
+    /// [`CardLeg::load`], with the gate·ups over two types where `mixed`: some
+    /// layer the leg runs is [`LegStacks::mixed`]. Load-time only.
+    pub fn load_pairs(gpu: &Gpu, mixed: bool) -> Result<CardLeg, GpuError> {
+        let mut leg = CardLeg::load(gpu)?;
+        if mixed {
+            leg.pairs = Some(GateUpPairKernels::load(gpu.context(), gpu.fault_word())?);
+        }
+        Ok(leg)
     }
 
     /// The modules the 32-value-block `_sel`s run on, the q5 module `gpu`'s.
@@ -1666,7 +1690,30 @@ impl CardLeg {
         // each distinct expert once (the `_cols` entries), the slot-local
         // launch's rows bit for bit.
         let shared = run.m > 1 && self.read_once;
+        let raw = || -> Result<IqGateUp<'_>, GpuError> {
+            let a = words()?;
+            Ok(IqGateUp {
+                ty: st.gate.ty,
+                wg: a.wg,
+                wu: a.wu,
+                act: a.act,
+                sel: a.sel,
+                n_slots: a.n_slots,
+                rows_per_expert: a.rows_per_expert,
+                slots_per_col: a.slots_per_col,
+                rule: a.rule,
+            })
+        };
         match kernels::gate_up(st.gate.ty) {
+            _ if st.mixed() => {
+                let Some(pairs) = &self.pairs else {
+                    return Err(GpuError::state(
+                        WHAT,
+                        "a gate and an up of two types on a leg loaded without their entries",
+                    ));
+                };
+                pairs.enqueue_gate_up(stream, (&raw()?, st.up.ty), fault, h)?;
+            }
             Some(GateUpEntry::Q4k) if shared => {
                 self.quant
                     .enqueue_gate_up_q4k_cols(stream, &words()?, fault, h)?
@@ -1736,19 +1783,7 @@ impl CardLeg {
                 | GateUpEntry::Iq3s
                 | GateUpEntry::Iq4xs,
             ) => {
-                let a = words()?;
-                let iq = IqGateUp {
-                    ty: st.gate.ty,
-                    wg: a.wg,
-                    wu: a.wu,
-                    act: a.act,
-                    sel: a.sel,
-                    n_slots: a.n_slots,
-                    rows_per_expert: a.rows_per_expert,
-                    slots_per_col: a.slots_per_col,
-                    rule: a.rule,
-                };
-                self.quant.enqueue_gate_up(stream, &iq, fault, h)?;
+                self.quant.enqueue_gate_up(stream, &raw()?, fault, h)?;
             }
             _ => return Err(st.gate.unrun()),
         }

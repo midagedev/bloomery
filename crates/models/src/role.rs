@@ -27,6 +27,9 @@ pub enum Role {
     /// multiplies by and no gemv reads: on the layer's card as f32 values,
     /// whatever type the file stores them in.
     EngramGain,
+    /// The gate a looped trunk damps a walk by, one row the card dots with the running row: on the
+    /// layer's card as f32 values, whatever type the file stores it in.
+    DampGate,
     /// An engram table: on NVMe, a few rows gathered per token.
     EngramTable,
     /// The engram's hash constants a publisher stores as tensors
@@ -64,6 +67,7 @@ impl fmt::Display for Role {
             Role::DenseFfn => "dense_ffn",
             Role::EngramDense => "engram_dense",
             Role::EngramGain => "engram_gain",
+            Role::DampGate => "damp_gate",
             Role::EngramTable => "engram_table",
             Role::EngramHash => "engram_hash",
             Role::HashTable => "hash_table",

@@ -33,9 +33,9 @@ use bloomery_gpu::arch::hybrid::{Site, WideCx, project_wide, wide_acts_at};
 use bloomery_gpu::flash::{FlashGeom, FlashMergeSelArgs, FlashSelArgs, segments_for};
 use bloomery_gpu::gemm::{GemmKernels, GemmRoute};
 use bloomery_gpu::head::Head;
+use bloomery_gpu::head_up::{HeadCols, HeadUp};
 use bloomery_gpu::index_key::IndexKeyInputArgs;
 use bloomery_gpu::indexer::{IndexerArgs, IndexerScratch};
-use bloomery_gpu::kquant::SelDown;
 use bloomery_gpu::latent::{LatentAppendArgs, Rows as LatentRows};
 use bloomery_gpu::model::{GpuModel, refuse_reserve_past};
 use bloomery_gpu::prompt_timing::PromptStats;
@@ -43,7 +43,7 @@ use bloomery_gpu::q8f32::Q8_0GemvHeadsMcolArgs;
 use bloomery_gpu::rope_table::{Direction, RopeTable};
 use bloomery_gpu::site::{WideActs, WideKernels};
 use bloomery_gpu::weights::Weights;
-use bloomery_gpu::{DeviceTensor, FaultSink, Gpu, GpuError, Pitched, Q8Act, dtod_2d};
+use bloomery_gpu::{DeviceTensor, FaultSink, Gpu, GpuError, Pitched, dtod_2d};
 use bloomery_gpu_deepseek41::attn::{self, AttnArgs, SelectedRows};
 use bloomery_gpu_deepseek41::prompt_walk::{self, Batch, BatchAttention, UnitRows};
 use bloomery_gpu_deepseek41::span::{span, span_mut};
@@ -51,9 +51,9 @@ use cuda_core::{CudaStream, DeviceBuffer};
 use model::arch::mistrallarge4::place;
 use runtime::layer::{FfnKind, Layer as LayerKind};
 
-use crate::body::{Body, Forced, Kernels, LayerStore, Shape, kq_scale, stack, up_sel};
+use crate::body::{Body, Forced, Kernels, LayerStore, Shape, kq_scale};
 use crate::features::FeatureRows;
-use crate::tensors::{self, Layer, VUp};
+use crate::tensors::{self, Layer};
 
 /// One selection-tapped layer of a prompt batch: the layer, its kept rows and their scores.
 pub type SelectionRows = (usize, Vec<u32>, Vec<f32>);
@@ -133,11 +133,9 @@ struct Rows {
     /// column, `[idx_q × IDX_CHUNK]` and `[idx_heads × IDX_CHUNK]`: the score pass's layout.
     qi_cols: DeviceBuffer<f32>,
     wi_cols: DeviceBuffer<f32>,
-    /// A sub-block's heads' latent outputs, and their q8_1 form with the ids that make each
-    /// head its own expert of a `_sel` value stack.
+    /// A sub-block's heads' latent outputs, and as a stack of the heads reads them.
     att: DeviceBuffer<f32>,
-    v_act: Q8Act,
-    v_ids: DeviceBuffer<u32>,
+    v_cols: HeadCols,
     /// The heads' values over the unit's rows, the output projection's input.
     av: DeviceBuffer<f32>,
     /// The output projection, the residual's delta.
@@ -165,7 +163,6 @@ impl Rows {
         );
         let q_rows = ATTN_ROWS * sh.heads;
         let segs = attn_segments(sh)?;
-        let ids: Vec<u32> = (0..ATTN_ROWS).flat_map(|_| 0..sh.heads as u32).collect();
         let sinks: Vec<f32> = std::iter::repeat_n(f32::NEG_INFINITY, sh.heads).collect();
         Ok(Rows {
             xn: z(t * sh.hidden)?,
@@ -184,8 +181,7 @@ impl Rows {
             qi_cols: z(IDX_CHUNK * idx_q)?,
             wi_cols: z(IDX_CHUNK * sh.idx_heads)?,
             att: z(q_rows * sh.latent)?,
-            v_act: Q8Act::with_slots(stream, q_rows, sh.latent)?,
-            v_ids: DeviceBuffer::from_host(stream, &ids)?,
+            v_cols: HeadCols::new(stream, (ATTN_ROWS, sh.heads, sh.latent))?,
             av: z(t * hv)?,
             r: z(t * sh.hidden)?,
             part_v: z(q_rows * segs * sh.latent)?,
@@ -223,8 +219,7 @@ impl Rows {
         .into_iter()
         .map(DeviceBuffer::num_bytes)
         .sum::<usize>()
-            + self.v_act.device_bytes()
-            + self.v_ids.num_bytes()
+            + self.v_cols.device_bytes()
             + self.ring.buf().num_bytes()
     }
 }
@@ -1093,7 +1088,7 @@ impl<'a> Attention<'a> {
             values_up(
                 (gpu, w, k, sh),
                 (a, l, n),
-                (&b.att, &mut b.v_act, &b.v_ids),
+                (&b.att, &mut b.v_cols),
                 fault,
                 &mut y,
             )?;
@@ -1117,20 +1112,19 @@ impl<'a> Attention<'a> {
 
 /// A sub-block's `n` rows of heads' latent outputs `att` up-projected to their values into `y`
 /// (`n · heads · head_v`): the file's Q8_0 planes through the per-head gemv over the rows, or a
-/// `_sel` stack whose experts are the heads, each column of the q8_1 form its head's.
+/// stack whose experts are the heads.
 fn values_up(
     (gpu, w, k, sh): (&Gpu, &Weights, &Kernels, Shape),
     (a, l, n): (&Layer, usize, usize),
-    (att, v_act, v_ids): (&DeviceBuffer<f32>, &mut Q8Act, &DeviceBuffer<u32>),
+    (att, cols): (&DeviceBuffer<f32>, &mut HeadCols),
     fault: FaultSink,
     y: &mut DeviceBuffer<f32>,
 ) -> Result<(), GpuError> {
-    let stream = gpu.stream();
     match &a.v_b {
-        VUp::Planes(name) => {
+        HeadUp::Planes(name) => {
             let (qs, dd) = w.q8_planes(WHAT, name)?;
             gpu.q8f32().enqueue_q8_0_gemv_heads_mcol(
-                stream,
+                gpu.stream(),
                 Q8_0GemvHeadsMcolArgs {
                     qs,
                     d: dd,
@@ -1146,16 +1140,8 @@ fn values_up(
                 },
             )
         }
-        VUp::Sel { name, ty, family } => {
-            gpu.enqueue_quantize_q8_1_layer(att, v_act, l)?;
-            let down = SelDown {
-                w: stack(w, name)?,
-                act: v_act,
-                sel: v_ids,
-                n_slots: n * sh.heads,
-                rows_per_expert: sh.head_v,
-            };
-            up_sel(gpu, k, (*family, *ty), &down, fault, y)
+        HeadUp::Sel(heads) => {
+            k.up.enqueue(gpu, (w, heads), cols, (att, n, sh.head_v, l), fault, y)
         }
     }
 }

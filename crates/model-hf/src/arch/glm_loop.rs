@@ -32,6 +32,7 @@ use gguf::{GgmlType, Value};
 use hf::modelopt::{Normal, Plain, Use};
 use hf::quant_config::ModuleClass;
 use hf::schema::{Fields, Rule::*, Type};
+use model::arch::glm_loop::hparams::Dialect;
 use model::arch::glm_loop::names;
 use model::arch::mistrallarge4::rows::rope_rows_to_tail;
 use safetensors::{Dtype, Folder};
@@ -588,13 +589,13 @@ impl Checkpoint {
                 &format!("{gate}.weight"),
                 &[1, e],
                 Wide,
-                names::loop_gate(c),
+                names::loop_gate(Dialect::Bloomery, c),
             );
             model(
                 &format!("{gate}.bias"),
                 &[1],
                 Wide,
-                names::loop_gate_bias(c),
+                names::loop_gate_bias(Dialect::Bloomery, c),
             );
         }
         for b in 0..self.layers + self.nextn {

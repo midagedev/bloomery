@@ -23,8 +23,10 @@ use super::names as stems;
 use super::spec;
 use crate::arch::names::blk;
 use crate::arch::place_hybrid::{self, routed_batch, site_reads};
+use crate::placement::kernels::SiteAct;
 use crate::placement::kernels::attention::Forms;
 use crate::placement::kernels::ffn::{PromptWalk, dense_route_bytes};
+use crate::placement::kernels::heads::{UpProj, k_b, v_b};
 use crate::placement::{ModelTensors, PlacementError};
 
 pub use place_hybrid::{KvLayout, PlaceError};
@@ -77,6 +79,27 @@ pub fn held_lists(spec: &ModelSpec) -> usize {
         .count()
 }
 
+/// Whether some trunk layer reads its `attn_v_b` as a stack of the heads, over a q8_1 column a head.
+/// A per-head matrix of a type no launch reads is refused by name here, before anything loads.
+pub fn head_stacks(hp: &Hparams, model: &ModelTensors) -> Result<bool, PlacementError> {
+    let mut stacks = false;
+    for l in 0..hp.n_trunk {
+        let (k, v) = (blk(l, stems::ATTN_K_B), blk(l, stems::ATTN_V_B));
+        let refuse = |name: &str| {
+            let name = name.to_owned();
+            move |detail| PlacementError::Tensor { name, detail }
+        };
+        for t in &model.tensors {
+            if t.name == k {
+                k_b(&k, t.ty).map_err(refuse(&k))?;
+            } else if t.name == v {
+                stacks |= v_b(&v, t.ty).map_err(refuse(&v))? != UpProj::Planes;
+            }
+        }
+    }
+    Ok(stacks)
+}
+
 /// The prompt batch's attention buffers over `rows` rows, in f32 or u32 values a row unless said: the
 /// normed input and the output (two hidden rows), the query latent and its norm, the projected heads
 /// and their roped form, the queries absorbed into the latent beside their roped part, the cached row
@@ -84,8 +107,9 @@ pub fn held_lists(spec: &ModelSpec) -> usize {
 /// row's rope row and its bits, the lists the unit keeps ([`held_lists`]) and the second walk's, and
 /// its ring row and three counts. Then an indexer launch's queries and weights a token per column with
 /// the list's width, a sub-block's latent outputs and the flash partials over the widest list, which is
-/// the first walk's `top_k` beside the second's window; and the q8 forms the projections read at each
-/// of their three widths.
+/// the first walk's `top_k` beside the second's window; the q8 forms the projections read at each of
+/// their three widths; and, where a layer's values are read off a stack of the heads
+/// ([`head_stacks`]), a sub-block's latent outputs in the q8_1 form with each column's head.
 pub fn attention_bytes(
     hp: &Hparams,
     spec: &ModelSpec,
@@ -135,7 +159,16 @@ pub fn attention_bytes(
             from_query = from_query.with(reads(stems::INDEXER_ATTN_Q_B)?);
         }
     }
+    let head_cols = if head_stacks(hp, model)? {
+        Forms::default()
+            .with(SiteAct::Q8x128)
+            .bytes(q_rows, latent)
+            .and_then(|b| b.checked_add(q_rows.checked_mul(4)?))
+    } else {
+        Some(0)
+    };
     let terms = [
+        head_cols,
         row_values
             .checked_mul(rows)
             .and_then(|v| v.checked_add(launch_values))
@@ -199,12 +232,14 @@ impl PlanInputs {
 mod tests {
     use std::num::NonZeroU64;
 
-    use super::super::fixture::header::{Mix, file, keys, open, released, tensors};
+    use super::super::fixture::header::{
+        Mix, file, keys, open, open_in, released, released_llama_cpp, tensors,
+    };
     use super::*;
     use crate::arch::kv_quant::KvSideFmt;
     use crate::arch::synthetic::Ty;
     use crate::placement::kernels::ffn::{WideBlock, WideForms};
-    use crate::placement::kernels::{DownAct, DownForms, SiteAct, q8_act_bytes};
+    use crate::placement::kernels::{DownAct, DownForms, q8_act_bytes};
     use crate::placement::workstation::{self, CardSpec, HostRead};
     use crate::placement::{self, KvBytes, PlanLevers};
 
@@ -227,9 +262,12 @@ mod tests {
     /// types given, on a host of [`workstation::HOST_USABLE`].
     fn inputs(tag: &str, gate_up: Ty, down: Ty) -> PlanInputs {
         let mix = Mix {
-            gate_up,
+            gate: gate_up,
+            up: gate_up,
             down,
             trunk: Ty::Q4K,
+            v_b: Ty::Q8_0,
+            damp: Ty::F32,
             head: Ty::Q6K,
             embed: Ty::Q4K,
         };
@@ -406,6 +444,84 @@ mod tests {
             println!("plan {gate_up:?}/{down:?} ctx=262144 kv=f16: {refused}");
             assert!(refused.contains("32 GB card"), "{refused}");
         }
+    }
+
+    /// The files people publish, in llama.cpp's form, by the types their headers name: a gate and an
+    /// up of two types beside a Q6_K trunk whose values are read off a stack of the heads, and a
+    /// one-type gate·up under planes with Q8_0 damp gates. Every routed layer gets card experts, and
+    /// only the stacked values cost the batch its extra columns. A per-head matrix of a type no
+    /// launch reads is refused by its name. Mutants: the looped body's pairs gone (0 card experts);
+    /// `head_stacks` always false (the bytes are equal).
+    #[test]
+    fn the_published_mixes_card_every_routed_layer() {
+        let published = |tag: &str, mix: &Mix| {
+            let hp = released_llama_cpp();
+            open_in(hp.dialect, tag, &keys(&hp), &tensors(&hp, mix))
+        };
+        let six = |gate, up| Mix {
+            gate,
+            up,
+            down: up,
+            trunk: Ty::Q6K,
+            v_b: Ty::Q6K,
+            damp: Ty::Bf16,
+            head: Ty::Q6K,
+            embed: Ty::Q6K,
+        };
+        let eight = |gate, up, down| Mix {
+            gate,
+            up,
+            down,
+            trunk: Ty::Q8_0,
+            v_b: Ty::Q8_0,
+            damp: Ty::Q8_0,
+            head: Ty::Q8_0,
+            embed: Ty::Q8_0,
+        };
+        for (tag, mix, stacked) in [
+            ("pub-iq1m", six(Ty::Iq2Xxs, Ty::Iq1M), true),
+            ("pub-iq2s", six(Ty::Iq2S, Ty::Iq2Xs), true),
+            ("pub-loop", eight(Ty::Iq2Xs, Ty::Iq2Xs, Ty::Iq2S), false),
+            ("pub-rest", eight(Ty::Iq2Xxs, Ty::Iq1M, Ty::Iq2Xxs), false),
+            ("pub-low", eight(Ty::Iq1M, Ty::Iq1S, Ty::Iq1M), false),
+        ] {
+            let mut inputs = PlanInputs::describe(&published(tag, &mix)).expect("describes");
+            inputs.room = (workstation::HOST_USABLE, HostRead::Given);
+            inputs.kv = inputs.kv.with_latent_kv(KvSideFmt::Hq4).expect("blocks");
+            assert_eq!(inputs.model.layers, 78, "{tag}");
+            let machine = workstation::plan_on(CARD, inputs.model.layers);
+            let plan = inputs
+                .plan(&machine, 32_768, &PlanLevers::default())
+                .unwrap_or_else(|e| panic!("{tag}: {e}"));
+            println!("plan {tag}: {:?}", plan.n_l);
+            assert!(
+                plan.n_l[3..].iter().all(|&n| n > 0),
+                "{tag}: {:?}",
+                plan.n_l
+            );
+            assert_eq!(
+                head_stacks(&inputs.hp, &inputs.model).expect("read"),
+                stacked,
+                "{tag}"
+            );
+            let sized = |model: &ModelTensors| {
+                attention_bytes(&inputs.hp, &inputs.spec, model, 512).expect("sized")
+            };
+            let mut planes = inputs.model.clone();
+            for t in &mut planes.tensors {
+                if t.name.ends_with("attn_v_b.weight") {
+                    t.ty = gguf::GgmlType::Q8_0;
+                }
+            }
+            assert_eq!(sized(&inputs.model) > sized(&planes), stacked, "{tag}");
+        }
+        let mut bad = PlanInputs::describe(&published("pub-bad", &six(Ty::Iq2S, Ty::Iq2Xs)))
+            .expect("describes");
+        let name = blk(30, stems::ATTN_K_B);
+        let k = bad.model.tensors.iter_mut().find(|t| t.name == name);
+        k.expect("the keys' heads").ty = gguf::GgmlType::Q2_K;
+        let e = head_stacks(&bad.hp, &bad.model).expect_err("no launch reads Q2_K heads");
+        assert!(e.to_string().contains(&name), "{e}");
     }
 
     /// The common routed batch of the released file: 256 experts of which 8 are picked, the shared

@@ -353,7 +353,7 @@ impl Arch {
             gguf::arch::ernie55::ARCH => Ok(Arch::Ernie55),
             "ergo" => Ok(Arch::Ergo),
             mistral5::ARCH => Ok(Arch::Mistral5),
-            glm_loop::hparams::ARCH => Ok(Arch::GlmLoop),
+            glm_loop::hparams::ARCH | glm_loop::hparams::ARCH_LLAMA_CPP => Ok(Arch::GlmLoop),
             other => Err(ModelError::UnknownArchitecture(other.to_string())),
         }
     }
@@ -1223,6 +1223,12 @@ pub(crate) mod synthetic {
         Iq2Xxs,
         /// IQ1_S: blocks of 256 values in 50 bytes; the first dim a multiple of 256.
         Iq1S,
+        /// IQ1_M: blocks of 256 values in 56 bytes; the first dim a multiple of 256.
+        Iq1M,
+        /// IQ2_XS: blocks of 256 values in 74 bytes; the first dim a multiple of 256.
+        Iq2Xs,
+        /// IQ2_S: blocks of 256 values in 82 bytes; the first dim a multiple of 256.
+        Iq2S,
         /// bloomery's F8_E4M3 rows: one byte a value, scaled by `<stem>.scale`.
         F8Rows,
     }
@@ -1271,6 +1277,18 @@ pub(crate) mod synthetic {
                         "{n} values are not whole MXFP4 blocks"
                     );
                     (gguf::GgmlType::MXFP4.as_u32(), n / 32 * 17)
+                }
+                Ty::Iq1M | Ty::Iq2Xs | Ty::Iq2S => {
+                    assert!(
+                        n.is_multiple_of(256),
+                        "{n} values are not whole {self:?} blocks"
+                    );
+                    let (id, block) = match self {
+                        Ty::Iq1M => (29, 56),
+                        Ty::Iq2Xs => (17, 74),
+                        _ => (22, 82),
+                    };
+                    (id, n / 256 * block)
                 }
                 Ty::Iq2Xxs => {
                     assert!(

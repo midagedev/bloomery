@@ -408,7 +408,7 @@ static ROWS: &[ArchRules] = &[
             ),
             (
                 "indexer rope = pairs (2i, 2i + 1) over each index head's last rope.dimension_count values",
-                "H:337-372 ropes the first 64 of 128; the converter permutes the heads of attn_q_b, attn_k and k_norm so the roped half is last",
+                "H:337-372 ropes the first 64 of 128; the converter permutes the heads of attn_q_b, attn_k and k_norm so the roped half is last, and a load moves the rows of a file that did not",
             ),
             (
                 "index score = sum over heads of relu(q . k / sqrt(key_length)) * w, w = proj(x) / sqrt(head_count)",

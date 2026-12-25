@@ -584,7 +584,9 @@ impl RawSb for Iq4Xs {
     }
 }
 
-/// The body of a gate·up entry over raw format `D` (module doc): thread row
+/// The body of a gate·up entry over a gate stack of raw format `G` and an up
+/// stack of raw format `U` (module doc; one format in the `quant_sel` entries,
+/// two in `gate_up_pair.rs`'s): thread row
 /// `n = slot · rows_per_expert + r` dots weight row `sel[slot] ·
 /// rows_per_expert + r` of both stacks with activation column `slot /
 /// slots_per_col` — each dot `iq.rs`'s lane rule over the raw blocks — and
@@ -592,14 +594,14 @@ impl RawSb for Iq4Xs {
 /// lane 0.
 ///
 /// The caller keeps the entry's launch contract over its `n_slots` slots:
-/// both stacks hold `D::BB`-byte super-block streams of `n_experts ·
+/// the stacks hold `G::BB`- and `U::BB`-byte super-block streams of `n_experts ·
 /// rows_per_expert` rows of `n_sb` super-blocks, `slots_per_col >= 1`,
 /// `n_slots <= m_cols · slots_per_col`, the activation planes `m_cols`
 /// columns of `256 · n_grp` q words and `2 · n_sb` scales (`n_grp =
 /// ceil(n_sb / 4)`), `sel.len() >= n_slots`, `h.len() >= n_slots ·
 /// rows_per_expert`; `row < n_slots · rows_per_expert` is the calling warp's
-/// row (one warp a row), all 32 lanes of the warp here; `tab` is `D`'s
-/// table, filled by the entry before any return
+/// row (one warp a row), all 32 lanes of the warp here; `tabs` are `G`'s and
+/// `U`'s tables, filled by the entry before any return
 /// (rust-quality R28: a crate-internal fn over unchecked reads under a
 /// caller-kept boundary).
 #[allow(
@@ -607,7 +609,7 @@ impl RawSb for Iq4Xs {
     reason = "device core: it is handed a kernel entry's flat arguments (rust-quality R8)"
 )]
 #[inline(always)]
-pub(crate) fn gate_up_sel_body<D: RawSb>(
+pub(crate) fn gate_up_sel_body<G: RawSb, U: RawSb>(
     wg: &[u32],
     wu: &[u32],
     q: &[u32],
@@ -623,7 +625,7 @@ pub(crate) fn gate_up_sel_body<D: RawSb>(
     fault: FaultSink,
     row: usize,
     h: &mut DisjointSlice<f32>,
-    tab: D::Tab,
+    (tab_g, tab_u): (G::Tab, U::Tab),
 ) {
     // In u32: the launchers bound n_slots · rows_per_expert to u32, and a
     // usize division is a 64-bit emulation ahead of the first weight load.
@@ -656,11 +658,13 @@ pub(crate) fn gate_up_sel_body<D: RawSb>(
         d_col: 0,
     };
     let n_sub = 8 * n_sb as usize;
-    let base = row_abs * D::BB * n_sb as usize;
+    let base_g = row_abs * G::BB * n_sb as usize;
+    let base_u = row_abs * U::BB * n_sb as usize;
     let (mut fg, mut fu) = (0.0f32, 0.0f32);
     let mut b = lane;
     while b < n_sub {
-        let x = base + D::BB * (b >> 3);
+        let xg = base_g + G::BB * (b >> 3);
+        let xu = base_u + U::BB * (b >> 3);
         // SAFETY: b < n_sub, so super-block b >> 3 of row row_abs is inside
         // both stacks by this fn's contract; column col < m_cols because
         // slot < n_slots <= m_cols · slots_per_col; all 32 lanes of the warp
@@ -668,13 +672,13 @@ pub(crate) fn gate_up_sel_body<D: RawSb>(
         let ((xw, dx), (wgw, gai, gd), (wuw, uai, ud)) = unsafe {
             (
                 a.col(0, b),
-                D::sub(wg, x, b & 7, tab),
-                D::sub(wu, x, b & 7, tab),
+                G::sub(wg, xg, b & 7, tab_g),
+                U::sub(wu, xu, b & 7, tab_u),
             )
         };
-        let i = D::dot(&wgw, gai, &xw);
+        let i = G::dot(&wgw, gai, &xw);
         fg = (gd * dx).mul_add(i as f32, fg);
-        let i = D::dot(&wuw, uai, &xw);
+        let i = U::dot(&wuw, uai, &xw);
         fu = (ud * dx).mul_add(i as f32, fu);
         b += 32;
     }
@@ -1416,6 +1420,66 @@ fn raw_names(has: fn(&RawType) -> bool) -> String {
         .join(", ")
 }
 
+/// The checked scalars and buffers of `a` for a gate·up entry whose gate and up
+/// are of the raw types named, `(name, file bytes a super-block)` each, and its
+/// grid; the refusals are [`QuantSelKernels::enqueue_gate_up`]'s, in `what`'s
+/// name. `h_len` is the output's length.
+pub(crate) fn raw_gate_up_launch<'a>(
+    what: &'static str,
+    [(name, bb), (up_name, up_bb)]: [(&'static str, usize); 2],
+    a: &IqGateUp<'a>,
+    h_len: usize,
+) -> Result<(RawGateUpLaunch<'a>, u32), GpuError> {
+    let n_sb = a.act.n_sb();
+    if !a.act.k().is_multiple_of(256) {
+        return Err(GpuError::shape(
+            what,
+            format!("{name} needs k a multiple of 256, got {}", a.act.k()),
+        ));
+    }
+    let n_experts = stack_experts(what, name, bb, a.wg, n_sb, a.rows_per_expert)?;
+    let (n_slots, rpe, spc, m) = (a.n_slots, a.rows_per_expert, a.slots_per_col, a.act.m());
+    if a.wu.rows() != a.wg.rows() || (bb == up_bb && a.wu.cols() != a.wg.cols()) {
+        return Err(GpuError::shape(
+            what,
+            format!(
+                "the up stack {} x {} must be the gate stack's {} x {}",
+                a.wu.rows(),
+                a.wu.cols(),
+                a.wg.rows(),
+                a.wg.cols()
+            ),
+        ));
+    }
+    let slot_rows =
+        crate::kquant::sel::check_gate_up_slots(what, n_slots, rpe, m, spc, a.sel.len(), h_len)?;
+    if up_bb != bb {
+        stack_experts(what, up_name, up_bb, a.wu, n_sb, rpe)?;
+    }
+    let n_grp = n_sb.div_ceil(4);
+    // The bodies divide thread rows in u32.
+    launch_u32(what, "n_slots * rows_per_expert", slot_rows)?;
+    let grid = launch_u32(what, "grid", slot_rows.div_ceil(ROWS_PER_BLOCK))?;
+    let (act, limit) = a.rule.code(what)?;
+    let launch = RawGateUpLaunch {
+        wg: a.wg.buf(),
+        wu: a.wu.buf(),
+        q: &a.act.q4,
+        d8: &a.act.d8,
+        sel: a.sel,
+        n_experts: launch_u32(what, "n_experts", n_experts)?,
+        rows_per_expert: launch_u32(what, "rows_per_expert", rpe)?,
+        n_slots: launch_u32(what, "n_slots", n_slots)?,
+        m_cols: launch_u32(what, "m_cols", m)?,
+        slots_per_col: launch_u32(what, "slots_per_col", spc)?,
+        n_sb: launch_u32(what, "n_sb", n_sb)?,
+        n_grp: launch_u32(what, "n_grp", n_grp)?,
+        act,
+        limit,
+    };
+    Ok((launch, grid))
+}
+
 /// The experts of a raw stack of `bb`-byte super-blocks — the words a row
 /// the card upload's, `stream_words` over the rows' bytes — or the shape
 /// error naming `what` and `name`.
@@ -1486,57 +1550,7 @@ impl QuantSelKernels {
                 ),
             ));
         };
-        let n_sb = a.act.n_sb();
-        if !a.act.k().is_multiple_of(256) {
-            return Err(GpuError::shape(
-                what,
-                format!("{name} needs k a multiple of 256, got {}", a.act.k()),
-            ));
-        }
-        let n_experts = stack_experts(what, name, bb, a.wg, n_sb, a.rows_per_expert)?;
-        let (n_slots, rpe, spc, m) = (a.n_slots, a.rows_per_expert, a.slots_per_col, a.act.m());
-        if a.wu.rows() != a.wg.rows() || a.wu.cols() != a.wg.cols() {
-            return Err(GpuError::shape(
-                what,
-                format!(
-                    "the up stack {} x {} must be the gate stack's {} x {}",
-                    a.wu.rows(),
-                    a.wu.cols(),
-                    a.wg.rows(),
-                    a.wg.cols()
-                ),
-            ));
-        }
-        let slot_rows = crate::kquant::sel::check_gate_up_slots(
-            what,
-            n_slots,
-            rpe,
-            m,
-            spc,
-            a.sel.len(),
-            h.len(),
-        )?;
-        let n_grp = n_sb.div_ceil(4);
-        // The bodies divide thread rows in u32.
-        launch_u32(what, "n_slots * rows_per_expert", slot_rows)?;
-        let grid = launch_u32(what, "grid", slot_rows.div_ceil(ROWS_PER_BLOCK))?;
-        let (act, limit) = a.rule.code(what)?;
-        let launch = RawGateUpLaunch {
-            wg: a.wg.buf(),
-            wu: a.wu.buf(),
-            q: &a.act.q4,
-            d8: &a.act.d8,
-            sel: a.sel,
-            n_experts: launch_u32(what, "n_experts", n_experts)?,
-            rows_per_expert: launch_u32(what, "rows_per_expert", rpe)?,
-            n_slots: launch_u32(what, "n_slots", n_slots)?,
-            m_cols: launch_u32(what, "m_cols", m)?,
-            slots_per_col: launch_u32(what, "slots_per_col", spc)?,
-            n_sb: launch_u32(what, "n_sb", n_sb)?,
-            n_grp: launch_u32(what, "n_grp", n_grp)?,
-            act,
-            limit,
-        };
+        let (launch, grid) = raw_gate_up_launch(what, [(name, bb); 2], a, h.len())?;
         self.launch_raw_gate_up(stream, a.ty, grid, &launch, fault, h)
     }
 

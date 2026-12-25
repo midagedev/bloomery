@@ -466,6 +466,7 @@ fn the_host_holds_experts_only_where_a_host_kernel_runs_them() {
         gate_up: |ty| (ty == GgmlType::Q4_K).then_some(CardFormat::KQuant),
         down: |ty| (ty == GgmlType::Q4_K).then_some(CardFormat::KQuant),
         pair: None,
+        mixed: |_, _| false,
     };
     match plan_routed(&bf16, &machine, 4096, &NoKv, &PlanLevers::default(), leg) {
         Err(PlacementError::NoHostKernel { ty, experts, .. }) => {
@@ -494,6 +495,7 @@ fn a_leg_cards_a_layer_by_its_parts() {
         gate_up,
         down,
         pair: None,
+        mixed: |_, _| false,
     };
     let union = RoutedRule::PerType(down);
     let machine = |layers: usize| Machine {
@@ -528,6 +530,66 @@ fn a_leg_cards_a_layer_by_its_parts() {
     let plan = plan_routed(&unnamed, &m1, 4096, &NoKv, &levers, union)
         .expect("the per-type rule places a stack of no part");
     assert_eq!(plan.n_l, vec![8]);
+}
+
+/// The looped body cards a layer whose gate and up are a pair its leg has an entry over, whichever
+/// of the two the file lists first, and keeps on the host the pair turned round, a pair with no
+/// entry and a pair over a down no entry reads; a body of one-type gate·ups keeps every mixed layer
+/// on the host. Mutants: `leg_mixed`'s looped arm gone (0 on every layer); `GateUpSeen` asking
+/// `mixed` in the order seen (the second model's layers swap).
+#[test]
+fn a_mixed_gate_and_up_is_carded_where_the_leg_has_the_pair() {
+    use crate::accepts::{Program, leg_runs, routed_rule};
+    use GgmlType::{IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, Q2_K};
+    let layers = [
+        [IQ2_XXS, IQ1_M, IQ1_M],
+        [IQ2_S, IQ2_XS, IQ2_XS],
+        [IQ1_M, IQ1_S, IQ1_S],
+        [IQ1_M, IQ2_XXS, IQ1_M],
+        [IQ3_S, IQ2_S, IQ2_S],
+        [IQ2_S, IQ2_XS, Q2_K],
+    ];
+    let machine = Machine {
+        cards: vec![bytes_card("stage", 1 << 30, 0..layers.len())],
+        tiers: Vec::new(),
+        nodes: vec![Node {
+            host: host(),
+            unified: None,
+        }],
+    };
+    let given = legged(&layers);
+    let mut reversed = legged(&layers);
+    reversed.tensors.reverse();
+    for model in [&given, &reversed] {
+        for (p, want) in [
+            (Program::GlmLoopBody, vec![8, 8, 8, 0, 0, 0]),
+            (Program::Hy4Body, vec![0; 6]),
+        ] {
+            let levers = PlanLevers::default();
+            let plan = plan_routed(model, &machine, 4096, &NoKv, &levers, routed_rule(p))
+                .unwrap_or_else(|e| panic!("{p:?}: {e}"));
+            assert_eq!(plan.n_l, want, "{p:?}");
+            let runs: Vec<_> = layers.iter().map(|&t| leg_runs(p, t)).collect();
+            let of_plan: Vec<_> = want.iter().map(|&n| Some(n > 0)).collect();
+            assert_eq!(runs, of_plan, "{p:?}: the load's check is the plan's");
+        }
+    }
+}
+
+/// A damp gate is decoded at load whatever the file stores it in, and the same types elsewhere keep
+/// their own layout. Mutant: `card_format_of_role`'s damp arm gone (Q8_0 stays in its planes).
+#[test]
+fn a_damp_gate_is_laid_out_as_f32() {
+    use crate::placement::machine::card_format_of_role;
+    for ty in [GgmlType::BF16, GgmlType::Q8_0, GgmlType::Q6_K] {
+        let gate = card_format_of_role(ty, Role::DampGate);
+        assert_eq!(gate, Some(CardFormat::Bf16AsF32), "{ty}");
+        assert!(gate.is_some_and(|f| f.holds(ty)), "{ty}");
+    }
+    assert_eq!(
+        card_format_of_role(GgmlType::Q8_0, Role::Attention),
+        Some(CardFormat::Q8_0Planes)
+    );
 }
 
 #[test]

@@ -15,6 +15,7 @@ use bloomery_gpu::flash::{
 use bloomery_gpu::flash_gqa::FlashGqaKernels;
 use bloomery_gpu::fused::FusedKernels;
 use bloomery_gpu::gemm::Gemm32Kernels;
+use bloomery_gpu::head_up::{HeadCols, HeadStack, HeadUp, HeadUpKernels};
 use bloomery_gpu::index_key::{IndexKeyInputArgs, IndexKeyKernels};
 use bloomery_gpu::indexer::{IndexerArgs, IndexerKernels, IndexerScratch};
 use bloomery_gpu::model::{Q8_0GemvHeadsArgs, StepKernels};
@@ -42,6 +43,8 @@ pub(crate) struct Kernels {
     pub(crate) g32: Gemm32Kernels,
     /// Read by [`GqaCx`], which every [`Site`] takes; no launch here runs it.
     pub(crate) gqa: FlashGqaKernels,
+    /// Loaded where a layer reads its `attn_v_b` as a stack of the heads.
+    pub(crate) up: Option<HeadUpKernels>,
 }
 
 /// A full layer's index keys, one a context position, and the list its last step picked.
@@ -76,6 +79,8 @@ pub(crate) struct Scratch {
     part_v: DeviceBuffer<f32>,
     part_ms: DeviceBuffer<f32>,
     att: DeviceBuffer<f32>,
+    /// `att` as a stack of the heads reads it ([`Shape::head_stacks`]).
+    v_cols: Option<HeadCols>,
     av: DeviceBuffer<f32>,
     /// Each head's roped tail as `(source, destination)` values of the flash rows.
     rope_move: (DeviceBuffer<u32>, DeviceBuffer<u32>),
@@ -129,7 +134,29 @@ impl Kernels {
             kgemv: KGemvKernels::load(gpu)?,
             g32: Gemm32Kernels::load(ctx)?,
             gqa: FlashGqaKernels::load(ctx)?,
+            up: sh
+                .head_stacks
+                .then(|| HeadUpKernels::load(gpu))
+                .transpose()?,
         })
+    }
+
+    /// The heads' latent outputs `x` of `rows` rows through `stack` into `y`, for layer `l`.
+    pub(crate) fn stack_up(
+        &self,
+        (gpu, w, sh): (&Gpu, &Weights, &Shape),
+        (stack, l): (&HeadStack, usize),
+        (x, rows, cols): (&DeviceBuffer<f32>, usize, Option<&mut HeadCols>),
+        fault: FaultSink,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let (Some(up), Some(cols)) = (&self.up, cols) else {
+            return Err(GpuError::State {
+                what: STEP,
+                missing: "the kernels and columns of a value projection read as a stack",
+            });
+        };
+        up.enqueue(gpu, (w, stack), cols, (x, rows, sh.head_v, l), fault, y)
     }
 }
 
@@ -192,6 +219,7 @@ impl Scratch {
             part_v: z(partials_v_len(sh.heads, sh.joined()))?,
             part_ms: z(partials_ms_len(sh.heads, sh.joined()))?,
             att: z(sh.heads * sh.latent)?,
+            v_cols: sh.head_cols(stream, 1)?,
             av: z(sh.heads * sh.head_v)?,
             rope_move: (
                 DeviceBuffer::from_host(stream, &src)?,
@@ -221,6 +249,7 @@ impl Scratch {
         ];
         rows.into_iter().map(DeviceBuffer::num_bytes).sum::<usize>()
             + self.scores.device_bytes()
+            + self.v_cols.as_ref().map_or(0, HeadCols::device_bytes)
             + self.rope_move.0.num_bytes()
             + self.rope_move.1.num_bytes()
     }
@@ -332,7 +361,7 @@ impl<'a> Cx<'a> {
         };
         self.absorb(a, s)?;
         self.flash(&stores[l].latent, (list, counts, stride), s, fault)?;
-        self.values(a, s)?;
+        self.values((a, l), s, fault)?;
         // The heads' values are this site's own row, which no norm quantized.
         a.o.project(&self.site_cx(), acts, l, &s.av, out)
     }
@@ -518,9 +547,26 @@ impl<'a> Cx<'a> {
     }
 
     /// Each head's latent output up-projected to its values.
-    fn values(&self, a: &Layer, s: &mut Scratch) -> Result<(), GpuError> {
+    fn values(
+        &self,
+        (a, l): (&Layer, usize),
+        s: &mut Scratch,
+        fault: FaultSink,
+    ) -> Result<(), GpuError> {
         let sh = &self.sh;
-        let (qs, d) = self.w.q8_planes(STEP, &a.v_b)?;
+        let planes = match &a.v_b {
+            HeadUp::Planes(name) => name,
+            HeadUp::Sel(stack) => {
+                return self.k.stack_up(
+                    (self.gpu, self.w, sh),
+                    (stack, l),
+                    (&s.att, 1, s.v_cols.as_mut()),
+                    fault,
+                    &mut s.av,
+                );
+            }
+        };
+        let (qs, d) = self.w.q8_planes(STEP, planes)?;
         self.k.step.enqueue_q8_0_gemv_heads(
             self.gpu.stream(),
             Q8_0GemvHeadsArgs {

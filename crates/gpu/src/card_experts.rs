@@ -402,6 +402,7 @@ impl CardExperts {
         let mut tier_k = Vec::with_capacity(layers.len());
         let mut downs = DownForms::NONE;
         let mut ring_forms: Option<Option<RingForms>> = None;
+        let mut mixed = false;
         for (l, spec) in layers.iter().enumerate() {
             // A dense block is outside the host run and has no row: no card
             // experts, which the resident-rows check below holds it to. A
@@ -446,7 +447,11 @@ impl CardExperts {
                 "the selected card down's activation form",
             ))?;
             downs = downs.with(act);
-            let forms = RingForms::of(stacks.gate_up_ty(), stacks.down_ty());
+            // The ring's halves hold a gate and an up of one type.
+            let forms = (!stacks.mixed())
+                .then(|| RingForms::of(stacks.gate_up_ty(), stacks.down_ty()))
+                .flatten();
+            mixed |= stacks.mixed();
             ring_forms = Some(match ring_forms {
                 None => forms,
                 Some(seen) => seen.filter(|_| seen == forms),
@@ -457,7 +462,7 @@ impl CardExperts {
         Ok(CardExperts {
             family,
             k: CardKernels {
-                leg: CardLeg::load(gpu)?,
+                leg: CardLeg::load_pairs(gpu, mixed)?,
                 places: CardSlotKernels::load(gpu.context())?,
                 arms,
                 add_base: true,

@@ -152,7 +152,7 @@ mod gate {
     use gguf::quant::{GgmlType, f32_to_f16_bits};
     use model::arch::inkling2::hparams::Hparams;
     use model::placement::CardFormat;
-    use model::placement::accepts::LegArms;
+    use model::placement::accepts::{self, LegArms};
     use model::placement::kernels::DownAct;
 
     /// The Mini's attention shape: heads of 128 values, three query heads a key head.
@@ -922,6 +922,7 @@ mod gate {
                 LegArms {
                     gate_up: moe_arm,
                     down: moe_arm,
+                    mixed: accepts::one_type,
                 },
                 (GATE_UP_ROLE, DOWN_ROLE),
             )?;

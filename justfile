@@ -3240,13 +3240,15 @@ gate-gpu-ernie55-e2e:
 # values and committed rows, each full layer's list, the routed picks, the last logits and the 16 greedy ids, over the experts on the card,
 # on the host, half on each, and a selection of 64 rows; the cut of Q3_K experts (GGUF_FIXTURE_MIX) with them on the host and half of each
 # layer paged through the NVMe tier; the cut in the served file's experts (GGUF_FIXTURE_LOWBIT: IQ2_XXS gate and up, Q3_K down) on the host
-# and half on the card, visit by visit; the units against the steps, and the same bits at any width of a unit; one prompt's logits between
-# the loads; the captured chain against the eager one, a cut inside the second walk's ring and one past it back to a checkpoint, and
-# the importance collector's counts over a looped layer's two visits, by steps and by units. The recipe also builds the family's two
-# command-line tools. Its three files are read from the page cache: 44 to 100 s on one RTX 5090.
+# and half on the card, visit by visit; the cut in the published files' types (GGUF_FIXTURE_PUBLISHED: IQ2_S gate, IQ2_XS up and down,
+# Q6_K projections) the same two ways, and that model as llama.cpp's converter writes it (GGUF_FIXTURE_LLAMA_CPP) to the same bits; the
+# units against the steps, and the same bits at any width of a unit; one prompt's logits between the loads; the captured chain against
+# the eager one, a cut inside the second walk's ring and one past it back to a checkpoint, and the importance collector's counts over a
+# looped layer's two visits, by steps and by units. The recipe also builds the family's two command-line tools. Its five files are read
+# from the page cache.
 # Fixture-only (tools/ref/fixture-only.sh): the sets are the cut's.
 gate-gpu-glmloop-e2e:
-    BLOOMERY_MODEL=glm_loop ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glmloop-e2e && __g=$(. tools/ref/ref-paths.sh && gguf_model) && __m=$(. tools/ref/ref-paths.sh && echo "${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/$GGUF_FIXTURE_MIX") && __l=$(. tools/ref/ref-paths.sh && echo "${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/$GGUF_FIXTURE_LOWBIT") && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glmloop --release --bin gate_glmloop_e2e --bin generate_glmloop --bin ppl_glmloop && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glmloop_e2e "$__g" "$__m" "$__l"'
+    BLOOMERY_MODEL=glm_loop ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glmloop-e2e && __g=$(. tools/ref/ref-paths.sh && gguf_model) && __m=$(. tools/ref/ref-paths.sh && echo "${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/$GGUF_FIXTURE_MIX") && __l=$(. tools/ref/ref-paths.sh && echo "${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/$GGUF_FIXTURE_LOWBIT") && __p=$(. tools/ref/ref-paths.sh && echo "${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/$GGUF_FIXTURE_PUBLISHED") && __c=$(. tools/ref/ref-paths.sh && echo "${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/$GGUF_FIXTURE_LLAMA_CPP") && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glmloop --release --bin gate_glmloop_e2e --bin generate_glmloop --bin ppl_glmloop && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glmloop_e2e "$__g" "$__m" "$__l" "$__p" "$__c"'
 
 # The GLM-5.4 seat of bloomery-serve on the cut's GGUF (gate_glmloop_serve's doc): one server at ctx 4096 loads (arch glm_loop, one slot),
 # listens, answers a chat turn and keeps the prefix a request shares with the slot, by position within the rings' reach or back to a prompt

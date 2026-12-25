@@ -208,6 +208,7 @@ impl LegTier {
         let run = set.layers();
         let mut cfg = Vec::with_capacity(run.len());
         let mut downs = DownForms::NONE;
+        let mut mixed = false;
         for l in run.clone() {
             let k = set.on_tier(l)?;
             let names = routed_stacks(l);
@@ -235,6 +236,7 @@ impl LegTier {
             };
             let stacks = LegStacks::of_arms(w, layer.names(), arms, STACK_ROLES)?;
             stacks.check(k, shape)?;
+            mixed |= stacks.mixed();
             let act = stacks.down_act().ok_or(GpuError::state(
                 WHAT,
                 "the selected tier down's activation form",
@@ -243,7 +245,7 @@ impl LegTier {
             cfg.push(Some(layer));
         }
         Ok(LegTier {
-            leg: CardLeg::load(gpu)?,
+            leg: CardLeg::load_pairs(gpu, mixed)?,
             bufs: LegBufs::for_downs(gpu.stream(), shape, downs)?,
             layers: run,
             cfg,

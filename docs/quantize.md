@@ -294,12 +294,17 @@ routed layers as the file's three (up, down) pairs (`tools/quant-rules/ergo-fixt
 
 ## GLM-5.4
 
-The per-head latent matrices (`attn_k_b`, `attn_v_b`) take Q8_0 under every file type: the body reads them in that form alone, and
-`attn_k_b`'s 192-value rows hold no 256-value super-block. A rule that names another type for either is refused by name, with
-`--plan` too. `tools/quant-rules/glm54-q3k.rules` puts the routed stacks at Q3_K over the Q4_K_M trunk. A Q3_K gate or up has no
-card launch, so a load of that file holds every routed expert on the host and the NVMe tier. A file of IQ2_XXS gates and ups
-beside Q3_K downs has both, and the plan puts experts of it on the card: `tools/quant-rules/glm54-iq2q3.rules` writes it, 245 GB, the file
-the seat is run on (`glm54-cut-iq2q3.rules` is that mix over the fixture cut, whose next-token layer is block 6).
+Our file is published: [`midagedev/GLM-5.4-GGUF`](https://huggingface.co/midagedev/GLM-5.4-GGUF), 240 GB in 6 shards, for bloomery
+0.4.16 or later and for llama.cpp's main branch from 2026-12-24. Nobody needs the steps below to run the model; they are how it was
+made.
+
+The per-head latent matrices (`attn_k_b`, `attn_v_b`) take Q8_0 under every file type. `attn_k_b`'s 192-value rows hold no 256-value
+super-block, so Q8_0 is its one type; a rule may name Q4_K, Q5_K, Q6_K, IQ1_S or IQ2_XXS for `attn_v_b`. A rule that names a type the
+body does not read is refused by name, with `--plan` too. `tools/quant-rules/glm54-q3k.rules` puts the routed stacks at Q3_K over the
+Q4_K_M trunk. A Q3_K gate or up has no card launch, so a load of that file holds every routed expert on the host and the NVMe tier. A
+file of IQ2_XXS gates and ups beside Q3_K downs has both, and the plan puts experts of it on the card:
+`tools/quant-rules/glm54-iq2q3.rules` writes it, 245 GB with the next-token layer (`glm54-cut-iq2q3.rules` is that mix over the
+fixture cut, whose next-token layer is block 6).
 
 The importance matrix is the engine's own: `generate_glmloop --imatrix OUT --text TEXT --ctx 2048 --chunks 6`, with
 `BLOOMERY_REF_MODEL` at the first shard, feeds the text to the body in units of up to 512 rows with the collector attached
@@ -318,6 +323,18 @@ the mix; the first file (327 GB) is only what the matrix is collected over, and 
     BLOOMERY_REF_MODEL=OUT/Q3_K-00001-of-00033.gguf generate_glmloop --imatrix M.gguf --text TEXT --ctx 2048 --chunks 4
     bloomery-quantize --cpu --hf DIR --imatrix M.gguf --keep-split \
       --tensor-type-file tools/quant-rules/glm54-iq2q3.rules OUT/IQ2_XXS-Q3_K q4_k_m
+
+**The two forms.** `bloomery-quantize` writes the architecture word `glm_loop`; llama.cpp's converter writes `glm-loop`, and the
+published file is in that form. The tensors are the same. What differs is the keys' prefix, the damp gates' names and type (F32 here,
+BF16 there), the order of the values inside an index head, and the next-token layer, which llama.cpp's form leaves out. `fixture`,
+built from source, writes a file of either form as the other; given again, a stopped run goes on after its last whole shard:
+
+    fixture other-form OUT/IQ2_XXS-Q3_K-00001-of-00033.gguf OUT/GLM-5.4 --shard-bytes 41G
+    fixture next-token OUT/IQ2_XXS-Q3_K-00001-of-00033.gguf OUT/mtp-GLM-5.4.gguf
+
+The seat reads both forms, another publisher's file too. The card takes a layer's experts when its routed gate and up are of one
+type the card runs, or of one of three pairs, the gate first: IQ2_XXS with IQ1_M, IQ2_S with IQ2_XS, IQ1_M with IQ1_S. Any other
+pair leaves that layer's experts on the host. `attn_k_b` must be Q8_0; `attn_v_b` may also be Q4_K, Q5_K, Q6_K or an i-quant.
 
 ## Hy4-flash and Hy4.1-flash (`hy_v4_flash`)
 

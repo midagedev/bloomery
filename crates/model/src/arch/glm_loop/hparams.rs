@@ -1,11 +1,16 @@
-//! Every `glm_loop.` key the description reads, and the tensor set they name. The keys are
-//! llama.cpp's `glm-dsa` under this architecture's word, with the loop's three (`loop.start`,
-//! `loop.end`, `loop.count`) as llama.cpp spells them for its looped family and
+//! Every key a GLM-5.4 file's description reads, and the tensor set they name, in the two dialects
+//! such files are written in ([`Dialect`]). The keys are llama.cpp's `glm-dsa` under the file's own
+//! architecture word, with the loop's three (`loop.start`, `loop.end`, `loop.count`) and
 //! `attention.sliding_window` for the rows of its own a second walk attends. A layer's kind is read
 //! off the file's own values, layer by layer: `leading_dense_block_count` the dense lead,
 //! `attention.indexer.types` which layers run the indexer (a shared layer carries none of its
 //! tensors and reads the latest full layer's list), `nextn_predict_layers` which blocks lie past
-//! the trunk.
+//! the trunk. A key of the architecture this reader does not know is refused by name.
+//!
+//! The dialects agree on every other key and on every tensor but the damp gates' names
+//! ([`names::loop_gate`]). A [`Dialect::LlamaCpp`] file holds no next-token layer, leaves its index
+//! heads as the checkpoint lays them out ([`Hparams::index_rope_last`]) and may state no epsilon for
+//! the index key's norm.
 //!
 //! What no key states is the architecture's row in [`rules`](crate::arch::rules), read into
 //! [`Hparams::defaults`] with its sources.
@@ -21,8 +26,45 @@ use crate::arch::{
 };
 use crate::placement::PlacementError;
 
-/// `general.architecture`.
+/// `general.architecture` of a [`Dialect::Bloomery`] file.
 pub const ARCH: &str = "glm_loop";
+
+/// `general.architecture` of a [`Dialect::LlamaCpp`] file.
+pub const ARCH_LLAMA_CPP: &str = "glm-loop";
+
+/// Which writer's spelling a file carries, by its `general.architecture`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialect {
+    /// `glm_loop`: this repository's converter.
+    Bloomery,
+    /// `glm-loop`: llama.cpp's converter.
+    LlamaCpp,
+}
+
+impl Dialect {
+    /// The dialect of a file of architecture `word`; `None` for another family's.
+    #[must_use]
+    pub fn of(word: &str) -> Option<Dialect> {
+        match word {
+            ARCH => Some(Dialect::Bloomery),
+            ARCH_LLAMA_CPP => Some(Dialect::LlamaCpp),
+            _ => None,
+        }
+    }
+
+    /// The dialect's architecture word, which each of the architecture's keys starts with.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Dialect::Bloomery => ARCH,
+            Dialect::LlamaCpp => ARCH_LLAMA_CPP,
+        }
+    }
+}
+
+/// The epsilon of the index key's LayerNorm in the checkpoint's own forward, for a file that states
+/// none.
+pub(crate) const INDEX_NORM_EPS: f32 = 1e-6;
 
 /// The index heads the score kernel runs, a kernel constant, so a file that names another is
 /// refused rather than planned for a launch that does not exist.
@@ -54,9 +96,11 @@ impl Region {
     }
 }
 
-/// The hyperparameters of one `glm_loop` file.
+/// The hyperparameters of one GLM-5.4 file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hparams {
+    /// The file's spelling, by its architecture word.
+    pub dialect: Dialect,
     /// The trunk's stored layers: `block_count` less the next-token blocks.
     pub n_trunk: usize,
     /// The next-token layers the file carries, past the trunk: 0 or 1.
@@ -69,7 +113,8 @@ pub struct Hparams {
     pub n_vocab: usize,
     /// `attention.layer_norm_rms_epsilon`: every RMS norm's with a gain.
     pub rms_eps: f32,
-    /// `attention.layer_norm_epsilon`: the index key's LayerNorm's.
+    /// `attention.layer_norm_epsilon`: the index key's LayerNorm's. A [`Dialect::LlamaCpp`] file may
+    /// leave it out.
     pub idx_norm_eps: f32,
     /// `attention.head_count`.
     pub n_head: usize,
@@ -93,6 +138,10 @@ pub struct Hparams {
     pub indexer_d: usize,
     /// `attention.indexer.top_k`.
     pub indexer_top_k: usize,
+    /// `attention.indexer.rope_last`: whether the values of an index head the rope turns are its last
+    /// ones, as the kernels read them. Where they are its first, as in the checkpoint and in every
+    /// [`Dialect::LlamaCpp`] file that does not say otherwise, a load moves the heads' rows.
+    pub index_rope_last: bool,
     /// `leading_dense_block_count`.
     pub dense_lead: usize,
     /// `feed_forward_length`: the dense lead's width.
@@ -113,7 +162,7 @@ pub struct Hparams {
     pub defaults: Vec<String>,
 }
 
-/// Every `glm_loop.` key [`Hparams::read`] reads, by suffix.
+/// Every architecture key [`Hparams::read`] reads, by suffix.
 const READ: &[&str] = &[
     "block_count",
     "nextn_predict_layers",
@@ -157,8 +206,8 @@ const READ: &[&str] = &[
     "loop.count",
 ];
 
-/// The architecture keys and `general.sampling.*` keys of `split` that [`Hparams::read`] does not
-/// read: listed, not refused.
+/// The architecture keys of `split` that [`Hparams::read`] does not know, which it refuses, and its
+/// `general.sampling.*` keys, which are the sampler's.
 #[must_use]
 pub fn unread_keys(split: &Split) -> Vec<String> {
     unread_keys_of(split, READ)
@@ -169,12 +218,13 @@ impl Hparams {
     /// kernel runs, or a tensor missing or of other dims than the keys give is an error naming the
     /// key or the tensor.
     pub fn read(split: &Split) -> Result<Hparams, PlacementError> {
-        if split.architecture() != Some(ARCH) {
-            return Err(architecture_is(&format!(
-                "{:?}; this reader reads {ARCH:?} files",
-                split.architecture().unwrap_or("<missing>"),
-            )));
-        }
+        let word = split.architecture().unwrap_or("<missing>");
+        let dialect = Dialect::of(word).ok_or_else(|| {
+            architecture_is(&format!(
+                "{word:?}; this reader reads {ARCH:?} and {ARCH_LLAMA_CPP:?} files"
+            ))
+        })?;
+        known_keys(split)?;
         let rules = rules_of(split)?;
         let mut defaults = Vec::new();
         let blocks = positive(split, "block_count")?;
@@ -190,6 +240,8 @@ impl Hparams {
         let (kv_lora, head_k, rope_dims) = latent_widths(split)?;
         let (indexer_full, indexer_heads, indexer_d) =
             indexer(split, n_trunk, nextn.past_trunk, rope_dims)?;
+        let index_rope_last = index_rope_last(split, dialect, &mut defaults)?;
+        let idx_norm_eps = index_norm_eps(split, dialect, &mut defaults)?;
         plain_rope(split)?;
         rope_sections(split, rope_dims)?;
         let (n_expert, n_used) = expert_counts(split)?;
@@ -213,13 +265,14 @@ impl Hparams {
         }
         defaults.extend(rule_lines(rules));
         let hp = Hparams {
+            dialect,
             n_trunk,
             n_nextn: nextn.carried,
             n_embd: positive(split, "embedding_length")?,
             n_ctx: positive(split, "context_length")?,
             n_vocab: n_vocab(split)?,
             rms_eps: finite_positive(split, "attention.layer_norm_rms_epsilon")?,
-            idx_norm_eps: finite_positive(split, "attention.layer_norm_epsilon")?,
+            idx_norm_eps,
             n_head: positive(split, "attention.head_count")?,
             q_lora: positive(split, "attention.q_lora_rank")?,
             kv_lora,
@@ -231,6 +284,7 @@ impl Hparams {
             indexer_heads,
             indexer_d,
             indexer_top_k: positive(split, "attention.indexer.top_k")?,
+            index_rope_last,
             dense_lead,
             dense_ff: positive(split, "feed_forward_length")?,
             n_expert,
@@ -303,8 +357,8 @@ impl Hparams {
             (names::output_norm(), vec![e]),
         ];
         for walk in 0..self.region.walks {
-            out.push((names::loop_gate(walk), vec![e, 1]));
-            out.push((names::loop_gate_bias(walk), vec![1]));
+            out.push((names::loop_gate(self.dialect, walk), vec![e, 1]));
+            out.push((names::loop_gate_bias(self.dialect, walk), vec![1]));
         }
         out
     }
@@ -411,8 +465,7 @@ fn latent_widths(split: &Split) -> Result<(usize, usize, usize), PlacementError>
 
 /// The indexer keys: one full or shared flag a trunk layer (the array may end with the `past`
 /// next-token blocks' own, each full), the first layer full, the head count the score kernel's, a
-/// head at least as wide as the rope it turns, and the turned values its last ones: the checkpoint
-/// turns the first, so a file that does not say its heads were permuted is refused, not misread.
+/// head at least as wide as the rope it turns.
 fn indexer(
     split: &Split,
     n_trunk: usize,
@@ -457,14 +510,56 @@ fn indexer(
             format!("is {d}, under the {rope_dims} values of it the rope turns"),
         ));
     }
-    if !meta_bool(split, "attention.indexer.rope_last")? {
-        return Err(metadata(
-            split,
-            "attention.indexer.rope_last",
-            "is false; the index heads are read with their roped values last",
-        ));
-    }
     Ok((full, heads, d))
+}
+
+/// A key under the file's architecture word that [`READ`] does not list is refused by name: what it
+/// would change in the model is unknown.
+fn known_keys(split: &Split) -> Result<(), PlacementError> {
+    let prefix = split.arch_key("");
+    let unread = unread_keys(split);
+    match unread.iter().find_map(|k| k.strip_prefix(&prefix)) {
+        None => Ok(()),
+        Some(key) => Err(metadata(
+            split,
+            key,
+            "is a key this reader does not know, so the file may describe another model",
+        )),
+    }
+}
+
+/// [`Hparams::index_rope_last`]: the key's word. llama.cpp's converter writes none and leaves the
+/// heads the checkpoint's; a [`Dialect::Bloomery`] file states which, or is refused, not misread.
+fn index_rope_last(
+    split: &Split,
+    dialect: Dialect,
+    defaults: &mut Vec<String>,
+) -> Result<bool, PlacementError> {
+    let key = "attention.indexer.rope_last";
+    if dialect == Dialect::LlamaCpp && split.value(&split.arch_key(key)).is_none() {
+        defaults.push(format!(
+            "{key} = false (llama.cpp src/models/glm-dsa.cpp: the indexer head layout is [rope | nope])"
+        ));
+        return Ok(false);
+    }
+    meta_bool(split, key)
+}
+
+/// `attention.layer_norm_epsilon`, or the checkpoint's own where a [`Dialect::LlamaCpp`] file states
+/// none: that converter writes the key for no GLM-5.4 file.
+fn index_norm_eps(
+    split: &Split,
+    dialect: Dialect,
+    defaults: &mut Vec<String>,
+) -> Result<f32, PlacementError> {
+    let key = "attention.layer_norm_epsilon";
+    if dialect == Dialect::LlamaCpp && split.value(&split.arch_key(key)).is_none() {
+        defaults.push(format!(
+            "{key} = {INDEX_NORM_EPS:e} (transformers modeling_glm_loop.py: the index key's LayerNorm)"
+        ));
+        return Ok(INDEX_NORM_EPS);
+    }
+    finite_positive(split, key)
 }
 
 /// `rope.dimension_sections`: the pairs each of the time, height and width positions turn. Text
@@ -535,7 +630,9 @@ fn rule_lines(rules: &ArchRules) -> impl Iterator<Item = String> + '_ {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fixture::header::{Kv, Q8, file, keys, open, released, tensors, with_key};
+    use super::super::fixture::header::{
+        Kv, Q8, file, keys, open, open_in, released, released_llama_cpp, tensors, with_key,
+    };
     use super::*;
     use crate::arch::synthetic::V;
 
@@ -634,11 +731,6 @@ mod tests {
             ("attention.key_length", V::U32(256), "holds 576"),
             ("attention.value_length", V::U32(256), "holds 512"),
             (
-                "attention.indexer.rope_last",
-                V::Bool(false),
-                "roped values last",
-            ),
-            (
                 "attention.layer_norm_epsilon",
                 V::F32(0.0),
                 "layer_norm_epsilon",
@@ -682,19 +774,100 @@ mod tests {
         }
     }
 
-    /// The indexer's flags may cover the next-token layer, which runs its own, and a key the reader
-    /// does not read is listed, not refused.
+    /// A llama.cpp file reads as the same model: its own word before each key, the gates by its own
+    /// names, no next-token layer, the index heads' roped values first and the checkpoint's epsilon
+    /// where it states none, each of the two said in the defaults. Mutants: the gates read by the
+    /// other dialect's names; the absent order read as last.
+    #[test]
+    fn a_llama_cpp_file_reads_as_the_same_model() {
+        let want = released_llama_cpp();
+        let split = file("llama-cpp", &want);
+        assert_eq!(split.architecture(), Some("glm-loop"));
+        assert!(split.find("loop_gate_1.weight").is_some());
+        let read = Hparams::read(&split).expect("reads");
+        for key in ["rope_last = false", "layer_norm_epsilon = 1e-6"] {
+            assert!(
+                read.defaults.iter().any(|d| d.contains(key)),
+                "{key}: {:?}",
+                read.defaults
+            );
+        }
+        let bare = Hparams {
+            defaults: Vec::new(),
+            ..read
+        };
+        assert_eq!(bare, want);
+        let ours = released();
+        let same = Hparams {
+            dialect: ours.dialect,
+            n_nextn: ours.n_nextn,
+            index_rope_last: ours.index_rope_last,
+            ..bare
+        };
+        assert_eq!(same, ours, "the model itself");
+        let stated = with_key(
+            keys(&want),
+            "attention.layer_norm_epsilon",
+            Some(V::F32(2e-6)),
+        );
+        let split = open_in(want.dialect, "stated", &stated, &tensors(&want, &Q8));
+        assert_eq!(Hparams::read(&split).expect("reads").idx_norm_eps, 2e-6);
+    }
+
+    /// A file's gates are its own dialect's: the other's names are refused as missing. And a
+    /// bloomery file must say how its index heads lie, whichever it says.
+    #[test]
+    fn a_dialect_is_held_to_its_own_spelling() {
+        let (ours, theirs) = (released(), released_llama_cpp());
+        let as_ours = Hparams {
+            dialect: ours.dialect,
+            ..theirs.clone()
+        };
+        let split = open_in(
+            theirs.dialect,
+            "gates",
+            &keys(&theirs),
+            &tensors(&as_ours, &Q8),
+        );
+        let e = Hparams::read(&split).expect_err("refused").to_string();
+        assert!(e.contains("loop_gate_0.weight"), "{e}");
+        let first = with_key(
+            keys(&ours),
+            "attention.indexer.rope_last",
+            Some(V::Bool(false)),
+        );
+        let split = open("rope-first", &first, &tensors(&ours, &Q8));
+        assert!(!Hparams::read(&split).expect("reads").index_rope_last);
+    }
+
+    /// A key of the architecture the reader does not know is refused by its name, in either dialect;
+    /// the sampler's keys are not the model's, and pass. Mutant: the check left out.
+    #[test]
+    fn an_unknown_key_is_refused_by_name() {
+        for hp in [released(), released_llama_cpp()] {
+            let mut kv = keys(&hp);
+            kv.push(("attention.sliding_window_pattern", V::U32(4)));
+            let split = open_in(hp.dialect, "unknown", &kv, &tensors(&hp, &Q8));
+            let e = Hparams::read(&split).expect_err("refused").to_string();
+            let word = split.architecture().expect("a word");
+            assert!(
+                e.contains(&format!("{word}.attention.sliding_window_pattern")),
+                "{e}"
+            );
+        }
+    }
+
+    /// The indexer's flags may cover the next-token layer, which runs its own.
     #[test]
     fn the_flags_may_end_with_the_next_token_layers() {
         let base = released();
         let mut full = base.indexer_full.clone();
         full.push(true);
-        let mut kv = with_key(keys(&base), "attention.indexer.types", Some(V::Bools(full)));
-        kv.push(("vision.block_count", V::U32(24)));
+        let kv = with_key(keys(&base), "attention.indexer.types", Some(V::Bools(full)));
         let split = open("flags", &kv, &tensors(&base, &Q8));
         let read = Hparams::read(&split).expect("reads");
         assert_eq!(read.indexer_full, base.indexer_full);
-        assert_eq!(unread_keys(&split), ["glm_loop.vision.block_count"]);
+        assert!(unread_keys(&split).is_empty());
     }
 
     /// A tensor of other dims than the keys give, and one the keys name and the file does not hold,
@@ -709,7 +882,7 @@ mod tests {
                 .expect_err("refused")
                 .to_string()
         };
-        let gate = names::loop_gate(1);
+        let gate = names::loop_gate(base.dialect, 1);
         let e = read(&|t| t.retain(|(n, _, _)| *n != gate));
         assert!(e.contains(&gate), "{e}");
         let e = read(&|t| t.retain(|(n, _, _)| n != "blk.6.indexer.proj.weight"));
