@@ -1161,7 +1161,7 @@ impl PleHost {
         let Some(read) = &mut self.src.nvme else {
             return Ok(());
         };
-        read.restart()?;
+        read.restart();
         let per_token = self.hidden / self.width;
         self.ahead_hist.clone_from(&self.hist);
         let mut at = 0usize;
@@ -1215,7 +1215,7 @@ impl PleHost {
     /// A new sequence's history; on the NVMe tier, nothing read ahead.
     fn restart(&mut self) -> Result<(), GpuError> {
         if let Some(read) = &mut self.src.nvme {
-            read.restart()?;
+            read.restart();
         }
         self.hist = self
             .hash

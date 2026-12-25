@@ -459,6 +459,9 @@ pub struct PlanInputs<H> {
     /// The card bytes of the verify a draft's window runs, which the load then makes beside the
     /// prompt pass's ([`PlanInputs::prompt_batch_bytes`] counts both); 0 for a load with none.
     pub verify_reserve: u64,
+    /// The host bytes the load makes and holds for its prompt pass, page-locked: the plan's host
+    /// prompt term ([`Plan::host_prompt_at_load`]). 0 for a family whose pass makes none.
+    pub prompt_host: u64,
     /// `None` for a family whose body hangs no expert tier card: a machine that names one is
     /// refused by name ([`PlaceError::Tier`]). `Some(bytes)` for a body that serves one: the card
     /// keeps `bytes` more than [`PlanInputs::prompt_reserve`] on a machine that names a tier card,
@@ -640,6 +643,7 @@ impl<H> PlanInputs<H> {
             arena,
             prompt_reserve: 0,
             verify_reserve: 0,
+            prompt_host: 0,
             card_whole: false,
             tier_reserve: None,
             stream_slot: 0,
@@ -691,6 +695,16 @@ impl<H> PlanInputs<H> {
     pub fn with_verify_reserve(self, bytes: u64) -> PlanInputs<H> {
         PlanInputs {
             verify_reserve: bytes,
+            ..self
+        }
+    }
+
+    /// `self` with a load that makes `bytes` of host memory for its prompt pass
+    /// ([`PlanInputs::prompt_host`]).
+    #[must_use]
+    pub fn with_prompt_host(self, bytes: u64) -> PlanInputs<H> {
+        PlanInputs {
+            prompt_host: bytes,
             ..self
         }
     }
@@ -956,6 +970,9 @@ impl<H> PlanInputs<H> {
                 kv_host_room(rooms, f.min(ctx_max), Some(f), plan.kv_host, page)
             });
             plan.kv_host_planes(bytes, at_floor)?;
+        }
+        if self.prompt_host > 0 {
+            plan.host_prompt_at_load(self.prompt_host);
         }
         let need = HostNeed::of(&plan, 0).bytes();
         let room = plan.plan_at(&self.room);

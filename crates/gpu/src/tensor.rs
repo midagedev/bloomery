@@ -433,6 +433,12 @@ impl<T: DeviceCopy> PinnedStage<T> {
         Ok(self.host.as_mut_slice())
     }
 
+    /// The pinned bytes as they stand, for a reader: an upload in flight reads them too.
+    #[must_use]
+    pub fn as_slice(&self) -> &[T] {
+        self.host.as_slice()
+    }
+
     /// Enqueue an asynchronous copy of `len` elements from `src_off` of the
     /// pinned buffer into `dst` starting at element `dst_off` on `stream` and
     /// record the completion event.

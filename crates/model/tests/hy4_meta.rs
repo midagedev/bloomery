@@ -504,6 +504,65 @@ fn hy4_card_whole_pass_plans_only_on_a_whole_load() {
     }
 }
 
+/// The page-locked bytes a placed pass makes at the load ([`PlanInputs::with_prompt_host`]) are host
+/// memory of the plan: on a host that holds the plan without them and no byte more, the plan with
+/// them would page routed experts and is refused by name, and on a host with room for both they are
+/// the plan's prompt term, out of the headroom it had. Mutant: the plan without its
+/// `host_prompt_at_load` (both plans hold).
+#[test]
+fn hy4_page_locked_pass_bytes_are_out_of_the_host_room() {
+    use model::arch::hy4::place::PlaceError;
+    use model::placement::workstation::HostNeed;
+    const MIB: u64 = 1 << 20;
+    const CTX: u64 = 8_192;
+    // More than one routed expert, less than the roomy host's headroom.
+    const PASS_HOST: u64 = 256 * MIB;
+    const CARD: CardSpec = CardSpec {
+        name: "CARD",
+        total_bytes: 32_607 * MIB,
+        driver_reserve_bytes: 550 * MIB,
+        device: None,
+        free_bytes: None,
+        held_by: None,
+        integrated: false,
+        margin_bytes: None,
+        granule_bytes: workstation::GRANULE,
+    };
+    let split = header("hy4-pass-host");
+    let mut bare = PlanInputs::describe(&split).expect("the real header describes");
+    bare.room = (workstation::HOST_USABLE, workstation::HostRead::Given);
+    let machine = workstation::plan_on(CARD, bare.model.layers);
+    let levers = PlanLevers::default();
+    let staged = bare.clone().with_prompt_host(PASS_HOST);
+    let roomy = |inputs: &PlanInputs| {
+        let plan = inputs
+            .plan(&machine, CTX, &levers)
+            .unwrap_or_else(|e| panic!("a roomy host plans {CTX} positions: {e}"));
+        (
+            HostNeed::of(&plan, 0).bytes(),
+            plan.host.prompt_bytes,
+            plan.host.headroom_bytes,
+        )
+    };
+    let ((need, none, room), (with, term, left)) = (roomy(&bare), roomy(&staged));
+    assert_eq!((none, term), (0, PASS_HOST));
+    assert_eq!(room - left, i128::from(PASS_HOST));
+    assert_eq!(with - need, PASS_HOST);
+
+    let at = |inputs: &PlanInputs, room: u64| {
+        let mut inputs = inputs.clone();
+        inputs.room = (room, workstation::HostRead::Given);
+        inputs.plan(&machine, CTX, &levers).map(|_| ())
+    };
+    at(&bare, need).unwrap_or_else(|e| panic!("{need} B hold the plan without the pass: {e}"));
+    match at(&staged, need) {
+        Err(PlaceError::NoNvmeTier { paged, .. }) => assert!(paged > 0),
+        Ok(()) => panic!("{need} B hold the pass's {PASS_HOST} B too"),
+        Err(e) => panic!("{need} B with the pass: {e}"),
+    }
+    at(&staged, with).unwrap_or_else(|e| panic!("{with} B hold the plan with the pass: {e}"));
+}
+
 /// A streaming load's inputs keep the stream's ring beside a pass's bytes
 /// ([`PlanInputs::with_pass_reserve`]): the pass's bytes replace the prompt reserve, and the ring's
 /// floor joins after them, so the plan keeps the card experts of the reserve that is their sum,

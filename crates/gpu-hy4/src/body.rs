@@ -912,6 +912,13 @@ impl Body {
         Some(format!("engram table: {}", table.drive))
     }
 
+    /// The reads of the engram table's rows held ahead for a prompt call: what a call that stopped
+    /// left, none after a reset, and never one on a load with experts on the host.
+    #[must_use]
+    pub fn rows_read_ahead(&self) -> usize {
+        self.host.table.as_ref().map_or(0, |t| t.read.held())
+    }
+
     /// The placed load of `file` by `plan` on stage card `card`: every layer's dense part, the
     /// stores and each routed layer's card share of its stacks on the card, the rest of the
     /// routed experts on the host tier ([`crate::placed`]), the embedding and the engram table
@@ -1025,6 +1032,17 @@ impl Body {
                         "the prompt batch's rows, the host's sums, the layer's map, the slots' \
                          places, the card slots' route tables, and a draft's verify's rows",
                     )?;
+                }
+                let staged = body.pass.as_ref().map_or(0, |p| p.host_bytes() as u64);
+                if staged > inputs.prompt_host {
+                    return Err(GpuError::shape(
+                        PLAN,
+                        format!(
+                            "the load's placed pass stages hold {staged} page-locked host bytes; \
+                             the plan counts {} for them",
+                            inputs.prompt_host
+                        ),
+                    ));
                 }
                 placed.start_residency(gpu)?;
                 body.placed = Some(placed);
@@ -1533,7 +1551,8 @@ impl ChainBody for Body {
         crate::step::enqueue(gpu, w, self, head)
     }
 
-    /// The engram history back to a fresh sequence, the position to 0, the cache rooms' pages
+    /// The engram history back to a fresh sequence, the table's rows a stopped call left read ahead
+    /// dropped, the position to 0, the cache rooms' pages
     /// given back, the host tier settled, a fork a failed step left open joined and every
     /// checkpoint dropped. The other stores need nothing: a window layer's flash
     /// reads only the slots its position reaches, a sparse layer's selector only the pools and
@@ -1545,6 +1564,9 @@ impl ChainBody for Body {
             *hist = hash
                 .new_mapped_history()
                 .map_err(|e| GpuError::plan(WHAT, e))?;
+        }
+        if let Some(table) = self.host.table.as_mut() {
+            table.read.restart();
         }
         self.giveback.phases.clear = t0.elapsed();
         self.join_forks();

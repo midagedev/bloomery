@@ -166,6 +166,7 @@ const CHAT: &str = "chat_splits_the_reasoning_at_the_models_tags";
 const ENDED: &str = "chat_ends_at_the_turn_end";
 const ANSWERED: &str = "chat_answers_a_turn";
 const PREFIX: &str = "live_slot_keeps_the_prefix";
+const REPLY: &str = "live_slot_resumes_at_the_reply";
 
 /// The tokens each request of the prefix clause asks for at most.
 const PREFIX_TOKENS: u64 = 8;
@@ -565,6 +566,10 @@ pub fn served_with_more(
             live_slot_keeps_the_prefix(c, &url, &d, &lever)?,
         );
     }
+    // The other cuts' second prompt of the clause above goes on from the reply already.
+    if matches!(c.cut, Cut::Checkpoint) && tier::run_clause(REPLY, Tag::SelfConsistency)? {
+        check(&mut ok, REPLY, live_slot_resumes_at_the_reply(c, &url, &d)?);
+    }
     ok &= saved_state_returns(c, &err_log, &url, &d)?;
     ok &= more(&url, &d)?;
     println!("server stopped: {}", s.stop()?);
@@ -846,6 +851,69 @@ fn common(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+/// [`REPLY`], `live_slot_resumes_at_the_reply`, of a body that keeps a checkpoint
+/// ([`Cut::Checkpoint`]): a second prompt that is the first, the ids its reply took and [`Q2`] goes
+/// on from where the slot stands. It keeps the first prompt and its reply but the last id, which no
+/// step has fed, to the id, counts every id it carried, and answers all it was asked. The positions
+/// it goes on from were written by the reply's steps, and the cache-off run's by a prompt pass,
+/// whose arithmetic is the steps' within a band only: the ids the two answers share are printed and
+/// not held. The answer is held to no fewer than half the distinct ids of the cache-off run's: a
+/// state read as zeros or NaN writes one id over and over.
+/// FAIL-first: a keep query that never lets a sequence stand (a cut to the held position goes to
+/// the checkpoint below it) keeps the first prompt's call alone, and the count is red; the other
+/// clause, whose second prompt leaves the reply at its first id, stays green on it.
+fn live_slot_resumes_at_the_reply(
+    c: &Clauses,
+    url: &dyn Fn(&str) -> String,
+    dir: &Path,
+) -> Result<bool, GateError> {
+    let mut ids = tokenized(url, &format!("{PREFIX_TEXT} {Q1}"))?;
+    let reply = usize::try_from(CHECKPOINT_REPLY)?;
+    let first = answer_of(
+        dir,
+        "reply_first",
+        completion_unended(url, &ids, reply, true)?,
+    )?;
+    ids.extend_from_slice(&first.tokens);
+    let stands = ids.len() as u64 - 1;
+    ids.extend(tokenized(url, &format!(" {Q2}"))?);
+    let after = usize::try_from(CHECKPOINT_AFTER)?;
+    if ids.len() as u64 + CHECKPOINT_AFTER >= c.ctx {
+        return Err(format!(
+            "the reply clause's second prompt holds {} ids and asks {after} more, past the {} \
+             positions the server serves",
+            ids.len(),
+            c.ctx
+        )
+        .into());
+    }
+    let ask = |name: &str, cache: bool| {
+        answer_of(dir, name, completion_unended(url, &ids, after, cache)?)
+    };
+    let live = ask("reply_extended", true)?;
+    let fresh = ask("reply_extended_fresh", false)?;
+    let distinct = |a: &Asked| {
+        a.tokens
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+    let (kept, counted) = (live.cache_n == stands, live.whole == ids.len() as u64);
+    let whole = first.tokens.len() == reply && live.tokens.len() == after;
+    let sane = 2 * distinct(&live) >= distinct(&fresh);
+    println!(
+        "reply extended: {} ids; kept {} (want {stands}), counted {counted}, {} tokens, {} distinct \
+         (the cache-off run's {}); the two answers share their first {} ids",
+        ids.len(),
+        live.cache_n,
+        live.tokens.len(),
+        distinct(&live),
+        distinct(&fresh),
+        common(&live.tokens, &fresh.tokens)
+    );
+    Ok(kept && counted && whole && sane && fresh.cache_n == 0)
+}
+
 /// [`PREFIX`], `live_slot_keeps_the_prefix`: the slot the chat clauses left
 /// standing reuses the prefix a later request shares with it. The prompts are
 /// posted as the ids `/tokenize` reads at `add_special` false, and a prompt of
@@ -870,9 +938,10 @@ fn common(a: &[u32], b: &[u32]) -> usize {
 /// A body that keeps a checkpoint ([`Cut::Checkpoint`]) runs a second shape of
 /// the clause: the first request asks [`CHECKPOINT_REPLY`] tokens, so the
 /// positions the cut takes back wrap every ring of the state, the second
-/// prompt extends the first and keeps its call's end (the prompt but its last
-/// id, which the server steps), and the same second prompt on the cache-off
-/// run answers the same ids; the shorter third prompt
+/// prompt extends the first, leaves its reply at the first id and keeps its
+/// call's end (the prompt but its last id, which the server steps), and the
+/// same second prompt on the cache-off run answers the same ids; the shorter
+/// third prompt
 /// is asked after it, keeps no more than it shares (no checkpoint stands at
 /// or below the shared prefix, so the model starts over) and answers the ids
 /// of its cache-off run.
@@ -939,7 +1008,19 @@ fn live_slot_keeps_the_prefix(
     } else {
         format!("{PREFIX_TEXT} {Q1} {answer} {Q2}")
     };
-    let ids2 = tokenized(url, &p2)?;
+    let mut ids2 = tokenized(url, &p2)?;
+    // The same-answer hold below reads the checkpoint at the first prompt's end. Where the answer's
+    // text tokenizes back into the ids the reply took, the second prompt would resume at the reply's
+    // end instead, on rows the decode steps wrote and the cache-off run's pass does not: another
+    // arithmetic (2026-12-25: six of six such answers part on the build before the change that met
+    // it). So the second prompt leaves the reply at its first id; the prompt that goes on from the
+    // reply's end is [`live_slot_resumes_at_the_reply`]'s.
+    if matches!(c.cut, Cut::Checkpoint) {
+        while ids2.len() > ids1.len() + 1 && ids2.get(ids1.len()) == first.tokens.first() {
+            ids2.remove(ids1.len());
+        }
+    }
+    let ids2 = ids2;
     if matches!(
         c.cut,
         Cut::EveryPosition | Cut::Checkpoint | Cut::CheckpointBand

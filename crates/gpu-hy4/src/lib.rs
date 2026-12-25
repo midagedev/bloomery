@@ -47,8 +47,8 @@ pub mod tier;
 pub use alone::{LiveStore, LiveStores, MixAlone, Picks, Selection};
 pub use batch::rows::{LeaveOut, MAX_ROWS, RowsPass, SecondStream, arm_verify, verify_bytes};
 pub use batch::{
-    Cfg, PASS_ROWS, PassShape, PlacedPass, Prompt, SHAPES, WALK_UNITS, WHOLE_SHAPE, WHOLE_SHAPES,
-    pass_bytes, pass_terms, prompt, prompt_placed,
+    Cfg, PASS_ROWS, PassShape, PlacedPass, Prompt, SHAPES, WALK_UNITS, WHOLE_SHAPE, WIDE_SHAPE,
+    pass_bytes, pass_host_bytes, pass_terms, prompt, prompt_placed, whole_shapes,
 };
 pub use body::{Body, Seq, TAP_STAGES, TapRows};
 pub use draft_tap::{DraftKv, LastPass, Selected, arm_draft, draft_tap_bytes};

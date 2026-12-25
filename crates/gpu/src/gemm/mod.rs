@@ -105,9 +105,9 @@ pub use remap::place_map;
 pub use route::{BlockOrder, GemmRoute, GemmTile, RouteSet};
 pub use swiglu32::SwigluSlots;
 
-/// Slots one route table and one GEMM take: a 4,096-token unit at sixteen
+/// Slots one route table and one GEMM take: an 8,192-token unit at sixteen
 /// slots a token.
-pub const GEMM_SLOT_CAP: usize = 65_536;
+pub const GEMM_SLOT_CAP: usize = 131_072;
 /// Slots of the widest unit a family sizes its scratch by unless it names its
 /// own: a 4096-token ubatch at ten slots a token (ten routed experts, or nine
 /// and the shared one).

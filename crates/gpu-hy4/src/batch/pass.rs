@@ -31,8 +31,9 @@
 //! The pass's buffers are the prompt batch's at a walk of `units` units of `rows` rows (the
 //! streams a walk wide, the rest a unit wide), each later unit's rows from its front to its back
 //! ([`UnitRows`], lent into the batch's buffers for the unit's parts), the host's sums, the layer's
-//! map, the slots' places and the card slots' route tables ([`PlacedPass`]); the plan reserves
-//! their bytes ([`pass_bytes`]) and the load holds them to it. The stream's ring is the plan's ring
+//! map, the slots' places, the card slots' route tables and the stages its host rows go up through
+//! ([`ahead`]) ([`PlacedPass`]); the plan reserves their bytes ([`pass_bytes`]) and the load holds
+//! them to it, and counts the stages' page-locked bytes on the host ([`pass_host_bytes`]). The stream's ring is the plan's ring
 //! term ([`model::arch::hy4::place::stream_ring`]), made at the stream's start.
 
 use bloomery_gpu::card_leg::{DownOut, LegStacks};
@@ -70,12 +71,16 @@ use model::arch::hy4::names::{self, Sub};
 use model::arch::place_hybrid::RingForms;
 use runtime::sched::{self, At, BatchOrder, LayerProgram, Overlap, PortKind};
 
+mod ahead;
+
+use ahead::Ahead;
+
 use super::{
     Buf, Cfg, Env, ExpertIo, FFN_NORM, FFN_OUT, L_OUT, N_EXPERT, N_USED, Proj, Prompt, Q_MAX,
     Q_PLACED, Span, Turn, WHAT, WalkTaps, attention, chunks, engram, expert_rows, ffn, follows, io,
-    post, pre_norm, project, shape, stage, tap, tap_words,
+    post, pre_norm, project, shape, tap, tap_words,
 };
-use crate::body::{ENGRAM_W, Ffn, LATENT, ROPE, ROW, Shape, Store};
+use crate::body::{ENGRAM_W, Ffn, HostIn, LATENT, ROPE, ROW, Shape, Store};
 
 /// The most rows one pass holds: the host union's widest unit.
 pub const PASS_ROWS: usize = model::moe::UNION_MAX_COLS;
@@ -83,22 +88,30 @@ pub const PASS_ROWS: usize = model::moe::UNION_MAX_COLS;
 /// What this file's refusals name.
 const PASS: &str = "hy4 placed pass";
 
-/// The rows of a unit on a load whose card holds every routed expert ([`WHOLE_SHAPE`]): the
-/// widest walk, whose slots fill one route table. No host union reads its rows.
-pub const WHOLE_ROWS: usize = Cfg::PROMPT.cap;
+/// The most rows of a unit on a load whose card holds every routed expert: those whose slots fill
+/// one route table. No host union reads its rows.
+pub const WHOLE_ROWS: usize = GEMM_SLOT_CAP / N_USED;
 
 /// The pass a load with every routed expert on the card takes: a routed layer's experts are read
 /// once a unit, so the walk is one unit, and its attention chunks are the widest.
-pub const WHOLE_SHAPE: PassShape = PassShape::whole(WHOLE_ROWS, 1);
+pub const WHOLE_SHAPE: PassShape = PassShape::whole(WHOLE_ROWS / 2, 1);
 
-/// The shapes a load with every routed expert on the card may take, widest first: [`WHOLE_SHAPE`],
-/// then the same rows in two units, whose slots' buffers are half as large, then half the rows. A
-/// card that holds the experts and not the widest pass steps down here before it hosts an expert.
-pub const WHOLE_SHAPES: [PassShape; 3] = [
-    WHOLE_SHAPE,
-    PassShape::whole(WHOLE_ROWS / 2, 2),
-    PassShape::whole(WHOLE_ROWS / 2, 1),
-];
+/// [`WHOLE_SHAPE`] at twice the rows, for a card whose memory is the host's: that memory is as slow
+/// to read an expert from as it is large, so a longer prompt pays for the wider unit's buffers.
+pub const WIDE_SHAPE: PassShape = PassShape::whole(WHOLE_ROWS, 1);
+
+/// The shapes a load with every routed expert on the card may take, widest first: [`WIDE_SHAPE`] on
+/// a card that shares the host's memory, [`WHOLE_SHAPE`], then the same rows in two units, whose
+/// slots' buffers are half as large, then half the rows. A card that holds the experts and not the
+/// widest pass steps down here before it hosts an expert.
+pub fn whole_shapes(unified: bool) -> impl Iterator<Item = PassShape> {
+    let half = WHOLE_SHAPE.rows / 2;
+    unified.then_some(WIDE_SHAPE).into_iter().chain([
+        WHOLE_SHAPE,
+        PassShape::whole(half, 2),
+        PassShape::whole(half, 1),
+    ])
+}
 
 /// A pass shape: the rows of a unit, the rows of its attention chunk (the engram and attention
 /// sub-layers run `q_rows` rows a launch) and the units a walk holds.
@@ -216,7 +229,7 @@ const _: () = {
 
 /// The prompt batch's geometry for walks of `shape`: the streams a walk wide, the rest a unit
 /// wide. Refused by name: a unit of no rows or more than [`WHOLE_ROWS`], no units, units that do
-/// not start on an attention chunk, and a walk past the prompt batch's rows. A unit past
+/// not start on an attention chunk, and a walk past the widest unit's rows. A unit past
 /// [`PASS_ROWS`] is a card-whole load's alone ([`PlacedPass::new`]).
 fn pass_cfg(shape: PassShape) -> Result<Cfg, GpuError> {
     let PassShape {
@@ -240,14 +253,10 @@ fn pass_cfg(shape: PassShape) -> Result<Cfg, GpuError> {
             ),
         ));
     }
-    if shape.walk_rows() > Cfg::PROMPT.cap {
+    if shape.walk_rows() > WHOLE_ROWS {
         return Err(GpuError::shape(
             PASS,
-            format!(
-                "a walk of {} rows: at most the prompt batch's {}",
-                shape.walk_rows(),
-                Cfg::PROMPT.cap
-            ),
+            format!("a walk of {} rows: at most {WHOLE_ROWS}", shape.walk_rows()),
         ));
     }
     Ok(Cfg {
@@ -375,17 +384,36 @@ pub fn pass_terms(hp: &Hparams, ctx: usize, shape: PassShape) -> Result<[u64; 2]
     // Each later unit's rows from its front to its back: the norm's output and the mix, the
     // latent rows, the router's weights and ids.
     let later = (shape.units - 1) * 4 * (r * n + r * MIX + r * sh.latent + 2 * slots);
-    let made = 4 * f32s + 4 * u32s + 2 * u16s + per_head + beside + later;
+    let staged = ahead::device_bytes(cap, n, (sites, cols));
+    let made = 4 * f32s + 4 * u32s + 2 * u16s + per_head + beside + later + staged;
     let bytes =
         |n: usize| u64::try_from(n).map_err(|_| GpuError::shape(PASS, "a pass past u64 bytes"));
     Ok([bytes(made)?, bytes(wide + experts + routes)?])
 }
 
+/// The page-locked host bytes a placed pass of `shape` makes at the load and holds beside its card
+/// buffers: the stages its walks' host rows go up through ([`ahead`]).
+///
+/// # Errors
+/// [`pass_bytes`]'s.
+pub fn pass_host_bytes(hp: &Hparams, ctx: usize, shape: PassShape) -> Result<u64, GpuError> {
+    let cfg = pass_cfg(shape)?;
+    let n = Shape::of(hp, ctx)?.hidden;
+    let sites = hp
+        .engram
+        .as_ref()
+        .map_or((0, 1), |e| (e.layers.len(), e.n_cols()));
+    u64::try_from(ahead::host_bytes(&cfg, n, sites))
+        .map_err(|_| GpuError::shape(PASS, "a pass past u64 bytes"))
+}
+
 /// The placed pass's buffers: the prompt batch at the pass's geometry, each later unit's rows, the
-/// host's sums, the layer's map of its experts' places, the places of a unit's routed slots and the
-/// route tables of the hosted layers' card slots. Held for the load's life.
+/// host's sums, the layer's map of its experts' places, the places of a unit's routed slots, the
+/// route tables of the hosted layers' card slots and the stages of a walk's host rows. Held for the
+/// load's life.
 pub struct PlacedPass {
     prompt: Prompt,
+    ahead: Ahead,
     shape: PassShape,
     /// The rows units `1 ..` of a walk hold from a hosted layer's front to its back, lent into the
     /// prompt batch's buffers for each of the unit's parts; unit 0 holds the batch's own.
@@ -504,6 +532,8 @@ impl PlacedPass {
         }
         let cfg = pass_cfg(shape)?;
         let prompt = Prompt::new(gpu, w, body, cfg)?;
+        let early = side.hosted_set().is_empty();
+        let ahead = Ahead::new(gpu, &body.host, &cfg, (body.sh.hidden, early))?;
         let stream = gpu.stream();
         let later = (1..shape.units)
             .map(|_| UnitRows::like(stream, &prompt.buf))
@@ -515,6 +545,7 @@ impl PlacedPass {
         let slots = cfg.ffn_rows * N_USED;
         let routes = RouteSet::new(stream, slots, hosted_counts(side))?;
         let bytes = prompt.bytes()
+            + ahead.bytes()
             + later.iter().map(UnitRows::bytes).sum::<usize>()
             + hsum.num_bytes()
             + map.num_bytes()
@@ -522,6 +553,7 @@ impl PlacedPass {
             + routes.bytes();
         Ok(PlacedPass {
             prompt,
+            ahead,
             shape,
             later,
             forms,
@@ -562,6 +594,13 @@ impl PlacedPass {
         self.bytes
     }
 
+    /// The page-locked host bytes the pass's stages hold, as the load made them
+    /// ([`pass_host_bytes`] counts them for the plan).
+    #[must_use]
+    pub fn host_bytes(&self) -> usize {
+        self.ahead.host_bytes()
+    }
+
     /// The device bytes of the pass's buffers that no file's types change: [`PlacedPass::bytes`] less
     /// the quantized forms, the route tables and the routed GEMMs' rows, which [`pass_terms`] counts to
     /// the byte.
@@ -593,6 +632,13 @@ struct PassWalk<'a> {
     cur: Vec<usize>,
     /// The position past the walk's last row.
     walk_end: usize,
+    /// The walk's host rows: the engram sites' come up here, each at its layer ([`Ahead::site`]).
+    host: &'a mut HostIn,
+    ahead: &'a mut Ahead,
+    /// The walk's rows and its first position.
+    walk: (usize, u32),
+    /// The engram sites whose rows are up.
+    sites_up: usize,
 }
 
 impl PassWalk<'_> {
@@ -655,7 +701,25 @@ impl PassWalk<'_> {
         let q = self.p.cfg.q_rows;
         let base = r0 / q;
         let turning = self.turning(u)?;
-        if self.env.layers[l].engram.is_some() {
+        if let Some((site, _)) = self.env.layers[l].engram.as_ref() {
+            // The walk's first unit at the site brings the rows of them all; the reader holds the
+            // sites in order, so a site is never asked for past one still to come.
+            if *site > self.sites_up {
+                return Err(GpuError::shape(
+                    PASS,
+                    format!(
+                        "layer {l}'s engram site {site} before site {}, whose rows are not up",
+                        self.sites_up
+                    ),
+                ));
+            }
+            if self.sites_up == *site {
+                let (rows, pos0) = self.walk;
+                let stream = self.env.gpu.stream();
+                self.ahead
+                    .site(self.host, self.p, stream, (*site, rows, pos0))?;
+                self.sites_up += 1;
+            }
             for (i, rows) in chunks(t, q).enumerate() {
                 let sp = Span {
                     cur: self.cur[u],
@@ -1049,7 +1113,7 @@ impl<'a> LayerProgram for PassWalk<'a> {
 
 /// Walk `toks` (positions `pos0 ..`, at most the pass's rows) through the layers by the host
 /// tier's batch port, in units of the pass's rows a unit; the head runs after the last layer when
-/// `last`. The positions `media` holds rows for stage those rows ([`stage`]). Under host streaming the walk's end is the stream's ([`PromptStream::end_walk`](bloomery_gpu::host::prompt_stream::PromptStream::end_walk)).
+/// `last`. The positions `media` holds rows for stage those rows ([`Ahead::stage`]). Under host streaming the walk's end is the stream's ([`PromptStream::end_walk`](bloomery_gpu::host::prompt_stream::PromptStream::end_walk)).
 fn walk_pass(
     gpu: &Gpu,
     w: &Weights,
@@ -1082,6 +1146,7 @@ fn walk_pass(
     })?;
     let PlacedPass {
         prompt,
+        ahead,
         shape: pass_shape,
         later,
         hsum,
@@ -1105,7 +1170,7 @@ fn walk_pass(
     let units: Vec<(usize, usize)> = chunks(t, rows).map(|r| (r.start, r.len())).collect();
     let cols: Vec<usize> = units.iter().map(|&(_, m)| m).collect();
     let sh = *sh;
-    stage(host, prompt, gpu.stream(), &sh, (toks, pos0), media)?;
+    ahead.stage(host, prompt, gpu.stream(), &sh, (toks, pos0), media)?;
     prompt.turns = 0;
     let env = Env {
         gpu,
@@ -1132,6 +1197,10 @@ fn walk_pass(
         units: &units,
         cur: vec![0; units.len()],
         walk_end: pos0 as usize + t,
+        host,
+        ahead,
+        walk: (t, pos0),
+        sites_up: 0,
     };
     let o = Overlap {
         units: units.len(),
