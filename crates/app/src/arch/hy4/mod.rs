@@ -13,7 +13,7 @@
 
 use std::num::NonZeroUsize;
 
-use bloomery_gpu::checkpoint::prompt_marked;
+use bloomery_gpu::checkpoint::{prompt_closing, prompt_marked};
 use bloomery_gpu::dspark::latent_draft::BlockTarget;
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::head::Head;
@@ -22,11 +22,12 @@ use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
 use bloomery_gpu_hy4::dfly::{DflyTarget, Tapped};
 use bloomery_gpu_hy4::{Body, MAX_ROWS, prompt_placed, verify_bytes};
-use bloomery_levers::HostCfg;
+use bloomery_levers::{HostCfg, PromptLast};
 use gguf::Split;
 use model::arch::hy4::place::PlanInputs;
 use model::placement::Plan;
 use model::placement::heads::{HeadLayout, model_row_heads};
+use runtime::prompt::CallEnd;
 use runtime::seqstate::Kept;
 
 use super::{Batch, ResidentSequences, cut_checkpointed};
@@ -124,6 +125,27 @@ impl Batch for Body {
             }
             prompt_placed(m, seg)
         })
+    }
+
+    /// A closing call that folds ([`Batch::closes`]) runs its last id as the last pass's last row
+    /// ([`prompt_closing`]); any other is [`Batch::prompt`].
+    fn prompt_call(
+        m: &mut GpuModel<Body>,
+        ids: &[u32],
+        end: CallEnd,
+    ) -> Result<Option<u32>, GpuError> {
+        if end == CallEnd::Close && <Body as Batch>::closes(m, ids.len())? {
+            return prompt_closing(m, ids, prompt_placed).map(Some);
+        }
+        <Body as Batch>::prompt(m, ids).map(Some)
+    }
+
+    /// Every call of an id on a load with the placed pass, a call of the last id alone too: a
+    /// prompt's ids are the pass's rows whatever a request kept of them. None where the pass's shape
+    /// steps a prompt's last id ([`PromptLast::Step`]).
+    fn closes(m: &GpuModel<Body>, n: usize) -> Result<bool, GpuError> {
+        let pass = m.body(WHAT)?.pass();
+        Ok(n > 0 && pass.is_some_and(|p| p.shape().last == PromptLast::Pass))
     }
 
     /// [`Body::kept`]: every position, the empty model, or the nearest checkpoint at or below

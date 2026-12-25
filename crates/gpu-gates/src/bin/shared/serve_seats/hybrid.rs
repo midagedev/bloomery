@@ -33,7 +33,7 @@ use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::model::{ChainBody, StepMode};
 use bloomery_gpu::{GpuError, GpuModel, HostYieldMove, KvGiveback};
 use bloomery_gpu_gates::GateError;
-use bloomery_gpu_gates::bind::{Seat, note_line};
+use bloomery_gpu_gates::bind::{Seat, call_token, note_line, prefill_closing};
 use bloomery_gpu_gates::generate::{Lane, Place, TierRule};
 use bloomery_gpu_gates::host_stats::SeatStats;
 use bloomery_gpu_gates::record::{self, Record};
@@ -1207,11 +1207,24 @@ impl<F: Family> Seat for Hybrid<F> {
     /// the `tier census` records of the steps since the last prompt and of
     /// this one, then the `nvtier` record.
     fn prefill(&mut self, ids: &[u32]) -> Result<u32, GateError> {
+        self.prompt_call(ids, CallEnd::Argmax)
+    }
+
+    /// [`Seat::prefill`] ending as `end` asks: a closing call is the body's own, any other runs
+    /// the head and reads its argmax.
+    fn prompt_call(&mut self, ids: &[u32], end: CallEnd) -> Result<u32, GateError> {
+        let end = match end {
+            CallEnd::Close => end,
+            CallEnd::Unread | CallEnd::Argmax => CallEnd::Argmax,
+        };
         self.census.steps(self.s.model().body(F::NAME)?.host_tier());
         self.flush_stats();
         let next = match self.drafted.as_mut() {
-            Some(d) => d.prompt_call(&mut self.s, ids, CallEnd::Argmax)?,
-            None => <F::Body as Prompt>::prompt(self.s.model_mut(), ids)?,
+            Some(d) => d.prompt_call(&mut self.s, ids, end)?,
+            None => call_token(
+                end,
+                <F::Body as Prompt>::prompt_call(self.s.model_mut(), ids, end)?,
+            )?,
         };
         self.s
             .card_check(model::placement::card_made::CardPhase::FirstPrompt)?;
@@ -1220,6 +1233,14 @@ impl<F: Family> Seat for Hybrid<F> {
         self.print_host_yields()?;
         self.rebase_stats()?;
         Ok(next)
+    }
+
+    /// A prompt's last call with its last id the call's last row where the body folds it
+    /// ([`Prompt::closes`]), the target's row read after it; else the call less that id and its
+    /// step ([`prefill_closing`]).
+    fn prefill_next(&mut self, ids: &[u32], row: Option<&mut [f32]>) -> Result<u32, GateError> {
+        let closes = <F::Body as Prompt>::closes(self.s.model(), ids.len())?;
+        prefill_closing(self, ids, row, closes)
     }
 
     /// The resident encoder's media description ([`vision_seat::Resident::media`]); `None`

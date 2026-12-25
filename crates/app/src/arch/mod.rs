@@ -22,6 +22,7 @@ use gguf::Split;
 use model::arch::kv_quant::KvPair;
 use model::arch::place_hybrid::{PlanInputs, RoomPages};
 use model::placement::{Machine, Plan, PlanLevers};
+use runtime::prompt::CallEnd;
 use runtime::seqstate::Kept;
 
 use crate::{Keep, Open, Prompt};
@@ -244,6 +245,23 @@ pub trait Batch: ChainBody + Rollback + Sized {
         })
     }
 
+    /// [`Prompt::prompt_call`] of the body: the default is [`Batch::prompt`], its head run whatever
+    /// the end.
+    fn prompt_call(
+        m: &mut GpuModel<Self>,
+        ids: &[u32],
+        end: CallEnd,
+    ) -> Result<Option<u32>, GpuError> {
+        let _ = end;
+        Self::prompt(m, ids).map(Some)
+    }
+
+    /// [`Prompt::closes`] of the body: the default is false.
+    fn closes(m: &GpuModel<Self>, n: usize) -> Result<bool, GpuError> {
+        let _ = (m, n);
+        Ok(false)
+    }
+
     /// The positions a cut to `n` keeps: every held position, for a body
     /// whose stores are per position.
     fn keepable(m: &GpuModel<Self>, n: u32) -> u32 {
@@ -324,6 +342,20 @@ impl<B: Batch> Prompt for B {
     /// [`Batch::prompt`].
     fn prompt(m: &mut GpuModel<B>, ids: &[u32]) -> Result<u32, GpuError> {
         B::prompt(m, ids)
+    }
+
+    /// [`Batch::prompt_call`].
+    fn prompt_call(
+        m: &mut GpuModel<B>,
+        ids: &[u32],
+        end: CallEnd,
+    ) -> Result<Option<u32>, GpuError> {
+        B::prompt_call(m, ids, end)
+    }
+
+    /// [`Batch::closes`].
+    fn closes(m: &GpuModel<B>, n: usize) -> Result<bool, GpuError> {
+        B::closes(m, n)
     }
 }
 

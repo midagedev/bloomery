@@ -48,9 +48,9 @@ pub use registry::{
     MTP_WINDOWS, NEED_HOOK, NODE_LEND, NVTIER_BYTES, NVTIER_EVICT, NVTIER_MEM, NVTIER_READ,
     OVERLAP, PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_BULK, PREFILL_BULK_DEFAULT,
     PREFILL_BULK_MAX, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP, PREFILL_GROUP_DEFAULT,
-    PREFILL_GROUP_MAX, PROMPT_ATTENTION, PROMPT_ATTENTION_UNSET, QWEN3_KV, QWEN38_EXPERTS,
-    QWEN38_NARROW, R8, RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS, THREADS, TIER_LINK,
-    TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
+    PREFILL_GROUP_MAX, PROMPT_ATTENTION, PROMPT_ATTENTION_UNSET, PROMPT_LAST, PROMPT_LAST_UNSET,
+    QWEN3_KV, QWEN38_EXPERTS, QWEN38_NARROW, R8, RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS,
+    THREADS, TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
 };
 
 /// The trunk (layers, hidden width) whose DFlash 2 loads take the BF16 arm with
@@ -1369,9 +1369,9 @@ pub(crate) enum Scope<'a> {
     /// Whether captured kernels are set up early ([`overlap`]), read where the
     /// first graph is captured, below every binary's `main`.
     Overlap,
-    /// How a Hy4 prompt chunk's attention runs ([`prompt_attention`]), read
+    /// How a Hy4 prompt pass runs ([`prompt_attention`], [`prompt_last`]), read
     /// where the pass's shape is picked, below every binary's `main`.
-    PromptAttention,
+    PromptPass,
     /// Whether the residency machine lends the experts homed on a tier
     /// ([`node_lend`]), read where a placed load builds the machine, below
     /// every binary's `main`.
@@ -1428,7 +1428,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
     let pump = |name: &str| name == LINK_PUMP;
     let words = |name: &str| name == WORD_OPS;
     let early = |name: &str| name == OVERLAP;
-    let attention = |name: &str| name == PROMPT_ATTENTION;
+    let prompt = |name: &str| name == PROMPT_ATTENTION || name == PROMPT_LAST;
     let lend = |name: &str| name == NODE_LEND;
     let hook = |name: &str| name == NEED_HOOK;
     let margin = |name: &str| name == CARD_MARGIN;
@@ -1444,7 +1444,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
                     || pump(row.name)
                     || words(row.name)
                     || early(row.name)
-                    || attention(row.name)
+                    || prompt(row.name)
                     || lend(row.name)
                     || hook(row.name)
                     || margin(row.name)
@@ -1467,7 +1467,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
             }
             (Site::Parsed { .. }, Scope::WordOps) if words(row.name) => true,
             (Site::Parsed { .. }, Scope::Overlap) if early(row.name) => true,
-            (Site::Parsed { .. }, Scope::PromptAttention) if attention(row.name) => true,
+            (Site::Parsed { .. }, Scope::PromptPass) if prompt(row.name) => true,
             (Site::Parsed { .. }, Scope::NodeLend) if lend(row.name) => true,
             (Site::Parsed { .. }, Scope::CardBudget)
                 if row.name == CARD_BUDGET || margin(row.name) =>
@@ -4846,7 +4846,7 @@ impl PromptAttention {
 /// set. Nothing else.
 pub fn prompt_attention() -> Result<PromptAttention, LeverError> {
     let env = process_env();
-    Ok(prompt_attention_of(&read(&env, Scope::PromptAttention)?))
+    Ok(prompt_attention_of(&read(&env, Scope::PromptPass)?))
 }
 
 /// [`prompt_attention`] of a reading that holds the row.
@@ -4860,6 +4860,48 @@ fn prompt_attention_of(levers: &Levers) -> PromptAttention {
         "segments" => PromptAttention::Segments,
         "rows" => PromptAttention::Rows,
         w => panic!("{PROMPT_ATTENTION} holds {w:?}, which its row does not list"),
+    }
+}
+
+/// Where a Hy4 prompt's last id runs ([`PROMPT_LAST`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptLast {
+    /// `pass`: the last row of the prompt pass.
+    Pass,
+    /// `step`: a decode step after the pass.
+    Step,
+}
+
+impl PromptLast {
+    /// The lever's word.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            PromptLast::Pass => "pass",
+            PromptLast::Step => "step",
+        }
+    }
+}
+
+/// `BLOOMERY_PROMPT_LAST` from the process environment ([`PROMPT_LAST`]),
+/// parsed as [`at_main`] parses it, and refused when it is set to a value its
+/// kind does not take and when a retired name is set. Nothing else.
+pub fn prompt_last() -> Result<PromptLast, LeverError> {
+    let env = process_env();
+    Ok(prompt_last_of(&read(&env, Scope::PromptPass)?))
+}
+
+/// [`prompt_last`] of a reading that holds the row.
+fn prompt_last_of(levers: &Levers) -> PromptLast {
+    let word = match &levers.entry(PROMPT_LAST).value {
+        None => PROMPT_LAST_UNSET,
+        Some(Value::Word(w)) => w,
+        v => panic!("{PROMPT_LAST} holds {v:?}, not a word"),
+    };
+    match word {
+        "pass" => PromptLast::Pass,
+        "step" => PromptLast::Step,
+        w => panic!("{PROMPT_LAST} holds {w:?}, which its row does not list"),
     }
 }
 

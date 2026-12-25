@@ -955,7 +955,8 @@ fn live_slot_resumes_at_the_reply(
 /// positions the cut takes back wrap every ring of the state, the second
 /// prompt extends the first, leaves its reply at the first id and keeps its
 /// call's end (the prompt but its last id, which the server steps), and the
-/// same second prompt on the cache-off run answers the same ids; the shorter
+/// same second prompt on the cache-off run answers the same ids. Asked again at
+/// once, it keeps every id but its last and answers the same ids; the shorter
 /// third prompt
 /// is asked after it, keeps no more than it shares (no checkpoint stands at
 /// or below the shared prefix, so the model starts over) and answers the ids
@@ -1051,8 +1052,31 @@ fn live_slot_keeps_the_prefix(
     }
     let second = asked(url, dir, "prefix_extended", (&ids2, after), true)?;
     let counted = second.whole == ids2.len() as u64;
-    // The server runs a prompt's last id as a step of its own (`Engine::prefill_next`), so a
-    // prompt call ends, and a checkpoint stands, one id short of the prompt.
+    // The same prompt again: every id but the last is kept, and the last one alone gives the row it
+    // gave as the call's last.
+    let repeated = if matches!(c.cut, Cut::Checkpoint) {
+        let again = asked(url, dir, "prefix_repeated", (&ids2, after), true)?;
+        let (kept, same) = (
+            again.cache_n + 1 == ids2.len() as u64,
+            again.tokens == second.tokens,
+        );
+        println!(
+            "prefix repeated: kept {} of {} (want all but the last: {kept}); the same ids as the \
+             first time: {same}{}",
+            again.cache_n,
+            ids2.len(),
+            if lever == "off" {
+                ""
+            } else {
+                " (not held: the residency lever is on)"
+            }
+        );
+        kept && (same || lever != "off")
+    } else {
+        true
+    };
+    // The server runs a prompt's last id as a step of its own, or in the call with the call's end
+    // mark before it (`Engine::prefill_next`): a checkpoint stands one id short of the prompt.
     let least = if checkpointed {
         n1.saturating_sub(1)
     } else {
@@ -1067,7 +1091,7 @@ fn live_slot_keeps_the_prefix(
         if kept { "holds" } else { "FAIL" },
         counted
     );
-    let mut holds = counted && wrapped && (matches!(c.cut, Cut::WhereItStands) || kept);
+    let mut holds = counted && wrapped && repeated && (matches!(c.cut, Cut::WhereItStands) || kept);
     match c.cut {
         Cut::EveryPosition => {
             let p3 = format!("{PREFIX_TEXT} {Q3}");

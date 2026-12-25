@@ -76,6 +76,9 @@ pub const OVERLAP: &str = "BLOOMERY_OVERLAP";
 pub const PROMPT_ATTENTION: &str = "BLOOMERY_PROMPT_ATTENTION";
 /// The word an unset [`PROMPT_ATTENTION`] stands for.
 pub const PROMPT_ATTENTION_UNSET: &str = "rows";
+pub const PROMPT_LAST: &str = "BLOOMERY_PROMPT_LAST";
+/// The word an unset [`PROMPT_LAST`] stands for.
+pub const PROMPT_LAST_UNSET: &str = "pass";
 pub const SCREEN: &str = "BLOOMERY_SCREEN";
 pub const SCHEMAJUMP: &str = "BLOOMERY_SCHEMAJUMP";
 pub const PREPARE_Q8: &str = "BLOOMERY_PREPARE_Q8";
@@ -833,6 +836,21 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               logits differ by rounding and a greedy token may. `docs/serving.md` gives what each costs. The decode \
               step, a draft's verify and every other family take no part. The pass's plan counts the buffers of the \
               word that runs. Read where the pass's shape is picked.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: PROMPT_LAST,
+        class: Class::A,
+        kind: Kind::Words(&["pass", "step"]),
+        default: Unset::Is(PROMPT_LAST_UNSET),
+        doc: "Where the last id of a Hy4 prompt runs. `pass` makes it the last row of the prompt pass, which saves \
+              one decode step a request. `step` runs it as a decode step after the pass. The pass's kernels round \
+              otherwise than the step's, so the logits differ by rounding and a greedy token may. A later request \
+              keeps the same ids of the prompt under both words. `docs/serving.md` gives what each costs. Read where \
+              the pass's shape is picked.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,
