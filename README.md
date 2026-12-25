@@ -14,11 +14,11 @@
   <b>English</b> · <a href="README.ko.md">한국어</a>
   &nbsp;|&nbsp;
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#status-0415">Benchmarks</a> ·
+  <a href="#status-0416">Benchmarks</a> ·
   <a href="#models">Models</a> ·
   <a href="#install">Install</a> ·
   <a href="#docs">Docs</a> ·
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.15">v0.4.15</a>
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.16">v0.4.16</a>
 </p>
 
 ---
@@ -73,16 +73,16 @@ bloomery-serve --recommend --json
 
 ---
 
-## Status (0.4.15)
+## Status (0.4.16)
 
-**What's new in [v0.4.15](https://github.com/midagedev/bloomery/releases/tag/v0.4.15)** (RTX 5090, 600 W; every pair from one lease):
+**What's new in [v0.4.16](https://github.com/midagedev/bloomery/releases/tag/v0.4.16)** (RTX 5090, 600 W; every pair from one lease):
 - **New models:** Hy4.1-flash (`--model hy4`) and NemoChonk-Flash 422B (`--model mistral5`), each on one RTX 5090 and system memory. NemoChonk-Flash writes 54 % faster than `llama.cpp` in conversation.
 - **DeepSeek-V4.1-Flash** writes **36 % faster** after a long prompt. An expert that is already on the card wins a near tie; [the exact choice is one setting away](docs/serving.md).
 - **Muse Glimmer 1.5** reads prompts **29 % faster**.
 - **Mistral 5 Nano** writes **4 to 13 % faster** with its draft.
 - **Qwen4-35B-A3B** writes **3 to 8 % faster** with DFlash 2.
 
-Every number, with its conditions: [release notes](https://github.com/midagedev/bloomery/releases/tag/v0.4.15) · [`docs/numbers.md`](docs/numbers.md).
+Every number, with its conditions: [release notes](https://github.com/midagedev/bloomery/releases/tag/v0.4.16) · [`docs/numbers.md`](docs/numbers.md).
 
 ### Headline Benchmarks
 
@@ -166,7 +166,7 @@ bloomery-quantize --help   # see docs/quantize.md
 
 ## Install
 
-Prebuilt archives are on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.15](https://github.com/midagedev/bloomery/releases/tag/v0.4.15)). Build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+Prebuilt archives are on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.16](https://github.com/midagedev/bloomery/releases/tag/v0.4.16)). Build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | Platform | Requirements | Recommended | Guide |
 |---|---|---|---|
@@ -184,7 +184,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # Plain tarball (RTX 50 / Blackwell users should pick the sm120a archive)
-tar -xzf bloomery-0.4.15-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.15-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.16-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.16-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 

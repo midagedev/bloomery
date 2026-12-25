@@ -14,11 +14,11 @@
   <a href="README.md">English</a> · <b>한국어</b>
   &nbsp;|&nbsp;
   <a href="#빠른-시작">빠른 시작</a> ·
-  <a href="#현황-및-벤치마크-0415">벤치마크</a> ·
+  <a href="#현황-및-벤치마크-0416">벤치마크</a> ·
   <a href="#지원-모델">지원 모델</a> ·
   <a href="#설치">설치</a> ·
   <a href="#문서">문서</a> ·
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.15">v0.4.15</a>
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.16">v0.4.16</a>
 </p>
 
 ---
@@ -73,16 +73,16 @@ bloomery-serve --recommend --json
 
 ---
 
-## 현황 및 벤치마크 (0.4.15)
+## 현황 및 벤치마크 (0.4.16)
 
-**[v0.4.15](https://github.com/midagedev/bloomery/releases/tag/v0.4.15) 주요 변경** (RTX 5090, 600 W. 전후 비교는 같은 조건에서 연달아 잰 값입니다):
+**[v0.4.16](https://github.com/midagedev/bloomery/releases/tag/v0.4.16) 주요 변경** (RTX 5090, 600 W. 전후 비교는 같은 조건에서 연달아 잰 값입니다):
 - **새 모델:** Hy4.1-flash(`--model hy4`)와 NemoChonk-Flash 422B(`--model mistral5`)가 RTX 5090 한 장과 시스템 메모리에서 돌아갑니다. NemoChonk-Flash의 대화 속도는 `llama.cpp`보다 54 % 빠릅니다.
 - **DeepSeek-V4.1-Flash**가 긴 프롬프트 뒤에 **36 % 빨리** 씁니다. 점수가 거의 같은 expert끼리는 이미 카드에 있는 쪽을 고르며, [정확한 선택은 설정 하나로 되돌립니다](docs/serving.md).
 - **Muse Glimmer 1.5**가 프롬프트를 **29 % 빨리** 읽습니다.
 - **Mistral 5 Nano**가 드래프트를 켜고 **4–13 % 빨리** 씁니다.
 - **Qwen4-35B-A3B**가 DFlash 2와 함께 **3–8 % 빨리** 씁니다.
 
-모든 수치와 측정 조건: [릴리스 노트](https://github.com/midagedev/bloomery/releases/tag/v0.4.15) · [`docs/numbers.md`](docs/numbers.md).
+모든 수치와 측정 조건: [릴리스 노트](https://github.com/midagedev/bloomery/releases/tag/v0.4.16) · [`docs/numbers.md`](docs/numbers.md).
 
 ### 대표 벤치마크
 
@@ -166,7 +166,7 @@ bloomery-quantize --help   # docs/quantize.md 참고
 
 ## 설치
 
-미리 빌드된 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.15](https://github.com/midagedev/bloomery/releases/tag/v0.4.15))에 있습니다. 소스 빌드: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+미리 빌드된 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.16](https://github.com/midagedev/bloomery/releases/tag/v0.4.16))에 있습니다. 소스 빌드: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | 플랫폼 | 요구 사양 | 권장 설치 | 가이드 |
 |---|---|---|---|
@@ -184,7 +184,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # 타르볼 직접 설치 (RTX 50 / Blackwell 카드는 sm120a 아카이브 권장)
-tar -xzf bloomery-0.4.15-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.15-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.16-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.16-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
