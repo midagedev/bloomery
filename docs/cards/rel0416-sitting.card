@@ -1,0 +1,13 @@
+# 0.4.16's release sitting on the shipped sm_120a archive's bloomery-serve: the core models' README rows on one RTX 5090 32 GB with nothing set, D = 512 and 4096 (16384 on V4.1), two rounds, the
+# first-request checks with toktape's tapes. No change of 0.4.16 aims at these models: the sitting looks for a loss from the shared code it moved (the K/V rooms, the latent rows, the bulk prompt's owner).
+# The term is V4.1's prompt at 16,384 ids, the one core row that runs the bulk owner this release changed: 1,457 tok/s in 0.4.15's sitting, 1,270 to 1,614 over four rows. A row more than 3 % under its README row is read before the tag.
+kind: baseline
+question: does the 0.4.16 archive, started with nothing set, read V4.1-Flash-1214's 16,384-id prompt as fast as 0.4.15's 1,457 tok/s?
+term: pp tok/s @ 16384 ids, bloomery-serve at the serving defaults, RTX 5090 32 GB
+unit: tok/s
+predict: 1270..1620
+condition: one lease, the 5090 alone, tools/release/sitting.sh --binary portable on the 0.4.16 sm_120a archive, two rounds, no compiler on the host
+reason: ds41-bulk's gate read the same ids before and after the change, and its kernels' PTX is equal
+decide-in: the README keeps 0.4.15's rows for these cells, which docs/numbers.md confirms with this sitting's
+decide-below: under 1,270: read the row's page faults, then an A/B against the 0.4.15 archive before the tag
+decide-above: over 1,620: read the prompt's length
