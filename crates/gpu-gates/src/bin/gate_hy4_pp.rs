@@ -135,6 +135,10 @@
 //!   of a roomy pool the card may use, no routed expert is on the host; a byte under either it takes
 //!   a narrower unit and still leaves none there. FAIL-first: a pick that does not ask for the whole
 //!   card (`card_whole`) keeps the wide unit on a smaller part of the pool and hosts every expert.
+//! - `last_word_reaches_the_pick`: plans only. The shape the pick returns runs a prompt's last id by the
+//!   word it was given, `pass` or `step`, on a card that holds every routed expert and on one that
+//!   leaves some on the host. FAIL-first: a pick whose narrower shapes keep their own word answers
+//!   `pass` to `step` on the second.
 //!
 //! The prompt sets only supply ids: the vendor's dumps are not read as an oracle here. The fixture
 //! tier only: the released file (124 GB) does not fit one card and this gate opens the whole-card
@@ -1447,6 +1451,59 @@ mod gate {
             card_short.1,
             verdict(ok)
         );
+        let words = last_word_reaches_the_pick((inputs, machine))?;
+        Ok(ok && words)
+    }
+
+    /// Clause `last_word_reaches_the_pick` (the module header): `inputs` and `machine` the fixture's.
+    fn last_word_reaches_the_pick(
+        (inputs, machine): (&PlanInputs, &model::placement::Machine),
+    ) -> Result<bool, GateError> {
+        const CLAUSE: &str = "last_word_reaches_the_pick";
+        if !tier::run_clause(CLAUSE, Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let ctx = usize::try_from(PLACED_CTX)?;
+        let levers = model::placement::PlanLevers::default();
+        // The pick under `last` on a card with memory of its own that may use `usable` bytes of it, and
+        // the experts its plan leaves on the host.
+        let pick = |last: PromptLast, usable: u64| -> Result<(PassShape, u64), GateError> {
+            let mut machine = machine.clone();
+            *machine.unified_mut() = None;
+            machine.cards[0].usable_bytes = usable;
+            let words = (PromptAttention::Segments, last);
+            let picked = hy4_pass::pick_worded(words, inputs, ctx, &machine, &|i, m| {
+                i.plan(m, PLACED_CTX, &levers).map(|_| ())
+            })?
+            .map_err(|no| no.to_string())?;
+            let held = hy4_pass::inputs_for(inputs, ctx, picked.shape)?;
+            let plan = held.plan(&machine, PLACED_CTX, &levers)?;
+            Ok((picked.shape, plan.host.experts))
+        };
+        let whole = machine.cards[0].usable_bytes;
+        // The most bytes at which the pick leaves an expert on the host.
+        let (mut under, mut hi) = (0u64, whole);
+        while hi - under > 1 {
+            let mid = under + (hi - under) / 2;
+            match pick(PromptLast::Pass, mid) {
+                Ok((_, 0)) => hi = mid,
+                _ => under = mid,
+            }
+        }
+        let mut ok = true;
+        for last in [PromptLast::Pass, PromptLast::Step] {
+            for (load, usable, hosts) in [("whole", whole, false), ("hosted", under, true)] {
+                let (shape, hosted) = pick(last, usable)?;
+                let held = shape.last == last && (hosted > 0) == hosts;
+                ok &= held;
+                println!(
+                    "{CLAUSE} word={} load={load} card={usable}B host_experts={hosted} shape=({}) {}",
+                    last.word(),
+                    hy4_pass::shape_name(shape),
+                    verdict(held)
+                );
+            }
+        }
         Ok(ok)
     }
 
