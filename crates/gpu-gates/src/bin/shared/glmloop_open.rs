@@ -11,13 +11,13 @@ use app::arch::glmloop::GlmLoopSession;
 use app::{CardWatch, Loaded, OpenArgs, OpenLog, SessionError};
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::model::StepMode;
+use bloomery_gpu_gates::generate::stage_pages;
 use bloomery_gpu_gates::{GateError, card_bytes, need, record};
 use bloomery_gpu_glmloop::{Body, GlmLoopModel};
 use bloomery_levers::Levers;
 use gguf::Split;
 use model::arch::glm_loop::place::PlanInputs;
 use model::arch::kv_quant::KvPair;
-use model::arch::place_hybrid::RoomPages;
 use model::placement::{Machine, Plan, PlanLevers, workstation};
 
 /// What a tool asks of the open.
@@ -29,6 +29,13 @@ pub struct Ask {
     pub host_only: bool,
     /// End at the plan's lines: nothing is loaded.
     pub plan_only: bool,
+    /// The form the cached latents are stored in.
+    pub kv: KvPair,
+}
+
+/// The value of a tool's `--cache-type-k`, `f16` for none.
+pub fn cache_type(word: Option<&str>) -> Result<KvPair, GateError> {
+    KvPair::from_flags(word, None).map_err(GateError::from)
 }
 
 struct Log {
@@ -88,6 +95,7 @@ pub fn open(path: &Path, levers: &Levers, ask: &Ask) -> Result<Option<GlmLoopSes
     if ask.host_only {
         place.card_experts_cap = Some(0);
     }
+    let pages = stage_pages(card, &place)?;
     let args = OpenArgs {
         place: "glmloop",
         machine: |layers| workstation::plan_on(card, layers),
@@ -99,9 +107,9 @@ pub fn open(path: &Path, levers: &Levers, ask: &Ask) -> Result<Option<GlmLoopSes
             residency: Residency::Off,
             group: 1,
             slots: NonZeroUsize::MIN,
-            pages: RoomPages::default(),
+            pages,
             draft: false,
-            full_kv: KvPair::F16,
+            full_kv: ask.kv,
         },
     };
     let mut log = Log {

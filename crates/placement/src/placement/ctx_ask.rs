@@ -28,7 +28,7 @@ use std::fmt;
 use std::num::NonZeroU64;
 
 use super::workstation::{HostNeed, HostShort};
-use super::{PlacementError, Plan, Role, Violation, per_expert};
+use super::{PlacementError, Plan, Role, Violation};
 
 /// The slots a load serves when `--parallel` is unset.
 pub const DEFAULT_SLOTS: usize = 1;
@@ -248,11 +248,13 @@ impl PlacementError {
                 need: f.floor,
                 room: f.free,
             }),
-            Self::CardExpertsFloor { need, room, .. } => Some(Short {
-                on: Side::Card,
-                need: *need,
-                room: *room,
-            }),
+            Self::CardExpertsFloor { need, room, .. } | Self::CardGrowth { need, room, .. } => {
+                Some(Short {
+                    on: Side::Card,
+                    need: *need,
+                    room: *room,
+                })
+            }
             Self::PoolFloor { need, room, .. } => Some(Short {
                 on: Side::Host,
                 need: *need,
@@ -487,19 +489,9 @@ pub fn card_experts_floor(plan: &Plan<'_>, card: usize, least: u64) -> Result<()
     })?;
     let (mut need, mut room, mut layers) = (0u64, 0u64, 0usize);
     for l in stage.layers.clone() {
-        // One expert of the layer: every routed stack's bytes of it.
-        let mut stacks = model
-            .tensors
-            .iter()
-            .filter(|t| t.role == Role::RoutedExperts && t.layer == Some(l))
-            .peekable();
-        if stacks.peek().is_none() {
+        let Some(per) = super::elastic::slot_bytes(model, l)? else {
             continue;
-        }
-        let mut per = 0u64;
-        for t in stacks {
-            per = per.saturating_add(per_expert(t, model.experts_of(t))?.1);
-        }
+        };
         let want = least.min(model.layer_experts(l));
         let held = plan.n_l.get(l).copied().unwrap_or(0).min(want);
         need = need.saturating_add(want.saturating_mul(per));

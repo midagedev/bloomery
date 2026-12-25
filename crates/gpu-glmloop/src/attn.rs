@@ -21,7 +21,7 @@ use bloomery_gpu::indexer::{IndexerArgs, IndexerKernels, IndexerScratch};
 use bloomery_gpu::model::{Q8_0GemvHeadsArgs, StepKernels};
 use bloomery_gpu::site::{Form, KGemvKernels};
 use bloomery_gpu::weights::Weights;
-use bloomery_gpu::{DeviceTensor, FaultSink, Gpu, GpuError};
+use bloomery_gpu::{DeviceTensor, FaultSink, Gpu, GpuError, RoomTensor};
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::arch::glm_loop::place;
 
@@ -47,15 +47,16 @@ pub(crate) struct Kernels {
     pub(crate) up: Option<HeadUpKernels>,
 }
 
-/// A full layer's index keys, one a context position, and the list its last step picked.
+/// A full layer's index keys, one a context position in a room, and the list its last step picked.
 pub(crate) struct IndexStore {
-    pub keys: DeviceTensor<u16>,
+    pub keys: RoomTensor<u16>,
     pub list: DeviceBuffer<u32>,
 }
 
-/// A stored layer's stores: the first walk's cache rows by position, then the second walk's ring.
+/// A stored layer's stores: the first walk's cache rows by position in a room ([`crate::rooms`]), then
+/// the second walk's ring.
 pub(crate) struct LayerStore {
-    pub latent: DeviceTensor<u16>,
+    pub latent: RoomTensor<u16>,
     pub index: Option<IndexStore>,
 }
 
@@ -405,7 +406,7 @@ impl<'a> Cx<'a> {
         fault: FaultSink,
     ) -> Result<(), GpuError> {
         let sh = &self.sh;
-        self.k.fused.enqueue_kv_norm_rope_append(
+        self.k.fused.enqueue_kv_norm_rope_append_fmt(
             self.gpu.stream(),
             &s.kv_a,
             self.w.f32_buf(STEP, &a.kv_a_norm)?,
@@ -414,10 +415,12 @@ impl<'a> Cx<'a> {
             sh.eps,
             sh.latent,
             sh.rope,
+            1,
             &mut s.kv_s,
             &mut s.kvr,
             cache,
             fault,
+            sh.kv,
         )
     }
 
@@ -511,7 +514,7 @@ impl<'a> Cx<'a> {
         fault: FaultSink,
     ) -> Result<(), GpuError> {
         let (stream, sh) = (self.gpu.stream(), &self.sh);
-        self.k.flash.enqueue_flash_latent_mma_sel(
+        self.k.flash.enqueue_flash_latent_mma_sel_fmt(
             stream,
             FlashSelArgs {
                 q: &s.q_cur,
@@ -530,6 +533,7 @@ impl<'a> Cx<'a> {
                 part_ms: &mut s.part_ms,
                 fault,
             },
+            sh.kv,
         )?;
         self.k.flash.enqueue_flash_merge_sel(
             stream,

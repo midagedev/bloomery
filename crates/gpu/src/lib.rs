@@ -185,8 +185,8 @@ pub use model::{GpuModel, Slots};
 pub use replay_scratch::{POISON, ReplayLeft, ReplayScratch, ReplaySpan, ReplayStep};
 pub use room::elastic::{
     CARD_ROOM_ASK, Elastic, ElasticBody, ElasticStats, FilledBytes, GiveBackState, GivePhases,
-    HELD_NO_QUANTUM, KvGiveback, free_for_card, give_back_at_reset, is_card_oom, settle_to_margin,
-    with_room,
+    HELD_NO_QUANTUM, KvGiveback, free_for_card, give_back, give_back_at_reset, is_card_oom,
+    settle_to_margin, with_room,
 };
 pub use room::host::host_backed;
 pub use room::host_grow::{
@@ -196,6 +196,7 @@ pub use room::kv::{
     CardKeep, FillHeld, FreedBytes, KvBacking, KvBackings, KvRoomBody, RoomTensor, fit_rooms,
     kv_backing, take_fill_first,
 };
+pub use room::kv_stage::{KvStage, stage_pays};
 pub use room::{SharedPages, StackRoom};
 pub use watchdog::Busy as EngineBusy;
 /// The engine over the DeepSeek-V2-Lite chain — what `GpuModel` alone named

@@ -2,8 +2,11 @@
 //! this family's reading. What each layer keeps is read off the description
 //! ([`KvLayout::of_visits`]): a latent row a position on every layer, an index key a position on
 //! each layer that runs an indexer, and on a layer the loop walks twice a short ring of rows behind
-//! the first walk's, in the same tensor. The latent rows are f16, the one form the body appends and
-//! reads, so no load asks for another ([`KvLayout::with_latent_kv`] sizes them in the plan's tests).
+//! the first walk's, in the same tensor, the latent in the form the load asks for
+//! ([`KvLayout::with_cache_kv`]). The body holds them in rooms ([`KvLayout::with_latent_rooms`]): a list
+//! names the rows a step reads, so their pages may live on the host, which a server leaves to the experts
+//! there unless the lever asks ([`PlanInputs::with_kv_host_unset`]): the pages past the plan's floor take
+//! card experts' room.
 //!
 //! The card experts' formats are the common leg's (`Program::GlmLoopBody`'s rule): a layer whose
 //! gate and up are of one type the leg runs and whose down it reads over its 128-value form is a
@@ -22,6 +25,7 @@ use super::hparams::Hparams;
 use super::names as stems;
 use super::spec;
 use super::stream::{bulk_host_bytes, bulk_pass_bytes};
+use crate::arch::kv_quant::{KvPair, KvSideFmt};
 use crate::arch::names::blk;
 use crate::arch::place_hybrid::{self, routed_batch, site_reads};
 use crate::placement::kernels::SiteAct;
@@ -29,6 +33,7 @@ use crate::placement::kernels::attention::Forms;
 use crate::placement::kernels::ffn::{PromptWalk, dense_route_bytes};
 use crate::placement::kernels::heads::{UpProj, k_b, v_b};
 use crate::placement::{ModelTensors, PlacementError};
+use bloomery_levers::KvHost;
 
 pub use place_hybrid::{KvLayout, PlaceError};
 
@@ -41,6 +46,13 @@ const ENGINE: &str = "GLM-5.4";
 /// The rows of a prompt block the reserve is sized for, the host union's columns: the widest launch
 /// a second walk's ring keeps room for beside its window.
 pub const PROMPT_ROWS: usize = crate::moe::UNION_MAX_COLS;
+
+/// The form a server keeps the cached latents in where its flags name none; `q8_0` and `f16` stay
+/// values of `--cache-type-k`.
+pub const LATENT_KV: KvPair = KvPair {
+    k: KvSideFmt::Hq4,
+    v: KvSideFmt::Hq4,
+};
 
 /// Rows one attention launch of the prompt batch reads: the partials' rows, which a unit's rows
 /// walk a sub-block at a time.
@@ -258,8 +270,11 @@ impl PlanInputs {
         let read = spec::read(split)?;
         let reserve =
             prompt_reserve_bytes(&hp, &read.spec, &read.tensors, (PROMPT_ROWS as u64, 1))?;
+        let listed = hp.indexer_top_k as u64;
         Ok(PlanInputs::new(ENGINE, hp, read.tensors, read.spec)?
             .with_position_scratch(index_scores_row_bytes())
+            .with_latent_rooms(listed)
+            .with_kv_host_unset(KvHost::Off)
             .with_prompt_reserve(reserve)
             .with_nvme_tier())
     }
@@ -267,21 +282,21 @@ impl PlanInputs {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU64;
+    use std::num::{NonZeroU64, NonZeroUsize};
 
     use super::super::fixture::header::{
         Mix, file, keys, open, open_in, released, released_llama_cpp, tensors,
     };
     use super::*;
-    use crate::arch::kv_quant::KvSideFmt;
     use crate::arch::names::routed_stacks;
     use crate::arch::place_hybrid::assert_ring_cap;
     use crate::arch::place_hybrid::stream_slot_bytes;
     use crate::arch::synthetic::Ty;
     use crate::placement::kernels::ffn::{WideBlock, WideForms};
     use crate::placement::kernels::{DownAct, DownForms, q8_act_bytes};
-    use crate::placement::workstation::{self, CardSpec, HostRead};
+    use crate::placement::workstation::{self, CardSpec, HostNeed, HostRead};
     use crate::placement::{self, KvBytes, PlanLevers};
+    use bloomery_levers::KvFloor;
 
     const MIB: u64 = 1 << 20;
 
@@ -680,5 +695,199 @@ mod tests {
         let streamed = inputs.clone().with_stream().expect("a ring");
         let plan = streamed.plan(&machine, 8_192, &levers).expect("plans");
         assert!(stream_room_cap(&plan, &streamed) >= 2 * STREAM_HALF_SLOTS * 11_894_784);
+    }
+
+    /// A server with no lever and no flag set offers 262,144 positions at the experts of the plan's floor:
+    /// the pages past it stay on the card and take experts' room as a chat reaches them, fewer in a packed form
+    /// than in f16, whose rows of every position the card does not hold. Mutants: the family's backing left to
+    /// the common server's, the rooms left undeclared.
+    #[test]
+    fn an_unset_server_offers_its_whole_context_at_the_floors_experts() {
+        const WHOLE: u64 = 262_144;
+        let mut inputs = inputs("whole-context", Ty::Iq2Xxs, Ty::Q3K);
+        configure_group(&mut inputs, 8).expect("priced");
+        let machine = workstation::plan_on(CARD, inputs.model.layers);
+        let unset = inputs.resolve_kv(PlanLevers::default(), KvFloor::Unset, None);
+        assert_eq!(
+            (unset.kv_floor_default, unset.kv_host),
+            (Some(8_192), KvHost::Off)
+        );
+        let spill = inputs.resolve_kv(PlanLevers::default(), KvFloor::Unset, Some(KvHost::Spill));
+        assert_eq!(spill.kv_host, KvHost::Spill, "a set word stands");
+        let form = |fmt| {
+            let kv = KvPair { k: fmt, v: fmt };
+            let layout = inputs.kv.clone().with_cache_kv(kv).expect("a form");
+            let mut inputs = inputs.clone();
+            inputs.kv = layout;
+            inputs
+        };
+        let experts = |inputs: &PlanInputs, ctx: u64, floor: KvFloor| -> Option<u64> {
+            let levers = inputs.resolve_kv(PlanLevers::default(), floor, None);
+            let plan = inputs.plan(&machine, ctx, &levers).ok()?;
+            Some(plan.n_l.iter().sum())
+        };
+        let mut deep = Vec::new();
+        for fmt in [KvSideFmt::F16, KvSideFmt::Q8_0, KvSideFmt::Hq4] {
+            let inputs = form(fmt);
+            let short = experts(&inputs, 8_192, KvFloor::Unset).expect("plans");
+            let whole = experts(&inputs, WHOLE, KvFloor::Unset).expect("plans");
+            let filled =
+                [32_768, 65_536, 131_072, WHOLE].map(|n| experts(&inputs, n, KvFloor::At(n)));
+            println!(
+                "{fmt:?}: {short} experts at 8,192 positions; {WHOLE} at the floor: {whole}, filled {filled:?}"
+            );
+            assert!(whole * 100 >= short * 97, "{fmt:?}: {whole} of {short}");
+            assert!(filled.is_sorted_by(|a, b| a > b), "{filled:?}");
+            deep.push(filled[3]);
+        }
+        assert_eq!(deep[0], None, "f16 rows of every position pass the card");
+        assert!(deep.is_sorted_by(|a, b| a < b), "{deep:?}");
+    }
+
+    /// A plan at the floor is served only for a context its rooms reach as a chat grows, counted here from
+    /// the plan's own numbers: a position's bytes past the floor against the card's bytes past its margin and
+    /// one count of slots off all 75 layers, which the layer with the fewest bounds by the word's pinned and
+    /// spare slots, the one that moves and the one the rule keeps. On a free 32 GB card the packed form serves
+    /// 262,144 positions so, q8_0 and f16 fewer; on a card with 28 GB free fewer again, and on a host whose
+    /// room makes the residency pin more. A set context past that, and any past the card's own free bytes
+    /// where the room turned the residency off, is laid out whole at the start. Mutant: the reach judged by
+    /// the whole context's own plan, whose layers give up unequal counts.
+    #[test]
+    fn a_floor_plan_is_served_only_where_its_rooms_reach_the_context() {
+        use crate::placement::Plan;
+        use crate::placement::ctx_ask::{Ask, Cap, Limit, Steps, choose_capped, probe_of};
+        use bloomery_levers::{RESIDENCY_SERVING, ResidencyPick, ResidencyWhy, UnhostedPool};
+        const WHOLE: u64 = 262_144;
+        const SLOT: i128 = 11_894_784;
+        let mut base = inputs("reach", Ty::Iq2Xxs, Ty::Q3K);
+        configure_group(&mut base, 8).expect("priced");
+        let one = NonZeroUsize::MIN;
+        // The word an unset residency settles to on `plan`, at the room the inputs name.
+        let word = |inputs: &PlanInputs, plan: &Plan<'_>| {
+            bloomery_levers::residency_at_plan(
+                UnhostedPool::NotCarried,
+                ResidencyPick {
+                    word: RESIDENCY_SERVING,
+                    why: ResidencyWhy::Place,
+                },
+                plan.n_l.iter().copied(),
+                plan.host.experts,
+                |p| placement::churn::ChurnPool::of(plan, 0, p).map(|pool| pool.bytes),
+                plan.host.headroom_bytes,
+                HostNeed::of(plan, 0).room_left(&inputs.room),
+            )
+            .expect("the pool is counted")
+            .word
+        };
+        let held = CardSpec {
+            free_bytes: Some(28_000_000_000),
+            ..CARD
+        };
+        let count = |plan: &Plan<'_>| plan.n_l.iter().sum::<u64>();
+        let steps = Steps {
+            floor: 4_096,
+            step: 1_024,
+        };
+        let limit = Limit {
+            positions: 1 << 20,
+            source: "context_length",
+        };
+        let (mut offered, mut unreached) = (Vec::new(), Vec::new());
+        // The host's room: ample, short of the pool of the word's own pins, and short of any pool.
+        for (tag, card, room) in [
+            ("free card", CARD, workstation::HOST_USABLE),
+            ("28 GB free", held, workstation::HOST_USABLE),
+            ("more pins", CARD, 222_000_000_000),
+            ("residency off", CARD, 215_000_000_000),
+        ] {
+            let machine = workstation::plan_on(card, base.model.layers);
+            for (fmt, row) in [
+                (KvSideFmt::Hq4, 37_824),
+                (KvSideFmt::Q8_0, 57_792),
+                (KvSideFmt::F16, 95_232),
+            ] {
+                let at = format!("{tag}, {}", fmt.name());
+                let mut inputs = base.clone();
+                inputs.room = (room, HostRead::Given);
+                inputs.kv = (inputs.kv.clone())
+                    .with_cache_kv(KvPair { k: fmt, v: fmt })
+                    .expect("a form");
+                let levers = inputs.resolve_kv(PlanLevers::default(), KvFloor::Unset, None);
+                let runs = |plan: &Plan<'_>| {
+                    let word = word(&inputs, plan);
+                    match tag {
+                        "residency off" => assert_eq!(word, "off", "{at}"),
+                        "more pins" => assert!(!["off", RESIDENCY_SERVING].contains(&word), "{at}"),
+                        _ => assert_eq!(word, RESIDENCY_SERVING, "{at}"),
+                    }
+                    word
+                };
+                let served = |ctx: u64, set: bool| {
+                    let plan = inputs.plan(&machine, ctx, &levers)?;
+                    let word = runs(&plan);
+                    inputs.served(plan, (&levers, one), set, word)
+                };
+                // What a floor plan's rooms ask past what the card finds for them.
+                let past = |plan: &Plan<'_>| {
+                    let floor = plan.kv_floor.expect("a floor plan");
+                    let asks = i128::from(row * (plan.ctx_max - floor));
+                    let fewest = *plan.n_l[3..].iter().min().expect("75 layers");
+                    let kept = bloomery_levers::residency_word_least_fewest(runs(plan));
+                    let slots = kept.map_or(0, |kept| fewest.saturating_sub(kept + 1));
+                    let margin = i128::from(plan.machine.cards[0].margin_bytes);
+                    let free = (plan.cards[0].headroom_bytes - margin).max(0);
+                    asks - free - i128::from(slots) * 75 * SLOT
+                };
+                let cap = Some(Cap { bar: WHOLE });
+                let unset = choose_capped(Ask::Default, 1, limit, steps, cap, |ctx| {
+                    probe_of(served(ctx, false))
+                })
+                .unwrap_or_else(|e| panic!("{at}: {e}"));
+                let floored = unset.plan.kv_floor.is_some();
+                println!(
+                    "{at}: unset {} positions, {} experts, at the floor {floored}",
+                    unset.slot_ctx,
+                    count(&unset.plan)
+                );
+                assert!(floored || tag == "residency off", "{at}");
+                if floored && past(&unset.plan) > 0 {
+                    unreached.push(format!("{at}: unset {}", unset.slot_ctx));
+                }
+                offered.push(unset.slot_ctx);
+                for ctx in [32_768, 65_536, 131_072, 196_608, WHOLE] {
+                    match served(ctx, true) {
+                        Ok(plan) if plan.kv_floor.is_some() => {
+                            if past(&plan) > 0 {
+                                unreached.push(format!("{at}: set {ctx}"));
+                            }
+                        }
+                        Ok(plan) => {
+                            println!("{at}: {ctx} laid out whole, {} experts", count(&plan));
+                            assert!(plan.violations().is_empty(), "{at}: {ctx}");
+                            assert!(!floored || ctx > unset.slot_ctx, "{at}: {ctx}");
+                        }
+                        Err(e) => {
+                            println!("{at}: {ctx}: {e}");
+                            let whole = inputs.plan(&machine, ctx, &levers.whole());
+                            assert!(whole.is_err(), "{at}: {ctx} fits beside the trunk");
+                            assert_ne!(fmt, KvSideFmt::Hq4, "{at}: {ctx}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            unreached.is_empty(),
+            "past what the card finds: {unreached:#?}"
+        );
+        assert_eq!(offered[0], WHOLE, "the packed form on a free card");
+        assert!(offered[..3].is_sorted_by(|a, b| a > b), "{offered:?}");
+        assert!(offered[1] > 131_072, "{offered:?}");
+        for less in [&offered[3..6], &offered[6..9]] {
+            assert!(
+                offered[..3].iter().zip(less).all(|(a, b)| b < a),
+                "{offered:?}"
+            );
+        }
     }
 }

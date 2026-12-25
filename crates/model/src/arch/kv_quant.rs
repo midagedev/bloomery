@@ -377,6 +377,44 @@ pub fn fwht_512_host(x: &[f32; 512]) -> [f32; 512] {
     fwht_host_impl::<512, 16>(x, &RADEMACHER_SIGN_BITS_512, INV_SQRT_512)
 }
 
+/// Host reference of a packed 512-value latent row in `fmt` ([`KvSideFmt::packed_row_u16s`]
+/// values): what the device's reader stages, in f32 ahead of its rounding to f16. `None` for a row
+/// of another length.
+#[must_use]
+pub fn unpack_latent_512_host(fmt: KvSideFmt, row: &[u16]) -> Option<[f32; 512]> {
+    if fmt.packed_row_u16s(512) != Some(row.len()) {
+        return None;
+    }
+    let half = |at: usize| gguf::quant::half_to_f32(row[at]);
+    let nibble = |i: usize| f32::from((row[i / 4] >> (4 * (i % 4))) & 15);
+    let mut x = [0.0f32; 512];
+    for (i, v) in x.iter_mut().enumerate() {
+        let (block, e) = (i / KV_QUANT_BLOCK, i % KV_QUANT_BLOCK);
+        *v = match fmt {
+            KvSideFmt::F16 => half(i),
+            KvSideFmt::Q8_0 => {
+                let code = (row[i / 2] >> (8 * (i % 2))) as u8 as i8;
+                f32::from(code) * half(256 + block)
+            }
+            KvSideFmt::Hq4 => (nibble(i) - 7.5) * half(128 + block),
+            KvSideFmt::Hq4_1 => {
+                let at = 128 + 2 * block;
+                nibble(i).mul_add(half(at), half(at + 1))
+            }
+            KvSideFmt::Hq3 => {
+                let low = (row[6 * block + e / 8] >> (2 * (e % 8))) & 3;
+                let high = (row[6 * block + 4 + e / 16] >> (e % 16)) & 1;
+                (f32::from(low | (high << 2)) - 3.5) * half(96 + block)
+            }
+        };
+    }
+    Some(if fmt.is_rotated() {
+        fwht_512_host(&x)
+    } else {
+        x
+    })
+}
+
 fn fwht_host_impl<const N: usize, const W: usize>(
     x: &[f32; N],
     bits: &[u32; W],
@@ -473,6 +511,49 @@ mod tests {
         assert!(err.contains("hq4"), "{err}");
         let err = KvPair::from_flags(Some("q8_0"), Some("q2_0")).unwrap_err();
         assert!(err.contains("--cache-type-v takes"), "{err}");
+    }
+
+    /// A row of one code everywhere unpacks to that code's value at its block's step, and a row of
+    /// another format's length to nothing. The rotated formats read back through the transform,
+    /// which is its own inverse.
+    #[test]
+    fn a_packed_latent_row_unpacks_by_its_own_layout() {
+        // Steps of 0.5 and, for hq4_1, a floor of -1.
+        let (step, floor) = (0x3800u16, 0xbc00u16);
+        let row = |code: &[u16], codes: usize, scale: &[u16]| -> Vec<u16> {
+            let codes = code.iter().copied().cycle().take(codes);
+            codes.chain((0..16).flat_map(|_| scale.to_vec())).collect()
+        };
+        for (fmt, packed, want) in [
+            (KvSideFmt::Q8_0, row(&[0xfd03], 256, &[step]), [1.5, -1.5]),
+            (KvSideFmt::Hq4, row(&[0x9696], 128, &[step]), [-0.75, 0.75]),
+            (
+                KvSideFmt::Hq4_1,
+                row(&[0x3131], 128, &[step, floor]),
+                [-0.5, 0.5],
+            ),
+            // The codes 1 and 6: low bits 1 and 2, high bits 0 and 1.
+            (
+                KvSideFmt::Hq3,
+                row(
+                    &[0x9999, 0x9999, 0x9999, 0x9999, 0xaaaa, 0xaaaa],
+                    96,
+                    &[step],
+                ),
+                [-1.25, 1.25],
+            ),
+        ] {
+            let got = unpack_latent_512_host(fmt, &packed).expect("a whole row");
+            let got = if fmt.is_rotated() {
+                fwht_512_host(&got)
+            } else {
+                got
+            };
+            for (i, v) in got.iter().enumerate() {
+                assert!((v - want[i % 2]).abs() < 1e-5, "{fmt} value {i}: {v}");
+            }
+            assert_eq!(unpack_latent_512_host(fmt, &packed[1..]), None, "{fmt}");
+        }
     }
 
     #[test]

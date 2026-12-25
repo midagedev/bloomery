@@ -37,6 +37,7 @@ use crate::arch::kv_quant::{KvPair, KvSideFmt};
 use crate::arch::{coverage, names};
 use crate::placement::accepts::{leg_down_forms, program_of, routed_rule};
 use crate::placement::ctx_ask::{PlanRefusal, Short, Side};
+use crate::placement::elastic;
 use crate::placement::kernels::ffn::{RoutedBatch, WideBlock, WideForms};
 use crate::placement::workstation::{self, HostNeed, HostRead, TierLegScratch};
 use crate::placement::{
@@ -51,6 +52,12 @@ const _: () = assert!(stores::PROMPT_BATCH == crate::moe::UNION_MAX_COLS as u64)
 /// [`KvLayout::rel_bias_rooms`] declares them a visit and a body builds them: the K plane, then
 /// the V plane.
 pub const REL_BIAS_ROOMS: [&str; 2] = ["rel_k", "rel_v"];
+
+/// The names of a latent layer's room buffers ([`KvLayout::with_latent_rooms`]): its cached rows, the
+/// index keys its indexer writes, and the ring a loop's later passes write behind the rows.
+pub const LATENT_ROOM: &str = "latent rows";
+pub const INDEX_ROOM: &str = "index keys";
+pub const LATENT_RING: &str = "latent ring";
 
 /// The columns a GEMM tile holds (the route's tile table) and the values a 32-value form's step
 /// covers, as the prompt batches' wide forms and routes are sized by them; a body holds each equal
@@ -510,6 +517,9 @@ pub struct PlanInputs<H> {
     /// backs its rows by: set, the plan counts the rooms' page rounding and the device's spare
     /// page on card 0 ([`room_padding`]) beside the stores; `None`, it counts neither.
     pub room_page: Option<u64>,
+    /// The rooms' backing an unset `BLOOMERY_KV_HOST` names on a server of this family
+    /// ([`PlanInputs::with_kv_host_unset`]); `None`, the common server's.
+    kv_host_unset: Option<KvHost>,
 }
 
 /// The pages a binary reads once from the stage card for a plan under the K/V levers: what the run
@@ -665,6 +675,7 @@ impl<H> PlanInputs<H> {
             engine,
             kv_host_page: None,
             room_page: None,
+            kv_host_unset: None,
         })
     }
 
@@ -678,6 +689,16 @@ impl<H> PlanInputs<H> {
         }
     }
 
+    /// `self` for a family whose server backs its rooms as `host` says where `BLOOMERY_KV_HOST` is unset
+    /// ([`PlanInputs::kv_default`]).
+    #[must_use]
+    pub fn with_kv_host_unset(self, host: KvHost) -> PlanInputs<H> {
+        PlanInputs {
+            kv_host_unset: Some(host),
+            ..self
+        }
+    }
+
     /// `self` taking the pages `pages` holds where `self` has none, so inputs read again from the
     /// headers plan as the run's inputs did.
     pub fn set_room_pages(&mut self, pages: RoomPages) {
@@ -688,6 +709,12 @@ impl<H> PlanInputs<H> {
     /// `self` with full-attention GQA layers priced for `kv` (sliding-window layers remain FP16).
     pub fn with_full_kv(mut self, kv: KvPair) -> Result<PlanInputs<H>, PlacementError> {
         self.kv = self.kv.with_full_kv(kv)?;
+        Ok(self)
+    }
+
+    /// `self` with the caches in the format a server's flags name ([`KvLayout::with_cache_kv`]).
+    pub fn with_cache_kv(mut self, kv: KvPair) -> Result<PlanInputs<H>, PlacementError> {
+        self.kv = self.kv.with_cache_kv(kv)?;
         Ok(self)
     }
 
@@ -801,6 +828,16 @@ impl<H> PlanInputs<H> {
     pub fn with_rooms(self, rooms: PosLayout) -> PlanInputs<H> {
         PlanInputs {
             kv: self.kv.with_rooms(rooms),
+            ..self
+        }
+    }
+
+    /// `self` for a body that holds its latent layers' rows and index keys in rooms, `rows` of a
+    /// layer's rows read a step ([`KvLayout::with_latent_rooms`]).
+    #[must_use]
+    pub fn with_latent_rooms(self, rows: u64) -> PlanInputs<H> {
+        PlanInputs {
+            kv: self.kv.with_latent_rooms(rows),
             ..self
         }
     }
@@ -940,7 +977,8 @@ impl<H> PlanInputs<H> {
             (KvHost::Off, _) | (_, None) => None,
             _ => Some(self.kv_host_page_of()?),
         };
-        let kv = RoomPadded::new(&kv, machine, self.padded_pages(), levers.kv_host);
+        let kv = RoomPadded::new(&kv, machine, self.padded_pages(), levers.kv_host)
+            .with_stage_copy(&self.kv);
         let mut plan = placement::plan_routed_reserving(
             &self.model,
             machine,
@@ -1029,6 +1067,66 @@ impl<H> PlanInputs<H> {
         Ok(plan)
     }
 
+    /// Whether `plan` stands at a floor whose rooms have only the card to grow on: a family whose server
+    /// keeps them there ([`PlanInputs::with_kv_host_unset`]), with no host backing set.
+    #[must_use]
+    pub fn grows_on_card(&self, plan: &Plan<'_>) -> bool {
+        self.kv_host_unset == Some(KvHost::Off)
+            && plan.kv_host == KvHost::Off
+            && plan.kv_floor.is_some()
+    }
+
+    /// Whether a load of `plan` under the residency `word` reaches the context it was planned for
+    /// ([`elastic::grows`]), asked where its rooms have only the card ([`PlanInputs::grows_on_card`]): past
+    /// the floor they take experts' bytes, which the plan alone does not promise.
+    ///
+    /// # Errors
+    /// [`PlacementError::CardGrowth`] where it does not.
+    pub fn grows(
+        &self,
+        plan: &Plan<'_>,
+        slots: NonZeroUsize,
+        word: &str,
+    ) -> Result<(), PlacementError> {
+        if !self.grows_on_card(plan) {
+            return Ok(());
+        }
+        let kv = self.seq_terms().slots_of(slots.get() as u64);
+        let kv = RoomPadded::new(&kv, plan.machine, self.padded_pages(), plan.kv_host);
+        for card in 0..plan.machine.cards.len() {
+            let whole = plan.stores_counted_at(card, &kv, plan.ctx_max);
+            let held = plan.stores_counted(card, &kv);
+            let past = whole.unwrap_or(0).saturating_sub(held.unwrap_or(0));
+            elastic::grows(plan, card, past, word)?;
+        }
+        Ok(())
+    }
+
+    /// The plan a server loads where `levers` gave it `plan`: `plan` itself where the load reaches its
+    /// context under the residency `word` ([`PlanInputs::grows`]); else the same context laid out whole at
+    /// the start ([`PlanLevers::whole`]), where the user `set` it or the load runs no machine that could
+    /// free a byte later.
+    ///
+    /// # Errors
+    /// [`PlacementError::CardGrowth`] for a context nobody set under a machine that runs, which a server
+    /// then fits under it, and the whole plan's own refusal.
+    pub fn served<'a>(
+        &'a self,
+        plan: Plan<'a>,
+        (levers, slots): (&PlanLevers, NonZeroUsize),
+        set: bool,
+        word: &str,
+    ) -> Result<Plan<'a>, PlaceError> {
+        let Err(short) = self.grows(&plan, slots, word) else {
+            return Ok(plan);
+        };
+        let runs = bloomery_levers::residency_word_least_fewest(word).is_some();
+        if runs && !set {
+            return Err(short.into());
+        }
+        self.plan_with_slots(plan.machine, plan.ctx_max, &levers.whole(), slots)
+    }
+
     /// The by-position buffers the body holds in rooms, `None` for a layout that declares none
     /// ([`KvBytes::rooms`]).
     #[must_use]
@@ -1037,10 +1135,15 @@ impl<H> PlanInputs<H> {
     }
 
     /// What a server takes for the K/V levers it leaves unset ([`KvDefault::of`]): the common
-    /// server default where the body holds its stores in rooms, none where it declares none.
+    /// server default where the body holds its stores in rooms, its backing the family's own where it
+    /// names one ([`PlanInputs::with_kv_host_unset`]), none where it declares none.
     #[must_use]
     pub fn kv_default(&self) -> Option<KvDefault> {
-        KvDefault::of(&self.kv)
+        let common = KvDefault::of(&self.kv)?;
+        Some(KvDefault {
+            host: self.kv_host_unset.unwrap_or(common.host),
+            ..common
+        })
     }
 
     /// The placement's levers of a binary's one parse for a server of this file
@@ -1136,6 +1239,8 @@ struct RoomPadded<'a> {
     /// The layers that carry their card's spare pages: each stage card's first layer whose
     /// rooms hold a buffer.
     spare_on: Vec<usize>,
+    /// The layout whose prompt pass copies a layer's rows to the card ([`RoomPadded::with_stage_copy`]).
+    copied: Option<&'a KvLayout>,
 }
 
 impl<'a> RoomPadded<'a> {
@@ -1157,6 +1262,16 @@ impl<'a> RoomPadded<'a> {
             pages,
             host,
             spare_on,
+            copied: None,
+        }
+    }
+
+    /// The stage's position rows with the card copy a prompt pass of `kv`'s body reads a layer from
+    /// ([`KvLayout::stage_copy_bytes`]), which a load that keeps every page on the card makes none of.
+    fn with_stage_copy(self, kv: &'a KvLayout) -> RoomPadded<'a> {
+        RoomPadded {
+            copied: (self.host != KvHost::Off).then_some(kv),
+            ..self
         }
     }
 
@@ -1194,7 +1309,8 @@ impl KvBytes for RoomPadded<'_> {
     }
 
     fn stage_position_bytes(&self, ctx_max: u64) -> u64 {
-        self.kv.stage_position_bytes(ctx_max)
+        let copy = self.copied.map_or(0, |kv| kv.stage_copy_bytes(ctx_max));
+        self.kv.stage_position_bytes(ctx_max).saturating_add(copy)
     }
 
     fn host_yields(&self) -> bool {
@@ -1498,6 +1614,11 @@ pub struct KvLayout {
     /// Storage format of full-attention GQA layers (`window == None`); sliding-window layers stay
     /// in lossless FP16.
     full_kv: KvPair,
+    /// Storage format of the latent layers' rows [`KvLayout::with_latent_kv`] prices.
+    latent_kv: KvSideFmt,
+    /// For a body that holds its latent rows in rooms, the rows of one a step's list names
+    /// ([`KvLayout::with_latent_rooms`]); `rooms` is then read off the layers and follows them.
+    latent_rooms: Option<u64>,
     /// The rows the body's widest launch appends, which the rings of a loop's later passes keep
     /// room for beside their window ([`KvLayout::with_pass_rows`]).
     pass_rows: u64,
@@ -1670,7 +1791,48 @@ impl KvLayout {
                 ),
             })?;
         }
-        Ok(KvLayout { holds, ..self })
+        Ok(KvLayout {
+            holds,
+            latent_kv: fmt,
+            ..self
+        }
+        .redeclared())
+    }
+
+    /// The same layout with every layer that keeps every position in the format a server's
+    /// `--cache-type-k` and `--cache-type-v` name: the GQA layers in `kv`
+    /// ([`KvLayout::with_full_kv`]) and the latent ones, whose one row is K and V both, in its one
+    /// form ([`KvLayout::with_latent_kv`]). Refused by name as those refuse, and for two forms over
+    /// a trunk with such a latent layer.
+    pub fn with_cache_kv(self, kv: KvPair) -> Result<KvLayout, PlacementError> {
+        let latent = self.holds.iter().position(|h| {
+            matches!(
+                h,
+                Hold::Attention {
+                    latent: Some(_),
+                    window: None,
+                    ..
+                } | Hold::Banks { .. }
+            )
+        });
+        let full = self.with_full_kv(kv)?;
+        match latent {
+            None => Ok(full),
+            Some(_) if kv.k == kv.v => full.with_latent_kv(kv.k),
+            Some(layer) => Err(PlacementError::Metadata {
+                key: format!("layer {layer} kv format {kv}"),
+                detail: "a latent row is the keys and the values in one, so --cache-type-k and \
+                         --cache-type-v name one format"
+                    .to_owned(),
+            }),
+        }
+    }
+
+    /// Storage format of the latent layers' rows (`KvSideFmt::F16` by default), the value the body
+    /// that holds them appends and reads by.
+    #[must_use]
+    pub const fn latent_kv(&self) -> KvSideFmt {
+        self.latent_kv
     }
 
     /// The same layout for a body whose widest launch appends `batch` rows, which the rings of a
@@ -1682,6 +1844,7 @@ impl KvLayout {
             pass_rows: batch.get(),
             ..self
         }
+        .redeclared()
     }
 
     /// Storage format of full-attention GQA layers (`KvPair::F16` by default).
@@ -1733,7 +1896,38 @@ impl KvLayout {
                 other => other,
             })
             .collect();
-        KvLayout { holds, ..self }
+        KvLayout { holds, ..self }.redeclared()
+    }
+
+    /// The same layout for a body that holds its latent layers' by-position buffers in rooms
+    /// ([`KvLayout::with_rooms`]): each layer's cached rows, of which a step's list names `rows`, so
+    /// that their pages may live on the host ([`stores::Access::Select`]); the index keys, which a step
+    /// reads whole ([`stores::Access::Scan`]); and a looped layer's ring behind its rows, which every
+    /// position holds whole. Read off the layers, so a later change of their form or of the ring's
+    /// rows is the declaration's too. A context shorter than a ring is counted the whole ring. A
+    /// latent layer over a window keeps its ring flat and declares nothing. The stage's scratch counts one
+    /// layer's rows more over the context, the copy a prompt pass reads them from.
+    #[must_use]
+    pub fn with_latent_rooms(self, rows: u64) -> KvLayout {
+        KvLayout {
+            latent_rooms: Some(rows),
+            ..self
+        }
+        .redeclared()
+    }
+
+    /// The rooms of [`KvLayout::with_latent_rooms`] over the layers as they stand; any other
+    /// declaration is as it was.
+    fn redeclared(self) -> KvLayout {
+        let Some(rows) = self.latent_rooms else {
+            return self;
+        };
+        let bufs = |hold| latent_bufs(hold, rows, self.pass_rows);
+        let rooms = PosLayout::new(self.holds.iter().map(bufs).collect());
+        KvLayout {
+            rooms: Some(rooms),
+            ..self
+        }
     }
 
     /// The same layout with the by-position buffers `rooms` the body holds in rooms: the part of
@@ -1832,6 +2026,24 @@ impl KvLayout {
             }
             _ => 0,
         }
+    }
+
+    /// The card copy a prompt pass reads one layer's cached rows from while pages of them lie on the
+    /// host: the largest layer's rows, its ring among them, for a body that holds its latent rows in
+    /// rooms ([`KvLayout::with_latent_rooms`]); 0 for any other.
+    fn stage_copy_bytes(&self, ctx_max: u64) -> u64 {
+        let rows = |(l, hold): (usize, &Hold)| match hold {
+            Hold::Attention {
+                row,
+                latent: Some(_),
+                window: None,
+                ..
+            }
+            | Hold::Banks { row, .. } => self.rows_at(l, ctx_max).saturating_mul(*row),
+            _ => 0,
+        };
+        let largest = || self.holds.iter().enumerate().map(rows).max();
+        self.latent_rooms.and_then(|_| largest()).unwrap_or(0)
     }
 
     /// One resident sequence's stores over the trunk, nothing beside them.
@@ -2004,7 +2216,54 @@ fn built(holds: Vec<Hold>, ropes: Vec<(u32, u32)>, sink_row: u64) -> KvLayout {
         lanes: NonZeroUsize::MIN,
         host_yields: false,
         full_kv: KvPair::F16,
+        latent_kv: KvSideFmt::F16,
+        latent_rooms: None,
         pass_rows: stores::PROMPT_BATCH,
+    }
+}
+
+/// A latent layer's by-position buffers ([`KvLayout::with_latent_rooms`]), `rows` of its cached rows
+/// read a step and `pass_rows` appended by the body's widest launch.
+fn latent_bufs(hold: &Hold, rows: u64, pass_rows: u64) -> Vec<stores::PosBuf> {
+    let buf = |what, row, per, access| stores::PosBuf {
+        what,
+        row,
+        per,
+        runs: 1,
+        access,
+    };
+    let cached = |row| buf(LATENT_ROOM, row, 1, stores::Access::Select { rows });
+    let keys = |row| (row > 0).then(|| buf(INDEX_ROOM, row, 1, stores::Access::Scan));
+    match *hold {
+        Hold::Attention {
+            row,
+            latent: Some(_),
+            index,
+            window: None,
+            ..
+        } => [Some(cached(row)), keys(index)]
+            .into_iter()
+            .flatten()
+            .collect(),
+        Hold::Banks {
+            row,
+            index,
+            window,
+            later,
+            ..
+        } => {
+            let ring = stores::later_rows(window, pass_rows, u64::MAX)
+                .saturating_mul(later)
+                .saturating_mul(row);
+            // One row of the ring's bytes at any position.
+            let ring = buf(LATENT_RING, ring, u64::MAX, stores::Access::Scan);
+            [Some(cached(row)), keys(index), Some(ring)]
+                .into_iter()
+                .flatten()
+                .collect()
+        }
+        Hold::Reader { index } => keys(index).into_iter().collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -2825,6 +3084,17 @@ mod tests {
             at(&q8, 100),
             [100 * (42 + 24), 116 * 42 + 100 * 24, 116 * 42]
         );
+        assert_eq!(
+            (step.latent_kv(), q8.latent_kv()),
+            (KvSideFmt::F16, KvSideFmt::Q8_0)
+        );
+        // What the server's flags name is the latent's format, and only one of the two.
+        let pair = |k, v| step.clone().with_cache_kv(KvPair { k, v });
+        let flags = pair(KvSideFmt::Q8_0, KvSideFmt::Q8_0).expect("one format");
+        assert_eq!(at(&flags, 100), at(&q8, 100));
+        assert_eq!(flags.latent_kv(), KvSideFmt::Q8_0);
+        let e = pair(KvSideFmt::Q8_0, KvSideFmt::F16).expect_err("two formats of one row");
+        assert!(e.to_string().contains("--cache-type-v"), "{e}");
         let wide = step.with_f32_index_keys();
         assert_eq!(wide.layer_bytes(1, 100), 116 * 72 + 100 * 48);
         let plain = models::ModelSpec {
@@ -2833,6 +3103,38 @@ mod tests {
         };
         let kv = KvLayout::of_visits(&plain).expect("sized");
         assert_eq!([0, 1, 2].map(|l| kv.rows_at(l, 100)), [100; 3]);
+    }
+
+    /// A latent trunk's rooms are its layers' bytes, whatever is asked of the layout after they are
+    /// declared: the rows a list names may leave the card, the keys and the ring may not. Mutants: the
+    /// declaration left at the f16 rows, and the ring left out of it.
+    #[test]
+    fn latent_rooms_are_the_layers_own_bytes_in_the_form_they_are_kept_in() {
+        let kv = KvLayout::of_visits(&looped(THREE_PASSES)).expect("the looped form is sized");
+        let q8 = kv
+            .with_latent_rooms(4)
+            .with_latent_kv(KvSideFmt::Q8_0)
+            .expect("32 values are whole blocks")
+            .with_pass_rows(NonZeroU64::MIN);
+        let rooms = q8.rooms().expect("declared");
+        for (layer, held) in [100 * 42, 100 * 42, 100 * 42].into_iter().enumerate() {
+            assert_eq!(rooms.bytes(layer, 100), q8.layer_bytes(layer, 100));
+            assert_eq!(rooms.host_able(layer, 100), held, "layer {layer}");
+        }
+        let names = |l: usize| rooms.buffers(l).iter().map(|b| b.what).collect::<Vec<_>>();
+        assert_eq!(names(0), [LATENT_ROOM, INDEX_ROOM]);
+        assert_eq!(names(1), [LATENT_ROOM, INDEX_ROOM, LATENT_RING]);
+        // At one position a looped layer holds its two rings of 8 rows whole.
+        assert_eq!(rooms.bytes(2, 1), (1 + 16) * 42);
+        // A prompt pass copies the largest layer's rows where pages of them may lie on the host.
+        let machine = workstation::plan_on(workstation::A6000, 3);
+        let copy = |host| {
+            let kv = RoomPadded::new(&q8, &machine, None, host).with_stage_copy(&q8);
+            kv.stage_position_bytes(100) - q8.stage_position_bytes(100)
+        };
+        assert_eq!([KvHost::Off, KvHost::Spill].map(copy), [0, (100 + 16) * 42]);
+        let e = KvDefault::of(&q8).expect("rooms have a server default");
+        assert_eq!(e, KvDefault::SERVER);
     }
 
     /// A latent row is quantized in whole blocks of the latent or refused by the layer and the

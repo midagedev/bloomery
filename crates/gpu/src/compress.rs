@@ -480,7 +480,7 @@ unsafe fn finish_row_quant(
     thread::sync_threads();
     // SAFETY: all 128 threads published smem[0..512] above; row < rows and cache holds packed rows.
     unsafe {
-        crate::kv_quant_mla512::write_latent_row_128t_from_smem(
+        crate::kv_quant_mla512::write_latent_row_128t_from_smem::<0>(
             fmt, t, row, out.cache, smem, fault,
         );
     }

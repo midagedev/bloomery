@@ -362,7 +362,8 @@ impl Body {
     }
 
     /// Every store's name and the bytes a later step may read once `pos` positions are held: a layer's
-    /// cache rows and index keys by position, and behind a looped layer's the ring rows of the window.
+    /// cache rows, their latents in [`Body::latent_kv`]'s form, and index keys by position, and behind a
+    /// looped layer's the ring rows of the window.
     /// Blocking.
     ///
     /// # Errors

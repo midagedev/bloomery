@@ -37,7 +37,8 @@ use bloomery_gpu_gates::bind::{
     eprint_noted, model_props, parallel_line, placement_of, slots_given, slots_of,
 };
 use bloomery_gpu_gates::generate::{
-    DraftSeat, Lane, Place, SEAT_STEPS, TierRule, choose_ctx, lane_at, stage_host_page, stage_page,
+    DraftSeat, Lane, Place, SEAT_STEPS, TierRule, choose_ctx, lane_at, noting, stage_host_page,
+    stage_page,
 };
 use bloomery_gpu_gates::need;
 use bloomery_gpu_gates::record::{self, Record};
@@ -54,10 +55,11 @@ use bloomery_levers::{
 use gguf::Split;
 use model::arch::Arch;
 use model::arch::dspark::DraftCardBytes;
+use model::arch::kv_quant::{KvPair, KvSideFmt};
 use model::arch::models::ReasoningFormat;
 use model::arch::place_hybrid::{PlaceError, PlanInputs, RoomPages, reserve_room};
 use model::placement::ctx_ask::{
-    Chosen, DEFAULT_SLOTS, card_experts_floor, experts_share, probe_of,
+    Chosen, DEFAULT_SLOTS, Rule, card_experts_floor, experts_share, probe_of,
 };
 use model::placement::workstation::{self, BlockDraftBytes, HostNeed, TierBatchBytes};
 use model::placement::{Machine, PlacementError, Plan, PlanLevers};
@@ -370,6 +372,10 @@ pub trait Tiered: Seat + Sized + 'static {
     /// the card's room on context first.
     const CTX_KEEPS: Option<(u64, u64)> = None;
 
+    /// Whether an unset `--kv-giveback` restores at a reset the experts a long sequence took room from,
+    /// on a load that can.
+    const GIVES_BACK: bool = false;
+
     /// Whether the seat's prompt pass is planned beside a checkpoint folder's part reads: its
     /// machine then carries the same host reserve for them as the step's plan does. The default
     /// refuses a pass beside them by name (a seat whose `pass_plan` falls back to steps on that
@@ -481,6 +487,17 @@ pub trait Tiered: Seat + Sized + 'static {
     /// pass the plan holds only without it. The default is a seat that finds none.
     fn found_draft(_flags: &Self::Flags) -> bool {
         false
+    }
+
+    /// The cache formats that take less a position than the flags', the largest first, for a family whose
+    /// flags name one.
+    fn tighter(_flags: &Self::Flags) -> Vec<KvSideFmt> {
+        Vec::new()
+    }
+
+    /// What a refused context says after its words of the flags that hold more positions.
+    fn ctx_note(_flags: &Self::Flags) -> Option<&'static str> {
+        None
     }
 
     /// Like [`Tiered::configure`], with access to the seat's parsed flags (for example,
@@ -856,27 +873,106 @@ fn refuse_tier_slots<S: Tiered>(place: Place, slots: usize) -> Result<(), GateEr
     .into())
 }
 
-/// The context and the plan of every slot around it over `inputs` ([`choose_ctx`], every seat's):
-/// `asked` the context and slots the flags asked, then the machine, the plan's levers, the slots
-/// the plan counts and the placement its refusals name. An unset context keeps the card the experts
-/// of [`Asking::keeps`].
-fn plan_at<'a, H>(
+/// What a plan of a seat is made on: the machine, the plan's levers, the slots it counts and the
+/// placement its refusals name.
+type On<'a, 'b> = (&'a Machine, &'b PlanLevers, NonZeroUsize, Place);
+
+/// The residency word a load of `plan` would run ([`Tiered::residency`]), `off` for a seat with none.
+fn word_at<S: Tiered>(
+    (levers, flags): (&Levers, &S::Flags),
+    place: Place,
+    plan: &Plan<'_>,
+) -> Result<&'static str, GateError> {
+    Ok(S::residency(levers, flags, place, plan)?.map_or("off", |pick| pick.word))
+}
+
+/// The context and the plan of every slot around it over `inputs` ([`choose_ctx`], every seat's), `asked`
+/// the context and slots the flags asked. An unset context keeps the card the experts of
+/// [`Asking::keeps`]. A plan at a K/V floor whose rooms have only the card stands where the load reaches
+/// its context under the residency `run` (the levers and the seat's flags) picks on it
+/// ([`PlanInputs::served`]).
+fn plan_at<'a, S: Tiered>(
     split: &Split,
     asked: Asking,
-    inputs: &'a PlanInputs<H>,
-    (machine, levers, slots, place): (&'a Machine, &PlanLevers, NonZeroUsize, Place),
+    inputs: &'a PlanInputs<S::H>,
+    (machine, levers, slots, place): On<'a, '_>,
+    run: (&Levers, &S::Flags),
 ) -> Result<Chosen<Plan<'a>>, GateError> {
     let plan = |c| inputs.plan_with_slots(machine, c, levers, slots);
     let least = asked.least(|| plan(SEAT_STEPS.floor).ok());
+    let named = |e: &dyn std::fmt::Display| format!("--place {}: {e}", place.name());
     choose_ctx(split, (asked.ctx, asked.slots), (None, None), |c| {
-        let planned = plan(c).and_then(|p| {
+        let planned = match plan(c) {
+            Ok(p) if inputs.grows_on_card(&p) => {
+                let word = word_at::<S>(run, place, &p).map_err(|e| named(&e))?;
+                inputs.served(p, (levers, slots), asked.ctx.is_some(), word)
+            }
+            planned => planned,
+        };
+        let planned = planned.and_then(|p| {
             if let Some(least) = least {
                 card_experts_floor(&p, 0, least)?;
             }
             Ok(p)
         });
-        probe_of(planned).map_err(|e| format!("--place {}: {e}", place.name()))
+        probe_of(planned).map_err(|e| named(&e))
     })
+}
+
+/// The line of a start whose card could not reach the context asked from the plan's K/V floor
+/// ([`PlanInputs::grows`]): why, what it serves instead, and which cache format or `--ctx-size` serves the
+/// whole of it. `None` where the floor's plan reaches it, or no plan at the floor holds.
+fn growth_note<S: Tiered>(
+    inputs: &PlanInputs<S::H>,
+    (machine, levers, slots, _): On<'_, '_>,
+    chosen: &Chosen<Plan<'_>>,
+    flags: &S::Flags,
+    word: &str,
+) -> Result<Option<String>, GateError> {
+    let fitted = match chosen.rule {
+        Rule::Fitted { from, .. } => Some(from),
+        _ => None,
+    };
+    let target = fitted.unwrap_or(chosen.slot_ctx);
+    let Ok(at_floor) = inputs.plan_with_slots(machine, target, levers, slots) else {
+        return Ok(None);
+    };
+    let short = match inputs.grows(&at_floor, slots, word) {
+        Err(e @ PlacementError::CardGrowth { .. }) => e,
+        other => return other.map(|()| None).map_err(Into::into),
+    };
+    let experts = |p: &Plan<'_>| p.n_l.iter().sum::<u64>();
+    let total = target.saturating_mul(chosen.slots as u64);
+    let mut note = format!(
+        "ctx note: {short}; so {} positions are served with {} experts on the card, {}",
+        chosen.total,
+        experts(&chosen.plan),
+        if chosen.plan.kv_floor.is_some() {
+            "whose room a chat takes as it grows"
+        } else {
+            "their rows laid out at the start"
+        }
+    );
+    for form in S::tighter(flags) {
+        let kv = KvPair { k: form, v: form };
+        let packed = PlanInputs::clone(inputs).with_cache_kv(kv)?;
+        if let Ok(p) = packed.plan_with_slots(machine, target, levers, slots)
+            && packed.grows(&p, slots, word).is_ok()
+        {
+            note += &format!("; --cache-type-k {} serves {total}", form.name());
+            break;
+        }
+    }
+    if fitted.is_some()
+        && let Ok(p) = inputs.plan_with_slots(machine, target, &levers.whole(), slots)
+    {
+        // This plan still keeps the prompt calls' reserve, which a start may give back to the experts.
+        note += &format!(
+            "; --ctx-size {total} lays all its rows out at the start, with {} experts or more",
+            experts(&p)
+        );
+    }
+    Ok(Some(note))
 }
 
 /// What a plan keeps out of the card's experts for prompt calls: the units a walk runs
@@ -1247,7 +1343,9 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         }
         let planned = || {
             let on = (&at, &plan_levers, n, place);
-            let plan = plan_at(&split, asking, reserved, on).ok()?.plan;
+            let plan = plan_at::<S>(&split, asking, reserved, on, (&levers, &flags))
+                .ok()?
+                .plan;
             let pick = S::residency(&levers, &flags, place, &plan).ok().flatten();
             Some((plan, pick.is_some_and(|k| k.word != "off")))
         };
@@ -1272,8 +1370,15 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         bare.set_room_pages(pages);
         let mut free = machine.clone();
         workstation::free_block_draft(&mut free);
-        let with = plan_at(&split, asking, &inputs, (&machine, &plan_levers, n, place))
-            .map(|c| Cost::of(&c.plan, c.slot_ctx));
+        let run = (&levers, &flags);
+        let with = plan_at::<S>(
+            &split,
+            asking,
+            &inputs,
+            (&machine, &plan_levers, n, place),
+            run,
+        )
+        .map(|c| Cost::of(&c.plan, c.slot_ctx));
         match with {
             Err(e) if S::drop_unset_draft(&mut flags, &e) => {
                 (block, inputs, machine) = (None, bare, free);
@@ -1281,7 +1386,8 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             }
             // The refusal below counts the whole load; whether the draft is what does not fit is said here.
             Err(_) => {
-                if plan_at(&split, asking, &bare, (&free, &plan_levers, n, place)).is_ok() {
+                let on = (&free, &plan_levers, n, place);
+                if plan_at::<S>(&split, asking, &bare, on, (&levers, &flags)).is_ok() {
                     eprintln!(
                         "draft: this load fits without the block draft (BLOOMERY_DRAFT=off), which takes {} card and {} \
                          host bytes of the plan refused next",
@@ -1291,7 +1397,8 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
                 }
             }
             Ok(with) => {
-                let c = plan_at(&split, asking, &bare, (&free, &plan_levers, n, place))?;
+                let on = (&free, &plan_levers, n, place);
+                let c = plan_at::<S>(&split, asking, &bare, on, (&levers, &flags))?;
                 let without = Cost::of(&c.plan, c.slot_ctx);
                 record::require(record::groups::tiered::DRAFT, "tiered::run");
                 Record::new(&record::DRAFT_COST)
@@ -1359,7 +1466,8 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
                         embedding: None,
                     },
                 );
-                let chosen = plan_at(&split, asking, &inputs, (&m, &plan_levers, n, place))?;
+                let on = (&m, &plan_levers, n, place);
+                let chosen = plan_at::<S>(&split, asking, &inputs, on, (&levers, &flags))?;
                 Ok(Cost::of(&chosen.plan, chosen.slot_ctx))
             };
             vision_seat::kept(seat, v, cost)?
@@ -1421,7 +1529,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
                     slots: 1,
                     keeps,
                 };
-                let chosen = plan_at(&split, ask, &inputs, one)?;
+                let chosen = plan_at::<S>(&split, ask, &inputs, one, (&levers, &flags))?;
                 Ok((usize::try_from(chosen.slot_ctx)?, chosen.rule, ()))
             },
             |(), n, ctx| {
@@ -1469,6 +1577,8 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     // The context of the plan a draft left no pass, for the plan without the draft where the larger context it chooses
     // leaves the pass none either.
     let (mut asking, mut passed_at) = (asking, None);
+    // The levers the seat asked, for the line that says what a plan laid out whole gave up.
+    let floored = plan_levers.clone();
     let (asked, ring, pick, walk) = loop {
         if std::mem::take(&mut yielded) {
             if block.take().is_some() {
@@ -1492,16 +1602,21 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
                     keeps: None,
                     ..asking
                 };
-                plan_at(&split, bare, &inputs, on).ok().map(|c| c.total)
+                plan_at::<S>(&split, bare, &inputs, on, (&levers, &flags))
+                    .ok()
+                    .map(|c| c.total)
             }
             _ => None,
         };
-        let plain = match plan_at(&split, asking, &inputs, on) {
+        let plain = match plan_at::<S>(&split, asking, &inputs, on, (&levers, &flags)) {
             Err(e) if S::drop_unset_draft(&mut flags, &e) => {
                 yielded = true;
                 continue;
             }
-            r => r?,
+            r => r.map_err(|e| match S::ctx_note(&flags) {
+                Some(note) => noting(e, note),
+                None => e,
+            })?,
         };
         // Where the seat streams, the ring's plan on the staged machine beside it, and the pick is
         // fitted to the plan the load runs. An unset `BLOOMERY_XSTREAM` keeps no ring where the plan
@@ -1514,12 +1629,13 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             .zip(staged.as_ref())
             .map(|(r, staged)| {
                 let on = (staged, &plan_levers, n, place);
+                let run = (&levers, &flags);
                 let split = &split;
                 let inputs = &inputs;
                 (
                     workstation::plan_streams(&plain.plan),
-                    move || plan_at(split, asking, r, on),
-                    move || plan_at(split, asking, inputs, on),
+                    move || plan_at::<S>(split, asking, r, on, run),
+                    move || plan_at::<S>(split, asking, inputs, on, run),
                 )
             });
         let chosen = streamed(
@@ -1536,10 +1652,18 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             }
             r => r?,
         };
+        // The pick the load runs reads the host again: a plan it cannot grow under is laid out whole.
+        let word = pick.as_ref().map_or("off", |pick| pick.word);
+        if inputs.grows(&asked.plan, n, word).is_err() {
+            plan_levers = plan_levers.whole();
+            continue;
+        }
         eprintln!("{}", asked.line());
         let fewest = asked.plan.n_l.iter().copied().filter(|&n| n > 0).min();
         let kept = (asked.total, fewest.unwrap_or(0));
-        if let Some(note) = free.and_then(|free| gave_way(kept, free)) {
+        let on = (asked.plan.machine, &floored, n, place);
+        let note = growth_note::<S>(&inputs, on, &asked, &flags, word)?;
+        if let Some(note) = note.or_else(|| free.and_then(|free| gave_way(kept, free))) {
             eprintln!("{note}");
         }
         let slot_ctx = usize::try_from(asked.slot_ctx)?;
@@ -1585,8 +1709,9 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             Ok(m)
         };
         let at = asked.slot_ctx;
+        let laid = plan_levers.laid_as(&asked.plan);
         let attempt = |pass: &PlanInputs<S::H>, m: &Machine| -> Result<(), PlaceError> {
-            pass.plan_with_slots(m, at, &plan_levers, n).map(drop)
+            pass.plan_with_slots(m, at, &laid, n).map(drop)
         };
         let kept = ring_inputs.as_ref().filter(|_| ring);
         let walk = match S::pass_plan(&mut flags, &inputs, kept, place, slot_ctx, &build, &attempt)
@@ -1659,7 +1784,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     };
     let plan = match &passed {
         Some((pass, on, ..)) => pass
-            .plan_with_slots(on, at, &plan_levers, n)
+            .plan_with_slots(on, at, &plan_levers.laid_as(&asked.plan), n)
             .map_err(|e| format!("--place {}: the prompt pass's plan: {e}", place.name()))?,
         None => asked.plan,
     };
@@ -1688,10 +1813,12 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         Some(pick) => S::settle(&plan, pick)?,
         None => (Residency::Off, 0),
     };
-    let giveback = match a.cache.giveback() {
-        serve::cachepolicy::Giveback::Off => bloomery_gpu::KvGiveback::Off,
-        serve::cachepolicy::Giveback::Reset => {
-            if plan.kv_floor.is_none() || residency == Residency::Off {
+    let able = plan.kv_floor.is_some() && residency != Residency::Off;
+    let giveback = match a.cache.giveback_set() {
+        None if S::GIVES_BACK && able => bloomery_gpu::KvGiveback::Reset,
+        None | Some(serve::cachepolicy::Giveback::Off) => bloomery_gpu::KvGiveback::Off,
+        Some(serve::cachepolicy::Giveback::Reset) => {
+            if !able {
                 return Err(format!(
                     "--kv-giveback reset: the {} seat gives card experts back only on a placed \
                      load whose residency machine runs and that plans its experts at a K/V floor \

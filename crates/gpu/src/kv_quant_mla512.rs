@@ -1,6 +1,7 @@
 //! Shared device quantization & in-register warp FWHT-512 helpers for 512-dim MLA latent caches
 //! (DeepSeek V4.1 compressed rows via [`crate::compress`] and GLM-5.3-Flash latent rows via
-//! [`crate::latent`], both read by [`crate::hca`]).
+//! [`crate::latent`], both read by [`crate::hca`]; a roped MLA's rows via [`crate::fused`], read by
+//! [`crate::flash`]'s selected pass).
 //!
 //! Every quantized format packs one 512-value latent row (`16` blocks of `32` values) into a
 //! single contiguous `[codes | scales]` slice of `u16` elements (`DeviceTensor<u16>` /
@@ -14,6 +15,10 @@
 //! | `hq4_1`| 128 (8/blk)   | 32 (2/blk)     | 160               | 320 B     | 3.20x       |
 //! | `hq4`  | 128 (8/blk)   | 16 (1/blk)     | 144               | 288 B     | 3.56x       |
 //! | `hq3`  | 96 (6/blk)    | 16 (1/blk)     | 112               | 224 B     | 4.57x       |
+//!
+//! A cache may keep values of another form ahead of each packed latent (GLM-5.4's 64 f16 rope
+//! values): the writer and the reader take their count as `BESIDE`, and a row is that many `u16`
+//! wider.
 //!
 //! On append (`write_latent_row_128t_from_smem`), 128 threads (`4` warps) apply the self-inverse
 //! randomized Walsh-Hadamard transform `R_512 = D · H_512 · D` when `fmt` is rotated, then each
@@ -86,17 +91,18 @@ fn rademacher_flip_512(x: f32, idx: usize) -> f32 {
 }
 
 /// Quantize one 32-value block (`blk` in `0..16`) of row `row` in format `fmt` (`!= TAG_F16`)
-/// across all 32 warp lanes and write it directly into the packed `[codes | scales]` `u16` row.
+/// across all 32 warp lanes and write it directly into the packed `[codes | scales]` `u16` row,
+/// which lies behind the row's `BESIDE` values of another form (0: the row is the latent alone).
 ///
 /// # Safety
 /// All 32 lanes call together on the same `(fmt, row, blk)`. `cache` holds at least
-/// `(row + 1) * packed_row_u16s(512)` elements, and no other warp writes `(row, blk)`.
+/// `(row + 1) * (BESIDE + packed_row_u16s(512))` elements, and no other warp writes `(row, blk)`.
 #[inline(always)]
 #[allow(
     clippy::too_many_arguments,
     reason = "device helper: flat arguments avoid register spills (rust-quality R8)"
 )]
-unsafe fn write_packed_block_warp(
+unsafe fn write_packed_block_warp<const BESIDE: usize>(
     fmt: u32,
     x: f32,
     blk: usize,
@@ -122,7 +128,7 @@ unsafe fn write_packed_block_warp(
                 (nearest_int(x * id).clamp(-128, 127) as u32) & 0xff
             };
             let peer = warp::shuffle_xor(byte, 1);
-            let base = row * Q8_ROW_U16S;
+            let base = row * (Q8_ROW_U16S + BESIDE) + BESIDE;
             // SAFETY: base + blk * 16 + lane / 2 < base + 256 and base + 256 + blk < base + 272.
             unsafe {
                 if (lane & 1) == 0 {
@@ -156,7 +162,7 @@ unsafe fn write_packed_block_warp(
             let shifted = nib << (4 * (lane & 3));
             let mut word = shifted | warp::shuffle_xor(shifted, 1);
             word |= warp::shuffle_xor(word, 2);
-            let base = row * HQ4_ROW_U16S;
+            let base = row * (HQ4_ROW_U16S + BESIDE) + BESIDE;
             // SAFETY: base + blk * 8 + lane / 4 < base + 128 and base + 128 + blk < base + 144.
             unsafe {
                 if (lane & 3) == 0 {
@@ -198,7 +204,7 @@ unsafe fn write_packed_block_warp(
             let shifted = nib << (4 * (lane & 3));
             let mut word = shifted | warp::shuffle_xor(shifted, 1);
             word |= warp::shuffle_xor(word, 2);
-            let base = row * HQ4_1_ROW_U16S;
+            let base = row * (HQ4_1_ROW_U16S + BESIDE) + BESIDE;
             // SAFETY: base + blk * 8 + lane / 4 < base + 128 and base + 128 + 2*blk + 1 < base + 160.
             unsafe {
                 if (lane & 3) == 0 {
@@ -241,7 +247,7 @@ unsafe fn write_packed_block_warp(
             lo_w |= warp::shuffle_xor(lo_w, 2);
             lo_w |= warp::shuffle_xor(lo_w, 4);
             let hi_word = warp::ballot((code & 4) != 0);
-            let base = row * HQ3_ROW_U16S;
+            let base = row * (HQ3_ROW_U16S + BESIDE) + BESIDE;
             // SAFETY: base + blk * 6 + 5 < base + 96 and base + 96 + blk < base + 112.
             unsafe {
                 if (lane & 7) == 0 {
@@ -261,14 +267,15 @@ unsafe fn write_packed_block_warp(
 }
 
 /// Apply optional randomized FWHT-512 (`R_512 = D · H_512 · D`) to the 512 f32 values already
-/// staged in `smem[0..512]`, then quantize and write them as packed row `row` in `cache`.
+/// staged in `smem[0..512]`, then quantize and write them as packed row `row` in `cache`, behind
+/// the row's `BESIDE` values of another form.
 ///
 /// # Safety
 /// All 128 threads (`tid = 0..128`) of the block call together after publishing `smem[0..512]`
-/// with a `sync_threads()` barrier. `cache` holds at least `(row + 1) * packed_row_u16s(512)`
-/// elements and no other block writes `row`.
+/// with a `sync_threads()` barrier. `cache` holds at least `(row + 1) * (BESIDE +
+/// packed_row_u16s(512))` elements and no other block writes `row`.
 #[inline(always)]
-pub(crate) unsafe fn write_latent_row_128t_from_smem(
+pub(crate) unsafe fn write_latent_row_128t_from_smem<const BESIDE: usize>(
     fmt: u32,
     tid: usize,
     row: usize,
@@ -277,7 +284,7 @@ pub(crate) unsafe fn write_latent_row_128t_from_smem(
     fault: FaultSink,
 ) {
     if fmt == TAG_F16 {
-        let base = row * LATENT + 4 * tid;
+        let base = row * (LATENT + BESIDE) + BESIDE + 4 * tid;
         let mut ok = true;
         let mut k = 0usize;
         while k < 4 {
@@ -389,7 +396,7 @@ pub(crate) unsafe fn write_latent_row_128t_from_smem(
         // SAFETY: blk * 32 + lane < 512, published before this loop.
         let x = unsafe { *smem.add(blk * 32 + lane) };
         // SAFETY: all 32 lanes call together; blocks are disjoint across the 4 warps.
-        unsafe { write_packed_block_warp(fmt, x, blk, row, lane, cache, fault) };
+        unsafe { write_packed_block_warp::<BESIDE>(fmt, x, blk, row, lane, cache, fault) };
         b += 1;
     }
 }
@@ -398,10 +405,12 @@ pub(crate) unsafe fn write_latent_row_128t_from_smem(
 /// apply the 9-stage in-register warp inverse `R_512` (zero shared memory, zero barriers!) when
 /// `fmt` is rotated, and return `[u32; 8]` containing the 16 f16 values for `lane` in the exact
 /// `ww = lane + 32 * i` (`idx = 64*i + 2*lane + {0, 1}`) order `mma_segment_walk!` writes to `kt`.
+/// The packed latent lies behind the row's `BESIDE` values of another form, which are not read here.
 ///
 /// # Safety
 /// All 32 lanes of the warp call together with the same `fmt` (`!= TAG_F16`). When `live` is
-/// true, `src_row` lies inside `comp` (`(src_row + 1) * packed_row_u16s(512) <= comp.len()`).
+/// true, `src_row` lies inside `comp` (`(src_row + 1) * (BESIDE + packed_row_u16s(512)) <=
+/// comp.len()`).
 /// When `live` is false, `comp` is not read and `[0u32; 8]` is returned (all 32 lanes still
 /// participate in warp shuffles cleanly because `live` is warp-uniform per row!).
 #[inline(always)]
@@ -409,7 +418,7 @@ pub(crate) unsafe fn write_latent_row_128t_from_smem(
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-pub(crate) unsafe fn stage_quant_row_warp(
+pub(crate) unsafe fn stage_quant_row_warp<const BESIDE: usize>(
     fmt: u32,
     comp: &[u16],
     src_row: usize,
@@ -425,7 +434,7 @@ pub(crate) unsafe fn stage_quant_row_warp(
 
     match fmt {
         TAG_Q8_0 => {
-            let base = src_row * Q8_ROW_U16S;
+            let base = src_row * (Q8_ROW_U16S + BESIDE) + BESIDE;
             for i in 0..8 {
                 cuda_device::thread::__unroll_config::<0>();
                 let blk = 2 * i + hi_blk;
@@ -442,7 +451,7 @@ pub(crate) unsafe fn stage_quant_row_warp(
             }
         }
         TAG_HQ4 => {
-            let base = src_row * HQ4_ROW_U16S;
+            let base = src_row * (HQ4_ROW_U16S + BESIDE) + BESIDE;
             let shift = (lane & 1) * 8;
             for i in 0..8 {
                 cuda_device::thread::__unroll_config::<0>();
@@ -463,7 +472,7 @@ pub(crate) unsafe fn stage_quant_row_warp(
             }
         }
         TAG_HQ4_1 => {
-            let base = src_row * HQ4_1_ROW_U16S;
+            let base = src_row * (HQ4_1_ROW_U16S + BESIDE) + BESIDE;
             let shift = (lane & 1) * 8;
             for i in 0..8 {
                 cuda_device::thread::__unroll_config::<0>();
@@ -485,7 +494,7 @@ pub(crate) unsafe fn stage_quant_row_warp(
         }
         _ => {
             // TAG_HQ3: 6 u16s per block ([lo0_lo, lo0_hi, lo1_lo, lo1_hi, hi_lo, hi_hi]) + 1 scale.
-            let base = src_row * HQ3_ROW_U16S;
+            let base = src_row * (HQ3_ROW_U16S + BESIDE) + BESIDE;
             let e = 2 * in_blk; // 0, 2, ..., 30
             let lo_idx = e >> 3; // 0..4
             let lo_shift = 2 * (e & 7); // 0, 4, 8, 12
@@ -590,9 +599,15 @@ mod tests {
     use super::*;
     use crate::DeviceTensor;
     use crate::Gpu;
+    use crate::flash::{
+        FlashGeom, FlashMergeSelArgs, FlashSelArgs, partials_ms_len, partials_v_len,
+    };
+    use crate::fused::FusedKernels;
     use crate::hca::{self, AttnArgs, AttnKernels, SelectedRows};
     use crate::latent::{LatentAppendArgs, LatentKernels, Rows};
+    use crate::test_gguf::Rng;
     use cuda_core::DeviceBuffer;
+    use model::arch::kv_quant::unpack_latent_512_host;
 
     fn cos_sim(a: &[f32], b: &[f32]) -> f32 {
         let mut dot = 0.0f64;
@@ -734,5 +749,260 @@ mod tests {
                 );
             }
         }
+    }
+    /// The roped latent row's rope values, and its row in f32 and f16.
+    const ROPE: usize = 64;
+    const ROPED: usize = ROPE + LATENT;
+
+    /// The `n` positions of a store of `n` rows, out of order (`n` no multiple of 7).
+    fn scattered(n: usize) -> Vec<u32> {
+        (0..n).map(|i| ((i * 7 + 3) % n) as u32).collect()
+    }
+
+    /// `rows` rows of the key path into a store of `rows` rows in `fmt`: the store's values and the
+    /// f32 row it was stored from.
+    struct Stored {
+        cache: DeviceTensor<u16>,
+        kvr: Vec<f32>,
+    }
+
+    fn store(gpu: &Gpu, fused: &FusedKernels, rows: usize, fmt: KvSideFmt) -> Stored {
+        let stream = gpu.stream();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut next = |scale: f32| (rng.below(20_001) as f32 / 10_000.0 - 1.0) * scale;
+        let kv_a: Vec<f32> = (0..rows * ROPED)
+            .map(|i| {
+                next(if matches!(i % ROPED, 19 | 277) {
+                    15.0
+                } else {
+                    1.0
+                })
+            })
+            .collect();
+        let cs: Vec<f32> = (0..rows * ROPE / 2)
+            .flat_map(|i| {
+                let a = i as f32 * 0.37;
+                [a.cos(), a.sin()]
+            })
+            .collect();
+        let gain: Vec<f32> = (0..LATENT).map(|d| 0.8 + (d % 7) as f32 * 0.05).collect();
+        let up = |v: &[f32]| DeviceBuffer::from_host(stream, v).expect("an upload");
+        let pos = DeviceBuffer::from_host(stream, &scattered(rows)).expect("the positions");
+        let mut kv_s = DeviceBuffer::zeroed(stream, rows * ROPED).expect("kv_s");
+        let mut kvr = DeviceBuffer::zeroed(stream, rows * ROPED).expect("kvr");
+        let cols = ROPE + fmt.packed_row_u16s(LATENT).expect("whole blocks");
+        let mut cache = DeviceTensor::<u16>::zeroed(stream, rows, cols).expect("the store");
+        fused
+            .enqueue_kv_norm_rope_append_fmt(
+                stream,
+                &up(&kv_a),
+                &up(&gain),
+                &up(&cs),
+                &pos,
+                1e-6,
+                LATENT,
+                ROPE,
+                rows,
+                &mut kv_s,
+                &mut kvr,
+                &mut cache,
+                gpu.unlabelled_sink(),
+                fmt,
+            )
+            .expect("the key path");
+        stream.synchronize().expect("the store's end");
+        assert_eq!(gpu.take_fault().expect("a readable word"), None, "{fmt}");
+        Stored {
+            cache,
+            kvr: kvr.to_host_vec(stream).expect("kvr"),
+        }
+    }
+
+    /// The selected attention of `tokens` tokens over `cache`, each over a list of its own.
+    fn attend(gpu: &Gpu, cache: &DeviceTensor<u16>, fmt: KvSideFmt) -> Vec<f32> {
+        const TOKENS: usize = 3;
+        const HEADS: usize = 16;
+        let (stream, rows) = (gpu.stream(), cache.rows());
+        let mut rng = Rng(0x51ab_u64 | 1);
+        let q: Vec<f32> = (0..TOKENS * HEADS * ROPED)
+            .map(|_| rng.below(20_001) as f32 / 10_000.0 - 1.0)
+            .collect();
+        // Token `t` picks every `t + 1`-th row, last row first: counts on, off and across a tile.
+        let mut list = vec![u32::MAX; TOKENS * rows];
+        let mut counts = Vec::new();
+        for t in 0..TOKENS {
+            let picks: Vec<u32> = (0..rows as u32).rev().step_by(t + 1).collect();
+            list[t * rows..t * rows + picks.len()].copy_from_slice(&picks);
+            counts.push(picks.len() as u32);
+        }
+        let q = DeviceBuffer::from_host(stream, &q).expect("q");
+        let list = DeviceBuffer::from_host(stream, &list).expect("the lists");
+        let counts = DeviceBuffer::from_host(stream, &counts).expect("the counts");
+        let z = |n: usize| DeviceBuffer::<f32>::zeroed(stream, n).expect("an output");
+        let mut part_v = z(partials_v_len(TOKENS * HEADS, rows));
+        let mut part_ms = z(partials_ms_len(TOKENS * HEADS, rows));
+        let mut y = z(TOKENS * HEADS * LATENT);
+        gpu.flash
+            .enqueue_flash_latent_mma_sel_fmt(
+                stream,
+                FlashSelArgs {
+                    q: &q,
+                    kv: cache,
+                    list: &list,
+                    counts: &counts,
+                    stride: rows,
+                    kq_scale: 1.0 / 16.0,
+                    geom: FlashGeom {
+                        tokens: TOKENS,
+                        heads: HEADS,
+                        rope_dims: ROPE,
+                        latent_dims: LATENT,
+                    },
+                    part_v: &mut part_v,
+                    part_ms: &mut part_ms,
+                    fault: gpu.unlabelled_sink(),
+                },
+                fmt,
+            )
+            .expect("the segment pass");
+        gpu.flash
+            .enqueue_flash_merge_sel(
+                stream,
+                FlashMergeSelArgs {
+                    counts: &counts,
+                    stride: rows,
+                    tokens: TOKENS,
+                    heads: HEADS,
+                    latent_dims: LATENT,
+                    part_v: &part_v,
+                    part_ms: &part_ms,
+                    y: &mut y,
+                },
+            )
+            .expect("the merge");
+        stream.synchronize().expect("the attention's end");
+        assert_eq!(gpu.take_fault().expect("a readable word"), None, "{fmt}");
+        y.to_host_vec(stream).expect("y")
+    }
+
+    /// A roped latent's rows in a packed format: the rope values are the f16 store's own at every
+    /// position, a q8_0 latent is its row to half a step of its block, and the attention over a
+    /// format's rows lies along the f16 store's and is bit for bit the f16 entry's over the same
+    /// rows unpacked on the host.
+    #[test]
+    #[ignore = "needs a CUDA card; run with -- --ignored --nocapture"]
+    fn hw_a_roped_latents_packed_rows_attend_as_their_unpacked_ones() {
+        const ROWS: usize = 331;
+        let gpu = Gpu::with_device(0).expect("device 0");
+        let stream = gpu.stream();
+        let fused = FusedKernels::load(gpu.context()).expect("the key path's kernels");
+        let plain = store(&gpu, &fused, ROWS, KvSideFmt::F16);
+        let f16_rows = plain.cache.buf().to_host_vec(stream).expect("the f16 rows");
+        let f16_y = attend(&gpu, &plain.cache, KvSideFmt::F16);
+        let at = scattered(ROWS);
+        for (fmt, min_cos) in [
+            (KvSideFmt::Q8_0, 0.999_9),
+            (KvSideFmt::Hq4_1, 0.998),
+            (KvSideFmt::Hq4, 0.998),
+            (KvSideFmt::Hq3, 0.992),
+        ] {
+            let packed = store(&gpu, &fused, ROWS, fmt);
+            let rows = packed.cache.buf().to_host_vec(stream).expect("the rows");
+            let cols = packed.cache.cols();
+            assert!(
+                (packed.kvr.iter().zip(&plain.kvr)).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{fmt}: the key path's f32 row is not the f16 path's"
+            );
+            for r in 0..ROWS {
+                assert_eq!(
+                    rows[r * cols..][..ROPE],
+                    f16_rows[r * ROPED..][..ROPE],
+                    "{fmt}: row {r}'s rope values"
+                );
+            }
+            let y = attend(&gpu, &packed.cache, fmt);
+            let cos = cos_sim(&f16_y, &y);
+            eprintln!("roped mla512 fmt={fmt:<5}: cos={cos:.6} (min={min_cos})");
+            assert!(cos >= min_cos, "{fmt}: cos={cos} < {min_cos}");
+            let latents: Vec<[f32; LATENT]> = (rows.chunks(cols))
+                .map(|row| unpack_latent_512_host(fmt, &row[ROPE..]).expect("a whole row"))
+                .collect();
+            if fmt == KvSideFmt::Q8_0 {
+                for (t, &p) in at.iter().enumerate() {
+                    let p = p as usize;
+                    for (d, got) in latents[p].iter().enumerate() {
+                        let want = plain.kvr[t * ROPED + ROPE + d];
+                        let step = half_bits_to_f32(rows[p * cols + ROPE + LATENT / 2 + d / 32]);
+                        // Half a step of the code, and the step's own f16 rounding over 127 codes.
+                        let bound = step * (0.5 + 127.0 / 2048.0) + 1e-6;
+                        assert!(
+                            (want - got).abs() <= bound,
+                            "row {p} value {d}: {got} for {want}, bound {bound}"
+                        );
+                    }
+                }
+            }
+            let mut unpacked = f16_rows.clone();
+            for (row, latent) in unpacked.chunks_mut(ROPED).zip(&latents) {
+                for (slot, &v) in row[ROPE..].iter_mut().zip(latent) {
+                    *slot = f32_to_f16_bits(v);
+                }
+            }
+            let host =
+                DeviceTensor::upload(stream, &unpacked, ROWS, ROPED).expect("the unpacked rows");
+            let want = attend(&gpu, &host, KvSideFmt::F16);
+            let off = (y.iter().zip(&want)).filter(|(a, b)| a.to_bits() != b.to_bits());
+            assert_eq!(
+                off.count(),
+                0,
+                "{fmt}: the packed walk is not the f16 walk of its rows"
+            );
+        }
+    }
+
+    /// A position the store has no row for writes nothing and raises, and a store of another
+    /// format's width is refused before a launch.
+    #[test]
+    #[ignore = "needs a CUDA card; run with -- --ignored --nocapture"]
+    fn hw_a_roped_row_past_the_store_raises_and_another_width_is_refused() {
+        let gpu = Gpu::with_device(0).expect("device 0");
+        let stream = gpu.stream();
+        let fused = FusedKernels::load(gpu.context()).expect("the key path's kernels");
+        let ones = |n: usize| DeviceBuffer::from_host(stream, &vec![1.0f32; n]).expect("ones");
+        let run = |cache: &mut DeviceTensor<u16>, at: u32, fmt: KvSideFmt| {
+            let pos = DeviceBuffer::from_host(stream, &[at]).expect("a position");
+            let mut kv_s = DeviceBuffer::zeroed(stream, ROPED).expect("kv_s");
+            let mut kvr = DeviceBuffer::zeroed(stream, ROPED).expect("kvr");
+            let r = fused.enqueue_kv_norm_rope_append_fmt(
+                stream,
+                &ones(ROPED),
+                &ones(LATENT),
+                &ones(ROPE),
+                &pos,
+                1e-6,
+                LATENT,
+                ROPE,
+                1,
+                &mut kv_s,
+                &mut kvr,
+                cache,
+                gpu.unlabelled_sink(),
+                fmt,
+            );
+            stream.synchronize().expect("the row's end");
+            r
+        };
+        let cols = |fmt: KvSideFmt| ROPE + fmt.packed_row_u16s(LATENT).expect("whole blocks");
+        let mut cache =
+            DeviceTensor::<u16>::zeroed(stream, 4, cols(KvSideFmt::Q8_0)).expect("a store");
+        gpu.clear_fault().expect("a clean word");
+        run(&mut cache, 4, KvSideFmt::Q8_0).expect("the launch itself is sound");
+        let fault = gpu.take_fault().expect("a readable word");
+        assert!(fault.is_some(), "a row past the store raised nothing");
+        let held = cache.buf().to_host_vec(stream).expect("the store");
+        assert!(held.iter().all(|&v| v == 0), "a refused row was written");
+        run(&mut cache, 3, KvSideFmt::Q8_0).expect("the last row");
+        assert_eq!(gpu.take_fault().expect("a readable word"), None);
+        run(&mut cache, 0, KvSideFmt::Hq4).expect_err("a q8_0 store is not an hq4 one");
     }
 }

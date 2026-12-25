@@ -1144,7 +1144,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: waived("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)", "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; draft_lookup is not built"),
         parallel: waived("one sequence: the looped layers' rings hold the end of one, so --parallel above 1 is refused by name", "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; parallel is not built"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
-        ctx_floor: waived("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)", "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; ctx_floor is not built"),
+        ctx_floor: at("crates/gpu-glmloop/src/rooms.rs", "fit_rooms("),
         tools: at("crates/model/src/arch/glm_loop/spec.rs", "chat_of("),
         images: waived("the checkpoint's vision tower is not read", "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; images is not built"),
         prompt_cache: waived(HYBRID_NO_CACHE, "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; prompt_cache is not built"),
@@ -1152,7 +1152,7 @@ pub const ROWS: &[Row] = &[
         cache_file: waived(NO_CACHE_FILE, "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; cache_file is not built"),
         kv_share: na(ONE_SLOT_NO_SHARE),
         draft_sampled: na(NO_DRAFT),
-        giveback: na(NO_ROOMS),
+        giveback: at("crates/gpu-gates/src/bin/shared/serve_seats/glmloop.rs", ".set_kv_giveback(mode)"),
         cut: at("crates/app/src/arch/glmloop/mod.rs", "cut_checkpointed("),
     }),
     row!(Mistral5Body, Cuda, "--model mistral5", ["NemoChonk-Flash 422B", "Mistral 5 Nano", "Mistral 5 Flash"], [

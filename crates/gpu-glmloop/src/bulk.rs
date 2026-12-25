@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use bloomery_gpu::host::bulk::{BulkCfg, LoanLayer};
+use bloomery_gpu::host::bulk::{BulkCfg, LoanLayer, LoanStep};
 use bloomery_gpu::host::bulk_layers::{BulkLayers, LayersCfg, Lending, Seats};
 use bloomery_gpu::host::xstream::XMode;
 use bloomery_gpu::weights::Weights;
@@ -150,6 +150,21 @@ impl Body {
     #[must_use]
     pub fn bulk_least(&self) -> Option<usize> {
         self.units.bulk_least()
+    }
+
+    /// Why the last long prompt streamed no whole layers though they are armed ([`BatchBufs::bulk_went`]):
+    /// read once.
+    ///
+    /// [`BatchBufs::bulk_went`]: bloomery_gpu_deepseek41::prompt_walk::BatchBufs::bulk_went
+    pub fn bulk_went(&mut self) -> Option<String> {
+        self.units.bulk_went()
+    }
+
+    /// A gate's FAIL-first: the loan's next `step` fails at its lender `at` ([`BulkLayers::fail_next`]).
+    /// Whether the load has a loan.
+    pub fn fail_next_loan(&mut self, step: LoanStep, at: usize) -> bool {
+        let bulk = self.units.bulk_mut();
+        bulk.is_some_and(|b| b.fail_next(step, at))
     }
 
     /// What the bulk walks since the last reading took; `None` where none is armed.

@@ -24,7 +24,7 @@ use crate::prefill::T_MAX;
 
 /// The spacing of a prompt call's checkpoints inside it, beside those at its ends and at its tail's start
 /// ([`CHECKPOINT_TAIL`]): at a context of 262,144 positions a sequence holds 19 of them, 78 MB of host
-/// memory at the released widths [derived].
+/// memory at the released widths in f16 rows and 46 MB in q8_0 ones [derived].
 pub const CHECKPOINT_EVERY: u32 = 16_384;
 
 /// The ids a call of more than one unit walks past its last checkpoint before its end
@@ -39,7 +39,7 @@ fn ring_window(sh: &Shape, looped: &Range<usize>) -> RingWindow {
     RingWindow {
         planes: looped.len(),
         n_kv: 1,
-        head: sh.latent + sh.rope,
+        head: sh.kv_row,
         rows: sh.ring.len as usize,
         window: sh.window,
     }

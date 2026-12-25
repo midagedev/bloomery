@@ -91,7 +91,10 @@ pub struct HybridCfg {
     /// or the body's verify: its card bytes are the plan's reserve ([`Batch::configure_draft`]) and
     /// the body opens by [`Batch::open_placed_drafted`]. A family with neither refuses it by name.
     pub draft: bool,
-    /// Full-attention `(K, V)` cache storage format (`KvPair::F16` by default).
+    /// The caches' storage format (`KvPair::F16` by default), of the layers that keep every
+    /// position ([`KvLayout::with_cache_kv`]).
+    ///
+    /// [`KvLayout::with_cache_kv`]: model::arch::place_hybrid::KvLayout::with_cache_kv
     pub full_kv: KvPair,
 }
 
@@ -104,7 +107,7 @@ pub trait HybridInputs {
     /// Take the pages the run read for the K/V levers ([`PlanInputs::set_room_pages`]).
     fn set_room_pages(&mut self, pages: RoomPages);
 
-    /// Apply the full-attention KV cache format (`KvPair::F16` is a no-op).
+    /// Apply the caches' format (`KvPair::F16` is a no-op).
     fn set_full_kv(&mut self, kv: KvPair, what: &'static str) -> Result<(), GpuError>;
 
     /// The plan of the file on `machine` at `ctx` positions under `levers`,
@@ -133,7 +136,7 @@ impl<H> HybridInputs for PlanInputs<H> {
             self.kv = self
                 .kv
                 .clone()
-                .with_full_kv(kv)
+                .with_cache_kv(kv)
                 .map_err(|e| GpuError::plan(what, e))?;
         }
         Ok(())

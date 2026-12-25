@@ -42,7 +42,7 @@ use bloomery_gpu::rope_table::{Direction, RopeTable};
 use bloomery_gpu::site::{WideActs, WideKernels};
 use bloomery_gpu::token_major::TokenMajor;
 use bloomery_gpu::weights::Weights;
-use bloomery_gpu::{FaultSink, Gpu, GpuError, Pitched, dtod_2d};
+use bloomery_gpu::{DeviceTensor, FaultSink, Gpu, GpuError, KvStage, Pitched, dtod_2d, stage_pays};
 use bloomery_gpu_deepseek41::prompt_walk::{self, Batch, BatchAttention, UnitRows};
 use bloomery_gpu_deepseek41::span::{span, span_mut};
 use cuda_core::{CudaStream, DeviceBuffer};
@@ -53,6 +53,7 @@ use runtime::layer::{FfnKind, Layer as LayerKind};
 use crate::attn::{Kernels, LayerStore};
 use crate::body::{Body, GlmLoopModel, LoopParts, Shape};
 use crate::collect;
+use crate::rooms::{fit_segment, give_back_cut};
 use crate::taps::Taps;
 use crate::tensors::{Idx, Layer};
 
@@ -146,6 +147,8 @@ struct HostWords {
 
 /// What a unit of a group holds from one layer of the walk to a later one.
 struct UnitState {
+    /// The unit's first position.
+    at: usize,
     words: Words,
     /// The unit's first-walk lists by [`ListSlots`], `[T_MAX × top_k]` each.
     lists: Vec<DeviceBuffer<u32>>,
@@ -161,6 +164,7 @@ struct UnitState {
 impl UnitState {
     fn new(stream: &CudaStream, sh: &Shape, lists: usize) -> Result<UnitState, GpuError> {
         Ok(UnitState {
+            at: 0,
             words: Words::new(stream, sh)?,
             lists: (0..lists)
                 .map(|_| DeviceBuffer::zeroed(stream, T_MAX * sh.top_k))
@@ -389,12 +393,18 @@ pub fn prompt(m: &mut GlmLoopModel, ids: &[u32]) -> Result<u32, GpuError> {
 
 /// A session's prompt call: [`prompt`] over the segments between the call's checkpoints
 /// ([`prompt_marked`]), each segment one residency pass ([`prompt_pass`]), without which a load that
-/// streams its host experts refuses the call.
+/// streams its host experts refuses the call. The cache's rows are fitted a segment at a time, ahead of its
+/// pass, so a call that ends too deep for whole layers still streams them up to there; what a cut left of a
+/// longer sequence is given back first.
 ///
 /// # Errors
 /// As [`prompt`]'s, and a checkpoint or a residency boundary that failed.
 pub fn prompt_call(m: &mut GlmLoopModel, ids: &[u32]) -> Result<u32, GpuError> {
-    prompt_marked(m, ids, |m, seg| prompt_pass(m, |m| prompt(m, seg)))
+    give_back_cut(m, ids.len())?;
+    prompt_marked(m, ids, |m, seg| {
+        fit_segment(m, seg.len())?;
+        prompt_pass(m, |m| prompt(m, seg))
+    })
 }
 
 /// Feed `ids` from position `at` in units of up to [`T_MAX`] positions, a group of them a walk, and
@@ -413,6 +423,12 @@ pub fn prefill(
     let sh = body.sh;
     body.apply_cut(gpu.stream())?;
     body.fence(at.saturating_add(ids.len() as u32))?;
+    // A session's call is fitted already ([`prompt_call`]). Ahead of the batch, which borrows experts'
+    // slots the residency machine then frees no page of.
+    body.fit(at as usize, ids.len())?;
+    if let Some(stage) = &mut body.stage {
+        stage.close();
+    }
     let mut attention = Attention {
         gpu,
         w,
@@ -423,6 +439,7 @@ pub fn prefill(
         kinds: &body.kinds,
         layers: &body.layers,
         stores: &mut body.stores,
+        stage: body.stage.as_mut(),
         looped: &body.looped,
         k: &body.k,
         table: &body.table,
@@ -461,6 +478,8 @@ struct Attention<'a> {
     kinds: &'a [LayerKind],
     layers: &'a [Layer],
     stores: &'a mut [LayerStore],
+    /// The card copy the units read a layer's rows from where pages of them lie on the host.
+    stage: Option<&'a mut KvStage<u16>>,
     looped: &'a LoopParts,
     k: &'a Kernels,
     table: &'a RopeTable,
@@ -487,6 +506,7 @@ impl BatchAttention for Attention<'_> {
                 format!("unit {u} of {m} rows: {units} units a walk, of 1 to {T_MAX} rows"),
             ));
         }
+        self.p.units[u].at = at as usize;
         let (sh, h, words) = (&self.sh, &mut self.p.host, &mut self.p.units[u].words);
         let top_k = sh.top_k as u32;
         for v in [&mut h.seen, &mut h.listed, &mut h.ring_row, &mut h.cs_bits] {
@@ -530,6 +550,7 @@ impl BatchAttention for Attention<'_> {
         self.project(a, l, idx, m, io.x)?;
         let first = v.pass == 0;
         self.append(a, l, (first, u, m), io.pos, fault)?;
+        let staged = self.staged(k, u, m)?;
         if let Some(idx) = idx {
             self.list(idx, l, (u, m), io.pos, fault)?;
             if let Some(taps) = self.taps.as_deref_mut() {
@@ -541,7 +562,7 @@ impl BatchAttention for Attention<'_> {
             self.join(lister, (u, m), io.pos)?;
         }
         self.absorb(a, (u, m))?;
-        self.flash(a, l, (first, lister), (u, m), fault)?;
+        self.flash(a, l, (first, lister), (u, m), staged, fault)?;
         self.output(a, l, m)?;
         let cells = m * self.sh.hidden;
         let elem = self.gpu.elem();
@@ -661,7 +682,7 @@ impl Attention<'_> {
         fault: FaultSink,
     ) -> Result<(), GpuError> {
         let (sh, b, words) = (&self.sh, &mut self.p.rows, &self.p.units[u].words);
-        self.k.fused.enqueue_kv_norm_rope_append_rows(
+        self.k.fused.enqueue_kv_norm_rope_append_fmt(
             self.gpu.stream(),
             &b.kv_a,
             self.w.f32_buf(WHAT, &a.kv_a_norm)?,
@@ -675,7 +696,39 @@ impl Attention<'_> {
             &mut b.kvr,
             &mut self.stores[l].latent,
             fault,
+            sh.kv,
         )
+    }
+
+    /// Whether unit `u`'s rows read visit `k`'s store from the card copy: where pages of it lie on the host
+    /// and the unit's lists name more rows than the copy brings over. The copy then holds every row they
+    /// name: the positions through the unit's end, and on the second walk the ring.
+    fn staged(&mut self, k: usize, u: usize, m: usize) -> Result<bool, GpuError> {
+        let (v, sh, at) = (self.visits[k], &self.sh, self.p.units[u].at);
+        let store = &self.stores[v.layer as usize].latent;
+        let Some(stage) = self.stage.as_deref_mut() else {
+            return Ok(false);
+        };
+        let (end, ring) = (at + m, sh.ctx..store.rows());
+        let first = v.pass == 0;
+        let (listed, live) = if first {
+            (sh.top_k, end)
+        } else {
+            (sh.joined(), end + ring.len())
+        };
+        if stage.holds(k) {
+            // The rows this unit's append wrote.
+            let wrote = if first { at..end } else { ring };
+            stage.load(store, wrote)?;
+            return Ok(true);
+        }
+        let pays = stage_pays(store, live, m * listed);
+        if pays && first {
+            stage.open(k, store, std::slice::from_ref(&(0..end)))?;
+        } else if pays {
+            stage.open(k, store, &[0..end, ring])?;
+        }
+        Ok(pays)
     }
 
     /// Every row's index key stored at its position, then each row's list of the positions up to its
@@ -822,10 +875,15 @@ impl Attention<'_> {
         l: usize,
         (first, lister): (bool, usize),
         (u, m): (usize, usize),
+        staged: bool,
         fault: FaultSink,
     ) -> Result<(), GpuError> {
         let (gpu, sh) = (self.gpu, self.sh);
         let stream = gpu.stream();
+        let kv: &DeviceTensor<u16> = match self.stage.as_deref().filter(|_| staged) {
+            Some(stage) => stage,
+            None => &self.stores[l].latent,
+        };
         let p = &mut *self.p;
         let (b, unit) = (&mut p.rows, &p.units[u]);
         let (lists, counts, stride) = if first {
@@ -841,11 +899,11 @@ impl Attention<'_> {
             let q = span(WHAT, &b.q_cur, s0 * q_row, n * q_row)?;
             let list = span(WHAT, lists, s0 * stride, n * stride)?;
             let counts = span(WHAT, counts, s0, n)?;
-            self.k.flash.enqueue_flash_latent_mma_sel(
+            self.k.flash.enqueue_flash_latent_mma_sel_fmt(
                 stream,
                 FlashSelArgs {
                     q: &q,
-                    kv: &self.stores[l].latent,
+                    kv,
                     list: &list,
                     counts: &counts,
                     stride,
@@ -860,6 +918,7 @@ impl Attention<'_> {
                     part_ms: &mut b.part_ms,
                     fault,
                 },
+                sh.kv,
             )?;
             self.k.flash.enqueue_flash_merge_sel(
                 stream,

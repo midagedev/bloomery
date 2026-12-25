@@ -281,6 +281,12 @@ impl CachePolicy {
         self.ttl.filter(|&s| s > 0).map(Duration::from_secs)
     }
 
+    /// What `--kv-giveback` asks; `None` leaves it to the seat's default.
+    #[must_use]
+    pub fn giveback_set(&self) -> Option<Giveback> {
+        self.giveback
+    }
+
     /// The give-back in force: off unless `--kv-giveback reset`.
     #[must_use]
     pub fn giveback(&self) -> Giveback {

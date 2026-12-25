@@ -68,6 +68,7 @@ pub(crate) mod elastic;
 pub(crate) mod host;
 pub(crate) mod host_grow;
 pub(crate) mod kv;
+pub(crate) mod kv_stage;
 
 use self::host::{HostPage, RawMap};
 use self::kv::CardKeep;
@@ -860,6 +861,19 @@ impl Room {
         Ok(())
     }
 
+    /// The device bytes of the backed pages none of the first `positions` positions' rows lie on: what
+    /// [`Room::settle_within`] gives back of a sequence that reached them. 0 for a host-backed room.
+    pub(crate) fn backed_past(&self, positions: usize) -> u64 {
+        if matches!(self.backing, Backing::Host) {
+            return 0;
+        }
+        let want = self.wanted(positions);
+        let pages = (0..want.len())
+            .filter(|&i| !want[i] && self.own(i).is_some())
+            .count();
+        (pages * self.page) as u64
+    }
+
     /// The device bytes of the pages the rows of the first `positions` positions lie on that
     /// hold no memory of their own: what a sequence that reaches `positions` still asks of
     /// the card ([`Room::asks`] of a room that backed none). A host-backed page is not a
@@ -1349,6 +1363,11 @@ impl<V: Views> Roomed<V> {
         self.rooms
             .iter_mut()
             .try_for_each(|r| r.settle_within(within))
+    }
+
+    /// [`Room::backed_past`] summed over the rooms.
+    pub(crate) fn backed_past(&self, positions: usize) -> u64 {
+        self.rooms.iter().map(|r| r.backed_past(positions)).sum()
     }
 
     /// The device bytes the first `positions` positions' pages still lack, over every room

@@ -19,7 +19,8 @@ use std::sync::Arc;
 use cuda_core::{CudaStream, DeviceBuffer, sys};
 
 use super::bulk::{
-    BulkCfg, BulkHost, BulkLane, BulkStats, Loan, LoanLayer, Ring, Rooms, Segment, tail_room,
+    BulkCfg, BulkHost, BulkLane, BulkStats, Loan, LoanLayer, LoanStep, Ring, Rooms, Segment,
+    tail_room,
 };
 use super::slots::{HOST, Slot, SlotMap};
 use super::swap::{SwapMachine, SwapSource};
@@ -260,6 +261,48 @@ impl BulkLayers {
     #[must_use]
     pub fn need(&self) -> usize {
         self.cfg.segments * (self.segment + SEGMENT_PAD)
+    }
+
+    /// Why no call can borrow the segments now, with nothing lent; `None` where one can, its span mapped
+    /// for [`BulkLayers::open`]. A cache that grows takes the slots `machine` holds, and a reset gives them
+    /// back; and the card may refuse the mapping.
+    ///
+    /// # Errors
+    /// The way back of the call before ([`BulkLayers::settle`]).
+    pub fn short(
+        &mut self,
+        machine: &SwapMachine,
+        stream: &CudaStream,
+    ) -> Result<Option<String>, GpuError> {
+        let need = self.need();
+        let Room::Lent(h) = &mut self.room else {
+            return Ok(None);
+        };
+        let lends = h.loan.holds(|l| machine.standing_slots(l));
+        if lends < need {
+            let held: usize = self.at.keys().map(|&l| machine.standing_slots(l)).sum();
+            return Ok(Some(format!(
+                "a long prompt borrows {need} B of the card's expert slots, and the {held} the cache \
+                 leaves there lend {lends} B"
+            )));
+        }
+        h.settle()?;
+        Ok(match h.fit(machine, stream) {
+            Ok(_) => None,
+            Err(e) => Some(format!(
+                "the card's expert slots map into no span to lend: {e}"
+            )),
+        })
+    }
+
+    /// A gate's FAIL-first: the loan's next `step` fails at its lender `at` ([`BulkHost::fail_next`]).
+    /// Whether the segments are lent.
+    pub fn fail_next(&mut self, step: LoanStep, at: usize) -> bool {
+        let Room::Lent(h) = &mut self.room else {
+            return false;
+        };
+        h.fail_next(step, at);
+        true
     }
 
     /// Wait until the lent slots hold their experts again ([`BulkHost::settle`]).

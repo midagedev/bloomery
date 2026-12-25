@@ -200,6 +200,9 @@ generate_ds41 flash_latent 0 0
 generate_ds41 flash_latent_mma 0 0
 # PIN(2026-11-02): flash_latent_mma_sel shares flash_latent_mma's body (the same walk macro or row body, a per-token key list or row position), pinned at flash_latent_mma's cc 12.1 value here (24 spill, 8 JIT local) until a cc 12.1 scan runs; sm_86 measured 0/0.
 generate_ds41 flash_latent_mma_sel 0 0
+# PIN(2026-12-26): the roped latent's packed rows (crates/gpu/src/flash.rs, crates/gpu/src/fused.rs): spill measured by ptx-scan --no-jit, ptxas 13.3.73 sm_121a;
+# JIT local 0 [derived: 0 at sm_120a on cc 12.0], unmeasured here until a card's first scan.
+generate_ds41 flash_latent_mma_sel_quant 0 0
 # PIN(2026-11-18): flash_latent_mma_win (a ring row) and flash_latent_mma_win_stage (below, a ring-or-staging row), the sink, window and ring-commit forms of the latent walk (crates/gpu/src/flash.rs), at the cc 12.0 scan's values (tools/ref/ptx-shapes/sm_120a-cc12.0.tsv, ptxas 13.3.73 sm_120a: 16 spill, 8 B JIT local, flash_latent_mma_sel's measured cc 12.0 values), not measured on cc 12.1 (the table's card) until a scan on it runs.
 generate_ds41 flash_latent_mma_win 0 0
 # PIN(2026-11-18): flash_latent_mma_win_stage, the staged form of flash_latent_mma_win above: the same measurement and values.
@@ -451,6 +454,8 @@ generate_ds41 kv_norm_rope_append 0 0
 # PIN(2026-11-02): kv_norm_rope_append_rows shares kv_norm_rope_append's body (the same walk macro or row body, a per-token key list or row position), pinned at kv_norm_rope_append's cc 12.1 value here (0 spill, 0 JIT local) until a cc 12.1 scan runs; sm_86 measured 0/0.
 # PIN(2026-11-02): vis_attn_h128 and vis_rope2d_h128 share vis_attn_h80's and vis_rope2d_h72's bodies (the head size a const), pinned at their 0/0 [derived: the same body], not measured at this arch until a scan there.
 generate_ds41 kv_norm_rope_append_rows 0 0
+generate_ds41 kv_norm_rope_rows 0 0
+generate_ds41 roped_latent_pack 0 0
 generate_ds41 latent_extra_rms_append 0 0
 generate_ds41 latent_rms_append 0 0
 generate_ds41 ln_rows 0 0

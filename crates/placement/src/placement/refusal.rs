@@ -380,6 +380,23 @@ pub enum PlacementError {
         need: u64,
         room: u64,
     },
+    /// A plan at a K/V floor whose rooms stay on the card and could not reach the plan's context
+    /// ([`super::elastic::grows`]): past the floor they take `need` bytes, and the card finds `room`
+    /// of them, `free` it has left and the slots its residency machine gives up less the ones kept.
+    /// A smaller context, or one laid out whole at the start, is what it asks for.
+    #[error(
+        "card {card}: the cache rows of positions {floor} to {ctx} take {need} B, and the card finds \
+         {room} B for them as a chat grows: {free} B free and {} B its expert residency gives up",
+        .room.saturating_sub(*.free)
+    )]
+    CardGrowth {
+        card: String,
+        floor: u64,
+        ctx: u64,
+        need: u64,
+        room: u64,
+        free: u64,
+    },
     /// The host's room leaves the unset residency's churn pool less than it
     /// needs at the highest count of pinned experts the card slots hold, where
     /// the pool is smallest ([`super::ctx_ask::residency_pool_floor`]): the word

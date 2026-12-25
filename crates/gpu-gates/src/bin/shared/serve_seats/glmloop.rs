@@ -17,8 +17,8 @@
 //! The seat itself is the common owner's ([`super::hybrid`]), its records the common hybrid seat's
 //! (`record::BLOOMERY_SERVE_HYBRID`).
 
-use bloomery_gpu::GpuModel;
 use bloomery_gpu::host::swap::Residency;
+use bloomery_gpu::{ElasticBody as _, GpuModel, KvGiveback};
 use bloomery_gpu_gates::generate::Place;
 use bloomery_gpu_gates::{GateError, bind, llama_launch, record, side_seat};
 use bloomery_levers::Levers;
@@ -26,6 +26,7 @@ use gguf::Split;
 use model::arch::Arch;
 use model::arch::glm_loop::hparams::Hparams;
 use model::arch::glm_loop::place::{self, PlanInputs};
+use model::arch::kv_quant::KvPair;
 use model::placement::{PlacementError, Plan};
 use serve::ServeError;
 
@@ -40,16 +41,18 @@ const USAGE: &str = "usage: bloomery-serve --model glmloop [-m PATH | --hf <repo
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] \
                      [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] \
-                     [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--checkpoint-budget SIZE] \
+                     [--output-lang-gloss on|off] [--cache-type-k TYPE] [--kv-floor POSITIONS|off] \
+                     [--kv-giveback off|reset] [--cache-ttl SECONDS] [--checkpoint-budget SIZE] \
                      [--api-key KEY] [--api-key-file FNAME]";
 
-/// The levers this seat acts on: the plan's card budget, the expert residency (unset, the common serving
-/// word), the host set's load settings, the engine
-/// thread's pin, the host legs' lane rule, the start screen, the schema jump and the step statistics
+/// The levers this seat acts on: the plan's card budget and margin, the cache's floor, the expert
+/// residency (unset, the common serving word), the host set's load settings, the engine thread's pin, the
+/// host legs' lane rule, the start screen, the schema jump and the step statistics
 /// (`BLOOMERY_STEP_STATS`: the common hybrid seat's `stat step` a pass), the units a prompt walk runs and
 /// the expert stream's word (the common rule).
 pub const ACTS_ON: &[&str] = &[
     bloomery_levers::CARD_BUDGET,
+    bloomery_levers::CARD_MARGIN,
     bloomery_levers::RESIDENCY,
     bloomery_levers::HOST_POPULATE,
     bloomery_levers::HOST_LOCK,
@@ -60,6 +63,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::SCREEN,
     bloomery_levers::SCHEMAJUMP,
     bloomery_levers::STEP_STATS,
+    bloomery_levers::KV_FLOOR,
     bloomery_levers::PREFILL_GROUP,
     bloomery_levers::XSTREAM,
     bloomery_levers::BULK_PROMPT,
@@ -87,9 +91,13 @@ impl Family for GlmLoop {
     const ALIAS: &'static str = "glm-5.4";
     const FAMILY: &'static str = "glmloop";
     const SERVES: &'static str = "glm_loop";
+    const KV_QUANT: bool = true;
+    const KV_UNSET: KvPair = place::LATENT_KV;
     /// Seven eighths. A policy: a position costs the card what 1/126 of an expert does, and the experts on
     /// the card are what the residency moves and what a long prompt borrows, which takes about 1,050.
     const CTX_KEEPS: Option<(u64, u64)> = Some((7, 8));
+    /// A long chat takes the experts a long prompt borrows, so the next chat starts with them again.
+    const GIVES_BACK: bool = true;
 
     fn accepts(arch: Arch) -> bool {
         matches!(arch, Arch::GlmLoop)
@@ -175,6 +183,15 @@ impl Family for GlmLoop {
         Ok(Some(format!("{line} {bulk}{}", least.unwrap_or_default())))
     }
 
+    fn prompt_note(
+        m: &mut GpuModel<bloomery_gpu_glmloop::Body>,
+    ) -> Result<Option<String>, GateError> {
+        let went = m.body_parts(NAME)?.2.bulk_went();
+        Ok(went.map(|why| {
+            format!("bulk prompt: long prompts share the experts with the host from here: {why}")
+        }))
+    }
+
     /// The call's bulk walks (`stat bulk`).
     fn prompt_stat(
         m: &mut GpuModel<bloomery_gpu_glmloop::Body>,
@@ -192,6 +209,40 @@ impl Family for GlmLoop {
                 .u("walk_us", us(t.walk))
                 .u("back_us", us(t.back))
         }))
+    }
+
+    fn set_kv_giveback(
+        m: &mut GpuModel<bloomery_gpu_glmloop::Body>,
+        mode: KvGiveback,
+    ) -> Result<(), GateError> {
+        m.body_parts(NAME)?
+            .2
+            .set_kv_giveback(mode)
+            .map_err(|e| format!("--kv-giveback reset: {e}").into())
+    }
+
+    fn gave_back_bytes(m: &GpuModel<bloomery_gpu_glmloop::Body>) -> Option<u64> {
+        Some(m.body(NAME).ok()?.kv_giveback_stats().fill_bytes)
+    }
+
+    fn note_giveback(
+        m: &mut GpuModel<bloomery_gpu_glmloop::Body>,
+        wall: std::time::Duration,
+    ) -> Result<(), GateError> {
+        let (_, _, body) = m.body_parts(NAME)?;
+        let moves = body.take_moves();
+        super::elastic::note_giveback(
+            wall,
+            &moves,
+            &body.kv_giveback_stats(),
+            &body.kv_giveback_phases(),
+        );
+        Ok(())
+    }
+
+    fn rooms(b: &bloomery_gpu_glmloop::Body) -> Option<(usize, usize, usize)> {
+        let (card, host) = b.room_mapped();
+        Some((card, host, b.store_bytes()))
     }
 
     fn register(args: &[String]) {

@@ -55,8 +55,9 @@
 //! the bulk prompt, its walk's units and the expert stream off, and says why on one line. FAIL-first: a seat
 //! that keeps the walk's units there.
 //!
-//! `long_prompts_stream_whole_layers`: a server at the serving defaults on a card budget that leaves about a
-//! sixth of the experts to the host, so that a long walk borrows most of the card's slots. A prompt whose
+//! `long_prompts_stream_whole_layers`: a server at the serving defaults but for its cache's form
+//! ([`BULK_FORM`]), on a card budget that leaves about a sixth of the experts to the host, so that a long walk
+//! borrows most of the card's slots. A prompt whose
 //! walk is an id under the least length ([`bloomery_gpu_glmloop::bulk_least`]) copies nothing and one an id
 //! longer streams whole layers (`stat bulk`), all of its ids but the [`CHECKPOINT_TAIL`] past its last
 //! checkpoint, at the units a walk of such a load; so does a second turn, from the prefix the slot kept; a request whose client leaves while its prompt runs makes no answer, and the
@@ -65,6 +66,28 @@
 //! and flips land after the first loan. FAIL-first: steps that do not wait for the lent slots' experts, a
 //! long walk that takes its positions from 0, a least length an id off either way, a loan never given back,
 //! a server that does not see its client leave, and residency boundaries that end at the first loan.
+//!
+//! `a_long_prompt_outgrows_the_floor`: a server whose plan spreads the experts at a cache of [`FLOOR`]
+//! positions, on a card budget that leaves some to the host, and once its first prompt has backed the floor's
+//! pages this process holds what the card has free ([`squeeze`]); the cache's form, its place and the room given
+//! back at a reset are what a server takes with neither flag nor lever set. A prompt of [`FLOOR_IDS`] takes the
+//! pages of its rows from the experts (`elastic give-back`), none on the host (`kv room`), and still streams
+//! whole layers: the rooms are fitted before the walk borrows the slots. A short prompt after it finds the
+//! rooms back at the floor and the experts filled again (`elastic fill`), and the long one runs a second time
+//! from there.
+//!
+//! `a_cache_too_deep_for_whole_layers_says_so`: the same with an `f16` cache, on a budget whose experts lend
+//! a long prompt its segments at a call's first checkpoint ([`CHECKPOINT_EVERY`]) and no longer once
+//! [`DEEP_IDS`] positions are held. A prompt at the floor streams whole layers. The deep one streams them up to that checkpoint and not
+//! past it, the turn after it does not, and the server says why once. A request that shares the deep one's
+//! rows up to the checkpoint and little more streams them again: the cut gives the pages past it back. So
+//! does the first prompt, after a reset.
+//!
+//! Each answer of both is within its [`FloorAsk::apart`] of a server's that holds its experts and its whole cache on
+//! the card. FAIL-first: a fit that takes slots whose lent experts are still on their way back, a reset that
+//! gives nothing back, a cut that gives nothing back, one that gives back rows the sequence still reads, a call that fits its rooms through its end before its
+//! first segment, a long call that asks for its segments whatever the slots hold, and a seat that drops the
+//! cache's form.
 
 #[cfg(all(feature = "deepseek41", feature = "glmloop"))]
 fn main() -> std::process::ExitCode {
@@ -86,24 +109,30 @@ fn main() -> std::process::ExitCode {
 mod serve_gate;
 
 #[cfg(all(feature = "deepseek41", feature = "glmloop"))]
+#[path = "shared/kv_squeeze.rs"]
+mod kv_squeeze;
+
+#[cfg(all(feature = "deepseek41", feature = "glmloop"))]
 mod gate {
     use std::io::{BufRead, BufReader, Write};
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
+    use bloomery_gpu::Gpu;
     use bloomery_gpu::host::xstream::XMode;
     use bloomery_gpu_gates::serve_client::{
         ChatReply, SeatGate, Served, check, completion, curl, file_template, json_of, metric,
         repeated_ids, residency_lever_resolved, scripted_call, server_log, tokenized,
     };
     use bloomery_gpu_gates::{GateError, record, ref_model_path, tier};
-    use bloomery_gpu_glmloop::rings::CHECKPOINT_TAIL;
+    use bloomery_gpu_glmloop::rings::{CHECKPOINT_EVERY, CHECKPOINT_TAIL};
     use bloomery_gpu_glmloop::{WALK_UNITS, bulk_least};
     use gguf::Split;
     use model::arch::glm_loop::place::PlanInputs;
     use serde_json::{Value, json};
 
+    use crate::kv_squeeze::squeeze;
     use crate::serve_gate;
 
     /// The slot's positions the server is asked for.
@@ -169,13 +198,37 @@ mod gate {
     const PLANNED_WITHOUT: &str = "bulk prompt: planned without its walk of 8 units:";
     /// The tokens each of its answers makes.
     const BULK_TOKENS: usize = 24;
-    /// The share of the card's experts its budget leaves to the host, one in so many: near the most that
+    /// The share of the card's experts its budget leaves to the host: near the most that
     /// leaves the card two layers' room to lend, so that the host has experts for the residency to move.
-    const BULK_HOST_SHARE: u64 = 6;
+    const BULK_HOST_SHARE: (u64, u64) = (1, 6);
     /// The largest difference of a logprob between its two servers, which sum the experts by other
     /// kernels. PIN(2026-12-25): the most of 31 answers read 0.0025, and one whose walk took its positions
     /// from 0 read 0.1007.
     const BULK_APART: f64 = 5e-3;
+    /// The form its caches are in, whose rows keep every bit: a 4-bit row turns a rounding of the kernels
+    /// into a step of its code, 0.0187 between these two servers without a walk.
+    const BULK_FORM: [&str; 2] = ["--cache-type-k", "f16"];
+    /// The positions the floor clause's plan spreads its experts at, its server's context, and its long
+    /// prompt: past a page of every index's keys, and past one of a layer's rows in hq4.
+    const FLOOR: &str = "1024";
+    const FLOOR_CTX: usize = 9_728;
+    const FLOOR_IDS: usize = 9_400;
+    /// The second floor clause's context, its deep prompt, which ends under two of a call's checkpoints, and
+    /// what that one's next turn adds, a long call.
+    const TOO_DEEP_CTX: usize = 33_792;
+    const DEEP_IDS: usize = 32_000;
+    const DEEP_TURN: usize = BULK_LEAST + 50;
+    /// The ids the request after the cut shares with the deep prompt past the checkpoint it keeps.
+    const CUT_PAST: usize = 64;
+    /// Its cache's form, whose rows are the widest: the more experts lie between what lends and what does not.
+    const DEEP_FORM: [&str; 2] = BULK_FORM;
+    /// The share of the card's experts that clause's budget leaves to the host: the card keeps 1,072 of
+    /// 1,280. About 1,020 lend the segments; the rows up to the checkpoint and the cut's end take 35, and
+    /// the deep prompt's 70 [derived: 7,680 B a position, slots of 3.5 MB].
+    const DEEP_HOST_SHARE: (u64, u64) = (13, 80);
+    /// What the seat says of a long call it runs without whole layers.
+    const WITHOUT_BULK: &str =
+        "bulk prompt: long prompts share the experts with the host from here:";
     const DEEP_TEXT: &str = "A ship left the harbour at dawn with a cargo of salt and copper.";
     const DEEP_OTHER: &str = "Seven quiet lamps burned above the empty station platform.";
 
@@ -413,7 +466,7 @@ mod gate {
         Ok(())
     }
 
-    /// The card budget that leaves about one in `share` of the card's experts to the host at `ctx`
+    /// The card budget that leaves about `part` in `of` of the card's experts to the host at `ctx`
     /// positions, `None` where the plan already leaves the host some. A budget keeps room of its own
     /// beside the experts, so the bytes the free plan takes less the share are a first guess: a plan under it
     /// says how many experts it is off. A plan that cannot lend a long prompt its segments gives its walk's
@@ -422,19 +475,19 @@ mod gate {
         seat: &SeatGate,
         dir: &Path,
         file: &Path,
-        (ctx, share): (u64, u64),
-        units: Option<usize>,
+        (ctx, (part, of), flags): (u64, (u64, u64), &[&str]),
+        more: &[(&str, Option<&str>)],
     ) -> Result<Option<String>, GateError> {
         let ctx = ctx.to_string();
-        let units = units.map(|n| n.to_string());
         let planned = |budget: Option<&str>| -> Result<(u64, u64, u64, String), GateError> {
-            let levers = [
+            let mut levers = vec![
                 (bloomery_levers::CARD_BUDGET, budget),
                 (bloomery_levers::RESIDENCY, None),
-                (bloomery_levers::PREFILL_GROUP, units.as_deref()),
             ];
+            levers.extend_from_slice(more);
             let at = (dir, "residency-plan");
-            let (status, log, text) = seat.plan_under(at, file, &["--ctx", &ctx], &levers)?;
+            let args = [&["--ctx", ctx.as_str()], flags].concat();
+            let (status, log, text) = seat.plan_under(at, file, &args, &levers)?;
             if !status.success() {
                 return Err(format!("the plan under a card budget of {budget:?} failed").into());
             }
@@ -460,8 +513,8 @@ mod gate {
             })
             .and_then(|(cards, _)| cards.rsplit_once(':')?.1.parse::<u64>().ok())
             .ok_or("the plan prints no card bytes")?;
-        let guess = takes - bytes / share;
-        let want = all - all / share;
+        let guess = takes - bytes * part / of;
+        let want = all - all * part / of;
         let (got, ..) = planned(Some(&guess.to_string()))?;
         let budget = (guess + want * (bytes / all) - got * (bytes / all)).to_string();
         let (got, host, ..) = planned(Some(&budget))?;
@@ -480,7 +533,7 @@ mod gate {
         seat: &SeatGate,
         d: &Path,
         file: &Path,
-        ctx: u64,
+        (ctx, flags): (u64, &[&str]),
         levers: &[(&str, Option<&str>)],
     ) -> Result<(Served, String), GateError> {
         std::fs::create_dir_all(d)?;
@@ -493,6 +546,7 @@ mod gate {
         }
         args.extend(["--port", "0", "--ctx"].map(str::to_owned));
         args.push(ctx.to_string());
+        args.extend(flags.iter().map(|&f| f.to_owned()));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut server = Served::spawn_cmd(cmd, &args, d)?;
         let addr = server.address(&d.join("server.err"), 1000, Duration::from_secs(1))?;
@@ -505,14 +559,20 @@ mod gate {
             model: c.model,
             kinds: c.kinds,
         };
-        let budget = split_budget(&seat, dir, file, (CTX, 2), None)?;
+        let budget = split_budget(
+            &seat,
+            dir,
+            file,
+            (CTX, (1, 2), &[]),
+            &[(bloomery_levers::PREFILL_GROUP, None)],
+        )?;
         let d = dir.join("residency");
         let levers = [
             (bloomery_levers::RESIDENCY, None),
             (bloomery_levers::CARD_BUDGET, budget.as_deref()),
             (bloomery_levers::STEP_STATS, Some("1")),
         ];
-        let (mut server, addr) = start(&seat, &d, file, CTX, &levers)?;
+        let (mut server, addr) = start(&seat, &d, file, (CTX, &[]), &levers)?;
         let err = d.join("server.err");
         let url = |p: &str| format!("http://{addr}{p}");
         let log = server_log(&err, c.kinds)?;
@@ -573,7 +633,13 @@ mod gate {
             model: c.model,
             kinds: c.kinds,
         };
-        let budget = split_budget(&seat, dir, file, (CTX, 2), None)?;
+        let budget = split_budget(
+            &seat,
+            dir,
+            file,
+            (CTX, (1, 2), &[]),
+            &[(bloomery_levers::PREFILL_GROUP, None)],
+        )?;
         let ctx = CTX.to_string();
         let planned = |name: &str, off: bool| -> Result<(u64, bool), GateError> {
             let word = |w| off.then_some(w);
@@ -611,7 +677,9 @@ mod gate {
         let ctx = BULK_CTX as u64;
         let dir = dir.join("bulk");
         std::fs::create_dir_all(&dir)?;
-        let budget = split_budget(&seat, &dir, file, (ctx, BULK_HOST_SHARE), Some(WALK_UNITS))?;
+        let units = WALK_UNITS.to_string();
+        let walk = [(bloomery_levers::PREFILL_GROUP, Some(units.as_str()))];
+        let budget = split_budget(&seat, &dir, file, (ctx, BULK_HOST_SHARE, &BULK_FORM), &walk)?;
         let levers = [
             (bloomery_levers::RESIDENCY, None),
             (bloomery_levers::BULK_PROMPT, None),
@@ -621,7 +689,7 @@ mod gate {
             (bloomery_levers::STEP_STATS, Some("1")),
         ];
         let d = dir.join("served");
-        let (mut server, addr) = start(&seat, &d, file, ctx, &levers)?;
+        let (mut server, addr) = start(&seat, &d, file, (ctx, &BULK_FORM), &levers)?;
         let url = |p: &str| format!("http://{addr}{p}");
         let ask =
             |name: &str, ids: &[u32], cache| probed(&url, &d, name, (ids, BULK_TOKENS, cache));
@@ -677,7 +745,7 @@ mod gate {
             (bloomery_levers::XSTREAM, None),
             (bloomery_levers::CARD_BUDGET, None),
         ];
-        let (mut server, addr) = start(&seat, &d, file, ctx, &levers)?;
+        let (mut server, addr) = start(&seat, &d, file, (ctx, &BULK_FORM), &levers)?;
         let url = |p: &str| format!("http://{addr}{p}");
         let mut alike = true;
         for ((name, ids), got) in asked.iter().zip([&first, &second, &short, &after]) {
@@ -713,6 +781,214 @@ mod gate {
             && second["timings"]["cache_n"].as_u64() == Some(held)
             && ran < HUNG_AT as f64
             && landed > 0)
+    }
+
+    /// One server's answers to prompts, each with its [`FloorAsk`]'s name and band, and its log.
+    type Told = (Vec<(Value, &'static str, f64)>, record::Log, String);
+
+    /// A floor clause's prompt: its ids, the tokens asked, whether the slot's prefix is kept, and the
+    /// largest difference of a logprob between the clause's two servers. That is twice what a third server
+    /// reads there, one of the same split that moves no expert, lends no slot and grows into free memory:
+    /// what the host's kernels and the card's alone put between two sums of the experts.
+    // PIN(2026-12-26, RTX 5090): each `apart` below, beside what it doubles.
+    struct FloorAsk {
+        name: &'static str,
+        ids: Vec<u32>,
+        n: usize,
+        keep: bool,
+        apart: f64,
+    }
+
+    type Asks = Vec<FloorAsk>;
+
+    /// `asks` of a server whose plan spreads its experts at [`FLOOR`] positions and leaves `share` of them to
+    /// the host at `ctx` positions, and of one that holds every expert and its whole cache on the card:
+    /// whether each answer is within its [`FloorAsk::apart`] of the other's, and the first server's log.
+    fn past_floor(
+        c: &serve_gate::Clauses,
+        (dir, file): (&Path, &Path),
+        (ctx, share): (usize, (u64, u64)),
+        flags: &[&str],
+        asks: impl Fn(&dyn Fn(&str) -> String) -> Result<Asks, GateError>,
+    ) -> Result<(bool, record::Log, String), GateError> {
+        let seat = SeatGate {
+            model: c.model,
+            kinds: c.kinds,
+        };
+        std::fs::create_dir_all(dir)?;
+        let units = WALK_UNITS.to_string();
+        let plan = [
+            (bloomery_levers::KV_FLOOR, Some(FLOOR)),
+            (bloomery_levers::PREFILL_GROUP, Some(units.as_str())),
+        ];
+        let ctx = ctx as u64;
+        let budget = split_budget(&seat, dir, file, (ctx, share, flags), &plan)?;
+        let served = |whole: bool| -> Result<Told, GateError> {
+            let d = dir.join(if whole { "whole" } else { "served" });
+            let set = |w| whole.then_some(w);
+            let budget = budget.as_deref().filter(|_| !whole);
+            let levers = [
+                (bloomery_levers::RESIDENCY, set("off")),
+                (bloomery_levers::BULK_PROMPT, set("off")),
+                (bloomery_levers::PREFILL_GROUP, None),
+                (bloomery_levers::XSTREAM, None),
+                (bloomery_levers::KV_HOST, None),
+                (bloomery_levers::KV_FLOOR, (!whole).then_some(FLOOR)),
+                (bloomery_levers::CARD_BUDGET, budget),
+                (bloomery_levers::STEP_STATS, Some("1")),
+            ];
+            let (mut server, addr) = start(&seat, &d, file, (ctx, flags), &levers)?;
+            let url = |p: &str| format!("http://{addr}{p}");
+            let asks = asks(&url)?;
+            // The first prompt backs the floor's pages; the budget is the plan's alone, so from there on
+            // this process holds what the card has free beside the server.
+            let mut held = None;
+            let mut said = Vec::new();
+            for a in &asks {
+                let answer = probed(&url, &d, a.name, (&a.ids, a.n, a.keep && !whole))?;
+                said.push((answer, a.name, a.apart));
+                if !whole && held.is_none() {
+                    let gpu = Gpu::new()?;
+                    held = Some((squeeze(&gpu)?, gpu));
+                }
+            }
+            server.stop()?;
+            let err = d.join("server.err");
+            let text = std::fs::read_to_string(&err)?;
+            Ok((said, server_log(&err, c.kinds)?, text))
+        };
+        let (got, log, text) = served(false)?;
+        let (want, ..) = served(true)?;
+        let mut alike = true;
+        for ((got, name, apart), (want, ..)) in got.iter().zip(&want) {
+            let read = Apart::of(got, want)?;
+            let within = read.within(*apart);
+            println!(
+                "past the floor, {name}: {} ids, {} of them as the whole cache's; logprobs apart by \
+                 {:.4} (at most {apart}) {within}",
+                read.ids.len(),
+                read.follows(*apart).0,
+                read.logprob,
+            );
+            alike &= within;
+        }
+        Ok((alike, log, text))
+    }
+
+    /// The ids each prompt call of `log` streamed whole layers for.
+    fn walked(log: &record::Log) -> Result<Vec<u64>, GateError> {
+        log.all(&record::STAT_BULK)?
+            .iter()
+            .map(|b| b.u64("ids").map_err(Into::into))
+            .collect()
+    }
+
+    /// `a_long_prompt_outgrows_the_floor` (the module's doc).
+    fn outgrows_floor(c: &serve_gate::Clauses, dir: &Path, file: &Path) -> Result<bool, GateError> {
+        let dir = dir.join("floor");
+        let (alike, log, text) =
+            past_floor(c, (&dir, file), (FLOOR_CTX, BULK_HOST_SHARE), &[], |url| {
+                let long = repeated_ids(url, DEEP_TEXT, FLOOR_IDS)?;
+                let short = tokenized(url, STEPPED_TEXT)?;
+                // In hq4: 0.0408 the short prompt, 0.0050 the long one.
+                let ask = |name, ids: &Vec<u32>, apart| FloorAsk {
+                    name,
+                    ids: ids.clone(),
+                    n: BULK_TOKENS,
+                    keep: false,
+                    apart,
+                };
+                Ok(vec![
+                    ask("floor", &short, 8.2e-2),
+                    ask("first", &long, 1.0e-2),
+                    ask("short", &short, 8.2e-2),
+                    ask("second", &long, 1.0e-2),
+                ])
+            })?;
+        let rooms = log
+            .all(&record::KV_ROOM)?
+            .iter()
+            .map(|r| {
+                Ok((
+                    r.u64("positions")?,
+                    r.u64("mapped_bytes")?,
+                    r.u64("kv_host_bytes")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, GateError>>()?;
+        // The load's, the floor's, the long prompt's, the reset's behind it and the second long one's: the
+        // reset leaves the floor's bytes, and both long prompts stand at the same.
+        let grown = matches!(rooms[..], [_, floor, first, reset, second]
+            if floor.1 == reset.1 && first.1 == second.1 && floor.1 < first.1)
+            && rooms.iter().all(|r| r.2 == 0);
+        let bytes = |kind, key| -> Result<u64, GateError> {
+            log.all(kind)?
+                .iter()
+                .map(|r| r.u64(key))
+                .sum::<Result<u64, _>>()
+                .map_err(Into::into)
+        };
+        let freed = bytes(&record::ELASTIC_GIVE_BACK, "freed")?;
+        let filled = bytes(&record::ELASTIC_FILL, "bytes")?;
+        let walked = walked(&log)?;
+        let streamed = walked.iter().filter(|&&ids| ids > 0).count();
+        let form = text.lines().find(|l| l.starts_with("kv cache:"));
+        println!(
+            "past the floor: {form:?}; (positions, card, host) bytes of the rooms {rooms:?}; experts' bytes \
+             given {freed}, filled again {filled}; ids a call streamed whole layers for {walked:?}"
+        );
+        let quantized = form.is_some_and(|l| l.contains("(default"));
+        Ok(alike && quantized && grown && freed > 0 && filled > 0 && streamed >= 2)
+    }
+
+    /// `a_cache_too_deep_for_whole_layers_says_so` (the module's doc).
+    fn outgrows_bulk(c: &serve_gate::Clauses, dir: &Path, file: &Path) -> Result<bool, GateError> {
+        let dir = dir.join("deep");
+        let (alike, log, text) = past_floor(
+            c,
+            (&dir, file),
+            (TOO_DEEP_CTX, DEEP_HOST_SHARE),
+            &DEEP_FORM,
+            |url| {
+                let floor = repeated_ids(url, DEEP_OTHER, BULK_LEAST + BULK_REST)?;
+                let deep = repeated_ids(url, DEEP_TEXT, DEEP_IDS)?;
+                let mut turn = deep.clone();
+                turn.extend(repeated_ids(url, DEEP_OTHER, DEEP_TURN)?);
+                let mut cut = deep[..CHECKPOINT_EVERY as usize + CUT_PAST].to_vec();
+                cut.extend(repeated_ids(
+                    url,
+                    DEEP_OTHER,
+                    BULK_LEAST + BULK_REST - CUT_PAST,
+                )?);
+                // One token, which the prompt makes: no step comes between the walk that lends the slots and
+                // the rooms that take them.
+                let ask = |name, ids, (n, keep), apart| FloorAsk {
+                    name,
+                    ids,
+                    n,
+                    keep,
+                    apart,
+                };
+                // In f16: 0.0016, 0.0051, 0.0132, 0.0131 and 0.0051.
+                Ok(vec![
+                    ask("floor", floor.clone(), (1, false), 3.2e-3),
+                    ask("deep", deep, (BULK_TOKENS, false), 1.0e-2),
+                    ask("turn", turn, (BULK_TOKENS, true), 2.6e-2),
+                    ask("cut", cut, (BULK_TOKENS, true), 2.6e-2),
+                    ask("after", floor, (BULK_TOKENS, false), 1.0e-2),
+                ])
+            },
+        )?;
+        let walked = walked(&log)?;
+        let told = text.matches(WITHOUT_BULK).count();
+        let over = BULK_LEAST as u64;
+        let want = [over, u64::from(CHECKPOINT_EVERY), 0, over, over];
+        println!(
+            "a cache too deep: ids a call streamed whole layers for {walked:?} (want {want:?}); \
+             told {told} times (want 1): {:?}",
+            text.lines().find(|l| l.contains(WITHOUT_BULK)),
+        );
+        Ok(alike && walked == want && told == 1)
     }
 
     pub fn run() -> Result<(), GateError> {
@@ -777,6 +1053,16 @@ mod gate {
             &mut ok,
             "long_prompts_stream_whole_layers",
             long_prompts(&c, &dir, &file)?,
+        );
+        check(
+            &mut ok,
+            "a_long_prompt_outgrows_the_floor",
+            outgrows_floor(&c, &dir, &file)?,
+        );
+        check(
+            &mut ok,
+            "a_cache_too_deep_for_whole_layers_says_so",
+            outgrows_bulk(&c, &dir, &file)?,
         );
         serve_gate::finish_one_slot(&c, ok)
     }

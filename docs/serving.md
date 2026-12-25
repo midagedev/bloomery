@@ -1288,22 +1288,23 @@ request waits or a turn runs on an engine whose slots take turns, the slot stays
 the sequence before its prompt, and when that request leaves before it runs, the next one to take the slot drops it. `/metrics` counts both drops (`prompt_cache_expired_total`,
 `slot_sequences_expired_total`) and `cache_ttl_seconds` states the setting from the moment the server answers.
 
-**`--kv-giveback off|reset`** (every K/V-floored CUDA seat: `inkling2`, `qwen38`, `ds41`, `kimik3`, `hy4`; `off` by
-default). On a mixed load the plan spreads the routed experts at a K/V floor (`--kv-floor`, 8,192 positions at the
+**`--kv-giveback off|reset`** (every K/V-floored CUDA seat: `inkling2`, `qwen38`, `ds41`, `kimik3`, `hy4`,
+`glmloop`; `off` by default, `reset` on `glmloop`). On a mixed load the plan spreads the routed experts at a K/V floor (`--kv-floor`, 8,192 positions at the
 serving defaults), and a sequence that grows past it takes card room from experts: the residency machine demotes card
 experts to the host for its K/V pages (on `qwen38` and `ds41`, where selected K/V planes default to
 `BLOOMERY_KV_HOST=spill`, K/V planes spill to host RAM past the card margin without demoting experts unless
-`BLOOMERY_KV_HOST=off` keeps them on the card or card-only rooms exhaust VRAM; `inkling2`, `hy4`, and `kimik3` back
-their K/V rooms on the card). With `off`, a reset leaves the pool as the sequence left it, so the next, shorter request
+`BLOOMERY_KV_HOST=off` keeps them on the card or card-only rooms exhaust VRAM; `inkling2`, `hy4`,
+`kimik3` and `glmloop` back their K/V rooms on the card). With `off`, a reset leaves the pool as the sequence left it, so the next, shorter request
 runs with fewer experts on the card until the server stops. With `reset`, the reset that ends a sequence (including
 `POST /cache/release` on an idle slot) gives the K/V pages past the floor back, backs the demoted experts' slots again
 and copies their experts in from the host, so the next sequence starts with the plan's pool (`POST /cache/release`
 reports the restored bytes in `"gave_back"`). Seats without a K/V floor refuse `reset` by name in the support table's
-words (`bloomery-serve --support`, `docs/support.md`, the K/V give-back column), and the five K/V-floored seats refuse
+words (`bloomery-serve --support`, `docs/support.md`, the K/V give-back column), and the six K/V-floored seats refuse
 it where the load has no K/V floor or no residency machine (a whole-card or host-only load, e.g. `Qwen4-35B-A3B`
 `UD-Q4_K_XL` on an uncapped 32 GB card where all 10,240 experts fit on the card). The seat prints one
-`kv_giveback reset wall_ms=` line a reset with the phases of its wall, and the reset's elastic records. **The default
-stays `off`.** Measured once on one RTX 5090 (600 W), Inkling-2-Small-UD-Q2_K_XL,
+`kv_giveback reset wall_ms=` line a reset with the phases of its wall, and the reset's elastic records. On `glmloop` an unset flag is `reset`
+wherever the load has both: its long prompts borrow the card's expert slots, and a pool one deep sequence left short
+would read every later long prompt with the host. **On the other seats the default stays `off`.** Measured once on one RTX 5090 (600 W), Inkling-2-Small-UD-Q2_K_XL,
 `--ctx-size 98304`, place `a`: after a 98,000-token request, the 512-token request ran at 38.534 tok/s with `reset` against
 38.540 tok/s on the same server's first request (-0.02 %), and a second 98,000-token request took 573.65 s with `reset`
 against 575.21 s with `off` (-0.27 %, inside the pair's 2.4 % noise); one pair, n = 1, `docs/cards/cache046-giveback-pair.card`.
@@ -1344,7 +1345,7 @@ live on the same RTX 5090.
 qwen3 seat refuses it.
 
 **The KV cache format.** `--cache-type-k` (`-ctk`) and `--cache-type-v` (`-ctv`) select the KV cache quantization tier
-(`f16`, `q8_0`, `hq4_1`/`q4_1`, `hq4`/`q4_0`, `hq3`/`q3_0`; default `f16`). For the 4-bit and 3-bit tiers, bloomery
+(`f16`, `q8_0`, `hq4_1`/`q4_1`, `hq4`/`q4_0`, `hq3`/`q3_0`; default `f16`, `hq4` on `glmloop`). For the 4-bit and 3-bit tiers, bloomery
 applies a self-inverse randomized Walsh-Hadamard rotation (`R = D · H_d · D`, matching the head/latent dimension: `H_128`,
 `H_256`, or `H_512`) in registers before per-block quantization so outlier channels spread uniformly with zero extra
 kernel launches or dynamic shared memory.
@@ -1355,9 +1356,23 @@ kernel launches or dynamic shared memory.
   the full/selecting attention KV planes quantize (including Qwen3.8's QSA sparse attention and in-file MTP38 draft).
   On `qwen38` and `qwen3`, the `BLOOMERY_QWEN3_KV` lever accepts the same single-side or `k/v` pair syntax, and `setup` /
   `load` print `cache=` and `cache_from=flag|lever|default`.
-- **Single-latent MLA-512 seats (`ds41`, `glm`):** Both DeepSeek V4.1 and GLM-5.3-Flash store one shared compressed
-  512-dim KV latent per token (RoPE keys stay unquantized `f16`), so `--cache-type-k` (`-ctk`) quantizes the latent via
-  in-register FWHT-512 (and `--cache-type-v`, if passed, must match `--cache-type-k`).
+- **Single-latent MLA-512 seats (`ds41`, `glm`, `glmloop`):** DeepSeek V4.1, GLM-5.3-Flash and GLM-5.4 store one shared
+  compressed 512-dim KV latent per token (RoPE keys stay unquantized `f16`), so `--cache-type-k` (`-ctk`) quantizes the
+  latent via in-register FWHT-512 (and `--cache-type-v`, if passed, must match `--cache-type-k`). `glmloop` keeps it in
+  `hq4` where neither flag is given, so that 262,144 positions leave the card more of its experts. What that costs, over
+  the last 511 of 4,096 ids of three texts, against the `f16` cache on the same placement (KL, and how often the first
+  token is the same), beside what the placement alone moves (the `f16` cache with every expert on the host):
+
+  | text | `hq4`, the default | `q8_0` | placement alone |
+  |---|---|---|---|
+  | Korean | 0.0209, 92.4 % | 0.0170, 94.1 % | 0.0163, 93.9 % |
+  | English | 0.0108, 96.1 % | 0.0061, 96.5 % | 0.0066, 96.9 % |
+  | code | 0.0302, 95.5 % | 0.0195, 97.1 % | 0.0183, 97.1 % |
+  | all three | 0.0206, 94.7 % | 0.0142, 95.9 % | 0.0137, 96.0 % |
+
+  Over the three, `hq4` moves the perplexity by +0.27 ± 0.61 %. `-ctk q8_0` moves no more than the placement does, and
+  takes 5.2 GB more of the card at 262,144 positions [derived]. `-ctk f16` keeps every bit, for a context up to the one
+  its refusal names.
 - **Prefix cache (`--cache-ram`):** Snapshots save and restore the quantized planes directly without re-quantizing.
 
 Measured on one RTX 5090 32 GB (see [`numbers.md`](numbers.md#hadamard-rotated-kv-cache-quantization-rtx-5090-32-gb)):
@@ -1748,25 +1763,37 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   is the template's `max`. A chat's next turn keeps the prefix it shares with the slot, and one that parts deep inside
   it goes back to the nearest checkpoint. The card's routed experts follow the text (`BLOOMERY_RESIDENCY`, on by
   default), and a looped layer's picks count at both of its visits; an answer can then depend on the requests before
-  it, and `off` keeps the plan's experts for repeatable text. With `--ctx-size` unset the context stops where the card
-  still holds seven eighths of the experts a layer that a 4,096-position context leaves it: 40,960 positions and 1,214
-  experts on an RTX 5090. A larger `--ctx-size` takes their room: 548 experts at 131,072, and at 196,608 too few are
-  left for them to follow the text. The start prints which gave way (`ctx note`). A prompt of 668 ids and more past
-  the prefix it keeps is read with every expert on the card: the ones it does not hold cross a whole layer at a time,
-  a layer ahead of the ids, into room borrowed from its own experts, which are all back before the second token. The
-  last 32 ids, and a shorter prompt, share the experts with the host. On an RTX 5090 a prompt read this way takes 14
-  to 16 s, whether it has 668 ids or 4,641 [derived; one of 4,126 ids took 14.4 s], and about 13 s more for each
-  further 4,096 [derived; one of 16,414 took 55.5 s]. From 4,642 ids to 5,121, and in the same stretch each 4,096 ids
-  further on, the ids shared are the last 33 to 512, which takes up to 10 s more [derived]; just past 16,384, from
-  16,418 ids to 17,051, they are the last 33 to 666. The borrowed room needs about 1,050 experts on the card
-  [derived], which an RTX 5090 holds up to a context of about 61,000. Past it every prompt is shared, no room is kept
-  for the rest, and the start says why (`bulk prompt:`); the load line's `bulk_prompt=` says whether it runs.
+  it, and `off` keeps the plan's experts for repeatable text. With `--ctx-size` unset it serves 262,144 positions. The
+  plan counts the cache at 8,192 of them and leaves the rest of an RTX 5090 to 1,509 experts (the server's `--plan` on
+  the file). A conversation that grows past that takes their room a little at a time, the same count off every layer:
+  at least 1,284 are left at 65,536 positions, 1,059 at 131,072 and 684 at 262,144 [derived], and the next conversation
+  has them back (`--kv-giveback`, section 6). The cache's form sets how fast it takes them (`--cache-type-k`, section
+  6): 37,824 B a position in `hq4`, the default, 57,792 in `q8_0` and 95,232 in `f16`. An unset context is never more
+  than the card can find room for as a chat grows: on a free RTX 5090 163,840 positions in `q8_0` (1,489 experts) and
+  106,496 in `f16` (1,457), and in any form fewer where another program holds a part of the card. The host's RAM counts
+  too, since an expert that leaves the card must be in it: with 222 GB of room for the model the residency keeps more
+  of its experts in place and the default is 53,248, and with 214 GB it turns itself off and the default is 81,920 with
+  1,317 experts, laid out at the start (the same `--plan`, `BLOOMERY_HOST_ROOM` set). The start's `ctx note:` line then
+  says why, and which form or `--ctx-size` serves the whole. A `--ctx-size` past what a chat could grow to is served
+  all the same, its rows laid out at the start with the experts that leaves: 262,144 in `q8_0` with 319. The most is
+  503,808 positions in `hq4`, 330,752 in `q8_0` and 199,680 in `f16`; more is refused at the start with that number.
+  The rows stay on the card: `BLOOMERY_KV_HOST` is refused by name. A prompt of 668 ids and more past the prefix it
+  keeps is read with every expert on the card: the ones it does not hold cross a whole layer at a time, a layer ahead
+  of the ids, into room borrowed from its own experts, which are all back before the second token. The last 32 ids, and
+  a shorter prompt, share the experts with the host. On an RTX 5090 a prompt read this way takes 14 to 16 s, whether it
+  has 668 ids or 4,641 [derived; one of 4,126 ids took 14.4 s], and about 13 s more for each further 4,096 [derived;
+  one of 16,414 took 55.5 s, one of 40,051 took 153 s, and one of 120,452 took 492 s beside compilers on the host].
+  From 4,642 ids to 5,121, and in the same stretch each 4,096 ids further on, the ids shared are the last 33 to 512,
+  which takes up to 10 s more [derived]; just past 16,384, from 16,418 ids to 17,051, they are the last 33 to 666. The
+  borrowed room needs about 1,050 experts on the card [derived], which an RTX 5090 has until a conversation is about
+  150,000 positions long, 100,000 in `q8_0` [derived]. Past it every prompt is shared until the next conversation, and
+  the server says why once (`bulk prompt:`). The load line's `bulk_prompt=` says whether whole layers cross at all.
   `BLOOMERY_BULK_PROMPT=off` keeps every prompt shared, and a load that cannot run it refuses `on` by name.
   `BLOOMERY_XSTREAM=split` streams a part of a shorter prompt's experts as well: it reads 542 ids in 7.1 s instead of
   11.7 s, and the room of its ring takes 4.6 % off the settled decode. A client that leaves during its prompt is
   noticed when the prompt has run. Not served: an image, a draft (no next-token layer is run, and the published file
-  holds none), a second slot, `--cache-ram` and slot files; the support table ([support.md](support.md)) has a line
-  for each.
+  holds none), a second slot, `--cache-ram` and slot files; the support table ([support.md](support.md)) has a line for
+  each.
 - **The hy4 seat (Hy4-Flash and Hy4.1-Flash).** One seat serves both: `--model hy4.1-flash` (or `hy4`) and
   `--model hy4-flash` start them by name, and `-m` or `--hf` names another file.
   It opens Tencent's `Q4_K_M` files (AngelSlim), the `Q4_K_M` files llama.cpp's own converter makes and bloomery's own

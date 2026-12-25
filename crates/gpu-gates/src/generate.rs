@@ -36,12 +36,16 @@ use bloomery_gpu::host::{HostExperts, HostTier};
 use bloomery_gpu::lane;
 use bloomery_gpu::model::{ChainBody, StepMode};
 use bloomery_gpu::{DeviceTensor, Gpu, GpuError, GpuModel};
+use bloomery_levers::KvHost;
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::Split;
+use model::arch::place_hybrid::RoomPages;
 use model::placement::workstation::{
     self, CardSpec, DeviceId, DeviceInfo, Pick, PickError, PickWhy, TierBatchBytes,
 };
-use model::placement::{self, Device, ExpertList, Machine, Plan, Reserve, Role, Row, card_budget};
+use model::placement::{
+    self, Device, ExpertList, Machine, Plan, PlanLevers, Reserve, Role, Row, card_budget,
+};
 use runtime::{Advance, Committed, Out, Target, Want};
 use tokenizer::Tokenizer;
 
@@ -84,6 +88,18 @@ pub fn stage_page(stage: CardSpec) -> Result<u64, GateError> {
 pub fn stage_host_page(stage: CardSpec) -> Result<u64, GateError> {
     let ordinal = Gpu::resolve_card(stage.name, stage.device)?;
     Ok(u64::try_from(bloomery_gpu::host_page(ordinal)?)?)
+}
+
+/// The pages a plan of `stage` counts its rooms by under `levers`: the card's own where a floor or a
+/// host backing is asked for, the host-capable one beside it for the backing, neither for a plan with no
+/// K/V lever. A backing the device cannot page is refused.
+pub fn stage_pages(stage: CardSpec, levers: &PlanLevers) -> Result<RoomPages, GateError> {
+    let hosted = levers.kv_host != KvHost::Off;
+    let floored = levers.kv_floor.or(levers.kv_floor_default).is_some();
+    Ok(RoomPages {
+        room: (hosted || floored).then(|| stage_page(stage)).transpose()?,
+        kv_host: hosted.then(|| stage_host_page(stage)).transpose()?,
+    })
 }
 
 /// Which placement the engine loads by: a stage card that runs every layer

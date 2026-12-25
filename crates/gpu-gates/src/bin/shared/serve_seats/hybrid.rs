@@ -149,9 +149,13 @@ pub trait Family: Sized + 'static {
     /// `--prefill pass|steps`, which a family with none refuses by name.
     const PASS: bool = false;
 
-    /// Whether the body's full-attention layers support multi-tier quantized KV caches
-    /// (`--cache-type-k`/`-ctk`, `--cache-type-v`/`-ctv` over `attention_h128::Cache::new_with`).
+    /// Whether the body's layers that keep every position take a quantized cache
+    /// (`--cache-type-k`/`-ctk`, `--cache-type-v`/`-ctv`): full attention's K and V over
+    /// `attention_h128::Cache::new_with`, or a latent row in one form
+    /// ([`model::arch::place_hybrid::KvLayout::with_cache_kv`]).
     const KV_QUANT: bool = false;
+    /// The cache's form with neither flag.
+    const KV_UNSET: KvPair = KvPair::F16;
 
     /// The pass the plan at `ctx` holds on `place` and its open ([`Tiered::pass_plan`]'s
     /// `build` and `attempt`), or why it holds none; asked only of a family with
@@ -241,6 +245,18 @@ pub trait Family: Sized + 'static {
     /// `BLOOMERY_STEP_STATS`; `None` for a family that says nothing.
     fn prompt_stat(_m: &mut GpuModel<Self::Body>) -> Result<Option<Record>, GateError> {
         Ok(None)
+    }
+
+    /// What a prompt call has to say of the way it ran, said once; none on most families.
+    fn prompt_note(_m: &mut GpuModel<Self::Body>) -> Result<Option<String>, GateError> {
+        Ok(None)
+    }
+
+    /// What the body's rooms hold for its sequence: the bytes of their pages on the card and on the host,
+    /// and the bytes the plan counts the stores at over the whole context. `None` for a family that prints
+    /// no `kv room` line.
+    fn rooms(_b: &Self::Body) -> Option<(usize, usize, usize)> {
+        None
     }
 
     /// The `load draft=mtp` record of the loaded model `m`, `took` the draft window's open. Asked
@@ -373,6 +389,9 @@ pub trait Family: Sized + 'static {
 
     /// [`Tiered::CTX_KEEPS`]; read only by a family that runs a residency word unset.
     const CTX_KEEPS: Option<(u64, u64)> = None;
+
+    /// [`Tiered::GIVES_BACK`].
+    const GIVES_BACK: bool = false;
 
     /// The records the seat prints, registered once at `main`.
     fn register(args: &[String]);
@@ -597,8 +616,8 @@ pub struct Flags<F: Family> {
 
 impl<F: Family> Flags<F> {
     fn kv_pair(&self) -> Result<KvPair, GateError> {
-        if !F::KV_QUANT {
-            return Ok(KvPair::F16);
+        if self.cache_type_k.is_none() && self.cache_type_v.is_none() {
+            return Ok(F::KV_UNSET);
         }
         KvPair::from_flags(self.cache_type_k.as_deref(), self.cache_type_v.as_deref())
             .map_err(GateError::from)
@@ -640,6 +659,10 @@ pub struct Hybrid<F: Family> {
     vision: Option<vision_seat::Resident>,
     /// `--kv-giveback` setting: with `Reset`, resets log give-back moves and wall phases.
     giveback: KvGiveback,
+    /// The card and host bytes of the last `kv room` line.
+    room: Option<(usize, usize)>,
+    /// The slot the calls act on.
+    slot: usize,
 }
 
 /// The open's records: the plan's expert counts are kept until the step is
@@ -970,7 +993,13 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         full_kv,
     };
     if !full_kv.is_f16() {
-        eprintln!("kv cache: full_layers={full_kv}");
+        let unset = a.flags.cache_type_k.is_none() && a.flags.cache_type_v.is_none();
+        let why = if unset {
+            " (default; --cache-type-k f16 keeps every bit)"
+        } else {
+            ""
+        };
+        eprintln!("kv cache: full_layers={full_kv}{why}");
     }
     let mut block = a.flags.block.take();
     let mut loaded = match a.flags.pass.take() {
@@ -1102,6 +1131,8 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         #[cfg(feature = "vision")]
         vision,
         giveback: a.giveback,
+        room: None,
+        slot: 0,
     })
 }
 
@@ -1149,6 +1180,29 @@ impl<F: Family> Hybrid<F> {
     fn print_host_yields(&mut self) -> Result<(), GateError> {
         for m in F::host_yields(self.s.model_mut())? {
             record::host_yield(&m).eprint();
+        }
+        Ok(())
+    }
+
+    /// The `kv room` line of the family's rooms ([`Family::rooms`]) when the bytes their pages hold moved
+    /// since the last one, behind the family's word on a prompt call ([`Family::prompt_note`]); a hybrid
+    /// body's slots share no page.
+    fn print_room(&mut self) -> Result<(), GateError> {
+        if let Some(note) = F::prompt_note(self.s.model_mut())? {
+            eprintln!("{}: {note}", F::NAME);
+        }
+        let Some((card, host, layout)) = F::rooms(self.s.model().body(F::NAME)?) else {
+            return Ok(());
+        };
+        if self.room.replace((card, host)) != Some((card, host)) {
+            Record::new(&record::KV_ROOM)
+                .u("slot", self.slot)
+                .u("positions", self.s.pos())
+                .u("mapped_bytes", card)
+                .u("shared_bytes", 0u64)
+                .u("kv_host_bytes", host)
+                .u("layout_bytes", layout)
+                .eprint();
         }
         Ok(())
     }
@@ -1215,7 +1269,9 @@ impl<F: Family> Seat for Hybrid<F> {
     }
 
     fn select(&mut self, slot: usize) -> Result<(), GateError> {
-        Ok(<F::Body as Batch>::Sequences::select(&mut self.s, slot)?)
+        <F::Body as Batch>::Sequences::select(&mut self.s, slot)?;
+        self.slot = slot;
+        Ok(())
     }
 
     fn pos(&self) -> usize {
@@ -1255,6 +1311,7 @@ impl<F: Family> Seat for Hybrid<F> {
         self.census
             .prompt(self.s.model().body(F::NAME)?.host_tier());
         self.print_host_yields()?;
+        self.print_room()?;
         self.rebase_stats()?;
         Ok(next)
     }
@@ -1315,6 +1372,7 @@ impl<F: Family> Seat for Hybrid<F> {
         self.census
             .prompt(self.s.model().body(F::NAME)?.host_tier());
         self.print_host_yields()?;
+        self.print_room()?;
         self.rebase_stats()?;
         Ok(next)
     }
@@ -1428,7 +1486,7 @@ impl<F: Family> Seat for Hybrid<F> {
         if self.giveback == KvGiveback::Reset {
             F::note_giveback(self.s.model_mut(), t.elapsed())?;
         }
-        Ok(())
+        self.print_room()
     }
 
     /// The session's cut (`app::Keep`), which takes only a position
@@ -1596,6 +1654,7 @@ impl<F: Family> Tiered for Hybrid<F> {
     const TIER_RULE: TierRule = F::TIER_RULE;
     const CACHE_FORMAT: Option<&'static str> = F::CACHE_FORMAT;
     const CTX_KEEPS: Option<(u64, u64)> = F::CTX_KEEPS;
+    const GIVES_BACK: bool = F::GIVES_BACK;
     const RESIDENT: bool = <<F::Body as Batch>::Sequences as SequenceSlots<F::Body>>::RESIDENT;
     const ONE_PASS: bool = false;
 
@@ -1637,9 +1696,30 @@ impl<F: Family> Tiered for Hybrid<F> {
     ) -> Result<(), GateError> {
         let kv = flags.kv_pair()?;
         if !kv.is_f16() {
-            inputs.kv = inputs.kv.clone().with_full_kv(kv)?;
+            inputs.kv = inputs.kv.clone().with_cache_kv(kv)?;
         }
         Self::configure(inputs, group)
+    }
+
+    fn tighter(flags: &Flags<F>) -> Vec<KvSideFmt> {
+        match flags.kv_pair().map(|kv| kv.k) {
+            Ok(KvSideFmt::F16) if F::KV_QUANT => vec![KvSideFmt::Q8_0, KvSideFmt::Hq4],
+            Ok(KvSideFmt::Q8_0) if F::KV_QUANT => vec![KvSideFmt::Hq4],
+            _ => Vec::new(),
+        }
+    }
+
+    fn ctx_note(flags: &Flags<F>) -> Option<&'static str> {
+        if !F::KV_QUANT {
+            return None;
+        }
+        match flags.kv_pair().ok()?.k {
+            KvSideFmt::F16 => Some(
+                "; the same card holds more positions with --cache-type-k q8_0, and more still with hq4",
+            ),
+            KvSideFmt::Q8_0 => Some("; the same card holds more positions with --cache-type-k hq4"),
+            _ => None,
+        }
     }
 
     fn configure_flags(
