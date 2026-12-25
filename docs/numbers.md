@@ -104,6 +104,8 @@ The low ends of the drafted column are one server: it read both of its 12K promp
 | code, eight prompts | **44.1** (40.4–49.3) | 32.7 (30.4–35.4) | 24.5 |
 | prose, two prompts | **27.9** (27.6–28.4) | 22.8 (22.2–23.4) | 24.4 |
 
+The stricter file (`strict/`, 8.8 GB read a token for 7.5) on the same prompts and machine ([`hy41-strict-code`](cards/hy41-strict-code.card)): code 40.9 (36.7–45.6), prose 24.9 (24.2–25.6), draft off 21.4.
+
 **One RTX 5090** (600 W) and system memory, ten texts of 256 tokens, greedy, context 8,192, draft on and off in alternating servers, two of each. The file's pages were held in memory, so no server read the drive. Thinking was on here too. Mean 58.8 → **69.0** (the mean of the ten ratios is 1.18).
 
 | | draft off | draft on |
