@@ -1,0 +1,2 @@
+file/profile	place	cards	ctx	D	checks	load_s	pp	tg
+deepseek41=/models/DeepSeek-V4.1-Flash-1214-Q3_K_M-engram-Q8_0/DeepSeek-V4.1-Flash-1214-Q3_K_M-engram-Q8_0-00001-of-00010.gguf	-	5090		16384	--client toktape --tag ds41-1214-5090	110	900	70

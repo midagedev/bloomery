@@ -321,6 +321,23 @@ of one fresh server an arm, mean of the six warm repetitions, decode tok/s ([`q4
 | DFlash 2 | structured | 845.8 | **977.3** | +15.5 % |
 | DFlash 2 | prose | 321.4 | **367.8** | +14.4 % |
 
+## Ling 3.3 Flash on one RTX 5090, beside a llama.cpp fork (0.4.17)
+
+Our 183.2 GB file ([midagedev/Ling-3.3-flash-GGUF](https://huggingface.co/midagedev/Ling-3.3-flash-GGUF), `IQ2_XXS`/`Q3_K`) on one RTX 5090 (600 W, driver `615.71.09`), a 32-core Threadripper PRO 5975WX with 256 GB of DDR4, 2026-12-26,
+one server at a time under one timing lease, the files in the page cache, first token and decode read off the stream; two prompts of each length, 128 generated tokens each. bloomery is the shipped 0.4.17 `sm_120a` archive's `bloomery-serve`, at its defaults (262,144 positions of context, one conversation, the DSpark draft). The llama.cpp fork is XylolabsInc/llama.cpp at `360f8500e` with a 32,768-token context and its own expert cache on the card, without a draft, in two settings: fitted (`-ngl all --moe-cache-fit`), and set by hand (`-ngl all -cmoe --moe-cache-mib 9000 --moe-cache-cpu-share 0.5 -t 32 -ub 8192`); a cell has the better one; llama.cpp's main does not open this model (it reads only the 24- and 42-layer `bailingmoe3` models).
+
+| Prompt | bloomery reads | llama.cpp fork reads | bloomery writes | llama.cpp fork writes |
+|---|---:|---:|---:|---:|
+| 444 ids | 2.1 s | 4.7 s | 58.3 | 27.9 |
+| 1,350 ids | 3.2 s | 6.3 s | 69.7 | 30.6 |
+| 3,737 ids | 5.5 s | 7.9 s | 60.7 | 28.4 |
+| 14,419 ids | 14.1 s | 18.5 s | 65.1 | 29.3 |
+
+- **The draft.** Plain against drafted, geometric mean of a proof, code, an English chat and a Korean text, 256 tokens each: 43.0 against 58.9 tok/s ([`ling33-dspark`](cards/ling33-dspark.card), [`ling33-duel`](cards/ling33-duel.card)).
+- **The fork ran without a draft.** It refuses this DSpark file: it wants the tokenizer inside, and with the tokenizer added it misses `mask_embd.weight`. Plain against plain on the four texts: 43.0 against 30.7 tok/s.
+- **Four conversations at once** (`--parallel 4`, 8,192 positions a conversation in both, 256 tokens each, no draft): 59.4 tok/s in all against 19.2.
+- **A follow-up** on a conversation of 3,817 ids starts after 0.53 s against 2.13.
+
 ## GLM-5.4 on one RTX 5090, beside llama.cpp (0.4.16)
 
 Our 240 GB file ([midagedev/GLM-5.4-GGUF](https://huggingface.co/midagedev/GLM-5.4-GGUF), `IQ2_XXS`/`Q3_K`) on one RTX 5090 (600 W, driver `615.71.09`), 32 cores and 251 GiB of RAM, 2026-12-26, one
@@ -340,6 +357,28 @@ experts on the card. llama.cpp is main at `237d04487` with 32,768 positions. 256
 - **At 262,144 positions** llama.cpp opened by its own fit with its cache rows in `q8_0`, one row: 4,094 ids in 48.38 s, and 7.45 tok/s.
 - **No lead is claimed.** The card ([`glm54-lcpp-pair`](cards/glm54-lcpp-pair.card)) predicted 35 to 105 % more decode; the rows give 5 to 14 %, and llama.cpp reads 16,000 ids faster.
 - **The deepest run**, on a build of the same engine beside compilers: 120,452 ids in 491.5 s, two notes hidden near the start and the end both answered, the next turn's 74 ids in 2.5 s.
+
+## 0.4.17 release sitting — RTX 5090 32 GB (e40a51d9b)
+
+The shipped `sm_120a` archive's `bloomery-serve` at the serving defaults, one fresh server a row, 128 generated tokens, mean of 2 rounds unless noted, tok/s. RTX 5090 (600 W), driver
+`615.71.09`, 2026-12-26. Only Ling and three core models that run the shared code this release changed were timed; every other README row keeps its older release's value.
+
+| Model | Prompt 512 | Prompt 4,096 | Prompt 16,384 | Decode @ 512 | Decode @ 4,096 | Decode @ 16,384 |
+|---|---:|---:|---:|---:|---:|---:|
+| **Ling 3.3 Flash** our file *(plain)* | 271 | 783 | 1,068 | 43.9 | 37.2 | 40.1 |
+| **Qwen4-35B-A3B** `NVFP4` folder *(plain)* | 7,400 | 13,763 | | 280.2 | 272.2 | |
+| **Hy4.1-flash** our `FAST` file *(DFly2.1)* | 710 | 634 | | 65.9 | 57.2 | |
+| **DeepSeek-V4.1-Flash-1214** `Q3_K_M` + engram `Q8_0` *(plain)* | | 531 | 2,135 | | 65.0 | 70.3 |
+
+- **Ling** ran from a folder without the draft file, so its rows are plain steps. The section above has the drafted ones.
+- **Hy4.1's cells are one row each.** The first round read the file from the disk (448 and 4.96 tok/s of prompt) and is left out.
+- **V4.1's 4,096 cell is one row**, from the recorded request behind the timed one. The runner stopped that cell twice: once when another job's memory moved the plan between two reads, and once
+  when the server took more than 4 s to exit, as in 0.4.16's sittings.
+- **V4.1 at 16,384 ids** is the second request on the first round's server. The two timed first requests (1,135 and 874 tok/s) are under the card's range and are left out: they took 50,924 and
+  135,162 major page faults, so they read the file from the disk. 0.4.16's second requests in the same place read 1,894 and 1,942 tok/s.
+- The first-request checks passed on every finished cell. The other archives ran a short and a > 4K prompt: `sm_86` on this RTX 5090 (Qwen4 NVFP4, Ling, Glimmer), `sm_121a` on a DGX Spark (Qwen4
+  NVFP4), the Mac one on an M1 Pro (LFM3 1.7B, Qwen3 4B, Qwen3.5 4B).
+- **Prediction card**: `docs/cards/rel0417-sitting.card` (1,270..1,620 for V4.1's prompt at 16,384 ids).
 
 ## 0.4.16 release sitting — RTX 5090 32 GB (aad0cb216)
 

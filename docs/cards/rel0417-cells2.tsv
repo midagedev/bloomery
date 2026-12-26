@@ -1,0 +1,3 @@
+file/profile	place	cards	ctx	D	checks	load_s	pp	tg
+deepseek41=/models/DeepSeek-V4.1-Flash-1214-Q3_K_M-engram-Q8_0/DeepSeek-V4.1-Flash-1214-Q3_K_M-engram-Q8_0-00001-of-00010.gguf	-	5090		512,4096,16384	--client toktape --tag ds41-1214-5090	110	900	70
+bailingmoe3=/models/Ling-3.3-flash-IQ2_XXS-Q3_K/Ling-3.3-flash-IQ2_XXS-Q3_K-00001-of-00012.gguf	-	5090		512,4096,16384	--client toktape --tag ling33-5090	60	900	43
