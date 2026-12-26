@@ -17,6 +17,7 @@ pub mod hy_v4_flash;
 pub mod inkling2;
 pub mod kimi_k3;
 pub mod lfm3;
+pub mod ling33;
 pub mod llama;
 pub mod minimaxm3;
 pub mod mistral5;
@@ -117,6 +118,11 @@ pub const MAPS: &[MapRow] = &[
         open: folder::open_as::<hy_v4_flash::Checkpoint>,
         architecture: folder::architecture_as::<hy_v4_flash::Checkpoint>,
     },
+    MapRow {
+        model_types: <ling33::Checkpoint as FolderMap>::MODEL_TYPES,
+        open: folder::open_as::<ling33::Checkpoint>,
+        architecture: folder::architecture_as::<ling33::Checkpoint>,
+    },
 ];
 
 /// A program's work with one folder map `M`, which [`with_split_map`] picks by the folder's
@@ -143,6 +149,7 @@ pub fn split_model_types() -> Vec<&'static str> {
         <deepseek41::Ds41Map as FolderMap>::MODEL_TYPES,
         <glm_loop::Checkpoint as FolderMap>::MODEL_TYPES,
         <hy_v4_flash::Checkpoint as FolderMap>::MODEL_TYPES,
+        <ling33::Checkpoint as FolderMap>::MODEL_TYPES,
     ]
     .concat()
 }
@@ -170,6 +177,8 @@ pub fn with_split_map<U: MapUse>(model_type: &str, user: U) -> Option<U::Out> {
         Some(user.with::<glm_loop::Checkpoint>())
     } else if <hy_v4_flash::Checkpoint as FolderMap>::MODEL_TYPES.contains(&model_type) {
         Some(user.with::<hy_v4_flash::Checkpoint>())
+    } else if <ling33::Checkpoint as FolderMap>::MODEL_TYPES.contains(&model_type) {
+        Some(user.with::<ling33::Checkpoint>())
     } else {
         None
     }

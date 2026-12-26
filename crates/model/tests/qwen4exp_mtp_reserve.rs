@@ -105,6 +105,7 @@ fn description() -> ModelSpec {
                 norm: models::RouterNorm::SelectedSum,
                 scale: 1.0,
                 hash: false,
+                groups: None,
             },
             shared: Some(Shared {
                 ff: 640,
@@ -280,6 +281,7 @@ fn draft() -> MtpDraft {
                     norm: models::RouterNorm::SelectedSum,
                     scale: 1.0,
                     hash: false,
+                    groups: None,
                 },
                 shared: Some(Shared {
                     ff: 640,

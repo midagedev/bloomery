@@ -27,6 +27,7 @@ pub mod hy4;
 pub mod inkling2;
 pub mod kimi_k3;
 pub mod lfm3;
+pub mod ling33;
 pub mod llama;
 pub mod mimo2;
 pub mod minicpmv4_7;
@@ -44,6 +45,7 @@ pub mod qwen35moe;
 pub mod qwen3moe;
 pub mod qwen4exp;
 pub mod raon1;
+mod set_rows;
 pub mod solar2;
 pub mod tokenizer;
 
@@ -86,6 +88,7 @@ static BY_ARCH: &[(&str, &[&Family])] = &[
     (ergo::ARCH, ergo::FAMILIES),
     (mistral5::ARCH, mistral5::FAMILIES),
     (glm_loop::ARCH, glm_loop::FAMILIES),
+    (ling33::ARCH, ling33::FAMILIES),
 ];
 
 /// The families of architecture `arch`; none for one the table does not hold.
@@ -304,6 +307,7 @@ static INPUT_CHECKS: &[(&Family, InputCheck)] = &[
     (&glimmer::nvfp4::HF, glimmer::nvfp4::check_inputs),
     (&glimmer::nvfp4::FX, glimmer::nvfp4::check_inputs),
     (&glm_loop::fixture::TF, glm_loop::set::check_inputs),
+    (&ling33::fixture::TF, ling33::set::check_inputs),
 ];
 
 /// The set of family `f` at `path`, whose manifest is `man`, held to the family's content check ([`INPUT_CHECKS`]). The set's
@@ -336,11 +340,12 @@ mod tests {
 
     /// The fixture families whose real file's sets have no refset family: the card gates open
     /// those by name, or no gate reads the family yet. Each is checked in its own module.
-    const STANDALONE: [&str; 4] = [
+    const STANDALONE: [&str; 5] = [
         "fx-ik-qwen3moe",
         "fx-ik-deepseek41",
         "fx-np-ernie55",
         "fx-tf-glm54",
+        "fx-tf-ling33",
     ];
 
     /// The word a fixture cut adds to its sets' family word, the real twin's name without it:

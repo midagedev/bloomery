@@ -337,11 +337,16 @@ pub struct IqQuantTimes {
     pub pack: f64,
 }
 
-/// The `kind` argument of a type.
-fn kind_arg(kind: IqKind) -> u32 {
+/// The `kind` argument of a type. A kind with no kernels here is refused by
+/// name.
+fn kind_arg(kind: IqKind) -> Result<u32, GpuError> {
     match kind {
-        IqKind::Iq2Xxs => KIND_IQ2_XXS,
-        IqKind::Iq1S => KIND_IQ1_S,
+        IqKind::Iq2Xxs => Ok(KIND_IQ2_XXS),
+        IqKind::Iq1S => Ok(KIND_IQ1_S),
+        IqKind::Iq3Xxs => Err(GpuError::shape(
+            "iq_quant",
+            "the card has no IQ3_XXS kernels: the host's rule writes it".to_string(),
+        )),
     }
 }
 
@@ -352,6 +357,7 @@ impl IqQuant {
         stream: &CudaStream,
         kind: IqKind,
     ) -> Result<IqQuant, GpuError> {
+        kind_arg(kind)?;
         // SAFETY: this package owns the embedded device bundle produced for
         // the module above; every launcher checks its launch contract.
         let module = unsafe { crate::shared_module!(iq_quant_kernels, ctx)? };
@@ -479,7 +485,7 @@ impl IqQuant {
         let n_super = n / QK;
         let mut subs = DeviceBuffer::<u32>::zeroed(stream, SUB_WORDS * n_sub)?;
         let mut recs = DeviceBuffer::<u32>::zeroed(stream, RECORD_WORDS * n_super)?;
-        let kind = kind_arg(self.kind);
+        let kind = kind_arg(self.kind)?;
         let n_sub32 = launch_u32(what, "n_sub", n_sub)?;
         let cfg = LaunchConfig1D::new(n_sub32.div_ceil(BLOCK), BLOCK, 0);
         let prep = self.module.prepare_iq_quant_subs(cfg)?;
@@ -517,6 +523,7 @@ impl IqQuant {
 /// The file's blocks from the finish kernel's records; the first record
 /// with a status is refused by name.
 pub fn pack_records(kind: IqKind, recs: &[u32]) -> Result<Vec<u8>, IqQuantCardError> {
+    kind_arg(kind)?;
     let n_super = recs.len() / RECORD_WORDS;
     let mut out = Vec::with_capacity(n_super * kind.block_bytes());
     for (block, rec) in recs.as_chunks::<RECORD_WORDS>().0.iter().enumerate() {
@@ -529,7 +536,7 @@ pub fn pack_records(kind: IqKind, recs: &[u32]) -> Result<Vec<u8>, IqQuantCardEr
         }
         out.extend_from_slice(&(rec[0] as u16).to_le_bytes());
         let body = match kind {
-            IqKind::Iq2Xxs => &rec[1..],
+            IqKind::Iq2Xxs | IqKind::Iq3Xxs => &rec[1..],
             IqKind::Iq1S => &rec[1..1 + SUBS + SUBS / 2],
         };
         for w in body {

@@ -322,6 +322,7 @@ fn hw_exaone_fixture_header() {
                         norm: RouterNorm::SelectedSum,
                         scale: 2.5,
                         hash: false,
+                        groups: None,
                     })
                 {
                     bad.push(format!("layer {l} router {:?}", m.router));

@@ -481,6 +481,7 @@ mod clauses {
             let want_ty = match s.kind {
                 IqKind::Iq1S => GgmlType::IQ1_S,
                 IqKind::Iq2Xxs => GgmlType::IQ2_XXS,
+                IqKind::Iq3Xxs => GgmlType::IQ3_XXS,
             };
             let same = match oracle_bin {
                 Some(bin) => {
@@ -1288,6 +1289,7 @@ fn oracle(bin: &Path, dir: &Path, case: &Case, kind: IqKind) -> Result<Vec<u8>, 
     let dst: u32 = match kind {
         IqKind::Iq2Xxs => 16,
         IqKind::Iq1S => 19,
+        IqKind::Iq3Xxs => 18,
     };
     let src: u32 = match case.ty {
         GgmlType::F32 => 0,

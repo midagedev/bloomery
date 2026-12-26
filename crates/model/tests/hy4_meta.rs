@@ -220,6 +220,7 @@ fn hy4_header() {
             norm: RouterNorm::SelectedSumFloor,
             scale: 3.998,
             hash: false,
+            groups: None,
         },
         shared: Some(Shared {
             ff: 1536,

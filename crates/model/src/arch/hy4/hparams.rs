@@ -21,7 +21,7 @@ use crate::arch::noaux::{self, Experts};
 use crate::arch::{
     dims_agree, finite_positive, meta_arr, meta_bool, meta_usize, metadata, n_vocab,
     optional_usize, per_layer_bool, per_layer_count, per_layer_f32, plain_rope, positive,
-    unread_keys_of,
+    rope_sections, unread_keys_of, unsigned_arr,
 };
 use crate::placement::PlacementError;
 
@@ -190,18 +190,6 @@ pub fn unread_keys(split: &Split) -> Vec<String> {
     unread_keys_of(split, &[READ, noaux::KEYS].concat())
 }
 
-/// `<architecture>.<suffix>` as an array of unsigned values.
-fn unsigned_arr(split: &Split, suffix: &str) -> Result<Vec<u64>, PlacementError> {
-    meta_arr(split, suffix)?
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            v.as_unsigned()
-                .ok_or_else(|| metadata(split, suffix, format!("has no count at index {i}")))
-        })
-        .collect()
-}
-
 impl Hparams {
     /// Every value from `split`'s headers; a missing required key, a value this reader does not
     /// run, a block whose tensors disagree with its kind, the keys or the released set's types is
@@ -338,7 +326,7 @@ impl Hparams {
             magnitude: finite_positive(split, "hyper_connection.magnitude")?,
         };
         let n_vocab = n_vocab(split)?;
-        let sections = sections(split, mla.pe)?;
+        let sections = rope_sections(split, mla.pe)?;
         let hp = Hparams {
             n_block,
             n_layer,
@@ -686,37 +674,6 @@ impl Engram {
             ));
         }
         Ok(Engram { rows: top, ..g })
-    }
-}
-
-/// `rope.dimension_sections`, where the file writes it: the pairs of the `rotated` values each
-/// position axis turns, four counts that fill them. The step turns every pair by the row's one
-/// position, which is every text token's on all of the axes, so the sections move no text row; an
-/// image's rows are the seat's to refuse on such a file. Another count of values, and counts that do
-/// not fill the rotated pairs, are refused by name.
-fn sections(split: &Split, rotated: usize) -> Result<Option<[u32; 4]>, PlacementError> {
-    const KEY: &str = "rope.dimension_sections";
-    if split.value(&split.arch_key(KEY)).is_none() {
-        return Ok(None);
-    }
-    let v = unsigned_arr(split, KEY)?;
-    let four: Option<[u32; 4]> = v
-        .iter()
-        .map(|&n| u32::try_from(n).ok())
-        .collect::<Option<Vec<_>>>()
-        .and_then(|v| v.try_into().ok());
-    match four {
-        Some(s) if s.iter().map(|&n| u64::from(n)).sum::<u64>() == rotated as u64 / 2 => {
-            Ok(Some(s))
-        }
-        _ => Err(metadata(
-            split,
-            KEY,
-            format!(
-                "is {v:?}, not four counts that sum to the {} pairs of rope.dimension_count",
-                rotated / 2
-            ),
-        )),
     }
 }
 

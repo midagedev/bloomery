@@ -119,6 +119,7 @@ pub fn spec_of(
                     norm: models::RouterNorm::from_legacy_bool(hp.weights_norm),
                     scale: hp.weights_scale,
                     hash: false,
+                    groups: None,
                 },
                 shared: match hp.n_shared {
                     0 => None,

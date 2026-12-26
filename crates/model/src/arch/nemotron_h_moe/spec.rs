@@ -47,6 +47,7 @@ pub fn spec_of(hp: &Hparams, chat: models::ChatSpec) -> Result<ModelSpec, Placem
         norm: models::RouterNorm::from_legacy_bool(hp.weights_norm),
         scale: hp.weights_scale,
         hash: false,
+        groups: None,
     };
     let shared = Shared {
         ff: spec_u32("expert_shared_feed_forward_length", hp.shared_ff)?,

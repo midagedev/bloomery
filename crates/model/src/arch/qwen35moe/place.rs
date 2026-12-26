@@ -6193,6 +6193,7 @@ mod tests {
                             norm: models::RouterNorm::SelectedSum,
                             scale: 1.0,
                             hash: false,
+                            groups: None,
                         },
                         shared: Some(Shared {
                             ff: 640,
@@ -6790,6 +6791,7 @@ mod tests {
                         norm: models::RouterNorm::SelectedSum,
                         scale: 1.0,
                         hash: false,
+                        groups: None,
                     },
                     shared: Some(Shared {
                         ff: 640,

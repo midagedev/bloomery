@@ -1494,6 +1494,7 @@ mod tests {
                 shared_width: ff * n_shared,
                 weights_scale: 1.0,
                 weights_norm: true,
+                groups: None,
             },
             kinds: vec![Kind::Rda, Kind::Rda, Kind::Mla],
             defaults: Vec::new(),

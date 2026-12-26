@@ -2340,9 +2340,9 @@ fn latent_index_row(a: &Latent) -> Result<u64, &'static str> {
             keys: Source::Own(_),
             ..
         }) => Err("a latent mixer whose index keys are pooled from rows"),
-        // The gated token pool's keys are a pool's, not a position's ([`latent_pool_row`]).
+        // The gated token pools' keys are a pool's, not a position's ([`latent_pool_row`]).
         Some(Selector::TokenPool {
-            rule: PoolRule::Gated { .. },
+            rule: PoolRule::Gated { .. } | PoolRule::GatedLayerNorm { .. },
             ..
         }) => Ok(0),
         Some(_) => {
@@ -2359,16 +2359,16 @@ type Pooled = (u64, u64);
 const NO_POOL: Pooled = (0, 1);
 
 /// The pooled index keys a latent layer keeps: [`NO_POOL`] for a layer that selects nothing or
-/// selects otherwise, and for the gated token pool ([`Selector::TokenPool`] under
-/// [`PoolRule::Gated`]) one f16 key of the selector's `d` values and its f32 score a pool of
-/// `pool` positions, the open pool counted whole. Another pool rule is `Err` with the words a
-/// refusal names the mixer by.
+/// selects otherwise, and for a gated token pool ([`Selector::TokenPool`] under
+/// [`PoolRule::Gated`] or [`PoolRule::GatedLayerNorm`]) one f16 key of the selector's `d` values
+/// and its f32 score a pool of `pool` positions, the open pool counted whole. Another pool rule is
+/// `Err` with the words a refusal names the mixer by.
 fn latent_pool_row(a: &Latent) -> Result<Pooled, &'static str> {
     match &a.select {
         Some(Selector::TokenPool {
             d,
             pool,
-            rule: PoolRule::Gated { .. },
+            rule: PoolRule::Gated { .. } | PoolRule::GatedLayerNorm { .. },
             ..
         }) if *pool > 0 => Ok((
             u64::from(*d) * stores::F16_BYTES + stores::F32_BYTES,

@@ -103,10 +103,13 @@ pub enum Need {
     /// latent writes: the heads' outputs, or (`grouped`) the rows of the grouped output
     /// projection before the final one.
     LatentOutGateQ { grouped: bool },
-    /// A latent layer's spec that carries a GQA layer's gate, the packed one ([`OutGate::Packed`],
-    /// `packed`) or the per-head projection ([`OutGate::ProjHead`]): no latent body has it, so
-    /// it is an item by its own name that no program covers, never another gate's.
-    LatentOutGateForm { packed: bool },
+    /// A latent layer's output gate of one value a head, a projection of the layer input
+    /// ([`OutGate::ProjHead`]).
+    LatentOutGateHead,
+    /// A latent layer's spec that carries a GQA layer's packed gate ([`OutGate::Packed`]): no
+    /// latent body has it, so it is an item by its own name that no program covers, never another
+    /// gate's.
+    LatentOutGatePacked,
     /// A per-head RMS norm on the latent query.
     QueryHeadNorm,
     /// A compressor writing `width`-value rows.
@@ -136,6 +139,15 @@ pub enum Need {
     /// A top-k over softmax-weighted pools of the raw positions' projected keys, RMS-normed and
     /// rotated at the pool start, the query's own pool kept: `heads` heads x `d`, pool `pool`.
     GatedPool { heads: u32, d: u32, pool: u32 },
+    /// A top-k over softmax-weighted pools of the raw positions' projected keys, each pool's key
+    /// through a LayerNorm with a bias and rotated (`rope` values) at the pool start, the query's
+    /// unfinished pool beside the budget: `heads` heads x `d`, pool `pool`.
+    GatedLayerNormPool {
+        heads: u32,
+        d: u32,
+        pool: u32,
+        rope: u32,
+    },
     /// A top-k over mean pools of the raw positions' keys, RMS-normed and
     /// rotated (`rope` values) at the pool's first position, the heads summed.
     MeanPool {
@@ -433,14 +445,11 @@ impl fmt::Display for Need {
                     "heads' outputs"
                 }
             ),
-            Need::LatentOutGateForm { packed } => write!(
-                f,
-                "latent attention carrying the {} output gate, which only a GQA layer has",
-                if *packed {
-                    "packed (beside the query)"
-                } else {
-                    "one-per-head projection"
-                }
+            Need::LatentOutGateHead => f.write_str(
+                "a sigmoid gate of one value a head on the latent heads' outputs, from a projection of the layer input",
+            ),
+            Need::LatentOutGatePacked => f.write_str(
+                "latent attention carrying the packed (beside the query) output gate, which only a GQA layer has",
             ),
             Need::QueryHeadNorm => f.write_str("the per-head query RMS norm"),
             Need::Compress { width } => write!(f, "a compressor of {width}-value rows"),
@@ -465,6 +474,15 @@ impl fmt::Display for Need {
             Need::GatedPool { heads, d, pool } => write!(
                 f,
                 "gated-pool indexer: {heads} heads x {d}, pool {pool}, softmax-weighted pooled keys RMS-normed and roped at the pool start, the query's own pool kept"
+            ),
+            Need::GatedLayerNormPool {
+                heads,
+                d,
+                pool,
+                rope,
+            } => write!(
+                f,
+                "gated-pool indexer: {heads} heads x {d}, pool {pool}, softmax-weighted pooled keys through a LayerNorm with a bias and roped ({rope} dims) at the pool start, the unfinished pool beside the budget"
             ),
             Need::MeanPool {
                 heads,
@@ -540,6 +558,18 @@ impl fmt::Display for Need {
                         KdaGate::Softplus => f.write_str(", softplus gate"),
                     }
                 }
+                DeltaKind::KdaFullRank { gate } => {
+                    write!(
+                        f,
+                        "delta rule KDA with a full-width decay and output gate: d {d}, {v_heads} heads, conv {conv}"
+                    )?;
+                    match gate {
+                        KdaGate::Sigmoid { lower_bound } => {
+                            write!(f, ", sigmoid gate bounded below by {lower_bound}")
+                        }
+                        KdaGate::Softplus => f.write_str(", softplus gate"),
+                    }
+                }
                 DeltaKind::Gdp { steps } => write!(
                     f,
                     "gated delta product: {steps} updates a token, d {d}, {v_heads} heads, conv {conv}"
@@ -568,6 +598,9 @@ impl fmt::Display for Need {
                 }
                 if rule.gated {
                     f.write_str(", the shared expert's gate as one more row")?;
+                }
+                if let Some(g) = rule.groups {
+                    write!(f, ", from the {} best of {} groups", g.used, g.count)?;
                 }
                 Ok(())
             }
@@ -863,8 +896,8 @@ pub fn needs(spec: &ModelSpec) -> Vec<(Need, Option<LayerIdx>)> {
                         grouped: matches!(a.out, LatentOut::Grouped { .. }),
                     }),
                     OutGate::None => {}
-                    OutGate::Packed => at(Need::LatentOutGateForm { packed: true }),
-                    OutGate::ProjHead => at(Need::LatentOutGateForm { packed: false }),
+                    OutGate::Packed => at(Need::LatentOutGatePacked),
+                    OutGate::ProjHead => at(Need::LatentOutGateHead),
                 }
                 if let Some(c) = &a.compress {
                     at(Need::Compress { width: a.latent });
@@ -1198,6 +1231,18 @@ fn select_needs(select: &Selector, at: &mut impl FnMut(Need)) {
             heads,
             d,
             pool,
+            rule: PoolRule::GatedLayerNorm { rope, .. },
+            ..
+        } => at(Need::GatedLayerNormPool {
+            heads: *heads,
+            d: *d,
+            pool: *pool,
+            rope: rope.dims,
+        }),
+        Selector::TokenPool {
+            heads,
+            d,
+            pool,
             rule: PoolRule::Mean { rope },
             ..
         } => at(Need::MeanPool {
@@ -1285,6 +1330,7 @@ mod tests {
                         norm: crate::RouterNorm::SelectedSum,
                         scale: 1.0,
                         hash: false,
+                        groups: None,
                     },
                     shared: None,
                 }),
@@ -1505,7 +1551,7 @@ mod tests {
         };
         let named = |got: &[(Need, Option<crate::LayerIdx>)], want: &str| {
             got.iter()
-                .filter(|(n, _)| matches!(n, Need::LatentOutGateForm { .. }))
+                .filter(|(n, _)| matches!(n, Need::LatentOutGateHead | Need::LatentOutGatePacked))
                 .map(|(n, _)| n.to_string())
                 .eq([want.to_string()])
         };
@@ -1515,13 +1561,13 @@ mod tests {
         ));
         assert!(named(
             &layer(OutGate::ProjHead),
-            "latent attention carrying the one-per-head projection output gate, which only a GQA layer has"
+            "a sigmoid gate of one value a head on the latent heads' outputs, from a projection of the layer input"
         ));
         for gate in [OutGate::None, OutGate::Proj, OutGate::QLatent] {
             assert!(
                 !layer(gate)
                     .iter()
-                    .any(|(n, _)| matches!(n, Need::LatentOutGateForm { .. })),
+                    .any(|(n, _)| matches!(n, Need::LatentOutGateHead | Need::LatentOutGatePacked)),
                 "{gate:?}"
             );
         }
@@ -1595,6 +1641,7 @@ mod tests {
                     norm: crate::RouterNorm::SelectedSum,
                     scale: 2.828_427,
                     hash: false,
+                    groups: None,
                 },
                 shared: Some(Shared {
                     ff: 8192,

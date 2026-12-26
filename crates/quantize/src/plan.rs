@@ -80,6 +80,7 @@ impl Target {
         match ty {
             GgmlType::IQ1_S => Some(Target::Iq(IqKind::Iq1S)),
             GgmlType::IQ2_XXS => Some(Target::Iq(IqKind::Iq2Xxs)),
+            GgmlType::IQ3_XXS => Some(Target::Iq(IqKind::Iq3Xxs)),
             GgmlType::F32 => Some(Target::F32),
             t => KType::of(t).map(Target::K),
         }
@@ -165,12 +166,20 @@ pub fn target_type(k: IqKind) -> GgmlType {
     match k {
         IqKind::Iq1S => GgmlType::IQ1_S,
         IqKind::Iq2Xxs => GgmlType::IQ2_XXS,
+        IqKind::Iq3Xxs => GgmlType::IQ3_XXS,
     }
 }
 
-/// The card's rates, in weights per second: the search kernel's rows in `docs/research/iq-quant-card.md` (derived
-/// terms of `--plan`, never a measurement of this run; `tools/ref/quant-measure.sh` is the measurement).
-const CARD_WEIGHTS_PER_S: [(IqKind, f64); 2] = [(IqKind::Iq1S, 1.09e9), (IqKind::Iq2Xxs, 8.3e8)];
+/// The card's rate for a kind, in weights per second: the search kernel's rows in `docs/research/iq-quant-card.md`
+/// (derived terms of `--plan`, never a measurement of this run; `tools/ref/quant-measure.sh` is the measurement).
+/// `None` for a kind the card has no kernels of.
+fn card_weights_per_s(k: IqKind) -> Option<f64> {
+    match k {
+        IqKind::Iq1S => Some(1.09e9),
+        IqKind::Iq2Xxs => Some(8.3e8),
+        IqKind::Iq3Xxs => None,
+    }
+}
 /// The drive rates `--plan` derives its I/O terms from, bytes per second.
 const READ_BPS: f64 = 1.6e9;
 const WRITE_BPS: f64 = 1.5e9;
@@ -206,8 +215,8 @@ pub struct Plan {
     /// For each item, the rows of the chunks it streams in when it does ([`crate::run::prepare_from`] decides it,
     /// once the input has opened what the run reads); empty until then.
     pub stream: Vec<Option<usize>>,
-    /// Weights quantized by an IQ target, per kind.
-    pub iq_weights: [(IqKind, f64); 2],
+    /// Weights quantized by an IQ target, `[kind as usize]`.
+    pub iq_weights: [f64; IqKind::ALL.len()],
     /// Weights converted by the host's K rules and widenings.
     pub host_weights: f64,
     pub bytes_in: u64,
@@ -325,7 +334,7 @@ impl Plan {
             outs,
             range,
             stream: Vec::new(),
-            iq_weights: [(IqKind::Iq1S, 0.0), (IqKind::Iq2Xxs, 0.0)],
+            iq_weights: [0.0; IqKind::ALL.len()],
             host_weights: 0.0,
             bytes_in: 0,
             bytes_out: 0,
@@ -356,7 +365,7 @@ impl Plan {
             let w = it.dims.iter().product::<u64>() as f64;
             match it.fate {
                 Fate::Convert(Target::Iq(k)) => {
-                    p.iq_weights[usize::from(k == IqKind::Iq2Xxs)].1 += w;
+                    p.iq_weights[k as usize] += w;
                     p.bytes_in += it.bytes_in;
                     p.bytes_out += it.bytes_out;
                 }
@@ -395,14 +404,14 @@ impl Plan {
             return None;
         }
         let host_rate = HOST_WEIGHTS_PER_S_PER_THREAD * threads as f64;
-        let iq: f64 = self.iq_weights.iter().map(|w| w.1).sum();
+        let iq: f64 = self.iq_weights.iter().sum();
         let card: f64 = if cpu {
             0.0
         } else {
-            CARD_WEIGHTS_PER_S
+            IqKind::ALL
                 .iter()
                 .zip(&self.iq_weights)
-                .map(|(r, w)| w.1 / r.1)
+                .filter_map(|(&k, w)| card_weights_per_s(k).map(|r| w / r))
                 .sum()
         };
         let host = (self.host_weights + if cpu { iq } else { 0.0 }) / host_rate;
@@ -490,10 +499,11 @@ impl Plan {
         }
         let _ = writeln!(
             s,
-            "converted: {} tensors, IQ1_S {:.3e} + IQ2_XXS {:.3e} weights on {}, {:.3e} weights on the host; {:.2} GB in -> {:.2} GB out; the rest copied",
+            "converted: {} tensors, IQ1_S {:.3e} + IQ2_XXS {:.3e} + IQ3_XXS {:.3e} weights on {}, {:.3e} weights on the host; {:.2} GB in -> {:.2} GB out; the rest copied",
             self.converted(),
-            self.iq_weights[0].1,
-            self.iq_weights[1].1,
+            self.iq_weights[IqKind::Iq1S as usize],
+            self.iq_weights[IqKind::Iq2Xxs as usize],
+            self.iq_weights[IqKind::Iq3Xxs as usize],
             if a.cpu { "the host" } else { "the card" },
             self.host_weights,
             gb(self.bytes_in),
@@ -558,10 +568,10 @@ fn decide(
     let is_embd_or_out = t.name == "token_embd.weight"
         || t.name == "per_layer_token_embd.weight"
         || t.name == "output.weight";
-    let needs_importance = matches!(dst, GgmlType::IQ1_S | GgmlType::IQ2_XXS) && !is_embd_or_out;
+    let needs_importance = matches!(Target::of(dst), Some(Target::Iq(_))) && !is_embd_or_out;
     if needs_importance && im.is_none() && dst != t.ty && !a.plan {
         return Err(Error::refused(format!(
-            "{}: {dst:?} needs an importance matrix (--imatrix): llama-quantize refuses it without one (--plan alone prints without)",
+            "{}: {dst:?} needs an importance matrix (--imatrix): the rule here reads one (--plan alone prints without)",
             t.name
         )));
     }
@@ -574,6 +584,15 @@ fn decide(
             t.name
         ))
     })?;
+    if let Target::Iq(k) = target
+        && !a.cpu
+        && !k.on_card()
+    {
+        return Err(Error::refused(format!(
+            "{}: the card has no {dst:?} kernels: run with --cpu, the host's rule",
+            t.name
+        )));
+    }
     if is_quantized(t.ty) && !a.allow_requantize {
         return Err(Error::refused(format!(
             "{}: requantizing from type {:?} is disabled (--allow-requantize)",

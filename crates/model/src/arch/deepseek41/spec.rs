@@ -235,6 +235,7 @@ fn layer_of(
             norm: models::RouterNorm::from_legacy_bool(e.weights_norm),
             scale: e.routed_scale,
             hash: kind.hash_routed,
+            groups: None,
         },
         shared: match e.n_shared {
             0 => None,
@@ -354,6 +355,7 @@ pub fn draft_of(hp: &DraftHparams) -> Result<DraftSpec, PlacementError> {
                         norm: models::RouterNorm::from_legacy_bool(e.weights_norm),
                         scale: e.routed_scale,
                         hash: false,
+                        groups: None,
                     },
                     shared: match e.n_shared {
                         0 => None,

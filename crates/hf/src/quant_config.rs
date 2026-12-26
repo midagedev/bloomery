@@ -608,6 +608,8 @@ enum Other {
         /// row's 32 values (a row table's) is MXFP8 beside the block format.
         e8m0: bool,
         not_convert: Vec<String>,
+        /// The entries of `not_convert`'s lists that are a pattern of the whole module name.
+        not_convert_whole: Vec<Regex>,
         convert: Vec<String>,
     },
     CompressedTensors {
@@ -807,9 +809,11 @@ impl Config {
                 mxfp4,
                 e8m0,
                 not_convert,
+                not_convert_whole,
                 convert,
             }) => {
-                if skipped(module, not_convert) && !skipped(module, convert) {
+                let whole = || not_convert_whole.iter().any(|p| p.is_match(module));
+                if (skipped(module, not_convert) || whole()) && !skipped(module, convert) {
                     vec![]
                 } else {
                     let mut formats = vec![*block];
@@ -1110,6 +1114,11 @@ impl Other {
         let mut not_convert = list("modules_to_not_convert")?;
         not_convert.extend(list("ignored_layers")?);
         let convert = list("modules_to_convert")?;
+        let mut not_convert_whole = vec![];
+        for p in not_convert.extract_if(.., |p| p.starts_with('^') && p.ends_with('$')) {
+            not_convert_whole
+                .push(Regex::new(&p).map_err(|e| bad(format!("fp8 module pattern {p}: {e}")))?);
+        }
         literal_patterns("fp8", not_convert.iter().chain(&convert))?;
         let e8m0 = q.get("scale_fmt").and_then(Value::as_str) == Some("ue8m0");
         Ok(Other::Fp8 {
@@ -1117,6 +1126,7 @@ impl Other {
             mxfp4,
             e8m0,
             not_convert,
+            not_convert_whole,
             convert,
         })
     }
@@ -1943,7 +1953,9 @@ fn skipped(module: &str, patterns: &[String]) -> bool {
 }
 
 /// Refuses a module pattern of `patterns` with a regex character: [`skipped`] takes them
-/// literally, as the checkpoint's own config lists whole names.
+/// literally, as the checkpoint's own config lists whole names. An `fp8` config's pattern between
+/// `^` and `$` is read before this as one of the whole name (Ling 3.3's
+/// `^model\.layers\.[0-9]+\.mlp\.experts$`, the experts' container, which holds no weight itself).
 fn literal_patterns<'a>(
     what: &str,
     patterns: impl IntoIterator<Item = &'a String>,
@@ -2294,6 +2306,52 @@ mod tests {
                 .contains("quant_method gptq is not one this reader knows"),
             "{e}"
         );
+    }
+
+    /// An `fp8` pattern between `^` and `$` skips the module whose whole name it matches and no module
+    /// under it, as transformers' `re.match` of it does; one with a single anchor or none is refused.
+    #[test]
+    fn an_fp8_pattern_of_the_whole_name_skips_that_module_alone() {
+        let config = |pattern: &str| {
+            Config::parse(
+                &serde_json::json!({ "quantization_config": { "quant_method": "fp8",
+                    "weight_block_size": [128, 128], "fmt": "e4m3",
+                    "modules_to_not_convert": ["lm_head", pattern] } }),
+                None,
+            )
+        };
+        let read = config(r"^model\.layers\.[0-9]+\.mlp\.experts$").unwrap();
+        let stored = |module: &str, dtype: Dtype| {
+            let weight = format!("{module}.weight");
+            let mut tensors = vec![(weight.clone(), dtype, vec![256, 256])];
+            if dtype == Dtype::F8E4M3 {
+                tensors.push((format!("{weight}_scale_inv"), Dtype::F32, vec![2, 2]));
+            }
+            let placed = plan(
+                &read,
+                tensors
+                    .iter()
+                    .map(|(n, d, s)| (n.as_str(), *d, s.as_slice())),
+                |_| None,
+            );
+            placed.placed.get(&weight).map(|p| p.format)
+        };
+        let fp8 = Format::Fp8Block {
+            rows: 128,
+            cols: 128,
+        };
+        let expert = "model.layers.4.mlp.experts.7.up_proj";
+        assert_eq!(stored(expert, Dtype::F8E4M3), Some(fp8));
+        assert_eq!(stored("model.layers.4.mlp.experts", Dtype::F8E4M3), None);
+        for pattern in [r"^model\.layers\.[0-9]+", r"experts$", r"model\..*"] {
+            let e = config(pattern).unwrap_err().to_string();
+            assert!(
+                e.contains(pattern) && e.contains("not one this reader places"),
+                "{e}"
+            );
+        }
+        let e = config("^model.(layers$").unwrap_err().to_string();
+        assert!(e.contains("^model.(layers$"), "{e}");
     }
 
     /// MiniMax-M3.1-Flash's own `quantization_config`: a module outside its `ignored_layers`

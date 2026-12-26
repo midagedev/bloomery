@@ -846,6 +846,12 @@ fn delta_shape(d: &DeltaRule) -> Result<LinearShape, String> {
                 "a Kimi delta rule with a full-width gate, which no kernel here runs".into(),
             );
         }
+        DeltaKind::KdaFullRank { .. } => {
+            return Err(
+                "a Kimi delta rule with a full-width decay and gate, which no kernel here runs"
+                    .into(),
+            );
+        }
         DeltaKind::Gdp { .. } => {
             return Err(
                 "a gated delta product (Mistral 5's), which crates/gpu-mistral5 runs".into(),
@@ -993,6 +999,7 @@ pub(crate) mod fixtures {
                     norm: RouterNorm::SelectedSum,
                     scale: 1.0,
                     hash: false,
+                    groups: None,
                 },
                 shared: Some(Shared {
                     ff: EXPERT_FF,

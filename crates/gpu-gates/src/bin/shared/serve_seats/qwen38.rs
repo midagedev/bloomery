@@ -5354,6 +5354,7 @@ mod tests {
                 norm: model::arch::models::RouterNorm::SelectedSum,
                 scale: 1.0,
                 hash: false,
+                groups: None,
             },
             shared: Some(Shared {
                 ff: 640,

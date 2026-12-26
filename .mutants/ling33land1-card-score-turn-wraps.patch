@@ -1,0 +1,11 @@
+--- a/crates/gpu/src/kpool.rs
++++ b/crates/gpu/src/kpool.rs
+@@ -224,7 +224,7 @@
+         let roped = v >= tail0;
+         let mut cs = [0.0f32; PER_LANE];
+         if roped {
+-            let at = (c as usize - 1) * ROT + v - tail0;
++            let at = ((c as usize - 1) & 0xffff) * ROT + v - tail0;
+             let mut i = 0usize;
+             while i < PER_LANE {
+                 thread::__unroll_config::<0>();

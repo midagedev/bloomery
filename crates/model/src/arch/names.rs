@@ -206,6 +206,18 @@ pub fn indexer_proj(l: usize) -> String {
     blk(l, "indexer.proj.weight")
 }
 
+/// `blk.{l}.indexer_compressor_gate.weight` — the pooling compressor's score projection.
+#[must_use]
+pub fn indexer_compressor_gate(l: usize) -> String {
+    blk(l, "indexer_compressor_gate.weight")
+}
+
+/// `blk.{l}.indexer_compressor_ape.weight` — the pooling compressor's position table.
+#[must_use]
+pub fn indexer_compressor_ape(l: usize) -> String {
+    blk(l, "indexer_compressor_ape.weight")
+}
+
 // ----------------------------------------------------- the KDA mixer's names ([`crate::arch::kda`])
 
 /// `blk.{l}.ssm_conv1d_{part}.weight` — the conv taps of the `q`, `k` or `v` channels, one set per

@@ -1,24 +1,26 @@
 # bloomery-quantize
 
 `bloomery-quantize` is the quantizer: it writes the final quantized GGUF set from the source set in one pass, with no
-intermediate set. The routed-expert stacks become IQ1_S or IQ2_XXS on the card (or the host's cores), every other
-tensor the type `llama-quantize` gives it by the host's K-quant rules (Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, and the F32/F16
-copies), and the metadata, the tensor order, the alignment and the shard layout are the ones `llama-quantize` writes.
-The output is byte-identical to `llama-quantize`'s for the same input, importance matrix, rules and options.
-`llama-quantize` stays as the oracle: the labs compare against it ("How its bytes are proved"; no gate does).
+intermediate set. The routed-expert stacks become IQ1_S or IQ2_XXS on the card (or the host's cores) or IQ3_XXS on the
+host's cores alone (`--cpu`; a run on the card refuses it by name), every other tensor the type `llama-quantize` gives
+it by the host's K-quant rules (Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, and the F32/F16 copies), and the metadata, the tensor
+order, the alignment and the shard layout are the ones `llama-quantize` writes. The output is byte-identical to
+`llama-quantize`'s for the same input, importance matrix, rules and options. `llama-quantize` stays as the oracle: the
+labs compare against it ("How its bytes are proved"; no gate does).
 
 It is in the Linux archives only. It links the CUDA backend, and cargo refuses to build it without the `gpu` feature,
 so the Mac archive has no binary of it (`--cpu` included).
 
 ## Scope
 
-The architectures are `kimi-k3`, `exaone-moe`, `deepseek41`, `ernie5_5`, `qwen4exp`, `ergo`, `hy_v4_flash` and `glm_loop`;
-the file types are Q3_K_M, Q4_K_M, Q5_K_M, Q6_K, Q8_0, IQ2_XXS and IQ1_S. Any other architecture, type, or a type
-resolution that lands on a type not ported (Q2_K, ...) is refused by name before anything is written. Q3_K is also a
-rule type: `--tensor-type-file` rules, `--output-tensor-type` or `--token-embedding-type` may name it (ggml's
-`quantize_row_q3_K_ref` without an importance matrix, `_impl` with one). A rule may also name a type the quantizer
-copies and does not write (F16, BF16, MXFP4, FP8_B128, IQ4_NL): a tensor already in it is copied, any other is refused
-by name (the ERNIE 5.5 and Qwen4 sections, below).
+The architectures are `kimi-k3`, `exaone-moe`, `deepseek41`, `ernie5_5`, `qwen4exp`, `ergo`, `hy_v4_flash`, `glm_loop`
+and `bailingmoe3`; the file types are Q3_K_M, Q4_K_M, Q5_K_M, Q6_K, Q8_0, IQ2_XXS and IQ1_S. Any other architecture,
+type, or a type resolution that lands on a type not ported (Q2_K, ...) is refused by name before anything is written.
+IQ3_XXS is a rule type only, and needs an importance matrix. Q3_K is also a rule type: `--tensor-type-file` rules,
+`--output-tensor-type` or `--token-embedding-type` may name it (ggml's `quantize_row_q3_K_ref` without an importance
+matrix, `_impl` with one). A rule may also name a type the quantizer copies and does not write (F16, BF16, MXFP4,
+FP8_B128, IQ4_NL): a tensor already in it is copied, any other is refused by name (the ERNIE 5.5 and Qwen4 sections,
+below).
 
 Q3_K_M is `llama_tensor_get_type_impl`'s Q3_K_M branches, and a rules file is not needed to reach them: the first two
 `attn_v`-like tensors Q5_K and the rest Q4_K (Q8_0 at eight experts), `attn_output` Q4_K (Q5_K at eight experts),
@@ -110,13 +112,14 @@ the shard count, and `--shards` without `--keep-split`, or beside `--fit` or `--
 throughout, as the Engram tables of a DeepSeek-V4.1 are a shard each. A `--resume` run over the joined directory, with
 no `--shards`, keeps every whole shard and writes none.
 
-With `--hf` only the input files the range's tensors live in (a source and its scale companions) are opened, so a machine
-that holds only those files writes its range, where a full run opens the whole folder at its first read. The index names
-every file, and the plan is made before the range is known: a folder missing a file plans only for a map that derives the
-tensors of a folder from its config (`FolderMap::stored`: `kimi-k3`, `exaone-moe`, `ergo`; any other map, `deepseek41`
-included, needs the headers of every file, which a download's placeholder of the right length gives), and a missing file the range's
-tensors live in is refused by its path before anything is written. A GGUF input set (the first shard on the command line)
-is opened whole, every shard: the plan reads every header.
+With `--hf` only the input files the range's tensors live in (a source and its scale companions) are opened, so a
+machine that holds only those files writes its range, where a full run opens the whole folder at its first read. The
+index names every file, and the plan is made before the range is known: a folder missing a file plans only for a map
+that derives the tensors of a folder from its config (`FolderMap::stored`: `kimi-k3`, `exaone-moe`, `ergo`,
+`hy_v4_flash`, `glm_loop`, `bailingmoe3`; any other map, `deepseek41` included, needs the headers of every file, which a
+download's placeholder of the right length gives), and a missing file the range's tensors live in is refused by its path
+before anything is written. A GGUF input set (the first shard on the command line) is opened whole, every shard: the
+plan reads every header.
 
 ## The type rules
 
@@ -423,6 +426,37 @@ BF16 dense words and wider experts: KLD 0.0194 ± 0.0012, where the published fi
 **The disk.** The n-gram table is read at random rows, 64 a token, so its shard belongs on an SSD: with it on a hard
 disk no 480-token answer finished in five minutes. The other shards are read whole at the load; from a disk that reads
 slower than the card asks, the first prompt trips the 60 s progress check, so read them once before the run.
+
+## Ling 3.3 flash (`bailingmoe3`)
+
+The source stores its projections as FP8 with one scale a 128x128 block, so every quantized type needs `--allow-requantize`
+(FP8 is itself a quantized form). The names, keys and row order are llama.cpp's own (`bailingmoe3`), and llama.cpp's Ling 3.3
+branch opens the written file. The text model is written; the vision tower's tensors are skipped.
+
+The per-head latent matrices of a sparse-attention layer (`attn_k_b`, `attn_v_b`) take Q8_0 where no rule types them; a rule may
+name Q4_K, Q5_K or Q6_K for `attn_v_b`. The rules files put that layer's other matrices at Q8_0 too. The indexer, the router and the norms stay F32: the indexer in another type is refused by name. Three rules files give the
+experts' types, all over the same trunk (`ling33-cut-*.rules` are the same for the six-layer cut):
+
+| Rules | Gate and up | Down | File [derived, `--plan`] |
+|---|---|---|---|
+| `tools/quant-rules/ling33-q3k.rules` | Q3_K | Q3_K | 245 GB |
+| `tools/quant-rules/ling33-iq3.rules` | IQ3_XXS | IQ3_XXS | 219 GB |
+| `tools/quant-rules/ling33-iq2q3.rules` | IQ2_XXS | Q3_K | 182 GB |
+
+The first needs no importance matrix, so the matrix is collected over it. With `DIR` the checkpoint's folder:
+
+    bloomery-quantize --cpu --allow-requantize --hf DIR --keep-split \
+      --tensor-type-file tools/quant-rules/ling33-q3k.rules OUT/Q3_K q4_k_m
+    bloomery-quantize --cpu --allow-requantize --hf DIR --keep-split --imatrix M.gguf \
+      --tensor-type-file tools/quant-rules/ling33-iq3.rules OUT/IQ3_XXS q4_k_m
+
+**Behind a download.** `tools/quant-follow.sh` runs the same command while the folder fills: it writes each output shard as soon as
+the input files that shard reads are there, prints what it waits for, and goes on after the last whole shard when it is started
+again. The small files and the index must be there first, and a `.safetensors` name must mean a whole file. When the download puts
+the index last, give it a folder of links instead: the small files copied, and one link a shard to where the shard will be.
+
+    bash tools/quant-follow.sh bloomery-quantize --cpu --allow-requantize --hf DIR \
+      --tensor-type-file tools/quant-rules/ling33-q3k.rules OUT/Q3_K q4_k_m
 
 ## The importance matrix's slabs
 

@@ -35,6 +35,7 @@ pub mod kda;
 pub mod kimi_k3;
 pub mod kv_quant;
 pub mod lfm3;
+pub mod ling33;
 pub mod llama;
 pub mod mimo2;
 pub mod minimaxm3;
@@ -309,6 +310,10 @@ pub enum Arch {
     /// second walk attending the first's rows beside a window of its own. Its card program is
     /// `crates/gpu-glmloop`.
     GlmLoop,
+    /// Ling 3.3 Flash (`bailingmoe3`): Kimi delta layers with full-rank decay and gate projections,
+    /// every eighth layer a latent attention over the pools its indexer keeps, a dense lead, then
+    /// group-limited sigmoid-routed experts beside a shared one. No program runs it yet.
+    Ling33,
 }
 
 impl Arch {
@@ -354,6 +359,7 @@ impl Arch {
             "ergo" => Ok(Arch::Ergo),
             mistral5::ARCH => Ok(Arch::Mistral5),
             glm_loop::hparams::ARCH | glm_loop::hparams::ARCH_LLAMA_CPP => Ok(Arch::GlmLoop),
+            gguf::arch::bailingmoe3::ARCH => Ok(Arch::Ling33),
             other => Err(ModelError::UnknownArchitecture(other.to_string())),
         }
     }
@@ -392,6 +398,7 @@ impl Arch {
             Arch::Ergo => "ergo",
             Arch::Mistral5 => mistral5::ARCH,
             Arch::GlmLoop => glm_loop::hparams::ARCH,
+            Arch::Ling33 => gguf::arch::bailingmoe3::ARCH,
         }
     }
 }
@@ -654,6 +661,67 @@ pub(crate) fn unread_keys_of(split: &Split, read: &[&str]) -> Vec<String> {
         })
         .map(str::to_string)
         .collect()
+}
+
+/// A key under the file's architecture word that `read` does not list is refused by name: what it
+/// would change in the model is unknown.
+pub(crate) fn known_keys(split: &Split, read: &[&str]) -> Result<(), PlacementError> {
+    let prefix = split.arch_key("");
+    let unread = unread_keys_of(split, read);
+    match unread.iter().find_map(|k| k.strip_prefix(&prefix)) {
+        None => Ok(()),
+        Some(key) => Err(metadata(
+            split,
+            key,
+            "is a key this reader does not know, so the file may describe another model",
+        )),
+    }
+}
+
+/// `<architecture>.<suffix>` as an array of unsigned values.
+pub(crate) fn unsigned_arr(split: &Split, suffix: &str) -> Result<Vec<u64>, PlacementError> {
+    meta_arr(split, suffix)?
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            v.as_unsigned()
+                .ok_or_else(|| metadata(split, suffix, format!("has no count at index {i}")))
+        })
+        .collect()
+}
+
+/// `rope.dimension_sections`, where the file writes it: the pairs of the `rotated` values each
+/// position axis turns, four counts that fill them. The step turns every pair by the row's one
+/// position, which is every text token's on all of the axes, so the sections move no text row; an
+/// image's rows are the seat's to refuse on such a file. Another count of values, and counts that do
+/// not fill the rotated pairs, are refused by name.
+pub(crate) fn rope_sections(
+    split: &Split,
+    rotated: usize,
+) -> Result<Option<[u32; 4]>, PlacementError> {
+    const KEY: &str = "rope.dimension_sections";
+    if split.value(&split.arch_key(KEY)).is_none() {
+        return Ok(None);
+    }
+    let v = unsigned_arr(split, KEY)?;
+    let four: Option<[u32; 4]> = v
+        .iter()
+        .map(|&n| u32::try_from(n).ok())
+        .collect::<Option<Vec<_>>>()
+        .and_then(|v| v.try_into().ok());
+    match four {
+        Some(s) if s.iter().map(|&n| u64::from(n)).sum::<u64>() == rotated as u64 / 2 => {
+            Ok(Some(s))
+        }
+        _ => Err(metadata(
+            split,
+            KEY,
+            format!(
+                "is {v:?}, not four counts that sum to the {} pairs of rope.dimension_count",
+                rotated / 2
+            ),
+        )),
+    }
 }
 
 /// `expert_gating_func`'s sigmoid router: ik's `LLM_EXPERT_GATING_FUNC_SIGMOID`
@@ -1516,6 +1584,7 @@ mod tests {
             Arch::Ergo,
             Arch::Mistral5,
             Arch::GlmLoop,
+            Arch::Ling33,
         ] {
             assert_eq!(Arch::from_name(a.name()).unwrap(), a);
         }

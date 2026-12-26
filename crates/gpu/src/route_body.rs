@@ -10,6 +10,8 @@
 //! - [`pick_body`]: a batch's selection, one block a token over scores the
 //!   pass's F32 product (the tile GEMM, or a few rows' warp-a-row gemv) and its
 //!   sigmoid wrote; bit for bit what [`router_body`] writes a token.
+//! - [`router_body_grouped`] and [`pick_body_grouped`]: the same two for a
+//!   choice limited to the best groups of experts ([`keep_groups_n`]).
 //!
 //! [`sigmoid_router_instance!`](crate::sigmoid_router_instance) is the one
 //! form of a sigmoid instance of the three: its entries, its output buffers
@@ -1041,6 +1043,322 @@ pub unsafe fn pick_body_keyed<const E: usize, const U: usize>(
     }
 }
 
+/// The group stage of a group-limited choice (DeepSeek-V3's
+/// `group_limited_topk`): the `E` experts are `G` equal runs of ids, and only
+/// the `KEEP` best groups' experts stay in the choice. Warp `w` scores groups
+/// `w, w + 4, …`: the f32 sum of the group's two greatest selection values,
+/// NaN when one of its values, or that sum, is not finite. Then every thread
+/// writes −∞ over the selection values it owns of a group that `KEEP` others
+/// beat, equal scores to the smaller group ([`take`]). Returns whether a
+/// group's score is not finite, the same in every thread: the block's
+/// selection is then no defined pick, and thread 0 has raised
+/// [`FaultSite::Router`]. Two barriers, the last publishing `sel_v`.
+///
+/// # Safety
+///
+/// all [`ROUTER_THREADS`] threads of the block call it, converged, `tid` and
+/// `lane` their own; `sel_v` and `sum` are the block's shared arrays of `E`
+/// and `G` entries, `sel_v` published by a barrier.
+#[inline(always)]
+pub unsafe fn keep_groups_n<const E: usize, const G: usize, const KEEP: usize>(
+    sel_v: *mut f32,
+    sum: *mut f32,
+    tid: usize,
+    lane: usize,
+    fault: FaultSink,
+) -> bool {
+    const { assert!(E.is_multiple_of(G) && E / G >= 2 && KEEP >= 1 && KEEP < G) };
+    let width = const { E / G };
+    let mut g = tid / 32;
+    while g < G {
+        let (mut a, mut b) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let mut bad = false;
+        let mut j = lane;
+        while j < width {
+            // SAFETY: j < width and g < G, so the entry is below E.
+            let v = unsafe { *sel_v.add(g * width + j) };
+            bad |= !v.is_finite();
+            if v > a {
+                b = a;
+                a = v;
+            } else if v > b {
+                b = v;
+            }
+            j += 32;
+        }
+        // Each level joins two disjoint sets of lanes, so the pair stays the
+        // two greatest of the lanes met so far.
+        let mut off = 16u32;
+        while off > 0 {
+            let (oa, ob) = (warp::shuffle_xor_f32(a, off), warp::shuffle_xor_f32(b, off));
+            let second = if b > ob { b } else { ob };
+            let (hi, lo) = if a > oa { (a, oa) } else { (oa, a) };
+            a = hi;
+            b = if lo > second { lo } else { second };
+            off >>= 1;
+        }
+        let s = a + b;
+        let bad = warp::any(bad) || !s.is_finite();
+        if lane == 0 {
+            // SAFETY: g < G; one warp owns the group and its lane 0 alone
+            // writes the entry, before the barrier below.
+            unsafe { *sum.add(g) = if bad { f32::NAN } else { s } };
+        }
+        g += ROWS_PER_BLOCK;
+    }
+    thread::sync_threads();
+    let mut poisoned = false;
+    let mut h = 0usize;
+    while h < G {
+        // SAFETY: h < G, published by the barrier above.
+        poisoned |= !unsafe { *sum.add(h) }.is_finite();
+        h += 1;
+    }
+    if poisoned && tid == 0 {
+        fault.raise(FaultSite::Router);
+    }
+    let mut e = tid;
+    while e < E {
+        let own = e / width;
+        // SAFETY: own < G as e < E, published by the barrier above.
+        let v = unsafe { *sum.add(own) };
+        let mut ahead = 0usize;
+        let mut h = 0usize;
+        while h < G {
+            // SAFETY: h < G, published by the barrier above.
+            let o = unsafe { *sum.add(h) };
+            ahead += usize::from(take::<false>(o, h as u32, v, own as u32));
+            h += 1;
+        }
+        if ahead >= KEEP {
+            // SAFETY: e < E; thread `tid` writes entries tid +
+            // ROUTER_THREADS·i only, between the two barriers.
+            unsafe { *sel_v.add(e) = f32::NEG_INFINITY };
+        }
+        e += ROUTER_THREADS;
+    }
+    thread::sync_threads();
+    poisoned
+}
+
+/// The selecting block's stages of a group-limited choice, over the scores at
+/// `probs[at ..]`: [`publish_n`], [`keep_groups_n`], and in warp 0
+/// [`select_ord_n`] over what the kept groups left, equal keys to the smaller
+/// expert id, into `ids` and `weights` from `out_at`. A poisoned choice writes
+/// NaN weights.
+///
+/// # Safety
+///
+/// all [`ROUTER_THREADS`] threads of the block call it, converged, `tid` and
+/// `lane` their own; `probs` holds `at + E` values, `bias` `E`; `ids` and
+/// `weights` hold `out_at + U`, of which this block is the only writer of
+/// `out_at ..`; `score`, `sel_v`, `slot_p` and `sum` are this block's own
+/// shared arrays of `E`, `E`, `U` and `G` entries.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the selecting block's inputs, shared arrays and outputs (rust-quality R8)"
+)]
+#[inline(always)]
+unsafe fn select_grouped_n<const E: usize, const U: usize, const G: usize, const KEEP: usize>(
+    probs: *const f32,
+    bias: &[f32],
+    at: usize,
+    scale: f32,
+    ids: &mut DisjointSlice<u32>,
+    weights: &mut DisjointSlice<f32>,
+    out_at: usize,
+    fault: FaultSink,
+    (score, sel_v, slot_p, sum): (*mut f32, *mut f32, *mut f32, *mut f32),
+    (tid, lane): (usize, usize),
+) {
+    // The kept groups hold enough experts, so no masked one is ever picked.
+    const { assert!(KEEP * (E / G) >= U) };
+    // SAFETY: this fn's contract is publish_n's, the barrier follows.
+    unsafe { publish_n::<E>(probs, Some(bias), at, score, sel_v, tid, fault) };
+    thread::sync_threads();
+    // SAFETY: the barrier above published sel_v; the rest is this fn's contract.
+    let poisoned = unsafe { keep_groups_n::<E, G, KEEP>(sel_v, sum, tid, lane, fault) };
+    if tid >= 32 {
+        return;
+    }
+    // SAFETY: score and sel_v are published by the barriers above; ids and
+    // weights hold U entries from out_at by this fn's contract.
+    unsafe {
+        select_ord_n::<E, U, false, false, false>(
+            score, sel_v, slot_p, lane, scale, fault, ids, weights, out_at,
+        )
+    };
+    if lane == 0 && poisoned {
+        let mut s = 0usize;
+        while s < U {
+            // SAFETY: out_at + s < out_at + U; lane 0 is the only writer.
+            unsafe { *weights.get_unchecked_mut(out_at + s) = f32::NAN };
+            s += 1;
+        }
+    }
+}
+
+/// A sigmoid router's body over `E` experts and `U` slots whose choice is
+/// limited to the `KEEP` best of `G` groups of experts: the row walk of
+/// [`router_body`] (`f32_gemv`'s m = 1 row, the logit into `logits`, its
+/// sigmoid score into `probs`), the fence and the block's ticket, and in the
+/// block that draws the last one [`select_grouped_n`] into `ids` and
+/// `weights` from 0, then the ticket count back to zero.
+///
+/// # Safety
+///
+/// [`router_body`]'s contract, with `bias` required and `sum` a shared array
+/// of `G` entries beside the others.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a kernel entry's arguments and the shared arrays it declares (rust-quality R8)"
+)]
+#[inline(always)]
+pub unsafe fn router_body_grouped<
+    const E: usize,
+    const U: usize,
+    const G: usize,
+    const KEEP: usize,
+>(
+    w: &[f32],
+    x: &[f32],
+    bias: &[f32],
+    n_expert: u32,
+    k: u32,
+    scale: f32,
+    logits: &mut DisjointSlice<f32>,
+    probs: &mut DisjointSlice<f32>,
+    ids: &mut DisjointSlice<u32>,
+    weights: &mut DisjointSlice<f32>,
+    done: &mut DisjointSlice<u32>,
+    fault: FaultSink,
+    last: *mut u32,
+    score: *mut f32,
+    sel_v: *mut f32,
+    slot_p: *mut f32,
+    sum: *mut f32,
+) {
+    let tid = thread::threadIdx_x() as usize;
+    let lane = warp::lane_id() as usize;
+    let row = thread::blockIdx_x() as usize * ROWS_PER_BLOCK + tid / 32;
+    if row < n_expert as usize {
+        // `f32_gemv`'s m = 1 row: the same sum order and the same tree.
+        // SAFETY: row < n_expert, so w.len() >= n_expert * k >= (row + 1) *
+        // k, and x.len() >= k, by this fn's contract; k is a positive
+        // multiple of 32; lane < 32.
+        let partial = unsafe { f32_lane_partial_1col_w32(w, x, k, row, lane) };
+        let logit = warp::reduce_sum_f32(partial);
+        if lane == 0 {
+            // SAFETY: row < n_expert <= logits.len() and probs.len() by this
+            // fn's contract; lane 0 of the row's warp is each slot's only
+            // writer.
+            unsafe {
+                *logits.get_unchecked_mut(row) = logit;
+                *probs.get_unchecked_mut(row) = router_score::<Sigmoid>(logit);
+            }
+        }
+    }
+    threadfence();
+    thread::sync_threads();
+
+    let ticket = done.as_mut_ptr();
+    if tid == 0 {
+        // SAFETY: `ticket` is done[0], inside `done` by this fn's contract;
+        // every access to it is atomic.
+        let count = unsafe { DeviceAtomicU32::from_ptr(ticket) };
+        let is_last = count.fetch_add(1, AtomicOrdering::AcqRel) + 1 == thread::gridDim_x();
+        // SAFETY: block-shared, one element, written before the barrier that
+        // publishes it.
+        unsafe { *last = u32::from(is_last) };
+    }
+    thread::sync_threads();
+    // SAFETY: block-shared, one element, written by thread 0 before the
+    // barrier above.
+    if unsafe { *last } == 0 {
+        return;
+    }
+
+    // The last block: every block's rows are published.
+    // SAFETY: probs holds n_expert = E scores and bias as many by this fn's
+    // contract, ids and weights U entries; the arrays are this block's own.
+    unsafe {
+        select_grouped_n::<E, U, G, KEEP>(
+            probs.as_mut_ptr(),
+            bias,
+            0,
+            scale,
+            ids,
+            weights,
+            0,
+            fault,
+            (score, sel_v, slot_p, sum),
+            (tid, lane),
+        )
+    };
+    if tid == 0 {
+        // SAFETY: `ticket` is done[0], inside `done` by this fn's contract;
+        // every block has drawn its ticket by now.
+        let count = unsafe { DeviceAtomicU32::from_ptr(ticket) };
+        count.store(0, AtomicOrdering::Relaxed);
+    }
+}
+
+/// [`router_body_grouped`]'s selection for token `blockIdx.x` of a batch from
+/// its scores (`probs[token · E ..]`) into `ids` and `weights` at `U ·
+/// token`, bit for bit what the one-token router writes for those scores.
+///
+/// # Safety
+///
+/// [`pick_body`]'s contract, with `bias` required and `sum` a shared array of
+/// `G` entries beside the others.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a kernel entry's arguments and the shared arrays it declares (rust-quality R8)"
+)]
+#[inline(always)]
+pub unsafe fn pick_body_grouped<
+    const E: usize,
+    const U: usize,
+    const G: usize,
+    const KEEP: usize,
+>(
+    probs: &[f32],
+    bias: &[f32],
+    n_expert: u32,
+    t: u32,
+    scale: f32,
+    ids: &mut DisjointSlice<u32>,
+    weights: &mut DisjointSlice<f32>,
+    fault: FaultSink,
+    score: *mut f32,
+    sel_v: *mut f32,
+    slot_p: *mut f32,
+    sum: *mut f32,
+) {
+    let tid = thread::threadIdx_x() as usize;
+    let lane = warp::lane_id() as usize;
+    let token = thread::blockIdx_x() as usize;
+    if token >= t as usize || n_expert as usize != E {
+        return;
+    }
+    // SAFETY: token < t, so the token's E scores are inside probs and its U
+    // slots inside ids and weights by this fn's contract.
+    unsafe {
+        select_grouped_n::<E, U, G, KEEP>(
+            probs.as_ptr(),
+            bias,
+            token * E,
+            scale,
+            ids,
+            weights,
+            token * U,
+            fault,
+            (score, sel_v, slot_p, sum),
+            (tid, lane),
+        )
+    };
+}
+
 /// One sigmoid router instance, from the generic bodies above: a module
 /// holding `N_EXPERT` and `N_USED`, the three `#[cuda_module]` entries
 /// (`$router`, `$scores`, `$pick`), `RouterOut` and `RouterKernels` at those
@@ -1054,8 +1372,52 @@ pub unsafe fn pick_body_keyed<const E: usize, const U: usize>(
 /// non-finite selection value writes NaN weights) and `floor` (the kept scores'
 /// sum is floored at `2^-14` before the division, the [`floor_divisor`] rule,
 /// instead of `1e-20` added to it) are optional and false when left out.
+/// `groups` and `keep`, after `used`, limit the choice to the `keep` best of
+/// `groups` equal groups of experts ([`router_body_grouped`]); such an
+/// instance refuses a NaN, adds `1e-20` and gives equal keys to the smaller
+/// id.
 #[macro_export]
 macro_rules! sigmoid_router_instance {
+    // The instance's rule and body in `models::shape`.
+    (@rule false) => { rules::BIASED_SIGMOID };
+    (@rule true) => { rules::BIASED_SIGMOID_FLOOR };
+    (@rule false $g:tt $keep:tt) => {
+        shape::RouterRule {
+            groups: Some(RouterGroups { count: $g, used: $keep }),
+            ..rules::BIASED_SIGMOID
+        }
+    };
+    (@body false) => { RouterBody::BiasedSigmoid };
+    (@body true) => { RouterBody::SigmoidFloor };
+    (@body false $g:tt $keep:tt) => { RouterBody::GroupedSigmoid };
+    (
+        $(#[$meta:meta])*
+        pub mod $m:ident {
+            experts: $e:tt,
+            used: $u:tt,
+            groups: $g:tt,
+            keep: $keep:tt,
+            kernels: $kernels:ident,
+            entries: $router:ident, $pick:ident,
+            prepare: $p_router:ident, $p_pick:ident $(,)?
+        }
+    ) => {
+        $crate::sigmoid_router_instance! {
+            @instance
+            $(#[$meta])*
+            pub mod $m {
+                experts: $e,
+                used: $u,
+                kernels: $kernels,
+                entries: $router, $pick,
+                prepare: $p_router, $p_pick,
+                refuse_nan: true,
+                floor: false,
+                one_row: false,
+                groups: ($g, $keep),
+            }
+        }
+    };
     (
         $(#[$meta:meta])*
         pub mod $m:ident {
@@ -1482,6 +1844,163 @@ macro_rules! sigmoid_router_instance {
         }
     };
     (
+        @module
+        kernels: $kernels:ident,
+        experts: $e:tt,
+        used: $u:tt,
+        entries: $router:ident, $pick:ident,
+        refuse_nan: true,
+        floor: false,
+        one_row: false,
+        groups: ($g:tt, $keep:tt)
+    ) => {
+        #[allow(
+            dead_code,
+            reason = "#[cuda_module] derives an `_unchecked` launcher per entry that no caller uses"
+        )]
+        #[cuda_module]
+        mod $kernels {
+            use super::*;
+
+            /// The router for one token (`router_body_grouped` at [`N_EXPERT`],
+            /// [`N_USED`]): `n_expert` rows of `k` f32 in `w`, the token's `k`
+            /// activations in `x`, the selection bias in `bias`. Writes
+            /// `logits[e]` and `probs[e]` (the score) for every expert and
+            /// `ids[s]`/`weights[s]` for the slots in rank order. `done[0]` is
+            /// the block ticket count: zero before the launch, zero again after
+            /// it. Grid `n_expert / 4` blocks of 128, warp `r % 4` of block `r /
+            /// 4` owning row `r`.
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+            )]
+            #[kernel]
+            #[launch_bounds(128)]
+            #[launch_contract(
+                domain = 1,
+                block = (128, 1, 1),
+                requires = (
+                    n_expert == $e,
+                    w.len() >= n_expert * k,
+                    x.len() >= k,
+                    bias.len() >= n_expert,
+                    logits.len() >= n_expert,
+                    probs.len() >= n_expert,
+                    ids.len() >= $u,
+                    weights.len() >= $u,
+                    done.len() >= 1
+                )
+            )]
+            pub fn $router(
+                w: &[f32],
+                x: &[f32],
+                bias: &[f32],
+                n_expert: u32,
+                k: u32,
+                scale: f32,
+                mut logits: DisjointSlice<f32>,
+                mut probs: DisjointSlice<f32>,
+                mut ids: DisjointSlice<u32>,
+                mut weights: DisjointSlice<f32>,
+                mut done: DisjointSlice<u32>,
+                fault: FaultSink,
+            ) {
+                static mut SCORE: SharedArray<f32, N_EXPERT> = SharedArray::UNINIT;
+                static mut SEL_V: SharedArray<f32, N_EXPERT> = SharedArray::UNINIT;
+                static mut LAST: SharedArray<u32, 1> = SharedArray::UNINIT;
+                static mut SLOT_P: SharedArray<f32, N_USED> = SharedArray::UNINIT;
+                static mut SUM: SharedArray<f32, $g> = SharedArray::UNINIT;
+                // SAFETY: SCORE, SEL_V, LAST, SLOT_P and SUM are this block's
+                // own shared arrays of N_EXPERT, N_EXPERT, 1, N_USED and the
+                // groups' entries (the raw form reaches each `static mut`
+                // without a reference); the grid is N_EXPERT / 4 blocks of 128
+                // (the launcher's), every thread arrives converged; the
+                // lengths are the launch contract's, the launcher passes k a
+                // positive multiple of 32, and `done[0]` is zero before the
+                // launch.
+                unsafe {
+                    router_body_grouped::<N_EXPERT, N_USED, $g, $keep>(
+                        w,
+                        x,
+                        bias,
+                        n_expert,
+                        k,
+                        scale,
+                        &mut logits,
+                        &mut probs,
+                        &mut ids,
+                        &mut weights,
+                        &mut done,
+                        fault,
+                        SharedArray::as_raw_mut_ptr(&raw mut LAST),
+                        SharedArray::as_raw_mut_ptr(&raw mut SCORE),
+                        SharedArray::as_raw_mut_ptr(&raw mut SEL_V),
+                        SharedArray::as_raw_mut_ptr(&raw mut SLOT_P),
+                        SharedArray::as_raw_mut_ptr(&raw mut SUM),
+                    );
+                }
+            }
+
+            /// The selection of token `blockIdx.x` of a batch from its scores
+            /// (`probs`, [`N_EXPERT`] a token) and `bias` into `ids` and
+            /// `weights` at `N_USED · token` (`pick_body_grouped`): the router
+            /// entry's last block on those scores.
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+            )]
+            #[kernel]
+            #[launch_bounds(128)]
+            #[launch_contract(
+                domain = 1,
+                block = (128, 1, 1),
+                requires = (
+                    n_expert == $e,
+                    probs.len() >= n_expert * t,
+                    bias.len() >= n_expert,
+                    ids.len() >= $u * t,
+                    weights.len() >= $u * t
+                )
+            )]
+            pub fn $pick(
+                probs: &[f32],
+                bias: &[f32],
+                n_expert: u32,
+                t: u32,
+                scale: f32,
+                mut ids: DisjointSlice<u32>,
+                mut weights: DisjointSlice<f32>,
+                fault: FaultSink,
+            ) {
+                static mut SCORE: SharedArray<f32, N_EXPERT> = SharedArray::UNINIT;
+                static mut SEL_V: SharedArray<f32, N_EXPERT> = SharedArray::UNINIT;
+                static mut SLOT_P: SharedArray<f32, N_USED> = SharedArray::UNINIT;
+                static mut SUM: SharedArray<f32, $g> = SharedArray::UNINIT;
+                // SAFETY: SCORE, SEL_V, SLOT_P and SUM are this block's own
+                // shared arrays of N_EXPERT, N_EXPERT, N_USED and the groups'
+                // entries (the raw form reaches each `static mut` without a
+                // reference); the block is 128 threads, converged; the lengths
+                // are the launch contract's.
+                unsafe {
+                    pick_body_grouped::<N_EXPERT, N_USED, $g, $keep>(
+                        probs,
+                        bias,
+                        n_expert,
+                        t,
+                        scale,
+                        &mut ids,
+                        &mut weights,
+                        fault,
+                        SharedArray::as_raw_mut_ptr(&raw mut SCORE),
+                        SharedArray::as_raw_mut_ptr(&raw mut SEL_V),
+                        SharedArray::as_raw_mut_ptr(&raw mut SLOT_P),
+                        SharedArray::as_raw_mut_ptr(&raw mut SUM),
+                    );
+                }
+            }
+        }
+    };
+    (
         @instance
         $(#[$meta:meta])*
         pub mod $m:ident {
@@ -1492,7 +2011,7 @@ macro_rules! sigmoid_router_instance {
             prepare: $p_router:ident, $p_pick:ident,
             refuse_nan: $refuse:tt,
             floor: $floor:tt,
-            one_row: $one_row:tt $(,)?
+            one_row: $one_row:tt $(, groups: ($g:tt, $keep:tt))? $(,)?
         }
     ) => {
         $(#[$meta])*
@@ -1501,14 +2020,17 @@ macro_rules! sigmoid_router_instance {
         use $crate::gemm::Gemm32Kernels;
         #[allow(
             unused_imports,
-            reason = "each instance uses either router_body (4 rows/block) or router_body_1row (1 row/block)"
+            reason = "each instance uses either router_body (4 rows/block), router_body_1row (1 row/block) or the grouped pair"
         )]
         use $crate::route_body::{
             ROUTER_THREADS, ROUTER_THREADS_1ROW_U32, ROUTER_THREADS_U32, ROWS_PER_BLOCK, pick_body,
-            router_body, router_body_1row,
+            pick_body_grouped, router_body, router_body_1row, router_body_grouped,
         };
+        #[allow(unused_imports, reason = "the grouped pair names no score")]
         use $crate::route_core::Sigmoid;
         use $crate::{DeviceTensor, FaultSink, Gpu, GpuError, launch_u32};
+        #[allow(unused_imports, reason = "a grouped instance's rule names its groups")]
+        use model::arch::models::RouterGroups;
         use model::arch::models::shape::{self, RouterBody, RouterInst, rules};
         use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
         use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract};
@@ -1524,19 +2046,16 @@ macro_rules! sigmoid_router_instance {
         /// a file selects it through `select_router`. With `floor` the kept
         /// scores' sum is floored at `2^-14` before the division, else
         /// `1e-20` is added to it.
-        pub const ROW: RouterInst = if $floor {
-            shape::router_row_rule(
-                RouterBody::SigmoidFloor,
-                rules::BIASED_SIGMOID_FLOOR,
-                N_EXPERT as u32,
-                N_USED as u32,
-            )
-        } else {
-            shape::router_row_k(RouterBody::BiasedSigmoid, N_EXPERT as u32, N_USED as u32)
-        };
+        pub const ROW: RouterInst = shape::router_row_rule(
+            $crate::sigmoid_router_instance!(@body $floor $($g $keep)?),
+            RULE,
+            N_EXPERT as u32,
+            N_USED as u32,
+        );
+        const RULE: shape::RouterRule = $crate::sigmoid_router_instance!(@rule $floor $($g $keep)?);
         const _: () = assert!(shape::router_row_is(
             ROW,
-            if $floor { rules::BIASED_SIGMOID_FLOOR } else { rules::BIASED_SIGMOID },
+            RULE,
             false,
             (N_USED as u32, N_USED as u32)
         ));
@@ -1555,7 +2074,7 @@ macro_rules! sigmoid_router_instance {
             entries: $router, $pick,
             refuse_nan: $refuse,
             floor: $floor,
-            one_row: $one_row
+            one_row: $one_row $(, groups: ($g, $keep))?
         }
 
         /// Where one [`RouterKernels::enqueue_router`] launch leaves its results:
@@ -1983,6 +2502,39 @@ crate::sigmoid_router_instance! {
         prepare: prepare_sigmoid_512_16_router, prepare_sigmoid_512_16_router_pick,
         refuse_nan: true,
         floor: true,
+    }
+}
+
+crate::sigmoid_router_instance! {
+    /// The sigmoid router at 512 experts and the top 8 of the 4 best of 8
+    /// groups (Ling 3.3's, `BailingMoeV3Gate`): a group scores the sum of its
+    /// two best biased scores, the kept unbiased scores are renormalized over
+    /// their `1e-20`-guarded sum, and equal keys go to the smaller id, the set
+    /// torch's CUDA `topk` keeps at a tie. The launch's `scale` is the file's
+    /// `expert_weights_scale` (2.5). A non-finite selection value writes NaN
+    /// weights.
+    pub mod sigmoid_grouped_512_8 {
+        experts: 512,
+        used: 8,
+        groups: 8,
+        keep: 4,
+        kernels: sigmoid_grouped_512_8_router_kernels,
+        entries: sigmoid_grouped_512_8_router, sigmoid_grouped_512_8_router_pick,
+        prepare: prepare_sigmoid_grouped_512_8_router, prepare_sigmoid_grouped_512_8_router_pick,
+    }
+}
+
+crate::sigmoid_router_instance! {
+    /// `sigmoid_grouped_512_8`'s rule at the 64 experts of Ling 3.3's cut, 8 a
+    /// group.
+    pub mod sigmoid_grouped_64_8 {
+        experts: 64,
+        used: 8,
+        groups: 8,
+        keep: 4,
+        kernels: sigmoid_grouped_64_8_router_kernels,
+        entries: sigmoid_grouped_64_8_router, sigmoid_grouped_64_8_router_pick,
+        prepare: prepare_sigmoid_grouped_64_8_router, prepare_sigmoid_grouped_64_8_router_pick,
     }
 }
 

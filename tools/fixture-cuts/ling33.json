@@ -1,0 +1,43 @@
+{
+  "name": "ling33",
+  "arch": "bailingmoe3",
+  "source": "inclusionAI/Ling-3.3-flash",
+  "rev": "dc830a57e4d00d675978946b7a48f33115a6af6c",
+  "expect": {"tensors": 211321, "data_bytes": 566654500960},
+  "layers": [0, 4, 5, 7, 64, 71],
+  "layer_prefix": "model.layers.",
+  "keep": [
+    "model.word_embeddings.weight",
+    "model.norm.weight",
+    "lm_head.weight"
+  ],
+  "drop": ["model.visual.", "linear_proj."],
+  "copy": [
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "generation_config.json",
+    "chat_template.jinja"
+  ],
+  "widths": {},
+  "planes": [],
+  "experts": {
+    "base": "mlp.experts.",
+    "count": 512,
+    "group": 64,
+    "keep": 8,
+    "rows": ["mlp.gate.weight", "mlp.gate.expert_bias"],
+    "config": "text_config.num_experts"
+  },
+  "config": {
+    "layer_count": "text_config.num_hidden_layers",
+    "widths": {},
+    "per_layer": [
+      "text_config.layer_group_size",
+      "text_config.expert_swiglu_limit_list",
+      "text_config.share_expert_swiglu_limit_list"
+    ],
+    "layer_names": ["quantization_config.modules_to_not_convert"],
+    "set": {"text_config.first_k_dense_replace": 1}
+  }
+}

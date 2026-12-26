@@ -47,7 +47,11 @@ pub mod image_plan;
 #[cfg(feature = "gpu")]
 pub mod imatrix_walk;
 #[cfg(feature = "gpu")]
+pub mod index_rule;
+#[cfg(feature = "gpu")]
 pub mod iq_rows;
+#[cfg(feature = "gpu")]
+pub mod kda_ref;
 #[cfg(feature = "gpu")]
 #[path = "arch/kimi_k3_pass.rs"]
 pub mod kimi_k3_pass;

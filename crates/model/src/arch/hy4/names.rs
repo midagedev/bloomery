@@ -11,7 +11,8 @@ pub use crate::arch::names::{
     attn_q_a_norm, attn_q_b, attn_sinks, attn_v_b, exp_probs_b, ffn_down, ffn_down_exps,
     ffn_down_shexp, ffn_gate, ffn_gate_exps, ffn_gate_inp, ffn_gate_shexp, ffn_norm, ffn_up,
     ffn_up_exps, ffn_up_shexp, hc_base, hc_fn, hc_scale, indexer_attn_k, indexer_attn_q_b,
-    indexer_k_norm, indexer_proj, output, output_norm, token_embd,
+    indexer_compressor_ape, indexer_compressor_gate, indexer_k_norm, indexer_proj, output,
+    output_norm, token_embd,
 };
 
 /// `per_layer_token_embd.weight`: the one fused table every engram site gathers its rows from.
@@ -54,18 +55,6 @@ pub fn ffn_routed_up(l: usize) -> String {
 #[must_use]
 pub fn indexer_compressor_value(l: usize) -> String {
     blk(l, "indexer_compressor_value.weight")
-}
-
-/// `blk.{l}.indexer_compressor_gate.weight` — the pooling compressor's score projection.
-#[must_use]
-pub fn indexer_compressor_gate(l: usize) -> String {
-    blk(l, "indexer_compressor_gate.weight")
-}
-
-/// `blk.{l}.indexer_compressor_ape.weight` — the pooling compressor's position table.
-#[must_use]
-pub fn indexer_compressor_ape(l: usize) -> String {
-    blk(l, "indexer_compressor_ape.weight")
 }
 
 /// `blk.{l}.indexer_compressor_norm.weight` — the gain of the norm on a pooled key.

@@ -236,6 +236,7 @@ fn routed(hp: &Hparams, rules: &ArchRules) -> Result<Moe, PlacementError> {
             norm: rules.router_norm,
             scale: hp.weights_scale,
             hash: false,
+            groups: None,
         },
         shared: Some(Shared {
             ff: spec_u32(

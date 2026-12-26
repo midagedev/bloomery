@@ -104,6 +104,7 @@ pub fn spec_of(
                     norm: models::RouterNorm::SelectedSum,
                     scale: hp.weights_scale,
                     hash: false,
+                    groups: None,
                 },
                 shared: None,
             })

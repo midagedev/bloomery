@@ -815,7 +815,7 @@ lab-iq-quant-ref:
 # and --resume over a synthetic split set (the kept shards, a foreign shard's refusal, a failure's partial), and --fit's
 # selection, byte model and rules over a synthetic exaone-moe set (tests/fit.rs).
 gate-quantize:
-    ./tools/box.sh 'bash tools/gate.sh --release -p bloomery-quantize --lib --test check --test fit --test resolve --test rules --test resume --test stream'
+    ./tools/box.sh 'bash tools/gate.sh --release -p bloomery-quantize --lib --test check --test fit --test resolve --test rules --test resume --test stream && bash tools/quant-follow.sh --self-test'
 
 # The host K-quant rules, the K3 fixture's whole file and the resolved plan against ggml itself: the only proof that the GGUFs we publish
 # carry ggml's bytes. 2026-11-27: gate-quantize-oracle, gate-quantize-e2e and gate-quantize-plan became these lab recipes when no gate may read a live
@@ -5782,6 +5782,29 @@ gate-gpu-hy4-dsa:
     ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_hy4_dsa && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4_dsa'
 
 # --- end hy4dsa ---
+# --- ling33-meta ---
+
+# A Ling 3.3 file our writer made, read from its header: the vocabulary (our ids equal Hugging Face `tokenizers`' on the 72 cases of
+# crates/tokenizer/tests/ling33-ids.tsv, special tokens parsed and not) and the description (a role for every tensor, the delta and latent
+# layers, the plan's inputs; crates/model/tests/ling33_meta.rs, which prints the tensors by type). The file is the six-layer cut in IQ3_XXS;
+# BLOOMERY_REF_MODEL names another. No card, no lease, no tensor byte: seconds after a warm build.
+gate-ling33-meta:
+    BLOOMERY_REF_MODEL=${BLOOMERY_REF_MODEL:-/data/models/ling33-cut/ling33-cut-IQ3_XXS.gguf} ./tools/box.sh 'bash tools/gate.sh --release -p bloomery-tokenizer --test ling33 -- --include-ignored --nocapture && bash tools/gate.sh --release -p bloomery-model --test ling33_meta -- --include-ignored --nocapture'
+
+# --- end ling33-meta ---
+# --- ling33-kernels ---
+
+# The kernels Ling 3.3 Flash adds, model-less at the file's widths (gate_ling33_kernels' doc): the router whose choice
+# keeps 4 of 8 groups of experts, at 512 and at a cut's 64 (`route_body::sigmoid_grouped_*`), the indexer's raw append,
+# LayerNorm pool and roped score with the lists over them (`latent::index_key_raw_append`, `latent::index_pool_ln_rope`,
+# `kpool::kpool_score_roped`, `qsa::qsa_topk`), the pool and the score again at 262,144 positions, and a KDA layer whose
+# forget and gate projections are one site each, from a GGUF with `ssm_a` of the other sign (`linear::kda_sites`). Each
+# against its host twin (bits) and an f64 rule (a derived band), with its mutants, fault sites and refusals. Reads no
+# file: both tiers run it. One card (any idle one).
+gate-gpu-ling33-kernels:
+    ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_ling33_kernels && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ling33_kernels'
+
+# --- end ling33-kernels ---
 # --- inkling2attn ---
 
 # Inkling 2's attention path on one card (gate_inkling2_attn's doc): the projection epilogues of a visit — the q channel

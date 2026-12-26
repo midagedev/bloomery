@@ -75,13 +75,17 @@ mod gate {
     };
     use bloomery_gpu::qsa::{QsaKernels, TopkTailArgs, scored_tail, tail_width};
     use bloomery_gpu::{DeviceTensor, Fault, FaultSink, FaultSite, Gpu, GpuError};
+    use bloomery_gpu_gates::index_rule::{
+        self, IndexNorm, Lcg, PoolMut, ScoreIn, ScoreMut, ScoreRef, diff_u16, f16_over_band,
+        half_ulp_f16, pool_ref, rope_rows, score_ref, widen,
+    };
+    use bloomery_gpu_gates::rounding::U;
     use bloomery_gpu_gates::tier;
     use bloomery_gpu_gates::{
         GateError, NAN_F16, bits_equal, checks_failed, no_local_depot, prefetch_only_in_twins,
         verdict,
     };
     use cuda_core::{CudaStream, DeviceBuffer};
-    use gguf::quant::{f32_to_f16_bits, half_to_f32};
     use runtime::qsa::{Tie, select_pools_by};
 
     /// Pools a scored row keeps (`attention.indexer.top_k` 2,048 over pools of 4, less the row's
@@ -97,70 +101,14 @@ mod gate {
     const ROPE_BASE: f64 = 1e7;
     /// The two RMS norms' epsilon.
     const EPS: f32 = 1e-5;
-    /// f32's unit roundoff, 2⁻²⁴.
-    const U: f64 = f32::EPSILON as f64 / 2.0;
-    /// The tensor-core dot's bound in units of `U` times its products' magnitude [derived,
-    /// `gate_glm_sel`'s `TC_UNITS`]: one k-step errs by at most 36u of its addends' magnitude,
-    /// eight k-steps a head.
-    const TC_UNITS: f64 = 288.0;
-    /// Roundings one head's weighted term meets in the score's head sum at 16 heads: a product
-    /// and one fused multiply-add along its lane group, then three butterfly levels.
-    const HEAD_SUM_ROUNDINGS: usize = 5;
     /// The append's f32 distance to the f64 rule before its f16 rounding, in units of `U` times
     /// the row's `Σ_d |W_rd · k̂_d|` [derived]: the normed key carries the scale's error (the mean's
     /// cast, the epsilon's add, the square root and the reciprocal: 4u) and its two products
     /// (2u); the row's dot is four fused multiply-adds and five butterfly adds, γ(9); 15u, held
     /// at 32 with the margin the other gates' bounds take.
     const APPEND_UNITS: f64 = 32.0;
-    /// The pool and score bands' margin over their derived f32 distance.
-    const MARGIN: f64 = 2.0;
     /// What the lists are poisoned with.
     const LIST_POISON: u32 = u32::MAX;
-
-    /// `γ(n) = n·u / (1 − n·u)`.
-    fn gamma(n: usize) -> f64 {
-        let nu = n as f64 * U;
-        nu / (1.0 - nu)
-    }
-
-    /// Half an f16 ulp at magnitude `x` (subnormals included).
-    fn half_ulp_f16(x: f64) -> f64 {
-        let x = x.abs();
-        if x < 2f64.powi(-14) {
-            2f64.powi(-25)
-        } else {
-            2f64.powi(x.log2().floor() as i32 - 11)
-        }
-    }
-
-    fn widen(b: u16) -> f64 {
-        f64::from(half_to_f32(b))
-    }
-
-    /// A 64-bit LCG (Knuth's MMIX constants); the high 24 bits as a unit float.
-    struct Lcg(u64);
-
-    impl Lcg {
-        fn next(&mut self) -> u64 {
-            self.0 = self
-                .0
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            self.0
-        }
-        fn unit(&mut self) -> f32 {
-            (self.next() >> 40) as f32 / (1u64 << 24) as f32
-        }
-        fn fill(&mut self, n: usize, lo: f32, hi: f32) -> Vec<f32> {
-            (0..n).map(|_| lo + (hi - lo) * self.unit()).collect()
-        }
-        fn f16(&mut self, n: usize, lo: f32, hi: f32) -> Vec<u16> {
-            self.fill(n, lo, hi)
-                .into_iter()
-                .map(f32_to_f16_bits)
-                .collect()
-        }
-    }
 
     /// One 128×128 q8_0 projection in the q8f32 planes: 32 code words and 4 f16 scales a row.
     struct Q8 {
@@ -174,7 +122,7 @@ mod gate {
                 .map(|_| {
                     let mut w = 0u32;
                     for b in 0..4 {
-                        let code = (r.next() >> 33) % 255;
+                        let code = (r.next_u64() >> 33) % 255;
                         let v = code as i32 - 127;
                         w |= u32::from(v as i8 as u8) << (8 * b);
                     }
@@ -219,33 +167,6 @@ mod gate {
         }
     }
 
-    /// `ctx` rows of the indexer's rope table: row `p` the 32 pairs `[cos θ_i, sin θ_i]` of `θ_i =
-    /// p · base^(−2i/64)`, each rounded to f32 once; `identity` writes cos 1 and sin 0 everywhere.
-    fn rope_rows(ctx: usize, identity: bool) -> Vec<f32> {
-        let mut out = Vec::with_capacity(ctx * ROT);
-        for p in 0..ctx {
-            for i in 0..ROT / 2 {
-                if identity {
-                    out.extend([1.0f32, 0.0]);
-                } else {
-                    let th = p as f64 * ROPE_BASE.powf(-2.0 * i as f64 / ROT as f64);
-                    out.extend([th.cos() as f32, th.sin() as f32]);
-                }
-            }
-        }
-        out
-    }
-
-    /// One NORM pair turned as the kernels' `rope_pair_rn` turns it: `x0·c − x1·s` and `x0·s +
-    /// x1·c`, every product and sum rounded on its own (the host never fuses them).
-    fn turn(x0: f32, x1: f32, c: f32, s: f32) -> (f32, f32) {
-        (x0 * c - x1 * s, x0 * s + x1 * c)
-    }
-
-    fn diff_u16(a: &[u16], b: &[u16]) -> usize {
-        a.iter().zip(b).filter(|(x, y)| x != y).count() + a.len().abs_diff(b.len())
-    }
-
     fn fault_text(f: Option<Fault>) -> String {
         f.map_or_else(|| "none".to_owned(), |f| f.to_string())
     }
@@ -268,6 +189,19 @@ mod gate {
         gain: &'a [f32],
         table: &'a [f32],
         ctx: usize,
+    }
+
+    impl<'a> PoolIn<'a> {
+        /// The launch as the f64 rule reads it.
+        fn rule(&self) -> index_rule::PoolIn<'a> {
+            index_rule::PoolIn {
+                ape: self.ape,
+                norm: IndexNorm::Rms { gain: self.gain },
+                table: self.table,
+                eps: EPS,
+                ctx: self.ctx,
+            }
+        }
     }
 
     struct Ctx<'a> {
@@ -685,89 +619,6 @@ mod gate {
 
     // ------------------------------------------------------------ 2. pool
 
-    #[derive(Clone, Copy, PartialEq)]
-    enum PoolMut {
-        Base,
-        NoApe,
-        PlainMean,
-        TurnLast,
-        NoNorm,
-    }
-
-    /// The f64 rule of pool `j` over `cache` (`[ring][INDEX_ROW]` f16, position `p` in slot `p
-    /// mod ring`) and each value's band: half an f16 ulp and [`MARGIN`] times the f32
-    /// arithmetic's derived distance (module doc of `latent`'s pool: the exponentials' 2 ulps
-    /// and their arguments' roundings, the weights' and the sum's roundings; the norm's scale
-    /// error from the pool's; the turn's two products and add).
-    fn pool_ref(cache: &[u16], p: &PoolIn<'_>, j: usize, mu: PoolMut) -> (Vec<f64>, Vec<f64>) {
-        let ring = cache.len() / INDEX_ROW;
-        let row = |i: usize| &cache[((POOL * j + i) % ring) * INDEX_ROW..][..INDEX_ROW];
-        let mut pv = vec![0.0f64; INDEX_HEAD];
-        let mut pe = vec![0.0f64; INDEX_HEAD];
-        for d in 0..INDEX_HEAD {
-            let k: Vec<f64> = (0..POOL).map(|i| widen(row(i)[d])).collect();
-            let kmax = k.iter().fold(0.0f64, |a, v| a.max(v.abs()));
-            if mu == PoolMut::PlainMean {
-                pv[d] = k.iter().sum::<f64>() / POOL as f64;
-                continue;
-            }
-            let z: Vec<f64> = (0..POOL)
-                .map(|i| {
-                    let a = if mu == PoolMut::NoApe {
-                        0.0
-                    } else {
-                        f64::from(p.ape[i * INDEX_HEAD + d])
-                    };
-                    widen(row(i)[INDEX_HEAD + d]) + a
-                })
-                .collect();
-            let mx = z.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let e: Vec<f64> = z.iter().map(|v| (v - mx).exp()).collect();
-            let s: f64 = e.iter().sum();
-            pv[d] = e.iter().zip(&k).map(|(e, k)| e * k).sum::<f64>() / s;
-            let eps_max = z
-                .iter()
-                .map(|v| 4.0 * U + U * (v.abs() + mx.abs() + (v - mx).abs()))
-                .fold(0.0f64, f64::max);
-            pe[d] = (2.0 * eps_max + 9.0 * U) * kmax;
-        }
-        let s2: f64 = pv.iter().map(|v| v * v).sum();
-        let s = if mu == PoolMut::NoNorm {
-            1.0
-        } else {
-            1.0 / (s2 / INDEX_HEAD as f64 + f64::from(EPS)).sqrt()
-        };
-        let mean_rel =
-            2.0 * pv.iter().zip(&pe).map(|(v, e)| v.abs() * e).sum::<f64>() / s2 + 2.0 * U;
-        let ds = 0.5 * (mean_rel + U) + 2.0 * U;
-        let mut y: Vec<f64> = (0..INDEX_HEAD)
-            .map(|d| pv[d] * s * f64::from(p.gain[d]))
-            .collect();
-        let mut ye: Vec<f64> = (0..INDEX_HEAD)
-            .map(|d| {
-                f64::from(p.gain[d]).abs() * s * (pe[d] + pv[d].abs() * ds) + 2.0 * U * y[d].abs()
-            })
-            .collect();
-        let at_pos = if mu == PoolMut::TurnLast {
-            POOL * j + POOL - 1
-        } else {
-            POOL * j
-        };
-        let tab = &p.table[at_pos * ROT..][..ROT];
-        for i in 0..ROT / 2 {
-            let at = INDEX_HEAD - ROT + 2 * i;
-            let (c, sn) = (f64::from(tab[2 * i]), f64::from(tab[2 * i + 1]));
-            let (a, b) = (y[at], y[at + 1]);
-            let (ea, eb) = (ye[at], ye[at + 1]);
-            y[at] = a * c - b * sn;
-            y[at + 1] = a * sn + b * c;
-            ye[at] = c.abs() * ea + sn.abs() * eb + 2.0 * U * ((a * c).abs() + (b * sn).abs());
-            ye[at + 1] = sn.abs() * ea + c.abs() * eb + 2.0 * U * ((a * sn).abs() + (b * c).abs());
-        }
-        let band = (0..INDEX_HEAD).map(|d| MARGIN * ye[d]).collect();
-        (y, band)
-    }
-
     /// Clause 2.
     fn pool_case(cx: &Ctx<'_>) -> Result<bool, GateError> {
         let rows = 2048usize;
@@ -779,7 +630,7 @@ mod gate {
         }
         let ape = r.fill(POOL * INDEX_HEAD, -1.0, 1.0);
         let gain = r.fill(INDEX_HEAD, 0.5, 1.5);
-        let table = rope_rows(rows, false);
+        let table = rope_rows(rows, Some(ROPE_BASE));
         let p = PoolIn {
             ape: &ape,
             gain: &gain,
@@ -804,14 +655,12 @@ mod gate {
         let mut worst = 0.0f64;
         for j in 0..rows / POOL {
             let got = &card[j * INDEX_HEAD..][..INDEX_HEAD];
-            let (y, band) = pool_ref(&cache, &p, j, PoolMut::Base);
+            let (y, band) = pool_ref(&cache, &p.rule(), j, PoolMut::Base);
             for d in 0..INDEX_HEAD {
-                let b = band[d] + half_ulp_f16(widen(got[d]).abs().max(y[d].abs()) * (1.0 + 1e-3));
-                let e = (widen(got[d]) - y[d]).abs();
-                worst = worst.max(if e.is_nan() { f64::INFINITY } else { e / b });
+                worst = worst.max(f16_over_band(got[d], y[d], band[d]));
             }
             for (mi, &(_, mu)) in muts.iter().enumerate() {
-                let (ym, _) = pool_ref(&cache, &p, j, mu);
+                let (ym, _) = pool_ref(&cache, &p.rule(), j, mu);
                 killed[mi] |= (0..INDEX_HEAD).any(|d| {
                     let b =
                         band[d] + half_ulp_f16(widen(got[d]).abs().max(y[d].abs()) * (1.0 + 1e-3));
@@ -925,7 +774,7 @@ mod gate {
         let (wv, wg) = (Q8::random(&mut r), Q8::random(&mut r));
         let ape = r.fill(POOL * INDEX_HEAD, -1.0, 1.0);
         let pgain = r.fill(INDEX_HEAD, 0.5, 1.5);
-        let table = rope_rows(n, false);
+        let table = rope_rows(n, Some(ROPE_BASE));
         let p = PoolIn {
             ape: &ape,
             gain: &pgain,
@@ -1003,136 +852,6 @@ mod gate {
 
     // ----------------------------------------------------------- 4. score
 
-    /// The split of one query value the kernel makes: `hi = f16(q)`, `lo = f16(q − hi)`, each
-    /// widened back.
-    fn split(q: f32) -> (f32, f32) {
-        let hi = half_to_f32(f32_to_f16_bits(q));
-        let lo = half_to_f32(f32_to_f16_bits(q - hi));
-        (hi, lo)
-    }
-
-    #[derive(Clone, Copy, PartialEq)]
-    enum ScoreMut {
-        Base,
-        NoTurn,
-        Scale128,
-        NextHead,
-    }
-
-    /// One token's f64 rule over its pools, and the band per pool.
-    struct Rule {
-        score: Vec<f64>,
-        band: Vec<f64>,
-    }
-
-    /// Token `t` of `tokens` (the gemvs' layout: value `i` of the query at `i·tokens + t`) at
-    /// `heads` heads, live count `c`, over the first `n` pools of `keys`: the f64 rule (the
-    /// query turned in f64 at position `c − 1` by `table`'s f32 cos and sin, the weights scaled
-    /// in f32 as the kernel does, `relu`, the sum exact) and its band — `gate_glm_sel`'s
-    /// tensor-core band over the kernel's own turned and split query, its split's distance to
-    /// its turned f32 query, and that query's distance to the f64 turn (two products and an add
-    /// a value), each carried by `|w_h|`, then the head sum's roundings.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the rule's inputs as the launch takes them, and the mutant it runs"
-    )]
-    fn rule(
-        q: &[f32],
-        w: &[f32],
-        (tokens, t, heads): (usize, usize, usize),
-        c: usize,
-        table: &[f32],
-        keys: &[u16],
-        n: usize,
-        scale: f32,
-        mu: ScoreMut,
-    ) -> Rule {
-        let tab = &table[(c - 1) * ROT..][..ROT];
-        // Per value: the kernel's turned f32 query's split, the f64 turned query, and the
-        // turn's f32 distance bound.
-        let mut sp = vec![[0.0f64; 4]; heads * DIM];
-        for h in 0..heads {
-            let at = |i: usize| q[(h * DIM + i) * tokens + t];
-            for i in 0..DIM {
-                sp[h * DIM + i] = [0.0, 0.0, f64::from(at(i)), 0.0];
-            }
-            for i in 0..ROT / 2 {
-                let d = DIM - ROT + 2 * i;
-                let (x0, x1) = (at(d), at(d + 1));
-                let (cs, sn) = (tab[2 * i], tab[2 * i + 1]);
-                if mu != ScoreMut::NoTurn {
-                    let (c64, s64) = (f64::from(cs), f64::from(sn));
-                    let (a, b) = (f64::from(x0), f64::from(x1));
-                    sp[h * DIM + d][2] = a * c64 - b * s64;
-                    sp[h * DIM + d + 1][2] = a * s64 + b * c64;
-                    let m = (a * c64).abs() + (b * s64).abs();
-                    let m1 = (a * s64).abs() + (b * c64).abs();
-                    sp[h * DIM + d][3] = 2.0 * U * m;
-                    sp[h * DIM + d + 1][3] = 2.0 * U * m1;
-                }
-            }
-            // The kernel's own f32 turn, then its split.
-            for i in 0..DIM {
-                let y = if i >= DIM - ROT {
-                    let pi = (i - (DIM - ROT)) / 2;
-                    let d = DIM - ROT + 2 * pi;
-                    let (y0, y1) = turn(at(d), at(d + 1), tab[2 * pi], tab[2 * pi + 1]);
-                    if i == d { y0 } else { y1 }
-                } else {
-                    at(i)
-                };
-                let (hi, lo) = split(y);
-                sp[h * DIM + i][0] = f64::from(hi);
-                sp[h * DIM + i][1] = f64::from(lo);
-                // The split's distance to the kernel's f32 query joins the turn's.
-                sp[h * DIM + i][3] += (f64::from(y) - f64::from(hi) - f64::from(lo)).abs();
-            }
-        }
-        let sc = if mu == ScoreMut::Scale128 {
-            1.0 / 128f32.sqrt()
-        } else {
-            scale
-        };
-        let w64: Vec<f64> = (0..heads)
-            .map(|h| {
-                let hh = if mu == ScoreMut::NextHead {
-                    (h + 1) % heads
-                } else {
-                    h
-                };
-                f64::from(w[hh * tokens + t] * sc)
-            })
-            .collect();
-        let mut out = Rule {
-            score: Vec::with_capacity(n),
-            band: Vec::with_capacity(n),
-        };
-        let hs = gamma(HEAD_SUM_ROUNDINGS);
-        for j in 0..n {
-            let k: Vec<f64> = keys[j * DIM..(j + 1) * DIM]
-                .iter()
-                .map(|&b| widen(b))
-                .collect();
-            let (mut s, mut kb, mut smag) = (0.0f64, 0.0f64, 0.0f64);
-            for (h, &wh) in w64.iter().enumerate() {
-                let (mut exact, mut tc, mut p, mut rep) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-                for (&[hi, lo, q64, e], &kv) in sp[h * DIM..(h + 1) * DIM].iter().zip(&k) {
-                    exact += q64 * kv;
-                    tc += (hi + lo) * kv;
-                    p += (hi * kv).abs() + (lo * kv).abs();
-                    rep += e * kv.abs();
-                }
-                let act = exact.max(0.0);
-                s += wh * act;
-                smag += wh.abs() * act.abs();
-                kb += wh.abs() * (TC_UNITS * U * p + 2.0 * U * tc.abs() + rep);
-            }
-            out.score.push(s);
-            out.band.push(MARGIN * ((1.0 + hs) * kb + hs * smag));
-        }
-        out
-    }
-
     /// The score case's counts: one row that sees 511 pools and is not scored, then four that are
     /// (tails of one, four, four and one).
     const SCORE_COUNTS: [u32; 5] = [2048, 2049, 9000, 9001, 16_384];
@@ -1145,7 +864,7 @@ mod gate {
         let plane = r.f16(pools * DIM, -1.0, 1.0);
         let q = r.fill(IDX_HEADS * DIM * tokens, -1.0, 1.0);
         let w = r.fill(IDX_HEADS * tokens, -1.0, 1.0);
-        let table = rope_rows(CTX, false);
+        let table = rope_rows(CTX, Some(ROPE_BASE));
         let scale = weights_scale(IDX_HEADS, DIM);
         let sink = cx.gpu.unlabelled_sink();
         let sc = cx.score(
@@ -1215,6 +934,15 @@ mod gate {
         let (mut worst, mut poison_ok, mut glm_slot_nan) = (0.0f64, true, false);
         let mut killed = [false; 3];
         let mut rules = Vec::new();
+        let rule_in = ScoreIn {
+            q: &q,
+            w: &w,
+            tokens,
+            heads: IDX_HEADS,
+            table: &table,
+            keys: &plane,
+            scale,
+        };
         for (t, &c) in SCORE_COUNTS.iter().enumerate() {
             let row = &sc[t * pools..(t + 1) * pools];
             let n = if scored_tail(c, CTX as u32, KEPT as u32) {
@@ -1235,18 +963,7 @@ mod gate {
                 rules.push(None);
                 continue;
             }
-            let shape = (tokens, t, IDX_HEADS);
-            let ru = rule(
-                &q,
-                &w,
-                shape,
-                c as usize,
-                &table,
-                &plane,
-                n,
-                scale,
-                ScoreMut::Base,
-            );
+            let ru = score_ref(&rule_in, t, c as usize, n, ScoreMut::Base);
             for (j, &rj) in row.iter().enumerate().take(n) {
                 let d = (f64::from(rj) - ru.score[j]).abs();
                 worst = worst.max(if d.is_nan() {
@@ -1259,7 +976,7 @@ mod gate {
                 .into_iter()
                 .enumerate()
             {
-                let m = rule(&q, &w, shape, c as usize, &table, &plane, n, scale, mu);
+                let m = score_ref(&rule_in, t, c as usize, n, mu);
                 killed[mi] |= (0..n).any(|j| (m.score[j] - f64::from(row[j])).abs() > ru.band[j]);
             }
             rules.push(Some(ru));
@@ -1287,7 +1004,7 @@ mod gate {
     /// Clause 4's card scores and each row's f64 rule (`None` for the unscored row).
     struct Scored {
         scores: Vec<f32>,
-        rules: Vec<Option<Rule>>,
+        rules: Vec<Option<ScoreRef>>,
     }
 
     // ----------------------------------------------------------- 5. heads
@@ -1301,7 +1018,7 @@ mod gate {
         let plane = r.f16(pools * DIM, -1.0, 1.0);
         let q = r.fill(HEADS * DIM * tokens, -1.0, 1.0);
         let w = r.fill(HEADS * tokens, -1.0, 1.0);
-        let ident = rope_rows(CTX, true);
+        let ident = rope_rows(CTX, None);
         let scale = weights_scale(HEADS, DIM);
         let ours = cx.score(
             cx.gpu.unlabelled_sink(),
@@ -1510,7 +1227,7 @@ mod gate {
         cache[5 * INDEX_ROW + 7] = NAN_F16;
         let ape = r.fill(POOL * INDEX_HEAD, -1.0, 1.0);
         let pgain = r.fill(INDEX_HEAD, 0.5, 1.5);
-        let table = rope_rows(CTX, false);
+        let table = rope_rows(CTX, Some(ROPE_BASE));
         let p = PoolIn {
             ape: &ape,
             gain: &pgain,
@@ -1629,7 +1346,7 @@ mod gate {
         let mut lines = Vec::new();
         let mut all = true;
         let n_keys = DeviceBuffer::from_host(s, &[9001u32])?;
-        let table = DeviceBuffer::from_host(s, &rope_rows(CTX, false))?;
+        let table = DeviceBuffer::from_host(s, &rope_rows(CTX, Some(ROPE_BASE)))?;
         let pooled = DeviceTensor::upload(s, &vec![0u16; pools * DIM], pools, DIM)?;
         for heads in [12usize, 40] {
             let q = DeviceBuffer::from_host(s, &vec![0.0f32; heads * DIM])?;
