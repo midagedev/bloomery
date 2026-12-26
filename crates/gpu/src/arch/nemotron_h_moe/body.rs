@@ -45,7 +45,7 @@ use model::placement::Plan;
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::prefill::{PASS_ROWS_MAX, PassSizes, Prompt, choose_pass_rows};
+use super::prefill::{PassSizes, Prompt, choose_pass_rows, pass_rows_max};
 use super::router::Routers;
 
 const WHAT: &str = "nemotron_h_moe::Body::load";
@@ -133,7 +133,8 @@ impl GpuModel<Body> {
     /// and closes it once the weights are resident. The prompt pass's rows
     /// are chosen at load from the card's room
     /// ([`choose_pass_rows`](super::prefill)): the largest that fits, at
-    /// most [`PASS_ROWS_MAX`](super::prefill::PASS_ROWS_MAX). A checkpoint
+    /// most [`pass_rows_max`](super::prefill::pass_rows_max) of the model's
+    /// picks. A checkpoint
     /// folder has no whole-card open: its card tensors come through a part
     /// source, which only a plan's load reads ([`GpuModel::open_placed`]), and
     /// a plan whose card holds every routed expert is its whole-card load.
@@ -381,7 +382,8 @@ impl Body {
             Open::Whole { pass_rows } => {
                 let sizes = PassSizes::of((&sh, moe, hp.n_head), &layers, false);
                 let free = gpu.alloc_room()?;
-                let rows = choose_pass_rows(&sizes, (ctx, pass_rows), free, PASS_ROWS_MAX)?;
+                let cap = pass_rows_max(moe.top_k);
+                let rows = choose_pass_rows(&sizes, (ctx, pass_rows), free, cap)?;
                 (Prompt::new(stream, &sizes, rows)?, None)
             }
             Open::Placed(o) => {

@@ -2,9 +2,9 @@
 //! ([`crate::sigmoid_router_instance!`], the generic bodies of
 //! [`crate::route_body`] GLM-5.3-Flash's and MiMo's routers are instances
 //! of) at each expert count a MoE layer has — 240, 304, 368, 432 and 496
-//! with the top 9 of each (Bolt) and 128 with the top 6 (Lightning's, the
-//! instance `route_body` owns by its shape), the rows of
-//! `models::shape::ROUTERS` this family runs. Each expert scores
+//! with the top 9 of each (Bolt), 512 with the top 22 (Nemotron 3.5 Super)
+//! and 128 with the top 6 (Lightning's, the instance `route_body` owns by
+//! its shape), the rows of `models::shape::ROUTERS` this family runs. Each expert scores
 //! `sigmoid(logit)` of its F32 router row on the layer's normed row; the
 //! bias is added for the pick only; the top of each by the biased score are
 //! kept, their unbiased scores summed in f64 in slot order, the sum narrowed
@@ -80,17 +80,30 @@ crate::sigmoid_router_instance! {
     }
 }
 
+crate::sigmoid_router_instance! {
+    /// Nemotron 3.5 Super's router at 512 experts, the top 22.
+    pub mod e512 {
+        experts: 512,
+        used: 22,
+        kernels: nemotron_moe_router_512_kernels,
+        entries: nemotron_moe_router_512, nemotron_moe_router_512_pick,
+        prepare: prepare_nemotron_moe_router_512, prepare_nemotron_moe_router_512_pick,
+    }
+}
+
 /// The most experts a token keeps, over the instances (the top 9 of Bolt's
-/// five widths, the top 6 of the 128-expert one).
-pub(crate) const MAX_TOP_K: usize = 9;
+/// five widths, the top 6 of the 128-expert one, the top 22 of the 512-expert
+/// one).
+pub(crate) const MAX_TOP_K: usize = 22;
 
 /// The expert counts an instance is built for.
-pub(crate) const COUNTS: [usize; 6] = [
+pub(crate) const COUNTS: [usize; 7] = [
     e240::N_EXPERT,
     e304::N_EXPERT,
     e368::N_EXPERT,
     e432::N_EXPERT,
     e496::N_EXPERT,
+    e512::N_EXPERT,
     sigmoid_128_6::N_EXPERT,
 ];
 
@@ -101,6 +114,7 @@ pub(crate) struct Routers {
     e368: e368::RouterKernels,
     e432: e432::RouterKernels,
     e496: e496::RouterKernels,
+    e512: e512::RouterKernels,
     /// The 128-expert instance (the top 6), Raon-1's module by its shape.
     e128: sigmoid_128_6::RouterKernels,
 }
@@ -112,6 +126,7 @@ pub(crate) enum RouteOut {
     E368(e368::RouterOut),
     E432(e432::RouterOut),
     E496(e496::RouterOut),
+    E512(e512::RouterOut),
     E128(sigmoid_128_6::RouterOut),
 }
 
@@ -129,6 +144,7 @@ impl RouteOut {
             e368::N_EXPERT => RouteOut::E368(e368::RouterOut::new(stream)?),
             e432::N_EXPERT => RouteOut::E432(e432::RouterOut::new(stream)?),
             e496::N_EXPERT => RouteOut::E496(e496::RouterOut::new(stream)?),
+            e512::N_EXPERT => RouteOut::E512(e512::RouterOut::new(stream)?),
             sigmoid_128_6::N_EXPERT => RouteOut::E128(sigmoid_128_6::RouterOut::new(stream)?),
             other => {
                 return Err(GpuError::shape(
@@ -147,6 +163,7 @@ impl RouteOut {
             RouteOut::E368(_) => e368::N_EXPERT,
             RouteOut::E432(_) => e432::N_EXPERT,
             RouteOut::E496(_) => e496::N_EXPERT,
+            RouteOut::E512(_) => e512::N_EXPERT,
             RouteOut::E128(_) => sigmoid_128_6::N_EXPERT,
         }
     }
@@ -159,6 +176,7 @@ impl RouteOut {
             RouteOut::E368(_) => e368::N_USED,
             RouteOut::E432(_) => e432::N_USED,
             RouteOut::E496(_) => e496::N_USED,
+            RouteOut::E512(_) => e512::N_USED,
             RouteOut::E128(_) => sigmoid_128_6::N_USED,
         }
     }
@@ -188,6 +206,7 @@ impl RouteOut {
             RouteOut::E368(o) => (&mut o.probs, &mut o.ids, &mut o.weights),
             RouteOut::E432(o) => (&mut o.probs, &mut o.ids, &mut o.weights),
             RouteOut::E496(o) => (&mut o.probs, &mut o.ids, &mut o.weights),
+            RouteOut::E512(o) => (&mut o.probs, &mut o.ids, &mut o.weights),
             RouteOut::E128(o) => (&mut o.probs, &mut o.ids, &mut o.weights),
         };
         crate::tensor::dtod_2d(stream, (probs, row * n * f), (p, 0), row_of(n * f))?;
@@ -203,6 +222,7 @@ impl RouteOut {
             RouteOut::E368(o) => &o.ids,
             RouteOut::E432(o) => &o.ids,
             RouteOut::E496(o) => &o.ids,
+            RouteOut::E512(o) => &o.ids,
             RouteOut::E128(o) => &o.ids,
         }
     }
@@ -215,6 +235,7 @@ impl RouteOut {
             RouteOut::E368(o) => &o.probs,
             RouteOut::E432(o) => &o.probs,
             RouteOut::E496(o) => &o.probs,
+            RouteOut::E512(o) => &o.probs,
             RouteOut::E128(o) => &o.probs,
         }
     }
@@ -227,6 +248,7 @@ impl RouteOut {
             RouteOut::E368(o) => &o.weights,
             RouteOut::E432(o) => &o.weights,
             RouteOut::E496(o) => &o.weights,
+            RouteOut::E512(o) => &o.weights,
             RouteOut::E128(o) => &o.weights,
         }
     }
@@ -240,6 +262,7 @@ impl RouteOut {
             RouteOut::E368(o) => (b(&o.logits, &o.probs), o.ids.num_bytes()),
             RouteOut::E432(o) => (b(&o.logits, &o.probs), o.ids.num_bytes()),
             RouteOut::E496(o) => (b(&o.logits, &o.probs), o.ids.num_bytes()),
+            RouteOut::E512(o) => (b(&o.logits, &o.probs), o.ids.num_bytes()),
             RouteOut::E128(o) => (b(&o.logits, &o.probs), o.ids.num_bytes()),
         };
         lp + 2 * slots + size_of::<u32>()
@@ -255,6 +278,7 @@ impl Routers {
             e368: e368::RouterKernels::load(ctx)?,
             e432: e432::RouterKernels::load(ctx)?,
             e496: e496::RouterKernels::load(ctx)?,
+            e512: e512::RouterKernels::load(ctx)?,
             e128: sigmoid_128_6::RouterKernels::load(ctx)?,
         })
     }
@@ -292,6 +316,9 @@ impl Routers {
                 .enqueue_router(stream, w, x, bias, scale, o, fault),
             RouteOut::E496(o) => self
                 .e496
+                .enqueue_router(stream, w, x, bias, scale, o, fault),
+            RouteOut::E512(o) => self
+                .e512
                 .enqueue_router(stream, w, x, bias, scale, o, fault),
             RouteOut::E128(o) => self
                 .e128
@@ -340,6 +367,9 @@ impl Routers {
                 stream, gpu, wide, w, x, bias, scale, t, probs, ids, weights, fault,
             ),
             e496::N_EXPERT => self.e496.enqueue_router_rows(
+                stream, gpu, wide, w, x, bias, scale, t, probs, ids, weights, fault,
+            ),
+            e512::N_EXPERT => self.e512.enqueue_router_rows(
                 stream, gpu, wide, w, x, bias, scale, t, probs, ids, weights, fault,
             ),
             sigmoid_128_6::N_EXPERT => self.e128.enqueue_router_rows(

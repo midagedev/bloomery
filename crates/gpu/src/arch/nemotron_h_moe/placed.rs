@@ -14,8 +14,9 @@
 //!   the handoff wrote, in the layer's form, [`super::moe::card_slots`]; a
 //!   [`HOST`](crate::hybrid::HOST) slot's warps return before their first
 //!   load), then the shared expert's down;
-//! - **back**: the wait, the card's slots' weighted sum (`ds41_ffn_card_acc_9`,
-//!   the places below the layer's card count) plus the host's sum in the latent,
+//! - **back**: the wait, the card's slots' weighted sum (the
+//!   [`CardSlots`](crate::card_slots::CardSlots) kernel of the file's kept count: `ds41_ffn_card_acc_9`,
+//!   or `_22` for Super VL; the places below the layer's card count) plus the host's sum in the latent,
 //!   the latent up, then the output add (the delta and the shared expert's down, then the
 //!   residual).
 //!
@@ -43,11 +44,11 @@ use crate::arch::hybrid::{self, Acts, Cx, rails};
 use crate::card_slots::{CardAcc, CardSlotKernels, ColPlaces};
 use crate::fault::FaultSink;
 use crate::host::StepLeg;
-use crate::host::handoff::{Handoff, HandoffKernels};
+use crate::host::handoff::{Handoff, HandoffKernels, TierSink};
 use crate::host::run::{HostRun, HostWidths};
 use crate::host::served::{ResidencyParts, TierBody};
 use crate::hybrid::{Boundary, BoundaryShape, Chain, HostResidency, Hybrid, SlotMap};
-use crate::routed_block::handoff_go;
+use crate::routed_block::handoff_go_sunk;
 use crate::tensor::DeviceTensor;
 use crate::{Gpu, GpuError};
 use bloomery_levers::HostCfg;
@@ -116,6 +117,9 @@ pub(super) struct PlacedSide {
     /// The places of a row of the card copy: the widest layer's expert count.
     stride: usize,
     handoff: HandoffKernels,
+    /// The any-count tier sink of a kept count no handoff entry is built for (Super VL's 22);
+    /// `None` for a count with its own entry.
+    sink: Option<TierSink>,
     acc_k: CardSlotKernels,
     /// The routed slots' places in the card's stacks, or `HOST`.
     sel: DeviceBuffer<u32>,
@@ -275,6 +279,7 @@ impl Placed {
                 slots,
                 stride,
                 handoff: HandoffKernels::load(gpu.context())?,
+                sink: TierSink::unless_built(stream, top_k, width)?,
                 acc_k: CardSlotKernels::load(gpu.context())?,
                 sel: DeviceBuffer::zeroed(stream, top_k)?,
                 acc: z(width)?,
@@ -284,7 +289,7 @@ impl Placed {
     }
 
     /// Device bytes the placed side holds: the slot map's card copy and the
-    /// layers' maps of it, the places and the sums, and the boundary.
+    /// layers' maps of it, the places, the sums and the handoff's sink, and the boundary.
     #[must_use]
     pub fn device_bytes(&self) -> usize {
         let s = &self.side;
@@ -295,6 +300,7 @@ impl Placed {
                 .map(DeviceBuffer::num_bytes)
                 .sum::<usize>()
             + s.sel.num_bytes()
+            + s.sink.as_ref().map_or(0, TierSink::bytes)
             + s.acc.num_bytes()
             + s.sum.num_bytes()
             + self.hybrid.boundary().device_bytes()
@@ -412,7 +418,15 @@ fn front(
         row_off: l * side.stride,
         n_expert: m.route.n_expert(),
     };
-    handoff_go(gpu, &side.handoff, &h, hy, (l, 0), &mut side.sel)
+    handoff_go_sunk(
+        gpu,
+        &side.handoff,
+        &h,
+        hy,
+        (l, 0),
+        &mut side.sel,
+        side.sink.as_mut(),
+    )
 }
 
 /// Layer `l`'s shadow on a hosted layer: the module doc's second part.

@@ -40,4 +40,4 @@ pub use crate::arch::hybrid::DecodeInput;
 pub use body::Body;
 pub use moe::Routing;
 pub use placed::Placed;
-pub use prefill::PASS_ROWS_MAX;
+pub use prefill::{PASS_ROWS_MAX, pass_rows_max};

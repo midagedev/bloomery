@@ -737,14 +737,16 @@ impl Config {
         // ModelOpt's own file wins over the copy it writes into config.json.
         let modelopt = match (hf_quant, method) {
             (Some(h), _) => Some(h.get("quantization").unwrap_or(h)),
-            (None, Some("modelopt")) => qc,
+            // `modelopt_mixed` is the same ModelOpt block under another method name, as the
+            // Nemotron 3.5 Super VL export writes it.
+            (None, Some("modelopt" | "modelopt_mixed")) => qc,
             _ => None,
         };
         if let Some(m) = modelopt {
             out.modelopt = Some(Modelopt::parse(m)?);
         }
         out.other = match (qc, method) {
-            (_, None | Some("modelopt")) => None,
+            (_, None | Some("modelopt" | "modelopt_mixed")) => None,
             (Some(q), Some("fp8")) => Some(Other::fp8(q)?),
             (Some(q), Some("compressed-tensors")) => Some(Other::compressed_tensors(q)?),
             (Some(q), Some("mxfp8")) => Some(Other::mxfp8(q)?),
@@ -2061,6 +2063,23 @@ mod tests {
         rows: 128,
         cols: 128,
     };
+
+    /// A ModelOpt folder whose config names `quant_method` `modelopt_mixed` (the Nemotron 3.5 Super
+    /// VL export) reads its `quantized_layers` as `modelopt` does; another method is refused by name.
+    #[test]
+    fn modelopt_mixed_reads_its_quantized_layers_as_modelopt_does() {
+        let config = |method: &str| {
+            serde_json::json!({ "quantization_config": {
+                "quant_method": method, "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": { "language_model.backbone.layers.1.mixer.experts.0.up_proj":
+                    { "quant_algo": "NVFP4", "group_size": 16 } } } })
+        };
+        let module = "language_model.backbone.layers.1.mixer.experts.0.up_proj";
+        let c = Config::parse(&config("modelopt_mixed"), None).unwrap();
+        assert_eq!(c.declared(module, || None).0, [Format::Nvfp4]);
+        let e = Config::parse(&config("modelopt_other"), None).unwrap_err();
+        assert!(e.to_string().contains("modelopt_other"), "{e}");
+    }
 
     /// Each checkpoint config declares its modules' formats or is refused by producer or algorithm.
     #[test]

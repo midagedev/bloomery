@@ -14,10 +14,15 @@
 //! the convolution's taps and the grouped norm's gain change their dims and no byte, `D` too, and
 //! `A` is stored as its log ([`Step::NegExp`]).
 //!
-//! The next-token block (`mtp.*`) and the FP8 KV-cache scales are left out with their reason. A
-//! vision-language wrapper (Super's and Nano's `language_model.` tensors), a model of another
-//! trunk (`nemotron_h_puzzle`), the dense layers' and the latent MoE's tensors and any other name
-//! are refused by name; so is a config value the program does not run.
+//! A config with `moe_latent_size` runs its routed experts in that latent, behind the
+//! `fc1_latent_proj`/`fc2_latent_proj` pair. The omni wrapper (`nemotron_h_omni`: Nemotron 3.5
+//! Super VL) holds the text model in `llm_config`, under `language_model.`; its vision, sound and
+//! next-token tensors are left out by name, its text config spells no layer count, no
+//! `norm_eps` and no rotary, and its router gain is BF16.
+//!
+//! The next-token block (`mtp.*`) and the FP8 KV-cache scales are left out with their reason. The
+//! Nano VL wrapper, a model of another trunk (`nemotron_h_puzzle`), the dense layers' tensors and
+//! any other name are refused by name; so is a config value the program does not run.
 
 use std::collections::BTreeMap;
 
@@ -28,8 +33,8 @@ use hf::schema::{Fields, Rule::*, Type};
 use model::arch::names::{blk, output, output_norm, token_embd};
 use model::arch::nemotron_h_moe::names::{
     ATTN_K, ATTN_NORM, ATTN_OUTPUT, ATTN_Q, ATTN_V, EXP_PROBS_B, FFN_DOWN_EXPS, FFN_DOWN_SHEXP,
-    FFN_GATE_INP, FFN_UP_EXPS, FFN_UP_SHEXP, SSM_A, SSM_CONV, SSM_CONV_BIAS, SSM_D, SSM_DT_BIAS,
-    SSM_IN, SSM_NORM, SSM_OUT,
+    FFN_GATE_INP, FFN_LATENT_DOWN, FFN_LATENT_UP, FFN_UP_EXPS, FFN_UP_SHEXP, SSM_A, SSM_CONV,
+    SSM_CONV_BIAS, SSM_D, SSM_DT_BIAS, SSM_IN, SSM_NORM, SSM_OUT,
 };
 use safetensors::Folder;
 use serde_json::Value as Json;
@@ -42,23 +47,38 @@ use crate::part;
 /// A layer's experts: (layer, projection) to each expert's name and shape.
 type Stacks<'a> = BTreeMap<(usize, Projection), BTreeMap<usize, (&'a str, &'a [usize])>>;
 
+/// The omni wrapper's `model_type`: the text model beside a vision tower (Nemotron 3.5 Super VL).
+const OMNI: &str = "nemotron_h_omni";
+
 /// The `model_type`s of a vision-language wrapper around the text model, whose `llm_config` holds
-/// it.
-const WRAPPERS: &[&str] = &["nemotron_h_omni", "NemotronH_Nano_VL_V2"];
+/// it. Only [`OMNI`]'s tensors are mapped.
+const WRAPPERS: &[&str] = &[OMNI, "NemotronH_Nano_VL_V2"];
+
+/// The prefix of the text model's tensors in an omni folder.
+const TEXT_PREFIX: &str = "language_model.";
 
 const NEXT_TOKEN: &str = "the next-token block, which the trunk never reads";
 const KV_SCALE: &str = "the scale of an FP8 KV cache, which this program does not use";
+const VISION: &str =
+    "the vision tower and its projector, which this load does not run: images are off";
+const SOUND: &str = "the sound tower, which this load does not run";
 
-/// The tensors of a layer past `layers.N.` that the dense layers (Nano) and the latent MoE (Super)
-/// carry, whose tables are not mapped yet.
-const LATER: &[&str] = &[
-    "mixer.up_proj.weight",
-    "mixer.down_proj.weight",
-    "mixer.fc1_latent_proj.weight",
-    "mixer.fc2_latent_proj.weight",
+/// The tensors of an omni folder the text model does not read, by the prefix of their names.
+const OMNI_SKIPS: &[(&str, &str)] = &[
+    ("language_model.mtp.", NEXT_TOKEN),
+    ("vision_model.", VISION),
+    ("vision_projector.", VISION),
+    ("mlp1.", VISION),
+    ("sound_encoder.", SOUND),
+    ("sound_projection.", SOUND),
 ];
 
+/// The tensors of a layer past `layers.N.` that the dense layers (Nano) carry, whose table is not
+/// mapped yet.
+const LATER: &[&str] = &["mixer.up_proj.weight", "mixer.down_proj.weight"];
+
 const DTYPE: &str = "the dtype HF loads in; each tensor keeps its stored dtype and format";
+const TOWER: &str = "a setting of the vision or sound tower, which is not run";
 const TRAINING: &str = "dropout acts in training only";
 const INIT: &str = "initializes weights the checkpoint holds";
 
@@ -158,6 +178,11 @@ const ROOT: &Fields = &[
             "the inner width is mamba_num_heads times mamba_head_dim, which the tensors' dims are checked against",
         ),
     ),
+    // The limit a clamp of the scan's step would take; only the unclamped one is computed.
+    (
+        "time_step_limit",
+        Only(r#"[[0.0,{"__float__":"Infinity"}]]"#),
+    ),
     ("time_step_floor", Ignore(Type::Number, INIT)),
     ("time_step_min", Ignore(Type::Number, INIT)),
     ("time_step_max", Ignore(Type::Number, INIT)),
@@ -168,6 +193,51 @@ const ROOT: &Fields = &[
             "overlaps the shared expert with the routed ones in time; the result is the same",
         ),
     ),
+];
+
+/// `config.json` around an omni folder's `llm_config`. The text model's settings are
+/// `llm_config`'s; the wrapper's describe the towers, and a tower the config names that is not run
+/// is left out by name with its tensors.
+const OMNI_ROOT: &Fields = &[
+    (
+        "architectures",
+        Need(r#"[["NemotronH_Omni_Reasoning_V3"]]"#),
+    ),
+    ("model_type", Need(r#"["nemotron_h_omni"]"#)),
+    ("llm_config", Read),
+    ("quantization_config", Read),
+    ("tie_word_embeddings", Only("[false]")),
+    ("dtype", Ignore(Type::String, DTYPE)),
+    (
+        "eos_token_id",
+        Ignore(
+            Type::Number,
+            "llm_config and generation_config.json name the stop ids",
+        ),
+    ),
+    ("downsample_ratio", Ignore(Type::Number, TOWER)),
+    ("force_image_size", Ignore(Type::Number, TOWER)),
+    ("image_tag_type", Ignore(Type::String, TOWER)),
+    ("img_context_token", Ignore(Type::String, TOWER)),
+    ("img_context_token_id", Ignore(Type::Number, TOWER)),
+    ("norm_mean", Ignore(Type::Array, TOWER)),
+    ("norm_std", Ignore(Type::Array, TOWER)),
+    ("patch_size", Ignore(Type::Number, TOWER)),
+    ("processor_class", Ignore(Type::String, TOWER)),
+    ("projector_hidden_size", Ignore(Type::Number, TOWER)),
+    ("ps_version", Ignore(Type::String, TOWER)),
+    // Null where the folder carries no sound tower; the tower's object where it does.
+    ("sound_config", Read),
+    ("sound_context_token", Ignore(Type::String, TOWER)),
+    ("sound_context_token_id", Read),
+    ("template", Ignore(Type::String, TOWER)),
+    ("use_thumbnail", Ignore(Type::Bool, TOWER)),
+    ("video_context_token", Ignore(Type::String, TOWER)),
+    ("video_context_token_id", Read),
+    ("video_pruning_rate", Ignore(Type::Number, TOWER)),
+    ("video_temporal_patch_size", Ignore(Type::Number, TOWER)),
+    ("vision_config", Ignore(Type::Object, TOWER)),
+    ("vit_hidden_size", Ignore(Type::Number, TOWER)),
 ];
 
 /// What a layer is, as the config names it.
@@ -230,9 +300,13 @@ impl Layers {
     /// The layer kinds of `root`: `layers_block_type`'s names (`mamba`, `attention`, `mlp`,
     /// `moe`) or `hybrid_override_pattern`'s characters (`M`, `*`, `-`, `E`), as many as
     /// `num_hidden_layers`. Either spelling alone; a name that is neither, a count that differs,
-    /// both spellings and none are refused by key.
-    fn read(root: &Section<'_, Error>) -> Result<Layers, Error> {
-        let layers = root.count("num_hidden_layers")? as usize;
+    /// both spellings and none are refused by key. An `omni` text config may leave
+    /// `num_hidden_layers` out: the list is the count.
+    fn read(root: &Section<'_, Error>, omni: bool) -> Result<Layers, Error> {
+        let layers = match (omni, root.value.get("num_hidden_layers")) {
+            (true, None) => None,
+            _ => Some(root.count("num_hidden_layers")? as usize),
+        };
         let named = "layers_block_type";
         let pattern = "hybrid_override_pattern";
         let (key, kinds) = match (root.value.get(named), root.value.get(pattern)) {
@@ -251,7 +325,9 @@ impl Layers {
                 ));
             }
         };
-        if kinds.len() != layers {
+        if let Some(layers) = layers
+            && kinds.len() != layers
+        {
             return Err(root.bad(
                 key,
                 &format!(
@@ -382,6 +458,12 @@ pub struct Checkpoint {
     query_rows: u64,
     key_rows: u64,
     experts: usize,
+    /// The width the routed experts read and write, where the config sets `moe_latent_size`.
+    latent: Option<u64>,
+    /// The folder is an omni wrapper's ([`OMNI`]).
+    omni: bool,
+    /// The wrapper's config declares a sound tower (`sound_config` is not null).
+    sound: bool,
     expert_ff: u64,
     shared_ff: u64,
     ssm: Ssm,
@@ -418,6 +500,9 @@ enum Part {
     VScale,
     Router,
     RouterBias,
+    /// The pair around the experts of a latent MoE (`fc1_latent_proj`, `fc2_latent_proj`).
+    LatentDown,
+    LatentUp,
     SharedUp,
     SharedDown,
     Expert {
@@ -447,6 +532,8 @@ impl Part {
             "mixer.v_proj.v_scale" => Part::VScale,
             "mixer.gate.weight" => Part::Router,
             "mixer.gate.e_score_correction_bias" => Part::RouterBias,
+            "mixer.fc1_latent_proj.weight" => Part::LatentDown,
+            "mixer.fc2_latent_proj.weight" => Part::LatentUp,
             "mixer.shared_experts.up_proj.weight" => Part::SharedUp,
             "mixer.shared_experts.down_proj.weight" => Part::SharedDown,
             _ => {
@@ -481,6 +568,8 @@ impl Part {
             }
             Part::Router
             | Part::RouterBias
+            | Part::LatentDown
+            | Part::LatentUp
             | Part::SharedUp
             | Part::SharedDown
             | Part::Expert { .. } => Some(Layer::Moe),
@@ -532,16 +621,25 @@ fn flag(root: &Section<'_, Error>, key: &str) -> Result<bool, Error> {
         .ok_or_else(|| root.bad(key, "is not a bool"))
 }
 
-/// The object that holds the text model's config: the config itself for a `nemotron_h` model. A
-/// vision-language wrapper, a model of another trunk and any other type are refused by name.
-fn text_model(config: &Json) -> Result<Section<'_, Error>, Error> {
+/// The object that holds the text model's config, and whether the omni wrapper holds it.
+#[derive(Clone, Copy)]
+struct Text<'s, 'a> {
+    root: &'s Section<'a, Error>,
+    omni: bool,
+    sound: bool,
+}
+
+/// The text model's config: the config itself for a `nemotron_h` model, an omni wrapper's
+/// `llm_config`. The Nano VL wrapper, a model of another trunk and any other type are refused by
+/// name.
+fn text_model(config: &Json) -> Result<(Section<'_, Error>, bool), Error> {
     let top = Section::<Error>::new(config, "config.json")?;
     let model_type = top
         .field("model_type")?
         .as_str()
         .ok_or_else(|| top.bad("model_type", "is not a string"))?;
     if model_type == "nemotron_h" {
-        return Ok(top);
+        return Ok((top, false));
     }
     if !WRAPPERS.contains(&model_type) {
         return Err(top.bad(
@@ -563,29 +661,27 @@ fn text_model(config: &Json) -> Result<Section<'_, Error>, Error> {
             ),
         ));
     }
-    Err(top.bad(
-        "model_type",
-        &format!(
-            "{model_type:?} wraps the text model beside a vision tower, its tensors under a \
-             `language_model.` prefix; the Super and Nano tables are not mapped yet"
-        ),
-    ))
+    if model_type != OMNI {
+        return Err(top.bad(
+            "model_type",
+            &format!(
+                "{model_type:?} wraps the text model beside a vision tower, and its tensors are \
+                 not mapped yet"
+            ),
+        ));
+    }
+    top.check(&[OMNI_ROOT])?;
+    Ok((llm, true))
 }
 
 impl Checkpoint {
-    /// The model `root` describes, whose layers are `layers`.
-    fn read(root: &Section<'_, Error>, layers: Vec<Layer>) -> Result<Self, Error> {
-        if root
-            .value
-            .get("moe_latent_size")
-            .is_some_and(|v| !v.is_null())
-        {
-            return Err(root.bad(
-                "moe_latent_size",
-                "is set: the latent pair around the experts (`fc1_latent_proj`, \
-                 `fc2_latent_proj`) is not mapped yet",
-            ));
-        }
+    /// The model `text` describes, whose layers are `layers`.
+    fn read(text: Text<'_, '_>, layers: Vec<Layer>) -> Result<Self, Error> {
+        let Text { root, omni, sound } = text;
+        let latent = match root.value.get("moe_latent_size") {
+            Some(v) if !v.is_null() => Some(root.count("moe_latent_size")?),
+            _ => None,
+        };
         let n = |key: &str| root.count(key);
         let wide = |key: &str| root.count(key).map(u64::from);
         let (heads, kv_heads, head_dim) = (
@@ -600,27 +696,41 @@ impl Checkpoint {
         if used > experts {
             return Err(root.bad("num_experts_per_tok", "exceeds n_routed_experts"));
         }
-        let eps = root.number("norm_eps")?;
-        if root.number("layer_norm_epsilon")? != eps {
-            return Err(root.bad(
-                "layer_norm_epsilon",
-                "differs from norm_eps: this map reads one epsilon",
-            ));
-        }
+        // An omni text config spells `layer_norm_epsilon` alone.
+        let eps = if omni && root.value.get("norm_eps").is_none() {
+            root.number("layer_norm_epsilon")?
+        } else {
+            let eps = root.number("norm_eps")?;
+            if root.number("layer_norm_epsilon")? != eps {
+                return Err(root.bad(
+                    "layer_norm_epsilon",
+                    "differs from norm_eps: this map reads one epsilon",
+                ));
+            }
+            eps
+        };
         // Attention takes no position, so no reader rotates by the key; the key is the one a
-        // rotary of the config's fraction of the head would take.
-        let rotary = f64::from(head_dim) * f64::from(root.number("partial_rotary_factor")?);
-        let rope_dims = u32::try_from(rotary as u64)
-            .ok()
-            .filter(|&d| {
-                (2..=head_dim).contains(&d) && d.is_multiple_of(2) && f64::from(d) == rotary
-            })
-            .ok_or_else(|| {
-                root.bad(
-                    "partial_rotary_factor",
-                    "does not make an even rotary width of the head",
-                )
-            })?;
+        // rotary of the config's fraction of the head would take. An omni text config spells no
+        // rotary at all: its file takes the whole head and no frequency base.
+        let absent = |key: &str| root.value.get(key).is_none();
+        let (rope_dims, freq_base) =
+            if omni && absent("partial_rotary_factor") && absent("rope_theta") {
+                (head_dim, None)
+            } else {
+                let rotary = f64::from(head_dim) * f64::from(root.number("partial_rotary_factor")?);
+                let dims = u32::try_from(rotary as u64)
+                    .ok()
+                    .filter(|&d| {
+                        (2..=head_dim).contains(&d) && d.is_multiple_of(2) && f64::from(d) == rotary
+                    })
+                    .ok_or_else(|| {
+                        root.bad(
+                            "partial_rotary_factor",
+                            "does not make an even rotary width of the head",
+                        )
+                    })?;
+                (dims, Some(root.number("rope_theta")?))
+            };
         let ssm = Ssm::read(root)?;
         let inner = u32::try_from(ssm.inner)
             .map_err(|_| root.bad("mamba_head_dim", "makes an inner width past u32"))?;
@@ -639,8 +749,10 @@ impl Checkpoint {
         let count = |suffix: &str, v: u32| (suffix.to_string(), Value::U32(v));
         let float = |suffix: &str, v: f32| (suffix.to_string(), Value::F32(v));
         let vocab = VocabSpec::parse(root.value)?;
-        let keys = vec![
-            count("block_count", n("num_hidden_layers")?),
+        let block_count = u32::try_from(layers.len())
+            .map_err(|_| root.bad("layers_block_type", "names more layers than a u32"))?;
+        let mut keys = vec![
+            count("block_count", block_count),
             count("context_length", n("max_position_embeddings")?),
             count("embedding_length", n("hidden_size")?),
             (
@@ -656,7 +768,9 @@ impl Checkpoint {
                     if l == Layer::Attention { kv_heads } else { 0 }
                 })?,
             ),
-            float("rope.freq_base", root.number("rope_theta")?),
+        ];
+        keys.extend(freq_base.map(|base| float("rope.freq_base", base)));
+        keys.extend([
             float("attention.layer_norm_rms_epsilon", eps),
             float("attention.layer_norm_epsilon", eps),
             count("expert_count", experts),
@@ -688,13 +802,17 @@ impl Checkpoint {
             ),
             // The next-token block is skipped, so the file carries none.
             count("nextn_predict_layers", 0),
-        ];
+        ]);
+        keys.extend(latent.map(|v| count("moe_latent_size", v)));
         Ok(Self {
             layers,
             hidden: wide("hidden_size")?,
             query_rows: u64::from(heads) * u64::from(head_dim),
             key_rows: u64::from(kv_heads) * u64::from(head_dim),
             experts: experts as usize,
+            latent: latent.map(u64::from),
+            omni,
+            sound,
             expert_ff: wide("moe_intermediate_size")?,
             shared_ff: wide("moe_shared_expert_intermediate_size")?,
             ssm,
@@ -739,13 +857,20 @@ impl Checkpoint {
         // A projection the card reads as Q8_0 whatever the folder stores: BF16 (the embedding and
         // the attention) or FP8 (the Mamba-2 projections).
         let q8 = |to: String| one(to, Use::Q8_0, vec![], ggml.clone(), Origin::Made);
-        match name {
+        // The name the text model's tables spell.
+        let local = if self.omni {
+            name.strip_prefix(TEXT_PREFIX)
+                .ok_or_else(|| refuse(name, "not a Nemotron-H tensor"))?
+        } else {
+            name
+        };
+        match local {
             "backbone.embeddings.weight" => return Ok(q8(token_embd())),
             "backbone.norm_f.weight" => return Ok(made(output_norm(), Plain::F32)),
             "lm_head.weight" => return Ok(made(output(), Plain::Q8_0)),
             _ => {}
         }
-        let (l, rest) = name
+        let (l, rest) = local
             .strip_prefix("backbone.layers.")
             .and_then(|r| r.split_once('.'))
             .and_then(|(l, rest)| Some((l.parse::<usize>().ok()?, rest)))
@@ -757,7 +882,7 @@ impl Checkpoint {
             .ok_or_else(|| refuse(name, format!("layer {l} of {}", self.layers.len())))?;
         let Some(part) = Part::of(rest) else {
             let why = if LATER.contains(&rest) {
-                "belongs to a dense or latent-MoE layer, whose table is not mapped yet"
+                "belongs to a dense layer, whose table is not mapped yet"
             } else {
                 "not a Nemotron-H tensor"
             };
@@ -771,6 +896,12 @@ impl Checkpoint {
                     owner.what(),
                     layer.what()
                 ),
+            ));
+        }
+        if matches!(part, Part::LatentDown | Part::LatentUp) && self.latent.is_none() {
+            return Err(refuse(
+                name,
+                "is a latent MoE's projection, and the config sets no moe_latent_size",
             ));
         }
         // The scan's per-head constants are stored `[heads]` and the program's are `[1, heads]`.
@@ -787,6 +918,15 @@ impl Checkpoint {
                 ggml.clone(),
                 Origin::File(GgmlType::F32),
             )
+        };
+        // An omni folder stores the router gain in BF16: it is made F32, which holds every BF16
+        // value.
+        let router = |stem: &str| {
+            if self.omni {
+                made(blk(l, stem), Plain::F32)
+            } else {
+                kept(stem)
+            }
         };
         Ok(match part {
             Part::BlockNorm => made(blk(l, ATTN_NORM), Plain::F32),
@@ -853,8 +993,10 @@ impl Checkpoint {
             Part::Value => q8(blk(l, ATTN_V)),
             Part::Output => q8(blk(l, ATTN_OUTPUT)),
             Part::KScale | Part::VScale => Item::Skip(KV_SCALE),
-            Part::Router => kept(FFN_GATE_INP),
-            Part::RouterBias => kept(EXP_PROBS_B),
+            Part::Router => router(FFN_GATE_INP),
+            Part::RouterBias => router(EXP_PROBS_B),
+            Part::LatentDown => q8(blk(l, FFN_LATENT_DOWN)),
+            Part::LatentUp => q8(blk(l, FFN_LATENT_UP)),
             Part::SharedUp => made(blk(l, FFN_UP_SHEXP), Plain::Q8_0),
             Part::SharedDown => made(blk(l, FFN_DOWN_SHEXP), Plain::Q8_0),
             Part::Expert { id, projection } => Item::Expert {
@@ -870,6 +1012,7 @@ impl Checkpoint {
         let (e, vocab) = (self.hidden, u64::from(self.vocab.size()));
         let (s, q, kv) = (&self.ssm, self.query_rows, self.key_rows);
         let (x, ff, shared) = (self.experts as u64, self.expert_ff, self.shared_ff);
+        let lat = self.latent.unwrap_or(e);
         let mut want = vec![
             (token_embd(), vec![e, vocab]),
             (output_norm(), vec![e]),
@@ -898,12 +1041,16 @@ impl Checkpoint {
                 Layer::Moe => vec![
                     at(FFN_GATE_INP, vec![e, x]),
                     at(EXP_PROBS_B, vec![x]),
-                    at(FFN_UP_EXPS, vec![e, ff, x]),
-                    at(FFN_DOWN_EXPS, vec![ff, e, x]),
+                    at(FFN_UP_EXPS, vec![lat, ff, x]),
+                    at(FFN_DOWN_EXPS, vec![ff, lat, x]),
                     at(FFN_UP_SHEXP, vec![e, shared]),
                     at(FFN_DOWN_SHEXP, vec![shared, e]),
                 ],
             });
+            if let (Layer::Moe, Some(latent)) = (layer, self.latent) {
+                want.push(at(FFN_LATENT_DOWN, vec![e, latent]));
+                want.push(at(FFN_LATENT_UP, vec![latent, e]));
+            }
         }
         want
     }
@@ -932,8 +1079,8 @@ impl FolderMap for Checkpoint {
         &["nemotron_h", "nemotron_h_omni", "NemotronH_Nano_VL_V2"];
 
     fn parse(config: &Json) -> Result<Self, Error> {
-        let root = text_model(config)?;
-        let layers = Layers::read(&root)?;
+        let (root, omni) = text_model(config)?;
+        let layers = Layers::read(&root, omni)?;
         if layers.arch() == Arch::Dense {
             return Err(root.bad(
                 layers.key,
@@ -955,7 +1102,15 @@ impl FolderMap for Checkpoint {
             )
         })?;
         root.check(&[ROOT])?;
-        Checkpoint::read(&root, routed)
+        let sound = omni && config.get("sound_config").is_some_and(|v| !v.is_null());
+        Checkpoint::read(
+            Text {
+                root: &root,
+                omni,
+                sound,
+            },
+            routed,
+        )
     }
 
     fn module_class(&self, module: &str) -> Option<ModuleClass> {
@@ -974,8 +1129,16 @@ impl FolderMap for Checkpoint {
             None => Ok(()),
         };
         for &(name, shape) in tensors {
-            if name.starts_with("mtp.") {
-                skipped.insert(name.to_string(), NEXT_TOKEN.to_string());
+            let skip = if self.omni {
+                OMNI_SKIPS
+                    .iter()
+                    .find(|(prefix, _)| name.starts_with(prefix))
+                    .map(|&(_, why)| why)
+            } else {
+                name.starts_with("mtp.").then_some(NEXT_TOKEN)
+            };
+            if let Some(why) = skip {
+                skipped.insert(name.to_string(), why.to_string());
                 continue;
             }
             if !trunk::sized(shape) {
@@ -1059,6 +1222,26 @@ impl FolderMap for Checkpoint {
     fn vocab(&self) -> &VocabSpec {
         &self.vocab
     }
+
+    fn off(&self, skipped: &BTreeMap<String, String>) -> Option<String> {
+        if !self.omni {
+            return None;
+        }
+        let n = |why: &str| skipped.values().filter(|w| *w == why).count();
+        let sound = self.sound || n(SOUND) > 0;
+        Some(format!(
+            "images{} and MTP are off: {} vision and {} next-token tensors of the folder are not \
+             loaded{}",
+            if sound { ", sound" } else { "" },
+            n(VISION),
+            n(NEXT_TOKEN),
+            if sound {
+                format!(", nor {} sound tensors", n(SOUND))
+            } else {
+                String::new()
+            }
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1083,6 +1266,13 @@ mod tests {
     const BOLT: &str =
         "quant-configs/nvidia__NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB__config.json.gz";
     const NANO_4B: &str = "quant-configs/nvidia__NVIDIA-Nemotron-3-Nano-4B-FP8__config.json.gz";
+    const SUPER: &str =
+        "quant-configs/nvidia__NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4__config.json.gz";
+    const SUPER_QUANT: &str = "quant-configs/nvidia__NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4__hf_quant_config.json.gz";
+    const SUPER_TENSORS: &str =
+        "checkpoint-headers/nemotron-3.5-super-vl-nvfp4-layers-0-1-7.tensors.json.gz";
+    /// The Super VL trunk's layers the committed headers hold, one of each kind.
+    const SUPER_TEMPLATES: [(usize, &str); 3] = [(0, "mamba"), (1, "moe"), (7, "attention")];
 
     /// The tensors of the real folder, as its `model.safetensors.index.json` counts them.
     const REAL_TENSORS: usize = 18_487;
@@ -1144,6 +1334,39 @@ mod tests {
         );
     }
 
+    /// The VL folder cut (`tools/fixture-cuts/nemsvlf.json`) keeps the trunk's first layer of each
+    /// kind (those the committed headers hold) and names the real folder's identity: its tensor
+    /// count, the data bytes its shard headers sum to (a kept layer's headers standing for every
+    /// layer of its kind) and its index's `total_size`, which counts 23,372,872 bytes more.
+    #[test]
+    fn the_omni_folder_cut_names_the_real_folders_identity() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tools/fixture-cuts/nemsvlf.json"
+        );
+        let spec: Json = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let config = json(SUPER);
+        let kinds = super_kinds(&config);
+        let layers: Vec<usize> = spec["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| usize::try_from(l.as_u64().unwrap()).unwrap())
+            .collect();
+        let first =
+            ["mamba", "moe", "attention"].map(|k| kinds.iter().position(|x| x == k).unwrap());
+        assert_eq!(layers, first);
+        let entries = super_entries(&config);
+        let bytes: usize = entries
+            .iter()
+            .map(|(_, dtype, shape)| shape.iter().product::<usize>() * dtype.size())
+            .sum();
+        let expect = |key: &str| spec["expect"][key].as_u64();
+        assert_eq!(expect("tensors"), Some(entries.len() as u64));
+        assert_eq!(expect("data_bytes"), Some(bytes as u64));
+        assert_eq!(expect("index_total_size"), Some(75_010_189_968));
+    }
+
     fn plan_of(
         config: &Json,
         entries: &Entries,
@@ -1160,6 +1383,269 @@ mod tests {
             Err(why) => why.to_string(),
             Ok(_) => panic!("the folder planned"),
         }
+    }
+
+    /// The layer of each kind standing for `kind` among [`SUPER_TEMPLATES`].
+    fn super_template(kind: &str) -> usize {
+        SUPER_TEMPLATES
+            .iter()
+            .find(|(_, k)| *k == kind)
+            .unwrap_or_else(|| panic!("{kind}"))
+            .0
+    }
+
+    /// The layer kinds of Super VL's text model, by layer.
+    fn super_kinds(config: &Json) -> Vec<String> {
+        config["llm_config"]["layers_block_type"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Super VL's tensors: the committed layers stand for every layer of their kind, the vision
+    /// tower, the projectors, the next-token block and the trunk's ends as committed.
+    fn super_entries(config: &Json) -> Entries {
+        let committed = entries(&json(SUPER_TENSORS));
+        let layered = "language_model.backbone.layers.";
+        let mut out: Entries = committed
+            .iter()
+            .filter(|(name, ..)| !name.starts_with(layered))
+            .cloned()
+            .collect();
+        for (l, kind) in super_kinds(config).iter().enumerate() {
+            let prefix = format!("{layered}{}.", super_template(kind));
+            out.extend(committed.iter().filter_map(|(name, dtype, shape)| {
+                let rest = name.strip_prefix(&prefix)?;
+                Some((format!("{layered}{l}.{rest}"), *dtype, shape.clone()))
+            }));
+        }
+        out
+    }
+
+    /// Super VL's ModelOpt config, its committed layers' entries written out for every layer of
+    /// their kind.
+    fn super_quant(config: &Json) -> Json {
+        let mut quant = json(SUPER_QUANT);
+        let layered = "language_model.backbone.layers.";
+        let table = quant["quantization"]["quantized_layers"]
+            .as_object()
+            .unwrap()
+            .clone();
+        let mut full = serde_json::Map::new();
+        for (name, entry) in &table {
+            if !name.starts_with(layered) {
+                full.insert(name.clone(), entry.clone());
+            }
+        }
+        for (l, kind) in super_kinds(config).iter().enumerate() {
+            let prefix = format!("{layered}{}.", super_template(kind));
+            for (name, entry) in &table {
+                if let Some(rest) = name.strip_prefix(&prefix) {
+                    full.insert(format!("{layered}{l}.{rest}"), entry.clone());
+                }
+            }
+        }
+        quant["quantization"]["quantized_layers"] = Json::Object(full);
+        quant
+    }
+
+    fn super_plan(
+        config: &Json,
+        entries: &Entries,
+    ) -> Result<folder::Planning<Step>, folder::Error> {
+        let checkpoint = Checkpoint::parse(config)?;
+        let quant = Config::parse(config, Some(&super_quant(config))).unwrap();
+        folder::plan_tensors(&checkpoint, &quant, entries, true, folder::Keep::InPlace)
+    }
+
+    /// The omni folder plans as the text model: the text tensors under `language_model.` make the
+    /// latent MoE's file, the vision tower, the projectors and the next-token block are left out
+    /// by name, and a load prints one line saying images and MTP are off.
+    #[test]
+    fn the_omni_folder_plans_as_the_latent_moe_text_model() {
+        let config = json(SUPER);
+        let checkpoint = Checkpoint::parse(&config).unwrap();
+        let key = |k: &str| {
+            checkpoint
+                .keys()
+                .into_iter()
+                .find(|(n, _)| *n == format!("nemotron_h_moe.{k}"))
+                .map(|(_, v)| key_json(&v))
+        };
+        for (k, want) in [
+            ("block_count", json!(["U32", 88])),
+            ("context_length", json!(["U32", 1_048_576])),
+            ("moe_latent_size", json!(["U32", 1024])),
+            ("expert_count", json!(["U32", 512])),
+            ("expert_used_count", json!(["U32", 22])),
+            ("rope.dimension_count", json!(["U32", 128])),
+            (
+                "attention.layer_norm_rms_epsilon",
+                json!(["F32", f64::from(1.0e-5f32)]),
+            ),
+        ] {
+            assert_eq!(key(k), Some(want), "{k}");
+        }
+        assert_eq!(key("rope.freq_base"), None);
+
+        let entries = super_entries(&config);
+        let planning = super_plan(&config, &entries).unwrap();
+        let planned = |name: &str| {
+            planning
+                .planned
+                .iter()
+                .find(|p| p.decl.name == name)
+                .unwrap_or_else(|| panic!("{name} is not planned"))
+        };
+        for (name, want, dims) in [
+            (
+                "blk.1.ffn_up_exps.weight",
+                GgmlType::NVFP4_ROWS,
+                vec![1024, 2688, 512],
+            ),
+            (
+                "blk.1.ffn_down_exps.weight",
+                GgmlType::NVFP4_ROWS,
+                vec![2688, 1024, 512],
+            ),
+            (
+                "blk.1.ffn_latent_down.weight",
+                GgmlType::Q8_0,
+                vec![4096, 1024],
+            ),
+            (
+                "blk.1.ffn_latent_up.weight",
+                GgmlType::Q8_0,
+                vec![1024, 4096],
+            ),
+            ("blk.1.ffn_gate_inp.weight", GgmlType::F32, vec![4096, 512]),
+            ("blk.1.exp_probs_b.bias", GgmlType::F32, vec![512]),
+            (
+                "blk.1.ffn_up_shexp.weight",
+                GgmlType::NVFP4,
+                vec![4096, 5376],
+            ),
+            ("blk.0.ssm_in.weight", GgmlType::Q8_0, vec![4096, 18_560]),
+            ("blk.7.attn_k.weight", GgmlType::Q8_0, vec![4096, 256]),
+            ("output.weight", GgmlType::FP8_B128, vec![4096, 131_072]),
+            ("token_embd.weight", GgmlType::Q8_0, vec![4096, 131_072]),
+        ] {
+            let decl = &planned(name).decl;
+            assert_eq!(
+                (GgmlType::from_u32(decl.type_id), decl.dims.clone()),
+                (want, dims),
+                "{name}"
+            );
+        }
+        let n = |why: &str| planning.skipped.values().filter(|r| *r == why).count();
+        // The map is handed one name a weight: the ModelOpt companions are the weight's.
+        let count = |prefix: &str| {
+            entries
+                .iter()
+                .filter(|(name, ..)| name.starts_with(prefix))
+                .filter(|(name, ..)| {
+                    ![".input_scale", ".weight_scale", ".weight_scale_2"]
+                        .iter()
+                        .any(|c| name.ends_with(c))
+                })
+                .count()
+        };
+        assert_eq!(n(NEXT_TOKEN), count("language_model.mtp."));
+        assert_eq!(
+            n(VISION),
+            count("vision_model.") + count("vision_projector.") + count("mlp1.")
+        );
+        assert_eq!(planning.skipped.len(), n(NEXT_TOKEN) + n(VISION));
+        let line = checkpoint.off(&planning.skipped).unwrap();
+        assert!(line.contains("images and MTP are off"), "{line}");
+        // A folder whose config declares a sound tower names it in the line, held tensors or none.
+        let mut with_sound = config;
+        with_sound["sound_config"] = json!({"model_type": "parakeet"});
+        let line = Checkpoint::parse(&with_sound)
+            .unwrap()
+            .off(&planning.skipped)
+            .unwrap();
+        assert!(line.contains("images, sound and MTP are off"), "{line}");
+        assert!(line.contains("0 sound tensors"), "{line}");
+        let lightning = Checkpoint::parse(&json(CONFIG)).unwrap();
+        assert!(lightning.off(&planning.skipped).is_none());
+    }
+
+    /// The omni reading takes the shortened text config and nothing more: an unknown wrapper or
+    /// text key, a tensor outside the text model and the skipped towers, a half-spelled rotary,
+    /// a `norm_eps` that differs, a clamped scan step, a missing latent projection and the Nano
+    /// VL wrapper are each refused by name.
+    #[test]
+    fn the_omni_reading_refuses_by_name() {
+        let config = json(SUPER);
+        let parse = |edit: &dyn Fn(&mut Json)| {
+            let mut c = config.clone();
+            edit(&mut c);
+            Checkpoint::parse(&c).unwrap_err().to_string()
+        };
+        for (needle, why) in [
+            (
+                "config.json.surprise is not a key",
+                parse(&|c| c["surprise"] = json!(1)),
+            ),
+            (
+                "config.json.llm_config.surprise is not a key",
+                parse(&|c| c["llm_config"]["surprise"] = json!(1)),
+            ),
+            (
+                "rope_theta is missing",
+                parse(&|c| c["llm_config"]["partial_rotary_factor"] = json!(1.0)),
+            ),
+            (
+                "partial_rotary_factor is missing",
+                parse(&|c| c["llm_config"]["rope_theta"] = json!(1.0e4)),
+            ),
+            (
+                "differs from norm_eps",
+                parse(&|c| c["llm_config"]["norm_eps"] = json!(1.0e-6)),
+            ),
+            (
+                "time_step_limit",
+                parse(&|c| c["llm_config"]["time_step_limit"] = json!([0.0, 1.0e9])),
+            ),
+            (
+                "wraps the text model",
+                parse(&|c| c["model_type"] = json!("NemotronH_Nano_VL_V2")),
+            ),
+        ] {
+            assert!(why.contains(needle), "{needle}: {why}");
+        }
+        let entries = super_entries(&config);
+        let refused = |entries: &Entries| {
+            super_plan(&config, entries)
+                .err()
+                .expect("the folder planned")
+                .to_string()
+        };
+        for name in [
+            "language_model.backbone.layers.1.mixer.foo_proj.weight",
+            "language_model.extra.weight",
+            "backbone.embeddings.weight",
+            "audio_tower.weight",
+        ] {
+            let mut with = entries.clone();
+            with.push((name.to_string(), Dtype::Bf16, vec![4, 4]));
+            let why = refused(&with);
+            assert!(
+                why.contains(name) && why.contains("not a Nemotron-H tensor"),
+                "{name}: {why}"
+            );
+        }
+        let mut short = entries;
+        short
+            .retain(|(n, ..)| n != "language_model.backbone.layers.1.mixer.fc1_latent_proj.weight");
+        let why = refused(&short);
+        assert!(
+            why.contains("blk.1.ffn_latent_down.weight") && why.contains("missing"),
+            "{why}"
+        );
     }
 
     /// The layer (none for a model-level tensor) and the stem of a GGUF tensor name.
@@ -1496,10 +1982,12 @@ mod tests {
             why.contains("llm_config.model_type") && why.contains("nemotron_h_puzzle"),
             "{why}"
         );
-        let wrapped = json!({"model_type": "nemotron_h_omni", "llm_config": config});
+        // PIN(2026-12-26): the omni wrapper is read now (Nemotron 3.5 Super VL), so the wrapper
+        // refused by name is the Nano VL one, whose tables are not mapped.
+        let wrapped = json!({"model_type": "NemotronH_Nano_VL_V2", "llm_config": config});
         let why = parse(&wrapped);
         assert!(
-            why.contains("nemotron_h_omni") && why.contains("language_model."),
+            why.contains("NemotronH_Nano_VL_V2") && why.contains("not mapped yet"),
             "{why}"
         );
         let why = parse(&json!({"model_type": "llama"}));
@@ -1511,12 +1999,13 @@ mod tests {
         );
         for (key, value, needle) in [
             ("mlp_hidden_act", json!("gelu"), "mlp_hidden_act"),
+            // PIN(2026-12-26): `time_step_limit` is a key now, read only unclamped, so a clamp
+            // is an unsupported value rather than an unknown key.
             (
                 "time_step_limit",
                 json!([0.0, 1.0e9]),
-                "time_step_limit is not a key",
+                "time_step_limit [0.0,1000000000.0] is unsupported",
             ),
-            ("moe_latent_size", json!(1024), "moe_latent_size"),
             ("layer_norm_epsilon", json!(1.0e-6), "differs from norm_eps"),
         ] {
             let mut with = config.clone();
@@ -1543,9 +2032,11 @@ mod tests {
                 "backbone.layers.0.mixer.q_proj.weight",
                 "belongs to an attention layer",
             ),
+            // PIN(2026-12-26): the latent pair is mapped now; a config with no
+            // `moe_latent_size` still refuses it by name.
             (
                 "backbone.layers.1.mixer.fc1_latent_proj.weight",
-                "not mapped yet",
+                "sets no moe_latent_size",
             ),
             ("backbone.layers.2.mixer.up_proj.weight", "not mapped yet"),
             ("backbone.layers.52.norm.weight", "layer 52 of 52"),
@@ -1557,6 +2048,15 @@ mod tests {
             let why = extra(name);
             assert!(why.contains(name) && why.contains(needle), "{name}: {why}");
         }
+        // PIN(2026-12-26): `moe_latent_size` is read; a folder of the plain shape under it is
+        // refused by the pair it does not hold (the experts' dims and `ffn_latent_down`).
+        let mut latent = config.clone();
+        latent["moe_latent_size"] = json!(1024);
+        let why = refusal(&latent, &entries);
+        assert!(
+            why.contains("missing") || why.contains("config gives"),
+            "{why}"
+        );
         let mut missing = entries.clone();
         missing.retain(|(n, ..)| n != "backbone.layers.3.mixer.gate.e_score_correction_bias");
         let why = refusal(&config, &missing);
@@ -1582,7 +2082,8 @@ mod tests {
     /// that differs, two spellings, none, and a dense layer among routed ones are refused.
     #[test]
     fn layer_kinds_pick_dense_or_moe_arch() {
-        let read = |c: &Json| Layers::read(&Section::<Error>::new(c, "config.json").unwrap());
+        let read =
+            |c: &Json| Layers::read(&Section::<Error>::new(c, "config.json").unwrap(), false);
         let layers = read(&json(CONFIG)).unwrap();
         assert_eq!(layers.key, "layers_block_type");
         let count = |kind: Kind| layers.kinds.iter().filter(|&&k| k == kind).count();

@@ -1,10 +1,14 @@
-//! The nemotron_h_moe gate of a checkpoint folder: Nemotron 3.5 Lightning's ModelOpt checkpoint
-//! (routed experts NVFP4 planes with a tensor scale an expert, every dense projection a Q8_0 or
-//! NVFP4 site, as `model_hf`'s map reads it) opened as stored and run end to end on the card
+//! The nemotron_h_moe gate of a checkpoint folder: Nemotron 3.5 Lightning's ModelOpt checkpoint,
+//! and Nemotron 3.5 Super VL's (its text model under the omni wrapper), by the profile the box
+//! command picked (`BLOOMERY_REF_MODEL_PROFILE`: `nemotron-light-folder`, the default, or
+//! `nemotron-super-folder`): routed experts NVFP4 planes with a tensor scale an expert, every dense
+//! projection a Q8_0 or NVFP4 site, as `model_hf`'s map reads it) opened as stored and run end to end
+//! on the card
 //! (`NemotronHMoeModel::open_placed` over a `bloomery_gpu::folder::Model`), where the host tier
 //! runs the same experts in relu² from the folder's own bytes. The fixture tier runs the cut of
 //! the checkpoint (`nemlightf`, layers 0, 1 and 5 in their stored bits: one Mamba-2, one MoE and
-//! one attention layer); the real tier, the folder a contributor names. The folder is the
+//! one attention layer), or of Super VL's (`nemsvlf`, layers 0, 1 and 7, the latent MoE of 512
+//! experts at top 22); the real tier, the folder a contributor names. The folder is the
 //! directory `BLOOMERY_REF_MODEL` names; a path that is a file, a folder of another architecture,
 //! or one whose routed stacks are not all NVFP4 planes ends the gate by name before the card
 //! loads. `--twin <file>` names the GGUF twin (Lightning's UD-Q4_K_XL) the diagnostic reads;
@@ -67,6 +71,17 @@
 //!   the act columns' scales read 6.25 % high is red on the `whole` arm alone (the `split` arm's
 //!   median stays inside the band), 25 % or more on both; the routed scratch holding no native
 //!   form, a NaN reading or a walk under its floor, each by name.
+//! - `folder_router_ranks` (self-consistency): on the `split` and `whole` arms, every routed layer's
+//!   last-position routing holds the top `top_k` of the card's own scores plus the file's bias
+//!   (larger id first on a tie) and weights of the kept scores renormalized times the file's
+//!   weights scale (512 experts at top 22 in Super VL's cut). Mutant (red): one kept id or one
+//!   weight of the card router moved.
+//! - `folder_long_pass_near_short` (self-consistency): on the `split` arm, whose load takes
+//!   [`LONG_LEN`] rows a pass, one pass of a walk of [`LONG_LEN`] ids (each routed layer's route
+//!   table and GEMMs at [`LONG_LEN`] × `top_k` slots) keeps the floor and the argmax band against
+//!   passes of [`moe_arm::COLS`] rows, the routed act columns at q8. Mutant (red): the pass's
+//!   routed weights halved for the rows from 256 on (`route_body`'s pick), which no step and no
+//!   pass of 16 rows reads.
 //! - `folder_near_twin` (a diagnostic: it prints and decides nothing): the folder's last-position
 //!   logits on the `whole` arm against the twin's on its own whole placed load, over the same ids.
 //!   The two files round the same weights differently (NVFP4 against Q5_0, Q5_1 and Q8_0), so no
@@ -115,13 +130,14 @@ mod folder;
 mod gate {
     use std::path::{Path, PathBuf};
 
-    use crate::e2e::{argmax, cosine, max_delta, walk};
+    use crate::e2e::{argmax, cosine, max_delta, or_fault, walk};
     use crate::moe_arm::{
-        CTX_SPARE, PROMPT_LEN, Premise, Words, arm, last_logits, near_host, prompt_arm, whole_fits,
+        self, COLS, COSINE_FLOOR, CTX_SPARE, PROMPT_LEN, Premise, Words, arm, last_logits, near,
+        near_host, prompt_arm, whole_fits,
     };
     use crate::{folder, gate_card};
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
-    use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path};
+    use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path, verdict};
     use gguf::Split;
     use model::arch::nemotron_h_moe::hparams::Hparams;
     use model::arch::nemotron_h_moe::place::{self as moe_place, Experts, Forms};
@@ -130,11 +146,27 @@ mod gate {
 
     const NAME: &str = "gate_nemotron_h_moe_folder";
 
-    /// The model profile of the folder cut (`tools/fixture-dirs.tsv`): the fixture tier's folder.
-    const PROFILE: &str = "nemotron-light-folder";
+    /// The folders the gate runs: the profile of the folder cut (`tools/fixture-dirs.tsv`, the
+    /// fixture tier's folder) and the recipe the errors name.
+    const FOLDERS: [(&str, &str); 2] = [
+        ("nemotron-light-folder", "gate-gpu-nemotron-h-moe-folder"),
+        ("nemotron-super-folder", "gate-gpu-nemotron-super-folder"),
+    ];
 
-    /// The recipe the errors name.
-    const RECIPE: &str = "gate-gpu-nemotron-h-moe-folder";
+    /// The folder the box command's profile names (Lightning's when none is set), refused by name
+    /// for a profile that is not one of them.
+    fn folder_of_env() -> Result<(&'static str, &'static str), GateError> {
+        const ENV: &str = "BLOOMERY_REF_MODEL_PROFILE";
+        match std::env::var(ENV) {
+            Err(std::env::VarError::NotPresent) => Ok(FOLDERS[0]),
+            Err(e) => Err(format!("{NAME}: {ENV}: {e}").into()),
+            Ok(m) => {
+                FOLDERS.iter().copied().find(|f| f.0 == m).ok_or_else(|| {
+                    format!("{NAME}: {ENV}={m} names no folder this gate runs").into()
+                })
+            }
+        }
+    }
 
     const SPLIT: &str = "folder_split_near_host";
     const WHOLE: &str = "folder_whole_near_host";
@@ -145,6 +177,12 @@ mod gate {
     /// The native clause's part on the `whole` arm, left where the card has no room for the arm.
     const NATIVE_WHOLE: &str = "folder_prompt_native_near_q8 (whole arm)";
     const TWIN: &str = "folder_near_twin";
+    const ROUTER: &str = "folder_router_ranks";
+    const LONG: &str = "folder_long_pass_near_short";
+
+    /// The ids of the long pass clause's walk, and the rows of its one pass: 11,264 routed slots a
+    /// layer at top 22.
+    const LONG_LEN: usize = 512;
 
     /// What the split arm is called in the clauses' lines.
     const SPLIT_ARM: &str = "split";
@@ -217,6 +255,115 @@ mod gate {
         Ok((hp, inputs))
     }
 
+    /// Each routed layer's selection bias, from the folder's own tensor
+    /// (`…backbone.layers.{l}.mixer.gate.e_score_correction_bias`), read apart from the engine's
+    /// map, which makes the header's `exp_probs_b.bias` from it.
+    fn routed_bias(dir: &Path, hp: &Hparams) -> Result<Vec<(usize, Vec<f32>)>, GateError> {
+        let folder =
+            safetensors::Folder::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        hp.experts
+            .iter()
+            .enumerate()
+            .filter_map(|(l, e)| Some((l, e.as_ref()?.n_expert)))
+            .map(|(l, n)| {
+                let suffix = format!("backbone.layers.{l}.mixer.gate.e_score_correction_bias");
+                let name = folder
+                    .names()
+                    .find(|t| t.ends_with(&suffix))
+                    .ok_or_else(|| format!("{}: no tensor *{suffix}", dir.display()))?;
+                let raw = folder.raw(name).map_err(|e| format!("{name}: {e}"))?;
+                let v = safetensors::f32_values(name, &raw).map_err(|e| format!("{name}: {e}"))?;
+                if v.len() != n {
+                    return Err(
+                        format!("{name}: {} values, the layer's experts {n}", v.len()).into(),
+                    );
+                }
+                Ok((l, v))
+            })
+            .collect()
+    }
+
+    /// Every routed layer's last routing of arm `name`'s model against the host's selection of the
+    /// card's own scores: the kept ids are the top `top_k` of score plus the file's bias in rank
+    /// order (the larger id first on a tie, the device's rule), and each weight is its id's score
+    /// over the kept scores' sum times the weights scale, within 1e-5.
+    fn router_ranks(
+        m: &moe_arm::Model,
+        name: &str,
+        hp: &Hparams,
+        bias: &[(usize, Vec<f32>)],
+    ) -> Result<bool, GateError> {
+        let scale = f64::from(hp.weights_scale);
+        let mut ok = true;
+        for (l, bias) in bias {
+            let top_k = hp.experts[*l]
+                .as_ref()
+                .ok_or("a layer with a bias routes")?
+                .top_k;
+            let r = m.body(NAME)?.routing(m.gpu().stream(), *l)?;
+            let mut sel: Vec<(u32, f32)> = (0..)
+                .zip(r.scores.iter().zip(bias))
+                .map(|(e, (s, b))| (e, s + b))
+                .collect();
+            sel.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
+            let want: Vec<u32> = sel.iter().take(top_k).map(|x| x.0).collect();
+            let ids = r.scores.len() == bias.len() && r.ids == want;
+            let kept: Vec<f64> = r
+                .ids
+                .iter()
+                .map(|&e| f64::from(r.scores[e as usize]))
+                .collect();
+            let sum = kept.iter().sum::<f64>();
+            let off = r
+                .weights
+                .iter()
+                .zip(&kept)
+                .map(|(w, s)| (f64::from(*w) - s / sum * scale).abs())
+                .fold(0.0, f64::max);
+            let weights = r.weights.len() == top_k && off <= 1e-5;
+            println!(
+                "{ROUTER}: arm {name} layer {l}: the top {top_k} of {} scores plus the bias, in \
+                 rank order {ids}, weights the kept scores renormalized times {scale} (largest \
+                 error {off:.2e}) {weights} {}",
+                r.scores.len(),
+                verdict(ids && weights)
+            );
+            ok &= ids && weights;
+        }
+        Ok(ok)
+    }
+
+    /// One pass of [`LONG_LEN`] ids against passes of [`COLS`] rows of the same walk, the routed
+    /// act columns at q8: the last position's logits keep [`COSINE_FLOOR`] and the argmax band.
+    fn long_pass(m: &mut moe_arm::Model, name: &str, vocab: usize) -> Result<bool, GateError> {
+        let cap = m.pass_rows()?;
+        if cap < LONG_LEN {
+            println!(
+                "{LONG}: arm {name}: the load's passes take {cap} rows, under the {LONG_LEN} the \
+                 clause reads {}",
+                verdict(false)
+            );
+            return Ok(false);
+        }
+        let ids = walk(LONG_LEN, vocab);
+        m.set_pass_native(false)?;
+        let mut logits = Vec::with_capacity(2);
+        for rows in [COLS, LONG_LEN] {
+            m.reset()?;
+            if or_fault(LONG, "the prompt", m.prefill_with(&ids, rows))?.is_none() {
+                return Ok(false);
+            }
+            logits.push(m.logits()?);
+        }
+        Ok(near(
+            LONG,
+            &format!("arm {name}, one pass of {LONG_LEN} rows against passes of {COLS}"),
+            &logits[1],
+            &logits[0],
+            COSINE_FLOOR,
+        ))
+    }
+
     /// The path `--twin` names; `None` without the flag. Any other argument is refused by name.
     fn twin_arg() -> Result<Option<PathBuf>, GateError> {
         let mut args = std::env::args().skip(1);
@@ -240,14 +387,15 @@ mod gate {
     }
 
     pub fn run() -> Result<(), GateError> {
+        let (profile, recipe) = folder_of_env()?;
         let path = match Tier::from_env()? {
             Tier::Real => ref_model_path()?,
-            Tier::Fixture => tier::cut(PROFILE)?,
+            Tier::Fixture => tier::cut(profile)?,
         };
         if !path.is_dir() {
             return Err(format!(
                 "{NAME} runs a checkpoint folder; {} is a file: name the folder in \
-                 BLOOMERY_REF_MODEL (`just {RECIPE}`)",
+                 BLOOMERY_REF_MODEL (`just {recipe}`)",
                 path.display()
             )
             .into());
@@ -290,6 +438,9 @@ mod gate {
         let ctx = u64::try_from(PROMPT_LEN + CTX_SPARE)?;
         let split = tier::run_clause(SPLIT, Tag::SelfConsistency)?;
         let prompt = tier::run_clause(PROMPT, Tag::SelfConsistency)?;
+        let router = tier::run_clause(ROUTER, Tag::SelfConsistency)?;
+        let long = tier::run_clause(LONG, Tag::SelfConsistency)?;
+        let bias = routed_bias(&path, &hp)?;
         // The build's fact, read before any load: a build without the native FP4 product holds no
         // column to read and leaves the clause by name; a build with it that loads none fails it.
         let native = tier::native_fp4_clause(NATIVE, bloomery_gpu::NATIVE_FP4)?;
@@ -348,15 +499,28 @@ mod gate {
             (WHOLE, "whole", Premise::Whole, whole),
         ] {
             let arm_runs = premise != Premise::Whole || fits;
-            if !arm_runs || (!on && !prompt && !(twin.is_some() && premise == Premise::Whole)) {
+            let long = long && premise == Premise::Split;
+            if !arm_runs
+                || (!on
+                    && !prompt
+                    && !router
+                    && !long
+                    && !(twin.is_some() && premise == Premise::Whole))
+            {
                 continue;
             }
+            // The long pass's arm holds the walk of the long clause.
+            let ctx = if long {
+                u64::try_from(LONG_LEN + CTX_SPARE)?
+            } else {
+                ctx
+            };
             let levers = if premise == Premise::Split {
                 half_room(&inputs, (&header, &hp), room, ctx)?
             } else {
                 PlanLevers::default()
             };
-            let run = arm(
+            let mut run = arm(
                 &inputs,
                 (&hp, ctx),
                 (clause, name, premise, words),
@@ -369,6 +533,27 @@ mod gate {
                     run.as_ref().map(|(_, steps)| steps),
                     host_last.as_deref(),
                 );
+            }
+            if router {
+                // The routing of the replayed walk's last position, before a pass overwrites it.
+                let pass = match run.as_ref() {
+                    Some((m, _)) => router_ranks(m, name, &hp, &bias)?,
+                    None => false,
+                };
+                if !pass {
+                    println!("clause {ROUTER} FAIL (arm {name})");
+                }
+                ok &= pass;
+            }
+            if long {
+                let pass = match run.as_mut() {
+                    Some((m, _)) => long_pass(m, name, hp.n_vocab)?,
+                    None => false,
+                };
+                if !pass {
+                    println!("clause {LONG} FAIL (arm {name})");
+                }
+                ok &= pass;
             }
             if premise == Premise::Whole {
                 whole_last = run
@@ -424,8 +609,9 @@ mod gate {
         println!(
             "PASSED: {NAME} the checkpoint folder's NVFP4 routed experts: the split and whole arms' \
              logits keep the floor and the argmax band against every expert on the host, each arm's \
-             eager and replayed walks are bit-identical, the prompt path keeps the floor \
-             against each arm's steps, {native_said}"
+             eager and replayed walks are bit-identical, the card router keeps the top of its scores \
+             and their weights, the prompt path keeps the floor against each arm's steps and one long \
+             pass against short ones, {native_said}"
         );
         Ok(())
     }

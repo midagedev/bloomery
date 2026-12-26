@@ -2530,6 +2530,13 @@ gate-gpu-nemotron-h-moe-card32:
 gate-gpu-nemotron-h-moe-folder:
     BLOOMERY_MODEL=nemotron-light-folder ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-nemotron-h-moe-folder && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu,checkpoint --release --bin gate_nemotron_h_moe_folder && BLOOMERY_GATE_BOUND=1800 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_nemotron_h_moe_folder'
 
+# Nemotron-H MoE (Nemotron 3.5 Super VL, its text model) read from its ModelOpt checkpoint folder on the
+# nemotron-super-folder profile's cut (nemsvlf: layers 0, 1 and 7 of the folder in their stored bits, a latent MoE of 512
+# experts at top 22; tools/fixture-cuts/nemsvlf.json), the same binary and clauses as gate-gpu-nemotron-h-moe-folder
+# [derived: three loads of a 3.2 GB cut, 4..10 min]. Fixture-only (tools/ref/fixture-only.sh).
+gate-gpu-nemotron-super-folder:
+    BLOOMERY_MODEL=nemotron-super-folder ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-nemotron-super-folder && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu,checkpoint --release --bin gate_nemotron_h_moe_folder && BLOOMERY_GATE_BOUND=1800 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_nemotron_h_moe_folder'
+
 # MiMo-V2 plan (b') on the A6000 and the 3090 (the 3090 an expert tier): the load, the walk equal to the union bit for
 # bit, eager equal to replay, the batch equal to the union and sent [derived: about 8..12 min warm]; the bound is
 # 2400 s.

@@ -39,7 +39,7 @@ use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
 use crate::card_experts::{CardBatch, CardExperts, Io};
 use crate::card_slots::Places;
 use crate::gemm::Gemm32Kernels;
-use crate::host::handoff::{Handoff, HandoffKernels};
+use crate::host::handoff::{Handoff, HandoffKernels, TierSink};
 use crate::host::leg_tier::{STAGE_TIER, TierSide};
 use crate::host::run::HostRun;
 use crate::host::xstream::RingLayer;
@@ -328,9 +328,28 @@ pub fn handoff_go(
     (l, row): (usize, usize),
     sel: &mut DeviceBuffer<u32>,
 ) -> Result<(), GpuError> {
+    handoff_go_sunk(gpu, kernels, h, hybrid, (l, row), sel, None)
+}
+
+/// [`handoff_go`] at a slot count the caller has a sink for: with `sink` the any-count tier entry
+/// ([`HandoffKernels::enqueue_handoff_sunk`], which hands over a count no per-count entry is built
+/// for), else the per-count entry. The caller builds the sink for exactly the counts with no entry.
+pub fn handoff_go_sunk(
+    gpu: &Gpu,
+    kernels: &HandoffKernels,
+    h: &Handoff<'_>,
+    hybrid: &mut Hybrid<HostRun>,
+    (l, row): (usize, usize),
+    sel: &mut DeviceBuffer<u32>,
+    sink: Option<&mut TierSink>,
+) -> Result<(), GpuError> {
     let stream = gpu.stream();
     let target = hybrid.boundary_mut().handoff_target_of(row)?;
-    kernels.enqueue_handoff(stream, h, target, gpu.layer_sink(l)?, sel)?;
+    let fault = gpu.layer_sink(l)?;
+    match sink {
+        Some(sink) => kernels.enqueue_handoff_sunk(stream, h, target, sink, fault, sel)?,
+        None => kernels.enqueue_handoff(stream, h, target, fault, sel)?,
+    }
     hybrid.boundary().enqueue_go_of(stream, l, row)
 }
 

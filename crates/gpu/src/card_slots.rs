@@ -13,7 +13,7 @@
 //!   `used` is [`HOST`] and reads no id (the router's shared slot); an
 //!   `ids_pitch` wider than `used` leaves the router's extra words unread.
 //! - **Sum** (`ds41_ffn_card_acc` for six slots a token, `_2`, `_4`, `_8`, `_9`,
-//!   `_10` and `_16` for the other counts, any other count refused by name): value `d` of token `t`
+//!   `_10`, `_16` and `_22` for the other counts, any other count refused by name): value `d` of token `t`
 //!   is `acc = fma(down[(Nt + j)·n + d], w[Nt·p/N + j], acc)` from zero for
 //!   each slot `j` whose place is below `n_card`, in ascending `j` (this
 //!   order is the gate, `runtime::combine::card_sum`), `p` the weights' pitch
@@ -63,6 +63,8 @@ pub const SLOTS_9: usize = 9;
 pub const SLOTS_10: usize = 10;
 /// Slots a token of the `_16` sum, whose contract spells it as a literal.
 pub const SLOTS_16: usize = 16;
+/// Slots a token of the `_22` sum, whose contract spells it as a literal.
+pub const SLOTS_22: usize = 22;
 
 /// The routed slot counts the sum has an entry for: one entry per count,
 /// picked at launch, and every other count refused by name.
@@ -83,6 +85,8 @@ pub enum CardSlots {
     Ten,
     /// Sixteen slots a token (Kimi K3).
     Sixteen,
+    /// Twenty-two slots a token (Nemotron 3.5 Super).
+    TwentyTwo,
 }
 
 impl CardSlots {
@@ -97,6 +101,7 @@ impl CardSlots {
             SLOTS_9 => Some(CardSlots::Nine),
             SLOTS_10 => Some(CardSlots::Ten),
             SLOTS_16 => Some(CardSlots::Sixteen),
+            SLOTS_22 => Some(CardSlots::TwentyTwo),
             _ => None,
         }
     }
@@ -112,6 +117,7 @@ impl CardSlots {
             CardSlots::Nine => SLOTS_9,
             CardSlots::Ten => SLOTS_10,
             CardSlots::Sixteen => SLOTS_16,
+            CardSlots::TwentyTwo => SLOTS_22,
         }
     }
 
@@ -126,14 +132,18 @@ impl CardSlots {
             CardSlots::Nine => "ds41_ffn_card_acc_9",
             CardSlots::Ten => "ds41_ffn_card_acc_10",
             CardSlots::Sixteen => "ds41_ffn_card_acc_16",
+            CardSlots::TwentyTwo => "ds41_ffn_card_acc_22",
         }
     }
 
     /// Whether the join entries ([`CardSlotKernels::enqueue_card_join`]) are
-    /// built for this count: the sum alone is, at 2 and 16 slots.
+    /// built for this count: the sum alone is, at 2, 16 and 22 slots.
     #[must_use]
     pub(crate) const fn joins(self) -> bool {
-        !matches!(self, CardSlots::Two | CardSlots::Sixteen)
+        !matches!(
+            self,
+            CardSlots::Two | CardSlots::Sixteen | CardSlots::TwentyTwo
+        )
     }
 
     /// The count `n_used` refused by name, as the launchers report it.
@@ -141,7 +151,7 @@ impl CardSlots {
         GpuError::Shape {
             what: "ds41_ffn_card_acc",
             detail: format!(
-                "{n_used} routed slots a token: the card sum's entries are built for 2, 4, 6, 8, 9, 10 and 16"
+                "{n_used} routed slots a token: the card sum's entries are built for 2, 4, 6, 8, 9, 10, 16 and 22"
             ),
         }
     }
@@ -532,6 +542,48 @@ mod card_slots_kernels {
         // helper's contract asks for at SLOTS_16 slots.
         let v =
             unsafe { card_acc_at::<SLOTS_16>(down, w, sel, n, n_card, w_pitch as usize, fault, i) };
+        // SAFETY: i < n·m <= acc.len(); thread i is acc[i]'s only writer.
+        unsafe { *acc.get_unchecked_mut(i) = v };
+    }
+
+    /// [`ds41_ffn_card_acc`] of twenty-two slots a token ([`card_acc_at`]).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            w_pitch >= 22,
+            down.len() >= 22 * n * m,
+            w.len() >= w_pitch * m,
+            sel.len() >= 22 * m,
+            acc.len() >= n * m
+        )
+    )]
+    pub fn ds41_ffn_card_acc_22(
+        down: &[f32],
+        w: &[f32],
+        sel: &[u32],
+        n: u32,
+        m: u32,
+        n_card: u32,
+        w_pitch: u32,
+        fault: FaultSink,
+        mut acc: DisjointSlice<f32>,
+    ) {
+        let (n, m) = (n as usize, m as usize);
+        let i = thread::index_1d().get();
+        if i >= n * m {
+            return;
+        }
+        // SAFETY: i < n·m, and the launch contract gives every length the
+        // helper's contract asks for at SLOTS_22 slots.
+        let v =
+            unsafe { card_acc_at::<SLOTS_22>(down, w, sel, n, n_card, w_pitch as usize, fault, i) };
         // SAFETY: i < n·m <= acc.len(); thread i is acc[i]'s only writer.
         unsafe { *acc.get_unchecked_mut(i) = v };
     }
@@ -1216,6 +1268,12 @@ impl CardSlotKernels {
                     stream, &prep, down, a.w, a.sel, n, m, n_card, w_pitch, a.fault, acc,
                 )?;
             }
+            CardSlots::TwentyTwo => {
+                let prep = mo.prepare_ds41_ffn_card_acc_22(cfg)?;
+                mo.ds41_ffn_card_acc_22(
+                    stream, &prep, down, a.w, a.sel, n, m, n_card, w_pitch, a.fault, acc,
+                )?;
+            }
         }
         Ok(())
     }
@@ -1545,25 +1603,27 @@ mod tests {
         }
     }
 
-    /// The sum is built for 2, 4, 6, 8, 9, 10 and 16 slots a token and the join
-    /// for the five of them it always was: the new counts are the sum's alone,
-    /// and a count between them is the sum's refusal. Mutant: `joins` true for
-    /// every count, which lets the join launch an entry that reads no slot of
-    /// 2 or 16.
+    /// The sum is built for 2, 4, 6, 8, 9, 10, 16 and 22 slots a token and the
+    /// join for the five of them it always was: the new counts are the sum's
+    /// alone, and a count between them is the sum's refusal. Mutant: `joins`
+    /// true for every count, which lets the join launch an entry that reads no
+    /// slot of 2, 16 or 22.
     #[test]
-    fn the_sum_has_two_counts_the_join_does_not() {
-        for n in [2, 4, 6, 8, 9, 10, 16] {
+    // PIN(2026-12-26): 22 joins the sum's counts (Nemotron 3.5 Super's top 22),
+    // as 16 did: a sum with no join.
+    fn the_sum_has_counts_the_join_does_not() {
+        for n in [2, 4, 6, 8, 9, 10, 16, 22] {
             let s = CardSlots::of(n).expect("a count the sum is built for");
             assert_eq!(s.n(), n);
-            assert_eq!(s.joins(), ![2, 16].contains(&n), "{n} slots");
+            assert_eq!(s.joins(), ![2, 16, 22].contains(&n), "{n} slots");
         }
-        for n in [0, 1, 3, 5, 7, 11, 12, 15, 17] {
+        for n in [0, 1, 3, 5, 7, 11, 12, 15, 17, 21, 23] {
             assert_eq!(CardSlots::of(n), None, "{n} slots");
         }
         let join = CardSlots::join_refusal(16).to_string();
         assert!(join.contains("16 routed slots") && join.contains("4, 6, 8, 9 and 10"));
         let sum = CardSlots::refusal(5).to_string();
-        assert!(sum.contains("2, 4, 6, 8, 9, 10 and 16"), "{sum}");
+        assert!(sum.contains("2, 4, 6, 8, 9, 10, 16 and 22"), "{sum}");
     }
 
     /// Both card sum launchers refuse empty or overflowing geometry and
@@ -1799,7 +1859,7 @@ mod tests {
         };
         let mut red = Vec::new();
         for n_used in [
-            SLOTS_2, SLOTS_4, SLOTS_6, SLOTS_8, SLOTS_9, SLOTS_10, SLOTS_16,
+            SLOTS_2, SLOTS_4, SLOTS_6, SLOTS_8, SLOTS_9, SLOTS_10, SLOTS_16, SLOTS_22,
         ] {
             let w_pitch = if n_used == SLOTS_10 {
                 n_used + 1
@@ -1876,6 +1936,7 @@ mod tests {
                             SLOTS_8 => rule::<SLOTS_8>(args.0, args.1, args.2),
                             SLOTS_9 => rule::<SLOTS_9>(args.0, args.1, args.2),
                             SLOTS_16 => rule::<SLOTS_16>(args.0, args.1, args.2),
+                            SLOTS_22 => rule::<SLOTS_22>(args.0, args.1, args.2),
                             _ => rule::<SLOTS_10>(args.0, args.1, args.2),
                         };
                         g.to_bits() != want.to_bits()
@@ -1904,7 +1965,7 @@ mod tests {
         // A card of no expert: every place is the host's, and the sum is
         // zeros with nothing raised.
         for n_used in [
-            SLOTS_2, SLOTS_4, SLOTS_6, SLOTS_8, SLOTS_9, SLOTS_10, SLOTS_16,
+            SLOTS_2, SLOTS_4, SLOTS_6, SLOTS_8, SLOTS_9, SLOTS_10, SLOTS_16, SLOTS_22,
         ] {
             let sel = DeviceBuffer::from_host(stream, &vec![HOST; M * n_used]).expect("sel");
             let z = DeviceBuffer::from_host(stream, &vec![f32::NAN; M * n_used * N]).expect("z");

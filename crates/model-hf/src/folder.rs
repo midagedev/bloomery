@@ -112,6 +112,14 @@ pub trait FolderMap: Sized {
     /// The tokenizer's vocabulary fields of the config.
     fn vocab(&self) -> &VocabSpec;
 
+    /// The one line a load prints where the folder holds a part the load leaves off (a vision
+    /// tower, a next-token block), from the reasons the map skipped its tensors for
+    /// ([`Opened::off`]); `None` for a map whose folders leave off nothing of the kind.
+    fn off(&self, skipped: &BTreeMap<String, String>) -> Option<String> {
+        let _ = skipped;
+        None
+    }
+
     /// The quantization config the folder's tensors are placed by: the folder's `config.json`
     /// (and `hf_quant_config.json`) unless the map's folder has none of its own.
     fn quant_config(&self, dir: &Path) -> Result<Config, Error> {
@@ -733,6 +741,8 @@ pub struct Opened {
     pub rows: BTreeMap<String, StoredRows>,
     /// Each folder tensor the map skipped, with why.
     pub skipped: BTreeMap<String, String>,
+    /// The line a load prints for a part it leaves off ([`FolderMap::off`]).
+    pub off: Option<String>,
     /// Serving's tokenizer, checked against Hugging Face's.
     pub tokenizer: tokenizer::Tokenizer,
 }
@@ -848,12 +858,14 @@ pub fn open_as<M: FolderMap>(dir: &Path, config: &Json, ask: Ask) -> Result<Open
         &kvs,
         scales::store().as_deref(),
     )?;
+    let off = checkpoint.off(&skipped);
     Ok(Opened {
         header,
         draft,
         source,
         rows,
         skipped,
+        off,
         tokenizer,
     })
 }

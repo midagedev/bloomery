@@ -1499,6 +1499,20 @@ impl TierSink {
         })
     }
 
+    /// The sink of a slot count no per-count handoff entry is built for ([`HandoffSlots::of`]),
+    /// `None` for a count with one, whose entry writes no tier image. [`TierSink::new`]'s
+    /// refusals are its own. Load-time only.
+    pub fn unless_built(
+        stream: &CudaStream,
+        n_used: usize,
+        hidden: usize,
+    ) -> Result<Option<TierSink>, GpuError> {
+        match HandoffSlots::of(n_used) {
+            Ok(_) => Ok(None),
+            Err(_) => TierSink::new(stream, n_used, hidden).map(Some),
+        }
+    }
+
     /// Device bytes of the image and the places.
     #[must_use]
     pub fn bytes(&self) -> usize {
