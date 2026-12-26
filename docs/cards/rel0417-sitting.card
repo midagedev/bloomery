@@ -1,0 +1,13 @@
+# 0.4.17's release sitting on the shipped sm_120a archive's bloomery-serve, nothing set: Ling 3.3 Flash's rows, and three core models that run the shared code this release moved (Qwen4 NVFP4,
+# V4.1-Flash-1214, Hy4.1-flash). One RTX 5090 32 GB, D = 512 and 4096 (16384 on V4.1 and Ling), two rounds, the first-request checks with toktape's tapes. The other README rows keep their older release's
+# values with its number. The term is V4.1's prompt at 16,384 ids, whose bulk owner Ling now shares. A core row more than 3 % under its README row is read before the tag.
+kind: baseline
+question: does the 0.4.17 archive, started with nothing set, read V4.1-Flash-1214's 16,384-id prompt as fast as 0.4.16's archive did?
+term: pp tok/s @ 16384 ids, bloomery-serve at the serving defaults, RTX 5090 32 GB
+unit: tok/s
+predict: 1270..1620
+condition: one lease, the 5090 alone, tools/release/sitting.sh --binary portable on the 0.4.17 sm_120a archive, two rounds, no compiler on the host
+reason: the walk's order and its kernels for V4.1 are meant to be the ones 0.4.16 ran; the range is 0.4.16's
+decide-in: the README keeps the core models' rows and takes Ling's from this sitting
+decide-below: under 1,270: read the row's page faults, then an A/B against the 0.4.16 archive before the tag
+decide-above: over 1,620: read the prompt's length

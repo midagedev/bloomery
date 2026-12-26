@@ -1,0 +1,5 @@
+file/profile	place	cards	ctx	D	checks	load_s	pp	tg
+qwen4exp=/models/Qwen4-35B-A3B-NVFP4	-	5090		512,4096	--client toktape --tag qwen4-nvfp4-5090	20	15000	390
+deepseek41=/models/DeepSeek-V4.1-Flash-1214-Q3_K_M-engram-Q8_0/DeepSeek-V4.1-Flash-1214-Q3_K_M-engram-Q8_0-00001-of-00010.gguf	-	5090		512,4096,16384	--client toktape --tag ds41-1214-5090	110	900	70
+hy_v4_flash=/root/push1222/hy41pair/fast/Hy4.1-flash-bloomery-FAST-00001-of-00004.gguf	-	5090		512,4096	--client toktape --tag hy41-fast-5090	60	640	64
+bailingmoe3=/models/Ling-3.3-flash-IQ2_XXS-Q3_K/Ling-3.3-flash-IQ2_XXS-Q3_K-00001-of-00012.gguf	-	5090		512,4096,16384	--client toktape --tag ling33-5090	60	900	43

@@ -14,11 +14,11 @@
   <b>English</b> · <a href="README.ko.md">한국어</a>
   &nbsp;|&nbsp;
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#status-0416">Benchmarks</a> ·
+  <a href="#status-0417">Benchmarks</a> ·
   <a href="#models">Models</a> ·
   <a href="#install">Install</a> ·
   <a href="#docs">Docs</a> ·
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.16">v0.4.16</a>
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.17">v0.4.17</a>
 </p>
 
 ---
@@ -73,15 +73,12 @@ bloomery-serve --recommend --json
 
 ---
 
-## Status (0.4.16)
+## Status (0.4.17)
 
-**What's new in [v0.4.16](https://github.com/midagedev/bloomery/releases/tag/v0.4.16)** (one RTX 5090, 600 W, and system memory unless a line says otherwise):
-- **GLM-5.4 (754B) runs on one RTX 5090 and 256 GB of memory**, with 262,144 positions of context by default: `bloomery-serve --model glm-5.4`. It writes 13 tok/s and reads a 4,000-token prompt in 15 s. `llama.cpp` on the same file, given 32,768 positions and a cache sized by hand, writes 12 and reads it in 16 s. [Our file](https://huggingface.co/midagedev/GLM-5.4-GGUF) opens in `llama.cpp` too.
-- **256K of context in 9.9 GB.** Its cache is kept in 4 bits. `-ctk q8_0` keeps 8 bits, which reads like the uncompressed one, and offers 163,840 positions by default.
-- **Models start by name:** `glm-5.4`, `qwen4-35b-a3b`, `mistral-5-nano`, `muse-glimmer-1.5`, `hy4.1-flash`, `hy4-flash`, `amazon-ergo`.
-- **DGX Spark:** Hy4.1-flash reads prompts about **7 to 10 % faster** and writes about 3 % faster with its draft.
+- **Its DSpark draft** turns on by itself when the file lies beside the model. `--parallel 4` serves four conversations in one pass; it works without that draft.
+- **Not yet for Ling:** images and the Spark node.
 
-Every number, with its conditions: [release notes](https://github.com/midagedev/bloomery/releases/tag/v0.4.16) · [`docs/numbers.md`](docs/numbers.md).
+Every number, with its conditions: [release notes](https://github.com/midagedev/bloomery/releases/tag/v0.4.17) · [`docs/numbers.md`](docs/numbers.md).
 
 ### Headline Benchmarks
 
@@ -138,7 +135,7 @@ Run `bloomery-serve --support` (or `bloomery-serve-metal --support`) to see ever
 | Category | Model families | Formats |
 |---|---|---|
 | **30B–95B Daily Drivers** | **Muse Glimmer 1.5 30B**, **Nemotron-Labs-Cascade-3-30B-A3B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B / Qwen3-30B-A3B**, **Mistral 5 Nano**, **Nemotron 3.5 Bolt 74B-A9B**, **Inkling 2 Mini** | GGUF, NVFP4, MXFP4, MLX 4-bit *(Mac)* |
-| **100B–816B Frontier MoE** | **DeepSeek-V4.1-Flash**, **Hy4.1-flash / Hy4-flash**, **NemoChonk-Flash 422B**, **Qwen3.8-Flash-Next**, **GLM-5.4**, **GLM-5.3-Flash**, **MiMo-V2.6-Flash**, **MiniMax-M3.1-Flash**, **Inkling 2 Small**, **Muse Spark Open 816B-A42B**, **Mistral Large 4**, **Solar-Open2-250B**, **Amazon Ergo** | GGUF, NVFP4, FP4-Local |
+| **100B–816B Frontier MoE** | **DeepSeek-V4.1-Flash**, **Hy4.1-flash / Hy4-flash**, **NemoChonk-Flash 422B**, **Qwen3.8-Flash-Next**, **GLM-5.4**, **Ling 3.3 Flash**, **GLM-5.3-Flash**, **MiMo-V2.6-Flash**, **MiniMax-M3.1-Flash**, **Inkling 2 Small**, **Muse Spark Open 816B-A42B**, **Mistral Large 4**, **Solar-Open2-250B**, **Amazon Ergo** | GGUF, NVFP4, FP4-Local |
 | **Vision & Multimodal** | **Qwen4-35B-A3B / Qwen3.8-Flash-Next**, **Mistral 5 Nano**, **MiniCPM-V 4.7 35B-A3B**, **Sage-A1.5**, **Inkling 2 Mini** | Auto-discovered `mmproj` or `--mmproj` |
 | **Decision & Standard GGUF** | **Nemotron 3.5 Decision 8B**, **Clef-Flash**, **lev**, plus standard GGUF dialects *(Mistral, Mixtral, Yi, OLMo, SmolLM, StarCoder2, …)* | GGUF, NVFP4 *(capability-matched loader)* |
 
@@ -166,7 +163,7 @@ bloomery-quantize --help   # see docs/quantize.md
 
 ## Install
 
-Prebuilt archives are on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.16](https://github.com/midagedev/bloomery/releases/tag/v0.4.16)). Build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+Prebuilt archives are on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.17](https://github.com/midagedev/bloomery/releases/tag/v0.4.17)). Build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | Platform | Requirements | Recommended | Guide |
 |---|---|---|---|
@@ -184,7 +181,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # Plain tarball (RTX 50 / Blackwell users should pick the sm120a archive)
-tar -xzf bloomery-0.4.16-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.16-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.17-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.17-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
@@ -202,7 +199,7 @@ bin\bloomery-serve.exe --recommend --json
 ## Good to Know
 
 - **GPUs supported:** NVIDIA (`sm_86+`, driver R580+ / CUDA 13) and Apple Silicon Metal (macOS 26.2+). AMD GPUs are not supported yet.
-- **Multi-slot concurrency:** All 19 CUDA seats support resident multi-slot serving (`--parallel N|auto`, `--slot-ctx S`); see `bloomery-serve --support` or [`docs/serving.md` §12](docs/serving.md#12-limits) for per-seat batching and prompt-cache details.
+- **Multi-slot concurrency:** the CUDA seats support resident multi-slot serving (`--parallel N|auto`, `--slot-ctx S`), except GLM-5.4, which holds one conversation; see `bloomery-serve --support` or [`docs/serving.md` §12](docs/serving.md#12-limits) for per-seat batching and prompt-cache details.
 - **NVMe paging:** Models exceeding host RAM are bounded by NVMe read throughput; dual-NVMe mirrored shards recover +32–49 % decode ([`docs/numbers.md`](docs/numbers.md#dual-nvme-mirrored-shards-0313-rtx-a6000--rtx-3090)).
 
 ---

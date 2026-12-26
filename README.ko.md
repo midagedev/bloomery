@@ -14,11 +14,11 @@
   <a href="README.md">English</a> · <b>한국어</b>
   &nbsp;|&nbsp;
   <a href="#빠른-시작">빠른 시작</a> ·
-  <a href="#현황-및-벤치마크-0416">벤치마크</a> ·
+  <a href="#현황-및-벤치마크-0417">벤치마크</a> ·
   <a href="#지원-모델">지원 모델</a> ·
   <a href="#설치">설치</a> ·
   <a href="#문서">문서</a> ·
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.16">v0.4.16</a>
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.17">v0.4.17</a>
 </p>
 
 ---
@@ -73,15 +73,12 @@ bloomery-serve --recommend --json
 
 ---
 
-## 현황 및 벤치마크 (0.4.16)
+## 현황 및 벤치마크 (0.4.17)
 
-**[v0.4.16](https://github.com/midagedev/bloomery/releases/tag/v0.4.16) 주요 변경** (따로 적지 않으면 RTX 5090 한 장, 600 W와 시스템 메모리 기준):
-- **GLM-5.4(754B)가 RTX 5090 한 장과 메모리 256 GB에서 돌아갑니다.** 기본 문맥은 262,144토큰입니다: `bloomery-serve --model glm-5.4`. 13 tok/s로 쓰고, 4,000토큰 프롬프트를 15초에 읽습니다. `llama.cpp`는 같은 파일을 32,768토큰 문맥과 손으로 맞춘 캐시로 돌렸을 때 12 tok/s로 쓰고 16초에 읽습니다. [직접 만든 파일](https://huggingface.co/midagedev/GLM-5.4-GGUF)은 `llama.cpp`에서도 열립니다.
-- **256K 문맥을 9.9 GB에 담습니다.** 앞 내용을 기억하는 캐시를 4비트로 저장합니다. `-ctk q8_0`을 주면 8비트로 저장해 압축하지 않은 것과 거의 같아지고, 기본 문맥은 163,840토큰이 됩니다.
-- **모델 이름만으로 시작합니다:** `glm-5.4`, `qwen4-35b-a3b`, `mistral-5-nano`, `muse-glimmer-1.5`, `hy4.1-flash`, `hy4-flash`, `amazon-ergo`.
-- **DGX Spark:** Hy4.1-flash가 프롬프트를 **7~10 % 빨리** 읽고, 드래프트를 켜면 약 3 % 빨리 씁니다.
+- **DSpark 드래프트**는 모델 옆에 파일이 있으면 저절로 켜집니다. `--parallel 4`를 주면 대화 네 개를 한 번에 처리하고, 이때 이 드래프트는 쓰지 않습니다.
+- **Ling에서 아직 안 되는 것:** 이미지 입력, Spark 노드.
 
-모든 수치와 측정 조건: [릴리스 노트](https://github.com/midagedev/bloomery/releases/tag/v0.4.16) · [`docs/numbers.md`](docs/numbers.md).
+모든 수치와 측정 조건: [릴리스 노트](https://github.com/midagedev/bloomery/releases/tag/v0.4.17) · [`docs/numbers.md`](docs/numbers.md).
 
 ### 대표 벤치마크
 
@@ -138,7 +135,7 @@ bloomery-serve --recommend --json
 | 구분 | 지원 모델 계열 | 지원 포맷 |
 |---|---|---|
 | **30B–95B 주력 모델** | **Muse Glimmer 1.5 30B**, **Nemotron Cascade 3 30B-A3B**, **Qwen4-35B-A3B**, **Qwen3.6 / Qwen3 30B-A3B**, **Mistral 5 Nano 95B**, **Nemotron 3.5 Bolt 74B**, **Inkling 2 Mini** | GGUF, NVFP4, MXFP4, MLX 4-bit *(Mac)* |
-| **100B–816B 프론티어 MoE** | **DeepSeek-V4.1-Flash**, **Hy4.1-flash / Hy4-flash**, **NemoChonk-Flash 422B**, **Qwen3.8-Flash-Next**, **GLM-5.4**, **GLM-5.3-Flash**, **MiMo-V2.6-Flash**, **MiniMax-M3.1-Flash**, **Inkling 2 Small**, **Muse Spark Open 816B**, **Mistral Large 4**, **Solar-Open2 250B**, **Amazon Ergo** | GGUF, NVFP4, FP4-Local |
+| **100B–816B 프론티어 MoE** | **DeepSeek-V4.1-Flash**, **Hy4.1-flash / Hy4-flash**, **NemoChonk-Flash 422B**, **Qwen3.8-Flash-Next**, **GLM-5.4**, **Ling 3.3 Flash**, **GLM-5.3-Flash**, **MiMo-V2.6-Flash**, **MiniMax-M3.1-Flash**, **Inkling 2 Small**, **Muse Spark Open 816B**, **Mistral Large 4**, **Solar-Open2 250B**, **Amazon Ergo** | GGUF, NVFP4, FP4-Local |
 | **비전 & 멀티모달** | **Qwen4 / Qwen3.8**, **Mistral 5 Nano**, **MiniCPM-V 4.7**, **Sage-A1.5**, **Inkling 2 Mini** | `mmproj` 자동 탐지 또는 `--mmproj` |
 | **의사결정 & 표준 GGUF** | **Nemotron 3.5 Decision 8B**, **Clef-Flash**, **lev**, 표준 GGUF 방언 *(Mistral, Mixtral, Yi, OLMo, SmolLM, StarCoder2 등)* | GGUF, NVFP4 *(커널 능력 매칭 로더)* |
 
@@ -166,7 +163,7 @@ bloomery-quantize --help   # docs/quantize.md 참고
 
 ## 설치
 
-미리 빌드된 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.16](https://github.com/midagedev/bloomery/releases/tag/v0.4.16))에 있습니다. 소스 빌드: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+미리 빌드된 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.17](https://github.com/midagedev/bloomery/releases/tag/v0.4.17))에 있습니다. 소스 빌드: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | 플랫폼 | 요구 사양 | 권장 설치 | 가이드 |
 |---|---|---|---|
@@ -184,7 +181,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # 타르볼 직접 설치 (RTX 50 / Blackwell 카드는 sm120a 아카이브 권장)
-tar -xzf bloomery-0.4.16-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.16-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.17-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.17-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
@@ -202,7 +199,7 @@ bin\bloomery-serve.exe --recommend --json
 ## 알아두면 좋은 제한사항
 
 - **지원 GPU:** NVIDIA(`sm_86+`, 드라이버 R580+ / CUDA 13)와 Apple Silicon Metal(macOS 26.2+)만 지원하며 AMD GPU는 미지원입니다.
-- **동시 슬롯:** 19개 전체 CUDA 시트에서 상주 멀티 슬롯(`--parallel N|auto`, `--slot-ctx S`)을 지원합니다(시트별 배칭·프롬프트 캐시 지원 여부는 `bloomery-serve --support` 또는 [`docs/serving.md` §12](docs/serving.md#12-limits) 참고).
+- **동시 슬롯:** CUDA 시트에서 상주 멀티 슬롯(`--parallel N|auto`, `--slot-ctx S`)을 지원합니다. GLM-5.4만 대화를 하나씩 처리합니다(시트별 배칭·프롬프트 캐시 지원 여부는 `bloomery-serve --support` 또는 [`docs/serving.md` §12](docs/serving.md#12-limits) 참고).
 - **NVMe 페이징:** 호스트 RAM을 넘는 모델은 NVMe 읽기 속도가 병목이며, 듀얼 NVMe 미러링 시 decode +32–49 %를 회복합니다([`docs/numbers.md`](docs/numbers.md#dual-nvme-mirrored-shards-0313-rtx-a6000--rtx-3090)).
 
 ---
