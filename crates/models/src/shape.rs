@@ -19,7 +19,7 @@
 
 use std::fmt;
 
-use crate::{Gqa, Moe, RouterNorm, Score};
+use crate::{Gqa, Moe, RouterGroups, RouterNorm, Score};
 
 /// How a router turns logits into ids and weights: the numeric contract a
 /// router body is written for, apart from its width.
@@ -33,6 +33,8 @@ pub struct RouterRule {
     /// A shared expert whose weight is the sigmoid of one more router row,
     /// run as one more slot after the routed ones.
     pub gated: bool,
+    /// The choice is limited to the best groups of experts.
+    pub groups: Option<RouterGroups>,
 }
 
 /// A routed mixture's shape: its rule, the experts it routes over and the
@@ -54,6 +56,7 @@ impl MoeShape {
                 bias: m.router.bias,
                 norm: m.router.norm,
                 gated: m.shared.is_some_and(|s| s.sigmoid_gate),
+                groups: m.router.groups,
             },
             experts: m.experts,
             top_k: m.top_k,
@@ -88,6 +91,10 @@ pub enum RouterBody {
     /// sigmoid, selection-only bias (optional on the first) and a fixed
     /// `2^-14` selected-sum floor.
     SigmoidFloor,
+    /// `gpu/src/route_body.rs` `sigmoid_router_instance!` with `groups` and `keep`:
+    /// [`RouterBody::BiasedSigmoid`]'s rule inside the best groups of experts
+    /// ([`rules::BIASED_SIGMOID_4_OF_8`]).
+    GroupedSigmoid,
 }
 
 impl RouterBody {
@@ -140,6 +147,7 @@ impl RouterInst {
         score_eq(self.rule.score, rule.score)
             && self.rule.bias == rule.bias
             && self.rule.gated == rule.gated
+            && groups_eq(self.rule.groups, rule.groups)
             && if self.norm_arg {
                 matches!(rule.norm, RouterNorm::None | RouterNorm::SelectedSum)
             } else {
@@ -157,40 +165,50 @@ const SOFTMAX_TOPK: RouterRule = RouterRule {
     bias: false,
     norm: RouterNorm::None,
     gated: false,
+    groups: None,
 };
 const SOFTMAX_NORM: RouterRule = RouterRule {
     score: Score::Softmax,
     bias: false,
     norm: RouterNorm::SelectedSum,
     gated: false,
+    groups: None,
 };
 const SOFTMAX_NORM_GATED: RouterRule = RouterRule {
     score: Score::Softmax,
     bias: false,
     norm: RouterNorm::SelectedSum,
     gated: true,
+    groups: None,
 };
 const BIASED_SIGMOID: RouterRule = RouterRule {
     score: Score::Sigmoid,
     bias: true,
     norm: RouterNorm::SelectedSum,
     gated: false,
+    groups: None,
 };
 const SIGMOID_FLOOR: RouterRule = RouterRule {
     score: Score::Sigmoid,
     bias: false,
     norm: RouterNorm::SelectedSumFloor,
     gated: false,
+    groups: None,
 };
 const BIASED_SIGMOID_FLOOR: RouterRule = RouterRule {
     bias: true,
     ..SIGMOID_FLOOR
+};
+const BIASED_SIGMOID_4_OF_8: RouterRule = RouterRule {
+    groups: Some(RouterGroups { count: 8, used: 4 }),
+    ..BIASED_SIGMOID
 };
 const BIASED_SQRT_SOFTPLUS: RouterRule = RouterRule {
     score: Score::SqrtSoftplus,
     bias: true,
     norm: RouterNorm::SelectedSum,
     gated: false,
+    groups: None,
 };
 
 /// Every compiled router instance. A body's rows share its rule; a width
@@ -432,6 +450,26 @@ pub const ROUTERS: &[RouterInst] = &[
         top_k_max: 16,
         at: "gpu/src/route_body.rs sigmoid_512_16_router*",
     },
+    // Ling 3.3's router: 512 experts in 8 groups, the top 8 of the 4 best groups.
+    RouterInst {
+        body: RouterBody::GroupedSigmoid,
+        rule: BIASED_SIGMOID_4_OF_8,
+        norm_arg: false,
+        experts: 512,
+        top_k_min: 8,
+        top_k_max: 8,
+        at: "gpu/src/route_body.rs sigmoid_grouped_512_8_router*",
+    },
+    // The same rule at the expert count of Ling 3.3's cut: 8 experts a group.
+    RouterInst {
+        body: RouterBody::GroupedSigmoid,
+        rule: BIASED_SIGMOID_4_OF_8,
+        norm_arg: false,
+        experts: 64,
+        top_k_min: 8,
+        top_k_max: 8,
+        at: "gpu/src/route_body.rs sigmoid_grouped_64_8_router*",
+    },
 ];
 
 /// Why a shape has no instance.
@@ -501,7 +539,11 @@ impl fmt::Display for Shape {
                     },
                     s.experts,
                     s.top_k
-                )
+                )?;
+                match r.groups {
+                    Some(g) => write!(f, " of the {} best of {} groups", g.used, g.count),
+                    None => Ok(()),
+                }
             }
             Shape::Attn(a) => write!(f, "attention {}/{} heads of {}", a.n_head, a.n_kv, a.head),
         }
@@ -665,6 +707,7 @@ pub const fn router_row_is(
         && r.rule.bias == rule.bias
         && norm_eq(r.rule.norm, rule.norm)
         && r.rule.gated == rule.gated
+        && groups_eq(r.rule.groups, rule.groups)
         && r.norm_arg == norm_arg
         && r.top_k_min == top_k.0
         && r.top_k_max == top_k.1
@@ -690,6 +733,9 @@ pub mod rules {
     pub const SIGMOID_FLOOR: RouterRule = super::SIGMOID_FLOOR;
     /// [`SIGMOID_FLOOR`] with a bias steering selection only.
     pub const BIASED_SIGMOID_FLOOR: RouterRule = super::BIASED_SIGMOID_FLOOR;
+    /// [`BIASED_SIGMOID`] inside the 4 best of 8 groups of experts, a group scoring the sum of its
+    /// two best biased scores: Ling 3.3's router.
+    pub const BIASED_SIGMOID_4_OF_8: RouterRule = super::BIASED_SIGMOID_4_OF_8;
 }
 
 const fn norm_eq(a: RouterNorm, b: RouterNorm) -> bool {
@@ -699,6 +745,14 @@ const fn norm_eq(a: RouterNorm, b: RouterNorm) -> bool {
             | (RouterNorm::SelectedSum, RouterNorm::SelectedSum)
             | (RouterNorm::SelectedSumFloor, RouterNorm::SelectedSumFloor)
     )
+}
+
+const fn groups_eq(a: Option<RouterGroups>, b: Option<RouterGroups>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.count == b.count && a.used == b.used,
+        _ => false,
+    }
 }
 
 const fn body_eq(a: RouterBody, b: RouterBody) -> bool {
@@ -1062,7 +1116,9 @@ mod tests {
         RouterInst, RouterRule, Shape, gqa_row_v, router_row, router_row_is, router_row_k, rules,
         select_gqa, select_gqa_in, select_router,
     };
-    use crate::{Act, Gqa, Moe, OutGate, Rope, RopeMode, Router, RouterNorm, Score, Shared};
+    use crate::{
+        Act, Gqa, Moe, OutGate, Rope, RopeMode, Router, RouterGroups, RouterNorm, Score, Shared,
+    };
 
     fn moe(rule: RouterRule, experts: u32, top_k: u32) -> MoeShape {
         MoeShape {
@@ -1222,6 +1278,33 @@ mod tests {
         );
     }
 
+    /// Ling 3.3's router (512 experts in 8 groups, the top 8 of the 4 best) is its own row, at 512
+    /// and at its cut's 64; the same widths without the groups, or with other groups, are refused:
+    /// a group limit is never dropped on the way to a body that ranks every expert.
+    #[test]
+    fn a_group_limited_router_is_its_own_row() {
+        let rule = rules::BIASED_SIGMOID_4_OF_8;
+        for (experts, name) in [(512, "sigmoid_grouped_512_8"), (64, "sigmoid_grouped_64_8")] {
+            let r = select_router(moe(rule, experts, 8)).expect("no grouped router row");
+            assert_eq!(r.body, RouterBody::GroupedSigmoid);
+            assert!(r.at.contains(name), "{}", r.at);
+            assert!(router_row_is(r, rule, false, (8, 8)));
+            assert!(!router_row_is(r, rules::BIASED_SIGMOID, false, (8, 8)));
+            let plain = select_router(moe(rules::BIASED_SIGMOID, experts, 8)).unwrap_err();
+            assert!(matches!(plain.why, Refusal::RouterWidth { .. }), "{plain}");
+            let other = RouterRule {
+                groups: Some(RouterGroups { count: 8, used: 5 }),
+                ..rule
+            };
+            let e = select_router(moe(other, experts, 8)).unwrap_err();
+            assert_eq!(e.why, Refusal::NoRouterRule);
+            assert!(
+                e.to_string().contains("top 8 of the 5 best of 8 groups"),
+                "{e}"
+            );
+        }
+    }
+
     /// GLM-5.3-Flash (model/tests/glm5next_meta.rs:83, "router: sigmoid, 288
     /// experts, top 8, with a selection bias") is the `BiasedSigmoid` row at
     /// 288, and a sigmoid rule at another width is still refused by name.
@@ -1232,6 +1315,7 @@ mod tests {
             bias: true,
             norm: RouterNorm::SelectedSum,
             gated: false,
+            groups: None,
         };
         let r = select_router(moe(rule, 288, 8)).expect("GLM-5.3-Flash has no router row");
         assert_eq!(r.body, super::RouterBody::BiasedSigmoid);
@@ -1522,6 +1606,7 @@ mod tests {
                 norm: RouterNorm::SelectedSum,
                 scale: 1.0,
                 hash: false,
+                groups: None,
             },
             shared: Some(Shared {
                 ff: 512,
@@ -1817,6 +1902,7 @@ mod tests {
             bias: true,
             norm: RouterNorm::SelectedSum,
             gated: false,
+            groups: None,
         };
         assert_eq!(rules::BIASED_SIGMOID, rule);
         assert!(select_router(moe(rule, 288, 8)).is_ok());

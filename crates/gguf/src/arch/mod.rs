@@ -7,6 +7,7 @@ use crate::GgmlType;
 use crate::engram::EngramFacts;
 use crate::facts::Fact;
 
+pub mod bailingmoe3;
 pub mod deepseek41;
 pub mod ergo;
 pub mod ernie55;
@@ -34,6 +35,7 @@ pub fn engram_facts(arch: &str) -> Option<&'static EngramFacts> {
 #[must_use]
 pub fn allowed_types(arch: &str, stem: &str) -> Option<&'static [GgmlType]> {
     match arch {
+        bailingmoe3::ARCH => bailingmoe3::allowed_types(stem),
         ergo::ARCH => ergo::allowed_types(stem),
         ernie55::ARCH => ernie55::allowed_types(stem),
         exaone_moe::ARCH => exaone_moe::allowed_types(stem),
@@ -57,7 +59,7 @@ pub fn row_groups_fact(arch: &str, stem: &str) -> Option<&'static Fact> {
 
 #[cfg(test)]
 mod tests {
-    use super::{allowed_types, ergo, ernie55, exaone_moe, hy_v4_flash, kimi_k3};
+    use super::{allowed_types, bailingmoe3, ergo, ernie55, exaone_moe, hy_v4_flash, kimi_k3};
 
     /// The one call routes each architecture word to its own stem table (both Kimi words to the same one) and holds
     /// an architecture with no table, or a stem it lacks, to `None`.
@@ -87,6 +89,11 @@ mod tests {
             ernie55::allowed_types(stem)
         );
         assert!(allowed_types(ernie55::ARCH, stem).is_some());
+        assert_eq!(
+            allowed_types(bailingmoe3::ARCH, stem),
+            bailingmoe3::allowed_types(stem)
+        );
+        assert!(allowed_types(bailingmoe3::ARCH, stem).is_some());
         assert_eq!(allowed_types(ergo::ARCH, stem), ergo::allowed_types(stem));
         // Ergo has no gate stack: its routed blocks are an up and a down stack alone.
         assert_eq!(allowed_types(ergo::ARCH, stem), None);

@@ -381,6 +381,8 @@ pub fn of(arch: model::arch::Arch) -> StepOrder {
         // The glm_loop body (`crates/gpu-glmloop`) launches no ordered table of its own: the listing
         // is neutral, every site once, so a fault word still decodes.
         Arch::GlmLoop => ("GlmLoop", FaultSite::ALL),
+        // No Ling 3.3 body launches yet: neutral too, until its crate brings its order.
+        Arch::Ling33 => ("Ling33", FaultSite::ALL),
     };
     StepOrder { arch: name, sites }
 }
@@ -392,7 +394,7 @@ mod tests {
 
     /// Every architecture; a new one is a compile error here until it is
     /// listed (and [`of`] gives it a table).
-    fn every_arch() -> [Arch; 25] {
+    fn every_arch() -> [Arch; 26] {
         let all = [
             Arch::Deepseek2,
             Arch::Deepseek41,
@@ -419,6 +421,7 @@ mod tests {
             Arch::Mistral5,
             Arch::MuseGlimmer,
             Arch::GlmLoop,
+            Arch::Ling33,
         ];
         for a in all {
             match a {
@@ -446,7 +449,8 @@ mod tests {
                 | Arch::Ergo
                 | Arch::Mistral5
                 | Arch::MuseGlimmer
-                | Arch::GlmLoop => {}
+                | Arch::GlmLoop
+                | Arch::Ling33 => {}
             }
         }
         all

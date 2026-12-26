@@ -605,7 +605,7 @@ fn write_all(
     let t_all = Instant::now();
     let (mut t_q, mut w_q, mut n_q) = (0.0f64, 0.0f64, 0usize);
     let (mut n_iq, mut w_host) = (0usize, 0.0f64);
-    let mut tables: [Option<GridTables>; 2] = [None, None];
+    let mut tables: [Option<GridTables>; IqKind::ALL.len()] = Default::default();
     let mut files = Vec::new();
     let ahead = !backend.uses_host_pool();
     // A tensor too large to hold streams in chunks as the writer reaches it ([`write_streamed`]) and leaves the
@@ -689,7 +689,7 @@ fn write_all(
                                 .map_err(|e| Error::refused(format!("{name}: {e}")))?;
                             let (ne0, ne1) = (item.dims[0] as usize, item.slabs.rows as usize);
                             let n_exp = item.slabs.count as usize;
-                            let tab = &*tables[usize::from(kind == IqKind::Iq1S)]
+                            let tab = &*tables[kind as usize]
                                 .get_or_insert_with(|| GridTables::new(kind));
                             let t0 = Instant::now();
                             quantize_tensor(

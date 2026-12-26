@@ -783,6 +783,7 @@ mod tests {
                 shared_width: 512,
                 weights_scale: 1.0,
                 weights_norm: true,
+                groups: None,
             },
             kinds: KINDS.to_vec(),
             indexer: indexer.then(|| Indexer {

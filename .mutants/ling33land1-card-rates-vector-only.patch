@@ -1,0 +1,11 @@
+--- a/crates/gpu/src/linear/kda_sites.rs
++++ b/crates/gpu/src/linear/kda_sites.rs
+@@ -112,7 +112,7 @@
+ ) -> Result<(), GpuError> {
+     let column = file
+         .find(&n.a)
+-        .is_some_and(|(_, t)| t.dims == [1, heads as u64]);
++        .is_some_and(|(_, t)| t.dims == [0, heads as u64]);
+     let held = if column {
+         gguf_f32(file, &n.a, &[1, heads])?
+     } else {

@@ -235,6 +235,7 @@ mod tests {
                             norm: models::RouterNorm::SelectedSum,
                             scale: 2.5,
                             hash: false,
+                            groups: None,
                         },
                         shared: Some(Shared {
                             ff: 2048,

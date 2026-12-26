@@ -1,6 +1,7 @@
-//! IQ1_S and IQ2_XXS quantization with an importance matrix: ggml's
-//! `quantize_row_iq1_s_impl` and `quantize_row_iq2_xxs_impl`
-//! (`ggml/src/ggml-quants.c`), step for step, so the bytes are ggml's.
+//! IQ1_S, IQ2_XXS and IQ3_XXS quantization with an importance matrix: ggml's
+//! `quantize_row_iq1_s_impl`, `quantize_row_iq2_xxs_impl` and
+//! `quantize_row_iq3_xxs_impl` (`ggml/src/ggml-quants.c`), step for step, so
+//! the bytes are ggml's.
 //!
 //! The rules are written once, generic over the arithmetic ([`Fp`]): every
 //! multiply, add, subtract, divide and square root is its own call, rounded
@@ -18,16 +19,18 @@
 //! super-block's `d` and the sub-blocks' scale codes ([`iq1_s_finish`],
 //! [`iq2_xxs_finish`]) read the eight sub-blocks' results. A sub-block that
 //! ggml would abort on (a point the search leaves off the grid, a NaN scale)
-//! returns a nonzero [`Sub::status`] instead of plausible bytes.
+//! returns a nonzero [`Sub::status`] instead of plausible bytes. IQ3_XXS
+//! ([`iq3_xxs_sub`], [`iq3_xxs_finish`]) divides the same way over groups of
+//! four values, eight a sub-block ([`Sub3`]); it runs on the host alone.
 //!
 //! The neighbour tables ([`GridTables`]) are ggml's `iq2xs_init_impl`
-//! output, derived from the dequant grids this crate already owns
-//! ([`crate::iq_tables`]): each grid point's 2-bit codes, the map from a code
+//! and `iq3xs_init_impl` output, derived from the dequant grids this crate
+//! already owns ([`crate::iq_tables`]): each grid point's codes, the map from a code
 //! word to its grid index (or to its neighbour list), and the lists, each the
 //! points at the `nwant` smallest squared distances in `(distance, index)`
 //! order.
 
-use crate::iq_tables::{IQ1S_GRID, IQ2XXS_GRID};
+use crate::iq_tables::{IQ1S_GRID, IQ2XXS_GRID, IQ3XXS_GRID};
 
 /// Values per super-block (ggml's `QK_K`).
 pub const QK: usize = 256;
@@ -39,13 +42,20 @@ pub const SUBS: usize = QK / SUB;
 pub const IQ1_S_BYTES: usize = 50;
 /// Bytes of one IQ2_XXS super-block (`block_iq2_xxs`).
 pub const IQ2_XXS_BYTES: usize = 66;
-/// The code-word space ggml's map covers (`kmap_size`).
+/// Bytes of one IQ3_XXS super-block (`block_iq3_xxs`).
+pub const IQ3_XXS_BYTES: usize = 98;
+/// The code-word space ggml's map covers (`kmap_size`) for the grids of
+/// eight 2-bit codes.
 pub const KMAP_SIZE: usize = 43692;
+/// The same of IQ3_XXS's grid: four 3-bit codes.
+pub const KMAP_SIZE_IQ3: usize = 4096;
 
 /// `GROUP_MAX_EPS`: a sub-block whose largest magnitude is below it is zero.
 const EPS_IQ2_XXS: f32 = 1e-15;
 /// `GROUP_MAX_EPS_IQ1_S`.
 const EPS_IQ1_S: f32 = 1e-12;
+/// `GROUP_MAX_EPS_IQ3_XXS`.
+const EPS_IQ3_XXS: f32 = 1e-8;
 /// `IQ1S_DELTA`.
 const IQ1S_DELTA: f32 = 0.125;
 
@@ -115,21 +125,49 @@ fn gmax(a: f32, b: f32) -> f32 {
 pub enum IqKind {
     Iq2Xxs,
     Iq1S,
+    Iq3Xxs,
 }
 
 impl IqKind {
+    /// Every kind, in the declaration's order: `ALL[k as usize] == k`.
+    pub const ALL: [IqKind; 3] = [IqKind::Iq2Xxs, IqKind::Iq1S, IqKind::Iq3Xxs];
+
     /// Grid points.
     pub fn grid_size(self) -> usize {
         match self {
-            IqKind::Iq2Xxs => 256,
+            IqKind::Iq2Xxs | IqKind::Iq3Xxs => 256,
             IqKind::Iq1S => 2048,
+        }
+    }
+
+    /// A grid point's coordinates and the bits of each one's code.
+    fn point(self) -> (usize, usize) {
+        match self {
+            IqKind::Iq2Xxs | IqKind::Iq1S => (8, 2),
+            IqKind::Iq3Xxs => (4, 3),
+        }
+    }
+
+    /// The code words the grid's map covers.
+    pub fn map_size(self) -> usize {
+        match self {
+            IqKind::Iq2Xxs | IqKind::Iq1S => KMAP_SIZE,
+            IqKind::Iq3Xxs => KMAP_SIZE_IQ3,
+        }
+    }
+
+    /// Whether the card has this kind's kernels (`bloomery_gpu::iq_quant`).
+    pub fn on_card(self) -> bool {
+        match self {
+            IqKind::Iq2Xxs | IqKind::Iq1S => true,
+            IqKind::Iq3Xxs => false,
         }
     }
 
     /// Distinct distances each neighbour list spans (ggml's `nwant`).
     fn nwant(self) -> usize {
         match self {
-            IqKind::Iq2Xxs => 2,
+            IqKind::Iq2Xxs | IqKind::Iq3Xxs => 2,
             IqKind::Iq1S => 3,
         }
     }
@@ -139,15 +177,18 @@ impl IqKind {
         match self {
             IqKind::Iq2Xxs => IQ2_XXS_BYTES,
             IqKind::Iq1S => IQ1_S_BYTES,
+            IqKind::Iq3Xxs => IQ3_XXS_BYTES,
         }
     }
 }
 
-/// ggml's `iq2xs_init_impl` output for one grid, as words a kernel reads.
+/// ggml's `iq2xs_init_impl` or `iq3xs_init_impl` output for one grid, as
+/// words a kernel reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GridTables {
-    /// Grid point `g`'s eight 2-bit codes `l`, value `k` at bits `2k..`; the
-    /// point's coordinates are `2l + 1`.
+    /// Grid point `g`'s codes `l` (eight of 2 bits, or IQ3_XXS's four of 3),
+    /// value `k` at bits `2k..` or `3k..`; the point's coordinates are
+    /// `2l + 1`.
     pub codes: Vec<u32>,
     /// Code word `u` → its grid index, or `-(offset + 1)` where its
     /// neighbour list starts at `neighbours[offset]`.
@@ -172,20 +213,38 @@ fn point_codes(kind: IqKind, entry: u64) -> u32 {
     })
 }
 
+/// One IQ3_XXS grid point's four 3-bit codes from its dequant grid entry:
+/// the magnitudes `4 + 8l`, and 62 for `l = 7`.
+fn point_codes3(entry: u32) -> u32 {
+    (0..4).fold(0u32, |acc, k| {
+        let b = u32::from((entry >> (8 * k)) as u8);
+        let l = match b {
+            62 => 7,
+            b if b % 8 == 4 && b < 56 => b / 8,
+            b => panic!("IQ3_XXS grid byte {b:#04x} is no 3-bit code"),
+        };
+        acc | (l << (3 * k))
+    })
+}
+
 impl GridTables {
-    /// The tables of `kind`'s grid, as `iq2xs_init_impl` builds them.
+    /// The tables of `kind`'s grid, as `iq2xs_init_impl` and
+    /// `iq3xs_init_impl` build them.
     pub fn new(kind: IqKind) -> GridTables {
         let codes: Vec<u32> = match kind {
             IqKind::Iq2Xxs => IQ2XXS_GRID.iter().map(|&e| point_codes(kind, e)).collect(),
             IqKind::Iq1S => IQ1S_GRID.iter().map(|&e| point_codes(kind, e)).collect(),
+            IqKind::Iq3Xxs => IQ3XXS_GRID.iter().map(|&e| point_codes3(e)).collect(),
         };
-        let mut map = vec![-1i32; KMAP_SIZE];
+        let (coords, bits) = kind.point();
+        let mask = (1usize << bits) - 1;
+        let mut map = vec![-1i32; kind.map_size()];
         for (g, &c) in codes.iter().enumerate() {
             map[c as usize] = g as i32;
         }
         let mut neighbours = Vec::new();
         let mut by_d2: Vec<Vec<u32>> = Vec::new();
-        for i in 0..KMAP_SIZE {
+        for i in 0..kind.map_size() {
             if map.get(i).is_some_and(|&m| m >= 0) {
                 continue;
             }
@@ -194,10 +253,10 @@ impl GridTables {
             // (distance, index).
             by_d2.iter_mut().for_each(Vec::clear);
             for (j, &c) in codes.iter().enumerate() {
-                let d2: u32 = (0..8)
+                let d2: u32 = (0..coords)
                     .map(|k| {
-                        let a = ((i >> (2 * k)) & 3) as i32;
-                        let b = ((c >> (2 * k)) & 3) as i32;
+                        let a = ((i >> (bits * k)) & mask) as i32;
+                        let b = ((c as usize >> (bits * k)) & mask) as i32;
                         let d = 2 * (b - a);
                         (d * d) as u32
                     })
@@ -245,6 +304,12 @@ impl Tables<'_> {
     #[inline(always)]
     fn code(&self, g: usize, k: usize) -> i32 {
         ((self.codes[g] >> (2 * k)) & 3) as i32
+    }
+
+    /// Code `k` (0..4) of IQ3_XXS's grid point `g`.
+    #[inline(always)]
+    fn code3(&self, g: usize, k: usize) -> i32 {
+        ((self.codes[g] >> (3 * k)) & 7) as i32
     }
 
     /// The map entry of code word `u`; `None` past the map.
@@ -845,6 +910,250 @@ pub fn iq1_s_sub<F: Fp>(xb: &[f32; SUB], qw: &[f32; SUB], sigma2: f32, t: Tables
     }
 }
 
+/// One IQ3_XXS sub-block's search result.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sub3 {
+    /// The eight groups' grid indices, group `k` byte `k` of the pair.
+    pub index: [u32; 2],
+    /// The four 7-bit sign words of the eights of values, at bits `7k..`.
+    pub signs: u32,
+    /// The sub-block's scale before the super-block's code.
+    pub scale: f32,
+    /// As [`Sub::status`].
+    pub status: u32,
+}
+
+impl Sub3 {
+    const ZERO: Sub3 = Sub3 {
+        index: [0; 2],
+        signs: 0,
+        scale: 0.0,
+        status: 0,
+    };
+
+    /// The refusal `status`, with no bytes beside it.
+    fn refused(status: u32) -> Sub3 {
+        Sub3 {
+            status,
+            ..Sub3::ZERO
+        }
+    }
+}
+
+/// ggml's `iq3_find_best_neighbour` over group `k` of a sub-block, as
+/// [`iq2_best_neighbour`] over four values.
+#[inline(always)]
+fn iq3_best_neighbour<F: Fp>(
+    t: Tables<'_>,
+    start: usize,
+    xval: &[f32; SUB],
+    waux: &[f32; SUB],
+    k: usize,
+    scale: f32,
+    l: &mut [i32; SUB],
+) -> Option<usize> {
+    let n = t.neighbours[start] as usize;
+    let mut best_d2 = f32::MAX;
+    let mut best: Option<usize> = None;
+    for &g in &t.neighbours[start + 1..=start + n] {
+        let g = g as usize;
+        let mut d2 = 0.0f32;
+        for i in 0..4 {
+            let q = (2 * t.code3(g, i) + 1) as f32;
+            let diff = F::sub(F::mul(scale, q), xval[4 * k + i]);
+            d2 = F::add(d2, F::mul(F::mul(waux[4 * k + i], diff), diff));
+        }
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = Some(g);
+        }
+    }
+    let g = best?;
+    for i in 0..4 {
+        l[4 * k + i] = t.code3(g, i);
+    }
+    Some(g)
+}
+
+/// Group `k`'s code word at `1/scale`: `nearest_int(0.5·(id·x − 1))` clamped
+/// to 0..=7, four 3-bit fields; the codes go to `l`.
+#[inline(always)]
+fn iq3_word<F: Fp>(xval: &[f32; SUB], k: usize, id: f32, l: &mut [i32; SUB]) -> u32 {
+    let mut u = 0u32;
+    for i in 0..4 {
+        let v = nearest_int::<F>(F::mul(0.5, F::sub(F::mul(id, xval[4 * k + i]), 1.0)));
+        let c = v.clamp(0, 7);
+        l[4 * k + i] = c;
+        u |= (c as u32) << (3 * i);
+    }
+    u
+}
+
+/// The magnitudes of a sub-block's values and the 7-bit sign word of each
+/// eight, which holds an even number of minus signs: an odd eight's value of
+/// least weighted square keeps its sign in the magnitude ([`iq2_xxs_sub`]
+/// spells the same rule in its own body, which is a kernel's).
+#[inline(always)]
+fn signed_eights<F: Fp>(xb: &[f32; SUB], weight: &[f32; SUB]) -> ([f32; SUB], [u32; 4]) {
+    let mut xval = [0.0f32; SUB];
+    let mut signs = [0u32; 4];
+    for k in 0..4 {
+        let mut s = 0u32;
+        for i in 0..8 {
+            let v = xb[8 * k + i];
+            if v >= 0.0 {
+                xval[8 * k + i] = v;
+            } else {
+                xval[8 * k + i] = -v;
+                s |= 1 << i;
+            }
+        }
+        if s.count_ones() % 2 == 1 {
+            let sq = |i: usize| F::mul(F::mul(weight[8 * k + i], xb[8 * k + i]), xb[8 * k + i]);
+            let mut imin = 0;
+            let mut min = sq(0);
+            for i in 1..8 {
+                let ax = sq(i);
+                if ax < min {
+                    min = ax;
+                    imin = i;
+                }
+            }
+            xval[8 * k + imin] = -xval[8 * k + imin];
+            s ^= 1 << imin;
+        }
+        signs[k] = s & 127;
+    }
+    (xval, signs)
+}
+
+/// One IQ3_XXS sub-block: values `xb`, importance `qw`, the super-block's
+/// `sigma2` (IQ1_S's rule, [`sigma2_iq1_s`]).
+#[inline(always)]
+pub fn iq3_xxs_sub<F: Fp>(xb: &[f32; SUB], qw: &[f32; SUB], sigma2: f32, t: Tables<'_>) -> Sub3 {
+    const KMAXQ: i32 = 8;
+    if any_nan(xb, qw) {
+        return Sub3::refused(STATUS_NAN);
+    }
+    let weight = weights::<F>(xb, qw, sigma2);
+    let mut waux = [0.0f32; SUB];
+    for i in 0..SUB {
+        waux[i] = F::sqrt(weight[i]);
+    }
+    let (xval, mut block_signs) = signed_eights::<F>(xb, &weight);
+    let mut max = xval[0];
+    for &v in &xval[1..] {
+        max = gmax(max, v);
+    }
+    if max < EPS_IQ3_XXS {
+        return Sub3::ZERO;
+    }
+    let top = (2 * KMAXQ - 1) as f32;
+    let mut l = [0i32; SUB];
+    let mut laux = [0i32; SUB];
+    let mut on_grid = [true; SUB / 4];
+    let mut on_grid_aux = [true; SUB / 4];
+    let mut best = 0.0f32;
+    let mut scale = F::div(max, top);
+    for is in -15i32..=15 {
+        let id = F::div(F::add(top, F::mul(is as f32, 0.2)), max);
+        let this_scale = F::div(1.0, id);
+        for (k, on) in on_grid_aux.iter_mut().enumerate() {
+            let u = iq3_word::<F>(&xval, k, id, &mut laux);
+            let Some(g) = t.lookup(u) else {
+                return Sub3::refused(STATUS_OFF_GRID);
+            };
+            *on = g >= 0;
+            if g < 0 {
+                let start = (-g - 1) as usize;
+                if iq3_best_neighbour::<F>(t, start, &xval, &waux, k, this_scale, &mut laux)
+                    .is_none()
+                {
+                    return Sub3::refused(STATUS_NO_NEIGHBOUR);
+                }
+            }
+        }
+        let (sumqx, sumq2) = iq2_sums::<F>(&weight, &xval, &laux);
+        if sumq2 > 0.0 && F::mul(sumqx, sumqx) > F::mul(best, sumq2) {
+            scale = F::div(sumqx, sumq2);
+            best = F::mul(scale, sumqx);
+            l = laux;
+            on_grid = on_grid_aux;
+        }
+    }
+    if on_grid.contains(&false) && scale > 0.0 {
+        let id = F::div(1.0, scale);
+        for (k, on) in on_grid.iter().enumerate() {
+            if *on {
+                continue;
+            }
+            // The codes this leaves in `l` are the grid point's, by either arm.
+            let u = iq3_word::<F>(&xval, k, id, &mut l);
+            let Some(g) = t.lookup(u) else {
+                return Sub3::refused(STATUS_OFF_GRID);
+            };
+            if g < 0 {
+                let start = (-g - 1) as usize;
+                if iq3_best_neighbour::<F>(t, start, &xval, &waux, k, scale, &mut l).is_none() {
+                    return Sub3::refused(STATUS_NO_NEIGHBOUR);
+                }
+            }
+        }
+        let (sumqx, sumq2) = iq2_sums::<F>(&weight, &xval, &l);
+        if sumq2 > 0.0 {
+            scale = F::div(sumqx, sumq2);
+        }
+    }
+    if scale < 0.0 {
+        scale = -scale;
+        for s in &mut block_signs {
+            *s = !*s & 127;
+        }
+    }
+    if scale.is_nan() {
+        return Sub3::refused(STATUS_SCALE);
+    }
+    let mut r = Sub3 {
+        scale,
+        ..Sub3::ZERO
+    };
+    for k in 0..SUB / 4 {
+        let u = (0..4).fold(0u32, |u, i| u | (l[4 * k + i] as u32) << (3 * i));
+        match t.lookup(u) {
+            Some(g) if g >= 0 => r.index[k / 4] |= (g as u32) << (8 * (k % 4)),
+            _ => return Sub3::refused(STATUS_OFF_GRID),
+        }
+    }
+    for (k, s) in block_signs.iter().enumerate() {
+        r.signs |= s << (7 * k);
+    }
+    r
+}
+
+/// An IQ3_XXS super-block's `d` (f16 bits) and its 24 code words
+/// (`block_iq3_xxs::qs` as u32s: the 64 grid indices, then each sub-block's
+/// signs with its 4-bit scale code above them), from its eight sub-blocks.
+#[inline(always)]
+pub fn iq3_xxs_finish<F: Fp>(subs: &[Sub3; SUBS]) -> (u16, [u32; 3 * SUBS]) {
+    let mut q3 = [0u32; 3 * SUBS];
+    let mut m = 0.0f32;
+    for s in subs {
+        m = gmax(m, s.scale);
+    }
+    if m == 0.0 {
+        return (0, q3);
+    }
+    let d = F::div(m, 31.0);
+    let id = F::div(1.0, d);
+    for (ib, s) in subs.iter().enumerate() {
+        let l = nearest_int::<F>(F::mul(0.5, F::sub(F::mul(id, s.scale), 1.0))).clamp(0, 15);
+        q3[2 * ib] = s.index[0];
+        q3[2 * ib + 1] = s.index[1];
+        q3[2 * SUBS + ib] = s.signs | ((l as u32) << 28);
+    }
+    (crate::quant::f32_to_f16_bits(F::mul(d, 1.0125)), q3)
+}
+
 /// The OR of the eight sub-blocks' statuses.
 #[inline(always)]
 fn status_of(subs: &[Sub; SUBS]) -> u32 {
@@ -919,47 +1228,54 @@ pub enum IqQuantError {
     Status { block: usize, status: u32 },
 }
 
-/// One super-block's eight sub-blocks.
-fn subs_of<F: Fp>(kind: IqKind, xbl: &[f32], qwbl: &[f32], t: Tables<'_>) -> [Sub; SUBS] {
-    let sigma2 = match kind {
-        IqKind::Iq2Xxs => sigma2_iq2_xxs::<F>(xbl),
-        IqKind::Iq1S => sigma2_iq1_s::<F>(xbl),
-    };
-    let mut subs = [Sub::ZERO; SUBS];
-    for (ib, s) in subs.iter_mut().enumerate() {
-        let mut xb = [0.0f32; SUB];
-        let mut qw = [0.0f32; SUB];
-        xb.copy_from_slice(&xbl[SUB * ib..SUB * (ib + 1)]);
-        qw.copy_from_slice(&qwbl[SUB * ib..SUB * (ib + 1)]);
-        *s = match kind {
-            IqKind::Iq2Xxs => iq2_xxs_sub::<F>(&xb, &qw, sigma2, t),
-            IqKind::Iq1S => iq1_s_sub::<F>(&xb, &qw, sigma2, t),
-        };
-    }
-    subs
+/// `sub` over the super-block's eight sub-blocks of values and importance.
+fn each_sub<S>(
+    xbl: &[f32; QK],
+    qwbl: &[f32; QK],
+    sub: impl Fn(&[f32; SUB], &[f32; SUB]) -> S,
+) -> [S; SUBS] {
+    let (xb, qw) = (xbl.as_chunks::<SUB>().0, qwbl.as_chunks::<SUB>().0);
+    std::array::from_fn(|ib| sub(&xb[ib], &qw[ib]))
 }
 
-/// One super-block's file bytes from its sub-blocks, appended to `out`.
-pub fn block_bytes<F: Fp>(kind: IqKind, subs: &[Sub; SUBS], out: &mut Vec<u8>) {
+/// One super-block's file bytes appended to `out`; the OR of its sub-blocks'
+/// statuses when one is refused.
+fn block_of<F: Fp>(
+    kind: IqKind,
+    xbl: &[f32; QK],
+    qwbl: &[f32; QK],
+    t: Tables<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), u32> {
+    let clean = |status: u32| if status == 0 { Ok(()) } else { Err(status) };
     match kind {
         IqKind::Iq2Xxs => {
-            let (d, q2) = iq2_xxs_finish::<F>(subs);
+            let sigma2 = sigma2_iq2_xxs::<F>(xbl);
+            let subs = each_sub(xbl, qwbl, |x, w| iq2_xxs_sub::<F>(x, w, sigma2, t));
+            clean(status_of(&subs))?;
+            let (d, q2) = iq2_xxs_finish::<F>(&subs);
             out.extend_from_slice(&d.to_le_bytes());
-            for w in q2 {
-                out.extend_from_slice(&w.to_le_bytes());
-            }
+            out.extend(q2.iter().flat_map(|w| w.to_le_bytes()));
         }
         IqKind::Iq1S => {
-            let (d, qs, qh) = iq1_s_finish::<F>(subs);
+            let sigma2 = sigma2_iq1_s::<F>(xbl);
+            let subs = each_sub(xbl, qwbl, |x, w| iq1_s_sub::<F>(x, w, sigma2, t));
+            clean(status_of(&subs))?;
+            let (d, qs, qh) = iq1_s_finish::<F>(&subs);
             out.extend_from_slice(&d.to_le_bytes());
-            for w in qs {
-                out.extend_from_slice(&w.to_le_bytes());
-            }
-            for h in qh {
-                out.extend_from_slice(&h.to_le_bytes());
-            }
+            out.extend(qs.iter().flat_map(|w| w.to_le_bytes()));
+            out.extend(qh.iter().flat_map(|h| h.to_le_bytes()));
+        }
+        IqKind::Iq3Xxs => {
+            let sigma2 = sigma2_iq1_s::<F>(xbl);
+            let subs = each_sub(xbl, qwbl, |x, w| iq3_xxs_sub::<F>(x, w, sigma2, t));
+            clean(subs.iter().fold(0, |a, s| a | s.status))?;
+            let (d, q3) = iq3_xxs_finish::<F>(&subs);
+            out.extend_from_slice(&d.to_le_bytes());
+            out.extend(q3.iter().flat_map(|w| w.to_le_bytes()));
         }
     }
+    Ok(())
 }
 
 /// One row of `x` quantized with importance `qw` (one value per column) into
@@ -985,12 +1301,8 @@ pub fn quantize_row(
         .zip(qw.as_chunks::<QK>().0)
         .enumerate()
     {
-        let subs = subs_of::<Ieee>(kind, xbl, qwbl, t);
-        let status = status_of(&subs);
-        if status != 0 {
-            return Err(IqQuantError::Status { block, status });
-        }
-        block_bytes::<Ieee>(kind, &subs, &mut out);
+        block_of::<Ieee>(kind, xbl, qwbl, t, &mut out)
+            .map_err(|status| IqQuantError::Status { block, status })?;
     }
     Ok(out)
 }

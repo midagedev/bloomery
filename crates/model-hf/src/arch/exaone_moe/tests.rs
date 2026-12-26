@@ -1110,6 +1110,7 @@ fn the_map_s_header_reads_through_the_registry() {
                         norm: model::arch::models::RouterNorm::SelectedSum,
                         scale: 2.5,
                         hash: false,
+                        groups: None,
                     },
                     "layer {l}"
                 );

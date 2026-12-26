@@ -107,6 +107,7 @@ pub fn spec_of(hp: &Hparams, chat: ChatSpec) -> Result<ModelSpec, PlacementError
                     norm: models::RouterNorm::from_legacy_bool(hp.weights_norm),
                     scale: hp.weights_scale,
                     hash: false,
+                    groups: None,
                 },
                 shared: None,
             }),

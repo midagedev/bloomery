@@ -1,0 +1,11 @@
+--- a/crates/model-hf/src/arch/ling33.rs
++++ b/crates/model-hf/src/arch/ling33.rs
+@@ -594,7 +594,7 @@
+             ),
+             ("expert_weights_norm", Value::Bool(true)),
+             ("swiglu_clamp_exp", floats(&clamp)),
+-            ("swiglu_clamp_shexp", floats(&clamp_shared)),
++            ("swiglu_clamp_shexp", floats(&clamp)),
+             (
+                 "rope.dimension_sections",
+                 // A fourth axis no model here has, as llama.cpp's converters pad the list.

@@ -104,6 +104,7 @@ pub fn spec_of(
                         norm: models::RouterNorm::from_legacy_bool(e.weights_norm),
                         scale: 1.0,
                         hash: false,
+                        groups: None,
                     },
                     shared: None,
                 }),

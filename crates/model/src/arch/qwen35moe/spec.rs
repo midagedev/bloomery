@@ -277,6 +277,7 @@ pub(super) fn routed_at(
             norm: models::RouterNorm::SelectedSum,
             scale: 1.0,
             hash: false,
+            groups: None,
         },
         shared,
     }))

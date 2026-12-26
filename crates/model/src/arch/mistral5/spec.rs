@@ -298,6 +298,7 @@ pub fn spec_of(hp: &Hparams, chat: models::ChatSpec) -> Result<models::ModelSpec
                     norm: RouterNorm::SelectedSum,
                     scale: m.routed_scale,
                     hash: false,
+                    groups: None,
                 },
                 shared: Some(Shared {
                     ff: u("expert_shared_feed_forward_length", m.shared_ff)?,

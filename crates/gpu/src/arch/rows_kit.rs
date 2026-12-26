@@ -19,13 +19,13 @@ use std::sync::Arc;
 /// The kernels a pass of more than one row launches beyond the step's: the
 /// copy of a row-major K-quant output into token-major rows
 /// ([`TokenMajor`], the one owner of that copy).
-pub(crate) struct RowKernels {
+pub struct RowKernels {
     pub(crate) tm: TokenMajor,
 }
 
 impl RowKernels {
     /// Load the copy's module into `ctx`. Load-time only.
-    pub(crate) fn load(ctx: &Arc<CudaContext>) -> Result<RowKernels, GpuError> {
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<RowKernels, GpuError> {
         Ok(RowKernels {
             tm: TokenMajor::load(ctx)?,
         })
@@ -36,7 +36,7 @@ impl RowKernels {
 /// families' kernels, the row kernels and the stage a row-major site's
 /// columns land in before their copy, at least the widest stage any layer
 /// the pass runs needs.
-pub(crate) struct RowsKit<'a> {
+pub struct RowsKit<'a> {
     pub linear: &'a LinearKernels,
     pub rows: &'a RowKernels,
     pub stage: &'a mut DeviceBuffer<f32>,
@@ -45,7 +45,7 @@ pub(crate) struct RowsKit<'a> {
 /// The q8_1 forms of 2 to [`PASS_ROWS`] columns a pass of rows reads, at the
 /// width of each K-quant site of `sites`, beside the one-column forms
 /// [`Acts::new`] makes. Load-time only.
-pub(crate) fn add_row_forms<'s>(
+pub fn add_row_forms<'s>(
     stream: &CudaStream,
     acts: &mut Acts,
     sites: impl Iterator<Item = &'s Site>,

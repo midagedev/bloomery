@@ -3,7 +3,8 @@
 
 use crate::RefError;
 use crate::arch::prompt_tables::{self, Greedy, Top};
-use crate::ik::{Layout, RefManifest, RowKind, ref_ints, ref_tensor_of_in};
+use crate::arch::set_rows::{f32_row, int_row, number, numbers};
+use crate::ik::RefManifest;
 
 /// The last positions the final norm and the logits are dumped at.
 pub const LAST_ROWS: usize = 4;
@@ -101,46 +102,6 @@ pub struct GlmSet<'a> {
     pub positions: Vec<usize>,
 }
 
-/// The text after the tab of the manifest's `# <key>` line.
-fn line<'m>(man: &'m RefManifest, key: &str) -> Result<&'m str, RefError> {
-    let head = format!("# {key}\t");
-    man.header
-        .other
-        .iter()
-        .find_map(|l| l.strip_prefix(head.as_str()))
-        .ok_or_else(|| {
-            RefError::missing(
-                &man.dir,
-                format!("{}: no `# {key}` line", man.dir.display()),
-            )
-        })
-}
-
-/// The numbers of the `# <key>` line, split on tabs and commas.
-fn numbers(man: &RefManifest, key: &str) -> Result<Vec<usize>, RefError> {
-    let text = line(man, key)?;
-    text.split(['\t', ','])
-        .map(|v| {
-            v.parse().map_err(|_| {
-                RefError::malformed(
-                    man.dir.display(),
-                    format!("`# {key}` {text:?}: {v:?} is not a number"),
-                )
-            })
-        })
-        .collect()
-}
-
-fn number(man: &RefManifest, key: &str) -> Result<usize, RefError> {
-    match numbers(man, key)?.as_slice() {
-        &[v] => Ok(v),
-        v => Err(RefError::malformed(
-            man.dir.display(),
-            format!("`# {key}` holds {} numbers, want one", v.len()),
-        )),
-    }
-}
-
 impl<'a> GlmSet<'a> {
     /// The header of the set `man` and its `positions` row. Refused by name: a missing header line, a slot list that is not
     /// ascending or names a slot past the loop's, an indexer on a later walk, and positions other than
@@ -202,7 +163,7 @@ impl<'a> GlmSet<'a> {
             )));
         }
         set.positions = dumped_positions(tokens.len(), set.window, set.index_topk);
-        let got = set.int_row("positions", set.positions.len(), 1, "IN")?;
+        let got = int_row(set.man, "positions", set.positions.len(), 1, "IN")?;
         if got
             .iter()
             .map(|&p| i64::from(p))
@@ -216,38 +177,8 @@ impl<'a> GlmSet<'a> {
         Ok(set)
     }
 
-    /// An f32 row of `ne0` values in each of `ne1` rows, its file read and finite.
-    fn f32_row(&self, name: &str, ne0: usize, ne1: usize, op: &str) -> Result<Vec<f32>, RefError> {
-        let row = self.man.tensor(name, 0)?;
-        row.expect(name, "f32", [ne0 as u64, ne1 as u64, 1, 1], op)?;
-        ref_tensor_of_in(&self.man.dir, row)
-    }
-
-    /// The integers of an i32 row of `ne0` by `ne1`, from its `.i32` twin.
-    fn int_row(&self, name: &str, ne0: usize, ne1: usize, op: &str) -> Result<Vec<i32>, RefError> {
-        let row = self.man.tensor(name, 0)?;
-        row.expect(name, "i32", [ne0 as u64, ne1 as u64, 1, 1], op)?;
-        let v = ref_ints(self.man, name, 0, RowKind::Tensor, Layout::Flat)?;
-        if v.len() != ne0 * ne1 {
-            return Err(RefError::malformed(
-                self.man.dir.display(),
-                format!(
-                    "{name}: the integer twin holds {} values, the row {ne0} x {ne1}",
-                    v.len()
-                ),
-            ));
-        }
-        v.into_iter()
-            .map(|x| {
-                i32::try_from(x).map_err(|_| {
-                    RefError::malformed(self.man.dir.display(), format!("{name}: {x} is no i32"))
-                })
-            })
-            .collect()
-    }
-
     fn per_position(&self, name: &str, ne0: usize, op: &str) -> Result<Vec<f32>, RefError> {
-        self.f32_row(name, ne0, self.positions.len(), op)
+        f32_row(self.man, name, ne0, self.positions.len(), op)
     }
 
     /// The embedded rows at the dumped positions.
@@ -262,7 +193,8 @@ impl<'a> GlmSet<'a> {
 
     /// Walk `cycle`'s damp gate, one value a position of the whole prompt.
     pub fn loop_beta(&self, cycle: usize) -> Result<Vec<f32>, RefError> {
-        self.f32_row(
+        f32_row(
+            self.man,
             &format!("loop_beta-{cycle}"),
             self.tokens.len(),
             1,
@@ -279,7 +211,7 @@ impl<'a> GlmSet<'a> {
     /// ascending and at most `p`, the rest -1.
     fn lists(&self, name: &str) -> Result<Vec<Vec<u32>>, RefError> {
         let k = self.index_topk.min(self.tokens.len());
-        let flat = self.int_row(name, k, self.positions.len(), "TOP_K")?;
+        let flat = int_row(self.man, name, k, self.positions.len(), "TOP_K")?;
         flat.chunks(k)
             .zip(&self.positions)
             .map(|(row, &p)| {
@@ -304,7 +236,8 @@ impl<'a> GlmSet<'a> {
 
     /// Full layer `slot`'s score gap between its list's last row and the first left out, -1 where nothing is left out.
     pub fn margin(&self, slot: usize) -> Result<Vec<f32>, RefError> {
-        self.f32_row(
+        f32_row(
+            self.man,
             &format!("indexer_margin-{slot}"),
             self.positions.len(),
             1,
@@ -316,7 +249,7 @@ impl<'a> GlmSet<'a> {
     pub fn moe(&self, slot: usize) -> Result<(Vec<u32>, Vec<f32>), RefError> {
         let k = self.experts_per_token;
         let name = format!("ffn_moe_topk-{slot}");
-        let ids = self.int_row(&name, k, self.positions.len(), "ARGSORT")?;
+        let ids = int_row(self.man, &name, k, self.positions.len(), "ARGSORT")?;
         let bad = |w: &str| RefError::malformed(self.man.dir.display(), format!("{name}: {w}"));
         for row in ids.chunks(k) {
             let in_range = row
@@ -335,12 +268,24 @@ impl<'a> GlmSet<'a> {
 
     /// The final-normed rows of the last positions.
     pub fn result_norm(&self) -> Result<Vec<f32>, RefError> {
-        self.f32_row("result_norm", self.hidden, self.last_rows(), "RMS_NORM")
+        f32_row(
+            self.man,
+            "result_norm",
+            self.hidden,
+            self.last_rows(),
+            "RMS_NORM",
+        )
     }
 
     /// The logits of the last positions.
     pub fn result_output(&self) -> Result<Vec<f32>, RefError> {
-        self.f32_row("result_output", self.vocab, self.last_rows(), "MUL_MAT")
+        f32_row(
+            self.man,
+            "result_output",
+            self.vocab,
+            self.last_rows(),
+            "MUL_MAT",
+        )
     }
 
     fn last_rows(&self) -> usize {
@@ -349,7 +294,7 @@ impl<'a> GlmSet<'a> {
 
     /// The id the next-token layer embeds at each position.
     pub fn mtp_next(&self) -> Result<Vec<u32>, RefError> {
-        let v = self.int_row("mtp_next", self.tokens.len(), 1, "IN")?;
+        let v = int_row(self.man, "mtp_next", self.tokens.len(), 1, "IN")?;
         v.into_iter()
             .map(|i| {
                 u32::try_from(i).map_err(|_| {
@@ -369,7 +314,13 @@ impl<'a> GlmSet<'a> {
 
     /// The target head over [`Self::mtp_norm`] at the last positions.
     pub fn mtp_output(&self) -> Result<Vec<f32>, RefError> {
-        self.f32_row("mtp_output", self.vocab, self.last_rows(), "MUL_MAT")
+        f32_row(
+            self.man,
+            "mtp_output",
+            self.vocab,
+            self.last_rows(),
+            "MUL_MAT",
+        )
     }
 
     /// The next-token layer's list at each dumped position.
@@ -379,7 +330,7 @@ impl<'a> GlmSet<'a> {
 
     /// [`Self::margin`] of the next-token layer's list.
     pub fn mtp_margin(&self) -> Result<Vec<f32>, RefError> {
-        self.f32_row("mtp_margin", self.positions.len(), 1, "SUB")
+        f32_row(self.man, "mtp_margin", self.positions.len(), 1, "SUB")
     }
 
     /// The last position's top logits.

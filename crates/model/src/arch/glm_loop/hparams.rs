@@ -20,9 +20,9 @@ use gguf::Split;
 use super::names;
 use crate::arch::rules::ArchRules;
 use crate::arch::{
-    architecture_is, expert_counts, finite_positive, meta_arr, meta_bool, metadata, n_vocab,
-    nextn_layers, one_expert_group, optional_usize, per_layer_bool, plain_rope, positive, rules_of,
-    sigmoid_gating, tensors_agree, unread_keys_of,
+    architecture_is, expert_counts, finite_positive, known_keys, meta_arr, meta_bool, metadata,
+    n_vocab, nextn_layers, one_expert_group, optional_usize, per_layer_bool, plain_rope, positive,
+    rules_of, sigmoid_gating, tensors_agree, unread_keys_of,
 };
 use crate::placement::PlacementError;
 
@@ -224,7 +224,7 @@ impl Hparams {
                 "{word:?}; this reader reads {ARCH:?} and {ARCH_LLAMA_CPP:?} files"
             ))
         })?;
-        known_keys(split)?;
+        known_keys(split, READ)?;
         let rules = rules_of(split)?;
         let mut defaults = Vec::new();
         let blocks = positive(split, "block_count")?;
@@ -511,21 +511,6 @@ fn indexer(
         ));
     }
     Ok((full, heads, d))
-}
-
-/// A key under the file's architecture word that [`READ`] does not list is refused by name: what it
-/// would change in the model is unknown.
-fn known_keys(split: &Split) -> Result<(), PlacementError> {
-    let prefix = split.arch_key("");
-    let unread = unread_keys(split);
-    match unread.iter().find_map(|k| k.strip_prefix(&prefix)) {
-        None => Ok(()),
-        Some(key) => Err(metadata(
-            split,
-            key,
-            "is a key this reader does not know, so the file may describe another model",
-        )),
-    }
 }
 
 /// [`Hparams::index_rope_last`]: the key's word. llama.cpp's converter writes none and leaves the

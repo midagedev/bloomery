@@ -1,0 +1,11 @@
+--- a/crates/model/src/arch/ling33/rows.rs
++++ b/crates/model/src/arch/ling33/rows.rs
+@@ -95,7 +95,7 @@
+                 let r = at - fixed;
+                 fixed + r / 2 + (r % 2) * (rope / 2)
+             }
+-            Move::HeadToTail { head, rope } => (at + rope) % head,
++            Move::HeadToTail { .. } => at,
+         }
+     }
+ 

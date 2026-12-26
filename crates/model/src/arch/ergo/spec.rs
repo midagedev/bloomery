@@ -117,6 +117,7 @@ pub(super) fn spec_of(hp: &Hparams, chat: ChatSpec) -> Result<ModelSpec, Placeme
                     },
                     scale: hp.scale,
                     hash: false,
+                    groups: None,
                 },
                 shared: Some(Shared {
                     ff: spec_u32("expert_shared_feed_forward_length", hp.shared_ff)?,
@@ -264,6 +265,7 @@ mod tests {
                     norm: RouterNorm::SelectedSum,
                     scale: 2.828_427,
                     hash: false,
+                    groups: None,
                 }
             );
             assert_eq!(

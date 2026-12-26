@@ -295,6 +295,10 @@ pub enum Arch {
     /// a dense lead, then sigmoid-routed experts beside a shared one. Its program is
     /// `crates/gpu-glmloop`.
     GlmLoop,
+    /// Ling 3.3 Flash (`bailingmoe3`): Kimi delta layers whose decay and output gate are full-rank
+    /// projections, every eighth layer a latent attention over the pools its indexer keeps, a dense
+    /// lead, then a group-limited sigmoid router beside a shared expert. No program runs it yet.
+    Ling33,
 }
 
 impl Arch {
@@ -335,6 +339,7 @@ impl Arch {
             Arch::NemotronDecision => "mistral3",
             Arch::Mistral5 => "mistral5",
             Arch::GlmLoop => "glm_loop",
+            Arch::Ling33 => "bailingmoe3",
         }
     }
 }
@@ -617,8 +622,8 @@ pub struct Latent {
     pub cache: Source<()>,
     /// The gate on the heads' outputs before the output projection; [`OutGate::Proj`] is a
     /// projection of the layer input of its own (`attn_gate`); [`OutGate::QLatent`] reads the
-    /// normed query latent instead. [`OutGate::Packed`] and [`OutGate::ProjHead`] are not a
-    /// latent layer's.
+    /// normed query latent instead; [`OutGate::ProjHead`] is a projection of the layer input with
+    /// one value a head. [`OutGate::Packed`] is not a latent layer's.
     pub out_gate: OutGate,
     pub out: LatentOut,
     /// The raw positions attended; `None`: every position.
@@ -757,6 +762,15 @@ pub enum PoolRule {
     /// trailing dims, the heads' rectified scores weighed by a learned projection of the layer
     /// input. The query's own pool is kept inside the top-k whatever it scores.
     Gated { key_eps: f32, rope: Rope },
+    /// The pool's key a softmax-weighted sum of its members' projected keys, the members' scores a
+    /// second projection of the layer input plus a position table, a channel each on its own; then a
+    /// LayerNorm with a gain and a bias at `key_eps`, then `rope` at the pool's first position, which
+    /// turns `rope.dims` values of each index head (the file's first; a body whose kernels turn a
+    /// head's last moves the file's rows at load). The query is turned by the same rope at its own
+    /// position, the heads' rectified scores weighed by a learned projection of the layer input.
+    /// Whole pools alone compete, `top_k / pool` of them; the query's own unfinished pool is read
+    /// beside them, outside the budget.
+    GatedLayerNorm { key_eps: f32, rope: Rope },
 }
 
 /// Where a layer's index keys come from.
@@ -824,6 +838,9 @@ pub enum DeltaKind {
     /// by `sigmoid(ssm_g x)`. The write gate is `sigmoid(ssm_beta x)`, unscaled. `gate` is how
     /// the decay is made.
     KdaFullGate { gate: KdaGate },
+    /// [`DeltaKind::KdaFullGate`] whose decay is one full-width projection too (Ling 3.3's
+    /// `no_kda_lora`): neither the decay nor the output gate goes through a low-rank pair.
+    KdaFullRank { gate: KdaGate },
     /// Gated DeltaProduct (Mistral 5): `steps` delta-rule updates a token, each with its own key,
     /// value and write strength, under one per-head decay `-exp(A_log)·softplus(x + dt_bias)`; a
     /// conv per q, k and v; the heads' output RMS-normed per head and gated by `silu(z)`.
@@ -982,6 +999,19 @@ pub struct Router {
     pub scale: f32,
     /// The experts come from a token table (`ffn_gate_tid2eid`).
     pub hash: bool,
+    /// The choice is limited to the best groups of experts; `None` ranks all of them.
+    pub groups: Option<RouterGroups>,
+}
+
+/// A group-limited choice (DeepSeek-V3's `group_limited_topk`): the experts are `count` equal runs
+/// of ids, a group scores the sum of its two best selection values, and the kept experts come from
+/// the `used` best groups alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouterGroups {
+    /// `expert_group_count`.
+    pub count: u16,
+    /// `expert_group_used_count`.
+    pub used: u16,
 }
 
 /// The normalization of the selected, unbiased router scores before scaling.

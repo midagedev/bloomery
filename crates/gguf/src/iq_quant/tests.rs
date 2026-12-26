@@ -1,22 +1,24 @@
 use super::{
-    GridTables, IqKind, IqQuantError, KMAP_SIZE, QK, STATUS_NAN, imatrix_weights, quantize_row,
-    stable_order,
+    GridTables, IqKind, IqQuantError, KMAP_SIZE, KMAP_SIZE_IQ3, QK, STATUS_NAN, SUB,
+    imatrix_weights, quantize_row, stable_order,
 };
 use crate::quant::{GgmlType, dequant_row};
 
 /// ggml's neighbour list of off-grid code word `i`, built the way
 /// `iq2xs_init_impl` builds it: every grid point's (distance, index) pair
 /// sorted, then the points up to the `nwant`-th distinct distance.
-fn naive_list(t: &GridTables, nwant: usize, i: usize) -> Vec<u32> {
+/// `coords` codes of `bits` bits a word.
+fn naive_list(t: &GridTables, (coords, bits): (usize, usize), nwant: usize, i: usize) -> Vec<u32> {
+    let mask = (1usize << bits) - 1;
     let mut d: Vec<(i32, usize)> = t
         .codes
         .iter()
         .enumerate()
         .map(|(j, &c)| {
-            let d2 = (0..8)
+            let d2 = (0..coords)
                 .map(|k| {
-                    let p = 2 * ((i >> (2 * k)) & 3) as i32 + 1;
-                    let g = 2 * ((c >> (2 * k)) & 3) as i32 + 1;
+                    let p = 2 * ((i >> (bits * k)) & mask) as i32 + 1;
+                    let g = 2 * ((c as usize >> (bits * k)) & mask) as i32 + 1;
                     (g - p) * (g - p)
                 })
                 .sum();
@@ -42,21 +44,23 @@ fn naive_list(t: &GridTables, nwant: usize, i: usize) -> Vec<u32> {
 
 #[test]
 fn tables_are_ggml_init() {
-    for (kind, nwant, first) in [
-        (IqKind::Iq2Xxs, 2, [0u32, 2, 5, 8, 10, 17, 20, 32]),
-        (IqKind::Iq1S, 3, [0u32, 2, 5, 8, 10, 17, 21, 32]),
+    let (eights, fours) = (((8, 2), KMAP_SIZE), ((4, 3), KMAP_SIZE_IQ3));
+    for (kind, (point, words), nwant, first) in [
+        (IqKind::Iq2Xxs, eights, 2, [0u32, 2, 5, 8, 10, 17, 20, 32]),
+        (IqKind::Iq1S, eights, 3, [0u32, 2, 5, 8, 10, 17, 21, 32]),
+        (IqKind::Iq3Xxs, fours, 2, [0u32, 2, 4, 9, 11, 15, 16, 18]),
     ] {
         let t = GridTables::new(kind);
         assert_eq!(t.codes.len(), kind.grid_size());
         assert_eq!(&t.codes[..8], &first, "{kind:?}: kgrid's first codes");
-        assert_eq!(t.map.len(), KMAP_SIZE);
+        assert_eq!(t.map.len(), words);
         // Every grid point maps to itself; every other word to a list that
         // is the naive sort's.
         for (g, &c) in t.codes.iter().enumerate() {
             assert_eq!(t.map[c as usize], g as i32);
         }
         let mut checked = 0;
-        for i in (0..KMAP_SIZE).step_by(if kind == IqKind::Iq1S { 7 } else { 1 }) {
+        for i in (0..words).step_by(if kind == IqKind::Iq1S { 7 } else { 1 }) {
             let m = t.map[i];
             if m >= 0 {
                 continue;
@@ -65,7 +69,7 @@ fn tables_are_ggml_init() {
             let n = t.neighbours[start] as usize;
             assert_eq!(
                 &t.neighbours[start + 1..=start + n],
-                naive_list(&t, nwant, i).as_slice(),
+                naive_list(&t, point, nwant, i).as_slice(),
                 "{kind:?}: word {i}"
             );
             checked += 1;
@@ -114,6 +118,7 @@ fn rows_quantize_and_read_back() {
     for (kind, ty, floor) in [
         (IqKind::Iq2Xxs, GgmlType::IQ2_XXS, 0.8),
         (IqKind::Iq1S, GgmlType::IQ1_S, 0.6),
+        (IqKind::Iq3Xxs, GgmlType::IQ3_XXS, 0.9),
     ] {
         let t = GridTables::new(kind);
         let n = 4 * QK;
@@ -132,6 +137,63 @@ fn rows_quantize_and_read_back() {
         let ny: f64 = y.iter().map(|a| f64::from(*a).powi(2)).sum();
         let cos = dot / (nx.sqrt() * ny.sqrt());
         assert!(cos > floor, "{kind:?}: cosine {cos}");
+    }
+}
+
+/// Values of many mantissa bits, with the sub-blocks ggml treats apart (all zero, under
+/// `GROUP_MAX_EPS_IQ3_XXS`) and whole zero super-blocks, and importance that is zero at places.
+fn wide(n: usize, seed: u32) -> (Vec<f32>, Vec<f32>) {
+    let mut s = seed;
+    let mut next = move || {
+        s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        s >> 8
+    };
+    let x: Vec<f32> = (0..n)
+        .map(|i| {
+            let v = ((next() & 0xffff) as i32 - 32_768) as f32 / 1_048_576.0;
+            match (i / SUB % 11, i / QK % 13) {
+                (3, _) => 0.0,
+                (7, _) => v * 1e-7,
+                (_, 5) => 0.0,
+                _ => v * v * v * 1000.0 + v,
+            }
+        })
+        .collect();
+    let w: Vec<f32> = (0..n)
+        .map(|_| {
+            let r = next();
+            if r % 17 == 0 {
+                0.0
+            } else {
+                (r % 4096) as f32 / 512.0
+            }
+        })
+        .collect();
+    (x, w)
+}
+
+/// IQ3_XXS's bytes are ggml's: FNV-1a 64 of 320 super-blocks of [`row`] and of [`wide`], against
+/// `ggml_quantize_chunk` of llama.cpp's Ling 3.3 branch (360f850, `libggml-base` built for baseline
+/// x86-64), measured 2026-12-26.
+#[test]
+fn iq3_xxs_rows_are_ggml_s_bytes() {
+    let n = 320 * QK;
+    let t = GridTables::new(IqKind::Iq3Xxs);
+    for (what, (x, w), want) in [
+        ("ties", row(n, 7), "cf8d6dc6bf97d76b"),
+        ("wide", wide(n, 11), "afc5752473a018b1"),
+    ] {
+        let q = quantize_row(IqKind::Iq3Xxs, &x, &w, t.view()).unwrap();
+        assert_eq!(q.len(), 320 * 98);
+        let h = q.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        assert_eq!(
+            format!("{h:016x}"),
+            want,
+            "{what}: first bytes {:02x?}",
+            &q[..8]
+        );
     }
 }
 

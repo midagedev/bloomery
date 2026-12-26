@@ -143,6 +143,7 @@ mod tests {
                 shared_width: expert_ff,
                 weights_scale: 3.0,
                 weights_norm: true,
+                groups: None,
             },
             latent: 2048,
             situ: Situ {
