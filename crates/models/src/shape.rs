@@ -1299,7 +1299,12 @@ mod tests {
             assert!(router_row_is(r, rule, false, (8, 8)));
             assert!(!router_row_is(r, rules::BIASED_SIGMOID, false, (8, 8)));
             let plain = select_router(moe(rules::BIASED_SIGMOID, experts, 8)).unwrap_err();
-            assert!(matches!(plain.why, Refusal::RouterWidth { .. }), "{plain}");
+            // PIN(2026-12-26): without the groups the rule has a row at 512 (Nemotron 3.5 Super's,
+            // top 22), so top 8 is refused there by its pick range; at 64 it has no row.
+            match experts {
+                512 => assert_eq!(plain.why, Refusal::TopK { min: 22, max: 22 }, "{plain}"),
+                _ => assert!(matches!(plain.why, Refusal::RouterWidth { .. }), "{plain}"),
+            }
             let other = RouterRule {
                 groups: Some(RouterGroups { count: 8, used: 5 }),
                 ..rule
