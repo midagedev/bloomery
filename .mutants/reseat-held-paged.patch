@@ -1,0 +1,12 @@
+# gate_swap: s7 after goes red (a held pick sends a victim whose bytes are on the drive alone)
+--- a/crates/gpu/src/host/swap.rs
++++ b/crates/gpu/src/host/swap.rs
+@@ -5271,7 +5271,7 @@
+                 continue;
+             }
+             if victims == Victims::Held {
+-                if !source.host_resident(layer, f.evict)? {
++                if !(source.paged(layer, f.evict) || source.host_resident(layer, f.evict)?) {
+                     kept.push(f.evict);
+                 }
+                 continue;

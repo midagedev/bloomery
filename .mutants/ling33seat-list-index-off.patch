@@ -1,0 +1,15 @@
+# ling33seat mutant list-index-off
+# clause: the Ling 3.3 renders (crates/jinja, fixtures/ling33-renders.json)
+# site: crates/jinja/src/lib.rs: list.index is one short, so tool results stand in another call's order
+# expected red: a case with two or more results differs from the publisher's render
+--- a/crates/jinja/src/lib.rs
++++ b/crates/jinja/src/lib.rs
+@@ -2729,7 +2729,7 @@
+                 Value::from(items.iter().filter(|item| json_eq(item, given)).count())
+             } else {
+                 match items.iter().position(|item| json_eq(item, given)) {
+-                    Some(at) => Value::from(at),
++                    Some(at) => Value::from(at.saturating_sub(1)),
+                     None => return err(format!("index(): {given} is not in the list")),
+                 }
+             })

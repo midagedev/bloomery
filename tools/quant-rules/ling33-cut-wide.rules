@@ -1,0 +1,10 @@
+ffn_(gate|up)_exps\.weight$=q5_k
+ffn_down_exps\.weight$=q6_k
+ffn_(gate|up|down)(_shexp)?\.weight$=q8_0
+(^|\.)attn_gate\.weight$=bf16
+(^|\.)attn_k_b\.weight$=q8_0
+(^|\.)attn_v_b\.weight$=q8_0
+(^|\.)output\.weight$=bf16
+(^|\.)ssm_beta\.weight$=bf16
+(^|\.)token_embd\.weight$=bf16
+\.weight$=fp8_b128

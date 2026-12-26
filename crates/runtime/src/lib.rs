@@ -41,6 +41,7 @@ pub mod prompt;
 pub mod qsa;
 pub mod reach;
 mod recall;
+pub mod reseat;
 pub mod routedial;
 pub mod savemap;
 pub mod sched;

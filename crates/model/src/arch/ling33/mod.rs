@@ -7,7 +7,8 @@
 //!
 //! The file's keys (`hparams`), every tensor's role (`roles`), the tensor names a step reads
 //! (`names`), what a load moves in a tensor's rows (`rows`), the typed description (`spec`), the
-//! by-position buffers the plan sizes (`place`), the media tokens a text program refuses (`media`)
+//! by-position buffers the plan sizes (`place`), the block draft that ships beside it (`dspark`), a prompt call's card buffers and its expert stream's
+//! (`batch`, `stream`), the host tier's view of a routed layer (`host`), the media tokens a text program refuses (`media`)
 //! and the cut the gates open (`fixture`).
 //!
 //! The file is in llama.cpp's form alone: `conversion/bailingmoe3.py` and
@@ -16,7 +17,10 @@
 
 pub use gguf::arch::bailingmoe3::ARCH;
 
+pub mod batch;
+pub mod dspark;
 pub mod fixture;
+pub mod host;
 pub mod hparams;
 pub mod media;
 pub mod names;
@@ -24,3 +28,4 @@ pub mod place;
 pub mod roles;
 pub mod rows;
 pub mod spec;
+pub mod stream;

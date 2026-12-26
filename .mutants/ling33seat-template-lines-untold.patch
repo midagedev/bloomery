@@ -1,0 +1,15 @@
+# ling33seat mutant template-lines-untold
+# clause: the_template_names_the_lined_spelling (crates/serve/tests/ling33.rs)
+# site: crates/serve/src/glmxml.rs: a render's lines are not read, so Ling's template is served as GLM's compact spelling
+# expected red: left: KvMarkup(Glm), right: KvMarkup(GlmLines)
+--- a/crates/serve/src/glmxml.rs
++++ b/crates/serve/src/glmxml.rs
+@@ -281,7 +281,7 @@
+     #[must_use]
+     pub fn shown_by(self, rendered: &str, name: &str, key: &str, value: &str) -> KvSpelling {
+         KvSpelling::of_rendered(rendered, name, key, value)
+-            .filter(|s| s.markers().openers() == self.markers().openers())
++            .filter(|_| false)
+             .unwrap_or(self)
+     }
+ 

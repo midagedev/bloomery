@@ -1,0 +1,13 @@
+# ling33seat mutant short-point-first-rows
+# clause: gate-gpu-lib: hw_a_windowed_state_goes_and_comes_back (plane 0 cut to 2)
+--- a/crates/gpu/src/checkpoint/saved/window.rs	2026-12-26 16:08:32
++++ b/crates/gpu/src/checkpoint/saved/window.rs	2026-12-26 16:08:32
+@@ -65,7 +65,7 @@
+ fn held(win: &RingWindow, at: u32) -> impl Iterator<Item = std::ops::Range<usize>> {
+     let (row, keep) = (win.head, win.keep());
+     let n = keep.min(at as usize) * row;
+-    (1..=win.n_kv).map(move |h| h * keep * row - n..h * keep * row)
++    (0..win.n_kv).map(move |h| h * keep * row..h * keep * row + n)
+ }
+ 
+ fn window(ckpt: &Checkpoints) -> Result<RingWindow, GpuError> {

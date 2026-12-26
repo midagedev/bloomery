@@ -10,11 +10,14 @@
 //! test holds them: each tap against the target's layer applications
 //! ([`DsparkShape::tap_rows`]), the target's output matrix as the head reads it
 //! ([`BaseHead::plan`]) and the fold of a recurrent head whose correction runs
-//! through that matrix ([`DsparkShape::fold`]).
+//! through that matrix ([`DsparkShape::fold`]). So is a confidence head read on the host
+//! ([`confidence`]).
 
 use std::fmt;
 
 use models::Visit;
+
+pub mod confidence;
 
 /// What a DSpark draft file says about its geometry.
 #[derive(Clone, Debug, PartialEq, Eq)]

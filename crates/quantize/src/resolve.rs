@@ -104,6 +104,16 @@ pub const ARCHS: &[(&str, &str)] = &[
          the standard logic. `attn_k_b`, whose rows hold no whole super-block, and `attn_v_b` have \
          rows of [`ARCH_TYPED`]",
     ),
+    (
+        "dflash",
+        "a block draft of routed experts (Ling 3.3's: the word is every block draft's, and one with no \
+         `expert_count` is refused by that key). No branch of `llama-quant.cpp` names it, and none needs \
+         one: every norm fails by the norm rule, `ffn_gate_inp.weight` by the gate rule, \
+         `exp_probs_b.bias` and `conf_proj.bias` by the `weight` ending, and `conf_proj.weight` is one row, \
+         which it never quantizes. Its matrices are read as Q8_0 rows alone, whatever the file type, and \
+         have rows of [`ARCH_TYPED`]; the expert stacks take the standard logic; the Markov tables stay as \
+         converted ([`ARCH_KEPT`])",
+    ),
 ];
 
 /// The tensors of one architecture whose type does not follow the file type, by their name's ending, the
@@ -121,6 +131,15 @@ const ARCH_TYPED: &[(&str, &str, GgmlType, &[GgmlType])] = &[
     ("hy_v4_flash", ".attn_v_b.weight", GgmlType::Q8_0, &[]),
     ("bailingmoe3", ".attn_k_b.weight", GgmlType::Q8_0, &[]),
     ("bailingmoe3", ".attn_v_b.weight", GgmlType::Q8_0, KQUANTS),
+    ("dflash", ".attn_q_a.weight", GgmlType::Q8_0, &[]),
+    ("dflash", ".attn_q_b.weight", GgmlType::Q8_0, &[]),
+    ("dflash", ".attn_kv_a_mqa.weight", GgmlType::Q8_0, &[]),
+    ("dflash", ".attn_k_b.weight", GgmlType::Q8_0, &[]),
+    ("dflash", ".attn_v_b.weight", GgmlType::Q8_0, &[]),
+    ("dflash", ".attn_gate.weight", GgmlType::Q8_0, &[]),
+    ("dflash", ".attn_output.weight", GgmlType::Q8_0, &[]),
+    ("dflash", "_shexp.weight", GgmlType::Q8_0, &[]),
+    ("dflash", "fc.weight", GgmlType::Q8_0, &[]),
 ];
 
 /// The K-quants a dense site reads (`gguf::arch::bailingmoe3`).
@@ -183,6 +202,8 @@ const ARCH_KEPT: &[(&str, &[Kept])] = &[
     ),
     // The whole indexer, projections and compressor: it picks the rows a layer attends.
     ("bailingmoe3", &[Kept::Fragment("indexer")]),
+    // The previous id's table and the correction's, which the draft's loop reads as BF16 pairs.
+    ("dflash", &[Kept::Fragment("markov_w")]),
 ];
 
 /// One row keyed to an architecture: a fragment the tensor's name holds, or the tensor's whole name.
@@ -682,7 +703,7 @@ pub fn resolve(
         {
             let also: String = also.iter().map(|ty| format!(", {ty:?}")).collect();
             return Err(Error::refused(format!(
-                "{}: a rule types it {ty:?}, and the body of a {} set reads that per-head latent matrix in {own:?}{also} \
+                "{}: a rule types it {ty:?}, and the body of a {} set reads that matrix in {own:?}{also} \
                  and no other type: a set written with another is refused at its load",
                 t.name, m.arch
             )));

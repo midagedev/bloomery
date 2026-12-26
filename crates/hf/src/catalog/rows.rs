@@ -595,4 +595,21 @@ pub(super) static MODELS: &[Model] = &[
             },
         }],
     },
+    Model {
+        name: "ling-3.3-flash",
+        aliases: &["ling33"],
+        seat: "ling33",
+        arch: "bailingmoe3",
+        rows: &[Row {
+            variant: "IQ2_XXS-Q3_K",
+            kind: Kind::Gguf,
+            repo: "midagedev/Ling-3.3-flash-GGUF",
+            revision: "27f7524a844dd541a0cc7776cc3ec71147bb968f",
+            format: Format::Gguf2,
+            bytes: Some(183_178_957_184),
+            status: Status::Verified {
+                evidence: "docs/models.md names this file and docs/numbers.md has its speed rows on one RTX 5090; the revision is the maintainers' upload and the size is the sum of the 12 shards it holds",
+            },
+        }],
+    },
 ];

@@ -90,6 +90,20 @@ where
     /// Whether the draft holds every position the target ran before `pos`.
     fn follows(&self, pos: u32) -> bool;
 
+    /// Whether the draft proposes at `pos`: it follows there and holds every row a block reads.
+    #[allow(
+        dead_code,
+        reason = "the hybrid seat's block draft reads it; a binary that includes this file and serves no such seat reads it nowhere"
+    )]
+    fn proposes(&self, pos: u32) -> bool;
+
+    /// The context rows the draft's next block reads where it stands.
+    #[allow(
+        dead_code,
+        reason = "the hybrid seat's block draft reports it; a binary that includes this file and serves no such seat reads it nowhere"
+    )]
+    fn context_rows(&self) -> usize;
+
     /// The device bytes the draft's load took on its card.
     fn resident_bytes(&self) -> usize;
 
@@ -145,6 +159,14 @@ where
 
     fn follows(&self, pos: u32) -> bool {
         CardDspark::<L>::follows(self, pos)
+    }
+
+    fn proposes(&self, pos: u32) -> bool {
+        CardDspark::<L>::proposes(self, pos)
+    }
+
+    fn context_rows(&self) -> usize {
+        CardDspark::<L>::context_rows(self)
     }
 
     fn resident_bytes(&self) -> usize {

@@ -1,0 +1,12 @@
+# gate_ling33_dspark cut: prompt_taps_are_plain goes red in rows_whole at P=1100 (each segment of the call hands over a window of its own)
+--- a/crates/gpu-ling33/src/draft/features.rs
++++ b/crates/gpu-ling33/src/draft/features.rs
+@@ -67,7 +67,7 @@
+     marked_call(m, ids, |m, seg| {
+         left = left.saturating_sub(seg.len());
+         // The positions of this segment inside the call's window: those the later segments leave of it.
+-        let window = window.saturating_sub(left);
++        let window = window.min(seg.len());
+         let next = m.run_rows(seg.len(), WHAT, |gpu, w, body, head, at| {
+             let rows = FeatureRows {
+                 window,

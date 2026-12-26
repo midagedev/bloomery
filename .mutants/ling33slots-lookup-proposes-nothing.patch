@@ -1,0 +1,12 @@
+# just gate-gpu-ling33-dspark: lookup_is_plain goes red
+--- a/crates/runtime/src/lookup.rs
++++ b/crates/runtime/src/lookup.rs
+@@ -142,7 +142,7 @@
+     }
+ 
+     fn propose(&mut self, _t: &mut T, _last: u32, out: &mut [u32]) -> Result<usize, T::Error> {
+-        Ok(match Lookup::propose(self) {
++        Ok(match Lookup::propose(self).filter(|_| false) {
+             Some(d) => {
+                 out[0] = d;
+                 1

@@ -634,6 +634,9 @@ const ENVELOPE: &str = "the message envelope's token names; each is an added tok
 const SAMPLING: &str = "a default of HF's generate; serving samples by each request, and no \
     prompt's ids or logits depend on it";
 
+const SAMPLED: &str = "the default a request that names none samples by, which a written file carries \
+    (`crate::generation`); no prompt's ids or logits depend on it";
+
 /// `generation_config.json`.
 const GENERATION: &Fields = &[
     ("bos_token_id", Read),
@@ -655,10 +658,10 @@ const GENERATION: &Fields = &[
              no prompt's ids or logits depend on it",
         ),
     ),
-    ("do_sample", Ignore(Type::Bool, SAMPLING)),
-    ("temperature", Ignore(Type::Number, SAMPLING)),
-    ("top_k", Ignore(Type::Number, SAMPLING)),
-    ("top_p", Ignore(Type::Number, SAMPLING)),
+    ("do_sample", Ignore(Type::Bool, SAMPLED)),
+    ("temperature", Ignore(Type::Number, SAMPLED)),
+    ("top_k", Ignore(Type::Number, SAMPLED)),
+    ("top_p", Ignore(Type::Number, SAMPLED)),
     ("repetition_penalty", Ignore(Type::Number, SAMPLING)),
     (
         "transformers_version",

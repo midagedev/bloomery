@@ -1,0 +1,15 @@
+# ling33seat mutant checkpoints-uncounted
+# clause: a_plan_counts_the_checkpoints_its_body_pins (crates/model, arch/place_hybrid.rs)
+# site: crates/model/src/arch/place_hybrid.rs: the plan leaves out the host bytes the body's checkpoints pin at the load
+# expected red: 5 bytes where 7 x 282,834,432 + 5 are wanted; on a card, every load of the family is refused by checkpoints_counted (crates/app/src/arch/ling33/mod.rs)
+--- a/crates/model/src/arch/place_hybrid.rs
++++ b/crates/model/src/arch/place_hybrid.rs
+@@ -1055,7 +1055,7 @@
+         let points = self
+             .checkpoints
+             .map_or(Ok(0), |c| c.bytes(ctx_max, slots))?;
+-        let held = self.prompt_host.saturating_add(points);
++        let held = self.prompt_host.saturating_add(points.min(0));
+         if held > 0 {
+             plan.host_prompt_at_load(held);
+         }

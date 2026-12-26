@@ -2,13 +2,16 @@
 """The pins of a vocabulary gate: Hugging Face's ids of every case of a case file, in the format
 crates/tokenizer/tests/common/pins.rs reads.
 
-    hf-pins.py <folder> <cases.txt> <name of the vocabulary> > <pins.tsv>
+    hf-pins.py <folder> <cases.txt|renders.json> <name of the vocabulary> > <pins.tsv>
 
 <folder> holds the model's own tokenizer.json, which the `tokenizers` package runs. A case is a line of <cases.txt>
 (`#` lines and empty ones are none), its escapes \\n \\t \\r \\\\ \\xHH \\uHHHH \\UHHHHHHHH decoded to codepoints. The third
 column is the same file with its special added tokens emptied: an added token that is not special is matched in
 either mode, as llama.cpp's user-defined tokens are. The package numbers the added tokens left in that file anew, so
 its ids are read back through the tokens they name.
+
+A <renders.json> is a chat template's reference renders (crates/jinja/tests/fixtures/render_*.py): its cases are the
+prompts it holds, in order, so the ids of a chat prompt are pinned beside its text.
 """
 
 import json
@@ -23,6 +26,15 @@ NAMED = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
 
 def decode(line):
     return ESC.sub(lambda m: NAMED.get(m[1]) or chr(int(m[1][1:], 16)), line)
+
+
+def texts(path):
+    """The cases of `path`, in order."""
+    with open(path, encoding="utf-8", newline="\n") as f:
+        if path.endswith(".json"):
+            return [case["prompt"] for case in json.load(f)["cases"] if "prompt" in case]
+        lines = (line.rstrip("\n") for line in f)
+        return [decode(line) for line in lines if line and not line.startswith("#")]
 
 
 def main():
@@ -46,11 +58,7 @@ def main():
     )
     print("# columns\ttext bytes in hex, ids (special tokens parsed), ids (--no-parse-special)")
     rows = 0
-    for line in open(cases, encoding="utf-8", newline="\n"):
-        line = line.rstrip("\n")
-        if not line or line.startswith("#"):
-            continue
-        text = decode(line)
+    for text in texts(cases):
         ids = [
             " ".join(str(parsed.token_to_id(t)) for t in tok.encode(text, add_special_tokens=False).tokens)
             for tok in (parsed, plain)

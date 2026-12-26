@@ -1,0 +1,15 @@
+# ling33seat mutant reset-gives-nothing-back
+# clause: a_long_prompt_outgrows_the_floor (gate_ling33_serve)
+# site: crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs: a reset leaves the cache's pages where the long prompt grew them
+# expected red: the rooms after the short prompt are not back at the floor and the experts filled again are 0 bytes
+--- a/crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs
++++ b/crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs
+@@ -148,7 +148,7 @@
+     const KV_QUANT: bool = true;
+     const KV_UNSET: KvPair = LATENT_KV;
+     /// A long chat takes the experts a long prompt borrows, so the next chat starts with them again.
+-    const GIVES_BACK: bool = true;
++    const GIVES_BACK: bool = false;
+     /// Up to four slots' rows a pass ([`bloomery_gpu_ling33::slots`]).
+     const ONE_PASS: bool = true;
+ 

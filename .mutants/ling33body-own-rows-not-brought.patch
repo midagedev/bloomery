@@ -1,0 +1,16 @@
+# ling33body mutant own-rows-not-brought
+# clause: gate_ling33_e2e: `rooms_read_alike` kv_host=All, by the rows and logits of the walks of several units (`parted`'s last)
+# site: crates/gpu-ling33/src/mix.rs: a walk's later units read a copy without the rows they wrote
+--- a/crates/gpu-ling33/src/mix.rs
++++ b/crates/gpu-ling33/src/mix.rs
+@@ -310,7 +310,9 @@
+         if !stage.holds(l) && !stage_pays(cache, at + rows, rows * listed) {
+             return Ok(None);
+         }
+-        stage.bring(l, cache, end, 0..0)?;
++        if !stage.holds(l) {
++            stage.bring(l, cache, end, 0..0)?;
++        }
+         Ok(Some(stage))
+     }
+ }

@@ -119,6 +119,7 @@ pub mod page_hint;
 pub mod placed;
 pub mod prompt_stream;
 pub mod rank;
+pub mod reseat;
 pub mod residency;
 pub mod route_trace;
 pub mod run;
@@ -1444,20 +1445,21 @@ impl<H: HostExperts> HostTier<H> {
     }
 
     /// The open call's pick at layer `layer` behind the call's last row, from the
-    /// rows `counts` counts: [`HostTier::call_pick`], but that only the victims
-    /// one of those rows reached must be served from resident pages, each
-    /// for its own flip ([`swap::Victims::Reached`]).
+    /// rows `counts` counts: [`HostTier::call_pick`], but that a victim the host
+    /// does not serve from resident pages costs its own flip alone, by `victims`
+    /// ([`swap::Victims::Reached`], [`swap::Victims::Held`]).
     pub fn call_pick_after(
         &mut self,
         stream: &CudaStream,
         layer: usize,
         counts: &[u32],
+        victims: swap::Victims,
     ) -> Result<swap::CallPick, GpuError> {
         let m = self.swap.as_mut().ok_or(GpuError::state(
             "HostTier::call_pick_after",
             "a residency machine (HostTier::start_swap)",
         ))?;
-        let asked = (usize::MAX, swap::Victims::Reached);
+        let asked = (usize::MAX, victims);
         m.call_pick(stream, &mut self.slots, layer, counts, asked)
     }
 
@@ -1721,6 +1723,15 @@ impl<H: HostExperts> HostTier<H> {
     /// machine.
     pub fn call_history(&mut self, start: u32) -> bool {
         self.swap.as_mut().is_some_and(|m| m.call_history(start))
+    }
+
+    /// Take the decode heat as it stands for the pick behind a call
+    /// ([`swap::SwapMachine::keep_prior`]), for a body whose calls at position 0
+    /// keep it. Nothing without a machine.
+    pub fn keep_prior(&mut self) {
+        if let Some(m) = self.swap.as_mut() {
+            m.keep_prior();
+        }
     }
 
     /// End the open call ([`swap::SwapMachine::end_call`]), its placement

@@ -1,0 +1,13 @@
+# ling33body mutant room-of-the-context
+# clause: gate_ling33_e2e: `rooms_read_alike`, by the bytes of the rooms at one position
+# site: crates/gpu-ling33/src/prefill.rs: a call maps the rooms of the whole context
+--- a/crates/gpu-ling33/src/prefill.rs
++++ b/crates/gpu-ling33/src/prefill.rs
+@@ -158,6 +158,7 @@
+     body.fence(to)?;
+     // A session's call is fitted already ([`prompt_call`]). Ahead of the batch, which borrows experts'
+     // slots the residency machine then frees no page of.
++    body.fit(0, body.ctx)?;
+     body.fit(at as usize, ids.len())?;
+     if let Some(stage) = &mut body.stage {
+         stage.close();

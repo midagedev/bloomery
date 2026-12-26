@@ -597,6 +597,8 @@ mod gate {
         dropped_on: Arc<Mutex<Option<String>>>,
         stuck: Vec<(usize, u32)>,
         evicted: Vec<(usize, u32)>,
+        /// Experts the source says the NVMe tier pages.
+        paged: Vec<(usize, u32)>,
         slow: Vec<(usize, u32)>,
         fail_source: Option<(usize, u32)>,
         panic_source: Option<(usize, u32)>,
@@ -1091,6 +1093,10 @@ mod gate {
 
         fn host_resident(&self, layer: usize, id: u32) -> Result<bool, GpuError> {
             Ok(self.resident[li(layer) * E + id as usize].load(Ordering::Acquire))
+        }
+
+        fn paged(&self, layer: usize, id: u32) -> bool {
+            self.faults.paged.contains(&(layer, id))
         }
 
         fn release_host(&self, layer: usize, id: u32) -> Result<u64, GpuError> {
@@ -5092,6 +5098,44 @@ mod gate {
         Ok(ok)
     }
 
+    /// The host's experts hotter than all of layer 2's pool in [`s7_after`], and
+    /// that pool: the card's experts bar the pinned.
+    const AFTER_HOT: Range<u32> = 20..27;
+    const AFTER_LIVE: Range<u32> = PINNED as u32..(N_L[0] - 1) as u32;
+
+    /// [`s7_after`]'s held pick over a pool the NVMe tier pages, no slot of its
+    /// arena filled: whether every flip is dropped and the map stays. Such a
+    /// victim's bytes are on the drive alone.
+    fn held_paged(gpu: &Gpu) -> Result<bool, GateError> {
+        let l2 = LAYERS.start;
+        let faults = Faults {
+            stuck: layer2(AFTER_LIVE),
+            paged: layer2(AFTER_LIVE),
+            all_resident: true,
+            ..Faults::default()
+        };
+        let stacks = Stacks::new(gpu)?;
+        let mut tier = tier_over(gpu, &stacks, faults)?;
+        let stream = gpu.stream();
+        tier.swap_boundary(stream)?
+            .ok_or("gate_swap: the paged tier's boundary")?;
+        let start = tier.slots().clone();
+        let mut counts = vec![0u32; E];
+        for e in AFTER_HOT {
+            counts[e as usize] = 10;
+        }
+        tier.call_begin(stream, CallCfg { floor: 1 })?;
+        let pick = tier.call_pick_after(stream, l2, &counts, Victims::Held)?;
+        for l in LAYERS {
+            tier.call_reader(l, stream)?;
+        }
+        tier.call_end(stream, true)?;
+        Ok(
+            (pick.admitted, pick.dropped, pick.unread) == (0, AFTER_LIVE.len(), 0)
+                && tier.slots() == &start,
+        )
+    }
+
     /// s7 after: the pick behind a call's last row
     /// ([`HostTier::call_pick_after`]) where the host serves none of layer 2's
     /// pool from resident pages, as on a plan whose host set does not hold its
@@ -5100,13 +5144,20 @@ mod gate {
     /// the host for the hottest five, counted `unread` and asked for no page,
     /// and the two stay on the card, counted in the call's report. The next
     /// boundary and a reset pass over the kept placement, the reset back at the
-    /// start. Its mutants: every victim asked for ([`Victims::Resident`]), which
-    /// admits nothing; a reached one sent all the same.
+    /// start. Before it, a pick that takes only what the host holds as it is
+    /// ([`Victims::Held`]) moves none of the seven and counts none against the
+    /// host, on this load and on one whose pool the NVMe tier pages with no slot
+    /// filled ([`held_paged`]). Its mutants: every victim asked for
+    /// ([`Victims::Resident`]), which admits nothing; a reached one sent all the
+    /// same; a held pick that asks for pages, whose two misses the report then
+    /// counts beside the pick's; a held pick that takes a paged victim, which
+    /// moves all seven.
     fn s7_after(gpu: &Gpu) -> Result<bool, GateError> {
-        const HOT: Range<u32> = 20..27;
+        const HOT: Range<u32> = AFTER_HOT;
         const REACHED: Range<u32> = 4..6;
         let l2 = LAYERS.start;
-        let live = PINNED as u32..(N_L[0] - 1) as u32;
+        let live = AFTER_LIVE;
+        let paged = held_paged(gpu)?;
         let faults = Faults {
             stuck: layer2(live.clone()),
             all_resident: true,
@@ -5126,7 +5177,13 @@ mod gate {
             counts[e as usize] = 3;
         }
         tier.call_begin(stream, CallCfg { floor: 1 })?;
-        let pick = tier.call_pick_after(stream, l2, &counts);
+        // Moves that pay back read no page in: none is made over this pool, and none is named.
+        let still = tier.call_pick_after(stream, l2, &counts, Victims::Held);
+        let held = (still.as_ref())
+            .is_ok_and(|p| (p.admitted, p.dropped, p.unread) == (0, live.len(), 0))
+            && tier.slots() == &start
+            && paged;
+        let pick = tier.call_pick_after(stream, l2, &counts, Victims::Reached);
         for l in LAYERS {
             tier.call_reader(l, stream)?;
         }
@@ -5158,13 +5215,21 @@ mod gate {
         let reset = tier.swap_reset(stream);
         let back = tier.slots() == &start;
         let unbroken = tier.swap().is_some_and(|m| m.broken().is_none());
-        let ok =
-            said_pick && moved && named && boundary.is_ok() && reset.is_ok() && back && unbroken;
+        let ok = held
+            && said_pick
+            && moved
+            && named
+            && boundary.is_ok()
+            && reset.is_ok()
+            && back
+            && unbroken;
         println!(
-            "s7 after: layer 2's pool not resident, 2 of its 7 reached by the counted rows: the \
+            "s7 after: layer 2's pool not resident, 2 of its 7 reached by the counted rows: a pick \
+             of the held alone \"{}\" moves none {held} (of a paged pool {paged}); the \
              pick \"{}\" admits {:?} (want {gone}), keeps {:?}, {:?} unread; the map as wanted \
              {moved}, the report names the two kept {named}; the next boundary \"{}\", a reset \
              \"{}\", back at the start {back}; machine unbroken {unbroken} {}",
+            said(&still),
             said(&pick),
             pick.as_ref().ok().map(|p| p.admitted),
             pick.as_ref().ok().map(|p| p.kept),

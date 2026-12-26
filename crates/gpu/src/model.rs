@@ -1755,13 +1755,21 @@ impl<B: ChainBody> GpuModel<B> {
         if self.ahead.is_none() {
             return Ok(());
         }
+        let read = self.settle_fault(what);
+        if read.is_err() {
+            self.ahead = None;
+        }
+        read
+    }
+
+    /// The fault of what `what` enqueued on the live sequence without a readback of its own: the engine
+    /// stream waited for and the fault word read ([`Gpu::fault`]), a raised one the call's error and the
+    /// slot's poison ([`GpuModel::note_fault`]).
+    pub(crate) fn settle_fault(&mut self, what: &'static str) -> Result<(), GpuError> {
         let read = match self.gpu.fault() {
             Ok(Some(fault)) => Err(GpuError::fault(what, fault)),
             r => r.map(drop),
         };
-        if read.is_err() {
-            self.ahead = None;
-        }
         self.note_fault(what, read)
     }
 

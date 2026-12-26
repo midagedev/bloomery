@@ -1,0 +1,10 @@
+--- a/crates/gpu-deepseek41/src/prompt_walk.rs
++++ b/crates/gpu-deepseek41/src/prompt_walk.rs
+@@ -859,7 +859,6 @@
+             return Ok(());
+         }
+         // The pick's copies land in slots a bulk call may have lent.
+-        bufs.settle_bulk()?;
+         let Some(Seats {
+             policy,
+             tail,

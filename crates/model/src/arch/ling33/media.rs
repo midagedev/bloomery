@@ -46,6 +46,11 @@ impl MediaTokens {
         Ok(MediaTokens(out))
     }
 
+    /// The placeholders' ids: what a draft ends a proposal before.
+    pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.0.iter().map(|&(id, _)| id)
+    }
+
     /// `ids` held to text: the first media placeholder among them is refused by name.
     pub fn check(&self, ids: &[u32]) -> Result<(), MediaId> {
         for (at, &id) in ids.iter().enumerate() {

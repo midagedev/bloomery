@@ -47,18 +47,21 @@
 //! fewer rows than it held.
 
 use bloomery_gpu::DeviceBufferRaw;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use bloomery_gpu::head::{Head, LogitMap};
 use bloomery_gpu::host::BatchLeg;
 use bloomery_gpu::host::bulk::BulkStats;
-use bloomery_gpu::host::bulk_layers::{BulkCall, BulkLayers};
+use bloomery_gpu::host::bulk_layers::{BulkCall, BulkLayers, Sides};
+use bloomery_gpu::host::bulk_share::{BulkShare, ShareShape, ShareStats};
 use bloomery_gpu::host::costs::ExpertShape;
 use bloomery_gpu::host::prompt_stream::PromptStream;
+use bloomery_gpu::host::reseat::{Reseated, RowTail};
 use bloomery_gpu::host::run::HostRun;
 use bloomery_gpu::host::served::read_fault;
-use bloomery_gpu::host::xstream::{XCfg, XMode};
+use bloomery_gpu::host::xstream::{RingLayer, XCfg, XMode};
 use bloomery_gpu::hybrid::Hybrid;
 use bloomery_gpu::media::{CallRows, MediaSpan, widen_bf16};
 use bloomery_gpu::prompt_timing::{Mark, PromptStats, PromptTiming, nanos};
@@ -68,10 +71,12 @@ use bloomery_gpu::{Gpu, GpuError};
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::embed::EmbedTable;
 use runtime::layer::FfnKind;
-use runtime::prompt::{call_batches, call_end, call_groups, heat_call};
+use runtime::prompt::{CallGroup, call_batches, call_end, call_groups, heat_call};
+use runtime::reseat::Policy;
 use runtime::sched::{self, At, LayerProgram, Overlap, PortKind};
+use runtime::xsplit::Constants;
 
-use crate::shared_routed::Routed;
+use crate::shared_routed::{HeldRows, Routed};
 use crate::span::{span, span_mut};
 
 pub use runtime::prompt::{GROUP_LEVER, check_group, group_sets};
@@ -161,6 +166,19 @@ pub trait BatchAttention {
     /// The family's own staging of unit `u`: the records its attention reads beside the unit's rows
     /// (a GQA layer's word record, say). The walk calls it once a unit, before the layers run.
     fn stage(&mut self, _u: usize, _at: u32, _m: usize) -> Result<(), GpuError> {
+        Ok(())
+    }
+
+    /// The positions of the call, ascending, that a unit starts at whatever the units' width: where the
+    /// family copies a layer's stores before the unit's rows pass it, say. None for most.
+    fn starts(&self) -> &[u32] {
+        &[]
+    }
+
+    /// A group's walk is enqueued and its fault word read clean, before the next group is staged: what
+    /// [`BatchAttention::stage`] opened for the group's units closes here. The last group's stage word rides
+    /// the head's readback ([`read_fault`]), whose fault poisons the model.
+    fn walked(&mut self) -> Result<(), GpuError> {
         Ok(())
     }
 
@@ -382,6 +400,9 @@ pub struct SplitFacts {
 /// nothing.
 pub struct BatchBufs {
     group: usize,
+    /// The most units a walk may run, [`GROUP_MAX`] unless the family's plan prices more
+    /// ([`BatchBufs::set_group_max`]).
+    group_max: usize,
     t_max: usize,
     units: Vec<UnitBuf>,
     stages: Vec<Stage>,
@@ -404,17 +425,99 @@ pub struct BatchBufs {
     media: Option<CallMedia>,
     /// Whole layers of experts streamed under a walk of [`BatchBufs::bulk_least`] ids or more.
     bulk: Option<Bulk>,
+    /// The card's experts chosen again behind a call ([`BatchBufs::set_reseat`]).
+    seats: Option<Seats>,
+}
+
+/// The pick behind a call that begins a sequence ([`bloomery_gpu::host::reseat`]).
+struct Seats {
+    policy: Policy,
+    tail: RowTail,
+    /// The call that runs ends in a pick.
+    open: bool,
+    /// What the last pick did, until it is read ([`BatchBufs::take_reseat`]).
+    did: Option<Reseated>,
+}
+
+/// What a family hands the split of a shorter bulk walk's experts with the host
+/// ([`bloomery_gpu::host::bulk_share`]).
+#[derive(Clone, Copy, Debug)]
+pub struct ShareArm {
+    /// The lane's and the host's prices; `expert_b` is each layer's own.
+    pub prices: Constants,
+    /// The card's front of a routed layer, a row \[us\]: what the lane copies under while the units'
+    /// picks come down.
+    pub front_us_per_row: f64,
+    /// The fewest ids of a walk it takes: under them the units' own pass takes less time.
+    pub least: usize,
+    /// The most ids of a walk it takes: past them the copies of whole layers, a layer ahead of the card,
+    /// take less time.
+    pub most: usize,
+    /// The most rows one union of the host sums, and the host experts a row the union's slabs hold.
+    pub union: (usize, usize),
+}
+
+/// A walk's side of the split, made once.
+struct Shared {
+    share: BulkShare,
+    arm: ShareArm,
+    /// The unions a layer's rows may take.
+    unions: usize,
+    /// Each unit's picks and their weights between its front and its experts.
+    picks: Vec<(DeviceBuffer<u32>, DeviceBuffer<f32>)>,
+}
+
+impl Shared {
+    /// Whether a walk of the units `runs` fits.
+    fn takes(&self, runs: &[Range<u32>]) -> bool {
+        let ts: Vec<usize> = runs.iter().map(|r| r.len()).collect();
+        (self.arm.least..=self.arm.most).contains(&ts.iter().sum())
+            && ts.len() <= self.picks.len()
+            && unions(&ts, self.arm.union.0).len() <= self.unions
+    }
+}
+
+/// The units of `ts` rows the host sums together: runs of neighbours of `most` rows at most.
+fn unions(ts: &[usize], most: usize) -> Vec<Range<usize>> {
+    let (mut out, mut rows): (Vec<Range<usize>>, usize) = (Vec::new(), 0);
+    for (u, &t) in ts.iter().enumerate() {
+        match out.last_mut() {
+            Some(run) if rows + t <= most => (run.end, rows) = (u + 1, rows + t),
+            _ => {
+                out.push(u..u + 1);
+                rows = t;
+            }
+        }
+    }
+    out
+}
+
+/// The parts of a bulk call one of its walks runs on.
+struct BulkRun<'a> {
+    layers: &'a mut BulkLayers,
+    call: &'a mut BulkCall,
+    /// Where the host shares the walk's experts.
+    share: Option<&'a mut Shared>,
 }
 
 /// The long calls' whole-layer streaming ([`BulkLayers`]).
 struct Bulk {
     layers: BulkLayers,
+    share: Option<Shared>,
     /// The fewest ids of a walk worth a walk of whole-layer copies, by the stream mode that would run it.
     least: fn(XMode) -> usize,
     /// What the calls since the last reading took ([`BatchBufs::take_bulk`]).
     took: BulkTook,
     /// Why the long calls run without it now, and whether that was read ([`BatchBufs::bulk_went`]).
     short: Option<(String, bool)>,
+}
+
+impl Bulk {
+    /// The fewest ids of a walk under `mode`, shared or not.
+    fn fewest(&self, mode: XMode) -> usize {
+        let whole = (self.least)(mode);
+        (self.share.as_ref()).map_or(whole, |s| s.arm.least.min(whole))
+    }
 }
 
 /// The ids walked under whole-layer copies, the host's walls of those calls (until the first copy was
@@ -427,6 +530,8 @@ pub struct BulkTook {
     pub walk: Duration,
     pub back: Duration,
     pub lane: BulkStats,
+    /// What the splits with the host did; `None` where the load makes none.
+    pub share: Option<ShareStats>,
 }
 
 impl BatchBufs {
@@ -448,6 +553,7 @@ impl BatchBufs {
         .ok_or_else(|| GpuError::shape("prompt batch buffers", "buffer geometry overflows"))?;
         let buffers = Self {
             group,
+            group_max: GROUP_MAX,
             t_max,
             units: (0..sets)
                 .map(|_| UnitBuf::new(gpu, embd, t_max))
@@ -461,6 +567,7 @@ impl BatchBufs {
             ring_cap: None,
             media: None,
             bulk: None,
+            seats: None,
         };
         if buffers.bytes() != expected {
             return Err(GpuError::shape(
@@ -476,18 +583,91 @@ impl BatchBufs {
     pub fn set_bulk(&mut self, layers: BulkLayers, least: fn(XMode) -> usize) {
         self.bulk = Some(Bulk {
             layers,
+            share: None,
             least,
             took: BulkTook::default(),
             short: None,
         });
     }
 
-    /// The fewest ids of a walk that streams whole layers under the stream mode that stands; `None` where
-    /// none is armed.
+    /// No walk streams whole layers from here on: a load whose bulk buffers were not all made.
+    pub(crate) fn clear_bulk(&mut self) {
+        self.bulk = None;
+    }
+
+    /// Bulk walks of [`ShareArm::most`] ids or fewer share their experts with the host, by `arm`, over a
+    /// router of `experts` experts, `used` a row; `None` streams every one's layers whole. Load-time
+    /// only. Refused by name with no bulk walk armed, and for an arm of no size.
+    pub fn set_share(
+        &mut self,
+        gpu: &Gpu,
+        (experts, used): (usize, usize),
+        arm: Option<ShareArm>,
+    ) -> Result<(), GpuError> {
+        let (t_max, units) = (self.t_max, self.units.len());
+        let hidden = self.hsum.len() / t_max;
+        let bulk = self.bulk.as_mut().ok_or(GpuError::State {
+            what: WHAT,
+            missing: "a bulk walk whose experts the host shares (BatchBufs::set_bulk)",
+        })?;
+        bulk.share = None;
+        let Some(arm) = arm else {
+            return Ok(());
+        };
+        let rows = arm.union.0;
+        if rows < t_max || arm.least == 0 || arm.most < arm.least {
+            return Err(shape(format!(
+                "walks of {} to {} ids shared with a host that sums {rows} rows at once: an id or more, \
+                 the fewest first, and a unit's {t_max} rows",
+                arm.least, arm.most
+            )));
+        }
+        let unions = arm.most.div_ceil(rows);
+        let size = ShareShape {
+            hidden,
+            used,
+            experts,
+            part: experts,
+        };
+        let stream = gpu.stream();
+        let picks = (0..units)
+            .map(|_| {
+                Ok::<_, GpuError>((
+                    DeviceBuffer::zeroed(stream, t_max * used)?,
+                    DeviceBuffer::zeroed(stream, t_max * used)?,
+                ))
+            })
+            .collect::<Result<_, _>>()?;
+        bulk.share = Some(Shared {
+            share: BulkShare::new(gpu, size, arm.prices, (rows, unions))?,
+            arm,
+            unions,
+            picks,
+        });
+        Ok(())
+    }
+
+    /// The most ids of a bulk walk whose experts the host shares; `None` where it shares none.
+    #[must_use]
+    pub fn share_most(&self) -> Option<usize> {
+        Some(self.bulk.as_ref()?.share.as_ref()?.arm.most)
+    }
+
+    /// The card bytes the split's buffers hold ([`BatchBufs::set_share`]).
+    #[must_use]
+    pub fn share_bytes(&self) -> usize {
+        let share = self.bulk.as_ref().and_then(|b| b.share.as_ref());
+        share.map_or(0, |s| {
+            let picks = s.picks.iter().map(|(i, w)| i.num_bytes() + w.num_bytes());
+            s.share.bytes() + picks.sum::<usize>()
+        })
+    }
+
+    /// The fewest ids of a walk that streams whole layers under the stream mode that stands, or shares
+    /// them with the host; `None` where none is armed.
     #[must_use]
     pub fn bulk_least(&self) -> Option<usize> {
-        let least = self.bulk.as_ref()?.least;
-        Some(least(self.stream.mode()))
+        Some(self.bulk.as_ref()?.fewest(self.stream.mode()))
     }
 
     /// Wait until the slots the last bulk call lent hold their experts again
@@ -498,6 +678,42 @@ impl BatchBufs {
             Some(b) => b.layers.settle(),
             None => Ok(()),
         }
+    }
+
+    /// Choose the card's experts again behind every call that begins a sequence, by `policy` over the
+    /// call's last rows ([`bloomery_gpu::host::reseat`]); `None` leaves them as the call found them. A
+    /// walk of `layers` layers, `used` experts a row. Load-time allocation.
+    pub fn set_reseat(
+        &mut self,
+        gpu: &Gpu,
+        (layers, used): (usize, usize),
+        policy: Option<Policy>,
+    ) -> Result<(), GpuError> {
+        let seats = |policy| {
+            Ok::<_, GpuError>(Seats {
+                policy,
+                tail: RowTail::new(gpu, layers, used)?,
+                open: false,
+                did: None,
+            })
+        };
+        self.seats = policy.map(seats).transpose()?;
+        Ok(())
+    }
+
+    /// The pick behind a call, in a load line's words.
+    #[must_use]
+    pub fn reseat_word(&self) -> String {
+        match self.seats.as_ref().map(|s| s.policy) {
+            None => "reseat=off".to_owned(),
+            Some(Policy::Replace) => "reseat=replace".to_owned(),
+            Some(Policy::Pays { tokens }) => format!("reseat={tokens}"),
+        }
+    }
+
+    /// What the pick behind the last call did, read once.
+    pub fn take_reseat(&mut self) -> Option<Reseated> {
+        self.seats.as_mut()?.did.take()
     }
 
     /// The bulk owner, for a gate that reads the slots it lent ([`BulkLayers::card_digests`]).
@@ -516,6 +732,7 @@ impl BatchBufs {
     pub fn take_bulk(&mut self) -> Option<BulkTook> {
         self.bulk.as_mut().map(|b| BulkTook {
             lane: b.layers.take_stats(),
+            share: b.share.as_mut().map(|s| s.share.take_stats()),
             ..std::mem::take(&mut b.took)
         })
     }
@@ -626,6 +843,12 @@ impl BatchBufs {
         &mut self.stream
     }
 
+    /// The most units [`BatchBufs::set_group`] takes from here on, for a family whose plan prices walks
+    /// wider than the lever's own range.
+    pub fn set_group_max(&mut self, most: usize) {
+        self.group_max = most;
+    }
+
     /// The units a walk's group runs ([`BatchBufs::set_group`]).
     #[must_use]
     pub fn group(&self) -> usize {
@@ -635,7 +858,7 @@ impl BatchBufs {
     /// Set the group to `group` units a walk: the units it lacks are made here, between calls. Returns
     /// whether it made any.
     pub fn set_group(&mut self, gpu: &Gpu, embd: usize, group: usize) -> Result<bool, GpuError> {
-        check_group(group, GROUP_MAX).map_err(|r| GpuError::Shape {
+        check_group(group, self.group_max).map_err(|r| GpuError::Shape {
             what: GROUP_LEVER,
             detail: r.to_string(),
         })?;
@@ -750,17 +973,24 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
         // Read once, at the call's start, whichever way it goes: a call at position 0 clears the heat of
         // the sequence before it.
         let history = self.hybrid.call_history(from);
+        if let Some(seats) = self.bufs.seats.as_mut() {
+            seats.open = !history;
+            if seats.open {
+                seats.tail.open(from..to)?;
+            }
+        }
         let mut done = 0;
         if media.is_none()
             && let Some(least) = self.bufs.bulk_least()
             && ids.len() >= least
             && let Some(mut b) = self.bufs.bulk.take()
         {
-            let ran = self.bulk_call((&mut b, least), ids, (from, to), &mut *entering);
+            let ran = self.bulk_call(&mut b, ids, (from, to), &mut *entering);
             self.bufs.bulk = Some(b);
             done = ran?;
             *at = from + done as u32;
             if done == ids.len() {
+                self.reseat()?;
                 return Ok(true);
             }
         }
@@ -777,23 +1007,80 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
             m.check_staged()?;
         }
         *at = (*at).max(to);
+        self.reseat()?;
         Ok(true)
     }
 
-    /// The call's groups of `least` ids or more from its first, with every routed slot on the
-    /// card ([`BulkLayers`]): the ids they took, fewer than the call's where a short group is left, and
-    /// none where the experts on the card are too few now to lend the segments ([`BatchBufs::bulk_went`]).
+    /// The units of a call from `from` to `to`, cut at the family's starts too ([`BatchAttention::starts`]).
+    fn units(&self, from: u32, to: u32) -> Vec<Range<u32>> {
+        let starts = self.attention.starts().iter().copied();
+        let mut marks: Vec<u32> = starts.filter(|&p| from < p && p < to).collect();
+        marks.push(to);
+        call_batches(from, to, &marks, self.bufs.t_max)
+    }
+
+    /// The card's experts by the rows the call just routed, where the load asks for it and the call
+    /// begins a sequence ([`BatchBufs::set_reseat`]): the host waits for the last routed layer, and the
+    /// copies run behind the head's launches.
+    fn reseat(&mut self) -> Result<(), GpuError> {
+        let bufs = &mut *self.bufs;
+        if !bufs.seats.as_ref().is_some_and(|s| s.open) {
+            return Ok(());
+        }
+        // The pick's copies land in slots a bulk call may have lent.
+        bufs.settle_bulk()?;
+        let Some(Seats {
+            policy,
+            tail,
+            open,
+            did,
+        }) = &mut bufs.seats
+        else {
+            return Ok(());
+        };
+        *open = false;
+        tail.close()?;
+        // A looped walk visits a stored layer more than once.
+        let mut visits: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for k in (0..self.layers).filter(|&k| self.attention.ffn(k) == FfnKind::Moe) {
+            let l = self.attention.stored(k);
+            if self.ffn.card_has(l) {
+                visits.entry(l).or_default().push(k);
+            }
+        }
+        let layers = visits.keys().copied();
+        *did = self.hybrid.reseat(
+            self.gpu.stream(),
+            (layers, R::N_EXPERT),
+            *policy,
+            |l, counts| tail.count(&visits[&l], counts),
+        )?;
+        Ok(())
+    }
+
+    /// The call's groups long enough from its first, with every routed slot on the card
+    /// ([`BulkLayers`]), the last ones shared with the host where each is of a length for it
+    /// ([`ShareArm`]): the ids they took, fewer than the call's where a short group is left, and none
+    /// where the experts on the card are too few now to lend the segments ([`BatchBufs::bulk_went`]).
     fn bulk_call(
         &mut self,
-        (b, least): (&mut Bulk, usize),
+        b: &mut Bulk,
         ids: &[u32],
         (from, to): (u32, u32),
         entering: &mut dyn Entering,
     ) -> Result<usize, GpuError> {
-        let units = call_batches(from, to, &[to], self.bufs.t_max);
+        let units = self.units(from, to);
         let mut groups = call_groups(&units, from, to, self.bufs.group);
-        let long = groups.iter().take_while(|g| g.ids.len() >= least);
+        let least = (b.least)(self.bufs.stream.mode());
+        let takes = |g: &CallGroup| {
+            let share = b.share.as_ref();
+            share.is_some_and(|s| s.takes(&units[g.units.clone()]))
+        };
+        let long = groups
+            .iter()
+            .take_while(|g| g.ids.len() >= least || takes(g));
         groups.truncate(long.count());
+        let whole = groups.len() - groups.iter().rev().take_while(|g| takes(g)).count();
         let done = groups.last().map_or(0, |g| g.ids.end);
         if done == 0 {
             return Ok(0);
@@ -812,7 +1099,7 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
             .filter(|&k| self.attention.ffn(k) == FfnKind::Moe)
             .map(|k| self.attention.stored(k))
             .collect();
-        let visits = walk.repeat(groups.len());
+        let visits = (walk.repeat(groups.len()), walk.len() * whole);
         let t0 = Instant::now();
         let ffn = &*self.ffn;
         let slots = self.hybrid.slots();
@@ -821,13 +1108,20 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
             .open(machine, slots, stream, visits, |l| ffn.n_card(l))?;
         let opened = t0.elapsed();
         let mut ran = Ok(());
-        for gr in groups {
-            let bulk = Some((&mut b.layers, &mut call));
+        for (at, gr) in groups.into_iter().enumerate() {
+            let bulk = Some(BulkRun {
+                layers: &mut b.layers,
+                call: &mut call,
+                share: b.share.as_mut().filter(|_| at >= whole),
+            });
             let runs = &units[gr.units];
             ran = self.enqueue_group(&ids[gr.ids], runs, gr.last, (&mut None, entering), bulk);
             if ran.is_err() {
                 break;
             }
+        }
+        if let Some(s) = b.share.as_mut().filter(|_| ran.is_err()) {
+            s.share.abandon();
         }
         let walked = t0.elapsed();
         b.layers.close(self.gpu, call, ran)?;
@@ -878,7 +1172,7 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
         media: &mut Option<CallMedia>,
         entering: &mut dyn Entering,
     ) -> Result<(), GpuError> {
-        let units = call_batches(from, to, &[to], self.bufs.t_max);
+        let units = self.units(from, to);
         for gr in call_groups(&units, from, to, self.bufs.group) {
             let runs = &units[gr.units];
             self.enqueue_group(&ids[gr.ids], runs, gr.last, (media, &mut *entering), None)?;
@@ -894,7 +1188,7 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
         runs: &[Range<u32>],
         last: bool,
         (media, entering): (&mut Option<CallMedia>, &mut dyn Entering),
-        bulk: Option<(&mut BulkLayers, &mut BulkCall)>,
+        bulk: Option<BulkRun<'_>>,
     ) -> Result<(), GpuError> {
         let Batch {
             gpu,
@@ -979,7 +1273,7 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
             w,
             stored: &stored,
             ffn,
-            attention,
+            attention: &mut *attention,
             units,
             ts: &ts,
             embd: n,
@@ -987,15 +1281,25 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
             stream: &mut bufs.stream,
             walk_end: runs[g - 1].end as usize,
             softcap: bufs.softcap,
+            tail: bufs.seats.as_mut().filter(|s| s.open).map(|s| &mut s.tail),
             entering: &mut *entering,
         };
-        if let Some(bulk) = bulk {
-            walk.bulk(layers, bulk)?;
+        if let Some(BulkRun {
+            layers: b,
+            call,
+            share,
+        }) = bulk
+        {
+            match share {
+                Some(s) => walk.shared(layers, (b, call), s, (&mut *hybrid, &mut bufs.hsum))?,
+                None => walk.bulk(layers, (b, call))?,
+            }
             walk.entered_last(layers)?;
             if last {
                 walk.head(head)?;
             }
             read_fault(WHAT, gpu, hybrid, last)?;
+            attention.walked()?;
             return entering.done(stream);
         }
         let o = Overlap {
@@ -1022,6 +1326,7 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
             t.add_fault(nanos(t0.elapsed()));
         }
         read?;
+        attention.walked()?;
         entering.done(stream)
     }
 }
@@ -1063,6 +1368,8 @@ struct Walk<'a, R: RouterEntry, A: BatchAttention> {
     walk_end: usize,
     /// The head's logit softcap ([`BatchBufs::set_softcap`]).
     softcap: Option<f32>,
+    /// Where the routed ids of the call's last rows go, for the pick behind it.
+    tail: Option<&'a mut RowTail>,
     /// The reader of the rows entering each layer ([`Entering`]).
     entering: &'a mut dyn Entering,
 }
@@ -1088,9 +1395,8 @@ impl<R: RouterEntry, A: BatchAttention> Walk<'_, R, A> {
                 let unit = &mut self.units[u];
                 if routed {
                     self.ffn.front_rows(gw, (l, t), &*unit.x1)?;
-                    if let Some(ids) = self.ffn.batch_route_ids() {
-                        self.attention.routed(k, t, ids)?;
-                    }
+                    self.routed(k, u)?;
+                    let unit = &mut self.units[u];
                     self.ffn.shared_rows(gw, (l, t), &*unit.x1)?;
                     if ring.is_none() {
                         ring = Some(b.land(call, stream, l)?);
@@ -1108,6 +1414,149 @@ impl<R: RouterEntry, A: BatchAttention> Walk<'_, R, A> {
             }
         }
         Ok(())
+    }
+
+    /// [`Walk::bulk`] of a walk whose experts the host shares. A routed layer runs in three parts: every
+    /// unit's front, its picks on their way down behind it; the split, whose copies the lane began
+    /// under the fronts, with every unit's products over the experts its first picks settle enqueued
+    /// before the last picks are down, and those over the balance's behind their copies; and the host's
+    /// unions, which run under both, each unit's sums added to its card's.
+    fn shared(
+        &mut self,
+        layers: usize,
+        (b, call): (&mut BulkLayers, &mut BulkCall),
+        s: &mut Shared,
+        (hy, hsum): (&mut Hybrid<HostRun>, &mut DeviceBuffer<f32>),
+    ) -> Result<(), GpuError> {
+        let (gw, stream) = ((self.gpu, self.w), self.gpu.stream());
+        let unions = unions(self.ts, s.arm.union.0);
+        let behind: usize = self.ts[1..].iter().sum();
+        let before_us = s.arm.front_us_per_row * behind as f64;
+        for k in 0..layers {
+            let l = self.stored[k];
+            if self.attention.ffn(k) != FfnKind::Moe {
+                for u in 0..self.ts.len() {
+                    self.attended(k, u)?;
+                    let unit = &mut self.units[u];
+                    let (x1, x) = (&*unit.x1, &mut *unit.x);
+                    self.ffn.dense_rows(gw, (l, self.ts[u]), (x1, x))?;
+                    self.leave(k, u)?;
+                }
+                continue;
+            }
+            for of in &unions {
+                for u in of.clone() {
+                    let lm = (l, self.ts[u]);
+                    self.attended(k, u)?;
+                    self.ffn.front_rows(gw, lm, &*self.units[u].x1)?;
+                    self.routed(k, u)?;
+                    let out = self.ffn.routed_rows().ok_or(GpuError::State {
+                        what: WHAT,
+                        missing: "the unit's routed rows",
+                    })?;
+                    if u == of.start {
+                        s.share.download(stream, out, lm.1)?;
+                    } else {
+                        s.share.more(stream, out, lm.1)?;
+                    }
+                    self.ffn.shared_rows(gw, lm, &*self.units[u].x1)?;
+                    self.trade(u, &mut s.picks[u])?;
+                }
+            }
+            let Shared { share, picks, .. } = s;
+            let early = |ring: &RingLayer| {
+                for (u, picks) in picks.iter_mut().enumerate().take(self.ts.len()) {
+                    let lm = (l, self.ts[u]);
+                    self.trade(u, picks)?;
+                    self.ffn.card_rows(gw, lm, (&[], Some(ring)))?;
+                    self.ffn.stack_card_rows(self.gpu, lm)?;
+                    self.trade(u, picks)?;
+                }
+                Ok(())
+            };
+            let Sides { hosted, rest } =
+                b.split(call, (&*hy, l), (share, before_us), stream, early)?;
+            // Each unit's early sum stands in its `x1`, the base of the pass behind it.
+            let ring = rest.then(|| b.land_rest(call, stream, l)).transpose()?;
+            for u in 0..self.ts.len() {
+                let Some(ring) = &ring else {
+                    let unit = &mut self.units[u];
+                    std::mem::swap(&mut *unit.x, &mut *unit.x1);
+                    continue;
+                };
+                let lm = (l, self.ts[u]);
+                self.trade(u, &mut s.picks[u])?;
+                self.ffn.card_rows(gw, lm, (&[], Some(ring)))?;
+                self.ffn
+                    .back_card_rows(self.gpu, lm, &mut *self.units[u].x)?;
+            }
+            b.read(call, stream)?;
+            for (c, of) in unions.iter().enumerate() {
+                if hosted {
+                    s.share.sum((&mut *hy, l), c)?;
+                }
+                let mut from = 0;
+                for u in of.clone() {
+                    let t = self.ts[u];
+                    if hosted {
+                        s.share.raise(stream, c, from..from + t, hsum)?;
+                        let unit = &mut self.units[u];
+                        let (x, x1) = (&*unit.x, &mut *unit.x1);
+                        let n = t * self.embd;
+                        self.gpu.elem().enqueue_add(stream, hsum, x, n, x1)?;
+                        std::mem::swap(&mut *unit.x, &mut *unit.x1);
+                    }
+                    self.leave(k, u)?;
+                    from += t;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Unit `u`'s rows shown to the reader and through layer `k`'s attention.
+    fn attended(&mut self, k: usize, u: usize) -> Result<(), GpuError> {
+        let t = self.ts[u];
+        let x = &*self.units[u].x;
+        self.entering.enter(self.gpu.stream(), k, u, (x, t))?;
+        let rows = self.units[u].rows();
+        self.attention.attend(k, u, t, rows)
+    }
+
+    /// Unit `u`'s rows between its front and its experts, traded with the routed block's
+    /// ([`Routed::trade_rows`]): the unit's own `x` and `x1` are free there.
+    fn trade(
+        &mut self,
+        u: usize,
+        (ids, weights): &mut (DeviceBuffer<u32>, DeviceBuffer<f32>),
+    ) -> Result<(), GpuError> {
+        let unit = &mut self.units[u];
+        self.ffn.trade_rows(HeldRows {
+            normed: &mut *unit.x,
+            base: &mut *unit.x1,
+            ids,
+            weights,
+        })
+    }
+
+    /// The picks of unit `u` at layer `k`, shown to the family and, of the call's last rows, kept for the
+    /// pick behind it.
+    fn routed(&mut self, k: usize, u: usize) -> Result<(), GpuError> {
+        let Some(ids) = self.ffn.batch_route_ids() else {
+            return Ok(());
+        };
+        let t = self.ts[u];
+        self.attention.routed(k, t, ids)?;
+        let Some(tail) = self.tail.as_deref_mut() else {
+            return Ok(());
+        };
+        // The group's units lie one after another up to its walk's end.
+        let past: usize = self.ts[u..].iter().sum();
+        tail.keep(
+            self.gpu.stream(),
+            (k, (self.walk_end - past) as u32, t),
+            ids,
+        )
     }
 
     /// After the last layer: the last unit's last row into the head's input, and the head, with the
@@ -1192,9 +1641,7 @@ impl<'a, R: RouterEntry, A: BatchAttention> LayerProgram for Walk<'a, R, A> {
         if routed {
             let gw = (self.gpu, self.w);
             self.ffn.front_rows(gw, (l, t), &*self.units[u].x1)?;
-            if let Some(ids) = self.ffn.batch_route_ids() {
-                self.attention.routed(k, t, ids)?;
-            }
+            self.routed(k, u)?;
             port.mark(at, Mark::FrontEnd as usize)?;
             let key = port.key(at);
             self.ffn.download_rows(self.gpu, port.hybrid(), (key, t))?;

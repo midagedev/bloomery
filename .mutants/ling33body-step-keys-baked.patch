@@ -1,0 +1,14 @@
+# ling33body mutant step-keys-baked
+# clause: gate_ling33_e2e: the gate ends with an error by name, `kpool::enqueue_score_roped: ... keys=0`
+# site: crates/gpu-ling33/src/step.rs: the step graph keeps the positions it was recorded at
+--- a/crates/gpu-ling33/src/step.rs
++++ b/crates/gpu-ling33/src/step.rs
+@@ -37,7 +37,7 @@
+             lane: &body.lane,
+             table: &body.rope.table,
+         },
+-        ctx: body.ctx,
++        ctx: body.held as usize,
+         words: &body.words,
+         kinds: &body.kinds,
+         mixers: &body.mixers,

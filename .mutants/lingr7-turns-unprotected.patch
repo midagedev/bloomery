@@ -1,0 +1,15 @@
+# lingr7 mutant turns-unprotected
+# clause: a_turns_start_outlives_the_turns_tool_calls (cargo test -p bloomery-runtime)
+# site: crates/runtime/src/seqstate.rs: an eviction takes a turn's start as any other point
+# expected red: FAILED: the turn's start is gone after its tool calls
+--- a/crates/runtime/src/seqstate.rs
++++ b/crates/runtime/src/seqstate.rs
+@@ -911,7 +911,7 @@
+                     (
+                         Some(*i) == prompt_end,
+                         self.every > 0 && *i == 0,
+-                        anchor(p.pos, self.every) || p.turn && newest.is_some_and(|k| p.pos >= k),
++                        anchor(p.pos, self.every) || newest.is_some_and(|k| p.pos >= k && self.cap == 0),
+                         !p.reply,
+                         p.used,
+                     )

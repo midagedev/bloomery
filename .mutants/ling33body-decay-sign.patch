@@ -1,0 +1,14 @@
+# ling33body mutant decay-sign
+# clause: gate_ling33_e2e: the load is refused by name, `tensor blk.0.ssm_a: holds ...`
+# site: crates/gpu-ling33/src/tensors.rs: the decay is read with Kimi K3's sign
+--- a/crates/gpu-ling33/src/tensors.rs
++++ b/crates/gpu-ling33/src/tensors.rs
+@@ -91,7 +91,7 @@
+         beta: names::ssm_beta(l),
+         dt_bias: names::ssm_dt_bias(l),
+         a: names::ssm_a(l),
+-        sign: rows::RATE,
++        sign: model::arch::kda::RateSign::Negative,
+         gate_norm: names::ssm_norm(l),
+         out: names::attn_output(l),
+     }

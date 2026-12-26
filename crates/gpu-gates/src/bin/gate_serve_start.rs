@@ -85,9 +85,10 @@
 //!   (V4.1's), the fixture's plan holding some of its experts on the card and some on the host: (s1)'s plain start,
 //!   every lever unset, prints one `route bonus` record, the family's bonus (`S11_BONUS`) `why=default`, and its decode
 //!   step's graph holds one launch more per routed layer than a start under `BLOOMERY_ROUTE_RESIDENT_BONUS=0` (which prints no `route
-//!   bonus` record); a start under `BLOOMERY_DRAFT=lookup` listens and prints `lambda=0.000 why=draft` (a draft's
-//!   verify rows pick without the bonus, so an unset one is not applied beside it); a start with no card budget (the
+//!   bonus` record); a start under `BLOOMERY_DRAFT=lookup` listens and prints `lambda=0.000 why=draft` (the family's
+//!   default was measured on plain decode, so an unset one is not applied beside a draft); a start with no card budget (the
 //!   card holds every expert, so no layer keeps only some) prints `lambda=0.000 why=no_hot_subset`; a bonus set
+//!   beside the draft listens and prints `why=set` (the verify pair's rows take it as the step does), and a top-k cut
 //!   beside the draft is refused by name.
 //!
 //! A clause's failure never ends the run: an error inside a clause (a server that exits before it listens,
@@ -115,7 +116,7 @@ use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::tier::{self, Tier};
 use bloomery_gpu_gates::vision_seat::{self, EncoderSeat, Flags, Projector};
 use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path};
-use bloomery_levers::{CARD_BUDGET, DRAFT, ROUTE_RESIDENT_BONUS};
+use bloomery_levers::{CARD_BUDGET, DRAFT, ROUTE_RESIDENT_BONUS, ROUTE_TOPK};
 use gguf::Split;
 use gguf::write::{Layout, TensorDecl, Writer};
 use refset::arch::deepseek41v::{VISION, VISION_SET};
@@ -1272,14 +1273,25 @@ impl Gate {
             "s11_unset_with_no_hot_subset_runs_0",
             matches!(kept.as_slice(), [(l, w)] if l.abs() < 1e-9 && w == "no_hot_subset"),
         );
+        // PIN(2026-12-26): a set bonus beside a draft runs; it was refused by name. The refusal held the
+        // verify rows to pick without the bonus, and the pair's rows each run the step's own front, bonus
+        // launch included (`walk_pair`). The dials no gate holds a pair to keep their refusal.
+        let both = [(ROUTE_RESIDENT_BONUS, "0.1"), (DRAFT, "lookup")];
+        let both = record::Log::of(&self.log_under("s11_both", (&both, &[]))?, kinds);
+        let beside = picks(&both)?;
+        println!("s11: bonus 0.1 beside draft lookup: route bonus {beside:?}");
+        ok &= check(
+            "s11_a_set_bonus_beside_a_draft_runs_as_set",
+            matches!(beside.as_slice(), [(l, w)] if (l - 0.1).abs() < 1e-6 && w == "set"),
+        );
         let r = self.refusal(
-            "s11_set_beside_draft",
-            &[(ROUTE_RESIDENT_BONUS, "0.1"), (DRAFT, "lookup")],
+            "s11_cut_beside_draft",
+            &[(ROUTE_TOPK, "3"), (DRAFT, "lookup")],
             &self.file_args(),
             None,
         )?;
         ok &= check(
-            "s11_a_set_bonus_beside_a_draft_is_refused_by_name",
+            "s11_a_cut_beside_a_draft_is_refused_by_name",
             r.is(Code::Lever)
                 && r.says(&format!(
                     "--model {}: BLOOMERY_ROUTE_*: beside BLOOMERY_DRAFT",

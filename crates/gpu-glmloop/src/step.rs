@@ -15,7 +15,7 @@ use bloomery_gpu::host::run::HostRun;
 use bloomery_gpu::ring_list::RingListArgs;
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError};
-use bloomery_gpu_deepseek41::shared_routed;
+use bloomery_gpu_deepseek41::{routed_collect, shared_routed};
 use cuda_core::DeviceBuffer;
 use models::Visit;
 use runtime::layer::Layer as LayerKind;
@@ -23,8 +23,7 @@ use runtime::sched::{self, At, LayerProgram, Overlap, PortKind};
 
 use crate::attn::{Cx, LayerStore, Scratch, Walk};
 use crate::body::{Body, LoopParts, Rows, STEP};
-use crate::collect;
-use crate::ffn::Routed;
+use crate::ffn::{N_EXPERT, N_USED, Routed};
 use crate::taps::Taps;
 use crate::tensors::Layer;
 
@@ -235,7 +234,8 @@ impl<'a> LayerProgram for Step<'a> {
                 taps.block_in(gpu.stream(), (k, 1, self.cx.sh.hidden), x1)?;
             }
             let read = (port.hybrid().boundary().normed(), self.ffn.route_ids());
-            return collect::routed(gpu, l, read, self.cx.sh.hidden);
+            let dims = (self.cx.sh.hidden, N_USED, N_EXPERT);
+            return routed_collect::routed(gpu, l, read, dims);
         }
         let Rows {
             x,
@@ -246,7 +246,7 @@ impl<'a> LayerProgram for Step<'a> {
         } = &mut *self.rows;
         let out = dest(x, self.head, (k, self.visits.len()));
         shared_routed::dense(gpu, w, self.ffn, l, (ffn_inp, xn, delta), out)?;
-        collect::dense(gpu, l, xn, self.cx.sh.hidden)?;
+        routed_collect::dense(gpu, l, xn, self.cx.sh.hidden)?;
         self.leave(k)
     }
 

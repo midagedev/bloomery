@@ -1,0 +1,12 @@
+# just gate-gpu-ling33-slots: slots_are_alone goes red (a unit two slots share)
+--- a/crates/gpu/src/linear/mixer_kda.rs
++++ b/crates/gpu/src/linear/mixer_kda.rs
+@@ -548,7 +548,7 @@
+             of(self.f, values)?,
+         );
+         let write_raw = self.write_raw.map(|w| of(w, heads)).transpose()?;
+-        let pos = Window::of(self.pos, r.start * size_of::<u32>(), r.len())?;
++        let pos = Window::of(self.pos, 0, r.len())?;
+         let mut conv = WindowMut::of_mut(self.conv, at(joined).0, at(joined).1)?;
+         let mut beta = WindowMut::of_mut(self.beta, at(heads).0, at(heads).1)?;
+         let mut decay = WindowMut::of_mut(self.decay, at(values).0, at(values).1)?;

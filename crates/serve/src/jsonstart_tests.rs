@@ -173,6 +173,7 @@ fn class_of(name: &str) -> Class {
         | "ergo"
         | "hy4"
         | "solar"
+        | "ling33"
         | "mock" => Class::Same,
         "glm5" | "glm54" => Class::Open,
         other => panic!("no expectation for the fixture template {other}: add it to class_of"),
@@ -199,6 +200,10 @@ fn others() -> Vec<(&'static str, &'static str)> {
         (
             "glm54",
             include_str!("../../jinja/tests/fixtures/glm54-chat-template.jinja"),
+        ),
+        (
+            "ling33",
+            include_str!("../../jinja/tests/fixtures/ling33-chat-template.jinja"),
         ),
         (
             "minimaxm31",

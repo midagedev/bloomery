@@ -9,12 +9,14 @@ use std::num::NonZeroUsize;
 
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::head::Head;
+use bloomery_gpu::host::reseat::Reseated;
 use bloomery_gpu::host::swap::Residency;
+use bloomery_gpu::route_dial::RouteDials;
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
-use bloomery_gpu_glmloop::Body;
 use bloomery_gpu_glmloop::prefill::{prefill, prompt_call, set_prefill_group};
-use bloomery_levers::HostCfg;
+use bloomery_gpu_glmloop::{Body, PromptBody};
+use bloomery_levers::{BonusPick, HostCfg};
 use gguf::Split;
 use model::arch::glm_loop::place::{self, PlanInputs};
 use model::placement::Plan;
@@ -53,6 +55,34 @@ impl Batch for Body {
     ) -> Result<GpuModel<Body>, GpuError> {
         let file = crate::split_of(file, WHAT)?;
         Body::open_placed_with(file, plan, inputs, 0, host, word)
+    }
+
+    fn set_route_dials(
+        m: &mut GpuModel<Self>,
+        dials: &RouteDials,
+        drafted: bool,
+    ) -> Result<(), GpuError> {
+        let (gpu, w, body) = m.body_parts(WHAT)?;
+        body.set_route_dials((gpu, w), dials, drafted)
+    }
+
+    fn route_bonus(m: &GpuModel<Self>) -> Option<BonusPick> {
+        m.body(WHAT).ok().and_then(Body::route_bonus)
+    }
+
+    /// [`PromptBody::arm_reseat`].
+    fn set_reseat(m: &mut GpuModel<Self>, set: Option<u32>) -> Result<(), GpuError> {
+        let (gpu, _, body) = m.body_parts(WHAT)?;
+        body.arm_reseat(gpu, set)
+    }
+
+    fn reseat_word(m: &GpuModel<Self>) -> Option<String> {
+        Some(m.body(WHAT).ok()?.units().reseat_word())
+    }
+
+    fn take_reseat(m: &mut GpuModel<Self>) -> Option<Reseated> {
+        let (_, _, body) = m.body_parts(WHAT).ok()?;
+        body.parts().units.take_reseat()
     }
 
     fn batch(

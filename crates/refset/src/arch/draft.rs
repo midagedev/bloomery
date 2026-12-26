@@ -28,6 +28,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use super::ling33;
 use super::mimo2;
 use super::qwen4exp;
 
@@ -816,7 +817,7 @@ pub static MIMO2_BESIDE: BesideDraft = BesideDraft {
 
 /// Every family's beside-file draft: the rows a `--hf` resolve looks for in a
 /// repo.
-static BESIDE_DRAFTS: &[&BesideDraft] = &[&qwen4exp::mtp::BESIDE];
+static BESIDE_DRAFTS: &[&BesideDraft] = &[&qwen4exp::mtp::BESIDE, &ling33::BESIDE];
 
 /// Every beside-file draft row.
 #[must_use]
@@ -923,20 +924,36 @@ mod tests {
     }
 
     /// An architecture with no row has no draft to fetch or open: every
-    /// family of the table but qwen4exp, and a string no family states
-    /// ([`MIMO2_BESIDE`] is not in the table; its doc says why).
+    /// family of the table but qwen4exp and Ling 3.3 (bailingmoe3), and a string no
+    /// family states ([`MIMO2_BESIDE`] is not in the table; its doc says why).
+    // PIN(2026-12-26): bailingmoe3 gained a row, its DSpark draft, so `--hf` and a start
+    // by name fetch it beside the set.
     #[test]
     fn a_family_without_a_row_has_no_beside_draft() {
         for f in all() {
             let Some(arch) = f.arch else { continue };
             assert_eq!(
                 beside_draft(arch).is_some(),
-                arch == "qwen4exp",
+                matches!(arch, "qwen4exp" | "bailingmoe3"),
                 "{}: the row's presence for {arch}",
                 f.name
             );
         }
         assert!(beside_draft("no-such-arch").is_none());
+    }
+
+    /// The ling33 seat opens the draft beside a set only as its `dspark-*.gguf` ([`dspark_beside`]), so the name the
+    /// `--hf` resolve fetches for it has to be one.
+    #[test]
+    fn the_ling_row_fetches_a_name_the_seat_opens() {
+        let row = beside_draft("bailingmoe3").expect("bailingmoe3 has a row");
+        let files = row.candidates();
+        assert_eq!(files.len(), 1);
+        let name = files[0].name();
+        assert!(
+            name.starts_with("dspark-") && name.ends_with(".gguf"),
+            "{name}"
+        );
     }
 
     /// Every row names a file, and no architecture holds two rows; a row's

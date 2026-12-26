@@ -21,12 +21,15 @@
 
 use crate::arch::hybrid::{Acts, GqaCx, Site};
 use crate::arch::rows_kit::{RowsKit, collect_rows, has_columns, kgemv_rows, order, project_rows};
+use crate::arch::site_rows::SiteOut;
 use crate::dspark::dense::gguf_f32;
 use crate::linear::LinearKernels;
-use crate::linear::mixer_kda::{self, KdaBufs, KdaDims, KdaIn, KdaProj, KdaState, KdaVecs};
+use crate::linear::mixer_kda::{
+    self, DeltaRows, KdaBufs, KdaDims, KdaIn, KdaProj, KdaSeq, KdaState, KdaVecs,
+};
 use crate::linear::{CONV_TAPS, HEAD, LinearShape, PASS_ROWS};
 use crate::site::{self, Form, Order, SiteTy};
-use crate::tensor::{DeviceTensor, WindowMut};
+use crate::tensor::{DeviceTensor, Window, WindowMut};
 use crate::weights::{DevWeight, Weights};
 use crate::{Gpu, GpuError};
 use cuda_core::{CudaStream, DeviceBuffer};
@@ -133,6 +136,9 @@ pub fn derive(
     )
 }
 
+/// A projection's rows beside its first half's: the second is written for a low-rank pair alone.
+type Halves<'a> = (&'a mut DeviceBuffer<f32>, &'a mut DeviceBuffer<f32>);
+
 /// One KDA layer's typed projections and the names of its f32 vectors.
 pub struct KdaSites {
     /// q, k and v, written into the joined rows' three windows.
@@ -202,6 +208,56 @@ impl KdaSites {
             .chain([&self.out])
     }
 
+    /// The widths of q, k and v in the joined rows, in their order.
+    #[must_use]
+    pub fn joined_widths(shape: LinearShape) -> [usize; 3] {
+        let (qk, v) = (shape.n_k * HEAD, shape.n_v * HEAD);
+        [qk, qk, v]
+    }
+
+    /// The projection of the gated rows back to the hidden width.
+    pub(crate) fn output_site(&self) -> &Site {
+        &self.out
+    }
+
+    /// The input projections of a batch's rows by `project`, which runs sites that read one input: the
+    /// normed rows (`None`) for every site that reads them, in one call, then a low-rank pair's half
+    /// for its second matrix. q, k and v land in `stage`, one buffer each.
+    pub(crate) fn batch_input(
+        &self,
+        shape: LinearShape,
+        (stage, beta): (&mut [DeviceBuffer<f32>; 3], &mut DeviceBuffer<f32>),
+        ((f, fa), (z, ga)): (Halves<'_>, Halves<'_>),
+        mut project: impl FnMut(
+            Option<&DeviceBuffer<f32>>,
+            &mut [SiteOut<'_, '_>],
+        ) -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        let v = shape.n_v * HEAD;
+        let mut outs: Vec<SiteOut<'_, '_>> = self
+            .qkv
+            .iter()
+            .zip(Self::joined_widths(shape))
+            .zip(stage.iter_mut())
+            .map(|((t, rows), y)| (t, rows, y))
+            .collect();
+        outs.push((&self.beta, shape.n_v, beta));
+        for (r, full, half) in [(&self.f, &mut *f, &mut *fa), (&self.g, &mut *z, &mut *ga)] {
+            outs.push(match r {
+                Rank::Full(t) => (t, v, full),
+                Rank::Low([a, _]) => (a, HEAD, half),
+            });
+        }
+        project(None, &mut outs)?;
+        drop(outs);
+        for (r, full, half) in [(&self.f, f, fa), (&self.g, z, ga)] {
+            if let Rank::Low([_, b]) = r {
+                project(Some(half), &mut [(b, v, full)])?;
+            }
+        }
+        Ok(())
+    }
+
     /// The sites that read the normed row, with where each one's outputs land and how many they
     /// are: q, k and v, the gate's, β's, the forget projection's.
     fn inputs(&self, shape: LinearShape) -> [(&Site, To, usize); 6] {
@@ -224,7 +280,11 @@ impl KdaSites {
     }
 
     /// The layer's resident f32 vectors, as the mixer reads them; a refusal names `what`.
-    fn vecs<'w>(&self, what: &'static str, w: &'w Weights) -> Result<KdaVecs<'w>, GpuError> {
+    pub(super) fn vecs<'w>(
+        &self,
+        what: &'static str,
+        w: &'w Weights,
+    ) -> Result<KdaVecs<'w>, GpuError> {
         let [norm, conv, dt_bias, a, gate_norm] = &self.vecs;
         Ok(KdaVecs {
             norm: w.f32_buf(what, norm)?,
@@ -386,8 +446,8 @@ impl KdaProj for Rows<'_, '_> {
     /// [`Step::input`]'s projections over the pass's `m` rows: the K-quant sites through one
     /// q8_1 form of the normed rows, q, k and v stacked row-major in the stage and laid into the
     /// joined rows by one copy, the other sites each token-major ([`project_rows`]), then the
-    /// second half of each low-rank pair. A q, k or v that is not an m-column row-major K-quant is
-    /// refused by name.
+    /// second half of each low-rank pair. Where q, k and v are not all K-quants with a row-major
+    /// m-column launch, each of the three runs a row at a time straight into the joined rows.
     fn input(
         &mut self,
         gpu: &Gpu,
@@ -399,38 +459,39 @@ impl KdaProj for Rows<'_, '_> {
         let (cx, s, shape) = (self.cx, self.sites, self.shape);
         let (qk, v) = (shape.n_k * HEAD, shape.n_v * HEAD);
         let joined = [(&s.qkv[0], qk), (&s.qkv[1], qk), (&s.qkv[2], v)];
-        if let Some((t, _)) = joined
+        let stacked = joined
             .iter()
-            .find(|(t, _)| order(t) != Some(Order::RowMajor) || !has_columns(t))
-        {
-            return Err(GpuError::shape(
-                cx.what,
-                format!(
-                    "layer {l}: a pass of {m} rows stacks q, k and v as row-major K-quants with an \
-                     m-column launch; {} is {} at {} values a row",
-                    t.name(),
-                    t.ty(),
-                    t.k()
-                ),
-            ));
-        }
+            .all(|(t, _)| order(t) == Some(Order::RowMajor) && has_columns(t));
         let input = s.inputs(shape);
         let rest = &input[3..];
         let shared = |t: &Site| t.ty().reads() == Form::Q8x128 && has_columns(t);
-        {
+        if !stacked {
+            let (c, f) = (shape.channels(), size_of::<f32>());
+            for r in 0..m {
+                let x = Window::<f32>::of(xn, r * cx.hidden * f, cx.hidden)?;
+                let mut at = r * c;
+                for (t, rows) in joined {
+                    let mut win = WindowMut::<f32>::of_mut(&mut *y.qkv, at * f, rows)?;
+                    t.project(cx, self.acts, l, &x, &mut win)?;
+                    at += rows;
+                }
+            }
+        }
+        if stacked || rest.iter().any(|(t, ..)| shared(t)) {
             let act = self.acts.q8_1_at(cx.what, cx.hidden, m)?;
             gpu.enqueue_quantize_q8_1_layer(xn, act, l)?;
             let mut at = 0;
-            for (t, rows) in joined {
+            for (t, rows) in joined.into_iter().filter(|_| stacked) {
                 collect_rows(cx, t, xn, m)?;
                 let mut win = WindowMut::<f32>::of_mut(&mut *self.kit.stage, 4 * at, rows * m)?;
                 t.kgemv(cx, act, l, &mut win)?;
                 at += rows * m;
             }
-            self.kit
-                .rows
-                .tm
-                .enqueue(gpu.stream(), self.kit.stage, shape.channels(), m, y.qkv)?;
+            if stacked {
+                let c = shape.channels();
+                let tm = &self.kit.rows.tm;
+                tm.enqueue(gpu.stream(), self.kit.stage, c, m, y.qkv)?;
+            }
             for &(t, to, rows) in rest.iter().filter(|(t, ..)| shared(t)) {
                 collect_rows(cx, t, xn, m)?;
                 kgemv_rows(cx, self.kit, (t, rows), act, l, rows_of(&mut y, to)?)?;
@@ -505,4 +566,91 @@ pub fn rows(
         kit: &mut kit,
     };
     mixer_kda::enqueue(gpu, gpu.stream(), k, &mut proj, (l, m, d), &vecs, st, bufs)
+}
+
+/// [`rows`] over the rows of several sequences, each in place over its own store
+/// ([`mixer_kda::enqueue_seqs`]): the sites run once over all `m` rows.
+pub fn rows_seqs(
+    cx: &GqaCx<'_>,
+    mut kit: RowsKit<'_>,
+    acts: &mut Acts,
+    sites: &KdaSites,
+    (l, d, m): (usize, &KdaDims, usize),
+    seqs: Vec<KdaSeq<'_>>,
+    bufs: KdaBufs<'_>,
+) -> Result<(), GpuError> {
+    let (k, gpu, shape) = (kit.linear, cx.gpu, d.shape);
+    let vecs = sites.vecs(cx.what, cx.w)?;
+    let (stream, at) = (gpu.stream(), (l, m, d));
+    match m {
+        1 => {
+            let mut proj = Step {
+                cx,
+                sites,
+                shape,
+                acts,
+            };
+            mixer_kda::enqueue_seqs(gpu, stream, k, &mut proj, at, &vecs, seqs, bufs)
+        }
+        2..=PASS_ROWS => {
+            let mut proj = Rows {
+                cx,
+                sites,
+                shape,
+                acts,
+                kit: &mut kit,
+            };
+            mixer_kda::enqueue_seqs(gpu, stream, k, &mut proj, at, &vecs, seqs, bufs)
+        }
+        _ => Err(GpuError::shape(
+            cx.what,
+            format!("layer {l}: a pass of {m} rows; a pass runs 1 to {PASS_ROWS}"),
+        )),
+    }
+}
+
+/// [`rows`] over a store that keeps more than a lane of state: the conv ring `ring` and the delta step's
+/// launch `delta`, the caller's own ([`mixer_kda::enqueue_with`]).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "`rows`' arguments, its store in two parts"
+)]
+pub fn rows_with(
+    cx: &GqaCx<'_>,
+    mut kit: RowsKit<'_>,
+    acts: &mut Acts,
+    sites: &KdaSites,
+    (l, d, m): (usize, &KdaDims, usize),
+    ring: &mut DeviceBuffer<f32>,
+    bufs: KdaBufs<'_>,
+    delta: impl FnOnce(DeltaRows<'_>) -> Result<(), GpuError>,
+) -> Result<(), GpuError> {
+    let (k, gpu, shape) = (kit.linear, cx.gpu, d.shape);
+    let vecs = sites.vecs(cx.what, cx.w)?;
+    let (stream, at) = (gpu.stream(), (l, m, d));
+    match m {
+        1 => {
+            let mut proj = Step {
+                cx,
+                sites,
+                shape,
+                acts,
+            };
+            mixer_kda::enqueue_with(gpu, stream, k, &mut proj, at, &vecs, ring, bufs, delta)
+        }
+        2..=PASS_ROWS => {
+            let mut proj = Rows {
+                cx,
+                sites,
+                shape,
+                acts,
+                kit: &mut kit,
+            };
+            mixer_kda::enqueue_with(gpu, stream, k, &mut proj, at, &vecs, ring, bufs, delta)
+        }
+        _ => Err(GpuError::shape(
+            cx.what,
+            format!("layer {l}: a pass of {m} rows; a pass runs 1 to {PASS_ROWS}"),
+        )),
+    }
 }

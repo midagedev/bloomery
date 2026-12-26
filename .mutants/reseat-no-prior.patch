@@ -1,0 +1,11 @@
+--- a/crates/runtime/src/reseat.rs
++++ b/crates/runtime/src/reseat.rs
+@@ -65,7 +65,7 @@
+         for (id, count) in (0u32..).zip(counts.iter_mut()) {
+             let now = f64::from(*count) * per;
+             let was = prior.and_then(|p| p.get(id as usize));
+-            let worth = was.map_or(now, |was| 0.5 * now + 0.5 * was);
++            let worth = was.map_or(now, |_| now);
+             let held = if on_card(id) { bar } else { 0.0 };
+             // At most 1 + PAY of units, far inside the word.
+             *count = ((worth + held) * UNIT).round() as u32;

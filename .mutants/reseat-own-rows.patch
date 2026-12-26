@@ -1,0 +1,11 @@
+--- a/crates/gpu/src/host/reseat.rs
++++ b/crates/gpu/src/host/reseat.rs
+@@ -138,7 +138,7 @@
+     /// A call over the positions `run`: the rows of a call that ended at its first stay.
+     pub fn open(&mut self, run: Range<u32>) -> Result<(), GpuError> {
+         // A failed call left some of its rows, and may have left copies on their way.
+-        let goes_on = self.whole && self.held.end == run.start;
++        let goes_on = false;
+         self.wait()?;
+         self.whole = false;
+         let last = run.end.saturating_sub(ROWS as u32);

@@ -586,6 +586,10 @@ pub struct SwapRule {
     /// the rule was made, every stream's, undecayed; a reset keeps them
     /// ([`SwapRule::usage`]).
     usage: Vec<u64>,
+    /// `layer * experts + id`: how often a kept row routed the expert, as the
+    /// heat the last call at position 0 cleared had it ([`SwapRule::prior`]);
+    /// empty while no such call found any.
+    prior: Vec<f64>,
     in_flight: Vec<usize>,
     pending: Vec<Flip>,
     /// `(row * layers + layer) * top_k`.
@@ -612,8 +616,8 @@ pub struct SwapRule {
 }
 
 impl PartialEq for SwapRule {
-    /// Every field but `usage`, which records the rule's past and decides no
-    /// plan.
+    /// Every field but `usage` and `prior`, which record the rule's past and
+    /// decide no plan.
     fn eq(&self, o: &Self) -> bool {
         self.params == o.params
             && self.shape == o.shape
@@ -864,6 +868,7 @@ impl SwapRule {
             counts: vec![0.0; layers * e],
             unrouted: vec![false; layers],
             usage: vec![0; layers * e],
+            prior: Vec::new(),
             in_flight: vec![0; layers],
             pending: Vec::with_capacity(most),
             rows: vec![0; shape.max_rows * layers * shape.top_k],
@@ -1935,9 +1940,49 @@ impl SwapRule {
     /// the call returns its pick when the rule holds any heat.
     pub fn call_history(&mut self, start: u32) -> bool {
         if start == 0 {
+            self.keep_prior();
             self.clear_heat();
         }
         self.has_history()
+    }
+
+    /// [`SwapRule::prior`] from the heat as it stands, which a call at position
+    /// 0 takes before it clears it; a body whose calls keep the heat takes it
+    /// ahead of its own pick. A stream's heat is its
+    /// kept rows' picks, times `decay` every `every` rows: an expert every row
+    /// routes to settles at `every / (1 - decay)`, which a count is divided by.
+    /// One that fewer rows made reads low, as less is known of it. The streams
+    /// that hold rows weigh the same. A rule that never decays has no such
+    /// number and keeps none.
+    pub fn keep_prior(&mut self) {
+        self.prior.clear();
+        let settled = self.params.every as f64 / (1.0 - self.params.decay);
+        let held = (0..self.live.len()).filter(|&s| self.holds_rows(s));
+        let held: Vec<usize> = held.collect();
+        if held.is_empty() || !settled.is_finite() {
+            return;
+        }
+        let per = 1.0 / (settled * held.len() as f64);
+        let mut prior = vec![0.0; self.cells()];
+        for s in held {
+            for (p, &h) in prior.iter_mut().zip(self.heat_of(s)) {
+                *p += h * per;
+            }
+        }
+        self.prior = prior;
+    }
+
+    /// Layer `layer`'s experts by the share of the kept rows that routed to
+    /// each when the heat was last taken ([`SwapRule::keep_prior`]), 0 to 1 an
+    /// expert for each time a row reads the layer. `None` where there was no
+    /// heat, and before any was taken. The placement was shaped by those rows,
+    /// so a pick behind a prompt weighs them beside the prompt's own
+    /// ([`crate::reseat`]).
+    /// Refused by name: a layer outside the rule.
+    pub fn prior(&self, layer: usize) -> Result<Option<&[f64]>, SwapRuleError> {
+        self.check_layer(layer)?;
+        let e = self.shape.experts;
+        Ok(self.prior.get(layer * e..(layer + 1) * e))
     }
 
     /// Back to the seed: every layer's card set, its away experts away, no
@@ -1947,6 +1992,7 @@ impl SwapRule {
     pub fn reset(&mut self) {
         let e = self.shape.experts;
         self.slot.fill(Slot::Off);
+        self.prior.clear();
         for layer in 0..self.layers {
             let (cap, pin) = (self.capacity[layer], self.pinned[layer]);
             for i in layer * e..(layer + 1) * e {

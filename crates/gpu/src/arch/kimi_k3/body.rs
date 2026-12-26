@@ -26,7 +26,7 @@
 
 use super::kda::{self, KdaSites};
 use super::moe::{MoeDims, routed_of};
-use super::state::{self, Lane, StepIn};
+use super::state::{KdaStore, Lane, StepIn};
 use crate::arch::gated_mla::{self as mla, MlaBufs, MlaSites};
 use crate::arch::hybrid::{Acts, DecodeInput, GqaCx, Site};
 use crate::arch::routed_ffn::{self as ffn, Ffn, FfnKernels, FfnScratch, Glu};
@@ -53,7 +53,6 @@ use crate::model::{
     ChainBody, GpuModel, HostServed, block_count, refuse_reserve_past, refuse_scratch_past,
     stage_run,
 };
-use crate::recur::RecStore;
 use crate::route_body::{sigmoid_8_2, sigmoid_896_16};
 use crate::routed_block::RouterEntry;
 use crate::site::{KGemvKernels, SiteTy};
@@ -105,10 +104,10 @@ pub(super) const DENSE_TYPES: &[SiteTy] = &[SiteTy::Q4K, SiteTy::Q5K, SiteTy::Q6
 
 /// A layer's mixer and its store.
 enum Mixer {
-    /// The recurrent state, its stamp and the conv ring ([`state::kda_store`]).
+    /// The recurrent state, its stamp and the conv ring ([`KdaStore`]).
     Kda {
         sites: Box<KdaSites>,
-        store: Box<RecStore>,
+        store: Box<KdaStore>,
     },
     /// The latent cache, `[ctx][row]` f16, and a K3.1 layer's indexer with its key rows
     /// ([`index::Index`]; `None` in a K3 file), each a room backed as far as the positions fitted
@@ -1085,7 +1084,7 @@ impl Body {
             let mixer = match hp.kind(l) {
                 Kind::Kda => Mixer::Kda {
                     sites: Box::new(kda::load(file, w, &kd, l)?),
-                    store: Box::new(state::kda_store(stream, kd.shape)?),
+                    store: Box::new(KdaStore::new(stream, kd.shape)?),
                 },
                 Kind::Mla => Mixer::Mla {
                     sites: Box::new(MlaSites::load(file, w, &md, l)?),
@@ -1296,7 +1295,7 @@ impl Body {
             .get_mut(l)
             .ok_or_else(|| GpuError::shape(ALONE, format!("layer {l} of {n_layers}")))?;
         if let Mixer::Kda { store, .. } = &mut layer.mixer {
-            state::clear_store(stream, store)?;
+            store.clear(stream)?;
         }
         let cx = step_cx(gpu, w, k, hp, *ctx);
         let Scratch {
@@ -1809,7 +1808,7 @@ impl Body {
         ckpt.apply(stream, &mut stores)?;
         for layer in layers.iter_mut() {
             if let Mixer::Kda { store, .. } = &mut layer.mixer {
-                store.restamp_at(stream, 0, *held)?;
+                store.stand_at(stream, *held)?;
             }
         }
         Ok(())
@@ -1870,10 +1869,7 @@ fn copied(layers: &mut [Layer]) -> Vec<&mut DeviceBuffer<f32>> {
             Mixer::Kda { store, .. } => Some(&mut **store),
             Mixer::Mla { .. } => None,
         })
-        .flat_map(|store| {
-            let RecStore { state, ring, .. } = store;
-            [state, ring]
-        })
+        .flat_map(KdaStore::parts_mut)
         .collect()
 }
 
@@ -2159,7 +2155,7 @@ impl ChainBody for Body {
     }
 
     /// Every delta store back to a fresh one in place (a captured chain keeps their addresses,
-    /// [`state::clear_store`]), every room's pages given back (the addresses stay) and every
+    /// [`KdaStore::clear`]), every room's pages given back (the addresses stay) and every
     /// checkpoint dropped. The latent caches' contents need nothing: no row at or past the live
     /// count is read, and every row below it is written by its own step first.
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
@@ -2168,7 +2164,7 @@ impl ChainBody for Body {
         let stream = gpu.stream();
         for layer in &mut self.layers {
             if let Mixer::Kda { store, .. } = &mut layer.mixer {
-                state::clear_store(stream, store)?;
+                store.clear(stream)?;
             }
         }
         self.giveback.phases.clear = t0.elapsed();
@@ -2248,7 +2244,7 @@ impl ChainBody for Body {
 }
 
 enum MixerSeq {
-    Kda(Box<RecStore>),
+    Kda(Box<KdaStore>),
     Mla {
         cache: RoomTensor<u16>,
         index_keys: Option<RoomTensor<u16>>,
@@ -2272,7 +2268,7 @@ impl crate::model::Slots for Body {
         for (l, layer) in self.layers.iter().enumerate() {
             layers.push(match &layer.mixer {
                 Mixer::Kda { .. } => {
-                    MixerSeq::Kda(Box::new(state::kda_store(stream, self.kda.shape)?))
+                    MixerSeq::Kda(Box::new(KdaStore::new(stream, self.kda.shape)?))
                 }
                 Mixer::Mla { index, .. } => {
                     let bufs = self.hp.pos_bufs(l);

@@ -7,7 +7,7 @@ use crate::folder::{self, Keep};
 use crate::test_support::{Entries, temp_dir, tokenizer, write_folder};
 
 /// The counts of a model of this shape, as its config spells them.
-struct Shape {
+pub(super) struct Shape {
     layers: usize,
     /// The latent layers; the others are delta ones.
     latent: fn(usize) -> bool,
@@ -37,7 +37,7 @@ struct Shape {
 }
 
 /// Ling 3.3 Flash.
-const REAL: Shape = Shape {
+pub(super) const REAL: Shape = Shape {
     layers: 72,
     latent: |l| l % 8 == 7,
     clamp: |l| if l < 64 { 0 } else { 10 },
@@ -67,7 +67,7 @@ const REAL: Shape = Shape {
 /// A model small enough to write: a dense and a routed layer of each kind, whole scale blocks a row,
 /// and the last block of the key latent's rows a partial one; the last layer's routed experts and its
 /// shared one clamp at different bounds.
-const TOY: Shape = Shape {
+pub(super) const TOY: Shape = Shape {
     layers: 4,
     latent: |l| l % 2 == 1,
     clamp: |l| if l < 3 { 0 } else { 10 },
@@ -95,7 +95,7 @@ const TOY: Shape = Shape {
 };
 
 /// The config of a model of `s`, in the checkpoint's own spelling.
-fn config(s: &Shape) -> Json {
+pub(super) fn config(s: &Shape) -> Json {
     let limits = |of: fn(usize) -> u32| (0..s.layers).map(of).collect::<Vec<u32>>();
     let kinds: Vec<u32> = (0..s.layers).map(|l| u32::from(!(s.latent)(l))).collect();
     let mut text = json!({
@@ -366,7 +366,7 @@ fn each_limit_list_makes_its_own_key() {
 /// The bytes of the toy folder's tensor `i` of `dtype` and `n` values: E4M3 codes of every
 /// exponent, F32 values of many mantissa bits around the checkpoint's scales, and BF16 ones no two
 /// neighbours share.
-fn bytes(i: usize, dtype: Dtype, n: usize) -> Vec<u8> {
+pub(super) fn bytes(i: usize, dtype: Dtype, n: usize) -> Vec<u8> {
     let at = |j: usize| j * 37 + i * 11;
     match dtype {
         Dtype::F8E4M3 => (0..n)
@@ -406,6 +406,11 @@ fn the_toy_folder_s_values_reach_the_quantizer_in_the_file_s_layout() {
         .collect();
     let dir = temp_dir("ling33-source");
     write_folder(&dir, &tensors, &config, &tokenizer("bailingmoe2"));
+    std::fs::write(
+        dir.join("generation_config.json"),
+        r#"{"do_sample":true,"temperature":1.0,"top_k":20,"top_p":0.95}"#,
+    )
+    .unwrap();
     let source = crate::quantize_source::open(&quantize::cli::HfInput {
         dir: dir.clone(),
         arch: None,
@@ -417,6 +422,16 @@ fn the_toy_folder_s_values_reach_the_quantizer_in_the_file_s_layout() {
     assert_eq!(
         source.value("tokenizer.ggml.pre"),
         Some(&Value::String("bailingmoe2".into()))
+    );
+    // The publisher's sampling defaults, which the server starts each request from.
+    assert_eq!(
+        gguf::sampling::General::read_with(|key| source.value(key)).unwrap(),
+        gguf::sampling::General {
+            temp: Some(1.0),
+            top_k: Some(20),
+            top_p: Some(0.95),
+            ..Default::default()
+        }
     );
     let decl: BTreeMap<String, (GgmlType, Vec<u64>, u64)> = source
         .tensors()

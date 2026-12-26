@@ -1,0 +1,15 @@
+# lingr7 mutant save-without-the-turn
+# clause: a_save_carries_the_newest_turns_start (cargo test -p bloomery-runtime)
+# site: crates/runtime/src/seqstate.rs: a save carries the first point, the anchors and the last alone
+# expected red: FAILED: [20, 100, 180] where [20, 100, 150, 180] is wanted
+--- a/crates/runtime/src/seqstate.rs
++++ b/crates/runtime/src/seqstate.rs
+@@ -751,7 +751,7 @@
+     pub fn save_points(&self, pos: u32) -> Vec<u32> {
+         let held: Vec<u32> = self.points.iter().map(|p| p.pos).collect();
+         let mut carried = save_points(&held, pos, self.every);
+-        let turn = self.points.iter().rev().find(|p| p.turn && p.pos < pos);
++        let turn = self.points.iter().rev().find(|p| p.turn && p.pos < pos && self.cap == 0);
+         if let Some(Err(i)) = turn.map(|t| carried.binary_search(&t.pos)) {
+             carried.extend(turn.map(|t| t.pos));
+             carried[i..].rotate_right(1);

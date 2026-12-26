@@ -77,9 +77,10 @@ use bloomery_gpu::host::bulk::{
     BulkCfg, BulkHost, BulkLane, BulkStats, HeldFailure, Loan, LoanLayer, Ring, Rooms, Segment,
 };
 use bloomery_gpu::host::bulk_share::{BulkShare, ShareShape, ShareStats, copy_of};
+use bloomery_gpu::host::reseat::tally;
 use bloomery_gpu::host::slots::{HOST, Slot};
 use bloomery_gpu::host::swap::Residency;
-use bloomery_gpu::host::swap::{CallCfg, Piece, SwapSource, Transform};
+use bloomery_gpu::host::swap::{Piece, SwapSource, Transform};
 use bloomery_gpu::{WindowMut, make_beside};
 use bloomery_levers::PrefillBulk;
 use model::arch::deepseek41::batch::{
@@ -87,6 +88,7 @@ use model::arch::deepseek41::batch::{
 };
 use model::arch::names::routed_stacks;
 use model::r8file::R8Pair;
+use runtime::reseat::ROWS;
 use runtime::xsplit::Constants;
 
 use super::*;
@@ -649,7 +651,7 @@ pub(in crate::body) struct Bulk {
     n_embd: usize,
     ff: usize,
     n_expert: usize,
-    /// Per layer the picks of the call's last [`PICK_ROWS`] rows, over its
+    /// Per layer the picks of the call's last [`ROWS`] rows, over its
     /// passes.
     tails: Vec<Vec<u32>>,
     /// Layers the last pass ran in bulk.
@@ -1281,7 +1283,7 @@ impl Bulk {
         let hosted = share.split(stream, (hybrid, l), (lane, ring), |seg, places, held| {
             copied.run(gpu, (&mut *ffn, b, &mut *k), l, (seg, places, held), rows)
         })?;
-        share.keep_last(PICK_ROWS, &mut tails[at]);
+        share.keep_last(ROWS, &mut tails[at]);
         if next {
             self.ahead(hybrid, l + 1)?;
         }
@@ -1688,29 +1690,30 @@ impl Body {
         }
         k.close(gpu, w, batch)?;
         let (stream, t0) = (gpu.stream(), Instant::now());
-        if !(kept && self.levers.hoststream && self.hybrid.call_begin(stream, PICK)?) {
+        let Some(policy) = self.levers.reseat.filter(|_| kept) else {
             return Ok(());
-        }
-        let mut picked: Result<[u64; 2], GpuError> = Ok([0; 2]);
-        for (l, tail) in (k.first..).zip(&k.tails) {
-            if self.ffn.bulk_resident(l)? == 0 || tail.is_empty() {
-                continue;
+        };
+        // This body's calls keep the heat of the text before them, which the pick then weighs.
+        self.hybrid.keep_prior();
+        let mut layers = Vec::with_capacity(k.tails.len());
+        for l in k.first..k.first + k.tails.len() {
+            if self.ffn.bulk_resident(l)? > 0 {
+                layers.push(l);
             }
-            let mut counts = vec![0; k.n_expert];
-            for &id in tail {
-                counts[id as usize] += 1;
-            }
-            picked = picked.and_then(|[n, unread]| {
-                let pick = self.hybrid.call_pick_after(stream, l, &counts)?;
-                self.hybrid.call_reader(l, stream)?;
-                Ok([n + pick.admitted as u64, unread + pick.unread as u64])
-            });
         }
-        self.hybrid.call_end(stream, picked.is_ok())?;
-        let [picked, unread] = picked?;
-        k.loans.picked += picked;
-        k.loans.unread += unread;
-        k.loans.pick_us += micros(t0);
+        let (first, tails) = (k.first, &k.tails);
+        let did = self
+            .hybrid
+            .reseat(stream, (layers, k.n_expert), policy, |l, counts| {
+                let tail = &tails[l - first];
+                tally(tail, counts)?;
+                Ok((tail.len() / N_USED) as u32)
+            })?;
+        if let Some(did) = did {
+            k.loans.picked += did.moved as u64;
+            k.loans.unread += did.unread as u64;
+            k.loans.pick_us += micros(t0);
+        }
         Ok(())
     }
 
@@ -1848,6 +1851,7 @@ impl Body {
                     hosted: even.hosted + odd.hosted,
                     host_slots: even.host_slots + odd.host_slots,
                     copied: even.copied + odd.copied,
+                    balanced: even.balanced + odd.balanced,
                     later: even.later + odd.later,
                     wait_us: even.wait_us + odd.wait_us,
                     split_us: even.split_us + odd.split_us,
@@ -1980,20 +1984,6 @@ impl std::fmt::Display for LoanStats {
         f.write_str(&parts.join("; "))
     }
 }
-
-/// The pick after a call in bulk: an expert any row it counts reached may take
-/// the place of one fewer reached.
-const PICK: CallCfg = CallCfg { floor: 1 };
-
-/// The rows that pick counts, a layer's last of the call. The text after a
-/// prompt routes as the prompt's end does: of the routed slots of the 8 steps
-/// after 16,384 ids of prose, 60.6 % lay on the card behind a pick by the last
-/// 2,048 rows and 55.6 % behind one by all of them [replayed on the recorded
-/// routes, 1,561 card experts, 2026-12-22]. A pick, where counts as heat would
-/// do for a seed by rank: the load seeds each layer with an id prefix, which
-/// held 28.1 % of those slots, and the machine's own passes move 24 experts at
-/// a time where the pick after that prompt moved some 1,370.
-const PICK_ROWS: usize = 2048;
 
 fn micros(t0: Instant) -> u64 {
     u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX)

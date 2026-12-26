@@ -36,7 +36,7 @@ default:
 # 빠른 루프: 타입 검사만, 커널은 안 만든다. 의존을 고친 뒤 cargo가 박스 쪽 Cargo.lock을 고쳐 쓰면 lock-back.sh가
 # 그것을 이 트리로 가져온다 — box.sh는 한 방향으로만 싣는다.
 check:
-    BLOOMERY_BOX_GET=Cargo.lock ./tools/box.sh 'cargo check --workspace --all-targets --features gpu,bloomery-metal/pipeline-scan,bloomery-metal/encode-trace,bloomery-gpu-gates/deepseek41,bloomery-gpu-gates/vision,bloomery-gpu-gates/glm5next,bloomery-gpu-gates/mimo2,bloomery-gpu-gates/solar2,bloomery-gpu-gates/minimaxm3,bloomery-gpu-gates/flint,bloomery-gpu-gates/kimik3,bloomery-gpu-gates/gemma-embedding2,bloomery-gpu-gates/gemma4a,bloomery-gpu-gates/mistrallarge4,bloomery-gpu-gates/glmloop,bloomery-gpu-gates/hy4,bloomery-gpu-gates/ernie55,bloomery-gpu-gates/clef,bloomery-gpu-gates/ergo,bloomery-gpu-gates/glimmer,bloomery-gpu-gates/mistral5-chat,bloomery-gpu-gates/hf,bloomery-gpu-gates/glm5next-hf,bloomery-gpu-glm5next/hf,bloomery-decision/safetensors'
+    BLOOMERY_BOX_GET=Cargo.lock ./tools/box.sh 'cargo check --workspace --all-targets --features gpu,bloomery-metal/pipeline-scan,bloomery-metal/encode-trace,bloomery-gpu-gates/deepseek41,bloomery-gpu-gates/vision,bloomery-gpu-gates/glm5next,bloomery-gpu-gates/mimo2,bloomery-gpu-gates/solar2,bloomery-gpu-gates/minimaxm3,bloomery-gpu-gates/flint,bloomery-gpu-gates/kimik3,bloomery-gpu-gates/gemma-embedding2,bloomery-gpu-gates/gemma4a,bloomery-gpu-gates/mistrallarge4,bloomery-gpu-gates/glmloop,bloomery-gpu-gates/ling33,bloomery-gpu-gates/hy4,bloomery-gpu-gates/ernie55,bloomery-gpu-gates/clef,bloomery-gpu-gates/ergo,bloomery-gpu-gates/glimmer,bloomery-gpu-gates/mistral5-chat,bloomery-gpu-gates/hf,bloomery-gpu-gates/glm5next-hf,bloomery-gpu-glm5next/hf,bloomery-decision/safetensors'
     BLOOMERY_BOX_GET=Cargo.lock ./tools/lock-back.sh
 
 # check와 같은 이유로 `--features gpu`. 이 피처를 켠 것이 기준 계기다(R26). V4.1 op 게이트의 피처
@@ -44,7 +44,7 @@ check:
 # V4.1 커널의 컴파일러 결함은 여기가 아니라 op 게이트 빌드에서 드러난다.
 # lint. 에러 0이 계약이고 경고 수는 RESULTS/AGENTS에 적힌 기준선과 비교한다.
 lint:
-    ./tools/box.sh 'cargo clippy --workspace --all-targets --features gpu,bloomery-metal/pipeline-scan,bloomery-metal/encode-trace,bloomery-gpu-gates/deepseek41,bloomery-gpu-gates/vision,bloomery-gpu-gates/glm5next,bloomery-gpu-gates/mimo2,bloomery-gpu-gates/solar2,bloomery-gpu-gates/minimaxm3,bloomery-gpu-gates/flint,bloomery-gpu-gates/kimik3,bloomery-gpu-gates/gemma-embedding2,bloomery-gpu-gates/gemma4a,bloomery-gpu-gates/mistrallarge4,bloomery-gpu-gates/glmloop,bloomery-gpu-gates/hy4,bloomery-gpu-gates/ernie55,bloomery-gpu-gates/clef,bloomery-gpu-gates/ergo,bloomery-gpu-gates/glimmer,bloomery-gpu-gates/mistral5-chat,bloomery-gpu-gates/hf,bloomery-gpu-gates/glm5next-hf,bloomery-gpu-glm5next/hf,bloomery-decision/safetensors'
+    ./tools/box.sh 'cargo clippy --workspace --all-targets --features gpu,bloomery-metal/pipeline-scan,bloomery-metal/encode-trace,bloomery-gpu-gates/deepseek41,bloomery-gpu-gates/vision,bloomery-gpu-gates/glm5next,bloomery-gpu-gates/mimo2,bloomery-gpu-gates/solar2,bloomery-gpu-gates/minimaxm3,bloomery-gpu-gates/flint,bloomery-gpu-gates/kimik3,bloomery-gpu-gates/gemma-embedding2,bloomery-gpu-gates/gemma4a,bloomery-gpu-gates/mistrallarge4,bloomery-gpu-gates/glmloop,bloomery-gpu-gates/ling33,bloomery-gpu-gates/hy4,bloomery-gpu-gates/ernie55,bloomery-gpu-gates/clef,bloomery-gpu-gates/ergo,bloomery-gpu-gates/glimmer,bloomery-gpu-gates/mistral5-chat,bloomery-gpu-gates/hf,bloomery-gpu-gates/glm5next-hf,bloomery-gpu-glm5next/hf,bloomery-decision/safetensors'
 
 # The build without `vision` of the bins that refuse an image request by name — serve_seats/ds41.rs:444 and glm.rs:825 (--mmproj),
 # decide.rs:545 (the Qwen3.5 seat's encoder), gate_glm5next_e2e.rs:5146 (--only media-seat). One bin takes one feature set (tools/recipes.py's
@@ -1274,7 +1274,7 @@ release-build-windows *ARGS:
 # `<verdict>.d/tapes/` holds them, and publishing is the maintainer's own command, never this recipe's:
 # `python3 tools/release/tape.py publish <verdict> [--dry-run]` (docs/performance.md, "A headline number's tape").
 release-sitting VERSION CELLS *ARGS:
-    ./tools/box.sh '{{precheck}} && case " {{ARGS}} " in *" --binary tree "*) cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,vision,gemma-embedding2,hf,checkpoint,ergo,mistral5-chat,glimmer,glmloop --release --bin bloomery-serve;; esac && bash tools/release/sitting.sh --version {{VERSION}} --cells {{CELLS}} --hold-owner {{env_var_or_default("BLOOMERY_HOLD_OWNER", "rel")}} {{ARGS}}'
+    ./tools/box.sh '{{precheck}} && case " {{ARGS}} " in *" --binary tree "*) cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,vision,gemma-embedding2,hf,checkpoint,ergo,mistral5-chat,glimmer,glmloop,ling33 --release --bin bloomery-serve;; esac && bash tools/release/sitting.sh --version {{VERSION}} --cells {{CELLS}} --hold-owner {{env_var_or_default("BLOOMERY_HOLD_OWNER", "rel")}} {{ARGS}}'
 
 build-decode:
     ./tools/box.sh 'cargo build --release -p bloomery-model --bin bloomery-decode'
@@ -2984,12 +2984,14 @@ dump-lev OUT='$BLOOMERY_DATA/lev/4b/ref':
 # again, `/metrics` counts both, and with no time to live nothing idles out.
 # Mistral 5's chat on the fixture cut of its tekken vocabulary (mistral5): the 23 text chats' prompt ids against mistral-common's, the reply split into
 # reasoning, content and calls, and the effort words, through the request preparation the row's template is served with.
+# Ling 3.3's chat on its publisher's template (ling33): GLM's call tags a line each, parsed at every cut of the reply and rendered back
+# to the reply's own bytes, the thinking switch in each spelling, image and video parts refused by name, and a raw prompt held to the seat's rule.
 # A chat clip and an embeddings clip against a mock decoder (src/media, src/api, src/arch/gemma4v): both part spellings, the
 # plan before the text, the placeholders paired by id and order, an embeddings input's images and audio charged before its clips
 # are planned, every named refusal, `/props` `modalities.video`. The decoder's own subprocess rules (src/video): an ffprobe past
 # its limit and an ffmpeg that does not end after its last frame are killed and named; a decode is taken only when ffmpeg ended well.
 gate-serve:
-    ./tools/box.sh 'bash tools/gate.sh -p bloomery-serve --lib --test serve --test dsml --test glmxml --test hermes --test qwenxml --test mistral --test callstream --test limits --test fields --test samplers --test anthropic --test penalty --test sampdraft --test contract --test hy4 --test inkling2 --test ergocall --test cache_ttl --test jsonstart --test mistral5 -- --include-ignored --nocapture'
+    ./tools/box.sh 'bash tools/gate.sh -p bloomery-serve --lib --test serve --test dsml --test glmxml --test hermes --test qwenxml --test mistral --test callstream --test limits --test fields --test samplers --test anthropic --test penalty --test sampdraft --test contract --test hy4 --test inkling2 --test ergocall --test cache_ttl --test jsonstart --test mistral5 --test ling33 -- --include-ignored --nocapture'
 
 # The server's video decode against a real ffmpeg (crates/serve/tests/video.rs): a lossless clip whose every frame is one colour
 # naming its index, probed (its frame count counted by decoding where the container states none), planned by a tick rule
@@ -3257,6 +3259,12 @@ gate-gpu-ernie55-e2e:
 gate-gpu-glmloop-e2e:
     BLOOMERY_MODEL=glm_loop ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glmloop-e2e && __g=$(. tools/ref/ref-paths.sh && gguf_model) && __m=$(. tools/ref/ref-paths.sh && echo "${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/$GGUF_FIXTURE_MIX") && __l=$(. tools/ref/ref-paths.sh && echo "${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/$GGUF_FIXTURE_LOWBIT") && __p=$(. tools/ref/ref-paths.sh && echo "${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/$GGUF_FIXTURE_PUBLISHED") && __c=$(. tools/ref/ref-paths.sh && echo "${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/$GGUF_FIXTURE_LLAMA_CPP") && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glmloop --release --bin gate_glmloop_e2e --bin generate_glmloop --bin ppl_glmloop && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glmloop_e2e "$__g" "$__m" "$__l" "$__p" "$__c"'
 
+# The Ling 3.3 body (crates/gpu-ling33) end to end on the cut's GGUFs, against the reference sets of the publisher's forward
+# (`fx-tf-ling33`; tools/ref/ling33-dump.sh): gate_ling33_e2e's doc names its loads and clauses.
+# Fixture-only (tools/ref/fixture-only.sh): the sets are the cut's.
+gate-gpu-ling33-e2e:
+    BLOOMERY_MODEL=bailingmoe3 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ling33-e2e && . tools/ref/ref-paths.sh && __g=$(gguf_model) && __r="${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}" && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features ling33 --release --bin gate_ling33_e2e && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ling33_e2e "$__g" "$__r/$GGUF_FIXTURE_Q8" "$__r/$GGUF_FIXTURE_IQ3" "$__r/$GGUF_FIXTURE_IQ2"'
+
 # The GLM-5.4 seat of bloomery-serve on the cut's GGUF (gate_glmloop_serve's doc): one server at ctx 4096 loads (arch glm_loop, one slot),
 # listens, answers a chat turn and keeps the prefix a request shares with the slot, by position within the rings' reach or back to a prompt
 # call's checkpoint; a server at the serving defaults with a sixth of the experts on the host reads long prompts by whole layers (from the
@@ -3267,6 +3275,25 @@ gate-gpu-glmloop-e2e:
 # of a newly built binary took 61 s to listen, a later one 3 s.
 gate-gpu-glmloop-serve:
     BLOOMERY_MODEL=glm_loop ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glmloop-serve && __g=$(. tools/ref/ref-paths.sh && gguf_model) && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop --release --bin bloomery-serve --bin gate_glmloop_serve && D=target/glmloop-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_REF_MODEL="$__g" BLOOMERY_GATE_BOUND=900 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glmloop_serve --dir $D'
+
+# The Ling 3.3 seat of bloomery-serve on the cut in the mix of the smaller file (gate_ling33_serve's doc): one server at ctx 4096 loads
+# (arch bailingmoe3), listens, answers a chat turn, keeps the prefix a request shares with the slot at the slot's end or back at a
+# prompt call's checkpoint, and refuses a raw prompt with a media placeholder by name; two servers over one folder keep every id before an
+# edited message and before another conversation's first, and answer from the first one's cache and slot files; servers at the serving defaults with some of the
+# experts on the host move them, plan without the bulk prompt where the card cannot lend its segments, read long prompts by whole layers and
+# grow the cache past its floor; the lookup draft answers the plain ids, and two slots answer together as each alone; a server over a
+# scripted engine parses a call in the template's own markup. The reasoning-split and
+# turn-end clauses read the model's text and are the real file's (Tag::FileBound). Fixture-only (tools/ref/fixture-only.sh). One card.
+gate-gpu-ling33-serve:
+    BLOOMERY_MODEL=bailingmoe3 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ling33-serve && __g=$(. tools/ref/ref-paths.sh && echo "${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/$GGUF_FIXTURE_IQ2") && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop,ling33 --release --bin bloomery-serve --bin gate_ling33_serve && D=target/ling33-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_REF_MODEL="$__g" BLOOMERY_GATE_BOUND=900 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ling33_serve --dir $D'
+
+# The Ling 3.3 seat with its DSpark draft on the cut (gate_ling33_serve --draft; the draft is the released one reading the cut's
+# layers, GGUF_FIXTURE_DSPARK of tools/ref/models/bailingmoe3.sh, which holds the command that makes it): one server with the draft and
+# one without answer the same six requests with the same ids, and the draft's context, read off its `draft context` records, is the whole
+# prompt behind an edited message and the ids since the kept prefix behind a conversation put back from the prompt cache. Fixture-only
+# (tools/ref/fixture-only.sh). One card.
+gate-gpu-ling33-serve-draft:
+    BLOOMERY_MODEL=bailingmoe3 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ling33-serve-draft && __g=$(. tools/ref/ref-paths.sh && echo "${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/$GGUF_FIXTURE_IQ2") && __d=$(. tools/ref/ref-paths.sh && echo "${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/$GGUF_FIXTURE_DSPARK") && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop,ling33 --release --bin bloomery-serve --bin gate_ling33_serve && D=target/ling33-serve-draft-gate && rm -rf $D && mkdir -p $D && BLOOMERY_REF_MODEL="$__g" BLOOMERY_GATE_BOUND=900 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ling33_serve --dir $D --draft "$__d"'
 
 # bloomery-quantize on ERNIE 5.5 Flash Preview (crates/model-hf/tests/ernie55_quantize.rs; docs/quantize.md's ERNIE rows), host only
 # (--cpu, no card): a toy folder of the three layer kinds in every stored format through the plan (the FP8 128-block projections Q8_0 by
@@ -3373,9 +3400,10 @@ gate-ernie55-trunk:
 # checkpoint folder opened once on the main thread and loaded from its header and part source. Two slots answer as each does alone (the shared
 # slot clauses, two more loads); one server at ctx 4096 loads (arch ernie5_5, one slot, the cut's layers), listens, answers a chat turn and keeps the
 # prefix a request shares with the slot up to the last prompt call's end (a checkpoint of the HCA window and compressor rings; the first
-# reply wraps both rings, and the extended request's ids equal the same request's on an empty slot). The reasoning-split and turn-end clauses read the model's text and are the real folder's (Tag::FileBound). Fixture-only
+# reply wraps both rings, and the extended request's ids equal the same request's on an empty slot); a server under the router's resident bonus
+# and the census answers and writes the census. The reasoning-split and turn-end clauses read the model's text and are the real folder's (Tag::FileBound). Fixture-only
 # (tools/ref/fixture-only.sh): the real folder's serve is the milestone's hand check. One card (any idle one). Predicted wall [derived: two
-# plan-only starts, one fixture load of the three-layer cut and the max-ctx arm's, and a first start of the new binary's GPU code ~25 s (the
+# plan-only starts, one fixture load of the three-layer cut, the max-ctx arm's and the router levers', and a first start of the new binary's GPU code ~25 s (the
 # solar2 seat's first-start measure)]: under 4 min after a warm build.
 gate-gpu-ernie55-serve:
     BLOOMERY_MODEL=ernie5_5 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ernie55-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_ernie55_serve && D=target/ernie55-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_BOUND=600 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ernie55_serve --dir $D'
@@ -3495,7 +3523,7 @@ gate-q38-serve-rules:
 # widen this gate's reach to every file of the lib. Host only, no card or gate lock.
 [group('host')]
 gate-serve-draft-rules:
-    ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop,mistral5 --bin bloomery-serve --bin bloomery-serve-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop --release --bin bloomery-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,vision,gemma-embedding2,hf --release --bin bloomery-serve-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,gemma-embedding2,hf --release --bin bloomery-serve-qwen38 && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop --bin gate_serve_preflight'
+    ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop,ling33,mistral5 --bin bloomery-serve --bin bloomery-serve-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop,ling33 --release --bin bloomery-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,vision,gemma-embedding2,hf --release --bin bloomery-serve-ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,gemma-embedding2,hf --release --bin bloomery-serve-qwen38 && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glmloop,ling33 --bin gate_serve_preflight'
 
 # The V4.1 binaries' `--place` word (`generate::Place`, behind the deepseek41 feature like bind): each alias and its card
 # list (`a6000+3090` is `bp`) planning the machine its plan function makes, a list word planning its own cards, and every
@@ -3782,7 +3810,7 @@ weekly-gpu-ds41-flowcounts:
 # The draft arm runs at BLOOMERY_MTP_WIDTH=fixed: the gate pins the draft's tokens, and the width chooser's `cost` mode
 # decides on host wall time, so under load it verifies only its warm-up passes.
 # The plain arm runs at BLOOMERY_ROUTE_RESIDENT_BONUS=0: an unset bonus is not 0 on a V4.1 decode with a hot subset on the card and 0
-# beside a draft (its verify rows pick without it), so the plain arm is pinned to the draft arm's picks; gate_serve_start's (s11)
+# beside a draft (the default was measured on plain decode), so the plain arm is pinned to the draft arm's picks; gate_serve_start's (s11)
 # holds the unset default and the draft's 0.
 # Two loads, each its own tools/gpu-gate.sh run: the gate compares the CLI's two arms as shipped; logs in target/draft-gate/.
 [group('v41-load')]
@@ -5812,6 +5840,28 @@ gate-gpu-ling33-kernels:
     ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_ling33_kernels && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ling33_kernels'
 
 # --- end ling33-kernels ---
+# --- ling33-dspark ---
+
+# Ling 3.3's verify of a block draft's rows (crates/gpu-ling33/src/draft/pass.rs) through the session on two mixes of the
+# cut, each with half its experts on the host and with all of them on the card: rows, commits, checkpoints and taps against
+# the plain steps, bit for bit (gate_ling33_dspark's doc). The draft is not in it: `gate_ling33_dspark real` runs it
+# on the whole file, tools/ref/ling33-dspark-ref.py holds its first block to the publisher's weights, and gate-gpu-ling33-serve-draft
+# serves with it. One card (any).
+gate-gpu-ling33-dspark:
+    python3 tools/ref/ling33-dspark-ref.py --self-test
+    BLOOMERY_MODEL=bailingmoe3 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ling33-dspark && . tools/ref/ref-paths.sh && __g=$(gguf_model) && __r="${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}" && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features ling33 --release --bin gate_ling33_dspark && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ling33_dspark cut "$__g" "$__r/$GGUF_FIXTURE_IQ2"'
+
+# --- end ling33-dspark ---
+# --- ling33-slots ---
+
+# Ling 3.3's resident sequences (crates/gpu-ling33/src/slots.rs) on two mixes of the cut, each loaded with half its experts
+# on the host, with all of them on the card and under the resident bonus: passes over 2 to 4 slots, prompts between them, a
+# slot cut back to a checkpoint and one parked, each against its sequence alone bit for bit, and the slots harness
+# (gate_ling33_slots' doc). gate-gpu-ling33-serve holds the seat's --parallel. One card (any).
+gate-gpu-ling33-slots:
+    BLOOMERY_MODEL=bailingmoe3 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ling33-slots && . tools/ref/ref-paths.sh && __g=$(gguf_model) && __r="${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}" && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features ling33 --release --bin gate_ling33_slots && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ling33_slots "$__g" "$__r/$GGUF_FIXTURE_IQ2"'
+
+# --- end ling33-slots ---
 # --- inkling2attn ---
 
 # Inkling 2's attention path on one card (gate_inkling2_attn's doc): the projection epilogues of a visit — the q channel

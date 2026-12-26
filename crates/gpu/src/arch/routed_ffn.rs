@@ -1,5 +1,6 @@
-//! The SiTU feed-forward blocks over one row ([`ffn`]) or a pass's rows ([`ffn_rows`]), common to
-//! the families that run them (Raon-1: llama.cpp `src/models/raon1.cpp`; Kimi K3: `src/models/kimi-k3.cpp`):
+//! The feed-forward blocks of an all-resident layer over one row ([`ffn`]) or a pass's rows ([`ffn_rows`]),
+//! common to the families that run them (Raon-1: llama.cpp `src/models/raon1.cpp`; Kimi K3:
+//! `src/models/kimi-k3.cpp`, both under SiTU; Ling 3.3's block draft, under the SiLU gate):
 //! the dense SiTU-GLU block of the leading layers and the routed block with its shared expert
 //! (`build_ffn` / `build_moe_ffn` at `LLM_FFN_SITU`, the shared expert added after the routed
 //! sum).
@@ -50,51 +51,51 @@ pub use crate::route_body::sigmoid_128_6;
 const WHAT: &str = "routed ffn";
 
 /// A gate·up·down block's three sites.
-pub(crate) struct Glu {
-    pub(crate) gate: Site,
-    pub(crate) up: Site,
-    pub(crate) down: Site,
+pub struct Glu {
+    pub gate: Site,
+    pub up: Site,
+    pub down: Site,
     /// The block's width: the gate's and up's rows.
-    pub(crate) ff: usize,
+    pub ff: usize,
 }
 
 impl Glu {
-    pub(crate) fn sites(&self) -> [&Site; 3] {
+    pub fn sites(&self) -> [&Site; 3] {
         [&self.gate, &self.up, &self.down]
     }
 }
 
 /// The latent pair around a routed layer's experts: the two sites and the
 /// latent width the experts run at.
-pub(crate) struct Latent {
+pub struct Latent {
     /// `hidden → width`: the normed row the experts read.
-    pub(crate) down: Site,
+    pub down: Site,
     /// `width → hidden`: the routed sum.
-    pub(crate) up: Site,
+    pub up: Site,
     /// The width the experts read and write.
-    pub(crate) width: usize,
+    pub width: usize,
 }
 
 /// A routed layer's resident pieces.
-pub(crate) struct Routed {
+pub struct Routed {
     /// The F32 router rows and the selection bias.
-    pub(crate) router: String,
-    pub(crate) bias: String,
+    pub router: String,
+    pub bias: String,
     /// The gate, up and down stacks' names.
-    pub(crate) stacks: [String; 3],
-    pub(crate) shared: Glu,
+    pub stacks: [String; 3],
+    pub shared: Glu,
     /// The latent pair, for a file whose experts run in a latent space; the
     /// router and the shared expert read the full-width row either way.
-    pub(crate) latent: Option<Box<Latent>>,
+    pub latent: Option<Box<Latent>>,
     /// The gain of the RMS norm on the routed sum (over the experts' width,
     /// before the latent up), for a file that has one.
-    pub(crate) sum_norm: Option<String>,
+    pub sum_norm: Option<String>,
 }
 
 impl Routed {
     /// The sites a layer's launches read: the shared expert's, then the
     /// latent pair's.
-    pub(crate) fn sites(&self) -> Vec<&Site> {
+    pub fn sites(&self) -> Vec<&Site> {
         let mut out: Vec<&Site> = self.shared.sites().to_vec();
         if let Some(lat) = &self.latent {
             out.extend([&lat.down, &lat.up]);
@@ -113,22 +114,22 @@ impl Routed {
 /// the dense block's: the routed experts' width, the latent's (where the
 /// layers have one) and the form the card leg's down reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RoutedShape {
+pub struct RoutedShape {
     /// A routed expert's width: a gate·up slot's rows.
-    pub(crate) expert_ff: usize,
+    pub expert_ff: usize,
     /// The latent width, for layers with a [`Latent`] pair or a sum norm
     /// over a latent row; `None` runs the experts at the model's width.
-    pub(crate) latent: Option<usize>,
+    pub latent: Option<usize>,
     /// Whether any layer norms the routed sum.
-    pub(crate) sum_norm: bool,
+    pub sum_norm: bool,
     /// The form the leg's down reads (its stacks' type).
-    pub(crate) down: DownAct,
+    pub down: DownAct,
 }
 
 impl RoutedShape {
     /// Raon-1's: experts at the model's width, no sum norm, a down reading
     /// q8 blocks of 32.
-    pub(crate) const fn plain(expert_ff: usize) -> RoutedShape {
+    pub const fn plain(expert_ff: usize) -> RoutedShape {
         RoutedShape {
             expert_ff,
             latent: None,
@@ -197,7 +198,7 @@ impl Stages {
 }
 
 /// A layer's feed-forward block.
-pub(crate) enum Ffn {
+pub enum Ffn {
     Dense(Glu),
     Routed(Routed),
 }
@@ -268,7 +269,7 @@ impl<R: RouterEntry> FfnScratch<R> {
 /// The buffers the blocks run over a pass's rows, up to `rows` of them,
 /// token-major: the sites' rows, the router's scores, ids and weights (a
 /// row each) and the card leg's.
-pub(crate) struct FfnRows<R: RouterEntry = sigmoid_128_6::RouterKernels> {
+pub struct FfnRows<R: RouterEntry = sigmoid_128_6::RouterKernels> {
     rows: usize,
     gate: DeviceBuffer<f32>,
     up: DeviceBuffer<f32>,
@@ -287,7 +288,7 @@ impl<R: RouterEntry> FfnRows<R> {
     /// The buffers for passes of up to `rows` rows of `n` values, the widest
     /// dense block `ff` and the routed experts `shape` describes.
     /// Load-time only.
-    pub(crate) fn new(
+    pub fn new(
         stream: &CudaStream,
         n: usize,
         (ff, shape): (usize, RoutedShape),
@@ -319,7 +320,7 @@ impl<R: RouterEntry> FfnRows<R> {
         })
     }
 
-    pub(crate) fn bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         [
             &self.gate,
             &self.up,
@@ -340,7 +341,7 @@ impl<R: RouterEntry> FfnRows<R> {
     /// The last pass's picks read back: each row's kept expert ids in rank
     /// order and its weights, row-major (a gate's instrument; it synchronizes
     /// `stream`).
-    pub(crate) fn picks(&self, stream: &CudaStream) -> Result<(Vec<u32>, Vec<f32>), GpuError> {
+    pub fn picks(&self, stream: &CudaStream) -> Result<(Vec<u32>, Vec<f32>), GpuError> {
         Ok((
             self.ids.to_host_vec(stream)?,
             self.weights.to_host_vec(stream)?,
@@ -349,13 +350,14 @@ impl<R: RouterEntry> FfnRows<R> {
 }
 
 /// The kernels the blocks launch beyond the sites'.
-pub(crate) struct FfnKernels<R: RouterEntry = sigmoid_128_6::RouterKernels> {
+pub struct FfnKernels<R: RouterEntry = sigmoid_128_6::RouterKernels> {
     pub(crate) router: R,
     pub(crate) leg: CardLeg,
 }
 
 impl<R: RouterEntry> FfnKernels<R> {
-    pub(crate) fn load(gpu: &Gpu) -> Result<FfnKernels<R>, GpuError> {
+    /// Load-time only.
+    pub fn load(gpu: &Gpu) -> Result<FfnKernels<R>, GpuError> {
         Ok(FfnKernels {
             router: R::load(gpu.context())?,
             leg: CardLeg::load(gpu)?,
@@ -363,7 +365,24 @@ impl<R: RouterEntry> FfnKernels<R> {
     }
 }
 
-/// `y = down(situ(gate(xn), up(xn)))` over one row.
+/// `y = rule(gate, up)` over `n` values: the SiTU families' launch, or the SiLU-gated product of a block
+/// with no clamp. Any other rule is refused by name.
+fn enqueue_rule(
+    gpu: &Gpu,
+    rule: Act,
+    (gate, up): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
+    n: usize,
+    y: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
+    match rule {
+        Act::SiluMul => gpu.elem().enqueue_swiglu(gpu.stream(), gate, up, n, y),
+        _ => gpu
+            .elem()
+            .enqueue_situ(gpu.stream(), rule, (gate, up), n, y),
+    }
+}
+
+/// `y = down(rule(gate(xn), up(xn)))` over one row.
 fn glu(
     cx: &GqaCx<'_>,
     (acts, rule): (&mut Acts, Act),
@@ -380,9 +399,7 @@ fn glu(
     let (gate, up, act) = s;
     g.gate.project(cx, acts, l, xn, gate)?;
     g.up.project(cx, acts, l, xn, up)?;
-    cx.gpu
-        .elem()
-        .enqueue_situ(cx.gpu.stream(), rule, (gate, up), g.ff, act)?;
+    enqueue_rule(cx.gpu, rule, (gate, up), g.ff, act)?;
     g.down.project(cx, acts, l, act, y)
 }
 
@@ -521,7 +538,7 @@ fn sum_norm<'a>(
 /// f32s of the stage ([`RowsKit`]) a pass of up to [`PASS_ROWS`] rows of
 /// blocks at most `ff` wide writes: a row-major gate or up site's columns.
 #[must_use]
-pub(crate) fn stage_len(ff: usize) -> usize {
+pub fn stage_len(ff: usize) -> usize {
     PASS_ROWS * ff
 }
 
@@ -550,9 +567,7 @@ pub(crate) fn glu_rows(
     let (gate, up, act) = s;
     rows_kit::project_rows(cx, kit, acts, (l, m), (&g.gate, g.ff), xn, gate)?;
     rows_kit::project_rows(cx, kit, acts, (l, m), (&g.up, g.ff), xn, up)?;
-    cx.gpu
-        .elem()
-        .enqueue_situ(cx.gpu.stream(), rule, (gate, up), m * g.ff, act)?;
+    enqueue_rule(cx.gpu, rule, (gate, up), m * g.ff, act)?;
     rows_kit::project_rows(cx, kit, acts, (l, m), (&g.down, cx.hidden), act, y)
 }
 
@@ -563,7 +578,7 @@ pub(crate) fn glu_rows(
     clippy::too_many_arguments,
     reason = "ffn's inputs, the row count and the row kit"
 )]
-pub(crate) fn ffn_rows<R: RouterEntry>(
+pub fn ffn_rows<R: RouterEntry>(
     cx: &GqaCx<'_>,
     k: &FfnKernels<R>,
     acts: &mut Acts,

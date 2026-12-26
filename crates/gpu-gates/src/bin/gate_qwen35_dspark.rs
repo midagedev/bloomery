@@ -66,7 +66,7 @@ mod gate {
     use app::dspark::CardDspark;
     use bloomery_gpu::arch::qwen3moe::{Body35, Open35, Qwen35moeModel};
     use bloomery_gpu::dspark::dense::{DenseDims, DenseLayers};
-    use bloomery_gpu::dspark::head::HeadTail;
+    use bloomery_gpu::dspark::head::{HeadTail, MarkovConf};
     use bloomery_gpu::dspark::{DraftLayers, DsparkBody, HeadSource, Q8Rows};
     use bloomery_gpu::kv_format::KvQ8;
     use bloomery_gpu::rope_table::{Direction, RopeSpec, RopeTable};
@@ -557,12 +557,12 @@ mod gate {
             _ => false,
         };
         let conf = match &tables.conf {
-            Some((w, b)) => {
+            Some(MarkovConf::Carried(w, b)) => {
                 let (fw, _) = file.f32s("confidence_head.proj.weight")?;
                 let (fb, _) = file.f32s("confidence_head.proj.bias")?;
                 bits_equal(&w.buf().to_host_vec(stream)?, &fw) && b.to_bits() == fb[0].to_bits()
             }
-            None => false,
+            Some(MarkovConf::Host(..)) | None => false,
         };
         let norms = {
             let (hn, _) = file.f32s("hidden_norm.weight")?;

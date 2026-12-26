@@ -1,0 +1,12 @@
+# cargo test -p bloomery-gpu --lib kda_records: what_a_verify_leaves_is_what_the_kept_rows_steps_leave goes red
+--- a/crates/gpu/src/linear/kda_records/twin.rs
++++ b/crates/gpu/src/linear/kda_records/twin.rs
+@@ -98,7 +98,7 @@
+                     let slot = (pos as usize + t) % self.rows;
+                     let r = &mut self.record[(slot * self.n_v + h) * 3 * HEAD..][..3 * HEAD];
+                     r[..HEAD].copy_from_slice(k);
+-                    r[HEAD + col] = u;
++                    r[HEAD + col] = u / row.beta[h];
+                     r[2 * HEAD..].copy_from_slice(d);
+                 }
+             }

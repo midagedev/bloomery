@@ -318,6 +318,8 @@ mod gate {
             slots: std::num::NonZeroUsize::MIN,
             pages: inputs.room_pages(),
             draft: false,
+            route: bloomery_gpu::route_dial::RouteDials::OFF,
+            reseat: None,
             full_kv: model::arch::kv_quant::KvPair::F16,
         };
         let pass = bits(&file, &cfg, &inputs)?;

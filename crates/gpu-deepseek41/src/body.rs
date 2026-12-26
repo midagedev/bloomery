@@ -74,7 +74,7 @@ use bloomery_gpu::DeviceBufferRaw;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::mem::ManuallyDrop;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -93,7 +93,7 @@ use bloomery_gpu::hybrid::{
     Boundary, BoundaryShape, Chain, HostResidency, Hybrid, SlotMap, refuse_expert_tiers,
 };
 use bloomery_gpu::model::{ChainBody, HostServed, Resident, Rollback, Rows};
-use bloomery_gpu::route_dial::{Beside, RouteDials, RouteSetup};
+use bloomery_gpu::route_dial::{Beside, DraftRows, RouteDials, RouteSetup};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{
     CardKeep, DeviceTensor, Elastic, ElasticBody, ElasticStats, FilledBytes, FreedBytes,
@@ -122,6 +122,7 @@ use model::placement::workstation::{HostRead, load_plan_room};
 use model::placement::{
     CardFormat, KvBytes, KvDefault, Machine, ModelTensor, ModelTensors, Plan, PlanLevers, Role,
 };
+use runtime::reseat::Policy;
 use runtime::stores::{Access, PosBuf, PosLayout};
 
 use crate::chain::attn::{
@@ -223,6 +224,9 @@ pub struct BodyLevers {
     /// A prompt call streams its hottest host experts into the residency's
     /// pool (`BLOOMERY_HOSTSTREAM`, [`prefill`]); only under a residency.
     pub hoststream: bool,
+    /// The pick of the card's experts behind a bulk pass (`BLOOMERY_RESEAT`): unset, the most used of the
+    /// call's last rows whatever a move costs, where the calls stream (`hoststream`); `None` for none.
+    pub reseat: Option<Policy>,
     /// The router dials of the decode step's front (`BLOOMERY_ROUTE_RESIDENT_BONUS`,
     /// `BLOOMERY_ROUTE_TOPK`): off is the model's own routing, bit for bit; an unset bonus is
     /// resolved where the load knows its slot map ([`FfnPiece::set_route_dials`]).
@@ -284,6 +288,26 @@ fn refuse_steps_under_residency(
         }),
         _ => Ok(()),
     }
+}
+
+/// `BLOOMERY_RESEAT` as the load takes it, its prompts' own streaming (`hoststream`) resolved: unset
+/// follows it, and a number without a residency is refused by name.
+fn reseat_under(
+    set: Option<u32>,
+    hoststream: bool,
+    residency: Residency,
+) -> Result<Option<Policy>, GpuError> {
+    let Some(tokens) = set else {
+        return Ok(hoststream.then_some(Policy::Replace));
+    };
+    let policy = NonZeroU32::new(tokens).map(|tokens| Policy::Pays { tokens });
+    if policy.is_some() && residency == Residency::Off {
+        return Err(GpuError::State {
+            what: "BLOOMERY_RESEAT",
+            missing: "a residency (BLOOMERY_RESIDENCY=mid-p<P>-s<S>), whose machine moves the experts",
+        });
+    }
+    Ok(policy)
 }
 
 /// `BLOOMERY_HOSTSTREAM` as the load takes it: unset follows the residency
@@ -366,8 +390,9 @@ impl OpenCfg {
         let draft = levers.draft().is_some_and(|w| w != "off");
         let mut route = RouteDials::from_levers(levers);
         if draft {
-            // A draft's verify rows pick without the bonus: an unset one is not applied, and a set
-            // one is refused below.
+            // A draft's verify pair takes the bonus row by row as two steps would (`walk_pair` runs
+            // each row's `FfnPiece::enqueue_go_front`), so a set one runs beside it. The family's
+            // default was measured on plain decode, so an unset one is not applied.
             route = route.declined(BonusDeclined::Draft);
         }
         let body = BodyLevers {
@@ -381,16 +406,16 @@ impl OpenCfg {
             host: levers.host(),
             residency,
             hoststream,
+            reseat: reseat_under(levers.reseat(), hoststream, residency)?,
             route,
             comp_kv: KvSideFmt::F16,
         };
         let route_files = levers.route_mask().is_some() || levers.route_census().is_some();
-        if (body.route.any() || route_files) && draft {
+        if (body.route.topk().is_some() || route_files) && draft {
             return Err(GpuError::Shape {
                 what: "BLOOMERY_ROUTE_*",
-                detail: "beside BLOOMERY_DRAFT: a draft's verify rows pick without the dials, the \
-                         mask and the census, so the two paths would route one token differently; \
-                         use BLOOMERY_DRAFT=off or unset them"
+                detail: "beside BLOOMERY_DRAFT: no gate holds a verify pair to the step under the \
+                         top-k cut, the mask or the census; use BLOOMERY_DRAFT=off or unset them"
                     .to_string(),
             });
         }
@@ -3581,7 +3606,7 @@ impl Body {
         setup: &RouteSetup,
     ) -> Result<(), GpuError> {
         let beside = Beside {
-            draft: false,
+            draft: DraftRows::None,
             tier: self.tier.is_some(),
             softmax: false,
         };
@@ -4516,6 +4541,7 @@ mod tests {
             },
             residency: Residency::Off,
             hoststream: false,
+            reseat: None,
             route: RouteDials::OFF,
             comp_kv: KvSideFmt::F16,
         };
@@ -4674,5 +4700,31 @@ mod tests {
             refused.to_string().contains("BLOOMERY_RESIDENCY"),
             "the refusal names the lever: {refused}"
         );
+    }
+
+    /// Unset is the pick a streaming load always made; a number is the priced one with or without the
+    /// streaming, and needs the machine.
+    #[test]
+    fn reseat_unset_is_the_most_used_where_the_calls_stream() {
+        let mid = Residency::mid(4, 1);
+        let pays = NonZeroU32::new(32).map(|tokens| Policy::Pays { tokens });
+        for (set, stream, want) in [
+            (None, true, Some(Policy::Replace)),
+            (None, false, None),
+            (Some(0), true, None),
+            (Some(32), true, pays),
+            (Some(32), false, pays),
+        ] {
+            let got = reseat_under(set, stream, mid).expect("a residency");
+            assert_eq!(got, want, "{set:?} with streaming {stream}");
+        }
+        assert_eq!(
+            reseat_under(Some(0), false, Residency::Off).ok(),
+            Some(None)
+        );
+        let refused = reseat_under(Some(32), false, Residency::Off)
+            .expect_err("a number without a residency")
+            .to_string();
+        assert!(refused.contains("BLOOMERY_RESIDENCY"), "{refused}");
     }
 }

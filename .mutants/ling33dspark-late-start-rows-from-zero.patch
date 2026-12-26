@@ -1,0 +1,12 @@
+# cargo test -p bloomery-gpu --lib dspark::ring: a_late_start_is_a_start_at_zero_moved goes red
+--- a/crates/gpu/src/dspark/ring.rs
++++ b/crates/gpu/src/dspark/ring.rs
+@@ -86,7 +86,7 @@
+     /// ([`window_rows`]).
+     #[must_use]
+     pub fn ring_rows(&self) -> usize {
+-        let held = (self.committed - self.from) as usize;
++        let held = self.committed as usize;
+         self.window.map_or(held, |w| window_rows(w, held))
+     }
+ 

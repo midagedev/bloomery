@@ -2718,6 +2718,22 @@ fn call_method(o: &V, method: &str, args: &[V], kwargs: &[(&str, V)]) -> Result<
                 None => args.get(1).cloned().unwrap_or_else(|| V::from(Value::Null)),
             }
         }
+        // Python's `list.count` and `list.index`, an item being the one given where the two are `==`;
+        // `index` of an item the list does not hold is an error, as Python raises.
+        (VRef::J(Value::Array(items)), "count" | "index") => {
+            positional(method, args, kwargs, 1)?;
+            let Some(VRef::J(given)) = args.first().map(V::view) else {
+                return err(format!("{method}() takes a value, not {:?}", args.first()));
+            };
+            V::from(if method == "count" {
+                Value::from(items.iter().filter(|item| json_eq(item, given)).count())
+            } else {
+                match items.iter().position(|item| json_eq(item, given)) {
+                    Some(at) => Value::from(at),
+                    None => return err(format!("index(): {given} is not in the list")),
+                }
+            })
+        }
         (VRef::J(Value::String(s)), "strip" | "lstrip" | "rstrip") => {
             positional(method, args, kwargs, 1)?;
             // Python's rule: no argument (or `none`) strips whitespace, a string
@@ -3114,18 +3130,24 @@ fn dict(args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError> {
     Ok(V::from(Value::Object(out)))
 }
 
-/// jinja2's `map(attribute='a.b')`: each item's attribute, as [`attribute_of`] reads it. The
-/// filter's other forms (`map('filter')`, `default=`) are refused by name, and so is an item
-/// without the attribute, where jinja2 gives an undefined value (no list here holds one). Amazon
-/// Ergo's chat template reads the ids of a history's tool calls with `map(attribute='id')`.
+/// jinja2's `map(attribute='a.b', default=x)`: each item's attribute, as [`attribute_of`] reads it, `x` standing
+/// in for one that is undefined. The filter's other form (`map('filter')`) is refused by name, and so is an item
+/// without the attribute and no default (`default=none` is none, as in jinja2), where jinja2 gives an undefined
+/// value (no list here holds one). Amazon Ergo's chat template reads the ids of a history's tool calls with
+/// `map(attribute='id')`, and Ling 3.3's with `map(attribute='id', default='')`.
 fn map_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError> {
     if !args.is_empty() {
         return err("|map: only map(attribute=…) is supported");
     }
-    if kwargs.iter().any(|(k, _)| *k == "default") {
-        return err("|map: default= is not supported");
+    let (mut attr, mut default) = (None, None);
+    for (k, v) in kwargs {
+        match *k {
+            "attribute" => attr = Some(v),
+            "default" => default = (!matches!(v.view(), VRef::J(Value::Null))).then_some(v),
+            other => return err(format!("|map takes no argument `{other}`")),
+        }
     }
-    let [(_, attr)] = kwargs else {
+    let Some(attr) = attr else {
         return err("|map needs attribute=");
     };
     let path = attribute_path("map", attr)?;
@@ -3137,7 +3159,7 @@ fn map_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError
     })?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        match attribute_of("map", &path, item)? {
+        match attribute_of("map", &path, item, default)? {
             V::Undef => {
                 let spelled: Vec<String> = path.iter().map(Step::label).collect();
                 return err(format!(
@@ -3177,7 +3199,7 @@ fn unique_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateEr
     for item in items {
         let key = match &path {
             None => item.clone(),
-            Some(path) => match attribute_of("unique", path, V::from(item.clone()))? {
+            Some(path) => match attribute_of("unique", path, V::from(item.clone()), None)? {
                 V::Undef => {
                     let spelled: Vec<String> = path.iter().map(Step::label).collect();
                     return err(format!(
@@ -3319,8 +3341,14 @@ fn attribute_path(filter: &str, attr: &V) -> Result<Vec<Step>, TemplateError> {
 }
 
 /// `item` read along `path` as jinja2's `environment.getitem` does: a missing key or position is
-/// an undefined value, and reading a further step of an undefined value is an error.
-fn attribute_of(filter: &str, path: &[Step], item: V) -> Result<V, TemplateError> {
+/// an undefined value, which `default` stands in for where one is given, and reading a further step
+/// of an undefined value is an error.
+fn attribute_of(
+    filter: &str,
+    path: &[Step],
+    item: V,
+    default: Option<&V>,
+) -> Result<V, TemplateError> {
     let mut at = item;
     for (i, step) in path.iter().enumerate() {
         if matches!(at, V::Undef) {
@@ -3336,6 +3364,9 @@ fn attribute_of(filter: &str, path: &[Step], item: V) -> Result<V, TemplateError
             Step::Key(k) => index(&at, &V::from(Value::String(k.clone()))),
             Step::Pos(p) => index(&at, &V::from(Value::from(*p))),
         };
+        if let (V::Undef, Some(default)) = (&at, default) {
+            at = default.clone();
+        }
     }
     Ok(at)
 }
@@ -3378,7 +3409,7 @@ fn select_filter(v: V, name: &str, args: &[V], kwargs: &[(&str, V)]) -> Result<V
     let mut kept = Vec::new();
     for item in items {
         let probe = match &path {
-            Some(path) => attribute_of(name, path, item.clone())?,
+            Some(path) => attribute_of(name, path, item.clone(), None)?,
             None => item.clone(),
         };
         let passes = match test_name {
@@ -5944,6 +5975,38 @@ mod tests {
         renders_as_jinja2(GLM54, GLM54_RENDERS, 17);
     }
 
+    const LING33: &str = include_str!("../tests/fixtures/ling33-chat-template.jinja");
+    const LING33_RENDERS: &str = include_str!("../tests/fixtures/ling33-renders.json");
+
+    /// Ling 3.3's chat template renders as Python's jinja2 renders it in the Hugging Face
+    /// environment, on every case of `ling33-renders.json`: the thinking switch and the instruction
+    /// a system turn already holds, the tool schemas, the thinking of earlier turns kept and dropped
+    /// (`preserve_thinking`) and split out of the content, the calls with argument values of every
+    /// kind, results put back in their calls' order by id where the match is one to one and left as
+    /// they came where it is not, media parts, and the template's own refusals by their texts.
+    #[test]
+    fn ling33_template_renders_as_jinja2() {
+        renders_as_jinja2(LING33, LING33_RENDERS, 56);
+    }
+
+    /// The prompts of `ling33-renders.json` are the texts whose ids the tokenizer's gate holds to the
+    /// publisher's (`crates/tokenizer/tests/ling33-chat-ids.tsv`), each one and in order: with the
+    /// test above, a conversation's ids here are the publisher's, id for id.
+    #[test]
+    fn ling33_prompts_are_the_ones_whose_ids_are_pinned() {
+        let fixture: Value = serde_json::from_str(LING33_RENDERS).expect("fixture JSON");
+        let cases = fixture["cases"].as_array().expect("cases");
+        let prompts = cases.iter().filter_map(|c| c["prompt"].as_str());
+        let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+        let pinned: Vec<&str> = include_str!("../../tokenizer/tests/ling33-chat-ids.tsv")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| l.split('\t').next().expect("a column"))
+            .collect();
+        assert_eq!(prompts.map(hex).collect::<Vec<_>>(), pinned);
+        assert_eq!(pinned.len(), 53);
+    }
+
     /// An integer after a dot is a subscript, as jinja2's parser reads it: of a list and of a
     /// string, one after another with no float between them, undefined past the end; a float
     /// elsewhere is a float, and any other token after a dot is refused.
@@ -6180,13 +6243,12 @@ mod tests {
         );
     }
 
-    /// `| map(attribute='a.b')` is jinja2's `make_attrgetter` over each item (where jinja2 gives an
-    /// undefined value for an item without the attribute, this refuses it by name: no list here
-    /// holds one), and `| unique` keeps each item once at its first place, as Python's set holds
+    /// `| map(attribute='a.b', default=x)` is jinja2's `make_attrgetter` over each item (`x` stands in at
+    /// every step of the path; where jinja2 gives an undefined value for an item without the attribute
+    /// and no default, this refuses it by name: no list here holds one), and `| unique` keeps each item once at its first place, as Python's set holds
     /// it (`1` and `1.0` one item; a list or an object, which Python cannot hash, refused by name;
     /// strings by their lower case, which `unique_takes_case_sensitive_and_attribute_as_jinja2_does`
-    /// pins with its arguments). The other forms of `map` (`map('filter')`, `default=`) are refused
-    /// by name. Amazon Ergo's chat template reads the ids of a history's calls with
+    /// pins with its arguments). The other form of `map` (`map('filter')`) is refused by name. Amazon Ergo's chat template reads the ids of a history's calls with
     /// `selectattr('id', 'defined') | map(attribute='id') | unique | list`.
     #[test]
     fn map_and_unique_follow_jinja2() {
@@ -6201,6 +6263,15 @@ mod tests {
                 "{{ [{'n': 1}, {'n': 2}, {'n': 1}] | map(attribute='n') | tojson }}",
                 "[1, 2, 1]",
             ),
+            (
+                "{{ calls | map(attribute='id', default='') | list | tojson }}",
+                r#"["a", "b", "a", ""]"#,
+            ),
+            (
+                "{{ [{'f': {'n': 1} }, {'f': {} }, {}] | map(attribute='f.n', default={'n': 0}) \
+                 | tojson }}",
+                r#"[1, {"n": 0}, 0]"#,
+            ),
             ("{{ [3, 1, 3, 2, 1] | unique | tojson }}", "[3, 1, 2]"),
             ("{{ ['b', 'a', 'b'] | unique | join(',') }}", "b,a"),
             ("{{ 'abca' | unique | join }}", "abc"),
@@ -6214,9 +6285,14 @@ mod tests {
                 "|map: only map(attribute=…) is supported",
             ),
             ("{{ [1] | map }}", "|map needs attribute="),
+            ("{{ [1] | map(default=1) }}", "|map needs attribute="),
             (
-                "{{ [1] | map(attribute='x', default=1) }}",
-                "|map: default=",
+                "{{ [1] | map(attribute='x', start=1) }}",
+                "|map takes no argument `start`",
+            ),
+            (
+                "{{ [{'a': 1}] | map(attribute='b', default=none) }}",
+                "|map: attribute `b` of an item is undefined",
             ),
             (
                 "{{ [{'a': 1}] | map(attribute='b') | tojson }}",
@@ -6232,6 +6308,35 @@ mod tests {
                 "|unique: [1] is not a value Python can hash",
             ),
             ("{{ none | unique }}", "|unique needs a list"),
+        ] {
+            let e = render_err(src, vars.clone());
+            assert!(e.contains(want), "{src}: {e}");
+        }
+    }
+
+    /// `list.count(x)` and `list.index(x)` are Python's: how many items are `== x`, and the first one's
+    /// place, an error where there is none. Ling 3.3's chat template puts tool results in their calls'
+    /// order with them.
+    #[test]
+    fn a_list_counts_and_finds_as_python_does() {
+        let vars = json!({"l": ["a", 1, "b", 1.0, [2], "a"]});
+        for (src, want) in [
+            (
+                "{{ l.count('a') }} {{ l.count(1) }} {{ l.count([2]) }} {{ l.count('z') }}",
+                "2 2 1 0",
+            ),
+            (
+                "{{ l.index('b') }} {{ l.index(1.0) }} {{ l.index([2]) }}",
+                "2 1 4",
+            ),
+        ] {
+            assert_eq!(render(src, vars.clone()), want, "{src}");
+        }
+        for (src, want) in [
+            ("{{ l.index('z') }}", r#"index(): "z" is not in the list"#),
+            ("{{ l.index('a', 1) }}", "index() takes at most 1 argument"),
+            ("{{ l.count() }}", "count() takes a value"),
+            ("{{ l.append('a') }}", "no method append()"),
         ] {
             let e = render_err(src, vars.clone());
             assert!(e.contains(want), "{src}: {e}");

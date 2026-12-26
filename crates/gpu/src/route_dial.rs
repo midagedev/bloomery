@@ -19,6 +19,9 @@
 //! - **Mask** ([`MaskedBias`]): a banned expert's selection bias is the file's plus
 //!   [`runtime::routedial::BAN`], a buffer per masked layer made at the load. It is the base of the
 //!   bonus launch and the router's bias otherwise, so it needs no launch and no kernel entry.
+//! - **Bonus of a whole pass** ([`ResidentBonus`]): the same launch over every routed layer's row of
+//!   the map at once, for a program on the common routed block (`routed_block`), whose decode rows
+//!   and a draft's verify rows read their layer's values out of it.
 //! - **Census** ([`RouteCensus`], `route_census_add`): per (layer, expert) the picks that ran and
 //!   their gate weights, two device counters, one launch after a router launch.
 //!
@@ -27,7 +30,7 @@
 //! facts ([`RouteDials::pick_bonus`]); a family that resolves none keeps no bonus unset.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bloomery_levers::{BonusAsk, BonusDeclined, BonusPick, Levers};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
@@ -35,11 +38,13 @@ use cuda_device::atomic::{AtomicOrdering, DeviceAtomicF32, DeviceAtomicU32};
 use cuda_device::float::add_rn_f32;
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread};
 use cuda_host::cuda_module;
-use runtime::routedial::{CensusTable, MaskShape, RouteDialError, RouteMask, cut_of};
+use runtime::routedial::{
+    BonusRun, CensusTable, MaskShape, RouteDialError, RouteMask, bonus_runs, cut_of,
+};
 
 use crate::hybrid::HOST;
 use crate::route_core::{floor_divisor, renorm_divisor};
-use crate::{FaultSink, FaultSite, GpuError, launch_u32};
+use crate::{FaultSink, FaultSite, Gpu, GpuError, Window, WindowMut, launch_u32};
 
 /// Threads per block of the bias launch.
 const THREADS: u32 = 256;
@@ -132,6 +137,12 @@ impl RouteDials {
         self.bonus.pick(family, declined)
     }
 
+    /// [`RouteDials::pick_bonus`] of a family that states no default bonus: a set λ, else none.
+    #[must_use]
+    pub fn pick_set_bonus(&self) -> BonusPick {
+        self.bonus.pick(0.0, Some(BonusDeclined::NoDefault))
+    }
+
     /// Like [`RouteDials::pick_bonus`], resolving an unset ask to a per-layer ramp `(lo, hi)`.
     #[must_use]
     pub fn pick_bonus_ramp(&self, lo: f32, hi: f32, hot_subset: bool) -> BonusPick {
@@ -155,7 +166,7 @@ impl RouteDials {
     }
 
     /// The load's check of the dials against the model's own `k` and what it runs beside:
-    /// `draft` a draft or a verify pass (rows that pick without the dials), `tier` an expert tier
+    /// `draft` a draft or a verify pass (each dial its rows do not take, [`DraftRows`]), `tier` an expert tier
     /// card (its images carry the slot weights the cut zeroes on the stage card only), `softmax`
     /// a router that selects by probability alone (no selection bias to carry the bonus). Returns
     /// the cut as a slot count, `None` for the model's own `k`.
@@ -163,9 +174,16 @@ impl RouteDials {
         const WHAT: &str = "route dials";
         let refuse = |e: RouteDialError| GpuError::shape(WHAT, e.to_string());
         let cut = cut_of(self.topk, k).map_err(refuse)?;
-        if self.any() && beside.draft {
+        let missed = match beside.draft {
+            DraftRows::None => None,
+            DraftRows::Plain => self
+                .any()
+                .then_some("BLOOMERY_ROUTE_RESIDENT_BONUS / BLOOMERY_ROUTE_TOPK"),
+            DraftRows::Steered => cut.map(|_| "BLOOMERY_ROUTE_TOPK"),
+        };
+        if let Some(dial) = missed {
             return Err(refuse(RouteDialError::Beside {
-                dial: "BLOOMERY_ROUTE_RESIDENT_BONUS / BLOOMERY_ROUTE_TOPK",
+                dial,
                 other: "BLOOMERY_DRAFT",
             }));
         }
@@ -186,10 +204,23 @@ impl RouteDials {
     }
 }
 
+/// The draft a load runs, by how its verify rows pick ([`Beside::draft`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DraftRows {
+    /// No draft.
+    #[default]
+    None,
+    /// Verify rows that pick by the file's bias and keep every slot: no dial reaches them.
+    Plain,
+    /// Verify rows that take the resident bonus as the step does (`routed_block`), and no other
+    /// dial.
+    Steered,
+}
+
 /// What a load runs the dials beside ([`RouteDials::check`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Beside {
-    pub draft: bool,
+    pub draft: DraftRows,
     pub tier: bool,
     pub softmax: bool,
 }
@@ -243,7 +274,7 @@ impl RouteSetup {
     /// The load's check: [`RouteDials::check`], and the mask beside a draft refused the same way
     /// (a draft's verify rows pick without it). Returns the cut.
     pub fn check(&self, k: usize, beside: Beside) -> Result<Option<usize>, GpuError> {
-        if (self.mask.is_some() || self.census.is_some()) && beside.draft {
+        if (self.mask.is_some() || self.census.is_some()) && beside.draft != DraftRows::None {
             return Err(GpuError::shape(
                 "route dials",
                 RouteDialError::Beside {
@@ -317,6 +348,101 @@ impl MaskedBias {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.layers.iter().flatten().map(|b| b.num_bytes()).sum()
+    }
+}
+
+/// One routed layer of a [`ResidentBonus`]: its row in the slot map, its file's selection bias (one
+/// value an expert, zeros where the file gives none) and its λ.
+pub struct BonusRow {
+    pub row_off: usize,
+    pub bias: Vec<f32>,
+    pub lambda: f32,
+}
+
+/// The resident bonus of a program on the common routed block: the selection values of every routed
+/// layer, `bias[e] + λ` for an expert the stage card holds and `bias[e]` for any other, laid out as
+/// the slot map is and written together by [`ResidentBonus::enqueue`], one launch for each run of
+/// layers of one λ: one a pass for a flat bonus, whatever the layers. The map is read on the device
+/// when the launch runs, so the experts a residency pass moved are seen by the next pass, in a
+/// captured graph too; it moves between passes only, so every layer of a pass reads the values of
+/// the map it hands its picks over by.
+///
+/// Until the first launch the values are NaN: a pass that reads them without having written them
+/// raises the router's fault instead of routing by values of no pass.
+pub struct ResidentBonus {
+    kernels: RouteDialKernels,
+    runs: Vec<BonusRun>,
+    base: DeviceBuffer<f32>,
+    /// Written by one launch a pass and read by the pass's routers, all in the engine stream's
+    /// order; the lock is for the borrow alone.
+    values: Mutex<DeviceBuffer<f32>>,
+}
+
+impl ResidentBonus {
+    /// The bonus of `rows`, the routed layers, over a slot map of `map_len` words. A row past the map
+    /// and rows that overlap are refused by name. Load-time only.
+    pub fn new(gpu: &Gpu, map_len: usize, rows: &[BonusRow]) -> Result<ResidentBonus, GpuError> {
+        const WHAT: &str = "route dials: ResidentBonus";
+        let spans: Vec<(usize, usize, f32)> = rows
+            .iter()
+            .map(|r| (r.row_off, r.bias.len(), r.lambda))
+            .collect();
+        let runs = bonus_runs(&spans, map_len).map_err(|e| GpuError::shape(WHAT, e))?;
+        let mut base = vec![0.0f32; map_len];
+        for r in rows {
+            base[r.row_off..r.row_off + r.bias.len()].copy_from_slice(&r.bias);
+        }
+        let stream = gpu.stream();
+        Ok(ResidentBonus {
+            kernels: RouteDialKernels::load(gpu.context())?,
+            runs,
+            base: DeviceBuffer::from_host(stream, &base)?,
+            values: Mutex::new(DeviceBuffer::from_host(stream, &vec![f32::NAN; map_len])?),
+        })
+    }
+
+    /// Write every routed layer's selection values from `map`, the slot map's card copy, before the
+    /// pass's first router. Asynchronous, allocation-free, capturable.
+    pub fn enqueue(&self, stream: &CudaStream, map: &DeviceBuffer<u32>) -> Result<(), GpuError> {
+        let mut values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
+        for r in &self.runs {
+            let at = r.off * size_of::<f32>();
+            let base = Window::of(&self.base, at, r.len)?;
+            let mut out = WindowMut::of_mut(&mut *values, at, r.len)?;
+            self.kernels
+                .enqueue_resident_bias(stream, (&base, map, r.off), r.lambda, &mut out)?;
+        }
+        Ok(())
+    }
+
+    /// Run `route` on the `n` selection values of the layer whose map row starts at `row_off`.
+    pub fn steer<T>(
+        &self,
+        row_off: usize,
+        n: usize,
+        route: impl FnOnce(&DeviceBuffer<f32>) -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        let values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
+        let layer = Window::of(&*values, row_off * size_of::<f32>(), n)?;
+        route(&layer)
+    }
+
+    /// The launches a pass makes for the bonus.
+    #[must_use]
+    pub fn launches(&self) -> usize {
+        self.runs.len()
+    }
+
+    /// Device bytes of the two buffers.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        ResidentBonus::bytes_of(self.base.len())
+    }
+
+    /// [`ResidentBonus::bytes`] over a slot map of `map_len` words, before it is made.
+    #[must_use]
+    pub const fn bytes_of(map_len: usize) -> usize {
+        2 * map_len * size_of::<f32>()
     }
 }
 

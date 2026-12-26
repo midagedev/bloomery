@@ -76,6 +76,18 @@ output remains. A folder `fixture cut` wrote carries its `bloomery.fixture.*` me
 fixture readers take their types (the version a u32, the card budget a u64), so the fixture tier opens a cut's GGUF as
 the fixture it is; a folder with no such keys writes none (`just gate-ernie55-quant`).
 
+**The publisher's sampling defaults.** With `--hf` the temperature, `top_k` and `top_p` of the folder's
+`generation_config.json` go into the first shard's `general.sampling.temp`, `.top_k` and `.top_p`, llama.cpp's names, and a
+server starts every request from them. A file that says `do_sample: false`, and a folder without one, give none. Keys the
+file does not carry are added to it afterwards, without another quantization, by
+
+    tools/gguf-shards.py --edit --set general.sampling.temp=f32:1.0 --set general.sampling.top_k=i32:20 \
+      --set general.sampling.top_p=f32:0.95 OUT-00001-of-00012.gguf
+
+It writes the first shard again, the tensors' bytes as they are, and gives it its name when it is whole, so the disk needs
+that shard's size free. The other shards are not touched. After it `--resume` no longer takes the shard for its own, a
+published sha256 of it is another, and a server's cache files name the header they were made from and are refused.
+
 `--resume` continues an interrupted run of the same plan. The plan is a pure function of the inputs and the command
 line, so a shard an earlier run finished is exactly the shard this run would write, and before any tensor is read every
 planned output shard is classified: an absent file is written, a stale `<name>.partial` is removed (the log names it)
@@ -401,11 +413,10 @@ With `DIR` the folder of [tencent/Hy4.1-flash](https://huggingface.co/tencent/Hy
 
 3. The n-gram table's shard and the last keys. The table stands alone, as F8_E4M3, in
    `Hy4.1-flash-Q4_K_M-00002-of-00002.gguf` of [AngelSlim/Hy4.1-flash-GGUF](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF)
-   (63,360,616,128 bytes). The sampling defaults are Tencent's `generation_config.json`, which the map does not write, and
-   15 is `Q4_K_M`'s id in `general.file_type`:
+   (63,360,616,128 bytes). 15 is `Q4_K_M`'s id in `general.file_type`; the sampling defaults are in the first shard
+   already, step 2 having them from Tencent's `generation_config.json`:
 
-        tools/gguf-shards.py --set general.file_type=u32:15 --set general.sampling.temp=f32:0.9 \
-          --set general.sampling.top_k=i32:-1 --set general.sampling.top_p=f32:1.0 \
+        tools/gguf-shards.py --set general.file_type=u32:15 \
           OUT/Hy4.1-flash-bloomery-FAST OUT/part-*.gguf Hy4.1-flash-Q4_K_M-00002-of-00002.gguf
 
 This gives the published file's weights, tensor by tensor. The published set differs in what is not a weight: it is cut
@@ -443,6 +454,8 @@ experts' types, all over the same trunk (`ling33-cut-*.rules` are the same for t
 | `tools/quant-rules/ling33-iq3.rules` | IQ3_XXS | IQ3_XXS | 219 GB |
 | `tools/quant-rules/ling33-iq2q3.rules` | IQ2_XXS | Q3_K | 182 GB |
 
+The `IQ2_XXS`/`Q3_K` file as written is 183.2 GB in 12 shards.
+
 The first needs no importance matrix, so the matrix is collected over it. With `DIR` the checkpoint's folder:
 
     bloomery-quantize --cpu --allow-requantize --hf DIR --keep-split \
@@ -457,6 +470,23 @@ the index last, give it a folder of links instead: the small files copied, and o
 
     bash tools/quant-follow.sh bloomery-quantize --cpu --allow-requantize --hf DIR \
       --tensor-type-file tools/quant-rules/ling33-q3k.rules OUT/Q3_K q4_k_m
+
+### Ling 3.3 flash's block draft
+
+The publisher ships a DSpark draft in a folder of its own (`draft_model.safetensors`, 12.9 GB). The writer takes that folder as a
+model and writes one file: the draft's experts Q4_K under the rules file, the routers, norms and confidence head F32, and every other
+matrix in the type the preset gives it:
+
+    bloomery-quantize --cpu --tensor-type-file tools/quant-rules/ling33-dspark.rules \
+      --hf DRAFT_DIR OUT/dspark-Ling-3.3-flash-Q4_K_M.gguf q4_k_m
+
+Take the folder at revision `5f452e1905d30e78829b2fb0b3bdd9ad461c80db`, with `config.json` from `main`. The file at `main`
+(2026-12-25, SHA-256 `489e2d54…`) has holes: 21 % of its 4 KiB pages are zeros, and a draft made of it is right on 10 to 20 % of the
+first ids. A server refuses such a file by the name of its first damaged norm.
+
+About 3.9 GB [derived from the tensor table: 384 experts 3.40 GB, the rest 0.49 GB], all of it on the target's card; the file as written is 3.89 GB. The seat finds
+the file by its name, `dspark-*.gguf` beside the model's first shard, or takes `--draft-model PATH`. A draft whose hidden size or
+vocabulary is not the target's, or that reads a layer the target has not, is refused by what differs.
 
 ## The importance matrix's slabs
 

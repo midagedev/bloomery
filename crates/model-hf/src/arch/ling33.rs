@@ -20,6 +20,8 @@
 //!   with each head transposed.
 //! - **The decay's rates** are `+exp(A_log)`, a `[1, 64]` tensor.
 //! - **The vision tower** (`model.visual.`, `linear_proj.`) is skipped.
+//!
+//! The block draft the publisher ships beside it is a folder and a map of its own ([`dspark`]).
 
 use std::collections::BTreeMap;
 
@@ -38,6 +40,7 @@ use super::trunk;
 use crate::folder::{Error, FolderMap, Mapped, Mapping, Origin, Stored, VocabSpec, refuse};
 use crate::part;
 
+pub mod dspark;
 #[cfg(test)]
 mod tests;
 
@@ -403,9 +406,10 @@ fn per_layer<T>(
 }
 
 impl Checkpoint {
-    fn read(config: &Json) -> Result<Checkpoint, Error> {
+    /// The config `config`, whose top-level keys `root_keys` say.
+    fn read(config: &Json, root_keys: &[&Fields]) -> Result<Checkpoint, Error> {
         let root = Section::<Error>::new(config, "config.json")?;
-        root.check(&[ROOT])?;
+        root.check(root_keys)?;
         let text = Section::<Error>::new(root.field("text_config")?, "text_config")?;
         text.check(&[TEXT])?;
         let n = |key: &str| text.count(key);
@@ -833,7 +837,7 @@ impl FolderMap for Checkpoint {
     const MODEL_TYPES: &'static [&'static str] = &["bailing_moe_v3_vl"];
 
     fn parse(config: &Json) -> Result<Self, Error> {
-        Checkpoint::read(config)
+        Checkpoint::read(config, &[ROOT])
     }
 
     fn architecture(&self) -> &'static str {

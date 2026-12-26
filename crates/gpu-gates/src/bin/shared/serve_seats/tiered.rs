@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bloomery_gpu::host::swap::Residency;
+use bloomery_gpu::route_dial::RouteDials;
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
     CacheRam, ChatSurface, Pass, Seat, SeatEngine, SeatFlags, SlotsFrom, Vocab, arm_screen,
@@ -65,7 +66,7 @@ use model::placement::workstation::{self, BlockDraftBytes, HostNeed, TierBatchBy
 use model::placement::{Machine, PlacementError, Plan, PlanLevers};
 use runtime::width::Mode as WidthMode;
 use serve::reasoning::{ResponseTags, ThinkTags};
-use serve::{EngineProps, ServeError};
+use serve::{EngineProps, PromptRule, ServeError};
 use tokenizer::Tokenizer;
 
 use super::served;
@@ -129,6 +130,10 @@ pub struct Open<F> {
     pub path: PathBuf,
     pub plan: PlanLevers,
     pub host: HostCfg,
+    /// The router dials of the seats that act on them (`BLOOMERY_ROUTE_RESIDENT_BONUS`).
+    pub route: RouteDials,
+    /// The pick of the card's experts behind a prompt (`BLOOMERY_RESEAT`), of the seats that make one.
+    pub reseat: Option<u32>,
     /// `BLOOMERY_PIN_MAIN`.
     pub pin_main: bool,
     /// The batches a prompt group runs layer by layer (`BLOOMERY_PREFILL_GROUP`).
@@ -208,6 +213,21 @@ pub fn cache_budget(
     .short_of(slot_ctx, state(slot_ctx));
     eprint_noted(&cache.line());
     Ok(cache.ram)
+}
+
+/// The served vocabulary: the model's, with the ids its program does not read ([`Tiered::unread`]) and the
+/// marker its template opens a user's message with where the seat keeps those ([`Tiered::TURNS`]).
+fn vocab_of<S: Tiered>(
+    tokenizer: Tokenizer,
+    chat: &ChatSurface,
+    unread: Vec<u32>,
+) -> Result<Arc<Vocab>, GateError> {
+    let vocab = Vocab::new(tokenizer)?.with_unread(unread);
+    Ok(Arc::new(if S::TURNS {
+        vocab.with_chat_template(&chat.template)?
+    } else {
+        vocab
+    }))
 }
 
 /// The model at a path as the common run reads it ([`Tiered::read_model`]): the header it plans
@@ -629,11 +649,28 @@ pub trait Tiered: Seat + Sized + 'static {
         Ok(None)
     }
 
+    /// What a prompt's ids are held to beside the vocabulary ([`serve::Server::with_prompt_rule`]),
+    /// read off the file's header. `None` (the default) holds them to nothing more.
+    fn prompt_rule(_split: &Split) -> Result<Option<PromptRule>, GateError> {
+        Ok(None)
+    }
+
+    /// The ids the file's vocabulary holds and the seat's program does not read
+    /// ([`serve::Tokenizer::unread`]), read off its header: a generation ends on one. None by default.
+    fn unread(_split: &Split) -> Result<Vec<u32>, GateError> {
+        Ok(Vec::new())
+    }
+
     /// The chat template the seat serves where the model carries none (`tokenizer.chat_template`)
     /// and no `--chat-template-file` names one: the server's port of a renderer a checkpoint ships
     /// as code. `None` (the default) serves the model's own, and a model with none is refused by
     /// name.
     const TEMPLATE: Option<&'static str> = None;
+
+    /// Whether the seat's prompt calls keep a point where a user's message opens, so that its vocabulary
+    /// registers the marker the served template opens one with ([`Vocab::with_chat_template`]). `false`
+    /// (the default) registers none: the server marks no prompt call.
+    const TURNS: bool = false;
 
     /// Registers the record kinds the seat's server prints (`record::at_main_with_flags` with its
     /// `record::BLOOMERY_SERVE_*` list), before the run checks its arguments.
@@ -1230,6 +1267,8 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         S::check_ctx(&inputs, ctx)?;
     }
     let think = S::think(&inputs)?;
+    let prompt_rule = S::prompt_rule(&split)?;
+    let unread = S::unread(&split)?;
     // The K/V levers a load leaves unset take the common server default where its stores are rooms,
     // the type's default otherwise ([`PlanInputs::plan_levers`]); the levers still act where the
     // family's [`Tiered::ACTS_ON`] names them and its stores declare rooms.
@@ -1435,7 +1474,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             Some(tokenizer) => tokenizer,
             None => Tokenizer::from_gguf(&path)?,
         };
-        Some(Arc::new(Vocab::new(tokenizer)?))
+        Some(vocab_of::<S>(tokenizer, &chat, unread.clone())?)
     } else {
         None
     };
@@ -1887,7 +1926,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
                 Some(tokenizer) => tokenizer,
                 None => Tokenizer::from_gguf(&path)?,
             };
-            Arc::new(Vocab::new(tokenizer)?)
+            vocab_of::<S>(tokenizer, &chat, unread)?
         }
     };
     let open = Open {
@@ -1899,6 +1938,8 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         path: path.clone(),
         plan: plan_levers,
         host: levers.host(),
+        route: RouteDials::from_levers(&levers),
+        reseat: levers.reseat(),
         pin_main: levers.pin_main(),
         group: prompt.group,
         room_pages: pages,
@@ -1924,6 +1965,10 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     let server = a.bind(engine, chat, &path, slots, &levers, side)?;
     let server = match think {
         Some(tags) => server.with_think_tags(tags),
+        None => server,
+    };
+    let server = match prompt_rule {
+        Some(rule) => server.with_prompt_rule(rule),
         None => server,
     };
     let listening = S::listening()

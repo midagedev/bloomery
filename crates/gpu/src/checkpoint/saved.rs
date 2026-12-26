@@ -73,6 +73,8 @@
 //!
 //! A state of another identity is refused by name before any array is read.
 
+pub mod window;
+
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -84,7 +86,7 @@ use runtime::savemap::{Per, Run, Strip, plan_prefix, plan_whole};
 use super::Checkpoints;
 use super::bytes::{Fail, Put, Take, refused};
 use super::staging::{NoRoom, Staged, Staging};
-use crate::tensor::{Pitched, dtoh_2d, host_filled, htod_2d};
+use crate::tensor::{Pitched, dtoh_2d, host_filled_beside, htod_2d};
 use crate::{Gpu, GpuError};
 
 const WHAT: &str = "sequence state";
@@ -802,6 +804,7 @@ impl<T> SeqState<T> {
         points: Vec<(u32, T)>,
         ckpt: &Checkpoints,
     ) -> Result<SeqState<T>, GpuError> {
+        ckpt.plain("a save")?;
         let carry = Carry {
             current,
             points,
@@ -828,8 +831,8 @@ impl<T> SeqState<T> {
         let runs = lent.runs();
         let strips = plan_whole(&runs).map_err(|e| shape(e.to_string()))?;
         let one: usize = lens.iter().sum();
-        let mut rows = host_filled::<u16>(runs.iter().map(Run::values).sum());
-        let mut recurrent = host_filled::<f32>(one * (1 + points.len()));
+        let mut rows = host_filled_beside::<u16>(stream, runs.iter().map(Run::values).sum())?;
+        let mut recurrent = host_filled_beside::<f32>(stream, one * (1 + points.len()))?;
         let (rows_at, rows_len) = (rows.as_mut_ptr().cast::<u8>(), rows.len() * 2);
         let rec_at = recurrent.as_mut_ptr().cast::<u8>();
         // SAFETY: both vectors are neither read nor freed before the
@@ -851,7 +854,7 @@ impl<T> SeqState<T> {
         if let Some(ckpt) = ckpt {
             for (i, &(at, _)) in points.iter().enumerate() {
                 let from = one * (1 + i);
-                ckpt.read_point(at, &mut recurrent[from..from + one])?;
+                ckpt.stores_at(at, &mut recurrent[from..from + one])?;
             }
         }
         Ok(SeqState {
@@ -888,6 +891,7 @@ impl<T> SeqState<T> {
         points: Vec<(u32, T)>,
         ckpt: &Checkpoints,
     ) -> Result<Result<Pending<T>, NoRoom>, GpuError> {
+        ckpt.plain("a save")?;
         let carry = Carry {
             current,
             points,
@@ -1039,6 +1043,7 @@ impl<T> SeqState<T> {
         lent: &mut Lent<'_, '_, '_>,
         ckpt: &mut Checkpoints,
     ) -> Result<Hosts<'_, T>, GpuError> {
+        ckpt.plain("a state put back")?;
         let r = self.resume(stream, who, lent, Some(ckpt), None)?;
         Ok((r.current, r.points))
     }
@@ -1061,6 +1066,7 @@ impl<T> SeqState<T> {
         ckpt: &mut Checkpoints,
         n: u32,
     ) -> Result<Resumed<'_, T>, GpuError> {
+        ckpt.plain("a state put back")?;
         self.resume(stream, who, lent, Some(ckpt), Some(n))
     }
 
@@ -1155,7 +1161,7 @@ impl<T> SeqState<T> {
         if let Some(ckpt) = ckpt {
             for (i, &(p, _)) in self.points[..adopted].iter().enumerate() {
                 let from = one * (1 + i);
-                ckpt.adopt(p, &self.host.recurrent()[from..from + one])?;
+                ckpt.adopt_stores(p, &self.host.recurrent()[from..from + one])?;
             }
         }
         Ok(Resumed {
@@ -1358,6 +1364,7 @@ impl<T: HostBytes> SeqState<T> {
             points,
             ckpt,
         } = live;
+        ckpt.plain("a save").map_err(Fail::Refused)?;
         let carry = Carried {
             current,
             points,
@@ -1387,7 +1394,7 @@ impl<T: HostBytes> SeqState<T> {
         plan_whole(&runs).map_err(|e| Fail::Refused(shape(e.to_string())))?;
         if let Some(ckpt) = ckpt {
             for &(at, _) in points {
-                ckpt.point_stores(at).map(drop).map_err(Fail::card)?;
+                ckpt.slices_at(at).map(drop).map_err(Fail::card)?;
             }
         }
         lead(w)?;
@@ -1435,7 +1442,7 @@ impl<T: HostBytes> SeqState<T> {
         }
         if let Some(ckpt) = ckpt {
             for &(at, _) in points {
-                for store in ckpt.point_stores(at).map_err(Fail::card)? {
+                for store in ckpt.slices_at(at).map_err(Fail::card)? {
                     w.vals(store)?;
                 }
             }
@@ -1785,6 +1792,19 @@ impl<T> StateHead<T> {
         lent: &mut Lent<'_, '_, '_>,
         ckpt: &mut Checkpoints,
     ) -> Result<(), Fail> {
+        ckpt.plain("a state put back").map_err(Fail::Refused)?;
+        self.take_stores(r, stream, lent, ckpt)
+    }
+
+    /// [`StateHead::take_arrays`] of any checkpoints: where they hold a window, each point adopted waits for
+    /// its rows ([`window`]).
+    fn take_stores(
+        &self,
+        r: &mut Take<'_>,
+        stream: &CudaStream,
+        lent: &mut Lent<'_, '_, '_>,
+        ckpt: &mut Checkpoints,
+    ) -> Result<(), Fail> {
         self.check(lent, ckpt).map_err(Fail::Refused)?;
         if !ckpt.positions().is_empty() || ckpt.pending() {
             return Err(refused(format!(
@@ -1811,7 +1831,7 @@ impl<T> StateHead<T> {
         }
         for &(at, _) in &self.points {
             let stores = r.vals::<f32>(one, "a point's stores")?;
-            ckpt.adopt(at, &stores).map_err(Fail::card)?;
+            ckpt.adopt_stores(at, &stores).map_err(Fail::card)?;
         }
         Ok(())
     }

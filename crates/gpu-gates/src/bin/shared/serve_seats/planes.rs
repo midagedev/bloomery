@@ -75,27 +75,14 @@ fn put_plane<B: PlaneBody>(
 }
 
 /// The bytes of a cache file entry ([`put_plane`]'s form) read for `m`'s load as a cached state, the
-/// model and the card untouched: refused by name for a state of another model, card or context
-/// ([`seq_take`]'s identity check), for bytes that run on past the state or end short, and for a
-/// state of other positions than the entry's.
+/// model and the card untouched ([`Cached::read_entry`]): refused by name for a state of another model,
+/// card or context too ([`seq_take`]'s identity check).
 pub fn read_saved<B: PlaneBody>(
     m: &GpuModel<B>,
     bytes: Vec<u8>,
     n_tokens: usize,
 ) -> Result<Arc<dyn Saved>, StateError> {
-    let mut input: &[u8] = &bytes;
-    let mut r = Take::new(&mut input);
-    let seq = seq_take(m, &mut r).map_err(byte_failure)?;
-    r.end().map_err(byte_failure)?;
-    if seq.positions() as usize != n_tokens {
-        return Err(StateError::Format(format!(
-            "the state holds {} positions; the entry says {n_tokens}",
-            seq.positions()
-        )));
-    }
-    Ok(Arc::new(
-        Cached::<PlaneSeq<B>, ()>::landed(seq, ()).with_put(put_plane::<B>),
-    ))
+    Cached::<PlaneSeq<B>, ()>::read_entry(&bytes, n_tokens, |r| seq_take(m, r), put_plane::<B>)
 }
 
 /// The state's copy begun on `lane` ([`seq_save_async`]); a staging pool with

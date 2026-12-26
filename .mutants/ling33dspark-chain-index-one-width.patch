@@ -1,0 +1,12 @@
+# cargo test -p bloomery-gpu --lib host::step: the test of the chains goes red (two chains share a record)
+--- a/crates/gpu/src/host/step.rs
++++ b/crates/gpu/src/host/step.rs
+@@ -594,7 +594,7 @@
+             Chain::Pair => 1,
+             Chain::Quad => 2 + DEFER_MAX_COLS,
+             Chain::Cols(m) => 1 + m,
+-            Chain::Units(a, b) => 3 + DEFER_MAX_COLS + (a - 1) * UNIT_COLS + (b - 1),
++            Chain::Units(a, b) => 3 + DEFER_MAX_COLS + (a - 1) * UNIT_COLS + (b - b),
+         }
+     }
+ 

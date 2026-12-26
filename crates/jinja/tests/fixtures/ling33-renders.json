@@ -1,0 +1,2046 @@
+{
+  "template": "ling33-chat-template.jinja",
+  "reference": "jinja2 3.1.6 (Python 3.12.11), the Hugging Face chat-template environment (ImmutableSandboxedEnvironment with trim_blocks, lstrip_blocks, the loopcontrols extension and the generation tag; tojson = json.dumps with ensure_ascii=False, indent=None, separators=None, sort_keys=False as defaults; the global raise_exception; no strftime_now); a case jinja2 refused carries its error in place of a prompt. Script: crates/jinja/tests/fixtures/render_ling33.py, run as `python3 render_ling33.py ling33-chat-template.jinja > ling33-renders.json`",
+  "cases": [
+    {
+      "name": "a user turn, thinking by default",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "thinking on by name",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true,
+        "enable_thinking": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "thinking off",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true,
+        "enable_thinking": false
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think></think>"
+    },
+    {
+      "name": "no generation prompt",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": false
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Hi<|role_end|>"
+    },
+    {
+      "name": "no generation prompt, thinking off",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "enable_thinking": false
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>Hi<|role_end|>"
+    },
+    {
+      "name": "a system turn",
+      "vars": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "Answer in one sentence."
+          },
+          {
+            "role": "user",
+            "content": "Why is the sky blue?"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>Answer in one sentence.\ndetailed thinking on<|role_end|><role>HUMAN</role>Why is the sky blue?<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a system turn that ends its line",
+      "vars": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "Answer in one sentence.\n"
+          },
+          {
+            "role": "user",
+            "content": "Why?"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>Answer in one sentence.\ndetailed thinking on<|role_end|><role>HUMAN</role>Why?<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "an empty system turn",
+      "vars": {
+        "messages": [
+          {
+            "role": "system",
+            "content": ""
+          },
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a system turn with no content",
+      "vars": {
+        "messages": [
+          {
+            "role": "system",
+            "content": null
+          },
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a system turn that says thinking on, the switch off",
+      "vars": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "detailed thinking on"
+          },
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true,
+        "enable_thinking": false
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think></think>"
+    },
+    {
+      "name": "a system turn that says thinking off",
+      "vars": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "Be brief. detailed thinking off"
+          },
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>Be brief. detailed thinking off<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a system turn that says thinking off, with tools",
+      "vars": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "detailed thinking off"
+          },
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking off\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\n<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a system turn in text parts",
+      "vars": {
+        "messages": [
+          {
+            "role": "system",
+            "content": [
+              {
+                "type": "text",
+                "text": "Be "
+              },
+              {
+                "type": "text",
+                "text": "brief."
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>Be brief.\ndetailed thinking on<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a second system turn",
+      "vars": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "One."
+          },
+          {
+            "role": "user",
+            "content": "Hi"
+          },
+          {
+            "role": "assistant",
+            "content": "Hello."
+          },
+          {
+            "role": "system",
+            "content": "Now in Korean."
+          },
+          {
+            "role": "user",
+            "content": "Again."
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>One.\ndetailed thinking on<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think></think>Hello.<|role_end|><role>SYSTEM</role>Now in Korean.<|role_end|><role>HUMAN</role>Again.<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a turn of another role",
+      "vars": {
+        "messages": [
+          {
+            "role": "developer",
+            "content": "Use tabs."
+          },
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>developer</role>Use tabs.<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "Korean, Chinese, emoji and template marks",
+      "vars": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "짧게 답하라."
+          },
+          {
+            "role": "user",
+            "content": "하늘은 왜 파란가? 天空 ☃ 🙂‍↕️ \"q\" {{ x }} {% y %} <b>&amp;"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>짧게 답하라.\ndetailed thinking on<|role_end|><role>HUMAN</role>하늘은 왜 파란가? 天空 ☃ 🙂‍↕️ \"q\" {{ x }} {% y %} <b>&amp;<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "an empty user turn",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": ""
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "text parts, one with no type",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Look: "
+              },
+              {
+                "text": "and tell me."
+              }
+            ]
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Look: and tell me.<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a tool",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "prompt": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a tool, thinking off",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              }
+            }
+          }
+        ],
+        "enable_thinking": false
+      },
+      "prompt": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking off<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think></think>"
+    },
+    {
+      "name": "a system turn and two tools",
+      "vars": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "Use the tools."
+          },
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "search",
+              "description": "Search <docs> & \"notes\" — it's fast.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "filter": {
+                    "type": "object",
+                    "properties": {
+                      "lang": {
+                        "enum": [
+                          "ko",
+                          "en",
+                          null
+                        ]
+                      },
+                      "min": {
+                        "type": "number",
+                        "default": 0.5
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "prompt": "<role>SYSTEM</role>Use the tools.\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search <docs> & \\\"notes\\\" — it's fast.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"filter\": {\"type\": \"object\", \"properties\": {\"lang\": {\"enum\": [\"ko\", \"en\", null]}, \"min\": {\"type\": \"number\", \"default\": 0.5}}}}}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a tool with no function wrapper",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true,
+        "tools": [
+          {
+            "name": "get_time",
+            "description": "The time now.",
+            "parameters": {
+              "type": "object",
+              "properties": {}
+            }
+          }
+        ]
+      },
+      "prompt": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_time\", \"description\": \"The time now.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "an empty tool list",
+      "vars": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "Use the tools."
+          },
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "add_generation_prompt": true,
+        "tools": []
+      },
+      "prompt": "<role>SYSTEM</role>Use the tools.\ndetailed thinking on<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "the thinking of earlier turns kept",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "1+1?"
+          },
+          {
+            "role": "assistant",
+            "content": "2",
+            "reasoning_content": "Add."
+          },
+          {
+            "role": "user",
+            "content": "And 2+2?"
+          },
+          {
+            "role": "assistant",
+            "content": "4",
+            "reasoning_content": "\nAdd again.\n"
+          },
+          {
+            "role": "user",
+            "content": "Thanks."
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>1+1?<|role_end|><role>ASSISTANT</role>\n<think>Add.</think>2<|role_end|><role>HUMAN</role>And 2+2?<|role_end|><role>ASSISTANT</role>\n<think>Add again.</think>4<|role_end|><role>HUMAN</role>Thanks.<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "the thinking of earlier turns kept, thinking off now",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "1+1?"
+          },
+          {
+            "role": "assistant",
+            "content": "2",
+            "reasoning_content": "Add."
+          },
+          {
+            "role": "user",
+            "content": "And 2+2?"
+          },
+          {
+            "role": "assistant",
+            "content": "4",
+            "reasoning_content": "\nAdd again.\n"
+          },
+          {
+            "role": "user",
+            "content": "Thanks."
+          }
+        ],
+        "add_generation_prompt": true,
+        "enable_thinking": false
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>1+1?<|role_end|><role>ASSISTANT</role>\n<think>Add.</think>2<|role_end|><role>HUMAN</role>And 2+2?<|role_end|><role>ASSISTANT</role>\n<think>Add again.</think>4<|role_end|><role>HUMAN</role>Thanks.<|role_end|><role>ASSISTANT</role>\n<think></think>"
+    },
+    {
+      "name": "the thinking of earlier turns dropped",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "1+1?"
+          },
+          {
+            "role": "assistant",
+            "content": "2",
+            "reasoning_content": "Add."
+          },
+          {
+            "role": "user",
+            "content": "And 2+2?"
+          },
+          {
+            "role": "assistant",
+            "content": "4",
+            "reasoning_content": "\nAdd again.\n"
+          },
+          {
+            "role": "user",
+            "content": "Thanks."
+          }
+        ],
+        "add_generation_prompt": true,
+        "preserve_thinking": false
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>1+1?<|role_end|><role>ASSISTANT</role>\n<think></think>2<|role_end|><role>HUMAN</role>And 2+2?<|role_end|><role>ASSISTANT</role>\n<think></think>4<|role_end|><role>HUMAN</role>Thanks.<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "thinking written in the content",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "1+1?"
+          },
+          {
+            "role": "assistant",
+            "content": "<think>\nAdd.\n</think>\n\n2"
+          },
+          {
+            "role": "user",
+            "content": "Sure?"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>1+1?<|role_end|><role>ASSISTANT</role>\n<think>Add.</think>2<|role_end|><role>HUMAN</role>Sure?<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "thinking closed in the content and never opened",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "1+1?"
+          },
+          {
+            "role": "assistant",
+            "content": "Add.</think>2"
+          },
+          {
+            "role": "user",
+            "content": "Sure?"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>1+1?<|role_end|><role>ASSISTANT</role>\n<think>Add.</think>2<|role_end|><role>HUMAN</role>Sure?<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "empty reasoning beside thinking in the content",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "1+1?"
+          },
+          {
+            "role": "assistant",
+            "content": "<think>Add.</think>2",
+            "reasoning_content": ""
+          },
+          {
+            "role": "user",
+            "content": "Sure?"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>1+1?<|role_end|><role>ASSISTANT</role>\n<think>Add.</think>2<|role_end|><role>HUMAN</role>Sure?<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "reasoning beside a think tag in the content",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "1+1?"
+          },
+          {
+            "role": "assistant",
+            "content": "The tag is </think>.",
+            "reasoning_content": "Say it."
+          },
+          {
+            "role": "user",
+            "content": "Sure?"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>1+1?<|role_end|><role>ASSISTANT</role>\n<think>Say it.</think>The tag is </think>.<|role_end|><role>HUMAN</role>Sure?<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "content that starts with line ends, with reasoning and without",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "A"
+          },
+          {
+            "role": "assistant",
+            "content": "\n\nx\n",
+            "reasoning_content": "\nr\n"
+          },
+          {
+            "role": "user",
+            "content": "B"
+          },
+          {
+            "role": "assistant",
+            "content": "\n\ny\n"
+          },
+          {
+            "role": "user",
+            "content": "C"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>A<|role_end|><role>ASSISTANT</role>\n<think>r</think>x\n<|role_end|><role>HUMAN</role>B<|role_end|><role>ASSISTANT</role>\n<think></think>\n\ny\n<|role_end|><role>HUMAN</role>C<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "an answer to go on from",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Count."
+          },
+          {
+            "role": "assistant",
+            "content": "One, two,",
+            "reasoning_content": "Slowly."
+          }
+        ],
+        "add_generation_prompt": false
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Count.<|role_end|><role>ASSISTANT</role>\n<think>Slowly.</think>One, two,<|role_end|>"
+    },
+    {
+      "name": "two calls and their results in order",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Weather in Seoul and Busan?"
+          },
+          {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "Two cities.",
+            "tool_calls": [
+              {
+                "id": "c2",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "서울",
+                    "days": 3
+                  }
+                }
+              },
+              {
+                "id": "c1",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "Busan"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c2",
+            "content": "Seoul 3"
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "Busan 9"
+          }
+        ],
+        "add_generation_prompt": true,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "prompt": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>Weather in Seoul and Busan?<|role_end|><role>ASSISTANT</role>\n<think>Two cities.</think>Checking.\n<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>서울</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call>\n<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>Busan</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\nSeoul 3\n</tool_response>\n<tool_response>\nBusan 9\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "results put in their calls' order",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Weather in Seoul and Busan?"
+          },
+          {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "Two cities.",
+            "tool_calls": [
+              {
+                "id": "c2",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "서울",
+                    "days": 3
+                  }
+                }
+              },
+              {
+                "id": "c1",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "Busan"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "Busan 9"
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c2",
+            "content": "Seoul 3"
+          }
+        ],
+        "add_generation_prompt": true,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "prompt": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>Weather in Seoul and Busan?<|role_end|><role>ASSISTANT</role>\n<think>Two cities.</think>Checking.\n<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>서울</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call>\n<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>Busan</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\nSeoul 3\n</tool_response>\n<tool_response>\nBusan 9\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a result's id twice: the order they came in",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Weather in Seoul and Busan?"
+          },
+          {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "Two cities.",
+            "tool_calls": [
+              {
+                "id": "c2",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "서울",
+                    "days": 3
+                  }
+                }
+              },
+              {
+                "id": "c1",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "Busan"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "Busan 9"
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "Busan 8"
+          }
+        ],
+        "add_generation_prompt": true,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "prompt": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>Weather in Seoul and Busan?<|role_end|><role>ASSISTANT</role>\n<think>Two cities.</think>Checking.\n<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>서울</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call>\n<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>Busan</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\nBusan 9\n</tool_response>\n<tool_response>\nBusan 8\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a result whose id no call has",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Weather in Seoul and Busan?"
+          },
+          {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "Two cities.",
+            "tool_calls": [
+              {
+                "id": "c2",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "서울",
+                    "days": 3
+                  }
+                }
+              },
+              {
+                "id": "c1",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "Busan"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c9",
+            "content": "?"
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c2",
+            "content": "Seoul 3"
+          }
+        ],
+        "add_generation_prompt": true,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "prompt": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>Weather in Seoul and Busan?<|role_end|><role>ASSISTANT</role>\n<think>Two cities.</think>Checking.\n<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>서울</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call>\n<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>Busan</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\n?\n</tool_response>\n<tool_response>\nSeoul 3\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "results with no ids",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Weather in Seoul and Busan?"
+          },
+          {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "Two cities.",
+            "tool_calls": [
+              {
+                "id": "c2",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "서울",
+                    "days": 3
+                  }
+                }
+              },
+              {
+                "id": "c1",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "Busan"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "content": "Busan 9"
+          },
+          {
+            "role": "tool",
+            "content": "Seoul 3"
+          }
+        ],
+        "add_generation_prompt": true,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "prompt": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>Weather in Seoul and Busan?<|role_end|><role>ASSISTANT</role>\n<think>Two cities.</think>Checking.\n<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>서울</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call>\n<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>Busan</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\nBusan 9\n</tool_response>\n<tool_response>\nSeoul 3\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "one result for two calls",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Weather in Seoul and Busan?"
+          },
+          {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "Two cities.",
+            "tool_calls": [
+              {
+                "id": "c2",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "서울",
+                    "days": 3
+                  }
+                }
+              },
+              {
+                "id": "c1",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "Busan"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "Busan 9"
+          }
+        ],
+        "add_generation_prompt": true,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "prompt": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>Weather in Seoul and Busan?<|role_end|><role>ASSISTANT</role>\n<think>Two cities.</think>Checking.\n<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>서울</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call>\n<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>Busan</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\nBusan 9\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "integer ids out of order",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Both?"
+          },
+          {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "id": 7,
+                "type": "function",
+                "function": {
+                  "name": "search",
+                  "arguments": {
+                    "query": "a"
+                  }
+                }
+              },
+              {
+                "id": 8,
+                "type": "function",
+                "function": {
+                  "name": "search",
+                  "arguments": {
+                    "query": "b"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": 8,
+            "content": "B"
+          },
+          {
+            "role": "tool",
+            "tool_call_id": 7,
+            "content": "A"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Both?<|role_end|><role>ASSISTANT</role>\n<think></think><tool_call>search\n<arg_key>query</arg_key>\n<arg_value>a</arg_value>\n</tool_call>\n<tool_call>search\n<arg_key>query</arg_key>\n<arg_value>b</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\nA\n</tool_response>\n<tool_response>\nB\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a result that holds an image stays where it came",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Weather in Seoul and Busan?"
+          },
+          {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "Two cities.",
+            "tool_calls": [
+              {
+                "id": "c2",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "서울",
+                    "days": 3
+                  }
+                }
+              },
+              {
+                "id": "c1",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "Busan"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": [
+              {
+                "type": "image",
+                "image": "x"
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c2",
+            "content": "Seoul 3"
+          }
+        ],
+        "add_generation_prompt": true,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 서울."
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "prompt": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. 서울.\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"location\"]}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>Weather in Seoul and Busan?<|role_end|><role>ASSISTANT</role>\n<think>Two cities.</think>Checking.\n<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>서울</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call>\n<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>Busan</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\n<|vision_start|><|image_pad|><|vision_end|>\n</tool_response>\n<tool_response>\nSeoul 3\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a result in text parts, an empty one",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Weather in Seoul and Busan?"
+          },
+          {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "Two cities.",
+            "tool_calls": [
+              {
+                "id": "c2",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "서울",
+                    "days": 3
+                  }
+                }
+              },
+              {
+                "id": "c1",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": {
+                    "location": "Busan"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c2",
+            "content": [
+              {
+                "type": "text",
+                "text": "Seoul "
+              },
+              {
+                "type": "text",
+                "text": "3"
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": ""
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Weather in Seoul and Busan?<|role_end|><role>ASSISTANT</role>\n<think>Two cities.</think>Checking.\n<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>서울</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call>\n<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>Busan</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\nSeoul 3\n</tool_response>\n<tool_response>\n\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a result with no call before it",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Time?"
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "t1",
+            "content": "12:00"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Time?<|role_end|><role>OBSERVATION</role>\n<tool_response>\n12:00\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a result as the first turn",
+      "vars": {
+        "messages": [
+          {
+            "role": "tool",
+            "tool_call_id": "t1",
+            "content": "12:00"
+          },
+          {
+            "role": "user",
+            "content": "Go on."
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>OBSERVATION</role>\n<tool_response>\n12:00\n</tool_response><|role_end|><role>HUMAN</role>Go on.<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a call with no arguments and no content",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Time?"
+          },
+          {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "t",
+                "type": "function",
+                "function": {
+                  "name": "get_time",
+                  "arguments": {}
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "t",
+            "content": "12:00"
+          }
+        ],
+        "add_generation_prompt": true,
+        "tools": [
+          {
+            "name": "get_time",
+            "description": "The time now.",
+            "parameters": {
+              "type": "object",
+              "properties": {}
+            }
+          }
+        ]
+      },
+      "prompt": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_time\", \"description\": \"The time now.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>Time?<|role_end|><role>ASSISTANT</role>\n<think></think><tool_call>get_time\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\n12:00\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a call with no function wrapper",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Time?"
+          },
+          {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "Ask.",
+            "tool_calls": [
+              {
+                "id": "t",
+                "name": "get_time",
+                "arguments": {
+                  "zone": "Asia/Seoul"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "t",
+            "content": "12:00"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Time?<|role_end|><role>ASSISTANT</role>\n<think>Ask.</think><tool_call>get_time\n<arg_key>zone</arg_key>\n<arg_value>Asia/Seoul</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\n12:00\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "argument values of every kind",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Go."
+          },
+          {
+            "role": "assistant",
+            "content": "On it.\n\n",
+            "tool_calls": [
+              {
+                "id": "k",
+                "type": "function",
+                "function": {
+                  "name": "search",
+                  "arguments": {
+                    "query": "a \"b\"\n  c <d> & 'e' 한글",
+                    "n": 3,
+                    "x": 2.5,
+                    "tiny": 1e-07,
+                    "big": 1e+20,
+                    "yes": true,
+                    "no": false,
+                    "none": null,
+                    "list": [
+                      1,
+                      "두",
+                      {
+                        "z": 1,
+                        "a": []
+                      }
+                    ],
+                    "empty": "",
+                    "json": "{\"k\": 1}"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "k",
+            "content": "ok"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Go.<|role_end|><role>ASSISTANT</role>\n<think></think>On it.\n<tool_call>search\n<arg_key>query</arg_key>\n<arg_value>a \"b\"\n  c <d> & 'e' 한글</arg_value>\n<arg_key>n</arg_key>\n<arg_value>3</arg_value>\n<arg_key>x</arg_key>\n<arg_value>2.5</arg_value>\n<arg_key>tiny</arg_key>\n<arg_value>1e-07</arg_value>\n<arg_key>big</arg_key>\n<arg_value>1e+20</arg_value>\n<arg_key>yes</arg_key>\n<arg_value>true</arg_value>\n<arg_key>no</arg_key>\n<arg_value>false</arg_value>\n<arg_key>none</arg_key>\n<arg_value>null</arg_value>\n<arg_key>list</arg_key>\n<arg_value>[1, \"두\", {\"z\": 1, \"a\": []}]</arg_value>\n<arg_key>empty</arg_key>\n<arg_value></arg_value>\n<arg_key>json</arg_key>\n<arg_value>{\"k\": 1}</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\nok\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "three calls, content that ends its lines",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Go."
+          },
+          {
+            "role": "assistant",
+            "content": "On it.\n",
+            "reasoning_content": "Three.",
+            "tool_calls": [
+              {
+                "id": "1",
+                "type": "function",
+                "function": {
+                  "name": "search",
+                  "arguments": {
+                    "query": "a"
+                  }
+                }
+              },
+              {
+                "id": "2",
+                "type": "function",
+                "function": {
+                  "name": "get_time",
+                  "arguments": {}
+                }
+              },
+              {
+                "id": "3",
+                "type": "function",
+                "function": {
+                  "name": "search",
+                  "arguments": {
+                    "query": "c"
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Go.<|role_end|><role>ASSISTANT</role>\n<think>Three.</think>On it.\n<tool_call>search\n<arg_key>query</arg_key>\n<arg_value>a</arg_value>\n</tool_call>\n<tool_call>get_time\n</tool_call>\n<tool_call>search\n<arg_key>query</arg_key>\n<arg_value>c</arg_value>\n</tool_call><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "steps of an agent, its thinking kept",
+      "vars": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a coding agent."
+          },
+          {
+            "role": "user",
+            "content": "Fix the test."
+          },
+          {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "Read it first.",
+            "tool_calls": [
+              {
+                "id": "a",
+                "type": "function",
+                "function": {
+                  "name": "search",
+                  "arguments": {
+                    "query": "test_sum"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "a",
+            "content": "def test_sum(): assert sum([1, 2]) == 4"
+          },
+          {
+            "role": "assistant",
+            "content": "The expected value is wrong.",
+            "reasoning_content": "4 should be 3.",
+            "tool_calls": [
+              {
+                "id": "b",
+                "type": "function",
+                "function": {
+                  "name": "search",
+                  "arguments": {
+                    "query": "sum(",
+                    "filter": {
+                      "lang": "en",
+                      "min": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "b",
+            "content": "1 match"
+          }
+        ],
+        "add_generation_prompt": true,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "search",
+              "description": "Search <docs> & \"notes\" — it's fast.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "filter": {
+                    "type": "object",
+                    "properties": {
+                      "lang": {
+                        "enum": [
+                          "ko",
+                          "en",
+                          null
+                        ]
+                      },
+                      "min": {
+                        "type": "number",
+                        "default": 0.5
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "prompt": "<role>SYSTEM</role>You are a coding agent.\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search <docs> & \\\"notes\\\" — it's fast.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"filter\": {\"type\": \"object\", \"properties\": {\"lang\": {\"enum\": [\"ko\", \"en\", null]}, \"min\": {\"type\": \"number\", \"default\": 0.5}}}}}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>Fix the test.<|role_end|><role>ASSISTANT</role>\n<think>Read it first.</think><tool_call>search\n<arg_key>query</arg_key>\n<arg_value>test_sum</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\ndef test_sum(): assert sum([1, 2]) == 4\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>4 should be 3.</think>The expected value is wrong.\n<tool_call>search\n<arg_key>query</arg_key>\n<arg_value>sum(</arg_value>\n<arg_key>filter</arg_key>\n<arg_value>{\"lang\": \"en\", \"min\": 1}</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\n1 match\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "steps of an agent, its thinking dropped before the last question only",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "1+1?"
+          },
+          {
+            "role": "assistant",
+            "content": "2",
+            "reasoning_content": "Add."
+          },
+          {
+            "role": "user",
+            "content": "Fix the test."
+          },
+          {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "Read it first.",
+            "tool_calls": [
+              {
+                "id": "a",
+                "type": "function",
+                "function": {
+                  "name": "search",
+                  "arguments": {
+                    "query": "test_sum"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "a",
+            "content": "def test_sum(): assert sum([1, 2]) == 4"
+          },
+          {
+            "role": "assistant",
+            "content": "The expected value is wrong.",
+            "reasoning_content": "4 should be 3.",
+            "tool_calls": [
+              {
+                "id": "b",
+                "type": "function",
+                "function": {
+                  "name": "search",
+                  "arguments": {
+                    "query": "sum(",
+                    "filter": {
+                      "lang": "en",
+                      "min": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "b",
+            "content": "1 match"
+          }
+        ],
+        "add_generation_prompt": true,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "search",
+              "description": "Search <docs> & \"notes\" — it's fast.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "filter": {
+                    "type": "object",
+                    "properties": {
+                      "lang": {
+                        "enum": [
+                          "ko",
+                          "en",
+                          null
+                        ]
+                      },
+                      "min": {
+                        "type": "number",
+                        "default": 0.5
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "preserve_thinking": false
+      },
+      "prompt": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search <docs> & \\\"notes\\\" — it's fast.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"filter\": {\"type\": \"object\", \"properties\": {\"lang\": {\"enum\": [\"ko\", \"en\", null]}, \"min\": {\"type\": \"number\", \"default\": 0.5}}}}}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>1+1?<|role_end|><role>ASSISTANT</role>\n<think></think>2<|role_end|><role>HUMAN</role>Fix the test.<|role_end|><role>ASSISTANT</role>\n<think>Read it first.</think><tool_call>search\n<arg_key>query</arg_key>\n<arg_value>test_sum</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\ndef test_sum(): assert sum([1, 2]) == 4\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>4 should be 3.</think>The expected value is wrong.\n<tool_call>search\n<arg_key>query</arg_key>\n<arg_value>sum(</arg_value>\n<arg_key>filter</arg_key>\n<arg_value>{\"lang\": \"en\", \"min\": 1}</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\n1 match\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "steps of an agent, answered, and a new question",
+      "vars": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a coding agent."
+          },
+          {
+            "role": "user",
+            "content": "Fix the test."
+          },
+          {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "Read it first.",
+            "tool_calls": [
+              {
+                "id": "a",
+                "type": "function",
+                "function": {
+                  "name": "search",
+                  "arguments": {
+                    "query": "test_sum"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "a",
+            "content": "def test_sum(): assert sum([1, 2]) == 4"
+          },
+          {
+            "role": "assistant",
+            "content": "The expected value is wrong.",
+            "reasoning_content": "4 should be 3.",
+            "tool_calls": [
+              {
+                "id": "b",
+                "type": "function",
+                "function": {
+                  "name": "search",
+                  "arguments": {
+                    "query": "sum(",
+                    "filter": {
+                      "lang": "en",
+                      "min": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "b",
+            "content": "1 match"
+          },
+          {
+            "role": "assistant",
+            "content": "Fixed.",
+            "reasoning_content": "Done."
+          },
+          {
+            "role": "user",
+            "content": "And the docs?"
+          }
+        ],
+        "add_generation_prompt": true,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "search",
+              "description": "Search <docs> & \"notes\" — it's fast.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "filter": {
+                    "type": "object",
+                    "properties": {
+                      "lang": {
+                        "enum": [
+                          "ko",
+                          "en",
+                          null
+                        ]
+                      },
+                      "min": {
+                        "type": "number",
+                        "default": 0.5
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "preserve_thinking": false
+      },
+      "prompt": "<role>SYSTEM</role>You are a coding agent.\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search <docs> & \\\"notes\\\" — it's fast.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"filter\": {\"type\": \"object\", \"properties\": {\"lang\": {\"enum\": [\"ko\", \"en\", null]}, \"min\": {\"type\": \"number\", \"default\": 0.5}}}}}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>Fix the test.<|role_end|><role>ASSISTANT</role>\n<think></think><tool_call>search\n<arg_key>query</arg_key>\n<arg_value>test_sum</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\ndef test_sum(): assert sum([1, 2]) == 4\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think></think>The expected value is wrong.\n<tool_call>search\n<arg_key>query</arg_key>\n<arg_value>sum(</arg_value>\n<arg_key>filter</arg_key>\n<arg_value>{\"lang\": \"en\", \"min\": 1}</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\n1 match\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think></think>Fixed.<|role_end|><role>HUMAN</role>And the docs?<|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "a user turn that is a tool response is no question",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Go."
+          },
+          {
+            "role": "assistant",
+            "content": "x",
+            "reasoning_content": "r1"
+          },
+          {
+            "role": "user",
+            "content": "<tool_response>\n1\n</tool_response>"
+          },
+          {
+            "role": "assistant",
+            "content": "y",
+            "reasoning_content": "r2"
+          },
+          {
+            "role": "user",
+            "content": "<tool_response>\n2\n</tool_response>"
+          }
+        ],
+        "add_generation_prompt": true,
+        "preserve_thinking": false
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Go.<|role_end|><role>ASSISTANT</role>\n<think>r1</think>x<|role_end|><role>HUMAN</role><tool_response>\n1\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>r2</think>y<|role_end|><role>HUMAN</role><tool_response>\n2\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "an image and a video",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "image",
+                "image": "x"
+              },
+              {
+                "type": "text",
+                "text": "What is it?"
+              },
+              {
+                "type": "video",
+                "video": "y"
+              }
+            ]
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role><|vision_start|><|image_pad|><|vision_end|>What is it?<|video_start|><|video_pad|><|video_end|><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "images counted by name",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "image",
+                "image": "x"
+              },
+              {
+                "image_url": {
+                  "url": "z"
+                }
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": "Two."
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "image",
+                "image": "x"
+              },
+              {
+                "type": "video",
+                "video": "y"
+              }
+            ]
+          }
+        ],
+        "add_generation_prompt": true,
+        "add_vision_id": true
+      },
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Picture 1: <|vision_start|><|image_pad|><|vision_end|>Picture 2: <|vision_start|><|image_pad|><|vision_end|><|role_end|><role>ASSISTANT</role>\n<think></think>Two.<|role_end|><role>HUMAN</role>Picture 3: <|vision_start|><|image_pad|><|vision_end|>Video 1: <|video_start|><|video_pad|><|video_end|><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "no turns",
+      "vars": {
+        "messages": [],
+        "add_generation_prompt": true
+      },
+      "error": "TemplateError: No messages provided."
+    },
+    {
+      "name": "content that is a number",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": 3
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "error": "TemplateError: Unexpected content type: expected string, list, or none."
+    },
+    {
+      "name": "a part of an unknown kind",
+      "vars": {
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_audio",
+                "input_audio": {}
+              }
+            ]
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "error": "TemplateError: Unexpected item type in content list: each item must have type image/video/text."
+    }
+  ]
+}

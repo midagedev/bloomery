@@ -33,7 +33,7 @@ use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::model::{ChainBody, StepMode};
 use bloomery_gpu::{GpuError, GpuModel, HostYieldMove, KvGiveback};
 use bloomery_gpu_gates::GateError;
-use bloomery_gpu_gates::bind::{Seat, call_token, note_line, prefill_closing};
+use bloomery_gpu_gates::bind::{Seat, SlotStep, call_token, note_line, prefill_closing};
 use bloomery_gpu_gates::generate::{Lane, Place, TierRule};
 use bloomery_gpu_gates::host_stats::SeatStats;
 use bloomery_gpu_gates::record::{self, Record};
@@ -52,7 +52,7 @@ use runtime::prompt::CallEnd;
 use runtime::width::Mode as WidthMode;
 use serve::StateError;
 use serve::reasoning::ThinkTags;
-use serve::{CacheNote, Drafted, EngineProps, Saved, ServeError};
+use serve::{CacheNote, Drafted, EngineProps, PromptRule, Saved, ServeError};
 #[cfg(feature = "vision")]
 use {
     bloomery_gpu::media::{MediaBody, MediaSpan},
@@ -60,6 +60,7 @@ use {
 };
 
 use super::hybrid_draft::{DraftFile, SeatDraft};
+use super::rounds;
 use super::tiered::{self, BuildMachine, Open, PassAttempt, PassPlan, PromptKeep, Tiered, Walk};
 
 // The engine thread's pin, the seats' one owner, by path: every seat that pins includes it the
@@ -225,9 +226,10 @@ pub trait Family: Sized + 'static {
     /// `BLOOMERY_DRAFT=mtp` ([`Family::mtp`]); the lever is refused by name where this is false.
     const MTP: bool = false;
 
-    /// Whether the family's sequence state carries its draft's store too, so that a drafting seat
-    /// keeps the prompt cache, the slot files and the cache files. False (the default): a state
-    /// taken or put back under a draft is refused by name.
+    /// Whether a drafting seat keeps the prompt cache, the slot files and the cache files: the sequence
+    /// state carries the draft's store too, or the draft starts over behind a state put back
+    /// ([`SeatDraft::resumed`]). False (the default): a state taken or put back under a draft is refused by
+    /// name.
     const DRAFT_IN_STATE: bool = false;
 
     /// The words `BLOOMERY_DRAFT` takes on the seat. `lookup` ([`DraftWord::Lookup`]) is the common
@@ -393,6 +395,21 @@ pub trait Family: Sized + 'static {
     /// [`Tiered::GIVES_BACK`].
     const GIVES_BACK: bool = false;
 
+    /// Whether the body runs a round of several slots' steps as passes of their rows together
+    /// ([`Family::step_rows`]); false, a slot's step after another's.
+    const ONE_PASS: bool = false;
+
+    /// The rows of a round as passes of the body, how many it ran ([`rounds::step_rows_one_pass`]). Refused
+    /// by name for a family whose body has none, which no round reaches.
+    fn step_rows(_s: &mut Session<Self::Body>, rows: &mut [SlotStep]) -> Result<usize, GateError> {
+        Err(format!(
+            "the {} seat's body runs no pass of {} slots' rows",
+            Self::FAMILY,
+            rows.len()
+        )
+        .into())
+    }
+
     /// The records the seat prints, registered once at `main`.
     fn register(args: &[String]);
 
@@ -453,6 +470,16 @@ pub trait Family: Sized + 'static {
         }
     }
 
+    /// [`Tiered::prompt_rule`].
+    fn prompt_rule(_split: &Split) -> Result<Option<PromptRule>, GateError> {
+        Ok(None)
+    }
+
+    /// [`Tiered::unread`].
+    fn unread(_split: &Split) -> Result<Vec<u32>, GateError> {
+        Ok(Vec::new())
+    }
+
     /// The projector types the family's text model runs (`clip.projector_type`): a family that
     /// names one takes `--mmproj` ([`Tiered::vision`]); none (the default) takes no image.
     const PROJECTORS: &'static [&'static str] = &[];
@@ -486,6 +513,18 @@ pub trait Family: Sized + 'static {
     #[cfg(feature = "vision")]
     fn media_refusal(_s: &Session<Self::Body>) -> Option<String> {
         None
+    }
+
+    /// Whether the family's body keeps a point where a user's message opens ([`Family::turns`]): the seat
+    /// then registers the template's marker ([`Tiered::TURNS`]) and tells the body each call's. `false`
+    /// (the default) marks nothing.
+    const TURNS: bool = false;
+
+    /// The next prompt call, of `n` ids from the model's position, opens a user's message at each of
+    /// `starts` (absolute, ascending). Told before every prompt call of a family that keeps them
+    /// ([`Family::TURNS`]), with none too.
+    fn turns(_m: &mut GpuModel<Self::Body>, _starts: &[usize], _n: usize) -> Result<(), GateError> {
+        Ok(())
     }
 
     /// The name of the byte form this family's cached states are written in ([`Tiered::CACHE_FORMAT`]);
@@ -663,6 +702,8 @@ pub struct Hybrid<F: Family> {
     room: Option<(usize, usize)>,
     /// The slot the calls act on.
     slot: usize,
+    /// The next prompt call's message starts ([`Seat::marks`]), taken by the call.
+    starts: Vec<usize>,
 }
 
 /// The open's records: the plan's expert counts are kept until the step is
@@ -747,6 +788,12 @@ impl<F: Family> Log<F> {
             None => r,
         };
         r.f("load_s", total.as_secs_f64()).eprint();
+        if let Some(pick) = <F::Body as Batch>::route_bonus(m) {
+            record::route_bonus(pick).eprint();
+        }
+        if let Some(word) = <F::Body as Batch>::reseat_word(m) {
+            eprintln!("{}: {word}", F::NAME);
+        }
         record::eprint_load_phases(m, total, self.opened);
         record::host_tier::eprint_nvtier(
             m.body(F::NAME)
@@ -991,6 +1038,8 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         pages: a.room_pages,
         draft: asked.is_some(),
         full_kv,
+        route: a.route,
+        reseat: a.reseat,
     };
     if !full_kv.is_f16() {
         let unset = a.flags.cache_type_k.is_none() && a.flags.cache_type_v.is_none();
@@ -1133,6 +1182,7 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         giveback: a.giveback,
         room: None,
         slot: 0,
+        starts: Vec::new(),
     })
 }
 
@@ -1258,6 +1308,9 @@ impl<F: Family> Hybrid<F> {
         if let Some(said) = F::prompt_stat(self.s.model_mut())? {
             said.eprint();
         }
+        if let Some(did) = <F::Body as Batch>::take_reseat(self.s.model_mut()) {
+            record::reseat(&did).eprint();
+        }
         let m = self.s.model();
         stats.rebase(m.body(F::NAME)?.host_tier(), m.gpu())
     }
@@ -1299,6 +1352,10 @@ impl<F: Family> Seat for Hybrid<F> {
         };
         self.census.steps(self.s.model().body(F::NAME)?.host_tier());
         self.flush_stats();
+        if F::TURNS {
+            let starts = std::mem::take(&mut self.starts);
+            F::turns(self.s.model_mut(), &starts, ids.len())?;
+        }
         let next = match self.drafted.as_mut() {
             Some(d) => d.prompt_call(&mut self.s, ids, end)?,
             None => call_token(
@@ -1388,6 +1445,28 @@ impl<F: Family> Seat for Hybrid<F> {
         self.print_host_yields()?;
         self.counted(began)?;
         Ok(next)
+    }
+
+    /// A round of several slots' steps, each row the bits of its slot's own step: passes of the body where it
+    /// runs their rows together ([`Family::ONE_PASS`]), else a slot after another
+    /// ([`rounds::step_round`]). A drafted load serves one slot, so its one row is its draft's step.
+    fn step_slots(&mut self, rows: &mut [SlotStep]) -> Result<(), String> {
+        let one_pass = F::ONE_PASS && self.drafted.is_none();
+        rounds::step_round(
+            self,
+            one_pass,
+            rows,
+            |h, rows| {
+                let began = h.clock();
+                let passes = F::step_rows(&mut h.s, rows)?;
+                // A pass leaves slot 0 selected.
+                h.slot = 0;
+                h.s.card_check(model::placement::card_made::CardPhase::FirstStep)?;
+                h.counted(began)?;
+                Ok(passes)
+            },
+            Hybrid::print_host_yields,
+        )
     }
 
     fn step_row(&mut self, last: u32, row: &mut [f32]) -> Result<u32, GateError> {
@@ -1520,10 +1599,18 @@ impl<F: Family> Seat for Hybrid<F> {
         }
     }
 
-    /// Nowhere: no prompt call is cut for a prefix a later request keeps; the
-    /// body takes no checkpoint at a mark yet.
+    /// Nowhere: no prompt call is cut for a prefix a later request keeps. A body that keeps one takes its
+    /// checkpoint inside the call ([`Family::TURNS`]).
     fn splits(&self, _first: usize, _end: usize, _marks: &[usize]) -> Vec<usize> {
         Vec::new()
+    }
+
+    fn takes_marks(&self) -> bool {
+        F::TURNS
+    }
+
+    fn marks(&mut self, marks: &[usize]) {
+        marks.clone_into(&mut self.starts);
     }
 
     /// The family's host bytes of a snapshot ([`Family::snapshot_size`]); none under a draft whose
@@ -1656,7 +1743,7 @@ impl<F: Family> Tiered for Hybrid<F> {
     const CTX_KEEPS: Option<(u64, u64)> = F::CTX_KEEPS;
     const GIVES_BACK: bool = F::GIVES_BACK;
     const RESIDENT: bool = <<F::Body as Batch>::Sequences as SequenceSlots<F::Body>>::RESIDENT;
-    const ONE_PASS: bool = false;
+    const ONE_PASS: bool = F::ONE_PASS;
 
     fn accepts(arch: Arch) -> bool {
         F::accepts(arch)
@@ -1671,6 +1758,7 @@ impl<F: Family> Tiered for Hybrid<F> {
     }
 
     const TEMPLATE: Option<&'static str> = F::TEMPLATE;
+    const TURNS: bool = F::TURNS;
 
     fn group(levers: &Levers) -> usize {
         F::group(levers)
@@ -1952,6 +2040,14 @@ impl<F: Family> Tiered for Hybrid<F> {
 
     fn think(inputs: &PlanInputs<Self::H>) -> Result<Option<ThinkTags>, GateError> {
         F::think_tags(inputs)
+    }
+
+    fn prompt_rule(split: &Split) -> Result<Option<PromptRule>, GateError> {
+        F::prompt_rule(split)
+    }
+
+    fn unread(split: &Split) -> Result<Vec<u32>, GateError> {
+        F::unread(split)
     }
 
     const PROJECTORS: &'static [&'static str] = F::PROJECTORS;

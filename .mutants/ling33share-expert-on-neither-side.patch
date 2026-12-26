@@ -1,0 +1,13 @@
+# ling33share mutant expert-on-neither-side
+# clause: gate_glmloop_e2e and gate_ling33_e2e: `bulk_share` (crossed is under lent + copied)
+# site: crates/gpu/src/host/bulk_layers.rs: the last expert of each send is taken from the host and copied nowhere
+--- a/crates/gpu/src/host/bulk_layers.rs
++++ b/crates/gpu/src/host/bulk_layers.rs
+@@ -325,6 +325,7 @@
+     }
+ 
+     fn send(&mut self, ids: &[u32]) -> Result<(), GpuError> {
++        let ids = &ids[..ids.len().saturating_sub(1)];
+         let at = self.ahead + self.sent.len();
+         self.ring.fill(self.lane, (self.layer, at), ids)?;
+         self.sent.extend_from_slice(ids);

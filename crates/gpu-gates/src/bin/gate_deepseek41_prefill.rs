@@ -378,8 +378,8 @@ mod gate {
     };
     use bloomery_levers::{
         CARD_BUDGET, CARD_DONTNEED, CARD_EXPERTS_CAP, CED, ENGRAM_HELPER, HOST_LOCK, HOST_POPULATE,
-        KV_FLOOR, KvHost, PREFILL_BULK, PREFILL_CUT, PREFILL_GROUP, PrefillBulk, R8, RESIDENCY,
-        STEP_STATS,
+        KV_FLOOR, KvHost, PREFILL_BULK, PREFILL_CUT, PREFILL_GROUP, PrefillBulk, R8, RESEAT,
+        RESIDENCY, STEP_STATS,
     };
     use cuda_core::{DeviceBuffer, DeviceCopy};
     use gguf::Split;
@@ -662,6 +662,7 @@ mod gate {
             CARD_DONTNEED,
             R8,
             RESIDENCY,
+            RESEAT,
         ])?;
         crate::gate_card::init()?;
         record::at_main("gate_deepseek41_prefill", record::GATE_DEEPSEEK41_PREFILL);

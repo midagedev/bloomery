@@ -35,7 +35,7 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 
-use crate::prompt::groups;
+use crate::prompt::{call_batches, groups};
 use crate::stores::PASS_ROWS;
 
 /// The host bytes one model's checkpoints may hold unless its load names
@@ -202,6 +202,67 @@ pub fn with_tail(
     marks
 }
 
+/// Where [`with_tail`]'s point is taken inside the call's last walk, for a body whose walks take points of
+/// their own ([`turn_marks`], `turns` here): `tail` positions before the end of `marks` ([`marks`]' of a call
+/// from `from`), whose ids past the last mark before that end are `least` or more, one walk's worth. The tail
+/// is then a unit of its own there, and no call. `None` where [`with_tail`] leaves its point elsewhere or
+/// none, for fewer ids, and where the unit more takes a walk of `walk` units more than the ids before it.
+#[must_use]
+pub fn tail_inside(
+    marks: &[u32],
+    from: u32,
+    turns: &[u32],
+    (unit, tail): (u32, u32),
+    (least, walk): (usize, usize),
+) -> Option<u32> {
+    let (&to, before) = marks.split_last()?;
+    let last = before.last().copied().unwrap_or(from);
+    let (n, at) = (to.saturating_sub(last), to.checked_sub(tail)?);
+    if n <= unit.max(tail) || (n as usize) < least {
+        return None;
+    }
+    let apart = with_tail(marks.to_vec(), from, (unit, tail), Some(walk));
+    if apart.iter().rev().nth(1) != Some(&at) {
+        return None;
+    }
+    let mut cuts: Vec<u32> = turns.iter().copied().filter(|&p| p < at).collect();
+    cuts.push(at);
+    let walks = |to: u32, cuts: &[u32]| {
+        groups(call_batches(last, to, cuts, unit as usize).len(), walk).len()
+    };
+    let without = walks(at, &cuts);
+    cuts.push(to);
+    (walks(to, &cuts) == without).then_some(at)
+}
+
+/// The message starts a prompt call from `from` to `to` takes a point at inside its walk, ascending, of
+/// `starts` (ascending): the last, then each before it that lies `least` positions or more under the next
+/// one taken. None within `least` of the call's start, where a point stands already, and none in the
+/// call's last `tail` ids, which [`with_tail`]'s point is taken before.
+#[must_use]
+pub fn turn_marks(starts: &[u32], (from, to): (u32, u32), (least, tail): (u32, u32)) -> Vec<u32> {
+    let mut v: Vec<u32> = Vec::new();
+    for &at in starts.iter().rev() {
+        let under = v
+            .last()
+            .is_none_or(|&next| next.saturating_sub(at) >= least.max(1));
+        if at > from && at - from >= least && at.saturating_add(tail) <= to && under {
+            v.push(at);
+        }
+    }
+    v.reverse();
+    v
+}
+
+/// Whether one of `starts` lies less than `least` positions past `from`: the call then opens with a user's
+/// message, whose turn the point at the call's start is the first of.
+#[must_use]
+pub fn opens_turn(starts: &[u32], from: u32, least: u32) -> bool {
+    starts
+        .iter()
+        .any(|&at| at >= from && at - from < least.max(1))
+}
+
 /// Whether a point at `pos` is an anchor of checkpoints spaced `every`
 /// positions: `every` times a power of two (`every`, 2·`every`, 4·`every`,
 /// …). None when `every` is 0.
@@ -230,6 +291,14 @@ pub fn save_points(held: &[u32], pos: u32, every: u32) -> Vec<u32> {
         .filter(|&(i, &p)| i == 0 || anchor(p, every) || Some(i) == last)
         .map(|(_, &p)| p)
         .collect()
+}
+
+/// Which of the points a state carries (`carried`, ascending, [`Ledger::save_points`]) is the start of a
+/// user's turn: the one that is neither the first, nor an anchor, nor the last.
+#[must_use]
+pub fn carried_turn(carried: &[u32], every: u32) -> Option<u32> {
+    let between = carried.get(1..carried.len().max(2) - 1)?;
+    between.iter().rev().find(|&&p| !anchor(p, every)).copied()
 }
 
 /// How many checkpoints of `bytes` each fit `budget`: refused by name when
@@ -587,15 +656,22 @@ pub struct Stats {
     pub dropped: u64,
 }
 
-/// One checkpoint: its position, its slot, when it was last used, and whether
-/// a call that began after steps took it ([`Ledger::call`]).
+/// One checkpoint: its position, its slot, when it was last used, whether
+/// a call that began after steps took it ([`Ledger::call`]), and whether a
+/// user's turn starts there ([`Ledger::turn`]).
 #[derive(Clone, Copy, Debug)]
 struct Point {
     pos: u32,
     slot: usize,
     used: u64,
     reply: bool,
+    turn: bool,
 }
+
+/// The points a ledger keeps free of its turns' starts ([`Ledger::turn`]): the first, the newest prompt
+/// end, and the four one call takes at most beside them (its start, a multiple of the spacing, its tail's
+/// start, its end). A call that found fewer would give up a point it took itself.
+const TURN_ROOM: usize = 6;
 
 /// The checkpoints of one model's recurrent state: at most `cap` slots,
 /// the least recently used point giving its slot up to a new one. With
@@ -609,6 +685,9 @@ struct Point {
 /// request's prompt ended, is the one the next request restores: it leaves
 /// last once a reply's points stand past it, and the points a reply's calls
 /// take leave before any other.
+///
+/// A caller that knows where the user's turns start says so ([`Ledger::turn`]), and the newest of those
+/// points stay beside the anchors, as many as the slots spare; a caller that never says has none.
 #[derive(Clone, Debug)]
 pub struct Ledger {
     cap: usize,
@@ -678,6 +757,54 @@ impl Ledger {
     /// request's, and the points leave least recently used first.
     pub fn call(&mut self, from: u32) {
         self.reply = from != 0 && self.points.last().is_none_or(|p| p.pos != from || p.reply);
+    }
+
+    /// A user's turn starts at `at`, where a point stands: a request that edits that message, or drops
+    /// what a turn since then said, goes back to it, so it stays beside the anchors while it is one of
+    /// the newest the slots spare ([`TURN_ROOM`]). The points the turn before took
+    /// are worth less from here on: they leave as a reply's do. Refused by name where no point stands.
+    pub fn turn(&mut self, at: u32) -> Result<(), CheckpointError> {
+        let i = self
+            .points
+            .iter()
+            .position(|p| p.pos == at)
+            .ok_or(CheckpointError::Unknown { at })?;
+        for p in self.points[..i].iter_mut().filter(|p| !p.turn) {
+            p.reply = true;
+        }
+        self.points[i].turn = true;
+        self.points[i].reply = false;
+        Ok(())
+    }
+
+    /// The points a save at `pos` carries: [`save_points`]' of those held and, for a caller that says where
+    /// the user's turns start ([`Ledger::turn`]), the newest of those below `pos`. A session another one
+    /// interrupted then comes back to its last message as one still in the slot does, and not to its opening.
+    #[must_use]
+    pub fn save_points(&self, pos: u32) -> Vec<u32> {
+        let held: Vec<u32> = self.points.iter().map(|p| p.pos).collect();
+        let mut carried = save_points(&held, pos, self.every);
+        let turn = self.points.iter().rev().find(|p| p.turn && p.pos < pos);
+        if let Some(Err(i)) = turn.map(|t| carried.binary_search(&t.pos)) {
+            carried.extend(turn.map(|t| t.pos));
+            carried[i..].rotate_right(1);
+        }
+        carried
+    }
+
+    /// The turns' starts that stay beside the anchors: the newest, as many as the slots hold past
+    /// [`TURN_ROOM`] and the anchors, one at least where the ledger has five slots or more.
+    fn turns_kept(&self) -> usize {
+        if self.cap + 1 < TURN_ROOM {
+            return 0;
+        }
+        let anchors = self
+            .points
+            .iter()
+            .skip(1)
+            .filter(|p| anchor(p.pos, self.every))
+            .count();
+        self.cap.saturating_sub(TURN_ROOM + anchors).max(1)
     }
 
     /// The cut waiting for the caller's copy.
@@ -798,7 +925,8 @@ impl Ledger {
     /// call ([`Ledger::call`]) leaves before any other, and the newest point
     /// a request's prompt took, while a reply's point stands past it or
     /// takes the slot, leaves
-    /// after all of them, the first point too. Refused while a cut waits, and when a point stands past `at`.
+    /// after all of them, the first point too. A turn's start the ledger keeps ([`Ledger::turn`]) leaves
+    /// with the anchors. Refused while a cut waits, and when a point stands past `at`.
     pub fn take(&mut self, at: u32) -> Result<Take, CheckpointError> {
         if self.pending.is_some() {
             return Err(CheckpointError::Pending { at });
@@ -829,6 +957,8 @@ impl Ledger {
                 .iter()
                 .rposition(|p| !p.reply)
                 .filter(|&i| self.reply || self.points[i + 1..].iter().any(|p| p.reply));
+            let turns = self.points.iter().skip(1).filter(|p| p.turn);
+            let newest = turns.map(|p| p.pos).rev().take(self.turns_kept()).last();
             let (i, _) = self
                 .points
                 .iter()
@@ -837,7 +967,7 @@ impl Ledger {
                     (
                         Some(*i) == prompt_end,
                         self.every > 0 && *i == 0,
-                        anchor(p.pos, self.every),
+                        anchor(p.pos, self.every) || p.turn && newest.is_some_and(|k| p.pos >= k),
                         !p.reply,
                         p.used,
                     )
@@ -859,6 +989,7 @@ impl Ledger {
             slot,
             used: self.clock,
             reply: self.reply,
+            turn: false,
         });
         self.stats.taken += 1;
         Ok(Take::Copy { slot, new, evicted })
@@ -1609,6 +1740,38 @@ mod tests {
         assert_eq!(by(0, 21_100, 16_384, Some(8)), [16_384, 20_992, 21_100]);
     }
 
+    /// A tail is a point inside the walk where its call would have been one of its own and the unit more
+    /// takes no walk more: not in a call of one unit, nor under the least, nor where the walk with its joined
+    /// unit is full, by the ids or by a turn that cuts a unit in two; past the last mark alone. Mutants: the
+    /// unit more left out of the count, the least held to the whole call, the turns' cuts left out, and the
+    /// walks held against those of the call uncut.
+    #[test]
+    fn a_tail_goes_inside_a_walk_that_has_room() {
+        let by = |from, to, every, turns: &[u32], least| {
+            let marks = marks(from, to, every);
+            tail_inside(&marks, from, turns, (512, 32), (least, 32))
+        };
+        let of = |from, to, every, least| by(from, to, every, &[], least);
+        assert_eq!(of(0, 512, 0, 256), None);
+        assert_eq!(of(0, 513, 0, 256), Some(481));
+        assert_eq!(of(0, 1_349, 0, 256), Some(1_317));
+        assert_eq!(of(0, 1_349, 0, 1_350), None);
+        assert_eq!(of(100, 1_449, 0, 1_349), Some(1_417));
+        assert_eq!(of(0, 16_384, 0, 256), Some(16_352));
+        assert_eq!(of(0, 16_416, 0, 256), Some(16_384));
+        // 33 units before the tail are one walk, 34 two.
+        for to in [16_417, 16_896, 16_897, 17_000, 17_408] {
+            assert_eq!(of(0, to, 0, 256), None, "{to}");
+        }
+        assert_eq!(of(0, 17_409, 0, 256), Some(17_377));
+        assert_eq!(by(0, 16_385, 0, &[], 256), Some(16_353));
+        assert_eq!(by(0, 16_385, 0, &[700], 256), None);
+        assert_eq!(by(0, 1_349, 0, &[700], 256), Some(1_317));
+        assert_eq!(of(0, 17_000, 16_384, 700), None);
+        assert_eq!(of(0, 17_000, 16_384, 600), Some(16_968));
+        assert_eq!(of(7, 7, 0, 1), None);
+    }
+
     /// A family whose calls also mark their tail's start, and whose cuts by position leave a chat's later
     /// turn to start where no point stands, makes its ledger at the budget of a context two spacings
     /// longer: such a turn's points are a reply's, which leave first, and beside the first point and the
@@ -2293,6 +2456,162 @@ mod tests {
         call_takes(&mut l, 210, 220, 0);
         call_takes(&mut l, 230, 240, 0);
         assert!(l.positions().contains(&200), "{:?}", l.positions());
+    }
+
+    /// A coding agent's requests on a ledger of `cap` slots, `user_turns` of `calls` tool calls each, the
+    /// shape of `tools/ref/turns-serve.py`'s long session: the most ids a request that parts from the
+    /// slot reads again, for a new conversation under the same system prompt and tools, the last user
+    /// message edited, and a request that drops what the turn before said. `kept` is whether a client
+    /// hands the reasoning back; `turns`, whether the body takes a point where a user's turn starts.
+    fn agent_rereads(
+        cap: usize,
+        (user_turns, calls): (u32, u32),
+        kept: bool,
+        turns: bool,
+    ) -> [u32; 3] {
+        const EVERY: u32 = 65_536;
+        const UNIT: u32 = 512;
+        const TAIL: u32 = 32;
+        let (system, user, reply, tool, header) = (16_000, 300, 600, 2_500, 6);
+        let mut l = Ledger::new(cap, EVERY).expect("a ledger");
+        let (mut end, mut held, mut shared) = (system, 0, 0);
+        let (mut starts, mut prompt_ends) = (Vec::new(), Vec::new());
+        let mut worst = [0; 3];
+        for call in 0..user_turns * (calls + 1) {
+            let opens = call % (calls + 1) == 0;
+            if opens {
+                starts.push(end);
+            }
+            end += if opens { user } else { tool };
+            let to = end + header - 1;
+            let from = l.keep(if kept { held } else { shared }, held).at;
+            l.cut(from, held).expect("a cut to what it keeps");
+            l.applied();
+            l.call(from);
+            let mut at = with_tail(marks(from, to, EVERY), from, (UNIT, TAIL), Some(32));
+            let mut begun = Vec::new();
+            if turns {
+                begun = turn_marks(&starts, (from, to), (UNIT, TAIL));
+                at.extend(&begun);
+                if from > 0 && opens_turn(&starts, from, UNIT) {
+                    begun.push(from);
+                }
+            }
+            at.sort_unstable();
+            at.dedup();
+            for p in at {
+                l.take(p).expect("a take in order");
+                if begun.contains(&p) {
+                    l.turn(p).expect("a point stands");
+                }
+            }
+            (held, shared) = (to, to);
+            if opens {
+                prompt_ends.push(to);
+            }
+            let last = *starts.last().expect("a user turn");
+            let before = prompt_ends.iter().rev().nth(1).filter(|_| opens);
+            for (w, n) in worst
+                .iter_mut()
+                .zip([Some(system), Some(last), before.copied()])
+            {
+                *w = n.map_or(*w, |n| (n - l.keep(n, held).at).max(*w));
+            }
+            held = to + 1 + reply;
+            end += header + reply;
+        }
+        worst
+    }
+
+    /// Over an agent's tool calls a turn's start stays: a new conversation and an edited last message
+    /// read nothing again, and one that drops the turn before reads that turn's message alone. Mutant:
+    /// a turn's start that leaves in the order of any other mark ([`Ledger::turn`] that marks nothing),
+    /// which the call without turns shows: tens of thousands of ids.
+    #[test]
+    fn a_turns_start_outlives_the_turns_tool_calls() {
+        for kept in [true, false] {
+            for shape in [(4, 12), (6, 20), (12, 2), (3, 40)] {
+                for cap in [7, 10] {
+                    let [new, edited, older] = agent_rereads(cap, shape, kept, true);
+                    assert_eq!([new, edited], [0, 0], "{shape:?} kept={kept} cap={cap}");
+                    // Seven slots have no room for two turns' starts beside the anchors of a long one.
+                    assert!(cap == 7 || older <= 305, "{shape:?} kept={kept}: {older}");
+                }
+            }
+            let [new, edited, older] = agent_rereads(10, (4, 12), kept, false);
+            assert_eq!(new, 16_000);
+            assert!(edited > 30_000 && older > 20_000, "{edited} {older}");
+        }
+    }
+
+    /// The starts a call takes points at: the last, those a unit apart before it, none where the call
+    /// starts or in its tail.
+    #[test]
+    fn a_calls_turn_marks_keep_the_last_and_a_unit_between() {
+        let at = |starts: &[u32], from, to| turn_marks(starts, (from, to), (512, 32));
+        assert_eq!(at(&[16_000], 0, 16_305), [16_000]);
+        assert_eq!(at(&[9_000, 9_100, 9_700], 0, 10_000), [9_100, 9_700]);
+        assert_eq!(at(&[600, 9_000], 200, 9_020), Vec::<u32>::new());
+        assert_eq!(at(&[600, 9_000], 80, 9_032), [600, 9_000]);
+        assert_eq!(at(&[], 0, 9_000), Vec::<u32>::new());
+        assert!(opens_turn(&[16_001], 16_000, 512) && !opens_turn(&[16_512], 16_000, 512));
+        assert!(!opens_turn(&[15_999], 16_000, 512));
+    }
+
+    /// A ledger of few slots keeps no turn's start past its own points, and a turn where no point stands
+    /// is refused by name.
+    #[test]
+    fn a_turn_needs_a_point_and_room() {
+        let mut l = Ledger::new(4, 64).expect("a ledger");
+        assert_eq!(l.turn(5), Err(CheckpointError::Unknown { at: 5 }));
+        for p in [3, 5, 7, 9] {
+            l.take(p).expect("a take");
+        }
+        l.turn(5).expect("a point stands");
+        l.take(11).expect("a take");
+        assert_eq!(l.turns_kept(), 0);
+        assert_eq!(Ledger::new(5, 64).expect("a ledger").turns_kept(), 1);
+        assert_eq!(Ledger::new(10, 64).expect("a ledger").turns_kept(), 4);
+    }
+
+    /// A save carries the newest turn's start beside the first point, the anchors and the last, whatever the
+    /// turn's calls took after it, and a put-back finds which one it was. A ledger never told of a turn
+    /// carries what it always has. Mutant: a save of [`save_points`]' alone.
+    #[test]
+    fn a_save_carries_the_newest_turns_start() {
+        let mut l = Ledger::new(10, 100).unwrap();
+        for (at, turn) in [
+            (20, true),
+            (60, false),
+            (100, false),
+            (150, true),
+            (170, false),
+            (180, false),
+        ] {
+            copy(l.take(at).unwrap());
+            if turn {
+                l.turn(at).unwrap();
+            }
+        }
+        assert_eq!(l.save_points(190), [20, 100, 150, 180]);
+        assert_eq!(l.save_points(180), [20, 100, 150, 170]);
+        assert_eq!(
+            l.save_points(150),
+            [20, 100],
+            "below the newest turn, the one before"
+        );
+        assert_eq!(carried_turn(&[20, 100, 150, 180], 100), Some(150));
+        for none in [&[][..], &[20], &[20, 180], &[20, 100, 180]] {
+            assert_eq!(carried_turn(none, 100), None, "{none:?}");
+        }
+        let mut plain = Ledger::new(10, 100).unwrap();
+        for at in [20, 60, 100, 150] {
+            copy(plain.take(at).unwrap());
+        }
+        assert_eq!(
+            plain.save_points(190),
+            save_points(&[20, 60, 100, 150], 190, 100)
+        );
     }
 
     /// A cut frees the slots of the points it drops, and a take fills a

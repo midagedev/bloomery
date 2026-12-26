@@ -13,7 +13,6 @@ mod bulk;
 pub mod collect;
 mod ffn;
 pub mod prefill;
-pub mod resid;
 pub mod rings;
 mod rooms;
 mod step;
@@ -21,8 +20,9 @@ pub mod stream;
 mod taps;
 mod tensors;
 
+pub use bloomery_gpu_deepseek41::prompt_body::{BulkArm, PromptBody};
 pub use body::{Body, GlmLoopModel};
-pub use bulk::{BulkArm, WALK_UNITS, bulk_least, plan_short};
+pub use bulk::{WALK_UNITS, bulk_least, plan_short};
 pub use ffn::N_USED;
 pub use taps::StepTaps;
 

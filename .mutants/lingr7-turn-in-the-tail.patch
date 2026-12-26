@@ -1,0 +1,15 @@
+# lingr7 mutant turn-in-the-tail
+# clause: a_calls_turn_marks_keep_the_last_and_a_unit_between (cargo test -p bloomery-runtime)
+# site: crates/runtime/src/seqstate.rs: a message that opens in the call's tail is marked
+# expected red: FAILED: a start inside the tail is among the marks
+--- a/crates/runtime/src/seqstate.rs
++++ b/crates/runtime/src/seqstate.rs
+@@ -213,7 +213,7 @@
+         let under = v
+             .last()
+             .is_none_or(|&next| next.saturating_sub(at) >= least.max(1));
+-        if at > from && at - from >= least && at.saturating_add(tail) <= to && under {
++        if at > from && at - from >= least && at.saturating_add(tail.min(0)) <= to && under {
+             v.push(at);
+         }
+     }

@@ -34,7 +34,7 @@
 //! one format a tensor),
 //! [`modelopt`] (a ModelOpt checkpoint's tensors in GGUF's types, one table from a tensor's format),
 //! [`csf`] (its compressed block scales read back as stored bytes), [`vocab`] (a byte-level BPE
-//! tokenizer as GGUF's tokenizer keys) and [`dspark`] (a DSpark draft's `config.json` read into the
+//! tokenizer as GGUF's tokenizer keys), [`generation`] (its sampling defaults as GGUF's keys) and [`dspark`] (a DSpark draft's `config.json` read into the
 //! runtime's shape); [`schema`] holds the keys and values a checkpoint reader accepts.
 
 pub mod card;
@@ -43,6 +43,7 @@ pub mod csf;
 pub mod dspark;
 pub mod engram;
 pub mod fetch;
+pub mod generation;
 pub mod modelopt;
 pub mod quant_config;
 pub mod schema;

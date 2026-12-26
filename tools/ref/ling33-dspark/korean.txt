@@ -1,0 +1,2 @@
+<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>조선 후기에 상업이 발달한 까닭을 고등학생이 이해할 수 있게 설명해 줘. 대동법, 상평통보, 장시와 보부상이 서로 어떻게 이어지는지 예를 들어 가며 풀어 쓰고, 마지막에는 오늘날의 유통과 비교해서 비슷한 점과 다른 점을 한 단락으로 정리해 줘.<|role_end|><role>ASSISTANT</role>
+<think></think>

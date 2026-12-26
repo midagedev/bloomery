@@ -1,0 +1,12 @@
+--- a/crates/gpu/src/routed_block.rs
++++ b/crates/gpu/src/routed_block.rs
+@@ -198,7 +198,8 @@
+         t: usize,
+         rows: RoutedRows<'_>,
+     ) -> Result<(), GpuError> {
+-        self.route_rows(launch, x, &r.taking(pick), t, rows)
++        let _ = pick;
++        self.route_rows(launch, x, r, t, rows)
+     }
+ }
+ 

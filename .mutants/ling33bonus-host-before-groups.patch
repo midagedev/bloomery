@@ -1,0 +1,11 @@
+--- a/crates/model/src/arch/noaux.rs
++++ b/crates/model/src/arch/noaux.rs
+@@ -241,7 +241,7 @@
+         let mut keys: Vec<f32> = scores.iter().zip(pick).map(|(s, b)| s + b).collect();
+         finite("selection key of expert", &keys)?;
+         if let Some(g) = self.groups {
+-            let own: Vec<f32> = scores.iter().zip(bias).map(|(s, b)| s + b).collect();
++            let own: Vec<f32> = scores.iter().zip(pick).map(|(s, b)| s + b).collect();
+             finite("selection key of expert", &own)?;
+             let width = self.n_expert / g.count as usize;
+             let sums: Vec<f32> = own

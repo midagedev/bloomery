@@ -479,6 +479,16 @@ pub const ROUTERS: &[RouterInst] = &[
         top_k_max: 8,
         at: "gpu/src/route_body.rs sigmoid_grouped_64_8_router*",
     },
+    // The same rule in Ling 3.3's DSpark draft: 128 experts, 16 a group, the top 4.
+    RouterInst {
+        body: RouterBody::GroupedSigmoid,
+        rule: BIASED_SIGMOID_4_OF_8,
+        norm_arg: false,
+        experts: 128,
+        top_k_min: 4,
+        top_k_max: 4,
+        at: "gpu/src/route_body.rs sigmoid_grouped_128_4_router*",
+    },
 ];
 
 /// Why a shape has no instance.
@@ -1286,33 +1296,47 @@ mod tests {
         assert_eq!(legacy.why, Refusal::TopK { min: 22, max: 22 }, "{legacy}");
     }
 
-    /// Ling 3.3's router (512 experts in 8 groups, the top 8 of the 4 best) is its own row, at 512
-    /// and at its cut's 64; the same widths without the groups, or with other groups, are refused:
+    /// Ling 3.3's router (512 experts in 8 groups, the top 8 of the 4 best) is its own row, at 512,
+    /// at its cut's 64 and at its draft's 128 with the top 4; the same widths without the groups, or with other groups, are refused:
     /// a group limit is never dropped on the way to a body that ranks every expert.
     #[test]
     fn a_group_limited_router_is_its_own_row() {
         let rule = rules::BIASED_SIGMOID_4_OF_8;
-        for (experts, name) in [(512, "sigmoid_grouped_512_8"), (64, "sigmoid_grouped_64_8")] {
-            let r = select_router(moe(rule, experts, 8)).expect("no grouped router row");
+        for (experts, top, name) in [
+            (512, 8, "sigmoid_grouped_512_8"),
+            (64, 8, "sigmoid_grouped_64_8"),
+            (128, 4, "sigmoid_grouped_128_4"),
+        ] {
+            let r = select_router(moe(rule, experts, top)).expect("no grouped router row");
             assert_eq!(r.body, RouterBody::GroupedSigmoid);
             assert!(r.at.contains(name), "{}", r.at);
-            assert!(router_row_is(r, rule, false, (8, 8)));
-            assert!(!router_row_is(r, rules::BIASED_SIGMOID, false, (8, 8)));
-            let plain = select_router(moe(rules::BIASED_SIGMOID, experts, 8)).unwrap_err();
-            // PIN(2026-12-26): without the groups the rule has a row at 512 (Nemotron 3.5 Super's,
-            // top 22), so top 8 is refused there by its pick range; at 64 it has no row.
-            match experts {
-                512 => assert_eq!(plain.why, Refusal::TopK { min: 22, max: 22 }, "{plain}"),
-                _ => assert!(matches!(plain.why, Refusal::RouterWidth { .. }), "{plain}"),
+            assert!(router_row_is(r, rule, false, (top, top)));
+            assert!(!router_row_is(r, rules::BIASED_SIGMOID, false, (top, top)));
+            // The rule without groups never reaches a grouped row: 128 of 4 has a row of its own (V4.1's).
+            // PIN(2026-12-26): it has one at 512 too (Nemotron 3.5 Super's, top 22), so top 8 is refused
+            // there by its pick range; at 64 it has no row.
+            match (
+                experts,
+                select_router(moe(rules::BIASED_SIGMOID, experts, top)),
+            ) {
+                (128, Ok(plain)) => assert_eq!(plain.body, RouterBody::BiasedSigmoid),
+                (512, Err(plain)) => {
+                    assert_eq!(plain.why, Refusal::TopK { min: 22, max: 22 }, "{plain}");
+                }
+                (64, Err(plain)) => {
+                    assert!(matches!(plain.why, Refusal::RouterWidth { .. }), "{plain}");
+                }
+                (_, other) => panic!("{experts} experts without the groups: {other:?}"),
             }
             let other = RouterRule {
                 groups: Some(RouterGroups { count: 8, used: 5 }),
                 ..rule
             };
-            let e = select_router(moe(other, experts, 8)).unwrap_err();
+            let e = select_router(moe(other, experts, top)).unwrap_err();
             assert_eq!(e.why, Refusal::NoRouterRule);
             assert!(
-                e.to_string().contains("top 8 of the 5 best of 8 groups"),
+                e.to_string()
+                    .contains(&format!("top {top} of the 5 best of 8 groups")),
                 "{e}"
             );
         }

@@ -204,7 +204,28 @@ impl Experts {
     /// [`PickError`] when a slice is not one value an expert, or a key or a group's score is not
     /// finite.
     pub fn pick(&self, scores: &[f32], bias: &[f32]) -> Result<Picks, PickError> {
-        for (what, v) in [("scores", scores), ("selection bias", bias)] {
+        self.pick_steered(scores, bias, bias)
+    }
+
+    /// [`Experts::pick`] whose experts are kept by score plus `pick`: with [`Experts::groups`] the
+    /// groups are still the ones `bias` chooses, and `pick` orders the experts inside them; with none
+    /// `bias` steers nothing. `pick` is `bias` with an amount on the experts a run would rather take
+    /// (`runtime::routedial`'s bonus).
+    ///
+    /// # Errors
+    ///
+    /// [`Experts::pick`]'s, for either bias.
+    pub fn pick_steered(
+        &self,
+        scores: &[f32],
+        bias: &[f32],
+        pick: &[f32],
+    ) -> Result<Picks, PickError> {
+        for (what, v) in [
+            ("scores", scores),
+            ("selection bias", bias),
+            ("steered selection bias", pick),
+        ] {
             if v.len() != self.n_expert {
                 return Err(PickError::Len {
                     what,
@@ -217,11 +238,13 @@ impl Experts {
             Some(at) => Err(PickError::NotFinite { what, at }),
             None => Ok(()),
         };
-        let mut keys: Vec<f32> = scores.iter().zip(bias).map(|(s, b)| s + b).collect();
+        let mut keys: Vec<f32> = scores.iter().zip(pick).map(|(s, b)| s + b).collect();
         finite("selection key of expert", &keys)?;
         if let Some(g) = self.groups {
+            let own: Vec<f32> = scores.iter().zip(bias).map(|(s, b)| s + b).collect();
+            finite("selection key of expert", &own)?;
             let width = self.n_expert / g.count as usize;
-            let sums: Vec<f32> = keys
+            let sums: Vec<f32> = own
                 .chunks(width)
                 .map(|group| best(group, 2).iter().map(|&e| group[e]).sum())
                 .collect();
@@ -397,6 +420,43 @@ mod tests {
         let got = e.pick(&[0.5; 64], &bias).unwrap();
         assert_eq!(got.ids, [56, 57, 58, 59, 60, 61, 62, 63]);
         assert_eq!(got.weights, [2.5 / 8.0; 8]);
+    }
+
+    /// A steered pick keeps the groups the file's bias keeps and moves the experts within them. Four
+    /// groups hold a pair of .9, .8, .7 and .6; .65 goes on experts 42 and 43 (group 5, at .55) and on 26
+    /// (group 3, at .1). Group 5 stays out; 26 is taken at .75, ahead of the .7 pair, in the place of 25,
+    /// and its weight is that of its score. Mutant: the groups chosen with the steer, which keep group 5
+    /// for group 3.
+    #[test]
+    fn a_steered_pick_keeps_the_groups_and_the_weights() {
+        let e = ling(64);
+        let mut scores = [0.1f32; 64];
+        for (g, v) in [(0, 0.9), (1, 0.8), (2, 0.7), (3, 0.6), (5, 0.55)] {
+            let at = 8 * g + if g == 5 { 2 } else { 0 };
+            scores[at..at + 2].fill(v);
+        }
+        let bias = [0.0f32; 64];
+        let mut steer = bias;
+        for at in [26, 42, 43] {
+            steer[at] = 0.65;
+        }
+        let plain = e.pick(&scores, &bias).unwrap();
+        assert_eq!(plain.ids, [0, 1, 8, 9, 16, 17, 24, 25]);
+        let got = e.pick_steered(&scores, &bias, &steer).unwrap();
+        assert_eq!(got.ids, [0, 1, 8, 9, 26, 16, 17, 24]);
+        let sum = 5.5f32;
+        for (&id, w) in got.ids.iter().zip(&got.weights) {
+            let want = scores[id as usize] / sum * 2.5;
+            assert!((w - want).abs() < 1e-6, "expert {id}: {w} {want}");
+        }
+        let before = e.pick(&scores, &steer).unwrap();
+        assert_eq!(before.ids, [42, 43, 0, 1, 8, 9, 16, 17]);
+        // Without groups the one choice is the steered one.
+        let free = Experts { groups: None, ..e };
+        assert_eq!(
+            free.pick_steered(&scores, &bias, &steer).unwrap(),
+            free.pick(&scores, &steer).unwrap()
+        );
     }
 
     #[test]

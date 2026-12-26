@@ -2946,6 +2946,10 @@ pub(super) fn chain_slot(chain: Chain) -> Result<usize, GpuError> {
             WHAT,
             format!("a chain of {m} columns: the tier serves 2..={DEFER_MAX_COLS} a row"),
         )),
+        Chain::Units(a, b) => Err(GpuError::shape(
+            WHAT,
+            format!("two rows of {a} and {b} columns: the tier captures no graph of such a chain"),
+        )),
     }
 }
 
@@ -3644,6 +3648,7 @@ pub(super) mod tests {
         assert_eq!(chain_slot(Chain::Cols(4)).ok(), Some(4));
         assert!(chain_slot(Chain::Cols(1)).is_err());
         assert!(chain_slot(Chain::Cols(9)).is_err());
+        assert!(chain_slot(Chain::Units(1, 2)).is_err());
         let chains = [Chain::Step, Chain::Pair, Chain::Quad]
             .into_iter()
             .chain((2..=DEFER_MAX_COLS).map(Chain::Cols));

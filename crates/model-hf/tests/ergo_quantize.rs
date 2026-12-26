@@ -103,10 +103,8 @@ const GGML_ORG_KEYS: [&str; 56] = [
 /// The ggml-org keys that describe the release (its name, licence, base model and tags) and say
 /// how that file was split: what no reader of the model takes, and what a file written from a
 /// checkpoint folder does not carry.
-const RELEASE_KEYS: [&str; 18] = [
+const RELEASE_KEYS: [&str; 16] = [
     "general.type",
-    "general.sampling.top_p",
-    "general.sampling.temp",
     "general.name",
     "general.finetune",
     "general.size_label",

@@ -1,0 +1,14 @@
+# ling33body mutant unit-rope-next
+# clause: gate_ling33_e2e: `greedy` and `units_are_steps` in units
+# site: crates/gpu-ling33/src/prefill.rs: every unit reads the rope of the next position
+--- a/crates/gpu-ling33/src/prefill.rs
++++ b/crates/gpu-ling33/src/prefill.rs
+@@ -286,7 +286,7 @@
+                     m: n,
+                 },
+                 counts: &*Window::of(counts, t * WORD, n)?,
+-                cs: &*Window::of(cx.table, (first + t) * rope * WORD, n * rope)?,
++                cs: &*Window::of(cx.table, (first + t + 1) * rope * WORD, n * rope)?,
+             };
+             let sites = Sites::Unit {
+                 forms: &mut *forms,

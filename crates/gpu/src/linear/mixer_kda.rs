@@ -39,17 +39,26 @@
 //! [`KdaDims::of_file`] is the load-time check of a file's numbers against what
 //! the kernels tile.
 //!
+//! A run may hold the rows of several sequences ([`enqueue_seqs`]): launches 3
+//! and 4 then run once a sequence over its rows and its store, the others once
+//! over all of them.
+//!
 //! The mixer never clamps the state; the delta step raises its fault site
 //! when the state stops being finite.
 
+use std::ops::Range;
+
 use cuda_core::{CudaStream, DeviceBuffer};
 
+use crate::fault::FaultSink;
 use crate::linear::conv::{KdaBetaScale, KdaConvArgs, KdaGateRule};
 use crate::linear::delta::{DeltaArgs, DeltaLanesArgs, KdaLanesArgs};
 use crate::linear::norm_gate::{GdnGate, NormGateArgs};
 use crate::linear::write_gate::WriteGateArgs;
 use crate::linear::{CONV_TAPS, HEAD, KHeadMap, LinearKernels, LinearShape};
-use crate::{Gpu, GpuError};
+use crate::{Gpu, GpuError, Window, WindowMut};
+
+const WHAT: &str = "mixer_kda::enqueue";
 
 /// The launches the mixer makes itself (1 and 3-5 of the module doc).
 pub const CORE_LAUNCHES: usize = 4;
@@ -302,8 +311,274 @@ pub fn enqueue(
     st: KdaState<'_>,
     b: KdaBufs<'_>,
 ) -> Result<(), GpuError> {
-    const WHAT: &str = "mixer_kda::enqueue";
-    let entry = d.rule.entry(WHAT)?;
+    let KdaState {
+        state,
+        stamp,
+        ring,
+        lane,
+        lanes,
+        each,
+        row,
+    } = st;
+    enqueue_with(gpu, stream, k, proj, (l, m, d), v, ring, b, |r| {
+        k.delta.enqueue_kda_delta_lanes(
+            stream,
+            KdaLanesArgs {
+                lanes: DeltaLanesArgs {
+                    delta: DeltaArgs {
+                        qkv: r.conv,
+                        beta: r.beta,
+                        decay: r.decay,
+                        lane,
+                        lane_at: 0,
+                        lanes,
+                        shape: d.shape,
+                        m,
+                        fault: r.fault,
+                        o: r.o,
+                        state,
+                    },
+                    each,
+                    pos: r.pos,
+                    stamp,
+                },
+                row,
+            },
+        )
+    })
+}
+
+/// The rows the delta step reads and the output it leaves, of a mixer's run ([`enqueue_with`]).
+pub struct DeltaRows<'a> {
+    pub conv: &'a DeviceBuffer<f32>,
+    pub beta: &'a DeviceBuffer<f32>,
+    pub decay: &'a DeviceBuffer<f32>,
+    pub pos: &'a DeviceBuffer<u32>,
+    pub fault: FaultSink,
+    pub o: &'a mut DeviceBuffer<f32>,
+}
+
+/// [`enqueue`] over the conv ring `ring` with the delta step's launch the caller's own: what a store that
+/// keeps more than a lane of state gives ([`super::kda_records`]).
+///
+/// # Errors
+/// As [`enqueue`], and `delta`'s.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the launches' kernels, sites, layer, ring, rows and delta step"
+)]
+pub fn enqueue_with(
+    gpu: &Gpu,
+    stream: &CudaStream,
+    k: &LinearKernels,
+    proj: &mut impl KdaProj,
+    (l, m, d): (usize, usize, &KdaDims),
+    v: &KdaVecs<'_>,
+    ring: &mut DeviceBuffer<f32>,
+    b: KdaBufs<'_>,
+    delta: impl FnOnce(DeltaRows<'_>) -> Result<(), GpuError>,
+) -> Result<(), GpuError> {
+    around((gpu, stream, k), proj, (l, m, d), v, b, |mut r| {
+        r.prepare((stream, k), (m, d), v, ring)?;
+        delta(DeltaRows {
+            conv: r.conv,
+            beta: r.beta,
+            decay: r.decay,
+            pos: r.pos,
+            fault: r.fault,
+            o: r.o,
+        })
+    })
+}
+
+/// Consecutive rows of a mixer's run that are one sequence's, and the store they run on.
+pub struct KdaSeq<'a> {
+    pub rows: Range<usize>,
+    pub st: KdaState<'a>,
+}
+
+/// [`enqueue`] over the rows of several sequences, each over its own store: the norms and the projections run
+/// once over all `m` rows, the conv-prep and the delta step once a sequence over its rows, in the order of
+/// `seqs`. Each sequence's rows are the launches of its rows alone, bit for bit, so a run of `n` sequences is
+/// [`KdaRule::launches`]' recurrent ones `n - 1` times more than a run of one. `pos` holds each sequence's
+/// rows at consecutive positions.
+///
+/// # Errors
+/// As [`enqueue`], and by name for sequences whose rows are not the run's, each once in order.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the launches' kernels, sites, layer, sequences and rows"
+)]
+pub fn enqueue_seqs(
+    gpu: &Gpu,
+    stream: &CudaStream,
+    k: &LinearKernels,
+    proj: &mut impl KdaProj,
+    (l, m, d): (usize, usize, &KdaDims),
+    v: &KdaVecs<'_>,
+    seqs: Vec<KdaSeq<'_>>,
+    b: KdaBufs<'_>,
+) -> Result<(), GpuError> {
+    if !tiles(seqs.iter().map(|q| &q.rows), m) {
+        return Err(GpuError::shape(
+            "mixer_kda::enqueue_seqs",
+            format!("layer {l}: sequences whose rows are not the run's {m}, each once in order"),
+        ));
+    }
+    around((gpu, stream, k), proj, (l, m, d), v, b, |mut r| {
+        for KdaSeq { rows, st } in seqs {
+            r.part(&rows, d.shape, |mut own| {
+                own.prepare((stream, k), (rows.len(), d), v, &mut *st.ring)?;
+                let delta = DeltaArgs {
+                    qkv: own.conv,
+                    beta: own.beta,
+                    decay: own.decay,
+                    lane: st.lane,
+                    lane_at: 0,
+                    lanes: st.lanes,
+                    shape: d.shape,
+                    m: rows.len(),
+                    fault: own.fault,
+                    o: own.o,
+                    state: st.state,
+                };
+                let lanes = DeltaLanesArgs {
+                    delta,
+                    each: st.each,
+                    pos: own.pos,
+                    stamp: st.stamp,
+                };
+                let row = st.row;
+                k.delta
+                    .enqueue_kda_delta_lanes(stream, KdaLanesArgs { lanes, row })
+            })?;
+        }
+        Ok(())
+    })
+}
+
+/// Whether `parts` are the rows `0..m`, each once in order and none empty.
+fn tiles<'a>(parts: impl Iterator<Item = &'a Range<usize>>, m: usize) -> bool {
+    let mut at = 0;
+    for r in parts {
+        if r.start != at || r.is_empty() {
+            return false;
+        }
+        at = r.end;
+    }
+    at == m
+}
+
+/// The rows the recurrent launches read and write, between a run's projections.
+struct Recur<'a> {
+    qkv: &'a DeviceBuffer<f32>,
+    beta_raw: &'a DeviceBuffer<f32>,
+    write_raw: Option<&'a DeviceBuffer<f32>>,
+    f: &'a DeviceBuffer<f32>,
+    pos: &'a DeviceBuffer<u32>,
+    conv: &'a mut DeviceBuffer<f32>,
+    beta: &'a mut DeviceBuffer<f32>,
+    decay: &'a mut DeviceBuffer<f32>,
+    o: &'a mut DeviceBuffer<f32>,
+    fault: FaultSink,
+}
+
+impl Recur<'_> {
+    /// The conv and prep of the `m` rows over `ring`, and the write gate of a rule that has one.
+    fn prepare(
+        &mut self,
+        (stream, k): (&CudaStream, &LinearKernels),
+        (m, d): (usize, &KdaDims),
+        v: &KdaVecs<'_>,
+        ring: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let (gate, beta_scale) = d.rule.entry(WHAT)?;
+        k.conv.enqueue_kda_conv_prep(
+            stream,
+            KdaConvArgs {
+                x: self.qkv,
+                b_raw: self.beta_raw,
+                f: self.f,
+                w: v.conv,
+                dt_bias: v.dt_bias,
+                ssm_a: v.a,
+                pos: self.pos,
+                shape: d.shape,
+                gate,
+                beta_scale,
+                eps: d.rms_eps,
+                m,
+                fault: self.fault,
+                y: &mut *self.conv,
+                beta: &mut *self.beta,
+                decay: &mut *self.decay,
+                ring,
+            },
+        )?;
+        let Some(w) = self.write_raw else {
+            return Ok(());
+        };
+        k.write_gate.enqueue_write_gate(
+            stream,
+            WriteGateArgs {
+                b: self.beta_raw,
+                w,
+                shape: d.shape,
+                m,
+                fault: self.fault,
+                y: &mut *self.conv,
+            },
+        )
+    }
+
+    /// Run `f` on rows `r` alone.
+    fn part(
+        &mut self,
+        r: &Range<usize>,
+        shape: LinearShape,
+        f: impl FnOnce(Recur<'_>) -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        const WORD: usize = size_of::<f32>();
+        let (joined, heads, values) = (shape.channels(), shape.n_v, shape.n_v * HEAD);
+        let at = |n: usize| (r.start * n * WORD, r.len() * n);
+        let of = |b, n| Window::of(b, at(n).0, at(n).1);
+        let (qkv, beta_raw, forget) = (
+            of(self.qkv, joined)?,
+            of(self.beta_raw, heads)?,
+            of(self.f, values)?,
+        );
+        let write_raw = self.write_raw.map(|w| of(w, heads)).transpose()?;
+        let pos = Window::of(self.pos, r.start * size_of::<u32>(), r.len())?;
+        let mut conv = WindowMut::of_mut(self.conv, at(joined).0, at(joined).1)?;
+        let mut beta = WindowMut::of_mut(self.beta, at(heads).0, at(heads).1)?;
+        let mut decay = WindowMut::of_mut(self.decay, at(values).0, at(values).1)?;
+        let mut o = WindowMut::of_mut(self.o, at(values).0, at(values).1)?;
+        f(Recur {
+            qkv: &qkv,
+            beta_raw: &beta_raw,
+            write_raw: write_raw.as_deref(),
+            f: &forget,
+            pos: &pos,
+            conv: &mut conv,
+            beta: &mut beta,
+            decay: &mut decay,
+            o: &mut o,
+            fault: self.fault,
+        })
+    }
+}
+
+/// The launches of a run whose rows need no other row's (the norm, the family's projections, the gated norm),
+/// over all `m`, around `recur`, the conv-prep and the delta step.
+fn around(
+    (gpu, stream, k): (&Gpu, &CudaStream, &LinearKernels),
+    proj: &mut impl KdaProj,
+    (l, m, d): (usize, usize, &KdaDims),
+    v: &KdaVecs<'_>,
+    b: KdaBufs<'_>,
+    recur: impl FnOnce(Recur<'_>) -> Result<(), GpuError>,
+) -> Result<(), GpuError> {
+    d.rule.entry(WHAT)?;
     let fault = gpu.layer_sink(l)?;
     let KdaBufs {
         x,
@@ -346,66 +621,18 @@ pub fn enqueue(
             z: &mut *z,
         },
     )?;
-    let (gate, beta_scale) = entry;
-    k.conv.enqueue_kda_conv_prep(
-        stream,
-        KdaConvArgs {
-            x: qkv,
-            b_raw: beta_raw,
-            f,
-            w: v.conv,
-            dt_bias: v.dt_bias,
-            ssm_a: v.a,
-            pos,
-            shape: d.shape,
-            gate,
-            beta_scale,
-            eps: d.rms_eps,
-            m,
-            fault,
-            y: &mut *conv,
-            beta: &mut *beta,
-            decay: &mut *decay,
-            ring: &mut *st.ring,
-        },
-    )?;
-    if let Some(w) = write_raw {
-        k.write_gate.enqueue_write_gate(
-            stream,
-            WriteGateArgs {
-                b: beta_raw,
-                w,
-                shape: d.shape,
-                m,
-                fault,
-                y: &mut *conv,
-            },
-        )?;
-    }
-    k.delta.enqueue_kda_delta_lanes(
-        stream,
-        KdaLanesArgs {
-            lanes: DeltaLanesArgs {
-                delta: DeltaArgs {
-                    qkv: conv,
-                    beta,
-                    decay,
-                    lane: st.lane,
-                    lane_at: 0,
-                    lanes: st.lanes,
-                    shape: d.shape,
-                    m,
-                    fault,
-                    o: &mut *o,
-                    state: st.state,
-                },
-                each: st.each,
-                pos,
-                stamp: st.stamp,
-            },
-            row: st.row,
-        },
-    )?;
+    recur(Recur {
+        qkv,
+        beta_raw,
+        write_raw: write_raw.as_deref(),
+        f,
+        pos,
+        conv,
+        beta,
+        decay,
+        o: &mut *o,
+        fault,
+    })?;
     k.norm_gate.enqueue_norm_gate(
         stream,
         NormGateArgs {
@@ -425,7 +652,26 @@ pub fn enqueue(
 
 #[cfg(test)]
 mod tests {
-    use super::{KdaDecay, KdaRule};
+    use super::{KdaDecay, KdaRule, tiles};
+
+    /// Rows that leave a gap, overlap, end short, run past the run's or hold nothing do not tile it: a launch
+    /// over them would read another sequence's rows or leave some unwritten.
+    #[test]
+    fn a_runs_sequences_hold_each_row_once_in_order() {
+        let held = |parts: &[std::ops::Range<usize>], m| tiles(parts.iter(), m);
+        assert!(held(&[0..1, 1..2], 2) && held(&[0..1, 1..4], 4));
+        for parts in [
+            &[0..1, 2..3][..],
+            &[0..2, 1..3],
+            &[1..2, 0..1],
+            &[0..1, 1..1, 1..3],
+            &[0..1, 1..2],
+            &[0..1, 1..4],
+            &[],
+        ] {
+            assert!(!held(parts, 3), "{parts:?}");
+        }
+    }
 
     /// The pairs a conv-prep entry runs pass `check` unchanged; every other
     /// pair, and a sigmoid bound that is not below 0, is refused by name.

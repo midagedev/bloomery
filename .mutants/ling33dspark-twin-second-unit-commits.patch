@@ -1,0 +1,12 @@
+# cargo test -p bloomery-gpu --lib kda_records: what_a_verify_leaves_is_what_the_kept_rows_steps_leave goes red
+--- a/crates/gpu/src/linear/kda_records/tests.rs
++++ b/crates/gpu/src/linear/kda_records/tests.rs
+@@ -51,7 +51,7 @@
+             .collect();
+         let first = verify.records((from, pos), &rows[..a], true, dot).unwrap();
+         let second = verify
+-            .records((pos, pos + a as u32), &rows[a..], false, dot)
++            .records((pos, pos + a as u32), &rows[a..], true, dot)
+             .unwrap();
+         from = pos;
+         for (t, out) in first.iter().chain(&second).take(kept).enumerate() {

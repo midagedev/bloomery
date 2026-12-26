@@ -1,0 +1,15 @@
+# ling33body mutant media-fed
+# clause: gate_ling33_e2e: `media_is_refused`
+# site: crates/gpu-ling33/src/body.rs: a media placeholder is fed as text
+--- a/crates/gpu-ling33/src/body.rs
++++ b/crates/gpu-ling33/src/body.rs
+@@ -537,6 +537,9 @@
+ impl<R: RouterEntry> Body<R> {
+     /// Refused by name, before anything runs: a media placeholder among `ids`.
+     pub(crate) fn text(&self, ids: &[u32]) -> Result<(), GpuError> {
++        if !ids.is_empty() {
++            return Ok(());
++        }
+         self.media
+             .check(ids)
+             .map_err(|e| GpuError::shape(WHAT, e.to_string()))

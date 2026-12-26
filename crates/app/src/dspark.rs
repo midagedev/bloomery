@@ -96,6 +96,8 @@ pub struct CardDspark<L: DraftLayers> {
     ahead: Option<usize>,
     /// The lists the head scores in place of its whole vocabulary, and which the context's last ids call for.
     reach: Reach,
+    /// The ids a proposal ends before ([`CardDspark::ending_before`]).
+    barred: Vec<u32>,
     /// The draft's own device buffers, counted by the load.
     held: DraftHeld,
     /// [`CardDspark::resident_bytes`].
@@ -158,6 +160,7 @@ impl<L: DraftLayers> CardDspark<L> {
             cuts: false,
             ahead: None,
             reach,
+            barred: Vec::new(),
             held,
             resident,
             taken,
@@ -200,6 +203,14 @@ impl<L: DraftLayers> CardDspark<L> {
     #[must_use]
     pub fn with_cuts(mut self) -> CardDspark<L> {
         self.cuts = self.body.cuts();
+        self
+    }
+
+    /// The draft for a target that refuses `ids` by name: a proposal ends before the first of them, so the
+    /// target reads one only where it chose it itself, as its plain steps do.
+    #[must_use]
+    pub fn ending_before(mut self, ids: impl IntoIterator<Item = u32>) -> CardDspark<L> {
+        self.barred = ids.into_iter().collect();
         self
     }
 
@@ -306,6 +317,20 @@ impl<L: DraftLayers> CardDspark<L> {
     #[must_use]
     pub fn follows(&self, pos: u32) -> bool {
         self.follows && self.committed() == pos
+    }
+
+    /// Whether the draft proposes at `pos`, the target's position: it follows the target there and holds
+    /// every row a block reads. One started over past position 0 on a call shorter than its window holds
+    /// fewer until the steps have fed it the rest.
+    #[must_use]
+    pub fn proposes(&self, pos: u32) -> bool {
+        self.follows(pos) && self.pending.is_empty() && self.body.sees_window()
+    }
+
+    /// The context rows a block reads where the draft stands ([`DsparkBody::context_rows`]).
+    #[must_use]
+    pub fn context_rows(&self) -> usize {
+        self.body.context_rows()
     }
 
     /// Refused unless the draft holds every position before `pos`, the
@@ -608,21 +633,42 @@ impl<L: DraftLayers> CardDspark<L> {
         };
         self.body.set_rows(self.reach.pick());
         let writes = self.reach.writes();
-        Ok(self.on_card(|gpu, body| {
+        let n = self.on_card(|gpu, body| {
             writes
                 .into_iter()
                 .try_for_each(|w| body.write_list(gpu, w))?;
             body.propose_as(gpu, pos, last, width, out, p)
-        })?)
+        })?;
+        Ok(before(&out[..n], &self.barred))
     }
+}
+
+/// How many of `ids` stand before the first of `barred`.
+fn before(ids: &[u32], barred: &[u32]) -> usize {
+    let at = ids.iter().position(|id| barred.contains(id));
+    at.unwrap_or(ids.len())
 }
 
 #[cfg(test)]
 mod tests {
     use runtime::dspark::{Context, DraftVocab, DsparkShape, HeadKind};
 
-    use super::refuse_proposal;
+    use super::{before, refuse_proposal};
     use crate::SessionError;
+
+    /// A proposal ends before an id its target refuses, whole where it holds none. Mutant: the id itself kept.
+    #[test]
+    fn a_proposal_ends_before_a_barred_id() {
+        for (ids, n) in [
+            (&[5, 6, 7][..], 3),
+            (&[5, 9, 7], 1),
+            (&[8, 5, 9], 0),
+            (&[], 0),
+        ] {
+            assert_eq!(before(ids, &[8, 9]), n, "{ids:?}");
+        }
+        assert_eq!(before(&[8, 9], &[]), 2);
+    }
 
     /// A selector draft's geometry (DFlash-2's): `block` rows run whole, row 0 the anchor, the ids drafted from row 1.
     fn selector(block: usize) -> DsparkShape {

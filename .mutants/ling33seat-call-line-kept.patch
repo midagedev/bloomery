@@ -1,0 +1,15 @@
+# ling33seat mutant call-line-kept
+# clause: replies_parse_to_their_messages, a_parsed_reply_renders_back_to_itself (crates/serve/tests/ling33.rs)
+# site: crates/serve/src/glmxml.rs: the line feed the template writes before a call is handed out as content
+# expected red: a content with a line feed at its end where the message has none
+--- a/crates/serve/src/glmxml.rs
++++ b/crates/serve/src/glmxml.rs
+@@ -578,7 +578,7 @@
+     /// until what follows says which it is.
+     fn line_before(&self, at: usize) -> usize {
+         let line =
+-            self.markers.call_line == CallLine::Before && self.buf.text[..at].ends_with('\n');
++            self.markers.call_line == CallLine::Before && self.buf.text[..at].ends_with('\r');
+         usize::from(line)
+     }
+ 

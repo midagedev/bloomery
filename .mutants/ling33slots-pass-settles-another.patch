@@ -1,0 +1,19 @@
+# just gate-gpu-ling33-slots: a_verify_settles_first goes red (slot=0, next=the_other_first and the_others_*), next=both stays green
+--- a/crates/gpu-ling33/src/slots.rs
++++ b/crates/gpu-ling33/src/slots.rs
+@@ -235,7 +235,6 @@
+                 format!("{} ids for a pass of {total} rows", ids.len()),
+             ));
+         }
+-        self.settle(stream)?;
+         if let ([r], &[id]) = (rows, ids) {
+             return self.with_slot(&mut parked.iter_mut().map(|s| &mut **s), r, |b| {
+                 let input = b.decode_input(id, r.pos0)?;
+@@ -260,6 +259,7 @@
+             let end = end_of(r, self.ctx)?;
+             self.with_slot(&mut seqs, r, |b| {
+                 b.apply_cut(stream)?;
++                b.settle(stream)?;
+                 b.fence(end)?;
+                 b.fit(r.pos0 as usize, r.rows.len())
+             })?;

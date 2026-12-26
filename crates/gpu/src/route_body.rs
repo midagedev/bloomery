@@ -1049,7 +1049,11 @@ pub unsafe fn pick_body_keyed<const E: usize, const U: usize>(
 /// `w, w + 4, …`: the f32 sum of the group's two greatest selection values,
 /// NaN when one of its values, or that sum, is not finite. Then every thread
 /// writes −∞ over the selection values it owns of a group that `KEEP` others
-/// beat, equal scores to the smaller group ([`take`]). Returns whether a
+/// beat, equal scores to the smaller group ([`take`]), and `score + pick` over
+/// those of a group that stays: the values the experts are taken by, which a
+/// caller with one bias gives as that bias, and which are then the ones the
+/// entry held. A `pick` that makes a value not finite raises
+/// [`FaultSite::Router`] and leaves the entry as it was. Returns whether a
 /// group's score is not finite, the same in every thread: the block's
 /// selection is then no defined pick, and thread 0 has raised
 /// [`FaultSite::Router`]. Two barriers, the last publishing `sel_v`.
@@ -1057,10 +1061,12 @@ pub unsafe fn pick_body_keyed<const E: usize, const U: usize>(
 /// # Safety
 ///
 /// all [`ROUTER_THREADS`] threads of the block call it, converged, `tid` and
-/// `lane` their own; `sel_v` and `sum` are the block's shared arrays of `E`
-/// and `G` entries, `sel_v` published by a barrier.
+/// `lane` their own; `score`, `sel_v` and `sum` are the block's shared arrays
+/// of `E`, `E` and `G` entries, the first two published by a barrier; `pick`
+/// holds `E` values.
 #[inline(always)]
 pub unsafe fn keep_groups_n<const E: usize, const G: usize, const KEEP: usize>(
+    (score, pick): (*const f32, &[f32]),
     sel_v: *mut f32,
     sum: *mut f32,
     tid: usize,
@@ -1130,11 +1136,22 @@ pub unsafe fn keep_groups_n<const E: usize, const G: usize, const KEEP: usize>(
             ahead += usize::from(take::<false>(o, h as u32, v, own as u32));
             h += 1;
         }
-        if ahead >= KEEP {
-            // SAFETY: e < E; thread `tid` writes entries tid +
-            // ROUTER_THREADS·i only, between the two barriers.
-            unsafe { *sel_v.add(e) = f32::NEG_INFINITY };
-        }
+        let taken_by = if ahead >= KEEP {
+            f32::NEG_INFINITY
+        } else {
+            // SAFETY: e < E, the length of `score` and `pick`.
+            let v = unsafe { *score.add(e) + *pick.get_unchecked(e) };
+            if v.is_finite() {
+                v
+            } else {
+                fault.raise(FaultSite::Router);
+                // SAFETY: e < E, this thread's own entry.
+                unsafe { *sel_v.add(e) }
+            }
+        };
+        // SAFETY: e < E; thread `tid` writes entries tid + ROUTER_THREADS·i
+        // only, between the two barriers.
+        unsafe { *sel_v.add(e) = taken_by };
         e += ROUTER_THREADS;
     }
     thread::sync_threads();
@@ -1144,13 +1161,14 @@ pub unsafe fn keep_groups_n<const E: usize, const G: usize, const KEEP: usize>(
 /// The selecting block's stages of a group-limited choice, over the scores at
 /// `probs[at ..]`: [`publish_n`], [`keep_groups_n`], and in warp 0
 /// [`select_ord_n`] over what the kept groups left, equal keys to the smaller
-/// expert id, into `ids` and `weights` from `out_at`. A poisoned choice writes
-/// NaN weights.
+/// expert id, into `ids` and `weights` from `out_at`. The groups are chosen by
+/// score plus `bias`, the experts within them by score plus `pick`. A poisoned
+/// choice writes NaN weights.
 ///
 /// # Safety
 ///
 /// all [`ROUTER_THREADS`] threads of the block call it, converged, `tid` and
-/// `lane` their own; `probs` holds `at + E` values, `bias` `E`; `ids` and
+/// `lane` their own; `probs` holds `at + E` values, `bias` and `pick` `E`; `ids` and
 /// `weights` hold `out_at + U`, of which this block is the only writer of
 /// `out_at ..`; `score`, `sel_v`, `slot_p` and `sum` are this block's own
 /// shared arrays of `E`, `E`, `U` and `G` entries.
@@ -1161,7 +1179,7 @@ pub unsafe fn keep_groups_n<const E: usize, const G: usize, const KEEP: usize>(
 #[inline(always)]
 unsafe fn select_grouped_n<const E: usize, const U: usize, const G: usize, const KEEP: usize>(
     probs: *const f32,
-    bias: &[f32],
+    (bias, pick): (&[f32], &[f32]),
     at: usize,
     scale: f32,
     ids: &mut DisjointSlice<u32>,
@@ -1176,8 +1194,9 @@ unsafe fn select_grouped_n<const E: usize, const U: usize, const G: usize, const
     // SAFETY: this fn's contract is publish_n's, the barrier follows.
     unsafe { publish_n::<E>(probs, Some(bias), at, score, sel_v, tid, fault) };
     thread::sync_threads();
-    // SAFETY: the barrier above published sel_v; the rest is this fn's contract.
-    let poisoned = unsafe { keep_groups_n::<E, G, KEEP>(sel_v, sum, tid, lane, fault) };
+    // SAFETY: the barrier above published score and sel_v; the rest is this fn's contract.
+    let poisoned =
+        unsafe { keep_groups_n::<E, G, KEEP>((score, pick), sel_v, sum, tid, lane, fault) };
     if tid >= 32 {
         return;
     }
@@ -1207,8 +1226,8 @@ unsafe fn select_grouped_n<const E: usize, const U: usize, const G: usize, const
 ///
 /// # Safety
 ///
-/// [`router_body`]'s contract, with `bias` required and `sum` a shared array
-/// of `G` entries beside the others.
+/// [`router_body`]'s contract, with `bias` required, `pick` as long and `sum` a
+/// shared array of `G` entries beside the others.
 #[allow(
     clippy::too_many_arguments,
     reason = "a kernel entry's arguments and the shared arrays it declares (rust-quality R8)"
@@ -1222,7 +1241,7 @@ pub unsafe fn router_body_grouped<
 >(
     w: &[f32],
     x: &[f32],
-    bias: &[f32],
+    (bias, pick): (&[f32], &[f32]),
     n_expert: u32,
     k: u32,
     scale: f32,
@@ -1279,12 +1298,12 @@ pub unsafe fn router_body_grouped<
     }
 
     // The last block: every block's rows are published.
-    // SAFETY: probs holds n_expert = E scores and bias as many by this fn's
-    // contract, ids and weights U entries; the arrays are this block's own.
+    // SAFETY: probs holds n_expert = E scores, bias and pick as many by this
+    // fn's contract, ids and weights U entries; the arrays are this block's own.
     unsafe {
         select_grouped_n::<E, U, G, KEEP>(
             probs.as_mut_ptr(),
-            bias,
+            (bias, pick),
             0,
             scale,
             ids,
@@ -1309,7 +1328,7 @@ pub unsafe fn router_body_grouped<
 ///
 /// # Safety
 ///
-/// [`pick_body`]'s contract, with `bias` required and `sum` a shared array of
+/// [`pick_body`]'s contract, with `bias` required, `pick` as long and `sum` a shared array of
 /// `G` entries beside the others.
 #[allow(
     clippy::too_many_arguments,
@@ -1323,7 +1342,7 @@ pub unsafe fn pick_body_grouped<
     const KEEP: usize,
 >(
     probs: &[f32],
-    bias: &[f32],
+    (bias, pick): (&[f32], &[f32]),
     n_expert: u32,
     t: u32,
     scale: f32,
@@ -1346,7 +1365,7 @@ pub unsafe fn pick_body_grouped<
     unsafe {
         select_grouped_n::<E, U, G, KEEP>(
             probs.as_ptr(),
-            bias,
+            (bias, pick),
             token * E,
             scale,
             ids,
@@ -1390,6 +1409,12 @@ macro_rules! sigmoid_router_instance {
     (@body false) => { RouterBody::BiasedSigmoid };
     (@body true) => { RouterBody::SigmoidFloor };
     (@body false $g:tt $keep:tt) => { RouterBody::GroupedSigmoid };
+    // The bias an entry takes first, of `(bias, pick)`: the groups' in a grouped instance, whose entries take
+    // `pick` after it, and the choice's one bias in the others.
+    (@first $bias:ident $pick:ident) => { $pick };
+    (@first $bias:ident $pick:ident $g:tt $keep:tt) => { $bias };
+    // `pick`, for a grouped instance's second bias argument.
+    (@second $pick:ident $g:tt) => { $pick };
     (
         $(#[$meta:meta])*
         pub mod $m:ident {
@@ -1864,7 +1889,9 @@ macro_rules! sigmoid_router_instance {
 
             /// The router for one token (`router_body_grouped` at [`N_EXPERT`],
             /// [`N_USED`]): `n_expert` rows of `k` f32 in `w`, the token's `k`
-            /// activations in `x`, the selection bias in `bias`. Writes
+            /// activations in `x`, the selection bias in `bias` for the choice of
+            /// the groups and in `pick_bias` for the choice of the experts within
+            /// them (the same buffer, or the file's with a bonus on it). Writes
             /// `logits[e]` and `probs[e]` (the score) for every expert and
             /// `ids[s]`/`weights[s]` for the slots in rank order. `done[0]` is
             /// the block ticket count: zero before the launch, zero again after
@@ -1884,6 +1911,7 @@ macro_rules! sigmoid_router_instance {
                     w.len() >= n_expert * k,
                     x.len() >= k,
                     bias.len() >= n_expert,
+                    pick_bias.len() >= n_expert,
                     logits.len() >= n_expert,
                     probs.len() >= n_expert,
                     ids.len() >= $u,
@@ -1895,6 +1923,7 @@ macro_rules! sigmoid_router_instance {
                 w: &[f32],
                 x: &[f32],
                 bias: &[f32],
+                pick_bias: &[f32],
                 n_expert: u32,
                 k: u32,
                 scale: f32,
@@ -1922,7 +1951,7 @@ macro_rules! sigmoid_router_instance {
                     router_body_grouped::<N_EXPERT, N_USED, $g, $keep>(
                         w,
                         x,
-                        bias,
+                        (bias, pick_bias),
                         n_expert,
                         k,
                         scale,
@@ -1942,8 +1971,8 @@ macro_rules! sigmoid_router_instance {
             }
 
             /// The selection of token `blockIdx.x` of a batch from its scores
-            /// (`probs`, [`N_EXPERT`] a token) and `bias` into `ids` and
-            /// `weights` at `N_USED · token` (`pick_body_grouped`): the router
+            /// (`probs`, [`N_EXPERT`] a token), `bias` and `pick_bias` into `ids`
+            /// and `weights` at `N_USED · token` (`pick_body_grouped`): the router
             /// entry's last block on those scores.
             #[allow(
                 clippy::too_many_arguments,
@@ -1958,6 +1987,7 @@ macro_rules! sigmoid_router_instance {
                     n_expert == $e,
                     probs.len() >= n_expert * t,
                     bias.len() >= n_expert,
+                    pick_bias.len() >= n_expert,
                     ids.len() >= $u * t,
                     weights.len() >= $u * t
                 )
@@ -1965,6 +1995,7 @@ macro_rules! sigmoid_router_instance {
             pub fn $pick(
                 probs: &[f32],
                 bias: &[f32],
+                pick_bias: &[f32],
                 n_expert: u32,
                 t: u32,
                 scale: f32,
@@ -1984,7 +2015,7 @@ macro_rules! sigmoid_router_instance {
                 unsafe {
                     pick_body_grouped::<N_EXPERT, N_USED, $g, $keep>(
                         probs,
-                        bias,
+                        (bias, pick_bias),
                         n_expert,
                         t,
                         scale,
@@ -2160,15 +2191,38 @@ macro_rules! sigmoid_router_instance {
                 out: &mut RouterOut,
                 fault: FaultSink,
             ) -> Result<(), GpuError> {
+                self.enqueue_router_steered(stream, w, x, (bias, bias), scale, out, fault)
+            }
+
+            /// [`RouterKernels::enqueue_router`] whose experts are taken by score
+            /// plus `pick` (`(bias, pick)`): in an instance that chooses groups
+            /// first the groups are still the ones `bias` chooses, in the others
+            /// `bias` steers nothing. The weights are the unbiased scores' either
+            /// way.
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "the launcher's inputs are the kernel's (rust-quality R8)"
+            )]
+            pub fn enqueue_router_steered(
+                &self,
+                stream: &CudaStream,
+                w: &DeviceTensor<f32>,
+                x: &DeviceBuffer<f32>,
+                (bias, pick): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
+                scale: f32,
+                out: &mut RouterOut,
+                fault: FaultSink,
+            ) -> Result<(), GpuError> {
                 let what = concat!(stringify!($m), "::enqueue_router");
                 let k = weight_k(what, w)?;
-                if x.len() < k || bias.len() < N_EXPERT {
+                if x.len() < k || bias.len() < N_EXPERT || pick.len() < N_EXPERT {
                     return Err(GpuError::Shape {
                         what,
                         detail: format!(
-                            "x.len() {} < k {k} or bias.len() {} < {N_EXPERT}",
+                            "x.len() {} < k {k}, bias.len() {} or the picks' {} < {N_EXPERT}",
                             x.len(),
-                            bias.len()
+                            bias.len(),
+                            pick.len()
                         ),
                     });
                 }
@@ -2195,7 +2249,8 @@ macro_rules! sigmoid_router_instance {
                     &prep,
                     w.buf(),
                     x,
-                    bias,
+                    $crate::sigmoid_router_instance!(@first bias pick $($g $keep)?),
+                    $($crate::sigmoid_router_instance!(@second pick $g),)?
                     n_expert,
                     k,
                     scale,
@@ -2239,11 +2294,50 @@ macro_rules! sigmoid_router_instance {
                 weights: &mut DeviceBuffer<f32>,
                 fault: FaultSink,
             ) -> Result<(), GpuError> {
+                self.enqueue_router_rows_steered(
+                    stream,
+                    gpu,
+                    wide,
+                    w,
+                    x,
+                    (bias, bias),
+                    scale,
+                    t,
+                    probs,
+                    ids,
+                    weights,
+                    fault,
+                )
+            }
+
+            /// [`RouterKernels::enqueue_router_rows`] whose experts are taken by
+            /// score plus `pick`, as [`RouterKernels::enqueue_router_steered`]
+            /// takes a token's, bit for bit.
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "enqueue_router_steered's inputs, the token count and the batch's buffers (rust-quality R8)"
+            )]
+            pub fn enqueue_router_rows_steered(
+                &self,
+                stream: &CudaStream,
+                gpu: &Gpu,
+                wide: &Gemm32Kernels,
+                w: &DeviceTensor<f32>,
+                x: &DeviceBuffer<f32>,
+                (bias, pick): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
+                scale: f32,
+                t: usize,
+                probs: &mut DeviceBuffer<f32>,
+                ids: &mut DeviceBuffer<u32>,
+                weights: &mut DeviceBuffer<f32>,
+                fault: FaultSink,
+            ) -> Result<(), GpuError> {
                 let what = concat!(stringify!($m), "::enqueue_router_rows");
                 let k = weight_k(what, w)?;
                 if t == 0
                     || x.len() < k * t
                     || bias.len() < N_EXPERT
+                    || pick.len() < N_EXPERT
                     || probs.len() < N_EXPERT * t
                     || ids.len() < N_USED * t
                     || weights.len() < N_USED * t
@@ -2251,9 +2345,10 @@ macro_rules! sigmoid_router_instance {
                     return Err(GpuError::Shape {
                         what,
                         detail: format!(
-                            "{t} tokens of {k} (at least one): x {}, bias {}, probs {}, ids {}, weights {}",
+                            "{t} tokens of {k} (at least one): x {}, bias {} and {}, probs {}, ids {}, weights {}",
                             x.len(),
                             bias.len(),
+                            pick.len(),
                             probs.len(),
                             ids.len(),
                             weights.len()
@@ -2276,7 +2371,17 @@ macro_rules! sigmoid_router_instance {
                     .module
                     .$p_pick(LaunchConfig1D::new(tt, ROUTER_THREADS_U32, 0))?;
                 self.module.$pick(
-                    stream, &prep, probs, bias, n_expert, tt, scale, ids, weights, fault,
+                    stream,
+                    &prep,
+                    probs,
+                    $crate::sigmoid_router_instance!(@first bias pick $($g $keep)?),
+                    $($crate::sigmoid_router_instance!(@second pick $g),)?
+                    n_expert,
+                    tt,
+                    scale,
+                    ids,
+                    weights,
+                    fault,
                 )?;
                 Ok(())
             }
@@ -2354,6 +2459,58 @@ macro_rules! sigmoid_router_instance {
                     r.w,
                     x,
                     bias,
+                    r.scale,
+                    t,
+                    rows.probs,
+                    rows.ids,
+                    rows.weights,
+                    r.fault,
+                )
+            }
+
+            fn route_steered(
+                &self,
+                stream: &CudaStream,
+                x: &DeviceBuffer<f32>,
+                r: &$crate::routed_block::RouteIn<'_>,
+                pick: &DeviceBuffer<f32>,
+                out: &mut RouterOut,
+            ) -> Result<(), GpuError> {
+                let bias = r.bias.ok_or($crate::GpuError::State {
+                    what: concat!(stringify!($m), "::route_steered"),
+                    missing: "the required selection bias",
+                })?;
+                self.enqueue_router_steered(
+                    stream,
+                    r.w,
+                    x,
+                    (bias, pick),
+                    r.scale,
+                    out,
+                    r.fault,
+                )
+            }
+
+            fn route_rows_steered(
+                &self,
+                (stream, gpu, wide): (&CudaStream, &Gpu, &Gemm32Kernels),
+                x: &DeviceBuffer<f32>,
+                r: &$crate::routed_block::RouteIn<'_>,
+                pick: &DeviceBuffer<f32>,
+                t: usize,
+                rows: $crate::routed_block::RoutedRows<'_>,
+            ) -> Result<(), GpuError> {
+                let bias = r.bias.ok_or($crate::GpuError::State {
+                    what: concat!(stringify!($m), "::route_rows_steered"),
+                    missing: "the required selection bias",
+                })?;
+                self.enqueue_router_rows_steered(
+                    stream,
+                    gpu,
+                    wide,
+                    r.w,
+                    x,
+                    (bias, pick),
                     r.scale,
                     t,
                     rows.probs,
@@ -2535,6 +2692,20 @@ crate::sigmoid_router_instance! {
         kernels: sigmoid_grouped_64_8_router_kernels,
         entries: sigmoid_grouped_64_8_router, sigmoid_grouped_64_8_router_pick,
         prepare: prepare_sigmoid_grouped_64_8_router, prepare_sigmoid_grouped_64_8_router_pick,
+    }
+}
+
+crate::sigmoid_router_instance! {
+    /// `sigmoid_grouped_512_8`'s rule in Ling 3.3's DSpark draft: 128 experts,
+    /// 16 a group, the top 4.
+    pub mod sigmoid_grouped_128_4 {
+        experts: 128,
+        used: 4,
+        groups: 8,
+        keep: 4,
+        kernels: sigmoid_grouped_128_4_router_kernels,
+        entries: sigmoid_grouped_128_4_router, sigmoid_grouped_128_4_router_pick,
+        prepare: prepare_sigmoid_grouped_128_4_router, prepare_sigmoid_grouped_128_4_router_pick,
     }
 }
 

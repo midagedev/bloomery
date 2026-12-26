@@ -11,19 +11,95 @@
 
 use gguf::Split;
 use models::{
-    Act, Arch, ChatSpec, DeltaKind, DeltaRule, Ffn, Latent, LatentUp, LayerSpec, Mixer, ModelSpec,
-    OutGate, PoolRule, Residual, Rope, Selector, Shared,
+    Act, Arch, ChatSpec, DeltaKind, DeltaRule, Ffn, KdaGate, Latent, LatentUp, LayerSpec, Mixer,
+    ModelSpec, Need, OutGate, PoolRule, Residual, Rope, Selector, Shared,
 };
 
 use super::hparams::{Hparams, Kind};
 use super::roles;
+use crate::arch::coverage::{self, Available, Program};
 use crate::arch::rules::{ArchRules, ChatParsers, ClampOrder};
 use crate::arch::{Read, chat_from_template, chat_of, rules_of, spec_u32};
 use crate::placement::PlacementError;
 
+/// What the Ling 3.3 body runs that the common table ([`coverage::AVAILABLE`]) does not list for it, a
+/// row a part, citing the owner of its shape. The router's instances are the table's own
+/// (`models::shape`): the released file's 512 experts and the cut's 64, the same rule.
+pub const AVAILABLE: &[Available] = &[
+    Available {
+        programs: &[Program::Ling33Body],
+        at: "gpu/src/linear/kda_sites.rs (a full-rank forget and gate) over gpu/src/linear/mixer_kda.rs",
+        runs: |n| {
+            matches!(
+                n,
+                Need::DeltaRule {
+                    kind: DeltaKind::KdaFullRank {
+                        gate: KdaGate::Sigmoid { .. }
+                    },
+                    d: 128,
+                    conv: 4,
+                    k_heads,
+                    v_heads,
+                } if k_heads == v_heads
+            )
+        },
+    },
+    Available {
+        programs: &[Program::Ling33Body],
+        at: "gpu/src/arch/latent_roped.rs over gpu/src/flash.rs (cached rows of 64 roped values and a \
+             latent of 512), and gpu/src/linear/out_gate.rs attn_out_gate_sigmoid_head",
+        runs: |n| match n {
+            Need::Latent {
+                latent: 512,
+                rope: 64,
+                up: LatentUp::Absorbed { qk: 128, v: 128 },
+            }
+            | Need::LatentOutGateHead => true,
+            Need::LatentPe { width } => *width == 64,
+            _ => false,
+        },
+    },
+    Available {
+        programs: &[Program::Ling33Body],
+        at: "gpu/src/latent.rs index_pool_ln_rope, gpu/src/kpool.rs kpool_score_roped and \
+             gpu/src/qsa.rs qsa_topk",
+        runs: |n| {
+            matches!(
+                n,
+                Need::GatedLayerNormPool {
+                    heads: 32,
+                    d: 128,
+                    pool: 4,
+                    rope: 64
+                }
+            )
+        },
+    },
+    Available {
+        programs: &[Program::Ling33Body],
+        at: "gpu/src/route_body.rs sigmoid_grouped_512_8 and sigmoid_grouped_64_8, and \
+             gpu-deepseek41/src/shared_routed.rs (the dense and the ungated shared SwiGLU blocks)",
+        runs: |n| match n {
+            Need::Router(s) => models::shape::select_router(*s)
+                .is_ok_and(|r| r.body == models::shape::RouterBody::GroupedSigmoid),
+            Need::DenseFfn { .. } => true,
+            _ => coverage::ungated_shared(n),
+        },
+    },
+    Available {
+        programs: &[Program::Ling33Body],
+        at: "gpu-ling33/src/body.rs (a delta layer's store beside a latent layer's rooms)",
+        runs: |n| matches!(n, Need::RecurrentState | Need::MixedTrunk),
+    },
+];
+
 /// `split`'s description and roles, and the facts the read took from elsewhere than a key.
 pub fn read(split: &Split) -> Result<Read, PlacementError> {
-    let mut hp = Hparams::read(split)?;
+    read_as(split, Hparams::read(split)?)
+}
+
+/// [`read`] of the file under the keys `hp`, which a gate changed one of.
+pub fn read_as(split: &Split, mut hp: Hparams) -> Result<Read, PlacementError> {
     let tensors = roles::classify(split, &hp)?;
     let rules = rules_of(split)?;
     let spec = spec_of(&hp, rules, chat(split, rules)?)?;

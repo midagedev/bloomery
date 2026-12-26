@@ -674,6 +674,8 @@ fn accessors_read_their_rows() {
             (XSTREAM, "split"),
             (SPLIT_WALK, "off"),
             (BULK_PROMPT, "off"),
+            (BULK_SHARE, "4096"),
+            (RESEAT, "64"),
             (MXFP6, "off"),
             (QWEN3_KV, "q8_0"),
             (LANE_PREFETCH, "on"),
@@ -694,6 +696,8 @@ fn accessors_read_their_rows() {
     )
     .expect("every value is one its kind takes");
     assert_eq!(set.threads(), Some(3));
+    assert_eq!(set.reseat(), Some(64));
+    assert_eq!(unset.reseat(), None);
     assert_eq!(set.spin(), 0);
     assert_eq!(set.pick_jobs(), Some(3));
     assert!(!set.ced());
@@ -822,6 +826,8 @@ fn accessors_read_their_rows() {
             ELASTIC,
             SPLIT_WALK,
             BULK_PROMPT,
+            BULK_SHARE,
+            RESEAT,
             MXFP6,
             QWEN3_KV,
             KV_FLOOR,
@@ -4471,7 +4477,11 @@ fn an_unset_bonus_takes_the_family_default_unless_the_load_declines_it() {
             why: BonusWhy::Default
         }
     );
-    for d in [BonusDeclined::Draft, BonusDeclined::NoHotSubset] {
+    for d in [
+        BonusDeclined::Draft,
+        BonusDeclined::NoDefault,
+        BonusDeclined::NoHotSubset,
+    ] {
         assert_eq!(
             BonusAsk::Unset.pick(family, Some(d)),
             BonusPick {

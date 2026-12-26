@@ -1,0 +1,14 @@
+# ling33body mutant host-unclamped
+# clause: gate_ling33_e2e: `legs_agree` card-c1 split-c1, by steps and in units
+# site: crates/model/src/arch/ling33/host.rs: the host's legs run without the clamp
+--- a/crates/model/src/arch/ling33/host.rs
++++ b/crates/model/src/arch/ling33/host.rs
+@@ -28,7 +28,7 @@
+             n_expert: hp.experts.n_expert,
+             embd: hp.n_embd,
+             ff: hp.experts.ff,
+-            swiglu_limit: hp.clamp[layer],
++            swiglu_limit: f32::INFINITY,
+         },
+     )
+ }

@@ -1,0 +1,14 @@
+# ling33body mutant mixer-dropped
+# clause: gate_ling33_e2e: `picks`, `rows`, `logits`, `greedy` and `units_are_steps` of the load card
+# site: crates/gpu-ling33/src/step.rs: a step's second layer adds its input in place of its mixer's row
+--- a/crates/gpu-ling33/src/step.rs
++++ b/crates/gpu-ling33/src/step.rs
+@@ -114,7 +114,7 @@
+                 taps.lists(stream, (l, 0, 1), &self.s.index.lists)?;
+             }
+         }
+-        cx.gpu.elem().enqueue_add(stream, x, mixed, n, ffn_inp)
++        cx.gpu.elem().enqueue_add(stream, x, if l == 1 { x } else { &*mixed }, n, ffn_inp)
+     }
+ 
+     /// Layer `l`'s row tapped as it left it.

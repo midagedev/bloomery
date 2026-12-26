@@ -29,6 +29,7 @@ use crate::sampling;
 
 /// The key/value markup in each spelling.
 const GLM: ToolFormat = ToolFormat::KvMarkup(KvSpelling::Glm);
+const LINES: ToolFormat = ToolFormat::KvMarkup(KvSpelling::GlmLines);
 const SOLAR: ToolFormat = ToolFormat::KvMarkup(KvSpelling::Solar);
 const HY4: ToolFormat = ToolFormat::KvMarkup(KvSpelling::Hy4);
 const HY41: ToolFormat = ToolFormat::KvMarkup(KvSpelling::Hy41);
@@ -1176,6 +1177,10 @@ fn markup(format: ToolFormat) -> [String; 2] {
             "<tool_call>get_weather<arg_key>unit</arg_key><arg_value>celsius</arg_value><arg_key>days</arg_key><arg_value>2</arg_value></tool_call>",
             "<tool_call>search<arg_key>query</arg_key><arg_value>cats</arg_value><arg_key>deep</arg_key><arg_value>false</arg_value></tool_call>",
         ],
+        LINES => [
+            "<tool_call>get_weather\n<arg_key>unit</arg_key>\n<arg_value>celsius</arg_value>\n<arg_key>days</arg_key>\n<arg_value>2</arg_value>\n</tool_call>",
+            "<tool_call>search\n<arg_key>query</arg_key>\n<arg_value>cats</arg_value>\n<arg_key>deep</arg_key>\n<arg_value>false</arg_value>\n</tool_call>",
+        ],
         SOLAR => [
             "<|tool_call:start|>get_weather\n<|tool_arg:start|>unit<|tool_arg:value|>celsius<|tool_arg:end|>\n<|tool_arg:start|>days<|tool_arg:value|>2<|tool_arg:end|>\n<|tool_call:end|>",
             "<|tool_call:start|>search\n<|tool_arg:start|>query<|tool_arg:value|>cats<|tool_arg:end|>\n<|tool_arg:start|>deep<|tool_arg:value|>false<|tool_arg:end|>\n<|tool_call:end|>",
@@ -1312,6 +1317,7 @@ fn each_formats_inverse_reads_back_through_its_scanner() {
         QWEN_COMPACT,
         ToolFormat::QwenXml(Framing::Coder),
         GLM,
+        LINES,
         SOLAR,
         ToolFormat::Dsml(Spelling::Joined),
         ToolFormat::Dsml(Spelling::Spaced),
@@ -1429,6 +1435,7 @@ fn a_forced_call_obeys_the_tools_when_greedy_does_not() {
         QWEN,
         QWEN_COMPACT,
         GLM,
+        LINES,
         SOLAR,
         ToolFormat::Dsml(Spelling::Joined),
         ToolFormat::Dsml(Spelling::Spaced),
@@ -1542,6 +1549,9 @@ fn numeric_tool_arguments_keep_their_values() {
                 GLM => format!(
                     "<tool_call>f<arg_key>n</arg_key><arg_value>{value}</arg_value></tool_call>"
                 ),
+                LINES => format!(
+                    "<tool_call>f\n<arg_key>n</arg_key>\n<arg_value>{value}</arg_value>\n</tool_call>"
+                ),
                 SOLAR => format!(
                     "<|tool_call:start|>f\n<|tool_arg:start|>n<|tool_arg:value|>{value}<|tool_arg:end|>\n<|tool_call:end|>"
                 ),
@@ -1629,6 +1639,7 @@ fn a_string_ref_reads_back_as_text() {
     let want = json!({"s": "123"});
     for (format, spelling) in [
         (GLM, KvSpelling::Glm),
+        (LINES, KvSpelling::GlmLines),
         (SOLAR, KvSpelling::Solar),
         (HY4, KvSpelling::Hy4),
         (HY41, KvSpelling::Hy41),
@@ -1676,11 +1687,12 @@ fn call_body(params: &Value) -> Value {
         {"type": "function", "function": {"name": "f", "parameters": params}}]})
 }
 
-const FORMATS: [ToolFormat; 11] = [
+const FORMATS: [ToolFormat; 12] = [
     ToolFormat::Hermes,
     QWEN,
     QWEN_COMPACT,
     GLM,
+    LINES,
     SOLAR,
     HY4,
     HY41,
@@ -1921,6 +1933,7 @@ fn a_raw_literal_with_an_angle_bracket_is_refused() {
             QWEN,
             QWEN_COMPACT,
             GLM,
+            LINES,
             SOLAR,
             ToolFormat::Dsml(Spelling::Joined),
             ToolFormat::Dsml(Spelling::Spaced),
@@ -1995,6 +2008,8 @@ fn a_free_string_cannot_spell_its_formats_closing_tag() {
         (ToolFormat::ErnieXml, "</ernie:tool_call>"),
         (GLM, "</arg_value>"),
         (GLM, "</tool_call>"),
+        (LINES, "</arg_value>"),
+        (LINES, "</tool_call>"),
         (SOLAR, "<|tool_arg:end|>"),
         (SOLAR, "<|tool_call:end|>"),
         (HY4, "</arg_value:6124c78e>"),
@@ -2054,6 +2069,7 @@ fn a_raw_value_reads_back_whole_whatever_text_it_holds() {
         QWEN,
         QWEN_COMPACT,
         GLM,
+        LINES,
         SOLAR,
         HY4,
         ToolFormat::Dsml(Spelling::Joined),
@@ -2270,6 +2286,7 @@ fn a_response_string_beside_scanned_tools_cannot_open_a_call() {
         (QWEN, "<tool_call></tool_call>"),
         (QWEN_COMPACT, "<tool_call></tool_call>"),
         (GLM, "<tool_call></tool_call>"),
+        (LINES, "<tool_call></tool_call>"),
         (SOLAR, "<|tool_call:start|><|tool_call:end|>"),
         (
             ToolFormat::Dsml(Spelling::Joined),
@@ -3220,6 +3237,7 @@ fn a_tag_spelled_in_ordinary_ids_is_text() {
             "\n{\"name\":\"f\",\"arguments\":{}}\n",
         ),
         (GLM, CALL_OPEN, CALL_CLOSE, "f"),
+        (LINES, CALL_OPEN, CALL_CLOSE, "f\n"),
         (SOLAR, CALL_SPECIALS[2], CALL_SPECIALS[3], "f\n"),
     ] {
         let quoted = format!("quote </think> and {open}");
@@ -3231,10 +3249,11 @@ fn a_tag_spelled_in_ordinary_ids_is_text() {
         want.extend(plain(call));
         want.push(pieces.piece(close));
         let (o, m) = parsed("<think>\n", ThinkEntry::Open, &want, format);
-        let content = if format == QWEN {
-            copied
-        } else {
-            format!("\n\n{copied}")
+        let content = match format {
+            QWEN => copied,
+            // The line feed before a call is the template's.
+            LINES => format!("\n\n{}", copied.trim_end_matches('\n')),
+            _ => format!("\n\n{copied}"),
         };
         assert_eq!(
             (m.reasoning.as_str(), m.content.as_str()),
@@ -4065,6 +4084,7 @@ fn each_watched_format_holds_its_typed_value() {
         (QWEN, CALL_OPEN),
         (QWEN_COMPACT, CALL_OPEN),
         (GLM, "<tool_call>"),
+        (LINES, "<tool_call>"),
         (SOLAR, "<|tool_call:start|>"),
         (ToolFormat::Dsml(Spelling::Joined), "<｜DSML｜tool_calls>"),
         (ToolFormat::Dsml(Spelling::Spaced), "<｜DSML｜ calls>"),
@@ -5084,6 +5104,7 @@ fn city_call(format: ToolFormat, keys: &[&str]) -> String {
             QWEN | QWEN_CODER => format!("<parameter={k}>\n{v}\n</parameter>\n"),
             QWEN_COMPACT => format!("<parameter={k}>{v}</parameter>"),
             GLM => format!("<arg_key>{k}</arg_key><arg_value>{v}</arg_value>"),
+            LINES => format!("<arg_key>{k}</arg_key>\n<arg_value>{v}</arg_value>\n"),
             SOLAR => format!("<|tool_arg:start|>{k}<|tool_arg:value|>{v}<|tool_arg:end|>\n"),
             HY4 => format!(
                 "<arg_key:6124c78e>{k}</arg_key:6124c78e><arg_value:6124c78e>{v}</arg_value:6124c78e>"
@@ -5106,6 +5127,7 @@ fn city_call(format: ToolFormat, keys: &[&str]) -> String {
             format!("<tool_call>\n<function=get_weather>\n{members}</function>\n</tool_call>")
         }
         GLM => format!("<tool_call>get_weather{members}</tool_call>"),
+        LINES => format!("<tool_call>get_weather\n{members}</tool_call>"),
         SOLAR => format!("<|tool_call:start|>get_weather\n{members}<|tool_call:end|>"),
         HY4 => format!(
             "<tool_calls:6124c78e><tool_call:6124c78e>get_weather{members}</tool_call:6124c78e></tool_calls:6124c78e>"
@@ -5160,6 +5182,7 @@ fn optional_parameters_may_be_left_out_in_schema_order() {
         QWEN,
         QWEN_COMPACT,
         GLM,
+        LINES,
         SOLAR,
         ToolFormat::Dsml(Spelling::Joined),
         ToolFormat::Dsml(Spelling::Spaced),
@@ -5191,6 +5214,7 @@ fn optional_parameters_may_be_left_out_in_schema_order() {
         QWEN,
         QWEN_COMPACT,
         GLM,
+        LINES,
         SOLAR,
         ToolFormat::Dsml(Spelling::Joined),
         ToolFormat::Dsml(Spelling::Spaced),
@@ -5244,6 +5268,7 @@ fn an_object_with_no_required_property_may_be_empty() {
         QWEN,
         QWEN_COMPACT,
         GLM,
+        LINES,
         SOLAR,
         HY4,
         ToolFormat::Mistral,
@@ -5260,6 +5285,7 @@ fn an_object_with_no_required_property_may_be_empty() {
                         "<tool_call>\n<function=get_time>\n</function>\n</tool_call>"
                     }
                     GLM => "<tool_call>get_time</tool_call>",
+                    LINES => "<tool_call>get_time\n</tool_call>",
                     SOLAR => "<|tool_call:start|>get_time\n<|tool_call:end|>",
                     HY4 => {
                         "<tool_calls:6124c78e><tool_call:6124c78e>get_time</tool_call:6124c78e>\
@@ -5291,6 +5317,10 @@ fn an_object_with_no_required_property_may_be_empty() {
                     }
                     GLM => {
                         "<tool_call>get_time<arg_key>zone</arg_key><arg_value>1</arg_value>\
+                        </tool_call>"
+                    }
+                    LINES => {
+                        "<tool_call>get_time\n<arg_key>zone</arg_key>\n<arg_value>1</arg_value>\n\
                         </tool_call>"
                     }
                     SOLAR => {

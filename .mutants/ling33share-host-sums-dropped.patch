@@ -1,0 +1,14 @@
+# ling33share mutant host-sums-dropped
+# clause: gate_glmloop_e2e and gate_ling33_e2e: `bulk_share` (logits past the band); gate_ling33_serve: `short_walks_share_with_the_host`
+# site: crates/gpu-deepseek41/src/prompt_walk.rs: the host's sums are computed and never added to the card's
+--- a/crates/gpu-deepseek41/src/prompt_walk.rs
++++ b/crates/gpu-deepseek41/src/prompt_walk.rs
+@@ -1498,7 +1498,7 @@
+                 let mut from = 0;
+                 for u in of.clone() {
+                     let t = self.ts[u];
+-                    if hosted {
++                    if hosted && s.arm.most == 0 {
+                         s.share.raise(stream, c, from..from + t, hsum)?;
+                         let unit = &mut self.units[u];
+                         let (x, x1) = (&*unit.x, &mut *unit.x1);

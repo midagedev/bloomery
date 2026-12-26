@@ -1,0 +1,14 @@
+# ling33body mutant stage-left-open
+# clause: gate_ling33_e2e: NONE went red in the body round's run of 2026-12-26 (7 clauses of the walks and rooms, all PASS): the edit is held by no clause yet
+# site: crates/gpu-ling33/src/prefill.rs: a stage stays open over a call that writes the rows it copied
+--- a/crates/gpu-ling33/src/prefill.rs
++++ b/crates/gpu-ling33/src/prefill.rs
+@@ -190,7 +190,7 @@
+     // slots the residency machine then frees no page of.
+     body.fit(at as usize, ids.len())?;
+     if let Some(stage) = &mut body.stage {
+-        stage.close();
++        let _ = &stage;
+     }
+     body.held = NOWHERE;
+     if let Some(f) = body.feat.as_mut() {

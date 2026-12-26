@@ -25,7 +25,8 @@
 
 #[cfg(feature = "glmloop")]
 fn main() -> std::process::ExitCode {
-    bloomery_gpu_gates::exit_with("ppl_glmloop", cli::run())
+    const NAME: &str = "ppl_glmloop";
+    bloomery_gpu_gates::exit_with(NAME, unit_ppl::run::<glmloop::GlmLoop>(NAME))
 }
 
 #[cfg(feature = "glmloop")]
@@ -33,140 +34,16 @@ fn main() -> std::process::ExitCode {
 mod gate_card;
 
 #[cfg(feature = "glmloop")]
-#[path = "shared/glmloop_open.rs"]
-mod glmloop_open;
+#[path = "shared/hybrid_tool.rs"]
+mod hybrid_tool;
 
 #[cfg(feature = "glmloop")]
-mod cli {
-    use bloomery_gpu::model::StepMode;
-    use bloomery_gpu_gates::kld::PplModel;
-    use bloomery_gpu_gates::kld::cli::{Args, Spec};
-    use bloomery_gpu_gates::{GateError, ref_model_path};
-    use bloomery_gpu_glmloop::GlmLoopModel;
-    use bloomery_gpu_glmloop::prefill::prompt;
-    use bloomery_levers::{CARD_BUDGET, HOST_LOCK, HOST_POPULATE, KV_FLOOR, KV_HOST};
+#[path = "shared/unit_ppl.rs"]
+mod unit_ppl;
 
-    use crate::glmloop_open::{Ask, cache_type, open};
-
-    const CACHE_TYPE: &str = "--cache-type-k";
-    const AHEAD: &str = "--ahead";
-
-    const SPEC: Spec = Spec {
-        tool: "ppl_glmloop",
-        own: &[CACHE_TYPE, AHEAD],
-        switches: &["--host-only", "--units"],
-        plan_only: None,
-    };
-
-    struct Walked {
-        m: GlmLoopModel,
-        vocab: usize,
-        /// Under `--units`, the ids asked for and not fed: they run at the next read of the logits, more
-        /// than one of them as a prompt.
-        held: Option<Vec<u32>>,
-        /// Under `--ahead`, the ids each chunk still to walk follows, in the order of the walk.
-        ahead: Option<std::vec::IntoIter<Vec<u32>>>,
-    }
-
-    /// The lines of an `--ahead` file; a line of no id and a word that is no id are errors naming the line.
-    fn read_ahead(path: &str) -> Result<Vec<Vec<u32>>, GateError> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("ppl_glmloop: cannot read {AHEAD} {path}: {e}"))?;
-        let line = |(n, line): (usize, &str)| {
-            let ids: Result<Vec<u32>, _> = line.split_whitespace().map(str::parse).collect();
-            match ids {
-                Ok(ids) if !ids.is_empty() => Ok(ids),
-                _ => Err(format!("ppl_glmloop: {path}:{}: not a line of ids", n + 1).into()),
-            }
-        };
-        text.lines().enumerate().map(line).collect()
-    }
-
-    impl PplModel for Walked {
-        fn reset(&mut self) -> Result<(), GateError> {
-            if let Some(held) = &mut self.held {
-                held.clear();
-                if let Some(ahead) = &mut self.ahead {
-                    let ids = ahead.next().ok_or_else(|| {
-                        format!("ppl_glmloop: {AHEAD} has fewer lines than the runs have chunks")
-                    })?;
-                    held.extend(ids);
-                }
-            }
-            Ok(self.m.reset()?)
-        }
-
-        fn step(&mut self, token: u32) -> Result<(), GateError> {
-            match &mut self.held {
-                Some(held) => held.push(token),
-                None => {
-                    self.m.step(&[token])?;
-                }
-            }
-            Ok(())
-        }
-
-        fn logits(&mut self) -> Result<Vec<f32>, GateError> {
-            if let Some(held) = &mut self.held {
-                match held.as_slice() {
-                    [] => {}
-                    [one] => {
-                        self.m.step(&[*one])?;
-                    }
-                    ids => {
-                        prompt(&mut self.m, ids)?;
-                    }
-                }
-                held.clear();
-            }
-            let mut row = vec![0.0; self.vocab];
-            self.m.logits_into(&mut row)?;
-            Ok(row)
-        }
-    }
-
-    pub fn run() -> Result<(), GateError> {
-        let acts_on = [CARD_BUDGET, HOST_POPULATE, HOST_LOCK, KV_FLOOR, KV_HOST];
-        let levers = bloomery_levers::at_main(&acts_on)?;
-        let raw: Vec<String> = std::env::args().skip(1).collect();
-        let args = Args::parse(&SPEC, &raw)?;
-        let ids = args.ids()?;
-        let ahead = args.value(AHEAD).map(read_ahead).transpose()?;
-        if ahead.is_some() && !args.switch("--units") {
-            return Err(
-                format!("ppl_glmloop: {AHEAD} is fed in units: give --units with it").into(),
-            );
-        }
-        let ask = Ask {
-            ctx: args.plan_ctx(),
-            mode: StepMode::Graph,
-            host_only: args.switch("--host-only"),
-            plan_only: false,
-            kv: cache_type(args.value(CACHE_TYPE))?,
-        };
-        let m = open(&ref_model_path()?, &levers, &ask)?
-            .ok_or("ppl_glmloop: the open stopped at its plan")?
-            .into_model();
-        let vocab = m.n_vocab()?;
-        let held = args.switch("--units").then(Vec::new);
-        let ids = ids.for_vocab(vocab)?;
-        let past = |&&id: &&u32| id as usize >= vocab;
-        if let Some(id) = ahead.iter().flatten().flatten().find(past) {
-            return Err(format!("ppl_glmloop: {AHEAD}: id {id} is outside 0..{vocab}").into());
-        }
-        let mut walked = Walked {
-            m,
-            vocab,
-            held,
-            ahead: ahead.map(Vec::into_iter),
-        };
-        args.walk(&mut walked, &ids, vocab)?;
-        match walked.ahead.map_or(0, |left| left.len()) {
-            0 => Ok(()),
-            n => Err(format!("ppl_glmloop: {n} lines of {AHEAD} have no chunk").into()),
-        }
-    }
-}
+#[cfg(feature = "glmloop")]
+#[path = "shared/tool_glmloop.rs"]
+mod glmloop;
 
 #[cfg(not(feature = "glmloop"))]
 fn main() {

@@ -66,6 +66,7 @@
 use crate::DeviceBufferRaw;
 pub mod bytes;
 pub mod planes;
+pub mod pointed;
 pub mod restore;
 pub mod saved;
 pub mod staging;
@@ -262,6 +263,9 @@ pub struct Pending {
     at: u32,
     slot: usize,
     sent: Vec<bool>,
+    /// The window planes whose rows are enqueued ([`Checkpoints::copy_plane`]); none for checkpoints
+    /// that hold no window.
+    rows: Vec<bool>,
 }
 
 impl Pending {
@@ -531,10 +535,13 @@ impl Checkpoints {
 
     /// The points a save at `pos` carries, ascending: every anchor of the
     /// ledger below `pos` and the last point below it
-    /// ([`seqstate::save_points`]). The one pick, whatever the family.
+    /// ([`seqstate::save_points`]), and the newest start of a user's turn where the
+    /// body tells of them ([`Ledger::save_points`]). The one pick, whatever the family.
     #[must_use]
     pub fn save_points(&self, pos: u32) -> Vec<u32> {
-        seqstate::save_points(&self.positions(), pos, self.every)
+        self.ledger
+            .as_ref()
+            .map_or_else(Vec::new, |l| l.save_points(pos))
     }
 
     /// What a cut to at most `n` keeps of the `held` positions, and why. With
@@ -796,9 +803,25 @@ impl Checkpoints {
         stores: &mut [&mut DeviceBuffer<f32>],
     ) -> Result<Option<Pending>, GpuError> {
         self.plain("an open take")?;
+        self.open_take_with(stream, at, stores, &mut [])
+    }
+
+    /// [`Checkpoints::open_take`] of checkpoints that hold window rows: the take is sealed once each
+    /// store ([`Checkpoints::copy`]) and each of `planes` ([`Checkpoints::copy_plane`]) was copied at the
+    /// mark. The rows go with the stores on the engine stream, so the take waits for no lane; one a call
+    /// before left there is landed first.
+    pub fn open_take_with(
+        &mut self,
+        stream: &CudaStream,
+        at: u32,
+        stores: &mut [&mut DeviceBuffer<f32>],
+        planes: &mut [&mut DeviceBuffer<u16>],
+    ) -> Result<Option<Pending>, GpuError> {
         self.unread("an open take")?;
-        self.apply(stream, stores)?;
+        self.settle(planes)?;
+        self.apply_with(stream, stores, planes)?;
         self.check(stores)?;
+        self.check_planes(planes)?;
         let Some(ledger) = self.ledger.as_mut() else {
             return Ok(None);
         };
@@ -813,7 +836,83 @@ impl Checkpoints {
             at,
             slot,
             sent: vec![false; self.lens.len()],
+            rows: vec![false; self.win.map_or(0, |w| w.planes)],
         }))
+    }
+
+    /// Enqueue the window rows of plane `i`, `plane` holding the keys below the open take's mark, into its
+    /// slot, behind the engine stream's work. Refused by name for a plane past the window's or copied
+    /// already.
+    pub fn copy_plane(
+        &mut self,
+        stream: &CudaStream,
+        pending: &mut Pending,
+        i: usize,
+        plane: &mut DeviceBuffer<u16>,
+    ) -> Result<(), GpuError> {
+        let win = self.win.ok_or(GpuError::State {
+            what: WHAT,
+            missing: "a window (these checkpoints hold stores alone)",
+        })?;
+        if pending.rows.get(i) != Some(&false) || plane.len() != win.store_len() {
+            return Err(GpuError::Shape {
+                what: WHAT,
+                detail: format!(
+                    "plane {i}'s rows of {} values into the take at {}: the window has {} planes of {}, \
+                     each copied once",
+                    plane.len(),
+                    pending.at,
+                    win.planes,
+                    win.store_len()
+                ),
+            });
+        }
+        let dst = self
+            .slots
+            .get_mut(pending.slot)
+            .and_then(|s| s.wins.get_mut(i))
+            .ok_or(GpuError::State {
+                what: WHAT,
+                missing: "the open take's slot",
+            })?;
+        // The slot is the open take's: read, written or freed only after its seal or its abandon, which
+        // wait for this stream.
+        take_window(
+            stream,
+            &win,
+            pending.at,
+            &[plane],
+            std::slice::from_mut(dst),
+        )?;
+        pending.rows[i] = true;
+        Ok(())
+    }
+
+    /// The last take's window rows on the host: the copy a take left waiting enqueued and landed
+    /// ([`Checkpoints::kick`], [`Checkpoints::land`]), so that no copy fills a slot after this returns.
+    fn settle(&mut self, planes: &[&mut DeviceBuffer<u16>]) -> Result<(), GpuError> {
+        self.kick(planes)?;
+        self.land()
+    }
+
+    /// The host bytes a point's window rows take, 0 for checkpoints that hold none.
+    #[must_use]
+    pub fn window_bytes(&self) -> u64 {
+        self.win.map_or(0, |w| w.bytes())
+    }
+
+    /// The point at `at` is the start of a user's turn ([`Ledger::turn`]).
+    pub fn turn(&mut self, at: u32) -> Result<(), GpuError> {
+        self.ledger_mut()?.turn(at).map_err(refused)
+    }
+
+    /// The points were adopted from a state that carries `carried`: the one it carried as a turn's start
+    /// ([`seqstate::carried_turn`]) is one here too, where the put-back reached it.
+    pub fn turn_carried(&mut self, carried: &[u32]) -> Result<(), GpuError> {
+        match seqstate::carried_turn(carried, self.every) {
+            Some(at) if self.positions().contains(&at) => self.turn(at),
+            _ => Ok(()),
+        }
     }
 
     /// Enqueue store `i`'s copy, `store` holding the open take's mark, into
@@ -866,9 +965,21 @@ impl Checkpoints {
     /// take; on a missing store, forgets the point and returns a named error.
     fn check_seal(&mut self, pending: Pending) -> Result<Option<(u32, usize)>, GpuError> {
         self.open = self.open.saturating_sub(1);
-        let Pending { at, slot, sent } = pending;
+        let Pending {
+            at,
+            slot,
+            sent,
+            rows,
+        } = pending;
         if !self.points.contains(&(at, slot)) {
             return Ok(None);
+        }
+        if let Some(i) = rows.iter().position(|s| !s) {
+            self.forget(at)?;
+            return Err(GpuError::Shape {
+                what: WHAT,
+                detail: format!("the take at {at} sealed with window plane {i} not copied"),
+            });
         }
         if let Some(i) = sent.iter().position(|s| !s) {
             self.forget(at)?;
@@ -1005,6 +1116,12 @@ impl Checkpoints {
     /// another length. Host memory only.
     pub fn read_point(&self, at: u32, dst: &mut [f32]) -> Result<(), GpuError> {
         self.plain("a read of a point")?;
+        self.stores_at(at, dst)
+    }
+
+    /// [`Checkpoints::read_point`] of any checkpoints: a caller that holds the window rows beside the
+    /// stores ([`saved::window`]).
+    fn stores_at(&self, at: u32, dst: &mut [f32]) -> Result<(), GpuError> {
         let src = self.slot_of(at)?;
         self.fits(dst.len())?;
         let mut off = 0;
@@ -1021,6 +1138,11 @@ impl Checkpoints {
     /// slot holds another position. Host memory only.
     pub fn point_stores(&self, at: u32) -> Result<impl Iterator<Item = &[f32]> + '_, GpuError> {
         self.plain("a read of a point's stores")?;
+        self.slices_at(at)
+    }
+
+    /// [`Checkpoints::point_stores`] of any checkpoints ([`Checkpoints::stores_at`]).
+    fn slices_at(&self, at: u32) -> Result<impl Iterator<Item = &[f32]> + '_, GpuError> {
         Ok(self
             .slot_of(at)?
             .bufs
@@ -1145,8 +1267,16 @@ impl Checkpoints {
     /// Host memory only.
     pub fn adopt(&mut self, at: u32, src: &[f32]) -> Result<(), GpuError> {
         self.plain("an adopt")?;
+        self.adopt_stores(at, src)
+    }
+
+    /// [`Checkpoints::adopt`] of any checkpoints. Where they hold a window the slot holds no position until
+    /// its rows are put beside the stores ([`Checkpoints::adopt_rows`]), so a point adopted without them is
+    /// refused by every read and restore of it.
+    fn adopt_stores(&mut self, at: u32, src: &[f32]) -> Result<(), GpuError> {
         self.unread("an adopt")?;
         self.fits(src.len())?;
+        let whole = self.win.is_none();
         let take = self.ledger_mut()?.take(at).map_err(refused)?;
         let Take::Copy { slot, evicted, .. } = take else {
             return Err(GpuError::Shape {
@@ -1169,8 +1299,51 @@ impl Checkpoints {
             b.as_mut_slice().copy_from_slice(&src[off..off + n]);
             off += n;
         }
+        dst.holds = whole.then_some(at);
+        Ok(())
+    }
+
+    /// The window rows `src` of the point [`Checkpoints::adopt_stores`] put at `at`, every plane's one after
+    /// another ([`RingWindow::plane_len`] values each), beside its stores: the slot then holds `at`. Refused
+    /// by name where no such point waits and for rows of another length. Host memory only.
+    fn adopt_rows(&mut self, at: u32, src: &[u16]) -> Result<(), GpuError> {
+        let slot = self.points.iter().find(|&&(p, _)| p == at).map(|&(_, s)| s);
+        let Some(dst) = slot
+            .and_then(|s| self.slots.get_mut(s))
+            .filter(|s| s.holds.is_none())
+        else {
+            return Err(GpuError::Shape {
+                what: WHAT,
+                detail: format!(
+                    "window rows of a point at {at}, where none was adopted without them"
+                ),
+            });
+        };
+        let want: usize = dst.wins.iter().map(PinnedHostBuffer::len).sum();
+        if src.len() != want {
+            return Err(GpuError::Shape {
+                what: WHAT,
+                detail: format!("{} window values for a point of {want}", src.len()),
+            });
+        }
+        let mut off = 0;
+        for b in &mut dst.wins {
+            let n = b.len();
+            b.as_mut_slice().copy_from_slice(&src[off..off + n]);
+            off += n;
+        }
         dst.holds = Some(at);
         Ok(())
+    }
+
+    /// The window rows the slot of the point at `at` holds, a plane at a time in the body's order. Refused
+    /// by name as [`Checkpoints::read_point`] refuses for a point that does not stand.
+    fn rows_at(&self, at: u32) -> Result<impl Iterator<Item = &[u16]> + '_, GpuError> {
+        Ok(self
+            .slot_of(at)?
+            .wins
+            .iter()
+            .map(PinnedHostBuffer::as_slice))
     }
 
     /// Refused by name unless `len` f32s are one checkpoint's.

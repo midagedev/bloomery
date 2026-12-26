@@ -128,6 +128,7 @@ pub mod mistrallarge4;
         feature = "hy4",
         feature = "ernie55",
         feature = "glmloop",
+        feature = "ling33",
         feature = "mistral5"
     )
 ))]
@@ -142,6 +143,7 @@ pub mod hybrid;
         feature = "hy4",
         feature = "ernie55",
         feature = "glmloop",
+        feature = "ling33",
         feature = "mistral5"
     )
 ))]
@@ -153,6 +155,16 @@ pub mod kimi_k3;
 // kept by the rings' reach and at each prompt call's checkpoints.
 #[cfg(all(feature = "deepseek41", feature = "glmloop"))]
 pub mod glmloop;
+// The Ling 3.3 Flash seat, on the hybrid seat's owner: one sequence, its prompt in units of rows, its
+// prefix kept at each prompt call's checkpoints.
+#[cfg(all(feature = "deepseek41", feature = "ling33"))]
+pub mod ling33;
+// The DSpark draft of a hybrid seat: the common card draft behind the object the seat holds.
+#[cfg(all(feature = "deepseek41", feature = "ling33"))]
+pub mod spark_draft;
+// The hybrid seats' hooks over a body on the common prompt walk and tier rooms.
+#[cfg(all(feature = "deepseek41", any(feature = "glmloop", feature = "ling33")))]
+pub mod prompted;
 // The Hy4-flash seat, on the hybrid seat's owner: resident sequences, the prompt stepped one id at
 // a time.
 #[cfg(all(feature = "deepseek41", feature = "hy4"))]
@@ -440,6 +452,14 @@ pub const SEATS: &[Seat] = &[
         "glmloop",
         Serves::Arch(&[Arch::GlmLoop]),
         ["  glmloop GLM-5.4                      -m <path>"]
+    ),
+    // The row with its module: a build without the `ling33` feature serves no ling33 seat.
+    #[cfg(feature = "ling33")]
+    seat!(
+        ling33,
+        "ling33",
+        Serves::Arch(&[Arch::Ling33]),
+        ["  ling33  Ling 3.3 Flash               -m <path>"]
     ),
     // The row with its module: a build without the `glimmer` feature serves no glimmer seat.
     #[cfg(feature = "glimmer")]
@@ -986,7 +1006,7 @@ mod tests {
     /// of `SEATS`), and every seat starts a row, so a page
     /// built from the table never sends a reader to a word the server does not take, and a seat
     /// never serves a model the table does not name. A row's word need only be declared: a seat behind
-    /// a feature (`mistral5`, `ergo`, `glmloop`, `glimmer`) has no row in the compiled table of a build
+    /// a feature (`mistral5`, `ergo`, `glmloop`, `ling33`, `glimmer`) has no row in the compiled table of a build
     /// without it, and the table's row waits for it. `tools/support.py check` holds the same two sets
     /// on the source text (`seat_reds`). Mutants: a row's start word changed, a seat's word changed.
     #[test]

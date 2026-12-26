@@ -16,6 +16,7 @@ use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, DeviceCopy};
+use gguf::GgmlType;
 use runtime::dspark::{
     BaseHead, Context, DraftVocab, DsparkShape, HeadKind, HeadMatrix, HeadPlace,
 };
@@ -23,6 +24,7 @@ use runtime::reach::{Rows, Write};
 
 use crate::q8f32::{GemvOut, Q8_0GemvMcolArgs};
 use crate::tensor::fill_u32_async;
+use crate::weights::{DevWeight, Weights};
 use crate::{DeviceTensor, Gpu, GpuError, Graph, WindowMut};
 
 pub mod anchor_draft;
@@ -189,6 +191,14 @@ pub trait DraftLayers {
     /// Forget every context row: a new generation.
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError>;
 
+    /// Whether these layers' slots count from the first row staged after a
+    /// reset, whatever its position, and a block over fewer rows than the
+    /// window reads those alone: a context may then start at any position
+    /// ([`Positions::start`]). By default a block waits for a window of rows.
+    fn starts_anywhere(&self) -> bool {
+        false
+    }
+
     /// Whether [`DraftLayers::cut`] is served; not by default.
     fn cuts(&self) -> bool {
         false
@@ -253,6 +263,73 @@ pub struct LayersMark {
     pub base: Option<u32>,
     pub count: usize,
     pub planes: Vec<Vec<u16>>,
+}
+
+/// The values of `held`, a buffer a plane, on the host in the pages of `last`. Waits for the card.
+pub fn planes_to_host(
+    gpu: &Gpu,
+    held: &[&DeviceBuffer<u16>],
+    last: Option<LayersMark>,
+) -> Result<Vec<Vec<u16>>, GpuError> {
+    let stream = gpu.stream();
+    let mut planes = last.map_or_else(Vec::new, |m| m.planes);
+    planes.resize_with(held.len(), Vec::new);
+    for (p, m) in held.iter().zip(&mut planes) {
+        m.resize(p.len(), 0);
+    }
+    let copied = held.iter().zip(&mut planes).try_for_each(|(p, m)| {
+        // SAFETY: `m` holds the plane's values, sized above, and outlives the wait below, which a copy
+        // that was refused reaches too.
+        unsafe {
+            cuda_core::memory::memcpy_dtoh_async(
+                m.as_mut_ptr(),
+                p.cu_deviceptr(),
+                size_of_val(&m[..]),
+                stream.cu_stream(),
+            )
+        }
+        .map_err(|source| GpuError::Driver {
+            op: Some("cuMemcpyDtoHAsync_v2"),
+            source,
+        })
+    });
+    let waited = stream.synchronize();
+    copied?;
+    waited?;
+    Ok(planes)
+}
+
+/// `planes` ([`planes_to_host`]) back into `held`, refused by name for buffers of other lengths. Waits for
+/// the card.
+pub fn planes_to_card(
+    gpu: &Gpu,
+    held: &[&DeviceBuffer<u16>],
+    planes: &[Vec<u16>],
+) -> Result<(), GpuError> {
+    if held.len() != planes.len() || held.iter().zip(planes).any(|(p, m)| p.len() != m.len()) {
+        return Err(GpuError::shape(WHAT, "a context of another draft put back"));
+    }
+    let stream = gpu.stream();
+    let copied = held.iter().zip(planes).try_for_each(|(p, m)| {
+        // SAFETY: the plane holds `m`'s values, checked above, and `m` outlives the wait below, which a
+        // copy that was refused reaches too.
+        unsafe {
+            cuda_core::memory::memcpy_htod_async(
+                p.cu_deviceptr(),
+                m.as_ptr(),
+                size_of_val(&m[..]),
+                stream.cu_stream(),
+            )
+        }
+        .map_err(|source| GpuError::Driver {
+            op: Some("cuMemcpyHtoDAsync_v2"),
+            source,
+        })
+    });
+    let waited = stream.synchronize();
+    copied?;
+    waited?;
+    Ok(())
 }
 
 /// A draft's context on the host ([`DsparkBody::mark`]), at the position it was taken.
@@ -367,6 +444,65 @@ impl TargetHead {
         self.q6k().is_some()
             || self.q4k().is_some()
             || matches!(self, TargetHead::Nvfp4InPlace { .. })
+    }
+
+    /// The target's output matrix `name` of `w`, rows of `k` values, read in place by a head of
+    /// `head_rows` rows in `ctx`, the draft's context on the target's card. A matrix of another width, a
+    /// type with no in-place row kernel, and one whose kernel takes fewer rows than the head reads are
+    /// refused by name. Load-time only.
+    ///
+    /// # Safety
+    ///
+    /// As [`InPlace::new`], for every buffer of the matrix.
+    pub unsafe fn in_place(
+        w: &Weights,
+        (name, k): (&str, usize),
+        head_rows: usize,
+        ctx: &Arc<CudaContext>,
+    ) -> Result<TargetHead, GpuError> {
+        let held = w
+            .get(name)
+            .ok_or_else(|| GpuError::tensor(WHAT, name, "resident on the target's card"))?;
+        let narrow = head_rows <= Head::NARROW_ROWS;
+        // SAFETY: the caller holds the matrix's buffers allocated and in place on `ctx`'s card.
+        let words = |t: &DeviceTensor<u32>| unsafe { InPlace::new(t, ctx) };
+        match held {
+            DevWeight::KQuant {
+                ty: GgmlType::Q6_K,
+                w,
+                k: n,
+            } if *n == k => Ok(TargetHead::Q6KInPlace(words(w))),
+            DevWeight::KQuant {
+                ty: GgmlType::Q4_K,
+                w,
+                k: n,
+            } if *n == k && narrow => Ok(TargetHead::Q4KInPlace(words(w))),
+            DevWeight::Nvfp4 {
+                qs, e, k: n, scale, ..
+            } if *n == k && narrow => Ok(TargetHead::Nvfp4InPlace {
+                qs: words(qs),
+                e: words(e),
+                scale: *scale,
+            }),
+            DevWeight::Q8_0 { qs, d, k: n } if *n == k => Ok(TargetHead::Q8_0InPlace {
+                qs: words(qs),
+                // SAFETY: as `words`.
+                d: unsafe { InPlace::new(d, ctx) },
+            }),
+            DevWeight::Bf16 { w, k: n } if *n == k => Ok(TargetHead::Bf16InPlace(words(w))),
+            DevWeight::Mxfp8 { qs, e, k: n } if *n == k => Ok(TargetHead::Mxfp8InPlace {
+                qs: words(qs),
+                e: words(e),
+            }),
+            _ => Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "the target's {name} is no matrix of rows of {k} values a head of {head_rows} rows \
+                     reads in place (Q6_K, Q8_0, BF16, MXFP8, or Q4_K or NVFP4 at up to {} rows)",
+                    Head::NARROW_ROWS
+                ),
+            )),
+        }
     }
 
     /// The matrix's type and place, in the plan's terms.
@@ -994,10 +1130,15 @@ impl<L: DraftLayers> DsparkBody<L> {
     /// their context starts ([`DraftLayers::stage_kv`]): a server's prompt
     /// call cut at a message mark feeds the rows before the mark, then skips
     /// to the last window of the call's longer rest. Waits for the card when
-    /// it starts over.
+    /// it starts over. Layers whose context may start anywhere
+    /// ([`DraftLayers::starts_anywhere`]) start it at `to`, and a block runs
+    /// after the first row there.
     pub fn skip(&mut self, gpu: &Gpu, to: u32) -> Result<(), GpuError> {
         if to > self.positions.committed() && self.positions.committed() > 0 {
             self.reset(gpu)?;
+        }
+        if self.layers.starts_anywhere() && self.positions.committed() == 0 {
+            return self.positions.start(to);
         }
         self.positions.skip(to)
     }
@@ -1097,7 +1238,8 @@ impl<L: DraftLayers> DsparkBody<L> {
     /// One block after `last`, the token at position `pos` (the committed
     /// position): it writes `width` ids in the target's vocabulary to the
     /// front of `out`, and when `p` is not empty each id's probability under
-    /// the draft, after the head's tail, to the front of `p`. `width` is in
+    /// the draft, after the head's tail (a confidence head's word for it where
+    /// the file has one the owner reads), to the front of `p`. `width` is in
     /// `1..=shape.ids_per_block()`, and its block rows within
     /// [`DraftLayers::MAX_ROWS`]. An empty `p` asks for no probabilities and
     /// launches nothing for them. Blocks until the ids are on the host.
@@ -1197,7 +1339,10 @@ impl<L: DraftLayers> DsparkBody<L> {
             None => self.enqueue_block(gpu, m, self.rows)?,
         }
         let asked = !p.is_empty();
-        let (ids, probs) = if asked {
+        let (ids, probs) = if asked && self.head.conf_on_host() {
+            let (ids, probs) = self.head.tokens_conf(s, h, last)?;
+            (ids, Some(probs))
+        } else if asked {
             self.head.enqueue_p(gpu, h)?;
             let (ids, probs) = self.head.tokens_p(s, h)?;
             (ids, Some(probs))
@@ -1263,14 +1408,29 @@ impl<L: DraftLayers> DsparkBody<L> {
         self.layers.cuts() && self.positions.takes_back(to)
     }
 
+    /// Whether a block may run where the draft stands ([`Positions::check_block`]): every row it reads was
+    /// appended.
+    #[must_use]
+    pub fn sees_window(&self) -> bool {
+        self.positions
+            .check_block(self.positions.committed())
+            .is_ok()
+    }
+
+    /// The context rows a block reads where the draft stands ([`Positions::ring_rows`]).
+    #[must_use]
+    pub fn context_rows(&self) -> usize {
+        self.positions.ring_rows()
+    }
+
     /// Whether an append of `rows` rows can be taken back to its first row ([`DsparkBody::cut`]).
     #[must_use]
     pub fn runs_ahead(&self, rows: usize) -> bool {
         self.layers.takes_ahead(rows) && rows <= self.capacity && self.positions.runs_ahead()
     }
 
-    /// Take back the positions from `to` on ([`DraftLayers::cut`]). Refused by name where
-    /// [`DsparkBody::takes_back`] says no.
+    /// Take back the positions from `to` on ([`DraftLayers::cut`]). A cut to where the draft stands is
+    /// nothing; any other is refused by name where [`DsparkBody::takes_back`] says no.
     pub fn cut(&mut self, to: u32) -> Result<(), GpuError> {
         let n = self.positions.committed().saturating_sub(to) as usize;
         self.positions.cut(to)?;

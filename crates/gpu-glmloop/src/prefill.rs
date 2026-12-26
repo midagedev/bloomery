@@ -24,7 +24,6 @@
 //! [`Ring::row`]: bloomery_gpu::ring_list::Ring::row
 
 use bloomery_gpu::arch::hybrid::{Site, WideCx, project_wide, wide_acts_at};
-use bloomery_gpu::checkpoint::prompt_marked;
 use bloomery_gpu::damp_gate::{DampEnterArgs, DampExitArgs};
 use bloomery_gpu::flash::{
     FlashGeom, FlashMergeSelArgs, FlashSelArgs, partials_ms_len, partials_v_len,
@@ -32,7 +31,6 @@ use bloomery_gpu::flash::{
 use bloomery_gpu::gemm::{GemmKernels, GemmRoute};
 use bloomery_gpu::head::Head;
 use bloomery_gpu::head_up::{HeadCols, HeadUp};
-use bloomery_gpu::host::served::prompt_pass;
 use bloomery_gpu::index_key::IndexKeyInputArgs;
 use bloomery_gpu::indexer::{IndexerArgs, IndexerScratch};
 use bloomery_gpu::model::refuse_reserve_past;
@@ -53,9 +51,10 @@ use runtime::layer::{FfnKind, Layer as LayerKind};
 use crate::attn::{Kernels, LayerStore};
 use crate::body::{Body, GlmLoopModel, LoopParts, Shape};
 use crate::collect;
-use crate::rooms::{fit_segment, give_back_cut};
 use crate::taps::Taps;
 use crate::tensors::{Idx, Layer};
+use bloomery_gpu::tier_rooms::TierRooms;
+pub use bloomery_gpu_deepseek41::prompt_body::{prompt, prompt_call};
 
 const WHAT: &str = "glm_loop prefill";
 
@@ -377,34 +376,6 @@ pub fn set_prefill_group(m: &mut GlmLoopModel, g: usize) -> Result<bool, GpuErro
     let own = body.prefill.set_group(gpu, &sh, g)?;
     body.check_prompt_reserve(body.prompt_reserve)?;
     Ok(walk || own)
-}
-
-/// Feed `ids` to `m` from its position in units and return the greedy token after the last.
-///
-/// # Errors
-/// By name: no id, ids past the context, and a fault of a unit.
-pub fn prompt(m: &mut GlmLoopModel, ids: &[u32]) -> Result<u32, GpuError> {
-    let pass = |gpu: &Gpu, w: &Weights, body: &mut Body, head: &mut Head, at: u32| {
-        prefill(gpu, w, body, head, ids, at)
-    };
-    m.run_rows(ids.len(), WHAT, pass)?
-        .ok_or_else(|| missing("the head's token after the prompt"))
-}
-
-/// A session's prompt call: [`prompt`] over the segments between the call's checkpoints
-/// ([`prompt_marked`]), each segment one residency pass ([`prompt_pass`]), without which a load that
-/// streams its host experts refuses the call. The cache's rows are fitted a segment at a time, ahead of its
-/// pass, so a call that ends too deep for whole layers still streams them up to there; what a cut left of a
-/// longer sequence is given back first.
-///
-/// # Errors
-/// As [`prompt`]'s, and a checkpoint or a residency boundary that failed.
-pub fn prompt_call(m: &mut GlmLoopModel, ids: &[u32]) -> Result<u32, GpuError> {
-    give_back_cut(m, ids.len())?;
-    prompt_marked(m, ids, |m, seg| {
-        fit_segment(m, seg.len())?;
-        prompt_pass(m, |m| prompt(m, seg))
-    })
 }
 
 /// Feed `ids` from position `at` in units of up to [`T_MAX`] positions, a group of them a walk, and

@@ -2456,6 +2456,8 @@ models (the --model word is optional with a model file: the file's architecture 
                 seat("ergo"),
                 #[cfg(feature = "glimmer")]
                 seat("glimmer"),
+                #[cfg(feature = "ling33")]
+                seat("ling33"),
             ]
             .map(|m| Some(Word::Seat(m)));
             for word in [qwen38, ds41, qwen3, glm].into_iter().chain(seats) {

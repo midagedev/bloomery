@@ -204,6 +204,10 @@ pub struct ServerConfig {
 /// as the template reads it.
 pub type ChatPreparation = fn(&mut ChatRequest<'_>) -> Result<(), String>;
 
+/// The caller's check of a prompt's ids, `Err` with why it takes none of it: the ids a model's
+/// vocabulary holds and its program does not read as text ([`Server::with_prompt_rule`]).
+pub type PromptRule = Box<dyn Fn(&[u32]) -> Result<(), String> + Send + Sync>;
+
 /// What a request preparation reads and writes: the messages as the template
 /// will see them, the request body, the template's variables, and the guard
 /// that marks client text.
@@ -561,6 +565,7 @@ impl Server {
             side: None,
             starts: flag::Starts::default(),
             no_slot_files: None,
+            prompt_rule: None,
             api_keys: config.api_keys,
             info,
             start_unix: unix_now(),
@@ -667,6 +672,18 @@ impl Server {
         Arc::get_mut(&mut self.state)
             .expect("the state is shared only once the server starts")
             .think = think;
+        self
+    }
+
+    /// The server with `rule` over the ids of every raw prompt (`/completion`, `/v1/completions`, the
+    /// `prompt` a cache fork appends) and, on an engine that takes no image, of every chat: a prompt it
+    /// refuses is a 400 with its words. A chat's strings carry none of the ids the vocabulary names unread
+    /// ([`crate::guard`]), so what the rule refuses there is a spelling the template joined from pieces.
+    #[must_use]
+    pub fn with_prompt_rule(mut self, rule: PromptRule) -> Server {
+        Arc::get_mut(&mut self.state)
+            .expect("the state is shared only once the server starts")
+            .prompt_rule = Some(rule);
         self
     }
 
@@ -998,6 +1015,9 @@ struct State {
     /// Why the server has no slot save directory and can have none ([`Server::with_no_slot_files`]),
     /// which the 501 of a slot or cache file route says in place of a flag to start it with.
     no_slot_files: Option<&'static str>,
+    /// What a prompt's ids are held to beside the vocabulary ([`Server::with_prompt_rule`],
+    /// [`State::hold_to_rule`]).
+    prompt_rule: Option<PromptRule>,
     /// The API keys every request is checked against before it dispatches;
     /// an empty set checks nothing.
     api_keys: ApiKeys,
@@ -1077,6 +1097,15 @@ impl State {
     /// Whether a prompt may carry an image: the engine holds an image input and its load runs it.
     fn takes_media(&self) -> bool {
         self.media.is_some() && self.no_media_prompt.is_none()
+    }
+
+    /// `ids` held to the caller's rule ([`Server::with_prompt_rule`]): what it refuses is the request's 400
+    /// about `field`, in the rule's words.
+    fn hold_to_rule(&self, ids: &[u32], field: &str) -> Result<(), ApiError> {
+        match &self.prompt_rule {
+            Some(rule) => rule(ids).map_err(|why| invalid(why).at(field)),
+            None => Ok(()),
+        }
     }
 
     /// The 501 text of a route that needs the slot save directory (`what`, held by `part`) the
@@ -3820,8 +3849,9 @@ impl Rendered {
 /// that reads them as an object parsed ([`tool_call_arguments`]), and the
 /// thinking vars ([`thinking_vars`]) reach it in llama-server's order. A
 /// special-token spelling in the client's text (a message, a tool call, a tool,
-/// a `chat_template_kwargs` value; not an assistant message's content or
-/// reasoning, which the model wrote) reaches the template marked
+/// a `chat_template_kwargs` value; of an assistant message's content and
+/// reasoning, which the model wrote, only one the model's program does not read,
+/// [`Tokenizer::unread`]) reaches the template marked
 /// ([`crate::guard`]) and is text in the prompt. How the prompt ends is [`prompt_ending`]: a
 /// request for no thinking or for a JSON reply on a template that writes no generation prompt
 /// ends it in the template's answer block, and a JSON reply on a template with a think span ends
@@ -3879,7 +3909,7 @@ fn render_chat(state: &State, b: &Map<String, Value>) -> Result<Rendered, ApiErr
         let mut flat = m.clone();
         flat.insert("role".into(), Value::String(role.to_owned()));
         // An assistant message's content is the model's own output, sent back as it came: its
-        // special tokens' spellings are their tokens.
+        // special tokens' spellings are their tokens, but those the program does not read.
         let client = role != "assistant";
         // The template that renders each part as a block of its own reads the parts as the list
         // sent ([`keeps_typed_content`]): an engine that takes no image leaves each a text part,
@@ -4993,8 +5023,9 @@ fn media_error(e: &MediaError, field: &str) -> ApiError {
 /// The prompt of a rendered chat: its ids, and on an engine that takes images
 /// each image expanded to its span with its feed ([`media::expand_prompt_with`]
 /// over the server's prepared images), which also refuses a placeholder no
-/// image part made. A load that runs no such prompt ([`State::no_media_prompt`])
-/// answers one 501 here, before the engine.
+/// image part made; on one that takes none the ids are held to the caller's rule
+/// ([`Server::with_prompt_rule`]). A load that runs no such prompt
+/// ([`State::no_media_prompt`]) answers one 501 here, before the engine.
 fn chat_prompt(state: &State, rendered: &Rendered) -> Result<Prompt, ApiError> {
     if let (Some(why), false) = (&state.no_media_prompt, rendered.media.is_empty()) {
         return Err(ApiError {
@@ -5008,6 +5039,7 @@ fn chat_prompt(state: &State, rendered: &Rendered) -> Result<Prompt, ApiError> {
     }
     let ids = rendered.ids(&*state.tok);
     let Some(model) = &state.media else {
+        state.hold_to_rule(&ids, "messages")?;
         return Ok(Prompt::from(ids));
     };
     media::expand_prompt_with(&ids, &rendered.media, &**model, &state.images)
@@ -6008,7 +6040,7 @@ fn state_error(
 /// mixed array whose strings are tokenized in place. A prompt object carrying
 /// media, alone or in the array, is refused by that name in llama-server's words;
 /// on an engine that takes images, so is the image token, which only a chat's
-/// image part makes.
+/// image part makes; and so is what the caller's rule refuses ([`Server::with_prompt_rule`]).
 fn completion_prompt(state: &State, v: Option<&Value>) -> Result<Vec<u32>, ApiError> {
     let ids = completion_ids(state, v)?;
     if ids.is_empty() {
@@ -6017,6 +6049,7 @@ fn completion_prompt(state: &State, v: Option<&Value>) -> Result<Vec<u32>, ApiEr
     if let Some(model) = &state.media {
         media::expand_prompt(&ids, &[], &**model).map_err(|e| media_error(&e, "prompt"))?;
     }
+    state.hold_to_rule(&ids, "prompt")?;
     Ok(ids)
 }
 
@@ -8964,6 +8997,10 @@ mod tests {
                 "low_effort",
             ),
             (
+                include_str!("../../jinja/tests/fixtures/ling33-chat-template.jinja"),
+                "switch",
+            ),
+            (
                 include_str!("../tests/fixtures/hy4-chat-template.jinja"),
                 "off_word",
             ),
@@ -9003,6 +9040,10 @@ mod tests {
             template!("mistral-large4"),
             template!("hy4"),
             template!("minimaxm31"),
+            (
+                "ling33",
+                include_str!("../../jinja/tests/fixtures/ling33-chat-template.jinja"),
+            ),
         ];
         for (name, source) in FIXTURE_TEMPLATES.iter().chain(&more) {
             let t = ChatTemplate::parse(source).expect("a template");

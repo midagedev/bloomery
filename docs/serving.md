@@ -190,9 +190,9 @@ round advances every busy slot by one token or one drafted pass. A seat runs a r
 `parallel` line names it (`pass=one` or `pass=turns`); which seat does which is in section 9.1.
 
 - **One pass.** The busy slots' rows run as one pass, which reads the weights once for the slots it holds. A pass holds
-  eight rows on the qwen38 and qwen3 seats (a plain step is one row, a drafted window several) and two slots on the
-  glm, ds41 and mimo2 seats. With three busy slots or more, the glm, ds41 and mimo2 seats run a round as several
-  passes, and each pass reads the weights.
+  eight rows on the qwen38 and qwen3 seats (a plain step is one row, a drafted window several), four slots on the
+  ling33 seat and two slots on the glm, ds41 and mimo2 seats. With more busy slots than a pass holds, a seat runs a
+  round as several passes, and each pass reads the weights.
 - **Turns.** All other generative CUDA seats that take several slots (`minimaxm3`, `mistrallarge4`, `hy4`, `flint`, `glimmer`, `musespark`,
   `ergo`, `solar2`, `nemotron`, `raon1`, `kimik3`, `ernie55`, `mistral5`, `inkling2`) step their slots in turn, and so
   do the other seats in the cases section 9.1 names (the qwen38 seat under `--place bp`, for one): a round is one
@@ -233,11 +233,11 @@ suite; Inkling 2 Mini UD-Q4_K_XL on an RTX 5090). `BLOOMERY_DRAFT` chooses the d
 
 | `BLOOMERY_DRAFT` | What drafts |
 |---|---|
-| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Mistral 5 Nano, its next-token block at one slot; on Inkling 2, the DSpark draft where its file is found, else the recall draft (under `--mmproj`, the recall draft on text requests and no draft on image requests); on Hy4.1-Flash, its DFly2.1 draft where the folder is beside the model; no draft on V4.1 |
+| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Mistral 5 Nano, its next-token block at one slot; on Inkling 2, the DSpark draft where its file is found, else the recall draft (under `--mmproj`, the recall draft on text requests and no draft on image requests); on Hy4.1-Flash, its DFly2.1 draft where the folder is beside the model; on Ling-3.3-flash, its DSpark draft where the file is beside the model; no draft on V4.1 |
 | `mtp` | the MTP draft, kept on whatever the context |
 | `off` | nothing |
-| `dspark` | DeepSeek's DSpark head on V4.1 (`BLOOMERY_DSPARK_MODEL` names it); on the qwen3 seat, an HF draft directory for a whole-card `qwen35moe` target; on Hy4.1-Flash, its DFly2.1 draft beside the model |
-| `lookup` | the n-gram lookup draft (Qwen3.8, Hy4-Flash and Hy4.1-Flash, and on the qwen3 seat a whole-card verifying load) |
+| `dspark` | DeepSeek's DSpark head on V4.1 (`BLOOMERY_DSPARK_MODEL` names it); on the qwen3 seat, an HF draft directory for a whole-card `qwen35moe` target; on Hy4.1-Flash, its DFly2.1 draft beside the model; on Ling-3.3-flash, its DSpark draft (`--draft-model`, or a `dspark-*.gguf` beside the model) |
+| `lookup` | the n-gram lookup draft (Qwen3.8, Hy4-Flash, Hy4.1-Flash and Ling-3.3-flash, and on the qwen3 seat a whole-card verifying load) |
 | `recall` | the recall draft: the ids that followed the longest earlier match of the context's tail (Inkling 2's whole-card load, and on the qwen3 seat a whole-card verifying load); no file |
 
 **The yield rule (Qwen3.8, GLM-5.3 and the qwen3 seat).** Unset, the MTP draft yields to the context. It goes off when the plan with it leaves a slot half
@@ -447,6 +447,15 @@ pool back where it found it at its end, so a long prompt does not reset the plac
 Residency makes tokens depend on history: section 12 says how, and `BLOOMERY_RESIDENCY=off` gives repeatable tokens at
 its cost in speed. `POST /residency/reset` returns to the load's placement.
 
+**The card's experts are picked again behind a new conversation's prompt** (`BLOOMERY_RESEAT`; on by default on
+Ling-3.3-flash, off on GLM-5.4). Behind a prompt that begins a sequence, each layer's experts are ranked by how many of the
+prompt's last 2,048 rows routed to them, half and half with what the decode before it used. One off the card takes a seat
+where it pays its copy back within N tokens: at the default 32 it is ahead by 14 % of the rows or more, at 64 by 7 %
+[derived]. `BLOOMERY_RESEAT=N` (1 to 4,096) sets N, and `off` leaves the card as the prompt found it. No page is read from
+the disk for a move, and a prompt that goes on with a conversation moves nothing. V4.1 makes a pick of its own behind a
+prompt read in one pass, by the most used; a number there puts this rule in its place. A number beside
+`BLOOMERY_RESIDENCY=off` is refused by name.
+
 The swaps need a pool of host RAM, 1.6 GB for V4.1. Where RAM holds every expert and not the pool beside them, the V4.1 plan leaves the
 coldest experts to the disk and keeps the swaps (the load prints `host room ... -> ...`): faster than every expert in RAM with the residency off.
 
@@ -469,6 +478,10 @@ By kind of text 0.3 read 0.017 on code, 0.046 on English and 0.036 on Korean, wh
 (`PyramidB`) keeps its own bonus, 0.15 on the first routed layer to 0.70 on the last. Beside an expert tier card
 (`--place bp`) the unset bonus is 0.1. A load with a draft takes none, and a card that holds every expert picks what it
 would without it.
+
+Ling 3.3 Flash takes no bonus unless you set one, because its answers move much more. Against the file's own routing, over 1,020
+positions of each text, 0.05 read a KL of 0.100 on Korean (the same first pick at 91.9 %) and 0.237 on code (81.6 %), where the
+perplexity rose 16.6 %. On code 0.1 read 0.438.
 
 **A long prompt in one pass** (V4.1, on by default). A text prompt of 8,192 ids or more is read layer by layer over up to 16,384 rows at
 once: each host expert crosses the link once a pass instead of being read by the CPU every 512 rows. Behind a server with nothing set, on
@@ -515,11 +528,11 @@ choice print none. The records go to stderr in the server.
 
 ## 6. Memory beside the weights
 
-**The prompt cache** (V4.1, Qwen3.8, GLM-5.3, MiMo, MiniMax-M3, Muse Spark, Mistral Large 4). `--cache-ram` (MiB; `0`
-turns it off) keeps saved sequence states in host RAM, so a request that shares a prefix with an earlier one restores
-it, even after another request used the slot. By default the budget is the lesser of 8 GiB and half the host RAM the
-plan leaves, with every slot's checkpoints and the residency's churn pool counted in. llama-server's `-1` (no limit) is
-refused: the cache is host memory beside the load, so it always has a budget.
+**The prompt cache** (V4.1, Qwen3.8, GLM-5.3, MiMo, MiniMax-M3, Muse Spark, Muse Glimmer, Mistral Large 4, Mistral 5,
+Ling-3.3-flash). `--cache-ram` (MiB; `0` turns it off) keeps saved sequence states in host RAM, so a request that shares
+a prefix with an earlier one restores it, even after another request used the slot. By default the budget is the lesser
+of 8 GiB and half the host RAM the plan leaves, with every slot's checkpoints and the residency's churn pool counted in.
+llama-server's `-1` (no limit) is refused: the cache is host memory beside the load, so it always has a budget.
 
 - A request that continues an earlier conversation restores that state. A request that shares only part of an earlier
   prompt restores too: a saved state keeps checkpoints at 512 × 2^i positions below its end and the last one, and a
@@ -1289,20 +1302,20 @@ the sequence before its prompt, and when that request leaves before it runs, the
 `slot_sequences_expired_total`) and `cache_ttl_seconds` states the setting from the moment the server answers.
 
 **`--kv-giveback off|reset`** (every K/V-floored CUDA seat: `inkling2`, `qwen38`, `ds41`, `kimik3`, `hy4`,
-`glmloop`; `off` by default, `reset` on `glmloop`). On a mixed load the plan spreads the routed experts at a K/V floor (`--kv-floor`, 8,192 positions at the
+`glmloop`, `ling33`; `off` by default, `reset` on `glmloop` and `ling33`). On a mixed load the plan spreads the routed experts at a K/V floor (`--kv-floor`, 8,192 positions at the
 serving defaults), and a sequence that grows past it takes card room from experts: the residency machine demotes card
 experts to the host for its K/V pages (on `qwen38` and `ds41`, where selected K/V planes default to
 `BLOOMERY_KV_HOST=spill`, K/V planes spill to host RAM past the card margin without demoting experts unless
 `BLOOMERY_KV_HOST=off` keeps them on the card or card-only rooms exhaust VRAM; `inkling2`, `hy4`,
-`kimik3` and `glmloop` back their K/V rooms on the card). With `off`, a reset leaves the pool as the sequence left it, so the next, shorter request
+`kimik3`, `glmloop` and `ling33` back their K/V rooms on the card). With `off`, a reset leaves the pool as the sequence left it, so the next, shorter request
 runs with fewer experts on the card until the server stops. With `reset`, the reset that ends a sequence (including
 `POST /cache/release` on an idle slot) gives the K/V pages past the floor back, backs the demoted experts' slots again
 and copies their experts in from the host, so the next sequence starts with the plan's pool (`POST /cache/release`
 reports the restored bytes in `"gave_back"`). Seats without a K/V floor refuse `reset` by name in the support table's
-words (`bloomery-serve --support`, `docs/support.md`, the K/V give-back column), and the six K/V-floored seats refuse
+words (`bloomery-serve --support`, `docs/support.md`, the K/V give-back column), and the seven K/V-floored seats refuse
 it where the load has no K/V floor or no residency machine (a whole-card or host-only load, e.g. `Qwen4-35B-A3B`
 `UD-Q4_K_XL` on an uncapped 32 GB card where all 10,240 experts fit on the card). The seat prints one
-`kv_giveback reset wall_ms=` line a reset with the phases of its wall, and the reset's elastic records. On `glmloop` an unset flag is `reset`
+`kv_giveback reset wall_ms=` line a reset with the phases of its wall, and the reset's elastic records. On `glmloop` and `ling33` an unset flag is `reset`
 wherever the load has both: its long prompts borrow the card's expert slots, and a pool one deep sequence left short
 would read every later long prompt with the host. **On the other seats the default stays `off`.** Measured once on one RTX 5090 (600 W), Inkling-2-Small-UD-Q2_K_XL,
 `--ctx-size 98304`, place `a`: after a 98,000-token request, the 512-token request ran at 38.534 tok/s with `reset` against
@@ -1345,7 +1358,7 @@ live on the same RTX 5090.
 qwen3 seat refuses it.
 
 **The KV cache format.** `--cache-type-k` (`-ctk`) and `--cache-type-v` (`-ctv`) select the KV cache quantization tier
-(`f16`, `q8_0`, `hq4_1`/`q4_1`, `hq4`/`q4_0`, `hq3`/`q3_0`; default `f16`, `hq4` on `glmloop`). For the 4-bit and 3-bit tiers, bloomery
+(`f16`, `q8_0`, `hq4_1`/`q4_1`, `hq4`/`q4_0`, `hq3`/`q3_0`; default `f16`, `hq4` on `glmloop` and `ling33`). For the 4-bit and 3-bit tiers, bloomery
 applies a self-inverse randomized Walsh-Hadamard rotation (`R = D · H_d · D`, matching the head/latent dimension: `H_128`,
 `H_256`, or `H_512`) in registers before per-block quantization so outlier channels spread uniformly with zero extra
 kernel launches or dynamic shared memory.
@@ -1356,10 +1369,10 @@ kernel launches or dynamic shared memory.
   the full/selecting attention KV planes quantize (including Qwen3.8's QSA sparse attention and in-file MTP38 draft).
   On `qwen38` and `qwen3`, the `BLOOMERY_QWEN3_KV` lever accepts the same single-side or `k/v` pair syntax, and `setup` /
   `load` print `cache=` and `cache_from=flag|lever|default`.
-- **Single-latent MLA-512 seats (`ds41`, `glm`, `glmloop`):** DeepSeek V4.1, GLM-5.3-Flash and GLM-5.4 store one shared
+- **Single-latent MLA-512 seats (`ds41`, `glm`, `glmloop`, `ling33`):** DeepSeek V4.1, GLM-5.3-Flash, GLM-5.4 and the attention layers of Ling-3.3-flash (the others keep a state, in `f32`) store one shared
   compressed 512-dim KV latent per token (RoPE keys stay unquantized `f16`), so `--cache-type-k` (`-ctk`) quantizes the
-  latent via in-register FWHT-512 (and `--cache-type-v`, if passed, must match `--cache-type-k`). `glmloop` keeps it in
-  `hq4` where neither flag is given, so that 262,144 positions leave the card more of its experts. What that costs, over
+  latent via in-register FWHT-512 (and `--cache-type-v`, if passed, must match `--cache-type-k`). `glmloop` and `ling33` keep it in
+  `hq4` where neither flag is given, so that 262,144 positions leave the card more of its experts. What that costs on `glmloop`, over
   the last 511 of 4,096 ids of three texts, against the `f16` cache on the same placement (KL, and how often the first
   token is the same), beside what the placement alone moves (the `f16` cache with every expert on the host):
 
@@ -1693,6 +1706,7 @@ with the seat's usage, before `--hf` downloads anything.
 | `mistral5` | N or `auto` | no, slots step in turn | yes | no | yes | |
 | `inkling2` | N or `auto` | no, slots step in turn | no | no | yes | |
 | `glmloop` | 1 | | no | no | no | |
+| `ling33` | N or `auto` | yes, four slots a pass | yes | no | no | `--cache-type-k\|-ctk` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
 | `host` | 1 | | no | no | no | |
 | `decide` | one request at a time | | no | yes | Clef only | `--head`, `--head-config` |
 
@@ -1794,6 +1808,52 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   noticed when the prompt has run. Not served: an image, a draft (no next-token layer is run, and the published file
   holds none), a second slot, `--cache-ram` and slot files; the support table ([support.md](support.md)) has a line for
   each.
+- **The ling33 seat (Ling-3.3-flash).** `bloomery-serve --model ling33 -m <first shard>` serves text in,
+  text and tool calls out. It reads the GGUF `bloomery-quantize` writes from the publisher's checkpoint (architecture word
+  `bailingmoe3`). Our own file is
+  [`midagedev/Ling-3.3-flash-GGUF`](https://huggingface.co/midagedev/Ling-3.3-flash-GGUF), 183.2 GB in 12 shards, with the
+  draft file (3.89 GB) beside them. `--model ling-3.3-flash` starts it by name and `--hf
+  midagedev/Ling-3.3-flash-GGUF:IQ2_XXS-Q3_K` names it: both download the shards and the draft. For files you already
+  have, give `-m` the first shard and keep the draft in its folder, or name it with `--draft-model PATH`.
+  The checkpoint's vision tower is not read: an image or a video in a chat is
+  refused by name, and so is a raw prompt (`/completion`, `/v1/completions`) that spells one of the model's media
+  placeholders or holds its id. Replies think unless the request says otherwise, with `chat_template_kwargs`
+  `{"enable_thinking": false}` or `reasoning_effort` `none`. The tool calls are the template's own markup, parsed into
+  `tool_calls`. Most layers keep a running state in place of a cache, and that state cannot be cut back to an earlier
+  position. A chat's next turn keeps everything the slot read when it goes on from there; one that parts from it earlier
+  goes back to the nearest checkpoint, or to the start. A prompt leaves one where a user's message opens (512 ids or
+  more into the call), 32 ids before its end, at its end and every 65,536 positions, so a request that edits the last
+  message, or opens another conversation under the same system prompt, reads that message alone. A conversation another
+  one interrupts waits in the prompt cache (`--cache-ram`) with its first and its last checkpoint, the last user
+  message's and those at 65,536 positions and its doublings, and comes back from there; the slot's files and the cache
+  files (`--slot-save-path`) hold the same. A cache file names the cache form its rows are in (`--cache-type-k`), so a
+  server that runs another refuses it by name. One such state is 0.33 GB for each checkpoint and for the end of the
+  conversation, and 4,320 bytes a position in the default cache form [derived]: 1.47 GB at 32,768 positions. With
+  `--ctx-size` unset the seat serves
+  262,144 positions. The plan counts the cache at 8,192 of them, and a conversation that grows past that takes room from
+  the card's experts a little at a time, which the next conversation has back (`--kv-giveback`, section 6). The host
+  memory the checkpoints of the whole context take is counted in the plan and held from the start. The card's experts
+  follow the text (`BLOOMERY_RESIDENCY`, on by default), so an answer can depend on the requests before it, and `off`
+  keeps the plan's experts for repeatable text. A long prompt is read a whole layer at a time where the card's experts
+  can lend it the room, and the start says so where they cannot (`bulk prompt:`). From 256 ids to 6,144 the card is
+  sent each layer's experts that many ids use, the host computes the ones few use, and an expert no id uses is not
+  copied unless its place on the card was lent. A longer prompt has every expert copied.
+  `BLOOMERY_BULK_SHARE=N` sets the longest prompt read that way and `off` copies every expert for all of them.
+  `BLOOMERY_BULK_PROMPT=off` keeps every prompt shared, and a load that cannot run it refuses `on` by name.
+  `BLOOMERY_XSTREAM=split` streams a part of a shorter prompt's experts as well, into a ring that takes room from the
+  card's experts. A client that leaves during its prompt is noticed when the prompt has run. A request starts from the
+  publisher's sampling (temperature 1, top_k 20, top_p 0.95) where the file carries it, as a file
+  `bloomery-quantize` writes now does ([quantize.md](quantize.md)). The draft is the
+  DSpark checkpoint its publisher ships beside the model, written as a GGUF of its own ([quantize.md](quantize.md)):
+  a `dspark-*.gguf` in the model file's folder drafts with no word said, `--draft-model PATH` names one elsewhere, and
+  `BLOOMERY_DRAFT=off` runs plain steps. It takes 3.9 GB of the card [derived], so fewer experts stand there, and each
+  window verifies as many of its ids as their confidence pays for. The prompt cache and the slot and cache files work
+  beside it: behind a conversation put back it starts over on the ids read after it. `BLOOMERY_DRAFT=lookup` drafts
+  one id a window from the prompt's and the answer's own ids instead, with no file; behind a conversation put back it
+  waits for the next prompt that starts a slot over. With `--parallel N` the plan counts each slot's states, cache and
+  checkpoints, and up to four busy slots decode in one pass. Either draft serves one slot: named beside
+  `--parallel` above 1 it is refused, and a DSpark file found beside the model gives way. Not served: an image; the
+  support table ([support.md](support.md)) has the line.
 - **The hy4 seat (Hy4-Flash and Hy4.1-Flash).** One seat serves both: `--model hy4.1-flash` (or `hy4`) and
   `--model hy4-flash` start them by name, and `-m` or `--hf` names another file.
   It opens Tencent's `Q4_K_M` files (AngelSlim), the `Q4_K_M` files llama.cpp's own converter makes and bloomery's own

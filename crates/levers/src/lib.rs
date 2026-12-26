@@ -33,10 +33,11 @@ use std::sync::OnceLock;
 mod registry;
 use registry::REGISTRY;
 pub use registry::{
-    AUTOTUNE, BULK_PROMPT, ELASTIC, INK2_DENSE, INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES,
-    INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES, INK2_PASSES_MAX, METAL_MX8, MXFP6, NL_WEIGHTS,
-    NL_WEIGHTS_MAX, NL_WEIGHTS_MIN, NL_WEIGHTS_PLACES, PASS_ATTN, PASS_JOIN, PASS_MLP, PASS_ROWS,
-    PREPARE_Q8, PROJ_ACT, RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, ROUTE_CENSUS, ROUTE_MASK,
+    AUTOTUNE, BULK_PROMPT, BULK_SHARE, BULK_SHARE_MAX, ELASTIC, INK2_DENSE, INK2_LOOPCD,
+    INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES, INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES,
+    INK2_PASSES_MAX, METAL_MX8, MXFP6, NL_WEIGHTS, NL_WEIGHTS_MAX, NL_WEIGHTS_MIN,
+    NL_WEIGHTS_PLACES, PASS_ATTN, PASS_JOIN, PASS_MLP, PASS_ROWS, PREPARE_Q8, PROJ_ACT,
+    RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, RESEAT, RESEAT_MAX, ROUTE_CENSUS, ROUTE_MASK,
     ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX, ROUTE_RESIDENT_BONUS_PLACES, ROUTE_TOPK,
     ROUTE_TOPK_MAX, SCHEMAJUMP, SPLIT_WALK, XSTREAM,
 };
@@ -940,8 +941,10 @@ pub enum BonusAsk {
 /// What a load found that its family's default bonus does not cover ([`BonusAsk::pick`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BonusDeclined {
-    /// A draft runs: its verify rows pick without the bonus.
+    /// A draft runs: the family's default was measured on plain decode.
     Draft,
+    /// The family states no default: no bonus of its own has been scored.
+    NoDefault,
     /// No routed layer keeps some, and not all, of its experts on the stage card: the bonus would
     /// add a launch a layer and move no pick.
     NoHotSubset,
@@ -969,6 +972,7 @@ impl BonusWhy {
             BonusWhy::Off => "off",
             BonusWhy::Default => "default",
             BonusWhy::Declined(BonusDeclined::Draft) => "draft",
+            BonusWhy::Declined(BonusDeclined::NoDefault) => "no_default",
             BonusWhy::Declined(BonusDeclined::NoHotSubset) => "no_hot_subset",
         }
     }
@@ -1709,7 +1713,7 @@ impl Levers {
     }
 
     /// `BLOOMERY_PREFILL_GROUP`: batches a V4.1, GLM-5.3, MiMo-V2.6-Flash,
-    /// MiniMax-M3, Mistral Large 4 or GLM-5.4 prompt group holds, 1 to
+    /// MiniMax-M3, Mistral Large 4, GLM-5.4 or Ling 3.3 prompt group holds, 1 to
     /// [`PREFILL_GROUP_MAX`].
     #[must_use]
     pub fn prefill_group(&self) -> usize {
@@ -2073,6 +2077,32 @@ impl Levers {
             None => None,
             Some(Value::Flag(b)) => Some(b),
             ref v => panic!("{BULK_PROMPT} holds {v:?}, not a flag"),
+        }
+    }
+
+    /// `BLOOMERY_BULK_SHARE`: the most ids of a bulk walk whose experts the host shares, 0 for `off`;
+    /// `None` when unset, the family's own.
+    #[must_use]
+    pub fn bulk_share(&self) -> Option<usize> {
+        match self.entry(BULK_SHARE).value {
+            None => None,
+            Some(Value::Word(_)) => Some(0),
+            // At most `BULK_SHARE_MAX`.
+            Some(Value::Count(n)) => Some(n as usize),
+            ref v => panic!("{BULK_SHARE} holds {v:?}, not a count or a word"),
+        }
+    }
+
+    /// `BLOOMERY_RESEAT`: the tokens within which a move of an expert to the card behind a prompt
+    /// call has to pay back, 0 for `off`; `None` when unset, the family's own.
+    #[must_use]
+    pub fn reseat(&self) -> Option<u32> {
+        match self.entry(RESEAT).value {
+            None => None,
+            Some(Value::Word(_)) => Some(0),
+            // At most `RESEAT_MAX`.
+            Some(Value::Count(n)) => Some(n as u32),
+            ref v => panic!("{RESEAT} holds {v:?}, not a count or a word"),
         }
     }
 

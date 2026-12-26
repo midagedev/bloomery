@@ -423,7 +423,8 @@ def render_page(table, real=False):
                 out += ["", "The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own "
                         "card, so `--parallel` above 1 is refused by name while it runs "
                         "(`draft_slots` in `serve_seats/served.rs`). The MTP and lookup drafts keep the "
-                        "slots. It holds for: " + ", ".join(label(row) for row in under) + "."]
+                        "slots, except on a seat built on `serve_seats/hybrid.rs`, where any draft serves one "
+                        "slot (`open_session`). It holds for: " + ", ".join(label(row) for row in under) + "."]
     out += ["", "## What the columns mean", ""]
     for title, owners in groups:
         out.append(f"**{title}**")

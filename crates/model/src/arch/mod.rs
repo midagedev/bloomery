@@ -1289,6 +1289,8 @@ pub(crate) mod synthetic {
         /// IQ2_XXS: blocks of 256 values in 66 bytes; the first dim a multiple of
         /// 256.
         Iq2Xxs,
+        /// IQ3_XXS: blocks of 256 values in 104 bytes; the first dim a multiple of 256.
+        Iq3Xxs,
         /// IQ1_S: blocks of 256 values in 50 bytes; the first dim a multiple of 256.
         Iq1S,
         /// IQ1_M: blocks of 256 values in 56 bytes; the first dim a multiple of 256.
@@ -1357,6 +1359,13 @@ pub(crate) mod synthetic {
                         _ => (22, 82),
                     };
                     (id, n / 256 * block)
+                }
+                Ty::Iq3Xxs => {
+                    assert!(
+                        n.is_multiple_of(256),
+                        "{n} values are not whole IQ3_XXS blocks"
+                    );
+                    (18, n / 256 * 104)
                 }
                 Ty::Iq2Xxs => {
                     assert!(

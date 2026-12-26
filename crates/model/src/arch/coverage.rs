@@ -2459,7 +2459,7 @@ fn check_for(
                         at(t.layer, Need::RoutedFormat(t.ty));
                     }
                 }
-                // The mimo2, solar2, mistral-large4, hy4, ernie55 and glm_loop bodies' rule: the
+                // The mimo2, solar2, mistral-large4, hy4, ernie55, glm_loop and ling33 bodies' rule: the
                 // same — a stack passes when the common card leg runs its type
                 // (`kernels::card_runs`) or the host runs it by a qdot fused
                 // kernel at the stack's row width.
@@ -2469,7 +2469,8 @@ fn check_for(
                     | Program::MistralLarge4Body
                     | Program::Hy4Body
                     | Program::Ernie55Body
-                    | Program::GlmLoopBody,
+                    | Program::GlmLoopBody
+                    | Program::Ling33Body,
                 ) => {
                     if routed_unrun(t, crate::placement::kernels::card_runs) {
                         at(t.layer, Need::RoutedFormat(t.ty));

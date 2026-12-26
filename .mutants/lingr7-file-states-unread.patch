@@ -1,0 +1,16 @@
+# lingr7 mutant file-states-unread
+# clause: a_slot_file_answers_as_the_slot_it_saved (gate_ling33_serve)
+# site: crates/gpu/src/checkpoint/saved.rs: a restore reads the recurrent stores off the file and leaves the card's as the reset did
+# expected red: FAIL: "kept" and the bytes as wanted and "the live slot's values false" of the slot file
+--- a/crates/gpu/src/checkpoint/saved.rs
++++ b/crates/gpu/src/checkpoint/saved.rs
+@@ -1826,7 +1826,8 @@
+                 .as_mut()
+                 .map_or(&mut [][..], PinnedHostBuffer::as_mut_slice);
+             r.to_card_with::<f32>(n, "the recurrent stores' values", stage, |at, chunk| {
+-                write_words(stream, store, at.start, chunk)
++                let _ = (&store, at, chunk);
++                Ok(())
+             })?;
+         }
+         for &(at, _) in &self.points {

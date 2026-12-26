@@ -50,6 +50,8 @@ pub const XSTREAM: &str = "BLOOMERY_XSTREAM";
 pub const ELASTIC: &str = "BLOOMERY_ELASTIC";
 pub const SPLIT_WALK: &str = "BLOOMERY_SPLIT_WALK";
 pub const BULK_PROMPT: &str = "BLOOMERY_BULK_PROMPT";
+pub const BULK_SHARE: &str = "BLOOMERY_BULK_SHARE";
+pub const RESEAT: &str = "BLOOMERY_RESEAT";
 pub const ROUTE_TRACE: &str = "BLOOMERY_ROUTE_TRACE";
 pub const WARM_PROFILE: &str = "BLOOMERY_WARM_PROFILE";
 pub const QWEN38_EXPERTS: &str = "BLOOMERY_QWEN38_EXPERTS";
@@ -142,6 +144,11 @@ pub const PREFILL_GROUP_DEFAULT: u64 = 2;
 /// The most positions `BLOOMERY_PREFILL_BULK` takes: a pass's rows, whose streams and folds the
 /// card holds for the pass.
 pub const PREFILL_BULK_MAX: u64 = 65_536;
+
+/// The largest `BLOOMERY_BULK_SHARE`: the ids of the widest walk.
+pub const BULK_SHARE_MAX: u64 = 16_384;
+/// The largest `BLOOMERY_RESEAT`: past an answer's length a move pays for itself on any difference.
+pub const RESEAT_MAX: u64 = 4_096;
 
 /// `BLOOMERY_PREFILL_BULK` unset: the most positions a pass holds. A pass
 /// borrows its rows for a call, so a load that never sees a long prompt keeps
@@ -315,7 +322,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
             trim: false,
         },
         default: Unset::Is("2"),
-        doc: "V4.1, GLM-5.3, GLM-5.4, MiMo-V2.6-Flash, MiniMax-M3 and Mistral Large 4: the batches a \
+        doc: "V4.1, GLM-5.3, GLM-5.4, Ling 3.3, MiMo-V2.6-Flash, MiniMax-M3 and Mistral Large 4: the batches a \
               prompt group runs layer by layer, each layer-batch's route enqueued ahead of \
               the previous one's host serve; 1 runs each batch alone, the same-binary arm, \
               and both write the same bits. The `load` line prints `group=`. GLM-5.3's plan \
@@ -325,12 +332,13 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               free. MiMo-V2.6-Flash's plan reserves none: every unit of its group, the \
               default's too, comes out of the card's margin and is refused by name past its \
               free bytes. MiniMax-M3's plan reserves the first unit's buffers; a group past 1 \
-              takes its further units out of the card's margin. Mistral Large 4's and GLM-5.4's plans \
+              takes its further units out of the card's margin. Mistral Large 4's, GLM-5.4's and Ling 3.3's plans \
               reserve the units, records and lists of the group asked, and a group past that \
               reserve is refused by name. GLM-5.4's unset group is 8, the walk of its bulk \
               prompt; where that is off (`BLOOMERY_BULK_PROMPT`, `BLOOMERY_RESIDENCY`, or a plan \
               whose card experts cannot lend it room) it is 1, and 2 under `BLOOMERY_XSTREAM=split`. \
-              GLM-5.3, MiMo-V2.6-Flash, MiniMax-M3, Mistral Large 4 and GLM-5.4 change it \
+              Ling 3.3's is 32 by the same rule, past what the lever takes. \
+              GLM-5.3, MiMo-V2.6-Flash, MiniMax-M3, Mistral Large 4, GLM-5.4 and Ling 3.3 change it \
               between calls through `set_prefill_group`; V4.1 fixes it at load, so the row's \
               phase is `load` until every family carries a setter.",
         site: Site::Parsed {
@@ -1560,9 +1568,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              else; the Inkling 2 seat's mixed load and a Mistral 5 placed load \
              (`generate_mistral5 --placed` and the Mistral 5 seat of `bloomery-serve`): `admit` with a \
              residency and the prompt pass (their passes stream no ring, `split` refused by name), `off` \
-             otherwise; the GLM-5.4 seat: `off`",
+             otherwise; the GLM-5.4 and Ling 3.3 seats: `off`",
         ),
-        doc: "Qwen3.8, Muse Spark, MiniMax-M3.1, Mistral Large 4, GLM-5.4, Hy4-flash, ERNIE 5.5, \
+        doc: "Qwen3.8, Muse Spark, MiniMax-M3.1, Mistral Large 4, GLM-5.4, Ling 3.3, Hy4-flash, ERNIE 5.5, \
               Inkling 2 and Mistral 5 prompt calls fed by ubatches or passes under adaptive residency \
               (`BLOOMERY_RESIDENCY=mid-…`): what each card layer's walk moves before its card \
               route. `admit` moves the residency's pool toward the ubatch's hottest host experts \
@@ -1582,7 +1590,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               Unset is `split` under `--place a` with a residency (`admit` when the card has no \
               room for the ring or it cannot hold the stack layout, the load line saying so), \
               `admit` under `--place bp` (the ring serves no expert tier), `off` everywhere else, and \
-              on GLM-5.4, where the room of `split`'s ring holds card experts a step reads; \
+              on GLM-5.4 and Ling 3.3, where the room of `split`'s ring holds card experts a step reads; \
               `admit` and `split` are refused by name beside `BLOOMERY_RESIDENCY=off` and on a \
               qwen3moe or qwen35moe file, `split` on a Qwen3.8 load with an expert tier. The load \
               line prints `xstream=`, every streamed layer an `xstream` record, every call \
@@ -1682,7 +1690,58 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               residency's tail slots and given back behind the call (`host::bulk_layers`), and \
               the host sums none. A shorter walk runs under `BLOOMERY_XSTREAM`. Unset is off \
               there with no residency machine, too few card experts to lend, experts paged on the \
-              drive or no memory for its buffers; `on` is then refused by name.",
+              drive or no memory for its buffers; `on` is then refused by name. Ling 3.3 (the \
+              ling33 seat) runs the same rule on walks of 700 ids and more, or 1,300 beside `split`.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: BULK_SHARE,
+        class: Class::A,
+        kind: Kind::CountOr {
+            min: 1,
+            max: BULK_SHARE_MAX,
+            word: "off",
+        },
+        default: Unset::Means("`6144` on Ling 3.3, no share elsewhere"),
+        doc: "Up to how many ids a walk of whole layers (`BLOOMERY_BULK_PROMPT`) shares each layer's \
+              experts with the host (`host::bulk_share`), on Ling 3.3: the layer's own picks send the \
+              experts many rows use over the link and leave the ones few use to the host, which sums them \
+              under the copies, and an expert no row uses is not copied. A longer walk copies whole \
+              layers, a layer ahead of the card, as every walk does under `off`, the same-binary arm. A \
+              number past the default takes host memory for its rows that the plan does not count. \
+              Refused by name: a number under the fewest ids the family shares a walk of (256), and any on a \
+              family that prices no such split.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: RESEAT,
+        class: Class::A,
+        kind: Kind::CountOr {
+            min: 1,
+            max: RESEAT_MAX,
+            word: "off",
+        },
+        default: Unset::Means(
+            "32 on Ling 3.3 under a residency; `off` on GLM-5.4; on V4.1 the pick behind a bulk pass \
+             by the most used, whatever a move costs",
+        ),
+        doc: "Which routed experts the card holds behind a prompt call that begins a sequence \
+              (`runtime::reseat`, `host::reseat`): the experts of each layer are ranked by how many of \
+              the call's last 2,048 rows routed to them, half and half with what the decode before the \
+              sequence used where there was one, and one off the card takes a seat where the difference \
+              pays its copy back within so many tokens. A copy costs what the host spends on 4.5 picks, \
+              so 32 moves an expert that is ahead by 14 % of the rows or more, 64 by 7 %. No page is \
+              read in for a move: a card expert the host does not hold keeps its seat. `off` leaves the \
+              card as the prompt found it, the same-binary arm. A call that goes on with a decoded \
+              sequence makes no pick. V4.1 picks behind a bulk pass alone \
+              (`BLOOMERY_PREFILL_BULK`), a number there makes that pick this one. Refused by name \
+              set to a number with `BLOOMERY_RESIDENCY=off`.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,
@@ -1745,7 +1804,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
             "the load's own default: the Qwen3.8 server 8,192 positions, or none where the \
              context is no more, and the same on an Inkling 2 server's mixed load under the \
              residency machine (any other Inkling 2 load the whole context) and on a GLM-5.4 \
-             server's; `generate_qwen3moe` the whole context, the spread and every other plan term at \
+             or Ling 3.3 server's; `generate_qwen3moe` the whole context, the spread and every other plan term at \
              `ctx_max`",
         ),
         doc: "Placement (Qwen3.8, `generate_qwen3moe`, `bloomery-serve-qwen38` and \
@@ -1763,7 +1822,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               it, a family that declares its rooms (`KvBytes::rooms`): the plan of any other load refuses a set count by name \
               (`KvUnroomed`), as every other family's binary and file refuses the lever, `off` \
               too. A floor above the context of a plan made under it is refused by name, and \
-              nothing clamps it. On a GLM-5.4 server a set context the card could not reach \
+              nothing clamps it. On a GLM-5.4 or Ling 3.3 server a set context the card could not reach \
               from the floor as a chat grows is planned whole, as `off` plans it, and the start says so. A sequence that grows past the floor's bytes with a \
               residency machine running (`BLOOMERY_RESIDENCY`) frees card bytes: the machine \
               releases the same top slots of every layer's expert stacks, the fewest that cover \
@@ -1785,7 +1844,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         default: Unset::Means(
             "the load's own default: the Qwen3.8 server spill, `generate_qwen3moe` and GLM-5.4's tools \
              off, the card's own memory; a family whose stores are not rooms reads it unset, and the \
-             GLM-5.4 server refuses it by name",
+             GLM-5.4 and Ling 3.3 servers refuse it by name",
         ),
         doc: "Qwen3.8's K/V planes' backing (`generate_qwen3moe`, `bloomery-serve-qwen38` and \
               `bloomery-serve --model qwen38`): where a selecting store's room backs \
@@ -2404,24 +2463,30 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              the other families and in a binary that does not act on the lever",
         ),
         doc: "Routed MoE decode on a load that keeps a hot subset of experts on the card \
-              (DeepSeek V4.1's step and pair rows today): a bias toward the experts that are on \
+              (DeepSeek V4.1's step and pair rows; the decode rows of the bodies on the common \
+              routed block that take it, GLM-5.4's and Ling 3.3's): a bias toward the experts that are on \
               the stage card at that moment. Takes a single decimal λ (0 to 100, at most 3 places) \
               or a linear per-layer ramp `lo:hi` (e.g. `0.15:0.70`, interpolated from the first \
               routed layer at `lo` to the last at `hi`). The rule, per routed layer and decode step: the \
               router's selection value of expert `e` is `score[e] + (file_bias[e] + λ_l · r[e])`, \
               `r[e] = 1` when the layer's stage-card slot map holds `e` in a card slot and 0 \
               otherwise (an expert on a tier card or on the host is 0), and the top-k is taken \
-              over those values with the router's own tie rule. The bonus steers the choice \
+              over those values with the router's own tie rule. A router that keeps the best groups \
+              of experts first (Ling 3.3's) chooses the groups by the file's bias alone, and the bonus \
+              enters the choice within them: at one KL that moves more picks to the card than a bonus \
+              the groups see. The bonus steers the choice \
               only: the picked experts' gate weights are computed from their unbiased scores, \
               renormalized over the picked set, exactly as the model's rule does without it. \
               The bonus is on the selection value (score plus bias), not on the logit; V4.1's \
               score is √softplus, a non-negative number near 0 to a few, so λ of 1 outweighs most \
               of the spread. The map is read on the device each step, so a residency flip \
               (`BLOOMERY_RESIDENCY`) is seen by the next step's router, in a captured graph too. \
-              One launch a routed layer a step (n_expert f32 written), on the step and pair \
+              One launch a routed layer a step (n_expert f32 written) on V4.1, one a step for all \
+              its layers on the common routed block; on the step, the pair and a draft's verify \
               rows only: the prompt pass, `BLOOMERY_PREFILL=steps` feeds excepted (those are \
-              decode steps and take the bonus), keeps the file's bias. Set, it is refused by name beside \
-              `BLOOMERY_DRAFT` and a draft's verify (its rows would pick without the bonus) and \
+              decode steps and take the bonus), keeps the file's bias. Set, it runs beside \
+              `BLOOMERY_DRAFT` too: a verify row picks as the step at its position does, so the text is \
+              the biased model's whatever the draft proposes. It is refused by name \
               on a router that selects by probability alone (a softmax entry, which has no selection bias: \
               Mistral-Large-4's; ERNIE 5.5's split sigmoid router takes the bias in place). \
               Unset, a V4.1 load takes 0.3 (0.1 beside an expert tier card, the ramp 0.15:0.70 on a \

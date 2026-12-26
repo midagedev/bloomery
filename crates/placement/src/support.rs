@@ -83,6 +83,7 @@ pub const fn backends(p: Program) -> &'static [Backend] {
         | Program::ErgoBody
         | Program::Mistral5Body
         | Program::GlmLoopBody
+        | Program::Ling33Body
         | Program::GlimmerBody => &[Backend::Cuda],
     }
 }
@@ -263,7 +264,7 @@ impl Owner {
             }
             Owner::Ctx => r"\bchoose_ctx\w*\(|\bfit_at\(",
             Owner::CtxFloor => {
-                r"\bfit_rooms\(|\bresolve_kv\(|\bfrom_levers_with\(|\bKvDefault::SERVER\b|\bKvDefault::of\("
+                r"\bfit_rooms\(|\bTierRooms for\b|\bresolve_kv\(|\bfrom_levers_with\(|\bKvDefault::SERVER\b|\bKvDefault::of\("
             }
             Owner::Tools => {
                 r"\bToolFormat::|\bchat_of\(|\bchat_from_template\(|ChatSurface::read\("
@@ -1130,6 +1131,7 @@ pub const ROWS: &[Row] = &[
         "crates/model/src/arch/glm_loop/",
         "crates/app/src/arch/glmloop/",
         "crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs",
+        "crates/gpu-gates/src/bin/shared/serve_seats/prompted.rs",
         "crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs",
     ], {
         host: at("crates/gpu-glmloop/src/body.rs", "HostResidency"),
@@ -1144,7 +1146,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: waived("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)", "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; draft_lookup is not built"),
         parallel: waived("one sequence: the looped layers' rings hold the end of one, so --parallel above 1 is refused by name", "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; parallel is not built"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
-        ctx_floor: at("crates/gpu-glmloop/src/rooms.rs", "fit_rooms("),
+        ctx_floor: at("crates/gpu-glmloop/src/rooms.rs", "TierRooms for"),
         tools: at("crates/model/src/arch/glm_loop/spec.rs", "chat_of("),
         images: waived("the checkpoint's vision tower is not read", "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; images is not built"),
         prompt_cache: waived(HYBRID_NO_CACHE, "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; prompt_cache is not built"),
@@ -1152,8 +1154,41 @@ pub const ROWS: &[Row] = &[
         cache_file: waived(NO_CACHE_FILE, "lead", "2026-12-25", "0.4.16 ships the family on one card with one slot; cache_file is not built"),
         kv_share: na(ONE_SLOT_NO_SHARE),
         draft_sampled: na(NO_DRAFT),
-        giveback: at("crates/gpu-gates/src/bin/shared/serve_seats/glmloop.rs", ".set_kv_giveback(mode)"),
+        giveback: at("crates/gpu-gates/src/bin/shared/serve_seats/glmloop.rs", "prompted::set_kv_giveback("),
         cut: at("crates/app/src/arch/glmloop/mod.rs", "cut_checkpointed("),
+    }),
+    row!(Ling33Body, Cuda, "--model ling33", ["Ling 3.3 Flash"], [
+        "crates/gpu-ling33/",
+        "crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs",
+        "crates/model/src/arch/ling33/",
+        "crates/app/src/arch/ling33/",
+        "crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs",
+        "crates/gpu-gates/src/bin/shared/serve_seats/prompted.rs",
+        "crates/gpu-gates/src/bin/shared/serve_seats/spark_draft.rs",
+        "crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs",
+    ], {
+        host: at("crates/gpu-ling33/src/body.rs", "HostResidency"),
+        nvme: at("crates/gpu-ling33/src/body.rs", "hosted_hybrid_cols("),
+        node: waived("no LegFamily: the tier card and the Spark node do not serve its experts", "lead", "2026-12-26", "0.4.17 ships the family on one card and system memory; the Spark leg is planned next"),
+        xstream: at("crates/gpu-ling33/src/bulk.rs", "XStreamBody"),
+        residency: at("crates/gpu-ling33/src/body.rs", "residency: Residency"),
+        prompt_stream: at("crates/gpu-ling33/src/bulk.rs", "StreamFacts"),
+        checkpoint: at("crates/gpu-ling33/src/seq.rs", "Checkpoints"),
+        draft_mtp: na("the file carries no next-token layer"),
+        draft_block: at("crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs", "DraftWord::Dspark"),
+        draft_lookup: at("crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs", "DraftWord::Lookup"),
+        parallel: at("crates/app/src/arch/ling33/mod.rs", "type Sequences = ResidentSequences"),
+        ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
+        ctx_floor: at("crates/gpu-ling33/src/rooms.rs", "TierRooms for"),
+        tools: at("crates/model/src/arch/ling33/spec.rs", "chat_of("),
+        images: waived("the checkpoint's vision tower is not read", "lead", "2026-12-26", "0.4.17 serves text; an image is refused by name and the vision tower is planned next"),
+        prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs", "takes_cache_ram("),
+        slot_file: at("crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs", "fn save_state(&mut self, out: &mut dyn Write)"),
+        cache_file: at("crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs", "fn read_saved("),
+        kv_share: waived(NO_SHARE, "lead", "2026-12-26", "0.4.17 steps up to four slots together; each slot reads its own prompt"),
+        draft_sampled: at("crates/gpu-gates/src/bin/shared/serve_seats/spark_draft.rs", "fn drafts_sampled(&self) -> bool"),
+        giveback: at("crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs", "prompted::set_kv_giveback("),
+        cut: at("crates/app/src/arch/ling33/mod.rs", "cut_checkpointed("),
     }),
     row!(Mistral5Body, Cuda, "--model mistral5", ["NemoChonk-Flash 422B", "Mistral 5 Nano", "Mistral 5 Flash"], [
         "crates/gpu-mistral5/",

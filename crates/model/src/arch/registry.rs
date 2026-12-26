@@ -575,8 +575,8 @@ pub static ROWS: &[ArchRow] = &[
         arch: Some(Arch::Ling33),
         names: &[gguf::arch::bailingmoe3::ARCH],
         read: Some(ling33::spec::read),
-        draft: None,
-        coverage: None,
+        draft: Some(draft::ling33_usable),
+        coverage: Some(ling33::spec::AVAILABLE),
         fixture: Some(Fixture::Cut(CutRow { family: "ling33" })),
     },
 ];
@@ -1058,6 +1058,7 @@ mod tests {
     /// and no draft rule, and an architecture the rows do not name has no reader row.
     // PIN(2026-11-16): the qwen35 body's row gained the in-file rule, so its canonical name joins
     // the list.
+    // PIN(2026-12-26): "bailingmoe3" joins with its DSpark draft's rule.
     #[test]
     fn the_draft_rules_are_the_old_tables_keys() {
         let with: Vec<&str> = ROWS
@@ -1065,7 +1066,10 @@ mod tests {
             .filter(|r| r.draft.is_some())
             .map(|r| r.canonical())
             .collect();
-        assert_eq!(with, ["qwen4exp", "qwen35moe", "qwen35", "mimo2"]);
+        assert_eq!(
+            with,
+            ["qwen4exp", "qwen35moe", "qwen35", "mimo2", "bailingmoe3"]
+        );
         assert!(row_of("llama").is_some_and(|r| r.read.is_some() && r.draft.is_none()));
         assert!(row_of("llama4").is_none());
         assert!(row_of("deepseek2").is_some_and(|r| r.read.is_none()));

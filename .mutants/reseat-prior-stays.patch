@@ -1,0 +1,10 @@
+--- a/crates/runtime/src/swaprule.rs
++++ b/crates/runtime/src/swaprule.rs
+@@ -1955,7 +1955,6 @@
+     /// that hold rows weigh the same. A rule that never decays has no such
+     /// number and keeps none.
+     pub fn keep_prior(&mut self) {
+-        self.prior.clear();
+         let settled = self.params.every as f64 / (1.0 - self.params.decay);
+         let held = (0..self.live.len()).filter(|&s| self.holds_rows(s));
+         let held: Vec<usize> = held.collect();

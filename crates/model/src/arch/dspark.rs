@@ -34,7 +34,7 @@ use crate::placement::{CardFormat, PlacementError};
 const IK_SQRT_SOFTPLUS: u64 = 4;
 
 /// The id of the mask token the draft fills a block's unknown positions with.
-const MASK_TOKEN: &str = "tokenizer.ggml.mask_token_id";
+pub const MASK_TOKEN: &str = "tokenizer.ggml.mask_token_id";
 
 /// The hyperparameters of the draft file.
 #[derive(Clone, Debug, PartialEq)]
@@ -1030,7 +1030,7 @@ pub(super) fn mask_token(split: &Split) -> Result<u32, PlacementError> {
 }
 
 /// `markov_w1`'s row length: the Markov correction's rank, which no key states.
-fn markov_rank(split: &Split) -> Result<usize, PlacementError> {
+pub(super) fn markov_rank(split: &Split) -> Result<usize, PlacementError> {
     let name = names::markov_w1();
     let (_, t) = split.find(&name).ok_or_else(|| PlacementError::Tensor {
         name: name.clone(),

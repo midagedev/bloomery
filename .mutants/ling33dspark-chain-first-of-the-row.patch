@@ -1,0 +1,12 @@
+# cargo test -p bloomery-gpu --lib host::step: the test of the chains goes red (row 1's column 0 is numbered as the first row's second)
+--- a/crates/gpu/src/host/step.rs
++++ b/crates/gpu/src/host/step.rs
+@@ -631,7 +631,7 @@
+     /// [`Tally`] numbers its rows by.
+     fn first_of(self, row: usize) -> usize {
+         match self {
+-            Chain::Units(a, _) => a * row,
++            Chain::Units(_, _) => row,
+             _ => row,
+         }
+     }

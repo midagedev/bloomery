@@ -23,7 +23,8 @@
 //! readback turns a fault any launch of the pass raised into
 //! [`GpuError::Fault`], as [`crate::head::Head`] does for the target. The
 //! probabilities of a proposal ([`Head::enqueue_p`]) are one launch of their
-//! own, enqueued only for a caller that asks.
+//! own, enqueued only for a caller that asks; a confidence head read on the
+//! host ([`MarkovConf::Host`], Ling 3.3's) gives them with no launch.
 //!
 //! # The recurrent Markov loop
 //!
@@ -126,6 +127,8 @@ use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, launch_cont
 use cuda_host::cuda_module;
 use std::sync::Arc;
 
+use model::embed::EmbedTable;
+use runtime::dspark::confidence::ConfidenceHead;
 use runtime::dspark::{BaseHead, DraftVocab, HeadKind, RnnCap, RnnOut, RnnRow, RnnStart};
 use runtime::selector::{Lattice, SelectorError, walk_p};
 
@@ -459,9 +462,19 @@ pub struct MarkovTail {
     /// A reduced head's draft-to-target map on the card, `n_head` words: the
     /// Markov loop's rows after the first index `markov_w1` with it.
     pub to_target: Option<DeviceBuffer<u32>>,
-    /// The confidence head's projection (hidden plus rank) and bias. Carried
-    /// with the weights; no launch reads it.
-    pub conf: Option<(DeviceTensor<f32>, f32)>,
+    /// The file's confidence head.
+    pub conf: Option<MarkovConf>,
+}
+
+/// A Markov draft's confidence head.
+pub enum MarkovConf {
+    /// The projection (hidden plus rank) and its bias, carried with the weights:
+    /// nothing reads them, and a proposal's probabilities are the logits' softmax.
+    Carried(DeviceTensor<f32>, f32),
+    /// Read on the host ([`Head::tokens_conf`]): a proposal's probabilities are this
+    /// head's, and no launch is made for them. The previous ids' rows are read from the
+    /// file's `markov_w1` where it is mapped, a few a proposal.
+    Host(ConfidenceHead, EmbedTable),
 }
 
 impl HeadTail {
@@ -1106,6 +1119,8 @@ pub struct Head {
     /// Reusable pinned host readback buffers for `tok` and `probs`.
     tok_read: std::sync::Mutex<crate::tensor::PinnedRead<u32>>,
     probs_read: std::sync::Mutex<crate::tensor::PinnedRead<u32>>,
+    /// The normed rows' readback, for a confidence head read on the host.
+    normed_read: Option<std::sync::Mutex<crate::tensor::PinnedRead<f32>>>,
     /// That launch's ticket count: one word, zero between launches.
     done: DeviceBuffer<u32>,
     /// The stand-in for the row map the probabilities' argmax takes none of.
@@ -1381,6 +1396,27 @@ impl Head {
                 .collect::<Result<Vec<_>, _>>()?,
             HeadSource::Target(_) | HeadSource::Own(_) | HeadSource::Own4(_) => Vec::new(),
         };
+        let normed_read = match &w.tail {
+            HeadTail::Markov(MarkovTail {
+                conf: Some(MarkovConf::Host(c, table)),
+                markov_w1,
+                ..
+            }) => {
+                let of = (c.hidden(), table.n_vocab());
+                if of != (hidden, markov_w1.rows()) {
+                    return Err(refuse(format!(
+                        "a confidence head over rows of {} and {} previous ids; the head's rows hold \
+                         {hidden} values and markov_w1 {} ids",
+                        of.0,
+                        of.1,
+                        markov_w1.rows()
+                    )));
+                }
+                let read = crate::tensor::PinnedRead::new(gpu.context(), rows * hidden)?;
+                Some(std::sync::Mutex::new(read))
+            }
+            _ => None,
+        };
         let ctx = match &w.tail {
             HeadTail::MarkovRnn(t) if t.row.ctx => Some(DeviceBuffer::zeroed(s, hidden)?),
             _ => None,
@@ -1431,6 +1467,7 @@ impl Head {
                 gpu.context(),
                 2 * rows + 2,
             )?),
+            normed_read,
             done: DeviceBuffer::zeroed(s, 1)?,
             no_map: DeviceBuffer::zeroed(s, 1)?,
             hidden,
@@ -1564,7 +1601,9 @@ impl Head {
                 out.push(tensor(&t.markov_w1));
                 out.push(tensor(&t.markov_w2));
                 out.extend(t.to_target.iter().map(|m| m.num_bytes() as u64));
-                out.extend(t.conf.iter().map(|(c, _)| c.buf().num_bytes() as u64));
+                if let Some(MarkovConf::Carried(c, _)) = &t.conf {
+                    out.push(c.buf().num_bytes() as u64);
+                }
             }
             HeadTail::Selector(t) => out.extend(Selector::weight_buffers(t)),
             HeadTail::MarkovRnn(t) => out.extend(t.weight_buffers()),
@@ -2257,6 +2296,50 @@ impl Head {
             })
             .collect::<Result<_, _>>()?;
         Ok((ids, conf))
+    }
+
+    /// Whether a proposal's probabilities are a confidence head's read on the host
+    /// ([`Head::tokens_conf`]), not [`Head::enqueue_p`]'s softmax.
+    #[must_use]
+    pub fn conf_on_host(&self) -> bool {
+        self.normed_read.is_some()
+    }
+
+    /// The ids of a Markov block of `m` rows ([`Head::tokens`]) and each one's confidence, the file's
+    /// head over the row's normed values and the id before it, `last` before the first
+    /// ([`ConfidenceHead::of`]). Both copies behind one wait. A value that is not finite is refused by
+    /// name. Blocking.
+    pub fn tokens_conf(
+        &self,
+        stream: &CudaStream,
+        m: usize,
+        last: u32,
+    ) -> Result<(Vec<u32>, Vec<f32>), GpuError> {
+        self.check(m)?;
+        let (HeadTail::Markov(t), Some(read)) = (&self.w.tail, &self.normed_read) else {
+            return Err(GpuError::state(
+                WHAT,
+                "a Markov head with a confidence head read on the host",
+            ));
+        };
+        let Some(MarkovConf::Host(conf, table)) = &t.conf else {
+            return Err(GpuError::state(WHAT, "a confidence head on the host"));
+        };
+        let mut read = read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        read.start(stream, &self.normed)?;
+        let ids = self.tokens(stream, m)?;
+        let prev: Vec<u32> = std::iter::once(last)
+            .chain(ids.iter().copied())
+            .take(m)
+            .collect();
+        let mut before = vec![0.0; m * conf.rank()];
+        table.rows_into(&prev, &mut before)?;
+        let p = conf
+            .of(&read.landed()?[..m * self.hidden], &before)
+            .map_err(|e| GpuError::shape(WHAT, e.to_string()))?;
+        Ok((ids, p))
     }
 
     /// The scaled low rows of the last correction loop of `m` rows, `rank` values a row, for a gate.

@@ -61,7 +61,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bloomery_gpu::GpuError;
-use bloomery_gpu::checkpoint::bytes::Fail;
+use bloomery_gpu::checkpoint::bytes::{Fail, Take};
 use bloomery_gpu::checkpoint::saved::{Pending as Saving, SeqView};
 use bloomery_gpu::checkpoint::staging::NoRoom;
 use bloomery_gpu::model::{SlotRows, slots_a_pass};
@@ -1783,6 +1783,8 @@ enum Cmd {
         end: usize,
         marks: Vec<usize>,
     },
+    /// The next prompt call's marks ([`Seat::marks`]).
+    Marks(Vec<usize>),
     /// The sequence state, as a value.
     Save,
     SaveSize,
@@ -2180,6 +2182,14 @@ pub trait Seat: 'static {
     /// Where to cut a prompt call of `first .. end` (from where the model
     /// stands) so the `marks` stay keepable (`serve::Engine::prefill_splits`).
     fn splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize>;
+    /// Whether the seat's prompt calls are told their marks ([`Seat::marks`]), read once at the load. The
+    /// default is no: the seat keeps a mark by a cut ([`Seat::splits`]) or keeps every position.
+    fn takes_marks(&self) -> bool {
+        false
+    }
+    /// The next prompt call's marks (`serve::Engine::prefill_marked`): where it opens a message, absolute
+    /// positions, ascending. Told before every such call of a seat that takes them, with none too.
+    fn marks(&mut self, _marks: &[usize]) {}
     /// The sequence state as a value the server's prompt cache holds. A
     /// refusal by name — a `bloomery_gpu::GpuError` of kind `State` (the
     /// model does not hold what the call needs) or `Shape` (a call or a
@@ -2334,6 +2344,8 @@ pub struct SeatEngine {
     /// Whether the opened seat has a K/V give-back at all ([`Seat::gave_back_bytes`] is `Some`):
     /// a seat with none answers every read `None` and is never asked.
     has_giveback: bool,
+    /// The seat's prompt calls are told their marks ([`Seat::takes_marks`]).
+    takes_marks: bool,
 }
 
 /// The handle's side of the engine thread: its channels and the logits buffer
@@ -2391,7 +2403,7 @@ impl SeatEngine {
                     Option<String>,
                     Option<NonZeroUsize>,
                     EngineProps,
-                    bool,
+                    (bool, bool),
                 ),
                 String,
             >,
@@ -2423,7 +2435,7 @@ impl SeatEngine {
                         g.media_refusal(),
                         g.prompt_quantum(),
                         g.props(props),
-                        g.gave_back_bytes().is_some(),
+                        (g.gave_back_bytes().is_some(), g.takes_marks()),
                     )))
                     .is_err()
                 {
@@ -2622,9 +2634,9 @@ impl SeatEngine {
                     }
                 }
             })?;
-        let (ctx_max, rows, slots, drafts, (media, refusal), quantum, props, counts, has_giveback) =
+        let (ctx_max, rows, slots, drafts, (media, refusal), quantum, props, counts, more) =
             match loaded.recv() {
-                Ok(Ok((c, rows, n, d, ds, sa, st, counts, m, why, q, props, has_giveback))) => (
+                Ok(Ok((c, rows, n, d, ds, sa, st, counts, m, why, q, props, more))) => (
                     c.min(defined),
                     rows,
                     n,
@@ -2633,13 +2645,14 @@ impl SeatEngine {
                     q,
                     props,
                     counts,
-                    has_giveback,
+                    more,
                 ),
                 Ok(Err(e)) => return Err(e.into()),
                 Err(mpsc::RecvError) => {
                     return Err("the engine thread ended during the load".into());
                 }
             };
+        let (has_giveback, takes_marks) = more;
         // The seat counts its rounds and serves several slots: its `slots round` and `slot call`
         // records print from now on.
         if counts {
@@ -2670,7 +2683,16 @@ impl SeatEngine {
             note: S::note,
             reply: None,
             has_giveback,
+            takes_marks,
         })
+    }
+
+    /// The marks of the prompt call that follows, where the seat takes them.
+    fn tell_marks(&mut self, marks: &[usize]) -> Result<(), EngineError> {
+        if !self.takes_marks {
+            return Ok(());
+        }
+        self.link.call(Cmd::Marks(marks.to_vec())).map(|_| ())
     }
 
     /// The sequences the engine serves at once, the opened seat's answer
@@ -3340,6 +3362,10 @@ fn serve_cmd<S: Seat>(
             let arg = prefill_row(g, &ids, logits.as_deref_mut(), n_vocab, S::prefill_next);
             return (arg, logits);
         }
+        Cmd::Marks(marks) => {
+            g.marks(&marks);
+            Ok(0)
+        }
         Cmd::Reset => g
             .reset()
             .map(|()| 0)
@@ -3825,6 +3851,29 @@ pub struct Cached<S, D> {
 /// [`Seat::read_saved`] reads.
 pub type PutBytes<S, D> = fn(&S, &D, &mut dyn Write) -> Result<u64, StateError>;
 
+impl<S: SeqView> Cached<S, ()> {
+    /// A cache file entry's bytes as a state of `n_tokens` positions, `take` the body's reader of them
+    /// and `put` its byte form: refused by name where `take` refuses them, for bytes that run on past
+    /// the state or end short, and for a state of other positions than the entry's.
+    pub fn read_entry(
+        mut bytes: &[u8],
+        n_tokens: usize,
+        take: impl FnOnce(&mut Take<'_>) -> Result<S, Fail>,
+        put: PutBytes<S, ()>,
+    ) -> Result<Arc<dyn Saved>, StateError> {
+        let mut r = Take::new(&mut bytes);
+        let seq = take(&mut r).map_err(byte_failure)?;
+        r.end().map_err(byte_failure)?;
+        if seq.positions() as usize != n_tokens {
+            return Err(StateError::Format(format!(
+                "the state holds {} positions; the entry says {n_tokens}",
+                seq.positions()
+            )));
+        }
+        Ok(Arc::new(Cached::landed(seq, ()).with_put(put)))
+    }
+}
+
 impl<S: SeqView, D: Send + Sync + 'static> Cached<S, D> {
     /// A state taken on the request path: landed already.
     pub fn landed(body: S, draft: D) -> Cached<S, D> {
@@ -4189,6 +4238,21 @@ impl Engine for SeatEngine {
             .map(|_| ())
     }
 
+    /// [`Engine::prefill`] or [`Engine::prefill_media`], the seat told the marks first where it takes them
+    /// ([`Seat::takes_marks`]).
+    fn prefill_marked(
+        &mut self,
+        ids: &[u32],
+        media: &[MediaFeed],
+        marks: &[usize],
+    ) -> Result<(), EngineError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.tell_marks(marks)?;
+        self.prefill_media(ids, media)
+    }
+
     fn next(&mut self, last: u32, logits_out: Option<&mut [f32]>) -> Result<u32, EngineError> {
         self.link.next(last, logits_out)
     }
@@ -4223,6 +4287,7 @@ impl Engine for SeatEngine {
             return Err(EngineError("prefill_next of no ids".to_owned()));
         };
         if media.is_empty() {
+            self.tell_marks(marks)?;
             return self.link.prefill_next(ids, logits_out);
         }
         self.prefill_marked(run, media, marks)?;

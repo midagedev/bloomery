@@ -47,7 +47,7 @@
 //!
 //! Two loads, of the third file and of the fourth (a gate and an up of two types), hold half of the
 //! experts on the card under the residency a server runs ([`RESIDENT`]) and take a prompt and
-//! [`HIST_STEPS`] greedy steps each ([`residency`]): the boundaries end in order, flips land, every
+//! [`HIST_STEPS`](crate::walk_clauses::HIST_STEPS) greedy steps each ([`residency`]): the boundaries end in order, flips land, every
 //! expert they left on the card holds the file's bytes, and the history repeats bit for bit from the
 //! seed the reset restores. FAIL-first: a load that does not tell the tally of the loop's visits is
 //! refused at its first step (`noted twice`); a copy job that names the neighbour expert is red in
@@ -79,6 +79,17 @@
 //! A prompt under the least length reads the units' own bits on
 //! that load, copies nothing, and reads them again after a bulk one.
 //!
+//! The same walk with its experts shared with the host ([`bulk_share`]), which this family's server does not
+//! do: a loop layer's second visit splits it anew over the places the first left. FAIL-first: the host's sums
+//! left out, an expert summed on both sides, an expert on neither, and a unit's sums taken for another's.
+//!
+//! Behind a prompt the card holds the experts its last rows call for ([`reseats`], `BLOOMERY_RESEAT`): on a
+//! load whose host experts ran in units, and on one that holds seven eighths of them and lends their slots to
+//! a bulk walk, no host expert is left whose lead over a card expert, counted off the units' own taps, pays
+//! its copy; a prompt fed in two calls counts the rows of both; every expert that took a seat holds the
+//! file's bytes; a call behind decoded ids moves none, and one that begins the next sequence weighs them.
+//! FAIL-first: a tail that keeps a call's own rows alone, and a pick that does not wait for the lent slots.
+//!
 //! A list is a cut of a ranking, so two arithmetics part at its edge: the reference states the score
 //! gap its cut fell in, and a position whose gap is under [`CLEAR_GAP`] is held to a count of moved
 //! rows ([`Bands::swaps`]) instead of the exact list. A gap of zero is a tie the reference itself broke
@@ -97,32 +108,31 @@ mod gate_card;
 )]
 #[path = "shared/residency_clauses.rs"]
 mod residency_clauses;
+#[path = "shared/walk_clauses.rs"]
+mod walk_clauses;
 
 mod gate {
     use crate::gate_card;
-    use crate::residency_clauses::{
-        c1_clause, c7_clause, layer_seeds, passes_clause, seeds, transform_check, transform_verdict,
+    use crate::walk_clauses::{
+        BULK_SLACK, BulkCase, Held, ShareCase, WalkBody, arm_bulk, bulk_prompt, bulk_share,
+        collected, groups_are_units, miscounted, reseats, resident, streams, unit_widths,
+        units_of_any_width,
     };
     use bloomery_gpu::checkpoint::prompt_marked;
-    use bloomery_gpu::host::PassKind;
-    use bloomery_gpu::host::bulk::LoanStep;
     use bloomery_gpu::host::bulk_layers::Seats;
-    use bloomery_gpu::host::served::{TierBody, prompt_pass};
-    use bloomery_gpu::host::swap::{PassReport, Residency};
-    use bloomery_gpu::host::xstream::{Costs, XLayer, XMode};
+    use bloomery_gpu::host::served::TierBody;
+    use bloomery_gpu::host::swap::Residency;
     use bloomery_gpu::hybrid::Slot;
-    use bloomery_gpu::imatrix::Collector;
     use bloomery_gpu::model::StepMode;
-    use bloomery_gpu::{GpuError, GpuModel};
+    use bloomery_gpu::{Gpu, GpuError, GpuModel};
     use bloomery_gpu_gates::generate::stage_pages;
-    use bloomery_gpu_gates::imatrix_walk;
     use bloomery_gpu_gates::prompts::{GreedyRow, compare_forced};
     use bloomery_gpu_gates::rel::rel;
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
     use bloomery_gpu_gates::{GateError, RefManifest, bits_equal, checks_failed, verdict};
-    use bloomery_gpu_glmloop::prefill::{T_MAX, prompt as feed, prompt_call, set_prefill_group};
+    use bloomery_gpu_glmloop::prefill::{T_MAX, prompt as feed, set_prefill_group};
     use bloomery_gpu_glmloop::rings::CHECKPOINT_TAIL;
-    use bloomery_gpu_glmloop::{Body, BulkArm, GATED_FROM, StepTaps, collect, plan_short};
+    use bloomery_gpu_glmloop::{Body, GATED_FROM, PromptBody, StepTaps, collect, plan_short};
     use bloomery_levers::{HostCfg, KvHost};
     use gguf::Split;
     use model::arch::glm_loop::hparams::{ARCH, ARCH_LLAMA_CPP};
@@ -133,7 +143,7 @@ mod gate {
     use models::{Mixer, Selector, Visit};
     use refset::arch::glm_loop::fixture::{LONG, MID, MID_K64, SHORT, TF};
     use refset::arch::glm_loop::set::GlmSet;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -272,27 +282,14 @@ mod gate {
     const GRAPH_STEPS: usize = 8;
     /// The residency a server runs over this body.
     const RESIDENT: Residency = Residency::mid(0, 1);
-    /// The greedy steps of a residency history: 16 planning passes of the rule, which plans every 4
-    /// kept rows.
-    const HIST_STEPS: usize = 64;
     /// The units a prompt walk of the streaming load runs: `long`'s 2,300 ids are one walk of five.
     const GROUP: usize = 4;
-    /// The stream rule's costs that send host experts to the card at any width: the clause is of the
-    /// stream, whatever this machine's own prices are for the cut's experts.
-    const STREAM_COSTS: Costs = Costs {
-        host_us_per_col: 1.0e5,
-        host_us_fixed: 45.0,
-        card_us_fixed: 90.0,
-        card_us_per_col: 2.0,
-    };
     /// The fewest ids a walk of [`bulk_prompt`] streams whole layers for.
     const BULK_LEAST: usize = 1024;
     /// The calls of [`bulk_prompt`] in more than one walk, in groups of [`PART_GROUP`]: the ids fed, and those its long
     /// walks take. Five units are a long walk and a rest under [`BULK_LEAST`]; six are two long walks.
     const PARTS: [(usize, usize); 2] = [(2_300, 1_380), (2_800, 2_800)];
     const PART_GROUP: usize = 3;
-    /// The steps that leave heat before the prompt that clears it.
-    const HEAT_STEPS: usize = 8;
     /// The words of a load whose stacks no one pass reads, in its line and in its plan's.
     const UNLIKE: &str = "in different forms";
     /// What staging an expert waits there: a layer's 240 take 120 ms at least, where the walk of all seven
@@ -330,6 +327,8 @@ mod gate {
         /// A sixteenth of them on the card, the rest on the host: fewer than a prompt of the cut routes to a
         /// layer, so its calls have host experts to stream.
         Few,
+        /// Seven eighths of them on the card, whose tail slots hold two layers' experts and more.
+        Most,
         /// The first [`PAGED_KEEP`] of each layer on the host, the rest read from the file through the
         /// NVMe tier's arena.
         Paged,
@@ -606,6 +605,7 @@ mod gate {
             Experts::Host | Experts::Paged => Some(0),
             Experts::Split => Some(routed.len() as u64 * all / 2),
             Experts::Few => Some(routed.len() as u64 * all / 16),
+            Experts::Most => Some(routed.len() as u64 * all * 7 / 8),
         };
         let levers = PlanLevers {
             card_experts_cap: cap,
@@ -628,6 +628,8 @@ mod gate {
             Experts::Card => on_card.iter().all(|&n| n == all),
             Experts::Host | Experts::Paged => on_card.iter().all(|&n| n == 0),
             Experts::Split | Experts::Few => on_card.iter().all(|&n| 0 < n && n < all),
+            // A layer the loop visits twice may hold them all.
+            Experts::Most => on_card.iter().all(|&n| 0 < n) && on_card.iter().any(|&n| n < all),
         };
         let as_named =
             as_named && (plan.host.nvme_expert_bytes > 0) == (load.experts == Experts::Paged);
@@ -644,20 +646,6 @@ mod gate {
         Ok(Body::open_placed_with(
             split, &plan, &inputs, 0, host, lever,
         )?)
-    }
-
-    /// The units a prompt of `n` ids is fed in: `first`, then as many of the widest as fit.
-    fn unit_widths(first: &[usize], n: usize) -> Vec<usize> {
-        let (mut out, mut left) = (Vec::new(), n);
-        let widths = first.iter().copied().chain(std::iter::repeat(T_MAX));
-        for w in widths {
-            if left == 0 {
-                break;
-            }
-            out.push(w.min(left));
-            left -= w.min(left);
-        }
-        out
     }
 
     /// `s`'s prompt from position 0, a token a step.
@@ -768,28 +756,6 @@ mod gate {
             out.extend(unpack_latent_512_host(kv, latent).ok_or("a store of whole rows")?);
         }
         Ok(out)
-    }
-
-    /// The first row of each store that is not the other's bits, over `n` positions; a ring's rows are its
-    /// window's.
-    fn first_parted(
-        ours: &[(String, Vec<u16>)],
-        theirs: &[(String, Vec<u16>)],
-        n: usize,
-    ) -> Vec<String> {
-        let mut out = Vec::new();
-        for ((name, a), (_, b)) in ours.iter().zip(theirs) {
-            let rows = if name.ends_with(".ring") {
-                n.min(128)
-            } else {
-                n
-            };
-            let cols = a.len() / rows.max(1);
-            if let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) {
-                out.push(format!("{name} row {}", i / cols.max(1)));
-            }
-        }
-        out
     }
 
     /// A prompt in units leaves what it leaves a token a step: each dumped row of every visit and walk,
@@ -1432,20 +1398,6 @@ mod gate {
         Ok(names.map(|(_, t)| t.name.clone()).collect())
     }
 
-    /// The entries the collector holds, written as its file is and read back.
-    fn collected(
-        collector: &Collector,
-        prompt: &[u32],
-    ) -> Result<Vec<imatrix_walk::Entry>, GateError> {
-        let dir = std::env::temp_dir().join(format!("{NAME}.{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        let out = dir.join("imatrix.gguf");
-        collector.write(&out, (prompt.len() as u32, 1), SHORT)?;
-        let (_, entries) = imatrix_walk::read(&out)?;
-        std::fs::remove_dir_all(&dir)?;
-        Ok(entries)
-    }
-
     /// One row's picks of every visit added to its layer's counts.
     fn count_picks(counts: &mut [Vec<u32>], visits: &[Visit], picks: &[Vec<u32>]) {
         for (v, ids) in visits.iter().zip(picks) {
@@ -1453,39 +1405,6 @@ mod gate {
                 counts[v.layer as usize][*e as usize] += 1;
             }
         }
-    }
-
-    /// The entries that do not count what they were fed over `n` positions: each dense weight a row a
-    /// visit of its layer, each expert its picks.
-    fn miscounted(
-        entries: &[imatrix_walk::Entry],
-        visits: &[Visit],
-        n: usize,
-        picks: &[Vec<u32>],
-    ) -> Result<Vec<String>, GateError> {
-        let mut wrong = Vec::new();
-        for (name, _, n_mat, _, counts) in entries {
-            let layer = name.strip_prefix("blk.").and_then(|r| r.split('.').next());
-            let l: usize = layer
-                .ok_or_else(|| format!("{name}: no layer's"))?
-                .parse()?;
-            let walks = visits.iter().filter(|v| v.layer as usize == l).count();
-            // The indexer runs on a layer's first visit alone.
-            let rows = if name.contains(".indexer.") { 1 } else { walks };
-            let as_fed = if *n_mat == 1 {
-                f64::from(counts[0]) == (rows * n) as f64
-            } else {
-                counts.len() == picks[l].len()
-                    && counts
-                        .iter()
-                        .zip(&picks[l])
-                        .all(|(c, p)| f64::from(*c) == f64::from(*p))
-            };
-            if !as_fed {
-                wrong.push(name.clone());
-            }
-        }
-        Ok(wrong)
     }
 
     /// The importance collector over `prompt` on the load of `path`: its file names the weights
@@ -1525,7 +1444,7 @@ mod gate {
                 }
             }
         }
-        let entries = collected(collector, prompt)?;
+        let entries = collected(collector, (NAME, SHORT), prompt)?;
         collector.reset();
         m.reset()?;
         let (mut unit_picks, mut at) = (vec![vec![0u32; N_EXPERT]; layers], 0);
@@ -1539,12 +1458,17 @@ mod gate {
             }
             at += w;
         }
-        let in_units = collected(collector, prompt)?;
+        let in_units = collected(collector, (NAME, SHORT), prompt)?;
 
         let named: BTreeSet<String> = entries.iter().map(|e| e.0.clone()).collect();
         let fed = fed_names(path, layers)?;
         let unlike: Vec<&String> = named.symmetric_difference(&fed).collect();
-        let wrong = miscounted(&entries, &visits, prompt.len(), &picks)?;
+        // The indexer runs on a layer's first visit alone.
+        let rows = |name: &str, l: usize| {
+            let walks = visits.iter().filter(|v| v.layer as usize == l).count();
+            if name.contains(".indexer.") { 1 } else { walks }
+        };
+        let wrong = miscounted(&entries, rows, prompt.len(), &picks)?;
         let gate = &names::routed_stacks(last)[0];
         let held = entries.iter().find(|e| e.0 == *gate);
         let off = held.map_or(f64::INFINITY, |(_, _, _, held, _)| {
@@ -1553,7 +1477,7 @@ mod gate {
                 .map(|(a, b)| (f64::from(*a) - b).abs() / b.max(1e-12))
                 .fold(0.0, f64::max)
         });
-        let uncounted = miscounted(&in_units, &visits, prompt.len(), &unit_picks)?;
+        let uncounted = miscounted(&in_units, rows, prompt.len(), &unit_picks)?;
         let (mut units, mut unfed) = (Worst::default(), Vec::new());
         for (name, _, _, sums, _) in &entries {
             match in_units.iter().find(|e| e.0 == *name) {
@@ -1617,39 +1541,6 @@ mod gate {
         Ok(pass)
     }
 
-    /// A row's bits are not its unit's width's: a prompt whose first units end at other positions leaves the
-    /// same stores and logits. Units of fewer than [`GATED_FROM`] rows run the step's launches in the
-    /// shared expert, so none is among them.
-    fn units_of_any_width(m: &mut GpuModel<Body>, prompt: &[u32]) -> Result<bool, GateError> {
-        if !tier::run_clause("units_of_any_width", Tag::SelfConsistency)? {
-            return Ok(true);
-        }
-        let mut in_units = |first: &[usize]| -> Result<_, GateError> {
-            m.reset()?;
-            let mut at = 0;
-            for w in unit_widths(first, prompt.len()) {
-                feed(m, &prompt[at..at + w])?;
-                at += w;
-            }
-            let logits = m.logits()?;
-            let (gpu, _, body) = m.body_parts(NAME)?;
-            Ok((logits, body.store_rows(gpu, at)?))
-        };
-        let (want, stores) = in_units(&[])?;
-        let [a, b, c, _] = FIRST_UNITS;
-        let first = [a, b, c, GATED_FROM];
-        let (got, others) = in_units(&first)?;
-        let parted = first_parted(&others, &stores, prompt.len());
-        let pass = parted.is_empty() && bits_equal(&got, &want);
-        println!(
-            "units_of_any_width ids={} first={first:?} parted={parted:?} {}",
-            prompt.len(),
-            verdict(pass)
-        );
-        m.reset()?;
-        Ok(pass)
-    }
-
     /// A cut deeper than the ring's reach goes back to the point a prompt call took where its tail
     /// ([`CHECKPOINT_TAIL`]) starts, whose ring rows a later call wrote over: the ids after it read there what they read on a
     /// model that never went past it.
@@ -1700,38 +1591,6 @@ mod gate {
         Ok(pass)
     }
 
-    /// One history of a residency load: its ids, its last logits, each boundary's pass kind and kept
-    /// rows, and the flips that landed.
-    #[derive(PartialEq)]
-    struct Hist {
-        ids: Vec<u32>,
-        logits: Vec<u32>,
-        passes: Vec<(PassKind, usize)>,
-        landed: usize,
-    }
-
-    /// `ids` as one prompt call from the seed, then [`HIST_STEPS`] greedy steps.
-    fn history(m: &mut GpuModel<Body>, ids: &[u32]) -> Result<Hist, GateError> {
-        let take = |m: &mut GpuModel<Body>| -> Result<Vec<(PassKind, PassReport)>, GateError> {
-            Ok(m.body_parts(NAME)?.2.take_residency_passes())
-        };
-        m.reset()?;
-        m.residency_reset()?
-            .ok_or("the load runs no residency machine")?;
-        take(m)?;
-        let mut out = vec![prompt_pass(m, |m| feed(m, ids))?];
-        for i in 0..HIST_STEPS {
-            out.push(m.step(&[out[i]])?);
-        }
-        let ended = take(m)?;
-        Ok(Hist {
-            ids: out,
-            logits: m.logits()?.into_iter().map(f32::to_bits).collect(),
-            passes: ended.iter().map(|(k, r)| (*k, r.kept)).collect(),
-            landed: ended.iter().map(|(_, r)| r.landed).sum(),
-        })
-    }
-
     /// The common machine over a load of `path` with half of each layer's experts on the card
     /// ([`RESIDENT`]; the module's doc names the clauses).
     fn residency(
@@ -1754,32 +1613,12 @@ mod gate {
             ..HOST_CFG
         };
         println!("residency load={name}");
-        tier::sc("residency")?;
         let mut m = open_with(path, &load, (host, RESIDENT), (None, KvHost::Off))?;
-        m.body_parts(NAME)?.2.log_residency(2 * HIST_STEPS);
-        let first = history(&mut m, ids)?;
-        let mut ok = passes_clause(&first.passes, HIST_STEPS);
-        {
-            let body = m.body(NAME)?;
-            let machine = body.hybrid().swap().ok_or("the load runs no machine")?;
-            let source = body.residency_source().ok_or("the load holds no source")?;
-            let layers = layer_seeds(machine, body.hybrid().slots().layers())?;
-            let (checked, bad) = transform_check(m.gpu(), machine, source, &layers)?;
-            ok &= transform_verdict(checked, &bad);
-        }
-        let again = history(&mut m, ids)?;
-        ok &= c1_clause(first.ids.len(), first.landed, first == again);
-        let reset = m
-            .residency_reset()?
-            .ok_or("the load runs no residency machine")?;
-        let body = m.body(NAME)?;
-        let machine = body.hybrid().swap().ok_or("the load runs no machine")?;
-        let lists = seeds(machine, body.hybrid().slots().layers())?;
-        ok &= c7_clause(&reset, machine, &lists);
+        let ok = resident(&mut m, ids)?;
         // The first file's stacks are read in one form each; the published mix pairs a gate and an up of
         // two types, which the pass over whole layers has no kernel for.
         let (gpu, w, body) = m.body_parts(NAME)?;
-        let (line, planned) = (body.arm_bulk(gpu, w, None)?, planned_short(path)?);
+        let (line, planned) = (body.arm_bulk(gpu, w, (None, None))?, planned_short(path)?);
         let off = line.starts_with("bulk_prompt=off (") && line.contains(UNLIKE);
         let unlike = file == File::Published;
         let told = off == unlike && planned.as_ref().is_some_and(|w| w.contains(UNLIKE)) == unlike;
@@ -1799,131 +1638,6 @@ mod gate {
         Ok(plan_short(&plan, &inputs)?)
     }
 
-    /// A prompt walk of several units is the units run alone: at groups of two and of [`GROUP`], the last
-    /// logits and every row a later step reads are the bits a group of one leaves.
-    fn groups_are_units(m: &mut GpuModel<Body>, ids: &[u32]) -> Result<bool, GateError> {
-        if !tier::run_clause("groups_are_units", Tag::SelfConsistency)? {
-            return Ok(true);
-        }
-        let mut in_groups = |g: usize| -> Result<_, GateError> {
-            set_prefill_group(m, g)?;
-            m.reset()?;
-            m.residency_reset()?;
-            prompt_pass(m, |m| feed(m, ids))?;
-            let logits = m.logits()?;
-            let (gpu, _, body) = m.body_parts(NAME)?;
-            Ok((logits, body.store_rows(gpu, ids.len())?))
-        };
-        let (want, stores) = in_groups(1)?;
-        let mut pass = true;
-        for g in [2, GROUP] {
-            let (got, others) = in_groups(g)?;
-            let parted = first_parted(&others, &stores, ids.len());
-            let same = parted.is_empty() && bits_equal(&got, &want);
-            println!(
-                "groups_are_units ids={} group={g} parted={parted:?} logits_rel={:.2e} {}",
-                ids.len(),
-                rel(&got, &want),
-                verdict(same)
-            );
-            pass &= same;
-        }
-        Ok(pass)
-    }
-
-    /// A prompt's last logits and every row a later step reads.
-    type PromptRead = (Vec<f32>, Vec<(String, Vec<u16>)>);
-
-    /// One prompt call under a stream mode: its last logits, each streamed layer's record with its walk, and
-    /// the host slots the batch services left out.
-    struct Streamed {
-        logits: Vec<f32>,
-        layers: Vec<(usize, XLayer)>,
-        left_out: u64,
-    }
-
-    fn stream_call(
-        m: &mut GpuModel<Body>,
-        ids: &[u32],
-        mode: XMode,
-        call: fn(&mut GpuModel<Body>, &[u32]) -> Result<u32, GpuError>,
-    ) -> Result<Streamed, GateError> {
-        m.reset()?;
-        m.residency_reset()?;
-        let left = |m: &GpuModel<Body>| -> Result<u64, GateError> {
-            Ok(m.body(NAME)?.hybrid().stats().batch_excluded_slots)
-        };
-        let (gpu, _, body) = m.body_parts(NAME)?;
-        body.set_xstream(gpu, mode)?;
-        body.take_xstream_records();
-        let before = left(m)?;
-        call(m, ids)?;
-        let logits = m.logits()?;
-        let left_out = left(m)? - before;
-        let (layers, _) = m.body_parts(NAME)?.2.take_xstream_records();
-        Ok(Streamed {
-            logits,
-            layers,
-            left_out,
-        })
-    }
-
-    /// `split` over the family's walk (the module's doc names what it holds).
-    fn streams(m: &mut GpuModel<Body>, ids: &[u32]) -> Result<bool, GateError> {
-        if !tier::run_clause("streams", Tag::SelfConsistency)? {
-            return Ok(true);
-        }
-        set_prefill_group(m, GROUP)?;
-        let one_pass = |m: &mut GpuModel<Body>, ids: &[u32]| prompt_pass(m, |m| feed(m, ids));
-        let off = stream_call(m, ids, XMode::Off, one_pass)?;
-        let (gpu, _, body) = m.body_parts(NAME)?;
-        body.set_xstream(gpu, XMode::Split)?;
-        body.set_xstream_costs(STREAM_COSTS)?;
-        let word = body.xstream_word();
-        let (visits, looped) = (
-            body.routed_visits(),
-            body.visits().iter().filter(|v| v.pass > 0).count(),
-        );
-        let one = stream_call(m, ids, XMode::Split, one_pass)?;
-        let two = stream_call(m, ids, XMode::Split, one_pass)?;
-        let served = stream_call(m, ids, XMode::Split, prompt_call)?;
-        let did: Vec<(usize, usize, usize)> = one
-            .layers
-            .iter()
-            .filter(|(_, x)| x.streamed > 0)
-            .map(|(w, x)| (*w, x.layer, x.streamed))
-            .collect();
-        // A loop layer's record comes twice a walk, once a visit.
-        let twice = did
-            .iter()
-            .enumerate()
-            .filter(|(i, d)| did[..*i].iter().any(|e| (e.0, e.1) == (d.0, d.1)))
-            .count();
-        let columns: u64 = one.layers.iter().map(|(_, x)| x.streamed_columns).sum();
-        let counted = columns == one.left_out && off.left_out == 0 && off.layers.is_empty();
-        let same = bits_equal(&one.logits, &two.logits) && one.layers.len() == two.layers.len();
-        let far = rel(&one.logits, &off.logits);
-        let served_far = rel(&served.logits, &off.logits);
-        let pass = !did.is_empty()
-            && twice == looped
-            && counted
-            && same
-            && far <= STREAM_BAND
-            && served.left_out > 0
-            && served_far <= STREAM_BAND;
-        println!(
-            "streams {word} visits={visits:?} routed={:?} did={did:?} twice={twice} of {looped} columns={columns} \
-             left_out={} repeats={same} logits_rel={far:.2e} served_left_out={} served_rel={served_far:.2e} band={STREAM_BAND:.1e} {}",
-            one.layers.iter().map(|(_, x)| x.host).collect::<Vec<_>>(),
-            one.left_out,
-            served.left_out,
-            verdict(pass)
-        );
-        let (gpu, _, body) = m.body_parts(NAME)?;
-        body.set_xstream(gpu, XMode::Off)?;
-        Ok(pass)
-    }
-
     /// The load of [`residency`] planned for a prompt group and the stream's ring, over `ids`.
     fn prompt_walks(path: &Path, ids: &[u32]) -> Result<bool, GateError> {
         let load = Load {
@@ -1939,234 +1653,98 @@ mod gate {
             ..HOST_CFG
         };
         let mut m = open_with(path, &load, (host, RESIDENT), (Some(GROUP), KvHost::Off))?;
-        let units = groups_are_units(&mut m, ids)?;
-        Ok(streams(&mut m, ids)? && units)
+        let units =
+            groups_are_units(&mut m, ids, &[2, GROUP])? & reseats(("units", 0), &mut m, ids, 0.0)?;
+        let body = m.body(NAME)?;
+        let looped = body.visits().iter().filter(|v| v.pass > 0).count();
+        Ok(streams(&mut m, ids, (GROUP, STREAM_BAND, looped))? && units)
     }
 
-    /// A prompt pass over `ids` from the seed: its last logits and every row a later step reads.
-    fn from_seed(m: &mut GpuModel<Body>, ids: &[u32]) -> Result<PromptRead, GateError> {
-        m.reset()?;
-        m.residency_reset()?;
-        prompt_pass(m, |m| feed(m, ids))?;
-        let logits = m.logits()?;
-        let (gpu, _, body) = m.body_parts(NAME)?;
-        Ok((logits, body.store_rows(gpu, ids.len())?))
-    }
+    impl WalkBody for Body {
+        const GATE: &'static str = NAME;
+        const N_EXPERT: usize = N_EXPERT;
 
-    /// A prompt whose routed layers read whole layers of copied experts (the module's doc says against what).
-    fn bulk_prompt(path: &Path, ids: &[u32]) -> Result<bool, GateError> {
-        if !tier::run_clause("bulk_prompt", Tag::SelfConsistency)? {
-            return Ok(true);
+        fn held_rows(&self, gpu: &Gpu, n: usize) -> Result<Vec<Held>, GpuError> {
+            let rows = self.store_rows(gpu, n)?.into_iter();
+            Ok(rows
+                .map(|(name, bits)| Held {
+                    // A ring's rows are its window's.
+                    rows: if name.ends_with(".ring") {
+                        n.min(128)
+                    } else {
+                        n
+                    },
+                    name,
+                    bits,
+                })
+                .collect())
         }
-        let load = |name, experts| Load {
-            name,
-            file: File::Low,
-            experts,
-            top_k: None,
-            kv: KvSideFmt::F16,
-            sets: &[],
-        };
+
+        fn set_group(m: &mut GpuModel<Body>, g: usize) -> Result<bool, GpuError> {
+            set_prefill_group(m, g)
+        }
+
+        fn routed(&self) -> Vec<usize> {
+            self.routed_visits()
+        }
+
+        fn arm_unit_picks(m: &mut GpuModel<Body>, on: bool) -> Result<(), GpuError> {
+            Body::arm_unit_taps(m, on)
+        }
+
+        fn unit_picks(&self, gpu: &Gpu) -> Result<Vec<Vec<u32>>, GpuError> {
+            self.picks(gpu, true)
+        }
+    }
+
+    /// A long prompt's whole-layer copies on the third file ([`bulk_prompt`]), and the walk that shares them
+    /// with the host ([`bulk_share`]).
+    fn whole_layers(path: &Path, ids: &[u32]) -> Result<bool, GateError> {
         let host = HostCfg {
             populate: true,
             ..HOST_CFG
         };
-        let open = |l: &Load| open_with(path, l, (host, RESIDENT), (Some(GROUP), KvHost::Off));
-        let short = &ids[..BULK_LEAST - 1];
-        let arm = |m: &mut GpuModel<Body>, seats: Seats| -> Result<String, GateError> {
-            let (gpu, w, body) = m.body_parts(NAME)?;
-            // The copies go slower than the walk reads them: a layer read before its copies landed reads
-            // other bytes.
-            let mut arm = BulkArm {
-                seats,
-                least: |_| BULK_LEAST,
-                ..BulkArm::default()
+        let open = |name: &'static str, experts: Experts| {
+            let load = Load {
+                name,
+                file: File::Low,
+                experts,
+                top_k: None,
+                kv: KvSideFmt::F16,
+                sets: &[],
             };
-            (arm.lane.fill_threads, arm.lane.pace) = (1, BULK_PACE);
-            Ok(body.arm_bulk_at(gpu, w, arm)?)
+            open_with(path, &load, (host, RESIDENT), (Some(GROUP), KvHost::Off))
         };
-        // Every expert's slot on the card, by its bytes, from the load's own seats.
-        let slots = |m: &mut GpuModel<Body>| -> Result<BTreeMap<(usize, u32), u64>, GateError> {
-            m.reset()?;
-            m.residency_reset()?;
-            let (gpu, _, body) = m.body_parts(NAME)?;
-            Ok(body.card_digests(gpu)?)
+        let case = BulkCase {
+            group: GROUP,
+            least: BULK_LEAST,
+            least_of: |_| BULK_LEAST,
+            past: BULK_PAST,
+            parts: PARTS,
+            part_group: PART_GROUP,
+            pace: BULK_PACE,
+            band: STREAM_BAND,
         };
-        let longer: Vec<u32> = ids.iter().chain(ids).copied().collect();
-        // What each call of `PARTS` leaves, with the ids and the copies of its long walks.
-        let parts = |m: &mut GpuModel<Body>| -> Result<Vec<(PromptRead, usize, u64)>, GateError> {
-            set_prefill_group(m, PART_GROUP)?;
-            let mut reads = Vec::new();
-            for (n, _) in PARTS {
-                let read = from_seed(m, &longer[..n])?;
-                let took = m.body_parts(NAME)?.2.take_bulk().unwrap_or_default();
-                reads.push((read, took.ids, took.lane.experts));
-            }
-            set_prefill_group(m, GROUP)?;
-            Ok(reads)
+        let whole_or_few = |name: &'static str, whole: bool| {
+            open(name, if whole { Experts::Card } else { Experts::Few })
         };
-        // The card's own slots through the bulk walk's GEMMs, which the units' walk does not run there.
-        let ((want, stores), want_tailed, route_far, still, lent) = {
-            let mut m = open(&load("low-card", Experts::Card))?;
-            set_prefill_group(&mut m, GROUP)?;
-            let units = from_seed(&mut m, ids)?;
-            let units_short = from_seed(&mut m, short)?;
-            let units_parts = parts(&mut m)?;
-            arm(&mut m, Seats::Own { past: 0 })?;
-            let mut own_parts = parts(&mut m)?;
-            let want = from_seed(&mut m, ids)?;
-            let took = m.body_parts(NAME)?.2.take_bulk().unwrap_or_default();
-            let far = rel(&want.0, &units.0);
-            // The machine's landing slot leaves a layer one expert to copy.
-            let visits = m.body(NAME)?.routed_visits().len() as u64;
-            let still = took.ids == ids.len() && took.lane.experts <= visits;
-            // The same walk with the segments lent of the stacks' upper halves, whose experts cross the
-            // link, and the units' walk over the slots they came back to.
-            let word = arm(&mut m, Seats::Lent)?;
-            let stood = slots(&mut m)?;
-            // A call refused while its slots are lent gives them back: the next call borrows them again.
-            let refused = prompt_pass(&mut m, |m| {
-                let (gpu, _, body) = m.body_parts(NAME)?;
-                body.refused_bulk_call(gpu)
-            })?
-            .to_string();
-            let got = from_seed(&mut m, ids)?;
-            let took = m.body_parts(NAME)?.2.take_bulk().unwrap_or_default();
-            let set = took.ids == ids.len() && took.lane.experts > visits;
-            let gave = slots(&mut m)? == stood && !stood.is_empty();
-            // Under the least length: the units' walk over the same slots.
-            let back = from_seed(&mut m, short)?;
-            let moved = first_parted(&got.1, &want.1, ids.len());
-            let same = moved.is_empty() && bits_equal(&got.0, &want.0);
-            let gave = gave
-                && bits_equal(&back.0, &units_short.0)
-                && first_parted(&back.1, &units_short.1, short.len()).is_empty();
-            let lent = set && same && gave && refused.contains("routes to no expert");
-            println!(
-                "bulk_prompt_lent {word} ids={} copied={} parted={moved:?} slots={} slots_back={gave} \
-                 refused={refused:?} {}",
-                ids.len(),
-                took.lane.experts,
-                stood.len(),
-                verdict(lent)
-            );
-            let mut alike = true;
-            for (i, (got, walked, copied)) in parts(&mut m)?.iter().enumerate() {
-                let ((n, long), (plain, none, _), (own, ..)) =
-                    (PARTS[i], &units_parts[i], &own_parts[i]);
-                let (far, moved) = (rel(&got.0, &plain.0), first_parted(&got.1, &own.1, n));
-                let ok = *none == 0
-                    && *walked == long
-                    && *copied > visits
-                    && far <= STREAM_BAND
-                    && bits_equal(&got.0, &own.0)
-                    && moved.is_empty();
-                println!(
-                    "bulk_prompt_parts ids={n} walked={walked} (want {long}) copied={copied} parted={moved:?} \
-                     units_rel={far:.2e} band={STREAM_BAND:.1e} {}",
-                    verdict(ok)
-                );
-                alike &= ok;
-            }
-            // The card refuses the span's mapping: nothing is lent, and the call is the units' own.
-            let planted = m.body_parts(NAME)?.2.fail_next_loan(LoanStep::Fit, 0);
-            let shared = from_seed(&mut m, ids)?;
-            let (_, _, body) = m.body_parts(NAME)?;
-            let none = body.take_bulk().unwrap_or_default().ids;
-            let why = body.bulk_went().unwrap_or_default();
-            let told = body.bulk_went().is_none();
-            let again = from_seed(&mut m, ids)?;
-            let walked = m.body_parts(NAME)?.2.take_bulk().unwrap_or_default().ids;
-            let unmapped = planted
-                && none == 0
-                && bits_equal(&shared.0, &units.0)
-                && first_parted(&shared.1, &units.1, ids.len()).is_empty()
-                && why.contains("map into no span")
-                && told
-                && walked == ids.len()
-                && bits_equal(&again.0, &want.0);
-            println!(
-                "bulk_prompt_unmapped walked={none} (want 0) then={walked} (want {}) why={why:?} once={told} {}",
-                ids.len(),
-                verdict(unmapped)
-            );
-            alike &= unmapped;
-            let (tailed, ..) = own_parts.swap_remove(0);
-            (want, tailed.0, far, still, lent && alike)
+        let copied = bulk_prompt(&whole_or_few, ids, &case)?;
+        let share = ShareCase {
+            group: GROUP,
+            past: BULK_PAST,
+            card_ids: 1_124,
+            ids: ids.len(),
+            narrow: 2 * T_MAX,
+            part: (ids.len(), PART_GROUP, 1_000),
+            pace: BULK_PACE,
+            band: STREAM_BAND,
         };
-        let mut m = open(&load("low-bulk", Experts::Few))?;
+        let copied = bulk_share(&whole_or_few, ids, &share)? && copied;
+        // Host experts beside slots a call lends: the pick behind it lands in slots on their way back.
+        let mut m = open("low-lent", Experts::Most)?;
         set_prefill_group(&mut m, GROUP)?;
-        let units = from_seed(&mut m, short)?;
-        let word = arm(&mut m, Seats::Own { past: BULK_PAST })?;
-        let left = |m: &GpuModel<Body>| -> Result<u64, GateError> {
-            Ok(m.body(NAME)?.hybrid().stats().batch_host_slots)
-        };
-        let under = from_seed(&mut m, short)?;
-        let idle = m.body_parts(NAME)?.2.take_bulk().unwrap_or_default();
-        let before = left(&m)?;
-        let (got, others) = from_seed(&mut m, ids)?;
-        let host_slots = left(&m)? - before;
-        let took = m.body_parts(NAME)?.2.take_bulk().unwrap_or_default();
-        let after = from_seed(&mut m, short)?;
-        // Five units in groups of three: a bulk walk, then two units too short for one.
-        set_prefill_group(&mut m, 3)?;
-        let tail_far = rel(&from_seed(&mut m, ids)?.0, &want_tailed);
-        let tail = m.body_parts(NAME)?.2.take_bulk().unwrap_or_default().ids;
-        // A sequence's heat, then another's long prompt.
-        set_prefill_group(&mut m, GROUP)?;
-        let mut id = {
-            m.reset()?;
-            prompt_pass(&mut m, |m| feed(m, short))?
-        };
-        for _ in 0..HEAT_STEPS {
-            id = m.step(&[id])?;
-        }
-        let holds_heat = |m: &GpuModel<Body>| -> Result<bool, GateError> {
-            let machine = m.body(NAME)?.hybrid().swap();
-            Ok(machine
-                .ok_or("the load runs no machine")?
-                .rule()
-                .has_history())
-        };
-        let heated = holds_heat(&m)?;
-        m.reset()?;
-        prompt_pass(&mut m, |m| feed(m, ids))?;
-        let fresh = m.body_parts(NAME)?.2.take_bulk().unwrap_or_default().ids;
-        let cleared = heated && fresh == ids.len() && !holds_heat(&m)?;
-        // No group of one unit is long enough, so the whole call goes by the units' way.
-        set_prefill_group(&mut m, 1)?;
-        let lone_far = rel(&from_seed(&mut m, ids)?.0, &want_tailed);
-        let lone = m.body_parts(NAME)?.2.take_bulk().unwrap_or_default().ids;
-        let alike = |r: &PromptRead| {
-            bits_equal(&r.0, &units.0) && first_parted(&r.1, &units.1, short.len()).is_empty()
-        };
-        let parted = first_parted(&others, &stores, ids.len());
-        let copied = took.ids == ids.len() && took.lane.experts > 0 && idle.ids == 0;
-        let part = (BULK_LEAST..ids.len()).contains(&tail) && tail_far <= STREAM_BAND;
-        let none = lone == 0 && lone_far <= STREAM_BAND;
-        let same = parted.is_empty() && bits_equal(&got, &want);
-        let (under, after) = (alike(&under), alike(&after));
-        let routed = still && route_far <= STREAM_BAND;
-        let pass = copied
-            && host_slots == 0
-            && same
-            && under
-            && after
-            && part
-            && none
-            && routed
-            && lent
-            && cleared;
-        println!(
-            "bulk_prompt {word} ids={} walked={} copied={} host_slots={host_slots} parted={parted:?} logits_rel={:.2e} \
-             card_keeps={still} card_route_rel={route_far:.2e} under_least={under} after={after} tail_walked={tail} tail_rel={tail_far:.2e} \
-             lone_walked={lone} lone_rel={lone_far:.2e} heat_cleared={cleared} band={STREAM_BAND:.1e} {}",
-            ids.len(),
-            took.ids,
-            took.lane.experts,
-            rel(&got, &want),
-            verdict(pass)
-        );
-        Ok(pass)
+        let word = arm_bulk(&mut m, &case, Seats::Lent)?;
+        Ok(reseats((&word, ids.len()), &mut m, ids, BULK_SLACK)? && copied)
     }
 
     pub(super) fn run() -> Result<(), GateError> {
@@ -2191,7 +1769,7 @@ mod gate {
         }
         let man = RefManifest::open(&tier::fixture_set("reference", &TF, LONG)?, &TF)?;
         ok &= prompt_walks(&files[File::Low as usize], GlmSet::read(&man)?.tokens)?;
-        ok &= bulk_prompt(&files[File::Low as usize], GlmSet::read(&man)?.tokens)?;
+        ok &= whole_layers(&files[File::Low as usize], GlmSet::read(&man)?.tokens)?;
         for (i, load) in LOADS.iter().enumerate() {
             let (path, bands) = (&files[load.file as usize], load.bands());
             let mut m = open(path, load)?;
@@ -2241,8 +1819,10 @@ mod gate {
                     }
                 }
                 if *name == LONG {
+                    let [a, b, c, _] = FIRST_UNITS;
+                    let first_whole = [a, b, c, GATED_FROM];
                     ok &= cut_keeps_the_ring(&mut m, s.tokens)?;
-                    ok &= units_of_any_width(&mut m, s.tokens)?;
+                    ok &= units_of_any_width(&mut m, s.tokens, &first_whole)?;
                     ok &= cut_restores_a_checkpoint(&mut m, s.tokens)?;
                 }
                 if i + 1 == LOADS.len() && *name == SHORT {

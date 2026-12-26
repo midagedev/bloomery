@@ -21,11 +21,12 @@ Unset, `BLOOMERY_ROUTE_RESIDENT_BONUS` is 0.3 on a V4.1 decode whose load keeps 
 card (a layer with some, and not all, of its experts there): 0.1 beside an expert tier card, and a ramp of 0.15 to 0.70 over
 the routed layers on a file quantized as a pyramid (PyramidB). It is 0 where it would move no pick or where the
 picks are not the router's alone: a load that keeps all or none of every layer's experts on the card, a decode beside
-a draft (its verify rows pick without the bonus), a binary that does not act on the lever and every other model. A
+a draft (its default was measured on plain decode), a binary that does not act on the lever and every other model. A
 V4.1 server and `generate_ds41` print the value they run in a `route bonus` record (`lambda`, and `why`: `default`,
-`set`, `draft`, `no_hot_subset`, or `off` for a 0 set beside another dial). A value set beside a draft is refused by
-name, as before. Perplexity and the task scores at 0.1 are the rows below; a census taken under the default reflects
-the biased picks, so take a census for `tools/route-mask.py` with `BLOOMERY_ROUTE_RESIDENT_BONUS=0`.
+`set`, `draft`, `no_hot_subset`, or `off` for a 0 set beside another dial). A value set beside a draft runs in both
+(a verify row picks as the step at its position does, so the text stays the biased model's). Perplexity and the task
+scores at 0.1 are the rows below; a census taken under the default reflects the biased picks, so take a census for
+`tools/route-mask.py` with `BLOOMERY_ROUTE_RESIDENT_BONUS=0`.
 
 ## Why it can work
 

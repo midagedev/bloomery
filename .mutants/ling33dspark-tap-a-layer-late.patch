@@ -1,0 +1,13 @@
+# gate_ling33_dspark cut: features_are_steps goes red at every width
+--- a/crates/gpu-ling33/src/draft/walk.rs
++++ b/crates/gpu-ling33/src/draft/walk.rs
+@@ -199,8 +199,8 @@
+ 
+     fn front(&mut self, port: &mut Self::Port, at: At) -> Result<(), GpuError> {
+         let (l, u) = (at.layer, at.unit);
+-        self.tap(l, u)?;
+         self.mix(l, u)?;
++        self.tap(l + 1, u)?;
+         let (gpu, w, of) = (self.cx.gpu, self.cx.w, self.at(at));
+         if self.kinds[l].host_leg() {
+             let x1 = &self.pass.ffn_inp;

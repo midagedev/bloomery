@@ -1,0 +1,12 @@
+# cargo test -p bloomery-app --lib dspark: a_proposal_ends_before_a_barred_id goes red
+--- a/crates/app/src/dspark.rs
++++ b/crates/app/src/dspark.rs
+@@ -640,7 +640,7 @@
+ /// How many of `ids` stand before the first of `barred`.
+ fn before(ids: &[u32], barred: &[u32]) -> usize {
+     let at = ids.iter().position(|id| barred.contains(id));
+-    at.unwrap_or(ids.len())
++    at.map_or(ids.len(), |i| i + 1)
+ }
+ 
+ #[cfg(test)]

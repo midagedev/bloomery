@@ -1,0 +1,11 @@
+--- a/crates/gpu/src/route_body.rs
++++ b/crates/gpu/src/route_body.rs
+@@ -1192,7 +1192,7 @@
+     // The kept groups hold enough experts, so no masked one is ever picked.
+     const { assert!(KEEP * (E / G) >= U) };
+     // SAFETY: this fn's contract is publish_n's, the barrier follows.
+-    unsafe { publish_n::<E>(probs, Some(bias), at, score, sel_v, tid, fault) };
++    unsafe { publish_n::<E>(probs, Some(pick), at, score, sel_v, tid, fault) };
+     thread::sync_threads();
+     // SAFETY: the barrier above published score and sel_v; the rest is this fn's contract.
+     let poisoned =

@@ -1,0 +1,16 @@
+# lingr7 mutant turns-untold
+# clause: an_edited_message_keeps_what_stands_before_it, a_new_conversation_keeps_the_system_prompt (gate_ling33_serve)
+# site: crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs: the seat drops the marks the server hands it
+# expected red: both clauses FAIL: "kept [Some(0), Some(0), Some(0)]" in each; the two file clauses ok
+--- a/crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs
++++ b/crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs
+@@ -1555,7 +1555,8 @@
+     }
+ 
+     fn marks(&mut self, marks: &[usize]) {
+-        marks.clone_into(&mut self.starts);
++        let _ = marks;
++        self.starts.clear();
+     }
+ 
+     /// The family's host bytes of a snapshot ([`Family::snapshot_size`]); none under a draft whose

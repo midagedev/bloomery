@@ -1120,17 +1120,35 @@ pub(super) unsafe fn dtoh<T: cuda_core::DeviceCopy>(
     src: &DeviceBuffer<T>,
     at: Range<usize>,
 ) -> Result<(), GpuError> {
-    if at.is_empty() || at.end > src.len() || at.end > dst.len() {
+    // SAFETY: this fn's contract.
+    unsafe { dtoh_at(stream, (dst, at.start), src, at) }
+}
+
+/// Enqueue the copy of values `at` of `src` to `dst`'s values from `to` on.
+///
+/// SAFETY: `dst` is not read or freed until the copy completes.
+pub(super) unsafe fn dtoh_at<T: cuda_core::DeviceCopy>(
+    stream: &CudaStream,
+    (dst, to): (&mut PinnedHostBuffer<T>, usize),
+    src: &DeviceBuffer<T>,
+    at: Range<usize>,
+) -> Result<(), GpuError> {
+    let past = to.checked_add(at.len()).is_none_or(|end| end > dst.len());
+    if at.is_empty() || at.end > src.len() || past {
         return Err(GpuError::Shape {
             what: PORT,
-            detail: format!("values {at:?} from {} into {}", src.len(), dst.len()),
+            detail: format!(
+                "values {at:?} from {} into {} from {to} on",
+                src.len(),
+                dst.len()
+            ),
         });
     }
-    // SAFETY: both buffers hold the values of `at` (checked above); `dst`
-    // stays untouched until the copy completes by this fn's contract.
+    // SAFETY: both buffers hold the values (checked above); `dst` stays untouched until the copy
+    // completes by this fn's contract.
     let rc = unsafe {
         sys::cuMemcpyDtoHAsync_v2(
-            dst.as_mut_ptr().add(at.start).cast(),
+            dst.as_mut_ptr().add(to).cast(),
             src.cu_deviceptr() + (at.start * size_of::<T>()) as u64,
             at.len() * size_of::<T>(),
             stream.cu_stream(),

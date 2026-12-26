@@ -1,0 +1,14 @@
+# ling33body mutant host-count-all
+# clause: gate_ling33_e2e: `counts` of the load split (every pick the host's, where 130 of 320 are)
+# site: crates/gpu-ling33/src/counts.rs: every pick is counted as the host's
+--- a/crates/gpu-ling33/src/counts.rs
++++ b/crates/gpu-ling33/src/counts.rs
+@@ -27,7 +27,7 @@
+         StepCounts {
+             legs: s.served,
+             picks: s.served * used as u64,
+-            host_picks: s.host_slots,
++            host_picks: s.served * used as u64,
+             host: Duration::from_nanos(s.leg_ns),
+         }
+     }

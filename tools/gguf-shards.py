@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
-"""One split GGUF set out of shards that were written apart.
+"""One split GGUF set out of shards that were written apart, and new keys for a file already written.
 
     gguf-shards.py [--set KEY=TYPE:VALUE]... PREFIX SHARD...
 
 writes PREFIX-00001-of-N.gguf to PREFIX-N-of-N.gguf, one for each SHARD in the order given: the tensors' bytes and their
 places as the SHARD holds them, the three `split.*` keys of the new set in the place of its own. The first SHARD's other
-keys describe the set; `--set` adds a key to them or replaces one (TYPE is `str`, `u32`, `i32` or `f32`). A later SHARD
-keeps the split keys alone, so its own metadata does not contradict the first's. Refused by name: a file that is not a
-GGUF of version 3, a file shorter than its tensors' ends, a tensor two shards hold, an output that exists.
+keys describe the set; `--set` adds a key to them or replaces one (TYPE is `str`, `u32`, `i32` or `f32`, or one of the
+last three with `[]` behind it for an array, its values parted by commas). A later SHARD keeps the split keys alone, so
+its own metadata does not contradict the first's. Refused by name: a file that is not a GGUF of version 3, a file shorter
+than its tensors' ends, a tensor two shards hold, an output that exists.
+
+    gguf-shards.py --edit --set KEY=TYPE:VALUE [--set ...] FILE
+
+writes FILE again with those keys: one it has takes the value where it stands, a new one goes after the last, and the
+tensors' bytes and places stay. Of a set FILE is the first shard, which holds the set's keys; the others are not read.
+The new file grows beside the old one as FILE.part, so the disk needs FILE's size free, and takes its name when it is
+whole and reads back. Refused by name: a later shard of a set, a `split.*` key and `general.alignment`. A V4.1 file's r8
+sidecar and a server's cache files name the header they were made from, so both are made again after an edit.
 
     gguf-shards.py --check SHARD...
 
@@ -17,6 +26,7 @@ checks the tool on files it makes.
 """
 import math
 import os
+import shutil
 import struct
 import sys
 
@@ -108,6 +118,48 @@ class Shard:
         return self.read(WIDTH[ty])
 
 
+def emit(s, kv, out):
+    """`out`: the header of the keys `kv` and `s`'s tensor table, then `s`'s data as it is. It has another name until it
+    is whole, on the disk and read back."""
+    head = b"GGUF" + struct.pack("<IQQ", 3, len(s.names), len(kv))
+    head += b"".join(text(k) + v for k, v in kv) + s.table
+    head += b"\0" * (-len(head) % s.align)
+    part = out + ".part"
+    with open(s.path, "rb") as r, open(part, "wb") as w:
+        w.write(head)
+        r.seek(s.data)
+        while c := r.read(CHUNK):
+            w.write(c)
+        w.flush()
+        os.fsync(w.fileno())
+    if os.path.getsize(part) - len(head) != s.size - s.data:
+        sys.exit(f"{part}: {s.path} changed while it was copied")
+    back = Shard(part)
+    if (back.kv, back.table, back.data) != (kv, s.table, len(head)):
+        sys.exit(f"{part}: does not read back as it was written")
+    shutil.copymode(s.path, part)
+    os.replace(part, out)
+
+
+def edit(path, extra):
+    path = os.path.realpath(path)
+    s = Shard(path)
+    for k in extra:
+        if k in SPLIT or k == "general.alignment":
+            sys.exit(f"--set {k}: says how the file is laid out, which an edit does not change")
+    no = dict(s.kv).get("split.no")
+    if no and int.from_bytes(no[4:], "little"):
+        sys.exit(f"{path}: shard {int.from_bytes(no[4:], 'little') + 1} of its set; the first shard holds the set's keys")
+    had = dict(s.kv)
+    kv = [(k, extra.get(k, v)) for k, v in s.kv] + [(k, v) for k, v in extra.items() if k not in had]
+    if kv == s.kv:
+        print(f"{path}: has these keys already, nothing written")
+        return
+    emit(s, kv, path)
+    now = Shard(path)
+    print(f"{path} {len(now.names)} tensors {now.size} bytes, was {s.size}: {', '.join(extra)}", flush=True)
+
+
 def write(prefix, paths, extra):
     shards = [Shard(p) for p in paths]
     names = [n for s in shards for n in s.names]
@@ -126,17 +178,7 @@ def write(prefix, paths, extra):
             ("split.count", struct.pack("<IH", 2, len(shards))),
             ("split.tensors.count", struct.pack("<Ii", 5, len(names))),
         ]
-        head = b"GGUF" + struct.pack("<IQQ", 3, len(s.names), len(kv))
-        head += b"".join(text(k) + v for k, v in kv) + s.table
-        head += b"\0" * (-len(head) % s.align)
-        with open(s.path, "rb") as r, open(o + ".part", "wb") as w:
-            w.write(head)
-            r.seek(s.data)
-            while c := r.read(CHUNK):
-                w.write(c)
-        if os.path.getsize(o + ".part") - len(head) != s.size - s.data:
-            sys.exit(f"{o}.part: {s.path} changed while it was copied")
-        os.replace(o + ".part", o)
+        emit(s, kv, o)
         print(f"{o} {len(s.names)} tensors {os.path.getsize(o)} bytes", flush=True)
 
 
@@ -147,10 +189,17 @@ def setting(arg):
         sys.exit(f"--set {arg}: want KEY=TYPE:VALUE")
     if ty == "str":
         return key, struct.pack("<I", STRING) + text(value)
-    if ty not in SET_TYPES:
-        sys.exit(f"--set {arg}: the type is str, u32, i32 or f32")
-    code, fmt, of = SET_TYPES[ty]
-    return key, struct.pack("<I", code) + struct.pack(fmt, of(value))
+    one = ty.removesuffix("[]")
+    if one not in SET_TYPES:
+        sys.exit(f"--set {arg}: the type is str, u32, i32 or f32, the last three with [] for an array")
+    code, fmt, of = SET_TYPES[one]
+    try:
+        values = [struct.pack(fmt, of(v)) for v in (value.split(",") if one != ty else [value])]
+    except (ValueError, struct.error) as e:
+        sys.exit(f"--set {arg}: not of type {ty}: {e}")
+    if one != ty:
+        return key, struct.pack("<IIQ", ARRAY, code, len(values)) + b"".join(values)
+    return key, struct.pack("<I", code) + values[0]
 
 
 def self_test():
@@ -176,11 +225,12 @@ def self_test():
         first = [("general.architecture", struct.pack("<I", 8) + text("t")), ("words", words)]
         gguf(a, [*first, ("split.no", struct.pack("<IH", 2, 7))], [("p", b"abc"), ("q", b"d" * 40)])
         gguf(b, [("general.architecture", struct.pack("<I", 8) + text("other"))], [("r", b"z" * 33)])
-        r = run("--set", "temp=f32:0.5", f"{d}/out", a, b)
+        r = run("--set", "temp=f32:0.5", "--set", "taps=i32[]:4,5,6", f"{d}/out", a, b)
         assert r.returncode == 0, r.stderr
         x, y = Shard(f"{d}/out-00001-of-00002.gguf"), Shard(f"{d}/out-00002-of-00002.gguf")
         kx, ky = dict(x.kv), dict(y.kv)
         assert kx["words"] == words and struct.unpack("<f", kx["temp"][4:]) == (0.5,)
+        assert kx["taps"] == struct.pack("<IIQiii", ARRAY, 5, 3, 4, 5, 6)
         assert [k["split.no"][4:] for k in (kx, ky)] == [b"\0\0", b"\1\0"]
         assert set(ky) == set(SPLIT) and ky["split.tensors.count"] == struct.pack("<Ii", 5, 3)
         for new, old in ((x, Shard(a)), (y, Shard(b))):
@@ -192,6 +242,9 @@ def self_test():
             ((f"{d}/out", a, b), "exists"),
             ((f"{d}/two", a, a), "2 tensors are in two shards, p the first"),
             (("--set", "k=u99:1", f"{d}/z", a), "the type is"),
+            (("--set", "k=str[]:x", f"{d}/z", a), "the type is"),
+            (("--set", "k=i32[]:4,,6", f"{d}/z", a), "not of type i32[]"),
+            (("--set", "k=u32:-1", f"{d}/z", a), "not of type u32"),
         ):
             r = run(*args)
             assert r.returncode == 1 and says in r.stderr, (args, r.stderr)
@@ -201,6 +254,40 @@ def self_test():
             r = run(*args)
             assert r.returncode == 1 and "cut off: r ends" in r.stderr, (args, r.stderr)
         assert run("--check", a, b).returncode == 0
+        # An edit of the set's first shard: a key replaced where it stands, two added, the tensors as they were.
+        one, two = (f"{d}/out-0000{i}-of-00002.gguf" for i in (1, 2))
+        old = Shard(one)
+        with open(one, "rb") as f:
+            f.seek(old.data)
+            data = f.read()
+        keys = ("--set", "temp=f32:1.0", "--set", "top_k=i32:20", "--set", "top_p=f32:0.95")
+        r = run("--edit", *keys, one)
+        assert r.returncode == 0, r.stderr
+        new = Shard(one)
+        assert [k for k, _ in new.kv] == [k for k, _ in old.kv] + ["top_k", "top_p"]
+        was, now = dict(old.kv), dict(new.kv)
+        assert now["temp"] == struct.pack("<If", 6, 1.0) and now["top_k"] == struct.pack("<Ii", 5, 20)
+        assert {k: v for k, v in was.items() if k != "temp"}.items() <= now.items()
+        assert new.table == old.table and new.data % 32 == 0
+        with open(one, "rb") as f:
+            f.seek(new.data)
+            assert f.read() == data
+        assert not os.path.exists(one + ".part")
+        with open(one, "rb") as f:
+            whole = f.read()
+        r = run("--edit", *keys, one)
+        assert r.returncode == 0 and "nothing written" in r.stdout, r.stderr
+        for args, says in (
+            ((*keys, two), "shard 2 of its set"),
+            (("--set", "split.count=u32:3", one), "how the file is laid out"),
+            (("--set", "general.alignment=u32:64", one), "how the file is laid out"),
+            ((one,), "--edit"),
+            ((*keys, one, two), "--edit"),
+        ):
+            r = run("--edit", *args)
+            assert r.returncode == 1 and says in r.stderr, (args, r.stderr)
+        with open(one, "rb") as f:
+            assert f.read() == whole
         with open(f"{d}/no.gguf", "wb") as f:
             f.write(b"GGML" + b"\0" * 40)
         r = run(f"{d}/w", f"{d}/no.gguf")
@@ -217,12 +304,17 @@ def main():
             s = Shard(p)
             print(f"{p}: {len(s.names)} tensors whole in {s.size} bytes")
         return None
+    editing = args[:1] == ["--edit"]
+    if editing:
+        args = args[1:]
     extra = {}
     while args[:1] == ["--set"] and len(args) > 1:
         key, value = setting(args[1])
         extra[key] = value
         args = args[2:]
-    if len(args) < 2 or args[0].startswith("-"):
+    if editing and extra and len(args) == 1 and not args[0].startswith("-"):
+        return edit(args[0], extra)
+    if editing or len(args) < 2 or args[0].startswith("-"):
         sys.exit(__doc__.strip())
     write(args[0], args[1:], extra)
 

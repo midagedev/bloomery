@@ -1,0 +1,12 @@
+# just gate-gpu-ling33-serve: plan_names_the_slots goes red
+--- a/crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs
++++ b/crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs
+@@ -150,7 +150,7 @@
+     /// A long chat takes the experts a long prompt borrows, so the next chat starts with them again.
+     const GIVES_BACK: bool = true;
+     /// Up to four slots' rows a pass ([`bloomery_gpu_ling33::slots`]).
+-    const ONE_PASS: bool = true;
++    const ONE_PASS: bool = false;
+ 
+     fn step_rows(s: &mut app::Session<Body<R>>, rows: &mut [SlotStep]) -> Result<usize, GateError> {
+         rounds::step_rows_one_pass(s, rows)

@@ -1,0 +1,14 @@
+# ling33body mutant reset-keeps-states
+# clause: gate_ling33_e2e: the gate ends with a device fault by name, site delta_stamp
+# site: crates/gpu-ling33/src/seq.rs: a reset leaves the delta layers' states
+--- a/crates/gpu-ling33/src/seq.rs
++++ b/crates/gpu-ling33/src/seq.rs
+@@ -104,7 +104,7 @@
+     /// Every store that holds one position back to an empty sequence's.
+     pub(crate) fn clear_stores(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+         for k in deltas(&mut self.stores) {
+-            k.clear(gpu.stream())?;
++            let _ = &k;
+         }
+         self.ckpt.clear();
+         self.turns.clear();

@@ -1703,6 +1703,7 @@ mod tests {
         // A model beside a seat's default is named by its own name; the seat word stays the default's.
         for (name, seat, word) in [
             ("glm-5.4", "glmloop", "glm-5.4"),
+            ("ling-3.3-flash", "ling33", "ling-3.3-flash"),
             ("qwen4-35b-a3b", "qwen38", "qwen3.8-flash-next"),
             ("mistral-5-nano", "mistral5", "mistral-5-nano"),
             ("muse-glimmer-1.5", "glimmer", "muse-glimmer-1.5-30b"),
@@ -1715,6 +1716,8 @@ mod tests {
         }
         let glm54 = by("GLM-5.4:iq2_xxs-q3_k");
         assert_eq!(glm54.to_string(), "glm-5.4:IQ2_XXS-Q3_K");
+        let ling = by("Ling-3.3-flash:iq2_xxs-q3_k");
+        assert_eq!(ling.to_string(), "ling-3.3-flash:IQ2_XXS-Q3_K");
 
         let e = CatalogRef::parse("qwen9")
             .expect_err("unknown name")

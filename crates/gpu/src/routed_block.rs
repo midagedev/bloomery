@@ -27,6 +27,24 @@
 //! one-row fronts write) and the shadow over them
 //! ([`RouteBlock::card_rows`]).
 //!
+//! **The resident bonus** ([`RouteBlock::set_bonus`]) is an amount added to the
+//! selection value of every expert the stage card holds, on a decode's rows
+//! alone ([`RowsOf`]). The values are written once a pass, before its first
+//! routed layer's router, over the whole slot map ([`ResidentBonus`]).
+//! - *A draft's output stays the model's own.* With the map standing still, a
+//!   row's picks are a function of its hidden state, the file's bias, the bonus
+//!   and the map. A verify row reads the same four as the step at its position
+//!   would, so its logits are the step's, and what acceptance keeps, greedy or
+//!   sampled, is what the steps alone would have written: the model under the
+//!   bonus, whatever the draft proposed. Were the verify rows to pick by the
+//!   file's bias, the text would come from two models by turns, and which one
+//!   wrote a token would hang on the draft's length.
+//! - *The map moves between passes only*, so the rows of one pass read one map
+//!   whatever their count. A drafted run and a plain one make different passes
+//!   and so may move experts at different positions: each is the model under the
+//!   bonus and its own moves, as two plain runs from different maps are. With
+//!   the residency off the two write the same ids.
+//!
 //! What differs between families is data: the router instance
 //! ([`RouterEntry`], one per router instance), each layer's tensor
 //! names and slot-map row ([`RouteLayer`]), the dims ([`RouteDims`]), and the
@@ -34,6 +52,7 @@
 
 use std::sync::Arc;
 
+use bloomery_levers::BonusPick;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
 
 use crate::card_experts::{CardBatch, CardExperts, Io};
@@ -45,6 +64,7 @@ use crate::host::run::HostRun;
 use crate::host::xstream::RingLayer;
 use crate::hybrid::{Boundary, Hybrid};
 use crate::kquant::Act;
+use crate::route_dial::{BonusRow, ResidentBonus};
 use crate::weights::Weights;
 use crate::{DeviceBufferRaw, DeviceTensor, FaultSink, Gpu, GpuError};
 
@@ -59,6 +79,29 @@ pub struct RouteIn<'a> {
     pub bias: Option<&'a DeviceBuffer<f32>>,
     pub scale: f32,
     pub fault: FaultSink,
+}
+
+impl<'a> RouteIn<'a> {
+    /// These inputs with `pick` the one selection bias.
+    fn taking(&self, pick: &'a DeviceBuffer<f32>) -> RouteIn<'a> {
+        RouteIn {
+            w: self.w,
+            bias: Some(pick),
+            scale: self.scale,
+            fault: self.fault,
+        }
+    }
+}
+
+/// Which rows [`RouteBlock::route_rows`] routes, which says whether the load's
+/// resident bonus ([`RouteBlock::set_bonus`]) steers them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowsOf {
+    /// A prompt's: the file's bias alone, as every family's prompt pass picks.
+    Prompt,
+    /// A decode step's: several sequences' rows, or a draft's to verify. Each
+    /// picks as [`RouteBlock::front`] picks for it, the bonus with it.
+    Decode,
 }
 
 /// Where the router leaves a unit's rows: the scores ([`RouterEntry::N_EXPERT`]
@@ -129,6 +172,34 @@ pub trait RouterEntry: Sized {
         t: usize,
         rows: RoutedRows<'_>,
     ) -> Result<(), GpuError>;
+
+    /// [`RouterEntry::route`] whose experts are taken by score plus `pick` in
+    /// place of `r.bias`, the picks' weights the unbiased scores' still. A
+    /// router that chooses groups of experts first chooses them by `r.bias` and
+    /// overrides this; for any other the two are one bias, the default.
+    fn route_steered(
+        &self,
+        stream: &CudaStream,
+        x: &DeviceBuffer<f32>,
+        r: &RouteIn<'_>,
+        pick: &DeviceBuffer<f32>,
+        out: &mut Self::Out,
+    ) -> Result<(), GpuError> {
+        self.route(stream, x, &r.taking(pick), out)
+    }
+
+    /// [`RouterEntry::route_rows`] under [`RouterEntry::route_steered`]'s rule.
+    fn route_rows_steered(
+        &self,
+        launch: (&CudaStream, &Gpu, &Gemm32Kernels),
+        x: &DeviceBuffer<f32>,
+        r: &RouteIn<'_>,
+        pick: &DeviceBuffer<f32>,
+        t: usize,
+        rows: RoutedRows<'_>,
+    ) -> Result<(), GpuError> {
+        self.route_rows(launch, x, &r.taking(pick), t, rows)
+    }
 }
 
 /// One routed layer's tensors and place in the slot map.
@@ -156,7 +227,8 @@ pub struct RouteDims {
 
 /// The routed block of a program: the router instance's kernels, the
 /// handoff's, the layers' names and the slot map's card copy. Read-only
-/// after the load; the buffers a step writes are a [`RouteBufs`].
+/// after the load but for the resident bonus's values, which a pass writes
+/// before it reads them; the buffers a step writes are a [`RouteBufs`].
 pub struct RouteBlock<R: RouterEntry> {
     what: &'static str,
     dims: RouteDims,
@@ -169,6 +241,8 @@ pub struct RouteBlock<R: RouterEntry> {
     g32: Gemm32Kernels,
     /// Legacy bindings' zero selection bias for a layer the file gives none.
     no_bias: Option<DeviceBuffer<f32>>,
+    /// The decode rows' resident bonus ([`RouteBlock::set_bonus`]); `None` off.
+    bonus: Option<ResidentBonus>,
 }
 
 /// The step's buffers of a [`RouteBlock`]: the router's results for the
@@ -427,13 +501,75 @@ impl<R: RouterEntry> RouteBlock<R> {
             no_bias: zero_bias
                 .then(|| DeviceBuffer::zeroed(gpu.stream(), R::N_EXPERT))
                 .transpose()?,
+            bonus: None,
         })
+    }
+
+    /// Steer the decode rows' picks from now on toward the experts the stage
+    /// card holds, by `pick`'s bonus a routed layer (module doc); a `pick` with
+    /// none leaves the block as it was made, its launches and its bits. Refused
+    /// by name on a router that selects by probability alone, which has no
+    /// selection bias to carry it. Load-time only, before any capture.
+    pub fn set_bonus(
+        &mut self,
+        (gpu, w): (&Gpu, &Weights),
+        pick: BonusPick,
+    ) -> Result<(), GpuError> {
+        self.bonus = None;
+        if pick.lambda.is_none() {
+            return Ok(());
+        }
+        if R::OPTIONAL_BIAS && R::SCORE == model::arch::models::Score::Softmax {
+            return Err(GpuError::shape(
+                self.what,
+                "a resident bonus on a router that selects by probability alone: it has no \
+                 selection bias to carry the bonus",
+            ));
+        }
+        let routed: Vec<(usize, usize)> = (self.layers.iter().enumerate())
+            .filter_map(|(l, r)| r.as_ref().map(|r| (l, r.row_off)))
+            .collect();
+        let rows = routed
+            .iter()
+            .enumerate()
+            .map(|(i, &(l, row_off))| {
+                let bias = if self.layers[l].as_ref().is_some_and(|r| r.bias.is_some()) {
+                    self.bias_of(w, l)?.to_host_vec(gpu.stream())?
+                } else {
+                    vec![0.0; R::N_EXPERT]
+                };
+                let lambda = pick.at_layer(i, routed.len()).unwrap_or(0.0);
+                Ok(BonusRow {
+                    row_off,
+                    bias,
+                    lambda,
+                })
+            })
+            .collect::<Result<Vec<_>, GpuError>>()?;
+        self.bonus = Some(ResidentBonus::new(gpu, self.slots.buf().len(), &rows)?);
+        Ok(())
+    }
+
+    /// The first layer of a pass that routes.
+    fn first_routed(&self) -> Option<usize> {
+        self.layers.iter().position(Option::is_some)
     }
 
     /// Device bytes of the block's own buffers.
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.no_bias.as_ref().map_or(0, DeviceBuffer::num_bytes)
+            + self.bonus.as_ref().map_or(0, ResidentBonus::bytes)
+    }
+
+    /// Device bytes a bonus would add to [`RouteBlock::bytes`]: 0 once one is made. The dials are set
+    /// after the load, whose check of its scratch counts these too.
+    #[must_use]
+    pub fn bonus_room(&self) -> usize {
+        match self.bonus {
+            Some(_) => 0,
+            None => ResidentBonus::bytes_of(self.slots.buf().len()),
+        }
     }
 
     /// Layer `l`'s routed block, or a named refusal.
@@ -543,8 +679,19 @@ impl<R: RouterEntry> RouteBlock<R> {
             1,
             hybrid.boundary_mut().normed_mut(),
         )?;
-        self.router
-            .route(stream, hybrid.boundary().normed(), &r, &mut bufs.out)?;
+        let normed = hybrid.boundary().normed();
+        match &self.bonus {
+            Some(b) => {
+                if self.first_routed() == Some(l) {
+                    b.enqueue(stream, self.slots.buf())?;
+                }
+                b.steer(layer.row_off, R::N_EXPERT, |pick| {
+                    self.router
+                        .route_steered(stream, normed, &r, pick, &mut bufs.out)
+                })?;
+            }
+            None => self.router.route(stream, normed, &r, &mut bufs.out)?,
+        }
         if let Some(p) = bufs.plant.get(l).and_then(Option::as_ref) {
             // The stream is asked only while a plant stands: a capture would record the plant's
             // buffers, which a later plant or unplant frees.
@@ -598,11 +745,11 @@ impl<R: RouterEntry> RouteBlock<R> {
     }
 
     /// Layer `l`'s `ffn_norm` of the `m` rows of `x1` into `normed` and the
-    /// router over them into `rows`.
+    /// router over them into `rows`, picking as rows of `of` pick.
     pub fn route_rows(
         &self,
         (gpu, w): (&Gpu, &Weights),
-        (l, m): (usize, usize),
+        (l, m, of): (usize, usize, RowsOf),
         x1: &DeviceBuffer<f32>,
         (normed, rows): (&mut DeviceBuffer<f32>, RoutedRows<'_>),
     ) -> Result<(), GpuError> {
@@ -621,8 +768,19 @@ impl<R: RouterEntry> RouteBlock<R> {
         if let Some(c) = crate::imatrix::collector() {
             c.feed_dense(gpu, &layer.router, normed, (m, self.dims.embd))?;
         }
-        self.router
-            .route_rows((stream, gpu, &self.g32), normed, &r, m, rows)
+        let launch = (stream, gpu, &self.g32);
+        match self.bonus.as_ref().filter(|_| of == RowsOf::Decode) {
+            Some(b) => {
+                if self.first_routed() == Some(l) {
+                    b.enqueue(stream, self.slots.buf())?;
+                }
+                b.steer(layer.row_off, R::N_EXPERT, |pick| {
+                    self.router
+                        .route_rows_steered(launch, normed, &r, pick, m, rows)
+                })
+            }
+            None => self.router.route_rows(launch, normed, &r, m, rows),
+        }
     }
 
     /// Layer `l`'s slot map: the card copy, the layer's row in it and the

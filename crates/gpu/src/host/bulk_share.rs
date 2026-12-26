@@ -15,6 +15,11 @@
 //! The split is a function of the ids and the slot map alone, never of a clock: the same prompt on
 //! the same placement splits the same way.
 //!
+//! **Pieces.** A chunk is what one union sums, and an expert's weights are read once a union however
+//! many of its rows use them. A family whose own chunks are narrower sends a chunk down in pieces
+//! ([`BulkShare::more`]), each behind the front that wrote it; the first piece is what shows the hot
+//! experts early.
+//!
 //! **Host rows.** Two shares take a pass's layers in turn ([`BulkShare::pair`]): the layer after
 //! comes down chunk by chunk while the host still sums this one. Their activations and sums, nearly
 //! all of what the host holds of a pass, are one set of buffers a chunk ([`Rows`]): the caller sends
@@ -29,7 +34,7 @@ use cuda_core::{CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer};
 use model::Tensor2View;
 use runtime::xsplit::{Constants, Tail, rank_key, stream_tail};
 
-use super::batch::dtoh;
+use super::batch::dtoh_at;
 use super::bulk::{BulkLane, Ring, Segment};
 use super::slots::{HOST, Slot};
 use super::{HostExperts, HostTier};
@@ -51,7 +56,7 @@ pub struct ShareShape {
 /// What the shares did since their last reading ([`BulkShare::take_stats`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ShareStats {
-    /// Layers split, and the chunks whose picks the splits read.
+    /// Layers split, and the pieces of chunks whose picks the splits read.
     pub layers: u64,
     pub read: u64,
     /// Host experts no row reached, those the host summed with their slots, those the lane copied.
@@ -59,6 +64,8 @@ pub struct ShareStats {
     pub hosted: u64,
     pub host_slots: u64,
     pub copied: u64,
+    /// Those of the copied that the balance sent, behind the ones a layer's first piece showed hot.
+    pub balanced: u64,
     /// Chunks past a layer's first whose slots the host summed.
     pub later: u64,
     /// The calling thread's time: waiting for the routing, the split with its launches, the union.
@@ -214,7 +221,8 @@ impl BulkShare {
         Ok(())
     }
 
-    /// Host bytes of a pair's rows for `chunks` chunks of `rows` rows of `shape`.
+    /// Host bytes of a pair's rows for `chunks` chunks of `rows` rows of `shape`: each row's activation
+    /// and sum once, its picks and weights a share.
     #[must_use]
     pub fn host_bytes_of(shape: &ShareShape, rows: usize, chunks: usize) -> usize {
         4 * chunks * rows * (2 * shape.hidden + 2 * 2 * shape.used)
@@ -271,9 +279,26 @@ impl BulkShare {
             ));
         }
         rows.owner = Some(self.half);
-        port.download(stream, &self.shape, (&mut rows.x, self.rows.rows), out, m)?;
+        let host = (&mut rows.x, self.rows.rows);
+        port.download(stream, &self.shape, host, out, (m, true))?;
         self.open += 1;
         Ok(())
+    }
+
+    /// [`BulkShare::download`] of the rows behind the ones the open layer's last chunk has: its next
+    /// piece (module doc). Refused by name: no chunk open, more rows than a chunk's.
+    pub fn more(
+        &mut self,
+        stream: &CudaStream,
+        out: (&DeviceBuffer<f32>, &DeviceBuffer<u32>, &DeviceBuffer<f32>),
+        m: usize,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "BulkShare::more";
+        let at = (self.open.checked_sub(1))
+            .ok_or_else(|| GpuError::state(WHAT, "a chunk down (BulkShare::download)"))?;
+        let mut rows = self.rows.chunk(at, WHAT)?;
+        let host = (&mut rows.x, self.rows.rows);
+        self.ports[at].download(stream, &self.shape, host, out, (m, false))
     }
 
     /// Split `layer`'s host experts over the chunks that are down (module doc): each copy goes into
@@ -289,87 +314,90 @@ impl BulkShare {
         stream: &CudaStream,
         (hy, layer): (&HostTier<H>, usize),
         (lane, ring): (&mut BulkLane, &mut Ring),
-        mut launch: impl FnMut(&Segment, &Window<'_, u32>, usize) -> Result<(), GpuError>,
+        launch: impl FnMut(&Segment, &Window<'_, u32>, usize) -> Result<(), GpuError>,
     ) -> Result<bool, GpuError> {
-        const WHAT: &str = "BulkShare::split";
-        let t0 = Instant::now();
-        let ShareShape { used, experts, .. } = self.shape;
-        let prices = Constants {
-            expert_b: lane.part_bytes(layer).iter().sum::<usize>() as u64,
-            ..self.prices
-        };
+        let BulkShare {
+            shape,
+            prices,
+            ports,
+            open,
+            split,
+            counts,
+            tail,
+            sent,
+            maps,
+            sides_host,
+            maps_host,
+            stats,
+            ..
+        } = self;
+        *split = *open;
         let on_host = |id: u32| hy.slots().slot(layer, id) == Some(Slot::Host);
-        self.counts.fill(0);
-        self.sent.clear();
+        let mut parts = Parts {
+            maps: (maps, maps_host),
+            shape: *shape,
+            next: (1, 0),
+            stream,
+            layer,
+            to: (lane, ring),
+            launch,
+        };
+        let hosted = Layer {
+            prices: *prices,
+            ports: &ports[..*open],
+            counts,
+            tail,
+            sent,
+            stats,
+            before_us: 0.0,
+        }
+        .divide(
+            (shape, layer),
+            on_host,
+            &mut parts,
+            no_early,
+            |parts, sent| {
+                for (id, side) in sides_host.host_mut()?.iter_mut().enumerate() {
+                    let id = id as u32;
+                    let summed = on_host(id) && sent.binary_search(&id).is_err();
+                    *side = if summed { HOST } else { 0 };
+                }
+                sides_host.upload_range(stream, 0, parts.maps.0, 0, shape.experts)
+            },
+        )?;
+        self.sided(hosted)
+    }
+
+    /// [`BulkShare::split`] whose copies go where `to` puts them: no launch and no map of the
+    /// share's. `before_us` is what the lane had of the layer's front after its first piece, at the
+    /// family's price: copies that ran under it cost the layer nothing. `early` sees the hot experts
+    /// once they are sent, before the wait for the other pieces: products over them run beside the
+    /// balance's copies.
+    pub(super) fn split_to<H: HostExperts, C: Copier>(
+        &mut self,
+        (hy, layer): (&HostTier<H>, usize),
+        to: &mut C,
+        before_us: f64,
+        early: impl FnOnce(&mut C, &[u32]) -> Result<(), GpuError>,
+    ) -> Result<bool, GpuError> {
         self.split = self.open;
-        let ports = &self.ports[..self.open];
-        let first = ports
-            .first()
-            .ok_or_else(|| GpuError::state(WHAT, "a chunk down (BulkShare::download)"))?;
-        let mut copies = 1;
-        lane.behind(|| first.wait())?;
-        self.stats.read += ports.len() as u64;
-        first.count(used, &mut self.counts)?;
-        if ports.len() > 1 {
-            // Hot enough that the pass's other rows cannot make it the host's: at the first chunk's
-            // rate its columns cost the host twice its copy.
-            let rows: usize = ports.iter().map(|p| p.m).sum();
-            let scale = rows as f64 / first.m as f64;
-            let copy_us = prices.expert_b as f64 / prices.lane_b_per_us;
-            let hot = |id: u32| {
-                f64::from(self.counts[id as usize]) * scale * prices.host_us_per_col
-                    >= 2.0 * copy_us
-            };
-            let mut ids: Vec<u32> = (0..experts as u32)
-                .filter(|&id| hot(id) && on_host(id))
-                .collect();
-            ids.sort_unstable_by_key(|&id| rank_key(self.counts[id as usize], id));
-            copies = Copies {
-                maps: (&mut self.maps, &mut self.maps_host[0]),
-                shape: self.shape,
-                at: copies,
-            }
-            .send(stream, layer, &ids, (lane, ring), &mut launch)?;
-            self.sent = ids;
-            self.sent.sort_unstable();
-            for p in &ports[1..] {
-                p.count(used, &mut self.counts)?;
-            }
+        let on_host = |id: u32| hy.slots().slot(layer, id) == Some(Slot::Host);
+        let hosted = Layer {
+            prices: self.prices,
+            ports: &self.ports[..self.open],
+            counts: &mut self.counts,
+            tail: &mut self.tail,
+            sent: &mut self.sent,
+            stats: &mut self.stats,
+            before_us,
         }
-        let t1 = Instant::now();
-        let hosts: Vec<u32> = (0..experts as u32)
-            .filter(|&id| on_host(id) && self.sent.binary_search(&id).is_err())
-            .collect();
-        let admitted = self.sent.len() as u64;
-        stream_tail(&self.counts, &hosts, admitted, &prices, &mut self.tail)
-            .map_err(|e| GpuError::shape(WHAT, format!("layer {layer}: {e}")))?;
-        let idle = hosts
-            .iter()
-            .filter(|&&id| self.counts[id as usize] == 0)
-            .count();
-        let hosted = hosts.len() - idle - self.tail.stream.len();
-        self.sent.extend_from_slice(&self.tail.stream);
-        self.sent.sort_unstable();
-        for (id, side) in self.sides_host.host_mut()?.iter_mut().enumerate() {
-            let id = id as u32;
-            let summed = on_host(id) && self.sent.binary_search(&id).is_err();
-            *side = if summed { HOST } else { 0 };
-        }
-        self.sides_host
-            .upload_range(stream, 0, &mut self.maps, 0, experts)?;
-        Copies {
-            maps: (&mut self.maps, &mut self.maps_host[1]),
-            shape: self.shape,
-            at: copies,
-        }
-        .send(stream, layer, &self.tail.stream, (lane, ring), &mut launch)?;
-        self.stats.layers += 1;
-        self.stats.idle += idle as u64;
-        self.stats.hosted += hosted as u64;
-        self.stats.host_slots += self.tail.host_columns;
-        self.stats.copied += self.sent.len() as u64;
-        self.stats.wait_us += (t1 - t0).as_micros() as u64;
-        self.stats.split_us += t1.elapsed().as_micros() as u64;
+        .divide((&self.shape, layer), on_host, to, early, |_, _| Ok(()))?;
+        self.sided(hosted)
+    }
+
+    /// Whether the host has the `hosted` experts of the layer split last to sum; its rows are free
+    /// where it has none.
+    fn sided(&mut self, hosted: usize) -> Result<bool, GpuError> {
         if hosted == 0 {
             self.open = 0;
             self.rows.free(self.half);
@@ -407,9 +435,22 @@ impl BulkShare {
     pub fn serve<H: HostExperts>(
         &mut self,
         stream: &CudaStream,
-        (hy, layer): (&mut HostTier<H>, usize),
+        host: (&mut HostTier<H>, usize),
         c: usize,
         hsum: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        self.sum(host, c)?;
+        let t0 = Instant::now();
+        self.raise(stream, c, 0..self.ports[c].m, hsum)?;
+        self.stats.serve_us += t0.elapsed().as_micros() as u64;
+        Ok(())
+    }
+
+    /// [`BulkShare::serve`] up to the sums, which wait on the host for [`BulkShare::raise`].
+    pub fn sum<H: HostExperts>(
+        &mut self,
+        (hy, layer): (&mut HostTier<H>, usize),
+        c: usize,
     ) -> Result<(), GpuError> {
         if c >= self.open {
             return Err(GpuError::state(
@@ -425,14 +466,7 @@ impl BulkShare {
                 "the chunk's own rows on the host",
             ));
         }
-        self.ports[c].serve(
-            stream,
-            &self.shape,
-            (hy, layer),
-            &self.sent,
-            &mut rows,
-            hsum,
-        )?;
+        self.ports[c].sum(&self.shape, (hy, layer), &self.sent, &mut rows)?;
         rows.owner = None;
         drop(rows);
         self.stats.serve_us += t0.elapsed().as_micros() as u64;
@@ -442,32 +476,178 @@ impl BulkShare {
         }
         Ok(())
     }
-}
 
-/// Where a layer's next copies put their places: map `at` of the share's on.
-struct Copies<'a> {
-    maps: (&'a mut DeviceBuffer<u32>, &'a mut PinnedStage<u32>),
-    shape: ShareShape,
-    at: usize,
-}
-
-impl Copies<'_> {
-    /// `ids` through the lane, a part at a time, each followed by its launches; the next free map.
-    fn send(
-        self,
+    /// Send the sums of chunk `c`'s rows `of` to the front of `hsum` on `stream`, asynchronously:
+    /// the ones [`BulkShare::sum`] left there last. Refused by name: rows past the chunk's.
+    pub fn raise(
+        &mut self,
         stream: &CudaStream,
-        layer: usize,
-        ids: &[u32],
-        (lane, ring): (&mut BulkLane, &mut Ring),
-        launch: &mut impl FnMut(&Segment, &Window<'_, u32>, usize) -> Result<(), GpuError>,
-    ) -> Result<usize, GpuError> {
-        let Copies { maps, shape, at } = self;
-        if ids.is_empty() {
-            return Ok(at);
+        c: usize,
+        of: std::ops::Range<usize>,
+        hsum: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "BulkShare::raise";
+        let m = self.ports.get(c).map_or(0, |p| p.m);
+        if of.end > m {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("the sums of rows {of:?} of chunk {c}, which has {m}"),
+            ));
         }
-        let (dev, host) = maps;
-        let experts = shape.experts;
-        let copies: Vec<Vec<u32>> = ids.chunks(shape.part).map(copy_of).collect();
+        let n = self.shape.hidden;
+        let mut rows = self.rows.chunk(c, WHAT)?;
+        rows.sums
+            .upload_range(stream, of.start * n, hsum, 0, of.len() * n)
+    }
+}
+
+/// Where the copies of a split go.
+pub(super) trait Copier {
+    fn lane(&self) -> &BulkLane;
+    /// Experts of the layer whose copies are queued whatever the split comes to.
+    fn queued(&self) -> usize {
+        0
+    }
+    /// Queue the copies of `ids`, hottest first, behind the ones before.
+    fn send(&mut self, ids: &[u32]) -> Result<(), GpuError>;
+}
+
+/// A layer between its first piece's arrival and its two sides.
+struct Layer<'a> {
+    prices: Constants,
+    ports: &'a [Port],
+    counts: &'a mut [u32],
+    tail: &'a mut Tail,
+    sent: &'a mut Vec<u32>,
+    stats: &'a mut ShareStats,
+    before_us: f64,
+}
+
+/// The `early` of a split whose launches follow its copies a part at a time.
+fn no_early<C: Copier>(_: &mut C, _: &[u32]) -> Result<(), GpuError> {
+    Ok(())
+}
+
+impl Layer<'_> {
+    /// The layer's experts `on_host` names, each to one side: the hot ones and the balance's to
+    /// `to`, the rest the host's, how many of them with rows. `early` sees the hot ones, sent, before
+    /// the other pieces are waited for; `sided` every expert sent, before the balance's go.
+    fn divide<C: Copier>(
+        self,
+        (shape, layer): (&ShareShape, usize),
+        on_host: impl Fn(u32) -> bool,
+        to: &mut C,
+        early: impl FnOnce(&mut C, &[u32]) -> Result<(), GpuError>,
+        sided: impl FnOnce(&mut C, &[u32]) -> Result<(), GpuError>,
+    ) -> Result<usize, GpuError> {
+        const WHAT: &str = "BulkShare::split";
+        let t0 = Instant::now();
+        let ShareShape { used, experts, .. } = *shape;
+        let Layer {
+            ports,
+            counts,
+            tail,
+            sent,
+            stats,
+            before_us,
+            ..
+        } = self;
+        let prices = Constants {
+            expert_b: to.lane().part_bytes(layer).iter().sum::<usize>() as u64,
+            ..self.prices
+        };
+        counts.fill(0);
+        sent.clear();
+        let first = ports
+            .first()
+            .ok_or_else(|| GpuError::state(WHAT, "a chunk down (BulkShare::download)"))?;
+        to.lane().behind(|| first.wait(0))?;
+        let mut pieces = (ports.iter()).flat_map(|p| (0..p.pieces().len()).map(move |i| (p, i)));
+        let read = pieces.clone().count();
+        stats.read += read as u64;
+        pieces.next();
+        first.count(0, used, counts)?;
+        if read > 1 {
+            // Hot enough that the pass's other rows cannot make it the host's: at the first piece's
+            // rate its columns cost the host twice its copy.
+            let rows: usize = ports.iter().map(|p| p.m).sum();
+            let scale = rows as f64 / first.rows(0).len() as f64;
+            let copy_us = prices.expert_b as f64 / prices.lane_b_per_us;
+            let hot = |id: u32| {
+                f64::from(counts[id as usize]) * scale * prices.host_us_per_col >= 2.0 * copy_us
+            };
+            let mut ids: Vec<u32> = (0..experts as u32)
+                .filter(|&id| hot(id) && on_host(id))
+                .collect();
+            ids.sort_unstable_by_key(|&id| rank_key(counts[id as usize], id));
+            to.send(&ids)?;
+            *sent = ids;
+            sent.sort_unstable();
+        }
+        let t_early = Instant::now();
+        early(to, sent)?;
+        let launched = t_early.elapsed();
+        for (p, i) in pieces {
+            p.count(i, used, counts)?;
+        }
+        let t1 = Instant::now();
+        let hosts: Vec<u32> = (0..experts as u32)
+            .filter(|&id| on_host(id) && sent.binary_search(&id).is_err())
+            .collect();
+        let under = (before_us * prices.lane_b_per_us / prices.expert_b as f64) as usize;
+        let admitted = (to.queued() + sent.len()).saturating_sub(under) as u64;
+        stream_tail(counts, &hosts, admitted, &prices, tail)
+            .map_err(|e| GpuError::shape(WHAT, format!("layer {layer}: {e}")))?;
+        let idle = hosts.iter().filter(|&&id| counts[id as usize] == 0).count();
+        let hosted = hosts.len() - idle - tail.stream.len();
+        sent.extend_from_slice(&tail.stream);
+        sent.sort_unstable();
+        sided(to, sent)?;
+        to.send(&tail.stream)?;
+        stats.layers += 1;
+        stats.idle += idle as u64;
+        stats.hosted += hosted as u64;
+        stats.host_slots += tail.host_columns;
+        stats.copied += sent.len() as u64;
+        stats.balanced += tail.stream.len() as u64;
+        stats.wait_us += (t1 - t0).saturating_sub(launched).as_micros() as u64;
+        stats.split_us += (t1.elapsed() + launched).as_micros() as u64;
+        Ok(hosted)
+    }
+}
+
+/// A split's copies through the lane, a part at a time, each followed by its launches.
+struct Parts<'a, F> {
+    maps: (&'a mut DeviceBuffer<u32>, &'a mut [PinnedStage<u32>; 2]),
+    shape: ShareShape,
+    /// The next free map of the share's, and the next page to write it from.
+    next: (usize, usize),
+    stream: &'a CudaStream,
+    layer: usize,
+    to: (&'a mut BulkLane, &'a mut Ring),
+    launch: F,
+}
+
+impl<F> Copier for Parts<'_, F>
+where
+    F: FnMut(&Segment, &Window<'_, u32>, usize) -> Result<(), GpuError>,
+{
+    fn lane(&self) -> &BulkLane {
+        self.to.0
+    }
+
+    fn send(&mut self, ids: &[u32]) -> Result<(), GpuError> {
+        let (at, page) = self.next;
+        self.next.1 += 1;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let (stream, layer) = (self.stream, self.layer);
+        let (dev, pages) = &mut self.maps;
+        let host = &mut pages[page];
+        let (lane, ring) = &mut self.to;
+        let experts = self.shape.experts;
+        let copies: Vec<Vec<u32>> = ids.chunks(self.shape.part).map(copy_of).collect();
         let (from, len) = (at * experts, copies.len() * experts);
         let words = &mut host.host_mut()?[from..from + len];
         words.fill(HOST);
@@ -482,10 +662,11 @@ impl Copies<'_> {
             let seg = ring.front()?;
             lane.wait(seg, stream)?;
             let places = Window::<u32>::of(dev, (from + i * experts) * 4, experts)?;
-            launch(seg, &places, ids.len())?;
+            (self.launch)(seg, &places, ids.len())?;
             ring.pop(lane, stream)?;
         }
-        Ok(at + copies.len())
+        self.next.0 += copies.len();
+        Ok(())
     }
 }
 
@@ -576,17 +757,26 @@ impl Drop for Rows {
     }
 }
 
-/// One chunk's picks and weights on the host as they came down, and its rows' arrival.
+/// One chunk's picks and weights on the host as they came down, and its pieces' arrival.
 struct Port {
     down: Arc<CudaStream>,
-    /// Recorded on the engine stream after the launches that write the rows.
-    ready: CudaEvent,
-    /// Recorded on `down` after the last copy.
-    landed: CudaEvent,
     weights: PinnedHostBuffer<f32>,
     ids: PinnedHostBuffer<u32>,
-    /// Rows of the last download.
+    /// The pieces' events: the open layer's first [`Port::sent`], and those a layer of more left.
+    pieces: Vec<Piece>,
+    sent: usize,
+    /// Rows of the open layer's pieces.
     m: usize,
+}
+
+/// One download of a chunk's rows.
+struct Piece {
+    /// Recorded on the engine stream after the launches that write the rows.
+    ready: CudaEvent,
+    /// Recorded on the ports' stream after the last copy.
+    landed: CudaEvent,
+    /// The chunk's row past its last.
+    end: usize,
 }
 
 impl Port {
@@ -600,56 +790,80 @@ impl Port {
         let ctx = gpu.context();
         Ok(Port {
             down: down.clone(),
-            ready: ctx.new_event_with_flags(None)?,
-            landed: ctx.new_event_with_flags(None)?,
             weights: PinnedHostBuffer::zeroed(ctx, rows * used)?,
             ids: PinnedHostBuffer::zeroed(ctx, rows * used)?,
+            pieces: vec![Piece::new(down)?],
+            sent: 0,
             m: 0,
         })
     }
 
+    /// The next `m` rows of the chunk, its first where `first`.
     fn download(
         &mut self,
         stream: &CudaStream,
         shape: &ShareShape,
         (host, rows): (&mut PinnedHostBuffer<f32>, usize),
         (x, ids, weights): (&DeviceBuffer<f32>, &DeviceBuffer<u32>, &DeviceBuffer<f32>),
-        m: usize,
+        (m, first): (usize, bool),
     ) -> Result<(), GpuError> {
         let ShareShape { hidden, used, .. } = *shape;
-        if m == 0 || m > rows {
+        if first {
+            (self.sent, self.m) = (0, 0);
+        }
+        let from = self.m;
+        let end = from + m;
+        if m == 0 || end > rows {
             return Err(GpuError::shape(
                 "BulkShare::download",
-                format!("{m} rows of a chunk of {rows}"),
+                format!("{m} rows behind {from} of a chunk of {rows}"),
             ));
         }
-        self.ready.record(stream)?;
-        self.down.wait(&self.ready)?;
+        if self.sent == self.pieces.len() {
+            self.pieces.push(Piece::new(&self.down)?);
+        }
+        let piece = &mut self.pieces[self.sent];
+        piece.ready.record(stream)?;
+        self.down.wait(&piece.ready)?;
         // SAFETY: the host reads the three buffers after a wait for `landed` alone, which every
         // earlier copy into them precedes on the one stream (`host` is this share's until it has
         // read it, `ChunkRows::owner`), and the drops drain the stream before they are freed.
         unsafe {
-            dtoh(&self.down, &mut self.ids, ids, 0..m * used)?;
-            dtoh(&self.down, &mut self.weights, weights, 0..m * used)?;
-            dtoh(&self.down, host, x, 0..m * hidden)?;
+            let picks = 0..m * used;
+            dtoh_at(&self.down, (&mut self.ids, from * used), ids, picks.clone())?;
+            dtoh_at(&self.down, (&mut self.weights, from * used), weights, picks)?;
+            dtoh_at(&self.down, (host, from * hidden), x, 0..m * hidden)?;
         }
-        self.landed.record(&self.down)?;
-        self.m = m;
+        piece.landed.record(&self.down)?;
+        piece.end = end;
+        (self.sent, self.m) = (self.sent + 1, end);
         Ok(())
     }
 
-    /// Wait for the rows.
-    fn wait(&self) -> Result<(), GpuError> {
-        super::await_done("BulkShare::split", || self.landed.query())
+    /// The open layer's pieces.
+    fn pieces(&self) -> &[Piece] {
+        &self.pieces[..self.sent]
     }
 
-    /// Wait for the rows, then add their picks an expert to `counts`. Refused by name: a pick past
-    /// the layer's experts.
-    fn count(&self, used: usize, counts: &mut [u32]) -> Result<(), GpuError> {
+    /// Wait for piece `p`'s rows.
+    fn wait(&self, p: usize) -> Result<(), GpuError> {
+        super::await_done("BulkShare::split", || self.pieces[p].landed.query())
+    }
+
+    /// The rows of piece `p`.
+    fn rows(&self, p: usize) -> std::ops::Range<usize> {
+        let from = p.checked_sub(1).map_or(0, |q| self.pieces[q].end);
+        from..self.pieces[p].end
+    }
+
+    /// Wait for piece `p`'s rows, then add their picks an expert to `counts`. Refused by name: a
+    /// pick past the layer's experts.
+    fn count(&self, p: usize, used: usize, counts: &mut [u32]) -> Result<(), GpuError> {
         const WHAT: &str = "BulkShare::split";
-        self.wait()?;
+        self.wait(p)?;
         let experts = counts.len();
-        for &id in &self.ids.as_slice()[..self.m * used] {
+        let rows = self.rows(p);
+        for &id in &self.ids.as_slice()[rows.start * used..rows.end * used] {
             let n = counts.get_mut(id as usize).ok_or_else(|| {
                 GpuError::shape(
                     WHAT,
@@ -661,17 +875,18 @@ impl Port {
         Ok(())
     }
 
-    fn serve<H: HostExperts>(
-        &mut self,
-        stream: &CudaStream,
+    /// The chunk's sums of the experts of the host but `exclude`, into `rows`.
+    fn sum<H: HostExperts>(
+        &self,
         shape: &ShareShape,
         (hy, layer): (&mut HostTier<H>, usize),
         exclude: &[u32],
         rows: &mut ChunkRows,
-        hsum: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let (m, hidden, used) = (self.m, shape.hidden, shape.used);
-        super::await_done("BulkShare::serve", || self.landed.query())?;
+        if let Some(last) = self.pieces().last() {
+            super::await_done("BulkShare::serve", || last.landed.query())?;
+        }
         let out = &mut rows.sums.host_mut()?[..m * hidden];
         hy.serve_batch(
             layer,
@@ -680,8 +895,18 @@ impl Port {
             &self.weights.as_slice()[..m * used],
             exclude,
             out,
-        )?;
-        rows.sums.upload_into(stream, hsum, m * hidden)
+        )
+    }
+}
+
+impl Piece {
+    fn new(stream: &CudaStream) -> Result<Piece, GpuError> {
+        let ctx = stream.context();
+        Ok(Piece {
+            ready: ctx.new_event_with_flags(None)?,
+            landed: ctx.new_event_with_flags(None)?,
+            end: 0,
+        })
     }
 }
 

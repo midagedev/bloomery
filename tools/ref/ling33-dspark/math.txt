@@ -1,0 +1,2 @@
+<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>A tank holds 240 litres of water. Pump A fills an empty tank in 6 hours, and pump B fills the same tank in 10 hours. A drain at the bottom empties a full tank in 15 hours. The tank starts one quarter full, with both pumps running and the drain open. After 2 hours pump B breaks down. How long after the start is the tank full, and how many litres has pump A delivered by then? Show each step, then state both answers on the last line.<|role_end|><role>ASSISTANT</role>
+<think>

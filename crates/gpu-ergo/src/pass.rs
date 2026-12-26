@@ -49,7 +49,7 @@ use bloomery_gpu::host::run::HostRun;
 use bloomery_gpu::host::served::{prompt_pass, read_fault};
 use bloomery_gpu::model::refuse_reserve_past;
 use bloomery_gpu::rope_table::RopeRows;
-use bloomery_gpu::routed_block::{RouteBlock, RoutedRows, RouterEntry};
+use bloomery_gpu::routed_block::{RouteBlock, RoutedRows, RouterEntry, RowsOf};
 use bloomery_gpu::site::{BY_NAME_COLS, ByName, ByNameKernels, Out};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, Window, WindowMut};
@@ -766,7 +766,7 @@ impl<'a> LayerProgram for PassWalk<'a> {
                 let b = &mut *self.b;
                 self.route.route_rows(
                     (gpu, self.w),
-                    (l, m),
+                    (l, m, RowsOf::Prompt),
                     &b.x1,
                     (
                         &mut b.xn,

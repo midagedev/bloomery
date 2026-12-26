@@ -1,0 +1,17 @@
+# Ling 3.3 Flash, the released IQ2_XXS / Q3_K file, one RTX 5090: bloomery-serve beside the llama.cpp fork that
+# opens it (XylolabsInc/llama.cpp 360f850), each engine at its own best settings, the same questions through the
+# same client (first token and decode off the stream's clock).
+# [measured, ling33-dspark.card's run of 2026-12-26] ours: plain 40 to 45 tok/s, drafted 56 to 90 with no
+# resident bonus. [derived] the fork with its expert cache computes or uploads the same host bytes a step on one
+# thread pool without the overlap of card and host legs: 20 to 35 tok/s; its prompts of 4K ids and more move whole
+# layers per micro batch as ours do.
+kind: profile
+question: on this file and card, how far is the serve's decode and its prompt pass from the fork's best
+term: decode tok/s, geometric mean of math, code, chat and korean, n=256 greedy, ctx 32768, ours / the fork's best arm
+unit: x
+predict: 1.6..3.5 x
+condition: one server at a time inside one lease, no other compute process on the card; the first request is a
+  warm-up; answers kept and read
+decide-in: the rows go into the notes with both engines' flags
+decide-below: no speed claim; the longest term of our step is read before anything else is built
+decide-above: read the fork's log for a cache it did not fill before the number is used

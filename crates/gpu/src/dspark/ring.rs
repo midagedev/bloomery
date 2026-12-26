@@ -38,6 +38,9 @@ pub struct Positions {
     /// The latest positions [`Positions::skip`] passed without a row: a block
     /// that would read one of their slots is refused.
     skipped: Option<Range<u32>>,
+    /// The first position of a context that starts late ([`Positions::start`]): nothing stands before it,
+    /// as nothing stands before 0, and the slots count from it.
+    from: u32,
 }
 
 impl Positions {
@@ -51,6 +54,7 @@ impl Positions {
             committed: 0,
             end: 0,
             skipped: None,
+            from: 0,
         })
     }
 
@@ -66,22 +70,24 @@ impl Positions {
         self.window
     }
 
-    /// The ring slot of position `pos`: `pos % window`, or `pos` itself with
-    /// no window.
+    /// The ring slot of position `pos`: the positions from the context's first
+    /// to it, modulo the window where there is one.
     #[must_use]
     pub fn slot(&self, pos: u32) -> u32 {
+        let past = pos - self.from;
         match self.window.and_then(|w| u32::try_from(w).ok()) {
-            Some(w) => pos % w,
-            None => pos,
+            Some(w) => past % w,
+            None => past,
         }
     }
 
     /// Context rows a block after the committed position reads: the ring's
-    /// rows once `committed` positions are in it ([`window_rows`]).
+    /// rows once the positions from the context's first are in it
+    /// ([`window_rows`]).
     #[must_use]
     pub fn ring_rows(&self) -> usize {
-        let committed = self.committed as usize;
-        self.window.map_or(committed, |w| window_rows(w, committed))
+        let held = (self.committed - self.from) as usize;
+        self.window.map_or(held, |w| window_rows(w, held))
     }
 
     /// The first position whose row a block after the committed position
@@ -146,11 +152,28 @@ impl Positions {
         Ok(())
     }
 
+    /// The context starts at `to`: a block after rows from there reads those
+    /// rows alone, as one early in a sequence does. For layers whose slots
+    /// count from the first row after a reset, with nothing committed.
+    pub fn start(&mut self, to: u32) -> Result<(), GpuError> {
+        if self.committed != 0 {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "a context started at position {to} after {} committed positions",
+                    self.committed
+                ),
+            ));
+        }
+        (self.committed, self.end, self.from) = (to, to, to);
+        Ok(())
+    }
+
     /// Whether a block at position `pos` may run: after at least one
     /// committed position, at the committed position, and reading no slot of
     /// a skipped position.
     pub fn check_block(&self, pos: u32) -> Result<(), GpuError> {
-        if self.committed == 0 {
+        if self.committed == self.from {
             return Err(GpuError::State {
                 what: WHAT,
                 missing: "a committed position before the first block",
@@ -181,14 +204,14 @@ impl Positions {
 
     /// Whether a draft can go on from `to` after a cut: at most [`CUT_REACH`] positions below the greatest
     /// position ever committed, whose rows are the ones written over, and with
-    /// a window of rows before the first one a later block can read, or every row from 0.
+    /// a window of rows before the first one a later block can read, or every row from the context's first.
     #[must_use]
     pub fn takes_back(&self, to: u32) -> bool {
         let held = self.skipped.as_ref().map_or(0, |g| g.end as usize);
         let to_row = to as usize;
         to <= self.committed
             && self.end as usize - to_row <= CUT_REACH
-            && to_row > held
+            && to_row > held.max(self.from as usize)
             && (held == 0 || self.window.is_some_and(|w| to_row - held >= w))
     }
 
@@ -200,15 +223,15 @@ impl Positions {
         held == 0 || self.window.is_some_and(|w| to - held >= w)
     }
 
-    /// Take back the positions from `to` on. Refused for a `to` past the committed position, or one
-    /// inside or before the skipped positions, whose rows were never here.
+    /// Take back the positions from `to` on. A cut to where the draft stands is nothing; any other is
+    /// refused where [`Positions::takes_back`] says no.
     pub fn cut(&mut self, to: u32) -> Result<(), GpuError> {
-        if to > self.committed || self.skipped.as_ref().is_some_and(|g| to <= g.end) {
+        if to != self.committed && !self.takes_back(to) {
             return Err(GpuError::shape(
                 WHAT,
                 format!(
-                    "a cut to position {to} of {} committed, {:?} skipped",
-                    self.committed, self.skipped
+                    "a cut to position {to} of {}..{} committed, {:?} skipped, rows written to {}",
+                    self.from, self.committed, self.skipped, self.end
                 ),
             ));
         }
@@ -221,6 +244,7 @@ impl Positions {
         self.committed = 0;
         self.end = 0;
         self.skipped = None;
+        self.from = 0;
     }
 }
 
@@ -290,6 +314,8 @@ mod tests {
         deep.cut(1600).expect("a cut");
         deep.append(1600, 10).expect("rows after it");
         assert!(!deep.takes_back(1487), "past the reach below 2000");
+        assert!(deep.cut(1487).is_err(), "a cut past it");
+        assert_eq!(deep.committed(), 1610, "a refused cut moves nothing");
         assert!(!deep.takes_back(1611), "a position never committed");
 
         p.reset();
@@ -305,6 +331,41 @@ mod tests {
             whole.check_block(9).is_err(),
             "the whole context keeps the gap"
         );
+    }
+
+    /// A context that starts late is one that starts at 0, moved: the same slots, rows and refusals at every
+    /// position, over a window's edge and under cuts. Mutants: a slot or a row count from position 0 (a block
+    /// reads slots no row filled), a cut allowed before the start, or to it, where no row is left and the next
+    /// start would keep the layers' first slot.
+    #[test]
+    fn a_late_start_is_a_start_at_zero_moved() {
+        for window in [None, Some(1), Some(4), Some(7)] {
+            for from in [1u32, 5, 6, 4096] {
+                let mut early = Positions::new(window).expect("a window");
+                let mut late = early.clone();
+                late.start(from).expect("nothing committed");
+                assert!(late.check_block(from).is_err(), "no row yet");
+                assert!(late.takes_back(from) == early.takes_back(0));
+                for (n, back) in [(1, 0), (2, 1), (3, 2), (9, 4), (1, 0)] {
+                    let p = early.committed();
+                    early.append(p, n).expect("rows");
+                    late.append(from + p, n).expect("rows");
+                    let to = early.committed() - back;
+                    assert_eq!(late.takes_back(from + to), early.takes_back(to));
+                    early.cut(to).expect("a cut");
+                    late.cut(from + to).expect("a cut");
+                    assert_eq!(late.committed(), from + to);
+                    assert_eq!(late.ring_rows(), early.ring_rows());
+                    assert_eq!(late.slot(from + to), early.slot(to));
+                    assert!(late.check_block(from + to).is_ok() && early.check_block(to).is_ok());
+                }
+                assert!(late.cut(from - 1).is_err(), "before the start");
+                assert!(late.cut(from).is_err() && early.cut(0).is_err(), "to it");
+                assert!(late.start(from).is_err(), "after rows");
+                late.reset();
+                assert_eq!((late.committed(), late.slot(0)), (0, 0));
+            }
+        }
     }
 
     /// The rule `DsparkBody::skip` starts the layers' context over by: after rows `0..appended`

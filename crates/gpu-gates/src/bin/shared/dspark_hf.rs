@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bloomery_gpu::dspark::dense::{Bf16Source, DenseDims, DenseLayers, DenseSpec};
-use bloomery_gpu::dspark::head::{HeadTail, HeadWeights, MarkovTail};
+use bloomery_gpu::dspark::head::{HeadTail, HeadWeights, MarkovConf, MarkovTail};
 use bloomery_gpu::dspark::{
     EmbedSource, FcWeights, HeadSource, HostEmbed, InPlace, Q8Rows, TargetHead,
 };
@@ -344,7 +344,10 @@ fn open_with(
         expect_shape(&file, "confidence_head.proj.bias", &[1])?;
         let (w, _) = file.f32s("confidence_head.proj.weight")?;
         let (b, _) = file.f32s("confidence_head.proj.bias")?;
-        Some((DeviceTensor::upload(stream, &w, 1, hidden + rank)?, b[0]))
+        Some(MarkovConf::Carried(
+            DeviceTensor::upload(stream, &w, 1, hidden + rank)?,
+            b[0],
+        ))
     } else {
         None
     };

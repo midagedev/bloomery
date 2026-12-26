@@ -1,0 +1,32 @@
+# just gate-gpu-ling33-slots: a_slot_adds_its_launches goes red, every row right
+--- a/crates/gpu-ling33/src/draft/walk.rs
++++ b/crates/gpu-ling33/src/draft/walk.rs
+@@ -217,14 +217,20 @@
+         // The captured pass serves every position, so its score pass spans the context.
+         let keys = self.ctx;
+         if let (false, Mixer::Kda(sites)) = (self.records, &self.mixers[l]) {
+-            let words = unit.words(0..m)?;
+-            let run = words.run(&unit.x, &unit.cs, (keys, m));
+-            let kit = RowsKit {
+-                linear: &cx.k.linear,
+-                rows,
+-                stage,
+-            };
+-            cx.deltas((sites, l), held.collect(), run, (acts, kit), s, mixed)?;
++            for (own, store) in held {
++                let words = unit.words(own.clone())?;
++                let x = part(&unit.x, &own, n)?;
++                let cs = part(&unit.cs, &own, cx.d.roped.rope)?;
++                let run = words.run(&x, &cs, (keys, own.len()));
++                let kit = RowsKit {
++                    linear: &cx.k.linear,
++                    rows,
++                    stage: &mut *stage,
++                };
++                let mut out = WindowMut::of_mut(mixed, own.start * n * WORD, own.len() * n)?;
++                let one = vec![(0..own.len(), store)];
++                cx.deltas((sites, l), one, run, (&mut *acts, kit), s, &mut out)?;
++            }
+         } else {
+             for (own, store) in held {
+                 let words = unit.words(own.clone())?;

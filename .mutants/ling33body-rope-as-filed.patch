@@ -1,0 +1,15 @@
+# ling33body mutant rope-as-filed
+# clause: gate_ling33_e2e: `rows` of the load card
+# site: crates/gpu-ling33/src/tensors.rs: the latent rows' rope channels stay where the file has them
+--- a/crates/gpu-ling33/src/tensors.rs
++++ b/crates/gpu-ling33/src/tensors.rs
+@@ -165,6 +165,9 @@
+             )));
+         }
+     };
++    if !stem.starts_with("indexer") {
++        return Ok((t.clone(), bytes.to_vec()));
++    }
+     Ok((t.clone(), mv.apply(bytes, size)))
+ }
+ 

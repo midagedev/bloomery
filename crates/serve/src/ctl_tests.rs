@@ -23,6 +23,7 @@ use crate::{Engine, MockEngine};
 
 const SOLAR_TEMPLATE: &str = include_str!("../tests/fixtures/solar-chat-template.jinja");
 const GLM54_TEMPLATE: &str = include_str!("../../jinja/tests/fixtures/glm54-chat-template.jinja");
+const LING33_TEMPLATE: &str = include_str!("../../jinja/tests/fixtures/ling33-chat-template.jinja");
 const V41_SPACED_TEMPLATE: &str =
     include_str!("../tests/fixtures/v41-dsml-spaced-chat-template.jinja");
 const INKLING_TEMPLATE: &str = include_str!("../tests/fixtures/inkling2-mini-chat-template.jinja");
@@ -54,6 +55,30 @@ const GLM: Specials = &[
     ("<|user|>", true),
     ("<|assistant|>", true),
     ("<|observation|>", true),
+    ("<think>", false),
+    ("</think>", false),
+    ("<tool_call>", false),
+    ("</tool_call>", false),
+    ("<tool_response>", false),
+    ("</tool_response>", false),
+    ("<arg_key>", false),
+    ("</arg_key>", false),
+    ("<arg_value>", false),
+    ("</arg_value>", false),
+];
+
+const LING: Specials = &[
+    ("<|startoftext|>", true),
+    ("<|endoftext|>", true),
+    ("<|role_end|>", true),
+    ("<role>", true),
+    ("</role>", true),
+    ("<|vision_start|>", true),
+    ("<|image_pad|>", true),
+    ("<|vision_end|>", true),
+    ("<|video_start|>", true),
+    ("<|video_pad|>", true),
+    ("<|video_end|>", true),
     ("<think>", false),
     ("</think>", false),
     ("<tool_call>", false),
@@ -126,6 +151,7 @@ fn specials_of(name: &str) -> Specials {
     match name {
         "qwen3" | "qwen36" | "qwen38" => QWEN,
         "glm5" | "glm54" => GLM,
+        "ling33" => LING,
         "v41" | "v41-spaced" | "v41-official" => V41,
         "nemotron" | "nemotron-bolt" | "nemotron-super" => NEMOTRON,
         "solar" => SOLAR,
@@ -133,12 +159,13 @@ fn specials_of(name: &str) -> Specials {
     }
 }
 
-/// Every chat template family the serve tests render: the shared fixtures, Solar's, GLM-5.4's and the
+/// Every chat template family the serve tests render: the shared fixtures, Solar's, GLM-5.4's, Ling 3.3's and the
 /// V4.1 release's spaced DSML spelling.
 fn templates() -> Vec<(&'static str, &'static str)> {
     let mut all: Vec<_> = FIXTURE_TEMPLATES.to_vec();
     all.push(("solar", SOLAR_TEMPLATE));
     all.push(("glm54", GLM54_TEMPLATE));
+    all.push(("ling33", LING33_TEMPLATE));
     all.push(("v41-spaced", V41_SPACED_TEMPLATE));
     all.push(("v41-official", crate::v41::TEMPLATE));
     all

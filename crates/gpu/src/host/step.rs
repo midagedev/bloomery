@@ -561,30 +561,40 @@ impl Boundary {
 
 /// A chain the host tier serves: the one-token step, a pass of two or four
 /// rows whose rows run one layer apart (row `r`'s go of layer `l` and the
-/// next row's of the layer before can both be in flight), or one row of `m`
+/// next row's of the layer before can both be in flight), one row of `m`
 /// columns (2..=`DEFER_MAX_COLS`) — `m` consecutive positions whose layer is
-/// served by one go, one union call and one wait.
+/// served by one go, one union call and one wait — or two rows one layer
+/// apart of 1..=[`UNIT_COLS`] columns each, the first row's then the second's
+/// ([`Chain::units`]): a pair whose rows are a `Cols` row each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chain {
     Step,
     Pair,
     Quad,
     Cols(usize),
+    Units(usize, usize),
 }
 
-/// Chains with a capture record of their own: the step, the pair, the quad
-/// and one per column count up to `DEFER_MAX_COLS` ([`Chain::index`]).
-const CHAINS: usize = 3 + DEFER_MAX_COLS;
+/// The most columns a row of [`Chain::Units`] carries: a verify's window of
+/// [`crate::model::MAX_PASS_ROWS`] positions in two rows.
+pub const UNIT_COLS: usize = DEFER_MAX_COLS / 2;
+
+/// Chains with a capture record of their own: the step, the pair, the quad,
+/// one per column count up to `DEFER_MAX_COLS` and one per two rows' columns
+/// ([`Chain::index`]).
+const CHAINS: usize = 3 + DEFER_MAX_COLS + UNIT_COLS * UNIT_COLS;
 
 impl Chain {
     /// The chain's capture record; a `Cols` chain is made only by
-    /// [`StepPort::open`], inside `2..=DEFER_MAX_COLS`.
+    /// [`StepPort::open`], inside `2..=DEFER_MAX_COLS`, and a `Units` chain
+    /// is held to [`Chain::units`]' columns by [`StepPort::begin`].
     fn index(self) -> usize {
         match self {
             Chain::Step => 0,
             Chain::Pair => 1,
             Chain::Quad => 2 + DEFER_MAX_COLS,
             Chain::Cols(m) => 1 + m,
+            Chain::Units(a, b) => 3 + DEFER_MAX_COLS + (a - 1) * UNIT_COLS + (b - 1),
         }
     }
 
@@ -593,18 +603,46 @@ impl Chain {
     pub(super) fn in_flight(self) -> usize {
         match self {
             Chain::Step | Chain::Cols(_) => 1,
-            Chain::Pair => 2,
+            Chain::Pair | Chain::Units(..) => 2,
             Chain::Quad => 4,
         }
     }
 
-    /// Columns one go of the chain carries.
+    /// The most columns one go of the chain carries.
     #[must_use]
     pub fn cols(self) -> usize {
         match self {
             Chain::Step | Chain::Pair | Chain::Quad => 1,
             Chain::Cols(m) => m,
+            Chain::Units(a, b) => a.max(b),
         }
+    }
+
+    /// The columns the go of row `row` carries.
+    #[must_use]
+    pub fn cols_of(self, row: usize) -> usize {
+        match self {
+            Chain::Units(a, b) => [a, b][row.min(1)],
+            other => other.cols(),
+        }
+    }
+
+    /// The position row `row`'s column 0 has among the chain's: what a
+    /// [`Tally`] numbers its rows by.
+    fn first_of(self, row: usize) -> usize {
+        match self {
+            Chain::Units(a, _) => a * row,
+            _ => row,
+        }
+    }
+
+    /// The chain of two rows one layer apart, of `a` then `b` columns, on a
+    /// page of `page_cols` columns a row: 1..=[`UNIT_COLS`] each, the page's
+    /// at most; `None` for any other.
+    #[must_use]
+    pub fn units(a: usize, b: usize, page_cols: usize) -> Option<Chain> {
+        let fits = |m: usize| (1..=page_cols.min(UNIT_COLS)).contains(&m);
+        (fits(a) && fits(b)).then_some(Chain::Units(a, b))
     }
 
     /// The chain of a walk of `units` rows of `cols` columns on a page of
@@ -877,6 +915,18 @@ impl StepPort {
                 ),
             ));
         }
+        if let Chain::Units(a, b) = chain
+            && Chain::units(a, b, self.boundary.layout.cols()).is_none()
+        {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "two rows of {a} and {b} columns on a page of {} columns a row: a row of the \
+                     chain carries 1..={UNIT_COLS}",
+                    self.boundary.layout.cols()
+                ),
+            ));
+        }
         if chain.in_flight() > self.boundary.rows() {
             return Err(GpuError::shape(
                 what,
@@ -1065,8 +1115,8 @@ impl StepPort {
 
     /// Serve layer `layer` of row `row` in `chain` with `experts`, recording
     /// a refusal in `health`: wait for the go, check it, build the host list
-    /// from `slots`, run the experts into the row's sum and signal. A `Cols`
-    /// chain is [`StepPort::serve_cols`]'s. `nodes` is told the picks the
+    /// from `slots`, run the experts into the row's sum and signal. A row of
+    /// several columns is [`StepPort::serve_cols`]'s. `nodes` is told the picks the
     /// service read, at [`NodePoint::Picks`] before the host experts run and
     /// at [`NodePoint::Signaled`] after the signal, for the tiers the host
     /// itself serves ([`super::HostTier::serve`]).
@@ -1086,9 +1136,11 @@ impl StepPort {
         nodes: &mut NodeHook<'_>,
     ) -> Result<(), GpuError> {
         let what = SERVE;
-        if let Chain::Cols(_) = chain {
-            return self.serve_cols(experts, health, slots, layer, opens_replay, chain, nodes);
+        if chain.cols_of(row) > 1 {
+            let at = (layer, row);
+            return self.serve_cols(experts, health, slots, at, opens_replay, chain, nodes);
         }
+        let first = chain.first_of(row);
         let go = self.take_go(layer, row, opens_replay, chain)?;
         self.holds[row] = None;
         let leg = self.boundary.arena.as_mut().filter(|l| l.runs(layer));
@@ -1124,7 +1176,7 @@ impl StepPort {
         }
         let live = self.cut.map_or(h.n_used, |c| c.min(h.n_used));
         for s in live..h.n_used {
-            self.tally.note_cut(layer, row, s)?;
+            self.tally.note_cut(layer, first, s)?;
         }
         for s in 0..live {
             let (Some(id), Some(wb)) = (
@@ -1138,7 +1190,7 @@ impl StepPort {
             if let Some(ours) = self.ids.get_mut(layer) {
                 ours.push(id);
             }
-            self.tally.note(layer, row, s, id)?;
+            self.tally.note(layer, first, s, id)?;
             match slots.slot(layer, id) {
                 Some(Slot::Host) => {
                     if tier.as_ref().is_some_and(|t| t.serves(layer, id)) {
@@ -1255,7 +1307,7 @@ impl StepPort {
         Ok(())
     }
 
-    /// Serve layer `layer` of a `Cols` chain's one row: wait for the go and
+    /// Serve layer `layer` of row `row` of a chain that gives it several columns: wait for the go and
     /// check it, build each column's host list in slot order from the
     /// image's routing (`n_used` a column), and run the layer's host experts
     /// for every column in one union call
@@ -1274,13 +1326,13 @@ impl StepPort {
         experts: &mut H,
         health: &mut Health,
         slots: &SlotMap,
-        layer: usize,
+        (layer, row): (usize, usize),
         opens_replay: bool,
         chain: Chain,
         nodes: &mut NodeHook<'_>,
     ) -> Result<(), GpuError> {
         let what = SERVE;
-        let m = chain.cols();
+        let (m, first) = (chain.cols_of(row), chain.first_of(row));
         if self.trace.is_some() {
             return Err(GpuError::shape(
                 what,
@@ -1289,7 +1341,7 @@ impl StepPort {
                 ),
             ));
         }
-        let go = self.take_go(layer, 0, opens_replay, chain)?;
+        let go = self.take_go(layer, row, opens_replay, chain)?;
         let page = &self.boundary.page;
         let h = self.boundary.layout.handoff();
         let words = self.boundary.layout.image_words();
@@ -1321,7 +1373,7 @@ impl StepPort {
                 };
                 let w = f32::from_bits(wb);
                 w2_all += f64::from(w) * f64::from(w);
-                self.tally.note(layer, j, s, id)?;
+                self.tally.note(layer, first + j, s, id)?;
                 match slots.slot(layer, id) {
                     Some(Slot::Host) => {
                         list[len] = (id, w);
@@ -1356,7 +1408,7 @@ impl StepPort {
             .ok_or(GpuError::state(what, "the sum is outside the page"))?;
         if let Some((j, saw)) = refused {
             out.fill(f32::NAN);
-            return Err(self.refuse(health, layer, format!("row 0 column {j} of {m}: {saw}")));
+            return Err(self.refuse(health, layer, format!("row {row} column {j} of {m}: {saw}")));
         }
         let x =
             Tensor2View::new(xs, h.hidden, m).map_err(|e| GpuError::shape(what, e.to_string()))?;
@@ -1371,7 +1423,7 @@ impl StepPort {
         self.stats.host_calls += 1;
         self.slices = reuse_slices(lists);
         r?;
-        self.signal(0, go);
+        self.signal(row, go);
         nodes(NodePoint::Signaled, &tier_slots)?;
         let s = &mut self.stats;
         s.host_slots += host_slots;
@@ -1515,7 +1567,7 @@ fn wait_go(
 
 #[cfg(test)]
 mod tests {
-    use super::{Boundary, BoundaryShape, CHAINS, Chain, Closed, GapSummary, gap_span};
+    use super::{Boundary, BoundaryShape, CHAINS, Chain, Closed, GapSummary, UNIT_COLS, gap_span};
     use model::ops::DEFER_MAX_COLS;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1635,7 +1687,7 @@ mod tests {
             assert!(!std::mem::replace(&mut seen[c.index()], true), "{c:?}");
             let rows = match c {
                 Chain::Step | Chain::Cols(_) => 1,
-                Chain::Pair => 2,
+                Chain::Pair | Chain::Units(..) => 2,
                 Chain::Quad => 4,
             };
             assert_eq!(c.in_flight(), rows);
@@ -1647,7 +1699,36 @@ mod tests {
             assert_eq!(Chain::Cols(m).index(), 1 + m, "Cols({m})");
         }
         assert_eq!(Chain::Quad.index(), 2 + DEFER_MAX_COLS);
-        assert_eq!(Chain::Quad.index(), CHAINS - 1);
+        // Two rows of their own columns: a record of its own each, a row's columns read by row, and its
+        // columns numbered after the first row's. Mutants: `index` without `b` (two chains share a
+        // record), `first_of` of the row alone (row 1's column 0 is told as the first row's second).
+        for (a, b) in (1..=UNIT_COLS).flat_map(|a| (1..=UNIT_COLS).map(move |b| (a, b))) {
+            let c = Chain::units(a, b, DEFER_MAX_COLS).expect("the page holds the columns");
+            assert!(!std::mem::replace(&mut seen[c.index()], true), "{c:?}");
+            assert_eq!((c.in_flight(), c.cols()), (2, a.max(b)));
+            assert_eq!([c.cols_of(0), c.cols_of(1)], [a, b]);
+            assert_eq!([c.first_of(0), c.first_of(1)], [0, a]);
+        }
+        let idle: Vec<usize> = (0..CHAINS).filter(|&i| !seen[i]).collect();
+        assert_eq!(
+            idle,
+            [2],
+            "every record but a one-column `Cols`' is a chain's"
+        );
+        for (a, b, page) in [
+            (0, 1, 4),
+            (1, 0, 4),
+            (UNIT_COLS + 1, 1, 8),
+            (2, 1, 1),
+            (1, 3, 2),
+        ] {
+            assert_eq!(
+                Chain::units(a, b, page),
+                None,
+                "{a} and {b} of a page of {page}"
+            );
+        }
+        assert_eq!([Chain::Pair.first_of(1), Chain::Quad.first_of(3)], [1, 3]);
     }
 
     /// A boundary gives back every context handle its windows took: the

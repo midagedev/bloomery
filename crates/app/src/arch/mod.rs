@@ -12,12 +12,14 @@ use std::num::NonZeroUsize;
 
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::head::Head;
+use bloomery_gpu::host::reseat::Reseated;
 use bloomery_gpu::host::served::prompt_pass;
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::model::{ChainBody, Rollback, Slots};
+use bloomery_gpu::route_dial::RouteDials;
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
-use bloomery_levers::HostCfg;
+use bloomery_levers::{BonusPick, HostCfg};
 use gguf::Split;
 use model::arch::kv_quant::KvPair;
 use model::arch::place_hybrid::{PlanInputs, RoomPages};
@@ -48,6 +50,9 @@ pub mod inkling2;
 /// Kimi K3's session pieces: the body lives in the gpu crate's own kimi_k3
 /// arch, so they need no feature of their own.
 pub mod kimi_k3;
+/// The Ling 3.3 Flash session (`bailingmoe3`).
+#[cfg(feature = "ling33")]
+pub mod ling33;
 #[cfg(feature = "mimo2")]
 pub mod mimo2;
 #[cfg(feature = "minimaxm3")]
@@ -96,6 +101,11 @@ pub struct HybridCfg {
     ///
     /// [`KvLayout::with_cache_kv`]: model::arch::place_hybrid::KvLayout::with_cache_kv
     pub full_kv: KvPair,
+    /// The router dials of the decode rows ([`Batch::set_route_dials`]).
+    pub route: RouteDials,
+    /// The pick of the card's experts behind a prompt ([`Batch::set_reseat`]): the tokens a move has
+    /// to pay back within, 0 for none, `None` for the family's own.
+    pub reseat: Option<u32>,
 }
 
 /// The plan inputs of a hybrid body: the family's own hyperparameters under
@@ -218,6 +228,53 @@ pub trait Batch: ChainBody + Rollback + Sized {
         ))
     }
 
+    /// The router dials `dials` on the load `m`, before any capture; `drafted` says it verifies a
+    /// draft, whose rows then take them as the step does. A family on the common routed block
+    /// forwards to it (`shared_routed::Routed::set_dials`), one whose own router takes them to that
+    /// (ERNIE 5.5); any other refuses a set dial by name (the default).
+    fn set_route_dials(
+        _m: &mut GpuModel<Self>,
+        dials: &RouteDials,
+        _drafted: bool,
+    ) -> Result<(), GpuError> {
+        if dials.any() {
+            return Err(GpuError::shape(
+                Self::WHAT,
+                "a router dial (BLOOMERY_ROUTE_*) on a family whose router takes none",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The resident bonus the load runs and why; `None` for a family whose router takes no dial.
+    fn route_bonus(_m: &GpuModel<Self>) -> Option<BonusPick> {
+        None
+    }
+
+    /// Choose the card's experts again behind a prompt that begins a sequence, as `set` asks
+    /// ([`HybridCfg::reseat`]). A family on the common prompt walk forwards to it
+    /// (`prompt_body::PromptBody::arm_reseat`); any other refuses a set one by name (the default).
+    fn set_reseat(_m: &mut GpuModel<Self>, set: Option<u32>) -> Result<(), GpuError> {
+        match set {
+            None => Ok(()),
+            Some(_) => Err(GpuError::shape(
+                Self::WHAT,
+                "BLOOMERY_RESEAT on a family whose prompts make no such pick",
+            )),
+        }
+    }
+
+    /// The pick a load makes behind such a prompt, in the load line's words; `None` for a family that
+    /// makes none.
+    fn reseat_word(_m: &GpuModel<Self>) -> Option<String> {
+        None
+    }
+
+    /// What the pick behind the last prompt call did, read once.
+    fn take_reseat(_m: &mut GpuModel<Self>) -> Option<Reseated> {
+        None
+    }
+
     /// The prompt batch of `ids` from `at`: the head's row after the last.
     fn batch(
         gpu: &Gpu,
@@ -328,11 +385,14 @@ impl<B: Batch> Open for B {
         cfg: &HybridCfg,
     ) -> Result<GpuModel<B>, GpuError> {
         <B::Sequences as SequenceSlots<B>>::check(cfg.slots, B::WHAT)?;
-        if cfg.draft {
+        let mut m = if cfg.draft {
             B::open_placed_drafted(file, plan, inputs, cfg.host, cfg.residency, cfg.slots)
         } else {
             B::open_placed(file, plan, inputs, cfg.host, cfg.residency, cfg.slots)
-        }
+        }?;
+        B::set_route_dials(&mut m, &cfg.route, cfg.draft)?;
+        B::set_reseat(&mut m, cfg.reseat)?;
+        Ok(m)
     }
 
     /// The configuration's group; the units it needs are made here.

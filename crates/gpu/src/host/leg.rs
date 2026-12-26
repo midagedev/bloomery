@@ -32,6 +32,7 @@ use cuda_core::{CudaStream, DeviceBuffer};
 use runtime::sched::{At, BatchOrder, Overlap, Port, PortKind, Refused};
 
 use super::batch::{BATCH_SETS, BatchKey, ServeTimes, UnionCols};
+use super::step::Chain;
 use super::{HostExperts, HostTier};
 use crate::GpuError;
 use std::ops::Range;
@@ -47,12 +48,33 @@ const WHAT_BATCH: &str = "host BatchLeg (the host tier's batch port)";
 pub struct StepLeg<'a, H: HostExperts> {
     stream: &'a CudaStream,
     hybrid: &'a mut HostTier<H>,
+    /// The columns of a walk's two rows, where each has its own.
+    units: Option<(usize, usize)>,
 }
 
 impl<'a, H: HostExperts> StepLeg<'a, H> {
     /// The leg of a walk enqueued on `stream` whose host legs `hybrid` serves.
     pub fn new(stream: &'a CudaStream, hybrid: &'a mut HostTier<H>) -> StepLeg<'a, H> {
-        StepLeg { stream, hybrid }
+        StepLeg {
+            stream,
+            hybrid,
+            units: None,
+        }
+    }
+
+    /// [`StepLeg::new`] of a walk of two units one layer apart, `a` columns in the first and `b`
+    /// in the second ([`Chain::Units`]): the walk's point is `(2, max(a, b), Step)`, any other
+    /// refused by name when it opens.
+    pub fn of_units(
+        stream: &'a CudaStream,
+        hybrid: &'a mut HostTier<H>,
+        (a, b): (usize, usize),
+    ) -> StepLeg<'a, H> {
+        StepLeg {
+            stream,
+            hybrid,
+            units: Some((a, b)),
+        }
     }
 
     /// The tier, for a layer program's go, wait and enqueue notice.
@@ -72,9 +94,22 @@ impl<H: HostExperts> Port for StepLeg<'_, H> {
 
     /// Opens the tier's step port on the point's rows
     /// ([`HostTier::open_step`]): one row of one column is the step, two rows
-    /// the pair pass; any other point is refused by name there.
+    /// the pair pass; any other point is refused by name there. A leg made for two units' own
+    /// columns opens their chain.
     fn open(&mut self, o: Overlap) -> Result<(), GpuError> {
-        self.hybrid.open_step(self.stream, o.units, o.cols)
+        let Some((a, b)) = self.units else {
+            return self.hybrid.open_step(self.stream, o.units, o.cols);
+        };
+        if (o.units, o.cols) != (2, a.max(b)) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "a walk of {} units of {} columns through a leg of two units of {a} and {b}",
+                    o.units, o.cols
+                ),
+            ));
+        }
+        self.hybrid.begin_chain_of(self.stream, Chain::Units(a, b))
     }
 
     fn refused(why: Refused) -> GpuError {

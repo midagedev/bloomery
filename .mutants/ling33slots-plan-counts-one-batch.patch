@@ -1,0 +1,12 @@
+# cargo test -p bloomery-model --lib ling33: a_plan_of_several_sequences_counts_each_ones_bytes goes red
+--- a/crates/model/src/arch/place_hybrid.rs
++++ b/crates/model/src/arch/place_hybrid.rs
+@@ -1035,7 +1035,7 @@
+         if ctx_max == 0 {
+             return Err(PlaceError::CtxZero);
+         }
+-        let reserve = self.slots_batch_bytes(machine, slots)?;
++        let reserve = self.prompt_batch_bytes(machine)?;
+         let program = program_of(self.spec.arch)
+             .ok_or_else(|| PlacementError::Unimplemented(self.unimplemented()))?;
+         let kv = self.seq_terms().slots_of(slots.get() as u64);

@@ -1,0 +1,14 @@
+# ling33share mutant expert-on-both-sides
+# clause: gate_glmloop_e2e and gate_ling33_e2e: `bulk_share` (served is over host_slots)
+# site: crates/gpu/src/host/bulk_share.rs: the host sums the experts the lane copied too
+--- a/crates/gpu/src/host/bulk_share.rs
++++ b/crates/gpu/src/host/bulk_share.rs
+@@ -466,7 +466,7 @@
+                 "the chunk's own rows on the host",
+             ));
+         }
+-        self.ports[c].sum(&self.shape, (hy, layer), &self.sent, &mut rows)?;
++        self.ports[c].sum(&self.shape, (hy, layer), &[], &mut rows)?;
+         rows.owner = None;
+         drop(rows);
+         self.stats.serve_us += t0.elapsed().as_micros() as u64;

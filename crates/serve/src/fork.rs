@@ -451,10 +451,16 @@ fn plan(state: &State, b: ForkBody, client: Arc<Client>) -> Result<ForkJob, Cach
         )
         .at("append")
     };
+    // The ids of an appended prompt, held to the seat's rule as a raw prompt's are.
+    let appended = |text: &str| -> Result<Vec<u32>, ApiError> {
+        let ids = state.tok.encode(text);
+        state.hold_to_rule(&ids, "append")?;
+        Ok(ids)
+    };
     let (held, feeds, from, messages, render) = match (&b.from, b.append) {
         (Src::Slot(_), Append::Messages(_)) => return Err(named("a slot's sequence")),
         (Src::Slot(slot), Append::Prompt(text)) => {
-            let tail = state.tok.encode(&text);
+            let tail = appended(&text)?;
             (
                 Held::default(),
                 Vec::new(),
@@ -480,13 +486,13 @@ fn plan(state: &State, b: ForkBody, client: Arc<Client>) -> Result<ForkJob, Cach
                         return Err(named("a source that kept no ids"));
                     };
                     let mut held = meta.held.clone();
-                    held.ids.extend(state.tok.encode(&text));
+                    held.ids.extend(appended(&text)?);
                     held
                 }
                 None => {
                     let mut ids = Vec::new();
                     ids.extend(state.tok.bos_to_prepend().map_err(|e| engine_error(&e))?);
-                    ids.extend(state.tok.encode(&text));
+                    ids.extend(appended(&text)?);
                     Held::from(ids)
                 }
             };

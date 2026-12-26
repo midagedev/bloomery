@@ -1,0 +1,14 @@
+# ling33share mutant first-units-sums-for-all
+# clause: gate_glmloop_e2e and gate_ling33_e2e: `bulk_share` (narrow is not the wide union's bits, logits past the band)
+# site: crates/gpu-deepseek41/src/prompt_walk.rs: every unit of a union takes the sums of its first rows
+--- a/crates/gpu-deepseek41/src/prompt_walk.rs
++++ b/crates/gpu-deepseek41/src/prompt_walk.rs
+@@ -1499,7 +1499,7 @@
+                 for u in of.clone() {
+                     let t = self.ts[u];
+                     if hosted {
+-                        s.share.raise(stream, c, from..from + t, hsum)?;
++                        s.share.raise(stream, c, 0..t, hsum)?;
+                         let unit = &mut self.units[u];
+                         let (x, x1) = (&*unit.x, &mut *unit.x1);
+                         let n = t * self.embd;

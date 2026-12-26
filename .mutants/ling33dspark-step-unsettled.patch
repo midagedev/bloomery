@@ -1,0 +1,11 @@
+# gate_ling33_dspark cut: commit_restores goes red (a plain step after a verify runs on states behind it: DeltaStamp)
+--- a/crates/gpu-ling33/src/body.rs
++++ b/crates/gpu-ling33/src/body.rs
+@@ -577,7 +577,6 @@
+         }
+         self.stands_at(pos)?;
+         self.apply_cut(stream)?;
+-        self.settle(stream)?;
+         self.fence(pos + 1)?;
+         self.fit(pos as usize, 1)?;
+         let (rope, words, st) = (self.d.roped.rope, &mut self.words, &mut self.stages);

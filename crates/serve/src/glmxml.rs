@@ -1,4 +1,4 @@
-//! Key/value tool calls: the markup the GLM-5.3-Flash, Solar-Open2 and Hy4-flash
+//! Key/value tool calls: the markup the GLM-5.3-Flash, Ling 3.3, Solar-Open2 and Hy4-flash
 //! chat templates teach (their `tools` header and the assistant `tool_calls`
 //! branch), parsed out of the text after the think span. All spell one
 //! grammar, each under its own markers ([`KvSpelling`]):
@@ -7,9 +7,14 @@
 //! [GROUP_OPEN] (CALL_OPEN NAME (KEY_OPEN KEY KEY_CLOSE [VALUE_OPEN] VALUE VALUE_CLOSE)* CALL_CLOSE)+ [GROUP_CLOSE]
 //!
 //! GLM    <tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>…</tool_call>
+//! Ling   <tool_call>NAME\n<arg_key>KEY</arg_key>\n<arg_value>VALUE</arg_value>\n…</tool_call>
 //! Solar  <|tool_call:start|>NAME\n<|tool_arg:start|>KEY<|tool_arg:value|>VALUE<|tool_arg:end|>\n…<|tool_call:end|>
 //! Hy4    <tool_calls:H><tool_call:H>NAME<arg_key:H>KEY</arg_key:H><arg_value:H>VALUE</arg_value:H>…</tool_call:H>…</tool_calls:H>
 //! ```
+//!
+//! Ling's tags are GLM's, a line each: the line feed before a call (between two, and between the content
+//! and the first) is the template's, not content. The source of a template does not tell the two apart; a
+//! call it renders does ([`KvSpelling::shown_by`]).
 //!
 //! Hy4 spells every tag with its template's suffix (`H` is `:6124c78e` in Tencent's files and `:opensource`
 //! in one converted from the Hy4.1-flash checkpoint: `gguf::arch::hy_v4_flash::TAGS`) and writes
@@ -27,13 +32,13 @@
 //! a `type` list with `"string"` among others) a value that parses as JSON is
 //! that JSON and anything else is the raw text, the only thing the templates
 //! write unquoted. Whitespace between tags is skipped (GLM-4.6's template
-//! writes newlines there, Solar's one after the name and after each
-//! argument); a value is everything up to its close, a `<` included.
+//! writes newlines there, as Ling's does, Solar's one after the name and after
+//! each argument); a value is everything up to its close, a `<` included.
 //!
 //! A call is emitted when its close arrives; the arguments become a JSON
 //! object in argument order, serialized to a string. Text before, between and
-//! after calls is content, except the line feed a spelling writes after a
-//! call. A call that does not follow the markup (no name, text where a tag
+//! after calls is content, except the line feed a spelling writes before or
+//! after a call. A call that does not follow the markup (no name, text where a tag
 //! belongs, a value without its key, a key given twice, a value its schema
 //! types as JSON that is not JSON) and a call still open when the stream ends
 //! are a [`KvError`], never content and never dropped; the chat parser reads a
@@ -65,6 +70,10 @@ use crate::reasoning::{Marked, SpecialTags, partial_suffix};
 pub enum KvSpelling {
     /// GLM's: `<tool_call>NAME<arg_key>…</arg_key><arg_value>…</arg_value></tool_call>`.
     Glm,
+    /// GLM's tags, a line each (Ling 3.3's, and GLM-4.6's): `<tool_call>NAME`, then
+    /// `<arg_key>KEY</arg_key>` and `<arg_value>VALUE</arg_value>` per argument, then `</tool_call>`, each on
+    /// a line of its own, and a line feed before a call that something stands before.
+    GlmLines,
     /// Solar-Open's: `<|tool_call:start|>NAME` and a line feed, then
     /// `<|tool_arg:start|>KEY<|tool_arg:value|>VALUE<|tool_arg:end|>` and a line
     /// feed per argument, then `<|tool_call:end|>`.
@@ -74,6 +83,17 @@ pub enum KvSpelling {
     Hy4,
     /// The Hy4.1-flash checkpoint's: Hy4-flash's markup under the suffix `:opensource`.
     Hy41,
+}
+
+/// Which side of a call the line feed the template writes with it stands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallLine {
+    /// None: the calls stand back to back.
+    None,
+    /// Before a call that text or another call stands before.
+    Before,
+    /// After every call.
+    After,
 }
 
 /// The markers of the Hy4 markup under one template's suffix: every tag is `<NAME`, the suffix and
@@ -91,6 +111,8 @@ macro_rules! hy_markers {
             value_open: concat!("<arg_value", $suffix, ">"),
             value_close: concat!("</arg_value", $suffix, ">"),
             newline: false,
+            value_line: false,
+            call_line: CallLine::None,
         }
     };
 }
@@ -117,9 +139,14 @@ struct Markers {
     value_open: &'static str,
     /// Closes an argument's value.
     value_close: &'static str,
-    /// Whether the template writes a line feed after the name, after each
-    /// argument and after the call.
+    /// Whether the template writes a line feed after the name and after each
+    /// argument.
     newline: bool,
+    /// Whether the template writes a line feed between an argument's name and
+    /// its value's opening.
+    value_line: bool,
+    /// The line feed the template writes beside a call.
+    call_line: CallLine,
 }
 
 static GLM: Markers = Markers {
@@ -133,6 +160,15 @@ static GLM: Markers = Markers {
     value_open: "<arg_value>",
     value_close: "</arg_value>",
     newline: false,
+    value_line: false,
+    call_line: CallLine::None,
+};
+
+static GLM_LINES: Markers = Markers {
+    newline: true,
+    value_line: true,
+    call_line: CallLine::Before,
+    ..GLM
 };
 
 static SOLAR: Markers = Markers {
@@ -146,6 +182,8 @@ static SOLAR: Markers = Markers {
     value_open: "",
     value_close: "<|tool_arg:end|>",
     newline: true,
+    value_line: false,
+    call_line: CallLine::After,
 };
 
 static HY4: Markers = hy_markers!("Hy4", ":6124c78e");
@@ -170,6 +208,12 @@ impl Markers {
     /// The line break the template writes where [`Markers::newline`] says.
     fn line(&self) -> &'static str {
         if self.newline { "\n" } else { "" }
+    }
+
+    /// What the template writes from an argument's name to its value.
+    fn to_value(&self) -> String {
+        let line = if self.value_line { "\n" } else { "" };
+        format!("{}{line}{}", self.key_close, self.value_open)
     }
 
     /// The tags a template spells to open a call, an argument's name and its
@@ -203,8 +247,10 @@ impl Markers {
 }
 
 impl KvSpelling {
-    const ALL: [KvSpelling; 4] = [
+    /// In the order a source is typed by: a spelling whose tags another one shares stands after it.
+    const ALL: [KvSpelling; 5] = [
         KvSpelling::Glm,
+        KvSpelling::GlmLines,
         KvSpelling::Solar,
         KvSpelling::Hy4,
         KvSpelling::Hy41,
@@ -213,6 +259,7 @@ impl KvSpelling {
     fn markers(self) -> &'static Markers {
         match self {
             KvSpelling::Glm => &GLM,
+            KvSpelling::GlmLines => &GLM_LINES,
             KvSpelling::Solar => &SOLAR,
             KvSpelling::Hy4 => &HY4,
             KvSpelling::Hy41 => &HY41,
@@ -220,12 +267,22 @@ impl KvSpelling {
     }
 
     /// The spelling a template `source` writes: the one whose call, name and
-    /// value openers it all spells; `None` when it spells none.
+    /// value openers it all spells; `None` when it spells none. Two spellings of the same tags read as
+    /// the first ([`KvSpelling::shown_by`] tells them apart).
     #[must_use]
     pub fn of_template(source: &str) -> Option<KvSpelling> {
         KvSpelling::ALL
             .into_iter()
             .find(|s| s.markers().openers().iter().all(|tag| source.contains(tag)))
+    }
+
+    /// This spelling, or the one of the same tags whose lines `rendered` shows, a render of the template
+    /// as [`KvSpelling::of_rendered`] takes it. A render that shows neither leaves the source's.
+    #[must_use]
+    pub fn shown_by(self, rendered: &str, name: &str, key: &str, value: &str) -> KvSpelling {
+        KvSpelling::of_rendered(rendered, name, key, value)
+            .filter(|s| s.markers().openers() == self.markers().openers())
+            .unwrap_or(self)
     }
 
     /// The spelling a template writes for a call, read from `rendered`, a render of an assistant
@@ -238,8 +295,12 @@ impl KvSpelling {
             let m = s.markers();
             let line = m.line();
             let call = format!(
-                "{}{name}{line}{}{key}{}{}{value}{}{line}{}",
-                m.call_open, m.key_open, m.key_close, m.value_open, m.value_close, m.call_close
+                "{}{name}{line}{}{key}{}{value}{}{line}{}",
+                m.call_open,
+                m.key_open,
+                m.to_value(),
+                m.value_close,
+                m.call_close
             );
             rendered.contains(&format!("{}{call}", m.group_open))
         })
@@ -390,7 +451,7 @@ pub struct KvScan {
     /// The calls the open group has closed.
     group_calls: usize,
     /// A call has just closed and the line feed its spelling writes after it
-    /// has not been settled.
+    /// ([`CallLine::After`]) has not been settled.
     line_due: bool,
     /// Text not yet decided.
     buf: Marked,
@@ -480,7 +541,7 @@ impl KvScan {
                 self.group_calls += 1;
                 self.buf.take_front(end + m.call_close.len());
                 self.inside = false;
-                self.line_due = m.newline;
+                self.line_due = m.call_line == CallLine::After;
             } else if self.grouped {
                 match self.between_calls()? {
                     Between::Wait => return Ok(out),
@@ -490,7 +551,9 @@ impl KvScan {
             } else if self.line_due && !self.settle_line() {
                 return Ok(out);
             } else if let Some((at, opens_group)) = self.next_opener() {
-                self.buf.take_text_into(at, &mut out.content);
+                let line = self.line_before(at);
+                self.buf.take_text_into(at - line, &mut out.content);
+                self.buf.take_front(line);
                 if opens_group {
                     self.buf.take_front(m.group_open.len());
                     self.grouped = true;
@@ -503,10 +566,20 @@ impl KvScan {
                 let held_back = partial_suffix(&self.buf.text, m.call_open)
                     .max(partial_suffix(&self.buf.text, m.group_open));
                 let upto = self.buf.text.len() - held_back;
+                let upto = upto - self.line_before(upto);
                 self.buf.take_text_into(upto, &mut out.content);
                 return Ok(out);
             }
         }
+    }
+
+    /// The bytes of the line feed that ends the buffer's text before `at`, where the spelling writes one
+    /// before a call: 1, or 0 where there is none. It is no content before a call, so the text is held at it
+    /// until what follows says which it is.
+    fn line_before(&self, at: usize) -> usize {
+        let line =
+            self.markers.call_line == CallLine::Before && self.buf.text[..at].ends_with('\n');
+        usize::from(line)
     }
 
     /// The first opener in the buffer, outside a call: where it starts and whether it is the
@@ -888,8 +961,10 @@ pub(crate) fn call_parts(
             ));
         }
         let mut parts = vec![Part::Text(format!(
-            "{}{}{}{}",
-            m.key_open, a.key, m.key_close, m.value_open
+            "{}{}{}",
+            m.key_open,
+            a.key,
+            m.to_value()
         ))];
         // The scan cuts the call at its close before it reads a value.
         let ends = Ends {

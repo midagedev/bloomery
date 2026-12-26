@@ -2211,6 +2211,12 @@ pub enum Victims {
     /// holds none of its card's experts on the host, so a pick that asks for
     /// every victim admits nothing there.
     Reached,
+    /// Every one, as it is: a flip whose victim is not resident now is dropped,
+    /// and nothing is read in for it. One the NVMe tier pages is resident while
+    /// its arena holds it, as no expert on the card is. For a pick that moves
+    /// what pays back within a few tokens, which a read from the drive never
+    /// does.
+    Held,
 }
 
 /// What one pick did ([`SwapMachine::call_pick`]), for the `call stream`
@@ -2226,6 +2232,9 @@ pub struct CallPick {
     /// Victims sent to the host whose pages the host set does not hold resident,
     /// read from the file when a row routes to them ([`Victims::Reached`]).
     pub unread: usize,
+    /// Flips the pick chose and did not make, their victims not resident on the
+    /// host ([`Victims::Reached`], [`Victims::Held`]); counted in `kept` too.
+    pub dropped: usize,
     /// Bytes the admitted experts' copies move.
     pub bytes: u64,
     /// The admitted experts' summed counts: the columns that leave the host
@@ -5179,7 +5188,8 @@ impl SwapMachine {
                 return Err(e);
             }
         }
-        report.kept += wanted - picks.len();
+        report.dropped = wanted - picks.len();
+        report.kept += report.dropped;
         let moved = self.move_pool(stream, slots, layer, &picks, &mut report);
         let moved = self.after_change(moved, || format!("the call's pick of layer {layer}"));
         report.admitted = picks.len();
@@ -5222,8 +5232,10 @@ impl SwapMachine {
     /// once read in again is counted and refused as
     /// [`GpuError::Unresident`], which a caller can do without (the pick
     /// admits nothing), or under [`Victims::Reached`] its flip dropped from
-    /// `picks`. The victims that go without their pages, which the layer's
-    /// `counts` do not reach.
+    /// `picks`. Under [`Victims::Held`] no page is read in: a victim not
+    /// resident as it is has its flip dropped, one the NVMe tier would page in
+    /// too. The victims that go without their pages, which the layer's `counts`
+    /// do not reach.
     fn check_victims(
         &mut self,
         slots: &SlotMap,
@@ -5258,6 +5270,12 @@ impl SwapMachine {
                 unread += usize::from(!served);
                 continue;
             }
+            if victims == Victims::Held {
+                if !source.host_resident(layer, f.evict)? {
+                    kept.push(f.evict);
+                }
+                continue;
+            }
             let served = host_serves(
                 source,
                 &self.rereads,
@@ -5269,7 +5287,7 @@ impl SwapMachine {
             if let Served::Unresident(refused) = served {
                 match victims {
                     Victims::Resident => return Err(GpuError::Unresident { what, refused }),
-                    Victims::Reached => kept.push(f.evict),
+                    Victims::Reached | Victims::Held => kept.push(f.evict),
                 }
             }
         }
@@ -5402,6 +5420,20 @@ impl SwapMachine {
     /// the rule's heat first, the placement as it is.
     pub fn call_history(&mut self, start: u32) -> bool {
         self.rule.call_history(start)
+    }
+
+    /// Take the heat as it stands for [`SwapMachine::prior`]
+    /// ([`SwapRule::keep_prior`]).
+    pub fn keep_prior(&mut self) {
+        self.rule.keep_prior();
+    }
+
+    /// Layer `layer`'s experts by what a decode before the sequence used
+    /// ([`SwapRule::prior`]). Refused by name: a layer outside the map.
+    pub fn prior(&self, layer: usize) -> Result<Option<&[f64]>, GpuError> {
+        const WHAT: &str = "SwapMachine::prior";
+        let i = self.rule_layer(layer, WHAT)?;
+        self.rule.prior(i).map_err(|e| rule_err(WHAT, e))
     }
 
     /// End the open call on the engine stream `stream` with the host map

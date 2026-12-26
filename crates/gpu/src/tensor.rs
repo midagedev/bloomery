@@ -384,6 +384,22 @@ pub fn host_filled<T: HostFill>(n: usize) -> Vec<T> {
     host
 }
 
+/// [`host_filled`] for a state kept beside a loaded model, hundreds of MB made anew each time while the
+/// model's experts and the page cache hold the host's memory. A card across PCIe copies into base pages
+/// here: under the advice the kernel compacts memory for each huge page it has not free, inside the first
+/// write (measured on a 251 GiB host with 4.7 GiB free, saves of 0.66 GB: 0.10 s for the first, 1.6 to
+/// 2.5 s for the next four, 3,343 compaction stalls). An integrated card keeps the advice, its copies walk
+/// the host's page tables.
+pub(crate) fn host_filled_beside<T: HostFill>(
+    stream: &CudaStream,
+    n: usize,
+) -> Result<Vec<T>, GpuError> {
+    if crate::raw_device_integrated(stream.context().cu_device())? {
+        return Ok(host_filled(n));
+    }
+    Ok(vec![T::FILL; n])
+}
+
 /// `src` read back into a new [`host_filled`] `Vec`: a readback the caller
 /// keeps. Blocking.
 pub fn to_host<T: HostFill>(

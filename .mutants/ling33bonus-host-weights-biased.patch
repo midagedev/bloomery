@@ -1,0 +1,11 @@
+--- a/crates/model/src/arch/noaux.rs
++++ b/crates/model/src/arch/noaux.rs
+@@ -257,7 +257,7 @@
+             }
+         }
+         let ids = best(&keys, self.n_used);
+-        let sum = ids.iter().fold(0.0f64, |s, &e| s + f64::from(scores[e])) as f32;
++        let sum = ids.iter().fold(0.0f64, |s, &e| s + f64::from(scores[e] + pick[e])) as f32;
+         let divisor = if self.weights_norm { sum + 1e-20 } else { 1.0 };
+         Ok(Picks {
+             weights: ids

@@ -45,8 +45,11 @@ use bloomery_gpu::host::xstream::{LandBatch, RingLayer};
 use bloomery_gpu::hybrid::{BatchKey, Boundary, Hybrid, SlotMap};
 use bloomery_gpu::kquant::Act;
 use bloomery_gpu::model::agreed;
+use bloomery_gpu::route_dial::{Beside, DraftRows, RouteDials};
 use bloomery_gpu::routed_block::RouterEntry;
-use bloomery_gpu::routed_block::{RouteBlock, RouteBufs, RouteDims, RouteLayer, RoutedRows};
+use bloomery_gpu::routed_block::{
+    RouteBlock, RouteBufs, RouteDims, RouteLayer, RoutedRows, RowsOf,
+};
 use bloomery_gpu::site::{self, Gated, GatedIo, SiteTy, SiteWeight, WideActs, WideKernels};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{DeviceTensor, Gpu, GpuError};
@@ -59,6 +62,7 @@ use crate::chain::ffn::FfnBatchKernels;
 use crate::experts::ExpertKernels;
 use crate::span::{span, span_mut};
 use crate::tier_join::{self, TierBatch, TierSlots};
+use bloomery_levers::BonusPick;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::float::add_rn_f32;
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread};
@@ -68,6 +72,8 @@ use model::arch::names;
 use model::arch::place_hybrid::RingForms;
 use model::placement::kernels::ffn;
 use models::{Act as ActRule, Ffn, LayerSpec};
+
+pub mod cols;
 
 /// What the refusals of this file name.
 const WHAT: &str = "shared routed block";
@@ -618,6 +624,23 @@ impl BatchBufs {
     }
 }
 
+/// A unit's normed rows, its picks and their weights ([`Routed::routed_rows`]).
+pub type RoutedOut<'a> = (
+    &'a DeviceBuffer<f32>,
+    &'a DeviceBuffer<u32>,
+    &'a DeviceBuffer<f32>,
+);
+
+/// One unit's rows between its front and its experts ([`Routed::trade_rows`]), each as large as the
+/// batch's.
+pub struct HeldRows<'a> {
+    pub normed: &'a mut DeviceBuffer<f32>,
+    /// The residual after the attention plus the shared expert's rows.
+    pub base: &'a mut DeviceBuffer<f32>,
+    pub ids: &'a mut DeviceBuffer<u32>,
+    pub weights: &'a mut DeviceBuffer<f32>,
+}
+
 /// The routed blocks of every layer: the common block, the shared experts'
 /// plans, the kernels, the card experts, and the step's and the batch's
 /// buffers.
@@ -630,6 +653,8 @@ pub struct Routed<R: RouterEntry> {
     k: Kernels,
     /// The router, the handoff and the layers' tensors and slot-map rows.
     route: RouteBlock<R>,
+    /// The resident bonus [`Routed::set_dials`] resolved.
+    bonus: Option<BonusPick>,
     card: CardExperts,
     /// Each routed layer's routed and shared activation; `None` on a dense layer.
     rules: Vec<Option<(Act, Act)>>,
@@ -645,6 +670,8 @@ pub struct Routed<R: RouterEntry> {
     rows: Vec<StepBufs<R>>,
     /// The batch's buffers, on a load that runs one.
     batch: Option<BatchBufs>,
+    /// A verify's, on a load that armed one ([`Routed::arm_cols`]).
+    cols: Option<cols::ColBufs>,
     /// The stage card's side of the tier layers, and the kernel of their card sum, on a load whose slot map names an
     /// expert tier card.
     tier: Option<(TierSide, FfnBatchKernels)>,
@@ -896,6 +923,7 @@ impl<R: RouterEntry> Routed<R> {
             })
             .transpose()?;
         Ok(Routed {
+            bonus: None,
             layers: per,
             dense,
             k,
@@ -908,6 +936,7 @@ impl<R: RouterEntry> Routed<R> {
             step: StepBufs::new(stream, d.embd)?,
             rows: Vec::new(),
             batch,
+            cols: None,
             tier,
             d,
         })
@@ -1015,6 +1044,51 @@ impl<R: RouterEntry> Routed<R> {
         self.rules.get(l).copied().flatten().ok_or_else(|| {
             GpuError::shape(WHAT, format!("layer {l}: a dense block, not a routed one"))
         })
+    }
+
+    /// The router dials `dials` of a load, before any capture: the resident bonus on the decode
+    /// rows' picks ([`RouteBlock::set_bonus`]), the step's and, where the load verifies a draft
+    /// (`drafted`), the draft's rows', which take it as the step does. No family here states a bonus
+    /// of its own yet, so an unset one is none ([`RouteDials::pick_set_bonus`]). Refused by name: a
+    /// top-k cut, which this block's host leg and card sum do not carry, and what
+    /// [`RouteDials::check`] refuses.
+    pub fn set_dials(
+        &mut self,
+        (gpu, w): (&Gpu, &Weights),
+        dials: &RouteDials,
+        drafted: bool,
+    ) -> Result<(), GpuError> {
+        let beside = Beside {
+            draft: if drafted {
+                DraftRows::Steered
+            } else {
+                DraftRows::None
+            },
+            tier: self.tier.is_some(),
+            softmax: R::SCORE == model::arch::models::Score::Softmax,
+        };
+        if dials.check(R::N_USED, beside)?.is_some() {
+            return Err(GpuError::shape(
+                WHAT,
+                "BLOOMERY_ROUTE_TOPK on the common routed block: it runs every slot the router keeps",
+            ));
+        }
+        let pick = dials.pick_set_bonus();
+        self.route.set_bonus((gpu, w), pick)?;
+        self.bonus = Some(pick);
+        Ok(())
+    }
+
+    /// The resident bonus the load runs and why; `None` before [`Routed::set_dials`].
+    #[must_use]
+    pub fn bonus(&self) -> Option<BonusPick> {
+        self.bonus
+    }
+
+    /// Device bytes [`Routed::set_dials`] may still add to [`Routed::bytes`] ([`RouteBlock::bonus_room`]).
+    #[must_use]
+    pub fn bonus_room(&self) -> usize {
+        self.route.bonus_room()
     }
 
     /// Device bytes of the step's buffers, the card experts' and the kernels'
@@ -1438,7 +1512,7 @@ impl<R: RouterEntry> Routed<R> {
             weights: &mut b.weights,
         };
         self.route
-            .route_rows((gpu, w), (l, m), x1, (&mut b.normed, rows))?;
+            .route_rows((gpu, w), (l, m, RowsOf::Prompt), x1, (&mut b.normed, rows))?;
         // A layer with a card expert feeds its stacks in its card route.
         if self.card.has(l) {
             return Ok(());
@@ -1451,6 +1525,44 @@ impl<R: RouterEntry> Routed<R> {
             }
         }
         Ok(())
+    }
+
+    /// What [`Routed::front_rows`] left of the last unit: its normed rows, picks and weights.
+    #[must_use]
+    pub fn routed_rows(&self) -> Option<RoutedOut<'_>> {
+        let b = self.batch.as_ref()?;
+        Some((&b.normed, &b.ids, &b.weights))
+    }
+
+    /// Trade the last unit's rows, which [`Routed::front_rows`] and [`Routed::shared_rows`] wrote, for
+    /// `held`: a walk that fronts all the units of a layer before the experts of any holds each one's
+    /// apart, and trades them back before its [`Routed::card_rows`]. Nothing is copied. Refused by name:
+    /// buffers of another size, a load that keeps the residual apart, a layer of an expert tier's.
+    pub fn trade_rows(&mut self, held: HeldRows<'_>) -> Result<(), GpuError> {
+        let trades = self.trades();
+        let b = self.batch.as_mut().ok_or_else(no_batch)?;
+        let same = b.normed.len() == held.normed.len()
+            && b.x1s.len() == held.base.len()
+            && b.ids.len() == held.ids.len()
+            && b.weights.len() == held.weights.len();
+        if !trades || !same {
+            return Err(GpuError::state(
+                WHAT,
+                "a unit's rows as large as the batch's, on a load of one card with the shared expert \
+                 in the base",
+            ));
+        }
+        std::mem::swap(&mut b.normed, held.normed);
+        std::mem::swap(&mut b.x1s, held.base);
+        std::mem::swap(&mut b.ids, held.ids);
+        std::mem::swap(&mut b.weights, held.weights);
+        Ok(())
+    }
+
+    /// Whether a walk may hold the units' rows apart ([`Routed::trade_rows`]).
+    #[must_use]
+    pub fn trades(&self) -> bool {
+        self.k.residual.is_none() && self.tier.is_none()
     }
 
     /// The last unit's routed ids, the router's picks of each row in rank order.
@@ -1736,14 +1848,27 @@ impl<R: RouterEntry> Routed<R> {
         let b = self.batch.as_ref().ok_or_else(no_batch)?;
         b.check(l, m)?;
         let (None, Some(cb)) = (&self.k.residual, b.card.as_ref()) else {
-            return Err(GpuError::State {
-                what: WHAT,
-                missing: "the batch's card sum with its base, for a layer with no host sum",
-            });
+            return Err(no_card_sum());
         };
         let n = m * self.d.embd;
         let from = span(WHAT, cb.pre(), 0, n)?;
         span_mut(WHAT, x, 0, n)?.copy_from_device_raw(&*from, gpu.stream())?;
+        Ok(())
+    }
+
+    /// The card sum plus the base [`Routed::card_rows`] wrote becomes the base of layer `l`'s next
+    /// [`Routed::card_rows`] over the unit's `m` rows: a layer whose experts land in turns is summed in as
+    /// many passes. Refused by name as [`Routed::back_card_rows`] is.
+    pub fn stack_card_rows(&mut self, gpu: &Gpu, (l, m): (usize, usize)) -> Result<(), GpuError> {
+        let own = self.k.residual.is_none();
+        let b = self.batch.as_mut().ok_or_else(no_batch)?;
+        b.check(l, m)?;
+        let (true, Some(cb)) = (own, b.card.as_ref()) else {
+            return Err(no_card_sum());
+        };
+        let n = m * self.d.embd;
+        let from = span(WHAT, cb.pre(), 0, n)?;
+        span_mut(WHAT, &mut b.x1s, 0, n)?.copy_from_device_raw(&*from, gpu.stream())?;
         Ok(())
     }
 
@@ -1808,6 +1933,14 @@ fn no_batch() -> GpuError {
     GpuError::State {
         what: WHAT,
         missing: "the batch's buffers",
+    }
+}
+
+/// A card sum asked of a load whose layers' rows it does not hold whole.
+fn no_card_sum() -> GpuError {
+    GpuError::State {
+        what: WHAT,
+        missing: "the batch's card sum with its base, for a layer with no host sum",
     }
 }
 

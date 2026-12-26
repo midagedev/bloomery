@@ -31,6 +31,7 @@ use models::{
     Compress, Compressor, DeltaRule, Ffn, Gqa, IndexKeys, Latent, LoopSpec, Mixer, ModelSpec,
     PoolRule, RopeMode, Selector, Source,
 };
+use runtime::seqstate::{Price, pinned};
 use runtime::stores::{self, PosLayout, Rows};
 
 use crate::arch::kv_quant::{KvPair, KvSideFmt};
@@ -478,9 +479,16 @@ pub struct PlanInputs<H> {
     /// The card bytes of the verify a draft's window runs, which the load then makes beside the
     /// prompt pass's ([`PlanInputs::prompt_batch_bytes`] counts both); 0 for a load with none.
     pub verify_reserve: u64,
+    /// The card bytes a load of several resident sequences makes beside their stores, by the count a
+    /// plan is made for ([`PlanInputs::plan_with_slots`]); nothing at one.
+    pub slot_reserve: SlotReserve,
     /// The host bytes the load makes and holds for its prompt pass, page-locked: the plan's host
     /// prompt term ([`Plan::host_prompt_at_load`]). 0 for a family whose pass makes none.
     pub prompt_host: u64,
+    /// What the body's checkpoints pin on the host for the load's life, by the context a plan is made
+    /// for: counted beside [`PlanInputs::prompt_host`]. `None` for a body that takes none, and for one
+    /// whose seat reserves them on the machine it plans on.
+    pub checkpoints: Option<CheckpointHost>,
     /// `None` for a family whose body hangs no expert tier card: a machine that names one is
     /// refused by name ([`PlaceError::Tier`]). `Some(bytes)` for a body that serves one: the card
     /// keeps `bytes` more than [`PlanInputs::prompt_reserve`] on a machine that names a tier card,
@@ -531,6 +539,49 @@ pub struct RoomPages {
     pub room: Option<u64>,
     /// [`PlanInputs::kv_host_page`].
     pub kv_host: Option<u64>,
+}
+
+/// What a recurrent body's checkpoints pin on the host: a point's bytes and spacing, and the positions past
+/// a load's context the body makes each sequence's ledger for. The body makes its slots at the load, so a
+/// plan counts them whatever the calls take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointHost {
+    pub price: Price,
+    pub past: u64,
+}
+
+impl CheckpointHost {
+    /// The bytes `slots` sequences of `ctx` positions pin, a context the ledger refuses refused by name.
+    pub fn bytes(&self, ctx: u64, slots: NonZeroUsize) -> Result<u64, PlacementError> {
+        let budget = self.price.budget(ctx.saturating_add(self.past));
+        let budget = budget.map_err(|e| PlacementError::Metadata {
+            key: "checkpoints".to_owned(),
+            detail: format!("at {ctx} positions a sequence: {e}"),
+        })?;
+        Ok(pinned(slots.get(), budget))
+    }
+}
+
+/// The card bytes a load of several resident sequences makes beside the stores the plan counts a sequence
+/// ([`SeqTerms::slots_of`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotReserve {
+    /// Once: the buffers of the pass that runs several sequences' rows together.
+    pub pass: u64,
+    /// For each sequence past the first: what it holds that no position's reach decides and the first
+    /// one's is counted with the prompt batch.
+    pub each: u64,
+}
+
+impl SlotReserve {
+    /// The bytes of a load of `slots` sequences: 0 at one.
+    #[must_use]
+    pub fn bytes(&self, slots: NonZeroUsize) -> u64 {
+        match slots.get() as u64 - 1 {
+            0 => 0,
+            more => self.pass.saturating_add(self.each.saturating_mul(more)),
+        }
+    }
 }
 
 /// Why a plan was refused.
@@ -665,7 +716,9 @@ impl<H> PlanInputs<H> {
             arena,
             prompt_reserve: 0,
             verify_reserve: 0,
+            slot_reserve: SlotReserve::default(),
             prompt_host: 0,
+            checkpoints: None,
             card_whole: false,
             tier_reserve: None,
             stream_slot: 0,
@@ -893,6 +946,20 @@ impl<H> PlanInputs<H> {
         }
     }
 
+    /// [`PlanInputs::prompt_batch_bytes`] of a load of `slots` resident sequences: with it what such a
+    /// load makes for them ([`PlanInputs::slot_reserve`]).
+    ///
+    /// # Errors
+    /// As [`PlanInputs::prompt_batch_bytes`].
+    pub fn slots_batch_bytes(
+        &self,
+        machine: &Machine,
+        slots: NonZeroUsize,
+    ) -> Result<u64, PlaceError> {
+        let batch = self.prompt_batch_bytes(machine)?;
+        Ok(batch.saturating_add(self.slot_reserve.bytes(slots)))
+    }
+
     /// The card bytes the load of `machine` makes beside the plan's terms: the prompt batch's, a
     /// draft's verify's ([`PlanInputs::verify_reserve`]) and a tiered load's more. A machine that
     /// names an expert tier card where the body serves none is refused by name
@@ -946,8 +1013,9 @@ impl<H> PlanInputs<H> {
 
     /// The placement of a load that serves `slots` resident sequences of `ctx_max` positions each:
     /// every layer's stores counted `slots` times on the card ([`SeqTerms::slots_of`] over
-    /// [`PlanInputs::seq_terms`]), refused as [`PlanInputs::plan`] refuses. A sequence holds nothing
-    /// beside its stores, so the card's kv class is `slots` sequences' stores.
+    /// [`PlanInputs::seq_terms`]), refused as [`PlanInputs::plan`] refuses. The card's kv
+    /// class is `slots` sequences' stores; what else a load of several makes is its reserve
+    /// ([`PlanInputs::slot_reserve`]), in the prompt term.
     ///
     /// The host experts are held to the room the inputs name ([`PlanInputs::room`]): a room under
     /// the host need runs the common NVMe tier split ([`placement::expert_nvme_tier`], which refuses
@@ -967,7 +1035,7 @@ impl<H> PlanInputs<H> {
         if ctx_max == 0 {
             return Err(PlaceError::CtxZero);
         }
-        let reserve = self.prompt_batch_bytes(machine)?;
+        let reserve = self.slots_batch_bytes(machine, slots)?;
         let program = program_of(self.spec.arch)
             .ok_or_else(|| PlacementError::Unimplemented(self.unimplemented()))?;
         let kv = self.seq_terms().slots_of(slots.get() as u64);
@@ -1025,8 +1093,12 @@ impl<H> PlanInputs<H> {
             });
             plan.kv_host_planes(bytes, at_floor)?;
         }
-        if self.prompt_host > 0 {
-            plan.host_prompt_at_load(self.prompt_host);
+        let points = self
+            .checkpoints
+            .map_or(Ok(0), |c| c.bytes(ctx_max, slots))?;
+        let held = self.prompt_host.saturating_add(points);
+        if held > 0 {
+            plan.host_prompt_at_load(held);
         }
         let need = HostNeed::of(&plan, 0).bytes();
         let room = plan.plan_at(&self.room);
@@ -3851,6 +3923,40 @@ mod tests {
             RingForms::BLOCKS32
         );
         assert_eq!(planned(&[]), RingForms::BLOCKS32);
+    }
+
+    /// The checkpoints of a recurrent body are pinned at the load whatever its calls take, so the plan
+    /// counts them out of the host's headroom, by the context: 6 marks of a call over the ledger's
+    /// 262,144 + 131,072 positions and one slot more, a mark every 65,536 [derived].
+    #[test]
+    fn a_plan_counts_the_checkpoints_its_body_pins() {
+        use crate::arch::ling33::fixture::header::{file, released};
+        let read = PlanInputs::<crate::arch::ling33::hparams::Hparams>::read(&file(
+            "checkpoint-host",
+            &released(),
+        ));
+        let mut inputs = read.expect("reads");
+        inputs.room = (u64::MAX, HostRead::Given);
+        let machine = workstation::plan_gate(inputs.model.layers);
+        let host = |inputs: &PlanInputs<_>, ctx| {
+            let plan = inputs.plan(&machine, ctx, &PlanLevers::default());
+            let host = plan.expect("plans").host;
+            (host.prompt_bytes, host.headroom_bytes)
+        };
+        let point = 332_379_648;
+        let without = host(&inputs, 262_144);
+        inputs.prompt_host = 5;
+        inputs.checkpoints = Some(CheckpointHost {
+            price: Price {
+                point_bytes: point,
+                every: 65_536,
+            },
+            past: 131_072,
+        });
+        let with = host(&inputs, 262_144);
+        assert_eq!((without.0, with.0), (0, 7 * point + 5));
+        assert_eq!(without.1 - with.1, i128::from(7 * point + 5));
+        assert_eq!(host(&inputs, 65_536).0, 4 * point + 5);
     }
 
     /// One pass reads every layer's stacks where each one's gate and up are of one type and all of them

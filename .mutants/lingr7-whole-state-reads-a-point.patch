@@ -1,0 +1,15 @@
+# lingr7 mutant whole-state-reads-a-point
+# clause: a_cache_file_answers_as_the_slot_it_saved (gate_ling33_serve)
+# site: crates/gpu/src/checkpoint/saved.rs: a state put back whole takes the recurrent stores of its first point
+# expected red: FAIL: "kept" as wanted and "the live slot's values false" of the cache file; saved_state_returns may turn red beside it (its ids part or not)
+--- a/crates/gpu/src/checkpoint/saved.rs
++++ b/crates/gpu/src/checkpoint/saved.rs
+@@ -1128,7 +1128,7 @@
+         // stands for every cut.
+         let one: usize = self.lens.iter().sum();
+         let (from, current) = if whole || self.cuts == Cuts::Anywhere {
+-            (0, &self.current)
++            (one.min(self.host.recurrent().len() - one), &self.current)
+         } else {
+             let i = self
+                 .points

@@ -493,27 +493,14 @@ impl Family for Mistral5 {
     }
 
     /// A cache file entry's bytes ([`put_seq`]'s form) read for this load as a cached state, the
-    /// model and the card untouched: refused by name for a state of another model, card or
-    /// context, for bytes that run on past the state or end short, and for a state of other
-    /// positions than the entry's.
+    /// model and the card untouched ([`Cached::read_entry`]): refused by name for a state of
+    /// another model, card or context too.
     fn read_saved(
         m: &mut GpuModel<Body>,
         state: Vec<u8>,
         n_tokens: usize,
     ) -> Result<Arc<dyn Saved>, StateError> {
-        let mut input: &[u8] = &state;
-        let mut r = Take::new(&mut input);
-        let seq = seq_take(m, &mut r).map_err(byte_failure)?;
-        r.end().map_err(byte_failure)?;
-        if seq.positions() as usize != n_tokens {
-            return Err(StateError::Format(format!(
-                "the state holds {} positions; the entry says {n_tokens}",
-                seq.positions()
-            )));
-        }
-        Ok(Arc::new(
-            Cached::<Seq5, ()>::landed(seq, ()).with_put(put_seq),
-        ))
+        Cached::<Seq5, ()>::read_entry(&state, n_tokens, |r| seq_take(m, r), put_seq)
     }
 
     /// The model's state written to `out` straight from the card and the checkpoints' host slots

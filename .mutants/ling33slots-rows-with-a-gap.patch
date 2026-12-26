@@ -1,0 +1,12 @@
+# just gate-gpu-lib: a_runs_sequences_hold_each_row_once_in_order goes red
+--- a/crates/gpu/src/linear/mixer_kda.rs
++++ b/crates/gpu/src/linear/mixer_kda.rs
+@@ -461,7 +461,7 @@
+ fn tiles<'a>(parts: impl Iterator<Item = &'a Range<usize>>, m: usize) -> bool {
+     let mut at = 0;
+     for r in parts {
+-        if r.start != at || r.is_empty() {
++        if r.start < at || r.is_empty() {
+             return false;
+         }
+         at = r.end;

@@ -465,12 +465,12 @@ pub const fn draft_reserve(on: Device, bytes: u64) -> Reserve {
 /// target's caches in place ([`reserve_block_draft`]).
 pub const BLOCK_DRAFT_RESERVE: &str = "block draft";
 
-/// The host reserve of a block draft's embedding rows: pinned memory its card
-/// gathers a row from a drafted id.
+/// The host reserve of a block draft: the pinned embedding rows its card
+/// gathers a row from a drafted id, or the rows of its context it goes back to.
 pub const BLOCK_DRAFT_ROWS_RESERVE: &str = "block draft rows";
 
 /// What a block draft takes beside the plan's own tensors, from its file's
-/// header: resident on the stage card, and pinned on the host.
+/// header: resident on the stage card, and held on the host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlockDraftBytes {
     pub card: u64,
@@ -1689,8 +1689,7 @@ pub enum NeedTerm {
     /// The expert stream's lane staging ([`XSTREAM_STAGING_RESERVE`]),
     /// allocated with `cuMemHostAlloc`.
     StreamStaging,
-    /// A block draft's embedding rows ([`BLOCK_DRAFT_ROWS_RESERVE`]), pinned
-    /// host memory the card reads.
+    /// A block draft's rows on the host ([`BLOCK_DRAFT_ROWS_RESERVE`]).
     DraftRows,
     /// The page cache the row-gathered tables on the NVMe tier are read
     /// through (`HostTotals::row_reserve_bytes`).

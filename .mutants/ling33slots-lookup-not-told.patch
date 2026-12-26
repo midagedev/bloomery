@@ -1,0 +1,12 @@
+# just gate-gpu-ling33-serve: lookup_serves_the_plain_ids goes red, no request proposes
+--- a/crates/gpu-gates/src/bin/shared/serve_seats/hybrid_draft.rs
++++ b/crates/gpu-gates/src/bin/shared/serve_seats/hybrid_draft.rs
+@@ -320,7 +320,7 @@
+     ) -> Result<u32, GateError> {
+         let sel = s.selected();
+         if s.pos() == 0 {
+-            self.blind = false;
++            self.blind = true;
+         }
+         if self.blind {
+             return call_token(end, s.prompt_call(ids, end)?);

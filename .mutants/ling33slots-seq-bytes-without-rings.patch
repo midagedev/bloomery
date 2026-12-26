@@ -1,0 +1,12 @@
+# just gate-gpu-ling33-slots: slots H3 bytes goes red
+--- a/crates/gpu-ling33/src/slots.rs
++++ b/crates/gpu-ling33/src/slots.rs
+@@ -182,7 +182,7 @@
+ 
+     /// The stores over the whole context and the raw index rows beside them.
+     fn seq_bytes(&self) -> usize {
+-        self.store_bytes() + self.stores.iter().map(Store::ring_bytes).sum::<usize>()
++        self.store_bytes()
+     }
+ 
+     fn parked_unbacked_floor(&self, seq: &Seq) -> u64 {

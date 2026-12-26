@@ -508,6 +508,40 @@ impl Ring {
         Ok(())
     }
 
+    /// The next segment laid out for `n` places of `layer`, `ids` on their way to the first
+    /// ([`BulkLane::lay`], [`BulkLane::fill`]). Refused by name with no segment free.
+    pub fn lay(
+        &mut self,
+        lane: &mut BulkLane,
+        (layer, n): (usize, usize),
+        ids: &[u32],
+    ) -> Result<(), GpuError> {
+        if !self.free() {
+            return Err(GpuError::state(
+                "Ring::lay",
+                "a segment its readers are done with",
+            ));
+        }
+        let at = self.put % self.segs.len();
+        lane.lay(&mut self.segs[at], layer, n)?;
+        lane.fill(&mut self.segs[at], layer, 0, ids)?;
+        self.put += 1;
+        Ok(())
+    }
+
+    /// Queue the copies of `layer`'s experts `ids` into the places from `from` on of
+    /// [`Ring::front`] ([`BulkLane::fill`]).
+    pub fn fill(
+        &mut self,
+        lane: &mut BulkLane,
+        (layer, from): (usize, usize),
+        ids: &[u32],
+    ) -> Result<(), GpuError> {
+        self.front()?;
+        let at = self.took % self.segs.len();
+        lane.fill(&mut self.segs[at], layer, from, ids)
+    }
+
     /// The oldest copy no [`Ring::pop`] has ended. Refused by name when there is none.
     pub fn front(&self) -> Result<&Segment, GpuError> {
         if self.put == self.took {
@@ -700,38 +734,76 @@ impl BulkLane {
     /// name: more experts than the segment holds. Asynchronous: the calling thread waits for
     /// nothing.
     pub fn copy(&mut self, seg: &mut Segment, layer: usize, ids: &[u32]) -> Result<(), GpuError> {
-        const WHAT: &str = "BulkLane::copy";
+        self.lay(seg, layer, ids.len())?;
+        self.fill(seg, layer, 0, ids)
+    }
+
+    /// Give `seg` to `layer`, behind the segment's last reader: a stack of `n` places a part, which
+    /// [`BulkLane::fill`] fills. Refused by name: more places than the segment holds.
+    pub fn lay(&self, seg: &mut Segment, layer: usize, n: usize) -> Result<(), GpuError> {
+        const WHAT: &str = "BulkLane::lay";
         self.check()?;
-        let parts = self.shared.source.part_bytes(layer).to_vec();
-        let need = Segment::bytes_of(&parts, ids.len());
+        let parts = self.shared.source.part_bytes(layer);
+        let need = Segment::bytes_of(parts, n);
         if parts.is_empty() || need > seg.room.num_bytes() {
             return Err(GpuError::shape(
                 WHAT,
                 format!(
-                    "{} experts of layer {layer} in {} parts take {need} bytes; the segment holds \
+                    "{n} experts of layer {layer} in {} parts take {need} bytes; the segment holds \
                      {}",
-                    ids.len(),
                     parts.len(),
                     seg.room.num_bytes()
                 ),
             ));
         }
         let mut at = vec![0usize];
-        for b in &parts {
-            at.push(at[at.len() - 1] + (b * ids.len()).next_multiple_of(ALIGN));
+        for b in parts {
+            at.push(at[at.len() - 1] + (b * n).next_multiple_of(ALIGN));
         }
         if std::mem::take(&mut seg.read_set) {
             self.copy.wait(&seg.read)?;
         }
-        let base = seg.room.cu_deviceptr();
-        let to: Vec<sys::CUdeviceptr> =
-            at[..parts.len()].iter().map(|&o| base + o as u64).collect();
-        // SAFETY: part `p`'s rows lie in its stack inside the segment (checked above), which no
-        // reader holds past the event waited for above.
-        unsafe { self.groups(layer, ids, &parts, &to)? };
-        seg.landed.record(&self.copy)?;
-        seg.holds = Some((layer, ids.len(), at));
+        seg.holds = Some((layer, n, at));
         Ok(())
+    }
+
+    /// Queue the copies of `layer`'s experts `ids` into the places from `from` on of the stacks
+    /// [`BulkLane::lay`] gave the layer: a wait for the segment ([`BulkLane::wait`]) covers the
+    /// fills before it. Refused by name: another layer's segment, places past its stacks.
+    pub fn fill(
+        &mut self,
+        seg: &mut Segment,
+        layer: usize,
+        from: usize,
+        ids: &[u32],
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "BulkLane::fill";
+        self.check()?;
+        let at = match &seg.holds {
+            Some((l, n, at)) if *l == layer && from + ids.len() <= *n => at,
+            held => {
+                let held = held.as_ref().map(|h| (h.0, h.1));
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!(
+                        "{} experts of layer {layer} from place {from} on; the segment holds (layer, \
+                         places) {held:?}",
+                        ids.len()
+                    ),
+                ));
+            }
+        };
+        let parts = self.shared.source.part_bytes(layer).to_vec();
+        let base = seg.room.cu_deviceptr();
+        let to: Vec<sys::CUdeviceptr> = at
+            .iter()
+            .zip(&parts)
+            .map(|(&o, &b)| base + (o + from * b) as u64)
+            .collect();
+        // SAFETY: part `p`'s rows lie in its stack inside the segment (checked here and in `lay`),
+        // which no reader holds past the event waited for there.
+        unsafe { self.groups(layer, ids, &parts, &to)? };
+        Ok(seg.landed.record(&self.copy)?)
     }
 
     /// Queue `layer`'s experts `ids`, expert `ids[i]`'s part `p` to `to[p] + i · parts[p]`, a

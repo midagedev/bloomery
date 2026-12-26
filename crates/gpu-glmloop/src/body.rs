@@ -13,7 +13,6 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Instant;
 
 use bloomery_gpu::arch::hybrid::{Acts, DecodeInput};
 use bloomery_gpu::checkpoint::Checkpoints;
@@ -31,13 +30,15 @@ use bloomery_gpu::model::{
 };
 use bloomery_gpu::ring_list::{Ring, RingListKernels};
 use bloomery_gpu::rope_table::{Direction, RopeSpec, RopeTable};
+use bloomery_gpu::route_dial::RouteDials;
+use bloomery_gpu::tier_rooms::{self, RoomBook, TierRooms};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{
-    DeviceTensor, GivePhases, Gpu, GpuError, KvStage, PinnedStage, RoomTensor, write_u32_async,
+    DeviceTensor, Gpu, GpuError, KvStage, PinnedStage, RoomTensor, write_u32_async,
 };
 use bloomery_gpu_deepseek41::prompt_walk::{self, BatchBufs};
 use bloomery_gpu_deepseek41::shared_routed::RoutedDims;
-use bloomery_levers::{HostCfg, KvHost, UnhostedPool};
+use bloomery_levers::{BonusPick, HostCfg, KvHost, UnhostedPool};
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::Split;
 use model::arch::Arch;
@@ -57,7 +58,6 @@ use crate::attn::{IndexStore, Kernels, LayerStore, Scratch, Words};
 use crate::ffn::{self, Routed};
 use crate::prefill::{Prefill, T_MAX};
 use crate::rings;
-use crate::rooms::{self, Rooms};
 use crate::taps::Taps;
 use crate::tensors::{self, Gate, Layer};
 
@@ -149,9 +149,7 @@ pub struct Body {
     /// leave the card.
     pub(crate) stage: Option<KvStage<u16>>,
     /// What the stores' rooms are fitted and given back by ([`crate::rooms`]).
-    pub(crate) rooms: Rooms,
-    /// The step's stream, which the residency machine frees slots on.
-    pub(crate) engine: Arc<CudaStream>,
+    pub(crate) rooms: RoomBook,
     pub(crate) looped: LoopParts,
     pub(crate) k: Kernels,
     pub(crate) acts: Acts,
@@ -304,7 +302,10 @@ impl Body {
     /// `file` resident by `plan`, which `inputs` made: the trunk on card `card`, the routed experts
     /// where the plan put them and, under a `residency` other than [`Residency::Off`], moved between the
     /// card and the host by the common machine, whose rule counts a looped layer's picks at each of
-    /// its visits.
+    /// its visits ([`Tally::set_visits`]), so an expert both visits pick weighs twice. A prompt call keeps
+    /// no row, so the rule counts decode rows alone.
+    ///
+    /// [`Tally::set_visits`]: bloomery_gpu::host::swap::Tally::set_visits
     ///
     /// # Errors
     /// By name: a plan with an expert tier card or more than one stage card, a tensor of a type no
@@ -375,7 +376,7 @@ impl Body {
             .map(|l| Layer::of((file, w), hp, l))
             .collect::<Result<Vec<_>, _>>()?;
         let engine = gpu.stream_handle();
-        let backings = rooms::backings(gpu, plan, card, glue.source().is_some());
+        let backings = tier_rooms::backings(gpu, plan, card, glue.source().is_some());
         let decl = inputs.rooms().ok_or(GpuError::State {
             what: WHAT,
             missing: "the plan's declaration of the stores' rooms",
@@ -510,11 +511,7 @@ impl Body {
             layers,
             stores,
             stage: stage.transpose()?,
-            rooms: Rooms {
-                floor: plan.kv_floor.map(|f| f as usize),
-                ..Rooms::default()
-            },
-            engine,
+            rooms: RoomBook::new(engine, plan.kv_floor),
             looped,
             ffn,
             shell: TierShell::new(hybrid, glue, sh.hidden, WHAT),
@@ -537,9 +534,9 @@ impl Body {
             WHAT,
             plan,
             card,
-            body.scratch_bytes(),
-            "step rows, attention, activation forms, lists and scores, routed blocks, host \
-             boundary, slot map and the prompt batch's scores",
+            body.scratch_bytes() + body.ffn.bonus_room(),
+            "step rows, attention, activation forms, lists and scores, routed blocks, a resident bonus, \
+             host boundary, slot map and the prompt batch's scores",
         )?;
         body.check_prompt_reserve(prompt_reserve)?;
         Ok(body)
@@ -590,6 +587,23 @@ impl Body {
     #[must_use]
     pub fn visits(&self) -> &[Visit] {
         &self.visits
+    }
+
+    /// The load's router dials, before any capture ([`Routed::set_dials`]): the resident bonus on the
+    /// decode rows' picks, a draft's verify rows with them where the load is `drafted`.
+    pub fn set_route_dials(
+        &mut self,
+        (gpu, w): (&Gpu, &Weights),
+        dials: &RouteDials,
+        drafted: bool,
+    ) -> Result<(), GpuError> {
+        self.ffn.set_dials((gpu, w), dials, drafted)
+    }
+
+    /// The resident bonus the load runs and why.
+    #[must_use]
+    pub fn route_bonus(&self) -> Option<BonusPick> {
+        self.ffn.bonus()
     }
 
     /// Whether the card holds experts of stored layer `l`.
@@ -653,22 +667,15 @@ impl ChainBody for Body {
     /// a step reads the rows below its own position and the ring's rows of its window, each written
     /// since the reset.
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
-        let start = Instant::now();
-        self.rooms.giveback.phases = GivePhases::default();
-        self.shell.hybrid.settle(gpu.stream())?;
-        self.rooms.giveback.phases.settle = start.elapsed();
-        self.settle_rooms()?;
-        self.ckpt.clear();
-        self.written = 0;
-        self.rooms.giveback.phases.body = start.elapsed();
-        Ok(())
+        self.reset_rooms(gpu, |body| {
+            body.ckpt.clear();
+            body.written = 0;
+            Ok(())
+        })
     }
 
     fn reset_tail(&mut self, gpu: &Gpu, parked_keep: u64) -> Result<(), GpuError> {
-        let start = Instant::now();
-        let done = self.give_back(gpu, parked_keep);
-        self.rooms.giveback.phases.body += start.elapsed();
-        done
+        self.give_back_rooms(gpu, parked_keep)
     }
 
     fn free_card_room(&mut self, site: &'static str, want: u64) -> Result<bool, GpuError> {

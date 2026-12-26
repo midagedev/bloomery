@@ -123,6 +123,11 @@ pub const MAPS: &[MapRow] = &[
         open: folder::open_as::<ling33::Checkpoint>,
         architecture: folder::architecture_as::<ling33::Checkpoint>,
     },
+    MapRow {
+        model_types: <ling33::dspark::Checkpoint as FolderMap>::MODEL_TYPES,
+        open: folder::open_as::<ling33::dspark::Checkpoint>,
+        architecture: folder::architecture_as::<ling33::dspark::Checkpoint>,
+    },
 ];
 
 /// A program's work with one folder map `M`, which [`with_split_map`] picks by the folder's
@@ -150,6 +155,7 @@ pub fn split_model_types() -> Vec<&'static str> {
         <glm_loop::Checkpoint as FolderMap>::MODEL_TYPES,
         <hy_v4_flash::Checkpoint as FolderMap>::MODEL_TYPES,
         <ling33::Checkpoint as FolderMap>::MODEL_TYPES,
+        <ling33::dspark::Checkpoint as FolderMap>::MODEL_TYPES,
     ]
     .concat()
 }
@@ -179,6 +185,8 @@ pub fn with_split_map<U: MapUse>(model_type: &str, user: U) -> Option<U::Out> {
         Some(user.with::<hy_v4_flash::Checkpoint>())
     } else if <ling33::Checkpoint as FolderMap>::MODEL_TYPES.contains(&model_type) {
         Some(user.with::<ling33::Checkpoint>())
+    } else if <ling33::dspark::Checkpoint as FolderMap>::MODEL_TYPES.contains(&model_type) {
+        Some(user.with::<ling33::dspark::Checkpoint>())
     } else {
         None
     }

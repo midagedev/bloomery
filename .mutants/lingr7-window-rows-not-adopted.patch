@@ -1,0 +1,16 @@
+# lingr7 mutant window-rows-not-adopted
+# clause: hw_a_windowed_state_goes_and_comes_back (gate-gpu-lib)
+# site: crates/gpu/src/checkpoint/saved/window.rs: a carried point is put back without its ring rows
+# expected red: the test panics: the cut to the carried point is refused, its slot holding no position
+--- a/crates/gpu/src/checkpoint/saved/window.rs
++++ b/crates/gpu/src/checkpoint/saved/window.rs
+@@ -236,9 +236,6 @@
+         ckpt.settle(planes)?;
+         let put = self.resume(stream, who, lent, Some(ckpt), Some(n))?;
+         write_rows(stream, &win, put.at, planes, put.current)?;
+-        for (p, rows) in put.points {
+-            ckpt.adopt_rows(*p, &rows.0)?;
+-        }
+         Ok(put.at)
+     }
+ 

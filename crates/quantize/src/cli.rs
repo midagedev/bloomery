@@ -70,7 +70,8 @@ usage:
   --fit-out FILE         with --fit: the rules file to write (an existing file is refused)
 
 Types are written for F32, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ1_S, IQ2_XXS and IQ3_XXS (--cpu alone) and the architectures
-kimi-k3, exaone-moe, deepseek41, ernie5_5, qwen4exp, ergo, hy_v4_flash, glm_loop and bailingmoe3; a flag or a rule may also
+kimi-k3, exaone-moe, deepseek41, ernie5_5, qwen4exp, ergo, hy_v4_flash, glm_loop, bailingmoe3 and dflash (Ling 3.3's block
+draft, whose matrices beside its expert stacks take Q8_0 under every file type); a flag or a rule may also
 name a type the quantizer copies (F16, BF16, MXFP4, FP8_B128, IQ4_NL): a tensor already in it is copied and any other is refused by name; anything else is
 refused by name. An ernie5_5 set keeps as converted every tensor its reader holds in one stored type (the embedding, the
 head, the routers and the compressor BF16, the routed stacks MXFP4, the mixers F32) and takes the file type for its FP8

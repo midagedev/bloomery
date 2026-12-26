@@ -1,0 +1,19 @@
+# ling33seat mutant walk-kept-without-room
+# clause: a_plan_without_bulk_keeps_no_room_for_it (gate_ling33_serve)
+# site: crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs: a plan whose experts cannot lend a long prompt its segments keeps the 32 units' reserve
+# expected red: "(told: false)" and fewer experts than the plan with the bulk prompt off
+--- a/crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs
++++ b/crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs
+@@ -123,7 +123,11 @@
+         inputs: &'a PlanInputs,
+         plan: impl FnOnce() -> Option<(Plan<'a>, bool)>,
+     ) -> Result<Option<(PromptKeep, String)>, GateError> {
+-        prompted::narrower(levers, now, plan, |plan| plan_short(plan, inputs))
++        let _ = plan_short;
++        prompted::narrower(levers, now, plan, |_| {
++            let _ = inputs;
++            Ok(None)
++        })
+     }
+ 
+     /// The session's own pricing, before the context probes: the prompt group's units and the checkpoints.

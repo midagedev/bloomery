@@ -2653,7 +2653,7 @@ mod tests {
 
         // Q8_0 where asked: the twin's own types, every tensor.
         let q8 = folder::read::<Checkpoint>(&dir, true).unwrap();
-        assert_eq!(q8.tokenizer.pre(), "gpt-4o");
+        assert_eq!(q8.tokenizer.as_ref().unwrap().pre(), "gpt-4o");
         let (mut equal, mut stacks, mut coda) = (0, 0, 0);
         for p in &q8.planned {
             let name = p.decl.name.as_str();

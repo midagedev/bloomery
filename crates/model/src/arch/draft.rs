@@ -4,12 +4,13 @@
 //! `token_embd` and `output` ([`borrows`]) and holds its keys equal
 //! ([`same`], [`same_token_ids`]). A qwen35moe draft is the target's own
 //! next-token layer, not a sidecar. The readers of the draft files
-//! themselves stay with their families (`qwen35moe::mtp`, `mimo2::mtp`).
+//! themselves stay with their families (`qwen35moe::mtp`, `mimo2::mtp`,
+//! `ling33::dspark`).
 
 use gguf::Split;
 use models::Borrows;
 
-use super::{metadata, mimo2, qwen35moe, registry};
+use super::{ling33, metadata, mimo2, qwen35moe, registry};
 use crate::placement::PlacementError;
 
 /// The key that declares a file carries neither `token_embd` nor `output`.
@@ -200,6 +201,17 @@ pub(super) fn mimo2_usable(
     checkpoint: Option<&str>,
 ) -> Result<(), DraftUsableError> {
     mimo2::mtp::target_usable(target, checkpoint).map_err(DraftUsableError::from)
+}
+
+/// Ling 3.3's draft is a DSpark file beside the set, read and fitted to the
+/// target by [`ling33::dspark`] at the seat's plan. This rule only reads the
+/// target, so a set the Ling reader refuses fetches no draft.
+pub(super) fn ling33_usable(
+    target: &Split,
+    _checkpoint: Option<&str>,
+) -> Result<(), DraftUsableError> {
+    ling33::hparams::Hparams::read(target)?;
+    Ok(())
 }
 
 /// Whether the set whose first shard is `target` can run a draft file made

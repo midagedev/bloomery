@@ -38,7 +38,7 @@ use bloomery_gpu::hybrid::{Chain, HandoffTarget};
 use bloomery_gpu::kquant::Act;
 use bloomery_gpu::model::{ChainBody, RowHeads, SlotRange, SlotRowOrder, SlotRows};
 use bloomery_gpu::rope_neox::K192Args;
-use bloomery_gpu::routed_block::{RouteBlock, RoutedRows};
+use bloomery_gpu::routed_block::{RouteBlock, RoutedRows, RowsOf};
 use bloomery_gpu::site;
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{COL_GROUP, Gpu, GpuError};
@@ -683,8 +683,12 @@ impl<'s> PassProgram<'s> {
             ids: &mut *ids,
             weights: &mut *weights,
         };
-        self.routed
-            .route_rows((gpu, w), (l, m), &s.x1, (&mut *normed, rows))?;
+        self.routed.route_rows(
+            (gpu, w),
+            (l, m, RowsOf::Decode),
+            &s.x1,
+            (&mut *normed, rows),
+        )?;
         let side = self.routed.handoff_of(l)?;
         for col in 0..m {
             let col_ids = span(W, ids, col * N_USED, N_USED)?;

@@ -1,0 +1,11 @@
+# just gate-gpu-ling33-slots: a_cut_slot_resumes goes red
+--- a/crates/gpu-ling33/src/slots.rs
++++ b/crates/gpu-ling33/src/slots.rs
+@@ -85,7 +85,6 @@
+     /// The live sequence exchanged with `seq`: pointers alone.
+     pub(crate) fn exchange(&mut self, seq: &mut Seq) {
+         std::mem::swap(&mut self.stores, &mut seq.stores);
+-        std::mem::swap(&mut self.ckpt, &mut seq.ckpt);
+         std::mem::swap(&mut self.turns, &mut seq.turns);
+         std::mem::swap(&mut self.held, &mut seq.held);
+     }

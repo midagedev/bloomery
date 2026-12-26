@@ -118,6 +118,46 @@ pub fn cut_weights_scaled(scores: &[f32], scales: &[f32], cut: usize, floor: boo
         .collect()
 }
 
+/// A run of map rows one bonus launch covers ([`bonus_runs`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BonusRun {
+    /// The first map word.
+    pub off: usize,
+    /// Its words.
+    pub len: usize,
+    pub lambda: f32,
+}
+
+/// The launches that write the selection values of `rows`, each `(first map word, experts, λ)`: rows
+/// that follow each other in the map under one λ are one run, so a flat bonus over a map of routed
+/// layers is one launch. A λ that is not finite, an empty row, one past `map_len` and two that
+/// overlap are refused in words.
+pub fn bonus_runs(rows: &[(usize, usize, f32)], map_len: usize) -> Result<Vec<BonusRun>, String> {
+    let mut sorted = rows.to_vec();
+    sorted.sort_by_key(|r| r.0);
+    let mut runs: Vec<BonusRun> = Vec::new();
+    for (off, len, lambda) in sorted {
+        if !lambda.is_finite() {
+            return Err(format!("the row at {off}: a bonus of {lambda}"));
+        }
+        if len == 0 || off.checked_add(len).is_none_or(|end| end > map_len) {
+            return Err(format!(
+                "a row of {len} experts at {off} of a map of {map_len}"
+            ));
+        }
+        match runs.last_mut() {
+            Some(r) if off < r.off + r.len => {
+                return Err(format!("the row at {off} starts inside the one before it"));
+            }
+            Some(r) if off == r.off + r.len && r.lambda.to_bits() == lambda.to_bits() => {
+                r.len += len;
+            }
+            _ => runs.push(BonusRun { off, len, lambda }),
+        }
+    }
+    Ok(runs)
+}
+
 /// The top `k` experts by selection value `scores[e] + (bias[e] + lambda · [resident[e]])`, in rank
 /// order, an equal value to the larger id; a NaN value never wins.
 #[must_use]
@@ -515,6 +555,35 @@ impl CensusTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_flat_bonus_is_one_launch_and_a_ramp_one_a_layer() {
+        // Three routed layers of 4 experts in map order, given out of it.
+        let flat = [(4, 4, 0.1), (0, 4, 0.1), (8, 4, 0.1)];
+        let whole = BonusRun {
+            off: 0,
+            len: 12,
+            lambda: 0.1,
+        };
+        assert_eq!(bonus_runs(&flat, 12), Ok(vec![whole]));
+        let ramp = bonus_runs(&[(0, 4, 0.1), (4, 4, 0.2), (8, 4, 0.2)], 12).unwrap();
+        assert_eq!(
+            ramp.iter().map(|r| (r.off, r.len)).collect::<Vec<_>>(),
+            [(0, 4), (4, 8)]
+        );
+        // A map row no layer routes parts the runs: its words are not written.
+        let gap = bonus_runs(&[(0, 4, 0.1), (8, 4, 0.1)], 12).unwrap();
+        assert_eq!(gap.len(), 2);
+        for (bad, says) in [
+            (vec![(0, 4, 0.1), (3, 4, 0.1)], "starts inside"),
+            (vec![(9, 4, 0.1)], "of a map of 12"),
+            (vec![(0, 0, 0.1)], "a row of 0"),
+            (vec![(0, 4, f32::NAN)], "a bonus of NaN"),
+        ] {
+            let e = bonus_runs(&bad, 12).unwrap_err();
+            assert!(e.contains(says), "{e}");
+        }
+    }
 
     /// The full cut is the router's own rule; a cut renormalizes over the first `cut` slots and
     /// zeroes the rest; the weights of the run slots sum to `scale` up to the guard.

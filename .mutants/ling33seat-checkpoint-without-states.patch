@@ -1,0 +1,15 @@
+# ling33seat mutant checkpoint-without-states
+# clause: deep_cut_returns_to_a_checkpoint (gate_ling33_serve)
+# site: crates/gpu-ling33/src/seq.rs: a cut stamps the stores with the checkpoint's position and leaves the states of the longer sequence in them
+# expected red: "kept Some(1519) (want 1519)" as before and "the same values false"; or the common owner refuses the call by name, the cut still waiting (also a FAIL)
+--- a/crates/gpu-ling33/src/seq.rs
++++ b/crates/gpu-ling33/src/seq.rs
+@@ -110,8 +110,6 @@
+         if !self.ckpt.pending() {
+             return Ok(());
+         }
+-        let (mut state, mut rings) = lend(&mut self.stores);
+-        self.ckpt.apply_with(stream, &mut state, &mut rings)?;
+         for k in deltas(&mut self.stores) {
+             k.stand_at(stream, self.held)?;
+         }

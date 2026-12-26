@@ -82,7 +82,7 @@ mod tool {
     use bloomery_levers::{
         CARD_BUDGET, CARD_DONTNEED, CED, ENGRAM_HELPER, EXPERT_RANK, HOST_LANES, HOST_LOCK,
         HOST_POPULATE, HOSTSTREAM, Levers, NL_WEIGHTS, PIN_MAIN, PREFILL, PREFILL_BULK,
-        PREFILL_CUT, PREFILL_GROUP, PrefillBulk, R8, RESIDENCY, ROUTE_CENSUS, ROUTE_MASK,
+        PREFILL_CUT, PREFILL_GROUP, PrefillBulk, R8, RESEAT, RESIDENCY, ROUTE_CENSUS, ROUTE_MASK,
         ROUTE_RESIDENT_BONUS, ROUTE_TOPK, ResidencyAt, ResidencyPick,
     };
     use gguf::Split;
@@ -121,6 +121,7 @@ mod tool {
         CARD_DONTNEED,
         R8,
         RESIDENCY,
+        RESEAT,
         HOSTSTREAM,
         ROUTE_CENSUS,
         ROUTE_MASK,

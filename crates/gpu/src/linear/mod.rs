@@ -6,7 +6,8 @@
 //! write gate of a layer whose write and erase gates differ ([`write_gate`]).
 //! The gated short conv ([`shortconv`]) shares the conv ring's indexing
 //! ([`ring_input`]) and nothing else. [`seqs`] runs the conv and the delta
-//! step over several sequences' stores in one launch each.
+//! step over several sequences' stores in one launch each. [`kda_records`] is Kimi Delta Attention's delta
+//! step of a verify whose rows may be refused, one state a layer and a record a row.
 //! The projections around them (`W_qkv`, `w_β`, `w_α`, `W_gate`, `W_out`) are the tree's dense
 //! gemv/GEMM and are not here.
 //!
@@ -63,6 +64,8 @@ pub mod conv_res;
 pub mod conv_step;
 pub mod conv_tail;
 pub mod delta;
+pub mod kda_book;
+pub mod kda_records;
 pub mod kda_sites;
 pub mod mixer_kda;
 pub mod norm_gate;

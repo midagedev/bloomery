@@ -130,7 +130,7 @@ SERVES_VIA_FROM_NAME = {"glm": ("Glm5next",), "solar2": ("SolarOpen2",), "minima
                         "raon1": ("Raon1",), "inkling2": ("Inkling2",), "musespark": ("MuseSpark",), "flint": ("Flint", "ExaoneMoe"),
                         "mistrallarge4": ("MistralLarge4",), "kimik3": ("KimiK3",), "hy4": ("Hy4",),
                         "ernie55": ("Ernie55",), "mistral5": ("Mistral5",), "ergo": ("Ergo",),
-                        "glmloop": ("GlmLoop",), "glimmer": ("MuseGlimmer",)}
+                        "glmloop": ("GlmLoop",), "ling33": ("Ling33",), "glimmer": ("MuseGlimmer",)}
 # crates/gpu-gates/src/qwen_seat.rs:Family::pick — the programs a program-served seat serves (the `Serves::File` row asks
 # Family::of). crates/placement/src/accepts.rs:program_of — the program that runs each crates/models Arch variant, here
 # the variants of those programs; crates/models/src/lib.rs:Arch::name — the architecture string of each variant.
@@ -144,7 +144,7 @@ MODELS_ARCH_NAME = {"Qwen3Moe": "qwen3moe", "Qwen35Moe": "qwen35moe", "Qwen35": 
 # the refusal of an unserved file lists them; crates/serve/src/decide.rs:WORD is the decide seat's word.
 SEAT_ORDER = ("ds41", "qwen38", "glm", "qwen3", "mimo2", "solar2", "minimaxm3", "nemotron", "raon1", "inkling2", "musespark", "flint",
               "kimik3", "hy4", "ernie55", "mistrallarge4", "mistral5", "ergo",
-              "glmloop", "glimmer", "host")
+              "glmloop", "ling33", "glimmer", "host")
 DECIDE_WORD = "decide"
 # tools/arch-registry.tsv, the registry's print: FROM_NAME is crates/model/src/arch/mod.rs:Arch::from_name — variant -> the
 # strings that name it; SPEC is crates/model/src/arch/mod.rs:spec — the architectures the model reader takes (the

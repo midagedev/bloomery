@@ -25,8 +25,11 @@
 //! `chat_template_kwargs` value is the client's, except an assistant message's `content` and
 //! reasoning. Those are the model's past output, which the client sends back as it came: the special
 //! ids it printed decode to their spellings, and the spellings tokenize back to those ids, so the
-//! prompt holds what the model saw. An assistant message's tool calls are not: their names and
-//! arguments are text the model copied from a tool result or a page.
+//! prompt holds what the model saw. An id the model's program does not read ([`Tokenizer::unread`]) is
+//! none of them: a generation ends on it and its text is never sent, so its spelling there is text the
+//! model wrote in ordinary tokens, and it is marked inside the spelling, where the mark keeps no token
+//! beside it from matching. An assistant message's tool calls are not the model's own either: their
+//! names and arguments are text the model copied from a tool result or a page.
 //!
 //! The mark is a few ASCII symbols the request and the template do not hold, so no string of the
 //! render can be mistaken for it, and it passes through the filters a template applies to strings
@@ -178,6 +181,9 @@ pub(crate) struct Guard<'a> {
     strings: Vec<&'a str>,
     /// A string that carries one of these is left as it came ([`Guard::except`]).
     except: Vec<String>,
+    /// The spellings of the ids the model's program does not read ([`Tokenizer::unread`]), text in the
+    /// model's own strings too.
+    unread: Vec<String>,
     /// How many strings came back with a mark in them.
     marked: Cell<usize>,
 }
@@ -197,6 +203,12 @@ impl<'a> Guard<'a> {
             body,
             strings: strings.to_vec(),
             except: Vec::new(),
+            unread: tok
+                .unread()
+                .iter()
+                .map(|&id| tok.decode(&[id]))
+                .filter(|s| !s.is_empty())
+                .collect(),
             marked: Cell::new(0),
         }
     }
@@ -237,12 +249,46 @@ impl<'a> Guard<'a> {
         guarded
     }
 
-    /// [`Guard::text`] of a client's text, and `text` as it is when `client` is not: the model's own.
+    /// [`Guard::text`] of a client's text, and [`Guard::own`] of the model's own when `client` is not.
     pub(crate) fn text_if<'t>(&self, client: bool, text: &'t str) -> Cow<'t, str> {
         if client {
             self.text(text)
         } else {
-            Cow::Borrowed(text)
+            self.own(text).map_or(Cow::Borrowed(text), Cow::Owned)
+        }
+    }
+
+    /// The model's own `text` with the mark after the first character of each spelling of an id its
+    /// program does not read, `None` when it carries none. Every other spelling is the token the model
+    /// wrote, one right beside such a spelling included: the mark is not beside it.
+    fn own(&self, text: &str) -> Option<String> {
+        if !self.unread.iter().any(|s| text.contains(s.as_str())) {
+            return None;
+        }
+        let mark = self
+            .mark
+            .get_or_init(|| choose_mark(self.body, &self.strings));
+        let mut out = text.to_owned();
+        for s in &self.unread {
+            let first = s.chars().next().map_or(0, char::len_utf8);
+            let (head, rest) = s.split_at(first);
+            out = out.replace(s.as_str(), &format!("{head}{mark}{rest}"));
+        }
+        self.marked.set(self.marked.get() + 1);
+        Some(out)
+    }
+
+    /// [`Guard::own`] of every string of `v`, in place.
+    fn own_value(&self, v: &mut Value) {
+        match v {
+            Value::String(s) => {
+                if let Some(g) = self.own(s) {
+                    *s = g;
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| self.own_value(x)),
+            Value::Object(o) => o.values_mut().for_each(|x| self.own_value(x)),
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
         }
     }
 
@@ -323,12 +369,12 @@ impl<'a> Guard<'a> {
 
     /// The strings of message `m`, role `role`, other than its `content` (the caller's: an array of
     /// parts is flattened first), guarded in place; an assistant message's reasoning is the model's
-    /// own and stays as it came.
+    /// own ([`Guard::own`]).
     pub(crate) fn message(&self, role: &str, m: &mut Map<String, Value>) {
         for (k, v) in m.iter_mut() {
             match k.as_str() {
                 "content" => {}
-                "reasoning_content" | "reasoning" if role == "assistant" => {}
+                "reasoning_content" | "reasoning" if role == "assistant" => self.own_value(v),
                 "tool_calls" => self.tool_calls(v),
                 _ => self.value(v),
             }

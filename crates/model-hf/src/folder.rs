@@ -112,6 +112,12 @@ pub trait FolderMap: Sized {
     /// The tokenizer's vocabulary fields of the config.
     fn vocab(&self) -> &VocabSpec;
 
+    /// Whether the folder holds the tokenizer of its split. A draft's own folder does not: its ids are its
+    /// target's, so its split carries no vocabulary, and it is no model a load opens by itself.
+    fn speaks(&self) -> bool {
+        true
+    }
+
     /// The one line a load prints where the folder holds a part the load leaves off (a vision
     /// tower, a next-token block), from the reasons the map skipped its tensors for
     /// ([`Opened::off`]); `None` for a map whose folders leave off nothing of the kind.
@@ -438,7 +444,8 @@ pub struct Read<M: FolderMap> {
     /// Each folder tensor the map skipped, with why.
     pub skipped: BTreeMap<String, String>,
     pub kvs: Vec<(String, Value)>,
-    pub tokenizer: tokenizer::Tokenizer,
+    /// `None` for a folder that holds none ([`FolderMap::speaks`]).
+    pub tokenizer: Option<tokenizer::Tokenizer>,
 }
 
 /// A folder's plan whose shards are not all there ([`read_staged`]): [`Read`] with no folder, as
@@ -449,7 +456,8 @@ pub struct Staged<M: FolderMap> {
     pub planned: Vec<Planned<M::Step>>,
     pub skipped: BTreeMap<String, String>,
     pub kvs: Vec<(String, Value)>,
-    pub tokenizer: tokenizer::Tokenizer,
+    /// `None` for a folder that holds none ([`FolderMap::speaks`]).
+    pub tokenizer: Option<tokenizer::Tokenizer>,
 }
 
 /// [`read_with`] for a folder whose shards are not all there: the plan is read from `shell`, a
@@ -469,7 +477,7 @@ pub fn read_staged<M: FolderMap>(
         kvs,
         ..
     } = fold_with::<M>(shell, &read_config(dir)?, q8, options.made(), options)?;
-    let (kvs, tokenizer) = tokenized(dir, &checkpoint, kvs)?;
+    let (kvs, tokenizer) = split_keys(dir, &checkpoint, kvs)?;
     Ok(Staged {
         checkpoint,
         plan,
@@ -626,6 +634,13 @@ fn tokenized<M: FolderMap>(
     checkpoint: &M,
     mut kvs: Vec<(String, Value)>,
 ) -> Result<(Vec<(String, Value)>, tokenizer::Tokenizer), Error> {
+    if !checkpoint.speaks() {
+        return Err(Error::Refused(format!(
+            "{}: a draft's folder, whose ids are its target's: it holds no tokenizer and is no model to \
+             open; bloomery-quantize --hf writes the draft's file of it",
+            dir.display()
+        )));
+    }
     if !dir.join("tokenizer.json").exists() && dir.join("tekken.json").exists() {
         return tekken_tokenized(dir, checkpoint.vocab().size(), kvs);
     }
@@ -633,6 +648,28 @@ fn tokenized<M: FolderMap>(
     kvs.extend(vocab.keys.iter().cloned());
     let tokenizer = served_as_hf(&kvs, &vocab)?;
     Ok((kvs, tokenizer))
+}
+
+/// A split's keys, and the tokenizer they build where the folder holds one.
+type SplitKeys = (Vec<(String, Value)>, Option<tokenizer::Tokenizer>);
+
+/// [`tokenized`] for a split written of the folder, with the publisher's sampling defaults
+/// ([`hf::generation::sampling`]) where the tokenizer's row gave none of its own
+/// ([`tekken_tokenized`]). A folder that holds no tokenizer ([`FolderMap::speaks`]) gives its split
+/// the map's keys alone.
+fn split_keys<M: FolderMap>(
+    dir: &Path,
+    checkpoint: &M,
+    kvs: Vec<(String, Value)>,
+) -> Result<SplitKeys, Error> {
+    if !checkpoint.speaks() {
+        return Ok((kvs, None));
+    }
+    let (mut kvs, tokenizer) = tokenized(dir, checkpoint, kvs)?;
+    if !kvs.iter().any(|(k, _)| k.starts_with("general.sampling.")) {
+        kvs.extend(hf::generation::sampling(dir)?);
+    }
+    Ok((kvs, Some(tokenizer)))
 }
 
 /// A folder whose vocabulary is Mistral's `tekken.json`, which ships with no `tokenizer.json`, no
@@ -702,7 +739,7 @@ pub fn read_with<M: FolderMap>(dir: &Path, q8: bool, options: &Options) -> Resul
         skipped,
         kvs,
     } = fold_with::<M>(dir, &read_config(dir)?, q8, options.made(), options)?;
-    let (mut kvs, tokenizer) = tokenized(dir, &checkpoint, kvs)?;
+    let (mut kvs, tokenizer) = split_keys(dir, &checkpoint, kvs)?;
     kvs.extend(fixture_keys(dir)?);
     Ok(Read {
         checkpoint,
@@ -823,8 +860,15 @@ pub fn model_type(dir: &Path) -> Result<String, Error> {
         .ok_or_else(|| format!("{}: config.json names no model_type", dir.display()).into())
 }
 
-/// `config.json`'s model type: the top level's, else `text_config`'s.
+/// The key a DSpark bundle's config has: the draft's own weights beside a copy of its target's config.
+pub(crate) const BUNDLE: &str = "dspark_bundle_format";
+
+/// `config.json`'s model type: the top level's, else `text_config`'s. A draft's bundle ([`BUNDLE`]) names its
+/// target's there, so its own is the architecture its `dspark_config` names.
 fn model_type_of(config: &Json) -> Option<&str> {
+    if config.get(BUNDLE).is_some() {
+        return config.pointer("/dspark_config/architectures/0")?.as_str();
+    }
     config
         .get("model_type")
         .or_else(|| config.get("text_config")?.get("model_type"))?

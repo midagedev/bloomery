@@ -1,0 +1,14 @@
+# ling33seat mutant draft-cut-without-go-back
+# clause: a_draft_reads_the_conversation_it_drafts_for (gate_ling33_serve --draft)
+# site: crates/gpu-gates/src/bin/shared/serve_seats/spark_draft.rs: a cut goes to the target alone
+# expected red: the lines "drafted edited", "drafted long" and "drafted edited_after_long" FAIL: the draft reads the ids after the kept prefix alone, the want is the whole prompt
+--- a/crates/gpu-gates/src/bin/shared/serve_seats/spark_draft.rs
++++ b/crates/gpu-gates/src/bin/shared/serve_seats/spark_draft.rs
+@@ -181,7 +181,6 @@
+ 
+     fn cut(&mut self, s: &mut Session<B>, pos: u32) -> Result<(), GateError> {
+         self.block.cut(s, pos)?;
+-        self.block.draft_mut().go_back(self.mark.as_ref(), pos)?;
+         Ok(())
+     }
+ 

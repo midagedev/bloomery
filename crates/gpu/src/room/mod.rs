@@ -69,6 +69,7 @@ pub(crate) mod host;
 pub(crate) mod host_grow;
 pub(crate) mod kv;
 pub(crate) mod kv_stage;
+pub mod tier;
 
 use self::host::{HostPage, RawMap};
 use self::kv::CardKeep;

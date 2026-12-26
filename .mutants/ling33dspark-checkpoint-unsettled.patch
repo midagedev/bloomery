@@ -1,0 +1,11 @@
+# gate_ling33_dspark cut: prompt_follows_verify goes red in store_apart (the checkpoint copies the states before the standing rows are folded in)
+--- a/crates/gpu-ling33/src/seq.rs
++++ b/crates/gpu-ling33/src/seq.rs
+@@ -239,7 +239,6 @@
+     fn checkpoint(&mut self, gpu: &Gpu, pos: u32) -> Result<Take, GpuError> {
+         self.stands_at(pos)?;
+         self.apply_cut(gpu.stream())?;
+-        self.settle(gpu.stream())?;
+         let (mut state, mut rings) = lend(&mut self.stores);
+         let take = self
+             .ckpt

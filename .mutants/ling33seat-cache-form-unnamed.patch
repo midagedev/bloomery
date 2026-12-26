@@ -1,0 +1,16 @@
+# ling33seat mutant cache-form-unnamed
+# clause: a_cache_file_answers_as_the_slot_it_saved (gate_ling33_serve)
+# site: crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs: the cache files' identity names no form of the cache
+# expected red: that clause alone FAILs: "the cache file in a server under ["--cache-type-k", "q8_0"]: refused by its identity false"
+--- a/crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs
++++ b/crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs
+@@ -151,7 +151,8 @@
+     /// The form of the cached latents (`--cache-type-k`): the files' bytes do not show it, and a state in one form
+     /// is no state of a server in another.
+     fn identity_word(inputs: &PlanInputs) -> Option<&'static str> {
+-        Some(inputs.kv.latent_kv().name())
++        let _ = inputs.kv.latent_kv().name();
++        None
+     }
+ 
+     /// The `dspark-*.gguf` beside the model file ([`dspark_beside`]). Of two, each is tried by name, and the

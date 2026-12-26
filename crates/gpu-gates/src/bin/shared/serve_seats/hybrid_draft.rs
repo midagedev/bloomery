@@ -98,8 +98,8 @@ pub trait SeatDraft<B: ChainBody> {
     /// proposes nothing on this sequence until its reset.
     fn media_prompted(&mut self) {}
 
-    /// A saved state was put back on the sequence, the draft's store with it
-    /// ([`super::hybrid::Family::DRAFT_IN_STATE`]).
+    /// A saved state was put back on the sequence, with the draft's store where the state carries it: a
+    /// draft whose store it does not carry starts over ([`super::hybrid::Family::DRAFT_IN_STATE`]).
     fn resumed(&mut self) {}
 
     /// One plain step, told to the draft.
@@ -665,11 +665,30 @@ impl<D, const M: usize> BlockDraft<D, M> {
 
     /// A call that is no window moves the sequence: the records of the request before are printed
     /// and the chooser's pass in flight dropped, so no wall that holds the call is read as a pass.
-    fn moved(&mut self) {
+    pub(super) fn moved(&mut self) {
         print_widths(&mut self.spec);
         let choosing = self.spec.draft_mut();
         choosing.forget_pass();
         choosing.draft_mut().print();
+    }
+}
+
+/// What a draft with a context of its own ([`super::spark_draft`]) asks of the block draft it stands behind.
+#[cfg(feature = "ling33")]
+impl<D, const M: usize> BlockDraft<D, M> {
+    /// The draft itself.
+    pub(super) fn draft(&self) -> &D {
+        &self.spec.draft().draft().draft
+    }
+
+    pub(super) fn draft_mut(&mut self) -> &mut D {
+        &mut self.spec.draft_mut().draft_mut().draft
+    }
+
+    /// `f`, a prompt call of the draft's own, in the chooser's turn for one ([`Choosing::prompt_by`]).
+    pub(super) fn prompt_by<R>(&mut self, f: impl FnOnce(&mut D) -> R) -> R {
+        self.moved();
+        self.spec.draft_mut().prompt_by(|r| f(&mut r.draft))
     }
 }
 

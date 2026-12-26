@@ -1,0 +1,18 @@
+# ling33seat mutant media-unruled
+# clause: a_media_placeholder_is_refused (gate_ling33_serve)
+# site: crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs: the seat hands the server no rule of its prompts
+# expected red: "a prompt with <token> at /completion: <status> ..." with a status other than 400 (the body refuses the id inside its prompt call, which is fatal to the server), then the clause FAIL or the next request's error
+--- a/crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs
++++ b/crates/gpu-gates/src/bin/shared/serve_seats/ling33.rs
+@@ -223,9 +223,8 @@
+     /// The vocabulary's media placeholders, refused in a prompt by the token's name.
+     fn prompt_rule(split: &Split) -> Result<Option<PromptRule>, GateError> {
+         let media = MediaTokens::read(split)?;
+-        Ok(Some(Box::new(move |ids| {
+-            media.check(ids).map_err(|e| e.to_string())
+-        })))
++        let _ = media;
++        Ok(None)
+     }
+ 
+     /// The same placeholders, which the body refuses.

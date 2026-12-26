@@ -83,6 +83,8 @@ bloomery-gpu-gemma4a = { path = "../gpu-gemma4a", optional = true }
 bloomery-gpu-mistrallarge4 = { path = "../gpu-mistrallarge4", optional = true }
 # The GLM-5.4 program, reached only through the `glmloop` feature (its gates, command-line tools and seat).
 bloomery-gpu-glmloop = { path = "../gpu-glmloop", optional = true }
+# The Ling 3.3 program, reached only through the `ling33` feature (its gates, its seat and its command-line tools).
+bloomery-gpu-ling33 = { path = "../gpu-ling33", optional = true }
 # The Mistral 5 card blocks, reached only through the `mistral5` feature (their block gate).
 bloomery-gpu-mistral5 = { path = "../gpu-mistral5", optional = true }
 # The Hy4-flash program, reached only through the `hy4` feature (its end-to-end gate).
@@ -194,7 +196,8 @@ kimik3 = ["gpu"]
 gemma-embedding2 = ["gpu", "gemma4a", "dep:bloomery-gpu-vision", "dep:bloomery-gpu-gemma-embedding2", "dep:bloomery-serve"]
 gemma4a = ["gpu", "dep:bloomery-gpu-gemma4a", "dep:bloomery-vision"]
 mistrallarge4 = ["gpu", "dep:bloomery-gpu-deepseek41", "dep:bloomery-gpu-mistrallarge4", "bloomery-app/mistrallarge4"]
-glmloop = ["gpu", "dep:bloomery-gpu-glmloop", "dep:bloomery-app", "dep:bloomery-jinja", "dep:bloomery-models", "bloomery-app/glmloop"]
+glmloop = ["gpu", "dep:bloomery-gpu-glmloop", "dep:bloomery-gpu-deepseek41", "dep:bloomery-app", "dep:bloomery-jinja", "dep:bloomery-models", "bloomery-app/glmloop"]
+ling33 = ["gpu", "dep:bloomery-gpu-ling33", "dep:bloomery-gpu-deepseek41", "dep:bloomery-app", "dep:bloomery-jinja", "bloomery-app/ling33"]
 # The Mistral 5 card blocks (crates/gpu-mistral5), their gates and its session (serve_seats/mistral5.rs).
 mistral5 = ["gpu", "dep:bloomery-gpu-mistral5", "bloomery-app/mistral5"]
 # --- mistral5-vision (round chonk-vision) ---
@@ -462,6 +465,13 @@ required-features = ["deepseek41", "ernie55"]
 name = "gate_glmloop_serve"
 required-features = ["deepseek41", "glmloop"]
 
+# ling33-serve: the Ling 3.3 Flash seat of bloomery-serve over one of the cut's GGUFs: the load at the context asked, one chat turn answered,
+# a prefix kept at the slot's end or a prompt call's checkpoint, the template's call markup parsed, a media placeholder refused by name,
+# and long prompts by whole layers.
+[[bin]]
+name = "gate_ling33_serve"
+required-features = ["deepseek41", "ling33"]
+
 # slots-serve: the shared slot clauses over the seats of bloomery-serve with no serve gate of their own (raon1, glimmer, flint): two
 # slots planned and loaded, two requests in flight answering the ids each answers alone.
 [[bin]]
@@ -636,6 +646,24 @@ required-features = ["gpu"]
 name = "gate_glmloop_e2e"
 required-features = ["glmloop"]
 
+# ling33-e2e: Ling 3.3 Flash's body on the cut's GGUFs against the publisher's forward. Its bin carries the released
+# router's kernels and the cut's.
+[[bin]]
+name = "gate_ling33_e2e"
+required-features = ["ling33"]
+
+# ling33-dspark: Ling 3.3's verify of a block draft's rows against its steps on the cut, and the publisher's draft over the whole
+# file: its ids, how many the target keeps, and the time of each.
+[[bin]]
+name = "gate_ling33_dspark"
+required-features = ["ling33"]
+
+# ling33-slots: several of Ling 3.3's sequences on one load against each alone: passes over 2 to 4 slots, prompts between
+# them, a slot cut back, a slot parked, and the slots harness.
+[[bin]]
+name = "gate_ling33_slots"
+required-features = ["ling33"]
+
 # generate_glmloop: GLM-5.4's greedy CLI through the file's chat template, its plan print, and the collector of its
 # importance matrix over the engine's own prompt units.
 [[bin]]
@@ -647,6 +675,17 @@ required-features = ["glmloop"]
 [[bin]]
 name = "ppl_glmloop"
 required-features = ["glmloop"]
+
+# generate_ling33: Ling 3.3 Flash's greedy CLI through the file's chat template, its plan print, the router's picks to
+# files, and the host tier's step statistics.
+[[bin]]
+name = "generate_ling33"
+required-features = ["ling33"]
+
+# ppl_ling33: Ling 3.3 Flash's loss tool, as ppl_glmloop is GLM-5.4's.
+[[bin]]
+name = "ppl_ling33"
+required-features = ["ling33"]
 
 [[bin]]
 name = "gate_mistrallarge4_e2e"

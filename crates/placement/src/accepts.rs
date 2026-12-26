@@ -129,6 +129,11 @@ pub enum Program {
     /// window of its own), the routed experts the plan puts on the card (the common pair, the Flint
     /// body's shape) and the rest on the host tier, beside a shared expert.
     GlmLoopBody,
+    /// The Ling 3.3 body (`crates/gpu-ling33`): one stage card running every layer, seven of eight a
+    /// delta layer over the common KDA mixer (the decay and the gate one full-rank projection each) and
+    /// the eighth the gated latent attention over the pools its indexer keeps, the routed experts the
+    /// plan puts on the card (the common leg) and the rest on the host tier, beside a shared expert.
+    Ling33Body,
     /// The host engine (`crates/model`): no card, every layer, the head and the embedding on the
     /// host stage, the matmuls the fused `qdot` kernels run and the routed stacks resident on
     /// the host. No architecture picks it ([`program_of`]): a start with no card, or one that asks
@@ -167,9 +172,7 @@ pub fn program_of(arch: Arch) -> Option<Program> {
         Arch::Ergo => Some(Program::ErgoBody),
         Arch::Mistral5 => Some(Program::Mistral5Body),
         Arch::GlmLoop => Some(Program::GlmLoopBody),
-        // No program runs Ling 3.3 yet: a start that opens its file is refused by the coverage
-        // check's one item, never sent down another family's path.
-        Arch::Ling33 => None,
+        Arch::Ling33 => Some(Program::Ling33Body),
     }
 }
 
@@ -204,6 +207,7 @@ impl Program {
             Self::Mistral5Body => "mistral5",
             Self::GlimmerBody => "glimmer",
             Self::GlmLoopBody => "glm-loop",
+            Self::Ling33Body => "ling33",
             Self::Host => "host",
         }
     }
@@ -591,7 +595,9 @@ pub fn leg_pair(p: Program) -> Option<LegPair> {
 #[must_use]
 pub fn leg_mixed(p: Program) -> MixedGateUp {
     match p {
-        Program::GlmLoopBody => |gate, up| kernels::gate_up_pair(gate, up).is_some(),
+        Program::GlmLoopBody | Program::Ling33Body => {
+            |gate, up| kernels::gate_up_pair(gate, up).is_some()
+        }
         _ => one_type,
     }
 }
@@ -668,7 +674,8 @@ pub fn leg_arms(p: Program) -> Option<LegArms> {
         | Program::MistralLarge4Body
         | Program::Hy4Body
         | Program::Ernie55Body
-        | Program::GlmLoopBody => Some(LegArms {
+        | Program::GlmLoopBody
+        | Program::Ling33Body => Some(LegArms {
             gate_up: kernels::card_gate_up_runs,
             down: kernels::card_down_runs,
             mixed: leg_mixed(p),
@@ -822,7 +829,8 @@ pub fn routed_rule(p: Program) -> RoutedRule {
         | Program::MistralLarge4Body
         | Program::Hy4Body
         | Program::Ernie55Body
-        | Program::GlmLoopBody => RoutedRule::Leg {
+        | Program::GlmLoopBody
+        | Program::Ling33Body => RoutedRule::Leg {
             gate_up: common_leg_gate_up,
             down: common_leg_down,
             pair: leg_pair(p),
@@ -973,7 +981,7 @@ mod tests {
     use super::*;
     use crate::placement::{ModelTensor, ModelTensors, Role};
 
-    const PROGRAMS: [Program; 21] = [
+    const PROGRAMS: [Program; 22] = [
         Program::Deepseek41Chain,
         Program::Qwen3moeBody,
         Program::Qwen35Body,
@@ -995,6 +1003,7 @@ mod tests {
         Program::ErgoBody,
         Program::Mistral5Body,
         Program::GlmLoopBody,
+        Program::Ling33Body,
     ];
 
     /// Every type the file format names.
@@ -1728,6 +1737,7 @@ mod tests {
             Program::MistralLarge4Body,
             Program::Hy4Body,
             Program::GlmLoopBody,
+            Program::Ling33Body,
         ];
         for tys in layers {
             assert_eq!(leg_runs(Program::Raon1Body, tys), Some(false), "{tys:?}");

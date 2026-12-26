@@ -1,0 +1,14 @@
+# ling33body mutant keys-as-filed
+# clause: gate_ling33_e2e: `pools` and `logits` of the load card-k64 against fx_ref_ling33_mid_k64
+# site: crates/gpu-gates/src/bin/gate_ling33_e2e.rs: a load is run under the file's own keys, so the sets of a selection of 64 and of a clamp of 1 are read by the wrong model
+--- a/crates/gpu-gates/src/bin/gate_ling33_e2e.rs
++++ b/crates/gpu-gates/src/bin/gate_ling33_e2e.rs
+@@ -630,7 +630,7 @@
+         let split = Split::open(path).map_err(|e| format!("{NAME}: {}: {e}", path.display()))?;
+         Tier::from_env()?.check_file(path, split.iter_kv().map(|(k, _)| k))?;
+         let mut hp = Hparams::read(&split)?;
+-        (load.keys)(&mut hp);
++        let _ = load.keys;
+         let mut inputs = PlanInputs::read_as(&split, hp)?;
+         inputs.kv = inputs.kv.with_latent_kv(load.kv)?;
+         if let Some(g) = run.group {

@@ -75,7 +75,7 @@ use bloomery_gpu::host::shell::TierShell;
 use bloomery_gpu::kquant::Act;
 use bloomery_gpu::model::refuse_reserve_past;
 use bloomery_gpu::rope_neox::K192Args;
-use bloomery_gpu::routed_block::{RouteBlock, RoutedRows};
+use bloomery_gpu::routed_block::{RouteBlock, RoutedRows, RowsOf};
 use bloomery_gpu::site;
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{COL_GROUP, Gpu, GpuError};
@@ -989,8 +989,12 @@ impl PromptProgram<'_> {
             ids: &mut b.ids,
             weights: &mut b.weights,
         };
-        self.routed
-            .route_rows((gpu, w), (l, t), &ub.x1, (&mut b.normed, rows))?;
+        self.routed.route_rows(
+            (gpu, w),
+            (l, t, RowsOf::Prompt),
+            &ub.x1,
+            (&mut b.normed, rows),
+        )?;
         let key = port.key(at);
         if self.card.batch_tier_k(l) > 0 {
             let (tier, tb) = tier_parts(self.tier, self.tier_batch.as_deref_mut())?;

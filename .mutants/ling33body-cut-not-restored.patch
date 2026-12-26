@@ -1,0 +1,14 @@
+# ling33body mutant cut-not-restored
+# clause: gate_ling33_e2e: `cut_restores_a_checkpoint`
+# site: crates/gpu-ling33/src/seq.rs: a cut puts no checkpoint back
+--- a/crates/gpu-ling33/src/seq.rs
++++ b/crates/gpu-ling33/src/seq.rs
+@@ -134,7 +134,7 @@
+             return Ok(());
+         }
+         let (mut state, mut rings) = lend(&mut self.stores);
+-        self.ckpt.apply_with(stream, &mut state, &mut rings)?;
++        let _ = (&mut state, &mut rings);
+         for k in deltas(&mut self.stores) {
+             k.stand_at(stream, self.held)?;
+         }

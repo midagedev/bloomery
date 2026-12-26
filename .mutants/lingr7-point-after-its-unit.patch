@@ -1,0 +1,25 @@
+# lingr7 mutant point-after-its-unit
+# clause: an_edited_message_keeps_what_stands_before_it, a_new_conversation_keeps_the_system_prompt (gate_ling33_serve)
+# site: crates/gpu-ling33/src/prefill.rs: a point's stores are copied after its unit's rows passed the layer
+# expected red: both clauses FAIL: the counts as wanted, "the same values as with the cache off false" in each; the two file clauses ok
+--- a/crates/gpu-ling33/src/prefill.rs
++++ b/crates/gpu-ling33/src/prefill.rs
+@@ -255,8 +255,6 @@
+     }
+ 
+     fn attend(&mut self, l: usize, u: usize, m: usize, io: UnitRows<'_>) -> Result<(), GpuError> {
+-        self.points
+-            .copy(self.cx.gpu.stream(), self.stores, (l, u))?;
+         let Prefill {
+             s,
+             forms,
+@@ -309,7 +307,8 @@
+                 .elem()
+                 .enqueue_add(stream, &x, mixed, cells, &mut x1)?;
+         }
+-        Ok(())
++        self.points
++            .copy(self.cx.gpu.stream(), self.stores, (l, u))
+     }
+ 
+     fn left(

@@ -1,0 +1,11 @@
+--- a/crates/gpu/src/host/reseat.rs
++++ b/crates/gpu/src/host/reseat.rs
+@@ -170,7 +170,7 @@
+         }
+         for (from, row, n) in spans(at.max(self.held.start)..end) {
+             let dst = (plane * ROWS + row) * self.used;
+-            let src = (from - at) as usize * self.used;
++            let src = 0;
+             let words = n * self.used;
+             // SAFETY: `spans` stays inside the plane's `ROWS` rows and inside the unit's `t`, both
+             // checked above against their buffers. The host reads `ids` behind a wait for `landed`

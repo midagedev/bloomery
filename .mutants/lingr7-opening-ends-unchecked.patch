@@ -1,0 +1,15 @@
+# lingr7 mutant opening-ends-unchecked
+# clause: a_role_span_registers_as_the_ids_between_its_special_ends (cargo test -p bloomery-serve)
+# site: crates/serve/src/vocab.rs: an opening whose ends are plain text registers
+# expected red: FAILED on the row whose <role> is no special token
+--- a/crates/serve/src/vocab.rs
++++ b/crates/serve/src/vocab.rs
+@@ -87,7 +87,7 @@
+             .filter(|m| template.contains(m))
+             .map(|m| self.tok.encode(m, false, true))
+             .find(|ids| {
+-                ids.len() > 1 && ids.first().is_some_and(special) && ids.last().is_some_and(special)
++                ids.len() > 1 && ids.last().is_some_and(special)
+             });
+         self.user_start = ids.unwrap_or_default();
+         self

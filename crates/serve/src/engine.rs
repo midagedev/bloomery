@@ -232,6 +232,14 @@ pub trait Tokenizer: Send + Sync {
     fn stops(&self) -> Vec<u32> {
         vec![self.eos()]
     }
+    /// The ids the vocabulary holds and the model's program does not read, which it refuses by name: a
+    /// multimodal checkpoint's image and video placeholders where its text decoder alone is served. No
+    /// request feeds one: a generation ends on it ([`Tokenizer::stops`] holds it too), and an assistant
+    /// message that spells it holds text ([`crate::guard`]). Empty (the default) for a program that reads
+    /// every id.
+    fn unread(&self) -> Vec<u32> {
+        Vec::new()
+    }
     /// Whether a text prompt on `/completion` gets a BOS prepended (GGUF `add_bos_token`).
     fn add_bos(&self) -> bool;
     /// The BOS a text prompt starts with: the vocabulary's where it adds one, none where it does

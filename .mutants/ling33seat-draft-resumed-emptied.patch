@@ -1,0 +1,18 @@
+# ling33seat mutant draft-resumed-emptied
+# clause: a_draft_reads_the_conversation_it_drafts_for (gate_ling33_serve --draft)
+# site: crates/gpu-gates/src/bin/shared/serve_seats/spark_draft.rs: a state put back under the draft is not told to it
+# expected red: the line "drafted branch" FAILs: the draft reads as many rows as the prompt has ids (it kept the other text's), the want is the ids after the kept prefix; the five lines before it ok
+--- a/crates/gpu-gates/src/bin/shared/serve_seats/spark_draft.rs
++++ b/crates/gpu-gates/src/bin/shared/serve_seats/spark_draft.rs
+@@ -104,10 +104,7 @@
+         Ok(next)
+     }
+ 
+-    fn resumed(&mut self) {
+-        self.mark = None;
+-        self.block.draft_mut().forget();
+-    }
++    fn resumed(&mut self) {}
+ 
+     /// The step's row goes to a draft that follows; one left behind waits for its next prompt call.
+     fn step(&mut self, s: &mut Session<B>, last: u32) -> Result<u32, GateError> {

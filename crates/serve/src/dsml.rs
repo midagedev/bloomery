@@ -594,7 +594,8 @@ impl ToolFormat {
 
     /// The markup the template `source` spells for a call: the key/value
     /// markup's when it spells a [`KvSpelling`]'s call, name and value
-    /// openers (GLM's `<tool_call>`, `<arg_key>` and `<arg_value>`), Qwen3-Coder's
+    /// openers (GLM's `<tool_call>`, `<arg_key>` and `<arg_value>`; a rendered call says whether each
+    /// stands on a line of its own), Qwen3-Coder's
     /// when it spells `<tool_call>`, `<function=` and `<parameter=` (llama.cpp
     /// reads the three spellings), DSML's when it spells the DSML token (in the
     /// spelling [`Spelling::of_template`] reads), Mistral's when it spells
@@ -611,13 +612,13 @@ impl ToolFormat {
         ToolFormat::spelled(source, || {
             ChatTemplate::parse(source)
                 .ok()
-                .and_then(|t| probe_framing(&t))
+                .and_then(|t| probe_render(&t))
         })
     }
 
     /// The markup a chat template teaches, read the way llama.cpp's
-    /// autoparser reads it: the source's own spellings first (the key/value tags,
-    /// Qwen3-Coder's with the framing its rendered call shows, the DSML token),
+    /// autoparser reads it: the source's own spellings first (the key/value tags with the lines its
+    /// rendered call shows, Qwen3-Coder's with the framing its rendered call shows, the DSML token),
     /// then a rendered assistant call for a template the source cannot type by
     /// spelling — a key/value spelling whose whole call the render holds (Hy4's template
     /// builds its tags from a suffix variable), or Hermes' when some rendered
@@ -626,7 +627,7 @@ impl ToolFormat {
     /// A template whose probe render fails teaches nothing this server parses.
     #[must_use]
     pub fn of_chat_template(t: &ChatTemplate) -> ToolFormat {
-        let spelled = ToolFormat::spelled(t.source(), || probe_framing(t));
+        let spelled = ToolFormat::spelled(t.source(), || probe_render(t));
         if spelled != ToolFormat::Unparsed {
             return spelled;
         }
@@ -646,18 +647,23 @@ impl ToolFormat {
         }
     }
 
-    /// The source's own spelling, `framing` read (only when the source
-    /// spells Qwen3-Coder's markup) from a rendered call.
-    fn spelled(source: &str, framing: impl FnOnce() -> Option<Framing>) -> ToolFormat {
+    /// The source's own spelling, `rendered` (a call the template renders, [`probe_render`]) read where the
+    /// source spells tags it may lay out in more than one way: the key/value markup's lines, and
+    /// Qwen3-Coder's framing.
+    fn spelled(source: &str, rendered: impl FnOnce() -> Option<String>) -> ToolFormat {
         // The recipient protocol's two markers, as llama.cpp's template
         // detection reads them (`to=commentary` and `<|eom|>`): Muse Spark's
         // template carries both, and so does Muse Glimmer's.
         if source.contains("to=commentary") && source.contains("<|eom|>") {
             ToolFormat::MuseSpark
         } else if let Some(spelling) = KvSpelling::of_template(source) {
-            ToolFormat::KvMarkup(spelling)
+            ToolFormat::KvMarkup(rendered().map_or(spelling, |r| {
+                spelling.shown_by(&r, PROBE_NAME, PROBE_KEY, PROBE_VALUE)
+            }))
         } else if ::models::ToolFormat::of_template(source) == Some(::models::ToolFormat::QwenXml) {
-            framing().map_or(ToolFormat::Unparsed, ToolFormat::QwenXml)
+            rendered()
+                .and_then(|r| framing_of(source, &r))
+                .map_or(ToolFormat::Unparsed, ToolFormat::QwenXml)
         } else if source.contains(DSML) {
             ToolFormat::Dsml(Spelling::of_template(source))
         } else if ::models::ToolFormat::of_template(source) == Some(::models::ToolFormat::Mistral) {
@@ -710,16 +716,16 @@ fn probe_render(t: &ChatTemplate) -> Option<String> {
     t.render(&vars).ok()
 }
 
-/// How a template frames a parameter value, read from the call it renders
-/// ([`probe_render`]); `None` when it renders no call, or one in neither
+/// How the template `source` frames a parameter value, read from `rendered`,
+/// the call it renders ([`probe_render`]); `None` when the call is in neither
 /// framing. A lines framing whose template opens no think span (the span is
 /// read from the source, as llama.cpp reads it: the probe renders no
 /// generation prompt, where a template may open one) is
 /// [`Framing::Coder`].
-fn probe_framing(t: &ChatTemplate) -> Option<Framing> {
+fn framing_of(source: &str, rendered: &str) -> Option<Framing> {
     Some(
-        match Framing::of_rendered(&probe_render(t)?, PROBE_KEY, PROBE_VALUE)? {
-            Framing::Lines if ::models::ReasoningFormat::of_template(t.source()).is_none() => {
+        match Framing::of_rendered(rendered, PROBE_KEY, PROBE_VALUE)? {
+            Framing::Lines if ::models::ReasoningFormat::of_template(source).is_none() => {
                 Framing::Coder
             }
             framing => framing,

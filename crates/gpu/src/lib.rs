@@ -197,6 +197,7 @@ pub use room::kv::{
     kv_backing, take_fill_first,
 };
 pub use room::kv_stage::{KvStage, stage_pays};
+pub use room::tier as tier_rooms;
 pub use room::{SharedPages, StackRoom};
 pub use watchdog::Busy as EngineBusy;
 /// The engine over the DeepSeek-V2-Lite chain — what `GpuModel` alone named
@@ -425,7 +426,7 @@ impl GpuError {
     }
 
     /// A model object `what` needs that the caller has not built yet.
-    pub(crate) fn state(what: &'static str, missing: &'static str) -> GpuError {
+    pub fn state(what: &'static str, missing: &'static str) -> GpuError {
         GpuError::State { what, missing }
     }
 

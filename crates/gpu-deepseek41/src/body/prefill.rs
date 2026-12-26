@@ -3745,6 +3745,7 @@ mod tests {
             },
             residency: Residency::Off,
             hoststream: false,
+            reseat: None,
             route: bloomery_gpu::route_dial::RouteDials::OFF,
             comp_kv: model::arch::kv_quant::KvSideFmt::F16,
         }

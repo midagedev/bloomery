@@ -3,8 +3,8 @@
 //! and against an f64 rule written from the publisher's `modeling_bailing_moe_v3_3.py` within a derived
 //! band. Reads no model file.
 //!
-//! **Router** (`route_body::sigmoid_grouped_512_8`, and `_64_8` for a cut of 64 experts): 8 groups
-//! keep 4, the top 8 of their experts, scale 2.5.
+//! **Router** (`route_body::sigmoid_grouped_512_8`, `_64_8` for a cut of 64 experts and `_128_4` for
+//! the DSpark draft): 8 groups keep 4, the top 8 (the draft's 4) of their experts, scale 2.5.
 //! 1. `random`: 61 tokens through the one-token launch and as a batch, ids and weights bit for bit
 //!    `model::arch::noaux::Experts::pick`'s on the launch's own scores; those scores within a derived
 //!    band of the f64 sigmoid of the f64 dot; a second host rule written apart agrees; the choice
@@ -15,6 +15,12 @@
 //!    CPU `topk` names no order.
 //! 3. `fault`: a NaN bias in a group the choice drops, and a group whose two best sum past f32, write
 //!    NaN weights and raise `FaultSite::Router` in their layer alone.
+//!
+//! 3b. `steered`: the random tokens again with an amount on a seeded share of the experts, in the second
+//!    bias the experts are taken by: ids and weights bit for bit `Experts::pick_steered`'s, the batch pair
+//!    the one-token launches', a rule written apart agrees; the choice with the amount on the groups too,
+//!    the choice without it, and the weights with it each differ somewhere; more of the picks fall on the
+//!    experts it is on. An amount that is not finite raises `FaultSite::Router` in its layer alone.
 //!
 //! **Indexer** (`latent::index_key_raw_append`, `latent::index_pool_ln_rope`,
 //! `kpool::kpool_score_roped`, then `qsa::qsa_topk`): 32 heads of 128, pools of 4, 512 kept.
@@ -62,7 +68,7 @@ mod gate {
         println!("gate_ling33_kernels: device {}", gpu.device_name()?);
         gpu.clear_fault()?;
         let mut results = Vec::new();
-        tier::sc("1-3 router: 8 groups keep 4, at 512 and 64 experts")?;
+        tier::sc("1-3 router: 8 groups keep 4, at 512, 64 and the draft's 128 experts")?;
         results.extend(super::router::run(&gpu)?);
         tier::sc("4-12 indexer: the raw append, the LayerNorm pool, the roped score, the lists")?;
         results.extend(super::index::run(&gpu)?);
@@ -77,6 +83,8 @@ mod gate {
             "sigmoid_grouped_512_8_router_pick",
             "sigmoid_grouped_64_8_router",
             "sigmoid_grouped_64_8_router_pick",
+            "sigmoid_grouped_128_4_router",
+            "sigmoid_grouped_128_4_router_pick",
         ])?);
         let failed = results.iter().filter(|p| !**p).count();
         println!(
@@ -143,7 +151,9 @@ mod gate {
 mod router {
     use super::gate::{fault_clause, fault_text};
     use bloomery_gpu::gemm::Gemm32Kernels;
-    use bloomery_gpu::route_body::{sigmoid_grouped_64_8, sigmoid_grouped_512_8};
+    use bloomery_gpu::route_body::{
+        sigmoid_grouped_64_8, sigmoid_grouped_128_4, sigmoid_grouped_512_8,
+    };
     use bloomery_gpu::{DeviceTensor, FaultSink, FaultSite, Gpu, GpuError};
     use bloomery_gpu_gates::rounding::{U, gamma};
     use bloomery_gpu_gates::{GateError, GateRng, bits_equal, verdict};
@@ -195,12 +205,14 @@ mod router {
         fn batch(&self, gpu: &Gpu, a: &Tokens<'_>, sink: FaultSink) -> Result<Routed, GateError>;
     }
 
-    /// The tokens a clause routes: the router's weight, `x` (`[t][K]`) and the selection bias.
+    /// The tokens a clause routes: the router's weight, `x` (`[t][K]`), the selection bias, and the bias
+    /// the experts are taken by where it is another.
     struct Tokens<'a> {
         g32: &'a Gemm32Kernels,
         w: &'a DeviceTensor<f32>,
         x: &'a [f32],
         bias: &'a DeviceBuffer<f32>,
+        pick: Option<&'a DeviceBuffer<f32>>,
     }
 
     macro_rules! instance {
@@ -232,8 +244,20 @@ mod router {
                     };
                     for xt in a.x.as_chunks::<K>().0 {
                         let xd = DeviceBuffer::from_host(s, xt)?;
-                        self.0
-                            .enqueue_router(s, a.w, &xd, a.bias, SCALE, &mut out, sink)?;
+                        match a.pick {
+                            None => self
+                                .0
+                                .enqueue_router(s, a.w, &xd, a.bias, SCALE, &mut out, sink)?,
+                            Some(pick) => self.0.enqueue_router_steered(
+                                s,
+                                a.w,
+                                &xd,
+                                (a.bias, pick),
+                                SCALE,
+                                &mut out,
+                                sink,
+                            )?,
+                        }
                         s.synchronize()?;
                         r.probs.extend(out.probs.to_host_vec(s)?);
                         r.ids.extend(out.ids.to_host_vec(s)?);
@@ -255,20 +279,36 @@ mod router {
                     let mut probs = DeviceBuffer::<f32>::zeroed(s, Self::E * t)?;
                     let mut ids = DeviceBuffer::<u32>::zeroed(s, Self::USED * t)?;
                     let mut weights = DeviceBuffer::<f32>::zeroed(s, Self::USED * t)?;
-                    self.0.enqueue_router_rows(
-                        s,
-                        gpu,
-                        a.g32,
-                        a.w,
-                        &xd,
-                        a.bias,
-                        SCALE,
-                        t,
-                        &mut probs,
-                        &mut ids,
-                        &mut weights,
-                        sink,
-                    )?;
+                    match a.pick {
+                        None => self.0.enqueue_router_rows(
+                            s,
+                            gpu,
+                            a.g32,
+                            a.w,
+                            &xd,
+                            a.bias,
+                            SCALE,
+                            t,
+                            &mut probs,
+                            &mut ids,
+                            &mut weights,
+                            sink,
+                        )?,
+                        Some(pick) => self.0.enqueue_router_rows_steered(
+                            s,
+                            gpu,
+                            a.g32,
+                            a.w,
+                            &xd,
+                            (a.bias, pick),
+                            SCALE,
+                            t,
+                            &mut probs,
+                            &mut ids,
+                            &mut weights,
+                            sink,
+                        )?,
+                    }
                     s.synchronize()?;
                     Ok(Routed {
                         probs: probs.to_host_vec(s)?,
@@ -281,9 +321,10 @@ mod router {
         };
     }
 
-    // The file's 512 experts, and the cut's 64.
+    // The file's 512 experts, the cut's 64 and the draft's 128.
     instance!(Full, sigmoid_grouped_512_8);
     instance!(Cut, sigmoid_grouped_64_8);
+    instance!(Draft, sigmoid_grouped_128_4);
 
     /// The host's rule at `e` experts and `used` slots.
     fn experts(e: usize, used: usize) -> Experts {
@@ -382,6 +423,7 @@ mod router {
             w: &wd,
             x: &x,
             bias: &bd,
+            pick: None,
         };
         let steps = k.steps(gpu, &a, gpu.unlabelled_sink())?;
         let batch = k.batch(gpu, &a, gpu.unlabelled_sink())?;
@@ -467,7 +509,8 @@ mod router {
                 row[e] = l;
             }
             if let Some(ids) = ids {
-                let ids = ids.iter().map(|&e| e as u32).collect();
+                // In rank order: a narrower instance keeps the first of them.
+                let ids = ids[..I::USED].iter().map(|&e| e as u32).collect();
                 want.push((logits.len() / I::E, ids));
             }
             logits.extend(row);
@@ -525,6 +568,7 @@ mod router {
             w: &wd,
             x: &x,
             bias: &bd,
+            pick: None,
         };
         let steps = k.steps(gpu, &a, gpu.unlabelled_sink())?;
         let same = steps.same(&k.batch(gpu, &a, gpu.unlabelled_sink())?);
@@ -589,6 +633,7 @@ mod router {
                             w: &wd,
                             x: &x,
                             bias: &bd,
+                            pick: None,
                         };
                         let got = if one {
                             k.steps(gpu, &a, sink)?
@@ -610,18 +655,149 @@ mod router {
         Ok(out)
     }
 
+    /// [`apart`] with a second bias: the groups are the ones [`apart`] takes every expert of when asked
+    /// for as many as four groups hold, and the experts of those are taken in the order of `pick`'s keys.
+    fn apart_steered(p: &[f32], bias: &[f32], pick: &[f32], used: usize) -> Vec<u32> {
+        let width = p.len() / GROUPS.count as usize;
+        let stays = {
+            let ids = apart(p, bias, GROUPS.used as usize * width, 2);
+            let mut stays = [false; GROUPS.count as usize];
+            for &e in &ids {
+                stays[e as usize / width] = true;
+            }
+            stays
+        };
+        let mut ids: Vec<usize> = (0..p.len()).filter(|e| stays[e / width]).collect();
+        let key = |e: usize| p[e] + pick[e];
+        ids.sort_by(|&a, &b| key(b).total_cmp(&key(a)).then(a.cmp(&b)));
+        ids[..used].iter().map(|&e| e as u32).collect()
+    }
+
+    /// Clause 3b.
+    fn steered<I: Inst>(gpu: &Gpu, g32: &Gemm32Kernels, k: &I) -> Result<Vec<bool>, GateError> {
+        /// The amount, and the experts of eight it is on.
+        const BONUS: f32 = 0.1;
+        const HELD: usize = 3;
+        let s = gpu.stream();
+        let mut r = GateRng(0x7374_6565 + I::E as u64);
+        let lim = (3.0 / K as f32).sqrt();
+        let w: Vec<f32> = (0..I::E * K).map(|_| r.uni(-lim, lim)).collect();
+        let x: Vec<f32> = (0..TOKENS * K).map(|_| r.uni(-2.0, 2.0)).collect();
+        let bias: Vec<f32> = (0..I::E).map(|_| r.uni(-0.2, 0.2)).collect();
+        let held: Vec<bool> = (0..I::E).map(|_| r.below(8) < HELD).collect();
+        let pick: Vec<f32> = bias
+            .iter()
+            .zip(&held)
+            .map(|(b, &h)| if h { b + BONUS } else { *b })
+            .collect();
+        let wd = DeviceTensor::upload(s, &w, I::E, K)?;
+        let bd = DeviceBuffer::from_host(s, &bias)?;
+        let pd = DeviceBuffer::from_host(s, &pick)?;
+        let a = Tokens {
+            g32,
+            w: &wd,
+            x: &x,
+            bias: &bd,
+            pick: Some(&pd),
+        };
+        let steps = k.steps(gpu, &a, gpu.unlabelled_sink())?;
+        let same = steps.same(&k.batch(gpu, &a, gpu.unlabelled_sink())?);
+        let word = gpu.take_fault()?;
+        let rule = experts(I::E, I::USED);
+        let (mut off, mut agree) = (Vec::new(), true);
+        let mut seen = [0usize; 3];
+        let (mut on, mut plain_on) = (0usize, 0usize);
+        let count = |ids: &[u32]| ids.iter().filter(|&&e| held[e as usize]).count();
+        for t in 0..TOKENS {
+            let (p, ids, weights) = row::<I>(&steps, t);
+            let want = rule.pick_steered(p, &bias, &pick)?;
+            if want.ids != ids || !bits_equal(&want.weights, weights) {
+                off.push(t);
+            }
+            agree &= apart_steered(p, &bias, &pick, I::USED) == ids;
+            let plain = rule.pick(p, &bias)?;
+            on += count(ids);
+            plain_on += count(&plain.ids);
+            let sum: f32 = ids.iter().map(|&e| p[e as usize] + pick[e as usize]).sum();
+            let carried: Vec<f32> = ids
+                .iter()
+                .map(|&e| (p[e as usize] + pick[e as usize]) / sum * SCALE)
+                .collect();
+            for (n, differs) in seen.iter_mut().zip([
+                rule.pick(p, &pick)?.ids != ids,
+                plain.ids != ids,
+                !bits_equal(&carried, weights),
+            ]) {
+                *n += usize::from(differs);
+            }
+        }
+        let pass = off.is_empty()
+            && agree
+            && same
+            && steps.drained
+            && word.is_none()
+            && on > plain_on
+            && seen.iter().all(|&n| n > 0);
+        println!(
+            "router {} steered: {TOKENS} tokens, +{BONUS} on {} of {} experts: ids and weights off the \
+             host twin at tokens {off:?}; the rule written apart agrees {agree}; the batch pair bit for \
+             bit the one-token launches {same}; tickets drained {}; fault={}; picks on those experts \
+             {plain_on} -> {on} of {}; tokens a changed rule leaves (the amount on the groups too, no \
+             amount, weights that carry it) {seen:?} {}",
+            I::NAME,
+            held.iter().filter(|&&h| h).count(),
+            I::E,
+            steps.drained,
+            fault_text(word),
+            TOKENS * I::USED,
+            verdict(pass)
+        );
+        let mut out = vec![pass];
+        // An expert the first token keeps, so its group stays.
+        let first = rule.pick(&steps.probs[..I::E], &bias)?.ids[0] as usize;
+        let mut open = bias.clone();
+        open[first] = f32::NAN;
+        for (layer, at, one) in [(42usize, "one token", true), (52, "batch", false)] {
+            let what = format!("router {} {at}: a NaN amount in a kept group", I::NAME);
+            out.push(fault_clause(
+                gpu,
+                (layer, FaultSite::Router, &what),
+                |sink, planted| {
+                    let pd = DeviceBuffer::from_host(s, if planted { &open } else { &bias })?;
+                    let a = Tokens {
+                        g32,
+                        w: &wd,
+                        x: &x[..K],
+                        bias: &bd,
+                        pick: Some(&pd),
+                    };
+                    let got = if one {
+                        k.steps(gpu, &a, sink)?
+                    } else {
+                        k.batch(gpu, &a, sink)?
+                    };
+                    // A clean amount is the bias, whose choice is the plain one.
+                    Ok(planted || off_twin::<I>(&got, &bias)?.is_empty())
+                },
+            )?);
+        }
+        Ok(out)
+    }
+
     fn instance<I: Inst>(gpu: &Gpu, g32: &Gemm32Kernels) -> Result<Vec<bool>, GateError> {
         let k = I::load(gpu.context())?;
         let mut out = vec![random(gpu, g32, &k)?, ties(gpu, g32, &k)?];
         out.extend(faults(gpu, g32, &k)?);
+        out.extend(steered(gpu, g32, &k)?);
         Ok(out)
     }
 
-    /// Clauses 1 to 3 at both instances.
+    /// Clauses 1 to 3b at every instance.
     pub fn run(gpu: &Gpu) -> Result<Vec<bool>, GateError> {
         let g32 = Gemm32Kernels::load(gpu.context())?;
         let mut out = instance::<Full>(gpu, &g32)?;
         out.extend(instance::<Cut>(gpu, &g32)?);
+        out.extend(instance::<Draft>(gpu, &g32)?);
         Ok(out)
     }
 }

@@ -29,6 +29,9 @@ SYSTEM_LINES = int(os.environ.get("TURNS_SYSTEM_LINES", "0"))
 THINKING_OFF = os.environ.get("TURNS_THINKING", "on") == "off"
 # TURNS_RETRY=1 adds the retry arm after the cold arm (see main): an edited last tool result, then an edited assistant message.
 RETRY = os.environ.get("TURNS_RETRY", "0") == "1"
+# TURNS_TALKS=1 adds the arm of several conversations last (see main): each of its three requests comes after a short one that
+# takes the slot, so what it keeps comes from the prompt cache.
+TALKS = os.environ.get("TURNS_TALKS", "0") == "1"
 
 TOOLS = [
     {
@@ -142,6 +145,22 @@ def main():
             _, row = ask(last, True)
             rows["retry"].append({"edited": name, "index": at, **row})
             print(json.dumps({"arm": "retry", "edited": name, "index": at, **row}), flush=True)
+    if TALKS:
+        # back: the conversation's next turn. edited: its last user message replaced (the first, where every turn since was a
+        # tool's). fresh: another conversation under the same system prompt and tools. A seat that keeps a point where a user's
+        # message opens feeds that message alone in the last two; one that keeps none there feeds the whole prompt.
+        last = asked[-1]
+        user = max(i for i, m in enumerate(last) if m["role"] == "user")
+        rows["talks"] = []
+        for name, m in (
+            ("back", messages),
+            ("edited", last[:user] + [{"role": "user", "content": block(200)}]),
+            ("fresh", [last[0], {"role": "user", "content": block(201)}]),
+        ):
+            _, between = ask([{"role": "user", "content": "Name this session in four words."}], True)
+            _, row = ask(m, True)
+            rows["talks"].append({"talk": name, "between": between, **row})
+            print(json.dumps({"arm": "talks", "talk": name, **row}), flush=True)
     with open(OUT, "w") as f:
         json.dump(rows, f, indent=1)
     print("turn prompt_tokens | reuse: prompt_n cache_n prompt_ms host_ms | cold: prompt_n cache_n prompt_ms host_ms")

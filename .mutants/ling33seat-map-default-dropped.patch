@@ -1,0 +1,15 @@
+# ling33seat mutant map-default-dropped
+# clause: the Ling 3.3 renders (crates/jinja, fixtures/ling33-renders.json)
+# site: crates/jinja/src/lib.rs: map(attribute=…, default=…) forgets its default, so a tool call with no id is an error
+# expected red: the cases with tool results refuse to render
+--- a/crates/jinja/src/lib.rs
++++ b/crates/jinja/src/lib.rs
+@@ -3143,7 +3143,7 @@
+     for (k, v) in kwargs {
+         match *k {
+             "attribute" => attr = Some(v),
+-            "default" => default = (!matches!(v.view(), VRef::J(Value::Null))).then_some(v),
++            "default" => default = (!matches!(v.view(), VRef::J(_))).then_some(v),
+             other => return err(format!("|map takes no argument `{other}`")),
+         }
+     }

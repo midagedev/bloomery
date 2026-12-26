@@ -1593,11 +1593,12 @@ pub static RESIDENCY_LEVER: Kind = Kind {
 pub static ROUTE_BONUS: Kind = Kind {
     name: "route_bonus",
     head: "route bonus",
-    doc: "The resident bonus the load runs on a DeepSeek V4.1 decode (BLOOMERY_ROUTE_RESIDENT_BONUS): \
+    doc: "The resident bonus the load's decode runs (BLOOMERY_ROUTE_RESIDENT_BONUS): \
           lambda (0 when none runs) and why: set (a value above 0 was given), default (unset, and the \
           load keeps some of a layer's experts on the stage card with no draft: the lever's unset \
           value, which its registry row states), draft (unset \
-          beside a draft, whose verify rows pick without the bonus: none) or no_hot_subset (unset, \
+          beside a draft, where the family's default was not measured: none), no_default (unset, in a \
+          family that states no default: none) or no_hot_subset (unset, \
           and no layer keeps some, and not all, of its experts on the stage card: none) or off (set \
           to 0 while the cut, the mask or the census is set; none). Printed after the load line by a \
           binary that acts on the lever, when the bonus is set or unset; 0 set with no other dial \
@@ -1983,7 +1984,7 @@ pub static STAT_SUMMARY: Kind = Kind {
 pub static STAT_BULK: Kind = Kind {
     name: "stat_bulk",
     head: "stat bulk",
-    doc: "BLOOMERY_STEP_STATS: a prompt call whose long walks streamed whole layers of experts (BLOOMERY_BULK_PROMPT; the hybrid seat of bloomery-serve on GLM-5.4): the ids those walks took, 0 where every walk was under the least length, the experts and bytes the copy lane moved, its threads' time staging them summed over the threads and how much of it they slept for the file's pages, and the host's walls until the first copy was asked for, over the walks, and until the lent slots' way back was asked for.",
+    doc: "BLOOMERY_STEP_STATS: a prompt call whose long walks streamed whole layers of experts (BLOOMERY_BULK_PROMPT; the hybrid seat of bloomery-serve on GLM-5.4 and Ling 3.3): the ids those walks took, 0 where every walk was under the least length, the experts and bytes the copy lane moved, its threads' time staging them summed over the threads and how much of it they slept for the file's pages, and the host's walls until the first copy was asked for, over the walks, and until the lent slots' way back was asked for. Of the walks short enough that the host shares each layer (BLOOMERY_BULK_SHARE), all 0 where none was: the layers split, the host experts no row reached, the ones the host summed and their slots, and the calling thread's time waiting for the layers' picks, splitting, and in the host's sums.",
     parts: &[
         key("ids", U64, ""),
         key("experts", U64, ""),
@@ -1993,8 +1994,44 @@ pub static STAT_BULK: Kind = Kind {
         key("open_us", U64, "us"),
         key("walk_us", U64, "us"),
         key("back_us", U64, "us"),
+        key("split_layers", U64, ""),
+        key("idle", U64, ""),
+        key("hosted", U64, ""),
+        key("host_slots", U64, ""),
+        key("wait_us", U64, "us"),
+        key("split_us", U64, "us"),
+        key("serve_us", U64, "us"),
     ],
 };
+
+/// The pick of the card's experts behind a prompt call.
+pub static STAT_RESEAT: Kind = Kind {
+    name: "stat_reseat",
+    head: "stat reseat",
+    doc: "BLOOMERY_STEP_STATS, and generate_ling33 and generate_glmloop always: the card's experts chosen again behind a prompt call that begins a sequence (BLOOMERY_RESEAT, runtime::reseat): the rows counted, the call's last 2,048 at most, whether the decode before the sequence had its half of the say, the experts that took a seat, the moves not made because the host does not hold their victims' pages, the victims that went without them (V4.1's pick alone), the bytes copied and the host's wall.",
+    parts: &[
+        key("rows", U64, ""),
+        key("prior", U64, ""),
+        key("moved", U64, ""),
+        key("dropped", U64, ""),
+        key("unread", U64, ""),
+        key("bytes", U64, "B"),
+        key("us", U64, "us"),
+    ],
+};
+
+/// The `stat reseat` record of what a pick `did`.
+#[cfg(feature = "gpu")]
+pub fn reseat(did: &bloomery_gpu::host::reseat::Reseated) -> Record {
+    Record::new(&STAT_RESEAT)
+        .u("rows", u64::from(did.rows))
+        .u("prior", u64::from(did.prior))
+        .u("moved", did.moved as u64)
+        .u("dropped", did.dropped as u64)
+        .u("unread", did.unread as u64)
+        .u("bytes", did.bytes)
+        .u("us", did.us)
+}
 
 /// One generated step's host-tier counters on a body with a host tier and
 /// no engram rows.
@@ -2292,6 +2329,16 @@ pub static DRAFT_ROUNDS: Kind = Kind {
         key("verify_ms", Csv, "ms"),
         key("kept_rows", Csv, "windows"),
     ],
+};
+
+/// What a draft with a context of its own holds behind a prompt call.
+pub static DRAFT_CONTEXT: Kind = Kind {
+    name: "draft_context",
+    head: "draft context",
+    doc: "Behind each prompt call of a server whose draft reads a context of its own: the position the target \
+          stands at, and the context rows the draft's next block reads (every position before it up to the \
+          draft's window, or after a conversation was put back the ids read since).",
+    parts: &[key("pos", U64, "positions"), key("rows", U64, "rows")],
 };
 
 /// The timed run's footer.
@@ -3500,7 +3547,7 @@ pub mod groups {
 
     /// `bin/shared/serve_seats/drafted.rs`.
     pub mod drafted {
-        use crate::record::{DRAFT_ROUNDS, Kind, MTP_PROMPT, MTP_WIDTH};
+        use crate::record::{DRAFT_CONTEXT, DRAFT_ROUNDS, Kind, MTP_PROMPT, MTP_WIDTH};
 
         /// A slot draft's `mtp prompt` records: `SlotDrafts::open` builds the
         /// drafts that print them.
@@ -3512,6 +3559,9 @@ pub mod groups {
 
         /// A block draft's `draft rounds` record beside it (`serve_seats/hybrid_draft.rs`).
         pub const ROUNDS: &[&Kind] = &[&DRAFT_ROUNDS];
+
+        /// The `draft context` record of a draft that reads one of its own (`serve_seats/spark_draft.rs`).
+        pub const CONTEXT: &[&Kind] = &[&DRAFT_CONTEXT];
     }
 
     /// `bin/shared/serve_seats/rounds.rs`.
@@ -3891,6 +3941,7 @@ pub static BLOOMERY_SERVE_HYBRID: &[&Kind] = kinds![
     groups::hybrid::GROUP,
     &[
         &LOAD_HYBRID,
+        &ROUTE_BONUS,
         &DRAFT_UNSET_HYBRID,
         &LOAD_DRAFT_HYBRID,
         &LOAD_DRAFT,
@@ -3899,12 +3950,13 @@ pub static BLOOMERY_SERVE_HYBRID: &[&Kind] = kinds![
     groups::drafted::PROMPT,
     groups::drafted::WIDTH,
     groups::drafted::ROUNDS,
+    groups::drafted::CONTEXT,
     groups::tiered::DRAFT,
     groups::host_tier::ARENA,
     groups::host_tier::CENSUS,
     groups::host_stats::STATS,
     &[&RESIDENCY_PASS],
-    &[&STAT_BULK, &KV_ROOM],
+    &[&STAT_BULK, &STAT_RESEAT, &KV_ROOM],
     groups::bind::CACHE,
     groups::bind::SLOTS,
     groups::elastic::GROUP,
@@ -5716,6 +5768,7 @@ mod tests {
                     drafted::PROMPT,
                     drafted::WIDTH,
                     drafted::ROUNDS,
+                    drafted::CONTEXT,
                     tiered::DRAFT,
                     host_tier::ARENA,
                     host_tier::CENSUS,

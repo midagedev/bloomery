@@ -1,0 +1,2 @@
+<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>I'm moving to a new city for work next month and I don't know anyone there. I'm fairly introverted, and I tend to stay home when I'm tired after work. What are some realistic ways to make a few good friends in the first six months, without burning out? Please keep it practical and tell me what you would do in the first two weeks.<|role_end|><role>ASSISTANT</role>
+<think></think>

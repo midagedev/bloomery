@@ -95,7 +95,7 @@ use super::conv::{ConvArgs, ConvKernels, Side};
 use super::kv_planes::{KvPlanes, PlaneRows};
 use super::stage::Inbox;
 use super::w4a16::{self, Cols, Nv4Matrix, Nv4Rows, Out, W4a16};
-use super::{DraftLayers, LayersMark, OwnHeld, Q8Rows};
+use super::{DraftLayers, LayersMark, OwnHeld, Q8Rows, planes_to_card, planes_to_host};
 use crate::flash_gqa::{
     FlashGqaKernels, GROUP, GqaArgs, GqaRingArgs, HEAD, HEAD_256, PACK_4, partials_ms_len,
     partials_v_len, partials_v_len_256,
@@ -822,7 +822,8 @@ pub fn gguf_tensor<'a>(
         .find(name)
         .ok_or_else(|| GpuError::tensor(WHAT, name, "in the draft file"))?;
     let want: Vec<u64> = dims.iter().map(|&d| d as u64).collect();
-    if info.ty != ty || info.dims != want {
+    // In the `ggml_n_dims` form: a writer may leave a one-row matrix's unit dim out.
+    if info.ty != ty || gguf::ggml_n_dims(&info.dims) != gguf::ggml_n_dims(&want) {
         return Err(shape_err(format!(
             "{name} is {} {:?}; the layers read {ty} {want:?}",
             info.ty, info.dims
@@ -1417,6 +1418,12 @@ fn zeros_f32(gpu: &Gpu, n: usize) -> Result<DeviceBuffer<f32>, GpuError> {
 }
 
 impl DenseLayers {
+    /// Every layer's K and V planes, what a mark holds.
+    fn planes(&self) -> Vec<&DeviceBuffer<u16>> {
+        let layers = self.layers.iter();
+        layers.flat_map(|l| [l.kc.buf(), l.vc.buf()]).collect()
+    }
+
     /// Load `spec.layers` layers from `src`: every matrix quantized to Q8_0 on the host (the bf16 is kept
     /// nowhere), the query and key rows permuted as the module doc says, the caches zeroed.
     pub fn load(
@@ -2594,69 +2601,15 @@ impl DraftLayers for DenseLayers {
     }
 
     fn mark(&self, gpu: &Gpu, last: Option<LayersMark>) -> Result<Option<LayersMark>, GpuError> {
-        let stream = gpu.stream();
-        let held: Vec<_> = self.layers.iter().flat_map(|l| [&l.kc, &l.vc]).collect();
-        let mut planes = last.map_or_else(Vec::new, |m| m.planes);
-        planes.resize_with(held.len(), Vec::new);
-        for (p, m) in held.iter().zip(&mut planes) {
-            m.resize(p.buf().len(), 0);
-        }
-        let copied = held.iter().zip(&mut planes).try_for_each(|(p, m)| {
-            // SAFETY: `m` holds the plane's values, sized above, and outlives the wait below, which a copy
-            // that was refused reaches too.
-            unsafe {
-                cuda_core::memory::memcpy_dtoh_async(
-                    m.as_mut_ptr(),
-                    p.buf().cu_deviceptr(),
-                    size_of_val(&m[..]),
-                    stream.cu_stream(),
-                )
-            }
-            .map_err(|source| GpuError::Driver {
-                op: Some("cuMemcpyDtoHAsync_v2"),
-                source,
-            })
-        });
-        let waited = stream.synchronize();
-        copied?;
-        waited?;
         Ok(Some(LayersMark {
+            planes: planes_to_host(gpu, &self.planes(), last)?,
             base: self.base,
             count: self.count,
-            planes,
         }))
     }
 
     fn put(&mut self, gpu: &Gpu, mark: &LayersMark) -> Result<(), GpuError> {
-        let held: Vec<_> = self.layers.iter().flat_map(|l| [&l.kc, &l.vc]).collect();
-        if held.len() != mark.planes.len()
-            || held
-                .iter()
-                .zip(&mark.planes)
-                .any(|(p, m)| p.buf().len() != m.len())
-        {
-            return Err(shape_err("a context of another draft put back".to_owned()));
-        }
-        let stream = gpu.stream();
-        let copied = held.iter().zip(&mark.planes).try_for_each(|(p, m)| {
-            // SAFETY: the plane holds `m`'s values, checked above, and `m` outlives the wait below, which
-            // a copy that was refused reaches too.
-            unsafe {
-                cuda_core::memory::memcpy_htod_async(
-                    p.buf().cu_deviceptr(),
-                    m.as_ptr(),
-                    size_of_val(&m[..]),
-                    stream.cu_stream(),
-                )
-            }
-            .map_err(|source| GpuError::Driver {
-                op: Some("cuMemcpyHtoDAsync_v2"),
-                source,
-            })
-        });
-        let waited = stream.synchronize();
-        copied?;
-        waited?;
+        planes_to_card(gpu, &self.planes(), &mark.planes)?;
         (self.base, self.count) = (mark.base, mark.count);
         (self.staged_block, self.staged_rows) = (None, None);
         Ok(())

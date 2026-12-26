@@ -1,0 +1,12 @@
+# gate_ling33_dspark cut: rows_are_steps goes red at m=3 and m=4 (a unit's second row reads the first row's conv window)
+--- a/crates/gpu-ling33/src/draft/pass.rs
++++ b/crates/gpu-ling33/src/draft/pass.rs
+@@ -299,7 +299,7 @@
+             for (c, (&(token, p), row)) in own.iter().zip(x.chunks_exact_mut(hidden)).enumerate() {
+                 embed.row_into(token, row)?;
+                 table.push(p, Direction::Forward, &mut self.host_cs);
+-                words[Word::POS + c] = p;
++                words[Word::POS + c] = own[0].1;
+                 words[Word::KEYS + c] = p + 1;
+                 words[Word::LISTED + c] = hp.listed_at(p as usize + 1) as u32;
+             }

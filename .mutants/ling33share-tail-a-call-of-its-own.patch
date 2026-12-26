@@ -1,0 +1,14 @@
+# ling33share mutant tail-a-call-of-its-own
+# clause: runtime `a_tail_goes_inside_a_walk_that_has_room`; gate_ling33_serve: `long_prompts_stream_whole_layers` (a walk 32 ids short of the least streams none) and `short_walks_share_with_the_host` (993 ids walked where 1025 are wanted)
+# site: crates/runtime/src/seqstate.rs: the call's last ids run behind the walk that has room for them
+--- a/crates/runtime/src/seqstate.rs
++++ b/crates/runtime/src/seqstate.rs
+@@ -232,7 +232,7 @@
+     };
+     let without = walks(at, &cuts);
+     cuts.push(to);
+-    (walks(to, &cuts) == without).then_some(at)
++    (walks(to, &cuts) < without).then_some(at)
+ }
+ 
+ /// The message starts a prompt call from `from` to `to` takes a point at inside its walk, ascending, of

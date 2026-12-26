@@ -1,0 +1,27 @@
+# The DSpark draft of Ling 3.3 Flash over its two-unit verify: the whole file's greedy runs of
+# tools/ref/ling33-dspark/{math,code,chat,korean}.txt, `gate_ling33_dspark real`.
+# Derivation (all [derived], ~/.cache/bloomery/specs/ling33/draft): plain step 20.2..26.1 ms on the card
+# alone and 26.2..32.1 with 6 ms of card overhead; a verify of 2 / 3 / 4 rows in two units one layer apart
+# 29.8 / 32.3 / 38.6 ms (the lower step) to 33.8 / 45.6 / 57.0 ms (the upper); the draft's block 2.5 ms.
+# Published accepted lengths of 5 proposals: GSM8K 4.616, HumanEval 4.671, MT-Bench 3.334, times 0.97 a
+# position for the 2-bit target; no Korean figure is published (2.6 assumed). Rows chosen by confidence.
+# drafted / plain: math 1.59..1.79, code 1.60..1.80, chat 1.35..1.48, Korean 1.26..1.29; a second column a
+# unit that costs as much trunk as the first takes code to 1.35.
+# With `--bonus L` the same pair runs again under each resident bonus in the same load, the arms' order turned round each
+# round; what a bonus adds to the draft is read off those lines and moves no verdict of this card.
+kind: profile
+question: does the draft the seat turns on by itself pay on this card, and on which text does it stop paying
+term: `over_plain_beside` of the last `drafted text=math` line: the draft's ids a second over the plain steps'
+  of the same load (tok/s @ n=256 greedy, ctx 8192, IQ2_XXS/Q3_K, one RTX 5090, residency at its default)
+unit: x
+predict: 1.35..1.80 x
+condition: both arms run in one process on the one load that holds the draft, each round the plain steps then
+  the drafted answer of every text, after an untimed profile of the same texts has read the file into host
+  memory; no other compute process on the card; the ids are greedy and their count printed
+decide-in: ship the draft on by default where its file lies beside the model; pin the row costs the run read
+  as the seat's Seed; chat and Korean below 1.05 keep it on, since the row choice falls back to plain steps
+decide-below: under 1.15 the seat's unset default becomes off and the profile line says which term is long
+  (a verify over 1.6 plain steps at 4 rows is the trunk's second column; an accepted length under 2.5 is the
+  draft against a 2-bit target); 1.15 to 1.35 ships it on with the measured figure
+decide-above: the plain step is slower than the lower bound derived; read the plain arm's card term before
+  the number goes into any table

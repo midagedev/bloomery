@@ -13,7 +13,7 @@ use crate::arch::delta_mla::MLA;
 use crate::arch::kda::FULL_RANK_STEMS;
 use crate::arch::noaux;
 use crate::arch::stems::{DENSE, Stem, req};
-use crate::placement::{ModelTensors, PlacementError, Role};
+use crate::placement::{ModelTensor, ModelTensors, PlacementError, Role};
 
 /// A latent layer's indexer: the query and key projections, the head weights, the key's LayerNorm and
 /// the pooling compressor's gate and position table. The key pools itself, so there is no value
@@ -51,11 +51,23 @@ pub(super) fn stems_of((mixer, dense): LayerKind) -> Vec<&'static [Stem]> {
 /// Every tensor of `split` with its role and header facts.
 pub fn classify(split: &Split, hp: &Hparams) -> Result<ModelTensors, PlacementError> {
     let e = &hp.experts;
-    classify_with(
+    let mut model = classify_with(
         split,
         |name| role_by_layer(name, hp.n_layer, |l| stems_of(hp.layer_kind(l))),
         Counts::new(hp.n_layer, e.n_expert, e.n_used),
-    )
+    )?;
+    model.bf16_words = bf16_words;
+    Ok(model)
+}
+
+/// Whether the body reads BF16 tensor `t` in its words ([`ModelTensors::bf16_words`]): the head and the
+/// two gates' projections, which the dense sites take. The latent layer's per-head matrices load
+/// widened to f32.
+fn bf16_words(t: &ModelTensor) -> bool {
+    t.name == super::names::output()
+        || [".attn_gate.weight", ".ssm_beta.weight"]
+            .iter()
+            .any(|stem| t.name.ends_with(stem))
 }
 
 #[cfg(test)]

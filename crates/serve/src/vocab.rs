@@ -16,12 +16,17 @@ pub struct Vocab {
     bos: Option<u32>,
     eos: u32,
     user_start: Vec<u32>,
+    unread: Vec<u32>,
 }
 
 /// The markers a chat template opens a user turn with, by family: ChatML's message start (every
 /// message's, the user's among them) and Inkling's user message. A prompt call's marks are where
 /// one begins, so a request that shares a conversation's messages up to one starts from there.
 pub const MESSAGE_STARTS: [&str; 2] = ["<|im_start|>", "<|message_user|>"];
+
+/// The openings of a user's message a template spells as text between two special tokens, by family: Ling's
+/// role span. Such a text never joins its neighbours', so its ids are the same in every prompt.
+pub const USER_OPENINGS: [&str; 1] = ["<role>HUMAN</role>"];
 
 impl Vocab {
     /// Wraps a loaded vocabulary; refused when it names no EOS. A BOS it does not name stays
@@ -37,7 +42,16 @@ impl Vocab {
             bos,
             eos,
             user_start: Vec::new(),
+            unread: Vec::new(),
         })
+    }
+
+    /// The same vocabulary with `ids` as the ones the model's program does not read
+    /// ([`Tokenizer::unread`]): a generation ends on each, beside the file's own stops.
+    #[must_use]
+    pub fn with_unread(mut self, ids: Vec<u32>) -> Vocab {
+        self.unread = ids;
+        self
     }
 
     /// The same vocabulary with `marker`, one of its special tokens, as the
@@ -56,8 +70,9 @@ impl Vocab {
     }
 
     /// Registers the marker a chat template opens a user turn with, the first of
-    /// [`MESSAGE_STARTS`] the template carries and the vocabulary holds as a special token;
-    /// none when no marker is both.
+    /// [`MESSAGE_STARTS`] the template carries and the vocabulary holds as a special token, else
+    /// the first of [`USER_OPENINGS`] it carries whose two ends the vocabulary holds as special
+    /// tokens; none when no marker is both.
     pub fn with_chat_template(self, template: &str) -> Result<Vocab, String> {
         let special = |marker: &str| {
             self.tok
@@ -70,8 +85,22 @@ impl Vocab {
             .find(|&m| template.contains(m) && special(m))
         {
             Some(marker) => self.with_user_start(marker),
-            None => Ok(self),
+            None => Ok(self.with_opening(template)),
         }
+    }
+
+    /// [`Vocab::with_chat_template`]'s second list.
+    fn with_opening(mut self, template: &str) -> Vocab {
+        let special = |id: &u32| self.tok.special_tokens().contains(id);
+        let ids = USER_OPENINGS
+            .into_iter()
+            .filter(|m| template.contains(m))
+            .map(|m| self.tok.encode(m, false, true))
+            .find(|ids| {
+                ids.len() > 1 && ids.first().is_some_and(special) && ids.last().is_some_and(special)
+            });
+        self.user_start = ids.unwrap_or_default();
+        self
     }
 
     /// The vocabulary itself.
@@ -119,8 +148,13 @@ impl Tokenizer for Vocab {
     }
 
     fn stops(&self) -> Vec<u32> {
-        // The tokenizer owns the complete end-of-generation set, including explicit HF stops.
-        self.tok.eog().to_vec()
+        // The tokenizer owns the complete end-of-generation set, including explicit HF stops; an id the
+        // program does not read ends a generation too, for the next step would feed it.
+        [self.tok.eog(), &self.unread[..]].concat()
+    }
+
+    fn unread(&self) -> Vec<u32> {
+        self.unread.clone()
     }
 
     fn memo_stats(&self) -> Option<tokenizer::MemoStats> {
@@ -303,7 +337,7 @@ impl ChatSurface {
 
 #[cfg(test)]
 mod tests {
-    use super::Vocab;
+    use super::{USER_OPENINGS, Vocab};
     use crate::engine::Tokenizer;
 
     #[test]
@@ -387,6 +421,81 @@ mod tests {
                 .unwrap();
             assert_eq!(vocab.user_start(), expected, "{text} {kind} {template}");
         }
+    }
+
+    /// A user's opening of several tokens registers as its ids where both its ends are special tokens
+    /// and the template carries it, and nowhere else.
+    #[test]
+    fn a_role_span_registers_as_the_ids_between_its_special_ends() {
+        use gguf::Value;
+
+        let span = "'<role>HUMAN</role>' + content";
+        for (kind, template, expected) in [
+            (3, span, vec![2, 4, 3]),
+            (1, span, vec![]),
+            (3, "'<role>' + message.role + '</role>'", vec![]),
+        ] {
+            let names = [
+                "<s>", "</s>", "<role>", "</role>", "HUMAN", "H", "U", "M", "A", "N", "HU", "HUM",
+                "HUMA",
+            ];
+            let kinds = [3, 3, kind, 3].into_iter().chain(std::iter::repeat_n(1, 9));
+            let text =
+                |v: &[&str]| Value::Array(v.iter().map(|s| Value::String((*s).into())).collect());
+            let tok = tokenizer::Tokenizer::from_keys(&[
+                ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+                ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
+                ("tokenizer.ggml.tokens".into(), text(&names)),
+                (
+                    "tokenizer.ggml.token_type".into(),
+                    Value::Array(kinds.map(Value::I32).collect()),
+                ),
+                (
+                    "tokenizer.ggml.merges".into(),
+                    text(&["H U", "HU M", "HUM A", "HUMA N"]),
+                ),
+                ("tokenizer.ggml.bos_token_id".into(), Value::U32(0)),
+                ("tokenizer.ggml.eos_token_id".into(), Value::U32(1)),
+            ])
+            .unwrap();
+            let vocab = Vocab::new(tok)
+                .unwrap()
+                .with_chat_template(template)
+                .unwrap();
+            assert_eq!(vocab.user_start(), expected, "{kind} {template}");
+        }
+    }
+
+    /// Ling's opening in the publisher's own renders: its ids stand in the pinned ids of every prompt exactly
+    /// where the text opens a user's message, so [`crate::message_starts`] finds each.
+    #[test]
+    fn lings_opening_is_the_same_ids_in_every_render() {
+        const OPENING: [u32; 4] = [157_151, 39, 116_171, 157_152];
+        let pins = include_str!("../../tokenizer/tests/ling33-chat-ids.tsv");
+        let mut spans = 0;
+        for row in pins.lines().filter(|l| !l.starts_with('#')) {
+            let mut cells = row.split('\t');
+            let hex = cells.next().expect("the text");
+            let text: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
+                .collect();
+            let text = String::from_utf8(text).expect("UTF-8");
+            let ids: Vec<u32> = cells
+                .next()
+                .expect("the ids")
+                .split([' ', ','])
+                .map(|id| id.parse().expect("an id"))
+                .collect();
+            let opened = text.matches(USER_OPENINGS[0]).count();
+            assert_eq!(
+                ids.windows(4).filter(|w| **w == OPENING).count(),
+                opened,
+                "{text}"
+            );
+            spans += opened;
+        }
+        assert!(spans > 0, "no render opens a user's message");
     }
 
     /// A vocabulary that names no BOS is wrapped where it adds none, with no BOS id of the

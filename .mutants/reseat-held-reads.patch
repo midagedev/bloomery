@@ -1,0 +1,11 @@
+--- a/crates/gpu/src/host/swap.rs
++++ b/crates/gpu/src/host/swap.rs
+@@ -5267,7 +5267,7 @@
+                 unread += usize::from(!served);
+                 continue;
+             }
+-            if victims == Victims::Held {
++            if victims == Victims::Held && false {
+                 if !source.host_resident(layer, f.evict)? {
+                     kept.push(f.evict);
+                 }

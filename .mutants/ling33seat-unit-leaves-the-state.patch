@@ -1,0 +1,22 @@
+# ling33seat mutant unit-leaves-the-state
+# clause: stepped_rows_answer_as_a_unit (gate_ling33_serve), against the pin WALKS.stepped
+# site: crates/gpu-ling33/src/mix.rs: a unit's rows run, and the delta layer's state is put back where the unit found it (its stamp moves on)
+# expected red: `stepped rows: ...; logprobs apart by X`, X over the pin
+--- a/crates/gpu-ling33/src/mix.rs
++++ b/crates/gpu-ling33/src/mix.rs
+@@ -250,10 +250,13 @@
+                         })
+                     }
+                     Sites::Unit { forms, stage, .. } => {
+-                        let st = self.lane.state(st)?;
++                        let was = st.parts()[0].to_host_vec(self.gpu.stream())?;
++                        let lane = self.lane.state(st)?;
+                         let mut rows = self.unit(forms);
+                         let copy = (&self.k.copy, stage);
+-                        kda_book::unit(&mut rows, &self.k.linear, copy, (k, at), st, bufs)
++                        kda_book::unit(&mut rows, &self.k.linear, copy, (k, at), lane, bufs)?;
++                        st.parts_mut()[0].copy_from_host(self.gpu.stream(), &was)?;
++                        Ok(())
+                     }
+                 }
+             }

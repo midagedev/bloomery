@@ -1,0 +1,11 @@
+# just gate-gpu-ling33-slots: a_cut_slot_resumes goes red (by_prompt=false)
+--- a/crates/gpu-ling33/src/slots.rs
++++ b/crates/gpu-ling33/src/slots.rs
+@@ -259,7 +259,6 @@
+         for r in rows {
+             let end = end_of(r, self.ctx)?;
+             self.with_slot(&mut seqs, r, |b| {
+-                b.apply_cut(stream)?;
+                 b.fence(end)?;
+                 b.fit(r.pos0 as usize, r.rows.len())
+             })?;

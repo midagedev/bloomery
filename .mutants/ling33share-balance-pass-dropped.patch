@@ -1,0 +1,14 @@
+# ling33share mutant balance-pass-dropped
+# clause: gate_glmloop_e2e and gate_ling33_e2e: `bulk_share` (logits past the band)
+# site: crates/gpu-deepseek41/src/prompt_walk.rs: the balance's experts cross and no product reads them
+--- a/crates/gpu-deepseek41/src/prompt_walk.rs
++++ b/crates/gpu-deepseek41/src/prompt_walk.rs
+@@ -1477,7 +1477,7 @@
+             let Sides { hosted, rest } =
+                 b.split(call, (&*hy, l), (share, before_us), stream, early)?;
+             // Each unit's early sum stands in its `x1`, the base of the pass behind it.
+-            let ring = rest.then(|| b.land_rest(call, stream, l)).transpose()?;
++            let ring = (rest && s.arm.most == 0).then(|| b.land_rest(call, stream, l)).transpose()?;
+             for u in 0..self.ts.len() {
+                 let Some(ring) = &ring else {
+                     let unit = &mut self.units[u];

@@ -1,0 +1,12 @@
+# just gate-gpu-ling33-slots: a_verify_settles_first goes red (next=switch)
+--- a/crates/gpu-ling33/src/slots.rs
++++ b/crates/gpu-ling33/src/slots.rs
+@@ -172,7 +172,7 @@
+                 "a parked sequence of another store layout",
+             ));
+         }
+-        self.settle(gpu.stream())?;
++        let _ = gpu;
+         if let Some(f) = self.feat.as_mut() {
+             f.step.plan(0);
+         }

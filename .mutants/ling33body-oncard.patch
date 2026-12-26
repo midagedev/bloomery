@@ -1,0 +1,14 @@
+# ling33body mutant oncard
+# clause: gate_ling33_e2e: the gate ends with an error by name, `bulk layers: layer 5 routes to no expert`
+# site: crates/gpu-ling33/src/bulk.rs: the walk takes the last layer's experts for the host's though the card holds them
+--- a/crates/gpu-ling33/src/bulk.rs
++++ b/crates/gpu-ling33/src/bulk.rs
+@@ -83,7 +83,7 @@
+     }
+ 
+     fn on_card(&self, l: usize) -> bool {
+-        self.ffn.card_has(l)
++        self.ffn.card_has(l) && l != 5
+     }
+ 
+     fn stored_layers(&self) -> usize {

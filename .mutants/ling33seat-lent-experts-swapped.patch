@@ -1,0 +1,16 @@
+# ling33seat mutant lent-experts-swapped
+# clause: long_prompts_stream_whole_layers and a_long_prompt_outgrows_the_floor (gate_ling33_serve), against the pins WALKS.bulk and WALKS.floor.long
+# site: crates/gpu/src/host/bulk_layers.rs: the first two experts a layer copies ahead land in each other's place; of a walk shared with the host, the first two lent ones
+# expected red: `long prompts, first|second|after: ...; logprobs apart by X` and `past the floor, first|second: ...; logprobs apart by X`, X over the pins
+--- a/crates/gpu/src/host/bulk_layers.rs
++++ b/crates/gpu/src/host/bulk_layers.rs
+@@ -598,6 +598,9 @@
+                 _ => {}
+             }
+         }
++        if sent.len() > 1 {
++            sent.swap(0, 1);
++        }
+         (rows, sent)
+     }
+ 

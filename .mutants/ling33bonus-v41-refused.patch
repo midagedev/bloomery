@@ -1,0 +1,11 @@
+--- a/crates/gpu-deepseek41/src/body.rs
++++ b/crates/gpu-deepseek41/src/body.rs
+@@ -411,7 +411,7 @@
+             comp_kv: KvSideFmt::F16,
+         };
+         let route_files = levers.route_mask().is_some() || levers.route_census().is_some();
+-        if (body.route.topk().is_some() || route_files) && draft {
++        if (body.route.any() || route_files) && draft {
+             return Err(GpuError::Shape {
+                 what: "BLOOMERY_ROUTE_*",
+                 detail: "beside BLOOMERY_DRAFT: no gate holds a verify pair to the step under the \

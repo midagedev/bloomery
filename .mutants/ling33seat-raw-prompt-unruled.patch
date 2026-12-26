@@ -1,0 +1,14 @@
+# ling33seat mutant raw-prompt-unruled
+# clause: a_raw_prompt_is_held_to_the_seats_rule (crates/serve/tests/ling33.rs)
+# site: crates/serve/src/api.rs: a raw prompt's ids are not held to the seat's rule; a chat's and an appended prompt's still are
+# expected red: status 200 where 400 is wanted; a_chat_is_held_to_the_seats_rule and an_appended_prompt_is_held_to_the_seats_rule stay green
+--- a/crates/serve/src/api.rs
++++ b/crates/serve/src/api.rs
+@@ -6049,7 +6049,6 @@
+     if let Some(model) = &state.media {
+         media::expand_prompt(&ids, &[], &**model).map_err(|e| media_error(&e, "prompt"))?;
+     }
+-    state.hold_to_rule(&ids, "prompt")?;
+     Ok(ids)
+ }
+ 

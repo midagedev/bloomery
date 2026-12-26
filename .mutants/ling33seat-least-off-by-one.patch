@@ -1,0 +1,15 @@
+# ling33seat mutant least-off-by-one
+# clause: long_prompts_stream_whole_layers (gate_ling33_serve)
+# site: crates/gpu-ling33/src/bulk.rs: the walk of exactly the least length does not stream whole layers
+# expected red: the walks' ids of the prompts at the least length are 0 where 700 is wanted
+--- a/crates/gpu-ling33/src/bulk.rs
++++ b/crates/gpu-ling33/src/bulk.rs
+@@ -100,7 +100,7 @@
+     const RESEAT: Option<NonZeroU32> = Some(TOKENS);
+ 
+     fn bulk_arm() -> BulkArm {
+-        BulkArm::lent(bulk_least, (BULK_STAGE_GROUP, BULK_STAGE_GROUPS)).shared(share::<R>())
++        BulkArm::lent(|m| bulk_least(m) + 1, (BULK_STAGE_GROUP, BULK_STAGE_GROUPS)).shared(share::<R>())
+     }
+ 
+     fn parts(&mut self) -> PromptParts<'_, R> {

@@ -1,0 +1,12 @@
+# gate_ling33_dspark cut: commit_restores goes red (the second unit's launch writes the first unit's rows into the state: the next launch finds it past `from` and raises DeltaStamp)
+--- a/crates/gpu-ling33/src/draft/walk.rs
++++ b/crates/gpu-ling33/src/draft/walk.rs
+@@ -243,7 +243,7 @@
+                         kernels,
+                         rows: records[l].as_mut(),
+                         from: &words.from,
+-                        commit: u == 0,
++                        commit: true,
+                     }),
+                 };
+                 let layer = (&self.mixers[l], store, l);

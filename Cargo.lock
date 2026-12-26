@@ -86,6 +86,7 @@ dependencies = [
  "bloomery-gpu-glm5next",
  "bloomery-gpu-glmloop",
  "bloomery-gpu-hy4",
+ "bloomery-gpu-ling33",
  "bloomery-gpu-mimo2",
  "bloomery-gpu-minimaxm3",
  "bloomery-gpu-mistral5",
@@ -271,6 +272,7 @@ dependencies = [
  "bloomery-gpu-glm5next",
  "bloomery-gpu-glmloop",
  "bloomery-gpu-hy4",
+ "bloomery-gpu-ling33",
  "bloomery-gpu-mimo2",
  "bloomery-gpu-minimaxm3",
  "bloomery-gpu-mistral5",
@@ -385,6 +387,20 @@ dependencies = [
  "bloomery-hf",
  "bloomery-levers",
  "bloomery-model",
+ "bloomery-runtime",
+ "cuda-core",
+]
+
+[[package]]
+name = "bloomery-gpu-ling33"
+version = "0.1.0"
+dependencies = [
+ "bloomery-gguf",
+ "bloomery-gpu",
+ "bloomery-gpu-deepseek41",
+ "bloomery-levers",
+ "bloomery-model",
+ "bloomery-models",
  "bloomery-runtime",
  "cuda-core",
 ]
