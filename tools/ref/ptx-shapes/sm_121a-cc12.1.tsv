@@ -104,6 +104,10 @@ generate_ds41 ds41_ffn_card_acc_10 0 0
 # PIN(2026-11-05): ds41_ffn_card_acc_16 and ds41_ffn_card_acc_2, new entries, at 0 spill and 0 JIT local bytes [derived: the sm_86 cc 8.6 scan's 0/0 (tools/ref/ptx-shapes.tsv): the same body as ds41_ffn_card_acc_4 at other slot counts], until a scan on this table's arch and capability.
 generate_ds41 ds41_ffn_card_acc_16 0 0
 generate_ds41 ds41_ffn_card_acc_2 0 0
+# PIN(2026-12-26): ds41_ffn_card_acc_22 (Nemotron 3.5 Super VL, top 22) and nemotron_moe_router_512 with its pick, new entries: 0/0
+# [derived: the sm_120a cc 12.0 scan's 0/0 (tools/ref/ptx-shapes/sm_120a-cc12.0.tsv): the same bodies as ds41_ffn_card_acc_16 and
+# nemotron_moe_router_496 at other counts], not measured on this table's arch until a scan on it runs.
+generate_ds41 ds41_ffn_card_acc_22 0 0
 generate_ds41 ds41_ffn_card_acc_4 0 0
 generate_ds41 ds41_ffn_card_acc_4_tier 0 0
 generate_ds41 ds41_ffn_card_acc_8 0 0
@@ -511,6 +515,8 @@ generate_ds41 nemotron_moe_router_432 0 0
 generate_ds41 nemotron_moe_router_432_pick 0 0
 generate_ds41 nemotron_moe_router_496 0 0
 generate_ds41 nemotron_moe_router_496_pick 0 0
+generate_ds41 nemotron_moe_router_512 0 0
+generate_ds41 nemotron_moe_router_512_pick 0 0
 generate_ds41 neox_append_k192 0 0
 generate_ds41 neox_append_k192_ring 0 0
 generate_ds41 norm_quant 0 0

@@ -776,16 +776,18 @@ mod tests {
     }
 
     /// The plan inputs carry the prompt pass's reserve, the formula's figure at the file's headers
-    /// (85,859,372 B [derived] at the fixture layout's widths and 512 rows: 256 wide hidden, inner,
+    /// (85,892,140 B [derived] at the fixture layout's widths and 512 rows: 256 wide hidden, inner,
     /// latent and shared expert, 32 query heads over 2 of 128, 9 of the 240 and 496 experts of 256
-    /// and 512, a router of 496 at most), and the plan keeps it out of the expert budget: on a card
+    /// and 512, a router of 512 at most, the widest instance), and the plan keeps it out of the expert budget: on a card
     /// that holds half the experts beside it the reserved plan holds fewer than the same inputs
     /// with none. Mutant: `describe` leaves the reserve out, or the plan ignores it.
     #[test]
     fn the_plan_inputs_reserve_the_prompt_pass() {
         use crate::placement::{PlanLevers, workstation};
         let inputs = fixture_inputs("nhm-reserve");
-        assert_eq!(inputs.prompt_reserve, 85_859_372);
+        // PIN(2026-12-26): the widest router instance is 512 (Nemotron 3.5 Super's), so a pass keeps
+        // 16 more f32 scores a row: +16 x 4 B x 512 rows = 32,768 over 85,859,372.
+        assert_eq!(inputs.prompt_reserve, 85_892_140);
         let machine = workstation::plan_gate(inputs.model.layers);
         let levers = PlanLevers::default();
         let whole = inputs

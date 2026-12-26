@@ -1,5 +1,5 @@
 //! The prompt path: a prompt runs layer-major over passes of the rows the
-//! load chose ([`choose_pass_rows`]: at most [`PASS_ROWS_MAX`]), each
+//! load chose ([`choose_pass_rows`]: at most [`pass_rows_max`]), each
 //! launch over the pass's rows.
 //!
 //! - a projection is its site's gemv over column runs of at most
@@ -41,7 +41,7 @@
 //!   table, `gemm_route_remap`; up to them the `_sel` launches, a
 //!   [`HOST`](crate::hybrid::HOST) slot's warps returning first) and the
 //!   shared expert, none of the card's when the layer holds no expert;
-//! - **back**: the card slots' weighted sum (`ds41_ffn_card_acc_9`) plus the
+//! - **back**: the card slots' weighted sum (the kept count's `ds41_ffn_card_acc_*`) plus the
 //!   host's sums, the latent up, the shared expert, the residual.
 //!
 //! The head reads the last row of the prompt's last pass only.
@@ -98,12 +98,27 @@ use runtime::sched::{self, At, LayerProgram, Overlap, PortKind};
 
 const WHAT: &str = "nemotron_h_moe::prefill";
 
-/// The most ids one pass of [`GpuModel::prefill`] takes: the most whose
-/// `TOP_K` slots one route table and one GEMM form hold
-/// ([`GemmRoute::new`], [`GemmAct::new`]); the pass's rows themselves are
-/// chosen at load ([`choose_pass_rows`]).
+/// The most ids one pass of [`GpuModel::prefill`] takes at any model; a model
+/// whose picks fill the slot budget sooner takes [`pass_rows_max`] of its own
+/// picks. The pass's rows themselves are chosen at load ([`choose_pass_rows`]).
 pub const PASS_ROWS_MAX: usize = 4096;
-const _: () = assert!(MAX_TOP_K * PASS_ROWS_MAX <= GEMM_MAX_SLOTS);
+
+/// The most ids one pass of a model of `top_k` picks takes: the most, at 64,
+/// whose `top_k` slots a row one route table and one GEMM form hold in the
+/// common slot budget ([`GemmRoute::new`], [`GemmAct::new`]; 9 picks: 4,096,
+/// 22 picks: 1,856).
+pub const fn pass_rows_max(top_k: usize) -> usize {
+    let rows = GEMM_MAX_SLOTS / top_k / 64 * 64;
+    if rows < PASS_ROWS_MAX {
+        rows
+    } else {
+        PASS_ROWS_MAX
+    }
+}
+const _: () = assert!(pass_rows_max(9) == PASS_ROWS_MAX);
+const _: () = assert!(pass_rows_max(MAX_TOP_K) >= 64);
+const _: () =
+    assert!(MAX_TOP_K * pass_rows_max(MAX_TOP_K).next_multiple_of(place::COLS) <= GEMM_MAX_SLOTS);
 
 // The plan's reserve for the pass is the formula of `place::pass_bytes`, which counts these sizes
 // as the kernels fix them.
@@ -367,7 +382,7 @@ impl PassSizes {
 }
 
 /// The rows one pass takes on `free` card bytes, at most `cap` (the load's
-/// most: [`PASS_ROWS_MAX`] on a whole-card load, the host union's columns on
+/// most: [`pass_rows_max`] on a whole-card load, the host union's columns on
 /// a placed one). With `asked` unset, the
 /// largest multiple of 64 in `64..=min(cap, ctx)` — the whole `ctx`
 /// where that is below 64 — whose buffers ([`Prompt::need`]) plus
@@ -544,13 +559,14 @@ impl Prompt {
         sizes: &PassSizes,
         rows: usize,
     ) -> Result<Prompt, GpuError> {
-        if rows == 0 || rows > PASS_ROWS_MAX {
+        let (sh, moe, n_head) = (sizes.sh, sizes.moe, sizes.n_head);
+        let max = pass_rows_max(moe.top_k);
+        if rows == 0 || rows > max {
             return Err(GpuError::shape(
                 WHAT,
-                format!("a pass of {rows} rows; a pass holds 1..={PASS_ROWS_MAX}"),
+                format!("a pass of {rows} rows; a pass holds 1..={max}"),
             ));
         }
-        let (sh, moe, n_head) = (sizes.sh, sizes.moe, sizes.n_head);
         let cut = rows.next_multiple_of(COLS);
         let z = |n: usize| -> Result<DeviceBuffer<f32>, GpuError> {
             Ok(DeviceBuffer::zeroed(stream, cut * n.max(1))?)

@@ -599,6 +599,13 @@ pub static PROFILE_CUTS: &[ProfileCut] = &[
         },
     },
     ProfileCut {
+        // Nemotron 3.5 Super VL's ModelOpt NVFP4 folder, its text model: the same three kinds of
+        // layer, read by the folder gate alone.
+        profile: "nemotron-super-folder",
+        arch: "nemotron_h_moe",
+        cut: CutRow { family: "nemsvlf" },
+    },
+    ProfileCut {
         // The same layers of the FP4-Local checkpoint, whose routed stacks store `csf` block
         // scales: the NVFP4 gate's fixture tier loads it beside the NVFP4 cut.
         profile: "qwen4exp-fp4l",

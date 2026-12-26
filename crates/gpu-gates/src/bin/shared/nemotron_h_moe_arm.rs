@@ -193,7 +193,7 @@ impl Words<'_> {
 
 /// `got`'s last logits against `want`'s: `floor`, and the argmax wherever `want`'s top-1
 /// margin passes twice the max |Δ|. One line naming `what`.
-fn near(clause: &str, what: &str, got: &[f32], want: &[f32], floor: f64) -> bool {
+pub fn near(clause: &str, what: &str, got: &[f32], want: &[f32], floor: f64) -> bool {
     let cos = cosine(got, want);
     let delta = max_delta(got, want);
     let top = argmax(want);

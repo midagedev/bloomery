@@ -1,0 +1,38 @@
+{
+  "name": "nemsvlf",
+  "arch": "nemotron_h_moe",
+  "source": "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4",
+  "rev": "ae1368329b1fc76b71534c5d04b87b35d9cc6e15",
+  "expect": {"tensors": 169505, "data_bytes": 74986817096, "index_total_size": 75010189968},
+  "layers": [0, 1, 7],
+  "layer_prefix": "language_model.backbone.layers.",
+  "keep": [
+    "language_model.backbone.embeddings.weight",
+    "language_model.backbone.norm_f.weight",
+    "language_model.lm_head.weight",
+    "language_model.lm_head.weight_scale",
+    "language_model.lm_head.input_scale"
+  ],
+  "drop": ["language_model.mtp.", "vision_model.", "vision_projector.", "mlp1."],
+  "copy": [
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "generation_config.json",
+    "chat_template.jinja",
+    "hf_quant_config.json"
+  ],
+  "copy_edit": {
+    "hf_quant_config.json": {
+      "layer_keys": ["quantization.quantized_layers"],
+      "layer_names": ["quantization.exclude_modules"]
+    }
+  },
+  "widths": {},
+  "planes": [],
+  "config": {
+    "widths": {},
+    "per_layer": ["llm_config.layers_block_type"],
+    "layer_names": ["quantization_config.ignore"],
+    "layer_keys": ["quantization_config.quantized_layers"]
+  }
+}

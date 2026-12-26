@@ -80,6 +80,9 @@ fn held(
         )
         .into());
     }
+    if let Some(line) = &f.off {
+        eprintln!("{}: {line}", dir.display());
+    }
     Ok(f)
 }
 

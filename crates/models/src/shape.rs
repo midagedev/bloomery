@@ -317,6 +317,15 @@ pub const ROUTERS: &[RouterInst] = &[
         body: RouterBody::BiasedSigmoid,
         rule: BIASED_SIGMOID,
         norm_arg: false,
+        experts: 512,
+        top_k_min: 22,
+        top_k_max: 22,
+        at: "gpu/src/arch/nemotron_h_moe/router.rs nemotron_moe_router_512*",
+    },
+    RouterInst {
+        body: RouterBody::BiasedSigmoid,
+        rule: BIASED_SIGMOID,
+        norm_arg: false,
         experts: 320,
         top_k_min: 8,
         top_k_max: 8,
@@ -1215,11 +1224,10 @@ mod tests {
         assert!(router_row_is(r, rule, false, (16, 16)));
         let x = select_router(moe(rule, 512, 8)).expect_err("512 at top 8");
         assert_eq!(x.why, Refusal::TopK { min: 16, max: 16 });
+        // PIN(2026-12-26): the `1e-20` rule has a row at 512 now (Nemotron 3.5 Super's, top 22),
+        // so another pick count there is refused by its pick range.
         let legacy = select_router(moe(rules::BIASED_SIGMOID, 512, 16)).expect_err("1e-20 at 512");
-        assert!(
-            matches!(legacy.why, Refusal::RouterWidth { .. }),
-            "{legacy}"
-        );
+        assert_eq!(legacy.why, Refusal::TopK { min: 22, max: 22 }, "{legacy}");
     }
 
     /// GLM-5.3-Flash (model/tests/glm5next_meta.rs:83, "router: sigmoid, 288
@@ -1279,7 +1287,7 @@ mod tests {
                 r.at
             );
         }
-        // The rows that carry the body: GLM's and MiMo's, then Bolt's five, then
+        // The rows that carry the body: GLM's and MiMo's, then Bolt's five and Super's 512, then
         // the 320-expert instance's, then the three 128-expert ones (top 4, top
         // 6, top 8), Inkling 2 Small's 384-expert top-8 row, then the 256-expert top-6 row, Muse Spark's fixture at 16,
         // and Kimi K3's two (896 top 16, its fixture's 8 top 2).
@@ -1288,10 +1296,11 @@ mod tests {
             .filter(|r| super::body_eq(r.body, super::RouterBody::BiasedSigmoid))
             .map(RouterInst::experts)
             .collect();
+        // PIN(2026-12-26): Nemotron 3.5 Super's 512 row follows Bolt's 496.
         assert_eq!(
             widths,
             [
-                288, 256, 240, 304, 368, 432, 496, 320, 128, 128, 128, 384, 256, 16, 896, 8
+                288, 256, 240, 304, 368, 432, 496, 512, 320, 128, 128, 128, 384, 256, 16, 896, 8
             ]
         );
         // Coverage's `routes(n, &[BiasedSigmoid])`: the rule's shapes pass at
@@ -1306,7 +1315,9 @@ mod tests {
         assert_eq!(
             e.why,
             Refusal::RouterWidth {
-                served: vec![288, 256, 240, 304, 368, 432, 496, 320, 128, 384, 16, 896, 8]
+                served: vec![
+                    288, 256, 240, 304, 368, 432, 496, 512, 320, 128, 384, 16, 896, 8
+                ]
             }
         );
     }

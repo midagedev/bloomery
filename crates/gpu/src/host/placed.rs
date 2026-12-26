@@ -23,7 +23,7 @@ use cuda_core::{CudaStream, DeviceBuffer};
 use runtime::sched::At;
 
 use super::BatchLeg;
-use super::handoff::{Handoff, HandoffKernels, HandoffSlots, TierSink};
+use super::handoff::{Handoff, HandoffKernels, TierSink};
 use super::page::HandoffLayout;
 use super::run::HostRun;
 use super::served::{ResidencyParts, TierBody};
@@ -37,6 +37,7 @@ use crate::kquant::Act;
 use crate::model::HostServed;
 use crate::room::elastic::FilledBytes;
 use crate::room::kv::FreedBytes;
+use crate::routed_block::handoff_go_sunk;
 use crate::tensor::{Window, WindowMut};
 use crate::{DeviceTensor, Gpu, GpuError};
 
@@ -135,9 +136,7 @@ impl PlacedSide {
     /// refused by name at the go. Load-time only.
     pub fn sink_any_count(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
         let SideShape { n_used, width, .. } = self.shape;
-        if HandoffSlots::of(n_used).is_err() {
-            self.sink = Some(TierSink::new(stream, n_used, width)?);
-        }
+        self.sink = TierSink::unless_built(stream, n_used, width)?;
         Ok(())
     }
 
@@ -252,8 +251,6 @@ impl PlacedSide {
         hy: &mut Hybrid<HostRun>,
         l: usize,
     ) -> Result<(), GpuError> {
-        let stream = gpu.stream();
-        let fault = gpu.layer_sink(l)?;
         let row_off = self.row_off(l);
         let PlacedSide {
             shape,
@@ -270,12 +267,7 @@ impl PlacedSide {
             row_off,
             n_expert: shape.n_expert,
         };
-        let target = hy.boundary_mut().handoff_target_of(0)?;
-        match sink {
-            Some(sink) => handoff.enqueue_handoff_sunk(stream, &h, target, sink, fault, sel)?,
-            None => handoff.enqueue_handoff(stream, &h, target, fault, sel)?,
-        }
-        hy.boundary().enqueue_go_of(stream, l, 0)
+        handoff_go_sunk(gpu, handoff, &h, hy, (l, 0), sel, sink.as_mut())
     }
 
     /// [`PlacedSide::go`] of a pass of `m` consecutive positions as the columns of the host

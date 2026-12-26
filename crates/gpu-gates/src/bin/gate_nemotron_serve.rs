@@ -165,8 +165,8 @@
 //!   the default, the largest and the refusal all read that one plan function, so no other
 //!   clause here sees it.
 //!   The Bolt's whole-card pass is the card's room's, not the plan's reserve: the largest of at
-//!   most `PASS_ROWS_MAX` (4,096) rows whose buffers fit, so the load holds more than the plan's
-//!   `prompt` term (355,661,420 B, the 512-row reserve) and by a figure that moves with the
+//!   most `pass_rows_max` of its picks (4,096 at 9) rows whose buffers fit, so the load holds
+//!   more than the plan's `prompt` term (355,661,420 B, the 512-row reserve) and by a figure that moves with the
 //!   context. The clause replaces that term by the pass it computes from the kernels' widths
 //!   (`plan_hold::with_pass`: 4,096 rows, 2,741,608,364 B [derived: `place::pass_bytes`, whole-card
 //!   dims]) before it judges; the gate prints both. Measured on the box's RTX 5090 (2026-12-06,
@@ -186,8 +186,9 @@
 //!   [derived: 39,936 positions × 8,192 B], in both; on the real file 4,278,190,080 B from 1,024
 //!   to 262,144 [derived: 261,120 × 16,384 B], in both. No slack. FAIL-first: the halved planes above read as a slope
 //!   off by half the cache, however far inside the plan's card bytes the load is. The Bolt's
-//!   lesser load is at `PASS_ROWS_MAX` positions, not [`SESSION_CTX`]: its pass takes `min(4,096,
-//!   ctx)` rows, so only from 4,096 up does the pass have the server's rows and cancel. Measured
+//!   lesser load is at `pass_rows_max` (4,096) positions, not [`SESSION_CTX`]: its pass takes
+//!   `min(4,096, ctx)` rows, so only from 4,096 up does the pass have the server's rows and
+//!   cancel. Measured
 //!   (2026-12-06, round tokplan, the `nemotron_h_moe` fixture): 79,691,776 B from 4,096 to 81,920
 //!   positions [derived: 77,824 × 1,024 B], in both (264,241,152 B from 4,096 to 262,144 before
 //!   the default moved [derived: 258,048 × 1,024 B], where the halved planes read 132,120,576 B
@@ -238,7 +239,7 @@ mod gate {
     use std::path::Path;
     use std::time::Duration;
 
-    use bloomery_gpu::arch::nemotron_h_moe::PASS_ROWS_MAX;
+    use bloomery_gpu::arch::nemotron_h_moe::pass_rows_max;
     use bloomery_gpu::checkpoint::{Marked, prompt_marked};
     use bloomery_gpu::model::{ChainBody, Rollback};
     use bloomery_gpu::{Gpu, GpuError, GpuModel, NemotronHModel, NemotronHMoeModel};
@@ -911,7 +912,7 @@ mod gate {
     }
 
     /// The rows and bytes of the prompt pass a whole-card load of `file` at `ctx` positions makes
-    /// when that pass is the card's room's (the Bolt's: [`PASS_ROWS_MAX`] rows at most and `ctx`,
+    /// when that pass is the card's room's (the Bolt's: [`pass_rows_max`] rows at most and `ctx`,
     /// a multiple of 64 from 64 on, the room permitting, which the fixture's few GiB leave
     /// whole); `None` for the body whose pass is the plan's fixed rows (the Nano's `PASS_ROWS`
     /// rows at every context past them, a constant the slope clause cancels). The bytes are
@@ -931,7 +932,7 @@ mod gate {
             placed: false,
             ..moe_place::pass_dims(&hp, moe_place::forms_of(&split, &hp))
         };
-        let rows = pass_rows(ctx)?;
+        let rows = pass_rows(ctx, pass_rows_max(hp.top_k_max()))?;
         Ok(Some((
             rows,
             u64::try_from(moe_place::pass_bytes(&dims, rows))?,
@@ -939,10 +940,10 @@ mod gate {
     }
 
     /// The rows a Bolt whole-card pass takes at `ctx` positions with the room to spare:
-    /// `choose_pass_rows`' largest multiple of 64 in `64..=min(PASS_ROWS_MAX, ctx)`, `ctx` itself
-    /// below 64.
-    fn pass_rows(ctx: u64) -> Result<usize, GateError> {
-        let hi = PASS_ROWS_MAX.min(usize::try_from(ctx)?);
+    /// `choose_pass_rows`' largest multiple of 64 in `64..=min(cap, ctx)`, `ctx` itself below 64;
+    /// `cap` is the model's [`pass_rows_max`].
+    fn pass_rows(ctx: u64, cap: usize) -> Result<usize, GateError> {
+        let hi = cap.min(usize::try_from(ctx)?);
         Ok(if hi < 64 { hi } else { hi / 64 * 64 })
     }
 
@@ -1320,7 +1321,8 @@ mod gate {
     /// plan's formulas at the two contexts differ by ([`plan_hold::grows`]). The lesser context
     /// is [`SESSION_CTX`] for the Nano, whose pass is `PASS_ROWS` (512)
     /// rows at both; for the Bolt it is
-    /// [`PASS_ROWS_MAX`], the least at which its whole-card pass takes the rows it takes at the
+    /// [`pass_rows_max`] of its picks, the least at which its whole-card pass takes the rows it
+    /// takes at the
     /// server's context, so the pass (the card's room's, beside the plan's formulas) cancels.
     fn load_grows_as_the_plan_counts(
         file: &Path,
@@ -1329,7 +1331,13 @@ mod gate {
     ) -> Result<bool, GateError> {
         let lo_open = match body {
             Body::Nano => SESSION_CTX,
-            Body::Bolt => PASS_ROWS_MAX,
+            Body::Bolt => {
+                let split =
+                    Split::open(file).map_err(|e| format!("open {}: {e}", file.display()))?;
+                let hp =
+                    BoltHparams::read(&split).map_err(|e| format!("{}: {e}", file.display()))?;
+                pass_rows_max(hp.top_k_max())
+            }
         };
         let lo_ctx = u64::try_from(lo_open)?;
         let (Some(lo), Some(hi)) = (

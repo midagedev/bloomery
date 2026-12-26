@@ -14,6 +14,17 @@
 //! (a prefix of every expert's row) on its 3-D planes. A member a plane set's instances may lack (a
 //! quant format that carries no global scale beside another that does) is `optional` in the spec.
 //!
+//! A source folder that holds only some of its shards (a large folder of which a cut needs a few)
+//! is read with [`Shards::Kept`]: the index names every tensor, the shards of the kept ones alone
+//! are opened, and the folder's identity is the index's tensor count and `metadata.total_size`
+//! instead of the shard headers'. An index whose `total_size` counts more than its headers sum
+//! to names that figure in `expect.index_total_size`; `expect.data_bytes` is the headers' sum, which
+//! the dropped-bytes count reads either way.
+//!
+//! A copied file that names layers (a ModelOpt `hf_quant_config.json`) is renumbered as the
+//! spec's `copy_edit` says, or it would name the source's layers. A config with no layer count of
+//! its own counts the first per-layer array's entries.
+//!
 //! The cut knows no model. Which tensors are kept, which are sliced along which axis and in what
 //! block units, and which config fields move are the spec's data (`tools/fixture-cuts/<name>.json`
 //! for a registry row's cut; `tools/mlx-fixture-cuts/<name>.json` for a Metal-only MLX folder, which
@@ -183,7 +194,9 @@ struct PlaneSet {
 /// What the cut edits of `config.json`, as dotted paths.
 #[derive(Debug, Clone)]
 struct ConfigEdit {
-    layer_count: String,
+    /// The config's layer count. `None` where the config states none (a layer list is the count, as
+    /// Nemotron 3.5 Super VL's `layers_block_type`): the first per-layer array's length is it.
+    layer_count: Option<String>,
     /// The count of next-token layers, for a config whose source stores them under the layer prefix
     /// after the trunk's own: ids `count..count + nextn` are kept as next-token layers, which neither
     /// the layer count nor a per-layer array holds.
@@ -191,11 +204,23 @@ struct ConfigEdit {
     widths: Vec<(String, usize)>,
     per_layer: Vec<String>,
     layer_names: Vec<String>,
+    /// Objects keyed by layer-named strings (ModelOpt's `quantized_layers`), their keys renumbered
+    /// and the dropped layers' entries removed.
+    layer_keys: Vec<String>,
     /// Lists of layer numbers counted from 1 (a config's `kda_layers`), reduced to the kept layers and renumbered.
     layer_numbers: Vec<String>,
     /// Values the cut gives outright, by dotted path: a count the width cut makes of another field (the shared experts
     /// a narrowed expert width divides the shared projections into).
     set: Vec<(String, Value)>,
+}
+
+/// The renumbering a copied JSON file takes besides being copied: a file that names layers (a
+/// ModelOpt `hf_quant_config.json`) would else name the source's.
+#[derive(Debug, Clone)]
+struct CopyEdit {
+    file: String,
+    layer_keys: Vec<String>,
+    layer_names: Vec<String>,
 }
 
 /// A cut's rules, read from one JSON document.
@@ -207,11 +232,14 @@ pub struct Spec {
     rev: String,
     expect_tensors: usize,
     expect_data_bytes: u64,
+    /// The index's `total_size` where it differs from the headers' sum.
+    expect_index_total: Option<u64>,
     layers: Vec<usize>,
     layer_prefix: String,
     keep: Vec<String>,
     drop: Vec<String>,
     copy: Vec<String>,
+    copy_edit: Vec<CopyEdit>,
     widths: Vec<Width>,
     planes: Vec<PlaneSet>,
     config: ConfigEdit,
@@ -257,6 +285,15 @@ impl<'a> Fields<'a> {
         let v = self.get(key)?;
         v.as_u64()
             .ok_or_else(|| spec_err(format!("{}.{key} is not a whole number", self.what)))
+    }
+
+    /// [`Fields::uint`] of a key a spec may leave out: none then.
+    fn uint_or_none(&mut self, key: &str) -> Result<Option<u64>, CutError> {
+        if self.map.contains_key(key) {
+            self.uint(key).map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     fn array(&mut self, key: &str) -> Result<&'a Vec<Value>, CutError> {
@@ -435,7 +472,10 @@ fn parse_planes(f: &mut Fields, widths: &[Width]) -> Result<Vec<PlaneSet>, CutEr
 
 fn parse_config(f: &mut Fields, widths: &[Width]) -> Result<ConfigEdit, CutError> {
     let mut c = f.object("config")?;
-    let layer_count = c.string("layer_count")?;
+    let layer_count = match c.map.contains_key("layer_count") {
+        true => Some(c.string("layer_count")?),
+        false => None,
+    };
     let mut by_width = Vec::new();
     for (path, w) in c.entries("widths")? {
         let w = w
@@ -452,6 +492,7 @@ fn parse_config(f: &mut Fields, widths: &[Width]) -> Result<ConfigEdit, CutError
         widths: by_width,
         per_layer: c.strings("per_layer")?,
         layer_names: c.strings("layer_names")?,
+        layer_keys: c.strings_or_none("layer_keys")?,
         layer_numbers: c.strings_or_none("layer_numbers")?,
         set: if c.map.contains_key("set") {
             c.entries("set")?
@@ -463,7 +504,43 @@ fn parse_config(f: &mut Fields, widths: &[Width]) -> Result<ConfigEdit, CutError
         },
     };
     c.finish()?;
+    if edit.layer_count.is_none() {
+        if edit.per_layer.is_empty() {
+            return Err(spec_err(
+                "config: no layer_count and no per_layer array to read the count from",
+            ));
+        }
+        if edit.nextn_count.is_some() {
+            return Err(spec_err(
+                "config: nextn_count counts layers after layer_count's, which is not set",
+            ));
+        }
+    }
     Ok(edit)
+}
+
+/// The spec's `copy_edit`: per copied file, its lists and objects that name layers.
+fn parse_copy_edit(f: &mut Fields, copy: &[String]) -> Result<Vec<CopyEdit>, CutError> {
+    if !f.map.contains_key("copy_edit") {
+        return Ok(Vec::new());
+    }
+    let mut edits = Vec::new();
+    for (file, v) in f.entries("copy_edit")? {
+        if !copy.iter().any(|c| c == file) {
+            return Err(spec_err(format!(
+                "copy_edit {file}: the spec does not copy it"
+            )));
+        }
+        let mut e = Fields::new(v, &format!("copy_edit.{file}"))?;
+        let edit = CopyEdit {
+            file: file.to_string(),
+            layer_keys: e.strings_or_none("layer_keys")?,
+            layer_names: e.strings_or_none("layer_names")?,
+        };
+        e.finish()?;
+        edits.push(edit);
+    }
+    Ok(edits)
 }
 
 impl Spec {
@@ -479,11 +556,13 @@ impl Spec {
         let expect_tensors = usize::try_from(expect.uint("tensors")?)
             .map_err(|_| spec_err("expect.tensors does not fit usize"))?;
         let expect_data_bytes = expect.uint("data_bytes")?;
+        let expect_index_total = expect.uint_or_none("index_total_size")?;
         expect.finish()?;
         let layers = parse_layers(&mut f)?;
         let layer_prefix = f.string("layer_prefix")?;
         let (keep, drop) = (f.strings("keep")?, f.strings("drop")?);
         let copy = parse_copy(&mut f)?;
+        let copy_edit = parse_copy_edit(&mut f, &copy)?;
         let widths = parse_widths(&mut f)?;
         let planes = parse_planes(&mut f, &widths)?;
         let config = parse_config(&mut f, &widths)?;
@@ -495,16 +574,23 @@ impl Spec {
             rev,
             expect_tensors,
             expect_data_bytes,
+            expect_index_total,
             layers,
             layer_prefix,
             keep,
             drop,
             copy,
+            copy_edit,
             widths,
             planes,
             config,
             text: serde_json::to_string(&v).expect("a parsed JSON value serializes"),
         })
+    }
+
+    /// Source layer ids to output layer ids.
+    fn renumbering(&self) -> BTreeMap<usize, usize> {
+        self.layers.iter().copied().zip(0..).collect()
     }
 
     /// The identity keys a cut's first shard carries, `bloomery.fixture.*`, but the manifest's hash.
@@ -545,17 +631,104 @@ struct Src {
     len: u64,
 }
 
+/// Which of a source folder's shards a cut or a verify reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shards {
+    /// Every shard, each held to the index; the folder's identity is read from the headers.
+    #[default]
+    All,
+    /// The shards of the tensors the spec keeps, for a folder whose other shards are not on this
+    /// machine; the folder's identity is read from the index.
+    Kept,
+}
+
 /// A checkpoint folder's tensors and top-level files.
 struct Source {
     dir: PathBuf,
     tensors: Vec<Src>,
+    /// The tensors of the folder that were not read (none when every shard is), and their bytes.
+    outside: (usize, u64),
 }
 
 impl Source {
     fn open(dir: &Path) -> Result<Source, CutError> {
         let folder = Folder::open(dir)?;
+        let tensors = Source::tensors_of(dir, &folder, folder.names())?;
+        Ok(Source {
+            dir: dir.to_path_buf(),
+            tensors,
+            outside: (0, 0),
+        })
+    }
+
+    /// The source a cut or a verify of `spec` reads, held to the folder the spec was written for.
+    fn of(dir: &Path, spec: &Spec, shards: Shards) -> Result<Source, CutError> {
+        match shards {
+            Shards::All => {
+                let src = Source::open(dir)?;
+                src.check_identity(spec)?;
+                Ok(src)
+            }
+            Shards::Kept => Source::open_kept(dir, spec),
+        }
+    }
+
+    /// The shards of the tensors `spec` keeps, the folder's identity read from its index.
+    fn open_kept(dir: &Path, spec: &Spec) -> Result<Source, CutError> {
+        let path = dir.join(Folder::INDEX);
+        let weights = Folder::weight_map(&path)?;
+        let text = fs::read_to_string(&path).map_err(io_err(&path, "read"))?;
+        let index: Value = serde_json::from_str(&text)
+            .map_err(|e| differs(format!("{}: not JSON: {e}", path.display())))?;
+        let total = index
+            .pointer("/metadata/total_size")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                differs(format!(
+                    "{}: no metadata.total_size, which the identity of a folder read for its \
+                     kept shards alone comes from",
+                    path.display()
+                ))
+            })?;
+        identity(
+            spec,
+            weights.len(),
+            "index total_size",
+            total,
+            spec.expect_index_total.unwrap_or(spec.expect_data_bytes),
+        )?;
+        let renumber = spec.renumbering();
+        let mut names = Vec::new();
+        for name in weights.keys() {
+            if fate(spec, &renumber, name)?.is_some() {
+                names.push(name.as_str());
+            }
+        }
+        let folder = Folder::open_part(dir, &names)?;
+        let tensors = Source::tensors_of(dir, &folder, names.iter().copied())?;
+        let read: u64 = tensors.iter().map(|t| t.len).sum();
+        let left = spec.expect_data_bytes.checked_sub(read).ok_or_else(|| {
+            differs(format!(
+                "{}: the spec's data_bytes {} is under the {read} bytes of the kept tensors",
+                path.display(),
+                spec.expect_data_bytes
+            ))
+        })?;
+        Ok(Source {
+            dir: dir.to_path_buf(),
+            outside: (weights.len() - tensors.len(), left),
+            tensors,
+        })
+    }
+
+    /// Where the bytes of each tensor of `names` lie in `folder`.
+    fn tensors_of<'n>(
+        dir: &Path,
+        folder: &Folder,
+        names: impl Iterator<Item = &'n str>,
+    ) -> Result<Vec<Src>, CutError> {
         let mut tensors = Vec::new();
-        for name in folder.names() {
+        for name in names {
             let raw = folder.raw(name)?;
             let (path, range) = folder.file_range(name)?;
             let shard = path
@@ -575,10 +748,7 @@ impl Source {
                 len: range.end - range.start,
             });
         }
-        Ok(Source {
-            dir: dir.to_path_buf(),
-            tensors,
-        })
+        Ok(tensors)
     }
 
     fn data_bytes(&self) -> u64 {
@@ -587,21 +757,13 @@ impl Source {
 
     /// The folder the spec was written for: its tensor count and data bytes.
     fn check_identity(&self, spec: &Spec) -> Result<(), CutError> {
-        if self.tensors.len() != spec.expect_tensors {
-            return Err(CutError::Identity {
-                what: "tensors",
-                have: self.tensors.len().to_string(),
-                want: spec.expect_tensors.to_string(),
-            });
-        }
-        if self.data_bytes() != spec.expect_data_bytes {
-            return Err(CutError::Identity {
-                what: "data bytes",
-                have: self.data_bytes().to_string(),
-                want: spec.expect_data_bytes.to_string(),
-            });
-        }
-        Ok(())
+        identity(
+            spec,
+            self.tensors.len(),
+            "data bytes",
+            self.data_bytes(),
+            spec.expect_data_bytes,
+        )
     }
 
     fn read(&self, file: &str) -> Result<String, CutError> {
@@ -883,27 +1045,64 @@ struct Fates {
     dropped_bytes: u64,
 }
 
+/// The folder of `spec` has `tensors` tensors and `bytes` bytes of data by `what`, which the spec
+/// expects to be `want`.
+fn identity(
+    spec: &Spec,
+    tensors: usize,
+    what: &'static str,
+    bytes: u64,
+    want: u64,
+) -> Result<(), CutError> {
+    if tensors != spec.expect_tensors {
+        return Err(CutError::Identity {
+            what: "tensors",
+            have: tensors.to_string(),
+            want: spec.expect_tensors.to_string(),
+        });
+    }
+    if bytes != want {
+        return Err(CutError::Identity {
+            what,
+            have: bytes.to_string(),
+            want: want.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// What the spec makes of the source tensor `name`: its output group (0 for an unlayered one, 1 +
+/// the output layer id) and name, `None` for a dropped one; a name it neither keeps nor drops is
+/// refused.
+fn fate(
+    spec: &Spec,
+    renumber: &BTreeMap<usize, usize>,
+    name: &str,
+) -> Result<Option<(usize, String)>, CutError> {
+    Ok(match layered(&spec.layer_prefix, name) {
+        Some((id, tail)) => renumber
+            .get(&id)
+            .map(|&new| (1 + new, format!("{}{new}.{tail}", spec.layer_prefix))),
+        None if spec.keep.iter().any(|k| k == name) => Some((0, name.to_string())),
+        None if spec.drop.iter().any(|p| name.starts_with(p.as_str())) => None,
+        None => {
+            return Err(CutError::Unclaimed {
+                name: name.to_string(),
+            });
+        }
+    })
+}
+
 /// Every tensor of `src` kept, dropped or refused by name; every kept name and layer must exist.
 fn classify(spec: &Spec, src: &[Src]) -> Result<Fates, CutError> {
-    let renumber: BTreeMap<usize, usize> = spec.layers.iter().copied().zip(0..).collect();
+    let renumber = spec.renumbering();
     let mut fates = Fates {
         kept: Vec::with_capacity(src.len()),
         dropped_tensors: 0,
         dropped_bytes: 0,
     };
     for t in src {
-        let fate = match layered(&spec.layer_prefix, &t.name) {
-            Some((id, tail)) => renumber
-                .get(&id)
-                .map(|&new| (1 + new, format!("{}{new}.{tail}", spec.layer_prefix))),
-            None if spec.keep.contains(&t.name) => Some((0, t.name.clone())),
-            None if spec.drop.iter().any(|p| t.name.starts_with(p.as_str())) => None,
-            None => {
-                return Err(CutError::Unclaimed {
-                    name: t.name.clone(),
-                });
-            }
-        };
+        let fate = fate(spec, &renumber, &t.name)?;
         if fate.is_none() {
             fates.dropped_tensors += 1;
             fates.dropped_bytes += t.len;
@@ -1197,6 +1396,81 @@ fn number(n: u64) -> Value {
     Value::from(n)
 }
 
+/// The list of layer-named strings at `path` renumbered, the dropped layers' names removed.
+fn rename_names(
+    spec: &Spec,
+    renumber: &BTreeMap<usize, usize>,
+    root: &mut Value,
+    path: &str,
+) -> Result<(), CutError> {
+    let names = at_path(root, path)?
+        .as_array()
+        .ok_or_else(|| CutError::Config(format!("{path} is not an array")))?
+        .clone();
+    let mut out = Vec::new();
+    for n in names {
+        let s = n
+            .as_str()
+            .ok_or_else(|| CutError::Config(format!("{path} holds {n}, not a string")))?;
+        match layered(&spec.layer_prefix, s) {
+            None => out.push(n),
+            Some((id, tail)) => {
+                if let Some(new) = renumber.get(&id) {
+                    out.push(Value::from(format!("{}{new}.{tail}", spec.layer_prefix)));
+                }
+            }
+        }
+    }
+    *at_path(root, path)? = Value::Array(out);
+    Ok(())
+}
+
+/// The object at `path`, keyed by layer-named strings, renumbered the same way.
+fn rename_keys(
+    spec: &Spec,
+    renumber: &BTreeMap<usize, usize>,
+    root: &mut Value,
+    path: &str,
+) -> Result<(), CutError> {
+    let object = at_path(root, path)?
+        .as_object()
+        .ok_or_else(|| CutError::Config(format!("{path} is not an object")))?
+        .clone();
+    let mut out = Map::new();
+    for (name, v) in object {
+        let new_name = match layered(&spec.layer_prefix, &name) {
+            None => name,
+            Some((id, tail)) => match renumber.get(&id) {
+                Some(new) => format!("{}{new}.{tail}", spec.layer_prefix),
+                None => continue,
+            },
+        };
+        out.insert(new_name, v);
+    }
+    *at_path(root, path)? = Value::Object(out);
+    Ok(())
+}
+
+/// A copied file's bytes as the cut writes them: the source's, or the source's JSON with the
+/// spec's `copy_edit` renumbering.
+fn edit_copy(spec: &Spec, name: &str, bytes: Vec<u8>) -> Result<Vec<u8>, CutError> {
+    let Some(edit) = spec.copy_edit.iter().find(|e| e.file == name) else {
+        return Ok(bytes);
+    };
+    let mut root: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| CutError::Config(format!("{name}: not JSON: {e}")))?;
+    let renumber = spec.renumbering();
+    for path in &edit.layer_keys {
+        rename_keys(spec, &renumber, &mut root, path)?;
+    }
+    for path in &edit.layer_names {
+        rename_names(spec, &renumber, &mut root, path)?;
+    }
+    let mut out = serde_json::to_string_pretty(&root).expect("a JSON value serializes");
+    out.push('\n');
+    Ok(out.into_bytes())
+}
+
 /// `text`, a source `config.json`, with the cut's edits: the layer count, the next-token count, the
 /// widths, each per-layer array reduced to the kept trunk layers, each list of layer-named strings renumbered.
 fn edit_config(spec: &Spec, text: &str) -> Result<String, CutError> {
@@ -1208,10 +1482,23 @@ fn edit_config(spec: &Spec, text: &str) -> Result<String, CutError> {
             .as_u64()
             .ok_or_else(|| CutError::Config(format!("{path} is not a whole number")))
     };
-    let count = whole(&edit.layer_count)?;
+    let count = edit.layer_count.as_deref().map(&mut whole).transpose()?;
     let nextn = match &edit.nextn_count {
         Some(path) => whole(path)?,
         None => 0,
+    };
+    // Where the count is written and what names it: the config's count, or the first per-layer
+    // array, whose length is it (the spec's parse held that one is named).
+    let (count, counted_by) = match (count, &edit.layer_count) {
+        (Some(n), Some(path)) => (n, path.clone()),
+        _ => {
+            let path = &edit.per_layer[0];
+            let n = at_path(&mut root, path)?
+                .as_array()
+                .ok_or_else(|| CutError::Config(format!("{path} is not an array")))?
+                .len();
+            (to_u64(n), format!("the length of {path}"))
+        }
     };
     let stored = count.saturating_add(nextn);
     if let Some(&last) = spec.layers.last().filter(|&&l| to_u64(l) >= stored) {
@@ -1220,13 +1507,14 @@ fn edit_config(spec: &Spec, text: &str) -> Result<String, CutError> {
             None => String::new(),
         };
         return Err(CutError::Config(format!(
-            "{} says {count} layers{after} and the spec keeps layer {last}",
-            edit.layer_count
+            "{counted_by} says {count} layers{after} and the spec keeps layer {last}"
         )));
     }
     // The kept layers of the trunk; `layers` ascends, so the next-token layers are the rest.
     let trunk = &spec.layers[..spec.layers.partition_point(|&l| to_u64(l) < count)];
-    *at_path(&mut root, &edit.layer_count)? = number(to_u64(trunk.len()));
+    if let Some(path) = &edit.layer_count {
+        *at_path(&mut root, path)? = number(to_u64(trunk.len()));
+    }
     if let Some(path) = &edit.nextn_count {
         *at_path(&mut root, path)? = number(to_u64(spec.layers.len() - trunk.len()));
     }
@@ -1247,27 +1535,12 @@ fn edit_config(spec: &Spec, text: &str) -> Result<String, CutError> {
         let picked = trunk.iter().map(|&l| arr[l].clone()).collect();
         *at_path(&mut root, path)? = Value::Array(picked);
     }
-    let renumber: BTreeMap<usize, usize> = spec.layers.iter().copied().zip(0..).collect();
+    let renumber = spec.renumbering();
     for path in &edit.layer_names {
-        let names = at_path(&mut root, path)?
-            .as_array()
-            .ok_or_else(|| CutError::Config(format!("{path} is not an array")))?
-            .clone();
-        let mut out = Vec::new();
-        for n in names {
-            let s = n
-                .as_str()
-                .ok_or_else(|| CutError::Config(format!("{path} holds {n}, not a string")))?;
-            match layered(&spec.layer_prefix, s) {
-                None => out.push(n),
-                Some((id, tail)) => {
-                    if let Some(new) = renumber.get(&id) {
-                        out.push(Value::from(format!("{}{new}.{tail}", spec.layer_prefix)));
-                    }
-                }
-            }
-        }
-        *at_path(&mut root, path)? = Value::Array(out);
+        rename_names(spec, &renumber, &mut root, path)?;
+    }
+    for path in &edit.layer_keys {
+        rename_keys(spec, &renumber, &mut root, path)?;
     }
     for (path, value) in &edit.set {
         *at_path(&mut root, path)? = value.clone();
@@ -1489,6 +1762,8 @@ pub struct Options {
     /// More `bloomery.fixture.*` keys for the first shard's metadata (the card budget), each key
     /// whole.
     pub extra: Vec<(String, String)>,
+    /// Which of the source's shards the cut reads.
+    pub shards: Shards,
 }
 
 /// One tensor written, for the caller's per-tensor line.
@@ -1735,7 +2010,7 @@ impl Texts {
         for name in &spec.copy {
             let path = src.dir.join(name);
             match fs::read(&path) {
-                Ok(bytes) => copies.push((name.clone(), bytes)),
+                Ok(bytes) => copies.push((name.clone(), edit_copy(spec, name, bytes)?)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     return Err(CutError::Missing(format!(
                         "{name} (a file the spec copies)"
@@ -1768,8 +2043,7 @@ pub fn cut(
             "the extra key {k} does not start with {KEY_PREFIX}"
         )));
     }
-    let src = Source::open(source)?;
-    src.check_identity(spec)?;
+    let src = Source::of(source, spec, opts.shards)?;
     let plan = plan(spec, &src.tensors, opts.shard_bytes)?;
     let texts = Texts::of(&src, spec)?;
     let left_out = left_out(&src.dir, spec)?;
@@ -1797,8 +2071,8 @@ pub fn cut(
         data_bytes: plan.tensors.iter().map(|t| t.view.len()).sum(),
         read_bytes: plan.tensors.iter().map(|t| t.view.span()).sum(),
         shards: plan.shards,
-        dropped_tensors: plan.dropped_tensors,
-        dropped_bytes: plan.dropped_bytes,
+        dropped_tensors: plan.dropped_tensors + src.outside.0,
+        dropped_bytes: plan.dropped_bytes + src.outside.1,
         copied: texts.copies.into_iter().map(|(n, _)| n).collect(),
         left_out,
         manifest_sha256,
@@ -1885,6 +2159,7 @@ fn check_identity_keys(
 pub fn verify(
     dir: &Path,
     source: Option<&Path>,
+    shards: Shards,
     on_tensor: &mut dyn FnMut(&Checked),
 ) -> Result<Verified, CutError> {
     let t0 = Instant::now();
@@ -1894,9 +2169,8 @@ pub fn verify(
     let spec = Spec::parse(&manifest.spec_text)?;
     let cut = Source::open(dir)?;
     check_cut_planes(&spec, &cut.tensors)?;
-    let src =
-        Source::open(&source.map_or_else(|| PathBuf::from(&manifest.source), Path::to_path_buf))?;
-    src.check_identity(&spec)?;
+    let source = source.map_or_else(|| PathBuf::from(&manifest.source), Path::to_path_buf);
+    let src = Source::of(&source, &spec, shards)?;
     let plan = plan(&spec, &src.tensors, manifest.shard_bytes)?;
     check_rows(&plan, &manifest.rows)?;
     check_headers(dir, &plan, &cut)?;
@@ -2080,7 +2354,7 @@ fn check_files(src: &Source, dir: &Path, spec: &Spec) -> Result<(), CutError> {
             fs::read(&a).map_err(io_err(&a, "read"))?,
             fs::read(&b).map_err(io_err(&b, "read"))?,
         );
-        if ab != bb {
+        if edit_copy(spec, name, ab)? != bb {
             return Err(differs(format!(
                 "{}: it is not the source's {name}",
                 b.display()
@@ -2238,6 +2512,53 @@ pub(crate) mod tests {
         }
     }
 
+    /// [`write_source`]'s folder with the vision tensors, which every cut of it drops, in a third
+    /// shard of their own.
+    fn write_vision_apart(dir: &Path, all: &[T]) -> PathBuf {
+        write_source(dir, all, &[]);
+        let index = dir.join(Folder::INDEX);
+        let mut v: Value = serde_json::from_str(&fs::read_to_string(&index).unwrap()).unwrap();
+        let apart = "model-00003-of-00003.safetensors";
+        let vision: Vec<&T> = all
+            .iter()
+            .filter(|t| t.name.starts_with("vision."))
+            .collect();
+        for t in &vision {
+            v["weight_map"][t.name.as_str()] = json!(apart);
+        }
+        let parts: Vec<(&str, &str, &[usize], &[u8])> = vision
+            .iter()
+            .map(|t| {
+                (
+                    t.name.as_str(),
+                    t.dtype,
+                    t.shape.as_slice(),
+                    t.data.as_slice(),
+                )
+            })
+            .collect();
+        fs::write(dir.join(apart), safetensors::write(&parts)).unwrap();
+        let second = dir.join("model-00002-of-00002.safetensors");
+        let kept: Vec<&T> = all
+            .iter()
+            .filter(|t| shard_of(t) == 2 && !t.name.starts_with("vision."))
+            .collect();
+        let parts: Vec<(&str, &str, &[usize], &[u8])> = kept
+            .iter()
+            .map(|t| {
+                (
+                    t.name.as_str(),
+                    t.dtype,
+                    t.shape.as_slice(),
+                    t.data.as_slice(),
+                )
+            })
+            .collect();
+        fs::write(second, safetensors::write(&parts)).unwrap();
+        fs::write(&index, v.to_string()).unwrap();
+        dir.join(apart)
+    }
+
     fn write_source(dir: &Path, all: &[T], extra: &[(&str, &str)]) {
         let rank_b = |d: &str| match d {
             "F32" => 0,
@@ -2337,6 +2658,7 @@ pub(crate) mod tests {
         Options {
             shard_bytes,
             extra: Vec::new(),
+            shards: Shards::All,
         }
     }
 
@@ -2670,6 +2992,7 @@ pub(crate) mod tests {
         let extra = |k: &str| Options {
             shard_bytes: DEFAULT_SHARD_BYTES,
             extra: vec![(k.to_string(), "8589934592".to_string())],
+            shards: Shards::All,
         };
         let e = cut(
             &w.src,
@@ -2741,6 +3064,170 @@ pub(crate) mod tests {
         }
     }
 
+    /// A folder that holds only the shards of the tensors the spec keeps cuts, with
+    /// [`Shards::Kept`], to the record the whole folder cuts to and counts the same dropped
+    /// tensors and bytes; with [`Shards::All`] the missing shard refuses it; a kept shard that is
+    /// missing and an index whose count is not the spec's are refused.
+    #[test]
+    fn a_cut_of_a_folder_holding_its_kept_shards_alone_is_the_whole_folders_cut() {
+        let root = temp_dir("kept-shards");
+        let src = root.join("src");
+        fs::create_dir(&src).unwrap();
+        let all = toy();
+        let apart = write_vision_apart(&src, &all);
+        let spec = Spec::parse(&spec_json(&all, KEEP as u64, 32, 16)).unwrap();
+        let run = |out: &str, shards: Shards| {
+            let mut o = opts(DEFAULT_SHARD_BYTES);
+            o.shards = shards;
+            cut(&src, &root.join(out), &spec, &o, &mut quiet)
+        };
+        let whole = run("whole", Shards::All).unwrap();
+        fs::remove_file(&apart).unwrap();
+        assert!(run("refused", Shards::All).is_err());
+        let part = run("part", Shards::Kept).unwrap();
+        assert_eq!(
+            (
+                part.manifest_sha256,
+                part.dropped_tensors,
+                part.dropped_bytes
+            ),
+            (
+                whole.manifest_sha256,
+                whole.dropped_tensors,
+                whole.dropped_bytes
+            )
+        );
+        verify(&root.join("part"), None, Shards::Kept, &mut |_| {}).expect("the part verifies");
+        let second = src.join("model-00002-of-00002.safetensors");
+        fs::rename(&second, root.join("second")).unwrap();
+        assert!(run("no-second", Shards::Kept).is_err());
+        fs::rename(root.join("second"), &second).unwrap();
+        let mut short = spec_json(&all, KEEP as u64, 32, 16);
+        short = short.replace(
+            &format!("\"tensors\":{}", all.len()),
+            &format!("\"tensors\":{}", all.len() + 1),
+        );
+        let e = cut(
+            &src,
+            &root.join("other"),
+            &Spec::parse(&short).unwrap(),
+            &Options {
+                shards: Shards::Kept,
+                ..opts(DEFAULT_SHARD_BYTES)
+            },
+            &mut quiet,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                e,
+                CutError::Identity {
+                    what: "tensors",
+                    ..
+                }
+            ),
+            "{e}"
+        );
+    }
+
+    /// An index whose `total_size` counts more than the shard headers sum to is held to
+    /// `expect.index_total_size` by a cut that reads the kept shards alone, and to `data_bytes` by
+    /// one that reads every header; the two cuts are one cut, and a spec without the index figure
+    /// is refused by name. Mutant: the kept-shards cut counts dropped bytes from the index.
+    #[test]
+    fn a_cut_holds_an_index_that_counts_more_than_the_headers_to_its_own_figure() {
+        let root = temp_dir("index-total");
+        let src = root.join("src");
+        fs::create_dir(&src).unwrap();
+        let all = toy();
+        write_source(&src, &all, &[("README.md", "left out\n")]);
+        let path = src.join(Folder::INDEX);
+        let mut index: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let sum = index["metadata"]["total_size"].as_u64().unwrap();
+        index["metadata"]["total_size"] = json!(sum + 7);
+        fs::write(&path, index.to_string()).unwrap();
+        let bare = spec_json(&all, KEEP as u64, 32, 16);
+        let mut named: Value = serde_json::from_str(&bare).unwrap();
+        named["expect"]["index_total_size"] = json!(sum + 7);
+        let run = |out: &str, spec: &str, shards: Shards| {
+            let o = Options {
+                shards,
+                ..opts(DEFAULT_SHARD_BYTES)
+            };
+            cut(
+                &src,
+                &root.join(out),
+                &Spec::parse(spec).unwrap(),
+                &o,
+                &mut quiet,
+            )
+        };
+        let whole = run("whole", &named.to_string(), Shards::All).unwrap();
+        let part = run("part", &named.to_string(), Shards::Kept).unwrap();
+        assert_eq!(
+            (part.manifest_sha256, part.dropped_bytes),
+            (whole.manifest_sha256, whole.dropped_bytes)
+        );
+        let e = run("bare", &bare, Shards::Kept).unwrap_err();
+        assert!(
+            matches!(
+                &e,
+                CutError::Identity {
+                    what: "index total_size",
+                    ..
+                }
+            ),
+            "{e}"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A config that states no layer count takes it from its first per-layer array, and a copied
+    /// JSON file named in `copy_edit` has its layer-named keys and list renumbered with the
+    /// dropped layers' entries removed; a verify holds the edited copy.
+    #[test]
+    fn a_cut_counts_layers_from_a_list_and_renumbers_a_copied_files_names() {
+        let root = temp_dir("copy-edit");
+        let src = root.join("src");
+        fs::create_dir(&src).unwrap();
+        let all = toy();
+        let quant = json!({"q": {
+            "quantized_layers": {"m.layers.1.x": 1, "m.layers.2.y": 2, "m.layers.3.z": 3, "head": 4},
+            "exclude_modules": ["m.layers.1.gate", "m.layers.3.gate", "head"],
+        }});
+        write_source(&src, &all, &[("quant.json", &quant.to_string())]);
+        let mut spec: Value = serde_json::from_str(&spec_json(&all, KEEP as u64, 32, 16)).unwrap();
+        spec["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("layer_count");
+        spec["copy"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("quant.json"));
+        spec["copy_edit"] = json!({"quant.json": {
+            "layer_keys": ["q.quantized_layers"], "layer_names": ["q.exclude_modules"]}});
+        let spec = Spec::parse(&spec.to_string()).unwrap();
+        let out = root.join("out");
+        cut(&src, &out, &spec, &opts(DEFAULT_SHARD_BYTES), &mut quiet).unwrap();
+        let read = |f: &str| -> Value {
+            serde_json::from_str(&fs::read_to_string(out.join(f)).unwrap()).unwrap()
+        };
+        assert_eq!(
+            read("quant.json"),
+            json!({"q": {
+                "quantized_layers": {"m.layers.1.y": 2, "m.layers.2.z": 3, "head": 4},
+                "exclude_modules": ["m.layers.2.gate", "head"],
+            }})
+        );
+        let config = read(CONFIG);
+        assert_eq!(config["text_config"]["moe_layer_freq"], json!([0, 1, 1]));
+        assert_eq!(config["text_config"]["num_hidden_layers"], 4);
+        verify(&out, Some(&src), Shards::All, &mut |_| {}).expect("the cut verifies");
+        fs::write(out.join("quant.json"), quant.to_string()).unwrap();
+        assert!(verify(&out, Some(&src), Shards::All, &mut |_| {}).is_err());
+    }
+
     /// Flip the byte `at` into `name`'s bytes of the folder `dir`.
     fn flip(dir: &Path, name: &str, at: u64) {
         let (path, range) = {
@@ -2758,7 +3245,7 @@ pub(crate) mod tests {
     }
 
     fn verified(dir: &Path, source: &Path) -> Result<Verified, CutError> {
-        verify(dir, Some(source), &mut |_| {})
+        verify(dir, Some(source), Shards::All, &mut |_| {})
     }
 
     /// A verify holds the cut to its record and its source: a clean cut passes, with one line for
@@ -2772,7 +3259,7 @@ pub(crate) mod tests {
         let c = w.cut("out", DEFAULT_SHARD_BYTES).unwrap();
         let out = w.root.join("out");
         let mut lines = 0;
-        let v = verify(&out, Some(&w.src), &mut |_| lines += 1).unwrap();
+        let v = verify(&out, Some(&w.src), Shards::All, &mut |_| lines += 1).unwrap();
         assert_eq!(
             (v.tensors, lines, v.shards),
             (c.tensors, c.tensors, c.shards)
@@ -3227,7 +3714,7 @@ pub(crate) mod tests {
         let have: Value =
             serde_json::from_str(&fs::read_to_string(out.join(CONFIG)).unwrap()).unwrap();
         assert_eq!(have["ff"], json!(128));
-        verify(&out, Some(&src), &mut |_| {}).expect("the cut verifies");
+        verify(&out, Some(&src), Shards::All, &mut |_| {}).expect("the cut verifies");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -3640,6 +4127,7 @@ pub(crate) mod tests {
         Source {
             dir: PathBuf::new(),
             tensors: src.clone(),
+            outside: (0, 0),
         }
         .check_identity(&spec)
         .unwrap();
@@ -3870,6 +4358,7 @@ pub(crate) mod tests {
             Source {
                 dir: PathBuf::new(),
                 tensors: src.clone(),
+                outside: (0, 0),
             }
             .check_identity(&case.spec)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -4140,6 +4629,7 @@ pub(crate) mod tests {
         Source {
             dir: PathBuf::new(),
             tensors: src.clone(),
+            outside: (0, 0),
         }
         .check_identity(&spec)
         .unwrap();
@@ -4274,6 +4764,7 @@ pub(crate) mod tests {
         Source {
             dir: PathBuf::new(),
             tensors: src.clone(),
+            outside: (0, 0),
         }
         .check_identity(&spec)
         .unwrap();
@@ -4390,6 +4881,7 @@ pub(crate) mod tests {
         Source {
             dir: PathBuf::new(),
             tensors: src.clone(),
+            outside: (0, 0),
         }
         .check_identity(&spec)
         .unwrap();
@@ -4473,6 +4965,7 @@ pub(crate) mod tests {
         Source {
             dir: PathBuf::new(),
             tensors: src.clone(),
+            outside: (0, 0),
         }
         .check_identity(&spec)
         .unwrap();
@@ -4748,7 +5241,7 @@ pub(crate) mod tests {
         let have: Value =
             serde_json::from_str(&fs::read_to_string(out.join(CONFIG)).unwrap()).unwrap();
         assert_eq!(have["n_experts"], json!(2));
-        verify(&out, Some(&src), &mut |_| {}).expect("the cut verifies");
+        verify(&out, Some(&src), Shards::All, &mut |_| {}).expect("the cut verifies");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -4899,7 +5392,7 @@ pub(crate) mod tests {
             folder.raw("m.embed.weight").unwrap().bytes.len(),
             16 * 64 * 2
         );
-        verify(&out, Some(&src), &mut |_| {}).expect("the cut verifies");
+        verify(&out, Some(&src), Shards::All, &mut |_| {}).expect("the cut verifies");
 
         // A plane of the set that is not stacked: the same bytes laid out 2-D.
         let flat = write("flat", &toy(1));
@@ -5011,6 +5504,7 @@ pub(crate) mod tests {
         Source {
             dir: PathBuf::new(),
             tensors: src.clone(),
+            outside: (0, 0),
         }
         .check_identity(&spec)
         .unwrap();

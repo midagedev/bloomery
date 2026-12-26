@@ -52,7 +52,7 @@ pub const GEMM_BN: usize = 64;
 /// See [`COLS`].
 pub const GEMM32_STEP: usize = 64;
 /// See [`COLS`].
-pub const WIDEST_ROUTER: usize = 496;
+pub const WIDEST_ROUTER: usize = 512;
 
 /// The widths a prompt pass's buffers are cut from, every one a fact of the file or the kernels
 /// ([`pass_bytes`]). The body collects them from its loaded layers; the plan from the file's
@@ -470,7 +470,7 @@ mod tests {
     /// over 2 key heads of 128; Mamba-2 of inner 8,192, 128 heads and 10,240 conv channels; routed
     /// experts read and write 1,024 (the latent), 9 a token, of the widths 1,536, 2,048, 2,304 and
     /// 2,560 over 40 layers of 240, 304, 368, 432 and 496 experts (12, 6, 9, 10 and 3 layers); the
-    /// shared expert 5,376 wide; the widest router 496.
+    /// shared expert 5,376 wide; the widest router 512, the widest instance ([`super::WIDEST_ROUTER`]).
     fn bolt(placed: bool) -> PassDims {
         let ffs = [1536, 2048, 2304, 2560];
         let mut slots = vec![(1024, 8)];
@@ -493,7 +493,7 @@ mod tests {
             top_k: 9,
             shared_ff: 5376,
             ff: 2560,
-            n_expert: 496,
+            n_expert: super::WIDEST_ROUTER,
             slots,
             route_n: [(240, 12), (304, 6), (368, 9), (432, 10), (496, 3)]
                 .into_iter()
@@ -510,9 +510,9 @@ mod tests {
         }
     }
 
-    /// The pass's reserve at the union's 512 rows, 426,763,612 B [derived] from Bolt's widths, four
-    /// bytes a value, term by term: the row buffers 230,053,888 (a row 4 x 4,096 residual and sums,
-    /// 496 scores, 9 weights, 2 x 1,024 latent and sums, 9 x 2,560 up, 9 x 1,024 down, 2 x 5,376
+    /// The pass's reserve at the union's 512 rows, 426,796,380 B [derived] from Bolt's widths, four
+    /// bytes a value, term by term: the row buffers 230,086,656 (a row 4 x 4,096 residual and sums,
+    /// 512 scores, 9 weights, 2 x 1,024 latent and sums, 9 x 2,560 up, 9 x 1,024 down, 2 x 5,376
     /// shared, 4 x 256 key and value, 2 x 4,096 trunk, 18,560 in-projection, 8,192 inner, 2 x 4,096
     /// query and attention, 1,024 host sums; the flash's partials of 8 rows 8 x 32 x 80 x 130
     /// values) + the word record, ids, places and positions 45,068 + the GEMM routes and forms
@@ -524,8 +524,11 @@ mod tests {
     #[test]
     fn the_pass_reserve_is_the_terms_at_the_unions_columns() {
         assert_eq!(PASS_ROWS, 512);
-        assert_eq!(pass_bytes(&bolt(true), PASS_ROWS), 426_763_612);
-        assert_eq!(pass_bytes(&bolt(false), PASS_ROWS), 426_763_612 - 2_095_104);
+        // PIN(2026-12-26): the widest router instance went 496 -> 512 (Nemotron 3.5 Super):
+        // +16 scores x 4 B x 512 rows = 32,768 over 426,763,612 (row buffers 230,053,888 ->
+        // 230,086,656).
+        assert_eq!(pass_bytes(&bolt(true), PASS_ROWS), 426_796_380);
+        assert_eq!(pass_bytes(&bolt(false), PASS_ROWS), 426_796_380 - 2_095_104);
     }
 
     /// The 32-value GEMM forms of a file whose routed stacks are 32-value types (Lightning's: no

@@ -257,7 +257,8 @@ pub const AVAILABLE: &[Available] = &[
     Available {
         programs: &[Program::NemotronHMoeBody],
         at: "models/src/shape.rs ROUTERS, the BiasedSigmoid body at 240, 304, 368, 432 and 496 \
-             with the top 9 and at 128 with the top 6 (gpu/src/arch/nemotron_h_moe/router.rs)",
+             with the top 9, at 512 with the top 22 and at 128 with the top 6 \
+             (gpu/src/arch/nemotron_h_moe/router.rs)",
         runs: |n| {
             matches!(n, Need::Router(s) if NEMOTRON_ROUTERS.contains(&(s.experts, s.top_k)))
                 && routes(n, &[RouterBody::BiasedSigmoid])
@@ -1426,7 +1427,7 @@ const TYPE_PINS: &[TypePin] = &[
         reads: &[GgmlType::Q5_0],
     },
     TypePin {
-        programs: &[Program::NemotronHBody, Program::NemotronHMoeBody],
+        programs: &[Program::NemotronHBody],
         role: Role::Head,
         matrices: false,
         names: Some(|n| n == "output.weight"),
@@ -1436,6 +1437,22 @@ const TYPE_PINS: &[TypePin] = &[
             GgmlType::Q4_K,
             GgmlType::Q8_0,
             GgmlType::NVFP4,
+        ],
+    },
+    // PIN(2026-12-26): the MoE body's head reads FP8_B128 too (Nemotron 3.5 Super VL's `lm_head`
+    // is stored FP8 in the folder): the common head's E4M3 gemv reads its f32 rows.
+    TypePin {
+        programs: &[Program::NemotronHMoeBody],
+        role: Role::Head,
+        matrices: false,
+        names: Some(|n| n == "output.weight"),
+        what: "output head (the head reads q6_K, q4_K, q8_0, nvfp4 and fp8_b128)",
+        reads: &[
+            GgmlType::Q6_K,
+            GgmlType::Q4_K,
+            GgmlType::Q8_0,
+            GgmlType::NVFP4,
+            GgmlType::FP8_B128,
         ],
     },
     TypePin {
@@ -2215,8 +2232,15 @@ fn per_layer_model_proj(name: &str) -> bool {
 
 /// The `nemotron_h_moe` router instances: the (experts, kept) pairs
 /// `gpu/src/arch/nemotron_h_moe/router.rs` is built for.
-const NEMOTRON_ROUTERS: &[(u32, u32)] =
-    &[(240, 9), (304, 9), (368, 9), (432, 9), (496, 9), (128, 6)];
+const NEMOTRON_ROUTERS: &[(u32, u32)] = &[
+    (240, 9),
+    (304, 9),
+    (368, 9),
+    (432, 9),
+    (496, 9),
+    (512, 22),
+    (128, 6),
+];
 
 /// The glm5next, mimo2, solar2 and raon1 bodies' router instances: the
 /// (experts, kept) pairs each family's code holds, every instance imported
@@ -3940,9 +3964,9 @@ mod tests {
     /// q8_0, q6_K or q4_K for `output`.
     #[test]
     fn the_nemotron_embedding_and_head_pins_read_the_bodys_types() {
-        let whole = |name: &str, role: Role, ty: GgmlType, needle: &str| {
+        let whole_in = |arch: Arch, name: &str, role: Role, ty: GgmlType, needle: &str| {
             let spec = ModelSpec {
-                arch: Arch::NemotronH,
+                arch,
                 hidden: 3136,
                 vocab: 131_072,
                 ctx_train: 262_144,
@@ -3983,6 +4007,28 @@ mod tests {
                 .map(|u| u.feature)
                 .collect::<Vec<String>>()
         };
+        let whole = |name: &str, role: Role, ty: GgmlType, needle: &str| {
+            whole_in(Arch::NemotronH, name, role, ty, needle)
+        };
+        // The MoE body's head reads FP8_B128 (Nemotron 3.5 Super VL's folder), the dense body's
+        // does not.
+        let moe_head = |ty| {
+            whole_in(
+                Arch::NemotronHMoe,
+                "output.weight",
+                Role::Head,
+                ty,
+                "output head",
+            )
+        };
+        assert_eq!(moe_head(GgmlType::FP8_B128), Vec::<String>::new());
+        assert_eq!(
+            moe_head(GgmlType::Q5_K),
+            [
+                "q5_K output head (the head reads q6_K, q4_K, q8_0, nvfp4 and fp8_b128)"
+                    .to_string()
+            ]
+        );
         let embed = |ty| {
             whole(
                 "token_embd.weight",
@@ -4005,6 +4051,10 @@ mod tests {
         ] {
             assert_eq!(head(ty), Vec::<String>::new(), "{ty}");
         }
+        assert_eq!(
+            head(GgmlType::FP8_B128),
+            ["fp8_b128 output head (the head reads q6_K, q4_K, q8_0 and nvfp4)".to_string()]
+        );
         assert_eq!(
             head(GgmlType::Q5_K),
             ["q5_K output head (the head reads q6_K, q4_K, q8_0 and nvfp4)".to_string()]

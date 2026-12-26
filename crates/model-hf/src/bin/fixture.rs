@@ -74,7 +74,8 @@
 //! (`model_hf::arch::deepseek41::fixture::write`): the GGUF fixture's layers, a narrower inner width and
 //! small Engram tables in the source's own formats, every value drawn from `--seed`. `verify` of a
 //! directory (or its first shard) holds such a cut to its record and to its source folder, the one the
-//! record names unless `--source` says another (`cut::verify`). `other-form` writes the trunk of a `glm_loop`
+//! record names unless `--source` says another (`cut::verify`). `--partial-source` reads a source
+//! folder that holds only the shards of the tensors the spec keeps (`cut::Shards::Kept`). `other-form` writes the trunk of a `glm_loop`
 //! file in the family's other form (`glm_loop::fixture::write_form`), this workspace's or the one
 //! llama.cpp's converter gives the same model; with `--shard-bytes` as a split, `<out>` standing before
 //! each shard's suffix. `next-token` writes that file's next-token layer alone, in the source's form.
@@ -107,11 +108,11 @@ use model_hf::remote::{self, HeaderStat, RemoteError};
 const USAGE: &str = "usage: fixture plan <real first shard> [--draft <real draft>] [flags]
        fixture generate <real first shard> <out dir> [--draft <real draft>] [flags]
        fixture fetch <family | repo[@rev][:quant]> <out dir> [--rev R] [flags]
-       fixture cut <source folder> <out dir> --spec FILE [--shard-bytes B] [--card-budget B]
+       fixture cut <source folder> <out dir> --spec FILE [--shard-bytes B] [--card-budget B] [--partial-source]
        fixture ds41-folder <source folder | repo[@rev]> <out dir> [--seed N]
        fixture dspark <fixture first shard> [--seed N]
        fixture verify <fixture first shard> [--source <real first shard>] [--draft-source <real draft>]
-       fixture verify <cut dir | its first shard> [--source <source folder>]
+       fixture verify <cut dir | its first shard> [--source <source folder>] [--partial-source]
        fixture variant-rules <fixture first shard> --tag T [--table FILE]
        fixture variant-check <variant first shard> --source <fixture first shard> --tag T [--table FILE]
        fixture variant-budget <variant first shard>
@@ -123,7 +124,8 @@ const USAGE: &str = "usage: fixture plan <real first shard> [--draft <real draft
        fixture registry
 flags of plan and generate: --profile P --seed N --card-budget B --shard-bytes B --tensors a,b,... --draft-tensors a,b,...
 flags of fetch: the same but --draft and --profile (a profile fixture's directory names it), and --rev R
-flags of verify: --profile P (else a profile fixture's file names it) --source F --draft-source F";
+flags of verify: --profile P (else a profile fixture's file names it) --source F --draft-source F
+--partial-source: the source folder holds only the shards of the tensors the spec keeps (its index names the rest)";
 
 /// The flags `plan` and `generate` take.
 const PLAN_FLAGS: [&str; 7] = [
@@ -145,9 +147,19 @@ const FETCH_FLAGS: [&str; 6] = [
     "--draft-tensors",
 ];
 /// The flags `cut` takes.
-const CUT_FLAGS: [&str; 3] = ["--spec", "--shard-bytes", "--card-budget"];
+const CUT_FLAGS: [&str; 4] = [
+    "--spec",
+    "--shard-bytes",
+    "--card-budget",
+    "--partial-source",
+];
 /// The flags `verify` takes.
-const VERIFY_FLAGS: [&str; 3] = ["--profile", "--source", "--draft-source"];
+const VERIFY_FLAGS: [&str; 4] = [
+    "--profile",
+    "--source",
+    "--draft-source",
+    "--partial-source",
+];
 /// The flags `reach` and `reach-check` take.
 const REACH_FLAGS: [&str; 2] = ["--root", "--table"];
 /// The flags `variant-rules` takes.
@@ -285,6 +297,7 @@ struct Args {
     shard_bytes: Option<u64>,
     tensors: Option<Vec<String>>,
     draft_tensors: Option<Vec<String>>,
+    partial_source: bool,
 }
 
 impl Args {
@@ -307,6 +320,7 @@ impl Args {
             shard_bytes: None,
             tensors: None,
             draft_tensors: None,
+            partial_source: false,
         };
         let mut seen: Vec<&str> = Vec::new();
         let mut it = args.iter();
@@ -324,6 +338,7 @@ impl Args {
             };
             let list = |v: String| v.split(',').map(str::to_string).collect::<Vec<_>>();
             match arg.as_str() {
+                "--partial-source" => a.partial_source = true,
                 "--draft" => a.draft = Some(value()?),
                 "--profile" => a.profile = Some(value()?),
                 "--root" => a.root = Some(value()?),
@@ -358,6 +373,15 @@ impl Args {
             return Err(format!("--draft-tensors needs --draft\n{USAGE}").into());
         }
         Ok(a)
+    }
+
+    /// The shards of a source folder this run reads.
+    fn shards(&self) -> cut::Shards {
+        if self.partial_source {
+            cut::Shards::Kept
+        } else {
+            cut::Shards::All
+        }
     }
 
     /// The plan's options: the flags given, the generator's and `spec`'s
@@ -799,6 +823,12 @@ fn verify(first: &str, a: &Args) -> Res<()> {
     if first.ends_with(".safetensors") {
         return verify_folder(path.parent().unwrap_or(Path::new(".")), a);
     }
+    if a.partial_source {
+        return Err(
+            "--partial-source reads a checkpoint folder's shards, and this is a GGUF fixture"
+                .into(),
+        );
+    }
     let fx = open(first)?;
     let spec = spec_of(&fx, first, a.profile.as_deref())?;
     let source = a.source.clone().unwrap_or_else(spec.default_source);
@@ -958,6 +988,7 @@ fn cut_folder(source: &str, out: &str, a: &Args) -> Res<()> {
             .card_budget
             .map(|b| vec![(model::fixture::KEY_CARD_BUDGET.to_string(), b.to_string())])
             .unwrap_or_default(),
+        shards: a.shards(),
     };
     println!(
         "fixture: cut {source} -> {out} spec={} arch={} ({spec_path}) shard_bytes={}",
@@ -1013,7 +1044,7 @@ fn verify_folder(dir: &Path, a: &Args) -> Res<()> {
             t.name, t.bytes, t.sha256
         );
     };
-    let v = cut::verify(dir, source, &mut line)?;
+    let v = cut::verify(dir, source, a.shards(), &mut line)?;
     println!(
         "fixture: verify done tensors={} bytes={} read_bytes={} shards={} copied={} secs={:.2} \
          peak_rss_kib={}",
