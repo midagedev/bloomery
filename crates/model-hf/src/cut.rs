@@ -1148,7 +1148,6 @@ struct Fates {
     dropped_bytes: u64,
 }
 
-<<<<<<< HEAD
 /// The folder of `spec` has `tensors` tensors and `bytes` bytes of data by `what`, which the spec
 /// expects to be `want`.
 fn identity(
@@ -1184,9 +1183,12 @@ fn fate(
     name: &str,
 ) -> Result<Option<(usize, String)>, CutError> {
     Ok(match layered(&spec.layer_prefix, name) {
-        Some((id, tail)) => renumber
-            .get(&id)
-            .map(|&new| (1 + new, format!("{}{new}.{tail}", spec.layer_prefix))),
+        Some((id, tail)) => match (renumber.get(&id), kept_name(spec, name, tail)?) {
+            (Some(&new), Some(tail)) => {
+                Some((1 + new, format!("{}{new}.{tail}", spec.layer_prefix)))
+            }
+            _ => None,
+        },
         None if spec.keep.iter().any(|k| k == name) => Some((0, name.to_string())),
         None if spec.drop.iter().any(|p| name.starts_with(p.as_str())) => None,
         None => {
@@ -1195,11 +1197,12 @@ fn fate(
             });
         }
     })
-=======
-/// The name inside its layer the cut gives `t`, stored there as `tail`: an expert's under its new id,
+}
+
+/// The name inside its layer the cut gives the source tensor `name`, stored there as `tail`: an expert's under its new id,
 /// every other tensor's as it is; `None` for an expert the cut drops. An id past the spec's count is
 /// refused.
-fn kept_name(spec: &Spec, t: &Src, tail: &str) -> Result<Option<String>, CutError> {
+fn kept_name(spec: &Spec, name: &str, tail: &str) -> Result<Option<String>, CutError> {
     let Some((e, (id, rest))) = spec
         .experts
         .as_ref()
@@ -1209,13 +1212,12 @@ fn kept_name(spec: &Spec, t: &Src, tail: &str) -> Result<Option<String>, CutErro
     };
     if id >= e.count {
         return Err(CutError::Planes {
-            base: t.name.clone(),
+            base: name.to_string(),
             why: format!("the spec says the source holds {} experts a layer", e.count),
         });
     }
     Ok(e.renumbered(id)
         .map(|new| format!("{}{new}.{rest}", e.base)))
->>>>>>> origin/main
 }
 
 /// Every tensor of `src` kept, dropped or refused by name; every kept name and layer must exist.
@@ -1227,25 +1229,7 @@ fn classify(spec: &Spec, src: &[Src]) -> Result<Fates, CutError> {
         dropped_bytes: 0,
     };
     for t in src {
-<<<<<<< HEAD
         let fate = fate(spec, &renumber, &t.name)?;
-=======
-        let fate = match layered(&spec.layer_prefix, &t.name) {
-            Some((id, tail)) => match (renumber.get(&id), kept_name(spec, t, tail)?) {
-                (Some(&new), Some(tail)) => {
-                    Some((1 + new, format!("{}{new}.{tail}", spec.layer_prefix)))
-                }
-                _ => None,
-            },
-            None if spec.keep.contains(&t.name) => Some((0, t.name.clone())),
-            None if spec.drop.iter().any(|p| t.name.starts_with(p.as_str())) => None,
-            None => {
-                return Err(CutError::Unclaimed {
-                    name: t.name.clone(),
-                });
-            }
-        };
->>>>>>> origin/main
         if fate.is_none() {
             fates.dropped_tensors += 1;
             fates.dropped_bytes += t.len;
@@ -5491,7 +5475,7 @@ pub(crate) mod tests {
         let config: Value =
             serde_json::from_str(&fs::read_to_string(out.join(CONFIG)).unwrap()).unwrap();
         assert_eq!(config["n_experts"], json!(4));
-        verify(&out, Some(&src), &mut |_| {}).expect("the cut verifies");
+        verify(&out, Some(&src), Shards::All, &mut |_| {}).expect("the cut verifies");
         let stated = refset::fixture::folder_values(&out).expect("the identity is a line's");
         for (key, want) in [("experts", "4/8"), ("experts_kept", "2/4")] {
             let key = format!("{KEY_PREFIX}{key}");
