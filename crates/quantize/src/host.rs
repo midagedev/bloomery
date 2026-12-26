@@ -126,6 +126,7 @@ pub fn validate_blocks(dst: GgmlType, bytes: &[u8]) -> Result<(), String> {
         GgmlType::Q8_0 => (34, &[0]),
         GgmlType::IQ1_S => (50, &[0]),
         GgmlType::IQ2_XXS => (66, &[0]),
+        GgmlType::IQ3_XXS => (98, &[0]),
         _ => return Ok(()),
     };
     for (i, b) in bytes.chunks_exact(block).enumerate() {

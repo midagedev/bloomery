@@ -80,6 +80,7 @@ pub fn read(split: &Split) -> Result<Read, PlacementError> {
                     },
                     scale: hp.scale,
                     hash: false,
+                    groups: None,
                 },
                 shared: Some(Shared {
                     ff: spec_u32("expert_shared_feed_forward_length", hp.shared_ff)?,

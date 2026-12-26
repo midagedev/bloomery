@@ -1182,6 +1182,13 @@ required-features = ["hy4"]
 name = "gate_hy4_dsa"
 required-features = ["gpu"]
 
+# ling33-kernels: the kernels Ling 3.3 Flash adds (the group-limited router, the indexer's raw append, LayerNorm
+# pool and roped score, the KDA layer over full-rank forget and gate sites) against each one's host rule and an
+# f64 rule, on synthetic inputs.
+[[bin]]
+name = "gate_ling33_kernels"
+required-features = ["gpu"]
+
 # inkling2-attn: Inkling 2's projection epilogues (the qk/rel L2 clips, the gainless v norm, the
 # f16 append) and its rel-bias attention at the group of three (the bias tile, the per-row sink)
 # against the host rules and an f64 re-dot, seeded at the Mini's shapes, then the fixture's node

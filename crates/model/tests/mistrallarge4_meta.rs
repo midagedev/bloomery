@@ -346,6 +346,7 @@ fn mistrallarge4_header() {
                 norm: RouterNorm::SelectedSum,
                 scale: 1.0,
                 hash: false,
+                groups: None,
             },
             shared: Some(models::Shared {
                 ff: 6144,

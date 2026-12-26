@@ -55,7 +55,7 @@ fn prepare(a: &quantize::cli::Args) -> quantize::Result<quantize::run::Prepared>
 struct CardBackend<'a> {
     gpu: &'a Gpu,
     ordinal: usize,
-    quant: [Option<IqQuant>; 2],
+    quant: [Option<IqQuant>; IqKind::ALL.len()],
     bound: Option<(usize, DeviceBuffer<f32>)>,
 }
 
@@ -70,7 +70,7 @@ impl Backend for CardBackend<'_> {
     }
 
     fn bind(&mut self, kind: IqKind, qw: &[f32]) -> Result<(), BackendError> {
-        let slot = usize::from(kind == IqKind::Iq1S);
+        let slot = kind as usize;
         if self.quant[slot].is_none() {
             self.quant[slot] = Some(IqQuant::new(self.gpu.context(), self.gpu.stream(), kind)?);
         }
@@ -160,7 +160,7 @@ fn go() -> Result<(), Error> {
         let mut b = CardBackend {
             gpu: &gpu,
             ordinal,
-            quant: [None, None],
+            quant: Default::default(),
             bound: None,
         };
         quantize::run(&a, prep, &mut b, &mut log)?

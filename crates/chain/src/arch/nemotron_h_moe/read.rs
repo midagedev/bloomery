@@ -191,6 +191,7 @@ mod tests {
                 norm: RouterNorm::SelectedSum,
                 scale: 5.0,
                 hash: false,
+                groups: None,
             },
             shared: Some(Shared {
                 ff: 5376,

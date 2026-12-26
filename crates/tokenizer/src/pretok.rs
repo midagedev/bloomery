@@ -6,7 +6,7 @@
 //! [`Pre::Tekken`] (`tekken`, `pixtral`), [`Pre::TekkenNum3`] (`tekken-num3`),
 //! [`Pre::MiniMaxM2`] (`minimax-m2`), [`Pre::Gpt4o`] (`gpt-4o`), [`Pre::Inkling2`] (`inkling2`), [`Pre::Gemma4`] (`gemma4`),
 //! [`Pre::Raon`] (`raon`), [`Pre::KimiK2`] (`kimi-k2`), [`Pre::Flint`] (`flint`),
-//! [`Pre::ExaoneMoe`] (`exaone-moe`) and [`Pre::Ernie5`] (`ernie5`).
+//! [`Pre::ExaoneMoe`] (`exaone-moe`), [`Pre::Ernie5`] (`ernie5`) and [`Pre::BailingMoe2`] (`bailingmoe2`).
 //!
 //! ## deepseek-v3
 //!
@@ -278,6 +278,16 @@
 //! while the model's `tokenizer.json` normalizes NFC. The engine follows the model
 //! ([`Pre::nfc`]), so the ids of a case whose text is not already NFC are the Hugging Face
 //! tokenizer's, which the gate pins beside the reference's (`tests/exaone-nfc-ids.tsv`).
+//!
+//! ## bailingmoe2
+//!
+//! One regex, `'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|
+//! \s+(?!\S)|\s+`, which the reference runs without its possessive marks through its `std::regex`
+//! fallback. It splits every text as qwen2's does, so it runs as qwen2's splitter: the contractions
+//! are the same seven; a possessive `?+` or `++` differs from the greedy one only where it would back
+//! off, and the class before it shares no codepoint with the one after it; and `\s*[\r\n]` ends, as
+//! `\s*[\r\n]+` does, at the last `\r` or `\n` of the whitespace run. The family's `tokenizer.json`
+//! normalizes NFC, which the header's normalizer key says ([`crate::vocab`]).
 //!
 //! ## ernie5
 //!
@@ -1186,11 +1196,14 @@ pub(crate) enum Pre {
     /// classes in the word regex. Never named in a header; a vocabulary with
     /// `tokenizer.bloomery.eog_token_ids` gets it.
     Ernie5Hf,
+    /// `bailingmoe2`: qwen2's splits under the strict UTF-8 reader ([`Pre::strict_utf8`]) of the tree
+    /// that reads the name; its Hugging Face reading is [`Pre::Qwen2Hf`].
+    BailingMoe2,
 }
 
 impl Pre {
     /// The names this crate runs, as `tokenizer.ggml.pre` spells them.
-    pub(crate) const NAMES: [(&'static str, Pre); 25] = [
+    pub(crate) const NAMES: [(&'static str, Pre); 26] = [
         ("deepseek-v3", Pre::DeepseekV3),
         ("hunyuan-dense", Pre::DeepseekV3),
         ("joyai-llm", Pre::DeepseekV3),
@@ -1217,6 +1230,7 @@ impl Pre {
         ("flint", Pre::Flint),
         ("exaone-moe", Pre::ExaoneMoe),
         ("ernie5", Pre::Ernie5),
+        ("bailingmoe2", Pre::BailingMoe2),
     ];
 
     /// The reading of this pre-tokenizer that runs as a Hugging Face `tokenizer.json` does, its
@@ -1224,7 +1238,7 @@ impl Pre {
     pub(crate) fn hf_reading(self) -> Option<Pre> {
         match self {
             Pre::DeepseekV3 | Pre::HyV4 => Some(Pre::DeepseekV3Hf),
-            Pre::Qwen2 => Some(Pre::Qwen2Hf),
+            Pre::Qwen2 | Pre::BailingMoe2 => Some(Pre::Qwen2Hf),
             Pre::Qwen35 => Some(Pre::Qwen35Hf),
             Pre::Qwen4 => Some(Pre::Qwen4Hf),
             // GLM-5.4's `tokenizer.json` is Llama 3's pipeline, `ignore_merges` with it, though the
@@ -1276,8 +1290,8 @@ impl Pre {
     /// Whether the reference decodes UTF-8 strictly, independently of NFC.
     /// An overlong form is not a codepoint there; older readers accept it. The trees that read
     /// `gpt-4o`, `raon`, `flint`, `tekken` (every tree that maps `pixtral` to it has the check)
-    /// `tekken-num3`, `kimi-k2` (read by the same mainline tree), `exaone-moe` and `hy_v4` (names
-    /// younger than the check) reject it; the trees the other names' sets are read by (ik, the
+    /// `tekken-num3`, `kimi-k2` (read by the same mainline tree), `exaone-moe`, `hy_v4` and `bailingmoe2`
+    /// (the tree that reads Ling 3.3 carries the check) reject it; the trees the other names' sets are read by (ik, the
     /// Solar-Open2 patch, mainline before the check) accept it.
     pub(crate) fn strict_utf8(self) -> bool {
         matches!(
@@ -1293,6 +1307,7 @@ impl Pre {
                 | Pre::HyV4
                 | Pre::Ernie5
                 | Pre::Qwen4
+                | Pre::BailingMoe2
         )
     }
 
@@ -1326,7 +1341,8 @@ impl Pre {
             | Pre::Flint
             | Pre::ExaoneMoe
             | Pre::Ernie5
-            | Pre::Ernie5Hf => Spelling::ByteLevel,
+            | Pre::Ernie5Hf
+            | Pre::BailingMoe2 => Spelling::ByteLevel,
         }
     }
 }
@@ -1355,7 +1371,7 @@ pub(crate) fn split<'s>(pre: Pre, cpts: &[u32], s: &'s mut Scratch) -> &'s [usiz
         Pre::Ernie5Hf => split_ernie5_hf(cpts, s),
         Pre::Flint => split_ordered(cpts, s, DigitRule::Front(3), match_flint),
         Pre::DeepseekLlm => split_deepseek_llm(cpts, s),
-        Pre::Qwen2 => {
+        Pre::Qwen2 | Pre::BailingMoe2 => {
             split_custom(cpts, &s.collapsed, 1, &mut s.b);
             &s.b
         }
@@ -3212,6 +3228,40 @@ mod tests {
         ];
         for &(text, want) in cases {
             assert_eq!(words(Pre::ExaoneMoe, text), want, "{text:?}");
+        }
+    }
+
+    /// The `bailingmoe2` splits, each alternative of its regex as written: possessive before a letter
+    /// run and in the symbol run, one line end after the whitespace, one number a word. FAIL-first: run
+    /// as glm4's (numbers in threes) the digit rows fail; as qwen35's (marks in the letter class) the
+    /// mark rows do.
+    #[test]
+    fn bailingmoe2_cases() {
+        assert_eq!(
+            crate::named(&Pre::NAMES, "bailingmoe2"),
+            Some(Pre::BailingMoe2)
+        );
+        assert!(crate::runs_pre_tokenizer("bailingmoe2"));
+        assert_eq!(Pre::BailingMoe2.hf_reading(), Some(Pre::Qwen2Hf));
+        assert!(Pre::BailingMoe2.strict_utf8() && !Pre::BailingMoe2.ignore_merges());
+        let cases: &[(&str, &[&str])] = &[
+            ("hello world", &["hello", " world"]),
+            ("IT'S we'Re I'm", &["IT", "'S", " we", "'Re", " I", "'m"]),
+            ("'x 'll", &["'x", " '", "ll"]),
+            ("12345", &["1", "2", "3", "4", "5"]),
+            (" 12", &[" ", "1", "2"]),
+            ("x = y;\n\n", &["x", " =", " y", ";\n\n"]),
+            ("\t\tif", &["\t", "\tif"]),
+            ("a \r\n\n  b", &["a", " \r\n\n", " ", " b"]),
+            ("中文，한국어 텍스트", &["中文", "，한국어", " 텍스트"]),
+            ("e\u{301}a", &["e", "\u{301}a"]),
+            ("--\u{301}\n", &["--\u{301}\n"]),
+            ("end  ", &["end", "  "]),
+        ];
+        for &(text, want) in cases {
+            for pre in [Pre::BailingMoe2, Pre::Qwen2Hf] {
+                assert_eq!(words(pre, text), want, "{pre:?} {text:?}");
+            }
         }
     }
 

@@ -1,0 +1,7 @@
+^output\.weight$=q8_0
+^blk\.[0-9]+\.attn_(q_a|q_b|kv_a_mqa|k_b|v_b|gate)\.weight$=q8_0
+^blk\.(7|15|23|31|39|47|55|63|71)\.attn_output\.weight$=q8_0
+^blk\.[0-9]+\.ssm_beta\.weight$=q8_0
+^blk\.[0-9]+\.(attn_v|ffn_down|ffn_down_shexp)\.weight$=q4_k
+ffn_down_exps\.weight$=q3_k
+ffn_(gate|up)_exps\.weight$=iq2_xxs

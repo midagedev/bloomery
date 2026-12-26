@@ -822,6 +822,7 @@ pub fn router(bias: bool, scale: f32) -> models::Router {
         norm: RouterNorm::SelectedSum,
         scale,
         hash: false,
+        groups: None,
     }
 }
 

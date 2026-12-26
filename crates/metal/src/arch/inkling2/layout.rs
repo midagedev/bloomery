@@ -251,6 +251,7 @@ pub fn mini() -> ModelSpec {
                 norm: RouterNorm::SelectedSum,
                 scale: 8.0,
                 hash: false,
+                groups: None,
             },
             shared: None,
         }),

@@ -1,8 +1,6 @@
 //! GPU gate for Kimi K3's KDA layer, model-less at the model's geometry (heads of 128, 2 and 96 of them:
-//! the fixture's and the real file's), each against an f64 reference written from llama.cpp's
-//! `build_kda_layer` (`src/models/kimi-k3.cpp`, and `build_delta_net_autoregressive` of
-//! `src/models/delta-net-base.cpp`) in the graph's order. Inputs are seeded; nothing is read from a model
-//! file.
+//! the fixture's and the real file's), each against the f64 reference of llama.cpp's `build_kda_layer`
+//! (`bloomery_gpu_gates::kda_ref`). Inputs are seeded; nothing is read from a model file.
 //!
 //! K3's layer is `mixer_kda::enqueue` with the rule `Sigmoid { lower_bound: -5 }` at `beta_scale` 1; its
 //! three conv tap sets are joined in q, k, v order, and its gate is one full-rank projection that this
@@ -35,9 +33,13 @@ mod gate {
     use bloomery_gpu::linear::mixer_kda::{
         self, KdaBufs, KdaDecay, KdaDims, KdaFile, KdaIn, KdaProj, KdaRule, KdaState, KdaVecs,
     };
-    use bloomery_gpu::linear::{CONV_TAPS, HEAD, LinearKernels, RING_ROWS};
+    use bloomery_gpu::linear::{CONV_TAPS, HEAD, LinearKernels};
     use bloomery_gpu::{DeviceTensor, Gpu, GpuError};
-    use bloomery_gpu_gates::{GateError, GateRng, bits_equal, checks_failed, par_map, verdict};
+    use bloomery_gpu_gates::kda_ref::{
+        Geo, KdaProjection, KdaVectors, Ref, Warm, fill, matvec, reference, rel_l2, weight,
+        worst_token,
+    };
+    use bloomery_gpu_gates::{GateError, GateRng, bits_equal, checks_failed, verdict};
     use cuda_core::DeviceBuffer;
 
     /// The name the refusals carry.
@@ -62,25 +64,6 @@ mod gate {
     const SEP: f64 = 10.0;
     /// The value the mutated gate projection takes: σ(40) is 1 in f32.
     const GATE_ONE: f32 = 40.0;
-
-    /// A layer's two sizes: heads (query/key and value alike) and hidden width.
-    #[derive(Clone, Copy)]
-    struct Geo {
-        heads: usize,
-        embd: usize,
-    }
-
-    impl Geo {
-        /// `d_inner`: the width of q, k, v, the gate and the output's input.
-        fn inner(self) -> usize {
-            self.heads * HEAD
-        }
-
-        /// The joined q·k·v channels.
-        fn channels(self) -> usize {
-            3 * self.inner()
-        }
-    }
 
     /// The fixture's heads and the real file's, each at a hidden width its projections tile (a
     /// multiple of 64): the fixture's is the gate's own, the real file's is K3's 7,168.
@@ -121,16 +104,6 @@ mod gate {
         wo: Vec<f32>,
     }
 
-    fn fill(r: &mut GateRng, n: usize, lim: f32) -> Vec<f32> {
-        (0..n).map(|_| r.uni(-lim, lim)).collect()
-    }
-
-    /// A weight of `n` values over `k` inputs: uniform with variance `1/k`, so a projection of a unit
-    /// row is of unit scale.
-    fn weight(r: &mut GateRng, n: usize, k: usize) -> Vec<f32> {
-        fill(r, n, (3.0 / k as f32).sqrt())
-    }
-
     impl Layer {
         fn new(geo: Geo, seed: u64) -> Layer {
             let mut r = GateRng(seed);
@@ -155,171 +128,29 @@ mod gate {
                 wo: weight(&mut r, embd * d, d),
             }
         }
-    }
 
-    /// The layer's state before the first token: the conv ring holding the three inputs before it, the
-    /// recurrent state `[head][value][key]` and the tokens' hidden rows.
-    struct Warm {
-        /// The conv inputs of positions `P0 - 3 .. P0`, `[3][channels]`.
-        hist: Vec<f32>,
-        /// The conv ring, `[RING_ROWS][channels]`: the history at its slots, the rest random.
-        ring: Vec<f32>,
-        state: Vec<f32>,
-        /// `[T][embd]`.
-        x: Vec<f32>,
-    }
-
-    impl Warm {
-        fn new(geo: Geo, seed: u64) -> Warm {
-            let mut r = GateRng(seed);
-            let c = geo.channels();
-            let hist = fill(&mut r, (CONV_TAPS - 1) * c, 2.0);
-            let mut ring = fill(&mut r, RING_ROWS * c, 2.0);
-            for (i, row) in hist.chunks_exact(c).enumerate() {
-                let slot = (P0 - (CONV_TAPS - 1) + i) % RING_ROWS;
-                ring[slot * c..(slot + 1) * c].copy_from_slice(row);
-            }
-            Warm {
-                hist,
-                ring,
-                state: fill(&mut r, geo.heads * HEAD * HEAD, 0.5),
-                x: fill(&mut r, T * geo.embd, 2.0),
+        /// The layer's vectors as the reference reads them.
+        fn vectors(&self) -> KdaVectors<'_> {
+            KdaVectors {
+                gain: &self.gain,
+                taps: &self.taps,
+                dt: &self.dt,
+                sa: &self.sa,
+                onorm: &self.onorm,
+                eps: EPS,
+                lower_bound: LB,
             }
         }
-    }
 
-    // ------------------------------------------------------------ the f64 reference
-
-    fn sigmoid(x: f64) -> f64 {
-        1.0 / (1.0 + (-x).exp())
-    }
-
-    /// One dot in f64, four partial sums.
-    fn dot(w: &[f32], x: &[f64]) -> f64 {
-        let mut a = [0.0f64; 4];
-        for (wc, xc) in w.as_chunks::<4>().0.iter().zip(x.as_chunks::<4>().0) {
-            for ((acc, &wv), &xv) in a.iter_mut().zip(wc).zip(xc) {
-                *acc += f64::from(wv) * xv;
+        /// The layer's projections in f64: the forget one is the pair `f_b · (f_a · x)`.
+        fn project(&self, p: KdaProjection, x: &[f64]) -> Vec<f64> {
+            match p {
+                KdaProjection::Qkv => matvec(&self.qkv, x),
+                KdaProjection::Forget => matvec(&self.f_b, &matvec(&self.f_a, x)),
+                KdaProjection::Beta => matvec(&self.beta, x),
+                KdaProjection::Gate => matvec(&self.g, x),
+                KdaProjection::Out => matvec(&self.wo, x),
             }
-        }
-        (a[0] + a[1]) + (a[2] + a[3])
-    }
-
-    /// `W · x` for `rows` rows of `k`, in f64, the rows shared among threads.
-    fn matvec(w: &[f32], rows: usize, k: usize, x: &[f64]) -> Vec<f64> {
-        par_map(rows, |r| dot(&w[r * k..(r + 1) * k], x))
-    }
-
-    /// What the reference leaves: the output rows `[T][embd]`, the state after the first token and after
-    /// the last, `[head][value][key]`.
-    struct Ref {
-        out: Vec<f64>,
-        first: Vec<f64>,
-        last: Vec<f64>,
-    }
-
-    /// `build_kda_layer` in the graph's order over the warm layer's `T` tokens, one token at a time (the
-    /// autoregressive recurrence): norm, the three projections and their convs with SiLU, the decay from
-    /// `f_b(f_a x) + dt` times `ssm_a`, β, the l2 norms, the delta step, the full-rank gate, the output norm
-    /// times σ(gate), the output projection.
-    fn reference(l: &Layer, w: &Warm) -> Ref {
-        let Geo { heads, embd } = l.geo;
-        let (d, c) = (l.geo.inner(), l.geo.channels());
-        // The conv's inputs by position index: the history, then each token's raw projection.
-        let mut inputs: Vec<Vec<f64>> = w
-            .hist
-            .chunks_exact(c)
-            .map(|row| row.iter().map(|&v| f64::from(v)).collect())
-            .collect();
-        let mut st: Vec<f64> = w.state.iter().map(|&v| f64::from(v)).collect();
-        let (mut out, mut first) = (Vec::with_capacity(T * embd), Vec::new());
-        for t in 0..T {
-            let xt = &w.x[t * embd..(t + 1) * embd];
-            let ms = xt.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / embd as f64;
-            let inv = 1.0 / (ms + f64::from(EPS)).sqrt();
-            let xn: Vec<f64> = xt
-                .iter()
-                .zip(&l.gain)
-                .map(|(&v, &g)| f64::from(v) * inv * f64::from(g))
-                .collect();
-            // q, k and v are three matrices one after another: the rows of the joined weight.
-            inputs.push(matvec(&l.qkv, c, embd, &xn));
-            // Each channel's conv over the last four inputs, oldest tap first, then SiLU.
-            let span = &inputs[t..t + CONV_TAPS];
-            let conv: Vec<f64> = (0..c)
-                .map(|ch| {
-                    let taps = &l.taps[ch / d][(ch % d) * CONV_TAPS..][..CONV_TAPS];
-                    let acc: f64 = (0..CONV_TAPS)
-                        .map(|j| f64::from(taps[j]) * span[j][ch])
-                        .sum();
-                    acc * sigmoid(acc)
-                })
-                .collect();
-            // g1 = (f_b(f_a x) + dt) · ssm_a; the decay exponent is lb · σ(−g1).
-            let fa = matvec(&l.f_a, HEAD, embd, &xn);
-            let f = matvec(&l.f_b, d, HEAD, &fa);
-            let g: Vec<f64> = (0..d)
-                .map(|i| {
-                    let a = (f[i] + f64::from(l.dt[i])) * f64::from(l.sa[i / HEAD]);
-                    f64::from(LB) * sigmoid(-a)
-                })
-                .collect();
-            let beta: Vec<f64> = matvec(&l.beta, heads, embd, &xn)
-                .into_iter()
-                .map(sigmoid)
-                .collect();
-            let g2 = matvec(&l.g, d, embd, &xn);
-            let mut o = vec![0.0f64; d];
-            for h in 0..heads {
-                let unit = |at: usize| -> Vec<f64> {
-                    let v = &conv[at..at + HEAD];
-                    let n = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-                    let n = n.max(f64::from(EPS));
-                    v.iter().map(|x| x / n).collect()
-                };
-                let q: Vec<f64> = unit(h * HEAD)
-                    .iter()
-                    .map(|x| x / (HEAD as f64).sqrt())
-                    .collect();
-                let k = unit(d + h * HEAD);
-                let v = &conv[2 * d + h * HEAD..2 * d + (h + 1) * HEAD];
-                let s = &mut st[h * HEAD * HEAD..(h + 1) * HEAD * HEAD];
-                // The decay is per key channel: it scales column `kc` of every value row.
-                for kc in 0..HEAD {
-                    let a = g[h * HEAD + kc].exp();
-                    for vr in 0..HEAD {
-                        s[vr * HEAD + kc] *= a;
-                    }
-                }
-                for vr in 0..HEAD {
-                    let row = &mut s[vr * HEAD..(vr + 1) * HEAD];
-                    let sk: f64 = row.iter().zip(&k).map(|(a, b)| a * b).sum();
-                    let delta = (v[vr] - sk) * beta[h];
-                    for (a, b) in row.iter_mut().zip(&k) {
-                        *a += b * delta;
-                    }
-                    o[h * HEAD + vr] = row.iter().zip(&q).map(|(a, b)| a * b).sum();
-                }
-            }
-            // RMS norm over each head's 128 values with `ssm_norm`, times σ of the gate projection.
-            let mut gated = vec![0.0f64; d];
-            for h in 0..heads {
-                let oh = &o[h * HEAD..(h + 1) * HEAD];
-                let ms = oh.iter().map(|x| x * x).sum::<f64>() / HEAD as f64;
-                let inv = 1.0 / (ms + f64::from(EPS)).sqrt();
-                for (j, (&ov, &gain)) in oh.iter().zip(&l.onorm).enumerate() {
-                    gated[h * HEAD + j] = ov * inv * f64::from(gain) * sigmoid(g2[h * HEAD + j]);
-                }
-            }
-            out.extend(matvec(&l.wo, embd, d, &gated));
-            if t == 0 {
-                first = st.clone();
-            }
-        }
-        Ref {
-            out,
-            first,
-            last: st,
         }
     }
 
@@ -552,32 +383,6 @@ mod gate {
 
     // ----------------------------------------------------------------- clauses
 
-    /// `‖a − b‖₂ / ‖b‖₂` in f64; infinite for another length or a non-finite value.
-    fn rel_l2(a: &[f32], b: &[f64]) -> f64 {
-        let (mut num, mut den) = (0.0f64, 0.0f64);
-        for (&x, &y) in a.iter().zip(b) {
-            num += (f64::from(x) - y).powi(2);
-            den += y * y;
-        }
-        if a.len() != b.len() || !num.is_finite() {
-            return f64::INFINITY;
-        }
-        (num / den.max(f64::MIN_POSITIVE)).sqrt()
-    }
-
-    /// The largest per-token relative L2 of `got` against `want`, rows of `row`.
-    fn worst_token(got: &[f32], want: &[f64], row: usize) -> f64 {
-        (0..T)
-            .map(|t| {
-                let at = t * row..(t + 1) * row;
-                match (got.get(at.clone()), want.get(at)) {
-                    (Some(g), Some(w)) => rel_l2(g, w),
-                    _ => f64::INFINITY,
-                }
-            })
-            .fold(0.0, f64::max)
-    }
-
     pub fn run() -> Result<(), GateError> {
         let gpu = Gpu::new()?;
         let k = LinearKernels::load(gpu.context())?;
@@ -594,9 +399,9 @@ mod gate {
         for (i, geo) in GEOS.into_iter().enumerate() {
             let seed = 0x4b33_0001 + i as u64;
             let l = Layer::new(geo, seed);
-            let w = Warm::new(geo, seed ^ 0x9e37_79b9);
+            let w = Warm::new(geo, seed ^ 0x9e37_79b9, (P0, T));
             let dev = Dev::upload(&gpu, &l)?;
-            let want = reference(&l, &w);
+            let want = reference(geo, &l.vectors(), &w, |p, x| l.project(p, x));
             results.extend(geo_clauses(&gpu, &k, &g32, (&l, &dev, &w), &want)?);
         }
         let failed = results.iter().filter(|p| !**p).count();

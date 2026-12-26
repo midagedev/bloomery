@@ -111,6 +111,14 @@ macro_rules! exaone_regex {
         r#""(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?(?:\\p{L}\\p{M}*(?: \\p{L}\\p{M}*)*)+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]?|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+""#
     };
 }
+// qwen2's alternatives in the Bailing family's spelling: the possessive quantifiers never back off into
+// another match, their classes being disjoint from what follows, and `\\s*[\\r\\n]` ends where
+// `\\s*[\\r\\n]+` does, at the run's last line end.
+macro_rules! bailing_regex {
+    () => {
+        r#""'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?+\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]++[\\r\\n]*|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+""#
+    };
+}
 // Three regex splits in turn, digits in threes, runs of CJK, the words, then ByteLevel without its
 // own regex.
 macro_rules! digits_cjk_words {
@@ -147,7 +155,7 @@ macro_rules! pre_tokenizer {
 /// `tokenizer.json` must repeat: [`ignores_merges`]). `Removed` with `invert` keeps the regex's
 /// matches and drops what lies between them, which `Isolated` keeps as pieces of their own; both
 /// regexes match every codepoint, so no gap exists and the two split alike.
-pub const PRE: [(&str, &str, bool); 13] = [
+pub const PRE: [(&str, &str, bool); 14] = [
     (
         "qwen35",
         pre_tokenizer!(qwen35_regex, "Isolated", false, false),
@@ -183,6 +191,12 @@ pub const PRE: [(&str, &str, bool); 13] = [
     (
         "qwen2",
         pre_tokenizer!(qwen2_regex, "Isolated", false, false),
+        false,
+    ),
+    // The Bailing family's pipeline (Ling), qwen2's splits in its own spelling.
+    (
+        "bailingmoe2",
+        pre_tokenizer!(bailing_regex, "Isolated", false, true),
         false,
     ),
     (
@@ -420,6 +434,10 @@ fn overlap(a: &str, b: &str) -> bool {
     a.contains(b) || b.contains(a) || joins(a, b) || joins(b, a)
 }
 
+/// Why a named special token of `tokenizer_config.json` that no header key holds is not read.
+const UNUSED: &str = "a name for a token of tokenizer.json that HF adds to no text here; its id is the \
+                      vocabulary's";
+
 /// `tokenizer_config.json`.
 const TOKENIZER_CONFIG: &Fields = &[
     ("added_tokens_decoder", Read),
@@ -433,6 +451,8 @@ const TOKENIZER_CONFIG: &Fields = &[
     ("add_bos_token", Read),
     ("add_eos_token", Read),
     ("chat_template", Read),
+    ("cls_token", Ignore(Type::String, UNUSED)),
+    ("gmask_token", Ignore(Type::String, UNUSED)),
     ("add_prefix_space", Only("[false]")),
     (
         "legacy",
@@ -494,6 +514,17 @@ const TOKENIZER_CONFIG: &Fields = &[
     ),
     // Both build the fast tokenizer from tokenizer.json.
     ("backend", Only(r#"["tokenizers"]"#)),
+    ("fast_tokenizer", Only("[true]")),
+    // No slow tokenizer's files: the folder's vocabulary is tokenizer.json's alone.
+    ("vocab_file", Only("[null]")),
+    ("merges_file", Only("[null]")),
+    (
+        "trust_remote_code",
+        Ignore(
+            Type::Bool,
+            "whether HF may run the folder's own classes; the ids are tokenizer.json's",
+        ),
+    ),
     // The tensors HF's model call takes; the ids are tokenizer.json's either way.
     (
         "model_input_names",
@@ -2424,6 +2455,8 @@ mod tests {
             ["tokenizer_config.json", "", "add_bos_token", false, "yes"],
             ["tokenizer_config.json", "", "add_eos_token", false, 1],
             ["tokenizer_config.json", "", "chat_template", "t", [{"template":"t"}]],
+            ["tokenizer_config.json", "", "cls_token", "[CLS]", 1],
+            ["tokenizer_config.json", "", "gmask_token", "[gMASK]", 1],
             ["tokenizer_config.json", "", "add_prefix_space", false, true],
             ["tokenizer_config.json", "", "legacy", true, "yes"],
             ["tokenizer_config.json", "", "sp_model_kwargs", {}, "none"],
@@ -2438,6 +2471,10 @@ mod tests {
             ["tokenizer_config.json", "", "model_max_length", 262144, "long"],
             ["tokenizer_config.json", "", "auto_map", {"AutoTokenizer":["a.B",null]}, "a.B"],
             ["tokenizer_config.json", "", "backend", "tokenizers", "sentencepiece"],
+            ["tokenizer_config.json", "", "fast_tokenizer", true, false],
+            ["tokenizer_config.json", "", "vocab_file", null, "vocab.json"],
+            ["tokenizer_config.json", "", "merges_file", null, "merges.txt"],
+            ["tokenizer_config.json", "", "trust_remote_code", true, "yes"],
             ["tokenizer_config.json", "", "model_input_names", ["input_ids", "attention_mask"], ["input_ids"]],
             ["tokenizer_config.json", "", "is_local", true, "yes"],
             ["tokenizer_config.json", "", "local_files_only", false, "yes"],

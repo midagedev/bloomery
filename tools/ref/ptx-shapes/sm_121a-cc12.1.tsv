@@ -1010,3 +1010,12 @@ generate_ds41 hc_ident_turn 0 0
 generate_ds41 damp_enter 0 0
 generate_ds41 damp_exit 0 0
 generate_ds41 ring_list_join 0 0
+# PIN(2026-12-26): Ling 3.3's kernels: the indexer's raw append and LayerNorm pool (crates/gpu/src/latent.rs), its roped score (kpool.rs) and the
+# group-limited routers at 512 and 64 experts (route_body.rs): spill 0 and no depot measured by the ptxas 13.3.73 scan at sm_121a (`ptx-scan --no-jit generate_ds41`); jit_local 0 [derived: no local array in the PTX].
+generate_ds41 index_key_raw_append 0 0
+generate_ds41 index_pool_ln_rope 0 0
+generate_ds41 kpool_score_roped 0 0
+generate_ds41 sigmoid_grouped_512_8_router 0 0
+generate_ds41 sigmoid_grouped_512_8_router_pick 0 0
+generate_ds41 sigmoid_grouped_64_8_router 0 0
+generate_ds41 sigmoid_grouped_64_8_router_pick 0 0

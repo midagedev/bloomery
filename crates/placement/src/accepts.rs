@@ -167,6 +167,9 @@ pub fn program_of(arch: Arch) -> Option<Program> {
         Arch::Ergo => Some(Program::ErgoBody),
         Arch::Mistral5 => Some(Program::Mistral5Body),
         Arch::GlmLoop => Some(Program::GlmLoopBody),
+        // No program runs Ling 3.3 yet: a start that opens its file is refused by the coverage
+        // check's one item, never sent down another family's path.
+        Arch::Ling33 => None,
     }
 }
 

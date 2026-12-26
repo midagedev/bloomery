@@ -63,6 +63,7 @@ pub mod conv_res;
 pub mod conv_step;
 pub mod conv_tail;
 pub mod delta;
+pub mod kda_sites;
 pub mod mixer_kda;
 pub mod norm_gate;
 pub mod out_gate;

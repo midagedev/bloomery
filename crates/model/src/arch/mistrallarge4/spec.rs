@@ -173,6 +173,7 @@ fn layer_of(hp: &Hparams, l: usize) -> Result<LayerSpec, PlacementError> {
                 norm: RouterNorm::from_legacy_bool(hp.weights_norm),
                 scale: hp.weights_scale,
                 hash: false,
+                groups: None,
             },
             shared: Some(Shared {
                 ff: spec_u32(

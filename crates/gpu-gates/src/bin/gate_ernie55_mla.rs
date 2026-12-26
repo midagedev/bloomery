@@ -336,6 +336,7 @@ mod gate {
                 shared_width: 1,
                 weights_scale: 1.0,
                 weights_norm: true,
+                groups: None,
             },
             latent: 2048,
             situ: Situ {

@@ -25,6 +25,11 @@
 //! spec's `copy_edit` says, or it would name the source's layers. A config with no layer count of
 //! its own counts the first per-layer array's entries.
 //!
+//! An [`Experts`] cut keeps fewer experts at their whole width: the first `keep` of every `group`
+//! ids, renumbered from 0, and the same rows of the tensors that hold one row an expert (a router,
+//! its bias). The kept ids fall in as many groups as the source's, so a router that picks groups
+//! before experts still has them all.
+//!
 //! The cut knows no model. Which tensors are kept, which are sliced along which axis and in what
 //! block units, and which config fields move are the spec's data (`tools/fixture-cuts/<name>.json`
 //! for a registry row's cut; `tools/mlx-fixture-cuts/<name>.json` for a Metal-only MLX folder, which
@@ -191,6 +196,66 @@ struct PlaneSet {
     members: Vec<Member>,
 }
 
+/// The experts a cut keeps of a layer that stores each under its id: the first `keep` ids of every
+/// `group`, renumbered from 0 in their order.
+#[derive(Debug, Clone)]
+struct Experts {
+    /// What stands before an expert's id inside a layer's tensor name (`mlp.experts.`).
+    base: String,
+    /// The experts the source stores a layer.
+    count: usize,
+    group: usize,
+    keep: usize,
+    /// The tensors of a layer that hold one leading-axis row an expert, by their name inside the layer.
+    rows: Vec<String>,
+    /// The `config.json` field that counts the experts, a dotted path.
+    config: String,
+}
+
+impl Experts {
+    /// The experts the cut keeps a layer.
+    fn kept(&self) -> usize {
+        self.count / self.group * self.keep
+    }
+
+    /// The id the kept expert `id` gets, `None` for a dropped one.
+    fn renumbered(&self, id: usize) -> Option<usize> {
+        let (group, at) = (id / self.group, id % self.group);
+        (at < self.keep).then_some(group * self.keep + at)
+    }
+
+    /// The expert id of the tensor `tail` (its name inside a layer) and the name after the id.
+    fn split<'a>(&self, tail: &'a str) -> Option<(usize, &'a str)> {
+        let (id, rest) = tail.strip_prefix(self.base.as_str())?.split_once('.')?;
+        Some((id.parse().ok()?, rest))
+    }
+
+    /// The kept rows of `src`, which holds one an expert: a run of `keep` rows a group.
+    fn rows_of(&self, src: &Src) -> Result<(Vec<usize>, View), CutError> {
+        if src.shape.first() != Some(&self.count) {
+            return Err(CutError::Planes {
+                base: src.name.clone(),
+                why: format!(
+                    "the spec says it holds a row for each of {} experts, and its shape is {:?}",
+                    self.count, src.shape
+                ),
+            });
+        }
+        let row = src.len / to_u64(self.count);
+        let mut shape = src.shape.clone();
+        shape[0] = self.kept();
+        Ok((
+            shape,
+            View {
+                start: src.start,
+                count: to_u64(self.count / self.group),
+                take: to_u64(self.keep) * row,
+                stride: to_u64(self.group) * row,
+            },
+        ))
+    }
+}
+
 /// What the cut edits of `config.json`, as dotted paths.
 #[derive(Debug, Clone)]
 struct ConfigEdit {
@@ -242,6 +307,8 @@ pub struct Spec {
     copy_edit: Vec<CopyEdit>,
     widths: Vec<Width>,
     planes: Vec<PlaneSet>,
+    /// The experts kept, for a cut that keeps fewer than the source's.
+    experts: Option<Experts>,
     config: ConfigEdit,
     text: String,
 }
@@ -470,6 +537,35 @@ fn parse_planes(f: &mut Fields, widths: &[Width]) -> Result<Vec<PlaneSet>, CutEr
     Ok(planes)
 }
 
+/// The `experts` object, which a spec that keeps every expert leaves out.
+fn parse_experts(f: &mut Fields) -> Result<Option<Experts>, CutError> {
+    if !f.map.contains_key("experts") {
+        return Ok(None);
+    }
+    let mut e = f.object("experts")?;
+    let mut size = |key: &str| {
+        usize::try_from(e.uint(key)?)
+            .map_err(|_| spec_err(format!("experts.{key} does not fit usize")))
+    };
+    let (count, group, keep) = (size("count")?, size("group")?, size("keep")?);
+    let experts = Experts {
+        base: e.string("base")?,
+        count,
+        group,
+        keep,
+        rows: e.strings("rows")?,
+        config: e.string("config")?,
+    };
+    e.finish()?;
+    if keep == 0 || keep > group || group > count || !count.is_multiple_of(group) {
+        return Err(spec_err(format!(
+            "experts keeps {keep} of every {group} of {count}: keep is 1 to group, and count whole \
+             groups"
+        )));
+    }
+    Ok(Some(experts))
+}
+
 fn parse_config(f: &mut Fields, widths: &[Width]) -> Result<ConfigEdit, CutError> {
     let mut c = f.object("config")?;
     let layer_count = match c.map.contains_key("layer_count") {
@@ -544,8 +640,8 @@ fn parse_copy_edit(f: &mut Fields, copy: &[String]) -> Result<Vec<CopyEdit>, Cut
 }
 
 impl Spec {
-    /// The spec the JSON `text` holds. Every key is required and a key it does not know is refused
-    /// by name, so a rule that is misspelled never reads as an absent one.
+    /// The spec the JSON `text` holds. Every key but `experts` is required and a key it does not know
+    /// is refused by name, so a rule that is misspelled never reads as an absent one.
     pub fn parse(text: &str) -> Result<Spec, CutError> {
         let v: Value =
             serde_json::from_str(text).map_err(|e| spec_err(format!("not JSON: {e}")))?;
@@ -565,6 +661,7 @@ impl Spec {
         let copy_edit = parse_copy_edit(&mut f, &copy)?;
         let widths = parse_widths(&mut f)?;
         let planes = parse_planes(&mut f, &widths)?;
+        let experts = parse_experts(&mut f)?;
         let config = parse_config(&mut f, &widths)?;
         f.finish()?;
         Ok(Spec {
@@ -583,6 +680,7 @@ impl Spec {
             copy_edit,
             widths,
             planes,
+            experts,
             config,
             text: serde_json::to_string(&v).expect("a parsed JSON value serializes"),
         })
@@ -610,6 +708,11 @@ impl Spec {
         );
         for w in &self.widths {
             put(&w.name, w.keep.to_string());
+        }
+        if let Some(e) = &self.experts {
+            // `kept/of`: the identity's line takes no whitespace (`refset::fixture`).
+            put("experts", format!("{}/{}", e.kept(), e.count));
+            put("experts_kept", format!("{}/{}", e.keep, e.group));
         }
         m
     }
@@ -1045,6 +1148,7 @@ struct Fates {
     dropped_bytes: u64,
 }
 
+<<<<<<< HEAD
 /// The folder of `spec` has `tensors` tensors and `bytes` bytes of data by `what`, which the spec
 /// expects to be `want`.
 fn identity(
@@ -1091,6 +1195,27 @@ fn fate(
             });
         }
     })
+=======
+/// The name inside its layer the cut gives `t`, stored there as `tail`: an expert's under its new id,
+/// every other tensor's as it is; `None` for an expert the cut drops. An id past the spec's count is
+/// refused.
+fn kept_name(spec: &Spec, t: &Src, tail: &str) -> Result<Option<String>, CutError> {
+    let Some((e, (id, rest))) = spec
+        .experts
+        .as_ref()
+        .and_then(|e| Some((e, e.split(tail)?)))
+    else {
+        return Ok(Some(tail.to_string()));
+    };
+    if id >= e.count {
+        return Err(CutError::Planes {
+            base: t.name.clone(),
+            why: format!("the spec says the source holds {} experts a layer", e.count),
+        });
+    }
+    Ok(e.renumbered(id)
+        .map(|new| format!("{}{new}.{rest}", e.base)))
+>>>>>>> origin/main
 }
 
 /// Every tensor of `src` kept, dropped or refused by name; every kept name and layer must exist.
@@ -1102,7 +1227,25 @@ fn classify(spec: &Spec, src: &[Src]) -> Result<Fates, CutError> {
         dropped_bytes: 0,
     };
     for t in src {
+<<<<<<< HEAD
         let fate = fate(spec, &renumber, &t.name)?;
+=======
+        let fate = match layered(&spec.layer_prefix, &t.name) {
+            Some((id, tail)) => match (renumber.get(&id), kept_name(spec, t, tail)?) {
+                (Some(&new), Some(tail)) => {
+                    Some((1 + new, format!("{}{new}.{tail}", spec.layer_prefix)))
+                }
+                _ => None,
+            },
+            None if spec.keep.contains(&t.name) => Some((0, t.name.clone())),
+            None if spec.drop.iter().any(|p| t.name.starts_with(p.as_str())) => None,
+            None => {
+                return Err(CutError::Unclaimed {
+                    name: t.name.clone(),
+                });
+            }
+        };
+>>>>>>> origin/main
         if fate.is_none() {
             fates.dropped_tensors += 1;
             fates.dropped_bytes += t.len;
@@ -1258,9 +1401,21 @@ fn plan(spec: &Spec, src: &[Src], shard_bytes: u64) -> Result<Plan, CutError> {
     let mut sliced = slice_planes(spec, &kept)?;
     let mut tensors = Vec::with_capacity(kept.len());
     for (k, (t, fate)) in kept.iter().zip(fates.kept.iter().flatten()).enumerate() {
-        let (shape, view) = sliced
-            .remove(&k)
-            .unwrap_or_else(|| (t.shape.clone(), View::whole(t.start, t.len)));
+        let by_expert = spec.experts.as_ref().filter(|e| {
+            layered(&spec.layer_prefix, &t.name)
+                .is_some_and(|(_, tail)| e.rows.iter().any(|r| r == tail))
+        });
+        let (shape, view) = match (sliced.remove(&k), by_expert) {
+            (Some(_), Some(_)) => {
+                return Err(CutError::Planes {
+                    base: t.name.clone(),
+                    why: "a plane set and experts.rows both cut it".to_string(),
+                });
+            }
+            (Some(cut), None) => cut,
+            (None, Some(e)) => e.rows_of(t)?,
+            (None, None) => (t.shape.clone(), View::whole(t.start, t.len)),
+        };
         tensors.push((
             fate.0,
             Planned {
@@ -1520,6 +1675,16 @@ fn edit_config(spec: &Spec, text: &str) -> Result<String, CutError> {
     }
     for (path, w) in &edit.widths {
         *at_path(&mut root, path)? = number(spec.widths[*w].keep);
+    }
+    if let Some(e) = &spec.experts {
+        let field = at_path(&mut root, &e.config)?;
+        if field.as_u64() != Some(to_u64(e.count)) {
+            return Err(CutError::Config(format!(
+                "{} is {field}, and the spec says the source holds {} experts a layer",
+                e.config, e.count
+            )));
+        }
+        *field = number(to_u64(e.kept()));
     }
     for path in &edit.per_layer {
         let arr = at_path(&mut root, path)?
@@ -5242,6 +5407,116 @@ pub(crate) mod tests {
             serde_json::from_str(&fs::read_to_string(out.join(CONFIG)).unwrap()).unwrap();
         assert_eq!(have["n_experts"], json!(2));
         verify(&out, Some(&src), Shards::All, &mut |_| {}).expect("the cut verifies");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An `experts` cut of a layer that stores each of its 8 experts under an id: the first 2 of
+    /// every 4 stay under the ids 0 to 3, each tensor's bytes whole, the router keeps their rows and
+    /// the bias their entries (two runs of the source), and the config counts 4. Refused by name: a
+    /// router whose rows are not the experts, an id past the count, a config of another count, and
+    /// a spec that keeps more of a group than it holds. The cut verifies against its source.
+    #[test]
+    fn an_experts_cut_keeps_the_first_of_every_group_and_their_router_rows() {
+        let root = temp_dir("experts");
+        let build = |routed: usize, last: usize| {
+            let mut t = vec![tensor("m.embed.weight", "BF16", &[4, 6])];
+            t.push(tensor("m.layers.0.mlp.gate.weight", "BF16", &[routed, 6]));
+            t.push(tensor("m.layers.0.mlp.gate.bias", "F32", &[8]));
+            for x in (0..7).chain([last]) {
+                let name = format!("m.layers.0.mlp.experts.{x}.up.weight");
+                t.push(tensor(&name, "U8", &[3, 6]));
+            }
+            t
+        };
+        let write = |dir: &str, tensors: &[T], count: usize| {
+            let dir = root.join(dir);
+            fs::create_dir(&dir).unwrap();
+            let parts: Vec<(&str, &str, &[usize], &[u8])> = tensors
+                .iter()
+                .map(|t| (t.name.as_str(), t.dtype, &t.shape[..], &t.data[..]))
+                .collect();
+            let shard = "model-00001-of-00001.safetensors";
+            fs::write(dir.join(shard), safetensors::write(&parts)).unwrap();
+            let map: Map<String, Value> = tensors
+                .iter()
+                .map(|t| (t.name.clone(), json!(shard)))
+                .collect();
+            let index = json!({"metadata": {"total_size": 0}, "weight_map": map});
+            fs::write(dir.join(Folder::INDEX), index.to_string()).unwrap();
+            let config = json!({"num_hidden_layers": 1, "n_experts": count});
+            fs::write(dir.join(CONFIG), config.to_string()).unwrap();
+            dir
+        };
+        let spec = |tensors: &[T], keep: usize| {
+            Spec::parse(
+                &json!({
+                    "name": "experts", "arch": "experts", "source": "toy/Experts", "rev": "r1",
+                    "expect": {"tensors": tensors.len(),
+                               "data_bytes": tensors.iter().map(|t| t.data.len()).sum::<usize>()},
+                    "layers": [0], "layer_prefix": "m.layers.",
+                    "keep": ["m.embed.weight"], "drop": [], "copy": [],
+                    "widths": {}, "planes": [],
+                    "experts": {"base": "mlp.experts.", "count": 8, "group": 4, "keep": keep,
+                                "rows": ["mlp.gate.weight", "mlp.gate.bias"],
+                                "config": "n_experts"},
+                    "config": {"layer_count": "num_hidden_layers", "widths": {},
+                               "per_layer": [], "layer_names": []},
+                })
+                .to_string(),
+            )
+        };
+        let good = build(8, 7);
+        let src = write("src", &good, 8);
+        let out = root.join("out");
+        let run = |src: &Path, tensors: &[T], out: &Path| {
+            let spec = spec(tensors, 2).unwrap();
+            cut(src, out, &spec, &opts(DEFAULT_SHARD_BYTES), &mut quiet)
+        };
+        let made = run(&src, &good, &out).unwrap();
+        assert_eq!((made.tensors, made.dropped_tensors), (3 + 4, 4));
+        let folder = open(&out);
+        for (new, old) in [(0, 0), (1, 1), (2, 4), (3, 5)] {
+            let have = folder
+                .raw(&format!("m.layers.0.mlp.experts.{new}.up.weight"))
+                .unwrap();
+            assert!(have.bytes == good[3 + old].data, "expert {new} is {old}");
+        }
+        for (name, at, row) in [("gate.weight", 1, 12), ("gate.bias", 2, 4)] {
+            let have = folder.raw(&format!("m.layers.0.mlp.{name}")).unwrap();
+            assert_eq!(have.shape[0], 4, "{name}");
+            let d = &good[at].data;
+            let want = [&d[..2 * row], &d[4 * row..6 * row]].concat();
+            assert!(have.bytes == want, "{name}: rows 0, 1, 4 and 5");
+        }
+        let config: Value =
+            serde_json::from_str(&fs::read_to_string(out.join(CONFIG)).unwrap()).unwrap();
+        assert_eq!(config["n_experts"], json!(4));
+        verify(&out, Some(&src), &mut |_| {}).expect("the cut verifies");
+        let stated = refset::fixture::folder_values(&out).expect("the identity is a line's");
+        for (key, want) in [("experts", "4/8"), ("experts_kept", "2/4")] {
+            let key = format!("{KEY_PREFIX}{key}");
+            let have = stated.iter().find(|(k, _)| *k == key).map(|(_, v)| v);
+            assert!(
+                matches!(have, Some(gguf::Value::String(v)) if v == want),
+                "{key}: {have:?}"
+            );
+        }
+
+        let refused = |dir: &str, tensors: &[T], count: usize| {
+            let src = write(dir, tensors, count);
+            let out = root.join(format!("{dir}-out"));
+            let why = run(&src, tensors, &out).unwrap_err().to_string();
+            assert!(!out.exists(), "{dir}: {why}");
+            why
+        };
+        let why = refused("rows", &build(7, 7), 8);
+        assert!(why.contains("a row for each of 8 experts"), "{why}");
+        let why = refused("id", &build(8, 9), 8);
+        assert!(why.contains("mlp.experts.9.up.weight"), "{why}");
+        let why = refused("count", &good, 16);
+        assert!(why.contains("n_experts is 16"), "{why}");
+        let why = spec(&good, 5).unwrap_err().to_string();
+        assert!(why.contains("experts keeps 5 of every 4 of 8"), "{why}");
         fs::remove_dir_all(&root).unwrap();
     }
 

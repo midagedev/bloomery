@@ -321,6 +321,7 @@ fn the_exaone_header_reads_layer_by_layer() {
                         norm: RouterNorm::SelectedSum,
                         scale: 2.5,
                         hash: false,
+                        groups: None,
                     },
                     "layer {l}"
                 );

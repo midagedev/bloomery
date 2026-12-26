@@ -2074,6 +2074,22 @@ pub(crate) struct SelectSeqsArgs<'a> {
     pub(crate) scratch: &'a mut QsaScratch,
 }
 
+/// [`QsaKernels::enqueue_topk`]'s arguments: the `m` rows' live counts,
+/// their scores (`[m][pools_for(ctx)]`, a [`scored`] row's first `count / 4`
+/// written by its score pass), the cache height, the pools kept, the lists'
+/// width (at least [`list_width`]`(kept)`), and where the lists
+/// (`[m][width]`) and their lengths (`[m]`) land.
+pub struct TopkArgs<'a> {
+    pub n_keys: &'a DeviceBuffer<u32>,
+    pub scores: &'a DeviceBuffer<f32>,
+    pub ctx: usize,
+    pub kept: usize,
+    pub width: usize,
+    pub m: usize,
+    pub list: &'a mut DeviceBuffer<u32>,
+    pub n_sel: &'a mut DeviceBuffer<u32>,
+}
+
 /// [`QsaKernels::enqueue_topk_high`]'s arguments: the `m` rows' live counts,
 /// their scores (`[m][pools_for(ctx)]`, a scored row's first `count / 4`
 /// written by its score pass), the cache height, the pools kept, and where
@@ -2512,6 +2528,54 @@ impl QsaKernels {
             rows,
             &mut s.list,
             &mut s.n_sel,
+        )?;
+        Ok(())
+    }
+
+    /// Enqueue the top-k pass over scores another pass wrote
+    /// ([`qsa_kernels::qsa_topk`], the lower pools of a tie): `m` blocks of
+    /// 512, each row's list and its length, 0 for a count the score pass
+    /// refused. Refused by name: no row, `kept` or `ctx` zero, a width under
+    /// [`list_width`]`(kept)`, scores, lists or lengths shorter than `m` rows
+    /// need. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_topk(&self, stream: &CudaStream, a: TopkArgs<'_>) -> Result<(), GpuError> {
+        let what = "qsa::enqueue_topk";
+        let pools = pools_for(a.ctx);
+        if a.m == 0 || a.kept == 0 || a.ctx == 0 || a.width < list_width(a.kept) {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "need m, kept and ctx >= 1 and lists of at least 4·kept + 3 entries, got m={} \
+                     kept={} ctx={} width={}",
+                    a.m, a.kept, a.ctx, a.width
+                ),
+            ));
+        }
+        crate::short(
+            what,
+            &[
+                ("n_keys", a.n_keys.len(), a.m),
+                ("scores", a.scores.len(), a.m * pools),
+                ("list", a.list.len(), a.m * a.width),
+                ("n_sel", a.n_sel.len(), a.m),
+            ],
+        )?;
+        let m = launch_u32(what, "m", a.m)?;
+        let prep = self
+            .module
+            .prepare_qsa_topk(LaunchConfig1D::new(m, TOPK_THREADS, 0))?;
+        self.module.qsa_topk(
+            stream,
+            &prep,
+            a.n_keys,
+            a.scores,
+            launch_u32(what, "ctx", a.ctx)?,
+            launch_u32(what, "pools", pools)?,
+            launch_u32(what, "kept", a.kept)?,
+            launch_u32(what, "width", a.width)?,
+            m,
+            a.list,
+            a.n_sel,
         )?;
         Ok(())
     }

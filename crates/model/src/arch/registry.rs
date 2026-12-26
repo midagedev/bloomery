@@ -18,9 +18,9 @@ use super::draft::Rule;
 use super::{
     Arch, DEEPSEEK4, GEMMA_EMBEDDING, GEMMA_EMBEDDING2, GLM5_NEXT_LLAMA_CPP, INKLING2_LOOP,
     QWEN35_BODY, Read, deepseek41, draft, ergo, ernie55, flint, gemma_embedding, gemma_embedding2,
-    glimmer, glm_loop, glm5next, hy4, inkling2, kimi_k3, lfm3, llama, mimo2, minimaxm3, mistral5,
-    mistrallarge4, musespark, nemotron_decision, nemotron_h, nemotron_h_moe, qwen3moe, qwen35moe,
-    raon1, solar2,
+    glimmer, glm_loop, glm5next, hy4, inkling2, kimi_k3, lfm3, ling33, llama, mimo2, minimaxm3,
+    mistral5, mistrallarge4, musespark, nemotron_decision, nemotron_h, nemotron_h_moe, qwen3moe,
+    qwen35moe, raon1, solar2,
 };
 use crate::placement::PlacementError;
 
@@ -568,6 +568,17 @@ pub static ROWS: &[ArchRow] = &[
         coverage: Some(glm_loop::spec::AVAILABLE),
         fixture: Some(Fixture::Cut(CutRow { family: "glm54" })),
     },
+    ArchRow {
+        // Ling 3.3: its fixture is a checkpoint cut (`tools/fixture-cuts/ling33.json`: a dense and
+        // a routed layer of each mixer, clamped and not, at 8 experts of each group), and
+        // `ling33::fixture` states what the cut reads as.
+        arch: Some(Arch::Ling33),
+        names: &[gguf::arch::bailingmoe3::ARCH],
+        read: Some(ling33::spec::read),
+        draft: None,
+        coverage: None,
+        fixture: Some(Fixture::Cut(CutRow { family: "ling33" })),
+    },
 ];
 
 /// Every profile's cut fixture, in table order.
@@ -800,6 +811,7 @@ mod tests {
             "ergo" => ergo::spec::read,
             "muse-glimmer" => glimmer::spec::read,
             "glm_loop" | "glm-loop" => glm_loop::spec::read,
+            "bailingmoe3" => ling33::spec::read,
             other => panic!("{other}: no reader is named for it"),
         }
     }
@@ -855,6 +867,7 @@ mod tests {
             Arch::MuseGlimmer,
             Arch::Mistral5,
             Arch::GlmLoop,
+            Arch::Ling33,
         ] {
             let rows = ROWS.iter().filter(|r| r.arch == Some(arch)).count();
             assert_eq!(rows, 1, "{arch:?} is in {rows} rows");
@@ -913,6 +926,8 @@ mod tests {
         // (tools/fixture-cuts/glimmer-nvfp4.json, family `glimmer-nvfp4` in tools/fixture-dirs.tsv).
         // PIN(2026-12-24): "glm_loop" joins them with its rules file (tools/fixture-cuts/glm54.json,
         // family `glm54` in tools/fixture-dirs.tsv); the five before it are unchanged.
+        // PIN(2026-12-26): "bailingmoe3" joins them with its rules file (tools/fixture-cuts/ling33.json,
+        // family `ling33` in tools/fixture-dirs.tsv); the six before it are unchanged.
         assert_eq!(
             archs_of(false),
             [
@@ -921,7 +936,8 @@ mod tests {
                 "ernie5_5",
                 "ergo",
                 "muse-glimmer",
-                "glm_loop"
+                "glm_loop",
+                "bailingmoe3"
             ]
         );
     }

@@ -46,9 +46,26 @@
 //!   gain and the NORM turn of its last [`ROT`] values at the pool's first
 //!   position, rounded to f16 into the pool plane.
 //!
+//! The last two serve a k-pool selector that pools raw projections and norms
+//! the pooled key alone (Ling 3.3's `BailingCSAIndexer`):
+//! - [`LatentKernels::enqueue_index_key_raw_append`]: the token's
+//!   [`INDEX_HEAD`]-value key and gate projections as they come, `[key;
+//!   gate]` rounded to f16 into the same ring of index rows;
+//! - [`LatentKernels::enqueue_index_pool_ln_rope`]: the pool key of every
+//!   pool a token completes as `enqueue_index_pool_norm_rope` forms it, with
+//!   the biased LayerNorm of `enqueue_index_key_append` in the RMS norm's
+//!   place.
+//!
+//! Both turn the *last* [`ROT`] values of a key. A file whose rope leads the
+//! head has those values moved behind the others at load
+//! ([`model::arch::ling33::rows`]) in every tensor a key or a query head's
+//! channels index; the pool, the norm and the scores' dot treat the channels
+//! alike, so nothing else changes.
+//!
 //! Numeric contract (the host rules [`latent_append_host`],
 //! [`index_key_append_host`], [`index_pool_host`],
-//! [`index_key_rms_append_host`] and [`index_pool_norm_rope_host`] are these
+//! [`index_key_rms_append_host`], [`index_pool_norm_rope_host`],
+//! [`index_key_raw_append_host`] and [`index_pool_ln_rope_host`] are these
 //! lists, op for op). Latent, one block
 //! of [`BLOCK`] threads per token, thread `t` owning values `t + 128·i`:
 //! - each value squared in f32, thread `t`'s four squares added in f64 in
@@ -90,6 +107,12 @@
 //! by `rope_table::rope_pair_rn` with table pairs `2l − 32` and `2l − 31` of
 //! row `4j`; then rounded to f16 once.
 //!
+//! LayerNorm pool, the same lanes: the pool's value per channel, then the
+//! index key's LayerNorm over it (lane `l`'s four values added in f64 in
+//! order, the lanes by the xor butterfly; the mean, the deviations, the
+//! variance and the scale as above; `((x − mean) · scale) · w + b`, each op
+//! rounded), then the same turn and the same f16 rounding.
+//!
 //! This is ik's CPU order (`fused_rms_norm`, `norm`, then `mul` and `add`)
 //! but for the f64 sums, which ik adds serially: two f64 sums of the same
 //! f32 terms differ far below one f32 ulp of the mean, so the rounded mean
@@ -108,7 +131,7 @@
 //! positions (the caller's contract), so no two blocks write one row. A pool
 //! key that is not finite raises [`FaultSite::PoolSelect`] with the key
 //! written as computed; a count past the cache's rows raises
-//! [`FaultSite::CachePos`] and writes nothing. The forced-tail entries bound
+//! [`FaultSite::CachePos`] and writes nothing. The ring's entries bound
 //! a position and a count by the context, not by the ring's rows: a
 //! position at or past `ctx` and a count past it raise `CachePos` and write
 //! nothing, and the ring's slot is the position's remainder, so the tokens
@@ -175,6 +198,172 @@ pub fn warp_sum_f64(v: f64) -> f64 {
     acc += warp::shuffle_xor_f64(acc, 2);
     acc += warp::shuffle_xor_f64(acc, 1);
     acc
+}
+
+/// The ring pools' one body ([`latent_kernels::index_pool_norm_rope`] with
+/// `rms`, [`latent_kernels::index_pool_ln_rope`] with `layer` and a bias): the
+/// pool of each completing token's four rows, the norm with its gain (and
+/// bias), the tail's turn and the f16 row. The arguments are the entry's; its
+/// launch contract is what the body's reads and writes stand on. A macro and
+/// not a function: each entry compiles to the PTX of the body written out in
+/// it.
+macro_rules! pool_rope {
+    // What a channel's pooled value adds to the norm's mean.
+    (@term rms, $v:expr) => {
+        f64::from(mul_rn_f32($v, $v))
+    };
+    (@term layer, $v:expr) => {
+        f64::from($v)
+    };
+    // The norm's scale from that mean; the LayerNorm centres `pv` first.
+    (@scale rms, $mean:ident, $pv:ident, $eps:ident) => {
+        rms_scale_of_mean($mean, $eps)
+    };
+    (@scale layer, $mean:ident, $pv:ident, $eps:ident) => {{
+        let mut sq = 0.0f64;
+        let mut d = 0usize;
+        while d < PER_LANE {
+            thread::__unroll_config::<0>();
+            $pv[d] -= $mean;
+            sq += f64::from(mul_rn_f32($pv[d], $pv[d]));
+            d += 1;
+        }
+        let var = (warp_sum_f64(sq) / INDEX_HEAD as f64) as f32;
+        if var.is_finite() {
+            1.0 / (var + $eps).sqrt()
+        } else {
+            f32::NAN
+        }
+    }};
+    (
+        $norm:ident($gain:ident $(, $bias:ident)?), $cache:ident, $ape:ident, $table:ident,
+        $n_keys:ident, $eps:ident, $ring:ident, $ctx:ident, $m:ident, $fault:ident, $pooled:ident
+    ) => {
+        let tid = thread::threadIdx_x() as usize;
+        let t = thread::blockIdx_x() as usize * 4 + tid / 32;
+        if t >= $m as usize {
+            return; // warp-uniform
+        }
+        let lane = tid % 32;
+        // SAFETY: t < m <= n_keys.len() by the launch contract.
+        let c = unsafe { *$n_keys.get_unchecked(t) };
+        if c > $ctx {
+            if lane == 0 {
+                $fault.raise(FaultSite::CachePos);
+            }
+            return; // warp-uniform: c is the token's
+        }
+        if c == 0 || !c.is_multiple_of(POOL as u32) {
+            return; // warp-uniform
+        }
+        let j = (c / POOL as u32 - 1) as usize;
+        let rows = $ring as usize;
+        let mut slot = [0usize; POOL];
+        let mut i = 0usize;
+        while i < POOL {
+            thread::__unroll_config::<0>();
+            slot[i] = (POOL * j + i) % rows;
+            i += 1;
+        }
+        // ---- the pool, per channel, as `index_pool` forms it.
+        let mut pv = [0.0f32; PER_LANE];
+        let mut acc = 0.0f64;
+        let mut d = 0usize;
+        while d < PER_LANE {
+            thread::__unroll_config::<0>();
+            let at = PER_LANE * lane + d;
+            let mut k = [0.0f32; POOL];
+            let mut z = [0.0f32; POOL];
+            let mut i = 0usize;
+            while i < POOL {
+                thread::__unroll_config::<0>();
+                // SAFETY: slot[i] < ring, so both reads are inside
+                // ring·INDEX_ROW <= cache.len(); at < INDEX_HEAD and i < POOL
+                // keep the ape read inside its POOL·INDEX_HEAD values (launch
+                // contract).
+                let (kb, gb, a) = unsafe {
+                    (
+                        *$cache.get_unchecked(slot[i] * INDEX_ROW + at),
+                        *$cache.get_unchecked(slot[i] * INDEX_ROW + INDEX_HEAD + at),
+                        *$ape.get_unchecked(i * INDEX_HEAD + at),
+                    )
+                };
+                k[i] = half_bits_to_f32(kb);
+                z[i] = add_rn_f32(half_bits_to_f32(gb), a);
+                i += 1;
+            }
+            let mx = z[0].max(z[1]).max(z[2]).max(z[3]);
+            let e = [
+                expf_ik(z[0] - mx),
+                expf_ik(z[1] - mx),
+                expf_ik(z[2] - mx),
+                expf_ik(z[3] - mx),
+            ];
+            let inv = 1.0 / add_rn_f32(add_rn_f32(add_rn_f32(e[0], e[1]), e[2]), e[3]);
+            pv[d] = add_rn_f32(
+                add_rn_f32(
+                    add_rn_f32(
+                        mul_rn_f32(mul_rn_f32(e[0], inv), k[0]),
+                        mul_rn_f32(mul_rn_f32(e[1], inv), k[1]),
+                    ),
+                    mul_rn_f32(mul_rn_f32(e[2], inv), k[2]),
+                ),
+                mul_rn_f32(mul_rn_f32(e[3], inv), k[3]),
+            );
+            acc += pool_rope!(@term $norm, pv[d]);
+            d += 1;
+        }
+        // ---- the norm, then the turn of the tail at the pool's first
+        // position.
+        let mean = (warp_sum_f64(acc) / INDEX_HEAD as f64) as f32;
+        let scale = pool_rope!(@scale $norm, mean, pv, $eps);
+        let mut y = [0.0f32; PER_LANE];
+        let mut d = 0usize;
+        while d < PER_LANE {
+            thread::__unroll_config::<0>();
+            // SAFETY: 4·lane + d < INDEX_HEAD <= gain.len() (launch contract).
+            let gv = unsafe { *$gain.get_unchecked(PER_LANE * lane + d) };
+            y[d] = mul_rn_f32(mul_rn_f32(pv[d], scale), gv);
+            $(
+                // SAFETY: as the gain's, for the bias's INDEX_HEAD values.
+                y[d] = add_rn_f32(y[d], unsafe { *$bias.get_unchecked(PER_LANE * lane + d) });
+            )?
+            d += 1;
+        }
+        let v = PER_LANE * lane;
+        if v >= INDEX_HEAD - ROT {
+            let at = POOL * j * ROT + v - (INDEX_HEAD - ROT);
+            // SAFETY: 4j < c <= ctx and v − 64 + 3 < ROT put the four words
+            // inside row 4j of the table, below ctx·ROT <= table.len()
+            // (launch contract).
+            let cs = unsafe {
+                [
+                    *$table.get_unchecked(at),
+                    *$table.get_unchecked(at + 1),
+                    *$table.get_unchecked(at + 2),
+                    *$table.get_unchecked(at + 3),
+                ]
+            };
+            let (a0, a1) = rope_pair_rn(y[0], y[1], cs[0], cs[1]);
+            let (a2, a3) = rope_pair_rn(y[2], y[3], cs[2], cs[3]);
+            y = [a0, a1, a2, a3];
+        }
+        let mut ok = true;
+        let mut d = 0usize;
+        while d < PER_LANE {
+            thread::__unroll_config::<0>();
+            let h = f32_to_f16_bits(y[d]);
+            ok &= f16_finite(h);
+            // SAFETY: j < c/4 <= ctx/4 <= pools, so j·INDEX_HEAD + v + d <
+            // pools·INDEX_HEAD <= pooled.len() (launch contract); the counts
+            // of one launch are distinct, so one lane writes each value.
+            unsafe { *$pooled.get_unchecked_mut(j * INDEX_HEAD + v + d) = h };
+            d += 1;
+        }
+        if !ok {
+            $fault.raise(FaultSite::PoolSelect);
+        }
+    };
 }
 
 #[cuda_module]
@@ -971,126 +1160,142 @@ mod latent_kernels {
         mut pooled: DisjointSlice<u16>,
     ) {
         let _ = pools;
-        let tid = thread::threadIdx_x() as usize;
-        let t = thread::blockIdx_x() as usize * 4 + tid / 32;
+        pool_rope!(
+            rms(gain),
+            cache,
+            ape,
+            table,
+            n_keys,
+            eps,
+            ring,
+            ctx,
+            m,
+            fault,
+            pooled
+        );
+    }
+
+    /// The raw index rows of `m` tokens (module doc), one block of 256 per
+    /// token: thread `i` of the block narrows value `i` of `[key; gate]`
+    /// (column `k_off + i` of token `t`'s row of `x`, `[m][stride]`, or
+    /// `g_off + i − 128`) to f16 into slot `pos[t] mod ring` of `cache`
+    /// (`ring` rows of [`INDEX_ROW`]). A position at or past `ctx` raises
+    /// `CachePos` and the token writes nothing.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            ring >= 1,
+            x.len() >= m * stride,
+            pos.len() >= m,
+            cache.len() >= ring * 256
+        )
+    )]
+    pub fn index_key_raw_append(
+        x: &[f32],
+        pos: &[u32],
+        stride: u32,
+        k_off: u32,
+        g_off: u32,
+        ring: u32,
+        ctx: u32,
+        m: u32,
+        fault: FaultSink,
+        mut cache: DisjointSlice<u16>,
+    ) {
+        let i = thread::threadIdx_x() as usize;
+        let t = thread::blockIdx_x() as usize;
         if t >= m as usize {
-            return; // warp-uniform
+            return; // block-uniform
         }
-        let lane = tid % 32;
-        // SAFETY: t < m <= n_keys.len() by the launch contract.
-        let c = unsafe { *n_keys.get_unchecked(t) };
-        if c > ctx {
-            if lane == 0 {
+        // SAFETY: t < m <= pos.len() by the launch contract.
+        let p = unsafe { *pos.get_unchecked(t) };
+        if p >= ctx {
+            if i == 0 {
                 fault.raise(FaultSite::CachePos);
             }
-            return; // warp-uniform: c is the token's
+            return; // block-uniform: p is the token's
         }
-        if c == 0 || !c.is_multiple_of(POOL as u32) {
-            return; // warp-uniform
+        let from = if i < INDEX_HEAD {
+            k_off as usize + i
+        } else {
+            g_off as usize + i - INDEX_HEAD
+        };
+        // SAFETY: k_off + INDEX_HEAD and g_off + INDEX_HEAD <= stride
+        // (host-checked), so the read is inside token t's row of m·stride <=
+        // x.len() values (launch contract).
+        let h = f32_to_f16_bits(unsafe { *x.get_unchecked(t * stride as usize + from) });
+        let slot = (p % ring) as usize;
+        // SAFETY: slot < ring and i < INDEX_ROW, so the index is below
+        // ring·INDEX_ROW <= cache.len() (launch contract); one thread per
+        // value of the row, and the tokens of one launch hold slots no two
+        // share (the caller's contract).
+        unsafe { *cache.get_unchecked_mut(slot * INDEX_ROW + i) = h };
+        if !f16_finite(h) {
+            fault.raise(FaultSite::CacheValue);
         }
-        let j = (c / POOL as u32 - 1) as usize;
-        let ring = ring as usize;
-        let mut slot = [0usize; POOL];
-        let mut i = 0usize;
-        #[unroll]
-        while i < POOL {
-            slot[i] = (POOL * j + i) % ring;
-            i += 1;
-        }
-        // ---- the pool, per channel, as `index_pool` forms it.
-        let mut pv = [0.0f32; PER_LANE];
-        let mut sq = 0.0f64;
-        let mut d = 0usize;
-        #[unroll]
-        while d < PER_LANE {
-            let at = PER_LANE * lane + d;
-            let mut k = [0.0f32; POOL];
-            let mut z = [0.0f32; POOL];
-            let mut i = 0usize;
-            #[unroll]
-            while i < POOL {
-                // SAFETY: slot[i] < ring, so both reads are inside
-                // ring·INDEX_ROW <= cache.len(); at < INDEX_HEAD and i < POOL
-                // keep the ape read inside its POOL·INDEX_HEAD values (launch
-                // contract).
-                let (kb, gb, a) = unsafe {
-                    (
-                        *cache.get_unchecked(slot[i] * INDEX_ROW + at),
-                        *cache.get_unchecked(slot[i] * INDEX_ROW + INDEX_HEAD + at),
-                        *ape.get_unchecked(i * INDEX_HEAD + at),
-                    )
-                };
-                k[i] = half_bits_to_f32(kb);
-                z[i] = add_rn_f32(half_bits_to_f32(gb), a);
-                i += 1;
-            }
-            let mx = z[0].max(z[1]).max(z[2]).max(z[3]);
-            let e = [
-                expf_ik(z[0] - mx),
-                expf_ik(z[1] - mx),
-                expf_ik(z[2] - mx),
-                expf_ik(z[3] - mx),
-            ];
-            let inv = 1.0 / add_rn_f32(add_rn_f32(add_rn_f32(e[0], e[1]), e[2]), e[3]);
-            pv[d] = add_rn_f32(
-                add_rn_f32(
-                    add_rn_f32(
-                        mul_rn_f32(mul_rn_f32(e[0], inv), k[0]),
-                        mul_rn_f32(mul_rn_f32(e[1], inv), k[1]),
-                    ),
-                    mul_rn_f32(mul_rn_f32(e[2], inv), k[2]),
-                ),
-                mul_rn_f32(mul_rn_f32(e[3], inv), k[3]),
-            );
-            sq += f64::from(mul_rn_f32(pv[d], pv[d]));
-            d += 1;
-        }
-        // ---- the norm, then the turn of the tail at the pool's first
-        // position.
-        let mean = (warp_sum_f64(sq) / INDEX_HEAD as f64) as f32;
-        let scale = rms_scale_of_mean(mean, eps);
-        let mut y = [0.0f32; PER_LANE];
-        let mut d = 0usize;
-        #[unroll]
-        while d < PER_LANE {
-            // SAFETY: 4·lane + d < INDEX_HEAD <= gain.len() (launch contract).
-            let gv = unsafe { *gain.get_unchecked(PER_LANE * lane + d) };
-            y[d] = mul_rn_f32(mul_rn_f32(pv[d], scale), gv);
-            d += 1;
-        }
-        let v = PER_LANE * lane;
-        if v >= INDEX_HEAD - ROT {
-            let at = POOL * j * ROT + v - (INDEX_HEAD - ROT);
-            // SAFETY: 4j < c <= ctx and v − 64 + 3 < ROT put the four words
-            // inside row 4j of the table, below ctx·ROT <= table.len()
-            // (launch contract).
-            let cs = unsafe {
-                [
-                    *table.get_unchecked(at),
-                    *table.get_unchecked(at + 1),
-                    *table.get_unchecked(at + 2),
-                    *table.get_unchecked(at + 3),
-                ]
-            };
-            let (a0, a1) = rope_pair_rn(y[0], y[1], cs[0], cs[1]);
-            let (a2, a3) = rope_pair_rn(y[2], y[3], cs[2], cs[3]);
-            y = [a0, a1, a2, a3];
-        }
-        let mut ok = true;
-        let mut d = 0usize;
-        #[unroll]
-        while d < PER_LANE {
-            let h = f32_to_f16_bits(y[d]);
-            ok &= f16_finite(h);
-            // SAFETY: j < c/4 <= ctx/4 <= pools, so j·INDEX_HEAD + v + d <
-            // pools·INDEX_HEAD <= pooled.len() (launch contract); the counts
-            // of one launch are distinct, so one lane writes each value.
-            unsafe { *pooled.get_unchecked_mut(j * INDEX_HEAD + v + d) = h };
-            d += 1;
-        }
-        if !ok {
-            fault.raise(FaultSite::PoolSelect);
-        }
+    }
+
+    /// The pool keys of `m` tokens whose pooled key takes a LayerNorm with a
+    /// weight and a bias (module doc): [`index_pool_norm_rope`]'s pools,
+    /// slots, lanes, turn and refusals, with `w` and `b` ([`INDEX_HEAD`]
+    /// values each) in the gain's place.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        requires = (
+            ring >= 1,
+            cache.len() >= ring * 256,
+            ape.len() >= 512,
+            w.len() >= 128,
+            b.len() >= 128,
+            table.len() >= ctx * 64,
+            n_keys.len() >= m,
+            pools * 4 >= ctx,
+            pooled.len() >= pools * 128
+        )
+    )]
+    pub fn index_pool_ln_rope(
+        cache: &[u16],
+        ape: &[f32],
+        w: &[f32],
+        b: &[f32],
+        table: &[f32],
+        n_keys: &[u32],
+        eps: f32,
+        ring: u32,
+        ctx: u32,
+        pools: u32,
+        m: u32,
+        fault: FaultSink,
+        mut pooled: DisjointSlice<u16>,
+    ) {
+        let _ = pools;
+        pool_rope!(
+            layer(w, b),
+            cache,
+            ape,
+            table,
+            n_keys,
+            eps,
+            ring,
+            ctx,
+            m,
+            fault,
+            pooled
+        );
     }
 }
 
@@ -1199,6 +1404,37 @@ pub struct IndexPoolRopeArgs<'a> {
     pub cache: &'a DeviceTensor<u16>,
     pub ape: &'a DeviceBuffer<f32>,
     pub gain: &'a DeviceBuffer<f32>,
+    pub table: &'a DeviceBuffer<f32>,
+    pub n_keys: &'a DeviceBuffer<u32>,
+    pub eps: f32,
+    pub ctx: usize,
+    pub m: usize,
+    pub fault: FaultSink,
+    pub pooled: &'a mut DeviceTensor<u16>,
+}
+
+/// [`LatentKernels::enqueue_index_key_raw_append`]'s arguments: the key at
+/// column `k_off` and the gate at column `g_off` of each row of `rows`, the
+/// `m` positions on the device (each below `ctx`), and the index rows
+/// ([`IndexKeyRmsArgs`]').
+pub struct IndexKeyRawArgs<'a> {
+    pub rows: Rows<'a>,
+    pub k_off: usize,
+    pub g_off: usize,
+    pub pos: &'a DeviceBuffer<u32>,
+    pub ctx: usize,
+    pub fault: FaultSink,
+    pub cache: &'a mut DeviceTensor<u16>,
+}
+
+/// [`LatentKernels::enqueue_index_pool_ln_rope`]'s arguments:
+/// [`IndexPoolRopeArgs`]' with the LayerNorm's weights `w` and biases `b`
+/// ([`INDEX_HEAD`] each) in the gain's place.
+pub struct IndexPoolLnRopeArgs<'a> {
+    pub cache: &'a DeviceTensor<u16>,
+    pub ape: &'a DeviceBuffer<f32>,
+    pub w: &'a DeviceBuffer<f32>,
+    pub b: &'a DeviceBuffer<f32>,
     pub table: &'a DeviceBuffer<f32>,
     pub n_keys: &'a DeviceBuffer<u32>,
     pub eps: f32,
@@ -1690,6 +1926,160 @@ fn check_index_proj(what: &'static str, name: &str, w: IndexProj<'_>) -> Result<
     ))
 }
 
+/// The shapes the two ring pools' enqueues share, for a launch of `m` tokens
+/// under a context of `ctx`: the ring's rows and the plane's pools, or the
+/// refusal by name — no token or context, index rows of none or not
+/// [`INDEX_ROW`] wide, a ring that cannot hold the launch's pools, a plane
+/// not [`INDEX_HEAD`] wide or short of [`pools_for`]`(ctx)` rows.
+fn check_ring_pools(
+    what: &'static str,
+    cache: &DeviceTensor<u16>,
+    pooled: &DeviceTensor<u16>,
+    (ctx, m): (usize, usize),
+) -> Result<(usize, usize), GpuError> {
+    let ring = cache.rows();
+    let pools = pools_for(ctx);
+    if m == 0 || ctx == 0 || ring == 0 || cache.cols() != INDEX_ROW || pooled.cols() != INDEX_HEAD {
+        return Err(GpuError::shape(
+            what,
+            format!(
+                "need m and ctx >= 1, index rows of at least one {INDEX_ROW}-wide row and a \
+                 {INDEX_HEAD}-wide plane; got m={m} ctx={ctx}, rows {ring}x{}, plane {}x{}",
+                cache.cols(),
+                pooled.rows(),
+                pooled.cols()
+            ),
+        ));
+    }
+    if ring < ctx && m + POOL - 1 > ring {
+        return Err(GpuError::shape(
+            what,
+            format!(
+                "a ring of {ring} index rows under a {ctx}-position cache holds a launch of at \
+                 most {} positions, got {m}",
+                ring.saturating_sub(POOL - 1)
+            ),
+        ));
+    }
+    crate::short(what, &[("pooled rows", pooled.rows(), pools)])?;
+    Ok((ring, pools))
+}
+
+impl LatentKernels {
+    /// Enqueue the raw index rows of `m` tokens
+    /// ([`latent_kernels::index_key_raw_append`]): one block of 256 per
+    /// token. Refused before the launch: no token or context, an index-row
+    /// buffer of no rows or not [`INDEX_ROW`] wide, more tokens than the ring
+    /// has rows, a key or gate past the row stride, short rows or positions.
+    /// Asynchronous, allocation-free, capturable.
+    pub fn enqueue_index_key_raw_append(
+        &self,
+        stream: &CudaStream,
+        a: IndexKeyRawArgs<'_>,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_index_key_raw_append";
+        let IndexKeyRawArgs {
+            rows,
+            k_off,
+            g_off,
+            pos,
+            ctx,
+            fault,
+            cache,
+        } = a;
+        let parts = [("key", k_off, INDEX_HEAD), ("gate", g_off, INDEX_HEAD)];
+        check_shape(what, rows, &parts, pos, cache, INDEX_ROW)?;
+        if ctx == 0 || rows.m > cache.rows() {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "need a context of at least one position and at most a token a ring row; got \
+                     ctx={ctx}, m={} over {} rows",
+                    rows.m,
+                    cache.rows()
+                ),
+            ));
+        }
+        let grid = launch_u32(what, "grid", rows.m)?;
+        let prep = self
+            .module
+            .prepare_index_key_raw_append(LaunchConfig1D::new(grid, KEY_BLOCK, 0))?;
+        self.module.index_key_raw_append(
+            stream,
+            &prep,
+            rows.x,
+            pos,
+            launch_u32(what, "stride", rows.stride)?,
+            launch_u32(what, "k_off", k_off)?,
+            launch_u32(what, "g_off", g_off)?,
+            launch_u32(what, "ring", cache.rows())?,
+            launch_u32(what, "ctx", ctx)?,
+            launch_u32(what, "m", rows.m)?,
+            fault,
+            cache.buf_mut(),
+        )?;
+        Ok(())
+    }
+
+    /// Enqueue the pool keys of `m` tokens under a LayerNorm
+    /// ([`latent_kernels::index_pool_ln_rope`]):
+    /// [`LatentKernels::enqueue_index_pool_norm_rope`]'s launch, order and
+    /// refusals, short weights and biases in the gain's place.
+    pub fn enqueue_index_pool_ln_rope(
+        &self,
+        stream: &CudaStream,
+        a: IndexPoolLnRopeArgs<'_>,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_index_pool_ln_rope";
+        let IndexPoolLnRopeArgs {
+            cache,
+            ape,
+            w,
+            b,
+            table,
+            n_keys,
+            eps,
+            ctx,
+            m,
+            fault,
+            pooled,
+        } = a;
+        let (ring, pools) = check_ring_pools(what, cache, pooled, (ctx, m))?;
+        crate::short(
+            what,
+            &[
+                ("ape", ape.len(), POOL * INDEX_HEAD),
+                ("w", w.len(), INDEX_HEAD),
+                ("b", b.len(), INDEX_HEAD),
+                ("table", table.len(), ctx * ROT),
+                ("n_keys", n_keys.len(), m),
+            ],
+        )?;
+        let grid = launch_u32(what, "grid", m.div_ceil(4))?;
+        let prep = self
+            .module
+            .prepare_index_pool_ln_rope(LaunchConfig1D::new(grid, BLOCK, 0))?;
+        self.module.index_pool_ln_rope(
+            stream,
+            &prep,
+            cache.buf(),
+            ape,
+            w,
+            b,
+            table,
+            n_keys,
+            eps,
+            launch_u32(what, "ring", ring)?,
+            launch_u32(what, "ctx", ctx)?,
+            launch_u32(what, "pools", pools)?,
+            launch_u32(what, "m", m)?,
+            fault,
+            pooled.buf_mut(),
+        )?;
+        Ok(())
+    }
+}
+
 impl LatentKernels {
     /// Enqueue the forced-tail selector's index rows of `m` tokens
     /// ([`latent_kernels::index_key_rms_append`]): one block of 256 per
@@ -1788,39 +2178,10 @@ impl LatentKernels {
             fault,
             pooled,
         } = a;
-        let ring = cache.rows();
-        let pools = pools_for(ctx);
-        if m == 0
-            || ctx == 0
-            || ring == 0
-            || cache.cols() != INDEX_ROW
-            || pooled.cols() != INDEX_HEAD
-        {
-            return Err(GpuError::shape(
-                what,
-                format!(
-                    "need m and ctx >= 1, index rows of at least one {INDEX_ROW}-wide row and a \
-                     {INDEX_HEAD}-wide plane; got m={m} ctx={ctx}, rows {ring}x{}, plane {}x{}",
-                    cache.cols(),
-                    pooled.rows(),
-                    pooled.cols()
-                ),
-            ));
-        }
-        if ring < ctx && m + POOL - 1 > ring {
-            return Err(GpuError::shape(
-                what,
-                format!(
-                    "a ring of {ring} index rows under a {ctx}-position cache holds a launch of at \
-                     most {} positions, got {m}",
-                    ring.saturating_sub(POOL - 1)
-                ),
-            ));
-        }
+        let (ring, pools) = check_ring_pools(what, cache, pooled, (ctx, m))?;
         crate::short(
             what,
             &[
-                ("pooled rows", pooled.rows(), pools),
                 ("ape", ape.len(), POOL * INDEX_HEAD),
                 ("gain", gain.len(), INDEX_HEAD),
                 ("table", table.len(), ctx * ROT),
@@ -2130,6 +2491,36 @@ pub fn index_pool_norm_rope_host(
     ctx: usize,
     pooled: &mut [u16],
 ) -> u32 {
+    ring_pools_host(cache, (ape, table), n_keys, ctx, pooled, |pv| {
+        let sq = |v: f32| f64::from(v * v);
+        let mean = (lane_sum_4(pv, sq) / INDEX_HEAD as f64) as f32;
+        let scale = rms_scale_of_mean(mean, eps);
+        (0..INDEX_HEAD).map(|d| (pv[d] * scale) * gain[d]).collect()
+    })
+}
+
+/// `f` of the [`INDEX_HEAD`] values of `v` added in f64 as the ring's kernels
+/// add them: lane `l` its values `4l .. 4l + 3` in order, the lanes by the
+/// butterfly.
+fn lane_sum_4(v: &[f32], f: impl Fn(f32) -> f64) -> f64 {
+    let lanes: Vec<f64> = v
+        .chunks(PER_LANE)
+        .map(|four| four.iter().fold(0.0f64, |s, &x| s + f(x)))
+        .collect();
+    crate::linear::butterfly_f64(&lanes)
+}
+
+/// The host rule both ring pools share: the pool's value per channel, `norm`
+/// of the [`INDEX_HEAD`] of them, the tail's turn by row `4j` of `table`, the
+/// f16 row.
+fn ring_pools_host(
+    cache: &[u16],
+    (ape, table): (&[f32], &[f32]),
+    n_keys: &[u32],
+    ctx: usize,
+    pooled: &mut [u16],
+    norm: impl Fn(&[f32]) -> Vec<f32>,
+) -> u32 {
     let ring = cache.len() / INDEX_ROW;
     let mut sites = 0;
     for &c in n_keys {
@@ -2156,14 +2547,7 @@ pub fn index_pool_norm_rope_host(
                     + (e[3] * inv) * k[3]
             })
             .collect();
-        let lanes: Vec<f64> = (0..32)
-            .map(|l| {
-                (0..PER_LANE).fold(0.0f64, |s, i| s + f64::from(pv[4 * l + i] * pv[4 * l + i]))
-            })
-            .collect();
-        let mean = (crate::linear::butterfly_f64(&lanes) / INDEX_HEAD as f64) as f32;
-        let scale = rms_scale_of_mean(mean, eps);
-        let mut y: Vec<f32> = (0..INDEX_HEAD).map(|d| (pv[d] * scale) * gain[d]).collect();
+        let mut y = norm(&pv);
         let tab = &table[POOL * j * ROT..][..ROT];
         for i in 0..ROT / 2 {
             let at = INDEX_HEAD - ROT + 2 * i;
@@ -2181,4 +2565,172 @@ pub fn index_pool_norm_rope_host(
         }
     }
     sites
+}
+
+/// The host rule of [`LatentKernels::enqueue_index_pool_ln_rope`]: the module
+/// doc's LayerNorm pool, op for op, with [`index_pool_norm_rope_host`]'s
+/// arguments and the norm's weights `w` and biases `b` in the gain's place.
+/// Returns the mask of the sites the launch raises.
+///
+/// # Panics
+///
+/// As [`index_pool_norm_rope_host`], or when `w` or `b` is short.
+#[must_use]
+pub fn index_pool_ln_rope_host(
+    cache: &[u16],
+    (ape, w, b, table): (&[f32], &[f32], &[f32], &[f32]),
+    n_keys: &[u32],
+    eps: f32,
+    ctx: usize,
+    pooled: &mut [u16],
+) -> u32 {
+    ring_pools_host(cache, (ape, table), n_keys, ctx, pooled, |pv| {
+        let mean = (lane_sum_4(pv, f64::from) / INDEX_HEAD as f64) as f32;
+        let dev: Vec<f32> = pv.iter().map(|&v| v - mean).collect();
+        let var = (lane_sum_4(&dev, |v| f64::from(v * v)) / INDEX_HEAD as f64) as f32;
+        let scale = if var.is_finite() {
+            1.0 / (var + eps).sqrt()
+        } else {
+            f32::NAN
+        };
+        (0..INDEX_HEAD)
+            .map(|d| ((dev[d] * scale) * w[d]) + b[d])
+            .collect()
+    })
+}
+
+/// The host rule of [`LatentKernels::enqueue_index_key_raw_append`]: the key
+/// at column `k_off` and the gate at column `g_off` of each of the
+/// `pos.len()` tokens' rows of `x` (`[m][stride]`), narrowed to f16 into slot
+/// `p mod ring` of `cache` (`[ring][INDEX_ROW]` f16 bits). Returns the mask
+/// of the sites the launch raises.
+///
+/// # Panics
+///
+/// When `x` holds fewer than `pos.len()` rows, a part passes a row, or
+/// `cache` holds no row.
+#[must_use]
+pub fn index_key_raw_append_host(
+    x: &[f32],
+    (stride, k_off, g_off): (usize, usize, usize),
+    pos: &[u32],
+    ctx: usize,
+    cache: &mut [u16],
+) -> u32 {
+    let ring = cache.len() / INDEX_ROW;
+    let mut sites = 0;
+    for (row, &p) in x.chunks(stride).zip(pos) {
+        let p = p as usize;
+        if p >= ctx {
+            sites |= bit(FaultSite::CachePos);
+            continue;
+        }
+        let (key, gate) = (&row[k_off..][..INDEX_HEAD], &row[g_off..][..INDEX_HEAD]);
+        let slot = &mut cache[(p % ring) * INDEX_ROW..][..INDEX_ROW];
+        for (out, &v) in slot.iter_mut().zip(key.iter().chain(gate)) {
+            *out = f32_to_f16_bits(v);
+            if !f16_finite(*out) {
+                sites |= bit(FaultSite::CacheValue);
+            }
+        }
+    }
+    sites
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::arch::ling33::rows::Move;
+
+    /// What a load does to every tensor of the family that holds index channels.
+    const MOVE: Move = Move::HeadToTail {
+        head: INDEX_HEAD,
+        rope: ROT,
+    };
+
+    /// The host's rope of one head as the publisher writes it
+    /// (`BailingCSAIndexer`, `indexer_rope_interleave`): adjacent pairs
+    /// of the *first* [`ROT`] channels turned, the rest as they are.
+    fn leading(head: &[f32], cs: &[f32]) -> Vec<f32> {
+        let mut y = head.to_vec();
+        for i in 0..ROT / 2 {
+            let (a, b, c, s) = (head[2 * i], head[2 * i + 1], cs[2 * i], cs[2 * i + 1]);
+            y[2 * i] = a * c - b * s;
+            y[2 * i + 1] = a * s + b * c;
+        }
+        y
+    }
+
+    /// The pool keys over a file's own tensors, moved at load (`moved`) or not,
+    /// and the publisher's leading rope over the rows as the file has them: the
+    /// moved file's keys are the publisher's, moved, bit for bit, and a load
+    /// that skips the move gives others.
+    #[test]
+    fn a_leading_rope_is_the_tail_rope_over_moved_channels() {
+        let mut rng = crate::span_test::Lcg(0x5eed_0133);
+        let mut fill =
+            |n: usize| -> Vec<f32> { (0..n).map(|_| rng.half_to_one_and_a_half() - 1.0).collect() };
+        let ctx = 8;
+        let (x, ape) = (fill(ctx * INDEX_ROW), fill(POOL * INDEX_HEAD));
+        let (w, b) = (fill(INDEX_HEAD), fill(INDEX_HEAD));
+        let table: Vec<f32> = (0..ctx * ROT / 2)
+            .flat_map(|i| {
+                let a = i as f32 * 0.37;
+                [a.cos(), a.sin()]
+            })
+            .collect();
+        // What the loader does to the projections' rows it does to their outputs here.
+        let run = |moved: bool, table: &[f32]| {
+            let [x, ape, w, b] =
+                [&x, &ape, &w, &b].map(|p| if moved { MOVE.apply(p, 1) } else { p.clone() });
+            let mut cache = vec![0u16; ctx * INDEX_ROW];
+            let pos: Vec<u32> = (0..ctx as u32).collect();
+            let at = (INDEX_ROW, 0, INDEX_HEAD);
+            assert_eq!(index_key_raw_append_host(&x, at, &pos, ctx, &mut cache), 0);
+            let mut pooled = vec![0u16; pools_for(ctx) * INDEX_HEAD];
+            let parts = (&ape[..], &w[..], &b[..], table);
+            let counts = [4, 8];
+            let e = index_pool_ln_rope_host(&cache, parts, &counts, 1e-6, ctx, &mut pooled);
+            assert_eq!(e, 0);
+            pooled
+        };
+        // No turn: the publisher's normed keys, which its rope then turns.
+        let still: Vec<f32> = (0..ctx * ROT).map(|i| f32::from(i % 2 == 0)).collect();
+        let normed = |j: usize| -> Vec<f32> {
+            // In f32 the normed key is formed before the f16 row, so the
+            // reference turns the rule's own values.
+            let row = |i: usize| &x[(POOL * j + i) * INDEX_ROW..][..INDEX_ROW];
+            let half = |v: f32| gguf::quant::half_to_f32(f32_to_f16_bits(v));
+            let pv: Vec<f32> = (0..INDEX_HEAD)
+                .map(|d| {
+                    let z: Vec<f32> = (0..POOL)
+                        .map(|i| half(row(i)[INDEX_HEAD + d]) + ape[i * INDEX_HEAD + d])
+                        .collect();
+                    let mx = z.iter().copied().fold(f32::MIN, f32::max);
+                    let e: Vec<f32> = z.iter().map(|z| expf_ik(z - mx)).collect();
+                    let inv = 1.0 / (((e[0] + e[1]) + e[2]) + e[3]);
+                    (1..POOL).fold((e[0] * inv) * half(row(0)[d]), |s, i| {
+                        s + (e[i] * inv) * half(row(i)[d])
+                    })
+                })
+                .collect();
+            let mean = (pv.iter().map(|&v| f64::from(v)).sum::<f64>() / 128.0) as f32;
+            let dev: Vec<f32> = pv.iter().map(|v| v - mean).collect();
+            let var = (dev.iter().map(|&v| f64::from(v * v)).sum::<f64>() / 128.0) as f32;
+            let scale = 1.0 / (var + 1e-6).sqrt();
+            (0..INDEX_HEAD)
+                .map(|d| ((dev[d] * scale) * w[d]) + b[d])
+                .collect()
+        };
+        let mut want = Vec::new();
+        for j in 0..2 {
+            let turned = leading(&normed(j), &table[POOL * j * ROT..][..ROT]);
+            want.extend(turned.iter().map(|&v| f32_to_f16_bits(v)));
+        }
+        let got = MOVE.undo(&run(true, &table), 1);
+        assert_eq!(got, want, "the moved file's keys");
+        assert_ne!(run(false, &table), want, "a load without the move");
+        // The turn is the whole difference: with none, both loads agree.
+        assert_eq!(MOVE.undo(&run(true, &still), 1), run(false, &still));
+    }
 }

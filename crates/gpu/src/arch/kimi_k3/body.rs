@@ -134,7 +134,7 @@ impl Layer {
     /// Every site the layer launches, for the load's [`Acts::new`].
     fn sites(&self) -> Vec<&Site> {
         let mut out: Vec<&Site> = match &self.mixer {
-            Mixer::Kda { sites, .. } => sites.sites().to_vec(),
+            Mixer::Kda { sites, .. } => sites.sites().collect(),
             Mixer::Mla { sites, index, .. } => {
                 let mut v = sites.sites().to_vec();
                 v.extend(index.iter().flat_map(|ix| ix.sites()));
@@ -732,7 +732,7 @@ impl GpuModel<Body> {
         GpuModel::load_blocks(gpu, &file, ctx, 0..n_layers, true, |gpu, w| {
             let hp = Hparams::read(&file).map_err(|e| GpuError::plan(WHAT, e))?;
             for l in (0..hp.n_layer).filter(|&l| hp.kind(l) == Kind::Kda) {
-                kda::derive(gpu.stream(), w, l)?;
+                kda::derive((gpu.stream(), &file), w, l, hp.n_head)?;
             }
             Body::load(gpu, &file, w, (hp, ctx), None)
         })
@@ -826,9 +826,9 @@ impl GpuModel<Body> {
             card,
             host,
             spec,
-            |stream, _, layers, w| {
+            |stream, file, layers, w| {
                 for l in layers.filter(|&l| hp.kind(l) == Kind::Kda) {
-                    kda::derive(stream, w, l)?;
+                    kda::derive((stream, file), w, l, hp.n_head)?;
                 }
                 Ok(())
             },
@@ -1084,7 +1084,7 @@ impl Body {
         for l in 0..hp.n_layer {
             let mixer = match hp.kind(l) {
                 Kind::Kda => Mixer::Kda {
-                    sites: Box::new(KdaSites::load(file, w, &kd, l)?),
+                    sites: Box::new(kda::load(file, w, &kd, l)?),
                     store: Box::new(state::kda_store(stream, kd.shape)?),
                 },
                 Kind::Mla => Mixer::Mla {

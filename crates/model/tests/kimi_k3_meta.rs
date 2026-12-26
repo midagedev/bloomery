@@ -134,6 +134,7 @@ fn kimi_k3_header() {
             norm: RouterNorm::SelectedSum,
             scale: 1.0,
             hash: false,
+            groups: None,
         },
         shared: Some(Shared {
             ff: 6144,

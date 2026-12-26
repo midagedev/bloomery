@@ -1193,6 +1193,7 @@ mod tests {
                         norm: RouterNorm::SelectedSum,
                         scale: 1.0,
                         hash: false,
+                        groups: None,
                     },
                     shared: None,
                 }),

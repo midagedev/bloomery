@@ -442,6 +442,56 @@ static ROWS: &[ArchRules] = &[
         },
     },
     ArchRules {
+        // M is the checkpoint's own forward (modeling_bailing_moe_v3_3.py), F llama.cpp's branch that
+        // reads it (XylolabsInc/llama.cpp ling-3.3, 360f850).
+        arch: Arch::Ling33,
+        // The checkpoint's pairs are (2i, 2i + 1); the file holds the attention's halved, and a load
+        // puts them back (`ling33::rows`).
+        pairs: RopeMode::NormTail,
+        clamp: ClampOrder::ActFirst,
+        router_norm: RouterNorm::SelectedSum,
+        rope_fallback: None,
+        facts: &[
+            (
+                "the attention's roped rows are the pairs' halves in the file, the indexer's the checkpoint's pairs",
+                "F conversion/bailingmoe3.py permutes q_b_proj and kv_a_proj_with_mqa alone; src/llama-model.cpp:3515 LLAMA_ROPE_TYPE_NEOX",
+            ),
+            (
+                "indexer rope = pairs (2i, 2i + 1) over each index head's first rope.dimension_count values, a pooled key at its pool's first position",
+                "M:1030-1059 BailingCSAIndexer._rotate, _pool",
+            ),
+            (
+                "pooled key = LayerNorm(sum of the pool's keys weighed by softmax(gate + ape) channel by channel)",
+                "M:1047-1059 BailingCSAIndexer._pool",
+            ),
+            (
+                "a query attends the complete pools its indexer keeps, its own among them once whole, and outside the budget the rows of its unfinished pool",
+                "M:1061-1098 BailingCSAIndexer.forward",
+            ),
+            (
+                "ssm_a = +exp(A_log), taken negated at load",
+                "F conversion/bailingmoe3.py modify_tensors; the kernels read -exp(A_log)",
+            ),
+            (
+                "router selection adds exp_probs_b and keeps the best groups by the sum of a group's two greatest, the kept weights are the unbiased scores",
+                "M:414-449 BailingMoeV3Gate",
+            ),
+        ],
+        // The template's call markup is GLM's `<arg_key>`/`<arg_value>` form, which the formats table
+        // names no row for.
+        chat: ChatParsers::Fixed {
+            tools: Some(ToolFormat::GlmXml),
+            reasoning: Some(ReasoningFormat::THINK),
+        },
+        sources: RuleSources {
+            pairs: "M:983-1000 apply_rotary_pos_emb_interleave",
+            clamp: "M:354-386 BailingMoeV3MLP: min(silu(gate), L) * clamp(up, -L, L)",
+            router_norm: "M:446-449: weights / (sum + 1e-20) * the scale",
+            rope_fallback: "M:1101-1258: every latent layer ropes, a delta layer has no position",
+            chat: "the checkpoint's chat_template.jinja: <tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>..., <think>...</think>",
+        },
+    },
+    ArchRules {
         // B is llama.cpp's src/models/ergo.cpp and G its src/llama-graph.cpp (the line numbers
         // theirs, at 9cc2807ba), M llama.cpp's conversion/ergo.py and T the hub's modeling_ergo.py
         // (transformers 491b8a2d).

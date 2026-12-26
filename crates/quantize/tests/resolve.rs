@@ -240,6 +240,7 @@ fn the_architecture_rows_read_their_sets_and_refuse_another() {
         "ergo",
         "glm_loop",
         "hy_v4_flash",
+        "bailingmoe3",
     ] {
         let m = Model::read(&set(arch)).unwrap();
         assert_eq!(
@@ -258,7 +259,8 @@ fn the_architecture_rows_read_their_sets_and_refuse_another() {
             && e.contains("qwen4exp")
             && e.contains("ergo")
             && e.contains("glm_loop")
-            && e.contains("hy_v4_flash"),
+            && e.contains("hy_v4_flash")
+            && e.contains("bailingmoe3"),
         "{e}"
     );
 }
@@ -346,6 +348,150 @@ fn a_glm_loop_set_types_its_per_head_latent_matrices_q8_0() {
     for (arch, rule) in [("glm_loop", r"\.attn_.*=q4_k"), ("exaone-moe", "")] {
         let e = narrow(arch, rule).unwrap_err().to_string();
         assert!(e.contains("attn_k_b.weight: 192 columns"), "{arch}: {e}");
+    }
+}
+
+/// Every tensor stem of a Ling 3.3 set (a delta layer 4, a latent one 7), as the folder's map makes
+/// it, under the three rules files: the trunk Q4_K, the latent layer, the head and the narrow gates
+/// Q8_0, the router and the indexer as the input holds them, the routed stacks by the file's mix. The
+/// `ling33-cut-*` files are those over the fixture's layers. Every type is one the reader takes.
+#[test]
+fn the_ling33_rules_type_every_stem_as_the_body_reads_it() {
+    use GgmlType::*;
+    let m = Model {
+        arch: "bailingmoe3",
+        n_layer_all: 72,
+        n_expert: 512,
+    };
+    let fp8 = FP8_B128;
+    // The source type, and the type written: `None` is the routed stack's of the file.
+    let rows: &[(&str, &[u64], GgmlType, Option<GgmlType>)] = &[
+        ("token_embd.weight", &[4096, 157_184], BF16, Some(Q4_K)),
+        ("output.weight", &[4096, 157_184], BF16, Some(Q8_0)),
+        ("output_norm.weight", &[4096], F32, Some(F32)),
+        ("blk.0.ffn_gate.weight", &[4096, 10_240], fp8, Some(Q4_K)),
+        ("blk.0.ffn_down.weight", &[10_240, 4096], fp8, Some(Q4_K)),
+        ("blk.4.attn_norm.weight", &[4096], F32, Some(F32)),
+        ("blk.4.attn_q.weight", &[4096, 8192], fp8, Some(Q4_K)),
+        ("blk.4.attn_k.weight", &[4096, 8192], fp8, Some(Q4_K)),
+        ("blk.4.attn_v.weight", &[4096, 8192], fp8, Some(Q4_K)),
+        (
+            "blk.4.ssm_conv1d_q.weight",
+            &[4, 1, 8192, 1],
+            F32,
+            Some(F32),
+        ),
+        ("blk.4.ssm_f_a.weight", &[4096, 8192], fp8, Some(Q4_K)),
+        ("blk.4.ssm_g_a.weight", &[4096, 8192], fp8, Some(Q4_K)),
+        ("blk.4.ssm_beta.weight", &[4096, 64], BF16, Some(Q8_0)),
+        ("blk.4.ssm_a", &[1, 64], F32, Some(F32)),
+        ("blk.4.ssm_dt.bias", &[8192], F32, Some(F32)),
+        ("blk.4.ssm_norm.weight", &[128], F32, Some(F32)),
+        ("blk.4.attn_output.weight", &[8192, 4096], fp8, Some(Q4_K)),
+        ("blk.7.attn_q_a_norm.weight", &[1536], F32, Some(F32)),
+        ("blk.7.attn_q_a.weight", &[4096, 1536], fp8, Some(Q8_0)),
+        ("blk.7.attn_q_b.weight", &[1536, 12_288], fp8, Some(Q8_0)),
+        ("blk.7.attn_kv_a_mqa.weight", &[4096, 576], fp8, Some(Q8_0)),
+        ("blk.7.attn_k_b.weight", &[128, 512, 64], BF16, Some(Q8_0)),
+        ("blk.7.attn_v_b.weight", &[512, 128, 64], BF16, Some(Q8_0)),
+        ("blk.7.attn_gate.weight", &[4096, 64], BF16, Some(Q8_0)),
+        ("blk.7.attn_output.weight", &[8192, 4096], fp8, Some(Q8_0)),
+        (
+            "blk.7.indexer.attn_q_b.weight",
+            &[1536, 4096],
+            F32,
+            Some(F32),
+        ),
+        ("blk.7.indexer.attn_k.weight", &[4096, 128], F32, Some(F32)),
+        ("blk.7.indexer.proj.weight", &[4096, 32], F32, Some(F32)),
+        ("blk.7.indexer.k_norm.weight", &[128], F32, Some(F32)),
+        (
+            "blk.7.indexer_compressor_gate.weight",
+            &[4096, 128],
+            F32,
+            Some(F32),
+        ),
+        (
+            "blk.7.indexer_compressor_ape.weight",
+            &[128, 4],
+            F32,
+            Some(F32),
+        ),
+        ("blk.7.ffn_gate_inp.weight", &[4096, 512], F32, Some(F32)),
+        ("blk.7.exp_probs_b.bias", &[512], F32, Some(F32)),
+        ("blk.7.ffn_gate_exps.weight", &[4096, 1280, 512], fp8, None),
+        ("blk.7.ffn_up_exps.weight", &[4096, 1280, 512], fp8, None),
+        ("blk.7.ffn_down_exps.weight", &[1280, 4096, 512], fp8, None),
+        (
+            "blk.7.ffn_gate_shexp.weight",
+            &[4096, 1280],
+            fp8,
+            Some(Q4_K),
+        ),
+        (
+            "blk.7.ffn_down_shexp.weight",
+            &[1280, 4096],
+            fp8,
+            Some(Q4_K),
+        ),
+    ];
+    for (what, rules, cut, [gate, up, down]) in [
+        (
+            "q3k",
+            include_str!("../../../tools/quant-rules/ling33-q3k.rules"),
+            include_str!("../../../tools/quant-rules/ling33-cut-q3k.rules"),
+            [Q3_K; 3],
+        ),
+        (
+            "iq3",
+            include_str!("../../../tools/quant-rules/ling33-iq3.rules"),
+            include_str!("../../../tools/quant-rules/ling33-cut-iq3.rules"),
+            [IQ3_XXS; 3],
+        ),
+        (
+            "iq2q3",
+            include_str!("../../../tools/quant-rules/ling33-iq2q3.rules"),
+            include_str!("../../../tools/quant-rules/ling33-cut-iq2q3.rules"),
+            [IQ2_XXS, IQ2_XXS, Q3_K],
+        ),
+    ] {
+        let tensors: Vec<_> = rows.iter().map(|r| (r.0, r.1, r.2)).collect();
+        let got = run(&tensors, rules, &m, &opts(Ftype::Q4KM)).unwrap();
+        for (&(name, _, _, want), got) in rows.iter().zip(got) {
+            let want = want.unwrap_or(match name {
+                "blk.7.ffn_gate_exps.weight" => gate,
+                "blk.7.ffn_up_exps.weight" => up,
+                _ => down,
+            });
+            assert_eq!(got, want, "{what}: {name}");
+            let stem = name
+                .strip_prefix("blk.")
+                .map_or(name, |r| r.split_once('.').unwrap().1);
+            let read = gguf::arch::bailingmoe3::allowed_types(stem).unwrap();
+            assert!(read.contains(&got), "{what}: {name} is {got:?}");
+        }
+        // The fixture's latent layers are its blocks 3 and 5.
+        assert_eq!(
+            rules.replace("7|15|23|31|39|47|55|63|71", "3|5"),
+            cut,
+            "{what}"
+        );
+    }
+    // The key matrix's 128 columns hold no super-block, and the body reads the value one in Q8_0 or a
+    // K-quant: a rule of another type is refused by the tensor's name.
+    for rule in [r"attn_k_b\.weight$=q4_k", r"attn_v_b\.weight$=iq2_xxs"] {
+        let e = run(
+            &[
+                ("blk.7.attn_k_b.weight", &[128, 512, 64], BF16),
+                ("blk.7.attn_v_b.weight", &[512, 128, 64], BF16),
+            ],
+            rule,
+            &m,
+            &opts(Ftype::Q4KM),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains(&rule[..8]), "{rule}: {e}");
     }
 }
 

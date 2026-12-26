@@ -15,9 +15,8 @@ use crate::arch::stems::{Stem, join, req};
 use crate::arch::{meta_usize, metadata, optional_f32, optional_usize, positive};
 use crate::placement::{PlacementError, Role};
 
-/// A delta-rule layer's mixer up to the decay's low-rank halves, which a KDA layer
-/// and a Raon delta layer carry alike.
-pub const HEAD: &[Stem] = &[
+/// A delta-rule layer's norm, input projections and conv taps.
+const INPUTS: &[Stem] = &[
     req("attn_norm.weight", Role::Attention),
     req("attn_q.weight", Role::Attention),
     req("attn_k.weight", Role::Attention),
@@ -25,9 +24,17 @@ pub const HEAD: &[Stem] = &[
     req("ssm_conv1d_q.weight", Role::Attention),
     req("ssm_conv1d_k.weight", Role::Attention),
     req("ssm_conv1d_v.weight", Role::Attention),
-    req("ssm_f_a.weight", Role::Attention),
-    req("ssm_f_b.weight", Role::Attention),
 ];
+
+/// A delta-rule layer's mixer up to the decay's low-rank halves, which a KDA layer
+/// and a Raon delta layer carry alike.
+pub const HEAD: &[Stem] = &join::<9>(&[
+    INPUTS,
+    &[
+        req("ssm_f_a.weight", Role::Attention),
+        req("ssm_f_b.weight", Role::Attention),
+    ],
+]);
 
 /// A KDA layer's output gate: a low-rank pair. `ssm_g_b` is required because without it ik takes
 /// another decay rule (`src/llama-kda.cpp`, `build_kda_beta_gate`).
@@ -47,6 +54,53 @@ pub const TAIL: &[Stem] = &[
 
 /// A KDA delta-rule layer's mixer.
 pub const STEMS: &[Stem] = &join::<16>(&[HEAD, LOW_RANK_GATE, TAIL]);
+
+/// The mixer of a KDA layer whose decay and output gate are each one full-rank projection (Ling
+/// 3.3's `no_kda_lora`): llama.cpp's `bailingmoe3` writes them under the low-rank pairs' first
+/// names, with no `_b` beside either.
+pub const FULL_RANK_STEMS: &[Stem] = &join::<14>(&[
+    INPUTS,
+    &[
+        req("ssm_f_a.weight", Role::Attention),
+        req("ssm_g_a.weight", Role::Attention),
+    ],
+    TAIL,
+]);
+
+/// How a file holds the decay's rate `ssm_a`, one value a head. The kernels read `−exp(A_log)`
+/// (`gpu/src/linear/conv.rs`), so a file of the other sign is negated at load: read as it is, the
+/// decay runs the wrong way and nothing else says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateSign {
+    /// `−exp(A_log)`, as the kernels read it: Kimi K3's and GLM-5.3-Flash's files.
+    Negative,
+    /// `+exp(A_log)`: llama.cpp's `bailingmoe3` (its graph multiplies by it as it is).
+    Positive,
+}
+
+impl RateSign {
+    /// The rates `−exp(A_log)` of the values `file` that tensor `name` holds. A value of the other
+    /// sign, zero or not finite is refused by the tensor's name: the file is not of this form.
+    pub fn rates(self, name: &str, file: &[f32]) -> Result<Vec<f32>, PlacementError> {
+        let (form, sign) = match self {
+            RateSign::Negative => ("-exp(A_log), below 0", 1.0),
+            RateSign::Positive => ("+exp(A_log), above 0", -1.0f32),
+        };
+        file.iter()
+            .enumerate()
+            .map(|(h, &v)| {
+                let rate = sign * v;
+                if rate.is_finite() && rate < 0.0 {
+                    return Ok(rate);
+                }
+                Err(PlacementError::Tensor {
+                    name: name.to_owned(),
+                    detail: format!("holds {v} at head {h}; this file's decay rates are {form}"),
+                })
+            })
+            .collect()
+    }
+}
 
 /// The KDA numbers a file's keys give: the conv's taps and the head width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +247,34 @@ pub(in crate::arch) fn dims(
     ]
 }
 
+/// The dims of [`FULL_RANK_STEMS`]' tensors by stem, ggml order.
+pub fn full_rank_dims(
+    n_embd: usize,
+    n_head: usize,
+    head_dim: usize,
+    conv: usize,
+) -> [(&'static str, Vec<u64>); 14] {
+    let (e, inner) = (n_embd as u64, (head_dim * n_head) as u64);
+    let [norm, q, k, v, cq, ck, cv, ..] = head_dims(n_embd, n_head, head_dim, head_dim, conv);
+    let [beta, a, dt, sn, out] = tail_dims(n_embd, n_head, head_dim);
+    [
+        norm,
+        q,
+        k,
+        v,
+        cq,
+        ck,
+        cv,
+        ("ssm_f_a.weight", vec![e, inner]),
+        ("ssm_g_a.weight", vec![e, inner]),
+        beta,
+        a,
+        dt,
+        sn,
+        out,
+    ]
+}
+
 /// Every KDA layer of `layers` holds exactly the dims `want` gives, as ik
 /// requires: the kernels check their buffers' lengths only from below, so a
 /// short tensor would leave the shared scratch's tail to the last layer and
@@ -234,5 +316,77 @@ pub(in crate::arch) fn dims_agree(
                     .join(", ")
             ),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FULL_RANK_STEMS, HEAD, RateSign, STEMS, dims, full_rank_dims};
+
+    /// The bounded decay as the kernels form it from the rate they read (`gpu/src/linear/conv.rs`,
+    /// `kda_decay`), and the publisher's own (`modeling_bailing_moe_v3_3.py`: `exp(lb ·
+    /// σ(exp(A_log) · (f + dt)))`).
+    fn ours(rate: f64, f_dt: f64, lb: f64) -> f64 {
+        let r = f_dt * rate;
+        (lb / (1.0 + r.exp())).exp()
+    }
+    fn publishers(a_log: f64, f_dt: f64, lb: f64) -> f64 {
+        (lb / (1.0 + (-(a_log.exp() * f_dt)).exp())).exp()
+    }
+
+    /// Ling 3.3's file holds `+exp(A_log)`: negated at load the decay is the publisher's, read as
+    /// it is it is another one.
+    #[test]
+    fn a_positive_rate_is_negated_at_load() {
+        let (a_log, f_dt, lb) = (1.25f64, -0.4, -5.0);
+        let file = [a_log.exp() as f32];
+        let rate = RateSign::Positive.rates("blk.0.ssm_a", &file).unwrap();
+        assert_eq!(rate, [-file[0]]);
+        let want = publishers(a_log, f_dt, lb);
+        assert!((ours(f64::from(rate[0]), f_dt, lb) - want).abs() < 1e-7);
+        assert!((ours(f64::from(file[0]), f_dt, lb) - want).abs() > 0.1);
+    }
+
+    /// A file of one form read as the other, and a rate that is none, are refused by name.
+    #[test]
+    fn a_rate_of_the_other_sign_is_refused_by_name() {
+        assert_eq!(
+            RateSign::Negative.rates("blk.0.ssm_a", &[-2.0]).unwrap(),
+            [-2.0]
+        );
+        for (sign, v) in [
+            (RateSign::Negative, 2.0),
+            (RateSign::Positive, -2.0),
+            (RateSign::Positive, 0.0),
+            (RateSign::Positive, f32::NAN),
+            (RateSign::Negative, f32::NEG_INFINITY),
+        ] {
+            let good = if sign == RateSign::Positive {
+                1.0
+            } else {
+                -1.0
+            };
+            let e = sign
+                .rates("blk.7.ssm_a", &[good, v])
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("blk.7.ssm_a") && e.contains("at head 1"), "{e}");
+        }
+    }
+
+    /// Each stem table and its dims name the same tensors in the same order, and the full-rank one
+    /// has no low-rank half.
+    #[test]
+    fn the_stems_and_their_dims_agree() {
+        let names = |s: &[crate::arch::stems::Stem]| s.iter().map(|s| s.name).collect::<Vec<_>>();
+        assert_eq!(names(STEMS), dims(4096, 64, 128, 4).map(|(n, _)| n));
+        let full = full_rank_dims(4096, 64, 128, 4);
+        assert_eq!(names(FULL_RANK_STEMS), full.each_ref().map(|(n, _)| *n));
+        assert!(names(FULL_RANK_STEMS).iter().all(|n| !n.contains("_b.w")));
+        for stem in ["ssm_f_a.weight", "ssm_g_a.weight"] {
+            let d = &full.iter().find(|(n, _)| *n == stem).unwrap().1;
+            assert_eq!(d, &[4096, 8192], "{stem}");
+        }
+        assert_eq!(names(HEAD)[7..], ["ssm_f_a.weight", "ssm_f_b.weight"]);
     }
 }

@@ -93,6 +93,17 @@ pub const ARCHS: &[(&str, &str)] = &[
          `engram_kv`, takes the file type's type. `attn_k_b`, whose rows hold no whole super-block, and \
          `attn_v_b` have rows of [`ARCH_TYPED`]",
     ),
+    (
+        "bailingmoe3",
+        "the Ling 3.3 tree's `llama-quant.cpp` (XylolabsInc/llama.cpp 360f850) names it in one line, \
+         `:392-394`: no tensor whose name holds `indexer` is quantized, which is the row of \
+         [`ARCH_KEPT`]. No branch of `llama_tensor_get_type_impl` is keyed to it: `ssm_a`, \
+         `ssm_dt.bias` and `exp_probs_b.bias` fail the `weight` ending, every norm the norm rule, \
+         `ssm_conv1d_*` and `ffn_gate_inp.weight` rules of their own; the full-rank `ssm_f_a` and \
+         `ssm_g_a`, `ssm_beta` and the latents are OTHER, the file type's type, and the rest takes \
+         the standard logic. `attn_k_b`, whose rows hold no whole super-block, and `attn_v_b` have \
+         rows of [`ARCH_TYPED`]",
+    ),
 ];
 
 /// The tensors of one architecture whose type does not follow the file type, by their name's ending, the
@@ -108,7 +119,12 @@ const ARCH_TYPED: &[(&str, &str, GgmlType, &[GgmlType])] = &[
     ("glm_loop", ".attn_v_b.weight", GgmlType::Q8_0, HEAD_STACK),
     ("hy_v4_flash", ".attn_k_b.weight", GgmlType::Q8_0, &[]),
     ("hy_v4_flash", ".attn_v_b.weight", GgmlType::Q8_0, &[]),
+    ("bailingmoe3", ".attn_k_b.weight", GgmlType::Q8_0, &[]),
+    ("bailingmoe3", ".attn_v_b.weight", GgmlType::Q8_0, KQUANTS),
 ];
+
+/// The K-quants a dense site reads (`gguf::arch::bailingmoe3`).
+const KQUANTS: &[GgmlType] = &[GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K];
 
 /// The types this quantizer writes that a body reads a stack of heads in
 /// (`placement::kernels::heads::v_b`).
@@ -165,6 +181,8 @@ const ARCH_KEPT: &[(&str, &[Kept])] = &[
             Kept::Fragment("indexer_compressor_"),
         ],
     ),
+    // The whole indexer, projections and compressor: it picks the rows a layer attends.
+    ("bailingmoe3", &[Kept::Fragment("indexer")]),
 ];
 
 /// One row keyed to an architecture: a fragment the tensor's name holds, or the tensor's whole name.
@@ -252,6 +270,7 @@ pub fn parse_type(s: &str) -> Result<GgmlType> {
         "Q8_0" => GgmlType::Q8_0,
         "IQ1_S" => GgmlType::IQ1_S,
         "IQ2_XXS" => GgmlType::IQ2_XXS,
+        "IQ3_XXS" => GgmlType::IQ3_XXS,
         "IQ4_NL" => GgmlType::IQ4_NL,
         "F16" => GgmlType::F16,
         "BF16" => GgmlType::BF16,
@@ -259,7 +278,7 @@ pub fn parse_type(s: &str) -> Result<GgmlType> {
         "FP8_B128" => GgmlType::FP8_B128,
         o => {
             return Err(Error::refused(format!(
-                "type {o}: the quantizer writes F32, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ1_S and IQ2_XXS, and copies F16, BF16, MXFP4, FP8_B128 and IQ4_NL"
+                "type {o}: the quantizer writes F32, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ1_S, IQ2_XXS and IQ3_XXS, and copies F16, BF16, MXFP4, FP8_B128 and IQ4_NL"
             )));
         }
     })
