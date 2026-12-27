@@ -378,7 +378,8 @@ The shipped `sm_120a` archive's `bloomery-serve` at the serving defaults, one fr
   the plan between two reads; those jobs were stopped for this one.
 - The first-request checks passed on every cell. The other archives ran a short and a > 4K prompt: `sm_86` on this RTX 5090 (Qwen4 NVFP4, Hy4.1), `sm_121a` on a DGX Spark (Qwen4 NVFP4), the Mac
   one on an M1 Pro (LFM3 1.7B, Qwen3 4B, Qwen3.5 4B).
-- **Prediction card**: [`rel0418-sitting`](cards/rel0418-sitting.card) (1,000..1,410 for Hy4.1's prompt at 4,096 ids).
+- **Prediction card**: [`rel0418-sitting`](cards/rel0418-sitting.card) (1,000..1,410 for Hy4.1's prompt at 4,096 ids). The cells ran as four calls, one a model, the files of every model but V4.1 read into memory first; a
+  512-id Qwen4 cell went before V4.1's, so that other jobs were paused by then.
 
 **Hy4.1's long prompt by whole layers, off against on**, one binary, one lease ([`hy4bulk-ab`](cards/hy4bulk-ab.card)):
 
@@ -394,10 +395,29 @@ took 16.4 s less. Over 1,024 tokens the two arms do not differ (±36 % at 2 roun
 
 **Qwen4 `UD-Q4_K_XL` at 245,000 ids**, the tree without the card's copy of the host K/V against the one with it, one lease, 2 rounds ([`q4kvstage-ab`](cards/q4kvstage-ab.card)): prompt
 1,702 → 8,345 tok/s (+390 %, ±3.7), decode after it 226.5 → 217.0 (−4.2 %, ±1.7). The gain is over the card's +210 to +288 because the base read 1,702 and not the 2,259 of its diagnostic run; the
-new arm's 8,345 is 1.5 % over its predicted 8,120 to 8,220.
+new arm's 8,345 is 1.5 % over its predicted 8,120 to 8,220. The four records meet the card's condition: 1,222,639,616 host K/V bytes without the copy, 1,759,510,528 and `kv_stage=copied` with it. The card's
+chat rows (1) to (3) were not run.
 
-**Diagnostic runs, no lease**, for the notes' other numbers (2026-12-27 and 28): GLM-5.4's next turn of about 12,800 ids 48.3 s cold, 2.7 s after another chat, 1.8 s from a loaded cache file; the
-restart with the file in memory, Hy4.1 58 → 10 s and Qwen4 `UD-Q4_K_XL` 13.5 → 8.1 s; the longest pause of a running answer beside a 32,768-id prompt, V4.1 9.6 → 5.6 s and Ling 25.1 → 12.7 s.
+**The shipped 0.4.17 against the shipped 0.4.18**, both archives' own `sm_120a` binaries, same leases, a fresh server a row, model files in memory (`just depth-serve`, defaults; Hy4.1 is our `FAST` file, Qwen4 `UD-Q4_K_XL`):
+
+| What | 0.4.17 | 0.4.18 | Rows |
+|---|---:|---:|---|
+| Hy4.1, seconds from start to ready | 45 *(44 to 49)* | 14 *(10 to 15)* | 5 and 6 |
+| Qwen4, the same | 11 *(11 to 15)* | 11 *(7 to 12)* | 5 and 5 |
+| Qwen4, prompt of 245,000 ids, tok/s | 1,704 | 8,327 *(+389 %, ±0.9)* | 2 and 2 |
+| Qwen4, decode after it, tok/s | 226.4 | 217.1 *(−4.1 %, ±0.5)* | 2 and 2 |
+| Hy4.1, prompt of 512 ids, tok/s | 698.9 / 692.8 / 718.6 | 668.0 / 691.3 / 688.3 | 3 and 3 |
+
+Start times are medians. #1481's own runs had 58 → 10 s for Hy4.1. Its gain does not show on Qwen4.
+
+**Single runs without the lease**, for the notes' other numbers: RTX 5090, driver `615.71.09`, 2026-12-27 and 28, builds on the same machine at times. Commands and output are in the pull requests.
+
+| What | Before | Now | Evidence |
+|---|---:|---:|---|
+| GLM-5.4, a chat's next turn of 12,776 ids after another chat | 48.3 s | 2.7 s *(1.8 s from a loaded cache file)* | [#1484](https://github.com/midagedev/bloomery/pull/1484) |
+| Hy4.1, a chat's next turn of 12,369 ids after another chat or a restart | 10.7 s | 0.6 s | [#1483](https://github.com/midagedev/bloomery/pull/1483) |
+| DeepSeek-V4.1, the longest pause of an answer beside a 32,768-id prompt | 9.6 s | 5.6 s | [#1480](https://github.com/midagedev/bloomery/pull/1480) |
+| Ling 3.3, the same | 25.1 s | 12.7 s | [#1480](https://github.com/midagedev/bloomery/pull/1480) |
 
 ## 0.4.17 release sitting — RTX 5090 32 GB (e40a51d9b)
 

@@ -77,10 +77,10 @@ bloomery-serve --recommend --json
 
 **What's new in [v0.4.18](https://github.com/midagedev/bloomery/releases/tag/v0.4.18)** (one RTX 5090, 600 W, and system memory unless a line says otherwise):
 - **Security fixes: please update** if other people or programs can reach your server. The [release notes](https://github.com/midagedev/bloomery/releases/tag/v0.4.18) list them.
-- **Hy4.1 reads long prompts about twice as fast:** 1,104 tokens a second at 4,096 tokens (634 in 0.4.17), and 2,825 at 16,384, 3.8 times the old path's 737.
+- **Hy4.1 reads long prompts about twice as fast:** 1,104 tokens a second at 4,096 tokens (634 in 0.4.17), and 2,799 at 16,384, 3.8 times the old path's 737.
 - **Hy4.1 and GLM-5.4 keep conversations.** One you come back to after another chat reads only what is new: GLM-5.4 answers in 2.7 s where a 12,800-token conversation took 48 s. Both also save a conversation to a file.
-- **Qwen4 reads very long prompts 4.9 times as fast:** 245,000 tokens at 8,345 tokens a second, 1,702 before.
-- **Restarts are faster** where the computer has memory to spare: Hy4.1 is ready in 10 s instead of 58, Qwen4 in 8 instead of 13.
+- **Qwen4 reads very long prompts 4.9 times as fast:** 245,000 tokens at 8,327 tokens a second, 1,704 in 0.4.17.
+- **Restarts are faster** where the computer has memory to spare: Hy4.1 is ready in 14 s instead of 45.
 - **A long prompt holds the other conversations up for less time** with `--parallel 2` or more: beside a 32,768-token prompt the longest pause was 5.6 s on DeepSeek-V4.1 (9.6 before) and 12.7 s on Ling 3.3 (25.1).
 
 Every number, with its conditions: [release notes](https://github.com/midagedev/bloomery/releases/tag/v0.4.18) · [`docs/numbers.md`](docs/numbers.md).
