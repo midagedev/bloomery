@@ -1,0 +1,14 @@
+# q4stage mutant made-slots-owe-a-whole-floor
+# clause: gate-gpu-lib: a_made_slot_counts_what_it_lacks_of_the_floor (needs no card)
+# site: crates/gpu/src/arch/qwen3moe/body38.rs: a parked slot whose rows passed the plan's floor still holds a floor's room from the copy
+--- a/crates/gpu/src/arch/qwen3moe/body38.rs
++++ b/crates/gpu/src/arch/qwen3moe/body38.rs
+@@ -1678,7 +1678,7 @@
+ /// lacks below it (`lacks`, none for a slot whose rows passed it), and the whole of it, `floor`, for each of the
+ /// `unmade`.
+ fn floors_to_come(lacks: impl Iterator<Item = u64>, unmade: u64, floor: u64) -> u64 {
+-    lacks.fold(unmade.saturating_mul(floor), u64::saturating_add)
++    lacks.fold(unmade.saturating_mul(floor), |sum, _| sum.saturating_add(floor))
+ }
+ 
+ /// The last of the positions `from..to` that `holds` is true of, by bisection: it is true of `from`, and

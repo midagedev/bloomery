@@ -1,0 +1,16 @@
+# q4stage mutant experts-evicted-for-the-copy
+# clause: gate-gpu-qwen38-residency kvspill, by the slots withdrawn over its last prompt call; gate-gpu-qwen4exp-e2e (kvst): the arms HostNoRoom and OtherSlot end in a named error (their loads run no residency machine)
+# site: crates/gpu/src/arch/qwen3moe/body38.rs: a call with no room for the copy asks the residency machine for expert bytes
+--- a/crates/gpu/src/arch/qwen3moe/body38.rs
++++ b/crates/gpu/src/arch/qwen3moe/body38.rs
+@@ -4872,7 +4872,9 @@
+         // Every ubatch brings its own copy, so the longest one's reads decide.
+         let reads = rows.min(self.wide.rows) * through.min(geo::TOP_K);
+         if pays_moving((host, short), through, reads)
+-            && (short == 0 || self.planes_to_host(short)?)
++            && (short == 0
++                || self.planes_to_host(short)?
++                || self.free_expert_bytes(short)?.bytes > 0)
+             && let Some(stage) = self.kv_stage.as_mut()
+         {
+             stage.open(keep, beside)?;

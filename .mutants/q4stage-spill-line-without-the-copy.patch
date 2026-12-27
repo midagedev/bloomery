@@ -1,0 +1,14 @@
+# q4stage mutant spill-line-without-the-copy
+# clause: gate-q38-serve-rules: the_kv_spill_line_says_the_hints_positions
+# site: crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs: the kv spill line's host bytes leave out what the prompt's copy takes of the planes' card bytes
+--- a/crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs
++++ b/crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs
+@@ -3007,7 +3007,7 @@
+         .u("card_free", card_free)
+         .u("draft_grow", draft_grow)
+         .u("on_card_positions", spill.f16.positions)
+-        .u("host_bytes_at_ctx", beside.unwrap_or(&spill.f16).host_bytes)
++        .u("host_bytes_at_ctx", spill.f16.host_bytes)
+         .w("q8_0", q8)
+         .w(
+             "hint",

@@ -1,0 +1,14 @@
+# q4stage mutant opened-for-one-row
+# clause: gate-gpu-qwen4exp-e2e (kvst): the arms Host and HostNoRoom, by the bytes after the call of one id
+# site: crates/gpu/src/arch/qwen3moe/body38.rs: a call that reads its rows once takes the copy's pages
+--- a/crates/gpu/src/arch/qwen3moe/body38.rs
++++ b/crates/gpu/src/arch/qwen3moe/body38.rs
+@@ -4871,7 +4871,7 @@
+         let short = stage.short(keep, beside)?;
+         // Every ubatch brings its own copy, so the longest one's reads decide.
+         let reads = rows.min(self.wide.rows) * through.min(geo::TOP_K);
+-        if pays_moving((host, short), through, reads)
++        if pays_moving((host, 0), 1, 1 + reads)
+             && (short == 0 || self.planes_to_host(short)?)
+             && let Some(stage) = self.kv_stage.as_mut()
+         {

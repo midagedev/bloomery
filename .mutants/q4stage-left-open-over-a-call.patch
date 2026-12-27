@@ -1,0 +1,16 @@
+# q4stage mutant left-open-over-a-call
+# clause: gate-gpu-qwen4exp-e2e (kvst): the arms Host and Both on the fixture (one selecting layer is a visit there)
+# site: crates/gpu/src/arch/qwen3moe/body38.rs: the walk reads rows a cut, another slot or a reset has replaced
+--- a/crates/gpu/src/arch/qwen3moe/body38.rs
++++ b/crates/gpu/src/arch/qwen3moe/body38.rs
+@@ -5296,9 +5296,7 @@
+         } = self;
+         // Since the last walk a cut may have ended this sequence's rows, a
+         // put-back written them, or another slot's stores come live.
+-        if let Some(stage) = kv_stage.as_mut() {
+-            stage.close();
+-        }
++        let _ = &kv_stage;
+         let done = marker
+             .as_ref()
+             .filter(|_| end_mark.is_some())

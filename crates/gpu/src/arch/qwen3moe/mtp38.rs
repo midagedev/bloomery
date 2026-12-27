@@ -881,6 +881,12 @@ impl Mtp38 {
         self.store.card_mapped()
     }
 
+    /// The bytes of new pages the live sequence's store still asks for the
+    /// rows of the first `n` positions ([`Roomed::asks`]).
+    pub(super) fn store_asks(&self, n: usize) -> usize {
+        self.store.asks(n)
+    }
+
     /// Exchange the live sequence's side of the draft with `seq`'s: pointer
     /// moves only, so each sequence's captures keep addressing its own
     /// store. The shared own input is invalidated; a Rows refresh must precede Own.

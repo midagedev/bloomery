@@ -1,0 +1,50 @@
+# Qwen4-35B-A3B, one RTX 5090: a 245,000-id prompt with the K/V stage against the same tree without it.
+# Base [measured 2026-12-27, 0.4.17, no lease, diagnostic]: 2,259 ids/s, 108.4 s; kv_host_bytes 654,311,424, then 1,241,513,984.
+# In 2 MB pages (4,096 positions of one head of K or V, 40 of them over the ten selecting layers) those are 312 and 592 of 2,400, so
+# the card holds 1,808; 1,808 + 312 = 53 x 40: the first reading is a call that ended in positions 212,993..217,088, and the 280
+# pages after it are the last seven rows of pages of every layer. The host held 1.5 layers for the first call's queries and
+# only the prompt's last 28,000 positions of the other eight for the last 30,000 queries, not 3.28 whole layers for all of them.
+# In place at 21.7 GB/s (docs/cards/q4kvstage.card) the first call's 1.5 layers are 61 s [derived]. The 19 s left of 108.4 are
+# FITTED, not derived: they ask that 23 % of the second call's selected rows lie in those last positions. The two older rows
+# (deepctx-q4-kvsplit: 0.26 GB 7,121, 1.64 GB 2,017) ask 26 % and 60 % the same way, so no one share explains the three; the two
+# calls themselves are read from page counts, and the log's `kv room` positions have not been compared with them.
+# Staged [derived], and free of that share: a unit copies at most a layer's live host rows, whatever its queries select. The
+# stage takes 256 pages (one layer at 262,144 positions), so 848 pages, 1.78 GB, end on the host; over 60 units 1.85 s in two
+# calls, 2.2 s in one, a card page copied within the card counted at 500 GB/s in both. Beside the 28.0 s the drafted q8_0 server
+# takes with its K/V on the card (8,764 ids/s, deepctx-q4-kvsplit; f16 on the card has no row at this depth): 29.9..30.2 s,
+# 8,120..8,220 ids/s, +260 %. All on the host: 6.3 s of copies, 7,160.
+# The resource line of one unit at full depth [derived]: card about 470 ms, link 73 ms for 1.78 GB, host CPU and NVMe idle; the
+# copies stand between the card's launches, so the unit is their sum.
+# Decode after it: 256 pages more on the host are 4.5 MB more a step in place, 0.21 ms of 5.83: -3.5 % [derived].
+# Chats against main, rows of their own beside the band below [all derived]. Every 4,096 positions take 40 pages; past what the card
+# holds, H of them lie on the host. A call opens the copy where its longest unit (at most 4,096 ids, 2,048 rows an id) reads more over
+# the link in place than H + 2 x 256 pages: the 256 the copy takes of the K/V are moved to the host once and copied with H. On the host
+# they cost every later step 0.28..0.30 ms of 5.83, which the rule does not count (a call does not know its answer's length).
+# The card holds 1,808 pages by the base above, or 1,640 where the kv spill line prints on_card_positions=167936:
+#   depth 172,000: H 0, never opened        | H 40, from 1,159 ids
+#   depth 185,000: H 32, from 1,536 ids     | H 200, from 322 ids
+# (1) 300-id turns of 128 tokens, ten a row, the chat grown there: its first prompt ends 1,000 ids under on_card_positions. No turn
+#     opens the copy, a turn with host rows says kv_stage=no-room, and prompt and decode are main's: 0 %.
+# (2) The same turns after one cold prompt of 172,000 or 185,000 ids. That prompt opens the copy wherever H is over 0, and its last unit
+#     alone saves 0.09 s (1,808 pages, 185,000), 0.14 s (1,640, 172,000) or 0.81 s (1,640, 185,000). After it the decode is 4.2..4.7 %
+#     under main's, 34..38 ms a turn, and a turn's prompt +14..+5 ms, +1..-8 ms or -25..-33 ms, so at 1,808 pages the chat has lost
+#     what the prompt saved after about two turns. At 1,808 pages and 172,000: 0 %.
+# (3) 4,096-id turns of 128 tokens from a cold 160,000 to 198,000, a unit's card work taken as 288 ms + 1.652 us a position:
+#     1,808 pages: opened by the turn that ends at 185,216; prompts +15, +45, +68, +90 % from there, +26 % over the nine turns, decode
+#     -2.0 % over them. 1,640: opened at 168,320; +24 % rising to +190 %, +105 % over the nine, decode -3.9 %.
+kind: ab
+question: does a card copy of a host layer's K/V, brought once a unit, take the host K/V out of a deep Qwen4 prompt?
+term: prompt ids/s (timings.prompt_per_second) @ depth 245,000 prose, n_predict 128, bloomery-serve at its serving defaults
+  (MTP, BLOOMERY_KV_HOST unset), --ctx-size 262144, Qwen4-35B-A3B UD-Q4_K_XL (1207), RTX 5090 - (stage - base) / base; quick
+  rows before it: 65,536 ids with BLOOMERY_KV_HOST=all, 496 against about 11,100 [derived]; decode tok/s of every row beside it;
+  then the chat rows (1), (2) and (3) above, each against its own prediction there
+unit: %
+predict: +210..+288
+rounds: 2
+condition: both servers of one lease, built the same way, the 5090 alone, the order rotated; no row [cpu-busy], [other-busy] or
+  [cold]; each arm's kv room record holds kv_host_bytes over 1,000,000,000, the stage's 536,870,912 more than the base's
+decide-in: land it, with the decode row beside the prompt row in the notes
+decide-below: read kv_stage on the kv room lines: no-room at 245,000 means the open rule is wrong; copied means the copies run under
+  the lane's rate, so time one copy of host pages before anything else. On row (1) no-room is the prediction, and copied there means
+  the rule left out the move; a row (2) decode more than 6 % under main's means more pages moved than the copy's 256
+decide-above: the staged rate is over the K/V-on-card one (8,764 ids/s); the f16 card work is under q8_0's, re-derive the ceiling

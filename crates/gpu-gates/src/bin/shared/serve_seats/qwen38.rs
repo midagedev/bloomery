@@ -23,7 +23,8 @@
 //!
 //! `--cache-type-k` is the KV cache's format, llama-server's flag and words: a set word wins, then
 //! the `BLOOMERY_QWEN3_KV` lever's; unset, f16, whatever the file's container
-//! ([`KvChoice::choose`]). `--cache-type-v` does not exist: both planes quantize together.
+//! ([`KvChoice::choose_pair`]). `--cache-type-v` gives the values a format of their own; without it
+//! they take the keys'.
 //!
 //! `-ub N` (`--ubatch-size`, llama-server's spelling and its `LLAMA_ARG_UBATCH`) is the most
 //! prompt positions one ubatch walk runs, over `BLOOMERY_QWEN3_UBATCH`, else 4096; a size outside
@@ -493,8 +494,8 @@ use std::time::{Duration, Instant};
 use app::mtp::MtpBody;
 use bloomery_gpu::arch::qwen3moe::ubatch::UBATCH;
 use bloomery_gpu::arch::qwen3moe::{
-    Body38, CHECKPOINT_EVERY, Folder38, Model38, Prompt38, Seq38, TargetRows, checkpoint_budget38,
-    checkpoint_price38, point_row_budget38, seq38_bytes,
+    Body38, CHECKPOINT_EVERY, Folder38, KvStage38, Model38, Prompt38, Seq38, TargetRows,
+    checkpoint_budget38, checkpoint_price38, point_row_budget38, seq38_bytes,
 };
 use bloomery_gpu::autotune::{MCOL_KERNEL, Mcol};
 use bloomery_gpu::checkpoint::bytes;
@@ -541,7 +542,7 @@ use model::arch::qwen35moe::place::{
 use model::placement::churn::ChurnPool;
 use model::placement::ctx_ask::{DEFAULT_SLOTS, Rule, card_experts_floor};
 use model::placement::graphs::CaptureRule;
-use model::placement::slots::{KvSpill, KvSpillTerms};
+use model::placement::slots::{KvOnCard, KvSpill, KvSpillTerms};
 use model::placement::workstation::{
     self, CardSpec, HostNeed, HostRead, POINT_ROWS_RESERVE, host_available_read,
 };
@@ -2982,11 +2983,18 @@ pub fn kv_format_set(cache: KvChoice) -> bool {
 
 /// The `kv spill` record of a slot whose default f16 cache spills to the host inside its context
 /// (`spill`, from [`KvSpillTerms::hint`] on a card with `card_free` bytes free after the load, of
-/// which the draft's stores may still take `draft_grow`):
-/// the positions of a slot the card holds, the host bytes at the context, whether q8_0 keeps the
-/// slot whole or where it stops, and in plain words what that means. A prompt's buffers a run
-/// makes on its first request are not in the reading, so the card holds a little less.
-pub fn kv_spill38(spill: &KvSpill, (card_free, draft_grow): (u64, u64)) -> Record {
+/// which the draft's stores may still take `draft_grow`): the positions of a slot the card holds
+/// before the first host page, the host bytes at the context, whether q8_0 keeps the slot whole
+/// or where it stops, and in plain words what that means. `beside` is what the card holds of f16
+/// once a prompt has the copy it reads host K/V from ([`kv_stage38`]), whose bytes the planes give
+/// up: the host bytes are its, and the sentence names its positions; `None` on a load with no
+/// copy. A prompt's buffers a run makes on its first request are not in the reading, so the card
+/// holds a little less.
+pub fn kv_spill38(
+    spill: &KvSpill,
+    beside: Option<&KvOnCard>,
+    (card_free, draft_grow): (u64, u64),
+) -> Record {
     let q8 = if spill.q8.holds(spill.ctx) {
         "fits".to_owned()
     } else {
@@ -2997,22 +3005,45 @@ pub fn kv_spill38(spill: &KvSpill, (card_free, draft_grow): (u64, u64)) -> Recor
     } else {
         format!("{} positions of a slot", spill.q8.positions)
     };
+    let reads = match beside {
+        Some(card) => format!(
+            "the decode reads them there and a long prompt through a card copy, beside which the card \
+             holds about {} positions",
+            card.positions
+        ),
+        None => "the prompt and the decode read them there".to_owned(),
+    };
     Record::new(&record::KV_SPILL38)
         .w("cache", KvQ8::F16.name())
         .u("slot_ctx", spill.ctx)
         .u("card_free", card_free)
         .u("draft_grow", draft_grow)
         .u("on_card_positions", spill.f16.positions)
-        .u("host_bytes_at_ctx", spill.f16.host_bytes)
+        .u("host_bytes_at_ctx", beside.unwrap_or(&spill.f16).host_bytes)
         .w("q8_0", q8)
         .w(
             "hint",
             format!(
-                "past about {} positions of a slot the prompt and the decode slow down, because the K/V \
-                 is read from the host; --cache-type-k q8_0 keeps {keeps} on the card, at a small \
-                 cost in shallow prompt speed and with output that differs from f16's",
+                "past about {} positions of a slot K/V pages go to the host: {reads}; --cache-type-k \
+                 q8_0 keeps {keeps} on the card, at a small cost in shallow prompt speed and with \
+                 output that differs from f16's",
                 spill.f16.positions
             ),
+        )
+}
+
+/// The `kv stage` record of a load whose prompts read host K/V from a card copy: its bytes, and
+/// when it takes them.
+fn kv_stage38(stage: &KvStage38) -> Record {
+    Record::new(&record::KV_STAGE38)
+        .u("layer_bytes", stage.whole)
+        .w(
+            "policy",
+            "a prompt with K/V on the host reads it a layer at a time from a card copy; the copy \
+             takes layer_bytes of the K/V's own share of the card, whose last pages go to the host \
+             for it, at the first such prompt long enough to pay for that, and gives them back at the \
+             reset that leaves no slot K/V on the host; a shorter prompt, and one with no room for the \
+             copy on the card, reads the host in place",
         )
 }
 
@@ -3259,6 +3290,11 @@ struct Q38 {
     /// The host bytes each slot's K/V planes held at its last `kv room` line
     /// (`BLOOMERY_KV_HOST`; 0 under `off`).
     room_host: Vec<usize>,
+    /// The K/V planes' card copy at the last call, and what each slot's last
+    /// prompt call read host K/V from ([`KvStage38::since`]); none on a load
+    /// with no copy.
+    kv_stage: Option<KvStage38>,
+    stage_read: Vec<&'static str>,
     /// The copy stream and the pinned staging the prompt cache's saves are
     /// made on ([`Seat::snapshots_async`]); none with the cache off.
     lane: Option<SaveLane>,
@@ -3668,7 +3704,9 @@ impl Q38 {
         // Where the default f16 cache leaves the card: the plan's terms read against what the
         // card has free with the load's buffers made and before the ring takes its bytes, the
         // reading the room's first pages are given from, less what the draft's stores still
-        // take as the sequences grow (they give way to the pooled keys, not to the K/V pages).
+        // take as the sequences grow (they give way to the pooled keys, not to the K/V pages). The
+        // copy a prompt reads host K/V from takes its bytes of the same room.
+        let kv_stage = s.model().body(WHAT)?.kv_stage();
         if let Some(terms) = &a.kv_spill {
             let (gpu, _, body) = s.model_mut().body_parts(WHAT)?;
             let (free, _) = gpu.mem_info()?;
@@ -3676,9 +3714,22 @@ impl Q38 {
                 .draft_store_card()
                 .map_or(0, |store| draft_store_grow(a.slots, store));
             let room = u64::try_from(free.saturating_sub(draft))?;
-            if let Some(spill) = terms.hint(room, body.held_growth().is_some()) {
-                kv_spill38(&spill, (u64::try_from(free)?, u64::try_from(draft)?)).eprint();
+            let holds = body.held_growth().is_some();
+            if let Some(spill) = terms.hint(room, holds) {
+                let beside = kv_stage
+                    .map(|stage| room.saturating_sub(stage.whole as u64))
+                    .and_then(|left| terms.hint(left, holds))
+                    .map(|left| left.f16);
+                kv_spill38(
+                    &spill,
+                    beside.as_ref(),
+                    (u64::try_from(free)?, u64::try_from(draft)?),
+                )
+                .eprint();
             }
+        }
+        if let Some(stage) = &kv_stage {
+            kv_stage38(stage).eprint();
         }
         bloomery_gpu_gates::start::stage("stream");
         // The expert stream last: a started ring takes the card's free bytes
@@ -3711,6 +3762,8 @@ impl Q38 {
             cut_line: vec![None; a.slots],
             room: vec![(0, 0); a.slots],
             room_host: vec![0; a.slots],
+            kv_stage,
+            stage_read: vec!["unused"; a.slots],
             lane,
             #[cfg(feature = "vision")]
             vision,
@@ -4114,7 +4167,8 @@ impl Q38 {
     /// `BLOOMERY_KV_HOST` the planes' pages back on the host
     /// ([`Body38::kv_planes_room`]). The line names the slot, its positions,
     /// the bytes its pages hold on the card, those of them another slot maps
-    /// too, the host bytes the planes hold, and their unrounded layout
+    /// too, the host bytes the planes hold, what the slot's last prompt call
+    /// read them from ([`KvStage38::since`]), and their unrounded layout
     /// bytes. The machine reserves page rounding separately before
     /// admission.
     fn print_room(&mut self) -> Result<(), GateError> {
@@ -4122,18 +4176,31 @@ impl Q38 {
         let body = self.s.model().body("bloomery-serve-qwen38")?;
         let ((mapped, layout), shared) = (body.store_room(), body.store_shared());
         let hosted = body.kv_planes_room().1;
-        if self.room[slot] != (mapped, shared) || self.room_host[slot] != hosted {
-            Record::new(&record::KV_ROOM)
+        let stage = body.kv_stage();
+        let read = match (stage, self.kv_stage) {
+            (Some(now), Some(before)) if now.calls != before.calls => now.since(before),
+            _ => self.stage_read[slot],
+        };
+        if self.room[slot] != (mapped, shared)
+            || self.room_host[slot] != hosted
+            || self.stage_read[slot] != read
+        {
+            let r = Record::new(&record::KV_ROOM)
                 .u("slot", slot)
                 .u("positions", self.s.pos())
                 .u("mapped_bytes", mapped)
                 .u("shared_bytes", shared)
-                .u("kv_host_bytes", hosted)
-                .u("layout_bytes", layout)
-                .eprint();
+                .u("kv_host_bytes", hosted);
+            let r = match stage {
+                Some(_) => r.w("kv_stage", read),
+                None => r,
+            };
+            r.u("layout_bytes", layout).eprint();
             self.room[slot] = (mapped, shared);
             self.room_host[slot] = hosted;
         }
+        self.kv_stage = stage;
+        self.stage_read[slot] = read;
         Ok(())
     }
 

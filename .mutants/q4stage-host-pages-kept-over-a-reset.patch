@@ -1,0 +1,13 @@
+# q4stage mutant host-pages-kept-over-a-reset
+# clause: gate-gpu-qwen4exp-e2e (kvst): the arms Both, OtherSlot and Beside, by slot 1's host bytes after both slots' resets
+# site: crates/gpu/src/arch/qwen3moe/body38.rs: the reset that leaves no slot rows on the host leaves the ended sequence's pages there
+--- a/crates/gpu/src/arch/qwen3moe/body38.rs
++++ b/crates/gpu/src/arch/qwen3moe/body38.rs
+@@ -7666,7 +7666,6 @@
+         match self.kv_stage.as_mut() {
+             Some(stage) if self.hosting == 0 => {
+                 stage.release()?;
+-                self.host_pages_back()?;
+             }
+             Some(stage) => stage.close(),
+             None => {}

@@ -1,0 +1,14 @@
+# q4stage mutant open-ignores-the-room
+# clause: gate-gpu-lib: hw_held_a_room_stage_reads_as_its_store_wherever_the_pages_lie
+# site: crates/gpu/src/room/kv_stage.rs: the copy's pages are taken from the card's margin
+--- a/crates/gpu/src/room/kv_stage.rs
++++ b/crates/gpu/src/room/kv_stage.rs
+@@ -276,7 +276,7 @@
+         if self.is_open() {
+             return Ok(true);
+         }
+-        if self.short(keep, leave)? > 0 {
++        if self.lacks(keep, 0)? > 0 {
+             return Ok(false);
+         }
+         match self.rows.grow(None, usize::MAX) {

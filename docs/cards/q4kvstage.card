@@ -1,0 +1,21 @@
+# Qwen4-35B-A3B, one RTX 5090: does a prompt whose K/V lies on the host already collapse at agent depth (65,536 ids)?
+# [derived] a selecting row reads 2,048 rows of 20.5 KB (all layers) in place: 4,096 rows a unit = 172 GB over the link, 7.3 s at 23.5 GB/s;
+# 15.5 such units = 114 s, and about 5 s of card work: 65,536 / 119 = 550 ids/s. The same model gives 465 s measured at 245,000 as 26 + 440.
+# This row is the prompt pass before the K/V stage. With the stage (crates/gpu/src/room/kv_stage.rs, RoomStage) a unit copies a
+# host layer's live rows once: 16 units of 67 MB a layer on average at the lane's 24.5 GB/s = 0.47 s for the ten layers beside
+# the unset server's time: about 11,100 ids/s with every page on the host [derived]. 245,000 ids: docs/cards/q4kvstage-ab.card.
+kind: profile
+question: at 65,536 ids, how slow is a prompt whose K/V pages all lie on the host, against the unset server whose pages still fit the card?
+term: prompt ids/s (timings.prompt_per_second) @ depth 65,536 prose, n_predict 128, BLOOMERY_KV_HOST=all, bloomery-serve at its other
+  serving defaults, Qwen4-35B-A3B UD-Q4_K_XL (1207), RTX 5090; the unset server at the same depth is the co-row
+unit: ids/s
+predict: 450..800
+condition: one lease, the 5090 alone, 2 rounds, no row [cpu-busy], [other-busy] or [cold]; the arm's kv room record holds kv_host_bytes
+  over 1,000,000,000 and the unset arm's holds 0
+decide-in: open the round that gives the qwen38 prompt pass the K/V stage (room/kv_stage.rs); its own A/B is at 245,000 ids unset
+decide-below: under 450: the same round, and read the drafts' own prompt walk for a second reader of host rows
+decide-above: over 800 the per-row model is wrong; over 4,000 drop the finding at agent depth and keep it for 160,000 ids and more only
+# outcome 2026-12-27, bloomery-serve 0.4.17, --ctx-size 262144, one slot, MTP at its default, no lease and downloads running
+#  (diagnostic, one row an arm): BLOOMERY_KV_HOST=all read 65,536 ids at 496 ids/s (132.2 s, kv_host_bytes 1426063360) and 4,096
+#  ids at 658; the unset server 12,085 and 14,217 (kv_host_bytes 0). Inside the band: a query reads its rows in place at
+#  21.7 GB/s [derived: 65,536 x 42 MB over the 126.8 s between the arms].

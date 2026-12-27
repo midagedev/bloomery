@@ -219,6 +219,8 @@ use crate::ple::{PleConvArgs, PleGateArgs};
 use crate::prompt_timing::Mark;
 use crate::q38::{CardSharedAddArgs, CardTierAccArgs, EmbedIo, SharedAddArgs};
 use crate::qsa::{self, KeyAppendArgs, PoolArgs, SelectArgs};
+use crate::room::Roomed;
+use crate::room::kv_stage::RoomStage;
 use crate::site::{self, DenseActs, Gated, GatedIo, SiteWeight, SwigluRows, WideKernels};
 use crate::tensor::{DeviceTensor, Window, WindowMut};
 use cuda_core::{CudaEvent, CudaStream, DeviceBuffer};
@@ -1832,6 +1834,11 @@ pub(super) struct WideParts<'a> {
     pub(super) c: Ctx38<'a>,
     pub(super) plans: &'a [Layer38],
     pub(super) stores: &'a mut [Store38],
+    /// The card copy a selecting layer's flashes read its planes from while
+    /// some of their rows lie on the host, no layer's when the walk starts;
+    /// none on a load whose planes are read in place wherever they lie
+    /// (`Body38::kv_stage`).
+    pub(super) kv_stage: Option<&'a mut RoomStage<KvPlanes>>,
     pub(super) ple_ring: &'a mut DeviceBuffer<f32>,
     pub(super) s: &'a mut Arena38,
     pub(super) x: &'a mut Wide38,
@@ -2210,8 +2217,9 @@ impl WideParts<'_> {
                 narrow(c, x, u, keep)
             }
             (Mixer38::Qsa(q), Store38::Qsa { kv, ring, pooled }) => {
-                let planes = (&mut **kv, ring, &mut **pooled);
-                let split = qsa(c, q, planes, (s, x), (u, keep), sink)?;
+                let planes = (kv, ring, &mut **pooled);
+                let stage = (self.kv_stage.as_deref_mut(), l);
+                let split = qsa(c, q, planes, stage, (s, x), (u, keep), sink)?;
                 u.split = Some(split);
                 Ok(())
             }
@@ -2683,16 +2691,21 @@ fn gdn(
 /// mix in `s.mixed`, its output projection into the unit's `y`. Every row goes
 /// through the projections, the pool and the appends; the flash, the gate
 /// and the output projection run over the last `keep` of them, the unit cut
-/// to those first ([`narrow`]). Returns the unit's rows that select nothing
-/// and those that select.
+/// to those first ([`narrow`]). The flashes read the planes from `stage`'s
+/// copy, this layer's visit of it by the layer's number, where they read rows
+/// on the host more often than the copy brings them over
+/// ([`RoomStage::read`]): the unit's own rows are appended by then, so the
+/// copy holds every row a query reads. Returns the unit's rows that select
+/// nothing and those that select.
 fn qsa(
     c: &Ctx38<'_>,
     qp: &QsaPlan,
     (kv, ring, pooled): (
-        &mut KvPlanes,
+        &mut Roomed<KvPlanes>,
         &mut DeviceBuffer<u16>,
         &mut DeviceBuffer<u16>,
     ),
+    (stage, l): (Option<&mut RoomStage<KvPlanes>>, usize),
     (s, x): (&mut Arena38, &mut Wide38),
     (u, keep): (&mut UnitRows38, usize),
     sink: FaultSink,
@@ -2777,6 +2790,12 @@ fn qsa(
     if m == 0 {
         return Ok(split);
     }
+    // Every row reads at most the selection's keys, each of them a live row.
+    let live = u.pos0 + m;
+    let kv: &KvPlanes = match stage {
+        Some(stage) => stage.read(l, kv, live, m * live.min(geo::TOP_K))?,
+        None => kv,
+    };
     let g = c.geo;
     if dense > 0 {
         // SAFETY: rows t0 .. t0 + dense <= t0 + m (the unit's rows before the

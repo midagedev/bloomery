@@ -1,0 +1,14 @@
+# q4stage mutant never-opened
+# clause: gate-gpu-qwen4exp-e2e (kvst): the arms Host, Both and Beside, by what each call read (no-room for copied)
+# site: crates/gpu/src/arch/qwen3moe/body38.rs: a prompt call takes no pages for the copy, so every host row is read in place
+--- a/crates/gpu/src/arch/qwen3moe/body38.rs
++++ b/crates/gpu/src/arch/qwen3moe/body38.rs
+@@ -5845,7 +5845,7 @@
+         let (gpu, _, body) = self.body_parts(WHAT_B)?;
+         body.prompt_calls += 1;
+         if path == Prompt38::Gemm {
+-            body.open_kv_stage(start, n, others)?;
++            let _ = others;
+         }
+         body.fit_stores(start, n)?;
+         body.note_host_rows(end);

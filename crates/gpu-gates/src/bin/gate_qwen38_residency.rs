@@ -183,7 +183,8 @@
 //!   pages, the host takes them, no slot anywhere is withdrawn (the host
 //!   took the pages, not the machine; the pooled keys, already backed, ask
 //!   the card nothing) and the replayed ids are the first run's bit for
-//!   bit. Mutant: the store ignoring the lever, which makes the machine
+//!   bit; a prompt call over those rows then reads them in place, no card
+//!   copy of them and no slot withdrawn for one. Mutant: the store ignoring the lever, which makes the machine
 //!   withdraw for the pages instead.
 //! - `slots_drafted`: a drafted pass of two slots' verify rows folds each
 //!   slot's accepted rows — slot 0 keeping one of its three rows, slot 1
@@ -1943,7 +1944,11 @@ mod gate {
     /// same pointer whatever backs them. Mutant: the store ignoring `spill`
     /// — the growth's pages refuse on the card, the machine withdraws
     /// expert slots for them and the clause reds by a layer's withdrawn
-    /// count above 0.
+    /// count above 0. Then one more [`FLOOR_PROMPT`]-id prompt call reads
+    /// those host rows with no page left for the card copy a call reads them
+    /// from (`Body38::kv_stage`): it runs, reading them in place, the copy
+    /// holding no byte, and still no slot is withdrawn for it. Mutant: the
+    /// copy's pages asked of the machine.
     fn kvspill_clause(
         path: &Path,
         inputs: &mut PlanInputs,
@@ -2023,7 +2028,26 @@ mod gate {
             loose.len(),
             verdict(ids_ok)
         );
-        let spill_ok = hosted > 0 && none_withdrawn;
+        let before = s.model().body(NAME)?.kv_stage();
+        let _next = s.prompt(&ids, Want::Argmax)?.argmax();
+        let stage = s.model().body(NAME)?.kv_stage();
+        let withdrawn = withdrawn_slots(&s)?;
+        let read = stage.zip(before).map(|(now, b)| now.since(b));
+        // An integrated card reads its planes in place and holds no copy.
+        let in_place = match (stage, read) {
+            (Some(st), Some(read)) => st.mapped == 0 && read == "no-room",
+            _ => spec.integrated,
+        };
+        let stage_ok = in_place && withdrawn.iter().all(|&(_, w)| w == 0);
+        println!(
+            "kvspill: a prompt call of {} ids over those rows, the card without a page for their \
+             copy: read {read:?} (want no-room), the copy {stage:?}, withdrawn {:?} slots a layer: \
+             {}",
+            ids.len(),
+            withdrawn.iter().map(|&(_, w)| w).collect::<Vec<_>>(),
+            verdict(stage_ok)
+        );
+        let spill_ok = hosted > 0 && none_withdrawn && stage_ok;
         println!(
             "kvspill: the host took the pages, not the machine (idle free {} B before the \
              squeeze, printed): {}",

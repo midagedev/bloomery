@@ -1,0 +1,14 @@
+# q4stage mutant own-rows-left-out
+# clause: gate-gpu-qwen4exp-e2e (kvst): the arms Host and Both
+# site: crates/gpu/src/arch/qwen3moe/wide38.rs: the copy ends before the unit's own rows
+--- a/crates/gpu/src/arch/qwen3moe/wide38.rs
++++ b/crates/gpu/src/arch/qwen3moe/wide38.rs
+@@ -2793,7 +2793,7 @@
+     // Every row reads at most the selection's keys, each of them a live row.
+     let live = u.pos0 + m;
+     let kv: &KvPlanes = match stage {
+-        Some(stage) => stage.read(l, kv, live, m * live.min(geo::TOP_K))?,
++        Some(stage) => stage.read(l, kv, u.pos0, m * live.min(geo::TOP_K))?,
+         None => kv,
+     };
+     let g = c.geo;

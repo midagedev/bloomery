@@ -283,6 +283,23 @@
 //!   card bytes and host bytes (the pooled keys, which stay on the card,
 //!   apart). The fixture tier runs it on the small file; the clause needs no
 //!   oracle, being the engine against itself.
+//! - (kvst) the card copy a ubatch reads host K/V from (`Body38::kv_stage`), over
+//!   the two slots of six loads: the planes on the card; on the host; on the card
+//!   until slot 0's second call, which outgrows it; on the host with no room on
+//!   the card for the copy; and slot 0's on the card with slot 1's past it, once
+//!   with that room taken by slot 0 and once with it free. Each runs the same
+//!   calls, every one as two units: slot 0's first below the selection's onset,
+//!   one over it, one past it, slot 1's, slot 0's from a cut at the first's end,
+//!   and slot 0's after a reset. Every call's logits row and id are the card
+//!   load's bit for bit, and each call read host K/V from where its arm says
+//!   ([`KvStage38::since`]): from the copy at every selecting layer that reads for
+//!   more than the call's last row, in place without the copy's room, not at all
+//!   where the slot's planes lie on the card. The copy keeps its pages over a
+//!   reset of slot 0 while slot 1 has rows on the host, gives them back at the
+//!   reset that leaves neither any, and takes none for a call of one id. That
+//!   reset gives back slot 1's host pages too where the card may hold them, and
+//!   none where the lever keeps every plane on the host. A call of two ids with
+//!   host rows takes the copy only where that costs the link less than its reads.
 //! - (r) refusals: `Prompt38::parse` takes `step`, `pass`, `gemm` and `auto`
 //!   and refuses any other name by name; the image placeholder
 //!   the header's image placeholder (`ple.image_token_id`) as a step, as a pass and as a ubatch is refused by name
@@ -396,8 +413,8 @@ mod gate {
     use crate::qwen38_open::{Open38, Opened38, PlanFacts, Planned38};
 
     use bloomery_gpu::arch::qwen3moe::{
-        Body38, LayerKind38, Prompt38, Qwen38Model, RouteTap, Seq38, SplitWalk, Store38Host,
-        TargetRows, checkpoint_bytes, seq_positional_bytes, seq38_bytes,
+        Body38, KvStage38, LayerKind38, Prompt38, Qwen38Model, RouteTap, Seq38, SplitWalk,
+        Store38Host, TargetRows, checkpoint_bytes, seq_positional_bytes, seq38_bytes,
     };
     use bloomery_gpu::head::Head;
     use bloomery_gpu::host::PassKind;
@@ -1149,6 +1166,347 @@ mod gate {
             verdict(logits_ok && ids_ok && room_ok)
         );
         Ok(logits_ok && ids_ok && room_ok)
+    }
+
+    /// The end of the `kvstage` clause's first call, which the cut goes back to (a slot of [`CTX`]
+    /// keeps two checkpoints, its first and its last): the rows of each plane buffer to here lie
+    /// on its first page, and those of the second call go on to its other.
+    const STAGE_CUT: usize = 1_000;
+    /// The first position whose rows lie on a plane buffer's other page, a second head's.
+    const STAGE_SIDE: usize = 1_024;
+    /// The `kvstage` clause's prompt calls ([`stage_calls`]).
+    const STAGE_CALLS: usize = 6;
+
+    /// Where a `kvstage` arm's planes lie, and whether the card has room for their copy.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum StageArm {
+        Card,
+        Host,
+        /// The card held down to what slot 0's first call takes of it and a quarter of the copy
+        /// past its margin: the second call finds the room under the copy's bytes and sends the
+        /// first's pages to the host for it, so a key head's rows cross from the host to the card.
+        Both,
+        /// The planes on the host, the card held down to half the copy past its margin until the
+        /// reset.
+        HostNoRoom,
+        /// The card held down to slot 0's planes and half the copy past its margin: slot 0 holds
+        /// the room, slot 1's planes lie on the host past that half.
+        OtherSlot,
+        /// The card held down to slot 0's planes, the copy and a quarter of it past its margin:
+        /// slot 1's call takes the copy, and slot 0 never reads one.
+        Beside,
+    }
+
+    impl StageArm {
+        fn word(self) -> KvHost {
+            match self {
+                StageArm::Card => KvHost::Off,
+                StageArm::Host | StageArm::HostNoRoom => KvHost::All,
+                StageArm::Both | StageArm::OtherSlot | StageArm::Beside => KvHost::Spill,
+            }
+        }
+
+        /// The bytes past the margin the arm leaves the card, `whole` one layer's planes, which the
+        /// copy takes too. Slot 0's first call takes half of a slot's ([`STAGE_CUT`]).
+        fn room(self, whole: usize) -> Option<usize> {
+            let slot = n_qsa() * whole;
+            match self {
+                StageArm::Card | StageArm::Host => None,
+                StageArm::Both => Some(slot / 2 + whole / 4),
+                StageArm::HostNoRoom => Some(whole / 2),
+                StageArm::OtherSlot => Some(slot + whole / 2),
+                StageArm::Beside => Some(slot + whole + whole / 4),
+            }
+        }
+
+        /// What each call of [`stage_calls`] reads host K/V from ([`KvStage38::since`]): slot 1's
+        /// is the fourth, and the sixth runs with the card's memory no longer held.
+        fn reads(self) -> [Option<&'static str>; STAGE_CALLS] {
+            let but = |rest: &'static str, at: usize, word: &'static str| {
+                let mut reads = [Some(rest); STAGE_CALLS];
+                reads[at] = Some(word);
+                reads
+            };
+            match self {
+                StageArm::Card => [None; STAGE_CALLS],
+                StageArm::Host => [Some("copied"); STAGE_CALLS],
+                StageArm::Both => but("copied", 0, "unused"),
+                StageArm::HostNoRoom => but("no-room", 5, "copied"),
+                StageArm::OtherSlot => but("unused", 3, "no-room"),
+                StageArm::Beside => but("unused", 3, "copied"),
+            }
+        }
+
+        /// Whether the two slots' planes, their (card, host) bytes, lie where the arm puts them.
+        fn placed(self, [zero, one]: [(usize, usize); 2]) -> bool {
+            let sides = |(card, host): (usize, usize)| (card > 0, host > 0);
+            match self {
+                StageArm::Card => (sides(zero), sides(one)) == ((true, false), (true, false)),
+                StageArm::Host | StageArm::HostNoRoom => {
+                    (sides(zero), sides(one)) == ((false, true), (false, true))
+                }
+                StageArm::Both => sides(zero) == (true, true) && one.1 > 0,
+                StageArm::OtherSlot => sides(zero) == (true, false) && one.1 > 0,
+                StageArm::Beside => (sides(zero), sides(one)) == ((true, false), (true, true)),
+            }
+        }
+    }
+
+    /// What one `kvstage` arm read: each call's logits row, as bits, and id; what each read host
+    /// K/V from; the two slots' planes' (card, host) bytes, each after its last call before the
+    /// cut, and slot 1's after both slots' resets; the copy after slot 0's reset, after the calls
+    /// and after a reset of both slots and a call of one id, whose row reads the planes once; the
+    /// copy's card bytes after a call of two ids, where the arm makes it ([`short_turn`]).
+    struct StageRun {
+        calls: Vec<(Vec<u32>, u32)>,
+        reads: Vec<Option<&'static str>>,
+        planes: [(usize, usize); 2],
+        rest: (usize, usize),
+        stage: [Option<KvStage38>; 3],
+        turn: Option<usize>,
+    }
+
+    /// Card memory held until about `leave` bytes are free, a page more at most.
+    fn hold_card_to(
+        gpu: &bloomery_gpu::Gpu,
+        leave: usize,
+    ) -> Result<Vec<DeviceBuffer<u32>>, GateError> {
+        const CHUNK: usize = 1 << 30;
+        gpu.settle_frees()?;
+        let page = gpu.allocation_granularity()?;
+        let mut held = Vec::new();
+        loop {
+            let over = gpu.mem_info()?.0.saturating_sub(leave) / page * page;
+            if over == 0 {
+                return Ok(held);
+            }
+            held.push(DeviceBuffer::zeroed(gpu.stream(), over.min(CHUNK) / 4)?);
+        }
+    }
+
+    /// The clause's calls on `m`: `ids` to [`STAGE_CUT`], past [`ONSET`] and 400 more on slot 0,
+    /// `other` on slot 1, `other` from the cut on slot 0, and `other` on slot 0 after a reset,
+    /// before which the card memory in `held` is given back: a copy the card had no room for
+    /// finds it then. After them both slots are reset, and slot 1 runs one id.
+    fn stage_calls(
+        m: &mut Qwen38Model,
+        held: Vec<DeviceBuffer<u32>>,
+        ids: &[u32],
+        other: &[u32],
+    ) -> Result<StageRun, GateError> {
+        let mut calls: Vec<(Vec<u32>, u32)> = Vec::new();
+        let mut reads = Vec::new();
+        let mut call = |m: &mut Qwen38Model, ids: &[u32]| -> Result<(usize, usize), GateError> {
+            let before = m.body("kvstage")?.kv_stage();
+            let id = m.prompt38(ids, Prompt38::Gemm)?;
+            calls.push((m.logits()?.iter().map(|v| v.to_bits()).collect(), id));
+            let body = m.body("kvstage")?;
+            reads.push(body.kv_stage().zip(before).map(|(now, b)| now.since(b)));
+            Ok(body.kv_planes_room())
+        };
+        m.select_slot(0)?;
+        call(m, &ids[..STAGE_CUT])?;
+        call(m, &ids[STAGE_CUT..2_304])?;
+        let zero = call(m, &ids[2_304..2_704])?;
+        m.select_slot(1)?;
+        let one = call(m, &other[..2_200])?;
+        m.select_slot(0)?;
+        m.rollback(u32::try_from(STAGE_CUT)?)?;
+        call(m, &other[..1_704])?;
+        drop(held);
+        m.gpu().settle_frees()?;
+        m.reset()?;
+        let reset = m.body("kvstage")?.kv_stage();
+        call(m, &other[..2_500])?;
+        let after = m.body("kvstage")?.kv_stage();
+        for slot in [0, 1] {
+            m.select_slot(slot)?;
+            m.reset()?;
+        }
+        let rest = m.body("kvstage")?.kv_planes_room();
+        let _id = m.prompt38(&other[..1], Prompt38::Gemm)?;
+        Ok(StageRun {
+            calls,
+            reads,
+            planes: [zero, one],
+            rest,
+            stage: [reset, after, m.body("kvstage")?.kv_stage()],
+            turn: None,
+        })
+    }
+
+    /// The copy's card bytes after a call of two ids on slot 1, the card held down to `leave` bytes
+    /// past what the pooled keys may still take, `keys` at the load: the call's rows are the last of
+    /// each plane buffer's first page, which lie on the card, and the first of the other.
+    fn short_turn(
+        m: &mut Qwen38Model,
+        (leave, keys): (usize, usize),
+        ids: &[u32],
+    ) -> Result<usize, GateError> {
+        // What the slot's own keys have taken of `keys`.
+        let taken = |m: &Qwen38Model| -> Result<usize, GateError> {
+            Ok(keys - m.body("kvstage")?.held_growth().unwrap_or(0))
+        };
+        m.select_slot(0)?;
+        let zero = taken(m)?;
+        m.select_slot(1)?;
+        m.reset()?;
+        let _id = m.prompt38(&ids[..STAGE_SIDE - 1], Prompt38::Gemm)?;
+        let to_come = keys - zero - taken(m)?;
+        let _held = hold_card_to(m.gpu(), leave + to_come)?;
+        let _id = m.prompt38(&ids[STAGE_SIDE - 1..=STAGE_SIDE], Prompt38::Gemm)?;
+        Ok(m.body("kvstage")?.kv_stage().map_or(0, |s| s.mapped))
+    }
+
+    /// One arm of the `kvstage` clause: a load of two slots with checkpoints on, planned with no
+    /// card budget, which would count the card's room for it, its experts where `experts` says, its
+    /// planes and the card's room as `arm` says, and its calls ([`stage_calls`]).
+    fn stage_arm(
+        arm: StageArm,
+        experts: Experts,
+        ids: &[u32],
+        other: &[u32],
+    ) -> Result<StageRun, GateError> {
+        let card = card()?;
+        let kv_host = arm.word();
+        let levers = PlanLevers {
+            kv_host,
+            ..PlanLevers::default()
+        };
+        let mut m = Open38 {
+            card,
+            ctx: CTX,
+            ub: bloomery_gpu::arch::qwen3moe::ubatch::ubatch_for(CTX)?,
+            experts,
+            slots: 2,
+            plan_levers: &levers,
+            host: cfg().host,
+            room: None,
+            residency: Residency::Off,
+            kv: KvQ8::F16,
+            kv_host,
+        }
+        .plan(open_split()?)?
+        .open()?
+        .model;
+        m.add_slots(2)?;
+        let body = m.body_parts("kvstage")?.2;
+        body.set_split_walk(SplitWalk::Every)?;
+        body.set_checkpoints(true);
+        let (whole, keys) = (
+            body.kv_stage().map_or(0, |s| s.whole),
+            body.held_growth().unwrap_or(0),
+        );
+        let margin = usize::try_from(card.margin())?;
+        let held = match arm.room(whole) {
+            Some(room) => hold_card_to(m.gpu(), margin + keys + room)?,
+            None => Vec::new(),
+        };
+        let mut run = stage_calls(&mut m, held, ids, other)?;
+        if arm == StageArm::Both {
+            run.turn = Some(short_turn(&mut m, (margin + whole / 4, keys), other)?);
+        }
+        Ok(run)
+    }
+
+    /// (kvst): the copy a ubatch reads host K/V from (module doc). The fixture's experts all lie on
+    /// the card, so its last layer, a selecting one, reads for a call's last row alone, fewer rows
+    /// than there are: it reads in place, uncounted, and the one other selecting layer's visit is
+    /// the copy's last of a call and its first of the next, which a copy left open over a cut, a
+    /// slot or a reset answers with rows no longer there. The real file's experts lie on the host,
+    /// and every selecting layer is a visit. An integrated card reads its planes in place wherever
+    /// they lie, so its load holds no copy, and the arms that hold the card's memory down, which is
+    /// the host's there, do not run. Mutants: the copy taken before the unit's own rows, a second
+    /// unit's rows left out of it, the copy left open over a call, no pages taken for it, its
+    /// pages taken without reading the card's room, no page sent to the host for it, a copy that
+    /// ends where a head's rows change sides, its pages given back while the other slot has rows
+    /// on the host, kept when no slot has, taken for a call that reads its rows once, or for one
+    /// whose reads do not pay for the pages it sends to the host, and the planes' host pages kept
+    /// over the reset that leaves no slot rows there.
+    fn kv_stage() -> Result<bool, GateError> {
+        let ids = prose_ids("qwen4exp", CTX)?;
+        let other: Vec<u32> = ids.iter().rev().copied().collect();
+        let (experts, in_place) = match Tier::from_env()? {
+            Tier::Fixture => (
+                Experts::Card,
+                usize::from(qsa_layers().last() == Some(&(n_layer() - 1))),
+            ),
+            Tier::Real => (Experts::Host, 0),
+        };
+        let integrated = card()?.integrated;
+        let arms: &[StageArm] = match integrated {
+            true => &[StageArm::Card, StageArm::Host],
+            false => &[
+                StageArm::Card,
+                StageArm::Host,
+                StageArm::Both,
+                StageArm::HostNoRoom,
+                StageArm::OtherSlot,
+                StageArm::Beside,
+            ],
+        };
+        let every = (STAGE_CALLS * (n_qsa() - in_place)) as u64;
+        let mut want: Option<Vec<(Vec<u32>, u32)>> = None;
+        let mut ok = true;
+        for &arm in arms {
+            let run = stage_arm(arm, experts, &ids, &other)?;
+            let want = want.get_or_insert_with(|| run.calls.clone());
+            let parted: Vec<usize> = (0..STAGE_CALLS)
+                .filter(|&i| run.calls.get(i) != want.get(i))
+                .collect();
+            let reads = match integrated {
+                true => [None; STAGE_CALLS],
+                false => arm.reads(),
+            };
+            let copied = Some("copied");
+            let copy = match run.stage {
+                [None, None, None] => integrated || arm == StageArm::Card,
+                [Some(reset), Some(s), Some(end)] => {
+                    let holds = |read: bool| if read { s.whole } else { 0 };
+                    let visited = arm != StageArm::Host || s.visits >= every;
+                    // Slot 1's rows, read from the copy by the fourth call, still stand there.
+                    reset.mapped == holds(reads[3] == copied)
+                        && s.mapped == holds(reads.contains(&copied))
+                        && end.mapped == 0
+                        && visited
+                }
+                _ => false,
+            };
+            // Slot 1's rows are over and the card has room for its pages.
+            let hosted = match arm.word() {
+                KvHost::All => run.planes[1].1,
+                KvHost::Off | KvHost::Spill => 0,
+            };
+            // Two ids read their rows twice, so the copy pays where the host holds over twice the
+            // bytes it takes of the planes' on the card, a quarter of it free.
+            let turn = run.turn.map(|_| {
+                let whole = run.stage[1].map_or(0, |s| s.whole);
+                let (host, short) = (n_qsa() * whole / 2 - whole / 4, whole - whole / 4);
+                if host > 2 * short { whole } else { 0 }
+            });
+            let one = parted.is_empty()
+                && run.turn == turn
+                && arm.placed(run.planes)
+                && run.reads[..] == reads
+                && copy
+                && run.rest.1 == hosted;
+            println!(
+                "kvstage {arm:?}: calls apart from the card load's {parted:?} of {STAGE_CALLS}, \
+                 the slots' planes (card, host) {:?}, slot 1's after both resets {:?} (want \
+                 {hosted} B on the host), host K/V read by call {:?} (want {reads:?}), \
+                 the copy after slot 0's reset, after the calls (at least {every} visits on the \
+                 host arm) and after both slots' and a call of one id {:?}, its card bytes after a \
+                 call of two ids {:?} (want {turn:?}) {}",
+                run.planes,
+                run.rest,
+                run.reads,
+                run.stage,
+                run.turn,
+                verdict(one)
+            );
+            ok &= one;
+        }
+        Ok(ok)
     }
 
     fn kv_q8(toks: &[u32], ties: &mut usize) -> Result<bool, GateError> {
@@ -6707,6 +7065,9 @@ mod gate {
     const KV_CLAUSE: &str = "(kv) the q8_0 cache: store bytes, graph = eager = pass, D3K's step";
     const KV_HOST_CLAUSE: &str =
         "(kvh) BLOOMERY_KV_HOST=all: the planes on the host, the same bits";
+    /// (kvst)'s clause line.
+    const KV_STAGE_CLAUSE: &str =
+        "(kvst) a ubatch's card copy of host K/V: the same bits, and in place with no room for it";
 
     pub fn run() -> Result<(), GateError> {
         let mut ok = init()?;
@@ -6775,6 +7136,8 @@ mod gate {
         ok &= kv_q8(&toks, &mut ties)?;
         tier::sc(KV_HOST_CLAUSE)?;
         ok &= kv_host()?;
+        tier::sc(KV_STAGE_CLAUSE)?;
+        ok &= kv_stage()?;
         tier::sc("(z) the PLE table on the NVMe tier = on the host")?;
         ok &= ple_nvme(&toks)?;
         tier::sc("(y) resident slots: the plan's bytes and the harness's contracts")?;

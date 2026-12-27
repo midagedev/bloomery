@@ -1,0 +1,16 @@
+# q4stage mutant close-keeps-the-visit
+# clause: gate-gpu-lib: a_visit_brings_its_new_rows_alone (needs no card); gate-gpu-qwen4exp-e2e (kvst): the arms Host and Both on the fixture
+# site: crates/gpu/src/room/kv_stage.rs: a closed copy still answers its last visit
+--- a/crates/gpu/src/room/kv_stage.rs
++++ b/crates/gpu/src/room/kv_stage.rs
+@@ -47,9 +47,7 @@
+         self.visit == Some(visit)
+     }
+ 
+-    fn close(&mut self) {
+-        self.visit = None;
+-    }
++    fn close(&mut self) {}
+ 
+     /// The rows of visit `visit`'s first `through` positions here once `load` has copied those of the
+     /// positions it is given: every one of them, or for the visit whose rows are here those past its last.

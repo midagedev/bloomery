@@ -1,0 +1,14 @@
+# q4stage mutant new-rows-left-out
+# clause: gate-gpu-lib: a_visit_brings_its_new_rows_alone (needs no card); gate-gpu-qwen4exp-e2e (kvst): the arms Host and Both
+# site: crates/gpu/src/room/kv_stage.rs: a visit's later units read the copy without their own rows
+--- a/crates/gpu/src/room/kv_stage.rs
++++ b/crates/gpu/src/room/kv_stage.rs
+@@ -62,7 +62,7 @@
+     ) -> Result<(), GpuError> {
+         let held = self.is(visit).then_some(self.through);
+         self.close();
+-        load(held.map_or(0, |h| h.min(through))..through)?;
++        load(held.map_or(0, |_| through)..through)?;
+         self.visit = Some(visit);
+         self.through = held.map_or(through, |h| h.max(through));
+         self.opened += u64::from(held.is_none());
