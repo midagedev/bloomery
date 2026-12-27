@@ -109,6 +109,21 @@
       "error": "TemplateError: reasoning_effort error : medium, should be no_think/low/high/max"
     },
     {
+      "name": "reasoning_effort of no list, through the kwargs",
+      "body": {
+        "chat_template_kwargs": {
+          "reasoning_effort": "sideways"
+        },
+        "messages": [
+          {
+            "content": "Hi",
+            "role": "user"
+          }
+        ]
+      },
+      "error": "TemplateError: reasoning_effort error : sideways, should be no_think/low/high/max"
+    },
+    {
       "name": "reasoning_effort high through the kwargs and low on the body: the kwargs win",
       "body": {
         "chat_template_kwargs": {

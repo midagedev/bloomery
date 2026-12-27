@@ -1062,23 +1062,41 @@ models (the --model word is optional with a model file: the file's architecture 
         start::exit_serve(NAME, Err(e), unnamed, |_| Vec::new())
     }
 
-    /// The address a start listens on, read as the seats read it (`--host` and `--port`, under
-    /// llama-server's variables), bound before the fetch ([`start::bind_early`]): the listener
-    /// answers 503 `loading`, and the handle moves its phase and its download's bytes as the start
-    /// goes on.
-    fn bind_start(rest: &[String]) -> Result<Progress, GateError> {
-        let env = llama_launch::llama_env(std::env::vars_os())?;
-        let (args, _) = llama_launch::seat_args(rest.to_vec(), &env, llama_launch::SERVE)?;
+    /// What a start binds with before its seat is known ([`bind_start`]): the address, and the keys
+    /// its `POST /shutdown` is held to.
+    struct Early {
+        host: String,
+        port: u16,
+        keys: serve::flag::ApiKeys,
+    }
+
+    /// `rest`'s `--host`, `--port` and key flags under the variables of `env`, read as the seats read
+    /// them ([`llama_launch::seat_args`], [`llama_launch::serve_args`]).
+    fn early_listen(rest: &[String], env: &[(String, String)]) -> Result<Early, GateError> {
+        let (args, _) = llama_launch::seat_args(rest.to_vec(), env, llama_launch::SERVE)?;
         let mut host = bloomery_gpu_gates::bind::DEFAULT_HOST.to_owned();
         let mut port = bloomery_gpu_gates::bind::DEFAULT_PORT;
+        let mut keys = serve::flag::ApiKeys::default();
         for (flag, value) in llama_launch::serve_args(&args) {
             match (flag.as_str(), value) {
                 ("--host", Some(v)) => host.clone_from(v),
                 ("--port", Some(v)) => port = serve::flag::number("--port", v)?,
+                (f, Some(v)) if serve::flag::KEYS.contains(&f) => {
+                    keys.add(f, v).map_err(|e| Refusal::new(Code::Usage, e))?;
+                }
                 _ => {}
             }
         }
-        let progress = start::bind_early(&host, port).map_err(ServeError::Io)?;
+        Ok(Early { host, port, keys })
+    }
+
+    /// The listener of a start, bound before the fetch ([`start::bind_early`]) as [`early_listen`]
+    /// reads the arguments: it answers 503 `loading`, and the handle moves its phase and its
+    /// download's bytes as the start goes on.
+    fn bind_start(rest: &[String]) -> Result<Progress, GateError> {
+        let env = llama_launch::llama_env(std::env::vars_os())?;
+        let Early { host, port, keys } = early_listen(rest, &env)?;
+        let progress = start::bind_early(&host, port, keys).map_err(ServeError::Io)?;
         progress.phase(Phase::Plan);
         let written = progress.clone();
         model_file::on_transfer(move |done, total| written.bytes(done, total));
@@ -2655,6 +2673,157 @@ models (the --model word is optional with a model file: the file's architecture 
                 said.message
             );
             assert_eq!(said.code, Code::NoDevice);
+        }
+
+        /// The keys a start holds a `POST /shutdown` to before its server is up are the ones the
+        /// server will have, wherever a switch stands on the line: before the key, and last on it
+        /// with the key read from its variable, which the launcher puts behind the line. The address
+        /// is read from the same pairs. Mutant: `--no-keep-cache` taken out of the launcher's
+        /// `SWITCHES` (a line that has it reads no key, or no host).
+        #[test]
+        fn the_early_listener_has_the_seat_s_keys_beside_a_switch() {
+            // The set as its flags make it, printed: the type compares no other way.
+            let set = |keys: &[&str]| {
+                let mut set = serve::flag::ApiKeys::default();
+                for key in keys {
+                    set.add("--api-key", key).expect("a key");
+                }
+                format!("{set:?}")
+            };
+            let env = |vars: &[(&str, &str)]| -> Vec<(String, String)> {
+                vars.iter()
+                    .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+                    .collect()
+            };
+            const NONE: &[(&str, &str)] = &[];
+            const KEY: &[(&str, &str)] = &[("LLAMA_API_KEY", "sk-var")];
+            let cases: [(&str, &[(&str, &str)], &[&str]); 8] = [
+                ("--slot-save-path /d --api-key sk-one", NONE, &["sk-one"]),
+                (
+                    "--slot-save-path /d --no-keep-cache --api-key sk-one",
+                    NONE,
+                    &["sk-one"],
+                ),
+                (
+                    "--no-mmproj --api-key sk-one --no-keep-cache",
+                    NONE,
+                    &["sk-one"],
+                ),
+                ("--no-mmproj-offload --api-key sk-one", NONE, &["sk-one"]),
+                ("--slot-save-path /d --no-keep-cache", KEY, &["sk-var"]),
+                (
+                    "--no-keep-cache --api-key sk-one --no-keep-cache",
+                    KEY,
+                    &["sk-one", "sk-var"],
+                ),
+                ("--slot-save-path /d --no-keep-cache", NONE, &[]),
+                // The spelling as another flag's value is that value.
+                (
+                    "--alias --no-keep-cache --api-key sk-one",
+                    NONE,
+                    &["sk-one"],
+                ),
+            ];
+            for (args, vars, keys) in cases {
+                let got = early_listen(&line(args), &env(vars)).expect(args);
+                assert_eq!(
+                    format!("{:?}", got.keys),
+                    set(keys),
+                    "{args} under {vars:?}"
+                );
+            }
+            let got = early_listen(
+                &line("--no-keep-cache --host 0.0.0.0 --no-keep-cache"),
+                &env(&[("LLAMA_ARG_PORT", "9")]),
+            )
+            .expect("an address");
+            assert_eq!((got.host.as_str(), got.port), ("0.0.0.0", 9));
+        }
+
+        /// The launcher pairs flags with values before any seat parses ([`llama_launch::serve_args`]),
+        /// so a flag a parser reads with no value and the launcher does not know as one would take the
+        /// next flag off the line there: a key, an address, a model. Every flag-shaped word of the
+        /// parsers' sources is put to every seat, the decide seat and the side model's reader, each
+        /// followed by a flag none of them knows. A reader that then asks for that second flag's value
+        /// took none for the first, and the launcher must say the same. Mutants: any of the launcher's
+        /// `SWITCHES` taken out; a parser given a new switch the launcher does not list.
+        #[test]
+        fn the_launcher_and_the_seats_agree_on_the_flags_with_no_value() {
+            use std::collections::BTreeSet;
+            const NEXT: &str = "--bloomery-probe";
+
+            let own = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            let mut words: BTreeSet<String> = BTreeSet::new();
+            for dir in [
+                "src",
+                "src/side_seat",
+                "src/bin/shared/serve_seats",
+                "../serve/src",
+            ] {
+                for entry in std::fs::read_dir(own.join(dir)).expect(dir) {
+                    let path = entry.expect("an entry").path();
+                    if path.extension().is_none_or(|e| e != "rs") {
+                        continue;
+                    }
+                    let text = std::fs::read_to_string(&path).expect("a source file");
+                    let flags = text
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+                        .filter(|w| {
+                            w.starts_with('-')
+                                && w.trim_start_matches('-')
+                                    .starts_with(|c: char| c.is_ascii_lowercase())
+                        });
+                    words.extend(flags.map(str::to_owned));
+                }
+            }
+            words.remove(NEXT);
+
+            let asks_next =
+                |e: GateError| e.to_string().starts_with(&format!("{NEXT} needs a value"));
+            let mut switches: BTreeSet<&str> = BTreeSet::new();
+            let mut bad = Vec::new();
+            for word in &words {
+                let args = [word.clone(), NEXT.to_owned()];
+                let mut readers: Vec<&str> = SEATS
+                    .iter()
+                    .filter(|seat| (seat.check)(&args, false, false).is_err_and(asks_next))
+                    .map(|seat| seat.word)
+                    .collect();
+                if decide::check(&args, false).is_err_and(asks_next) {
+                    readers.push(serve::decide::WORD);
+                }
+                // The side model's reader hands on what is not its own, so a flag it read with no
+                // value leaves the second one alone.
+                let beside = [line("--embd-model m.gguf"), args.to_vec()].concat();
+                if side_seat::Flags::take(&beside).is_ok_and(|(_, rest)| rest == [NEXT]) {
+                    readers.push("the side model");
+                }
+                if readers.is_empty() {
+                    continue;
+                }
+                switches.insert(word);
+                if llama_launch::serve_args(&args).count() != 2 {
+                    bad.push(format!(
+                        "{word}: {} read it with no value, and the launcher gives it the next \
+                         argument",
+                        readers.join(", ")
+                    ));
+                }
+            }
+            for known in [
+                "--plan",
+                "--no-mmproj",
+                "--no-mmproj-offload",
+                serve::flag::NO_KEEP_CACHE,
+                "--embd-no-mmproj",
+            ] {
+                if !switches.contains(known) {
+                    bad.push(format!(
+                        "{known}: no reader was seen to read it with no value"
+                    ));
+                }
+            }
+            assert!(bad.is_empty(), "{}", bad.join("\n"));
         }
 
         #[test]

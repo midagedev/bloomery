@@ -110,6 +110,7 @@ CASES = [
     ], "reasoning_effort": "low"}),
     ("reasoning_effort max", {"messages": [{"content": "Hi", "role": "user"}], "reasoning_effort": "max"}),
     ("reasoning_effort outside the list", {"messages": [{"content": "Hi", "role": "user"}], "reasoning_effort": "medium"}),
+    ("reasoning_effort of no list, through the kwargs", {"chat_template_kwargs": {"reasoning_effort": "sideways"}, "messages": [{"content": "Hi", "role": "user"}]}),
     ("reasoning_effort high through the kwargs and low on the body: the kwargs win", {"chat_template_kwargs": {"reasoning_effort": "high"}, "reasoning_effort": "low", "messages": [
         {"content": "Hi", "role": "user"},
     ]}),

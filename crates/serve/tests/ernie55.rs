@@ -260,9 +260,18 @@ fn fold_stream(body: &str) -> Result<(Value, Value), String> {
 
 // ---------------------------------------------------------------- the prompt
 
+/// The efforts the vendor refuses that the server sends as another word, and the fixture's case of that word: OpenAI's
+/// `reasoning_effort` has both, and a template that refuses one and takes its neighbour is sent the neighbour (the
+/// server's `probe_effort_aliases`).
+const SENT_AS: [(&str, &str); 2] = [
+    ("max", "reasoning_effort high on the body"),
+    ("minimal", "reasoning_effort low on the body"),
+];
+
 /// The template writes the vendor renderer's text, case by case, and refuses what the vendor refuses: a 400 naming
-/// the fault. FAIL-first: with the template's effort default, mask or think span moved, or a refusal lifted, a case
-/// differs.
+/// the fault, except the two efforts of [`SENT_AS`], whose text is their neighbour's. FAIL-first: with the template's
+/// effort default, mask or think span moved, or a refusal lifted, a case differs; with either word out of
+/// `probe_effort_aliases`, its case is a 400.
 #[test]
 #[ignore = "gate: just gate-serve"]
 fn hw_ernie55_template_renders_as_the_vendor() {
@@ -274,7 +283,14 @@ fn hw_ernie55_template_renders_as_the_vendor() {
     for case in cases {
         let name = case["name"].as_str().expect("a name");
         let r = post(addr, "/apply-template", &case["body"]);
-        match (case["prompt"].as_str(), case["refusal"].as_str()) {
+        // PIN(2026-12-27): `max` and `minimal` on the body are 200s with the text of `high` and `low`, where the
+        // vendor's refusal was wanted; `xhigh`, which the server sends as it is, holds the refusal.
+        let sent_as = SENT_AS
+            .iter()
+            .find(|(word, _)| case["body"]["reasoning_effort"] == *word)
+            .map(|(_, neighbour)| &self::case(&fixture, neighbour)["prompt"]);
+        let prompt = sent_as.unwrap_or(&case["prompt"]);
+        match (prompt.as_str(), case["refusal"].as_str()) {
             // A case whose ids differ from the vendor's is held to its text alone.
             (Some(text), _) => {
                 if r.status != 200 || r.json()["prompt"] != text {

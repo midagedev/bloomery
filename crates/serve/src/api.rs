@@ -20,7 +20,9 @@
 //! one connection past them gets a 503 with `Retry-After` on a separate thread;
 //! further arrivals close at once while that refusal is being written. A
 //! connection that sends nothing of a next request for [`KEEP_ALIVE_IDLE`] is
-//! closed, so an idle client gives its place back. An `accept` that fails
+//! closed, and one whose request's head is not whole [`REQUEST_HEAD`] after its
+//! first byte is answered a 408 and closed, so neither an idle client nor one
+//! that never finishes a request keeps its place. An `accept` that fails
 //! while the listener still stands is a named line on stderr and the loop goes
 //! on; a listener that no longer stands ends [`Server::run`].
 //!
@@ -64,7 +66,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -106,7 +108,7 @@ use crate::swap::Park;
 use crate::video::{self, VideoSupport};
 use crate::worker::{self, Acted, Action, Events, Msg, ReqName, Round, Shared, Stats, Submit};
 
-use self::listener::Listener;
+use self::listener::{Accepted, Listener};
 
 /// Anthropic's Messages API, a child of this module so it runs the chat path's
 /// own steps.
@@ -247,8 +249,33 @@ const RETRY_AFTER_SECS: &str = "1";
 /// llama-server keeps.
 pub const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(5);
 
-/// How long one read inside a request may wait (llama-server's `--timeout`).
+/// How long a request's head (the blank lines before it, its request line and
+/// its headers) may take from its first byte, however the bytes are spaced, and
+/// a chunked body's trailers from the last chunk. The head comes before the key
+/// check, so this is how long a peer with no key can hold a place.
+const REQUEST_HEAD: Duration = Duration::from_secs(30);
+
+/// How long one read inside a request's body may wait (llama-server's
+/// `--timeout`); the body is read once the request's key has passed.
 const REQUEST_READ: Duration = Duration::from_secs(600);
+
+/// What a connection's reads wait for ([`keep_alive_within`]).
+#[derive(Clone, Copy)]
+struct Waits {
+    /// The first byte of the next request.
+    idle: Duration,
+    /// The whole head, and a chunked body's trailers.
+    head: Duration,
+    /// One read inside a body.
+    body: Duration,
+}
+
+/// Every server's waits.
+const WAITS: Waits = Waits {
+    idle: KEEP_ALIVE_IDLE,
+    head: REQUEST_HEAD,
+    body: REQUEST_READ,
+};
 
 /// The longest a response write may make no progress.
 const RESPONSE_WRITE: Duration = Duration::from_secs(10);
@@ -333,6 +360,16 @@ pub(crate) enum Stop {
     Sigterm,
     /// A `POST /shutdown`, from this peer.
     Posted(SocketAddr),
+}
+
+impl Stop {
+    /// The cause the `stopped` event names.
+    fn cause(&self) -> event::Cause {
+        match self {
+            Stop::Sigint | Stop::Sigterm => event::Cause::Signal,
+            Stop::Posted(_) => event::Cause::Shutdown,
+        }
+    }
 }
 
 impl fmt::Display for Stop {
@@ -968,7 +1005,8 @@ struct State {
     /// ([`probe_thinking_off`]), decided once.
     thinking_off: ThinkingOff,
     /// OpenAI effort words rejected by this template mapped to its nearest supported word
-    /// ([`probe_effort_aliases`]), e.g. `"max" -> "xhigh"` and `"minimal" -> "low"` on Glimmer.
+    /// ([`probe_effort_aliases`]), e.g. `"max" -> "xhigh"` and `"minimal" -> "low"` on Glimmer,
+    /// `"medium" -> "high"` on Qwen4.
     effort_aliases: EffortAliases,
     /// What a request for no thinking appends to the prompt on a template that writes no
     /// generation prompt and leaves the model to open its own block ([`probe_answer_open`]),
@@ -1139,13 +1177,18 @@ impl State {
         self.shared.next_id()
     }
 
-    /// A 32-hex-digit id, unique per process.
+    /// A 32-hex-digit id, its 128 bits all from the operating system's random source: a stored
+    /// response's id is what reads it back ([`responses`]), so it is no other request's to guess.
+    ///
+    /// # Panics
+    ///
+    /// When the random source gives nothing: an id drawn from anything else could be guessed.
     fn random_id(&self) -> String {
-        let n = self.next_id();
-        let t = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64);
-        format!("{:016x}{:016x}", mix(t ^ n), id_half(process_seed(), n))
+        let mut bytes = [0; 16];
+        if let Err(e) = os::random_bytes(&mut bytes) {
+            panic!("cannot draw a request's id from the system's random source: {e}");
+        }
+        format!("{:032x}", u128::from_be_bytes(bytes))
     }
 
     fn fatal(&self) -> Option<String> {
@@ -1158,29 +1201,8 @@ impl State {
     }
 }
 
-/// The id's second half: the request counter under the process's seed, never
-/// the counter alone — with the counter alone every process drew the same
-/// half at the same request number.
-fn id_half(seed: u64, n: u64) -> u64 {
-    mix(seed ^ n.wrapping_add(0x5bd1_e995))
-}
-
-/// A seed no other process shares, drawn once. The workspace links no OS
-/// entropy source, so it mixes what the OS varies per process: the clock, the
-/// pid, and this static's own address (its placement varies with the
-/// process's address space).
-fn process_seed() -> u64 {
-    static SEED: OnceLock<u64> = OnceLock::new();
-    *SEED.get_or_init(|| {
-        let t = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64);
-        let pid = u64::from(std::process::id());
-        let addr = std::ptr::addr_of!(SEED) as u64;
-        mix(mix(t) ^ pid) ^ mix(addr)
-    })
-}
-
+/// SplitMix64's next value from the state `z`: the sampling seed of a request that sends none, which is
+/// reported back to it and no secret.
 fn mix(mut z: u64) -> u64 {
     z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -1388,11 +1410,7 @@ pub(crate) fn arm_signals() {
                     os::StopCause::Interrupt => Stop::Sigint,
                     os::StopCause::Terminate => Stop::Sigterm,
                 };
-                // The taker stays locked through either arm ([`STOP_TAKER`]).
-                match &*relock(&STOP_TAKER) {
-                    Some(on_first) => on_first(stop),
-                    None => stop_start(&stop),
-                }
+                take_stop(stop);
             },
             second,
         );
@@ -1400,6 +1418,16 @@ pub(crate) fn arm_signals() {
             panic!("cannot install the stop handlers: {e}");
         }
     });
+}
+
+/// Hands the first stop request to the running server's orderly stop or, before
+/// one runs, ends the start with it. The taker stays locked through either arm
+/// ([`STOP_TAKER`]).
+fn take_stop(stop: Stop) {
+    match &*relock(&STOP_TAKER) {
+        Some(on_first) => on_first(stop),
+        None => stop_start(&stop),
+    }
 }
 
 /// Makes `on_first` the running server's orderly stop, unless an earlier
@@ -1415,7 +1443,7 @@ pub(crate) fn install_signals(on_first: impl Fn(Stop) + Send + 'static) {
 const START_STOP: Duration = Duration::from_secs(2);
 
 /// The end of a start a stop request reached before a server ran: the
-/// `stopped` event with the cause `signal`, one stderr line, and the process
+/// `stopped` event with the request's cause, one stderr line, and the process
 /// ends at once with success. Nothing is torn down, as after an orderly
 /// stop's wait that ran out ([`exit_shutdown`]): the start's thread can be
 /// inside a device driver call, the load's, and the driver torn down beside it
@@ -1445,7 +1473,7 @@ fn stop_start(cause: &Stop) {
         let _ = writeln!(io::stderr(), "bloomery-serve: the stop's bound: {e}");
     }
     let stopped = event::Event::Stopped {
-        cause: event::Cause::Signal,
+        cause: cause.cause(),
         exit: Code::Ok,
     };
     let Some(_stdout) = event::emit_last(&stopped) else {
@@ -1501,10 +1529,7 @@ pub(crate) fn exit_shutdown(
     let ended = waited == Waited::Done;
     eprintln!("{}", stop_line(cause, waited, keeps));
     event::emit(&event::Event::Stopped {
-        cause: match cause {
-            Stop::Sigint | Stop::Sigterm => event::Cause::Signal,
-            Stop::Posted(_) => event::Cause::Shutdown,
-        },
+        cause: cause.cause(),
         exit: Code::Ok,
     });
     if !ended {
@@ -1635,6 +1660,63 @@ fn refuse_with(mut stream: TcpStream, body: &Value) {
     }
 }
 
+/// How long a connection of a start that serves nothing yet has for its request's
+/// head, whose method and path say whether it asks for the start's end.
+const START_HEAD: Duration = Duration::from_secs(2);
+
+/// Answers one connection of a start no server has taken over: a `POST
+/// /shutdown` that passes a running server's gates (`keys`, then
+/// [`foreign_host_write_gate`] of the address the listener is `bound` to and
+/// [`shutdown_gates`]) ends the start ([`take_stop`]), its 200 sent first; any
+/// other request, a head not there within [`START_HEAD`], and every request of
+/// another machine, whose head is not waited for, gets `loading`, the start's 503.
+pub(crate) fn answer_start(stream: TcpStream, keys: &ApiKeys, bound: SocketAddr, loading: &Value) {
+    let Some(mut req) = asks_for_the_end(&stream) else {
+        return refuse_with(stream, loading);
+    };
+    req.keep_alive = false;
+    let mut w = stream;
+    if w.set_write_timeout(Some(REFUSE_DRAIN)).is_err() {
+        return;
+    }
+    let checked = keys.check(
+        &req.method,
+        &req.path,
+        req.header("Authorization"),
+        req.header("X-Api-Key"),
+    );
+    // An answer that cannot be written changes nothing here: the start goes on, or ends all the same.
+    if let Err(denied) = checked {
+        let _ = refuse_key(denied, &mut req, &mut w);
+        return linger_close(&w);
+    }
+    let keyed = !keys.is_empty();
+    match foreign_host_write_gate(keyed, bound, &req).and_then(|()| shutdown_gates(keyed, &req, &w))
+    {
+        Err(e) => {
+            let _ = send_error(&mut w, &req, &e);
+            linger_close(&w);
+        }
+        Ok(peer) => {
+            let _ = send_json(&mut w, &req, 200, &json!({ "status": "shutting down" }));
+            linger_close(&w);
+            take_stop(Stop::Posted(peer));
+        }
+    }
+}
+
+/// The request of `stream` when it is this machine's `POST /shutdown`, its body
+/// unread.
+fn asks_for_the_end(stream: &TcpStream) -> Option<Request> {
+    if !shutdown_allowed(stream.peer_addr().ok()?.ip()) {
+        return None;
+    }
+    let mut r = BufReader::new(os::try_clone(stream).ok()?);
+    let mut head = http::Deadline::new(&mut r, START_HEAD, "the request's headers");
+    let req = http::read_head(&mut head).ok()??;
+    (req.method == "POST" && req.path == "/shutdown").then_some(req)
+}
+
 /// Ends a connection whose answer is written while request bytes may still be
 /// arriving: shuts the write side, then reads and drops what the client sends
 /// for at most about [`REFUSE_DRAIN`] twice and [`http::MAX_BODY`] bytes, so the
@@ -1672,19 +1754,14 @@ pub(crate) fn closing() -> Request {
     }
 }
 
-/// Waits at most [`KEEP_ALIVE_IDLE`] for the first byte of the connection's
-/// next request (a byte already buffered counts), then gives the rest of the
-/// request [`REQUEST_READ`] per read. `false` when nothing came: the peer
-/// closed, the wait ran out or the read failed, and the connection closes.
-fn next_request_arrives(r: &mut BufReader<TcpStream>) -> bool {
+/// Waits at most `idle` for the first byte of the connection's next request (a
+/// byte already buffered counts). `false` when nothing came: the peer closed,
+/// the wait ran out or the read failed, and the connection closes.
+fn next_request_arrives(r: &mut BufReader<TcpStream>, idle: Duration) -> bool {
     if !r.buffer().is_empty() {
         return true;
     }
-    if r.get_ref().set_read_timeout(Some(KEEP_ALIVE_IDLE)).is_err() {
-        return false;
-    }
-    let arrived = r.fill_buf().is_ok_and(|b| !b.is_empty());
-    arrived && r.get_ref().set_read_timeout(Some(REQUEST_READ)).is_ok()
+    r.get_ref().set_read_timeout(Some(idle)).is_ok() && r.fill_buf().is_ok_and(|b| !b.is_empty())
 }
 
 /// The answers a server's connections are writing: each request
@@ -1739,18 +1816,33 @@ impl Drop for Answering<'_> {
     }
 }
 
-/// Answers `stream`'s requests in order through `route` while the client keeps
+/// Answers the requests of `conn` in order through `route` while the client keeps
 /// the connection alive ([`next_request_arrives`]); `route` answers one
 /// request, `Ok(true)` when the connection may carry another, counted in
 /// `answers` until it returns. Headers are authorized against `keys` before
-/// continuing or reading the body; a denied or unreadable request closes the connection,
-/// as does an answer that left the request's body unread, each through [`linger_close`].
+/// continuing or reading the body, and with no key a foreign page is refused the
+/// reads that show the server's state ([`cross_origin_read_gate`]), and a page of another name the
+/// routes that change it on a loopback server ([`foreign_host_write_gate`]); a denied, late or unreadable
+/// request closes the connection, as does an answer that left the request's body unread, each
+/// through [`linger_close`].
 pub(crate) fn keep_alive(
-    stream: TcpStream,
+    conn: impl Into<Accepted>,
     answers: &Answers,
     keys: &ApiKeys,
+    route: impl FnMut(&Request, &mut TcpStream) -> io::Result<bool>,
+) {
+    keep_alive_within(conn.into(), answers, keys, WAITS, route);
+}
+
+/// [`keep_alive`] whose reads wait as `waits` says.
+fn keep_alive_within(
+    conn: Accepted,
+    answers: &Answers,
+    keys: &ApiKeys,
+    waits: Waits,
     mut route: impl FnMut(&Request, &mut TcpStream) -> io::Result<bool>,
 ) {
+    let Accepted { stream, bound } = conn;
     let _ = stream.set_nodelay(true);
     if stream.set_write_timeout(Some(RESPONSE_WRITE)).is_err() {
         return;
@@ -1760,11 +1852,12 @@ pub(crate) fn keep_alive(
     };
     let mut r = BufReader::new(stream);
     loop {
-        if !next_request_arrives(&mut r) {
+        if !next_request_arrives(&mut r, waits.idle) {
             return;
         }
         let (req, unread, meter) = match (|| -> io::Result<Option<(Request, bool, _)>> {
-            let Some(mut req) = http::read_head(&mut r)? else {
+            let mut head = http::Deadline::new(&mut r, waits.head, "the request's headers");
+            let Some(mut req) = http::read_head(&mut head)? else {
                 return Ok(None);
             };
             let meter = match keys.check(
@@ -1780,6 +1873,16 @@ pub(crate) fn keep_alive(
                     return Ok(None);
                 }
             };
+            let keyed = !keys.is_empty();
+            let gated = cross_origin_read_gate(keyed, bound, &req)
+                .and_then(|()| foreign_host_write_gate(keyed, bound, &req));
+            if let Err(e) = gated {
+                req.keep_alive = false;
+                let body = e.body().to_string();
+                http::respond_cors(&mut w, &req, e.code, JSON, &[], body.as_bytes(), false)?;
+                linger_close(r.get_ref());
+                return Ok(None);
+            }
             let mut unread = false;
             if req.method == "OPTIONS" || matches!(req.path.as_str(), "/health" | "/v1/health") {
                 // These public handlers ignore bodies; unread framing cannot carry a next request.
@@ -1787,7 +1890,8 @@ pub(crate) fn keep_alive(
                     || http::content_length(&req)?.is_some_and(|len| len > 0);
                 req.keep_alive &= !unread;
             } else {
-                http::read_body(&mut r, &mut w, &mut req)?;
+                r.get_ref().set_read_timeout(Some(waits.body))?;
+                http::read_body(&mut r, &mut w, &mut req, waits.head)?;
             }
             Ok(Some((req, unread, meter)))
         })() {
@@ -1801,6 +1905,9 @@ pub(crate) fn keep_alive(
                         415,
                         vec![("Accept-Encoding", http::BODY_CODINGS.to_owned())],
                     ),
+                    // The head or the trailers past their deadline ([`http::Deadline`]); a body's
+                    // read that the system timed out carries no error of ours and closes unanswered.
+                    io::ErrorKind::TimedOut if e.get_ref().is_some() => (408, Vec::new()),
                     _ => return,
                 };
                 let body = error_body(status, "invalid_request_error", &e.to_string());
@@ -1950,7 +2057,9 @@ pub(crate) fn cors_preflight() -> [(&'static str, String); 2] {
 /// `GET`, `POST`, `DELETE` and `OPTIONS` with any header, except for a route
 /// that changes state when the server has no key and the asking page is not
 /// local ([`cross_origin_gate`]): that gets the 403 the request itself would
-/// get, without `Access-Control-Allow-Origin`, so the browser sends nothing.
+/// get, without `Access-Control-Allow-Origin`, so the browser sends nothing. A
+/// route that shows state is refused before it comes here
+/// ([`cross_origin_read_gate`]).
 fn preflight(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
     if writes_state(&req.path)
         && let Err(e) = cross_origin_gate(!state.api_keys.is_empty(), req)
@@ -2246,10 +2355,35 @@ fn get_b(o: &Map<String, Value>, k: &str) -> Result<Option<bool>, ApiError> {
     }
 }
 
+/// The stop strings a request may name, and their bytes in all. The thread that steps every request
+/// reads each token's text once for each of them ([`crate::stop::StopScan`]), so they are what bounds
+/// that work: OpenAI takes 4 strings, a client that lists a chat's role markers a dozen or so, and 64
+/// of 64 bytes each leave room past both.
+const STOP_STRINGS: usize = 64;
+const STOP_BYTES: usize = 4096;
+
 /// `stop` as a string or an array of strings; absent or `null` holds none, an
-/// array element that is not a string and any other type is a 400 naming the
-/// field.
+/// array element that is not a string, any other type, and more than
+/// [`STOP_STRINGS`] strings or [`STOP_BYTES`] bytes of them are a 400 naming
+/// the field. `/v1/messages` sends its `stop_sequences` through here.
 fn stop_list(v: Option<&Value>) -> Result<Vec<String>, ApiError> {
+    let past = |limit: String, got: usize| {
+        invalid(format!(
+            "stop (stop_sequences on /v1/messages) takes at most {limit}, not {got}"
+        ))
+        .at("stop")
+    };
+    let bytes: usize = match v {
+        Some(Value::String(s)) => s.len(),
+        Some(Value::Array(a)) if a.len() > STOP_STRINGS => {
+            return Err(past(format!("{STOP_STRINGS} strings"), a.len()));
+        }
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::len).sum(),
+        _ => 0,
+    };
+    if bytes > STOP_BYTES {
+        return Err(past(format!("{STOP_BYTES} bytes in all"), bytes));
+    }
     match v {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::String(s)) => Ok(vec![s.clone()]),
@@ -2631,6 +2765,12 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
     if starts_at_once {
         program_ends_itself(ignore_eos, reasoning_budget)?;
     }
+    // A program that closes the span writes the close it was compiled with, the seat's tags'.
+    let think = if constraint.is_none() {
+        span_tags(state)
+    } else {
+        state.think
+    };
     let p = GenParams {
         n_predict,
         sampling,
@@ -2649,7 +2789,7 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
         reasoning_budget,
         reasoning_loop: get_b(o, "reasoning_loop")?.unwrap_or(false),
         think_entry: ThinkEntry::Closed,
-        think: state.think,
+        think,
         think_split: None,
         logprobs: None,
         constraint,
@@ -2908,7 +3048,7 @@ fn reasoning_budget(o: &Map<String, Value>) -> Result<Option<usize>, ApiError> {
 use ::embed::request::json_type;
 
 /// The think-span budget and the loop guard live only where a span can open,
-/// `p.think`'s span (the server's tags): a prompt that ends with the start tag
+/// `p.think`'s span ([`span_tags`]): a prompt that ends with the start tag
 /// starts the model inside it, one that ends with the closed span (the
 /// template with thinking off) has no reasoning to cap or guard, so both are
 /// silently ignored there — llama-server ignores `--reasoning-budget` when
@@ -4417,12 +4557,14 @@ fn probe_thinking_off(t: &ChatTemplate) -> Result<ThinkingOff, TemplateError> {
 }
 
 /// Template-specific effort aliases discovered once at bind ([`probe_effort_aliases`]): when a
-/// template explicitly rejects `"max"` or `"minimal"` (via `raise_exception`, e.g. Muse Glimmer's
-/// `low/medium/high/xhigh` table) and accepts the nearest supported word (`"xhigh"` / `"low"`),
-/// requests using those OpenAI words are translated cleanly instead of failing with 400.
+/// template explicitly rejects `"max"`, `"medium"` or `"minimal"` (via `raise_exception`, e.g. Muse
+/// Glimmer's `low/medium/high/xhigh` table, Qwen4's `xhigh/high/low/off`) and accepts the nearest
+/// supported word (`"xhigh"` / `"high"` / `"low"`), requests using those OpenAI words are
+/// translated cleanly instead of failing with 400.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct EffortAliases {
     max_as: Option<&'static str>,
+    medium_as: Option<&'static str>,
     minimal_as: Option<&'static str>,
 }
 
@@ -4430,6 +4572,7 @@ impl EffortAliases {
     fn resolve(self, effort: &str) -> &str {
         match effort {
             "max" => self.max_as.unwrap_or("max"),
+            "medium" => self.medium_as.unwrap_or("medium"),
             "minimal" => self.minimal_as.unwrap_or("minimal"),
             other => other,
         }
@@ -4439,6 +4582,9 @@ impl EffortAliases {
         let mut parts = Vec::new();
         if let Some(to) = self.max_as {
             parts.push(format!("reasoning_effort \"max\" is sent as \"{to}\""));
+        }
+        if let Some(to) = self.medium_as {
+            parts.push(format!("reasoning_effort \"medium\" is sent as \"{to}\""));
         }
         if let Some(to) = self.minimal_as {
             parts.push(format!("reasoning_effort \"minimal\" is sent as \"{to}\""));
@@ -4472,6 +4618,15 @@ fn probe_effort_aliases(t: &ChatTemplate) -> EffortAliases {
     } else {
         None
     };
+    // The word above before the one below: a request gets no less thinking than it asked for, and
+    // where that word is the template's default the prompt stays the one its cache already holds.
+    let medium_as = if render(Some("medium")).is_err() {
+        ["high", "low"]
+            .into_iter()
+            .find(|&cand| render(Some(cand)).is_ok())
+    } else {
+        None
+    };
     let minimal_as = if render(Some("minimal")).is_err() {
         ["low"]
             .into_iter()
@@ -4479,7 +4634,11 @@ fn probe_effort_aliases(t: &ChatTemplate) -> EffortAliases {
     } else {
         None
     };
-    EffortAliases { max_as, minimal_as }
+    EffortAliases {
+        max_as,
+        medium_as,
+        minimal_as,
+    }
 }
 
 /// An assistant turn's text no template writes: [`probe_answer_open`] finds where the turn's
@@ -4597,25 +4756,46 @@ fn asking_no_thinking(b: &Map<String, Value>) -> Map<String, Value> {
     off
 }
 
+/// The span the generation reads as reasoning on Muse Spark's protocol ([`crate::museatem`]), which
+/// writes no think tag: the message to `self` that opens the reply, from its header (the space
+/// before `to=` is skipped, as before any span the model opens) to its end. Its close ends the
+/// message alone, and the model names the recipient of the next: the user, a tool, or itself again.
+const MESSAGE_TO_SELF: ThinkTags = ThinkTags {
+    open: "to=self<|message|>",
+    close: "<|eom|>",
+    response: None,
+};
+
+/// The tags of the span a request's budget and loop guard are spent in, and its script filter's
+/// answer starts past: the seat's think tags ([`State::think`]), or [`MESSAGE_TO_SELF`].
+fn span_tags(state: &State) -> ThinkTags {
+    match state.tool_format {
+        ToolFormat::MuseSpark => MESSAGE_TO_SELF,
+        _ => state.think,
+    }
+}
+
 /// Whether `/props` declares `"reasoning_budget": "request"`: the field is taken on the seat
-/// ([`budgets_reasoning`]) and its template names the seat's think tags, so a span exists for the
-/// budget to be spent in. A template without them (a model whose span the template never writes
+/// ([`budgets_reasoning`]) and its template names the span's start ([`span_tags`]), so a span exists
+/// for the budget to be spent in. A template without it (a model whose span the template never writes
 /// or opens) has no span to cap: a budget sent to it is accepted as before and nothing is spent,
 /// so the server does not claim it.
 fn declares_reasoning_budget(state: &State) -> bool {
-    budgets_reasoning(state.tool_format) && state.template.source().contains(state.think.open)
+    budgets_reasoning(state.tool_format) && state.template.source().contains(span_tags(state).open)
 }
 
 /// Whether a request's `reasoning_budget` is taken on a template of this tool format: every format
-/// whose reasoning is a `<think>` span the generation loop counts ids of. Inkling 2's thinking is a
-/// block and Muse Spark's reasoning a message to `self`, which no budget closes, so both refuse the
-/// field ([`scanned_reasoning_budget`]). The one owner of that refusal, with no wildcard: a new
+/// whose reasoning is a span the generation loop counts ids of ([`span_tags`]). Inkling 2's thinking
+/// is a block, and closing one does not end the thinking: after a closed empty block the model
+/// opened another on 11 of 11 prompts (docs/serving.md section 11.3), so it refuses the field
+/// ([`scanned_reasoning_budget`]). The one owner of that refusal, with no wildcard: a new
 /// format decides here. Whether `/props` declares the field is the narrower
 /// [`declares_reasoning_budget`], which also wants the template's span.
 fn budgets_reasoning(format: ToolFormat) -> bool {
     match format {
-        ToolFormat::Inkling | ToolFormat::MuseSpark => false,
-        ToolFormat::Dsml(_)
+        ToolFormat::Inkling => false,
+        ToolFormat::MuseSpark
+        | ToolFormat::Dsml(_)
         | ToolFormat::KvMarkup(_)
         | ToolFormat::Hermes
         | ToolFormat::QwenXml(_)
@@ -4626,12 +4806,13 @@ fn budgets_reasoning(format: ToolFormat) -> bool {
     }
 }
 
-/// `reasoning_budget` on a template whose reasoning only the family's own scan reads (Inkling
-/// 2's thinking block, Muse Spark's message to `self`): the budget's tracker reads a think span
-/// whose tags such a model never writes, so a budget would be accepted and never spent. A prompt
-/// that ends in Inkling 2's answer block has no reasoning to cap, and the budget is moot as a
-/// closed `<think>` span makes it ([`gate_think_span`]); so is a budget of 0 on a request for no
-/// thinking that carries tools (`off_calls`, [`thinking_off_calls`]), which is the effort-0
+/// `reasoning_budget` on a template whose reasoning only the family's own scan reads. Muse Spark's
+/// message to `self` is a span a budget above 0 closes ([`MESSAGE_TO_SELF`]); a budget of 0 is the
+/// request for no thinking, which its template cannot ask for, and is a 400. Inkling 2's thinking
+/// block is one the budget's tracker does not read, so a budget would be accepted and never spent.
+/// A prompt that ends in Inkling 2's answer block has no reasoning to cap, and the budget is moot
+/// as a closed `<think>` span makes it ([`gate_think_span`]); so is a budget of 0 on a request for
+/// no thinking that carries tools (`off_calls`, [`thinking_off_calls`]), which is the effort-0
 /// switch and nothing more; any other budget is a 400.
 fn scanned_reasoning_budget(
     state: &State,
@@ -4642,7 +4823,8 @@ fn scanned_reasoning_budget(
     let Some(budget) = p.reasoning_budget else {
         return Ok(());
     };
-    if budgets_reasoning(state.tool_format) {
+    let muse_off = state.tool_format == ToolFormat::MuseSpark && budget == 0;
+    if budgets_reasoning(state.tool_format) && !muse_off {
         return Ok(());
     }
     let why = match state.tool_format {
@@ -4658,7 +4840,10 @@ fn scanned_reasoning_budget(
             inkling::ANSWER
         ),
         ToolFormat::MuseSpark => {
-            "its reasoning is a message to self that no budget closes".to_owned()
+            "it has no prompt for no thinking, and the model may open any reply with a message to \
+             self: send a budget of 1 or more to end that message there, or reasoning_effort \
+             \"low\", or -1 to leave it"
+                .to_owned()
         }
         format => unreachable!("{format:?} budgets reasoning: the early return took it"),
     };
@@ -5807,6 +5992,128 @@ fn writes_state(path: &str) -> bool {
         || path.starts_with("/slots/")
 }
 
+/// The first `Origin` of `req` that is neither this machine's nor this server's
+/// own ([`http::origin_is_local`]): the web page a browser sent it for. `None`
+/// for a local page, and for a client that is no browser and sends none.
+fn foreign_origin(req: &Request) -> Option<&str> {
+    let host = req.header("Host");
+    req.headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Origin"))
+        .map(|(_, v)| v.as_str())
+        .find(|origin| !http::origin_is_local(origin, host))
+}
+
+/// The first `Host` of `req` that a public DNS could answer for
+/// ([`http::is_no_public_name`]), on a server `bound` to a loopback address,
+/// which only this machine reaches. `None` for a request with no `Host`, and
+/// on a server bound wider, which the network reaches by names of its own.
+fn foreign_host(bound: SocketAddr, req: &Request) -> Option<&str> {
+    if !shutdown_allowed(bound.ip()) {
+        return None;
+    }
+    req.headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Host"))
+        .map(|(_, v)| v.as_str())
+        .find(|host| !http::is_no_public_name(host))
+}
+
+/// The gate of the routes that show what the server holds or how it was started
+/// ([`flag::shows_state`]: the slots' prompts, the engine's settings and the
+/// model's path, the cache's names and counts) against a web page: with no API key, a
+/// `GET` that carries a foreign `Origin` ([`foreign_origin`]) is refused (403,
+/// `cross_origin_read`), and so is its preflight, where the browser asks for
+/// one. A browser sends a page's `GET` to the page's own server with no
+/// `Origin` and that server's name as the `Host`, so on a server `bound` to a
+/// loopback address a `Host` that a public DNS could answer for is refused as well
+/// (403, `foreign_host`; [`foreign_host`]). With keys the key's scope is the
+/// gate, and a request with neither header passes. The connection loop runs it
+/// ([`keep_alive`]), so every server on that loop has it, and its refusal
+/// carries no `Access-Control-Allow-Origin`. Open to any page: the health
+/// check, which a keyed server leaves public too; the model list and lookup,
+/// which name a model and its context and no path, and which a chat page reads
+/// to use the generating routes; and a stored response, whose id only the page
+/// that made it was given: it is drawn from the system's random source
+/// ([`State::random_id`]) and no route lists the ids.
+fn cross_origin_read_gate(keyed: bool, bound: SocketAddr, req: &Request) -> Result<(), ApiError> {
+    let reads = match req.method.as_str() {
+        "GET" => true,
+        // The preflight of a route that changes state is refused by `preflight`.
+        "OPTIONS" => !writes_state(&req.path),
+        _ => false,
+    };
+    if keyed || !reads || !flag::shows_state(&req.path) {
+        return Ok(());
+    }
+    let refused = |kind, message| {
+        Err(ApiError {
+            retry_after: false,
+            param: None,
+            code: 403,
+            kind,
+            message,
+        })
+    };
+    if let Some(origin) = foreign_origin(req) {
+        return refused(
+            "cross_origin_read",
+            format!(
+                "a request from the web page {origin:?} cannot read {} while the server has no \
+                 API key (--api-key): it shows what the server holds or how it was started, and \
+                 the page's origin is not this machine or this server; send the request from a \
+                 client that sets no Origin, or set a key",
+                req.path
+            ),
+        );
+    }
+    if let Some(host) = foreign_host(bound, req) {
+        return refused(
+            "foreign_host",
+            format!(
+                "a request for the host {host:?} cannot read {} while the server has no API key \
+                 (--api-key) and is bound to {}: it shows what the server holds or how it was \
+                 started, and is answered there under an IP address, localhost or a name under \
+                 .localhost or .docker.internal; set a key, have a reverse proxy send such a Host, or bind \
+                 another address (--host)",
+                req.path,
+                bound.ip()
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// The gate of the routes that change state ([`writes_state`]) against a page whose own name resolves
+/// to this machine: its `POST` carries that name as both `Origin` and `Host`, which
+/// [`cross_origin_gate`] takes for the server's own page. With no API key, on a server `bound` to a
+/// loopback address, a `Host` that a public DNS could answer for is refused (403, `foreign_host`;
+/// [`foreign_host`]), its body unread. The connection loop runs it ([`keep_alive`]), and a start for
+/// its `POST /shutdown` ([`answer_start`]). The generating routes are open to every page by design, so
+/// the rule would keep nothing there.
+fn foreign_host_write_gate(keyed: bool, bound: SocketAddr, req: &Request) -> Result<(), ApiError> {
+    if keyed || req.method != "POST" || !writes_state(&req.path) {
+        return Ok(());
+    }
+    match foreign_host(bound, req) {
+        None => Ok(()),
+        Some(host) => Err(ApiError {
+            retry_after: false,
+            param: None,
+            code: 403,
+            kind: "foreign_host",
+            message: format!(
+                "a request for the host {host:?} cannot change the cache, a slot or the server \
+                 ({}) while the server has no API key (--api-key) and is bound to {}: it is \
+                 answered there under an IP address, localhost or a name under .localhost or \
+                 .docker.internal; set a key, have a reverse proxy send such a Host, or bind another address (--host)",
+                req.path,
+                bound.ip()
+            ),
+        }),
+    }
+}
+
 /// The gate of the routes that change state ([`writes_state`]) against a web
 /// page: with no API key, a request that carries an `Origin` header is a
 /// browser's, sent for whatever page the operator has open, and is refused
@@ -5819,14 +6126,7 @@ fn cross_origin_gate(keyed: bool, req: &Request) -> Result<(), ApiError> {
     if keyed {
         return Ok(());
     }
-    let host = req.header("Host");
-    let foreign = req
-        .headers
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case("Origin"))
-        .map(|(_, v)| v.as_str())
-        .find(|origin| !http::origin_is_local(origin, host));
-    match foreign {
+    match foreign_origin(req) {
         None => Ok(()),
         Some(origin) => Err(ApiError {
             retry_after: false,
@@ -5843,6 +6143,16 @@ fn cross_origin_gate(keyed: bool, req: &Request) -> Result<(), ApiError> {
     }
 }
 
+/// The gates of `POST /shutdown` past the key check: a loopback peer alone
+/// ([`loopback_only`]) and, with no key, no foreign page ([`cross_origin_gate`]).
+/// The peer that passed them.
+fn shutdown_gates(keyed: bool, req: &Request, w: &TcpStream) -> Result<SocketAddr, ApiError> {
+    let peer = w.peer_addr().map_err(|e| peer_unread(&e))?;
+    loopback_only(peer.ip(), "shutdown", "")?;
+    cross_origin_gate(keyed, req)?;
+    Ok(peer)
+}
+
 /// `POST /shutdown`, bloomery's own: the same orderly stop the first
 /// `SIGINT`/`SIGTERM` begins, asked over HTTP — accepted only from a loopback
 /// peer ([`shutdown_allowed`]), else a 403 saying so. The 200 reaches the
@@ -5850,16 +6160,10 @@ fn cross_origin_gate(keyed: bool, req: &Request) -> Result<(), ApiError> {
 /// `POST /shutdown` while a stop is already under way answers 200 again and
 /// changes nothing.
 fn post_shutdown(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
-    let peer = match w.peer_addr() {
-        Ok(a) => a,
-        Err(e) => return send_error(w, req, &peer_unread(&e)),
+    let peer = match shutdown_gates(!state.api_keys.is_empty(), req, w) {
+        Ok(peer) => peer,
+        Err(e) => return send_error(w, req, &e),
     };
-    if let Err(e) = loopback_only(peer.ip(), "shutdown", "") {
-        return send_error(w, req, &e);
-    }
-    if let Err(e) = cross_origin_gate(!state.api_keys.is_empty(), req) {
-        return send_error(w, req, &e);
-    }
     let stop = Stop::Posted(peer);
     let began = state.shared.begin_stop(&stop);
     send_json(w, req, 200, &json!({ "status": "shutting down" }))?;
@@ -5903,6 +6207,31 @@ fn slot_action(state: &State, req: &Request, w: &mut TcpStream, id: &str) -> io:
     }
 }
 
+/// Whether a slot action may name `f`: a plain file name ([`slotfile::valid_filename`]); on
+/// `windows` none that may be another file's short name ([`slotfile::may_be_a_short_name`]); and, for
+/// an action that `saves`, none that is a cache file's ([`slotfile::names_a_cache_file`]).
+fn slot_file_name(f: &str, saves: bool, windows: bool) -> Result<(), ApiError> {
+    if !slotfile::valid_filename(f) {
+        return Err(invalid("Invalid filename").at("filename"));
+    }
+    if windows && slotfile::may_be_a_short_name(f) {
+        return Err(invalid(format!(
+            "Invalid filename: {f:?} has a \"~\" and a digit, as the short names Windows gives \
+             other files do; name the slot's file without them"
+        ))
+        .at("filename"));
+    }
+    if saves && slotfile::names_a_cache_file(f) {
+        return Err(invalid(format!(
+            "Invalid filename: {f:?} is a cache file's name ({} ends every one, the restart \
+             file's too) and the save would replace the cache; name the slot's file otherwise",
+            cachefile::SUFFIX
+        ))
+        .at("filename"));
+    }
+    Ok(())
+}
+
 /// The slot id and the action with its file name; every refusal is a 400.
 fn slot_request(req: &Request, id: &str, slots: usize) -> Result<(usize, SlotAction), ApiError> {
     let id: i64 = id.parse().map_err(|_| invalid("Invalid slot ID"))?;
@@ -5914,9 +6243,7 @@ fn slot_request(req: &Request, id: &str, slots: usize) -> Result<(usize, SlotAct
             .ok_or_else(|| invalid("'filename' is required").at("filename"))?
             .as_str()
             .ok_or_else(|| invalid("'filename' must be a string").at("filename"))?;
-        if !slotfile::valid_filename(f) {
-            return Err(invalid("Invalid filename").at("filename"));
-        }
+        slot_file_name(f, action == "save", cfg!(windows))?;
         Ok(f.to_owned())
     };
     let a = match action {
@@ -6933,8 +7260,8 @@ mod tests {
         ACCEPT_BACKOFF, EBADF, EFAULT, EINVAL, EMFILE, ENFILE, End, Engine, EngineProps, Park,
         Refusal, Reserve, ServeError, Server, SlotConfig, SlotQueue, Stop, ThinkingOff, Use,
         after_accept_error, argv_redacted, busy, cache_write_gate, carries_media, check_slots,
-        content_text, deny_line, engine_object, id_half, loopback_only, media_error,
-        needs_object_arguments, probe_thinking_off, shutdown_allowed,
+        content_text, deny_line, engine_object, loopback_only, media_error, needs_object_arguments,
+        probe_thinking_off, shutdown_allowed,
     };
     use crate::caps::TemplateCaps;
     use crate::dsml::ToolFormat;
@@ -7274,17 +7601,21 @@ mod tests {
         assert_eq!(q.try_draw(), Some(3), "idle again after every turn passed");
     }
 
-    /// The id's second half is the request counter under the process's seed:
-    /// two seeds never draw the same half at the same request number — with
-    /// the counter alone every process did.
+    /// An answer's id is 32 hex digits, both halves of them new at each draw. Mutant: half the bytes
+    /// drawn (`&mut bytes[..8]`).
     #[test]
-    fn id_halves_differ_per_seed_at_the_same_counter() {
+    fn an_id_is_drawn_whole_at_each_request() {
+        let (_addr, state, _ended) = super::testserve::spawn_keyed(crate::flag::ApiKeys::default());
         let mut seen = std::collections::HashSet::new();
-        for seed in 0..1000u64 {
+        for _ in 0..1000 {
+            let id = state.random_id();
             assert!(
-                seen.insert(id_half(seed, 7)),
-                "seed {seed} draws a half another seed drew at the same counter"
+                id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{id}"
             );
+            let (first, second) = id.split_at(16);
+            assert!(seen.insert(first.to_owned()), "{id}: a half came twice");
+            assert!(seen.insert(second.to_owned()), "{id}: a half came twice");
         }
     }
 
@@ -8164,6 +8495,63 @@ mod tests {
         });
         let (status, text) = roundtrip(addr, "POST", "/completion", &ok.to_string());
         assert_eq!(status, 200, "{text}");
+    }
+
+    /// `stop` takes 64 strings and 4,096 bytes in all, counted as bytes and in one string or many; a
+    /// request past either is a 400 that names the field and the limit, on `/completion`, the chat route
+    /// and `/v1/messages`, whose field is `stop_sequences`. Mutants: `STOP_STRINGS` or `STOP_BYTES` one
+    /// higher; `str::len` counting characters.
+    #[test]
+    fn a_request_past_the_stop_limits_is_refused() {
+        let (addr, _state, _ended) = super::testserve::spawn(
+            Box::new(crate::MockEngine::new(64)),
+            super::testserve::mock_config(),
+        );
+        let turns = json!({"messages": [{"role": "user", "content": "ab"}], "max_tokens": 1});
+        let routes = [
+            (
+                "/completion",
+                "stop",
+                json!({"prompt": "ab", "n_predict": 1}),
+            ),
+            ("/v1/chat/completions", "stop", turns.clone()),
+            ("/v1/messages", "stop_sequences", turns),
+        ];
+        let strings = "takes at most 64 strings, not 65";
+        let bytes = "takes at most 4096 bytes in all, not 4097";
+        let half = "\u{e9}".repeat(1024);
+        let long = |n: usize| "x".repeat(n);
+        for (stop, refusal) in [
+            (json!(vec!["x"; 64]), None),
+            (json!(vec!["x"; 65]), Some(strings)),
+            (json!(vec![long(64); 64]), None),
+            (json!([half, half]), None),
+            (json!([half, half, "x"]), Some(bytes)),
+            (json!([long(4096)]), None),
+            (json!([long(4097)]), Some(bytes)),
+        ] {
+            for (path, field, body) in &routes {
+                let mut body = body.clone();
+                body[*field] = stop.clone();
+                let (status, text) = roundtrip(addr, "POST", path, &body.to_string());
+                match refusal {
+                    None => assert_eq!(status, 200, "{path}: {text}"),
+                    Some(why) => {
+                        assert_eq!(status, 400, "{path}: {text}");
+                        let message = message_of(&text);
+                        assert!(
+                            message.contains(field) && message.contains(why),
+                            "{path}: {message}"
+                        );
+                    }
+                }
+            }
+        }
+        // The other form of the field, one string.
+        let body = json!({"prompt": "ab", "n_predict": 1, "stop": long(4097)});
+        let (status, text) = roundtrip(addr, "POST", "/completion", &body.to_string());
+        assert_eq!(status, 400, "{text}");
+        assert!(message_of(&text).contains(bytes), "{text}");
     }
 
     /// The token limit is the first set of `n_predict`, `max_completion_tokens`
@@ -9342,10 +9730,12 @@ mod tests {
     /// think span: the seat takes the field and the template names its think tags. Three classes:
     /// a template with the span declares it and takes a budget of 5; a template without the span
     /// (the test server's) does not declare it, and a budget sent to it is accepted as before
-    /// (nothing is spent: no span opens); a template whose family refuses the field (Inkling 2 and
-    /// Muse Spark, whose reasoning no budget closes) does not declare it and answers a 400 naming
-    /// the field. Mutants: the key written on every seat that takes the field (the span-less
-    /// template's case goes red), and on every seat (the refusing templates' cases).
+    /// (nothing is spent: no span opens); a template whose family refuses the field (Inkling 2,
+    /// whose thinking no budget closes) does not declare it and answers a 400 naming the field.
+    /// Muse Spark's templates name no think tag and declare it for the message to `self`. Mutants:
+    /// the key written on every seat that takes the field (the span-less template's case goes red),
+    /// and on every seat (the refusing template's case); `span_tags` answering `state.think` for
+    /// Muse Spark (its declaration goes).
     #[test]
     fn props_declares_the_per_request_reasoning_budget_where_it_is_taken() {
         // (template, declared in /props, a budget of 5 is refused)
@@ -9366,10 +9756,19 @@ mod tests {
                 false,
                 true,
             ),
+            // PIN(2026-12-27): Muse Spark declares the field and takes a budget of 5 where it refused
+            // it: the tracker reads the message to `self`, whose start its template names
+            // (`a_budget_ends_muse_sparks_message_to_self` counts the ids). With `span_tags`
+            // answering `state.think` the declaration is gone.
             (
                 include_str!("../tests/fixtures/musespark-chat-template.jinja"),
-                false,
                 true,
+                false,
+            ),
+            (
+                include_str!("../tests/fixtures/glimmer-chat-template.jinja"),
+                true,
+                false,
             ),
         ] {
             let (addr, _state, _ended) = super::testserve::spawn(
@@ -9456,6 +9855,91 @@ mod tests {
                 assert!(!answer_block(&prompt(json!({}))));
             }
         }
+    }
+
+    /// A slot save never takes a cache file's name, the restart file's among them, in any letter
+    /// case: the 400 names the field and the reason, and the file in the folder keeps its bytes. A
+    /// name with the ending inside it is a slot file's and saves. Mutants: the check dropped from
+    /// `slot_request` (the save answers 200 and the file is the slot's); its case kept (the last name
+    /// saves, over the first file where the file system folds case).
+    #[test]
+    fn a_slot_save_does_not_replace_a_cache_file() {
+        let dir = std::env::temp_dir().join(format!("bloomery-slotname-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the slot files' directory");
+        let mut config = super::testserve::mock_config();
+        config.slot_save_path = Some(dir.clone());
+        let (addr, _state, _ended) =
+            super::testserve::spawn(Box::new(crate::MockEngine::new(64)), config);
+        let (status, body) = roundtrip(
+            addr,
+            "POST",
+            "/completion",
+            r#"{"prompt":"ab","n_predict":1}"#,
+        );
+        assert_eq!(status, 200, "{body}");
+        let save = |name: &str| {
+            let body = json!({ "filename": name }).to_string();
+            roundtrip(addr, "POST", "/slots/0?action=save", &body)
+        };
+        let held = ["work.bcache", "restart-0123456789ab.bcache"];
+        for name in held {
+            std::fs::write(dir.join(name), b"a cache").expect("a cache file");
+        }
+        for name in held.into_iter().chain(["WORK.BCACHE"]) {
+            let (status, body) = save(name);
+            assert_eq!(status, 400, "{name}: {body}");
+            assert!(
+                body.contains("\"param\":\"filename\"")
+                    && body.contains("is a cache file's name (.bcache ends every one"),
+                "{name}: {body}"
+            );
+        }
+        for name in held {
+            let bytes = std::fs::read(dir.join(name)).expect("the cache file");
+            assert_eq!(bytes, b"a cache", "{name} was replaced");
+        }
+        let (status, body) = save("work.bcache.bin");
+        assert_eq!(status, 200, "a slot file's name: {body}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The rules a slot action's file name is held to, on Windows and elsewhere: a name with a `~` and
+    /// a digit is refused on Windows for a save and a restore alike and is a plain name elsewhere, a
+    /// cache file's name is refused for a save everywhere, and each refusal names the field and its
+    /// reason. The server asks with the system it runs on. Mutants: the short-name rule dropped, asked
+    /// of a save alone, or asked on every system; `cfg!(windows)` in `slot_request` written `false` (on
+    /// Windows the last request is no 400).
+    #[test]
+    fn a_slot_file_name_is_no_short_name_on_windows() {
+        let refusal = |f: &str, saves, windows| -> Option<String> {
+            super::slot_file_name(f, saves, windows)
+                .err()
+                .map(|e| format!("{} {:?} {}", e.code, e.param, e.message))
+        };
+        for name in ["WORK~1.BCA", "WORK~1.BIN", "restar~2.bca", "a~3"] {
+            for saves in [true, false] {
+                let said = refusal(name, saves, true).expect(name);
+                assert!(
+                    said.starts_with("400 Some(\"filename\") Invalid filename: ")
+                        && said.contains("short names Windows gives"),
+                    "{said}"
+                );
+                assert_eq!(refusal(name, saves, false), None, "{name} elsewhere");
+            }
+        }
+        for windows in [true, false] {
+            for name in ["work~.bin", "work-1.bin", "~backup"] {
+                assert_eq!(refusal(name, true, windows), None, "{name}");
+            }
+            let said = refusal("work.bcache", true, windows).expect("a cache file's name");
+            assert!(said.contains("is a cache file's name"), "{said}");
+            assert_eq!(refusal("work.bcache", false, windows), None);
+            assert!(refusal("a/b", false, windows).is_some());
+        }
+        let mut req = super::closing();
+        req.query = vec![("action".to_owned(), "save".to_owned())];
+        req.body = br#"{"filename":"WORK~1.BCA"}"#.to_vec();
+        assert_eq!(super::slot_request(&req, "0", 1).is_err(), cfg!(windows));
     }
 
     /// A sampler factory that refuses a request's parameters ends that request
@@ -9922,9 +10406,13 @@ mod tests {
                 let id = first["id"].as_str().expect("a response id");
                 assert!(hold.reached(1, Duration::from_secs(10)));
                 hold.open();
+                let holder = state.api_keys.holder(Some("Bearer sk-one"), None);
                 let deadline = Instant::now() + Duration::from_secs(15);
                 loop {
-                    let stored = state.responses.get(id).expect("the stored response");
+                    let stored = state
+                        .responses
+                        .get(holder, id)
+                        .expect("the stored response");
                     if matches!(stored["status"].as_str(), Some("completed" | "incomplete")) {
                         break;
                     }
@@ -11416,7 +11904,7 @@ mod tests {
                 let (server, _) = listener.accept().expect("accept");
                 let live = Arc::new(AtomicUsize::new(0));
                 let (done, completed) = mpsc::channel();
-                let serve = Arc::new(move |server| {
+                let serve = Arc::new(move |server: TcpStream| {
                     super::super::keep_alive(
                         server,
                         &super::super::Answers::default(),
@@ -11465,6 +11953,164 @@ mod tests {
                     live.load(Ordering::SeqCst) == 0
                 });
             }
+        }
+
+        /// A connection served under `waits` on a thread of its own, every request answered with
+        /// its own body: the client's side of it, and what says that the thread gave it back.
+        fn served(waits: super::super::Waits) -> (TcpStream, mpsc::Receiver<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+            client.set_nodelay(true).expect("nodelay");
+            let (server, _) = listener.accept().expect("accept");
+            let (done, ended) = mpsc::channel();
+            std::thread::spawn(move || {
+                super::super::keep_alive_within(
+                    server.into(),
+                    &super::super::Answers::default(),
+                    &crate::flag::ApiKeys::default(),
+                    waits,
+                    |req, w| {
+                        crate::http::respond(w, req, 200, "text/plain", &[], &req.body)?;
+                        Ok(true)
+                    },
+                );
+                done.send(()).ok();
+            });
+            (client, ended)
+        }
+
+        /// Sends `first`, then `piece` every 50 ms until the answer's first bytes come, for ten
+        /// seconds at most: the whole answer, to the connection's end.
+        fn drip(client: &mut TcpStream, first: &str, piece: &str) -> String {
+            client
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .expect("timeout");
+            client.write_all(first.as_bytes()).expect("the start");
+            for _ in 0..200 {
+                client.write_all(piece.as_bytes()).expect("a piece");
+                let mut raw = vec![0u8; 4096];
+                match client.read(&mut raw) {
+                    Ok(n) => {
+                        raw.truncate(n);
+                        client
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .expect("timeout");
+                        client.read_to_end(&mut raw).expect("the rest");
+                        return String::from_utf8(raw).expect("text");
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(e) => panic!("the connection failed under the drip: {e}"),
+                }
+            }
+            panic!("a request that never ends held its connection for ten seconds")
+        }
+
+        /// The head has one deadline and a chunked body's trailers another, whatever the pace of
+        /// their bytes: a peer that sends one every 50 ms, each well inside the wait, is answered a
+        /// 408 that names what is late, and its connection is given back. A peer that sends nothing
+        /// is closed at the idle wait with no answer. Mutants: `Deadline::fill_buf` arming the whole
+        /// wait for each read (the drip runs its ten seconds); `read_head` handed the reader itself;
+        /// the trailers read outside a `Deadline`; the 408 arm dropped (the connection closes
+        /// unanswered).
+        #[test]
+        fn a_head_or_trailers_sent_by_the_byte_end_at_their_deadline() {
+            let mut waits = super::super::Waits {
+                idle: Duration::from_secs(10),
+                head: Duration::from_millis(400),
+                body: Duration::from_secs(60),
+            };
+            let chunks = "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n";
+            for (first, piece, what) in [
+                ("GET /health HTTP/1.1\r\nX-Slow: ", "a", "headers"),
+                ("\r\nGE", "T", "headers"),
+                (chunks, "T: v\r\n", "trailers"),
+            ] {
+                let (mut client, ended) = served(waits);
+                let answer = drip(&mut client, first, piece);
+                assert!(
+                    answer.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+                    "{what}: {answer}"
+                );
+                assert!(
+                    answer.contains(&format!("the request's {what} did not arrive within 400ms")),
+                    "{what}: {answer}"
+                );
+                ended
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("the connection was not given back");
+            }
+
+            waits.idle = Duration::from_millis(200);
+            let (mut client, ended) = served(waits);
+            let mut raw = Vec::new();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
+            client.read_to_end(&mut raw).expect("a close");
+            assert!(raw.is_empty(), "a silent peer was answered: {raw:?}");
+            ended
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the connection was not given back");
+        }
+
+        /// The head's deadline ends with the head: a body whose bytes come after it is read, on its
+        /// own wait, and the connection carries the next request. A body that stops for that wait
+        /// closes the connection with no answer. Mutants: the socket's wait not set again before the
+        /// body (the head's remainder ends it); the body read under the head's `Deadline`; a read the
+        /// system timed out answered a 408.
+        #[test]
+        fn a_bodys_bytes_have_their_own_wait() {
+            let mut waits = super::super::Waits {
+                idle: Duration::from_secs(60),
+                head: Duration::from_millis(200),
+                body: Duration::from_secs(60),
+            };
+            let (mut client, _ended) = served(waits);
+            client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("timeout");
+            for last in [false, true] {
+                let close = if last { "Connection: close\r\n" } else { "" };
+                let head = format!("POST /x HTTP/1.1\r\nContent-Length: 6\r\n{close}\r\nabc");
+                client.write_all(head.as_bytes()).expect("the head");
+                std::thread::sleep(waits.head * 3);
+                client.write_all(b"def").expect("the rest");
+                if !last {
+                    let mut raw = Vec::new();
+                    while !raw.ends_with(b"abcdef") {
+                        let mut some = [0u8; 256];
+                        let n = client.read(&mut some).expect("an answer");
+                        assert_ne!(n, 0, "closed: {}", String::from_utf8_lossy(&raw));
+                        raw.extend_from_slice(&some[..n]);
+                    }
+                    assert!(raw.starts_with(b"HTTP/1.1 200 "));
+                }
+            }
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).expect("an answer");
+            assert!(
+                answer.starts_with("HTTP/1.1 200 ") && answer.ends_with("abcdef"),
+                "{answer}"
+            );
+
+            waits.body = Duration::from_millis(200);
+            let (mut client, ended) = served(waits);
+            client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("timeout");
+            client
+                .write_all(b"POST /x HTTP/1.1\r\nContent-Length: 6\r\n\r\nabc")
+                .expect("half a body");
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).expect("a close");
+            assert!(raw.is_empty(), "a stalled body was answered: {raw:?}");
+            ended
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the connection was not given back");
         }
 
         #[test]
@@ -13522,44 +14168,110 @@ mod tests {
         assert_eq!(status, 200, "{answer}");
     }
 
-    /// `reasoning_budget` on a template whose reasoning only its family's scan reads
-    /// (Muse Spark's message to `self`) is a 400 naming the field: its budget tracker reads
-    /// `<think>` spans the model never writes, so the budget would be accepted and never
-    /// spent. `-1` and no budget are the requests the model runs unrestricted.
+    /// A `reasoning_budget` the seat cannot keep is a 400 naming the field: any on Inkling 2's
+    /// template, whose thinking block no tracker reads, and 0 on Muse Spark's, which has no prompt
+    /// that opens without a message to `self`. `-1` and no budget are the requests the model runs
+    /// unrestricted. Mutants: `muse_off` dropped (0 is taken and closes a message the model must
+    /// still open); `ToolFormat::Inkling` among the formats that budget reasoning.
     #[test]
     fn a_budget_no_tracker_can_spend_is_refused() {
-        let (addr, _state, _ended) = super::testserve::spawn(
-            Box::new(crate::MockEngine::new(4096)),
-            templated(include_str!(
-                "../tests/fixtures/musespark-chat-template.jinja"
-            )),
-        );
-        let chat = |extra: &str| {
-            roundtrip(
-                addr,
-                "POST",
-                "/v1/chat/completions",
-                &format!(
-                    r#"{{"messages":[{{"role":"user","content":"Hi"}}],"max_tokens":2{extra}}}"#
-                ),
-            )
-        };
-        for budget in ["0", "5"] {
-            let (status, body) = chat(&format!(r#","reasoning_budget":{budget}"#));
-            assert_eq!(status, 400, "{budget}: {body}");
-            assert!(
-                body.contains(&format!("reasoning_budget {budget} is not supported"))
-                    && body.contains("\"param\":\"reasoning_budget\""),
-                "{budget}: {body}"
+        // PIN(2026-12-27): a budget of 5 on Muse Spark is a 200 where it was a 400: the tracker reads
+        // the message to `self` (`span_tags`) and spends it
+        // (`a_budget_ends_muse_sparks_message_to_self` counts the ids). With `span_tags` answering
+        // `state.think` that test and `/props`' declaration are red.
+        let muse = include_str!("../tests/fixtures/musespark-chat-template.jinja");
+        let inkling = include_str!("../tests/fixtures/inkling2-mini-chat-template.jinja");
+        let cases: [(&str, &str, &[&str]); 2] = [
+            (muse, "0", &["", "-1", "null", "1", "5"]),
+            (inkling, "5", &["", "-1", "null"]),
+        ];
+        for (template, refused, taken) in cases {
+            let (addr, _state, _ended) = super::testserve::spawn(
+                Box::new(crate::MockEngine::new(4096)),
+                templated(template),
             );
+            let chat = |budget: &str| {
+                let extra = match budget {
+                    "" => String::new(),
+                    n => format!(r#","reasoning_budget":{n}"#),
+                };
+                roundtrip(
+                    addr,
+                    "POST",
+                    "/v1/chat/completions",
+                    &format!(
+                        r#"{{"messages":[{{"role":"user","content":"Hi"}}],"max_tokens":2{extra}}}"#
+                    ),
+                )
+            };
+            let (status, body) = chat(refused);
+            assert_eq!(status, 400, "{refused}: {body}");
+            assert!(
+                body.contains(&format!("reasoning_budget {refused} is not supported"))
+                    && body.contains("\"param\":\"reasoning_budget\""),
+                "{refused}: {body}"
+            );
+            for budget in taken {
+                let (status, body) = chat(budget);
+                assert_eq!(status, 200, "{budget}: {body}");
+            }
         }
-        for extra in [
-            "",
-            r#","reasoning_budget":-1"#,
-            r#","reasoning_budget":null"#,
+    }
+
+    /// A `reasoning_budget` of N ends Muse Spark's opening message to `self` after N of its ids:
+    /// the loop writes `<|eom|>` there and the model goes on, where with no budget the same model
+    /// writes the message to its own end. The header the model opens the message with spends
+    /// nothing, and a reply that opens with a message to the user has none to cap. The scripted
+    /// engine does not read what the loop wrote, so its text past the end is the thought it still
+    /// holds, content now; what a model writes there is not shown here. Mutants: `span_tags`
+    /// answering `state.think` (the budget spends nothing and all 40 are reasoning);
+    /// `MESSAGE_TO_SELF`'s close another tag.
+    #[test]
+    fn a_budget_ends_muse_sparks_message_to_self() {
+        let thought = "x".repeat(40);
+        let answer = "<|eom|><|start|>assistant to=user<|message|>Hello!";
+        let thinks = format!(" to=self<|message|>{thought}{answer}");
+        let plain = " to=user<|message|>Hello!".to_owned();
+        let ask = |template: &str, script: &str, budget: i64| {
+            let engine = crate::ScriptedEngine::new(8192, script);
+            let (addr, _state, _ended) =
+                super::testserve::spawn(Box::new(engine), templated(template));
+            let body = json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "max_tokens": 400,
+                "temperature": 0,
+                "reasoning_budget": budget,
+            });
+            let (status, answer) =
+                roundtrip(addr, "POST", "/v1/chat/completions", &body.to_string());
+            assert_eq!(status, 200, "{answer}");
+            let m = serde_json::from_str::<Value>(&answer).expect("JSON")["choices"][0]["message"]
+                .clone();
+            let text = |k: &str| m[k].as_str().unwrap_or_default().to_owned();
+            (text("reasoning_content"), text("content"))
+        };
+        for template in [
+            include_str!("../tests/fixtures/musespark-chat-template.jinja"),
+            include_str!("../tests/fixtures/glimmer-chat-template.jinja"),
         ] {
-            let (status, body) = chat(extra);
-            assert_eq!(status, 200, "{extra}: {body}");
+            assert_eq!(
+                ask(template, &thinks, -1),
+                (thought.clone(), "Hello!".to_owned())
+            );
+            for n in [1usize, 5, 39] {
+                let (reasoning, content) = ask(template, &thinks, i64::try_from(n).expect("small"));
+                assert_eq!(reasoning, "x".repeat(n), "a budget of {n}: {content}");
+                assert_eq!(content, format!("{}<|eom|>Hello!", "x".repeat(40 - n)));
+            }
+            assert_eq!(
+                ask(template, &thinks, 64),
+                (thought.clone(), "Hello!".to_owned()),
+                "a budget the message does not reach"
+            );
+            assert_eq!(
+                ask(template, &plain, 1),
+                (String::new(), "Hello!".to_owned())
+            );
         }
     }
 
@@ -15474,7 +16186,11 @@ mod tests {
     /// Qwen4's chat template probes as a switch with `"off"` as its own effort word for no
     /// thinking, renders compact `<think>...</think>` and `<|im_start|>tool\n` turns, accepts
     /// `"off"` alongside `"none"` (refusing `enable_thinking: true` + `reasoning_effort: "off"`),
-    /// and parses compact `<think>...</think>` followed by text and a QwenXml tool call.
+    /// and parses compact `<think>...</think>` followed by text and a QwenXml tool call. The OpenAI
+    /// words its list leaves out are its nearest ones: `"medium"` is `"high"`, its default, so the
+    /// prompt is the one a request that names no effort renders; `"max"` is `"xhigh"` and
+    /// `"minimal"` `"low"`. Mutants: `"medium"` missing from `EffortAliases::resolve` (the template
+    /// raises); `"low"` tried before `"high"`.
     #[test]
     fn qwen4_chat_template_reasoning_effort_and_compact_think() {
         let source = r#"{%- set enable_thinking = enable_thinking | default(none) -%}
@@ -15540,6 +16256,25 @@ mod tests {
         let (p_xhigh, off) = render(json!({"reasoning_effort": "xhigh"})).unwrap();
         assert!(!off);
         assert!(p_xhigh.contains("Reasoning effort is set to xhigh."));
+
+        for (word, sent) in [("medium", "high"), ("max", "xhigh"), ("minimal", "low")] {
+            let got = render(json!({"reasoning_effort": word})).unwrap();
+            let want = render(json!({"reasoning_effort": sent})).unwrap();
+            assert_eq!(got, want, "{word} is not {sent}");
+        }
+        assert_eq!(
+            render(json!({"reasoning_effort": "medium"})).unwrap().0,
+            p_default
+        );
+        let aliases = super::probe_effort_aliases(&tmpl);
+        assert_eq!(aliases.medium_as, Some("high"));
+        assert!(
+            aliases
+                .note()
+                .is_some_and(|n| n.contains("reasoning_effort \"medium\" is sent as \"high\"")),
+            "{:?}",
+            aliases.note()
+        );
 
         let (p_off, off) = render(json!({"reasoning_effort": "off"})).unwrap();
         assert!(off);
@@ -15616,6 +16351,7 @@ mod tests {
         assert_eq!(how, ThinkingOff::LowEffort);
         let aliases = super::probe_effort_aliases(&tmpl);
         assert_eq!(aliases.max_as, Some("xhigh"));
+        assert_eq!(aliases.medium_as, None, "the table's own word stays itself");
         assert_eq!(aliases.minimal_as, Some("low"));
         for (req, want) in [
             ("none", "Reasoning strength: 8."),

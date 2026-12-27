@@ -466,7 +466,7 @@ pub(crate) fn check(
         args,
         |args, levers| {
             let (a, place) = parse_args(args)?;
-            a.template_file.check()?;
+            bloomery_gpu_gates::start::check_template(&a.template_file)?;
             a.vision.check_before_model(from_repo)?;
             let fewest = a
                 .parallel

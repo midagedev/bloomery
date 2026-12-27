@@ -270,6 +270,7 @@ fn main() -> ExitCode {
         Ok(l) => l,
         Err(e) => return refused(&ServeError::Io(e)),
     };
+    listener.progress().take_shutdown(config.api_keys.clone());
     listener.progress().phase(Phase::Load);
     event::emit(&Event::Bound {
         url: &event::url(listener.local_addr()),

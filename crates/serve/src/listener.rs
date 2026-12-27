@@ -5,7 +5,8 @@
 //! client that reads only the status keeps working. A port that is taken is found here, before the
 //! download, and the start is visible from its first second. In a process that prints its events
 //! the stop handlers are armed here too, so a stop request during the fetch, the plan or the load
-//! ends the start with its `stopped` event ([`Listener::early`]).
+//! ends the start with its `stopped` event ([`Listener::early`]); a `POST /shutdown` does as well,
+//! once the start says which keys its server will have ([`Progress::take_shutdown`]).
 //!
 //! One accept loop serves the socket throughout: the server's handler is installed into it, so no
 //! connection is refused or dropped at the cut-over and the port never unbinds.
@@ -17,7 +18,8 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use serde_json::{Value, json};
 
-use super::{End, accept, error_body, refuse_with, relock};
+use super::{End, accept, answer_start, error_body, refuse_with, relock};
+use crate::flag::ApiKeys;
 
 /// What the 503 says the start is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,14 +57,32 @@ struct Loading {
     step: Option<&'static str>,
 }
 
+/// A connection the listener took, and the address the listener is bound to: what a server's
+/// connection loop reads of where it serves.
+pub(crate) struct Accepted {
+    pub(crate) stream: TcpStream,
+    pub(crate) bound: SocketAddr,
+}
+
+/// A test's socket pair, as a connection of a listener bound to its own end's address.
+#[cfg(test)]
+impl From<TcpStream> for Accepted {
+    fn from(stream: TcpStream) -> Accepted {
+        let bound = stream.local_addr().expect("a connected socket's address");
+        Accepted { stream, bound }
+    }
+}
+
 /// A connection handler a server installs once.
-type Handler = Box<dyn Fn(TcpStream) + Send + Sync>;
+type Handler = Box<dyn Fn(Accepted) + Send + Sync>;
 
 /// What the accept loop consults for each connection: the server's handler when one was installed,
 /// else the `loading` answer.
 struct Gate {
     loading: Mutex<Loading>,
     serve: OnceLock<Handler>,
+    /// The keys of the server to come, once the start names them: what a `POST /shutdown` is held to.
+    keys: OnceLock<ApiKeys>,
 }
 
 impl Gate {
@@ -75,15 +95,17 @@ impl Gate {
                 step: None,
             }),
             serve: OnceLock::new(),
+            keys: OnceLock::new(),
         }
     }
 
-    /// One accepted connection: the server's, once it took the listener over, else answered
-    /// `loading`.
-    fn connection(&self, stream: TcpStream) {
-        match self.serve.get() {
-            Some(serve) => serve(stream),
-            None => refuse_with(stream, &self.body()),
+    /// One connection of the listener bound to `bound`: the server's, once it took the listener over,
+    /// else answered `loading`, or the start's end where it is a `POST /shutdown` the start takes.
+    fn connection(&self, stream: TcpStream, bound: SocketAddr) {
+        match (self.serve.get(), self.keys.get()) {
+            (Some(serve), _) => serve(Accepted { stream, bound }),
+            (None, Some(keys)) => answer_start(stream, keys, bound, &self.body()),
+            (None, None) => refuse_with(stream, &self.body()),
         }
     }
 
@@ -132,6 +154,14 @@ impl Progress {
         loading.bytes_done = done;
         loading.bytes_total = total;
         loading.step = step;
+    }
+
+    /// Lets a `POST /shutdown` end the start until a server takes the listener over, held to what the
+    /// server holds one to: `keys`, the server's, then a loopback peer and no foreign page. Before
+    /// this call it is answered `loading`, since nothing says yet whether it needs a key. A second
+    /// call changes nothing.
+    pub fn take_shutdown(&self, keys: ApiKeys) {
+        let _ = self.0.keys.set(keys);
     }
 
     /// Says how many of `total` bytes of the download are written.
@@ -248,13 +278,13 @@ impl Listener {
     /// Starts the accept loop, if it is not running: each connection goes to the gate.
     fn accepting(&mut self) {
         if let Some(socket) = self.socket.take() {
-            let gate = Arc::clone(&self.gate);
+            let (gate, bound) = (Arc::clone(&self.gate), self.local);
             accept(
                 socket,
                 self.end.clone(),
                 Arc::clone(&self.stop),
                 move |stream| {
-                    gate.connection(stream);
+                    gate.connection(stream, bound);
                 },
             );
         }
@@ -265,7 +295,7 @@ impl Listener {
     /// is read on.
     pub(crate) fn serve(
         mut self,
-        serve: impl Fn(TcpStream) + Send + Sync + 'static,
+        serve: impl Fn(Accepted) + Send + Sync + 'static,
     ) -> mpsc::Receiver<End> {
         let installed = self.gate.serve.set(Box::new(serve));
         assert!(

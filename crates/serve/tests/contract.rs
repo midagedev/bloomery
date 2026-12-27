@@ -349,6 +349,64 @@ fn hw_a_stop_request_during_the_load_ends_the_start_with_the_stopped_event_and_e
     }
 }
 
+/// A `POST /shutdown` during the load ends the start as a signal does, its `stopped` naming the cause
+/// `shutdown`: with the server's key alone, from no foreign page and under no foreign `Host`, its 200
+/// written first. Every other request is still answered `loading`. Mutants: `take_shutdown` not called by
+/// the start (503 for the key's own request); the key check, or the `Host`'s, left out of `answer_start`.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_a_posted_shutdown_during_the_load_ends_the_start_with_the_stopped_event_and_exit_0() {
+    let ask = |addr: SocketAddr, header: &str| -> (u16, String) {
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("a read timeout");
+        write!(
+            s,
+            "POST /shutdown HTTP/1.1\r\nHost: {addr}\r\n{header}Content-Length: 0\r\n\r\n"
+        )
+        .expect("write");
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).expect("an answer");
+        let status = raw
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .expect("a status line");
+        (status, raw)
+    };
+    let key = "Authorization: Bearer sk-one\r\n";
+    let page = "Origin: https://evil.example\r\n";
+    // A second `Host`: no `Origin` beside it, so the `Host`'s own rule is what refuses.
+    let host = "Host: evil.example\r\n";
+    for (args, refused, taken) in [
+        (&["--api-key", "sk-one"][..], ("", 401), key),
+        (&[][..], (page, 403), ""),
+        (&[][..], (host, 403), ""),
+    ] {
+        let mut argv = vec!["--port", "0", "--mock-load-ms", "60000"];
+        argv.extend(args);
+        let (mut mock, lines) = spawn(&argv);
+        let addr = addr_of(&next_event(&lines, "bound", Duration::from_secs(10)));
+        let (status, answer) = ask(addr, refused.0);
+        assert_eq!(status, refused.1, "{args:?}: {answer}");
+        assert_loading(addr);
+        let (status, answer) = ask(addr, taken);
+        assert_eq!(status, 200, "{args:?}: {answer}");
+        let stopped = next_event(&lines, "stopped", Duration::from_secs(10));
+        assert_eq!(
+            (&stopped["cause"], &stopped["exit"]),
+            (&json!("shutdown"), &json!(0)),
+            "{args:?}: {stopped}"
+        );
+        assert_eq!(mock.0.wait().expect("the mock's end").code(), Some(0));
+        assert_eq!(
+            lines.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "{args:?}: a line after `stopped`"
+        );
+    }
+}
+
 /// The names of the named caches in a `GET /cache` listing.
 fn named(listing: &Value) -> Vec<String> {
     listing["entries"]

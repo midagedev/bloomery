@@ -158,9 +158,10 @@ pub fn noted_place() -> Option<String> {
 
 #[cfg(any(feature = "deepseek41", feature = "clef"))]
 pub use agent::{
-    PendingPick, Refusal, announce_plan, bind_early, class_of, defer_pick, driver_found, drop_pick,
-    ended, exit_serve, follow_load, note_tiers, noted_tiers, pick_deferred, plan_begins, plan_exit,
-    plan_line, plan_made, plan_made_with, plan_was_made, refusal_json, take_early,
+    PendingPick, Refusal, announce_plan, bind_early, check_template, class_of, defer_pick,
+    driver_found, drop_pick, ended, exit_serve, follow_load, note_tiers, noted_tiers,
+    pick_deferred, plan_begins, plan_exit, plan_line, plan_made, plan_made_with, plan_was_made,
+    refusal_json, take_early,
 };
 
 /// The agent-facing half, which the server crate's types and JSON need.
@@ -241,6 +242,12 @@ mod agent {
     }
 
     impl Error for Refusal {}
+
+    /// Checks the template a start names (`--chat-template-file`) before anything is fetched: a file
+    /// that cannot be read is [`Code::NoModel`], as on the Mac server.
+    pub fn check_template(file: &serve::vocab::TemplateFile) -> Result<(), Refusal> {
+        file.check().map_err(|e| Refusal::new(Code::NoModel, e))
+    }
 
     /// The tiers the plan placed, as the seat noted them ([`note_tiers`]).
     static TIERS: Mutex<Option<Vec<Tier>>> = Mutex::new(None);
@@ -778,10 +785,16 @@ mod agent {
 
     /// Binds `host:port` before the model is fetched: the listener answers 503 `loading` from
     /// here, and the `bound` event says where. A taken port is the error. The handle moves the
-    /// answer's phase and its download's bytes.
-    pub fn bind_early(host: &str, port: u16) -> io::Result<serve::listener::Progress> {
+    /// answer's phase and its download's bytes. From the event on, a `POST /shutdown` held to
+    /// `keys` ends the start.
+    pub fn bind_early(
+        host: &str,
+        port: u16,
+        keys: serve::flag::ApiKeys,
+    ) -> io::Result<serve::listener::Progress> {
         let listener = Listener::early((host, port))?;
         let progress = listener.progress();
+        progress.take_shutdown(keys);
         event::emit(&Event::Bound {
             url: &event::url(listener.local_addr()),
         });
@@ -1668,18 +1681,32 @@ mod agent {
         }
 
         /// A seat that binds another address than the start bound is refused by name, and the
-        /// listener that was bound is the one handed over.
+        /// listener that was bound is the one handed over, holding a `POST /shutdown` to the start's
+        /// keys. Mutant: `take_shutdown` left out of `bind_early` (503).
         #[test]
         fn the_early_listener_goes_to_the_seat_that_binds_its_address() {
             assert!(take_early("127.0.0.1", 1).expect("none bound").is_none());
-            bind_early("127.0.0.1", 0).expect("bind");
+            bind_early("127.0.0.1", 0, serve::flag::ApiKeys::default()).expect("bind");
             let Err(e) = take_early("127.0.0.1", 9) else {
                 panic!("another port is refused");
             };
             assert!(e.to_string().contains("127.0.0.1:0"), "{e}");
-            bind_early("127.0.0.1", 0).expect("bind");
+            let mut keys = serve::flag::ApiKeys::default();
+            keys.add("--api-key", "sk-one").expect("a key");
+            bind_early("127.0.0.1", 0, keys).expect("bind");
             let l = take_early("127.0.0.1", 0).expect("same").expect("bound");
             assert_ne!(l.local_addr().port(), 0, "the real port");
+            let mut asked = std::net::TcpStream::connect(l.local_addr()).expect("connect");
+            asked
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .expect("a read timeout");
+            std::io::Write::write_all(
+                &mut asked,
+                b"POST /shutdown HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+            )
+            .expect("write");
+            let answer = std::io::read_to_string(&mut asked).expect("an answer");
+            assert!(answer.contains(" 401 "), "{answer}");
             assert!(take_early("127.0.0.1", 0).expect("taken").is_none());
         }
     }

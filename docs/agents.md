@@ -297,10 +297,11 @@ not the plan's (a file beside the row that fails to download, a path that cannot
 a pick, with its own exit code and no `pick` event.
 
 **Wait for the `ready` line, or for `GET /health` to answer 200.** Not before. `cause` is `signal` (SIGINT or SIGTERM,
-exit 0: the orderly stop, or a start stopped before `ready`), `shutdown` (`POST /shutdown`, exit 0), `engine` (exit 70)
-or `listener`.
+exit 0: the orderly stop, or a start stopped before `ready`), `shutdown` (`POST /shutdown`, exit 0, before `ready` or
+after), `engine` (exit 70) or `listener`.
 
-Until `ready`, every route answers 503, and `GET /health` says where the start is:
+Until `ready`, every route answers 503 but `POST /shutdown`, which ends the start under the rules it has after `ready`
+(this machine alone, the API key where the server has one), and `GET /health` says where the start is:
 
     {"status":"loading","phase":"fetch"|"plan"|"load","bytes_done":N,"bytes_total":N,
      "error":{"code":503,"message":"Loading model","type":"unavailable_error"}}

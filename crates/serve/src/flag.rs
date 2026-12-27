@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
+use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -221,6 +222,20 @@ pub struct ApiKeys {
     pub(crate) inference_routes: &'static [&'static str],
 }
 
+/// Whose key a request carries ([`ApiKeys::holder`]): the key's place in the set, which stands for as
+/// long as the server runs, so what a request leaves behind can be kept for its key without the key.
+/// Every request of a server with no key has the one holder that is no key's.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Holder(Option<usize>);
+
+#[cfg(test)]
+impl Holder {
+    /// The holder of the key at `place` of a set.
+    pub(crate) fn at(place: usize) -> Holder {
+        Holder(Some(place))
+    }
+}
+
 /// One key, what it reaches and its limits; clones share the limits' count.
 #[derive(Debug, Clone)]
 struct Key {
@@ -309,6 +324,27 @@ impl Scope {
             _ => Scope::ADMIN,
         }
     }
+}
+
+/// Whether a `GET` of `path` shows what the server holds of its requests or how it was started: the
+/// routes `scope=read` reaches and `scope=inference` does not ([`Scope::of`]), and any path below
+/// `/slots/`. With no key a foreign page is refused there (the connection loop's origin gate in
+/// `api.rs`), and no answer of theirs is kept by a browser ([`crate::http::respond_cors`]).
+pub(crate) fn shows_state(path: &str) -> bool {
+    Scope::of("GET", path) == Scope::READ || path.starts_with("/slots/")
+}
+
+/// Whether `sent` is `key`, compared in a time that `sent`'s length sets and the bytes do not: every
+/// byte is read whether or not one before it differs, so the time of a refusal does not say how much
+/// of a guess was right. A length that differs is no match, and is not hidden.
+fn same_key(key: &str, sent: &str) -> bool {
+    let key = key.as_bytes();
+    let mut differ = u8::from(key.len() != sent.len());
+    for (i, byte) in sent.bytes().enumerate() {
+        // Read back at each byte, so the loop is not compiled into one that stops at a difference.
+        differ = black_box(differ | (byte ^ key.get(i).copied().unwrap_or(0)));
+    }
+    differ == 0
 }
 
 /// Why the key check refused a request.
@@ -409,12 +445,9 @@ impl ApiKeys {
         if method == "OPTIONS" || matches!(path, "/health" | "/v1/health") {
             return Ok(None);
         }
-        let sent = authorization
-            .filter(|v| !v.is_empty())
-            .or(x_api_key)
-            .map(|v| v.strip_prefix("Bearer ").unwrap_or(v));
-        let key = sent
-            .and_then(|s| self.keys.iter().find(|k| k.key == s))
+        let key = self
+            .place(authorization, x_api_key)
+            .map(|at| &self.keys[at])
             .ok_or(Denied::Key)?;
         let reaching = if method == "POST" && self.inference_routes.contains(&path) {
             Scope::INFERENCE
@@ -425,6 +458,29 @@ impl ApiKeys {
             return Err(Denied::Scope);
         }
         Ok(Some(&key.meter))
+    }
+
+    /// Whose key the two headers of a request carry. A request that passed [`ApiKeys::check`] on a
+    /// route that needs a key carries one of the set, so the holder that is no key's is every
+    /// request's of a server with no key, and no such request's of a server with one.
+    pub(crate) fn holder(&self, authorization: Option<&str>, x_api_key: Option<&str>) -> Holder {
+        Holder(self.place(authorization, x_api_key))
+    }
+
+    /// The place in the set of the key the two headers carry, if they carry one of it.
+    fn place(&self, authorization: Option<&str>, x_api_key: Option<&str>) -> Option<usize> {
+        let sent = authorization
+            .filter(|v| !v.is_empty())
+            .or(x_api_key)
+            .map(|v| v.strip_prefix("Bearer ").unwrap_or(v))?;
+        // Every key is compared, so a match's place in the set does not show in the time either.
+        self.keys.iter().enumerate().fold(None, |found, (at, k)| {
+            if same_key(&k.key, sent) {
+                Some(at)
+            } else {
+                found
+            }
+        })
     }
 }
 
@@ -512,7 +568,10 @@ pub(crate) fn key_file(name: &str, keys: &str) -> (Result<ApiKeys, String>, Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiKeys, CTX, Denied, KEYS, UBATCH, csv_row, key_file, number};
+    use super::{
+        ApiKeys, CTX, Denied, Holder, KEYS, UBATCH, csv_row, key_file, number, same_key,
+        shows_state,
+    };
 
     impl ApiKeys {
         /// Whether the key check lets the request through.
@@ -621,6 +680,88 @@ mod tests {
         }
         assert_eq!(check("sk-none", "GET", "/props"), Err(Denied::Key));
         assert!(keys.allows("GET", "/health", None, None));
+    }
+
+    /// A key matches itself alone: not its start, not itself and more, not another of its length
+    /// that differs in the first byte or the last, not nothing. In a set, the key sent is the one
+    /// found wherever it stands, with its own scope. Mutants: the length left out of `same_key` (the
+    /// start of a key passes: a byte past `sent`'s end is never read); `differ |` dropped, so only
+    /// the last byte counts; the fold taking every key it sees.
+    #[test]
+    fn a_key_matches_itself_alone_wherever_it_stands() {
+        assert!(same_key("sk-abc", "sk-abc"));
+        for other in ["", "s", "sk-ab", "sk-abcd", "sk-abc\0", "Xk-abc", "sk-abX"] {
+            assert!(!same_key("sk-abc", other), "{other:?}");
+        }
+        let (keys, _) = key_file(
+            "same-key",
+            "sk-first scope=read\nsk-middle scope=inference\nsk-last scope=read\n",
+        );
+        let keys = keys.unwrap();
+        for (key, props) in [
+            ("sk-first", Ok(())),
+            ("sk-middle", Err(Denied::Scope)),
+            ("sk-last", Ok(())),
+            ("sk-", Err(Denied::Key)),
+            ("sk-first ", Err(Denied::Key)),
+        ] {
+            let got = keys.check("GET", "/props", Some(key), None).map(|_| ());
+            assert_eq!(got, props, "{key:?}");
+        }
+    }
+
+    /// A request's holder is its key's place, by either header and with or without `Bearer `, as the
+    /// check reads them: two keys are two holders, and a server with no key has one for every request,
+    /// whatever it sends. Mutant: `X-Api-Key` not read by `place`.
+    #[test]
+    fn a_holder_is_the_place_of_the_key_a_request_carries() {
+        let (keys, _) = key_file("holder", "sk-a scope=inference\nsk-b\n");
+        let keys = keys.unwrap();
+        for (authorization, x_api_key, holder) in [
+            (Some("Bearer sk-a"), None, Holder::at(0)),
+            (Some("sk-a"), Some("sk-b"), Holder::at(0)),
+            (None, Some("sk-b"), Holder::at(1)),
+            (Some(""), Some("sk-b"), Holder::at(1)),
+            (Some("Bearer sk-c"), None, Holder::default()),
+            (None, None, Holder::default()),
+        ] {
+            let got = keys.holder(authorization, x_api_key);
+            assert_eq!(got, holder, "{authorization:?} {x_api_key:?}");
+        }
+        let none = ApiKeys::default();
+        assert_eq!(none.holder(Some("Bearer sk-a"), None), Holder::default());
+        assert_eq!(none.holder(None, None), Holder::default());
+    }
+
+    /// The reads that show what the server holds are the ones `scope=read` alone reaches and the
+    /// slots by id; the health check, the model list, a stored response (its id is what its reader
+    /// must hold) and the generating routes are not. Mutant: the model list counted among them
+    /// (`Scope::of` tested for a shared bit instead of equality).
+    #[test]
+    fn the_reads_that_show_state_are_the_read_scope_alone() {
+        for path in [
+            "/props",
+            "/slots",
+            "/slots/0",
+            "/metrics",
+            "/cache",
+            "/cache/files",
+        ] {
+            assert!(shows_state(path), "{path}");
+        }
+        for path in [
+            "",
+            "/health",
+            "/v1/health",
+            "/v1/models",
+            "/models",
+            "/api/tags",
+            "/v1/models/m",
+            "/v1/responses/resp_1",
+            "/v1/chat/completions",
+        ] {
+            assert!(!shows_state(path), "{path}");
+        }
     }
 
     /// A field the line does not take is refused by its line and place, and

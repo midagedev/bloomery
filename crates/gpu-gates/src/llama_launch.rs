@@ -47,14 +47,21 @@ pub(crate) const SERVE_ACTIONS: &[&str] = &[
     "--events",
 ];
 
-/// Whether a serve option consumes its following value. The seat table owns its spellings.
+/// The settings a seat or its side model reads with no value: each parser skips past them without
+/// reading one, so the argument behind them is a flag of its own. `bloomery-serve`'s test
+/// `the_launcher_and_the_seats_agree_on_the_flags_with_no_value` holds this list to the parsers.
+const SWITCHES: &[&str] = &[
+    "--no-mmproj",
+    "--no-mmproj-offload",
+    "--no-keep-cache",
+    "--embd-no-mmproj",
+];
+
+/// Whether a serve option consumes its following value: every flag does but the ones that answer the
+/// command line ([`SERVE_ACTIONS`]), the switches ([`SWITCHES`]) and llama-server's `--cpu-moe`.
 pub(crate) fn serve_takes_value(flag: &str) -> bool {
-    if let Some(read) = SEAT_FLAGS.iter().find(|read| read.spelled.contains(&flag)) {
-        return read.flag != "--mmproj" || flag != "--no-mmproj";
-    }
     !SERVE_ACTIONS.contains(&flag)
-        && flag != "--embd-no-mmproj"
-        && flag != "--no-mmproj-offload"
+        && !SWITCHES.contains(&flag)
         && !llama_place::CPU_MOE.contains(&llama_place::spelled(flag).as_str())
 }
 
@@ -735,6 +742,8 @@ mod tests {
         for flag in [
             "--plan",
             "--no-mmproj",
+            "--no-mmproj-offload",
+            "--no-keep-cache",
             "--embd-no-mmproj",
             "--cpu-moe",
             "--cpu_moe",

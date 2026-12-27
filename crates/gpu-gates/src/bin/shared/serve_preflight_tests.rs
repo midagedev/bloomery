@@ -1161,7 +1161,7 @@ fn preflight_template_file() {
         "flint",
         "kimik3",
     ] {
-        checked_refusal(
+        checked_refusal_as(
             &format!("{model}-template"),
             &[
                 "--model",
@@ -1173,6 +1173,7 @@ fn preflight_template_file() {
             ],
             &[],
             "--chat-template-file absent-template.jinja",
+            Code::NoModel,
         );
     }
 }

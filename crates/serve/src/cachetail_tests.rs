@@ -7,7 +7,8 @@
 //! cache restores all but the item's rows of.
 //!
 //! Time is the test's: the arrivals' gaps are read off a clock the test moves
-//! ([`tick`]), and only the copies run on real time (the mock's copy sleeps).
+//! ([`tick`]), and a copy runs until the test lands it ([`Rig::land`]) or a
+//! request waits for it.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -38,7 +39,8 @@ const PREFIX: usize = 33 * STRIDE;
 /// The rows of one item.
 const ITEM: usize = 200;
 
-/// How long the mock's copy runs.
+/// What the mock's copy takes: the time it says it cost, and the time a
+/// request that waits for it is held.
 const COPY: Duration = Duration::from_millis(20);
 
 /// The bound the rule has when its lever is unset.
@@ -285,6 +287,12 @@ impl Rig {
         o
     }
 
+    /// The copies begun so far have landed, as a request that comes much
+    /// later would find them.
+    fn land(&self) {
+        self.stats.land_copies();
+    }
+
     /// The copies taken, off the request path and on it.
     fn copies(&self) -> usize {
         self.stats.begun.load(SeqCst) + self.stats.sync_snapshots.load(SeqCst)
@@ -376,12 +384,6 @@ fn outcome_held(slot: &mut Slot, held: &Held, feeds: &[MediaFeed]) -> Outcome {
     let mut g = Gen::new(slot, sampler, held.len(), &p);
     g.run(slot, held, feeds, &p, None, &mut |_| Ok(()), &mut |_| {})
         .expect("a generation")
-}
-
-/// Waits for the copies to land, as a request that comes much later would
-/// find them.
-fn idle() {
-    std::thread::sleep(COPY * 2);
 }
 
 const MS: Duration = Duration::from_millis(1);
@@ -632,7 +634,7 @@ fn a_bulk_tail_over_a_cached_prefix_is_not_sealed() {
     for rig in [&mut on, &mut off] {
         rig.serve(0, &item(1, 0, ITEM));
         tick(MS);
-        idle();
+        rig.land();
         let a = rig.serve(0, &item(1, 1, ITEM));
         tick(MS);
         let b = rig.serve(0, &item(1, 2, ITEM));
@@ -651,10 +653,10 @@ fn a_bulk_tail_over_a_cached_prefix_is_not_sealed() {
     );
     assert_eq!(off.stats.begun.load(SeqCst), 3, "a copy at each end");
     assert_eq!(off.slot.snapshots_skipped(), 0);
+    let waited = off.waited();
     assert!(
-        off.waited().iter().any(|&w| w > 0.0),
-        "the third item waited for the second's copy: {:?}",
-        off.waited()
+        matches!(waited[..], [first, second] if first == 0.0 && second > 0.0),
+        "the second item found the first's copy landed, the third waited for the second's: {waited:?}"
     );
 }
 
@@ -826,9 +828,9 @@ fn a_skip_refreshes_the_covering_entry() {
     let mut r = Rig::with(2, TAIL, false, 2 * state + state / 2);
     r.serve(0, &item(8, 0, ITEM));
     tick(MS);
-    idle();
+    r.land();
     r.serve(1, &ids(81, PREFIX + ITEM));
-    idle();
+    r.land();
     tick(MS);
     let before: Vec<u64> = r.slot.cache_states().2.iter().map(|l| l.id).collect();
     assert_eq!(before.len(), 2, "the bulk job's state and the other's");
@@ -868,7 +870,7 @@ fn a_skip_refreshes_the_covering_entry() {
 fn a_pinned_covering_entry_is_unaffected() {
     let mut r = Rig::with(2, TAIL, false, 1 << 26);
     r.serve(0, &item(9, 0, ITEM));
-    idle();
+    r.land();
     let held = r.slot.held_of(0).clone();
     let state = r.slot.engine.snapshot().expect("a snapshot");
     r.slot
@@ -885,7 +887,7 @@ fn a_pinned_covering_entry_is_unaffected() {
         )
         .expect("a named cache");
     r.serve(1, &ids(91, PREFIX + ITEM));
-    idle();
+    r.land();
     let listed = |r: &Rig| -> Vec<(u64, bool)> {
         r.slot
             .cache_states()
@@ -921,7 +923,7 @@ fn an_evicted_cover_is_copied_again() {
     }
     assert_eq!(r.stats.begun.load(SeqCst), 1);
     assert_eq!(r.slot.snapshots_skipped(), 3);
-    idle();
+    r.land();
     let gone = r
         .slot
         .clear_cache(crate::promptcache::Which::Everything)
@@ -1024,10 +1026,10 @@ fn an_offered_state_is_kept_whole() {
     for tail in [TAIL, 0] {
         let mut r = Rig::new(tail);
         r.serve(0, &item(12, 0, ITEM));
-        idle();
+        r.land();
         tick(MS);
         r.serve(0, &item(12, 1, ITEM));
-        idle();
+        r.land();
         r.slot.select(0).expect("a select");
         r.slot.refresh().expect("the landed copies settled");
         let state = r.slot.engine.snapshot().expect("a snapshot");
@@ -1049,12 +1051,12 @@ fn an_offered_state_is_kept_whole() {
 fn a_state_handed_over_without_a_copy_is_kept_whole() {
     let mut r = Rig::with(2, TAIL, false, 1 << 26);
     r.serve(0, &item(17, 0, ITEM));
-    idle();
+    r.land();
     tick(MS);
     r.serve(0, &item(17, 1, ITEM));
     assert_eq!(r.slot.snapshots_skipped(), 1, "the seal skipped item 1");
     assert_eq!(r.slot.cache_states().2.len(), 1);
-    idle();
+    r.land();
     r.slot.select(0).expect("a select");
     r.slot.refresh().expect("the landed copies settled");
     let parked = r.slot.engine.snapshot().expect("the slot's state, parked");
@@ -1172,7 +1174,7 @@ fn a_skip_never_changes_what_a_request_reuses() {
 fn one_long_pause_forces_no_run_of_copies() {
     let mut r = Rig::new(TAIL);
     r.serve(0, &item(21, 0, ITEM));
-    idle();
+    r.land();
     let mut after = Vec::new();
     for i in 1..=100 {
         tick(MS);
@@ -1200,7 +1202,7 @@ fn one_long_pause_forces_no_run_of_copies() {
 fn the_gaps_keep_moving_through_a_run_of_skips() {
     let mut r = Rig::new(TAIL);
     r.serve(0, &item(22, 0, ITEM));
-    idle();
+    r.land();
     for i in 1..=10 {
         tick(MS);
         r.serve(0, &item(22, i, ITEM));
@@ -1225,14 +1227,14 @@ fn the_gaps_keep_moving_through_a_run_of_skips() {
 fn a_stale_copy_rate_is_read_again_by_one_copy() {
     let mut r = Rig::new(TAIL);
     r.serve(0, &item(26, 0, ITEM));
-    idle();
+    r.land();
     let n = 2 * cachetail::STALE as usize + 10;
     for i in 1..=n {
         tick(MS);
         let before = r.stats.begun.load(SeqCst);
         r.serve(0, &item(26, i, ITEM));
         if r.stats.begun.load(SeqCst) > before {
-            idle();
+            r.land();
         }
     }
     assert_eq!(
@@ -1262,7 +1264,7 @@ fn a_request_measures_the_prompt_rate() {
 fn a_state_judged_twice_counts_once() {
     let mut r = Rig::with(2, TAIL, false, 1 << 26);
     r.serve(0, &item(31, 0, ITEM));
-    idle();
+    r.land();
     tick(MS);
     r.serve(0, &item(31, 1, ITEM));
     assert_eq!(r.slot.snapshots_skipped(), 1, "the seal's skip");
@@ -1285,11 +1287,11 @@ fn a_state_judged_twice_counts_once() {
 fn a_skip_that_does_not_stand_is_not_counted() {
     let mut r = Rig::with(2, TAIL, false, 1 << 26);
     r.serve(0, &item(33, 0, ITEM));
-    idle();
+    r.land();
     tick(MS);
     r.serve(0, &item(33, 1, ITEM));
     assert_eq!(r.slot.snapshots_skipped(), 1);
-    idle();
+    r.land();
     r.slot
         .clear_cache(crate::promptcache::Which::Everything)
         .expect("a clear");
@@ -1311,7 +1313,7 @@ fn a_skip_restarts_the_ttl_clock_of_the_covering_state() {
     let ttl = Duration::from_secs(3600);
     let mut r = Rig::new(TAIL).ttl(ttl);
     r.serve(0, &item(23, 0, ITEM));
-    idle();
+    r.land();
     let base = Instant::now();
     r.slot.cache.restamp(0, base);
     tick(MS);
@@ -1393,7 +1395,8 @@ fn an_image_in_the_tail_is_copied_and_one_in_the_prefix_is_not() {
         tail.serve_media(0, &media_item(24, i, true));
         prefix.serve_media(0, &media_item(25, i, false));
         if i == 0 {
-            idle();
+            tail.land();
+            prefix.land();
         }
     }
     assert_eq!(tail.slot.snapshots_skipped(), 0, "{:?}", tail.skips());
@@ -1493,7 +1496,7 @@ fn bulk(tail: usize, items: usize) -> Tape {
         t.prefilled += prompt.len() - o.timings.cache_n;
         t.tokens.push(o.tokens);
         if i == 0 {
-            idle();
+            r.land();
         }
     }
     r.sound();

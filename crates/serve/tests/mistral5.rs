@@ -231,9 +231,10 @@ fn hw_mistral5_reply_splits_into_reasoning_content_and_calls() {
 }
 
 /// A request for no thinking has no switch to move on this template, and the effort field is the
-/// template's own: `none` is sent as the lowest effort, `low`, as `/props` says, and an effort word
-/// outside the three the file lists is a 400 that names it.
-
+/// template's own: `none` is sent as the lowest effort, `low`, as `/props` says. Of the words outside the
+/// three the file lists, `medium` is sent as `high`; one the server has no nearer word for is the
+/// template's refusal, a 400 that names the list, and a word of no list the server's own. Mutants:
+/// `medium_as` left `None` in `probe_effort_aliases` (a 400), or `low` tried before `high`.
 #[test]
 #[ignore = "gate: just gate-serve"]
 fn hw_mistral5_effort_words_reach_the_template() {
@@ -263,11 +264,23 @@ fn hw_mistral5_effort_words_reach_the_template() {
         "{}",
         r.body
     );
+    // PIN(2026-12-27): 200 where the template's refusal was a 400. `medium` is a word of OpenAI's
+    // `reasoning_effort`, and a template that refuses it and takes `high` is sent that (the server's
+    // `probe_effort_aliases`), so the prompt is the one `high` gives. `xhigh` holds the refusal.
     let r = prompt("medium");
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["prompt"], prompt("high").json()["prompt"]);
+    let r = prompt("xhigh");
     assert_eq!(r.status, 400, "{}", r.body);
     assert!(
         r.body.contains("reasoning_effort must be one of"),
         "{}",
         r.body
     );
+    let r = prompt("sideways");
+    assert_eq!(r.status, 400, "{}", r.body);
+    let answer = r.json();
+    let message = answer["error"]["message"].as_str().expect("a message");
+    let want = r#"invalid value for "reasoning_effort": "sideways""#;
+    assert!(message.starts_with(want), "{message}");
 }

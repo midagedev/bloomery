@@ -42,8 +42,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use serve::{
     CacheNote, Drafted, Engine, EngineError, FATAL_LINGER, MockEngine, MockTokenizer, Park,
-    QUANTUM, SavedState, ServeError, Server, ServerConfig, SlotConfig, SlotPass, SlotRow,
-    StateError, SwapEngine, Tokenizer,
+    QUANTUM, SaveStats, SavedState, ServeError, Server, ServerConfig, SlotConfig, SlotPass,
+    SlotRow, StateError, SwapEngine, Tokenizer,
 };
 
 use super::common::{V41_TEMPLATE, call, get, post};
@@ -62,6 +62,17 @@ fn config(dir: Option<&Path>) -> ServerConfig {
         slot_save_path: dir.map(Path::to_path_buf),
         api_keys: serve::flag::ApiKeys::default(),
     }
+}
+
+/// Lands the mock's copies once `begun` of them have begun: the worker begins
+/// a request's copy after its reply went out.
+fn land_copies(stats: &SaveStats, begun: usize) {
+    let deadline = Instant::now() + BOUND;
+    while stats.begun.load(std::sync::atomic::Ordering::SeqCst) < begun {
+        assert!(Instant::now() < deadline, "copy {begun} was never begun");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    stats.land_copies();
 }
 
 /// A server of `n` slots, the queue `depth` deep (`None`: the default).
