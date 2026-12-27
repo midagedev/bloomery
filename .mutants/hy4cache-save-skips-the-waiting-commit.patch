@@ -1,0 +1,12 @@
+diff --git a/crates/gpu-hy4/src/seq.rs b/crates/gpu-hy4/src/seq.rs
+index 130558e6d..dac2758fa 100644
+--- a/crates/gpu-hy4/src/seq.rs
++++ b/crates/gpu-hy4/src/seq.rs
+@@ -357,7 +357,6 @@ impl PointBody for Body {
+     /// The tail is filled here: a save copies it as the stores of the state's own position.
+     fn settled(&mut self, gpu: &Gpu, pos: u32) -> Result<(), GpuError> {
+         self.held_at(pos)?;
+-        self.apply_cut(gpu.stream())?;
+         let hist = self.host.hash.as_ref().map(|(_, hist)| hist);
+         self.ckpt.tail.fill(gpu.stream(), &self.stores, pos, hist)
+     }

@@ -4,12 +4,13 @@
 //! loaded by the body's placed constructor ([`Body::open_placed_with`], with or without the placed
 //! prompt pass) under the session's residency word. A load with the pass runs a prompt as passes
 //! of its rows ([`prompt_placed`], one residency pass), the host's experts read once a pass; one
-//! without it steps the ids one at a time ([`GpuModel::step`] over the slice). Either way the head's argmax after the last id is the
-//! call's. A window layer's ring, a sparse layer's index ring and the engram history hold the
-//! position they stand at alone, so a cut keeps every held position, the empty model, or a
-//! checkpoint: each prompt call takes one at its start and at its end ([`Body::kept`]), which a
-//! request that extends the last prompt returns to. Each resident sequence owns its stores, its
-//! engram history and its checkpoints ([`ResidentSequences`]).
+//! without it steps the ids one at a time ([`GpuModel::step`] over the slice). Either way the head's
+//! argmax after the last id is the call's. A window layer's ring, a sparse layer's index ring and the
+//! engram history hold the position they stand at alone, so a cut keeps every held position, the empty
+//! model, or a checkpoint ([`Body::kept`]): each prompt call takes one at its start and at its end, where
+//! its caller says a user's message opens in it ([`Body::turns_of`]), and every 65,536 positions
+//! ([`bloomery_gpu_hy4::seq`]). Each resident sequence owns its stores, its engram history and its
+//! checkpoints ([`ResidentSequences`]).
 
 use std::num::NonZeroUsize;
 
@@ -21,7 +22,7 @@ use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
 use bloomery_gpu_hy4::dfly::{DflyTarget, Tapped};
-use bloomery_gpu_hy4::{Body, MAX_ROWS, prompt_placed, verify_bytes};
+use bloomery_gpu_hy4::{Body, MAX_ROWS, prompt_placed, seq, verify_bytes};
 use bloomery_levers::{HostCfg, PromptLast};
 use gguf::Split;
 use model::arch::hy4::place::PlanInputs;
@@ -30,10 +31,17 @@ use model::placement::heads::{HeadLayout, model_row_heads};
 use runtime::prompt::CallEnd;
 use runtime::seqstate::Kept;
 
-use super::{Batch, ResidentSequences, cut_checkpointed};
+use super::{Batch, HybridCfg, ResidentSequences, cut_checkpointed};
 use crate::{Keep, Session, SessionError};
 
 const WHAT: &str = "hy4 session";
+
+/// The checkpoints each sequence pins at the load, into the plan's host term
+/// ([`seq::checkpoint_host`]). The one pricing of a run's plan and of the load's, which refuses a plan
+/// that counted other bytes.
+pub fn configure(inputs: &mut PlanInputs) {
+    inputs.checkpoints = Some(seq::checkpoint_host(&inputs.hp));
+}
 
 impl Batch for Body {
     type Inputs = PlanInputs;
@@ -44,6 +52,12 @@ impl Batch for Body {
     /// The file as the plan reads it: every part the body does not run is refused by name.
     fn read(file: &Split) -> Result<PlanInputs, GpuError> {
         PlanInputs::read(file).map_err(|e| GpuError::plan(WHAT, e))
+    }
+
+    /// [`configure`].
+    fn configure(inputs: &mut PlanInputs, _cfg: &HybridCfg) -> Result<(), GpuError> {
+        configure(inputs);
+        Ok(())
     }
 
     /// The placed load on stage card 0 under `residency` ([`Body::open_placed_with`]): a `mid`
@@ -117,7 +131,7 @@ impl Batch for Body {
     /// placed passes when the load has one ([`prompt_placed`]: the call one residency pass, 0 rows
     /// kept), else stepped, each step owning its residency pass, so no outer
     /// [`prompt_pass`](bloomery_gpu::host::served::prompt_pass) wraps the ids. An image prompt
-    /// takes no checkpoint.
+    /// takes its checkpoints at the call's two ends only.
     fn prompt(m: &mut GpuModel<Body>, ids: &[u32]) -> Result<u32, GpuError> {
         prompt_marked(m, ids, |m, seg| {
             if m.body("hy4::Batch::prompt")?.pass_rows().is_none() {

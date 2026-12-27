@@ -11,12 +11,10 @@
 //!   its pooled keys (128 f16 a pool of four), its scores and its list of picked rows;
 //! - a window (SWA) layer keeps a ring of `W` 576-wide rows, position `p` at slot `p % W`.
 //!
-//! A cut back to an earlier position goes to a checkpoint ([`Body::cut`]): a window layer's ring and
-//! a sparse layer's index ring hold the rows of the positions after the cut over those of the
-//! positions it keeps, and the engram history is a host value that moved on with every token, so
-//! a checkpoint copies the rings to a host slot ([`Checkpoints`], by the common owner) and clones
-//! the history beside it ([`Points`]). The cache rows and the pooled keys are by position: the
-//! positions after a cut write them again.
+//! A cut back to an earlier position goes to a checkpoint ([`Body::cut`]), which holds what the
+//! positions after it wrote over: the window layers' rings, the index rows of the pool still open
+//! and the engram history. [`crate::seq`] lists every piece of a sequence, what a checkpoint keeps
+//! of it and what a saved state holds.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -24,6 +22,7 @@ use std::time::Instant;
 
 use bloomery_gpu::arch::hybrid::{Acts, GqaCx, Site};
 use bloomery_gpu::card_leg::{CardLeg, LegBufs, LegShape, LegStacks};
+use bloomery_gpu::checkpoint::saved::Identity;
 use bloomery_gpu::checkpoint::{Checkpoints, Closing, Marked};
 use bloomery_gpu::dspark::w4a16::{RowInto, bf16_round};
 use bloomery_gpu::engram_delta::EngramDeltaKernels;
@@ -56,7 +55,7 @@ use bloomery_gpu::site::{ByNameKernels, SiteTy};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{
     Branch, DeviceTensor, GiveBackState, GivePhases, Gpu, GpuError, GpuModel, KvBackings,
-    RoomTensor, WindowMut,
+    RoomTensor,
 };
 use bloomery_levers::HostCfg;
 use cuda_core::{CudaStream, DeviceBuffer};
@@ -79,18 +78,10 @@ use crate::batch::rows::{MAX_ROWS, RowsPass};
 use crate::batch::{BulkPrompt, PassShape, PlacedPass};
 use crate::draft_tap::DraftTap;
 use crate::placed::{LOAD_ROWS, Open, Placed};
+use crate::seq::Points;
 
 /// What the refusals of this file name.
 pub(crate) const WHAT: &str = "hy4::Body";
-
-/// The spacing of a prompt call's inner checkpoints: none. A call takes a checkpoint at its start
-/// and at its end ([`Checkpoints::marks`]), so a sequence holds the two newest points
-/// ([`Price::budget`](runtime::seqstate::Price::budget) of a ledger with no spacing: two slots,
-/// whatever the context). A request that extends the last call's prompt returns to its end.
-pub const CHECKPOINT_EVERY: u32 = 0;
-
-// The rings are lent to the checkpoints as the f32 words of their f16 rows.
-const _: () = assert!(ROW.is_multiple_of(2) && INDEX_ROW.is_multiple_of(2));
 
 /// The router instance: the file's 512 experts and its top 16 (the fixture keeps both).
 pub(crate) type Router = sigmoid_512_16::RouterKernels;
@@ -495,8 +486,12 @@ pub struct Body {
     pub(crate) bulk: Option<Box<BulkPrompt>>,
     /// The position the stores stand at: the next step's.
     pub(crate) held: u32,
-    /// The rings and the engram history at chosen positions: what a cut goes back to.
+    /// What a cut goes back to, at chosen positions ([`crate::seq`]).
     pub(crate) ckpt: Points,
+    /// The next prompt call's marks where a user's message opens ([`Body::turns_of`]).
+    pub(crate) turns: Vec<u32>,
+    /// The load, as a saved sequence names it.
+    pub(crate) who: Identity,
     /// The host tier's side of a placed load ([`crate::placed`]); `None` on the whole-card load.
     pub(crate) placed: Option<Placed>,
     /// The placed prompt pass's buffers ([`crate::batch::PlacedPass`]), on a placed load opened with
@@ -638,54 +633,6 @@ impl Layer {
         }
         v
     }
-}
-
-/// One sequence's checkpoints: the rings' host copies at chosen positions ([`copied`]) and, beside
-/// each, the engram history at its position, a host value no store holds. Every history stands at
-/// a position the copies hold a point at.
-pub(crate) struct Points {
-    pub(crate) copies: Checkpoints,
-    hists: Vec<(u32, History)>,
-}
-
-impl Points {
-    /// The checkpoints of `sh.ctx` positions of rings of `lens` f32 words, none taken.
-    fn new(gpu: &Gpu, lens: Vec<usize>, ctx: usize) -> Result<Points, GpuError> {
-        Ok(Points {
-            copies: Checkpoints::sequence(gpu.context(), lens, ctx, CHECKPOINT_EVERY)?,
-            hists: Vec::new(),
-        })
-    }
-
-    /// Every point dropped: the sequence is empty.
-    fn clear(&mut self) {
-        self.copies.clear();
-        self.hists.clear();
-    }
-
-    /// The histories of the points the copies still hold, no others: after a take (it may have
-    /// evicted one), a cut (it dropped the points past it) and a clear.
-    fn prune(&mut self) {
-        let held = self.copies.positions();
-        self.hists.retain(|(at, _)| held.contains(at));
-    }
-}
-
-/// The rings a checkpoint copies, each lent as the f32 words of its f16 rows, in layer order: a
-/// window layer's ring, a sparse layer's index ring. The order is the same on every call, so a
-/// slot holds each ring at its index.
-fn copied(stores: &mut [Store]) -> Result<Vec<WindowMut<'_, f32>>, GpuError> {
-    stores
-        .iter_mut()
-        .map(|store| {
-            let buf = match store {
-                Store::Dsa(d) => d.index.buf_mut(),
-                Store::Swa { ring } => ring.buf_mut(),
-            };
-            let words = buf.num_bytes() / size_of::<f32>();
-            WindowMut::<f32>::of_mut(buf, 0, words)
-        })
-        .collect()
 }
 
 impl Store {
@@ -988,6 +935,7 @@ impl Body {
             |gpu, file, w, set, glue| {
                 let kv = KvBackings::of_plan(plan, card, gpu.opened_free());
                 let mut body = Body::load(gpu, Arc::clone(file), w, (hp, ctx), kv)?;
+                body.ckpt.counted(inputs.checkpoints, ctx)?;
                 let map = SlotMap::of_plan(plan, card, None, run.clone(), hp.experts.n_expert)?;
                 let open = Open {
                     file,
@@ -1118,13 +1066,13 @@ impl Body {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let decl: Vec<Vec<PosBuf>> = (0..hp.n_layer).map(|l| hp.pos_bufs(l)).collect();
-        let mut stores = layers
+        let stores = layers
             .iter()
             .zip(&decl)
             .map(|(layer, d)| Store::new(&handle, &sh, (d, kv), layer.dsa))
             .collect::<Result<Vec<_>, _>>()?;
-        let lens: Vec<usize> = copied(&mut stores)?.iter().map(|w| w.len()).collect();
-        let ckpt = Points::new(gpu, lens, ctx)?;
+        let ckpt = Points::new(gpu, hp, ctx)?;
+        let who = Identity::of_load(Arch::Hy4.name(), &file, gpu, ctx)?;
         let rope = [
             RopeTable::new(&RopeSpec::window(hp.rope_base, ROPE))?,
             RopeTable::new(&RopeSpec::window(hp.rope_base_swa, ROPE))?,
@@ -1237,6 +1185,8 @@ impl Body {
             bulk: None,
             held: 0,
             ckpt,
+            turns: Vec::new(),
+            who,
             placed: None,
             pass: None,
             xs: StreamSide::default(),
@@ -1584,7 +1534,7 @@ impl ChainBody for Body {
             self.giveback.phases.settle = t_settle.elapsed();
         }
         self.held = 0;
-        self.ckpt.clear();
+        self.ckpt.copies.clear();
         self.drop_verify();
         self.untap();
         self.giveback.phases.body = t0.elapsed();
@@ -1678,35 +1628,22 @@ impl Body {
         &self.ckpt.copies
     }
 
-    /// A checkpoint at `pos`, the position the model stands at, after any waiting cut: the window
-    /// and index rings copied to a host slot and the engram history cloned beside them, or nothing
-    /// where one stands. Refused by name when the stores hold other positions. Waits for the
-    /// copies.
+    /// A checkpoint at `pos`, the position the model stands at, after any waiting cut, or nothing
+    /// where one stands ([`crate::seq`] says what it holds). Refused by name when the stores hold
+    /// other positions. Waits for the copies.
     pub fn checkpoint(&mut self, gpu: &Gpu, pos: u32) -> Result<Take, GpuError> {
         self.held_at(pos)?;
         self.apply_cut(gpu.stream())?;
-        let hist = self.host.hash.as_ref().map(|(_, hist)| hist.clone());
-        self.copy_rings(gpu, pos, hist)
-    }
-
-    /// The rings copied to a host slot as the checkpoint at `pos`, `hist` the engram history there;
-    /// nothing where one stands.
-    fn copy_rings(&mut self, gpu: &Gpu, pos: u32, hist: Option<History>) -> Result<Take, GpuError> {
-        let Body { stores, ckpt, .. } = self;
-        let mut lent = copied(stores)?;
-        let mut rings: Vec<&mut DeviceBuffer<f32>> = lent.iter_mut().map(|w| &mut **w).collect();
-        let take = ckpt.copies.take(gpu.stream(), pos, &mut rings)?;
-        if matches!(take, Take::Copy { .. })
-            && let Some(hist) = hist
-        {
-            ckpt.hists.push((pos, hist));
+        let hist = self.host.hash.as_ref().map(|(_, hist)| hist);
+        let take = self.ckpt.take(gpu.stream(), &mut self.stores, pos, hist)?;
+        if self.turns.contains(&pos) {
+            self.ckpt.copies.turn(pos)?;
         }
-        ckpt.prune();
         Ok(take)
     }
 
-    /// The waiting cut carried out: each ring from its checkpoint's slot, or zeroed for the empty
-    /// model. Nothing, and no allocation, when no cut waits. Waits for the copies; the first
+    /// The waiting cut carried out: the stores and the engram history from the checkpoint, or the
+    /// empty model's. Nothing, and no allocation, when no cut waits. Waits for the copies; the first
     /// device call after a cut runs it ([`ChainBody::refresh`], a prompt call). A verify that still
     /// waits for its commit is committed whole first: the model stands past every row of it.
     pub(crate) fn apply_cut(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
@@ -1716,10 +1653,11 @@ impl Body {
         if !self.ckpt.copies.pending() {
             return Ok(());
         }
-        let Body { stores, ckpt, .. } = self;
-        let mut lent = copied(stores)?;
-        let mut rings: Vec<&mut DeviceBuffer<f32>> = lent.iter_mut().map(|w| &mut **w).collect();
-        ckpt.copies.apply(stream, &mut rings)
+        // A copy that fails leaves the stores and the history at no position: no step continues.
+        let at = std::mem::replace(&mut self.held, u32::MAX);
+        let back = self.ckpt.apply(stream, &mut self.stores, at)?;
+        self.stands_at(at, back);
+        Ok(())
     }
 
     /// Join the fork a step or a verify left open when an error stopped it between a fork and its
@@ -1733,53 +1671,37 @@ impl Body {
         }
     }
 
-    /// A cut to `pos`: nothing at the position the stores stand at; the empty model at 0; else the
-    /// checkpoint at `pos`, its rings copied back at the next device call and its engram history
-    /// now. Any other position is refused by name ([`Body::kept`] says what a cut keeps).
+    /// A cut to `pos`: nothing at the position the stores stand at; the empty model at 0, its engram
+    /// history now; else the checkpoint at `pos`, put back at the next device call
+    /// ([`Body::apply_cut`]). Any other position is refused by name ([`Body::kept`] says what a cut
+    /// keeps).
     pub fn cut(&mut self, pos: u32) -> Result<(), GpuError> {
         self.join_forks();
         self.ckpt.copies.cut(pos, self.held)?;
-        let was = std::mem::replace(&mut self.held, pos);
-        if pos == was {
+        if pos == self.held {
             return Ok(());
         }
         // Every ring and the history come from the checkpoint: a verify past it is gone whole.
         self.drop_verify();
         self.untap();
-        let back = match self.host.hash.as_ref() {
-            None => None,
+        // A prompt call from 0 reads the history before any device call ([`Closing::behind`]). Until
+        // it is made, the stores stand at no position a step continues.
+        self.held = u32::MAX;
+        let fresh = match self.host.hash.as_ref() {
             Some((hash, _)) if pos == 0 => Some(
                 hash.new_mapped_history()
-                    .map_err(|e| GpuError::plan(WHAT, e)),
+                    .map_err(|e| GpuError::plan(WHAT, e))?,
             ),
-            Some(_) => Some(
-                self.ckpt
-                    .hists
-                    .iter()
-                    .find(|(at, _)| *at == pos)
-                    .map(|(_, h)| h.clone())
-                    .ok_or_else(|| {
-                        GpuError::shape(WHAT, format!("no engram history at the checkpoint {pos}"))
-                    }),
-            ),
+            _ => None,
         };
-        self.ckpt.prune();
-        match (back, self.host.hash.as_mut()) {
-            (Some(Ok(h)), Some((_, hist))) => *hist = h,
-            (Some(Err(e)), _) => {
-                // The stores are planned back and the history is not: no step continues.
-                self.held = u32::MAX;
-                return Err(e);
-            }
-            _ => {}
-        }
+        self.stands_at(pos, fresh);
         Ok(())
     }
 
     /// Refused by name unless the stores hold `pos` positions: a call that failed part-way left
     /// the stores and the engram history between positions, so a checkpoint of them would hold a
     /// state no position has.
-    fn held_at(&self, pos: u32) -> Result<(), GpuError> {
+    pub(crate) fn held_at(&self, pos: u32) -> Result<(), GpuError> {
         if self.held == pos {
             return Ok(());
         }
@@ -1799,8 +1721,13 @@ impl Body {
 }
 
 impl Marked for Body {
+    /// The common rule's, and where the call's user's messages open ([`Body::turns_of`]).
     fn marks(&self, from: u32, to: u32) -> Vec<u32> {
-        self.ckpt.copies.marks(from, to)
+        let mut marks = self.ckpt.copies.marks(from, to);
+        marks.extend(self.turns.iter().filter(|&&at| from < at && at < to));
+        marks.sort_unstable();
+        marks.dedup();
+        marks
     }
 
     fn call(&mut self, from: u32) {
@@ -1813,13 +1740,17 @@ impl Marked for Body {
 }
 
 /// The last id of a closing call writes one slot of each ring, position `p`'s own. A window layer's
-/// ring of `W` rows held `p - W` there, and the next read at `p` takes `p - W + 1 ..= p`; the index
-/// ring is longer than the open pool. So the rings still hold position `p`, and the engram history
-/// alone has moved on.
+/// ring of `W` rows held `p - W` there, and a checkpoint at `p` keeps `p - W + 1 .. p`; the index
+/// ring is longer than the open pool, whose rows below `p` it keeps. So the rings still hold the
+/// checkpoint at `p`, and the engram history alone has moved on.
 impl Closing for Body {
     type Behind = Option<History>;
 
     fn behind(&self, ids: &[u32]) -> Result<Option<History>, GpuError> {
+        // A cut that waits leaves the history of the position it left; one to 0 has made its own.
+        if self.ckpt.copies.pending() && self.held > 0 {
+            return Err(GpuError::state(WHAT, "the waiting cut's engram history"));
+        }
         Ok(self.host.hash.as_ref().map(|(_, hist)| {
             let mut hist = hist.clone();
             for &id in ids {
@@ -1836,18 +1767,8 @@ impl Closing for Body {
         behind: Option<History>,
     ) -> Result<Take, GpuError> {
         self.held_at(pos + 1)?;
-        if let Some(hist) = &behind
-            && hist.next_pos() != u64::from(pos)
-        {
-            return Err(GpuError::shape(
-                WHAT,
-                format!(
-                    "a checkpoint at position {pos} with the engram history of position {}",
-                    hist.next_pos()
-                ),
-            ));
-        }
-        self.copy_rings(gpu, pos, behind)
+        self.ckpt
+            .take(gpu.stream(), &mut self.stores, pos, behind.as_ref())
     }
 }
 
@@ -1902,7 +1823,7 @@ impl Slots for Body {
             ),
             None => None,
         };
-        let ckpt = Points::new(gpu, self.ckpt.copies.lens().to_vec(), self.sh.ctx)?;
+        let ckpt = self.ckpt.like(gpu, &stores, self.sh.ctx)?;
         Ok(Seq {
             stores,
             hist,

@@ -516,6 +516,7 @@ const HYBRID_NO_CACHE: &str = "the one-chain seat's snapshot is the shared refus
 const NO_CACHE_FILE: &str = "no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)";
 const NO_SLOT_FILE: &str = "no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)";
 const NO_SHARE: &str = "no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)";
+const POINTS_NO_SHARE: &str = "no share_keep or share_prefix: the body is cut at its checkpoints alone, and the common owner (checkpoint::pointed) puts a point back in the sequence that took it, never in another slot; the pooled keys are no room whose pages two slots could hold";
 const ONE_SLOT_NO_SHARE: &str = "one sequence: there is no second slot to share with";
 const GREEDY_DRAFT: &str = "the draft verifies greedy requests only: the seat has no drafts_sampled, so a request that samples takes the plain step";
 const NO_DRAFT: &str =
@@ -1069,6 +1070,7 @@ pub const ROWS: &[Row] = &[
         "crates/model/src/arch/hy4/",
         "crates/app/src/arch/hy4/",
         "crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs",
+        "crates/gpu-gates/src/bin/shared/serve_seats/prompted.rs",
         "crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs",
     ], {
         host: at("crates/gpu-hy4/src/body.rs", "Hybrid<HostRun>"),
@@ -1077,7 +1079,7 @@ pub const ROWS: &[Row] = &[
         xstream: at("crates/gpu-hy4/src/batch/pass.rs", "XStreamBody"),
         residency: at("crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs", "residency: Residency"),
         prompt_stream: at("crates/gpu-hy4/src/body.rs", "StreamSide"),
-        checkpoint: at("crates/gpu-hy4/src/body.rs", "Checkpoints"),
+        checkpoint: at("crates/gpu-hy4/src/seq.rs", "Checkpoints"),
         draft_mtp: na("the file carries no next-token layer (the reader's mtp is empty)"),
         draft_block: at("crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs", "DraftWord::Dspark"),
         draft_lookup: at("crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs", "DraftWord::Lookup"),
@@ -1086,10 +1088,10 @@ pub const ROWS: &[Row] = &[
         ctx_floor: at("crates/gpu-hy4/src/rooms.rs", "fit_rooms("),
         tools: at("crates/model/src/arch/hy4/spec.rs", "ToolFormat::"),
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs", "const PROJECTORS: &'static [&'static str] = &[vision"),
-        prompt_cache: missing(HYBRID_NO_CACHE),
-        slot_file: missing(NO_SLOT_FILE),
-        cache_file: missing(NO_CACHE_FILE),
-        kv_share: missing(NO_SHARE),
+        prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs", "takes_cache_ram("),
+        slot_file: at("crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs", "fn save_state(&mut self, out: &mut dyn Write)"),
+        cache_file: at("crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs", "fn read_saved("),
+        kv_share: missing(POINTS_NO_SHARE),
         draft_sampled: at("crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs", "fn drafts_sampled(&self) -> bool"),
         giveback: at("crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs", "set_kv_giveback(mode)"),
         cut: at("crates/app/src/arch/hy4/mod.rs", "cut_checkpointed("),

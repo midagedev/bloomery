@@ -563,7 +563,7 @@ choice print none. The records go to stderr in the server.
 ## 6. Memory beside the weights
 
 **The prompt cache** (V4.1, Qwen3.8, GLM-5.3, MiMo, MiniMax-M3, Muse Spark, Muse Glimmer, Mistral Large 4, Mistral 5,
-Ling-3.3-flash). `--cache-ram` (MiB; `0` turns it off) keeps saved sequence states in host RAM, so a request that shares
+Ling-3.3-flash, Hy4). `--cache-ram` (MiB; `0` turns it off) keeps saved sequence states in host RAM, so a request that shares
 a prefix with an earlier one restores it, even after another request used the slot. By default the budget is the lesser
 of 8 GiB and half the host RAM the plan leaves, with every slot's checkpoints and the residency's churn pool counted in.
 llama-server's `-1` (no limit) is refused: the cache is host memory beside the load, so it always has a budget.
@@ -1734,7 +1734,7 @@ with the seat's usage, before `--hf` downloads anything.
 | `mistrallarge4` | N or `auto` | no, slots step in turn | yes | no | yes (Pixtral) | |
 | `flint` | N or `auto` | no, slots step in turn | no | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
 | `glimmer` | N or `auto` | no, slots step in turn | yes | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`), `--host-layers N\|auto` (a GGUF file) |
-| `hy4` | N or `auto` | no, slots step in turn | no | no | no | |
+| `hy4` | N or `auto` | no, slots step in turn | yes | no | yes | `--prefill pass\|steps`, `--draft-model DIR` |
 | `musespark` | N or `auto` | no, slots step in turn | yes | no | no | |
 | `ergo` | N or `auto` | no, slots step in turn | no | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
 | `solar2`, `nemotron`, `raon1`, `kimik3`, `ernie55` | N or `auto` | no, slots step in turn | no | no | no | |
@@ -1907,6 +1907,20 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   with it is refused, and a projector found beside it is left out with one line that says so. Tencent's file and
   bloomery's own have no such key and take a projector: an image's rows run at the sequence's own positions, as in
   llama.cpp, and not by grid as the model was trained.
+  A chat's next turn keeps everything the slot read when it goes on from there. A window layer holds the last 512
+  positions alone, so a prompt that parts from the slot's earlier goes back to the nearest checkpoint, or to the start.
+  A prompt leaves one at its start, at its end, every 65,536 positions, and where its first and its last user message
+  open (512 ids or more into the call), so a request that edits the last message, or opens another conversation under
+  the same system prompt, reads that message alone. A prompt call that reads an image leaves the two at its start and
+  its end and none inside it, so another question about the same image reads that call again from its start. A
+  conversation another one interrupts waits in the prompt cache (`--cache-ram`) with its first and its last checkpoint,
+  the last user message's and those at 65,536 positions and its doublings, and comes back from there; the slot's files
+  and the cache files (`--slot-save-path`) hold the same. A saved conversation holds nothing of a draft, so one saved
+  with a draft goes back without it, and the other way round. It is 14,592 bytes a position, and 17.7 MB for each
+  checkpoint and for the end of the conversation [derived]: 0.55 GB at 32,768 positions. The host memory the
+  checkpoints of the whole context take (177 MB a slot at 262,144 positions [derived]) is counted in the plan and held
+  from the start. Behind a conversation put back the DFly2.1 draft goes on with the next prompt, and the lookup draft
+  waits for a prompt that starts a slot over. Two slots do not share a prefix: each reads its own.
   With `BLOOMERY_DRAFT` unset the seat drafts Hy4.1-Flash with its DFly2.1 checkpoint where that lies beside the
   model, and says so; `BLOOMERY_DRAFT=dspark` asks for that draft and stops the load where none fits. It looks for a
   `config.json` with

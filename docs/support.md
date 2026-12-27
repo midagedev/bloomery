@@ -6,7 +6,7 @@ not edit it by hand. `python3 tools/support.py render` rewrites it, and `python3
 tools/support.py check` fails when it is stale. `bloomery-serve --support` prints the same
 table without reading a model.
 
-29 rows, 638 cells: 309 yes, 155 n/a, 174 no.
+29 rows, 638 cells: 312 yes, 155 n/a, 171 no.
 
 ## How to read it
 
@@ -78,7 +78,7 @@ table without reading a model.
 | Muse Spark Open 816B-A42B (`--model musespark`) | yes | n/a [55] | no [49] | no [50] | yes | n/a [51] |
 | K-EXAONE-2.0-750B-A37B, Flint (`--model flint`) | no [53] | no [56] | no [49] | no [50] | yes | n/a [51] |
 | Mistral Large 4 (`--model mistrallarge4`) | yes | n/a [57] | yes | yes | yes | n/a [51] |
-| Hy4-Flash, Hy4.1-Flash (`--model hy4`) | no [53] | yes | no [49] | no [50] | yes | yes |
+| Hy4-Flash, Hy4.1-Flash (`--model hy4`) | yes | yes | yes | yes | yes | yes |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | no [53] | yes | no [49] | no [50] | yes | n/a [51] |
 | GLM-5.4 (`--model glmloop`) | no [58] | yes | no [59] | no [60] | yes | yes |
 | Ling 3.3 Flash (`--model ling33`) | yes | yes | yes | yes | yes | yes |
@@ -146,18 +146,18 @@ table without reading a model.
 | Muse Spark Open 816B-A42B (`--model musespark`) | yes | no [78] |
 | K-EXAONE-2.0-750B-A37B, Flint (`--model flint`) | yes | no [78] |
 | Mistral Large 4 (`--model mistrallarge4`) | yes | no [78] |
-| Hy4-Flash, Hy4.1-Flash (`--model hy4`) | yes | no [78] |
+| Hy4-Flash, Hy4.1-Flash (`--model hy4`) | yes | no [79] |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | yes | no [78] |
-| GLM-5.4 (`--model glmloop`) | no [79] | n/a [80] |
-| Ling 3.3 Flash (`--model ling33`) | yes | no [81] |
+| GLM-5.4 (`--model glmloop`) | no [80] | n/a [81] |
+| Ling 3.3 Flash (`--model ling33`) | yes | no [82] |
 | NemoChonk-Flash 422B, Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`) | yes | no [78] |
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | yes | no [78] |
 | Amazon Ergo (`--model ergo`) | yes | no [78] |
 | Muse Glimmer 1.5 30B (`--model glimmer`) | yes | no [78] |
-| DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | no [82] | n/a [80] |
-| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`) | yes | no [83] |
-| Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | yes | no [83] |
-| Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | yes | no [83] |
+| DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | no [83] | n/a [81] |
+| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`) | yes | no [84] |
+| Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | yes | no [84] |
+| Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | yes | no [84] |
 
 Why a model holds one slot, as its own refusal says it:
 
@@ -221,18 +221,18 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 - **Muse Spark Open 816B-A42B (`--model musespark`)**, 6 missing: Block draft [7], Lookup draft [8], K/V floor [4], Slot files [49], Cache files [50], K/V share between slots [78]
 - **K-EXAONE-2.0-750B-A37B, Flint (`--model flint`)**, 10 missing: Expert stream [2], Prompt stream [6], Checkpoints [56], Block draft [7], Lookup draft [8], K/V floor [4], Prompt cache [53], Slot files [49], Cache files [50], K/V share between slots [78]
 - **Mistral Large 4 (`--model mistrallarge4`)**, 2 missing: K/V floor [4], K/V share between slots [78]
-- **Hy4-Flash, Hy4.1-Flash (`--model hy4`)**, 5 missing: Spark node [13], Prompt cache [53], Slot files [49], Cache files [50], K/V share between slots [78]
+- **Hy4-Flash, Hy4.1-Flash (`--model hy4`)**, 2 missing: Spark node [13], K/V share between slots [79]
 - **ERNIE 5.5 Flash Preview (`--model ernie55`)**, 8 missing: Spark node [13], Block draft [7], Lookup draft [8], K/V floor [4], Prompt cache [53], Slot files [49], Cache files [50], K/V share between slots [78]
-- **GLM-5.4 (`--model glmloop`)**, 9 missing: Spark node [20], MTP draft [21], Block draft [22], Lookup draft [23], Parallel slots [79], Images [74], Prompt cache [58], Slot files [59], Cache files [60]
-- **Ling 3.3 Flash (`--model ling33`)**, 3 missing: Spark node [24], Images [75], K/V share between slots [81]
+- **GLM-5.4 (`--model glmloop`)**, 9 missing: Spark node [20], MTP draft [21], Block draft [22], Lookup draft [23], Parallel slots [80], Images [74], Prompt cache [58], Slot files [59], Cache files [60]
+- **Ling 3.3 Flash (`--model ling33`)**, 3 missing: Spark node [24], Images [75], K/V share between slots [82]
 - **NemoChonk-Flash 422B, Mistral 5 Nano, Mistral 5 Flash (`--model mistral5`)**, 4 missing: Spark node [26], Lookup draft [29], K/V floor [27], K/V share between slots [78]
 - **Inkling 2 Small, Inkling 2 Mini (`--model inkling2`)**, 5 missing: Spark node [13], Prompt cache [47], Slot files [49], Cache files [50], K/V share between slots [78]
 - **Amazon Ergo (`--model ergo`)**, 12 missing: Spark node [13], Expert stream [2], Residency [30], Prompt stream [6], Checkpoints [61], Block draft [7], Lookup draft [8], K/V floor [4], Prompt cache [47], Slot files [49], Cache files [50], K/V share between slots [78]
 - **Muse Glimmer 1.5 30B (`--model glimmer`)**, 10 missing: Host tier [31], NVMe tier [32], Spark node [33], Expert stream [34], Checkpoints [62], K/V floor [37], Images [76], Slot files [63], Cache files [64], K/V share between slots [78]
-- **DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`)**, 6 missing: Block draft [7], Lookup draft [8], Parallel slots [82], Prompt cache [65], Slot files [67], Cache files [67]
-- **Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`)**, 5 missing: Block draft [43], Context fit [42], Images [77], K/V share between slots [83], Draft under sampling [45]
-- **Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`)**, 4 missing: Block draft [43], Context fit [42], K/V share between slots [83], Draft under sampling [45]
-- **Inkling 2 Mini, on a Mac (`bloomery-serve-metal`)**, 4 missing: Block draft [43], Context fit [42], K/V share between slots [83], Draft under sampling [45]
+- **DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`)**, 6 missing: Block draft [7], Lookup draft [8], Parallel slots [83], Prompt cache [65], Slot files [67], Cache files [67]
+- **Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`)**, 5 missing: Block draft [43], Context fit [42], Images [77], K/V share between slots [84], Draft under sampling [45]
+- **Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`)**, 4 missing: Block draft [43], Context fit [42], K/V share between slots [84], Draft under sampling [45]
+- **Inkling 2 Mini, on a Mac (`bloomery-serve-metal`)**, 4 missing: Block draft [43], Context fit [42], K/V share between slots [84], Draft under sampling [45]
 
 ## Notes
 
@@ -314,8 +314,9 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 76. planned G9: the vision tower and projector (no encoder reads this checkpoint yet) (waived by lead 2026-12-20: 0.4.10 ships the text trunk and DFlash2 drafter; the vision encoder comes after)
 77. --mmproj takes qwen4exp and inkling2 files only (metal/src/arch/mod.rs DEFAULT image: false)
 78. no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)
-79. one sequence: the looped layers' rings hold the end of one, so --parallel above 1 is refused by name (waived by lead 2026-12-25: 0.4.16 ships the family on one card with one slot; parallel is not built)
-80. one sequence: there is no second slot to share with
-81. no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots) (waived by lead 2026-12-26: 0.4.17 steps up to four slots together; each slot reads its own prompt)
-82. the host target holds one sequence (host_seat.rs); --parallel above 1 is refused by name
-83. the Mac server's slots take one session in turns (serve::SwapEngine): only one slot's sequence is in the session at a time, so there are no two resident sequences to share K/V rows between
+79. no share_keep or share_prefix: the body is cut at its checkpoints alone, and the common owner (checkpoint::pointed) puts a point back in the sequence that took it, never in another slot; the pooled keys are no room whose pages two slots could hold
+80. one sequence: the looped layers' rings hold the end of one, so --parallel above 1 is refused by name (waived by lead 2026-12-25: 0.4.16 ships the family on one card with one slot; parallel is not built)
+81. one sequence: there is no second slot to share with
+82. no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots) (waived by lead 2026-12-26: 0.4.17 steps up to four slots together; each slot reads its own prompt)
+83. the host target holds one sequence (host_seat.rs); --parallel above 1 is refused by name
+84. the Mac server's slots take one session in turns (serve::SwapEngine): only one slot's sequence is in the session at a time, so there are no two resident sequences to share K/V rows between
