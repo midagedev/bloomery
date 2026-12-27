@@ -15,9 +15,9 @@
 //!
 //! The shared clauses (`shared/serve_gate.rs`) take the seat's facts: the common hybrid seat's
 //! records, the think span the description names (`hy4::spec::REASONING`), the turn end
-//! as the vocabulary spells it, and the body's cut: the body takes a checkpoint of the window
-//! rings, the sparse layers' index rings and the engram history at each prompt call's start and
-//! end (`app::arch::hy4`'s `Batch::cut`), so a request that extends the last prompt keeps all of
+//! as the vocabulary spells it, and the body's cut: the body takes a checkpoint of what its positions
+//! write over (`bloomery_gpu_hy4::seq`) at each prompt call's start and one id before its end, so a
+//! request that extends the last prompt keeps all of
 //! it and answers as the same request on an empty slot does ([`serve_gate::Cut::Checkpoint`];
 //! the first reply is long enough to wrap the fixture's window ring, so a restore that leaves a
 //! ring or the history out answers differently or is refused by name).
@@ -38,6 +38,13 @@
 //!   from a step's in rounding). FAIL-first: a sequence exchange that leaves the stores in
 //!   place (`Slots::swap_seq` moving the position alone) runs P's return over Q's rows and the ids
 //!   differ.
+//! - `a_slot_file_answers_on_the_other_slot`: on that server, the conversation of `a_conversation_comes_back`
+//!   saved from its slot by the slot action and read into the other one, another prompt then on the slot it came
+//!   from: a second turn and another text after its prompt each run on the slot that read the file, keep the
+//!   positions the slot that wrote it kept, and answer its ids. A slot that read nothing keeps none. The
+//!   logprobs' equality is printed and not held: the load's residency may move an expert between two answers.
+//!   FAIL-first: `Body::swap_seq` of `crates/gpu-hy4/src/body.rs` without the exchange of `ckpt`, whose slot
+//!   goes back to the other one's checkpoint or to none.
 //! - `tools_request_is_answered`: on that server, a chat request that carries `tools` is a 200
 //!   with a choice: the server reads the template's markup (`serve::glmxml::KvSpelling::Hy4`, or
 //!   `Hy41` where the file's tag is `:opensource`), never a refusal of tool calls. FAIL-first: a
@@ -81,6 +88,27 @@
 //! - `a_draft_reads_logprobs_and_a_schema`: on the same two servers the draw asked with `n_probs`, whose
 //!   ids and probabilities are the plain server's with proposals kept, and a greedy answer held to a
 //!   JSON schema, whose text is the plain server's with ids proposed.
+//! - `a_conversation_comes_back`: on each of the drafts' servers, a prompt of a repeated line and its answer,
+//!   then a second turn after them, and another text after the prompt alone. Asked while the slot holds the
+//!   conversation, and again after another prompt took the slot, when the prompt cache puts it back: the second turn
+//!   keeps every held position both times and the other text the prompt but its last id, the checkpoint in the middle
+//!   of what the slot held, and the ids and their logprobs are the same value for value. Every drafted server
+//!   answers as the undrafted one; the block draft proposes again behind the put-back. FAIL-first: the seat's
+//!   `CACHE_FORMAT` as `None` keeps 0 positions; `Body::stand` of `crates/gpu-hy4/src/seq.rs` with
+//!   `stands_at(n, None)` goes on with the other prompt's engram history.
+//! - `a_new_conversation_keeps_the_system_prompt`: on the undrafted server, a chat under a system prompt longer
+//!   than the pass's 512 rows, then another under the same one: it keeps the positions before its user's message,
+//!   while the slot holds the first and again after another prompt took the slot, with the same ids and logprobs.
+//!   FAIL-first: `serve::vocab::SUFFIXED_OPENINGS` empty, whose server tells the body no message and keeps 0.
+//! - `a_file_answers_as_the_slot_it_saved`: on the same servers, the slot saved after the first answer by the
+//!   slot action and as a cache file, each read back once another prompt wrote over the stores: the same two
+//!   requests, the same kept positions and values. The server under the lookup reads the undrafted server's files too, another
+//!   process, and refuses a copy of the cache file with its last byte cut off (422 `cache_corrupt`).
+//!   FAIL-first: `Body::lend` without its `Spans::by_pool`, whose files hold no pooled key.
+//! - `a_file_of_another_context_is_refused`: a server of half the context refuses the undrafted server's cache
+//!   file by its identity, naming the context alone (409 `cache_identity_mismatch`), and its slot file by the state's
+//!   own (400, both loads named), and answers after them. FAIL-first: `Body::load` naming its state by
+//!   `ctx.max(4_096)` positions takes the slot file.
 //! - `a_draft_with_no_expert_on_the_card`: both servers again, each at its plan's floor, where layers with
 //!   no expert on the card stand (counted; every layer, unless an expert is smaller than what the floor's
 //!   rounding leaves) and both servers hold one split: the plain server's greedy and drawn ids, proposals
@@ -149,8 +177,8 @@ mod gate {
     use bloomery_gpu_gates::bind::Pass;
     use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::serve_client::{
-        SeatGate, Served, base64, chatted, check, curl, file_template, greedy, scripted_call,
-        server_log, tokenized, tool_chat,
+        SeatGate, Served, base64, chatted, check, curl, file_template, greedy, json_of, rendered,
+        scripted_call, server_log, slot_action, tokenized, tool_chat,
     };
     use bloomery_gpu_gates::tier::{self, Tag};
     use bloomery_gpu_gates::{GateError, ref_model_path};
@@ -226,6 +254,17 @@ mod gate {
     const RAISED: [u32; 4] = [1000, 1001, 1002, 1003];
     /// The ids of a greedy turn over a drafted answer.
     const TURN_N: usize = 16;
+    /// The ids of each answer of `a_conversation_comes_back`: past the prompt's end by more than a window
+    /// draft's rows and a pool of the sparse layers.
+    const TALK_N: usize = 24;
+    /// How often [`P_TEXT`] stands in the system prompt of `a_new_conversation_keeps_the_system_prompt`, and the
+    /// least ids it must hold: a point stands 512 or more from the call's start.
+    const SYSTEM_REPEATS: usize = 64;
+    const SYSTEM_IDS: usize = 512;
+    /// The undrafted server of the drafts' clauses, whose files other servers read, and the copy of its cache file
+    /// with the last byte cut off.
+    const UNDRAFTED: &str = "draft-off";
+    const SHORT: &str = "cut-short";
     /// What a request adds to the logits of the ids it raises.
     const RAISE: f32 = 100.0;
     /// The ids of a seeded block before its end ids, and the seeds asked for an answer whose end
@@ -371,6 +410,7 @@ mod gate {
         c: &serve_gate::Clauses,
         dir: &Path,
         (named, folder, end): (&Path, &Path, u32),
+        tag: &str,
     ) -> Result<bool, GateError> {
         let mut ok = true;
         let block = Beside::Block(named, folder);
@@ -379,8 +419,18 @@ mod gate {
         let mut plain: Option<Answers> = None;
         let mut floors = Vec::new();
         let fixed: &[_] = &[(bloomery_levers::MTP_WIDTH, "fixed")];
+        let save = dir.join("saved");
+        std::fs::create_dir_all(&save)?;
+        // A server keeps nothing across its stop here: what it holds is what its requests left.
+        let files = [
+            "--slot-save-path",
+            save.to_str().ok_or("the gate's directory is not UTF-8")?,
+            "--no-keep-cache",
+            "--cache-ram",
+            "1024",
+        ];
         for (name, clause, beside, width) in [
-            ("draft-off", None, Beside::Nothing, &[][..]),
+            (UNDRAFTED, None, Beside::Nothing, &[][..]),
             (
                 "lookup-on",
                 Some("lookup_serves_the_plain_ids"),
@@ -407,7 +457,7 @@ mod gate {
                 (dir, name),
                 beside,
                 ("1", Some(share.budget)),
-                (width, &[]),
+                (width, &files),
             )?;
             let err_log = d.join("server.err");
             let addr = s.address(&err_log, LISTEN_POLLS, Duration::from_secs(1))?;
@@ -449,6 +499,20 @@ mod gate {
             let probs = complete(&ask)?;
             let schema = complete(&held_to_a_schema(&ids))?;
             let after_end = turn_over(&complete, &short, &ended, Some(end))?;
+            let (talk, came_back, mut filed) = conversation(&url, name)?;
+            let came_back = match beside {
+                // The lookup waits for a prompt that starts its slot over; the block reads the prompt's tail.
+                Beside::Block(..) => came_back.is_some_and(|drafted| drafted > 0),
+                _ => came_back.is_some(),
+            };
+            if let (Beside::Lookup, Some(plain)) = (beside, &plain) {
+                filed &= files_answer(&url, UNDRAFTED, &plain.talk)?;
+                filed &= a_short_file_is_refused(&url, &save)?;
+            }
+            if clause.is_none() {
+                let kept = system_prompt_is_kept(&url, tag)?;
+                check(&mut ok, "a_new_conversation_keeps_the_system_prompt", kept);
+            }
             let (_, props) = curl(&url("/props"), None, false)?;
             let props: Value = serde_json::from_str(&props)?;
             println!("{name} server stopped: {}", s.stop()?);
@@ -463,7 +527,12 @@ mod gate {
                 after_end,
                 probs: probs["completion_probabilities"].clone(),
                 schema: schema["content"].clone(),
+                talk,
             };
+            let same_talk = plain.as_ref().is_none_or(|p| p.talk == got.talk);
+            println!("{name}: the conversation is the undrafted server's {same_talk}");
+            check(&mut ok, "a_conversation_comes_back", came_back && same_talk);
+            check(&mut ok, "a_file_answers_as_the_slot_it_saved", filed);
             let (n, n_sampled) = (proposed(&v), proposed(&sampled));
             let draft = props["engine"]["draft"].to_string();
             println!(
@@ -549,6 +618,8 @@ mod gate {
         let (Some(&alone), Some(&beside)) = (floors.first(), floors.get(2)) else {
             return Err("no server's floor was read".into());
         };
+        let foreign = a_file_of_another_context_is_refused(c, dir, &files)?;
+        check(&mut ok, "a_file_of_another_context_is_refused", foreign);
         let bare = no_expert_on_the_card(c, dir, (Beside::Nothing, alone), (block, beside))?;
         check(&mut ok, "a_draft_with_no_expert_on_the_card", bare);
         let refused =
@@ -788,6 +859,309 @@ mod gate {
         /// The draw's rows of logprobs, and the text held to a schema.
         probs: Value,
         schema: Value,
+        /// The conversation of `a_conversation_comes_back`.
+        talk: Talk,
+    }
+
+    /// A greedy answer of [`TALK_N`] ids, the longest held prefix kept: the slot it ran on, the positions kept,
+    /// the ids, each with its [`PROBS_N`] best logprobs, and the ids a draft proposed.
+    struct Said {
+        slot: u64,
+        kept: u64,
+        ids: Vec<u32>,
+        probs: Value,
+        drafted: u64,
+    }
+
+    fn say(url: &dyn Fn(&str) -> String, ids: &[u32]) -> Result<Said, GateError> {
+        let ask = json!({
+            "prompt": ids, "n_predict": TALK_N, "temperature": 0.0, "return_tokens": true,
+            "cache_prompt": true, "n_probs": PROBS_N,
+        });
+        let (status, text) = curl(&url("/completion"), Some(&ask), false)?;
+        let v = json_of("/completion", status, &text)?;
+        Ok(Said {
+            slot: serve_gate::slot_of(&v)?,
+            kept: v["timings"]["cache_n"]
+                .as_u64()
+                .ok_or("no `timings.cache_n`")?,
+            ids: tokens_of(&v)?,
+            probs: v["completion_probabilities"].clone(),
+            drafted: v["timings"]["draft_n"].as_u64().unwrap_or(0),
+        })
+    }
+
+    /// The two requests that go on from one conversation's first answer, a second turn after it and another
+    /// text after its prompt, the prompt that takes the slot between, and what the slot that made the
+    /// conversation answered: the positions kept and the logprobs.
+    #[derive(PartialEq)]
+    struct Talk {
+        asks: [Vec<u32>; 2],
+        between: Vec<u32>,
+        live: [(u64, Value); 2],
+    }
+
+    impl Talk {
+        /// Whether `said`, the answers to both requests after the state was put back by `way`, are the live
+        /// slot's.
+        fn is(&self, way: &str, said: [&Said; 2]) -> bool {
+            let mut all = true;
+            for (what, live, said) in [
+                ("the second turn", &self.live[0], said[0]),
+                ("another text after the prompt", &self.live[1], said[1]),
+            ] {
+                let same =
+                    live.1.as_array().is_some_and(|rows| !rows.is_empty()) && live.1 == said.probs;
+                println!(
+                    "{way}: {what} kept {} positions, {} on the live slot; the same ids and logprobs {same}; \
+                     draft_n {}",
+                    said.kept, live.0, said.drafted
+                );
+                all &= same && said.kept == live.0;
+            }
+            all
+        }
+    }
+
+    /// A POST of the cache routes, printed: its status and its JSON.
+    fn cache_route(
+        url: &dyn Fn(&str) -> String,
+        route: &str,
+        body: &Value,
+    ) -> Result<(u16, Value), GateError> {
+        let (status, text) = curl(&url(route), Some(body), false)?;
+        println!("{route} {body}: HTTP {status}: {text}");
+        Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
+    }
+
+    /// The server at `url` holding no sequence, in its slot or its prompt cache.
+    fn emptied(url: &dyn Fn(&str) -> String) -> Result<(), GateError> {
+        let (status, said) =
+            cache_route(url, "/cache/clear", &json!({ "all": true, "pinned": true }))?;
+        if status != 200 {
+            return Err(format!("the server was not emptied: HTTP {status}: {said}").into());
+        }
+        Ok(())
+    }
+
+    /// A conversation on the slot that made it: the prompt `first`, the two requests that go on from its answer,
+    /// `other`, a prompt that shares no first id with it, the positions the slot holds after the first answer,
+    /// and what the slot said to both requests.
+    struct Live {
+        first: Vec<u32>,
+        other: Vec<u32>,
+        asks: [Vec<u32>; 2],
+        held: u64,
+        said: [Said; 2],
+    }
+
+    /// The conversation of `a_conversation_comes_back` on the server at `url`, emptied first, and whether its
+    /// slot kept what it held. The slot holds the second request's answer at the end.
+    fn live(url: &dyn Fn(&str) -> String, name: &str) -> Result<(Live, bool), GateError> {
+        let first = tokenized(url, &P_TEXT.repeat(LOOKUP_REPEATS))?;
+        let other = tokenized(url, &Q_TEXT.repeat(LOOKUP_REPEATS))?;
+        emptied(url)?;
+        let opened = say(url, &first)?;
+        let on = [&first[..], &opened.ids[..], &first[..]].concat();
+        let another = [&first[..], &other[..]].concat();
+        // The last id of an answer is the next request's to feed.
+        let fed = opened.ids.len().checked_sub(1);
+        let held = (first.len() + fed.ok_or("the first answer holds no id")?) as u64;
+        let live_on = say(url, &on)?;
+        emptied(url)?;
+        say(url, &first)?;
+        let live_another = say(url, &another)?;
+        let kept = (opened.kept, live_on.kept, live_another.kept);
+        let want = (0, held, first.len() as u64 - 1);
+        println!(
+            "{name}: a prompt of {} ids and an answer of {}; the live slot kept {kept:?} of the prompt, of a \
+             second turn and of another text after the prompt, want {want:?}",
+            first.len(),
+            opened.ids.len()
+        );
+        let good = opened.ids.len() == TALK_N && kept == want;
+        let live = Live {
+            first,
+            other,
+            asks: [on, another],
+            held,
+            said: [live_on, live_another],
+        };
+        Ok((live, good))
+    }
+
+    /// `a_conversation_comes_back` and `a_file_answers_as_the_slot_it_saved` (the module header) on the
+    /// server at `url`, whose files take the name `name`: the conversation, the ids a draft proposed for the
+    /// second turn behind the put-back where the first clause holds, and whether the second does.
+    fn conversation(
+        url: &dyn Fn(&str) -> String,
+        name: &str,
+    ) -> Result<(Talk, Option<u64>, bool), GateError> {
+        let (made, live) = live(url, name)?;
+        let Live {
+            first,
+            other,
+            asks,
+            held,
+            said,
+        } = made;
+        let talk = Talk {
+            asks,
+            between: other,
+            live: said.map(|said| (said.kept, said.probs)),
+        };
+
+        let mut back = Vec::new();
+        for ask in &talk.asks {
+            emptied(url)?;
+            say(url, &first)?;
+            let between = say(url, &talk.between)?;
+            if between.kept != 0 {
+                return Err(format!("the prompt between kept {} positions", between.kept).into());
+            }
+            back.push(say(url, ask)?);
+        }
+        let way = format!("{name}: after another prompt");
+        let came_back = live && talk.is(&way, [&back[0], &back[1]]);
+
+        emptied(url)?;
+        say(url, &first)?;
+        let file = json!({ "filename": format!("{name}.bin") });
+        let (slot, saved) = slot_action(url, 0, "save", &file)?;
+        let body = json!({ "file": name, "slot": 0, "name": name, "overwrite": true });
+        let (cache, _) = cache_route(url, "/cache/save", &body)?;
+        let filed = (slot, cache) == (200, 200)
+            && saved["n_saved"].as_u64() == Some(held)
+            && files_answer(url, name, &talk)?;
+        Ok((talk, came_back.then_some(back[0].drafted), filed))
+    }
+
+    /// Whether the slot file and the cache file `name`, each read into the server at `url` once another prompt
+    /// wrote over its stores, go on as the slot they were saved from.
+    fn files_answer(
+        url: &dyn Fn(&str) -> String,
+        name: &str,
+        talk: &Talk,
+    ) -> Result<bool, GateError> {
+        let mut all = true;
+        for way in ["the slot file", "the cache file"] {
+            let mut said = Vec::new();
+            for ask in &talk.asks {
+                emptied(url)?;
+                say(url, &talk.between)?;
+                let (status, _) = if way == "the slot file" {
+                    let file = json!({ "filename": format!("{name}.bin") });
+                    slot_action(url, 0, "restore", &file)?
+                } else {
+                    cache_route(url, "/cache/load", &json!({ "file": name }))?
+                };
+                all &= status == 200;
+                said.push(say(url, ask)?);
+            }
+            all &= talk.is(&format!("{way} {name}"), [&said[0], &said[1]]);
+        }
+        Ok(all)
+    }
+
+    /// `a_new_conversation_keeps_the_system_prompt` (the module header) on the server at `url`, `tag` what the
+    /// template writes into every special token.
+    fn system_prompt_is_kept(url: &dyn Fn(&str) -> String, tag: &str) -> Result<bool, GateError> {
+        let opening = tokenized(url, &format!("<｜hy_start{tag}｜>user<｜hy_middle{tag}｜>"))?;
+        let system = P_TEXT.repeat(SYSTEM_REPEATS);
+        let chat = |user: &str| -> Result<(Vec<u32>, usize), GateError> {
+            let messages = json!([
+                { "role": "system", "content": system },
+                { "role": "user", "content": user },
+            ]);
+            let ids = rendered(url, messages)?;
+            let at = ids
+                .windows(opening.len().max(1))
+                .position(|w| w == opening)
+                .ok_or("the template opens no user's message so")?;
+            Ok((ids, at))
+        };
+        let ((first, at), (second, same)) = (chat(P_TEXT)?, chat(Q_TEXT)?);
+        emptied(url)?;
+        say(url, &first)?;
+        let live = say(url, &second)?;
+        emptied(url)?;
+        say(url, &first)?;
+        say(url, &tokenized(url, &Q_TEXT.repeat(LOOKUP_REPEATS))?)?;
+        let back = say(url, &second)?;
+        let rows = live.probs.as_array().map_or(0, Vec::len);
+        println!(
+            "a system prompt of {at} ids: another conversation under it kept {} positions, {} after another \
+             prompt; {rows} rows of logprobs, the same {}",
+            live.kept,
+            back.kept,
+            live.probs == back.probs
+        );
+        Ok(at == same
+            && at >= SYSTEM_IDS
+            && (live.kept, back.kept) == (at as u64, at as u64)
+            && rows > 0
+            && live.probs == back.probs)
+    }
+
+    /// Whether the server at `url` refuses the undrafted server's cache file in `save` with its last byte cut
+    /// off, by name.
+    fn a_short_file_is_refused(
+        url: &dyn Fn(&str) -> String,
+        save: &Path,
+    ) -> Result<bool, GateError> {
+        let whole = std::fs::read(save.join(format!("{UNDRAFTED}.bcache")))?;
+        let (_, short) = whole.split_last().ok_or("a cache file of no byte")?;
+        std::fs::write(save.join(format!("{SHORT}.bcache")), short)?;
+        let (status, said) = cache_route(url, "/cache/load", &json!({ "file": SHORT }))?;
+        Ok(status == 422 && said["error"]["type"] == "cache_corrupt")
+    }
+
+    /// `a_file_of_another_context_is_refused` (the module header): a server of half the context over the
+    /// folder that `files` names.
+    fn a_file_of_another_context_is_refused(
+        c: &serve_gate::Clauses,
+        dir: &Path,
+        files: &[&str],
+    ) -> Result<bool, GateError> {
+        let half = serve_gate::Clauses {
+            ctx: c.ctx / 2,
+            cut: serve_gate::Cut::Checkpoint,
+            ..*c
+        };
+        let name = "half-context";
+        let (mut s, d) = start(
+            &half,
+            (dir, name),
+            Beside::Nothing,
+            ("1", None),
+            (&[], files),
+        )?;
+        let err_log = d.join("server.err");
+        let addr = s.address(&err_log, LISTEN_POLLS, Duration::from_secs(1))?;
+        let url = |p: &str| format!("http://{addr}{p}");
+        let (cache, said) = cache_route(&url, "/cache/load", &json!({ "file": UNDRAFTED }))?;
+        let error = &said["error"];
+        let fields: Vec<&str> = error["differs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["field"].as_str())
+            .collect();
+        let by_identity =
+            cache == 409 && error["type"] == "cache_identity_mismatch" && fields == ["ctx"];
+        let file = json!({ "filename": format!("{UNDRAFTED}.bin") });
+        let (slot, said) = slot_action(&url, 0, "restore", &file)?;
+        let why = said["error"]["message"].as_str().unwrap_or_default();
+        let by_state = slot == 400 && why.contains("positions put back on");
+        let after = say(&url, &tokenized(&url, P_TEXT)?)?;
+        println!(
+            "{name} server stopped: {}; the cache file refused by {fields:?} {by_identity}, the slot file by its \
+             state {by_state}; then {} ids, {} positions kept",
+            s.stop()?,
+            after.ids.len(),
+            after.kept
+        );
+        Ok(by_identity && by_state && after.ids.len() == TALK_N && after.kept == 0)
     }
 
     /// `a_draft_with_no_expert_on_the_card` (the module header): each server at its own floor. The plan
@@ -1255,6 +1629,53 @@ mod gate {
         Ok(ok)
     }
 
+    /// `a_slot_file_answers_on_the_other_slot` (the module header), on the server of two slots at `url`.
+    fn a_slot_file_answers_on_the_other_slot(
+        url: &dyn Fn(&str) -> String,
+    ) -> Result<bool, GateError> {
+        const CLAUSE: &str = "a_slot_file_answers_on_the_other_slot";
+        let (talk, mut all) = live(url, CLAUSE)?;
+        emptied(url)?;
+        let from = say(url, &talk.first)?.slot;
+        let to = u64::from(from == 0);
+        let file = json!({ "filename": format!("{CLAUSE}.bin") });
+        let (status, saved) = slot_action(url, from, "save", &file)?;
+        all &= status == 200 && saved["n_saved"].as_u64() == Some(talk.held);
+        for (what, ask, live) in [
+            ("a second turn", &talk.asks[0], &talk.said[0]),
+            (
+                "another text after the prompt",
+                &talk.asks[1],
+                &talk.said[1],
+            ),
+        ] {
+            emptied(url)?;
+            let (status, _) = slot_action(url, to, "restore", &file)?;
+            let between = say(url, &talk.other)?;
+            let said = say(url, ask)?;
+            let good = status == 200
+                && (between.slot, between.kept) == (from, 0)
+                && (said.slot, said.kept) == (to, live.kept)
+                && said.ids == live.ids;
+            println!(
+                "{CLAUSE}: saved from slot {from} and read into slot {to} (HTTP {status}); another prompt on \
+                 slot {} kept {}; {what} on slot {} kept {} positions, {} on the slot that wrote it; the same \
+                 ids {}, the same logprobs {}",
+                between.slot,
+                between.kept,
+                said.slot,
+                said.kept,
+                live.kept,
+                said.ids == live.ids,
+                said.probs == live.probs
+            );
+            all &= good;
+        }
+        let mut ok = true;
+        check(&mut ok, CLAUSE, all);
+        Ok(ok)
+    }
+
     /// `tools_request_is_answered` and `tool_calls_follow_the_template` (the module header), on
     /// the server at `url`.
     fn tool_clauses(url: &dyn Fn(&str) -> String, dir: &Path) -> Result<bool, GateError> {
@@ -1307,8 +1728,18 @@ mod gate {
 
     /// The clauses on the server of two slots; the server is stopped at the end.
     fn two_slot_clauses(c: &serve_gate::Clauses, dir: &Path) -> Result<bool, GateError> {
-        let (mut s, addr, err_log) = match serve_gate::two_slot_server(c, dir, |_, _, args| {
-            args.extend(["--prefill".to_owned(), "steps".to_owned()]);
+        let (mut s, addr, err_log) = match serve_gate::two_slot_server(c, dir, |d, _, args| {
+            let saved = d.to_str().ok_or("the gate's directory is not UTF-8")?;
+            args.extend(
+                [
+                    "--prefill",
+                    "steps",
+                    "--slot-save-path",
+                    saved,
+                    "--no-keep-cache",
+                ]
+                .map(str::to_owned),
+            );
             Ok(())
         }) {
             Ok(v) => v,
@@ -1322,6 +1753,7 @@ mod gate {
         let url = |p: &str| format!("http://{addr}{p}");
         let mut ok = serve_gate::two_slots_load(c, &err_log)?;
         ok &= slots_keep_their_own_rows(&url, dir)?;
+        ok &= a_slot_file_answers_on_the_other_slot(&url)?;
         ok &= tool_clauses(&url, dir)?;
         println!("two-slot server stopped: {}", s.stop()?);
         Ok(ok)
@@ -1357,7 +1789,7 @@ mod gate {
             turn_end: Some(marks.turn_end),
             ctx: CTX,
             // A cut keeps the newest checkpoint at or below the shared prefix: the body takes one
-            // at each prompt call's start and end (`app::arch::hy4`'s `Batch::cut`).
+            // at each prompt call's start and one id before its end (`app::arch::hy4`'s `Batch::cut`).
             cut: serve_gate::Cut::Checkpoint,
         };
         std::fs::create_dir_all(&dir)?;
@@ -1381,7 +1813,7 @@ mod gate {
         ok &= host_share_serves_a_turn(&c, &dir)?;
         let named = dir.join("Hy4.1-flash-00001-of-00001.gguf");
         linked(&named)?;
-        ok &= drafts_serve_the_plain_ids(&c, &dir, (&named, &draft, end))?;
+        ok &= drafts_serve_the_plain_ids(&c, &dir, (&named, &draft, end), marks.tag)?;
         if let Some(m) = &mmproj {
             ok &= image_request_is_served(&c, &dir, m, (&named, &draft))?;
         } else {
@@ -1395,8 +1827,9 @@ mod gate {
              was asked for, answers a chat turn with its reasoning split at the model's tags, \
              keeps the prefix by its cut's rule, keeps each slot's rows apart, answers a tools \
              request, parses the template's call markup, serves a turn with experts on the card and the host, \
-             answers the plain ids under the lookup draft and a block draft, and answers an image request \
-             under --mmproj with either"
+             answers the plain ids under the lookup draft and a block draft, brings a conversation back from \
+             the prompt cache and from its files as the live slot goes on, on another slot too, and answers \
+             an image request under --mmproj with either"
         );
         Ok(())
     }

@@ -30,6 +30,9 @@
 //! row the step's bit for bit, and takes the rows a caller refuses back ([`batch::rows`]).
 //! [`draft_tap`] is what a draft that attends over the model's stores reads of it.
 //!
+//! [`seq`] lists what a sequence holds, the points a cut goes back to and the state a server saves and
+//! puts back.
+//!
 //! What the file forces here, each named where it is used: the identity hyper-connections, the
 //! sandwich norms, the per-layer head count and rope base, the window ring, the forced-tail
 //! selector, the sink, the 256-wide values, the latent routed block and its clamp, the engram site.
@@ -42,6 +45,7 @@ pub mod dfly;
 pub mod draft_tap;
 mod placed;
 mod rooms;
+pub mod seq;
 mod step;
 pub mod tier;
 

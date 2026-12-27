@@ -7,16 +7,18 @@
 //!     bloomery-serve --model hy4 [-m PATH | --hf <repo>[:<quant>]]
 //!                    [--host 127.0.0.1] [--port 8080] [--ctx C] [--parallel N] [--alias NAME]
 //!                    [--chat-template-file PATH] [--place W] [--plan]
-//!                    [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache]
-//!                    [--api-key KEY] [--api-key-file FNAME]
+//!                    [--queue-depth Q] [--cache-ram MiB] [--slot-save-path DIR]
+//!                    [--no-keep-cache] [--api-key KEY] [--api-key-file FNAME]
 //!                    [--mmproj FILE [--image-min-tokens N] [--image-max-tokens N]]
 //!                    [--draft-model FOLDER]
 //!
 //! What this file holds is what Hy4-flash's architecture forces. A window layer's ring, a sparse
 //! layer's index ring and the engram history hold the position they stand at alone, so the body
-//! takes a checkpoint of them at each prompt call's start and end, and a request shares a prefix
-//! with its slot up to the newest checkpoint at or below it (`app::arch::hy4`). The body runs the
-//! common residency
+//! takes a checkpoint of them at each prompt call's start and end and where the server says a user's
+//! message opens in it, and a request keeps the prefix it shares with its slot, or with a session in
+//! the prompt cache, up to the newest checkpoint at or below it (`app::arch::hy4`). What a saved session holds
+//! is listed by its owner (`bloomery_gpu_hy4::seq`): nothing of a draft, so a session saved with one
+//! goes back without it and the other way round. The body runs the common residency
 //! machine under the seat's word (unset, the serving word on a serving placement, which the plan
 //! keeps, moves or turns `off`), and it hangs no expert tier card ([`TierRule::UNTIERED`], the
 //! default). Each resident sequence owns
@@ -71,7 +73,9 @@
 //! seat's (`record::BLOOMERY_SERVE_HYBRID`).
 
 use std::ffi::OsStr;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::host::xstream::{XMode, XStreamBody};
@@ -81,21 +85,22 @@ use bloomery_gpu_gates::hy4_pass::{self, Picked};
 use bloomery_gpu_gates::vision_seat::{PleImage, TextFacts};
 use bloomery_gpu_gates::{GateError, record, side_seat};
 use bloomery_gpu_hy4::dfly::{self, Dfly};
-use bloomery_gpu_hy4::{MAX_ROWS, arm_draft, draft_tap_bytes};
+use bloomery_gpu_hy4::{MAX_ROWS, arm_draft, draft_tap_bytes, seq};
 use bloomery_levers::{DraftWord, Levers};
 use gguf::Split;
 use model::arch::Arch;
 use model::arch::hy4::hparams::Hparams;
 use model::arch::hy4::place::PlanInputs;
-use model::placement::PlacementError;
 use model::placement::workstation::BlockDraftBytes;
+use model::placement::{PlacementError, Plan};
 use refset::arch::hy4::dfly as dfly_set;
 use runtime::width::{Mode as WidthMode, Seed};
-use serve::ServeError;
+use serve::{Saved, ServeError, StateError};
 
 use super::hybrid::{Family, NamedBy, Passed};
 use super::hybrid_draft::{BlockDraft, BlockName, DraftFile, LookupDraft, SeatDraft};
-use super::tiered::{BuildMachine, PassAttempt, PassPlan};
+use super::prompted;
+use super::tiered::{self, BuildMachine, PassAttempt, PassPlan};
 use super::xstream_rule::{Stage, plans_ring, xstream_rule};
 
 #[path = "../hy4_draft.rs"]
@@ -115,7 +120,7 @@ const NAME: &str = "bloomery-serve-hy4";
 const USAGE: &str = "usage: bloomery-serve --model hy4 [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--parallel N] [--alias NAME] \
                      [--chat-template-file PATH] [--place W] [--plan] [--prefill pass|steps] \
-                     [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] [--output-lang LANG] \
+                     [--queue-depth Q] [--cache-ram MiB] [--slot-save-path DIR] [--no-keep-cache] [--output-lang LANG] \
                      [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--draft-model FOLDER] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--kv-giveback off|reset] [--checkpoint-budget SIZE] [--api-key KEY] \
                      [--api-key-file FNAME]";
 
@@ -161,6 +166,14 @@ impl Family for Hy4 {
     const FAMILY: &'static str = "hy4";
     const SERVES: &'static str = "hy-v4-flash";
     const PASS: bool = true;
+    /// The body keeps a point where a user's message opens ([`bloomery_gpu_hy4::Body::turns_of`]).
+    const TURNS: bool = true;
+    /// The stores and the points of `bloomery_gpu_hy4::seq`, in the common point state's byte form.
+    const CACHE_FORMAT: Option<&'static str> = Some("hy4-seq-1");
+    /// No draft here has a store a state would carry: the DFly2.1 draft reads the target's own and the tap
+    /// the prompt call behind a put-back fills, and the lookup proposes nothing behind one until a prompt
+    /// starts its slot over.
+    const DRAFT_IN_STATE: bool = true;
     /// The lookup draft over the body's verify (`bloomery_gpu_hy4::batch::rows`); the file has no
     /// next-token layer.
     const DRAFT_WORDS: &'static [DraftWord] =
@@ -386,6 +399,85 @@ impl Family for Hy4 {
 
     fn accepts(arch: Arch) -> bool {
         matches!(arch, Arch::Hy4)
+    }
+
+    /// The checkpoints each slot pins, into the plan's host term ([`app::arch::hy4::configure`]). No
+    /// prompt group is priced: the pass's shape is the plan's own ([`Family::pass`]).
+    fn configure(inputs: &mut PlanInputs, _group: usize) -> Result<(), GateError> {
+        app::arch::hy4::configure(inputs);
+        Ok(())
+    }
+
+    fn turns(
+        m: &mut GpuModel<bloomery_gpu_hy4::Body>,
+        starts: &[usize],
+        n: usize,
+    ) -> Result<(), GateError> {
+        let at = |p: usize| u32::try_from(p).map_err(|_| "a message start past u32");
+        let starts = starts
+            .iter()
+            .map(|&p| at(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        let call = (m.pos(), at(n)?);
+        m.body_parts(NAME)?.2.turns_of(&starts, call);
+        Ok(())
+    }
+
+    /// Over the state's host bytes with the points a save of that many positions carries
+    /// ([`seq::seq_bytes`]).
+    fn cache_budget(
+        ram: Option<u64>,
+        plan: &Plan<'_>,
+        pool: u64,
+        slot_ctx: usize,
+        inputs: &PlanInputs,
+    ) -> Result<u64, GateError> {
+        tiered::cache_budget(ram, plan, pool, slot_ctx, |n| seq::seq_bytes(&inputs.hp, n))
+    }
+
+    fn snapshot_size(m: &mut GpuModel<bloomery_gpu_hy4::Body>) -> Result<Option<u64>, GateError> {
+        prompted::snapshot_size(m)
+    }
+
+    fn snapshot(m: &mut GpuModel<bloomery_gpu_hy4::Body>) -> Result<Arc<dyn Saved>, GateError> {
+        prompted::snapshot(m)
+    }
+
+    fn resume(
+        m: &mut GpuModel<bloomery_gpu_hy4::Body>,
+        state: &dyn Saved,
+    ) -> Result<(), GateError> {
+        prompted::resume_prefix(m, state, state.n_tokens()).map(drop)
+    }
+
+    fn resume_prefix(
+        m: &mut GpuModel<bloomery_gpu_hy4::Body>,
+        state: &dyn Saved,
+        n: usize,
+    ) -> Result<usize, GateError> {
+        prompted::resume_prefix(m, state, n)
+    }
+
+    fn read_saved(
+        m: &mut GpuModel<bloomery_gpu_hy4::Body>,
+        state: Vec<u8>,
+        n_tokens: usize,
+    ) -> Result<Arc<dyn Saved>, StateError> {
+        prompted::read_saved(m, state, n_tokens)
+    }
+
+    fn save_state(
+        m: &mut GpuModel<bloomery_gpu_hy4::Body>,
+        out: &mut dyn Write,
+    ) -> Result<u64, StateError> {
+        prompted::save_state(m, out)
+    }
+
+    fn restore_state(
+        m: &mut GpuModel<bloomery_gpu_hy4::Body>,
+        input: &mut dyn Read,
+    ) -> Result<usize, StateError> {
+        prompted::restore_state(m, input)
     }
 
     fn read(split: &Split) -> Result<PlanInputs, PlacementError> {

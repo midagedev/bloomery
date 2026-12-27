@@ -28,6 +28,10 @@ pub const MESSAGE_STARTS: [&str; 2] = ["<|im_start|>", "<|message_user|>"];
 /// role span. Such a text never joins its neighbours', so its ids are the same in every prompt.
 pub const USER_OPENINGS: [&str; 1] = ["<role>HUMAN</role>"];
 
+/// The openings of a template that writes one suffix of its own into every special token, `{}` in the suffix's
+/// place: Hy4's `'<｜hy_start{}｜>'.format(HYTK)`, whose files differ in the suffix.
+pub const SUFFIXED_OPENINGS: [&str; 1] = ["<｜hy_start{}｜>user<｜hy_middle{}｜>"];
+
 impl Vocab {
     /// Wraps a loaded vocabulary; refused when it names no EOS. A BOS it does not name stays
     /// none (the tokenizer itself refuses a vocabulary that adds a BOS without one).
@@ -71,7 +75,7 @@ impl Vocab {
 
     /// Registers the marker a chat template opens a user turn with, the first of
     /// [`MESSAGE_STARTS`] the template carries and the vocabulary holds as a special token, else
-    /// the first of [`USER_OPENINGS`] it carries whose two ends the vocabulary holds as special
+    /// the first of [`USER_OPENINGS`] and [`SUFFIXED_OPENINGS`] it carries whose two ends the vocabulary holds as special
     /// tokens; none when no marker is both.
     pub fn with_chat_template(self, template: &str) -> Result<Vocab, String> {
         let special = |marker: &str| {
@@ -95,12 +99,33 @@ impl Vocab {
         let ids = USER_OPENINGS
             .into_iter()
             .filter(|m| template.contains(m))
-            .map(|m| self.tok.encode(m, false, true))
+            .map(str::to_owned)
+            .chain(
+                SUFFIXED_OPENINGS
+                    .iter()
+                    .filter_map(|m| self.suffixed(m, template)),
+            )
+            .map(|m| self.tok.encode(&m, false, true))
             .find(|ids| {
                 ids.len() > 1 && ids.first().is_some_and(special) && ids.last().is_some_and(special)
             });
         self.user_start = ids.unwrap_or_default();
         self
+    }
+
+    /// `form`, of [`SUFFIXED_OPENINGS`], with the suffix that a special token of the vocabulary holds in its
+    /// first mark's place and `template` spells by itself; none where the template does not carry that mark.
+    fn suffixed(&self, form: &str, template: &str) -> Option<String> {
+        let (head, rest) = form.split_once("{}")?;
+        let tail = rest.split_inclusive("｜>").next()?;
+        if !template.contains(&format!("{head}{{}}{tail}")) {
+            return None;
+        }
+        let suffix = self.tok.special_tokens().iter().find_map(|&id| {
+            let suffix = self.tok.text(id)?.strip_prefix(head)?.strip_suffix(tail)?;
+            (!suffix.is_empty() && template.contains(suffix)).then_some(suffix)
+        })?;
+        Some(form.replace("{}", suffix))
     }
 
     /// The vocabulary itself.
@@ -463,6 +488,64 @@ mod tests {
                 .with_chat_template(template)
                 .unwrap();
             assert_eq!(vocab.user_start(), expected, "{kind} {template}");
+        }
+    }
+
+    /// An opening whose template formats its suffix into every token registers with the suffix the vocabulary
+    /// holds, and not under a template that names another or formats none. Mutant: an empty
+    /// [`super::SUFFIXED_OPENINGS`] (no prompt call of Hy4 gets a mark).
+    #[test]
+    fn a_suffixed_opening_registers_with_the_suffix_the_vocabulary_holds() {
+        use gguf::Value;
+
+        for (template, expected) in [
+            (
+                "{%- set HYTK = ':ab' %}{{ '<｜hy_start{}｜>'.format(HYTK) }}",
+                vec![2, 4, 3],
+            ),
+            (
+                "{%- set HYTK = ':cd' %}{{ '<｜hy_start{}｜>'.format(HYTK) }}",
+                vec![],
+            ),
+            ("{%- set HYTK = ':ab' %}{{ '<start>' }}", vec![]),
+        ] {
+            let names = [
+                "<s>",
+                "</s>",
+                "<｜hy_start:ab｜>",
+                "<｜hy_middle:ab｜>",
+                "user",
+                "u",
+                "s",
+                "e",
+                "r",
+                "us",
+                "use",
+            ];
+            let kinds = [3; 4].into_iter().chain(std::iter::repeat_n(1, 7));
+            let text =
+                |v: &[&str]| Value::Array(v.iter().map(|s| Value::String((*s).into())).collect());
+            let tok = tokenizer::Tokenizer::from_keys(&[
+                ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+                ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
+                ("tokenizer.ggml.tokens".into(), text(&names)),
+                (
+                    "tokenizer.ggml.token_type".into(),
+                    Value::Array(kinds.map(Value::I32).collect()),
+                ),
+                (
+                    "tokenizer.ggml.merges".into(),
+                    text(&["u s", "us e", "use r"]),
+                ),
+                ("tokenizer.ggml.bos_token_id".into(), Value::U32(0)),
+                ("tokenizer.ggml.eos_token_id".into(), Value::U32(1)),
+            ])
+            .unwrap();
+            let vocab = Vocab::new(tok)
+                .unwrap()
+                .with_chat_template(template)
+                .unwrap();
+            assert_eq!(vocab.user_start(), expected, "{template}");
         }
     }
 

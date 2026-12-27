@@ -162,11 +162,19 @@ pub mod ling33;
 // The DSpark draft of a hybrid seat: the common card draft behind the object the seat holds.
 #[cfg(all(feature = "deepseek41", feature = "ling33"))]
 pub mod spark_draft;
-// The hybrid seats' hooks over a body on the common prompt walk and tier rooms.
-#[cfg(all(feature = "deepseek41", any(feature = "glmloop", feature = "ling33")))]
+// The hybrid seats' hooks over a body on the common prompt walk and tier rooms, and over one cut at its
+// checkpoints alone.
+#[cfg(all(
+    feature = "deepseek41",
+    any(feature = "glmloop", feature = "hy4", feature = "ling33")
+))]
+#[cfg_attr(
+    not(any(feature = "glmloop", feature = "ling33")),
+    allow(dead_code, reason = "Hy4-flash takes the prompt cache's hooks alone")
+)]
 pub mod prompted;
-// The Hy4-flash seat, on the hybrid seat's owner: resident sequences, the prompt stepped one id at
-// a time.
+// The Hy4-flash seat, on the hybrid seat's owner: resident sequences, the prompt in passes of rows where the
+// plan holds the pass, its prefix kept at checkpoints.
 #[cfg(all(feature = "deepseek41", feature = "hy4"))]
 pub mod hy4;
 // The ERNIE 5.5 Flash seat, on the hybrid seat's owner: one sequence of a checkpoint folder, its

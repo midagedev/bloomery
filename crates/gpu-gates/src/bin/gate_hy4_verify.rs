@@ -36,6 +36,47 @@
 //!   leaves.
 //! - `a_waiting_verify_is_dropped`: a verify never committed, then a reset: the next prompt and its
 //!   steps are the first ones'.
+//! - `a_state_put_back_is_the_sequence`: the sequence of a prompt and two kept rows of a verify, saved
+//!   ([`bloomery_gpu_hy4::seq`]), three rows into an open pool, from each start and from [`WRAPPED`], whose
+//!   pool lies over the index ring's end: after the save, and after another prompt and its steps took the
+//!   stores and the state was put back, from the host and from its bytes, [`AFTER`] steps' ids, logits and
+//!   stores are those of the sequence nobody saved. The order is a server's: a verify, its commit
+//!   (`Session::commit`: the refused rows taken back in the body, then the kept ones said to the host), and
+//!   only then the save. The same where the body's half of the commit still waits at the save, the kept rows
+//!   already said to the host: the save commits every row. No server saves there: a served pass commits its
+//!   verify before it returns. The state holds the bytes [`seq_save_bytes`] counts without reading the card,
+//!   and at most what the plan counts for it ([`seq::seq_bytes`]). Mutants in `crates/gpu-hy4/src/seq.rs`:
+//!   `Body::settled` without its `apply_cut` (the window rings' rows of the verify that waits);
+//!   `Body::stand` with `stands_at(n, None)` (the engram history) and `Body::lend` without its
+//!   `Spans::by_pool` (the pooled keys), which no other clause sees; `Tail::put_back` without its
+//!   `copy_index_row` (the open pool) and `ring_window`'s `window` one row less, which `a_cut_after_windows`
+//!   sees too.
+//! - `a_branch_goes_back_to_a_message`: a prompt told that a user's message opens at [`TURN_AT`] keeps a
+//!   point there and one before its last id, and its saved state carries both. Another text from there on, after
+//!   a cut of the sequence itself and after a prefix of the saved state was put back behind another prompt, gives the
+//!   ids, the logits and the stores of that text read from the start. Mutant: `Body::marks` without its turns.
+//! - `a_state_with_an_image_is_the_sequence`: a text prompt's call and a step, then a call whose last
+//!   [`IMAGE_ROWS`] positions take given rows, so the window rings, the open pool and every id of the engram
+//!   history are an image's at the save: put back as `a_state_put_back_is_the_sequence`'s, it goes on as the
+//!   sequence nobody saved, the history dead at once. The fixture has no tower: the rows are the clause's own, so
+//!   it holds the stores and the dead ids, and neither a tower's rows nor the image's key, which is the server's
+//!   (`serve::media`). Mutant: `Tail::put_back` of `crates/gpu-hy4/src/seq.rs` giving a dead id back as id 0,
+//!   which no clause of text alone sees.
+//! - `an_image_call_leaves_its_ends`: that call leaves a point at its start and at its end and none inside it, and
+//!   takes none for the start of a user's message, which an earlier call was told. After [`AFTER`] steps a cut to
+//!   its end goes on as before, and so does the call read again after a cut to its start. Mutants in
+//!   `Body::prefill_media` of `crates/gpu-hy4/src/batch/pass.rs`: either `point(m)?` left out, and
+//!   `body.turns.clear()` left out (a saved state then carries the start too).
+//! - `a_state_partly_on_the_host`: a whole-card load whose cache rooms spill (`BLOOMERY_KV_HOST=spill`) reads a
+//!   prompt of [`WRAPPED`]'s ids, the card filled up to the margin after the first [`CARD_IDS`]: each room's first
+//!   page is the card's and its second the host's. Its saved bytes are those of a load with every page on the card,
+//!   and it comes back as that load goes on: onto pages of both kinds, and with the card's bytes given back onto
+//!   the card's alone. Skipped by name where the card and the host are one memory. Mutant: `Body::open_rooms`
+//!   handing `Body::load` the backings `KvBackings::CARD`, whose rooms hold no host page.
+//! - `a_foreign_state_is_refused`: the placed load's saved bytes on the whole-card load, whose context is
+//!   another: refused by name, its sequence as it was. Its own bytes cut one short: refused by name, the
+//!   model untouched when they are only read, empty and fit for a prompt when they were being put back.
+//!   Mutant: `Body::load` naming its state by `ctx.max(4_096)` positions.
 //! - `lookup_is_undrafted`: the lookup draft's windows (`Session::with_draft`) against [`DRAFTED`]
 //!   plain steps, twice: from the prompt's own ids, and from a context that holds the answer ahead
 //!   of the prompt, whose proposals are kept. The same ids both times.
@@ -106,12 +147,18 @@ mod gate {
     use std::time::Instant;
 
     use app::Session;
+    use bloomery_gpu::checkpoint::bytes::{Put, Take};
+    use bloomery_gpu::checkpoint::pointed::{
+        PointSeq, seq_put, seq_restore, seq_resume, seq_resume_prefix, seq_save, seq_save_bytes,
+        seq_take,
+    };
     use bloomery_gpu::dspark::latent_draft::{BlockTarget as _, Seat};
+    use bloomery_gpu::host::PassKind;
     use bloomery_gpu::host::served::TierBody;
     use bloomery_gpu::host::swap::Residency;
     use bloomery_gpu::media::MediaSpan;
     use bloomery_gpu::model::StepMode;
-    use bloomery_gpu::{Gpu, GpuModel, KvRoomBody as _};
+    use bloomery_gpu::{CardKeep, Gpu, GpuModel, KvBackings, KvRoomBody as _};
     use bloomery_gpu_gates::rel::rel;
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
     use bloomery_gpu_gates::{
@@ -120,8 +167,10 @@ mod gate {
     use bloomery_gpu_hy4::dfly::Tapped;
     use bloomery_gpu_hy4::{
         Body, LeaveOut, LiveStore, LiveStores, MAX_ROWS, PASS_ROWS, PassShape, RowsPass,
-        SecondStream, arm_draft, arm_verify, draft_tap_bytes, verify_bytes,
+        SecondStream, arm_draft, arm_verify, draft_tap_bytes, seq, verify_bytes,
     };
+    use bloomery_levers::KvHost;
+    use cuda_core::DeviceBuffer;
     use model::arch::Arch;
     use model::arch::hy4::hparams::Hparams;
     use model::arch::hy4::place::PlanInputs;
@@ -129,6 +178,7 @@ mod gate {
     use refset::arch::hy4::fixture::{self, E};
     use refset::arch::prompt_tables;
     use runtime::prompt::CallEnd;
+    use runtime::swaprule::KeptRows;
     use runtime::{Advance, Lookup, RowLogits, Target, Verify, Want};
 
     use crate::placed_load::{self, CTX, HOST_CFG};
@@ -147,6 +197,14 @@ mod gate {
     const PAGE_START: usize = 1_816;
     /// The steps after a commit.
     const AFTER: usize = 20;
+    /// The rows of its last verify a saved sequence keeps: every start is one past a pool's end, so the
+    /// state stands three rows into an open pool.
+    const SAVED_ROWS: usize = 2;
+    /// A start whose saved state's open pool is rows 1,025, 1,026 and 0 of the index ring.
+    const WRAPPED: (&str, usize) = ("index ring's end", 2_053);
+    /// Where a user's message opens in the prompt of `a_branch_goes_back_to_a_message`: past the pass's
+    /// 512 rows, the least a point stands from the one before, and three rows into an open pool.
+    const TURN_AT: usize = 515;
     /// The passes of `windows_follow_windows`.
     const CHAIN: usize = 24;
     /// The ids of `lookup_is_undrafted`.
@@ -158,6 +216,16 @@ mod gate {
     const RESIDENCY_BAND: f64 = 2.5e-1;
     /// The positions of `a_block_after_an_image` that take given rows.
     const IMAGE_AT: std::ops::Range<usize> = 10..34;
+    /// Where the call that ends in an image starts, and the given rows it ends in: more than the engram
+    /// history holds ids and the open pool rows.
+    const IMAGE_FROM: usize = 41;
+    const IMAGE_ROWS: usize = 24;
+    /// The ids a spilling load reads before its card is filled: rows of the cache rooms' first page.
+    const CARD_IDS: usize = 1_024;
+    const _: () = assert!(CARD_IDS < PAGE_START && PAGE_START + MAX_ROWS < WRAPPED.1);
+    /// The free bytes a spilling load's card starts with past its margin: many times the pages it takes, so
+    /// what another process allocates meanwhile moves no page.
+    const CARD_LEFT: usize = 512 << 20;
     /// The ids of the short call whose last row is held to a whole prompt call's.
     const SPLIT: usize = 3;
     /// The relative L2 between a row of one prompt call and of two, the walk invariance
@@ -665,6 +733,463 @@ mod gate {
         Ok(ok)
     }
 
+    /// `s` at `c`'s prompt and [`SAVED_ROWS`] rows of a verify, which a commit kept of a wider one, or which
+    /// still wait for theirs in the body: the id a step takes next.
+    fn stand_to_save(s: &mut S, c: &Case, waits: bool) -> Result<u32, GateError> {
+        let vocab = u32::try_from(s.model().n_vocab()?)?;
+        stand(s, &c.prompt)?;
+        if waits {
+            // The session refuses every other call while a verify waits; the model under it takes a save.
+            // The kept rows are said to the host, as `step_rows` asks of every caller; the body's half of
+            // the commit is the save's.
+            let rows: [u32; SAVED_ROWS] = c.rows[..SAVED_ROWS].try_into()?;
+            let m = s.model_mut();
+            m.step_rows(rows)?;
+            m.keep_rows(KeptRows::prefix(SAVED_ROWS), PassKind::Pair)?;
+        } else {
+            verified(s, &c.window(MAX_ROWS, SAVED_ROWS, vocab))?;
+            s.commit(SAVED_ROWS)?;
+        }
+        Ok(c.rows[SAVED_ROWS])
+    }
+
+    /// Another prompt and its steps over every store of `s`.
+    fn another(s: &mut S, c: &Case) -> Result<(), GateError> {
+        stand(s, &c.prompt)?;
+        greedy(s, c.rows[0], AFTER).map(drop)
+    }
+
+    /// The saved sequence of `s` in its byte form.
+    fn saved_bytes(s: &mut S) -> Result<Vec<u8>, GateError> {
+        let mut bytes = Vec::new();
+        let mut w = Put::new(&mut bytes);
+        seq_put(s.model_mut(), &mut w)?;
+        w.flush()?;
+        Ok(bytes)
+    }
+
+    /// A saved sequence: on the host and in its bytes, and what the stores held as it was saved.
+    struct State {
+        held: PointSeq<Body>,
+        bytes: Vec<u8>,
+        stood: LiveStores,
+    }
+
+    /// The sequence of `s` saved, which it still stands at.
+    fn saved(s: &mut S) -> Result<State, GateError> {
+        Ok(State {
+            held: seq_save(s.model_mut())?,
+            bytes: saved_bytes(s)?,
+            stood: stores(s)?,
+        })
+    }
+
+    /// Whether `s`, which holds the sequence `state` again by `way`, stands where it was saved with its engram
+    /// history, and [`AFTER`] steps from `last` are `want`'s.
+    fn goes_on(
+        s: &mut S,
+        (tag, way): (&str, &str),
+        state: &State,
+        (last, want): (u32, &Ran),
+    ) -> Result<bool, GateError> {
+        let stands = s.model().pos();
+        let history = stores(s)?.history == state.stood.history;
+        let got = greedy(s, last, AFTER)?;
+        let left = differs(&got.stores, &want.stores);
+        let off = row_off((&got.ids, &got.logits), (&want.ids, &want.logits));
+        let good = stands == state.held.positions() && history && left.is_empty() && off.is_none();
+        println!(
+            "{tag}, {way}: at {stands}, its engram history {history}, {AFTER} steps that part at {off:?}, \
+             stores that part [{}] {}",
+            left.join(", "),
+            verdict(good)
+        );
+        Ok(good)
+    }
+
+    /// Whether `state`, which `s` still stands at, goes on ([`goes_on`]) as the save left it, and after `other`
+    /// took the stores and it was put back, from the host and from its bytes.
+    fn comes_back(
+        s: &mut S,
+        tag: &str,
+        state: &State,
+        other: &Case,
+        want: (u32, &Ran),
+    ) -> Result<bool, GateError> {
+        let mut ok = goes_on(s, (tag, "left in the stores"), state, want)?;
+        another(s, other)?;
+        seq_resume(s.model_mut(), &state.held)?;
+        ok &= goes_on(s, (tag, "held"), state, want)?;
+        another(s, other)?;
+        seq_restore(s.model_mut(), &mut Take::new(&mut state.bytes.as_slice()))?;
+        ok &= goes_on(s, (tag, "read back"), state, want)?;
+        Ok(ok)
+    }
+
+    /// Clause `a_state_put_back_is_the_sequence`, `other` the prompt that takes the stores between.
+    fn a_state_put_back_is_the_sequence(
+        s: &mut S,
+        hp: &Hparams,
+        (c, other): (&Case, &Case),
+    ) -> Result<bool, GateError> {
+        const CLAUSE: &str = "a_state_put_back_is_the_sequence";
+        let last = stand_to_save(s, c, false)?;
+        let want = greedy(s, last, AFTER)?;
+        let mut ok = true;
+        for waits in [false, true] {
+            stand_to_save(s, c, waits)?;
+            let counted = seq_save_bytes(s.model_mut())?;
+            let state = saved(s)?;
+            let State { held, bytes, .. } = &state;
+            let at = held.positions();
+            let most = seq::seq_bytes(hp, usize::try_from(at)?);
+            let sized = held.bytes() as u64 == counted && counted <= most;
+            ok &= sized;
+            println!(
+                "{CLAUSE} start={} ({}) waits={waits}: {at} positions, points {:?}, {} B held, {counted} \
+                 counted, at most {most} planned, {} B written {}",
+                c.prompt.len(),
+                c.name,
+                held.points(),
+                held.bytes(),
+                bytes.len(),
+                verdict(sized)
+            );
+            let tag = format!("{CLAUSE} start={} waits={waits}", c.prompt.len());
+            ok &= comes_back(s, &tag, &state, other, (last, &want))?;
+        }
+        Ok(ok)
+    }
+
+    /// Clause `a_branch_goes_back_to_a_message`, `other` the prompt that takes the stores between.
+    fn a_branch_goes_back_to_a_message(
+        s: &mut S,
+        ids: &[u32],
+        other: &Case,
+    ) -> Result<bool, GateError> {
+        const CLAUSE: &str = "a_branch_goes_back_to_a_message";
+        let told = |s: &mut S, starts: &[u32], from: u32, n: usize| -> Result<(), GateError> {
+            let call = (from, u32::try_from(n)?);
+            s.model_mut().body_parts(NAME)?.2.turns_of(starts, call);
+            Ok(())
+        };
+        let n = 2 * TURN_AT;
+        let whole: Vec<u32> = ids.iter().copied().cycle().take(n).collect();
+        let tail: Vec<u32> = whole[TURN_AT..].iter().rev().copied().collect();
+        let branch = [&whole[..TURN_AT], &tail[..]].concat();
+        let at = u32::try_from(TURN_AT)?;
+        told(s, &[at], 0, n)?;
+        let first = stand(s, &branch)?;
+        let want = greedy(s, first, AFTER)?;
+        stand(s, &whole)?;
+        let held = seq_save(s.model_mut())?;
+        let mut ok = tail != whole[TURN_AT..] && held.points() == [at, u32::try_from(n)? - 1];
+        println!(
+            "{CLAUSE}: {n} ids, a message at {at}, the saved state's points {:?} {}",
+            held.points(),
+            verdict(ok)
+        );
+        for put_back in [false, true] {
+            let back = if put_back {
+                // The next conversation tells no message.
+                told(s, &[], 0, other.prompt.len())?;
+                another(s, other)?;
+                // A request that shares a few ids more than the point holds.
+                seq_resume_prefix(s.model_mut(), &held, at + 7)?
+            } else {
+                s.cut(at)?;
+                s.model().pos()
+            };
+            told(s, &[at], back, tail.len())?;
+            let again = s
+                .prompt_call(&tail, CallEnd::Close)?
+                .ok_or("the branch's call left no argmax")?;
+            let got = greedy(s, again, AFTER)?;
+            let left = differs(&got.stores, &want.stores);
+            let off = row_off((&got.ids, &got.logits), (&want.ids, &want.logits));
+            let good = back == at && again == first && left.is_empty() && off.is_none();
+            ok &= good;
+            println!(
+                "{CLAUSE} {}: back at {back}, another text of {} ids, {AFTER} steps that part at {off:?}, \
+                 stores that part [{}] {}",
+                if put_back {
+                    "from the saved state"
+                } else {
+                    "in the slot"
+                },
+                tail.len(),
+                left.join(", "),
+                verdict(good)
+            );
+        }
+        told(s, &[], 0, 0)?;
+        Ok(ok)
+    }
+
+    /// `n` rows of width `w` that are no id's: values within a fiftieth, as bf16.
+    fn given_rows(n: usize, w: usize) -> Vec<u16> {
+        (0..n * w)
+            .map(|k| {
+                let unit = (k * 2_654_435_761 % 2_001) as f32 / 1_000.0 - 1.0;
+                ((unit / 50.0).to_bits() >> 16) as u16
+            })
+            .collect()
+    }
+
+    /// A prompt read as text up to [`IMAGE_FROM`] and from there by one call that ends in [`IMAGE_ROWS`] given
+    /// rows.
+    struct Imaged<'a> {
+        text: &'a [u32],
+        call: &'a [u32],
+        rows: Vec<u16>,
+    }
+
+    impl<'a> Imaged<'a> {
+        fn of(s: &S, c: &'a Case) -> Result<Imaged<'a>, GateError> {
+            let (text, call) = c.prompt.split_at(IMAGE_FROM);
+            let rows = given_rows(IMAGE_ROWS, s.model().body(NAME)?.hidden());
+            Ok(Imaged { text, call, rows })
+        }
+
+        /// The call with the rows from where `s` stands: the argmax after it.
+        fn read(&self, s: &mut S) -> Result<u32, GateError> {
+            let n = self.call.len();
+            let span = MediaSpan {
+                at: n - IMAGE_ROWS..n,
+                rows: &self.rows,
+            };
+            Ok(s.prompt_media(self.call, &[span], Want::Argmax)?.argmax())
+        }
+
+        /// `s` reset and stood at the prompt's end. The text's last id is a step, so its call left no point
+        /// where the call with the rows starts.
+        fn stand(&self, s: &mut S) -> Result<u32, GateError> {
+            let (&last, head) = self.text.split_last().ok_or("no id before the image")?;
+            s.reset()?;
+            s.prompt_call(head, CallEnd::Unread)?;
+            s.step(last, Want::Argmax)?;
+            self.read(s)
+        }
+    }
+
+    /// Clause `a_state_with_an_image_is_the_sequence`, `other` the prompt that takes the stores between.
+    fn a_state_with_an_image_is_the_sequence(
+        s: &mut S,
+        (c, other): (&Case, &Case),
+    ) -> Result<bool, GateError> {
+        const CLAUSE: &str = "a_state_with_an_image_is_the_sequence";
+        let image = Imaged::of(s, c)?;
+        let last = image.stand(s)?;
+        let want = greedy(s, last, AFTER)?;
+        stand(s, &c.prompt)?;
+        let text = stores(s)?;
+        image.stand(s)?;
+        let state = saved(s)?;
+        // The rows are in the stores, and the history holds no id.
+        let parts = differs(&state.stood, &text);
+        let dead =
+            matches!(&state.stood.history, Some((ids, _)) if ids.iter().all(|&id| id == u32::MAX));
+        let read = !parts.is_empty() && dead;
+        println!(
+            "{CLAUSE}: {IMAGE_ROWS} given rows end a prompt of {}: apart from the same ids as text in [{}], the \
+             engram history dead {dead}, points {:?} {}",
+            c.prompt.len(),
+            parts.join(", "),
+            state.held.points(),
+            verdict(read)
+        );
+        Ok(read & comes_back(s, CLAUSE, &state, other, (last, &want))?)
+    }
+
+    /// Clause `an_image_call_leaves_its_ends`.
+    fn an_image_call_leaves_its_ends(s: &mut S, c: &Case) -> Result<bool, GateError> {
+        const CLAUSE: &str = "an_image_call_leaves_its_ends";
+        let image = Imaged::of(s, c)?;
+        let (from, end) = (u32::try_from(IMAGE_FROM)?, u32::try_from(c.prompt.len())?);
+        // A message told at the start of another call from the same position.
+        let told = (from, u32::try_from(image.call.len())?);
+        s.model_mut()
+            .body_parts(NAME)?
+            .2
+            .turns_of(&[from + 1], told);
+        let last = image.stand(s)?;
+        let points = s.model().body(NAME)?.checkpoints().positions();
+        let want = greedy(s, last, AFTER)?;
+        let carried = seq_save(s.model_mut())?.points();
+        let mut ok = points == [from - 1, from, end] && carried == [from - 1, end];
+        println!(
+            "{CLAUSE}: a call from {from} to {end} leaves the points {points:?}, of which a state saved \
+             {AFTER} steps on carries {carried:?} {}",
+            verdict(ok)
+        );
+        for at in [end, from] {
+            if let Err(e) = s.cut(at) {
+                println!("{CLAUSE}: no cut to {at}: {e} {}", verdict(false));
+                ok = false;
+                continue;
+            }
+            let again = if at == end { last } else { image.read(s)? };
+            let got = greedy(s, again, AFTER)?;
+            let left = differs(&got.stores, &want.stores);
+            let off = row_off((&got.ids, &got.logits), (&want.ids, &want.logits));
+            let good = left.is_empty() && off.is_none();
+            ok &= good;
+            println!(
+                "{CLAUSE}: cut back to {at}, {AFTER} steps that part at {off:?}, stores that part [{}] {}",
+                left.join(", "),
+                verdict(good)
+            );
+        }
+        Ok(ok)
+    }
+
+    /// Clause `a_state_partly_on_the_host`, `other` the prompt that takes the stores between.
+    fn a_state_partly_on_the_host(ids: &[u32], other: &Case) -> Result<bool, GateError> {
+        const CLAUSE: &str = "a_state_partly_on_the_host";
+        let prompt: Vec<u32> = ids.iter().copied().cycle().take(WRAPPED.1).collect();
+        let (head, tail) = prompt.split_at(CARD_IDS);
+        let open = |gpu: Gpu, kv: KvBackings| -> Result<S, GateError> {
+            let file = open_split(Arch::Hy4, RECIPE)?;
+            let mut m = Body::open_rooms(gpu, file, usize::try_from(CTX)?, kv)?;
+            m.set_mode(StepMode::Graph);
+            Ok(Session::from_model(m, u32::try_from(CTX)?))
+        };
+        let close = |s: &mut S| -> Result<u32, GateError> {
+            s.prompt_call(tail, CallEnd::Close)?
+                .ok_or_else(|| "the prompt call left no argmax".into())
+        };
+        let mapped = |s: &S| -> Result<_, GateError> { Ok(s.model().body(NAME)?.room_mapped()) };
+
+        let gpu = Gpu::new()?;
+        if gpu.opened_free().is_none() {
+            println!("{CLAUSE}: skipped, the card and the host are one memory here");
+            return Ok(true);
+        }
+        let mut s = open(gpu, KvBackings::CARD)?;
+        // The free bytes are read once what a load dropped is given back.
+        s.model().gpu().settle_frees()?;
+        let free = s.model().gpu().mem_info()?.0;
+        s.prompt_call(head, CallEnd::Unread)?;
+        let last = close(&mut s)?;
+        let card = saved_bytes(&mut s)?;
+        let want = greedy(&mut s, last, AFTER)?;
+        drop(s);
+
+        let margin = free.checked_sub(CARD_LEFT).ok_or_else(|| {
+            format!("{CLAUSE}: {free} B of the card free beside the model, {CARD_LEFT} asked")
+        })?;
+        let keep = CardKeep {
+            margin: margin as u64,
+            ..CardKeep::default()
+        };
+        let gpu = Gpu::new()?;
+        gpu.settle_frees()?;
+        let mut s = open(
+            gpu,
+            KvBackings {
+                word: KvHost::Spill,
+                keep,
+            },
+        )?;
+        s.prompt_call(head, CallEnd::Unread)?;
+        let first = mapped(&s)?;
+        // The card's free bytes brought under the margin, by half of what they stood over it: every page from
+        // here on is the host's.
+        let gpu = s.model().gpu();
+        gpu.settle_frees()?;
+        let over = gpu.mem_info()?.0.saturating_sub(margin) + CARD_LEFT / 2;
+        let filled = DeviceBuffer::<u32>::zeroed(gpu.stream(), over / size_of::<u32>())?;
+        let same = close(&mut s)? == last;
+        let split = mapped(&s)?;
+        let state = saved(&mut s)?;
+        let mut ok = first.0 > 0
+            && first.1 == 0
+            && split.0 == first.0
+            && split.1 > 0
+            && same
+            && state.bytes == card;
+        println!(
+            "{CLAUSE}: (card, host) bytes of the cache rooms {first:?} at {CARD_IDS} positions and {split:?} at \
+             {}, the card {free} B free beside the model and kept {margin}; the argmax the card load's {same}, \
+             the saved {} B the card load's {} {}",
+            prompt.len(),
+            state.bytes.len(),
+            state.bytes == card,
+            verdict(ok)
+        );
+        ok &= comes_back(&mut s, CLAUSE, &state, other, (last, &want))?;
+        let again = mapped(&s)?;
+        drop(filled);
+        s.model().gpu().settle_frees()?;
+        another(&mut s, other)?;
+        seq_resume(s.model_mut(), &state.held)?;
+        let home = mapped(&s)?;
+        ok &= goes_on(
+            &mut s,
+            (CLAUSE, "held, the card free"),
+            &state,
+            (last, &want),
+        )?;
+        let sides = again == split && home == (split.0 + split.1, 0);
+        println!(
+            "{CLAUSE}: put back onto {again:?}, and onto {home:?} once the card was free {}",
+            verdict(sides)
+        );
+        Ok(ok && sides)
+    }
+
+    /// Clause `a_foreign_state_is_refused`: `foreign` the bytes of a load of [`CTX`] positions, `s` one of
+    /// [`CARD_CTX`].
+    fn a_foreign_state_is_refused(s: &mut S, c: &Case, foreign: &[u8]) -> Result<bool, GateError> {
+        const CLAUSE: &str = "a_foreign_state_is_refused";
+        stand(s, &c.prompt)?;
+        let own = saved_bytes(s)?;
+        let (_, short) = own.split_last().ok_or("a state of no byte")?;
+        let stood = stores(s)?;
+        let mut ok = true;
+        for (what, bytes, says) in [
+            (
+                "another load's",
+                foreign,
+                format!("at {CTX} positions put back on"),
+            ),
+            (
+                "its own, one byte short",
+                short,
+                "a short stream".to_owned(),
+            ),
+        ] {
+            let (mut to_read, mut to_put) = (bytes, bytes);
+            let read = seq_take(s.model_mut(), &mut Take::new(&mut to_read)).err();
+            let left = differs(&stores(s)?, &stood);
+            let put = seq_restore(s.model_mut(), &mut Take::new(&mut to_put)).err();
+            let at = s.model().pos();
+            // A header is refused before the reset, a stream that ends inside the arrays after it.
+            let stands = if what == "another load's" {
+                stood.pos
+            } else {
+                0
+            };
+            let named = [&read, &put]
+                .iter()
+                .all(|e| e.as_ref().is_some_and(|e| e.to_string().contains(&says)));
+            let good = named && left.is_empty() && at == stands;
+            ok &= good;
+            println!(
+                "{CLAUSE}: {what}: read {read:?}, stores that part [{}]; put back {put:?}, then at {at} {}",
+                left.join(", "),
+                verdict(good)
+            );
+        }
+        let first = stand(s, &c.prompt)?;
+        let good = first == c.rows[0];
+        println!(
+            "{CLAUSE}: the prompt after them gives its id {}",
+            verdict(good)
+        );
+        Ok(ok && good)
+    }
+
     /// Clause `a_swap_keeps_the_waiting_verify` over two slots, the cases' prompts one each.
     fn a_swap_keeps_the_waiting_verify(
         s: &mut S,
@@ -897,14 +1422,7 @@ mod gate {
     /// Clause `a_block_after_an_image`.
     fn a_block_after_an_image(s: &mut S, c: &Case, layers: &[usize]) -> Result<bool, GateError> {
         const CLAUSE: &str = "a_block_after_an_image";
-        let w = s.model().body(NAME)?.hidden();
-        // Rows of no token's: values within a fiftieth, as bf16.
-        let rows: Vec<u16> = (0..IMAGE_AT.len() * w)
-            .map(|k| {
-                let unit = (k * 2_654_435_761 % 2_001) as f32 / 1_000.0 - 1.0;
-                ((unit / 50.0).to_bits() >> 16) as u16
-            })
-            .collect();
+        let rows = given_rows(IMAGE_AT.len(), s.model().body(NAME)?.hidden());
         let stand = |s: &mut S| -> Result<(), GateError> {
             s.reset()?;
             let span = MediaSpan {
@@ -1091,6 +1609,20 @@ mod gate {
         let inside = cases(&mut s, &ids, &[("open pool", cs[0].prompt.len() + 2)])?;
         ok &= a_cut_after_windows(&mut s, &inside[0])?;
         ok &= a_waiting_verify_is_dropped(&mut s, &cs[0])?;
+        let wrapped = cases(&mut s, &ids, &[WRAPPED])?;
+        for (c, other) in [
+            (&cs[0], &cs[2]),
+            (&cs[1], &cs[2]),
+            (&cs[2], &cs[0]),
+            (&wrapped[0], &cs[2]),
+        ] {
+            ok &= a_state_put_back_is_the_sequence(&mut s, &inputs.hp, (c, other))?;
+        }
+        ok &= a_branch_goes_back_to_a_message(&mut s, &ids, &cs[0])?;
+        ok &= a_state_with_an_image_is_the_sequence(&mut s, (&cs[0], &cs[2]))?;
+        ok &= an_image_call_leaves_its_ends(&mut s, &cs[0])?;
+        stand(&mut s, &cs[0].prompt)?;
+        let foreign = saved_bytes(&mut s)?;
         ok &= lookup_is_undrafted(&mut s, &cs[0])?;
         s.reset()?;
         s.model_mut().set_mode(StepMode::Eager);
@@ -1159,7 +1691,9 @@ mod gate {
         let tag = "whole_card_verify_is_steps";
         ok &= verify_is_steps(&mut s, &cs, &[2, MAX_ROWS], tag)?;
         ok &= commit_takes_back(&mut s, &cs, &[MAX_ROWS], tag)?;
+        ok &= a_foreign_state_is_refused(&mut s, &cs[0], &foreign)?;
         drop(s);
+        ok &= a_state_partly_on_the_host(&ids, &cs[0])?;
 
         let text = (&read.hp, ids.as_slice());
         let placed = (open((&plan, &inputs), Residency::Off, &[])?, "placed");
@@ -1178,8 +1712,10 @@ mod gate {
              in every row and every store, on the placed load and the whole-card one, on each with \
              the second stream too; a commit of \
              every accepted count leaves the undrafted run's stores and next {AFTER} steps, over a \
-             page's end, up to the context's end, before a cut and across a slot swap; the \
-             take-back of the window ring, of the open pool and of the engram history is each seen \
+             page's end, up to the context's end, before a cut and across a slot swap; a saved \
+             sequence put back goes on as the one nobody saved, with an image's rows and with pages on \
+             the host too, and another load's is refused; an image's call leaves a point at each of its \
+             ends; the take-back of the window ring, of the open pool and of the engram history is each seen \
              when left out; the lookup drafts the undrafted ids; the draft's tap holds the step's \
              lists and hidden rows"
         );

@@ -38,6 +38,7 @@
 
 use bloomery_gpu::card_leg::{DownOut, LegStacks};
 use bloomery_gpu::card_slots::CardAcc;
+use bloomery_gpu::checkpoint::Marked;
 use bloomery_gpu::gemm::{GEMM_SLOT_CAP, GemmRoute, RouteSet};
 use bloomery_gpu::hc_ident::{HC, HeadArgs, MIX};
 use bloomery_gpu::head::Head;
@@ -1350,8 +1351,10 @@ impl MediaBody for crate::body::Body {
         })
     }
 
-    /// Refused by name before anything runs: a call of no id, a span the call does not hold
-    /// whole, spans out of order, a load without the pass ([`placed_call`]).
+    /// The call takes a checkpoint at its start and one at its end, as a text prompt's does
+    /// ([`Marked`]), and none inside it: its walks are one [`placed_call`] under the residency pass
+    /// its caller opened. Refused by name before any walk: a call of no id, a span the call does not
+    /// hold whole, spans out of order, a load without the pass.
     fn prefill_media(
         m: &mut GpuModel<Self>,
         ids: &[u32],
@@ -1362,11 +1365,29 @@ impl MediaBody for crate::body::Body {
             return Err(GpuError::shape(MEDIA, "a media prompt of no ids"));
         }
         check_spans(MEDIA, spans, ids.len(), n_embd)?;
-        let rows = CallRows::new(m.pos(), n_embd, spans.iter().map(|s| (&s.at, s.rows)))
+        let from = m.pos();
+        let rows = CallRows::new(from, n_embd, spans.iter().map(|s| (&s.at, s.rows)))
             .map_err(|r| GpuError::shape(MEDIA, r.to_string()))?;
-        placed_call(m, ids, Some(&rows), MEDIA)?
-            .ok_or_else(|| GpuError::shape(MEDIA, "a media prompt pass that read no token"))
+        let (_, _, body) = m.body_parts(MEDIA)?;
+        // The message starts told are the last text call's: this call takes no point at one.
+        body.turns.clear();
+        Marked::call(body, from);
+        point(m)?;
+        let token = placed_call(m, ids, Some(&rows), MEDIA)?
+            .ok_or_else(|| GpuError::shape(MEDIA, "a media prompt pass that read no token"))?;
+        point(m)?;
+        Ok(token)
     }
+}
+
+/// A checkpoint where `m` stands; nothing at position 0 or where one stands.
+fn point(m: &mut GpuModel<crate::body::Body>) -> Result<(), GpuError> {
+    let pos = m.pos();
+    if pos == 0 {
+        return Ok(());
+    }
+    let (gpu, _, body) = m.body_parts(MEDIA)?;
+    body.checkpoint(gpu, pos).map(drop)
 }
 
 /// The media call's name in its refusals.
