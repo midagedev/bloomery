@@ -32,9 +32,10 @@ does not do what you expected.
 
 **When it is ready.** The server binds `127.0.0.1:8080` (`--host`, `--port`; `--port 0` takes a free port) before it
 downloads or loads anything. Until the model is loaded, every request answers 503 `loading` with the phase (`fetch`,
-`plan` or `load`). `GET /health` answers 200 once the server takes requests. The first start on a card also compiles
-the GPU code for it once, which takes tens of seconds; the GB10 archive carries that code compiled already. The
-load's `bytes_done` of `bytes_total` counts both what goes onto the cards and what the host tier reads into memory.
+`plan` or `load`), except this machine's `POST /shutdown`, which ends the start. `GET /health` answers 200 once the
+server takes requests. The first start on a card also compiles the GPU code for it once, which takes tens of seconds;
+the GB10 archive carries that code compiled already. The load's `bytes_done` of `bytes_total` counts both what goes
+onto the cards and what the host tier reads into memory.
 The `ready` event's `host_resident_pct` is how much of the host tier's share of the model the page cache held once the
 cards were loaded, in whole percent: under 100, the machine does not hold it all and the first decode reads the rest
 from disk. It is `null` with no host tier, and where the server cannot tell (a model file it neither owns nor may
@@ -1113,7 +1114,8 @@ whose config has no such block states no `quant`, and the server prints one line
 *Gates.* `save`, `load` and `delete` take the gates `POST /cache/clear` takes, in its order, from one function: the key
 check (401), the key's scope (`admin`, else 403), a request from a web page (a foreign `Origin`, with no API key) is a 403
 `cross_origin_write`, and with no API key a peer that is not loopback is a 403 `permission_error`; their preflights are
-refused as the clear's is. `GET /cache/files` needs `read` scope.
+refused as the clear's is. `GET /cache/files` needs `read` scope, and with no API key a web page's request for it is a 403
+`cross_origin_read` (below).
 
 *What a request sees.* A save of a slot reserves that one slot: the slot must be idle with no request waiting for it, else
 a 503 `unavailable_error` at once, naming what holds it, with `Retry-After`, as the `/slots` actions answer. A save of
@@ -1325,8 +1327,24 @@ change it, so this keeps a page the operator happens to have open from emptying 
 machine. A request with no `Origin` (curl, an SDK, any client that is not a browser) is not read, so clients of `/slots`
 on a network work as before, and the loopback-peer rule above stays on `/cache/clear` alone. The `OPTIONS` preflight of
 these routes answers a non-local origin without `Access-Control-Allow-Origin`, so the browser sends nothing. With keys
-the key's scope decides and `Origin` is not read. This is a guard against a page, not authentication: a page whose own
-name resolves to the server (DNS rebinding) sends its name as both `Origin` and `Host` and passes it. A key stops that.
+the key's scope decides and `Origin` is not read. This is a guard against a page, not authentication: a page whose
+own name resolves to the server (DNS rebinding) carries that name as both `Origin` and `Host`. With no key, a server
+bound to a loopback address refuses that `Host` on these routes too (403, `foreign_host`, by the rule below); one bound
+wider takes it, and a key stops that.
+
+**A browser page cannot read what the server holds.** Every answer allows any web page to read it, so that a chat page
+can use the server, except here: with no API key, a `GET` of `/slots` (each slot's rendered prompt), `/slots/N`,
+`/props` (the engine's settings, the model's path), `/metrics`, `/cache` or `/cache/files` that carries a foreign
+`Origin`, by the same rule, is refused with a 403 (`cross_origin_read`) that no page can read, and so is its `OPTIONS`
+preflight. A page this server's own address serves, a local page and a client that sends no `Origin` are answered as
+before, and with keys the key's scope decides. A server bound to a loopback address (the default) answers these reads
+under a name no public DNS answers for: a `Host` that is not an IP address, `localhost` or a name under `.localhost` or
+`.docker.internal` (any port) is a 403 (`foreign_host`), and a request with no `Host` is answered. A reverse proxy that forwards the name it was
+asked by needs one of three for them: a key (`--api-key`), a `Host` of `127.0.0.1` set at the proxy, or another address
+to bind (`--host`, which opens the port to that network). These answers are `Cache-Control: no-store`, so that a page
+cannot read one from the browser's cache. Open to every page are `/health`, the model list (names and context, no path)
+and a stored response (`GET /v1/responses/{id}`), which a page can only ask for by an id it was given: an id is 128 bits
+from the operating system's random source, and no route lists the ids.
 
 `POST /slots/N?action=erase` is llama-server's and stays so: it drops the slot's sequence and does not touch the prompt
 cache. Its answer says so: `"prompt_cache": {"touched": false, "entries": 1, "bytes": 56}` is what the cache still
@@ -1614,14 +1632,22 @@ For 8-bit projection rows and the attention a decode step runs, set `BLOOMERY_PR
 ### 8.1 API keys and binding
 
 The server binds `127.0.0.1` by default. `--host 0.0.0.0` without a key serves anyone who can reach the port. With no
-key, the routes that change state also refuse a request that carries a foreign browser `Origin` (section 6).
+key, the routes that change state and the ones that show it (`/slots`, `/props`, `/metrics`, `/cache`) also refuse a
+request that carries a foreign browser `Origin` (section 6).
 
 `--api-key` takes a comma-separated list (a quoted item may hold commas), and `--api-key-file` a file of one key a
 line (`#` lines are comments; blank lines are skipped; a key holds no whitespace). Both add to one set, read once at
 start, so a pipe such as `/dev/stdin` works and a later edit takes a restart. A client sends `Authorization: Bearer
 <key>` or `X-Api-Key: <key>`. `/health`, `/v1/health` and `OPTIONS` stay public; every other route answers
 llama-server's 401 (`Invalid API Key`) without a valid key. The check runs on the headers before `100 Continue`, and a
-denied request's connection closes without its body being read. A flag that names no key refuses to start.
+denied request's connection closes without its body being read. The time a key's comparison takes does not say how much
+of it is right. A flag that names no key refuses to start.
+
+The server holds at most 64 connections, so what a peer can hold one with is bounded. A connection that sends nothing of
+a next request for 5 s is closed. A request's head (at most 8 blank lines before it, then the request line and the
+headers) has 30 s in all from its first byte, however slowly it comes, and so have the trailers of a chunked body (at
+most 100), or the request is a 408 and its connection closes. A body has no limit in all: once the key has passed, each
+read of it may wait 600 s.
 
 A key file line can narrow its key with fields after it, separated by whitespace
 (`sk-app scope=inference inflight=2 rate=30/m burst=5`). A key with none reaches every route unlimited.
@@ -2246,7 +2272,9 @@ maximum absolute difference; the tool applies no acceptance band. The gates are 
   sends `store: false`: `GET /v1/responses/{id}` reads it, `DELETE` drops it, and `previous_response_id` continues its
   conversation (its input and output, not its `instructions`). An unknown, unstored, or deleted `previous_response_id`
   answers HTTP 400 with OpenAI's Responses error object (`error.code = "previous_response_not_found"`,
-  `error.type = "invalid_request_error"`, `error.param = "previous_response_id"`). `background: true` answers `queued`
+  `error.type = "invalid_request_error"`, `error.param = "previous_response_id"`). With API keys a stored response
+  belongs to the key that made it: to a request of another key its id is an unknown one, for `GET`, `DELETE`, the cancel
+  and `previous_response_id`, so clients that share an id share a key. `background: true` answers `queued`
   at once; poll `GET`,
   or end it with `POST /v1/responses/{id}/cancel`. The server keeps at most 1,024 responses and 256 MiB of JSON text,
   oldest finished first out, and loses them all when it stops. A background request gets 503 with `Retry-After` while
@@ -2370,7 +2398,8 @@ A request field is read, refused or ignored.
   so a message that spells `<|im_start|>` writes a turn marker. This server keeps what a client sends as text: a
   special-token spelling in a user, system or tool message, a role or name, a tool call's name or arguments, a tool's
   description or schema, or a `chat_template_kwargs` value tokenizes as its characters, while the tokens the template
-  writes stay tokens. An assistant message's content and reasoning keep the special ids the model printed. The marking
+  writes stay tokens. An assistant message's content and reasoning keep the special ids the model printed, except the
+  tags of the template's tool-call markup, which are text there: a call comes back in `tool_calls`. The marking
   is in `crates/serve/src/guard.rs`; a template that slices a marked text through its mark is a 400 naming it. Not
   covered: a template that builds a spelling from its own pieces around a client string. A `/completion` prompt is
   the client's own tokenization and still parses special tokens.
@@ -2405,9 +2434,11 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
   released as it arrives up to a tail that could still become a closing tag; a number or JSON value when it is
   complete. Markup that stops being a call after its name went out ends the stream with an error event naming the
   call. `/v1/messages` and `/v1/responses` streams send a call when it closes.
-- **Markup tokens.** A think tag or a Qwen3-Coder, Hermes, GLM or Solar call tag held as one special token is markup
-  only where the model generated that token. The same characters in ordinary tokens stay reasoning or content. A call
-  opened by a special token needs a special closing token too. A Hermes `<tool_call>` opener at the end of output is an
+- **Markup tokens.** A think tag or a call's own tag held as one special token is markup only where the model
+  generated that token: the tags around a call in Qwen3-Coder's, Hermes', GLM's, Ling's, Solar's, Hy4's, ERNIE 5.5's
+  and Amazon Ergo's markup, Mistral's `[TOOL_CALLS]` and `[ARGS]`, and the message and block tags of Muse Spark and
+  Inkling 2. The same characters in ordinary tokens stay reasoning or content. DSML's tags, and any tag the vocabulary
+  splits, are read by their text. A call opened by a special token needs a special closing token too. A Hermes `<tool_call>` opener at the end of output is an
   unterminated call. `bash tools/ref/serve-control-markers.sh URL OUTPUT_DIR` saves reproductions of these cases
   against a running server.
 - **Watched calls.** Under `tool_choice` `"auto"` (or none) with tools, the reply is free until the model writes its

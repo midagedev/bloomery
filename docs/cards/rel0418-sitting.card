@@ -1,0 +1,13 @@
+# 0.4.18's release sitting on the shipped sm_120a archive's bloomery-serve, nothing set: Hy4.1-flash's rows, whose prompt from 2,077 ids now streams whole layers, and the models whose shared code moved
+# (Qwen4 both files, Ling 3.3, V4.1-Flash-1214). One RTX 5090 32 GB, D = 512 and 4096 (16384 on Hy4.1, Ling and V4.1), two rounds, the first-request checks with toktape's tapes. The files are read into
+# memory before their cell. A core row more than 3 % under its README row is read before the tag. The other README rows keep their older release's values with its number.
+kind: baseline
+question: does the 0.4.18 archive, started with nothing set, read Hy4.1-flash's 4,096-id prompt by whole layers, about twice 0.4.17's rate?
+term: pp tok/s @ 4096 ids, bloomery-serve at the serving defaults, RTX 5090 32 GB
+unit: tok/s
+predict: 1000..1410
+condition: one lease, the 5090 alone, tools/release/sitting.sh --binary portable on the 0.4.18 sm_120a archive, two rounds, no compiler on the host
+reason: hy4bulk-pp.card derives 2.9 to 4.1 s for a fresh server's first request; a diagnostic run read 1,236
+decide-in: the README takes Hy4.1's prompt from this sitting and keeps the others
+decide-below: under 1,000: the load line must say bulk_prompt=on; then the row's page faults
+decide-above: over 1,410: read the prompt's length
