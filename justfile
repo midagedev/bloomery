@@ -69,7 +69,7 @@ fmt-check:
 mac-check:
     ./tools/mac-check.sh check
 
-# lint의 `^warning:` 수를 AGENTS.md의 기준값과 비교한다. 넘으면 빨강.
+# lint의 `^warning:` 수를 tools/lint-ratchet.txt의 기준값과 비교한다. 넘으면 빨강.
 mac-lint:
     ./tools/mac-check.sh lint
 
@@ -77,7 +77,7 @@ mac-lint:
 mac-fmt-check:
     ./tools/mac-check.sh fmt-check
 
-# 순수 크레이트(tools/recipes.py pure-crates가 크레이트 그래프와 소스로 고른 것)의 `cargo test -p`를 맥에서 네이티브로 돈다.
+# 순수 크레이트(tools/verify.py pure-crates가 크레이트 그래프와 소스로 고른 것)의 `cargo test -p`를 맥에서 네이티브로 돈다.
 # 개발 루프의 증거이고, 착륙의 증거는 박스의 기록이다.
 mac-test:
     ./tools/mac-check.sh test
@@ -3102,6 +3102,13 @@ gate BASE='origin/main':
 # run (a `self` or missing fixture row, a real-only.sh recipe).
 smoke:
     BLOOMERY_TIER=fixture just gate-gpu-qwen35moe-e2e
+
+# Every `weekly-*` recipe, one after another in this file's order (tools/weekly.py): the gates too long for a change's own run,
+# most of them on a model's real file. A red one stops nothing; each exit code and wall is printed, and the exit is 1 when any
+# was not 0. weekly-gpu-ds41-lost and weekly-gpu-glm5next-media-serve each have a command for two cards (BLOOMERY_CARD=both),
+# which tools/box.sh refuses on a machine with one card, so there this recipe ends red and names them.
+weekly:
+    python3 tools/weekly.py
 
 # B0b V4.1 인벤토리: 분할 GGUF의 헤더만 읽어 텐서 표를 뽑는다(임대 불필요, 텐서 바이트 미접촉).
 # 표는 박스의 /tmp에 쓰고 scp로 회수한다 — 박스 작업 트리에 쓰면 다음 box.sh의 rsync --delete가 지운다.

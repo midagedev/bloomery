@@ -15,7 +15,7 @@ The review reads these first. A box left unticked needs one line of why.
       (tensor shapes, the attention kind, the quant). A common owner gained no per-model branch, flag or trait method.
 - [ ] **Dead code is gone.** Nothing I made unused is left behind (functions, flags, gate clauses, docs).
 - [ ] **No silent failure.** Undefined input is a named error or panic, never a defined-looking output.
-- [ ] **Comments state what is true now.** No dates, issue numbers or how a bug was found (`tools/check-comments.sh`).
+- [ ] **Comments state what is true now.** No dates, issue numbers or how a bug was found.
 - [ ] **No relaxed gate.** No band, tolerance or lint moved to make a check pass; a re-pin carries `PIN(YYYY-MM-DD):`
       and its reason.
 - [ ] `cargo fmt` and `cargo clippy` are clean on what I touched; the lint count did not go up.

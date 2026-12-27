@@ -5,14 +5,14 @@ on a Linux machine with no card and on a Linux machine with an NVIDIA card, what
 into the pull request. How a pull request is then verified and merged is in `CONTRIBUTING.md`, "How a pull request is
 verified and merged"; what a number from your own card must carry is in its "Rules", "Numbers carry their conditions".
 
-One line per machine. On any OS, `just contrib-check --tier t0`. On a Mac, also `just mac-static`, once its environment
-file exists. On x86_64 or aarch64 Linux, with or without a card, `just contrib-check --tier t1`. On Linux with an NVIDIA
+One line per machine. On any OS, `just contrib-check --tier t0`. On a Mac, `just mac-static` runs almost the same steps
+(section 1). On x86_64 or aarch64 Linux, with or without a card, `just contrib-check --tier t1`. On Linux with an NVIDIA
 card, also the gates themselves in local mode: `BLOOMERY_BOX_LOCAL=1 BLOOMERY_TIER=fixture just gate-<x>`. A Mac never
 runs a gate. Without `BLOOMERY_BOX_LOCAL=1`, a `just gate-*` recipe sends its command over ssh to the maintainers'
 workstation (the box), which a contributor cannot reach.
 
-Two pieces are not built yet: T2, one command that runs your gate list on your card, and the command that prints that
-list. Section 3 gives the steps to use until then, and section 6 lists everything that is still only designed.
+Two pieces are not built: T2, one command that runs your gate list on your card, and a command that prints that list.
+Section 3 says how to pick the gates by hand, and section 6 lists everything that is still only designed.
 
 Words this page uses. A *gate* is a `just gate-*` recipe that checks the code against a reference, most of them on a
 card. The *real tier* runs a gate on the model's real file; the *fixture tier* (`BLOOMERY_TIER=fixture`) runs it on the
@@ -27,62 +27,41 @@ runs of the same binary scatter on one machine. *DSpark* is V4.1's draft model f
 
 | Machine | Command | A green result shows | Needs |
 |---|---|---|---|
-| Any OS, a Mac included | `just contrib-check --tier t0` | formatting, the pure crates' tests, the Python tool self-tests and every `tools/check-*.sh` pass | the pinned toolchain through rustup, `python3` 3.11 or later with numpy and PIL, `just` (section 2) |
-| Mac | `just mac-static [BASE]` | formatting, clippy and the build shapes `BASE`'s change touches check as x86_64 Linux, and every check script passes; no test or gate runs | the environment file the header of `tools/mac-check.sh` describes (section 2) |
-| x86_64 or aarch64 Linux, with or without a card | `just contrib-check --tier t1` | T0, then the tests of every crate that reaches no card | the CUDA headers, libclang, numpy and PIL (section 2) |
+| Any OS, a Mac included | `just contrib-check --tier t0` | formatting, `tools/check-recipes.sh`, the support table against the code, four tool self-tests and the pure crates' tests pass | the pinned toolchain through rustup, `python3` 3.11 or later (section 2) |
+| Mac | `just mac-static [BASE]` | formatting, `tools/check-recipes.sh`, the support table, three tool self-tests and the tests of the pure crates `BASE`'s change touches pass; no clippy and no gate runs | the pinned toolchain; `just mac-check` and `just mac-lint`, the x86_64 Linux check and lint, also need the environment file the header of `tools/mac-check.sh` describes (section 2) |
+| x86_64 or aarch64 Linux, with or without a card | `just contrib-check --tier t1` | T0, then the tests of the four host crates | as T0 (section 2) |
 | Linux with an NVIDIA card | `BLOOMERY_BOX_LOCAL=1 BLOOMERY_TIER=fixture just gate-<x>`, for each gate of your list | that gate passes on your card at the fixture tier | an environment file, the fixtures and the reference sets (sections 3 and 4) |
-| Any machine with the `claude` CLI logged in | `just pre-review` before each push of a pull request branch | Shingler's reviewer, on your committed HEAD with the pull request review's own instructions, finds no must-fix (exit 0) and prints one pull-request body line with the full HEAD sha; exit 1 lists must-fix items; a base behind origin/main is refused by name (64) | `git`, `gh` for an incremental review of an open pull request and the slag ledger, `cargo` (`post.py device` runs `recipes.py pure-crates`), a Claude login |
 
-Paste what each command printed into the pull request: for `contrib-check`, its header block, its unit lines and its
-`DONE` line; for a gate, its summary lines and its exit code. Name the machine as `CONTRIBUTING.md` asks ("Pull requests
-for your own hardware"). CI runs `just contrib-check --tier t0` and the clippy ratchet lint on every pull request
-(`.github/workflows/pr.yml`).
+Paste what each command printed into the pull request: for `contrib-check`, its step lines and its `DONE` line; for a
+gate, its summary lines and its exit code. Name the machine as `CONTRIBUTING.md` asks ("Numbers carry their
+conditions"). On every pull request CI runs T0, with the tests of the changed pure crates only, and the clippy job below
+(`.github/workflows/pr.yml`). T0 is two jobs there, `pure tests` and `fmt and script checks`; the check a merge needs,
+`contrib-check t0`, is green only when both are. No command runs the pull request review on your machine: Shingler
+reviews the pull request itself (`.github/review/README.md`).
 
-**The pull-request lint.** CI lints the whole workspace with clippy against the ratchet: the `lint` job runs
-`tools/mac-check.sh lint` on x86_64 Linux, which runs the `lint` recipe's own command and ends red when its `^warning:`
-count is above the one number in `tools/lint-ratchet.txt` (the job's log names the count and the ratchet on one line).
-The same lint runs locally: `just mac-lint` on a Mac, and on x86_64 Linux `CUDA_TOOLKIT_PATH=<the headers>
-LIBCLANG_PATH=/usr/lib/llvm-18/lib tools/mac-check.sh lint`, with the CUDA 13.3 headers and libclang this section lists
-(`tools/nightly/fetch-cuda-headers.sh <dir>` fetches the headers from the pinned `.deb` files). When the count is over
-the ratchet, fix the warnings: the ratchet is never raised to make a lint pass (AGENTS.md, "Never relax a gate or a
-lint"); a count below it can bring the number down.
+**The pull-request lint.** The `lint` job runs clippy on the crates the change touches, and on every pure crate as well
+when the root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` or `.cargo/config.toml` changed;
+`python3 tools/verify.py changed <base> --clippy-scope` prints that list. It lints a device crate's library only, every
+other crate's library and binaries, and not the Metal crate, which is empty on Linux. It is red on a compile error or on
+a lint the root `Cargo.toml` denies, and it counts no warnings.
 
-`just pre-review` (`tools/review/local.py`) runs only the reviewer by default, in at most 10 minutes; `--full` adds the
-validator as the pull request review runs it. Nothing is posted, and the pull request's own review stays the review of
-record. Its output stays in `~/.cache/bloomery/pre-review/<branch>-<sha8>/`. Do not push while that review is running:
-a push starts it again. Before the reviewer, a branch that touches `tools/`, the justfile, `.cargo/` or `crates/` runs
-`tools/check-levers.sh` (text only, about 10 s; `PRE_CHECKS` in `local.py` lists such checks): red ends the run 1 with its
-output, before the reviewer's cost.
+The warning count is a command you run: `just mac-lint` on a Mac, and on x86_64 Linux `CUDA_TOOLKIT_PATH=<the headers>
+LIBCLANG_PATH=/usr/lib/llvm-18/lib tools/mac-check.sh lint`, with libclang 18 and the CUDA 13.3 headers
+(`tools/nightly/fetch-cuda-headers.sh <dir>` fetches them from the pinned `.deb` files). Both run the `lint` recipe's own
+command over the whole workspace and end red when its `^warning:` count is above the one number in
+`tools/lint-ratchet.txt`. When it is, fix the warnings: the number is never raised to make a lint pass
+(`CONTRIBUTING.md`, "The gates are the contract"); a count below it can bring the number down.
 
 ## 2. `just contrib-check` (T0 and T1)
 
-`just contrib-check [--tier t0|t1] [--only REGEX]` runs one script, `tools/contrib-check.sh`. The default tier is T1 on
-x86_64 Linux and T0 everywhere else, aarch64 Linux included, where `--tier t1` runs T1. `--tier t1` on any other host is
-a named exit 64, and `--tier t2` prints `T2 is not built yet` and exits 64. `--only REGEX` runs just the units whose name
-matches, for example a red unit again. The script reads every list from its owner and copies none: the pure crates from
-`python3 tools/recipes.py pure-crates`, the Python self-tests from the `selftests=(` array of `tools/check-recipes.sh`,
-and the host units from `python3 tools/recipes.py host-nightly`.
-
-`python3 tools/recipes-key-test.py --self-test` checks the public key/ledger CLI in isolated, offline Cargo
-workspaces. Called-source edits must invalidate a recorded green result even when size and mtime stay unchanged.
-Absolute paths and raw identifiers retain conservative owner/dependency bounds when structural resolution is
-uncertain; Cargo-selected roots and declared Rust modules are source regardless of their filename suffix.
-The persistent structural cache must preserve these inputs across fresh processes. It keeps the reach's per-file parses
-by content (the file's bytes, cfg(test) and the analysis code) under `~/.cache/bloomery/reach-facts`, so every checkout with
-the same bytes shares an entry and an edit re-parses only the files it touched; the directory is held to 1 GiB, least
-recently used first (`python3 tools/bloomery/reach_cache.py stats` or `prune`), and a damaged entry is named on stderr and
-recomputed.
-Repeated input validation reuses stable source hashes within the process. Rewrites with the same size and
-modification time still invalidate their consumers; recently modified files are hashed again.
-The selected profiles of every box call remain inputs, including shell defaults and inherited model overrides.
-Changing a selected profile or called source invalidates its consumer; an unrelated private profile or source
-outside the retained input bound does not. Shared box inputs remain mandatory for every box command.
-The cache codec transfers scalar leaves without recursive dispatch; container reconstruction and strict field,
-index, source-provenance and input-stability validation remain unchanged. Rust comment scanning checks the
-leading delimiter before probing a comment opener, without changing literal handling or line positions.
-Parameterized source macros keep their owner's conservative compilation/dependency bound until argument
-substitution is understood. Explicit-directory enumeration and child-stat failures refuse the key rather than
-publish a digest of an incomplete file set.
+`just contrib-check [--tier t0|t1] [--base REF] [--only REGEX] [--skip REGEX]` runs one script,
+`tools/contrib-check.sh`. The default tier is T0 on every machine. `--base REF` tests only the pure crates changed since
+the merge base with `REF`, and those whose tests read a changed file outside their directory, such as `README.md`
+(`FILE_TO_PKG` in `tools/verify.py`); it tests all of them when a workspace-wide Cargo or toolchain file changed. A `REF`
+your clone does not have ends the run by name before any step. `just gate [BASE]` is T0 with `--base`, `origin/main`
+unless you name one. `--only REGEX` runs just the steps whose name matches, for example a red one again; `--skip REGEX`
+leaves out the steps whose name matches. The script takes the pure crates from `tools/verify.py`
+(`python3 tools/verify.py pure-crates` prints them, and why each other crate is not one).
 
 The mapped checkpoint reader is `bloomery-safetensors`; `gate-safetensors` owns its dtype, span and shard tests.
 `f32_values` also checks directly constructed `Raw` values: shape and dtype must account for the complete
@@ -90,51 +69,29 @@ byte span without overflow. A partial value or a mismatched span is `Error::Form
 Decision's optional `safetensors` feature loads a head through that reader without linking the hub crate.
 Check both feature configurations with `cargo tree --locked -p bloomery-decision -e normal`, adding
 `--features safetensors` for the loading path. Neither tree should contain `bloomery-hf`; the feature-on tree
-must contain `bloomery-safetensors`. A zero `recipes.py gaps` result alone does not establish this boundary.
+must contain `bloomery-safetensors`.
 
 | Tier | Where | Runs |
 |---|---|---|
-| T0 | any OS with the pinned toolchain (rustup, rustfmt) and `python3` 3.11 or later (`tools/recipes.py` reads `Cargo.lock` with `tomllib`) with numpy and PIL | `cargo fmt --all -- --check`; `cargo test -p <crate>` for each crate of `recipes.py pure-crates`; `python3 tools/recipes.py --self-test`; each Python tool self-test `check-recipes.sh` lists (some import numpy and PIL, which CI installs before T0); every `tools/check-*.sh`. Each check script reads the tree and runs no cargo and no box command, so none is left out |
-| T1 | x86_64 or aarch64 Linux, no card needed | T0, then every unit of `recipes.py host-nightly` that T0 did not already run under the same name, each `bash tools/gate.sh --release --locked -p <crate>`. Needs what `tools/nightly/install.sh` lists: the CUDA 13.3 headers under `CUDA_TOOLKIT_PATH`, libclang for bindgen, python3-numpy and python3-pil |
+| T0 | any OS with the pinned toolchain (rustup, rustfmt) and `python3` 3.11 or later (`tools/verify.py` reads the manifests with `tomllib`) | `fmt`: `cargo fmt --all -- --check`; `check-recipes`: `tools/check-recipes.sh`; `verify` and `weekly`: the self-tests of `tools/verify.py` and `tools/weekly.py`; `support`: `tools/support.py`'s check and self-test; `quality`: the self-test of `tools/quality.sh`; `pure-tests`: one `cargo test --no-fail-fast` over the pure crates |
+| T1 | x86_64 or aarch64 Linux, no card needed | T0, then `host-tests`: `cargo test --release` over `bloomery-model`, `bloomery-model-hf`, `bloomery-chain` and `bloomery-threads`. On another OS `--tier t1` runs T0 alone |
 
-T1 leaves out the six device crates (`python3 tools/recipes.py host-nightly --excluded` names them). A device crate is
-built only with `cargo oxide`, never with plain `cargo` (`AGENTS.md`, "Never"), and the gate recipes of section 3 build
-them that way.
+No other tool's self-test runs in either tier: when you change a tool that has one, run it yourself
+(`<tool> --self-test`). Neither tier builds a device crate (`python3 tools/verify.py host-nightly --excluded` names them
+and the Metal crate). A device crate is built only with `cargo oxide`, never with plain `cargo` (`AGENTS.md`, "Never"),
+and the gate recipes of section 3 build them that way. The nightly (`tools/nightly/run.sh`) runs the list
+`python3 tools/verify.py host-nightly` prints: formatting, `check-recipes`, and each pure and host crate's release tests
+as a unit of its own.
 
-`RUSTFLAGS`: on x86_64 Linux the script sets `-C target-cpu=native` for every cargo unit unless `RUSTFLAGS` is already
+`RUSTFLAGS`: on x86_64 Linux the script sets `-C target-cpu=native` for every cargo call unless `RUSTFLAGS` is already
 set, because a binary built for the repo's `znver3` may stop with an illegal instruction on another CPU (`docs/BUILD.md`,
 "The CPU flag"). On aarch64 it sets nothing: the repo's `.cargo/config.toml` already builds for the native CPU there. The
-nightly sets `x86-64-v3` for its own machine (`tools/nightly/run.sh:55`), and both callers share one unit runner,
-`tools/nightly/units.sh`.
+nightly sets `x86-64-v3` for its own machine (`tools/nightly/run.sh:55`).
 
-Output: a header (commit, host, CPU features, toolchain, `RUSTFLAGS`, bound, log directory), one line per unit,
-`<name> rc=<n> <seconds>s`, under a red one its failing tests or first red lines and its log path, then
-`DONE tier=… total=… red=… wall=…s`. Each unit's log is in `target/contrib-check/<time>.<unique>/<name>.log`. Every unit, in
-both tiers, runs under a bound of `CONTRIB_UNIT_BOUND` seconds (default 1200) through a monitor that keeps GNU `timeout`'s
-exit codes: `timeout`, or `gnutimeout` or `gtimeout` where `timeout` is uutils', or `tools/ref/stub-timeout.py` with
-neither (`bound_timeout` in `tools/gate-bound.sh`); the header names it. Exit: 0
-every unit green, 1 a unit red, 64 usage, 69 a prerequisite is missing (named, with how it is made), 70 a list the
-script reads is empty, `--only` matches no unit, or `git status` fails in the tree (whether it is clean is unknown, so
-no commit is named). `CONTRIB_INJECT_FAIL=1` adds one deliberately failing unit, so the red path can be shown to fail
-first.
-
-The CPU-feature line names its source: the first reported `flags`/`Features` set in Linux's `/proc/cpuinfo`,
-or the enabled `hw.optional` keys on macOS. Missing information is `unavailable`, not an empty feature set.
-This is host diagnostic evidence, not an ISA selector or a guarantee about every CPU in a heterogeneous host;
-it changes neither the build flags nor the CI cache policy.
-
-The flowcounts weekly reads its record parser and schema, routing data and statistical tools, not the hub reader.
-Use `python3 tools/recipes.py why tools/bloomery/hf.py --recipe weekly-gpu-ds41-flowcounts` to inspect that boundary.
-The script walk is conservative: a helper's prose must not turn the self-tests that use it into dependencies of
-the helper itself. The regression holds both the absent hub input and the retained executable inputs.
-Includes and repository-path literals on inner lines of a multiline Rust attribute are inputs too.
-The recipe self-test checks that changing either selects the compiling recipes; attribute contents
-must not bypass input discovery while the module/`cfg` scanner skips their syntax.
-
-The gate-batch self-test waits for stopped fixture lanes and their registered
-items to finish before a case can remove its tree. A delayed TERM-handler case
-checks that the lane's last write has completed; a teardown failure still fails
-the self-test rather than being hidden by its count summary.
+Output: for each step `==> <name>`, what the step printed, and `<name> rc=<n> <seconds>s`; then
+`DONE tier=… total=… red=… wall=…s` with the names of the red steps. No step has a time bound and no log file is kept, so
+send the output to a file if you want one. Exit: 0 every step green, 1 a step red or a `--base` your clone does not have,
+64 usage, 69 `python3`, `rustup` or the pinned channel is missing.
 
 The router replay self-tests (`tools/ref/window-union.py` and `tools/ref/router-coverage.py`, each with
 `--self-test`) run without a card or model. Placement counts must lie in `0..n_expert`, explicit
@@ -145,13 +102,10 @@ For `bursts`, omitting `--n-l` keeps the host-only replay; explicitly passing an
 
 Exceptions:
 
-- **`just` is a T0 prerequisite.** The T0 unit `check-recipes` calls it, directly and through two self-tests it runs:
-  `tools/recipes.py --self-test` and `tools/check-comment-only.py --self-test`. The script's own preflight checks only
-  `python3` and `rustup` ([#13](https://github.com/midagedev/bloomery/issues/13#issuecomment-6124298082)).
-- **aarch64 Linux.** `tools/nightly/install.sh` installs the x86_64 packages only. One DGX Spark ran T1 with the CUDA 13.3
-  headers of the `nvidia/cuda:13.3.1-devel-ubuntu24.04` image, LLVM 21.1.8's libclang, the distribution's numpy and
-  PIL, and `just` built from source (same link).
-- **The Mac's environment file.** `just mac-static` checks the Linux build, so bindgen needs the CUDA 13.3 headers and
+- **`just` is optional.** `bash tools/contrib-check.sh` is the same command; `tools/check-recipes.sh` also parses the
+  justfile with `just` when it is on `PATH`.
+- **aarch64 Linux.** `tools/nightly/install.sh`, which sets up a machine for the nightly, installs the x86_64 packages only.
+- **The Mac's environment file.** `just mac-check` and `just mac-lint` check the Linux build, so bindgen needs the CUDA 13.3 headers and
   an x86_64 Linux `/usr/include` on the Mac, beside libclang from the Xcode command line tools. The header of
   `tools/mac-check.sh` copies the two directories from the maintainers' workstation. Any x86_64 Linux host with CUDA 13.3
   has the same two, `/usr/local/cuda-13.3/include` and `/usr/include`; without CUDA there,
@@ -185,7 +139,7 @@ leases and query responses; it does not measure physical GPU occupancy.
 hardware-enabled CUDA library-test passes outside the card lock using
 `tools/gate.sh --gpu --oxide`. `gate-gpu-qwen4exp-mtp-input` uses the same path
 for a binary test target with `--bin gate_qwen4exp_mtp` and the model-load lock.
-It binds the runner's model identity to `BLOOMERY_QWEN38_FOLDER`, so a fixture batch
+It binds the runner's model identity to `BLOOMERY_QWEN38_FOLDER`, so a fixture-tier run
 still takes the load lock for that checkpoint.
 The native `--lib` or `--bin` Cargo call uses a capture-only
 target runner: compilation never executes the test. Cargo owns the executable,
@@ -214,9 +168,6 @@ single runtime bound owned by `gpu-gate.sh`. The child status is preserved,
 including 124/137 for timeout, 75 for contention and 69 for an unopenable lock.
 The `hw_held_` pass still uses `RUST_TEST_THREADS=1`; the no-NIC `bloomery-verbs`
 tests run afterward without a card lock. Host-only oxide tests do not use `--gpu`.
-Batch placement recognizes `gate.sh --gpu` as a call to the same GPU lock owner,
-including its `any` and box-selected card forms. A plain CPU `gate.sh` call stays
-card-free; the classifier does not follow the runner's conditional implementation.
 
 `bash tools/gpu-gate.sh --self-test --part 4` checks library and binary tests,
 including the checkpoint input recipe, against the card and model-load locks. It checks
@@ -244,8 +195,7 @@ lock stubs, checking both the exit status and whether the command ran.
    the pinned toolchain's LLVM is 23, so before every `cargo oxide` command `tools/box.sh` runs `tools/oxide-host.sh`,
    which prints the `llc` path and version line and stops (exit 70) on an unset name, a file that does not run, a banner
    with no version or a major other than 21. One DGX Spark run exported these four, with LLVM 21.1.8's `llc`
-   ([#13](https://github.com/midagedev/bloomery/issues/13#issuecomment-6124298082), "Reproduce"). T1 (section 2) needs
-   `PATH` and `CUDA_TOOLKIT_PATH` as well. Local mode unsets `CUDA_OXIDE_BACKEND`; first run
+   ([#13](https://github.com/midagedev/bloomery/issues/13#issuecomment-6124298082), "Reproduce"). Local mode unsets `CUDA_OXIDE_BACKEND`; first run
    `tools/oxide-backend.sh` to install the pin's backend. Before each oxide build, `tools/oxide-host.sh`
    selects it in `.cargo/cuda-oxide.toml` and refuses a missing backend or one of another rev.
 2. **The pinned `cargo-oxide`.** Before a command that builds with `cargo oxide`, `tools/box.sh` checks with
@@ -298,13 +248,11 @@ A recipe the fixture tier cannot run ends in one of three ways:
   fence, `Tier::check_file` in `crates/gpu-gates/src/tier.rs`, refuses that file, so the gate ends red.
 
 A gate that needs a variable only you can give (`gate-gpu-qwen38-nodes-remote` needs `BLOOMERY_TIER_NODES`, the address
-of a tier node) opens with `tools/ref/needs-env.sh`, in either tier. Run by hand without the variable in
-`BLOOMERY_BOX_ENV` it stops with exit 67 naming it, and `tools/gate-batch.sh` defers it by name (`needs_env=` in its DONE
-line) instead of counting it red.
+of a tier node) opens with `tools/ref/needs-env.sh`, in either tier. Without the variable in `BLOOMERY_BOX_ENV` it stops with exit 67
+naming it.
 
 A *variant item* runs a recipe on a variant fixture: the family's fixture requantized to one type map of
-`tools/fixture-variants.tsv`. `just affected` lists it as `<recipe>@BLOOMERY_FIXTURE_VARIANT=<tag>`, and
-`tools/gate-batch.sh` names a recipe's second and later items `<recipe>-2`, `<recipe>-3`. Run one by adding
+`tools/fixture-variants.tsv`. Run one by adding
 `BLOOMERY_FIXTURE_VARIANT=<tag>` to `BLOOMERY_BOX_ENV`. `just fixture-requant` makes the variant fixture with `ik`'s
 `llama-quantize`; without the variant fixture the item stops with exit 66. Its reference sets are not published
 (section 6).
@@ -316,30 +264,21 @@ or one that is `/root`; an environment file that moves the lock directory; and t
 `tools/arch.sh` selects on that machine, and an environment file's `BLOOMERY_ARCH` is that selection; a `--arch` spelled in
 a command that is not it is refused by name.
 
-**Which gates.** The contributor's list is `just affected` minus the real-file and real-only gates and the timing
-runners; a fixture-only gate stays ([`dgx-spark.md`](dgx-spark.md) section 11, answer 4). No command prints it yet
-(section 6). Until one does, build it as one DGX Spark run did
-([#13](https://github.com/midagedev/bloomery/issues/13#issuecomment-6124298082), "Reproduce"):
+**Which gates.** `just affected [BASE]` prints the crates your change touches and the test command for the pure ones; it
+does not name gates. If you changed GPU or model code, run `just smoke`, then the one or two `just gate-<name>` recipes
+that cover what you changed (`AGENTS.md`, "Fast Verification"). To find them, search the `justfile` for the crate, the
+binary or the model's name: a recipe's comment says what it checks. A real-only gate (`grep real-only.sh justfile`), a
+gate of a family with no fixture and a timing runner are not on a contributor's list; a fixture-only gate is
+([`dgx-spark.md`](dgx-spark.md) section 11, answer 4).
 
-    python3 tools/recipes.py affected <base> --no-box > affected.txt
-    bash tools/gate-batch.sh --list affected.txt --tier fixture --dry-run
-
-`<base>` is the upstream commit your branch starts from; `upstream/main` works, because `affected` diffs from its merge
-base with `HEAD`, so it needs a git clone with that history. `--no-box` keeps `affected` from reading the box's build
-information over ssh. Without an SSH client on `PATH`, `affected` exits 2 with a named error and the `--no-box`
-workaround; it does not silently omit dep-info. The dry run touches neither the box nor an output directory, and prints
-one `lane` line per item. Under `BLOOMERY_BOX_LOCAL=1` a batch runs one lane unless `--lanes 2` asks for two, because
-the one local gate lock holds the machine's cards, and its pack sums against this machine's `MemAvailable`
-(`tools/gate-batch.sh`, "Lanes").
-A line `lane -  <item>` followed by `deferred to the real tier (<kind>)` is an item the fixture tier does not run:
-real-only, real-file, or of a family with no fixture. A line `lane A`, `lane B` or `lane X` is an item it runs, with its
-command. Your list is the items of the second kind. Keep `gate-ptx-spill` on it only where its tables pin your PTX
+Run `gate-ptx-spill` only where its tables pin your PTX
 arch and card capability: `sm_86` on cc 8.6, `sm_120a` on cc 12.0, `sm_86`, `sm_121` or `sm_121a` on cc 12.1 ([`dgx-spark.md`](dgx-spark.md) section 6). The `sm_120a` table names the drivers it pins `jit_local` on (`# jit-driver:`); on another driver the gate compares `spill` and the entry set only and prints `NOT HELD` for `jit_local`.
 
 **What the card name closes.** Two machines whose card is neither the RTX 3090 nor the RTX A6000 ran a fixture-tier list
 in local mode. The two runs used different commits and different lists, so their counts do not add up:
 
-- One DGX Spark (GB10), main `697790c4`, the 93 items of the rule above: 14 green items open the card, and the other 15
+- One DGX Spark (GB10), main `697790c4`, 93 items (the gate list that commit's `just affected` printed, less the gates
+  the fixture tier does not run): 14 green items open the card, and the other 15
   green items do not open it ([#13](https://github.com/midagedev/bloomery/issues/13#issuecomment-6124298082)).
 - One RTX 5090, main `e8e32a38`, 42 fixture-tier gates: 18 passed, host gates included
   ([#54](https://github.com/midagedev/bloomery/issues/54), "The rest of the fixture tier"). Its `gate-gpu-kquant` red
@@ -355,7 +294,7 @@ on an input the machine did not have, except `gate-gpu-kquant` on the RTX 5090.
 
 The plan-(a) gates `gate-gpu-ds41-residency-a` and `gate-gpu-ds41-nvtier` now plan the largest card in view (`Place::on_host`), as
 `--place a` does, and no longer a card named A6000. A gate that needs more card bytes than the card in view has leaves that clause by
-name, `deferred(real) no-card-room: <clause>` (`tier::room_clause`), in either tier, and a batch counts it as a deferral:
+name, `deferred(real) no-card-room: <clause>` (`tier::room_clause`), in either tier:
 `gate-gpu-ds41-tp` does so for its rank groups on a card smaller than the A6000 (and for its one-rank load on a card smaller than an
 RTX 5090), and the nemotron_h_moe gates for their `whole` arm where the plan of the card in view keeps an expert on the host.
 
@@ -365,7 +304,7 @@ planned on the two largest cards in view and a load is held to the card its plan
 what it needs before any load, two cards in view (`tier::two_cards_lack`) and, for a reference that holds the stage's experts and the tier's on
 the stage card, that card's usable bytes for the plan's own union (`tier::union_lack_of`). A view without them ends as
 `deferred(real) no-card-room: <clause>` for every clause of the arm (`tier::defer_for_room`), in either tier, with rc 0. A recipe on a
-one-card machine is stopped earlier, at the `both` refusal and the batch's `two_card=` deferral; the bin's own check serves a direct run and a
+one-card machine is stopped earlier, at the `both` refusal; the bin's own check serves a direct run and a
 two-card machine that is not an A6000 and a 3090.
 
 A clause that reads the r8 sidecar asks the plan first: a plan that reserves an NVMe tier arena cannot carry the
@@ -503,19 +442,16 @@ cards.
 ## 6. Not built yet
 
 - **T2.** `just contrib-check --tier t2` would run the contributor's list (section 3) serially under
-  `BLOOMERY_TIER=fixture`. A recipe the tier refuses by name (exit 66 from `tools/ref/real-only.sh` or `ref-paths.sh`,
-  which `tools/gate-batch.sh` counts as `deferred`) would print `DEFER`, never count green. A fixture-only recipe runs
+  `BLOOMERY_TIER=fixture`. A recipe the tier refuses by name (exit 66 from `tools/ref/real-only.sh` or `ref-paths.sh`)
+  would print `DEFER`, never count green. A fixture-only recipe runs
   there, because `tools/ref/fixture-only.sh` stops only the real tier. The recipe must keep `just check-recipes` green:
   it takes no lock itself, runs no bare `cargo test`, and is not a `gate-*` recipe. How it counts a two-card recipe is
   open question 4.
 - **The list command.** The maintainers own it, as one derived command ([`dgx-spark.md`](dgx-spark.md) section 11,
   answer 4). Until it exists, section 3 builds the list by hand.
-- **`contrib-check` flags and states:** `--base`, `--require T2`, a `report.txt` per run (the header and the log
-  directory carry its facts), the `SKIP` and `DEFER` unit states (no unit is skipped in T0 or T1), and a call of
-  `mac-static` on a Mac (`just mac-static` stays the Mac's static tier beside this command).
+- **`contrib-check` flags and states:** `--require T2`, a `report.txt` per run, and the `SKIP` and `DEFER` step states.
 - **T1 in CI.** `.github/workflows/pr.yml` runs T0 and the `lint` job only: T1 also builds the host tier in release
-  mode, which the nightly's own machine does (the lint job already fetches the pinned `.deb` headers through
-  `tools/nightly/fetch-cuda-headers.sh`, the same one owner the nightly installer uses).
+  mode, which the nightly's own machine does.
 - **An example environment file** for local mode (reference row 2).
 - **One model path resolver** for the path literals of reference row 9.
 - **A root-relative set identity,** so the fixtures could sit under another root: it comes as its own change when a
@@ -543,7 +479,7 @@ The design listed what a run off the box must bypass. This table keeps that list
 | 3 | A timing lease and holds under `/root` gate every command | `tools/ref/lease-probe.sh:17` | **Built** (#38): one `BLOOMERY_LOCK_DIR` moves the lease and the holds (section 3) |
 | 4 | Gate locks per card name at `/root/bloomery-gate*.lock`, the V4.1 load lock, the batch hold | `tools/gpu-gate.sh:86-89` | **Built** (#38): every lock under `BLOOMERY_LOCK_DIR`, and one local lock that holds the machine's cards (section 3) |
 | 5 | Cards are found by exact name, `NVIDIA GeForce RTX 3090` and `NVIDIA RTX A6000` | `tools/ref/cards.sh`; the card pick in `tools/box.sh` | **Built** (#38): local mode finds no card by name. The cards in view come from `cards_view` in `tools/ref/cards.sh`, and the names are the box's alone; the `BLOOMERY_CARD` values that run and the ones refused, and the gates the name still closes, are in section 3 |
-| 6 | The device arch was `sm_86` in 139 `justfile` lines and `tools/gate.sh` | the justfile's `arch` variable, `tools/arch.sh` | **Done:** `BLOOMERY_ARCH` (unset: `sm_120a` when every card is cc 12.0, `sm_121a` when every one is cc 12.1, else `sm_86`), selected by `tools/arch.sh` on the machine that builds (the recipe's `--arch $BLOOMERY_ARCH` is expanded there, so `box.sh` ships no arch of the sender's; a named `BLOOMERY_ARCH` is forwarded and wins); `check-recipes` fails on a literal. `gate-ptx-spill` reads a table per PTX arch and card capability (`tools/ref/ptx-shapes.tsv` is sm_86 on cc 8.6; sm_120a on cc 12.0 and sm_86, sm_121 and sm_121a on cc 12.1 sit in `tools/ref/ptx-shapes/`), `ptx-scan` takes sm_86, sm_120 and sm_121, `just narrow` and `ptx-compare` build both sides at the selected arch, and `release-build` refuses an arch it has no archive for |
+| 6 | The device arch was `sm_86` in 139 `justfile` lines and `tools/gate.sh` | the justfile's `arch` variable, `tools/arch.sh` | **Done:** `BLOOMERY_ARCH` (unset: `sm_120a` when every card is cc 12.0, `sm_121a` when every one is cc 12.1, else `sm_86`), selected by `tools/arch.sh` on the machine that builds (the recipe's `--arch $BLOOMERY_ARCH` is expanded there, so `box.sh` ships no arch of the sender's; a named `BLOOMERY_ARCH` is forwarded and wins). `gate-ptx-spill` reads a table per PTX arch and card capability (`tools/ref/ptx-shapes.tsv` is sm_86 on cc 8.6; sm_120a on cc 12.0 and sm_86, sm_121 and sm_121a on cc 12.1 sit in `tools/ref/ptx-shapes/`), `ptx-scan` takes sm_86, sm_120 and sm_121, and `release-build` refuses an arch it has no archive for |
 | 7 | The cuda-oxide backend is a prebuilt `.so` per rev, and `cargo oxide` refuses (rc 70) without it | `tools/box.sh` | **Built** (#38): local mode lets `cargo-oxide` build its own backend (section 3) |
 | 8 | The CPU flag `znver3` in both cargo files | `.cargo/config.toml`, `tools/oxide-host.sh` | **aarch64 done** (`f0139df3`): `.cargo/config.toml` has a table per target triple, `target-cpu=native` for aarch64, and `tools/oxide-host.sh` writes the `cargo oxide` file for the triple a build is for from it. **x86_64:** the table stays `znver3`, and a caller's `RUSTFLAGS` reaches both plain `cargo` and `cargo oxide` builds (measured, section 3) |
 | 9 | Real model files at `/models/...`: ~~133~~ 151 lines with a path literal in `crates/**/*.rs`, comments included (`git grep -n '"/models/\|"/root/\|/home/user' -- 'crates/**/*.rs' \| wc -l` at `3bc2a172`), e.g. `crates/model/tests/mimo2_meta.rs:20` | tests, `tools/ref/models/*.sh` | **Not built:** one resolver (`crates/model/tests/common/model_path.rs` reads `$BLOOMERY_MODEL` already) and `BLOOMERY_DATA` (`tools/ref/ref-paths.sh:75`, overridable) |
