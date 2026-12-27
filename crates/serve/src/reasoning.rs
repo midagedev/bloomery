@@ -53,6 +53,11 @@ impl SpecialTags {
         )
     }
 
+    /// Whether the vocabulary holds any of them so.
+    pub(crate) fn any(&self) -> bool {
+        !self.0.is_empty()
+    }
+
     fn special(&self, tag: &str) -> bool {
         self.0.contains(&tag)
     }

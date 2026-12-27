@@ -5189,6 +5189,37 @@ fn a_special_opener_at_the_first_content_starts_the_watched_program() {
     assert!(m.content.contains("\"edits\": \"x\""), "{m:?}");
 }
 
+/// DSML's opener holds one special token among ordinary ones: a watch opens
+/// where that token wrote it, and the same characters in ordinary ids start no
+/// program, so what follows them stays as the model wrote it.
+#[test]
+fn a_quoted_dsml_opener_starts_no_watched_program() {
+    let tok: Arc<dyn Tokenizer> = Arc::new(Pieces(Arc::new(PieceTok(&[DSML, "</", ">\n"]))));
+    let body = json!({"tools": forecast_tools(), "tool_choice": "auto"});
+    for (spelling, opener) in [
+        (Spelling::Joined, "<｜DSML｜tool_calls>"),
+        (Spelling::Spaced, "<｜DSML｜ calls>"),
+    ] {
+        let c = build(&tok, ToolFormat::Dsml(spelling), &body).expect("served");
+        for think in [ThinkEntry::Closed, ThinkEntry::MayOpen] {
+            let quoted: Vec<u32> = format!("{opener} and more.")
+                .bytes()
+                .map(|b| BYTES + u32::from(b))
+                .collect();
+            let o = run(&tok, Some(c.clone()), think, &quoted);
+            assert_eq!(o.tokens, with_eos(&tok, quoted), "{spelling:?} quoted");
+            // The token's own opener starts it: the free text after is not written.
+            let real = ids(&tok, &format!("{opener} and more."));
+            let o = run(&tok, Some(c.clone()), think, &real);
+            assert!(
+                !o.content.contains("and more."),
+                "{spelling:?}: {}",
+                o.content
+            );
+        }
+    }
+}
+
 // ------------------------------------------------- the object rule
 
 /// The tools of the object-rule tests: `city` required, then `days` and `ok`
