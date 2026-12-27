@@ -1,0 +1,30 @@
+# Glimmer 1.5's whole-prompt attention in 8 bits on the integer tensor cores (BLOOMERY_PASS_ATTN=int8) against the f16 tensor-core walk a load serves
+# (BLOOMERY_PASS_ATTN=tiles), one binary, one RTX 5090, the NVFP4 folder.
+# Measured before (2026-12-27, 0.4.17, nsys, no lease): a 65,536-id prompt takes 9,253 ms, gqa_prefill_flash_h128 2,912 ms of it (31.5 %), the FP4 GEMMs
+#   62.6 %. [derived] The 13 layers without a window are 84 % of the attention, 2,460 ms, at 186 TFLOPS, 89 % of the card's f16 peak.
+# Peaks of the RTX 5090 (NVIDIA's Blackwell whitepaper): f16 209.5 TFLOPS, FP8 419, INT8 838 TOPS.
+# Tensor time a tile of 64 keys, f16 = 1 (QK half, PV half) [derived]:
+#   FP8, QK only      0.5/2 + 0.5     = 0.75    ceiling 1.33x
+#   FP8, QK and PV    0.5/2 + 0.5/2   = 0.50    ceiling 2.0x
+#   INT8, PV in two digits  0.5/4 + 2 x 0.5/4 = 0.375  ceiling 2.67x   <- built
+# Whole launch, 2,048 rows, 1,024 blocks on 170 SMs = 6 blocks an SM and a seventh on four, taken to run after the others [assumed], cycles a tile of 64
+#   keys [derived]; without the seventh block 2.47x:
+#   f16   6 x 4,096 / 0.97 + 4,900 = 30,236        int8  6 x 1,536 / 0.90 + 2,700 = 12,940        2.34x; band 1.9..2.5x
+#   the 0.90 is the guess the run settles: the int8 walk issues 740-800 instructions a warp and tile where its tensor work is 1,536 cycles.
+# The prompt [derived]: 2,460 -> ~1,050 ms, + ~30 ms for the 8-bit images, 9,253 -> ~7,870 ms: +17.6 %. At 1.9x +14 %, at 2.5x +19 %.
+# Resources a unit of 2,048 rows: one serial stream, the card's SMs busy throughout; no host, PCIe or NVMe work, so the wall is the sum of the launches.
+# Not covered: 262,144 ids, where the same arithmetic gives about +40 %; quality, which is an untimed run of its own before any default.
+kind: ab
+question: does the whole-prompt attention in 8 bits run at the int8 tensor rate the derivation assumes?
+term: prompt tok/s @ n=65536 (timings.prompt_per_second), RTX 5090, Muse Glimmer 1.5 NVFP4 folder, greedy, no draft, serving-default ctx, arm int8 against
+  arm tiles
+unit: %
+predict: 14..19
+rounds: 3
+sd: 0.6 % AGENTS.md's ruler, the default; the arms' scatter is read off the rows
+condition: the lease held with this card and the card empty before; one binary for both arms; every request answers with prompt_n 65536 and cache_n 0; the
+  load lines say pass_attn=int8 and pass_attn=tiles, and both plans pick one context (int8 reserves 138 MB more)
+decide-in: run the quality set at 4,096, 32,768 and 131,072 ids; the word becomes the default only if that passes
+decide-below: nsys at 65,536 ids for the two kernels' ms; under 1.9x read the walk's stalls before any quality run, and under +5 % leave the word off and
+  add a row to docs/perf-tried.md
+decide-above: the same quality set first, then a timed row at 262,144 ids
