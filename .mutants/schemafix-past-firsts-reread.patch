@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/program.rs
++++ b/crates/serve/src/constrain/program.rs
+@@ -2759,7 +2759,7 @@
+     /// on with, read once a place (`past`).
+     fn firsts(&self, h: Head, past: &mut Past) -> [bool; 256] {
+         let spot = h.spot();
+-        if let Some(marks) = past.firsts.get(&spot) {
++        if let Some(marks) = past.firsts.get(&spot).filter(|_| false) {
+             return *marks;
+         }
+         let mut marks = [false; 256];

@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/program.rs
++++ b/crates/serve/src/constrain/program.rs
+@@ -2737,7 +2737,7 @@
+                 }
+                 if !more.is_empty() {
+                     let key = (h.spot(), more);
+-                    let read = match past.takers.get(&key) {
++                    let read = match past.takers.get(&key).filter(|_| false) {
+                         Some(read) => Arc::clone(read),
+                         None => {
+                             let read = self.takers(h, &key.1, past);

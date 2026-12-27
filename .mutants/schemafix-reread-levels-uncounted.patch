@@ -1,0 +1,11 @@
+--- a/crates/serve/src/guard.rs
++++ b/crates/serve/src/guard.rs
+@@ -118,7 +118,7 @@
+                 )
+                 && let Ok(parsed) = serde_json::from_str::<Value>(s)
+             {
+-                add_within(&parsed, level + 1, add);
++                add_within(&parsed, level, add);
+             }
+         }
+         Value::Array(a) => a.iter().for_each(|x| add_within(x, below, add)),

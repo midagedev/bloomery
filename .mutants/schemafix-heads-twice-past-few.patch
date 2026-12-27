@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/program.rs
++++ b/crates/serve/src/constrain/program.rs
+@@ -2364,7 +2364,7 @@
+             }
+         }
+         let there = self.by_place.entry(h.place()).or_default();
+-        if !there.iter().any(|&i| self.heads[i].same(&h)) {
++        if !there.iter().any(|&i| self.heads[i].same(&h) && false) {
+             there.push(self.heads.len());
+             self.heads.push(h);
+         }

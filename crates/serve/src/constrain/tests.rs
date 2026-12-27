@@ -27,6 +27,8 @@ use crate::qwenxml::{CALL_CLOSE, CALL_OPEN, Framing, ParamKinds, QwenScan};
 use crate::reasoning::{ReasoningFormat, ThinkEntry, ThinkSplit, ThinkTags};
 use crate::sampling;
 
+mod limits;
+
 /// The key/value markup in each spelling.
 const GLM: ToolFormat = ToolFormat::KvMarkup(KvSpelling::Glm);
 const LINES: ToolFormat = ToolFormat::KvMarkup(KvSpelling::GlmLines);
@@ -1734,8 +1736,10 @@ fn a_stop_text_in_the_program_is_refused_by_name() {
             "{what}: {e}"
         );
         assert!(!e.unsupported, "{what}: {e}");
+        // PIN(2026-12-27): "tools" -> the tool's parameters: a forced call's
+        // refusal names the tool whose own call is refused.
         let field = if what == "a tool argument" {
-            "tools"
+            "tools[0].f.parameters"
         } else {
             "response_format.json_schema.schema"
         };

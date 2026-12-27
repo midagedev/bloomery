@@ -41,6 +41,8 @@
 //! where that token wrote it ([`SpecialTags`]): spelled in ordinary tokens it
 //! is text, content outside a block and no close inside one.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use crate::callstream::{self, Reading, find_from, held, read_value};
@@ -603,14 +605,15 @@ pub(crate) fn call_parts(funs: &[Fun<'_>], mode: CallMode) -> Result<Call, Refus
         })?,
         CallMode::Watched => {
             // The block's end after a call: the model closes it or opens
-            // another invoke, which ends the same way.
-            let again = Part::Rep {
+            // another invoke, which ends the same way. Held once: it holds
+            // every function, and every function's alternative repeats it.
+            let again: Arc<[Part]> = Arc::from([Part::Rep {
                 close: vec![close],
                 more: call(funs, &invoke, name, one)?,
-            };
+            }]);
             call(funs, &first, name, |f| {
                 let mut parts = one(f)?;
-                parts.push(again.clone());
+                parts.push(Part::Run(Arc::clone(&again)));
                 Ok(parts)
             })?
         }

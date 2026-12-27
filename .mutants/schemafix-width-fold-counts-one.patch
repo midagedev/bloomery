@@ -1,0 +1,15 @@
+--- a/crates/serve/src/constrain/program.rs
++++ b/crates/serve/src/constrain/program.rs
+@@ -705,9 +705,9 @@
+                     folded = true;
+                     continue;
+                 }
+-                Part::Any(_) if leads.full() => {
+-                    let Width { start, joined, .. } = self.known(&parts[i..]);
+-                    let here = if folded { joined } else { start };
++                Part::Any(_) if folded || leads.full() => {
++                    let Width { start, .. } = self.known(&parts[i..]);
++                    let here = if folded { 1 } else { start };
+                     return starts + leads.place([lead], here, option);
+                 }
+                 Part::Any(alts) => {

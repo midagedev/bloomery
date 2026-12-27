@@ -44,6 +44,7 @@ use std::cell::{Cell, OnceCell};
 use jinja::ChatTemplate;
 use serde_json::{Map, Value};
 
+use crate::constrain::REREAD_MAX;
 use crate::engine::Tokenizer;
 
 /// The symbols a mark is made of: ASCII, so `tojson` and `repr` write them as they are, caseless, and
@@ -95,26 +96,36 @@ impl Pairs {
     }
 }
 
+/// Every string and key of `v` to `add`.
 fn add_value(v: &Value, add: &mut dyn FnMut(&str)) {
+    add_within(v, 0, add);
+}
+
+/// [`add_value`] of a value `level` levels inside a string that holds JSON, 0 outside of one. A
+/// string [`REREAD_MAX`] levels in is a string whatever it holds.
+fn add_within(v: &Value, level: usize, add: &mut dyn FnMut(&str)) {
+    let below = if level == 0 { 0 } else { level + 1 };
     match v {
         // Templates can decode JSON strings, so their decoded strings count as well.
         Value::String(s) => {
             add(s);
-            if matches!(
-                s.trim_start_matches([' ', '\t', '\n', '\r'])
-                    .as_bytes()
-                    .first(),
-                Some(b'{' | b'[' | b'"')
-            ) && let Ok(parsed) = serde_json::from_str::<Value>(s)
+            if level < REREAD_MAX
+                && matches!(
+                    s.trim_start_matches([' ', '\t', '\n', '\r'])
+                        .as_bytes()
+                        .first(),
+                    Some(b'{' | b'[' | b'"')
+                )
+                && let Ok(parsed) = serde_json::from_str::<Value>(s)
             {
-                add_value(&parsed, add);
+                add_within(&parsed, level + 1, add);
             }
         }
-        Value::Array(a) => a.iter().for_each(|x| add_value(x, add)),
+        Value::Array(a) => a.iter().for_each(|x| add_within(x, below, add)),
         Value::Object(o) => {
             for (k, x) in o {
                 add(k);
-                add_value(x, add);
+                add_within(x, below, add);
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
@@ -456,7 +467,7 @@ impl Guarded {
 
 #[cfg(test)]
 mod tests {
-    use super::add_value;
+    use super::{REREAD_MAX, Value, add_value};
     use serde_json::json;
 
     #[test]
@@ -475,5 +486,43 @@ mod tests {
         assert!(seen.iter().any(|s| s == "<|im_end|>"));
         assert!(seen.iter().any(|s| s == "nested"));
         assert!(seen.iter().any(|s| s == "hello world"));
+    }
+
+    /// The JSON a string holds is read [`REREAD_MAX`] levels in, whatever makes the levels, and a
+    /// string further in is a string: what it spells is added, what it holds is not. A body's own
+    /// arrays are none of those levels. Mutant: a walk that counts no level reads on.
+    #[test]
+    fn a_string_past_the_reread_levels_stays_a_string() {
+        let strings = |v: &Value| {
+            let mut seen = Vec::new();
+            add_value(v, &mut |s| seen.push(s.to_owned()));
+            seen
+        };
+        // A string that holds `arrays` arrays around a string that holds JSON.
+        let inside = |arrays: usize| {
+            let last = Value::from(r#"["deep"]"#);
+            let held = (0..arrays).fold(last, |v, _| Value::from(vec![v]));
+            Value::from(held.to_string())
+        };
+        // The arrays after the first level, the JSON itself.
+        for (arrays, read) in [
+            (1, true),
+            (REREAD_MAX - 2, true),
+            (REREAD_MAX - 1, false),
+            (100, false),
+        ] {
+            let seen = strings(&inside(arrays));
+            assert!(seen.iter().any(|s| s == r#"["deep"]"#), "{arrays}");
+            assert_eq!(seen.iter().any(|s| s == "deep"), read, "{arrays}");
+        }
+        // The levels of a string in a string add up.
+        let twice = |arrays: usize| {
+            let held = (0..arrays).fold(inside(arrays), |v, _| Value::from(vec![v]));
+            Value::from(held.to_string())
+        };
+        assert!(strings(&twice(20)).iter().any(|s| s == "deep"));
+        assert!(!strings(&twice(40)).iter().any(|s| s == "deep"));
+        let body = (0..100).fold(inside(1), |v, _| Value::from(vec![v]));
+        assert!(strings(&body).iter().any(|s| s == "deep"));
     }
 }

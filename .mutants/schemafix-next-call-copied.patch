@@ -1,0 +1,11 @@
+--- a/crates/serve/src/dsml.rs
++++ b/crates/serve/src/dsml.rs
+@@ -1347,7 +1347,7 @@
+             }]);
+             call(funs, &open, str::to_owned, |f| {
+                 let mut parts = body(t, f)?;
+-                parts.push(Part::Run(Arc::clone(&again)));
++                parts.extend(again.iter().cloned());
+                 Ok(parts)
+             })?
+         }

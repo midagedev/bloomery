@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/program.rs
++++ b/crates/serve/src/constrain/program.rs
+@@ -2750,8 +2750,6 @@
+                 continue 'heads;
+             }
+         }
+-        found.sort_unstable();
+-        found.dedup();
+         found.into()
+     }
+ 

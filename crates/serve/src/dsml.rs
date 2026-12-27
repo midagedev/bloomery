@@ -38,6 +38,8 @@
 //! streams its calls ([`ChatParser::streaming_calls`]) differs in one thing:
 //! DSML that stops being a call after its name went out is an error, not content.
 
+use std::sync::Arc;
+
 use jinja::{ChatTemplate, TemplateError};
 use serde_json::{Map, Value, json};
 
@@ -1337,14 +1339,15 @@ pub(crate) fn call_parts(
         })?,
         CallMode::Watched => {
             // The block's end after an invoke: the model closes it or opens
-            // another invoke, which ends the same way.
-            let again = Part::Rep {
+            // another invoke, which ends the same way. Held once: it holds
+            // every function, and every function's alternative repeats it.
+            let again: Arc<[Part]> = Arc::from([Part::Rep {
                 close: vec![Part::Text(close)],
                 more: call(funs, t.invoke_open, str::to_owned, |f| body(t, f))?,
-            };
+            }]);
             call(funs, &open, str::to_owned, |f| {
                 let mut parts = body(t, f)?;
-                parts.push(again.clone());
+                parts.push(Part::Run(Arc::clone(&again)));
                 Ok(parts)
             })?
         }

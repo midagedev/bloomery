@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/program.rs
++++ b/crates/serve/src/constrain/program.rs
+@@ -392,7 +392,7 @@
+     fn run(&self, run: &Arc<[Part]>, reached: bool) -> Result<Arc<Program>, Refusal> {
+         let key = (run.as_ptr(), reached);
+         let held = self.runs.borrow().get(&key).map(|(_, p)| Arc::clone(p));
+-        if let Some(prog) = held {
++        if let Some(prog) = held.filter(|_| false) {
+             return Ok(prog);
+         }
+         // A run may hold others: nothing is borrowed while it compiles.

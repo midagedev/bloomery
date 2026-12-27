@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/program.rs
++++ b/crates/serve/src/constrain/program.rs
+@@ -936,7 +936,7 @@
+                 own,
+                 past: 0,
+                 places: places + if ending > 0 { late } else { 0 },
+-                open,
++                open: open.min(1),
+             });
+         }
+         let most_places = usize::try_from(most_places).expect("the walk stands somewhere");

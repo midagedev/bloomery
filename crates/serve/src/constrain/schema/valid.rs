@@ -24,13 +24,16 @@
 //!
 //! A tool's `parameters` is an object whose `type` is `object` (or a list of
 //! types, which the compiler refuses as outside the subset) and is read as an
-//! `object` when it names none.
+//! `object` when it names none. Whether each of its properties is a string can
+//! be read within the bounds of [`StringReads`]: the scans that type a call's
+//! arguments read it after this, and have no answer past them.
 
 use std::collections::HashSet;
 
 use serde_json::{Map, Value};
 
 use super::{Refusal, Scalar, refuse, type_of};
+use crate::qwenxml::StringReads;
 
 /// The names JSON Schema gives a value's type.
 const TYPES: [&str; 7] = [
@@ -81,11 +84,13 @@ pub(super) struct Tool<'a> {
 }
 
 /// The tools of a request, every one's parameters walked: the first invalid
-/// schema of any tool is refused by name before any tool is compiled.
+/// schema of any tool is refused by name before any tool is compiled. The reads
+/// of the properties' types share one budget, as the scans' own do.
 pub(super) fn tools(tools: &Value) -> Result<Vec<Tool<'_>>, Refusal> {
     let Some(list) = tools.as_array().filter(|t| !t.is_empty()) else {
         return Err(refuse("tools", "tool_choice needs a non-empty tools array"));
     };
+    let mut reads = StringReads::new();
     list.iter()
         .enumerate()
         .map(|(i, tool)| {
@@ -103,6 +108,12 @@ pub(super) fn tools(tools: &Value) -> Result<Vec<Tool<'_>>, Refusal> {
                         return Err(refuse(&here, parameters_type(t)));
                     }
                     schema(v, Some("object"), &here)?;
+                    let props = p.get("properties").and_then(Value::as_object);
+                    for (key, s) in props.into_iter().flatten() {
+                        reads
+                            .is_string(s, v)
+                            .map_err(|e| refuse(&format!("{here}.properties.{key}"), e))?;
+                    }
                     Some(p)
                 }
                 Some(v) => {

@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/program.rs
++++ b/crates/serve/src/constrain/program.rs
+@@ -2352,7 +2352,7 @@
+ 
+     /// Adds `h` unless a head in the same place is there.
+     fn push(&mut self, h: Head) {
+-        if self.heads.len() < Heads::FEW {
++        if self.heads.len() < usize::MAX {
+             if !self.heads.iter().any(|o| o.same(&h)) {
+                 self.heads.push(h);
+             }

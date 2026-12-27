@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/schema.rs
++++ b/crates/serve/src/constrain/schema.rs
+@@ -1376,7 +1376,7 @@
+             valid::schema(s, None, path)?;
+             let mut bytes = MAX_BODY;
+             let parts = value(&written_out(s, path, &mut bytes)?, style, path)?;
+-            let prog = built(&parts, &env).map_err(|r| Refusal {
++            let prog = program::compile(&parts, &env).map_err(|r| Refusal {
+                 field: Some(path.to_owned()),
+                 ..r
+             })?;

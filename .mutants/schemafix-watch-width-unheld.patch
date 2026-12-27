@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/schema.rs
++++ b/crates/serve/src/constrain/schema.rs
+@@ -1236,7 +1236,7 @@
+             part => part,
+         })
+         .collect();
+-    let prog = match program::held(&parts).and_then(|()| program::compile_in(&parts, env, true)) {
++    let prog = match program::compile_in(&parts, env, true) {
+         Ok(prog) => prog,
+         Err(r) => return unwatched(r),
+     };

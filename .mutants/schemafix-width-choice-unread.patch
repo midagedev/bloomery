@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/program.rs
++++ b/crates/serve/src/constrain/program.rs
+@@ -735,7 +735,7 @@
+                     return starts + leads.place([lead], 2, option);
+                 }
+                 Part::Pick(alts) if !leads.full() => {
+-                    let texts = alts.iter().map(|a| extended(&lead, &a.text));
++                    let texts = alts.iter().take(0).map(|a| extended(&lead, &a.text));
+                     return starts + leads.place(texts, 1, option);
+                 }
+                 Part::Num { .. } if !leads.full() => {

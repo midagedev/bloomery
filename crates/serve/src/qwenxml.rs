@@ -20,7 +20,7 @@
 //! bytes between the two tags, a newline in it its own. What the value is read
 //! as the request's tool schema says, the way llama.cpp's parser reads it: a
 //! parameter whose schema can resolve to a
-//! string ([`resolves_to_string`]) is the raw text; a `boolean` parameter, as
+//! string ([`StringReads`]) is the raw text; a `boolean` parameter, as
 //! Qwen3-Coder's reference parser reads one, is `true` or `false` in either
 //! case ([`boolean`]), spelled in lower case; every other parameter (another
 //! `type`, a `type` list without `string`, or no `type` at all) is JSON,
@@ -55,13 +55,14 @@
 //! outside a call and no close inside one.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
 use crate::callstream::{self, Reading, held, read_value};
 use crate::constrain::{
-    Arg, Call, CallMode, Ends, Fun, Order, Part, Refusal, Style, call, object_parameters, value,
+    Arg, Call, CallMode, DEPTH_MAX, Ends, Fun, Order, Part, READ_STEPS_MAX, Refusal, Style, call,
+    object_parameters, value,
 };
 use crate::dsml::{Scanned, ToolCall};
 use crate::engine::Tokenizer;
@@ -230,9 +231,16 @@ impl ParamKinds {
     /// parameter the tools do not name is left out, and a call that writes it
     /// meets [`QwenXmlError::UnknownFunction`] or
     /// [`QwenXmlError::UnknownParameter`].
+    ///
+    /// # Panics
+    ///
+    /// When a parameter's schema does not say within the server's bounds
+    /// whether its value is a string. A request with such a tool is refused
+    /// by name before its scan is built.
     #[must_use]
     pub fn of_tools(tools: Option<&Value>) -> ParamKinds {
         let mut kinds: HashMap<String, HashMap<String, Kind>> = HashMap::new();
+        let mut reads = StringReads::new();
         for tool in tools.and_then(Value::as_array).into_iter().flatten() {
             let f = tool.get("function").unwrap_or(tool);
             let Some(name) = f.get("name").and_then(Value::as_str) else {
@@ -242,7 +250,8 @@ impl ParamKinds {
             let props = root.get("properties").and_then(Value::as_object);
             let args = kinds.entry(name.to_owned()).or_default();
             for (key, schema) in props.into_iter().flatten() {
-                args.insert(key.clone(), kind_of(schema, root));
+                let string = reads.is_string(schema, root).expect(READ_BEFORE);
+                args.insert(key.clone(), kind_of(schema, string));
             }
         }
         ParamKinds { kinds }
@@ -263,61 +272,137 @@ impl ParamKinds {
     }
 }
 
-/// Whether a parameter's schema lets its value be a string, read the way
-/// llama.cpp's `common_schema_info::resolves_to_string` reads it: a `type`
-/// that names `string` (alone or in a list), an `anyOf` or `oneOf` branch
-/// that does, an `allOf` whose components all do, a string `const` or `enum`
-/// member, a string keyword (`pattern`, `minLength`, `maxLength`) or a string
-/// `format`. A `$ref` into the tool's `parameters` (`#/…`) is followed, each
-/// once per parameter; any other `$ref`, or one met again, is not a string.
-pub(crate) fn resolves_to_string(schema: &Value, root: &Value, seen: &mut Vec<String>) -> bool {
-    let Some(s) = schema.as_object() else {
-        return false;
-    };
-    if let Some(r) = s.get("$ref") {
-        let Some(r) = r.as_str() else {
-            return false;
-        };
-        if seen.iter().any(|x| x == r) {
-            return false;
-        }
-        seen.push(r.to_owned());
-        return r
-            .strip_prefix('#')
-            .and_then(|path| root.pointer(path))
-            .is_some_and(|t| resolves_to_string(t, root, seen));
-    }
-    match s.get("type") {
-        Some(Value::String(t)) if t == "string" => return true,
-        Some(Value::Array(a)) if a.iter().any(|t| t.as_str() == Some("string")) => return true,
-        _ => {}
-    }
-    for k in ["oneOf", "anyOf"] {
-        if let Some(alts) = s.get(k).and_then(Value::as_array)
-            && alts.iter().any(|alt| resolves_to_string(alt, root, seen))
-        {
-            return true;
-        }
-    }
-    if let Some(all) = s.get("allOf").and_then(Value::as_array)
-        && all.iter().all(|c| resolves_to_string(c, root, seen))
-    {
-        return true;
-    }
-    if s.get("const").is_some_and(Value::is_string)
-        || s.get("enum")
-            .and_then(Value::as_array)
-            .is_some_and(|e| e.iter().any(Value::is_string))
-        || ["pattern", "minLength", "maxLength"]
-            .iter()
-            .any(|k| s.contains_key(*k))
-    {
-        return true;
-    }
-    s.get("format")
-        .and_then(Value::as_str)
-        .is_some_and(|f| STRING_FORMATS.contains(&f) || f.starts_with("uuid"))
+/// A parameter whose schema does not say within the bounds of [`StringReads`]
+/// whether its value is a string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum StringUnread {
+    #[error(
+        "whether it is a string lies more than {DEPTH_MAX} levels of $ref, anyOf, oneOf and allOf \
+         down its schema, the most this server reads"
+    )]
+    Deep,
+    #[error(
+        "the request's tools take more than {READ_STEPS_MAX} steps to read which of their \
+         parameters are strings, the most this server takes"
+    )]
+    Long,
 }
+
+/// The reads of one request's tools that say which parameters are strings,
+/// held to one budget of [`READ_STEPS_MAX`] steps together and to [`DEPTH_MAX`]
+/// levels each.
+pub(crate) struct StringReads {
+    left: usize,
+}
+
+impl StringReads {
+    pub(crate) fn new() -> StringReads {
+        StringReads {
+            left: READ_STEPS_MAX,
+        }
+    }
+
+    /// Whether a parameter's `schema` lets its value be a string, read the way
+    /// llama.cpp's `common_schema_info::resolves_to_string` reads it: a `type`
+    /// that names `string` (alone or in a list), an `anyOf` or `oneOf` branch
+    /// that does, an `allOf` whose components all do, a string `const` or
+    /// `enum` member, a string keyword (`pattern`, `minLength`, `maxLength`) or
+    /// a string `format`. A `$ref` into the tool's `parameters`, `root` (`#/…`),
+    /// is followed, each once per parameter; any other `$ref`, or one met
+    /// again, is not a string.
+    pub(crate) fn is_string(&mut self, schema: &Value, root: &Value) -> Result<bool, StringUnread> {
+        self.node(schema, root, &mut HashSet::new(), 0)
+    }
+
+    fn charge(&mut self, steps: usize) -> Result<(), StringUnread> {
+        self.left = self.left.checked_sub(steps).ok_or(StringUnread::Long)?;
+        Ok(())
+    }
+
+    /// Whether `found` is an entry of `list`, each entry scanned charged.
+    fn lists(
+        &mut self,
+        list: Option<&Value>,
+        found: impl Fn(&Value) -> bool,
+    ) -> Result<bool, StringUnread> {
+        let list: &[Value] = list.and_then(Value::as_array).map_or(&[], Vec::as_slice);
+        let at = list.iter().position(found);
+        self.charge(at.map_or(list.len(), |at| at + 1))?;
+        Ok(at.is_some())
+    }
+
+    /// [`StringReads::is_string`] of a schema `depth` levels down, `seen` the
+    /// `$ref`s this parameter has followed.
+    fn node<'v>(
+        &mut self,
+        schema: &'v Value,
+        root: &'v Value,
+        seen: &mut HashSet<&'v str>,
+        depth: usize,
+    ) -> Result<bool, StringUnread> {
+        if depth > DEPTH_MAX {
+            return Err(StringUnread::Deep);
+        }
+        self.charge(1)?;
+        let Some(s) = schema.as_object() else {
+            return Ok(false);
+        };
+        if let Some(r) = s.get("$ref") {
+            let Some(r) = r.as_str() else {
+                return Ok(false);
+            };
+            self.charge(r.len())?;
+            if !seen.insert(r) {
+                return Ok(false);
+            }
+            return match r.strip_prefix('#').and_then(|path| root.pointer(path)) {
+                Some(target) => self.node(target, root, seen, depth + 1),
+                None => Ok(false),
+            };
+        }
+        let ty = s.get("type");
+        if ty.and_then(Value::as_str) == Some("string")
+            || self.lists(ty, |t| t.as_str() == Some("string"))?
+        {
+            return Ok(true);
+        }
+        for k in ["oneOf", "anyOf"] {
+            for alt in s.get(k).and_then(Value::as_array).into_iter().flatten() {
+                if self.node(alt, root, seen, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+        }
+        if let Some(all) = s.get("allOf").and_then(Value::as_array) {
+            let mut every = true;
+            for component in all {
+                if !self.node(component, root, seen, depth + 1)? {
+                    every = false;
+                    break;
+                }
+            }
+            if every {
+                return Ok(true);
+            }
+        }
+        if s.get("const").is_some_and(Value::is_string)
+            || self.lists(s.get("enum"), Value::is_string)?
+            || ["pattern", "minLength", "maxLength"]
+                .iter()
+                .any(|k| s.contains_key(*k))
+        {
+            return Ok(true);
+        }
+        Ok(s.get("format")
+            .and_then(Value::as_str)
+            .is_some_and(|f| STRING_FORMATS.contains(&f) || f.starts_with("uuid")))
+    }
+}
+
+/// Why a scan's own read of a request's tools cannot fail: the message of its
+/// `expect`.
+pub(crate) const READ_BEFORE: &str = "a request's tools are held to the bounds of this read by name before its scan is built \
+     (constrain::request, valid::tools)";
 
 /// The `format`s llama.cpp reads as a string.
 const STRING_FORMATS: [&str; 8] = [
@@ -332,11 +417,11 @@ const STRING_FORMATS: [&str; 8] = [
 ];
 
 /// One parameter's schema as a [`Kind`]: the raw text when the schema can
-/// resolve to a string, a boolean for `type: boolean`, else JSON — the type as
-/// the schema wrote it, `none` when it wrote none. `root` is the tool's
-/// `parameters`, which a `$ref` points into.
-fn kind_of(schema: &Value, root: &Value) -> Kind {
-    if resolves_to_string(schema, root, &mut Vec::new()) {
+/// resolve to a `string` ([`StringReads::is_string`]), a boolean for `type:
+/// boolean`, else JSON — the type as the schema wrote it, `none` when it wrote
+/// none.
+fn kind_of(schema: &Value, string: bool) -> Kind {
+    if string {
         return Kind::String;
     }
     if schema.get("type").and_then(Value::as_str) == Some("boolean") {

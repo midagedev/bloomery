@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/schema.rs
++++ b/crates/serve/src/constrain/schema.rs
+@@ -699,7 +699,7 @@
+     let required: HashSet<&str> = names.into_iter().collect();
+     // An object that requires none of its properties is held to fewer
+     // ([`any_start`]).
+-    let optional = props.map_or(0, Map::len) - required.len();
++    let optional = props.map_or(0, Map::len);
+     if optional > BRANCHES_MAX && !required.is_empty() {
+         return Err(outside(
+             path,

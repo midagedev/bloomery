@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/schema/valid.rs
++++ b/crates/serve/src/constrain/schema/valid.rs
+@@ -109,7 +109,7 @@
+                     }
+                     schema(v, Some("object"), &here)?;
+                     let props = p.get("properties").and_then(Value::as_object);
+-                    for (key, s) in props.into_iter().flatten() {
++                    for (key, s) in props.into_iter().flatten().take(0) {
+                         reads
+                             .is_string(s, v)
+                             .map_err(|e| refuse(&format!("{here}.properties.{key}"), e))?;

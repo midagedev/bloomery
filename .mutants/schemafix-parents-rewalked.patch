@@ -1,0 +1,11 @@
+--- a/crates/serve/src/cachefile.rs
++++ b/crates/serve/src/cachefile.rs
+@@ -2071,7 +2071,7 @@
+     for start in 0..parents.len() {
+         let mut at = Some(start);
+         while let Some(i) = at
+-            && passed[i].is_none()
++            && passed[i] != Some(start)
+         {
+             passed[i] = Some(start);
+             at = follow(i);

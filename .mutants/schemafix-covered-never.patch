@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/program.rs
++++ b/crates/serve/src/constrain/program.rs
+@@ -2396,7 +2396,7 @@
+         self.heads[..i]
+             .iter()
+             .filter_map(json_at)
+-            .any(|(b, s, r)| std::ptr::eq(b, body) && s == state && r >= room)
++            .any(|(b, s, r)| std::ptr::eq(b, body) && s == state && r >= room && false)
+     }
+ 
+     /// The ids the heads allow, of a row of `n`, in the heads' order; those of a

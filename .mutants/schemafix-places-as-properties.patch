@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/limits.rs
++++ b/crates/serve/src/constrain/limits.rs
+@@ -88,7 +88,7 @@
+ ///
+ /// No token pays for all of them; their sum, 92 ms, is under the 100 ms one
+ /// client may hold the others for.
+-pub(super) const PLACES_MAX: usize = BRANCHES_MAX + BRANCHES_MAX / 2;
++pub(super) const PLACES_MAX: usize = BRANCHES_MAX + 1;
+ 
+ /// The free strings and numbers one walk may stand in at once: the options of
+ /// an `anyOf` that begin alike up to one. They stay open for as long as the

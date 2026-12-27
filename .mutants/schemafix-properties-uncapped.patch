@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/schema.rs
++++ b/crates/serve/src/constrain/schema.rs
+@@ -700,7 +700,7 @@
+     // An object that requires none of its properties is held to fewer
+     // ([`any_start`]).
+     let optional = props.map_or(0, Map::len) - required.len();
+-    if optional > BRANCHES_MAX && !required.is_empty() {
++    if optional > BRANCHES_MAX && !required.is_empty() && false {
+         return Err(outside(
+             path,
+             format!(

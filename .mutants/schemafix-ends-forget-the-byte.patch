@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/program.rs
++++ b/crates/serve/src/constrain/program.rs
+@@ -2724,7 +2724,7 @@
+                     }
+                     match text.strip_prefix(f.text.as_str()) {
+                         Some("") => found.push(id),
+-                        Some(_) => more.push((id, p.1 + f.text.len())),
++                        Some(_) => more.push((id, f.text.len())),
+                         None if f.text.starts_with(text) && f.rest(text.len()).is_some() => {
+                             found.push(id);
+                         }
