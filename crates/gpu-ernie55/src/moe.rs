@@ -38,8 +38,6 @@
 use bloomery_gpu::arch::hybrid::{Acts, GqaCx, Site, WideCx, project_wide, wide_acts_at};
 use bloomery_gpu::card_leg::{CardLeg, LegBufs, LegRun, LegShape, LegStacks, LegSum};
 use bloomery_gpu::gemm::{Gemm32Kernels, GemmKernels, GemmRoute};
-use bloomery_gpu::host::placed::SideShape;
-use bloomery_gpu::host::run::HostWidths;
 use bloomery_gpu::kquant::Act;
 use bloomery_gpu::route_body::sigmoid_split_512_10 as split;
 use bloomery_gpu::route_dial::{Beside, MaskedBias, RouteCensus, RouteDialKernels, RouteSetup};
@@ -126,27 +124,6 @@ impl MoeDims {
             slots_per_col: self.n_used,
             n: self.latent,
             ff: self.expert_ff,
-        }
-    }
-
-    /// The routed run a placed load's host side is made for: the experts, the slots and the
-    /// latent's width.
-    #[must_use]
-    pub const fn side_shape(&self) -> SideShape {
-        SideShape {
-            n_expert: self.n_expert,
-            n_used: self.n_used,
-            width: self.latent,
-        }
-    }
-
-    /// The widths a host call serves: the latent's, the experts' and the slots a token.
-    #[must_use]
-    pub const fn host_widths(&self) -> HostWidths {
-        HostWidths {
-            embd: self.latent,
-            ff: self.expert_ff,
-            n_used: self.n_used,
         }
     }
 

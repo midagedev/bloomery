@@ -4023,25 +4023,6 @@ impl ElemKernels {
         self.rms_norm_on(stream, (x, gain, eps), (k, m), y, narrow)
     }
 
-    /// [`Self::enqueue_rms_norm`] on `rms_norm` whatever the shape: the reference the narrow entry
-    /// is held to bit for bit.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "host launcher: one argument per kernel argument it binds (rust-quality R8)"
-    )]
-    pub fn enqueue_rms_norm_wide(
-        &self,
-        stream: &CudaStream,
-        x: &DeviceBuffer<f32>,
-        gain: &DeviceBuffer<f32>,
-        eps: f32,
-        k: usize,
-        m: usize,
-        y: &mut DeviceBuffer<f32>,
-    ) -> Result<(), GpuError> {
-        self.rms_norm_on(stream, (x, gain, eps), (k, m), y, false)
-    }
-
     fn rms_norm_on(
         &self,
         stream: &CudaStream,
@@ -4681,19 +4662,6 @@ impl ElemKernels {
     ) -> Result<(), GpuError> {
         let narrow = join.width() <= RMS_NARROW_K && m <= RMS_NARROW_ROWS;
         self.gated_join_on(stream, join, (branch, residual), m, y, narrow)
-    }
-
-    /// [`Self::enqueue_gated_join`] on `gated_join` whatever the shape: the reference the narrow entry
-    /// is held to bit for bit.
-    pub fn enqueue_gated_join_wide(
-        &self,
-        stream: &CudaStream,
-        join: &GatedJoin,
-        (branch, residual): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
-        m: usize,
-        y: &mut DeviceBuffer<f32>,
-    ) -> Result<(), GpuError> {
-        self.gated_join_on(stream, join, (branch, residual), m, y, false)
     }
 
     fn gated_join_on(
@@ -5423,7 +5391,7 @@ mod tests {
             let mut wide = DeviceBuffer::<f32>::zeroed(stream, k * m).expect("wide");
             let mut auto = DeviceBuffer::<f32>::zeroed(stream, k * m).expect("auto");
             let elem = gpu.elem();
-            elem.enqueue_rms_norm_wide(stream, &x, &gain, 1e-6, k, m, &mut wide)
+            elem.rms_norm_on(stream, (&x, &gain, 1e-6), (k, m), &mut wide, false)
                 .expect("wide norm");
             elem.enqueue_rms_norm(stream, &x, &gain, 1e-6, k, m, &mut auto)
                 .expect("routed norm");
@@ -5463,7 +5431,7 @@ mod tests {
             let mut wide = DeviceBuffer::<f32>::zeroed(stream, k * m).expect("wide");
             let mut auto = DeviceBuffer::<f32>::zeroed(stream, k * m).expect("auto");
             let elem = gpu.elem();
-            elem.enqueue_gated_join_wide(stream, &join, (&branch, &resid), m, &mut wide)
+            elem.gated_join_on(stream, &join, (&branch, &resid), m, &mut wide, false)
                 .expect("wide join");
             elem.enqueue_gated_join(stream, &join, (&branch, &resid), m, &mut auto)
                 .expect("routed join");

@@ -3,8 +3,8 @@ same sets is crates/refset.
 
 A manifest holds `# key<TAB>value` header lines and data rows, the row's kind first. Every data row
 is read by the column names its kind's column line gives — `# kind<TAB>name<TAB>...` for `tensor`
-rows, `# input<TAB>...`, `# int<TAB>...` (tools/ref/dump_ref.cpp, dump_draft.cpp), `# draft`,
-`# verify`, `# plain` (dump_draft.cpp), `# layer<TAB>...` and `# call<TAB>...`
+rows, `# input<TAB>...`, `# int<TAB>...` (tools/ref/dump_ref.cpp, dump_mtp.cpp), `# draft`,
+`# verify`, `# plain` (dump_mtp.cpp), `# layer<TAB>...` and `# call<TAB>...`
 (tools/ref/router_trace.cpp) — never by position. `skip` and `skip-input` rows (the dumpers'
 nodes written to no file) have no column line: five fields, and a draft set's four more (block, row,
 accepted, graph). A header key given twice keeps its
@@ -33,7 +33,7 @@ import tempfile
 COLUMN_KEYS = {"kind": "tensor", "input": "input", "int": "int", "draft": "draft",
                "verify": "verify", "plain": "plain", "layer": "layer", "call": "call"}
 
-# The rows with no column line: the dumpers' skipped nodes, and dump_draft's with the four columns that
+# The rows with no column line: the dumpers' skipped nodes, and dump_mtp's with the four columns that
 # place every row of a draft set in a block.
 SKIP_COLUMNS = ["kind", "name", "occurrence", "type", "reason"]
 DRAFT_SKIP_COLUMNS = SKIP_COLUMNS + ["block", "row", "accepted", "graph"]

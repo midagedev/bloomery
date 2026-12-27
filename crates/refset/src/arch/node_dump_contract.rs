@@ -1,7 +1,8 @@
 //! The check every node-dump family keeps, run against a family row's own constants: a complete set of its file, build and
 //! architecture passes and states that file and build, and a set of another file, another build or another architecture, or one
-//! without its completion trailer, is refused by name. The families of the mainline-API dumper (`tools/ref/cb_dump.cpp`) differ in
-//! the constants and in the sets they must refuse; the contract is one.
+//! without its completion trailer, is refused by name. The families of the mainline-API dumper (`tools/ref/cb_dump.cpp`) and of
+//! ik's (`# dump_ref`, whose manifest has the same lines) differ in the constants and in the sets they must refuse; the contract
+//! is one.
 
 use crate::RefError;
 use crate::family::Family;
@@ -24,7 +25,7 @@ pub(crate) struct Row {
 }
 
 /// A fresh directory for one test's set; tests of one process run in parallel, so each passes its own `what`.
-fn set_dir(row: &Row, what: &str) -> Result<PathBuf, RefError> {
+pub(crate) fn set_dir(row: &Row, what: &str) -> Result<PathBuf, RefError> {
     let dir = std::env::temp_dir().join(format!(
         "bloomery-refset-{}-{what}-{}",
         row.family.name,
@@ -61,7 +62,7 @@ fn check(
     row.family.check_set(dir).map(|_| ())
 }
 
-fn remove(dir: &Path) -> Result<(), RefError> {
+pub(crate) fn remove(dir: &Path) -> Result<(), RefError> {
     std::fs::remove_dir_all(dir).map_err(|e| RefError::missing(dir, e.to_string()))
 }
 

@@ -76,10 +76,4 @@ mod tests {
         assert_eq!(run(None, None, true), (None, true));
         assert_eq!(run(None, None, false), (None, false));
     }
-
-    /// The name an error gives is the one `home_dir` reads first on this OS.
-    #[test]
-    fn the_named_variable_is_the_one_this_os_sets() {
-        assert_eq!(HOME_VAR, if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-    }
 }

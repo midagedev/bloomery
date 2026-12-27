@@ -28,8 +28,6 @@
 //! column reads that column uploaded alone, so a column's answer can depend
 //! on nothing but its own activations. Every check prints an `m1=` digest of
 //! its m = 1 outputs, so two trees' decode bits compare line by line.
-//!
-//! PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; the sites' second activation, the oracle set's own rows of each site's input, left with it, and the seeded columns carry every site
 
 #[cfg(feature = "deepseek41")]
 fn main() -> std::process::ExitCode {

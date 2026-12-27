@@ -27,9 +27,6 @@ use crate::Keep;
 
 const WHAT: &str = "glm_loop session";
 
-/// A GLM-5.4 session.
-pub type GlmLoopSession = crate::Session<Body>;
-
 impl Batch for Body {
     type Inputs = PlanInputs;
     type Sequences = SingleSequence;

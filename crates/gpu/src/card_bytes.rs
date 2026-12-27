@@ -3,10 +3,9 @@
 //! ([`Gpu::opened_free`]) to now, against what the model's plan counts on that
 //! card ([`PlanCard`]). The comparison and its refusal's text are the
 //! placement's ([`::model::placement::card_made`]); this module owns the
-//! readings and the one refusal, [`refuse_card_past_plan`], which a run where
-//! the card is held calls after the load, after the first prompt call and
-//! after the first step. A run on a card it does not hold takes the reading
-//! alone ([`card_reading`]) and prints it.
+//! readings ([`card_reading`]). The refusal is the caller's: a run where the
+//! card is held checks each reading ([`CardReading::check`]), one on a card it
+//! does not hold prints it alone.
 //!
 //! Each reading is of this model's own card. A card of the same plan that
 //! another `Gpu` holds (an expert tier card's) is read on that `Gpu`.
@@ -136,20 +135,4 @@ impl std::fmt::Display for PhaseBytes {
             PhaseBytes::Unmeasured => f.write_str("unmeasured"),
         }
     }
-}
-
-/// [`card_reading`], refused by name where the card is held: bytes made
-/// past the plan's count (each term, the made bytes and the phase named), or
-/// a card that cannot be measured. The reading within the plan is returned for
-/// the caller's record.
-pub fn refuse_card_past_plan(
-    gpu: &Gpu,
-    on: &PlanCard,
-    phase: CardPhase,
-) -> Result<CardReading, GpuError> {
-    let reading = card_reading(gpu, on, phase)?;
-    reading
-        .check()
-        .map_err(|e| GpuError::plan("refuse_card_past_plan", e))?;
-    Ok(reading)
 }

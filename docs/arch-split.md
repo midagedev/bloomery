@@ -46,7 +46,7 @@ GPU 경로의 결정 1~7은 [`gpu-design.md`](gpu-design.md)다. 이 문서는 �
 | 가중치 형식 | `DevWeight`: K-quant(Q3/Q4/Q6)·Q5_0·Q5_1·F32 + 파생 Q8_0. **파일 텐서로서의 Q8_0 팔이 없고, BF16이 없고, Q5_K는 `weights.rs`의 `resident_size`·`upload_file_tensor`가 거부** | q8_0 **332개(216 GB)**, bf16 45개, q5_K 2개(인벤토리 `## types`) | **공유 크레이트의 일**(B1의 이웃) — 아키텍처가 아니다 |
 | 오라클·탭 | `$BLOOMERY_DATA/ref_cuda`(ik main CUDA 덤프), 탭 `l_out-N`·MLA 중간, ~~`gpu-gates/lib.rs`의 `DEFAULT_MODEL` 상수~~ 모델 경로는 도구 프로필의 것(`tools/box.sh`가 `BLOOMERY_REF_MODEL`로 export — M3, `db7dd30`) | 오라클 v3(B0c, V4.1 포트에서), 정수 일치 탭 셋(engram 행 id·인덱서 top-k·라우터 top-6) + `l_out` | **표** — `gpu-gates/src/oracle/<name>.rs`(디렉터리·매니페스트·탭 이름), 하네스는 공유 |
 | 참조 엔진·도구 | ik `main`, `-mla 3 -fa 1 -fmoe 1`, `prompts.tsv`, `ref-paths.sh`의 `MODEL` 기본값 | **다른 트리** — 우리 V4.1 포트(#2455, `~/repo/upstream/v41-ports/mine`), 다른 플래그, 다른 프롬프트·PPL 셋 | **표** — `tools/ref/models/<name>.sh`, `BLOOMERY_MODEL`로 고른다. 증인 블록이 카드처럼 **모델 이름**을 찍고, 두 모델의 숫자는 한 표에 놓지 않는다 |
-| 바이너리 | `generate`·`gate_e2e`·`bloomery-decode`가 `GpuModel`/`forward::step`을 직접 부른다 | 같은 바이너리 | 열 때 `general.architecture`를 **한 곳**에서 읽어 `AnyEngine` 팔을 고른다. 모르는 값은 그 문자열을 든 오류 한 줄(exit 1) |
+| 바이너리 | `generate`·`gate_e2e`·`bloomery-decode`가 `GpuModel`/`forward::step`을 직접 부른다 | 같은 바이너리 | GPU 드라이버는 저마다 자기 아키텍처 하나를 돌린다. `open_split`이 로드 전에 `general.architecture`를 대조하고, 다른 값은 그 문자열을 든 오류 한 줄(exit 1) |
 
 ## 코드 형태
 
@@ -124,24 +124,18 @@ pub trait Engine {
     fn arch(&self) -> Arch;
 }
 impl<B: ChainBody> Engine for GpuModel<B> { /* the skeleton, once */ }
-
-pub enum AnyEngine {
-    Deepseek2(GpuModel<deepseek2::Body>),
-    Deepseek41(GpuModel<deepseek41::Body>),
-}
 ```
 
-**정정(2026-09-23, b5plan).** 위 스케치의 두 자리는 V4.1에서 그대로 서지 않는다. ① `derive`·`load`가 `&Gguf` 하나를 받는데, V4.1은 9샤드 `Split`을 배치 계획으로 싣는다(`Weights::load_placed`가 이미 `&Split`을 받는다). 둘 다 `&Split`을 받게 하고 V2-Lite는 1샤드 `Split`으로 연다(`Split::open`이 `split.count` 없는 파일을 1샤드로 조립한다). ② `AnyEngine`은 `crates/gpu`에 둘 수 없다 — `deepseek41::Body`는 `crates/gpu-deepseek41`에 있고 그 크레이트가 `crates/gpu`에 의존하므로 순환이다. `AnyEngine`은 두 몸체를 다 보는 쪽, gpu-gates의 피처 `deepseek41` 팔로 올린다. 둘 다 B5의 `b5load`가 한다.
+**정정(2026-09-23, b5plan).** 위 스케치의 한 자리는 V4.1에서 그대로 서지 않는다. `derive`·`load`가 `&Gguf` 하나를 받는데, V4.1은 9샤드 `Split`을 배치 계획으로 싣는다(`Weights::load_placed`가 이미 `&Split`을 받는다). 둘 다 `&Split`을 받게 하고 V2-Lite는 1샤드 `Split`으로 연다(`Split::open`이 `split.count` 없는 파일을 1샤드로 조립한다). B5의 `b5load`가 한다.
 
 `GpuModel`의 골격 — 그래프 드롭 순서, 캡처 정체성 `(layer, embed)`, 모드 전환이 캡처를 버리는 규칙, `pos` 전진,
 argmax 회수 한 번 — 은 미묘한 코드 400줄이고 두 벌을 두면 AGENTS가 금하는 이중 장부다. 그래서 골격은 `B`에
 대해 제네릭 한 벌이고, `Stage`는 `Residency<B> { weights: Weights, body: B }`를 든다. 지금 `GpuModel`의 `mla`와
 `moe` 필드는 `B` 안으로 들어간다(둘 다 deepseek2의 형상이다).
 
-`AnyEngine`은 열거형이고 `Box<dyn Engine>`이 아니다. 세 번째 아키텍처를 더하면 팔 하나가 늘고 컴파일러가 빠진
-`match`를 전부 지목한다 — 이 레포가 상수 쌍에 `const _: () = assert!`를 두는 것과 같은 종류의 래칫이다. `Engine`
-트레이트는 게이트 하네스와 `generate`가 `fn drive<E: Engine>`로 두 팔을 한 코드로 몰기 위한 것이지 가상 호출을
-위한 것이 아니다.
+아키텍처들을 한데 묶는 열거형은 두지 않는다. 드라이버마다 `open_split`으로 자기 아키텍처의 파일인지 대조한 뒤 그
+몸체의 `GpuModel`을 연다. `Engine` 트레이트는 게이트 하네스가 모델 위에 제네릭으로 서기 위한 것이지(`gate_e2e`의
+`run_set<E: Engine>`) 가상 호출을 위한 것이 아니다.
 
 여덟 개짜리 연관 타입을 가진 `Arch` 트레이트는 만들지 않는다. 아키텍처 둘로는 무엇이 정말 공통인지 모르고,
 지어낸 추상은 셋째 모델이 올 때 틀린 자리에 있다. `ChainBody`와 `Engine`, 그리고 `Arch::detect` 하나면
@@ -211,7 +205,7 @@ deepseek41의 `Input`은 토큰과 위치만이 아니다. 다음 토큰의 engr
 | S0 | **스파이크 — 크레이트 밖 디바이스 코드**: 새 크레이트에 `#[cuda_module]` 하나, `bloomery_gpu::cores::q3k_row_dot`(`pub`으로)을 부르는 래퍼 하나. `cargo oxide`가 빌드하는가, PTX가 크레이트 안 래퍼와 동일한가(`ptx-scan`), `.oxart` 멤버 둘이 한 게이트 바이너리에 링크되는가, `cargo oxide build` 시간의 차(전·후 각 3회) | 새 `crates/gpu-xcrate-spike`(머지하지 않음), `cores.rs` 가시성 한 줄 | 셋에 대한 답 + 시간 표. 실패면 `docs/upstream/nvlabs-ledger.md`에 한 줄 먼저 | — | S |
 | M1 | **`crates/model`의 arch 이관**: `attn.rs`·`derived.rs`·`forward.rs`가 `arch/deepseek2/`로, `kv.rs`는 슬롯 표·`KvRows`만 남기고 폭은 계획에서, `arch/mod.rs`의 `Arch::detect`, `MlaParams::read`의 f32 리터럴 넷 → `arch_get_f32`(`gguf`) | `crates/model/src/**`, `crates/gguf/src/lib.rs`(getter 한 개), `crates/gpu`·`gpu-gates`는 **`use` 줄만** | CPU 게이트 레시피 전부 동일, `gate-derived` 바이트 동일, `gate-alloc` 수 동일, lint 불상승, `check-arch` 초록 | — | S~M |
 | M2 | **`crates/gpu`의 arch 이관**: `GpuModel<B: ChainBody>`, `Residency<B>`, `dispatch`·`scratch`·`names`·`seed`·`lookup`·`kernels`·`model/probe`가 `arch/deepseek2/`로, `mla`·`moe` 필드가 `Body` 안으로, `Head`의 eps는 `head_eps()`에서 | `crates/gpu/src/model.rs`, `crates/gpu/src/model/**` → `arch/deepseek2/**`, `lib.rs`의 `mod`·`pub use` 줄 | `ptx-scan` 54행 동일, 648노드, eager = replay, e2e 집합 동일(두 패스), GPU 게이트 ~~15개~~ 16개, lint 불상승 | M1 | M — **`model.rs`를 만지는 라운드라 한 시점에 하나** |
-| M3 | **게이트·바이너리**: `gpu-gates/src/oracle/deepseek2.rs`(디렉터리·매니페스트·탭 이름 표), `DEFAULT_MODEL` 상수 → 도구 프로필이 주는 경로, `generate`·`gate_e2e`·`bloomery-decode`가 `AnyEngine` 위에서, 모르는 아키텍처는 오류 한 줄 exit 1 | `crates/gpu-gates/src/**`, `crates/model/src/bin/bloomery-decode.rs` | 게이트 ~~15개~~ 16개 출력 줄 동일; **FAIL-first**: V4.1 파일을 `generate`에 주면 지금은 어디서 어떻게 죽는지 기록 → 뒤에는 `unsupported architecture "deepseek41"` 한 줄 | M2 | S |
+| M3 | **게이트·바이너리**: `gpu-gates/src/oracle/deepseek2.rs`(디렉터리·매니페스트·탭 이름 표), `DEFAULT_MODEL` 상수 → 도구 프로필이 주는 경로, `generate`·`gate_e2e`·`bloomery-decode`가 ~~`AnyEngine` 위에서~~ 저마다 자기 아키텍처의 파일만 열고(정정 2026-12-27), 모르는 아키텍처는 오류 한 줄 exit 1 | `crates/gpu-gates/src/**`, `crates/model/src/bin/bloomery-decode.rs` | 게이트 ~~15개~~ 16개 출력 줄 동일; **FAIL-first**: V4.1 파일을 `generate`에 주면 지금은 어디서 어떻게 죽는지 기록 → 뒤에는 `unsupported architecture "deepseek41"` 한 줄 | M2 | S |
 | M4 | **도구 프로필**: `tools/ref/models/deepseek2.sh`(MODEL·IK 트리·플래그·프롬프트·PPL 셋·오라클 디렉터리), `ref-paths.sh`가 `BLOOMERY_MODEL`(기본 deepseek2)로 소스, 증인 블록이 모델 이름을 찍음, `check-arch.sh` 신설 | `tools/ref/**`, `tools/check-arch.sh`, `justfile` 레시피 한 줄 | 빈 환경에서 해석값 바이트 동일(tools6의 방법), `build-ref` md5 동일, shellcheck 불상승 | — | S |
 
 **파동**: {S0 ‖ M1 ‖ M4} → {M2} → {M3}. 첫 파동 셋은 파일이 겹치지 않는다(새 크레이트 / `crates/model` /

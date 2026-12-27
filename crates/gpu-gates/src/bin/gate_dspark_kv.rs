@@ -21,8 +21,6 @@
 //!    with `first` in the vocabulary raises nothing; with `first` past it the
 //!    step raises `FaultSite::TokenId`, its readback carries the word and the
 //!    site mask, and every logit of the row is NaN (finite in the vocabulary).
-//!
-//! PIN(2026-11-18): the dsref set's comparisons retired with the set (`main_x` and every layer's rows within the q8_1 bound of ik's, chained and alone; ik's K = V and its block and kv views of the rings); it was dumped from the Q3_K_M file and ik cannot read bq3km
 
 #[cfg(feature = "deepseek41")]
 fn main() -> std::process::ExitCode {

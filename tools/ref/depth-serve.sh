@@ -8,8 +8,8 @@
 #   bash tools/ref/depth-serve.sh --summary [LOG]    the two tables again from a log's ROW lines (stdin without LOG)
 #   bash tools/ref/depth-serve.sh --self-test        the stub test (the Mac and the box; tools/ref/card-tests/run.sh runs it)
 #
-# Why a server. `generate` refuses families the engine's AnyEngine does not open, and a per-family generate_* is a
-# second copy of the decode loop. `bloomery-serve` seats every family (crates/gpu-gates/src/bin/shared/serve_seats/)
+# Why a server. `generate` runs DeepSeek-V2 files alone, and a per-family generate_* is a second copy of the decode
+# loop. `bloomery-serve` seats every family (crates/gpu-gates/src/bin/shared/serve_seats/)
 # and answers a /completion with llama-server's `timings`, so one runner times any model, through the path a user
 # runs, at the serving defaults.
 #

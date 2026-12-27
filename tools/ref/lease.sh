@@ -140,7 +140,7 @@ LEASE_CARDS_RECORD=1
 # reads it (gpu-gate.sh, after its lock and again right before its binary starts) and lets the lock
 # go when it is held. So no wait runs in a circle, and a gate that takes its lock before the lease is
 # taken is the one the take waits out, a gate that reads the lease after it is the one that yields.
-# A gate lock held by an ancestor of this runner (tools/ref/dump-draft.sh takes the 3090's lock, then
+# A gate lock held by an ancestor of this runner (a runner that took the 3090's lock itself, then
 # the lease) is the run's own and is not waited for. Not BLOOMERY_* names — those are the binaries',
 # refused by name when the levers registry does not know them; these are the lease's own, and its
 # self-test scales its waits with them.
@@ -346,7 +346,7 @@ lease_gate_locks() {
 
 # __lease_lock_ancestor <lock file>: 0, and the pid on stdout, when this shell or an ancestor of it has a descriptor on the file that
 # carries the lock (/proc/<pid>/fdinfo, as lease_holders reads it): the run was started by the gate that holds it (a gate's binary
-# inherits the descriptor), or took it itself (tools/ref/dump-draft.sh), and waiting for it would wait for itself. BLOOMERY_LEASE_PROC names
+# inherits the descriptor), or took it itself, and waiting for it would wait for itself. BLOOMERY_LEASE_PROC names
 # another /proc tree, for the stub tests.
 __lease_lock_ancestor() {
   python3 - "$1" "${BLOOMERY_LEASE_PROC:-/proc}" "$$" << 'PY'

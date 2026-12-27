@@ -40,12 +40,6 @@ pub fn nextn_hnorm(l: usize) -> String {
     blk(l, "nextn.hnorm.weight")
 }
 
-/// The head's own RMS gain a conversion writes instead of sharing the
-/// model's `output_norm`.
-pub fn layer_output_norm(l: usize) -> String {
-    blk(l, "layer_output_norm.weight")
-}
-
 /// The block's own head norm, when the conversion writes one.
 pub fn nextn_shared_head_norm(l: usize) -> String {
     blk(l, "nextn.shared_head_norm.weight")

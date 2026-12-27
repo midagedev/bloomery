@@ -4957,7 +4957,7 @@ mod gate {
 
     /// s7 pick: s4's fault — layer 2's pool not host-resident once its pages
     /// are read in again — met by the engine's caller of the pick
-    /// (`HostTier::call_pick`, which `call_pick_routed` reaches), in a call
+    /// (`HostTier::call_pick`, which `call_pick_routed_scaled` reaches), in a call
     /// whose layer 3 pick admits an expert the host does not serve from
     /// resident pages either (`HOT`, its pages gone and never read back).
     /// Layer 2's pick admits nothing and leaves the layer's host map as it

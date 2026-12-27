@@ -111,10 +111,7 @@ impl MediaModel for Media {
 mod tests {
     use std::borrow::Cow;
 
-    use super::{
-        BEGIN_OF_IMAGE_ID, END_OF_IMAGE_ID, IMAGE_PLACEHOLDER, IMAGE_TOKEN_ID, Media, PAD_BLACK,
-        canvas_image, preprocess,
-    };
+    use super::{IMAGE_PLACEHOLDER, IMAGE_TOKEN_ID, Media, PAD_BLACK, canvas_image, preprocess};
     use crate::Rgb8;
     use crate::arch::glm5v::{CLIP, SizeRule};
     use crate::media::{MediaModel, PartJoin};
@@ -235,19 +232,6 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "image size 450x300: 404997 data bytes where the frame has 405000"
-        );
-    }
-
-    /// The marker ids are the text model's (`<|begin_of_image|>`, `<|image|>`, `<|end_of_image|>`).
-    #[test]
-    fn the_markers_are_the_text_models_ids() {
-        assert_eq!(
-            IMAGE_PLACEHOLDER,
-            "<|begin_of_image|><|image|><|end_of_image|>"
-        );
-        assert_eq!(
-            (BEGIN_OF_IMAGE_ID, IMAGE_TOKEN_ID, END_OF_IMAGE_ID),
-            (154_830, 154_854, 154_831)
         );
     }
 

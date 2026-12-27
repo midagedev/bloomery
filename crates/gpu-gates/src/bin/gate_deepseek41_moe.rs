@@ -3,8 +3,6 @@
 //! weights with seeded input, every layer, each token launched alone (the
 //! decode shape of the kernels).
 //!
-//! PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
-//!
 //! The input, per layer: `TOKENS` seeded activations of the model's width
 //! stand for the norm's output (`activations`), the router kernel's own ids
 //! on them pick each token's experts, and seeded activations of the experts'
@@ -807,7 +805,6 @@ mod gate {
             let input = seeded_input(&cx, &ly, &mut dv)?;
             tally.add(router_site(&cx, &ly, &input, &mut dv)?);
             tally.add(shared_site(&cx, &ly, &input, &mut dv)?);
-            // PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
             if ly.down_ty == GgmlType::Q4_K {
                 for p in routed_layer(&cx, &ly, &input, &mut dv, first_routed)? {
                     tally.add(p);
@@ -900,7 +897,6 @@ mod gate {
             ok1 &= idk == sel_k;
             let (wk_host, _, _) = weights_rule(&pk, &idk, scale);
             ok1 &= bits_equal(&wk, &wk_host);
-            // PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
         }
         let pass = ok1 && rel1 <= KERNEL_BAND && p1 <= 1.0 && rerun && tickets_zero;
         println!(
@@ -956,7 +952,6 @@ mod gate {
             u_rel = u_rel.max(max_rel_err(&u_op, &u64_)?);
             let ho = shared_act(ly.sh_down.ty, ht);
             y_rel = y_rel.max(max_rel_err(&yk, &row_dots(&ly.sh_down.rows, &ho)?)?);
-            // PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
         }
         let pass = h_exact
             && g_rel <= KERNEL_BAND
@@ -1277,7 +1272,6 @@ mod gate {
                 let (a, b) = (s * k, (s + 1) * k);
                 d_rel = d_rel.max(max_rel_err(&dk[a..b], &r.d)?);
             }
-            // PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
         }
         let pass = h_exact
             && g_rel <= KERNEL_BAND

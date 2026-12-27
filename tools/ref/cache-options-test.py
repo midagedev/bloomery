@@ -5,8 +5,8 @@ Run with --self-test. CACHE_OPTIONS_TEST_ROOT selects a checkout for FAIL-before
 runs; CACHE_OPTIONS_TEST_FILTER selects unittest method names (for example,
 wrapper_missing). Each wrapper case copies its complete, unchanged entry script,
 plus tools/ref/cache-options.sh and tools/grep-answer.sh when present. No other
-production implementation is copied: ref-paths.sh, ref-build-common.sh, lease.sh
-and build-dump.sh are fixture-only boundaries. The actual wrapper runs its Git/prerequisite,
+production implementation is copied: ref-paths.sh, lease.sh and build-dump.sh
+are fixture-only boundaries. The actual wrapper runs its Git/prerequisite,
 configure, comparison and lease/build control flow.
 
 Git, patch identity and privileged commands accept only enumerated fixture invocations.
@@ -55,17 +55,7 @@ args = sys.argv[1:]
 candidate = os.environ["FIXTURE_CANDIDATE"]
 kind = os.environ["FIXTURE_KIND"]
 source = "/home/user/ik_llama.cpp"
-pin = {"cand": "ed27bf7e", "mimo2": "043ced9a", "draft": "db517b69"}[kind]
-patched = ("src/llama-hparams.h", "src/llama-hparams.cpp", "src/llama-load-tensors.cpp",
-           "src/graphs/build_deepseek4.cpp")
-# The one form of the scratch path every check compares against: the fixture
-# hands it over resolved, so a path under a symlinked temp root (/var ->
-# /private/var) still reads as inside the scratch directory.
-scratch = Path(os.environ["FIXTURE_SCRATCH"])
-
-def under_scratch(path):
-    # The one path check: inside the scratch directory, symlinks resolved.
-    return Path(path).resolve().is_relative_to(scratch)
+pin = {"cand": "ed27bf7e", "mimo2": "043ced9a"}[kind]
 
 def reject():
     print("unexpected fixture invocation: " + repr([name, *args]), file=sys.stderr)
@@ -81,26 +71,12 @@ with open(os.environ["FIXTURE_AUDIT"], "a", encoding="utf-8") as out:
 if name == "sudo":
     prefix = ["-u", "user", "env", "HOME=/home/user",
               "PATH=/usr/local/cuda/bin:/usr/bin:/bin"]
-    allowed = ("git", "cmake", "tee", "mktemp", "mkdir", "sed", "python3") if kind == "draft" else ("git", "cmake", "tee")
-    if args[:5] != prefix or len(args) < 6 or args[5] not in allowed:
+    if args[:5] != prefix or len(args) < 6 or args[5] not in ("git", "cmake", "tee"):
         reject()
     # Do not install the wrapper's real-machine PATH or HOME in this fixture.
     sys.exit(subprocess.run(args[5:], env=os.environ).returncode)
 elif name == "git":
-    if kind == "draft":
-        if args in (["-C", "/home/user/ik-idxkey", "rev-parse", pin + "^{commit}"],
-                    ["-C", candidate, "rev-parse", "HEAD"]):
-            print("fixture-base")
-        elif (len(args) == 4 and args[:3] == ["-C", candidate, "show"] and
-              args[3] in [pin + ":" + path for path in patched]):
-            print("original")
-        elif args == ["-C", candidate, "diff", "--name-only", pin]:
-            print("\n".join(patched))
-        elif args == ["-C", candidate, "diff", "--stat", pin]:
-            print("fixture patched files")
-        elif args != ["-C", candidate, "status", "--porcelain", "--untracked-files=all"]:
-            reject()
-    elif args == ["patch-id", "--stable"]:
+    if args == ["patch-id", "--stable"]:
         patch = sys.stdin.read()
         if patch not in ("fixture-patch-49ef19d0\n", "fixture-patch-5bf8f0fe\n"):
             reject()
@@ -130,8 +106,7 @@ elif name == "find":
     if kind != "mimo2" or args != [source + "/.git", "!", "-user", "user", "-print", "-quit"]:
         reject()
 elif name == "tee":
-    draft_path = len(args) == 1 and under_scratch(args[0])
-    if not ((kind == "draft" and draft_path) or (kind == "mimo2" and args == [candidate + "/PROVENANCE"])):
+    if kind != "mimo2" or args != [candidate + "/PROVENANCE"]:
         reject()
     value = sys.stdin.buffer.read()
     Path(args[0]).write_bytes(value)
@@ -144,8 +119,6 @@ elif name == "cmake":
     if kind == "mimo2":
         configure.append("-DGGML_IQK_FA_ALL_QUANTS=ON")
         targets.append("llama-tokenize")
-    elif kind == "draft":
-        targets.append("llama-spec-bench")
     if args == configure:
         event("configure")
     elif (len(args) == 5 + len(targets) and args[:3] == ["--build", candidate + "/build", "-j"]
@@ -154,29 +127,6 @@ elif name == "cmake":
         sys.exit(88)
     else:
         reject()
-elif name == "sha256sum":
-    if kind != "draft" or args != ["/home/user/ik-dsv41-draft.py"]:
-        reject()
-    # The fixed patch identity is an external provenance boundary, like Git above.
-    print("4eeb56aa1d75b470b556bab87ab90a467c8e4942b3269c9c15a3c78db0b1bc60  " + args[0])
-elif name == "mktemp":
-    if kind != "draft" or args != ["-d", "/tmp/dsv41-draft.XXXXXX"]:
-        reject()
-    scratch.mkdir()
-    print(scratch)
-elif name == "mkdir":
-    if kind != "draft" or len(args) != 2 or args[0] != "-p" or not under_scratch(args[1]):
-        reject()
-    Path(args[1]).mkdir(parents=True, exist_ok=True)
-elif name == "sed":
-    expected = 's|^ROOT = .*|ROOT = "' + str(scratch) + '/src/"|'
-    if kind != "draft" or args != [expected, "/home/user/ik-dsv41-draft.py"]:
-        reject()
-    sys.exit(subprocess.run(["/usr/bin/sed", expected, os.environ["FIXTURE_PATCH"]]).returncode)
-elif name == "python3":
-    if kind != "draft" or args != [str(scratch / "patch.py")]:
-        reject()
-    sys.exit(subprocess.run([sys.executable, *args]).returncode)
 else:
     reject()
 '''
@@ -195,10 +145,6 @@ class Fixture:
         put(self.bin / "nproc", "#!/bin/sh\nprintf '4\\n'\n", True)
         self.events = self.root / "events"
         self.audit = self.root / "audit"
-        # The scratch directory the draft wrapper's mktemp hands out, resolved:
-        # the temp root sits under a symlink on the Mac (/var -> /private/var),
-        # so the printed path and the compared paths must be the same form.
-        self.scratch = (self.root / "scratch").resolve()
         self.env = {
             "PATH": str(self.bin) + os.pathsep + "/usr/bin:/bin",
             "HOME": str(self.root / "home"),
@@ -206,7 +152,6 @@ class Fixture:
             "FIXTURE_HOME": str(self.root / "home"),
             "FIXTURE_REFERENCE": str(self.reference),
             "FIXTURE_CANDIDATE": str(self.candidate),
-            "FIXTURE_SCRATCH": str(self.scratch),
             "FIXTURE_EVENTS": str(self.events),
             "FIXTURE_AUDIT": str(self.audit),
             "BLOOMERY_BUILD_BOUND": "60",
@@ -224,17 +169,9 @@ class Fixture:
     def fail_utility(self, name):
         put(self.bin / name, "#!/bin/bash\nprintf 'fixture " + name + " failure\\n' >&2\nexit 73\n", True)
 
-    def install_boundaries(self, kind):
-        names = ["sudo", "git", "find", "tee", "cmake"]
-        if kind == "draft":
-            names += ["sha256sum", "mktemp", "mkdir", "sed", "python3"]
-        for name in names:
+    def install_boundaries(self):
+        for name in ("sudo", "git", "find", "tee", "cmake"):
             put(self.bin / name, "#!" + sys.executable + "\n" + BOUNDARY, True)
-
-    def boundary(self, name, *args):
-        return subprocess.run([str(self.bin / name), *map(str, args)], cwd=self.root,
-                              env=self.env, capture_output=True, text=True, timeout=30,
-                              input="")
 
     def helper(self, function, *args):
         return subprocess.run(
@@ -252,22 +189,9 @@ class Fixture:
                 target = self.root / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, target)
-        kind = {"build-ik-cand.sh": "cand", "build-ik-mimo2.sh": "mimo2", "build-dump-draft.sh": "draft"}[script]
+        kind = {"build-ik-cand.sh": "cand", "build-ik-mimo2.sh": "mimo2"}[script]
         self.env["FIXTURE_KIND"] = kind
-        if kind == "draft":
-            self.env["FIXTURE_PATCH"] = str(self.root / "draft-patch.py")
-            patched = ("src/llama-hparams.h", "src/llama-hparams.cpp", "src/llama-load-tensors.cpp",
-                       "src/graphs/build_deepseek4.cpp")
-            for relative in patched:
-                put(self.candidate / relative, "patched\n")
-            put(Path(self.env["FIXTURE_PATCH"]),
-                'ROOT = ""\nfrom pathlib import Path\n'
-                f'for name in {tuple(path.removeprefix("src/") for path in patched)!r}:\n'
-                '    Path(ROOT, name).write_text("patched\\n")\n')
-            put(self.root / "tools/ref/ref-build-common.sh",
-                "REF_BIN=" + shlex.quote(str(self.root / "out")) + "\nHERE=" + shlex.quote(str(self.root)) + "\n")
-            self.env["DRAFT_IK"] = str(self.candidate)
-        self.install_boundaries(kind)
+        self.install_boundaries()
         profile = (
             "IK=" + shlex.quote(str(self.reference if kind == "cand" else self.candidate)) + "\n"
             "CAND_IK=" + shlex.quote(str(self.candidate)) + "\n"
@@ -438,15 +362,14 @@ class CacheOptions(unittest.TestCase):
         self.assertEqual(events, ["configure", "lease", "build"] if expected == 88 else ["configure"],
                          f"{label}: unexpected control-flow events {events}\n{result.stdout}\n{result.stderr}")
         audit = fixture.audit.read_text()
-        operations = ("rev-parse", "show", "diff", "status") if fixture.env["FIXTURE_KIND"] == "draft" else ("rev-parse", "show", "patch-id", "status")
-        for operation in operations:
+        for operation in ("rev-parse", "show", "patch-id", "status"):
             self.assertIn(operation, audit)
         if fixture.env["FIXTURE_KIND"] == "mimo2":
             self.assertIn("find:", audit)
             self.assertIn("tee:", audit)
 
     def test_wrapper_missing_and_directory_caches(self):
-        for script in (*WRAPPERS, "build-dump-draft.sh"):
+        for script in WRAPPERS:
             for side in ("reference", "candidate"):
                 for state in (None, "directory"):
                     with self.subTest(wrapper=script, side=side, state=state):
@@ -471,48 +394,17 @@ class CacheOptions(unittest.TestCase):
                     reference = Path("/home/user/ik-idxkey") if script == "build-ik-mimo2.sh" else fixture.reference
                     self.check_options_output(result, expected, rows, script.removesuffix(".sh"), reference, fixture.candidate)
 
-    def test_draft_failed_snapshots_stop_before_lease(self):
-        fixture = self.fixture()
-        fixture.cache(fixture.reference, SELECTED)
-        fixture.cache(fixture.candidate, SELECTED)
-        fixture.fail_cache_sort()
-        result = fixture.wrapper("build-dump-draft.sh")
-        self.wrapper_events(fixture, result, 2, "draft-failed-cache-sorts")
-        self.context(result, "build-dump-draft", Path("/home/user/ik-idxkey/build/CMakeCache.txt"))
-
-    def test_draft_strict_comparison(self):
-        for name, reference, candidate, expected, _ in self.comparison_cases():
-            strict = 88 if name in ("identical", "full-equals-identical", "both-empty", "both-noise", "both-found-only") else 1
-            with self.subTest(case=name):
+    def test_wrapper_failed_snapshots_stop_before_lease(self):
+        for script in WRAPPERS:
+            with self.subTest(wrapper=script):
                 fixture = self.fixture()
-                fixture.cache(fixture.reference, reference)
-                fixture.cache(fixture.candidate, candidate)
-                result = fixture.wrapper("build-dump-draft.sh")
-                self.wrapper_events(fixture, result, strict, f"draft-{name}")
-
-    def test_draft_comparison_error_stops_before_lease(self):
-        fixture = self.fixture()
-        fixture.cache(fixture.reference, SELECTED)
-        fixture.cache(fixture.candidate, SELECTED)
-        fixture.fail_utility("diff")
-        result = fixture.wrapper("build-dump-draft.sh")
-        self.wrapper_events(fixture, result, 2, "draft-failed-comparison")
-
-    def test_draft_boundary_paths_outside_the_scratch_are_refused(self):
-        fixture = self.fixture()
-        fixture.env["FIXTURE_KIND"] = "draft"
-        fixture.install_boundaries("draft")
-        fixture.boundary("mktemp", "-d", "/tmp/dsv41-draft.XXXXXX")
-        inside = fixture.scratch / "inside.txt"
-        result = fixture.boundary("tee", inside)
-        self.assertEqual(result.returncode, 0,
-                         f"inside the scratch: rc={result.returncode}\n{result.stderr}")
-        self.assertTrue(inside.exists())
-        outside = fixture.root / "outside.txt"
-        result = fixture.boundary("tee", outside)
-        self.assertEqual(result.returncode, 97,
-                         f"outside the scratch: rc={result.returncode}\n{result.stderr}")
-        self.assertFalse(outside.exists())
+                fixture.cache(fixture.reference, SELECTED)
+                fixture.cache(fixture.candidate, SELECTED)
+                fixture.fail_cache_sort()
+                result = fixture.wrapper(script)
+                self.wrapper_events(fixture, result, 2, f"{script}-failed-cache-sorts")
+                reference = Path("/home/user/ik-idxkey") if script == "build-ik-mimo2.sh" else fixture.reference
+                self.context(result, script.removesuffix(".sh"), reference / "build/CMakeCache.txt")
 
 
 def self_test():

@@ -160,16 +160,6 @@ impl Slabs {
     }
 }
 
-/// The GGML type an IQ kind writes.
-#[must_use]
-pub fn target_type(k: IqKind) -> GgmlType {
-    match k {
-        IqKind::Iq1S => GgmlType::IQ1_S,
-        IqKind::Iq2Xxs => GgmlType::IQ2_XXS,
-        IqKind::Iq3Xxs => GgmlType::IQ3_XXS,
-    }
-}
-
 /// The card's rate for a kind, in weights per second: the search kernel's rows in `docs/research/iq-quant-card.md`
 /// (derived terms of `--plan`, never a measurement of this run; `tools/ref/quant-measure.sh` is the measurement).
 /// `None` for a kind the card has no kernels of.

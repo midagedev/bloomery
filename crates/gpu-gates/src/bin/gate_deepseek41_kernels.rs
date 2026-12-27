@@ -9,8 +9,6 @@
 //! it keeps its name `gate_deepseek41_<name>` in the lines it prints and in
 //! its errors.
 //!
-//! PIN(2026-11-18): the real-file ik set retired, and with it the rope, woa and chain_glue arms, every clause of which compared with the dump; ik cannot read bq3km's engram schema; no fixture set carries these clauses
-//!
 //! `gate_deepseek41_kernels [GATE...]` runs the named gates, or all six in
 //! the order below; a gate that fails does not stop the next one, and the
 //! process ends red when any failed (`shared/gate_set.rs`).

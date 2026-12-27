@@ -57,10 +57,6 @@ const WHAT: &str = "mistrallarge4 session";
 /// of rows through the common walk ([`Batch::batch`]).
 pub const PROMPT_FEED: &str = "batch";
 
-/// A Mistral Large 4 session: the body's stores per position, its resident
-/// sequences parked through its `Slots`.
-pub type MistralLarge4Session = crate::Session<Body>;
-
 impl Batch for Body {
     type Inputs = PlanInputs;
     type Sequences = ResidentSequences;

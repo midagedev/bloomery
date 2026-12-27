@@ -337,12 +337,6 @@ impl<R: RouterEntry> Routed<R> {
         }
         gpu.elem().enqueue_add(stream, x1, &b.out, m * n, dest)
     }
-
-    /// The last unit's picks, [`RouterEntry::N_USED`] a row in rank order.
-    #[must_use]
-    pub fn col_route_ids(&self) -> Option<&DeviceBuffer<u32>> {
-        self.cols.as_ref().map(|b| &b.ids)
-    }
 }
 
 #[cfg(test)]

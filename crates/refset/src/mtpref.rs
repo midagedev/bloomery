@@ -2,21 +2,20 @@
 //! graph ik computes on its MTP context while the target decodes a fixed
 //! prompt with one MTP draft token a round, block by block.
 //!
-//! The manifest has a draft set's shape ([`crate::dsref`]): a node dump's
-//! rows with four more columns on every `tensor`, `input` and `int` row —
-//! `block`, `row`, `accepted`, `graph` — and the `draft`, `verify` and
-//! `plain` rows. What is its own: the graph labels, the MTP op ik ran
-//! ([`Graph`]); a draft file only for a family that names one
-//! (`# draft_model`: Qwen3.8's shared draft beside its target; GLM's NextN
-//! block is the target file's, and its sets state none); and one proposal a
-//! block, which must equal the target's token at the draft row
-//! exactly when ik accepted it. A file is named
+//! The manifest is a node dump's ([`crate::ik`]) with four more columns on
+//! every `tensor`, `input` and `int` row — `block`, `row`, `accepted`, `graph`
+//! (the MTP op ik ran, [`Graph`]) — and three more row kinds, each with its
+//! column line: `draft` (the block's proposal), `verify` (what the target made
+//! of the block), `plain` (a step decoded without the draft). A set names a
+//! draft file only for a family that has one (`# draft_model`: Qwen3.8's
+//! shared draft beside its target; GLM's NextN block is the target file's, and
+//! its sets state none). A block holds one proposal, which must equal the
+//! target's token at the draft row exactly when ik accepted it. A file is named
 //! `<b<block> | w>.<graph>.<stem>.<occurrence>[.input][.logical].<ext>`: `w`
 //! for the prompt warmup, block −1.
 
 use crate::RefError;
 use crate::columns::Columns;
-use crate::dsref::{Draft, Plain, Verify};
 use crate::family::Family;
 use crate::ik::{
     FileElem, IntRow, Layout, RefRow, RowKind, dump_file_name, parse_int_row, parse_ref_row,
@@ -91,6 +90,47 @@ impl Deref for MtpInt {
     fn deref(&self) -> &IntRow {
         &self.int
     }
+}
+
+/// A `draft` row: row `row` of block `block`'s last proposals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Draft {
+    pub block: i32,
+    pub row: usize,
+    pub token: u32,
+}
+
+/// A `verify` row: what the target made of a block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verify {
+    pub block: i32,
+    /// The target position the round started at.
+    pub pos: u64,
+    /// The token the block starts from.
+    pub id_last: u32,
+    /// Whether `id_last` came from the previous round's carry (`1`).
+    pub carry: u32,
+    /// The tokens ik proposed and accepted, its own metrics.
+    pub drafted: u64,
+    pub accepted: usize,
+    /// The target tokens the round committed.
+    pub target: Vec<u32>,
+}
+
+impl Verify {
+    /// The target's token for each draft row, in order.
+    #[must_use]
+    pub fn targets(&self) -> &[u32] {
+        let skip = usize::from(self.carry == 0).min(self.target.len());
+        &self.target[skip..]
+    }
+}
+
+/// A `plain` row: a step decoded without the draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plain {
+    pub pos: u64,
+    pub token: u32,
 }
 
 /// An MTP draft set's whole manifest.
@@ -568,19 +608,6 @@ impl MtpSet {
         let p = self.dir.join(MtpSet::file_name(r, layout, FileElem::I32));
         let v = i32s_of(&crate::columns::bytes32(&p)?);
         self.count(&p, v.len() as u64, r.count(), r.ne)?;
-        Ok(v)
-    }
-
-    /// The values of int row `r`'s file: as many as its `count`.
-    pub fn int_values(&self, r: &MtpInt) -> Result<Vec<i32>, RefError> {
-        let p = self.dir.join(&r.file);
-        let v = i32s_of(&crate::columns::bytes32(&p)?);
-        if v.len() as u64 != r.count {
-            return Err(RefError::malformed(
-                p.display(),
-                format!("{} ids, manifest {}", v.len(), r.count),
-            ));
-        }
         Ok(v)
     }
 

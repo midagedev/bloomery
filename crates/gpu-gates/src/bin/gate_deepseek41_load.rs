@@ -9,7 +9,6 @@
 //! and RopeTable), so the fixture tier runs all six; the steps check (iii) builds are the decode-step
 //! positions of `ds41_tier::DECODE_SETS` over a synthetic id sequence in both tiers (the ids feed the
 //! plan's engram window).
-//! PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; the check read the sets' ids and positions as input only, and the synthetic sequence the fixture tier used feeds both tiers
 //!
 //! - (i) segments: every segment the plan puts on the card is resident at the
 //!   plan's buffer bytes, nothing else is, and the total is the card's dense +

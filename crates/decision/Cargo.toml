@@ -9,15 +9,6 @@ description = "The decision models' request encoders, heads and answers on the h
 [lib]
 name = "decision"
 
-[[bin]]
-name = "decision_encode"
-path = "src/bin/decision_encode.rs"
-
-[[bin]]
-name = "decision_answer"
-path = "src/bin/decision_answer.rs"
-required-features = ["safetensors"]
-
 [[test]]
 name = "clef"
 required-features = ["safetensors"]

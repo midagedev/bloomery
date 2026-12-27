@@ -344,12 +344,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The header prints the epsilon as 9.999999747378752e-06: that f64 is the f32 1e-5.
-    #[test]
-    fn the_files_epsilon_is_the_f32_one() {
-        assert_eq!(9.999_999_747_378_752e-6_f64 as f32, super::EPS);
-    }
-
     /// The constants are the f32 bits of the header's CLIP values (printed there as f64).
     #[test]
     fn clip_constants_are_the_files_f32_values() {

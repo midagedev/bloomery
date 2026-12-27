@@ -20,7 +20,6 @@
 //!   tie band.
 //! - [`ik`]: ik's node dumps (`tools/ref/dump_ref.cpp`), the v1 and v2
 //!   `MANIFEST.tsv` and the files its rows name.
-//! - [`dsref`]: ik's DSpark draft sets (`tools/ref/dump_draft.cpp`).
 //! - [`mtpref`]: ik's MTP draft sets (`tools/ref/dump_mtp.cpp`).
 //! - [`lcppdspark`]: llama.cpp's DSpark draft calls and the rows the draft was fed
 //!   (`tools/ref/dump-ml4-dspark.sh`).
@@ -57,7 +56,6 @@ pub mod census;
 pub mod clefvis;
 mod columns;
 pub mod dequant;
-pub mod dsref;
 pub mod emb2;
 pub mod family;
 pub mod fixture;

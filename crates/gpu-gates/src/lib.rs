@@ -27,7 +27,6 @@ pub mod ds41_meta;
 #[cfg(all(feature = "deepseek41", feature = "checkpoint"))]
 pub mod ds41_preflight;
 pub mod ds41_r8;
-pub mod engine;
 pub mod flash_band;
 pub mod flip;
 pub mod gemm32;
@@ -408,13 +407,13 @@ pub fn eos_token_id(split: &Split) -> Result<u32, GateError> {
 }
 
 /// Err unless `split` is a model file of architecture `arch`. The error names
-/// `recipe`, the `just` recipe that picks `arch`'s model profile.
+/// `recipe`, the `just` recipe that runs `arch`'s model.
 pub fn expect_arch(split: &Split, arch: Arch, recipe: &str) -> Result<(), GateError> {
     let want = arch.name();
     if split.architecture() != Some(want) {
         return Err(format!(
-            "the model file is {:?}, want {want} — run through `just {recipe}`, \
-             which picks the {want} profile",
+            "the model file is {:?}, want {want} — run `just {recipe}` on a \
+             {want} profile (BLOOMERY_MODEL)",
             split.architecture()
         )
         .into());

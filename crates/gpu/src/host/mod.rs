@@ -1465,26 +1465,14 @@ impl<H: HostExperts> HostTier<H> {
 
     /// [`HostTier::call_pick`] at `key`'s layer from the routed ids of
     /// `key`'s download ([`HostTier::routed_ids`], which waits for its
-    /// copies), counted into `counts` — one count per expert of the slot
-    /// map, the caller's buffer, reused. Refused by name before the pick: a
-    /// routed id past the map's experts, and every refusal of the two it
-    /// calls.
-    pub fn call_pick_routed(
-        &mut self,
-        stream: &CudaStream,
-        key: BatchKey,
-        counts: &mut Vec<u32>,
-        cap: usize,
-    ) -> Result<swap::CallPick, GpuError> {
-        self.pick_routed(stream, key, counts, cap, (1, "HostTier::call_pick_routed"))
-    }
-
-    /// [`HostTier::call_pick_routed`] with every routed id counted `scale`
-    /// times: a walk whose units share one pick per layer prices it at the
-    /// group's width — the first unit's routing, standing for `scale` units
-    /// of its width — so the pick's floor and the ring's rule read the
-    /// group's counts. Refused by name as `call_pick_routed` is, and a
-    /// `scale` of 0 or a count past `u32`.
+    /// copies), each counted `scale` times into `counts` — one count per
+    /// expert of the slot map, the caller's buffer, reused. A walk whose
+    /// units share one pick per layer prices it at the group's width — the
+    /// first unit's routing, standing for `scale` units of its width — so the
+    /// pick's floor and the ring's rule read the group's counts; a unit
+    /// picked alone is a `scale` of 1. Refused by name before the pick: a
+    /// routed id past the map's experts, a `scale` of 0, a count past `u32`,
+    /// and every refusal of the two it calls.
     pub fn call_pick_routed_scaled(
         &mut self,
         stream: &CudaStream,
@@ -1493,26 +1481,7 @@ impl<H: HostExperts> HostTier<H> {
         cap: usize,
         scale: u32,
     ) -> Result<swap::CallPick, GpuError> {
-        self.pick_routed(
-            stream,
-            key,
-            counts,
-            cap,
-            (scale, "HostTier::call_pick_routed_scaled"),
-        )
-    }
-
-    /// The pick of [`HostTier::call_pick_routed`] and its scaled form:
-    /// `(scale, what)` the count scale and the name its refusals carry.
-    fn pick_routed(
-        &mut self,
-        stream: &CudaStream,
-        key: BatchKey,
-        counts: &mut Vec<u32>,
-        cap: usize,
-        (scale, what): (u32, &'static str),
-    ) -> Result<swap::CallPick, GpuError> {
-        self.count_routed(key, counts, scale, what)?;
+        self.count_routed(key, counts, scale, "HostTier::call_pick_routed_scaled")?;
         self.call_pick(stream, key.layer, counts, cap)
     }
 
@@ -1538,43 +1507,22 @@ impl<H: HostExperts> HostTier<H> {
     }
 
     /// [`HostTier::call_pick`] under the stream rule's walk: `key`'s routed
-    /// ids counted into `counts` as [`HostTier::call_pick_routed`] counts
-    /// them, the layer's host experts read off this tier's map, and the
+    /// ids counted into `counts` as [`HostTier::call_pick_routed_scaled`]
+    /// counts them, the layer's host experts read off this tier's map, and the
     /// walk's plan ([`runtime::xsplit::admit_walk`], at the unit's own
     /// constants from [`runtime::xsplit::unit_constants`]: `k` with the
     /// burst share over that inherited host set and the card tail
     /// `card_tail_us_per_pick` µs a card pick prices, each admit's return
     /// priced at `ret`) set on the machine — the plan's floor as the call's
     /// floor, its backlog bound as the pick path's, never under the
-    /// machine's queue floor of a ring's worth — before the pick runs.
-    /// Refused by name by everything the counting, the walk and the pick
-    /// refuse.
-    pub fn call_pick_walk(
-        &mut self,
-        stream: &CudaStream,
-        key: BatchKey,
-        counts: &mut Vec<u32>,
-        k: xsplit::Constants,
-        card_tail_us_per_pick: f64,
-        ret: xsplit::ReturnCost,
-    ) -> Result<swap::CallPick, GpuError> {
-        self.pick_walk(
-            stream,
-            key,
-            counts,
-            (k, card_tail_us_per_pick, ret),
-            (1, "HostTier::call_pick_walk"),
-        )
-    }
-
-    /// [`HostTier::call_pick_walk`] with every routed id counted `scale`
-    /// times ([`HostTier::call_pick_routed_scaled`]): the walk, the floor and
-    /// the backlog bound are priced at the group's width, and the stream
-    /// rule's counts the caller reuses for the layer's stream are the same
-    /// scaled counts.
+    /// machine's queue floor of a ring's worth — before the pick runs. The
+    /// walk, the floor and the backlog bound are priced at the group's width,
+    /// and the stream rule's counts the caller reuses for the layer's stream
+    /// are the same scaled counts. Refused by name by everything the
+    /// counting, the walk and the pick refuse.
     #[allow(
         clippy::too_many_arguments,
-        reason = "call_pick_walk's arguments and the group's count scale (rust-quality R8)"
+        reason = "the pick's arguments, the walk's three prices and the group's count scale (rust-quality R8)"
     )]
     pub fn call_pick_walk_scaled(
         &mut self,
@@ -1586,26 +1534,8 @@ impl<H: HostExperts> HostTier<H> {
         ret: xsplit::ReturnCost,
         scale: u32,
     ) -> Result<swap::CallPick, GpuError> {
-        self.pick_walk(
-            stream,
-            key,
-            counts,
-            (k, card_tail_us_per_pick, ret),
-            (scale, "HostTier::call_pick_walk_scaled"),
-        )
-    }
-
-    /// The pick of [`HostTier::call_pick_walk`] and its scaled form:
-    /// `(scale, what)` the count scale and the name its refusals carry.
-    fn pick_walk(
-        &mut self,
-        stream: &CudaStream,
-        key: BatchKey,
-        counts: &mut Vec<u32>,
-        (k, card_tail_us_per_pick, ret): (xsplit::Constants, f64, xsplit::ReturnCost),
-        (scale, what): (u32, &'static str),
-    ) -> Result<swap::CallPick, GpuError> {
-        self.count_routed(key, counts, scale, what)?;
+        const WHAT: &str = "HostTier::call_pick_walk_scaled";
+        self.count_routed(key, counts, scale, WHAT)?;
         let mut host = Vec::new();
         if let Some(row) = self.slots.row(key.layer) {
             for (id, &e) in (0u32..).zip(row) {
@@ -1615,9 +1545,9 @@ impl<H: HostExperts> HostTier<H> {
             }
         }
         let unit = xsplit::unit_constants(&k, card_tail_us_per_pick, counts, &host)
-            .map_err(|e| GpuError::shape(what, format!("layer {}: {e}", key.layer)))?;
+            .map_err(|e| GpuError::shape(WHAT, format!("layer {}: {e}", key.layer)))?;
         let plan = xsplit::admit_walk(counts, &host, &unit, swap::RING_SLOTS as u64, ret)
-            .map_err(|e| GpuError::shape(what, format!("layer {}: {e}", key.layer)))?;
+            .map_err(|e| GpuError::shape(WHAT, format!("layer {}: {e}", key.layer)))?;
         self.call_floor(plan.floor)?;
         if plan.backlog > 0 {
             self.call_backlog(plan.backlog)?;
@@ -2024,7 +1954,7 @@ impl<H: HostExperts> HostTier<H> {
     /// Layer `unit.layer` of the walk's unit `unit` (its serve's key), of
     /// `cols` columns, on the expert stream
     /// ([`xstream::XStream::layer`]) from the unit's `counts` (one a router
-    /// expert, as [`HostTier::call_pick_routed`] counted them) after a pick
+    /// expert, as [`HostTier::call_pick_routed_scaled`] counted them) after a pick
     /// that admitted `admitted`: the layer's host experts and its stage row
     /// read off this tier's map, the stage stacks' experts its capacity.
     /// The streamed experts leave the batch port's serve of the layer until

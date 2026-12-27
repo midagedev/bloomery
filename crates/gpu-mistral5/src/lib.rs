@@ -11,8 +11,7 @@
 //! - [`route`]: the router of a step and of a short verify, a token's own blocks of one launch: the
 //!   common router's bits without its serial walk;
 //! - [`lin`]: a dense projection by the name of its resident weight (the common sites);
-//! - [`block`]: the block program, the mixer slot ([`block::Mixer`]) and the early hand-off of the
-//!   routed branch's inputs ([`block::Program::routed_inputs`]);
+//! - [`block`]: the block program and the mixer slot ([`block::Mixer`]);
 //! - [`mixer`]: the GDP and DSA attention mixers with their sequence state and the pass's words;
 //! - [`media`]: image rows in a prompt call (`MediaBody` for the body: the spans' rows replace the
 //!   embeddings of their positions);

@@ -192,11 +192,6 @@ impl Row {
             Kind::Folder => self.repo.to_owned(),
         }
     }
-
-    /// Whether the row's revision is a commit rather than [`FLOATING`].
-    pub fn is_pinned(&self) -> bool {
-        self.revision != FLOATING
-    }
 }
 
 /// A model the catalog names and the rows it can start from.
@@ -1139,11 +1134,6 @@ pub fn paged_note(plan: &Plan) -> Option<String> {
             plan.paged_bytes
         )
     })
-}
-
-/// The chosen row as the JSON contract's `pick` object.
-pub fn pick_json(picked: &Picked) -> serde_json::Value {
-    serde_json::Value::Object(pick_fields(picked))
 }
 
 /// One model's entry of the JSON contract: its name and seat, the pick (`null` when nothing

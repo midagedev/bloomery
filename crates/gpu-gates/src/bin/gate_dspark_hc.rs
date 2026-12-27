@@ -32,8 +32,6 @@
 //!    `tokens` and `tokens_p` return the host's head ids, the corrected
 //!    logits equal the host's bit for bit, and the probabilities equal the
 //!    host transcription of `argmax_p_rows_fault`'s softmax.
-//!
-//! PIN(2026-11-18): the dsref set's oracle diagnostics (ik's HC_PRE and Markov rows, block 0) retired with the set; ik cannot read bq3km's engram schema; they pinned nothing
 
 #[cfg(feature = "deepseek41")]
 fn main() -> std::process::ExitCode {
@@ -67,7 +65,7 @@ mod gate {
     const NAME: &str = "gate_dspark_hc";
     /// Corpus ids the Markov checks take, then the three edge ids.
     const CORPUS_IDS: usize = 64;
-    /// Rows of the chained Markov check (the dsref set's block width).
+    /// Rows of the chained Markov check.
     const CHAIN: usize = 3;
     /// The reduced head's synthetic shapes: target rows of `w1`, head rows of
     /// `w2` and the logits, and the rows of its chained step.

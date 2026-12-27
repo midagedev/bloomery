@@ -1338,10 +1338,10 @@ pub struct CardSharedAddArgs<'a> {
     pub y: &'a mut DeviceBuffer<f32>,
 }
 
-/// [`Q38Kernels::enqueue_card_tier_shared_add`]'s arguments: `m` tokens'
-/// [`SLOTS`] slots — the card's down outputs and the tier's rows, slot-major
-/// (`n` values a slot), the router's weights ([`W_PITCH`] a token, the
-/// shared expert's gate last), the card places (below `n_card`, else
+/// [`Q38Kernels::enqueue_card_tier_shared_add_slots`]'s arguments: `m`
+/// tokens' routed slots — the card's down outputs and the tier's rows,
+/// slot-major (`n` values a slot), the router's weights (`slots + 1` a token,
+/// the shared expert's gate last), the card places (below `n_card`, else
 /// [`HOST`]) and the tier places (below `n_tier`, else [`HOST`]) — the host
 /// tier's routed sums and the shared expert's outputs (`[m][n]` each), the
 /// sink and the output.
@@ -1838,28 +1838,19 @@ impl Q38Kernels {
     /// Enqueue the join of a tier layer ([`CardTierSharedAddArgs`], module
     /// doc): the card's and the tier's slots' sum in slot order, then the
     /// combine with the host's sum and the shared expert's gated output.
-    /// `down` and `trows` `SLOTS·n·m` values, `w` `W_PITCH·m`, `sel` and
-    /// `tsel` `SLOTS·m`, `hsum`, `sh` and `y` `n·m`. A layer with no card or
-    /// no tier expert is refused by name: the card alone joins by
-    /// [`Q38Kernels::enqueue_card_shared_add`]. One launch. Asynchronous,
-    /// allocation-free, capturable.
-    pub fn enqueue_card_tier_shared_add(
-        &self,
-        stream: &CudaStream,
-        a: CardTierSharedAddArgs<'_>,
-    ) -> Result<(), GpuError> {
-        self.enqueue_card_tier_shared_add_slots(stream, SLOTS, a)
-    }
-
-    /// [`Q38Kernels::enqueue_card_tier_shared_add`] for a router of `slots`
-    /// routed slots (`SLOTS_8` or `SLOTS`, weights pitch `slots + 1`).
+    /// The router's `slots` a token are `SLOTS_8` or `SLOTS`, its weights'
+    /// pitch `slots + 1`: `down` and `trows` `slots·n·m` values, `w`
+    /// `(slots + 1)·m`, `sel` and `tsel` `slots·m`, `hsum`, `sh` and `y`
+    /// `n·m`. A layer with no card or no tier expert is refused by name: the
+    /// card alone joins by [`Q38Kernels::enqueue_card_shared_add`]. One
+    /// launch. Asynchronous, allocation-free, capturable.
     pub fn enqueue_card_tier_shared_add_slots(
         &self,
         stream: &CudaStream,
         slots: usize,
         a: CardTierSharedAddArgs<'_>,
     ) -> Result<(), GpuError> {
-        let what = "q38::enqueue_card_tier_shared_add";
+        let what = "q38::enqueue_card_tier_shared_add_slots";
         let nm = a.n * a.m;
         if nm == 0 || a.n_card == 0 || a.n_tier == 0 {
             return Err(GpuError::shape(

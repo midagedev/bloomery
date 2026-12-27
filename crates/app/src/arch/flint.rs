@@ -9,7 +9,6 @@ use bloomery_gpu::head::Head;
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
-use bloomery_gpu_flint::Body;
 use bloomery_levers::HostCfg;
 use gguf::Split;
 use model::arch::flint::place::PlanInputs;
@@ -20,9 +19,6 @@ use super::{Batch, ResidentSequences};
 mod mtp;
 
 const WHAT: &str = "flint session";
-
-/// A Flint session, with resident slots backed by the body's own stores.
-pub type FlintSession = crate::Session<Body>;
 
 macro_rules! flint_batch {
     ($ty:ty) => {

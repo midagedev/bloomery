@@ -479,7 +479,6 @@ fn check_site(
         .collect();
     let unsplit_rel = max_rel_err(&unsplit, &ch.raw)?;
 
-    // PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
     let pass_pre = mix_bit && hc_bit && rerun && q8_bit && unsplit_rel <= KERNEL_BAND;
     println!(
         "hc_pre L={layer} sub={} T={t} kernel_mix_bit={mix_bit} kernel_hc_bit={hc_bit} \

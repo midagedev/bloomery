@@ -9,7 +9,7 @@
 //!   Q5_K blocks), decoded to f32 into every stream and into layer 0's
 //!   attention input. The first sub-layer's `pre` is one-hot on stream 0, so
 //!   that fold is the row itself and does not run.
-//! - [`Glue::enqueue_engram_kv_at`], three launches per engram site (four
+//! - [`Glue::enqueue_engram_kv_of`], three launches per engram site (four
 //!   when `engram_wkv` is a K-quant), none of which reads a stream: the
 //!   site's gathered rows (the table's Q8_0, Q3_K, Q6_K, IQ4_NL or MXFP8 bytes in the
 //!   image) dequantized, `engram_wkv` over them ([`crate::dense`]: `q8_0_gemv`
@@ -18,7 +18,7 @@
 //!   layer's engram step, so the step hands them ([`EngramKv`]) to the MoE
 //!   sub-layer of the layer before the site, whose host-leg shadow runs them
 //!   ([`ShadowWork`]).
-//! - [`Glue::enqueue_engram`], two launches at each engram layer: the gate
+//! - [`Glue::enqueue_engram_of`], two launches at each engram layer: the gate
 //!   over the streams the previous ffn's HC_POST left (that ffn ends with
 //!   HC_POST alone), then the fold of the gated streams that the layer's
 //!   attention reads, by the previous sub-layer's `pre` (the lag).
@@ -958,17 +958,7 @@ fn q8act_bytes(m: usize, k: usize) -> usize {
         + 2 * n_sb * 4)
 }
 
-/// A site's scratch as the gate reads it back.
-pub struct SiteBuffers<'a> {
-    /// The rows dequantized from the image.
-    pub rows: &'a DeviceBuffer<f32>,
-    /// `engram_wkv`'s output.
-    pub kv: &'a DeviceBuffer<f32>,
-    /// The gates of the last engram step at the site.
-    pub gate: &'a DeviceBuffer<f32>,
-}
-
-/// [`Glue::enqueue_engram`]'s buffers.
+/// [`Glue::enqueue_engram_of`]'s buffers.
 pub struct EngramStep<'a> {
     /// The streams the previous ffn's HC_POST left.
     pub streams: &'a DeviceBuffer<f32>,
@@ -982,7 +972,7 @@ pub struct EngramStep<'a> {
 }
 
 /// The token-only work of the engram site at `layer`
-/// ([`Glue::enqueue_engram_kv_at`]) as shadow work: what the step hands the
+/// ([`Glue::enqueue_engram_kv_of`]) as shadow work: what the step hands the
 /// MoE sub-layer of the layer before the site. On the step's first engram
 /// site it carries the rows' arrival, which it enqueues first.
 pub struct EngramKv<'a> {
@@ -1324,28 +1314,6 @@ impl Glue {
         self.sites.iter().map(|s| s.layer)
     }
 
-    /// Row 0's scratch of the site at `layer`; `None` for a layer without
-    /// one.
-    #[must_use]
-    pub fn site_buffers(&self, layer: usize) -> Option<SiteBuffers<'_>> {
-        self.site_buffers_of(layer, 0)
-    }
-
-    /// Row `row`'s scratch of the site at `layer`; `None` for a layer
-    /// without one or a row the piece does not hold.
-    #[must_use]
-    pub fn site_buffers_of(&self, layer: usize, row: usize) -> Option<SiteBuffers<'_>> {
-        self.sites
-            .iter()
-            .find(|s| s.layer == layer)
-            .and_then(|s| s.bufs.get(row))
-            .map(|b| SiteBuffers {
-                rows: &b.x,
-                kv: &b.kv,
-                gate: &b.gate,
-            })
-    }
-
     /// Enqueue the embedding broadcast: the row the image `params` carries
     /// into every stream of `streams` and into `input`, layer 0's attention
     /// input. One launch. Asynchronous, allocation-free, capturable.
@@ -1378,25 +1346,14 @@ impl Glue {
         )
     }
 
-    /// Enqueue the token-only work of the engram site at `layer`: its rows
-    /// from the image `params` dequantized, `engram_wkv` over them (with the
-    /// rows' q8_1 form first when it is a K-quant), and the key norm. Three
-    /// or four launches, reading no stream. Asynchronous, allocation-free,
-    /// capturable. Row 0's scratch.
-    pub fn enqueue_engram_kv_at(
-        &mut self,
-        gpu: &Gpu,
-        w: &Weights,
-        params: &DeviceBuffer<u32>,
-        layer: usize,
-    ) -> Result<(), GpuError> {
-        self.enqueue_engram_kv_of(gpu, w, params, (layer, 0), None)
-    }
-
-    /// [`Glue::enqueue_engram_kv_at`] into row `row`'s scratch, from that
-    /// row's image `params`. On a rank of a tensor-parallel load the rows are
-    /// the rank's columns and `engram_wkv`'s output the rank's part of the
-    /// sum: `join` posts it, and the key norm runs after the sum
+    /// Enqueue the token-only work of the engram site at `layer` into row
+    /// `row`'s scratch: its rows from that row's image `params` dequantized,
+    /// `engram_wkv` over them (with the rows' q8_1 form first when it is a
+    /// K-quant), and the key norm. Three or four launches, reading no stream.
+    /// Asynchronous, allocation-free, capturable. On a rank of a
+    /// tensor-parallel load the rows are the rank's columns and
+    /// `engram_wkv`'s output the rank's part of the sum: `join` posts it, and
+    /// the key norm runs after the sum
     /// ([`Glue::enqueue_engram_of`]). A `join` without split rows, or split
     /// rows without one, is refused by name.
     pub fn enqueue_engram_kv_of(
@@ -1407,7 +1364,7 @@ impl Glue {
         (layer, row): (usize, usize),
         join: Option<&mut Sums>,
     ) -> Result<(), GpuError> {
-        const WHAT: &str = "Glue::enqueue_engram_kv_at";
+        const WHAT: &str = "Glue::enqueue_engram_kv_of";
         let stream = gpu.stream();
         let site_at = self.joined(layer, join.is_some(), WHAT)?;
         let SiteRef {
@@ -1484,25 +1441,14 @@ impl Glue {
         Ok(at)
     }
 
-    /// Enqueue the engram step at `layer`: the gate over `a.streams` into
-    /// `a.out`, then the fold of `a.out` by `a.pre` into `a.input`. Two
-    /// launches. The site's token-only work ([`Glue::enqueue_engram_kv_at`])
-    /// must precede it on the stream.
-    /// Asynchronous, allocation-free, capturable. Row 0's scratch.
-    pub fn enqueue_engram(
-        &mut self,
-        gpu: &Gpu,
-        w: &Weights,
-        layer: usize,
-        a: EngramStep<'_>,
-    ) -> Result<(), GpuError> {
-        self.enqueue_engram_of(gpu, w, (layer, 0), a, None)
-    }
-
-    /// [`Glue::enqueue_engram`] on row `row`'s scratch, which that row's
-    /// token-only work wrote. On a rank of a tensor-parallel load `join` first
-    /// sums the ranks' parts of `engram_wkv`'s output, which the token-only
-    /// work posted, and the key norm runs on the sum.
+    /// Enqueue the engram step at `layer` on row `row`'s scratch: the gate
+    /// over `a.streams` into `a.out`, then the fold of `a.out` by `a.pre` into
+    /// `a.input`. Two launches. The row's token-only work
+    /// ([`Glue::enqueue_engram_kv_of`]), which writes that scratch, must
+    /// precede it on the stream. Asynchronous, allocation-free, capturable.
+    /// On a rank of a tensor-parallel load `join` first sums the ranks' parts
+    /// of `engram_wkv`'s output, which the token-only work posted, and the key
+    /// norm runs on the sum.
     pub fn enqueue_engram_of(
         &mut self,
         gpu: &Gpu,
@@ -1511,7 +1457,7 @@ impl Glue {
         a: EngramStep<'_>,
         join: Option<&mut Sums>,
     ) -> Result<(), GpuError> {
-        const WHAT: &str = "Glue::enqueue_engram";
+        const WHAT: &str = "Glue::enqueue_engram_of";
         let stream = gpu.stream();
         need(WHAT, "pre", a.pre.len(), HC_MIX)?;
         let site_at = self.joined(layer, join.is_some(), WHAT)?;

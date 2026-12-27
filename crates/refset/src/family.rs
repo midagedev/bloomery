@@ -23,8 +23,6 @@ use std::path::{Path, PathBuf};
 pub enum Identity {
     /// `# model\t<path>` in the set's `MANIFEST.tsv` (`dump_ref`).
     Manifest,
-    /// `# model\t<path>` and `# draft_model\t<path>` (`dump_draft`).
-    ManifestAndDraft,
     /// `# model\t<path>` in an MTP draft set's `MANIFEST.tsv` (`dump_mtp`):
     /// the target file, which carries the NextN block; with
     /// `# draft_model\t<path>` too for a family whose draft is a file of its
@@ -115,31 +113,21 @@ impl Identity {
 pub enum Build {
     /// The pin itself.
     Is(&'static str),
-    /// The pin, `+` and a patch: a tree patched on top of the pin and named
-    /// after it (the draft tree's `db517b69+dsv41-draft <patch>`).
-    Patched(&'static str),
 }
 
 impl Build {
     /// Whether `build`, a set's `# build` or its run's head, is this one.
     #[must_use]
     pub fn names(self, build: &str) -> bool {
-        match self {
-            Build::Is(pin) => build == pin,
-            Build::Patched(pin) => build
-                .strip_prefix(pin)
-                .and_then(|p| p.strip_prefix('+'))
-                .is_some_and(|patch| !patch.is_empty()),
-        }
+        let Build::Is(pin) = self;
+        build == pin
     }
 
     /// What a set must name, as a refusal prints it.
     #[must_use]
     pub fn want(self) -> String {
-        match self {
-            Build::Is(pin) => pin.to_string(),
-            Build::Patched(pin) => format!("{pin}+<patch>"),
-        }
+        let Build::Is(pin) = self;
+        pin.to_string()
     }
 }
 
@@ -168,9 +156,9 @@ pub struct Family {
     /// It can fail: a fixture family's file is found by a directory listing,
     /// which finds none or several.
     pub runs: Option<fn() -> Result<String, RefError>>,
-    /// The draft file the tree runs, for [`Identity::ManifestAndDraft`],
-    /// [`Identity::LcppDsparkCalls`] and an [`Identity::MtpManifest`] or
-    /// [`Identity::FixtureMtpManifest`] family whose draft is its own file.
+    /// The draft file the tree runs, for [`Identity::LcppDsparkCalls`] and an
+    /// [`Identity::MtpManifest`] or [`Identity::FixtureMtpManifest`] family
+    /// whose draft is its own file.
     pub draft_runs: Option<fn() -> Result<String, RefError>>,
     /// The gate recipes that read the family.
     pub consumers: &'static [&'static str],
@@ -370,8 +358,8 @@ impl Family {
 pub struct Provenance {
     /// The model file (or, for a checkpoint family, the checkpoint) it states.
     pub dumped_from: String,
-    /// The draft file, for [`Identity::ManifestAndDraft`], [`Identity::LcppDsparkCalls`]
-    /// and an MTP family with one.
+    /// The draft file, for [`Identity::LcppDsparkCalls`] and an MTP family
+    /// with one.
     pub draft: Option<String>,
     /// The ik build it names, where the family's sets record one.
     pub build: Option<String>,
@@ -394,14 +382,6 @@ impl Family {
                     dumped_from: stated(man.header.model()),
                     draft: None,
                     build: man.build,
-                })
-            }
-            Identity::ManifestAndDraft => {
-                let set = crate::dsref::Dsref::open(path, self)?;
-                Ok(Provenance {
-                    dumped_from: stated(set.model.as_deref()),
-                    draft: set.draft_model,
-                    build: set.build,
                 })
             }
             Identity::MtpManifest | Identity::FixtureMtpManifest => {

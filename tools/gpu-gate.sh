@@ -87,7 +87,7 @@
 #   - a non-loader gate, a one-card or `any` loader's polls (a try that wins one card stops there; `any` frees the A6000 it found busy before
 #     it tries the 3090) and the fixture tier hold one card at most and never wait while holding it. take_both is the only run that waits
 #     holding a card lock (9, for 8), and nothing waits for 7 while holding 9 or 8.
-#   - tools/ref/dump-draft.sh and tools/ref/vision/dump-vision.sh wait on the 3090's lock (blocking, holding nothing) and take no load lock.
+#   - tools/ref/vision/dump-vision.sh waits on the 3090's lock (blocking, holding nothing) and takes no load lock.
 #   - the loader's binary inherits the three descriptors and takes no gate lock or load lock; BLOOMERY_HOST_LOCK locks pages, not a file.
 #   - a non-head waiter and a run under the batch hold wait holding nothing. A head that polls for its card drops 7 at the next poll when a
 #     hold goes up. A `both` head is inside take_both's blocking flock and reads the hold only after it, so the batch's own loaders can wait

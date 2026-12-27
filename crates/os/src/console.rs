@@ -24,14 +24,6 @@ fn last() -> OsError {
     OsError::Io(io::Error::last_os_error())
 }
 
-/// Whether `handle` is a console's.
-pub fn is_console(handle: &impl AsHandle) -> bool {
-    let mut mode = 0;
-    // SAFETY: the handle is live for the call, which rejects one that is not
-    // a console's, and `mode` is writable.
-    unsafe { GetConsoleMode(handle.as_handle().as_raw_handle().cast(), &raw mut mode) != 0 }
-}
-
 /// The settings of a console's output before [`enable_virtual_terminal`]
 /// changed them.
 #[derive(Clone, Copy, Debug)]
@@ -79,7 +71,8 @@ impl OutputMode {
 pub fn enable_virtual_terminal(handle: &impl AsHandle) -> Result<OutputMode, OsError> {
     let raw: HANDLE = handle.as_handle().as_raw_handle().cast();
     let mut mode = 0;
-    // SAFETY: as in `is_console`.
+    // SAFETY: the handle is live for the call, which rejects one that is not
+    // a console's, and `mode` is writable.
     if unsafe { GetConsoleMode(raw, &raw mut mode) } == 0 {
         return Err(last());
     }

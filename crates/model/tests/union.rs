@@ -19,8 +19,6 @@
 //! lists whose order is neither the router's nor the union's, and an expert a list names
 //! twice.
 //!
-//! PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; the V4.1 inputs are seeded
-//!
 //! Every union call is also held to its pool dispatches, by the scratch's
 //! count of passes (`UnionScratch::passes`) and by the pool's: five a call
 //! past `ops::DEFER_MAX_COLS` columns, two at or under it with the claims,

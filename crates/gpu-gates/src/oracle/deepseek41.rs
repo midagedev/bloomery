@@ -1,7 +1,5 @@
 //! The harness's read of the deepseek41 (DeepSeek-V4.1-Flash) oracle sets: ik's decode-step dumps of
 //! the fixture file, the only ik node dumps the architecture has. No CUDA set is made for this model.
-//!
-//! PIN(2026-11-18): the real-file ik sets retired; ik cannot read bq3km's engram schema; the fixture sets fx_ref_deepseek41_{step4,d1n,d1,d2}_every_node carry the rows, and no fixture set carries the five-token batch set
 
 #[cfg(test)]
 mod tests {

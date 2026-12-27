@@ -403,12 +403,6 @@ pub(crate) mod tests {
         expect_refusals(cases, Hparams::from_meta);
     }
 
-    /// The header prints the epsilon as 9.999999747378752e-06: that f64 is the f32 1e-5.
-    #[test]
-    fn inkling2v_the_files_epsilon_is_the_f32_one() {
-        assert_eq!(9.999_999_747_378_752e-6_f64 as f32, super::EPS);
-    }
-
     /// The Mini's MLX folder (`mlx-community/Inkling-2-Mini-4bit`'s `config.json`: its
     /// `vision_config` and `text_config.hidden_size`).
     fn mini_folder() -> super::FolderConfig {
@@ -490,13 +484,5 @@ pub(crate) mod tests {
             let e = Hparams::from_folder(&c).expect_err("refused").to_string();
             assert!(e.contains(want), "{e}\n  wants {want}");
         }
-    }
-
-    /// The pixel bounds are mtmd's, 1 and 4,096 tokens of 40² pixels, as the oracle set states
-    /// them: 1,600 and 6,553,600.
-    #[test]
-    fn inkling2v_the_bounds_are_the_sets() {
-        assert_eq!((super::MIN_PIXELS, super::MAX_PIXELS), (1_600, 6_553_600));
-        assert_eq!(super::MAX_PIXELS, 2560 * 2560);
     }
 }

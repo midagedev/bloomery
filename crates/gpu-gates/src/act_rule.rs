@@ -23,7 +23,7 @@
 //! the block sums, Q4_K's and Q5_K's minimum likewise), so neither side folds
 //! the activation's sign by the weight's: a quantized value stands for `q·d`
 //! under every weight, and the rounding error of value `c` is one number,
-//! `x_c − q_c·d` ([`Act::err`]).
+//! `x_c − q_c·d` ([`Act::reconstruct`] gives the `q·d`).
 //!
 //! Not in the per-value error: ik's Q4_K/Q5_K dot takes the minimum's
 //! term through q8_2's 16-bit block-sum field (`block_q8_2::s`,
@@ -95,25 +95,6 @@ impl Act {
             Act::Q8_2 => crate::ik_q8_2::reconstruct(x),
         }
     }
-
-    /// The rounding error of each value of `x`, `x_c − q_c·d`, in f64.
-    #[must_use]
-    pub fn err(self, x: &[f32]) -> Vec<f64> {
-        x.iter()
-            .zip(self.reconstruct(x))
-            .map(|(&v, r)| f64::from(v) - f64::from(r))
-            .collect()
-    }
-
-    /// The variance of the rounding of each value of `x` as a spread,
-    /// `d²/12` with the block's `d = amax/127` ([`q8_var`]); 0 for f32.
-    #[must_use]
-    pub fn spread(self, x: &[f32]) -> Vec<f64> {
-        match self {
-            Act::F32 => vec![0.0; x.len()],
-            q => q8_var(x, q.block()),
-        }
-    }
 }
 
 /// Both sides' activation formats under one weight type.
@@ -143,24 +124,6 @@ impl Rule {
             }),
             _ => None,
         }
-    }
-
-    /// The variance a projection's input adds to its outputs per value of
-    /// `x` — ik's input, the dump's node — before the weight: ik's rounding
-    /// exactly (`err²`, its codes are the dump's own), ours as a spread,
-    /// since our input differs from ik's by the upstream deviation and a
-    /// code that flips there is a first-order move. Taken as independent;
-    /// where our block's scale is ik's (the block holding ik's block's
-    /// largest value) the two roundings are near equal and cancel instead,
-    /// so the sum is conservative there.
-    #[must_use]
-    pub fn input_var(self, x: &[f32]) -> Vec<f64> {
-        self.ik
-            .err(x)
-            .iter()
-            .zip(self.ours.spread(x))
-            .map(|(e, s)| e * e + s)
-            .collect()
     }
 }
 
@@ -289,19 +252,6 @@ pub fn site_rel(ty: GgmlType, arm: Arm) -> Option<SiteRel> {
 /// (`vec_dot_type` BF16, `ggml.c:1494`): 8 significant bits, so each value moves by at most 2^-8
 /// of itself, and a row's RMS error over its RMS by at most as much.
 pub const BF16_REL: f64 = 1.0 / 256.0;
-
-/// The variance of a q8 quantizer's rounding of each value of `x`, blocks
-/// of `block` values with `d = amax / 127`: `d² / 12`.
-#[must_use]
-pub fn q8_var(x: &[f32], block: usize) -> Vec<f64> {
-    x.chunks(block)
-        .flat_map(|b| {
-            let amax = b.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
-            let d = f64::from(amax) / 127.0;
-            std::iter::repeat_n(d * d / 12.0, b.len())
-        })
-        .collect()
-}
 
 /// ik's q8_K blocks of a row: the codes, one f32 scale per 256 values, and
 /// the sums of every 16 codes.
@@ -625,68 +575,6 @@ pub fn q3k_rows(w: &Q3kWeight, x: &[f32], rows_per_window: usize) -> Vec<Q3kRow>
         r.band += f64::from(crate::KERNEL_BAND) * big;
     }
     rows
-}
-
-/// ik's output of each of the `rows` rows of Q3_K data `bytes` (`k` values a
-/// row), row `r` against window `r / rows_per_window` of `x` (`k` values
-/// each): the q8_K blocks of `x` ([`quantize_q8_k`]), then [`dot_q3k`] from
-/// the window's first block.
-#[must_use]
-pub fn ik_q3k_rows(
-    bytes: &[u8],
-    k: usize,
-    rows: usize,
-    x: &[f32],
-    rows_per_window: usize,
-) -> Vec<f32> {
-    let a = quantize_q8_k(x);
-    let (a, sb, rb) = (&a, k / QK_K, k / QK_K * Q3K_BYTES);
-    let mut out = vec![0.0f32; rows];
-    let chunk = rows.div_ceil(ROW_THREADS).max(1);
-    std::thread::scope(|s| {
-        for (c, part) in out.chunks_mut(chunk).enumerate() {
-            s.spawn(move || {
-                for (i, o) in part.iter_mut().enumerate() {
-                    let r = c * chunk + i;
-                    *o = dot_q3k(&bytes[r * rb..(r + 1) * rb], a, r / rows_per_window * sb);
-                }
-            });
-        }
-    });
-    out
-}
-
-// ---- opg-glueeng ----
-
-/// Per row of [`q3k_rows`] (`k` values a row), how far our kernel's output
-/// may sit from ik's dot ([`dot_q3k`]) when both sides project the same
-/// input, as a gate that pins our kernel within [`crate::KERNEL_BAND`] of
-/// the rows' `ours` (as f32, relative to their largest) proves on that run:
-/// - the two exact values' distance `|ours − ik|`, computed, in place of
-///   [`Q3kRow::band`]'s worst case of the two roundings;
-/// - ik's dot within [`Q3kRow::ik_band`] of `ik`;
-/// - our kernel within `KERNEL_BAND·max|fl(ours)|` of `fl(ours)`, and
-///   `fl(ours)` within `u·|ours|` of `ours`;
-/// - the two f64 sums behind `ours` and `ik`, each `k` products rounded
-///   once and added, within `γ₆₄(2k)` of `Σ|w·x̂|`: ik's side is under
-///   `mag = ik_band/γ(2·n_sb + 4)` (each `|w| = |d·sc|·|q| ≤ |d·sc|·(q + 8)`),
-///   ours under `mag + qd` (`|x̂o| ≤ |x̂i| + |x̂o − x| + |x̂i − x|`, `qd` the
-///   band's rounding term).
-#[must_use]
-pub fn q3k_shared_input_bound(rows: &[Q3kRow], k: usize) -> Vec<f64> {
-    use crate::rounding::{U, U64, gamma};
-    let big = rows.iter().fold(0.0f64, |a, r| a.max(r.ours.abs()));
-    let kernel = f64::from(crate::KERNEL_BAND) * big * (1.0 + U);
-    let g_ik = gamma(2 * (k / QK_K) + 4);
-    let n64 = 2.0 * k as f64 * U64;
-    let g64 = n64 / (1.0 - n64);
-    rows.iter()
-        .map(|r| {
-            let mag = r.ik_band / g_ik;
-            let qd = (r.band - r.ik_band - f64::from(crate::KERNEL_BAND) * big).max(0.0);
-            (r.ours - r.ik).abs() + r.ik_band + kernel + U * r.ours.abs() + g64 * (2.0 * mag + qd)
-        })
-        .collect()
 }
 
 #[cfg(test)]

@@ -1,4 +1,6 @@
-//! Compare a V4.1 Q8 node host tier with the same build's local CPU tier.
+//! Writes the stepped history of V4.1's paged Q8 host tier to a file (`shared/node_history.rs`): the tier on the node
+//! `BLOOMERY_TIER_NODES` names, or on this machine's CPU when it is unset. Comparing the two files of one build is the
+//! caller's; no recipe runs this binary.
 
 #[cfg(feature = "deepseek41")]
 fn main() -> std::process::ExitCode {

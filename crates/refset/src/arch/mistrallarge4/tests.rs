@@ -100,29 +100,6 @@ fn the_mix256g_family_refuses_a_set_without_its_trailer() -> Result<(), RefError
     contract::refuses_a_set_without_its_trailer(&ROW_MIX256G)
 }
 
-/// The sets the dump recipe writes, in its order (the two prompts, then the `d3k` variant's deep
-/// set and the `d3k-scores` variant's), each under the name the family's recipe prints, and the two prompts' fixture twins (the
-/// real name with the fixture's cut, `e128`, in the family word; the fixture has no deep set); the
-/// shared fixture-family test (`arch::tests`) holds the rest of the mirror.
-#[test]
-fn the_family_holds_the_dump_recipes_sets() {
-    assert_eq!(
-        SETS,
-        [
-            "ref_mistrallarge4_a",
-            "ref_mistrallarge4_b",
-            "ref_mistrallarge4_d3k",
-            "ref_mistrallarge4_d3k_scores"
-        ]
-    );
-    assert_eq!(LCPP.sets, SETS);
-    assert_eq!(LCPP.identity, Identity::Manifest);
-    assert_eq!(
-        fixture::LCPP.sets,
-        ["fx_ref_mistrallarge4e128_a", "fx_ref_mistrallarge4e128_b"]
-    );
-}
-
 /// The Mix-256G file's prompt and deep sets are the UD-IQ1_S file's names behind `mix256g_`, the node
 /// dumps the gates read stay the UD-IQ1_S family's, and the architecture's families are the ones
 /// the registry lists, in `refset-check`'s order. A set name two families share would be one
@@ -158,14 +135,6 @@ fn the_family_holds_the_mix256g_sets_apart() {
         crate::arch::node_dumps(ARCH).map(|f| f.name),
         Some("lcpp-mistrallarge4")
     );
-}
-
-/// The body's end-to-end gate reads the node dumps of whichever real file it runs on, so it is
-/// the consumer of both real families.
-#[test]
-fn the_end_to_end_gate_is_the_consumer_of_both_real_families() {
-    assert_eq!(LCPP.consumers, ["gate-gpu-mistrallarge4-e2e"]);
-    assert_eq!(LCPP_MIX256G.consumers, LCPP.consumers);
 }
 
 /// Each real file's deep set is its own family's, under a name no other family holds: the deep
