@@ -358,6 +358,47 @@ experts on the card. llama.cpp is main at `237d04487` with 32,768 positions. 256
 - **No lead is claimed.** The card ([`glm54-lcpp-pair`](cards/glm54-lcpp-pair.card)) predicted 35 to 105 % more decode; the rows give 5 to 14 %, and llama.cpp reads 16,000 ids faster.
 - **The deepest run**, on a build of the same engine beside compilers: 120,452 ids in 491.5 s, two notes hidden near the start and the end both answered, the next turn's 74 ids in 2.5 s.
 
+## 0.4.18 release sitting — RTX 5090 32 GB (ff8d46aea)
+
+The shipped `sm_120a` archive's `bloomery-serve` at the serving defaults, one fresh server a row, 128 generated tokens, mean of 2 rounds unless noted, tok/s. RTX 5090 (600 W), driver
+`615.71.09`, 2026-12-28. The models whose code or shared code this release changed were timed; every other README row keeps its older release's value.
+
+| Model | Prompt 512 | Prompt 4,096 | Prompt 16,384 | Decode @ 512 | Decode @ 4,096 | Decode @ 16,384 |
+|---|---:|---:|---:|---:|---:|---:|
+| **Qwen4-35B-A3B** `NVFP4` folder *(plain)* | 7,844 | 14,917 | | 281.0 | 274.0 | |
+| **Qwen4-35B-A3B** `UD-Q4_K_XL` *(MTP)* | 8,012 | 14,136 | | 368.2 | 371.8 | |
+| **Hy4.1-flash** our `FAST` file *(DFly2.1)* | 701 | 1,104 | 2,799 | 65.6 | 52.0 | 62.3 |
+| **Ling 3.3 Flash** our file *(plain)* | 271 | 765 | 1,070 | 43.5 | 35.6 | 39.9 |
+| **DeepSeek-V4.1-Flash-1214** `Q3_K_M` + engram `Q8_0` *(plain)* | 317 *(disk reads)* | 508 | 1,228 *(disk reads)* | 90.0 | 64.8 | 79.3 |
+
+- **One row each:** Hy4.1's and Ling's 512 cells. The first server after a file was read in still met disk reads (4.9 and 207 tok/s of prompt, 6,264 and 25,518 major page faults), and those rows are left out.
+- **Ling** ran from a folder without the draft file, so its rows are plain steps.
+- **V4.1** needs almost all of the 251 GB of RAM and met disk reads in five of its six rows. The table has the row with the fewest at each length: 717 major page faults at 512 ids, 291 at 4,096
+  and 7,263 at 16,384, whose prompt rates are therefore lower than the machine's. The README keeps the older prompt value at 16k. Two earlier tries were refused before the load, since other jobs' memory moved
+  the plan between two reads; those jobs were stopped for this one.
+- The first-request checks passed on every cell. The other archives ran a short and a > 4K prompt: `sm_86` on this RTX 5090 (Qwen4 NVFP4, Hy4.1), `sm_121a` on a DGX Spark (Qwen4 NVFP4), the Mac
+  one on an M1 Pro (LFM3 1.7B, Qwen3 4B, Qwen3.5 4B).
+- **Prediction card**: [`rel0418-sitting`](cards/rel0418-sitting.card) (1,000..1,410 for Hy4.1's prompt at 4,096 ids).
+
+**Hy4.1's long prompt by whole layers, off against on**, one binary, one lease ([`hy4bulk-ab`](cards/hy4bulk-ab.card)):
+
+| Prompt, tokens written | Prompt off | Prompt on | Decode off | Decode on | Rounds |
+|---|---:|---:|---:|---:|---:|
+| 4,096, 128 | 634 | 1,152 | 57.5 | 51.8 | 3 *(off: 2; its first row read the disk)* |
+| 4,096, 512 | 633 | 1,148 | 68.6 | 66.7 | 2 |
+| 16,384, 128 | 737 | 2,825 | 80.6 | 59.8 | 3 |
+| 16,384, 1,024 | 737 | 2,842 | 90.8 | 92.9 | 2 |
+
+The prompt gains 82 % at 4,096 ids, inside the card's 55 to 130, and 283 % at 16,384. The answer starts slower behind it: its first 128 tokens take 0.55 s more after 16,384 ids, where the prompt
+took 16.4 s less. Over 1,024 tokens the two arms do not differ (±36 % at 2 rounds: the draft's luck moves these rows).
+
+**Qwen4 `UD-Q4_K_XL` at 245,000 ids**, the tree without the card's copy of the host K/V against the one with it, one lease, 2 rounds ([`q4kvstage-ab`](cards/q4kvstage-ab.card)): prompt
+1,702 → 8,345 tok/s (+390 %, ±3.7), decode after it 226.5 → 217.0 (−4.2 %, ±1.7). The gain is over the card's +210 to +288 because the base read 1,702 and not the 2,259 of its diagnostic run; the
+new arm's 8,345 is 1.5 % over its predicted 8,120 to 8,220.
+
+**Diagnostic runs, no lease**, for the notes' other numbers (2026-12-27 and 28): GLM-5.4's next turn of about 12,800 ids 48.3 s cold, 2.7 s after another chat, 1.8 s from a loaded cache file; the
+restart with the file in memory, Hy4.1 58 → 10 s and Qwen4 `UD-Q4_K_XL` 13.5 → 8.1 s; the longest pause of a running answer beside a 32,768-id prompt, V4.1 9.6 → 5.6 s and Ling 25.1 → 12.7 s.
+
 ## 0.4.17 release sitting — RTX 5090 32 GB (e40a51d9b)
 
 The shipped `sm_120a` archive's `bloomery-serve` at the serving defaults, one fresh server a row, 128 generated tokens, mean of 2 rounds unless noted, tok/s. RTX 5090 (600 W), driver

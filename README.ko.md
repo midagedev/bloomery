@@ -76,14 +76,61 @@ bloomery-serve --recommend --json
 ## 현황 및 벤치마크 (0.4.18)
 
 **[v0.4.18](https://github.com/midagedev/bloomery/releases/tag/v0.4.18) 주요 변경** (따로 적지 않으면 RTX 5090 한 장, 600 W와 시스템 메모리 기준):
-- **보안 수정이 들어 있습니다.** 다른 사람이나 다른 프로그램이 서버에 접속할 수 있다면 업데이트해 주세요. 요청 하나로 서버를 끝내거나 멈춰 세울 수 있었습니다. 목록은 [릴리스 노트](https://github.com/midagedev/bloomery/releases/tag/v0.4.18)에 있습니다.
-- **Hy4.1이 긴 프롬프트를 약 두 배 빠르게 읽습니다.** 4,096토큰은 1,236 tok/s(0.4.17은 634), 16,384토큰은 2,467 tok/s입니다.
+- **보안 수정이 들어 있습니다.** 다른 사람이나 다른 프로그램이 서버에 접속할 수 있다면 업데이트해 주세요. 목록은 [릴리스 노트](https://github.com/midagedev/bloomery/releases/tag/v0.4.18)에 있습니다.
+- **Hy4.1이 긴 프롬프트를 약 두 배 빠르게 읽습니다.** 4,096토큰은 1,104 tok/s(0.4.17은 634)이고, 16,384토큰은 2,825 tok/s로 이전 방식(737)의 3.8배입니다.
 - **Hy4.1과 GLM-5.4가 대화를 기억합니다.** 다른 대화를 하다가 돌아오면 새로 더한 부분만 읽습니다. GLM-5.4는 12,800토큰 대화에 48초 걸리던 답이 2.7초에 나옵니다. 두 모델 모두 대화를 파일로도 저장합니다.
-- **Qwen4가 아주 긴 프롬프트를 3.7배 빠르게 읽습니다.** 245,000토큰을 8,437 tok/s로 읽습니다(전에는 2,259).
+- **Qwen4가 아주 긴 프롬프트를 4.9배 빠르게 읽습니다.** 245,000토큰을 8,345 tok/s로 읽습니다(전에는 1,702).
 - **다시 켜는 시간이 줄었습니다.** 메모리에 여유가 있는 컴퓨터에서 Hy4.1은 58초에서 10초로, Qwen4는 13초에서 8초로 줄었습니다.
 - **긴 프롬프트가 다른 대화를 덜 멈춰 세웁니다.** `--parallel 2` 이상에서 32,768토큰 프롬프트를 읽는 동안 다른 대화가 가장 오래 멈춘 시간이 DeepSeek-V4.1은 9.6초에서 5.6초로, Ling 3.3은 25.1초에서 12.7초로 줄었습니다.
 
 모든 수치와 측정 조건: [릴리스 노트](https://github.com/midagedev/bloomery/releases/tag/v0.4.18) · [`docs/numbers.md`](docs/numbers.md).
+
+### 대표 벤치마크
+
+단위는 초당 토큰 수(tok/s)입니다. **쓰기**는 답을 만드는 속도, **읽기**는 약 4,000토큰짜리 프롬프트를 읽는 속도입니다. 저희와 기여자의 기계에서 한 번에 하나씩 쟀습니다.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-rtx5090-ko-dark.svg">
+    <img src="docs/assets/bench-rtx5090-ko.svg" width="560" alt="RTX 5090에서 열 모델의 초당 토큰 수. 같은 숫자가 아래 표에 있습니다.">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-spark-mac-ko-dark.svg">
+    <img src="docs/assets/bench-spark-mac-ko.svg" width="560" alt="DGX Spark와 Mac에서 잰 초당 토큰 수. 같은 숫자가 아래 표에 있습니다.">
+  </picture>
+</p>
+
+<details>
+<summary><b>전체 표</b>: 파일 형식, 배치, 드래프트, 다른 엔진과의 비교</summary>
+
+| 머신 | 모델 | 배치 | Prefill (4k) | Decode (tok/s) |
+|---|---|---|---:|---:|
+| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `NVFP4` *(드래프트 0.4.11)* | 전체 GPU | **9,428** *(DFlash-2를 올리면 6,989)* | 95.4 일반 / **260.8** *(DFlash-2, `muse-inference` 238.5 대비 +9.4 %)* |
+| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `Q4_K` GGUF *(0.4.11)* | 전체 GPU | **3,700** | 89.1 일반 / **231.3** *(NVFP4 드래프트, +42.7 %)* / **222.0** *(Q8_0 드래프트, +53.0 %)* |
+| **RTX 5090 32 GB** | **Nemotron Cascade 3** `Q4_K_M` *(0.4.11)* | 전체 GPU | **20,713** | **431.1** 일반 *(`llama.cpp` 대비 +14.0 %)* / **387.8** dense8 *(+15.7 %)* |
+| **RTX 5090 32 GB** | **Qwen4-35B-A3B** `NVFP4` / `UD-Q4_K_XL` | 전체 GPU | **13,587–14,097** *(DFlash-2를 올리면 11,760)* | 282–290 일반 / **493** *(DFlash-2, 대화)* / **614** *(기본 MTP, 구조화된 텍스트)* / **1,109** *(DFlash-2, 구조화된 텍스트)* |
+| **RTX 5090 32 GB** | **Mistral 5 Nano** `MXFP4` 폴더 | GPU + CPU | **7,258** *(4.9k)* | 225–244 일반 / **290.1** *(기본 MTP, 대화)* / **448.4** *(구조화된 텍스트)* |
+| **RTX 5090 32 GB** | **NemoChonk-Flash 422B** `MXFP4` 폴더 *(0.4.15)* | GPU + CPU | 772 *(4.9k. 드래프트를 끄면 1,170)* | 31–37 일반 / **33.5** *(기본 MTP, 대화)* / **48.8** *(구조화된 텍스트)*. 짧은 글로 나란히 잰 값은 32.0, `llama.cpp`는 20.8 |
+| **RTX 5090 32 GB** | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | GPU + CPU | 1,821 | **114.9** *(@ 512)* / **127.6** *(@ 4,096)* |
+| **RTX 5090 32 GB** | **DeepSeek-V4.1-Flash** `1214` Q3_K_M *(0.4.15)* | GPU + CPU | 519 / **1,457** *(16k)* | **90.9** *(@ 512)* / **64.8** *(@ 4k)* / **77.2** *(@ 16k)* |
+| **RTX 5090 32 GB** | **Hy4.1-flash** [직접 만든 파일](https://huggingface.co/midagedev/Hy4.1-flash-GGUF) *(0.4.15)* | GPU + CPU | **1,104** / **2,799** *(16k)* *(0.4.18)* | 58.8 일반 / **69.0** *(기본 DFly2.1, 글 열 개의 평균)* / 64.4 *(대화)* |
+| **RTX 5090 32 GB** | **GLM-5.4** [직접 만든 파일](https://huggingface.co/midagedev/GLM-5.4-GGUF) *(0.4.16)* | GPU + CPU | 269 | 13.0 일반 *(문맥 262,144. `llama.cpp`는 문맥 32,768과 손으로 맞춘 캐시로 12.1)* |
+| **RTX 5090 32 GB** | **Ling 3.3 Flash** [직접 만든 파일](https://huggingface.co/midagedev/Ling-3.3-flash-GGUF) *(0.4.17)* | GPU + CPU | 675 | 43.0 일반 / **58.9** *(DSpark, 기본값; 증명·코드·영어 대화·한국어 글 256토큰씩의 기하평균)* |
+| **DGX Spark GB10** | **Hy4.1-flash** [직접 만든 파일](https://huggingface.co/midagedev/Hy4.1-flash-GGUF) *(0.4.15)* | 전체 GPU | **1,266** *(3k. `llama.cpp` 811)* | 24.4 일반 *(19.3)* / **28.1** *(기본 DFly2.1, 대화. 22.2)* / **44.1** *(생각을 끄고 코드 쓰기. 32.7)*. 비교 대상은 Tencent의 `llama.cpp`와 `SPARK-4Bit` 파일 |
+| **DGX Spark GB10** | **Nemotron Cascade 3** `Q4_K_M` dense8 *(0.4.11)* | 전체 GPU | **4,456** | **64.1** *(@ 128, `0.4.10` 대비 +2.4 %, `llama.cpp` 대비 pp 1.96배)* |
+| **DGX Spark GB10** | **Muse Glimmer 1.5** `NVFP4` *(0.4.11)* | 전체 GPU | 550 | 14.3 일반 / **43.6** *(DFlash-2 평균, Code **53.8**, 3.06배)* |
+| **DGX Spark GB10** | **Qwen4-35B-A3B** `NVFP4` 폴더 | 전체 GPU | 4,006 *(pp2k)* | 61.0 일반 / **153.9** *(DFlash-2)* |
+| **DGX Spark GB10** | **Mistral 5 Nano** `MXFP4` 폴더 | 전체 GPU | 851 | **25.9** *(@ 0)* / **25.7** *(@ 4k)* |
+| **Apple Silicon** | **Qwen3.6-35B-A3B** *(Metal, 0.3.9)* | 통합 메모리 | 1,077 *(M4 Pro)* / **5,972** *(M5 Ultra)* | **101.2** *(M4 Pro MLX)* / **211–212** *(M5 Ultra)* |
+| **Apple M4 Pro 48 GB** | **Qwen4-35B-A3B** `UD-Q4_K_XL` *(0.4.2)* | 통합 메모리 | 406 *(2k)* | **50.6** *(일반. 이미지도 읽음)* |
+| **Apple M4 Pro 48 GB** | **Inkling 2 Mini** `MLX 4-bit` *(0.3.16. 같은 요청에서 `mlx-lm`은 29.0)* | 통합 메모리 | 450 *(512)* | **39.9** *(일반. 이미지도 읽음)* |
+| **Apple M3 Ultra** | **Qwen3.6-35B-A3B** `Q4_K_M` *([@avlp12](https://github.com/avlp12) 측정)* | 통합 메모리 | **3,300** | **141–142** |
+| **Apple M1 Pro 32 GB** | **LFM3-1.7B** `MLX 4-bit` *(0.3.11. 같은 자리에서 `mlx-vlm`은 119.6, 912)* | 통합 메모리 | **1,138** | **141.4** |
+
+</details>
 
 ---
 

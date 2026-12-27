@@ -76,14 +76,61 @@ bloomery-serve --recommend --json
 ## Status (0.4.18)
 
 **What's new in [v0.4.18](https://github.com/midagedev/bloomery/releases/tag/v0.4.18)** (one RTX 5090, 600 W, and system memory unless a line says otherwise):
-- **Security fixes: please update** if other people or programs can reach your server. One request could stop the server or hold it up. The [release notes](https://github.com/midagedev/bloomery/releases/tag/v0.4.18) list them.
-- **Hy4.1 reads long prompts about twice as fast:** 1,236 tokens a second at 4,096 tokens (634 in 0.4.17) and 2,467 at 16,384.
+- **Security fixes: please update** if other people or programs can reach your server. The [release notes](https://github.com/midagedev/bloomery/releases/tag/v0.4.18) list them.
+- **Hy4.1 reads long prompts about twice as fast:** 1,104 tokens a second at 4,096 tokens (634 in 0.4.17), and 2,825 at 16,384, 3.8 times the old path's 737.
 - **Hy4.1 and GLM-5.4 keep conversations.** One you come back to after another chat reads only what is new: GLM-5.4 answers in 2.7 s where a 12,800-token conversation took 48 s. Both also save a conversation to a file.
-- **Qwen4 reads very long prompts 3.7 times as fast:** 245,000 tokens at 8,437 tokens a second, 2,259 before.
+- **Qwen4 reads very long prompts 4.9 times as fast:** 245,000 tokens at 8,345 tokens a second, 1,702 before.
 - **Restarts are faster** where the computer has memory to spare: Hy4.1 is ready in 10 s instead of 58, Qwen4 in 8 instead of 13.
 - **A long prompt holds the other conversations up for less time** with `--parallel 2` or more: beside a 32,768-token prompt the longest pause was 5.6 s on DeepSeek-V4.1 (9.6 before) and 12.7 s on Ling 3.3 (25.1).
 
 Every number, with its conditions: [release notes](https://github.com/midagedev/bloomery/releases/tag/v0.4.18) · [`docs/numbers.md`](docs/numbers.md).
+
+### Headline Benchmarks
+
+Tokens per second. **Writes** is generation, **Reads** is a prompt of about 4,000 tokens. Measured on our machines and contributors', one job at a time.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-rtx5090-dark.svg">
+    <img src="docs/assets/bench-rtx5090.svg" width="560" alt="RTX 5090: tokens per second for ten models. The same numbers are in the table below.">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-spark-mac-dark.svg">
+    <img src="docs/assets/bench-spark-mac.svg" width="560" alt="DGX Spark and Mac: tokens per second for eleven rows. The same numbers are in the table below.">
+  </picture>
+</p>
+
+<details>
+<summary><b>The full table</b>: formats, placement, drafts and other engines</summary>
+
+| Machine | Model | Placement | Prefill (4k) | Decode (tok/s) |
+|---|---|---|---:|---:|
+| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `NVFP4` *(draft 0.4.11)* | Whole card | **9,428** *(6,989 with DFlash-2 loaded)* | 95.4 plain / **260.8** *(DFlash-2; +9.4 % vs `muse-inference` 238.5)* |
+| **RTX 5090 32 GB** | **Muse Glimmer 1.5** `Q4_K` GGUF *(0.4.11)* | Whole card | **3,700** | 89.1 plain / **231.3** *(NVFP4 draft, +42.7 %)* / **222.0** *(Q8_0 draft, +53.0 %)* |
+| **RTX 5090 32 GB** | **Nemotron Cascade 3** `Q4_K_M` *(0.4.11)* | Whole card | **20,713** | **431.1** plain *(+14.0 % vs `llama.cpp`)* / **387.8** dense8 *(+15.7 %)* |
+| **RTX 5090 32 GB** | **Qwen4-35B-A3B** `NVFP4` / `UD-Q4_K_XL` | Whole card | **13,587–14,097** *(11,760 with DFlash-2 loaded)* | 282–290 plain / **493** *(`UD-Q4_K_XL` with DFlash-2, conversation)* / **614** *(`UD-Q4_K_XL` with MTP, its default, structured text; the `NVFP4` folder has no MTP draft)* / **1,109** *(`UD-Q4_K_XL` with DFlash-2, structured text)* |
+| **RTX 5090 32 GB** | **Mistral 5 Nano** `MXFP4` folder | Card + CPU | **7,258** *(4.9k)* | 225–244 plain / **290.1** *(MTP, the default, conversation)* / **448.4** *(structured text)* |
+| **RTX 5090 32 GB** | **NemoChonk-Flash 422B** `MXFP4` folder *(0.4.15)* | Card + CPU | 772 *(4.9k; 1,170 with the draft off)* | 31–37 plain / **33.5** *(MTP, the default, conversation)* / **48.8** *(structured text)*; side by side on short texts 32.0 against `llama.cpp`'s 20.8 |
+| **RTX 5090 32 GB** | **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | Card + CPU | 1,821 | **114.9** *(@ 512)* / **127.6** *(@ 4,096)* |
+| **RTX 5090 32 GB** | **DeepSeek-V4.1-Flash** `1214` Q3_K_M *(0.4.15)* | Card + CPU | 519 / **1,457** *(16k)* | **90.9** *(@ 512)* / **64.8** *(@ 4k)* / **77.2** *(@ 16k)* |
+| **RTX 5090 32 GB** | **Hy4.1-flash** [our file](https://huggingface.co/midagedev/Hy4.1-flash-GGUF) *(0.4.15)* | Card + CPU | **1,104** / **2,799** *(16k)* *(0.4.18)* | 58.8 plain / **69.0** *(DFly2.1, the default; the mean of ten texts)* / 64.4 *(conversation)* |
+| **RTX 5090 32 GB** | **GLM-5.4** [our file](https://huggingface.co/midagedev/GLM-5.4-GGUF) *(0.4.16)* | Card + CPU | 269 | 13.0 plain *(262,144 positions offered; `llama.cpp` 12.1 at 32,768, its cache sized by hand)* |
+| **RTX 5090 32 GB** | **Ling 3.3 Flash** [our file](https://huggingface.co/midagedev/Ling-3.3-flash-GGUF) *(0.4.17)* | Card + CPU | 675 | 43.0 plain / **58.9** *(DSpark, the default; geometric mean of a proof, code, an English chat and a Korean text, 256 tokens each)* |
+| **DGX Spark GB10** | **Hy4.1-flash** [our file](https://huggingface.co/midagedev/Hy4.1-flash-GGUF) *(0.4.15)* | Whole card | **1,266** *(3k; `llama.cpp` 811)* | 24.4 plain *(19.3)* / **28.1** *(DFly2.1, the default, conversation; 22.2)* / **44.1** *(writing code, thinking off; 32.7)*, against Tencent's `llama.cpp` and its `SPARK-4Bit` file |
+| **DGX Spark GB10** | **Nemotron Cascade 3** `Q4_K_M` dense8 *(0.4.11)* | Whole card | **4,456** | **64.1** *(@ 128; +2.4 % vs 0.4.10, 1.96× pp vs `llama.cpp`)* |
+| **DGX Spark GB10** | **Muse Glimmer 1.5** `NVFP4` *(0.4.11)* | Whole card | 550 | 14.3 plain / **43.6** *(DFlash-2 mean; **53.8** code, 3.06×)* |
+| **DGX Spark GB10** | **Qwen4-35B-A3B** `NVFP4` folder | Whole card | 4,006 *(pp2k)* | 61.0 plain / **153.9** *(DFlash-2)* |
+| **DGX Spark GB10** | **Mistral 5 Nano** `MXFP4` folder | Whole card | 851 | **25.9** *(@ 0)* / **25.7** *(@ 4k)* |
+| **Apple Silicon** | **Qwen3.6-35B-A3B** *(Metal, 0.3.9)* | Unified mem | 1,077 *(M4 Pro)* / **5,972** *(M5 Ultra)* | **101.2** *(M4 Pro MLX)* / **211–212** *(M5 Ultra)* |
+| **Apple M4 Pro 48 GB** | **Qwen4-35B-A3B** `UD-Q4_K_XL` *(0.4.2)* | Unified mem | 406 *(2k)* | **50.6** *(plain; reads images too)* |
+| **Apple M4 Pro 48 GB** | **Inkling 2 Mini** `MLX 4-bit` *(0.3.16; `mlx-lm` 29.0 on the same request)* | Unified mem | 450 *(512)* | **39.9** *(plain; reads images too)* |
+| **Apple M3 Ultra** | **Qwen3.6-35B-A3B** `Q4_K_M` *(by [@avlp12](https://github.com/avlp12))* | Unified mem | **3,300** | **141–142** |
+| **Apple M1 Pro 32 GB** | **LFM3-1.7B** `MLX 4-bit` *(0.3.11; `mlx-vlm` 119.6 and 912 in the same sitting)* | Unified mem | **1,138** | **141.4** |
+
+</details>
 
 ---
 
