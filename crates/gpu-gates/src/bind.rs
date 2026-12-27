@@ -778,7 +778,7 @@ impl SeatFlags {
         if a.ctx == Some(0) {
             return Err("--ctx 0: the stores hold no position".into());
         }
-        a.template_file.check()?;
+        crate::start::check_template(&a.template_file)?;
         a.script_filter = script.finish()?;
         check_slot_ctx(a.ctx, a.parallel)?;
         a.cache.hold_keep(a.slot_save_path.is_some())?;

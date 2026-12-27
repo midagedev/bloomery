@@ -913,7 +913,7 @@ pub(crate) fn check(
 ) -> Result<bloomery_gpu_gates::bind::CheckedSeat<Args>, GateError> {
     bloomery_gpu_gates::bind::check_seat(read_levers.then_some(ACTS_ON), args, |args, levers| {
         let a = parse_args(args)?;
-        a.template_file.check()?;
+        bloomery_gpu_gates::start::check_template(&a.template_file)?;
         a.vision.check_before_model(from_repo)?;
         if let Some(levers) = levers {
             WidthMode::of(levers.mtp_width())?;

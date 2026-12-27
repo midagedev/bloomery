@@ -614,11 +614,14 @@ fn arguments_parsed(body: &Value) -> Value {
 /// Hy4-flash's chat template renders as jinja2 does: every case of the fixture through
 /// `/apply-template` equals its reference render byte for byte. The case jinja2 refuses (tool-call
 /// `arguments` given as a JSON string, which the template walks with `.items()`) renders as the same
-/// body with the string parsed does, as llama-server hands such a template the object; the case the
-/// template itself refuses (`raise_exception` on an effort outside its list) is a 400 naming it. The
-/// cases reach the 22 `.format()` calls of the tags, `reasoning_effort`'s list, `no_think`, the
-/// preserved thinking of the turns after the last user, `raw_last_assistant`, the tool results'
-/// grouping, `tojson(ensure_ascii=False)` and the tools header's `defer_loading` filter.
+/// body with the string parsed does, as llama-server hands such a template the object. Of the efforts
+/// outside the template's list (`raise_exception`), `medium` on the body is served as `high`, and a word of
+/// no list is a 400: the template's own, naming it, when the kwargs carry it, and the server's
+/// before any render when the body does. The cases reach the 22 `.format()` calls of the tags,
+/// `reasoning_effort`'s list, `no_think`, the preserved thinking of the turns after the last user,
+/// `raw_last_assistant`, the tool results' grouping, `tojson(ensure_ascii=False)` and the tools header's
+/// `defer_loading` filter. Mutants: `medium_as` left `None` in `probe_effort_aliases` (a 400), or `low`
+/// tried before `high`; `check_effort` returning `Ok` (the body's word of no list is the template's to refuse).
 #[test]
 #[ignore = "gate: just gate-hy4-tokenizer"]
 fn hw_hy4_template_renders_as_jinja2() {
@@ -626,7 +629,7 @@ fn hw_hy4_template_renders_as_jinja2() {
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/hy4-renders.json")).expect("fixture JSON");
     let cases = fixture["cases"].as_array().expect("cases");
-    assert_eq!(cases.len(), 25, "{fixture}");
+    assert_eq!(cases.len(), 26, "{fixture}");
     for case in cases {
         let name = &case["name"];
         let r = post(addr, "/apply-template", &case["body"]);
@@ -645,6 +648,16 @@ fn hw_hy4_template_renders_as_jinja2() {
                     r.body
                 );
             }
+            Some(_) if case["body"]["reasoning_effort"] == "medium" => {
+                // PIN(2026-12-27): 200 where the template's refusal was a 400. `medium` is a word of OpenAI's
+                // `reasoning_effort`, and a template that refuses it and takes `high` is sent that (the
+                // server's `probe_effort_aliases`), so the prompt is the one `high` gives.
+                let mut body = case["body"].clone();
+                body["reasoning_effort"] = json!("high");
+                let high = post(addr, "/apply-template", &body);
+                assert_eq!((r.status, high.status), (200, 200), "{name}: {}", r.body);
+                assert_eq!(r.json()["prompt"], high.json()["prompt"], "{name}");
+            }
             Some(e) => {
                 let want = e.strip_prefix("TemplateError: ").expect("raise_exception");
                 assert_eq!(r.status, 400, "{name}: {}", r.body);
@@ -656,6 +669,16 @@ fn hw_hy4_template_renders_as_jinja2() {
             }
         }
     }
+    let body = json!({
+        "messages": [{"role": "user", "content": "Hi"}],
+        "reasoning_effort": "sideways",
+    });
+    let r = post(addr, "/apply-template", &body);
+    assert_eq!(r.status, 400, "{}", r.body);
+    let answer = r.json();
+    let message = answer["error"]["message"].as_str().expect("a message");
+    let want = r#"invalid value for "reasoning_effort": "sideways""#;
+    assert!(message.starts_with(want), "{message}");
 }
 
 // ---------------------------------------------------------------- the server

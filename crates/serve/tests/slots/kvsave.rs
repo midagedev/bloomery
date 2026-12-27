@@ -16,10 +16,10 @@ use std::time::Duration;
 use serde_json::Value;
 use serve::{MockEngine, SaveStats};
 
-use super::{completion, start_n};
+use super::{completion, land_copies, start_n};
 use crate::common::post;
 
-/// The time one state's copy takes on the mock's copy stream.
+/// The time a request that waits for a state's copy is held.
 const COPY: Duration = Duration::from_millis(200);
 
 /// A server of one slot over the async-snapshot mock with room for a few
@@ -51,7 +51,7 @@ fn hw_a_conversation_switch_pays_no_snapshot_and_a_hit_puts_back_its_prefix() {
     let (addr, stats) = server(COPY);
     let first = "<｜User｜>the cat sat on the mat and the dog sat on the log and the ";
     let a = ask(addr, first);
-    std::thread::sleep(COPY * 2);
+    land_copies(&stats, 1);
     let b = ask(addr, "xyz uvw xyz uvw xyz ");
     assert!(
         cache_ms(&b) < COPY.as_secs_f64() * 1e3 / 4.0,
@@ -63,7 +63,7 @@ fn hw_a_conversation_switch_pays_no_snapshot_and_a_hit_puts_back_its_prefix() {
         0,
         "a snapshot on the request path"
     );
-    std::thread::sleep(COPY * 2);
+    land_copies(&stats, 2);
     // The first conversation again, its reply appended and a new turn after it.
     let again = format!(
         "{first}{}<｜User｜>and then the ",

@@ -1355,7 +1355,8 @@ unless heavy expert demotion dominates subsequent traffic. Live smokes on `ds41`
 live on the same RTX 5090.
 
 **Slot files.** `--slot-save-path DIR` lets llama-server's slot actions save a slot to a file and restore it. The
-qwen3 seat refuses it.
+qwen3 seat refuses it. The folder also holds the cache files and the restart file, whose names end in `.bcache`: a slot
+save whose `filename` ends so, in any letter case, is a 400 naming the field, since it would replace one.
 
 **The KV cache format.** `--cache-type-k` (`-ctk`) and `--cache-type-v` (`-ctv`) select the KV cache quantization tier
 (`f16`, `q8_0`, `hq4_1`/`q4_1`, `hq4`/`q4_0`, `hq3`/`q3_0`; default `f16`, `hq4` on `glmloop` and `ling33`). For the 4-bit and 3-bit tiers, bloomery
@@ -1860,7 +1861,8 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   file, whose dense weights and head are Q4_K, Q5_K and Q6_K
   ([quantize.md](quantize.md#bloomerys-own-hy41-flash-file)); the `IQ2_M` of that converter passes the header checks
   and has not been run. The template of a converted file and of bloomery's own takes the efforts `no_think` and `high`
-  alone, and answers another with a 400. A file whose routed gate or up experts are Q3_K, or whose token embedding is
+  alone: `medium` and `max` go to it as `high`, and `low`, `minimal` and `xhigh` are a 400. A file whose routed gate
+  or up experts are Q3_K, or whose token embedding is
   BF16 (Tencent's `IQ2_AH`), is refused before anything loads, by the tensor's name. The n-gram table stays in the
   file: a token reads 64 of its rows (54 or 96 bytes each) from wherever the file is. On an SSD the seat asks the
   drive for those rows alone. On a hard disk, or an array with one in it, it lets the drive read ahead: the first long
@@ -2188,10 +2190,10 @@ maximum absolute difference; the tool applies no acceptance band. The gates are 
 - **Anthropic Messages**: `POST /v1/messages` and `/v1/messages/count_tokens`, as llama-server serves them.
   `thinking: {"type": "disabled"}` is `enable_thinking: false` (each template answers it as it answers that switch,
   and one with `chat_template_kwargs.enable_thinking: true` beside it is a 400), and `thinking: {"type": "enabled",
-  "budget_tokens": N}` is `reasoning_budget: N`, except where no tracker can close the model's reasoning (Inkling 2,
-  Muse Spark): there a cap above 0 is not kept, the request runs with the template's own thinking and no cap, and the
-  server's stderr prints one line a request naming it (`thinking.budget_tokens N is not kept`). The answer carries no
-  field for it.
+  "budget_tokens": N}` is `reasoning_budget: N`, except where the model's own markup holds the reasoning (Inkling 2,
+  Muse Spark): on this route a cap above 0 is not kept there, the request runs with the template's own thinking and no
+  cap, and the server's stderr prints one line a request naming it (`thinking.budget_tokens N is not kept`). The answer
+  carries no field for it.
 - **Chat token counts**: `POST /chat/completions/input_tokens` (and `/v1/`) answers `{"input_tokens": N}` for the
   same chat request, an image as its span; `max_tokens` is not needed.
 - **Prompt ids**: `POST /apply-template` takes a chat request's `messages`, tools and template options and answers
@@ -2242,6 +2244,8 @@ A request field is read, refused or ignored.
   probabilities on a route that renders none (`/completion` takes `n_probs`, `/v1/chat/completions` takes `logprobs`
   and `top_logprobs`); `n` above 1 outside the routes of section 11.1. `/tokenize` refuses a missing or non-string
   `content`.
+- **`stop`** (`stop_sequences` on `/v1/messages`): at most 64 strings and 4,096 bytes in all; a request past either is
+  a 400 that says which.
 - **Ignored.** A field the server does not know (section 2).
 - **`logit_bias`**: OpenAI's object from token ids to a number in -100 to 100, added to that id's logit before every
   pick, on `/completion`, `/v1/completions`, `/v1/chat/completions` and `/v1/responses`. It applies to greedy, sampled
@@ -2364,21 +2368,26 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
 
 - **`reasoning_budget`** (on `/v1/chat/completions` and `/completion`): llama-server's think span budget in generated
   ids, `0` closing it at once, `-1` or absent unrestricted, ignored when the template already closed the span. A
-  Qwen3-Coder `<tool_call>` ends the span too. A finite budget beside a forced `tool_choice` is a 400. Inkling 2's
-  thinking is a block, not a `<think>` span: there `0` is the request for no thinking (below), `-1` or absent leaves the
-  model unrestricted, and any other budget is a 400 naming the field, as on Muse Spark, whose reasoning is a message to
-  `self`. A budget no tracker can spend is refused, never accepted and ignored. A request with tools on Inkling 2 can
-  therefore only ask thinking off, never cap it: `enable_thinking: false`, `reasoning_effort: "none"` and
-  `reasoning_budget: 0` each ask for the template's effort-0 prompt (the model may still think before it calls), and
-  another budget is the same 400.
-- **`reasoning_loop`** (on every generating route): `true` ends a generation whose open think span repeats a cycle of
-  up to 1,024 ids over at least 256 ids and one whole cycle. It ends with the reasoning so far and `finish_reason`
-  `reasoning_loop` (`stop_reason` on `/v1/messages`, `stop_type` on `/completion`; on `/v1/responses` `status`
-  `incomplete`). Absent, `null` or `false` turns it off; another type is a 400.
+  Qwen3-Coder `<tool_call>` ends the span too. A finite budget beside a forced `tool_choice` is a 400. Muse Spark's and
+  Muse Glimmer's reasoning is a message to `self`: a budget above 0 caps the one that opens the reply, whose end
+  (`<|eom|>`) the server writes when the budget is spent. The model then writes the next message itself, to the user, to a
+  tool or to `self` again, and a later message to `self` is not capped. What the model does after a cut message is not
+  measured. `0` is a 400 there, since the template has no prompt for no thinking (`reasoning_effort: "low"` is its least).
+  Inkling 2's thinking is a block, not a `<think>` span: there `0` is the request for no thinking (below), `-1` or absent
+  leaves the model unrestricted, and any other budget is a 400 naming the field. A budget no tracker can spend is refused,
+  never accepted and ignored. A request with tools on Inkling 2 can therefore only ask thinking off, never cap it:
+  `enable_thinking: false`, `reasoning_effort: "none"` and `reasoning_budget: 0` each ask for the template's effort-0
+  prompt (the model may still think before it calls), and another budget is the same 400.
+- **`reasoning_loop`** (on every generating route): `true` ends a generation whose open think span (Muse Spark's opening
+  message to `self`) repeats a cycle of up to 1,024 ids over at least 256 ids and one whole cycle. It ends with the
+  reasoning so far and `finish_reason` `reasoning_loop` (`stop_reason` on `/v1/messages`, `stop_type` on `/completion`;
+  on `/v1/responses` `status` `incomplete`). Absent, `null` or `false` turns it off; another type is a 400.
 - **`reasoning_effort`** takes OpenAI's words (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`) and `max` (V4.1's
   maximum-effort header), on `/v1/chat/completions`, `/apply-template` and the Responses API's `reasoning.effort`;
-  another word is a 400. `"none"` turns thinking off before the template, as llama-server does: the template reads
-  `enable_thinking: false`, and the whole output lands in `content`. A template with no thinking switch but an effort
+  another word is a 400. A template that refuses `max`, `medium` or `minimal` gets its nearest word, and one line at start
+  says so: `xhigh` (else `high`) for `max`, `high` (else `low`) for `medium`, `low` for `minimal`. On Qwen4, whose words are
+  `xhigh`, `high`, `low` and `off`, `medium` is `high`, its default. `"none"` turns thinking off before the template, as
+  llama-server does: the template reads `enable_thinking: false`, and the whole output lands in `content`. A template with no thinking switch but an effort
   header (GLM-5.3's) gets `reasoning_effort: "low"` instead, and one line at start says so; one that refuses a word it
   does not know and takes its own word for no thinking (Hy4-flash's `no_think`) gets that word, which a request may
   also name itself, and one line at start says so. On those two templates `chat_template_kwargs.enable_thinking: false`
@@ -2416,10 +2425,10 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
   `"fixed"`, and `thinking_off_with_tools` what a request whose output is scanned for tool calls gets: `"same"`, or
   `"may_think"` on Inkling 2, where the model opens a thinking block at effort 0 whatever the prompt. `/props` also says
   whether a request may cap the thinking: `"reasoning_budget": "request"` where `reasoning_budget` (above) caps the think span
-  (a template that names the model's think tags; one without them has no span for a budget to spend, so a budget sent to
-  it is accepted and spends nothing, and `/props` does not declare it), and no such key on Inkling 2 and Muse Spark, whose
-  reasoning no budget closes and which refuse the field. No prompt turns
-  that off for a request that can call. On 8 prompts that need a web tool and 3 that do not (Inkling 2 Mini MLX
+  (a template that names the model's think tags, or Muse Spark's message to `self`; one without them has no span for a
+  budget to spend, so a budget sent to it is accepted and spends nothing, and `/props` does not declare it), and no such
+  key on Inkling 2, whose reasoning no budget closes and which refuses the field. No prompt turns Inkling 2's thinking
+  off for a request that can call. On 8 prompts that need a web tool and 3 that do not (Inkling 2 Mini MLX
   4-bit, one run each): the effort-0 prompt called on 8 of 8 and thought on 11 of 11; a prompt that ends in the
   answer block called on 4 of 8; a banned thinking opener wrote broken blocks and called on 2 of 8; a prompt with a
   closed empty thinking block was followed by a thinking block the model opened itself on 11 of 11. Unlike

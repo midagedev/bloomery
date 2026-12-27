@@ -451,6 +451,7 @@ fn serve(
         Err(e) => return Err(refuse::of_serve(&ServeError::Io(e))),
     };
     let progress = listener.progress();
+    progress.take_shutdown(args.api_keys.clone());
     let url = event::url(listener.local_addr());
     out.event(&Event::Bound { url: &url });
     progress.phase(Phase::Plan);

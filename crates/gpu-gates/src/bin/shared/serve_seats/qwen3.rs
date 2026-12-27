@@ -2853,7 +2853,7 @@ pub(crate) fn check(
         args,
         |args, levers| {
             let a = parse_args(args)?;
-            a.template_file.check()?;
+            bloomery_gpu_gates::start::check_template(&a.template_file)?;
             a.vision.check_before_model(from_repo)?;
             KvChoice::asked_pair(
                 a.cache_type_k.as_deref(),

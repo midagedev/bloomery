@@ -3,6 +3,10 @@
 //! ends for a later request's `previous_response_id`, and each background
 //! response while it runs, with the client its cancel ends.
 //!
+//! A response belongs to the API key whose request made it ([`Holder`]): to a
+//! request of another key it is [`Refusal::Missing`], as an id never stored is.
+//! Without keys every request has the one holder.
+//!
 //! The store is bounded: at most [`MAX_RESPONSES`] responses and
 //! [`MAX_BYTES`] bytes of their JSON text (each response's and its
 //! conversation's items'). Past either bound the oldest finished response is
@@ -19,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use super::{Client, relock};
+use crate::flag::Holder;
 
 /// The responses the store holds at most.
 const MAX_RESPONSES: usize = 1024;
@@ -39,8 +44,8 @@ fn oversized(mut response: Value) -> Value {
 /// Why a stored response cannot serve a request.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Refusal {
-    /// No response of that id is kept: never stored, deleted, or dropped as
-    /// the oldest.
+    /// The holder has no response of that id: never stored, deleted, dropped
+    /// as the oldest, or another key's.
     Missing,
     /// The response has no conversation to continue, or cannot be
     /// cancelled, in this status.
@@ -50,6 +55,8 @@ pub(super) enum Refusal {
 /// One kept response.
 struct Entry {
     id: String,
+    /// Whose request made it.
+    holder: Holder,
     /// The response object, its `status` the current one.
     response: Value,
     /// The input items, a previous response's conversation first, then this
@@ -62,6 +69,11 @@ struct Entry {
 }
 
 impl Entry {
+    /// Whether this is the response `id` as `holder` may name it.
+    fn answers(&self, holder: Holder, id: &str) -> bool {
+        self.holder == holder && self.id == id
+    }
+
     fn status(&self) -> &str {
         self.response["status"].as_str().unwrap_or_default()
     }
@@ -121,21 +133,28 @@ impl Store {
         }
     }
 
-    /// Keeps a finished response and its conversation.
-    pub(super) fn keep(&self, response: Value, conversation: Vec<Value>) {
-        self.push(response, conversation, None, 0);
+    /// Keeps `holder`'s finished response and its conversation.
+    pub(super) fn keep(&self, holder: Holder, response: Value, conversation: Vec<Value>) {
+        self.push(holder, response, conversation, None, 0);
     }
 
-    /// Keeps a background response that `job` runs, in its first status;
-    /// false, and nothing kept, when the running responses with it would
-    /// pass either bound.
-    pub(super) fn start(&self, response: Value, conversation: &[Value], job: Arc<Client>) -> bool {
+    /// Keeps `holder`'s background response that `job` runs, in its first
+    /// status; false, and nothing kept, when the running responses with it
+    /// would pass either bound.
+    pub(super) fn start(
+        &self,
+        holder: Holder,
+        response: Value,
+        conversation: &[Value],
+        job: Arc<Client>,
+    ) -> bool {
         let reserved = conversation.iter().map(|v| v.to_string().len()).sum();
-        self.push(response, Vec::new(), Some(job), reserved)
+        self.push(holder, response, Vec::new(), Some(job), reserved)
     }
 
     fn push(
         &self,
+        holder: Holder,
         response: Value,
         conversation: Vec<Value>,
         job: Option<Arc<Client>>,
@@ -143,6 +162,7 @@ impl Store {
     ) -> bool {
         let mut entry = Entry {
             id: response["id"].as_str().unwrap_or_default().to_owned(),
+            holder,
             response,
             conversation,
             job,
@@ -171,7 +191,8 @@ impl Store {
     }
 
     /// The running background response `id` in progress: its `status` from
-    /// `queued` to `in_progress`.
+    /// `queued` to `in_progress`. The runner's own call, as [`Store::finish`]
+    /// is: it names the response it was started for, whoever's that is.
     pub(super) fn progress(&self, id: &str) {
         let mut inner = relock(&self.inner);
         if let Some(e) = inner.entries.iter_mut().find(|e| e.id == id)
@@ -208,21 +229,22 @@ impl Store {
         self.trim(&mut inner);
     }
 
-    /// The response `id` as it stands.
-    pub(super) fn get(&self, id: &str) -> Option<Value> {
+    /// `holder`'s response `id` as it stands.
+    pub(super) fn get(&self, holder: Holder, id: &str) -> Option<Value> {
         let inner = relock(&self.inner);
-        let e = inner.entries.iter().find(|e| e.id == id)?;
+        let e = inner.entries.iter().find(|e| e.answers(holder, id))?;
         Some(e.response.clone())
     }
 
-    /// The conversation a request continues with `previous_response_id`
-    /// `id`: only a `completed` or `incomplete` response has one.
-    pub(super) fn conversation(&self, id: &str) -> Result<Vec<Value>, Refusal> {
+    /// The conversation `holder`'s request continues with
+    /// `previous_response_id` `id`: only a `completed` or `incomplete`
+    /// response has one.
+    pub(super) fn conversation(&self, holder: Holder, id: &str) -> Result<Vec<Value>, Refusal> {
         let inner = relock(&self.inner);
         let e = inner
             .entries
             .iter()
-            .find(|e| e.id == id)
+            .find(|e| e.answers(holder, id))
             .ok_or(Refusal::Missing)?;
         match e.status() {
             "completed" | "incomplete" => Ok(e.conversation.clone()),
@@ -230,14 +252,14 @@ impl Store {
         }
     }
 
-    /// Cancels the running background response `id` and answers it
+    /// Cancels `holder`'s running background response `id` and answers it
     /// `cancelled`; a cancelled one answers as it is, again.
-    pub(super) fn cancel(&self, id: &str) -> Result<Value, Refusal> {
+    pub(super) fn cancel(&self, holder: Holder, id: &str) -> Result<Value, Refusal> {
         let mut inner = relock(&self.inner);
         let e = inner
             .entries
             .iter_mut()
-            .find(|e| e.id == id)
+            .find(|e| e.answers(holder, id))
             .ok_or(Refusal::Missing)?;
         e.cancel();
         match e.status() {
@@ -246,11 +268,11 @@ impl Store {
         }
     }
 
-    /// Drops the response `id`, cancelling it first when it runs; whether it
-    /// was kept.
-    pub(super) fn delete(&self, id: &str) -> bool {
+    /// Drops `holder`'s response `id`, cancelling it first when it runs;
+    /// whether it was kept.
+    pub(super) fn delete(&self, holder: Holder, id: &str) -> bool {
         let mut inner = relock(&self.inner);
-        let Some(at) = inner.entries.iter().position(|e| e.id == id) else {
+        let Some(at) = inner.entries.iter().position(|e| e.answers(holder, id)) else {
             return false;
         };
         let mut e = inner.entries.remove(at).expect("the entry was found");
@@ -279,6 +301,12 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{Client, Refusal, Store};
+    use crate::flag::Holder;
+
+    /// The holder of the tests that need no second one: a server with no key's.
+    fn me() -> Holder {
+        Holder::default()
+    }
 
     fn response(id: &str, status: &str) -> Value {
         json!({ "id": id, "object": "response", "status": status })
@@ -296,29 +324,37 @@ mod tests {
     fn the_oldest_finished_response_goes_first_past_either_bound() {
         let store = Store::new(2, usize::MAX);
         for id in ["a", "b", "c"] {
-            store.keep(response(id, "completed"), vec![json!({"role": "user"})]);
+            store.keep(
+                me(),
+                response(id, "completed"),
+                vec![json!({"role": "user"})],
+            );
         }
         assert_eq!(ids(&store), ["b", "c"]);
-        assert_eq!(store.get("a"), None);
-        assert_eq!(store.conversation("a"), Err(Refusal::Missing));
+        assert_eq!(store.get(me(), "a"), None);
+        assert_eq!(store.conversation(me(), "a"), Err(Refusal::Missing));
 
         // Three entries' bytes hold two of these.
         let one = {
             let s = Store::new(usize::MAX, usize::MAX);
-            s.keep(response("x", "completed"), vec![json!("12345678")]);
+            s.keep(me(), response("x", "completed"), vec![json!("12345678")]);
             super::relock(&s.inner).bytes
         };
         let store = Store::new(usize::MAX, 2 * one + one / 2);
         for id in ["d", "e", "f"] {
-            store.keep(response(id, "completed"), vec![json!("12345678")]);
+            store.keep(me(), response(id, "completed"), vec![json!("12345678")]);
         }
         assert_eq!(ids(&store), ["e", "f"]);
         assert_eq!(super::relock(&store.inner).bytes, 2 * one);
         // A response past the byte bound alone is not kept.
-        store.keep(response("g", "completed"), vec![json!("x".repeat(3 * one))]);
+        store.keep(
+            me(),
+            response("g", "completed"),
+            vec![json!("x".repeat(3 * one))],
+        );
         assert_eq!(ids(&store), ["e", "f"]);
-        assert!(store.delete("e"));
-        assert!(!store.delete("e"));
+        assert!(store.delete(me(), "e"));
+        assert!(!store.delete(me(), "e"));
         assert_eq!(super::relock(&store.inner).bytes, one);
     }
 
@@ -326,37 +362,50 @@ mod tests {
     fn a_running_background_response_is_never_dropped_and_cancels_once() {
         let store = Store::new(1, usize::MAX);
         let job = Arc::new(Client::detached());
-        assert!(store.start(response("bg", "queued"), &[], Arc::clone(&job)));
-        store.keep(response("a", "completed"), Vec::new());
+        assert!(store.start(me(), response("bg", "queued"), &[], Arc::clone(&job)));
+        store.keep(me(), response("a", "completed"), Vec::new());
         assert_eq!(ids(&store), ["bg"]);
         store.progress("bg");
-        assert_eq!(store.get("bg").expect("kept")["status"], "in_progress");
         assert_eq!(
-            store.conversation("bg"),
+            store.get(me(), "bg").expect("kept")["status"],
+            "in_progress"
+        );
+        assert_eq!(
+            store.conversation(me(), "bg"),
             Err(Refusal::Status("in_progress".into()))
         );
         assert!(job.check().is_ok());
         assert_eq!(
-            store.cancel("bg").expect("cancelled")["status"],
+            store.cancel(me(), "bg").expect("cancelled")["status"],
             "cancelled"
         );
         assert!(job.check().is_err(), "the cancel ends the job's client");
-        assert_eq!(store.cancel("bg").expect("again")["status"], "cancelled");
+        assert_eq!(
+            store.cancel(me(), "bg").expect("again")["status"],
+            "cancelled"
+        );
         // The job's late end does not overwrite the cancel.
         store.finish("bg", response("bg", "completed"), Vec::new());
-        assert_eq!(store.get("bg").expect("kept")["status"], "cancelled");
-        store.keep(response("b", "completed"), Vec::new());
+        assert_eq!(store.get(me(), "bg").expect("kept")["status"], "cancelled");
+        store.keep(me(), response("b", "completed"), Vec::new());
         assert_eq!(ids(&store), ["b"]);
-        assert_eq!(store.cancel("b"), Err(Refusal::Status("completed".into())));
+        assert_eq!(
+            store.cancel(me(), "b"),
+            Err(Refusal::Status("completed".into()))
+        );
 
         let job = Arc::new(Client::detached());
-        assert!(store.start(response("bg", "queued"), &[], Arc::clone(&job)));
+        assert!(store.start(me(), response("bg", "queued"), &[], Arc::clone(&job)));
         store.progress("bg");
         assert!(job.check().is_ok());
-        assert!(store.delete("bg"));
+        assert!(store.delete(me(), "bg"));
         assert!(job.check().is_err(), "delete ends the running job's client");
         store.finish("bg", response("bg", "completed"), Vec::new());
-        assert_eq!(store.get("bg"), None, "a late finish cannot undo delete");
+        assert_eq!(
+            store.get(me(), "bg"),
+            None,
+            "a late finish cannot undo delete"
+        );
         assert_eq!(super::relock(&store.inner).bytes, 0);
     }
 
@@ -366,13 +415,13 @@ mod tests {
         let running = |id: &str| response(id, "queued");
         let one = {
             let s = Store::new(usize::MAX, usize::MAX);
-            assert!(s.start(running("a"), &[], Arc::new(Client::detached())));
+            assert!(s.start(me(), running("a"), &[], Arc::new(Client::detached())));
             charge(&s)
         };
         // Its charge holds its longest running status: progress and cancel
         // keep the stored JSON within it.
         let store = Store::new(usize::MAX, one);
-        assert!(store.start(running("a"), &[], Arc::new(Client::detached())));
+        assert!(store.start(me(), running("a"), &[], Arc::new(Client::detached())));
         store.progress("a");
         let size = |s: &Store| {
             let inner = super::relock(&s.inner);
@@ -383,27 +432,27 @@ mod tests {
                 .sum::<usize>()
         };
         assert!(size(&store) <= charge(&store));
-        store.cancel("a").expect("cancelled");
+        store.cancel(me(), "a").expect("cancelled");
         assert!(size(&store) <= charge(&store));
 
         // Running responses fill the bytes: the next is refused and none is
         // dropped; a finished one makes no room for it.
         let store = Store::new(usize::MAX, 2 * one + one / 2);
-        assert!(store.start(running("a"), &[], Arc::new(Client::detached())));
-        assert!(store.start(running("b"), &[], Arc::new(Client::detached())));
-        assert!(!store.start(running("c"), &[], Arc::new(Client::detached())));
+        assert!(store.start(me(), running("a"), &[], Arc::new(Client::detached())));
+        assert!(store.start(me(), running("b"), &[], Arc::new(Client::detached())));
+        assert!(!store.start(me(), running("c"), &[], Arc::new(Client::detached())));
         assert_eq!(ids(&store), ["a", "b"]);
         assert_eq!(charge(&store), 2 * one);
         // And the count.
         let store = Store::new(2, usize::MAX);
-        assert!(store.start(running("a"), &[], Arc::new(Client::detached())));
-        store.keep(response("k", "completed"), Vec::new());
-        assert!(store.start(running("b"), &[], Arc::new(Client::detached())));
-        assert!(!store.start(running("c"), &[], Arc::new(Client::detached())));
+        assert!(store.start(me(), running("a"), &[], Arc::new(Client::detached())));
+        store.keep(me(), response("k", "completed"), Vec::new());
+        assert!(store.start(me(), running("b"), &[], Arc::new(Client::detached())));
+        assert!(!store.start(me(), running("c"), &[], Arc::new(Client::detached())));
         assert_eq!(ids(&store), ["a", "b"]);
         // A finished one frees its place.
         store.finish("a", response("a", "completed"), Vec::new());
-        assert!(store.start(running("c"), &[], Arc::new(Client::detached())));
+        assert!(store.start(me(), running("c"), &[], Arc::new(Client::detached())));
     }
 
     #[test]
@@ -411,24 +460,41 @@ mod tests {
         let input = vec![json!({"role": "user", "content": "hi", "metadata": "x".repeat(512)})];
         let base = {
             let s = Store::new(usize::MAX, usize::MAX);
-            assert!(s.start(response("a", "queued"), &[], Arc::new(Client::detached())));
+            assert!(s.start(
+                me(),
+                response("a", "queued"),
+                &[],
+                Arc::new(Client::detached())
+            ));
             super::relock(&s.inner).bytes
         };
         let budget = base + input[0].to_string().len();
         let store = Store::new(usize::MAX, budget);
         assert!(store.start(
+            me(),
             response("a", "queued"),
             &input,
             Arc::new(Client::detached())
         ));
         assert_eq!(super::relock(&store.inner).bytes, budget);
-        assert!(!store.start(response("b", "queued"), &[], Arc::new(Client::detached())));
+        assert!(!store.start(
+            me(),
+            response("b", "queued"),
+            &[],
+            Arc::new(Client::detached())
+        ));
         assert_eq!(ids(&store), ["a"]);
         store.finish("a", response("a", "completed"), Vec::new());
-        assert!(store.start(response("b", "queued"), &[], Arc::new(Client::detached())));
+        assert!(store.start(
+            me(),
+            response("b", "queued"),
+            &[],
+            Arc::new(Client::detached())
+        ));
 
         let store = Store::new(usize::MAX, budget - 1);
         assert!(!store.start(
+            me(),
             response("a", "queued"),
             &input,
             Arc::new(Client::detached())
@@ -437,16 +503,54 @@ mod tests {
         assert_eq!(super::relock(&store.inner).bytes, 0);
     }
 
+    /// A response is its holder's alone: another key's read, delete, cancel and continuation answer as
+    /// for an id never stored, whether it runs or is finished, and change nothing; the runner's own end
+    /// of it still lands. Mutant: `self.holder == holder &&` out of `Entry::answers`.
+    #[test]
+    fn a_response_is_its_holders_alone() {
+        let (one, two) = (Holder::at(0), Holder::at(1));
+        let store = Store::new(usize::MAX, usize::MAX);
+        let job = Arc::new(Client::detached());
+        assert!(store.start(one, response("bg", "queued"), &[], Arc::clone(&job)));
+        store.keep(one, response("a", "completed"), vec![json!("hi")]);
+        for other in [two, Holder::default()] {
+            for id in ["bg", "a", "never"] {
+                assert_eq!(store.get(other, id), None, "{id}");
+                assert_eq!(store.conversation(other, id), Err(Refusal::Missing), "{id}");
+                assert_eq!(store.cancel(other, id), Err(Refusal::Missing), "{id}");
+                assert!(!store.delete(other, id), "{id}");
+            }
+        }
+        assert!(job.check().is_ok(), "another key's cancel ends no job");
+        assert_eq!(ids(&store), ["bg", "a"]);
+        store.progress("bg");
+        store.finish("bg", response("bg", "completed"), vec![json!("end")]);
+        assert_eq!(store.get(one, "bg").expect("kept")["status"], "completed");
+        assert_eq!(store.conversation(one, "bg"), Ok(vec![json!("end")]));
+        assert_eq!(store.conversation(one, "a"), Ok(vec![json!("hi")]));
+        assert!(store.delete(one, "a"));
+    }
+
     #[test]
     fn an_oversized_background_result_is_a_named_failure() {
         let budget = {
             let s = Store::new(usize::MAX, usize::MAX);
-            assert!(s.start(response("bg", "queued"), &[], Arc::new(Client::detached())));
+            assert!(s.start(
+                me(),
+                response("bg", "queued"),
+                &[],
+                Arc::new(Client::detached())
+            ));
             super::relock(&s.inner).bytes
         };
         for history in [false, true] {
             let store = Store::new(usize::MAX, budget);
-            assert!(store.start(response("bg", "queued"), &[], Arc::new(Client::detached())));
+            assert!(store.start(
+                me(),
+                response("bg", "queued"),
+                &[],
+                Arc::new(Client::detached())
+            ));
             store.progress("bg");
             let mut result = response("bg", "completed");
             let input = if history {
@@ -456,7 +560,7 @@ mod tests {
                 Vec::new()
             };
             store.finish("bg", result, input);
-            let failed = store.get("bg").expect("the result remains pollable");
+            let failed = store.get(me(), "bg").expect("the result remains pollable");
             assert_eq!(failed["status"], "failed");
             assert_eq!(failed["error"]["code"], "server_error");
             assert_eq!(
@@ -464,7 +568,7 @@ mod tests {
                 "background response exceeds the response store byte limit"
             );
             assert_eq!(
-                store.conversation("bg"),
+                store.conversation(me(), "bg"),
                 Err(Refusal::Status("failed".into()))
             );
             let inner = super::relock(&store.inner);

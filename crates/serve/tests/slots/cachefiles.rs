@@ -26,7 +26,7 @@ use serve::flag::ApiKeys;
 use serve::media::Held;
 use serve::{FileHooks, MockEngine, SlotConfig};
 
-use super::config;
+use super::{config, land_copies};
 use crate::assert_error;
 use crate::common::{Reply, call, call_headers, drop_dir, fresh_dir, get, post};
 
@@ -1406,7 +1406,7 @@ fn hw_cache_slot_save_uses_the_copy_lane_and_the_next_request_waits_for_it() {
         .with_async_snapshots(Duration::from_millis(300));
     let addr = start_with(engine, &dir, ApiKeys::default());
     ask(addr, PROMPT, 4);
-    thread::sleep(Duration::from_millis(450));
+    land_copies(&stats, 1);
     let (begun, sync) = (stats.begun.load(SeqCst), stats.sync_snapshots.load(SeqCst));
     let r = save(addr, &json!({"slot": 0, "name": "base", "file": "lane"}));
     assert_eq!(r.status, 200, "{}", r.body);

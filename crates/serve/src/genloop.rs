@@ -6404,7 +6404,7 @@ mod cache_tests {
             0,
             &enc("<｜User｜>the cat sat on the mat and the "),
         );
-        std::thread::sleep(COPY * 2);
+        stats.land_copies();
         let t = served(&mut slot, 0, &enc("xyz uvw xyz ")).timings;
         assert_eq!(
             stats.sync_snapshots.load(SeqCst),
@@ -6681,7 +6681,7 @@ mod cache_tests {
     /// to each other.)
     #[test]
     fn a_pool_still_without_room_after_the_eviction_falls_back_named() {
-        let (mut slot, stats, notes) = async_slot(2, COPY * 4, Some(3));
+        let (mut slot, stats, notes) = async_slot(2, COPY, Some(3));
         served(&mut slot, 0, &enc(SHORT[0]));
         slot.settle(0).expect("the first copy lands");
         served(&mut slot, 1, &enc(SHORT[1]));

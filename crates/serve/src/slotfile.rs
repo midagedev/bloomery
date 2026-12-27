@@ -23,6 +23,7 @@
 
 use std::io::{self, Read, Write};
 
+use crate::cachefile;
 use crate::engine::StateError;
 use crate::media::{Held, ImageKey, MediaSpan};
 
@@ -264,6 +265,23 @@ fn is_windows_device_name(name: &str) -> bool {
     WINDOWS_DEVICE_NAMES
         .iter()
         .any(|device| stem.eq_ignore_ascii_case(device))
+}
+
+/// Whether `name` is a cache file's in the folder the slot files share with them
+/// ([`cachefile::SUFFIX`], the restart file's too), in any letter case: `A.BCACHE` is `a.bcache` on
+/// macOS and Windows. A slot save under such a name would rename its file over the cache.
+pub(crate) fn names_a_cache_file(name: &str) -> bool {
+    let (name, suffix) = (name.as_bytes(), cachefile::SUFFIX.as_bytes());
+    name.len() >= suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+/// Whether `name` has a `~` with a digit behind it, as the short (8.3) name Windows gives a file
+/// beside its own does (`WORK~1.BIN`): a volume that makes such names opens and replaces the file by
+/// either, so on Windows the name does not say which file of the folder it is.
+pub(crate) fn may_be_a_short_name(name: &str) -> bool {
+    name.as_bytes()
+        .windows(2)
+        .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
 }
 
 /// llama.cpp's `fs_validate_filename` without subdirectories: a non-empty base
@@ -675,6 +693,66 @@ mod tests {
             assert!(!valid_filename(bad), "{bad:?} accepted");
         }
         assert!(valid_filename(&"x".repeat(255)));
+    }
+
+    /// A cache file's name is one that ends as they all do, the restart file's too, in any letter
+    /// case; a name that only holds the ending inside is a slot file's. Mutant: the ending compared
+    /// with its case.
+    #[test]
+    fn a_cache_files_name_is_known_by_its_ending() {
+        for cache in [
+            "work.bcache",
+            "restart.bcache",
+            "restart-0123456789ab.bcache",
+            "WORK.BCACHE",
+            "work.bCache",
+            ".bcache",
+            "\u{e9}.bcache",
+        ] {
+            assert!(names_a_cache_file(cache), "{cache:?}");
+        }
+        for slot in [
+            "",
+            "bcache",
+            "work.bcache.bin",
+            "work.bcach",
+            "work.bin",
+            "\u{e9}",
+        ] {
+            assert!(!names_a_cache_file(slot), "{slot:?}");
+        }
+    }
+
+    /// A short name's mark is a `~` with a digit behind it, anywhere in the name; a `~` alone, with
+    /// anything else behind it, or with the digit before it is none. Mutants: the digit not asked for;
+    /// `~1` alone looked for; the end of the stem alone looked at.
+    #[test]
+    fn a_short_names_mark_is_a_tilde_and_a_digit() {
+        for short in [
+            "WORK~1.BIN",
+            "work~1.bin",
+            "RESTAR~2.BCA",
+            "WO1A2B~9",
+            "A~0",
+            "WORK~12.BIN",
+            "a.b~3",
+            "~~4",
+            "\u{e9}~5.bin",
+        ] {
+            assert!(may_be_a_short_name(short), "{short:?}");
+        }
+        for file in [
+            "",
+            "~",
+            "work.bin",
+            "work.bin~",
+            "work~.1",
+            "~work",
+            "1~a",
+            "work~\u{ff11}.bin",
+        ] {
+            assert!(!may_be_a_short_name(file), "{file:?}");
+        }
     }
 
     /// A Windows device name, with or without an extension, is no slot file

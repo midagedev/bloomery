@@ -50,9 +50,9 @@
 use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use vision::{GridPlan, MediaModel, Patches, Prepared, Rgb8, VisionError};
 
@@ -361,7 +361,8 @@ fn read_mock_state(
     Ok(ids)
 }
 
-/// What a mock of [`MockEngine::with_async_snapshots`] saw.
+/// What a mock of [`MockEngine::with_async_snapshots`] saw, and the test's
+/// hand on its copies ([`SaveStats::land_copies`]).
 #[derive(Debug, Default)]
 pub struct SaveStats {
     /// Snapshots taken on the request path ([`Engine::snapshot`]).
@@ -378,11 +379,27 @@ pub struct SaveStats {
     pub resumed: AtomicUsize,
     /// States put back whole ([`Engine::resume`]).
     pub whole_resumes: AtomicUsize,
+    /// The copies begun since the last [`SaveStats::land_copies`].
+    running: Mutex<Vec<Arc<MockFlight>>>,
 }
 
-/// A copy that lands `copy` after it begins.
+impl SaveStats {
+    /// Lands every copy begun so far, as if its time had passed: a request
+    /// that needs one waits for nothing. A copy begun later runs on.
+    pub fn land_copies(&self) {
+        for flight in self.running.lock().expect("the mock's copies").drain(..) {
+            flight.done.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// A copy that runs until the test lands it ([`SaveStats::land_copies`]) or a
+/// waiter does, whose wait takes the copy's time; a copy of no time has landed
+/// as it begins. No clock lands one, so what a request finds running is the
+/// same on an idle machine and on a busy one.
+#[derive(Debug)]
 struct MockFlight {
-    done_at: Instant,
+    done: AtomicBool,
     copy: Duration,
 }
 
@@ -398,12 +415,14 @@ impl MockFlight {
 
 impl Flight for MockFlight {
     fn poll(&self) -> Result<Option<Landed>, StateError> {
-        Ok((Instant::now() >= self.done_at).then(|| self.landed()))
+        Ok(self.done.load(Ordering::SeqCst).then(|| self.landed()))
     }
 
     fn wait(&self) -> Result<Landed, StateError> {
-        let left = self.done_at.saturating_duration_since(Instant::now());
-        std::thread::sleep(left);
+        if !self.done.load(Ordering::SeqCst) {
+            std::thread::sleep(self.copy);
+            self.done.store(true, Ordering::SeqCst);
+        }
         Ok(self.landed())
     }
 }
@@ -536,8 +555,11 @@ impl MockEngine {
     /// The same mock copying its states on a stream of its own that takes
     /// `copy` a state ([`Engine::snapshots_async`]), and putting back only
     /// the prefix a request keeps ([`Engine::resume_prefix`]); what it saw
-    /// is in the returned [`SaveStats`]. A call that cuts, resets or replaces
-    /// a slot's rows while the slot's copy still runs counts a hazard.
+    /// is in the returned [`SaveStats`]. A copy runs until the test lands it
+    /// ([`SaveStats::land_copies`]) or a request waits for it, which takes
+    /// `copy`; one of no time has landed as it begins. A call that cuts,
+    /// resets or replaces a slot's rows while the slot's copy still runs
+    /// counts a hazard.
     #[must_use]
     pub fn with_async_snapshots(self, copy: Duration) -> (Self, Arc<SaveStats>) {
         let stats = Arc::new(SaveStats::default());
@@ -577,7 +599,7 @@ impl MockEngine {
         let Some(saves) = &self.saves else { return };
         let running = saves.flights.lock().expect("the mock's flights")[self.cur]
             .as_ref()
-            .is_some_and(|f| Instant::now() < f.done_at);
+            .is_some_and(|f| !f.done.load(Ordering::SeqCst));
         if running {
             saves.stats.hazards.fetch_add(1, Ordering::SeqCst);
         }
@@ -1233,8 +1255,9 @@ impl Engine for MockEngine {
         self.saves.is_some()
     }
 
-    /// The state as [`Engine::snapshot`] takes it, whose copy lands `copy`
-    /// later; until then a cut, a reset or a resume of its slot is a hazard.
+    /// The state as [`Engine::snapshot`] takes it, its copy running
+    /// ([`MockFlight`]); until it lands a cut, a reset or a resume of its slot
+    /// is a hazard.
     fn snapshot_begin(&self) -> Result<Pending, StateError> {
         let Some(saves) = &self.saves else {
             return Ok(Pending::landed(self.snapshot()?));
@@ -1249,12 +1272,19 @@ impl Engine for MockEngine {
             },
             None => None,
         };
-        saves.stats.begun.fetch_add(1, Ordering::SeqCst);
         let flight = Arc::new(MockFlight {
-            done_at: Instant::now() + saves.copy,
+            done: AtomicBool::new(saves.copy.is_zero()),
             copy: saves.copy,
         });
         saves.flights.lock().expect("the mock's flights")[self.cur] = Some(Arc::clone(&flight));
+        saves
+            .stats
+            .running
+            .lock()
+            .expect("the mock's copies")
+            .push(Arc::clone(&flight));
+        // Counted last: a test that has seen the count lands this copy too.
+        saves.stats.begun.fetch_add(1, Ordering::SeqCst);
         let state: Arc<dyn Saved> = Arc::new(MockSaved {
             ctx: self.ctx.clone(),
             _extent: extent,

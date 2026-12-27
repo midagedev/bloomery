@@ -37,6 +37,7 @@ mod net;
 mod process;
 #[cfg(windows)]
 pub mod pty;
+mod random;
 mod stop;
 mod tty;
 
@@ -46,6 +47,7 @@ pub use home::{HOME_VAR, home_dir};
 pub use names::thread_names;
 pub use net::{Peer, peer, reset_on_close, try_clone};
 pub use process::{output, own_group, spawn};
+pub use random::random_bytes;
 #[cfg(unix)]
 pub use stop::handle_signal;
 pub use stop::{

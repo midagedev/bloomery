@@ -80,6 +80,9 @@
 //! - A stored response is kept with its conversation: the input items (a
 //!   previous response's conversation first), then its output items.
 //!   `GET /v1/responses/{id}` answers it as it was sent, `DELETE` drops it.
+//! - With API keys, a stored response is its key's alone: a request of another
+//!   key gets on each of these routes, and as `previous_response_id`, the
+//!   answer of an id the store does not hold.
 //! - `previous_response_id` names a stored `completed` or `incomplete`
 //!   response; its conversation goes before the request's `input`, so the
 //!   request renders as one that sent the whole conversation. Its
@@ -113,7 +116,8 @@
 //! `max_output_tokens` when the generation stopped at the request's or the
 //! context's end, `reasoning_loop` when the loop guard ended it. Ids: the response `resp_<32 hex>`; an item
 //! `<rs|msg>_<output index>_<16 hex>`; a call `fc_<n>_<16 hex>`, its `call_id`
-//! `call_<n>_<16 hex>`, `n` the call's index and the hex the response's.
+//! `call_<n>_<16 hex>`, `n` the call's index and the hex one a response, drawn
+//! from its id one way ([`item_nonce`]).
 //!
 //! # The stream
 //!
@@ -208,6 +212,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use super::response_store::Refusal;
 use super::{
@@ -218,6 +223,7 @@ use super::{
 };
 use crate::admit::Lease;
 use crate::dsml::{ChatParser, Message, ToolCall};
+use crate::flag::Holder;
 use crate::genloop::{Event, GenError, Outcome, StopKind, Timings};
 use crate::http::{EventStream, Request};
 
@@ -274,7 +280,7 @@ fn send_request_error(w: &mut TcpStream, req: &Request, e: &RequestError) -> io:
 /// `POST /v1/responses` and `POST /responses`.
 pub(super) fn create(state: &Arc<State>, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
     let parsed: Result<_, RequestError> = gen_body(req).map_err(RequestError::from).and_then(|b| {
-        let r = request(state, &b)?;
+        let r = request(state, &b, holder(state, req))?;
         let plan = chat_plan(state, &r.chat, r.chat.get("reasoning_format"))
             .map_err(|e| named_in(&b, e))?;
         Ok((
@@ -302,7 +308,7 @@ pub(super) fn create(state: &Arc<State>, req: &Request, w: &mut TcpStream) -> io
 /// generation uses.
 pub(super) fn input_tokens(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
     let counted: Result<_, RequestError> = body(req).map_err(RequestError::from).and_then(|b| {
-        let r = request(state, &b)?;
+        let r = request(state, &b, holder(state, req))?;
         Ok(chat_input(state, &r.chat).map_err(|e| named_in(&b, e))?)
     });
     match counted {
@@ -352,8 +358,18 @@ fn text_of<'a>(o: &'a Map<String, Value>, k: &str, what: &str) -> Result<&'a str
         .ok_or_else(|| invalid(format!("{what} needs a string '{k}'")))
 }
 
+/// Whose key `req` carries: whose the responses are that it stores, reads,
+/// ends or continues.
+fn holder(state: &State, req: &Request) -> Holder {
+    state
+        .api_keys
+        .holder(req.header("Authorization"), req.header("X-Api-Key"))
+}
+
 /// What a request asks of the store.
 struct Keep {
+    /// Whose request it is ([`holder`]).
+    holder: Holder,
     /// `store`: the finished response is kept; `true` when absent, as OpenAI
     /// keeps it.
     store: bool,
@@ -366,7 +382,7 @@ struct Keep {
 }
 
 impl Keep {
-    fn of(b: &Map<String, Value>) -> Result<Keep, ApiError> {
+    fn of(b: &Map<String, Value>, holder: Holder) -> Result<Keep, ApiError> {
         let store = get_b(b, "store")?.unwrap_or(true);
         let background = get_b(b, "background")?.unwrap_or(false);
         let previous = match set(b, "previous_response_id") {
@@ -395,6 +411,7 @@ impl Keep {
             .at("background"));
         }
         Ok(Keep {
+            holder,
             store,
             background,
             previous,
@@ -422,21 +439,28 @@ struct Chat {
     namespaces: HashMap<String, String>,
 }
 
-/// The request `b` read, or the first field it refuses, by name.
-fn request(state: &State, b: &Map<String, Value>) -> Result<Converted, RequestError> {
+/// `holder`'s request `b` read, or the first field it refuses, by name.
+fn request(
+    state: &State,
+    b: &Map<String, Value>,
+    holder: Holder,
+) -> Result<Converted, RequestError> {
     unserved(b)?;
-    let keep = Keep::of(b)?;
+    let keep = Keep::of(b, holder)?;
     let mut items = match &keep.previous {
         None => Vec::new(),
-        Some(id) => state.responses.conversation(id).map_err(|r| match r {
-            Refusal::Missing => RequestError::PreviousNotFound(id.clone()),
-            Refusal::Status(s) => invalid(format!(
-                "previous_response_id {id} is {s}: only a completed or incomplete response \
+        Some(id) => state
+            .responses
+            .conversation(holder, id)
+            .map_err(|r| match r {
+                Refusal::Missing => RequestError::PreviousNotFound(id.clone()),
+                Refusal::Status(s) => invalid(format!(
+                    "previous_response_id {id} is {s}: only a completed or incomplete response \
                      can be continued"
-            ))
-            .at("previous_response_id")
-            .into(),
-        })?,
+                ))
+                .at("previous_response_id")
+                .into(),
+            })?,
     };
     match set(b, "input") {
         Some(Value::String(s)) => items.push(json!({ "role": "user", "content": s })),
@@ -1039,6 +1063,8 @@ fn function_name(t: &Map<String, Value>) -> Result<&str, ApiError> {
 struct Ids {
     /// `resp_<32 hex>`.
     id: String,
+    /// What its items' ids end in ([`item_nonce`]).
+    nonce: String,
     created_at: u64,
     model: String,
     keep: Keep,
@@ -1054,8 +1080,10 @@ impl Ids {
         keep: Keep,
         namespaces: HashMap<String, String>,
     ) -> Self {
+        let id = format!("resp_{}", state.random_id());
         Ids {
-            id: format!("resp_{}", state.random_id()),
+            nonce: item_nonce(&id),
+            id,
             created_at: unix_now(),
             model: b
                 .get("model")
@@ -1067,11 +1095,19 @@ impl Ids {
     }
 
     /// `<prefix>_<n>_<16 hex>`: an item's id, `n` its output index (or a
-    /// call's index), the hex the response's first 16.
+    /// call's index), the hex the response's own ([`item_nonce`]).
     fn item(&self, prefix: &str, n: usize) -> String {
-        let nonce = self.id.strip_prefix("resp_").unwrap_or(&self.id);
-        format!("{prefix}_{n}_{}", nonce.get(..16).unwrap_or(nonce))
+        format!("{prefix}_{n}_{}", self.nonce)
     }
+}
+
+/// The 16 hex digits every item id of the response `id` ends in, drawn from it
+/// one way: a call's id goes to whoever runs the tool, and shows nothing of the
+/// id that reads the whole response.
+fn item_nonce(id: &str) -> String {
+    let digest: [u8; 32] = Sha256::digest(id.as_bytes()).into();
+    let [a, b, c, d, e, f, g, h, ..] = digest;
+    format!("{:016x}", u64::from_be_bytes([a, b, c, d, e, f, g, h]))
 }
 
 /// A finished reasoning item.
@@ -1349,9 +1385,11 @@ fn with_output(mut conversation: Vec<Value>, response: &Value) -> Vec<Value> {
 /// Keeps the finished `response` when the request stores it.
 fn keep(state: &State, ids: &Ids, response: &Value, conversation: Vec<Value>) {
     if ids.keep.store {
-        state
-            .responses
-            .keep(response.clone(), with_output(conversation, response));
+        state.responses.keep(
+            ids.keep.holder,
+            response.clone(),
+            with_output(conversation, response),
+        );
     }
 }
 
@@ -1418,9 +1456,10 @@ fn background(
         ..Client::detached()
     });
     let queued = unfinished(&ids, "queued");
+    let holder = ids.keep.holder;
     if !state
         .responses
-        .start(queued.clone(), &conversation, Arc::clone(&job))
+        .start(holder, queued.clone(), &conversation, Arc::clone(&job))
     {
         let e = ApiError {
             retry_after: true,
@@ -1439,7 +1478,7 @@ fn background(
         .name("serve-background".to_owned())
         .spawn(move || run_background(&runner, &ids, route, conversation, plan, job, lease));
     if let Err(e) = spawned {
-        state.responses.delete(&id);
+        state.responses.delete(holder, &id);
         let e = engine_error(&format!(
             "cannot start the background response's thread: {e}"
         ));
@@ -1511,8 +1550,10 @@ pub(super) fn stored_id(path: &str) -> Option<&str> {
 /// one `queued`, `in_progress`, then finished, `failed` or `cancelled`).
 /// `DELETE /v1/responses/{id}`: drops it, cancelling it when it runs.
 /// `POST /v1/responses/{id}/cancel`: cancels a running background response
-/// and answers it `cancelled`. An id the store does not hold is a 404.
+/// and answers it `cancelled`. An id the store does not hold for the request's
+/// key is a 404, whether or not another key's response has it.
 pub(super) fn stored(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
+    let holder = holder(state, req);
     let rest = stored_id(&req.path).unwrap_or_default();
     let missing = |id: &str| {
         not_found(format!(
@@ -1524,12 +1565,15 @@ pub(super) fn stored(state: &State, req: &Request, w: &mut TcpStream) -> io::Res
         ("GET", None) if req.query_value("stream") == Some("true") => Err(invalid(
             "stream=true is not supported by this server: GET answers the stored response whole",
         )),
-        ("GET", None) => state.responses.get(rest).ok_or_else(|| missing(rest)),
-        ("DELETE", None) if state.responses.delete(rest) => {
+        ("GET", None) => state
+            .responses
+            .get(holder, rest)
+            .ok_or_else(|| missing(rest)),
+        ("DELETE", None) if state.responses.delete(holder, rest) => {
             Ok(json!({ "id": rest, "object": "response", "deleted": true }))
         }
         ("DELETE", None) => Err(missing(rest)),
-        ("POST", Some((id, "cancel"))) => state.responses.cancel(id).map_err(|r| match r {
+        ("POST", Some((id, "cancel"))) => state.responses.cancel(holder, id).map_err(|r| match r {
             Refusal::Missing => missing(id),
             Refusal::Status(s) => invalid(format!(
                 "response {id} is {s}: only a queued or in-progress background response can be \
@@ -1815,14 +1859,20 @@ mod tests {
         v["prompt"].as_str().expect("a prompt").to_owned()
     }
 
-    /// The 16 hex digits every item id of the response `id` carries.
+    /// The 16 hex digits every item id of the response `id` ends in, which are
+    /// no part of the response's own. Mutant: `item_nonce` the id's first 16.
     fn nonce(id: &Value) -> String {
         let id = id.as_str().expect("a string id");
         assert!(
             id.starts_with("resp_") && id.len() == 5 + 32,
             "a response id is resp_ and 32 hex digits: {id}"
         );
-        id[5..21].to_owned()
+        let nonce = super::item_nonce(id);
+        assert!(
+            nonce.len() == 16 && !id.contains(&nonce),
+            "an item's id shows part of the response's: {id} {nonce}"
+        );
+        nonce
     }
 
     /// The data objects of a stream, in order. Every frame is an `event:` line
@@ -2744,6 +2794,90 @@ mod tests {
             serde_json::from_str::<Value>(&got).expect("JSON"),
             *final_response
         );
+    }
+
+    /// With API keys a stored response is its key's: over HTTP another key's `GET`, `DELETE`, cancel
+    /// and `previous_response_id` (on both routes that take it) get, word for word but the id, the
+    /// answer of an id never stored, a running background response's included, and the key that made it
+    /// still reads, continues, cancels and deletes it, by either header. Mutant: `holder` answers
+    /// `Holder::default()`.
+    #[test]
+    fn a_stored_response_answers_its_own_key_alone() {
+        const MINE: [(&str, &str); 1] = [("Authorization", "Bearer sk-one")];
+        const MINE_TOO: [(&str, &str); 1] = [("X-Api-Key", "sk-one")];
+        const OTHER: [(&str, &str); 1] = [("Authorization", "Bearer sk-two")];
+        let (keys, _) = crate::flag::key_file("responses-holder", "sk-one\nsk-two\n");
+        let hold = Arc::new(Hold::default());
+        let mut config = testserve::mock_config();
+        config.chat_template = TEMPLATE.to_owned();
+        config.api_keys = keys.expect("the key file");
+        let engine = Box::new(DraftMock::new(4096).holding(Arc::clone(&hold)));
+        let addr = testserve::spawn(engine, config).0;
+        let ask = |method: &str, path: &str, headers: &[(&str, &str)], body: &Value| {
+            let body = if body.is_null() {
+                String::new()
+            } else {
+                body.to_string()
+            };
+            let (status, text) = testserve::roundtrip(addr, method, path, headers, &body);
+            let v: Value = serde_json::from_str(&text)
+                .unwrap_or_else(|e| panic!("{method} {path}: not JSON ({e}): {text}"));
+            (status, v)
+        };
+        let made = |body: Value| {
+            let (status, v) = ask("POST", "/v1/responses", &MINE, &body);
+            assert_eq!(status, 200, "{v}");
+            v["id"].as_str().expect("an id").to_owned()
+        };
+        // What the other key gets for `id` is what it gets for an id never stored.
+        let unknown = "resp_00000000000000000000000000000000";
+        let refused = |id: &str| {
+            for (method, path) in [
+                ("GET", "/v1/responses/ID"),
+                ("DELETE", "/v1/responses/ID"),
+                ("POST", "/v1/responses/ID/cancel"),
+            ] {
+                let (status, v) = ask(method, &path.replace("ID", id), &OTHER, &Value::Null);
+                assert_eq!(status, 404, "{method} {path}: {v}");
+                let never = ask(method, &path.replace("ID", unknown), &OTHER, &Value::Null);
+                let same = v.to_string().replace(id, unknown);
+                assert_eq!(
+                    (404, same),
+                    (never.0, never.1.to_string()),
+                    "{method} {path}"
+                );
+            }
+            for path in ["/v1/responses", "/v1/responses/input_tokens"] {
+                let next = |id: &str| json!({"input": "more", "previous_response_id": id});
+                let (status, v) = ask("POST", path, &OTHER, &next(id));
+                assert_eq!(status, 400, "{path}: {v}");
+                assert_eq!(v["error"]["code"], "previous_response_not_found", "{v}");
+                let never = ask("POST", path, &OTHER, &next(unknown));
+                let same = v.to_string().replace(id, unknown);
+                assert_eq!((400, same), (never.0, never.1.to_string()), "{path}");
+            }
+        };
+        let running = made(json!({"input": "hi", "background": true, "max_output_tokens": 4}));
+        assert!(hold.reached(1, Duration::from_secs(10)));
+        refused(&running);
+        let (status, v) = ask(
+            "POST",
+            &format!("/v1/responses/{running}/cancel"),
+            &MINE_TOO,
+            &Value::Null,
+        );
+        assert_eq!((status, &v["status"]), (200, &json!("cancelled")), "{v}");
+        hold.open();
+        let done = made(json!({"input": "hi", "max_output_tokens": 4}));
+        refused(&done);
+        let path = format!("/v1/responses/{done}");
+        let (status, v) = ask("GET", &path, &MINE_TOO, &Value::Null);
+        assert_eq!((status, &v["id"]), (200, &json!(done)), "{v}");
+        let next = made(json!({"input": "more", "previous_response_id": done,
+            "max_output_tokens": 4}));
+        assert_ne!(next, done);
+        let (status, v) = ask("DELETE", &path, &MINE, &Value::Null);
+        assert_eq!((status, &v["deleted"]), (200, &json!(true)), "{v}");
     }
 
     /// `background: true` answers `queued` at once; `GET` follows it to its

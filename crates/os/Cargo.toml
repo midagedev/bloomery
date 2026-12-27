@@ -15,12 +15,13 @@ workspace = true
 libc.workspace = true
 
 # The Win32 calls of the Windows arm: affinity, memory, files, the processor topology, the console,
-# sockets, the clock and the job a process runs in.
+# sockets, the clock, the random source and the job a process runs in.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",

@@ -7,6 +7,7 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use flate2::bufread::{MultiGzDecoder, ZlibDecoder};
 
@@ -15,6 +16,9 @@ use crate::api::relock;
 
 const MAX_LINE: usize = 16 * 1024;
 const MAX_HEADERS: usize = 100;
+/// The blank lines a request may follow: a client may leave a stray CRLF behind a body, not a run
+/// of them.
+const MAX_BLANK_LINES: usize = 8;
 pub(crate) const MAX_BODY: usize = 64 * 1024 * 1024;
 /// The content codings a request body is read in besides `identity`, as `Accept-Encoding` lists
 /// them on the refusal of another.
@@ -80,8 +84,8 @@ impl Request {
 /// a `file:` page), anything that is not `scheme://host[:port]` and any other
 /// origin are not. A browser sets the header from the page's real origin and
 /// no page can change it, so this tells a web page from a client that sends
-/// none; it does not hold against a page whose own name resolves to this
-/// server (DNS rebinding makes its `Host` its origin): a key does.
+/// none. Whether the `Host` itself is this machine's is [`names_this_machine`]'s
+/// question, which a loopback server asks of the routes that show or change its state too.
 pub(crate) fn origin_is_local(origin: &str, host: Option<&str>) -> bool {
     let Some((scheme, authority)) = origin.trim().split_once("://") else {
         return false;
@@ -92,25 +96,51 @@ pub(crate) fn origin_is_local(origin: &str, host: Option<&str>) -> bool {
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return true;
     }
+    names_this_machine(authority) || host.is_some_and(|h| h.trim().eq_ignore_ascii_case(authority))
+}
+
+/// Whether `authority` (`host[:port]` as a `Host` header or an origin spells it, an IPv6 address in
+/// brackets) names this machine to itself: a loopback address (`127.0.0.0/8`, `::1`, an IPv4 one
+/// mapped into IPv6) or name (`localhost`, `*.localhost`), in any letter case, with or without the
+/// root's dot, at any port.
+pub(crate) fn names_this_machine(authority: &str) -> bool {
+    host_name(authority).is_some_and(|name| {
+        name == "localhost"
+            || name.ends_with(".localhost")
+            || name
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(crate::api::shutdown_allowed)
+    })
+}
+
+/// Whether `authority`, read as [`names_this_machine`] reads it, is a name no public DNS answers for, so
+/// a page served under it is this machine's or a server's at that very address: every IP address (a
+/// port forwarded here keeps the one it was asked by), `localhost` and `*.localhost`, and
+/// `*.docker.internal`, a container's name for its host.
+pub(crate) fn is_no_public_name(authority: &str) -> bool {
+    names_this_machine(authority)
+        || host_name(authority).is_some_and(|name| {
+            name.ends_with(".docker.internal") || name.parse::<std::net::IpAddr>().is_ok()
+        })
+}
+
+/// The host of `authority` in small letters, without its port, the root's dot and an IPv6 address's
+/// brackets; `None` where what follows the host is no port.
+fn host_name(authority: &str) -> Option<String> {
+    let port = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+    let authority = authority.trim();
     let name = match authority.strip_prefix('[') {
-        Some(rest) => rest.split_once(']').map(|(ip, _)| ip),
-        None => authority
-            .rsplit_once(':')
-            .map_or(Some(authority), |(n, port)| {
-                port.bytes().all(|b| b.is_ascii_digit()).then_some(n)
-            }),
+        Some(rest) => {
+            let (ip, after) = rest.split_once(']')?;
+            let whole = after.is_empty() || after.strip_prefix(':').is_some_and(port);
+            whole.then_some(ip)?
+        }
+        None => match authority.rsplit_once(':') {
+            Some((name, p)) => port(p).then_some(name)?,
+            None => authority,
+        },
     };
-    let Some(name) = name else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    let lower = lower.trim_end_matches('.');
-    lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(crate::api::shutdown_allowed)
-        || host.is_some_and(|h| h.trim().eq_ignore_ascii_case(authority))
+    Some(name.to_ascii_lowercase().trim_end_matches('.').to_owned())
 }
 
 /// What a path names below `/v1/<collection>/` (or `/<collection>/`), as sent; `None` for
@@ -211,13 +241,86 @@ fn read_line(r: &mut impl BufRead) -> io::Result<Option<String>> {
         .map_err(|_| bad("header is not UTF-8"))
 }
 
+/// A connection read under one deadline: each read waits only for the time left of it, however the
+/// peer spaces its bytes, and a read past it is refused as [`io::ErrorKind::TimedOut`] with an
+/// error of its own that names what did not arrive (a read the system timed out carries none). The
+/// socket keeps the last wait set here, so whoever reads next sets its own.
+pub(crate) struct Deadline<'a> {
+    r: &'a mut BufReader<TcpStream>,
+    until: Instant,
+    within: Duration,
+    /// What the deadline is on, as the refusal names it.
+    what: &'static str,
+}
+
+impl<'a> Deadline<'a> {
+    /// `r` read for `within` from now; `what` is what the bytes are.
+    pub(crate) fn new(
+        r: &'a mut BufReader<TcpStream>,
+        within: Duration,
+        what: &'static str,
+    ) -> Deadline<'a> {
+        Deadline {
+            r,
+            until: Instant::now() + within,
+            within,
+            what,
+        }
+    }
+
+    fn late(&self) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{} did not arrive within {:?}", self.what, self.within),
+        )
+    }
+}
+
+impl BufRead for Deadline<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.r.buffer().is_empty() {
+            let left = self.until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(self.late());
+            }
+            self.r.get_ref().set_read_timeout(Some(left))?;
+            if let Some(e) = self.r.fill_buf().err() {
+                // A socket's read timeout is `WouldBlock` on Unix and `TimedOut` on Windows.
+                return Err(match e.kind() {
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => self.late(),
+                    _ => e,
+                });
+            }
+        }
+        Ok(self.r.buffer())
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.r.consume(n);
+    }
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.fill_buf()?.read(buf)?;
+        self.consume(n);
+        Ok(n)
+    }
+}
+
 /// Reads the next request's headers, leaving its body unread; `Ok(None)` when the peer closed.
-pub(crate) fn read_head(r: &mut BufReader<TcpStream>) -> io::Result<Option<Request>> {
+pub(crate) fn read_head(r: &mut impl BufRead) -> io::Result<Option<Request>> {
+    let mut blank = 0;
     let line = loop {
         match read_line(r)? {
             None => return Ok(None),
             // Tolerate stray CRLFs between keep-alive requests.
-            Some(l) if l.is_empty() => {}
+            Some(l) if l.is_empty() => {
+                blank += 1;
+                if blank > MAX_BLANK_LINES {
+                    return Err(bad("too many blank lines before the request line"));
+                }
+            }
             Some(l) => break l,
         }
     };
@@ -268,11 +371,13 @@ pub(crate) fn read_head(r: &mut BufReader<TcpStream>) -> io::Result<Option<Reque
     Ok(Some(req))
 }
 
-/// Reads an authorized request's body, sending `100 Continue` first when requested.
+/// Reads an authorized request's body, sending `100 Continue` first when requested. Its reads wait
+/// as the socket is set to; a chunked body's trailers have `trailers` in all.
 pub(crate) fn read_body(
     r: &mut BufReader<TcpStream>,
     w: &mut TcpStream,
     req: &mut Request,
+    trailers: Duration,
 ) -> io::Result<()> {
     // The only transfer coding read is a single `chunked`; any other list is refused.
     let mut codings = req
@@ -309,7 +414,8 @@ pub(crate) fn read_body(
         w.flush()?;
     }
     if chunked {
-        req.body = read_chunked(r)?;
+        req.body = read_chunks(r)?;
+        read_trailers(&mut Deadline::new(r, trailers, "the request's trailers"))?;
     } else if let Some(len) = length {
         let mut body = vec![0; len];
         read_framed(r, &mut body)?;
@@ -437,7 +543,9 @@ fn read_chunk_line(r: &mut impl BufRead) -> io::Result<String> {
     String::from_utf8(bytes.to_vec()).map_err(|_| bad("chunk line is not UTF-8"))
 }
 
-fn read_chunked(r: &mut impl BufRead) -> io::Result<Vec<u8>> {
+/// The chunks of a chunked body, through the last one's (size 0) line; [`read_trailers`] reads the
+/// rest.
+fn read_chunks(r: &mut impl BufRead) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
     loop {
         let line = read_chunk_line(r)?;
@@ -452,8 +560,6 @@ fn read_chunked(r: &mut impl BufRead) -> io::Result<Vec<u8>> {
             .flatten()
             .ok_or_else(|| bad("bad chunk size"))?;
         if size == 0 {
-            // Trailers until the blank line.
-            while !read_chunk_line(r)?.is_empty() {}
             return Ok(body);
         }
         // The loop keeps `body.len() <= MAX_BODY`, so the subtraction cannot underflow.
@@ -471,6 +577,17 @@ fn read_chunked(r: &mut impl BufRead) -> io::Result<Vec<u8>> {
     }
 }
 
+/// Reads and drops the trailers of a chunked body, to the blank line that ends them; at most as
+/// many as a request has headers.
+fn read_trailers(r: &mut impl BufRead) -> io::Result<()> {
+    for _ in 0..=MAX_HEADERS {
+        if read_chunk_line(r)?.is_empty() {
+            return Ok(());
+        }
+    }
+    Err(bad("too many trailers"))
+}
+
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -479,6 +596,7 @@ fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         410 => "Gone",
         413 => "Payload Too Large",
@@ -524,7 +642,11 @@ pub(crate) fn respond(
 
 /// [`respond`] that says whether the response lets any web page read it
 /// (`Access-Control-Allow-Origin: *`): the preflight of a route that changes
-/// state does not, for an origin that is not local ([`origin_is_local`]).
+/// state does not, for an origin that is not local ([`origin_is_local`]), and
+/// neither does the refusal of a route that shows it
+/// ([`crate::flag::shows_state`]). An answer of such a route is `no-store`: a
+/// page's `no-cors` request sends no `Origin`, and a copy of its answer in the
+/// browser's cache would be served to the page's next, readable request.
 pub(crate) fn respond_cors(
     w: &mut impl Write,
     req: &Request,
@@ -536,6 +658,9 @@ pub(crate) fn respond_cors(
 ) -> io::Result<()> {
     let _lease = req.end_lease();
     let mut h = head(req, status, ctype, extra, cors);
+    if req.method == "GET" && crate::flag::shows_state(&req.path) {
+        h.push_str("Cache-Control: no-store\r\n");
+    }
     h.push_str(&format!("Content-Length: {}\r\n", body.len()));
     h.push_str(if req.keep_alive {
         "Connection: keep-alive\r\n\r\n"
@@ -669,12 +794,22 @@ pub(crate) fn read_test_response(r: &mut impl BufRead) -> (u16, String, Vec<u8>)
 
 #[cfg(test)]
 mod tests {
-    use super::{EventStream, MAX_BODY, parse_query, read_body, read_chunked, read_head, respond};
+    use super::{
+        EventStream, MAX_BLANK_LINES, MAX_BODY, MAX_HEADERS, parse_query, read_body, read_chunks,
+        read_head, read_trailers, respond,
+    };
     use crate::admit::{Limits, Meter};
-    use std::io::{self, BufReader, ErrorKind, Write};
+    use std::io::{self, BufRead, BufReader, ErrorKind, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
+
+    /// A chunked body as [`read_body`] reads one, its trailers with it.
+    fn read_chunked(r: &mut impl BufRead) -> io::Result<Vec<u8>> {
+        let body = read_chunks(r)?;
+        read_trailers(r)?;
+        Ok(body)
+    }
 
     /// A writer that notes, at each write and flush, whether its key's one
     /// place is free: a write that blocked there would block with the place
@@ -759,6 +894,36 @@ mod tests {
         }
     }
 
+    /// The lines a peer may send before the request line and after a chunked body are counted: a
+    /// stray CRLF or two and as many trailers as headers pass, one line past either bound is
+    /// refused by name while more would still come. Mutants: the blank-line count dropped from
+    /// `read_head`; `read_trailers` looping to the blank line.
+    #[test]
+    fn blank_lines_and_trailers_are_bounded() {
+        let head = |blank: usize| {
+            let sent = format!("{}GET /health HTTP/1.1\r\n\r\n", "\r\n".repeat(blank));
+            read_head(&mut sent.as_bytes()).map(|r| r.expect("a request").path)
+        };
+        for blank in [0, 1, MAX_BLANK_LINES] {
+            assert_eq!(head(blank).expect("a head"), "/health", "{blank}");
+        }
+        let e = head(MAX_BLANK_LINES + 1).expect_err("a run of blank lines");
+        assert_eq!(e.kind(), ErrorKind::InvalidData);
+        assert_eq!(
+            e.to_string(),
+            "too many blank lines before the request line"
+        );
+
+        let trailers = |n: usize| {
+            let sent = format!("1\r\na\r\n0\r\n{}\r\n", "T: v\r\n".repeat(n));
+            read_chunked(&mut sent.as_bytes())
+        };
+        assert_eq!(trailers(MAX_HEADERS).expect("a chunked body"), b"a");
+        let e = trailers(MAX_HEADERS + 1).expect_err("a run of trailers");
+        assert_eq!(e.kind(), ErrorKind::InvalidData);
+        assert_eq!(e.to_string(), "too many trailers");
+    }
+
     /// A body past the limit is refused on either framing with a message that names the size the
     /// request declares and the limit, so a client can tell how far over it is.
     #[test]
@@ -784,7 +949,8 @@ mod tests {
         let mut w = os::try_clone(&server).expect("a writer half");
         let mut r = BufReader::new(server);
         let mut req = read_head(&mut r).expect("a valid head").expect("a request");
-        let err = read_body(&mut r, &mut w, &mut req).expect_err("a body past the limit");
+        let err = read_body(&mut r, &mut w, &mut req, Duration::from_secs(5))
+            .expect_err("a body past the limit");
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert_eq!(err.to_string(), want, "a content-length past the limit");
     }
@@ -834,7 +1000,7 @@ mod tests {
     }
 }
 
-/// [`origin_is_local`]: the origins a page may send to a route that changes state.
+/// [`origin_is_local`]: the origins a page may send to a route that changes or shows state.
 #[cfg(test)]
 #[path = "http_origin_tests.rs"]
 mod origin_tests;
