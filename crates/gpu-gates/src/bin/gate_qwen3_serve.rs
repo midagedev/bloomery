@@ -140,6 +140,11 @@
 //!   common prefix instead of the checkpoint makes the session's cut refuse
 //!   by name and both clauses' requests fail; the cut's restore omitted
 //!   leaves the re-fed ids a fresh run's (the stripped clause's ids red).
+//! - `a_long_prompt_yields_to_a_busy_stream` ([`long_prompt_yields`], which
+//!   names its FAIL-first), on a whole-card server of `--parallel 2` at
+//!   [`YIELD_CTX`]: a prompt of [`YIELD_IDS`] ids sent while the other slot
+//!   generates is read in [`YIELD_PARTS`] parts, one a round, and both
+//!   requests answer the ids each gives alone.
 //! - `slots_flow_together`, on both arms (both bodies hold resident
 //!   sequences: a qwen3moe file's per-position caches, a qwen35moe file's
 //!   `Slot35`): a server of
@@ -606,10 +611,10 @@ mod gate {
     use bloomery_gpu_gates::qwen_seat::{self, decode_mma};
     use bloomery_gpu_gates::record::{self, Fields};
     use bloomery_gpu_gates::serve_client::{
-        self, Answer, FUNCTION_TAG_CALL, PrefixTurns, Served, WholeTerms, agree, answered,
-        chat_is_those_ids, check, curl, edit_and_extension, file_template, greedy_chat, ids_of,
-        json_of, metric, rendered, scripted_call, serve_cmd, server_log, sse_event, sse_events,
-        tokenized, whole_terms,
+        self, Answer, FUNCTION_TAG_CALL, PREFIX_TEXT, PrefixTurns, Served, WholeTerms, agree,
+        answered, chat_is_those_ids, check, curl, edit_and_extension, file_template, greedy_chat,
+        ids_of, json_of, long_prompt_yields, metric, rendered, repeated_ids, scripted_call,
+        serve_cmd, server_log, sse_event, sse_events, tokenized, whole_terms,
     };
     use bloomery_gpu_gates::tier::{self, Tag};
     use bloomery_gpu_gates::ubatch_pick;
@@ -2213,6 +2218,13 @@ mod gate {
         total: Total::Set,
     };
 
+    /// The yield clause's server, two slots that hold [`YIELD_IDS`] and their
+    /// answer each and that a whole-card load of every file here has room for,
+    /// and the parts of that prompt: the seat's 4,096 positions and the rest.
+    const YIELD_CTX: &str = "12288";
+    const YIELD_IDS: usize = 5_000;
+    const YIELD_PARTS: usize = 2;
+
     /// The placed slots arm's directory under the file's ([`placed_slots_arm`]).
     const PLACED_SLOTS_DIR: &str = "slots-placed";
 
@@ -2312,6 +2324,36 @@ mod gate {
     /// The slot context the seat's defaults must reach on that machine: a
     /// prompt of up to 8K tokens fits one slot.
     const LONG_PROMPT_SLOT_CTX: u64 = 8192;
+
+    /// The yield clause ([`long_prompt_yields`]) on a whole-card server of its
+    /// own ([`YIELD_CTX`]).
+    fn prompt_yields(model: &Path, dir: &Path, ok: &mut bool) -> Result<(), GateError> {
+        let d = dir.join("yield");
+        std::fs::create_dir_all(&d)?;
+        let mut cmd = Command::new(beside("bloomery-serve")?);
+        cmd.env_remove("BLOOMERY_REF_MODEL");
+        let m = model.to_str().ok_or("the model path is not UTF-8")?;
+        let args = [
+            "--model",
+            "qwen3",
+            "--port",
+            "0",
+            "--parallel",
+            "2",
+            "-m",
+            m,
+            "--ctx",
+            YIELD_CTX,
+        ];
+        let mut s = Served::spawn_cmd(cmd, &args, &d)?;
+        let addr = s.address(&d.join("server.err"), 600, Duration::from_secs(1))?;
+        let url = |p: &str| format!("http://{addr}{p}");
+        let stream = tokenized(&url, PROSE)?;
+        let long = repeated_ids(&url, PREFIX_TEXT, YIELD_IDS)?;
+        long_prompt_yields(&url, ok, (&stream, &long), YIELD_PARTS)?;
+        println!("yield server stopped: {}", s.stop()?);
+        Ok(())
+    }
 
     /// The slots clause (module header) on a server of `--parallel 2` and
     /// `arm`'s flags and environment started into `<dir>/<arm.dir>`: two
@@ -3771,49 +3813,68 @@ mod gate {
         }
     }
 
-    /// The cache flag's own surface (`--cache-type-k`): a word outside the
-    /// two spellings refused by name before anything loads, `--cache-type-v`
-    /// refused by name with the why (both planes quantize together), and
-    /// the flag winning over the `BLOOMERY_QWEN3_KV` lever — a spawn with
+    /// The cache flags' own surface: a word outside the spellings refused by
+    /// name before anything loads, for `--cache-type-k` and for
+    /// `--cache-type-v`, and the flag winning over the `BLOOMERY_QWEN3_KV` lever — a spawn with
     /// the lever at `q8_0` and the flag at `f16` loads the f16 planes and
     /// says so. FAIL-first: a parser that takes any word listens; one that
     /// lets the lever override the flag loads `cache=q8_0`.
     fn cache_refusals(model: &Path, dir: &Path, ok: &mut bool) -> Result<(), GateError> {
+        const REFUSAL_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
         let m = model.to_str().ok_or("the model path is not UTF-8")?;
+        let words = model::arch::kv_quant::KvSideFmt::VALID_WORDS;
         let refuses = |name: &str, want: &str| -> Result<bool, GateError> {
             let d = dir.join(format!("cache-{name}"));
             std::fs::create_dir_all(&d)?;
-            let out = Command::new(beside("bloomery-serve")?)
+            let mut child = Command::new(beside("bloomery-serve")?)
                 .args(["--model", "qwen3", "--port", "0", "-m", m])
                 .args(
                     match name {
                         "word" => vec!["--cache-type-k", "q6_0"],
-                        _ => vec!["--cache-type-v", "q8_0"],
+                        _ => vec!["--cache-type-v", "q6_0"],
                     }
                     .as_slice(),
                 )
                 .env_remove("BLOOMERY_REF_MODEL")
-                .output()?;
-            let said = String::from_utf8_lossy(&out.stderr).into_owned();
-            std::fs::write(d.join("server.err"), &said)?;
-            let refused = !out.status.success() && said.contains(want);
+                .stdout(std::process::Stdio::null())
+                .stderr(std::fs::File::create(d.join("server.err"))?)
+                .spawn()?;
+            // A server that takes the word listens and never exits: past the
+            // bound it is ended, and the arm is a FAIL with the card free.
+            let from = std::time::Instant::now();
+            let status = loop {
+                if let Some(status) = child.try_wait()? {
+                    break Some(status);
+                }
+                if from.elapsed() > REFUSAL_BOUND {
+                    child.kill()?;
+                    child.wait()?;
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            };
+            let said = String::from_utf8_lossy(&std::fs::read(d.join("server.err"))?).into_owned();
+            let refused = status.is_some_and(|s| !s.success()) && said.contains(want);
             println!(
                 "cache arm {name}: exit {:?}, said {said}",
-                out.status.code()
+                status.map(|s| s.code())
             );
             Ok(refused)
         };
         check(
             ok,
             "cache_type_k_refuses_other_words",
-            refuses("word", "--cache-type-k takes f16 or q8_0, not \"q6_0\"")?,
+            refuses(
+                "word",
+                &format!("--cache-type-k takes {words}, not \"q6_0\""),
+            )?,
         );
+        // PIN(2026-12-27): `--cache-type-v` picks the V planes' format on its
+        // own (`KvPair::from_flags`), so what it refuses is an unknown word.
         check(
             ok,
-            "cache_type_v_refused_naming_why",
-            refuses("v", "--cache-type-v does not exist")?
-                && std::fs::read_to_string(dir.join("cache-v").join("server.err"))?
-                    .contains("together"),
+            "cache_type_v_refuses_other_words",
+            refuses("v", &format!("--cache-type-v takes {words}, not \"q6_0\""))?,
         );
         // The flag wins over the lever: the spawn listens and its load names
         // the f16 planes.
@@ -5282,6 +5343,7 @@ mod gate {
             // the qwen35moe arm runs these slot clauses instead; `Park::Ids`
             // keeps its pure tests in `crates/serve/tests/slots`.
             slots_flow_together(model, &dir, &WHOLE_SLOTS, &mut ok)?;
+            prompt_yields(model, &dir, &mut ok)?;
             // The seat's bodies run the busy rows of a round as one pass (`Body`, `Body35`:
             // `pass=one` while no expert tier card sits beside the load): two slots in flight
             // answer what each answers alone and what one slot answers in turn.

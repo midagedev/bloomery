@@ -5,8 +5,8 @@
 use bloomery_levers::{
     CARD_BUDGET, CARD_DONTNEED, CED, DRAFT, ENGRAM_HELPER, EXPERT_RANK, HOST_LANES, HOST_LOCK,
     HOST_POPULATE, HOSTSTREAM, KV_FLOOR, KV_HOST, MTP_WIDTH, NL_WEIGHTS, PIN_MAIN, PREFILL,
-    PREFILL_BULK, PREFILL_CUT, PREFILL_GROUP, R8, RESEAT, RESIDENCY, ROUTE_CENSUS, ROUTE_MASK,
-    ROUTE_RESIDENT_BONUS, ROUTE_TOPK, ROUTE_TRACE, SCHEMAJUMP, SCREEN, STEP_STATS,
+    PREFILL_BULK, PREFILL_CUT, PREFILL_GROUP, PROMPT_YIELD, R8, RESEAT, RESIDENCY, ROUTE_CENSUS,
+    ROUTE_MASK, ROUTE_RESIDENT_BONUS, ROUTE_TOPK, ROUTE_TRACE, SCHEMAJUMP, SCREEN, STEP_STATS,
 };
 
 /// Besides the pool's two: how a prompt is fed, and the batched feed's CED
@@ -17,7 +17,8 @@ use bloomery_levers::{
 /// statistics, whose rounds of several slots the seat counts, and which on
 /// this engine also keeps the step rows' engram fill statistics; the width
 /// a drafted window verifies; the start screen; how a structured-output
-/// request's fixed runs are fed; the DSpark draft's card, read in place
+/// request's fixed runs are fed; whether a long prompt yields to the other
+/// slots; the DSpark draft's card, read in place
 /// where the draft opens (its file, `BLOOMERY_DSPARK_MODEL`, is no lever); the router dials of a
 /// decode step (`BLOOMERY_ROUTE_RESIDENT_BONUS`, `BLOOMERY_ROUTE_TOPK`).
 pub const ACTS_ON: &[&str] = &[
@@ -47,6 +48,7 @@ pub const ACTS_ON: &[&str] = &[
     STEP_STATS,
     SCREEN,
     SCHEMAJUMP,
+    PROMPT_YIELD,
     ROUTE_CENSUS,
     ROUTE_MASK,
     ROUTE_RESIDENT_BONUS,

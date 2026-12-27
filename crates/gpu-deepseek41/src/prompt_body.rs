@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
+use std::ops::Range;
 
 use bloomery_gpu::checkpoint::Marked;
 use bloomery_gpu::head::Head;
@@ -12,14 +13,14 @@ use bloomery_gpu::host::PassKind;
 use bloomery_gpu::host::bulk::{BulkCfg, LoanLayer, LoanStep};
 use bloomery_gpu::host::bulk_layers::{BulkLayers, LayersCfg, Lending, Seats};
 use bloomery_gpu::host::run::HostRun;
-use bloomery_gpu::host::served::TierBody;
+use bloomery_gpu::host::served::{TierBody, prompt_pass};
 use bloomery_gpu::host::shell::TierShell;
 use bloomery_gpu::host::swap::{CallPick, CallReport, PassReport};
 use bloomery_gpu::host::swap_source::FileSwap;
 use bloomery_gpu::host::xstream::{Costs, XLayer, XMode, XReport};
 use bloomery_gpu::model::ChainBody;
 use bloomery_gpu::routed_block::RouterEntry;
-use bloomery_gpu::tier_rooms::{TierRooms, marked_call};
+use bloomery_gpu::tier_rooms::{TierRooms, fit_segment, give_back_cut, marked_call};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
 use model::arch::names;
@@ -27,7 +28,7 @@ use model::arch::place_hybrid::RingForms;
 use model::placement::{ModelTensors, Plan, per_expert};
 use runtime::reseat::Policy;
 
-use crate::prompt_walk::{BatchBufs, BulkTook, ShareArm, StreamFacts};
+use crate::prompt_walk::{BatchBufs, BulkTook, CallPart, ShareArm, StreamFacts, Within};
 use crate::shared_routed::Routed;
 
 /// The segments a bulk call borrows: the layer the card reads and the one the lane fills.
@@ -123,6 +124,11 @@ pub trait PromptBody: ChainBody + TierBody<Experts = HostRun> {
     /// ([`Policy::Pays`]) where `BLOOMERY_RESEAT` is unset; `None` leaves the card as the prompt found it.
     const RESEAT: Option<NonZeroU32> = None;
 
+    /// The fewest ids of a part of a prompt call but its last ([`prompt_part`]). What a part costs beside the
+    /// walks it holds is the card experts lent and given back once more: [derived] about 0.1 s on Ling 3.3
+    /// and an RTX 5090, where 8,192 ids take 8.6 s.
+    const PART_LEAST: u32 = 8_192;
+
     /// The family's own whole-layer copies.
     fn bulk_arm() -> BulkArm;
     /// The parts, borrowed apart.
@@ -136,6 +142,11 @@ pub trait PromptBody: ChainBody + TierBody<Experts = HostRun> {
     /// The layers a prompt walks, a visit each: the stored ones unless the family walks some twice.
     fn walk_layers(&self) -> usize {
         self.stored_layers()
+    }
+    /// The positions inside the call the body was last told of where its walks take a checkpoint themselves,
+    /// ascending: each starts a unit. None unless the family takes any.
+    fn walk_points(&self) -> Vec<u32> {
+        Vec::new()
     }
     /// Feed `ids` from position `at` and enqueue the head after the last: the pass
     /// [`GpuModel::run_rows`] runs, returning whether the head was enqueued.
@@ -490,13 +501,153 @@ pub fn prompt<B: PromptBody>(m: &mut GpuModel<B>, ids: &[u32]) -> Result<u32, Gp
 }
 
 /// A session's prompt call: [`prompt`] over the segments between the call's checkpoints, each fitted and in
-/// its residency pass ([`marked_call`]).
+/// its residency pass ([`marked_call`]); or the part of a longer call [`prompt_part`] named last.
 ///
 /// # Errors
-/// As [`prompt`]'s, and a checkpoint or a residency boundary that failed.
+/// As [`prompt`]'s, and a checkpoint or a residency boundary that failed; and ids that are not the named
+/// part's.
 pub fn prompt_call<B: PromptBody + TierRooms + Marked>(
     m: &mut GpuModel<B>,
     ids: &[u32],
 ) -> Result<u32, GpuError> {
-    marked_call(m, ids, prompt)
+    let (_, _, body) = m.body_parts(B::PROMPT)?;
+    let part = body.parts().units.part.take();
+    match part {
+        Some(part) => part_call(m, ids, &part),
+        None => marked_call(m, ids, prompt),
+    }
+}
+
+/// The fewest ids of a prompt call that may run as parts ([`prompt_part`]); `None` where none does.
+pub fn part_ids<B: PromptBody>(body: &B) -> Option<usize> {
+    body.units().part_ids(B::PART_LEAST as usize)
+}
+
+/// Where the next part, from the model's position `at`, of the prompt call of positions `call` of the sequence
+/// `slot` ends; the next [`prompt_call`] is that part. It ends with a walk of the whole call, the first that
+/// makes it [`PromptBody::PART_LEAST`] ids or more, or with the call where that leaves a unit or less. A family
+/// told of its calls beforehand is told of the whole one before every part.
+///
+/// The parts run the whole call's walks, and what it does once they do once: its checkpoints and no other, the
+/// rooms fitted a segment ahead, the pick of the card's experts behind each segment. Beside them each part is
+/// a residency pass and a loan of its own, and runs the head. With nothing between them they leave the whole
+/// call's bits; a round of another sequence between two may move experts between the card and the host, whose
+/// products round differently.
+///
+/// # Errors
+/// By name: a model that does not stand at `at`, and an `at` outside the call.
+pub fn prompt_part<B: PromptBody + Marked>(
+    m: &mut GpuModel<B>,
+    slot: usize,
+    (call, at): (Range<u32>, u32),
+) -> Result<u32, GpuError> {
+    let pos = m.pos();
+    if pos != at || !call.contains(&at) {
+        return Err(GpuError::shape(
+            B::PROMPT,
+            format!("a part from {at} of a call {call:?}, the model at {pos}"),
+        ));
+    }
+    let (_, _, body) = m.body_parts(B::PROMPT)?;
+    let end = match part_ids(body) {
+        Some(_) => part_end(body, &call, at),
+        None => call.end,
+    };
+    let run = at..end;
+    body.parts().units.part = Some(CallPart { call, run, slot });
+    Ok(end)
+}
+
+/// [`prompt_part`]'s end.
+fn part_end<B: PromptBody + Marked>(body: &B, call: &Range<u32>, at: u32) -> u32 {
+    let (units, points) = (body.units(), body.walk_points());
+    let mut end = at;
+    for mark in body.marks(call.start, call.end) {
+        if mark <= at {
+            continue;
+        }
+        let least = B::PART_LEAST.saturating_sub(end - at);
+        end = units.piece_end(&points, (end, mark), least);
+        if end < mark || end - at >= B::PART_LEAST {
+            break;
+        }
+    }
+    if (call.end - end) as usize <= units.t_max() {
+        return call.end;
+    }
+    end
+}
+
+/// The part `part` of a prompt call: what [`marked_call`] does of the whole call from the part's start to its
+/// end.
+fn part_call<B: PromptBody + TierRooms + Marked>(
+    m: &mut GpuModel<B>,
+    ids: &[u32],
+    part: &CallPart,
+) -> Result<u32, GpuError> {
+    let (call, run) = (&part.call, &part.run);
+    if m.pos() != run.start || ids.len() != run.len() {
+        return Err(GpuError::shape(
+            B::PROMPT,
+            format!(
+                "{} ids from {} where the part {run:?} of a call {call:?} was named",
+                ids.len(),
+                m.pos()
+            ),
+        ));
+    }
+    let first = run.start == call.start;
+    if first {
+        give_back_cut(m, call.len())?;
+    }
+    let (gpu, _, body) = m.body_parts(B::PROMPT)?;
+    if first {
+        body.call(call.start);
+    } else if body.walk_points().contains(&run.start) {
+        // The whole call takes it inside the walk that goes on here.
+        body.checkpoint(gpu, run.start)?;
+    }
+    let marks = body.marks(call.start, call.end);
+    // Where the walk the part starts in began.
+    let mut from = (marks.iter().copied().rfind(|&p| p <= run.start)).unwrap_or(call.start);
+    let (mut at, mut token) = (run.start, None);
+    for mark in marks.into_iter().filter(|&p| first || p > run.start) {
+        let end = mark.min(run.end);
+        if end > at {
+            let seg = &ids[(at - run.start) as usize..(end - run.start) as usize];
+            let within = Within {
+                first: call.start,
+                from,
+                ends: end == mark,
+                slot: part.slot,
+            };
+            token = Some(piece(m, seg, (mark - at) as usize, within)?);
+            at = end;
+        }
+        if end < mark {
+            break;
+        }
+        let (gpu, _, body) = m.body_parts(B::PROMPT)?;
+        body.checkpoint(gpu, mark)?;
+        from = mark;
+    }
+    token.ok_or_else(|| missing::<B>("the head's token after a part of a prompt"))
+}
+
+/// The ids `seg` of the walk `within`, which has `ahead` ids left with them: the rooms fitted through the
+/// walk's end, as ahead of the whole of it, and one residency pass.
+fn piece<B: PromptBody + TierRooms + Marked>(
+    m: &mut GpuModel<B>,
+    seg: &[u32],
+    ahead: usize,
+    within: Within,
+) -> Result<u32, GpuError> {
+    fit_segment(m, ahead)?;
+    let (_, _, body) = m.body_parts(B::PROMPT)?;
+    body.parts().units.within = Some(within);
+    let ran = prompt_pass(m, |m| prompt(m, seg));
+    // A call refused ahead of its walk left it.
+    let (_, _, body) = m.body_parts(B::PROMPT)?;
+    body.parts().units.within = None;
+    ran
 }

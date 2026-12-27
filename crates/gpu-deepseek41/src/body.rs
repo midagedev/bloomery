@@ -145,14 +145,15 @@ mod slots;
 mod snap;
 pub use bloomery_gpu::media::MediaSpan;
 pub use ced::{CedLayer, CedState, LayerNeed, Need, exact};
+use prefill::CallPart;
 pub use prefill::{
     BULK_FROM, BatchObserver, BatchSeam, BatchSeamKind, CHUNK, FeatureRows, FeatureSink, MediaKind,
     PrefillMode, PrefillStats, PromptCounts, RouteTap, Span41, T_MAX, batch_count, batches,
     prefill, prefill_media, prefill_media_observed, prefill_observed, prefill_unread, prefill_with,
-    prepare_media, prepare_prefill,
+    prepare_media, prepare_prefill, prompt_part,
 };
-use seq::RowSeqs;
 pub use seq::{KeepLimit, Seq};
+use seq::{OpenCall, RowSeqs};
 pub use snap::{
     SeqSnapshot, StateFail, check_state_head, restore_state, restore_state_chunked, resume,
     save_state, save_state_chunked, snapshot, snapshot_size,
@@ -1659,6 +1660,9 @@ pub struct Body {
     /// live sequence's last call's needs.
     ced: ced::Ced,
     need: Option<Need>,
+    /// The part of a longer call the next prompt call is ([`prompt_part`]),
+    /// until that call takes it.
+    part: Option<CallPart>,
     /// The file, for the tensors the plan leaves on the host: the one
     /// mapping the host tier reads and the load populated.
     file: Arc<Split>,
@@ -2029,7 +2033,8 @@ impl Body {
     /// order: first the host tier's poison — after a failed service, a lost
     /// tier card among them, the poison is the call's cause, and a later
     /// check (the history the failed step already grew) would name a
-    /// symptom — then the engram rows' failure. A prompt group opens its batch
+    /// symptom — then the engram rows' failure, then for a step a prompt call
+    /// that has parts left ([`OpenCall`]). A prompt group opens its batch
     /// sets here ([`Hybrid::begin_group`], which makes the poison check
     /// first), before it enqueues anything.
     fn admit(&mut self, what: &'static str, entry: Entry) -> Result<(), GpuError> {
@@ -2042,6 +2047,12 @@ impl Body {
                 what,
                 missing: "a reset: an earlier step's engram rows failed after its launch, and \
                           the card ran that step on stale rows",
+            });
+        }
+        if entry == Entry::Step && self.seq.open.is_some() {
+            return Err(GpuError::State {
+                what,
+                missing: OpenCall::REFUSAL,
             });
         }
         Ok(())
@@ -2088,6 +2099,7 @@ impl Body {
         self.seq.holes.clear();
         self.need = None;
         self.seq.restore = false;
+        self.seq.open = None;
         Ok(())
     }
 
@@ -2425,6 +2437,8 @@ impl Body {
         // before its positions, and a call taken back before any of them
         // landed drops its spans here.
         self.seq.history.truncate(to);
+        // The keep rule grants no cut past the start of a call that has parts left.
+        self.seq.open = None;
         if to < len {
             self.seq.shadow_from = self.seq.shadow_from.min(to);
             self.seq.restore = self.seq.holds.stale(to).next().is_some();
@@ -3891,6 +3905,7 @@ impl Body {
             params_ns: 0,
             ced,
             need: None,
+            part: None,
             file,
             eps: hp.rms_eps,
             tap: None,
@@ -4113,6 +4128,7 @@ impl ChainBody for Body {
             tap.pos = [None; PAIR_ROWS];
         }
         self.need = None;
+        self.part = None;
         self.giveback.phases.body = t0.elapsed();
         Ok(())
     }

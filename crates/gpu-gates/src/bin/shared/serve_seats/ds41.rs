@@ -99,6 +99,13 @@
 //! seat serves, and the step rows keep their engram fill statistics (clock
 //! reads, page-classifying syscalls) — a server run under it is never a
 //! timing reading.
+//! A prompt call of more ids than a bulk pass's least (8,192) that starts
+//! while another slot generates or reads one runs in parts
+//! ([`body::prompt_part`]): one bulk pass, or as many of the default groups,
+//! between the other slots' decode rounds, in turn with the other slots'
+//! parts. The parts run the call's own passes and pick the card's experts
+//! once, at its end; a round between two of them may move an expert, as it may
+//! between two requests. `BLOOMERY_PROMPT_YIELD=off` runs every prompt whole.
 //! `--parallel 1` is exactly the one-sequence server, and `--parallel 0` is
 //! refused by name. `--parallel auto` counts the slots once the placement, the
 //! draft and the encoder are chosen at one slot (`bind::AutoSlots::count`): the
@@ -213,6 +220,7 @@
 use std::any::Any;
 use std::io::{Read, Write};
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1048,6 +1056,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             parallel: slots.get(),
             queue_depth: a.queue_depth,
             schema_jump: levers.schema_jump(),
+            prompt_yield: levers.prompt_yield(),
             side,
             script_filter: a.script_filter,
             cache_ttl,
@@ -1691,6 +1700,27 @@ impl Seat for V41 {
         self.print_bulk()?;
         self.print_passes()?;
         Ok(next)
+    }
+
+    /// The body's ([`body::Body::part_ids`]). `None` under the DSpark draft, whose own call feeds
+    /// the prompt.
+    fn prompt_passes(&self) -> Option<NonZeroUsize> {
+        if self.draft.takes_prompt_call() {
+            return None;
+        }
+        let body = self.model().body(WHAT).ok()?;
+        body.part_ids().and_then(NonZeroUsize::new)
+    }
+
+    /// The passes from `at` that hold [`Seat::prompt_passes`] ids ([`body::prompt_part`]). The marks
+    /// cut nothing here: the server cuts the calls themselves at them ([`Seat::splits`]).
+    fn prompt_part(
+        &mut self,
+        call: Range<usize>,
+        at: usize,
+        _marks: &[usize],
+    ) -> Result<usize, GateError> {
+        Ok(body::prompt_part(self.s.model_mut(), call, at)?)
     }
 
     /// The resident encoder's media description ([`vision_seat::Resident::media`]); `None`

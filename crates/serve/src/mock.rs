@@ -22,7 +22,9 @@
 //! [`MockEngine::with_cache_ram`] gives the server a prompt cache of the
 //! mock's states, [`MockEngine::with_shares`] lets a slot take another's
 //! prefix, and [`MockEngine::with_prompt_quantum`] lets the server
-//! interleave its prompts with the other slots' decode rounds.
+//! interleave its prompts with the other slots' decode rounds;
+//! [`MockEngine::with_prompt_passes`] does so at passes of the call's own,
+//! whose slot holds nothing of a call between two of its parts.
 //!
 //! [`MockEngine::with_media`] takes images: [`MediaTokenizer`]'s vocabulary
 //! (one more special, [`IMAGE_SPECIAL`] as [`IMAGE_ID`]), [`MockMedia`]'s
@@ -50,6 +52,7 @@
 use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -86,6 +89,14 @@ const PREDICTED: f32 = 4.0;
 const FOLLOWER: f32 = 2.0;
 const FLOOR: f32 = -8.0;
 
+/// A part of a prompt call as [`Engine::prompt_part`] named it: the call's
+/// positions and the part's end.
+#[derive(Debug)]
+struct MockPart {
+    call: Range<usize>,
+    end: usize,
+}
+
 /// The mock engine. `ctx_max` is chosen by the caller so the gate can hit the
 /// context limit cheaply.
 pub struct MockEngine {
@@ -107,6 +118,13 @@ pub struct MockEngine {
     /// [`Engine::prompt_quantum`]: `None`, prompts never interleave, unless
     /// [`MockEngine::with_prompt_quantum`].
     prompt_quantum: Option<NonZeroUsize>,
+    /// [`Engine::prompt_passes`]: `None` unless
+    /// [`MockEngine::with_prompt_passes`]; the ids a pass holds.
+    prompt_passes: Option<NonZeroUsize>,
+    /// The part [`Engine::prompt_part`] was asked for and no call has run yet.
+    asked: Option<MockPart>,
+    /// Per slot: the start of the call its last part left unfinished.
+    open: Vec<Option<usize>>,
     /// The log of its image calls, when it takes images
     /// ([`MockEngine::with_media`]).
     media: Option<Arc<Mutex<Vec<MediaCall>>>>,
@@ -442,6 +460,9 @@ impl MockEngine {
             resets: None,
             cache_ram: 0,
             prompt_quantum: None,
+            prompt_passes: None,
+            asked: None,
+            open: vec![None],
             media: None,
             media_delay: Duration::ZERO,
             saves: None,
@@ -502,6 +523,7 @@ impl MockEngine {
         );
         MockEngine {
             parked: vec![Vec::new(); n],
+            open: vec![None; n],
             ..self
         }
     }
@@ -549,6 +571,57 @@ impl MockEngine {
         MockEngine {
             prompt_quantum: NonZeroUsize::new(quantum),
             ..self
+        }
+    }
+
+    /// The same mock running a prompt call of more than `ids` ids as passes of
+    /// `ids` from the call's start ([`Engine::prompt_passes`]), so the server
+    /// may run one of its prompts a pass a round. As on an engine whose upper
+    /// layers wait for a call's end, a slot between two parts holds nothing of
+    /// its call: a step and a snapshot are errors there, so is a prompt call
+    /// that is not the call's next part, and a cut keeps at most the call's
+    /// start.
+    ///
+    /// # Panics
+    ///
+    /// When `ids` is 0: a pass holds an id.
+    #[must_use]
+    pub fn with_prompt_passes(self, ids: usize) -> Self {
+        assert!(ids > 0, "a prompt pass of 0 ids");
+        MockEngine {
+            prompt_passes: NonZeroUsize::new(ids),
+            ..self
+        }
+    }
+
+    /// The part the call of `n` ids on the selected slot runs, taken: the one
+    /// last asked for, or a whole call. The slot's mark of an unfinished call
+    /// follows it.
+    fn take_part(&mut self, n: usize) -> Result<(), EngineError> {
+        let at = self.ctx.len();
+        let open = &mut self.open[self.cur];
+        let next = match self.asked.take() {
+            Some(p) if p.end == at + n => (p.end < p.call.end).then_some(p.call.start),
+            None if open.is_none() => None,
+            asked => {
+                return Err(EngineError(format!(
+                    "mock: a prompt call of positions {at}..{} where {asked:?} was asked for, on a \
+                     slot whose unfinished call starts at {open:?}",
+                    at + n
+                )));
+            }
+        };
+        *open = next;
+        Ok(())
+    }
+
+    /// Refused on a slot between two parts of a prompt call.
+    fn between_parts(&self, what: &str) -> Result<(), EngineError> {
+        match self.open[self.cur] {
+            None => Ok(()),
+            Some(start) => Err(EngineError(format!(
+                "mock: {what} between the parts of the prompt call from {start}"
+            ))),
         }
     }
 
@@ -963,6 +1036,7 @@ impl Engine for MockEngine {
     /// in the context, and a fed id lands past it.
     fn prefill(&mut self, ids: &[u32]) -> Result<(), EngineError> {
         self.stepped = None;
+        self.take_part(ids.len())?;
         if let Some(rows) = &self.rows {
             rows.fetch_add(ids.len(), Ordering::SeqCst);
         }
@@ -1021,6 +1095,7 @@ impl Engine for MockEngine {
     }
 
     fn next(&mut self, last: u32, logits_out: Option<&mut [f32]>) -> Result<u32, EngineError> {
+        self.between_parts("a step")?;
         self.nexts += 1;
         if let Some(h) = &self.hooks {
             let ms = h.step_delay_ms.load(Ordering::SeqCst);
@@ -1091,6 +1166,7 @@ impl Engine for MockEngine {
             self.gave_back += bytes;
         }
         self.ctx.clear();
+        self.open[self.cur] = None;
         Ok(())
     }
 
@@ -1099,11 +1175,15 @@ impl Engine for MockEngine {
     }
 
     fn keepable(&self, n: usize) -> usize {
-        n.min(self.ctx.len())
+        n.min(self.open[self.cur].unwrap_or(self.ctx.len()))
     }
 
     fn cut(&mut self, n: usize) -> Result<(), EngineError> {
         self.rewrites();
+        if self.open[self.cur].is_some_and(|start| n > start) {
+            self.between_parts("a cut to a position")?;
+        }
+        self.open[self.cur] = None;
         if n > self.ctx.len() {
             return Err(EngineError(format!(
                 "mock: cut to {n} with {} positions held",
@@ -1127,6 +1207,32 @@ impl Engine for MockEngine {
         self.prompt_quantum
     }
 
+    fn prompt_passes(&self) -> Option<NonZeroUsize> {
+        self.prompt_passes
+    }
+
+    /// The passes start at the call's first position whatever part is asked
+    /// for; the last holds what is left.
+    fn prompt_part(
+        &mut self,
+        call: Range<usize>,
+        at: usize,
+        _marks: &[usize],
+    ) -> Result<usize, EngineError> {
+        let from = self.open[self.cur].unwrap_or(self.ctx.len());
+        if at != self.ctx.len() || from != call.start || !call.contains(&at) {
+            return Err(EngineError(format!(
+                "mock: the part from {at} of the prompt call {call:?} on a slot of {} positions, \
+                 whose call starts at {from}",
+                self.ctx.len()
+            )));
+        }
+        let pass = self.prompt_passes.map_or(call.len(), NonZeroUsize::get);
+        let end = call.end.min(at + pass);
+        self.asked = Some(MockPart { call, end });
+        Ok(end)
+    }
+
     fn slots(&self) -> usize {
         self.parked.len()
     }
@@ -1143,6 +1249,7 @@ impl Engine for MockEngine {
             let parked = std::mem::take(&mut self.parked[slot]);
             self.parked[self.cur] = std::mem::replace(&mut self.ctx, parked);
             self.cur = slot;
+            self.asked = None;
         }
         Ok(())
     }
@@ -1163,6 +1270,7 @@ impl Engine for MockEngine {
             )));
         }
         self.rewrites();
+        self.open[self.cur] = None;
         self.ctx = self.parked[from][..kept].to_vec();
         Ok(SharedPrefix {
             positions: kept,
@@ -1226,6 +1334,8 @@ impl Engine for MockEngine {
     }
 
     fn snapshot(&self) -> Result<Arc<dyn Saved>, StateError> {
+        self.between_parts("a snapshot")
+            .map_err(|e| StateError::Format(e.to_string()))?;
         if let Some(h) = &self.hooks
             && h.panic_snapshot.load(Ordering::SeqCst)
         {
@@ -1262,6 +1372,8 @@ impl Engine for MockEngine {
         let Some(saves) = &self.saves else {
             return Ok(Pending::landed(self.snapshot()?));
         };
+        self.between_parts("a snapshot")
+            .map_err(|e| StateError::Format(e.to_string()))?;
         let extent = match &saves.pool {
             Some(pool) => match pool.lend(MOCK_STATE_HEAD + 4 * self.ctx.len() as u64) {
                 Ok(extent) => Some(extent),
@@ -1295,6 +1407,7 @@ impl Engine for MockEngine {
 
     fn resume(&mut self, state: &Arc<dyn Saved>) -> Result<(), StateError> {
         self.refused_resume()?;
+        self.open[self.cur] = None;
         let Some(saves) = &self.saves else {
             if self.hooks.is_some()
                 && let Some(saved) = state.as_any().downcast_ref::<MockSaved>()
@@ -1323,6 +1436,7 @@ impl Engine for MockEngine {
             ));
         };
         self.rewrites();
+        self.open[self.cur] = None;
         let kept = n.min(saved.ctx.len());
         self.ctx.clear();
         self.ctx.extend_from_slice(&saved.ctx[..kept]);

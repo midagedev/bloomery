@@ -203,10 +203,42 @@ A placed load's plan counts every slot, so `--parallel 2` puts fewer experts on 
 has one plan's counts). A load that holds every expert on the card plans the same experts at any slot count, and a slot
 count it cannot hold is refused by the plan.
 
-**A new request's prompt.** A new prompt runs in one call between rounds while the other streams wait. On Qwen3.8,
-unless `--mmproj` loads an image encoder, a prompt with more than 4,096 ids past its cached prefix runs instead as
-calls that end at multiples of 4,096 positions, one a round between the other streams' rounds. The cut calls give the
-same bits and the same cached prefixes as the one call.
+**A new request's prompt.** On most seats a new prompt runs in one call between rounds, while the other streams wait
+for all of it. On the seats below, a long prompt that starts while another slot is generating or reading a long prompt
+runs in parts instead: a part, one round of the other streams, the next part. A round runs one part, however many long
+prompts are being read: they take turns, a part each. The other streams then wait for one part at a time, and a new
+request's first token comes later by the rounds in between and by the other prompts' parts. With every other slot idle,
+and for a call that holds an image, the prompt runs in one call.
+
+| Seat | A part holds | The other streams wait for |
+|---|---|---|
+| Qwen3.8 (no `--mmproj`) | 4,096 ids | under 3 s |
+| DeepSeek-V4.1 | one pass of its long prompts: 16,384 ids, or 8,192 where the card lends less room | 6 s (10 s in one call) |
+| Ling 3.3 | 16,384 ids | 13 s (25 s in one call) |
+| GLM-5.3 (`--model glm`), MiMo-V2 (`--model mimo2`) | 1,024 ids (two groups of 512) | GLM about 5 s |
+| Qwen3, Qwen3.6 and Qwen4 with every expert on the card | 4,096 ids | Qwen4-35B 0.3 s |
+
+The times of DeepSeek-V4.1 and Ling 3.3 are the longest wait of a stream beside a prompt of 32,768 ids, one run each on one
+RTX 5090 with other work on the machine. The others are derived from the prompt rates ([numbers.md](numbers.md)), not
+measured beside a stream. A prompt no longer than one part past its cached prefix runs in one call as soon as it has a slot, ahead of that round's
+part, so a round in which short prompts start is longer by them; the last part of a longer prompt holds the rest.
+
+- **The answers.** On Qwen3.8 and on the Qwen rows with every expert on the card, the parts give the bits and the cached
+  prefixes of the one call. On V4.1, Ling, GLM and MiMo the parts run the passes of the one call and give its bits as
+  long as no expert moves between the card and the host. The other streams' rounds may move experts
+  (`BLOOMERY_RESIDENCY`, on by default), and an expert computes slightly different numbers in the two places, so there a
+  greedy answer can differ at a close call from the one the same prompt gives alone. That is already so for every answer
+  given beside another stream on those seats. `BLOOMERY_RESIDENCY=off` keeps the experts in place.
+- **A client that leaves** during a prompt run in parts is noticed before that prompt's next part, and the slot keeps
+  what the model can go on from.
+- **A stop in the middle of a prompt.** With `--slot-save-path`, an orderly stop saves what the model can go on from: the
+  parts read so far, or on V4.1 the cached prefix the prompt began behind.
+- **`BLOOMERY_PROMPT_YIELD=off`** runs every prompt in one call.
+- **Not in parts:** a load that spreads its experts with `--place` on the Qwen3 seat (the call chooses its experts over
+  all of its ids), a load that serves one slot, and `bloomery-serve-metal`, whose slots take turns.
+
+`python3 tools/ref/yield-probe.py --url http://127.0.0.1:8080 --prompt-ids 16384` measures it on a running server of two
+slots: the longest wait between two tokens of a stream, before and while a long prompt is read.
 
 **Seats with one slot.** The generative CUDA seats support `--parallel N` and `--parallel auto`, except `glmloop`
 (GLM-5.4, whose looped layers' rings hold the end of one sequence). It and the CPU host seat (`--model host`, the CPU
@@ -490,7 +522,9 @@ one RTX 5090, a 16K prompt of the 1214 file with its r8 sidecar read at 1,401 an
 pass from 4,096 ids on was slower with the decode after it counted, so an unset lever leaves those to the groups. A shorter call and one with media run in groups of 512 rows as before.
 The card room is lent by the experts' slots for the call and given back at its end, so a server that never sees a long prompt keeps its
 card experts. A K/V that has grown past its floor holds some of those slots, so each call plans its room over what is left: a pass of
-16,384 rows, or of 8,192 where the slots lend less, or the groups where they lend too little for that. The load's report
+16,384 rows, or of 8,192 where the slots lend less, or the groups where they lend too little for that. While another slot
+is generating or reading a long prompt, a prompt of more than one pass runs a pass at a time between the rounds
+(section 3), and each pass borrows its room and gives it back. The load's report
 prints the choice and the room (`bulk prompt pass: …`), and each prompt call prints how it ran and why. The first call that takes a pass
 also makes host memory for it, once, and the load keeps it (1,497,563,136 B at 16,384 rows). The plan counts it like the K/V's growth: experts
 the host's room holds only until then stay in RAM until that call, which gives up as many bytes as it makes while the K/V is inside its floor. Experts the plan leaves on the disk are read ahead of the pass, two layers from the
@@ -879,12 +913,12 @@ cache: to change one, fork a new one, or make a cache of the same name with `ove
   `crates/serve/src/fork.rs`) up to 30 s (`RESERVE_WAIT` in `crates/serve/src/sched.rs`), then answers 503
   `cache_busy` with `Retry-After: 1` (`RETRY_AFTER_SECS` in `crates/serve/src/api.rs`), having run nothing. A fork from a
   slot waits for that slot alone. A fork behind a queue of requests waiting for slots may wait the whole 30 s.
-- Its prompt runs as a request's prompt does, through the same loop. While another slot is generating and the engine
-  names a prompt quantum, the fork's prompt is fed as calls of that quantum with a decode round of the other slots
-  between each two, so no other stream waits out the whole prompt; the client leaving between two calls ends the fork
-  (`cache_fork_cancelled`, the slot reset, nothing kept). On an engine that names no quantum (a seat with an image
-  encoder), or with every other slot idle, the prompt is fed in one go, and the other slots wait for it as they do for
-  a request's prompt.
+- Its prompt runs as a request's prompt does, through the same loop. While another slot is generating or reading a long
+  prompt, on a seat that runs a long prompt in parts (section 3), the fork's prompt runs the same parts, in turn with
+  the other prompts' and with a decode round of the other slots between each two, so no other stream waits out the whole
+  prompt; the client leaving between two parts ends the fork
+  (`cache_fork_cancelled`, the slot reset, nothing kept). On any other seat, or with every other slot idle, the prompt
+  is fed in one go, and the other slots wait for it as they do for a request's prompt.
 - The context's bound is read on the engine thread, where the prompt end of a slot parent is known: a fork that would
   pass it (the slot's prompt and what is appended) is a 400 `cache_too_long`, whatever the tail alone holds. Every
   other failure of the engine during a fork is fatal, as in any request: the engine's errors carry no kind, so the
@@ -1842,7 +1876,8 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   `BLOOMERY_BULK_SHARE=N` sets the longest prompt read that way and `off` copies every expert for all of them.
   `BLOOMERY_BULK_PROMPT=off` keeps every prompt shared, and a load that cannot run it refuses `on` by name.
   `BLOOMERY_XSTREAM=split` streams a part of a shorter prompt's experts as well, into a ring that takes room from the
-  card's experts. A client that leaves during its prompt is noticed when the prompt has run. A request starts from the
+  card's experts. A client that leaves during its prompt is noticed when the prompt has run, or its part where the
+  prompt runs in parts beside another slot's work (section 3). A request starts from the
   publisher's sampling (temperature 1, top_k 20, top_p 0.95) where the file carries it, as a file
   `bloomery-quantize` writes now does ([quantize.md](quantize.md)). The draft is the
   DSpark checkpoint its publisher ships beside the model, written as a GGUF of its own ([quantize.md](quantize.md)):

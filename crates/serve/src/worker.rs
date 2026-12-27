@@ -7,12 +7,25 @@
 //! actions the board reserved between those calls.
 //!
 //! On an engine that names a prompt quantum ([`Engine::prompt_quantum`]), a
-//! prompt that takes a slot while another slot is busy generating, and has
+//! prompt that takes a slot while another slot is generating, and has
 //! more than one quantum left after what the cache kept, runs as calls cut on
-//! the quantum's grid, one a round, each round's decode of the busy slots
+//! the quantum's grid, at most one a round, each round's decode of the busy slots
 //! between them: a long prompt does not stall the streams already answering. Its request
-//! takes no decode round until its prompt ends. Without another busy slot, or
-//! on an engine that names none, a prompt runs in one go.
+//! takes no decode round until its prompt ends. An engine that names its own
+//! passes instead ([`Engine::prompt_passes`]) has such a prompt cut at their
+//! ends, asked for before each part ([`Engine::prompt_part`]); when the
+//! request ends between two parts, its slot goes back to what the engine
+//! keeps of the ids fed ([`Slot::end_parts`]).
+//!
+//! A round runs one part, however many prompts are being read: the prompts in
+//! parts, a fork's among them ([`Acted::more`]), take turns
+//! ([`Worker::part`]), so a stream waits for one part between two of its
+//! tokens and no prompt waits for more than one part of each other. While
+//! one is in parts, a long prompt that takes a slot runs in parts too, though
+//! no slot is generating: run in one go it would hold up the others to its
+//! end. A prompt of one part or less runs whole at its start, and so does
+//! every prompt when no other slot is generating or reading, or on an engine
+//! that names neither cut.
 //!
 //! A request's events reach its HTTP thread over a channel of its own (the
 //! choices of one request share theirs, each event tagged with its choice). Its
@@ -42,13 +55,13 @@
 //! An orderly stop ([`Shared::begin_stop`]) is read before each action,
 //! start, planned prompt call and decode round of a round (when the slots
 //! take turns, at each round's top and before the running request's step):
-//! the thread ends without calling the
+//! the loop ends without calling the
 //! engine again, and every request it holds or the board queues is answered
 //! with the stop's cause before the loop's end, which the stop waits for
-//! ([`Shared::wait_stop`]).
+//! ([`Shared::wait_stop`]). A server that keeps its cache over a restart then
+//! gathers it ([`Worker::keep_gather`]).
 
 use std::io;
-use std::num::NonZeroUsize;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
@@ -63,8 +76,8 @@ use crate::engine::{
 };
 use crate::genloop::forkjob::CacheAsk;
 use crate::genloop::{
-    Depth, Event, Gen, GenError, GenParams, Need, Outcome, Prompt, SaveRefused, Slot, StopKind,
-    Timings, cause_word, interleaves, ms_since,
+    Depth, Event, Gen, GenError, GenParams, Need, Outcome, Pace, Prompt, SaveRefused, Slot,
+    StopKind, Timings, cause_word, interleaves, ms_since,
 };
 use crate::live::{Ending, Finished, Ring};
 use crate::media::{Held, MediaFeed};
@@ -339,11 +352,11 @@ impl Action {
 pub(crate) struct Acted {
     pub failure: Option<EngineError>,
     pub reply: Box<dyn FnOnce() + Send>,
-    /// The action is not over: its next piece, run a round later with the slot still reserved
-    /// ([`Worker::resume`]), after the round's prompt calls and before its decode round, so the busy slots
-    /// decode between the pieces. Then `reply` is never sent: the last piece's `Acted` carries the answer. Only
-    /// an action on one slot that drops no state ([`Action::drops`]) goes on in pieces; a fork's prompt is
-    /// the one that does ([`Slot::fork`]).
+    /// The action is not over: its next piece, run in a later round with the slot still reserved
+    /// ([`Worker::resume`]), in turn with the other prompts in parts ([`Worker::part`]) and before that
+    /// round's decode, so the busy slots decode between the pieces. Then `reply` is never sent: the last
+    /// piece's `Acted` carries the answer. Only an action on one slot that drops no state
+    /// ([`Action::drops`]) goes on in pieces; a fork's prompt is the one that does ([`Slot::fork`]).
     pub more: Option<Resume>,
 }
 
@@ -354,6 +367,8 @@ pub(crate) type Resume = Box<dyn FnOnce(&mut Slot) -> Acted + Send>;
 struct Resuming {
     what: Reserve,
     next: Resume,
+    /// Its place among the prompts in parts ([`Worker::next_turn`]).
+    turn: u64,
 }
 
 /// How far the engine thread is in its end: still in its loop, out of it (the halted requests' channels
@@ -655,10 +670,12 @@ enum Switched {
     Lost(String),
 }
 
-/// A request whose prompt runs a call a round ([`Prompt`]).
+/// A request whose prompt runs in parts, at most one a round ([`Prompt`]).
 struct Prompting {
     a: Active,
     plan: Prompt,
+    /// Its place among the prompts in parts ([`Worker::next_turn`]).
+    turn: u64,
 }
 
 struct Worker {
@@ -666,14 +683,18 @@ struct Worker {
     sh: Arc<Shared>,
     /// The requests running, in the order they took their slots.
     active: Vec<Active>,
-    /// The requests whose prompts run a call a round, in the order they took
-    /// their slots; none is in a decode round until its prompt ends.
+    /// The requests whose prompts run in parts, in the order of their turns
+    /// ([`Worker::part`]); none is in a decode round until its prompt ends.
     prompting: Vec<Prompting>,
-    /// The actions that go on over rounds, a piece each, in the order they began ([`Acted::more`]).
+    /// The actions that go on over rounds, in the order of their turns ([`Acted::more`]).
     resuming: Vec<Resuming>,
-    /// The engine's prompt quantum; `None` when its slots take it in turns,
-    /// where it holds one request's sequence at a time.
-    quantum: Option<NonZeroUsize>,
+    /// The slots an orderly stop found between two parts of a call cut at the
+    /// engine's passes ([`Worker::halt`]).
+    mid_prompt: Vec<usize>,
+    /// How the engine lets a prompt be cut ([`Pace::of`]); `None` when its
+    /// slots take it in turns, where it holds one request's sequence at a
+    /// time.
+    yields: Option<Pace>,
     turns: Option<Turns>,
     /// The slots whose requests ended since the round's last seal
     /// ([`Worker::seal_ended`]).
@@ -952,10 +973,10 @@ pub(crate) fn serve(slot: Slot, sh: Arc<Shared>) {
             batches: 0,
         }
     });
-    let quantum = if turns.is_some() {
+    let yields = if turns.is_some() {
         None
     } else {
-        slot.engine.prompt_quantum()
+        slot.engine_pace()
     };
     let waits_from = slot.engine.waits();
     let idle = slot.cache_ttl().map(|ttl| Idle::new(ttl, n));
@@ -966,7 +987,8 @@ pub(crate) fn serve(slot: Slot, sh: Arc<Shared>) {
         active: Vec::new(),
         prompting: Vec::new(),
         resuming: Vec::new(),
-        quantum,
+        mid_prompt: Vec::new(),
+        yields,
         turns,
         ended: Vec::new(),
         waits_from,
@@ -1177,8 +1199,8 @@ fn progress_line(name: &ReqName, t: &Timings) -> String {
 }
 
 impl Worker {
-    /// The rounds: the actions, the starts, one call of each planned prompt
-    /// and one decode round. The stop is read before each of the round's
+    /// The rounds: the actions, the starts, one part of the prompts that run in
+    /// parts ([`Worker::part`]) and one decode round. The stop is read before each of the round's
     /// actions, starts and planned calls and before its decode round, so the
     /// thread leaves within the one the stop arrives in (a start runs its
     /// prompt in one go unless it is planned); what the round had not run
@@ -1241,10 +1263,7 @@ impl Worker {
                 }
                 self.pump_ready();
             }
-            if self.prompts().is_err() {
-                return;
-            }
-            if self.resume().is_err() {
+            if self.part().is_err() {
                 return;
             }
             if self.sh.stopped() {
@@ -1477,7 +1496,10 @@ impl Worker {
     /// counters booked, as an ended request's are; their slots stay as they
     /// stood, so `/health` and `/slots` show the server as the stop found it.
     /// Nothing failed: no engine error is recorded, and no end is sent — the
-    /// stop's sender already did.
+    /// stop's sender already did. A slot between two parts of a call cut at
+    /// the engine's passes ([`Pace::Passes`]) is noted for the keep, which
+    /// takes it back to what the engine keeps ahead of its snapshot
+    /// ([`Worker::keep_gather`]); a server that keeps nothing leaves it so.
     fn halt(&mut self) {
         let cause = relock(&self.sh.stopping).clone().expect(
             "the stop's cause: Shared::begin_stop sets it before it stores the stop flag this \
@@ -1491,12 +1513,23 @@ impl Worker {
         for a in held {
             self.book(a, Ending::Stopped, None);
         }
+        if let Some(Pace::Passes(_)) = self.yields {
+            let actions = self.resuming.iter().filter_map(|r| match r.what {
+                Reserve::One(i) => Some(i),
+                Reserve::All | Reserve::Cache => None,
+            });
+            self.mid_prompt = (self.prompting.iter().map(|p| p.a.slot))
+                .chain(actions)
+                .collect();
+        }
         self.close();
     }
 
     /// What the orderly stop keeps for the next start ([`crate::api::restartcache`]): every slot's state, the named
     /// caches, and the prompt cache's budget. The slots' copies are begun here and land in the writer
-    /// ([`Saveable::copy`]); no request runs, so no slot is reserved. Under turns the slot the engine
+    /// ([`Saveable::copy`]); no request runs, so no slot is reserved. A slot the stop found between two parts
+    /// of a prompt's call goes back to what the engine keeps before its copy ([`Worker::halt`]), so the file
+    /// has what the slot held ahead of that call. Under turns the slot the engine
     /// holds is snapshotted and every other slot's parked state is shared as it is.
     fn keep_gather(&mut self, budget: u64) -> crate::api::restartcache::Gather {
         use crate::api::restartcache::why;
@@ -1522,7 +1555,7 @@ impl Worker {
                     }
                     None => Err(SaveRefused::Empty(i)),
                 },
-                _ => self.slot.keep_snapshot(i),
+                _ => (self.slot).keep_snapshot(i, self.mid_prompt.contains(&i)),
             };
             match got {
                 Ok(it) => g.slots.push((i, it)),
@@ -1713,7 +1746,8 @@ impl Worker {
                     // `/slots` shows the positions the action holds as its pieces run.
                     self.show_held(&mut relock(&self.sh.board), i);
                 }
-                self.resuming.push(Resuming { what, next });
+                let turn = self.next_turn();
+                self.resuming.push(Resuming { what, next, turn });
                 return Ok(());
             }
             acted = next(&mut self.slot);
@@ -1743,32 +1777,24 @@ impl Worker {
         Ok(())
     }
 
-    /// One piece of each action that goes on over rounds ([`Acted::more`]), in the order they began: after
-    /// the round's prompt calls and before its decode round, as a prompt's call runs ([`Worker::prompts`]), so
-    /// the busy slots decode between two pieces. A piece's end releases the action's slots and sends its
-    /// answer ([`Worker::settle`]); an engine error is fatal. A stop read before a piece leaves the ones not
-    /// yet run to the halt ([`Worker::run`]).
+    /// The next piece of the action whose turn is first ([`Acted::more`], [`Worker::part`]). A piece's end
+    /// releases the action's slots and sends its answer, or gives its next piece the last turn
+    /// ([`Worker::settle`]); an engine error is fatal.
     fn resume(&mut self) -> Result<(), Dead> {
-        for _ in 0..self.resuming.len() {
-            if self.sh.stopped() {
-                return Ok(());
-            }
-            let Resuming { what, next } = self.resuming.remove(0);
-            if let Reserve::One(i) = what
-                && let Err(e) = self.slot.select(i)
-            {
-                let f = self.fail(&e);
-                return Err(self.end(f));
-            }
-            let acted = next(&mut self.slot);
-            self.settle(what, acted)?;
+        let Resuming { what, next, .. } = self.resuming.remove(0);
+        if let Reserve::One(i) = what
+            && let Err(e) = self.slot.select(i)
+        {
+            let f = self.fail(&e);
+            return Err(self.end(f));
         }
-        Ok(())
+        let acted = next(&mut self.slot);
+        self.settle(what, acted)
     }
 
     /// A request that took `slot`: its prompt (`held`, with its images'
-    /// feeds), run now, or planned as calls on the engine's quantum that
-    /// [`Worker::prompts`] runs one a round ([`Worker::interleaves`]). A
+    /// feeds), run now, or planned as calls cut as the engine says that
+    /// [`Worker::part`] runs in turn ([`Worker::interleaves`]). A
     /// request whose client left is cancelled before anything runs, here or,
     /// when the slots take turns, in [`Worker::begin`] before the engine
     /// moves. Returns whether it runs on (an error ended it otherwise).
@@ -1828,13 +1854,13 @@ impl Worker {
         };
         let r = match kept {
             Ok(kept) => match self.interleaves(n + job.lead_len(), kept.cache_n) {
-                Some(q) => job
+                Some(pace) => job
                     .plan(
                         &self.slot,
                         held.ids.clone(),
                         media,
                         kept,
-                        q,
+                        pace,
                         p.return_progress,
                     )
                     .map(Some),
@@ -1867,7 +1893,8 @@ impl Worker {
                 Ok(true)
             }
             Ok(Some(plan)) => {
-                self.prompting.push(Prompting { a, plan });
+                let turn = self.next_turn();
+                self.prompting.push(Prompting { a, plan, turn });
                 Ok(true)
             }
             Err(GenError::Engine(e)) => {
@@ -1882,63 +1909,93 @@ impl Worker {
         }
     }
 
-    /// The quantum a prompt call of `n` ids (the prompt and the answer's lead
-    /// the call carries) whose cache kept `cache_n` runs in, one call a round:
-    /// the engine names one, another slot is busy generating, and more than
-    /// one quantum of the call (`cache_n..n-1`) is left.
-    fn interleaves(&self, n: usize, cache_n: usize) -> Option<NonZeroUsize> {
+    /// How a prompt call of `n` ids (the prompt and the answer's lead the call
+    /// carries) whose cache kept `cache_n` is cut to run in parts: the engine
+    /// names a way, another slot is busy ([`Worker::pace`]), and the call
+    /// (`cache_n..n-1`) holds more ids than one that runs in one go.
+    fn interleaves(&self, n: usize, cache_n: usize) -> Option<Pace> {
         interleaves(self.pace(), n, cache_n)
     }
 
-    /// The quantum prompts are cut on now: the engine's while another slot is busy generating
-    /// ([`Slot::pace`]).
-    fn pace(&self) -> Option<NonZeroUsize> {
-        self.quantum.filter(|_| !self.active.is_empty())
+    /// How prompts are cut now: the engine's way while another slot is
+    /// generating, or has a prompt in parts, whose next part a prompt in one
+    /// go would hold up to its own end ([`Slot::pace`]).
+    fn pace(&self) -> Option<Pace> {
+        let reading = !self.prompting.is_empty() || !self.resuming.is_empty();
+        self.yields.filter(|_| reading || !self.active.is_empty())
     }
 
-    /// One call of each prompt run a call a round, in the order they took
-    /// their slots. It runs after the starts and before the decode round
-    /// ([`Worker::step`]), so a prompt's consecutive calls have a round of
-    /// the busy slots between them. A prompt whose last call ran joins the
-    /// running requests; a request whose client left ends, its slot freed;
-    /// an engine error is fatal, as at a start. A stop read before a call
-    /// leaves the calls not yet run to the halt ([`Worker::run`]).
-    fn prompts(&mut self) -> Result<(), Dead> {
-        let mut k = 0;
-        while k < self.prompting.len() {
-            if self.sh.stopped() {
-                return Ok(());
-            }
-            let Prompting { a, plan } = &mut self.prompting[k];
-            let r = match self.slot.select(a.slot) {
-                Ok(()) => a
-                    .job
-                    .prompt_call(&mut self.slot, plan, &mut sink_of(&a.events)),
-                Err(e) => Err(GenError::Engine(e)),
-            };
-            let slot = a.slot;
-            match r {
-                Ok(more) => {
-                    // `/slots` shows the prompt's positions as its calls run.
-                    relock(&self.sh.board).view_mut(slot).n_past = self.slot.held_of(slot).len();
-                    if more {
-                        k += 1;
-                    } else {
-                        let p = self.prompting.remove(k);
-                        self.active.push(p.a);
-                        self.pump_ready();
-                    }
+    /// The place behind every prompt in parts, a request's and an action's
+    /// alike: where a new one starts and where one goes after a part of it.
+    fn next_turn(&self) -> u64 {
+        let prompts = self.prompting.iter().map(|p| p.turn);
+        let actions = self.resuming.iter().map(|r| r.turn);
+        prompts.chain(actions).max().map_or(0, |last| last + 1)
+    }
+
+    /// The round's one part: of the prompts that run in parts, the requests'
+    /// and the actions', the next part of the one whose turn is first, which
+    /// then goes behind the others. It runs after the starts and before the
+    /// decode round ([`Worker::step`]), so between any two parts, of one
+    /// prompt or of two, the busy slots have a round, and a prompt waits for
+    /// at most one part of each other between two of its own. A stop read
+    /// before it leaves every part to the halt ([`Worker::run`]).
+    fn part(&mut self) -> Result<(), Dead> {
+        if self.sh.stopped() {
+            return Ok(());
+        }
+        let prompt = self.prompting.first().map(|p| p.turn);
+        let action = self.resuming.first().map(|r| r.turn);
+        match (prompt, action) {
+            (Some(p), a) if a.is_none_or(|a| p < a) => self.prompt_part(),
+            (_, Some(_)) => self.resume(),
+            _ => Ok(()),
+        }
+    }
+
+    /// The next call of the request's prompt whose turn is first
+    /// ([`Worker::part`]). A prompt whose last call ran joins the
+    /// running requests; a request whose client left ends, its slot freed
+    /// with what the engine keeps of the calls run ([`Slot::end_parts`]); an
+    /// engine error is fatal, as at a start.
+    fn prompt_part(&mut self) -> Result<(), Dead> {
+        let Prompting { a, plan, .. } = &mut self.prompting[0];
+        let r = match self.slot.select(a.slot) {
+            Ok(()) => a
+                .job
+                .prompt_call(&mut self.slot, plan, &mut sink_of(&a.events)),
+            Err(e) => Err(GenError::Engine(e)),
+        };
+        let slot = a.slot;
+        let mut p = self.prompting.remove(0);
+        match r {
+            Ok(more) => {
+                // `/slots` shows the prompt's positions as its calls run.
+                relock(&self.sh.board).view_mut(slot).n_past = self.slot.held_of(slot).len();
+                if more {
+                    p.turn = self.next_turn();
+                    self.prompting.push(p);
+                } else {
+                    self.active.push(p.a);
+                    self.pump_ready();
                 }
-                Err(GenError::Engine(e)) => {
+            }
+            Err(GenError::Engine(e)) => {
+                let f = self.fail(&e);
+                self.end_request(p.a, Err(GenError::Engine(e)));
+                return Err(self.end(f));
+            }
+            Err(e) => {
+                let back = match p.plan.in_parts() {
+                    true => self.slot.end_parts(),
+                    false => Ok(()),
+                };
+                self.end_request(p.a, Err(e));
+                if let Err(e) = back {
                     let f = self.fail(&e);
-                    let p = self.prompting.remove(k);
-                    self.end_request(p.a, Err(GenError::Engine(e)));
                     return Err(self.end(f));
                 }
-                Err(e) => {
-                    let p = self.prompting.remove(k);
-                    self.end_request(p.a, Err(e));
-                }
+                relock(&self.sh.board).view_mut(slot).n_past = self.slot.held_of(slot).len();
             }
         }
         Ok(())
@@ -1958,7 +2015,8 @@ impl Worker {
                     // A call of its own, like a prompt's: cut on the
                     // quantum's grid beside other busy slots. The request
                     // steps next round.
-                    let quantum = self.quantum.filter(|_| self.active.len() > 1);
+                    let quantum = self.yields.and_then(Pace::grid);
+                    let quantum = quantum.filter(|_| self.active.len() > 1);
                     let a = &mut self.active[k];
                     let called = self
                         .slot
@@ -3253,7 +3311,8 @@ mod tests {
             active: Vec::new(),
             prompting: Vec::new(),
             resuming: Vec::new(),
-            quantum: None,
+            mid_prompt: Vec::new(),
+            yields: None,
             turns: None,
             ended: Vec::new(),
             waits_from: Waits::default(),
@@ -3617,7 +3676,8 @@ mod tests {
                 active: Vec::new(),
                 prompting: Vec::new(),
                 resuming: Vec::new(),
-                quantum: None,
+                mid_prompt: Vec::new(),
+                yields: None,
                 turns: None,
                 ended: Vec::new(),
                 waits_from: Waits::default(),
@@ -3796,3 +3856,8 @@ mod tests {
 #[cfg(test)]
 #[path = "worker_stale_tests.rs"]
 mod stale_tests;
+
+/// The tests of the prompts that run in parts: their turns, and a stop between two parts.
+#[cfg(test)]
+#[path = "worker_part_tests.rs"]
+mod part_tests;

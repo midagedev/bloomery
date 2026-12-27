@@ -33,6 +33,7 @@
 
 use std::io::{Read, Write};
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,7 +61,7 @@ use refset::arch::draft::{DsparkBeside, dspark_beside};
 use runtime::width::{Mode as WidthMode, Seed};
 use serve::{PromptRule, Saved, ServeError, StateError};
 
-use super::hybrid::{Family, NamedBy};
+use super::hybrid::{Family, NamedBy, PartAsk};
 use super::hybrid_draft::{BlockName, DraftFile, LookupDraft, SeatDraft};
 use super::prompted;
 use super::rounds;
@@ -94,7 +95,8 @@ const USAGE: &str = "usage: bloomery-serve --model ling33 [-m PATH | --hf <repo>
 
 /// The levers this seat acts on: the plan's card budget and margin, the cache's floor, the expert
 /// residency (unset, the common serving word), the host set's load settings, the engine thread's pin, the
-/// host legs' lane rule, the start screen, the schema jump and the step statistics
+/// host legs' lane rule, the start screen, the schema jump, whether a long prompt yields to the other slots,
+/// and the step statistics
 /// (`BLOOMERY_STEP_STATS`: the common hybrid seat's `stat step` a pass), the units a prompt walk runs, the
 /// expert stream's word (the common rule), the bulk prompt, the resident bonus on the router's picks, a
 /// draft's verify rows with them, the pick of the card's experts behind a prompt (unset, on:
@@ -114,6 +116,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::HOST_LANES,
     bloomery_levers::SCREEN,
     bloomery_levers::SCHEMAJUMP,
+    bloomery_levers::PROMPT_YIELD,
     bloomery_levers::STEP_STATS,
     bloomery_levers::KV_FLOOR,
     bloomery_levers::PREFILL_GROUP,
@@ -289,14 +292,24 @@ impl<R: RouterEntry + 'static> Family for Ling33<R> {
     }
 
     fn turns(m: &mut GpuModel<Body<R>>, starts: &[usize], n: usize) -> Result<(), GateError> {
-        let at = |p: usize| u32::try_from(p).map_err(|_| "a message start past u32");
-        let starts = starts
-            .iter()
-            .map(|&p| at(p))
-            .collect::<Result<Vec<_>, _>>()?;
-        let call = (m.pos(), at(n)?);
+        let n = u32::try_from(n).map_err(|_| "a prompt call past u32")?;
+        let (starts, call) = (positions(starts)?, (m.pos(), n));
         m.body_parts(NAME)?.2.turns_of(&starts, call);
         Ok(())
+    }
+
+    fn prompt_passes(m: &GpuModel<Body<R>>) -> Option<NonZeroUsize> {
+        prompted::prompt_passes(m, NAME)
+    }
+
+    /// The whole call's turns are told ahead of every part ([`Body::turns_of`]): each part finds the points
+    /// the one call takes, the tail's among them.
+    fn prompt_part(m: &mut GpuModel<Body<R>>, ask: &PartAsk<'_>) -> Result<usize, GateError> {
+        let (call, at) = ask.positions()?;
+        let starts = positions(ask.marks)?;
+        let n = call.end - call.start;
+        m.body_parts(NAME)?.2.turns_of(&starts, (call.start, n));
+        prompted::prompt_part(m, ask.slot, (call, at))
     }
 
     /// Over the state's host bytes ([`seq_bytes`]) with the points a save of that many positions
@@ -366,6 +379,12 @@ impl<R: RouterEntry + 'static> Family for Ling33<R> {
     fn load_record() -> record::Record {
         record::Record::new(&record::LOAD_HYBRID)
     }
+}
+
+/// The positions `at` as the body counts them.
+fn positions(at: &[usize]) -> Result<Vec<u32>, GateError> {
+    let pos = |&p: &usize| u32::try_from(p).map_err(|_| "a message start past u32");
+    Ok(at.iter().map(pos).collect::<Result<_, _>>()?)
 }
 
 /// The DSpark file `--draft-model` names, or the one beside the model, held to the target.

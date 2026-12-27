@@ -48,6 +48,12 @@
 //! lend less, and no pass, counted, where they lend none its room. Nothing
 //! grows while a room is open.
 //!
+//! **A call in parts.** Each part ([`super::prompt_part`]) holds whole passes
+//! of the call, planned at the call's size, and borrows the slots by itself, so
+//! every expert is back on the card for the rounds between two parts. The
+//! machine picks behind the last one alone, by the last rows of the whole call:
+//! the sequence keeps those of the parts before ([`super::OpenCall`]).
+//!
 //! **What a load pays.** The card keeps the pass's tables alone; the pinned
 //! host memory ([`Bulk::ready`]) is made at load under a lever that names the
 //! pass, else by the first call that runs one, and again by the first larger
@@ -843,17 +849,27 @@ impl Bulk {
         Ok(self.sizes.iter().rev().find(|s| s.need <= holds))
     }
 
-    /// The size a call of `n` ids runs passes of, its room mapped over the
-    /// slots the experts hold now, and whether they lend less than the call
-    /// asks for; `None`, and nothing mapped, where they lend no pass its room.
+    /// The size a call of `n` ids would run passes of now, and whether the
+    /// slots lend less than it asks for; `None` where they lend no pass its
+    /// room. Nothing is mapped.
+    fn size_now(
+        &self,
+        hybrid: &Hybrid<HostRun>,
+        n: usize,
+    ) -> Result<Option<(usize, bool)>, GpuError> {
+        let sizes: Vec<_> = self.sizes.iter().map(|s| (s.rows, s.need)).collect();
+        Ok(size_of_call(&sizes, n, self.holds(hybrid)?))
+    }
+
+    /// [`Bulk::size_now`], the size's room mapped over the slots the experts
+    /// hold now.
     fn fit(
         &mut self,
         gpu: &Gpu,
         hybrid: &Hybrid<HostRun>,
         n: usize,
     ) -> Result<Option<(usize, bool)>, GpuError> {
-        let sizes: Vec<_> = self.sizes.iter().map(|s| (s.rows, s.need)).collect();
-        let size = size_of_call(&sizes, n, self.holds(hybrid)?);
+        let size = self.size_now(hybrid, n)?;
         if size.is_none() {
             return Ok(None);
         }
@@ -1672,26 +1688,65 @@ impl Body {
         opened.map(|()| true)
     }
 
-    /// The end of a call in bulk: its room given back, then for a call `kept`
-    /// the residency machine's pick by the slots its last rows routed to each
-    /// expert, which a call in groups makes as it goes. Nothing after a call
-    /// that opened no room.
+    /// The batches a pass of a text call of `n` ids would hold now; `None`
+    /// where the call would run in the default groups. [`Body::bulk_open`]'s
+    /// rule, nothing opened and nothing counted.
+    pub(super) fn bulk_group(&self, n: usize) -> Result<Option<usize>, GpuError> {
+        let Some(k) = self.bulk.as_deref() else {
+            return Ok(None);
+        };
+        if !asked(&self.levers, n) || k.sizes[0].lens.tap != self.tap_width() {
+            return Ok(None);
+        }
+        let size = k.size_now(&self.hybrid, n)?;
+        Ok(size.map(|(at, _)| k.sizes[at].lens.group))
+    }
+
+    /// The positions of the smallest pass; 0 on a load that holds none.
+    pub(super) fn bulk_least(&self) -> usize {
+        self.bulk.as_deref().map_or(0, |k| k.sizes[0].rows)
+    }
+
+    /// Behind [`Body::bulk_open`]: the passes go on from those the call's parts
+    /// before ran, whose last rows the pick at the call's end counts too.
+    /// Nothing for a call that starts here.
+    pub(super) fn bulk_goes_on(&mut self) {
+        if let (Some(k), Some(open)) = (self.bulk.as_deref_mut(), self.seq.open.as_mut())
+            && open.tails.len() == k.tails.len()
+        {
+            k.tails = std::mem::take(&mut open.tails);
+        }
+    }
+
+    /// The picks of the last rows of the call's passes so far, a list a layer,
+    /// for the call's next part ([`Body::bulk_goes_on`]).
+    pub(super) fn bulk_tails(&mut self) -> Vec<Vec<u32>> {
+        self.bulk.as_deref_mut().map_or_else(Vec::new, |k| {
+            let layers = k.tails.len();
+            std::mem::replace(&mut k.tails, vec![Vec::new(); layers])
+        })
+    }
+
+    /// The end of a call in bulk, or of a part of one: its room given back,
+    /// then, where the call `picks`, the residency machine's pick by the slots
+    /// its last rows routed to each expert, which a call in groups makes as it
+    /// goes. Whether a room was open: nothing after a call that opened none.
     pub(super) fn bulk_close(
         &mut self,
         gpu: &Gpu,
         w: &Weights,
-        kept: bool,
-    ) -> Result<(), GpuError> {
+        picks: bool,
+    ) -> Result<bool, GpuError> {
         let (Some(k), Some(batch)) = (self.bulk.as_deref_mut(), self.batch.as_deref_mut()) else {
-            return Ok(());
+            return Ok(false);
         };
         if !k.is_open() {
-            return Ok(());
+            return Ok(false);
         }
         k.close(gpu, w, batch)?;
         let (stream, t0) = (gpu.stream(), Instant::now());
-        let Some(policy) = self.levers.reseat.filter(|_| kept) else {
-            return Ok(());
+        let Some(policy) = self.levers.reseat.filter(|_| picks) else {
+            return Ok(true);
         };
         // This body's calls keep the heat of the text before them, which the pick then weighs.
         self.hybrid.keep_prior();
@@ -1714,7 +1769,7 @@ impl Body {
             k.loans.unread += did.unread as u64;
             k.loans.pick_us += micros(t0);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// What a group that came to `ran` ends in, its launches waited for and the
@@ -1891,8 +1946,8 @@ pub struct BulkReport {
 /// What the calls' loans of the experts' slots did.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LoanStats {
-    /// Calls in bulk, the passes they ran, and the positions a pass of the last
-    /// held at most.
+    /// Calls in bulk, each part of one counted, the passes they ran, and the
+    /// positions a pass of the last held at most.
     pub calls: u64,
     pub passes: u64,
     pub rows: u64,

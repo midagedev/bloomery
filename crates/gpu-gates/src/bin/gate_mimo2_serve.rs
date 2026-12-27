@@ -228,6 +228,13 @@
 //!   none back, moves C's ids; a seat that still refuses the snapshot keeps
 //!   `cache_n` 0.
 //!
+//! On the fixture tier one server more, two slots in [`CTX`]:
+//!
+//! - `a_long_prompt_yields_to_a_busy_stream` ([`long_prompt_yields`], which
+//!   names its FAIL-first): a prompt of [`YIELD_IDS`] ids sent while the other
+//!   slot generates is read in [`YIELD_PARTS`] parts, one a round, and both
+//!   requests answer the ids each gives alone.
+//!
 //! Then one server more of the one-slot shape (`--parallel 1` at [`CTX`], the
 //! one-slot server's budget), under `BLOOMERY_PREFILL_GROUP=1`:
 //!
@@ -331,11 +338,13 @@ mod gate {
     use bloomery_gpu_gates::generate::Place;
     use bloomery_gpu_gates::record::{self, Log};
     use bloomery_gpu_gates::serve_client::{
-        Answer, PrefixRestore, PrefixTurns, Served, agree, chat_is_those_ids, check, curl,
-        edit_and_extension, greedy, held_ms, json_of, metric, no_residency_host, prefix_restore,
-        rendered, residency_lever_is, serve_cmd, server_log, together, tokenized, utf8,
+        Answer, PrefixRestore, PrefixTurns, Served, YIELDS, agree, chat_is_those_ids, check, curl,
+        edit_and_extension, greedy, held_ms, json_of, long_prompt_yields, metric,
+        no_residency_host, prefix_restore, rendered, repeated_ids, residency_lever_is, serve_cmd,
+        server_log, together, tokenized, utf8,
     };
     use bloomery_gpu_gates::slots_gate;
+    use bloomery_gpu_gates::tier::Tier;
     use bloomery_gpu_gates::{
         GateError, RefError, RefManifest, checks_failed, data_dir, ref_model_path,
     };
@@ -371,6 +380,14 @@ mod gate {
     /// `--cache-ram` on the prefix server, in MiB: a set budget, so the
     /// default's holding rule does not turn the cache off.
     const PREFIX_RAM_MIB: &str = "1024";
+
+    /// The yield clause's prompts in ids, the stream's and the long one's, and
+    /// the long one's parts: the seat's 1,024 positions (a group of two
+    /// batches of 512) and the rest, which holds the 512 ids a part keeps
+    /// behind a cut.
+    const YIELD_STREAM_IDS: usize = 40;
+    const YIELD_IDS: usize = 1_600;
+    const YIELD_PARTS: usize = 2;
 
     /// Cache rows of the loaded server and of the session it is held to: the
     /// 4,096-position set's step at position 4,096, with a margin of whole 64
@@ -1843,11 +1860,37 @@ mod gate {
         restored
     }
 
+    /// The yield clause ([`long_prompt_yields`]) on a server of its own, two
+    /// slots in [`CTX`]. The fixture tier runs it: where a prompt is cut and
+    /// what a cut leaves is the walk's, whatever the file, and on the real one
+    /// it would cost another load of the host set.
+    fn prompt_yields(dir: &Path, file: &Path, ok: &mut bool) -> Result<(), GateError> {
+        if Tier::from_env()? == Tier::Real {
+            println!("skip {YIELDS}: the fixture tier runs it");
+            return Ok(());
+        }
+        let ctx = CTX.to_string();
+        let (mut s, d) = spawn_budgeted(
+            dir,
+            "yield",
+            file,
+            &["--ctx", &ctx, "--parallel", "2", "--port", "0"],
+            gate_budget(),
+        )?;
+        let addr = s.address(&d.join("server.err"), LISTEN_POLLS, Duration::from_secs(1))?;
+        let url = |p: &str| format!("http://{addr}{p}");
+        let stream = repeated_ids(&url, PREFIX_B, YIELD_STREAM_IDS)?;
+        let long = repeated_ids(&url, PREFIX_A, YIELD_IDS)?;
+        long_prompt_yields(&url, ok, (&stream, &long), YIELD_PARTS)?;
+        println!("yield server stopped: {}", s.stop()?);
+        Ok(())
+    }
+
     /// The clauses that read the batch set: its prompt ids feed every request of
     /// [`served`] and the clauses after it, and `server_ids_are_the_session_ids`
     /// holds the batch's first id to ik's logits. A set dumped from another
     /// path of the file ([`RefError::Stale`]) leaves all of them by name
-    /// ([`batch_set`]); `prefix_cache` reads no set and runs.
+    /// ([`batch_set`]); `prefix_cache` and `prompt_yields` read no set and run.
     const BATCH_CLAUSES: [&str; 10] = [
         "load_and_listen",
         "completion_ids",
@@ -1895,7 +1938,8 @@ mod gate {
 
     /// The clauses after the refusals, in this process: the server's, the
     /// two-slot server's against them, then the session's on a census of one.
-    /// With a stale batch set ([`batch_set`]) only the prefix cache runs.
+    /// With a stale batch set ([`batch_set`]) only the prefix cache and the
+    /// yield clause run.
     fn after_refusals(
         dir: &Path,
         file: &Path,
@@ -1923,6 +1967,7 @@ mod gate {
             }
         }
         prefix_cache(dir, file, ok)?;
+        prompt_yields(dir, file, ok)?;
         Ok(())
     }
 

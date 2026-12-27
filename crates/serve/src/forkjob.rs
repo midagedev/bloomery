@@ -4,10 +4,11 @@
 //! A fork is one request with nothing generated on one reserved slot
 //! ([`Slot::fork`]): the parent is restored through the same reuse a request
 //! runs ([`Gen::open`]), the appended ids are fed through the same prompt
-//! calls (the whole in one go, or, while another slot is generating and the
-//! engine names a quantum, as calls a round each on the quantum's grid, the
-//! decode rounds of the busy slots between them: [`Slot::fork_call`], the
-//! pieces [`crate::worker`] runs), the slot's state is snapshotted and kept as
+//! calls (the whole in one go, or, while another slot is busy and the
+//! engine names a cut, in parts, in turn with the other prompts in parts and
+//! with a decode round of the busy slots between any two:
+//! [`Slot::fork_call`], the pieces [`crate::worker`] runs), the slot's state
+//! is snapshotted and kept as
 //! a pinned, named cache ([`Slot::keep_named`]) that carries what a request
 //! by name needs ([`NamedMeta`]). Every refusal that can be known before the
 //! engine moves is made before it does ([`Slot::fork`]'s first steps, the
@@ -590,8 +591,9 @@ impl Slot {
         }
         run.restore_ms = kept.cache_ms;
         match interleaves(self.pace, held.ids.len() + walk.lead_len(), kept.cache_n) {
-            Some(q) => {
-                let plan = walk.plan(self, held.ids.clone(), job.feeds.clone(), kept, q, false)?;
+            Some(pace) => {
+                let (ids, feeds) = (held.ids.clone(), job.feeds.clone());
+                let plan = walk.plan(self, ids, feeds, kept, pace, false)?;
                 run.calls = Some((walk, plan));
             }
             None => {
@@ -627,8 +629,8 @@ impl Slot {
                 409,
                 "cache_slot_empty",
                 format!(
-                    "slot {} holds no prompt to fork from: it holds {} positions and its last \
-                     prompt was {end}",
+                    "slot {} holds no prompt to fork from: it holds {} positions, and its last \
+                     prompt that ran to its end was {end}",
                     self.cur,
                     self.held.len()
                 ),
@@ -701,7 +703,7 @@ impl Slot {
 
     /// The selected slot cut back to its first `n` positions; a cut to none is a reset, as the reuse
     /// makes it ([`Slot::reuse`]), which an engine without `cut` takes too.
-    fn cut_to(&mut self, n: usize) -> Result<(), EngineError> {
+    pub(super) fn cut_to(&mut self, n: usize) -> Result<(), EngineError> {
         if n < self.held.len() {
             if n == 0 {
                 self.rows()?.reset()?;

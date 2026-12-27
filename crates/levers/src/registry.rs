@@ -83,6 +83,7 @@ pub const PROMPT_LAST: &str = "BLOOMERY_PROMPT_LAST";
 pub const PROMPT_LAST_UNSET: &str = "pass";
 pub const SCREEN: &str = "BLOOMERY_SCREEN";
 pub const SCHEMAJUMP: &str = "BLOOMERY_SCHEMAJUMP";
+pub const PROMPT_YIELD: &str = "BLOOMERY_PROMPT_YIELD";
 pub const PREPARE_Q8: &str = "BLOOMERY_PREPARE_Q8";
 pub const MXFP6: &str = "BLOOMERY_MXFP6";
 pub const AUTOTUNE: &str = "BLOOMERY_AUTOTUNE";
@@ -2041,6 +2042,25 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               takes the step arm whatever this says. A request's `timings.constrained` counts \
               the calls of the arm it took. A server takes it as \
               `serve::SlotConfig::schema_jump`.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: PROMPT_YIELD,
+        class: Class::A,
+        kind: Kind::OnOff,
+        default: Unset::Is("on"),
+        doc: "A server of two slots and more that steps its busy slots together: `on` runs a long \
+              prompt that starts beside a slot that is generating or reading a long prompt as \
+              several engine calls, one a round over all such prompts in turn, with a decode round \
+              of the other slots between two of them. The seat says where a call may be cut: \
+              on a grid of positions that leaves the bits (Qwen3.8), or at the ends of the \
+              engine's own passes (`serve::Engine::prompt_passes`). `off` runs every prompt as one \
+              call, which the other slots wait for, the same-binary arm. A seat that names no cut, \
+              and one whose slots take the engine in turns, runs every prompt whole whatever this \
+              says. A server takes it as `serve::SlotConfig::prompt_yield`.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

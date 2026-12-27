@@ -59,7 +59,7 @@ use bloomery_gpu::checkpoint::saved::Identity;
 use bloomery_gpu::{DeviceTensor, Gpu, GpuError};
 use cuda_core::{DeviceBuffer, DeviceCopy};
 
-use super::seq::{History, keep_rule};
+use super::seq::{History, OpenCall, keep_rule};
 use super::{Body, Deepseek41Model, Holds, PAIR_ROWS, Shadows};
 use crate::span::{span, span_mut};
 
@@ -344,8 +344,8 @@ impl SeqSnapshot {
         keep_rule(
             self.history.len(),
             &self.holds,
-            self.shadow_from,
-            &self.holes,
+            (self.shadow_from, &self.holes),
+            None,
             n,
         )
         .0
@@ -1038,7 +1038,7 @@ impl Body {
 
     /// What a save of the sequence waits for before it reads any part: the
     /// rows in flight delivered, the stream finished, and an earlier step's
-    /// failed rows refused.
+    /// failed rows and a prompt call with parts left refused.
     fn settle_for_save(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
         self.arrive()?;
         self.rows.finish()?;
@@ -1046,6 +1046,12 @@ impl Body {
             return Err(GpuError::State {
                 what: WHAT,
                 missing: "a reset: an earlier step's engram rows failed after its launch",
+            });
+        }
+        if self.seq.open.is_some() {
+            return Err(GpuError::State {
+                what: WHAT,
+                missing: OpenCall::REFUSAL,
             });
         }
         gpu.stream().synchronize()?;

@@ -14,7 +14,8 @@
 //! file held to its digest and sent as base64 ([`gguf::digest::sha256_file`], [`base64`]) and the
 //! prefix clauses of a seat that keeps a shared prefix
 //! ([`edit_and_extension`]) and of one whose prompt cache holds a saved
-//! state's checkpoints ([`prefix_restore`]), and the card-byte invariant's arm every seat gate
+//! state's checkpoints ([`prefix_restore`]), the clause of a seat whose long prompt yields to a
+//! busy stream ([`long_prompt_yields`]), and the card-byte invariant's arm every seat gate
 //! runs on a server planned at the model's limit ([`card_bytes_hold_at_max_ctx`]).
 
 use std::fs::File;
@@ -1716,15 +1717,154 @@ pub fn prefix_restore(
     Ok(())
 }
 
+/// [`long_prompt_yields`]' check.
+pub const YIELDS: &str = "a_long_prompt_yields_to_a_busy_stream";
+
+/// The tokens of the stream a long prompt is sent beside: enough that it is still generating when
+/// the prompt is admitted.
+pub const YIELD_STREAM: usize = 512;
+
+/// The tokens of the long prompt's answer.
+pub const YIELD_ANSWER: usize = 8;
+
+/// What a streamed `/completion` of [`long_prompt_yields`] answered.
+#[derive(Debug, PartialEq)]
+struct Streamed {
+    /// The events ahead of the prompt's `prompt_progress`. The server sends that one when the
+    /// prompt is read, and an empty text event ahead of every part of the prompt but the first.
+    ahead: usize,
+    tokens: Vec<u32>,
+    drafts: (u64, u64),
+}
+
+impl Streamed {
+    fn of(status: u16, sse: &str) -> Result<Streamed, GateError> {
+        const WHAT: &str = "a streamed /completion";
+        if status != 200 {
+            return Err(format!("{WHAT}: HTTP {status}: {sse}").into());
+        }
+        let events = (sse_events(sse)?.into_iter())
+            .map(sse_event)
+            .collect::<Result<Vec<_>, _>>()?;
+        let last = events.last().ok_or("a streamed /completion of no event")?;
+        if last["stop"].as_bool() != Some(true) {
+            return Err(format!("{WHAT} ends in {last}").into());
+        }
+        let read = |v: &Value| v.get("prompt_progress").is_some();
+        Ok(Streamed {
+            ahead: (events.iter().position(read))
+                .ok_or("a streamed /completion with no prompt_progress")?,
+            tokens: ids_of(&last["tokens"])?,
+            drafts: draft_counts(last)?,
+        })
+    }
+}
+
+/// A long prompt yields to a busy stream, on a server of two slots or more that no other request
+/// runs on: `long`, sent while the slot of `stream` generates, is read in `parts` parts, one a
+/// round of that slot, and both requests answer the ids and the draft counts each gives alone. A
+/// prompt no other slot generates beside is read in one go.
+///
+/// The parts are counted off the stream, not timed ([`Streamed::ahead`]), so the clause holds on a
+/// body of any speed. The ids are the one call's where no expert moves between the card and the
+/// host: the server runs with `BLOOMERY_RESIDENCY=off`.
+///
+/// FAIL-first: `BLOOMERY_PROMPT_YIELD=off` in the server's environment reads the prompt in one go
+/// (one part); a seat whose `prompt_part` answers the call's end does the same.
+pub fn long_prompt_yields(
+    url: &dyn Fn(&str) -> String,
+    ok: &mut bool,
+    (stream, long): (&[u32], &[u32]),
+    parts: usize,
+) -> Result<(), GateError> {
+    let ask = |ids: &[u32], n: usize| {
+        json!({
+            "prompt": ids, "n_predict": n, "temperature": 0, "ignore_eos": true,
+            "cache_prompt": false, "return_tokens": true, "stream": true, "return_progress": true,
+        })
+    };
+    let at = url("/completion");
+    let run = |body: &Value| -> Result<Streamed, GateError> {
+        let (status, sse) = curl(&at, Some(body), true)?;
+        Streamed::of(status, &sse)
+    };
+    let until = |n: f64| -> Result<(), GateError> {
+        let asked = Instant::now();
+        while metric(url, "requests_processing")? != Some(n) {
+            if asked.elapsed() > Duration::from_secs(60) {
+                return Err(format!("the server never ran {n} requests").into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    };
+    let bodies = [ask(stream, YIELD_STREAM), ask(long, YIELD_ANSWER)];
+    let alone = [run(&bodies[0])?, run(&bodies[1])?];
+    until(0.0)?;
+    let beside = std::thread::scope(|sc| -> Result<[Streamed; 2], GateError> {
+        let first = sc.spawn(|| run(&bodies[0]).map_err(|e| e.to_string()));
+        let second = until(1.0).and_then(|()| run(&bodies[1]));
+        let first = first.join().map_err(|_| "the busy stream panicked")??;
+        Ok([first, second?])
+    })?;
+    let same = |i: usize| {
+        let (a, b) = (&alone[i], &beside[i]);
+        !a.tokens.is_empty() && a.tokens == b.tokens && a.drafts == b.drafts
+    };
+    let ahead = [alone[1].ahead, beside[1].ahead];
+    println!(
+        "yield: a prompt of {} ids is read in {} part(s) alone (want 1) and {} beside a stream of \
+         {} tokens (want {parts}); beside each other the stream answers as alone {}, the prompt {} \
+         (draft counts {:?} and {:?})",
+        long.len(),
+        ahead[0] + 1,
+        ahead[1] + 1,
+        beside[0].tokens.len(),
+        same(0),
+        same(1),
+        beside[0].drafts,
+        beside[1].drafts,
+    );
+    check(
+        ok,
+        YIELDS,
+        ahead == [0, parts - 1] && parts > 1 && same(0) && same(1),
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        LookupCompletion, agree, completion, curl, cut_of, draft_counts, held_ms, ids_of, json_of,
-        slot_erased, sse_event, sse_events, stepped_completion, stop_of, together,
+        LookupCompletion, Streamed, agree, completion, curl, cut_of, draft_counts, held_ms, ids_of,
+        json_of, slot_erased, sse_event, sse_events, stepped_completion, stop_of, together,
     };
     use serde_json::json;
+
+    /// A streamed completion's parts are the events ahead of the prompt's progress: two empty
+    /// ones here, so three parts, and the tokens' events behind it count for none. Mutant: the
+    /// count taken over the whole stream.
+    #[test]
+    fn a_streams_events_ahead_of_the_progress_are_its_parts() {
+        let text = |t: &str| json!({ "content": t, "stop": false });
+        let read = json!({ "content": "", "stop": false, "prompt_progress": { "total": 9 } });
+        let last = json!({ "content": "", "stop": true, "stop_type": "limit", "tokens": [4, 5],
+                           "timings": {} });
+        let sse: String = [text(""), text(""), read, text("a"), text("b"), last]
+            .iter()
+            .map(|v| format!("data: {v}\n\n"))
+            .collect();
+        let want = Streamed {
+            ahead: 2,
+            tokens: vec![4, 5],
+            drafts: (0, 0),
+        };
+        assert_eq!(Streamed::of(200, &sse).expect("a whole stream"), want);
+        assert!(Streamed::of(500, &sse).is_err());
+        assert!(Streamed::of(200, "data: {\"stop\":false}\n\n").is_err());
+    }
 
     /// The step reference never runs a pass, even on a server that drafts
     /// requests asking for probabilities. Mutant: one multi-token request

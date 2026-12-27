@@ -6,9 +6,12 @@
 //! one call into this file with its own facts beside it.
 
 use std::io::{Read, Write};
+use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bloomery_gpu::checkpoint::Marked;
 use bloomery_gpu::checkpoint::bytes::{Put, Take};
 use bloomery_gpu::checkpoint::pointed::{
     PointBody, PointSeq, seq_put, seq_restore, seq_resume_prefix, seq_save, seq_save_bytes,
@@ -19,7 +22,7 @@ use bloomery_gpu::host::xstream::XStreamBody;
 use bloomery_gpu::model::ChainBody;
 use bloomery_gpu::tier_rooms::TierRooms;
 use bloomery_gpu::{ElasticBody as _, GpuError, GpuModel, KvGiveback};
-use bloomery_gpu_deepseek41::prompt_body::PromptBody;
+use bloomery_gpu_deepseek41::prompt_body::{self, PromptBody};
 use bloomery_gpu_gates::bind::{Cached, PutBack, byte_failure, put_back};
 use bloomery_gpu_gates::generate::Place;
 use bloomery_gpu_gates::{GateError, record};
@@ -106,6 +109,21 @@ pub fn stream<B: PromptBody + XStreamBody>(
     };
     let least = body.bulk_least().map(|n| format!(" least={n}"));
     Ok(Some(format!("{line} {bulk}{}", least.unwrap_or_default())))
+}
+
+/// The fewest ids of a prompt call the load runs as parts ([`prompt_body::part_ids`]).
+pub fn prompt_passes<B: PromptBody>(m: &GpuModel<B>, name: &'static str) -> Option<NonZeroUsize> {
+    prompt_body::part_ids(m.body(name).ok()?).and_then(NonZeroUsize::new)
+}
+
+/// Where the next part of the call of slot `slot` ends ([`prompt_body::prompt_part`]); the body was told the
+/// call's message starts.
+pub fn prompt_part<B: PromptBody + Marked>(
+    m: &mut GpuModel<B>,
+    slot: usize,
+    (call, at): (Range<u32>, u32),
+) -> Result<usize, GateError> {
+    Ok(prompt_body::prompt_part(m, slot, (call, at))? as usize)
 }
 
 /// Why long prompts stopped streaming whole layers, said once.

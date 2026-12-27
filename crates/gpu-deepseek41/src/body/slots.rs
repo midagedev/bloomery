@@ -27,7 +27,7 @@ use bloomery_gpu::{Gpu, GpuError};
 use cuda_core::CudaStream;
 use runtime::sched;
 
-use super::seq::RowSeqs;
+use super::seq::{OpenCall, RowSeqs};
 use super::{Body, PAIR_ROWS, Seq, StepInput, walk_pair};
 
 impl SlotRows for Body {
@@ -230,7 +230,7 @@ fn row_seqs<'a>(
 }
 
 /// Range `r`'s slot admitted on its sequence `seq`, as the step admits the
-/// live one ([`Body::admit`]'s check of failed rows), and standing where the
+/// live one ([`Body::admit`]'s checks of its sequence), and standing where the
 /// pass plans its rows: at the slot's position, with room in caches of
 /// `positions` for its rows.
 fn admit_slot(
@@ -247,6 +247,12 @@ fn admit_slot(
                  and the card ran that step on stale rows",
                 r.slot
             ),
+        });
+    }
+    if seq.open.is_some() {
+        return Err(GpuError::Shape {
+            what,
+            detail: format!("slot {} needs {}", r.slot, OpenCall::REFUSAL),
         });
     }
     let at = seq.history.len();

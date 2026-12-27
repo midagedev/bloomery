@@ -125,6 +125,9 @@ pub struct Listen<'a> {
     /// Whether a request that follows a program feeds each run of ids the program fixes as one
     /// prompt call (`Levers::schema_jump`).
     pub schema_jump: bool,
+    /// Whether a long prompt that starts beside a slot that is generating or reading one runs as
+    /// several calls, where the seat names a cut (`Levers::prompt_yield`).
+    pub prompt_yield: bool,
     /// The embedding model the server holds beside the engine (`--embd-model`), which its
     /// embeddings routes answer from; `None` answers them with a 501.
     pub side: Option<SideEngine>,
@@ -192,12 +195,14 @@ pub fn bind_server<E: Engine + 'static>(engine: E, l: Listen<'_>) -> Result<Serv
 
 /// The server's slots over a seat's [`Listen`]: its count and queue depth, whether a request
 /// that follows a program feeds each run of ids the program fixes as one prompt call
-/// (`BLOOMERY_SCHEMAJUMP`), and the cache time to live (`--cache-ttl`).
+/// (`BLOOMERY_SCHEMAJUMP`), whether a long prompt yields to the other slots' decode rounds
+/// (`BLOOMERY_PROMPT_YIELD`), and the cache time to live (`--cache-ttl`).
 fn slot_config(l: &Listen<'_>) -> SlotConfig {
     SlotConfig {
         parallel: l.parallel,
         queue_depth: l.queue_depth,
         schema_jump: l.schema_jump,
+        prompt_yield: l.prompt_yield,
         cache_ttl: l.cache_ttl,
         ..SlotConfig::default()
     }
@@ -862,6 +867,7 @@ impl SeatFlags {
                 parallel: slots,
                 queue_depth,
                 schema_jump: levers.schema_jump(),
+                prompt_yield: levers.prompt_yield(),
                 side,
                 script_filter,
                 cache_ttl,
@@ -1785,6 +1791,13 @@ enum Cmd {
     },
     /// The next prompt call's marks ([`Seat::marks`]).
     Marks(Vec<usize>),
+    /// Where the next part, from `at`, of a prompt call of positions `call` told `marks` ends
+    /// ([`Seat::prompt_part`]).
+    Part {
+        call: Range<usize>,
+        at: usize,
+        marks: Vec<usize>,
+    },
     /// The sequence state, as a value.
     Save,
     SaveSize,
@@ -2029,6 +2042,25 @@ pub trait Seat: 'static {
     /// default is `None`: every prompt call runs in one go.
     fn prompt_quantum(&self) -> Option<NonZeroUsize> {
         None
+    }
+    /// The fewest ids of a prompt call the server may run as parts at the seat's own passes
+    /// (`serve::Engine::prompt_passes`), read once at the load. The default is `None`: no call runs
+    /// in parts.
+    fn prompt_passes(&self) -> Option<NonZeroUsize> {
+        None
+    }
+    /// The end of the next part, from `at`, of the prompt call of positions `call`, whose marks are
+    /// `marks` (`serve::Engine::prompt_part`): the seat's next prompt call on the slot is that part,
+    /// run as the passes the one call runs there. Asked before every part, the last one too, of a
+    /// seat that names [`Seat::prompt_passes`]. The default ends no part before the call's end.
+    fn prompt_part(
+        &mut self,
+        call: Range<usize>,
+        at: usize,
+        marks: &[usize],
+    ) -> Result<usize, GateError> {
+        let _ = (at, marks);
+        Ok(call.end)
     }
     /// One pass from `last` (`serve::Engine::advance`): the kept tokens into
     /// `out`, and what the draft proposed and kept. Without a draft, one step.
@@ -2334,6 +2366,8 @@ pub struct SeatEngine {
     media_refusal: Option<String>,
     /// [`Seat::prompt_quantum`], the opened seat's.
     quantum: Option<NonZeroUsize>,
+    /// [`Seat::prompt_passes`], the opened seat's.
+    passes: Option<NonZeroUsize>,
     card: String,
     props: EngineProps,
     cache_ram: u64,
@@ -2401,7 +2435,7 @@ impl SeatEngine {
                     bool,
                     Option<SharedMediaModel>,
                     Option<String>,
-                    Option<NonZeroUsize>,
+                    (Option<NonZeroUsize>, Option<NonZeroUsize>),
                     EngineProps,
                     (bool, bool),
                 ),
@@ -2433,7 +2467,7 @@ impl SeatEngine {
                         g.step_stats() && g.slots() >= 2,
                         g.media_model(),
                         g.media_refusal(),
-                        g.prompt_quantum(),
+                        (g.prompt_quantum(), g.prompt_passes()),
                         g.props(props),
                         (g.gave_back_bytes().is_some(), g.takes_marks()),
                     )))
@@ -2634,7 +2668,7 @@ impl SeatEngine {
                     }
                 }
             })?;
-        let (ctx_max, rows, slots, drafts, (media, refusal), quantum, props, counts, more) =
+        let (ctx_max, rows, slots, drafts, (media, refusal), cuts, props, counts, more) =
             match loaded.recv() {
                 Ok(Ok((c, rows, n, d, ds, sa, st, counts, m, why, q, props, more))) => (
                     c.min(defined),
@@ -2653,6 +2687,7 @@ impl SeatEngine {
                 }
             };
         let (has_giveback, takes_marks) = more;
+        let (quantum, passes) = cuts;
         // The seat counts its rounds and serves several slots: its `slots round` and `slot call`
         // records print from now on.
         if counts {
@@ -2677,6 +2712,7 @@ impl SeatEngine {
             media,
             media_refusal: refusal,
             quantum,
+            passes,
             card,
             props,
             cache_ram,
@@ -3366,6 +3402,21 @@ fn serve_cmd<S: Seat>(
             g.marks(&marks);
             Ok(0)
         }
+        Cmd::Part {
+            call,
+            at: from,
+            marks,
+        } => {
+            let refuse = |e: String| {
+                let (first, end) = (call.start, call.end);
+                format!("the part from {from} of the prompt call {first}..{end}: {e}")
+            };
+            g.prompt_part(call.clone(), from, &marks)
+                .map_err(|e| refuse(e.to_string()))
+                .and_then(|end| {
+                    u32::try_from(end).map_err(|_| refuse(format!("its end {end} passes u32")))
+                })
+        }
         Cmd::Reset => g
             .reset()
             .map(|()| 0)
@@ -3443,6 +3494,27 @@ pub fn call_token(end: CallEnd, next: Option<u32>) -> Result<u32, GateError> {
         (None, true) => {
             Err(format!("a {end:?} prompt call read no token after its last id").into())
         }
+    }
+}
+
+/// Where a prompt call may end a part, for a seat whose body leaves one call's bits and checkpoints
+/// however the call is cut on a grid of positions: [`Seat::prompt_passes`] is [`PartGrid::every`],
+/// [`Seat::prompt_part`] is [`PartGrid::end`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartGrid {
+    /// A cut falls on a multiple of this.
+    pub every: usize,
+    /// The fewest ids on either side of a cut.
+    pub least: usize,
+}
+
+impl PartGrid {
+    /// The end of the part from `at` of a call that ends at `to`: the first position of the grid
+    /// with [`PartGrid::least`] ids of the call or more on either side, else `to`.
+    #[must_use]
+    pub fn end(self, at: usize, to: usize) -> usize {
+        let cut = (at + self.least).next_multiple_of(self.every.max(1));
+        if cut + self.least <= to { cut } else { to }
     }
 }
 
@@ -4297,6 +4369,23 @@ impl Engine for SeatEngine {
     /// The seat's ([`Seat::prompt_quantum`]), read once at the load.
     fn prompt_quantum(&self) -> Option<NonZeroUsize> {
         self.quantum
+    }
+
+    /// The seat's ([`Seat::prompt_passes`]), read once at the load.
+    fn prompt_passes(&self) -> Option<NonZeroUsize> {
+        self.passes
+    }
+
+    /// One command on the engine thread ([`Seat::prompt_part`]).
+    fn prompt_part(
+        &mut self,
+        call: Range<usize>,
+        at: usize,
+        marks: &[usize],
+    ) -> Result<usize, EngineError> {
+        let marks = marks.to_vec();
+        let end = self.link.call(Cmd::Part { call, at, marks })?;
+        Ok(end as usize)
     }
 
     /// One command on the engine thread ([`Seat::prefill_row`]).
@@ -6127,6 +6216,7 @@ mod tests {
                 parallel: 1,
                 queue_depth: None,
                 schema_jump: false,
+                prompt_yield: true,
                 side: None,
                 script_filter: None,
                 cache_ttl: None,
@@ -6201,6 +6291,7 @@ mod tests {
                     parallel: 1,
                     queue_depth: None,
                     schema_jump: false,
+                    prompt_yield: true,
                     side: None,
                     script_filter: None,
                     cache_ttl: flags.cache_ttl(),
@@ -6267,15 +6358,20 @@ mod tests {
 
         use runtime::prompt::CallEnd;
 
-        use super::super::{Cmd, Seat, call_token, serve_cmd};
+        use std::num::NonZeroUsize;
+        use std::ops::Range;
+
+        use super::super::{Cmd, PartGrid, Seat, call_token, serve_cmd};
         use crate::GateError;
 
         /// A seat that records each prompt call's ids and end and each step,
-        /// its logits row filled with the position it stands at.
+        /// its logits row filled with the position it stands at, and cuts a
+        /// call into parts on `grid`.
         struct Ends {
             pos: usize,
             took: Vec<(Vec<u32>, CallEnd)>,
             steps: Vec<u32>,
+            grid: Option<PartGrid>,
         }
 
         impl Seat for Ends {
@@ -6297,6 +6393,20 @@ mod tests {
                 self.steps.push(last);
                 self.pos += 1;
                 Ok(6)
+            }
+            fn prompt_passes(&self) -> Option<NonZeroUsize> {
+                NonZeroUsize::new(self.grid?.every)
+            }
+            fn prompt_part(
+                &mut self,
+                call: Range<usize>,
+                at: usize,
+                _: &[usize],
+            ) -> Result<usize, GateError> {
+                if at < call.start {
+                    return Err("a part that starts before its call".into());
+                }
+                Ok(self.grid.map_or(call.end, |g| g.end(at, call.end)))
             }
             fn logits_into(&self, row: &mut [f32]) -> Result<(), GateError> {
                 row.fill(self.pos as f32);
@@ -6329,6 +6439,7 @@ mod tests {
                 pos: 0,
                 took: Vec::new(),
                 steps: Vec::new(),
+                grid: None,
             };
             let (r, _) = serve_cmd(&mut g, Cmd::Prefill(vec![1, 2]), 4);
             assert_eq!(r.expect("the part"), 0);
@@ -6350,6 +6461,53 @@ mod tests {
             assert_eq!(call_token(CallEnd::Close, Some(9)).expect("read"), 9);
             let e = call_token(CallEnd::Argmax, None).expect_err("a headed call with no token");
             assert!(e.to_string().contains("read no token"), "{e}");
+        }
+
+        /// A part ends where the seat says, and a refusal names the call and
+        /// the part.
+        /// Mutant: `Cmd::Part` answering `call.end` without asking the seat.
+        #[test]
+        fn a_part_ends_where_the_seat_says() {
+            let mut g = Ends {
+                pos: 0,
+                took: Vec::new(),
+                steps: Vec::new(),
+                grid: Some(PartGrid {
+                    every: 100,
+                    least: 10,
+                }),
+            };
+            let part = |at| Cmd::Part {
+                call: 5..230,
+                at,
+                marks: Vec::new(),
+            };
+            for (at, end) in [(5, 100), (100, 200), (200, 230)] {
+                let (r, _) = serve_cmd(&mut g, part(at), 4);
+                assert_eq!(r, Ok(end), "the part from {at}");
+            }
+            let (r, _) = serve_cmd(&mut g, part(4), 4);
+            let e = r.expect_err("a part before its call");
+            assert!(e.contains("part from 4 of the prompt call 5..230"), "{e}");
+            assert!(g.took.is_empty(), "asking runs nothing");
+        }
+
+        /// A cut falls on the grid, with the fewest ids or more on either side
+        /// of it.
+        /// Mutant: `PartGrid::end` without its `least`, on either side.
+        #[test]
+        fn a_grid_cuts_no_short_run() {
+            let g = PartGrid {
+                every: 1024,
+                least: 512,
+            };
+            assert_eq!(g.end(0, 4096), 1024);
+            assert_eq!(g.end(1024, 4096), 2048);
+            assert_eq!(g.end(700, 4096), 2048, "324 ids before the grid's next");
+            assert_eq!(g.end(512, 4096), 1024);
+            assert_eq!(g.end(1024, 2559), 2559, "511 ids after the grid's next");
+            assert_eq!(g.end(1024, 2560), 2048);
+            assert_eq!(g.end(0, 900), 900);
         }
     }
 

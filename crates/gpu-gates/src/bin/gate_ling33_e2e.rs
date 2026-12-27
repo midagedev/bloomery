@@ -24,6 +24,9 @@
 //! - The cached rows on the card, on the host and at the served context ([`rooms_read_alike`]).
 //! - Host experts streamed to the card ([`prompt_walks`]), and whole layers of them for one walk of 16,384 ids
 //!   or shared with the host for a shorter one ([`whole_layers`]).
+//! - A long prompt call run a part at a time is the one call: its rows, its checkpoints and the card's experts
+//!   behind it ([`parts_are_the_call`]). FAIL-first: a part run as a call of its own (`prompt_body::prompt_call`
+//!   without its `part` arm) takes a checkpoint at its end and picks the card's experts there.
 //! - Behind a prompt the card holds the experts its last rows call for ([`reseats`], `BLOOMERY_RESEAT`), which a
 //!   server of this family does unless it is told not to. The same behind a walk that lent the slots is
 //!   `gate_glmloop_e2e`'s: here the card's kernels and the host's part too far for a count to hold.
@@ -54,10 +57,12 @@ mod walk_clauses;
 mod gate {
     use crate::gate_card;
     use crate::walk_clauses::{
-        BulkCase, Held, PromptRead, ShareCase, WalkBody, bulk_prompt, bulk_share, first_parted,
-        from_seed, groups_are_units, reseats, resident, streams, unit_widths, units_of_any_width,
+        BulkCase, Held, PromptRead, ShareCase, WalkBody, arm_bulk, bulk_prompt, bulk_share,
+        first_parted, from_seed, groups_are_units, reseats, resident, streams, unit_widths,
+        units_of_any_width,
     };
     use bloomery_gpu::checkpoint::prompt_marked;
+    use bloomery_gpu::host::bulk_layers::Seats;
     use bloomery_gpu::host::served::TierBody;
     use bloomery_gpu::host::swap::Residency;
     use bloomery_gpu::hybrid::Slot;
@@ -65,6 +70,7 @@ mod gate {
     use bloomery_gpu::routed_block::RouterEntry as _;
     use bloomery_gpu::tier_rooms::TierRooms;
     use bloomery_gpu::{Gpu, GpuError, GpuModel};
+    use bloomery_gpu_deepseek41::prompt_body::{PromptBody, prompt_call, prompt_part};
     use bloomery_gpu_deepseek41::shared_routed::GATED_FROM;
     use bloomery_gpu_gates::generate::stage_pages;
     use bloomery_gpu_gates::prompts::{GreedyRow, compare_forced};
@@ -84,6 +90,7 @@ mod gate {
     use model::placement::{ArenaFloor, PlanLevers, expert_nvme_tier_at, workstation};
     use refset::arch::ling33::fixture::{LONG, MID, MID_C1, MID_K64, SHORT, TF};
     use refset::arch::ling33::set::LingSet;
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
@@ -352,6 +359,12 @@ mod gate {
     const GROUP: usize = 4;
     /// The ids of [`whole_layers`]: one walk of [`WALK_UNITS`].
     const WALK_IDS: usize = WALK_UNITS * T_MAX;
+    /// The ids of [`parts_are_the_call`]: a walk of [`WALK_UNITS`] and the start of another.
+    const PARTED_IDS: usize = 20_000;
+    /// Where a user's message starts in them, inside a walk.
+    const PARTED_TURN: u32 = 9_000;
+    /// The tokens a move of the card's experts behind them pays back within.
+    const PARTED_RESEAT: u32 = 4_096;
     /// The fewest ids it streams whole layers for: over two units, so that the last two of 32 in groups of
     /// three stay the units' own.
     const BULK_LEAST: usize = 1_100;
@@ -386,6 +399,9 @@ mod gate {
         Split,
         /// A sixteenth of each layer on the card: a walk has host experts to stream.
         Few,
+        /// Seven eighths of each layer on the card, whose tail slots hold two layers' experts and more: a
+        /// long walk borrows them.
+        Most,
         /// The first [`PAGED_KEEP`] of each layer on the host, the rest read from the file through the NVMe
         /// tier's arena.
         Paged,
@@ -650,6 +666,7 @@ mod gate {
                 Experts::Host | Experts::Paged => Some(0),
                 Experts::Split => Some(routed.len() as u64 * all / 2),
                 Experts::Few => Some(routed.len() as u64 * all / 16),
+                Experts::Most => Some(routed.len() as u64 * all * 7 / 8),
             },
             kv_host: run.kv_host,
             ..PlanLevers::default()
@@ -668,7 +685,9 @@ mod gate {
         let as_named = match load.experts {
             Experts::Card => on_card.iter().all(|&n| n == all),
             Experts::Host | Experts::Paged => on_card.iter().all(|&n| n == 0),
-            Experts::Split | Experts::Few => on_card.iter().all(|&n| 0 < n && n < all),
+            Experts::Split | Experts::Few | Experts::Most => {
+                on_card.iter().all(|&n| 0 < n && n < all)
+            }
         };
         let as_named =
             as_named && (plan.host.nvme_expert_bytes > 0) == (load.experts == Experts::Paged);
@@ -1424,6 +1443,133 @@ mod gate {
         Ok(streams(&mut m, ids, (GROUP, STREAM_BAND, 0))? && units)
     }
 
+    /// [`bulk_prompt`]'s sizes.
+    fn bulk_case() -> BulkCase {
+        BulkCase {
+            group: WALK_UNITS,
+            least: BULK_LEAST,
+            least_of: |_| BULK_LEAST,
+            past: 2,
+            // Five units are a long walk and a rest under the least; six are two long walks.
+            parts: [(2_300, 1_380), (2_800, 2_800)],
+            part_group: 3,
+            pace: Duration::from_micros(500),
+            band: STREAM_BAND,
+        }
+    }
+
+    /// What a prompt call leaves behind it.
+    struct Left {
+        logits: Vec<f32>,
+        rows: Vec<Held>,
+        points: Vec<u32>,
+        /// The card's experts, by their bytes.
+        card: BTreeMap<(usize, u32), u64>,
+        /// The ids a walk that streams whole layers took.
+        walked: usize,
+        /// Where its parts ended, and how many experts the pick behind each moved to the card, where one was
+        /// made.
+        parts: Vec<(u32, Option<usize>)>,
+    }
+
+    /// A prompt call of [`PARTED_IDS`] ids run a part at a time, each asked for by [`prompt_part`] and told the
+    /// whole call's messages as the seat tells it, leaves what the one call leaves, in walks of
+    /// [`WALK_UNITS`] and of fewer: the last logits, every row, the checkpoints, the ids streamed and the card's
+    /// experts, which are picked once, behind the last part. A second question about one part answers alike.
+    ///
+    /// The walks borrow the card's slots, so each part is a loan of its own, and every slot is read behind the
+    /// last. The pick moves experts there, or the card's would be alike without one.
+    fn parts_are_the_call(path: &Path, ids: &[u32]) -> Result<bool, GateError> {
+        if !tier::run_clause("parts_are_the_call", Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let ids: Vec<u32> = ids.iter().copied().cycle().take(PARTED_IDS).collect();
+        let n = PARTED_IDS as u32;
+        let load = Load {
+            keys: long_context,
+            ..plain("iq3-parts", File::Iq3, Experts::Most, KvSideFmt::Hq4)
+        };
+        let run = Run {
+            host: POPULATED,
+            residency: RESIDENT,
+            group: Some(WALK_UNITS),
+            ctx: 2 * WALK_IDS as u64,
+            ..Run::default()
+        };
+        let mut m = open_as(path, &load, &run)?;
+        // The plan prices the walk; the body still runs units of one, which no whole-layer walk is made of.
+        set_prefill_group(&mut m, WALK_UNITS)?;
+        let word = arm_bulk(&mut m, &bulk_case(), Seats::Lent)?;
+        let (gpu, _, body) = m.body_parts(NAME)?;
+        body.arm_reseat(gpu, Some(PARTED_RESEAT))?;
+        let call = |m: &mut Model, in_parts: bool| -> Result<Left, GateError> {
+            m.reset()?;
+            m.residency_reset()?;
+            m.body_parts(NAME)?.2.take_bulk();
+            let (mut at, mut parts) = (0, Vec::new());
+            while at < n {
+                m.body_parts(NAME)?.2.turns_of(&[PARTED_TURN], (0, n));
+                let end = if in_parts {
+                    let end = prompt_part(m, 0, (0..n, at))?;
+                    if prompt_part(m, 0, (0..n, at))? != end {
+                        return Err(format!("the part from {at} ended at {end}, then not").into());
+                    }
+                    end
+                } else {
+                    n
+                };
+                prompt_call(m, &ids[at as usize..end as usize])?;
+                let picked = m.body_parts(NAME)?.2.parts().units.take_reseat();
+                parts.push((end, picked.map(|did| did.moved)));
+                at = end;
+            }
+            let logits = m.logits()?;
+            let points = m.body(NAME)?.checkpoints().positions();
+            let (gpu, _, body) = m.body_parts(NAME)?;
+            Ok(Left {
+                logits,
+                rows: body.held_rows(gpu, ids.len())?,
+                points,
+                card: body.card_digests(gpu)?,
+                walked: body.take_bulk().unwrap_or_default().ids,
+                parts,
+            })
+        };
+        let mut ok = true;
+        for group in [WALK_UNITS, 2 * GROUP] {
+            set_prefill_group(&mut m, group)?;
+            let (one, got) = (call(&mut m, false)?, call(&mut m, true)?);
+            let parted = first_parted(&got.rows, &one.rows);
+            let logits = bits_equal(&got.logits, &one.logits);
+            let once = got.parts.len() > 1
+                && (got.parts.iter()).all(|&(end, moved)| moved.is_some() == (end == n))
+                && matches!(one.parts[..], [(end, Some(1..))] if end == n)
+                && got.parts.last() == one.parts.last();
+            let pass = parted.is_empty()
+                && logits
+                && once
+                && got.points == one.points
+                && got.points.contains(&PARTED_TURN)
+                && got.card == one.card
+                && got.walked == one.walked
+                && one.walked > 0;
+            println!(
+                "parts_are_the_call {word} ids={n} group={group} parts={:?} (one call {:?}) walked={} (one call {}) \
+                 parted={parted:?} logits={logits} points={:?} (one call {:?}) card={} {}",
+                got.parts,
+                one.parts,
+                got.walked,
+                one.walked,
+                got.points,
+                one.points,
+                got.card == one.card,
+                verdict(pass)
+            );
+            ok &= pass;
+        }
+        Ok(ok)
+    }
+
     /// A long prompt's whole-layer copies in one walk of [`WALK_IDS`] ids ([`bulk_prompt`]), and shorter ones
     /// shared with the host ([`bulk_share`]).
     fn whole_layers(path: &Path, ids: &[u32]) -> Result<bool, GateError> {
@@ -1444,17 +1590,7 @@ mod gate {
             };
             open_as(path, &load, &run)
         };
-        let case = BulkCase {
-            group: WALK_UNITS,
-            least: BULK_LEAST,
-            least_of: |_| BULK_LEAST,
-            past: 2,
-            // Five units are a long walk and a rest under the least; six are two long walks.
-            parts: [(2_300, 1_380), (2_800, 2_800)],
-            part_group: 3,
-            pace: Duration::from_micros(500),
-            band: STREAM_BAND,
-        };
+        let case = bulk_case();
         let share = ShareCase {
             group: WALK_UNITS,
             past: case.past,
@@ -1535,6 +1671,7 @@ mod gate {
         ok &= rooms_read_alike(&files[File::Wide as usize], &long)?;
         ok &= prompt_walks(iq3, &long)?;
         ok &= whole_layers(iq3, &long)?;
+        ok &= parts_are_the_call(iq3, &long)?;
         tier::expect_fixture_oracle(NAME, declared)?;
         println!("{}", tier::tally_line());
         if !ok {

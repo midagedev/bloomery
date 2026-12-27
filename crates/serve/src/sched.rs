@@ -101,6 +101,12 @@ pub struct SlotConfig {
     /// the program fixes fed as one call ([`crate::genloop`]). `false` is the
     /// step arm alone (`BLOOMERY_SCHEMAJUMP=off`).
     pub schema_jump: bool,
+    /// Whether a long prompt that starts beside a slot that is generating or
+    /// reading a long prompt runs as several calls with decode rounds between
+    /// them, where the engine names a cut ([`crate::Engine::prompt_quantum`],
+    /// [`crate::Engine::prompt_passes`]). `false` runs every prompt as one
+    /// call (`BLOOMERY_PROMPT_YIELD=off`).
+    pub prompt_yield: bool,
     /// `--cache-ttl`: how long cached state may idle before it is dropped,
     /// both a prompt-cache entry and the sequence a free slot holds; `None`
     /// (and a zero duration) never drops one for its age, as before the
@@ -115,6 +121,7 @@ impl Default for SlotConfig {
             queue_depth: None,
             picker: Box::new(FifoPicker),
             schema_jump: true,
+            prompt_yield: true,
             cache_ttl: None,
         }
     }
