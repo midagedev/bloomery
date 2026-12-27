@@ -1203,6 +1203,7 @@ pub fn check<S: Tiered>(
 /// Loads the model, and the embedding model `side` names beside it, and serves until the listener
 /// or the engine fails; `Ok` carries why the server ended.
 pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateError> {
+    bloomery_gpu_gates::start::stage("read");
     S::register(args);
     let (a, levers) = check::<S>(args, true)?.run();
     model::ops::set_host_lanes(levers.host_lanes());
@@ -1302,6 +1303,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     };
     // A block draft's bytes, from its own file's header: every machine below sets them aside.
     let mut block = S::block_draft(&mut flags, &split, &inputs)?;
+    bloomery_gpu_gates::start::stage("plan");
     // The common unset rule, once, on one census reading.
     let census = gpu_census::census()?;
     let chosen = if S::TIER_RULE.tiers == 0 {
@@ -1341,12 +1343,21 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     // The side model's seat before the plan, which holds its bytes when it sits on the stage card.
     let side_seat = side.as_ref().map(|s| s.seat(place)).transpose()?;
     let embedding = side_seat.as_ref().and_then(|s| s.reserve);
+    // The stage card's first open (`Gpu::hold_card`), a stage of its own: a build whose kernels the
+    // driver has not compiled for this card yet compiles them here, for tens of seconds, once.
+    bloomery_gpu_gates::start::stage("card");
+    if !a.plan_only {
+        let stage = place.card_specs()?[0];
+        bloomery_gpu::Gpu::hold_card(stage.name, stage.device)?;
+    }
     // The lane's rate, taken before the plan reads the room (`lane_of`).
+    bloomery_gpu_gates::start::stage("lane");
     let lane = if a.plan_only {
         None
     } else {
         Some(lane_at(place)?)
     };
+    bloomery_gpu_gates::start::stage("plan");
     let tier_batch = S::tier_batch(place, &inputs)?;
     let mut machine = S::machine(
         place,
@@ -1470,11 +1481,14 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         _ => None,
     };
     let early_vocab = if image_file.is_some() {
+        bloomery_gpu_gates::start::stage("tokenizer");
         let tokenizer = match tokenizer.take() {
             Some(tokenizer) => tokenizer,
             None => Tokenizer::from_gguf(&path)?,
         };
-        Some(vocab_of::<S>(tokenizer, &chat, unread.clone())?)
+        let vocab = vocab_of::<S>(tokenizer, &chat, unread.clone())?;
+        bloomery_gpu_gates::start::stage("plan");
+        Some(vocab)
     } else {
         None
     };
@@ -1919,6 +1933,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             None
         }
     };
+    bloomery_gpu_gates::start::stage("tokenizer");
     let vocab = match early_vocab {
         Some(vocab) => vocab,
         None => {
@@ -1953,6 +1968,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         flags,
         giveback,
     };
+    bloomery_gpu_gates::start::stage("open");
     let engine = SeatEngine::spawn(
         move || S::open(open),
         slot_ctx,
@@ -1961,6 +1977,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         props,
         cache_ram,
     )?;
+    bloomery_gpu_gates::start::stage("bind");
     let side = side_seat::Side::start(side.zip(side_seat))?;
     let server = a.bind(engine, chat, &path, slots, &levers, side)?;
     let server = match think {

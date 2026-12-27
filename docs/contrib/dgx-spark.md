@@ -888,14 +888,17 @@ What `crates/gpu/src/host/mod.rs` and `tier.rs` need to cross a node:
    (given, MemAvailable, cgroup path or virtual-memory statistics) and its arena override.
    The load (`Place::on`) and the gate read it with one function (`node_cards`) and plan (b′) with node 1's card as
    the tier card (`spec_of_device` of the row node 1 sent) before anything loads. Node 1 refuses an open whose rows are
-   not the tier's set, then loads the rows of node 0's plan from its own copy of the file, each tensor checked against
-   node 0's description and each row's bytes against their sha256 in node 0's file (both nodes hash the tier's rows, not
-   the whole file).
+   not the tier's set, or whose tensors are not node 0's by their description, before it opens its card; then it loads
+   the rows of node 0's plan from its own copy of the file and answers with each row's sha256. Node 0 hashes the same
+   rows of its own file while node 1 loads and refuses the tier by the row's name when one differs (both nodes hash the
+   tier's rows, not the whole file). Node 0's load ends there; its close carries the reason, which node 1 prints before
+   it drops the tier and serves the next connection.
    **A node needs no copy of the model file.** A `tier_server` started with no `-m` and no `BLOOMERY_REF_MODEL` says so in
    its census, and node 0 streams the tier's rows to it at open (`crates/gpu/src/host/node/load.rs`; one rule, no flag).
    The open carries node 0's shard headers, their digest and each row's scales; node 1 builds the split from the headers
    alone, checks the open against it as it would against its own file, opens the card and answers with its staging.
-   Node 0 reads each row from its file's mapping (read ahead, and released once copied under `BLOOMERY_CARD_DONTNEED`)
+   Node 0 reads each row from its file's mapping (read ahead, and released once copied where the load's `card_pages` line
+   says dropped)
    and sends it: with `BLOOMERY_TIER_LINK=rdma` by RDMA writes into one of two slots of node 1's pinned host memory
    registered with `ibv_reg_mr`, while node 1 uploads the slot before it to the card (the Spark has no GPUDirect
    RDMA, so the slot is the staging); over any other link as load frames on the control channel. Each row ends with the

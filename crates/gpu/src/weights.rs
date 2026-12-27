@@ -572,10 +572,12 @@ impl Weights {
         card: usize,
         card_dontneed: bool,
     ) -> Result<Weights, GpuError> {
-        Weights::load_placed_rooms(stream, split, plan, card, card_dontneed, None)
+        let release = card_dontneed.then(|| PageDrop::new(split));
+        Weights::load_placed_rooms(stream, split, plan, card, release, None)
     }
 
-    /// [`Weights::load_placed`] with the stacks `rooms` names held as rooms
+    /// [`Weights::load_placed`] with `release` in place of its own (`None` keeps
+    /// every page), and the stacks `rooms` names held as rooms
     /// ([`StackRoom`]): each reserved whole with every page backed, so with
     /// nothing released its address, length and bytes are a plain buffer's.
     /// `None`: every stack a plain buffer.
@@ -584,16 +586,16 @@ impl Weights {
         split: &Split,
         plan: &Plan<'_>,
         card: usize,
-        card_dontneed: bool,
+        mut release: Option<PageDrop<'_>>,
         rooms: Option<&StackRooms>,
     ) -> Result<Weights, GpuError> {
-        let mut release = card_dontneed.then(|| PageDrop::new(split));
         load_segments(
             stream,
             split,
             (plan.model, &plan.rows, card),
             release.as_mut(),
             rooms,
+            None,
         )
     }
 
@@ -615,23 +617,33 @@ impl Weights {
         rows: &[Row],
         card: usize,
     ) -> Result<Weights, GpuError> {
-        load_segments(stream, split, (model, rows, card), None, None)
+        load_segments(stream, split, (model, rows, card), None, None, None)
     }
 
     /// [`Weights::load_rows`] for a process that reads those rows from `split`
     /// no more (a tier node's open, [`crate::host::node`]): each uploaded
     /// segment's whole file pages leave the page cache as soon as its bytes are
     /// staged ([`PageDrop`]), as [`Weights::load_placed`] releases them with
-    /// `card_dontneed`.
-    pub fn load_rows_released(
+    /// `card_dontneed`. `beside` takes each segment's file bytes, a slice a span, on a thread
+    /// beside its upload and before that release, one segment at a time in the rows' order: a
+    /// second reader of the bytes the upload reads costs the drive nothing.
+    pub(crate) fn load_rows_released(
         stream: &CudaStream,
         split: &Split,
         model: &ModelTensors,
         rows: &[Row],
         card: usize,
+        beside: &Beside<'_>,
     ) -> Result<Weights, GpuError> {
         let mut release = PageDrop::new(split);
-        load_segments(stream, split, (model, rows, card), Some(&mut release), None)
+        load_segments(
+            stream,
+            split,
+            (model, rows, card),
+            Some(&mut release),
+            None,
+            Some(beside),
+        )
     }
 
     /// Upload every tensor of `split` whose name `keep` accepts, each from
@@ -1957,10 +1969,15 @@ fn roomed_half(
     Ok((DevWeight::KQuant { ty, w: held, k }, Some(room)))
 }
 
+/// A reader of one card segment's file bytes, a slice a span, beside its upload
+/// ([`Weights::load_rows_released`]).
+pub(crate) type Beside<'r> = dyn Fn(&[&[u8]]) + Sync + 'r;
+
 /// [`Weights::load_rows`] of `at` (the model's tensors, the placement rows
 /// and the card), releasing each uploaded segment's file pages
 /// through `release` when there is one, each as soon as its bytes are
-/// staged, and holding the stacks `rooms` names as rooms. One staging ring
+/// staged and `beside`, when there is one, has read them, and holding the
+/// stacks `rooms` names as rooms. One staging ring
 /// carries the whole load's copies and one
 /// synchronize ends them. The file pages of the segments after the one
 /// being staged are read ahead of it ([`read_ahead`]), so the drive works
@@ -1971,6 +1988,7 @@ fn load_segments(
     at: (&ModelTensors, &[Row], usize),
     mut release: Option<&mut PageDrop<'_>>,
     rooms: Option<&StackRooms>,
+    beside: Option<&Beside<'_>>,
 ) -> Result<Weights, GpuError> {
     let (model, rows, card) = at;
     stream.context().bind_to_thread()?;
@@ -2014,8 +2032,29 @@ fn load_segments(
         |ahead| {
             for (i, &(t, seg)) in steps.iter().enumerate() {
                 ahead.begin(i).map_err(|e| GpuError::plan(PLACED, e))?;
-                let (dw, room, release_ranges) =
-                    upload_segment(&mut ring, stream, split, model.experts, t, seg, rooms)?;
+                let mut upload =
+                    || upload_segment(&mut ring, stream, split, model.experts, t, seg, rooms);
+                let (dw, room, release_ranges) = match beside {
+                    None => upload()?,
+                    Some(read) => {
+                        let file = SegmentFile::of(split, model.experts, t, seg)?;
+                        std::thread::scope(|s| {
+                            // The reader and what it spawns float off a load pinned to one cpu,
+                            // which the upload keeps busy.
+                            let reading = s.spawn(|| {
+                                threads::helper::float_caller()
+                                    .map_err(|e| GpuError::plan(PLACED, e))?;
+                                read(&file.bytes);
+                                Ok::<(), GpuError>(())
+                            });
+                            let uploaded = upload()?;
+                            match reading.join() {
+                                Ok(read) => read.map(|()| uploaded),
+                                Err(panic) => std::panic::resume_unwind(panic),
+                            }
+                        })?
+                    }
+                };
                 if weights.by_name.contains_key(&t.name) {
                     if room.is_some() {
                         dw.dissolve_view();
@@ -2067,6 +2106,23 @@ pub(crate) fn segment_ranges(
         file.gguf.data_base() + file.info.offset,
         &file.spans,
     ))
+}
+
+/// The file bytes of every segment `plan` puts on card `card` ([`segment_ranges`]), in the order
+/// [`Weights::load_placed`] reads them.
+pub(crate) fn card_ranges(split: &Split, plan: &Plan<'_>, card: usize) -> Result<Ranges, GpuError> {
+    let mut out = Ranges::new();
+    for row in &plan.rows {
+        let t = plan.model.tensors.get(row.tensor).ok_or_else(|| {
+            GpuError::shape(PLACED, format!("placement row names tensor {}", row.tensor))
+        })?;
+        for seg in &row.segments {
+            if seg.device == Device::Card(card) {
+                out.extend(segment_ranges(split, plan.model.experts, t, seg)?);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// `spans`' bytes as file offsets of shard `shard`, the tensor's first byte

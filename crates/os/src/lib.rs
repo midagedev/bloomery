@@ -42,7 +42,7 @@ mod stop;
 mod tty;
 
 pub use clock::{LocalTime, local_time};
-pub use drive::Drive;
+pub use drive::{Drive, SeekingDisk};
 pub use home::{HOME_VAR, home_dir};
 pub use names::thread_names;
 pub use net::{Peer, peer, reset_on_close, try_clone};

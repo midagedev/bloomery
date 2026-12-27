@@ -1991,6 +1991,7 @@ fn window_rows(mtp: bool, lookup: bool) -> Option<usize> {
 /// Loads the model, and the embedding model `side` names beside it, and serves until the listener
 /// or the engine fails; `Ok` carries why the server ended.
 pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateError> {
+    bloomery_gpu_gates::start::stage("plan");
     record::at_main_with_flags(
         "bloomery-serve-qwen38",
         record::BLOOMERY_SERVE_QWEN38,
@@ -2055,6 +2056,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         let split = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
         (split, None, None, None)
     };
+    bloomery_gpu_gates::start::stage("card");
     // The stage card's first open is made before the room is read
     // (`Gpu::open_card`: its context and the bundle), so the plans' room has
     // lost its host bytes as the load's check after its open has; plan
@@ -2064,11 +2066,13 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // The lane's rate, taken before the plan reads the room (`lane_of`).
     // `--plan` probes no lane. The hold above stays first, for a load and
     // for `--plan`.
+    bloomery_gpu_gates::start::stage("lane");
     let lane = if a.plan_only {
         None
     } else {
         Some(lane_of(stage)?)
     };
+    bloomery_gpu_gates::start::stage("plan");
     let mut inputs = PlanInputs::describe(&split)?;
     // The cache format, before any plan: every plan the seat asks counts its bytes.
     let kv_cache = KvChoice::choose_pair(
@@ -2201,10 +2205,12 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     let width = WidthMode::of(levers.mtp_width())?;
     let experts = experts38(&levers)?;
     let plan_levers = PlanLevers::from_levers_with(&levers, kv_default)?;
+    bloomery_gpu_gates::start::stage("tokenizer");
     let tok = match folder_tok {
         Some(tok) => tok,
         None => Tokenizer::from_gguf(&path)?,
     };
+    bloomery_gpu_gates::start::stage("plan");
     // `--mmproj`'s encoder file, held against the text model and the vocabulary before anything
     // is planned. The `--hf` repo's projector is taken only where the load can serve images and
     // keep what it runs without them: the draft rule's first word is off and the prompt is not
@@ -2228,7 +2234,9 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         a.template_file.path(),
         "qwen3.8",
     )?;
+    bloomery_gpu_gates::start::stage("tokenizer");
     let vocab = Arc::new(Vocab::new(tok)?.with_chat_template(&template)?);
+    bloomery_gpu_gates::start::stage("plan");
 
     // The plan record, and `/props` from the same plan the load runs by:
     // under the draft `plan_mtp_with`'s, its draft's card bytes (granules,
@@ -2852,6 +2860,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         kv_spill,
         giveback,
     };
+    bloomery_gpu_gates::start::stage("open");
     let engine = SeatEngine::spawn(
         move || Q38::open(open),
         ctx,
@@ -2860,6 +2869,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         props,
         cache.ram,
     )?;
+    bloomery_gpu_gates::start::stage("bind");
     let side = side_seat::Side::start(side.zip(side_seat))?;
 
     // The seat's resident slots are the server's, one sequence each: the
@@ -3511,6 +3521,7 @@ impl Q38 {
                     .eprint();
             }
         }
+        bloomery_gpu_gates::start::stage("autotune");
         let autotune = autotune_picks(&m, a.autotune)?;
         m.set_narrow(a.dense_bf16)?;
         eprintln!(
@@ -3518,6 +3529,7 @@ impl Q38 {
             if a.dense_bf16 { "bf16" } else { "f32" },
             m.body(WHAT)?.prompt_tiles()
         );
+        bloomery_gpu_gates::start::stage("capture");
         let counts = m.body(WHAT)?.step_launches();
         let nodes = m.capture_step()?;
         eprintln!("{}", step_census(nodes, counts, &m.step_graph_nodes()?)?);
@@ -3536,6 +3548,7 @@ impl Q38 {
         // step and verify chains stay with it, each parked slot capturing on
         // its first use, or below with the rounds. Each phase past the card's
         // reading prints the card bytes it made (`bytes=`).
+        bloomery_gpu_gates::start::stage("slots");
         let ((), bytes) = s.made_by(|s| s.add_slots(a.slots))?;
         eprintln!("slots add slots={} bytes={bytes}", a.slots);
         if let Some(t) = a.trace {
@@ -3545,6 +3558,7 @@ impl Q38 {
                 .hybrid_mut()
                 .attach_route_trace(t)?;
         }
+        bloomery_gpu_gates::start::stage("drafts");
         // One draft a resident slot ([`SlotDrafts`]): every busy slot's
         // draft reachable in one round with no select between.
         struct Captures;
@@ -3618,6 +3632,7 @@ impl Q38 {
                 Some(served)
             }
         };
+        bloomery_gpu_gates::start::stage("rounds");
         // The rounds of several slots, decided once (`SeatArgs::pass`): one
         // pass of the busy rows where the body runs one, the drafted rounds
         // on a drafted load and the plain rounds on a plain one.
@@ -3643,6 +3658,7 @@ impl Q38 {
                 a.place.name()
             );
         }
+        bloomery_gpu_gates::start::stage("vision");
         // The tower after the model's captures and slots, as the qwen3 seat opens its encoder: its
         // bytes are the plan's reserve, so it comes before the expert stream below.
         #[cfg(feature = "vision")]
@@ -3664,15 +3680,18 @@ impl Q38 {
                 kv_spill38(&spill, (u64::try_from(free)?, u64::try_from(draft)?)).eprint();
             }
         }
+        bloomery_gpu_gates::start::stage("stream");
         // The expert stream last: a started ring takes the card's free bytes
         // past its keep, so every card buffer the open makes comes before it.
         let (gpu, _, body) = s.model_mut().body_parts(WHAT)?;
         let line = xstream_rule(gpu, body, a.xstream, a.place.stage38(), a.residency)?;
         eprintln!("{line}");
+        bloomery_gpu_gates::start::stage("cache");
         let lane = match a.cache_ram {
             0 => None,
             ram => Some(s.model_mut().seq_lane(ram)?),
         };
+        bloomery_gpu_gates::start::stage("warm");
         let mut q = Q38 {
             s,
             drafts,

@@ -16,8 +16,12 @@
 //! the tier on the device it names ([`node_cards`]). The open
 //! carries the tier's rows of node 0's plan ([`NodeOpen`]); the server loads
 //! them from its own copy of the model file, which must match the tier's
-//! set, each row's tensor and the sha256 of its header and bytes, and builds the
-//! family's tier computation over them ([`NodeFamily`]). A server with no
+//! set, each row's tensor and the file's headers, and builds the
+//! family's tier computation over them ([`NodeFamily`]). Its reply carries the
+//! digest of each row's bytes, and node 0 holds them to its own file's before
+//! the tier is one ([`digest`]). An open node 0 refuses then ends its own load,
+//! and its close tells the server why, which frees the tier, prints the reason and
+//! accepts the next connection. A server with no
 //! model file says so in its census, and node 0 streams it the rows from its
 //! own file ([`load`]).
 //!
@@ -55,20 +59,20 @@
 //! is unread.
 
 pub mod block;
+mod digest;
 pub mod load;
 pub mod wire;
 
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU64;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gguf::Split;
-use gguf::digest::sha256_hex_of;
 use model::ops::DEFER_MAX_COLS;
 use model::placement::devices::{DeviceId, DeviceInfo, spec_of_device};
-use model::placement::host_lock::PageDrop;
 use model::placement::workstation::{self, ArenaGrant, CardSpec, HostRead};
 use model::placement::{
     Device, ExpertList, Format, ModelTensor, ModelTensors, Plan, Role, Row, Segment,
@@ -87,7 +91,7 @@ use crate::fault::{FAULT_NONE, Fault};
 use crate::model::CardBytes;
 use crate::tensor::TIER_ACT_MAX_COLS;
 use crate::upload::bytes_of;
-use crate::weights::{SegmentFile, Weights, segment_ranges};
+use crate::weights::Weights;
 use crate::words::WordOps;
 use crate::{Gpu, GpuError, Q8Act};
 use block::{BlockRequest, NodeBlock};
@@ -318,9 +322,12 @@ pub fn node_cards(addrs: &[SocketAddr]) -> Result<Vec<(NodeCensus, CardSpec)>, G
 /// One tier segment of node 0's plan as the open carries it: the tensor it
 /// is a piece of, by name and by what node 0's file holds (its shard, type,
 /// dims and file bytes, which the node's file must match), the segment's
-/// card format, experts and resident bytes, and the sha256 of the header
-/// identity and segment bytes in node 0's file ([`segment_sha256`]), which
-/// the node's file must match.
+/// card format, experts and resident bytes, and the sha256 of the headers of
+/// node 0's file (`model::fixture::header_sha256`), which the node's file must
+/// match before its card opens. `sha256` is the digest of the segment's bytes in
+/// node 0's file ([`digest`]) where a caller made it, and stays in this process:
+/// the open does not carry it, and its reply's digests are held to it. A tier of
+/// this process reads the plan's own file and has neither.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeRow {
     pub name: String,
@@ -331,43 +338,27 @@ pub struct NodeRow {
     pub format: String,
     pub experts: Option<Vec<u32>>,
     pub resident_bytes: u64,
+    pub header: String,
     pub sha256: String,
 }
 
-/// The sha256 of the header identity followed by the bytes segment `seg`
-/// of `t`, a stack of `experts` when it is one, holds in `file`: its spans'
-/// bytes in slot order, the bytes its upload reads ([`SegmentFile::of`]).
-fn segment_sha256(
-    file: &Split,
-    experts: u64,
-    t: &ModelTensor,
-    seg: &Segment,
-) -> Result<String, GpuError> {
-    let f = SegmentFile::of(file, experts, t, seg)?;
-    let header = model::fixture::header_sha256(file);
-    Ok(sha256_hex_of(
-        std::iter::once(header.as_bytes()).chain(f.bytes),
-    ))
-}
-
-/// [`segment_sha256`] of a row node 0 sends, each whole page of the segment's
-/// spans then released through `pages` when given ([`NodeOpen::rows_of`]).
-fn released_sha256(
-    file: &Split,
-    experts: u64,
-    t: &ModelTensor,
-    seg: &Segment,
-    pages: Option<&mut PageDrop<'_>>,
-) -> Result<String, GpuError> {
-    let sha256 = segment_sha256(file, experts, t, seg)?;
-    if let Some(pages) = pages {
-        for (shard, at) in segment_ranges(file, experts, t, seg)? {
-            pages
-                .release(shard, at)
-                .map_err(|e| GpuError::plan(WHAT, e))?;
-        }
+/// The segments `plan` puts on card `card`, each with its tensor, in the plan's order.
+fn card_segments<'p>(
+    plan: &'p Plan<'_>,
+    card: usize,
+) -> Result<Vec<(&'p ModelTensor, &'p Segment)>, GpuError> {
+    let mut out = Vec::new();
+    for row in &plan.rows {
+        let t = plan.model.tensors.get(row.tensor).ok_or_else(|| {
+            GpuError::shape(WHAT, format!("a plan row names tensor {}", row.tensor))
+        })?;
+        let on_card = row
+            .segments
+            .iter()
+            .filter(|s| s.device == Device::Card(card));
+        out.extend(on_card.map(|s| (t, s)));
     }
-    Ok(sha256)
+    Ok(out)
 }
 
 /// What a tier node opens its tier from ([`TierNode::open`]): the family
@@ -489,6 +480,13 @@ impl NodeOpen {
     /// a checkpoint folder's part source, which loads the tier's segments as it loads the stage
     /// card's. A part source's tier runs in this process: a node reads its own model file, and a
     /// paged tier its file's runs, so either is refused by name for one.
+    ///
+    /// A node that reads its own file is held to this one's bytes: this process hashes the tier's
+    /// rows while the node loads them, as it reads a node's rows no more after ([`digest`]).
+    ///
+    /// The file pages of the rows this process reads, for its own card, for the hash or for a node it
+    /// feeds, follow the answer `stage`'s load gave for all its cards ([`Gpu::drops_card_pages`]);
+    /// `card_dontneed` is the word for a `stage` no placed load opened.
     pub fn open_tier_from(
         mut self,
         stage: &Gpu,
@@ -498,6 +496,7 @@ impl NodeOpen {
         family: &NodeFamily,
         card_dontneed: bool,
     ) -> Result<TierCard, GpuError> {
+        let release = stage.drops_card_pages(card_dontneed);
         let parts = match bytes {
             CardBytes::File => None,
             CardBytes::Parts(load) => Some(*load),
@@ -521,10 +520,10 @@ impl NodeOpen {
         }
         let card = if let Some(addr) = node {
             let tier = if census.file {
-                if self.rows.iter().any(|r| r.sha256.is_empty()) {
-                    self.rows = NodeOpen::rows_of(plan, file, self.card, card_dontneed)?;
-                }
-                TierNode::open(addr, &self)?
+                let rows = card_segments(plan, self.card)?;
+                TierNode::open_beside(addr, &self, |stop| {
+                    digest::of_rows(file, plan.model.experts, &rows, release, stop)
+                })?
             } else {
                 let wire =
                     match bloomery_levers::tier_link().map_err(|e| GpuError::plan(WHAT, e))? {
@@ -534,7 +533,7 @@ impl NodeOpen {
                 let feed = load::Feed {
                     file,
                     model: plan.model,
-                    release: card_dontneed,
+                    release,
                     wire,
                 };
                 TierNode::open_fed(addr, &self, &feed)?
@@ -547,16 +546,13 @@ impl NodeOpen {
                 self.load_host(&gpu, file, &tensors, family)?
             } else {
                 let w = match parts {
-                    None => {
-                        Weights::load_placed(gpu.stream(), file, plan, self.card, card_dontneed)?
-                    }
+                    None => Weights::load_placed(gpu.stream(), file, plan, self.card, release)?,
                     Some(load) => {
                         let available = workstation::host_available_for_load()
                             .map_err(|e| GpuError::plan(WHAT, e))?
                             .0;
                         let room = load.host_bytes(plan, self.card, available)?;
-                        load.load(gpu.stream(), plan, self.card, card_dontneed, room)?
-                            .0
+                        load.load(gpu.stream(), plan, self.card, release, room)?.0
                     }
                 };
                 let experts = (family.experts)(&gpu, file, &tensors, &w, &self)?;
@@ -657,28 +653,30 @@ impl NodeOpen {
     }
 
     /// The segments `plan` puts on its card `card`, each with its tensor's
-    /// name and file identity and the sha256 of its header and bytes in `file`, the
-    /// model file the plan was made from. With `release` (a tier on a node, in a load
-    /// that drops its card segments' pages, `BLOOMERY_CARD_DONTNEED`), each segment's
+    /// name and file identity, the digest of the headers and the digest of its
+    /// bytes in `file`, the model file the plan was made from: what
+    /// [`TierNode::open`] holds a node to. With `release` each segment's
     /// whole pages leave this process's mappings and the page cache once hashed
-    /// ([`PageDrop`]): this process reads a node's rows no more, so the digest holds
-    /// one segment in the page cache, as the card upload does, and does not evict the
-    /// host set the load populated before it.
+    /// ([`digest::of_rows`]).
     pub fn rows_of(
         plan: &Plan<'_>,
         file: &Split,
         card: usize,
         release: bool,
     ) -> Result<Vec<NodeRow>, GpuError> {
-        let mut pages = release.then(|| PageDrop::new(file));
-        Self::rows_by(plan, card, |t, s| {
-            released_sha256(file, plan.model.experts, t, s, pages.as_mut())
-        })
+        let mut rows = Self::rows_by(plan, card, &model::fixture::header_sha256(file))?;
+        let segments = card_segments(plan, card)?;
+        let go = AtomicBool::new(false);
+        let digests = digest::of_rows(file, plan.model.experts, &segments, release, &go)?;
+        for (row, sha256) in rows.iter_mut().zip(digests.into_iter().flatten()) {
+            row.sha256 = sha256;
+        }
+        Ok(rows)
     }
 
-    /// [`NodeOpen::rows_of`] of the tier `t` opens, kept in the page cache for a tier card
-    /// of this process, whose upload reads them next. A tier on a node takes its rows
-    /// unhashed ([`NodeOpen::rows_unhashed`]): its open hashes them once the node's census
+    /// The rows of the tier `t` opens, their bytes unread. A tier card of this process
+    /// loads from `file` itself, so nothing is there to hold to it. A tier on a node takes
+    /// the digest of `file`'s headers; its open hashes the bytes once the node's census
     /// says whether it reads its own file ([`NodeOpen::open_tier_from`]), and a node with
     /// none is fed them from this file, hashed as they are read ([`load`]), so no row of
     /// the node's is read here twice.
@@ -688,49 +686,36 @@ impl NodeOpen {
         t: &TierOpen,
     ) -> Result<Vec<NodeRow>, GpuError> {
         if t.node.is_some() {
-            return Self::rows_unhashed(plan, t.card);
+            return Self::rows_by(plan, t.card, &model::fixture::header_sha256(file));
         }
-        Self::rows_of(plan, file, t.card, false)
+        Self::rows_unhashed(plan, t.card)
     }
 
-    /// [`NodeOpen::rows_of`] for a tier whose segments a part source loads
-    /// ([`NodeOpen::open_tier_from`]): no digest, which only a node that
-    /// reads its own file checks, and a part source's tier runs in this
-    /// process.
+    /// The rows of a tier that runs in this process: no digest, which only a
+    /// node that reads its own file is held to.
     pub fn rows_unhashed(plan: &Plan<'_>, card: usize) -> Result<Vec<NodeRow>, GpuError> {
-        Self::rows_by(plan, card, |_, _| Ok(String::new()))
+        Self::rows_by(plan, card, "")
     }
 
-    /// The segments `plan` puts on card `card`, each row's digest `digest`'s.
-    fn rows_by(
-        plan: &Plan<'_>,
-        card: usize,
-        mut digest: impl FnMut(&ModelTensor, &Segment) -> Result<String, GpuError>,
-    ) -> Result<Vec<NodeRow>, GpuError> {
-        let mut rows = Vec::new();
-        for row in &plan.rows {
-            let t = plan.model.tensors.get(row.tensor).ok_or_else(|| {
-                GpuError::shape(WHAT, format!("a plan row names tensor {}", row.tensor))
-            })?;
-            for s in row
-                .segments
-                .iter()
-                .filter(|s| s.device == Device::Card(card))
-            {
-                rows.push(NodeRow {
-                    name: t.name.clone(),
-                    shard: t.shard,
-                    ty: t.ty.to_string(),
-                    dims: t.dims.clone(),
-                    file_bytes: t.file_bytes,
-                    format: s.format.to_string(),
-                    experts: s.experts.as_ref().map(|e| e.ids().to_vec()),
-                    resident_bytes: s.resident_bytes,
-                    sha256: digest(t, s)?,
-                });
-            }
-        }
-        Ok(rows)
+    /// The segments `plan` puts on card `card`, each row's headers' digest
+    /// `header` and its bytes' none.
+    fn rows_by(plan: &Plan<'_>, card: usize, header: &str) -> Result<Vec<NodeRow>, GpuError> {
+        let rows = card_segments(plan, card)?;
+        Ok(rows
+            .into_iter()
+            .map(|(t, s)| NodeRow {
+                name: t.name.clone(),
+                shard: t.shard,
+                ty: t.ty.to_string(),
+                dims: t.dims.clone(),
+                file_bytes: t.file_bytes,
+                format: s.format.to_string(),
+                experts: s.experts.as_ref().map(|e| e.ids().to_vec()),
+                resident_bytes: s.resident_bytes,
+                header: header.to_owned(),
+                sha256: String::new(),
+            })
+            .collect())
     }
 
     /// The open's segments as placement rows over `model`, the node's own
@@ -880,7 +865,7 @@ impl NodeOpen {
                 Some(ids) => o.u8(1).u32s(ids),
                 None => o.u8(0),
             };
-            o.u64(r.resident_bytes).str(&r.sha256);
+            o.u64(r.resident_bytes).str(&r.header);
         }
         let layers = self.set.layers();
         o.len(layers.start).len(layers.end).len(self.set.n_expert());
@@ -963,7 +948,8 @@ impl NodeOpen {
                 format,
                 experts,
                 resident_bytes: i.u64("resident bytes")?,
-                sha256: i.str("sha256")?,
+                header: i.str("header digest")?,
+                sha256: String::new(),
             });
         }
         let (start, end, n_expert) = (
@@ -1300,13 +1286,69 @@ impl TierNode {
     }
 
     /// The tier `open` names, opened on the node at `addr`: its device must
-    /// be one the node sends in its census on this connection. The node's
+    /// be one the node sends in its census on this connection, and the node's
+    /// file must hold the bytes `open`'s rows were hashed from
+    /// ([`NodeOpen::rows_of`]). The node's
     /// load is waited for under [`open_bound`]. Load-time only.
     pub fn open(addr: SocketAddr, open: &NodeOpen) -> Result<TierNode, GpuError> {
+        TierNode::open_beside(addr, open, |_| {
+            Ok(Some(open.rows.iter().map(|r| r.sha256.clone()).collect()))
+        })
+    }
+
+    /// [`TierNode::open`] held to the digests `ours` makes of the rows' bytes in this process's
+    /// file, on a thread beside the node's load: both ends read and hash at once. `ours` is told to
+    /// stop when the node refuses the open. A node whose digests differ is refused by the row's name
+    /// ([`digest::same_rows`]), and so is one whose rows this process could not hash: the error ends
+    /// this load, and the node is told it ([`TierNode::refuse`]), so it serves no request of a changed
+    /// copy and goes on to the next connection. One line says what the two took.
+    fn open_beside(
+        addr: SocketAddr,
+        open: &NodeOpen,
+        ours: impl FnOnce(&AtomicBool) -> Result<Option<Vec<String>>, GpuError> + Send,
+    ) -> Result<TierNode, GpuError> {
         let mut node = TierNode::connected(addr, open)?;
         open.write(node.req.clear())?;
-        node.call(Tag::Open, open_bound(open)?, "open")?;
-        node.read_open_reply()?;
+        let bound = open_bound(open)?;
+        let stop = AtomicBool::new(false);
+        let t = Instant::now();
+        let (loaded, load, hashed) = std::thread::scope(|s| {
+            let hashing = s.spawn(|| {
+                // The hash's threads float off the caller's cpu mask, as a binary pins its load
+                // thread to one cpu.
+                threads::helper::float_caller().map_err(|e| GpuError::plan(WHAT, e))?;
+                let t = Instant::now();
+                Ok::<_, GpuError>((ours(&stop)?, t.elapsed()))
+            });
+            let loaded = node.call(Tag::Open, bound, "open");
+            let load = t.elapsed();
+            if loaded.is_err() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            (loaded, load, hashing.join())
+        });
+        loaded?;
+        let theirs = node.read_open_reply()?;
+        let held = hashed
+            .unwrap_or_else(|_| Err(GpuError::plan(WHAT, "the open's hash thread panicked")))
+            .and_then(|(ours, hash)| {
+                digest::same_rows(&open.rows, &ours.unwrap_or_default(), &theirs)?;
+                Ok(hash)
+            });
+        let hash = match held {
+            Ok(hash) => hash,
+            Err(why) => {
+                node.refuse(&why);
+                return Err(why);
+            }
+        };
+        eprintln!(
+            "tier node {addr}: {} rows of its own file, the bytes node 0's file holds: its load \
+             {:.2} s, node 0's sha256 beside it {:.2} s",
+            open.rows.len(),
+            load.as_secs_f64(),
+            hash.as_secs_f64()
+        );
         Ok(node)
     }
 
@@ -1350,21 +1392,25 @@ impl TierNode {
     }
 
     /// The open's reply, the last reply read: the tier's planes, resident
-    /// bytes and device bytes.
-    fn read_open_reply(&mut self) -> Result<(), GpuError> {
+    /// bytes and device bytes, and the digest of each row's bytes in the node's
+    /// own file ([`digest`]), which is returned; none from a node that was fed them.
+    fn read_open_reply(&mut self) -> Result<Vec<String>, GpuError> {
         let mut i = In::new(self.ch.body());
         let r = (|| {
             let planes = (i.len("codes")?, i.len("scales")?);
             let resident = i.len("resident bytes")?;
             let device = i.len("device bytes")?;
+            let digests = (0..i.len("row digests")?)
+                .map(|_| i.str("row digest"))
+                .collect::<Result<Vec<_>, _>>()?;
             i.end()?;
-            Ok::<_, String>((planes, resident, device))
+            Ok::<_, String>((planes, resident, device, digests))
         })();
-        let (planes, resident, device) = r.map_err(|e| self.lose_now("open", e))?;
+        let (planes, resident, device, digests) = r.map_err(|e| self.lose_now("open", e))?;
         self.planes = planes;
         self.resident_bytes = resident;
         self.device_bytes = device;
-        Ok(())
+        Ok(digests)
     }
 
     /// Mark the node lost by `why` in the request `what` and end its
@@ -1786,6 +1832,25 @@ impl TierNode {
             return Ok(());
         }
         self.req.clear();
+        self.send_close()
+    }
+
+    /// End an open this process refuses for `why` after the node made it: a close that carries the
+    /// reason ([`close_reason`]), after which the node frees the tier and serves the next connection.
+    /// The refusal is the caller's error whatever becomes of the close, so a close that fails is said
+    /// on one line.
+    fn refuse(&mut self, why: &GpuError) {
+        self.req.clear().str(&why.to_string());
+        if let Err(e) = self.send_close() {
+            eprintln!(
+                "the node at {} was not told its open is refused: {e}",
+                self.addr
+            );
+        }
+    }
+
+    /// The close whose payload [`TierNode::req`] holds, and the channel's end.
+    fn send_close(&mut self) -> Result<(), GpuError> {
         let closed = self.ask(Tag::Close, DRAIN_DEADLINE + REPLY, "close");
         if self.lost.is_none() {
             self.ch.shutdown();
@@ -1825,6 +1890,23 @@ enum Ended {
     Census,
     /// Closed after an open: the load is done.
     Load,
+    /// Closed with node 0's reason to refuse the open: its load ended, and this server goes on.
+    Refused(String),
+}
+
+/// What a close's payload `body` says: nothing (`None`) where the load is done or was never
+/// opened, else node 0's reason to refuse the open, a string of its own that is not empty.
+fn close_reason(body: &[u8]) -> Result<Option<String>, String> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let mut i = In::new(body);
+    let why = i.str("reason")?;
+    i.end()?;
+    if why.is_empty() {
+        return Err("its reason is empty".to_string());
+    }
+    Ok(Some(why))
 }
 
 /// How a request failed: refused before it reached the tier's stream, so
@@ -1911,8 +1993,11 @@ struct Session<'a> {
 
 /// Serve the expert tier of one load on `listener`, from `file`: each
 /// connection gets this process's census; a connection that closes before
-/// an open is a census read, and the server waits for the next. The first
-/// open's load is served until node 0 closes it, and the server returns.
+/// an open is a census read, and the server waits for the next. An open node 0
+/// refuses once it is made — a row whose bytes are not its own file's — is
+/// closed with the reason, which one line prints with node 0's address; the
+/// tier is dropped, and the server waits for the next. The first open's load
+/// node 0 takes is served until node 0 closes it, and the server returns.
 /// `on_open` is given the opened tier's page-word operations, whose display
 /// is `word_ops=<side> driver=<cuDriverGetVersion>`, once its open succeeds.
 /// Node 0's channel ended with no close, a protocol it does not speak, a
@@ -1967,6 +2052,10 @@ pub fn serve_on(
             .map_err(lost)?;
         match session.run(&mut ch) {
             Ok(Ended::Census) => {}
+            // The tier drops with this connection's session, before the next accept.
+            Ok(Ended::Refused(why)) => {
+                eprintln!("tier_server: node 0 at {peer} refused this node's open: {why}");
+            }
             Ok(Ended::Load) => return Ok(()),
             Err(why) => return Err(session.end_lost(peer, &why)),
         }
@@ -2018,16 +2107,19 @@ impl Session<'_> {
                         l.state()
                     ));
                 }
-                if !ch.body().is_empty() {
-                    let e = GpuError::shape(
-                        SERVER,
-                        format!("a close with {} bytes of payload", ch.body().len()),
-                    );
-                    write_err(&e, &mut self.reply);
-                    ch.send(Tag::Err, self.reply.done(), Instant::now() + REPLY)
-                        .map_err(|e| format!("a reply: {e}"))?;
-                    continue;
-                }
+                let refused = match close_reason(ch.body()) {
+                    Ok(refused) => refused,
+                    Err(e) => {
+                        let e = GpuError::shape(
+                            SERVER,
+                            format!("a close with {} bytes of payload: {e}", ch.body().len()),
+                        );
+                        write_err(&e, &mut self.reply);
+                        ch.send(Tag::Err, self.reply.done(), Instant::now() + REPLY)
+                            .map_err(|e| format!("a reply: {e}"))?;
+                        continue;
+                    }
+                };
                 if let Some(o) = &self.opened {
                     o.work
                         .drain(DRAIN_DEADLINE, "tier_server: the close's drain")
@@ -2035,9 +2127,10 @@ impl Session<'_> {
                 }
                 ch.send(Tag::Ok, &[], Instant::now() + REPLY)
                     .map_err(|e| e.to_string())?;
-                return Ok(match self.opened {
-                    None => Ended::Census,
-                    Some(_) => Ended::Load,
+                return Ok(match (refused, &self.opened) {
+                    (Some(why), _) => Ended::Refused(why),
+                    (None, None) => Ended::Census,
+                    (None, Some(_)) => Ended::Load,
                 });
             }
             let r = self.handle(tag, ch.body());
@@ -2444,8 +2537,8 @@ impl Session<'_> {
             self.loading = Some(l);
             return Ok(());
         }
-        let work = self.open(&open)?;
-        self.opened_with(work, open);
+        let (work, digests) = self.open(&open)?;
+        self.opened_with(work, open, &digests);
         Ok(())
     }
 
@@ -2465,20 +2558,25 @@ impl Session<'_> {
         }
         let l = self.loading.take().expect("a load whose end was taken");
         let (work, open) = l.end(self.families).map_err(Failed::Fatal)?;
-        self.opened_with(work, open);
+        self.opened_with(work, open, &[]);
         Ok(())
     }
 
     /// Hold `work`, the tier `open` opened, and write the open's reply: its
-    /// planes and bytes.
-    fn opened_with(&mut self, work: TierWork, open: NodeOpen) {
+    /// planes and bytes, and `digests`, each row's in this process's file, none
+    /// where node 0 fed them.
+    fn opened_with(&mut self, work: TierWork, open: NodeOpen, digests: &[String]) {
         (self.on_open)(work.word_ops());
         let (q3, d8) = work.planes();
         self.reply
             .len(q3)
             .len(d8)
             .len(work.weights().resident_bytes())
-            .len(work.device_bytes());
+            .len(work.device_bytes())
+            .len(digests.len());
+        for digest in digests {
+            self.reply.str(digest);
+        }
         self.opened = Some(Opened {
             work,
             name: open.name,
@@ -2491,15 +2589,18 @@ impl Session<'_> {
     /// The tier `open` names: its card by name and device, checked against
     /// this process's census ([`Gpu::open_card`]), its segments loaded from
     /// this process's file, which must hold them as node 0's plan does
-    /// ([`NodeOpen::rows_on`]) and with the bytes node 0's file holds (each
-    /// segment's sha256, [`NodeRow::sha256`]), and its family's computation
-    /// over them. A second open on one connection is refused by name. A card
+    /// ([`NodeOpen::rows_on`]) under the headers node 0's file has
+    /// ([`NodeRow::header`]), and its family's computation
+    /// over them; and the digest of each row's bytes here, which node 0 holds to
+    /// its own ([`digest`]). A card tier's are hashed beside the upload, from the
+    /// pages it reads, a paged tier's in a pass of their own before its host run
+    /// opens. A second open on one connection is refused by name. A card
     /// tier's rows leave the page cache once uploaded
     /// ([`Weights::load_rows_released`]): no family reads their bytes from the
     /// file again, and on a card that shares the host's memory the pages would
     /// hold what the card's allocations need. `BLOOMERY_CARD_DONTNEED` does not
     /// reach the node: the server reads no load lever and refuses it set.
-    fn open(&self, open: &NodeOpen) -> Result<TierWork, GpuError> {
+    fn open(&self, open: &NodeOpen) -> Result<(TierWork, Vec<String>), GpuError> {
         if self.opened.is_some() {
             return Err(GpuError::shape(SERVER, "a second open on one connection"));
         }
@@ -2526,29 +2627,63 @@ impl Session<'_> {
             })?;
         let tensors = (family.tensors)(file)?;
         let rows = open.rows_on(&tensors)?;
-        for (r, row) in open.rows.iter().zip(&rows) {
-            let (t, seg) = (&tensors.tensors[row.tensor], &row.segments[0]);
-            let sha256 = segment_sha256(file, tensors.experts, t, seg)?;
-            if sha256 != r.sha256 {
-                return Err(GpuError::shape(
-                    SERVER,
-                    format!(
-                        "{}: the experts {:?} hold other bytes in this file (sha256 {sha256}) than \
-                         in node 0's ({}): the two processes read other files",
-                        r.name, r.experts, r.sha256
-                    ),
-                ));
-            }
+        let header = model::fixture::header_sha256(file);
+        if let Some(r) = open.rows.iter().find(|r| r.header != header) {
+            return Err(GpuError::shape(
+                SERVER,
+                format!(
+                    "{}: this file's headers (sha256 {header}) are not node 0's ({}): the two \
+                     processes read other files",
+                    r.name, r.header
+                ),
+            ));
         }
+        let t = Instant::now();
         let gpu = Gpu::open_card(&open.name, open.device)?;
-        let (w, experts) = if open.nvme.is_some() {
-            open.load_host(&gpu, file, &tensors, family)?
+        let (w, experts, digests, hash) = if open.nvme.is_some() {
+            let segments: Vec<_> = rows
+                .iter()
+                .map(|r| (&tensors.tensors[r.tensor], &r.segments[0]))
+                .collect();
+            let (go, t) = (AtomicBool::new(false), Instant::now());
+            let digests = digest::of_rows(file, tensors.experts, &segments, false, &go)?;
+            let hash = t.elapsed();
+            let (w, experts) = open.load_host(&gpu, file, &tensors, family)?;
+            (w, experts, digests.unwrap_or_default(), hash)
         } else {
-            let w = Weights::load_rows_released(gpu.stream(), file, &tensors, &rows, open.card)?;
+            let seen = Mutex::new((Vec::with_capacity(rows.len()), Duration::ZERO));
+            let beside = |spans: &[&[u8]]| {
+                let t = Instant::now();
+                let row = digest::row(spans);
+                let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+                seen.0.push(row);
+                seen.1 += t.elapsed();
+            };
+            let w = Weights::load_rows_released(
+                gpu.stream(),
+                file,
+                &tensors,
+                &rows,
+                open.card,
+                &beside,
+            )?;
             let experts = (family.experts)(&gpu, file, &tensors, &w, open)?;
-            (w, experts)
+            let (digests, hash) = seen.into_inner().unwrap_or_else(PoisonError::into_inner);
+            (w, experts, digests, hash)
         };
-        TierWork::open(gpu, w, experts, open.shape, open.cols)
+        let work = TierWork::open(gpu, w, experts, open.shape, open.cols)?;
+        eprintln!(
+            "tier_server: {} rows of this node's own file open in {:.2} s (sha256 {:.2} s){}",
+            rows.len(),
+            t.elapsed().as_secs_f64(),
+            hash.as_secs_f64(),
+            if open.nvme.is_some() {
+                ""
+            } else {
+                "; card_pages dropped (a node drops its own card's always)"
+            }
+        );
+        Ok((work, digests))
     }
 
     /// Node 0 is lost (`why`): release the tier's words, so every wait its
@@ -2724,14 +2859,15 @@ pub(super) mod tests {
         (vec.len(), vec.iter().filter(|&&b| b & 1 == 1).count())
     }
 
-    /// Node 0's digest of a node's row, released ([`super::released_sha256`]),
+    /// Node 0's digest of a node's row, released ([`super::digest::of_rows`]),
     /// is the row's digest and leaves none of the row's whole pages in the
     /// page cache, so a load's digest of the node's rows cannot evict the host
-    /// set; the expert outside the row keeps its pages.
+    /// set; the expert outside the row keeps its pages. A pass told to stop reads no
+    /// row and answers none.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_released_row_digest_drops_its_whole_pages() {
-        use model::placement::host_lock::PageDrop;
+        use std::sync::atomic::AtomicBool;
 
         let (path, file) = release_file("node-release");
         let (tensor, segment) = (release_tensor(), release_segment());
@@ -2740,11 +2876,15 @@ pub(super) mod tests {
             n >= 8 && held == n,
             "the row's {n} pages read in: {held} cached"
         );
-        let digest = super::segment_sha256(&file, 2, &tensor, &segment).unwrap();
-        let mut pages = PageDrop::new(&file);
-        let released =
-            super::released_sha256(&file, 2, &tensor, &segment, Some(&mut pages)).unwrap();
-        assert_eq!(released, digest);
+        let digests = |release: bool, stop: bool| {
+            let rows = [(&tensor, &segment)];
+            super::digest::of_rows(&file, 2, &rows, release, &AtomicBool::new(stop)).unwrap()
+        };
+        let digest = digests(false, false).expect("a digest a row");
+        let f = crate::weights::SegmentFile::of(&file, 2, &tensor, &segment).unwrap();
+        assert_eq!(digest, [super::digest::row(&f.bytes)]);
+        assert_eq!(digests(true, true), None, "a stopped pass");
+        assert_eq!(digests(true, false), Some(digest));
         assert_eq!(
             expert_pages(&file, 1).1,
             0,
@@ -2787,7 +2927,8 @@ pub(super) mod tests {
                 format: segment.format.to_string(),
                 experts: Some(vec![1]),
                 resident_bytes: segment.resident_bytes,
-                sha256: super::segment_sha256(&file, 2, &tensor, &segment).unwrap(),
+                header: model::fixture::header_sha256(&file),
+                sha256: String::new(),
             }],
             set: TierSet::new(0..1, 2, vec![vec![1]]).unwrap(),
             shape: TierShape {
@@ -2937,7 +3078,8 @@ pub(super) mod tests {
                 format: segment.format.to_string(),
                 experts: Some(vec![1]),
                 resident_bytes: 16,
-                sha256: super::segment_sha256(&files[0], 2, &tensor, &segment).unwrap(),
+                header: model::fixture::header_sha256(&files[0]),
+                sha256: String::new(),
             }],
             set: TierSet::new(0..1, 2, vec![vec![1]]).unwrap(),
             shape: TierShape {
@@ -3163,6 +3305,256 @@ pub(super) mod tests {
             [(Tag::Close, 0)],
             "the frames the node got"
         );
+    }
+
+    /// The open of a node's row whose digest in node 0's file is `sha256`, on the device `uuid`.
+    fn one_row_open(uuid: [u8; 16], sha256: &str) -> NodeOpen {
+        NodeOpen {
+            nvme: None,
+            family: "one-row".into(),
+            name: "test tier".into(),
+            device: Some(DeviceId { ordinal: 0, uuid }),
+            card: 1,
+            rows: vec![NodeRow {
+                name: model::arch::names::routed_stacks(0)[1].clone(),
+                shard: 0,
+                ty: GgmlType::F32.to_string(),
+                dims: vec![2, 2, 2],
+                file_bytes: 32,
+                format: Format::Card(model::placement::CardFormat::F32).to_string(),
+                experts: Some(vec![1]),
+                resident_bytes: 16,
+                header: String::new(),
+                sha256: sha256.to_string(),
+            }],
+            set: TierSet::new(0..1, 2, vec![vec![1]]).expect("a set"),
+            shape: TierShape {
+                hidden: 2,
+                n_used: 1,
+                rows: 1,
+                act: TierAct::F32,
+                reply: ReplyRows::Whole,
+            },
+            cols: 1,
+            layers: 1,
+            block: (0, 0),
+        }
+    }
+
+    /// Over loopback, with no card: a node whose open went well is told why node 0 refuses it. A row
+    /// whose digest is another than the node's, a hash that fails and a hash that panics each end
+    /// `open_beside` with their own error, and the node gets one close that carries that error's text,
+    /// the row's name in it, and nothing after it; digests that agree refuse nothing, and the close is
+    /// the load's empty one. Mutant: `refuse` sending an empty close (`self.req.clear()` with no
+    /// reason), which a server reads as a load that is done.
+    #[test]
+    fn a_node_is_told_why_its_open_is_refused() {
+        use super::wire::Channel;
+
+        type Hash = fn() -> Result<Option<Vec<String>>, GpuError>;
+        let arms: [(&str, Hash, Option<&str>); 4] = [
+            ("one digest", || Ok(Some(vec!["aa".into()])), None),
+            (
+                "another digest",
+                || Ok(Some(vec!["bb".into()])),
+                Some("hold other bytes"),
+            ),
+            (
+                "a hash that fails",
+                || Err(GpuError::plan("the hash", "EIO on the row")),
+                Some("EIO on the row"),
+            ),
+            (
+                "a hash that panics",
+                || panic!("the hash thread's own end"),
+                Some("hash thread panicked"),
+            ),
+        ];
+        for (arm, hash, refused) in arms {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+            let addr = l.local_addr().expect("its address");
+            let peer = std::thread::spawn(move || {
+                let soon = || Instant::now() + Duration::from_secs(10);
+                let mut ch = Channel::new(l.accept().expect("an accept").0).expect("a channel");
+                let mut out = Out::default();
+                let census = NodeCensus {
+                    devices: vec![gb10(1)],
+                    host_room: (1 << 30, HostRead::MemAvailable),
+                    arena_given: None,
+                    file: true,
+                };
+                census.write(&mut out);
+                ch.send(Tag::Census, out.done(), soon())
+                    .expect("the census");
+                assert_eq!(ch.recv(soon()).expect("the open"), Tag::Open);
+                // Two planes, two byte counts, then one row's digest.
+                out.clear().len(0).len(0).len(16).len(16).len(1).str("aa");
+                ch.send(Tag::Ok, out.done(), soon()).expect("the open's Ok");
+                let mut frames = Vec::new();
+                while let Ok(tag) = ch.recv(soon()) {
+                    frames.push((tag, ch.body().to_vec()));
+                    ch.send(Tag::Ok, &[], soon()).expect("a reply");
+                }
+                frames
+            });
+            let open = one_row_open([1; 16], "");
+            let r = super::TierNode::open_beside(addr, &open, move |_| hash());
+            let said = r.as_ref().err().map(ToString::to_string);
+            drop(r);
+            let frames = peer.join().expect("the peer");
+            let [(Tag::Close, body)] = &frames[..] else {
+                panic!("{arm}: one close, not {frames:?}");
+            };
+            let told = super::close_reason(body).expect("the close's payload");
+            assert_eq!(told, said, "{arm}: the node is told node 0's own error");
+            assert_eq!(said.is_some(), refused.is_some(), "{arm}: {said:?}");
+            if let (Some(said), Some(want)) = (said, refused) {
+                assert!(said.contains(want), "{arm}: {said}");
+            }
+            if arm == "another digest" {
+                let row = &open.rows[0].name;
+                assert!(told.is_some_and(|t| t.contains(row)), "{arm}: names {row}");
+            }
+        }
+    }
+
+    /// A close's payload is nothing or one reason: an empty reason, a string cut short, bytes past
+    /// it and bytes that are no string are refused, so no close is read as a load that is done where
+    /// node 0 said something else.
+    #[test]
+    fn a_close_carries_nothing_or_one_reason() {
+        use super::close_reason;
+
+        assert_eq!(close_reason(&[]), Ok(None));
+        let mut out = Out::default();
+        let told = close_reason(out.str("blk.3: other bytes").done());
+        assert_eq!(told, Ok(Some("blk.3: other bytes".to_string())));
+        assert!(close_reason(out.clear().str("").done()).is_err(), "empty");
+        let whole = out.clear().str("reason").done().to_vec();
+        assert!(close_reason(&whole[..whole.len() - 1]).is_err(), "cut");
+        let past = [&whole[..], &[0]].concat();
+        assert!(close_reason(&past).is_err(), "a byte past it");
+        assert!(close_reason(&[1]).is_err(), "no string");
+    }
+
+    /// A tier computation that counts itself while it is held ([`LIVE_TIERS`]).
+    #[cfg(target_os = "linux")]
+    struct Counted;
+
+    /// The [`Counted`] computations held now.
+    #[cfg(target_os = "linux")]
+    static LIVE_TIERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            LIVE_TIERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl super::TierExperts for Counted {
+        fn enqueue_layer(
+            &mut self,
+            _: &crate::Gpu,
+            _: &crate::weights::Weights,
+            _: usize,
+            _: super::super::tier::TierIo<'_>,
+        ) -> Result<(), GpuError> {
+            Ok(())
+        }
+        fn enqueue_block(
+            &mut self,
+            _: &crate::Gpu,
+            _: &crate::weights::Weights,
+            _: usize,
+            _: super::TierBlock<'_>,
+        ) -> Result<(), GpuError> {
+            Ok(())
+        }
+        fn block_bytes(&self) -> usize {
+            0
+        }
+    }
+
+    /// One [`super::serve_on`] serves an open whose row node 0's file holds other bytes of, then a good
+    /// one: the first ends node 0's load with an error that names the row, its tier is dropped before
+    /// the second is made, and the server returns once the second load is closed. Mutant: `serve_on`
+    /// returning on [`super::Ended::Refused`] as on a load that is done, where the second open finds
+    /// no server.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_server_outlives_an_open_node_0_refuses() {
+        use std::sync::atomic::Ordering;
+
+        let (path, file) = release_file("node-refused-open");
+        let (tensor, segment) = (release_tensor(), release_segment());
+        let card = crate::census()
+            .expect("a census")
+            .into_iter()
+            .next()
+            .expect("a visible card");
+        let digest = {
+            let f = crate::weights::SegmentFile::of(&file, 2, &tensor, &segment).expect("the row");
+            super::digest::row(&f.bytes)
+        };
+        let mut open = one_row_open(card.uuid, &digest);
+        open.name = card.name;
+        open.shape.hidden = RELEASE_PER / 16;
+        let row = &mut open.rows[0];
+        row.dims = tensor.dims.clone();
+        row.file_bytes = tensor.file_bytes;
+        row.resident_bytes = segment.resident_bytes;
+        row.header = model::fixture::header_sha256(&file);
+        let family = super::NodeFamily {
+            word: "one-row",
+            tensors: |_| {
+                Ok(ModelTensors {
+                    tensors: vec![release_tensor()],
+                    layers: 1,
+                    experts: 2,
+                    experts_used: 1,
+                    bf16_words: |_| false,
+                })
+            },
+            experts: |_, _, _, _, _| {
+                let held = LIVE_TIERS.fetch_add(1, Ordering::AcqRel);
+                let tier = Box::new(Counted);
+                if held != 0 {
+                    return Err(GpuError::shape("one-row", "the refused tier is still held"));
+                }
+                Ok(tier)
+            },
+            host: |_, _| panic!("a card tier opens no host experts"),
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let addr = listener.local_addr().expect("its address");
+        let held = std::sync::Arc::clone(&file);
+        // The server owns its port, so a server that ended refuses the next connection.
+        let server = std::thread::spawn(move || {
+            super::serve_on(&listener, Some(&held), &[family], |_| {}, |_| {})
+        });
+        let mut other = open.clone();
+        other.rows[0].sha256 = "0".repeat(64);
+        let refused = super::TierNode::open(addr, &other)
+            .err()
+            .expect("a row of other bytes is refused")
+            .to_string();
+        assert!(
+            refused.contains("hold other bytes") && refused.contains(&tensor.name),
+            "{refused}"
+        );
+        let node = super::TierNode::open(addr, &open).expect("the server serves the next open");
+        assert_eq!(LIVE_TIERS.load(Ordering::Acquire), 1, "the good tier alone");
+        drop(node);
+        server
+            .join()
+            .expect("the server's thread")
+            .expect("the second load's close ends the server");
+        assert_eq!(LIVE_TIERS.load(Ordering::Acquire), 0);
+        drop(file);
+        std::fs::remove_file(&path).expect("remove the fixture");
     }
 
     /// A node tier over a loopback channel to `addr`, opened on no card: one
@@ -3687,7 +4079,8 @@ pub(super) mod tests {
                 format: "kquant".into(),
                 experts: Some(vec![2, 5]),
                 resident_bytes: 4096,
-                sha256: "9f".repeat(32),
+                header: "9f".repeat(32),
+                sha256: String::new(),
             }],
             set,
             shape: TierShape {

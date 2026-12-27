@@ -504,6 +504,10 @@ impl Nextn {
         };
         gpu.context().bind_to_thread()?;
         let stream = gpu.stream();
+        eprintln!(
+            "card_pages nextn {}",
+            model::placement::host_lock::draft_pages(card_dontneed)
+        );
         let mut w = Weights::load_placed(stream, file, &plan.nextn, 0, card_dontneed)?;
         let parts = [
             names::attn_q_a(index),

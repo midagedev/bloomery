@@ -2847,6 +2847,9 @@ pub struct Gpu {
     /// takes the bytes a run made from ([`card_bytes`]). `None` on an
     /// integrated device, whose reading is the host's room.
     opened_free: Option<u64>,
+    /// Whether the placed load that opened this `Gpu` keeps its card segments' file pages
+    /// ([`Gpu::drops_card_pages`]); `None` where no placed load opened it.
+    card_pages_kept: Option<bool>,
 }
 
 /// The sink over a `Gpu`'s fault allocation ([`Gpu::fault_word`]), for
@@ -3345,7 +3348,15 @@ impl Gpu {
             quiet,
             module,
             opened_free,
+            card_pages_kept: None,
         })
+    }
+
+    /// Whether a card beside this one drops its segments' file pages once they are uploaded: the
+    /// answer the placed load that opened this `Gpu` gave for all its cards, and `asked` for a `Gpu`
+    /// no placed load opened.
+    pub(crate) fn drops_card_pages(&self, asked: bool) -> bool {
+        self.card_pages_kept.map_or(asked, |kept| !kept)
     }
 
     /// The device's free bytes when this context opened, before its first

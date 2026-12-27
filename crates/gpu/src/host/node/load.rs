@@ -47,6 +47,7 @@ use model::placement::host_lock::PageDrop;
 use model::placement::read_ahead;
 use model::placement::{ModelTensor, ModelTensors, Row, Segment};
 
+use super::digest::{self, CHUNK, workers};
 use super::wire::{In, Out, Tag};
 use super::{
     NodeFamily, NodeOpen, OPEN_BASE, OPEN_RATE, REPLY, SERVER, TierNode, WHAT, read_endpoint,
@@ -55,11 +56,6 @@ use super::{
 use crate::host::tier::TierWork;
 use crate::weights::{SegmentFile, SegmentLoad, segment_ranges, segment_scales};
 use crate::{Gpu, GpuError};
-
-/// The bytes each digest of a streamed row covers: a row's run is cut into
-/// chunks of this many bytes, each hashed on its own, so both sides hash a
-/// row on several threads.
-pub(super) const CHUNK: usize = 16 << 20;
 
 /// The longest RDMA write node 0 posts.
 const WRITE: usize = 64 << 20;
@@ -79,15 +75,6 @@ const PSN_NODE: u32 = 0x400;
 const LOAD_BYTES: u8 = 0;
 const LOAD_ROW: u8 = 1;
 const LOAD_END: u8 = 2;
-
-/// Threads that copy and hash a row's chunks on node 0, and hash them on the
-/// node: the calling thread's cpus, so node 0's filler counts them once it
-/// floats.
-fn workers() -> usize {
-    std::thread::available_parallelism()
-        .map_or(4, std::num::NonZeroUsize::get)
-        .clamp(2, 8)
-}
 
 /// How node 0's rows reach the node: RDMA writes into its registered slots,
 /// or load requests over the control channel.
@@ -259,25 +246,6 @@ fn row_bytes(t: &ModelTensor, seg: &Segment, experts: u64) -> Result<usize, GpuE
     let spans = seg.spans(t, experts).map_err(|e| GpuError::plan(WHAT, e))?;
     let n: u64 = spans.iter().map(|s| s.bytes.end - s.bytes.start).sum();
     usize::try_from(n).map_err(|_| GpuError::shape(WHAT, format!("{}: {n} bytes", t.name)))
-}
-
-/// The SHA-256 of each [`CHUNK`] of `bytes`, hashed on `workers` threads.
-fn chunk_digests(bytes: &[u8], workers: usize) -> Vec<[u8; 32]> {
-    let chunks: Vec<&[u8]> = bytes.chunks(CHUNK).collect();
-    let mut out = vec![[0u8; 32]; chunks.len()];
-    let per = chunks.len().div_ceil(workers.max(1)).max(1);
-    std::thread::scope(|s| {
-        for (part, slots) in chunks.chunks(per).zip(out.chunks_mut(per)) {
-            s.spawn(move || {
-                for (c, d) in part.iter().zip(slots) {
-                    let mut sha = Sha256::new();
-                    sha.update(c);
-                    *d = sha.finish();
-                }
-            });
-        }
-    });
-    out
 }
 
 /// Copy the run `src` (spans one after another) into `dest`, its length, and
@@ -1075,7 +1043,7 @@ impl NodeLoad {
         let (got, uploaded) = std::thread::scope(|s| {
             let hashing = s.spawn(|| {
                 let t = Instant::now();
-                (chunk_digests(bytes, workers()), t.elapsed())
+                (digest::chunks(&[bytes], workers()), t.elapsed())
             });
             let t_up = Instant::now();
             let uploaded = upload.upload(stream, t, &r.segments[0], bytes, scale);

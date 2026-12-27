@@ -10,11 +10,14 @@ use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
 /// The protocol's version, the census's first word: a node of another
-/// version is refused by name. Version 10 is a node with no model file: the
-/// census says whether the node holds one, and an open of a node without one
-/// is followed by the load requests that carry its tier's rows
-/// ([`super::load`]).
-pub(super) const VERSION: u32 = 10;
+/// version is refused by name. Version 11: a row of the open names the digest
+/// of node 0's headers and not of its bytes, and the open's reply carries the
+/// digest of each row's bytes in the node's own file ([`super::digest`]); a
+/// close is empty where the load is done, or carries node 0's reason to refuse
+/// the open the node made. The census says whether the node holds a file, and an
+/// open of a node without one is followed by the load requests that carry its
+/// tier's rows ([`super::load`]).
+pub(super) const VERSION: u32 = 11;
 
 /// The longest frame either side takes. A prompt block's reply is the
 /// largest, an f32 row for every slot of the block the node computes; a
