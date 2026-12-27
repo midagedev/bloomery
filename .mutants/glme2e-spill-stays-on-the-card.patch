@@ -1,0 +1,15 @@
+# glme2e mutant spill-stays-on-the-card
+# clause: a_state_put_back_is_the_sequence (gate_glmloop_e2e)
+# site: crates/gpu/src/room/kv.rs: the cache rows under the word `spill` take the card's margin and no host page
+# expected red: states-spill, Fed of 3900, the save and its three ways: (6291456, 0) for each of the six stores, none on both sides [derived]. The steps part at None
+--- a/crates/gpu/src/room/kv.rs
++++ b/crates/gpu/src/room/kv.rs
+@@ -153,7 +153,7 @@
+ pub fn kv_backing(word: KvHost, access: Access, keep: CardKeep) -> KvBacking {
+     match (access.class(), word) {
+         (Class::Card, _) | (Class::Host, KvHost::Off) => KvBacking::Card,
+-        (Class::Host, KvHost::Spill) => KvBacking::Spill { keep },
++        (Class::Host, KvHost::Spill) => KvBacking::Card,
+         (Class::Host, KvHost::All) => KvBacking::Host,
+     }
+ }

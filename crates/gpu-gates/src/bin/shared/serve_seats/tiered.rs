@@ -58,11 +58,11 @@ use model::arch::Arch;
 use model::arch::dspark::DraftCardBytes;
 use model::arch::kv_quant::{KvPair, KvSideFmt};
 use model::arch::models::ReasoningFormat;
-use model::arch::place_hybrid::{PlaceError, PlanInputs, RoomPages, reserve_room};
+use model::arch::place_hybrid::{CheckpointHost, PlaceError, PlanInputs, RoomPages, reserve_room};
 use model::placement::ctx_ask::{
     Chosen, DEFAULT_SLOTS, Rule, card_experts_floor, experts_share, probe_of,
 };
-use model::placement::workstation::{self, BlockDraftBytes, HostNeed, TierBatchBytes};
+use model::placement::workstation::{self, BlockDraftBytes, HostNeed, HostRead, TierBatchBytes};
 use model::placement::{Machine, PlacementError, Plan, PlanLevers};
 use runtime::width::Mode as WidthMode;
 use serve::reasoning::{ResponseTags, ThinkTags};
@@ -193,9 +193,10 @@ pub fn takes_cache_ram(flag: &str) -> bool {
 
 /// The budget in bytes ([`Tiered::cache_budget`]), its `cache` line printed: `ram`, the figure
 /// `--cache-ram` gave ([`SeatFlags::cache`]), as given, else the default over the plan's host
-/// need and the residency's `pool`; a default under one saved state is off. `state` is the host
-/// bytes a saved state of that many positions holds. A budget that holds no full session at the
-/// slot's context `slot_ctx` stays on for the shorter ones and says so.
+/// need and the residency's `pool`; a default under one saved state is off, and so is one of a plan
+/// that reads experts from the drive ([`budget_at`]). `state` is the host bytes a saved state of that
+/// many positions holds. A budget that holds no full session at the slot's context `slot_ctx` stays on
+/// for the shorter ones and says so.
 pub fn cache_budget(
     ram: Option<u64>,
     plan: &Plan<'_>,
@@ -203,16 +204,69 @@ pub fn cache_budget(
     slot_ctx: usize,
     state: impl Fn(usize) -> u64,
 ) -> Result<u64, GateError> {
-    let cache = CacheRam::of(
-        ram,
-        HostNeed::of(plan, 0).bytes(),
-        pool,
-        checkpoints_reserved(plan.machine),
-    )?
-    .holding(state(1))
-    .short_of(slot_ctx, state(slot_ctx));
+    cache_budget_beside(ram, plan, (pool, (None, 0)), slot_ctx, state)
+}
+
+/// [`cache_budget`] of a family whose plan inputs count the checkpoints its sequences pin: `counted` the
+/// inputs' [`PlanInputs::checkpoints`] and [`PlanInputs::prompt_host`], whose bytes the line prints
+/// ([`points_counted`]).
+pub fn cache_budget_beside(
+    ram: Option<u64>,
+    plan: &Plan<'_>,
+    (pool, counted): (u64, (Option<CheckpointHost>, u64)),
+    slot_ctx: usize,
+    state: impl Fn(usize) -> u64,
+) -> Result<u64, GateError> {
+    let points = points_counted(plan, counted)?;
+    let reading = workstation::host_available_read()?;
+    let cache = budget_at(ram, reading, plan, (pool, points))?
+        .holding(state(1))
+        .short_of(slot_ctx, state(slot_ctx));
     eprint_noted(&cache.line());
     Ok(cache.ram)
+}
+
+/// The prompt cache's budget over `plan` at a `reading` of the host: the arena of the plan's NVMe expert tier
+/// and the experts it reads from the drive told, so that the default is 0 where there are any
+/// ([`CacheRam::of_tier`]), and as its checkpoints those the machine reserves and the `points` the family's
+/// inputs count.
+fn budget_at(
+    ram: Option<u64>,
+    reading: (u64, HostRead),
+    plan: &Plan<'_>,
+    (pool, points): (u64, u64),
+) -> Result<CacheRam, GateError> {
+    CacheRam::at(
+        ram,
+        reading,
+        HostNeed::of(plan, 0).bytes(),
+        pool,
+        (plan.host.nvme_arena_bytes, plan.host.nvme_expert_bytes),
+        checkpoints_reserved(plan.machine).saturating_add(points),
+    )
+}
+
+/// The host bytes `plan` counts for the checkpoints of inputs that price them (`checkpoints`, a sequence's):
+/// what its prompt term holds past the inputs' own `prompt_host` bytes, every sequence's of the load. 0 for
+/// inputs that price none. Refused by name where that is no whole number of sequences': other inputs made the
+/// plan.
+fn points_counted(
+    plan: &Plan<'_>,
+    (checkpoints, prompt_host): (Option<CheckpointHost>, u64),
+) -> Result<u64, GateError> {
+    let Some(one) = checkpoints else {
+        return Ok(0);
+    };
+    let one = one.bytes(plan.ctx_max, NonZeroUsize::MIN)?;
+    let held = plan.host.prompt_bytes;
+    match held.checked_sub(prompt_host) {
+        Some(points) if points > 0 && points.is_multiple_of(one) => Ok(points),
+        _ => Err(format!(
+            "the plan's host prompt term {held} B is not its inputs' {prompt_host} B and whole sequences' \
+             checkpoints of {one} B: other inputs made the plan"
+        )
+        .into()),
+    }
 }
 
 /// The served vocabulary: the model's, with the ids its program does not read ([`Tiered::unread`]) and the
@@ -714,7 +768,8 @@ pub trait Tiered: Seat + Sized + 'static {
     /// The prompt-cache budget in bytes, printed on the seat's `cache` line when the seat has one.
     /// The default is 0 and prints nothing: a seat with no saved state serves every request from
     /// the slot it holds. `ram` is `--cache-ram`'s figure in bytes ([`SeatFlags::cache`]), `None`
-    /// unset; `pool` is the host bytes [`Tiered::settle`] counted beside the plan.
+    /// unset; `pool` is the host bytes [`Tiered::settle`] counted beside the plan, `inputs` those the plan was
+    /// made from.
     fn cache_budget(
         _flags: &Self::Flags,
         _ram: Option<u64>,
@@ -1884,7 +1939,9 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             bloomery_gpu::KvGiveback::Reset
         }
     };
-    let cache_ram = S::cache_budget(&flags, a.cache.ram, &plan, extra, slot_ctx, &inputs)?;
+    // The inputs that made `plan`: the pass's name the host bytes it stages.
+    let made = passed.as_ref().map_or(&inputs, |(pass, ..)| pass);
+    let cache_ram = S::cache_budget(&flags, a.cache.ram, &plan, extra, slot_ctx, made)?;
     need::print(&plan, extra, cache_ram, true)?;
     parallel_line(slots, slot_ctx, from, Pass::of(slots, S::ONE_PASS));
     if a.plan_only {
@@ -2016,7 +2073,140 @@ pub fn think_tags_of(format: ReasoningFormat) -> ThinkTags {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use bloomery_gpu_gates::GateError;
+    use model::arch::place_hybrid::CheckpointHost;
+    use model::placement::workstation::{HostNeed, HostRead};
+    use model::placement::{Host, HostGrow, HostTotals, Machine, ModelTensors, Node, Plan};
+    use runtime::seqstate::Price;
+
+    /// A model of no tensor.
+    fn bare_model() -> ModelTensors {
+        ModelTensors {
+            tensors: Vec::new(),
+            layers: 1,
+            experts: 4,
+            experts_used: 1,
+            bf16_words: |_| false,
+        }
+    }
+
+    /// A host with no card.
+    fn bare_machine() -> Machine {
+        Machine {
+            cards: Vec::new(),
+            tiers: Vec::new(),
+            nodes: vec![Node {
+                host: Host {
+                    usable_bytes: 1 << 30,
+                    reserves: Vec::new(),
+                },
+                unified: None,
+            }],
+        }
+    }
+
+    /// A plan of two card experts and one host expert, its host terms 0: no tensor is loaded.
+    fn bare_plan<'a>(model: &'a ModelTensors, machine: &'a Machine) -> Plan<'a> {
+        Plan {
+            model,
+            machine,
+            ctx_max: 1024,
+            rows: Vec::new(),
+            cards: Vec::new(),
+            host: HostTotals {
+                expert_bytes: 0,
+                experts: 1,
+                nvme_expert_bytes: 0,
+                nvme_arena_bytes: 0,
+                arena_columns: 1,
+                table_bytes: 0,
+                shadow_bytes: 0,
+                kv_host_bytes: 0,
+                stage_kv_bytes: 0,
+                prompt_bytes: 0,
+                reserve_bytes: 0,
+                row_reserve_bytes: 0,
+                pool_card_bytes: 0,
+                headroom_bytes: 1 << 30,
+                room: None,
+                grow: HostGrow::default(),
+            },
+            nvme_bytes: 0,
+            n_l: vec![2],
+            tier_n_l: Vec::new(),
+            card_budget: model::placement::card_budget::CardBudget::default(),
+            budget_from_pool: false,
+            expert_rank: None,
+            kv_floor: None,
+            kv_host: bloomery_levers::KvHost::Off,
+            card_experts_cap: None,
+        }
+    }
+
+    /// A plan that reads experts from the drive takes no prompt cache by default, whatever the reading leaves
+    /// past its need, and keeps one that is asked for; the same plan with every expert in RAM takes half of
+    /// what is left. Mutant: `(0, 0)` for the plan's arena and paged bytes in [`super::budget_at`].
+    #[test]
+    fn a_plan_that_reads_experts_from_the_drive_keeps_no_cache_by_default() {
+        const LEFT: u64 = 2 << 30;
+        let (model, machine) = (bare_model(), bare_machine());
+        let budget = |ram, (arena, paged)| {
+            let mut plan = bare_plan(&model, &machine);
+            plan.host.expert_bytes = 100 << 30;
+            (plan.host.nvme_arena_bytes, plan.host.nvme_expert_bytes) = (arena, paged);
+            let need = HostNeed::of(&plan, 0).bytes();
+            super::budget_at(ram, (need + LEFT, HostRead::Given), &plan, (0, 0)).expect("a budget")
+        };
+        assert_eq!(budget(None, (0, 0)).ram, LEFT / 2);
+        // With the tier's arena, and paged through the file's mapping, which has none.
+        for split in [(4 << 30, 60 << 30), (0, 60 << 30)] {
+            let none = budget(None, split);
+            assert_eq!(none.ram, 0, "{split:?}");
+            let line = none.line();
+            let terms = format!(" tier={} paged={} ", split.0, split.1);
+            assert!(line.contains(&terms) && line.contains(" why="), "{line}");
+            assert_eq!(budget(Some(5 << 30), split).ram, 5 << 30, "{split:?}");
+        }
+    }
+
+    /// The `cache` line prints the checkpoints a family's inputs count, of every sequence of the plan, and none
+    /// for inputs that price none; the budget reads them once, inside the need. A plan other inputs made is
+    /// refused by name. Mutant: [`super::points_counted`] as `Ok(0)`.
+    #[test]
+    fn the_cache_line_prints_the_checkpoints_the_inputs_count() {
+        const LEFT: u64 = 2 << 30;
+        const STAGING: u64 = 5;
+        let (model, machine) = (bare_model(), bare_machine());
+        let host = CheckpointHost {
+            price: Price {
+                point_bytes: 1_000,
+                every: 16_384,
+            },
+            past: 81_920,
+        };
+        let mut plan = bare_plan(&model, &machine);
+        let points = host
+            .bytes(plan.ctx_max, NonZeroUsize::new(3).expect("three"))
+            .expect("three sequences' ledgers");
+        plan.host.prompt_bytes = STAGING + points;
+        let counted = super::points_counted(&plan, (Some(host), STAGING)).expect("whole ledgers");
+        assert_eq!(counted, points);
+        let reading = (HostNeed::of(&plan, 0).bytes() + LEFT, HostRead::Given);
+        let cache = super::budget_at(None, reading, &plan, (0, counted)).expect("a budget");
+        let line = cache.line();
+        assert!(line.ends_with(&format!(" checkpoints={points}")), "{line}");
+        assert_eq!(cache.ram, LEFT / 2);
+        assert_eq!(
+            super::points_counted(&plan, (None, STAGING)).expect("none"),
+            0
+        );
+        for other in [STAGING + 1, STAGING + points, STAGING + points + 1] {
+            let e = super::points_counted(&plan, (Some(host), other)).expect_err("other inputs");
+            assert!(e.to_string().contains("other inputs made the plan"), "{e}");
+        }
+    }
 
     /// The fixed-context count holds the staging of an unset stream as the final load does.
     /// The plain eight-slot plan fits, both staged seven-slot plans refuse, and six fits only
@@ -2091,7 +2281,6 @@ mod tests {
         use bloomery_levers::{Levers, ResidencyWhy, UnhostedPool};
         use model::arch::place_hybrid::PlaceError;
         use model::placement::ctx_ask::Rule;
-        use model::placement::{Host, HostGrow, HostTotals, Machine, ModelTensors, Node, Plan};
 
         thread_local! {
             static LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -2099,59 +2288,9 @@ mod tests {
         record::tee(|line| LINES.with_borrow_mut(|lines| lines.push(line.to_owned())));
         let levers = Levers::from_env().unwrap();
         assert!(levers.residency().is_none(), "the test asks the unset rule");
-        let model = ModelTensors {
-            tensors: Vec::new(),
-            layers: 1,
-            experts: 4,
-            experts_used: 1,
-            bf16_words: |_| false,
-        };
-        let machine = Machine {
-            cards: Vec::new(),
-            tiers: Vec::new(),
-            nodes: vec![Node {
-                host: Host {
-                    usable_bytes: 1 << 30,
-                    reserves: Vec::new(),
-                },
-                unified: None,
-            }],
-        };
-        // Only the residency's occupancy and host-room inputs matter; no tensor is loaded.
-        let plan = Plan {
-            model: &model,
-            machine: &machine,
-            ctx_max: 1024,
-            rows: Vec::new(),
-            cards: Vec::new(),
-            host: HostTotals {
-                expert_bytes: 0,
-                experts: 1,
-                nvme_expert_bytes: 0,
-                nvme_arena_bytes: 0,
-                arena_columns: 1,
-                table_bytes: 0,
-                shadow_bytes: 0,
-                kv_host_bytes: 0,
-                stage_kv_bytes: 0,
-                prompt_bytes: 0,
-                reserve_bytes: 0,
-                row_reserve_bytes: 0,
-                pool_card_bytes: 0,
-                headroom_bytes: 1 << 30,
-                room: None,
-                grow: HostGrow::default(),
-            },
-            nvme_bytes: 0,
-            n_l: vec![2],
-            tier_n_l: Vec::new(),
-            card_budget: model::placement::card_budget::CardBudget::default(),
-            budget_from_pool: false,
-            expert_rank: None,
-            kv_floor: None,
-            kv_host: bloomery_levers::KvHost::Off,
-            card_experts_cap: None,
-        };
+        // Only the residency's occupancy and host-room inputs matter.
+        let (model, machine) = (bare_model(), bare_machine());
+        let plan = bare_plan(&model, &machine);
         // The word chosen on two card experts a layer is `off` on a load whose prompt pass leaves
         // one; a load without a pass keeps it, one whose pass leaves the slots keeps it though the
         // host has no room for its pool, and an `off` is not asked again. Mutant: the word resolved

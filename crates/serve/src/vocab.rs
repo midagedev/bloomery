@@ -20,9 +20,9 @@ pub struct Vocab {
 }
 
 /// The markers a chat template opens a user turn with, by family: ChatML's message start (every
-/// message's, the user's among them) and Inkling's user message. A prompt call's marks are where
+/// message's, the user's among them), Inkling's user message and GLM's. A prompt call's marks are where
 /// one begins, so a request that shares a conversation's messages up to one starts from there.
-pub const MESSAGE_STARTS: [&str; 2] = ["<|im_start|>", "<|message_user|>"];
+pub const MESSAGE_STARTS: [&str; 3] = ["<|im_start|>", "<|message_user|>", "<|user|>"];
 
 /// The openings of a user's message a template spells as text between two special tokens, by family: Ling's
 /// role span. Such a text never joins its neighbours', so its ids are the same in every prompt.
@@ -393,13 +393,15 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// ChatML's message start and Inkling's user message register where the template carries
-    /// the marker and the vocabulary holds it as a special token, and nowhere else. Mutant: a
-    /// list of ChatML's marker alone (Inkling's prompt calls get no mark).
+    /// ChatML's message start, Inkling's user message and GLM's register where the template carries
+    /// the marker and the vocabulary holds it as a special token, and nowhere else. Mutants: a
+    /// list of ChatML's marker alone (Inkling's prompt calls get no mark), and one without
+    /// `<|user|>` (GLM's get none).
     #[test]
     fn chat_templates_register_only_a_special_message_start() {
         use gguf::Value;
 
+        const GLM54: &str = include_str!("../../jinja/tests/fixtures/glm54-chat-template.jinja");
         for (text, kind, template, expected) in [
             ("<|im_start|>", 3, "<|im_start|>user", vec![2]),
             ("<|im_start|>", 3, "{{ messages }}", vec![]),
@@ -418,6 +420,8 @@ mod tests {
                 vec![],
             ),
             ("<|message_user|>", 3, "<|im_start|>user", vec![]),
+            ("<|user|>", 3, GLM54, vec![2]),
+            ("<|user|>", 1, GLM54, vec![]),
         ] {
             let tok = tokenizer::Tokenizer::from_keys(&[
                 ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),

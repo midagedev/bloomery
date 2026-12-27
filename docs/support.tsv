@@ -500,9 +500,9 @@ cell	glm-loop	cuda	ctx	attached	crates/gpu-gates/src/bin/shared/serve_seats/tier
 cell	glm-loop	cuda	ctx_floor	attached	crates/gpu-glmloop/src/rooms.rs	TierRooms for
 cell	glm-loop	cuda	tools	attached	crates/model/src/arch/glm_loop/spec.rs	chat_of(
 cell	glm-loop	cuda	images	waived	the checkpoint's vision tower is not read	lead|2026-12-25|0.4.16 ships the family on one card with one slot; images is not built
-cell	glm-loop	cuda	prompt_cache	waived	the one-chain seat's snapshot is the shared refusal stub (serve_seats/hybrid.rs no_cache) and its cache budget is 0: it runs no prompt cache	lead|2026-12-25|0.4.16 ships the family on one card with one slot; prompt_cache is not built
-cell	glm-loop	cuda	slot_file	waived	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	lead|2026-12-25|0.4.16 ships the family on one card with one slot; slot_file is not built
-cell	glm-loop	cuda	cache_file	waived	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	lead|2026-12-25|0.4.16 ships the family on one card with one slot; cache_file is not built
+cell	glm-loop	cuda	prompt_cache	attached	crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs	takes_cache_ram(
+cell	glm-loop	cuda	slot_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs	fn save_state(&mut self, out: &mut dyn Write)
+cell	glm-loop	cuda	cache_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs	fn read_saved(
 cell	glm-loop	cuda	kv_share	na	one sequence: there is no second slot to share with	
 cell	glm-loop	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	glm-loop	cuda	giveback	attached	crates/gpu-gates/src/bin/shared/serve_seats/glmloop.rs	prompted::set_kv_giveback(

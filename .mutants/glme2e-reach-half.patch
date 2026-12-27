@@ -1,0 +1,15 @@
+# glme2e mutant reach-half
+# clause: a_state_put_back_is_the_sequence and a_state_put_back_takes_the_experts_room (gate_glmloop_e2e)
+# site: crates/gpu-glmloop/src/seq.rs: a put-back backs the stores for half of the state's positions
+# expected red: `read back` of 2300 ids (Fed and CutBack) and of 3900 on states, states-host and states-spill, of 5300 on states-hq4-host: 6 steps part, for the rows past a store's first page went to the spare page and the first step's fit backs a zeroed one [derived: f16 rows from 1,820 with 1,150 or 1,950 positions fitted, hq4 rows from 5,041 with 2,650]. states-hq4 stays green, a store's rows and ring being one page of 4,096 positions. With the give-back, the put-back of 5300 asks for room 0 times
+--- a/crates/gpu-glmloop/src/seq.rs
++++ b/crates/gpu-glmloop/src/seq.rs
+@@ -94,7 +94,7 @@
+     }
+ 
+     fn reach(&mut self, n: usize) -> Result<(), GpuError> {
+-        self.fit(0, n)
++        self.fit(0, n / 2)
+     }
+ 
+     /// Each layer's cache rows and, of an indexer layer, its keys, in layer order; then the rings. Past the

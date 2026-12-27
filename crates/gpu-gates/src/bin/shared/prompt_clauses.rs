@@ -20,7 +20,7 @@ use bloomery_gpu_gates::serve_client::{
 use bloomery_gpu_gates::{GateError, record, tier};
 use serde_json::{Value, json};
 
-use crate::kv_squeeze::squeeze;
+use crate::kv_squeeze::squeeze_but;
 use crate::serve_gate;
 
 /// A family's walks: what its body does, and what its answers may part by.
@@ -186,13 +186,42 @@ pub fn reply(best: &[Vec<(u32, f64)>]) -> ChatReply {
     }
 }
 
-/// Two answers of [`probed`] to one prompt.
+/// Two answers of [`probed`] to one prompt, and how far the logprobs both name lie apart, up to the first id
+/// that differs.
 pub struct Apart {
     /// The first answer's ids, and the second as [`reply`] reads it.
     ids: Vec<u32>,
     want: ChatReply,
-    /// The largest difference of a logprob both name, up to the first id that differs.
+    /// The largest difference, and the token it lies at.
     logprob: f64,
+    at: usize,
+    /// The median difference, the upper one of an even count: half of the logprobs or more lie at least that
+    /// far apart. NaN, which no band holds, where the answers share no name.
+    median: f64,
+}
+
+/// How far two answers may lie apart. A choice of experts or of rows that a rounding flips moves the tokens it
+/// falls on and leaves the others, so honest answers may part far at a few tokens; a wrong row or a wrong
+/// expert that most tokens read moves the median.
+#[derive(Clone, Copy)]
+pub struct Band {
+    /// The largest difference of a logprob.
+    pub most: f64,
+    /// The median difference; `None` holds the answers by the largest alone.
+    pub median: Option<f64>,
+    /// How far each of the two best may have moved where the ids part ([`Apart::follows`]).
+    pub best: f64,
+}
+
+impl Band {
+    /// `b` for the largest difference and for the two best where the ids part, the median not judged.
+    pub const fn flat(b: f64) -> Band {
+        Band {
+            most: b,
+            median: None,
+            best: b,
+        }
+    }
 }
 
 impl Apart {
@@ -211,19 +240,29 @@ impl Apart {
             .zip(&want.ids)
             .take_while(|(x, y)| x == y)
             .count();
-        let logprob = a
+        let mut apart: Vec<(f64, usize)> = a
             .iter()
             .zip(&b)
             .take(agree + 1)
-            .flat_map(|(a, b)| {
-                a.iter().filter_map(|(id, x)| {
+            .enumerate()
+            .flat_map(|(at, (a, b))| {
+                a.iter().filter_map(move |(id, x)| {
                     b.iter()
                         .find(|(other, _)| other == id)
-                        .map(|(_, y)| (x - y).abs())
+                        .map(|(_, y)| ((x - y).abs(), at))
                 })
             })
-            .fold(0.0, f64::max);
-        Ok(Apart { ids, want, logprob })
+            .collect();
+        apart.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (logprob, at) = apart.last().copied().unwrap_or((0.0, 0));
+        let median = apart.get(apart.len() / 2).map_or(f64::NAN, |m| m.0);
+        Ok(Apart {
+            ids,
+            want,
+            logprob,
+            at,
+            median,
+        })
     }
 
     /// [`ChatReply::follows`] of the first answer in the second, each of whose two best moves by at
@@ -232,9 +271,18 @@ impl Apart {
         self.want.follows(&self.ids, self.ids.len(), 2.0 * band)
     }
 
-    /// Whether the answers are within `band`; with none, only that there are answers to read.
+    /// [`Apart::holds`] of a flat band.
     fn within(&self, band: Option<f64>) -> bool {
-        let near = |b| self.follows(b).2 && self.logprob <= b;
+        self.holds(band.map(Band::flat))
+    }
+
+    /// Whether the answers are within `band`; with none, only that there are answers to read.
+    fn holds(&self, band: Option<Band>) -> bool {
+        let near = |b: Band| {
+            self.follows(b.best).2
+                && self.logprob <= b.most
+                && b.median.is_none_or(|m| self.median <= m)
+        };
         !self.ids.is_empty() && band.is_none_or(near)
     }
 }
@@ -343,6 +391,7 @@ pub const TURN_KEPT: &str = "an_edited_message_keeps_what_stands_before_it";
 pub const SYSTEM_KEPT: &str = "a_new_conversation_keeps_the_system_prompt";
 pub const CACHE_FILE_BACK: &str = "a_cache_file_answers_as_the_slot_it_saved";
 pub const SLOT_FILE_BACK: &str = "a_slot_file_answers_as_the_slot_it_saved";
+pub const POINTS_TOLD: &str = "the_cache_line_names_the_checkpoints_of_the_plan";
 
 /// The system prompt's sentence and how often it stands there: a prompt of more than two units before the
 /// first message.
@@ -380,6 +429,41 @@ fn cached(v: &Value) -> Option<u64> {
     v["timings"]["cache_n"].as_u64()
 }
 
+/// The positions a slot holds after `answer` to `ids`: the reply's ids but the last, which the next request
+/// feeds.
+fn fed(ids: &[u32], answer: &Value) -> Result<Vec<u32>, GateError> {
+    let mut all = ids.to_vec();
+    all.extend(reply(&named(answer)?).ids);
+    all.pop();
+    Ok(all)
+}
+
+/// What a family's [`conversations`] stand on.
+pub struct Talk<'a> {
+    /// The text its template opens a user's message with.
+    pub opening: &'a str,
+    /// How far below the highest position written its body takes a cut back by position: 0 for one that is cut
+    /// at its checkpoints alone.
+    pub reach: usize,
+    /// The host bytes the plan of one sequence counts for its checkpoints, which the server's `cache` line
+    /// names. `None` for a family whose seat does not name them there: the clause prints the line's figure and
+    /// says that it is not judged.
+    pub points: Option<u64>,
+}
+
+impl Talk<'_> {
+    /// The positions the live slot that was fed `slot` keeps of `ids`: all the two share where the body takes
+    /// them back by position, else those below its checkpoint at `point`.
+    fn keeps(&self, slot: &[u32], ids: &[u32], point: usize) -> usize {
+        let same = slot.iter().zip(ids).take_while(|(a, b)| a == b).count();
+        if slot.len() - same <= self.reach {
+            same
+        } else {
+            point
+        }
+    }
+}
+
 /// Whether two answers of [`probed`] write the same tokens with the same probabilities, value for value.
 fn same_values(a: &Value, b: &Value) -> bool {
     let probs = |v: &Value| v["completion_probabilities"].as_array().map_or(0, Vec::len);
@@ -397,16 +481,35 @@ fn cache_route(
     Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
 }
 
+/// Whether the `cache` line of the server that wrote `err_log` names `points` bytes of checkpoints
+/// ([`Talk::points`]).
+fn points_told(err_log: &Path, points: Option<u64>) -> Result<bool, GateError> {
+    let text =
+        std::fs::read_to_string(err_log).map_err(|e| format!("read {}: {e}", err_log.display()))?;
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("cache ram="))
+        .ok_or("the server prints no cache line")?;
+    let told: Option<u64> = line
+        .split_whitespace()
+        .find_map(|term| term.strip_prefix("checkpoints="))
+        .and_then(|n| n.parse().ok());
+    match points {
+        Some(want) => println!("{line:?}: checkpoints {told:?} (want {want})"),
+        None => println!("{line:?}: checkpoints {told:?}, not judged: the seat does not name them"),
+    }
+    Ok(points.is_none_or(|want| told == Some(want)))
+}
+
 /// Conversations under one system prompt on one server, the files of its slot answered by a second, and the
 /// cache file refused by a third whose cache has another form: the clauses [`TURN_KEPT`], [`SYSTEM_KEPT`],
-/// [`CACHE_FILE_BACK`] and [`SLOT_FILE_BACK`] (the gate's doc).
-/// `opening` is the text the family's template opens a user's message with.
+/// [`CACHE_FILE_BACK`], [`SLOT_FILE_BACK`] and, of the first one's start, [`POINTS_TOLD`] (the gate's doc).
 pub fn conversations(
     c: &serve_gate::Clauses,
     dir: &Path,
     file: &Path,
-    opening: &str,
-) -> Result<[(&'static str, bool); 4], GateError> {
+    talk: &Talk<'_>,
+) -> Result<[(&'static str, bool); 5], GateError> {
     let seat = SeatGate {
         model: c.model,
         kinds: c.kinds,
@@ -422,8 +525,9 @@ pub fn conversations(
     let d = dir.join("one");
     let (mut server, addr) = start(&seat, &d, file, (c.ctx, &flags), &levers)?;
     let url = |p: &str| format!("http://{addr}{p}");
-    let (turn, system, talked) = talks(&url, &d, opening)?;
+    let (turn, system, talked) = talks(&url, &d, talk)?;
     server.stop()?;
+    let told = points_told(&d.join("server.err"), talk.points)?;
 
     let whole = std::fs::read(save.join(format!("{TALK_CACHE}.bcache")))?;
     let short = &whole[..whole.len().saturating_sub(1)];
@@ -455,6 +559,7 @@ pub fn conversations(
         (SYSTEM_KEPT, system),
         (CACHE_FILE_BACK, cache),
         (SLOT_FILE_BACK, slot),
+        (POINTS_TOLD, told),
     ])
 }
 
@@ -495,12 +600,12 @@ fn three_talks(
 fn talks(
     url: &dyn Fn(&str) -> String,
     dir: &Path,
-    opening: &str,
+    talk: &Talk<'_>,
 ) -> Result<(bool, bool, Talked), GateError> {
     let ask = |name: &str, ids: &[u32], cache| probed(url, dir, name, (ids, TALK_TOKENS, cache));
     let system = format!("{DEEP_TEXT} ").repeat(TALK_SYSTEM);
-    let marker = tokenized(url, opening)?;
-    let (prompts, start) = three_talks(url, opening)?;
+    let marker = tokenized(url, talk.opening)?;
+    let (prompts, start) = three_talks(url, talk.opening)?;
     let sizes = prompts.each_ref().map(Vec::len);
 
     // The slot's own: the same conversation with its message edited.
@@ -509,11 +614,12 @@ fn talks(
     let cold = ask("talk_edited_cold", &prompts[1], false)?;
     let same = same_values(&edited, &cold);
     let kept = [&first, &edited, &cold].map(cached);
+    let want = talk.keeps(&fed(&prompts[0], &first)?, &prompts[1], start);
     println!(
         "conversations of {sizes:?} ids, the message at {start}: the edited message kept {kept:?} (want 0, \
-         {start}, 0), the same values as with the cache off {same}"
+         {want}, 0), the same values as with the cache off {same}"
     );
-    let turn = kept == [Some(0), Some(start as u64), Some(0)] && same;
+    let turn = want >= start && kept == [Some(0), Some(want as u64), Some(0)] && same;
 
     // The same in a conversation of two turns that another prompt interrupts: the prompt cache's session
     // goes back to its last message, not to its first.
@@ -560,17 +666,21 @@ fn talks(
     if (status, cache_status) != (200, 200) || saved["n_saved"] != json!(held) {
         return Err(format!("the slot of {held} positions was not saved to its two files").into());
     }
-    let answered = |name: &str, more: &str| -> Result<(Vec<u32>, Value), GateError> {
+    let mut slot = on[..on.len() - 1].to_vec();
+    let mut answered = |name: &str, more: &str| -> Result<(Vec<u32>, Value), GateError> {
         let mut ids = on.clone();
         ids.extend(tokenized(url, more)?);
         let answer = ask(name, &ids, true)?;
-        if cached(&answer) != Some(held) {
+        let want = talk.keeps(&slot, &ids, on.len() - 1);
+        if cached(&answer) != Some(want as u64) {
             let kept = cached(&answer);
-            return Err(format!("{name} kept {kept:?} of the {held} positions of the slot").into());
+            return Err(format!("{name} kept {kept:?} of {want} positions of the slot").into());
         }
+        slot = fed(&ids, &answer)?;
         Ok((ids, answer))
     };
-    // The second goes back over the first's ids to where the files stand, a checkpoint of its call's start.
+    // The second goes back over the first's ids: to where the files stand, a checkpoint of its call's start,
+    // or within the body's reach to where the two part.
     let asks = [
         answered("talk_on", STEPPED_ASK)?,
         answered("talk_on_other", TALKS[1])?,
@@ -1338,19 +1448,21 @@ pub fn split_prompts(
 }
 
 /// One server's answers to prompts, each with its [`FloorAsk`]'s name and band, and its log.
-type Told = (Vec<(Value, &'static str, Option<f64>)>, record::Log, String);
+type Told = (
+    Vec<(Value, &'static str, Option<Band>)>,
+    record::Log,
+    String,
+);
 
-/// A floor clause's prompt: its ids, the tokens asked, whether the slot's prefix is kept, and the
-/// largest difference of a logprob between the clause's two servers. That is twice what a third server
-/// reads there, one of the same split that moves no expert, lends no slot and grows into free memory:
-/// what the host's kernels and the card's alone put between two sums of the experts.
-// A gate pins each `apart` beside what it doubles.
+/// A floor clause's prompt: its ids, the tokens asked, whether the slot's prefix is kept, and how far the
+/// answers of the clause's two servers may lie apart, which sum the experts with the host's kernels and the
+/// card's in one and with the card's alone in the other. A gate pins each band beside what it doubles.
 pub struct FloorAsk {
     pub name: &'static str,
     pub ids: Vec<u32>,
     pub n: usize,
     pub keep: bool,
-    pub apart: Option<f64>,
+    pub apart: Option<Band>,
 }
 
 pub type Asks = Vec<FloorAsk>;
@@ -1358,10 +1470,11 @@ pub type Asks = Vec<FloorAsk>;
 /// `asks` of a server whose plan spreads its experts at [`FLOOR`] positions and leaves `share` of them to
 /// the host at `ctx` positions, and of one that holds every expert and its whole cache on the card:
 /// whether each answer is within its [`FloorAsk::apart`] of the other's, and the first server's log.
+/// Behind the first prompt the first server's card has `free` pages left.
 pub fn past_floor(
     (c, w): (&serve_gate::Clauses, &Walks),
     (dir, file): (&Path, &Path),
-    (ctx, share): (usize, (u64, u64)),
+    (ctx, share, free): (usize, (u64, u64), usize),
     flags: &[&str],
     asks: impl Fn(&dyn Fn(&str) -> String) -> Result<Asks, GateError>,
 ) -> Result<(bool, record::Log, String), GateError> {
@@ -1394,7 +1507,7 @@ pub fn past_floor(
         let url = |p: &str| format!("http://{addr}{p}");
         let asks = asks(&url)?;
         // The first prompt backs the floor's pages; the budget is the plan's alone, so from there on
-        // this process holds what the card has free beside the server.
+        // this process holds what the card has free beside the server and `free` pages.
         let mut held = None;
         let mut said = Vec::new();
         for a in &asks {
@@ -1402,7 +1515,7 @@ pub fn past_floor(
             said.push((answer, a.name, a.apart));
             if !whole && held.is_none() {
                 let gpu = Gpu::new()?;
-                held = Some((squeeze(&gpu)?, gpu));
+                held = Some((squeeze_but(&gpu, free)?, gpu));
             }
         }
         server.stop()?;
@@ -1415,14 +1528,19 @@ pub fn past_floor(
     let mut alike = true;
     for ((got, name, apart), (want, ..)) in got.iter().zip(&want) {
         let read = Apart::of(got, want)?;
-        let within = read.within(*apart);
+        let within = read.holds(*apart);
+        let (agree, gap, _) = read.follows(apart.map_or(0.0, |b| b.best));
         println!(
-            "past the floor, {name}: {} ids, {} of them as the whole cache's; logprobs apart by \
-             {:.4} ({}) {within}",
+            "past the floor, {name}: {} ids, {agree} of them as the whole cache's, then a gap of {gap:?}; \
+             logprobs apart by {:.4} at token {} ({}), the median {:.5} ({}) {within}",
             read.ids.len(),
-            read.follows(apart.unwrap_or(0.0)).0,
             read.logprob,
-            at_most(*apart),
+            read.at,
+            at_most(apart.map(|b| b.most)),
+            read.median,
+            apart
+                .and_then(|b| b.median)
+                .map_or_else(|| "not judged".to_owned(), |b| format!("at most {b}")),
         );
         alike &= within;
     }
@@ -1444,15 +1562,16 @@ pub fn outgrows_floor(
     file: &Path,
 ) -> Result<bool, GateError> {
     let dir = dir.join("floor");
-    let (alike, log, text) = past_floor((c, w), (&dir, file), (FLOOR_CTX, w.share), &[], |url| {
+    let at = (FLOOR_CTX, w.share, 0);
+    let (alike, log, text) = past_floor((c, w), (&dir, file), at, &[], |url| {
         let long = repeated_ids(url, DEEP_TEXT, FLOOR_IDS)?;
         let short = tokenized(url, STEPPED_TEXT)?;
-        let ask = |name, ids: &Vec<u32>, apart| FloorAsk {
+        let ask = |name, ids: &Vec<u32>, apart: Option<f64>| FloorAsk {
             name,
             ids: ids.clone(),
             n: BULK_TOKENS,
             keep: false,
-            apart,
+            apart: apart.map(Band::flat),
         };
         Ok(vec![
             ask("floor", &short, w.floor.short),
@@ -1495,4 +1614,113 @@ pub fn outgrows_floor(
     );
     let quantized = form.is_some_and(|l| l.contains("(default"));
     Ok(alike && quantized && grown && freed > 0 && filled > 0 && streamed >= 2)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{Apart, BULK_TOKENS, Band, PROBS};
+
+    /// A band of the shape a floor clause pins: far at one token, near over most of them.
+    const BAND: Band = Band {
+        most: 0.17,
+        median: Some(4.7e-3),
+        best: 1.0e-2,
+    };
+
+    /// An answer of [`BULK_TOKENS`] tokens as the server writes it, best first: `logprob(t, id)` of the ids
+    /// under [`PROBS`] at token `t`.
+    fn answer(logprob: impl Fn(usize, usize) -> f64) -> Value {
+        let tokens: Vec<Value> = (0..BULK_TOKENS)
+            .map(|t| {
+                let mut best: Vec<(usize, f64)> =
+                    (0..PROBS).map(|id| (id, logprob(t, id))).collect();
+                best.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let best: Vec<Value> = best
+                    .iter()
+                    .map(|(id, l)| json!({ "id": id, "logprob": l }))
+                    .collect();
+                json!({ "top_logprobs": best })
+            })
+            .collect();
+        json!({ "completion_probabilities": tokens })
+    }
+
+    /// The answer whose token `t` lies `off(t)` from the plain one's, against that one.
+    fn moved(off: impl Fn(usize) -> f64) -> Apart {
+        let plain = |id: usize| -0.5 - id as f64;
+        let (a, b) = (
+            answer(|t, id| plain(id) + off(t)),
+            answer(|_, id| plain(id)),
+        );
+        Apart::of(&a, &b).expect("two answers in the server's form")
+    }
+
+    /// One token far off is a choice that flipped; half of the tokens a little off is a wrong program, which
+    /// the largest difference alone lets through.
+    ///
+    /// FAIL-first: a `holds` that does not read the median passes the second answer, and a median that takes
+    /// the lower one of an even count does too.
+    #[test]
+    fn one_token_far_off_holds_and_half_of_them_a_little_off_do_not() {
+        let one = moved(|t| if t == 7 { 0.08 } else { 1.0e-3 });
+        assert_eq!(one.at, 7, "the largest difference lies at the token moved");
+        assert!(
+            (one.logprob - 0.08).abs() < 1e-9 && (one.median - 1.0e-3).abs() < 1e-9,
+            "the largest is the one token's and the median the others'"
+        );
+        assert!(one.holds(Some(BAND)), "one token far off is honest");
+
+        let half = moved(|t| if t % 2 == 0 { 0.02 } else { 1.0e-3 });
+        assert!(
+            !half.holds(Some(BAND)),
+            "half of the tokens move the median"
+        );
+        assert!(
+            half.within(Some(BAND.most)),
+            "the largest difference alone does not see them"
+        );
+
+        let far = moved(|t| if t == 7 { 0.2 } else { 0.0 });
+        assert!(!far.holds(Some(BAND)), "past the largest honest difference");
+    }
+
+    /// A wide largest difference does not let the ids part further: where they do, the gap is judged by `best`.
+    ///
+    /// FAIL-first: a `holds` that gives [`Apart::follows`] the `most` passes the first answer.
+    #[test]
+    fn a_wide_largest_difference_leaves_the_ids_their_own_band() {
+        // At token 5 the second id lies `gap` under the first in one answer, and over it in the other.
+        let parted = |gap: f64| {
+            let at = |first: f64, second: f64| {
+                answer(move |t, id| match (t, id) {
+                    (5, 0) => first,
+                    (5, 1) => second,
+                    _ => -0.5 - id as f64,
+                })
+            };
+            let (a, b) = (at(-0.5 - gap, -0.5), at(-0.5, -0.5 - gap));
+            Apart::of(&a, &b).expect("two answers in the server's form")
+        };
+        assert!(!parted(0.1).holds(Some(BAND)), "a gap past twice `best`");
+        assert!(
+            parted(0.1).within(Some(BAND.most)),
+            "twice the wide band would let that gap through"
+        );
+        assert!(parted(0.01).holds(Some(BAND)), "a near tie may part");
+    }
+
+    /// Two answers that share no name have no median, and no band holds one.
+    #[test]
+    fn answers_that_share_no_name_do_not_hold() {
+        let other = json!({ "completion_probabilities": [
+            { "top_logprobs": [{ "id": 90, "logprob": -0.5 }, { "id": 91, "logprob": -0.6 }] },
+        ] });
+        let read = Apart::of(&answer(|_, id| -0.5 - id as f64), &other).expect("two answers");
+        assert!(
+            read.median.is_nan() && !read.holds(Some(BAND)),
+            "no difference to read is no agreement"
+        );
+    }
 }

@@ -1,0 +1,18 @@
+# hy4cache mutant line-without-the-points
+# clause: gate-gpu-hy4-serve: the_cache_line_names_the_checkpoints_of_the_plan
+# site: crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs: the budget is taken from the call that knows the machine's reserves alone
+diff --git a/crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs b/crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs
+--- a/crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs
++++ b/crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs
+@@ -432,10 +432,7 @@ impl Family for Hy4 {
+         slot_ctx: usize,
+         inputs: &PlanInputs,
+     ) -> Result<u64, GateError> {
+-        let beside = (pool, (inputs.checkpoints, inputs.prompt_host));
+-        tiered::cache_budget_beside(ram, plan, beside, slot_ctx, |n| {
+-            seq::seq_bytes(&inputs.hp, n)
+-        })
++        tiered::cache_budget(ram, plan, pool, slot_ctx, |n| seq::seq_bytes(&inputs.hp, n))
+     }
+ 
+     fn snapshot_size(m: &mut GpuModel<bloomery_gpu_hy4::Body>) -> Result<Option<u64>, GateError> {

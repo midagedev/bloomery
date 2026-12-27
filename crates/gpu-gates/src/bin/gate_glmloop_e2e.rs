@@ -28,6 +28,45 @@
 //! instead of the card, the longest prompt reads the same bits, a token a step, in units and in a walk of
 //! several ([`rooms_read_alike`]).
 //!
+//! A saved sequence ([`bloomery_gpu_glmloop::seq`]) is held on the first file's card load with a prompt walk of
+//! several units ([`states`]): its latents in f16 with their pages on the card, on the host and on both, and in
+//! hq4 with them on the card and on the host.
+//! - `a_state_put_back_is_the_sequence`: a sequence saved at its prompt's end, behind a cut by position and behind
+//!   one to a point goes on as the one nobody saved, after the save and after another prompt took the stores and
+//!   the state was put back, from the host into the pages the other prompt left and from its bytes into stores
+//!   that hold no page: [`AFTER`] steps' ids, logits and stores. The rooms say on which side every store's pages
+//!   lie ([`Stored::lies`]): all on the card, all on the host, or, where the host takes what the card has no room
+//!   for ([`Stored::emptied`]), the longest prompt's ([`SPANS`]) on both sides of one store, at the save and behind
+//!   each put-back. A state holds the bytes [`seq_save_bytes`] counts without the card, and at most what the
+//!   plan's rule does ([`SeqBytes::at`]). Mutants in `crates/gpu-glmloop/src/seq.rs`: `lend` without its
+//!   `index.keys` rows; `stand` without its `stand_at`, which the cut one position back sees; `settled` without
+//!   its `apply_cut`; `reach` as `self.fit(0, n / 2)`, which the put-back into empty stores sees where a state's
+//!   rows pass a store's first page: in f16 at [`SAVED`] and [`SPANS`] ids, in hq4 at [`SPANS_HQ4`] alone. In
+//!   `kv_backing` of `crates/gpu/src/room/kv.rs`: the word `all` backed as `spill`, and `spill` as the card.
+//! - `a_branch_goes_back_to_a_message`: a prompt told where the users' messages open ([`MESSAGES`]: early in a
+//!   unit with two more behind it in its walk, at a unit's end, and in the last walk) reads the logits it reads
+//!   untold and keeps a point at each; another text from there on, after a cut of the slot and after a prefix of
+//!   the saved state was put back, gives the logits and the stores of that text behind a prompt that ended there.
+//!   A message that opens a call, behind a reply, keeps the point the call takes at its start: a save carries it.
+//!   Mutants: in `crates/gpu-glmloop/src/prefill.rs`, the points' `copy` ahead of the visit's `append`; in
+//!   `crates/gpu-glmloop/src/points.rs`, `open` without its `turn`; in `crates/gpu-glmloop/src/rings.rs`,
+//!   `turns_of` without its `insert`.
+//! - `a_foreign_state_is_refused`: the bytes of a load of another context, of one whose latents are in another form,
+//!   and the load's own cut one byte short, each refused by name, read and put back. Mutant: in
+//!   `crates/gpu-glmloop/src/body.rs`, the identity made with `ctx.max(4_096)`.
+//! - `a_state_put_back_takes_the_experts_room` ([`resident_states`]): a load as it is served, hq4 rows at a K/V
+//!   floor, half of the experts on the card under [`RESIDENT`] and the give-back at a reset, on a card with fewer
+//!   pages free ([`LEFT_PAGES`]) than the sequence grows by. A sequence that grew past the floor took experts'
+//!   bytes; the reset behind another prompt gives them back to the experts, and what the card has free behind it is
+//!   held again, so putting the sequence back sends experts off the card again, from the host and from its bytes.
+//!   From the residency's seed at the card slots left, its [`AFTER`] steps read the ids, logits and stores of the
+//!   sequence that was kept, and every expert on the card holds the file's bytes. Mutant: in
+//!   `crates/gpu-glmloop/src/seq.rs`, `reach` as `bloomery_gpu::KvRoomBody::fit_each(self, 0, n)`, which asks no
+//!   expert for room: the gate ends in the rooms' `NoRoom`, and every load with the pages free passes.
+//! - `an_uncounted_load_is_refused`: the session's load of a plan whose inputs price no checkpoint, which every load
+//!   pins on the host, refused by name before it reads a weight. Mutant: in `crates/app/src/arch/glmloop/mod.rs`,
+//!   `planned_pins` with `return Ok(u64::MAX)` for its refusal.
+//!
 //! Each set's prompt is then fed again in units of rows, cut inside the second walk's window, at its edge
 //! and past it ([`unit_widths`]). The units' rows, damp values, lists and picks are held to the same
 //! reference bands, and to the steps' own beside the logits at each unit's end and every row a later step
@@ -101,6 +140,8 @@ fn main() -> std::process::ExitCode {
 
 #[path = "shared/gate_card.rs"]
 mod gate_card;
+#[path = "shared/kv_squeeze.rs"]
+mod kv_squeeze;
 
 #[allow(
     dead_code,
@@ -113,27 +154,37 @@ mod walk_clauses;
 
 mod gate {
     use crate::gate_card;
+    use crate::kv_squeeze::squeeze_but;
+    use crate::residency_clauses::transform_check;
     use crate::walk_clauses::{
         BULK_SLACK, BulkCase, Held, ShareCase, WalkBody, arm_bulk, bulk_prompt, bulk_share,
         collected, groups_are_units, miscounted, reseats, resident, streams, unit_widths,
         units_of_any_width,
     };
+    use bloomery_gpu::checkpoint::bytes::{Put, Take};
+    use bloomery_gpu::checkpoint::pointed::{
+        seq_put, seq_restore, seq_resume, seq_resume_prefix, seq_save, seq_save_bytes, seq_take,
+    };
     use bloomery_gpu::checkpoint::prompt_marked;
+    use bloomery_gpu::folder::Model;
     use bloomery_gpu::host::bulk_layers::Seats;
     use bloomery_gpu::host::served::TierBody;
     use bloomery_gpu::host::swap::Residency;
     use bloomery_gpu::hybrid::Slot;
     use bloomery_gpu::model::StepMode;
-    use bloomery_gpu::{Gpu, GpuError, GpuModel};
+    use bloomery_gpu::tier_rooms::TierRooms;
+    use bloomery_gpu::{Gpu, GpuError, GpuModel, KvGiveback};
     use bloomery_gpu_gates::generate::stage_pages;
     use bloomery_gpu_gates::prompts::{GreedyRow, compare_forced};
     use bloomery_gpu_gates::rel::rel;
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
     use bloomery_gpu_gates::{GateError, RefManifest, bits_equal, checks_failed, verdict};
-    use bloomery_gpu_glmloop::prefill::{T_MAX, prompt as feed, set_prefill_group};
+    use bloomery_gpu_glmloop::prefill::{T_MAX, prompt as feed, prompt_call, set_prefill_group};
     use bloomery_gpu_glmloop::rings::CHECKPOINT_TAIL;
+    use bloomery_gpu_glmloop::seq::SeqBytes;
     use bloomery_gpu_glmloop::{Body, GATED_FROM, PromptBody, StepTaps, collect, plan_short};
     use bloomery_levers::{HostCfg, KvHost};
+    use cuda_core::DeviceBuffer;
     use gguf::Split;
     use model::arch::glm_loop::hparams::{ARCH, ARCH_LLAMA_CPP};
     use model::arch::glm_loop::place::{self, PlanInputs};
@@ -144,6 +195,7 @@ mod gate {
     use refset::arch::glm_loop::fixture::{LONG, MID, MID_K64, SHORT, TF};
     use refset::arch::glm_loop::set::GlmSet;
     use std::collections::BTreeSet;
+    use std::num::NonZeroUsize;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -299,6 +351,42 @@ mod gate {
     const BULK_PAST: usize = 5;
     /// The ids [`cut_keeps_the_ring`] cuts and feeds again.
     const CUT: usize = 24;
+    /// The greedy steps a saved sequence is held to behind its position.
+    const AFTER: usize = 6;
+    /// The ids of a saved sequence's prompt: five units, four of them the first walk.
+    const SAVED: usize = 2_300;
+    /// Where the users' messages open in it, each a unit's rows or more past the one before. The first walk ends
+    /// at 2,048, where a ring of 639 rows holds nothing below 1,409.
+    const MESSAGES: [usize; 3] = [600, 1_536, 2_100];
+    /// The ids of a prompt whose f16 rows lie on three pages of every store: a row is 1,152 B, so the pages of
+    /// 2 MiB start inside rows 1,820 and 3,640, and a looped layer's ring, from row 4,096, is on the third
+    /// [derived].
+    const SPANS: usize = 3_900;
+    /// The card's pages that the cache rows find on the load whose pages spill ([`Stored::emptied`]). [`SPANS`] ids
+    /// ask three pages of each of the six stores. A put-back into empty stores backs one store whole before the
+    /// next, so any count under 18 that is no multiple of three leaves one store on both sides: eleven does, and
+    /// so do the ten the squeeze may leave. A prompt backs every store's first page and the two rings' before a
+    /// second one, so five stores of its six lie on both sides, or six [derived].
+    const SPILL_PAGES: usize = 11;
+    /// The context and the ids of a prompt whose hq4 rows lie on two pages of every store: a row is 416 B, so the
+    /// second page starts inside row 5,041, and a looped layer's ring, from row 8,192, is on it [derived].
+    const HQ4_CTX: u64 = 8_192;
+    const SPANS_HQ4: usize = 5_300;
+    /// The positions a load's plan backs the stores for, its floor: past it, [`SPANS_HQ4`] ids at [`HQ4_CTX`] take the
+    /// second page of the cache rows of every layer outside the loop [derived].
+    const FLOOR: u64 = 1_024;
+    /// The pages [`resident_states`] leaves free on its card. A put-back of [`SPANS_HQ4`] ids asks four past the
+    /// floor's, so the fit runs out and asks the experts for what is missing and a page more.
+    ///
+    /// PIN(2026-12-27): two. A slot less on every layer frees 9 pages (3 each of the layers of 92, 183 and 183
+    /// slots, none of the two of 91), which holds the 5 asked with no page free as it does the 3 asked here, so
+    /// the slots that go are the same if the driver keeps a page or two of these back. The restore at a reset
+    /// takes the same 9 out of 11 [derived].
+    const LEFT_PAGES: usize = 2;
+    /// The ids of the text a branch goes on with: one unit.
+    const BRANCH: usize = 300;
+    /// The context of a load whose states are another's.
+    const OTHER_CTX: u64 = 2048;
 
     /// The reference clauses a set has, a token a step: rows, damp values, lists, picks, logits; and in
     /// units, whose logits are the last row's alone, the first four. `short` adds its greedy ids to each.
@@ -584,6 +672,17 @@ mod gate {
     fn open_with(
         path: &Path,
         load: &Load,
+        how: (HostCfg, Residency),
+        of: (Option<usize>, KvHost),
+    ) -> Result<GpuModel<Body>, GateError> {
+        open_at(path, load, (CTX, None), how, of)
+    }
+
+    /// [`open_with`] at a context of `ctx` positions, the plan backing the first `floor` of them where one is named.
+    fn open_at(
+        path: &Path,
+        load: &Load,
+        (ctx, floor): (u64, Option<u64>),
         (host, lever): (HostCfg, Residency),
         (group, kv_host): (Option<usize>, KvHost),
     ) -> Result<GpuModel<Body>, GateError> {
@@ -609,13 +708,14 @@ mod gate {
         };
         let levers = PlanLevers {
             card_experts_cap: cap,
+            kv_floor: floor,
             kv_host,
             ..PlanLevers::default()
         };
         let card = gate_card::room()?;
         inputs.set_room_pages(stage_pages(card, &levers)?);
         let machine = workstation::plan_on(card, inputs.spec.layers.len());
-        let mut plan = inputs.plan(&machine, CTX, &levers)?;
+        let mut plan = inputs.plan(&machine, ctx, &levers)?;
         if load.experts == Experts::Paged {
             let room = inputs.room.0;
             let slots = ArenaFloor::of(&plan)?.slots;
@@ -1591,6 +1691,636 @@ mod gate {
         Ok(pass)
     }
 
+    /// Where a sequence stands when it is saved.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Stands {
+        /// At its prompt's end.
+        Fed,
+        /// Behind a cut the ring takes by position.
+        CutBack,
+        /// Behind a cut to the first message's point, whose ring rows wait for the next launch.
+        AtPoint,
+    }
+
+    /// The next prompt call of `m`, of `n` ids, opens a user's message at each of `starts`.
+    fn told(m: &mut GpuModel<Body>, starts: &[usize], n: usize) -> Result<(), GateError> {
+        let starts = starts
+            .iter()
+            .map(|&p| u32::try_from(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        let call = (m.pos(), u32::try_from(n)?);
+        m.body_parts(NAME)?.2.turns_of(&starts, call);
+        Ok(())
+    }
+
+    /// `m` fed `ids` from position 0, the messages told, and left as `how` says: its position, and the id a step
+    /// takes there.
+    fn stand(m: &mut GpuModel<Body>, ids: &[u32], how: Stands) -> Result<(u32, u32), GateError> {
+        m.reset()?;
+        told(m, &MESSAGES, ids.len())?;
+        let last = prompt_marked(m, ids, feed)?;
+        let to = match how {
+            Stands::Fed => return Ok((m.pos(), last)),
+            Stands::CutBack => ids.len() - CUT,
+            Stands::AtPoint => MESSAGES[0] + 1,
+        };
+        let at = m.body(NAME)?.kept(u32::try_from(to)?, m.pos()).at;
+        m.rollback(at)?;
+        Ok((at, ids[at as usize]))
+    }
+
+    /// A prompt call.
+    type Call = fn(&mut GpuModel<Body>, &[u32]) -> Result<u32, GpuError>;
+
+    /// The call of a load with no residency machine.
+    fn marked(m: &mut GpuModel<Body>, ids: &[u32]) -> Result<u32, GpuError> {
+        prompt_marked(m, ids, feed)
+    }
+
+    /// Another prompt as long as `ids`, fed by `call`, and its steps over every store of `m`.
+    fn another(m: &mut GpuModel<Body>, ids: &[u32], call: Call) -> Result<(), GateError> {
+        let other: Vec<u32> = ids.iter().rev().copied().collect();
+        m.reset()?;
+        told(m, &[], other.len())?;
+        let last = call(m, &other)?;
+        steps_on(m, last).map(drop)
+    }
+
+    /// [`AFTER`] greedy steps, `last` the first one's id: the last id, each step's logits, and every row a later
+    /// step reads.
+    fn steps_on(m: &mut GpuModel<Body>, mut last: u32) -> Result<Read, GateError> {
+        let mut ends = Vec::new();
+        for _ in 0..AFTER {
+            last = m.step(&[last])?;
+            ends.push(m.logits()?);
+        }
+        let at = m.pos() as usize;
+        let (gpu, _, body) = m.body_parts(NAME)?;
+        Ok(Read {
+            taps: Vec::new(),
+            betas: Vec::new(),
+            logits: Vec::new(),
+            last,
+            ends,
+            stores: body.store_rows(gpu, at)?,
+            kv: body.latent_kv(),
+        })
+    }
+
+    /// The saved sequence of `m` in its byte form.
+    fn saved_bytes(m: &mut GpuModel<Body>) -> Result<Vec<u8>, GateError> {
+        let mut bytes = Vec::new();
+        let mut w = Put::new(&mut bytes);
+        seq_put(m, &mut w)?;
+        w.flush()?;
+        Ok(bytes)
+    }
+
+    /// Every buffer that a call, a step, a save and a put-back make once made on `m`, so that a squeeze behind it
+    /// leaves the card's pages to the stores alone.
+    fn warmed(m: &mut GpuModel<Body>, ids: &[u32], call: Call) -> Result<(), GateError> {
+        m.reset()?;
+        told(m, &MESSAGES, ids.len())?;
+        let next = call(m, ids)?;
+        let (held, bytes) = (seq_save(m)?, saved_bytes(m)?);
+        another(m, ids, call)?;
+        seq_resume(m, &held)?;
+        steps_on(m, next)?;
+        seq_restore(m, &mut Take::new(&mut bytes.as_slice()))?;
+        steps_on(m, next).map(drop)
+    }
+
+    /// What the plan says of a load's stores.
+    struct Stored {
+        /// Where the cache rows' pages go.
+        word: KvHost,
+        /// The values of an index key's row, by which its store is told from the cache rows'.
+        key: usize,
+        /// What the plan's rule counts for a state.
+        most: SeqBytes,
+    }
+
+    /// The bytes a store backs on the card and on the host.
+    type Sides = (usize, usize);
+
+    impl Stored {
+        /// The sides of every layer's cache rows, a looped layer's ring with them, and of the index keys together.
+        fn sides(&self, body: &Body) -> (Vec<Sides>, Sides) {
+            let (mut rows, mut keys) = (Vec::new(), (0, 0));
+            body.each_room(&mut |r| {
+                let (card, host) = r.mapped();
+                if r.cols() == self.key {
+                    keys = (keys.0 + card, keys.1 + host);
+                } else {
+                    rows.push((card, host));
+                }
+            });
+            (rows, keys)
+        }
+
+        /// Whether the stores lie where the plan's word puts them, and their sides. The keys are read whole and are
+        /// the card's under every word.
+        ///
+        /// PIN(2026-12-27): under `all` no store lies on both sides. A ring is rows of its layer's cache tensor, one
+        /// room of one backing, so its page is the host's with them, and the card bytes of such a load are its keys':
+        /// 6,291,456 B, a page of 2 MiB for each of the three indexers [derived]. A store on both sides is what
+        /// `spill` leaves: with `across`, a state whose rows lie on every page its stores back, at least one is.
+        fn lies(&self, body: &Body, across: bool) -> (bool, (Vec<Sides>, Sides)) {
+            let (rows, keys) = self.sides(body);
+            let on_both = |&(card, host): &Sides| card > 0 && host > 0;
+            let placed = match self.word {
+                KvHost::Off => rows.iter().all(|&(card, host)| card > 0 && host == 0),
+                KvHost::All => rows.iter().all(|&(card, host)| card == 0 && host > 0),
+                KvHost::Spill => !across || rows.iter().any(on_both),
+            };
+            (placed && keys.0 > 0 && keys.1 == 0, (rows, keys))
+        }
+
+        /// `m`'s stores with no page left. A reset keeps the pages its sequence reached; the next one, behind a
+        /// sequence that reached none, gives them back. Where the pages spill, the card is then held full, by
+        /// buffers that `card` keeps, but for [`SPILL_PAGES`] pages past what a spill leaves free: the card's
+        /// margin, and the pages the index keys may still take.
+        fn emptied(
+            &self,
+            m: &mut GpuModel<Body>,
+            card: &mut Vec<DeviceBuffer<u32>>,
+        ) -> Result<(), GateError> {
+            m.reset()?;
+            m.reset()?;
+            if self.word != KvHost::Spill {
+                return Ok(());
+            }
+            let mut keys = 0;
+            m.body(NAME)?.each_room(&mut |r| {
+                if r.cols() == self.key {
+                    keys += r.unbacked_within(CTX as usize);
+                }
+            });
+            let (gpu, margin) = (m.gpu(), gate_card::room()?.margin());
+            gpu.settle_frees()?;
+            let (page, found) = (gpu.allocation_granularity()?, gpu.mem_info()?.0);
+            let kept = usize::try_from(margin + keys)?.div_ceil(page);
+            card.extend(squeeze_but(gpu, kept + SPILL_PAGES)?);
+            println!(
+                "the card of a load whose pages spill: {found} B free, held to {}: {margin} of margin, {keys} for the \
+                 index keys and {SPILL_PAGES} pages of {page} for the cache rows",
+                gpu.mem_info()?.0
+            );
+            Ok(())
+        }
+    }
+
+    /// Clause `a_state_put_back_is_the_sequence`. All of `ids` are the longest prompt, whose rows lie on every page
+    /// its stores back.
+    fn a_state_put_back_is_the_sequence(
+        load: &str,
+        m: &mut GpuModel<Body>,
+        ids: &[u32],
+        stored: &Stored,
+    ) -> Result<bool, GateError> {
+        const CLAUSE: &str = "a_state_put_back_is_the_sequence";
+        if !tier::run_clause(CLAUSE, Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let (mut ok, mut card) = (true, Vec::new());
+        stored.emptied(m, &mut card)?;
+        for (n, how, stands) in [
+            (SAVED, Stands::Fed, SAVED),
+            (SAVED, Stands::CutBack, SAVED - CUT),
+            (SAVED, Stands::AtPoint, MESSAGES[0]),
+            (ids.len(), Stands::Fed, ids.len()),
+        ] {
+            let across = n == ids.len();
+            let ids = &ids[..n];
+            let (at, next) = stand(m, ids, how)?;
+            let want = steps_on(m, next)?;
+            stand(m, ids, how)?;
+            let (lies, (rows, keys)) = stored.lies(m.body(NAME)?, across);
+            ok &= lies;
+            let counted = seq_save_bytes(m)?;
+            let held = seq_save(m)?;
+            let bytes = saved_bytes(m)?;
+            let most = stored.most.at(at as usize);
+            let sized = at as usize == stands
+                && held.positions() == at
+                && held.bytes() as u64 == counted
+                && counted <= most;
+            ok &= sized;
+            println!(
+                "{CLAUSE} load={load} {how:?} of {n}: at {at}, points {:?}, (card, host) bytes of the cache rows \
+                 {rows:?} and of the keys {keys:?}, {} B held, {counted} counted, at most {most} by the plan's rule, \
+                 {} B written {}",
+                held.points(),
+                held.bytes(),
+                bytes.len(),
+                verdict(sized && lies)
+            );
+            for way in ["left in the stores", "held", "read back"] {
+                match way {
+                    "held" => {
+                        another(m, ids, marked)?;
+                        seq_resume(m, &held)?;
+                    }
+                    "read back" => {
+                        another(m, ids, marked)?;
+                        stored.emptied(m, &mut card)?;
+                        seq_restore(m, &mut Take::new(&mut bytes.as_slice()))?;
+                    }
+                    _ => {}
+                }
+                let back = m.pos();
+                let (lies, (rows, _)) = stored.lies(m.body(NAME)?, across);
+                // The rings hold the window of the position put back and of none below it.
+                let below = m.body(NAME)?.kept(at - 1, back).at;
+                let sound = way == "left in the stores" || below < at - 1;
+                let parts = parted(&steps_on(m, next)?, &want);
+                let good = back == at && lies && sound && parts.is_none();
+                ok &= good;
+                println!(
+                    "{CLAUSE} load={load} {how:?} of {n}, {way}: at {back}, the cache rows at {rows:?}, a cut to {} \
+                     keeps {below}, {AFTER} steps part at {parts:?} {}",
+                    at - 1,
+                    verdict(good)
+                );
+            }
+        }
+        m.reset()?;
+        // What the load does next, and the next load, find the card's bytes back.
+        drop(card);
+        m.gpu().settle_frees()?;
+        Ok(ok)
+    }
+
+    /// Clause `a_branch_goes_back_to_a_message`.
+    fn a_branch_goes_back_to_a_message(
+        load: &str,
+        m: &mut GpuModel<Body>,
+        ids: &[u32],
+    ) -> Result<bool, GateError> {
+        const CLAUSE: &str = "a_branch_goes_back_to_a_message";
+        if !tier::run_clause(CLAUSE, Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let whole = &ids[..SAVED];
+        m.reset()?;
+        prompt_marked(m, whole, feed)?;
+        let untold = m.logits()?;
+        stand(m, whole, Stands::Fed)?;
+        let same = bits_equal(&m.logits()?, &untold);
+        let held = seq_save(m)?;
+        let [first, inner, last] = MESSAGES;
+        // A save carries the first point, the last message's and the last: the start of the prompt's tail.
+        let carried = [first, last, SAVED - CHECKPOINT_TAIL as usize];
+        let points: Vec<usize> = held.points().iter().map(|&p| p as usize).collect();
+        let mut ok = same && points == carried;
+        println!(
+            "{CLAUSE} load={load}: {SAVED} ids, messages at {MESSAGES:?}, the untold prompt's logits {same}, the \
+             saved state's points {points:?} {}",
+            verdict(ok)
+        );
+        for (at, saved) in [(first, false), (inner, false), (first, true), (last, true)] {
+            let branch: Vec<u32> = whole[at..].iter().rev().copied().take(BRANCH).collect();
+            m.reset()?;
+            feed(m, &whole[..at])?;
+            let next = feed(m, &branch)?;
+            let want = steps_on(m, next)?;
+            // A request that shares a few ids more than the point holds.
+            let shares = u32::try_from(at + 7)?;
+            let back = if saved {
+                another(m, whole, marked)?;
+                seq_resume_prefix(m, &held, shares)?
+            } else {
+                stand(m, whole, Stands::Fed)?;
+                let kept = m.body(NAME)?.kept(shares, m.pos()).at;
+                m.rollback(kept)?;
+                kept
+            };
+            let mut parts = Some("the position gone back to".to_owned());
+            if back as usize == at {
+                told(m, &[at], branch.len())?;
+                let next = prompt_marked(m, &branch, feed)?;
+                parts = parted(&steps_on(m, next)?, &want);
+            }
+            let good = branch != whole[at..at + branch.len()] && parts.is_none();
+            ok &= good;
+            println!(
+                "{CLAUSE} load={load} {}: back at {back} of {at}, another text of {} ids, {AFTER} steps part at \
+                 {parts:?} {}",
+                if saved {
+                    "from the saved state"
+                } else {
+                    "in the slot"
+                },
+                branch.len(),
+                verdict(good)
+            );
+        }
+        // A second message, which opens its call behind a reply: the call's own first point is the message's.
+        m.reset()?;
+        told(m, &[], first)?;
+        let last = prompt_marked(m, &whole[..first], feed)?;
+        steps_on(m, last)?;
+        let opens = m.pos() as usize;
+        told(m, &[opens], first)?;
+        prompt_marked(m, &whole[inner..inner + first], feed)?;
+        let tail = first - CHECKPOINT_TAIL as usize;
+        let points: Vec<usize> = (seq_save(m)?.points().iter().map(|&p| p as usize)).collect();
+        let good = points == [tail, opens, opens + tail];
+        ok &= good;
+        println!(
+            "{CLAUSE} load={load} a second message behind a reply, at {opens}: the saved state's points {points:?} {}",
+            verdict(good)
+        );
+        m.reset()?;
+        Ok(ok)
+    }
+
+    /// Clause `a_foreign_state_is_refused`: `foreign` the bytes of other loads' states, each with what it is and
+    /// what its refusal says.
+    fn a_foreign_state_is_refused(
+        m: &mut GpuModel<Body>,
+        ids: &[u32],
+        foreign: &[(&str, Vec<u8>, String)],
+    ) -> Result<bool, GateError> {
+        const CLAUSE: &str = "a_foreign_state_is_refused";
+        if !tier::run_clause(CLAUSE, Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let ids = &ids[..MESSAGES[0]];
+        stand(m, ids, Stands::Fed)?;
+        let want = m.logits()?;
+        let own = saved_bytes(m)?;
+        let (_, short) = own.split_last().ok_or("a state of no byte")?;
+        let short = (
+            "its own, one byte short",
+            short.to_vec(),
+            "a short stream".to_owned(),
+        );
+        let mut ok = true;
+        for (what, bytes, says) in foreign.iter().chain([&short]) {
+            let (stood, _) = stand(m, ids, Stands::Fed)?;
+            let put = seq_restore(m, &mut Take::new(&mut bytes.as_slice())).err();
+            // A header and a layout are refused ahead of the reset, a stream that ends inside the arrays after it.
+            let (at, stands) = (m.pos(), if *what == short.0 { 0 } else { stood });
+            let read = match seq_take(m, &mut Take::new(&mut bytes.as_slice())) {
+                Ok(state) => seq_resume(m, &state).err().map(|e| e.to_string()),
+                Err(e) => Some(e.to_string()),
+            };
+            let put = put.map(|e| e.to_string());
+            let named = [&put, &read]
+                .iter()
+                .all(|e| e.as_ref().is_some_and(|e| e.contains(says.as_str())));
+            let good = named && at == stands;
+            ok &= good;
+            println!(
+                "{CLAUSE}: {what}: put back {put:?}, then at {at}; read {read:?} {}",
+                verdict(good)
+            );
+        }
+        stand(m, ids, Stands::Fed)?;
+        let good = bits_equal(&m.logits()?, &want);
+        println!(
+            "{CLAUSE}: the prompt after them reads its logits {}",
+            verdict(good)
+        );
+        m.reset()?;
+        Ok(ok && good)
+    }
+
+    /// A sequence saved and put back over the first file's card load (the module's doc names the clauses).
+    fn states(path: &Path, ids: &[u32]) -> Result<bool, GateError> {
+        let long: Vec<u32> = ids.iter().copied().cycle().take(SPANS_HQ4).collect();
+        let ids = &long[..SPANS];
+        let load = |name, kv| Load {
+            name,
+            file: File::Wide,
+            experts: Experts::Card,
+            top_k: None,
+            kv,
+            sets: &[],
+        };
+        let open = |load: &Load, ctx, kv_host| -> Result<GpuModel<Body>, GateError> {
+            let of = (Some(GROUP), kv_host);
+            let mut m = open_at(path, load, (ctx, None), (HOST_CFG, Residency::Off), of)?;
+            set_prefill_group(&mut m, GROUP)?;
+            Ok(m)
+        };
+        let stored = |kv, word| -> Result<Stored, GateError> {
+            let mut inputs = PlanInputs::read(&Split::open(path)?)?;
+            inputs.kv = inputs.kv.with_latent_kv(kv)?;
+            Ok(Stored {
+                word,
+                key: inputs.hp.indexer_d,
+                most: SeqBytes::of(&inputs)?,
+            })
+        };
+        let clauses =
+            |load: &str, m: &mut GpuModel<Body>, stored: &Stored| -> Result<bool, GateError> {
+                let back = a_state_put_back_is_the_sequence(load, m, ids, stored)?;
+                Ok(a_branch_goes_back_to_a_message(load, m, ids)? && back)
+            };
+        let alone = &ids[..MESSAGES[0]];
+        let packed = load("states-hq4", KvSideFmt::Hq4);
+        let mut m = open(&packed, CTX, KvHost::Off)?;
+        let mut ok = clauses(packed.name, &mut m, &stored(packed.kv, KvHost::Off)?)?;
+        stand(&mut m, alone, Stands::Fed)?;
+        let mut foreign = vec![(
+            "another form's",
+            saved_bytes(&mut m)?,
+            "window values a position put back into".to_owned(),
+        )];
+        drop(m);
+        let hosted = load("states-hq4-host", packed.kv);
+        let mut m = open(&hosted, HQ4_CTX, KvHost::All)?;
+        let on_host = stored(hosted.kv, KvHost::All)?;
+        ok &= a_state_put_back_is_the_sequence(hosted.name, &mut m, &long, &on_host)?;
+        drop(m);
+        let half = load("states", KvSideFmt::F16);
+        let mut m = open(&half, OTHER_CTX, KvHost::Off)?;
+        stand(&mut m, alone, Stands::Fed)?;
+        foreign.push((
+            "another context's",
+            saved_bytes(&mut m)?,
+            format!("at {OTHER_CTX} positions put back on"),
+        ));
+        drop(m);
+        for (name, kv_host) in [("states", KvHost::Off), ("states-host", KvHost::All)] {
+            let mut m = open(&half, CTX, kv_host)?;
+            ok &= clauses(name, &mut m, &stored(half.kv, kv_host)?)?;
+            ok &= a_foreign_state_is_refused(&mut m, ids, &foreign)?;
+        }
+        let spilled = load("states-spill", half.kv);
+        let mut m = open(&spilled, CTX, KvHost::Spill)?;
+        let on_both = stored(spilled.kv, KvHost::Spill)?;
+        warmed(&mut m, ids, marked)?;
+        ok &= a_state_put_back_is_the_sequence(spilled.name, &mut m, ids, &on_both)?;
+        drop(m);
+        ok &= an_uncounted_load_is_refused(path)?;
+        Ok(resident_states(path, &long)? && ok)
+    }
+
+    /// Clause `an_uncounted_load_is_refused`.
+    fn an_uncounted_load_is_refused(path: &Path) -> Result<bool, GateError> {
+        const CLAUSE: &str = "an_uncounted_load_is_refused";
+        if !tier::run_clause(CLAUSE, Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let split = Split::open(path)?;
+        // The prompt group priced, as a session's configuration does, and the checkpoints beside it left out.
+        let mut inputs = PlanInputs::read(&split)?;
+        place::configure_group(&mut inputs, GROUP)?;
+        let (card, levers) = (gate_card::room()?, PlanLevers::default());
+        inputs.set_room_pages(stage_pages(card, &levers)?);
+        let machine = workstation::plan_on(card, inputs.spec.layers.len());
+        let plan = inputs.plan(&machine, CTX, &levers)?;
+        let said = <Body as app::arch::Batch>::open_placed(
+            Model::Split(split),
+            &plan,
+            &inputs,
+            HOST_CFG,
+            Residency::Off,
+            NonZeroUsize::MIN,
+        )
+        .err()
+        .map(|e| e.to_string());
+        let good = said
+            .as_ref()
+            .is_some_and(|e| e.contains("counts no checkpoints"));
+        println!("{CLAUSE}: {said:?} {}", verdict(good));
+        Ok(good)
+    }
+
+    /// The experts each layer of the host map holds on the card, ascending.
+    fn card_sets(m: &GpuModel<Body>) -> Result<Vec<Vec<u32>>, GateError> {
+        let map = m.body(NAME)?.hybrid().slots();
+        let on_card = |l: usize| {
+            (0..N_EXPERT as u32)
+                .filter(|&e| matches!(map.slot(l, e), Some(Slot::Card(_))))
+                .collect()
+        };
+        Ok(map.layers().map(on_card).collect())
+    }
+
+    /// Clause `a_state_put_back_takes_the_experts_room`: all of `ids` a sequence of the first file's load as it is
+    /// served, saved and put back on a card with [`LEFT_PAGES`] pages free.
+    fn resident_states(path: &Path, ids: &[u32]) -> Result<bool, GateError> {
+        const CLAUSE: &str = "a_state_put_back_takes_the_experts_room";
+        if !tier::run_clause(CLAUSE, Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        let load = Load {
+            name: "states-resident",
+            file: File::Wide,
+            experts: Experts::Split,
+            top_k: None,
+            kv: KvSideFmt::Hq4,
+            sets: &[],
+        };
+        // The machine's victims are served from resident pages.
+        let host = HostCfg {
+            populate: true,
+            ..HOST_CFG
+        };
+        let of = (Some(GROUP), KvHost::Off);
+        let mut m = open_at(path, &load, (HQ4_CTX, Some(FLOOR)), (host, RESIDENT), of)?;
+        let m = &mut m;
+        set_prefill_group(m, GROUP)?;
+        m.body_parts(NAME)?.2.set_kv_giveback(KvGiveback::Reset)?;
+        let experts = |sets: &[Vec<u32>]| sets.iter().map(Vec::len).sum::<usize>();
+        let fed = |m: &mut GpuModel<Body>| -> Result<u32, GateError> {
+            m.reset()?;
+            told(m, &MESSAGES, ids.len())?;
+            Ok(prompt_call(m, ids)?)
+        };
+        // The card's free bytes before and behind a squeeze to `LEFT_PAGES`, its buffers added to `full`.
+        let mut full = Vec::new();
+        let mut hold = |m: &GpuModel<Body>| -> Result<(usize, usize), GateError> {
+            let gpu = m.gpu();
+            gpu.settle_frees()?;
+            let found = gpu.mem_info()?.0;
+            full.extend(squeeze_but(gpu, LEFT_PAGES)?);
+            Ok((found, gpu.mem_info()?.0))
+        };
+        // With the card free.
+        warmed(m, ids, prompt_call)?;
+        m.reset()?;
+        m.residency_reset()?
+            .ok_or("the load runs no residency machine")?;
+        let (planned, floor) = (experts(&card_sets(m)?), m.body(NAME)?.room_mapped().0);
+        let (_, free) = hold(m)?;
+        let next = fed(m)?;
+        let grown = m.body(NAME)?.room_mapped().0;
+        let held = seq_save(m)?;
+        let bytes = saved_bytes(m)?;
+        m.residency_reset()?;
+        let seeds = card_sets(m)?;
+        let kept = experts(&seeds);
+        let want = steps_on(m, next)?;
+        let mut ok = floor < grown && 0 < kept && kept < planned;
+        println!(
+            "{CLAUSE}: {} ids on a card with {free} B free: the rooms grew from {floor} B to {grown}, the card's \
+             experts fell from {planned} to {kept} {}",
+            ids.len(),
+            verdict(ok)
+        );
+        for way in ["held", "read back"] {
+            another(m, ids, prompt_call)?;
+            m.reset()?;
+            // What the reset gave back, and what the put-back takes again: of the experts, for whatever else the
+            // card has free behind the reset is held.
+            let back = experts(&card_sets(m)?);
+            let (found, free) = hold(m)?;
+            let before = m.body(NAME)?.kv_giveback_stats();
+            match way {
+                "held" => seq_resume(m, &held)?,
+                _ => {
+                    seq_restore(m, &mut Take::new(&mut bytes.as_slice()))?;
+                }
+            }
+            let after = m.body(NAME)?.kv_giveback_stats();
+            let took = after.give_backs - before.give_backs;
+            let (at, left) = (m.pos(), experts(&card_sets(m)?));
+            m.residency_reset()?;
+            let same = card_sets(m)? == seeds;
+            let parts = parted(&steps_on(m, next)?, &want);
+            let good = at as usize == ids.len()
+                && back == planned
+                && took > 0
+                && left < back
+                && same
+                && parts.is_none();
+            ok &= good;
+            println!(
+                "{CLAUSE} {way}: a reset left {back} of the {planned} experts on the card and {found} B free, held to \
+                 {free}; the put-back to {at} asked for room {took} times and left {left}, the seed's the kept \
+                 sequence's: {same}, {AFTER} steps part at {parts:?} {}",
+                verdict(good)
+            );
+        }
+        drop(full);
+        // Slots given back, filled and given back again: every expert on the card is the file's.
+        let (checked, bad) = {
+            let body = m.body(NAME)?;
+            let machine = body.hybrid().swap().ok_or("the load runs no machine")?;
+            let source = body.residency_source().ok_or("the load holds no source")?;
+            // No layer's seed is left out: the seeds are what was given back and filled.
+            let layers: Vec<(usize, Vec<u32>)> = body
+                .hybrid()
+                .slots()
+                .layers()
+                .map(|l| (l, Vec::new()))
+                .collect();
+            transform_check(m.gpu(), machine, source, &layers)?
+        };
+        let whole = checked > 0 && bad.is_empty();
+        println!(
+            "{CLAUSE}: {checked} experts on the card, other bytes than the file's in {bad:?} {}",
+            verdict(whole)
+        );
+        m.reset()?;
+        Ok(ok && whole)
+    }
+
     /// The common machine over a load of `path` with half of each layer's experts on the card
     /// ([`RESIDENT`]; the module's doc names the clauses).
     fn residency(
@@ -1768,6 +2498,7 @@ mod gate {
             ok &= residency(name, file, &files[file as usize], ids)?;
         }
         let man = RefManifest::open(&tier::fixture_set("reference", &TF, LONG)?, &TF)?;
+        ok &= states(&files[File::Wide as usize], GlmSet::read(&man)?.tokens)?;
         ok &= prompt_walks(&files[File::Low as usize], GlmSet::read(&man)?.tokens)?;
         ok &= whole_layers(&files[File::Low as usize], GlmSet::read(&man)?.tokens)?;
         for (i, load) in LOADS.iter().enumerate() {

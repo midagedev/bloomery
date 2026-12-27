@@ -1,0 +1,15 @@
+# glme2e mutant all-spills
+# clause: a_state_put_back_is_the_sequence (gate_glmloop_e2e)
+# site: crates/gpu/src/room/kv.rs: the cache rows under the word `all` take the card's pages while it has them
+# expected red: every save and put-back of states-hq4-host and states-host: the cache rows' host bytes are 0 on a card with room [derived]. The steps part at None
+--- a/crates/gpu/src/room/kv.rs
++++ b/crates/gpu/src/room/kv.rs
+@@ -154,7 +154,7 @@
+     match (access.class(), word) {
+         (Class::Card, _) | (Class::Host, KvHost::Off) => KvBacking::Card,
+         (Class::Host, KvHost::Spill) => KvBacking::Spill { keep },
+-        (Class::Host, KvHost::All) => KvBacking::Host,
++        (Class::Host, KvHost::All) => KvBacking::Spill { keep },
+     }
+ }
+ 

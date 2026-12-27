@@ -1,0 +1,15 @@
+# glmband mutant withdraw-leaves-the-moved-experts
+# clause: a_cache_too_deep_for_whole_layers_says_so (gate_glmloop_serve)
+# site: crates/gpu/src/host/swap.rs: a release points the experts it moves at the slots of the ones it evicts and copies no weight there
+# expected red: deep and turn by the median, over 0.0047 [derived: the fit past the checkpoint moves about 7 experts a layer, 4 at the least of the seeds simulated, so about three tokens of four, and as many of the prompt's rows there, take a wrong one among 56 choices, if the text routes evenly]; the largest difference may stay under 0.17
+--- a/crates/gpu/src/host/swap.rs
++++ b/crates/gpu/src/host/swap.rs
+@@ -4493,7 +4493,7 @@
+         // ([`SwapSource::dest`]); its source lies at or past the capacity less
+         // `k`, its destination below it, so the two never meet.
+         for &(src, dst, len) in &pack {
+-            super::tier::copy_page(&self.copy, dst, src, len)?;
++            let _ = (src, dst, len);
+         }
+         self.events[event].record(&self.copy)?;
+         stream.wait(&self.events[event])?;

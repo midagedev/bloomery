@@ -65,6 +65,9 @@
 //!   counts) and answers [`N`] greedy ids, so a token's routed experts run on the host leg and the
 //!   card leg both and join (`bloomery_gpu_hy4::Placed`). FAIL-first: a placed load that refuses a
 //!   layer with host experts never listens, and the clause is red.
+//! - `the_cache_line_names_the_checkpoints_of_the_plan`: the `cache` line of the two-slot server names the host
+//!   bytes the plan counts for both sequences' checkpoints. FAIL-first: a seat that takes its budget from
+//!   `tiered::cache_budget`, which knows the machine's reserves alone and names 0.
 //! - `lookup_serves_the_plain_ids`: a server of one slot under `BLOOMERY_DRAFT=lookup` answers
 //!   [`DRAFTED_N`] greedy ids after a prompt of a repeated line, and [`SAMPLED_N`] ids of a seeded
 //!   draw among [`RAISED`] after the same prompt (their `logit_bias` lifts them over every other), the
@@ -171,6 +174,7 @@ mod hy4_seeded_draft;
 
 #[cfg(all(feature = "deepseek41", feature = "hy4"))]
 mod gate {
+    use std::num::NonZeroUsize;
     use std::path::Path;
     use std::time::Duration;
 
@@ -192,6 +196,8 @@ mod gate {
 
     /// A slot's positions the server is asked for.
     const CTX: u64 = 4096;
+    /// The sequences of the two-slot server.
+    const SLOTS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
     /// A file's special tokens as its vocabulary spells them.
     struct Marks {
@@ -1727,7 +1733,12 @@ mod gate {
     }
 
     /// The clauses on the server of two slots; the server is stopped at the end.
-    fn two_slot_clauses(c: &serve_gate::Clauses, dir: &Path) -> Result<bool, GateError> {
+    /// `points`: the host bytes the plan counts for the two sequences' checkpoints.
+    fn two_slot_clauses(
+        c: &serve_gate::Clauses,
+        dir: &Path,
+        points: u64,
+    ) -> Result<bool, GateError> {
         let (mut s, addr, err_log) = match serve_gate::two_slot_server(c, dir, |d, _, args| {
             let saved = d.to_str().ok_or("the gate's directory is not UTF-8")?;
             args.extend(
@@ -1752,6 +1763,16 @@ mod gate {
         };
         let url = |p: &str| format!("http://{addr}{p}");
         let mut ok = serve_gate::two_slots_load(c, &err_log)?;
+        let log = std::fs::read_to_string(&err_log)
+            .map_err(|e| format!("read {}: {e}", err_log.display()))?;
+        let line = log.lines().find(|l| l.starts_with("cache ram="));
+        println!("{line:?} (want checkpoints={points})");
+        let term = format!("checkpoints={points}");
+        check(
+            &mut ok,
+            "the_cache_line_names_the_checkpoints_of_the_plan",
+            line.is_some_and(|l| l.split_whitespace().any(|t| t == term)),
+        );
         ok &= slots_keep_their_own_rows(&url, dir)?;
         ok &= a_slot_file_answers_on_the_other_slot(&url)?;
         ok &= tool_clauses(&url, dir)?;
@@ -1763,7 +1784,10 @@ mod gate {
         let (dir, mmproj) = args()?;
         let file = ref_model_path()?;
         let split = Split::open(&file).map_err(|e| format!("open {}: {e}", file.display()))?;
-        let read = PlanInputs::describe(&split)?;
+        let mut read = PlanInputs::describe(&split)?;
+        app::arch::hy4::configure(&mut read);
+        let priced = read.checkpoints.ok_or("the inputs price no checkpoints")?;
+        let points = priced.bytes(CTX, SLOTS)?;
         let layers = u64::try_from(read.model.layers)?;
         let template = file_template(&split)?;
         let end = split
@@ -1809,7 +1833,7 @@ mod gate {
             "tool_call_is_parsed",
             scripted_call(&template, &scripted, &dir)?,
         );
-        ok &= two_slot_clauses(&c, &dir)?;
+        ok &= two_slot_clauses(&c, &dir, points)?;
         ok &= host_share_serves_a_turn(&c, &dir)?;
         let named = dir.join("Hy4.1-flash-00001-of-00001.gguf");
         linked(&named)?;

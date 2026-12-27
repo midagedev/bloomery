@@ -446,8 +446,9 @@ A paged load serves differently:
 - Qwen3.8 steps one column on a paged plan. With no `--parallel` it serves one slot and the MTP draft stays off; a set
   `--parallel` is served as asked, and one the room's floor cannot hold is refused by name. A set
   `BLOOMERY_DRAFT=mtp` runs. Under `--place bp` each slot steps alone.
-- Qwen3.8's prompt cache defaults to 0 on a plan the tier splits; GLM-5.3's default counts the arena inside the host
-  need. `--cache-ram` sets the budget past both.
+- The prompt cache of Qwen3.8, GLM-5.4, Ling-3.3-flash, Hy4, MiniMax-M3, Muse Spark, Mistral 5 and Mistral Large 4
+  defaults to 0 on a plan the tier splits; GLM-5.3's default counts the arena inside the host need. `--cache-ram` sets the budget
+  past both.
 - Adaptive residency (section 5.5) follows the model's placement and room rules on a paged plan too; paging alone
   does not turn it off. Set `BLOOMERY_RESIDENCY=off` for a fixed placement.
 - GLM-5.3's NextN draft layer's routed experts are host experts too, so the trunk's room is the host room less them.
@@ -562,10 +563,10 @@ choice print none. The records go to stderr in the server.
 
 ## 6. Memory beside the weights
 
-**The prompt cache** (V4.1, Qwen3.8, GLM-5.3, MiMo, MiniMax-M3, Muse Spark, Muse Glimmer, Mistral Large 4, Mistral 5,
-Ling-3.3-flash, Hy4). `--cache-ram` (MiB; `0` turns it off) keeps saved sequence states in host RAM, so a request that shares
-a prefix with an earlier one restores it, even after another request used the slot. By default the budget is the lesser
-of 8 GiB and half the host RAM the plan leaves, with every slot's checkpoints and the residency's churn pool counted in.
+**The prompt cache** (V4.1, Qwen3.8, GLM-5.3, GLM-5.4, MiMo, MiniMax-M3, Muse Spark, Muse Glimmer, Mistral Large 4,
+Mistral 5, Ling-3.3-flash, Hy4). `--cache-ram` (MiB; `0` turns it off) keeps saved sequence states in host RAM, so a
+request that shares a prefix with an earlier one restores it, even after another request used the slot. By default the
+budget is the lesser of 8 GiB and half the host RAM the plan leaves, with every slot's checkpoints and the residency's churn pool counted in.
 llama-server's `-1` (no limit) is refused: the cache is host memory beside the load, so it always has a budget.
 
 - A request that continues an earlier conversation restores that state. A request that shares only part of an earlier
@@ -1740,7 +1741,7 @@ with the seat's usage, before `--hf` downloads anything.
 | `solar2`, `nemotron`, `raon1`, `kimik3`, `ernie55` | N or `auto` | no, slots step in turn | no | no | no | |
 | `mistral5` | N or `auto` | no, slots step in turn | yes | no | yes | |
 | `inkling2` | N or `auto` | no, slots step in turn | no | no | yes | |
-| `glmloop` | 1 | | no | no | no | |
+| `glmloop` | 1 | | yes | no | no | `--cache-type-k\|-ctk` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
 | `ling33` | N or `auto` | yes, four slots a pass | yes | no | no | `--cache-type-k\|-ctk` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
 | `host` | 1 | | no | no | no | |
 | `decide` | one request at a time | | no | yes | Clef only | `--head`, `--head-config` |
@@ -1809,8 +1810,23 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   ([quantize.md](quantize.md#glm-54)); the gates hold a cut of the model in both to the same bits. A key the reader
   does not know, or a tensor type the engine does not run, is refused by name. The template opens the think span on
   every reply, so thinking is not switched off; `reasoning_effort` `low` or `high` sets its effort, and anything else
-  is the template's `max`. A chat's next turn keeps the prefix it shares with the slot, and one that parts deep inside
-  it goes back to the nearest checkpoint. The card's routed experts follow the text (`BLOOMERY_RESIDENCY`, on by
+  is the template's `max`. A chat's next turn keeps the prefix it shares with the slot where the two part within the
+  last 512 positions read; a request that parts from it earlier goes back to the nearest checkpoint, or to the start. A
+  prompt leaves one at its start, 32 ids before its end, at its end, every 16,384 positions and where a user's message
+  opens (512 ids or more into the call), so a request that edits the last message, or opens another conversation under
+  the same system prompt, reads that message alone. A conversation another one interrupts waits in the prompt cache
+  (`--cache-ram`) with its first and its last checkpoint, the last user message's and those at 16,384 positions and its
+  doublings, and comes back from there; the slot's files and the cache files (`--slot-save-path`) hold the same. A
+  cache file names the cache form its rows are in (`--cache-type-k`), so a server that runs another refuses it by name.
+  One such state is 37,824 bytes a position in the default cache form and 1.5 MB for each checkpoint and for the end of
+  the conversation [derived]: 0.47 GB at 12,288 positions, 4.57 GB at 120,452 and 9.93 GB at 262,144. The default budget
+  is never more than 8 GiB, which is one conversation of at most 226,789 positions [derived]: to keep a longer one, start
+  the server with `--cache-ram 9468` or more. The experts take the host's RAM first, so where they leave little the
+  default budget is small, and where part of them is read from the drive it is 0 (the start's `cache ram=` line, whose
+  `paged=` counts those). A budget you set is not taken from the experts either:
+  on a host without the RAM for both, set `BLOOMERY_HOST_ROOM` to the free RAM less the budget, in bytes, and more of
+  the experts are read from the drive. The host memory the checkpoints of the whole context take (33 MB at 262,144
+  positions [derived]) is counted in the plan and held from the start. The card's routed experts follow the text (`BLOOMERY_RESIDENCY`, on by
   default), and a looped layer's picks count at both of its visits; an answer can then depend on the requests before
   it, and `off` keeps the plan's experts for repeatable text. With `--ctx-size` unset it serves 262,144 positions. The
   plan counts the cache at 8,192 of them and leaves the rest of an RTX 5090 to 1,509 experts (the server's `--plan` on
@@ -1841,8 +1857,7 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   `BLOOMERY_XSTREAM=split` streams a part of a shorter prompt's experts as well: it reads 542 ids in 7.1 s instead of
   11.7 s, and the room of its ring takes 4.6 % off the settled decode. A client that leaves during its prompt is
   noticed when the prompt has run. Not served: an image, a draft (no next-token layer is run, and the published file
-  holds none), a second slot, `--cache-ram` and slot files; the support table ([support.md](support.md)) has a line for
-  each.
+  holds none) and a second slot; the support table ([support.md](support.md)) has a line for each.
 - **The ling33 seat (Ling-3.3-flash).** `bloomery-serve --model ling33 -m <first shard>` serves text in,
   text and tool calls out. It reads the GGUF `bloomery-quantize` writes from the publisher's checkpoint (architecture word
   `bailingmoe3`). Our own file is

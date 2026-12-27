@@ -432,7 +432,10 @@ impl Family for Hy4 {
         slot_ctx: usize,
         inputs: &PlanInputs,
     ) -> Result<u64, GateError> {
-        tiered::cache_budget(ram, plan, pool, slot_ctx, |n| seq::seq_bytes(&inputs.hp, n))
+        let beside = (pool, (inputs.checkpoints, inputs.prompt_host));
+        tiered::cache_budget_beside(ram, plan, beside, slot_ctx, |n| {
+            seq::seq_bytes(&inputs.hp, n)
+        })
     }
 
     fn snapshot_size(m: &mut GpuModel<bloomery_gpu_hy4::Body>) -> Result<Option<u64>, GateError> {

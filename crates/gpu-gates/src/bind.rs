@@ -1499,8 +1499,9 @@ pub struct CacheRam {
     /// tier (`HostTotals::nvme_expert_bytes`), 0 on a plan the tier did not
     /// split; above 0 the default budget is 0 (the type's doc).
     pub paged: u64,
-    /// The checkpoint bytes the plan's machine reserves
-    /// (`residency38::checkpoints_reserved`), 0 for a load that pins none.
+    /// The checkpoint bytes the plan counts, those its machine reserves
+    /// (`residency38::checkpoints_reserved`) or those its family's inputs
+    /// price (`PlanInputs::checkpoints`), 0 for a load that pins none.
     /// Inside `need` already; kept here for the line.
     pub checkpoints: u64,
     /// Why the default budget is 0, named for the line's `why=` term: the

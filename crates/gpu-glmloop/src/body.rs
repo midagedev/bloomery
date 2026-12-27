@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use bloomery_gpu::arch::hybrid::{Acts, DecodeInput};
 use bloomery_gpu::checkpoint::Checkpoints;
+use bloomery_gpu::checkpoint::saved::Identity;
 use bloomery_gpu::damp_gate::DampGateKernels;
 use bloomery_gpu::head::{Head, HeadNorm};
 use bloomery_gpu::head_up::HeadCols;
@@ -57,7 +58,7 @@ use runtime::layer::{Layer as LayerKind, hosted};
 use crate::attn::{IndexStore, Kernels, LayerStore, Scratch, Words};
 use crate::ffn::{self, Routed};
 use crate::prefill::{Prefill, T_MAX};
-use crate::rings;
+use crate::rings::{self, Rings};
 use crate::taps::Taps;
 use crate::tensors::{self, Gate, Layer};
 
@@ -144,6 +145,8 @@ pub struct Body {
     /// Per stored layer: its kind, its attention and its stores.
     pub(crate) kinds: Vec<LayerKind>,
     pub(crate) layers: Vec<Layer>,
+    /// The looped layers' rings, windows into the stores below: declared, and so dropped, ahead of them.
+    pub(crate) rings: Rings,
     pub(crate) stores: Vec<LayerStore>,
     /// The card copy a prompt pass reads a layer's cached rows from; `None` where no page of them may
     /// leave the card.
@@ -169,12 +172,31 @@ pub struct Body {
     pub(crate) embed: EmbedTable,
     pub(crate) table: RopeTable,
     stages: Stages,
+    /// What a saved sequence of this load belongs to ([`crate::seq`]).
+    pub(crate) who: Identity,
     /// The ring rows a cut past the ring's reach goes back to ([`crate::rings`]).
     pub(crate) ckpt: Checkpoints,
+    /// Where the next prompt call takes a point for a user's message ([`Body::turns_of`]).
+    pub(crate) turns: Vec<u32>,
     /// The end the ring's rows stand at: one past the highest position a step or a prompt unit wrote,
     /// whatever was cut by position since; after a checkpoint is put back, its
     /// [`runtime::stores::ring_written_end`].
     pub(crate) written: u32,
+}
+
+/// The u16 values of a cache row whose latent is stored in `kv`: the roped key values in f16, then the
+/// latent. Refused by name for a form the latent is no whole blocks of.
+pub(crate) fn cache_row(hp: &Hparams, kv: KvSideFmt) -> Result<usize, GpuError> {
+    let latent = kv.packed_row_u16s(hp.kv_lora).ok_or_else(|| {
+        GpuError::shape(
+            WHAT,
+            format!(
+                "a latent of {} values is not whole blocks of {kv}",
+                hp.kv_lora
+            ),
+        )
+    })?;
+    Ok(hp.rope_dims + latent)
 }
 
 impl Shape {
@@ -199,15 +221,6 @@ impl Shape {
                 .map_err(|_| GpuError::shape(WHAT, format!("{what} {v} is past a u32 row")))
         };
         let kv = inputs.kv.latent_kv();
-        let latent_row = kv.packed_row_u16s(hp.kv_lora).ok_or_else(|| {
-            GpuError::shape(
-                WHAT,
-                format!(
-                    "a latent of {} values is not whole blocks of {kv}",
-                    hp.kv_lora
-                ),
-            )
-        })?;
         Ok(Shape {
             hidden: hp.n_embd,
             heads: hp.n_head,
@@ -217,7 +230,7 @@ impl Shape {
             latent: hp.kv_lora,
             rope: hp.rope_dims,
             kv,
-            kv_row: hp.rope_dims + latent_row,
+            kv_row: cache_row(hp, kv)?,
             idx_heads: hp.indexer_heads,
             idx_d: hp.indexer_d,
             top_k: hp.indexer_top_k,
@@ -494,6 +507,7 @@ impl Body {
         let prompt_reserve = inputs
             .prompt_batch_bytes(plan.machine)
             .map_err(|e| GpuError::plan(WHAT, e))?;
+        let region = hp.region.start..hp.region.end;
         let body = Body {
             visits,
             listers,
@@ -509,6 +523,7 @@ impl Body {
             s: Scratch::new(stream, &sh)?,
             rows: Rows::new(stream, &sh)?,
             layers,
+            rings: Rings::of(gpu.context(), &stores, &region, sh.ring)?,
             stores,
             stage: stage.transpose()?,
             rooms: RoomBook::new(engine, plan.kv_floor),
@@ -526,7 +541,9 @@ impl Body {
                 cs_bits: PinnedStage::new(pinned, sh.rope)?,
                 host_cs: Vec::with_capacity(sh.rope),
             },
-            ckpt: rings::checkpoints(gpu.context(), &sh, &(hp.region.start..hp.region.end))?,
+            who: Identity::of_load(Arch::GlmLoop.name(), file, gpu, ctx)?,
+            ckpt: rings::checkpoints(gpu.context(), &sh, &region)?,
+            turns: Vec::new(),
             written: 0,
             sh,
         };
@@ -669,6 +686,7 @@ impl ChainBody for Body {
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
         self.reset_rooms(gpu, |body| {
             body.ckpt.clear();
+            body.turns.clear();
             body.written = 0;
             Ok(())
         })

@@ -322,7 +322,8 @@ impl<R: RouterEntry + 'static> Family for Ling33<R> {
         inputs: &PlanInputs,
     ) -> Result<u64, GateError> {
         let point = seq::price(&inputs.hp)?.point_bytes;
-        tiered::cache_budget(ram, plan, pool, slot_ctx, |n| seq_bytes(inputs, point, n))
+        let beside = (pool, (inputs.checkpoints, inputs.prompt_host));
+        tiered::cache_budget_beside(ram, plan, beside, slot_ctx, |n| seq_bytes(inputs, point, n))
     }
 
     fn snapshot_size(m: &mut GpuModel<Body<R>>) -> Result<Option<u64>, GateError> {
