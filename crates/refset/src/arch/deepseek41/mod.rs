@@ -1,8 +1,6 @@
 //! The DeepSeek-V4.1-Flash families: the node dumps of the fixture file in [`fixture`], by the
-//! sink-fixed ik tree, [`IK_BUILD`].
-//!
-//! PIN(2026-11-18): the real-file ik node dumps, the candidate-mask set and the greedy sets retired; ik cannot read bq3km's engram schema; the fixture node dumps carry V4.1's ik comparison, so the architecture has no real node-dump family
-//! PIN(2026-11-18): the DSpark draft set (`ref-draft/code64_n32_w3`) and the KLD bases (`ikppl/kldbase-c2048x4`, `kldbase-c512x16`) retired with them; they were dumped from the Q3_K_M file and ik cannot read bq3km
+//! sink-fixed ik tree, [`IK_BUILD`]. The architecture has no family of the served file's dumps: ik cannot read its engram
+//! schema.
 
 use crate::RefError;
 use crate::family::Family;

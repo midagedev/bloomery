@@ -527,10 +527,6 @@ impl Gguf {
         self.arch_get_u64("expert_used_count")
     }
 
-    pub fn embedding_length(&self) -> Option<u64> {
-        self.arch_get_u64("embedding_length")
-    }
-
     /// Number of tensors.
     pub fn tensor_count(&self) -> usize {
         self.tensors.len()

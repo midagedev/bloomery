@@ -268,9 +268,6 @@ pub enum GpuError {
         what: &'static str,
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    /// The file declares an architecture the model crate knows but this
-    /// crate has no engine for; the string is the name the file declares.
-    UnsupportedArch(String),
     /// The card and the hybrid host tier lost step with each other: a go that
     /// did not land in time, a card that ran ahead of the host, a handoff of
     /// another sequence number or layer. The tier has released every pending
@@ -692,7 +689,6 @@ impl std::fmt::Display for GpuError {
             GpuError::State { what, missing } => write!(f, "{what}: {missing}"),
             GpuError::Model(e) => write!(f, "{e}"),
             GpuError::Plan { what, source } => write!(f, "{what}: {source}"),
-            GpuError::UnsupportedArch(name) => write!(f, "unsupported architecture {name:?}"),
             GpuError::Protocol { what, detail } => write!(f, "{what}: {detail}"),
             GpuError::Unsettled {
                 what,

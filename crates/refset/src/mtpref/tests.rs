@@ -1,6 +1,5 @@
-use super::{Graph, MtpSet};
+use super::{Draft, Graph, MtpSet, Plain};
 use crate::RefError;
-use crate::dsref::{Draft, Plain};
 use crate::family::{Build, Family, Identity};
 use crate::ik::{FileElem, Layout, RowKind};
 use std::path::{Path, PathBuf};
@@ -43,6 +42,8 @@ const INPUT: &str =
     "input\tinp_tokens\t0\ti32\t2\t1\t1\t1\t8\t30\tNONE\t1\t0\t-\t-\t0\t-\t1\tupdate";
 const INT: &str = "int\tinp_tokens\t0\tinput\ti32\ti32\tflat\t2\t8\t30\t16\tb0.update.inp_tokens.0.input.i32\t0\t-\t1\tupdate";
 
+const SKIP: &str = "skip\tcache_k_l45\t0\tq8_0\tquantized\t0\t-\t1\tupdate";
+
 /// Block 0 from the carry-less start token 4: proposal 15 accepted, the
 /// target's bonus 99; block 1 from the carry 99: proposal 20 rejected for 21.
 const BLOCKS: [&str; 4] = [
@@ -82,7 +83,7 @@ fn write_set(dir: &Path, model: &str, build: &str, arch: &str, rows: &[&str], co
 
 /// The family's own set: the file, build and arch it pins, every row kind.
 fn own_rows() -> Vec<&'static str> {
-    let mut rows = vec![WARMUP, GEN, UPDATE, INPUT, INT, "plain\t130\t7"];
+    let mut rows = vec![WARMUP, GEN, UPDATE, INPUT, INT, SKIP, "plain\t130\t7"];
     rows.extend(BLOCKS);
     rows
 }
@@ -98,9 +99,9 @@ fn remove(dir: &Path) {
 
 /// Every row kind reads by its column line: a node's dims, op and sources in
 /// its block and graph, an input and its integer twin, the proposals, the
-/// verify rows with their targets past the carry, a plain step; a file's
-/// name carries its block and its graph; the family's check passes and
-/// states the file and the build.
+/// verify rows with their targets past the carry, a plain step; a `skip` row
+/// names no file and is no error; a file's name carries its block and its
+/// graph; the family's check passes and states the file and the build.
 #[test]
 fn an_mtp_set_reads_by_its_column_lines() {
     let dir = set_dir("read");
@@ -279,6 +280,61 @@ fn an_unknown_graph_label_is_malformed() {
     remove(&dir);
 }
 
+/// The prompt's ids read from one `# tokens` line: an id that is no number, or
+/// a second line, is `Malformed` naming it.
+#[test]
+fn the_prompt_ids_read_once() {
+    let dir = set_dir("tokens");
+    write_set(&dir, MODEL, MTP_BUILD, ARCH, &own_rows(), true);
+    let path = dir.join("MANIFEST.tsv");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"));
+    for (lines, want) in [
+        ("# tokens\t4,x7", "tokens \"x7\""),
+        ("# tokens\t4\n# tokens\t4", "a second # tokens line"),
+    ] {
+        std::fs::write(&path, text.replacen("# tokens\t4,8,15", lines, 1))
+            .unwrap_or_else(|e| panic!("{e}"));
+        match MtpSet::read(&dir) {
+            Err(RefError::Malformed { what, .. }) => assert!(what.starts_with(want), "{what}"),
+            r => panic!("{lines:?}: {r:?}"),
+        }
+    }
+    remove(&dir);
+}
+
+/// `row` with field `field` (its column line's name) replaced by garbage must
+/// be `Malformed` naming the field, never a count read as 0.
+fn garbage(row: &str, columns: &str, field: &str) {
+    let names: Vec<&str> = columns.trim_start_matches("# ").split('\t').collect();
+    let at = names
+        .iter()
+        .position(|n| *n == field)
+        .unwrap_or_else(|| panic!("no {field} column"));
+    let mut f: Vec<&str> = row.split('\t').collect();
+    f[at] = "x7";
+    let bad = f.join("\t");
+    let dir = set_dir(&format!("garbage-{field}-{}", &row[..3]));
+    write_set(&dir, MODEL, MTP_BUILD, ARCH, &[&bad], true);
+    match MtpSet::read(&dir) {
+        Err(RefError::Malformed { what, .. }) => {
+            assert!(what.starts_with(&format!("{field} \"x7\"")), "{what}");
+        }
+        r => panic!("{field}: {r:?}"),
+    }
+    remove(&dir);
+}
+
+/// A dim of a node or input row, or an int row's count, that is no number is
+/// `Malformed`.
+#[test]
+fn a_garbage_dim_or_count_is_malformed() {
+    for field in ["ne0", "ne1", "ne2", "ne3"] {
+        garbage(UPDATE, COLUMNS[0], field);
+        garbage(INPUT, COLUMNS[2], field);
+    }
+    garbage(INT, COLUMNS[1], "count");
+}
+
 /// `blocks` in place of the set's own draft and verify rows must be
 /// `Malformed` with `want` in the reason, by the block.
 fn bad_blocks(what: &str, blocks: &[&str], want: &str) {
@@ -366,8 +422,10 @@ fn a_node_file_of_another_length_is_malformed() {
     remove(&dir);
 }
 
+/// An integer file holds as many values as its row's `ne`: one of fewer, or
+/// with a partial value, is `Malformed`, never a shorter list.
 #[test]
-fn an_integer_file_with_a_partial_value_is_malformed() {
+fn an_integer_file_of_another_length_is_malformed() {
     let dir = set_dir("i32-partial");
     let set = open_own(&dir, &own_rows()).unwrap();
     let row = set.find(0, Graph::Update, "inp_tokens", 0).unwrap();
@@ -375,6 +433,11 @@ fn an_integer_file_with_a_partial_value_is_malformed() {
     let bytes: Vec<u8> = [14i32, 16].iter().flat_map(|v| v.to_le_bytes()).collect();
     std::fs::write(&file, &bytes).unwrap();
     assert_eq!(set.i32s(row, Layout::Flat).unwrap(), [14, 16]);
+    std::fs::write(&file, &bytes[..4]).unwrap();
+    assert!(matches!(
+        set.i32s(row, Layout::Flat),
+        Err(RefError::Malformed { .. })
+    ));
     for extra in 1..=3 {
         let mut partial = bytes.clone();
         partial.extend(std::iter::repeat_n(0, extra));

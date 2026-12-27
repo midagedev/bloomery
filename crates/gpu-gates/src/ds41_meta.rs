@@ -79,14 +79,4 @@ impl<S> RopeMeta<S> {
             ring: usize::try_from(u("attention.sliding_window")?)?,
         })
     }
-
-    /// The rope of layer `l`'s heads: ik's `use_compress_rope` is
-    /// `compress_ratios[l] != 0`.
-    pub fn head_spec(&self, l: usize) -> Result<(&S, &'static str), GateError> {
-        match self.ratios.get(l) {
-            Some(0) => Ok((&self.window, "window")),
-            Some(_) => Ok((&self.yarn, "yarn")),
-            None => Err(format!("layer {l} has no compress ratio").into()),
-        }
-    }
 }

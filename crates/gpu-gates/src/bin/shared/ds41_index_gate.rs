@@ -651,7 +651,6 @@ pub fn run() -> Result<(), GateError> {
     }
     ok &= clustered_case(&cx, 32_768, 13)?;
     ok &= replay(&cx)?;
-    // PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
     ok &= failed == 0;
     println!(
         "gate_deepseek41_index: {layers} layer cases, {failed} failed; identity, attention, depth \
@@ -853,7 +852,6 @@ fn gate_layer(cx: &mut Cx, label: &str, step: &Step, l: usize) -> Result<bool, G
     let shape = list_shape(&a.list, k, n_vis);
     let iii_ok = rule_off == 0 && exact && shape;
 
-    // PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
     let pass = i_ok && ii_ok && iii_ok && a.hist_zero && rerun;
     println!(
         "layer step={label} layer={l} n_vis={n_vis} rows={rows} top_k={k} — (i) q_rule_bits={q_rule} \

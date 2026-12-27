@@ -6,8 +6,6 @@
 //! counts, its reruns, its graphs against its eager twin. No tap is judged
 //! against another engine's.
 //!
-//! PIN(2026-11-18): the ik taps of every row and rule, `draft_argmax` and the router ids against ik's, the set's mask decode, the accept counts and the shared expert's rule diag retired with the dsref set `code64_n32_w3`, which was dumped from the Q3_K_M file; ik cannot read bq3km.
-//!
 //! Inputs. `N_BLOCKS` seeded blocks (`seeded_block`), shaped as a code
 //! prompt's: block 0 sees `PROMPT_ROWS` committed ring rows, each later
 //! block `BLOCK_WIDTH` more, and a block's rope positions run on from its

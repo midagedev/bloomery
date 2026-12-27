@@ -84,9 +84,8 @@ impl FileElem {
 
 /// A manifest name as the stem of its files: every `/`, `\` and space
 /// becomes `_`, which keeps the name one path element. This is `safe_name`
-/// in `tools/ref/dump_ref.cpp` and `dump_draft.cpp`. The manifest keeps the
-/// raw name, so a file name formed from a row goes through
-/// [`dump_file_name`], which calls this.
+/// in `tools/ref/ref_tensor_io.h`. The manifest keeps the raw name, so a file
+/// name formed from a row goes through [`dump_file_name`], which calls this.
 pub fn dump_stem(name: &str) -> String {
     name.replace(['/', '\\', ' '], "_")
 }
@@ -824,8 +823,8 @@ fn parse_narrow<T: TryFrom<u64>>(s: &str, at: At) -> Result<T, RefError> {
         .map_err(|_| RefError::malformed(at, format!("{s:?} is out of range")))
 }
 
-/// A `tensor` or `input` row, by its kind's column names. A draft set's rows
-/// ([`crate::dsref`]) carry these columns and more; the rest are its own.
+/// A `tensor` or `input` row, by its kind's column names. An MTP draft set's
+/// rows ([`crate::mtpref`]) carry these columns and more; the rest are its own.
 pub(crate) fn parse_ref_row(
     kind: RowKind,
     cols: &Columns,

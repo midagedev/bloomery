@@ -41,7 +41,6 @@
 //! commit refuse, refused by name before any launch.
 //!
 //! No clause here reads ik's dump.
-//! PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
 
 use bloomery_gpu::{DeviceTensor, Fault, FaultSink, FaultSite, Gpu, GpuError, LAYER_NONE};
 use bloomery_gpu_deepseek41::attn::{
@@ -132,7 +131,6 @@ pub fn run() -> Result<(), GateError> {
         "ds41_ring_commit",
     ])?;
     let mut kernel_max = 0.0f32;
-    // PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
     ok &= graph_replay(&gpu, &kernels, &set, &sinks)?;
     ok &= depth_case(
         &kernels,

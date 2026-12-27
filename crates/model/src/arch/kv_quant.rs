@@ -252,18 +252,6 @@ impl KvSideFmt {
             }
         }
     }
-
-    /// Effective bits per stored scalar value.
-    #[must_use]
-    pub const fn bits_per_value(self) -> f32 {
-        match self {
-            KvSideFmt::F16 => 16.0,
-            KvSideFmt::Q8_0 => 8.5,
-            KvSideFmt::Hq4_1 => 5.0,
-            KvSideFmt::Hq4 => 4.5,
-            KvSideFmt::Hq3 => 3.5,
-        }
-    }
 }
 
 impl fmt::Display for KvSideFmt {

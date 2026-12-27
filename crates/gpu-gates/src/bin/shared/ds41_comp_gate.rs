@@ -8,7 +8,6 @@
 //! head order at the score level, and its refusals and faults.
 //!
 //! No clause here reads ik's dump.
-//! PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
 
 use std::f32::consts::FRAC_1_SQRT_2;
 
@@ -124,7 +123,6 @@ pub fn run() -> Result<(), GateError> {
         idx_in,
         meta,
     };
-    // PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
     let pass = input_key_section(&cx)?;
     println!("gate_deepseek41_comp: idx_input — {}", verdict(pass));
     if !pass {

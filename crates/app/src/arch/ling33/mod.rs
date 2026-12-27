@@ -19,7 +19,7 @@ use bloomery_gpu::{Gpu, GpuError, GpuModel};
 use bloomery_gpu_ling33::draft::pass::MAX_ROWS;
 use bloomery_gpu_ling33::prefill::{prefill, prompt_call, set_prefill_group};
 use bloomery_gpu_ling33::seq::{self, CHECKPOINT_EVERY, CHECKPOINT_SPARE};
-use bloomery_gpu_ling33::{Body, PromptBody, Released, price_slots, verify_bytes};
+use bloomery_gpu_ling33::{Body, PromptBody, price_slots, verify_bytes};
 use bloomery_levers::{BonusPick, HostCfg};
 use gguf::Split;
 use model::arch::ling33::batch::configure_group;
@@ -35,9 +35,6 @@ use crate::Keep;
 pub mod dspark;
 
 const WHAT: &str = "bailingmoe3 session";
-
-/// A session of the released Ling 3.3 Flash.
-pub type LingSession = crate::Session<Body<Released>>;
 
 /// The prompt group's units priced into the plan's prompt reserve, the checkpoints the body pins into its
 /// host term and what the sequences past the first make ([`price_slots`]). The one pricing of a run's plan

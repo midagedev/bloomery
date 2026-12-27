@@ -12,8 +12,6 @@
 //!    and every tensor of the file is one of them or one the step does not
 //!    read.
 //!
-//! PIN(2026-11-18): the real-file ik sets retired; ik cannot read bq3km's engram schema; the layer kinds against the graph ik built from the file (`LayerKind`'s flags and sources against the oracle manifests' nodes) left with them and no fixture set carries the shared 5-token prefill that clause read
-//!
 //! `hw_`: needs the V4.1 shards on the box (`just gate-ds41-meta`); `BLOOMERY_V41_MODEL` names
 //! another first shard. Headers only: seconds.
 

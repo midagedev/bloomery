@@ -43,8 +43,6 @@
 //!    leaves f32) against the host transcription, gate·up and down, bit for
 //!    bit — ggml's half rule for every byte.
 //!
-//! PIN(2026-11-18): the dsref set's oracle diagnostics (ik's router and experts on block 0 layer 0) retired with the set; ik cannot read bq3km's engram schema; they pinned nothing
-//!
 //! The bound of item 2. A value `x` of a 128-value block with scale `d =
 //! amax/127` is stored as `q·d`, `|q·d − x| ≤ (d/2)(1 + 256u)` (the rounding
 //! of `x/d` adds at most `127u` to the half step). A dot `Σ w_i x_i` with

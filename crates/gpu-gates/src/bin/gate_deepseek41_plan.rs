@@ -2,8 +2,6 @@
 //! the graph inputs of ik's dumps of the fixture file, bit for bit. Host only: no card, no gate
 //! lock.
 //!
-//! PIN(2026-11-18): the real-file ik sets retired; ik cannot read bq3km's engram schema; the fixture sets fx_ref_deepseek41_{step4,d1n,d1,d2}_every_node carry the decode-step sets and no fixture set carries the five-token batch set from position 0
-//!
 //! The sets are the fixture family's decode-step sets, one fixture-oracle clause each; the real
 //! tier leaves them to the fixture tier. A set's header names its sequence (`# tokens`) and the
 //! step's position (`# decode_pos`: the step runs the last token, the rest is its history —

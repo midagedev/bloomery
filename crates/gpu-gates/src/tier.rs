@@ -1149,23 +1149,17 @@ pub fn acts_in(tier: Tier, real: &[&'static str]) -> Vec<&'static str> {
 }
 
 /// The clauses decided so far in this process: how many ran and how many were left to the real
-/// tier, as the gate's closing line prints them ([`fixture_only`] counts the third kind).
+/// tier, as the gate's closing line prints them.
 #[must_use]
 pub fn tally() -> (usize, usize) {
     let (ran, left, _) = TALLY.counts();
     (ran, left)
 }
 
-/// The fixture-oracle clauses this process's real tier left to the fixture tier.
-#[must_use]
-pub fn fixture_only() -> usize {
-    TALLY.counts().2
-}
-
 /// The check that every [`Tag::FixtureOracle`] clause a gate declares was decided: `declared` is
 /// the count the gate states beside its clauses. In the fixture tier it is held equal to the
 /// fixture-oracle clauses that ran (their [`FIXTURE_ORACLE`] lines), in the real tier to the
-/// clauses left to the fixture tier ([`fixture_only`], the [`FIXTURE_ONLY`] lines), so a clause
+/// clauses left to the fixture tier (the [`FIXTURE_ONLY`] lines), so a clause
 /// that did not run, or one the gate does not declare, ends the gate by name instead of passing
 /// as one clause fewer or more. Equal counts print nothing; the gate prints its [`tally_line`]
 /// as it does without the check.

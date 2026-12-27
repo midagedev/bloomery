@@ -52,8 +52,6 @@
 //! run of [`COLLAPSE`] or more generated tokens that repeat with period 1 or
 //! 2 (one token, or two alternating); a position whose eager
 //! argmax is not the engine's token.
-//!
-//! PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
 
 #[cfg(feature = "deepseek41")]
 fn main() -> std::process::ExitCode {
@@ -331,7 +329,6 @@ mod gate {
             println!("free: prompt {FREE_TEXT:?} ids {free_prompt:?}");
             let arm = run_arm(&mut m, &mut head, free_prompt, args.n_gen, Some(eos))?;
             pass &= arm.report("free", free_prompt.len());
-            // PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
         }
         if args.trigger {
             let fed: Vec<u32> = prompt.iter().chain(&TRIGGER).copied().collect();

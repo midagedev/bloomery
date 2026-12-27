@@ -95,7 +95,8 @@ they exist (round 1 adds them), so this table is a reading, not a count:
 
 - `serve::Engine` (`crates/serve/src/engine.rs:255`) needs `tokenizer`, `prefill` and `next`; the rest (marks, slots,
   drafts) has defaults. Its implementations over a real model are `GpuModel<B>` (`crates/gpu/src/model.rs:3290`),
-  `AnyEngine` (`crates/gpu-gates/src/engine.rs:93`, arms `Deepseek2` and `Qwen3moe`, both card), the seats'
+  `AnyEngine` (`crates/gpu-gates/src/engine.rs:93`, arms `Deepseek2` and `Qwen3moe`, both card; removed 2026-12-27:
+  `generate` and `gate_e2e` open `Deepseek2Model` themselves), the seats'
   `SeatEngine` (`bind.rs:3484`) and Metal's `TargetEngine<T: runtime::Target>` (`crates/metal/src/server.rs:35-74`).
   `TargetEngine` is host code built on every OS (`crates/metal/src/lib.rs:56-57`); `crates/serve` does not depend on
   `bloomery-runtime` today.
@@ -106,7 +107,7 @@ they exist (round 1 adds them), so this table is a reading, not a count:
   (`stores.rs`), recurrent checkpoints (`seqstate.rs`) and the MTP draft's card-free window (`78237f9d6`).
 - `Target` has two implementations over a real model, `crates/app/src/lib.rs:1176` (over a `GpuModel`) and
   `crates/metal/src/arch/qwen3moe/target.rs:83`; the others are test doubles. The host engine would be the third.
-- `AnyEngine` refuses `deepseek41`, `glm5next` and others by name before any load (`engine.rs:21-29`); each has its own
+- `generate` refuses every architecture but deepseek2 by name before any load (`open_split`); each other has its own
   seat in `bloomery-serve` (`crates/gpu-gates/src/bin/bloomery_serve.rs:1-60`). No seat serves deepseek2.
 - The NVMe expert tier's arena is host code inside the card crate: `crates/gpu/src/host/nvtier.rs:1-16` (8,547 lines
   with `nvtier/`), "lent to the host leg through the model side's `TierSlots` seam". `crates/model` cannot depend on
@@ -123,7 +124,7 @@ The plan's executor fact becomes per site; every card body routes each site to a
 copy across PCIe where two neighbouring sites run on different sides.
 
 - **Owners touched:** `crates/placement` (executor per site), `GpuModel` (`crates/gpu/src/model.rs`: graphs, arena,
-  fault word, all CUDA objects; it opens with `Gpu::new()`, `crates/gpu-gates/src/engine.rs:82`), and every body: `Deepseek41Chain`
+  fault word, all CUDA objects; it opens with a `Gpu`), and every body: `Deepseek41Chain`
   (`crates/gpu-deepseek41`, 42,683 lines), `Qwen35Body`/`Qwen38Body` (`crates/gpu/src/arch/qwen3moe`, 46,430),
   `Glm5nextBody` (`crates/gpu-glm5next`, 14,939), then the other bodies of `accepts.rs:17-60`.
 - **Lines `[estimate]`:** the host kernels of §2.2 (they are needed either way), plus an executor branch and its

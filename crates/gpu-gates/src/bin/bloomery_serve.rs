@@ -2697,7 +2697,9 @@ models (the --model word is optional with a model file: the file's architecture 
             };
             const NONE: &[(&str, &str)] = &[];
             const KEY: &[(&str, &str)] = &[("LLAMA_API_KEY", "sk-var")];
-            let cases: [(&str, &[(&str, &str)], &[&str]); 8] = [
+            /// A command line, the variables set, and the keys the start takes.
+            type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
+            let cases: [Case; 8] = [
                 ("--slot-save-path /d --api-key sk-one", NONE, &["sk-one"]),
                 (
                     "--slot-save-path /d --no-keep-cache --api-key sk-one",

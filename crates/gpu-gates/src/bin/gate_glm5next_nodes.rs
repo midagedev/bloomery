@@ -1,4 +1,6 @@
-//! Compare a GLM node host tier with the same build's local CPU tier.
+//! Writes the stepped history of GLM-5.3-Flash's paged host tier to a file (`shared/node_history.rs`): the tier on the node
+//! `BLOOMERY_TIER_NODES` names, or on this machine's CPU when it is unset. Comparing the two files of one build is the
+//! caller's; no recipe runs this binary.
 
 #[cfg(feature = "glm5next")]
 fn main() -> std::process::ExitCode {

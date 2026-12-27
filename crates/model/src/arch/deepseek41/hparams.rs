@@ -950,31 +950,6 @@ impl Hparams {
         self
     }
 
-    /// The same model with the candidate mask keeping `blocks` blocks: ik's
-    /// `--override-kv <arch>.attention.candidate_topk_blocks=int:<blocks>`.
-    /// Refused by name for V4, which has no mask, and for a count whose
-    /// fewest candidate rows are fewer than the indexer's top_k.
-    pub fn with_candidate_topk_blocks(mut self, blocks: usize) -> Result<Hparams, ModelError> {
-        let key = format!("{}.{CANDIDATE_TOPK_KEY}", self.model.name());
-        let Some(mask) = self.candidates else {
-            return Err(ModelError::Metadata {
-                key,
-                detail: "cannot be set: the model has no candidate mask".to_string(),
-            });
-        };
-        let mask = CandidateMask::checked(
-            CandidateMask {
-                topk_blocks: blocks,
-                ..mask
-            },
-            None,
-            self.indexer.top_k,
-        )
-        .map_err(|(_, detail)| ModelError::Metadata { key, detail })?;
-        self.candidates = Some(mask);
-        Ok(self)
-    }
-
     /// Layer `l`'s part in the candidate mask: the source layer, every
     /// indexer layer above it a consumer (the reference's `uses_candidates`,
     /// model.py:503), `None` for any other layer and for V4, which has no

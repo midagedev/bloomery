@@ -3458,7 +3458,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         "BLOOMERY_REF_DIR",
         Some("ref/dump.sh"),
         "The directory the C++ dumpers write a reference set into: the staging directory \
-         `tools/ref/dump.sh` and `dump-draft.sh` hand them.",
+         `tools/ref/dump.sh` and `dump-mtp.sh` hand them.",
     ),
     path(
         "BLOOMERY_REF_DSPARK",
@@ -3698,8 +3698,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
     ),
     runner(
         "BLOOMERY_BUILD_BOUND",
-        Some("ref/build-dump-draft.sh"),
-        "Seconds `tools/ref/build-dump-draft.sh` lets the reference build run.",
+        Some("ref/build-dump-mtp.sh"),
+        "Seconds `tools/ref/build-dump-mtp.sh` lets the reference build run.",
     ),
     runner(
         "BLOOMERY_BUILD_ONLY",
@@ -3779,7 +3779,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
     runner(
         "BLOOMERY_DUMP_BOUND",
         Some("ref/dump.sh"),
-        "Seconds the reference dumpers (`tools/ref/dump.sh`, `dump-draft.sh`) may run.",
+        "Seconds the reference dumpers (`tools/ref/dump.sh`, `dump-mtp.sh`) may run.",
     ),
     runner(
         "BLOOMERY_ENGRAM_LEASE",

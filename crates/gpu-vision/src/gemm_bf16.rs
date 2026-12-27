@@ -31,7 +31,7 @@
 //! Scaled residual ([`GemmKernels::enqueue_scaled`], entry `vis_gemm_bf16_scaled_f32`): a branch
 //! that closes onto an f32 residual stream with a per-channel scale (a LayerScale), its own entry
 //! so the others' PTX stays as it is. It has no bf16 rounding of its own: `v = acc + bias[j]`,
-//! `t = scale[j] · v`, `out = resid + t` in f32, each op rounded on its own ([`scaled_ref`]). The
+//! `t = scale[j] · v`, `out = resid + t` in f32, each op rounded on its own. The
 //! accumulator is the other entries', so on the same operands it equals the unbiased F32 store's
 //! (`vis_gemm_bf16_f32`) bit for bit, which the gate checks.
 
@@ -764,13 +764,6 @@ pub fn epilogue_ref(y: u16, epilogue: Epilogue, r: u16) -> u16 {
         Epilogue::Gelu => crate::f32_bf16(gelu_erf(crate::bf16_f32(y))),
         Epilogue::Residual => crate::f32_bf16(crate::bf16_f32(y) + crate::bf16_f32(r)),
     }
-}
-
-/// The scaled residual's epilogue on the host ([`GemmKernels::enqueue_scaled`]): `acc` the
-/// accumulator, the three f32 ops each rounded on its own, none fused.
-#[must_use]
-pub fn scaled_ref(acc: f32, bias: f32, scale: f32, resid: f32) -> f32 {
-    resid + scale * (acc + bias)
 }
 
 /// The widest distance the scaled residual's f32 result can be from the exact

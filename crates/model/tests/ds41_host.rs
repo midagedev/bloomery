@@ -14,7 +14,7 @@
 //! give every token's partial sum bit for bit as the file's layer does; no sidecar at its path
 //! refuses the run by name (`HostR8::at_gate`). `BLOOMERY_R8=off` runs the file's layer alone.
 //!
-//! PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries the routed partial sum against ik's `ffn_moe_out` (the band over the host tier's three stages) and the layers' routing and activations are seeded
+//! The layers' routing and activations are seeded; no clause compares with ik's `ffn_moe_out`.
 //!
 //! `hw_`: needs the V4.1 shards on the box (`just gate-ds41-host`); `BLOOMERY_V41_MODEL` names
 //! another first shard.

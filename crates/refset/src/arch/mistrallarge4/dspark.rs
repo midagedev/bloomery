@@ -21,7 +21,7 @@ pub const DRAFT: &str =
 // the set is dumped again.
 pub const BUILD: &str = "785322d17+patch-d2c7aee326e00f915b8e263df031bb56";
 
-/// The set, under [`crate::data_dir`]: the draft sets' root (`ref-draft`, as ik's DSpark sets), a directory of its own.
+/// The set, under [`crate::data_dir`]: the draft sets' root, `ref-draft`, a directory of its own.
 pub const SET: &str = "ref-draft/ml4_dspark";
 
 /// [`DRAFT`], as the family's `draft_runs`.

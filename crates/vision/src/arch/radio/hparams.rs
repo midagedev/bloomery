@@ -216,12 +216,6 @@ pub(crate) mod tests {
         assert_eq!((limits.min(), limits.max()), (256, 3328));
     }
 
-    /// The header prints the epsilon as 9.999999974752427e-07: that f64 is the f32 1e-6.
-    #[test]
-    fn the_files_epsilon_is_the_f32_one() {
-        assert_eq!(9.999_999_974_752_427e-7_f64 as f32, super::EPS);
-    }
-
     /// Every value this crate does not run is refused, and the error names the key and the value
     /// the file holds.
     #[test]

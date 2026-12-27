@@ -682,7 +682,7 @@ else
   else
     fail 'lease_take waits for a gate lock, then for a compute process' 'the background exclusive lock was not taken'
   fi
-  # A gate lock held by this shell (tools/ref/dump-draft.sh takes the 3090's, then the lease) or an ancestor of it is the run's own: waiting for it
+  # A gate lock held by this shell (a runner that took the 3090's itself, then the lease) or an ancestor of it is the run's own: waiting for it
   # would wait for itself. The stub /proc tree gives this shell the descriptor and the lock line that a real /proc shows.
   run 'lease_take does not wait for a gate lock its own shell holds' 0 '^\[lease\] gate lock .* is held by pid [0-9]+, this runner or an ancestor of it: that gate is the run.s own, not waited for$' \
     env -u BLOOMERY_LEASE_HELD "${GENV[@]}" BLOOMERY_LEASE_LOCK="$GCPU" BLOOMERY_LEASE_PROC="$tmp/aproc" \

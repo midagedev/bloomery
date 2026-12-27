@@ -167,7 +167,6 @@ pub fn clauses(
     // only the state the engine starts from, so the fixture tier runs the equalities on it and the
     // real tier leaves them to it; `--skew-api` runs the same equalities through the engine's own
     // entry on both.
-    // PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; the fixture sets fx_ref_deepseek41_{step4,d1}_every_node cover it
     if c.sets && tier::run_clause(SETS_CLAUSE, Tag::FixtureOracle)? {
         for twin in SETS {
             pass &= set_arms(m, &mut heads, split, hp, twin)?;

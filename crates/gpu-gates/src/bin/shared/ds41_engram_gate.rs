@@ -7,7 +7,6 @@
 //! kernel.
 //!
 //! No clause here reads ik's dump.
-//! PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
 
 use bloomery_gpu_deepseek41::chain::glue::{RowsLevers, StepRows};
 use bloomery_gpu_gates::{GateError, checks_failed, open_split, verdict};
@@ -18,7 +17,6 @@ use model::arch::deepseek41::plan::{Planner, StepPlan};
 
 pub fn run() -> Result<(), GateError> {
     let split = open_split(Arch::Deepseek41, "gate-gpu-ds41-kernels")?;
-    // PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
     let pass = helper_rows(&split)?;
     println!(
         "gate_deepseek41_engram: host rows helper = direct {}",

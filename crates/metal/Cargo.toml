@@ -34,10 +34,6 @@ name = "metal_gemm_time"
 path = "src/bin/metal_gemm_time.rs"
 
 [[bin]]
-name = "metal_rows_time"
-path = "src/bin/metal_rows_time.rs"
-
-[[bin]]
 name = "generate_metal"
 path = "src/bin/generate_metal.rs"
 
@@ -73,10 +69,6 @@ path = "src/bin/gate_metal_qwen4_media.rs"
 [[bin]]
 name = "gate_metal_inkling2_media"
 path = "src/bin/gate_metal_inkling2_media.rs"
-
-[[bin]]
-name = "metal_vision_time"
-path = "src/bin/metal_vision_time.rs"
 
 # The Metal move proof (tools/metal-compare.sh): what a change that should not move a kernel is
 # checked by, in place of a timing sitting. Both are off in every build the gates and the

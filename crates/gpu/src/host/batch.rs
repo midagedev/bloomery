@@ -1927,15 +1927,6 @@ impl<H: HostExperts> HostTier<H> {
         Ok(crate::fault::read_cards(&words[..self.tiers.len()]))
     }
 
-    /// Device bytes the tiers' batch staging holds on the tier cards,
-    /// summed ([`BatchPort::tier_device_bytes`]); 0 before it is made.
-    #[must_use]
-    pub fn tier_batch_bytes(&self) -> usize {
-        self.port.as_ref().map_or(0, |p| {
-            (0..self.tiers.len()).map(|t| p.tier_device_bytes(t)).sum()
-        })
-    }
-
     /// What each tier's batch services have done since load, in tier order;
     /// empty before the legs are made.
     #[must_use]

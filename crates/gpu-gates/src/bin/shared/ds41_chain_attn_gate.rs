@@ -1077,7 +1077,6 @@ fn gate_layer(
         eager.push(bufs.read(stream, &kind)?);
         cases.push(c);
     }
-    // PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
 
     // The capture, then a replay at each step's inputs.
     let extra = cx.mutation == Some(Mutation::ExtraLaunch);

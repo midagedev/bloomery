@@ -2,8 +2,6 @@
 //! (`bloomery_gpu_deepseek41::chain::ffn::FfnPiece`, B5 G1) on the file's own
 //! weights with seeded input: two seeds a layer, T = 1, every layer.
 //!
-//! PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
-//!
 //! Per layer the gate makes the layer's dense tensors resident with
 //! `Weights::load_where` and uploads the card's routed stacks compacted in slot
 //! order; the host tier is served in-process — a `Hybrid` over the boundary
@@ -1301,7 +1299,6 @@ mod gate {
                         }
                     })
                     .collect();
-                // PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; no fixture set carries this clause
                 println!(
                     "ffn seed={seed:#x} L={l} {kind} form={} places={} ids={:?} op_path_bit={pass} \
                      first_diff={diff} {}",

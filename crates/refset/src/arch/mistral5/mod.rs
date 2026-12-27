@@ -229,7 +229,8 @@ pub static STORED_REAL: Family = Family {
 // changed dumper writes new sets.
 pub const VISION_DUMPER: &str = "dump_taps-1cc34c933f3c";
 
-/// Four images through the whole model (`tools/ref/mistral5/vision_taps.py dump`, one `<image>.safetensors` each): the processed
+/// Four images (`wide` 640x400, `tall` 70x1500, `small` 200x200, `photo` 960x661) through the whole model
+/// (`tools/ref/mistral5/vision_taps.py dump`, one `<image>.safetensors` each): the processed
 /// image, the tower's taps in its raster patch order (`patch_embed`, `ln_pre`, `blk.B` for every block of an image of at most 512
 /// patches and every fourth plus the last above that, `pre_norm`, `merged`, `adapter`), the `[IMG_BREAK]` row, and the language
 /// model's passes on the image prompt (`prompt_ids`, `gen_ids`, `pass0..4`, as [`REAL_SERVED`]'s keys). Acts on, bf16 streams.
@@ -239,10 +240,6 @@ pub const VISION: &str = "ref_mistral5_vision";
 /// language model's logits and routes without the oracle's MXFP8 rounding of the GEMM inputs, which on an image prompt move the
 /// logits and, for the wide image, the first greedy ids (`I need describe` where acts on write `The image is`).
 pub const VISION_ACTS_OFF: &str = "ref_mistral5_vision_acts_off";
-
-/// [`VISION`]'s images: a wide one (640x400, a red circle, a blue square and a line of text), a tall one (70x1500), a small one
-/// (200x200) and a photo (960x661).
-pub const VISION_IMAGES: &[&str] = &["wide", "tall", "small", "photo"];
 
 /// The tower with one defect each, taps of the small image only (`vision_taps.py dump --no-lm --mutate NAME`): the patch
 /// flattened channel-last, the RoPE halves swapped, the merger's block read column first, no pre-projector norm, every

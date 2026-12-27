@@ -65,13 +65,11 @@ use bloomery_gpu::Deepseek2Model;
 #[cfg(feature = "gpu")]
 use bloomery_gpu::model::{StepMode, StepProbe};
 #[cfg(feature = "gpu")]
-use bloomery_gpu_gates::engine::AnyEngine;
-#[cfg(feature = "gpu")]
 use bloomery_gpu_gates::prompts::read_prompts;
 #[cfg(feature = "gpu")]
-use bloomery_gpu_gates::{GateError, ref_model_path};
+use bloomery_gpu_gates::{GateError, open_split};
 #[cfg(feature = "gpu")]
-use gguf::Split;
+use model::arch::Arch;
 
 /// ik's own decode on this model, tok/s at the depths the depth table
 /// stands at. A decode step's attention term is linear in the cached keys,
@@ -258,19 +256,10 @@ fn run() -> Result<(), GateError> {
         .into());
     }
 
-    let file = Split::open(ref_model_path()?)?;
-    // The drive below needs more than the `Engine` surface (step mode,
-    // probe, graph capture, the stage table), so it names its arm.
-    let mut model = match AnyEngine::open(file, ctx)? {
-        AnyEngine::Deepseek2(m) => m,
-        AnyEngine::Qwen3moe(_) => {
-            return Err(
-                "generate: drives the deepseek2 chain; the file is qwen3moe, \
-                        whose driver is generate_qwen3moe (just gen-qwen3moe)"
-                    .into(),
-            );
-        }
-    };
+    // Drives the deepseek2 chain: a file of any other architecture is refused
+    // by name before anything is loaded.
+    let file = open_split(Arch::Deepseek2, "generate")?;
+    let mut model = Deepseek2Model::open(file, ctx)?;
     model.set_mode(mode);
     if let Some(rounds) = flag_value("--ab")? {
         if seed_depth.is_some() {

@@ -30,8 +30,8 @@
 //! - `load_and_listen`, `chat_answers_a_turn`,
 //!   `chat_splits_the_reasoning_at_the_models_tags`, `chat_ends_at_the_turn_end`,
 //!   `live_slot_keeps_the_prefix`: the shared clauses, see `shared/serve_gate.rs`. FAIL-first: a
-//!   seat that opens the folder as another family's (`.mutants/e55seat-wrong-family.patch`) is
-//!   refused before its load and `load_and_listen` is red.
+//!   seat that opens the folder as another family's is refused before its load and
+//!   `load_and_listen` is red.
 //! - `route_levers_are_served`: a server under `BLOOMERY_ROUTE_RESIDENT_BONUS` and
 //!   `BLOOMERY_ROUTE_CENSUS` listens, answers, and writes the census of the first request's picks
 //!   once a second one starts, at least the prompt's rows in every layer that routes: the seat's

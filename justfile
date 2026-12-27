@@ -1901,22 +1901,12 @@ dump-ref-mistrallarge4 *VARIANT:
 dump-ref-mistrallarge4-mix256g *VARIANT:
     BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S={{ if VARIANT == '' { '300' } else { '600' } }} BLOOMERY_MODEL=mistral-large4 BLOOMERY_REF_MODEL=/data/moved/models/Mistral-Large-4-1T-A52B-Mix-256G/Mistral-Large-4-1T-A52B-Mix-256G-00001-of-00006.gguf ./tools/box.sh 'MISTRALLARGE4_TAG=mix256g bash tools/ref/mistrallarge4-dump.sh {{VARIANT}}'
 
-# DSpark draft 오라클: ik `db517b69`에 `ik-dsv41-draft.py`만 얹은 트리(`/home/user/ik-dspark-draft`)를 짓고
-# dump_draft를 그 트리의 libllama·libggml에 링크한다. ik 빌드는 CPU 임대 아래서 돈다.
-build-ref-dump-draft:
-    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'bash tools/ref/build-dump-draft.sh'
-
 # The V4.1 candidate-mask oracle: ik ed27bf7e (its separate V4.1 graph, V41_SEPARATE) with #2507's fix cherry-picked, at
 # /home/user/ik-cand, and a dump_ref linked against it in $BLOOMERY_DATA/bin-cand; the ik build runs under the CPU lease
 # (BLOOMERY_BOX_ENV='BLOOMERY_LEASE_CARD=docs/cards/candref-build.card'). `just dump-ref-v41 d1c-unfused-every-node` and the
 # `-sep` variants dump from it (tools/ref/models/deepseek41.sh).
 build-ref-ik-cand:
     BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'bash tools/ref/build-ik-cand.sh'
-
-# draft를 켠 greedy 디코드에서 draft 컨텍스트의 노드 전부를 $BLOOMERY_DATA/ref-draft/<세트>/에 쓴다(코드 코퍼스 64 + 32 위치,
-# 블록 폭 3). 3090 게이트 락 + CPU 임대; 세트는 staging 뒤 `# complete` 트레일러가 있을 때만 설치된다.
-dump-ref-draft:
-    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'bash tools/ref/dump-draft.sh'
 
 # 오라클 세트의 정수 사본 검사(B0c): 정수 텐서마다 무손실 사본이 있고, f32 파일이 그 값의 RNE인가.
 # 인자는 세트 디렉터리(기본 $BLOOMERY_DATA/ref). V2-Lite의 ref는 v1이라 사본이 없어 빨강이다 — just gate에 넣지 않는다.
@@ -2878,10 +2868,11 @@ gate-models:
 gate-app:
     ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-app --features dspark --release --lib'
 
-# The Qwen planner's host-only default-context refusal and fit contract. Opens no card.
+# The Qwen planner's host-only default-context refusal and fit contract, and the verify-cost bench's refusals and arithmetic
+# (`bench_verify_rows`'s unit tests). Opens no card.
 [group('host')]
 gate-qwen3-plan:
-    ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-gpu-gates --features gpu --release --bin generate_qwen3moe'
+    ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-gpu-gates --features gpu --release --bin generate_qwen3moe --bin bench_verify_rows'
 
 # 2단계 qdot 게이트: Q3_K×Q8_K 융합 커널이 현재 경로(dequant+roundtrip+f32)와
 # 1e-5 안팎에서 일치하고, 정확해(f64)에 더 가깝고, 스칼라 폴백과 비트 동일인가.

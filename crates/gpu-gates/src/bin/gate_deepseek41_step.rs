@@ -119,7 +119,6 @@
 //!   held it (it is no verdict). The run closes with
 //!   `tier::expect_fixture_oracle` against the clauses it declares (a clause
 //!   that did not run, or one it does not declare, ends it by name).
-//! - PIN(2026-11-18): `--ppl TAG` (G4, the step's PPL against ik's KL-divergence base) retired with the V4.1 KLD bases; they were dumped from the Q3_K_M file and ik cannot read bq3km
 //! - `--kld-walk` (G4, self-consistency): the loss tool's walk (`ppl_ds41`, `kld::write_base` over
 //!   `shared/ds41_ppl.rs`, the one decode path of the tool and of this clause) over the first ids of the
 //!   prose corpus as [`WALK_CHUNKS`] chunks of [`WALK_CTX`], twice: the two files have the same bytes (the
@@ -556,7 +555,6 @@ mod gate {
         }
         // The sets' clauses compare the engine with ik's dump of the fixture file, one
         // fixture-oracle clause a set; the real tier leaves them to the fixture tier.
-        // PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; the fixture sets fx_ref_deepseek41_{step4,d1n,d1,d2}_every_node cover it
         let mut fixture_head = FixtureHead::default();
         if args.sets {
             let (ok, ran) = fixture_sets(
@@ -3211,7 +3209,6 @@ mod gate {
         let mut all_same = true;
         // The corpus ids are stepped to each of the decode-step sets' positions and the next step
         // is replayed from the engine's own saved state.
-        // PIN(2026-11-18): the real-file ik set retired; ik cannot read bq3km's engram schema; the replay's state is the engine's own, stepped from the corpus ids on both tiers, so no set feeds it
         let ids = bloomery_gpu_gates::prose_ids("engram", REPLAY_IDS)?;
         for (name, at, over) in crate::ds41_tier::DECODE_SETS {
             let top_k = over.unwrap_or(hp.indexer.top_k);

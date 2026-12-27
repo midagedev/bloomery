@@ -901,12 +901,6 @@ impl ClefvisSet {
         unescape(raw).map_err(|e| RefError::malformed(At(&self.man.dir), format!("# prompt: {e}")))
     }
 
-    /// The sha256 of [`ClefvisSet::prompt`] as the dump computed it ([`Kind::ChatIds`]).
-    pub fn prompt_sha256(&self) -> Result<String, RefError> {
-        self.need(Kind::ChatIds, "prompt_sha256")?;
-        Ok(one(&self.man, "prompt_sha256")?.join("\t"))
-    }
-
     /// The `# chat` line ([`Kind::ChatIds`]).
     pub fn chat(&self) -> Result<&ChatLine, RefError> {
         self.need(Kind::ChatIds, "chat")?;

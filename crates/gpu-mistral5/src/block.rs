@@ -10,7 +10,7 @@
 //!    with this block's mixer read and, for an `E` block, its shortcut read of the same block-start
 //!    streams; then for an `E` block the router on the shortcut row (one launch up to [`ROUTE_ROWS`]
 //!    rows, two past them) and the latent down-projection. After the front the routed branch's inputs — the
-//!    latent rows, the expert ids and the weights — are complete ([`Program::routed_inputs`]):
+//!    latent rows, the expert ids and the weights — are complete ([`Program::taps`]):
 //!    the routed branch reads nothing the mixer writes;
 //! 2. card experts ([`Program::enqueue_card_experts`]): the common relu² card leg with the
 //!    clamped square, four launches, over the slots whose expert id is below `n_card`; from
@@ -134,17 +134,6 @@ pub trait Mixer {
         x: &DeviceBuffer<f32>,
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError>;
-}
-
-/// The routed branch's inputs after a front: what a host expert tier reads.
-pub struct RoutedInputs<'a> {
-    /// The latent rows the experts read, `[m][latent]`.
-    pub latent: &'a DeviceBuffer<f32>,
-    /// Each token's [`N_USED`] expert ids, `[m][N_USED]`.
-    pub ids: &'a DeviceBuffer<u32>,
-    /// Each slot's weight (`routed_scale` applied), `[m][N_USED]`.
-    pub weights: &'a DeviceBuffer<f32>,
-    pub m: usize,
 }
 
 /// A reader resolved at load: its factors' place and its norm on the card.
@@ -574,24 +563,6 @@ impl Program {
             extra: &b.extra,
             readout: &b.readout,
         }
-    }
-
-    /// The routed branch's inputs of block `b` once its front is enqueued: `None` for a block
-    /// without an `E` sublayer, a named refusal before its front.
-    pub fn routed_inputs(&self, b: usize) -> Result<Option<RoutedInputs<'_>>, GpuError> {
-        if !self.is_moe(b) {
-            return Ok(None);
-        }
-        if self.stage.block != Some(b) || !self.stage.routed {
-            return Err(order(b, "the routed inputs after the block's front"));
-        }
-        let t = self.taps();
-        Ok(Some(RoutedInputs {
-            latent: t.latent,
-            ids: t.ids,
-            weights: t.weights,
-            m: self.m,
-        }))
     }
 
     /// Block `b`'s expert ids and weights (`[m][N_USED]` each) after its front and before its card
