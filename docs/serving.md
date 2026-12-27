@@ -2436,8 +2436,9 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
   call. `/v1/messages` and `/v1/responses` streams send a call when it closes.
 - **Markup tokens.** A think tag or a call's own tag held as one special token is markup only where the model
   generated that token: the tags around a call in Qwen3-Coder's, Hermes', GLM's, Ling's, Solar's, Hy4's, ERNIE 5.5's
-  and Amazon Ergo's markup, Mistral's `[TOOL_CALLS]` and `[ARGS]`, and the message and block tags of Muse Spark and
-  Inkling 2. The same characters in ordinary tokens stay reasoning or content. A call opened by a special token needs a special closing token too. A Hermes `<tool_call>` opener at the end of output is an
+  and Amazon Ergo's markup, Mistral's `[TOOL_CALLS]` and `[ARGS]`, the message and block tags of Muse Spark and
+  Inkling 2, and the `｜DSML｜` inside each of DeepSeek's. The same characters in ordinary tokens stay reasoning or
+  content. A call opened by a special token needs a special closing token too. A Hermes `<tool_call>` opener at the end of output is an
   unterminated call. `bash tools/ref/serve-control-markers.sh URL OUTPUT_DIR` saves reproductions of these cases
   against a running server.
 - **Watched calls.** Under `tool_choice` `"auto"` (or none) with tools, the reply is free until the model writes its

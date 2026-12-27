@@ -18,7 +18,7 @@
   <a href="#models">Models</a> ·
   <a href="#install">Install</a> ·
   <a href="#docs">Docs</a> ·
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.18">v0.4.18</a>
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.19">v0.4.19</a>
 </p>
 
 ---
@@ -73,7 +73,9 @@ bloomery-serve --recommend --json
 
 ---
 
-## Status (0.4.18)
+## Status (0.4.19)
+
+**[v0.4.19](https://github.com/midagedev/bloomery/releases/tag/v0.4.19) is 0.4.18 with one fix for DeepSeek's tool calls.** Please update if you use DeepSeek with tools.
 
 **What's new in [v0.4.18](https://github.com/midagedev/bloomery/releases/tag/v0.4.18)** (one RTX 5090, 600 W, and system memory unless a line says otherwise):
 - **Security fixes: please update** if other people or programs can reach your server. The [release notes](https://github.com/midagedev/bloomery/releases/tag/v0.4.18) list them.
@@ -169,7 +171,7 @@ bloomery-quantize --help   # see docs/quantize.md
 
 ## Install
 
-Prebuilt archives are on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.18](https://github.com/midagedev/bloomery/releases/tag/v0.4.18)). Build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+Prebuilt archives are on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.19](https://github.com/midagedev/bloomery/releases/tag/v0.4.19)). Build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | Platform | Requirements | Recommended | Guide |
 |---|---|---|---|
@@ -187,7 +189,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # Plain tarball (RTX 50 / Blackwell users should pick the sm120a archive)
-tar -xzf bloomery-0.4.18-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.18-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.19-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.19-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 

@@ -18,7 +18,7 @@
   <a href="#지원-모델">지원 모델</a> ·
   <a href="#설치">설치</a> ·
   <a href="#문서">문서</a> ·
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.18">v0.4.18</a>
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.19">v0.4.19</a>
 </p>
 
 ---
@@ -73,7 +73,9 @@ bloomery-serve --recommend --json
 
 ---
 
-## 현황 및 벤치마크 (0.4.18)
+## 현황 및 벤치마크 (0.4.19)
+
+**[v0.4.19](https://github.com/midagedev/bloomery/releases/tag/v0.4.19)는 0.4.18에 DeepSeek 도구 호출 수정 하나를 더한 버전입니다.** DeepSeek을 도구와 함께 쓴다면 업데이트해 주세요.
 
 **[v0.4.18](https://github.com/midagedev/bloomery/releases/tag/v0.4.18) 주요 변경** (따로 적지 않으면 RTX 5090 한 장, 600 W와 시스템 메모리 기준):
 - **보안 수정이 들어 있습니다.** 다른 사람이나 다른 프로그램이 서버에 접속할 수 있다면 업데이트해 주세요. 목록은 [릴리스 노트](https://github.com/midagedev/bloomery/releases/tag/v0.4.18)에 있습니다.
@@ -169,7 +171,7 @@ bloomery-quantize --help   # docs/quantize.md 참고
 
 ## 설치
 
-미리 빌드된 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.18](https://github.com/midagedev/bloomery/releases/tag/v0.4.18))에 있습니다. 소스 빌드: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+미리 빌드된 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.19](https://github.com/midagedev/bloomery/releases/tag/v0.4.19))에 있습니다. 소스 빌드: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | 플랫폼 | 요구 사양 | 권장 설치 | 가이드 |
 |---|---|---|---|
@@ -187,7 +189,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # 타르볼 직접 설치 (RTX 50 / Blackwell 카드는 sm120a 아카이브 권장)
-tar -xzf bloomery-0.4.18-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.18-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.19-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.19-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
