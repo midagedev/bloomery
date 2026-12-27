@@ -12,7 +12,7 @@ so an approval always covers the head it reviewed; after the fifth automatic rev
 hand for another.
 
 Shingler only reads; it never builds or runs the code, and CI t0 is static. So a pull request that changes a crate
-reaching cuda-core (the list comes from `tools/recipes.py pure-crates` on the trusted tree) gets a card label:
+reaching cuda-core (the list comes from `tools/verify.py pure-crates` on the trusted tree) gets a card label:
 `gpu-evidence` when it carries a gate run on a card (CONTRIBUTING's evidence list, as the reviewer reads it in
 `gpu.json`), `needs-gpu` when it does not. A run on the author's card counts as verified, as CONTRIBUTING says; a
 sentence such as "tested on my card" without the output is not one. `gpu-verified` marks a maintainer's own run, and
@@ -171,9 +171,8 @@ order reviews instead. Run `codex login` again and replace the secret. A z.ai us
 `[1302]`) reads as a limit in the summary, and the next engine reviews.
 
 By hand, `run-codex.sh` takes `run-claude.sh`'s arguments and uses `~/.codex` when `CODEX_HOME` is unset, including
-the `AGENTS.md` there. `tools/review/local.py` (`just pre-review`) runs the reviewer on this machine: the first of `glm`
-and `claude` that `REVIEW_ENGINE` names, `claude` (the caller's own login) when it names neither, and `ZAI_API_KEY` in the
-environment for `glm`; it has no fallback and does not run Codex.
+the `AGENTS.md` there. `tools/review/local.py`, written to run the reviewer on a contributor's machine, does not start: it
+imports `tools/recipes.py`, which is no longer in the repository, and no recipe calls it.
 
 ## Approve or request changes, and what that costs
 
@@ -253,5 +252,5 @@ not the prose written. The knobs below act on that.
 ## Changing it
 
 Teach the bot in the ledger first: add a lesson line there in its format, ticked (it ages like any other). The escape catalog holds the lessons
-that have settled. Change `reviewer.md` only for a new kind of judgment. Each tool under `tools/review/` has a
-`--self-test`, and `tools/check-recipes.sh` runs them all.
+that have settled. Change `reviewer.md` only for a new kind of judgment. Most tools under `tools/review/` have a
+`--self-test`; no check runs them, so run the one of the tool you changed.

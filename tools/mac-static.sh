@@ -2,8 +2,9 @@
 # Fast local static check on macOS (seconds, not minutes):
 #   1. cargo fmt --check (pinned toolchain)
 #   2. bash tools/check-recipes.sh (<0.2s)
-#   3. python3 tools/support.py check and --self-test: docs/support.tsv against the code (<0.3s)
-#   4. cargo test for changed pure crates (single cargo invocation)
+#   3. python3 tools/verify.py --self-test and tools/weekly.py --self-test (<1s each)
+#   4. python3 tools/support.py check and --self-test: docs/support.tsv against the code (<0.3s)
+#   5. cargo test for changed pure crates (single cargo invocation)
 #
 #   tools/mac-static.sh [BASE|--full]
 set -euo pipefail
@@ -29,6 +30,10 @@ bash "$HERE/tools/mac-check.sh" fmt-check
 
 echo "==> check-recipes"
 bash "$HERE/tools/check-recipes.sh"
+
+echo "==> verify, weekly"
+python3 "$HERE/tools/verify.py" --self-test > /dev/null
+python3 "$HERE/tools/weekly.py" --self-test > /dev/null
 
 echo "==> support"
 python3 "$HERE/tools/support.py" check

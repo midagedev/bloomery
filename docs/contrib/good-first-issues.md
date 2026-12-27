@@ -1,17 +1,17 @@
 # Good first issues
 
-Ten open rows taken from the open-work board (https://github.com/midagedev/rig-log/blob/main/docs/bloomery/plan-triage.md, mixed Korean and English) and **re-checked
+Nine open rows taken from the open-work board (https://github.com/midagedev/rig-log/blob/main/docs/bloomery/plan-triage.md, mixed Korean and English) and **re-checked
 against the code at `6b630e5e` on 2026-10-10**. The board is a notebook and many of its rows have since been closed, so
 every row below cites the code as it is now, not the board's line numbers. Sizes are the board's (XS, S, M, L); where my
 reading differs the row says so. "Verify" is a command you can run on your own machine.
 
-Rows 1 to 7 need nothing but your machine. Rows 8 and 9 can be written on one, but landing them needs the maintainers'
+Rows 1 to 6 need nothing but your machine (row 7 is withdrawn). Rows 8 and 9 can be written on one, but landing them needs the maintainers'
 box (`crates/gpu-gates`: the maintainers run the box gates and `just ptx-scan --no-jit`). Row 10 is a decision to raise
 first. Take a row by opening an issue that names it. The rules in [`CONTRIBUTING.md`](../../CONTRIBUTING.md) apply: a
 test that fails first, no relaxed gate, say what you ran.
 
 Setup for the serve rows: the pinned toolchain from `rust-toolchain.toml`; `cargo test --release -p bloomery-serve` needs
-no card and no model (the pure crates, `python3 tools/recipes.py pure-crates`; `bloomery-serve` has a mock engine,
+no card and no model (the pure crates, `python3 tools/verify.py pure-crates`; `bloomery-serve` has a mock engine,
 `crates/serve/src/mock.rs`).
 
 ## The serve API (mock engine, no model)
@@ -70,17 +70,13 @@ no card and no model (the pure crates, `python3 tools/recipes.py pure-crates`; `
 - **Verify:** `bash tools/ref/lcpp-warm.sh --self-test`, then list the stub processes; make it fail first by removing
   your trap.
 
-### 7. `recipes.py` does not see a one-line attributed `mod x;` (S)
-- **What:** the module-tree reader's `_MOD` pattern (`tools/recipes.py:876`) matches `mod x;` only at the start of a line,
-  and `#[path = "..."]` only on a line of its own (`:953`). A `#[cfg(test)] mod x;` or `#[path = "x.rs"] mod x;` on
-  one line is invisible to the gate-selection graph. No such line exists in the tree today (I grepped `crates/`), so
-  this is a latent gap: fix the pattern and add a self-test case on a synthetic tree.
-- **Files:** `tools/recipes.py` (the self-test is in the same file).
-- **Verify:** `python3 tools/recipes.py --self-test`; `bash tools/check-recipes.sh`.
+### 7. Withdrawn
+The tool this row was about, `tools/recipes.py`, is no longer in the repository. The number stays so that the other rows
+keep theirs.
 
 ## Code in `crates/gpu-gates` and the workspace (type-checked on a Mac, judged on the box)
 
-For rows 8 and 9 off-box verification is the static tier only: `just mac-static` on a Mac, which type-checks the Linux
+For rows 8 and 9 off-box verification is the static tier only: `just mac-check` on a Mac, which type-checks the Linux
 build (`docs/BUILD.md:299`). Whether a Linux contributor can type-check device crates without `cargo oxide` is
 `[unverified]`. The maintainers run the gates and `ptx-scan` for the change.
 
@@ -88,7 +84,7 @@ build (`docs/BUILD.md:299`). Whether a Linux contributor can type-check device c
 - **What:** one rule (a card name made file-safe) is spelled at six sites. Give it one helper in the gates lib.
 - **Files:** `crates/gpu-gates/src/generate.rs:590`, `bin/gate_ds41_serve.rs:1823,1824`, `bin/gate_glm5next_twocard.rs:1462`,
   `bin/oxart_jit.rs:84`, `bin/shared/serve_seats/ds41.rs:1044`.
-- **Verify:** `just mac-static`; the strings the callers print are unchanged.
+- **Verify:** `just mac-check`; the strings the callers print are unchanged.
 
 ### 9. Dead stub `main` functions behind `required-features` (S-M, mechanical)
 - **What:** 99 bins in `crates/gpu-gates/src/bin/` carry `#[cfg(not(feature = "..."))] fn main()` that exits 2 (my count;
@@ -96,8 +92,7 @@ build (`docs/BUILD.md:299`). Whether a Linux contributor can type-check device c
   is dead (`gate_q4k_sel` does: `crates/gpu-gates/Cargo.toml:433-435`, stub `gate_q4k_sel.rs:46`). Check each bin's
   `[[bin]]` before you delete its stub, and leave the ones that lack the declaration alone.
 - **Files:** `crates/gpu-gates/src/bin/*.rs`, `crates/gpu-gates/Cargo.toml`.
-- **Verify:** `just mac-static` and `bash tools/check-recipes.sh` (it refuses a recipe that builds a
-  bin without its `required-features`, so no recipe can reach a stub). A deletion's proof (`ptx-scan` equal to the base) is the maintainers' run.
+- **Verify:** `just mac-check`, which type-checks the bins with their features. A deletion's proof (`ptx-scan` equal to the base) is the maintainers' run.
 
 ## A decision first
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Fast off-box verification: fmt, <0.2s justfile sanity check, the support table against the code
-# (tools/support.py, <0.3s), and pure-crate tests
+# Fast off-box verification: fmt, <0.2s justfile sanity check, the self-tests of tools/verify.py and tools/weekly.py
+# (<1s each), the support table against the code (tools/support.py, <0.3s), and pure-crate tests
 # in ONE cargo invocation (or diff-scoped with --base REF).
 #
-#   tools/contrib-check.sh [--tier t0|t1] [--base REF] [--only REGEX]
+#   tools/contrib-check.sh [--tier t0|t1] [--base REF] [--only REGEX] [--skip REGEX]
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -19,6 +19,7 @@ if [ "$OS" = Linux ] && [ "$ARCH" = x86_64 ]; then HOST_LINUX_X86=1; fi
 TIER=t0
 BASE=
 ONLY=
+SKIP=
 while [ $# -gt 0 ]; do
   case $1 in
     --tier)
@@ -32,6 +33,9 @@ while [ $# -gt 0 ]; do
     --only)
       [ $# -ge 2 ] || { say "contrib-check: --only needs a regex"; exit 64; }
       ONLY=$2; shift 2 ;;
+    --skip)
+      [ $# -ge 2 ] || { say "contrib-check: --skip needs a regex"; exit 64; }
+      SKIP=$2; shift 2 ;;
     -h | --help)
       sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
@@ -53,8 +57,20 @@ export RUSTUP_TOOLCHAIN=$CHANNEL
 TBIN=$(dirname "$(rustup which cargo --toolchain "$CHANNEL")")
 export PATH="$TBIN:$PATH"
 
+if [ "$TIER" = t1 ] && [ "$OS" != Linux ]; then
+  say "contrib-check: tier t1's host crates run on Linux only; this is $OS, so t0 runs"
+  TIER=t0
+fi
+
 if [ "$HOST_LINUX_X86" = 1 ] && [ -z "${RUSTFLAGS:-}" ]; then
   export RUSTFLAGS='-C target-cpu=native'
+fi
+
+# The pure crates to test, before any step runs: a BASE verify.py refuses ends the run here, and is never an empty list.
+if [ -n "$BASE" ]; then
+  CRATES=$(python3 tools/verify.py changed "$BASE" --pure) || exit $?
+else
+  CRATES=$(python3 tools/verify.py pure-crates --names) || exit $?
 fi
 
 START=$SECONDS
@@ -65,6 +81,9 @@ REDNAMES=
 run_step() {
   local name=$1 cmd=$2 t0=$SECONDS rc=0
   if [ -n "$ONLY" ] && ! [[ $name =~ $ONLY ]]; then
+    return 0
+  fi
+  if [ -n "$SKIP" ] && [[ $name =~ $SKIP ]]; then
     return 0
   fi
   TOTAL=$((TOTAL + 1))
@@ -79,20 +98,17 @@ run_step() {
 
 run_step fmt "cargo fmt --all -- --check"
 run_step check-recipes "bash tools/check-recipes.sh"
+run_step verify "python3 tools/verify.py --self-test > /dev/null"
+run_step weekly "python3 tools/weekly.py --self-test > /dev/null"
 run_step support "python3 tools/support.py check && python3 tools/support.py --self-test > /dev/null"
 run_step quality "bash tools/quality.sh --self-test > /dev/null"
-
-if [ -n "$BASE" ]; then
-  CRATES=$(python3 tools/verify.py changed "$BASE" --pure)
-else
-  CRATES=$(python3 tools/verify.py pure-crates --names)
-fi
 
 if [ -n "$CRATES" ]; then
   # Single cargo invocation compiles shared deps once and runs tests in parallel.
   FLAGS=""
   for c in $CRATES; do FLAGS="$FLAGS -p $c"; done
-  run_step pure-tests "cargo test$FLAGS"
+  # --no-fail-fast: one red binary must not hide the binaries after it.
+  run_step pure-tests "cargo test --no-fail-fast$FLAGS"
 else
   echo "pure-tests skipped (no pure crate changed vs $BASE)"
 fi

@@ -7,19 +7,19 @@
 
 ## 빌드
 
-툴체인(고정된 nightly, rev로 고정한 cuda-oxide 포크, CUDA 13.3)과 모델별 명령은 [`docs/BUILD.md`](docs/BUILD.md)에
+툴체인(고정한 stable Rust, rev로 고정한 cuda-oxide 포크, CUDA 13.3)과 모델별 명령은 [`docs/BUILD.md`](docs/BUILD.md)에
 있습니다. 디바이스 크레이트는 그냥 `cargo`로 빌드하면 안 되고 `cargo oxide`를 써야 합니다(`AGENTS.md`의 "Never").
 
 ## 우리 하드웨어 없이 할 수 있는 일
 
-- **순수 크레이트 (OS 무관):** `python3 tools/recipes.py pure-crates`가 목록을 보여 줍니다. `cargo test -p <crate>`로
+- **순수 크레이트 (OS 무관):** `python3 tools/verify.py pure-crates --names`가 목록을 보여 줍니다. `cargo test -p <crate>`로
   하나씩 돌립니다. `bloomery-serve`에는 mock 엔진이 있어서 모델 없이 HTTP API를 테스트할 수 있습니다.
-- **호스트 tier (x86_64 또는 aarch64 Linux, 카드 불필요):** `python3 tools/recipes.py host-nightly`가 보여 주는 단위들입니다.
+- **호스트 tier (x86_64 또는 aarch64 Linux, 카드 불필요):** `python3 tools/verify.py host-nightly`가 보여 주는 단위들입니다.
   Zen 3 대상으로 빌드되므로 다른 CPU에서는 `RUSTFLAGS='-C target-cpu=native'`를 주세요(`just contrib-check`는 알아서 설정합니다).
-- **Python·셸 도구:** `tools/` 아래 도구들은 self-test가 있습니다(`python3 tools/recipes.py --self-test` 등).
-- **Mac:** `just mac-static`이 정적 검사(포맷, x86_64-linux 대상 clippy, 모든 check 스크립트)를 돌립니다.
-- **한 번에:** `just contrib-check`가 위 항목을 모두 돌리고, 항목마다 한 줄씩 결과를 낸 뒤 마지막에 `DONE` 줄을 찍습니다.
-  `--tier t0`은 OS와 관계없이, `--tier t1`(x86_64 Linux의 기본값)은 호스트 tier까지 돌립니다. PR에는 이 출력을 붙여
+- **Python·셸 도구:** `tools/` 아래 도구들은 self-test가 있습니다(`python3 tools/verify.py --self-test` 등).
+- **Mac:** `just mac-static`이 포맷, 스크립트 검사, 바뀐 순수 크레이트의 테스트를 돌립니다. clippy는 `just mac-lint`가 따로 돌립니다.
+- **한 번에:** `just contrib-check`가 포맷, 스크립트 검사, 순수 크레이트 테스트를 돌리고, 항목마다 결과를 낸 뒤 마지막에
+  `DONE` 줄을 찍습니다. 기본값은 어디서나 `--tier t0`이고, Linux에서 `--tier t1`을 주면 호스트 크레이트 네 개를 더 돌립니다. PR에는 이 출력을 붙여
   주세요. PR마다 GitHub CI가 `--tier t0`을 돌리지만, 이것은 변경을 빠르게 훑는 검사이지 착지 근거가 아닙니다.
 - **입문 작업:** [`good first issue` 라벨](https://github.com/midagedev/bloomery/labels/good%20first%20issue)이 붙은
   이슈들입니다. `no-box` 라벨은 우리 머신 없이 끝까지 검증할 수 있다는 뜻입니다.
@@ -36,7 +36,7 @@
   붙고 검증된 것으로 봅니다. 없으면 `needs-gpu`가 붙고, 누군가 돌려 본 뒤 메인테이너가 `gpu-verified`를 붙입니다. 릴리즈 동결 중에는 `needs-gpu` 변경을 릴리즈가
   나갈 때까지 승인하지 않습니다. draft, `no-review` 라벨,
   자동 리뷰 5회에서 멈춥니다. 변경 밖에서 입증된 결함을 찾으면 `review-bot` 이슈로 올립니다.
-- **게이트.** `just affected`가 고른 `just gate-*`를 가진 카드에서 돌릴 수 있으면 돌리고(카드가 있는 Linux 머신에서
+- **게이트.** GPU나 모델 코드를 바꿨다면 `just smoke`나 바꾼 부분을 맡는 `just gate-<이름>`을 가진 카드에서 돌리고(카드가 있는 Linux 머신에서
   `BLOOMERY_BOX_LOCAL=1 just gate-<이름>`, 준비는 [`docs/contrib/local-check.md`](docs/contrib/local-check.md#3-gates-on-your-own-card-local-mode) 3절에 있습니다), **실제로 돌린 명령과 출력**을
   PR에 붙여 주세요. 내 카드에서 돌린 결과는 그대로 믿습니다. 돌리지 못한 것은 메인테이너가 워크스테이션에서 돌립니다.
 - **머지.** `main`은 PR로만, rebase로만 받습니다(이력은 일직선). 쓰기 권한이 있는 기여자는 CI가 초록이고 근거가 PR에

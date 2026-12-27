@@ -16,8 +16,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  contrib-check-t0:
-    name: contrib-check t0
+  pure-tests:
+    name: pure tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -40,23 +40,58 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target
-          key: pr-check-x86-64-v3-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          # No target/: runs that restored it still recompiled every workspace crate, and restoring it took longer than
+          # the third-party compiles it saved.
+          key: cargo-sources-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            pr-check-x86-64-v3-${{ runner.os }}-
+            cargo-sources-${{ runner.os }}-
 
-      - name: Fast check and changed pure-crate tests
+      - name: Changed pure-crate tests
         env:
           RUSTFLAGS: -C target-cpu=x86-64-v3
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            bash tools/contrib-check.sh --tier t0 --base "origin/${{ github.base_ref }}"
+            bash tools/contrib-check.sh --tier t0 --only '^pure-tests$' --base "origin/${{ github.base_ref }}"
           else
-            bash tools/contrib-check.sh --tier t0
+            bash tools/contrib-check.sh --tier t0 --only '^pure-tests$'
           fi
 
+  static:
+    name: fmt and script checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install pinned toolchain
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml | head -1)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+
+      # Every step but the one the job above runs, so a step added to contrib-check.sh runs here.
+      - name: fmt and script checks
+        run: bash tools/contrib-check.sh --tier t0 --skip '^pure-tests$'
+
+  # The one check the main ruleset requires, by this name. GitHub counts a skipped required check as passed, so this job
+  # always runs, and only two successes make it green.
+  contrib-check-t0:
+    name: contrib-check t0
+    needs: [pure-tests, static]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Both jobs passed
+        run: |
+          echo "pure-tests: ${{ needs.pure-tests.result }}, static: ${{ needs.static.result }}"
+          test "${{ needs.pure-tests.result }}" = success
+          test "${{ needs.static.result }}" = success
+
   lint:
-    name: lint (clippy ratchet)
+    name: lint (clippy on changed crates)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -67,19 +102,20 @@ jobs:
 
       - name: Compute clippy scope
         id: scope
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             line=$(python3 tools/verify.py changed "origin/${{ github.base_ref }}" --clippy-scope)
           else
-            line=$(python3 tools/verify.py changed "HEAD~1" --clippy-scope)
+            # Every commit of the push. A new branch's all-zero `before`, or one this clone lacks, is named in the log
+            # and the scope is the last commit's.
+            line=$(python3 tools/verify.py changed "$PUSH_BEFORE" --fallback HEAD~1 --clippy-scope)
           fi
-          mode=${line%%$'\t'*}
-          crates=""
-          if [[ "$line" == *$'\t'* ]]; then
-            crates=${line#*$'\t'}
-          fi
+          IFS=$'\t' read -r mode crates host <<< "$line"
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "crates=$crates" >> "$GITHUB_OUTPUT"
+          echo "host=$host" >> "$GITHUB_OUTPUT"
           echo "clippy scope: mode=$mode crates=${crates:-none}"
 
       - name: Install pinned toolchain
@@ -118,6 +154,8 @@ jobs:
           restore-keys: |
             lint-x86-64-v3-${{ runner.os }}-
 
+      # Red on a compile error or a lint Cargo.toml denies. Warnings are not counted: the count against
+      # tools/lint-ratchet.txt is `just mac-lint`, over the whole workspace.
       - name: Scoped clippy
         if: steps.scope.outputs.mode != 'none'
         env:
@@ -135,6 +173,14 @@ jobs:
               *" bloomery-gpu-gates "*) cargo clippy "${flags[@]}" --lib --features gpu ;;
               *) cargo clippy "${flags[@]}" --lib ;;
             esac
+            # The host crates beside them get their bins too, as in the host and pure modes.
+            host=()
+            for c in ${{ steps.scope.outputs.host }}; do
+              host+=(-p "$c")
+            done
+            if [ "${#host[@]}" -gt 0 ]; then
+              cargo clippy "${host[@]}" --lib --bins
+            fi
           else
             cargo clippy "${flags[@]}" --lib --bins
           fi

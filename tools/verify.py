@@ -8,15 +8,23 @@ Subcommands:
   pure-crates [--names]          list crates testable natively on any OS
   host-nightly [--excluded]      list Linux host-nightly units (name<TAB>cmd)
   box-command RECIPE             extract the single tools/box.sh command from justfile
-  changed [BASE] [--pure] [--clippy-scope]
+  changed [BASE] [--fallback REF] [--pure] [--clippy-scope]
                                  map git diff to touched workspace crates
+  --self-test                    the clippy scope and the base's refusals, on crafted
+                                 file lists and a git repository of its own
+
+A BASE that is no commit of this clone is a named error (exit 1), never an empty list.
+`--fallback REF` names the base to use then instead, and says so on stderr.
 """
 
 import argparse
+import contextlib
+import io
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -60,7 +68,12 @@ METAL_ONLY_CRATES = {
 
 # Files outside a crate directory that a crate's tests read: a change to one runs that crate's tests.
 FILE_TO_PKG = {
-    "docs/support.tsv": "bloomery-placement",  # support::tests::the_committed_table_is_the_registry
+    "docs/support.tsv": ("bloomery-placement",),  # support::tests::the_committed_table_is_the_registry
+    # support::tests::every_model_the_docs_name_has_a_row
+    "README.md": ("bloomery-placement",),
+    "docs/models.md": ("bloomery-placement",),
+    "crates/metal/src/agent/rows.rs": ("bloomery-placement",),
+    "tools/catalog.tsv": ("bloomery-placement", "bloomery-hf"),
 }
 
 GLOBAL_CARGO_FILES = {
@@ -152,88 +165,112 @@ def cmd_box_command(args):
     return 0
 
 
-def git_changed_files(base):
+def run_git(root, *git_args):
     env = os.environ.copy()
     env.setdefault("GIT_CONFIG_GLOBAL", "/dev/null")
+    r = subprocess.run(["git", *git_args], cwd=root, capture_output=True, text=True, env=env)
+    return r.returncode, r.stdout, r.stderr.strip()
 
-    def run_git(*git_args):
-        r = subprocess.run(
-            ["git", *git_args],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            env=env,
-        )
-        return r.returncode, r.stdout
 
-    files = set()
+def git_lines(root, *git_args):
+    """The output lines of a git command that must succeed; a failure is a named error."""
+    rc, out, err = run_git(root, *git_args)
+    if rc != 0:
+        sys.exit(f"verify.py: git {' '.join(git_args)} failed (rc {rc}): {err}")
+    return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+
+def resolve_base(root, base, fallback=None):
+    """BASE when it is a commit of this clone, else the fallback the caller named, else a named error."""
+
+    def missing(ref):
+        rc, _, err = run_git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+        return None if rc == 0 else f"base {ref!r} is not a commit of this clone{f' ({err})' if err else ''}"
+
+    why = missing(base)
+    if why is None:
+        return base
+    if fallback is not None:
+        print(f"verify.py: {why}: comparing with the fallback {fallback!r}", file=sys.stderr)
+        why = missing(fallback)
+        if why is None:
+            return fallback
+    sys.exit(f"verify.py: {why}: fetch it or name another base; nothing was compared")
+
+
+def git_changed_files(base, fallback=None, root=ROOT):
     if ".." in base:
-        rc, out = run_git("diff", "--name-only", base)
-        if rc != 0:
-            sys.exit(f"verify.py: git diff {base} failed")
-        files.update(l.strip() for l in out.splitlines() if l.strip())
-        return sorted(files)
+        return sorted(set(git_lines(root, "diff", "--name-only", base)))
 
-    # Resolve merge-base if base exists, else fall back to HEAD~1 or working tree.
-    rc, mb = run_git("merge-base", base, "HEAD")
-    ref = mb.strip() if rc == 0 and mb.strip() else base
-    rc, out = run_git("diff", "--name-only", ref)
-    if rc == 0:
-        files.update(l.strip() for l in out.splitlines() if l.strip())
-    rc2, untracked = run_git("ls-files", "--others", "--exclude-standard")
-    if rc2 == 0:
-        files.update(l.strip() for l in untracked.splitlines() if l.strip())
+    ref = resolve_base(root, base, fallback)
+    # The merge base, so commits BASE gained since are not counted; with no common history, BASE itself.
+    rc, mb, _ = run_git(root, "merge-base", ref, "HEAD")
+    if rc == 0 and mb.strip():
+        ref = mb.strip()
+    files = set(git_lines(root, "diff", "--name-only", ref))
+    files.update(git_lines(root, "ls-files", "--others", "--exclude-standard"))
     return sorted(files)
+
+
+def touched(files, dir_to_pkg):
+    """(packages a changed file lies in, whether a workspace-wide Cargo or toolchain file changed)."""
+    pkgs = set()
+    for f in files:
+        for d, pkg in dir_to_pkg.items():
+            if f == d or f.startswith(d + "/"):
+                pkgs.add(pkg)
+                break
+    return pkgs, any(f in GLOBAL_CARGO_FILES for f in files)
+
+
+def pure_tests(files, dir_to_pkg, pure_set):
+    """The pure crates to test: the touched ones and those whose tests read a changed file (`FILE_TO_PKG`), or all of
+    them when a workspace-wide Cargo or toolchain file changed."""
+    pkgs, global_cargo = touched(files, dir_to_pkg)
+    if global_cargo:
+        return sorted(pure_set)
+    for f in files:
+        pkgs.update(FILE_TO_PKG.get(f, ()))
+    return sorted(pkgs & pure_set)
+
+
+def clippy_scope(files, dir_to_pkg, pure_set):
+    """The CI lint's scope, `mode<TAB>crates<TAB>host crates` (.github/workflows/pr.yml reads it).
+
+    The crates are the touched ones and, when a workspace-wide Cargo or toolchain file changed, every
+    pure crate as well. A device crate among them makes the mode `gpu` (the job then fetches the CUDA
+    headers); the last field names the crates of the scope that are not device crates. The Metal crate is
+    empty on Linux and is left out.
+    """
+    pkgs, global_cargo = touched(files, dir_to_pkg)
+    if not global_cargo and not any(f.endswith((".rs", "Cargo.toml")) for f in files):
+        return "none"
+    scope = pkgs - METAL_ONLY_CRATES
+    if global_cargo:
+        scope |= pure_set
+    if not scope:
+        return "none"
+    host = scope - DEVICE_CRATES
+    mode = "gpu" if scope & DEVICE_CRATES else "pure" if scope == pure_set else "host"
+    return "\t".join((mode, " ".join(sorted(scope)), " ".join(sorted(host)))).rstrip("\t")
 
 
 def cmd_changed(args):
     dir_to_pkg, pkg_to_dir = load_workspace()
     pure_set = set(pure_crates(pkg_to_dir))
-    files = git_changed_files(args.base)
-
-    global_cargo = any(f in GLOBAL_CARGO_FILES for f in files)
-    touched_pkgs = set()
-    rust_touched = global_cargo
-    for f in files:
-        if f.endswith(".rs") or f.endswith("Cargo.toml"):
-            rust_touched = True
-        for d, pkg in dir_to_pkg.items():
-            if f == d or f.startswith(d + "/"):
-                touched_pkgs.add(pkg)
-                break
-        if f in FILE_TO_PKG:
-            touched_pkgs.add(FILE_TO_PKG[f])
+    files = git_changed_files(args.base, args.fallback)
+    pure_hit = pure_tests(files, dir_to_pkg, pure_set)
 
     if args.pure:
-        if global_cargo:
-            print(" ".join(sorted(pure_set)))
-        else:
-            print(" ".join(sorted(touched_pkgs & pure_set)))
+        print(" ".join(pure_hit))
         return 0
 
     if args.clippy_scope:
-        if not rust_touched:
-            print("none")
-            return 0
-        if global_cargo:
-            # Workspace manifest/lock changed: check pure crates fast, leave full GPU to box.
-            print("pure\t" + " ".join(sorted(pure_set)))
-            return 0
-        gpu_touched = sorted(touched_pkgs & DEVICE_CRATES)
-        metal_touched = sorted(touched_pkgs & METAL_ONLY_CRATES)
-        host_touched = sorted(touched_pkgs - DEVICE_CRATES - METAL_ONLY_CRATES)
-        if gpu_touched:
-            # Include both touched GPU crates and any touched host crates.
-            print("gpu\t" + " ".join(sorted(set(gpu_touched) | set(host_touched))))
-        elif host_touched:
-            print("host\t" + " ".join(host_touched))
-        elif metal_touched:
-            print("none")
-        else:
-            print("none")
+        print(clippy_scope(files, dir_to_pkg, pure_set))
         return 0
 
     # Human summary (`just affected`)
+    touched_pkgs, global_cargo = touched(files, dir_to_pkg)
     print(f"changed files ({len(files)}) vs {args.base}:")
     if global_cargo:
         print("  workspace Cargo/toolchain files changed")
@@ -241,7 +278,6 @@ def cmd_changed(args):
         print("  crates: " + ", ".join(sorted(touched_pkgs)))
     else:
         print("  crates: none (docs/scripts only)")
-    pure_hit = sorted(pure_set if global_cargo else (touched_pkgs & pure_set))
     gpu_hit = sorted(touched_pkgs & DEVICE_CRATES)
     if pure_hit:
         flags = " ".join(f"-p {c}" for c in pure_hit)
@@ -251,7 +287,112 @@ def cmd_changed(args):
     return 0
 
 
+def self_test():
+    fails = []
+
+    def expect(name, got, want):
+        if got != want:
+            fails.append(f"{name}: got {got!r}, expected {want!r}")
+
+    dirs = {
+        "crates/gguf": "bloomery-gguf",
+        "crates/serve": "bloomery-serve",
+        "crates/model": "bloomery-model",
+        "crates/app": "bloomery-app",
+        "crates/gpu": "bloomery-gpu",
+        "crates/metal": "bloomery-metal",
+    }
+    pure = {"bloomery-gguf", "bloomery-serve"}
+
+    def scope(*files):
+        return clippy_scope(list(files), dirs, pure)
+
+    both = "bloomery-gguf bloomery-serve"
+    expect("docs only", scope("docs/BUILD.md"), "none")
+    expect("a crate's data file only", scope("crates/gguf/README.md"), "none")
+    expect("the lock alone", scope("Cargo.lock"), f"pure\t{both}\t{both}")
+    # The union: a workspace-wide file adds the pure crates and takes no touched crate away.
+    expect("the lock and a device crate", scope("Cargo.lock", "crates/app/src/lib.rs"),
+           f"gpu\tbloomery-app {both}\t{both}")
+    expect("the manifest and a host-only crate", scope("Cargo.toml", "crates/model/src/lib.rs"),
+           f"host\t{both.replace(' ', ' bloomery-model ')}\t{both.replace(' ', ' bloomery-model ')}")
+    expect("the lock and the Metal crate", scope("Cargo.lock", "crates/metal/src/lib.rs"), f"pure\t{both}\t{both}")
+    expect("a device crate alone", scope("crates/gpu/src/lib.rs"), "gpu\tbloomery-gpu")
+    expect("a device and a host crate", scope("crates/gpu/src/lib.rs", "crates/serve/src/api.rs"),
+           "gpu\tbloomery-gpu bloomery-serve\tbloomery-serve")
+    expect("a host crate alone", scope("crates/serve/src/api.rs"), "host\tbloomery-serve\tbloomery-serve")
+    expect("the Metal crate alone", scope("crates/metal/src/lib.rs"), "none")
+    expect("a source another crate's test reads", scope("crates/metal/src/agent/rows.rs"), "none")
+
+    # A renamed file, a renamed crate or an entry written as a bare string would select nothing.
+    real_dirs, real_pkgs = load_workspace()
+    real_pure = set(pure_crates(real_pkgs))
+    for f, pkgs in FILE_TO_PKG.items():
+        expect(f"FILE_TO_PKG's {f} is a file", os.path.isfile(os.path.join(ROOT, f)), True)
+        expect(f"FILE_TO_PKG's crates of {f} are pure crates", sorted(set(pkgs) - real_pure), [])
+        expect(f"a change to {f} runs its readers' tests", pure_tests(["docs/BUILD.md", f], real_dirs, real_pure),
+               sorted(pkgs))
+
+    # A git hook's GIT_DIR would send the commits below to the caller's repository.
+    for k in [k for k in os.environ if k.startswith("GIT_")]:
+        del os.environ[k]
+    with tempfile.TemporaryDirectory(prefix="verify-self-test.") as d:
+        said = io.StringIO()
+
+        def commit(name):
+            with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                f.write(name)
+            git_lines(d, "add", name)
+            git_lines(d, "-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false",
+                      "commit", "-q", "-m", name)
+            return git_lines(d, "rev-parse", "HEAD")[0]
+
+        def changed(*args):
+            """The changed files, or the refusal's text."""
+            try:
+                with contextlib.redirect_stderr(said):
+                    return git_changed_files(*args, root=d)
+            except SystemExit as e:
+                return str(e.code)
+
+        git_lines(d, "init", "-q")
+        first = commit("a")
+        commit("b")
+        commit("c")
+        expect("a push of two commits", changed(first), ["b", "c"])
+        expect("the fallback is not used when the base is there", changed(first, "HEAD~1"), ["b", "c"])
+        expect("nothing is said about a base that is there", said.getvalue(), "")
+        zero = "0" * 40
+        for base in ("no-such-ref", zero, ""):
+            got = changed(base)
+            expect(f"a missing base {base!r} is refused by name",
+                   isinstance(got, str) and f"base {base!r} is not a commit" in got, True)
+        expect("a new branch's zero base takes the fallback", changed(zero, "HEAD~1"), ["c"])
+        expect("the fallback is named", f"base {zero!r} is not a commit" in said.getvalue()
+               and "comparing with the fallback 'HEAD~1'" in said.getvalue(), True)
+        for fallback in ("no-such-fallback", "no-such-ref"):
+            got = changed("no-such-ref", fallback)
+            expect(f"a missing fallback {fallback!r} is refused by name",
+                   isinstance(got, str) and f"base {fallback!r} is not a commit" in got, True)
+        got = changed("no-such-ref..HEAD")
+        expect("a range with a missing end is refused", isinstance(got, str) and "no-such-ref..HEAD failed" in got, True)
+
+    # The caller that runs without `set -e`: a refused base must end it, not read as "no pure crate changed".
+    r = subprocess.run(["bash", os.path.join(ROOT, "tools", "contrib-check.sh"), "--base", "no-such-ref", "--only", "^$"],
+                       capture_output=True, text=True)
+    expect("contrib-check.sh ends on a refused base",
+           (r.returncode, "base 'no-such-ref' is not a commit" in r.stderr, r.stdout), (1, True, ""))
+
+    for f in fails:
+        print(f"verify.py: self-test: {f}", file=sys.stderr)
+    print(f"verify.py: self-test {'ok' if not fails else 'FAIL'} ({len(fails)} failed)")
+    return 1 if fails else 0
+
+
 def main():
+    if sys.argv[1:] == ["--self-test"]:
+        sys.exit(self_test())
+
     p = argparse.ArgumentParser(description="Lightweight bloomery verification helper")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -269,6 +410,7 @@ def main():
 
     sp = sub.add_parser("changed")
     sp.add_argument("base", nargs="?", default="origin/main")
+    sp.add_argument("--fallback", metavar="REF", help="the base when BASE is not a commit of this clone")
     sp.add_argument("--pure", action="store_true")
     sp.add_argument("--clippy-scope", action="store_true")
     sp.set_defaults(func=cmd_changed)
