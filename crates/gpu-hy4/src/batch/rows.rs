@@ -49,9 +49,9 @@ use runtime::sched::{self, At, LayerProgram, Overlap, PortKind};
 
 use super::pass::site_widths;
 use super::{
-    Arms, Buf, Cfg, ColForms, ColHeads, Env, FFN_NORM, FFN_OUT, INDEX_RING, L_OUT, N_EXPERT,
-    N_USED, PassShape, Proj, Prompt, Span, Turn, WalkTaps, attention, engram, ffn, io, post,
-    pre_norm, project, project_cols, stage, tap, tap_words, win, winu,
+    Arms, Buf, Cfg, ColForms, ColHeads, Env, Experts, FFN_NORM, FFN_OUT, INDEX_RING, L_OUT,
+    N_EXPERT, N_USED, PassShape, Proj, Prompt, Span, Turn, WalkTaps, attention, engram, ffn, io,
+    post, pre_norm, project, project_cols, stage, tap, tap_words, win, winu,
 };
 use crate::body::{Body, Ffn, Glu, Layer, ROW, Shape, Store};
 use crate::draft_tap::DraftTap;
@@ -666,7 +666,14 @@ impl RowsWalk<'_> {
     fn whole(&mut self, l: usize) -> Result<(), GpuError> {
         self.attention_half(l)?;
         if let Ffn::Dense(_) = &self.env.layers[l].ffn {
-            ffn(&self.env, self.p, l, self.span(), Turn::default())?;
+            ffn(
+                &self.env,
+                self.p,
+                l,
+                self.span(),
+                Turn::default(),
+                Experts::Stacks,
+            )?;
             self.cur ^= 1;
             return Ok(());
         }

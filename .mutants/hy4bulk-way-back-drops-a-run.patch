@@ -1,0 +1,15 @@
+# hy4bulk mutant way-back-drops-a-run
+# clause: gate-gpu-hy4-pp: a device fault at layer 1, the experts not put back
+diff --git a/crates/gpu/src/host/bulk.rs b/crates/gpu/src/host/bulk.rs
+index d179824fc..a91ccbbc6 100644
+--- a/crates/gpu/src/host/bulk.rs
++++ b/crates/gpu/src/host/bulk.rs
+@@ -1587,7 +1587,7 @@ impl BulkHost {
+             l.first = l.slots;
+             let bytes: Vec<usize> = l.parts.iter().map(|p| p.bytes).collect();
+             // A run of neighbouring slots is one destination.
+-            for run in held.chunk_by(|a, b| a.0 + 1 == b.0) {
++            for run in held.chunk_by(|a, b| a.0 + 1 == b.0).skip(1) {
+                 let to: Vec<sys::CUdeviceptr> = l
+                     .parts
+                     .iter()

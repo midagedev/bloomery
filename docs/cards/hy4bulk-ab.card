@@ -1,0 +1,20 @@
+# hy4bulk-ab: Hy4.1-flash's 4,096-id prompt on one RTX 5090 as one walk of whole layers against the units, one binary, the lever alone.
+# The derivation is hy4bulk-pp.card's. A row is a fresh server's first request at the serving defaults, the draft beside the file.
+# [measured] units: 618 to 634 tok/s in three release sittings, 6.5 to 6.6 s.
+# [derived] the walk: 2.55 to 2.94 s warm, and the 0.3 to 1.2 s a first request took over a warm one with the units: 2.9 to 4.1 s, 1,000 to 1,410 tok/s.
+# The seat must arm it first: the load line says `bulk_prompt=on (set) lent_bytes=4076864000 ...`; without that word the arms are one path.
+#   BLOOMERY_MODEL=hy_v4_flash BLOOMERY_BOX_ENV='BLOOMERY_REF_MODEL=<the FAST file>,BLOOMERY_LEASE_CARD=docs/cards/hy4bulk-ab.card' just depth-serve \
+#     env=BLOOMERY_BULK_PROMPT=off:bloomery-hy4bulk:4096 env=BLOOMERY_BULK_PROMPT=on:bloomery-hy4bulk:4096
+# Beside it, not judged: the rows' decode rate, since the pick behind a walk moves the card's experts to the prompt's; 16,384 ids a row an arm, 2,390 to 3,140 tok/s against 640 to 898; and 2,100 ids, where the two should be about equal.
+kind: ab
+question: how much faster does a 4,096-id prompt run when every routed layer is copied to the card and the host sums nothing?
+term: prompt tok/s @ 4,096 ids, RTX 5090, default context and draft, first request; `on` over `off`
+unit: %
+predict: 55..130
+rounds: 3
+condition: one lease, the 5090 alone, the model file and its n-gram table read into memory before the first arm; the arms turn each round; no
+  major faults in a timed request
+decide-in: unset streams whole layers from 2,077 ids; the next round prices wider feed-forward units for 16,384 ids and more
+decide-below: read the call's record (bytes, open, walk and way back): a lane under 24 GB/s is the fill threads' to fix, a walk longer than its
+  copies the card's; the least length moves to where the two arms cross
+decide-above: as decide-in, and the least length is read again from 1,024, 1,536 and 2,048 ids, since the walk is shorter than its 2.8 s

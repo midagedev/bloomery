@@ -1,0 +1,15 @@
+# hy4bulk mutant close-waits-for-no-copy
+# clause: gate-gpu-hy4-pp: the call after a failed last copy, refused with the planted failure held
+diff --git a/crates/gpu/src/host/bulk_layers.rs b/crates/gpu/src/host/bulk_layers.rs
+index aee882a33..a1793632f 100644
+--- a/crates/gpu/src/host/bulk_layers.rs
++++ b/crates/gpu/src/host/bulk_layers.rs
+@@ -821,7 +821,7 @@ impl BulkLayers {
+         ran: Result<T, GpuError>,
+     ) -> Result<T, GpuError> {
+         drop(call);
+-        let ran = self.room.lane().end_call(gpu, WHAT, ran);
++        let ran = self.room.lane().end_pass(gpu, ran);
+         let back = self.give_back(gpu.stream());
+         ran.and_then(|t| back.map(|()| t))
+     }

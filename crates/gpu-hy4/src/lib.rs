@@ -23,7 +23,8 @@
 //! A file whose routed experts the card cannot hold loads by a placement plan
 //! ([`Body::open_placed`]): each routed layer keeps the plan's card share of its stacks and hands
 //! the rest of its picks to the common host tier, whose sum the card adds before the latent up
-//! ([`placed`]'s three parts around the host leg).
+//! ([`placed`]'s three parts around the host leg). A long prompt of such a load copies the host's experts
+//! to the card a layer ahead instead ([`Body::arm_bulk`]).
 //!
 //! A load opened with its verify runs up to eight consecutive positions as one captured pass, each
 //! row the step's bit for bit, and takes the rows a caller refuses back ([`batch::rows`]).
@@ -47,8 +48,9 @@ pub mod tier;
 pub use alone::{LiveStore, LiveStores, MixAlone, Picks, Selection};
 pub use batch::rows::{LeaveOut, MAX_ROWS, RowsPass, SecondStream, arm_verify, verify_bytes};
 pub use batch::{
-    Cfg, PASS_ROWS, PassShape, PlacedPass, Prompt, SHAPES, WALK_UNITS, WHOLE_SHAPE, WIDE_SHAPE,
-    pass_bytes, pass_host_bytes, pass_terms, prompt, prompt_placed, whole_shapes,
+    BulkArm, BulkTook, Cfg, PASS_ROWS, PassShape, PlacedPass, Prompt, SHAPES, WALK_UNITS,
+    WHOLE_SHAPE, WIDE_SHAPE, pass_bytes, pass_host_bytes, pass_terms, prompt, prompt_placed,
+    whole_shapes,
 };
 pub use body::{Body, Seq, TAP_STAGES, TapRows};
 pub use draft_tap::{DraftKv, LastPass, Selected, arm_draft, draft_tap_bytes};

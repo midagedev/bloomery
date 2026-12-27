@@ -20,22 +20,30 @@
 //! A load whose experts take less than a page a slot lends nothing; there the segments are card memory
 //! of the owner's own ([`Seats::Own`]), and a call streams as many of each layer's last slots as it is
 //! told to, as if they were lent.
+//!
+//! **Rows beside the segments.** A walk of more rows than a load's own buffers hold borrows theirs with
+//! the segments, for the call alone ([`BulkLayers::with_beside`], [`BulkLayers::open_beside`]).
+//!
+//! **A family with a routed block of its own** reads a landed layer by [`RingLayer::with_kept`] and
+//! [`RingLayer::with_segment`]: the places and the stacks of the pass's two parts, each a route GEMM over
+//! the same slots.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use cuda_core::{CudaStream, DeviceBuffer, sys};
+use cuda_core::{CudaContext, CudaStream, DeviceBuffer, sys};
 
 use super::bulk::{
-    BulkCfg, BulkHost, BulkLane, BulkStats, Loan, LoanLayer, LoanStep, Ring, Rooms, Segment,
-    tail_room,
+    BulkCfg, BulkHost, BulkLane, BulkStats, HeldFailure, Loan, LoanLayer, LoanStep, Ring, Rooms,
+    Segment, tail_room,
 };
 use super::bulk_share::{BulkShare, Copier};
 use super::slots::{HOST, Slot, SlotMap};
 use super::swap::{SwapMachine, SwapSource};
 use super::swap_source::FileSwap;
-use super::xstream::{LandBatch, MAX_PARTS, PARTS, RingLayer};
+use super::xstream::{self, LandBatch, MAX_PARTS, PARTS, RingLayer};
 use super::{HostExperts, HostTier};
+use crate::card_leg::{self, LegStacks, RouteBlock};
 use crate::graph::MappedHost;
 use crate::weights::Weights;
 use crate::{Gpu, GpuError};
@@ -65,7 +73,8 @@ pub struct LayersCfg {
     pub experts: usize,
     /// The layers of the source's map.
     pub layers: usize,
-    /// Layers in flight: segments of a whole layer each.
+    /// Layers in flight: segments of a whole layer each, one at the least. A copy into a segment waits for
+    /// the launches that read it ([`Ring::pop`]), so with one the copies and the launches take turns.
     pub segments: usize,
     pub lane: BulkCfg,
 }
@@ -175,6 +184,10 @@ pub struct BulkLayers {
     cfg: LayersCfg,
     places: Places,
     segment: usize,
+    /// The most bytes a call may borrow past its segments.
+    beside: usize,
+    /// A gate's: the next begin waits for its copies ([`BulkLayers::fail_next_copy`]).
+    begin_lands: bool,
 }
 
 /// The rows of places the launches read, host memory the card sees.
@@ -342,13 +355,29 @@ impl BulkLayers {
         lenders: &[LoanLayer],
         cfg: LayersCfg,
     ) -> Result<Result<BulkLayers, String>, GpuError> {
+        BulkLayers::with_beside(gpu, w, source, lenders, (cfg, 0))
+    }
+
+    /// [`BulkLayers::new`] whose calls may borrow up to `beside` bytes more than the segments
+    /// ([`BulkLayers::open_beside`]): where the slots lend fewer, [`BulkLayers::short_beside`] says so at
+    /// the call, and the load stands.
+    pub fn with_beside(
+        gpu: &Gpu,
+        w: &Weights,
+        source: Arc<FileSwap>,
+        lenders: &[LoanLayer],
+        (cfg, beside): (LayersCfg, usize),
+    ) -> Result<Result<BulkLayers, String>, GpuError> {
         let no = |why: &str| Ok(Err(why.to_owned()));
         if source.converts() {
             return no("the card converts the experts the host stages");
         }
         let routed: Vec<usize> = lenders.iter().map(|l| l.layer).collect();
-        if routed.is_empty() || cfg.segments < 2 {
-            return no("no routed layer on the card, or fewer than two segments");
+        if cfg.segments == 0 {
+            return no("a ring of no segment");
+        }
+        if routed.is_empty() {
+            return no("no routed layer on the card");
         }
         if routed.iter().any(|&l| source.part_bytes(l).len() != PARTS) {
             return no("experts not held as three whole matrices");
@@ -365,6 +394,7 @@ impl BulkLayers {
             .max()
             .unwrap_or(0);
         let need = cfg.segments * (segment + SEGMENT_PAD);
+        let most = need + beside;
         let loan = match cfg.seats {
             Seats::Own { .. } => None,
             Seats::Lent => {
@@ -379,7 +409,7 @@ impl BulkLayers {
                 if let Some(why) = lending.short() {
                     return Ok(Err(why));
                 }
-                match Loan::new(gpu.stream(), w, lenders, parts, need)? {
+                match Loan::between(gpu.stream(), w, lenders, parts, (need, most))? {
                     Some(loan) => Some(loan),
                     None => return no("the card's expert slots did not map the segments"),
                 }
@@ -400,7 +430,7 @@ impl BulkLayers {
             (Some(loan), _) => Room::Lent(BulkHost::new(gpu.context(), lane, loan)?),
             (None, Seats::Own { past }) => Room::Own {
                 lane,
-                held: DeviceBuffer::zeroed(gpu.stream(), need.div_ceil(4))?,
+                held: DeviceBuffer::zeroed(gpu.stream(), most.div_ceil(4))?,
                 past,
             },
             (None, Seats::Lent) => return no("no loan"),
@@ -413,11 +443,13 @@ impl BulkLayers {
                 experts: cfg.experts,
             },
             segment,
+            beside,
+            begin_lands: false,
             cfg,
         }))
     }
 
-    /// Bytes a call borrows of the card's experts.
+    /// Bytes a call's segments borrow of the card's experts.
     #[must_use]
     pub fn need(&self) -> usize {
         self.cfg.segments * (self.segment + SEGMENT_PAD)
@@ -434,7 +466,26 @@ impl BulkLayers {
         machine: &SwapMachine,
         stream: &CudaStream,
     ) -> Result<Option<String>, GpuError> {
-        let need = self.need();
+        self.short_beside(machine, stream, 0)
+    }
+
+    /// [`BulkLayers::short`] of the segments and `beside` bytes more.
+    ///
+    /// # Errors
+    /// [`BulkLayers::short`]'s.
+    pub fn short_beside(
+        &mut self,
+        machine: &SwapMachine,
+        stream: &CudaStream,
+        beside: usize,
+    ) -> Result<Option<String>, GpuError> {
+        let need = self.need() + beside;
+        if beside > self.beside {
+            return Ok(Some(format!(
+                "a call asks {beside} B beside its segments, and the load counts {}",
+                self.beside
+            )));
+        }
         let Room::Lent(h) = &mut self.room else {
             return Ok(None);
         };
@@ -468,6 +519,20 @@ impl BulkLayers {
         };
         h.fail_next(step, at);
         true
+    }
+
+    /// A gate's FAIL-first: the next expert the lane stages counts as failed ([`BulkLane::fail_next_copy`]).
+    /// With `in_begin` the next call's begin waits for its first copies, so the failure ends it there and
+    /// no call is open.
+    pub fn fail_next_copy(&mut self, in_begin: bool) {
+        self.room.lane().fail_next_copy();
+        self.begin_lands = in_begin;
+    }
+
+    /// A gate's: every copy of the first layer from `from` on that has one fails, once the gate releases
+    /// them ([`BulkLane::hold_failures`]).
+    pub fn hold_failures(&mut self, from: usize) -> Arc<HeldFailure> {
+        self.room.lane_mut().hold_failures(from)
     }
 
     /// Wait until the lent slots hold their experts again ([`BulkHost::settle`]).
@@ -508,7 +573,22 @@ impl BulkLayers {
         (visits, shared): (Vec<usize>, usize),
         n_card: impl Fn(usize) -> usize,
     ) -> Result<BulkCall, GpuError> {
-        let need = self.need();
+        let (call, _) = self.open_beside(machine, map, stream, (visits, shared), n_card, 0)?;
+        Ok(call)
+    }
+
+    /// [`BulkLayers::open`] with `beside` bytes more, the room returned: its views are the call's alone, and
+    /// the caller drops them before [`BulkLayers::close`]. What lies there is experts, not zeros.
+    pub fn open_beside(
+        &mut self,
+        machine: &SwapMachine,
+        map: &SlotMap,
+        stream: &CudaStream,
+        (visits, shared): (Vec<usize>, usize),
+        n_card: impl Fn(usize) -> usize,
+        beside: usize,
+    ) -> Result<(BulkCall, Rooms), GpuError> {
+        let need = self.need() + beside;
         self.settle()?;
         let room = match &mut self.room {
             Room::Lent(h) => h.open(machine, stream, need)?,
@@ -516,17 +596,33 @@ impl BulkLayers {
             // one at a time, use it.
             Room::Own { held, .. } => unsafe { Rooms::over(held, stream.context()) },
         };
-        let made = self.begin(room, map, stream, (visits, shared), n_card);
-        // With no call to close, the slots go back here.
-        if made.is_err()
-            && let Room::Lent(h) = &mut self.room
-        {
-            h.give_back(stream)?;
-        }
-        made
+        let lands = std::mem::take(&mut self.begin_lands);
+        // With no call to close, a failed begin ends here: no launch has read a copy of it.
+        self.begin(room, map, stream, (visits, shared), n_card)
+            .and_then(|made| {
+                if lands {
+                    self.room.lane().finish()?;
+                }
+                Ok(made)
+            })
+            .map_err(|e| {
+                let e = self.room.lane().end_unread(e);
+                // A way back that failed too stands in every later settle ([`BulkHost::settle`]).
+                let _ = self.give_back(stream);
+                e
+            })
     }
 
-    /// [`BulkLayers::open`] over the borrowed `room`.
+    /// The lent slots' experts on their way back behind `stream`'s work ([`BulkHost::give_back`]); nothing
+    /// where the segments are the owner's own.
+    fn give_back(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        match &mut self.room {
+            Room::Lent(h) => h.give_back(stream),
+            Room::Own { .. } => Ok(()),
+        }
+    }
+
+    /// [`BulkLayers::open_beside`] over the borrowed `room`, what is left of it past the segments returned.
     fn begin(
         &mut self,
         mut room: Rooms,
@@ -534,7 +630,7 @@ impl BulkLayers {
         stream: &CudaStream,
         (visits, shared): (Vec<usize>, usize),
         n_card: impl Fn(usize) -> usize,
-    ) -> Result<BulkCall, GpuError> {
+    ) -> Result<(BulkCall, Rooms), GpuError> {
         let segs = (0..self.cfg.segments)
             .map(|_| {
                 Segment::new(
@@ -569,7 +665,7 @@ impl BulkLayers {
             sent: 0,
         };
         self.ahead(&mut call)?;
-        Ok(call)
+        Ok((call, room))
     }
 
     /// Layer `l`'s [`PASS`] rows of places over its stacks of `slots`: the kept slots' experts there, and
@@ -715,8 +811,9 @@ impl BulkLayers {
         self.ahead(call)
     }
 
-    /// End the call: what `ran` came to with the copies' failures told ([`BulkLane::end_pass`]), and
-    /// the lent slots' experts on their way back.
+    /// End the call that came to `ran`, its launches enqueued and nothing waited for: a copy of it that
+    /// failed is its error ([`BulkLane::end_call`], which waits for the copies to have landed), and the lent
+    /// slots' experts are on their way back whatever it came to. The next call finds nothing of this one.
     pub fn close<T>(
         &mut self,
         gpu: &Gpu,
@@ -724,12 +821,52 @@ impl BulkLayers {
         ran: Result<T, GpuError>,
     ) -> Result<T, GpuError> {
         drop(call);
-        let ran = self.room.lane().end_pass(gpu, ran);
-        let back = match &mut self.room {
-            Room::Lent(h) => h.give_back(gpu.stream()),
-            Room::Own { .. } => Ok(()),
-        };
+        let ran = self.room.lane().end_call(gpu, WHAT, ran);
+        let back = self.give_back(gpu.stream());
         ran.and_then(|t| back.map(|()| t))
+    }
+}
+
+impl RingLayer {
+    /// `f` over the places of the experts a bulk call left in the card's own slots, a word an expert, `HOST`
+    /// for every other: a non-owning window, given back after `f` on every path. Refused by name on a layer
+    /// of the expert stream, whose places there are the slot map's.
+    pub fn with_kept<T>(
+        &self,
+        ctx: &Arc<CudaContext>,
+        experts: usize,
+        f: impl FnOnce(&DeviceBuffer<u32>) -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        let row = self
+            .card_map
+            .ok_or_else(|| GpuError::state(WHAT, "the call's own places of the card's slots"))?;
+        // The row is `experts` words of the call's mapped host rows ([`Places`]), written before the
+        // launches that read it and again only once they have run.
+        xstream::with_row(row, ctx, experts, f)
+    }
+
+    /// `f` over the experts of a bulk call's segment as the route GEMMs read them, `ff` rows a gate and up
+    /// expert and `hidden` a down's, in the forms of the layer's card stacks `card` of `n_card` experts, and
+    /// over each expert's place there, `HOST` for one that kept its slot. A table over the segment counts
+    /// `experts`. Nothing to read, and `f` is not called, where every expert kept its slot. Refused by name:
+    /// stacks no route GEMM reads, and card stacks that are not `n_card` whole experts.
+    pub fn with_segment(
+        &self,
+        ctx: &Arc<CudaContext>,
+        (card, n_card): (&LegStacks<'_>, usize),
+        (ff, hidden, experts): (usize, usize, usize),
+        mut f: impl FnMut(&RouteBlock<'_>, &DeviceBuffer<u32>) -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        if self.batches.is_empty() {
+            return Ok(());
+        }
+        card_leg::with_ring(card, n_card, self, ctx, (ff, hidden), |blk| {
+            // A bulk call's copies are one batch, whose event the stream has waited for
+            // ([`BulkLayers::land`]).
+            self.batches
+                .iter()
+                .try_for_each(|batch| batch.with_map(ctx, experts, |map| f(blk, map)))
+        })
     }
 }
 

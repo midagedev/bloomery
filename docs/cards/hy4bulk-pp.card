@@ -1,0 +1,70 @@
+# hy4bulk-pp: where a long Hy4.1-flash prompt's time goes on one RTX 5090 with most experts on the host, and what the one trace of the
+# binary as shipped has to show before the walks of whole layers are timed (`BLOOMERY_BULK_PROMPT`, hy4bulk-ab.card).
+# File: Hy4.1-flash-bloomery-FAST, 41 routed layers of 512 experts, 16 a row, each expert 3 x 1,327,104 = 3,981,312 B of Q4_K: 2.04 GB a
+# layer, 83.6 GB in all. On the card 6,296 of 20,992 at ctx 8,192 with the draft off [measured], about 5,700 with it [derived].
+#
+# What was measured.
+#   0.4.15, ctx 8,192, draft off, a server's second and third request (hy41's prompt5090.log): 4,096 ids 855 to 892 tok/s in quiet rounds,
+#     757 to 811 in noisy ones; the first request 700 to 806; 512 ids 760 to 865.
+#   Release sittings, a fresh server's first request, the default context, the draft armed, tok/s at 512 / 4,096 ids: 0.4.15 689 / 627,
+#     0.4.16 704 / 618, 0.4.17 710 / 634.
+#   One GB10, every expert on the card, a 4,096-row unit, ms at 4,096 / 16,384 ids: gate and up 622 / 2,504, down 288 / 1,144, dense products
+#     797 / 3,199, window attention 276 / 1,156, sparse attention 181 / 895, stream mixes 249 / 1,004, latents and shared expert 216 / 865,
+#     gates, quantizers, norms and selection 194 / 899, router, sums, n-gram sites and routing 151 / 558: 0.73 to 0.75 ms a row.
+#   The copy lane on this 5090: 24.5 to 24.7 GB/s under GLM-5.4's walk, 27.9 for bare copies.
+#
+# The prompt pass as shipped: units of 512 rows, eight in flight, attention chunks of 256. [derived but where marked]
+#   A layer, a unit: 512 rows, 8,192 picks. Off the card 358 of the layer's experts (373 with the draft), 1.43 GB (1.48) read from host DRAM when
+#     every one is picked: 10.6 ms (11.0) at 135 GB/s, 433 to 451 ms over the 41 layers. The link carries rows and sums only, under 0.1 ms.
+#   A unit's wall is 570 to 800 ms [measured: the walls over their units], 14 to 19.5 ms a layer. The card's own work is 0.3 to 0.4 ms a row:
+#     GB10's rows at 170 SMs for 48, 0.21, up to 0.31, and 0.1 more for weights read again every 512 rows. That is 150 to 205 ms a unit, and it runs
+#     beside the host's.
+#   So the host's experts are the wall at every length, and each unit reads them again: the rate does not rise with the length.
+#   The n-gram table: 262,144 rows, 25 MB, per 4,096 ids: 35 to 52 ms warm. A cold table is its own bound: 4.95 tok/s at 512 ids and 448 to 481 at
+#     4,096 [measured], once a machine start.
+#
+# The walk of whole layers: each layer's off-card experts, and those of the slots lent for it, copied a layer ahead, once whatever its rows.
+#   Copies: 14,696 + 1,024 lent = 15,720 experts, 62.6 GB (16,316 and 65.0 with the draft): 383 to 398 a layer, 1.53 to 1.58 GB, 55 to 64 ms a layer,
+#     2.24 to 2.63 s a walk. Behind the call the lent slots' 4.08 GB go back in 0.17 s and the pick copies about 0.09 s of experts.
+#   Host CPU: the fill threads alone, two DRAM passes at the link's rate, 56 of about 135 GB/s. NVMe: nothing, the file is in memory. The host sums
+#     no expert, so the n-gram reads take the pool before the first launch.
+#   The card's upper slots can lend 11 to 12 GB; the segments take 4.08 and the rows of a 16,384-row walk 2.03 more, for the call alone.
+#
+#   ids      units as shipped          walks   link s         card s         wall s         tok/s            binding term
+#   4,096      4.6 to 6.4 s, 640-898   1       2.24 to 2.63   1.23 to 1.64    2.6 to  2.9   1,390 to 1,610   the link
+#   8,192      9.1 to 12.8             1       2.24 to 2.63   2.46 to 3.28    2.8 to  3.6   2,280 to 2,960   both
+#   16,384    18.2 to 25.6             1       2.24 to 2.63   4.92 to 6.55    5.2 to  6.9   2,390 to 3,140   the card
+#   65,536    73   to 102              4       8.96 to 10.5   19.7 to 26.2   20.0 to 26.5   2,470 to 3,280   the card
+#   A wall is the longer of link and card a walk, and 0.31 s a call for the way back, the pick and the first layer's wait.
+#   The rows count the card's experts at ctx 8,192. A longer context holds fewer: a walk copies more, at most the file's 83.6 GB and 3.4 s, and the
+#   slots lend less. Not derived for a context of 65,536 and more.
+#   A chat prompt that is cut for a checkpoint is one call a piece, each held to the least length by itself: pieces under 2,077 ids run the units.
+#   Ceilings. As shipped the binding term is the host's experts; without it the link binds up to about 8,000 ids and the card past them. Without the link
+#   too, 2,500 to 3,300 at every length. Past 8,000 ids the next term is the card's 512-row units; under it, a share of the coldest experts
+#   for the host (Ling 3.3's `BLOOMERY_BULK_SHARE`).
+#   The two paths cross where 2.8 s of a walk meet 0.69 s a unit: 2,077 ids (`model::arch::hy4::bulk::BULK_LEAST`).
+#
+# Not derived: why the release sittings' first request reads 634 and the warm one without a draft 855 to 892. A first request, fewer card experts and
+# the default context each take a part. The A/B holds all three equal between its arms.
+#
+# The one trace: the binary as shipped, the second of two 4,096-id requests.
+#   BLOOMERY_BOX_ENV='BLOOMERY_MODEL=hy_v4_flash,BLOOMERY_REF_MODEL=<the FAST file>,BLOOMERY_DRAFT=off,BLOOMERY_LEASE_CARD=docs/cards/hy4bulk-pp.card' \
+#     tools/box.sh 'D=4096 N=8 REQUESTS=2 SERVE_ARGS="--ctx-size 8192" tools/ref/lease-hold.sh --card docs/cards/hy4bulk-pp.card -- \
+#       bash tools/ref/nsys-serve.sh <the shipped bloomery-serve>'
+#   python3 -I tools/ref/nsys-idle.py <trace>.sqlite --top 12
+#   The last request it prints is the one to read, its 8 decode steps with it. A request there is a run of card work with no gap of 40 ms. Where the two
+#   come out as one, `--quiet-ms 25` parts them: a layer of the units is 14 to 19.5 ms. The tracer slows every launch: read the share beside the untraced wall of the same request.
+# The card works 1.0 s (its share of the experts, the rest of a row in full) to 1.64 s of a 4.6 to 6.4 s request.
+kind: profile
+question: is the host's expert leg what a 4,096-id prompt waits for on the 5090, so that a pass whose host sums nothing is the change to
+  make?
+term: idle share of the RTX 5090 inside the second 4,096-id request, ctx 8,192, draft off, Hy4.1-flash FAST, 0.4.17
+unit: %
+predict: 64..84
+condition: one lease, the 5090 alone, the model file and its n-gram table read into memory first; the first request is the warm-up and the
+  second is read, with no major fault on the server between them
+decide-in: the host's experts are the wall: time the walks of whole layers by hy4bulk-ab.card
+decide-below: the card works more than a third of the request: read the kernels' table for the term that is dearer than 0.4 ms a row, and
+  scale the table's card column by it before the A/B, since past 4,096 ids the walk is bound by that column
+decide-above: the host waits for more than its experts: name the longest idle pairs, and if they stand at the n-gram sites (layers 2, 12, 22
+  and 32) fix those reads first, which a walk of whole layers waits for too

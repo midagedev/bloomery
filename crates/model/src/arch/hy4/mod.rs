@@ -9,12 +9,14 @@
 //! mixer: rows of one fused per-layer table gathered by a hash of the last three mapped tokens.
 //! The file's keys (`hparams`), every tensor's role (`roles`), the tensor names a step reads
 //! (`names`), the typed description (`spec`), the by-position buffers the plan sizes (`place`) and
-//! the per-layer table's rows (`table`). Hy4.1-flash is the same architecture: its files read here.
+//! the per-layer table's rows (`table`), and the long prompt's walks of whole layers (`bulk`).
+//! Hy4.1-flash is the same architecture: its files read here.
 //! The dialect's authority is llama.cpp's `src/models/hy-v4-flash.cpp` (PR #32517).
 
 /// `general.architecture` of a Hy4-flash file, the registry's canonical name.
 pub use gguf::arch::hy_v4_flash::ARCH;
 
+pub mod bulk;
 pub mod fixture;
 pub mod hparams;
 pub mod names;
