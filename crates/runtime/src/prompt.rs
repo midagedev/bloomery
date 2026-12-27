@@ -5,12 +5,14 @@
 //! ([`call_units`], [`fold_units`], [`fold_marks`]) and chunks ([`chunks`]), how a call's batches are walked together ([`group_sets`], [`groups`],
 //! [`check_group`], [`refuse_dense_after_routed`]), the order a call's groups
 //! run in ([`call_groups`]), the call's end ([`end_of`], [`call_end`]) and its
-//! host streaming's frame by the residency rule's heat ([`heat_call`]).
+//! host streaming's frame by the residency rule's heat ([`heat_call`]), which a
+//! call in pieces reads once ([`CallHeat`]).
 //!
 //! Host only, and no device error type: a refusal comes back as a
 //! [`Refusal`], whose detail the engine crate puts in its own error beside
 //! the name it prints, so each engine's error text stays its own.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 
@@ -303,6 +305,54 @@ pub fn heat_call<S, T, E>(
     Ok(v)
 }
 
+/// The `history` of [`heat_call`] for the walks of a prompt call that runs in
+/// pieces with other sequences' work between them. The call's first piece
+/// reads the residency rule's heat, and every later piece of it, whichever
+/// walk it is of, runs by that reading, as each walk of the call run whole
+/// does: a prompt's rows lay no heat, so there the later walks read what the
+/// first read. Between two pieces they would not: another sequence's decode
+/// lays heat, and another call at position 0 clears it. One reading a slot,
+/// since the calls of several slots may be in pieces at once.
+#[derive(Debug, Default)]
+pub struct CallHeat {
+    /// Per slot: the first position of its last call in pieces, and what that
+    /// call read there.
+    calls: BTreeMap<usize, (u32, bool)>,
+}
+
+impl CallHeat {
+    /// Whether the walk from `from` continues a sequence holding decode heat.
+    /// `piece` is the slot and the first position of the call it is a piece
+    /// of; `None`, a call run whole, whose walks each `read` it. `read` is
+    /// `SwapRule::call_history` ([`crate::swaprule`]), which at position 0
+    /// clears the heat of the sequence before.
+    ///
+    /// # Errors
+    /// By name, a later piece of a call whose first piece never read.
+    pub fn read(
+        &mut self,
+        piece: Option<(usize, u32)>,
+        from: u32,
+        read: impl FnOnce(u32) -> bool,
+    ) -> Result<bool, Refusal> {
+        let Some((slot, first)) = piece else {
+            return Ok(read(from));
+        };
+        if from == first {
+            let history = read(from);
+            self.calls.insert(slot, (first, history));
+            return Ok(history);
+        }
+        match self.calls.get(&slot) {
+            Some(&(call, history)) if call == first => Ok(history),
+            other => Err(Refusal(format!(
+                "a piece from {from} of slot {slot}'s prompt call from {first}, whose start read \
+                 no decode heat (the slot's last reading: {other:?})"
+            ))),
+        }
+    }
+}
+
 /// Refused by name for a group of 2 or more on a load with a dense layer
 /// past a routed one: a dense front writes the shared buffers the previous
 /// routed item's back still reads (the shared-buffer rule holds only for a
@@ -575,6 +625,68 @@ mod tests {
             ["begin returns=false", "run", "end kept=false ok=false"]
         );
         assert_eq!(call(false, true, true, false).0, Err("end"));
+    }
+
+    /// The walks of a call in pieces run by what its first piece read,
+    /// whatever other slots do between them. The first at 0 clears the heat of
+    /// the sequence before, as a whole call's does; its walk from 65,536 still
+    /// reads none after another slot's decode laid some, where the rule itself
+    /// answers that there is some. A call that continues a sequence with heat
+    /// keeps that after another slot's call at 0 cleared the rule. Two slots'
+    /// calls hold a reading each. Mutants: a later piece reading the rule
+    /// again (`from == first` as `true`); the first piece at 0 not reading it
+    /// (`first > 0 && read(from)`).
+    #[test]
+    fn every_walk_of_a_call_in_pieces_runs_by_its_first_reading() {
+        use crate::swaprule::{KeptRows, Shape, SwapParams, SwapRule};
+
+        /// The walk's start behind the call's first message mark.
+        const WALK: u32 = 65_536;
+        let shape = Shape {
+            experts: 8,
+            top_k: 2,
+            max_rows: 4,
+        };
+        let order: Vec<u32> = (0..8).collect();
+        let mut rule = SwapRule::new(SwapParams::mid(1), shape, &[&order], &[4]).expect("the rule");
+        let mut pass = 0;
+        let mut decode = |rule: &mut SwapRule| {
+            for row in 0..4 {
+                rule.observe(0, row, &[2, 3]).expect("a row");
+            }
+            rule.end_pass(KeptRows::prefix(4)).expect("the pass");
+            pass += 1;
+            rule.plan(pass).expect("a boundary");
+            assert!(rule.has_history(), "a decode lays heat");
+        };
+        let mut heat = CallHeat::default();
+
+        decode(&mut rule);
+        let begins = Some((0, 0));
+        assert_eq!(heat.read(begins, 0, |p| rule.call_history(p)), Ok(false));
+        assert!(!rule.has_history(), "a call at 0 clears the heat");
+        decode(&mut rule);
+        assert_eq!(heat.read(begins, WALK, |p| rule.call_history(p)), Ok(false));
+        assert!(rule.call_history(WALK), "what the rule answers there");
+
+        // Slot 1 continues a sequence; slot 0's next call at 0 clears the rule between its pieces.
+        let goes_on = Some((1, 40));
+        assert_eq!(heat.read(goes_on, 40, |p| rule.call_history(p)), Ok(true));
+        assert_eq!(heat.read(begins, 0, |p| rule.call_history(p)), Ok(false));
+        assert!(!rule.call_history(WALK), "what the rule answers there");
+        assert_eq!(heat.read(goes_on, WALK, |p| rule.call_history(p)), Ok(true));
+        assert_eq!(heat.read(begins, WALK, |p| rule.call_history(p)), Ok(false));
+
+        // A call run whole asks the rule at each walk.
+        assert_eq!(heat.read(None, WALK, |p| rule.call_history(p)), Ok(false));
+        decode(&mut rule);
+        assert_eq!(heat.read(None, WALK, |p| rule.call_history(p)), Ok(true));
+
+        // A later piece with no reading of its call, on a slot of none and of another call's.
+        for piece in [(2, 0), (1, 41)] {
+            let r = heat.read(Some(piece), WALK, |_| unreachable!("no reading there"));
+            assert!(r.is_err(), "{piece:?}: {r:?}");
+        }
     }
 
     /// The feed's two words round-trip, and no other word is a mode.

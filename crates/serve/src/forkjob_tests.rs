@@ -5,14 +5,16 @@
 //! cache.
 
 use std::any::Any;
+use std::io;
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 use super::{ForkFail, ForkFrom, ForkJob, Forked, Forking, MESSAGES_TOTAL_BYTES, Refusal, Slot};
 use crate::api::Client;
 use crate::engine::{Engine, EngineError, SamplingParams, Saved, StateError, Tokenizer};
-use crate::genloop::{GenParams, LoadRefused, Timings, generate};
+use crate::genloop::{Gen, GenError, GenParams, LoadRefused, Pace, Timings, generate};
 use crate::media::{Held, ImageKey, MediaSpan};
 use crate::mock::MockEngine;
 use crate::promptcache::{Incoming, NamedMeta, Which};
@@ -241,7 +243,7 @@ fn a_load_past_the_total_of_the_conversations_is_refused_before_the_engine_reads
 #[test]
 fn a_fork_whose_client_leaves_between_its_calls_leaves_nothing() {
     let (mut slot, rows) = rig();
-    slot.pace = NonZeroUsize::new(Q);
+    slot.pace = NonZeroUsize::new(Q).map(Pace::Grid);
     let client = detached();
     let before = (slot.cache.len(), slot.cache.pinned_bytes());
     let Ok(Forking::More(run)) = slot.fork(&job("f", ForkFrom::Nothing, ids(21, 0), &client), None)
@@ -274,7 +276,7 @@ fn a_fork_whose_parent_is_cleared_while_it_runs_is_refused_and_leaves_nothing() 
     let (mut slot, _) = rig();
     let client = detached();
     let base = made(slot.fork(&job("base", ForkFrom::Nothing, ids(12, 0), &client), None));
-    slot.pace = NonZeroUsize::new(Q);
+    slot.pace = NonZeroUsize::new(Q).map(Pace::Grid);
     let child = job(
         "child",
         ForkFrom::Named {
@@ -341,6 +343,10 @@ struct Knobs {
     no_cut: bool,
     /// Positions more than the engine holds that its snapshots claim.
     skew: usize,
+    /// Every position is kept, not the points alone.
+    dense: bool,
+    /// The ids of a part, on an engine asked for its parts ([`Engine::prompt_part`]).
+    part: Option<usize>,
 }
 
 /// A state of [`Pointed`]: its end alone, as a restore leaves no point below it. `skew` positions more
@@ -404,6 +410,9 @@ impl Engine for Pointed {
         if n >= at {
             return at;
         }
+        if self.knobs.dense {
+            return n;
+        }
         if self.knobs.no_cut || (self.knobs.breakeven && self.reply != Some(0)) {
             return 0;
         }
@@ -426,6 +435,14 @@ impl Engine for Pointed {
         }
         self.points.retain(|&p| p <= n);
         self.inner.cut(n)
+    }
+    fn prompt_part(
+        &mut self,
+        call: Range<usize>,
+        at: usize,
+        _marks: &[usize],
+    ) -> Result<usize, EngineError> {
+        Ok((self.knobs.part).map_or(call.end, |ids| call.end.min(at + ids)))
     }
     fn ctx_max(&self) -> usize {
         self.inner.ctx_max()
@@ -825,7 +842,7 @@ fn a_fork_from_a_slot_that_feeds_again_goes_on_as_calls() {
     let tail = ids(20, 7);
     let client = detached();
     let (mut slot, fed) = answered(&prompt);
-    slot.pace = NonZeroUsize::new(Q);
+    slot.pace = NonZeroUsize::new(Q).map(Pace::Grid);
     let before = fed.load(SeqCst);
     let r = slot.fork(&from_slot("p", tail.clone(), &client), None);
     assert!(
@@ -840,4 +857,85 @@ fn a_fork_from_a_slot_that_feeds_again_goes_on_as_calls() {
         "the prompt's last id again, then the tail"
     );
     assert_eq!(slot.held_of(0).ids, [prompt, tail].concat());
+}
+
+/// A greedy request of `prompt` and an answer of 4 ids on the selected slot: its timings.
+fn asked(slot: &mut Slot, prompt: &[u32]) -> Timings {
+    let p = GenParams {
+        n_predict: 4,
+        ignore_eos: true,
+        ..params()
+    };
+    let mut timings = Timings::default();
+    generate(
+        slot,
+        &sampling::reference_factory(),
+        prompt,
+        &p,
+        &mut |_| Ok(()),
+        &mut |_| {},
+        &mut timings,
+    )
+    .expect("a request");
+    timings
+}
+
+/// A prompt of 40,000 ids whose client leaves after two parts of 16,384, on a slot that answered a prompt of
+/// 5,000 others, leaves no prompt's length: the slot holds 32,768 ids of a prompt that never ran to its end.
+/// So a fork from the slot is refused by name (409 `cache_slot_empty`), and a request that shares 10,000 of
+/// those ids saves the slot's state before it cuts the slot, which the prompt sent again then reads. On the
+/// quantum's grid and at an engine's own passes, on an engine that keeps every position fed. Mutant: the
+/// length left as it was ([`Gen::prompt_call`] not zeroing it before a part): the fork is made of the
+/// first 5,000 ids of the wrong prompt, and the 10,000 shared read as a conversation that goes on, unsaved.
+#[test]
+fn a_prompt_left_between_two_parts_leaves_no_length_of_the_one_before() {
+    const PART: usize = 16_384;
+    let part = NonZeroUsize::new(PART).expect("a part");
+    let (first, long) = (ids(5_000, 0), ids(40_000, 7));
+    for pace in [Pace::Grid(part), Pace::Passes(part)] {
+        let left = || {
+            let engine = Pointed {
+                inner: MockEngine::new(65_536).with_cache_ram(1 << 20),
+                points: Vec::new(),
+                fed: Arc::default(),
+                knobs: Knobs {
+                    dense: true,
+                    part: Some(PART),
+                    ..Knobs::default()
+                },
+                reply: None,
+            };
+            let mut slot = Slot::with_slots(Box::new(engine), 1);
+            slot.select(0).expect("slot 0");
+            asked(&mut slot, &first);
+            // The prompt as the engine thread runs it, its client gone before the third part.
+            let (held, p) = (Held::from(long.clone()), params());
+            let mut walk = Gen::new(&slot, None, long.len(), &p);
+            let kept = walk.open(&mut slot, &held, &p).expect("the slot opened");
+            let mut plan = walk
+                .plan(&slot, long.clone(), Vec::new(), kept, pace, false)
+                .expect("a plan");
+            for _ in 0..2 {
+                let more = walk.prompt_call(&mut slot, &mut plan, &mut |_| Ok(()));
+                assert!(more.expect("a part"), "parts remain");
+            }
+            let gone = walk.prompt_call(&mut slot, &mut plan, &mut |_| {
+                Err(io::ErrorKind::BrokenPipe.into())
+            });
+            assert!(matches!(gone, Err(GenError::Client(_))), "{gone:?}");
+            if plan.in_parts() {
+                slot.end_parts().expect("the slot's end");
+            }
+            assert_eq!(slot.held_of(0).ids, long[..2 * PART], "{pace:?}");
+            slot
+        };
+        let mut slot = left();
+        let r = refusal(slot.fork(&from_slot("f", Vec::new(), &detached()), None));
+        assert_eq!((r.status, r.code), (409, "cache_slot_empty"), "{r}");
+
+        let mut slot = left();
+        let other = [&long[..10_000], &ids(50, 3)[..]].concat();
+        assert_eq!(asked(&mut slot, &other).cache_n, 10_000, "{pace:?}");
+        assert_eq!(asked(&mut slot, &long).cache_n, 2 * PART, "{pace:?}: saved");
+    }
 }

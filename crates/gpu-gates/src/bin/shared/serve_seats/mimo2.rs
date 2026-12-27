@@ -127,6 +127,8 @@
 //! binds through (`bind`, the `serve` and `sampler` crates) is scoped to
 //! `deepseek41`; it runs no V4.1 code.
 
+use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -135,12 +137,13 @@ use app::{Loaded, OpenArgs, OpenLog, Session, SessionError};
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::model::StepMode;
 use bloomery_gpu_gates::GateError;
-use bloomery_gpu_gates::bind::{Cached, PutBack, Seat, SlotStep, note_line, put_back};
+use bloomery_gpu_gates::bind::{Cached, PartGrid, PutBack, Seat, SlotStep, note_line, put_back};
 use bloomery_gpu_gates::generate::{Lane, Place, TierRule};
 use bloomery_gpu_gates::record::{self, Record};
 use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_mimo2::{
-    Body, Mimo2Model, MimoSeq, PrefillMode, seq_bytes, seq_resume, seq_resume_prefix, seq_save,
+    Body, Mimo2Model, MimoSeq, PrefillMode, T_MAX, prefill_group, seq_bytes, seq_resume,
+    seq_resume_prefix, seq_save,
 };
 use bloomery_levers::{Levers, ResidencyPick};
 use gguf::Split;
@@ -176,7 +179,8 @@ const USAGE: &str = "usage: bloomery-serve --model mimo2 [-m PATH | --hf <repo>[
 /// load settings, which the open reads (`PlanLevers::from_levers`,
 /// `Levers::host`), the residency machine's word, the batches a prompt group
 /// runs, the engine thread's pin, the host legs' lane rule, the start
-/// screen and how a structured-output request's fixed runs are fed.
+/// screen, how a structured-output request's fixed runs are fed and whether
+/// a long prompt yields to the other slots.
 pub const ACTS_ON: &[&str] = &[
     bloomery_levers::CARD_BUDGET,
     bloomery_levers::RESIDENCY,
@@ -189,6 +193,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::HOST_LANES,
     bloomery_levers::SCREEN,
     bloomery_levers::SCHEMAJUMP,
+    bloomery_levers::PROMPT_YIELD,
 ];
 
 /// The family's input to the common unset rule (`Place::choose`): the one
@@ -354,6 +359,20 @@ impl Mimo {
     }
 }
 
+impl Mimo {
+    /// Where a prompt call may be cut to run a part a round: every group of
+    /// batches. The caches are per position and a batch leaves the steps' bits
+    /// (`--prefill`), so a cut anywhere leaves the one call's; the host tier
+    /// picks no expert by a prompt's rows.
+    fn parts(&self) -> Option<PartGrid> {
+        let group = prefill_group(self.s.model()).ok()?;
+        Some(PartGrid {
+            every: T_MAX * group.max(2),
+            least: T_MAX,
+        })
+    }
+}
+
 impl Seat for Mimo {
     fn pos(&self) -> usize {
         self.s.model().pos() as usize
@@ -379,6 +398,21 @@ impl Seat for Mimo {
     /// after the last.
     fn prefill(&mut self, ids: &[u32]) -> Result<u32, GateError> {
         Ok(<Body as app::Prompt>::prompt(self.s.model_mut(), ids)?)
+    }
+
+    /// [`Mimo::parts`]' grid.
+    fn prompt_passes(&self) -> Option<NonZeroUsize> {
+        NonZeroUsize::new(self.parts()?.every)
+    }
+
+    /// [`Mimo::parts`]' next cut.
+    fn prompt_part(
+        &mut self,
+        call: Range<usize>,
+        at: usize,
+        _marks: &[usize],
+    ) -> Result<usize, GateError> {
+        Ok(self.parts().map_or(call.end, |g| g.end(at, call.end)))
     }
 
     fn step(&mut self, last: u32) -> Result<u32, GateError> {

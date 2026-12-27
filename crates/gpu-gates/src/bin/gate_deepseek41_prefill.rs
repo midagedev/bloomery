@@ -227,7 +227,13 @@
 //! there; and every copy of a layer, recorded only once the last of them is
 //! queued, where no later copy tells of it — the first layer's, which must end
 //! the call before the next split reads a pick, and, where the slots are lent,
-//! the last layer's, which only the group's end can find. Last,
+//! the last layer's, which only the group's end can find. Under a lever of
+//! fewer rows than the split's second call, that call run a part at a time
+//! ([`bulk_parts_case`]): the bits, the cuts and the card's experts the one call
+//! leaves, a pick behind the last part alone, and an open call that only its
+//! own next part or a cut to its start goes on from (mutants: `call_ended`
+//! giving `bulk_close` `kept` alone, which picks behind every part; `call_of`
+//! answering the part's own ids, which plans each part as a call). Last,
 //! where the slots are lent, a give-back with a copy that fails: the call's error,
 //! then every step and call refused by name, after a reset too. Before
 //! them, the plan of the pass on a card too small for it: refused by name with
@@ -343,7 +349,7 @@ mod gate {
     use bloomery_gpu::hc::{HC_MIX, HC_STREAMS, HcKernels, HcParams, HcPreArgs, HcPreScratch};
     use bloomery_gpu::host::served::prompt_pass;
     use bloomery_gpu::host::swap::SlotState;
-    use bloomery_gpu::hybrid::{HOST, HandoffLayout, HandoffTarget, PageLayout};
+    use bloomery_gpu::hybrid::{HOST, HandoffLayout, HandoffTarget, PageLayout, Slot};
     use bloomery_gpu::model::{ChainBody, StepMode};
     use bloomery_gpu::q4k_sel::tile_cap;
     use bloomery_gpu::weights::{DevWeight, Weights};
@@ -619,7 +625,7 @@ mod gate {
     /// What one position `P` leaves, as the oracle recorded it or a case
     /// read it: the clear clause and the snapshot case read every field,
     /// the oracle and the cases the logits alone.
-    #[derive(Default)]
+    #[derive(Default, PartialEq)]
     struct Snap {
         /// Per layer: the ring's md5, the compressor state's (None without).
         ring: Vec<Digest>,
@@ -3380,10 +3386,144 @@ mod gate {
         }
         pass &= bulk_fault_case(m, (hp, window), &ids[..=p], &oracle[&p], (owner, rule))?;
         pass &= bulk_error_case(m, live, &ids[..=a + b], &oracle[&(a + b)], rule)?;
+        if bulk < b {
+            pass &= bulk_parts_case(m, hp, live, &ids[..a + b])?;
+        }
         if machine {
             pass &= bulk_owed_case(m, &ids[..=p])?;
         }
         Ok(pass)
+    }
+
+    /// What a call of [`bulk_parts_case`] leaves.
+    #[derive(PartialEq)]
+    struct Parted {
+        /// The last logits, and the digests of every layer's window ring,
+        /// compressor state, compressed rows and index keys.
+        snap: Snap,
+        /// The cuts it grants.
+        cuts: Vec<usize>,
+        /// The card's experts, by layer.
+        card: Vec<(usize, u32)>,
+        /// The experts picked after it.
+        picked: u64,
+    }
+
+    /// [`BULK_SPLIT`]'s second call run a part at a time ([`body::prompt_part`]),
+    /// on a pass that holds fewer rows than it: from the seed's placement every
+    /// part runs one pass on slots it borrows and gives back by itself, the
+    /// experts are picked behind the last alone, and the parts leave the one
+    /// call's bits, cuts and card ([`Parted`]). A cut behind the first part goes
+    /// back to the call's start, where the whole call again leaves the same;
+    /// a step and a call of the ids left that no part names are refused there.
+    fn bulk_parts_case(
+        m: &mut Deepseek41Model,
+        hp: &Hparams,
+        file: Option<&Split>,
+        ids: &[u32],
+    ) -> Result<bool, GateError> {
+        let (t, first, p) = (Instant::now(), BULK_SPLIT.0, ids.len());
+        let lead = |m: &mut Deepseek41Model| -> Result<(), GateError> {
+            m.reset()?;
+            m.residency_reset()?;
+            prompt_pass(m, |m| body::prefill(m, &ids[..first]))?;
+            Ok(())
+        };
+        // The next part of the call: its end, its passes and the experts picked after it.
+        let part = |m: &mut Deepseek41Model| -> Result<(usize, u64, u64), GateError> {
+            let at = m.pos() as usize;
+            let end = body::prompt_part(m, first..p, at)?;
+            m.body_parts(NAME)?.2.take_bulk_stats();
+            if end < p {
+                prompt_pass(m, |m| body::prefill_unread(m, &ids[at..end]))?;
+            } else {
+                prompt_pass(m, |m| body::prefill(m, &ids[at..end]))?;
+            }
+            let (passes, picked) = loans(m)?;
+            Ok((end, passes, picked))
+        };
+        let left = |m: &mut Deepseek41Model, picked: u64| -> Result<Parted, GateError> {
+            let mut snap = live(m)?;
+            snap.logits = bits(&m.logits()?);
+            written_rows(m, hp, p, &mut snap)?;
+            let body = m.body(NAME)?;
+            let slots = body.hybrid().slots();
+            let all = (slots.layers()).flat_map(|l| (0..N_EXPERT as u32).map(move |e| (l, e)));
+            Ok(Parted {
+                snap,
+                cuts: (1..=p).filter(|&k| body.keep_point(k) == k).collect(),
+                card: all
+                    .filter(|&(l, e)| matches!(slots.slot(l, e), Some(Slot::Card(_))))
+                    .collect(),
+                picked,
+            })
+        };
+        let whole = |m: &mut Deepseek41Model| -> Result<Parted, GateError> {
+            m.body_parts(NAME)?.2.take_bulk_stats();
+            prompt_pass(m, |m| body::prefill(m, &ids[first..]))?;
+            let (_, picked) = loans(m)?;
+            left(m, picked)
+        };
+        lead(m)?;
+        let one = whole(m)?;
+        lead(m)?;
+        let mut parts = Vec::new();
+        while (m.pos() as usize) < p {
+            parts.push(part(m)?);
+        }
+        let picked = parts.last().map_or(0, |&(_, _, picked)| picked);
+        let same = left(m, picked)? == one;
+        let once = parts.len() > 1
+            && (parts.iter()).all(|&(end, passes, picked)| {
+                passes == 1 && (picked > 0) == (end == p && file.is_some())
+            });
+        let mut ok = same && once;
+        if let Some(file) = file {
+            ok &= live_slots_hold(m, file, "bulk parts")?;
+        }
+        // Back from the first part.
+        lead(m)?;
+        let (end, ..) = part(m)?;
+        let kept = m.body(NAME)?.keep_point(end);
+        m.rollback(kept as u32)?;
+        let again = kept == first && whole(m)? == one;
+        lead(m)?;
+        let (end, ..) = part(m)?;
+        let named = |r: Result<u32, GpuError>, why: &str| match r {
+            Ok(_) => false,
+            Err(e) => e.to_string().contains(why),
+        };
+        let step = named(m.step(&[ids[end]]), "body::prompt_part");
+        let rest = prompt_pass(m, |m| body::prefill(m, &ids[end..]));
+        let call = named(rest, "the call with parts left is");
+        m.reset()?;
+        ok &= again && step && call;
+        println!(
+            "{NAME}: case bulk parts {first}+{}: ended, passes, picked {parts:?} {} | the one \
+             call's bits, {} cuts, {} card experts and {} picks {} | a cut behind the first part \
+             keeps {kept} (want {first}) and the call runs again {} | there a step refused {}, a \
+             call refused {} | {:.1} s: {}",
+            p - first,
+            verdict(once),
+            one.cuts.len(),
+            one.card.len(),
+            one.picked,
+            verdict(same),
+            verdict(again),
+            verdict(step),
+            verdict(call),
+            t.elapsed().as_secs_f64(),
+            verdict(ok)
+        );
+        Ok(ok)
+    }
+
+    /// The passes of the calls in bulk since the last reading, and the experts
+    /// picked after them.
+    fn loans(m: &mut Deepseek41Model) -> Result<(u64, u64), GateError> {
+        let did = m.body_parts(NAME)?.2.take_bulk_stats();
+        let did = did.ok_or_else(|| format!("{NAME}: the body holds no pass"))?;
+        Ok((did.loans.passes, did.loans.picked))
     }
 
     /// What a call of [`bulk_grow_cases`] is held to beside its logits.

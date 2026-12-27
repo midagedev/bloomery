@@ -103,13 +103,14 @@
 //! of one [`Engine::advance_slots`]. A drafting engine serves one slot unless
 //! it keeps its draft's state per slot ([`Engine::slot_drafts`]). Its prompt
 //! is one call, cut where the engine asks at its messages, or on an engine
-//! that names a prompt quantum ([`Engine::prompt_quantum`]) calls the engine
-//! thread runs one a round ([`Prompt`]).
+//! that says where such a call may be cut ([`Pace`]) calls the engine thread
+//! runs one a round ([`Prompt`]).
 
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -952,7 +953,8 @@ pub(crate) struct Slot {
     /// The slot the engine has selected: `None` after a call of several.
     selected: Option<usize>,
     /// Each slot's last request prompt, in ids, the one it fed; 0 when not
-    /// known (nothing fed since the slot emptied). A state the slot took back
+    /// known (nothing fed since the slot emptied, or a prompt fed in part:
+    /// [`Gen::prompt_call`]). A state the slot took back
     /// whole (a cached state, a slot file) counts as all prompt.
     prompts: Vec<usize>,
     /// The selected slot's state while the engine holds another: the parked
@@ -971,6 +973,9 @@ pub(crate) struct Slot {
     sealed: Vec<Option<Weak<dyn Saved>>>,
     /// Whether a request that follows a program takes the jump arm.
     jump: bool,
+    /// Whether a prompt may be cut to run beside other slots' decode rounds
+    /// ([`Slot::prompt_yield`]).
+    prompt_yield: bool,
     /// What became of the named cache the engine would not take back for the
     /// request [`Slot::reuse`] runs ([`NAMED_KEPT`], [`NAMED_DROPPED`]).
     refused: Option<&'static str>,
@@ -1009,22 +1014,53 @@ pub(crate) struct Slot {
     media_ms: f64,
     /// The clock the arrivals' gaps read: `Instant::now`, and a test's own.
     clock: fn() -> Instant,
-    /// The quantum a prompt run for a slot action is cut on ([`interleaves`]): the engine's, while another slot
-    /// is generating, set by the engine thread before each action runs ([`crate::worker`]); `None` runs the
-    /// prompt in one go, as a request's is when no other slot is busy.
-    pub(crate) pace: Option<NonZeroUsize>,
+    /// How a prompt run for a slot action is cut ([`interleaves`]): the engine's way, while another slot
+    /// is generating or has a prompt running in parts, set by the engine thread before each action runs
+    /// ([`crate::worker`]); `None` runs the prompt in one go, as a request's is when no other slot is busy.
+    pub(crate) pace: Option<Pace>,
 }
 
-/// The quantum a prompt call of `n` ids (the prompt and the answer's lead the call carries), whose cache kept
-/// `cache_n`, runs in, one call a round: the `quantum` (the engine's, and only while another slot is busy generating)
-/// when more than one quantum of the call (`cache_n..n-1`) is left. The one rule of the requests' prompts
-/// ([`crate::worker`]) and of a fork's ([`Slot::fork`]): they advance in the same units.
-pub(crate) fn interleaves(
-    quantum: Option<NonZeroUsize>,
-    n: usize,
-    cache_n: usize,
-) -> Option<NonZeroUsize> {
-    quantum.filter(|q| n.saturating_sub(1 + cache_n) > q.get())
+/// Where a prompt call that runs a part a round is cut: what the engine says of its own calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pace {
+    /// At the multiples of the engine's quantum, which leave every bit of the one call
+    /// ([`Engine::prompt_quantum`]).
+    Grid(NonZeroUsize),
+    /// At the ends of the engine's own passes, asked before each part ([`Engine::prompt_part`]), in a call of
+    /// more ids than this ([`Engine::prompt_passes`]).
+    Passes(NonZeroUsize),
+}
+
+impl Pace {
+    /// The engine's: its quantum where it names one, else its passes.
+    pub(crate) fn of(engine: &dyn Engine) -> Option<Pace> {
+        (engine.prompt_quantum().map(Pace::Grid))
+            .or_else(|| engine.prompt_passes().map(Pace::Passes))
+    }
+
+    /// The quantum, of an engine that names one: what a run of fixed ids is cut on ([`Gen::fill`]).
+    pub(crate) fn grid(self) -> Option<NonZeroUsize> {
+        match self {
+            Pace::Grid(q) => Some(q),
+            Pace::Passes(_) => None,
+        }
+    }
+
+    /// The most ids of a call that runs in one go.
+    fn whole(self) -> usize {
+        match self {
+            Pace::Grid(n) | Pace::Passes(n) => n.get(),
+        }
+    }
+}
+
+/// How a prompt call of `n` ids (the prompt and the answer's lead the call carries), whose cache kept
+/// `cache_n`, is cut to run in parts, at most one a round: by `pace` (the engine's, and only while another
+/// slot is generating or has a prompt running in parts) when the call (`cache_n..n-1`) holds more ids than one
+/// that runs in one go. The one rule of the requests' prompts ([`crate::worker`]) and of a fork's
+/// ([`Slot::fork`]): they advance in the same units, taken in turn.
+pub(crate) fn interleaves(pace: Option<Pace>, n: usize, cache_n: usize) -> Option<Pace> {
+    pace.filter(|p| n.saturating_sub(1 + cache_n) > p.whole())
 }
 
 /// [`Timings::cache_refused`]: the engine could not take a named cache back
@@ -1105,6 +1141,7 @@ impl Slot {
             saving: vec![None; n],
             sealed: vec![None; n],
             jump: true,
+            prompt_yield: true,
             refused: None,
             refused_why: None,
             tail: cachetail::from_env(),
@@ -1177,6 +1214,24 @@ impl Slot {
     pub(crate) fn schema_jump(mut self, on: bool) -> Slot {
         self.jump = on;
         self
+    }
+
+    /// Whether a prompt is cut to run beside other slots' decode rounds where
+    /// the engine names a cut (the default), or always runs as one call
+    /// (`BLOOMERY_PROMPT_YIELD=off`).
+    pub(crate) fn prompt_yield(mut self, on: bool) -> Slot {
+        self.prompt_yield = on;
+        self
+    }
+
+    /// How the engine lets a prompt be cut ([`Pace::of`]); `None` on a server
+    /// that runs every prompt as one call ([`Slot::prompt_yield`]).
+    pub(crate) fn engine_pace(&self) -> Option<Pace> {
+        if self.prompt_yield {
+            Pace::of(&*self.engine)
+        } else {
+            None
+        }
     }
 
     /// The slot whose prompt cache drops a state idle for `ttl`
@@ -2529,6 +2584,44 @@ impl Slot {
         Ok(())
     }
 
+    /// The end of the next part, from `at`, of the prompt call of positions
+    /// `call` ([`Engine::prompt_part`], told those of the prompt's `marks`
+    /// that fall in the call). A call that holds an image of `media` has one
+    /// part. An answer that is not past `at` and in the call is the engine's
+    /// error.
+    fn part_end(
+        &mut self,
+        call: Range<usize>,
+        at: usize,
+        media: &[MediaFeed],
+        marks: &[usize],
+    ) -> Result<usize, EngineError> {
+        let holds = |s: MediaSpan| call.start < s.end() && s.at < call.end;
+        if media.iter().map(MediaFeed::span).any(holds) {
+            return Ok(call.end);
+        }
+        let inside: Vec<usize> = (marks.iter().copied())
+            .filter(|&u| call.start < u && u <= call.end)
+            .collect();
+        let end = self.engine.prompt_part(call.clone(), at, &inside)?;
+        if end <= at || end > call.end {
+            return Err(EngineError(format!(
+                "the engine ends the part from {at} of the prompt call {}..{} at {end}",
+                call.start, call.end
+            )));
+        }
+        Ok(end)
+    }
+
+    /// The selected slot after a prompt that ended between two parts of a
+    /// call cut at the engine's passes ([`Pace::Passes`]): back to what the
+    /// engine keeps of the ids fed ([`Engine::prompt_part`] says why that may
+    /// be fewer), ahead of anything that saves or continues the sequence.
+    pub(crate) fn end_parts(&mut self) -> Result<(), EngineError> {
+        let kept = self.engine.keepable(self.held.len());
+        self.cut_to(kept)
+    }
+
     /// `ids` fed at the prompt's positions `at..` with `feeds` (their spans
     /// at the call's own positions), booked as held.
     fn book(&mut self, ids: &[u32], at: usize, feeds: &[MediaFeed]) {
@@ -3028,13 +3121,22 @@ impl Slot {
 
     /// [`Slot::snapshot_for_save`] of `slot` for the stop's keep ([`crate::api::restartcache`]): the slot is selected
     /// first, as the route's reservation does, and a slot whose parked state was handed back for a request
-    /// that never took it is refused as parked (selecting another slot over it would panic). The stop is the
+    /// that never took it is refused as parked (selecting another slot over it would panic). `mid_prompt`: the
+    /// stop found the slot between two parts of a prompt's call, where an engine may hold nothing a snapshot
+    /// reads, so the slot goes back to what the engine keeps first ([`Slot::end_parts`]). The stop is the
     /// one caller: no request runs and none will, so no slot is reserved.
-    pub(crate) fn keep_snapshot(&mut self, slot: usize) -> Result<Saveable, SaveRefused> {
+    pub(crate) fn keep_snapshot(
+        &mut self,
+        slot: usize,
+        mid_prompt: bool,
+    ) -> Result<Saveable, SaveRefused> {
         if self.away.is_some() && self.cur != slot {
             return Err(SaveRefused::Parked(slot));
         }
         self.select(slot).map_err(SaveRefused::Fatal)?;
+        if mid_prompt {
+            self.end_parts().map_err(SaveRefused::Fatal)?;
+        }
         self.snapshot_for_save(slot)
     }
 
@@ -3376,12 +3478,14 @@ pub(crate) struct Kept {
 }
 
 /// A prompt the engine thread runs a call a round, between the other busy
-/// slots' decode rounds ([`Engine::prompt_quantum`], [`Gen::plan`]): its
-/// prompt call cut where the engine asks at its messages
-/// ([`Slot::marked_cuts`]), and each of those calls cut again on the
-/// quantum's grid ([`quantum_end`]). The cuts follow from the prompt and what
-/// the cache kept, whatever the load, and each is one the quantum makes
-/// bit-neutral, so the request's bits are those of the prompt run in one go.
+/// slots' decode rounds ([`Pace`], [`Gen::plan`]): its prompt call cut where
+/// the engine asks at its messages ([`Slot::marked_cuts`]), and each of those
+/// calls cut again. On a quantum's grid ([`quantum_end`]) the cuts follow
+/// from the prompt and what the cache kept, whatever the load, and each is
+/// one the quantum makes bit-neutral, so the request's bits are those of the
+/// prompt run in one go. At the engine's own passes the engine names each cut
+/// when the part before it has run ([`Slot::part_end`]), and the request's
+/// bits are as [`Engine::prompt_passes`] says.
 pub(crate) struct Prompt {
     ids: Vec<u32>,
     /// The prompt's images, each riding the call that holds its span: the
@@ -3392,13 +3496,32 @@ pub(crate) struct Prompt {
     /// it ([`Engine::prefill_marked`]).
     marks: Vec<usize>,
     /// The engine's cuts at the messages, which the prompt call's note names
-    /// as an uninterrupted call's does: a quantum's cut keeps nothing more.
+    /// as an uninterrupted call's does: another cut keeps nothing more.
     cuts: Vec<usize>,
-    /// Every call's end, ascending; the last is the prompt call's, `n - 1`.
-    ends: Vec<usize>,
-    /// The calls run.
-    ran: usize,
+    pace: Pace,
+    /// Where the calls run so far ended; what the cache kept before the first.
+    at: usize,
     progress: bool,
+}
+
+impl Prompt {
+    /// The end of the next call: at most the next of the engine's cuts at the
+    /// messages, or the prompt call's end, `n - 1`.
+    fn next_end(&self, slot: &mut Slot) -> Result<usize, EngineError> {
+        let last = |u: &&usize| **u <= self.at;
+        let from = (self.cuts.iter().rfind(last)).map_or(self.kept.cache_n, |&u| u);
+        let end = (self.cuts.iter().find(|&&u| u > self.at)).map_or(self.ids.len() - 1, |&u| u);
+        match self.pace {
+            Pace::Grid(q) => Ok(quantum_end(self.at, end, &self.media, q.get())),
+            Pace::Passes(_) => slot.part_end(from..end, self.at, &self.media, &self.marks),
+        }
+    }
+
+    /// Whether the slot may stand between two parts of a call, whose request
+    /// ends with [`Slot::end_parts`].
+    pub(crate) fn in_parts(&self) -> bool {
+        matches!(self.pace, Pace::Passes(_))
+    }
 }
 
 /// The part `at..end` of a prompt call as the engine takes it: the feeds of
@@ -3434,27 +3557,6 @@ fn call_parts(
         .filter(|&u| at < u && u <= end)
         .collect();
     Ok((feeds, inside))
-}
-
-/// The ends of the calls the prompt call `from..to` runs as: cut at `marks`
-/// (ascending, inside the range), and each of those calls on the quantum's
-/// grid ([`quantum_end`], `media` the prompt's feeds).
-fn quantum_ends(
-    from: usize,
-    to: usize,
-    marks: &[usize],
-    media: &[MediaFeed],
-    q: usize,
-) -> Vec<usize> {
-    let mut ends = Vec::new();
-    let mut start = from;
-    for &end in marks.iter().chain([&to]) {
-        while start < end {
-            start = quantum_end(start, end, media, q);
-            ends.push(start);
-        }
-    }
-    ends
 }
 
 /// The end of the next call of a run of positions `at..end` fed on the grid
@@ -4240,24 +4342,23 @@ impl Gen {
 
     /// The prompt after its opening as calls the engine thread runs one a
     /// round ([`Gen::prompt_call`]), its prompt call cut where the engine asks
-    /// at its messages and each of those calls on the grid of `q`
-    /// ([`Prompt`]). No call runs here; from here the timings carry the prompt
-    /// so far. On the jump arm the calls carry the answer's lead
-    /// ([`Gen::take_lead`]), as [`Gen::prompt_whole`]'s do.
+    /// at its messages and each of those calls by `pace` ([`Prompt`]). No call
+    /// runs here; from here the timings carry the prompt so far. On the jump
+    /// arm the calls carry the answer's lead ([`Gen::take_lead`]), as
+    /// [`Gen::prompt_whole`]'s do.
     pub(crate) fn plan(
         &mut self,
         slot: &Slot,
         mut ids: Vec<u32>,
         media: Vec<MediaFeed>,
         kept: Kept,
-        q: NonZeroUsize,
+        pace: Pace,
         progress: bool,
     ) -> Result<Prompt, GenError> {
         let t = Instant::now();
         ids.extend_from_slice(&self.lead);
         let to = ids.len() - 1;
         let Marks { marks, cuts } = slot.marked_cuts(&ids, &media, kept.cache_n, to)?;
-        let ends = quantum_ends(kept.cache_n, to, &cuts, &media, q.get());
         self.tim = Timings {
             prompt_ms: ms_since(t),
             draft_off: self.tim.draft_off,
@@ -4275,8 +4376,8 @@ impl Gen {
             kept,
             marks,
             cuts,
-            ends,
-            ran: 0,
+            pace,
+            at: kept.cache_n,
             progress,
         })
     }
@@ -4293,14 +4394,18 @@ impl Gen {
         p: &mut Prompt,
         sink: &mut dyn FnMut(Event<'_>) -> io::Result<()>,
     ) -> Result<bool, GenError> {
-        if p.ran > 0 {
+        let from = p.at;
+        if from > p.kept.cache_n {
             sink(Event::Text("", &[], &self.tim))?;
         }
-        let from = p.ran.checked_sub(1).map_or(p.kept.cache_n, |i| p.ends[i]);
-        let to = p.ends[p.ran];
         let t = Instant::now();
-        p.ran += 1;
-        if p.ran < p.ends.len() {
+        let to = p.next_end(slot)?;
+        p.at = to;
+        if to < p.ids.len() - 1 {
+            // Until the last call the slot holds part of this prompt, and the
+            // length of the one before says nothing of what it holds, however
+            // the request ends from here.
+            slot.prompts[slot.cur] = 0;
             slot.prefill_range(&p.ids[from..to], from, &p.media, &p.marks)?;
             self.tim.prompt_ms += ms_since(t);
             self.tim.prompt_n = to.min(self.n) - p.kept.cache_n;
@@ -6833,7 +6938,7 @@ mod media_tests {
 
     use vision::{GridPlan, Patches};
 
-    use super::{Gen, GenParams, Slot, quantum_ends, sampler_of};
+    use super::{Gen, GenParams, Slot, quantum_end, sampler_of};
     use crate::engine::{Engine, EngineError, SamplingParams, Tokenizer};
     use crate::media::{Held, ImageKey, MediaFeed, MediaSpan, Prepared, Prompt};
     use crate::mock::{IMAGE_ID, MediaCall, MediaTokenizer, MockEngine};
@@ -6972,21 +7077,26 @@ mod media_tests {
     }
 
     /// The quantum's grid does not cut inside an image span
-    /// ([`quantum_ends`]): the multiples 4 and 8 inside the span over
+    /// ([`quantum_end`]): the multiples 4 and 8 inside the span over
     /// positions 2 to 10 are passed over, so the span rides one call, and the
     /// call ends on the next multiple, 12. A multiple at a span's start or
     /// end is not inside it: the span over 4 to 11 rides the call from 4 to
     /// 12.
     #[test]
     fn the_quantum_passes_over_the_multiples_inside_a_span() {
+        let ends = |to: usize, feeds: &[MediaFeed]| {
+            let next = |&at: &usize| (at < to).then(|| quantum_end(at, to, feeds, 4));
+            let ends: Vec<usize> = std::iter::successors(Some(0), next).skip(1).collect();
+            ends
+        };
         let p = prompt("ab", 9, 1, "cdefgh");
         let to = p.held.ids.len() - 1;
         assert_eq!((p.feeds[0].at, to), (2, 16), "the prompt's layout");
-        assert_eq!(quantum_ends(0, to, &[], &p.feeds, 4), [12, 16]);
+        assert_eq!(ends(to, &p.feeds), [12, 16]);
         let p = prompt("abcd", 8, 1, "efghij");
         let to = p.held.ids.len() - 1;
         assert_eq!((p.feeds[0].at, to), (4, 17), "the prompt's layout");
-        assert_eq!(quantum_ends(0, to, &[], &p.feeds, 4), [4, 12, 16, 17]);
+        assert_eq!(ends(to, &p.feeds), [4, 12, 16, 17]);
     }
 
     /// The same image again keeps the span whole: the reuse passes its end,

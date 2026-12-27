@@ -22,10 +22,15 @@
 //! `ids[n-1]` reach the engine as one [`Engine::prefill_next`], whose default
 //! is those two calls. An engine that names a prompt quantum `q`
 //! ([`Engine::prompt_quantum`]) may see that `prefill` arrive instead as calls
-//! ending at the multiples of `q` inside it, one a round between the other
-//! busy slots' decode rounds; the quantum's contract makes the request's bits
-//! those of the one call. `timings.cache_n` and `usage.prompt_tokens_details.cached_tokens` are
-//! `k`, `timings.prompt_n` is the `n − k` ids evaluated, and
+//! ending at the multiples of `q` inside it, at most one a round between the
+//! other busy slots' decode rounds; the quantum's contract makes the
+//! request's bits those of the one call. An engine whose bits follow from
+//! where its passes begin names its own passes' ends instead
+//! ([`Engine::prompt_passes`], [`Engine::prompt_part`]): the parts run the one
+//! call's passes, and only an expert that moved between two of them can change
+//! a bit. `timings.cache_n`
+//! and `usage.prompt_tokens_details.cached_tokens` are `k`,
+//! `timings.prompt_n` is the `n − k` ids evaluated, and
 //! `tokens_evaluated` and `usage.prompt_tokens` count the whole prompt, `n`, as
 //! llama-server's do. A chat's image is a span of positions that each carry the
 //! model's image token ([`Engine::media_model`]): `k` never ends inside one,
@@ -78,6 +83,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -764,7 +770,8 @@ pub trait Engine: Send {
     /// feeds, with the prompt call's `marks` that fall in this part (the
     /// positions past its first and up to its end, ascending), each a
     /// position a later request may be cut back to. A mark at the part's end
-    /// is that end: a cut [`Engine::prefill_splits`] asked for, or a quantum's.
+    /// is that end: a cut [`Engine::prefill_splits`] asked for, a quantum's, or
+    /// a part's ([`Engine::prompt_part`], which was told them all).
     /// The default is [`Engine::prefill`], or [`Engine::prefill_media`] when
     /// `media` is not empty, the marks unread: an engine whose cache keeps
     /// every position, or that cuts where a mark needs it, keeps them already.
@@ -814,11 +821,12 @@ pub trait Engine: Send {
     /// The grid is the positions', not the call's: an engine that keeps
     /// checkpoints on a grid of its own (`runtime::seqstate::marks`) names a
     /// multiple of it, so a cut adds no checkpoint the one call would not
-    /// take. While another slot is busy generating, the server runs a prompt
-    /// call of more than one quantum as such calls, one a round, a decode
-    /// round of the busy slots between them, so a long prompt does not stall
-    /// the streams already answering. The calls the prompt call would run as
-    /// otherwise (cut where [`Engine::prefill_splits`] asks, which still
+    /// take. While another slot is generating or has a prompt running in
+    /// parts, the server runs a prompt call of more than one quantum as such
+    /// calls: one a round over all the prompts in parts, taken in turn, a
+    /// decode round of the busy slots between any two, so a long prompt does
+    /// not stall the streams already answering. The calls the prompt call would
+    /// run as otherwise (cut where [`Engine::prefill_splits`] asks, which still
     /// cuts) are each cut on the grid when they hold more than `q` ids; a
     /// multiple inside an image span is not cut. The cuts are then the same
     /// whatever the load, and each one this contract covers. A seat that
@@ -827,6 +835,56 @@ pub trait Engine: Send {
     /// default): every prompt call runs in one go.
     fn prompt_quantum(&self) -> Option<NonZeroUsize> {
         None
+    }
+    /// The fewest ids of a prompt call this engine lets the server cut at the
+    /// ends of its own passes: a call of more may run as parts
+    /// ([`Engine::prompt_part`]), when and in the turns that
+    /// [`Engine::prompt_quantum`] says of its calls, so the parts of several
+    /// slots' calls may alternate. It is for an engine that plans a call's
+    /// passes from the call's start and its length, so that no grid of
+    /// positions is bit-neutral ([`Engine::prompt_quantum`], which goes first where an
+    /// engine names both).
+    ///
+    /// What the parts of a call hold to is the one call's work: the same ids
+    /// at the same positions in the same passes, the same checkpoints (a part
+    /// adds none and drops none), and the experts on the card chosen again
+    /// where the one call chooses them, not at a part's end. What they do not
+    /// hold to is where an expert ran. The rounds of the other slots between
+    /// two parts may move experts between the card and the host, whose
+    /// products differ in their last bits, so a call in parts is as far from
+    /// the one call as the one call is from itself on another placement. A
+    /// seat that answers `Some` proves with a gate of its own that the parts
+    /// leave the one call's bits and checkpoints when nothing runs between
+    /// them.
+    ///
+    /// `None` (the default): no call runs in parts.
+    fn prompt_passes(&self) -> Option<NonZeroUsize> {
+        None
+    }
+    /// The end of the next part of the prompt call of positions `call`, whose
+    /// parts so far ended at `at` (the call's start for the first): past `at`
+    /// and at most the call's end. `marks` are the whole call's
+    /// ([`Engine::prefill_marked`]). The next prompt call on the selected slot
+    /// is that part, `at` to the answer, by [`Engine::prefill_marked`] or, for
+    /// the part that ends the call, [`Engine::prefill_next`]; the engine runs
+    /// it as the passes the one call runs there. Asked before every part, the
+    /// last one too, of an engine that names [`Engine::prompt_passes`]; a call
+    /// with no question before it is a whole call.
+    ///
+    /// Until its last part ran, the slot may hold less of its positions than
+    /// a step reads, and [`Engine::keepable`] answers what of them stands. The
+    /// server takes no step and no snapshot of the slot between parts, and
+    /// cuts it to that answer when the request ends there.
+    ///
+    /// The default ends no part before the call's end.
+    fn prompt_part(
+        &mut self,
+        call: Range<usize>,
+        at: usize,
+        marks: &[usize],
+    ) -> Result<usize, EngineError> {
+        let _ = (at, marks);
+        Ok(call.end)
     }
     /// What the prompt cache did, for this engine's binary to print. The
     /// default writes one plain line to stderr.

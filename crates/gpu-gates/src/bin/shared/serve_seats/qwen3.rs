@@ -222,6 +222,8 @@
 //! a placed load acts on the plan's and the host tier's levers
 //! (`BLOOMERY_QWEN3_UBATCH` is read where the load sizes its arena).
 
+use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -233,7 +235,7 @@ use app::dspark::CardDspark;
 use app::mtp::{MtpBody, open_draft};
 use q3place::Seqs;
 
-use bloomery_gpu::arch::qwen3moe::ubatch::{UBATCH_ENV, ubatch_size};
+use bloomery_gpu::arch::qwen3moe::ubatch::{UBATCH, UBATCH_ENV, ubatch_size};
 use bloomery_gpu::arch::qwen3moe::{Body, Body35, PLACED_NO_VERIFY, Qwen35moeModel};
 use bloomery_gpu::dspark::DsparkBody;
 use bloomery_gpu::folder::Model;
@@ -244,7 +246,7 @@ use bloomery_gpu::weights::{DevWeight, head_tensor};
 use bloomery_gpu::{Gpu, Qwen3moeModel};
 use bloomery_gpu_gates::beside::Beside;
 use bloomery_gpu_gates::bind::{
-    self, AutoSlots, ChatSurface, HoldsCache, Listen, Pass, Seat, SeatEngine, SlotFlags,
+    self, AutoSlots, ChatSurface, HoldsCache, Listen, PartGrid, Pass, Seat, SeatEngine, SlotFlags,
     SlotPassRow, SlotStep, SlotsFrom, TemplateFile, Vocab, arm_screen, bind_server, call_token,
     note_line, parallel_line, placement_of, slots_given,
 };
@@ -1373,6 +1375,24 @@ impl<B: Body3> Q3<B> {
     }
 }
 
+impl<B: Body3> Q3<B> {
+    /// Where a whole-card load's prompt call may be cut to run a part a round: every [`UBATCH`]
+    /// positions, on the grid the call's own ubatches and checkpoints fall on, each run long enough
+    /// for the wide walk whose bits are the uncut call's. `None` on a placed load, whose call picks
+    /// and streams experts over all its rows, and beside a draft whose own call feeds its rows.
+    fn parts(&self) -> Option<PartGrid> {
+        let m = self.s.model();
+        if self.draft.takes_prompt_call() || B::placed(m).ok()? {
+            return None;
+        }
+        let ubatch = B::ubatch(m).ok()?.max(1);
+        Some(PartGrid {
+            every: UBATCH.next_multiple_of(ubatch),
+            least: GEMM_FROM + 1,
+        })
+    }
+}
+
 impl<B: Body3> Seat for Q3<B> {
     fn pos(&self) -> usize {
         self.s.model().pos() as usize
@@ -1397,6 +1417,21 @@ impl<B: Body3> Seat for Q3<B> {
                 <B as app::Prompt>::prompt_call(s.model_mut(), ids, end)?,
             )
         })
+    }
+
+    /// [`Q3::parts`]' grid.
+    fn prompt_passes(&self) -> Option<NonZeroUsize> {
+        NonZeroUsize::new(self.parts()?.every)
+    }
+
+    /// [`Q3::parts`]' next cut.
+    fn prompt_part(
+        &mut self,
+        call: Range<usize>,
+        at: usize,
+        _marks: &[usize],
+    ) -> Result<usize, GateError> {
+        Ok(self.parts().map_or(call.end, |g| g.end(at, call.end)))
     }
 
     /// A prompt's last call with its last id the call's last row: one
@@ -2832,6 +2867,7 @@ fn acts_on(args: &[String]) -> Vec<&'static str> {
         bloomery_levers::STEP_STATS,
         bloomery_levers::SCREEN,
         bloomery_levers::SCHEMAJUMP,
+        bloomery_levers::PROMPT_YIELD,
         bloomery_levers::PIN_MAIN,
         UBATCH_ENV,
     ];
@@ -3194,6 +3230,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     }
     .to_owned();
     let schema_jump = levers.schema_jump();
+    let prompt_yield = levers.prompt_yield();
     let engine = match (arch, choice) {
         (Family::Qwen3moe, _) => SeatEngine::spawn(
             move || {
@@ -3299,6 +3336,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             parallel: slots,
             queue_depth: a.queue_depth,
             schema_jump,
+            prompt_yield,
             side,
             script_filter: a.script_filter,
             cache_ttl,

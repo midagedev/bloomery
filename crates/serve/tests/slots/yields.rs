@@ -8,7 +8,12 @@
 //! starts and whatever the load; the slot holds after an interleaved prompt what an uninterrupted
 //! one leaves; a client gone between the calls ends its request, the slot
 //! freed and the other stream on; `/slots` shows the prompt's positions as its
-//! calls run; and `prompt_ms` is the prompt's own engine time. A constrained
+//! calls run; and `prompt_ms` is the prompt's own engine time. On an engine
+//! that names its own passes instead ([`serve::Engine::prompt_passes`]) each
+//! call is cut at the passes counted from its start, and a client gone between
+//! two parts leaves the slot what the engine keeps. However many long prompts
+//! are being read, a round runs one part of one of them, in turn, and a long
+//! prompt that arrives while another is read runs in parts too. A constrained
 //! request's run of fixed ids is a call of its own the same way, and `/slots`
 //! shows its positions as its calls run.
 
@@ -37,6 +42,10 @@ const B5: &str = "bcdefghijklmnopqrstub";
 /// 21 ids with a message mark (`<｜User｜>`, one id) at position 9, off the
 /// quantum's grid.
 const MARKED: &str = "bcdefghij<｜User｜>klmnopqrstb";
+
+/// 35 ids that open with the nine before [`MARKED`]'s mark, each run of the
+/// mock's echo going on.
+const LONG: &str = "bcdefghijklmnopqrstuvwxyzbcdefghijk";
 
 /// The mock's vocabulary with `<｜User｜>` (id 2) opening a message
 /// ([`Tokenizer::user_start`]), so a prompt carrying it has a mark its prompt
@@ -132,6 +141,13 @@ impl Yielding {
             counts: [[0; 4]; 2],
             cur: 0,
         }
+    }
+
+    /// The same mock running a call as passes of `ids`, and no quantum.
+    fn passes(ids: usize, log: &Arc<Mutex<Vec<Call>>>) -> Yielding {
+        let mut e = Yielding::new(None, log);
+        e.inner = e.inner.with_prompt_passes(ids);
+        e
     }
 
     /// The call `kind` arrives on the selected slot: what waits at its count.
@@ -230,6 +246,17 @@ impl Engine for Yielding {
     fn prompt_quantum(&self) -> Option<std::num::NonZeroUsize> {
         self.inner.prompt_quantum()
     }
+    fn prompt_passes(&self) -> Option<std::num::NonZeroUsize> {
+        self.inner.prompt_passes()
+    }
+    fn prompt_part(
+        &mut self,
+        call: std::ops::Range<usize>,
+        at: usize,
+        marks: &[usize],
+    ) -> Result<usize, EngineError> {
+        self.inner.prompt_part(call, at, marks)
+    }
     fn note(&self, note: &CacheNote) {
         if let CacheNote::Split { first, end, at } = note {
             self.log.lock().expect("log").push(Call::Split {
@@ -251,8 +278,12 @@ fn serve(engine: Yielding, dir: Option<&std::path::Path>) -> (SocketAddr, Arc<Mu
 /// latch it returns: the request decoding on `slot` stands there while a
 /// later one queues.
 fn holding(slot: usize, k: usize, log: &Arc<Mutex<Vec<Call>>>) -> (Yielding, Arc<Latch>) {
+    held_at(Yielding::new(Some(Q), log), slot, k)
+}
+
+/// `e` with its `k`-th `next` on `slot` held as [`holding`]'s is.
+fn held_at(mut e: Yielding, slot: usize, k: usize) -> (Yielding, Arc<Latch>) {
     let latch = Arc::new(Latch::default());
-    let mut e = Yielding::new(Some(Q), log);
     e.at.push((Kind::Next, slot, k, Then::Hold(Arc::clone(&latch))));
     (e, latch)
 }
@@ -411,6 +442,134 @@ fn hw_a_long_prompt_runs_a_call_a_round_beside_a_decoding_stream() {
     }
     assert_eq!(a.json()["tokens"], alone(A, 40), "A");
     assert_eq!(b.json()["tokens"], alone(B5, 6), "B");
+}
+
+/// The mock that cuts a prompt every [`Q`] ids: on its quantum's grid, or at
+/// its own passes.
+fn cut_every_q(grid: bool, log: &Arc<Mutex<Vec<Call>>>) -> Yielding {
+    if grid {
+        Yielding::new(Some(Q), log)
+    } else {
+        Yielding::passes(Q, log)
+    }
+}
+
+/// The slots of the prompt calls in `calls`, in order.
+fn turns(calls: &[Call]) -> Vec<usize> {
+    calls
+        .iter()
+        .filter_map(|c| match *c {
+            Call::Pre { slot, .. } => Some(slot),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Two long prompts beside a decoding stream: a round runs one part of one of
+/// them, so the stream decodes between any two parts, of one prompt or of
+/// both, and waits for one part however many prompts are read. They take turns
+/// until the shorter ends, and all three give the ids each gives alone. On the
+/// grid and at the engine's passes. Mutants: a part of every prompt a round
+/// (`Worker::part` run once a prompt): two parts with no decode between
+/// them; a prompt keeping its turn after its part (its `turn` not renewed and
+/// the prompt put back first): the second waits for the first's end.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_two_long_prompts_take_turns_beside_a_decoding_stream() {
+    for grid in [true, false] {
+        let log = new_log();
+        let mut engine = cut_every_q(grid, &log);
+        engine.inner = engine.inner.with_slots(4);
+        let (engine, latch) = held_at(engine, 0, 2);
+        let addr = start_n(Box::new(engine), 4, None, None);
+        let a = post_bg(addr, completion(A, 40));
+        assert!(latch.wait_entered(BOUND), "A never decoded");
+        let b = post_bg(addr, completion(B5, 3));
+        wait_deferred(addr, 1, BOUND);
+        let c = post_bg(addr, completion(LONG, 3));
+        wait_deferred(addr, 2, BOUND);
+        latch.release();
+        for (r, prompt, n) in [(a, A, 40), (b, B5, 3), (c, LONG, 3)] {
+            let r = r.join().expect("a reply");
+            assert_eq!(r.status, 200, "{}", r.body);
+            assert_eq!(
+                r.json()["tokens"],
+                alone(prompt, n),
+                "grid {grid}: {prompt}"
+            );
+        }
+        let calls = calls(&log);
+        assert_eq!(pieces(&calls, 1), [Q; 5], "grid {grid}: {calls:?}");
+        assert_eq!(
+            pieces(&calls, 2),
+            [Q, Q, Q, Q, Q, Q, Q, Q, 2],
+            "grid {grid}: {calls:?}"
+        );
+        // The first call is A's own prompt.
+        assert_eq!(
+            turns(&calls)[1..],
+            [1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 2, 2, 2, 2],
+            "grid {grid}: {calls:?}"
+        );
+        let at: Vec<usize> = (0..calls.len())
+            .filter(|&i| matches!(calls[i], Call::Pre { slot: 1 | 2, .. }))
+            .collect();
+        for w in at.windows(2) {
+            assert!(
+                calls[w[0]..w[1]].contains(&Call::Next { slot: 0 }),
+                "grid {grid}: no decode round of A between the parts at {} and {}: {calls:?}",
+                w[0],
+                w[1]
+            );
+        }
+    }
+}
+
+/// A long prompt that arrives while another is read runs in parts, though no
+/// slot is generating: the stream the first began beside has ended when the
+/// second comes. The two take turns to the first's end, and each gives the ids
+/// it gives alone. On the grid and at the engine's passes. Mutant: prompts cut
+/// beside a generating slot alone (`Worker::pace` reading `active` and not the
+/// prompts in parts): the second runs as one call of 20.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_a_long_prompt_beside_one_being_read_runs_in_parts() {
+    for grid in [true, false] {
+        let log = new_log();
+        let (mut engine, decoding) = held_at(cut_every_q(grid, &log), 0, 2);
+        let fourth = Arc::new(Latch::default());
+        engine
+            .at
+            .push((Kind::Pre, 1, 4, Then::Hold(Arc::clone(&fourth))));
+        let (addr, log) = serve(engine, None);
+        let a = post_bg(addr, completion(A, 3));
+        assert!(decoding.wait_entered(BOUND), "A never decoded");
+        let b = post_bg(addr, completion(LONG, 3));
+        wait_deferred(addr, 1, BOUND);
+        decoding.release();
+        assert!(fourth.wait_entered(BOUND), "B's fourth part never came");
+        let a = a.join().expect("a");
+        assert_eq!(a.status, 200, "{}", a.body);
+        let c = post_bg(addr, completion(B5, 3));
+        wait_deferred(addr, 1, BOUND);
+        fourth.release();
+        for (r, prompt) in [(b, LONG), (c, B5)] {
+            let r = r.join().expect("a reply");
+            assert_eq!(r.status, 200, "{}", r.body);
+            assert_eq!(
+                r.json()["tokens"],
+                alone(prompt, 3),
+                "grid {grid}: {prompt}"
+            );
+        }
+        let calls = calls(&log);
+        assert_eq!(pieces(&calls, 0)[1..], [Q; 5], "grid {grid}: {calls:?}");
+        assert_eq!(
+            turns(&calls)[1..],
+            [1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0],
+            "grid {grid}: {calls:?}"
+        );
+    }
 }
 
 /// A fork's prompt is a prompt: with a stream decoding on the other slot, a fork of five quanta runs as
@@ -616,6 +775,149 @@ fn hw_an_interleaved_prompt_leaves_the_slot_an_uninterrupted_one_does() {
     crate::common::drop_dir(&dir);
 }
 
+/// On an engine that names its passes, a prompt that takes a slot while the
+/// other decodes runs a pass a round, a decode round of the decoding slot
+/// between each two, and each request gives the ids it gives alone. The
+/// passes are the one call's: they count from the start of each call the
+/// engine cuts the prompt into at its message mark, not on a grid of
+/// positions. A call in parts leaves the slot's file an uninterrupted one
+/// leaves, and a prompt alone runs in one go. Mutants: the part asked for from
+/// the part before it in place of the call's start, and the last part not
+/// asked for (the mock refuses either call: 500 in place of 200).
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_a_prompt_in_passes_runs_a_part_a_round_beside_a_decoding_stream() {
+    let dir = crate::common::fresh_dir("slots-yields-passes");
+    let mut files = Vec::new();
+    for parted in [true, false] {
+        let log = new_log();
+        let (engine, latch) = held_at(Yielding::passes(Q, &log), 0, 2);
+        let (addr, log) = serve(engine, Some(&dir));
+        if parted {
+            let (a, b) = beside(addr, &latch, MARKED, 3);
+            assert_eq!(a.json()["tokens"], alone(A, 40), "A");
+            assert_eq!(b.json()["tokens"], alone(MARKED, 3), "B");
+        } else {
+            latch.release();
+            let a = post(addr, "/completion", &completion(A, 3));
+            let b = post(addr, "/completion", &completion(MARKED, 3));
+            assert_eq!((a.status, b.status), (200, 200), "{} | {}", a.body, b.body);
+        }
+        let calls = calls(&log);
+        let want: &[usize] = if parted {
+            &[4, 4, 1, 4, 4, 3]
+        } else {
+            &[9, 11]
+        };
+        assert_eq!(pieces(&calls, 1), want, "{calls:?}");
+        assert_eq!(
+            splits(&calls),
+            [Call::Split {
+                first: 0,
+                end: 20,
+                at: vec![9]
+            }],
+            "the note of the one call"
+        );
+        let at: Vec<usize> = (0..calls.len())
+            .filter(|&i| matches!(calls[i], Call::Pre { slot: 1, .. }))
+            .collect();
+        for w in at.windows(2).filter(|_| parted) {
+            assert!(
+                calls[w[0]..w[1]].contains(&Call::Next { slot: 0 }),
+                "no decode round of A between B's parts at {} and {}: {calls:?}",
+                w[0],
+                w[1]
+            );
+        }
+        let file = format!("b-{parted}.bin");
+        let saved = post(addr, "/slots/1?action=save", &json!({ "filename": file }));
+        assert_eq!(saved.status, 200, "{}", saved.body);
+        files.push(std::fs::read(dir.join(&file)).expect("the slot file"));
+    }
+    assert!(files[0] == files[1], "slot 1's file after B differs");
+    crate::common::drop_dir(&dir);
+}
+
+/// `BLOOMERY_PROMPT_YIELD=off` (`SlotConfig::prompt_yield`): a prompt beside a
+/// decoding stream runs as the one call a message, on an engine that names a
+/// grid and on one that names its passes. Mutant: the engine's cut taken
+/// whatever the server was told (`Slot::engine_pace` without its test).
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_a_server_told_not_to_yield_runs_a_prompt_in_one_go() {
+    for grid in [true, false] {
+        let log = new_log();
+        let engine = if grid {
+            Yielding::new(Some(Q), &log)
+        } else {
+            Yielding::passes(Q, &log)
+        };
+        let (engine, latch) = held_at(engine, 0, 2);
+        let slots = serve::SlotConfig {
+            parallel: 2,
+            prompt_yield: false,
+            ..serve::SlotConfig::default()
+        };
+        let config = super::config(None);
+        let server = serve::Server::bind_with("127.0.0.1:0", Box::new(engine), config, slots)
+            .unwrap_or_else(|e| panic!("bind: {e}"));
+        let addr = server.spawn().expect("spawn");
+        let (a, b) = beside(addr, &latch, MARKED, 3);
+        assert_eq!(a.json()["tokens"], alone(A, 40), "A");
+        assert_eq!(b.json()["tokens"], alone(MARKED, 3), "B");
+        let calls = calls(&log);
+        assert_eq!(pieces(&calls, 1), [9, 11], "grid {grid}: {calls:?}");
+    }
+}
+
+/// A client gone between two parts of a call at the engine's passes: the slot
+/// goes back to what the engine keeps, here the call's start, the nine ids an
+/// earlier request left, and a later request goes on from them with its alone
+/// ids. Mutant: the slot left as the last part did ([`Slot::end_parts`] not
+/// called where the prompt ends): `/slots` reads 25 positions.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_a_client_gone_between_two_parts_leaves_what_the_engine_keeps() {
+    let log = new_log();
+    let (mut engine, decoding) = held_at(Yielding::passes(Q, &log), 1, 2);
+    // The first request's prompt call is slot 0's first.
+    let third = Arc::new(Latch::default());
+    engine
+        .at
+        .push((Kind::Pre, 0, 4, Then::Hold(Arc::clone(&third))));
+    engine
+        .at
+        .push((Kind::Pre, 0, 5, Then::Sleep(Duration::from_millis(300))));
+    let (addr, log) = serve(engine, None);
+    let head = &LONG[..9];
+    let r = post(addr, "/completion", &completion(head, 2));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let a = gone_between_the_calls(addr, &log, (&decoding, &third), LONG, (0, 9 + 2 * Q));
+    assert_eq!(a.json()["tokens"], alone(A, 40), "A");
+    let calls = calls(&log);
+    assert_eq!(pieces(&calls, 0)[1..], [Q; 4], "{calls:?}");
+    // The slot is free a moment before `/slots` shows what it went back to.
+    let deadline = Instant::now() + BOUND;
+    let view = loop {
+        let view = get(addr, "/slots").json()[0].clone();
+        if view["n_past"] == 9 || Instant::now() >= deadline {
+            break view;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(view["n_past"], 9, "{view}");
+    let e = post(addr, "/completion", &completion(LONG, 3));
+    assert_eq!(e.status, 200, "{}", e.body);
+    let v = e.json();
+    assert_eq!(
+        (&v["id_slot"], &v["timings"]["cache_n"]),
+        (&json!(0), &json!(9)),
+        "{v}"
+    );
+    assert_eq!(v["tokens"], alone(LONG, 3), "the prompt again");
+}
+
 /// A client gone between a prompt's calls ends its request: `/slots` showed
 /// the prompt's positions as its calls ran; the calls after the server saw
 /// the client go are none (the one in flight and the one its probe ran
@@ -637,10 +939,34 @@ fn hw_a_client_gone_between_the_calls_ends_its_request() {
         .at
         .push((Kind::Pre, 1, 4, Then::Sleep(Duration::from_millis(300))));
     let (addr, log) = serve(engine, None);
+    let a = gone_between_the_calls(addr, &log, (&decoding, &third), B5, (1, 2 * Q));
+    assert_eq!(a.json()["tokens"], alone(A, 40), "A");
+    let calls_b = calls(&log);
+    assert_eq!(pieces(&calls_b, 1), [Q; 4], "{calls_b:?}");
+    assert!(
+        !calls_b.contains(&Call::Next { slot: 1 }),
+        "B's last id was stepped: {calls_b:?}"
+    );
+    let e = post(addr, "/completion", &completion(B5, 3));
+    assert_eq!(e.status, 200, "{}", e.body);
+}
+
+/// A stream of `prompt` on slot `slot`, beside A's request on the slot
+/// `decoding` holds, whose client leaves while its third call waits on
+/// `third`, with `/slots` showing `n_past` positions: returns A's reply once
+/// the slot is free again.
+fn gone_between_the_calls(
+    addr: SocketAddr,
+    log: &Arc<Mutex<Vec<Call>>>,
+    (decoding, third): (&Latch, &Latch),
+    prompt: &str,
+    (slot, n_past): (usize, usize),
+) -> Reply {
     let a = post_bg(addr, completion(A, 40));
     assert!(decoding.wait_entered(BOUND), "A never decoded");
     let mut b = TcpStream::connect(addr).expect("connect");
-    let body = json!({"prompt": B5, "n_predict": 4, "temperature": 0, "stream": true}).to_string();
+    let body =
+        json!({"prompt": prompt, "n_predict": 4, "temperature": 0, "stream": true}).to_string();
     let req = format!(
         "POST /completion HTTP/1.0\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\n\r\n{body}",
@@ -652,11 +978,11 @@ fn hw_a_client_gone_between_the_calls_ends_its_request() {
     assert!(
         third.wait_entered(BOUND),
         "B's third call never came: {:?}",
-        calls(&log)
+        calls(log)
     );
-    let view = get(addr, "/slots").json()[1].clone();
+    let view = get(addr, "/slots").json()[slot].clone();
     assert_eq!(view["is_processing"], true, "{view}");
-    assert_eq!(view["n_past"], 2 * Q, "two calls in: {view}");
+    assert_eq!(view["n_past"], n_past, "two calls in: {view}");
     // The probes before the second and the third call reach the client,
     // which leaves them unread: its close then resets the connection, and
     // the server's next write fails at once.
@@ -677,24 +1003,16 @@ fn hw_a_client_gone_between_the_calls_ends_its_request() {
     third.release();
     let a = a.join().expect("a");
     assert_eq!(a.status, 200, "{}", a.body);
-    assert_eq!(a.json()["tokens"], alone(A, 40), "A");
     let deadline = Instant::now() + BOUND;
-    while get(addr, "/slots").json()[1]["is_processing"] != json!(false) {
+    while get(addr, "/slots").json()[slot]["is_processing"] != json!(false) {
         assert!(
             Instant::now() < deadline,
             "B's slot never freed: {:?}",
-            calls(&log)
+            calls(log)
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    let calls_b = calls(&log);
-    assert_eq!(pieces(&calls_b, 1), [Q; 4], "{calls_b:?}");
-    assert!(
-        !calls_b.contains(&Call::Next { slot: 1 }),
-        "B's last id was stepped: {calls_b:?}"
-    );
-    let e = post(addr, "/completion", &completion(B5, 3));
-    assert_eq!(e.status, 200, "{}", e.body);
+    a
 }
 
 /// `prompt_ms` is the prompt's own engine time: beside a decoding slot whose

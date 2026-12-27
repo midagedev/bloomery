@@ -20,6 +20,8 @@
 
 use std::io::{Read, Write};
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -527,6 +529,19 @@ pub trait Family: Sized + 'static {
         Ok(())
     }
 
+    /// The fewest ids of a prompt call the load may run as parts ([`Seat::prompt_passes`]), read once at the
+    /// load; `None` (the default) for a family whose calls run whole.
+    fn prompt_passes(_m: &GpuModel<Self::Body>) -> Option<NonZeroUsize> {
+        None
+    }
+
+    /// Where the next part of the prompt call `ask` names ends ([`Seat::prompt_part`]), the next prompt call
+    /// being that part. Told in place of [`Family::turns`]: the call's message starts are in `ask`. The
+    /// default runs what is left in one.
+    fn prompt_part(_m: &mut GpuModel<Self::Body>, ask: &PartAsk<'_>) -> Result<usize, GateError> {
+        Ok(ask.call.end)
+    }
+
     /// The name of the byte form this family's cached states are written in ([`Tiered::CACHE_FORMAT`]);
     /// a family that names one keeps a prompt cache and takes the slot and cache files through the
     /// hooks below, and the seat takes `--cache-ram`. `None` (the default): the seat keeps no
@@ -704,6 +719,28 @@ pub struct Hybrid<F: Family> {
     slot: usize,
     /// The next prompt call's message starts ([`Seat::marks`]), taken by the call.
     starts: Vec<usize>,
+    /// The next prompt call is a part ([`Seat::prompt_part`]), whose whole call's starts the body was told.
+    parted: bool,
+}
+
+/// A question where the next part of a prompt call ends ([`Seat::prompt_part`]).
+pub struct PartAsk<'a> {
+    /// The slot whose call it is.
+    pub slot: usize,
+    /// The whole call's positions.
+    pub call: Range<usize>,
+    /// Where the parts so far ended.
+    pub at: usize,
+    /// The whole call's message starts, absolute, ascending.
+    pub marks: &'a [usize],
+}
+
+impl PartAsk<'_> {
+    /// The call and where its parts so far ended, as a body counts positions.
+    pub fn positions(&self) -> Result<(Range<u32>, u32), GateError> {
+        let pos = |p: usize| u32::try_from(p).map_err(|_| "a prompt call past u32");
+        Ok((pos(self.call.start)?..pos(self.call.end)?, pos(self.at)?))
+    }
 }
 
 /// The open's records: the plan's expert counts are kept until the step is
@@ -1183,6 +1220,7 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         room: None,
         slot: 0,
         starts: Vec::new(),
+        parted: false,
     })
 }
 
@@ -1352,9 +1390,12 @@ impl<F: Family> Seat for Hybrid<F> {
         };
         self.census.steps(self.s.model().body(F::NAME)?.host_tier());
         self.flush_stats();
+        let parted = std::mem::take(&mut self.parted);
         if F::TURNS {
             let starts = std::mem::take(&mut self.starts);
-            F::turns(self.s.model_mut(), &starts, ids.len())?;
+            if !parted {
+                F::turns(self.s.model_mut(), &starts, ids.len())?;
+            }
         }
         let next = match self.drafted.as_mut() {
             Some(d) => d.prompt_call(&mut self.s, ids, end)?,
@@ -1603,6 +1644,35 @@ impl<F: Family> Seat for Hybrid<F> {
     /// checkpoint inside the call ([`Family::TURNS`]).
     fn splits(&self, _first: usize, _end: usize, _marks: &[usize]) -> Vec<usize> {
         Vec::new()
+    }
+
+    /// The family's ([`Family::prompt_passes`]) on a load that drafts nothing: a draft's prompt call lays
+    /// its own rows beside the target's, over the whole call.
+    fn prompt_passes(&self) -> Option<NonZeroUsize> {
+        if self.drafted.is_some() {
+            return None;
+        }
+        F::prompt_passes(self.s.model())
+    }
+
+    fn prompt_part(
+        &mut self,
+        call: Range<usize>,
+        at: usize,
+        marks: &[usize],
+    ) -> Result<usize, GateError> {
+        if self.drafted.is_some() {
+            return Ok(call.end);
+        }
+        let ask = PartAsk {
+            slot: self.slot,
+            call,
+            at,
+            marks,
+        };
+        let end = F::prompt_part(self.s.model_mut(), &ask)?;
+        self.parted = true;
+        Ok(end)
     }
 
     fn takes_marks(&self) -> bool {

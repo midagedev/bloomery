@@ -2,9 +2,10 @@
 //! value ([`Seq`]), which the model's resident slots exchange by pointer
 //! moves ([`Slots`]); which sequence each row of a pass binds
 //! ([`RowSeqs`]); what a cut keeps ([`keep_rule`], with the reason it
-//! keeps less, [`KeepLimit`]); and where a prompt call is cut so a position
-//! inside it stays keepable ([`Body::prefill_splits`]). The whole state saved
-//! to the host and put back is [`super::snap`]'s.
+//! keeps less, [`KeepLimit`]); where a prompt call is cut so a position
+//! inside it stays keepable ([`Body::prefill_splits`]); and the prompt call
+//! some of whose parts ran ([`OpenCall`]). The whole state saved to the host
+//! and put back is [`super::snap`]'s.
 //!
 //! The state a later step reads, as [`ChainBody::reset`] empties it:
 //!
@@ -21,9 +22,10 @@
 //!   pooled rows among them, of which a step reads only the groups it
 //!   completes — and a prompt call's needs, which the call's start sets;
 //! - a failed step's refusal and the fault word: [`super::resume`] resets
-//!   first, and a snapshot of a poisoned model or of a step whose rows failed
-//!   is refused. Whether a step's rows failed belongs to the sequence it ran on
-//!   ([`Seq`]); the fault word and the host tier's poison are the model's.
+//!   first, and a snapshot of a poisoned model, of a step whose rows failed or
+//!   of a prompt call that has parts left is refused. Whether a step's rows
+//!   failed belongs to the sequence it ran on ([`Seq`]), as its open call does;
+//!   the fault word and the host tier's poison are the model's.
 //!
 //! Nothing the body captures records a sequence's buffers: the step and the
 //! pair pass are the model's captures, one cache a slot, and a pass of
@@ -190,6 +192,30 @@ pub struct Seq {
     /// the staging held before, and every step on this sequence is refused
     /// until its reset.
     pub(super) rows_failed: bool,
+    /// The prompt call whose first parts ran and whose last did not: until it
+    /// does, or a cut takes the call back, no step and no save runs here.
+    pub(super) open: Option<OpenCall>,
+}
+
+/// A prompt call between two of its parts ([`super::prompt_part`]). The layers
+/// above the triangle's decoder run the call's last positions alone, so what
+/// the parts so far wrote is no state a step may read.
+pub(super) struct OpenCall {
+    /// The whole call's positions; the history ends where the last part did.
+    pub(super) call: Range<usize>,
+    /// Per layer the picks of the last rows its bulk passes ran, which the next
+    /// part's passes append to ([`Body::bulk_goes_on`]). Empty behind a part
+    /// that ran in groups because the slots lent no pass its room: the rows
+    /// before it are [`Body::part_ids`] positions or more from the call's end,
+    /// under an unset lever past the [`runtime::reseat::ROWS`] a pick counts.
+    pub(super) tails: Vec<Vec<u32>>,
+}
+
+impl OpenCall {
+    /// What a step, a pass or a save of a sequence with a call open is refused
+    /// for.
+    pub(super) const REFUSAL: &'static str = "the rest of the prompt call the sequence stands in \
+                                              (body::prompt_part), or a cut to its start";
 }
 
 impl Seq {
@@ -221,6 +247,7 @@ impl Seq {
             holes: Vec::new(),
             restore: false,
             rows_failed: false,
+            open: None,
         })
     }
 
@@ -293,6 +320,7 @@ impl Seq {
         self.holes.clear();
         self.restore = false;
         self.rows_failed = false;
+        self.open = None;
         Ok((clear, unmap, before.saturating_sub(after) as u64))
     }
 
@@ -441,6 +469,9 @@ pub enum KeepLimit {
     /// The window row of position `row` lies below the first shadow row a
     /// step wrote: nothing is kept.
     NoShadow { row: usize, shadow_from: usize },
+    /// The prompt call from `first` has parts left to run: the cut moved to its
+    /// start.
+    Open { first: usize },
 }
 
 impl fmt::Display for KeepLimit {
@@ -461,27 +492,34 @@ impl fmt::Display for KeepLimit {
                 f,
                 "window row {row} lies below the first shadow row {shadow_from}: nothing kept"
             ),
+            KeepLimit::Open { first } => write!(
+                f,
+                "the prompt call from {first} has parts left to run: cut to its start"
+            ),
         }
     }
 }
 
 /// The longest prefix of at most `n` positions a cut keeps, of a state of
 /// `len` positions whose slots `holds` records, whose shadow holds rows from
-/// `shadow_from` on outside `holes` — [`Body::keep_point`]'s rule, of the
-/// live body and of a [`super::SeqSnapshot`] alike — and the rule that moved it
-/// below `n`, if one did.
+/// `shadow_from` on outside `holes`, at most the start `open` of a prompt call
+/// that has parts left ([`OpenCall`]) — [`Body::keep_point`]'s rule, of the
+/// live body and of a [`super::SeqSnapshot`] alike, which holds no such call —
+/// and the rule that moved it below `n`, if one did.
 pub(super) fn keep_rule(
     len: usize,
     holds: &Holds,
-    shadow_from: usize,
-    holes: &[Range<usize>],
+    (shadow_from, holes): (usize, &[Range<usize>]),
+    open: Option<usize>,
     n: usize,
 ) -> (usize, Option<KeepLimit>) {
-    if n >= len {
+    let (mut k, mut why) = match open {
+        Some(first) if first < n => (first, Some(KeepLimit::Open { first })),
+        _ => (n, None),
+    };
+    if k >= len {
         return (len, None);
     }
-    let mut k = n;
-    let mut why = None;
     loop {
         let from = k;
         while k > 0 && !holds.state_keeps(k) {
@@ -518,8 +556,8 @@ impl Body {
         keep_rule(
             self.seq.history.len(),
             &self.seq.holds,
-            self.seq.shadow_from,
-            &self.seq.holes,
+            (self.seq.shadow_from, &self.seq.holes),
+            self.seq.open.as_ref().map(|o| o.call.start),
             n,
         )
     }
@@ -561,5 +599,30 @@ impl Body {
             }
         }
         at
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Behind a part of a prompt call a cut goes to the call's start or below
+    /// it, whatever the slots and the shadows still hold: 100 positions of a
+    /// call from 40 that has more to run. Mutant: `keep_rule` without its first
+    /// match, `(n, None)` alone, which keeps the 100.
+    #[test]
+    fn a_call_with_parts_left_keeps_nothing_past_its_start() {
+        let mut holds = Holds::new(8, &[4]);
+        (0..100).for_each(|p| holds.wrote(p));
+        let hole = 40..110;
+        let shadow = (0, std::slice::from_ref(&hole));
+        let keep = |open, n| keep_rule(100, &holds, shadow, open, n);
+        assert_eq!(keep(None, 100), (100, None));
+        let first = Some(KeepLimit::Open { first: 40 });
+        assert_eq!(keep(Some(40), 100), (40, first.clone()));
+        assert_eq!(keep(Some(40), 60), (40, first));
+        assert_eq!(keep(Some(40), 40), (40, None));
+        let state = KeepLimit::State { from: 38, to: 36 };
+        assert_eq!(keep(Some(40), 38), (36, Some(state)));
     }
 }

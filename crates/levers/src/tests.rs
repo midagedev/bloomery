@@ -839,6 +839,7 @@ fn accessors_read_their_rows() {
             FORCE_IDS,
             SCREEN,
             SCHEMAJUMP,
+            PROMPT_YIELD,
             PREPARE_Q8,
             AUTOTUNE,
             INK2_DENSE,
@@ -1212,6 +1213,20 @@ fn schemajump_is_on_unless_off() {
         panic!("a word the row does not take is refused");
     };
     assert!(e.to_string().contains("BLOOMERY_SCHEMAJUMP"), "{e}");
+}
+
+/// `BLOOMERY_PROMPT_YIELD` is on unset, `off` runs every prompt as one call,
+/// and a word that is neither is refused by name.
+#[test]
+fn prompt_yield_is_on_unless_off() {
+    let set = read(&env::<&str>(&[]), Scope::Every).unwrap();
+    assert!(set.prompt_yield());
+    let set = read(&env(&[(PROMPT_YIELD, "off")]), Scope::Every).unwrap();
+    assert!(!set.prompt_yield());
+    let Err(e) = read(&env(&[(PROMPT_YIELD, "0")]), Scope::Every) else {
+        panic!("a word the row does not take is refused");
+    };
+    assert!(e.to_string().contains("BLOOMERY_PROMPT_YIELD"), "{e}");
 }
 
 /// `BLOOMERY_METAL_MX8` takes `quads` and `rows`, unset is no word (an Inkling 2

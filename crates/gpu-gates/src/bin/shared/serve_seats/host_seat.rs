@@ -326,6 +326,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             parallel: slots,
             queue_depth: a.queue_depth,
             schema_jump: levers.schema_jump(),
+            prompt_yield: levers.prompt_yield(),
             side: None,
             script_filter: a.script_filter,
             cache_ttl,

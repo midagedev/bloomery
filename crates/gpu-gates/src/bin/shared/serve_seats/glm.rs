@@ -246,7 +246,8 @@
 //! prompt cache's notes past `cache reuse`, which print as their own lines;
 //! `--records-schema` prints those kinds and exits.
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -259,8 +260,8 @@ use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::model::StepMode;
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
-    AutoSlots, CacheRam, Cached, ChatSurface, HoldsCache, Landing, Listen, Pass, PutBack, Seat,
-    SeatEngine, SlotFlags, SlotPassRow, SlotStep, TemplateFile, Vocab, arm_screen, begin,
+    AutoSlots, CacheRam, Cached, ChatSurface, HoldsCache, Landing, Listen, PartGrid, Pass, PutBack,
+    Seat, SeatEngine, SlotFlags, SlotPassRow, SlotStep, TemplateFile, Vocab, arm_screen, begin,
     bind_server, eprint_noted, model_props, note_line, parallel_line, placement_of, put_back,
     slots_given, verifies_slots,
 };
@@ -280,8 +281,9 @@ use bloomery_gpu_gates::{GateError, gpu_census, ref_model_path};
 #[cfg(feature = "vision")]
 use bloomery_gpu_glm5next::set_prefill_media;
 use bloomery_gpu_glm5next::{
-    Body, Glm5nextModel, GlmArena, GlmSeq, PrefillMode, checkpoint_budget, checkpoint_price,
-    seq_bytes, seq_lane, seq_resume, seq_resume_prefix, seq_save, seq_save_async, seq_save_bytes,
+    Body, CHECKPOINT_EVERY, Glm5nextModel, GlmArena, GlmSeq, PrefillMode, T_MAX, checkpoint_budget,
+    checkpoint_price, prefill_group, seq_bytes, seq_lane, seq_resume, seq_resume_prefix, seq_save,
+    seq_save_async, seq_save_bytes,
 };
 use bloomery_levers::{
     ChurnHosting, DraftWord, GlmAt, GlmPick, ResidencyPick, ResidencyWhy, glm_residency_at_plan,
@@ -345,9 +347,10 @@ const CTX: usize = 2048;
 /// refused by name at `main`, with `BLOOMERY_PIN_MAIN` for the engine
 /// thread's cpu slot, as every serving seat reads it, and `BLOOMERY_HOST_LANES`
 /// for the lanes of the host tier's legs on that thread's CCD map, and
-/// `BLOOMERY_SCREEN` for the start screen, and `BLOOMERY_SCHEMAJUMP` for how a
-/// structured-output request's fixed runs are fed; `gate_glm5next_serve` holds
-/// the same list.
+/// `BLOOMERY_SCREEN` for the start screen, `BLOOMERY_SCHEMAJUMP` for how a
+/// structured-output request's fixed runs are fed, and `BLOOMERY_PROMPT_YIELD`
+/// for whether a long prompt yields to the other slots; `gate_glm5next_serve`
+/// holds the same list.
 pub const ACTS_ON: &[&str] = &[
     bloomery_levers::CARD_BUDGET,
     bloomery_levers::HOST_POPULATE,
@@ -362,6 +365,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::STEP_STATS,
     bloomery_levers::SCREEN,
     bloomery_levers::SCHEMAJUMP,
+    bloomery_levers::PROMPT_YIELD,
 ];
 
 /// The drafted window's verify: the target's next token and the draft's one
@@ -1237,6 +1241,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             parallel: slots,
             queue_depth: a.queue_depth,
             schema_jump: levers.schema_jump(),
+            prompt_yield: levers.prompt_yield(),
             side,
             script_filter: a.script_filter,
             cache_ttl,
@@ -1644,6 +1649,21 @@ impl OpenLog<Body> for Log {
     }
 }
 
+impl Glm {
+    /// Where a prompt call may be cut to run a part a round: every group of units, on the body's
+    /// checkpoint grid. The call takes a checkpoint at each of those positions and starts a unit
+    /// there, so the parts leave its bits and its checkpoints; the host tier picks no expert by a
+    /// prompt's rows, so nothing is chosen at a part's end.
+    fn parts(&self) -> Option<PartGrid> {
+        let group = prefill_group(self.s.model()).ok()?;
+        let every = CHECKPOINT_EVERY as usize;
+        Some(PartGrid {
+            every: (T_MAX * group.max(2)).next_multiple_of(every),
+            least: every,
+        })
+    }
+}
+
 impl Seat for Glm {
     fn pos(&self) -> usize {
         self.s.pos() as usize
@@ -1748,6 +1768,21 @@ impl Seat for Glm {
         let next = self.drafted.prompt_call(&mut self.s, sel, ids, end)?;
         self.print_passes()?;
         Ok(next)
+    }
+
+    /// [`Glm::parts`]' grid.
+    fn prompt_passes(&self) -> Option<NonZeroUsize> {
+        NonZeroUsize::new(self.parts()?.every)
+    }
+
+    /// [`Glm::parts`]' next cut.
+    fn prompt_part(
+        &mut self,
+        call: Range<usize>,
+        at: usize,
+        _marks: &[usize],
+    ) -> Result<usize, GateError> {
+        Ok(self.parts().map_or(call.end, |g| g.end(at, call.end)))
     }
 
     /// The resident encoder's media description ([`vision_seat::Resident::media`]); `None`

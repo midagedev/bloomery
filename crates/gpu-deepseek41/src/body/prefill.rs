@@ -105,9 +105,16 @@
 //! enqueues as it enqueues them ([`Tally`]); the call's counts per batch and
 //! layer-batch are [`Body::prefill_counts`], their sums [`PrefillStats`]'.
 //!
+//! A call may run as parts, one a prompt call of the body ([`prompt_part`]):
+//! each is some of the whole call's groups, over the whole call's batches,
+//! needs and hole, so the parts leave what the call leaves where every expert
+//! stands as it did. Between two parts other sequences' rounds may run, which
+//! may move experts between the card and the host. The sequence itself takes
+//! no step until the last part ran ([`super::seq::OpenCall`]).
+//!
 //! A call that fails is taken back ([`GpuModel::rollback`]) to where it
-//! found the model, unless a fault poisoned it: the fault is the model's
-//! until a reset. The fault word is read at a group's end and when a group
+//! found the model, a part to where its call did, unless a fault poisoned
+//! it: the fault is the model's until a reset. The fault word is read at a group's end and when a group
 //! fails, before anything else can fail, so a fault ends the call there,
 //! named by the lowest (layer, site) any of the group's batches raised,
 //! whatever error the group met after it. A bulk pass's copy that failed comes
@@ -807,9 +814,72 @@ pub fn prefill_with(
     ))
 }
 
+/// A part of a prompt call, which the next prompt call of the body runs
+/// ([`prompt_part`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CallPart {
+    /// The whole call's positions.
+    call: Range<usize>,
+    /// The part's.
+    run: Range<usize>,
+}
+
+/// Name the model's next prompt call the part from `at`, its position, of the
+/// text call of positions `call`, and return where that part ends: with the
+/// call's pass that makes it [`Body::part_ids`] ids, or with the call. The
+/// caller feeds exactly those ids next ([`prefill`], or [`prefill_unread`] for
+/// a part that does not end the call) and names every part of the call this
+/// way, the last one too.
+///
+/// The parts run the batches of the whole call under its needs, leave its one
+/// hole, and pick the card's experts once, behind the last part, by the rows
+/// the whole call's last passes routed. Each opens and gives back the bulk
+/// pass's room by itself. Until the last one ran the sequence takes no step,
+/// no pass and no save, and a cut goes back to the call's start
+/// ([`Body::keep_why`]).
+///
+/// # Errors
+/// By name: a model that does not stand at `at`, and an `at` that is neither
+/// the start of `call` nor where its last part ended.
+pub fn prompt_part(
+    m: &mut Deepseek41Model,
+    call: Range<usize>,
+    at: usize,
+) -> Result<usize, GpuError> {
+    let pos = m.pos() as usize;
+    let (_, _, body) = m.body_parts(WHAT)?;
+    let goes_on = match body.seq.open.as_ref() {
+        Some(open) => open.call == call,
+        None => at == call.start,
+    };
+    if pos != at || !call.contains(&at) || !goes_on {
+        return Err(GpuError::Shape {
+            what: WHAT,
+            detail: format!(
+                "a part from {at} of a call {call:?}, the model at {pos} with the call {:?} open",
+                body.seq.open.as_ref().map(|o| &o.call)
+            ),
+        });
+    }
+    let end = body.part_end(&call, at)?;
+    body.part = Some(CallPart { call, run: at..end });
+    Ok(end)
+}
+
+/// Where a part ends whose call has the batches `runs` left: behind `passes`
+/// groups of `group` batches, a lone last one joined ([`groups`]), or with the
+/// last batch; `None` of no batch. A call cut there runs the groups it runs
+/// whole.
+fn part_of(runs: &[Range<usize>], group: usize, passes: usize) -> Option<usize> {
+    let cut = groups(runs.len(), group);
+    let last = cut.get(passes.max(1) - 1).or(cut.last())?;
+    Some(runs.get(last.clone())?.last()?.end)
+}
+
 /// The prompt call: the groups of `ids`' batches, the last group running the
 /// head over the last row when `end` runs it ([`CallEnd::head`]: the token
-/// after the call; `None` without the head).
+/// after the call; `None` without the head). Where [`prompt_part`] named the
+/// ids a part of a longer call, the groups of that call the part holds.
 fn feed(
     m: &mut Deepseek41Model,
     ids: &[u32],
@@ -828,18 +898,25 @@ fn feed(
             detail: "a prompt of no ids".to_string(),
         });
     }
-    let first = m.pos() as usize;
-    let end = first + ids.len();
-    let runs = m.body(WHAT)?.levers.batches(first, ids.len());
+    let at = m.pos() as usize;
+    let to = at + ids.len();
+    let plain = features.is_none() && media.is_none();
+    let (_, _, body) = m.body_parts(WHAT)?;
+    let call = body.call_of(at..to, plain)?;
+    let runs = body.levers.batches(call.start, call.len());
     let starts: Vec<usize> = runs.iter().map(|r| r.start).collect();
+    // The call's batches the ids are: all of them but for a part's.
+    let mine = starts.partition_point(|&s| s < at)..starts.partition_point(|&s| s < to);
     let (window, mut sink) = match features {
         Some(f) => (Some(f.window), Some(f.sink)),
         None => (None, None),
     };
     let group = {
         let (gpu, w, body) = m.body_parts(WHAT)?;
-        body.begin_call(first, end, &starts, window)?;
-        if !body.bulk_open(gpu, w, (ids.len(), end), media.is_some())? {
+        body.begin_call(&call, at, &starts, window)?;
+        if body.bulk_open(gpu, w, (call.len(), call.end), media.is_some())? {
+            body.bulk_goes_on();
+        } else {
             body.stream_begin(gpu, ids.len())?;
         }
         let group = body.batch_mut()?.group;
@@ -852,12 +929,14 @@ fn feed(
         group
     };
     let mut token = None;
-    for g in groups(runs.len(), group) {
-        let rs = &runs[g.clone()];
+    // The groups of what the call has left, up to the part's end.
+    for g in groups(runs.len() - mine.start, group) {
+        let g = mine.start + g.start..mine.end.min(mine.start + g.end);
+        let rs = runs.get(g.clone()).unwrap_or(&[]);
         let (Some(b), Some(e)) = (rs.first().map(|r| r.start), rs.last().map(|r| r.end)) else {
-            continue;
+            break;
         };
-        let headed = head && e == end;
+        let headed = head && e == call.end;
         let ran = m
             .run_rows(e - b, WHAT, |gpu, w, body, head, _| {
                 body.enqueue_group(
@@ -865,9 +944,9 @@ fn feed(
                     w,
                     head,
                     GroupRun {
-                        ids: &ids[b - first..e - first],
+                        ids: &ids[b - at..e - at],
                         runs: rs,
-                        batch: g.start,
+                        batch: g.start - mine.start,
                         last: headed,
                         media,
                     },
@@ -889,7 +968,7 @@ fn feed(
             Ok(t) => token = t,
             Err(e) => {
                 let e = stream_failed(m, e);
-                return Err(take_back(m, first, e));
+                return Err(take_back(m, call.start, e));
             }
         }
     }
@@ -900,28 +979,40 @@ fn feed(
         }),
         (_, token) => Ok(token),
     };
-    let ended = call_ended(m, done.is_ok());
+    let ended = call_ended(m, done.is_ok(), (to < call.end).then(|| call.clone()));
     match (done, ended) {
         (Ok(t), Ok(())) => Ok(t),
-        (Ok(_), Err(e)) => Err(take_back(m, first, e)),
-        (Err(e), _) => Err(take_back(m, first, e)),
+        (Ok(_), Err(e)) => Err(take_back(m, call.start, e)),
+        (Err(e), _) => Err(take_back(m, call.start, e)),
     }
 }
 
 /// The call's way of taking experts ended, its placement `kept` for the
 /// decode after it: the bulk pass's room given back ([`Body::bulk_close`]),
-/// or the host streaming ([`Body::stream_end`]).
-fn call_ended(m: &mut Deepseek41Model, kept: bool) -> Result<(), GpuError> {
+/// or the host streaming ([`Body::stream_end`]). Behind a part that leaves
+/// some of the call `rest` the pick of the bulk pass waits for the last part,
+/// and the sequence stands in that call ([`OpenCall`]).
+fn call_ended(
+    m: &mut Deepseek41Model,
+    kept: bool,
+    rest: Option<Range<usize>>,
+) -> Result<(), GpuError> {
     let (gpu, w, body) = m.body_parts(WHAT)?;
-    body.bulk_close(gpu, w, kept)?;
-    body.stream_end(gpu, kept)
+    let bulk = body.bulk_close(gpu, w, kept && rest.is_none())?;
+    body.stream_end(gpu, kept)?;
+    // A call that failed is still open where an earlier part left it, until it is taken back.
+    if kept {
+        let tails = if bulk { body.bulk_tails() } else { Vec::new() };
+        body.seq.open = rest.map(|call| OpenCall { call, tails });
+    }
+    Ok(())
 }
 
 /// A call that failed with `e`: its room given back, and under host streaming
 /// the machine's call ended, each layer back at the set the call started
 /// with. A failure to end it is named beside `e`; a fault stays `e`.
 fn stream_failed(m: &mut Deepseek41Model, e: GpuError) -> GpuError {
-    let ended = call_ended(m, false);
+    let ended = call_ended(m, false, None);
     match ended {
         Ok(()) => e,
         Err(_) if matches!(e, GpuError::Fault { .. }) => e,
@@ -2283,16 +2374,66 @@ impl Body {
         self.batch.as_ref().map(|b| &b.counts)
     }
 
-    /// A prompt call of positions `first .. end`, fed as batches from
-    /// `starts`, whose reader keeps the features of its last `window`
-    /// positions when `window` is given: its needs ([`super::ced`]), kept for
-    /// the batches and [`Body::prefill_need`]. Its hole is recorded when its
-    /// first group has planned ([`Body::plan_group`]). Refused with a window
-    /// and no tap, and on a card that does not run every layer.
+    /// The fewest ids of a text prompt call that may run as parts
+    /// ([`prompt_part`]), which a part but the last holds too: those an unset
+    /// lever runs in bulk, or a pass's where the smallest holds more; the rows
+    /// a named lever gives a pass. `None` under the steps feed.
+    #[must_use]
+    pub fn part_ids(&self) -> Option<usize> {
+        let ids = match self.levers.bulk.named() {
+            0 => self.levers.bulk_from.max(self.bulk_least()),
+            rows => rows,
+        };
+        (self.levers.prefill == PrefillMode::Batch).then_some(ids)
+    }
+
+    /// Where the part from `at` of the call of positions `call` ends
+    /// ([`prompt_part`]): behind the passes the call runs now, in bulk
+    /// ([`Body::bulk_group`]) or in the default groups, that hold
+    /// [`Body::part_ids`] positions.
+    fn part_end(&self, call: &Range<usize>, at: usize) -> Result<usize, GpuError> {
+        let Some(least) = self.part_ids() else {
+            return Ok(call.end);
+        };
+        let group = self.bulk_group(call.len())?.unwrap_or(self.levers.group);
+        let runs = self.levers.batches(call.start, call.len());
+        let left = &runs[runs.partition_point(|r| r.start < at)..];
+        let passes = least.div_ceil(group * self.levers.cut);
+        Ok(part_of(left, group, passes).unwrap_or(call.end))
+    }
+
+    /// The call the ids of the positions `run` belong to: their own, or the
+    /// longer one [`prompt_part`] named them a part of, for a `plain` call, of
+    /// text whose features nothing reads. Refused by name: other ids than the
+    /// part's, and any call on a sequence that stands in one with parts left
+    /// ([`OpenCall`]) but that call's next part.
+    fn call_of(&mut self, run: Range<usize>, plain: bool) -> Result<Range<usize>, GpuError> {
+        let open = self.seq.open.as_ref().map(|o| &o.call);
+        match (self.part.take(), open) {
+            (None, None) => Ok(run),
+            (Some(p), open) if plain && p.run == run && open.is_none_or(|c| *c == p.call) => {
+                Ok(p.call)
+            }
+            (part, open) => Err(GpuError::Shape {
+                what: WHAT,
+                detail: format!(
+                    "a prompt call of positions {run:?}, where the part named was {part:?} and \
+                     the call with parts left is {open:?}"
+                ),
+            }),
+        }
+    }
+
+    /// A prompt call of positions `call`, or the part of it from `at` on, fed
+    /// as batches from `starts`, whose reader keeps the features of its last
+    /// `window` positions when `window` is given: its needs ([`super::ced`]),
+    /// kept for the batches and [`Body::prefill_need`]. Its hole is recorded
+    /// when its first group has planned ([`Body::plan_group`]). Refused with a
+    /// window and no tap, and on a card that does not run every layer.
     fn begin_call(
         &mut self,
-        first: usize,
-        end: usize,
+        call: &Range<usize>,
+        at: usize,
         starts: &[usize],
         window: Option<usize>,
     ) -> Result<(), GpuError> {
@@ -2303,7 +2444,7 @@ impl Body {
             });
         }
         // The call's rows land on pages of this sequence's own, backed before the call opens.
-        self.fit_on(None, first, end - first)?;
+        self.fit_on(None, at, call.end - at)?;
         let after: Option<Vec<bool>> = match (window, self.tap.as_ref()) {
             (None, _) => None,
             (Some(_), None) => {
@@ -2320,7 +2461,7 @@ impl Body {
             }
         };
         let taps = after.as_deref().zip(window);
-        self.need = Some(self.ced.need(first, end, starts, taps));
+        self.need = Some(self.ced.need(call.start, call.end, starts, taps));
         if let Some(b) = self.batch.as_deref_mut() {
             b.counts.front.clear();
             b.counts.lbs.clear();
@@ -3768,6 +3909,41 @@ mod tests {
         assert_eq!(rows(PrefillBulk::Unset, Residency::Off), 0);
         assert_eq!(rows(PrefillBulk::Rows(8192), Residency::Off), 8192);
         assert_eq!(rows(PrefillBulk::Off, mid), 0);
+    }
+
+    /// The parts of a call end where its own groups do, a lone last batch in the
+    /// group before it, so they run the groups the whole call runs. Mutant: end
+    /// a part at `runs[(group * passes).min(runs.len()) - 1]`, which leaves the
+    /// joined batch to a part of its own.
+    #[test]
+    fn the_parts_of_a_call_run_its_groups() {
+        const FIRST: usize = 7;
+        // 40 batches and 33 under the largest pass, 17 under the least, 33 in default groups.
+        for (n, group, passes) in [
+            (20_000, 32, 1),
+            (33 * T_MAX, 32, 1),
+            (17 * T_MAX, 16, 1),
+            (33 * T_MAX - 5, 2, 8),
+        ] {
+            let runs = levers(T_MAX).batches(FIRST, n);
+            let whole: Vec<usize> = (groups(runs.len(), group).iter())
+                .map(|g| runs[g.end - 1].end)
+                .collect();
+            let mut ends = Vec::new();
+            let mut at = FIRST;
+            while at < FIRST + n {
+                let left = &runs[runs.partition_point(|r| r.start < at)..];
+                assert_eq!(left[0].start, at, "a part starts a batch");
+                at = part_of(left, group, passes).expect("batches left");
+                ends.push(at);
+            }
+            let (_, parts) = whole.split_at(passes - 1);
+            let mut want: Vec<usize> = parts.iter().copied().step_by(passes).collect();
+            if want.last() != whole.last() {
+                want.extend(whole.last());
+            }
+            assert_eq!(ends, want, "{n} ids in groups of {group}, {passes} a part");
+        }
     }
 
     /// V4.1's shape: 40 layers, compressors (and index keys) on 2, 8, 14

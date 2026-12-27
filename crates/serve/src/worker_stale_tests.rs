@@ -30,7 +30,7 @@ const SECOND: &[u32] = &[97, 98, 99, 97, 98, 99, 97, 98, 98];
 /// Another conversation, which takes the other slot.
 const OTHER: &[u32] = &[122, 122, 122, 122, 122, 122];
 
-fn params(n_predict: i64) -> GenParams {
+pub(super) fn params(n_predict: i64) -> GenParams {
     GenParams {
         n_predict,
         sampling: SamplingParams {
@@ -58,7 +58,7 @@ fn params(n_predict: i64) -> GenParams {
 }
 
 /// A request of `n_predict` tokens whose events `rx` reads: dropped, the client has left.
-fn submit(n_predict: i64) -> (Submit, mpsc::Receiver<(usize, Msg)>) {
+pub(super) fn submit(n_predict: i64) -> (Submit, mpsc::Receiver<(usize, Msg)>) {
     let (tx, rx) = mpsc::channel();
     let sub = Submit {
         p: params(n_predict),
@@ -99,7 +99,8 @@ impl Rig {
             active: Vec::new(),
             prompting: Vec::new(),
             resuming: Vec::new(),
-            quantum: None,
+            mid_prompt: Vec::new(),
+            yields: None,
             turns,
             ended: Vec::new(),
             waits_from: Waits::default(),
@@ -184,7 +185,7 @@ impl Rig {
     /// The rounds of `run` until nothing is running.
     fn run_flat(&mut self) {
         while !self.w.active.is_empty() || !self.w.prompting.is_empty() {
-            assert!(self.w.prompts().is_ok());
+            assert!(self.w.part().is_ok());
             assert!(self.w.step().is_ok());
             self.w.pump_ready();
             assert!(self.w.seal_ended().is_ok());

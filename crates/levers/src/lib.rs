@@ -37,9 +37,9 @@ pub use registry::{
     INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES, INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES,
     INK2_PASSES_MAX, METAL_MX8, MXFP6, NL_WEIGHTS, NL_WEIGHTS_MAX, NL_WEIGHTS_MIN,
     NL_WEIGHTS_PLACES, PASS_ATTN, PASS_JOIN, PASS_MLP, PASS_ROWS, PREPARE_Q8, PROJ_ACT,
-    RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, RESEAT, RESEAT_MAX, ROUTE_CENSUS, ROUTE_MASK,
-    ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX, ROUTE_RESIDENT_BONUS_PLACES, ROUTE_TOPK,
-    ROUTE_TOPK_MAX, SCHEMAJUMP, SPLIT_WALK, XSTREAM,
+    PROMPT_YIELD, RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, RESEAT, RESEAT_MAX, ROUTE_CENSUS,
+    ROUTE_MASK, ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX, ROUTE_RESIDENT_BONUS_PLACES,
+    ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP, SPLIT_WALK, XSTREAM,
 };
 pub use registry::{
     CARD_BUDGET, CARD_DONTNEED, CARD_EXPERTS_CAP, CARD_MARGIN, CED, CHECK_FINITE, DRAFT,
@@ -2211,6 +2211,14 @@ impl Levers {
     #[must_use]
     pub fn schema_jump(&self) -> bool {
         self.flag(SCHEMAJUMP)
+    }
+
+    /// `BLOOMERY_PROMPT_YIELD`: a long prompt beside a slot that is generating
+    /// or reading one runs as several calls with decode rounds between them
+    /// (the default), or every prompt as one call.
+    #[must_use]
+    pub fn prompt_yield(&self) -> bool {
+        self.flag(PROMPT_YIELD)
     }
 
     /// `BLOOMERY_PREPARE_Q8`: `prepare` writes the BF16 or F32 matrices its map

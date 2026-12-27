@@ -119,7 +119,10 @@
 //!   once, answer each one's alone ids, every `slots round` record of the
 //!   together window reading `cmd=step`, `slots=4`, `rows` from 2 to 4 and
 //!   `passes=ceil(rows/2)` — the body's two-sequence bound (FAIL-first: the seat
-//!   left on the fallback loop prints `passes=rows`);
+//!   left on the fallback loop prints `passes=rows`); then a prompt of
+//!   [`YIELD_IDS`] ids sent while [`TURN_A`] generates is read in
+//!   [`YIELD_PARTS`] parts, one a round, and both answer as alone
+//!   ([`long_prompt_yields`], which names its FAIL-first);
 //! - a fifth load, the seat as a user starts it ([`unset_load`]: no
 //!   `--place`, `--ctx` or `--parallel`, no lever set; both cards in view,
 //!   so `bp`): the unset rules' words chosen at the load — `draft unset
@@ -234,7 +237,9 @@
 //!   several slots refuses by name, the server dies and the clause goes red;
 //!   the seat's lane off (`snapshots_async` false) — the together strip cuts
 //!   to the turn's end, its prompt call starts there and the join's skip
-//!   record returns.
+//!   record returns. Last, the plain slots server's prompt that yields
+//!   ([`long_prompt_yields`]), here with the draft on: its counts too are
+//!   the one call's.
 //! - against the CLI under the same levers: the ids agree, all of them or a
 //!   prefix ending in the end-of-generation id — the CLI takes the server's
 //!   cut (`--last-step`), so both run the same batches, count the rule's
@@ -329,9 +334,10 @@ mod gate {
     use bloomery_gpu_gates::record::{self, Log};
     use bloomery_gpu_gates::residency38::{Seqs, glm_machine, reserve_checkpoints};
     use bloomery_gpu_gates::serve_client::{
-        self, MAX_CTX, MaxCtx, PrefixRestore, agree, base64, beside, card_bytes_hold_at_max_ctx,
-        check, completion, curl, draft_counts, ids_of, json_of, metric, parse_ids, plan_run,
-        prefix_restore, rendered, server_log, stop_of, tokenized,
+        self, MAX_CTX, MaxCtx, PREFIX_TEXT, PrefixRestore, agree, base64, beside,
+        card_bytes_hold_at_max_ctx, check, completion, curl, draft_counts, ids_of, json_of,
+        long_prompt_yields, metric, parse_ids, plan_run, prefix_restore, rendered, repeated_ids,
+        server_log, stop_of, tokenized,
     };
     use bloomery_gpu_gates::tier::{self, Tag};
     use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path};
@@ -362,6 +368,7 @@ mod gate {
         bloomery_levers::STEP_STATS,
         bloomery_levers::SCREEN,
         bloomery_levers::SCHEMAJUMP,
+        bloomery_levers::PROMPT_YIELD,
     ];
 
     const USAGE: &str = "usage: gate_glm5next_serve --arm plain|plain-slots|drafted|slots|unset|prefix \
@@ -369,6 +376,14 @@ mod gate {
 
     /// The stores both engines size, the seat's floor and the CLI's default.
     const CTX: usize = 2048;
+    /// `--ctx` of the servers of several slots ([`slots_flow_together`]'s two,
+    /// [`slots_one_pass`]' four): a slot holds [`YIELD_IDS`] and its answer.
+    const SLOTS_CTX: usize = 8192;
+    /// The ids of the prompt that yields to a busy stream, and its parts: one
+    /// of the seat's 1,024 positions (two units of 512) and the rest, which
+    /// holds the 512 ids a part keeps behind a cut.
+    const YIELD_IDS: usize = 1_600;
+    const YIELD_PARTS: usize = 2;
     /// The flag arm's context, below the default's floor: a flag seen to
     /// win, not to coincide with a default context.
     const FLAG_CTX: usize = 1536;
@@ -1903,17 +1918,25 @@ mod gate {
         Ok(ok)
     }
 
+    /// [`SERVER_ARGS`] with `slots` slots in a total context of `ctx`.
+    fn slots_args<'a>(ctx: &'a str, slots: &'a str) -> Result<Vec<&'a str>, GateError> {
+        let mut args: Vec<&str> = SERVER_ARGS.to_vec();
+        for (flag, value) in [("--ctx", ctx), ("--parallel", slots)] {
+            let at = (args.iter().position(|&a| a == flag))
+                .ok_or_else(|| format!("SERVER_ARGS names no {flag}"))?;
+            args[at + 1] = value;
+        }
+        Ok(args)
+    }
+
     /// (s5) the slots clause (module header) on a server of two resident
     /// slots started into `<dir>/slots`, the draft on, no residency and the
     /// rounds counted: two prompts alone, then both at once.
     fn slots_flow_together(dir: &Path) -> Result<bool, GateError> {
         let dir = dir.join("slots");
         std::fs::create_dir_all(&dir)?;
-        // SERVER_ARGS ends in the one-slot `--parallel 1`; this clause's
-        // server takes two slots of the same total context.
-        let mut args: Vec<&str> = SERVER_ARGS.to_vec();
-        let parallel = args.len() - 1;
-        args[parallel] = "2";
+        let ctx = SLOTS_CTX.to_string();
+        let args = slots_args(&ctx, "2")?;
         let err_log = dir.join("server.err");
         let mut served = Served::spawn(&args, &dir, DRAFT_ONLY_STATS)?;
         println!("slots server pid {}", served.child.id());
@@ -1934,7 +1957,7 @@ mod gate {
         let split = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let inputs = PlanInputs::read(&split)?;
         let nextn = NextnInputs::read(&inputs)?;
-        let half = u64::try_from(CTX / 2)?;
+        let half = u64::try_from(SLOTS_CTX / 2)?;
         let trunk = 0..inputs.hp.n_trunk;
         let kv = |n| inputs.kv_term(trunk.clone(), half, KdaLanes::Two, Some(&nextn), n);
         let (one, two) = (kv(1)?, kv(2)?);
@@ -2042,6 +2065,8 @@ mod gate {
         check(&mut ok, "slots_pass_rounds_run_one_pass", one_pass);
         ok &= slots_sampled(&url, &err_log, [&a_ids, &c_ids], &alone[0])?;
         ok &= slots_skipping(&url, &err_log, [&a_ids, &c_ids])?;
+        let long = repeated_ids(&url, PREFIX_TEXT, YIELD_IDS)?;
+        long_prompt_yields(&url, &mut ok, (&a_ids, &long), YIELD_PARTS)?;
         println!("slots server stopped: {}", served.stop()?);
         Ok(ok)
     }
@@ -2431,11 +2456,8 @@ mod gate {
     fn slots_one_pass(dir: &Path) -> Result<bool, GateError> {
         let dir = dir.join("slots-plain");
         std::fs::create_dir_all(&dir)?;
-        // SERVER_ARGS ends in the one-slot `--parallel 1`; this clause's
-        // server takes four slots of the same total context.
-        let mut args: Vec<&str> = SERVER_ARGS.to_vec();
-        let parallel = args.len() - 1;
-        args[parallel] = "4";
+        let ctx = SLOTS_CTX.to_string();
+        let args = slots_args(&ctx, "4")?;
         let err_log = dir.join("server.err");
         let mut served = Served::spawn(&args, &dir, PLAIN_STATS)?;
         println!("plain slots server pid {}", served.child.id());
@@ -2521,6 +2543,8 @@ mod gate {
             "plain_slots_four_requests_overlap",
             window.iter().any(|r| r.u64("rows") == Ok(4)),
         );
+        let long = repeated_ids(&url, PREFIX_TEXT, YIELD_IDS)?;
+        long_prompt_yields(&url, &mut ok, (&a_ids, &long), YIELD_PARTS)?;
         println!("plain slots server stopped: {}", served.stop()?);
         // Two slots held to each slot alone: the plain slots server's levers (draft and residency
         // off), the seat's body one pass of two rows (`pass=one`), a slot's context half of CTX.

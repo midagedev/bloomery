@@ -127,6 +127,12 @@ impl<R: RouterEntry> PromptBody for Body<R> {
         self.kinds.len()
     }
 
+    /// The turns' starts and the tail's ([`Body::turns_of`]).
+    fn walk_points(&self) -> Vec<u32> {
+        let tail = self.tail.filter(|p| !self.turns.contains(p));
+        self.turns.iter().copied().chain(tail).collect()
+    }
+
     fn feed(
         &mut self,
         at: (&Gpu, &Weights),

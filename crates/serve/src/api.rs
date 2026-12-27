@@ -613,6 +613,7 @@ impl Server {
             state: Arc::new(state),
             slot: Slot::with_slots(engine, parallel)
                 .schema_jump(slots.schema_jump)
+                .prompt_yield(slots.prompt_yield)
                 .with_cache_ttl(slots.cache_ttl),
             place: None,
             host_resident_pct: None,

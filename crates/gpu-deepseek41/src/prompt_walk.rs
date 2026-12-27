@@ -71,7 +71,7 @@ use bloomery_gpu::{Gpu, GpuError};
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::embed::EmbedTable;
 use runtime::layer::FfnKind;
-use runtime::prompt::{CallGroup, call_batches, call_end, call_groups, heat_call};
+use runtime::prompt::{CallGroup, CallHeat, call_batches, call_end, call_groups, heat_call};
 use runtime::reseat::Policy;
 use runtime::sched::{self, At, LayerProgram, Overlap, PortKind};
 use runtime::xsplit::Constants;
@@ -427,6 +427,38 @@ pub struct BatchBufs {
     bulk: Option<Bulk>,
     /// The card's experts chosen again behind a call ([`BatchBufs::set_reseat`]).
     seats: Option<Seats>,
+    /// The part of a longer call the next prompt call is, until that call takes it.
+    pub(crate) part: Option<CallPart>,
+    /// The longer walk the next walk is a piece of, until that walk takes it.
+    pub(crate) within: Option<Within>,
+    /// What each sequence's call in pieces read of the decode heat at its start.
+    heat: CallHeat,
+}
+
+/// A part of a prompt call, which the next [`prompt_call`](crate::prompt_body::prompt_call) runs
+/// ([`prompt_part`](crate::prompt_body::prompt_part)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CallPart {
+    /// The whole call's positions.
+    pub call: Range<u32>,
+    /// The part's.
+    pub run: Range<u32>,
+    /// The sequence whose call it is: other sequences' calls may run between two parts.
+    pub slot: usize,
+}
+
+/// The walk of a whole call a piece of it stands in: what the call reads once, at the walk's start, and
+/// does once, behind its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Within {
+    /// Where the call began.
+    pub first: u32,
+    /// Where the walk began.
+    pub from: u32,
+    /// Whether the piece ends where the walk does.
+    pub ends: bool,
+    /// The sequence whose call it is.
+    pub slot: usize,
 }
 
 /// The pick behind a call that begins a sequence ([`bloomery_gpu::host::reseat`]).
@@ -435,6 +467,8 @@ struct Seats {
     tail: RowTail,
     /// The call that runs ends in a pick.
     open: bool,
+    /// The sequence whose parts of a call laid the tail's rows; `None` behind a whole call.
+    slot: Option<usize>,
     /// What the last pick did, until it is read ([`BatchBufs::take_reseat`]).
     did: Option<Reseated>,
 }
@@ -475,6 +509,26 @@ impl Shared {
             && ts.len() <= self.picks.len()
             && unions(&ts, self.arm.union.0).len() <= self.unions
     }
+}
+
+/// The units of a walk from `from` to `to`, of at most `t_max` positions, cut at those of `starts`
+/// (ascending) inside it.
+fn units_at(
+    starts: impl Iterator<Item = u32>,
+    (from, to): (u32, u32),
+    t_max: usize,
+) -> Vec<Range<u32>> {
+    let mut marks: Vec<u32> = starts.filter(|&p| from < p && p < to).collect();
+    marks.push(to);
+    call_batches(from, to, &marks, t_max)
+}
+
+/// Where a piece from `at` of a walk to `to` ends, `groups` the walk's from `at`: with the first group that
+/// makes it `least` ids or more, else with the walk. A walk cut there runs the groups it runs whole: the units
+/// from a group's end are those the walk goes on with ([`call_batches`] cuts evenly, the larger first).
+fn piece_end(groups: &[CallGroup], (at, to): (u32, u32), least: u32) -> u32 {
+    let mut ends = groups.iter().map(|g| at + g.ids.end as u32);
+    ends.find(|&end| end - at >= least).unwrap_or(to)
 }
 
 /// The units of `ts` rows the host sums together: runs of neighbours of `most` rows at most.
@@ -568,6 +622,9 @@ impl BatchBufs {
             media: None,
             bulk: None,
             seats: None,
+            part: None,
+            within: None,
+            heat: CallHeat::default(),
         };
         if buffers.bytes() != expected {
             return Err(GpuError::shape(
@@ -670,6 +727,25 @@ impl BatchBufs {
         Some(self.bulk.as_ref()?.fewest(self.stream.mode()))
     }
 
+    /// The fewest ids of a call that may run as parts of `least` ids or more: a walk's, or `least` where a
+    /// walk holds fewer. `None` where a call streams its host experts with no bulk walk armed: such a call
+    /// picks what it streams over all its walks, which parts would pick apart.
+    pub(crate) fn part_ids(&self, least: usize) -> Option<usize> {
+        let whole = self.bulk.is_some() || self.stream.mode() == XMode::Off;
+        whole.then(|| least.max(self.group * self.t_max))
+    }
+
+    /// Where a piece from `at` of a walk to `to`, cut at the family's `starts`, ends ([`piece_end`]).
+    pub(crate) fn piece_end(&self, starts: &[u32], (at, to): (u32, u32), least: u32) -> u32 {
+        let units = units_at(starts.iter().copied(), (at, to), self.t_max);
+        piece_end(&call_groups(&units, at, to, self.group), (at, to), least)
+    }
+
+    /// The most positions of a unit.
+    pub(crate) fn t_max(&self) -> usize {
+        self.t_max
+    }
+
     /// Wait until the slots the last bulk call lent hold their experts again
     /// ([`BulkLayers::settle`]): what a family with bulk calls answers
     /// [`bloomery_gpu::host::served::TierBody::residency_ready`] with.
@@ -694,6 +770,7 @@ impl BatchBufs {
                 policy,
                 tail: RowTail::new(gpu, layers, used)?,
                 open: false,
+                slot: None,
                 did: None,
             })
         };
@@ -970,19 +1047,34 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
         if let Some(m) = &media {
             m.check_call(from, to, self.embd)?;
         }
-        // Read once, at the call's start, whichever way it goes: a call at position 0 clears the heat of
-        // the sequence before it.
-        let history = self.hybrid.call_history(from);
+        let within = self.bufs.within.take();
+        // A piece behind the first of its walk.
+        let goes_on = within.filter(|w| w.from < from);
+        // Read at the call's start, whichever way it goes: a call at position 0 clears the heat of the
+        // sequence before it. The heat a later piece of the call finds is other sequences' alone.
+        let hybrid = &mut *self.hybrid;
+        let history = (self.bufs.heat)
+            .read(within.map(|w| (w.slot, w.first)), from, |at| {
+                hybrid.call_history(at)
+            })
+            .map_err(|r| shape(r.to_string()))?;
         if let Some(seats) = self.bufs.seats.as_mut() {
             seats.open = !history;
             if seats.open {
+                let slot = within.map(|w| w.slot);
+                if goes_on.is_some() && seats.slot != slot {
+                    // The rows down are another sequence's, though its call may have ended at `from`: a
+                    // call opened and never closed leaves none to go on from.
+                    seats.tail.open(from..from)?;
+                }
                 seats.tail.open(from..to)?;
+                seats.slot = slot;
             }
         }
         let mut done = 0;
         if media.is_none()
             && let Some(least) = self.bufs.bulk_least()
-            && ids.len() >= least
+            && (goes_on.is_some() || ids.len() >= least)
             && let Some(mut b) = self.bufs.bulk.take()
         {
             let ran = self.bulk_call(&mut b, ids, (from, to), &mut *entering);
@@ -990,7 +1082,7 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
             done = ran?;
             *at = from + done as u32;
             if done == ids.len() {
-                self.reseat()?;
+                self.walk_ended(within)?;
                 return Ok(true);
             }
         }
@@ -1007,16 +1099,27 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
             m.check_staged()?;
         }
         *at = (*at).max(to);
-        self.reseat()?;
+        self.walk_ended(within)?;
         Ok(true)
     }
 
     /// The units of a call from `from` to `to`, cut at the family's starts too ([`BatchAttention::starts`]).
     fn units(&self, from: u32, to: u32) -> Vec<Range<u32>> {
         let starts = self.attention.starts().iter().copied();
-        let mut marks: Vec<u32> = starts.filter(|&p| from < p && p < to).collect();
-        marks.push(to);
-        call_batches(from, to, &marks, self.bufs.t_max)
+        units_at(starts, (from, to), self.bufs.t_max)
+    }
+
+    /// The pick behind the walk ([`Batch::reseat`]); behind a piece that does not end its walk none, and the
+    /// rows it laid stay for the piece that does.
+    fn walk_ended(&mut self, within: Option<Within>) -> Result<(), GpuError> {
+        if within.is_none_or(|w| w.ends) {
+            return self.reseat();
+        }
+        if let Some(seats) = self.bufs.seats.as_mut().filter(|s| s.open) {
+            seats.open = false;
+            seats.tail.close()?;
+        }
+        Ok(())
     }
 
     /// The card's experts by the rows the call just routed, where the load asks for it and the call
@@ -1033,6 +1136,7 @@ impl<R: RouterEntry, A: BatchAttention> Batch<'_, R, A> {
             policy,
             tail,
             open,
+            slot: _,
             did,
         }) = &mut bufs.seats
         else {
@@ -1725,8 +1829,52 @@ impl<'a, R: RouterEntry, A: BatchAttention> LayerProgram for Walk<'a, R, A> {
 
 #[cfg(test)]
 mod tests {
-    use super::CallMedia;
+    use std::ops::Range;
+
+    use super::{CallMedia, piece_end, units_at};
     use bloomery_gpu::media::MediaSpan;
+    use runtime::prompt::call_groups;
+
+    /// The units of each group of a walk from `from` to `to` cut at `starts`.
+    fn walk(starts: &[u32], (from, to): (u32, u32), group: usize) -> Vec<Vec<Range<u32>>> {
+        let units = units_at(starts.iter().copied(), (from, to), 512);
+        call_groups(&units, from, to, group)
+            .into_iter()
+            .map(|g| units[g.units].to_vec())
+            .collect()
+    }
+
+    /// Pieces of a walk, each begun where the one before it ended, run the walk's own groups of its own
+    /// units, whatever the group, the walk's length and the starts inside it, and each but the last holds the
+    /// ids asked for. Mutants: a piece that ends a unit before its group does, and one that ends by its ids
+    /// alone (`at + least`).
+    #[test]
+    fn pieces_of_a_walk_run_its_groups() {
+        let mut pieces = 0;
+        for group in [1, 2, 3, 32] {
+            for n in [1, 512, 513, 1_025, 16_384, 16_385, 16_900, 40_000, 65_536] {
+                for starts in [&[][..], &[700], &[7_000, 9_001, 30_000]] {
+                    let (from, to) = (100, 100 + n);
+                    let whole = walk(starts, (from, to), group);
+                    for least in [1, 8_192, 20_000] {
+                        let (mut at, mut ran) = (from, Vec::new());
+                        while at < to {
+                            let units = units_at(starts.iter().copied(), (at, to), 512);
+                            let end =
+                                piece_end(&call_groups(&units, at, to, group), (at, to), least);
+                            assert!(at < end && end <= to, "{at}..{end} of {from}..{to}");
+                            assert!(end == to || end - at >= least, "{at}..{end}, {least}");
+                            ran.extend(walk(starts, (at, end), group));
+                            (at, pieces) = (end, pieces + 1);
+                        }
+                        assert_eq!(ran, whole, "{n} ids, starts {starts:?}, {group}, {least}");
+                    }
+                }
+            }
+        }
+        // More pieces than walks: some were cut.
+        assert!(pieces > 4 * 9 * 3 * 3, "{pieces}");
+    }
 
     /// The bf16 bits of a value whose low 16 bits are zero, so the widening gives it back.
     fn bf16(x: f32) -> u16 {
