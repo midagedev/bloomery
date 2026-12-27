@@ -3644,6 +3644,90 @@ fn a_parent_link_that_comes_back_to_its_entry_is_a_cycle_at_read() {
     CacheFile::list(&path).expect("a parent the file does not hold is no link here");
 }
 
+/// The parent links of a file are followed a number of times in proportion to its entries, and the entry a loop's
+/// refusal names is the first of the file on any loop, as one walk an entry finds it: over a chain the length of
+/// which such walks would square, over loops that walks from other entries reach first, and over random links.
+/// Mutants: a walk that goes on through what an earlier one passed, and a refusal that names the entry its walk
+/// met the loop at.
+#[test]
+fn the_parent_links_are_followed_in_proportion_to_the_entries() {
+    let followed = |f: &dyn Fn()| {
+        let before = LINKS.with(Cell::get);
+        f();
+        LINKS.with(Cell::get) - before
+    };
+    // Each entry's parent is the one before it, the last entry first in the file: 12,000 walks of up to 12,000.
+    let n = 12_000;
+    let mut m = manifest_with(false, None);
+    let entry = m.entries.remove(0);
+    m.entries = (0..n)
+        .map(|i| Entry {
+            name: Some(format!("e{i}")),
+            digest: format!("sha256:{i}"),
+            parent: (i + 1 < n).then(|| Parent {
+                name: format!("E{}", i + 1),
+                digest: format!("sha256:{}", i + 1),
+            }),
+            ..entry.clone()
+        })
+        .collect();
+    let links = followed(&|| check_parents(&m).expect("a chain ends"));
+    assert!(links <= 2 * n, "{links} links followed for {n} entries");
+    // The whole chain a loop.
+    m.entries[n - 1].parent = Some(Parent {
+        name: "e0".to_owned(),
+        digest: "sha256:0".to_owned(),
+    });
+    let links = followed(&|| {
+        let e = check_parents(&m).expect_err("a loop");
+        assert!(
+            matches!(&e, CacheError::ParentCycle { name } if name == "e0"),
+            "{e}"
+        );
+    });
+    assert!(links <= 2 * n, "{links} links followed for {n} entries");
+
+    // One walk an entry, each as many steps as there are entries.
+    let each = |parents: &[Option<usize>]| {
+        (0..parents.len()).find(|&start| {
+            let mut at = start;
+            (0..parents.len()).any(|_| match parents[at] {
+                Some(next) => {
+                    at = next;
+                    next == start
+                }
+                None => false,
+            })
+        })
+    };
+    // The first walk meets the loop of 3 and 4, and the file's first entry on a loop is 1.
+    let two = [Some(3), Some(2), Some(1), Some(4), Some(3)];
+    assert_eq!(first_on_a_loop(&two), Some(1));
+    assert_eq!(first_on_a_loop(&[Some(2), None, Some(3), Some(2)]), Some(2));
+    assert_eq!(first_on_a_loop(&[]), None);
+    let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut below = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        usize::try_from(x % u64::try_from(n).expect("a count")).expect("below n")
+    };
+    let mut loops = 0;
+    for _ in 0..2000 {
+        let n = 1 + below(9);
+        let parents: Vec<Option<usize>> = (0..n)
+            .map(|_| {
+                let to = below(n + 2);
+                (to < n).then_some(to)
+            })
+            .collect();
+        let found = first_on_a_loop(&parents);
+        assert_eq!(found, each(&parents), "{parents:?}");
+        loops += usize::from(found.is_some());
+    }
+    assert!((200..1900).contains(&loops), "{loops} of 2000 hold a loop");
+}
+
 /// The digest an entry carries is the one its fields make, made again by the reader: a forged or stale one is
 /// `cache_corrupt` naming the entry. (An identity as strong as the chunk crc32s, not a proof against a forger:
 /// a file made to have the matching digest passes, as `rewrite_manifest_consistent` shows.)

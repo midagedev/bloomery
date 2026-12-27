@@ -1,0 +1,11 @@
+--- a/crates/serve/src/glmxml.rs
++++ b/crates/serve/src/glmxml.rs
+@@ -1012,7 +1012,7 @@
+             }]);
+             call(funs, m.call_open, name, |f| {
+                 let mut parts = one(f)?;
+-                parts.push(Part::Run(Arc::clone(&again)));
++                parts.extend(again.iter().cloned());
+                 Ok(parts)
+             })?
+         }

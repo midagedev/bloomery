@@ -65,11 +65,13 @@
 //! writes it, the program a forced call compiles runs to the call's close
 //! and the walk returns to free text.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::Refusal;
 use super::jsonstr::{Join, JsonStr};
+use super::limits::{BRANCHES_MAX, OPEN_MAX, PLACES_MAX};
 use super::raw::{Ends, RawTags, Run};
 use super::vocab::Vocab;
 use crate::api::relock;
@@ -184,9 +186,46 @@ enum Step {
     Rule(usize),
 }
 
+/// The ids of a forced text or of the end of one, and where in it they stand.
+#[derive(Clone, Debug, Default)]
+struct Ids {
+    ids: Arc<[u32]>,
+    /// How many of the last of them spell the text's end, a piece each: all of
+    /// them, but where one is no text of its own (half a character).
+    spelt: usize,
+    /// The byte of the text those begin at.
+    at: usize,
+}
+
+impl Ids {
+    /// `ids`, which `text` ends with.
+    fn of(ids: Vec<u32>, text: &str, vocab: &Vocab) -> Ids {
+        let text = text.as_bytes();
+        let (mut spelt, mut at) = (0, text.len());
+        for &id in ids.iter().rev() {
+            let piece = vocab.piece(id).as_bytes();
+            if !text[..at].ends_with(piece) {
+                break;
+            }
+            spelt += 1;
+            at -= piece.len();
+        }
+        Ids {
+            ids: ids.into(),
+            spelt,
+            at,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.ids.len()
+    }
+}
+
 #[derive(Debug)]
 struct Forced {
-    ids: Vec<u32>,
+    ids: Ids,
     text: String,
     /// The first special token's byte offset and id: an end piece cannot
     /// consume its text as ordinary tokens.
@@ -196,11 +235,18 @@ struct Forced {
     /// longest vocabulary piece. A fork's option also holds the boundaries
     /// within the longest piece of where it parts from the other options
     /// ([`parted`]). Empty for a text no end token reaches.
-    rests: Vec<(usize, Vec<u32>)>,
+    rests: Vec<(usize, Ids)>,
 }
 
 impl Forced {
-    fn rest(&self, at: usize) -> Option<&[u32]> {
+    /// Whether `text`, what is left of `id`'s, would write part of this text's
+    /// first special token without being that token.
+    fn bars(&self, text: &str, id: u32) -> bool {
+        self.first_special
+            .is_some_and(|(at, tag)| at < text.len() && (at != 0 || id != tag))
+    }
+
+    fn rest(&self, at: usize) -> Option<&Ids> {
         let p = self.rests.binary_search_by_key(&at, |r| r.0).ok()?;
         Some(&self.rests[p].1)
     }
@@ -310,13 +356,20 @@ impl FreeStep {
 /// the text on each side of it in every option, and the text after a string
 /// or a number is tokenised again from each boundary an end token can reach,
 /// so this, not the request's size, bounds the compile's work and its ids.
-const COMPILE_BYTES: usize = 1 << 24;
+pub(super) const COMPILE_BYTES: usize = 1 << 24;
 
-/// What [`compile`] tokenises with, and the bytes it has left to tokenise.
+/// The programs of the [`Part::Run`]s compiled so far, by the run and whether an
+/// end token reaches its first step. Each keeps its run, whose address is its
+/// name.
+type Runs = HashMap<(*const Part, bool), (Arc<[Part]>, Arc<Program>)>;
+
+/// What [`compile`] tokenises with, the bytes it has left to tokenise and the
+/// runs it has compiled.
 pub(crate) struct Env<'a> {
     pub tok: &'a dyn Tokenizer,
     pub vocab: &'a Vocab,
     bytes_left: Cell<usize>,
+    runs: RefCell<Runs>,
 }
 
 impl<'a> Env<'a> {
@@ -325,7 +378,29 @@ impl<'a> Env<'a> {
             tok,
             vocab,
             bytes_left: Cell::new(COMPILE_BYTES),
+            runs: RefCell::default(),
         }
+    }
+
+    /// The bytes of text tokenised so far.
+    pub(super) fn tokenised(&self) -> usize {
+        COMPILE_BYTES - self.bytes_left.get()
+    }
+
+    /// The program of `run`, compiled where it first stands and shared by every
+    /// place it is repeated in.
+    fn run(&self, run: &Arc<[Part]>, reached: bool) -> Result<Arc<Program>, Refusal> {
+        let key = (run.as_ptr(), reached);
+        let held = self.runs.borrow().get(&key).map(|(_, p)| Arc::clone(p));
+        if let Some(prog) = held {
+            return Ok(prog);
+        }
+        // A run may hold others: nothing is borrowed while it compiles.
+        let prog = Arc::new(compile_in(run, self, reached)?);
+        self.runs
+            .borrow_mut()
+            .insert(key, (Arc::clone(run), Arc::clone(&prog)));
+        Ok(prog)
     }
 
     /// The ids of `text`, its bytes charged to the compile's budget.
@@ -375,6 +450,569 @@ fn merged(parts: &[Part]) -> Vec<Part> {
         }
     }
     out
+}
+
+/// How many places of a program a walk may stand in at once ([`Walk`]'s
+/// heads), with nothing after its parts but the text a list goes on with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Width {
+    /// Where the walk starts.
+    start: usize,
+    /// Where it starts when a text comes before the parts: the compiler folds
+    /// that text into each option of a fork, an empty one included.
+    joined: usize,
+    /// At most.
+    places: usize,
+    /// At most inside a free string or a number.
+    open: usize,
+}
+
+impl Width {
+    /// One place, past the parts or in a choice the program fixes.
+    const FIXED: Width = Width {
+        start: 1,
+        joined: 1,
+        places: 1,
+        open: 0,
+    };
+    /// One place, in a free string or a number.
+    const FREE: Width = Width {
+        open: 1,
+        ..Width::FIXED
+    };
+}
+
+/// The bytes of an option's first text two options are told apart by: two that
+/// agree in all of them count as beginning alike.
+const LEAD_MAX: usize = 512;
+
+/// The first texts one fork is read by. Past them a nested fork is read by the
+/// text before it, which counts more options as beginning alike, never fewer.
+const LEADS_MAX: usize = 1 << 14;
+
+/// The widths of a program's parts, each list's read once: a [`Part::Run`]
+/// stands in many.
+#[derive(Default)]
+struct Widths {
+    /// By the part a list, or the end of one, begins with.
+    read: HashMap<*const Part, Width>,
+}
+
+impl Widths {
+    /// The width of `parts`, one after another, read from the last. The parts
+    /// after a fork are walked from one place: a JSON value and a tag's value
+    /// say in their own text where they end, so the options that match one text
+    /// end together. Only a fork's empty option goes on into them beside the
+    /// others, so a run of such forks (an object's optional properties) is one
+    /// fork, which [`Widths::fork`] reads whole.
+    fn of(&mut self, parts: &[Part]) -> Width {
+        if let Some(width) = self.read.get(&parts.as_ptr())
+            && !parts.is_empty()
+        {
+            return *width;
+        }
+        let mut next = Width::FIXED;
+        // The width past the text after the part at hand, where there is one,
+        // and past the run of forks with an empty option after it.
+        let mut past_text: Option<Width> = None;
+        let mut past_run = Width::FIXED;
+        for (i, part) in parts.iter().enumerate().rev() {
+            match part {
+                Part::Text(t) if t.is_empty() => {}
+                Part::Text(_) => {
+                    past_text = past_text.or(Some(next));
+                    next.start = next.joined;
+                    past_run = next;
+                }
+                Part::Any(alts) => {
+                    // Where an empty option leads: the text after the fork, or
+                    // the starts of what follows.
+                    let gap = past_text.map_or(next.start, |_| 1);
+                    let (mut start, mut joined) = (0, 0);
+                    for alt in alts {
+                        let (s, j) = if writes_nothing(alt) {
+                            (gap, 1)
+                        } else {
+                            let alt = self.of(alt);
+                            (alt.start, alt.joined)
+                        };
+                        start += s;
+                        joined += j;
+                    }
+                    let runs = passes(part);
+                    let after = if runs {
+                        past_run
+                    } else {
+                        past_text.unwrap_or(next)
+                    };
+                    let (places, open) = if runs && passes_last(&parts[..i]) {
+                        // Read with the first fork of its run.
+                        (start.max(next.places), next.open)
+                    } else {
+                        let (places, open) = self.fork(&parts[i..], after, gap - 1);
+                        (places.max(after.places), open.max(after.open))
+                    };
+                    next = Width {
+                        start,
+                        joined,
+                        places,
+                        open,
+                    };
+                    past_text = None;
+                    if !runs {
+                        past_run = next;
+                    }
+                }
+                other => {
+                    let here = self.one(other);
+                    // The place that leaves the part stands at its next starts
+                    // beside the part's others.
+                    next = Width {
+                        places: next.places.max(here.places + next.start - 1),
+                        open: next.open.max(here.open),
+                        ..here
+                    };
+                    past_text = None;
+                    past_run = next;
+                }
+            }
+            self.read.insert(parts[i..].as_ptr(), next);
+        }
+        next
+    }
+
+    /// The width of `parts`, the end of a list [`Widths::of`] has read.
+    fn known(&self, parts: &[Part]) -> Width {
+        if parts.is_empty() {
+            return Width::FIXED;
+        }
+        self.read[&parts.as_ptr()]
+    }
+
+    /// The width of one part that is neither a text nor a fork of part lists.
+    fn one(&mut self, part: &Part) -> Width {
+        match part {
+            Part::Free { .. } | Part::Num { .. } | Part::Rule(_) => Width::FREE,
+            Part::Pick(alts) => alts.iter().fold(Width::FIXED, |w, alt| {
+                let then = self.of(&alt.then);
+                Width {
+                    places: w.places.max(then.places),
+                    open: w.open.max(then.open),
+                    ..w
+                }
+            }),
+            Part::List { item } => {
+                let item = self.of(item);
+                // The empty array and the first item begin alike, and the
+                // close stands beside each next item.
+                Width {
+                    start: 2,
+                    joined: 2,
+                    places: item.places + 1,
+                    open: item.open,
+                }
+            }
+            Part::Rep { close, more } => {
+                let (close, more) = (self.of(close), self.of(more));
+                let start = close.start + more.start;
+                Width {
+                    start,
+                    joined: 1,
+                    places: more.places + close.places.max(start - 1),
+                    open: close.open + more.open,
+                }
+            }
+            Part::Run(run) => Width {
+                joined: 1,
+                ..self.of(run)
+            },
+            Part::Text(_) | Part::Any(_) => unreachable!("Widths::of reads {part:?} itself"),
+        }
+    }
+
+    /// The places and the open strings of the fork, or the run of forks with an
+    /// empty option, `parts` begins with. The walk stands at the start of every
+    /// option, and goes on in those whose first texts begin alike, each as wide
+    /// as it is. `rest` is the width of what follows them, which stands beside
+    /// a run's options, and `late` how many places more than one an option that
+    /// ends leads to.
+    fn fork(&mut self, parts: &[Part], rest: Width, late: usize) -> (usize, usize) {
+        let mut options: Vec<Branch> = Vec::new();
+        let mut leads = Leads::default();
+        // The place past `parts`, where nothing in them stands beside the run.
+        let mut past = 1;
+        for (i, part) in parts.iter().enumerate() {
+            if writes_nothing(std::slice::from_ref(part)) {
+                continue;
+            }
+            let runs = passes(part);
+            match part {
+                Part::Any(alts) if runs || options.is_empty() => {
+                    for alt in alts.iter().filter(|a| !writes_nothing(a)) {
+                        let Width { places, open, .. } = self.of(alt);
+                        options.push(Branch {
+                            places,
+                            open,
+                            late: true,
+                        });
+                        self.firsts(alt, String::new(), false, options.len() - 1, &mut leads);
+                    }
+                    if runs {
+                        continue;
+                    }
+                }
+                _ => {
+                    options.push(Branch {
+                        places: rest.places,
+                        open: rest.open,
+                        late: false,
+                    });
+                    let option = options.len() - 1;
+                    if matches!(part, Part::Text(_)) {
+                        self.left_out(&parts[i..], String::new(), option, &mut leads);
+                    } else {
+                        self.firsts(&parts[i..], String::new(), false, option, &mut leads);
+                    }
+                }
+            }
+            past = 0;
+            break;
+        }
+        let (places, open) = leads.most(&options, late);
+        (places + past, open)
+    }
+
+    /// The first texts `parts` write after `lead`, into `leads` as option
+    /// `option`'s; how many places write them. `folded` says whether `lead` ends
+    /// in a text of the same list, which a fork takes into its options.
+    fn firsts(
+        &self,
+        parts: &[Part],
+        mut lead: String,
+        mut folded: bool,
+        option: usize,
+        leads: &mut Leads,
+    ) -> usize {
+        let mut starts = 0;
+        for (i, part) in parts.iter().enumerate() {
+            let lists: Vec<&[Part]> = match part {
+                Part::Text(t) if t.is_empty() => continue,
+                Part::Text(t) => {
+                    if !extend(&mut lead, t) {
+                        let joined = self.known(&parts[i + 1..]).joined;
+                        return starts + leads.place([lead], joined, option);
+                    }
+                    folded = true;
+                    continue;
+                }
+                Part::Any(_) if leads.full() => {
+                    let Width { start, joined, .. } = self.known(&parts[i..]);
+                    let here = if folded { joined } else { start };
+                    return starts + leads.place([lead], here, option);
+                }
+                Part::Any(alts) => {
+                    for alt in alts.iter().filter(|a| !writes_nothing(a)) {
+                        starts += self.firsts(alt, lead.clone(), folded, option, leads);
+                    }
+                    if !passes(part) {
+                        return starts;
+                    }
+                    // The empty option writes the texts on each side of the
+                    // fork, where there are any.
+                    let after = &parts[i + 1..];
+                    let text = after
+                        .iter()
+                        .find(|p| !writes_nothing(std::slice::from_ref(p)));
+                    if folded || matches!(text, Some(Part::Text(_))) {
+                        return starts + self.left_out(after, lead, option, leads);
+                    }
+                    continue;
+                }
+                Part::Run(run) => vec![&run[..]],
+                Part::Rep { close, more } => vec![&close[..], &more[..]],
+                Part::List { .. } => {
+                    extend(&mut lead, "[");
+                    return starts + leads.place([lead], 2, option);
+                }
+                Part::Pick(alts) if !leads.full() => {
+                    let texts = alts.iter().map(|a| extended(&lead, &a.text));
+                    return starts + leads.place(texts, 1, option);
+                }
+                Part::Num { .. } if !leads.full() => {
+                    let texts = NUMBER_STARTS.iter().map(|t| extended(&lead, t));
+                    return starts + leads.place(texts, 1, option);
+                }
+                Part::Pick(_) | Part::Num { .. } | Part::Free { .. } | Part::Rule(_) => break,
+            };
+            // The text before them is one place of its own.
+            let mut n = 0;
+            for list in lists {
+                n += self.firsts(list, lead.clone(), false, option, leads);
+            }
+            if folded {
+                leads.parts_into(lead, n, option);
+                return starts + 1;
+            }
+            return starts + n;
+        }
+        starts + leads.place([lead], 1, option)
+    }
+
+    /// [`Widths::firsts`] where an empty option writes `lead` and the texts
+    /// `parts` begin with as one text, and stands past it at the starts of the
+    /// parts after them.
+    fn left_out(
+        &self,
+        parts: &[Part],
+        mut lead: String,
+        option: usize,
+        leads: &mut Leads,
+    ) -> usize {
+        for (i, part) in parts.iter().enumerate() {
+            let Part::Text(t) = part else {
+                let n = self.firsts(&parts[i..], lead.clone(), false, option, leads);
+                leads.parts_into(lead, n, option);
+                return 1;
+            };
+            if !extend(&mut lead, t) {
+                break;
+            }
+        }
+        leads.place([lead], 1, option)
+    }
+}
+
+/// An option of the fork [`Widths::fork`] reads.
+struct Branch {
+    places: usize,
+    open: usize,
+    /// Whether it ends before the parts after the fork, not among them.
+    late: bool,
+}
+
+/// A text the places of a fork's option begin with.
+struct Lead {
+    text: String,
+    option: usize,
+    /// The place that writes it, a choice's or a number's one for all its
+    /// texts. `None` where one place writes the text and several go on past it.
+    place: Option<usize>,
+    /// How many places stand here until the text is written: for a `place` of
+    /// `None`, one less all that go on past it.
+    starts: i64,
+}
+
+/// The texts the options of one fork begin with.
+#[derive(Default)]
+struct Leads {
+    leads: Vec<Lead>,
+    places: usize,
+}
+
+impl Leads {
+    fn full(&self) -> bool {
+        self.leads.len() >= LEADS_MAX
+    }
+
+    /// Adds a place of `option` that writes any of `texts`, and counts as
+    /// `starts`, which it returns.
+    fn place(
+        &mut self,
+        texts: impl IntoIterator<Item = String>,
+        starts: usize,
+        option: usize,
+    ) -> usize {
+        let place = Some(self.places);
+        self.places += 1;
+        self.leads.extend(texts.into_iter().map(|text| Lead {
+            text,
+            option,
+            place,
+            starts: signed(starts),
+        }));
+        starts
+    }
+
+    /// Says that one place writes `text` and `n` go on past it, each added with
+    /// a text that begins so.
+    fn parts_into(&mut self, text: String, n: usize, option: usize) {
+        if n != 1 {
+            self.leads.push(Lead {
+                text,
+                option,
+                place: None,
+                starts: 1 - signed(n),
+            });
+        }
+    }
+
+    /// The most places and open strings of `options` a text leaves the walk in:
+    /// every place whose text goes on past it, and the whole width of every
+    /// option one of whose texts it begins with. In order, the texts that begin
+    /// with a text follow it at once, so the texts the one at hand begins with
+    /// are a stack.
+    fn most(mut self, options: &[Branch], late: usize) -> (usize, usize) {
+        /// A text the one at hand begins with.
+        struct Open<'t> {
+            text: &'t str,
+            /// The leads that are this text.
+            leads: std::ops::Range<usize>,
+            /// The places that write it, and those that write one it begins.
+            own: i64,
+            past: i64,
+            /// The options it leaves the walk in: their places, their open
+            /// strings.
+            places: usize,
+            open: usize,
+        }
+        self.leads.sort_unstable_by(|a, b| a.text.cmp(&b.text));
+        let leads = &self.leads;
+        // Each place's last text so far, and how many of the texts on the stack
+        // are each option's.
+        let mut last: Vec<Option<usize>> = vec![None; self.places];
+        let mut held = vec![0usize; options.len()];
+        let (mut places, mut open, mut ending) = (0usize, 0usize, 0usize);
+        let (mut most_places, mut most_open) = (0i64, 0usize);
+        let mut stack = vec![Open {
+            text: "",
+            leads: 0..0,
+            own: 0,
+            past: 0,
+            places: 0,
+            open: 0,
+        }];
+        let mut k = 0;
+        loop {
+            let text = leads.get(k).map(|l| l.text.as_str());
+            while let Some(done) =
+                stack.pop_if(|o| !text.is_some_and(|text| text.starts_with(o.text)))
+            {
+                most_places = most_places.max(signed(done.places) + done.past);
+                most_open = most_open.max(done.open);
+                for lead in leads[done.leads].iter().filter(|l| l.place.is_some()) {
+                    held[lead.option] -= 1;
+                    if held[lead.option] == 0 {
+                        let option = &options[lead.option];
+                        places -= option.places;
+                        open -= option.open;
+                        ending -= usize::from(option.late);
+                    }
+                }
+                if let Some(before) = stack.last_mut() {
+                    before.past += done.own + done.past;
+                }
+            }
+            let Some(text) = text else {
+                break;
+            };
+            let first = k;
+            let mut own = 0;
+            while let Some(lead) = leads.get(k).filter(|l| l.text == text) {
+                own += lead.starts;
+                if let Some(place) = lead.place {
+                    // A place counts once in a text two of its own begin with:
+                    // the last on the stack at or before the other.
+                    if let Some(other) = last[place].replace(k) {
+                        if other >= first {
+                            own -= lead.starts;
+                        } else {
+                            let both = stack.partition_point(|o| o.leads.start <= other) - 1;
+                            stack[both].past -= lead.starts;
+                        }
+                    }
+                    if held[lead.option] == 0 {
+                        let option = &options[lead.option];
+                        places += option.places;
+                        open += option.open;
+                        ending += usize::from(option.late);
+                    }
+                    held[lead.option] += 1;
+                }
+                k += 1;
+            }
+            stack.push(Open {
+                text,
+                leads: first..k,
+                own,
+                past: 0,
+                places: places + if ending > 0 { late } else { 0 },
+                open,
+            });
+        }
+        let most_places = usize::try_from(most_places).expect("the walk stands somewhere");
+        (most_places, most_open)
+    }
+}
+
+/// `n` places as a term of a sum that takes some away.
+fn signed(n: usize) -> i64 {
+    i64::try_from(n).expect("a request's schemas are fewer")
+}
+
+/// Whether `part` is a fork with an empty option: an optional property's, or
+/// that of an object that requires none.
+fn passes(part: &Part) -> bool {
+    matches!(part, Part::Any(alts) if alts.iter().any(|a| writes_nothing(a)))
+}
+
+/// Whether the last of `parts` that writes anything is a fork with an empty
+/// option.
+fn passes_last(parts: &[Part]) -> bool {
+    parts
+        .iter()
+        .rev()
+        .find(|p| !writes_nothing(std::slice::from_ref(p)))
+        .is_some_and(passes)
+}
+
+/// Whether `parts` write no text: the option that leaves an optional property
+/// out.
+fn writes_nothing(parts: &[Part]) -> bool {
+    parts
+        .iter()
+        .all(|p| matches!(p, Part::Text(t) if t.is_empty()))
+}
+
+/// The characters a JSON number begins with.
+const NUMBER_STARTS: [&str; 11] = ["-", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
+/// Adds what fits of `text` to `lead`, [`LEAD_MAX`] bytes at most; whether all
+/// of it did.
+fn extend(lead: &mut String, text: &str) -> bool {
+    let mut end = text.len().min(LEAD_MAX - lead.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    lead.push_str(&text[..end]);
+    end == text.len()
+}
+
+/// `lead` and what fits of `text` after it ([`extend`]).
+fn extended(lead: &str, text: &str) -> String {
+    let mut lead = lead.to_owned();
+    extend(&mut lead, text);
+    lead
+}
+
+/// Refuses `parts` when a walk of their program could stand in more places at
+/// once than a token is allowed to cost ([`PLACES_MAX`], [`OPEN_MAX`]), before
+/// the program is built.
+pub(super) fn held(parts: &[Part]) -> Result<(), Refusal> {
+    let Width { places, open, .. } = Widths::default().of(parts);
+    if open > OPEN_MAX {
+        return Err(outside(format!(
+            "up to {open} free strings and numbers of the schema can be open at once, more than \
+             the {OPEN_MAX} this server follows: that many schemas of an anyOf begin alike"
+        )));
+    }
+    if places > PLACES_MAX {
+        return Err(outside(format!(
+            "up to {places} options of the schema can be open at once, more than the {PLACES_MAX} \
+             this server follows (an anyOf's schemas and an object's optional properties, \
+             {BRANCHES_MAX} of either at most, count together where one holds the other)"
+        )));
+    }
+    Ok(())
 }
 
 /// `parts` as a program of ids.
@@ -456,8 +1094,8 @@ pub(super) fn compile_in(parts: &[Part], env: &Env<'_>, reached: bool) -> Result
                 });
                 reach = true;
             }
-            Part::Run(parts) => {
-                steps.push(Step::Sub(Arc::new(compile_in(parts, env, reach)?)));
+            Part::Run(run) => {
+                steps.push(Step::Sub(env.run(run, reach)?));
                 reach = true;
             }
             Part::Any(_) | Part::List { .. } => {
@@ -531,11 +1169,11 @@ fn forced(text: &str, reached: bool, env: &Env<'_>) -> Result<Forced, Refusal> {
         {
             let rest = env.encode(&text[at..])?;
             no_stop(&rest, text, env)?;
-            rests.push((at, rest));
+            rests.push((at, Ids::of(rest, text, env.vocab)));
         }
     }
     Ok(Forced {
-        ids,
+        ids: Ids::of(ids, text, env.vocab),
         text: text.to_owned(),
         first_special,
         rests,
@@ -551,7 +1189,7 @@ fn rests_near(f: &mut Forced, points: &[usize], env: &Env<'_>) -> Result<(), Ref
         if f.rest(at).is_none() && points.iter().any(|&p| at + reach > p && at <= p + reach) {
             let rest = env.encode(&f.text[at..])?;
             no_stop(&rest, &f.text, env)?;
-            added.push((at, rest));
+            added.push((at, Ids::of(rest, &f.text, env.vocab)));
         }
     }
     f.rests.extend(added);
@@ -1491,14 +2129,86 @@ enum Ctx {
     Done,
 }
 
+/// The forced ids a head has still to take: a place in ids the heads that take
+/// them share, so a head is copied and goes on without reading them.
+#[derive(Clone, Debug, Default)]
+struct Left {
+    of: Ids,
+    /// How many of them are taken.
+    taken: usize,
+    /// The bytes those taken spell of the text's end ([`Ids::spelt`]).
+    read: usize,
+}
+
+impl Left {
+    /// All of `ids`.
+    fn new(ids: &Ids) -> Left {
+        Left {
+            of: ids.clone(),
+            ..Left::default()
+        }
+    }
+
+    /// `ids`, of no step's text.
+    fn plain(ids: &[u32]) -> Left {
+        Left {
+            of: Ids {
+                ids: ids.into(),
+                ..Ids::default()
+            },
+            ..Left::default()
+        }
+    }
+
+    fn ids(&self) -> &[u32] {
+        &self.of.ids[self.taken..]
+    }
+
+    fn len(&self) -> usize {
+        self.of.ids.len() - self.taken
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The next of them.
+    fn first(&self) -> Option<u32> {
+        self.of.ids.get(self.taken).copied()
+    }
+
+    /// Takes the next of them.
+    fn take(&mut self, vocab: &Vocab) {
+        if let Some(id) = self.first() {
+            if self.len() <= self.of.spelt {
+                self.read += vocab.piece(id).len();
+            }
+            self.taken += 1;
+        }
+    }
+
+    /// The byte of the text they start at, `None` where they do not spell its
+    /// end.
+    fn at(&self) -> Option<usize> {
+        (self.len() <= self.of.spelt).then_some(self.of.at + self.read)
+    }
+
+    fn same(&self, o: &Left) -> bool {
+        self.len() == o.len() && (Arc::ptr_eq(&self.of.ids, &o.of.ids) || self.ids() == o.ids())
+    }
+}
+
 /// One position in the program the ids taken so far lead to.
 #[derive(Clone, Debug)]
 struct Head {
     frames: Vec<Frame>,
     ctx: Ctx,
-    /// Forced ids not yet taken, the next one last.
-    forced: Vec<u32>,
+    forced: Left,
 }
+
+/// Where a head goes on past its string or number: the frames it has steps left
+/// in.
+type Spot = Vec<(*const Program, usize)>;
 
 impl Head {
     fn settled(&self) -> bool {
@@ -1507,7 +2217,7 @@ impl Head {
 
     /// The id this head alone allows and needs no row for.
     fn fixed(&self) -> Option<u32> {
-        if let Some(&id) = self.forced.last() {
+        if let Some(id) = self.forced.first() {
             return Some(id);
         }
         match &self.ctx {
@@ -1528,8 +2238,16 @@ impl Head {
         Head {
             frames: self.frames.clone(),
             ctx: Ctx::Idle,
-            forced: Vec::new(),
+            forced: Left::default(),
         }
+    }
+
+    fn spot(&self) -> Spot {
+        self.frames
+            .iter()
+            .filter(|f| f.at < f.prog.steps.len())
+            .map(|f| (Arc::as_ptr(&f.prog), f.at))
+            .collect()
     }
 
     /// The head's place inside its step, beside its frames: the context's
@@ -1546,15 +2264,29 @@ impl Head {
         }
     }
 
+    /// What two heads in the same place agree in, and few others do.
+    fn place(&self) -> Place {
+        let mut top = self.frames.iter().rev();
+        let mut frame = || top.next().map(|f| (Arc::as_ptr(&f.prog), f.at));
+        Place {
+            mark: self.mark(),
+            depth: self.frames.len(),
+            top: [frame(), frame()],
+            forced: (self.forced.len(), self.forced.first()),
+        }
+    }
+
     fn same(&self, o: &Head) -> bool {
+        #[cfg(test)]
+        COMPARED.with(|n| n.set(n.get() + 1));
         self.mark() == o.mark()
-            && self.forced == o.forced
             && self.frames.len() == o.frames.len()
             && self
                 .frames
                 .iter()
                 .zip(&o.frames)
                 .all(|(a, b)| a.at == b.at && Arc::ptr_eq(&a.prog, &b.prog))
+            && self.forced.same(&o.forced)
     }
 }
 
@@ -1575,11 +2307,92 @@ fn json_body(f: &FreeStep) -> &JsonStr {
     }
 }
 
-/// Adds `h` unless a head in the same place is there.
-fn push_new(out: &mut Vec<Head>, h: Head) {
-    if !out.iter().any(|o| o.same(&h)) {
-        out.push(h);
+/// The free JSON string `h` stands in: its body, the state it is in and the
+/// characters it has left. `None` for a head that stands anywhere else.
+fn json_at(h: &Head) -> Option<(&JsonStr, usize, usize)> {
+    let Ctx::Free {
+        prog,
+        step,
+        chars,
+        state,
+        ..
+    } = &h.ctx
+    else {
+        return None;
+    };
+    let f = free_of(prog, *step);
+    match &f.body {
+        Body::Json(body) if h.forced.is_empty() => Some((&**body, *state, f.room(*chars))),
+        _ => None,
     }
+}
+
+/// The part of a head's place it is found by ([`Heads`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Place {
+    mark: (u8, usize, usize, usize),
+    depth: usize,
+    /// The last two frames.
+    top: [Option<(*const Program, usize)>; 2],
+    /// How many ids it has to take, and the next.
+    forced: (usize, Option<u32>),
+}
+
+/// The heads a token leads to, in order, one a place.
+#[derive(Default)]
+struct Heads {
+    heads: Vec<Head>,
+    /// The heads by [`Head::place`], once there are [`Heads::FEW`].
+    by_place: HashMap<Place, Vec<usize>>,
+}
+
+impl Heads {
+    /// Up to this many heads, each new one is compared with all of them.
+    const FEW: usize = 8;
+
+    /// Adds `h` unless a head in the same place is there.
+    fn push(&mut self, h: Head) {
+        if self.heads.len() < Heads::FEW {
+            if !self.heads.iter().any(|o| o.same(&h)) {
+                self.heads.push(h);
+            }
+            return;
+        }
+        if self.by_place.is_empty() {
+            for (i, o) in self.heads.iter().enumerate() {
+                self.by_place.entry(o.place()).or_default().push(i);
+            }
+        }
+        let there = self.by_place.entry(h.place()).or_default();
+        if !there.iter().any(|&i| self.heads[i].same(&h)) {
+            there.push(self.heads.len());
+            self.heads.push(h);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.heads.is_empty()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static COMPARED: Cell<usize> = const { Cell::new(0) };
+    static ENTERED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Where a text goes on, and the ids that reach it, each with the byte of its own text it goes on from.
+type EndsAt = (Spot, Vec<(u32, usize)>);
+
+/// What one [`Walk::prime`] has read past the strings and numbers it ends, by
+/// where they go on: those that are open together end in a text of their own
+/// each, and then go on in the same places.
+#[derive(Default)]
+struct Past {
+    /// [`Walk::firsts`].
+    firsts: HashMap<Spot, [bool; 256]>,
+    /// [`Walk::takers`], by the ids too.
+    takers: HashMap<EndsAt, Arc<[u32]>>,
 }
 
 /// How many ids a walk picked from a row, by kind (the ids the program fixes
@@ -1665,9 +2478,9 @@ impl Walk {
                     frames: vec![Frame::of(&c.prog)],
                     ctx: Ctx::Idle,
                     forced: if close_think {
-                        c.close.iter().rev().copied().collect()
+                        Left::plain(&c.close)
                     } else {
-                        Vec::new()
+                        Left::default()
                     },
                 }],
             },
@@ -1710,11 +2523,11 @@ impl Walk {
     /// A watched walk whose call closed returns to free text.
     fn settle(&mut self) {
         if !self.heads.iter().all(Head::settled) {
-            let mut out = Vec::with_capacity(self.heads.len());
+            let mut out = Heads::default();
             for h in std::mem::take(&mut self.heads) {
                 self.settle_into(h, &mut out);
             }
-            self.heads = out;
+            self.heads = out.heads;
         }
         if !self.heads.iter().any(Head::done)
             && self.heads.iter().any(|h| {
@@ -1726,7 +2539,7 @@ impl Walk {
             self.heads.push(Head {
                 frames: Vec::new(),
                 ctx: Ctx::Done,
-                forced: Vec::new(),
+                forced: Left::default(),
             });
         }
         if self.waiting.is_some() && !self.heads.is_empty() && self.heads.iter().all(Head::done) {
@@ -1741,6 +2554,8 @@ impl Walk {
     /// close (past the step) and its next item (back to the step after it).
     /// `None` for any other step.
     fn enter(&self, h: &Head) -> Option<Vec<Head>> {
+        #[cfg(test)]
+        ENTERED.with(|n| n.set(n.get() + 1));
         let frame = h.frames.last()?;
         let into = |prog: &Arc<Program>, back: bool| {
             let mut k = h.clone();
@@ -1761,164 +2576,240 @@ impl Walk {
         })
     }
 
-    fn settle_into(&self, mut h: Head, out: &mut Vec<Head>) {
-        loop {
-            if h.settled() {
-                push_new(out, h);
-                return;
-            }
-            let Some(frame) = h.frames.last() else {
-                h.ctx = Ctx::Done;
-                push_new(out, h);
-                return;
-            };
-            if frame.at >= frame.prog.steps.len() {
-                h.frames.pop();
-                continue;
-            }
-            if let Some(next) = self.enter(&h) {
-                for k in next {
-                    self.settle_into(k, out);
+    /// The heads `h` leads to before the next token, into `out`. A run of
+    /// optional properties enters a fork from inside the fork before it, once a
+    /// property, so the heads still to settle are kept on the heap.
+    fn settle_into(&self, h: Head, out: &mut Heads) {
+        let mut open = Vec::new();
+        let mut next = Some(h);
+        'heads: while let Some(mut h) = next.take().or_else(|| open.pop()) {
+            loop {
+                if h.settled() {
+                    out.push(h);
+                    continue 'heads;
                 }
-                return;
-            }
-            let Some(frame) = h.frames.last_mut() else {
-                return;
-            };
-            let step = frame.at;
-            frame.at += 1;
-            let prog = Arc::clone(&frame.prog);
-            h.ctx = match &prog.steps[step] {
-                Step::Forced(f) => {
-                    h.forced = f.ids.iter().rev().copied().collect();
-                    Ctx::Idle
+                let Some(frame) = h.frames.last() else {
+                    h.ctx = Ctx::Done;
+                    out.push(h);
+                    continue 'heads;
+                };
+                if frame.at >= frame.prog.steps.len() {
+                    h.frames.pop();
+                    continue;
                 }
-                Step::Pick(_) => Ctx::Trie {
-                    prog,
-                    step,
-                    node: 0,
-                },
-                Step::Free(_) => Ctx::Free {
-                    prog,
-                    step,
-                    chars: 0,
-                    ends: None,
-                    state: 0,
-                    led: 0,
-                },
-                _ => Ctx::Num {
-                    prog,
-                    step,
-                    at: NumAt::Start,
-                    ends: None,
-                },
-            };
+                if let Some(into) = self.enter(&h) {
+                    open.extend(into.into_iter().rev());
+                    continue 'heads;
+                }
+                let Some(frame) = h.frames.last_mut() else {
+                    continue 'heads;
+                };
+                let step = frame.at;
+                frame.at += 1;
+                let prog = Arc::clone(&frame.prog);
+                h.ctx = match &prog.steps[step] {
+                    Step::Forced(f) => {
+                        h.forced = Left::new(&f.ids);
+                        Ctx::Idle
+                    }
+                    Step::Pick(_) => Ctx::Trie {
+                        prog,
+                        step,
+                        node: 0,
+                    },
+                    Step::Free(_) => Ctx::Free {
+                        prog,
+                        step,
+                        chars: 0,
+                        ends: None,
+                        state: 0,
+                        led: 0,
+                    },
+                    _ => Ctx::Num {
+                        prog,
+                        step,
+                        at: NumAt::Start,
+                        ends: None,
+                    },
+                };
+            }
         }
     }
 
     /// The heads `h` (past a string or a number, nothing forced) leads to once
     /// it takes `text`, into `out`: through forced texts, forks and rules,
     /// ending inside a forced text with the rest of it forced. The ending
-    /// `id` may reach a special token only when it is that token itself.
-    fn eat(&self, mut h: Head, mut text: &str, id: u32, out: &mut Vec<Head>) {
-        loop {
-            if text.is_empty() {
-                push_new(out, h);
-                return;
-            }
-            let Some(frame) = h.frames.last() else {
-                return;
-            };
-            if frame.at >= frame.prog.steps.len() {
-                h.frames.pop();
-                continue;
-            }
-            if let Some(next) = self.enter(&h) {
-                for k in next {
-                    self.eat(k, text, id, out);
+    /// `id` may reach a special token only when it is that token itself. The
+    /// heads still to go on are kept on the heap ([`Walk::settle_into`]).
+    fn eat(&self, h: Head, text: &str, id: u32, out: &mut Heads) {
+        let mut open = Vec::new();
+        let mut next = Some((h, text));
+        'heads: while let Some((mut h, mut text)) = next.take().or_else(|| open.pop()) {
+            loop {
+                if text.is_empty() {
+                    out.push(h);
+                    continue 'heads;
                 }
-                return;
-            }
-            let Some(frame) = h.frames.last_mut() else {
-                return;
-            };
-            let prog = Arc::clone(&frame.prog);
-            let Step::Forced(f) = &prog.steps[frame.at] else {
-                return;
-            };
-            if f.first_special
-                .is_some_and(|(at, tag)| at < text.len() && (at != 0 || id != tag))
-            {
-                return;
-            }
-            frame.at += 1;
-            if let Some(rest) = text.strip_prefix(f.text.as_str()) {
-                text = rest;
-            } else {
-                if f.text.starts_with(text)
-                    && let Some(rest) = f.rest(text.len())
-                {
-                    h.forced = rest.iter().rev().copied().collect();
-                    push_new(out, h);
+                let Some(frame) = h.frames.last() else {
+                    continue 'heads;
+                };
+                if frame.at >= frame.prog.steps.len() {
+                    h.frames.pop();
+                    continue;
                 }
-                return;
+                if let Some(into) = self.enter(&h) {
+                    open.extend(into.into_iter().rev().map(|k| (k, text)));
+                    continue 'heads;
+                }
+                let Some(frame) = h.frames.last_mut() else {
+                    continue 'heads;
+                };
+                let prog = Arc::clone(&frame.prog);
+                let Step::Forced(f) = &prog.steps[frame.at] else {
+                    continue 'heads;
+                };
+                if f.bars(text, id) {
+                    continue 'heads;
+                }
+                frame.at += 1;
+                if let Some(rest) = text.strip_prefix(f.text.as_str()) {
+                    text = rest;
+                } else {
+                    if f.text.starts_with(text)
+                        && let Some(rest) = f.rest(text.len())
+                    {
+                        h.forced = Left::new(rest);
+                        out.push(h);
+                    }
+                    continue 'heads;
+                }
             }
         }
     }
 
-    /// Marks the first byte of each forced text `h` (past a string or a
-    /// number) can go on with.
-    fn firsts(&self, mut h: Head, marks: &mut [bool; 256]) {
-        loop {
-            let Some(frame) = h.frames.last() else {
-                return;
-            };
-            if frame.at >= frame.prog.steps.len() {
-                h.frames.pop();
-                continue;
-            }
-            if let Some(next) = self.enter(&h) {
-                for k in next {
-                    self.firsts(k, marks);
+    /// Those of `ids`, each with the byte of its text the place after `h` goes
+    /// on from, whose text [`Walk::eat`] takes there, ascending: one walk of
+    /// the places for all of them, where `eat` takes one an id. After a forced
+    /// text only the ids that go on with a byte some next text begins with are
+    /// kept, so a run of forks reads few of them, and what the places after it
+    /// take of those is read once (`past`).
+    fn takers(&self, h: Head, ids: &[(u32, usize)], past: &mut Past) -> Arc<[u32]> {
+        let left = |&(id, at): &(u32, usize)| &self.vocab.piece(id)[at..];
+        let (on, spent): (Vec<_>, Vec<_>) = ids.iter().copied().partition(|p| !left(p).is_empty());
+        let mut found: Vec<u32> = spent.into_iter().map(|(id, _)| id).collect();
+        let mut open = if on.is_empty() { Vec::new() } else { vec![h] };
+        'heads: while let Some(mut h) = open.pop() {
+            loop {
+                let Some(frame) = h.frames.last() else {
+                    continue 'heads;
+                };
+                if frame.at >= frame.prog.steps.len() {
+                    h.frames.pop();
+                    continue;
                 }
-                return;
+                if let Some(into) = self.enter(&h) {
+                    open.extend(into);
+                    continue 'heads;
+                }
+                let Some(frame) = h.frames.last_mut() else {
+                    continue 'heads;
+                };
+                let prog = Arc::clone(&frame.prog);
+                let Step::Forced(f) = &prog.steps[frame.at] else {
+                    continue 'heads;
+                };
+                frame.at += 1;
+                let mut more = Vec::new();
+                for p in &on {
+                    let (text, id) = (left(p), p.0);
+                    if f.bars(text, id) {
+                        continue;
+                    }
+                    match text.strip_prefix(f.text.as_str()) {
+                        Some("") => found.push(id),
+                        Some(_) => more.push((id, p.1 + f.text.len())),
+                        None if f.text.starts_with(text) && f.rest(text.len()).is_some() => {
+                            found.push(id);
+                        }
+                        None => {}
+                    }
+                }
+                if !more.is_empty() {
+                    let marks = self.firsts(h.clone(), past);
+                    more.retain(|p| marks[usize::from(left(p).as_bytes()[0])]);
+                }
+                if !more.is_empty() {
+                    let key = (h.spot(), more);
+                    let read = match past.takers.get(&key) {
+                        Some(read) => Arc::clone(read),
+                        None => {
+                            let read = self.takers(h, &key.1, past);
+                            past.takers.insert(key, Arc::clone(&read));
+                            read
+                        }
+                    };
+                    found.extend(read.iter().copied());
+                }
+                continue 'heads;
             }
-            if let Step::Forced(f) = &frame.prog.steps[frame.at]
-                && let Some(&b) = f.text.as_bytes().first()
-            {
-                marks[usize::from(b)] = true;
-            }
-            return;
         }
+        found.sort_unstable();
+        found.dedup();
+        found.into()
+    }
+
+    /// The first byte of each forced text `h` (past a string or a number) can go
+    /// on with, read once a place (`past`).
+    fn firsts(&self, h: Head, past: &mut Past) -> [bool; 256] {
+        let spot = h.spot();
+        if let Some(marks) = past.firsts.get(&spot) {
+            return *marks;
+        }
+        let mut marks = [false; 256];
+        let mut open = vec![h];
+        'heads: while let Some(mut h) = open.pop() {
+            loop {
+                let Some(frame) = h.frames.last() else {
+                    continue 'heads;
+                };
+                if frame.at >= frame.prog.steps.len() {
+                    h.frames.pop();
+                    continue;
+                }
+                if let Some(into) = self.enter(&h) {
+                    open.extend(into);
+                    continue 'heads;
+                }
+                if let Step::Forced(f) = &frame.prog.steps[frame.at]
+                    && let Some(&b) = f.text.as_bytes().first()
+                {
+                    marks[usize::from(b)] = true;
+                }
+                continue 'heads;
+            }
+        }
+        past.firsts.insert(spot, marks);
+        marks
     }
 
     /// The ids that end a string or a number whose head is `h`, ascending:
     /// those whose text the text that can follow takes.
-    fn ends_of(&self, h: &Head) -> Arc<[u32]> {
+    fn ends_of(&self, h: &Head, past: &mut Past) -> Arc<[u32]> {
         let after = h.after();
-        let mut marks = [false; 256];
-        self.firsts(after.clone(), &mut marks);
-        let mut ids = Vec::new();
-        let mut out = Vec::new();
-        for b in (0..=u8::MAX).filter(|&b| marks[usize::from(b)]) {
-            for &id in self.vocab.starting_with(b) {
-                if self.stops().contains(&id) {
-                    continue;
-                }
-                out.clear();
-                self.eat(after.clone(), self.vocab.piece(id), id, &mut out);
-                if !out.is_empty() {
-                    ids.push(id);
-                }
-            }
-        }
-        ids.sort_unstable();
-        ids.into()
+        let marks = self.firsts(after.clone(), past);
+        let ids: Vec<(u32, usize)> = (0..=u8::MAX)
+            .filter(|&b| marks[usize::from(b)])
+            .flat_map(|b| self.vocab.starting_with(b))
+            .filter(|&id| !self.stops().contains(id))
+            .map(|&id| (id, 0))
+            .collect();
+        self.takers(after, &ids, past)
     }
 
     /// Reads the end ids of each string, and of each whole number, that a
     /// pick may end.
     fn prime(&mut self) {
+        let mut past = Past::default();
         for i in 0..self.heads.len() {
             let h = &self.heads[i];
             let wants = h.forced.is_empty()
@@ -1934,10 +2825,10 @@ impl Walk {
                 Ctx::Free {
                     prog, step, state, ..
                 } => match &free_of(prog, *step).body {
-                    Body::Raw { tags, .. } => self.raw_ends(h, tags, *state),
-                    Body::Json(_) => self.ends_of(h),
+                    Body::Raw { tags, .. } => self.raw_ends(h, tags, *state, &mut past),
+                    Body::Json(_) => self.ends_of(h, &mut past),
                 },
-                _ => self.ends_of(h),
+                _ => self.ends_of(h, &mut past),
             };
             if let Ctx::Free { ends, .. } | Ctx::Num { ends, .. } = &mut self.heads[i].ctx {
                 *ends = Some(read);
@@ -1947,29 +2838,15 @@ impl Walk {
 
     /// The ids that complete a raw value's close at `state` and whose text
     /// after the close the text after the value takes, ascending.
-    fn raw_ends(&self, h: &Head, tags: &RawTags, state: usize) -> Arc<[u32]> {
-        let after = h.after();
-        let mut out = Vec::new();
-        let mut ids: Vec<u32> = tags
-            .tokens(state, &self.vocab)
-            .1
-            .iter()
-            .filter(|&&(id, at)| {
-                out.clear();
-                self.eat(after.clone(), &self.vocab.piece(id)[at..], id, &mut out);
-                !out.is_empty()
-            })
-            .map(|&(id, _)| id)
-            .collect();
-        ids.sort_unstable();
-        ids.into()
+    fn raw_ends(&self, h: &Head, tags: &RawTags, state: usize, past: &mut Past) -> Arc<[u32]> {
+        self.takers(h.after(), &tags.tokens(state, &self.vocab).1, past)
     }
 
     /// The heads `h`, inside the raw value of `f`, leads to once it takes
     /// `text`, the text of `id` past the lead, into `out`: the value goes on,
     /// or it ends where `text` completes its close and the rest of `text` is
     /// the text after it's. Its characters must fit the value's limit.
-    fn raw_into(&self, mut h: Head, f: &FreeStep, text: &str, id: u32, out: &mut Vec<Head>) {
+    fn raw_into(&self, mut h: Head, f: &FreeStep, text: &str, id: u32, out: &mut Heads) {
         let Ctx::Free {
             prog,
             step,
@@ -1998,7 +2875,7 @@ impl Walk {
                         state: next,
                         led: lead.as_deref().map_or(0, str::len),
                     };
-                    push_new(out, h);
+                    out.push(h);
                 }
             }
             Run::Close(at) => {
@@ -2015,7 +2892,6 @@ impl Walk {
     /// a piece of the lead, or a token that writes the rest of it and goes
     /// on into the value.
     fn leading(&self, h: &Head, f: &FreeStep, rest: &str) -> Vec<u32> {
-        let mut out = Vec::new();
         self.vocab
             .starting_with(rest.as_bytes()[0])
             .iter()
@@ -2027,7 +2903,7 @@ impl Walk {
                 }
                 match piece.strip_prefix(rest) {
                     Some(text) => {
-                        out.clear();
+                        let mut out = Heads::default();
                         self.raw_into(h.clone(), f, text, id, &mut out);
                         !out.is_empty()
                     }
@@ -2037,9 +2913,33 @@ impl Walk {
             .collect()
     }
 
-    /// The ids `h` allows, of a row of `n`.
+    /// Whether a head before head `i` stands in a free JSON string that takes
+    /// every id head `i`'s string goes on with: the same body in the same state,
+    /// with as much room. The options of a fork that begin alike stand in such
+    /// strings together, and one read of the vocabulary serves them all.
+    fn covered(&self, i: usize) -> bool {
+        let Some((body, state, room)) = json_at(&self.heads[i]) else {
+            return false;
+        };
+        self.heads[..i]
+            .iter()
+            .filter_map(json_at)
+            .any(|(b, s, r)| std::ptr::eq(b, body) && s == state && r >= room)
+    }
+
+    /// The ids the heads allow, of a row of `n`, in the heads' order; those of a
+    /// [`Walk::covered`] string come once, from the head that covers it.
+    fn choices(&self, n: usize) -> impl Iterator<Item = u32> {
+        self.heads.iter().enumerate().flat_map(move |(i, h)| {
+            let n = if self.covered(i) { 0 } else { n };
+            self.allowed(h, n)
+        })
+    }
+
+    /// The ids `h` allows, of a row of `n`; with `n` 0 a free string gives only
+    /// the ids that end it.
     fn allowed<'a>(&'a self, h: &'a Head, n: usize) -> Box<dyn Iterator<Item = u32> + 'a> {
-        if let Some(&id) = h.forced.last() {
+        if let Some(id) = h.forced.first() {
             let joins: Vec<u32> = self
                 .joining(h)
                 .map(|(f, _, joins)| {
@@ -2097,7 +2997,7 @@ impl Walk {
                         // characters depend on the tag it leaves pending.
                         let fits = move |id: u32| {
                             f.max.is_none() || {
-                                let mut out = Vec::new();
+                                let mut out = Heads::default();
                                 self.raw_into(h.clone(), f, self.vocab.piece(id), id, &mut out);
                                 !out.is_empty()
                             }
@@ -2132,11 +3032,11 @@ impl Walk {
     }
 
     /// The heads `h` leads to once it takes `id`, into `out`.
-    fn take_into(&self, mut h: Head, id: u32, out: &mut Vec<Head>) {
-        if let Some(&f) = h.forced.last() {
+    fn take_into(&self, mut h: Head, id: u32, out: &mut Heads) {
+        if let Some(f) = h.forced.first() {
             if f == id {
-                h.forced.pop();
-                push_new(out, h);
+                h.forced.take(&self.vocab);
+                out.push(h);
                 return;
             }
             // A token that writes the forced id and goes on into the string.
@@ -2152,7 +3052,7 @@ impl Walk {
             {
                 frame.at += 1;
                 let prog = Arc::clone(&frame.prog);
-                h.forced.clear();
+                h.forced = Left::default();
                 h.ctx = Ctx::Free {
                     prog,
                     step: at,
@@ -2161,16 +3061,13 @@ impl Walk {
                     state,
                     led: 0,
                 };
-                push_new(out, h);
+                out.push(h);
                 return;
             }
             // A token that spells another prefix of the forced text.
-            let rest: Option<Vec<u32>> = self
-                .split_rest(&h, id)
-                .map(|rest| rest.iter().rev().copied().collect());
-            if let Some(rest) = rest {
+            if let Some(rest) = self.split_rest(&h, id) {
                 h.forced = rest;
-                push_new(out, h);
+                out.push(h);
             }
             return;
         }
@@ -2180,7 +3077,7 @@ impl Walk {
             Ctx::Done => {
                 if self.stops().contains(&id) {
                     h.ctx = Ctx::Done;
-                    push_new(out, h);
+                    out.push(h);
                 }
             }
             Ctx::Trie { prog, step, node } => {
@@ -2206,7 +3103,7 @@ impl Walk {
                         };
                     }
                 }
-                push_new(out, h);
+                out.push(h);
             }
             Ctx::Free {
                 prog,
@@ -2230,7 +3127,7 @@ impl Walk {
                                 state: to,
                                 led,
                             };
-                            push_new(out, h);
+                            out.push(h);
                         }
                     }
                     Body::Raw { tags, lead } => {
@@ -2239,8 +3136,8 @@ impl Walk {
                             && lead.as_deref().is_none_or(|l| led == l.len())
                         {
                             let mut k = h.after();
-                            k.forced = rest.iter().rev().copied().collect();
-                            push_new(out, k);
+                            k.forced = Left::plain(rest);
+                            out.push(k);
                             return;
                         }
                         if !self.vocab.is_text(id) {
@@ -2262,7 +3159,7 @@ impl Walk {
                                     state,
                                     led: led + piece.len(),
                                 };
-                                push_new(out, h);
+                                out.push(h);
                             }
                             return;
                         };
@@ -2297,7 +3194,7 @@ impl Walk {
                         at,
                         ends: e,
                     };
-                    push_new(out, h);
+                    out.push(h);
                 }
             }
             Ctx::Idle => {}
@@ -2326,7 +3223,7 @@ impl Walk {
     /// into the string ([`JsonStr::joins`]), when there are any. The pick
     /// there is the model's between the id and those tokens.
     fn joining<'h>(&self, h: &'h Head) -> Option<(&'h FreeStep, usize, Arc<[Join]>)> {
-        let [last] = h.forced[..] else {
+        let &[last] = h.forced.ids() else {
             return None;
         };
         let frame = h.frames.last()?;
@@ -2354,16 +3251,7 @@ impl Walk {
         let Step::Forced(f) = &frame.prog.steps[frame.at.checked_sub(1)?] else {
             return None;
         };
-        let text = f.text.as_bytes();
-        let mut at = text.len();
-        // The ids are held next one last: the first is the text's end.
-        for &id in &h.forced {
-            let piece = self.vocab.piece(id).as_bytes();
-            at = at.checked_sub(piece.len())?;
-            if !text[at..].starts_with(piece) {
-                return None;
-            }
-        }
+        let at = h.forced.at()?;
         f.text.is_char_boundary(at).then_some((f, at))
     }
 
@@ -2377,20 +3265,14 @@ impl Walk {
     /// a choice's mass to the options that spelling still reaches. `None`
     /// for a token that is no such prefix, writes part of a special token's
     /// text, or ends where the step holds no rest ([`Forced::rest`]).
-    fn split_rest<'h>(&self, h: &'h Head, id: u32) -> Option<&'h [u32]> {
+    fn split_rest(&self, h: &Head, id: u32) -> Option<Left> {
         let (f, at) = self.forced_text(h)?;
-        self.split_at(f, at, h.forced.last().copied(), id)
+        self.split_at(f, at, h.forced.first(), id)
     }
 
     /// [`Walk::split_rest`] for a head whose forced ids spell `f`'s text
     /// from byte `at` on, `next` the first of them.
-    fn split_at<'f>(
-        &self,
-        f: &'f Forced,
-        at: usize,
-        next: Option<u32>,
-        id: u32,
-    ) -> Option<&'f [u32]> {
+    fn split_at(&self, f: &Forced, at: usize, next: Option<u32>, id: u32) -> Option<Left> {
         if next == Some(id) || !self.vocab.is_text(id) {
             return None;
         }
@@ -2403,17 +3285,16 @@ impl Walk {
             return None;
         }
         if end == f.text.len() {
-            return Some(&[]);
+            return Some(Left::default());
         }
-        f.rest(end)
+        f.rest(end).map(Left::new)
     }
 
     /// Every id `h` takes as another spelling of its forced text
     /// ([`Walk::split_rest`]), ascending.
     fn splits(&self, h: &Head) -> Vec<u32> {
-        self.forced_text(h).map_or_else(Vec::new, |(f, at)| {
-            self.spellings(f, at, h.forced.last().copied())
-        })
+        self.forced_text(h)
+            .map_or_else(Vec::new, |(f, at)| self.spellings(f, at, h.forced.first()))
     }
 
     /// The ids [`Walk::split_at`] takes for a head standing at byte `at` of
@@ -2448,7 +3329,7 @@ impl Walk {
         self.heads
             .iter()
             .find(|h| self.joining(h).is_some())
-            .and_then(|h| h.forced.last().copied())
+            .and_then(|h| h.forced.first())
     }
 
     /// Whether the program is spent: nothing is left but the stop.
@@ -2506,7 +3387,7 @@ impl Walk {
         if self.stops().contains(&id) && !self.heads.iter().any(Head::done) {
             return Err(self.stuck("a stop id occurs before the program is spent"));
         }
-        let mut out = Vec::with_capacity(self.heads.len());
+        let mut out = Heads::default();
         for h in std::mem::take(&mut self.heads) {
             self.take_into(h, id, &mut out);
         }
@@ -2515,7 +3396,7 @@ impl Walk {
                 "the drawn id {id} is not one the program allows here"
             )));
         }
-        self.heads = out;
+        self.heads = out.heads;
         self.taken += 1;
         Ok(id)
     }
@@ -2586,7 +3467,7 @@ impl Walk {
         if rest.is_empty() {
             return Ok(());
         }
-        let mut out = Vec::new();
+        let mut out = Heads::default();
         for h in std::mem::take(&mut self.heads) {
             self.eat(h, &rest, u32::MAX, &mut out);
         }
@@ -2595,7 +3476,7 @@ impl Walk {
                 "the text {rest:?} after the call opener is not the call program's"
             )));
         }
-        self.heads = out;
+        self.heads = out.heads;
         Ok(())
     }
 
@@ -2604,7 +3485,7 @@ impl Walk {
         self.heads = vec![Head {
             frames: vec![Frame::of(&o.prog)],
             ctx: Ctx::Idle,
-            forced: Vec::new(),
+            forced: Left::default(),
         }];
         self.tail.clear();
     }
@@ -2646,7 +3527,7 @@ impl Walk {
     ) -> Result<u32, StepError> {
         let n = row.len();
         let [h] = self.heads.as_slice() else {
-            let id = draw.pick(row, self.heads.iter().flat_map(|h| self.allowed(h, n)));
+            let id = draw.pick(row, self.choices(n));
             let id =
                 id.ok_or_else(|| self.stuck("the row holds none of the ids the program allows"))?;
             if self
@@ -2884,17 +3765,17 @@ mod tests {
     }
 
     /// A deterministic stream of numbers (xorshift64), so a failing case replays.
-    struct Rng(u64);
+    pub(super) struct Rng(pub(super) u64);
 
     impl Rng {
-        fn below(&mut self, n: usize) -> usize {
+        pub(super) fn below(&mut self, n: usize) -> usize {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             usize::try_from(self.0 % u64::try_from(n).expect("a count")).expect("below n")
         }
 
-        fn text(&mut self, from: &[&str], pieces: usize) -> String {
+        pub(super) fn text(&mut self, from: &[&str], pieces: usize) -> String {
             (0..pieces).map(|_| from[self.below(from.len())]).collect()
         }
     }
@@ -3261,14 +4142,13 @@ mod tests {
         let c = Constraint::new(prog, Vec::new(), Vec::new(), vocab);
         let mut walk = Walk::new(&c, false);
         walk.settle();
-        let forced = walk.heads[0].forced.as_ptr();
+        let forced = Arc::clone(&walk.heads[0].forced.of.ids);
         let frames = walk.heads[0].frames.as_ptr();
         walk.choose(&[]).unwrap();
         assert_eq!(walk.heads[0].forced.len(), 16383);
-        assert_eq!(
-            walk.heads[0].forced.as_ptr(),
-            forced,
-            "move the remaining ids"
+        assert!(
+            Arc::ptr_eq(&walk.heads[0].forced.of.ids, &forced),
+            "share the remaining ids"
         );
         assert_eq!(walk.heads[0].frames.as_ptr(), frames, "move the frames");
     }
@@ -3309,3 +4189,5 @@ mod tests {
 
 #[cfg(test)]
 mod follow_ups;
+#[cfg(test)]
+mod widths;

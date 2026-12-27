@@ -1,0 +1,12 @@
+--- a/crates/serve/src/constrain/schema.rs
++++ b/crates/serve/src/constrain/schema.rs
+@@ -518,9 +518,6 @@
+                      schema is not supported by this server"
+                 ),
+             ));
+-        }
+-        if self.open.len() == DEPTH_MAX {
+-            return Err(self.too_deep(&format!("more than {DEPTH_MAX} $refs lead to one schema")));
+         }
+         self.open.push(target);
+         let out = self.node(target, path, depth);

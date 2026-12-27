@@ -1,0 +1,12 @@
+--- a/crates/serve/src/qwenxml.rs
++++ b/crates/serve/src/qwenxml.rs
+@@ -340,9 +340,6 @@
+         seen: &mut HashSet<&'v str>,
+         depth: usize,
+     ) -> Result<bool, StringUnread> {
+-        if depth > DEPTH_MAX {
+-            return Err(StringUnread::Deep);
+-        }
+         self.charge(1)?;
+         let Some(s) = schema.as_object() else {
+             return Ok(false);

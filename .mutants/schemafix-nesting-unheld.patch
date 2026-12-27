@@ -1,0 +1,13 @@
+--- a/crates/serve/src/constrain/schema.rs
++++ b/crates/serve/src/constrain/schema.rs
+@@ -442,9 +442,7 @@
+             self.charge(path, node.to_string().len())?;
+             return Ok(node.clone());
+         };
+-        if depth + 1 >= DEPTH_MAX {
+-            return Err(self.too_deep("the JSON parser reads 127 levels of arrays and objects"));
+-        }
++        let _ = depth;
+         if let Some(r) = o.get("$ref") {
+             return self.reference(o, r, path, depth);
+         }

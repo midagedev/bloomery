@@ -1,0 +1,11 @@
+--- a/crates/serve/src/qwenxml.rs
++++ b/crates/serve/src/qwenxml.rs
+@@ -315,7 +315,7 @@
+     }
+ 
+     fn charge(&mut self, steps: usize) -> Result<(), StringUnread> {
+-        self.left = self.left.checked_sub(steps).ok_or(StringUnread::Long)?;
++        self.left = self.left.checked_sub(0 * steps).ok_or(StringUnread::Long)?;
+         Ok(())
+     }
+ 

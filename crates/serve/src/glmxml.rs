@@ -53,6 +53,7 @@
 //! decision is independent of how the text and special-token offsets were cut into pieces.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -63,6 +64,7 @@ use crate::constrain::{
 };
 use crate::dsml::{Scanned, ToolCall};
 use crate::engine::Tokenizer;
+use crate::qwenxml::{READ_BEFORE, StringReads};
 use crate::reasoning::{Marked, SpecialTags, partial_suffix};
 
 /// How a template spells the key/value markup.
@@ -392,9 +394,16 @@ impl ArgTypes {
     /// `parameters.properties.<key>.type`, and a `$ref` that resolves to a
     /// string as text. Anything else in the list is left out, and its
     /// arguments fall to the JSON-else-text rule.
+    ///
+    /// # Panics
+    ///
+    /// When the schema of a `$ref` does not say within the server's bounds
+    /// whether its value is a string. A request with such a tool is refused
+    /// by name before its scan is built.
     #[must_use]
     pub fn of_tools(tools: Option<&Value>) -> ArgTypes {
         let mut kinds: HashMap<String, HashMap<String, Kind>> = HashMap::new();
+        let mut reads = StringReads::new();
         for tool in tools.and_then(Value::as_array).into_iter().flatten() {
             let f = tool.get("function").unwrap_or(tool);
             let Some(name) = f.get("name").and_then(Value::as_str) else {
@@ -405,7 +414,7 @@ impl ArgTypes {
             let args = kinds.entry(name.to_owned()).or_default();
             for (key, schema) in props.into_iter().flatten() {
                 let kind = if schema.get("$ref").is_some()
-                    && crate::qwenxml::resolves_to_string(schema, root, &mut Vec::new())
+                    && reads.is_string(schema, root).expect(READ_BEFORE)
                 {
                     Some(Kind::String)
                 } else {
@@ -995,13 +1004,15 @@ pub(crate) fn call_parts(
             Ok(parts)
         })?,
         CallMode::Watched => {
-            let again = Part::Rep {
+            // Held once: it holds every function, and every function's
+            // alternative repeats it.
+            let again: Arc<[Part]> = Arc::from([Part::Rep {
                 close: vec![close],
                 more: call(funs, m.call_open, name, one)?,
-            };
+            }]);
             call(funs, m.call_open, name, |f| {
                 let mut parts = one(f)?;
-                parts.push(again.clone());
+                parts.push(Part::Run(Arc::clone(&again)));
                 Ok(parts)
             })?
         }

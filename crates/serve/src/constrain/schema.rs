@@ -19,6 +19,8 @@
 //!   `$ref` met again inside the schema it points to is a refusal.
 //! - `enum` of strings, of integers or of booleans (one kind), and `const` of
 //!   one of those.
+//! - How deep a schema goes and how many options, properties and schemas one of
+//!   its keywords holds is bounded ([`super::limits`]).
 //! - Any other keyword (`oneOf`, `allOf`, `pattern`, `minLength`, `minItems`,
 //!   `minimum`, `format`, ...) is a refusal naming it and its path.
 //!
@@ -46,11 +48,13 @@
 //! reads; its parameters are read as one object by [`value`].
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
 use super::Refusal;
+use super::limits::{BRANCHES_MAX, DEPTH_MAX, ENUM_MAX};
 use super::program::{self, Alt, Constraint, Env, Opener, Part, Style};
 use super::raw::Ends;
 use super::vocab::Vocab;
@@ -135,7 +139,7 @@ fn json_inner(s: &str) -> String {
 }
 
 /// A scalar a choice or a constant can take.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Scalar {
     Str(String),
     Int(i128),
@@ -356,6 +360,15 @@ fn any_of(alts: &Value, style: Style, path: &str) -> Result<Vec<Part>, Refusal> 
         .as_array()
         .filter(|a| !a.is_empty())
         .expect("valid::schema passed an anyOf that is a non-empty array");
+    if list.len() > BRANCHES_MAX {
+        return Err(outside(
+            &here,
+            format!(
+                "an anyOf of {} schemas is more than the {BRANCHES_MAX} this server serves in one",
+                list.len()
+            ),
+        ));
+    }
     if matches!(style, Style::Raw(_)) && list.iter().any(is_text) {
         return Err(outside(
             &here,
@@ -375,43 +388,109 @@ fn any_of(alts: &Value, style: Style, path: &str) -> Result<Vec<Part>, Refusal> 
     })
 }
 
-/// `node` with every `$ref` in it replaced by the schema it points to in
-/// `root`, and the definitions dropped. A `$ref` met again inside the schema
-/// it points to is a refusal (a recursive schema is not served), and so is a
-/// schema that writes out to more than [`MAX_SCHEMAS`] schemas or past the
-/// `bytes` left: each schema's path, key and value is charged before it is
-/// copied.
-fn inline_refs(
-    root: &Value,
-    node: &Value,
-    path: &str,
-    seen: &mut Vec<String>,
-    left: &mut usize,
-    bytes: &mut usize,
-) -> Result<Value, Refusal> {
-    *left = left.checked_sub(1).ok_or_else(|| {
-        outside(
-            path,
-            format!(
-                "the schema holds more than {MAX_SCHEMAS} schemas once its $refs are written out"
-            ),
-        )
-    })?;
-    let charge = |bytes: &mut usize, n: usize| -> Result<(), Refusal> {
-        *bytes = bytes.checked_sub(n).ok_or_else(|| {
+/// A schema being written out ([`written_out`]).
+struct Inliner<'a, 'b> {
+    root: &'a Value,
+    /// The path of the schema's root, which a refusal of its depth names.
+    at: &'b str,
+    /// The schemas the `$ref`s open on the way to this node point to,
+    /// outermost first.
+    open: Vec<&'a Value>,
+    /// The schemas left of [`MAX_SCHEMAS`].
+    left: usize,
+    /// The bytes left of the request's.
+    bytes: &'b mut usize,
+}
+
+impl<'a> Inliner<'a, '_> {
+    fn charge(&mut self, path: &str, n: usize) -> Result<(), Refusal> {
+        *self.bytes = self.bytes.checked_sub(n).ok_or_else(|| {
             outside(
                 path,
                 format!("the schema passes {MAX_BODY} bytes once its $refs are written out"),
             )
         })?;
         Ok(())
-    };
-    charge(bytes, path.len())?;
-    let Some(o) = node.as_object() else {
-        charge(bytes, node.to_string().len())?;
-        return Ok(node.clone());
-    };
-    if let Some(r) = o.get("$ref") {
+    }
+
+    fn too_deep(&self, why: &str) -> Refusal {
+        outside(
+            self.at,
+            format!("the schema is too deeply nested once its $refs are written out ({why})"),
+        )
+    }
+
+    /// `node` with every `$ref` in it replaced by the schema it points to, and
+    /// the definitions dropped; `depth` is the arrays and objects around it in
+    /// the text written so far. A `$ref` met again inside the schema it points
+    /// to is a refusal (a recursive schema is not served), and so is a schema
+    /// that writes out to more than [`MAX_SCHEMAS`] schemas, past the bytes
+    /// left (each schema's path, key and value is charged before it is
+    /// copied), or deeper than [`DEPTH_MAX`] allows, which is held before the
+    /// walk goes down.
+    fn node(&mut self, node: &'a Value, path: &str, depth: usize) -> Result<Value, Refusal> {
+        self.left = self.left.checked_sub(1).ok_or_else(|| {
+            outside(
+                path,
+                format!(
+                    "the schema holds more than {MAX_SCHEMAS} schemas once its $refs are written out"
+                ),
+            )
+        })?;
+        self.charge(path, path.len())?;
+        let Some(o) = node.as_object() else {
+            self.charge(path, node.to_string().len())?;
+            return Ok(node.clone());
+        };
+        if depth + 1 >= DEPTH_MAX {
+            return Err(self.too_deep("the JSON parser reads 127 levels of arrays and objects"));
+        }
+        if let Some(r) = o.get("$ref") {
+            return self.reference(o, r, path, depth);
+        }
+        let mut out = Map::new();
+        for (k, v) in o {
+            if DEFS.contains(&k.as_str()) {
+                continue;
+            }
+            self.charge(path, k.len())?;
+            let v = match (k.as_str(), v) {
+                ("properties", Value::Object(p)) => {
+                    let mut props = Map::new();
+                    for (name, s) in p {
+                        self.charge(path, name.len())?;
+                        let here = format!("{path}.properties.{name}");
+                        let s = self.node(s, &here, depth + 2)?;
+                        props.insert(name.clone(), s);
+                    }
+                    Value::Object(props)
+                }
+                ("items", s) => self.node(s, &format!("{path}.items"), depth + 1)?,
+                ("anyOf", Value::Array(a)) => {
+                    let mut alts = Vec::with_capacity(a.len());
+                    for (i, s) in a.iter().enumerate() {
+                        alts.push(self.node(s, &format!("{path}.anyOf[{i}]"), depth + 2)?);
+                    }
+                    Value::Array(alts)
+                }
+                _ => {
+                    self.charge(path, v.to_string().len())?;
+                    v.clone()
+                }
+            };
+            out.insert(k.clone(), v);
+        }
+        Ok(Value::Object(out))
+    }
+
+    /// The schema the `$ref` `r` of the node `o` points to, written out.
+    fn reference(
+        &mut self,
+        o: &Map<String, Value>,
+        r: &Value,
+        path: &str,
+        depth: usize,
+    ) -> Result<Value, Refusal> {
         let r = r
             .as_str()
             .expect("valid::schema passed a $ref that is a string");
@@ -424,11 +503,14 @@ fn inline_refs(
                 format!("the keyword \"{k}\" beside $ref is not supported by this server"),
             ));
         }
+        // Following a pointer reads the whole of it, each time it is met.
+        self.charge(path, r.len())?;
         // A JSON pointer that names nothing here is a dangling reference,
         // which `valid` refused; an anchor or another document's URL is one
         // the compiler does not resolve.
-        let target = valid::target(root, r).ok_or_else(|| outside(path, valid::no_target(r)))?;
-        if seen.iter().any(|s| s == r) {
+        let target =
+            valid::target(self.root, r).ok_or_else(|| outside(path, valid::no_target(r)))?;
+        if self.open.iter().any(|t| std::ptr::eq(*t, target)) {
             return Err(outside(
                 path,
                 format!(
@@ -437,62 +519,32 @@ fn inline_refs(
                 ),
             ));
         }
-        seen.push(r.to_owned());
-        let out = inline_refs(root, target, path, seen, left, bytes);
-        seen.pop();
-        return out;
-    }
-    let mut out = Map::new();
-    for (k, v) in o {
-        if DEFS.contains(&k.as_str()) {
-            continue;
+        if self.open.len() == DEPTH_MAX {
+            return Err(self.too_deep(&format!("more than {DEPTH_MAX} $refs lead to one schema")));
         }
-        charge(bytes, k.len())?;
-        let v = match (k.as_str(), v) {
-            ("properties", Value::Object(p)) => Value::Object(
-                p.iter()
-                    .map(|(name, s)| {
-                        charge(bytes, name.len())?;
-                        let here = format!("{path}.properties.{name}");
-                        Ok((
-                            name.clone(),
-                            inline_refs(root, s, &here, seen, left, bytes)?,
-                        ))
-                    })
-                    .collect::<Result<_, Refusal>>()?,
-            ),
-            ("items", s) => inline_refs(root, s, &format!("{path}.items"), seen, left, bytes)?,
-            ("anyOf", Value::Array(a)) => Value::Array(
-                a.iter()
-                    .enumerate()
-                    .map(|(i, s)| {
-                        inline_refs(root, s, &format!("{path}.anyOf[{i}]"), seen, left, bytes)
-                    })
-                    .collect::<Result<_, Refusal>>()?,
-            ),
-            _ => {
-                charge(bytes, v.to_string().len())?;
-                v.clone()
-            }
-        };
-        out.insert(k.clone(), v);
+        self.open.push(target);
+        let out = self.node(target, path, depth);
+        self.open.pop();
+        out
     }
-    Ok(Value::Object(out))
 }
 
-/// `schema` with its `$ref`s written out ([`inline_refs`]) within the
+/// `schema` with its `$ref`s written out ([`Inliner::node`]) within the
 /// request's `bytes` left of [`MAX_BODY`], refused when the JSON parser that
 /// read the request could not read it back: a value nests no deeper than its
-/// schema, so a call the program writes parses again.
+/// schema, so a call the program writes parses again. The walk holds the
+/// nesting of the schemas themselves; the parse holds what an annotation or an
+/// `enum` nests below one too.
 fn written_out(schema: &Value, path: &str, bytes: &mut usize) -> Result<Value, Refusal> {
-    let mut left = MAX_SCHEMAS;
-    let out = inline_refs(schema, schema, path, &mut Vec::new(), &mut left, bytes)?;
-    serde_json::from_str(&out.to_string()).map_err(|e| {
-        outside(
-            path,
-            format!("the schema is too deeply nested once its $refs are written out ({e})"),
-        )
-    })
+    let mut inliner = Inliner {
+        root: schema,
+        at: path,
+        open: Vec::new(),
+        left: MAX_SCHEMAS,
+        bytes,
+    };
+    let out = inliner.node(schema, path, 0)?;
+    serde_json::from_str(&out.to_string()).map_err(|e| inliner.too_deep(&e.to_string()))
 }
 
 /// Refuses a string literal (`const` or `enum`) with a `<` where the value is
@@ -550,6 +602,15 @@ fn enumeration(
         .as_array()
         .filter(|a| !a.is_empty())
         .expect("valid::schema passed an enum that is a non-empty array");
+    if items.len() > ENUM_MAX {
+        return Err(outside(
+            &here,
+            format!(
+                "an enum of {} options is more than the {ENUM_MAX} this server serves in one",
+                items.len()
+            ),
+        ));
+    }
     let values: Vec<Scalar> = items
         .iter()
         .map(|v| Scalar::of(v, &here))
@@ -565,8 +626,9 @@ fn enumeration(
         ));
     }
     agree(ty, kind, path)?;
-    for (i, v) in values.iter().enumerate() {
-        if values[..i].contains(v) {
+    let mut listed = HashSet::with_capacity(values.len());
+    for v in &values {
+        if !listed.insert(v) {
             return Err(outside(
                 &here,
                 format!("{:?} is listed twice", v.body(style)),
@@ -612,7 +674,7 @@ fn object(o: &Map<String, Value>, inner: Style, path: &str) -> Result<Vec<Part>,
         Some(Value::Object(p)) => Some(p),
         Some(v) => unreachable!("valid::schema passed {path}'s properties {v}"),
     };
-    let required: Vec<&str> = match o.get("required") {
+    let names: Vec<&str> = match o.get("required") {
         None | Some(Value::Null) => Vec::new(),
         // `valid` held the names to strings.
         Some(Value::Array(names)) => names
@@ -626,13 +688,26 @@ fn object(o: &Map<String, Value>, inner: Style, path: &str) -> Result<Vec<Part>,
     };
     // A required name another keyword supplies (`additionalProperties`,
     // `allOf`, …) is valid, and has no schema here to write it by.
-    for name in &required {
+    for name in &names {
         if !props.is_some_and(|p| p.contains_key(*name)) {
             return Err(outside(
                 path,
                 format!("required property {name:?} has no schema in properties"),
             ));
         }
+    }
+    let required: HashSet<&str> = names.into_iter().collect();
+    // An object that requires none of its properties is held to fewer
+    // ([`any_start`]).
+    let optional = props.map_or(0, Map::len) - required.len();
+    if optional > BRANCHES_MAX && !required.is_empty() {
+        return Err(outside(
+            path,
+            format!(
+                "an object of {optional} optional properties is more than the {BRANCHES_MAX} \
+                 this server serves in one"
+            ),
+        ));
     }
     let args: Vec<Arg<'_>> = props
         .into_iter()
@@ -641,7 +716,7 @@ fn object(o: &Map<String, Value>, inner: Style, path: &str) -> Result<Vec<Part>,
             key,
             schema: Cow::Borrowed(schema),
             path: format!("{path}.properties.{key}"),
-            required: required.contains(&key.as_str()),
+            required: required.contains(key.as_str()),
         })
         .collect();
     object_of(&args, inner)
@@ -760,13 +835,8 @@ pub(crate) fn any_start(
     let n = args.len();
     let forks = n.saturating_mul(n.saturating_add(1)) / 2;
     if forks > MAX_SCHEMAS {
-        let at = args.first().map_or("", |a| {
-            a.path
-                .strip_suffix(&format!(".properties.{}", a.key))
-                .unwrap_or(&a.path)
-        });
         return Err(outside(
-            at,
+            args.first().map_or("", |a| a.object()),
             format!(
                 "{n} optional properties and none required: any may come first, which takes \
                  {forks} alternatives, more than the {MAX_SCHEMAS} schemas a request may write"
@@ -796,6 +866,16 @@ pub(crate) struct Arg<'a> {
     pub schema: Cow<'a, Value>,
     pub path: String,
     pub required: bool,
+}
+
+impl Arg<'_> {
+    /// The path of the object it is a property of.
+    fn object(&self) -> &str {
+        self.path
+            .strip_suffix(self.key)
+            .and_then(|p| p.strip_suffix(".properties."))
+            .unwrap_or(&self.path)
+    }
 }
 
 /// A tool the request names.
@@ -907,7 +987,19 @@ fn plain_name(what: &str, name: &str, path: &str) -> Result<(), Refusal> {
 /// compiled, so an invalid one is refused whatever the tools before it are,
 /// and what this refuses is outside the subset.
 fn funs<'a>(tools: &'a Value) -> Result<Vec<Fun<'a>>, Refusal> {
-    let mut out: Vec<Fun<'a>> = Vec::new();
+    let listed = valid::tools(tools)?;
+    if listed.len() > BRANCHES_MAX {
+        return Err(outside(
+            "tools",
+            format!(
+                "{} tools are more than the {BRANCHES_MAX} a call this server constrains may \
+                 choose among",
+                listed.len()
+            ),
+        ));
+    }
+    let mut out: Vec<Fun<'a>> = Vec::with_capacity(listed.len());
+    let mut names: HashSet<&str> = HashSet::with_capacity(listed.len());
     // One budget for every tool's written-out parameters.
     let mut bytes = MAX_BODY;
     for valid::Tool {
@@ -915,10 +1007,10 @@ fn funs<'a>(tools: &'a Value) -> Result<Vec<Fun<'a>>, Refusal> {
         path,
         here,
         parameters,
-    } in valid::tools(tools)?
+    } in listed
     {
         plain_name("the tool name", name, &path)?;
-        if out.iter().any(|g| g.name == name) {
+        if !names.insert(name) {
             return Err(outside(&path, format!("the tool {name} is listed twice")));
         }
         let args = match parameters {
@@ -955,7 +1047,7 @@ fn funs<'a>(tools: &'a Value) -> Result<Vec<Fun<'a>>, Refusal> {
                     _ => Map::new(),
                 };
                 // `written_out` keeps every property, in order.
-                let required: Vec<&str> = p
+                let required: HashSet<&str> = p
                     .get("required")
                     .and_then(Value::as_array)
                     .into_iter()
@@ -973,7 +1065,7 @@ fn funs<'a>(tools: &'a Value) -> Result<Vec<Fun<'a>>, Refusal> {
                             key,
                             schema: Cow::Owned(schema),
                             path: format!("{here}.properties.{key}"),
-                            required: required.contains(&key.as_str()),
+                            required: required.contains(key.as_str()),
                         })
                     })
                     .collect::<Result<_, Refusal>>()?
@@ -1028,12 +1120,21 @@ fn tool_choice(o: &Map<String, Value>) -> Result<Option<Forces<'_>>, Refusal> {
     }
 }
 
-/// The parts of a forced tool call, written in the chat format's markup.
-fn tool_parts(
+/// `parts` as a program, no wider than a walk may be.
+fn built(parts: &[Part], env: &Env<'_>) -> Result<program::Program, Refusal> {
+    program::held(parts)?;
+    program::compile(parts, env)
+}
+
+/// The program of a forced tool call, written in the chat format's markup. A
+/// refusal of it names the parameters of the tool whose own call is refused, the
+/// first such, or the tools where only all of them together are.
+fn tool_program(
     o: &Map<String, Value>,
     forces: &Forces<'_>,
-    format: ToolFormat,
-) -> Result<Vec<Part>, Refusal> {
+    ask: &Ask<'_>,
+    env: &Env<'_>,
+) -> Result<program::Program, Refusal> {
     let tools = o
         .get("tools")
         .filter(|v| !v.is_null())
@@ -1048,7 +1149,31 @@ fn tool_parts(
             ));
         }
     }
-    Ok(format.call_parts(&funs, CallMode::Forced)?.parts)
+    let parts = ask.format.call_parts(&funs, CallMode::Forced)?.parts;
+    built(&parts, env).map_err(|r| {
+        // Each tool's own call is built once more, up to the bytes one request
+        // may compile.
+        let mut left = program::COMPILE_BYTES;
+        let refused = funs.iter().find(|&f| {
+            if left == 0 {
+                return false;
+            }
+            let env = Env::new(ask.tok, ask.vocab);
+            let alone = ask
+                .format
+                .call_parts(std::slice::from_ref(f), CallMode::Forced)
+                .and_then(|call| built(&call.parts, &env));
+            left = left.saturating_sub(env.tokenised());
+            alone.is_err()
+        });
+        let field = refused
+            .and_then(|f| f.args.first())
+            .map_or("tools", |a| a.object());
+        Refusal {
+            field: Some(field.to_owned()),
+            ..r
+        }
+    })
 }
 
 /// What `response_format` asks the reply to be.
@@ -1147,7 +1272,7 @@ fn watch(
             part => part,
         })
         .collect();
-    let prog = match program::compile_in(&parts, env, true) {
+    let prog = match program::held(&parts).and_then(|()| program::compile_in(&parts, env, true)) {
         Ok(prog) => prog,
         Err(r) => return unwatched(r),
     };
@@ -1251,7 +1376,7 @@ pub(crate) fn request(
             valid::schema(s, None, path)?;
             let mut bytes = MAX_BODY;
             let parts = value(&written_out(s, path, &mut bytes)?, style, path)?;
-            let prog = program::compile(&parts, &env).map_err(|r| Refusal {
+            let prog = built(&parts, &env).map_err(|r| Refusal {
                 field: Some(path.to_owned()),
                 ..r
             })?;
@@ -1261,13 +1386,7 @@ pub(crate) fn request(
             field: Some("response_format".to_owned()),
             ..r
         })?,
-        (Reply::Text, Some(f)) => (
-            program::compile(&tool_parts(o, f, ask.format)?, &env).map_err(|r| Refusal {
-                field: Some("tools".to_owned()),
-                ..r
-            })?,
-            Vec::new(),
-        ),
+        (Reply::Text, Some(f)) => (tool_program(o, f, ask, &env)?, Vec::new()),
     };
     let c = Constraint::new(
         prog,

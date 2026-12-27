@@ -21,6 +21,8 @@
 //!   tokens, and inside markup none of the format's tags.
 //! - [`vocab`]: the vocabulary read once at bind, which the JSON string bodies
 //!   and the raw values' automata are read over.
+//! - [`limits`]: how deep, how long and how wide one request's schemas may make
+//!   any of this.
 //!
 //! The tool-call text comes from the chat format's own module (`hermes`,
 //! `qwenxml`, `glmxml`, `dsml`): each has an inverse of its parser, a
@@ -51,11 +53,13 @@
 //! the step arm from the same rows: nothing is taken back.
 
 mod jsonstr;
+mod limits;
 mod program;
 mod raw;
 mod schema;
 mod vocab;
 
+pub(crate) use limits::{DEPTH_MAX, READ_STEPS_MAX, REREAD_MAX};
 #[cfg(test)]
 pub(crate) use program::Kid;
 pub(crate) use program::{

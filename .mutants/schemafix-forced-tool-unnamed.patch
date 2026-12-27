@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/schema.rs
++++ b/crates/serve/src/constrain/schema.rs
+@@ -1168,7 +1168,7 @@
+         });
+         let field = refused
+             .and_then(|f| f.args.first())
+-            .map_or("tools", |a| a.object());
++            .map_or("tools", |_| "tools");
+         Refusal {
+             field: Some(field.to_owned()),
+             ..r

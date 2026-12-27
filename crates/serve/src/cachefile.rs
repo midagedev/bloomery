@@ -2022,36 +2022,74 @@ fn check_entries(m: &Manifest) -> Result<(), CacheError> {
 }
 
 /// The parent links of the file end: a child names its parent by name and digest, the entry of the file that has
-/// both (a parent the file does not hold is no link here), and no entry is its own ancestor. Each chain is walked
-/// at most as many steps as the file has entries, so a loop is found, never followed.
+/// both (a parent the file does not hold is no link here), and no entry is its own ancestor: the refusal names the
+/// first entry of the file that is ([`first_on_a_loop`]).
 fn check_parents(m: &Manifest) -> Result<(), CacheError> {
-    let at: HashMap<String, usize> = m
+    let named: HashMap<String, usize> = m
         .entries
         .iter()
         .enumerate()
         .filter_map(|(i, e)| Some((slotfile::cache_name_key(e.name.as_deref()?), i)))
         .collect();
-    let parent_of = |i: usize| -> Option<usize> {
-        let p = m.entries[i].parent.as_ref()?;
-        at.get(&slotfile::cache_name_key(&p.name))
-            .copied()
-            .filter(|&j| m.entries[j].digest == p.digest)
+    let parents: Vec<Option<usize>> = m
+        .entries
+        .iter()
+        .map(|e| {
+            let p = e.parent.as_ref()?;
+            named
+                .get(&slotfile::cache_name_key(&p.name))
+                .copied()
+                .filter(|&j| m.entries[j].digest == p.digest)
+        })
+        .collect();
+    match first_on_a_loop(&parents) {
+        None => Ok(()),
+        Some(i) => Err(CacheError::ParentCycle {
+            name: cut(m.entries[i].name.as_deref().unwrap_or_default()),
+        }),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The links [`first_on_a_loop`] has followed on this thread.
+    static LINKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The lowest index that comes back to itself by the links of `parents`. A walk stops at an entry an earlier walk
+/// passed, and one that stops at an entry it passed itself has found a loop, so a link is followed at most twice:
+/// by the walk that reaches it, and once around the loop it is on.
+fn first_on_a_loop(parents: &[Option<usize>]) -> Option<usize> {
+    let follow = |i: usize| -> Option<usize> {
+        #[cfg(test)]
+        LINKS.with(|n| n.set(n.get() + 1));
+        parents[i]
     };
-    for start in 0..m.entries.len() {
-        let mut at_step = start;
-        for _ in 0..m.entries.len() {
-            match parent_of(at_step) {
-                None => break,
-                Some(next) if next == start => {
-                    return Err(CacheError::ParentCycle {
-                        name: cut(m.entries[start].name.as_deref().unwrap_or_default()),
-                    });
-                }
-                Some(next) => at_step = next,
+    // The walk that passed each entry, by the entry it started from.
+    let mut passed: Vec<Option<usize>> = vec![None; parents.len()];
+    let mut first: Option<usize> = None;
+    for start in 0..parents.len() {
+        let mut at = Some(start);
+        while let Some(i) = at
+            && passed[i].is_none()
+        {
+            passed[i] = Some(start);
+            at = follow(i);
+        }
+        // The walk ended at an entry with no link, or at one an earlier walk or this one passed.
+        let Some(met) = at.filter(|&i| passed[i] == Some(start)) else {
+            continue;
+        };
+        let mut i = met;
+        loop {
+            first = Some(first.map_or(i, |f| f.min(i)));
+            match follow(i) {
+                Some(next) if next != met => i = next,
+                _ => break,
             }
         }
     }
-    Ok(())
+    first
 }
 
 // ---------------------------------------------------------------- listing

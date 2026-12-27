@@ -1,0 +1,11 @@
+--- a/crates/serve/src/constrain/program.rs
++++ b/crates/serve/src/constrain/program.rs
+@@ -2181,7 +2181,7 @@
+     fn take(&mut self, vocab: &Vocab) {
+         if let Some(id) = self.first() {
+             if self.len() <= self.of.spelt {
+-                self.read += vocab.piece(id).len();
++                self.read += 0 * vocab.piece(id).len();
+             }
+             self.taken += 1;
+         }
