@@ -16,9 +16,15 @@
 //! and the device serves several at once, so no file, however large, is left
 //! to one thread.
 //!
+//! A disk that seeks and stands alone is the exception to every walk that
+//! reads ([`reads_in_order`]): its readers take the head from each other, so a
+//! populate there runs on one thread, in file order.
+//!
 //! The complement lives here too: [`PageDrop`] releases file bytes the load
 //! has put on a card and no later reader needs, so that the upload does not
-//! leave them in the page cache in place of the host tier's.
+//! leave them in the page cache in place of the host tier's; what the host set
+//! holds too is spared ([`PageDrop::sparing`]), and [`card_pages`] says whether
+//! a load drops the rest or has the room to keep it for the next start.
 
 use std::fmt;
 use std::fs::File;
@@ -26,7 +32,7 @@ use std::io;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,7 +40,9 @@ use gguf::{Gguf, Split};
 use os::Populated;
 
 use super::load_progress::{self, Tally};
-use super::{Device, ExpertList, Format, ModelTensor, PlacementError, Plan, Segment};
+use super::{
+    Device, ExpertList, Format, ModelTensor, ModelTensors, PlacementError, Plan, Row, Segment,
+};
 use crate::ops::{StackRuns, stack_runs};
 use crate::r8file::{R8Error, R8Source, Sidecar};
 
@@ -49,6 +57,73 @@ pub fn page_bytes() -> Result<u64, PlacementError> {
 /// times the reads one thread keeps in flight, so that the device, not one
 /// thread, bounds the walk.
 pub(crate) const WALK_CHUNKS: u64 = 16;
+
+/// Whether a load of `split` reads it in file order, one reader at a time ([`ReadOrder`]).
+#[must_use]
+pub fn reads_in_order(split: &Split) -> bool {
+    ReadOrder::of(split).in_order()
+}
+
+/// How a load reads a split, and the disk that decides it. A shard on one disk that seeks
+/// ([`os::SeekingDisk`]) is read in file order by one reader, as each more reader costs every other a
+/// seek a read. An array serves its disks at once and a drive with no seek loses nothing, so both keep
+/// [`WALK_CHUNKS`] readers, and so does a virtual disk, whose word on its seeks is its host's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadOrder(Option<os::SeekingDisk>);
+
+impl ReadOrder {
+    /// The order of `split`'s shards: the first disk that seeks among them decides, else the first
+    /// that only says so is named.
+    #[must_use]
+    pub fn of(split: &Split) -> ReadOrder {
+        ReadOrder::by(
+            (0..split.shard_count())
+                .filter(|&s| split.shard(s).is_some_and(Gguf::file_backed))
+                .filter_map(|s| split.shard_path(s))
+                .filter_map(os::SeekingDisk::of),
+        )
+    }
+
+    /// [`ReadOrder::of`] over the shards' `disks`.
+    fn by(disks: impl Iterator<Item = os::SeekingDisk>) -> ReadOrder {
+        let mut named = None;
+        for disk in disks {
+            if disk.seeks() {
+                return ReadOrder(Some(disk));
+            }
+            named.get_or_insert(disk);
+        }
+        ReadOrder(named)
+    }
+
+    /// One reader, in file order.
+    #[must_use]
+    pub fn in_order(&self) -> bool {
+        self.0.as_ref().is_some_and(os::SeekingDisk::seeks)
+    }
+}
+
+impl fmt::Display for ReadOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            None => f.write_str("by several readers"),
+            Some(os::SeekingDisk {
+                name,
+                virtual_by: None,
+            }) => write!(
+                f,
+                "by one reader in file order ({name} is one disk that seeks)"
+            ),
+            Some(os::SeekingDisk {
+                name,
+                virtual_by: Some(by),
+            }) => write!(
+                f,
+                "by several readers ({name} says it seeks and is a virtual disk: {by})"
+            ),
+        }
+    }
+}
 
 /// The bytes of a span a populate reads in before it says so ([`HostSet::populate`]): a span of consecutive
 /// experts is gigabytes, and a load's progress would stand still over it. A multiple of every page size.
@@ -307,18 +382,29 @@ impl HostSet {
 
     /// Read every page of the set into the page cache and map it in `src`'s
     /// mappings (`MADV_POPULATE_READ`, else a read a page: [`populate_span`]),
-    /// one thread per chunk. A page already cached costs its page-table entry
+    /// one thread per chunk, or one thread for them all in file order where the split's drive asks
+    /// it ([`reads_in_order`]). A page already cached costs its page-table entry
     /// only. A kernel without `MADV_POPULATE_READ` prints one line.
     pub fn populate(&self, src: R8Source<'_>) -> Result<Walk, PlacementError> {
-        self.populate_told(src, &load_progress::LOAD)
+        let by = if reads_in_order(src.split()) {
+            Readers::InOrder
+        } else {
+            Readers::Chunks
+        };
+        self.populate_told(src, by, &load_progress::LOAD)
     }
 
-    /// [`HostSet::populate`], counting into `tally` as a load's bytes do: the set's whole pages expected
-    /// before the walk, and each [`WALK_PIECE`] of a span placed once it is in.
-    fn populate_told(&self, src: R8Source<'_>, tally: &Tally) -> Result<Walk, PlacementError> {
+    /// [`HostSet::populate`] by `by`, counting into `tally` as a load's bytes do: the set's whole pages
+    /// expected before the walk, and each [`WALK_PIECE`] of a span placed once it is in.
+    fn populate_told(
+        &self,
+        src: R8Source<'_>,
+        by: Readers,
+        tally: &Tally,
+    ) -> Result<Walk, PlacementError> {
         let said = AtomicBool::new(false);
         tally.expect(self.bytes());
-        walk(src, self, |span| {
+        walk_by(src, self, by, |span| {
             for piece in span.chunks(WALK_PIECE) {
                 if populate_span(piece, self.page, advise_populate)? == Populated::Touched
                     && !said.swap(true, Ordering::Relaxed)
@@ -454,6 +540,20 @@ impl HostSet {
         populate_span(span, self.page, advise_populate)
             .map_err(|e| PlacementError::Host(format!("{file} bytes {at:?}: {e}")))?;
         Ok(true)
+    }
+
+    /// The whole pages inside bytes `at` of shard `shard` that the set does not walk
+    /// ([`pages_outside`]): what a card upload may drop from the page cache
+    /// ([`PageDrop::sparing`]). The runs the set only knows ([`HostSet::of_known`]) are no part of
+    /// the walk, so they count as outside.
+    #[must_use]
+    pub fn outside(&self, shard: usize, at: &Range<u64>) -> Vec<Range<u64>> {
+        let runs: &[Range<u64>] = self
+            .shards
+            .iter()
+            .find(|(s, _)| *s == shard)
+            .map_or(&[], |(_, runs)| runs);
+        pages_outside(self.page, runs, at)
     }
 
     /// The whole pages over bytes `at` of `file`'s mapping in `src`.
@@ -629,6 +729,28 @@ fn runs_of(split: &Split, t: &ModelTensor) -> Result<Option<StackRuns>, Placemen
 
 /// Page ranges `[first, end)` of one mapping.
 type Runs = Vec<Range<u64>>;
+
+/// The whole pages of `page` bytes inside file bytes `at` that no range of `held` has, as file bytes
+/// in order. `held` is page ranges `[first, end)` in order, none over another, each grown outward to
+/// every page its bytes lie on; `at` is cut inward. So a page two tensors share stays while either
+/// is held, and stays too where `at` has a part of it alone.
+fn pages_outside(page: u64, held: &[Range<u64>], at: &Range<u64>) -> Vec<Range<u64>> {
+    let (mut from, end) = (at.start.div_ceil(page), at.end / page);
+    let mut out = Vec::new();
+    for r in &held[held.partition_point(|r| r.end <= from)..] {
+        if r.start >= end {
+            break;
+        }
+        if from < r.start {
+            out.push(from * page..r.start * page);
+        }
+        from = r.end;
+    }
+    if from < end {
+        out.push(from * page..end * page);
+    }
+    out
+}
 
 /// One file of a set: its name, its mapping and its ranges.
 type FileRuns<'a> = (HostFile, &'a Gguf, &'a [Range<u64>]);
@@ -1002,6 +1124,8 @@ impl YieldPages {
 /// bytes already on a card that no later reader takes from the file.
 pub struct PageDrop<'s> {
     src: R8Source<'s>,
+    /// The pages no release of a shard drops: a host set that holds experts of card segments.
+    spare: Option<HostSet>,
     /// Each shard's descriptor, opened at its first release.
     files: Vec<Option<File>>,
     bytes: u64,
@@ -1014,12 +1138,24 @@ impl<'s> PageDrop<'s> {
         PageDrop::of(R8Source::rows(split))
     }
 
+    /// A release of `split`'s shards that leaves every page `set` walks where it is: a load whose
+    /// host set holds experts of its card segments reads those pages for both, so a page dropped
+    /// behind the upload would be read from the drive again by the set's walk.
+    #[must_use]
+    pub fn sparing(split: &'s Split, set: HostSet) -> PageDrop<'s> {
+        PageDrop {
+            spare: Some(set),
+            ..PageDrop::new(split)
+        }
+    }
+
     /// A release of `src`'s shards and of the sidecar it reads
     /// ([`PageDrop::release_sidecar`]).
     #[must_use]
     pub fn of(src: R8Source<'s>) -> PageDrop<'s> {
         PageDrop {
             src,
+            spare: None,
             files: (0..src.split().shard_count()).map(|_| None).collect(),
             bytes: 0,
         }
@@ -1028,11 +1164,19 @@ impl<'s> PageDrop<'s> {
     /// Release the whole pages inside bytes `at` of shard `shard`'s mapping
     /// (file offsets). `posix_fadvise(DONTNEED)` skips a folio that is still
     /// mapped, so this process's page-table entries go first
-    /// (`MADV_DONTNEED`); a page another process maps stays cached.
+    /// (`MADV_DONTNEED`); a page another process maps stays cached, and so does
+    /// a page of the set a [`PageDrop::sparing`] release leaves.
     pub fn release(&mut self, shard: usize, at: Range<u64>) -> Result<(), PlacementError> {
+        let parts = match &self.spare {
+            Some(set) => set.outside(shard, &at),
+            None => vec![at],
+        };
         let map = FileMapping::shard(self.src.split(), shard)?;
         let file = self.file(shard)?;
-        let dropped = drop_pages(&HostFile::Shard(shard), file, Some(map), at)?;
+        let mut dropped = 0;
+        for part in parts {
+            dropped += drop_pages(&HostFile::Shard(shard), file, Some(map), part)?;
+        }
         self.bytes += dropped;
         Ok(())
     }
@@ -1078,6 +1222,143 @@ impl<'s> PageDrop<'s> {
         }
         slot.as_ref()
             .ok_or_else(|| PlacementError::Host(format!("shard {shard}'s file did not open")))
+    }
+}
+
+/// The least room [`card_pages`] leaves free past what it keeps. Derived, not measured: what a host
+/// of 32 GB and up runs beside a server without the kernel looking for pages to take back.
+const CARD_PAGE_MARGIN: u64 = 8 << 30;
+
+/// The share of a load's host need [`card_pages`] leaves free where it is more than
+/// [`CARD_PAGE_MARGIN`]: under pressure the kernel may take the host set's pages before the card's,
+/// so the room for keeping these grows with what it would put at risk. Derived, not measured.
+const CARD_PAGE_NEED_SHARE: u64 = 8;
+
+/// The bytes the prompt cache may hold, as the plan's need stated them last ([`note_cache_budget`]).
+static CACHE_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// States the prompt cache's budget (`--cache-ram`, or its default) of the load planned next, 0 for a
+/// binary with none: said where the load's need is said, before the load, and read by the load's
+/// [`card_pages`]. The cache fills while the server runs, so no reading of the host's room at the load
+/// shows it.
+pub fn note_cache_budget(bytes: u64) {
+    CACHE_BUDGET.store(bytes, Ordering::Relaxed);
+}
+
+/// The budget [`note_cache_budget`] stated last; 0 before any.
+#[must_use]
+pub fn cache_budget() -> u64 {
+    CACHE_BUDGET.load(Ordering::Relaxed)
+}
+
+/// The file bytes of every segment a plan puts on a card, whichever card: the stage's, an expert
+/// tier's here or on a node, whose rows this process reads too (it hashes them or sends them). `rows`
+/// is the plan's placement of `model`. A checkpoint folder's are its header's, in the types the load
+/// makes: a tensor the folder stores wider and the load narrows (bf16 to 8 bits) counts at the narrow
+/// size. Those reads reach the page cache only where the drive refuses direct ones.
+///
+/// # Errors
+///
+/// A row that names no tensor of `model`.
+pub fn card_file_bytes(model: &ModelTensors, rows: &[Row]) -> Result<u64, PlacementError> {
+    let mut sum = 0;
+    for row in rows {
+        let t = model.tensors.get(row.tensor).ok_or_else(|| {
+            PlacementError::Host(format!("a placement row names tensor {}", row.tensor))
+        })?;
+        for seg in &row.segments {
+            if !matches!(seg.device, Device::Card(_)) {
+                continue;
+            }
+            sum += match &seg.experts {
+                Some(ids) => t.file_bytes / model.experts_of(t) * ids.len(),
+                None => t.file_bytes,
+            };
+        }
+    }
+    Ok(sum)
+}
+
+/// What a draft's load says of its file pages on its own `card_pages` line. It follows
+/// `BLOOMERY_CARD_DONTNEED` alone (`drop`), as [`card_pages`] does not count its bytes: unset drops
+/// them, whatever the load's cards do.
+#[must_use]
+pub fn draft_pages(drop: bool) -> &'static str {
+    if drop {
+        "dropped (a draft's pages stay under BLOOMERY_CARD_DONTNEED=0 alone)"
+    } else {
+        "kept (set)"
+    }
+}
+
+/// The host's room as [`card_pages`] reads it, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardPageRoom {
+    /// What the host can give before the load reads a byte (`MemAvailable`, whose count holds the
+    /// page cache).
+    pub available: u64,
+    /// What the load takes of it at its peak: the plan's host side and its reserves
+    /// (`HostNeed::bytes`), on a unified machine the card's own bytes too.
+    pub need: u64,
+    /// What the prompt cache may take beside the load once the server runs ([`cache_budget`]).
+    pub cache: u64,
+    /// The file bytes of every card's segments the host set does not hold ([`card_file_bytes`]):
+    /// what keeping them adds.
+    pub card: u64,
+}
+
+impl CardPageRoom {
+    /// What the host has past the load's need and the prompt cache's budget.
+    fn left(&self) -> u64 {
+        self.available
+            .saturating_sub(self.need)
+            .saturating_sub(self.cache)
+    }
+}
+
+/// Whether a load keeps its card segments' file pages, and why ([`card_pages`]): one answer for every
+/// card of the load, as its room counts them all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardPages {
+    pub keep: bool,
+    /// The room the answer was read from and the margin it left; `None` where the caller said.
+    room: Option<(CardPageRoom, u64)>,
+}
+
+/// Whether a load keeps the file pages of the segments it puts on a card, so that the next start of
+/// the same file finds them in memory, or drops each behind its upload, so that they push nothing of
+/// the host's out. `asked` is a caller's own word (drop or not) and wins; without one the pages stay
+/// where the room past the load's need and the prompt cache's budget covers them and a margin.
+#[must_use]
+pub fn card_pages(asked: Option<bool>, room: CardPageRoom) -> CardPages {
+    if let Some(drop) = asked {
+        return CardPages {
+            keep: !drop,
+            room: None,
+        };
+    }
+    let margin = CARD_PAGE_MARGIN.max(room.need / CARD_PAGE_NEED_SHARE);
+    CardPages {
+        keep: room.left() >= room.card.saturating_add(margin),
+        room: Some((room, margin)),
+    }
+}
+
+impl fmt::Display for CardPages {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let word = if self.keep { "kept" } else { "dropped" };
+        let Some((room, margin)) = self.room else {
+            return write!(f, "{word} (set)");
+        };
+        write!(
+            f,
+            "{word} (the host has {} B past the load's need and a prompt cache of {} B, and {} B of \
+             card segments with a margin of {margin} B ask {} B)",
+            room.left(),
+            room.cache,
+            room.card,
+            room.card.saturating_add(margin)
+        )
     }
 }
 
@@ -1288,14 +1569,33 @@ fn float_then_walk(
     walk_chunk(c, page, op)
 }
 
-/// Run `op` over every page run of `set` in `src`'s mappings — the split's
-/// and the sidecar's — one thread per chunk ([`chunks`]), a chunk's runs in
-/// order. `op` returns a count each chunk sums (the resident pages of a residency
-/// count; 0 for a populate or a lock). Returns the spans `op` succeeded on
-/// and the walk, or the first refusal in chunk order.
+/// The threads a walk runs its chunks on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Readers {
+    /// One a chunk.
+    Chunks,
+    /// One for them all, in file order ([`reads_in_order`]).
+    InOrder,
+}
+
+/// [`walk_by`] with a thread a chunk.
 fn walk(
     src: R8Source<'_>,
     set: &HostSet,
+    op: impl Fn(&[u8]) -> Result<u64, String> + Sync,
+) -> (Vec<(usize, usize)>, Result<Walked, PlacementError>) {
+    walk_by(src, set, Readers::Chunks, op)
+}
+
+/// Run `op` over every page run of `set` in `src`'s mappings — the split's
+/// and the sidecar's — on the threads `by` names over the set's chunks ([`chunks`]), a chunk's runs
+/// in order. `op` returns a count each chunk sums (the resident pages of a residency
+/// count; 0 for a populate or a lock). Returns the spans `op` succeeded on
+/// and the walk, or the first refusal in chunk order.
+fn walk_by(
+    src: R8Source<'_>,
+    set: &HostSet,
+    by: Readers,
     op: impl Fn(&[u8]) -> Result<u64, String> + Sync,
 ) -> (Vec<(usize, usize)>, Result<Walked, PlacementError>) {
     let work = match chunks(src, set) {
@@ -1304,17 +1604,41 @@ fn walk(
     };
     let start = Instant::now();
     let op = &op;
+    // The chunks of one thread, in order.
+    let each = match by {
+        Readers::Chunks => 1,
+        Readers::InOrder => work.len().max(1),
+    };
     let results: Vec<ChunkResult> = thread::scope(|scope| {
         let handles: Vec<_> = work
-            .iter()
-            .map(|c| (c, scope.spawn(move || float_then_walk(c, set.page, op))))
+            .chunks(each)
+            .map(|mine| {
+                let walks = scope.spawn(move || -> Vec<ChunkResult> {
+                    let mut walked = Vec::with_capacity(mine.len());
+                    for c in mine {
+                        let chunk = float_then_walk(c, set.page, op);
+                        let refused = chunk.1.is_err();
+                        walked.push(chunk);
+                        // The walk's error already: the thread's later chunks would only be read.
+                        if refused {
+                            break;
+                        }
+                    }
+                    walked
+                });
+                (mine, walks)
+            })
             .collect();
         handles
             .into_iter()
-            .map(|(c, h)| {
+            .flat_map(|(mine, h)| {
                 h.join().unwrap_or_else(|_| {
-                    let e = PlacementError::Host(format!("{}: a walk thread panicked", c.file));
-                    (Vec::new(), Err(e))
+                    let files: Vec<String> = mine.iter().map(|c| c.file.to_string()).collect();
+                    let e = PlacementError::Host(format!(
+                        "{}: a walk thread panicked",
+                        files.join(", ")
+                    ));
+                    vec![(Vec::new(), Err(e))]
                 })
             })
             .collect()
@@ -1578,10 +1902,17 @@ fn resident_pages(span: &[u8], page: u64) -> io::Result<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HostSet, Populated, cut, located_pages, populate_span, walk};
+    use super::{
+        CARD_PAGE_MARGIN, CardPageRoom, HostSet, PageDrop, Populated, ReadOrder, Readers,
+        card_file_bytes, card_pages, cut, located_pages, pages_outside, populate_span, walk,
+        walk_by,
+    };
     use crate::ops::{RowLayout, StackRuns};
-    use crate::placement::PlacementError;
     use crate::placement::load_progress::Tally;
+    use crate::placement::{
+        CardFormat, Device, ExpertList, Format, ModelTensor, ModelTensors, PlacementError, Role,
+        Row, Segment,
+    };
     use crate::r8file::{self, HostR8, R8Error, R8Source, Sidecar};
     use std::fs::File;
     use std::io::BufWriter;
@@ -1746,7 +2077,8 @@ mod tests {
             held: None,
         };
         let tally = Tally::new();
-        set.populate_told(R8Source::rows(&split), &tally).unwrap();
+        set.populate_told(R8Source::rows(&split), Readers::Chunks, &tally)
+            .unwrap();
         let count = tally.count();
         assert_eq!((count.done, count.total), (pages * page, pages * page));
         assert_eq!(
@@ -1865,6 +2197,352 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).unwrap();
         println!("walk: a chunk's panic is its named refusal, its taken span handed back ({e})");
+    }
+
+    /// A one-tensor file of `pages` pages of data at least, in a directory of its own named `tag`.
+    fn paged_file(tag: &str, pages: u64) -> (std::path::PathBuf, Split) {
+        let page = super::page_bytes().unwrap();
+        let dir = std::env::temp_dir().join(format!("host-lock-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("one.gguf");
+        let n = usize::try_from(pages * page / 4).unwrap();
+        let decl = TensorDecl {
+            name: "w".to_string(),
+            dims: vec![n as u64],
+            type_id: 0,
+            nbytes: 4 * n as u64,
+        };
+        let layout = Layout::new(&[], vec![decl]).unwrap();
+        let mut w = Writer::new(BufWriter::new(File::create(&path).unwrap()), layout).unwrap();
+        w.tensor("w", &vec![0u8; 4 * n]).unwrap();
+        w.finish().unwrap();
+        let split = Split::open(&path).unwrap();
+        (dir, split)
+    }
+
+    /// A load keeps its card pages where the host has the room, by a table of machines: V4.1 on a host
+    /// of 256 GB (its need takes nearly all of it) drops them, a 27B on a host of 64 GB and Hy4.1 on
+    /// one of 256 GB keep them, and Hy4.1 on a unified machine of 128 GB, whose need holds the card's
+    /// own bytes, drops them. The room asked is met to the byte: one byte short drops. A caller's word
+    /// wins over the room both ways, and each answer says why. Every row has the default prompt cache
+    /// (8 GiB). Mutants: the margin left out of the comparison; `asked` read after the room.
+    #[test]
+    fn card_pages_stay_where_the_host_has_the_room() {
+        const GB: u64 = 1_000_000_000;
+        let room = |available: u64, need: u64, card: u64| CardPageRoom {
+            available: available * GB,
+            need: need * GB,
+            cache: 8 << 30,
+            card: card * GB,
+        };
+        let table = [
+            ("V4.1, 256 GB", room(249, 215, 9), false),
+            ("V4.1 with a full pool, 256 GB", room(249, 221, 31), false),
+            ("27B, 64 GB", room(58, 3, 17), true),
+            ("27B, 32 GB", room(28, 3, 17), false),
+            ("Hy4.1, 256 GB", room(249, 89, 5), true),
+            ("Hy4.1, unified 128 GB", room(118, 95, 93), false),
+        ];
+        for (name, room, keep) in table {
+            let got = card_pages(None, room);
+            assert_eq!(got.keep, keep, "{name}: {got}");
+            assert_eq!(card_pages(Some(true), room).to_string(), "dropped (set)");
+            assert_eq!(card_pages(Some(false), room).to_string(), "kept (set)");
+        }
+        let need = 8 * CARD_PAGE_MARGIN;
+        let edge = CardPageRoom {
+            available: need + GB + CARD_PAGE_MARGIN,
+            need,
+            cache: 0,
+            card: GB,
+        };
+        assert!(card_pages(None, edge).keep, "the room is met to the byte");
+        let short = CardPageRoom {
+            available: edge.available - 1,
+            ..edge
+        };
+        let said = card_pages(None, short);
+        assert!(!said.keep, "one byte short");
+        assert_eq!(
+            said.to_string(),
+            format!(
+                "dropped (the host has {} B past the load's need and a prompt cache of 0 B, and {GB} B \
+                 of card segments with a margin of {CARD_PAGE_MARGIN} B ask {} B)",
+                GB + CARD_PAGE_MARGIN - 1,
+                GB + CARD_PAGE_MARGIN
+            )
+        );
+    }
+
+    /// The prompt cache's budget is need: a load whose room is met to the byte with no cache keeps its
+    /// card pages, and drops them with a cache of one byte, as a model of 17 GB on a host of 40 GB does
+    /// with the default of 8 GiB. Mutant: the cache left out of [`CardPageRoom::left`].
+    #[test]
+    fn a_prompt_cache_takes_the_room_of_card_pages() {
+        const GB: u64 = 1_000_000_000;
+        let bare = CardPageRoom {
+            available: 3 * GB + 17 * GB + CARD_PAGE_MARGIN,
+            need: 3 * GB,
+            cache: 0,
+            card: 17 * GB,
+        };
+        assert!(card_pages(None, bare).keep, "met to the byte with no cache");
+        let cached = card_pages(None, CardPageRoom { cache: 1, ..bare });
+        assert!(!cached.keep, "{cached}");
+        let host = |cache| CardPageRoom {
+            available: 35 * GB,
+            cache,
+            ..bare
+        };
+        assert!(card_pages(None, host(0)).keep);
+        let said = card_pages(None, host(8 << 30));
+        assert!(!said.keep, "{said}");
+        assert!(said.to_string().contains("a prompt cache of 8589934592 B"));
+    }
+
+    /// Every card's file bytes are in the room's `card`: a dense tensor on the stage card, a routed
+    /// stack of 4 experts cut over the stage card (1), a second card (2) and the host (1), and a stack
+    /// on no card. Mutant: the segments of `Device::Card(0)` alone.
+    #[test]
+    fn a_second_cards_bytes_are_in_the_room_of_card_pages() {
+        let tensor = |name: &str, role, dims: &[u64], file_bytes| ModelTensor {
+            name: name.to_string(),
+            shard: 0,
+            layer: Some(0),
+            role,
+            ty: gguf::GgmlType::F32,
+            dims: dims.to_vec(),
+            file_bytes,
+            gathered_rows: None,
+        };
+        let model = ModelTensors {
+            tensors: vec![
+                tensor("dense", Role::Attention, &[25, 10], 1_000),
+                tensor("experts", Role::RoutedExperts, &[25, 25, 4], 10_000),
+                tensor("host", Role::RoutedExperts, &[25, 25, 4], 10_000),
+            ],
+            layers: 1,
+            experts: 4,
+            experts_used: 1,
+            bf16_words: |_| false,
+        };
+        let segment = |device, format, ids: Option<Vec<u32>>| Segment {
+            device,
+            format,
+            experts: ids.map(|ids| ExpertList::new(ids, 4).unwrap()),
+            // Not the file's: a card may hold a tensor in other words than its file.
+            resident_bytes: 7,
+        };
+        let card = Format::Card(CardFormat::F32);
+        let row = |tensor, segments| Row {
+            tensor,
+            segments,
+            read_bytes: 0,
+            stage: 0,
+        };
+        let rows = vec![
+            row(0, vec![segment(Device::Card(0), card, None)]),
+            row(
+                1,
+                vec![
+                    segment(Device::Card(0), card, Some(vec![2])),
+                    segment(Device::Card(1), card, Some(vec![0, 3])),
+                    segment(Device::Host, Format::HostFile, Some(vec![1])),
+                ],
+            ),
+            row(
+                2,
+                vec![segment(
+                    Device::Host,
+                    Format::HostFile,
+                    Some(vec![0, 1, 2, 3]),
+                )],
+            ),
+        ];
+        assert_eq!(
+            card_file_bytes(&model, &rows).unwrap(),
+            1_000 + 2_500 + 5_000
+        );
+        let past = card_file_bytes(&model, &[row(3, Vec::new())]).unwrap_err();
+        assert!(past.to_string().contains("names tensor 3"), "{past}");
+    }
+
+    /// A load reads in file order where one of its shards is on a disk that seeks, and says so; a disk
+    /// that only says it seeks, a virtual one, is named and read by several readers. Mutant:
+    /// [`ReadOrder::by`] taking the first disk it is given.
+    #[test]
+    fn a_read_order_names_the_disk_that_decides_it() {
+        let disk = |name: &str, by: Option<&str>| os::SeekingDisk {
+            name: name.to_string(),
+            virtual_by: by.map(str::to_string),
+        };
+        let order = |disks: Vec<os::SeekingDisk>| ReadOrder::by(disks.into_iter());
+        let none = order(Vec::new());
+        assert!(!none.in_order());
+        assert_eq!(none.to_string(), "by several readers");
+        let virt = disk("sda", Some("Msft Virtual Disk"));
+        let guest = order(vec![virt.clone()]);
+        assert!(!guest.in_order());
+        assert_eq!(
+            guest.to_string(),
+            "by several readers (sda says it seeks and is a virtual disk: Msft Virtual Disk)"
+        );
+        let both = order(vec![virt, disk("sdb", None)]);
+        assert!(both.in_order(), "the disk that seeks decides");
+        assert_eq!(
+            both.to_string(),
+            "by one reader in file order (sdb is one disk that seeks)"
+        );
+    }
+
+    /// The pages a card segment gives up beside a host set that holds a part of the file, against a
+    /// page-by-page reading of the rule: a page goes when the segment has all of it and no hosted
+    /// tensor has a byte on it. Three tensors lie back to back from every offset of a page of 4 bytes,
+    /// at every length from a part of a page to past two, so two and three of them share pages in every
+    /// way; each is a card segment, hosted or not. Hosting one takes pages from the others only where
+    /// they share one, and a segment with no hosted neighbour gives up all its whole pages. Mutants:
+    /// `at.start / page` for the first page, which drops a page the tensor before it ends on; `from =
+    /// r.end` left out, which drops the hosted pages themselves.
+    #[test]
+    fn a_page_goes_only_where_no_hosted_tensor_has_a_byte_on_it() {
+        const PAGE: u64 = 4;
+        let named = |held: &[Range<u64>], at: Range<u64>| -> Vec<(u64, u64)> {
+            let out = pages_outside(PAGE, held, &at);
+            out.into_iter().map(|r| (r.start, r.end)).collect()
+        };
+        // Two tensors on page 2, bytes 0..10 and 10..20: the second is hosted, then the first.
+        assert_eq!(named(std::slice::from_ref(&(2..5)), 0..10), [(0, 8)]);
+        assert_eq!(named(std::slice::from_ref(&(0..3)), 10..20), [(12, 20)]);
+        // Neither is hosted: page 2 is in neither whole, and stays.
+        assert_eq!(named(&[], 0..10), [(0, 8)]);
+        assert_eq!(named(&[], 10..20), [(12, 20)]);
+        // A hosted expert inside a card's stack splits it; the whole stack hosted leaves nothing.
+        assert_eq!(
+            named(std::slice::from_ref(&(2..4)), 0..24),
+            [(0, 8), (16, 24)]
+        );
+        assert!(named(std::slice::from_ref(&(0..6)), 0..24).is_empty());
+        for lens in 0..10u64.pow(3) {
+            let lens = [lens / 100, lens / 10 % 10, lens % 10].map(|n| n + 1);
+            for (first, hosted) in (0..PAGE).flat_map(|f| (0..8u32).map(move |h| (f, h))) {
+                let mut at = first;
+                let tensors = lens.map(|n| {
+                    let t = at..at + n;
+                    at += n;
+                    t
+                });
+                let on = |p: u64| {
+                    tensors.iter().enumerate().any(|(i, t)| {
+                        (hosted >> i) & 1 == 1 && t.start < (p + 1) * PAGE && p * PAGE < t.end
+                    })
+                };
+                // The set's runs, as it makes them: outward, merged.
+                let mut held: Vec<Range<u64>> = Vec::new();
+                for p in (0..at.div_ceil(PAGE)).filter(|&p| on(p)) {
+                    match held.last_mut() {
+                        Some(r) if r.end == p => r.end = p + 1,
+                        _ => held.push(p..p + 1),
+                    }
+                }
+                for t in &tensors {
+                    let want: Vec<u64> = (0..at.div_ceil(PAGE))
+                        .filter(|&p| t.start <= p * PAGE && (p + 1) * PAGE <= t.end && !on(p))
+                        .collect();
+                    let got: Vec<u64> = pages_outside(PAGE, &held, t)
+                        .into_iter()
+                        .flat_map(|r| r.start / PAGE..r.end / PAGE)
+                        .collect();
+                    assert_eq!(got, want, "{t:?} of {tensors:?}, hosted {hosted:03b}");
+                }
+            }
+        }
+    }
+
+    /// A release beside a host set drops the whole pages the set does not walk and nothing else: over a
+    /// file whose set walks pages 2, 3 and 6, the pages outside it are the three runs between, a range
+    /// inside the set or of a page's part has none; released, those pages are what is counted, where a
+    /// release with no set counts every page. Mutant: `PageDrop::sparing` dropping `set` (`spare:
+    /// None`), which is a load that reads its churn pool from the drive twice.
+    #[test]
+    fn a_release_beside_a_host_set_spares_its_pages() {
+        let page = super::page_bytes().unwrap();
+        let (dir, split) = paged_file("spare", 10);
+        let set = HostSet {
+            page,
+            shards: vec![(0, vec![2..4, 6..7])],
+            side: None,
+            held: None,
+        };
+        let outside = |shard: usize, at: Range<u64>| -> Vec<(u64, u64)> {
+            let parts = set.outside(shard, &at);
+            parts.into_iter().map(|r| (r.start, r.end)).collect()
+        };
+        assert_eq!(
+            outside(0, 0..10 * page),
+            [(0, 2 * page), (4 * page, 6 * page), (7 * page, 10 * page)]
+        );
+        assert!(outside(0, 2 * page + 5..4 * page).is_empty());
+        assert!(outside(0, page / 2..page).is_empty(), "a page's part");
+        assert!(outside(0, 5..page + 5).is_empty(), "two pages' parts");
+        assert_eq!(outside(0, 3 * page..6 * page + 1), [(4 * page, 6 * page)]);
+        assert_eq!(outside(1, 0..page), [(0, page)], "another shard");
+        let mut whole = PageDrop::new(&split);
+        whole.release(0, 0..10 * page).unwrap();
+        assert_eq!(whole.bytes(), 10 * page);
+        let mut spared = PageDrop::sparing(&split, set);
+        spared.release(0, 0..10 * page).unwrap();
+        assert_eq!(spared.bytes(), 7 * page, "three pages are the host set's");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A walk in order takes one thread through every run in file order, and stops at the first run
+    /// refused; a walk by chunks takes the same runs on more threads than one. Mutant: `each` at 1 for
+    /// both, which is sixteen readers on one disk's head.
+    #[test]
+    fn a_walk_in_order_is_one_thread_in_file_order() {
+        let page = super::page_bytes().unwrap();
+        let (dir, split) = paged_file("order", 66);
+        let runs: Vec<Range<u64>> = (0..32).map(|i| 2 * i..2 * i + 1).collect();
+        let set = HostSet {
+            page,
+            shards: vec![(0, runs)],
+            side: None,
+            held: None,
+        };
+        let map = split.shard(0).unwrap().mapping().as_ptr() as usize;
+        let page_len = usize::try_from(page).unwrap();
+        let seen = std::sync::Mutex::new(Vec::new());
+        let note = |span: &[u8]| {
+            let at = (span.as_ptr() as usize - map) / page_len;
+            seen.lock().unwrap().push((std::thread::current().id(), at));
+            at
+        };
+        let (_, walked) = walk_by(R8Source::rows(&split), &set, Readers::InOrder, |span| {
+            note(span);
+            Ok(1)
+        });
+        assert_eq!(walked.unwrap().1.iter().sum::<u64>(), 32);
+        let took = std::mem::take(&mut *seen.lock().unwrap());
+        assert!(took.iter().all(|(id, _)| *id == took[0].0), "one thread");
+        let order: Vec<usize> = took.iter().map(|(_, at)| *at).collect();
+        assert_eq!(order, (0..32).map(|i| 2 * i).collect::<Vec<_>>());
+        let (_, walked) = walk_by(R8Source::rows(&split), &set, Readers::InOrder, |span| {
+            if note(span) == 4 {
+                return Err("EIO".to_string());
+            }
+            Ok(1)
+        });
+        assert!(walked.is_err());
+        let took = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(took.len(), 3, "nothing is read past a refused run");
+        let (_, walked) = walk_by(R8Source::rows(&split), &set, Readers::Chunks, |span| {
+            note(span);
+            Ok(1)
+        });
+        assert_eq!(walked.unwrap().1.iter().sum::<u64>(), 32);
+        let took = std::mem::take(&mut *seen.lock().unwrap());
+        assert!(took.iter().any(|(id, _)| *id != took[0].0), "more than one");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A header alone (`Split::header_only`) is no file's mapping: a page release over it is

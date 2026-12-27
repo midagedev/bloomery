@@ -1260,10 +1260,22 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         name: CARD_DONTNEED,
         class: Class::C,
         kind: Kind::Flag,
-        default: Unset::Is("1"),
-        doc: "Placed load: each uploaded card segment's file pages are dropped right after \
-              its upload (`token_embd` and the engram table excepted); `0` keeps them in \
-              the page cache.",
+        default: Unset::Means(
+            "a placed load keeps the pages where the host's free memory, less the load's need and \
+             the prompt cache's budget, covers them and a margin, and drops them otherwise; a \
+             draft drops its own",
+        ),
+        doc: "Placed load: `1` drops each uploaded card segment's file pages right after \
+              its upload (`token_embd`, the engram table and every page the host set holds \
+              excepted); `0` keeps them in the page cache, where the next start of the same \
+              file finds them. One answer holds for every card of the load: the stage card, an \
+              expert tier card, a tier node's rows as this machine reads them, and a checkpoint \
+              folder's files (read past the page cache where the drive takes direct reads, so a \
+              restart reads those again either way). The load prints `card_pages \
+              cards=<count>`, then `kept` or `dropped`, and why. A draft (the Qwen3.8 MTP \
+              draft, the GLM NextN layer) is not in that count: it drops its pages unless this \
+              is `0`, and says so on a line of its own. A tier node drops its own \
+              card's pages always: `tier_server` reads no load lever.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

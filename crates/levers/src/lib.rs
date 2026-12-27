@@ -2401,10 +2401,18 @@ impl Levers {
         HostCfg {
             populate: self.flag(HOST_POPULATE),
             lock: self.flag(HOST_LOCK),
-            card_dontneed: self.flag(CARD_DONTNEED),
+            card_dontneed: self.card_dontneed_set().unwrap_or(true),
             r8: self.flag(R8),
             route_trace: self.route_trace().is_some(),
         }
+    }
+
+    /// `BLOOMERY_CARD_DONTNEED` as set: `None` when unset, which [`Levers::host`] reads as `true` and a
+    /// placed load answers from the host's room.
+    #[must_use]
+    pub fn card_dontneed_set(&self) -> Option<bool> {
+        let set = self.entry(CARD_DONTNEED).set.is_some();
+        set.then(|| self.flag(CARD_DONTNEED))
     }
 
     /// `BLOOMERY_R8` as set: `None` when unset, which [`Levers::host`] reads as the row's default,

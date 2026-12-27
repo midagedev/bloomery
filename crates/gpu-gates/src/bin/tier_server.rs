@@ -10,7 +10,8 @@
 //!
 //! The model file is `-m`'s, else `$BLOOMERY_REF_MODEL`: this node's own
 //! copy, which must hold the rows node 0's plan gives the tier with node 0's
-//! headers and bytes (each row's sha256). With neither, the node holds no
+//! headers (checked here, before the card opens) and bytes (each row's sha256,
+//! which node 0 compares with its own once the rows are loaded). With neither, the node holds no
 //! model file: its census says so, and node 0 streams it its tier's rows from
 //! its own file at open, over the tier's link (`bloomery_gpu::host::node::load`;
 //! RDMA writes when `BLOOMERY_TIER_LINK=rdma`, the control channel otherwise),
@@ -27,8 +28,10 @@
 //! `word_ops=<memop|kernel> driver=<cuDriverGetVersion>` once a load's tier
 //! opens, serves one load, and exits 0 once node 0 closes that load, whether node 0's side of
 //! it came up or failed; a connection that opened no tier (a census, a
-//! refused open) leaves it serving the next. A lost node 0 ends it with the
-//! named loss.
+//! refused open) leaves it serving the next, and so does an open node 0
+//! refuses because a row's bytes are not its own file's: the server prints
+//! node 0's reason, which names the row, and gives the tier's card memory
+//! back. A lost node 0 ends it with the named loss.
 
 #[cfg(feature = "gpu")]
 fn main() -> std::process::ExitCode {

@@ -9,6 +9,9 @@
 //! the host set's walk uses, which also maps the pages, so the copy takes no
 //! fault). The segments are the load's steps, in the order it copies them.
 //!
+//! One disk that seeks takes one helper ([`reads_in_order`]): it reads the chunks in the steps' order,
+//! where several would each cost the others a seek.
+//!
 //! What waits for what: the copy never waits for a read it could do itself (a
 //! page a helper has not reached is faulted by the copy as before); a helper
 //! never reads a step the load has [retired](ReadAhead::retire); and a retire
@@ -24,7 +27,9 @@ use std::thread;
 use gguf::{Gguf, Split};
 use os::Populated;
 
-use super::host_lock::{NO_POPULATE_READ, WALK_CHUNKS, advise_populate, page_bytes, populate_span};
+use super::host_lock::{
+    NO_POPULATE_READ, WALK_CHUNKS, advise_populate, page_bytes, populate_span, reads_in_order,
+};
 
 /// The file bytes of one step, as `(shard, file offsets)` runs.
 pub type Ranges = Vec<(usize, Range<u64>)>;
@@ -250,11 +255,26 @@ fn jobs_of(maps: &[Option<&[u8]>], page: u64, steps: &[Ranges]) -> Result<Vec<Ve
     Ok(out)
 }
 
-/// [`run`] over given mappings and a given read, for a test to count with.
+/// The most helpers of a [`run`] over `split`: [`WALK_CHUNKS`], or one where the split's drive wants
+/// its bytes in order.
+fn most_helpers(in_order: bool) -> usize {
+    if in_order {
+        1
+    } else {
+        usize::try_from(WALK_CHUNKS).unwrap_or(1)
+    }
+}
+
+/// [`run`] over given mappings and a given read, for a test to count with, on at most `most` helpers.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the mappings, their page, the steps, the helpers, the window, the read and the two closures (rust-quality R8)"
+)]
 fn run_over<T, E>(
     maps: &[Option<&[u8]>],
     page: u64,
     steps: &[Ranges],
+    most: usize,
     window: u64,
     advise: &(dyn Fn(&[u8]) -> Result<(), String> + Sync),
     refuse: impl Fn(String) -> E,
@@ -268,7 +288,7 @@ fn run_over<T, E>(
         prefix.push(prefix[prefix.len() - 1] + bytes);
     }
     let chunks: usize = jobs.iter().map(Vec::len).sum();
-    let helpers = chunks.min(usize::try_from(WALK_CHUNKS).unwrap_or(1));
+    let helpers = chunks.min(most);
     let ahead = ReadAhead {
         maps,
         advise,
@@ -338,12 +358,22 @@ pub fn run<T, E>(
         }
         Ok(())
     };
-    run_over(&maps, page, steps, WINDOW_BYTES, &advise, refuse, body)
+    let most = most_helpers(reads_in_order(split));
+    run_over(
+        &maps,
+        page,
+        steps,
+        most,
+        WINDOW_BYTES,
+        &advise,
+        refuse,
+        body,
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Ranges, Stats, run_over};
+    use super::{CHUNK_BYTES, Ranges, Stats, most_helpers, run_over};
     use std::ops::Range;
     use std::sync::{Condvar, Mutex, PoisonError};
     use std::time::{Duration, Instant};
@@ -422,6 +452,7 @@ mod tests {
             &maps,
             PAGE,
             &steps,
+            most_helpers(false),
             4 << 20,
             &advise,
             |e| e,
@@ -452,6 +483,54 @@ mod tests {
         );
     }
 
+    /// A drive that wants its bytes in order gets one reader: every chunk of every step is read on one
+    /// thread, in the steps' order and in file order within a step. Mutant: `most_helpers` ignoring
+    /// `in_order`.
+    #[test]
+    fn a_drive_read_in_order_has_one_reader() {
+        let chunk = usize::try_from(CHUNK_BYTES).unwrap();
+        let map = vec![0u8; 6 * chunk];
+        let base = map.as_ptr() as usize;
+        let maps = [Some(&map[..])];
+        // Two steps of three chunks each, the second lying first in the file.
+        let step = |at: usize| vec![(0, (at * chunk) as u64..((at + 3) * chunk) as u64)];
+        let steps: Vec<Ranges> = vec![step(3), step(0)];
+        let seen = Mutex::new(Vec::new());
+        let advise = |span: &[u8]| -> Result<(), String> {
+            seen.lock().unwrap_or_else(PoisonError::into_inner).push((
+                std::thread::current().id(),
+                (span.as_ptr() as usize - base) / chunk,
+            ));
+            Ok(())
+        };
+        run_over::<(), String>(
+            &maps,
+            PAGE,
+            &steps,
+            most_helpers(true),
+            u64::MAX,
+            &advise,
+            |e| e,
+            |ahead| {
+                for i in 0..2 {
+                    ahead.begin(i)?;
+                    let until = Instant::now() + Duration::from_secs(10);
+                    while seen.lock().unwrap_or_else(PoisonError::into_inner).len() < 3 * (i + 1) {
+                        assert!(Instant::now() < until, "step {i} was not read");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    ahead.retire(i);
+                }
+                Ok(())
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let seen = seen.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let order: Vec<usize> = seen.iter().map(|(_, at)| *at).collect();
+        assert_eq!(order, [3, 4, 5, 0, 1, 2]);
+        assert!(seen.iter().all(|(id, _)| *id == seen[0].0), "one thread");
+    }
+
     /// A read that fails ends the load at its next `begin`, naming the shard
     /// and bytes, and a bound past the mapping is refused before any thread
     /// starts.
@@ -465,6 +544,7 @@ mod tests {
             &maps,
             PAGE,
             &steps,
+            most_helpers(false),
             u64::MAX,
             &broken,
             |e| e,
@@ -482,8 +562,17 @@ mod tests {
         assert!(err.starts_with("read-ahead of shard 0 bytes "), "{err}");
         assert!(err.ends_with("EIO"), "{err}");
         let past: Vec<Ranges> = vec![vec![(0, 0..(8 << 20) + 1)]];
-        let err = run_over::<(), String>(&maps, PAGE, &past, 1 << 30, &broken, |e| e, |_| Ok(()))
-            .unwrap_err();
+        let err = run_over::<(), String>(
+            &maps,
+            PAGE,
+            &past,
+            most_helpers(false),
+            1 << 30,
+            &broken,
+            |e| e,
+            |_| Ok(()),
+        )
+        .unwrap_err();
         assert_eq!(err, "shard 0 bytes 0..8388609 run past its 8388608 bytes");
     }
 }

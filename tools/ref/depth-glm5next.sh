@@ -165,7 +165,7 @@
 # exllamav3 block keeps its one discard; BLOOMERY_AB_WARMUP=0 skips them): the sitting's earlier
 # segments leave another model's pages cached.
 # The file does not stay whole in the cache on its own: our load drops the file pages of what it
-# uploads (BLOOMERY_CARD_DONTNEED, 1 by default: the card trunk, 8.97 GB, and the card experts,
+# uploads (BLOOMERY_CARD_DONTNEED, unset: where the host has no room for them beside the load's need, as here: the card trunk, 8.97 GB, and the card experts,
 # 39.94 GB), so the next arm whose host set holds those pages reads them from the drive — ours in its
 # populate, before its timer, llama-bench through its mapping, at its load and inside its timer.
 # Preheat. Before every GGUF arm (the warm-up included; no exllamav3 arm) the runner reads a host set

@@ -18,6 +18,11 @@
 //! ([`follow_load`]), and a seat that knows where its plan puts the weights says so once
 //! ([`note_tiers`]): the `plan` event and the plan line carry the tiers.
 //!
+//! Every second of a start from [`bind_early`] on has a name: the start and its seat say where a
+//! stage begins ([`stage`]), the stage runs to where the next one begins, and the server's bind
+//! ([`take_early`]) prints them with their sum on one line. A seat that names none is one stage,
+//! `seat` ([`note_seat`]). What a stage spends inside the model's load is the `load phases` record's.
+//!
 //! A start by name that asks one row, held whole by the cache, runs no plan child: its pick is
 //! deferred ([`defer_pick`]) and the seat's own plan is the plan. The seat says where that plan is
 //! made ([`plan_made`], on the line a `--plan` run ends at with [`plan_exit`]), the `pick` event
@@ -28,6 +33,52 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Instant;
+
+/// The stages of this start, each with where it began, in order.
+static STAGES: Mutex<Vec<(&'static str, Instant)>> = Mutex::new(Vec::new());
+
+/// From here on this start is in the stage `name`, until the next one is named or its server binds.
+/// A stage named again goes on where it stopped: its times are summed.
+pub fn stage(name: &'static str) {
+    STAGES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((name, Instant::now()));
+}
+
+/// The line a start whose server binds at `end` says of its `stages`; `None` for one that named none.
+#[cfg(any(test, feature = "deepseek41", feature = "clef"))]
+fn stages_line(stages: &[(&'static str, Instant)], end: Instant) -> Option<String> {
+    let (_, first) = stages.first()?;
+    let ends = stages.iter().skip(1).map(|&(_, at)| at).chain([end]);
+    let mut sums: Vec<(&'static str, f64)> = Vec::new();
+    for (&(name, from), to) in stages.iter().zip(ends) {
+        let took = to.saturating_duration_since(from).as_secs_f64();
+        match sums.iter_mut().find(|(held, _)| *held == name) {
+            Some((_, sum)) => *sum += took,
+            None => sums.push((name, took)),
+        }
+    }
+    let sums: Vec<String> = sums
+        .iter()
+        .map(|(name, took)| format!("{name}_s={took:.2}"))
+        .collect();
+    Some(format!(
+        "start stages total_s={:.2} {}",
+        end.saturating_duration_since(*first).as_secs_f64(),
+        sums.join(" ")
+    ))
+}
+
+/// Prints [`stages_line`] at the server's bind, once: the stages are taken.
+#[cfg(any(feature = "deepseek41", feature = "clef"))]
+fn stages_end() {
+    let stages = std::mem::take(&mut *STAGES.lock().unwrap_or_else(PoisonError::into_inner));
+    if let Some(line) = stages_line(&stages, Instant::now()) {
+        eprintln!("{line}");
+    }
+}
 
 /// The context a plan chose.
 #[derive(Clone, Debug)]
@@ -75,8 +126,9 @@ fn report() -> MutexGuard<'static, Report> {
     REPORT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Names the seat this run serves, which the plan line carries.
+/// Names the seat this run serves, which the plan line carries; its stage of the start begins.
 pub fn note_seat(word: &'static str) {
+    stage("seat");
     report().seat = Some(word);
 }
 
@@ -792,6 +844,7 @@ mod agent {
         port: u16,
         keys: serve::flag::ApiKeys,
     ) -> io::Result<serve::listener::Progress> {
+        super::stage("fetch");
         let listener = Listener::early((host, port))?;
         let progress = listener.progress();
         progress.take_shutdown(keys);
@@ -808,8 +861,9 @@ mod agent {
 
     /// The listener [`bind_early`] bound, for the seat whose server binds `host:port`: `None`
     /// when no start bound one. A seat that asks another address than the one bound is refused
-    /// by name.
+    /// by name. The start ends here, and its stages are said ([`super::stage`]).
     pub fn take_early(host: &str, port: u16) -> io::Result<Option<Listener>> {
+        super::stages_end();
         let taken = EARLY.lock().unwrap_or_else(PoisonError::into_inner).take();
         match taken {
             None => Ok(None),
@@ -1717,4 +1771,32 @@ mod agent {
 pub(crate) fn slot_note_tests() -> MutexGuard<'static, ()> {
     static TESTS: Mutex<()> = Mutex::new(());
     TESTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::stages_line;
+    use std::time::{Duration, Instant};
+
+    /// A start's stages take all of its time: each runs to where the next begins and the last to the
+    /// bind, one named twice is summed where it first stood, and the sum is the total. A start that
+    /// named none says nothing. Mutant: the last stage left out (`ends` without `end`), whose seconds
+    /// then have no name.
+    #[test]
+    fn every_second_of_a_start_has_a_name() {
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        let stages = [
+            ("read", at(0)),
+            ("plan", at(500)),
+            ("lane", at(1500)),
+            ("plan", at(1750)),
+            ("open", at(2000)),
+        ];
+        assert_eq!(
+            stages_line(&stages, at(12_000)).as_deref(),
+            Some("start stages total_s=12.00 read_s=0.50 plan_s=1.25 lane_s=0.25 open_s=10.00")
+        );
+        assert_eq!(stages_line(&[], at(1)), None);
+    }
 }

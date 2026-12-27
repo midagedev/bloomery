@@ -3458,6 +3458,26 @@ fn node_lend_is_unset_unless_asked() {
     assert!(e.to_string().contains(NODE_LEND), "{e}");
 }
 
+/// The card pages' lever: unset is its own state, which a host's settings read as a drop the load may
+/// turn into a keep; `0` and `1` are the caller's word; anything else is refused by name. Mutant:
+/// `card_dontneed_set` answering `Some(true)` when unset, which takes the load's rule away.
+#[test]
+fn card_dontneed_is_unset_unless_asked() {
+    let ask =
+        |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.card_dontneed_set());
+    assert_eq!(ask(&[]).unwrap(), None);
+    assert_eq!(ask(&[(CARD_DONTNEED, "0")]).unwrap(), Some(false));
+    assert_eq!(ask(&[(CARD_DONTNEED, "1")]).unwrap(), Some(true));
+    let e = ask(&[(CARD_DONTNEED, "keep")]).expect_err("a word is not a flag");
+    assert!(e.to_string().contains(CARD_DONTNEED), "{e}");
+    assert!(
+        read(&env::<&str>(&[]), Scope::Every)
+            .unwrap()
+            .host()
+            .card_dontneed
+    );
+}
+
 /// The node link's pump ([`Scope::LinkPump`]): a load has one only when
 /// [`TIER_NODES`] names a node and [`TIER_LINK`] crosses it over `rdma` or `tcp`;
 /// then unset asks the default, a floating pump ([`LinkPump::FloatDefault`]),

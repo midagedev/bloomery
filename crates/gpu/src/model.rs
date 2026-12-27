@@ -55,7 +55,7 @@ use crate::host::swap_source::{FileSwap, ResidencyGlue, ResidencySpec};
 use crate::hybrid::{Boundary, BoundaryShape, Chain, HostResidency, Hybrid, Refusal, SlotMap};
 use crate::parts::PartsRead;
 use crate::watchdog;
-use crate::weights::{CardOf, HEAD_TENSOR, StackRooms, Weights, head_tensor};
+use crate::weights::{CardOf, HEAD_TENSOR, StackRooms, Weights, card_ranges, head_tensor};
 use crate::{Gpu, GpuError, Graph, NodeInfo};
 use bloomery_levers::{ChurnHosting, HostCfg, NvTierMem};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
@@ -67,11 +67,15 @@ use model::moe::HostLayer;
 use model::placement::card_made::{CardPhase, CardReading};
 use model::placement::churn::ChurnPool;
 use model::placement::heads::HeadLayout;
+use model::placement::host_lock::{
+    CardPageRoom, CardPages, HostSet, PageDrop, ReadOrder, cache_budget, card_file_bytes,
+    card_pages,
+};
 use model::placement::load_progress::{self, Step};
 use model::placement::need_hook;
 use model::placement::workstation::{self, ArenaGrant, HostNeed};
 use model::placement::{ArenaFloor, ExpertList, HeadSite, Plan};
-use model::r8file::R8Source;
+use model::r8file::{HostR8, R8Source};
 use runtime::costs::Store;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -2965,7 +2969,7 @@ pub enum CardBytes<'a> {
     File,
     /// A part source's, for a file that is a checkpoint folder's header
     /// (`gguf::Split::header_only`): card `card` of `plan` loaded on the stream, each part's file
-    /// pages released when the host config's `card_dontneed` asks (`crate::parts::PlacedSource`).
+    /// pages released where the load's `card_pages` line says dropped (`crate::parts::PlacedSource`).
     Parts(&'a dyn PartsLoad),
 }
 
@@ -3050,17 +3054,19 @@ pub trait PartsLoad: Send {
 /// and `derive`: the drive and the driver's JIT do not share a resource, and
 /// the upload's reads of the card segments and the walk's reads of the host
 /// segments are different bytes of one drive. The upload releases a card
-/// segment's pages as it stages it (whole pages inside the segment only), so
+/// segment's pages as it stages it (whole pages inside the segment only, and
+/// none the host set holds: [`load_card_pages`]), so
 /// it never drops a page of the host set. The body needs the host set, so the
 /// helper is joined before it, and the time that join waits is the load's
 /// `host_set` phase. A failure of the card side ends the load only once the
-/// walk has ended too: the walk has no cancel. A plan whose host set also
+/// walk has ended too: the walk has no cancel. Two loads walk after the
+/// upload and derive instead. A plan whose host set also
 /// holds experts of card segments (`extra`, the residency machine's churn
-/// pool) reads them in and locks them where the upload releases the card
-/// segments' pages, so that load keeps the old order: the walk after the
-/// upload and derive. The host need counts on that order: a part source's
+/// pool): the walk maps the pages the upload read and left, and the host need
+/// counts on that order, as a part source's
 /// reads end with the upload, so the need holds them and `extra` never at
-/// once ([`HostNeed::read_room`]).
+/// once ([`HostNeed::read_room`]). And a file on one disk that seeks
+/// ([`ReadOrder`]), where the two would take the head from each other.
 #[allow(
     clippy::too_many_arguments,
     reason = "the load's file and where its card bytes come from, its plan and card, the host's levers, the extra and known host runs, the stacks held as rooms and the derive (rust-quality R8)"
@@ -3114,10 +3120,36 @@ fn placed_pre(
     let grant = need
         .grant(&reading, least)
         .map_err(|e| GpuError::plan(what, format!("{e}{}", plan.host.room_clause())))?;
+    let order = ReadOrder::of(file);
+    eprintln!("load_reads {order}");
+    let in_order = order.in_order();
+    // Held to the end of the load, so that the walk reads the sidecar the release was made beside.
+    let r8 = (!extra.is_empty())
+        .then(|| HostR8::at_load(file, host.r8))
+        .transpose()?;
+    let spare = match (&bytes, &r8) {
+        (CardBytes::File, Some(r8)) => {
+            let src = R8Source::of(file, r8)?;
+            let set = HostSet::of_with(src, plan, |_| true, extra);
+            Some(set.map_err(|e| GpuError::plan(what, e))?)
+        }
+        _ => None,
+    };
+    let read = (reading.0, need.bytes());
+    let pages = load_card_pages((file, &bytes), plan, host, read, spare.as_ref())?;
+    let release = match &bytes {
+        CardBytes::File if !pages.keep => Some(match spare {
+            Some(set) => PageDrop::sparing(file, set),
+            None => PageDrop::new(file),
+        }),
+        // A part source drops the pages behind its own reads.
+        CardBytes::File | CardBytes::Parts(_) => None,
+    };
     let walk = || HostResidency::at_load_with(file, plan, |_| true, host, extra, known);
     let card_side = || -> Result<(Gpu, Weights, [Duration; 3], Option<PartsRead>), GpuError> {
         let t = Instant::now();
-        let gpu = Gpu::with_device(ordinal)?;
+        let mut gpu = Gpu::with_device(ordinal)?;
+        gpu.card_pages_kept = Some(pages.keep);
         let context = t.elapsed();
         let t = Instant::now();
         let rooms = rooms.map(|(names, capacity)| {
@@ -3130,13 +3162,13 @@ fn placed_pre(
                     file,
                     plan,
                     card,
-                    host.card_dontneed,
+                    release,
                     rooms.as_ref(),
                 )?;
                 (w, None)
             }
             CardBytes::Parts(parts) => {
-                let (stream, release) = (gpu.stream(), host.card_dontneed);
+                let (stream, release) = (gpu.stream(), !pages.keep);
                 let (w, read) =
                     parts.load_roomed(stream, plan, card, release, room, rooms.as_ref())?;
                 (w, Some(read))
@@ -3147,11 +3179,7 @@ fn placed_pre(
         derive(gpu.stream(), file, layers.clone(), &mut weights)?;
         Ok((gpu, weights, [context, upload, t.elapsed()], read))
     };
-    // `extra` is experts of card segments the host set also reads in and may
-    // lock: their pages lie inside the segments the upload releases, so a walk
-    // beside the upload would lock a page the release is dropping. With none,
-    // the host set and the card segments share no whole page.
-    let (card_side, host_side, host_set) = if extra.is_empty() {
+    let (card_side, host_side, host_set) = if extra.is_empty() && !in_order {
         let (card, host, waited) = beside(what, walk, card_side)?;
         (card, Some(host), waited)
     } else {
@@ -3191,6 +3219,67 @@ fn placed_pre(
         },
         residency,
     ))
+}
+
+/// Whether the load of `plan` keeps the file pages of its card segments ([`card_pages`] over `room`,
+/// the host's reading and the load's need in bytes, the prompt cache's budget and every card's bytes),
+/// said on one line with why. It is the load's one answer: the stage card's upload follows it here, and
+/// the `Gpu` the load opens carries it to the expert tier cards opened after it, on this machine or on
+/// a node ([`Gpu::drops_card_pages`]). `spare` is the host set where it holds experts of card segments
+/// too: its pages stay either way, as the walk after the upload maps them, and the bytes they hold are
+/// the need's already. A caller whose [`HostCfg`] says no drop, and `BLOOMERY_CARD_DONTNEED` where it
+/// is set, are held to.
+///
+/// A checkpoint folder ([`CardBytes::Parts`]) follows the answer too, and its line says that a restart
+/// may read it again all the same: its whole tensors are read past the page cache where the drive
+/// takes direct reads.
+fn load_card_pages(
+    (file, bytes): (&Split, &CardBytes<'_>),
+    plan: &Plan<'_>,
+    host: HostCfg,
+    room: (u64, u64),
+    spare: Option<&HostSet>,
+) -> Result<CardPages, GpuError> {
+    const WHAT: &str = "GpuModel::load_placed";
+    let asked = if host.card_dontneed {
+        bloomery_levers::Levers::from_env()
+            .map_err(|e| GpuError::plan(WHAT, e))?
+            .card_dontneed_set()
+    } else {
+        Some(false)
+    };
+    let cards = plan.cards.len();
+    let card = match spare {
+        None => card_file_bytes(plan.model, &plan.rows).map_err(|e| GpuError::plan(WHAT, e))?,
+        Some(set) => {
+            let mut sum = 0;
+            for c in 0..cards {
+                for (shard, at) in card_ranges(file, plan, c)? {
+                    let out = set.outside(shard, &at);
+                    sum += out.iter().map(|r| r.end - r.start).sum::<u64>();
+                }
+            }
+            sum
+        }
+    };
+    let (available, need) = room;
+    let pages = card_pages(
+        asked,
+        CardPageRoom {
+            available,
+            need,
+            cache: cache_budget(),
+            card,
+        },
+    );
+    let past = match bytes {
+        CardBytes::File => "",
+        CardBytes::Parts(_) => {
+            "; a checkpoint folder is read past the page cache where its drive takes direct reads"
+        }
+    };
+    eprintln!("card_pages cards={cards} {pages}{past}");
+    Ok(pages)
 }
 
 /// Run `background` on a helper thread beside `foreground` on this one, and

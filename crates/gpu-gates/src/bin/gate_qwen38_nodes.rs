@@ -816,8 +816,8 @@ mod gate {
     }
 
     /// The plan's tier as node 0 opens it on a node, its rows from `file`
-    /// and its shape a placeholder: each open clause is refused before the
-    /// shape is read.
+    /// and its shape a placeholder: a clause whose open the family reaches
+    /// sets the plan's ([`family_open`]).
     fn tier_open(plan: &Plan<'_>, file: &Split) -> Result<NodeOpen, GateError> {
         let t = TierOpen::of_machine(plan.machine)?
             .into_iter()
@@ -844,6 +844,24 @@ mod gate {
             layers: plan.model.layers,
             block: (0, 0),
         })
+    }
+
+    /// [`tier_open`]'s `open` as the family takes it on the node at `addr`: the
+    /// plan's shape, a block of one column and the node's own projection.
+    fn family_open(
+        c: &Common,
+        plan: &Plan<'_>,
+        mut open: NodeOpen,
+        addr: SocketAddr,
+    ) -> Result<NodeOpen, GateError> {
+        open.shape.hidden = usize::try_from(c.inputs.spec.hidden)?;
+        open.shape.n_used = usize::try_from(plan.model.experts_used)?;
+        open.block = (
+            1,
+            usize::try_from(model::arch::qwen35moe::place::tier_route_scratch_bytes(1))?,
+        );
+        open.project(plan, &TierNode::census_of(addr)?)?;
+        Ok(open)
     }
 
     /// The open clause: the plan's tier as node 0 opens it on the node at
@@ -935,15 +953,8 @@ mod gate {
     fn symlink_bind(c: &Common, plan: &Plan<'_>, file: &Split) -> Result<bool, GateError> {
         use std::os::unix::fs::OpenOptionsExt;
 
-        let mut open = tier_open(plan, file)?;
-        open.shape.hidden = usize::try_from(c.inputs.spec.hidden)?;
-        open.shape.n_used = usize::try_from(plan.model.experts_used)?;
-        open.block = (
-            1,
-            usize::try_from(model::arch::qwen35moe::place::tier_route_scratch_bytes(1))?,
-        );
         let (mut n1, addr) = node1(None, c.node_host.then_some(GATE_HOST_ROOM))?;
-        open.project(plan, &TierNode::census_of(addr)?)?;
+        let open = family_open(c, plan, tier_open(plan, file)?, addr)?;
         let target = std::env::temp_dir().join(format!("{NAME}-{}.target", std::process::id()));
         let alias =
             Path::new("/dev/shm").join(format!("bloomery-tier-{}-symlink", std::process::id()));
@@ -1019,8 +1030,9 @@ mod gate {
     /// The open clause on other bytes: a copy of `file` under
     /// `$BLOOMERY_DATA` whose one tier segment's first byte is flipped, its
     /// headers `file`'s, served by a second node 1; the plan's tier opened
-    /// on it is refused naming the segment's other bytes.
-    fn other_bytes_open(plan: &Plan<'_>, file: &Split, host: bool) -> Result<bool, GateError> {
+    /// on it loads, is refused naming the segment's other bytes, and leaves
+    /// that node 1 answering the next connection.
+    fn other_bytes_open(c: &Common, plan: &Plan<'_>, file: &Split) -> Result<bool, GateError> {
         let open = tier_open(plan, file)?;
         let hashed = open.rows.iter().try_fold(0u64, |sum, r| {
             let held = match &r.experts {
@@ -1085,13 +1097,21 @@ mod gate {
                 .next()
                 .ok_or_else(|| "a file of no shard".into())
         })();
+        let mut goes_on = false;
         let r = made.and_then(|copy| {
-            let (_n1, addr) = node1(Some(&copy), host.then_some(GATE_HOST_ROOM))?;
-            Ok(TierNode::open(addr, &open).map(drop))
+            let (_n1, addr) = node1(Some(&copy), c.node_host.then_some(GATE_HOST_ROOM))?;
+            let whole = family_open(c, plan, open.clone(), addr)?;
+            let r = TierNode::open(addr, &whole).map(drop);
+            // A node 1 that ended with the refused open answers no census.
+            let next = TierNode::census_of(addr).map(drop);
+            println!("open: node 1 on the copy answered the connection after it with {next:?}");
+            goes_on = next.is_ok();
+            Ok(r)
         });
         let r = remove_open_copy(&dir, r)?;
-        let ok = matches!(&r, Err(e) if e.to_string().contains("hold other bytes")
-            && e.to_string().contains(&row.name));
+        let ok = goes_on
+            && matches!(&r, Err(e) if e.to_string().contains("hold other bytes")
+                && e.to_string().contains(&row.name));
         println!(
             "{} open: node 1 on the copy answered the plan's tier with {r:?}",
             if ok { "ok" } else { "FAIL" }
@@ -2385,7 +2405,7 @@ mod gate {
         tier::sc("open: node 1 refuses a segment of other experts than the tier's set")?;
         pass &= swapped_open(c, &plan, &file, addr)?;
         tier::sc("open: node 1 refuses a copy of the file whose tier segment holds other bytes")?;
-        pass &= other_bytes_open(&plan, &file, c.node_host)?;
+        pass &= other_bytes_open(c, &plan, &file)?;
         tier::sc(
             "bind: node 1 refuses a symlink and leaves its target unchanged after disconnect",
         )?;

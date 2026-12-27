@@ -1117,11 +1117,13 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         yielded("its tap on the model", e)?;
         (block, asked) = (None, None);
     }
+    bloomery_gpu_gates::start::stage("capture");
     let mut s = loaded.ready(&mut log)?;
     if a.giveback == KvGiveback::Reset {
         F::set_kv_giveback(s.model_mut(), KvGiveback::Reset)?;
     }
     <F::Body as Batch>::Sequences::add(&mut s, a.slots)?;
+    bloomery_gpu_gates::start::stage("draft");
     // The block draft's own buffers, like the slots', before the ring.
     let block = match (&asked, block) {
         (Some(Asked::Block(width)), Some(d)) => {
@@ -1139,12 +1141,14 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         }
         _ => None,
     };
+    bloomery_gpu_gates::start::stage("stream");
     // The expert stream after every buffer the open makes: a started ring takes the card's free
     // bytes past its keep.
     if let Some(line) = F::xstream(s.model_mut(), a.xstream, a.place, a.residency)? {
         eprintln!("{line}");
     }
     log.record(s.model())?;
+    bloomery_gpu_gates::start::stage("draft");
     let drafted: Option<Box<dyn SeatDraft<F::Body>>> = match asked {
         Some(Asked::Lookup(width)) => {
             let d = F::lookup(&mut s, width)?;
@@ -1176,6 +1180,7 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         }),
         None => None,
     };
+    bloomery_gpu_gates::start::stage("stats");
     let mut census = record::host_tier::CensusSpan::default();
     census.mark(
         "load",
@@ -1196,6 +1201,7 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
     } else {
         None
     };
+    bloomery_gpu_gates::start::stage("vision");
     // The encoder after the model's captures: its tower loads on the card the plan seated.
     #[cfg(feature = "vision")]
     let vision = vision_seat::open_resident(s.model().gpu().context(), a.vision.take())?;

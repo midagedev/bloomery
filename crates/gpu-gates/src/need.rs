@@ -9,9 +9,9 @@
 #[cfg(feature = "gpu")]
 use bloomery_levers::{need_levers, nvtier_levers};
 use model::placement::Plan;
-#[cfg(feature = "gpu")]
-use model::placement::need_hook;
 use model::placement::workstation::{HostNeed, Hosting};
+#[cfg(feature = "gpu")]
+use model::placement::{host_lock, need_hook};
 
 use crate::GateError;
 #[cfg(feature = "gpu")]
@@ -76,7 +76,8 @@ pub fn of(plan: &Plan<'_>, extra: u64, cache_ram: u64) -> Result<Need, GateError
     of_with(plan, extra, cache_ram, how, place)
 }
 
-/// The `need` record of `plan`, staged for the load's hook: the caller prints
+/// The `need` record of `plan`, staged for the load's hook, and the prompt
+/// cache's budget stated to the load ([`host_lock::note_cache_budget`]): the caller prints
 /// it where the plan's own record is printed. A caller that prints a plan's
 /// records itself ([`print`] is the one that prints) builds this beside them.
 #[cfg(feature = "gpu")]
@@ -90,6 +91,7 @@ pub fn staged(plan: &Plan<'_>, extra: u64, cache_ram: u64) -> Result<Record, Gat
         plan.host.nvme_expert_bytes,
     );
     need_hook::stage(&record::need(&need).line());
+    host_lock::note_cache_budget(cache_ram);
     Ok(record::need(&need))
 }
 
