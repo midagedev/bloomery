@@ -76,7 +76,7 @@ use runtime::seqstate::{Kept, Take};
 use runtime::stores::PosBuf;
 
 use crate::batch::rows::{MAX_ROWS, RowsPass};
-use crate::batch::{PassShape, PlacedPass};
+use crate::batch::{BulkPrompt, PassShape, PlacedPass};
 use crate::draft_tap::DraftTap;
 use crate::placed::{LOAD_ROWS, Open, Placed};
 
@@ -490,6 +490,9 @@ pub struct Body {
     /// Every position's rope row at the sparse layers' base: the selector's table.
     pub(crate) rope_rows: RopeRows,
     pub(crate) taps: Option<Taps>,
+    /// The long prompt's walks of whole layers, once armed ([`Body::arm_bulk`]). Before the host tier's
+    /// side: its copies end before the slots they fill are freed.
+    pub(crate) bulk: Option<Box<BulkPrompt>>,
     /// The position the stores stand at: the next step's.
     pub(crate) held: u32,
     /// The rings and the engram history at chosen positions: what a cut goes back to.
@@ -913,7 +916,7 @@ impl Body {
     }
 
     /// The reads of the engram table's rows held ahead for a prompt call: what a call that stopped
-    /// left, none after a reset, and never one on a load with experts on the host.
+    /// left and none after a reset; on a load with experts on the host, a walk of whole layers' alone.
     #[must_use]
     pub fn rows_read_ahead(&self) -> usize {
         self.host.table.as_ref().map_or(0, |t| t.read.held())
@@ -1231,6 +1234,7 @@ impl Body {
             },
             rope_rows,
             taps: None,
+            bulk: None,
             held: 0,
             ckpt,
             placed: None,
@@ -1505,7 +1509,9 @@ pub(crate) fn cx<'a>(gpu: &'a Gpu, w: &'a Weights, k: &'a Kernels, sh: &Shape) -
 
 impl ChainBody for Body {
     type Input = DecodeInput;
-    type Host = Placed;
+    /// The body itself, on a placed load ([`ChainBody::host`]): a boundary waits for the slots a long
+    /// prompt lent ([`TierBody::residency_ready`]).
+    type Host = Body;
     const UNHOSTED_POOL: bloomery_levers::UnhostedPool = bloomery_levers::UnhostedPool::NotCarried;
 
     fn arch() -> Arch {
@@ -1552,8 +1558,8 @@ impl ChainBody for Body {
     }
 
     /// The engram history back to a fresh sequence, the table's rows a stopped call left read ahead
-    /// dropped, the position to 0, the cache rooms' pages
-    /// given back, the host tier settled, a fork a failed step left open joined and every
+    /// dropped, the position to 0, the slots a long prompt lent holding their experts again, the cache
+    /// rooms' pages given back, the host tier settled, a fork a failed step left open joined and every
     /// checkpoint dropped. The other stores need nothing: a window layer's flash
     /// reads only the slots its position reaches, a sparse layer's selector only the pools and
     /// rows before its count, and each row below the count is written by its own step first.
@@ -1570,6 +1576,7 @@ impl ChainBody for Body {
         }
         self.giveback.phases.clear = t0.elapsed();
         self.join_forks();
+        self.settle_bulk()?;
         self.settle_rooms()?;
         if let Some(p) = self.placed.as_mut() {
             let t_settle = Instant::now();
@@ -1615,8 +1622,8 @@ impl ChainBody for Body {
         0..self.layers.len()
     }
 
-    fn host(&mut self) -> Option<&mut Placed> {
-        self.placed.as_mut()
+    fn host(&mut self) -> Option<&mut Body> {
+        self.placed.is_some().then_some(self)
     }
 }
 
@@ -1638,6 +1645,10 @@ impl TierBody for Body {
 
     fn residency_parts(&mut self) -> Option<ResidencyParts<'_, HostRun>> {
         self.placed.as_mut().and_then(TierBody::residency_parts)
+    }
+
+    fn residency_ready(&mut self) -> Result<(), GpuError> {
+        self.settle_bulk()
     }
 
     fn serve_chain(&mut self, chain: Chain) -> Result<(), GpuError> {

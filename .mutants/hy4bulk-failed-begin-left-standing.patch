@@ -1,0 +1,14 @@
+# hy4bulk mutant failed-begin-left-standing
+# clause: gate-gpu-hy4-pp: a reset after a failed Begin
+diff --git a/crates/gpu/src/host/bulk_layers.rs b/crates/gpu/src/host/bulk_layers.rs
+index aee882a33..e9999e870 100644
+--- a/crates/gpu/src/host/bulk_layers.rs
++++ b/crates/gpu/src/host/bulk_layers.rs
+@@ -606,7 +606,6 @@ impl BulkLayers {
+                 Ok(made)
+             })
+             .map_err(|e| {
+-                let e = self.room.lane().end_unread(e);
+                 // A way back that failed too stands in every later settle ([`BulkHost::settle`]).
+                 let _ = self.give_back(stream);
+                 e

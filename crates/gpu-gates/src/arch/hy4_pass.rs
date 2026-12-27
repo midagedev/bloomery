@@ -10,8 +10,11 @@
 //! machine. The chunks' attention is `BLOOMERY_PROMPT_ATTENTION`'s ([`bloomery_levers::prompt_attention`]),
 //! so a shape's bytes are those of the launches that run.
 
-use bloomery_gpu_hy4::{PassShape, SHAPES, WIDE_SHAPE, pass_bytes, pass_host_bytes, whole_shapes};
-use bloomery_levers::{PromptAttention, PromptLast};
+use bloomery_gpu_hy4::{
+    PASS_ROWS, PassShape, SHAPES, WIDE_SHAPE, pass_bytes, pass_host_bytes, whole_shapes,
+};
+use bloomery_levers::{Levers, PromptAttention, PromptLast};
+use model::arch::hy4::bulk::bulk_host_bytes;
 use model::arch::hy4::place::{PlaceError, PlanInputs, stream_ring};
 use model::placement::Machine;
 
@@ -35,17 +38,30 @@ pub struct Picked {
 pub use pass_pick::NoShape;
 
 /// `inputs` for the plan of a pass of `shape` at `ctx` positions: the shape's bytes
-/// ([`pass_bytes`]) the prompt reserve, its page-locked bytes ([`pass_host_bytes`]) the host's
-/// prompt term, and the stream's ring where `inputs` carry one ([`PlanInputs::with_pass_reserve`]).
+/// ([`pass_bytes`]) the prompt reserve, its page-locked bytes ([`pass_host_bytes`]) and those of a long
+/// prompt's walks ([`bulk_staging`]) the host's prompt term, and the stream's ring where `inputs` carry
+/// one ([`PlanInputs::with_pass_reserve`]).
 pub fn inputs_for(
     inputs: &PlanInputs,
     ctx: usize,
     shape: PassShape,
 ) -> Result<PlanInputs, GateError> {
+    let staged = pass_host_bytes(&inputs.hp, ctx, shape)? + bulk_staging(inputs, shape)?;
     Ok(inputs
         .clone()
         .with_pass_reserve(pass_bytes(&inputs.hp, ctx, shape)?)
-        .with_prompt_host(pass_host_bytes(&inputs.hp, ctx, shape)?))
+        .with_prompt_host(staged))
+}
+
+/// The host bytes a load of `shape` holds for the walks of whole layers ([`bulk_host_bytes`]): 0 under
+/// `BLOOMERY_BULK_PROMPT=off`, and for a shape of units no host union reads, which only a load with every
+/// routed expert on the card takes.
+pub fn bulk_staging(inputs: &PlanInputs, shape: PassShape) -> Result<u64, GateError> {
+    let levers = Levers::from_env().map_err(|e| e.to_string())?;
+    if shape.rows > PASS_ROWS || levers.bulk_prompt() == Some(false) {
+        return Ok(0);
+    }
+    Ok(bulk_host_bytes(inputs)?)
 }
 
 /// `inputs` for a load whose prompt calls stream their host experts: the stream's ring at its

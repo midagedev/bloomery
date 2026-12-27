@@ -120,6 +120,39 @@
 //!   with card experts and some with none (a small card, a long context): the load makes its pass,
 //!   and set `e`'s walk passes the two forced halves, then [`CONT_STEPS`] steps. FAIL-first: without
 //!   the survey's skip of a layer with no stack on the card, the load is refused.
+//! - `long_prompt_copies_whole_layers`: a prompt of [`BULK_IDS`] ids whose routed layers read every expert
+//!   on the card, the off-card ones copied a layer ahead (`BLOOMERY_BULK_PROMPT`), on a load with a host
+//!   share under a `mid` word: once as one walk wider than the pass's rows, its own rows beside the
+//!   segments, once as walks of the pass's rows. The host serves no slot, and the argmax, the logits, every
+//!   row of the stores a later launch reads and the draft's tap are those of a load that holds every expert
+//!   on the card, bit for bit: also behind the pick that ends the call, with a media span's rows across two
+//!   pieces of the stages, and after a call refused part-way. A call of one id under the least is the units'
+//!   own, bit for bit. A load with every expert on the card refuses the lever's `on` by name and words its
+//!   unset, and so does a load whose card's experts lend too little; a ring of no segment is refused by name.
+//!   Those walks take two segments in turn, in room of the gate's own. The same prompts run on a load that
+//!   holds most experts on the card, whose slots lend the walks ONE segment and the wide walk's rows. Behind
+//!   them every expert's bytes are in its slot again; [`CONT_STEPS`] steps behind a call that begins a
+//!   sequence, and behind one that goes on, are those of the same calls with nothing lent, and the units'
+//!   prompt and its steps those of the load before it lent a slot, bit for bit; a span the card refuses
+//!   leaves the call to walks of the pass's rows and is said once, and a loan that stops at a lender is
+//!   refused by its name. On both loads a copy that fails (the first, found before the call is open or by
+//!   the walk, and the last layer's, once the call's last launch is queued), at a sequence's beginning and
+//!   behind decode steps, ends the call by the lane's own error, poisons nothing, and behind a reset the
+//!   prompt is whole.
+//!   NOT COVERED: two segments that are both lent, which is what a load that serves takes. The fixture's four
+//!   routed layers lend 729,808,896 B at the most, at any card budget, and two segments take 783,286,784
+//!   [derived]; a file of five such layers would lend them, one of six the wide walk's rows beside them.
+//!   Mutants, each red here: `r0` left out of
+//!   `to` in `Ahead::embedding_piece` (the wide walk's rows past the first piece); `read_rows` without its
+//!   `min` (the wide walk ends by name); `std::mem::swap(&mut self.cap, ..)` left out of `WideRows::swap` (the
+//!   same); `self.layers.read(call, stream)?` left out of the walk (the second routed layer reads the first's
+//!   copies); `prompt.keep_sel = false` there (the tap's lists alone). And of the ends of a call: `end_pass(gpu,
+//!   ran)` for `end_call(gpu, WHAT, ran)` in `BulkLayers::close`, which waits for nothing (the last layer's
+//!   copies fail unseen, and the reset behind them is refused); `end_unread` left out of
+//!   `BulkLayers::open_beside` (the first copy's failure refuses the reset); `give_back` left out of it (a
+//!   lent load's next call finds the slots owed); `.skip(1)` behind `chunk_by` in `BulkHost::queue_back` (the
+//!   slots' bytes); `.chain([cap])` left out of `Body::whole_walk` (the refused span leaves the call to the
+//!   units).
 //! - `placed_pass_attends_by_its_word`: the two words' loads make different bytes of rows, since only
 //!   the segment launches keep partials. Without it a word that never reached the pass would walk one
 //!   attention twice and pass every clause above.
@@ -185,11 +218,14 @@ mod gate {
     use crate::gate_card;
     use crate::placed_load::{self, CTX as PLACED_CTX, HOST_CFG};
     use crate::residency_clauses;
-    use bloomery_gpu::host::served::TierBody;
+    use bloomery_gpu::host::bulk::{HeldFailure, LoanStep};
+    use bloomery_gpu::host::bulk_layers::Seats;
+    use bloomery_gpu::host::served::{TierBody, prompt_pass};
     use bloomery_gpu::host::swap::Residency;
     use bloomery_gpu::host::xstream::{Costs, XLayer, XMode, XReport, XStreamBody};
     use bloomery_gpu::latent::POOL;
-    use bloomery_gpu::{Gpu, GpuModel};
+    use bloomery_gpu::media::{MediaBody, MediaSpan};
+    use bloomery_gpu::{Gpu, GpuError, GpuModel};
     use bloomery_gpu_gates::rel::rel;
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
     use bloomery_gpu_gates::{GateError, RefManifest, checks_failed, open_split, verdict};
@@ -198,16 +234,20 @@ mod gate {
         Cfg, HeldAttention, KeyRows, Prompt, Q_MAX, WalkTaps, stage_width,
     };
     use bloomery_gpu_hy4::{
-        Body, PASS_ROWS, PassShape, SHAPES, TAP_STAGES, WHOLE_SHAPE, WIDE_SHAPE, pass_terms,
-        prompt, prompt_placed,
+        Body, BulkArm, LiveStores, PASS_ROWS, PassShape, SHAPES, TAP_STAGES, WHOLE_SHAPE,
+        WIDE_SHAPE, arm_draft, pass_terms, prompt, prompt_placed,
     };
     use bloomery_levers::{PromptAttention, PromptLast};
     use model::arch::Arch;
+    use model::arch::hy4::bulk::BULK_SEGMENTS;
     use model::arch::hy4::place::PlanInputs;
     use model::placement::{UnifiedPool, workstation};
     use refset::arch::hy4::fixture::{self, A, B, C, D, E};
     use refset::arch::prompt_tables;
     use runtime::prompt::CallEnd;
+    use std::collections::BTreeMap;
+    use std::ops::Range;
+    use std::time::{Duration, Instant};
 
     /// The gate's name: the recipe's and the refusals'.
     const NAME: &str = "gate_hy4_pp";
@@ -258,6 +298,32 @@ mod gate {
         card_us_fixed: 90.0,
         card_us_per_col: 2.0,
     };
+    /// The pass of the whole-layer clause's loads: fewer rows than its prompt, and stages of fewer n-gram
+    /// rows than one read of the table takes.
+    const BULK_SHAPE: PassShape = PassShape::walk(PASS_ROWS, 2);
+    /// The whole-layer clause's ids: one walk of [`BULK_WIDE`] rows, or two of [`BULK_SHAPE`]'s.
+    const BULK_IDS: usize = 1_900;
+    const BULK_WIDE: usize = 2_048;
+    /// The fewest ids the clause streams whole layers for: two walks of [`BULK_IDS`] hold as many each.
+    const BULK_LEAST: usize = 900;
+    /// The last card slots of a layer the clause streams as if they were lent.
+    const BULK_PAST: usize = 2;
+    /// The share of the routed experts' card bytes the clause's lent load leaves to the host: 8 experts a
+    /// layer of the fixture's four. A layer lends the upper half of its slots, so they lend 348 pages of
+    /// 2 MiB at the most, one segment and the rows of a walk of [`BULK_WIDE`] take 296 of them, and two
+    /// segments take 374: the lent load's walks have one [derived].
+    const BULK_HOST_SHARE: u64 = 64;
+    /// What staging an expert waits, so the copies come slower than the walk reads them.
+    const BULK_PACE: Duration = Duration::from_micros(200);
+    /// How long after the first of a layer's held copies is queued they fail: past the last launch of a call
+    /// of one walk, so nothing but its end asks for them. And how long that first one is waited for.
+    const BULK_LATE: Duration = Duration::from_millis(200);
+    const BULK_LATE_BOUND: Duration = Duration::from_secs(10);
+    /// The ids of the prompt that opens the sequence a failing call goes on from.
+    const BULK_OPENING: usize = 64;
+    /// The positions of the clause's media span: across the first piece of [`BULK_SHAPE`]'s stages and the
+    /// next.
+    const BULK_IMAGE: Range<usize> = 1_000..1_060;
     /// The decode steps after a prompt that read its stores.
     const CONT_STEPS: usize = 8;
     /// Positions of every store: the big prompt and the continuation.
@@ -1144,7 +1210,663 @@ mod gate {
         }
         ok &= placed_pass_streams(m, (inputs, machine), (e, attention))?;
         ok &= placed_pass_beside_bare_layers(m, (inputs, machine), (e, attention))?;
+        ok &= long_prompt_copies_whole_layers((inputs, machine), (e, attention))?;
         Ok((ok, made))
+    }
+
+    /// What a prompt call left: its argmax, its logits row's bits, the stores' live rows, and the draft's
+    /// tap of its last row (each tapped layer's list, the hidden row's bits).
+    struct Stood {
+        token: u32,
+        logits: Vec<u32>,
+        stores: LiveStores,
+        lists: Vec<Vec<u32>>,
+        hidden: Vec<u32>,
+    }
+
+    impl Stood {
+        /// The parts of the two that differ, by name.
+        fn parted(&self, other: &Stood) -> Vec<&'static str> {
+            [
+                ("argmax", self.token == other.token),
+                ("logits", self.logits == other.logits),
+                ("stores", self.stores == other.stores),
+                ("tapped lists", self.lists == other.lists),
+                ("tapped row", self.hidden == other.hidden),
+            ]
+            .into_iter()
+            .filter(|&(_, same)| !same)
+            .map(|(part, _)| part)
+            .collect()
+        }
+    }
+
+    /// `ids` from a reset model as one call, the rows of `span` in place of its positions' embeddings: what
+    /// it left. The draft's tap is armed over `tapped`.
+    fn stood(
+        m: &mut GpuModel<Body>,
+        (ids, span): (&[u32], Option<&MediaSpan<'_>>),
+        tapped: &[usize],
+    ) -> Result<Stood, GateError> {
+        m.reset()?;
+        let token = match span {
+            None => prompt_placed(m, ids)?,
+            Some(span) => prompt_pass(m, |m| {
+                Body::prefill_media(m, ids, std::slice::from_ref(span))
+            })?,
+        };
+        let bits = |row: &[f32]| -> Vec<u32> { row.iter().map(|x| x.to_bits()).collect() };
+        let logits = bits(&m.logits()?);
+        let (gpu, body) = (m.gpu(), m.body(NAME)?);
+        let lists = tapped
+            .iter()
+            .map(|&l| {
+                let t = body.draft_selected(l)?;
+                let live = t.counts.to_host_vec(gpu.stream())?[0] as usize;
+                let mut list = t.list.to_host_vec(gpu.stream())?;
+                list.truncate(live);
+                Ok(list)
+            })
+            .collect::<Result<Vec<_>, GateError>>()?;
+        let hidden = body.draft_hidden()?.to_host_vec(gpu.stream())?;
+        Ok(Stood {
+            token,
+            logits,
+            stores: body.live_stores(gpu)?,
+            lists,
+            hidden: bits(&hidden[..body.hidden()]),
+        })
+    }
+
+    /// What a load of clause `long_prompt_copies_whole_layers` is held to: the prompt, one id under the
+    /// least of it, its media span and the tapped layers, and what the prompt leaves without the span and with
+    /// it on a load that holds every expert on the card.
+    struct BulkHeld<'a> {
+        ids: &'a [u32],
+        short: &'a [u32],
+        span: &'a MediaSpan<'a>,
+        tapped: &'a [usize],
+        want: Stood,
+        want_media: Stood,
+    }
+
+    impl BulkHeld<'_> {
+        /// `ids` from the load's own seats: the pick behind a long call moves them.
+        fn seeded(&self, m: &mut GpuModel<Body>, ids: &[u32]) -> Result<Stood, GateError> {
+            m.reset()?;
+            m.residency_reset()?;
+            stood(m, (ids, None), self.tapped)
+        }
+
+        /// The steps behind `short`, which the units run, from the load's own seats: units and steps read the
+        /// card's experts in their slots.
+        fn behind_units(&self, m: &mut GpuModel<Body>) -> Result<Steps, GateError> {
+            m.reset()?;
+            m.residency_reset()?;
+            let first = prompt_placed(m, self.short)?;
+            continuation(m, first, None)
+        }
+
+        /// The steps behind two calls of one sequence that walk, from the load's own seats: `ids`, in `walks`
+        /// walks, behind which the card's experts are picked, and the least of them once more, behind which
+        /// nothing is, so its first step is the first to read the slots it gave back. The same calls from the
+        /// same seats hold the same experts at every step, so what parts two rooms is what the slots hold.
+        fn behind_walks(&self, m: &mut GpuModel<Body>, walks: usize) -> Result<Steps, GateError> {
+            m.reset()?;
+            m.residency_reset()?;
+            let first = prompt_placed(m, self.ids)?;
+            let (mut ids, mut rows) = continuation(m, first, None)?;
+            let next = prompt_placed(m, &self.ids[..BULK_LEAST])?;
+            let (more, last) = continuation(m, next, None)?;
+            ids.extend(more);
+            rows.extend(last);
+            let took = m.body_parts(NAME)?.2.take_bulk().unwrap_or_default();
+            if (took.ids, took.walks) != (BULK_IDS + BULK_LEAST, walks + 1) {
+                return Err(format!(
+                    "steps behind walks: {} ids in {} walks of whole layers, want {} in {}",
+                    took.ids,
+                    took.walks,
+                    BULK_IDS + BULK_LEAST,
+                    walks + 1
+                )
+                .into());
+            }
+            Ok((ids, rows))
+        }
+
+        /// What `m` says before it lends a slot: its slots read as `lent` arms it, the steps with `own`'s room.
+        fn unlent(
+            &self,
+            m: &mut GpuModel<Body>,
+            lent: &BulkCase,
+            own: &BulkCase,
+        ) -> Result<Unlent, GateError> {
+            lent.arm(m)?;
+            let slots = BulkCase::slots(m)?;
+            own.arm(m)?;
+            Ok(Unlent {
+                slots,
+                units: self.behind_units(m)?,
+                walks: self.behind_walks(m, own.walks)?,
+            })
+        }
+    }
+
+    /// A continuation's ids and logits rows ([`continuation`]).
+    type Steps = (Vec<u32>, Vec<Vec<f32>>);
+
+    /// What a load says before it lends a slot: the bytes of every expert in the card's slots, the steps
+    /// behind the units, and those behind walks in room of the gate's own.
+    struct Unlent {
+        slots: BTreeMap<(usize, u32), u64>,
+        units: Steps,
+        walks: Steps,
+    }
+
+    /// Where the steps `got` part from `want`, bit for bit.
+    fn steps_part(what: &str, got: &Steps, want: &Steps) -> Option<String> {
+        if got.0 == want.0 && bits_equal(&got.1, &want.1) {
+            return None;
+        }
+        let (rel, at) = worst(&got.1, &want.1);
+        Some(format!(
+            "{what}: other steps, the farthest row {rel:.3e} at {at}, ids {:?} for {:?}",
+            got.0, want.0
+        ))
+    }
+
+    /// One way a load of the clause streams its prompt: where the copies land, in how many segments, the most
+    /// rows of a walk, and the walks the prompt takes then.
+    struct BulkCase {
+        name: &'static str,
+        seats: Seats,
+        segments: usize,
+        most: usize,
+        walks: usize,
+    }
+
+    /// Which copy of a call fails: its first, found before the call is open or by the walk, or every one of
+    /// its first walk's last layer, [`BULK_LATE`] after they are queued.
+    #[derive(Clone, Copy, Debug)]
+    enum Fails {
+        Begin,
+        First,
+        Last,
+    }
+
+    /// Let `held`'s copies fail [`BULK_LATE`] after the first of them is queued; after [`BULK_LATE_BOUND`]
+    /// where none is, for a call that ended before.
+    fn release_late(held: &HeldFailure) {
+        let t0 = Instant::now();
+        while held.layer().is_none() && t0.elapsed() < BULK_LATE_BOUND {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(BULK_LATE);
+        held.release();
+    }
+
+    /// The text of the error `ran` ended in, or the id it came to.
+    fn said(ran: Result<u32, GpuError>) -> String {
+        ran.map_or_else(|e| e.to_string(), |id| format!("no error, id {id}"))
+    }
+
+    impl BulkCase {
+        /// `m` streaming this way: the load line's words. The copies come slower than a walk reads them.
+        fn arm(&self, m: &mut GpuModel<Body>) -> Result<String, GateError> {
+            let mut arm = BulkArm {
+                seats: self.seats,
+                segments: self.segments,
+                least: BULK_LEAST,
+                most: self.most,
+                ..BulkArm::lent()
+            };
+            (arm.lane.fill_threads, arm.lane.pace) = (1, BULK_PACE);
+            let (gpu, w, body) = m.body_parts(NAME)?;
+            Ok(body.arm_bulk_at(gpu, w, arm)?)
+        }
+
+        /// What parts the prompt's call `what`, which left `got`, from `want` and from `walks` walks of whole
+        /// layers. The walks' count is taken, so the next call answers for its own.
+        fn parted(
+            m: &mut GpuModel<Body>,
+            what: &str,
+            (got, want): (&Stood, &Stood),
+            walks: usize,
+        ) -> Result<Vec<String>, GateError> {
+            let mut bad = Vec::new();
+            let parts = got.parted(want);
+            if !parts.is_empty() {
+                bad.push(format!("{what}: other {}", parts.join(", ")));
+            }
+            let body = m.body_parts(NAME)?.2;
+            let took = body.take_bulk().unwrap_or_default();
+            if (took.ids, took.walks) != (BULK_IDS, walks) {
+                bad.push(format!(
+                    "{what}: {} ids in {} walks of whole layers, want {BULK_IDS} in {walks} ({:?})",
+                    took.ids,
+                    took.walks,
+                    body.bulk_went()
+                ));
+            }
+            Ok(bad)
+        }
+
+        /// The prompt from a reset model behind what `what` names: what parts it from the card-whole load's.
+        fn again(
+            &self,
+            m: &mut GpuModel<Body>,
+            held: &BulkHeld<'_>,
+            what: &str,
+        ) -> Result<Vec<String>, GateError> {
+            let got = stood(m, (held.ids, None), held.tapped)
+                .map_err(|e| format!("{}: {what}: {e}", self.name))?;
+            Self::parted(m, what, (&got, &held.want), self.walks)
+        }
+
+        /// What parts the calls that end well, and the one refused by its last id, from what `held` says and
+        /// from `units`, the units' own answer to a call under the least; `off_card` the fewest experts a walk
+        /// copies.
+        fn answers(
+            &self,
+            m: &mut GpuModel<Body>,
+            held: &BulkHeld<'_>,
+            units: &Stood,
+            off_card: u64,
+        ) -> Result<Vec<String>, GateError> {
+            let mut bad = Vec::new();
+            let under = held.seeded(m, held.short)?.parted(units);
+            let idle = m.body_parts(NAME)?.2.take_bulk().is_none();
+            if !under.is_empty() || !idle {
+                bad.push(format!(
+                    "a call under the least: other {under:?}, streams nothing: {idle}"
+                ));
+            }
+            let before = census_of(m)?.0.batch_host_slots;
+            let got = held.seeded(m, held.ids)?;
+            let host = census_of(m)?.0.batch_host_slots - before;
+            let (took, picked) = {
+                let body = m.body_parts(NAME)?.2;
+                (
+                    body.take_bulk().unwrap_or_default(),
+                    body.take_bulk_reseat(),
+                )
+            };
+            let parts = got.parted(&held.want);
+            let least = off_card * self.walks as u64;
+            if !parts.is_empty()
+                || host != 0
+                || (took.ids, took.walks) != (BULK_IDS, self.walks)
+                || took.lane.experts < least
+                || picked.is_none()
+            {
+                bad.push(format!(
+                    "the call: other {parts:?}, {host} slots on the host, {} ids in {} walks (want \
+                     {BULK_IDS} in {}), {} experts copied (at least {least}), the pick behind it {picked:?}",
+                    took.ids, took.walks, self.walks, took.lane.experts
+                ));
+            }
+            println!(
+                "  {}: ids={} walks={} copied={} (at least {least}) host_slots={host} pick={picked:?}",
+                self.name, took.ids, took.walks, took.lane.experts
+            );
+            // The seats are the pick's now.
+            bad.extend(self.again(m, held, "the call behind its own pick")?);
+            let media = stood(m, (held.ids, Some(held.span)), held.tapped)?;
+            let what = "the call with a media span";
+            bad.extend(Self::parted(
+                m,
+                what,
+                (&media, &held.want_media),
+                self.walks,
+            )?);
+            let mut other = held.ids.to_vec();
+            other[BULK_IDS - 1] = u32::MAX;
+            m.reset()?;
+            let refusal = said(prompt_placed(m, &other));
+            if !refusal.contains("past the embedding's rows") {
+                bad.push(format!("an id past the vocabulary: {refusal}"));
+            }
+            m.body_parts(NAME)?.2.take_bulk();
+            bad.extend(self.again(m, held, "the call after a refused one")?);
+            Ok(bad)
+        }
+
+        /// The experts in the card's slots, each by its slot's bytes, from the load's own seats: a slot the way
+        /// back left wrong stays wrong there unless the pick behind the call moved its expert.
+        fn slots(m: &mut GpuModel<Body>) -> Result<BTreeMap<(usize, u32), u64>, GateError> {
+            m.reset()?;
+            m.residency_reset()?;
+            let (gpu, _, body) = m.body_parts(NAME)?;
+            Ok(body.card_digests(gpu)?)
+        }
+
+        /// The experts whose bytes are not in the card's slots as `unlent` read them.
+        fn unreturned(
+            m: &mut GpuModel<Body>,
+            unlent: &Unlent,
+            what: &str,
+        ) -> Result<Option<String>, GateError> {
+            let (now, stand) = (Self::slots(m)?, &unlent.slots);
+            let moved = stand
+                .iter()
+                .filter(|&(at, d)| now.get(at) != Some(d))
+                .count();
+            let whole = moved == 0 && now.len() == stand.len() && !stand.is_empty();
+            Ok((!whole).then(|| {
+                format!(
+                    "{what}: {moved} of {} experts are not in their slots, {} there",
+                    stand.len(),
+                    now.len()
+                )
+            }))
+        }
+
+        /// What a load that lends its slots owes beside its answers, `unlent` what it said before. The room is
+        /// given back: every expert's bytes in its slot again behind the prompt, the steps behind walks and
+        /// behind the units as they were, and a second prompt behind those steps whole. And a loan that fails
+        /// is told: the same answer in walks of `narrow` rows, the pass's own, where the card refuses the
+        /// span's mapping for the wide ones, and one that stops at a lender refused by its name, the prompt
+        /// after it whole.
+        fn lends(
+            &self,
+            m: &mut GpuModel<Body>,
+            held: &BulkHeld<'_>,
+            (unlent, narrow): (&Unlent, usize),
+        ) -> Result<Vec<String>, GateError> {
+            let mut bad = Vec::new();
+            bad.extend(Self::unreturned(m, unlent, "behind the calls")?);
+            let steps = held.behind_walks(m, self.walks)?;
+            bad.extend(steps_part("the steps behind walks", &steps, &unlent.walks));
+            bad.extend(self.again(m, held, "a second prompt behind the steps")?);
+            let units = held.behind_units(m)?;
+            bad.extend(steps_part(
+                "the units' steps behind the loan",
+                &units,
+                &unlent.units,
+            ));
+            if self.most > narrow {
+                let planted = m.body_parts(NAME)?.2.fail_next_loan(LoanStep::Fit, 0);
+                let got = stood(m, (held.ids, None), held.tapped)?;
+                let what = "the call whose wide span the card refuses";
+                let went = m.body_parts(NAME)?.2.bulk_went().unwrap_or_default();
+                let walks = BULK_IDS.div_ceil(narrow);
+                bad.extend(Self::parted(m, what, (&got, &held.want), walks)?);
+                let once = m.body_parts(NAME)?.2.bulk_went().is_none();
+                let named = went.contains("rows at a time") && went.contains("map into no span");
+                if !planted || !named || !once {
+                    bad.push(format!(
+                        "{what}: planted={planted}, says {went:?}, once={once}"
+                    ));
+                }
+            }
+            m.reset()?;
+            let planted = m.body_parts(NAME)?.2.fail_next_loan(LoanStep::Open, 1);
+            let refusal = said(prompt_placed(m, held.ids));
+            if !planted || !refusal.contains("lender 1: the planted failure") {
+                bad.push(format!(
+                    "a loan that stops at a lender: planted={planted}, {refusal}"
+                ));
+            }
+            m.body_parts(NAME)?.2.take_bulk();
+            bad.extend(self.again(m, held, "the call after a loan that stopped")?);
+            bad.extend(Self::unreturned(m, unlent, "behind the loan that stopped")?);
+            println!(
+                "  {}: given back: {} experts' slots, {} steps behind walks, {} behind the units; refused: \
+                 {refusal}",
+                self.name,
+                unlent.slots.len(),
+                steps.1.len(),
+                units.1.len()
+            );
+            Ok(bad)
+        }
+
+        /// What the prompt owes where a copy of its call `fails`, from the sequence's beginning or, where it
+        /// `goes_on`, behind an opening and decode steps: the lane's own error, whatever the card did on the
+        /// bytes that landed, a model no fault poisons, and behind a reset the prompt whole.
+        fn copy_fails(
+            &self,
+            m: &mut GpuModel<Body>,
+            held: &BulkHeld<'_>,
+            fails: Fails,
+            goes_on: bool,
+        ) -> Result<Vec<String>, GateError> {
+            let mut bad = Vec::new();
+            m.reset()?;
+            if goes_on {
+                let mut id = prompt_placed(m, &held.ids[..BULK_OPENING])?;
+                for _ in 0..CONT_STEPS {
+                    id = m.step(&[id])?;
+                }
+            }
+            let body = m.body_parts(NAME)?.2;
+            let (ran, named) = match fails {
+                Fails::Begin | Fails::First => {
+                    if !body.fail_next_bulk_copy(matches!(fails, Fails::Begin)) {
+                        return Err(format!("{}: no walks to fail a copy of", self.name).into());
+                    }
+                    (prompt_placed(m, held.ids), "planted failure)")
+                }
+                Fails::Last => {
+                    let late = body
+                        .hold_bulk_failures()
+                        .ok_or_else(|| format!("{}: no walks to fail a copy of", self.name))?;
+                    let ran = std::thread::scope(|s| {
+                        s.spawn(|| release_late(&late));
+                        prompt_placed(m, held.ids)
+                    });
+                    (ran, "planted failure, held)")
+                }
+            };
+            let own = matches!(&ran, Err(GpuError::Protocol { what: "BulkLane", detail })
+                if detail.starts_with("staging layer ") && detail.contains(named));
+            let (said, poison) = (said(ran), m.poisoned());
+            let what = format!("copy {fails:?} fails, goes_on={goes_on}");
+            if !own || poison.is_some() {
+                bad.push(format!("{what}: poisoned by {poison:?}: {said}"));
+            }
+            println!("  {}: {what}: {said}", self.name);
+            m.body_parts(NAME)?.2.take_bulk();
+            bad.extend(self.again(m, held, &format!("{what}, then the call again"))?);
+            Ok(bad)
+        }
+    }
+
+    /// Clause `long_prompt_copies_whole_layers` (the module header): `inputs` and `machine` the fixture's,
+    /// `e` set `e`'s ids, `attention` the pass's word.
+    fn long_prompt_copies_whole_layers(
+        (inputs, machine): (&PlanInputs, &model::placement::Machine),
+        (e, attention): (&[u32], PromptAttention),
+    ) -> Result<bool, GateError> {
+        const CLAUSE: &str = "long_prompt_copies_whole_layers";
+        const WHOLE: &str = "every routed expert is on the card";
+        if !tier::run_clause(CLAUSE, Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        if machine.unified().is_some() {
+            println!(
+                "{CLAUSE}: not run on a card that shares the host's memory: a load with every expert \
+                 there keeps its down rows in BF16, and no load copies experts"
+            );
+            return Ok(true);
+        }
+        let ctx = usize::try_from(PLACED_CTX)?;
+        let shape = BULK_SHAPE.attending(attention);
+        let tapped: Vec<usize> = (0..KINDS.len()).filter(|&l| KINDS[l].0).collect();
+        let ids = repeated(e, BULK_IDS);
+        // Rows of no token's: values within a fiftieth, as bf16.
+        let rows: Vec<u16> = (0..BULK_IMAGE.len() * inputs.hp.n_embd)
+            .map(|k| {
+                let unit = (k * 2_654_435_761 % 2_001) as f32 / 1_000.0 - 1.0;
+                ((unit / 50.0).to_bits() >> 16) as u16
+            })
+            .collect();
+        let span = MediaSpan {
+            at: BULK_IMAGE,
+            rows: &rows,
+        };
+        let pass_inputs = hy4_pass::inputs_for(inputs, ctx, shape)?;
+        let mut bad: Vec<String> = Vec::new();
+        // What the walks are held to: the same units over the card's own slots.
+        let (want, want_media) = {
+            let whole = pass_inputs.clone().card_whole();
+            let plan = whole.plan(
+                machine,
+                PLACED_CTX,
+                &model::placement::PlanLevers::default(),
+            )?;
+            let mut m = Body::open_placed_with(
+                open_split(Arch::Hy4, RECIPE)?,
+                (&plan, &whole),
+                0,
+                HOST_CFG,
+                (Some(shape), Residency::Off),
+            )?;
+            arm_draft(&mut m, &tapped)?;
+            let (gpu, w, body) = m.body_parts(NAME)?;
+            let unset = body.arm_bulk(gpu, w, None)?;
+            let on = body
+                .arm_bulk(gpu, w, Some(true))
+                .err()
+                .map_or_else(|| "accepted".to_owned(), |e| e.to_string());
+            println!("  {CLAUSE}: every expert on the card: {unset}; on: {on}");
+            if unset != format!("bulk_prompt=off ({WHOLE})") || !on.contains(WHOLE) {
+                bad.push(format!("a card-whole load says {unset:?} and {on:?}"));
+            }
+            (
+                stood(&mut m, (&ids, None), &tapped)?,
+                stood(&mut m, (&ids, Some(&span)), &tapped)?,
+            )
+        };
+        if want_media.parted(&want).is_empty() {
+            bad.push("the media span's rows moved nothing".to_owned());
+        }
+        let held = BulkHeld {
+            ids: &ids,
+            short: &ids[..BULK_LEAST - 1],
+            span: &span,
+            tapped: &tapped,
+            want,
+            want_media,
+        };
+        let half = placed_load::levers(&pass_inputs, machine, Tier::Fixture)?;
+        let most_on = {
+            let all = model::placement::PlanLevers::default();
+            let experts = pass_inputs.plan(machine, PLACED_CTX, &all)?.cards[0].expert_bytes;
+            let budget = (half.card_budget_bytes.every())
+                .ok_or_else(|| format!("{CLAUSE}: half the experts' plan names no budget"))?;
+            model::placement::PlanLevers {
+                card_budget_bytes: Some(budget + experts / 2 - experts / BULK_HOST_SHARE).into(),
+                ..all
+            }
+        };
+        let own = |name, most, walks| BulkCase {
+            name,
+            seats: Seats::Own { past: BULK_PAST },
+            segments: BULK_SEGMENTS,
+            most,
+            walks,
+        };
+        let lent = |name, most, walks| BulkCase {
+            name,
+            seats: Seats::Lent,
+            segments: 1,
+            most,
+            walks,
+        };
+        let narrow = shape.walk_rows();
+        let loads = [
+            (
+                "half the experts on the card",
+                half,
+                [own("wide", BULK_WIDE, 1), own("own rows", narrow, 2)],
+            ),
+            (
+                "most experts on the card",
+                most_on,
+                [
+                    lent("wide, lent", BULK_WIDE, 1),
+                    lent("own rows, lent", narrow, 2),
+                ],
+            ),
+        ];
+        for (load, levers, cases) in loads {
+            let plan = pass_inputs.plan(machine, PLACED_CTX, &levers)?;
+            let residency = residency_clauses::mid_of(&plan.n_l).ok_or_else(|| {
+                format!(
+                    "{CLAUSE}: no routed layer holds a pinned expert, a spare and a moving slot"
+                )
+            })?;
+            let mut m = Body::open_placed_with(
+                open_split(Arch::Hy4, RECIPE)?,
+                (&plan, &pass_inputs),
+                0,
+                HOST_RESIDENCY,
+                (Some(shape), residency),
+            )?;
+            arm_draft(&mut m, &tapped)?;
+            let units = held.seeded(&mut m, held.short)?;
+            {
+                // Neither load's four layers lend the two segments a load that serves takes.
+                let (gpu, w, body) = m.body_parts(NAME)?;
+                let unset = body.arm_bulk(gpu, w, None)?;
+                println!("  {CLAUSE}: {load}, {:?} a layer: {unset}", plan.n_l);
+                if !unset.starts_with("bulk_prompt=off (a long prompt borrows") {
+                    bad.push(format!("a load that lends too little says {unset:?}"));
+                }
+                let none = BulkArm {
+                    segments: 0,
+                    ..BulkArm::lent()
+                };
+                let none = body
+                    .arm_bulk_at(gpu, w, none)
+                    .unwrap_or_else(|e| e.to_string());
+                if !none.contains("a ring of no segment") {
+                    bad.push(format!("a ring of no segment says {none:?}"));
+                }
+            }
+            // Read ahead of every call that lends.
+            let unlent = match cases.iter().find(|c| c.seats == Seats::Lent) {
+                Some(lent) => Some(held.unlent(&mut m, lent, &own("nothing lent", narrow, 2))?),
+                None => None,
+            };
+            for case in cases {
+                let past = match case.seats {
+                    Seats::Own { past } => past as u64,
+                    Seats::Lent => 0,
+                };
+                // The fewest experts a walk copies: those off the card and the slots counted as lent.
+                let off_card: u64 = (plan.n_l.iter())
+                    .filter(|&&n| n > 0)
+                    .map(|n| inputs.hp.experts.n_expert as u64 - n + past)
+                    .sum();
+                let word = case.arm(&mut m)?;
+                let mut found = case.answers(&mut m, &held, &units, off_card)?;
+                if let Some(unlent) = &unlent {
+                    found.extend(case.lends(&mut m, &held, (unlent, narrow))?);
+                }
+                for (fails, goes_on) in [
+                    (Fails::Begin, false),
+                    (Fails::First, false),
+                    (Fails::Last, false),
+                    (Fails::Last, true),
+                ] {
+                    found.extend(case.copy_fails(&mut m, &held, fails, goes_on)?);
+                }
+                if let Some(unlent) = &unlent {
+                    let what = "behind the copies that failed";
+                    found.extend(BulkCase::unreturned(&mut m, unlent, what)?);
+                }
+                println!("  {CLAUSE}: {}: {word}", case.name);
+                bad.extend(found.iter().map(|b| format!("{}: {b}", case.name)));
+            }
+        }
+        let text = format!(
+            "attention={} ids={BULK_IDS} under_least={} media={BULK_IMAGE:?}",
+            attention.word(),
+            held.short.len()
+        );
+        Ok(placed_load::report(CLAUSE, &text, &bad))
     }
 
     /// Clause `placed_pass_beside_bare_layers` (the module header): `m` the whole-card model whose
@@ -1805,7 +2527,9 @@ mod gate {
             pass_inputs.prompt_reserve,
             verdict(within && rows == counted)
         );
-        let (staged, planned) = (made.host_bytes() as u64, pass_inputs.prompt_host);
+        // The stages the pass made, and the staging a long prompt's walks make when they are armed.
+        let lane = hy4_pass::bulk_staging(inputs, made.shape())?;
+        let (staged, planned) = (made.host_bytes() as u64 + lane, pass_inputs.prompt_host);
         let host = staged == planned && plan.host.prompt_bytes == planned;
         println!(
             "placed_pass_is_reserved page_locked={staged} counted={planned} in_the_plan={} {}",

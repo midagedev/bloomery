@@ -1704,7 +1704,11 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               the host sums none. A shorter walk runs under `BLOOMERY_XSTREAM`. Unset is off \
               there with no residency machine, too few card experts to lend, experts paged on the \
               drive or no memory for its buffers; `on` is then refused by name. Ling 3.3 (the \
-              ling33 seat) runs the same rule on walks of 700 ids and more, or 1,300 beside `split`.",
+              ling33 seat) runs the same rule on walks of 700 ids and more, or 1,300 beside `split`. \
+              Hy4-flash (the Hy4 seat) runs it on calls of 2,077 ids and more, beside any \
+              `BLOOMERY_XSTREAM`, in walks of up to 16,384 rows; the rows past the prompt pass's own \
+              lie in the borrowed room too, and where the card's experts lend room for the layers alone \
+              the walks are the pass's rows.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

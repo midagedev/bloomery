@@ -38,9 +38,11 @@
 //! recorded, so the caller asks again where it has waited for the reading stream anyway: before it
 //! reads what a layer's launches wrote ([`BulkLane::behind`]; the split of a layer's experts does),
 //! and at a pass's end, before the pass's result or a fault it raised counts
-//! ([`BulkLane::end_pass`]). Neither waits for anything more unless a copy failed.
+//! ([`BulkLane::end_pass`]). Neither waits for anything more unless a copy failed. A caller that has
+//! waited for nothing ends its call by [`BulkLane::end_call`], which waits for the copies itself.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -119,8 +121,9 @@ impl Group {
     }
 }
 
-/// The staging failures no [`BulkLane::take_failure`] or [`BulkLane::end_pass`] has taken: what the
-/// first said, and the lowest layer of a copy that failed.
+/// The staging failures no end of a pass or a call ([`BulkLane::end_pass`], [`BulkLane::end_call`]) and
+/// no [`BulkLane::take_failure`] has taken: what the first said, and the lowest layer of a copy that
+/// failed.
 #[derive(Default)]
 struct Failures(Mutex<Option<(usize, String)>>);
 
@@ -172,6 +175,33 @@ impl Failures {
             why = format!("{why}; behind it the pass came to: {}", others.join("; "));
         }
         Some(GpuError::protocol("BulkLane", why))
+    }
+
+    /// What a call that came to `ran` ends in: `land` waits for its copies to have landed, and `end`
+    /// picks the call's error where one of them failed, which is taken whatever `end` picked. `ran` as
+    /// it is where none did. Copies that did not land are the error, `ran`'s own beside theirs, and a
+    /// failure among them stays.
+    fn end_call<T>(
+        &self,
+        ran: Result<T, GpuError>,
+        land: impl FnOnce() -> Result<(), GpuError>,
+        end: impl FnOnce(Result<T, GpuError>) -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        if let Err(late) = land() {
+            return Err(match ran {
+                Ok(_) => late,
+                Err(e) => GpuError::protocol(
+                    "BulkLane",
+                    format!("the call failed ({e}), and its copies did not land ({late})"),
+                ),
+            });
+        }
+        if self.check().is_ok() {
+            return ran;
+        }
+        let ran = end(ran);
+        self.take();
+        ran
     }
 }
 
@@ -964,6 +994,47 @@ impl BulkLane {
         }
     }
 
+    /// What the call `what` that came to `ran` ends in, its launches enqueued and nothing waited for:
+    /// [`BulkLane::end_pass`] once the copies have landed, the wait made here. No failure of the
+    /// call's copies is left on return, so what the lane copies next, a loan's way back above all,
+    /// answers for itself alone.
+    ///
+    /// Where no copy failed `ran` comes back as it is, its last launches still running: the wait ends
+    /// with the last copy, before the launches that read it do, and a fault they raise is told by
+    /// whoever reads the word. Where one failed, the launches are waited for and the word is read.
+    pub(crate) fn end_call<T>(
+        &self,
+        gpu: &Gpu,
+        what: &'static str,
+        ran: Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        let land = || self.drain("BulkLane::end_call");
+        self.shared.failures.end_call(ran, land, |ran| {
+            let ran = match ran {
+                Ok(t) => match gpu.fault() {
+                    Ok(None) => Ok(t),
+                    Ok(Some(fault)) => Err(GpuError::fault(what, fault)),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(gpu.fault_behind(what, e)),
+            };
+            self.end_pass(gpu, ran)
+        })
+    }
+
+    /// The error of a call that came to `e` before it enqueued a launch: [`BulkLane::end_call`] where
+    /// there is no launch to wait for and no fault to read.
+    #[must_use]
+    pub(crate) fn end_unread(&self, e: GpuError) -> GpuError {
+        let failures = &self.shared.failures;
+        let land = || self.drain("BulkLane::end_unread");
+        let Err(e) = failures.end_call::<Infallible>(Err(e), land, |ran| {
+            let failed = failures.take_over(ran.as_ref().err());
+            failed.map_or(ran, Err)
+        });
+        e
+    }
+
     /// Wait until every copy issued has landed, then report a staging failure among them, here and
     /// on every later call until [`BulkLane::take_failure`].
     pub fn finish(&self) -> Result<(), GpuError> {
@@ -1149,10 +1220,22 @@ impl Loan {
         part_bytes: impl Fn(usize) -> &'a [usize],
         bytes: usize,
     ) -> Result<Option<Loan>, GpuError> {
-        let mut loan = Loan::up_to(stream, w, layers, part_bytes, bytes)?;
+        Loan::between(stream, w, layers, part_bytes, (bytes, bytes))
+    }
+
+    /// [`Loan::new`] of up to `most` bytes where the lenders hold `least`: a call borrows what
+    /// [`Loan::fit`] says of it.
+    pub fn between<'a>(
+        stream: &CudaStream,
+        w: &Weights,
+        layers: &[LoanLayer],
+        part_bytes: impl Fn(usize) -> &'a [usize],
+        (least, most): (usize, usize),
+    ) -> Result<Option<Loan>, GpuError> {
+        let mut loan = Loan::up_to(stream, w, layers, part_bytes, most)?;
         let slots: Vec<u32> = loan.lenders.iter().map(|l| l.slots).collect();
         let held = loan.map(stream, &slots)?;
-        Ok((bytes > 0 && held >= bytes).then_some(loan))
+        Ok((least > 0 && held >= least).then_some(loan))
     }
 
     /// A loan of up to `bytes` of the stacks of `layers`, whose slots take `part_bytes(layer)`:
@@ -1573,7 +1656,7 @@ impl BulkHost {
     /// failed and a way back that stopped are returned by name, on this call and every later one:
     /// the map names experts whose slots hold the call's scratch, and no reset puts that right. The
     /// lane does not tell a copy of the pass before from one of the way back; a caller that does
-    /// takes the pass's failure before [`BulkHost::give_back`] ([`BulkLane::end_pass`],
+    /// takes the pass's failure before [`BulkHost::give_back`] ([`BulkLane::end_call`],
     /// [`BulkLane::take_failure`]).
     pub fn settle(&mut self) -> Result<(), GpuError> {
         const WHAT: &str = "BulkHost::settle";
@@ -1652,6 +1735,12 @@ impl Rooms {
         self.at = (self.at + bytes.next_multiple_of(ALIGN)).min(self.bytes);
         // SAFETY: inside the span, which outlives the view ([`Rooms::over`]'s contract).
         Ok(unsafe { crate::tensor::borrowed(at, len, &self.ctx) })
+    }
+
+    /// The bytes a view of `len` elements takes of a room, its alignment with it.
+    #[must_use]
+    pub const fn taken<T>(len: usize) -> usize {
+        (len * size_of::<T>()).next_multiple_of(ALIGN)
     }
 
     /// Bytes left.
@@ -1768,6 +1857,45 @@ mod tests {
             assert_eq!([count(cause), count("a pick")], said, "{detail}");
             assert!(failures.take().is_none(), "taken once");
         }
+    }
+
+    /// The end of a call whose launches are only enqueued: a copy that fails while the end waits for
+    /// the copies is the call's error, nothing more is read where none fails, and none is left to the
+    /// loan's way back, not where a fault below the copies stays the error either. Mutants of
+    /// `Failures::end_call`: the check made ahead of `land` returns the clean call over the failed copy;
+    /// without the `take` the fault's case leaves the failure behind.
+    #[test]
+    fn a_calls_end_waits_for_the_copies_before_it_asks() {
+        let failures = Failures::default();
+        let fail = || {
+            failures.record(3, "expert 9".to_string());
+            Ok(())
+        };
+        let clean = failures.end_call(Ok(7), || Ok(()), |_| panic!("no copy failed"));
+        assert_eq!(clean.expect("the call's own answer"), 7);
+
+        let named = failures.end_call(Ok(7), fail, |ran| {
+            assert!(failures.outrank(ran.as_ref().err()));
+            failures.take_over(None).map_or(ran, Err)
+        });
+        assert!(
+            matches!(&named, Err(GpuError::Protocol { detail, .. }) if detail == "expert 9"),
+            "{named:?}"
+        );
+        assert!(failures.take().is_none(), "taken by the end");
+
+        let below = || GpuError::fault("pass", Fault::at(2, FaultSite::ExpertId));
+        let fault = failures.end_call(Ok(7), fail, |_| Err(below()));
+        assert!(matches!(fault, Err(GpuError::Fault { .. })), "{fault:?}");
+        assert!(failures.take().is_none(), "left to the way back");
+
+        let late = || Err(GpuError::protocol("drain", "not in time"));
+        let own = failures.end_call::<u32>(Err(below()), late, |_| panic!("not landed"));
+        let said = own.expect_err("copies on their way").to_string();
+        assert!(
+            said.contains("not in time") && said.contains(FaultSite::ExpertId.cause()),
+            "{said}"
+        );
     }
 
     fn lender(layer: usize, slots: u32) -> Lender {

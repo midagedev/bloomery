@@ -72,15 +72,19 @@ use model::arch::place_hybrid::RingForms;
 use runtime::sched::{self, At, BatchOrder, LayerProgram, Overlap, PortKind};
 
 mod ahead;
+mod bulk;
 
 use ahead::Ahead;
+pub(crate) use bulk::BulkPrompt;
+pub use bulk::{BulkArm, BulkTook};
 
 use super::{
-    Buf, Cfg, Env, ExpertIo, FFN_NORM, FFN_OUT, L_OUT, N_EXPERT, N_USED, Proj, Prompt, Q_MAX,
-    Q_PLACED, Span, Turn, WHAT, WalkTaps, attention, chunks, engram, expert_rows, ffn, follows, io,
-    post, pre_norm, project, shape, tap, tap_words,
+    Buf, Cfg, Env, ExpertIo, Experts, FFN_NORM, FFN_OUT, L_OUT, N_EXPERT, N_USED, Proj, Prompt,
+    Q_MAX, Q_PLACED, Span, Turn, WHAT, WalkTaps, attention, chunks, engram, expert_rows, ffn,
+    follows, io, post, pre_norm, project, shape, tap, tap_words,
 };
 use crate::body::{ENGRAM_W, Ffn, HostIn, LATENT, ROPE, ROW, Shape, Store};
+use crate::draft_tap::DraftTap;
 
 /// The most rows one pass holds: the host union's widest unit.
 pub const PASS_ROWS: usize = model::moe::UNION_MAX_COLS;
@@ -788,7 +792,7 @@ impl PassWalk<'_> {
                 index: r0 / ffn_rows + i,
                 n: rows.len(),
             };
-            ffn(&self.env, self.p, l, sp, turn)?;
+            ffn(&self.env, self.p, l, sp, turn, Experts::Stacks)?;
         }
         self.cur[u] ^= 1;
         Ok(())
@@ -1182,7 +1186,9 @@ fn walk_pass(
     let units: Vec<(usize, usize)> = chunks(t, rows).map(|r| (r.start, r.len())).collect();
     let cols: Vec<usize> = units.iter().map(|&(_, m)| m).collect();
     let sh = *sh;
-    ahead.stage(host, prompt, gpu.stream(), &sh, (toks, pos0), media)?;
+    // The host serves experts beside this walk wherever it holds any.
+    let fed = (media, false);
+    ahead.stage(host, prompt, gpu.stream(), &sh, (toks, pos0), fed)?;
     prompt.turns = 0;
     let env = Env {
         gpu,
@@ -1224,29 +1230,43 @@ fn walk_pass(
     prog.xs.stream.end_walk(leg.hybrid(), gpu.stream())?;
     prog.xs.stream.walk_done();
     if last {
-        let n = sh.hidden;
-        let x = super::win(&prompt.buf.hs[cur], t - 1, 1, HC * n)?;
-        k.hc.enqueue_head(
-            gpu.stream(),
-            HeadArgs {
-                x: &x,
-                w: w.f32_buf(WHAT, names::OUTPUT_HC_FN)?,
-                scale: w.f32_buf(WHAT, names::OUTPUT_HC_SCALE)?,
-                base: w.f32_buf(WHAT, names::OUTPUT_HC_BASE)?,
-                eps_norm: sh.eps,
-                eps_hc: sh.hc_eps,
-                n,
-                m: 1,
-                y: head.input_mut(),
-                fault: gpu.unlabelled_sink(),
-            },
-        )?;
-        if let Some(d) = draft.as_mut() {
-            super::tap_last(gpu, d, stores, (head.input(), pos0 + t as u32))?;
-        }
-        head.enqueue(gpu, w)?;
+        let taps = (&**stores, draft.as_mut());
+        enqueue_last(&env, (&*prompt, cur), (t, pos0), taps, head)?;
     }
     Ok(())
+}
+
+/// The head behind a walk of `t` rows from `pos0` whose streams ended in buffer `cur`: the fold of its
+/// last row's streams, an armed draft's tap of that row ([`super::tap_last`]) and the output head.
+fn enqueue_last(
+    env: &Env<'_>,
+    (prompt, cur): (&Prompt, usize),
+    (t, pos0): (usize, u32),
+    (stores, draft): (&[Store], Option<&mut DraftTap>),
+    head: &mut Head,
+) -> Result<(), GpuError> {
+    let Env { gpu, w, sh, k, .. } = *env;
+    let n = sh.hidden;
+    let x = super::win(&prompt.buf.hs[cur], t - 1, 1, HC * n)?;
+    k.hc.enqueue_head(
+        gpu.stream(),
+        HeadArgs {
+            x: &x,
+            w: w.f32_buf(WHAT, names::OUTPUT_HC_FN)?,
+            scale: w.f32_buf(WHAT, names::OUTPUT_HC_SCALE)?,
+            base: w.f32_buf(WHAT, names::OUTPUT_HC_BASE)?,
+            eps_norm: sh.eps,
+            eps_hc: sh.hc_eps,
+            n,
+            m: 1,
+            y: head.input_mut(),
+            fault: gpu.unlabelled_sink(),
+        },
+    )?;
+    if let Some(d) = draft {
+        super::tap_last(gpu, d, stores, (head.input(), pos0 + t as u32))?;
+    }
+    head.enqueue(gpu, w)
 }
 
 /// The prompt `ids` through `model`'s placed pass from its position, in walks of up to the load's
@@ -1256,8 +1276,9 @@ fn walk_pass(
 /// reads one slot map, and inside it the call's host streaming ([`PromptStream::begin`](bloomery_gpu::host::prompt_stream::PromptStream::begin) and
 /// [`PromptStream::end`](bloomery_gpu::host::prompt_stream::PromptStream::end): a call that continues a sequence holding decode heat returns each layer to
 /// the set it started with, a call at position 0 keeps its placement; nothing while the lever is
-/// off). Refused by name: no ids, a load made without the pass, a position the stores do not stand
-/// at; a call that fails part-way leaves the stores to a reset. A waiting cut is carried out
+/// off). A long call of a load armed for it ([`crate::Body::arm_bulk`]) runs as walks of whole layers
+/// instead, which open no such stream. Refused by name: no ids, a load made without the pass, a position
+/// the stores do not stand at; a call that fails part-way leaves the stores to a reset. A waiting cut is carried out
 /// first ([`crate::Body::cut`]). The call's own error first: a stream end refused after a failed
 /// call is its echo.
 pub fn prompt_placed(
@@ -1271,7 +1292,8 @@ pub fn prompt_placed(
 
 /// The call of [`prompt_placed`] inside the residency pass its caller opened: the walks of `ids`
 /// from the model's position, the positions `media` holds rows for staging those rows, and the
-/// call's host streaming around them. Refused by name: no ids, a load made without the pass, a
+/// call's host streaming around them, or the walks of whole layers a long call takes
+/// ([`crate::body::Body::whole_walk`]). Refused by name: no ids, a load made without the pass, a
 /// position the stores do not stand at.
 fn placed_call(
     model: &mut GpuModel<crate::body::Body>,
@@ -1286,13 +1308,17 @@ fn placed_call(
         .ok_or_else(|| GpuError::shape(call, "a load made without the placed pass"))?;
     // Back the cache rooms through the call's last position before `stream_begin` opens the
     // prompt call on the residency machine, which refuses expert demotion while a call is open.
-    {
+    let whole = {
         let start = model.pos();
         let (gpu, _, body) = model.body_parts(call)?;
         body.apply_cut(gpu.stream())?;
         if start == body.held {
             body.fit(start as usize, ids.len())?;
         }
+        body.whole_walk(gpu.stream(), ids.len())?
+    };
+    if let Some(rows) = whole {
+        return bulk::whole_call(model, (&pass, call), (ids.len(), rows), media);
     }
     pass.streamed(model, |model| {
         pass.held(model, rows, |gpu, w, body, head, u| {

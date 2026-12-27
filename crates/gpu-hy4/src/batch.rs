@@ -34,7 +34,7 @@ use std::ops::Range;
 use bloomery_gpu::arch::hybrid::{
     Acts, Site, WideCx, project_wide, project_wide_filled, wide_acts_at,
 };
-use bloomery_gpu::card_leg::{DownOut, LegShape, LegStacks, RouteIo, RouteW};
+use bloomery_gpu::card_leg::{DownOut, LegShape, LegStacks, RouteBlock, RouteIo, RouteW};
 use bloomery_gpu::card_slots::{CardAcc, CardSlotKernels};
 use bloomery_gpu::engram_delta::{DeltaArgs, GateOnlyArgs, KeyNormArgs, RowsArgs};
 use bloomery_gpu::flash::{
@@ -49,6 +49,7 @@ use bloomery_gpu::head::Head;
 use bloomery_gpu::heads_gemm::{
     HeadCols, HeadInput, HeadOut, HeadRowsCopy, HeadRowsKernels, HeadsGemm, HeadsGemmArgs,
 };
+use bloomery_gpu::host::xstream::RingLayer;
 use bloomery_gpu::kpool::{TailScoreArgs, weights_scale};
 use bloomery_gpu::kquant::Act;
 use bloomery_gpu::latent::{INDEX_HEAD, IndexKeyRmsArgs, IndexPoolRopeArgs, IndexProj, POOL, Rows};
@@ -84,9 +85,10 @@ pub(crate) mod rows;
 
 use rows::ColSide;
 
+pub(crate) use pass::BulkPrompt;
 pub use pass::{
-    PASS_ROWS, PassShape, PlacedPass, SHAPES, WALK_UNITS, WHOLE_SHAPE, WIDE_SHAPE, pass_bytes,
-    pass_host_bytes, pass_terms, prompt_placed, whole_shapes,
+    BulkArm, BulkTook, PASS_ROWS, PassShape, PlacedPass, SHAPES, WALK_UNITS, WHOLE_SHAPE,
+    WIDE_SHAPE, pass_bytes, pass_host_bytes, pass_terms, prompt_placed, whole_shapes,
 };
 
 /// What this file's refusals name.
@@ -298,21 +300,17 @@ impl HostRows {
         .map_err(|e| GpuError::plan(WHAT, e))
     }
 
-    /// The hashed rows of a walk of `t` rows at `pos0` held ahead on `read` in site order, in reads of
-    /// at most [`ENGRAM_READ`]: the first is on the reader's helper before this returns, and each read
-    /// taken sends the next. Whatever a call before left held is dropped first.
+    /// The hashed rows of a walk of `t` rows of `cols` at `pos0` held ahead on `read` in site order, in
+    /// reads of at most `most`, itself at most [`ENGRAM_READ`]: the first is on the reader's helper before
+    /// this returns, and each read taken sends the next. Whatever a call before left held is dropped first.
     fn read_ahead(
         &self,
         read: &mut RowRead,
         (t, pos0): (usize, u32),
-        cols: usize,
+        (cols, most): (usize, usize),
     ) -> Result<(), GpuError> {
         read.restart();
-        for ids in self
-            .ids
-            .chunks(t * cols)
-            .flat_map(|s| s.chunks(ENGRAM_READ))
-        {
+        for ids in self.ids.chunks(t * cols).flat_map(|s| s.chunks(most)) {
             read.read_ahead((pos0, t, ids.len()), |out| {
                 out.copy_from_slice(ids);
                 true
@@ -1628,7 +1626,7 @@ fn walk(
                 primed: turning,
                 next: (turning && follows(layers, l + 1)).then_some((l + 1, Sub::Attn)),
             };
-            ffn(&env, p, l, sp, turn)?;
+            ffn(&env, p, l, sp, turn, Experts::Stacks)?;
         }
         cur ^= 1;
     }
@@ -1749,7 +1747,7 @@ fn stage(
             table.restart();
             h.ids.len()
         } else {
-            h.read_ahead(table, (t, pos0), cols)?;
+            h.read_ahead(table, (t, pos0), (cols, ENGRAM_READ))?;
             per_site
         };
         h.vals.resize(per_read * ENGRAM_W, 0.0);
@@ -2569,6 +2567,35 @@ struct ExpertIo<'a> {
     down: DownOut<'a>,
 }
 
+impl ExpertIo<'_> {
+    /// The same buffers for one more pass over them.
+    fn again(&mut self) -> ExpertIo<'_> {
+        ExpertIo {
+            lat: self.lat,
+            ids: self.ids,
+            gate: &mut *self.gate,
+            up: &mut *self.up,
+            down: match &mut self.down {
+                DownOut::F32(y) => DownOut::F32(y),
+                DownOut::Bf16(y) => DownOut::Bf16(y),
+            },
+        }
+    }
+}
+
+/// Where a routed layer's experts lie while a unit reads them.
+enum Experts<'a> {
+    /// Every one in the layer's card stacks.
+    Stacks,
+    /// Every one on the card: some in slots of the layer's `n_card` card stacks, the rest in the
+    /// segment `ring` a bulk call landed them in. `kept` is a route table of `n_card` experts.
+    Landed {
+        ring: &'a RingLayer,
+        n_card: usize,
+        kept: &'a mut GemmRoute,
+    },
+}
+
 /// Layer `l`'s routed experts over `n` rows of the latent: the rows quantized into the forms the
 /// stacks read, the slot table over the routed ids (through `map`, each expert's place in the
 /// card's stacks or `HOST`, when the card holds a share of the layer: the host's slots get no
@@ -2583,16 +2610,75 @@ fn expert_rows(
     (map, stacks, clamp): (Option<&DeviceBuffer<u32>>, &[String; 3], f32),
     io: ExpertIo<'_>,
 ) -> Result<(), GpuError> {
-    let Env { gpu, w, sh, k, .. } = *env;
-    let (stream, fault) = (gpu.stream(), gpu.layer_sink(l)?);
+    let Env { w, sh, .. } = *env;
     let st = LegStacks::of(w, stacks.each_ref().map(String::as_str))?;
     let blk = st.block(sh.expert_ff, sh.latent)?;
+    quantize_latent(env, (l, n), acts, io.lat)?;
+    block_rows(env, (l, n), (gemm, acts, table), (map, &blk, clamp), io)
+}
+
+/// [`expert_rows`] over a layer whose experts lie in two places ([`Experts::Landed`]): a pass over
+/// the slots of the experts in the card's stacks, then one over the segment's, each leaving the other's
+/// down rows as they are. A slot's rows are the ones a pass over whole stacks writes: a GEMM's row reads
+/// its expert's weights and its own input alone.
+fn landed_rows(
+    env: &Env<'_>,
+    (l, n): (usize, usize),
+    (gemm, acts, segment, kept): (
+        &GemmKernels,
+        &mut ExpertActs,
+        &mut GemmRoute,
+        &mut GemmRoute,
+    ),
+    (ring, n_card, stacks, clamp): (&RingLayer, usize, &[String; 3], f32),
+    mut io: ExpertIo<'_>,
+) -> Result<(), GpuError> {
+    let Env { gpu, w, sh, .. } = *env;
+    let (ff, latent) = (sh.expert_ff, sh.latent);
+    let st = LegStacks::of(w, stacks.each_ref().map(String::as_str))?;
+    let blk = st.block(ff, latent)?;
+    quantize_latent(env, (l, n), acts, io.lat)?;
+    ring.with_kept(gpu.context(), N_EXPERT, |map| {
+        let with = (gemm, &mut *acts, kept);
+        block_rows(env, (l, n), with, (Some(map), &blk, clamp), io.again())
+    })?;
+    let widths = (ff, latent, N_EXPERT);
+    ring.with_segment(gpu.context(), (&st, n_card), widths, |blk, map| {
+        let with = (gemm, &mut *acts, &mut *segment);
+        block_rows(env, (l, n), with, (Some(map), blk, clamp), io.again())
+    })
+}
+
+/// The latent rows in the forms the layers' expert stacks read.
+fn quantize_latent(
+    env: &Env<'_>,
+    (l, n): (usize, usize),
+    acts: &mut ExpertActs,
+    lat: &DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
+    let Env { gpu, k, .. } = *env;
+    let fault = gpu.layer_sink(l)?;
     if let Some(x) = acts.x128.as_mut() {
-        gpu.enqueue_quantize_gemm(io.lat, n, x, fault)?;
+        gpu.enqueue_quantize_gemm(lat, n, x, fault)?;
     }
     if let Some(x) = acts.x32.as_mut() {
-        k.g32.enqueue_quantize_gemm32(stream, io.lat, n, x, fault)?;
+        k.g32
+            .enqueue_quantize_gemm32(gpu.stream(), lat, n, x, fault)?;
     }
+    Ok(())
+}
+
+/// The slot table of `io`'s ids through `map` and the block `blk` over it, from the rows
+/// [`quantize_latent`] left.
+fn block_rows(
+    env: &Env<'_>,
+    (l, n): (usize, usize),
+    (gemm, acts, table): (&GemmKernels, &mut ExpertActs, &mut GemmRoute),
+    (map, blk, clamp): (Option<&DeviceBuffer<u32>>, &RouteBlock<'_>, f32),
+    io: ExpertIo<'_>,
+) -> Result<(), GpuError> {
+    let Env { gpu, k, .. } = *env;
+    let (stream, fault) = (gpu.stream(), gpu.layer_sink(l)?);
     let n_slots = n * N_USED;
     match map {
         None => gemm.enqueue_route(stream, io.ids, n_slots, table, fault)?,
@@ -2642,8 +2728,16 @@ fn expert_rows(
 
 /// Layer `l`'s feed-forward sub-layer over the unit `sp`: the dense SiLU block, or the routed
 /// block through the latent pair plus the shared SiLU expert; then the sandwich norm and the
-/// identity mix around it, from and into the sub-layers `turn` names (a unit's rows start at 0).
-fn ffn(env: &Env<'_>, p: &mut Prompt, l: usize, sp: Span, turn: Turn) -> Result<(), GpuError> {
+/// identity mix around it, from and into the sub-layers `turn` names (a unit's rows start at 0). `at`:
+/// where a routed layer's experts lie; a dense layer reads it not.
+fn ffn(
+    env: &Env<'_>,
+    p: &mut Prompt,
+    l: usize,
+    sp: Span,
+    turn: Turn,
+    at: Experts<'_>,
+) -> Result<(), GpuError> {
     let Env {
         gpu,
         w,
@@ -2758,25 +2852,35 @@ fn ffn(env: &Env<'_>, p: &mut Prompt, l: usize, sp: Span, turn: Turn) -> Result<
                     (&glu.up, glu.ff, fu),
                 ],
             )?;
-            // The experts: one grouped GEMM over the unit's slots.
+            // The experts: one grouped GEMM over the unit's slots, or one a place they lie in.
             let half = down_half.len() > 1;
-            expert_rows(
-                env,
-                (l, n),
-                (&*gemm, &mut *acts, &mut *experts),
-                (None, stacks, *clamp),
-                ExpertIo {
-                    lat: &*lat,
-                    ids: &*ids,
-                    gate: gate_rows,
-                    up: up_rows,
-                    down: if half {
-                        DownOut::Bf16(&mut *down_half)
-                    } else {
-                        DownOut::F32(&mut *down_rows)
-                    },
+            let io = ExpertIo {
+                lat: &*lat,
+                ids: &*ids,
+                gate: gate_rows,
+                up: up_rows,
+                down: if half {
+                    DownOut::Bf16(&mut *down_half)
+                } else {
+                    DownOut::F32(&mut *down_rows)
                 },
-            )?;
+            };
+            match at {
+                Experts::Stacks => expert_rows(
+                    env,
+                    (l, n),
+                    (&*gemm, &mut *acts, &mut *experts),
+                    (None, stacks, *clamp),
+                    io,
+                )?,
+                Experts::Landed { ring, n_card, kept } => landed_rows(
+                    env,
+                    (l, n),
+                    (&*gemm, &mut *acts, &mut *experts, kept),
+                    (ring, n_card, stacks, *clamp),
+                    io,
+                )?,
+            }
             macro_rules! acc {
                 ($down:expr) => {
                     CardAcc {

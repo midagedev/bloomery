@@ -12,10 +12,14 @@
 //! - [`Ahead::site`], before a site's own launches: that site's rows taken from the reader, which
 //!   then reads the next site's while this one is staged and the card is still layers behind.
 //!
-//! A load with experts on the host reads no site's rows early: each site reads its own when the walk
+//! A walk whose host serves experts reads no site's rows early: each site reads its own when the walk
 //! comes to it. A large read starts as many threads as the worker pool holds, on the cores where the
 //! pool computes those experts while the card runs. On an RTX 5090 with 14,696 of 20,992 experts on
-//! the host, a 4,096-id prompt read early was 0.97 % slower (four rounds, 95 % 0.62 to 1.33).
+//! the host, a 4,096-id prompt read early was 0.97 % slower (four rounds, 95 % 0.62 to 1.33). A walk of
+//! whole layers ([`super::bulk`]) leaves the pool idle and reads early.
+//!
+//! A walk of more rows than the stages hold goes up in pieces of theirs: the host waits for one piece's
+//! copy before it writes the next.
 //!
 //! What stops a walk leaves its later sites' reads held ahead. They are dropped at the next walk's
 //! stage and at the model's reset ([`RowRead::restart`]), and a read is only ever taken by the walk
@@ -34,7 +38,7 @@ use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::GgmlType;
 use model::arch::hy4::names;
 
-use super::super::{Cfg, HostRows, Prompt, shape};
+use super::super::{Cfg, HostRows, Prompt, chunks, shape};
 use super::PASS;
 use crate::body::{ENGRAM_READ, ENGRAM_W, HostIn, ROPE, Shape};
 
@@ -81,7 +85,10 @@ pub(super) struct Ahead {
     table: Option<(RowFormat, RowStage)>,
     words: PinnedStage<u32>,
     values: PinnedStage<f32>,
-    /// Whether a walk's sites are read before its first launch: not beside host experts.
+    /// The rows the stages hold, and the rows of an attention chunk, at most as many.
+    cap: usize,
+    q_rows: usize,
+    /// Whether every walk's sites are read before its first launch: not beside host experts.
     early: bool,
 }
 
@@ -132,8 +139,27 @@ impl Ahead {
             table,
             words: PinnedStage::new(gpu.context(), words(cfg))?,
             values: PinnedStage::new(gpu.context(), values(cfg.cap, host.cols))?,
+            cap: cfg.cap,
+            q_rows: cfg.q_rows,
             early,
         })
+    }
+
+    /// The rows of a walk of `t` as the stages take them: all at once where they hold them, else in
+    /// pieces of whole attention chunks.
+    fn pieces(&self, t: usize) -> impl Iterator<Item = Range<usize>> + use<> {
+        let most = if t <= self.cap {
+            self.cap
+        } else {
+            self.cap - self.cap % self.q_rows
+        };
+        chunks(t, most)
+    }
+
+    /// The most table rows one read of a site takes, `cols` a position: the reader's, and no more than the
+    /// stage holds.
+    fn read_rows(&self, cols: usize) -> usize {
+        ENGRAM_READ.min(self.cap * cols)
     }
 
     /// The card bytes held ([`device_bytes`]).
@@ -153,6 +179,7 @@ impl Ahead {
     /// embedding rows in the first stream buffer, and every row's position, live key count, rope
     /// rows and mask. A position `media` holds a row for takes that row in place of its id's
     /// embedding and enters the engram hash as no token, as the reference's embedding input does.
+    /// `alone`: no host expert is served beside the walk, whose sites are then read early.
     pub(super) fn stage(
         &mut self,
         host: &mut HostIn,
@@ -160,7 +187,7 @@ impl Ahead {
         stream: &CudaStream,
         sh: &Shape,
         (toks, pos0): (&[u32], u32),
-        media: Option<&CallRows<'_>>,
+        (media, alone): (Option<&CallRows<'_>>, bool),
     ) -> Result<(), GpuError> {
         let n = sh.hidden;
         if let Some(m) = media
@@ -171,19 +198,19 @@ impl Ahead {
                 m.n_embd()
             )));
         }
-        self.reads(host, p, (toks, pos0), media)?;
+        self.reads(host, p, (toks, pos0), (media, alone))?;
         self.embedding(host, p, stream, (toks, pos0, n), media)?;
         self.words(host, p, stream, (toks.len(), pos0))
     }
 
-    /// Every token's hash over the history ([`HostRows::hash`]), and on a load that reads early each
+    /// Every token's hash over the history ([`HostRows::hash`]), and on a walk that reads early each
     /// site's rows read ahead in site order ([`HostRows::read_ahead`]).
     fn reads(
         &self,
         host: &mut HostIn,
         p: &mut Prompt,
         (toks, pos0): (&[u32], u32),
-        media: Option<&CallRows<'_>>,
+        (media, alone): (Option<&CallRows<'_>>, bool),
     ) -> Result<(), GpuError> {
         let (Some((hash, hist)), Some(table)) = (host.hash.as_mut(), host.table.as_mut()) else {
             return Ok(());
@@ -191,8 +218,9 @@ impl Ahead {
         let (cols, sites) = (p.cols, p.buf.e_rows.len());
         let h = &mut p.host;
         h.hash((hash, hist), (toks, pos0), media, (sites, cols))?;
-        if self.early {
-            h.read_ahead(&mut table.read, (toks.len(), pos0), cols)
+        if self.early || alone {
+            let most = self.read_rows(cols);
+            h.read_ahead(&mut table.read, (toks.len(), pos0), (cols, most))
         } else {
             Ok(())
         }
@@ -207,6 +235,34 @@ impl Ahead {
         p: &mut Prompt,
         stream: &CudaStream,
         (toks, pos0, n): (&[u32], u32, usize),
+        media: Option<&CallRows<'_>>,
+    ) -> Result<(), GpuError> {
+        let value = size_of::<f32>();
+        for piece in self.pieces(toks.len()) {
+            let ids = (&toks[piece.clone()], pos0 + piece.start as u32);
+            self.embedding_piece(host, p, stream, (ids, piece.start, n), media)?;
+        }
+        let [streams, rows] = &mut p.buf.hs;
+        for c in 0..HC {
+            let rows_of = Pitched {
+                width: n * value,
+                rows: toks.len(),
+                dev_pitch: n * value,
+                host_pitch: HC * n * value,
+            };
+            dtod_2d(stream, (&*rows, 0), (&mut *streams, c * n * value), rows_of)?;
+        }
+        Ok(())
+    }
+
+    /// The rows of `toks`, positions `pos0 ..`, decoded into the second stream buffer from its row `r0`:
+    /// at most the stage's rows.
+    fn embedding_piece(
+        &mut self,
+        host: &HostIn,
+        p: &mut Prompt,
+        stream: &CudaStream,
+        ((toks, pos0), r0, n): ((&[u32], u32), usize, usize),
         media: Option<&CallRows<'_>>,
     ) -> Result<(), GpuError> {
         let (_, row_bytes) = host.embd;
@@ -250,26 +306,16 @@ impl Ahead {
             }
             at += len;
         }
-        let [streams, rows] = &mut p.buf.hs;
+        let [_, rows] = &mut p.buf.hs;
         for run in runs {
             let format = if run.media {
                 RowFormat::Bf16
             } else {
                 RowFormat::Q8_0
             };
-            let to = run.rows.start * n;
+            let to = (r0 + run.rows.start) * n;
             self.embd
                 .land(stream, &self.kernels, (&format, run.bytes), rows, to)?;
-        }
-        let value = size_of::<f32>();
-        for c in 0..HC {
-            let rows_of = Pitched {
-                width: n * value,
-                rows: toks.len(),
-                dev_pitch: n * value,
-                host_pitch: HC * n * value,
-            };
-            dtod_2d(stream, (&*rows, 0), (&mut *streams, c * n * value), rows_of)?;
         }
         Ok(())
     }
@@ -283,7 +329,24 @@ impl Ahead {
         stream: &CudaStream,
         (t, pos0): (usize, u32),
     ) -> Result<(), GpuError> {
-        let (cap, q, cols) = (p.cfg.cap, p.cfg.q_rows, p.cols);
+        for piece in self.pieces(t) {
+            self.words_piece(host, p, stream, (piece, pos0))?;
+        }
+        Ok(())
+    }
+
+    /// [`Ahead::words`] of the walk's `rows`, which start on an attention chunk and are at most the
+    /// stage's.
+    fn words_piece(
+        &mut self,
+        host: &HostIn,
+        p: &mut Prompt,
+        stream: &CudaStream,
+        (rows, walk0): (Range<usize>, u32),
+    ) -> Result<(), GpuError> {
+        let (cap, q, cols) = (self.cap, self.q_rows, p.cols);
+        let (r0, t) = (rows.start, rows.len());
+        let pos0 = walk0 + r0 as u32;
         let bases = t.div_ceil(q);
         let out = self.words.host_mut()?;
         for (i, pos) in (0..t).zip(pos0..) {
@@ -293,12 +356,12 @@ impl Ahead {
         for (i, pos) in (0..bases).zip((pos0..).step_by(q)) {
             out[2 * cap + i] = pos;
         }
-        for (from, dst, len) in [
-            (0, &mut p.buf.pos, t),
-            (cap, &mut p.buf.keys, t),
-            (2 * cap, &mut p.buf.bases, bases),
+        for (from, dst, to, len) in [
+            (0, &mut p.buf.pos, r0, t),
+            (cap, &mut p.buf.keys, r0, t),
+            (2 * cap, &mut p.buf.bases, r0 / q, bases),
         ] {
-            self.words.upload_range(stream, from, dst, 0, len)?;
+            self.words.upload_range(stream, from, dst, to, len)?;
         }
 
         let out = self.values.host_mut()?;
@@ -308,22 +371,23 @@ impl Ahead {
         }
         let mask = 2 * cap * ROPE;
         if !p.buf.e_valid.is_empty() {
-            HostRows::mask(&p.host.live, cols, &mut out[mask..]);
+            HostRows::mask(&p.host.live[rows], cols, &mut out[mask..]);
         }
         for (k, dst) in p.buf.cs.iter_mut().enumerate() {
             self.values
-                .upload_range(stream, k * cap * ROPE, dst, 0, t * ROPE)?;
+                .upload_range(stream, k * cap * ROPE, dst, r0 * ROPE, t * ROPE)?;
         }
         for dst in &mut p.buf.e_valid {
-            self.values.upload_range(stream, mask, dst, 0, t * cols)?;
+            self.values
+                .upload_range(stream, mask, dst, r0 * cols, t * cols)?;
         }
         Ok(())
     }
 
     /// Engram site `site`'s rows of the walk of `t` rows at `pos0` ([`Ahead::stage`]), taken from the
-    /// table's reader and decoded into the site's buffer behind what `stream` holds. A read that
-    /// failed, one that copied another number of bytes and rows the format refuses end the call by
-    /// name with nothing launched over them.
+    /// table's reader and decoded into the site's buffer behind what `stream` holds, a stage of them
+    /// at a time. A read that failed, one that copied another number of bytes and rows the format
+    /// refuses end the call by name with nothing launched over them.
     pub(super) fn site(
         &mut self,
         host: &mut HostIn,
@@ -331,6 +395,7 @@ impl Ahead {
         stream: &CudaStream,
         (site, t, pos0): (usize, usize, u32),
     ) -> Result<(), GpuError> {
+        let most = self.read_rows(p.cols);
         let (Some((format, stage)), Some(table)) = (self.table.as_mut(), host.table.as_mut())
         else {
             return Err(GpuError::State {
@@ -346,13 +411,19 @@ impl Ahead {
             .ok_or_else(|| shape(format!("engram site {site} of a walk that hashed fewer")))?;
         let dst: &mut DeviceBuffer<f32> = &mut p.buf.e_rows[site];
         let row_bytes = table.lay.row_bytes();
-        let out = stage.host_mut()?;
-        let mut at = 0;
-        for ids in ids.chunks(ENGRAM_READ) {
+        // The rows in the stage and the ones before them, already on their way down the stream.
+        let (mut held, mut landed) = (0, 0);
+        for ids in ids.chunks(most) {
+            if held > 0 && (held + ids.len()) * row_bytes > stage.host_bytes() {
+                let rows = (&*format, 0..held * row_bytes);
+                stage.land(stream, &self.kernels, rows, dst, landed * ENGRAM_W)?;
+                (held, landed) = (0, landed + held);
+            }
             table.read.read_now(pos0, t, ids)?;
             let raw = table.read.finish()?;
-            let to = out
-                .get_mut(at..at + ids.len() * row_bytes)
+            let to = stage
+                .host_mut()?
+                .get_mut(held * row_bytes..(held + ids.len()) * row_bytes)
                 .filter(|to| to.len() == raw.len())
                 .ok_or_else(|| {
                     shape(format!(
@@ -362,8 +433,9 @@ impl Ahead {
                     ))
                 })?;
             to.copy_from_slice(raw);
-            at += raw.len();
+            held += ids.len();
         }
-        stage.land(stream, &self.kernels, (&*format, 0..at), dst, 0)
+        let rows = (&*format, 0..held * row_bytes);
+        stage.land(stream, &self.kernels, rows, dst, landed * ENGRAM_W)
     }
 }

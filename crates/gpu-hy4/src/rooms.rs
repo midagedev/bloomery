@@ -170,6 +170,7 @@ impl Body {
 
 impl ElasticBody for Body {
     fn fill_expert_bytes(&mut self, room: u64) -> Result<FilledBytes, GpuError> {
+        self.settle_bulk()?;
         let t = Instant::now();
         let filled = match self.placed.as_mut() {
             Some(p) => p.fill_expert_bytes(room),
@@ -260,6 +261,7 @@ impl KvRoomBody for Body {
     /// ([`bloomery_gpu::host::placed::PlacedHost::free_expert_bytes`]); a whole-card load has
     /// none and is refused by name.
     fn free_expert_bytes(&mut self, want: u64) -> Result<FreedBytes, GpuError> {
+        self.settle_bulk()?;
         match self.placed.as_mut() {
             Some(p) => p.free_expert_bytes(want),
             None => Err(GpuError::State {

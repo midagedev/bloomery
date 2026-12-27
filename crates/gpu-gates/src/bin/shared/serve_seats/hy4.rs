@@ -123,7 +123,8 @@ const USAGE: &str = "usage: bloomery-serve --model hy4 [-m PATH | --hf <repo>[:<
 /// the host set's load settings, the engine thread's pin, the host legs' lane
 /// rule, the start screen, the schema jump and the K/V's floor and host backing. There is no prompt
 /// group: a prompt runs as passes of the plan's shape, or stepped. `BLOOMERY_XSTREAM` is the
-/// expert stream's word (the common rule). `BLOOMERY_DRAFT=lookup` drafts from the sequence's own
+/// expert stream's word (the common rule), `BLOOMERY_BULK_PROMPT` the long prompt's walks of whole
+/// layers ([`bloomery_gpu_hy4::Body::arm_bulk`]). `BLOOMERY_DRAFT=lookup` drafts from the sequence's own
 /// ids on one slot, unset from the DFly2.1 checkpoint found beside the model, `BLOOMERY_MTP_WIDTH`
 /// the width chooser's mode of either.
 pub const ACTS_ON: &[&str] = &[
@@ -141,6 +142,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::KV_FLOOR,
     bloomery_levers::KV_HOST,
     bloomery_levers::XSTREAM,
+    bloomery_levers::BULK_PROMPT,
     bloomery_levers::DRAFT,
     bloomery_levers::MTP_WIDTH,
 ];
@@ -231,36 +233,75 @@ impl Family for Hy4 {
 
     /// The stream by the common rule once the load is open. A load that runs its prompt stepped
     /// has no pass to stream: unset, it streams nothing and says so; a word `BLOOMERY_XSTREAM`
-    /// sets goes to the rule, which the body refuses by name where it needs the pass.
+    /// sets goes to the rule, which the body refuses by name where it needs the pass. The long prompt's
+    /// walks of whole layers are armed last, and the line has both words.
     fn xstream(
         m: &mut GpuModel<bloomery_gpu_hy4::Body>,
         set: Option<&str>,
         place: Place,
         residency: Residency,
     ) -> Result<Option<String>, GateError> {
-        let (gpu, _, body) = m.body_parts(NAME)?;
+        let (gpu, w, body) = m.body_parts(NAME)?;
         // Every load of the seat, stepped or by the pass, ends here.
         if let Some(line) = body.engram_line() {
             eprintln!("{line}");
         }
-        if set.is_none() && body.pass_rows().is_none() {
+        let line = if set.is_none() && body.pass_rows().is_none() {
             body.set_xstream(gpu, XMode::Off)?;
             let word = body.xstream_word();
-            return Ok(Some(format!(
-                "xstream={word} (unset: the load runs its prompt stepped)"
-            )));
-        }
-        let line = xstream_rule(
-            gpu,
-            body,
-            Some(unset_word(set, residency == Residency::Off)),
-            Stage::of(place),
-            residency,
-        )?;
-        Ok(Some(if set.is_none() {
-            line.replace("(set)", "(unset: admit, Hy4's pass streams by admission)")
+            format!("xstream={word} (unset: the load runs its prompt stepped)")
         } else {
-            line
+            let line = xstream_rule(
+                gpu,
+                body,
+                Some(unset_word(set, residency == Residency::Off)),
+                Stage::of(place),
+                residency,
+            )?;
+            if set.is_none() {
+                line.replace("(set)", "(unset: admit, Hy4's pass streams by admission)")
+            } else {
+                line
+            }
+        };
+        let levers = Levers::from_env().map_err(|e| e.to_string())?;
+        let bulk = body.arm_bulk(gpu, w, levers.bulk_prompt())?;
+        Ok(Some(format!("{line} {bulk}")))
+    }
+
+    /// Why long prompts stopped running as the widest walks of whole layers, said once.
+    fn prompt_note(m: &mut GpuModel<bloomery_gpu_hy4::Body>) -> Result<Option<String>, GateError> {
+        let went = m.body_parts(NAME)?.2.bulk_went();
+        Ok(went.map(|why| format!("bulk prompt: {why}")))
+    }
+
+    /// The call's walks of whole layers (`stat bulk`); the host shares none of their layers.
+    fn prompt_stat(
+        m: &mut GpuModel<bloomery_gpu_hy4::Body>,
+    ) -> Result<Option<record::Record>, GateError> {
+        let took = m.body_parts(NAME)?.2.take_bulk();
+        Ok(took.map(|t| {
+            let us = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+            let row = record::Record::new(&record::STAT_BULK)
+                .u("ids", t.ids as u64)
+                .u("experts", t.lane.experts)
+                .u("bytes", t.lane.bytes)
+                .u("fill_us", t.lane.fill_us)
+                .u("asleep_us", t.lane.asleep_us)
+                .u("open_us", us(t.open))
+                .u("walk_us", us(t.walk))
+                .u("back_us", us(t.back));
+            [
+                "split_layers",
+                "idle",
+                "hosted",
+                "host_slots",
+                "wait_us",
+                "split_us",
+                "serve_us",
+            ]
+            .into_iter()
+            .fold(row, |row, share| row.u(share, 0))
         }))
     }
 
