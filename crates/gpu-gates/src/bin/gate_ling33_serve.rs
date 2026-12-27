@@ -60,6 +60,10 @@
 //! (`--cache-type-k`) refuses the file by its identity. FAIL-first: a state read back without the latent
 //! layers' last raw index rows writes other probabilities; a seat that names no form in its identity.
 //!
+//! `the_cache_line_names_the_checkpoints_of_the_plan`: the `cache` line of the first of those servers names the
+//! host bytes the plan counts for the sequence's checkpoints. FAIL-first: a seat that takes its budget from
+//! `tiered::cache_budget`, which knows the machine's reserves alone and names 0.
+//!
 //! `requests_move_experts`: a server with `BLOOMERY_RESIDENCY` unset on a card budget that leaves half the
 //! experts to the host resolves the serving word; a second turn keeps every id of the first and its reply but
 //! the last; a deep cut goes back to its checkpoint; a stream whose client hangs up ends short of its tokens
@@ -140,6 +144,7 @@ mod prompt_clauses;
 
 #[cfg(all(feature = "deepseek41", feature = "ling33"))]
 mod gate {
+    use std::num::NonZeroUsize;
     use std::path::{Path, PathBuf};
 
     use bloomery_gpu::host::xstream::XMode;
@@ -157,7 +162,7 @@ mod gate {
     use serde_json::{Value, json};
 
     use crate::prompt_clauses::{
-        DRAFT_FOLLOWS, Deep, Floor, Walks, conversations, deep_cut, drafted, long_prompts,
+        DRAFT_FOLLOWS, Deep, Floor, Talk, Walks, conversations, deep_cut, drafted, long_prompts,
         looked_up, moves_experts, outgrows_floor, plans_without_bulk, split_prompts, stepped_rows,
     };
     use crate::serve_gate;
@@ -291,7 +296,13 @@ mod gate {
         let (dir, draft) = args()?;
         let file = ref_model_path()?;
         let split = Split::open(&file).map_err(|e| format!("open {}: {e}", file.display()))?;
-        let layers = u64::try_from(PlanInputs::describe(&split)?.model.layers)?;
+        let mut inputs = PlanInputs::describe(&split)?;
+        let layers = u64::try_from(inputs.model.layers)?;
+        app::arch::ling33::configure(&mut inputs, WALK_UNITS)?;
+        let priced = inputs
+            .checkpoints
+            .ok_or("the inputs price no checkpoints")?;
+        let points = priced.bytes(CTX, NonZeroUsize::MIN)?;
         let template = file_template(&split)?;
         drop(split);
         let c = serve_gate::Clauses {
@@ -334,7 +345,13 @@ mod gate {
                 Ok(held)
             },
         )?;
-        for (name, held) in conversations(&c, &dir, &file, USER_OPENING)? {
+        // The delta layers' states stand at one position, so a cut goes back to a checkpoint.
+        let talk = Talk {
+            opening: USER_OPENING,
+            reach: 0,
+            points: Some(points),
+        };
+        for (name, held) in conversations(&c, &dir, &file, &talk)? {
             check(&mut ok, name, held);
         }
         let at = (&c, &WALKS);

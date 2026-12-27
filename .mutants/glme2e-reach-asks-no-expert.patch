@@ -1,0 +1,15 @@
+# glme2e mutant reach-asks-no-expert
+# clause: a_state_put_back_takes_the_experts_room (gate_glmloop_e2e)
+# site: crates/gpu-glmloop/src/seq.rs: a put-back fits the stores and asks no expert for room
+# expected red: the gate ends in `NoRoom` at the put-back `held`, the third of the four pages it grows by [derived: two are free]. Every clause of the other loads passes, whose cards or hosts have the pages
+--- a/crates/gpu-glmloop/src/seq.rs
++++ b/crates/gpu-glmloop/src/seq.rs
+@@ -94,7 +94,7 @@
+     }
+ 
+     fn reach(&mut self, n: usize) -> Result<(), GpuError> {
+-        self.fit(0, n)
++        bloomery_gpu::KvRoomBody::fit_each(self, 0, n)
+     }
+ 
+     /// Each layer's cache rows and, of an indexer layer, its keys, in layer order; then the rings. Past the

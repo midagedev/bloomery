@@ -5,8 +5,10 @@
 //! What this file holds is what the architecture forces:
 //! - one sequence: a second walk's rows lie in a ring that holds the end of one sequence, so
 //!   `--parallel` above 1 is refused by name;
-//! - a request keeps the prefix it shares with the slot where the ring still holds the window, else
-//!   back to the nearest checkpoint a prompt call took (`app::arch::glmloop`);
+//! - a request keeps the prefix it shares with the slot where the ring still holds the window, else, or
+//!   where it shares it with a session in the prompt cache, back to the nearest checkpoint a prompt call took:
+//!   at its ends, inside it and where the server says a user's message opens (`app::arch::glmloop`). What a
+//!   saved session holds is listed by its owner (`bloomery_gpu_glmloop::seq`);
 //! - a prompt walk reads a looped layer's experts at both of its visits, each a pick of its own;
 //! - no draft: the file's next-token layer is not run.
 //!
@@ -18,12 +20,15 @@
 //! ones of every body on them ([`super::prompted`]), its records the common hybrid seat's
 //! (`record::BLOOMERY_SERVE_HYBRID`).
 
+use std::io::{Read, Write};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::{GpuModel, KvGiveback};
 use bloomery_gpu_gates::generate::Place;
 use bloomery_gpu_gates::{GateError, bind, llama_launch, record, side_seat};
+use bloomery_gpu_glmloop::seq::SeqBytes;
 use bloomery_gpu_glmloop::{Body, WALK_UNITS, plan_short};
 use bloomery_levers::Levers;
 use gguf::Split;
@@ -32,18 +37,19 @@ use model::arch::glm_loop::hparams::Hparams;
 use model::arch::glm_loop::place::{self, PlanInputs};
 use model::arch::kv_quant::KvPair;
 use model::placement::{PlacementError, Plan};
-use serve::ServeError;
+use serve::{Saved, ServeError, StateError};
 
 use super::hybrid::Family;
 use super::prompted;
-use super::tiered::PromptKeep;
+use super::tiered::{self, PromptKeep};
 
 /// The binary's name, its records' owner and the `note` line's.
 const NAME: &str = "bloomery-serve-glmloop";
 
 const USAGE: &str = "usage: bloomery-serve --model glmloop [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
-                     [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] [--no-keep-cache] \
+                     [--place W] [--plan] [--queue-depth Q] [--cache-ram MiB] [--slot-save-path DIR] \
+                     [--no-keep-cache] \
                      [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] \
                      [--output-lang-gloss on|off] [--cache-type-k TYPE] [--kv-floor POSITIONS|off] \
                      [--kv-giveback off|reset] [--cache-ttl SECONDS] [--checkpoint-budget SIZE] \
@@ -89,6 +95,10 @@ impl Family for GlmLoop {
     const ALIAS: &'static str = "glm-5.4";
     const FAMILY: &'static str = "glmloop";
     const SERVES: &'static str = "glm_loop";
+    /// The body takes a point where a user's message opens ([`Body::turns_of`]).
+    const TURNS: bool = true;
+    /// The stores and the points of `bloomery_gpu_glmloop::seq`, in the common point state's byte form.
+    const CACHE_FORMAT: Option<&'static str> = Some("glmloop-seq-1");
     const KV_QUANT: bool = true;
     const KV_UNSET: KvPair = place::LATENT_KV;
     /// Seven eighths. A policy: a position costs the card what 1/126 of an expert does, and the experts on
@@ -118,9 +128,77 @@ impl Family for GlmLoop {
         prompted::narrower(levers, now, plan, |plan| plan_short(plan, inputs))
     }
 
-    /// The prompt group's units priced into the plan's prompt reserve, before the context probes.
+    /// The prompt group's units and the sequence's checkpoints priced into the plan
+    /// ([`app::arch::glmloop::configure`]), before the context probes.
     fn configure(inputs: &mut PlanInputs, group: usize) -> Result<(), GateError> {
-        Ok(place::configure_group(inputs, group)?)
+        Ok(app::arch::glmloop::configure(inputs, group)?)
+    }
+
+    /// The form of the cached latents (`--cache-type-k`): the file's bytes do not show it, and a state in one
+    /// form is no state of a server in another.
+    fn identity_word(inputs: &PlanInputs) -> Option<&'static str> {
+        Some(inputs.kv.latent_kv().name())
+    }
+
+    fn turns(m: &mut GpuModel<Body>, starts: &[usize], n: usize) -> Result<(), GateError> {
+        let at = |p: usize| u32::try_from(p).map_err(|_| "a message start past u32");
+        let starts = starts
+            .iter()
+            .map(|&p| at(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        let call = (m.pos(), at(n)?);
+        m.body_parts(NAME)?.2.turns_of(&starts, call);
+        Ok(())
+    }
+
+    /// Over the state's host bytes with the points a save of that many positions carries
+    /// ([`SeqBytes::at`]).
+    fn cache_budget(
+        ram: Option<u64>,
+        plan: &Plan<'_>,
+        pool: u64,
+        slot_ctx: usize,
+        inputs: &PlanInputs,
+    ) -> Result<u64, GateError> {
+        let state = SeqBytes::of(inputs)?;
+        let beside = (pool, (inputs.checkpoints, inputs.prompt_host));
+        tiered::cache_budget_beside(ram, plan, beside, slot_ctx, |n| state.at(n))
+    }
+
+    fn snapshot_size(m: &mut GpuModel<Body>) -> Result<Option<u64>, GateError> {
+        prompted::snapshot_size(m)
+    }
+
+    fn snapshot(m: &mut GpuModel<Body>) -> Result<Arc<dyn Saved>, GateError> {
+        prompted::snapshot(m)
+    }
+
+    fn resume(m: &mut GpuModel<Body>, state: &dyn Saved) -> Result<(), GateError> {
+        prompted::resume_prefix(m, state, state.n_tokens()).map(drop)
+    }
+
+    fn resume_prefix(
+        m: &mut GpuModel<Body>,
+        state: &dyn Saved,
+        n: usize,
+    ) -> Result<usize, GateError> {
+        prompted::resume_prefix(m, state, n)
+    }
+
+    fn read_saved(
+        m: &mut GpuModel<Body>,
+        state: Vec<u8>,
+        n_tokens: usize,
+    ) -> Result<Arc<dyn Saved>, StateError> {
+        prompted::read_saved(m, state, n_tokens)
+    }
+
+    fn save_state(m: &mut GpuModel<Body>, out: &mut dyn Write) -> Result<u64, StateError> {
+        prompted::save_state(m, out)
+    }
+
+    fn restore_state(m: &mut GpuModel<Body>, input: &mut dyn Read) -> Result<usize, StateError> {
+        prompted::restore_state(m, input)
     }
 
     fn ring(levers: &Levers, place: Place) -> bool {

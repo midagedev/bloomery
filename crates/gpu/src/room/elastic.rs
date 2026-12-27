@@ -483,6 +483,9 @@ pub fn give_back_due<B: ElasticBody>(body: &mut B, rule: GiveBackRule) -> bool {
 /// withdrawn is read as the most any layer holds, [`ElasticBody::withdrawn_most`]). A body that
 /// is [`ElasticBody::blocked`] is held the same way before anything is read or moved.
 ///
+/// The driver may report a page free that it does not hand out. A restore refused for memory (the
+/// machine unchanged) is asked once more with one slot a layer less.
+///
 /// # Errors
 ///
 /// The seed's failure after a restore: the slots are backed and hold no expert.
@@ -515,7 +518,14 @@ pub fn give_back<B: ElasticBody>(
         });
         return Ok(());
     }
-    let filled = match body.fill_expert_bytes(room) {
+    let mut tried = body.fill_expert_bytes(room);
+    if let (Err(e), Some((layers, slot))) = (&tried, body.expert_quantum())
+        && is_driver_oom(e)
+        && room > layers.saturating_mul(slot)
+    {
+        tried = body.fill_expert_bytes(room - layers * slot);
+    }
+    let filled = match tried {
         Ok(f) => f,
         Err(e) => {
             body.elastic_stats().held();
@@ -614,6 +624,8 @@ mod tests {
         /// Slots a fill restores a layer (0: the room holds none), and whether it is refused.
         fills: usize,
         fill_refused: bool,
+        /// Fills the driver still refuses for memory.
+        fill_ooms: usize,
         seeded: usize,
         /// Slots the layer that withdrew the most holds beyond the fewest (`withdrawn`): the
         /// layers differ after a release that failed part way.
@@ -631,6 +643,13 @@ mod tests {
             free: Some(3),
             page: 4,
             spill: false,
+        }
+    }
+
+    fn driver_oom() -> GpuError {
+        GpuError::Driver {
+            op: Some("cuMemCreate"),
+            source: cuda_core::DriverError(cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY),
         }
     }
 
@@ -663,6 +682,10 @@ mod tests {
             self.calls.push(format!("fill {room}"));
             if self.fill_refused {
                 return Err(GpuError::state("test", "a prompt call is open"));
+            }
+            if self.fill_ooms > 0 {
+                self.fill_ooms -= 1;
+                return Err(driver_oom());
             }
             let slots = self.fills.min(self.withdrawn);
             self.withdrawn -= slots;
@@ -714,6 +737,7 @@ mod tests {
             withdrawn: 4,
             fills: 1,
             fill_refused: false,
+            fill_ooms: 0,
             seeded: 0,
             extra: 0,
             blocked: None,
@@ -938,6 +962,31 @@ mod tests {
         ));
     }
 
+    /// A restore the driver refuses for memory is asked once more with a slot a layer less, and what that
+    /// restores is seeded. Refused again, or where the room is one slot a layer, it is held.
+    ///
+    /// FAIL-first: a give-back that asks once holds the first case.
+    #[test]
+    fn a_restore_out_of_memory_is_asked_again_with_a_slot_a_layer_less() {
+        for (ooms, free, calls, fills, held) in [
+            (1, 5_000, &["fill 4200", "fill 3900", "seed"][..], 1, 1),
+            (2, 5_000, &["fill 4200", "fill 3900"][..], 0, 1),
+            (1, 1_100, &["fill 300"][..], 0, 1),
+        ] {
+            let mut b = body(0, true);
+            b.fill_ooms = ooms;
+            b.fills = 3;
+            let mut seen = Vec::new();
+            give_back(&mut b, "cut", (free, 800), GiveBackRule::RESET, |e| {
+                seen.push(e)
+            })
+            .expect("the give-back");
+            assert_eq!(b.calls, calls, "{ooms} refusals");
+            assert_eq!((b.stats.fills, b.stats.held), (fills, held), "{ooms}");
+            assert!(matches!(seen.last(), Some(Elastic::Held { .. })));
+        }
+    }
+
     /// One reset of the give-back as the body runs it: the boundary ticks, a restore that is due
     /// runs ([`give_back_due`], [`give_back`]), the moves go to the returned list.
     fn reset_once(b: &mut Body, free: u64) -> Vec<Elastic> {
@@ -1136,10 +1185,7 @@ mod tests {
     /// `is_card_oom` matches card `NoRoom` and driver OOM; `is_driver_oom` matches only driver OOM.
     #[test]
     fn oom_classifiers_separate_driver_card_and_host_spill() {
-        let drv = GpuError::Driver {
-            op: Some("cuGraphInstantiateWithFlags"),
-            source: cuda_core::DriverError(cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY),
-        };
+        let drv = driver_oom();
         let card_nr = oom();
         let spill_nr = GpuError::NoRoom {
             what: "test",

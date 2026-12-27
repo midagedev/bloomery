@@ -1,0 +1,15 @@
+# glmband mutant cut-gives-back-live-rows
+# clause: a_cache_too_deep_for_whole_layers_says_so (gate_glmloop_serve)
+# site: crates/gpu/src/room/tier.rs: a prompt call gives back the pages past half the rows the sequence keeps, which every id after them reads
+# expected red: turn and cut, the largest difference over 0.17 (0.60 and 0.49 read with this edit on 2026-12-26, one id of 24 agreeing) and the median over 0.0047 (about 0.2 [derived: every token reads the lost rows]); deep and after hold
+--- a/crates/gpu/src/room/tier.rs
++++ b/crates/gpu/src/room/tier.rs
+@@ -268,7 +268,7 @@
+         else {
+             return Ok(());
+         };
+-        let within = through.max(floor);
++        let within = (at / 2).min(through).max(floor);
+         if self.withdrawn_most() == 0 || self.backed_past(within) < layers.saturating_mul(slot) {
+             return Ok(());
+         }

@@ -51,6 +51,7 @@ use runtime::layer::{FfnKind, Layer as LayerKind};
 use crate::attn::{Kernels, LayerStore};
 use crate::body::{Body, GlmLoopModel, LoopParts, Shape};
 use crate::collect;
+use crate::points::Points;
 use crate::taps::Taps;
 use crate::tensors::{Idx, Layer};
 use bloomery_gpu::tier_rooms::TierRooms;
@@ -416,6 +417,11 @@ pub fn prefill(
         table: &body.table,
         p: &mut body.prefill,
         taps: body.unit_taps.as_mut(),
+        points: Points::new(
+            (&mut body.ckpt, &mut body.rings),
+            &body.turns,
+            (at, at.saturating_add(ids.len() as u32)),
+        ),
     };
     let mut batch = Batch {
         gpu,
@@ -433,6 +439,10 @@ pub fn prefill(
     };
     let mut end = at;
     let headed = batch.prompt(ids, &mut end);
+    if headed.is_err() {
+        // The call's failure is the one returned; a card that cannot give the takes back failed it.
+        let _ = attention.points.abandon(gpu.stream());
+    }
     // A call that failed part of the way may have written rows up to its end.
     body.written = body.written.max(at.saturating_add(ids.len() as u32));
     headed
@@ -456,6 +466,8 @@ struct Attention<'a> {
     table: &'a RopeTable,
     p: &'a mut Prefill,
     taps: Option<&'a mut Taps>,
+    /// The points the call takes inside its walks.
+    points: Points<'a>,
 }
 
 impl BatchAttention for Attention<'_> {
@@ -467,8 +479,8 @@ impl BatchAttention for Attention<'_> {
         self.kinds[self.stored(k)].ffn
     }
 
-    /// The unit's words. The rows of the last indexer launch past the unit's see no position, so they
-    /// score and pick nothing.
+    /// The unit's words, and the takes of the messages that open in it. The rows of the last indexer launch
+    /// past the unit's see no position, so they score and pick nothing.
     fn stage(&mut self, u: usize, at: u32, m: usize) -> Result<(), GpuError> {
         let units = self.p.units.len();
         if u >= units || m == 0 || m > T_MAX {
@@ -502,7 +514,7 @@ impl BatchAttention for Attention<'_> {
         let cells = m * sh.rope;
         span_mut(WHAT, &mut words.cs, 0, cells)?.copy_from_host(stream, &h.cs)?;
         span_mut(WHAT, &mut words.cs_bits, 0, cells)?.copy_from_host(stream, &h.cs_bits)?;
-        Ok(())
+        self.points.open(stream, (u, at, m))
     }
 
     fn attend(&mut self, k: usize, u: usize, m: usize, io: UnitRows<'_>) -> Result<(), GpuError> {
@@ -521,6 +533,10 @@ impl BatchAttention for Attention<'_> {
         self.project(a, l, idx, m, io.x)?;
         let first = v.pass == 0;
         self.append(a, l, (first, u, m), io.pos, fault)?;
+        if !first {
+            self.points
+                .copy(stream, (u, l - self.looped.layers.start))?;
+        }
         let staged = self.staged(k, u, m)?;
         if let Some(idx) = idx {
             self.list(idx, l, (u, m), io.pos, fault)?;
@@ -578,6 +594,10 @@ impl BatchAttention for Attention<'_> {
             Some(taps) => taps.picks(self.gpu.stream(), (k, m), ids),
             None => Ok(()),
         }
+    }
+
+    fn walked(&mut self) -> Result<(), GpuError> {
+        self.points.seal(self.gpu.stream())
     }
 }
 

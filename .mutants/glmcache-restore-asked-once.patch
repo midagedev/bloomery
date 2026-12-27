@@ -1,0 +1,16 @@
+# glmcache mutant restore-asked-once
+# clause: gate-gpu-lib: a_restore_out_of_memory_is_asked_again_with_a_slot_a_layer_less (needs no card); gate-gpu-glmloop-serve: a_cache_too_deep_for_whole_layers_says_so, by the ids streamed after the cut
+# site: crates/gpu/src/room/elastic.rs: a restore the driver refuses for memory is given up
+diff --git a/crates/gpu/src/room/elastic.rs b/crates/gpu/src/room/elastic.rs
+index 3d4e628da..84dbcb105 100644
+--- a/crates/gpu/src/room/elastic.rs
++++ b/crates/gpu/src/room/elastic.rs
+@@ -520,7 +520,7 @@ pub fn give_back<B: ElasticBody>(
+     }
+     let mut tried = body.fill_expert_bytes(room);
+     if let (Err(e), Some((layers, slot))) = (&tried, body.expert_quantum())
+-        && is_driver_oom(e)
++        && !is_driver_oom(e)
+         && room > layers.saturating_mul(slot)
+     {
+         tried = body.fill_expert_bytes(room - layers * slot);

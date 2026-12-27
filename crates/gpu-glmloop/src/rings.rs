@@ -5,27 +5,40 @@
 //! So a cut within the ring's reach of the highest position written takes the rows back by position.
 //! A deeper one goes to a checkpoint: a prompt call copies the ring rows the next position reads, a
 //! window less one of each looped layer, to the host (the common owner's [`Checkpoints`]), and a cut to
-//! that position puts them back.
+//! that position puts them back. What else a sequence holds is listed in [`crate::seq`].
 
 use std::ops::Range;
+use std::sync::Arc;
 
-use bloomery_gpu::checkpoint::{Checkpoints, Marked, RingWindow};
+use bloomery_gpu::checkpoint::{Checkpoints, Marked, RingWindow, price_windowed};
 use bloomery_gpu::model::Rollback;
 use bloomery_gpu::ring_list::Ring;
 use bloomery_gpu::{Gpu, GpuError, WindowMut};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
-use runtime::seqstate::{Floors, Kept, Take, with_tail};
-use runtime::stores::{ring_floor, ring_written_end};
-use std::sync::Arc;
+use model::arch::glm_loop::place::PlanInputs;
+use model::arch::place_hybrid::CheckpointHost;
+use runtime::seqstate::{Floors, Kept, Take, opens_turn, turn_marks, with_tail};
+use runtime::stores::{later_rows, ring_floor, ring_written_end};
 
 use crate::attn::LayerStore;
-use crate::body::{Body, Shape};
+use crate::body::{Body, Shape, cache_row};
 use crate::prefill::T_MAX;
 
-/// The spacing of a prompt call's checkpoints inside it, beside those at its ends and at its tail's start
-/// ([`CHECKPOINT_TAIL`]): at a context of 262,144 positions a sequence holds 19 of them, 78 MB of host
-/// memory at the released widths in f16 rows and 46 MB in q8_0 ones [derived].
+const WHAT: &str = "glm_loop rings";
+
+/// The spacing of a prompt call's checkpoints inside it, beside those at its ends, at its tail's start
+/// ([`CHECKPOINT_TAIL`]) and where a user's message opens ([`Body::turns_of`]).
 pub const CHECKPOINT_EVERY: u32 = 16_384;
+
+/// The points a sequence holds past those one call over its context takes: a later turn's own at its tail's
+/// start and at its end, which stand beside a prompt's, and the starts of the user's messages, which an
+/// edited message, a branch and a new conversation under the same system prompt go back to
+/// (`runtime::seqstate::Ledger::turn`). At a context of 262,144 positions a sequence holds 22 points, 33 MB
+/// of host memory at the released widths in hq4 rows, 53 MB in q8_0 ones and 90 MB in f16 ones [derived].
+pub const CHECKPOINT_SPARE: u32 = 5;
+
+/// The positions past its context a sequence's ledger is sized for.
+const PAST: u32 = CHECKPOINT_SPARE * CHECKPOINT_EVERY;
 
 /// The ids a call of more than one unit walks past its last checkpoint before its end
 /// ([`Marked::marks`] says where that is a unit instead). A chat's next request shares the prompt but for
@@ -34,46 +47,98 @@ pub const CHECKPOINT_EVERY: u32 = 16_384;
 /// template's last ids.
 pub const CHECKPOINT_TAIL: u32 = 32;
 
-/// The rings of `looped` as the checkpoints copy them, one plane a layer.
-fn ring_window(sh: &Shape, looped: &Range<usize>) -> RingWindow {
+/// The rings of `layers` looped layers as the checkpoints copy them, one plane a layer, a row of `head`
+/// values.
+fn ring_window(layers: usize, head: usize, (rows, window): (usize, usize)) -> RingWindow {
     RingWindow {
-        planes: looped.len(),
+        planes: layers,
         n_kv: 1,
-        head: sh.kv_row,
-        rows: sh.ring.len as usize,
-        window: sh.window,
+        head,
+        rows,
+        window,
     }
 }
 
+/// What a sequence's points pin on the host, by the widths and the cache's form alone: the plan's term and
+/// a saved sequence's ([`crate::seq::SeqBytes`]). The load's own ledger ([`checkpoints`]) is of the same
+/// price and the same positions, but at a context under the window, whose points are shorter.
+pub fn checkpoint_host(inputs: &PlanInputs) -> Result<CheckpointHost, GpuError> {
+    let region = &inputs.hp.region;
+    let ring = later_rows(region.window as u64, T_MAX as u64, u64::MAX) as usize;
+    let head = cache_row(&inputs.hp, inputs.kv.latent_kv())?;
+    let win = ring_window(region.end - region.start, head, (ring, region.window));
+    Ok(CheckpointHost {
+        price: price_windowed(&[], &win, CHECKPOINT_EVERY),
+        past: u64::from(PAST),
+    })
+}
+
 /// The checkpoints of a sequence of `sh`'s context, none taken. The common budget holds a prompt's marks
-/// over the whole context and one point more. A chat's later turn here starts where no point stands, since
-/// a cut within the ring's reach takes none, so its marks leave first (`runtime::seqstate::Ledger::call`),
-/// and it takes two that must stand together: its tail's start ([`Marked::marks`]) and its end. So
-/// the budget is that of a context two spacings longer, which is two points more.
+/// over the whole context and one point more; [`CHECKPOINT_SPARE`] says what the others are for. A chat's
+/// later turn here starts where no point stands, since a cut within the ring's reach takes none, so its
+/// marks leave first (`runtime::seqstate::Ledger::call`).
 pub(crate) fn checkpoints(
     cuda: &Arc<CudaContext>,
     sh: &Shape,
     looped: &Range<usize>,
 ) -> Result<Checkpoints, GpuError> {
-    let win = ring_window(sh, looped);
-    let positions = sh.ctx + 2 * CHECKPOINT_EVERY as usize;
+    let win = ring_window(looped.len(), sh.kv_row, (sh.ring.len as usize, sh.window));
+    let positions = sh.ctx + PAST as usize;
     Checkpoints::sequence_windowed(cuda, Vec::new(), win, positions, CHECKPOINT_EVERY)
 }
 
-/// The rings alone of the looped layers' caches, in layer order.
-fn lend<'a>(
-    stores: &'a mut [LayerStore],
-    looped: &Range<usize>,
-    ring: Ring,
-) -> Result<Vec<WindowMut<'a, u16>>, GpuError> {
-    stores[looped.clone()]
-        .iter_mut()
-        .map(|st| {
-            let cols = st.latent.cols();
-            let at = ring.base as usize * cols * size_of::<u16>();
-            WindowMut::of_mut(st.latent.buf_mut(), at, ring.len as usize * cols)
-        })
-        .collect()
+/// The rings alone of the looped layers' caches, in layer order: a window over each one's rows, made once.
+/// They lie in the tensor of the layer's rows by position, so a call that reads both holds these beside it.
+pub(crate) struct Rings(Vec<WindowMut<'static, u16>>);
+
+impl Rings {
+    /// The rings `ring` names behind the rows of `stores`' `looped` layers. Refused by name for a store that
+    /// ends before its ring does.
+    pub(crate) fn of(
+        cuda: &Arc<CudaContext>,
+        stores: &[LayerStore],
+        looped: &Range<usize>,
+        ring: Ring,
+    ) -> Result<Rings, GpuError> {
+        let window = |st: &LayerStore| {
+            let (buf, cols) = (st.latent.buf(), st.latent.cols());
+            let (at, len) = (ring.base as usize * cols, ring.len as usize * cols);
+            if at + len > buf.len() {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!("a ring of {len} values at {at} of a store of {}", buf.len()),
+                ));
+            }
+            let ptr = buf.cu_deviceptr() + (at * size_of::<u16>()) as u64;
+            // SAFETY: the range lies inside the store by the check above. A store is a room, reserved whole at
+            // one address until it drops, whatever pages a fit or a give-back maps there, and the body drops
+            // these windows before its stores. Everything that reads or writes a ring, through its window or
+            // through its store, is enqueued on the engine stream or behind a wait for it ([`Body::fence`]).
+            Ok(unsafe { WindowMut::from_raw(ptr, len, cuda) })
+        };
+        stores[looped.clone()]
+            .iter()
+            .map(window)
+            .collect::<Result<_, _>>()
+            .map(Rings)
+    }
+
+    /// The planes the checkpoints copy, whole.
+    pub(crate) fn planes(&mut self) -> Vec<&mut DeviceBuffer<u16>> {
+        self.0.iter_mut().map(|r| &mut **r).collect()
+    }
+
+    /// The ring of the loop's layer `i`, counted from its first.
+    pub(crate) fn plane(&mut self, i: usize) -> Result<&mut DeviceBuffer<u16>, GpuError> {
+        let layers = self.0.len();
+        match self.0.get_mut(i) {
+            Some(ring) => Ok(&mut **ring),
+            None => Err(GpuError::shape(
+                WHAT,
+                format!("ring {i} of a loop of {layers} layers"),
+            )),
+        }
+    }
 }
 
 impl Body {
@@ -90,7 +155,7 @@ impl Body {
 
     /// The lowest position a cut takes back to by position: the ring's reach below the end it stands at.
     /// The position a sound model stands at is never below it.
-    fn by_position(&self) -> u32 {
+    pub(crate) fn by_position(&self) -> u32 {
         ring_floor(self.written, self.ring_rows())
     }
 
@@ -110,18 +175,33 @@ impl Body {
         if !self.ckpt.pending() {
             return Ok(());
         }
-        let mut rings = lend(&mut self.stores, &self.looped.layers, self.sh.ring)?;
-        let mut planes: Vec<&mut DeviceBuffer<u16>> = rings.iter_mut().map(|r| &mut **r).collect();
+        let mut planes = self.rings.planes();
         self.ckpt.apply_with(stream, &mut [], &mut planes)
+    }
+
+    /// The ring's record after `n` positions were put back on it, a window less one of its rows below `n`.
+    pub(crate) fn stand_at(&mut self, n: u32) {
+        self.written = ring_written_end(n, self.ring_rows());
+    }
+
+    /// The next prompt call, of `n` ids from `from`, opens a user's message at each of `starts`: a point is
+    /// taken where [`turn_marks`] says, inside the call's walks ([`crate::points`]), and the one at the call's
+    /// start is a message's where one opens right after it. Told before every call: an empty list forgets
+    /// the last call's.
+    pub fn turns_of(&mut self, starts: &[u32], (from, n): (u32, u32)) {
+        let least = T_MAX as u32;
+        let call = (from, from.saturating_add(n));
+        self.turns = turn_marks(starts, call, (least, CHECKPOINT_TAIL));
+        if from > 0 && opens_turn(starts, from, least) {
+            self.turns.insert(0, from);
+        }
     }
 
     /// Ahead of launches that write the rows of positions below `end`: the copy a checkpoint left
     /// waiting is enqueued, and waited for where they would write a row it reads.
     pub(crate) fn fence(&mut self, end: u32) -> Result<(), GpuError> {
         if self.ckpt.deferred().is_some() {
-            let mut rings = lend(&mut self.stores, &self.looped.layers, self.sh.ring)?;
-            let planes: Vec<&mut DeviceBuffer<u16>> = rings.iter_mut().map(|r| &mut **r).collect();
-            self.ckpt.kick(&planes)?;
+            self.ckpt.kick(&self.rings.planes())?;
         }
         self.ckpt.fence(end)
     }
@@ -143,9 +223,14 @@ impl Marked for Body {
     }
 
     fn checkpoint(&mut self, gpu: &Gpu, pos: u32) -> Result<Take, GpuError> {
-        let mut rings = lend(&mut self.stores, &self.looped.layers, self.sh.ring)?;
-        let mut planes: Vec<&mut DeviceBuffer<u16>> = rings.iter_mut().map(|r| &mut **r).collect();
-        self.ckpt.take_with(gpu.stream(), pos, &mut [], &mut planes)
+        let mut planes = self.rings.planes();
+        let take = self
+            .ckpt
+            .take_with(gpu.stream(), pos, &mut [], &mut planes)?;
+        if self.turns.contains(&pos) {
+            self.ckpt.turn(pos)?;
+        }
+        Ok(take)
     }
 }
 
@@ -158,7 +243,7 @@ impl Rollback for Body {
             self.ckpt.by_position(pos, self.written)
         } else {
             self.ckpt.restore(pos)?;
-            self.written = ring_written_end(pos, self.ring_rows());
+            self.stand_at(pos);
             Ok(())
         }
     }
