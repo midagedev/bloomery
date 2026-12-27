@@ -462,10 +462,11 @@ pub(crate) struct Outcome {
 }
 
 impl Outcome {
-    /// Whether the token limit (`finish_reason` `length`) cut the generation
-    /// short: a call open there is read as far as it got.
+    /// Whether the token limit or a stop string, which is looked for in a
+    /// call's text as in any other, ended the generation before the model did:
+    /// a call open there is read as far as it got.
     pub(crate) fn cut(&self) -> bool {
-        self.stop == StopKind::Limit
+        matches!(self.stop, StopKind::Limit | StopKind::Word)
     }
 }
 

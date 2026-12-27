@@ -17,8 +17,9 @@
 //! model's key order. With the reasoning not split out ([`InklingScan::new`] with `false`) a
 //! thinking block stays in `content`, its tags with it, as the reference's parser leaves it.
 //!
-//! Every decision depends on the text only, never on how it was cut into pieces: an open
-//! thinking or text block releases its text as it arrives (holding back the tail that could still
+//! A block tag the vocabulary holds as one special token is markup only where that token wrote it
+//! (`SpecialTags`). Every decision depends on the text and its special tokens only, never on how
+//! it was cut into pieces: an open thinking or text block releases its text as it arrives (holding back the tail that could still
 //! become `<|end_message|>`), a call is reported as it is read ([`Scanned::open`]: its name once
 //! `<|content_invoke_tool_json|>` is whole, and the arguments so far once their first byte is read)
 //! and closes when its `<|end_message|>` is whole. A block whose header is followed by no plain
@@ -33,12 +34,13 @@
 
 use serde_json::Value;
 
-use crate::callstream::Progress;
+use crate::callstream::{Progress, held};
 use crate::constrain::{Call, CallMode, Fun, Part, Refusal, Style, call};
 use crate::dsml::{Scanned, ToolCall};
+use crate::engine::Tokenizer;
 use crate::hermes::{compact_prefix, quote};
 use crate::mistral::{ValueEnd, value_end};
-use crate::reasoning::partial_suffix;
+use crate::reasoning::{Marked, SpecialTags, partial_suffix};
 
 /// Opens every block of the assistant's turn.
 pub const HEADER: &str = "<|message_model|>";
@@ -50,6 +52,9 @@ pub const TEXT: &str = "<|content_text|>";
 pub const TOOL_JSON: &str = "<|content_invoke_tool_json|>";
 /// Closes every block.
 pub const END: &str = "<|end_message|>";
+/// The protocol's block tags: a reply's scan and a prompt's guard
+/// ([`crate::dsml::ToolFormat::tags`]) take them from here.
+pub(crate) const TAGS: &[&str] = &[HEADER, THINK, TEXT, TOOL_JSON, END];
 /// A header and a text block's opener: the template's own start of an assistant turn that is only
 /// text. A prompt that ends with it leaves the model inside its answer block, so it writes no
 /// thinking ([`InklingScan::in_answer`]); this is the generation prompt of a request for no
@@ -140,7 +145,8 @@ pub struct InklingScan {
     calls_on: bool,
     state: State,
     /// Text not yet decided.
-    buf: String,
+    buf: Marked,
+    specials: SpecialTags,
     calls: usize,
     /// The blocks read as content because no function name followed their header.
     unnamed: usize,
@@ -154,7 +160,8 @@ impl InklingScan {
             extract,
             calls_on: true,
             state: State::Idle,
-            buf: String::new(),
+            buf: Marked::default(),
+            specials: SpecialTags::default(),
             calls: 0,
             unnamed: 0,
         }
@@ -195,9 +202,25 @@ impl InklingScan {
         self.unnamed
     }
 
-    /// Feeds text; returns what may be sent and the calls that closed.
+    /// Reads the block tags only where their special tokens wrote them, for those `tok` holds as
+    /// one special token.
+    pub(crate) fn read_specials(&mut self, tok: &dyn Tokenizer) {
+        self.specials = SpecialTags::of(tok, TAGS);
+    }
+
+    /// [`InklingScan::push_marked`] of text no special token wrote.
     pub fn push(&mut self, piece: &str) -> Result<Scanned, InklingError> {
-        self.buf.push_str(piece);
+        self.push_marked(piece, &[])
+    }
+
+    /// Feeds text whose special tokens' texts are at `specials` (byte offset and length,
+    /// ascending); returns what may be sent and the calls that closed.
+    pub fn push_marked(
+        &mut self,
+        piece: &str,
+        specials: &[(usize, usize)],
+    ) -> Result<Scanned, InklingError> {
+        self.buf.push(piece, specials);
         let mut out = Scanned::default();
         while self.step(&mut out)? {}
         out.open = self.open_call();
@@ -208,7 +231,7 @@ impl InklingScan {
     /// between blocks is content, and a header or a call the stream ends inside is the error.
     pub fn finish(&mut self) -> Result<Scanned, InklingError> {
         let mut out = Scanned::default();
-        let buf = std::mem::take(&mut self.buf);
+        let buf = std::mem::take(&mut self.buf).text;
         let unterminated = |text: String| InklingError::Unterminated {
             index: self.calls,
             text,
@@ -240,32 +263,41 @@ impl InklingScan {
         Ok(out)
     }
 
+    /// [`InklingScan::finish`] of a generation that was cut: a header with nothing after it that
+    /// says what it opens is the start of a block that never came, so it is no text.
+    pub(crate) fn finish_cut(&mut self) -> Result<Scanned, InklingError> {
+        if self.state == State::Kind {
+            self.state = State::Idle;
+            self.buf = Marked::default();
+        }
+        self.finish()
+    }
+
     /// One step of the state machine; whether it consumed anything and may go on.
     fn step(&mut self, out: &mut Scanned) -> Result<bool, InklingError> {
         match self.state.clone() {
             State::Idle => {
-                let Some(at) = self.buf.find(HEADER) else {
-                    let upto = self.buf.len() - partial_suffix(&self.buf, HEADER);
-                    out.content.push_str(&self.buf[..upto]);
-                    self.buf.drain(..upto);
+                let Some(at) = self.specials.find(&self.buf, HEADER) else {
+                    let upto = self.buf.text.len() - partial_suffix(&self.buf.text, HEADER);
+                    self.buf.take_text_into(upto, &mut out.content);
                     return Ok(false);
                 };
-                out.content.push_str(&self.buf[..at]);
-                self.buf.drain(..at + HEADER.len());
+                self.buf.take_text_into(at, &mut out.content);
+                self.buf.take_front(HEADER.len());
                 self.state = State::Kind;
                 Ok(true)
             }
             State::Kind => {
-                if let Some(rest) = self.buf.strip_prefix(THINK) {
-                    self.buf = rest.to_owned();
+                if self.specials.at(&self.buf, 0, THINK) {
+                    self.buf.take_front(THINK.len());
                     if !self.extract {
                         out.content.push_str(THINK);
                     }
                     self.state = State::Thinking;
-                } else if let Some(rest) = self.buf.strip_prefix(TEXT) {
-                    self.buf = rest.to_owned();
+                } else if self.specials.at(&self.buf, 0, TEXT) {
+                    self.buf.take_front(TEXT.len());
                     self.state = State::Text;
-                } else if THINK.starts_with(&self.buf) || TEXT.starts_with(&self.buf) {
+                } else if held(THINK, &self.buf.text) || held(TEXT, &self.buf.text) {
                     return Ok(false);
                 } else if self.calls_on {
                     self.state = State::Name;
@@ -288,8 +320,7 @@ impl InklingScan {
                 Ok(ended)
             }
             State::Verbatim => {
-                out.content.push_str(&self.buf);
-                self.buf.clear();
+                out.content.push_str(&std::mem::take(&mut self.buf).text);
                 Ok(false)
             }
             State::Plain => {
@@ -301,56 +332,56 @@ impl InklingScan {
                 Ok(ended)
             }
             State::Name => {
-                let Some(at) = self.buf.find(TOOL_JSON) else {
-                    let upto = self.buf.len() - partial_suffix(&self.buf, TOOL_JSON);
-                    if self.buf[..upto].contains(['<', '\n']) {
+                let Some(at) = self.specials.find(&self.buf, TOOL_JSON) else {
+                    let text = self.buf.text.as_str();
+                    if text[..text.len() - partial_suffix(text, TOOL_JSON)].contains(['<', '\n']) {
                         self.unnamed_block(out);
                         return Ok(true);
                     }
                     return Ok(false);
                 };
-                let name = self.buf[..at].to_owned();
+                let name = self.buf.text[..at].to_owned();
                 if name.is_empty() || name.contains(['<', '\n']) {
                     self.unnamed_block(out);
                     return Ok(true);
                 }
-                self.buf.drain(..at + TOOL_JSON.len());
+                self.buf.take_front(at + TOOL_JSON.len());
                 self.state = State::Prefix { name };
                 Ok(true)
             }
             State::Prefix { name } => {
                 let want = prefix(&name);
-                if let Some(rest) = self.buf.strip_prefix(&want) {
-                    self.buf = rest.to_owned();
+                if self.buf.text.starts_with(&want) {
+                    self.buf.take_front(want.len());
                     self.state = State::Args { name };
                     Ok(true)
-                } else if want.starts_with(&self.buf) {
+                } else if want.starts_with(&self.buf.text) {
                     Ok(false)
                 } else {
-                    Err(self.bad_call(&name, through_mismatch(&want, &self.buf)))
+                    Err(self.bad_call(&name, through_mismatch(&want, &self.buf.text)))
                 }
             }
-            State::Args { name } => match value_end(&self.buf, false) {
+            State::Args { name } => match value_end(&self.buf.text, false) {
                 invalid @ ValueEnd::Invalid(_) => {
-                    let found = invalid.fault(&self.buf);
+                    let found = invalid.fault(&self.buf.text);
                     Err(self.bad_call(&name, &found))
                 }
                 ValueEnd::Incomplete => Ok(false),
                 ValueEnd::Complete(end) => {
-                    let raw = self.buf[..end].to_owned();
+                    let raw = self.buf.text[..end].to_owned();
                     let args = match serde_json::from_str::<Value>(&raw) {
                         Ok(v @ Value::Object(_)) => v.to_string(),
                         _ => return Err(self.bad_call(&name, raw.trim())),
                     };
-                    self.buf.drain(..end);
+                    self.buf.take_front(end);
                     self.state = State::Close { name, args, raw };
                     Ok(true)
                 }
             },
             State::Close { name, args, .. } => {
                 let want = format!("}}{END}");
-                if self.buf.starts_with(&want) {
-                    self.buf.drain(..want.len());
+                if self.buf.text.starts_with('}') && self.specials.at(&self.buf, 1, END) {
+                    self.buf.take_front(want.len());
                     out.calls.push(ToolCall {
                         index: self.calls,
                         name,
@@ -359,10 +390,10 @@ impl InklingScan {
                     self.calls += 1;
                     self.state = State::Idle;
                     Ok(true)
-                } else if want.starts_with(&self.buf) {
+                } else if held(&want, &self.buf.text) {
                     Ok(false)
                 } else {
-                    Err(self.bad_call(&name, through_mismatch(&want, &self.buf)))
+                    Err(self.bad_call(&name, through_mismatch(&want, &self.buf.text)))
                 }
             }
         }
@@ -384,16 +415,14 @@ impl InklingScan {
     /// The text of an open block that may be sent: up to its end, which is consumed (`true`), or
     /// all but the tail that could still become it.
     fn block_text(&mut self) -> (String, bool) {
-        if let Some(at) = self.buf.find(END) {
-            let text = self.buf[..at].to_owned();
-            self.buf.drain(..at + END.len());
+        if let Some(at) = self.specials.find(&self.buf, END) {
+            let text = self.buf.take_front(at).text;
+            self.buf.take_front(END.len());
             self.state = State::Idle;
             return (text, true);
         }
-        let upto = self.buf.len() - partial_suffix(&self.buf, END);
-        let text = self.buf[..upto].to_owned();
-        self.buf.drain(..upto);
-        (text, false)
+        let upto = self.buf.text.len() - partial_suffix(&self.buf.text, END);
+        (self.buf.take_front(upto).text, false)
     }
 
     /// Thinking text to its channel.
@@ -408,7 +437,7 @@ impl InklingScan {
     /// The call open as of now, once its arguments have begun.
     fn open_call(&self) -> Option<Progress> {
         let (name, args) = match &self.state {
-            State::Args { name } => (name, compact_prefix(&self.buf)),
+            State::Args { name } => (name, compact_prefix(&self.buf.text)),
             State::Close { name, args, .. } => (name, args.clone()),
             _ => return None,
         };
@@ -428,13 +457,19 @@ impl InklingScan {
     }
 }
 
-/// The start of `got` through the first codepoint that is not where `want` has the same: what an
+/// The start of `got` through the first codepoint that is not where `want` has the same, or `want`
+/// where `got` spells all of it (in ordinary tokens, where a tag's own had to write it): what an
 /// error quotes, so every cut of one text quotes the same.
 fn through_mismatch<'a>(want: &str, got: &'a str) -> &'a str {
     let at = got
         .char_indices()
         .find(|&(i, c)| !want.get(i..).is_some_and(|w| w.starts_with(c)))
-        .map_or(got.len(), |(i, c)| i + c.len_utf8());
+        .map_or(
+            got.len(),
+            |(i, c)| {
+                if i < want.len() { i + c.len_utf8() } else { i }
+            },
+        );
     &got[..at]
 }
 
@@ -464,4 +499,34 @@ pub(crate) fn call_parts(funs: &[Fun<'_>], mode: CallMode) -> Result<Call, Refus
         Ok(parts)
     })?;
     Ok(Call::unopened(parts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{END, HEADER, TEXT};
+    use crate::dsml::{ChatParser, Tools};
+    use crate::reasoning::ReasoningFormat;
+
+    /// A header the cut leaves without its block is no text, with calls and
+    /// without; one whose block had begun to name a function is content as the
+    /// model wrote it. Mutant: `finish_cut` giving `finish` writes the header
+    /// into the content.
+    #[test]
+    fn a_header_the_cut_leaves_bare_is_no_text() {
+        let answer = format!("{HEADER}{TEXT}Hi{END}");
+        for tools in [Tools::Inkling, Tools::InklingText] {
+            for (tail, content) in [
+                (HEADER.to_owned(), "Hi".to_owned()),
+                (format!("{HEADER}<|content_th"), "Hi".to_owned()),
+                (format!("{HEADER}get_wea"), format!("Hi{HEADER}get_wea")),
+            ] {
+                let mut p =
+                    ChatParser::with_tools("", ReasoningFormat::Deepseek, Some(tools.clone()));
+                p.try_push(&format!("{answer}{tail}"), &[]).expect("reads");
+                p.try_finish_at(true).expect("a cut is no error");
+                assert_eq!(p.message().content, content, "{tools:?} {tail:?}");
+                assert!(p.message().calls.is_empty(), "{tools:?} {tail:?}");
+            }
+        }
+    }
 }

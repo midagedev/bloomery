@@ -68,7 +68,7 @@ pub(crate) use program::{
 pub(crate) use raw::Ends;
 pub(crate) use schema::{
     Arg, Ask, Call, CallMode, Fun, Order, ReplyKind, any_start, call, is_text, object_parameters,
-    outside, reply_kind, request, value,
+    reply_kind, request, value,
 };
 pub(crate) use vocab::{Bits, Vocab};
 

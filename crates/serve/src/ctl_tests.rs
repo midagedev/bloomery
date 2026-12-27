@@ -2,7 +2,8 @@
 //! tool message, a tool result, a tool call's name or arguments, or a tool's description is a run of
 //! ordinary byte-level BPE tokens in the prompt the engine is fed, never the token itself; the tokens
 //! the template writes (turn markers, think tags, DSML, the BOS) stay tokens. An assistant message's
-//! `content` and reasoning are the model's own past output and still carry its special ids.
+//! `content` and reasoning are the model's own past output and still carry its special ids, the tags of the
+//! template's call markup apart (`guard.rs`).
 //!
 //! The vocabularies are synthetic: the real byte-level BPE (`tokenizer`) over the 256 byte tokens and
 //! the special tokens each template family writes, as CONTROL and USER_DEFINED tokens the way the

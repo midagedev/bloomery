@@ -1051,21 +1051,13 @@ fn each_refusal_names_its_field() {
             "not a plain name",
             true,
         ),
-        (
-            json!({"tool_choice": "required", "tools": [{"function": {"name": "f", "parameters":
-            {"type": "object", "properties": {"q": {"enum": ["a"]}}}}}]}),
-            GLM,
-            "under \"type\": \"string\"",
-            true,
-        ),
-        (
-            json!({"tool_choice": "required", "tools": [{"function": {"name": "f", "parameters":
-            {"type": "object", "properties": {"q": {"enum": ["a"]}}}}}]}),
-            SOLAR,
-            "Solar's tool markup reads a text value as text only under \"type\": \"string\"",
-            true,
-        ),
     ];
+    // A string `enum` with no `type` is forced as text, as the markup reads it.
+    let choice = json!({"tool_choice": "required", "tools": [{"function": {"name": "f",
+        "parameters": {"type": "object", "properties": {"q": {"enum": ["a"]}}}}}]});
+    for format in [GLM, SOLAR, ToolFormat::ErnieXml, ToolFormat::MuseSpark] {
+        assert!(build(&tok, format, &choice).is_ok(), "{format:?}");
+    }
     for (body, format, needle, outside) in cases {
         let e = build(&tok, format, &body).expect_err(&body.to_string());
         assert!(e.message.contains(needle), "{body}: {e}");
@@ -1680,6 +1672,154 @@ fn a_string_ref_reads_back_as_text() {
             want,
             "{format:?}"
         );
+    }
+}
+
+/// The call `search(query=…, deep=false)` in `format`'s markup, its query
+/// `value`: the text `raw` where the markup writes no JSON for it.
+fn query_call(format: ToolFormat, raw: &str, value: &Value) -> String {
+    let text = &markup(format)[1];
+    match format {
+        ToolFormat::Hermes | ToolFormat::Mistral | ToolFormat::Inkling | ToolFormat::ErgoCall => {
+            let json = if value.is_string() {
+                value.to_string()
+            } else {
+                raw.to_owned()
+            };
+            text.replace("\"cats\"", &json)
+        }
+        ToolFormat::Dsml(_) if !value.is_string() => {
+            text.replace("string=\"true\">cats", &format!("string=\"false\">{raw}"))
+        }
+        _ => text.replace("cats", raw),
+    }
+}
+
+/// The query the request's parser reads from the one call in `text`: whole, and
+/// from the pieces of a stream of one character a push.
+fn query_read(format: ToolFormat, tools: &Value, text: &str) -> [Value; 2] {
+    let query = |args: &str| {
+        serde_json::from_str::<Value>(args)
+            .unwrap_or_else(|e| panic!("{format:?} {text}: {e}: {args}"))["query"]
+            .clone()
+    };
+    let mut whole = parser(format, tools);
+    whole
+        .try_push(text, &[])
+        .and_then(|_| whole.try_finish())
+        .unwrap_or_else(|e| panic!("{format:?} {text}: {e}"));
+    let [call] = whole.message().calls.as_slice() else {
+        panic!("{format:?} {text}: {:?}", whole.message());
+    };
+    let mut stream = parser(format, tools).streaming_calls();
+    let mut pieces = Vec::new();
+    for c in text.chars() {
+        stream
+            .try_push(&c.to_string(), &[])
+            .unwrap_or_else(|e| panic!("{format:?} {text}: {e}"));
+        pieces.extend(stream.take_pieces());
+    }
+    stream
+        .try_finish()
+        .unwrap_or_else(|e| panic!("{format:?} {text}: {e}"));
+    pieces.extend(stream.take_pieces());
+    let sent: String = pieces
+        .into_iter()
+        .filter_map(|piece| match piece {
+            CallPiece::Args { text, .. } => Some(text),
+            CallPiece::Open { .. } => None,
+        })
+        .collect();
+    [query(&call.arguments), query(&sent)]
+}
+
+/// What a forced call may write for an argument is what the request's parser
+/// reads back as a value of its schema, in every format: a string raw where the
+/// markup writes one so, `null` alone the null of a union that admits one, and
+/// JSON for the rest. A schema a format does not write is refused by name for a
+/// forced call, and the model's own call is read by the same rule. Mutant:
+/// Muse Spark's `call_parts` writing `value(&a.schema, Style::JsonInMarkup(ends),
+/// &a.path)` where the schema is no `is_text` puts quotes around the strings of
+/// both unions, which are then part of the value.
+#[test]
+fn a_forced_argument_reads_back_as_the_value_it_was_written_for() {
+    let tok = bytes_tok();
+    let string = |s: &'static str| (s, Value::from(s));
+    let null = || ("null", Value::Null);
+    let rows = [
+        (
+            json!({"type": "string"}),
+            vec![string("word"), string("null"), string("7"), string("\"q\"")],
+        ),
+        (
+            json!({"type": ["string", "null"]}),
+            vec![string("word"), null(), string("7")],
+        ),
+        (
+            json!({"anyOf": [{"type": "string"}, {"type": "null"}]}),
+            vec![string("word"), null(), string("7"), string("nulls")],
+        ),
+        (
+            json!({"anyOf": [{"type": "string"}]}),
+            vec![string("word"), string("null")],
+        ),
+        (
+            json!({"anyOf": [{"enum": ["a", "b"]}, {"type": "null"}]}),
+            vec![string("b"), null()],
+        ),
+        (
+            json!({"type": "string", "enum": ["a", "null"]}),
+            vec![string("a"), string("null")],
+        ),
+        (json!({"const": "7"}), vec![string("7")]),
+        (json!({"type": "integer"}), vec![("7", json!(7))]),
+        (
+            json!({"type": "object", "properties": {"n": {"type": "integer"},
+                "s": {"type": "string"}}, "required": ["n", "s"],
+                "additionalProperties": false}),
+            vec![("{\"n\": 1, \"s\": \"a\"}", json!({"n": 1, "s": "a"}))],
+        ),
+    ];
+    for format in FORMATS.into_iter().chain([
+        ToolFormat::MuseSpark,
+        ToolFormat::Mistral,
+        ToolFormat::Inkling,
+    ]) {
+        for (schema, values) in &rows {
+            let mut tools = forecast_tools();
+            tools[1]["function"]["parameters"]["properties"]["query"] = schema.clone();
+            let body = json!({"tools": tools, "tool_choice":
+                {"type": "function", "function": {"name": "search"}}});
+            // DSML writes which of the two a value is before the value.
+            let refusal = if schema["type"].is_array() {
+                Some("a list of types")
+            } else if matches!(format, ToolFormat::Dsml(_)) && schema["anyOf"].is_array() {
+                Some("an anyOf with a text option")
+            } else {
+                None
+            };
+            for (raw, value) in values {
+                let text = query_call(format, raw, value);
+                match (build(&tok, format, &body), refusal) {
+                    (Err(e), Some(why)) => {
+                        assert!(e.message.contains(why), "{format:?} {schema}: {e}");
+                    }
+                    (Ok(c), None) => {
+                        let mut p = params(Some(c), ThinkEntry::Closed);
+                        p.n_predict = 2000;
+                        let o = run_read(&tok, &p, &ids(&tok, &text)).0;
+                        assert_eq!(o.content, text, "{format:?} {schema}");
+                    }
+                    (Err(e), None) => panic!("{format:?} {schema}: {e}"),
+                    (Ok(_), Some(why)) => panic!("{format:?} {schema}: served, not {why:?}"),
+                }
+                assert_eq!(
+                    query_read(format, &tools, &text),
+                    [value.clone(), value.clone()],
+                    "{format:?} {schema}: {text}"
+                );
+            }
+        }
     }
 }
 
@@ -4486,7 +4626,6 @@ fn an_invalid_tool_schema_under_auto_is_refused_and_one_outside_the_subset_is_un
             QWEN,
             prop(json!({"anyOf": [{"type": "integer"}, {"type": "string"}]})),
         ),
-        (GLM, prop(json!({"enum": ["a"]}))),
     ];
     for (format, parameters) in &outside {
         let served = watch(*format, parameters)
@@ -4499,6 +4638,10 @@ fn an_invalid_tool_schema_under_auto_is_refused_and_one_outside_the_subset_is_un
         &prop(json!({"type": "array", "items": {"type": "integer"}})),
     )
     .expect("served");
+    assert!(served.is_some());
+    // PIN(2026-12-27): GLM's text argument with an `enum` alone reads as one of the listed values, so it is
+    // watched; until then it was outside the subset.
+    let served = watch(GLM, &prop(json!({"enum": ["a"]}))).expect("served");
     assert!(served.is_some());
 }
 

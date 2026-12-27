@@ -210,8 +210,13 @@ pub(crate) fn resize_lanczos(src: &Rgb8, width: usize, height: usize) -> Result<
     resize(src, width, height, Filter::Lanczos)
 }
 
+/// The largest side of an image a resize takes: the limit the size rule puts on a planned side
+/// ([`crate::size`], after mtmd's), put on the source's too.
+const MAX_SOURCE_SIDE: usize = 65_536;
+
 /// The separable resize of `src` to `width`×`height` by `filter`: the horizontal pass, then the
-/// vertical pass over its bytes, each only where its side changes.
+/// vertical pass over its bytes, each only where its side changes. A source side past
+/// [`MAX_SOURCE_SIDE`] is refused by name.
 fn resize(src: &Rgb8, width: usize, height: usize, filter: Filter) -> Result<Rgb8, VisionError> {
     src.check()?;
     frame_bytes(width, height)?;
@@ -230,6 +235,13 @@ fn resize(src: &Rgb8, width: usize, height: usize, filter: Filter) -> Result<Rgb
             width: src.width,
             height: src.height,
             detail: format!("an empty image has no pixels to resize to {width}x{height}"),
+        });
+    }
+    if src.width.max(src.height) > MAX_SOURCE_SIDE {
+        return Err(VisionError::Size {
+            width: src.width,
+            height: src.height,
+            detail: format!("a side to resize is at most {MAX_SOURCE_SIDE} pixels"),
         });
     }
     let horiz = Axis::of(filter, src.width, width);
@@ -432,6 +444,7 @@ pub fn pad_ceil(
 
 #[cfg(test)]
 mod tests {
+    use super::MAX_SOURCE_SIDE;
     use super::{
         Axis, Filter, PRECISION_BITS, PadGeometry, bicubic, lanczos, pad, pad_ceil, resize_bicubic,
         resize_lanczos, zeroed,
@@ -674,6 +687,43 @@ mod tests {
             (to_nothing.width, to_nothing.height, to_nothing.data.len()),
             (0, 4, 0)
         );
+    }
+
+    /// A source side past [`MAX_SOURCE_SIDE`] is refused by name, either way up, by the resize and
+    /// both pads; one at it is resized, and an image already at its size is a copy whatever its
+    /// side. Mutant: the check left out resizes it.
+    #[test]
+    fn a_source_side_past_the_limit_is_refused_by_name() {
+        let strip = |side: usize, upright: bool| {
+            let (w, h) = if upright { (1, side) } else { (side, 1) };
+            Rgb8::filled(w, h, [7, 7, 7])
+        };
+        for upright in [false, true] {
+            let at = resize_bicubic(&strip(MAX_SOURCE_SIDE, upright), 4, 4).expect("at the limit");
+            assert_eq!(at.data, vec![7; 48]);
+            let past = strip(MAX_SOURCE_SIDE + 1, upright);
+            for (by, got) in [
+                ("bicubic", resize_bicubic(&past, 4, 4)),
+                ("lanczos", resize_lanczos(&past, 4, 4)),
+            ] {
+                match got {
+                    Err(VisionError::Size {
+                        width,
+                        height,
+                        detail,
+                    }) => {
+                        assert_eq!((width, height), (past.width, past.height), "{by}");
+                        assert_eq!(detail, "a side to resize is at most 65536 pixels", "{by}");
+                    }
+                    other => panic!("{by}, upright {upright}: {:?}", other.map(|f| f.data.len())),
+                }
+            }
+            for got in [pad(&past, 16, 16, GREY), pad_ceil(&past, 16, 16, GREY)] {
+                assert!(matches!(got, Err(VisionError::Size { .. })), "{upright}");
+            }
+            let same = resize_bicubic(&past, past.width, past.height).expect("a copy");
+            assert_eq!(same.data, past.data);
+        }
     }
 
     /// A pad of an image with no pixels is refused by name, the guard of a plan made for one.

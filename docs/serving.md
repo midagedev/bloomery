@@ -2317,10 +2317,11 @@ MiMo-V2.6 (the same tags, a value bare between them) and Amazon Ergo (`<ctrl3>{"
 back to back after the reasoning span) parse into `tool_calls` and `tool_use` blocks. Which framing a template uses is
 read from the call it renders, and a `tool_choice` that forces a call writes it in that framing.
 
-- **A cut call.** A generation the token limit cuts inside a call answers 200 with `finish_reason` `length`: the
-  call's text as `content` while its name is not whole, and on the chat route the call with the arguments read so far
-  once it is (Amazon Ergo's call counts as begun once its name and the `{` that opens its arguments are read). A
-  generation that ends on its own inside a call is a 500 naming the call.
+- **A cut call.** A generation the token limit or a `stop` string cuts inside a call answers 200: the call's text as
+  `content` while its name is not whole, and on the chat route the call with the arguments read so far once it is
+  (Amazon Ergo's call counts as begun once its name and the `{` that opens its arguments are read). `finish_reason` is
+  `length` for the limit; for a `stop` string it is `stop`, not `tool_calls`, when the answer's last call is the cut
+  one. A generation that ends on its own inside a call is a 500 naming the call.
 - **A block that is no call (Inkling 2).** A block header followed by prose where the function's name goes (no plain
   name before `<|content_invoke_tool_json|>`: a line break or a `<` first, or an empty name) answers 200, not 500: the
   block, header and end tag included, is `content` as the model wrote it, streamed and not, the reasoning and every
