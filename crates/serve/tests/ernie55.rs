@@ -751,8 +751,8 @@ fn hw_ernie55_reads_on_where_the_vendor_refuses() {
             vec![tool_call(0, "get_weather", r#"{"location":"Seoul"}"#)]
         ))
     );
-    // A parameter the schema types in several ways, a `null` among them, reads as the JSON it parses as (the
-    // vendor: ambiguous, refused).
+    // The text `null` of a parameter the schema types as a string or null is the JSON null (the vendor: ambiguous,
+    // refused).
     assert_eq!(
         parse(
             "</ernie:think><ernie:tool_call><invoke name=\"save_note\"><parameter name=\"text\">t</parameter>\

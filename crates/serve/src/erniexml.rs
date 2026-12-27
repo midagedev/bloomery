@@ -13,12 +13,8 @@
 //! call, and whitespace may stand between the elements (it writes a line
 //! feed after the block's opening and after each `invoke`). A value is
 //! everything up to the first `</parameter>` after it. What the value is read
-//! as the request's tool schema says, the way the key/value markup reads one
-//! ([`crate::glmxml`]): an argument whose schema `type` is `"string"` is the
-//! raw text, byte for byte; one whose `type` names other types only must be
-//! JSON; for any other argument (no schema, no `type`, or a `type` list with
-//! `"string"` among others) a value that parses as JSON is that JSON and
-//! anything else is the raw text.
+//! as the request's tool schema says, by the rule every markup that writes a
+//! string raw shares ([`ArgTypes`]).
 //!
 //! A call is emitted when its `</invoke>` arrives; its parameters become a
 //! JSON object in the model's order, serialized compactly to a string. Text
@@ -34,27 +30,30 @@
 //! error ([`crate::dsml::ChatParser::try_finish_at`]). The call a scan has
 //! opened and not closed is reported as it is read ([`Scanned::open`]): its
 //! name once its opening tag's `">` is read, and the arguments so far, a
-//! prefix of the arguments the call closes with, the text of a `"string"`
-//! argument as it arrives. Every decision is independent of how the text and
-//! special-token offsets were cut into pieces. A `<ernie:tool_call>` or
+//! prefix of the arguments the call closes with, the text of a string argument
+//! as it arrives. Every decision is independent of
+//! how the text and special-token offsets were cut into pieces. A
+//! `<ernie:tool_call>` or
 //! `</ernie:tool_call>` the vocabulary holds as one token is markup only
 //! where that token wrote it ([`SpecialTags`]): spelled in ordinary tokens it
 //! is text, content outside a block and no close inside one.
 
 use std::sync::Arc;
 
-use serde_json::Value;
-
 use crate::callstream::{self, Reading, find_from, held, read_value};
 use crate::constrain::{
-    Arg, Call, CallMode, Ends, Fun, Order, Part, Refusal, Style, call, is_text, object_parameters,
-    outside, value,
+    Arg, Call, CallMode, Ends, Fun, Order, Part, Refusal, call, object_parameters,
 };
 use crate::dsml::{Scanned, ToolCall};
 use crate::engine::Tokenizer;
 use crate::ernie::{CALL_CLOSE, CALL_OPEN};
-use crate::glmxml::{ArgTypes, Kind};
+use crate::glmxml::{ArgTypes, argument_parts};
+use crate::qwenxml::Begun;
 use crate::reasoning::{Marked, SpecialTags, partial_suffix};
+
+/// The tags around a block of calls: a reply's scan and a prompt's guard
+/// ([`crate::dsml::ToolFormat::tags`]) take them from here.
+pub(crate) const TAGS: &[&str] = &[CALL_OPEN, CALL_CLOSE];
 
 /// Opens a call's `invoke`; its name follows as ` name="NAME">`.
 const INVOKE: &str = "<invoke";
@@ -226,6 +225,8 @@ pub struct ErnieScan {
     after_block: bool,
     /// The calls the open block closed.
     block_calls: usize,
+    /// Where the text after the last of them starts, in the block's text.
+    unread: usize,
     /// Text not yet decided.
     buf: Marked,
     /// The block's tags read only where their special tokens wrote them.
@@ -244,6 +245,7 @@ impl ErnieScan {
             inside: false,
             after_block: false,
             block_calls: 0,
+            unread: 0,
             buf: Marked::default(),
             specials: SpecialTags::default(),
             calls: 0,
@@ -254,7 +256,7 @@ impl ErnieScan {
     /// Reads the block's tags only where their special tokens wrote them, for
     /// those `tok` holds as one special token.
     pub(crate) fn read_specials(&mut self, tok: &dyn Tokenizer) {
-        self.specials = SpecialTags::of(tok, &[CALL_OPEN, CALL_CLOSE]);
+        self.specials = SpecialTags::of(tok, TAGS);
     }
 
     /// Feeds text; returns the content that may be sent and the calls that
@@ -298,6 +300,7 @@ impl ErnieScan {
                         out.calls.push(call);
                         self.calls += 1;
                         self.block_calls += 1;
+                        self.unread = at;
                     }
                     Step::Block => {
                         let used = self.read.at + CALL_CLOSE.len();
@@ -337,6 +340,7 @@ impl ErnieScan {
         self.inside = true;
         self.after_block = false;
         self.block_calls = 0;
+        self.unread = 0;
         self.read = CallRead::default();
     }
 
@@ -369,6 +373,22 @@ impl ErnieScan {
             ..Scanned::default()
         })
     }
+
+    /// [`ErnieScan::finish`] of a generation that was cut: the error of a block
+    /// that closed calls holds the text after the last of them alone, since the
+    /// calls themselves were given.
+    pub(crate) fn finish_cut(&mut self) -> Result<Scanned, ErnieXmlError> {
+        let (closed, unread) = (self.block_calls, CALL_OPEN.len() + self.unread);
+        self.finish().map_err(|e| match e {
+            ErnieXmlError::Unterminated { index, text } if closed > 0 => {
+                ErnieXmlError::Unterminated {
+                    index,
+                    text: text[unread..].trim_start().to_owned(),
+                }
+            }
+            e => e,
+        })
+    }
 }
 
 /// The open block's reading: the call being read, as far as it goes, and
@@ -381,9 +401,23 @@ struct CallRead {
     keys: Vec<String>,
     /// Where the stage's text starts, in the block's text.
     at: usize,
-    /// The value being read: its parameter, where the value starts, how far
-    /// its close has been searched for, and how far the block's close has.
-    value: Option<(String, usize, usize, usize)>,
+    value: Option<OpenValue>,
+}
+
+/// The value being read.
+#[derive(Clone, Debug)]
+struct OpenValue {
+    /// Its parameter.
+    key: String,
+    /// Where the value starts.
+    start: usize,
+    /// How far its close has been searched for.
+    searched: usize,
+    /// How far the block's close has been searched for.
+    closing: usize,
+    /// Its text is written into the arguments as it arrives, the key and the
+    /// opening quote before it.
+    streams: bool,
 }
 
 impl CallRead {
@@ -473,11 +507,13 @@ impl CallRead {
                             return Err(ErnieXmlError::DuplicateParameter { index, name, key });
                         }
                         self.keys.push(key.clone());
-                        if types.kind(&name, &key) == Some(&Kind::String) {
-                            callstream::Args::key(&mut self.call.args, &key);
-                            self.call.args.push('"');
-                        }
-                        self.value = Some((key, after, after, after));
+                        self.value = Some(OpenValue {
+                            key,
+                            start: after,
+                            searched: after,
+                            closing: after,
+                            streams: false,
+                        });
                         self.at = after;
                     }
                     Tag::Not if settled(rest) => {
@@ -492,7 +528,7 @@ impl CallRead {
         }
     }
 
-    /// Reads on from the parameter `value` names: `Ok(None)` while its close
+    /// Reads on in the parameter `value` names: `Ok(None)` while its close
     /// has not come (the reading put back where it stopped), `Ok(Some(at))`
     /// with the parameter complete, the text after its close starting at
     /// `at`.
@@ -503,20 +539,31 @@ impl CallRead {
         sp: &SpecialTags,
         index: usize,
         types: &ArgTypes,
-        value: (String, usize, usize, usize),
+        mut value: OpenValue,
     ) -> Result<Option<usize>, ErnieXmlError> {
-        let (key, start, mut searched, mut closing) = value;
         let name = self.call.name.as_deref().unwrap_or_default().to_owned();
-        let kind = types.kind(&name, &key);
-        let text = kind == Some(&Kind::String);
+        if !value.streams {
+            match types.begun(&name, &value.key, &s[value.start..], PARAM_CLOSE) {
+                Some(Begun::Unsettled) => {
+                    self.value = Some(value);
+                    return Ok(None);
+                }
+                Some(Begun::Text) => {
+                    callstream::Args::key(&mut self.call.args, &value.key);
+                    self.call.args.push('"');
+                    value.streams = true;
+                }
+                Some(Begun::Null) | None => {}
+            }
+        }
         let close = read_value(
             s,
-            &mut searched,
+            &mut value.searched,
             PARAM_CLOSE,
             CALL_CLOSE,
-            text.then_some(&mut self.call.args),
+            value.streams.then_some(&mut self.call.args),
         );
-        if let Some(block) = find_tag(sp, m, &mut closing, CALL_CLOSE)
+        if let Some(block) = find_tag(sp, m, &mut value.closing, CALL_CLOSE)
             && close.is_none_or(|p| block < p)
         {
             // The tag alone: what follows it in the same push is not the fault's.
@@ -528,27 +575,24 @@ impl CallRead {
             });
         }
         let Some(close) = close else {
-            self.value = Some((key, start, searched, closing));
+            self.value = Some(value);
             return Ok(None);
         };
-        if text {
+        if value.streams {
             self.call.args.push('"');
         } else {
-            let raw = &s[start..close];
-            let value = match kind {
-                Some(Kind::Json(ty)) => {
-                    serde_json::from_str::<Value>(raw).map_err(|_| ErnieXmlError::NotJson {
-                        index,
-                        name: name.clone(),
-                        key: key.clone(),
-                        ty: ty.clone(),
-                        value: quote(raw),
-                    })?
-                }
-                _ => serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned())),
-            };
-            callstream::Args::key(&mut self.call.args, &key);
-            self.call.args.push_str(&value.to_string());
+            let raw = &s[value.start..close];
+            let json = types
+                .read(&name, &value.key, raw)
+                .map_err(|ty| ErnieXmlError::NotJson {
+                    index,
+                    name: name.clone(),
+                    key: value.key.clone(),
+                    ty: ty.to_owned(),
+                    value: quote(raw),
+                })?;
+            callstream::Args::key(&mut self.call.args, &value.key);
+            self.call.args.push_str(&json);
         }
         Ok(Some(close + PARAM_CLOSE.len()))
     }
@@ -561,27 +605,17 @@ impl CallRead {
 /// each optional one left out or written in its place — each value written
 /// as the schema reads it (raw text for a string, ended by the first
 /// `</parameter>` and holding no block close; JSON for the rest), then
-/// `</invoke>` and the line feed after it. The scanner reads a value as text
-/// only where the schema says `"type": "string"`, itself or through a `$ref`,
-/// so a text-valued parameter that does not say it is refused rather than
-/// written as something that could read back as JSON. Forced, one call and
-/// the block's close; watched, the block holds one call after another, each
-/// held to its schema, until the model closes it.
+/// `</invoke>` and the line feed after it. Forced, one call and the block's
+/// close; watched, the block holds one call after another, each held to its
+/// schema, until the model closes it.
 pub(crate) fn call_parts(funs: &[Fun<'_>], mode: CallMode) -> Result<Call, Refusal> {
     let block = |a: &Arg<'_>| -> Result<Vec<Part>, Refusal> {
-        if is_text(&a.schema) && a.schema.get("type").and_then(Value::as_str) != Some("string") {
-            return Err(outside(
-                &a.path,
-                "ERNIE 5.5's tool markup reads a text value as text only under \"type\": \
-                 \"string\"; add it",
-            ));
-        }
         let mut parts = vec![Part::Text(format!("<parameter name=\"{}\">", a.key))];
         let ends = Ends {
             close: PARAM_CLOSE,
             never: &[CALL_CLOSE],
         };
-        parts.extend(value(&a.schema, Style::Raw(ends), &a.path)?);
+        parts.extend(argument_parts(a, ends)?);
         parts.push(Part::Text(PARAM_CLOSE.to_owned()));
         Ok(parts)
     };
@@ -619,4 +653,67 @@ pub(crate) fn call_parts(funs: &[Fun<'_>], mode: CallMode) -> Result<Call, Refus
         }
     };
     Ok(Call::opened(CALL_OPEN, mode, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::dsml::{ChatParser, Tools};
+    use crate::reasoning::ReasoningFormat;
+
+    /// A generation cut inside a block after a call closed answers with that
+    /// call once: what follows it is the open call with the arguments read so
+    /// far, or its text as content when the parser keeps no open call or its
+    /// name was not read. Whole and one character a push alike. Mutant:
+    /// `finish_cut` giving `finish`'s error as it is writes the closed call's
+    /// text into the content.
+    #[test]
+    fn a_cut_after_a_closed_call_gives_that_call_once() {
+        let tools = json!([{"type": "function", "function": {"name": "f", "parameters":
+            {"type": "object", "properties": {"v": {"type": "string"}}}}}]);
+        let first = "<ernie:tool_call>\n<invoke name=\"f\"><parameter name=\"v\">a</parameter>\
+                     </invoke>\n";
+        let named = "<invoke name=\"f\"><parameter name=\"v\">b";
+        for (tail, keep, content, open) in [
+            ("", true, "", None),
+            ("", false, "", None),
+            ("<invoke na", true, "<invoke na", None),
+            ("<invoke na", false, "<invoke na", None),
+            (named, true, "", Some("{\"v\":\"b")),
+            (named, false, named, None),
+        ] {
+            let text = format!("{first}{tail}");
+            let chars: Vec<String> = text.chars().map(String::from).collect();
+            for pieces in [vec![text.clone()], chars] {
+                let mut p = ChatParser::with_tools(
+                    "",
+                    ReasoningFormat::Deepseek,
+                    Some(Tools::ErnieXml(ArgTypes::of_tools(Some(&tools)))),
+                );
+                if keep {
+                    p = p.keeping_cut_call();
+                }
+                for piece in &pieces {
+                    p.try_push(piece, &[]).expect("reads");
+                }
+                p.try_finish_at(true).expect("a cut is no error");
+                let m = p.message();
+                let calls: Vec<(usize, &str)> = m
+                    .calls
+                    .iter()
+                    .map(|c| (c.index, c.arguments.as_str()))
+                    .collect();
+                let mut want = vec![(0, "{\"v\":\"a\"}")];
+                want.extend(open.map(|args| (1, args)));
+                assert_eq!(
+                    (m.content.as_str(), calls),
+                    (content, want),
+                    "{tail:?} keep {keep} in {} pieces",
+                    pieces.len()
+                );
+            }
+        }
+    }
 }

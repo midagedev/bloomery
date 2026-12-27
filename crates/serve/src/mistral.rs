@@ -22,21 +22,27 @@
 //! error ([`crate::dsml::ChatParser::try_finish_at`]). The call a scan has
 //! opened and not closed is reported as it is read ([`Scanned::open`]): its
 //! name once `[ARGS]` is whole, and the arguments so far, a prefix of the
-//! arguments the call closes with, once the value's first byte is read. Every
-//! decision depends on the text only, never on how it was cut into pieces.
+//! arguments the call closes with, once the value's first byte is read. A
+//! marker the vocabulary holds as one special token is markup only where that
+//! token wrote it (`SpecialTags`). Every decision depends on the text and its
+//! special tokens only, never on how it was cut into pieces.
 
 use serde_json::Value;
 
 use crate::callstream::Progress;
 use crate::constrain::{Call, CallMode, Fun, Part, Refusal, Style, call};
 use crate::dsml::{Scanned, ToolCall};
+use crate::engine::Tokenizer;
 use crate::hermes::{compact_prefix, quote};
-use crate::reasoning::partial_suffix;
+use crate::reasoning::{Marked, SpecialTags, partial_suffix};
 
 /// Opens a call.
 pub const CALL_OPEN: &str = "[TOOL_CALLS]";
 /// Between a call's name and its arguments.
 pub const ARGS: &str = "[ARGS]";
+/// The markup's tags: a reply's scan and a prompt's guard
+/// ([`crate::dsml::ToolFormat::tags`]) take them from here.
+pub(crate) const TAGS: &[&str] = &[CALL_OPEN, ARGS];
 
 /// A generation whose tool-call markup does not parse. `index` counts calls
 /// in the generation from 0.
@@ -85,64 +91,81 @@ pub struct MistralScan {
     open: Option<Open>,
     /// Text not yet decided: the open call's name or arguments so far, or the
     /// text between calls.
-    buf: String,
+    buf: Marked,
+    specials: SpecialTags,
     calls: usize,
 }
 
 impl MistralScan {
-    /// Feeds text; returns the content that may be sent and the calls that
-    /// closed.
+    /// Reads the markers only where their special tokens wrote them, for those
+    /// `tok` holds as one special token.
+    pub(crate) fn read_specials(&mut self, tok: &dyn Tokenizer) {
+        self.specials = SpecialTags::of(tok, TAGS);
+    }
+
+    /// [`MistralScan::push_marked`] of text no special token wrote.
     pub fn push(&mut self, piece: &str) -> Result<Scanned, MistralError> {
-        self.buf.push_str(piece);
+        self.push_marked(piece, &[])
+    }
+
+    /// Feeds text whose special tokens' texts are at `specials` (byte offset
+    /// and length, ascending); returns the content that may be sent and the
+    /// calls that closed.
+    pub fn push_marked(
+        &mut self,
+        piece: &str,
+        specials: &[(usize, usize)],
+    ) -> Result<Scanned, MistralError> {
+        self.buf.push(piece, specials);
         let mut out = Scanned::default();
         loop {
             let Some(open) = self.open.take() else {
-                let Some(at) = self.buf.find(CALL_OPEN) else {
-                    let upto = self.buf.len() - partial_suffix(&self.buf, CALL_OPEN);
-                    out.content.push_str(&self.buf[..upto]);
-                    self.buf.drain(..upto);
+                let Some(at) = self.specials.find(&self.buf, CALL_OPEN) else {
+                    let upto = self.buf.text.len() - partial_suffix(&self.buf.text, CALL_OPEN);
+                    self.buf.take_text_into(upto, &mut out.content);
                     return Ok(out);
                 };
-                out.content.push_str(&self.buf[..at]);
-                self.buf.drain(..at + CALL_OPEN.len());
+                self.buf.take_text_into(at, &mut out.content);
+                self.buf.take_front(CALL_OPEN.len());
                 self.open = Some(Open::Name);
                 continue;
             };
             match open {
                 Open::Name => {
-                    let Some(at) = self.buf.find(ARGS) else {
+                    let Some(at) = self.specials.find(&self.buf, ARGS) else {
                         // The name so far, less the tail that could still grow into `[ARGS]`,
                         // is the whole name there is: a `[` or a newline in it is no name.
-                        let upto = self.buf.len() - partial_suffix(&self.buf, ARGS);
-                        if self.buf[..upto].contains(['[', '\n']) {
+                        let text = self.buf.text.as_str();
+                        let text = &text[..text.len() - partial_suffix(text, ARGS)];
+                        if text.contains(['[', '\n']) {
                             return Err(MistralError::NoName {
                                 index: self.calls,
-                                found: name_quote(&self.buf[..upto]),
+                                found: name_quote(text),
                             });
                         }
                         self.open = Some(Open::Name);
                         return Ok(out);
                     };
-                    let name = self.buf[..at].to_owned();
+                    let name = self.buf.text[..at].to_owned();
                     if !is_name(&name) {
                         return Err(MistralError::NoName {
                             index: self.calls,
                             found: name_quote(&name),
                         });
                     }
-                    self.buf.drain(..at + ARGS.len());
+                    self.buf.take_front(at + ARGS.len());
                     self.open = Some(Open::Args { name });
                 }
-                Open::Args { name } => match value_end(&self.buf, false) {
+                Open::Args { name } => match value_end(&self.buf.text, false) {
                     invalid @ ValueEnd::Invalid(_) => {
                         return Err(MistralError::NotJson {
                             index: self.calls,
                             name,
-                            found: invalid.fault(&self.buf),
+                            found: invalid.fault(&self.buf.text),
                         });
                     }
                     ValueEnd::Incomplete => {
-                        let args = compact_prefix(&self.buf);
+                        let args = compact_prefix(&self.buf.text);
                         if !args.is_empty() {
                             out.open = Some(Progress {
                                 index: self.calls,
@@ -154,10 +177,10 @@ impl MistralScan {
                         return Ok(out);
                     }
                     ValueEnd::Complete(end) => {
-                        let call = self.closed(&self.buf[..end], &name)?;
+                        let call = self.closed(&self.buf.text[..end], &name)?;
                         out.calls.push(call);
                         self.calls += 1;
-                        self.buf.drain(..end);
+                        self.buf.take_front(end);
                     }
                 },
             }
@@ -168,7 +191,7 @@ impl MistralScan {
     /// complete at the stream's end, closes its call; one still growing, or a
     /// name with no `[ARGS]`, is the error; the text between calls is content.
     pub fn finish(&mut self) -> Result<Scanned, MistralError> {
-        let buf = std::mem::take(&mut self.buf);
+        let buf = std::mem::take(&mut self.buf).text;
         match self.open.take() {
             None => Ok(Scanned {
                 content: buf,

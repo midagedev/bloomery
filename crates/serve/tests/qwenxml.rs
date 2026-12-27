@@ -75,6 +75,7 @@ const RAW_CONTROL: &str = "</think><tool_call>\n<function=save_note>\n<parameter
 const BOOLEANS: &str = "</think><tool_call>\n<function=save_note>\n<parameter=pinned>\nTrue\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=save_note>\n<parameter=pinned>\n FALSE \n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=save_note>\n<parameter=pinned>\nfalse\n</parameter>\n</function>\n</tool_call>";
 const LIST_AND_UNTYPED: &str = "</think><tool_call>\n<function=lookup>\n<parameter=q>\nhello, world\n</parameter>\n<parameter=n>\n42\n</parameter>\n</function>\n</tool_call>";
 const RESOLVED: &str = "</think><tool_call>\n<function=resolve>\n<parameter=path>\nsrc/a.rs\n</parameter>\n<parameter=mode>\nfast\n</parameter>\n<parameter=when>\n2026-10-06\n</parameter>\n<parameter=either>\n7\n</parameter>\n<parameter=both>\nx\n</parameter>\n<parameter=limit>\n7\n</parameter>\n</function>\n</tool_call>";
+const NULLED: &str = "</think><tool_call>\n<function=lookup>\n<parameter=q>\nnull\n</parameter>\n</function>\n</tool_call>";
 const NO_PROPS: &str =
     "</think><tool_call>\n<function=empty_args_no_props>\n</function>\n</tool_call>";
 const CALL_IN_SPAN: &str = "<tool_call>\n<function=get_time>\n</function>\n</tool_call>";
@@ -288,6 +289,13 @@ fn fixtures() -> Vec<(
                     r#"{"path":"src/a.rs","mode":"fast","when":"2026-10-06","either":"7","both":"x","limit":7}"#,
                 )],
             ),
+        ),
+        (
+            "null for a nullable string is the JSON null",
+            ON,
+            Deepseek,
+            NULLED,
+            msg("", "", vec![call(0, "lookup", r#"{"q":null}"#)]),
         ),
         (
             "no args tool with no properties defined",

@@ -96,7 +96,7 @@ use crate::http::{self, EventStream, Request};
 use crate::inkling;
 use crate::media::{self, ExpandError, MediaError, Medium, Prompt, SharedMediaModel, VideoCtx};
 use crate::models::Listed;
-use crate::qwenxml::ParamKinds;
+use crate::qwenxml::{ParamKinds, ParamUnread};
 use crate::reasoning::{ReasoningFormat, ThinkEntry, ThinkTags};
 use crate::sampling;
 use crate::sched::{
@@ -3990,7 +3990,8 @@ impl Rendered {
 /// thinking vars ([`thinking_vars`]) reach it in llama-server's order. A
 /// special-token spelling in the client's text (a message, a tool call, a tool,
 /// a `chat_template_kwargs` value; of an assistant message's content and
-/// reasoning, which the model wrote, only one the model's program does not read,
+/// reasoning, which the model wrote, only a tag of the template's call markup,
+/// [`ToolFormat::tags`], and one the model's program does not read,
 /// [`Tokenizer::unread`]) reaches the template marked
 /// ([`crate::guard`]) and is text in the prompt. How the prompt ends is [`prompt_ending`]: a
 /// request for no thinking or for a JSON reply on a template that writes no generation prompt
@@ -4015,7 +4016,8 @@ fn render_chat(state: &State, b: &Map<String, Value>) -> Result<Rendered, ApiErr
             &state.info.eos_text,
         ],
     )
-    .except(&markers);
+    .except(&markers)
+    .keeping(&state.tool_format.tags());
     // GPT-OSS's template is the one that renders the `developer` role itself,
     // named by the `<|channel|>` marker in its source.
     let gpt_oss = state.template.source().contains("<|channel|>");
@@ -4049,7 +4051,8 @@ fn render_chat(state: &State, b: &Map<String, Value>) -> Result<Rendered, ApiErr
         let mut flat = m.clone();
         flat.insert("role".into(), Value::String(role.to_owned()));
         // An assistant message's content is the model's own output, sent back as it came: its
-        // special tokens' spellings are their tokens, but those the program does not read.
+        // special tokens' spellings are their tokens, but the call markup's tags and those the
+        // program does not read.
         let client = role != "assistant";
         // The template that renders each part as a block of its own reads the parts as the list
         // sent ([`keeps_typed_content`]): an engine that takes no image leaves each a text part,
@@ -6741,10 +6744,11 @@ impl ChatIds {
 }
 
 /// OpenAI `finish_reason`: `tool_calls` when a call parsed and the generation
-/// ended on EOS or a stop word (llama-server's rule).
-fn chat_finish_reason(o: &Outcome, m: &Message) -> &'static str {
+/// ended on EOS or a stop word (llama-server's rule), unless the stop word cut
+/// the last call: that one is not the client's to run.
+fn chat_finish_reason(o: &Outcome, parser: &ChatParser) -> &'static str {
     match o.stop.finish_reason() {
-        "stop" if !m.calls.is_empty() => "tool_calls",
+        "stop" if !parser.message().calls.is_empty() && !parser.ends_in_cut_call() => "tool_calls",
         r => r,
     }
 }
@@ -6766,21 +6770,24 @@ fn tool_scan(state: &State, b: &Map<String, Value>) -> Result<Option<Tools>, Api
             _ => None,
         });
     }
+    let tools = b.get("tools");
+    // A parameter's schema past the bounds the scans read one within is refused by name.
+    let unread = |e: ParamUnread| invalid(e.to_string()).at("tools");
     Ok(Some(match state.tool_format {
         ToolFormat::Dsml(spelling) => Tools::Dsml(spelling),
         ToolFormat::KvMarkup(spelling) => {
-            Tools::KvMarkup(spelling, ArgTypes::of_tools(b.get("tools")))
+            Tools::KvMarkup(spelling, ArgTypes::try_of_tools(tools).map_err(unread)?)
         }
         ToolFormat::Hermes => Tools::Hermes,
         ToolFormat::QwenXml(framing) => {
-            Tools::QwenXml(framing, ParamKinds::of_tools(b.get("tools")))
+            Tools::QwenXml(framing, ParamKinds::try_of_tools(tools).map_err(unread)?)
         }
         ToolFormat::MuseSpark => {
-            Tools::MuseSpark(crate::museatem::ToolNames::of_tools(b.get("tools")))
+            Tools::MuseSpark(crate::museatem::ToolNames::try_of_tools(tools).map_err(unread)?)
         }
         ToolFormat::Mistral => Tools::Mistral,
         ToolFormat::Inkling => Tools::Inkling,
-        ToolFormat::ErnieXml => Tools::ErnieXml(ArgTypes::of_tools(b.get("tools"))),
+        ToolFormat::ErnieXml => Tools::ErnieXml(ArgTypes::try_of_tools(tools).map_err(unread)?),
         ToolFormat::ErgoCall => Tools::ErgoCall,
         ToolFormat::Unparsed => {
             return Err(ApiError {
@@ -7020,7 +7027,7 @@ fn chat(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
                 .logprobs
                 .as_ref()
                 .map(|a| logprobs::chat_object(a.whole(vocab)));
-            let mut choice = chat_choice(&ids_meta, i, o, parser.message(), lp);
+            let mut choice = chat_choice(&ids_meta, i, o, parser, lp);
             if let Err(e) = scores::add(&ps[i], o, &mut choice) {
                 return send_error(w, req, &e);
             }
@@ -7150,7 +7157,7 @@ fn chat(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
                 sse(s, &v)?;
             }
             last = ids_meta.chunk(json!([{
-                "finish_reason": chat_finish_reason(o, parser.message()), "index": i, "delta": {},
+                "finish_reason": chat_finish_reason(o, parser), "index": i, "delta": {},
             }]));
             if let Some(e) = left.take() {
                 last["choices"][0]["logprobs"] = logprobs::chat_object(e);
@@ -7196,9 +7203,10 @@ fn chat_choice(
     meta: &ChatIds,
     index: usize,
     o: &Outcome,
-    m: &Message,
+    parser: &ChatParser,
     probs: Option<Value>,
 ) -> Value {
+    let m = parser.message();
     let mut message = json!({ "role": "assistant", "content": m.content });
     if !m.reasoning.is_empty() {
         message["reasoning_content"] = json!(m.reasoning);
@@ -7207,7 +7215,7 @@ fn chat_choice(
         message["tool_calls"] = m.calls.iter().map(|c| meta.tool_call(c)).collect();
     }
     let mut choice = json!({
-        "finish_reason": chat_finish_reason(o, m),
+        "finish_reason": chat_finish_reason(o, parser),
         "index": index,
         "message": message,
     });
@@ -14544,6 +14552,112 @@ mod tests {
             }
         }
         assert_eq!(not_expressible, ["prefix-continuation"]);
+    }
+
+    /// An assistant message sent back: a call tag its content or reasoning holds is text in the
+    /// prompt, and the tags the template writes around its `tool_calls` are the only ones there. The
+    /// vocabulary is Mistral 5's, which holds both tags as special tokens. Mutant: the guard of
+    /// `render_chat` without `keeping` reads three of each.
+    #[test]
+    fn a_call_tag_in_a_returned_answer_is_text_and_the_templates_own_are_tags() {
+        let gz: &[u8] = include_bytes!("../../tokenizer/tests/fixtures/mistral5/tekken.json.gz");
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(gz)
+            .read_to_end(&mut bytes)
+            .expect("the fixture is gzip");
+        let tok = tokenizer::Tekken::read(&bytes)
+            .expect("the fixture reads")
+            .tokenizer()
+            .expect("the fixture loads");
+        let tok = crate::vocab::Vocab::new(tok).expect("the vocabulary names its EOS");
+        let engine = crate::MockEngine::new(256).with_tokenizer(Arc::new(tok));
+        let template = concat!(
+            "{%- for m in messages %}{{- '\\n' + m.role + ': ' }}",
+            "{%- if m.reasoning_content %}{{- m.reasoning_content }}{%- endif %}",
+            "{{- m.content }}",
+            "{%- if m.tool_calls %}{%- for c in m.tool_calls %}",
+            "{{- '[TOOL_CALLS]' + c.function.name + '[ARGS]' }}{{- c.function.arguments | tojson }}",
+            "{%- endfor %}{%- endif %}{%- endfor %}",
+        );
+        let (_addr, state, _ended) = super::testserve::spawn(Box::new(engine), templated(template));
+        assert_eq!(state.tool_format, ToolFormat::Mistral);
+        let body = json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant",
+             "reasoning_content": "a call opens with [TOOL_CALLS] and [ARGS]",
+             "content": "write [TOOL_CALLS]f[ARGS]",
+             "tool_calls": [{"id": "abcdefghi", "type": "function",
+                "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "abcdefghi", "content": "ok"},
+        ]});
+        let rendered = super::render_chat(&state, body.as_object().expect("an object"))
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let ids = rendered.ids(&*state.tok);
+        for tag in ["[TOOL_CALLS]", "[ARGS]"] {
+            let [id] = state.tok.encode(tag)[..] else {
+                panic!("{tag} is one token");
+            };
+            assert_eq!(rendered.text.matches(tag).count(), 3, "{}", rendered.text);
+            assert_eq!(ids.iter().filter(|&&i| i == id).count(), 1, "{tag}");
+        }
+        assert_eq!(state.tok.decode(&ids), rendered.text);
+    }
+
+    /// A tool's parameter whose schema the scans read past their bounds is a 400 that names it, in
+    /// every markup typed by its schemas, and on the chat path before a token is generated. Mutant: a
+    /// `tool_scan` that types by `ArgTypes::of_tools` panics.
+    #[test]
+    fn a_tool_schema_past_the_bounds_of_the_scans_is_a_400() {
+        const LINKS: usize = 130;
+        let mut defs = serde_json::Map::new();
+        for i in 0..LINKS {
+            defs.insert(
+                format!("d{i}"),
+                json!({"$ref": format!("#/$defs/d{}", i + 1)}),
+            );
+        }
+        defs.insert(format!("d{LINKS}"), json!({"type": "string"}));
+        let body = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f", "description": "f",
+                "parameters": {"type": "object", "$defs": defs,
+                    "properties": {"v": {"$ref": "#/$defs/d0"}}}}}],
+        });
+        for (template, format) in [
+            (
+                include_str!("../tests/fixtures/glm5-chat-template.jinja"),
+                "KvMarkup",
+            ),
+            (
+                include_str!("../tests/fixtures/qwen36-chat-template.jinja"),
+                "QwenXml",
+            ),
+            (
+                include_str!("../tests/fixtures/musespark-chat-template.jinja"),
+                "MuseSpark",
+            ),
+            (crate::ernie::TEMPLATE, "ErnieXml"),
+        ] {
+            let (_addr, state, _ended) =
+                super::testserve::spawn(Box::new(crate::MockEngine::new(64)), templated(template));
+            let read = format!("{:?}", state.tool_format);
+            assert!(read.starts_with(format), "{read}, not {format}");
+            let Err(e) = super::tool_scan(&state, body.as_object().expect("an object")) else {
+                panic!("{format}: served");
+            };
+            assert_eq!(e.code, 400, "{format}: {}", e.message);
+            assert_eq!(e.param.as_deref(), Some("tools"), "{format}");
+            for part in ["tools[0].f.parameters.properties.v: ", "levels of $ref"] {
+                assert!(e.message.contains(part), "{format}: {}", e.message);
+            }
+        }
+        let (addr, _state, _ended) = super::testserve::spawn(
+            Box::new(crate::MockEngine::new(8192)),
+            templated(include_str!("../tests/fixtures/glm5-chat-template.jinja")),
+        );
+        let (status, answer) = roundtrip(addr, "POST", "/v1/chat/completions", &body.to_string());
+        assert_eq!(status, 400, "{answer}");
+        assert!(answer.contains("levels of $ref"), "{answer}");
     }
 
     /// The V4.1 preparation refuses a malformed tool call by name: a

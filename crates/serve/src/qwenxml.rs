@@ -18,9 +18,9 @@
 //! a template that renders a call compactly (MiMo's,
 //! `<parameter=KEY>VALUE</parameter>`) is [`Framing::Compact`]: the value is the
 //! bytes between the two tags, a newline in it its own. What the value is read
-//! as the request's tool schema says, the way llama.cpp's parser reads it: a
-//! parameter whose schema can resolve to a
-//! string ([`StringReads`]) is the raw text; a `boolean` parameter, as
+//! as the request's tool schema says: a parameter whose schema can resolve to a
+//! string ([`StringReads`]) is the raw text, `null` alone the JSON null where
+//! the schema admits one ([`RawText`]); a `boolean` parameter, as
 //! Qwen3-Coder's reference parser reads one, is `true` or `false` in either
 //! case ([`boolean`]), spelled in lower case; every other parameter (another
 //! `type`, a `type` list without `string`, or no `type` at all) is JSON,
@@ -61,11 +61,12 @@ use serde_json::Value;
 
 use crate::callstream::{self, Reading, held, read_value};
 use crate::constrain::{
-    Arg, Call, CallMode, DEPTH_MAX, Ends, Fun, Order, Part, READ_STEPS_MAX, Refusal, Style, call,
-    object_parameters, value,
+    Arg, Call, CallMode, DEPTH_MAX, Ends, Fun, Order, Part, READ_STEPS_MAX, Refusal, call,
+    object_parameters,
 };
 use crate::dsml::{Scanned, ToolCall};
 use crate::engine::Tokenizer;
+use crate::glmxml::argument_parts;
 use crate::reasoning::{Marked, SpecialTags, partial_suffix};
 
 // The format's markup is its description's (the models crate's `function_xml`, not this crate's `models` module),
@@ -132,6 +133,17 @@ impl Framing {
 
 /// How much of the offending text an error quotes.
 const QUOTE: usize = 40;
+
+/// The markup's tags: a reply's scan and a prompt's guard
+/// ([`crate::dsml::ToolFormat::tags`]) take them from here.
+pub(crate) const TAGS: &[&str] = &[
+    CALL_OPEN,
+    CALL_CLOSE,
+    FUNCTION_OPEN,
+    FUNCTION_CLOSE,
+    PARAM_OPEN,
+    PARAM_CLOSE,
+];
 
 /// A generation whose tool-call markup does not parse. `index` counts calls
 /// in the generation from 0.
@@ -209,8 +221,8 @@ impl QwenXmlError {
 /// What a parameter's schema says of its value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Kind {
-    /// The schema can resolve to a string: the value is the raw text.
-    String,
+    /// The schema admits a string: the value is the raw text ([`RawText`]).
+    Text(RawText),
     /// `type: boolean`: `true` or `false` in either case ([`boolean`]).
     Bool,
     /// Every other schema: the value must be JSON. The type as written, for
@@ -234,14 +246,24 @@ impl ParamKinds {
     ///
     /// # Panics
     ///
-    /// When a parameter's schema does not say within the server's bounds
-    /// whether its value is a string. A request with such a tool is refused
-    /// by name before its scan is built.
+    /// When a schema does not say within the server's bounds whether its value
+    /// is a string. A request's tools are read by
+    /// [`ParamKinds::try_of_tools`], which refuses such a one by name.
     #[must_use]
     pub fn of_tools(tools: Option<&Value>) -> ParamKinds {
+        ParamKinds::try_of_tools(tools).expect(READ_BEFORE)
+    }
+
+    /// [`ParamKinds::of_tools`] of a request's tools.
+    pub(crate) fn try_of_tools(tools: Option<&Value>) -> Result<ParamKinds, ParamUnread> {
         let mut kinds: HashMap<String, HashMap<String, Kind>> = HashMap::new();
         let mut reads = StringReads::new();
-        for tool in tools.and_then(Value::as_array).into_iter().flatten() {
+        for (i, tool) in tools
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
             let f = tool.get("function").unwrap_or(tool);
             let Some(name) = f.get("name").and_then(Value::as_str) else {
                 continue;
@@ -250,11 +272,13 @@ impl ParamKinds {
             let props = root.get("properties").and_then(Value::as_object);
             let args = kinds.entry(name.to_owned()).or_default();
             for (key, schema) in props.into_iter().flatten() {
-                let string = reads.is_string(schema, root).expect(READ_BEFORE);
-                args.insert(key.clone(), kind_of(schema, string));
+                let text = reads
+                    .text(schema, root)
+                    .map_err(|why| ParamUnread::of(i, name, key, why))?;
+                args.insert(key.clone(), kind_of(schema, text));
             }
         }
-        ParamKinds { kinds }
+        Ok(ParamKinds { kinds })
     }
 
     fn names(&self, name: &str) -> bool {
@@ -399,10 +423,186 @@ impl StringReads {
     }
 }
 
-/// Why a scan's own read of a request's tools cannot fail: the message of its
-/// `expect`.
-pub(crate) const READ_BEFORE: &str = "a request's tools are held to the bounds of this read by name before its scan is built \
-     (constrain::request, valid::tools)";
+/// What the text of an argument is when its schema admits a string: the one
+/// rule of every markup that writes a string raw ([`ParamKinds`] here,
+/// [`ArgTypes`](crate::glmxml::ArgTypes) for the others, and
+/// [`argument_parts`](crate::glmxml::argument_parts), which writes one). The
+/// text is the value, byte for byte, whatever else the schema admits: `7` under
+/// a union of a string and an integer is the string `7`. The text `null` alone
+/// is the JSON null, and only where the schema admits one: the templates write
+/// a null argument so, and nothing else would spell it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RawText {
+    /// The schema admits no null.
+    Always,
+    /// The schema admits a null beside the string.
+    OrNull,
+}
+
+/// What the text of an argument that is still arriving is so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Begun {
+    /// A string, whatever follows: it may be released as it arrives.
+    Text,
+    /// `null`, its value's close after it.
+    Null,
+    /// It may yet be either.
+    Unsettled,
+}
+
+impl RawText {
+    /// The value whose whole text is `raw`, as JSON text.
+    pub(crate) fn json(self, raw: &str) -> String {
+        match self {
+            RawText::OrNull if raw == NULL => NULL.to_owned(),
+            _ => callstream::string(raw),
+        }
+    }
+
+    /// What `so_far`, the text from the value's first byte on, is; `close` is
+    /// the tag that ends the value.
+    pub(crate) fn begun(self, so_far: &str, close: &str) -> Begun {
+        if self == RawText::Always {
+            return Begun::Text;
+        }
+        match so_far.strip_prefix(NULL) {
+            Some(rest) if rest.starts_with(close) => Begun::Null,
+            Some(rest) if held(close, rest) => Begun::Unsettled,
+            None if held(NULL, so_far) => Begun::Unsettled,
+            _ => Begun::Text,
+        }
+    }
+}
+
+/// The text of a null argument.
+pub(crate) const NULL: &str = "null";
+
+/// The keywords that name a value's types beside `type`.
+const TYPING: [&str; 5] = ["const", "enum", "anyOf", "oneOf", "allOf"];
+
+/// The null beside the string, read on the budget the string is.
+impl StringReads {
+    /// What the text of a parameter is when its `schema` admits a string
+    /// ([`StringReads::is_string`]), `None` when it admits none.
+    pub(crate) fn text(
+        &mut self,
+        schema: &Value,
+        root: &Value,
+    ) -> Result<Option<RawText>, StringUnread> {
+        if !self.is_string(schema, root)? {
+            return Ok(None);
+        }
+        let null = self.null(schema, root, &mut HashSet::new(), 0)?;
+        Ok(Some(if null == Some(true) {
+            RawText::OrNull
+        } else {
+            RawText::Always
+        }))
+    }
+
+    /// Whether `schema`, `depth` levels down, admits a null: each keyword that
+    /// names types narrows it (`type`, `const`, `enum`, some branch of an
+    /// `anyOf` or `oneOf`, every component of an `allOf`), and a schema that
+    /// names none admits one, unless a string keyword alone says it is a
+    /// string. A `$ref` is followed as [`StringReads::is_string`] follows it,
+    /// `seen` the ones this parameter has: one met again is `None`, and adds
+    /// nothing to the keyword that holds it, and one that points nowhere in
+    /// `root` names no type.
+    fn null<'v>(
+        &mut self,
+        schema: &'v Value,
+        root: &'v Value,
+        seen: &mut HashSet<&'v str>,
+        depth: usize,
+    ) -> Result<Option<bool>, StringUnread> {
+        if depth > DEPTH_MAX {
+            return Err(StringUnread::Deep);
+        }
+        self.charge(1)?;
+        let Some(s) = schema.as_object() else {
+            return Ok(Some(*schema != Value::Bool(false)));
+        };
+        if let Some(r) = s.get("$ref") {
+            let r = r.as_str().unwrap_or_default();
+            self.charge(r.len())?;
+            if !seen.insert(r) {
+                return Ok(None);
+            }
+            return match r.strip_prefix('#').and_then(|path| root.pointer(path)) {
+                Some(target) => self.null(target, root, seen, depth + 1),
+                None => Ok(Some(true)),
+            };
+        }
+        let typed = match s.get("type") {
+            Some(ty) => {
+                ty.as_str() == Some(NULL) || self.lists(Some(ty), |t| t.as_str() == Some(NULL))?
+            }
+            // What is left to say it is a string is a string keyword.
+            None if !TYPING.iter().any(|k| s.contains_key(*k)) => {
+                !self.node(schema, root, seen, depth)?
+            }
+            None => true,
+        };
+        if !typed
+            || s.get("const").is_some_and(|c| !c.is_null())
+            || (s.get("enum").is_some_and(Value::is_array)
+                && !self.lists(s.get("enum"), Value::is_null)?)
+        {
+            return Ok(Some(false));
+        }
+        for k in ["anyOf", "oneOf"] {
+            let mut branches = None;
+            for alt in s.get(k).and_then(Value::as_array).into_iter().flatten() {
+                match self.null(alt, root, seen, depth + 1)? {
+                    Some(true) => {
+                        branches = Some(true);
+                        break;
+                    }
+                    Some(false) => branches = Some(false),
+                    None => {}
+                }
+            }
+            if branches == Some(false) {
+                return Ok(Some(false));
+            }
+        }
+        for c in s
+            .get("allOf")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if self.null(c, root, seen, depth + 1)? == Some(false) {
+                return Ok(Some(false));
+            }
+        }
+        Ok(Some(true))
+    }
+}
+
+/// The parameter of a request's tools whose schema a scan cannot be built from,
+/// by its path.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{at}: {why}")]
+pub(crate) struct ParamUnread {
+    pub(crate) at: String,
+    pub(crate) why: StringUnread,
+}
+
+impl ParamUnread {
+    /// `why` of the property `key` of the tool `tools[index]`, named `name`.
+    pub(crate) fn of(index: usize, name: &str, key: &str, why: StringUnread) -> ParamUnread {
+        ParamUnread {
+            at: format!("tools[{index}].{name}.parameters.properties.{key}"),
+            why,
+        }
+    }
+}
+
+/// Why the scans' own constructors (`of_tools`) do not fail: the message of
+/// their `expect`.
+pub(crate) const READ_BEFORE: &str = "a tool's schema says within the server's bounds what its parameters are: the tools of a \
+     request are read by try_of_tools, which gives one past them by name";
 
 /// The `format`s llama.cpp reads as a string.
 const STRING_FORMATS: [&str; 8] = [
@@ -416,13 +616,12 @@ const STRING_FORMATS: [&str; 8] = [
     "ipv6",
 ];
 
-/// One parameter's schema as a [`Kind`]: the raw text when the schema can
-/// resolve to a `string` ([`StringReads::is_string`]), a boolean for `type:
-/// boolean`, else JSON — the type as the schema wrote it, `none` when it wrote
-/// none.
-fn kind_of(schema: &Value, string: bool) -> Kind {
-    if string {
-        return Kind::String;
+/// One parameter's schema as a [`Kind`]: the raw text when the schema admits a
+/// string (`text`, [`StringReads::text`]), a boolean for `type: boolean`, else
+/// JSON — the type as the schema wrote it, `none` when it wrote none.
+fn kind_of(schema: &Value, text: Option<RawText>) -> Kind {
+    if let Some(text) = text {
+        return Kind::Text(text);
     }
     if schema.get("type").and_then(Value::as_str) == Some("boolean") {
         return Kind::Bool;
@@ -481,10 +680,10 @@ impl QwenScan {
         }
     }
 
-    /// Reads `<tool_call>` and `</tool_call>` only where their special
-    /// tokens wrote them, for those `tok` holds as one special token.
+    /// Reads the tags around a call only where their special tokens wrote
+    /// them, for those `tok` holds as one special token.
     pub(crate) fn read_specials(&mut self, tok: &dyn Tokenizer) {
-        self.specials = SpecialTags::of(tok, &[CALL_OPEN, CALL_CLOSE]);
+        self.specials = SpecialTags::of(tok, TAGS);
     }
 
     /// Feeds text; returns the content that may be sent and the calls that
@@ -836,7 +1035,7 @@ fn parse_call(
             });
         }
         let value = match kinds.kind(name, key) {
-            Some(Kind::String) => callstream::string(raw),
+            Some(Kind::Text(text)) => text.json(raw),
             Some(Kind::Bool) => {
                 boolean(raw)
                     .map(str::to_owned)
@@ -895,7 +1094,20 @@ fn parse_call(
 struct CallRead {
     at: usize,
     call: Reading,
-    value: Option<(String, usize, usize)>,
+    value: Option<OpenValue>,
+}
+
+/// The value being read.
+#[derive(Clone, Debug)]
+struct OpenValue {
+    key: String,
+    /// Where the value starts.
+    start: usize,
+    /// How far its close has been searched for.
+    searched: usize,
+    /// Its text is written into the arguments as it arrives, the key and the
+    /// opening quote before it.
+    streams: bool,
 }
 
 impl CallRead {
@@ -925,29 +1137,42 @@ impl CallRead {
             self.at = s.len() - body.len() + end + 1;
         }
         loop {
-            if let Some((key, start, searched)) = &mut self.value {
+            if let Some(v) = &mut self.value {
                 let close = framing.value_close();
-                let kind = kinds.kind(self.call.name.as_deref().unwrap_or_default(), key);
-                let text = kind == Some(&Kind::String);
-                let args = text.then_some(&mut self.call.args);
-                let Some(end) = read_value(s, searched, close, CALL_CLOSE, args) else {
+                let kind = kinds.kind(self.call.name.as_deref().unwrap_or_default(), &v.key);
+                if let Some(Kind::Text(text)) = kind
+                    && !v.streams
+                {
+                    match text.begun(&s[v.start..], close) {
+                        Begun::Unsettled => return Ok(None),
+                        Begun::Null => {}
+                        Begun::Text => {
+                            callstream::Args::key(&mut self.call.args, &v.key);
+                            self.call.args.push('"');
+                            v.streams = true;
+                        }
+                    }
+                }
+                let args = v.streams.then_some(&mut self.call.args);
+                let Some(end) = read_value(s, &mut v.searched, close, CALL_CLOSE, args) else {
                     return Ok(None);
                 };
-                if text {
+                if v.streams {
                     self.call.args.push('"');
                 } else {
-                    callstream::Args::key(&mut self.call.args, key);
-                    let raw = &s[*start..end];
+                    callstream::Args::key(&mut self.call.args, &v.key);
+                    let raw = &s[v.start..end];
                     match kind {
                         Some(Kind::Bool) => match boolean(raw) {
                             Some(word) => self.call.args.push_str(word),
                             None => return parse_call(m, specials, index, kinds, framing, false),
                         },
+                        Some(Kind::Text(text)) => self.call.args.push_str(&text.json(raw)),
                         Some(Kind::Json(_)) => match json_value(raw) {
                             Some(value) => self.call.args.push_str(&value),
                             None => return parse_call(m, specials, index, kinds, framing, false),
                         },
-                        _ => return parse_call(m, specials, index, kinds, framing, false),
+                        None => return parse_call(m, specials, index, kinds, framing, false),
                     }
                 }
                 self.at = end + close.len();
@@ -980,14 +1205,13 @@ impl CallRead {
             let Some(v) = p[end + 1..].strip_prefix(framing.value_open()) else {
                 return parse_call(m, specials, index, kinds, framing, false);
             };
-            let text = kinds.kind(self.call.name.as_deref().unwrap_or_default(), key)
-                == Some(&Kind::String);
-            if text {
-                callstream::Args::key(&mut self.call.args, key);
-                self.call.args.push('"');
-            }
             let start = s.len() - v.len();
-            self.value = Some((key.to_owned(), start, start));
+            self.value = Some(OpenValue {
+                key: key.to_owned(),
+                start,
+                searched: start,
+                streams: false,
+            });
         }
     }
 }
@@ -1015,7 +1239,7 @@ pub(crate) fn call_parts(
             close: framing.value_close(),
             never: &[],
         };
-        parts.extend(value(&a.schema, Style::Raw(ends), &a.path)?);
+        parts.extend(argument_parts(a, ends)?);
         parts.push(Part::Text(match framing {
             Framing::Lines | Framing::Coder => PARAM_VALUE_CLOSE.to_owned(),
             Framing::Compact => PARAM_CLOSE.to_owned(),

@@ -2,8 +2,9 @@
 //!
 //! A clip arrives as base64 inside a request ([`crate::media::Part::Video`]). It is written to a
 //! temp file (an mp4 with its index at the end needs to seek, which a pipe cannot), probed with
-//! ffprobe ([`Decoder::probe`]; a stream whose container states no frame count is decoded once to
-//! count them, on the decoder's threads and within [`READ_LIMIT`]), planned by the one planner
+//! ffprobe ([`Decoder::probe`]; a stream whose container states no frame count, or more frames than
+//! the stream shows, is decoded once to count them, on the decoder's threads and within
+//! [`READ_LIMIT`]), held to [`GROUP_BYTES`], planned by the one planner
 //! (`vision::video::plan`), and decoded by ffmpeg at its native size: only the planned frames,
 //! streamed one at a time, each handed on as soon as it arrives so the request thread resizes and
 //! patches a group while ffmpeg decodes toward the next ([`PlannedClip::prepare`]). Memory is one
@@ -54,6 +55,12 @@ fn restrict_input(cmd: &mut Command) {
 
 /// The oldest ffmpeg the decode takes: `-fps_mode` is from 5.1.
 pub const MIN_FFMPEG: (u32, u32) = (5, 1);
+
+/// The most bytes the decoded frames of one group take, three a pixel, at the clip's own size: a
+/// decode holds one group and the frame read ahead of it. The power of two that holds a 7680×4320
+/// frame, 99,532,800 bytes, in a group of one; in a group of two each frame has half of it, which
+/// holds 3840×2160 (24,883,200 bytes a frame) and not 7680×4320 (199,065,600 bytes the two).
+pub const GROUP_BYTES: usize = 128 * 1024 * 1024;
 
 /// Positions a chat prompt spends beyond its content (the template's turn markers, the first
 /// generated token) that a clip's budget leaves free.
@@ -461,6 +468,19 @@ fn read_probe(json: &str) -> Result<Probed, VideoError> {
 }
 
 impl Probed {
+    /// Whether the container states more frames than the stream shows: its count is past the
+    /// stream's rate over the stream's own duration by more than one frame, the most a rounded
+    /// duration is off by. A clip cut without encoding it again keeps every frame it was cut from
+    /// and hides those outside the cut, which a decode does not return.
+    fn overstated(&self) -> bool {
+        let (Some(frames), Some((num, den)), Some(duration)) =
+            (self.frames, self.rate, self.duration)
+        else {
+            return false;
+        };
+        frames as f64 > duration * f64::from(num) / f64::from(den) + 1.0
+    }
+
     /// The clip's [`ClipMeta`]. A stream that states no rate takes its frames over its own
     /// duration; one with no count, or neither a rate nor a duration, is refused by name rather
     /// than guessed.
@@ -608,7 +628,8 @@ impl FfmpegDecoder {
             VideoError::Probe(if count.is_some() {
                 format!(
                     "counting the stream's frames ran past {limit:?} and was stopped; send a \
-                     shorter clip, or one in a container that states its frame count (mp4)"
+                     shorter clip, or an mp4 encoded as it is shown (one cut without encoding it \
+                     again states frames it does not show)"
                 )
             } else {
                 format!("reading the file ran past {limit:?} and was stopped")
@@ -628,10 +649,10 @@ impl FfmpegDecoder {
 impl Decoder for FfmpegDecoder {
     fn probe(&self, clip: &Clip, threads: usize) -> Result<ClipMeta, VideoError> {
         let mut stream = self.probe_stream(clip, None)?;
-        if stream.frames.is_none() {
-            // The container states no count (Matroska, WebM). Its duration is no stand-in, since it
-            // spans every stream, so the stream is decoded and its frames counted, the number
-            // `select` indexes.
+        if stream.frames.is_none() || stream.overstated() {
+            // The container states no count (Matroska, WebM), or one that holds frames the stream
+            // does not show. A duration is no stand-in (the container's spans every stream), so the
+            // stream is decoded and its frames counted, the number `select` indexes.
             stream.frames = self.probe_stream(clip, Some(threads))?.frames;
         }
         stream.meta()
@@ -905,6 +926,7 @@ pub fn plan_clip(
 ) -> Result<PlannedClip, MediaError> {
     let rule = model.video_rule().ok_or(MediaError::NoVideoRule)?;
     let meta = decoder.probe(&clip, threads)?;
+    fits_group(rule, &meta).map_err(MediaError::Video)?;
     let (plan, pieces) = plan_under(model, rule, &meta, budget).map_err(MediaError::Video)?;
     Ok(PlannedClip {
         clip,
@@ -914,6 +936,21 @@ pub fn plan_clip(
         decoder,
         threads,
     })
+}
+
+/// Refuse a clip whose groups decode to more than [`GROUP_BYTES`], from its probe alone.
+fn fits_group(rule: &VideoRule, meta: &ClipMeta) -> Result<(), VisionError> {
+    let bytes = [meta.height, 3, rule.temporal]
+        .into_iter()
+        .try_fold(meta.width, usize::checked_mul);
+    if bytes.is_some_and(|b| b <= GROUP_BYTES) {
+        return Ok(());
+    }
+    Err(VisionError::Video(format!(
+        "the clip's frames are {}x{}; a group of {} decodes to more than the {GROUP_BYTES} bytes a \
+         group may take; send the clip at a smaller size",
+        meta.width, meta.height, rule.temporal
+    )))
 }
 
 /// The plan of a probed clip under `budget` positions and the text the model writes for it.
@@ -1639,6 +1676,86 @@ esac"#
             assert_eq!(named, threads > 0, "{threads} threads: {}", runs[1]);
             assert_eq!(runs[1].contains("-threads"), threads > 0, "{}", runs[1]);
         }
+    }
+
+    /// A container's count past what the stream shows is not taken: the stream is counted. The two
+    /// probes are ffprobe 8.1's of a 4 s, 30 fps mp4 as encoded and of the same file cut by
+    /// `ffmpeg -ss 1 -c copy`. Mutant: `overstated` giving `false` plans the cut clip from 120
+    /// frames.
+    #[cfg(unix)]
+    #[test]
+    fn a_count_past_the_streams_length_is_counted_by_decoding() {
+        let clip = Clip::new(b"not read".to_vec(), None);
+        let ffmpeg = fake_tool("ffmpeg", "exit 99");
+        for (duration, frames, said) in [("4.000000", 120, "whole"), ("3.000000", 90, "cut")] {
+            let stream = format!(
+                r#""width":64,"height":48,"avg_frame_rate":"30/1","nb_frames":"120","duration":"{duration}""#
+            );
+            let body = format!(
+                r#"case " $* " in
+*" -count_frames "*) echo '{{"streams":[{{{stream},"nb_read_frames":"90"}}]}}';;
+*) echo '{{"streams":[{{{stream}}}]}}';;
+esac"#
+            );
+            let ffprobe = fake_tool("ffprobe", &body);
+            let meta = fake_decoder(&ffmpeg, &ffprobe, READ_LIMIT)
+                .probe(&clip, 1)
+                .expect("the probe");
+            assert_eq!((meta.frames, meta.fps), (frames, (30, 1)), "{said}");
+        }
+        let probed = |frames, rate, duration| Probed {
+            width: 1,
+            height: 1,
+            rate,
+            frames,
+            duration,
+        };
+        let ntsc = Some((30_000, 1001));
+        for (p, over) in [
+            // 60.06 s at 30000/1001 is 1800 frames.
+            (probed(Some(1800), ntsc, Some(60.06)), false),
+            (probed(Some(1801), ntsc, Some(60.06)), false),
+            (probed(Some(1802), ntsc, Some(60.06)), true),
+            // Fewer frames than the length asks is no overstatement, and with no rate or no
+            // duration there is nothing to hold the count to.
+            (probed(Some(9), ntsc, Some(60.06)), false),
+            (probed(Some(1802), None, Some(60.06)), false),
+            (probed(Some(1802), ntsc, None), false),
+        ] {
+            assert_eq!(p.overstated(), over, "{:?} {:?}", p.frames, p.duration);
+        }
+    }
+
+    /// A clip whose group passes [`GROUP_BYTES`] is refused from its probe, naming the limit, and
+    /// nothing decodes; one at the limit, a 3840×2160 and a 7680×4320 one are planned. Mutants:
+    /// `plan_clip` without `fits_group` plans it; `GROUP_BYTES` at 64 MiB refuses 7680x4320.
+    #[test]
+    fn a_clip_past_a_groups_bytes_is_refused_before_a_decode() {
+        let mock = MockClips::new();
+        let plan = |size: &str| {
+            plan_clip(
+                &crate::media::ClipMedia,
+                Arc::clone(&mock) as Arc<dyn Decoder>,
+                Clip::new(format!("30 10/1 {size}").into_bytes(), None),
+                100,
+                1,
+            )
+        };
+        // Three bytes a pixel, a group of one: 44,739,242 pixels are 134,217,726 bytes and one more
+        // is past 128 MiB.
+        for size in ["3840x2160", "7680x4320", "44739242x1"] {
+            let planned = plan(size).unwrap_or_else(|e| panic!("{size}: {e}"));
+            assert_eq!(planned.frames(), 3, "{size}");
+        }
+        let most = usize::MAX;
+        for size in ["44739243x1".to_owned(), format!("{most}x{most}")] {
+            let e = plan(&size).expect_err("past the limit").to_string();
+            assert!(
+                e.starts_with("video: ") && e.contains("134217728 bytes") && e.contains(&size),
+                "{size}: {e}"
+            );
+        }
+        assert!(mock.calls.lock().unwrap().is_empty(), "nothing decoded");
     }
 
     /// The clip's temp file and ffmpeg's log are made private and exclusive: mode 0600 whatever the

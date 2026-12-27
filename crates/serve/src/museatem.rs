@@ -26,37 +26,43 @@
 //! </atem:function_calls>
 //! ```
 //!
-//! A value is JSON when it parses (the reference reads a schema-typed value
-//! as JSON and a string-typed one as text; the scan has no schema here, so
-//! it takes the JSON reading first, like the DSML parameter's
-//! `string="false"`), else the raw text as a JSON string.
+//! The template writes a string value raw and every other one as JSON, so what
+//! a value is the request's tool schema says, by the rule every markup of that
+//! kind shares ([`ArgTypes`]). The scan refuses nothing: a value the schema
+//! asks JSON of and that is not JSON is its raw text.
 //!
-//! Every decision depends on the text only, never on how it was cut into
-//! pieces: an open `self` or `commentary` message releases its text as it
+//! A protocol token the vocabulary holds as one special token is markup only
+//! where that token wrote it (`SpecialTags`); ` to=` and the `atem` tags are
+//! ordinary text and are read by it. Every decision depends on the text and
+//! its special tokens only, never on how it was cut into pieces: an open `self` or `commentary` message releases its text as it
 //! arrives (holding back the tail that could still become an end token), a
 //! tool message is held whole — its markup is parsed only when the message
 //! closes — and a message the stream ends inside releases what it has to its
 //! own channel. Markup that does not parse, and text that is no message
-//! open, go to `content` as the raw text. The call a scan has opened and not
-//! closed is reported as it is read ([`Scanned::open`]), once
+//! open, go to `content` as the raw text. A generation cut inside a tool
+//! message or a header is read as far as it goes (`MuseScan::finish_cut`).
+//! The call a scan has opened and not closed is reported as it is read
+//! ([`Scanned::open`]), once
 //! `<atem:function_calls>` and `<atem:invoke name="…">` are whole: its name is
 //! the invoke's (resolved against the request's declared tools so Muse
 //! Glimmer's doubled `NAME.NAME` collapses to `NAME` when only `NAME` is
 //! declared, never the `to=` recipient before the invoke opens), and its
 //! arguments the complete parameters read so far.
 
-use std::collections::BTreeSet;
-
 use serde_json::Value;
 
-use crate::callstream::Args;
+use crate::callstream::{self, Args, Progress};
 use crate::constrain::{
-    Arg, Call, CallMode, Ends, Fun, Order, Part, Refusal, Style, call, is_text, object_parameters,
-    value,
+    Arg, Call, CallMode, Ends, Fun, Order, Part, Refusal, call, object_parameters,
 };
 use crate::dsml::{Scanned, ToolCall};
-use crate::reasoning::partial_suffix;
+use crate::engine::Tokenizer;
+use crate::glmxml::{ArgTypes, argument_parts};
+use crate::qwenxml::{ParamUnread, READ_BEFORE, StringReads};
+use crate::reasoning::{Marked, SpecialTags, partial_suffix};
 
+/// Opens a turn; the role follows.
+const TURN: &str = "<|start|>";
 /// The turn's opener, as the generation prompt ends it.
 const START: &str = "<|start|>assistant";
 /// `to=`, the recipient's marker.
@@ -67,6 +73,9 @@ const MESSAGE: &str = "<|message|>";
 const EOM: &str = "<|eom|>";
 /// The turn's end.
 const EOT: &str = "<|eot|>";
+/// The protocol's own tokens: a reply's scan and a prompt's guard
+/// ([`crate::dsml::ToolFormat::tags`]) take them from here.
+pub(crate) const TAGS: &[&str] = &[TURN, MESSAGE, EOM, EOT];
 /// The calls block's opener.
 const CALLS_OPEN: &str = "<atem:function_calls>";
 const CALLS_CLOSE: &str = "</atem:function_calls>";
@@ -75,18 +84,36 @@ const INVOKE_CLOSE: &str = "</atem:invoke>";
 const PARAM_OPEN: &str = "<atem:parameter name=\"";
 const PARAM_CLOSE: &str = "</atem:parameter>";
 
-/// The tool names a request declared: flat function names (`"read"`) and
-/// namespace-qualified member names (`"ns.fn"`), as Muse's chat template
-/// renders them. Empty when the request carries no tools.
+/// The tools a request declared, by the names Muse's chat template gives them:
+/// flat function names (`"read"`) and namespace-qualified member names
+/// (`"ns.fn"`), each with what its schema says of its arguments. Empty when the
+/// request carries no tools.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ToolNames(BTreeSet<String>);
+pub struct ToolNames(ArgTypes);
 
 impl ToolNames {
-    /// Collects the function names a request's `tools` array declares.
+    /// Collects the functions a request's `tools` array declares.
+    ///
+    /// # Panics
+    ///
+    /// When a schema does not say within the server's bounds whether its value
+    /// is a string. A request's tools are read by [`ToolNames::try_of_tools`],
+    /// which refuses such a one by name.
     #[must_use]
     pub fn of_tools(tools: Option<&Value>) -> Self {
-        let mut names = BTreeSet::new();
-        for tool in tools.and_then(Value::as_array).into_iter().flatten() {
+        Self::try_of_tools(tools).expect(READ_BEFORE)
+    }
+
+    /// [`ToolNames::of_tools`] of a request's tools.
+    pub(crate) fn try_of_tools(tools: Option<&Value>) -> Result<Self, ParamUnread> {
+        let mut declared = Self::default();
+        let mut reads = StringReads::new();
+        for (i, tool) in tools
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
             if tool.get("type").and_then(Value::as_str) == Some("namespace") {
                 let Some(ns) = tool.get("name").and_then(Value::as_str) else {
                     continue;
@@ -99,17 +126,18 @@ impl ToolNames {
                 {
                     let f = m.get("function").unwrap_or(m);
                     if let Some(name) = f.get("name").and_then(Value::as_str) {
-                        names.insert(format!("{ns}.{name}"));
+                        let name = format!("{ns}.{name}");
+                        declared.0.declare(&mut reads, i, &name, f)?;
                     }
                 }
             } else {
                 let f = tool.get("function").unwrap_or(tool);
                 if let Some(name) = f.get("name").and_then(Value::as_str) {
-                    names.insert(name.to_owned());
+                    declared.0.declare(&mut reads, i, name, f)?;
                 }
             }
         }
-        Self(names)
+        Ok(declared)
     }
 
     /// Resolves an ATEM `<atem:invoke name="…">` name against the request's
@@ -118,15 +146,24 @@ impl ToolNames {
     /// `NAME.NAME` is not; leaves declared names and any other spelling as
     /// written.
     fn resolve(&self, invoke: &str) -> String {
-        if !self.0.is_empty()
-            && !self.0.contains(invoke)
+        if !self.0.declares(invoke)
             && let Some((ns, func)) = invoke.split_once('.')
             && ns == func
-            && self.0.contains(func)
+            && self.0.declares(func)
         {
             return func.to_owned();
         }
         invoke.to_owned()
+    }
+
+    /// The JSON text of the argument `key` of `name` whose text is `raw`: the
+    /// value [`ArgTypes::read`] gives it, or the raw text where the
+    /// schema asks for JSON that the text is not.
+    fn argument(&self, name: &str, key: &str, raw: &str) -> String {
+        match self.0.read(name, key, raw) {
+            Ok(json) => json,
+            Err(_) => callstream::string(raw),
+        }
     }
 }
 
@@ -139,14 +176,18 @@ pub struct MuseScan {
     /// channel messages, whose text is released as it arrives).
     open: Option<(String, String)>,
     /// Text not yet decided.
-    buf: String,
+    buf: Marked,
+    specials: SpecialTags,
+    /// Whether any text was taken out of `buf`: the first message's header
+    /// stands where nothing was, its `<|start|>assistant` the prompt's.
+    begun: bool,
     calls: usize,
-    /// Declared tool names from the request, when any.
+    /// The request's declared tools, when any.
     names: ToolNames,
 }
 
 impl MuseScan {
-    /// A scan aware of the request's declared tool names ([`ToolNames`]).
+    /// A scan aware of the request's declared tools ([`ToolNames`]).
     #[must_use]
     pub fn new(names: ToolNames) -> Self {
         Self {
@@ -155,9 +196,21 @@ impl MuseScan {
         }
     }
 
-    /// Feeds text.
+    /// Reads the protocol's tokens only where they are the special tokens, for
+    /// those `tok` holds as one special token.
+    pub(crate) fn read_specials(&mut self, tok: &dyn Tokenizer) {
+        self.specials = SpecialTags::of(tok, TAGS);
+    }
+
+    /// [`MuseScan::push_marked`] of text no special token wrote.
     pub fn push(&mut self, piece: &str) -> Scanned {
-        self.buf.push_str(piece);
+        self.push_marked(piece, &[])
+    }
+
+    /// Feeds text whose special tokens' texts are at `specials` (byte offset
+    /// and length, ascending).
+    pub fn push_marked(&mut self, piece: &str, specials: &[(usize, usize)]) -> Scanned {
+        self.buf.push(piece, specials);
         let mut out = Scanned::default();
         loop {
             let progressed = match self.open.take() {
@@ -178,7 +231,7 @@ impl MuseScan {
     /// content.
     pub fn finish(&mut self) -> Scanned {
         let mut out = Scanned::default();
-        let mut text = std::mem::take(&mut self.buf);
+        let mut text = std::mem::take(&mut self.buf).text;
         if let Some((recipient, held)) = self.open.take() {
             text = format!("{held}{text}");
             self.close(&recipient, &text, &mut out);
@@ -188,56 +241,123 @@ impl MuseScan {
         out
     }
 
+    /// [`MuseScan::finish`] of a generation that was cut. A header still being
+    /// written is the start of a message that never came, so it is no text. A
+    /// tool message gives the calls its block closed; the invoke still open is a
+    /// call with the arguments read so far when `keep` is set and its name was
+    /// read, else what it wrote is content.
+    pub(crate) fn finish_cut(&mut self, keep: bool) -> Scanned {
+        let Some((recipient, held)) = &self.open else {
+            let at = self.header_start();
+            self.buf = self.buf.take_front(at);
+            return self.finish();
+        };
+        let body = format!("{held}{}", self.buf.text);
+        let block = body
+            .trim_start()
+            .strip_prefix(CALLS_OPEN)
+            .filter(|_| recipient_is_tool(recipient) && parse_atem(&body, &self.names).is_err());
+        let Some(block) = block else {
+            return self.finish();
+        };
+        let (mut calls, rest) = invokes(block, &self.names);
+        let open = open_invoke(rest, &self.names).filter(|_| keep);
+        if calls.is_empty() && open.is_none() {
+            return self.finish();
+        }
+        let mut out = Scanned::default();
+        // Past a closed call the block may have been about to end.
+        if open.is_none() && !callstream::held(CALLS_CLOSE, rest) {
+            out.content = rest.to_owned();
+        }
+        out.cut_call = open.is_some();
+        calls.extend(open);
+        out.calls = self.numbered(calls);
+        self.open = None;
+        self.buf = Marked::default();
+        out
+    }
+
+    /// Where the last `<|start|>assistant` of the buffer's first `end` bytes
+    /// starts.
+    fn last_start(&self, end: usize) -> Option<usize> {
+        self.buf.text[..end]
+            .rmatch_indices(START)
+            .map(|(at, _)| at)
+            .find(|&at| self.specials.at(&self.buf, at, TURN))
+    }
+
+    /// Where the header the buffer ends inside starts: `<|start|>assistant`
+    /// (which the prompt wrote for the first message), ` to=` and a recipient, as
+    /// far as they are written. The buffer's end when it ends inside none.
+    fn header_start(&self) -> usize {
+        let buf = self.buf.text.as_str();
+        let (at, after) = match self.last_start(buf.len()) {
+            Some(at) => (at, &buf[at + START.len()..]),
+            None if self.specials.at(&self.buf, 0, TURN) && callstream::held(START, buf) => {
+                return 0;
+            }
+            None if !self.begun => (0, buf),
+            None => return buf.len(),
+        };
+        let header = match after.strip_prefix(TO) {
+            Some(name) => {
+                let name = &name[..name.len() - partial_suffix(name, MESSAGE)];
+                name.is_empty() || recipient_is(name)
+            }
+            None => callstream::held(TO, after),
+        };
+        if header { at } else { buf.len() }
+    }
+
     /// Outside a message: looks for the next `to=…<|message|>` open (after a
     /// `<|start|>assistant`, or at the stream's start, where the generation
     /// prompt already wrote the opener). Returns whether anything was
     /// consumed.
     fn idle_step(&mut self, out: &mut Scanned) -> bool {
-        let Some(at) = self.buf.find(MESSAGE) else {
+        let Some(at) = self.specials.find(&self.buf, MESSAGE) else {
+            let text = self.buf.text.as_str();
             // Hold what could still become an open: the partial tail of any
             // opener token, everything from the last ` to=` or
             // `<|start|>assistant` (whose recipient may still be coming), or
             // both when one sits inside the other.
             let release = [
-                self.buf.rfind(TO),
-                self.buf.rfind(START),
+                text.rfind(TO),
+                self.last_start(text.len()),
                 Some(
-                    self.buf.len()
-                        - partial_suffix(&self.buf, MESSAGE)
-                            .max(partial_suffix(&self.buf, TO))
-                            .max(partial_suffix(&self.buf, START)),
+                    text.len()
+                        - partial_suffix(text, MESSAGE)
+                            .max(partial_suffix(text, TO))
+                            .max(partial_suffix(text, START)),
                 ),
             ]
             .into_iter()
             .flatten()
             .min()
-            .unwrap_or(self.buf.len());
-            out.content.push_str(&self.buf[..release]);
-            self.buf.drain(..release);
+            .unwrap_or(text.len());
+            self.buf.take_text_into(release, &mut out.content);
+            self.begun |= release > 0;
             return false;
         };
-        let (open_start, name) = match self.buf[..at].rfind(START) {
-            Some(p) => (
-                p,
-                self.buf[p + START.len()..at]
-                    .strip_prefix(TO)
-                    .map(str::to_owned),
-            ),
-            None => (0, self.buf[..at].strip_prefix(TO).map(str::to_owned)),
+        self.begun = true;
+        let (open_start, header) = match self.last_start(at) {
+            Some(p) => (p, &self.buf.text[p + START.len()..at]),
+            None => (0, &self.buf.text[..at]),
         };
+        let name = header.strip_prefix(TO).map(str::to_owned);
         match name.as_deref().filter(|n| recipient_is(n)) {
             Some(name) => {
                 // Text before the opener is content, as it is in any other
                 // position.
-                out.content.push_str(&self.buf[..open_start]);
-                self.buf.drain(..at + MESSAGE.len());
+                out.content.push_str(&self.buf.text[..open_start]);
+                self.buf.take_front(at + MESSAGE.len());
                 self.open = Some((name.to_owned(), String::new()));
             }
             None => {
                 // No message opens here: the text is content, and the scan
                 // takes the next message's opener as it comes.
-                out.content.push_str(&self.buf[..at + MESSAGE.len()]);
-                self.buf.drain(..at + MESSAGE.len());
+                self.buf
+                    .take_text_into(at + MESSAGE.len(), &mut out.content);
             }
         }
         true
@@ -250,13 +370,12 @@ impl MuseScan {
         let (recipient, mut held) = open;
         let end = [EOM, EOT]
             .into_iter()
-            .filter_map(|t| self.buf.find(t).map(|at| (at, t)))
+            .filter_map(|t| self.specials.find(&self.buf, t).map(|at| (at, t)))
             .min_by_key(|(at, _)| *at);
         let Some((at, token)) = end else {
-            let keep = partial_suffix(&self.buf, EOM).max(partial_suffix(&self.buf, EOT));
-            let upto = self.buf.len() - keep;
-            let piece = self.buf[..upto].to_owned();
-            self.buf.drain(..upto);
+            let text = self.buf.text.as_str();
+            let upto = text.len() - partial_suffix(text, EOM).max(partial_suffix(text, EOT));
+            let piece = self.buf.take_front(upto).text;
             if recipient_is_tool(&recipient) {
                 held.push_str(&piece);
                 self.open = Some((recipient, held));
@@ -270,8 +389,8 @@ impl MuseScan {
             }
             return upto > 0;
         };
-        held.push_str(&self.buf[..at]);
-        self.buf.drain(..at + token.len());
+        held.push_str(&self.buf.text[..at]);
+        self.buf.take_front(at + token.len());
         self.close(&recipient, &held, out);
         true
     }
@@ -281,18 +400,8 @@ impl MuseScan {
     /// parse is the raw text.
     fn close(&mut self, recipient: &str, body: &str, out: &mut Scanned) {
         if recipient_is_tool(recipient) {
-            match parse_atem(body) {
-                Ok(calls) => {
-                    out.calls.extend(calls.map(|(name, arguments)| {
-                        let call = ToolCall {
-                            index: self.calls,
-                            name: self.names.resolve(&name),
-                            arguments,
-                        };
-                        self.calls += 1;
-                        call
-                    }));
-                }
+            match parse_atem(body, &self.names) {
+                Ok(calls) => out.calls.extend(self.numbered(calls)),
                 Err(()) => out.content.push_str(body),
             }
         } else if recipient == "self" {
@@ -302,19 +411,35 @@ impl MuseScan {
         }
     }
 
+    /// The calls `calls` spell (name, arguments), numbered on in the generation.
+    fn numbered(&mut self, calls: Vec<(String, String)>) -> Vec<ToolCall> {
+        calls
+            .into_iter()
+            .map(|(name, arguments)| {
+                let index = self.calls;
+                self.calls += 1;
+                ToolCall {
+                    index,
+                    name,
+                    arguments,
+                }
+            })
+            .collect()
+    }
+
     /// The call a tool message has opened, once `<atem:function_calls>` and
     /// `<atem:invoke name="…">` are whole: the invoke's name (resolved by the
     /// same rule [`Self::close`] runs, never the `to=` recipient before the
     /// invoke opens) and the complete parameters so far.
-    fn open_call(&self) -> Option<crate::callstream::Progress> {
+    fn open_call(&self) -> Option<Progress> {
         let (recipient, held) = self.open.as_ref()?;
         if !recipient_is_tool(recipient) {
             return None;
         }
-        let (name, args) = partial_call(held)?;
-        Some(crate::callstream::Progress {
+        let (name, args) = partial_call(held, &self.names)?;
+        Some(Progress {
             index: self.calls,
-            name: self.names.resolve(&name),
+            name,
             args,
         })
     }
@@ -332,57 +457,74 @@ fn recipient_is_tool(recipient: &str) -> bool {
     !matches!(recipient, "self" | "commentary" | "user")
 }
 
-/// The first `<atem:invoke name="NAME">` of a tool message's body once
-/// `<atem:function_calls>` and its invoke header are whole, with the complete
-/// `<atem:parameter name="KEY">VALUE</atem:parameter>` blocks so far as an
-/// open JSON object (a prefix of the arguments [`parse_atem`] closes with).
-fn partial_call(body: &str) -> Option<(String, String)> {
-    let rest = body.trim_start().strip_prefix(CALLS_OPEN)?;
-    let rest = rest.trim_start().strip_prefix(INVOKE_OPEN)?;
-    let (name, tail) = plain_name(rest).ok()?;
+/// The first invoke of a tool message's body, once `<atem:function_calls>` and
+/// its own opening are whole ([`open_invoke`]).
+fn partial_call(body: &str, tools: &ToolNames) -> Option<(String, String)> {
+    let block = body.trim_start().strip_prefix(CALLS_OPEN)?;
+    open_invoke(block.trim_start(), tools)
+}
+
+/// The invoke `s` starts with, once its `<atem:invoke name="NAME">` is whole:
+/// its name (resolved among `tools`) and the complete
+/// `<atem:parameter name="KEY">VALUE</atem:parameter>` blocks so far as an open
+/// JSON object, a prefix of the arguments [`invoke`] closes it with.
+fn open_invoke(s: &str, tools: &ToolNames) -> Option<(String, String)> {
+    let (name, tail) = plain_name(s.strip_prefix(INVOKE_OPEN)?).ok()?;
+    let name = tools.resolve(&name);
     let after = tail.strip_prefix("\">")?;
-    let param_slice = after.find(INVOKE_CLOSE).map_or(after, |end| &after[..end]);
-    let mut args = Args::new();
-    let (parameters, _) = parameters(param_slice);
-    for (key, value) in parameters {
-        args.field(&key, &json_value(&value));
-    }
+    let body = after.find(INVOKE_CLOSE).map_or(after, |end| &after[..end]);
+    let (args, _) = arguments(&name, body, tools);
     Some((name, args.so_far()))
 }
 
-/// One ATEM calls block: every invoke in it, each its name and its arguments
-/// as JSON text in parameter order. An error when the body is not the block
-/// — an invoke whose parameters leave text behind is not the template's
+/// The closed invoke `s` starts with: its name (resolved among `tools`), its
+/// arguments as JSON text in parameter order, and the text after it. `None`
+/// for an invoke whose parameters leave text behind: it is not the template's
 /// markup.
-fn parse_atem(body: &str) -> Result<impl Iterator<Item = (String, String)>, ()> {
-    let rest = body.trim().strip_prefix(CALLS_OPEN).ok_or(())?;
-    let rest = rest.strip_suffix(CALLS_CLOSE).ok_or(())?;
+fn invoke<'a>(s: &'a str, tools: &ToolNames) -> Option<(String, String, &'a str)> {
+    let (name, tail) = plain_name(s.strip_prefix(INVOKE_OPEN)?).ok()?;
+    let name = tools.resolve(&name);
+    let (body, rest) = tail.strip_prefix("\">")?.split_once(INVOKE_CLOSE)?;
+    let (args, used) = arguments(&name, body, tools);
+    if !body[used..].trim().is_empty() {
+        return None;
+    }
+    Some((name, format!("{}}}", args.so_far()), rest))
+}
+
+/// The closed invokes at the start of `block`, the text after a block's
+/// opening, each its name and arguments ([`invoke`]), and the text from the
+/// first that is not one on.
+fn invokes<'a>(block: &'a str, tools: &ToolNames) -> (Vec<(String, String)>, &'a str) {
     let mut calls = Vec::new();
-    let mut rest = rest.trim_start();
-    while let Some(after) = rest.strip_prefix(INVOKE_OPEN) {
-        let (name, end) = plain_name(after)?;
-        let after = end.strip_prefix("\">").ok_or(())?;
-        let end = after.find(INVOKE_CLOSE).ok_or(())?;
-        let (parameters, used) = parameters(&after[..end]);
-        if !after[..end][used..].trim().is_empty() {
-            return Err(());
-        }
-        let mut fields = Vec::new();
-        for (key, value) in parameters {
-            fields.push(format!(
-                "{}:{}",
-                crate::callstream::string(&key),
-                json_value(&value)
-            ));
-        }
-        calls.push((name, format!("{{{}}}", fields.join(","))));
-        rest = after[end + INVOKE_CLOSE.len()..].trim_start();
+    let mut rest = block.trim_start();
+    while let Some((name, arguments, after)) = invoke(rest, tools) {
+        calls.push((name, arguments));
+        rest = after.trim_start();
     }
-    if rest.trim().is_empty() && !calls.is_empty() {
-        Ok(calls.into_iter())
-    } else {
-        Err(())
+    (calls, rest)
+}
+
+/// One ATEM calls block: every invoke in it ([`invokes`]). An error when the
+/// body is not the block.
+fn parse_atem(body: &str, tools: &ToolNames) -> Result<Vec<(String, String)>, ()> {
+    let block = body.trim().strip_prefix(CALLS_OPEN).ok_or(())?;
+    let block = block.strip_suffix(CALLS_CLOSE).ok_or(())?;
+    match invokes(block, tools) {
+        (calls, "") if !calls.is_empty() => Ok(calls),
+        _ => Err(()),
     }
+}
+
+/// The complete parameters at the start of `body`, an invoke of `name`, as an
+/// open JSON object, and the bytes they take.
+fn arguments(name: &str, body: &str, tools: &ToolNames) -> (Args, usize) {
+    let mut args = Args::new();
+    let (parameters, used) = parameters(body);
+    for (key, value) in parameters {
+        args.field(&key, &tools.argument(name, &key, &value));
+    }
+    (args, used)
 }
 
 /// `NAME">` at the start of `s`: the name and the rest. An error when the
@@ -419,15 +561,6 @@ fn parameters(body: &str) -> (Vec<(String, String)>, usize) {
     (out, body.len() - rest.len())
 }
 
-/// A parameter's value as JSON text: the JSON reading when it parses, else
-/// the raw text as a JSON string.
-fn json_value(raw: &str) -> String {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
-        return v.to_string();
-    }
-    crate::callstream::string(raw)
-}
-
 /// The call this markup spells, as the parts structured output forces: the
 /// inverse of [`MuseScan`] — ` to=NAME<|message|>`, then the ATEM block with
 /// the template's own framing (a text value raw, any other as JSON), its
@@ -441,24 +574,13 @@ pub(crate) fn call_parts(funs: &[Fun<'_>], mode: CallMode) -> Result<Call, Refus
     }
     let block = |a: &Arg<'_>| -> Result<Vec<Part>, Refusal> {
         let mut parts = vec![Part::Text(format!("{PARAM_OPEN}{key}\">", key = a.key))];
-        parts.extend(value(
-            &a.schema,
-            if is_text(&a.schema) {
-                // The scan ends the message at its end tokens and cuts the
-                // invoke at its close before it reads a value.
-                Style::Raw(Ends {
-                    close: PARAM_CLOSE,
-                    never: &[INVOKE_CLOSE, EOM, EOT],
-                })
-            } else {
-                // The same tags cut a JSON value, inside its strings too.
-                Style::JsonInMarkup(Ends {
-                    close: PARAM_CLOSE,
-                    never: &[INVOKE_CLOSE, EOM, EOT],
-                })
-            },
-            &a.path,
-        )?);
+        // The scan ends the message at its end tokens and cuts the invoke at its
+        // close before it reads a value, text or JSON.
+        let ends = Ends {
+            close: PARAM_CLOSE,
+            never: &[INVOKE_CLOSE, EOM, EOT],
+        };
+        parts.extend(argument_parts(a, ends)?);
         parts.push(Part::Text(format!("{PARAM_CLOSE}\n")));
         Ok(parts)
     };
@@ -886,6 +1008,103 @@ to=user<|message|>Hello!<|eot|>";
                 (want_reasoning, want_content),
                 "{format:?}"
             );
+        }
+    }
+    /// A generation cut inside a tool message answers with the calls its block
+    /// closed, each once; the invoke after them is a call with the arguments
+    /// read so far where the parser keeps one and its name was read, else its
+    /// text is content, and the start of the block's end is nothing. Mutant:
+    /// `finish_cut` giving `finish` writes the closed call's text into the
+    /// content.
+    #[test]
+    fn a_cut_after_a_closed_invoke_gives_that_call_once() {
+        use crate::dsml::{ChatParser, Tools};
+
+        let block = " to=f<|message|><atem:function_calls>\n";
+        let first = "<atem:invoke name=\"f\">\n<atem:parameter name=\"v\">a</atem:parameter>\n\
+                     </atem:invoke>\n";
+        let named = "<atem:invoke name=\"g\">\n<atem:parameter name=\"v\">b</atem:parameter>\n\
+                     <atem:par";
+        let closed = (0, "f", "{\"v\":\"a\"}");
+        let whole = format!("{first}</atem:function_calls>");
+        let alone = format!("<atem:function_calls>\n{named}");
+        for (text, keep, content, calls) in [
+            (first.to_owned(), true, "", vec![closed]),
+            (first.to_owned(), false, "", vec![closed]),
+            (whole, false, "", vec![closed]),
+            (format!("{first}</atem:func"), true, "", vec![closed]),
+            (
+                format!("{first}<atem:invoke na"),
+                true,
+                "<atem:invoke na",
+                vec![closed],
+            ),
+            (
+                format!("{first}{named}"),
+                true,
+                "",
+                vec![closed, (1, "g", "{\"v\":\"b\"")],
+            ),
+            (format!("{first}{named}"), false, named, vec![closed]),
+            (named.to_owned(), false, alone.as_str(), vec![]),
+        ] {
+            let text = format!("{block}{text}");
+            let chars: Vec<String> = text.chars().map(String::from).collect();
+            for pieces in [vec![text.clone()], chars] {
+                let mut p = ChatParser::with_tools(
+                    "<|start|>assistant",
+                    ReasoningFormat::Deepseek,
+                    Some(Tools::MuseSpark(super::ToolNames::default())),
+                );
+                if keep {
+                    p = p.streaming_calls();
+                }
+                for piece in &pieces {
+                    p.try_push(piece, &[]).expect("reads");
+                }
+                p.try_finish_at(true).expect("a cut is no error");
+                let m = p.message();
+                let got: Vec<(usize, &str, &str)> = m
+                    .calls
+                    .iter()
+                    .map(|c| (c.index, c.name.as_str(), c.arguments.as_str()))
+                    .collect();
+                assert_eq!(
+                    (m.content.as_str(), got),
+                    (content, calls.clone()),
+                    "{text:?} keep {keep} in {} pieces",
+                    pieces.len()
+                );
+            }
+        }
+    }
+
+    /// A header the cut leaves without its message is no text, the first
+    /// message's (whose `<|start|>assistant` is the prompt's) and a later one's;
+    /// text that is no header stays content. Mutant: `header_start` giving the
+    /// buffer's length writes the header into the content.
+    #[test]
+    fn a_header_the_cut_leaves_bare_is_no_text() {
+        let cut = |text: &str| {
+            let mut s = MuseScan::default();
+            let mut content = s.push(text).content;
+            content.push_str(&s.finish_cut(true).content);
+            content
+        };
+        for header in [" t", " to=", " to=sel", " to=self<|mess"] {
+            assert_eq!(cut(header), "", "{header:?}");
+        }
+        for header in [
+            "<|start|>",
+            "<|start|>assistant",
+            "<|start|>assistant to=",
+            "<|start|>assistant to=get_weather",
+        ] {
+            let text = format!(" to=user<|message|>Hi<|eom|>{header}");
+            assert_eq!(cut(&text), "Hi", "{header:?}");
+        }
+        for text in ["go to=x y", "Hi <|start|>assistant, she said"] {
+            assert_eq!(cut(text), text);
         }
     }
 }

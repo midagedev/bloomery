@@ -3,10 +3,11 @@
 //! rule, a linspace rule) and decoded, and the frames that arrive are the plan's, each whole and
 //! uniform and in order, whatever the thread count. A clip of two video streams decodes the first,
 //! the stream the probe measured, and a clip with audio longer than its video probes the video's
-//! own frame count. A decode past the file's end and a file that is no video are named errors. A
-//! playlist that names a local video is refused by both commands, and each container the server
-//! reads probes and decodes. A clip with one damaged packet, its header intact, is refused by name
-//! rather than decoded from shifted frames. A 60-second 1080p H.264 clip is planned and decoded at four threads;
+//! own frame count. An mp4 cut without encoding it again probes the frames it shows. A decode past
+//! the file's end and a file that is no video are named errors. A playlist that names a local video
+//! is refused by both commands, and each container the server reads probes and decodes. A clip with
+//! one damaged packet, its header intact, is refused by name rather than decoded from shifted
+//! frames. A 60-second 1080p H.264 clip is planned and decoded at four threads;
 //! every planned frame arrives whole and in order. ffmpeg is a requirement of the gate, so its
 //! absence fails by name rather than skipping.
 
@@ -331,6 +332,59 @@ fn hw_audio_longer_than_the_video_does_not_stretch_its_frame_count() {
     let frames = decode(&decoder, &clip, &meta, &p.decode_indices(), 1).expect("the decode");
     assert_eq!(frames.len(), 2);
     println!("gate video: a 20-frame clip beside 10 s of audio probes 20 frames");
+}
+
+/// An mp4 cut without encoding it again states the frames it was cut from (40) and shows the 30 after
+/// the cut: the probe counts what it shows, and a decode at the last of them arrives. FAIL-first:
+/// with the container's count taken, the probe says 40.
+#[test]
+#[ignore = "gate: just gate-serve-video"]
+fn hw_a_cut_mp4_is_probed_at_the_frames_it_shows() {
+    let decoder = decoder();
+    let dir = Dir::new("cut");
+    let (whole, cut) = (dir.file("whole.mp4"), dir.file("cut.mp4"));
+    // One key frame, the first, so the cut keeps every packet and hides the first second.
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x48:rate=10:duration=4",
+            "-c:v",
+            "mpeg4",
+            "-g",
+            "300",
+            "-sc_threshold",
+            "1000000000",
+        ],
+        None,
+        &whole,
+    );
+    let from = whole.to_str().expect("a UTF-8 path");
+    ffmpeg(&["-ss", "1", "-i", from, "-c", "copy"], None, &cut);
+    let stated = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=nb_frames", "-of", "csv=p=0"])
+        .arg(&cut)
+        .output()
+        .expect("ffprobe starts");
+    assert_eq!(
+        String::from_utf8_lossy(&stated.stdout).trim(),
+        "40",
+        "the control: the cut file must state the frames it hides"
+    );
+    for (path, frames) in [(&whole, 40), (&cut, 30)] {
+        let clip = Clip::new(std::fs::read(path).expect("the clip"), Some("mp4"));
+        let meta = decoder.probe(&clip, DEFAULT_THREADS).expect("the probe");
+        assert_eq!((meta.frames, meta.fps), (frames, (10, 1)), "{path:?}");
+        let got = decode(&decoder, &clip, &meta, &[0, frames - 1], 1).expect("the decode");
+        assert_eq!(
+            got.iter().map(|f| f.0).collect::<Vec<_>>(),
+            [0, frames - 1],
+            "{path:?}: the frames that arrive"
+        );
+    }
+    println!("gate video: a cut mp4 is probed at the 30 frames it shows of the 40 it states");
 }
 
 /// A decode that asks past the file's end is `Short`, naming the counts; a file that is no video

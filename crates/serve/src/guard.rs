@@ -28,8 +28,13 @@
 //! prompt holds what the model saw. An id the model's program does not read ([`Tokenizer::unread`]) is
 //! none of them: a generation ends on it and its text is never sent, so its spelling there is text the
 //! model wrote in ordinary tokens, and it is marked inside the spelling, where the mark keeps no token
-//! beside it from matching. An assistant message's tool calls are not the model's own either: their
-//! names and arguments are text the model copied from a tool result or a page.
+//! beside it from matching. A tag of the template's call markup ([`ToolFormat::tags`]) is marked the
+//! same way: a call the model made comes back in the message's `tool_calls`, which the template writes
+//! in tags of its own, so a tag in its content or reasoning is text about the markup. An assistant
+//! message's tool calls are not the model's own either: their names and arguments are text the model
+//! copied from a tool result or a page.
+//!
+//! [`ToolFormat::tags`]: crate::dsml::ToolFormat::tags
 //!
 //! The mark is a few ASCII symbols the request and the template do not hold, so no string of the
 //! render can be mistaken for it, and it passes through the filters a template applies to strings
@@ -192,9 +197,9 @@ pub(crate) struct Guard<'a> {
     strings: Vec<&'a str>,
     /// A string that carries one of these is left as it came ([`Guard::except`]).
     except: Vec<String>,
-    /// The spellings of the ids the model's program does not read ([`Tokenizer::unread`]), text in the
-    /// model's own strings too.
-    unread: Vec<String>,
+    /// The spellings that are text in the model's own strings too: the ids the model's program does
+    /// not read ([`Tokenizer::unread`]), and the call markup's tags ([`Guard::keeping`]).
+    kept: Vec<String>,
     /// How many strings came back with a mark in them.
     marked: Cell<usize>,
 }
@@ -214,7 +219,7 @@ impl<'a> Guard<'a> {
             body,
             strings: strings.to_vec(),
             except: Vec::new(),
-            unread: tok
+            kept: tok
                 .unread()
                 .iter()
                 .map(|&id| tok.decode(&[id]))
@@ -235,6 +240,18 @@ impl<'a> Guard<'a> {
             .filter(|m| !m.is_empty())
             .map(|m| (*m).to_owned())
             .collect();
+        self
+    }
+
+    /// The same guard keeping `tags`, the template's call markup
+    /// ([`crate::dsml::ToolFormat::tags`]), text in the model's own strings: those the vocabulary holds
+    /// as one special token. Any other is ordinary tokens wherever it stands.
+    #[must_use]
+    pub(crate) fn keeping(mut self, tags: &[&str]) -> Guard<'a> {
+        let tok = self.tok;
+        let special = |tag: &&&str| matches!(tok.encode(tag)[..], [id] if tok.is_special(id));
+        self.kept
+            .extend(tags.iter().filter(special).map(|tag| (*tag).to_owned()));
         self
     }
 
@@ -269,18 +286,18 @@ impl<'a> Guard<'a> {
         }
     }
 
-    /// The model's own `text` with the mark after the first character of each spelling of an id its
-    /// program does not read, `None` when it carries none. Every other spelling is the token the model
+    /// The model's own `text` with the mark after the first character of each spelling that is text
+    /// there too (`kept`), `None` when it carries none. Every other spelling is the token the model
     /// wrote, one right beside such a spelling included: the mark is not beside it.
     fn own(&self, text: &str) -> Option<String> {
-        if !self.unread.iter().any(|s| text.contains(s.as_str())) {
+        if !self.kept.iter().any(|s| text.contains(s.as_str())) {
             return None;
         }
         let mark = self
             .mark
             .get_or_init(|| choose_mark(self.body, &self.strings));
         let mut out = text.to_owned();
-        for s in &self.unread {
+        for s in &self.kept {
             let first = s.chars().next().map_or(0, char::len_utf8);
             let (head, rest) = s.split_at(first);
             out = out.replace(s.as_str(), &format!("{head}{mark}{rest}"));
@@ -467,8 +484,166 @@ impl Guarded {
 
 #[cfg(test)]
 mod tests {
-    use super::{REREAD_MAX, Value, add_value};
-    use serde_json::json;
+    use std::borrow::Cow;
+
+    use serde_json::{Map, Value, json};
+
+    use super::{Guard, REREAD_MAX, add_value};
+    use crate::dsml::{Spelling, ToolFormat};
+    use crate::engine::{Decoder, Tokenizer};
+    use crate::glmxml::KvSpelling;
+    use crate::mock::MockTokenizer;
+    use crate::qwenxml::Framing;
+
+    /// A byte an id, and each of these tags one special token, its id 256 and
+    /// its place here.
+    struct Tags(Vec<&'static str>);
+
+    impl Tags {
+        /// The ids of `text`, no tag read that holds a place in `cuts` or the
+        /// byte beside one.
+        fn ids(&self, text: &str, cuts: &[usize]) -> Vec<u32> {
+            let bytes = text.as_bytes();
+            let mut ids = Vec::new();
+            let mut at = 0;
+            while let Some(&byte) = bytes.get(at) {
+                let tag = self.0.iter().position(|tag| {
+                    bytes[at..].starts_with(tag.as_bytes())
+                        && !cuts.iter().any(|&cut| at <= cut && cut <= at + tag.len())
+                });
+                match tag {
+                    Some(i) => {
+                        ids.push(256 + u32::try_from(i).expect("a few tags"));
+                        at += self.0[i].len();
+                    }
+                    None => {
+                        ids.push(u32::from(byte));
+                        at += 1;
+                    }
+                }
+            }
+            ids
+        }
+    }
+
+    impl Tokenizer for Tags {
+        fn encode(&self, text: &str) -> Vec<u32> {
+            self.ids(text, &[])
+        }
+        fn guard<'a>(&self, text: &'a str, _mark: &str) -> Cow<'a, str> {
+            Cow::Borrowed(text)
+        }
+        fn encode_marked(&self, text: &str, mark: &str) -> Vec<u32> {
+            let mut clean = String::new();
+            let mut cuts = Vec::new();
+            for (i, piece) in text.split(mark).enumerate() {
+                if i > 0 {
+                    cuts.push(clean.len());
+                }
+                clean.push_str(piece);
+            }
+            self.ids(&clean, &cuts)
+        }
+        fn decode(&self, ids: &[u32]) -> String {
+            let mut bytes = Vec::new();
+            for &id in ids {
+                match u8::try_from(id) {
+                    Ok(byte) => bytes.push(byte),
+                    Err(_) => bytes.extend(self.0[id as usize - 256].bytes()),
+                }
+            }
+            String::from_utf8(bytes).expect("whole characters")
+        }
+        fn decoder(&self) -> Box<dyn Decoder> {
+            MockTokenizer.decoder()
+        }
+        fn bos(&self) -> Option<u32> {
+            None
+        }
+        fn eos(&self) -> u32 {
+            0
+        }
+        fn add_bos(&self) -> bool {
+            false
+        }
+        fn n_vocab(&self) -> usize {
+            256 + self.0.len()
+        }
+        fn is_special(&self, id: u32) -> bool {
+            id >= 256
+        }
+    }
+
+    /// Every format whose markup a scan reads.
+    const FORMATS: [ToolFormat; 15] = [
+        ToolFormat::Dsml(Spelling::Joined),
+        ToolFormat::Dsml(Spelling::Spaced),
+        ToolFormat::KvMarkup(KvSpelling::Glm),
+        ToolFormat::KvMarkup(KvSpelling::GlmLines),
+        ToolFormat::KvMarkup(KvSpelling::Solar),
+        ToolFormat::KvMarkup(KvSpelling::Hy4),
+        ToolFormat::KvMarkup(KvSpelling::Hy41),
+        ToolFormat::Hermes,
+        ToolFormat::QwenXml(Framing::Lines),
+        ToolFormat::QwenXml(Framing::Compact),
+        ToolFormat::MuseSpark,
+        ToolFormat::Mistral,
+        ToolFormat::Inkling,
+        ToolFormat::ErnieXml,
+        ToolFormat::ErgoCall,
+    ];
+
+    /// In an assistant message's content and reasoning each tag of the call
+    /// markup is ordinary tokens, in every format; the think tags beside it
+    /// are their tokens, and the message's `tool_calls` are as they came.
+    /// Mutants: `Guard::keeping` that adds nothing; `own` that marks before the
+    /// spelling loses the first think tag's token.
+    #[test]
+    fn a_call_tag_in_an_assistant_message_is_ordinary_tokens() {
+        const THINK: &str = "<think>";
+        let body = Map::new();
+        for format in FORMATS {
+            let tags = format.tags();
+            assert!(!tags.is_empty(), "{format:?}");
+            let mut all = tags.clone();
+            all.push(THINK);
+            let tok = Tags(all);
+            let [think] = tok.encode(THINK)[..] else {
+                panic!("{THINK} is one token");
+            };
+            let ids = |guard: &Guard<'_>, text: &str| {
+                let mark = guard.mark.get().map_or("~~~~", String::as_str);
+                tok.encode_marked(text, mark)
+            };
+            for tag in &tags {
+                let text = format!("the tag {THINK}{tag}{THINK} opens");
+                let guard = Guard::new(&tok, &body, &[]).keeping(&tags);
+                let content = guard.text_if(false, &text);
+                let calls = json!([{"type": "function", "function":
+                    {"name": "f", "arguments": "{\"a\": \"b\"}"}}]);
+                let mut message = Map::new();
+                message.insert("reasoning_content".to_owned(), Value::from(text.as_str()));
+                message.insert("tool_calls".to_owned(), calls.clone());
+                guard.message("assistant", &mut message);
+                assert_eq!(message["tool_calls"], calls, "{format:?} {tag}");
+                let reasoning = message["reasoning_content"].as_str().expect("a string");
+                for marked in [&*content, reasoning] {
+                    let ids = ids(&guard, marked);
+                    let special: Vec<u32> = ids.iter().copied().filter(|&id| id >= 256).collect();
+                    assert_eq!(special, [think, think], "{format:?} {tag}: {marked}");
+                    assert_eq!(tok.decode(&ids), text, "{format:?} {tag}");
+                }
+            }
+        }
+        // A tag the vocabulary spells in ordinary tokens needs no mark.
+        let tok = Tags(vec![THINK]);
+        let guard = Guard::new(&tok, &body, &[]).keeping(&ToolFormat::Hermes.tags());
+        assert!(matches!(
+            guard.text_if(false, "a <tool_call> b"),
+            Cow::Borrowed(_)
+        ));
+        assert!(!guard.any());
+    }
 
     #[test]
     fn add_value_recurses_into_embedded_json_containers_and_strings() {

@@ -192,6 +192,9 @@ pub struct Scanned {
     /// step, in order ([`Advance`]). `None` for a scan whose `calls` and
     /// `open` are the whole state.
     pub(crate) advances: Option<Vec<Advance>>,
+    /// The last of `calls` is one a cut left open, its arguments as far as they
+    /// were read.
+    pub(crate) cut_call: bool,
 }
 
 impl Scanned {
@@ -588,6 +591,24 @@ pub enum ToolFormat {
 }
 
 impl ToolFormat {
+    /// The tags of the format's markup. One the vocabulary holds as one special token is markup in a
+    /// reply only where that token wrote it ([`ChatParser::reading_specials`]), and in a message's
+    /// text a prompt holds it as text ([`crate::guard::Guard::keeping`]).
+    pub(crate) fn tags(self) -> Vec<&'static str> {
+        match self {
+            ToolFormat::Dsml(_) => vec![DSML],
+            ToolFormat::KvMarkup(spelling) => spelling.tags(),
+            ToolFormat::Hermes => vec![hermes::CALL_OPEN, hermes::CALL_CLOSE],
+            ToolFormat::QwenXml(_) => qwenxml::TAGS.to_vec(),
+            ToolFormat::MuseSpark => crate::museatem::TAGS.to_vec(),
+            ToolFormat::Mistral => mistral::TAGS.to_vec(),
+            ToolFormat::Inkling => crate::inkling::TAGS.to_vec(),
+            ToolFormat::ErnieXml => crate::erniexml::TAGS.to_vec(),
+            ToolFormat::ErgoCall => vec![ergocall::CALL_OPEN, ergocall::CALL_CLOSE],
+            ToolFormat::Unparsed => Vec::new(),
+        }
+    }
+
     /// Whether the family's reasoning is a span only its own scan reads (a thinking block, a
     /// message to `self`), not a `<think>` span a budget tracker can close.
     pub(crate) fn scans_own_reasoning(self) -> bool {
@@ -775,10 +796,9 @@ pub enum Tools {
     /// Qwen3-Coder's markup, its values framed as the template renders them,
     /// typing each parameter by the request's tool schemas.
     QwenXml(Framing, ParamKinds),
-    /// Muse Spark's recipient protocol ([`crate::museatem`]): its values
-    /// carry no schema (JSON when a value parses, else the raw text), and it
-    /// keeps the request's declared tool names to collapse doubled `NAME.NAME`
-    /// invokes for un-namespaced functions.
+    /// Muse Spark's recipient protocol ([`crate::museatem`]), typing each
+    /// argument by the request's tool schemas; it keeps the declared names to
+    /// collapse doubled `NAME.NAME` invokes for un-namespaced functions.
     MuseSpark(crate::museatem::ToolNames),
     /// Mistral's markup: the model writes the arguments as JSON itself.
     Mistral,
@@ -853,8 +873,8 @@ impl PartialEq<KvError> for MarkupError {
 ///
 /// With [`ReasoningFormat::None`] and no tools the text passes through unchanged,
 /// piece for piece. With tools, the think span is tracked in either format so
-/// tool-call markup inside it is never parsed; with `None` the span's text, its
-/// `</think>` included, stays in `content`.
+/// tool-call markup inside it is never parsed; with `None` the span's text, the
+/// tags the model wrote around it included, stays in `content`.
 #[derive(Clone, Debug)]
 pub struct ChatParser {
     format: ReasoningFormat,
@@ -872,6 +892,8 @@ pub struct ChatParser {
     /// Whether a call the token limit cuts after its name stays a call
     /// ([`ChatParser::keeping_cut_call`]).
     keep_cut: bool,
+    /// The message's last call is one the cut left open.
+    cut_call: bool,
     total: Message,
 }
 
@@ -944,6 +966,7 @@ impl ChatParser {
             streamer: None,
             open: None,
             keep_cut: false,
+            cut_call: false,
             total: Message::default(),
         }
     }
@@ -1015,8 +1038,11 @@ impl ChatParser {
             Some(Scan::Kv(k)) => k.read_specials(tok),
             Some(Scan::Ernie(e)) => e.read_specials(tok),
             Some(Scan::Ergo(e)) => e.read_specials(tok),
-            Some(Scan::Dsml(_) | Scan::Recipient(_) | Scan::Mistral(_) | Scan::Inkling(_))
-            | None => {}
+            Some(Scan::Recipient(m)) => m.read_specials(tok),
+            Some(Scan::Mistral(m)) => m.read_specials(tok),
+            Some(Scan::Inkling(i)) => i.read_specials(tok),
+            // No DSML tag is one token: `｜DSML｜` inside it is.
+            Some(Scan::Dsml(_)) | None => {}
         }
         self
     }
@@ -1095,9 +1121,9 @@ impl ChatParser {
             Some(Scan::Kv(k)) => Some(k.push_stream(&split.content, &split.specials)?),
             Some(Scan::Hermes(h)) => Some(h.push(&split.content, &split.specials)?),
             Some(Scan::Qwen(q)) => Some(q.push_stream(&split.content, &split.specials)?),
-            Some(Scan::Recipient(m)) => Some(m.push(&split.content)),
-            Some(Scan::Mistral(m)) => Some(m.push(&split.content)?),
-            Some(Scan::Inkling(i)) => Some(i.push(&split.content)?),
+            Some(Scan::Recipient(m)) => Some(m.push_marked(&split.content, &split.specials)),
+            Some(Scan::Mistral(m)) => Some(m.push_marked(&split.content, &split.specials)?),
+            Some(Scan::Inkling(i)) => Some(i.push_marked(&split.content, &split.specials)?),
             Some(Scan::Ernie(e)) => Some(e.push_stream(&split.content, &split.specials)?),
             Some(Scan::Ergo(e)) => Some(e.push(&split.content, &split.specials)?),
         };
@@ -1111,8 +1137,8 @@ impl ChatParser {
         self.try_finish_at(false)
     }
 
-    /// [`ChatParser::try_finish`] for a generation that the token limit cut (`cut`) or that
-    /// ended on its own. llama-server parses the end of the text as the end of the input, so a
+    /// [`ChatParser::try_finish`] for a generation that the token limit or a stop string cut
+    /// (`cut`) or that ended on its own. llama-server parses the end of the text as the end of the input, so a
     /// cut inside a call is no fault there: its answer holds what was read, and its
     /// `finish_reason` `length` says the generation was cut. The same here, for every scan that
     /// refuses an open call: a call the markup has begun well and the limit cut is content (the
@@ -1139,21 +1165,23 @@ impl ChatParser {
             Some(Scan::Kv(k)) => Some(ended(k.finish(), KvError::unclosed, cut, sent)?),
             Some(Scan::Hermes(h)) => Some(ended(h.finish(), HermesError::unclosed, cut, whole)?),
             Some(Scan::Mistral(m)) => Some(ended(m.finish(), MistralError::unclosed, cut, whole)?),
-            Some(Scan::Inkling(i)) => Some(ended(i.finish(), InklingError::unclosed, cut, whole)?),
-            Some(Scan::Qwen(q)) => Some(ended(q.finish(), QwenXmlError::unclosed, cut, sent)?),
-            Some(Scan::Ernie(e)) => Some(ended(e.finish(), ErnieXmlError::unclosed, cut, sent)?),
-            Some(Scan::Ergo(e)) => Some(ended(e.finish(), ErgoCallError::unclosed, cut, whole)?),
-            // The scan closes a message the stream ends inside as its call on its own; when the
-            // token limit cut inside an open invoke whose ATEM block cannot close, keep the open
-            // call instead of diverging, as the other scans do.
-            Some(Scan::Recipient(m)) => {
-                let released = m.finish();
-                Some(if released.calls.is_empty() {
-                    whole.unwrap_or(released)
-                } else {
-                    released
-                })
+            Some(Scan::Inkling(i)) => {
+                let released = if cut { i.finish_cut() } else { i.finish() };
+                Some(ended(released, InklingError::unclosed, cut, whole)?)
             }
+            Some(Scan::Qwen(q)) => Some(ended(q.finish(), QwenXmlError::unclosed, cut, sent)?),
+            Some(Scan::Ernie(e)) => {
+                let released = if cut { e.finish_cut() } else { e.finish() };
+                Some(ended(released, ErnieXmlError::unclosed, cut, sent)?)
+            }
+            Some(Scan::Ergo(e)) => Some(ended(e.finish(), ErgoCallError::unclosed, cut, whole)?),
+            // The scan refuses nothing: it closes a message the stream ends inside as its calls,
+            // and reads a cut one as the other scans' cut calls are read here.
+            Some(Scan::Recipient(m)) => Some(if cut {
+                m.finish_cut(self.keep_cut)
+            } else {
+                m.finish()
+            }),
         };
         self.stream(scanned.as_ref())?;
         Ok(self.emit(split, scanned))
@@ -1198,6 +1226,13 @@ impl ChatParser {
         }
     }
 
+    /// Whether the message's last call is one a cut left open
+    /// ([`ChatParser::keeping_cut_call`]): the model has not finished asking for it.
+    #[must_use]
+    pub(crate) fn ends_in_cut_call(&self) -> bool {
+        self.cut_call
+    }
+
     /// The message so far.
     #[must_use]
     pub fn message(&self) -> &Message {
@@ -1215,7 +1250,11 @@ impl ChatParser {
                 d.reasoning.push_str(own);
             }
             ReasoningFormat::None => {
-                d.content = split.reasoning;
+                // The span's tags the model wrote; a prompt that opened it wrote the open one.
+                if split.opened {
+                    d.content.push_str(self.tags.open);
+                }
+                d.content.push_str(&split.reasoning);
                 if split.closed {
                     d.content.push_str(self.tags.close);
                 }
@@ -1226,6 +1265,7 @@ impl ChatParser {
             Some(s) => {
                 d.content.push_str(&s.content);
                 d.calls = s.calls;
+                self.cut_call |= s.cut_call;
             }
             None => d.content.push_str(&split.content),
         }
@@ -1266,6 +1306,7 @@ fn cut_call(p: &Progress) -> Scanned {
             name: p.name.clone(),
             arguments: p.args.clone(),
         }],
+        cut_call: true,
         ..Scanned::default()
     }
 }
@@ -1398,4 +1439,336 @@ fn body(t: &'static Tags, f: &Fun<'_>) -> Result<Vec<Part>, Refusal> {
     }
     parts.push(Part::Text(format!("{}\n", t.invoke_close)));
     Ok(parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::{ChatParser, Message, Tools};
+    use crate::engine::{Decoder, Tokenizer};
+    use crate::mock::MockTokenizer;
+    use crate::museatem::ToolNames;
+    use crate::reasoning::ReasoningFormat;
+
+    /// Tekken's own text of Mistral 5's two call markers.
+    const MISTRAL: [&str; 2] = ["[TOOL_CALLS]", "[ARGS]"];
+
+    /// Muse's protocol tokens and their ids in its 202,048-token vocabulary,
+    /// and Inkling 2's block tags and theirs: the recorded tables of
+    /// `crates/tokenizer/tests` ([`the_mock_markers_are_the_recorded_ids`]).
+    const MUSE: Marks = Marks(&[
+        ("<|start|>", 200_022),
+        ("<|message|>", 200_023),
+        ("<|eom|>", 200_007),
+        ("<|eot|>", 200_008),
+    ]);
+    const INKLING: Marks = Marks(&[
+        ("<|message_model|>", 200_001),
+        ("<|content_text|>", 200_004),
+        ("<|content_thinking|>", 200_008),
+        ("<|end_message|>", 200_010),
+        ("<|content_invoke_tool_json|>", 200_049),
+    ]);
+
+    /// The mock's bytes, and these markers one special token each.
+    struct Marks(&'static [(&'static str, u32)]);
+
+    impl Tokenizer for Marks {
+        fn encode(&self, text: &str) -> Vec<u32> {
+            let mut ids = Vec::new();
+            let mut rest = text;
+            while let Some(c) = rest.chars().next() {
+                let marker = self.0.iter().find(|(tag, _)| rest.starts_with(tag));
+                let n = marker.map_or(c.len_utf8(), |(tag, _)| tag.len());
+                match marker {
+                    Some(&(_, id)) => ids.push(id),
+                    None => ids.extend(MockTokenizer.encode(&rest[..n])),
+                }
+                rest = &rest[n..];
+            }
+            ids
+        }
+        fn guard<'a>(&self, text: &'a str, mark: &str) -> Cow<'a, str> {
+            MockTokenizer.guard(text, mark)
+        }
+        fn encode_marked(&self, text: &str, mark: &str) -> Vec<u32> {
+            MockTokenizer.encode_marked(text, mark)
+        }
+        fn decode(&self, ids: &[u32]) -> String {
+            ids.iter()
+                .map(|id| match self.0.iter().find(|(_, i)| i == id) {
+                    Some((tag, _)) => (*tag).to_owned(),
+                    None => MockTokenizer.decode(&[*id]),
+                })
+                .collect()
+        }
+        fn decoder(&self) -> Box<dyn Decoder> {
+            MockTokenizer.decoder()
+        }
+        fn bos(&self) -> Option<u32> {
+            MockTokenizer.bos()
+        }
+        fn eos(&self) -> u32 {
+            MockTokenizer.eos()
+        }
+        fn add_bos(&self) -> bool {
+            false
+        }
+        fn n_vocab(&self) -> usize {
+            200_050
+        }
+        fn is_special(&self, id: u32) -> bool {
+            self.0.iter().any(|&(_, i)| i == id)
+        }
+    }
+
+    /// Mistral 5's vocabulary: the fixture cut of its `tekken.json`, all of its
+    /// special tokens in it.
+    fn tekken() -> crate::vocab::Vocab {
+        let gz: &[u8] = include_bytes!("../../tokenizer/tests/fixtures/mistral5/tekken.json.gz");
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(gz), &mut bytes)
+            .expect("the fixture is gzip");
+        let tok = tokenizer::Tekken::read(&bytes)
+            .expect("the fixture reads")
+            .tokenizer()
+            .expect("the fixture loads");
+        crate::vocab::Vocab::new(tok).expect("the vocabulary names its EOS")
+    }
+
+    /// The message the chat route's parser reads from the ids `ids`, one a push.
+    fn read(tok: &dyn Tokenizer, prompt: &str, tools: Tools, ids: &[u32]) -> Message {
+        let mut p = ChatParser::with_tools(prompt, ReasoningFormat::Deepseek, Some(tools))
+            .reading_specials(tok)
+            .streaming_calls();
+        for &id in ids {
+            let text = tok.decode(&[id]);
+            let special = tok.is_special(id).then_some((0, text.len()));
+            p.try_push(&text, special.as_slice()).expect("reads");
+        }
+        p.try_finish().expect("closes");
+        p.message().clone()
+    }
+
+    /// A marker the vocabulary holds as one special token is markup only where
+    /// that token wrote it: spelled by ordinary tokens it is text, in the
+    /// answer, in the reasoning and inside a call's argument, and a reply that
+    /// spells a whole call in ordinary tokens is content. Mistral 5's markers are
+    /// read on its own vocabulary. Mutant: the markup's arm in
+    /// `reading_specials` doing nothing reads the quoted marker as markup.
+    #[test]
+    fn a_marker_held_as_one_token_is_markup_only_where_that_token_wrote_it() {
+        let tekken = tekken();
+        let vocab = |text: &str| tekken.tokenizer().encode(text, false, false);
+        let bytes = |text: &str| MockTokenizer.encode(text);
+        for marker in MISTRAL {
+            let ids = tekken.encode(marker);
+            assert!(
+                matches!(ids[..], [id] if tekken.is_special(id)),
+                "{marker}: {ids:?}"
+            );
+            assert!(vocab(marker).len() > 1, "{marker} has an ordinary spelling");
+        }
+        // A reply's segments: `true` for a marker its special token writes.
+        type Reply<'a> = &'a [(&'a str, bool)];
+        let mistral: Reply<'_> = &[
+            ("Write [TOOL_CALLS]f[ARGS]{} to call.", false),
+            ("[TOOL_CALLS]", true),
+            ("f", false),
+            ("[ARGS]", true),
+            (r#"{"v":"a [TOOL_CALLS] b"}"#, false),
+        ];
+        let muse: Reply<'_> = &[
+            (" to=self", false),
+            ("<|message|>", true),
+            ("It ends <|eom|> here.", false),
+            ("<|eom|>", true),
+            ("<|start|>", true),
+            ("assistant to=f", false),
+            ("<|message|>", true),
+            (
+                "<atem:function_calls>\n<atem:invoke name=\"f\">\n\
+                 <atem:parameter name=\"v\">a <|eom|> b</atem:parameter>\n\
+                 </atem:invoke>\n</atem:function_calls>",
+                false,
+            ),
+            ("<|eom|>", true),
+            ("<|start|>", true),
+            ("assistant to=user", false),
+            ("<|message|>", true),
+            ("Write <|start|>assistant to=self<|message|>x.", false),
+            ("<|eot|>", true),
+        ];
+        let inkling: Reply<'_> = &[
+            ("<|message_model|>", true),
+            ("<|content_thinking|>", true),
+            ("It ends <|end_message|> here.", false),
+            ("<|end_message|>", true),
+            ("<|message_model|>", true),
+            ("<|content_text|>", true),
+            (
+                "Write <|message_model|>f<|content_invoke_tool_json|>.",
+                false,
+            ),
+            ("<|end_message|>", true),
+            ("<|message_model|>", true),
+            ("f", false),
+            ("<|content_invoke_tool_json|>", true),
+            (r#"{"name":"f","args":{"v":"a <|end_message|> b"}}"#, false),
+            ("<|end_message|>", true),
+        ];
+        type Case<'a> = (
+            &'a dyn Tokenizer,
+            &'a dyn Fn(&str) -> Vec<u32>,
+            Tools,
+            &'a str,
+            Reply<'a>,
+            [&'a str; 3],
+        );
+        let cases: [Case<'_>; 3] = [
+            (
+                &tekken,
+                &vocab,
+                Tools::Mistral,
+                "",
+                mistral,
+                [
+                    "",
+                    "Write [TOOL_CALLS]f[ARGS]{} to call.",
+                    r#"{"v":"a [TOOL_CALLS] b"}"#,
+                ],
+            ),
+            (
+                &MUSE,
+                &bytes,
+                Tools::MuseSpark(ToolNames::default()),
+                "<|start|>assistant",
+                muse,
+                [
+                    "It ends <|eom|> here.",
+                    "Write <|start|>assistant to=self<|message|>x.",
+                    r#"{"v":"a <|eom|> b"}"#,
+                ],
+            ),
+            (
+                &INKLING,
+                &bytes,
+                Tools::Inkling,
+                "",
+                inkling,
+                [
+                    "It ends <|end_message|> here.",
+                    "Write <|message_model|>f<|content_invoke_tool_json|>.",
+                    r#"{"v":"a <|end_message|> b"}"#,
+                ],
+            ),
+        ];
+        for (tok, ordinary, tools, prompt, reply, [reasoning, content, arguments]) in cases {
+            let ids: Vec<u32> = reply
+                .iter()
+                .flat_map(|&(text, marker)| {
+                    if marker {
+                        tok.encode(text)
+                    } else {
+                        ordinary(text)
+                    }
+                })
+                .collect();
+            let m = read(tok, prompt, tools.clone(), &ids);
+            let calls: Vec<(&str, &str)> = m
+                .calls
+                .iter()
+                .map(|c| (c.name.as_str(), c.arguments.as_str()))
+                .collect();
+            assert_eq!(
+                (m.reasoning.as_str(), m.content.as_str(), calls),
+                (reasoning, content, vec![("f", arguments)]),
+                "{tools:?}"
+            );
+            let spelled: String = reply.iter().map(|&(text, _)| text).collect();
+            let m = read(tok, prompt, tools.clone(), &ordinary(&spelled));
+            assert_eq!(
+                (m.reasoning.as_str(), m.content.as_str(), m.calls.len()),
+                ("", spelled.as_str(), 0),
+                "{tools:?}, in ordinary tokens"
+            );
+        }
+    }
+
+    /// The mock's markers have the ids the recorded tables give them: in every
+    /// row a marker's id is there once for each time the text spells it, and
+    /// never when special tokens are not parsed.
+    #[test]
+    fn the_mock_markers_are_the_recorded_ids() {
+        for (marks, table) in [
+            (MUSE, include_str!("../../tokenizer/tests/glimmer-ids.tsv")),
+            (
+                INKLING,
+                include_str!("../../tokenizer/tests/inkling2-ids.tsv"),
+            ),
+        ] {
+            for &(tag, id) in marks.0 {
+                let mut spelled = 0;
+                for row in table
+                    .lines()
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                {
+                    let columns: Vec<&str> = row.split('\t').collect();
+                    let [hex, parsed, unparsed] = columns[..] else {
+                        panic!("three columns: {row}");
+                    };
+                    let bytes: Vec<u8> = (0..hex.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
+                        .collect();
+                    let id = id.to_string();
+                    let count = |ids: &str| ids.split(' ').filter(|i| *i == id).count();
+                    let n = String::from_utf8_lossy(&bytes).matches(tag).count();
+                    assert_eq!((count(parsed), count(unparsed)), (n, 0), "{tag}: {hex}");
+                    spelled += n;
+                }
+                assert!(spelled > 0, "{tag} is in no row");
+            }
+        }
+    }
+
+    /// With `reasoning_format: none` the content holds the think tags the model
+    /// wrote, both of them, and not the one a prompt ended with. Whole and one
+    /// character a push alike. Mutant: `emit` without its `split.opened` arm
+    /// answers `why</think>Hi`.
+    #[test]
+    fn unsplit_reasoning_keeps_the_tags_the_model_wrote() {
+        let unsplit = ReasoningFormat::None;
+        let split = ReasoningFormat::Deepseek;
+        for (prompt, format, text, reasoning, content) in [
+            (
+                "",
+                unsplit,
+                "<think>why</think>Hi",
+                "",
+                "<think>why</think>Hi",
+            ),
+            ("", unsplit, "<think>why", "", "<think>why"),
+            ("", unsplit, "Hi", "", "Hi"),
+            ("<think>", unsplit, "why</think>Hi", "", "why</think>Hi"),
+            ("", split, "<think>why</think>Hi", "why", "Hi"),
+        ] {
+            let chars: Vec<String> = text.chars().map(String::from).collect();
+            for pieces in [vec![text.to_owned()], chars] {
+                let mut p = ChatParser::with_tools(prompt, format, Some(Tools::Hermes));
+                for piece in &pieces {
+                    p.try_push(piece, &[]).expect("no markup");
+                }
+                p.try_finish().expect("no markup");
+                let m = p.message();
+                assert_eq!(
+                    (m.reasoning.as_str(), m.content.as_str()),
+                    (reasoning, content),
+                    "{prompt:?} {format:?} {text:?} in {} pieces",
+                    pieces.len()
+                );
+            }
+        }
+    }
 }

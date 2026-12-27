@@ -2191,6 +2191,68 @@ mod tests {
         );
     }
 
+    /// A client's stop string inside a call the model is writing ends the
+    /// generation there: every route answers 200, whole and streamed, with what
+    /// was read. The chat route keeps the cut call and its `finish_reason` is the
+    /// stop's, never `tool_calls`; the other two give no call. Mutants:
+    /// `Outcome::cut` true for the limit alone answers 500;
+    /// `chat_finish_reason` without `ends_in_cut_call` answers `tool_calls`.
+    #[test]
+    fn a_stop_string_inside_a_call_is_an_answer_on_every_route() {
+        let addr = stepped(
+            "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Seoul STOP\"}}\n\
+             </tool_call>",
+        );
+        let schema = json!({"type": "object", "properties": {"location": {"type": "string"}}});
+        let ask = json!([{"role": "user", "content": "weather in Seoul?"}]);
+        let chat = json!({"messages": ask, "stop": ["STOP"], "tools": [{"type": "function",
+            "function": {"name": "get_weather", "parameters": schema}}]});
+        let messages = json!({"messages": ask, "max_tokens": 256, "stop_sequences": ["STOP"],
+            "tools": [{"name": "get_weather", "input_schema": schema}]});
+        let responses = json!({"input": "weather in Seoul?", "stop": ["STOP"], "tools": [
+            {"type": "function", "name": "get_weather", "parameters": schema}]});
+
+        let v = answered(addr, "/v1/chat/completions", &chat);
+        let choice = &v["choices"][0];
+        assert_eq!(choice["finish_reason"], "stop", "{v}");
+        let call = &choice["message"]["tool_calls"][0]["function"];
+        assert_eq!(call["name"], "get_weather", "{v}");
+        let arguments = call["arguments"].as_str().expect("the arguments read");
+        assert!(
+            arguments.contains("Seoul") && !arguments.contains("STOP"),
+            "{v}"
+        );
+        let v = answered(addr, "/v1/messages", &messages);
+        assert_eq!(v["stop_reason"], "stop_sequence", "{v}");
+        assert_eq!(v["stop_sequence"], "STOP", "{v}");
+        assert!(!v["content"].to_string().contains("tool_use"), "{v}");
+        let v = answered(addr, "/v1/responses", &responses);
+        assert_eq!(v["status"], "completed", "{v}");
+        assert!(!v["output"].to_string().contains("function_call"), "{v}");
+
+        for (path, mut body, end) in [
+            ("/v1/chat/completions", chat, "\"finish_reason\":\"stop\""),
+            (
+                "/v1/messages",
+                messages,
+                "\"stop_reason\":\"stop_sequence\"",
+            ),
+            ("/v1/responses", responses, "response.completed"),
+        ] {
+            body["stream"] = json!(true);
+            let (status, text) = post_stream(addr, path, &body);
+            assert_eq!(status, 200, "{path}: {text}");
+            assert!(text.contains(end), "{path}: {text}");
+            for fault in [
+                "\"error\":{",
+                "response.failed",
+                "\"finish_reason\":\"tool_calls\"",
+            ] {
+                assert!(!text.contains(fault), "{path}: {fault}: {text}");
+            }
+        }
+    }
+
     /// A function call's round trip: the function tool converts to the chat
     /// path's (`strict` true when absent); the scripted Hermes call comes back
     /// as one `function_call` item, its `call_id` and `fc_` id the response's;

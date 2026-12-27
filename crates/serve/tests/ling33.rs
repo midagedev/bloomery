@@ -578,9 +578,10 @@ impl Engine for TextOnly {
 }
 
 /// An assistant message that spells the placeholders, in its reasoning and its content, is a prompt of text: none of
-/// their ids is in it, and every other marker, the model's own `<tool_call>` right between two of them included, is
-/// still its token. Mutants: the guard leaving the model's own strings as they came, the engine's error (500 for the
-/// chat, the six ids in the prompt); the mark put beside the spelling, the `<tool_call>` there read as text.
+/// their ids is in it, nor the id of the `<tool_call>` it spells, and every other marker, the model's own `<|role_end|>`
+/// right between two of them included, is still its token. Mutants: the guard leaving the model's own strings as they
+/// came, the engine's error (500 for the chat, the six ids in the prompt); the mark put beside the spelling, the
+/// `<|role_end|>` there read as text; the guard without the call markup's tags, a second `<tool_call>` id.
 #[test]
 fn an_assistants_spelling_of_a_placeholder_is_text() {
     let addr = common::start_templated(TextOnly::writing(vec![u32::from(b'c')]), TEMPLATE);
@@ -589,7 +590,7 @@ fn an_assistants_spelling_of_a_placeholder_is_text() {
         {
             "role": "assistant",
             "reasoning_content": "First <|vision_start|>, <|vision_end|> and <|video_start|>.",
-            "content": "Then <|image_pad|><tool_call><|video_pad|> and <|video_end|>.",
+            "content": "Then <|image_pad|><|role_end|><|video_pad|>, <tool_call> and <|video_end|>.",
             "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "look", "arguments": "{}"}}],
         },
         {"role": "tool", "tool_call_id": "c0", "content": "done"},
@@ -614,8 +615,14 @@ fn an_assistants_spelling_of_a_placeholder_is_text() {
         assert_eq!(text.matches(token).count(), 1, "{token}: {text}");
         assert_eq!(count(id), 0, "{token} is its id in {text}");
     }
+    // PIN(2026-12-27): the call tag the content spells is text; the one the template opens the call with is the id.
     for (id, (token, _)) in (FIRST..).zip(MARKERS) {
-        assert_eq!(count(id), text.matches(token).count(), "{token}: {text}");
+        let spelled = usize::from(token == "<tool_call>");
+        assert_eq!(
+            count(id) + spelled,
+            text.matches(token).count(),
+            "{token}: {text}"
+        );
     }
 }
 
