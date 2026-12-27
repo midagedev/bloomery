@@ -161,7 +161,9 @@ pages instead of an expert's room. `BLOOMERY_KV_FLOOR=off` and `BLOOMERY_KV_HOST
 context on the card's own memory; `BLOOMERY_KV_HOST=all` (every plane page on the host) is opt-in. The `plan` line
 prints `kv_floor=` and `kv_host=`. Where the backing is `spill`, you set no cache format and the f16 cache would not stay
 on the card for a whole slot, one `kv spill` line at the load says from about which position of a slot K/V pages go
-to the host (`on_card_positions=`; the prompt and the decode slow down past it), the host bytes at the slot's context,
+to the host (`on_card_positions=`; past it a prompt long enough to pay for it reads them through a card copy,
+`kv stage`, and the decode and shorter prompts read them on the host), the host bytes at the slot's context with that
+copy's bytes counted (`host_bytes_at_ctx=`),
 and whether `--cache-type-k q8_0` would keep the whole slot on the card (`q8_0=fits`) or up to which position
 (`q8_0=spills at N`). The positions are read from the card's free bytes once the load has made its buffers
 (`card_free=`), less what the draft's stores still take as the sequences grow (`draft_grow=`), the margin the K/V room

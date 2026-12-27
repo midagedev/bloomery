@@ -351,7 +351,7 @@ mod tests {
         let y = RungCost::of(Reserve::Draft, 4096, 69_632, 2_842_413_228).expect("a yield");
         let off = Draft38Off::Yield(y);
         let change = "--parallel N sets the slots, --ctx-size N their context and \
-                      --cache-type-k f16|q8_0 the KV cache";
+                      --cache-type-k/-ctk and --cache-type-v/-ctv the KV cache";
         assert_eq!(
             setup38(
                 (false, false, false, false),
@@ -436,7 +436,10 @@ mod tests {
     /// The `kv spill` line is the hint's numbers and a sentence made of them: the card's free
     /// bytes it read and the draft's growth, where f16 stops on the card, the host bytes at the
     /// context, and q8_0 either holding the slot whole or stopping at its own position; the
-    /// sentence names those positions and no other number but the formats' own names.
+    /// sentence names those positions and no other number but the formats' own names. A load with
+    /// the card copy a prompt reads host K/V from says what the card holds beside it.
+    ///
+    /// FAIL-first: a line that leaves the copy out prints the first reading's host bytes.
     #[test]
     fn the_kv_spill_line_says_the_hints_positions() {
         use model::placement::slots::{KvOnCard, KvSpill};
@@ -449,7 +452,10 @@ mod tests {
             },
             q8,
         };
-        let tail = "slow down, because the K/V is read from the host; --cache-type-k q8_0 keeps";
+        let beside = KvOnCard {
+            positions: 141_722,
+            host_bytes: 2_464_038_912,
+        };
         let cost = "on the card, at a small cost in shallow prompt speed and with output that \
                     differs from f16's)";
         let whole = kv_spill38(
@@ -457,6 +463,7 @@ mod tests {
                 positions: 262_144,
                 host_bytes: 0,
             }),
+            Some(&beside),
             (6_028_328_960, 0),
         )
         .line();
@@ -464,9 +471,10 @@ mod tests {
             whole,
             format!(
                 "kv spill cache=f16 slot_ctx=262144 card_free=6028328960 draft_grow=0 \
-                 on_card_positions=167936 host_bytes_at_ctx=1927168000 q8_0=fits (past about \
-                 167936 positions of a slot the prompt and the decode {tail} all 262144 \
-                 positions of a slot {cost}"
+                 on_card_positions=167936 host_bytes_at_ctx=2464038912 q8_0=fits (past about \
+                 167936 positions of a slot K/V pages go to the host: the decode reads them there \
+                 and a long prompt through a card copy, beside which the card holds about 141722 \
+                 positions; --cache-type-k q8_0 keeps all 262144 positions of a slot {cost}"
             )
         );
         let short = kv_spill38(
@@ -474,6 +482,7 @@ mod tests {
                 positions: 229_376,
                 host_bytes: 1_000_000,
             }),
+            None,
             (6_028_328_960, 0),
         )
         .line();
@@ -482,8 +491,9 @@ mod tests {
             format!(
                 "kv spill cache=f16 slot_ctx=262144 card_free=6028328960 draft_grow=0 \
                  on_card_positions=167936 host_bytes_at_ctx=1927168000 q8_0=spills at 229376 \
-                 (past about 167936 positions of a slot the prompt and the decode {tail} \
-                 229376 positions of a slot {cost}"
+                 (past about 167936 positions of a slot K/V pages go to the host: the prompt and \
+                 the decode read them there; --cache-type-k q8_0 keeps 229376 positions of a slot \
+                 {cost}"
             )
         );
         for line in [&whole, &short] {
@@ -496,7 +506,7 @@ mod tests {
             assert!(
                 numbers
                     .iter()
-                    .all(|n| ["167936", "262144", "229376"].contains(n)),
+                    .all(|n| ["167936", "141722", "262144", "229376"].contains(n)),
                 "a number the plan did not give: {numbers:?} in {line}"
             );
         }

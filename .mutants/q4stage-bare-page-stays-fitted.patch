@@ -1,0 +1,14 @@
+# q4stage mutant bare-page-stays-fitted
+# clause: gate-gpu-lib: hw_a_page_whose_new_mapping_fails_is_backed_by_the_next_fit
+# site: crates/gpu/src/room/mod.rs: a page whose new mapping failed still counts as fitted
+--- a/crates/gpu/src/room/mod.rs
++++ b/crates/gpu/src/room/mod.rs
+@@ -448,7 +448,7 @@
+     /// [`Room::back`] and [`Room::borrow`]. A page whose new mapping fails is left with none, and no
+     /// position counts as fitted after it, so the next fit backs the page.
+     fn map_page(&mut self, i: usize, own: Option<Owned>, borrowed: bool) -> Result<(), GpuError> {
+-        let fitted = std::mem::take(&mut self.fitted);
++        let fitted = self.fitted;
+         if let Some(gone) = self.pages[i].take() {
+             if self.promises && !gone.to_come() {
+                 self.promised.add(self.page);

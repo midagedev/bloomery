@@ -445,8 +445,10 @@ impl Room {
         self.map_page(i, Some(theirs), true)
     }
 
-    /// [`Room::back`] and [`Room::borrow`].
+    /// [`Room::back`] and [`Room::borrow`]. A page whose new mapping fails is left with none, and no
+    /// position counts as fitted after it, so the next fit backs the page.
     fn map_page(&mut self, i: usize, own: Option<Owned>, borrowed: bool) -> Result<(), GpuError> {
+        let fitted = std::mem::take(&mut self.fitted);
         if let Some(gone) = self.pages[i].take() {
             if self.promises && !gone.to_come() {
                 self.promised.add(self.page);
@@ -478,6 +480,7 @@ impl Room {
             self.promised.take(self.page);
         }
         self.pages[i] = Some(page);
+        self.fitted = fitted;
         Ok(())
     }
 
@@ -507,6 +510,15 @@ impl Room {
         self.reserve.base() + (i * self.page) as u64
     }
 
+    /// The bytes the card lacks for `bytes` of a deferring room's pages ([`Roomed::defer`]) past those the
+    /// device's card-only rooms may still back: 0 where it has them. What [`Room::new_page`] refuses such
+    /// a page by. The room's context is current on the thread.
+    fn past_promised(&self, bytes: u64) -> Result<u64, GpuError> {
+        let free = crate::current_mem_info()?.0 as u64;
+        let kept = self.promised.bytes();
+        Ok(kept.saturating_add(bytes).saturating_sub(free))
+    }
+
     /// Memory of its own for one page, where the room's backing says
     /// ([`Backing`]), the context bound to the thread. A `Spill` room backs
     /// the page on the host when the card's free bytes under its budget are
@@ -532,9 +544,8 @@ impl Room {
         };
         match self.backing {
             Backing::Card if self.defers => {
-                let free = crate::current_mem_info().map_err(PageError::Failed)?.0;
-                let promised = self.promised.bytes();
-                if (free as u64) < promised.saturating_add(self.page as u64) {
+                let lacks = self.past_promised(self.page as u64);
+                if lacks.map_err(PageError::Failed)? > 0 {
                     return Err(PageError::NoMemory(GpuError::state(
                         WHAT,
                         "card bytes past those the rooms the load cannot go on without may still \
@@ -2094,6 +2105,35 @@ mod tests {
             !matches!(e, GpuError::NoRoom { .. }),
             "the failure stays what it is: {e}"
         );
+    }
+
+    /// A page whose new mapping the driver refuses, here two pages' mapping of one page's memory, is
+    /// backed by the next fit: the positions fitted before it no longer count. Mutant: `map_page` keeping
+    /// them, after which a fit asks for no page and the refused one stays bare.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_page_whose_new_mapping_fails_is_backed_by_the_next_fit() {
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        ctx.bind_to_thread().expect("the context binds");
+        let page = vmm::allocation_granularity(ctx.cu_device()).expect("the granularity");
+        let mut r = page_room(&stream, page, 3, "the tests' refused page");
+        r.fit(3).expect("a fit");
+        stream.synchronize().expect("the pages' zeroing");
+        let own = PhysicalAllocation::new(ctx.cu_device(), page).expect("a page of memory");
+        let room = &mut r.rooms[0];
+        // Out of the device's count, which a page of twice the size would move apart.
+        room.promise(false);
+        room.page = 2 * page;
+        let refused = room.back(0, Some(Owned::Card(Arc::new(own))));
+        room.page = page;
+        refused.expect_err("two pages mapped to one page's memory");
+        assert_eq!(
+            (r.asks(3), r.mapped()),
+            (page, 2 * page),
+            "the bare page is asked for"
+        );
+        r.fit(3).expect("a fit again");
+        assert_eq!((r.asks(3), r.mapped()), (0, 3 * page));
     }
 
     /// A room of `rows` pages, a position a page, over one buffer of u16: what the squeeze tests

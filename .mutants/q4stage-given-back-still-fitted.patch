@@ -1,0 +1,13 @@
+# q4stage mutant given-back-still-fitted
+# clause: gate-gpu-lib: hw_held_a_room_stage_reads_as_its_store_wherever_the_pages_lie
+# site: crates/gpu/src/room/kv_stage.rs: host pages given back still count as fitted, so the next fit backs none
+--- a/crates/gpu/src/room/kv_stage.rs
++++ b/crates/gpu/src/room/kv_stage.rs
+@@ -440,7 +440,6 @@
+         }
+         crate::capsync::ctx_sync(self.stream.context(), "room host to spare")?;
+         self.stream.context().bind_to_thread()?;
+-        self.fitted = 0;
+         give.into_iter().try_for_each(|i| self.back(i, None))
+     }
+ 

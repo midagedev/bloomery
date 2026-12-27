@@ -1,0 +1,14 @@
+# q4stage mutant one-run-copied
+# clause: gate-gpu-lib: hw_held_a_room_stage_reads_as_its_store_wherever_the_pages_lie; gate-gpu-qwen4exp-e2e (kvst): the arms Host and Both
+# site: crates/gpu/src/room/kv_stage.rs: only the first key head of each buffer is copied
+--- a/crates/gpu/src/room/kv_stage.rs
++++ b/crates/gpu/src/room/kv_stage.rs
+@@ -360,7 +360,7 @@
+                 missing: "the stage's pages",
+             });
+         }
+-        for (a, b) in to.runs.iter().zip(&from.runs) {
++        for (a, b) in to.runs.iter().zip(&from.runs).take(1) {
+             let (at, end) = (b.written_from(positions.start), b.span(positions.end).1);
+             from.by_side(at..end, |room, bytes| {
+                 room.copy(

@@ -1,0 +1,14 @@
+# q4stage mutant spill-moves-no-page
+# clause: gate-gpu-qwen4exp-e2e (kvst): the arm Both, by what its second call read (no-room for copied)
+# site: crates/gpu/src/arch/qwen3moe/body38.rs: a sequence that grew into the copy's room never gets the copy
+--- a/crates/gpu/src/arch/qwen3moe/body38.rs
++++ b/crates/gpu/src/arch/qwen3moe/body38.rs
+@@ -4872,7 +4872,7 @@
+         // Every ubatch brings its own copy, so the longest one's reads decide.
+         let reads = rows.min(self.wide.rows) * through.min(geo::TOP_K);
+         if pays_moving((host, short), through, reads)
+-            && (short == 0 || self.planes_to_host(short)?)
++            && short == 0
+             && let Some(stage) = self.kv_stage.as_mut()
+         {
+             stage.open(keep, beside)?;

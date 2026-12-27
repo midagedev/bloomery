@@ -1,0 +1,15 @@
+# q4stage mutant copy-stops-at-a-side
+# clause: gate-gpu-lib: hw_held_a_room_stage_reads_as_its_store_wherever_the_pages_lie; gate-gpu-qwen4exp-e2e (kvst): the arms Both and Beside, where a second key head's rows change sides at position 1,024
+# site: crates/gpu/src/room/kv_stage.rs: the copy of a buffer's rows ends at the first page of the other side
+--- a/crates/gpu/src/room/kv_stage.rs
++++ b/crates/gpu/src/room/kv_stage.rs
+@@ -363,6 +363,9 @@
+         for (a, b) in to.runs.iter().zip(&from.runs) {
+             let (at, end) = (b.written_from(positions.start), b.span(positions.end).1);
+             from.by_side(at..end, |room, bytes| {
++                if bytes.start > at {
++                    return Ok(());
++                }
+                 room.copy(
+                     to.va(0) + (a.at + (bytes.start - b.at)) as u64,
+                     room.va(0) + bytes.start as u64,

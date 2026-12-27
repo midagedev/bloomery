@@ -1,0 +1,14 @@
+# q4stage mutant short-without-the-promised
+# clause: gate-gpu-lib: hw_held_a_room_stage_reads_as_its_store_wherever_the_pages_lie
+# site: crates/gpu/src/room/kv_stage.rs: the bytes the copy lacks leave out what the card's other rooms may still back, under which its pages are refused
+--- a/crates/gpu/src/room/kv_stage.rs
++++ b/crates/gpu/src/room/kv_stage.rs
+@@ -262,7 +262,7 @@
+         let asks = self.rows.asks(usize::MAX) as u64;
+         // The first reading binds the context the second one reads on.
+         let kept = self.lacks(keep, asks.saturating_add(leave))?;
+-        Ok(kept.max(self.room()?.past_promised(asks)?))
++        Ok(kept)
+     }
+ 
+     /// Every page of the stage backed, where the card has them and `leave` bytes more past what `keep`

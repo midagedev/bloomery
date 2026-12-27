@@ -1,0 +1,18 @@
+# q4stage mutant reset-takes-anothers-copy
+# clause: gate-gpu-qwen4exp-e2e (kvst): the arms Host, Both and Beside, by the bytes after slot 0's reset
+# site: crates/gpu/src/arch/qwen3moe/body38.rs: a slot's reset gives back the copy that a parked slot's host rows are read from
+--- a/crates/gpu/src/arch/qwen3moe/body38.rs
++++ b/crates/gpu/src/arch/qwen3moe/body38.rs
+@@ -7664,11 +7664,10 @@
+         }
+         self.note_host_rows(0);
+         match self.kv_stage.as_mut() {
+-            Some(stage) if self.hosting == 0 => {
++            Some(stage) => {
+                 stage.release()?;
+                 self.host_pages_back()?;
+             }
+-            Some(stage) => stage.close(),
+             None => {}
+         }
+         let after = self.rooms_mapped();

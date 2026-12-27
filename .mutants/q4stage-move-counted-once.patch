@@ -1,0 +1,14 @@
+# q4stage mutant move-counted-once
+# clause: gate-gpu-lib: a_copy_that_sends_pages_to_the_host_pays_for_them (needs no card)
+# site: crates/gpu/src/room/kv_stage.rs: the copy of the moved pages is left out of what the move costs
+--- a/crates/gpu/src/room/kv_stage.rs
++++ b/crates/gpu/src/room/kv_stage.rs
+@@ -83,7 +83,7 @@
+ /// launches read `short` in place too, which is not counted: how many follow is not known here.
+ pub(crate) fn pays_moving((host, short): (u64, u64), live: usize, reads: usize) -> bool {
+     let [host, short, live, reads] = [host, short, live as u64, reads as u64].map(u128::from);
+-    host > 0 && reads * host > live * (host + 2 * short)
++    host > 0 && reads * host > live * (host + short)
+ }
+ 
+ /// Whether launches that read `reads` rows of a store, repeats counted, move fewer over the link through

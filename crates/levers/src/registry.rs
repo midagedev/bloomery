@@ -1798,9 +1798,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               append quantizes each row and the flash reads it through the format's \
               algebra, so a q8_0 run's bits are its own, never an f16 run's; every plan the \
               ladder probes counts the format's bytes. The seat's \
-              `--cache-type-k` takes the same two words (llama-server's spelling) and \
-              wins over the lever; `--cache-type-v` does not exist — both planes quantize \
-              together. Unset, every one of these loads takes `f16` \
+              `--cache-type-k` (llama-server's spelling) wins over the lever, and \
+              `--cache-type-v` gives the values a format of their own. Unset, every one of these loads takes `f16` \
               (`bloomery_gpu::kv_format`), whatever the file's container. The Qwen3.8 MTP \
               draft's store takes the same format. The qwen3 seat's `load` \
               line prints `cache=` and `cache_from=`, the Qwen3.8 seat's `setup` line.",

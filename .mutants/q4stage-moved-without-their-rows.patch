@@ -1,0 +1,14 @@
+# q4stage mutant moved-without-their-rows
+# clause: gate-gpu-lib: hw_held_a_room_stage_reads_as_its_store_wherever_the_pages_lie, the arm of moved positions; gate-gpu-qwen4exp-e2e (kvst): the arm Both, by the second call's logits
+# site: crates/gpu/src/room/kv_stage.rs: the planes' pages that go to the host for the copy leave their rows behind
+--- a/crates/gpu/src/room/kv_stage.rs
++++ b/crates/gpu/src/room/kv_stage.rs
+@@ -479,7 +479,7 @@
+             fresh.push((i, map, own, va));
+         }
+         let sent =
+-            (fresh.iter()).try_for_each(|&(i, _, _, va)| self.copy(va, self.va(i), self.page));
++            (fresh.iter().take(0)).try_for_each(|&(i, _, _, va)| self.copy(va, self.va(i), self.page));
+         let waited = self.stream.synchronize();
+         sent?;
+         waited?;

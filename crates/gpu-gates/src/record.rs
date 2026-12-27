@@ -1309,13 +1309,14 @@ pub static TIER_CENSUS: Kind = Kind {
 pub static KV_ROOM: Kind = Kind {
     name: "kv_room",
     head: "kv room",
-    doc: "A slot's room-backed stores (a family that declares rooms prints it) by position on the card when the bytes they hold moved since the slot's last line: the slot, its positions, the bytes its pages with memory of their own hold (the rows its sequence reached, by pages), the bytes of those pages another slot's stores map too (a prefix one took from the other), the host bytes its K/V planes' pages hold where BLOOMERY_KV_HOST backs them off the card (kv_host_bytes; 0 under off, and absent on a line older than the lever), and the bytes the plan counts the stores at.",
+    doc: "A slot's room-backed stores (a family that declares rooms prints it) by position on the card when the bytes they hold moved since the slot's last line: the slot, its positions, the bytes its pages with memory of their own hold (the rows its sequence reached, by pages), the bytes of those pages another slot's stores map too (a prefix one took from the other), the host bytes its K/V planes' pages hold where BLOOMERY_KV_HOST backs them off the card (kv_host_bytes; 0 under off, and absent on a line older than the lever), where the slot's last prompt call read those host bytes from (kv_stage: copied, a card copy brought over once a ubatch and layer; no-room, the host in place, because the card had no room for that copy past its margin and sending K/V pages to the host for it was not possible or would have cost the call more than the copy saves; unused, no layer read them more often than a copy brings them; absent from a seat with no such copy), and the bytes the plan counts the stores at.",
     parts: &[
         key("slot", U64, ""),
         key("positions", U64, ""),
         key("mapped_bytes", U64, "B"),
         key("shared_bytes", U64, "B"),
         opt("kv_host_bytes", U64, "B"),
+        opt("kv_stage", Word, ""),
         key("layout_bytes", U64, "B"),
     ],
 };
@@ -2449,7 +2450,7 @@ pub static SETUP38: Kind = Kind {
 pub static KV_SPILL38: Kind = Kind {
     name: "kv_spill38",
     head: "kv spill",
-    doc: "Printed once at the load, before the expert stream starts, only where the K/V planes are backed `spill` (`BLOOMERY_KV_HOST`, the server's default), the user set no cache format (neither `--cache-type-k` nor `BLOOMERY_QWEN3_KV`) and the default f16 cache does not stay on the card for a whole slot: the cache format (cache, f16), a slot's context (slot_ctx), the card's free bytes the figures are read from (card_free), what the draft's stores may still take of them as the sequences grow (draft_grow, 0 with no draft), the positions of a slot the card holds before a K/V page is backed on the host (on_card_positions), the host bytes the slots' pages hold once every slot reaches its context (host_bytes_at_ctx), and whether `--cache-type-k q8_0` keeps a whole slot on the card (q8_0: fits, or spills at the position it would hold), then in plain words what that means for the prompt and the decode. The positions are read from the card's free bytes with the load's buffers made, less the draft's growth, against the margin the K/V room keeps free and, on a load with no residency machine, the pooled keys' growth to the context the room holds for, at the bytes a position takes in each format past the plan's floor; q8_0 is priced against the same free bytes. A prompt's buffers the first request makes are not in the reading and take a few positions off both figures.",
+    doc: "Printed once at the load, before the expert stream starts, only where the K/V planes are backed `spill` (`BLOOMERY_KV_HOST`, the server's default), the user set no cache format (neither `--cache-type-k` nor `BLOOMERY_QWEN3_KV`) and the default f16 cache does not stay on the card for a whole slot: the cache format (cache, f16), a slot's context (slot_ctx), the card's free bytes the figures are read from (card_free), what the draft's stores may still take of them as the sequences grow (draft_grow, 0 with no draft), the positions of a slot the card holds before a K/V page is backed on the host (on_card_positions), the host bytes the slots' pages hold once every slot reaches its context (host_bytes_at_ctx, those of the card copy the `kv stage` line names counted: the planes give up its bytes of the card), and whether `--cache-type-k q8_0` keeps a whole slot on the card (q8_0: fits, or spills at the position it would hold), then in plain words where the prompt and the decode read those pages and the positions the card holds beside that copy. The positions are read from the card's free bytes with the load's buffers made, less the draft's growth, against the margin the K/V room keeps free and, on a load with no residency machine, the pooled keys' growth to the context the room holds for, at the bytes a position takes in each format past the plan's floor; q8_0 is priced against the same free bytes. A prompt's buffers the first request makes are not in the reading and take a few positions off every figure.",
     parts: &[
         key("cache", Word, ""),
         key("slot_ctx", U64, "positions"),
@@ -2460,6 +2461,19 @@ pub static KV_SPILL38: Kind = Kind {
         key("q8_0", Text, ""),
         lit(" ("),
         pos("hint", Text, ""),
+        lit(")"),
+    ],
+};
+
+/// The card copy a Qwen3.8 load's prompts read host K/V from: its bytes and when it takes them.
+pub static KV_STAGE38: Kind = Kind {
+    name: "kv_stage38",
+    head: "kv stage",
+    doc: "Printed once at the load, only where the K/V planes may lie on the host (`BLOOMERY_KV_HOST` `spill` or `all`) on a card with memory of its own: the card bytes of the copy a prompt reads a selecting layer's K/V from while rows of it lie on the host (layer_bytes, one layer's planes at a slot's context, held by no load before such a prompt), then in plain words when it takes them and what a prompt does without them. The `kv room` record's kv_stage says what each call did.",
+    parts: &[
+        key("layer_bytes", U64, "B"),
+        lit(" ("),
+        pos("policy", Text, ""),
         lit(")"),
     ],
 };
@@ -3818,6 +3832,7 @@ pub static BLOOMERY_SERVE_QWEN38: &[&Kind] = kinds![
         &PAGED_EXPERTS,
         &SETUP38,
         &KV_SPILL38,
+        &KV_STAGE38,
         &LISTENING38
     ],
     groups::bind::CACHE,
@@ -6044,6 +6059,40 @@ mod tests {
                 f.text("hint").unwrap(),
                 "past 167936 positions the prompt slows"
             );
+        }
+    }
+
+    /// The `kv stage` line reads back with its sentence, and a `kv room` line with the word of what
+    /// the slot's last prompt call read host K/V from, or without it from a seat that has none.
+    #[test]
+    fn the_kv_stage_lines_read_back() {
+        let line = Record::new(&KV_STAGE38)
+            .u("layer_bytes", 536_870_912_u64)
+            .w("policy", "taken when a prompt first leaves K/V on the host")
+            .line();
+        assert_eq!(
+            line,
+            "kv stage layer_bytes=536870912 (taken when a prompt first leaves K/V on the host)"
+        );
+        let load = Log::of(&line, BLOOMERY_SERVE_QWEN38)
+            .one(&KV_STAGE38)
+            .unwrap();
+        assert_eq!(load.u64("layer_bytes").unwrap(), 536_870_912);
+        for word in [None, Some("copied"), Some("no-room"), Some("unused")] {
+            let room = Record::new(&KV_ROOM)
+                .u("slot", 0)
+                .u("positions", 245_000)
+                .u("mapped_bytes", 3_791_650_816_u64)
+                .u("shared_bytes", 0)
+                .u("kv_host_bytes", 1_241_513_984);
+            let room = match word {
+                Some(w) => room.w("kv_stage", w),
+                None => room,
+            };
+            let line = room.u("layout_bytes", 5_017_600_000_u64).line();
+            let read = Log::of(&line, BLOOMERY_SERVE_QWEN38).one(&KV_ROOM).unwrap();
+            assert_eq!(read.u64("layout_bytes").unwrap(), 5_017_600_000, "{line}");
+            assert_eq!(read.opt_word("kv_stage").unwrap(), word, "{line}");
         }
     }
 
