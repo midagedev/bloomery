@@ -58,7 +58,7 @@ use super::limits::{BRANCHES_MAX, DEPTH_MAX, ENUM_MAX};
 use super::program::{self, Alt, Constraint, Env, Opener, Part, Style};
 use super::raw::Ends;
 use super::vocab::Vocab;
-use crate::dsml::{ToolFormat, parses_tools};
+use crate::dsml::{self, ToolFormat, parses_tools};
 use crate::engine::Tokenizer;
 use crate::http::MAX_BODY;
 use crate::reasoning::ThinkTags;
@@ -1282,10 +1282,16 @@ fn watch(
         [id] if ask.tok.is_special(id) => Some(id),
         _ => None,
     };
+    // DSML's opener is several tokens, one of them special: it is read where that one wrote its text.
+    let written = match ask.tok.encode(dsml::DSML)[..] {
+        [id] if ask.tok.is_special(id) => dsml::written_opener(text).map(|w| (id, w)),
+        _ => None,
+    };
     Ok(Some(Constraint::waiting_for(
         Opener {
             text,
             special,
+            written,
             prog: Arc::new(prog),
         },
         ask.tok.encode(&format!("{}\n\n", ask.think.close)),

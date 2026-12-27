@@ -75,6 +75,7 @@ use super::limits::{BRANCHES_MAX, OPEN_MAX, PLACES_MAX};
 use super::raw::{Ends, RawTags, Run};
 use super::vocab::Vocab;
 use crate::api::relock;
+use crate::dsml;
 use crate::engine::{Sampler, Tokenizer};
 use crate::sampling;
 
@@ -1743,9 +1744,13 @@ pub(crate) fn log_sum_exp(row: &[f32]) -> f32 {
 /// where that id wrote it, as the format's own scan reads it, and ordinary
 /// ids spelling the same characters stay free text. Without one, the opener
 /// is watched for on the text of the ids taken, ending a piece of them.
+/// `written` is for an opener that holds one special token among ordinary
+/// ones (DSML's): that token's id, and the opener as [`dsml::written`] spells
+/// it, which only that id's own text completes.
 pub(crate) struct Opener {
     pub text: &'static str,
     pub special: Option<u32>,
+    pub written: Option<(u32, &'static str)>,
     pub prog: Arc<Program>,
 }
 
@@ -3441,27 +3446,50 @@ impl Walk {
                 }
                 Ok(())
             }
-            None => self.read(text, &o),
+            None => {
+                let at = o
+                    .written
+                    .filter(|&(mark, _)| mark == id)
+                    .and_then(|_| text.strip_suffix(dsml::DSML))
+                    .map(|before| (before.len(), dsml::DSML.len()));
+                self.read(text, at.as_slice(), &o)
+            }
         }
     }
 
-    /// `text`, just taken in free text, read for the text opener `o`: where
+    /// `text`, just taken in free text, its special tokens' texts at
+    /// `specials`, read for the text opener `o`: where
     /// the free text holds it, the program opens and takes the text after it
     /// in the same piece, which the program must start with — any other is
     /// the named error, never text the call's program did not pick. The tail
     /// keeps only what a later piece could still finish an opener with.
-    fn read(&mut self, text: &str, o: &Opener) -> Result<(), StepError> {
-        self.tail.extend_from_slice(text.as_bytes());
+    fn read(
+        &mut self,
+        text: &str,
+        specials: &[(usize, usize)],
+        o: &Opener,
+    ) -> Result<(), StepError> {
+        let opener = match o.written {
+            Some((_, opener)) => {
+                self.tail
+                    .extend_from_slice(dsml::written(text, specials).as_bytes());
+                opener
+            }
+            None => {
+                self.tail.extend_from_slice(text.as_bytes());
+                o.text
+            }
+        };
         let Some(at) = self
             .tail
-            .windows(o.text.len())
-            .position(|w| w == o.text.as_bytes())
+            .windows(opener.len())
+            .position(|w| w == opener.as_bytes())
         else {
-            let drop = self.tail.len().saturating_sub(o.text.len() - 1);
+            let drop = self.tail.len().saturating_sub(opener.len() - 1);
             self.tail.drain(..drop);
             return Ok(());
         };
-        let rest = String::from_utf8(self.tail.split_off(at + o.text.len()))
+        let rest = String::from_utf8(self.tail.split_off(at + opener.len()))
             .expect("the bytes after an opener's whole characters are whole characters");
         self.open(o);
         if rest.is_empty() {
@@ -3507,7 +3535,7 @@ impl Walk {
             return Ok(());
         };
         if o.special.is_none() {
-            return self.read(text, &o);
+            return self.read(text, specials, &o);
         }
         if specials.last().is_some_and(|&(at, len)| {
             at + len == text.len() && len == o.text.len() && text.get(at..) == Some(o.text)

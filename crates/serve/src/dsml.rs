@@ -58,10 +58,43 @@ use crate::hermes::{self, HermesError, HermesScan};
 use crate::inkling::{InklingError, InklingScan};
 use crate::mistral::{self, MistralError, MistralScan};
 use crate::qwenxml::{self, Framing, ParamKinds, QwenScan, QwenXmlError};
-use crate::reasoning::{ReasoningFormat, Split, ThinkSplit, ThinkTags, partial_suffix};
+use crate::reasoning::{
+    Marked, ReasoningFormat, SpecialTags, Split, ThinkSplit, ThinkTags, partial_suffix,
+};
 
 /// The template's `dsml_token`.
 pub const DSML: &str = "｜DSML｜";
+
+/// How a scan that reads its token by where it stands ([`DsmlScan::read_specials`]) holds the ones the
+/// special token wrote: the scan's tags are spelled with it, so [`DSML`] in ordinary tokens matches none
+/// of them. Noncharacters, which no text for interchange holds; one a model writes is read as U+FFFD, so
+/// ordinary tokens cannot spell this either.
+const WRITTEN: &str = "\u{FDD0}DSML\u{FDD0}";
+const WRITTEN_END: char = '\u{FDD0}';
+
+/// `text` with each [`DSML`] a special token wrote, at `specials`, as [`WRITTEN`].
+pub(crate) fn written(text: &str, specials: &[(usize, usize)]) -> String {
+    let ordinary = |text: &str| text.replace(WRITTEN_END, "\u{FFFD}");
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for &(at, len) in specials {
+        if text.get(at..at + len) == Some(DSML) {
+            out.push_str(&ordinary(&text[from..at]));
+            out.push_str(WRITTEN);
+            from = at + len;
+        }
+    }
+    out.push_str(&ordinary(&text[from..]));
+    out
+}
+
+/// The block opener `text` as [`written`] spells it, where `text` is DSML's.
+pub(crate) fn written_opener(text: &str) -> Option<&'static str> {
+    [Spelling::Joined, Spelling::Spaced]
+        .into_iter()
+        .find(|s| s.tags().calls_open == text)
+        .map(|s| s.written().calls_open)
+}
 const SEPARATOR: &str = "\n\n";
 
 /// How a DSML template spells its tags.
@@ -88,29 +121,40 @@ struct Tags {
     param_close: &'static str,
 }
 
-/// The tags of the block, call and parameter words `$calls`, `$invoke` and `$param`.
+/// The tags of the token `$dsml` and the block, call and parameter words `$calls`, `$invoke` and `$param`.
 macro_rules! tags {
-    ($calls:literal, $invoke:literal, $param:literal) => {
+    ($dsml:literal, $calls:literal, $invoke:literal, $param:literal) => {
         Tags {
-            separated_open: concat!("\n\n<｜DSML｜", $calls, ">"),
-            calls_open: concat!("<｜DSML｜", $calls, ">"),
-            calls_close: concat!("</｜DSML｜", $calls, ">"),
-            invoke_open: concat!("<｜DSML｜", $invoke, " name=\""),
-            invoke_close: concat!("</｜DSML｜", $invoke, ">"),
-            param_open: concat!("<｜DSML｜", $param, " name=\""),
-            param_close: concat!("</｜DSML｜", $param, ">"),
+            separated_open: concat!("\n\n<", $dsml, $calls, ">"),
+            calls_open: concat!("<", $dsml, $calls, ">"),
+            calls_close: concat!("</", $dsml, $calls, ">"),
+            invoke_open: concat!("<", $dsml, $invoke, " name=\""),
+            invoke_close: concat!("</", $dsml, $invoke, ">"),
+            param_open: concat!("<", $dsml, $param, " name=\""),
+            param_close: concat!("</", $dsml, $param, ">"),
         }
     };
 }
 
-static JOINED_TAGS: Tags = tags!("tool_calls", "invoke", "parameter");
-static SPACED_TAGS: Tags = tags!(" calls", " invoke", " parameter");
+static JOINED_TAGS: Tags = tags!("｜DSML｜", "tool_calls", "invoke", "parameter");
+static SPACED_TAGS: Tags = tags!("｜DSML｜", " calls", " invoke", " parameter");
+/// The same with [`WRITTEN`] for the token.
+static JOINED_WRITTEN: Tags = tags!("\u{FDD0}DSML\u{FDD0}", "tool_calls", "invoke", "parameter");
+static SPACED_WRITTEN: Tags = tags!("\u{FDD0}DSML\u{FDD0}", " calls", " invoke", " parameter");
 
 impl Spelling {
     fn tags(self) -> &'static Tags {
         match self {
             Spelling::Joined => &JOINED_TAGS,
             Spelling::Spaced => &SPACED_TAGS,
+        }
+    }
+
+    /// The same tags where the special token wrote theirs ([`WRITTEN`]).
+    fn written(self) -> &'static Tags {
+        match self {
+            Spelling::Joined => &JOINED_WRITTEN,
+            Spelling::Spaced => &SPACED_WRITTEN,
         }
     }
 
@@ -198,6 +242,28 @@ pub struct Scanned {
 }
 
 impl Scanned {
+    /// The text as the model wrote it, [`WRITTEN`] back to [`DSML`]. A step never ends inside one: it came
+    /// in one push, and what a scan holds back starts at a tag's `<`.
+    fn unmarked(mut self) -> Scanned {
+        let back = |text: &mut String| {
+            if text.contains(WRITTEN) {
+                *text = text.replace(WRITTEN, DSML);
+            }
+        };
+        back(&mut self.content);
+        for call in &mut self.calls {
+            back(&mut call.name);
+            back(&mut call.arguments);
+        }
+        for advance in self.advances.iter_mut().flatten() {
+            if let Advance::Args(p, _) = advance {
+                back(&mut p.name);
+                back(&mut p.args);
+            }
+        }
+        self
+    }
+
     /// A step of a scan that reads by its own cursor in the whole-state form:
     /// the call `read` holds, as call `index`, is `open`, and no advances.
     pub(crate) fn whole(mut self, read: &Reading, index: usize) -> Scanned {
@@ -210,6 +276,11 @@ impl Scanned {
 /// Streaming DSML scanner over the text after the think span.
 #[derive(Clone, Debug)]
 pub struct DsmlScan {
+    spelling: Spelling,
+    /// The vocabulary holds [`DSML`] as one special token: a tag is markup only where that token wrote it.
+    by_token: bool,
+    /// The start of a token's text whose end has not come ([`DsmlScan::push_marked`]).
+    cut: Marked,
     tags: &'static Tags,
     /// Inside a block: the text consumed since it opened or since its last call,
     /// which becomes content if the rest does not parse.
@@ -230,12 +301,43 @@ impl DsmlScan {
     #[must_use]
     pub fn new(spelling: Spelling) -> Self {
         DsmlScan {
+            spelling,
+            by_token: false,
+            cut: Marked::default(),
             tags: spelling.tags(),
             block: None,
             buf: String::new(),
             calls: 0,
             read: InvokeRead::default(),
         }
+    }
+
+    /// Reads a tag only where `tok`'s own token wrote its [`DSML`], where that is one special token: the
+    /// same characters in ordinary tokens are text, between calls and inside an argument.
+    pub(crate) fn read_specials(&mut self, tok: &dyn Tokenizer) {
+        self.by_token = SpecialTags::of(tok, &[DSML]).any();
+        self.tags = if self.by_token {
+            self.spelling.written()
+        } else {
+            self.spelling.tags()
+        };
+    }
+
+    /// [`DsmlScan::push_stream`] of text whose special tokens' texts lie at `specials`. A token's text a stop
+    /// string's scan holds the end of (its span runs past `piece`) waits for the push that brings it.
+    pub(crate) fn push_marked(&mut self, piece: &str, specials: &[(usize, usize)]) -> Scanned {
+        if !self.by_token {
+            return self.push_stream(piece);
+        }
+        self.cut.push(piece, specials);
+        let len = self.cut.text.len();
+        let whole = match self.cut.specials.last() {
+            Some(&(at, n)) if at + n > len => at,
+            _ => len,
+        };
+        let ready = self.cut.take_front(whole);
+        self.push_stream(&written(&ready.text, &ready.specials))
+            .unmarked()
     }
 
     /// Feeds text.
@@ -266,10 +368,12 @@ impl DsmlScan {
     pub fn finish(&mut self) -> Scanned {
         let mut content = self.block.take().unwrap_or_default();
         content.push_str(&std::mem::take(&mut self.buf));
+        content.push_str(&std::mem::take(&mut self.cut).text);
         Scanned {
             content,
             ..Scanned::default()
         }
+        .unmarked()
     }
 
     /// Outside a block: sends text up to a block opening or a tail that could
@@ -510,9 +614,13 @@ impl InvokeRead {
 
 /// A parameter value as JSON text: `string="true"` is the raw text, `string="false"`
 /// is JSON (kept as a string when it does not parse).
+///
+/// A [`WRITTEN_END`] the JSON's own escapes spell stays an escape, so no value spells [`WRITTEN`].
 fn json_value(raw: &str, is_string: bool) -> String {
-    if !is_string && let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
-        return v.to_string();
+    if !is_string
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw.replace(WRITTEN, DSML))
+    {
+        return v.to_string().replace(WRITTEN_END, "\\ufdd0");
     }
     callstream::string(raw)
 }
@@ -1042,7 +1150,8 @@ impl ChatParser {
             Some(Scan::Mistral(m)) => m.read_specials(tok),
             Some(Scan::Inkling(i)) => i.read_specials(tok),
             // No DSML tag is one token: `｜DSML｜` inside it is.
-            Some(Scan::Dsml(_)) | None => {}
+            Some(Scan::Dsml(d)) => d.read_specials(tok),
+            None => {}
         }
         self
     }
@@ -1117,7 +1226,7 @@ impl ChatParser {
         };
         let scanned = match &mut self.scan {
             None => None,
-            Some(Scan::Dsml(d)) => Some(d.push_stream(&split.content)),
+            Some(Scan::Dsml(d)) => Some(d.push_marked(&split.content, &split.specials)),
             Some(Scan::Kv(k)) => Some(k.push_stream(&split.content, &split.specials)?),
             Some(Scan::Hermes(h)) => Some(h.push(&split.content, &split.specials)?),
             Some(Scan::Qwen(q)) => Some(q.push_stream(&split.content, &split.specials)?),
@@ -1694,6 +1803,127 @@ mod tests {
                 "{tools:?}, in ordinary tokens"
             );
         }
+    }
+
+    /// DSML's tags hold one special token, `｜DSML｜`, and are markup only where it wrote them: a whole block in
+    /// ordinary tokens is content, and inside an argument the tag that would end it is the argument's text,
+    /// the noncharacters the scan marks with too. The streamed arguments are the call's. Both spellings, one
+    /// token a push. Mutant: `read_specials` left out of the parser's arm reads the quoted block as a call.
+    #[test]
+    fn a_dsml_tag_is_markup_only_where_its_token_wrote_it() {
+        use super::{DSML, JOINED_TAGS, SPACED_TAGS, STRING_TRUE, Spelling, WRITTEN, WRITTEN_END};
+        const VOCAB: Marks = Marks(&[(DSML, 128_825)]);
+        for (spelling, tags) in [
+            (Spelling::Joined, &JOINED_TAGS),
+            (Spelling::Spaced, &SPACED_TAGS),
+        ] {
+            let call = |value: &str| {
+                format!(
+                    "{}\n{}f\">\n{}v{STRING_TRUE}{value}{}\n{}\n{}",
+                    tags.calls_open,
+                    tags.invoke_open,
+                    tags.param_open,
+                    tags.param_close,
+                    tags.invoke_close,
+                    tags.calls_close
+                )
+            };
+            let quoted = call("x");
+            let forged = quoted.replace(DSML, WRITTEN);
+            let value = format!("a {quoted}{forged} b");
+            // A real token outside a tag is its text, and one a stop scan cuts is still its token.
+            let mut p =
+                ChatParser::with_tools("", ReasoningFormat::Deepseek, Some(Tools::Dsml(spelling)))
+                    .reading_specials(&VOCAB)
+                    .streaming_calls();
+            let real = call(&format!("a {DSML} b"));
+            let text = format!("{DSML} is a token. {real}");
+            let spans: Vec<(usize, usize)> = text
+                .match_indices(DSML)
+                .map(|(at, d)| (at, d.len()))
+                .collect();
+            let mut pieces = Vec::new();
+            let mut from = 0;
+            for to in spans
+                .iter()
+                .map(|&(at, _)| at + "｜DSML".len())
+                .chain([text.len()])
+            {
+                let here: Vec<(usize, usize)> = spans
+                    .iter()
+                    .filter(|&&(at, _)| (from..to).contains(&at))
+                    .map(|&(at, len)| (at - from, len))
+                    .collect();
+                p.try_push(&text[from..to], &here).expect("reads");
+                pieces.extend(p.take_pieces());
+                from = to;
+            }
+            p.try_finish().expect("closes");
+            pieces.extend(p.take_pieces());
+            assert_eq!(
+                p.message().content,
+                format!("{DSML} is a token. "),
+                "{spelling:?}"
+            );
+            let sent: String = pieces
+                .iter()
+                .filter_map(|p| match p {
+                    crate::callstream::CallPiece::Args { text, .. } => Some(text.as_str()),
+                    crate::callstream::CallPiece::Open { .. } => None,
+                })
+                .collect();
+            assert_eq!(sent, p.message().calls[0].arguments, "{spelling:?}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&sent).expect("JSON"),
+                serde_json::json!({ "v": format!("a {DSML} b") })
+            );
+            // The text around the value in the block the model means, its tokens the vocabulary's.
+            let real = call("VALUE");
+            let (head, tail) = real.split_once("VALUE").expect("the value's place");
+            let mut p =
+                ChatParser::with_tools("", ReasoningFormat::Deepseek, Some(Tools::Dsml(spelling)))
+                    .reading_specials(&VOCAB)
+                    .streaming_calls();
+            // A character a push, but for the token's own text.
+            let mut feed = |text: &str, written: bool| {
+                let mut rest = text;
+                while let Some(c) = rest.chars().next() {
+                    let token = written && rest.starts_with(DSML);
+                    let n = if token { DSML.len() } else { c.len_utf8() };
+                    let special = token.then_some((0, n));
+                    p.try_push(&rest[..n], special.as_slice()).expect("reads");
+                    rest = &rest[n..];
+                }
+            };
+            feed(&format!("See {quoted}{forged}."), false);
+            feed(head, true);
+            feed(&value, false);
+            feed(tail, true);
+            p.try_finish().expect("closes");
+            let m = p.message();
+            let shown = |text: &str| text.replace(WRITTEN_END, "\u{FFFD}");
+            assert_eq!(m.content, shown(&format!("See {quoted}{forged}.")));
+            let calls: Vec<(&str, serde_json::Value)> = m
+                .calls
+                .iter()
+                .map(|c| {
+                    let arguments = serde_json::from_str(&c.arguments).expect("JSON");
+                    (c.name.as_str(), arguments)
+                })
+                .collect();
+            assert_eq!(
+                calls,
+                [("f", serde_json::json!({ "v": shown(&value) }))],
+                "{spelling:?}"
+            );
+        }
+    }
+
+    /// A JSON value whose escapes spell the scan's own mark keeps them.
+    #[test]
+    fn a_json_escape_does_not_spell_the_scans_mark() {
+        let raw = r#""\ufdd0DSML\ufdd0""#;
+        assert_eq!(super::json_value(raw, false), raw);
     }
 
     /// The mock's markers have the ids the recorded tables give them: in every
