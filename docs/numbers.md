@@ -261,11 +261,27 @@ in both arms, 16,384 prose ids and then the same 256 given ids ([`ds41pp-loan`](
 
   The lengths between 4,096 and 8,192 were not measured.
 
-## Muse Glimmer 1.5: several chats as one pass (main after 0.4.19)
+## Muse Glimmer 1.5: several chats as one pass (0.4.20)
 
 `NVFP4` folder, no draft, `--parallel 8` with 4,096 positions a chat, every chat a prompt of its own sent at the same time, greedy, no prompt cache. The rate is all chats' new
 tokens over the wall from the first request to the last answer, prompts included. 0.4.19 is the shipped archive, which steps its chats in turn; `exact` is main under
 `BLOOMERY_SLOT_ROWS=exact`. On main's default a chat's text can part from the text it gets alone, greedy ones too; under `exact` it is the same text. Main is `0cddd512c`. Runner: [`chats-serve.py`](../tools/ref/chats-serve.py) under the timing lease.
+
+**The shipped 0.4.19 against the shipped 0.4.20**, both archives' own binaries, 2026-12-28, tok/s. RTX 5090 (600 W, driver `615.71.09`): 256 new tokens a chat, mean of 3 rounds
+([`rel0420-chats`](cards/rel0420-chats.card)). DGX Spark (GB10, driver `580.178.04`): 128 new tokens a chat, mean of 2 rounds ([`rel0420-chats-gb10`](cards/rel0420-chats-gb10.card)).
+
+| Machine | Prompt ids | Chats at once | 0.4.19 | 0.4.20 | | 0.4.20, `exact` |
+|---|---:|---:|---:|---:|---:|---:|
+| RTX 5090 | 512 | 1 | 91.8 | 91.9 | 1.00x | 91.8 |
+| RTX 5090 | 512 | 2 | 89.5 | **159.2** | 1.78x | 141.1 |
+| RTX 5090 | 512 | 4 | 89.8 | **268.3** | 2.99x | 214.3 |
+| RTX 5090 | 512 | 8 | 90.3 | **402.3** | 4.46x | 252.9 |
+| RTX 5090 | 2,048 | 4 | 85.3 | **230.3** | 2.70x | 189.9 |
+| DGX Spark | 512 | 1 | 12.7 | 13.5 | 1.06x | |
+| DGX Spark | 512 | 4 | 12.7 | **41.9** | 3.30x | |
+| DGX Spark | 512 | 8 | 12.7 | **65.9** | 5.19x | |
+
+The rounds of 0.4.20's default lie within 2 % of their mean. The sittings before the release, on main:
 
 One RTX 5090 (600 W, driver `615.71.09`), 2026-12-28, 256 new tokens a chat, mean of 3 rounds, tok/s ([`glimchats`](cards/glimchats.card)):
 

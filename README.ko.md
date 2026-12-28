@@ -76,7 +76,7 @@ bloomery-serve --recommend --json
 ## 현황 및 벤치마크 (0.4.20)
 
 **[v0.4.20](https://github.com/midagedev/bloomery/releases/tag/v0.4.20) 주요 변경:**
-- **Muse Glimmer 1.5가 여러 대화를 한꺼번에 처리합니다.** 대화 넷을 동시에 돌리면 합계가 RTX 5090에서 90 tok/s에서 264 tok/s로, DGX Spark에서 12.5 tok/s에서 42 tok/s로 올랐습니다(`--parallel 2` 이상, 드래프트 없이). 함께 도는 대화는 혼자 물었을 때와 문장이 달라질 수 있습니다. 똑같은 답이 필요하면 `BLOOMERY_SLOT_ROWS=exact`를 켜세요.
+- **Muse Glimmer 1.5가 여러 대화를 한꺼번에 처리합니다.** 대화 넷을 동시에 돌리면 합계가 RTX 5090은 90에서 268 tok/s로, DGX Spark는 12.7에서 42 tok/s로 올랐습니다(`--parallel 2` 이상, 드래프트 없이). 함께 도는 대화는 혼자 물었을 때와 문장이 달라질 수 있습니다. 똑같은 답이 필요하면 `BLOOMERY_SLOT_ROWS=exact`를 켜세요.
 - **DGX Spark에서 다른 대화가 덜 멈춥니다.** Muse Glimmer 1.5는 쓰던 자리에 새 대화가 들어올 때마다 0.6~0.7초 멈췄는데, 이제 0.03초 안에 끝납니다.
 
 **[v0.4.19](https://github.com/midagedev/bloomery/releases/tag/v0.4.19)는 DeepSeek 도구 호출의 보안 문제를 고쳤습니다.** 0.4.18 이하에서 DeepSeek을 도구와 함께 쓴다면 업데이트해 주세요.

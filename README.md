@@ -76,7 +76,7 @@ bloomery-serve --recommend --json
 ## Status (0.4.20)
 
 **What's new in [v0.4.20](https://github.com/midagedev/bloomery/releases/tag/v0.4.20):**
-- **Muse Glimmer 1.5 runs several chats as one pass.** Four chats at once make 264 tokens a second in total on an RTX 5090 (90 in 0.4.19) and 42 on a DGX Spark (12.5), with `--parallel 2` or more and no draft. A chat that runs beside others can word its answer differently from the same chat alone; `BLOOMERY_SLOT_ROWS=exact` keeps the text the same.
+- **Muse Glimmer 1.5 runs several chats as one pass.** Four chats at once make 268 tokens a second in total on an RTX 5090 (90 in 0.4.19) and 42 on a DGX Spark (12.7), with `--parallel 2` or more and no draft. A chat that runs beside others can word its answer differently from the same chat alone; `BLOOMERY_SLOT_ROWS=exact` keeps the text the same.
 - **Shorter stops on a DGX Spark.** With Muse Glimmer 1.5, a new chat that took a used slot stopped the other chats for 0.6 to 0.7 s. It now takes under 0.03 s.
 
 **[v0.4.19](https://github.com/midagedev/bloomery/releases/tag/v0.4.19) fixed a security problem in DeepSeek's tool calls.** Please update if you use DeepSeek with tools on 0.4.18 or older.
