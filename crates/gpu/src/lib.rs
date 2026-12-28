@@ -212,7 +212,8 @@ pub type NemotronHModel = GpuModel<arch::nemotron_h::Body>;
 pub type NemotronHMoeModel = GpuModel<arch::nemotron_h_moe::Body>;
 pub use tensor::{
     DeviceTensor, HostFill, PartedBuffer, PinnedStage, Pitched, Q8Act, TensorWindow, Window,
-    WindowMut, copy_row, dtod_2d, fill_u32_async, host_filled, to_host, window, write_u32_async,
+    WindowMut, copy_row, dtod_2d, fill_u32_async, host_filled, host_filled_beside, to_host, window,
+    write_u32_async,
 };
 
 /// Host-side failure: context creation, module loading, device allocation,

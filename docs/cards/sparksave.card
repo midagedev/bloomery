@@ -1,0 +1,16 @@
+# The prompt-cache save of a reused slot on the DGX Spark, Muse Glimmer 1.5 NVFP4, main against the change. Main copies the slot's state off
+# the card into host memory no one has written, and the GB10 faults on each page a copy is the first to write: 100 planes of 1 MiB took
+# 1,257 to 1,311 ms so, 24 to 25 ms with every page written first, 16 ms on huge pages (one probe of 2026-12-28, no lease).
+# Main's saves of 103 to 111 MB took 657 to 733 ms in docs/numbers.md's sitting, one a chat, and stalled the other chats.
+# Four chats of 128 new ids took 14.97 s there; four saves of 0.69 s are 2.8 s of it [derived]: 512 / (14.97 - 2.7) = 41.7 tok/s.
+# Runner: tools/ref/chats-serve.py, 2 arms x 2 rounds of a fresh server, 128 new ids a chat. Wall [derived]: 4..5 min.
+kind: baseline
+question: what does writing the saved state's pages before the copy give several chats on the DGX Spark?
+term: total tok/s @ 4 chats, 512-id prompts, 128 new ids each, prompts included, --parallel 8, 4,096 positions a slot, GB10
+unit: tok/s
+predict: 38..43
+condition: one lease, no other process on the GPU, two rounds, the arms' order turned each round, every slot used once before
+reason: the saves' share of main's wall, and 40.0 tok/s read where the chats found unused slots
+decide-in: the change lands and docs/numbers.md takes the rows
+decide-below: under 38: read the save lines' ms; near 25 means the wall is elsewhere, near 700 means the pages were not written
+decide-above: over 43: read each chat's answer length and prompt_n

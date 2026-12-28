@@ -384,16 +384,14 @@ pub fn host_filled<T: HostFill>(n: usize) -> Vec<T> {
     host
 }
 
-/// [`host_filled`] for a state kept beside a loaded model, hundreds of MB made anew each time while the
+/// [`host_filled`] for a state kept beside a loaded model, where every seat's save copies into: every page is written on
+/// either kind of card, and only the advice differs. Such a state is hundreds of MB made anew each time while the
 /// model's experts and the page cache hold the host's memory. A card across PCIe copies into base pages
 /// here: under the advice the kernel compacts memory for each huge page it has not free, inside the first
 /// write (measured on a 251 GiB host with 4.7 GiB free, saves of 0.66 GB: 0.10 s for the first, 1.6 to
 /// 2.5 s for the next four, 3,343 compaction stalls). An integrated card keeps the advice, its copies walk
 /// the host's page tables.
-pub(crate) fn host_filled_beside<T: HostFill>(
-    stream: &CudaStream,
-    n: usize,
-) -> Result<Vec<T>, GpuError> {
+pub fn host_filled_beside<T: HostFill>(stream: &CudaStream, n: usize) -> Result<Vec<T>, GpuError> {
     if crate::raw_device_integrated(stream.context().cu_device())? {
         return Ok(host_filled(n));
     }

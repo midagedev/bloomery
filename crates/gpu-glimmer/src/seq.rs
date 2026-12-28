@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use bloomery_gpu::attention_h128::{Cache, CacheStorage};
 use bloomery_gpu::checkpoint::saved::{Identity, SeqView};
-use bloomery_gpu::{Gpu, GpuError, GpuModel};
+use bloomery_gpu::{Gpu, GpuError, GpuModel, host_filled_beside};
 use cuda_core::memory::{memcpy_dtoh_async, memcpy_htod_async};
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::arch::glimmer::place::PlanInputs;
@@ -267,7 +267,7 @@ pub fn seq_mark(m: &mut GpuModel<GlimmerBody>) -> Result<(), GpuError> {
             rows,
             window: binding.window(),
             take,
-            storage: alloc_storage(store, kv_heads, take)?,
+            storage: alloc_storage(gpu.stream(), store, kv_heads, take)?,
         });
     }
     let copied = read_layers(gpu.stream(), &body.stores, &mut layers);
@@ -562,7 +562,7 @@ impl GlimmerBody {
             };
             let kv_heads = binding.kv_heads();
             held_store(i, store, kv_heads)?;
-            let storage = alloc_storage(store, kv_heads, take)?;
+            let storage = alloc_storage(gpu.stream(), store, kv_heads, take)?;
             layers.push(SavedLayer {
                 kv_heads,
                 rows,
@@ -657,7 +657,14 @@ fn held_store(layer: usize, store: &Cache, kv_heads: usize) -> Result<(), GpuErr
     }
 }
 
-fn alloc_storage(store: &Cache, kv_heads: usize, take: usize) -> Result<SavedStorage, GpuError> {
+/// Host memory for `take` rows of `store`, every page written ([`host_filled_beside`]): a card that walks the host's page
+/// tables faults on each page a copy is the first to write.
+fn alloc_storage(
+    stream: &CudaStream,
+    store: &Cache,
+    kv_heads: usize,
+    take: usize,
+) -> Result<SavedStorage, GpuError> {
     let rows = kv_heads
         .checked_mul(take)
         .ok_or_else(|| shape("a layer's saved rows overflow usize"))?;
@@ -667,8 +674,8 @@ fn alloc_storage(store: &Cache, kv_heads: usize, take: usize) -> Result<SavedSto
                 .checked_mul(HEAD)
                 .ok_or_else(|| shape("a layer's K or V rows overflow usize"))?;
             Ok(SavedStorage::F16 {
-                k: vec![0u16; n],
-                v: vec![0u16; n],
+                k: host_filled_beside(stream, n)?,
+                v: host_filled_beside(stream, n)?,
             })
         }
         CacheStorage::Quant { fmt, .. } => {
@@ -684,9 +691,9 @@ fn alloc_storage(store: &Cache, kv_heads: usize, take: usize) -> Result<SavedSto
                 .ok_or_else(|| shape("quantized scales host alloc overflow"))?;
             Ok(SavedStorage::Quant {
                 fmt: *fmt,
-                k_codes: vec![0u32; k_len],
-                v_codes: vec![0u32; v_len],
-                scales: vec![0u16; s_len],
+                k_codes: host_filled_beside(stream, k_len)?,
+                v_codes: host_filled_beside(stream, v_len)?,
+                scales: host_filled_beside(stream, s_len)?,
             })
         }
     }
@@ -968,6 +975,10 @@ fn stride_spans_fit(dev_len: usize, host_len: usize, g: StrideCopy) -> Result<()
     Ok(())
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the destinations are `alloc_storage`'s, every page written"
+)]
 fn copy_to_host<T>(
     stream: &CudaStream,
     dev: &DeviceBuffer<T>,

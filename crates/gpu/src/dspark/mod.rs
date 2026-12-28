@@ -266,6 +266,10 @@ pub struct LayersMark {
 }
 
 /// The values of `held`, a buffer a plane, on the host in the pages of `last`. Waits for the card.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the planes are resized, so written, before the copy"
+)]
 pub fn planes_to_host(
     gpu: &Gpu,
     held: &[&DeviceBuffer<u16>],
