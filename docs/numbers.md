@@ -261,6 +261,35 @@ in both arms, 16,384 prose ids and then the same 256 given ids ([`ds41pp-loan`](
 
   The lengths between 4,096 and 8,192 were not measured.
 
+## Muse Glimmer 1.5: several chats as one pass (main after 0.4.19)
+
+`NVFP4` folder, no draft, `--parallel 8` with 4,096 positions a chat, every chat a prompt of its own sent at the same time, greedy, no prompt cache. The rate is all chats' new
+tokens over the wall from the first request to the last answer, prompts included. 0.4.19 is the shipped archive, which steps its chats in turn; `exact` is main under
+`BLOOMERY_SLOT_ROWS=exact`. On main's default a chat's text can part from the text it gets alone, greedy ones too; under `exact` it is the same text. Main is `0cddd512c`. Runner: [`chats-serve.py`](../tools/ref/chats-serve.py) under the timing lease.
+
+One RTX 5090 (600 W, driver `615.71.09`), 2026-12-28, 256 new tokens a chat, mean of 3 rounds, tok/s ([`glimchats`](cards/glimchats.card)):
+
+| Prompt ids | Chats at once | 0.4.19 | Main | | Main, `exact` |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 1 | 91.7 | 91.6 | 1.00x | 91.7 |
+| 512 | 2 | 89.6 | **158.1** | 1.76x | 141.8 |
+| 512 | 4 | 90.1 | **263.8** | 2.93x | 214.9 |
+| 512 | 8 | 90.2 | **395.3** | 4.38x | 252.1 |
+| 2,048 | 4 | 84.8 | **225.9** | 2.66x | 188.8 |
+
+The rounds of main's default lie within 0.5 % of their mean. A sitting before this one, whose servers were warmed by one chat instead of eight, read 273.8 at four chats and 412.8 at
+eight; the card's band for four was 270 to 295.
+
+One DGX Spark (GB10, `sm_121a`, driver `580.178.04`), 2026-12-28, 128 new tokens a chat, mean of 2 rounds, tok/s ([`glimchats-gb10`](cards/glimchats-gb10.card)):
+
+| Prompt ids | Chats at once | 0.4.19 | Main | |
+|---:|---:|---:|---:|---:|
+| 512 | 1 | 12.7 | 12.6 | 0.99x |
+| 512 | 4 | 12.5 | **34.2** | 2.74x |
+| 512 | 8 | 12.7 | **49.1** | 3.87x |
+
+On the Spark a chat that takes a used slot first waits while that slot's state is saved to the prompt cache, and the other chats wait with it: 0.6 to 0.9 s for about 100 MB in
+most saves of both versions, against 0.02 to 0.04 s in the last saves of main's log on the RTX 5090's host. A sitting whose first chats found unused slots read 40.0 at four chats and 56.9 at eight.
 ## Muse Glimmer 1.5: the prompt pass on the tensor cores (main after 0.4.13)
 
 One RTX 5090 (600 W), driver `615.71.09`, 2026-12-23, serving defaults (`ctx=262144`), greedy, one binary, 3 rounds, mean, tok/s. "Before" is `BLOOMERY_PROJ_ACT=q8 BLOOMERY_PASS_ATTN=rows`,
