@@ -210,7 +210,11 @@ mod tests {
             (latent * hp.index_ring() * 2 * hp.indexer.d * 2) as u64
         );
         let pass = 64 * MIB;
-        inputs.slot_reserve = SlotReserve { pass, each: ring };
+        inputs.slot_reserve = SlotReserve {
+            pass,
+            each: ring,
+            ..SlotReserve::default()
+        };
         assert_eq!(of(&inputs, 1), plain, "one sequence");
         for n in [2u64, 4] {
             let (kv, prompt, n_l) = of(&inputs, n as usize);

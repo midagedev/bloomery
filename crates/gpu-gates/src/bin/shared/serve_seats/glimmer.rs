@@ -26,7 +26,12 @@
 //!
 //! - The body holds `N` resident sequences (`--parallel N|auto`, switched by pointer swap in
 //!   [`GlimmerBody`]'s `Slots` impl; `BLOOMERY_DRAFT=dspark` serves one slot as its window is one
-//!   sequence's, while plain and `BLOOMERY_DRAFT=lookup` serve every resident slot).
+//!   sequence's, while plain and `BLOOMERY_DRAFT=lookup` serve every resident slot). A round of
+//!   several busy slots is one pass of their rows ([`bloomery_gpu_glimmer::slots`]), cut at eight,
+//!   on a load that runs it ([`rounds_one_pass`]): the whole trunk on the card, `BLOOMERY_PREFILL`
+//!   unset or `batch`, no draft. Every other load steps a slot after another. The pass's rows take
+//!   the arms a verify's do, whose rounding differs from the step's, so a chat's reply can part from
+//!   the one it gets alone; under `BLOOMERY_SLOT_ROWS=exact` each row is its step's.
 //! - The prompt is the body's pass ([`bloomery_gpu_glimmer::pass`]), under `BLOOMERY_PREFILL` as
 //!   `generate` reads it: unset or `batch`, the bytes of the pass ([`shape_of`]) are the plan's
 //!   prompt reserve ([`bloomery_gpu_glimmer::prefill_inputs_shaped`]), so the context is chosen on a plan
@@ -70,7 +75,9 @@ use bloomery_gpu::dspark::DraftMark;
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::model::{ChainBody, StepMode};
 use bloomery_gpu::{Gpu, GpuError};
-use bloomery_gpu_gates::bind::{Cached, PutBack, Seat, note_line, prefill_closing, put_back};
+use bloomery_gpu_gates::bind::{
+    Cached, PutBack, Seat, SlotStep, note_line, prefill_closing, put_back,
+};
 use bloomery_gpu_gates::generate::{DraftSeat, Place, TierRule};
 use bloomery_gpu_gates::record::{self, Record};
 use bloomery_gpu_gates::side_seat;
@@ -79,8 +86,9 @@ use bloomery_gpu_glimmer::pass::Pass;
 use bloomery_gpu_glimmer::{
     GlimmerBody, GlimmerSeq, HostHead, HostSeq, HostShape, PASS_ROWS, PassShape, PrefillMode,
     VERIFY_ROWS, attach_host, attach_pass_shaped, attach_stream, dense_fallback, pass_shape,
-    prefill_inputs_shaped, prefill_mode, prompt, seq_bytes, seq_mark, seq_prompt_end, seq_resume,
-    seq_resume_prefix, seq_save, set_draft_taps, set_prompt_arms, stream_bytes, unit_rows,
+    prefill_inputs_shaped, prefill_mode, price_slots, prompt, seq_bytes, seq_mark, seq_prompt_end,
+    seq_resume, seq_resume_prefix, seq_save, set_draft_taps, set_prompt_arms, set_slots_exact,
+    stream_bytes, unit_rows,
 };
 use bloomery_levers::{Levers, ResidencyPick};
 use gguf::Split;
@@ -96,6 +104,7 @@ use runtime::Target as _;
 use serve::reasoning::ThinkTags;
 use serve::{CacheNote, Drafted, EngineProps, Saved, ServeError};
 
+use super::rounds;
 use super::served::ServedDraft;
 use super::tiered::{
     self, BuildMachine, Drafting, Fit, Open, PassAttempt, PassPlan, Read, Tiered, Walk,
@@ -135,7 +144,8 @@ const USAGE: &str = "usage: bloomery-serve --model glimmer [-m PATH | --hf <repo
 /// The levers this seat acts on: the draft (`BLOOMERY_DRAFT`, `BLOOMERY_MTP_WIDTH`), the plan's
 /// card budget; how a prompt is fed (`BLOOMERY_PREFILL`) and the rows its attention
 /// projections read (`BLOOMERY_PROJ_ACT`), its attention walks (`BLOOMERY_PASS_ATTN`), the rows of its units
-/// (`BLOOMERY_PASS_ROWS`) and the launches of its dense blocks and joins (`BLOOMERY_PASS_MLP`, `BLOOMERY_PASS_JOIN`); the placed load's page-cache drops
+/// (`BLOOMERY_PASS_ROWS`) and the launches of its dense blocks and joins (`BLOOMERY_PASS_MLP`, `BLOOMERY_PASS_JOIN`);
+/// the rows of a pass of several busy slots (`BLOOMERY_SLOT_ROWS`); the placed load's page-cache drops
 /// (`BLOOMERY_CARD_DONTNEED`); the engine thread's pin ([`pin::engine`]); the host legs' lane
 /// rule, which the common run sets; the start screen and the schema jump. The host set's load
 /// (populate, lock, `BLOOMERY_R8`) is not among them: the model has no host expert set.
@@ -149,6 +159,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::PASS_JOIN,
     bloomery_levers::PASS_MLP,
     bloomery_levers::PASS_ROWS,
+    bloomery_levers::SLOT_ROWS,
     bloomery_levers::CARD_DONTNEED,
     bloomery_levers::PIN_MAIN,
     bloomery_levers::HOST_LANES,
@@ -286,6 +297,16 @@ fn feed_of() -> Result<PrefillMode, GateError> {
     Ok(prefill_mode(&levers)?)
 }
 
+/// Whether this load runs a round of several slots as one pass ([`bloomery_gpu_glimmer::slots`]):
+/// its walk is the prompt pass's, so not under `BLOOMERY_PREFILL=steps`; the host's layers run one
+/// sequence at a time; and a draft's rows are its own slot's window.
+fn rounds_one_pass(flags: &Flags) -> Result<bool, GateError> {
+    let levers = Levers::from_env().map_err(|e| e.to_string())?;
+    Ok(flags.host.layers == 0
+        && prefill_mode(&levers)? == PrefillMode::Batch
+        && Draft::check_levers(&levers)? == Draft::Off)
+}
+
 /// The prompt pass a load of `inputs` serves under the process's levers ([`bloomery_gpu_glimmer::pass_shape`]), read again
 /// where a hook of [`Tiered`] is handed none.
 fn shape_of(inputs: &PlanInputs<<Glimmer as Tiered>::H>) -> Result<PassShape, GateError> {
@@ -368,6 +389,8 @@ struct Glimmer {
     spare: Option<DraftMark>,
     /// A prompt ended and the draft's mark is not taken since.
     draft_due: bool,
+    /// Whether a round of several slots is one pass of the body ([`rounds_one_pass`]).
+    one_pass: bool,
 }
 
 impl Glimmer {
@@ -445,6 +468,7 @@ impl Glimmer {
             levers.pass_attn_tiles(),
             levers.pass_join_fused(),
         )?;
+        set_slots_exact(&mut m, levers.slot_rows_exact())?;
         // Why an unset `BLOOMERY_PASS_MLP` runs `split`, one word for the load line.
         let mlp_why = match levers.pass_mlp() {
             None => dense_fallback(&inputs)?,
@@ -577,6 +601,18 @@ impl Glimmer {
             }
             None => r,
         };
+        let r = if a.slots.get() > 1 && rounds_one_pass(&a.flags)? {
+            r.w(
+                "slot_rows",
+                if levers.slot_rows_exact() {
+                    "exact"
+                } else {
+                    "fast"
+                },
+            )
+        } else {
+            r
+        };
         r.f("load_s", total.as_secs_f64()).eprint();
         record::eprint_load_phases(s.model(), total, opened);
         Ok(Glimmer {
@@ -586,6 +622,7 @@ impl Glimmer {
             draft_mark: None,
             spare: None,
             draft_due: false,
+            one_pass: a.pass.together(a.slots.get()),
         })
     }
 }
@@ -648,6 +685,26 @@ impl Seat for Glimmer {
         let next = self.s.model_mut().step(&[last])?;
         self.draft.stepped(&mut self.s, last, next)?;
         Ok(next)
+    }
+
+    /// One round of several slots' steps ([`rounds::step_round`]): the busy rows as one pass of the
+    /// body ([`rounds::step_rows_one_pass`]) where the load runs it, each slot's marks taken first
+    /// as before its step; else a select and a step a row.
+    fn step_slots(&mut self, rows: &mut [SlotStep]) -> Result<(), String> {
+        let one_pass = self.one_pass;
+        rounds::step_round(
+            self,
+            one_pass,
+            rows,
+            |g, rows| {
+                for row in rows.iter() {
+                    g.select(row.slot)?;
+                    g.before(1)?;
+                }
+                rounds::step_rows_one_pass(&mut g.s, rows)
+            },
+            |_| Ok(()),
+        )
     }
 
     fn pass(&mut self, last: u32, out: &mut Vec<u32>) -> Result<Drafted, GateError> {
@@ -889,10 +946,14 @@ impl Tiered for Glimmer {
     const FAMILY: &'static str = "glimmer";
     const SERVES: &'static str = "muse-glimmer";
 
-    /// The body holds `N` resident sequences (`--parallel N|auto`), stepped one slot at a time
-    /// (`ONE_PASS = false`, `pass=turns` above 1).
+    /// The body holds `N` resident sequences (`--parallel N|auto`).
     const RESIDENT: bool = true;
-    const ONE_PASS: bool = false;
+
+    /// `pass=one` above one slot where the load runs a round so ([`rounds_one_pass`]), else
+    /// `pass=turns`.
+    fn one_pass(flags: &Flags) -> Result<bool, GateError> {
+        rounds_one_pass(flags)
+    }
 
     /// The seat serves the lookup and DFlash2 drafts ([`ServedDraft`]).
     const DRAFTS: bool = true;
@@ -1031,12 +1092,18 @@ impl Tiered for Glimmer {
         Ok(())
     }
 
+    /// [`Tiered::configure`]'s price, with the host layers' card side beside the pass's bytes, the
+    /// pass of several slots where the load runs one ([`price_slots`], which a plan of one slot does
+    /// not count), and the full-attention layers' K/V formats.
     fn configure_flags(
         inputs: &mut PlanInputs<Self::H>,
         flags: &Self::Flags,
         group: usize,
     ) -> Result<(), GateError> {
         Self::configure(inputs, group)?;
+        if rounds_one_pass(flags)? {
+            price_slots(inputs)?;
+        }
         if feed_of()? == PrefillMode::Batch {
             let reserve = inputs.prompt_reserve + flags.host.stream;
             *inputs = inputs.clone().with_prompt_reserve(reserve);

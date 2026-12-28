@@ -116,7 +116,30 @@
 //!   by arm as `arm_sites_<set>` reads them, with no quad launch on any walk (the quad entry is NVFP4's, the cut's sites are
 //!   Q4_K). The cut's `result_output` is the four-layer head's: no frozen set holds it.
 //! - `refusals`: an id past the vocabulary refused by name before any unit or step, an empty prompt, and the model steps after them.
-//! - `finite_and_fault_clean`: every row read (taps and logits, both models) is finite and the fault words clean.
+//! - `slots_together_<load>_<arm>`: the next rows of several resident sequences as one pass (`GpuModel::step_slots`,
+//!   `bloomery_gpu_glimmer::slots`), [`ROUNDS`] rounds of [`TOGETHER`]'s passes: two, four and eight slots, slot 0 first and not
+//!   first, and two slots of several rows each. The sequences are of different lengths ([`SLOT_PROMPTS`]), one of them past the
+//!   window ring's physical rows. Every row's logits against the same sequence stepped alone after the same prompt, every id the
+//!   argmax of its own row, and each slot's plain step after the passes against its next step alone. The loads are the folder's
+//!   cut with f16 keys and values and the GGUF cut with the full-attention layer's in [`SLOTS_KV`]. The arm `exact`
+//!   (`set_slots_exact` on, `BLOOMERY_SLOT_ROWS=exact`) is held to [`WALK_BAND`]; `served` (off, under the unset levers) to
+//!   [`SERVED_BAND`], the attention's W4A16 launches counted on both loads.
+//! - `slots_subset_<load>_<arm>`: passes of three slots and two without slot 0 ([`SUBSET`]), their rows as above; the next step of
+//!   every slot outside them is its next step alone bit for bit.
+//! - `slots_one_row_<load>_<arm>`: passes of one row ([`SINGLE`]): each row the step's bit for bit.
+//! - `slots_beside_any_<load>_<arm>`: a slot's rows in a pass of two ([`BESIDE`]) are bit for bit the same beside another
+//!   sequence at another position: on the arm `served`, whose band is wide, what a neighbour's row or words would move.
+//! - `slots_graphs_held_<load>_<arm>`: captured passes of every pair of slots ([`PAIRS`]), then of the first again, whose capture
+//!   is gone: every row as above, no more graphs held than `SlotRows::HELD_PASSES`, and the 8-slot pass's nodes within what the
+//!   plan counts (`pass_graphs`) on the default arms.
+//! - `slots_graph_is_eager_<load>_<arm>`: `slots_together`'s passes captured and replayed, every row the eager pass's bit for bit;
+//!   a slot more adds [`SEQ_LAUNCHES`] launches a layer to a captured pass and nothing else. The launches of a step are printed.
+//! - `slots_refused_<load>`: refused by name, with every sequence's next step then its next step alone bit for bit: an id past the
+//!   vocabulary, armed taps, armed draft taps, a sequence that stands elsewhere, the second range of a pass whose first is sound,
+//!   and rows past the context; and before the load made its prompt pass, a pass of two slots.
+//! - `slots_host_refused`: a load whose first layer the host runs refuses a pass of several slots by name.
+//! - `finite_and_fault_clean`: every row read (taps and logits, both models) is finite and the fault words clean; the slot clauses
+//!   read their own loads' fault words.
 //!
 //! Fixture-only here (`tools/ref/fixture-only.sh`): the sets are the cuts'.
 //!
@@ -189,18 +212,20 @@ mod gate {
     use crate::gate_card;
     use bloomery_gpu::folder::{Folder, Model};
     use bloomery_gpu::gemm::BlockOrder;
-    use bloomery_gpu::model::StepMode;
+    use bloomery_gpu::model::{SlotRange, SlotRows, StepMode};
     use bloomery_gpu_gates::{GateError, RefManifest, data_dir, ref_tensor_logical_in, verdict};
     use bloomery_gpu_glimmer::{
-        DenseArm, GlimmerBody, GlimmerModel, PASS_ROWS, PASS_ROWS_MAX, PassShape, Tap, TapKind,
-        VERIFY_ROWS, attach_pass_shaped, attention_narrow_held, attention_take_arm_sites,
-        draft_tap_width, pass_take_arm_sites, pass_take_ffn_fused, pass_take_ffn_w4a16,
-        pass_take_joins, prefill_inputs_shaped, prompt, prompt_steps, prompt_tapped, rows_wide,
-        set_attention_fp4, set_attention_narrow, set_attention_tiles, set_draft_taps,
-        set_pass_dense, set_pass_join, set_prompt_arms, set_rows_exact, set_taps, take_taps,
+        DenseArm, GlimmerBody, GlimmerModel, HostHead, PASS_ROWS, PASS_ROWS_MAX, PassShape, Tap,
+        TapKind, VERIFY_ROWS, attach_host, attach_pass_shaped, attention_narrow_held,
+        attention_take_arm_sites, draft_tap_width, pass_graphs, pass_take_arm_sites,
+        pass_take_ffn_fused, pass_take_ffn_w4a16, pass_take_joins, prefill_inputs_shaped,
+        price_slots, prompt, prompt_steps, prompt_tapped, rows_wide, set_attention_fp4,
+        set_attention_narrow, set_attention_tiles, set_draft_taps, set_pass_dense, set_pass_join,
+        set_prompt_arms, set_rows_exact, set_slots_exact, set_taps, take_taps,
     };
     use gguf::Split;
     use model::arch::glimmer::place::{PlanInputs, plan_inputs};
+    use model::arch::kv_quant::{KvPair, KvSideFmt};
     use model::arch::models::Residual;
     use model::placement::PlanLevers;
     use model::placement::workstation::{self, HostRead, PLAN_ROOM};
@@ -208,6 +233,7 @@ mod gate {
     use refset::arch::glimmer::{self as lcpp_sets, LCPP};
     use refset::arch::prompt_tables;
     use std::collections::BTreeMap;
+    use std::num::NonZeroUsize;
     use std::path::{Path, PathBuf};
 
     pub const NAME: &str = "gate_glimmer_body";
@@ -1897,6 +1923,545 @@ mod gate {
         );
     }
 
+    /// The resident sequences of the slot clauses: a pass's most.
+    const SLOTS: usize = <GlimmerBody as SlotRows>::MAX_ROWS;
+
+    /// Each slot's prompt: slot 1's has wrapped the window ring's rows ([`WRAP_IDS`]), slot 3's is past the window, and no two are
+    /// of one length.
+    const SLOT_PROMPTS: [usize; SLOTS] = [700, WRAP_IDS, 3, 2_100, 57, 1, 130, 513];
+
+    /// The ids each slot is fed after its prompt: past what [`ROUNDS`] rounds of [`TOGETHER`] feed the busiest slot.
+    const SLOT_FED: usize = 16;
+
+    /// The slots of a pass and the rows each brings, in the pass's order.
+    type SlotPass = &'static [(usize, usize)];
+
+    /// A round of the `slots_together` clauses.
+    const TOGETHER: [SlotPass; 4] = [
+        &[(0, 1), (1, 1)],
+        &[(2, 1), (0, 1), (3, 1), (1, 1)],
+        &[
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+            (7, 1),
+        ],
+        &[(4, 3), (1, 2)],
+    ];
+    const ROUNDS: usize = 3;
+
+    /// Two passes of slot 0 beside another slot, and two of slot 1 in the second row, which differ in the neighbour alone.
+    const BESIDE: [(SlotPass, SlotPass, usize); 2] = [
+        (&[(0, 1), (1, 1)], &[(0, 1), (2, 1)], 0),
+        (&[(0, 1), (1, 1)], &[(3, 1), (1, 1)], 1),
+    ];
+
+    /// Every pair of the [`SLOTS`] slots: more passes than a load holds captured.
+    const PAIRS: [[(usize, usize); 2]; SLOTS * (SLOTS - 1) / 2] = {
+        let mut pairs = [[(0, 1); 2]; SLOTS * (SLOTS - 1) / 2];
+        let (mut i, mut a) = (0, 0);
+        while a < SLOTS {
+            let mut b = a + 1;
+            while b < SLOTS {
+                pairs[i] = [(a, 1), (b, 1)];
+                i += 1;
+                b += 1;
+            }
+            a += 1;
+        }
+        pairs
+    };
+
+    /// Passes that leave slot 0 and others out.
+    const SUBSET: [SlotPass; 2] = [&[(3, 1), (1, 1), (6, 1)], &[(6, 1), (3, 1)]];
+
+    /// Passes of one row.
+    const SINGLE: [SlotPass; 3] = [&[(5, 1)], &[(0, 1)], &[(5, 1)]];
+
+    /// The launches a slot adds to each layer of a pass: its append, its attention's segments and their merge.
+    const SEQ_LAUNCHES: usize = 3;
+
+    /// The full-attention layer's keys and values on the GGUF cut's slot load.
+    const SLOTS_KV: KvPair = KvPair {
+        k: KvSideFmt::Hq4,
+        v: KvSideFmt::Hq4,
+    };
+
+    /// A slot's prompt and the ids fed after it.
+    type SlotSeq = (Vec<u32>, Vec<u32>);
+
+    /// Each slot's sequence, cut from `ids` at a start of its own.
+    fn slot_seqs(ids: &[u32]) -> Vec<SlotSeq> {
+        SLOT_PROMPTS
+            .iter()
+            .enumerate()
+            .map(|(s, &n)| {
+                let at = |i: usize| ids[(s * 211 + i) % ids.len()];
+                (
+                    (0..n).map(at).collect(),
+                    (n..n + SLOT_FED).map(at).collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// `file` on the gate's card with [`SLOTS`] resident sequences of [`CTX`] positions and their pass priced, the
+    /// full-attention layers' keys and values as `kv`, behind `host`'s layers where there are any; no prompt pass yet.
+    fn load_slots(
+        mut inputs: PlanInputs,
+        file: impl Into<Model>,
+        kv: KvPair,
+        host: Option<HostHead>,
+    ) -> Result<(GlimmerModel, PlanInputs), GateError> {
+        let levers = bloomery_levers::at_main(&[])?;
+        gate_card::init()?;
+        let mut machine = gate_card::plan_gate(inputs.model.layers);
+        workstation::token_on_stage(&mut machine);
+        let place = PlanLevers::from_levers(&levers)?;
+        price_slots(&mut inputs)?;
+        if !kv.is_f16() {
+            inputs = inputs.with_full_kv(kv)?;
+        }
+        let slots = NonZeroUsize::new(SLOTS).ok_or("a load of no slot")?;
+        let plan = inputs.plan_with_slots(&machine, CTX as u64, &place, slots)?;
+        let mut m = GlimmerBody::open_placed_slots(file, &plan, &inputs, 0, levers.host(), slots)?;
+        if let Some(host) = host {
+            attach_host(&mut m, host)?;
+        }
+        m.add_slots(SLOTS)?;
+        Ok((m, inputs))
+    }
+
+    /// Every slot reset and fed its prompt.
+    fn slots_prompted(m: &mut GlimmerModel, seqs: &[SlotSeq]) -> Result<(), GateError> {
+        for (s, (ids, _)) in seqs.iter().enumerate() {
+            m.select_slot(s)?;
+            m.reset()?;
+            prompt(m, ids)?;
+        }
+        Ok(())
+    }
+
+    /// Each slot's logits row after each id fed to it, its sequence stepped alone after its prompt.
+    fn slots_alone(
+        m: &mut GlimmerModel,
+        health: &mut Health,
+        seqs: &[SlotSeq],
+        vocab: usize,
+    ) -> Result<Vec<Vec<Vec<f32>>>, GateError> {
+        slots_prompted(m, seqs)?;
+        let mut all = Vec::with_capacity(seqs.len());
+        for (s, (_, fed)) in seqs.iter().enumerate() {
+            m.select_slot(s)?;
+            let mut rows = Vec::with_capacity(fed.len());
+            for &id in fed {
+                m.step(&[id])?;
+                rows.push(read_row(m, health, vocab, "a slot's row alone")?);
+            }
+            all.push(rows);
+        }
+        Ok(all)
+    }
+
+    /// What passes of several slots left, against each slot alone.
+    #[derive(Default)]
+    struct Together {
+        /// Every pass's rows, in order.
+        rows: Vec<Vec<f32>>,
+        /// The worst row's distance and the rows bit for bit.
+        worst: f64,
+        same: usize,
+        /// The ids that are not the argmax of their own row.
+        ids_off: usize,
+        /// The plain step after the passes of each slot they ran: the worst distance.
+        after: f64,
+        /// The same step of each slot they left out: how many, and how many bit for bit.
+        idle: (usize, usize),
+        /// The attention projections the passes ran on the W4A16 arm.
+        w4a16: u64,
+    }
+
+    /// Every slot prompted, then `passes`, then a plain step a slot.
+    fn slots_together(
+        m: &mut GlimmerModel,
+        health: &mut Health,
+        (seqs, alone): (&[SlotSeq], &[Vec<Vec<f32>>]),
+        passes: impl IntoIterator<Item = SlotPass>,
+        vocab: usize,
+    ) -> Result<Together, GateError> {
+        slots_prompted(m, seqs)?;
+        // The prompts' own short units leave the count.
+        pass_take_arm_sites(m)?;
+        let mut out = Together::default();
+        let mut fed = [0usize; SLOTS];
+        for pass in passes {
+            let rows: Vec<(usize, &[u32])> = pass
+                .iter()
+                .map(|&(s, n)| (s, &seqs[s].1[fed[s]..fed[s] + n]))
+                .collect();
+            let ids = m.step_slots(&rows)?.ids;
+            let got = m.slots_logits()?;
+            let want: Vec<&Vec<f32>> = pass
+                .iter()
+                .flat_map(|&(s, n)| &alone[s][fed[s]..fed[s] + n])
+                .collect();
+            if got.len() != want.len() || ids.len() != want.len() {
+                return Err(format!(
+                    "a pass of {} rows answered {} rows and {} ids",
+                    want.len(),
+                    got.len(),
+                    ids.len()
+                )
+                .into());
+            }
+            for ((got, want), &id) in got.iter().zip(want).zip(&ids) {
+                health.note(|| format!("a row of the pass {pass:?}"), got);
+                out.worst = out.worst.max(rel(got, want));
+                out.same += usize::from(same_bits(got, want));
+                out.ids_off += usize::from(argmax(got) != id as usize);
+            }
+            out.rows.extend(got);
+            for &(s, n) in pass {
+                fed[s] += n;
+            }
+        }
+        out.w4a16 = pass_take_arm_sites(m)?.w4a16;
+        for (s, &at) in fed.iter().enumerate() {
+            m.select_slot(s)?;
+            m.step(&[seqs[s].1[at]])?;
+            let got = read_row(m, health, vocab, "a slot's step after the passes")?;
+            let want = &alone[s][at];
+            if at == 0 {
+                out.idle.0 += 1;
+                out.idle.1 += usize::from(same_bits(&got, want));
+            } else {
+                out.after = out.after.max(rel(&got, want));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The slot clauses of one load under one arm, `name` the two: the rows within `band` of each slot alone, `w4a16` the
+    /// attention projections a pass runs on the W4A16 arm.
+    fn slots_arm(
+        ok: &mut bool,
+        (m, health): (&mut GlimmerModel, &mut Health),
+        name: &str,
+        seqs: &[SlotSeq],
+        (band, w4a16): (f64, u64),
+        (vocab, layers): (usize, usize),
+    ) -> Result<(), GateError> {
+        m.set_mode(StepMode::Eager);
+        let alone = slots_alone(m, health, seqs, vocab)?;
+        let case = (seqs, alone.as_slice());
+        let rounds = || (0..ROUNDS).flat_map(|_| TOGETHER);
+        let eager = slots_together(m, health, case, rounds(), vocab)?;
+        let want_w4a16 = w4a16 * (ROUNDS * TOGETHER.len()) as u64;
+        check(
+            ok,
+            &format!("slots_together_{name}"),
+            &format!(
+                "{} rows of {} passes, {} bit for bit, worst {:.3e}, the slots' next steps worst {:.3e} (band {band:.1e}); ids off \
+                 their row's argmax {}; W4A16 projections {}/{want_w4a16}",
+                eager.rows.len(),
+                ROUNDS * TOGETHER.len(),
+                eager.same,
+                eager.worst,
+                eager.after,
+                eager.ids_off,
+                eager.w4a16
+            ),
+            !eager.rows.is_empty()
+                && eager.worst < band
+                && eager.after < band
+                && eager.ids_off == 0
+                && eager.w4a16 == want_w4a16,
+        );
+        let subset = slots_together(m, health, case, SUBSET, vocab)?;
+        check(
+            ok,
+            &format!("slots_subset_{name}"),
+            &format!(
+                "{} rows, worst {:.3e}, their next steps worst {:.3e} (band {band:.1e}); {}/{} slots left out step bit for bit as \
+                 alone",
+                subset.rows.len(),
+                subset.worst,
+                subset.after,
+                subset.idle.1,
+                subset.idle.0
+            ),
+            subset.worst < band
+                && subset.after < band
+                && subset.ids_off == 0
+                && subset.idle.0 > 0
+                && subset.idle.1 == subset.idle.0,
+        );
+        let single = slots_together(m, health, case, SINGLE, vocab)?;
+        check(
+            ok,
+            &format!("slots_one_row_{name}"),
+            &format!(
+                "{}/{} rows of one-row passes the step's bit for bit, worst {:.3e}, their next steps worst {:.3e}",
+                single.same,
+                single.rows.len(),
+                single.worst,
+                single.after
+            ),
+            single.rows.len() == SINGLE.len()
+                && single.same == single.rows.len()
+                && single.after == 0.0
+                && single.idle.0 == single.idle.1,
+        );
+        let mut beside = (0usize, 0usize);
+        for (one, other, row) in BESIDE {
+            let [a, b] = [one, other].map(|pass| {
+                slots_together(m, health, case, std::iter::repeat_n(pass, ROUNDS), vocab)
+            });
+            let (a, b) = (a?.rows, b?.rows);
+            for round in 0..ROUNDS {
+                let at = 2 * round + row;
+                beside.0 += usize::from(same_bits(&a[at], &b[at]));
+                beside.1 += 1;
+            }
+        }
+        check(
+            ok,
+            &format!("slots_beside_any_{name}"),
+            &format!(
+                "{}/{} rows bit for bit the same beside another slot",
+                beside.0, beside.1
+            ),
+            beside.0 == beside.1 && beside.1 == BESIDE.len() * ROUNDS,
+        );
+        m.set_mode(StepMode::Graph);
+        let graph = slots_together(m, health, case, rounds(), vocab)?;
+        let same = graph
+            .rows
+            .iter()
+            .zip(&eager.rows)
+            .filter(|(a, b)| same_bits(a, b))
+            .count();
+        let mut launches = [0usize; 3];
+        for (n, pass) in launches.iter_mut().zip(TOGETHER) {
+            let nodes = m.slots_graph_nodes(pass)?;
+            *n = nodes.iter().filter(|n| n.kernel.is_some()).count();
+        }
+        let step = m
+            .step_graph_nodes()?
+            .iter()
+            .filter(|n| n.kernel.is_some())
+            .count();
+        let [two, four, eight] = launches;
+        let a_slot = SEQ_LAUNCHES * layers;
+        check(
+            ok,
+            &format!("slots_graph_is_eager_{name}"),
+            &format!(
+                "{same}/{} rows bit for bit the eager passes'; launches at 2, 4 and 8 slots {two}, {four} and {eight} ({a_slot} a \
+                 slot), a step's {step}",
+                eager.rows.len()
+            ),
+            same == eager.rows.len()
+                && graph.rows.len() == eager.rows.len()
+                && two > 2 * a_slot
+                && four == two + 2 * a_slot
+                && eight == two + 6 * a_slot,
+        );
+        let nodes = m.slots_graph_nodes(TOGETHER[2])?.len();
+        let bound = pass_graphs(layers).most_nodes(NonZeroUsize::new(SLOTS).ok_or("no slot")?);
+        // Every pair, then the first again, whose capture the later ones dropped.
+        let pairs = PAIRS
+            .iter()
+            .chain(&PAIRS[..1])
+            .map(|p| -> SlotPass { p.as_slice() });
+        let held = slots_together(m, health, case, pairs, vocab)?;
+        let graphs = m.slot_graphs_held();
+        let most = <GlimmerBody as SlotRows>::HELD_PASSES.map_or(usize::MAX, NonZeroUsize::get);
+        check(
+            ok,
+            &format!("slots_graphs_held_{name}"),
+            &format!(
+                "{graphs} graphs held after {} sets of slots (at most {most}); {} rows, worst {:.3e}, their next steps worst {:.3e} \
+                 (band {band:.1e}); {nodes} nodes at 8 slots, the plan's {bound} on the default arms",
+                PAIRS.len(),
+                held.rows.len(),
+                held.worst,
+                held.after
+            ),
+            most < PAIRS.len()
+                && graphs == most
+                && held.rows.len() == 2 * (PAIRS.len() + 1)
+                && held.worst < band
+                && held.after < band
+                && held.ids_off == 0
+                && (w4a16 == 0 || nodes as u64 <= bound),
+        );
+        m.set_mode(StepMode::Eager);
+        Ok(())
+    }
+
+    /// `slots_refused_<load>`: each refusal names its reason, and leaves every sequence where it stood. `bare` is the refusal of
+    /// a pass before the load made its prompt pass.
+    fn slots_refused(
+        ok: &mut bool,
+        (m, health): (&mut GlimmerModel, &mut Health),
+        name: &str,
+        seqs: &[SlotSeq],
+        bare: Option<String>,
+        vocab: usize,
+    ) -> Result<(), GateError> {
+        let alone = slots_alone(m, health, seqs, vocab)?;
+        slots_prompted(m, seqs)?;
+        let pair: [(usize, &[u32]); 2] = [(2, &[1]), (0, &[1])];
+        let mut said = vec![("no prompt pass", bare, "prompt pass")];
+        let past = [u32::try_from(vocab)?];
+        let id = m.step_slots(&[(1, &[1]), (2, &past)]).err();
+        said.push(("id", id.map(|e| e.to_string()), "past vocabulary"));
+        set_taps(m, true, (&[0], 0))?;
+        let taps = m.step_slots(&pair).err();
+        said.push(("taps", taps.map(|e| e.to_string()), "armed taps"));
+        set_taps(m, false, (&[], 0))?;
+        set_draft_taps(m, &[1])?;
+        let taps = m.step_slots(&pair).err();
+        said.push(("draft taps", taps.map(|e| e.to_string()), "armed taps"));
+        set_draft_taps(m, &[])?;
+        // The model's own rules keep these from the body: a slot's rows start where it stands and end in the context.
+        m.select_slot(0)?;
+        let at = m.pos();
+        let end = u32::try_from(CTX)?;
+        let row = |rows, pos0| SlotRange {
+            slot: 0,
+            rows,
+            pos0,
+        };
+        let (gpu, _, body) = m.body_parts(NAME)?;
+        for (what, rows, named) in [
+            ("elsewhere", vec![row(0..2, at + 1)], "stand at"),
+            (
+                "second range",
+                vec![row(0..1, at), row(1..2, at + 1)],
+                "stand at",
+            ),
+            ("context", vec![row(0..2, end - 1)], "past the"),
+        ] {
+            let e = body.plan_slots(gpu.stream(), &mut [], &rows, &[1, 1]).err();
+            said.push((what, e.map(|e| e.to_string()), named));
+        }
+        let unnamed: Vec<String> = said
+            .iter()
+            .filter(|(_, e, named)| !e.as_deref().is_some_and(|e| e.contains(named)))
+            .map(|(what, e, _)| format!("{what}: {}", e.as_deref().unwrap_or("not refused")))
+            .collect();
+        let mut same = 0usize;
+        for (s, (_, fed)) in seqs.iter().enumerate() {
+            m.select_slot(s)?;
+            m.step(&fed[..1])?;
+            let got = read_row(m, health, vocab, "a slot's step after the refusals")?;
+            same += usize::from(same_bits(&got, &alone[s][0]));
+        }
+        check(
+            ok,
+            &format!("slots_refused_{name}"),
+            &format!(
+                "{}/{} refused by name{}{}; {same}/{SLOTS} slots step bit for bit as alone after them",
+                said.len() - unnamed.len(),
+                said.len(),
+                if unnamed.is_empty() { "" } else { ", not: " },
+                unnamed.join("; ")
+            ),
+            unnamed.is_empty() && same == SLOTS,
+        );
+        Ok(())
+    }
+
+    /// The clauses of a pass of several slots, on loads of their own: the folder's cut, then the GGUF cut with its
+    /// full-attention layer's keys and values quantized, then the GGUF cut behind a host layer.
+    fn slots_clauses(
+        ok: &mut bool,
+        health: &mut Health,
+        (folder_path, cut): (&Path, &Path),
+        vocab: usize,
+    ) -> Result<(), GateError> {
+        let seqs = slot_seqs(&ids_of(nvfp4::SEQS[3].ids));
+        let split_of = || Split::open(cut).map_err(|e| format!("open {}: {e}", cut.display()));
+        for name in ["folder", "gguf"] {
+            let (mut m, inputs) = if name == "folder" {
+                let opened = bloomery_gpu_gates::model_file::open_folder(folder_path)?;
+                let inputs = plan_of(&opened.header, PassShape::SPLIT)?;
+                let file = Folder::new(opened.header, opened.source);
+                load_slots(inputs, file, KvPair::F16, None)?
+            } else {
+                let split = split_of()?;
+                let inputs = plan_of(&split, PassShape::SPLIT)?;
+                load_slots(inputs, split, SLOTS_KV, None)?
+            };
+            let bare = m.step_slots(&[(0, &[1]), (1, &[1])]).err();
+            attach_pass_shaped(&mut m, &inputs, PassShape::SPLIT)?;
+            println!(
+                "{NAME}: the {name} cut with {SLOTS} slots, resident {} bytes, the words of their pass {}, full-attention keys and \
+                 values {}",
+                m.resident_bytes(),
+                m.body(NAME)?.pass().map_or(0, |p| p.slot_words_bytes()),
+                m.body(NAME)?.full_kv()
+            );
+            let dims = (vocab, inputs.model.layers);
+            // The five projections of a pass of 2 to 8 served rows run the W4A16 arm on both loads: the folder's NVFP4 sites and
+            // the file's Q4_K ones.
+            let w4a16 = 5 * inputs.model.layers as u64;
+            set_slots_exact(&mut m, true)?;
+            let exact = format!("{name}_exact");
+            slots_arm(
+                ok,
+                (&mut m, &mut *health),
+                &exact,
+                &seqs,
+                (WALK_BAND, 0),
+                dims,
+            )?;
+            let bare = bare.map(|e| e.to_string());
+            slots_refused(ok, (&mut m, &mut *health), name, &seqs, bare, vocab)?;
+            // As the seat serves it: the pass's levers unset, the rows on the served arms.
+            set_prompt_arms(&mut m, None, None, None)?;
+            set_slots_exact(&mut m, false)?;
+            let served = format!("{name}_served");
+            slots_arm(
+                ok,
+                (&mut m, &mut *health),
+                &served,
+                &seqs,
+                (SERVED_BAND, w4a16),
+                dims,
+            )?;
+            let poisoned = m.poisoned();
+            let fault = m.body_parts(NAME)?.0.fault()?;
+            check(
+                ok,
+                &format!("slots_fault_clean_{name}"),
+                &format!("poisoned {poisoned:?}, fault word {fault:?}"),
+                poisoned.is_none() && fault.is_none(),
+            );
+        }
+        let tail = split_of()?.tail(1).map_err(|e| e.to_string())?;
+        let inputs = plan_of(&tail, PassShape::SPLIT)?;
+        let head = HostHead::open(split_of()?, 1)?;
+        let (mut m, _) = load_slots(inputs, tail, KvPair::F16, Some(head))?;
+        let said = m
+            .step_slots(&[(0, &[1]), (1, &[1])])
+            .err()
+            .map_or_else(|| "not refused".to_owned(), |e| e.to_string());
+        check(
+            ok,
+            "slots_host_refused",
+            &said,
+            said.contains("1 layers on the host"),
+        );
+        Ok(())
+    }
+
     pub fn run() -> Result<(), GateError> {
         let folder_path = match std::env::args().nth(1) {
             Some(p) => PathBuf::from(p),
@@ -2547,6 +3112,7 @@ mod gate {
             attention_narrow_held(&g)?
         );
         gguf_clauses(&mut g, &ginputs, &mut health, &mut ok)?;
+        slots_clauses(&mut ok, &mut health, (&folder_path, &cut), vocab)?;
         // Health.
         {
             let (poisoned, gpoisoned) = (m.poisoned(), g.poisoned());

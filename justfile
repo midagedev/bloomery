@@ -5181,8 +5181,10 @@ gate-gpu-ergo-serve:
 gate-gpu-raon1-slots:
     BLOOMERY_TIER=fixture BLOOMERY_MODEL=raon1 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-raon1-slots && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_slots_serve && D=target/raon1-slots-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_BOUND=600 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_slots_serve --model raon1 --dir $D'
 
+# Glimmer's two slots run as one pass, whose default rows round otherwise than a step's (gate_glimmer_body holds them to a band):
+# the ids are compared under BLOOMERY_SLOT_ROWS=exact.
 gate-gpu-glimmer-slots:
-    BLOOMERY_TIER=fixture BLOOMERY_MODEL=muse-glimmer ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glimmer-slots && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glimmer --release --bin bloomery-serve --bin gate_slots_serve && D=target/glimmer-slots-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_BOUND=600 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_slots_serve --model glimmer --dir $D'
+    BLOOMERY_TIER=fixture BLOOMERY_MODEL=muse-glimmer ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glimmer-slots && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,glimmer --release --bin bloomery-serve --bin gate_slots_serve && D=target/glimmer-slots-gate && rm -rf $D && mkdir -p $D && BLOOMERY_SLOT_ROWS=exact BLOOMERY_GATE_BOUND=600 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_slots_serve --model glimmer --dir $D'
 # --- end slots-serve ---
 
 # --- inkling2-model ---

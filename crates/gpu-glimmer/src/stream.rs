@@ -23,7 +23,7 @@ use models::{Mixer, ModelSpec};
 use crate::body::{GlimmerModel, HEAD, Layer, WHAT, shape};
 use crate::host::HostHead;
 use crate::pass::{PASS_ROWS, Pass};
-use crate::step::{Fixed, Walk};
+use crate::step::{Fixed, Stores, Walk};
 
 /// The fewest rows of a unit the card runs the host layers for: the copies of every layer's bytes cost
 /// about what this many rows cost the host's own walk.
@@ -283,7 +283,8 @@ impl Stream {
                 &mut Walk {
                     m,
                     at,
-                    stores: std::slice::from_mut(cache),
+                    stores: Stores::One(std::slice::from_mut(cache)),
+                    words: None,
                     b: walk.b,
                     by: walk.by,
                     taps: &mut None,

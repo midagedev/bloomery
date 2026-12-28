@@ -2646,6 +2646,7 @@ pub static LOAD_HYBRID: Kind = Kind {
         opt("pass_mlp_why", Word, ""),
         opt("pass_join", Word, ""),
         opt("pass_join_why", Word, ""),
+        opt("slot_rows", Word, ""),
         lit(" in "),
         pos("load_s", F64(1), "s"),
         lit(" s"),

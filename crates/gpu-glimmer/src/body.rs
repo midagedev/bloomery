@@ -349,6 +349,8 @@ pub struct GlimmerBody {
     pub(crate) attn_narrow: bool,
     /// Whether a walk of more than one row runs the step's arms ([`set_rows_exact`]).
     pub(crate) rows_exact: bool,
+    /// Whether a pass of several slots' rows alone runs the step's arms ([`set_slots_exact`]).
+    pub(crate) slots_exact: bool,
     /// Whether a pass unit's NVFP4 attention projections read FP4 rows ([`set_attention_fp4`]).
     pub(crate) attn_fp4: bool,
     /// Whether a pass unit's attention walks its keys on the tensor cores ([`set_attention_tiles`]).
@@ -358,7 +360,7 @@ pub struct GlimmerBody {
     /// Whether a prompt unit's joins, norms and FP4 roundings are one launch ([`set_pass_join`]).
     pub(crate) join_fused: bool,
     /// Resident sequences the load's plan counts ([`open_placed_slots`]).
-    slots_planned: usize,
+    pub(crate) slots_planned: usize,
     /// Resident sequences allocated so far (1 for the live sequence at load).
     slots_made: usize,
     /// Full-attention KV cache format (`KvPair::F16` by default; sliding-window rings stay FP16).
@@ -545,6 +547,7 @@ impl GlimmerBody {
             host: None,
             attn_narrow: true,
             rows_exact: false,
+            slots_exact: false,
             attn_fp4: false,
             attn_tiles: false,
             dense: DenseArm::Split,
@@ -755,7 +758,10 @@ impl ChainBody for GlimmerBody {
     fn resident_bytes(&self) -> usize {
         self.store_bytes()
             + self.scratch_bytes()
-            + self.pass.as_ref().map_or(0, crate::pass::Pass::bytes)
+            + self
+                .pass
+                .as_ref()
+                .map_or(0, |p| p.bytes() + p.slot_words_bytes())
             + self.draft.as_ref().map_or(0, DraftTaps::bytes)
     }
     fn layers(&self) -> Range<usize> {
@@ -826,12 +832,26 @@ pub(crate) fn outruns(past: usize, rows: usize) -> bool {
 /// Switching slots exchanges buffer handles and counters without device work; each slot's captured
 /// step graphs travel beside it inside [`GpuModel`].
 pub struct Seq {
-    stores: Vec<Cache>,
+    pub(crate) stores: Vec<Cache>,
     held: u32,
     at: u32,
     mark: Option<Arc<RingMark>>,
     due: Option<u32>,
     host: Option<crate::host::HostSeq>,
+}
+
+impl GlimmerBody {
+    /// The live sequence exchanged with `seq`: pointers and counters alone.
+    pub(crate) fn exchange(&mut self, seq: &mut Seq) {
+        std::mem::swap(&mut self.stores, &mut seq.stores);
+        std::mem::swap(&mut self.held, &mut seq.held);
+        std::mem::swap(&mut self.at, &mut seq.at);
+        std::mem::swap(&mut self.mark, &mut seq.mark);
+        std::mem::swap(&mut self.due, &mut seq.due);
+        if let (Some(host), Some(seq)) = (self.host.as_mut(), seq.host.as_mut()) {
+            host.head_mut().swap(seq);
+        }
+    }
 }
 
 impl Slots for GlimmerBody {
@@ -876,14 +896,7 @@ impl Slots for GlimmerBody {
 
     /// Exchange the live sequence's stores and counters with `seq`'s: pointer moves, no device work.
     fn swap_seq(&mut self, _gpu: &Gpu, seq: &mut Seq) -> Result<(), GpuError> {
-        std::mem::swap(&mut self.stores, &mut seq.stores);
-        std::mem::swap(&mut self.held, &mut seq.held);
-        std::mem::swap(&mut self.at, &mut seq.at);
-        std::mem::swap(&mut self.mark, &mut seq.mark);
-        std::mem::swap(&mut self.due, &mut seq.due);
-        if let (Some(host), Some(seq)) = (self.host.as_mut(), seq.host.as_mut()) {
-            host.head_mut().swap(seq);
-        }
+        self.exchange(seq);
         Ok(())
     }
 
@@ -929,6 +942,19 @@ pub fn set_rows_exact(m: &mut GlimmerModel, exact: bool) -> Result<(), GpuError>
         return Ok(());
     }
     body.rows_exact = exact;
+    drop_captures(m);
+    Ok(())
+}
+
+/// Whether a pass of several slots' rows ([`crate::slots`]) runs the step's arms, each row then its step's bit for bit, as
+/// [`set_rows_exact`] sets it for every walk; a prompt unit and a verify keep their own arms. `BLOOMERY_SLOT_ROWS=exact`.
+/// The captures are dropped and the mode kept.
+pub fn set_slots_exact(m: &mut GlimmerModel, exact: bool) -> Result<(), GpuError> {
+    let (_, _, body) = m.body_parts(WHAT)?;
+    if body.slots_exact == exact {
+        return Ok(());
+    }
+    body.slots_exact = exact;
     drop_captures(m);
     Ok(())
 }

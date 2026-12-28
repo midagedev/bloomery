@@ -77,6 +77,7 @@ pub fn price_slots(inputs: &mut PlanInputs) -> Result<(), GpuError> {
     inputs.slot_reserve = SlotReserve {
         pass: pass_bytes(inputs)? + heads.bytes(),
         each: index_ring_bytes(&inputs.hp),
+        ..SlotReserve::default()
     };
     Ok(())
 }

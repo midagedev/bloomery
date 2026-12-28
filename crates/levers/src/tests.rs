@@ -849,6 +849,7 @@ fn accessors_read_their_rows() {
             PROJ_ACT,
             PASS_ROWS,
             PASS_JOIN,
+            SLOT_ROWS,
             PASS_MLP,
             PASS_ATTN,
             INK2_LOOPCD,
@@ -983,6 +984,25 @@ fn pass_join_takes_its_two_words_and_refuses_the_rest() {
         let text = e.to_string();
         assert!(
             text.contains(PASS_JOIN) && text.contains("one of split, fused"),
+            "{text}"
+        );
+    }
+}
+
+/// `BLOOMERY_SLOT_ROWS` is `fast` unset, takes its two words, and refuses any other by name.
+#[test]
+fn slot_rows_takes_its_two_words_and_refuses_the_rest() {
+    let on = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.slot_rows_exact());
+    assert!(!on(&[]).unwrap());
+    assert!(!on(&[(SLOT_ROWS, "fast")]).unwrap());
+    assert!(on(&[(SLOT_ROWS, "exact")]).unwrap());
+    for bad in ["1", "EXACT", ""] {
+        let Err(e) = on(&[(SLOT_ROWS, bad)]) else {
+            panic!("{bad:?} is not a word of the row and must be refused");
+        };
+        let text = e.to_string();
+        assert!(
+            text.contains(SLOT_ROWS) && text.contains("one of fast, exact"),
             "{text}"
         );
     }

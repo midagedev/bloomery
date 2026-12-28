@@ -95,6 +95,7 @@ pub const PASS_ATTN: &str = "BLOOMERY_PASS_ATTN";
 pub const PASS_MLP: &str = "BLOOMERY_PASS_MLP";
 pub const PASS_JOIN: &str = "BLOOMERY_PASS_JOIN";
 pub const PASS_ROWS: &str = "BLOOMERY_PASS_ROWS";
+pub const SLOT_ROWS: &str = "BLOOMERY_SLOT_ROWS";
 pub const REPLAY_POISON: &str = "BLOOMERY_REPLAY_POISON";
 pub const ROUTE_RESIDENT_BONUS: &str = "BLOOMERY_ROUTE_RESIDENT_BONUS";
 pub const ROUTE_TOPK: &str = "BLOOMERY_ROUTE_TOPK";
@@ -2306,6 +2307,28 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
                 setter: Setter {
                     file: "crates/gpu-glimmer/src/body.rs",
                     item: "set_pass_join",
+                },
+            },
+        },
+    },
+    LeverSpec {
+        name: SLOT_ROWS,
+        class: Class::A,
+        kind: Kind::Words(&["fast", "exact"]),
+        default: Unset::Means("`fast`"),
+        doc: "How a pass of several busy slots computes its rows (the Glimmer seat reads it). `fast` runs \
+              them on the products that read each weight once for all the rows, whose rounding differs \
+              from a one-row step's, so a chat's text can part from the text it gets alone. `exact` runs \
+              each row as its step does, bit for bit, at a lower rate the more slots are busy. A round \
+              that steps its slots in turn gives the exact rows under either word. Changeable between \
+              calls of one loaded model through `bloomery_gpu_glimmer::set_slots_exact`, the environment \
+              value the initial one.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Runtime {
+                setter: Setter {
+                    file: "crates/gpu-glimmer/src/body.rs",
+                    item: "set_slots_exact",
                 },
             },
         },

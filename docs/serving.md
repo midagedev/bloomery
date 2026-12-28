@@ -106,7 +106,8 @@ with `adaptive_p` is a 400 (the sampler is not implemented). Mirostat replaces t
 llama.cpp. A request that sets none of these draws the ids it drew before they existed; with one on, the draw reads the
 whole logits row (one row copy per token). A drafted request draws the same ids as an undrafted one of the same seed.
 Three exceptions, where a text can part from the undrafted one, greedy ones too. DFlash 2 on Muse Glimmer 1.5 verifies its rows
-together, and a sum over several rows rounds otherwise than a step's own. The other two are on the Qwen3.8 seat. DFlash 2 on Qwen3.8 and
+together, and a sum over several rows rounds otherwise than a step's own (several busy slots of that model do the same without a
+draft, section 3). The other two are on the Qwen3.8 seat. DFlash 2 on Qwen3.8 and
 Qwen4-35B-A3B runs the prompt's last id as a step of its own, where the plain and the MTP loads read it with the rest of the prompt: that
 row is rounded another way. And a Qwen4-35B-A3B GGUF that drafts by DFlash 2 runs its short passes' Q8_0 products over BF16 rows,
 where the plain and the MTP loads run them over f32 rows (`BLOOMERY_QWEN38_NARROW`; the load prints `load dense=bf16` or `f32`): the rows a draft's
@@ -193,10 +194,14 @@ round advances every busy slot by one token or one drafted pass. A seat runs a r
 `parallel` line names it (`pass=one` or `pass=turns`); which seat does which is in section 9.1.
 
 - **One pass.** The busy slots' rows run as one pass, which reads the weights once for the slots it holds. A pass holds
-  eight rows on the qwen38 and qwen3 seats (a plain step is one row, a drafted window several), four slots on the
-  ling33 seat and two slots on the glm, ds41 and mimo2 seats. With more busy slots than a pass holds, a seat runs a
-  round as several passes, and each pass reads the weights.
-- **Turns.** All other generative CUDA seats that take several slots (`minimaxm3`, `mistrallarge4`, `hy4`, `flint`, `glimmer`, `musespark`,
+  eight rows on the qwen38 and qwen3 seats (a plain step is one row, a drafted window several), eight slots on the
+  glimmer seat, four slots on the ling33 seat and two slots on the glm, ds41 and mimo2 seats. With more busy slots than
+  a pass holds, a seat runs a round as several passes, and each pass reads the weights. On the glimmer seat a pass of
+  several rows rounds otherwise than a step of one row, as its DFlash 2 draft's passes do. So a chat's text can part from
+  the text it gets alone, greedy ones too. A chat that is the only busy one runs the step. `BLOOMERY_SLOT_ROWS=exact`
+  computes each row as the step does, so every chat gets the text it gets alone, at a lower rate with several busy; the load line names the one that runs
+  (`slot_rows=fast` or `exact`).
+- **Turns.** All other generative CUDA seats that take several slots (`minimaxm3`, `mistrallarge4`, `hy4`, `flint`, `musespark`,
   `ergo`, `solar2`, `nemotron`, `raon1`, `kimik3`, `ernie55`, `mistral5`, `inkling2`) step their slots in turn, and so
   do the other seats in the cases section 9.1 names (the qwen38 seat under `--place bp`, for one): a round is one
   select and one step for each busy slot. The slots' combined rate is about one slot's. A second slot there lets a
@@ -1762,7 +1767,7 @@ with the seat's usage, before `--hf` downloads anything.
 | `minimaxm3` | N or `auto` | no, slots step in turn | yes | no | no | |
 | `mistrallarge4` | N or `auto` | no, slots step in turn | yes | no | yes (Pixtral) | |
 | `flint` | N or `auto` | no, slots step in turn | no | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
-| `glimmer` | N or `auto` | no, slots step in turn | yes | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`), `--host-layers N\|auto` (a GGUF file) |
+| `glimmer` | N or `auto` | yes, eight slots a pass; the lookup draft's windows step in turn, and so do the slots with layers on the host (`--host-layers` above 0, or the layers a GGUF file that does not fit puts there) or under `BLOOMERY_PREFILL=steps` | yes | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`), `--host-layers N\|auto` (a GGUF file) |
 | `hy4` | N or `auto` | no, slots step in turn | yes | no | yes | `--prefill pass\|steps`, `--draft-model DIR` |
 | `musespark` | N or `auto` | no, slots step in turn | yes | no | no | |
 | `ergo` | N or `auto` | no, slots step in turn | no | no | no | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |

@@ -23,6 +23,7 @@ use cuda_core::CudaStream;
 
 use crate::body::{GlimmerBody, GlimmerModel, shape};
 use crate::host::HostRows;
+use crate::pass::Of;
 
 const WHAT: &str = "glimmer::rows";
 
@@ -98,7 +99,7 @@ impl Rows for GlimmerBody {
         let at = self
             .held
             .saturating_sub(u32::try_from(m).unwrap_or(u32::MAX));
-        let r = crate::pass::walk_unit(gpu, w, self, &mut pass, (m, at), Some(head));
+        let r = crate::pass::walk_unit(gpu, w, self, &mut pass, (m, Of::Live(at)), Some(head));
         self.pass = Some(pass);
         r
     }

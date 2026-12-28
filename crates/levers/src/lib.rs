@@ -39,7 +39,7 @@ pub use registry::{
     NL_WEIGHTS_PLACES, PASS_ATTN, PASS_JOIN, PASS_MLP, PASS_ROWS, PREPARE_Q8, PROJ_ACT,
     PROMPT_YIELD, RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, RESEAT, RESEAT_MAX, ROUTE_CENSUS,
     ROUTE_MASK, ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX, ROUTE_RESIDENT_BONUS_PLACES,
-    ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP, SPLIT_WALK, XSTREAM,
+    ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP, SLOT_ROWS, SPLIT_WALK, XSTREAM,
 };
 pub use registry::{
     CARD_BUDGET, CARD_DONTNEED, CARD_EXPERTS_CAP, CARD_MARGIN, CED, CHECK_FINITE, DRAFT,
@@ -2276,6 +2276,13 @@ impl Levers {
     #[must_use]
     pub fn pass_join_fused(&self) -> Option<bool> {
         self.word(PASS_JOIN).map(|w| w == "fused")
+    }
+
+    /// `BLOOMERY_SLOT_ROWS`: whether a pass of several busy slots computes each row as its step does
+    /// (`exact`); unset and `fast` run the products that read each weight once for all the rows.
+    #[must_use]
+    pub fn slot_rows_exact(&self) -> bool {
+        self.word(SLOT_ROWS).is_some_and(|w| w == "exact")
     }
 
     /// `BLOOMERY_PASS_MLP`: how a prompt pass's NVFP4 dense block runs its gate, up and SwiGLU;

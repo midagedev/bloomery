@@ -2,9 +2,13 @@
 //! gated attention with its sandwich join and the dense SwiGLU block with its own, the step's one
 //! row and the pass's up to [`crate::pass::PASS_ROWS`] over the same launches (the dense sites by
 //! name, [`BY_NAME_COLS`] columns a launch), or a pass's rows on the wide arm ([`crate::wide`]) where
-//! the walk carries it, and the step's head with the logit epilogue.
+//! the walk carries it, and the step's head with the logit epilogue. A walk's rows are one
+//! sequence's, or several resident sequences' side by side ([`Stores::Seqs`], [`crate::slots`]): the
+//! same launches over all of them, but for the append and the attention, once a sequence.
 
-use bloomery_gpu::attention_h128::{AttnInput, Binding, BranchBf16Args, Cache, Kernels};
+use bloomery_gpu::attention_h128::{
+    AttnInput, Binding, BranchBf16Args, Cache, Kernels, LayerCaches, SeqCaches,
+};
 use bloomery_gpu::draft_taps::DraftTaps;
 use bloomery_gpu::elem::{GatedJoinRmsBf16Args, RMS_NARROW_K};
 use bloomery_gpu::gemm::{Gemm32Kernels, JoinNorm32Args};
@@ -44,11 +48,34 @@ pub(crate) struct Fixed<'a> {
     pub joins: bool,
 }
 
+/// The stores a walk's rows append to and attend over, one a layer.
+pub(crate) enum Stores<'a> {
+    /// One sequence's, for every row.
+    One(&'a mut [Cache]),
+    /// Several sequences', each for its own rows, which cut the walk's in order.
+    Seqs(Vec<SeqCaches<'a>>),
+}
+
+impl<'a> Stores<'a> {
+    /// Layer `l`'s.
+    fn layer(&mut self, l: usize) -> LayerCaches<'_, 'a> {
+        match self {
+            Stores::One(caches) => LayerCaches::One(&mut caches[l]),
+            Stores::Seqs(seqs) => LayerCaches::Seqs { seqs, layer: l },
+        }
+    }
+}
+
 /// A walk's rows `m` from position `at`, with the taps, the draft taps and the dense block's sites.
 pub(crate) struct Walk<'a> {
     pub m: usize,
+    /// The first row's position, which labels a tap; 0 where the rows are several sequences', which
+    /// no tap reads.
     pub at: u32,
-    pub stores: &'a mut [Cache],
+    pub stores: Stores<'a>,
+    /// Each row's position and key count where the rows are several sequences'; `None` reads the
+    /// consecutive ones the embedding lookup writes from `at`.
+    pub words: Option<(&'a DeviceBuffer<u32>, &'a DeviceBuffer<u32>)>,
     pub b: &'a mut Bufs,
     pub by: &'a mut ByName,
     pub taps: &'a mut Option<Taps>,
@@ -182,10 +209,12 @@ impl Fixed<'_> {
     ) -> Result<(), GpuError> {
         let (gpu, binding, layer) = (self.gpu, &self.bindings[l], &self.layers[l]);
         let m = walk.m;
-        // SAFETY: `Fixed::embed` writes consecutive positions from `walk.at` and
-        // key counts `pos + 1`; `walk.stores[l]` holds every retained position, and a
-        // walk longer than a layer's ring keeps is appended and attended in such
-        // chunks (`Binding::enqueue_attend`).
+        let (pos, n_keys) = walk.words.unwrap_or((&walk.b.s.pos, &walk.b.s.n_keys));
+        // SAFETY: a sequence's rows are at consecutive positions, each key count its
+        // position + 1: `Fixed::embed` writes one sequence's from `walk.at`, and `walk.words`
+        // holds several sequences' (`SlotWords::stage`). Each sequence's store of layer `l`
+        // holds every retained position, and a walk longer than a layer's ring keeps is
+        // appended and attended in such chunks (`Binding::enqueue_attend`).
         unsafe {
             binding.enqueue_branch_bf16(
                 gpu,
@@ -193,10 +222,10 @@ impl Fixed<'_> {
                 self.k,
                 BranchBf16Args {
                     s: &mut walk.b.attention,
-                    cache: &mut walk.stores[l],
+                    caches: walk.stores.layer(l),
                     x: &walk.b.s.x,
-                    pos: &walk.b.s.pos,
-                    n_keys: &walk.b.s.n_keys,
+                    pos,
+                    n_keys,
                     m,
                     rope: self.rope,
                     input,
@@ -289,11 +318,13 @@ impl Fixed<'_> {
     fn attention(&self, walk: &mut Walk<'_>, l: usize) -> Result<(), GpuError> {
         let (gpu, binding, layer) = (self.gpu, &self.bindings[l], &self.layers[l]);
         let m = walk.m;
-        // The contract both arms below rest on: the rows' positions are consecutive from `at` and
-        // each key count is its position + 1 (the embedding lookup writes both); a unit longer
-        // than a layer's ring keeps is appended and attended in chunks of it
-        // (`Binding::enqueue_attend`, whose chunk writes over no key a row of it reads; the step's
-        // unit is one row) and the stores hold every earlier position the call continues from.
+        let (pos, n_keys) = walk.words.unwrap_or((&walk.b.s.pos, &walk.b.s.n_keys));
+        // The contract every arm below rests on: a sequence's rows are at consecutive positions and
+        // each key count is its position + 1 (the embedding lookup writes one sequence's from `at`,
+        // `SlotWords::stage` several sequences'); a unit longer than a layer's ring keeps is appended
+        // and attended in chunks of it (`Binding::enqueue_attend`, whose chunk writes over no key a
+        // row of it reads; the step's unit is one row) and each sequence's stores hold every earlier
+        // position its rows continue from.
         let staged = walk.taps.is_some();
         if !staged
             && self.joins
@@ -307,10 +338,10 @@ impl Fixed<'_> {
                     self.k,
                     BranchBf16Args {
                         s: &mut walk.b.attention,
-                        cache: &mut walk.stores[l],
+                        caches: walk.stores.layer(l),
                         x: &walk.b.s.x,
-                        pos: &walk.b.s.pos,
-                        n_keys: &walk.b.s.n_keys,
+                        pos,
+                        n_keys,
                         m,
                         rope: self.rope,
                         input: AttnInput::Raw,
@@ -340,9 +371,9 @@ impl Fixed<'_> {
                     self.w,
                     self.k,
                     &mut walk.b.attention,
-                    &mut walk.stores[l],
+                    walk.stores.layer(l),
                     (&walk.b.s.x, &mut walk.b.s.x1),
-                    (&walk.b.s.pos, &walk.b.s.n_keys),
+                    (pos, n_keys),
                     m,
                     self.rope,
                     &layer.attn_join,
@@ -352,6 +383,7 @@ impl Fixed<'_> {
             binding.enqueue_norm(gpu, self.w, &mut walk.b.attention, &walk.b.s.x, m)?;
             walk.tap(self, (TapKind::AttnNorm, l), Source::Normed)?;
             binding.enqueue_qkv(gpu, self.w, self.k, &mut walk.b.attention, m)?;
+            let (pos, n_keys) = walk.words.unwrap_or((&walk.b.s.pos, &walk.b.s.n_keys));
             // SAFETY: the contract above holds for the staged append-then-attend.
             unsafe {
                 binding.enqueue_attend(
@@ -359,9 +391,9 @@ impl Fixed<'_> {
                     self.w,
                     self.k,
                     &mut walk.b.attention,
-                    &mut walk.stores[l],
-                    &walk.b.s.pos,
-                    &walk.b.s.n_keys,
+                    walk.stores.layer(l),
+                    pos,
+                    n_keys,
                     m,
                     self.rope,
                 )?;
@@ -594,7 +626,8 @@ pub(crate) fn enqueue(
     let mut walk = Walk {
         m: 1,
         at,
-        stores,
+        stores: Stores::One(stores),
+        words: None,
         b: step,
         by,
         taps,

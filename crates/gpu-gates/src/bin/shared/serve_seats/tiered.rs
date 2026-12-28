@@ -124,6 +124,9 @@ pub struct Open<F> {
     pub ctx: usize,
     /// The resident slots the plan counted; the body of a seat that holds one sequence reads 1.
     pub slots: NonZeroUsize,
+    /// How a round of several slots runs ([`Tiered::one_pass`]): the `parallel` line's `pass=` word,
+    /// which a seat that reads it here runs by.
+    pub pass: Pass,
     /// The machine the run's plan was made on, with every reserve the run set on it (the side
     /// model's, a folder's part reads, the expert stream's staging): the open plans on it.
     pub machine: Machine,
@@ -414,6 +417,13 @@ pub trait Tiered: Seat + Sized + 'static {
     /// one pass keeps the word. A seat whose body serves the slots by a select and a step
     /// overrides false, and a load of several slots prints `pass=turns`.
     const ONE_PASS: bool = true;
+
+    /// [`Tiered::ONE_PASS`] of this load: a seat whose body runs the pass on some loads alone reads
+    /// it off its flags and levers here. The run asks once, for the `parallel` line and the open
+    /// ([`Open::pass`]) alike.
+    fn one_pass(_flags: &Self::Flags) -> Result<bool, GateError> {
+        Ok(Self::ONE_PASS)
+    }
 
     /// Whether the body serves its expert tier card beside several resident slots. The default
     /// does; a body whose pass of several slots runs their rows as the columns of one row, which
@@ -1943,7 +1953,8 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     let made = passed.as_ref().map_or(&inputs, |(pass, ..)| pass);
     let cache_ram = S::cache_budget(&flags, a.cache.ram, &plan, extra, slot_ctx, made)?;
     need::print(&plan, extra, cache_ram, true)?;
-    parallel_line(slots, slot_ctx, from, Pass::of(slots, S::ONE_PASS));
+    let pass = Pass::of(slots, S::one_pass(&flags)?);
+    parallel_line(slots, slot_ctx, from, pass);
     if a.plan_only {
         // The records before the load are out; nothing was opened on a card.
         bloomery_gpu_gates::start::plan_exit();
@@ -2006,6 +2017,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         lane,
         ctx: slot_ctx,
         slots: n,
+        pass,
         machine,
         path: path.clone(),
         plan: plan_levers,
