@@ -1,0 +1,13 @@
+# 0.4.20's release sitting on the DGX Spark (GB10): Muse Glimmer 1.5's several chats, the shipped 0.4.19 archive against the 0.4.20 one.
+# The sparksave sitting of 2026-12-28 read the change's tree at 42.0 tok/s at four chats and 66.1 at eight; 0.4.19 read 12.5 and 12.7.
+# Runner: tools/ref/chats-serve.py, 2 arms x 2 rounds of a fresh server, 128 new ids a chat. Wall [derived from glimchats-gb10]: 6..9 min.
+kind: baseline
+question: what total rate do 1, 4 and 8 chats at once get on Muse Glimmer 1.5 from the GB10 archive 0.4.20 ships?
+term: total tok/s @ 4 chats, 512-id prompts, 128 new ids each, prompts included, --parallel 8, 4,096 positions a slot, GB10
+unit: tok/s
+predict: 40..44
+condition: one lease, no other process on the GPU, two rounds, the arms' order turned each round
+reason: sparksave's reading
+decide-in: the release notes, the READMEs and docs/numbers.md take the two rounds' means
+decide-below: under 40: read the saves' ms in the server's log before the tag
+decide-above: over 44: read the one-chat rate first

@@ -14,11 +14,11 @@
   <a href="README.md">English</a> · <b>한국어</b>
   &nbsp;|&nbsp;
   <a href="#빠른-시작">빠른 시작</a> ·
-  <a href="#현황-및-벤치마크-0417">벤치마크</a> ·
+  <a href="#현황-및-벤치마크-0420">벤치마크</a> ·
   <a href="#지원-모델">지원 모델</a> ·
   <a href="#설치">설치</a> ·
   <a href="#문서">문서</a> ·
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.19">v0.4.19</a>
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.20">v0.4.20</a>
 </p>
 
 ---
@@ -73,9 +73,13 @@ bloomery-serve --recommend --json
 
 ---
 
-## 현황 및 벤치마크 (0.4.19)
+## 현황 및 벤치마크 (0.4.20)
 
-**[v0.4.19](https://github.com/midagedev/bloomery/releases/tag/v0.4.19)는 0.4.18에 DeepSeek 도구 호출 수정 하나를 더한 버전입니다.** DeepSeek을 도구와 함께 쓴다면 업데이트해 주세요.
+**[v0.4.20](https://github.com/midagedev/bloomery/releases/tag/v0.4.20) 주요 변경:**
+- **Muse Glimmer 1.5가 여러 대화를 한꺼번에 처리합니다.** 대화 넷을 동시에 돌리면 합계가 RTX 5090에서 90 tok/s에서 264 tok/s로, DGX Spark에서 12.5 tok/s에서 42 tok/s로 올랐습니다(`--parallel 2` 이상, 드래프트 없이). 함께 도는 대화는 혼자 물었을 때와 문장이 달라질 수 있습니다. 똑같은 답이 필요하면 `BLOOMERY_SLOT_ROWS=exact`를 켜세요.
+- **DGX Spark에서 다른 대화가 덜 멈춥니다.** Muse Glimmer 1.5는 쓰던 자리에 새 대화가 들어올 때마다 0.6~0.7초 멈췄는데, 이제 0.03초 안에 끝납니다.
+
+**[v0.4.19](https://github.com/midagedev/bloomery/releases/tag/v0.4.19)는 DeepSeek 도구 호출의 보안 문제를 고쳤습니다.** 0.4.18 이하에서 DeepSeek을 도구와 함께 쓴다면 업데이트해 주세요.
 
 **[v0.4.18](https://github.com/midagedev/bloomery/releases/tag/v0.4.18) 주요 변경** (따로 적지 않으면 RTX 5090 한 장, 600 W와 시스템 메모리 기준):
 - **보안 수정이 들어 있습니다.** 다른 사람이나 다른 프로그램이 서버에 접속할 수 있다면 업데이트해 주세요. 목록은 [릴리스 노트](https://github.com/midagedev/bloomery/releases/tag/v0.4.18)에 있습니다.
@@ -171,7 +175,7 @@ bloomery-quantize --help   # docs/quantize.md 참고
 
 ## 설치
 
-미리 빌드된 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.19](https://github.com/midagedev/bloomery/releases/tag/v0.4.19))에 있습니다. 소스 빌드: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+미리 빌드된 아카이브는 [릴리즈 페이지](https://github.com/midagedev/bloomery/releases)([v0.4.20](https://github.com/midagedev/bloomery/releases/tag/v0.4.20))에 있습니다. 소스 빌드: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | 플랫폼 | 요구 사양 | 권장 설치 | 가이드 |
 |---|---|---|---|
@@ -189,7 +193,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # 타르볼 직접 설치 (RTX 50 / Blackwell 카드는 sm120a 아카이브 권장)
-tar -xzf bloomery-0.4.19-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.19-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.20-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.20-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
