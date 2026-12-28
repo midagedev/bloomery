@@ -5,6 +5,9 @@
 # Every other caller goes through capsync (fresh_handle, fresh_stream,
 # fresh_context, ctx_sync, ctx_sync_in_drop); the owner's own lines carry
 # #[allow(clippy::disallowed_methods, reason = "...")].
+# memcpy_dtoh_async is here for its destination: a card that reaches host memory through the host's page tables
+# (GB10) faults on each page of it no one has written, ~13 ms a MiB. A copy goes through bloomery_gpu's tensor
+# owner into host_filled, host_filled_beside or pinned memory; a line that stays carries an #[allow] naming its pages.
 # A path clippy cannot resolve is silently ignored, so every entry here was
 # proven to fire: one planted call per path raised just mac-lint's warning
 # count from 41 and turned it red, and removing the plants brought 41 back.
@@ -12,4 +15,5 @@ disallowed-methods = [
     "cuda_core::CudaContext::new",
     "cuda_core::CudaContext::synchronize",
     "cuda_core::sys::cuCtxSynchronize",
+    "cuda_core::memory::memcpy_dtoh_async",
 ]

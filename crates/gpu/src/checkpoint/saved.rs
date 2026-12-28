@@ -41,7 +41,7 @@
 //! rows the copy reads are not cut, reset or replaced before then.
 //!
 //! The host memory of a state taken by [`SeqState::save`] is pageable, every
-//! page written by the host before the copies ([`crate::tensor::host_filled`]):
+//! page written by the host before the copies ([`crate::tensor::host_filled_beside`]):
 //! each copy runs on the engine stream, one synchronize at the end.
 //!
 //! A body whose every store is a plane of positions has no recurrent store and

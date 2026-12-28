@@ -17,7 +17,7 @@ use super::super::bytes::{Fail, Put, Take};
 use super::super::{Checkpoints, RingWindow};
 use super::{Carried, Carry, Cuts, HostBytes, Identity, Lent, SeqState, StateHead, shape};
 use crate::GpuError;
-use crate::tensor::{dtoh_2d, htod_2d};
+use crate::tensor::{dtoh_2d, host_filled_beside, htod_2d};
 
 /// The window rows of one position: every plane's one after another, [`RingWindow::plane_len`] values each,
 /// a head's rows in position order. A position below the window has fewer keys than the rows kept: they are
@@ -73,7 +73,7 @@ fn window(ckpt: &Checkpoints) -> Result<RingWindow, GpuError> {
         .ok_or_else(|| shape("window rows of checkpoints that hold stores alone"))
 }
 
-/// The rows `planes` hold of the keys below `at`.
+/// The rows `planes` hold of the keys below `at`, whole: a copy is `keep` rows of every head whatever `at` is.
 fn read_rows(
     stream: &CudaStream,
     win: &RingWindow,
@@ -81,7 +81,7 @@ fn read_rows(
     planes: &[&mut DeviceBuffer<u16>],
 ) -> Result<WindowRows, GpuError> {
     let one = win.plane_len();
-    let mut rows = vec![0u16; win.planes * one];
+    let mut rows = host_filled_beside::<u16>(stream, win.planes * one)?;
     let copies = win.copies(at);
     let mut sent = Ok(());
     'planes: for (plane, host) in planes.iter().zip(rows.chunks_exact_mut(one)) {

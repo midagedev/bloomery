@@ -13,7 +13,7 @@
 
 use bloomery_gpu::checkpoint::saved::{Identity, SeqView};
 use bloomery_gpu::flash_gqa::{HEAD, HEAD_K192};
-use bloomery_gpu::{Gpu, GpuError, GpuModel};
+use bloomery_gpu::{Gpu, GpuError, GpuModel, host_filled_beside};
 use cuda_core::memory::{memcpy_dtoh_async, memcpy_htod_async};
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::arch::mimo2::place::{self, PlanInputs};
@@ -361,8 +361,8 @@ impl Body {
                 rows: store.rows,
                 window: cfg.attn.window,
                 take,
-                k: alloc_plane(cfg.attn.kv_heads, take, HEAD_K192)?,
-                v: alloc_plane(cfg.attn.kv_heads, take, HEAD)?,
+                k: alloc_plane(gpu.stream(), cfg.attn.kv_heads, take, HEAD_K192)?,
+                v: alloc_plane(gpu.stream(), cfg.attn.kv_heads, take, HEAD)?,
             });
         }
         if pos > 0 {
@@ -411,10 +411,17 @@ fn plane_len(heads: usize, rows: usize, width: usize) -> Option<usize> {
     heads.checked_mul(rows).and_then(|n| n.checked_mul(width))
 }
 
-fn alloc_plane(heads: usize, rows: usize, width: usize) -> Result<Vec<u16>, GpuError> {
+/// Host memory for a plane, every page written ([`host_filled_beside`]): a card that walks the host's page tables faults on
+/// each page a copy is the first to write.
+fn alloc_plane(
+    stream: &CudaStream,
+    heads: usize,
+    rows: usize,
+    width: usize,
+) -> Result<Vec<u16>, GpuError> {
     let n = plane_len(heads, rows, width)
         .ok_or_else(|| shape("a layer's K or V rows overflow usize"))?;
-    Ok(vec![0u16; n])
+    host_filled_beside(stream, n)
 }
 
 fn sync_stream(stream: &CudaStream) -> Result<(), GpuError> {
@@ -539,6 +546,10 @@ fn head_at(h: usize, rows: usize, width: usize) -> Result<(usize, u64), GpuError
     Ok((elems, byte_off(elems)?))
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the destinations are `alloc_plane`'s, every page written"
+)]
 fn move_to_host(
     stream: &CudaStream,
     dev: &DeviceBuffer<u16>,

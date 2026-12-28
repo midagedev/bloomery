@@ -7128,7 +7128,7 @@ impl GpuModel<Body38> {
             ));
         }
         let stream = gpu.stream();
-        let plain: Arc<[f32]> = body.rope.table.to_host_vec(stream)?.into();
+        let plain: Arc<[f32]> = crate::tensor::to_host(stream, &body.rope.table)?.into();
         let base = RopeBase::new(plain, sections, order);
         body.seq_rope = Some(base.seq(stream, body.ctx)?);
         body.rope_base = Some(base);

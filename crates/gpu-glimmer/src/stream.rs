@@ -235,6 +235,10 @@ impl Stream {
     /// Every host layer over `walk`'s rows (`b.s.x` in and out), `head`'s sequence the keys below
     /// them. The new keys and values are in flight to the read-back page on return, and the taps'
     /// rows to `head`'s.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a tap's rows are resized, so written, before the copy"
+    )]
     pub(crate) fn walk(
         &mut self,
         fx: &Fixed<'_>,
@@ -412,6 +416,10 @@ fn put_keys(
 }
 
 /// The `m` rows from `at` of `cache` into `back`: K then V, `[head][row][HEAD]`.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the destination is the pinned read-back page"
+)]
 fn take_keys(
     stream: &CudaStream,
     cache: &Cache,

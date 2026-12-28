@@ -288,8 +288,16 @@ One DGX Spark (GB10, `sm_121a`, driver `580.178.04`), 2026-12-28, 128 new tokens
 | 512 | 4 | 12.5 | **34.2** | 2.74x |
 | 512 | 8 | 12.7 | **49.1** | 3.87x |
 
-On the Spark a chat that takes a used slot first waits while that slot's state is saved to the prompt cache, and the other chats wait with it: 0.6 to 0.9 s for about 100 MB in
-most saves of both versions, against 0.02 to 0.04 s in the last saves of main's log on the RTX 5090's host. A sitting whose first chats found unused slots read 40.0 at four chats and 56.9 at eight.
+"Main" in both tables is `0cddd512c`. On the Spark a chat that takes a used slot there first waits while that slot's state is saved to the prompt cache, and the other chats
+wait with it: 0.6 to 0.7 s for about 100 MB, as the card is the first to write each page of the host memory it copies into. With the pages written by the host first a save takes
+0.02 to 0.03 s. The same prompts and slots, 128 new tokens a chat, one sitting, mean of 2 rounds, tok/s ([`sparksave`](cards/sparksave.card)):
+
+| Prompt ids | Chats at once | `03e998bfd` | It with the pages written first | |
+|---:|---:|---:|---:|---:|
+| 512 | 1 | 12.7 | 13.5 | 1.06x |
+| 512 | 4 | 34.5 | **42.0** | 1.22x |
+| 512 | 8 | 49.8 | **66.1** | 1.33x |
+
 ## Muse Glimmer 1.5: the prompt pass on the tensor cores (main after 0.4.13)
 
 One RTX 5090 (600 W), driver `615.71.09`, 2026-12-23, serving defaults (`ctx=262144`), greedy, one binary, 3 rounds, mean, tok/s. "Before" is `BLOOMERY_PROJ_ACT=q8 BLOOMERY_PASS_ATTN=rows`,
