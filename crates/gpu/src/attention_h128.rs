@@ -25,6 +25,10 @@
 //! [`Binding::enqueue_out`], in that order, each reading what the one before wrote into the
 //! [`Scratch`].
 //!
+//! A walk's rows are one sequence's, or several sequences' side by side ([`LayerCaches`]): the norm,
+//! the projections, the gate and the O projection run once over all of them, and the append and the
+//! attention, which alone read and write a sequence's stores, once a sequence over its own rows.
+//!
 //! A layer whose output gate is a projection of the layer input of its own ([`OutGate::Proj`],
 //! one gate value for each value the attention writes: `attn_gate`) loads that fourth projection
 //! beside q, k and v: [`Binding::enqueue_qkv`] writes it ([`Scratch::gate`]) and
@@ -55,6 +59,7 @@ use model::arch::kv_quant::KvPair;
 use model::arch::models::{Gqa, LayerSpec, Mixer, OutGate, RopeMode};
 use model::arch::names;
 use model::placement::kernels::attention::{Forms, Head128Scratch};
+use std::ops::Range;
 
 const WHAT: &str = "attention_h128";
 /// The least rows of a walk whose attention runs the tensor-core walk ([`Kernels::enqueue_tiles`]): below it a
@@ -515,20 +520,21 @@ impl Binding {
     /// stages in order, then `x1 = x + delta`. Every scratch cell read is written.
     ///
     /// # Safety
-    /// `pos[0..m]` are consecutive absolute positions and `n_keys[t] == pos[t] + 1`.
-    /// Cache rows for earlier readable positions are initialized. The runtime Store owner
+    /// The rows of each sequence of `caches` (all `m` of them for one sequence) are at consecutive
+    /// absolute positions in `pos`, and `n_keys[t] == pos[t] + 1`.
+    /// Cache rows for a sequence's earlier readable positions are initialized. The runtime Store owner
     /// has established retention before a rewind; a wrapped ring cannot restore overwritten keys.
     #[allow(
         clippy::too_many_arguments,
         reason = "borrowed layer launch state (rust-quality R8)"
     )]
-    pub unsafe fn enqueue(
+    pub unsafe fn enqueue<'c, 's: 'c>(
         &self,
         gpu: &Gpu,
         w: &Weights,
         k: &Kernels,
         s: &mut Scratch,
-        cache: &mut Cache,
+        caches: impl Into<LayerCaches<'c, 's>>,
         x: &DeviceBuffer<f32>,
         x1: &mut DeviceBuffer<f32>,
         pos: &DeviceBuffer<u32>,
@@ -536,8 +542,9 @@ impl Binding {
         m: usize,
         rope: &RopeRows,
     ) -> Result<(), GpuError> {
+        let caches = caches.into();
         // SAFETY: this method's contract is the branch's.
-        unsafe { self.enqueue_branch(gpu, w, k, s, cache, (x, &*x1), (pos, n_keys), m, rope)? };
+        unsafe { self.enqueue_branch(gpu, w, k, s, caches, (x, &*x1), (pos, n_keys), m, rope)? };
         gpu.elem()
             .enqueue_add(gpu.stream(), x, &s.delta, m * self.hidden, x1)
     }
@@ -556,13 +563,13 @@ impl Binding {
         clippy::too_many_arguments,
         reason = "borrowed layer launch state and the join (rust-quality R8)"
     )]
-    pub unsafe fn enqueue_gated(
+    pub unsafe fn enqueue_gated<'c, 's: 'c>(
         &self,
         gpu: &Gpu,
         w: &Weights,
         k: &Kernels,
         s: &mut Scratch,
-        cache: &mut Cache,
+        caches: impl Into<LayerCaches<'c, 's>>,
         (x, x1): (&DeviceBuffer<f32>, &mut DeviceBuffer<f32>),
         (pos, n_keys): (&DeviceBuffer<u32>, &DeviceBuffer<u32>),
         m: usize,
@@ -580,8 +587,9 @@ impl Binding {
                 ),
             ));
         }
+        let caches = caches.into();
         // SAFETY: this method's contract is the branch's.
-        unsafe { self.enqueue_branch(gpu, w, k, s, cache, (x, &*x1), (pos, n_keys), m, rope)? };
+        unsafe { self.enqueue_branch(gpu, w, k, s, caches, (x, &*x1), (pos, n_keys), m, rope)? };
         gpu.elem()
             .enqueue_gated_join(gpu.stream(), join, (&s.delta, x), m, x1)
     }
@@ -620,11 +628,11 @@ impl Binding {
         gpu: &Gpu,
         w: &Weights,
         k: &Kernels,
-        args: BranchBf16Args<'_>,
+        args: BranchBf16Args<'_, '_>,
     ) -> Result<(), GpuError> {
         let BranchBf16Args {
             s,
-            cache,
+            caches,
             x,
             pos,
             n_keys,
@@ -633,7 +641,7 @@ impl Binding {
             input,
         } = args;
         self.fits(s, m)?;
-        self.attend_fits(cache, pos, n_keys, m, rope)?;
+        self.attend_fits(&caches, pos, n_keys, m, rope)?;
         if x.len() < m * self.hidden {
             return Err(self.misfit(m));
         }
@@ -661,7 +669,7 @@ impl Binding {
             self.enqueue_qkv(gpu, w, k, s, m)?;
         }
         // SAFETY: caller guarantees valid positions and distinct physical ring rows.
-        unsafe { self.enqueue_attend(gpu, w, k, s, cache, pos, n_keys, m, rope)? };
+        unsafe { self.enqueue_attend(gpu, w, k, s, caches, pos, n_keys, m, rope)? };
         self.enqueue_out(gpu, w, k, s, m)
     }
 
@@ -681,21 +689,21 @@ impl Binding {
         w: &Weights,
         k: &Kernels,
         s: &mut Scratch,
-        cache: &mut Cache,
+        caches: LayerCaches<'_, '_>,
         (x, x1): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
         (pos, n_keys): (&DeviceBuffer<u32>, &DeviceBuffer<u32>),
         m: usize,
         rope: &RopeRows,
     ) -> Result<(), GpuError> {
         self.fits(s, m)?;
-        self.attend_fits(cache, pos, n_keys, m, rope)?;
+        self.attend_fits(&caches, pos, n_keys, m, rope)?;
         if x.len() < m * self.hidden || x1.len() < m * self.hidden {
             return Err(self.misfit(m));
         }
         self.enqueue_norm(gpu, w, s, x, m)?;
         self.enqueue_qkv(gpu, w, k, s, m)?;
         // SAFETY: this method's contract is the stage's.
-        unsafe { self.enqueue_attend(gpu, w, k, s, cache, pos, n_keys, m, rope)? };
+        unsafe { self.enqueue_attend(gpu, w, k, s, caches, pos, n_keys, m, rope)? };
         self.enqueue_out(gpu, w, k, s, m)
     }
 
@@ -724,17 +732,25 @@ impl Binding {
         Ok(())
     }
 
-    /// The cache, the positions and the table fit stage 3 for `m` rows.
+    /// The caches, the positions and the table fit stage 3 for `m` rows: every sequence's store of
+    /// this layer is of its shape, and the sequences' rows cut the `m` rows in order.
     fn attend_fits(
         &self,
-        cache: &Cache,
+        caches: &LayerCaches<'_, '_>,
         pos: &DeviceBuffer<u32>,
         n_keys: &DeviceBuffer<u32>,
         m: usize,
         rope: &RopeRows,
     ) -> Result<(), GpuError> {
-        if cache.capacity != self.capacity
-            || cache.kv != self.kv
+        let fits = |c: &Cache| c.capacity == self.capacity && c.kv == self.kv;
+        let caches_fit = match caches {
+            LayerCaches::One(cache) => fits(cache),
+            LayerCaches::Seqs { seqs, layer } => {
+                cuts(seqs.iter().map(|s| &s.rows), m)
+                    && seqs.iter().all(|s| s.caches.get(*layer).is_some_and(fits))
+            }
+        };
+        if !caches_fit
             || pos.len() < m
             || n_keys.len() < m
             || (self.turn != Turn::None && (rope.width != HEAD || rope.rows() < self.ctx))
@@ -941,7 +957,8 @@ impl Binding {
     /// their append with the v rows to `cache`, and the attention into the scratch's attended
     /// rows ([`Scratch::attended`]). A walk longer than a ring keeps ([`Binding::chunk_rows`]) goes in chunks, each appended
     /// and attended before the next is appended; a row-at-a-time attention longer than the scratch's partial segments hold
-    /// ([`Scratch::new_prompt`]) goes in launches of that many rows.
+    /// ([`Scratch::new_prompt`]) goes in launches of that many rows. Several sequences' rows go one
+    /// sequence after another, each as a walk of its rows alone would.
     ///
     /// # Safety
     /// As [`Binding::enqueue`]'s.
@@ -949,20 +966,61 @@ impl Binding {
         clippy::too_many_arguments,
         reason = "borrowed layer launch state (rust-quality R8)"
     )]
-    pub unsafe fn enqueue_attend(
+    pub unsafe fn enqueue_attend<'c, 's: 'c>(
+        &self,
+        gpu: &Gpu,
+        w: &Weights,
+        k: &Kernels,
+        s: &mut Scratch,
+        caches: impl Into<LayerCaches<'c, 's>>,
+        pos: &DeviceBuffer<u32>,
+        n_keys: &DeviceBuffer<u32>,
+        m: usize,
+        rope: &RopeRows,
+    ) -> Result<(), GpuError> {
+        let caches = caches.into();
+        self.fits(s, m)?;
+        self.attend_fits(&caches, pos, n_keys, m, rope)?;
+        let words = (pos, n_keys);
+        match caches {
+            LayerCaches::One(cache) => {
+                // SAFETY: this method's contract for its one sequence.
+                unsafe { self.attend_rows(gpu, w, k, s, cache, words, (0, m), rope) }
+            }
+            LayerCaches::Seqs { seqs, layer } => {
+                for seq in seqs {
+                    let rows = (seq.rows.start, seq.rows.len());
+                    // SAFETY: this method's contract holds for each sequence's rows over its own
+                    // stores, and `attend_fits` found this layer's among them.
+                    unsafe {
+                        self.attend_rows(gpu, w, k, s, &mut seq.caches[layer], words, rows, rope)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// [`Binding::enqueue_attend`] of one sequence: rows `base .. base + m` of the scratch, of `pos`
+    /// and of `n_keys`, over `cache`.
+    ///
+    /// # Safety
+    /// As [`Binding::enqueue`]'s for those rows.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "borrowed layer launch state (rust-quality R8)"
+    )]
+    unsafe fn attend_rows(
         &self,
         gpu: &Gpu,
         w: &Weights,
         k: &Kernels,
         s: &mut Scratch,
         cache: &mut Cache,
-        pos: &DeviceBuffer<u32>,
-        n_keys: &DeviceBuffer<u32>,
-        m: usize,
+        (pos, n_keys): (&DeviceBuffer<u32>, &DeviceBuffer<u32>),
+        (base, m): (usize, usize),
         rope: &RopeRows,
     ) -> Result<(), GpuError> {
-        self.fits(s, m)?;
-        self.attend_fits(cache, pos, n_keys, m, rope)?;
         let stream = gpu.stream();
         let fault = gpu.layer_sink(self.layer)?;
         let gq = w.f32_buf(WHAT, &self.qnorm)?;
@@ -979,9 +1037,10 @@ impl Binding {
             } => {
                 let (query, key) = (self.heads * HEAD, self.kv * HEAD);
                 let chunk = self.attend_chunk(m);
-                let mut at = 0;
-                while at < m {
-                    let c = (m - at).min(chunk);
+                let end = base + m;
+                let mut at = base;
+                while at < end {
+                    let c = (end - at).min(chunk);
                     let mut q = rows_mut(&mut s.q, (at, c), query)?;
                     let mut sk = rows_mut(&mut s.k, (at, c), key)?;
                     let v = rows_of(&s.v, (at, c), key)?;
@@ -1065,18 +1124,23 @@ impl Binding {
                     ));
                 }
                 let kv = *fmt;
+                let (query, key) = (self.heads * HEAD, self.kv * HEAD);
+                let mut q = rows_mut(&mut s.q, (base, m), query)?;
+                let mut sk = rows_mut(&mut s.k, (base, m), key)?;
+                let v = rows_of(&s.v, (base, m), key)?;
+                let at_pos = rows_of(pos, (base, m), 1)?;
                 // SAFETY: positions are distinct by caller contract; plane holds full `ctx`.
                 unsafe {
                     k.quant.enqueue_append(
                         stream,
                         QuantAppendArgs {
-                            q: &mut s.q,
-                            k: &mut s.k,
-                            v: &s.v,
+                            q: &mut q,
+                            k: &mut sk,
+                            v: &v,
                             gq,
                             gk,
                             table: &rope.table,
-                            pos,
+                            pos: &at_pos,
                             eps: self.eps,
                             n_head: self.heads,
                             n_kv: self.kv,
@@ -1091,10 +1155,11 @@ impl Binding {
                         },
                     )?;
                 }
-                let query = self.heads * HEAD;
-                let mut from = 0;
-                while from < m {
-                    let r = (m - from).min(s.part_rows);
+                drop((q, sk));
+                let end = base + m;
+                let mut from = base;
+                while from < end {
+                    let r = (end - from).min(s.part_rows);
                     k.quant.enqueue_attention(
                         stream,
                         QuantAttnArgs {
@@ -1303,9 +1368,9 @@ pub enum AttnInput {
 }
 
 /// Arguments for [`Binding::enqueue_branch_bf16`].
-pub struct BranchBf16Args<'a> {
+pub struct BranchBf16Args<'a, 's> {
     pub s: &'a mut Scratch,
-    pub cache: &'a mut Cache,
+    pub caches: LayerCaches<'a, 's>,
     pub x: &'a DeviceBuffer<f32>,
     pub pos: &'a DeviceBuffer<u32>,
     pub n_keys: &'a DeviceBuffer<u32>,
@@ -1337,6 +1402,42 @@ pub struct Cache {
     storage: CacheStorage,
     capacity: usize,
     kv: usize,
+}
+
+/// One sequence's rows of a walk, and its caches, one a layer.
+pub struct SeqCaches<'a> {
+    pub rows: Range<usize>,
+    pub caches: &'a mut [Cache],
+}
+
+/// The caches a layer's rows are appended to and attend over.
+pub enum LayerCaches<'a, 's> {
+    /// One sequence's, for every row of the walk.
+    One(&'a mut Cache),
+    /// Layer `layer`'s of several sequences, each for its own rows. The sequences' rows cut the
+    /// walk's in order; anything else is refused by name before the layer's first launch.
+    Seqs {
+        seqs: &'a mut [SeqCaches<'s>],
+        layer: usize,
+    },
+}
+
+impl<'a> From<&'a mut Cache> for LayerCaches<'a, '_> {
+    fn from(cache: &'a mut Cache) -> Self {
+        LayerCaches::One(cache)
+    }
+}
+
+/// Whether `rows` cut `0 .. m` in order, none of them empty.
+fn cuts<'a>(rows: impl IntoIterator<Item = &'a Range<usize>>, m: usize) -> bool {
+    let mut at = 0;
+    for r in rows {
+        if r.start != at || r.end <= at {
+            return false;
+        }
+        at = r.end;
+    }
+    at == m
 }
 
 impl Cache {
@@ -2169,6 +2270,22 @@ mod tests {
     use model::arch::models::Rope;
 
     const BASE: f32 = 1_000_000.0;
+
+    /// Sequences' rows cut a pass in order: a gap, an overlap, an empty range, another order and a
+    /// pass longer or shorter than they cover are each refused.
+    #[test]
+    fn sequences_rows_cut_the_pass_in_order() {
+        let holds = |rows: &[Range<usize>], m| cuts(rows, m);
+        assert!(holds(std::slice::from_ref(&(0..1)), 1));
+        assert!(holds(&[0..3, 3..4, 4..8], 8));
+        assert!(!holds(&[0..3, 4..8], 8));
+        assert!(!holds(&[0..3, 2..8], 8));
+        assert!(!holds(&[0..3, 3..3, 3..8], 8));
+        assert!(!holds(&[3..8, 0..3], 8));
+        assert!(!holds(&[0..3, 3..8], 9));
+        assert!(!holds(&[0..3, 3..8], 7));
+        assert!(!holds(&[], 1));
+    }
 
     fn neox(factors: bool) -> Rope {
         Rope {

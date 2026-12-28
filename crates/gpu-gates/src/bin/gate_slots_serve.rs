@@ -98,7 +98,12 @@ mod gate {
                 listening,
                 file: &file,
                 ctx: CTX,
-                pass: Pass::Turns,
+                // Glimmer runs its busy slots' rows as one pass; the other two step them in turn.
+                pass: if model == "glimmer" {
+                    Pass::One
+                } else {
+                    Pass::Turns
+                },
             },
             &dir,
         )?;

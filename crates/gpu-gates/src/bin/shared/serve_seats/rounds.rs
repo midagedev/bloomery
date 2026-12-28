@@ -184,7 +184,8 @@ where
 /// pass that holds slot 0 last, [`app::Session::step_slots_rounds`]).
 /// A slot whose draft is off rides the pass as a plain row its draft is
 /// told nothing of, as its step alone. A row's answer and lent logits row
-/// are the pass's, bit for bit its step alone, so a sampling or
+/// are the pass's, bit for bit its step alone (a body that states another
+/// rounding aside, [`app::Session::step_slots`]), so a sampling or
 /// id-banning request's ids are its alone ids. Returns the passes it ran;
 /// refused as [`step_rows_one_pass`] refuses, and as the table refuses a
 /// slot past it.

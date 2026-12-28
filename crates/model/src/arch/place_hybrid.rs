@@ -39,6 +39,7 @@ use crate::arch::{coverage, names};
 use crate::placement::accepts::{leg_down_forms, program_of, routed_rule};
 use crate::placement::ctx_ask::{PlanRefusal, Short, Side};
 use crate::placement::elastic;
+use crate::placement::graphs::graph_bytes;
 use crate::placement::kernels::ffn::{RoutedBatch, WideBlock, WideForms};
 use crate::placement::workstation::{self, HostNeed, HostRead, TierLegScratch};
 use crate::placement::{
@@ -571,6 +572,8 @@ pub struct SlotReserve {
     /// For each sequence past the first: what it holds that no position's reach decides and the first
     /// one's is counted with the prompt batch.
     pub each: u64,
+    /// The captured passes the load holds, on a family that bounds them.
+    pub graphs: PassGraphs,
 }
 
 impl SlotReserve {
@@ -579,8 +582,45 @@ impl SlotReserve {
     pub fn bytes(&self, slots: NonZeroUsize) -> u64 {
         match slots.get() as u64 - 1 {
             0 => 0,
-            more => self.pass.saturating_add(self.each.saturating_mul(more)),
+            more => self
+                .pass
+                .saturating_add(self.each.saturating_mul(more))
+                .saturating_add(self.graphs.bytes(slots)),
         }
+    }
+}
+
+/// The captured passes of several sequences a load holds: one for each set of busy sequences, within a bound.
+/// The default holds none that a plan counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PassGraphs {
+    /// The most held at once.
+    pub held: u64,
+    /// The most sequences one pass runs.
+    pub slots: u64,
+    /// A pass's nodes at no sequence, and what each adds.
+    pub nodes: u64,
+    pub nodes_a_slot: u64,
+}
+
+impl PassGraphs {
+    /// The most nodes of one pass of a load of `slots` sequences.
+    #[must_use]
+    pub fn most_nodes(&self, slots: NonZeroUsize) -> u64 {
+        self.nodes + self.nodes_a_slot * self.slots.min(slots.get() as u64)
+    }
+
+    /// The card bytes of the passes a load of `slots` sequences holds: its sets of two busy ones or more, at
+    /// most [`PassGraphs::held`], each as large as the largest.
+    #[must_use]
+    pub fn bytes(&self, slots: NonZeroUsize) -> u64 {
+        let n = slots.get() as u64;
+        let sets = u32::try_from(n)
+            .ok()
+            .and_then(|n| 1u64.checked_shl(n))
+            .map_or(u64::MAX, |all| all - n - 1);
+        sets.min(self.held)
+            .saturating_mul(graph_bytes(self.most_nodes(slots)))
     }
 }
 
@@ -2705,6 +2745,43 @@ pub(crate) fn assert_ring_grows<H: Clone>(
         small.floor
     );
     grown
+}
+
+#[cfg(test)]
+mod slot_reserve_tests {
+    use super::{PassGraphs, SlotReserve};
+    use std::num::NonZeroUsize;
+
+    /// The graphs of a load follow its sets of busy sequences up to the bound, and one sequence reserves nothing.
+    #[test]
+    fn pass_graphs_count_the_sets_of_busy_sequences_within_the_bound() {
+        const MIB: u64 = 1 << 20;
+        let graphs = PassGraphs {
+            held: 16,
+            slots: 8,
+            nodes: 9 * 52 + 8,
+            nodes_a_slot: 3 * 52,
+        };
+        let r = SlotReserve {
+            pass: 5,
+            each: 1,
+            graphs,
+        };
+        let at = |n: usize| r.bytes(NonZeroUsize::new(n).expect("a count"));
+        assert_eq!(at(1), 0);
+        // Sets of two or more: 1, 4, 11, then the bound; 788, 944, 1,100 and 1,724 nodes of 10,752 B in 2 MiB steps.
+        assert_eq!(at(2), 5 + 1 + 10 * MIB);
+        assert_eq!(at(3), 5 + 2 + 4 * 10 * MIB);
+        assert_eq!(at(4), 5 + 3 + 11 * 12 * MIB);
+        assert_eq!(at(8), 5 + 7 + 16 * 18 * MIB);
+        assert_eq!(at(9), 5 + 8 + 16 * 18 * MIB);
+        assert_eq!(at(70), 5 + 69 + 16 * 18 * MIB);
+        let none = SlotReserve {
+            graphs: PassGraphs::default(),
+            ..r
+        };
+        assert_eq!(none.bytes(NonZeroUsize::new(4).expect("a count")), 5 + 3);
+    }
 }
 
 #[cfg(test)]

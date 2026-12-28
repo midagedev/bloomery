@@ -21,7 +21,7 @@ use bloomery_gpu::attention_h128::Binding;
 use bloomery_gpu::draft_taps::TapRowsSink;
 use bloomery_gpu::flash_gqa::window_segments;
 use bloomery_gpu::gemm::{BlockOrder, Gemm32Kernels};
-use bloomery_gpu::model::refuse_reserve_past;
+use bloomery_gpu::model::{SlotRange, refuse_reserve_past};
 use bloomery_gpu::pass_call::{PassCall, Unit};
 use bloomery_gpu::site::{BY_NAME_COLS, ByName};
 use bloomery_gpu::{Gpu, GpuError, Window, WindowMut};
@@ -33,10 +33,11 @@ use model::placement::kernels::gate_up_fp4_col_bytes;
 use model::placement::{CardFormat, Role};
 use models::{Ffn, Mixer};
 
-use crate::body::{Bufs, GlimmerBody, GlimmerModel, HEAD, shape};
+use crate::body::{Bufs, GlimmerBody, GlimmerModel, HEAD, Seq, shape};
 use crate::host::HostRows;
 use crate::prefill::refuse_past_vocab;
-use crate::step::{Fixed, Walk};
+use crate::slots::{SlotWords, no_slot_words, seq_caches};
+use crate::step::{Fixed, Stores, Walk};
 use crate::wide::{DenseArm, FfnWide};
 
 /// What the pass's refusals name.
@@ -351,6 +352,9 @@ pub struct Pass {
     pub(crate) by: ByName,
     pub(crate) wide: FfnWide,
     pub(crate) ids_h: Vec<u32>,
+    /// The words of a pass of several slots' rows, where the plan reserved such passes
+    /// ([`crate::slots::price_slots`]).
+    pub(crate) slots: Option<SlotWords>,
     shape: PassShape,
     planned: u64,
 }
@@ -366,10 +370,16 @@ impl Pass {
     pub fn shape(&self) -> PassShape {
         self.shape
     }
-    /// The device bytes the pass holds.
+    /// The device bytes the pass holds, of the plan's prompt reserve.
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.b.bytes() + self.by.bytes() + self.wide.bytes()
+    }
+    /// The device bytes of the words of several slots' rows, of the plan's slot reserve; 0 on a load
+    /// that runs no such pass.
+    #[must_use]
+    pub fn slot_words_bytes(&self) -> usize {
+        self.slots.as_ref().map_or(0, SlotWords::bytes)
     }
     /// The bytes counted for what the pass holds, before the first buffer.
     #[must_use]
@@ -468,6 +478,7 @@ pub fn attach_shaped(
             (body.hidden, body.ff),
         )?,
         ids_h: vec![0; rows],
+        slots: SlotWords::reserved(gpu, inputs, body.slots_planned)?,
         shape: shape_of,
         planned,
     };
@@ -540,7 +551,7 @@ fn prompt_with(
             w,
             body,
             &mut pass,
-            (ids.len(), at),
+            (ids.len(), Of::Live(at)),
             last.then_some(head),
         );
         body.pass = Some(pass);
@@ -589,7 +600,16 @@ pub(crate) fn upload_on(
     bloomery_gpu::write_u32_async(stream, &mut p.b.s.pos0, at)
 }
 
-/// The walk of a unit of `m` rows from position `at` over the ids [`upload_on`] staged: every layer,
+/// Whose rows a walk's are.
+pub(crate) enum Of<'a, 'p> {
+    /// The live sequence's, at consecutive positions from this one.
+    Live(u32),
+    /// Several slots', each at its own positions ([`SlotWords`]): slot 0's are the live sequence's,
+    /// every other range's the next of the parked ones.
+    Slots(&'a [SlotRange], &'a mut [&'p mut Seq]),
+}
+
+/// The walk of a unit of `m` rows, the sequences' `of` says, over the ids [`upload_on`] staged: every layer,
 /// the draft taps laid in where they are set (planned at `m` rows), and with a head its last
 /// `head.m()` rows through it with the step's logit epilogue — the call's last row for a prompt,
 /// every row for a verify ([`crate::rows`]). A unit takes the dense block's wide arm where
@@ -600,18 +620,18 @@ pub(crate) fn walk_unit(
     w: &bloomery_gpu::weights::Weights,
     body: &mut GlimmerBody,
     p: &mut Pass,
-    (m, at): (usize, u32),
+    (m, of): (usize, Of<'_, '_>),
     head: Option<&mut bloomery_gpu::head::Head>,
 ) -> Result<(), GpuError> {
     let h = body.hidden;
+    let exact = body.rows_exact || (body.slots_exact && matches!(of, Of::Slots(..)));
     let stream = gpu.stream();
     // The attention projections keep their own switch; at a verify's rows the served walk takes their W4A16 arm, the
     // twin the by-name gemv's columns.
-    let wide = !body.rows_exact && p.wide.takes(m);
+    let wide = !exact && p.wide.takes(m);
     p.b.attention.set_narrow(body.attn_narrow);
-    p.b.attention.set_served(!body.rows_exact);
-    p.b.attention
-        .set_wide_fp4(body.attn_fp4 && !body.rows_exact);
+    p.b.attention.set_served(!exact);
+    p.b.attention.set_wide_fp4(body.attn_fp4 && !exact);
     p.b.attention.set_tiles(body.attn_tiles);
     p.wide.set_arm(body.dense);
     p.b.attention.clear_joined();
@@ -665,10 +685,19 @@ pub(crate) fn walk_unit(
         ff: *ff,
         joins,
     };
+    let (at, stores, words) = match of {
+        Of::Live(at) => (at, Stores::One(stores), None),
+        Of::Slots(rows, parked) => {
+            let words = p.slots.as_ref().ok_or_else(no_slot_words)?;
+            let seqs = seq_caches(stores, parked, rows)?;
+            (0, Stores::Seqs(seqs), Some(words.on_card()))
+        }
+    };
     let mut walk = Walk {
         m,
         at,
         stores,
+        words,
         b: &mut p.b,
         by: &mut p.by,
         taps,
@@ -680,6 +709,7 @@ pub(crate) fn walk_unit(
         host.walk(&fx, &mut walk)?;
     }
     fx.layers(&mut walk, None)?;
+    drop(walk);
     if let Some(head) = head {
         let hm = head.m();
         if hm > m {
@@ -687,7 +717,7 @@ pub(crate) fn walk_unit(
         }
         let rows = Window::<f32>::of(&p.b.s.x, (m - hm) * h * size_of::<f32>(), hm * h)?;
         head.input_mut().copy_from_device_raw(&rows, stream)?;
-        head.set_served(!body.rows_exact);
+        head.set_served(!exact);
         head.enqueue_softcapped(gpu, w, body.epilogue)?;
     }
     Ok(())
