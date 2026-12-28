@@ -2469,8 +2469,10 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
   Qwen3-Coder `<tool_call>` ends the span too. A finite budget beside a forced `tool_choice` is a 400. Muse Spark's and
   Muse Glimmer's reasoning is a message to `self`: a budget above 0 caps the one that opens the reply, whose end
   (`<|eom|>`) the server writes when the budget is spent. The model then writes the next message itself, to the user, to a
-  tool or to `self` again, and a later message to `self` is not capped. What the model does after a cut message is not
-  measured. `0` is a 400 there, since the template has no prompt for no thinking (`reasoning_effort: "low"` is its least).
+  tool or to `self` again, and a later message to `self` is not capped. On Muse Glimmer 1.5
+  (`NVFP4`, 0.4.19, greedy, budgets of 16, 64 and 256) the model went on to an answer or a tool call in all 10 requests
+  whose reasoning was cut, but a small budget can cost the answer: one of three questions came out wrong at 16 and 64 and right at 256.
+  Muse Spark is not measured. `0` is a 400 there, since the template has no prompt for no thinking (`reasoning_effort: "low"` is its least).
   Inkling 2's thinking is a block, not a `<think>` span: there `0` is the request for no thinking (below), `-1` or absent
   leaves the model unrestricted, and any other budget is a 400 naming the field. A budget no tracker can spend is refused,
   never accepted and ignored. A request with tools on Inkling 2 can therefore only ask thinking off, never cap it:

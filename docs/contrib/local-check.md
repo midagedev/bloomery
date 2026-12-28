@@ -36,8 +36,8 @@ Paste what each command printed into the pull request: for `contrib-check`, its 
 gate, its summary lines and its exit code. Name the machine as `CONTRIBUTING.md` asks ("Numbers carry their
 conditions"). On every pull request CI runs T0, with the tests of the changed pure crates only, and the clippy job below
 (`.github/workflows/pr.yml`). T0 is two jobs there, `pure tests` and `fmt and script checks`; the check a merge needs,
-`contrib-check t0`, is green only when both are. No command runs the pull request review on your machine: Shingler
-reviews the pull request itself (`.github/review/README.md`).
+`contrib-check t0`, is green only when both are. A maintainer reviews the pull request; the review bot is
+turned off (`.github/review/README.md`).
 
 **The pull-request lint.** The `lint` job runs clippy on the crates the change touches, and on every pure crate as well
 when the root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` or `.cargo/config.toml` changed;

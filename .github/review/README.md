@@ -1,5 +1,8 @@
 # Shingler, the review bot
 
+**Turned off since 2026-12-28** (the workflow is disabled in the repository, the files are kept). `gh workflow enable
+review.yml` turns it on again. The rest of this page says how it works when it is on.
+
 A shingler hammers the slag out of a fresh bloom so the iron can be worked. Shingler does that to pull requests:
 every ready pull request gets one review from the first engine that can (GLM, Claude or Codex;
 `.github/workflows/review.yml`; see Engines), and the review says yes or no: a CLEAN verdict approves, a MUST_FIX verdict requests changes. With no approvals required, a
