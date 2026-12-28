@@ -1,0 +1,14 @@
+# Muse Glimmer 1.5's several chats as one pass, main against the shipped 0.4.19, which steps its chats in turn.
+# One-run diagnostics of 2026-12-28 (512-id prompts, 256 new ids a chat, ctx 1,024 a slot, no lease): 0.4.19 90 to 91 tok/s at 4 chats;
+# main 281 to 288 on the default rows and 225 to 228 under BLOOMERY_SLOT_ROWS=exact; 8 chats 431 to 438 and 260 to 262.
+# Runner: tools/ref/chats-serve.py, 3 arms x 3 rounds of a fresh server. Wall [derived from those walls]: 5..7 min.
+kind: baseline
+question: what total rate do 1, 2, 4 and 8 chats at once get on Muse Glimmer 1.5, and how far is it over 0.4.19's?
+term: total tok/s @ 4 chats, 512-id prompts, 256 new ids each, prompts included, --parallel 8, 4,096 positions a slot, RTX 5090 32 GB
+unit: tok/s
+predict: 270..295
+condition: one lease, the 5090 alone, three rounds, the arms' order turned each round, no compiler on the host
+reason: the diagnostics above, whose slots held 1,024 positions; the walk reads the keys a slot holds, not its room
+decide-in: the release notes and docs/numbers.md take the three rounds' means
+decide-below: under 270: the server's parallel line must say pass=one; then the prompts' share of the wall
+decide-above: over 295: read the answers' lengths and the prompt_n of each chat

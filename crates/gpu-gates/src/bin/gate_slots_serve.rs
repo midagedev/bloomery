@@ -11,6 +11,9 @@
 //! Flint's K/V. FAIL-first: a `swap_seq` that leaves the recurrent stores (or the K/V planes) where
 //! they stand is red.
 //!
+//! Glimmer's recipe names the exact rows (`BLOOMERY_SLOT_ROWS=exact`), whose ids are the ones alone; `slots_together_own`
+//! then holds the rows a server runs with the lever unset. FAIL-first: a pass that reads another slot's K/V is red on it.
+//!
 //! A seat that gets a serve gate of its own runs the clauses there and leaves this table.
 
 #[cfg(feature = "deepseek41")]
@@ -89,30 +92,42 @@ mod gate {
             records(&word).ok_or_else(|| format!("--model {word:?}: {USAGE}"))?;
         std::fs::create_dir_all(&dir)?;
         let file = ref_model_path()?;
-        let ok = serve_gate::second_slot_is_served(
-            &serve_gate::SecondSlot {
-                gate: "gate_slots_serve",
-                model,
-                kinds,
-                load,
-                listening,
-                file: &file,
-                ctx: CTX,
-                // Glimmer runs its busy slots' rows as one pass; the other two step them in turn.
-                pass: if model == "glimmer" {
-                    Pass::One
-                } else {
-                    Pass::Turns
-                },
+        let seat = serve_gate::SecondSlot {
+            gate: "gate_slots_serve",
+            model,
+            kinds,
+            load,
+            listening,
+            file: &file,
+            ctx: CTX,
+            // Glimmer runs its busy slots' rows as one pass; the other two step them in turn.
+            pass: if model == "glimmer" {
+                Pass::One
+            } else {
+                Pass::Turns
             },
-            &dir,
-        )?;
+        };
+        let mut ok = serve_gate::second_slot_is_served(&seat, &dir)?;
+        if model == "glimmer" {
+            // The recipe names the exact rows for the clauses above; the rows a server runs unset are held here.
+            ok &= serve_gate::slots_together_keep_their_own(
+                &seat.slots(),
+                &dir,
+                bloomery_levers::SLOT_ROWS,
+                "slot_rows=fast",
+            )?;
+        }
         if !ok {
             return Err(checks_failed());
         }
         println!(
             "PASSED: gate_slots_serve the {model} seat plans and loads two slots, and two requests \
-             in flight at once answer the ids each answers alone and one slot answers in turn"
+             in flight at once answer the ids each answers alone and one slot answers in turn{}",
+            if model == "glimmer" {
+                "; on the rows of an unset server each keeps to its own answer"
+            } else {
+                ""
+            }
         );
         Ok(())
     }

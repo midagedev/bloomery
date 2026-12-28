@@ -26,7 +26,8 @@
 //! A seat that serves a second slot is held to what its slots do together
 //! ([`slots_together_as_alone`]): two requests in flight at once answer the ids each answers
 //! alone, and the ids one slot answers in turn. [`second_slot_is_served`] is the three slot
-//! clauses in one call ([`SecondSlot`]).
+//! clauses in one call ([`SecondSlot`]). A seat whose pass of several slots rounds otherwise than a
+//! step is held to near ties instead ([`slots_together_keep_their_own`]).
 
 use std::path::Path;
 use std::process::Command;
@@ -402,6 +403,24 @@ impl<'a> SecondSlot<'a> {
             pass,
         }
     }
+
+    /// The seat's servers for the clauses of two slots.
+    pub fn slots(&'a self) -> Slots<'a> {
+        Slots {
+            gate: self.gate,
+            command: Box::new(|| {
+                SeatGate {
+                    model: self.model,
+                    kinds: self.kinds,
+                }
+                .command(self.file)
+            }),
+            slot_ctx: self.ctx,
+            erase: true,
+            pass: self.pass,
+            twist: Twist::default(),
+        }
+    }
 }
 
 /// The slot clauses of a seat whose body holds resident sequences: [`plan_names_the_slots`],
@@ -411,20 +430,7 @@ impl<'a> SecondSlot<'a> {
 /// it stands parts the ids of `slots_together_as_alone`.
 pub fn second_slot_is_served(c: &SecondSlot, dir: &Path) -> Result<bool, GateError> {
     let mut ok = plans_two_slots(c, dir)?;
-    let slots = Slots {
-        gate: c.gate,
-        command: Box::new(|| {
-            SeatGate {
-                model: c.model,
-                kinds: c.kinds,
-            }
-            .command(c.file)
-        }),
-        slot_ctx: c.ctx,
-        erase: true,
-        pass: c.pass,
-        twist: Twist::default(),
-    };
+    let slots = c.slots();
     ok &= slots_together_as_alone(&slots, dir)?;
     let err_log = dir.join("slots-together").join("two").join("server.err");
     match loads_two_slots((c.kinds, c.load, c.listening), c.ctx, &err_log) {
@@ -1807,6 +1813,173 @@ fn two_slot_steps(
     // The twist pair, on the same server.
     *ok &= twist_pair(s, two, &td)?;
     Ok([first.ran[0].ids.clone(), first.ran[1].ids.clone()])
+}
+
+/// The request pairs of [`slots_together_keep_their_own`]: [`TOGETHER_P`]'s and two more, since a wrong store can still name
+/// a near tie on one pair.
+const OWN_P: [[&str; 2]; 3] = [
+    TOGETHER_P,
+    [
+        "To boil an egg, first",
+        "The capital of France is Paris, and the capital of Japan is",
+    ],
+    [
+        "fn main() { let mut total = 0; for i in 0..10 {",
+        "Once upon a time there was a small fox who lived near a river and",
+    ],
+];
+
+/// How far under the id its answer alone takes, in nats, the id a chat takes beside another may lie where the two part. Over
+/// 20 chats of 48 corpus ids each on the Glimmer fixture the farthest lay 0.129 under on an RTX 5090 and 0.130 on a GB10
+/// [measured 2026-12-28]; the band is twice that. How many ids the two share says nothing: a sound chat parted after one.
+const OWN_NATS: f64 = 0.26;
+
+/// The candidates the answer alone names at each position.
+const OWN_PROBS: u64 = 10;
+
+/// The fewest decode rounds of both slots a pair makes, of the 63 two answers of [`TOGETHER_N`] ids can share.
+const OWN_ROUNDS: f64 = 32.0;
+
+/// The clause of [`slots_together_keep_their_own`].
+const OWN: &str = "slots_together_own";
+
+/// How far `id` lies under the id answered at position `at` of an answer's `completion_probabilities`, in nats; `None` where
+/// it is no candidate there. The best candidate is not the measure: the candidates are read before `ignore_eos` takes the end
+/// token out, so it can be one no answer may take.
+fn under_the_answered(
+    probs: &serde_json::Value,
+    at: usize,
+    id: u32,
+) -> Result<Option<f64>, GateError> {
+    let there = &probs[at];
+    let answered = there["logprob"]
+        .as_f64()
+        .ok_or_else(|| format!("no logprob at position {at} of the answer alone: {there}"))?;
+    let top = there["top_logprobs"]
+        .as_array()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| format!("no candidates at position {at} of the answer alone"))?;
+    for c in top {
+        if c["id"].as_u64() == Some(u64::from(id)) {
+            let own = c["logprob"]
+                .as_f64()
+                .ok_or_else(|| format!("position {at}: a candidate without a logprob: {c}"))?;
+            return Ok(Some(answered - own));
+        }
+    }
+    Ok(None)
+}
+
+/// `slots_together_own`: on a seat whose pass of several slots rounds otherwise than a step, so that a chat's ids can part
+/// from its ids alone (Muse Glimmer's under `BLOOMERY_SLOT_ROWS` unset, removed from the server's environment here), a server
+/// of two slots answers each of two overlapping requests as its own: the first id that parts from the answer alone on that
+/// server lies within [`OWN_NATS`] of the id answered there, a near tie the rounding turned. Each pair makes [`OWN_ROUNDS`]
+/// rounds of both slots or more, every answer is whole, and the load line names `rows` as the arm that ran.
+/// [`slots_together_as_alone`] holds the ids whole where the rows are the step's.
+pub fn slots_together_keep_their_own(
+    s: &Slots,
+    dir: &Path,
+    lever: &str,
+    rows: &str,
+) -> Result<bool, GateError> {
+    let mut ok = true;
+    if !tier::run_clause(OWN, Tag::SelfConsistency)? {
+        return Ok(ok);
+    }
+    let d = dir.join("slots-own");
+    std::fs::create_dir_all(&d)?;
+    let unset = Slots {
+        gate: s.gate,
+        command: Box::new(|| {
+            let (mut cmd, args) = (s.command)()?;
+            set_levers(&mut cmd, &[(lever, None)]);
+            Ok((cmd, args))
+        }),
+        slot_ctx: s.slot_ctx,
+        erase: s.erase,
+        pass: s.pass,
+        twist: s.twist,
+    };
+    let (served, addr, err_log) = slots_server(&unset, &d, "two", 2, false)?;
+    let mut two = Two {
+        s: &unset,
+        dir: &d,
+        residency_off: false,
+        served,
+        addr,
+        restarts: 0,
+    };
+    let log = std::fs::read_to_string(&err_log)?;
+    let named = log
+        .lines()
+        .filter(|l| l.starts_with("load "))
+        .any(|l| l.split(' ').any(|w| w == rows));
+    let (mut own, mut together_enough) = (0, 0);
+    for (k, prompts) in OWN_P.iter().enumerate() {
+        let bodies = prompts.map(|p| {
+            let mut body = plain_body(p, TOGETHER_N);
+            body["ignore_eos"] = json!(true);
+            body
+        });
+        let addr = two.fresh()?;
+        let names = [format!("own_{k}_a"), format!("own_{k}_b")];
+        let pair = together(
+            &addr,
+            &d,
+            (names[0].as_str(), &bodies[0]),
+            (names[1].as_str(), &bodies[1]),
+        )?;
+        println!("slots: pair {k}: {} rounds of both slots", pair.rounds2);
+        together_enough += usize::from(pair.rounds2 >= OWN_ROUNDS);
+        for (i, (beside, mut body)) in pair.ran.iter().zip(bodies).enumerate() {
+            body["n_probs"] = json!(OWN_PROBS);
+            let addr = two.fresh()?;
+            let name = format!("own_{k}_alone_{i}");
+            let alone = ran(&addr, &d, &name, &body)?;
+            for (what, ids) in [("beside another", &beside.ids), ("alone", &alone.ids)] {
+                if ids.len() as u64 != TOGETHER_N {
+                    return Err(format!(
+                        "pair {k} request {i} answered {} ids {what}, not {TOGETHER_N}",
+                        ids.len()
+                    )
+                    .into());
+                }
+            }
+            let answer: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(d.join(format!("{name}.json")))?)?;
+            let kept = match first_apart(&beside.ids, &alone.ids) {
+                None => {
+                    println!("slots: pair {k} request {i}: the {TOGETHER_N} ids alone");
+                    true
+                }
+                Some(at) => {
+                    let probs = &answer["completion_probabilities"];
+                    let under = under_the_answered(probs, at, beside.ids[at])?;
+                    println!(
+                        "slots: pair {k} request {i}: parts from its answer alone at {at}, its id there {}",
+                        under.map_or_else(
+                            || format!("none of the {OWN_PROBS} best"),
+                            |u| format!("{u:.4} nats under the one alone"),
+                        )
+                    );
+                    under.is_some_and(|u| u <= OWN_NATS)
+                }
+            };
+            own += usize::from(kept);
+        }
+    }
+    println!("two-slot server stopped: {}", two.served.stop()?);
+    let pairs = OWN_P.len();
+    println!(
+        "slots: own {own}/{}, pairs of {OWN_ROUNDS} rounds together or more {together_enough}/{pairs}, the load line names {rows}: {named}",
+        2 * pairs
+    );
+    check(
+        &mut ok,
+        OWN,
+        own == 2 * pairs && together_enough == pairs && named,
+    );
+    Ok(ok)
 }
 
 /// The two greedy requests of steps 1 to 3.
