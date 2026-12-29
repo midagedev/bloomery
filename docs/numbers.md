@@ -281,6 +281,9 @@ tokens over the wall from the first request to the last answer, prompts included
 | DGX Spark | 512 | 4 | 12.7 | **41.9** | 3.30x | |
 | DGX Spark | 512 | 8 | 12.7 | **65.9** | 5.19x | |
 
+The same two binaries on tape, RTX 5090, 512-id prompts, one recording each (2026-12-29), by chats at once: 0.4.19 [1](https://tape.midagedev.com/r/hhyrawgk8k8futhb9bmc), [2](https://tape.midagedev.com/r/9q25jv3u4j7mbmatxm5p), [4](https://tape.midagedev.com/r/yttrzdpepk6599zu4hx2), [8](https://tape.midagedev.com/r/krdjnkeiuf8azc7r42hd);
+0.4.20 [1](https://tape.midagedev.com/r/7nrhyzznqd9syub8u3br), [2](https://tape.midagedev.com/r/yfx5z5qse4uviz93pbdg), [4](https://tape.midagedev.com/r/nr5g96h4da22wpw5wktp), [8](https://tape.midagedev.com/r/9gnp27zvmkkxxnwt29qn). A tape is a witness beside the row, not the row.
+
 The rounds of 0.4.20's default lie within 2 % of their mean. The sittings before the release, on main:
 
 One RTX 5090 (600 W, driver `615.71.09`), 2026-12-28, 256 new tokens a chat, mean of 3 rounds, tok/s ([`glimchats`](cards/glimchats.card)):
