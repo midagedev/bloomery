@@ -320,6 +320,30 @@ fn chains() -> Vec<(&'static str, Option<SamplingParams>)> {
     ]
 }
 
+/// The pick of `row` where every head of `walk` fixes the next id alike, and whether it is
+/// not that id: read from the bytes of every id of the vocabulary, none of which writes a
+/// part of a special token.
+fn own_pick(walk: &Walk, row: &[f32]) -> (u32, bool) {
+    let own = walk.fixed_id().expect("a fixed id");
+    let writes = |id: u32| {
+        walk.heads.iter().any(|h| {
+            let text = walk.forced_text(h);
+            let text = text.map(|(f, at)| &f.text.as_bytes()[at..f.plain(at)]);
+            walk.vocab.is_text(id) && text.is_some_and(|t| t.starts_with(walk.vocab.bytes(id)))
+        })
+    };
+    let mut pick = own;
+    if walk.model_spells {
+        for id in (0..row.len() as u32).filter(|&id| id == own || writes(id)) {
+            let (l, most) = (row[id as usize], row[pick as usize]);
+            if l > most || l == most && id < pick {
+                pick = id;
+            }
+        }
+    }
+    (pick, pick != own)
+}
+
 /// How the picks of one chain were made.
 #[derive(Default, Debug)]
 struct Made {
@@ -336,9 +360,12 @@ struct Made {
 /// row whole, for every chain: the ids, the draws after them (one more or less
 /// parts the rest of the walk) and the counts of the picks, the overruled ones
 /// among them. The plain chains read few rows whole; those that need the whole
-/// row's statistics read each.
-/// Mutants: [`Draw::pick_listed`] answering the best allowed id where the list
-/// does not decide; `Sampler::sample_allowed` counting the forbidden ids among its
+/// row's statistics read each. Where the program fixes the text the id is its own, or
+/// where the model spells it the likeliest that writes it, no draw of any chain.
+/// Mutants: [`Walk::spelled`] or [`Walk::choose_listed`] with the program's own id where
+/// another writes its text; a draw of the request's sampler there; [`Walk::fixed_next`]
+/// blind to the other ids; [`Draw::pick_listed`] answering the best allowed id where the
+/// list does not decide; `Sampler::sample_allowed` counting the forbidden ids among its
 /// `top_k`; [`Walk::choose_top`] taking an argmax the program does not allow, or
 /// for an id it fixes otherwise; [`Walk::choose_listed`] counting no overruled
 /// pick, or each one.
@@ -348,11 +375,14 @@ fn the_best_of_a_row_picks_what_the_whole_row_does() {
     for (chain, params) in chains() {
         let mut rng = Rng(0x51A5_70C3_2EE9_64BD);
         let mut made = Made::default();
-        let mut overruled = 0;
+        let (mut overruled, mut spelled) = (0, 0);
         for _ in 0..3 {
             let all = formats();
             let some = [(); 3].map(|()| all[rng.below(all.len())]);
-            for (tok, what, start) in starts(&mut rng, &some) {
+            for (tok, what, mut start) in starts(&mut rng, &some) {
+                if rng.below(2) == 0 {
+                    start.let_model_spell();
+                }
                 let vocab = Vocab::read(&*tok);
                 let n = vocab.n_vocab();
                 let sampler = || params.as_ref().map(|p| factory(p).expect("a chain"));
@@ -366,7 +396,8 @@ fn the_best_of_a_row_picks_what_the_whole_row_does() {
                     }
                     let row = a_row(&mut rng, &vocab);
                     let spent = whole.spent();
-                    let fixed = whole.fixed_next();
+                    let fixed = whole.fixes();
+                    let own = fixed.then(|| own_pick(&whole, &row));
                     let recent = &history[history.len().saturating_sub(12)..];
                     let mut draw = match a.as_mut() {
                         Some(sampler) => Draw::Sampled {
@@ -382,7 +413,8 @@ fn the_best_of_a_row_picks_what_the_whole_row_does() {
                     let mut best = Vec::new();
                     sampler::best_of(&row, k, &mut best);
                     let best: Vec<(u32, f32)> = best.iter().map(|c| (c.id, c.logit)).collect();
-                    let top = (b.is_none()).then(|| short.choose_top(best[0].0)).flatten();
+                    let greedily = b.is_none() || fixed;
+                    let top = greedily.then(|| short.choose_top(best[0].0)).flatten();
                     let mut draw = match b.as_mut() {
                         Some(sampler) => Draw::Sampled {
                             sampler,
@@ -403,6 +435,10 @@ fn the_best_of_a_row_picks_what_the_whole_row_does() {
                     }
                     let at = format!("{chain}: {what}: step {step}, the best {k}");
                     assert_eq!(got.expect("a pick"), want, "{at}");
+                    if let Some((id, others)) = own {
+                        assert_eq!(want, id, "{at}");
+                        spelled += usize::from(others);
+                    }
                     assert_eq!(short.picks, whole.picks, "{at}");
                     history.push(want);
                     if spent {
@@ -412,9 +448,10 @@ fn the_best_of_a_row_picks_what_the_whole_row_does() {
                 overruled += whole.picks.overruled;
             }
         }
-        println!("{chain}: {made:?}, {overruled} overruled");
+        println!("{chain}: {made:?}, {overruled} overruled, {spelled} spelled otherwise");
         let picks = made.unread + made.listed + made.whole;
         assert!(picks > 300 && overruled > 30, "{chain}: {made:?}");
+        assert!(spelled > 20, "{chain}: {spelled}");
         match chain {
             "greedy" => assert!(made.unread > 0 && made.listed > 0 && made.whole > 0),
             // The chains the best of a row never decides: no `top_k`, a penalty that

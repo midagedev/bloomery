@@ -81,16 +81,19 @@
 //! read to the best logits its own draw reads or, for a greedy watch that
 //! changes no row, not at all ([`Pick::takes_argmax`]); the same steps, their
 //! rows unread, read once the argmax is known to move or launched ahead where
-//! that request's are ([`Gen::step`]). Those rows are too little for the
-//! program, so such a pass ends with the opener's id ([`Pick::ends_pass`]):
-//! what it ran past that id is taken back as a rejected proposal is, and the
-//! next id is the program's, from the next step or pass. A step
+//! that request's are ([`Gen::step`]). From the opener to the call's close the
+//! request reads its rows as any program's does, and a pass runs through the
+//! opener, the call and its close: a row whose best leaves the program's pick
+//! open is read whole, wherever the pass began. The model spells the text the
+//! program fixes there ([`Walk::let_model_spell`]), so a call takes the passes
+//! its ids take with nothing held, and none of its text is fed apart. A step
 //! launched ahead of the opener was the opener's own: the call after it takes
-//! that step and reads its row. From the opener to the call's close the
-//! request reads its rows as any program's does, and a pass that starts there
-//! runs through the close and through an opener after it. On an engine
-//! that drafts greedy requests alone the greedy watch passes its free text
-//! ([`Engine::drafts_watched`]) and steps its calls. Where the opener's id
+//! that step and reads its row. On an engine that drafts greedy requests alone
+//! the greedy watch passes its free text ([`Engine::drafts_watched`]) and steps
+//! its calls. Such a pass reads no row, so it ends with the opener's id
+//! ([`Pick::ends_pass`]): what it ran past that id is taken back as a rejected
+//! proposal is, and the next id is the program's, from the next step. Where the
+//! opener's id
 //! also wrote text past the opener that the program does not start with, the
 //! refusal is returned once that id is taken, after its stop words: a stop
 //! word that matches the opener ends the request as a stop word does.
@@ -117,7 +120,11 @@
 //! fixed ids in its history before each draw, so each takes the step arm.
 //! A run shorter than [`MIN_FILL`] ids is taken as the step arm takes it: a
 //! call of one id is no cheaper than the step it replaces. On a drafting
-//! engine either arm's picks ride its passes where it would step.
+//! engine either arm's picks ride its passes where it would step, and so do a
+//! watched call's runs: feeding one takes a prompt call and a step and drafts
+//! nothing after it, the time of two or three passes [derived], which write nearly
+//! every run a tool call has; and where a run is fed, its ids would hang on where
+//! the pass before it ended.
 //!
 //! A request runs as a [`Gen`], one engine call at a time, so the engine
 //! thread can make one call of several slots' steps: each running request's
@@ -739,10 +746,9 @@ struct Pick {
     /// The rows answered since the pick was last lent to a pass
     /// ([`Gen::lend_out`]): the place among the pass's rows a refusal names.
     answered: usize,
-    /// Whether the pass the pick is lent to started in free text and reads its
-    /// rows only as far as the request's own draw does ([`Gen::pass_best`]):
-    /// too little for a program's pick, so a watch's pass ends with its call
-    /// opener.
+    /// Whether the pass the pick is lent to can read no row for a program's pick:
+    /// a watch's free text on an engine that drafts greedy requests alone, whose
+    /// pass ends with the call opener ([`Pick::ends_pass`]).
     partial: bool,
     /// Whether the pass the pick is lent to was asked for each row's best alone:
     /// a program's id its best does not decide is then drawn from no row but one
@@ -908,17 +914,21 @@ impl Pick {
     }
 
     /// Whether the next id is `argmax`, its row's, with no logit read, and then
-    /// taken: free text ([`Pick::takes_argmax`]), or the pick of a greedy
-    /// request's program that allows it ([`Walk::choose_top`]).
+    /// taken: free text ([`Pick::takes_argmax`]), or the pick of a program that
+    /// allows it ([`Walk::choose_top`]) for a greedy request, and for any where the
+    /// program fixes the text, whose pick is no draw ([`Walk::fixes`]).
     fn take_argmax(&mut self, argmax: u32) -> bool {
         if self.takes_argmax() {
             self.took(argmax);
             return true;
         }
-        if !self.picks_from_best() || !self.greedy {
+        if !self.picks_from_best() {
             return false;
         }
         let walk = self.walk.as_mut().expect("a program that picks");
+        if !self.greedy && !walk.fixes() {
+            return false;
+        }
         let Some(picked) = walk.choose_top(argmax) else {
             return false;
         };
@@ -990,9 +1000,8 @@ impl Pick {
         self.cut && !self.partial && self.refused.is_none() && self.follows()
     }
 
-    /// Whether the pass the pick is lent to ends with the id just taken: its
-    /// rows are read for free text alone, and the next id is the program's,
-    /// or refused.
+    /// Whether the pass the pick is lent to ends with the id just taken: it reads
+    /// no row, and the next id is the program's, or refused.
     fn ends_pass(&mut self) -> bool {
         self.partial && self.free.is_some() && !self.watches()
     }
@@ -1090,7 +1099,7 @@ impl Pick {
         }
         let walk = self.walk.as_mut().expect("a program that picks");
         let script_active = self.script.as_ref().is_some_and(ScriptGuard::active);
-        let steer = if (self.bias.add.is_empty() && !script_active) || walk.fixed_next() {
+        let steer = if (self.bias.add.is_empty() && !script_active) || walk.fixes() {
             row
         } else {
             self.bias.apply(row, false, &mut self.biased_row);
@@ -1120,7 +1129,7 @@ impl Pick {
     /// draws from a copy) or the engine's argmax, which a greedy request whose
     /// change cannot move it takes as the step gave it. Past a
     /// refusal the pick is the argmax, never taken. A program's pick asked of
-    /// a pass that reads its rows for free text alone is refused by name: the
+    /// a pass that reads no row for it is refused by name: the
     /// pass went on past the id it ends with ([`Pick::ends_pass`]); and so is
     /// one asked of a row that may be cut to its best, whose missing ids the
     /// program may allow.
@@ -4679,6 +4688,13 @@ impl Gen {
         let passes = passes_of(&mut pick, slot.engine.as_ref());
         let steps = passes == Passes::Never;
         let rows = if steps { 1 } else { engine_rows };
+        // Passes that read every row write a watched call as the model spells it, and
+        // the steps between them take the same ids from the same rows.
+        if rows > 1 && passes == Passes::Always {
+            for walk in pick.walk.iter_mut().chain(&mut pick.held) {
+                walk.let_model_spell();
+            }
+        }
         let draft_off = (engine_rows > 1 && steps).then(|| plain_why(p, greedy, &pick));
         struct LentPick(Arc<Mutex<Pick>>);
         impl SamplerDraw for LentPick {
@@ -5531,7 +5547,9 @@ impl Gen {
 
     /// Whether the ids the program fixes after `tok`, just taken, are fed as
     /// a call: [`MIN_FILL`] of them at least, and no more than the ids the
-    /// request may still generate and the positions the cache has left. The
+    /// request may still generate and the positions the cache has left. None is
+    /// fed of a call that passes write as the model spells it
+    /// ([`Walk::let_model_spell`]). The
     /// run's ids are then taken from the walk and held in [`Gen::span`]. When
     /// the step arm would step the run's last id too (the request may
     /// generate past the run and the cache holds its position), the span's
@@ -5544,7 +5562,7 @@ impl Gen {
         let Some(walk) = self.pick.walk.as_mut() else {
             return false;
         };
-        if !walk.fixed_next() {
+        if walk.model_spells() || !walk.fixed_next() {
             return false;
         }
         let (n, len) = (self.n, self.generated.len());
@@ -5675,8 +5693,9 @@ impl Gen {
 
     /// The most of a row's best logits the pick reads in the pass that
     /// starts now ([`Engine::advance_sampled`]'s `best`): the request's own
-    /// draw's ([`Gen::best`]) in free text, a watch's pass ending with its
-    /// call opener ([`Pick::ends_pass`]). A pass that starts inside a program
+    /// draw's ([`Gen::best`]) in free text, a program's pick past the call opener
+    /// asking for its row whole where those do not decide it
+    /// ([`Pick::reads_whole`]). A pass that starts inside a program
     /// reads [`HELD_BEST`], and can go on past its close into free text, whose
     /// draw must find its own best among them: a request that reads more in free
     /// text, or whose program picks from no list, has whole rows there.
@@ -5694,7 +5713,7 @@ impl Gen {
     fn lend_out(&mut self, best: Option<usize>) {
         self.pick.answered = 0;
         self.pick.cut = best.is_some();
-        self.pick.partial = self.pick.cut && !self.pick.follows();
+        self.pick.partial = self.free_only;
         self.lend();
     }
 

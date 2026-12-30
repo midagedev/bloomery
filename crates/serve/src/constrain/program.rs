@@ -53,7 +53,9 @@
 //! A greedy pick is the largest logit among the allowed ids, ties to the lowest
 //! id ([`sampling::greedy_in`]): the engine's argmax rule over the allowed set.
 //! The walk reads no row at an id every head fixes alike: a forced id, or the
-//! only child of a choice's node ([`Walk::fixed_next`]).
+//! only child of a choice's node ([`Walk::fixed_next`]). In a watched call whose text
+//! the model spells ([`Walk::let_model_spell`]) that holds where one id alone can
+//! write it, and elsewhere the pick is the greedy one among those that can.
 //!
 //! Elsewhere a pick asks the program about the row's best ids alone where they
 //! decide it, one id at a time ([`Walk::admits`]), and reads the vocabulary only
@@ -3182,7 +3184,7 @@ pub(crate) struct Picks {
     /// Those of a watched call's names, listed values and markup at which the row's
     /// likeliest id was one the program does not allow: the call the client reads parts
     /// there from the one the model had in mind. A value the model writes as it likes is
-    /// not in it, nor an id the program fixes, before which no row is read.
+    /// not in it, nor a place where the program fixes the text, however it is spelled.
     pub overruled: usize,
 }
 
@@ -3230,6 +3232,8 @@ pub(crate) struct Walk {
     vocab: Arc<Vocab>,
     /// Whether the program is a watched call's ([`Env::watched`]).
     by_text: bool,
+    /// Whether the model spells the text the program fixes ([`Walk::let_model_spell`]).
+    model_spells: bool,
     taken: usize,
     picks: Picks,
     watch: Option<Watch>,
@@ -3280,6 +3284,7 @@ impl Walk {
             rules: Arc::clone(&c.rules),
             vocab: Arc::clone(&c.vocab),
             by_text: c.by_text,
+            model_spells: false,
             taken: 0,
             picks: Picks::default(),
             watch: c.watch.clone(),
@@ -3293,6 +3298,22 @@ impl Walk {
     /// id allowed, none forced.
     pub(crate) fn waiting(&self) -> bool {
         self.waiting.is_some() && self.heads.is_empty()
+    }
+
+    /// From here the model spells the text a watched call's program fixes: where more ids
+    /// than the program's own write it, the pick is the likeliest of them, by the greedy
+    /// rule for every request, so a sampled one draws no more often than where the program's
+    /// own id is taken. For a request whose passes read every row: its draft writes the
+    /// markup as the model would, and an id swapped for another of the same text would end
+    /// the pass there. Any other program keeps its own ids.
+    pub(crate) fn let_model_spell(&mut self) {
+        self.model_spells = self.by_text;
+    }
+
+    /// Whether the model spells the program's text ([`Walk::let_model_spell`]): no run of
+    /// it is fed.
+    pub(crate) fn model_spells(&self) -> bool {
+        self.model_spells
     }
 
     /// Whether the program is a watched call's: its picks count
@@ -4768,9 +4789,17 @@ impl Walk {
     }
 
     /// Whether the next id is the program's alone to give: one every head
-    /// fixes alike, a forced id or the only child of a choice's node.
+    /// fixes alike, a forced id or the only child of a choice's node, and where
+    /// the model spells the text ([`Walk::let_model_spell`]) one no other id could stand for.
     /// [`Walk::choose`] reads no row for it.
     pub(crate) fn fixed_next(&mut self) -> bool {
+        self.fixes()
+            && !(self.model_spells && self.heads.iter().any(|h| !self.splits(h).is_empty()))
+    }
+
+    /// Whether every head fixes the next id alike, however the model may spell its
+    /// text: the pick there is no draw, and neither a bias nor a filter steers it.
+    pub(crate) fn fixes(&mut self) -> bool {
         self.settle();
         self.fixed_id().is_some()
     }
@@ -4990,7 +5019,8 @@ impl Walk {
         self.choose_by(row, row, &mut Draw::Greedy)
     }
 
-    /// The next id: the fixed one, or `draw`'s pick from `row` among the ids
+    /// The next id: the fixed one, as the model spells it where it does
+    /// ([`Walk::let_model_spell`]), or `draw`'s pick from `row` among the ids
     /// the program allows here; the walk then stands past it. `evidence` is the
     /// engine's own row, the one a decision's logits are read from ([`Kid`]): `row` is
     /// a copy a bias or the script filter changed to steer the pick, and the
@@ -5009,13 +5039,25 @@ impl Walk {
         }
         self.settle();
         let id = match self.fixed_id() {
-            Some(id) => id,
+            Some(id) => self.spelled(id, row),
             None => {
                 self.prime();
                 self.pick(row, evidence, draw)?
             }
         };
         self.take(id)
+    }
+
+    /// The id that writes the text the program fixes here, `id` its own: where the model
+    /// spells it, the largest logit of `row` among the ids that write it, and `id` where
+    /// none has one.
+    fn spelled(&self, id: u32, row: &[f32]) -> u32 {
+        if !self.model_spells {
+            return id;
+        }
+        sampling::greedy_in(row, self.choices(row.len()))
+            .filter(|&spelled| row[spelled as usize].is_finite())
+            .unwrap_or(id)
     }
 
     /// Whether a pick here may leave its row unread or read its best alone
@@ -5026,7 +5068,7 @@ impl Walk {
     }
 
     /// Whether the next id needs no logit read once the engine names its row's `argmax`: the
-    /// id is fixed, or it is `argmax` itself.
+    /// id is fixed and no other could write its text, or it is `argmax` itself.
     pub(crate) fn settled_by(&mut self, argmax: u32) -> bool {
         self.picks_unread() && (self.fixed_next() || self.allows(argmax))
     }
@@ -5034,19 +5076,25 @@ impl Walk {
     /// Whether the program allows `id` here, a pick's place ([`Walk::settle`]).
     fn allows(&mut self, id: u32) -> bool {
         self.prime();
+        self.admitted(id)
+    }
+
+    /// Whether a head allows `id`, where every head's end ids are read ([`Walk::prime`]).
+    fn admitted(&self, id: u32) -> bool {
         self.heads.iter().any(|h| self.admits(h)(id))
     }
 
     /// [`Walk::choose`] where the pick is `argmax`, the engine's own of the row it is made
-    /// from: the id the program fixes, or one it allows. `None`, the walk where it was, where
+    /// from: the id the program fixes, another that writes its text where the model spells it
+    /// ([`Walk::let_model_spell`]), or one it allows. `None`, the walk where it was, where
     /// the pick is another id: one the program fixes, or one that needs logits.
     pub(crate) fn choose_top(&mut self, argmax: u32) -> Option<Result<u32, StepError>> {
         if !self.picks_unread() {
             return None;
         }
         match self.fixed_id() {
-            Some(id) if id != argmax => return None,
-            Some(_) => {}
+            Some(id) if id == argmax || self.model_spells && self.allows(argmax) => {}
+            Some(_) => return None,
             None if self.allows(argmax) => self.count_pick(),
             None => return None,
         }
@@ -5066,7 +5114,13 @@ impl Walk {
         if !self.picks_unread() {
             return None;
         }
-        if let Some(id) = self.fixed_id() {
+        if self.fixed_next() {
+            return self.fixed_id().map(|id| self.take(id));
+        }
+        if self.fixed_id().is_some() {
+            // The first of the list that writes the text is the row's likeliest that does.
+            let writes = |&&(id, l): &&(u32, f32)| l.is_finite() && self.admitted(id);
+            let &(id, _) = best.iter().find(writes)?;
             return Some(self.take(id));
         }
         self.prime();

@@ -220,10 +220,9 @@ fn a_held_call_goes_on_with_its_written_names_across_passes() {
                         cut.extend(ends.into_iter().filter(|i| inside.contains(i)));
                     }
                 }
-                // On the jump arm a name is a pass's only until one name is left that begins so.
-                let least = if jump { 4 } else { inside.len() };
-                assert!(
-                    cut.len() >= least,
+                assert_eq!(
+                    cut.len(),
+                    inside.len(),
                     "{format:?} {draw} jump={jump}: passes ended at {cut:?} of {inside:?}"
                 );
             }

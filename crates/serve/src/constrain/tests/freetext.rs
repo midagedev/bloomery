@@ -3,12 +3,14 @@
 //! reads the same logits, and from the opener on every id is the program's
 //! pick of its row, whatever the engine had run past it.
 
+use super::super::Draw;
 use super::*;
-use crate::engine::{Ahead, HELD_BEST, SamplerFactory, SlotPass};
-use crate::genloop::{Gen, Need};
+use crate::engine::{Ahead, SamplerFactory, SlotPass};
+use crate::genloop::{Gen, Need, sampler_of};
 use crate::media::Held;
 
 pub(crate) mod held;
+pub(crate) mod short;
 mod window;
 
 /// What an engine declares, and how its draft does.
@@ -24,6 +26,8 @@ struct Can {
     late: bool,
     /// [`Engine::next_ahead`] launches the answer's step.
     ahead: bool,
+    /// [`Engine::steps_answer_tail`].
+    tail: bool,
 }
 
 /// One row a call, its logits read with the call where asked for.
@@ -33,6 +37,7 @@ const STEPS: Can = Can {
     sampled: false,
     late: false,
     ahead: false,
+    tail: false,
 };
 const LATE: Can = Can {
     late: true,
@@ -393,6 +398,9 @@ impl Engine for Fast {
     fn drafts_sampled(&self) -> bool {
         self.can.draft > 0 && self.can.sampled
     }
+    fn steps_answer_tail(&self) -> bool {
+        self.can.tail
+    }
     fn drafts_watched(&self) -> bool {
         self.can.draft > 0
     }
@@ -475,6 +483,47 @@ fn try_make(model: &Model, can: Can, jump: bool, p: &GenParams) -> Result<Made, 
 
 fn make(model: &Model, can: Can, jump: bool, p: &GenParams) -> Made {
     try_make(model, can, jump, p).unwrap_or_else(|e| panic!("{can:?}: {e}"))
+}
+
+/// The answer of `p`, a watched request, one id at a time from whole rows with no
+/// engine: in free text the request's draw, in a call the walk's pick, the text the
+/// program fixes spelled as the model does where `can` drafts held calls.
+fn stepped(model: &Model, can: Can, p: &GenParams) -> Vec<u32> {
+    let c = p.constraint.as_ref().expect("a watched request");
+    let mut walk = Walk::new(c, false);
+    if can.draft > 0 && can.sampled {
+        walk.let_model_spell();
+    }
+    let mut sampler = sampler_of(&factory(), p).expect("the sampler takes it");
+    let (mut fed, mut masked) = (model.tok.encode(PROMPT), Vec::new());
+    let (mut dec, mut out) = (model.tok.decoder(), Vec::new());
+    for _ in 0..p.n_predict {
+        let row = model.row(&fed);
+        let free = walk.in_free_text();
+        let id = match sampler.as_mut() {
+            None if free => sampling::argmax(&row),
+            Some(sampler) if free => sampler.sample(&row, &out),
+            None => (walk.choose_by(&row, &row, &mut Draw::Greedy)).expect("a pick"),
+            Some(sampler) => {
+                let mut draw = Draw::Sampled {
+                    sampler,
+                    history: &out,
+                    masked: &mut masked,
+                };
+                walk.choose_by(&row, &row, &mut draw).expect("a pick")
+            }
+        };
+        let text = dec.push(id).unwrap_or_default();
+        if free {
+            walk.saw(id, &text).expect("the opener is taken");
+        }
+        fed.push(id);
+        out.push(id);
+        if model.tok.stops().contains(&id) {
+            break;
+        }
+    }
+    out
 }
 
 /// The sampler the server ships, which draws from a row's best pairs.
@@ -617,22 +666,23 @@ fn a_waiting_watch_asks_for_the_unwatched_requests_work() {
     assert!(seen.iter().any(best));
 }
 
-/// Wherever a pass's rows reach the call opener's last id, each of the four
-/// rows of a pass in turn, the pass keeps nothing after it and reads no row
-/// past it: the ids up to the opener's are the unwatched request's, the next is
-/// the program's pick in the next pass or step, which reads its rows as far as
-/// a program's pick may need, not as far as the free text did, and the answer
-/// is the one steps alone give, greedy and sampled, on an engine that drafts
-/// both and on one that drafts greedy requests alone, on either arm.
-/// Mutants: `Pick::ends_pass` answers false, and the program's pick refuses
-/// the row; `Pick::choose` without that refusal too, and the call's ids are
-/// the free draw's.
+/// Wherever a pass's rows reach the call opener's last id, each of the four rows
+/// of a pass in turn, an engine that hands a pass's draw any row goes on past it:
+/// the ids up to the opener's are the unwatched request's, the next is the
+/// program's pick of the next row of that pass, from the row's best and whole only
+/// where those leave it open, and no row of the free text is read whole. On an
+/// engine that drafts greedy requests alone the pass keeps nothing after the opener
+/// and reads no row, and the next id is a step's. The answer is the one steps alone
+/// give, greedy and sampled, on either arm.
+/// Mutants: `Gen::lend_out` ends a pass with the opener on every engine; on none,
+/// and a pass that holds argmaxes alone is asked for a row.
 #[test]
-fn a_pass_ends_with_the_call_opener_wherever_it_falls() {
+fn a_pass_goes_on_past_the_call_opener_where_its_rows_can_be_read() {
     let tok = bytes_tok();
     let open = ids(&tok, CALL_OPEN);
     let prompt = tok.encode(PROMPT).len();
     let mut rows = std::collections::BTreeSet::new();
+    let mut whole = 0;
     for lead in ["a", "ab", "abc", "abcd"] {
         let mut free = ids(&tok, lead);
         free.extend(&open);
@@ -662,38 +712,42 @@ fn a_pass_ends_with_the_call_opener_wherever_it_falls() {
                         plain.out.tokens[..first],
                         "{what}"
                     );
-                    let passes = can.draft > 0 && (can.sampled || draw == "greedy");
-                    let kept = (made.did.iter())
-                        .any(|d| matches!(d, Did::Kept { to, .. } if *to == prompt + first - 1));
-                    assert_eq!(kept, passes, "{what}: {:?}", made.did);
-                    // The rows each pass or step read: all of the free text and
-                    // its opener, or all past them.
-                    let mut read: Vec<Vec<usize>> = Vec::new();
                     let call = &spans(&made.out.tokens, &open, &model.close)[0];
                     assert_eq!(*call.start(), first, "{what}");
+                    // The pass that kept the opener's last id, and where it ended.
+                    let opener = prompt + first - 1;
+                    let end = made.did.iter().find_map(|d| match *d {
+                        Did::Kept { from, to } if (from..=to).contains(&opener) => Some(to),
+                        _ => None,
+                    });
+                    let passes = can.draft > 0 && (can.sampled || draw == "greedy");
+                    assert_eq!(end.is_some(), passes, "{what}: {:?}", made.did);
+                    if !can.sampled {
+                        assert!(end.is_none_or(|to| to == opener), "{what}: {end:?}");
+                    } else if can.miss == 0 && !(first - 1).is_multiple_of(4) {
+                        // The answer's first id is the prompt's; four a pass follow.
+                        assert!(end > Some(opener), "{what}: {end:?}");
+                    }
                     for d in &made.did {
-                        let Did::Read { at, best } = *d else {
-                            read.push(Vec::new());
-                            continue;
-                        };
-                        let at = at - prompt;
-                        read.last_mut().expect("a run row").push(at);
-                        if call.contains(&at) {
-                            assert!(matches!(best, None | Some(HELD_BEST)), "{what}: {best:?}");
-                        } else if passes && at < first {
-                            assert_eq!(draw, "sampled", "{what}: a free row read");
+                        // The prompt's own step reads its row as any step does.
+                        if let Did::Read { at, best } = *d
+                            && passes
+                            && at > prompt
+                        {
+                            let held = call.contains(&(at - prompt));
+                            assert!(
+                                held || (draw, best.is_some()) == ("sampled", true),
+                                "{what}"
+                            );
+                            whole += usize::from(held && best.is_none());
                         }
                     }
-                    for rows in &read {
-                        let past = rows.iter().filter(|&&at| at >= first).count();
-                        assert!(past == 0 || past == rows.len(), "{what}: {rows:?}");
-                    }
-                    assert!(read.iter().flatten().any(|&at| at >= first), "{what}");
                 }
             }
         }
     }
     assert_eq!(rows.len(), 4, "each row of a pass");
+    assert!(whole > 0, "a row past the opener read whole");
 }
 
 /// A step launched ahead of a watch's answer that turns out to be its call
@@ -756,8 +810,10 @@ fn an_opener_launched_ahead_is_taken_and_its_row_read() {
 /// token, text over several tokens, text that ends inside a token which
 /// carries the program's own first byte, and DSML's, one special token among
 /// ordinary ones. After free text the sampler draws freely, the answer is the
-/// one steps alone give over the same rows, and its call is of the schema.
-/// Mutant: `Pick::ends_pass` answers false.
+/// one the walk's picks of the whole rows give one at a time, and its call is of
+/// the schema.
+/// Mutants: `Gen::lend_out` ends no pass with the opener, on an engine whose passes
+/// read no row; `Walk::spelled` with the program's own id alone.
 #[test]
 fn every_form_of_the_opener_ends_the_free_text() {
     let split: Arc<dyn Tokenizer> = Arc::new(Pieces(Arc::new(PieceTok(&SPLIT_OPENER))));
@@ -793,13 +849,12 @@ fn every_form_of_the_opener_ends_the_free_text() {
                 let mut watched = p.clone();
                 watched.constraint = Some(watch(tok, format));
                 for jump in [false, true] {
-                    let steps = make(&model, STEPS, jump, &watched);
-                    let n = calls(tok, format, &steps.out);
-                    assert!(n >= 1, "{format:?} {draw}: {}", steps.out.content);
                     for can in ENGINES {
                         let what = format!("{format:?} noise={noise} {draw} jump={jump} {can:?}");
                         let made = make(&model, can, jump, &watched);
-                        assert_eq!(made.out.tokens, steps.out.tokens, "{what}");
+                        let n = calls(tok, format, &made.out);
+                        assert!(n >= 1, "{what}: {}", made.out.content);
+                        assert_eq!(made.out.tokens, stepped(&model, can, &watched), "{what}");
                         let plain = make(&model, can, jump, &p);
                         assert_eq!(
                             made.out.tokens[..first],
@@ -935,12 +990,12 @@ fn a_limit_or_a_stop_word_at_the_opener_ends_the_request() {
 }
 
 /// Two watched requests that pass in one call of several slots
-/// ([`Engine::advance_slots`]) each end their own pass at their own opener:
-/// the answers are the ones each gives alone.
+/// ([`Engine::advance_slots`]) each go through their own opener into their own
+/// call: the answers and the rows read are the ones of each alone.
 /// Mutant: `Gen::pass_row` lends the pick with the request's best, not the
 /// pass's.
 #[test]
-fn slots_that_pass_together_end_their_own_free_text() {
+fn slots_that_pass_together_hold_their_own_calls() {
     let tok = bytes_tok();
     let model = |lead: &str| Model {
         tok: Arc::clone(&tok),

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
+use super::super::tests::freetext::short::drafted_as_stepped;
 use super::super::tests::widened::{WATCHED, asked, tools_of};
 use super::super::tests::{parser, written_call};
 use super::listed::a_row;
@@ -681,6 +682,53 @@ fn a_call_of_any_allowed_tokens_is_the_tools_own() {
         assert!(faults.is_empty(), "{format:?}: {}", faults[0]);
         assert!(*closed >= 20, "{format:?}: {closed} calls closed");
     }
+}
+
+/// A held call drafted is the call stepped: over random tools, calls and vocabularies
+/// the ids a request's passes keep, whatever their draft misses, and the steps that end
+/// its budget take, are the walk's picks from whole rows one at a time. The model writes
+/// a call the tools admit in any tokens, or one the program must overrule.
+/// Mutants: `Walk::choose_top`, `Walk::choose_listed` or `Walk::spelled` with the
+/// program's own id where the model spells another; `Gen::plan_span` feeding a run of a
+/// call the model spells; a sampled request's draw at an id the program fixes;
+/// `Walk::fixed_next` blind to the other spellings (the steps).
+#[test]
+fn a_drafted_held_call_is_the_stepped_one() {
+    let run = |format: ToolFormat| {
+        let mut rng = Rng(0xA54F_F53A_5F1D_36F1);
+        let mut parted = 0;
+        for round in 0..12 {
+            let call = said(&mut rng, format);
+            let cut = Arc::new(cut_from(&mut rng, format, std::slice::from_ref(&call.text)));
+            let tok: Arc<dyn Tokenizer> = Arc::clone(&cut) as Arc<dyn Tokenizer>;
+            let vocab = Arc::new(Vocab::read(&*tok));
+            let asked = asked((&tok, &vocab), format, &call.tools, "auto").expect("served");
+            let c = asked.constraint.expect("held");
+            let tools = call.tools.as_array().expect("tools");
+            let f = tools.iter().find(|t| t["function"]["name"] == "f");
+            let properties = &f.expect("the tool")["function"]["parameters"]["properties"];
+            let declared = properties.as_object().expect("an object");
+            let other = wild(&mut rng, format, declared);
+            for (text, stops) in [(&call.text, &call.stops), (&other, &Vec::new())] {
+                let ids = cut.cut(&mut rng, text, stops);
+                let limit = 8 + rng.below(ids.len() + 24);
+                let what = format!("{format:?} {round}: {text:?}");
+                parted += drafted_as_stepped(&tok, ids, &c, limit, &what);
+            }
+        }
+        parted
+    };
+    let parted: Vec<usize> = std::thread::scope(|s| {
+        let runs: Vec<_> = WATCHED.map(|format| s.spawn(move || run(format))).into();
+        runs.into_iter()
+            .map(|run| run.join().expect("a format's calls"))
+            .collect()
+    });
+    for (format, parted) in WATCHED.iter().zip(&parted) {
+        println!("{format:?}: {parted} of 48 answers not in the program's own ids");
+    }
+    // Where the tags are special tokens there is little text to spell otherwise.
+    assert!(parted.iter().sum::<usize>() > 250, "{parted:?}");
 }
 
 /// A name is its bytes, whichever tokens cut its characters: two that share the

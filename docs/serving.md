@@ -2527,11 +2527,14 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
   of section 11.4: the call is then held to a wider schema, as the next item says. Muse Spark's replies, Inkling 2's and
   Qwen3-Coder's bare first call are not watched.
 - **What a watch costs.** While a watched reply is free text, reasoning included, the request takes the steps, the draft
-  passes and the logits reads it would take without the watch, and writes the same ids. A draft pass that writes the
-  opener ends there: what the draft had proposed after it is dropped, and the call's first id is the program's, in the
-  next pass or step. A draft that takes sampled requests keeps its passes inside a call, and the rows there are read
-  only as far as a pick needs:
-  - A greedy request takes a row's likeliest id with no logit read where the program allows it.
+  passes and the logits reads it would take without the watch, and writes the same ids. A draft that takes sampled
+  requests goes on through the opener, the names and the markup: a pass ends where the draft missed or the program
+  overruled it, as it ends at a miss with nothing held, and no part of the call is fed apart. A call whose ids the
+  program all allows takes the passes the same ids take without the watch. Where the program fixes the text the model
+  spells it in tokens of its own: the id is the likeliest of those that write the text, for a sampled request too, and
+  neither `logit_bias` nor `output_lang` moves it. The rows are read only as far as a pick needs:
+  - A greedy request takes a row's likeliest id with no logit read where the program allows it, and so does a sampled
+    one where the program fixes the text.
   - Any other row is read as its 64 best logits, and the id is picked among those the program allows.
   - A row those do not decide is read whole, for that one id: a number's digits can all lie past the 64 best.
 
@@ -2540,8 +2543,8 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
   are on), and with a sampler that reads whole rows outside a call too (DRY, XTC, typical-p, top-n-sigma, dynamic
   temperature, mirostat, a `samplers` list of its own order). A forced call and a `response_format` read their rows the
   same way.
-  The Metal server's drafts serve the free text of a greedy request and leave its calls to plain steps; behind a call,
-  and in the next turn on the same slot, they propose again.
+  The Metal server's drafts serve the free text of a greedy request, end their pass with the opener and leave its calls
+  to plain steps; behind a call, and in the next turn on the same slot, they propose again.
 - **The same tools again.** The server keeps the programs of the tools it was sent last, up to 64 MiB of them, and a
   request under `"auto"` whose `tools` are the same JSON, its keys in the same order, takes its program from there. Tools
   whose text is past what one program may hold (16 MiB) are refused a program before any of it is tokenised.
@@ -2722,15 +2725,16 @@ Structured output is served for `response_format` of type `json_schema` or `json
   change), and the default arm's gap to the free no-thinking answer is +2.0 points (p 0.125): the effort line this
   template writes at its default stays in the render, so the default arm is not the no-thinking arm byte for byte.
 - **The jump arm.** By default each run of ids the schema fixes is fed as one call instead of one step each, so a fixed
-  run costs one engine call. `BLOOMERY_SCHEMAJUMP=off` returns to stepping every id. The two arms give the same text and
-  finish reason; their token lists can differ in the last id, and a decision inside a rounding tie can differ. A
-  request that asks for `logprobs` or sets a penalty takes the step arm. `bloomery-serve-metal` reads no
-  `BLOOMERY_SCHEMAJUMP`: a set one is refused at start (exit 78, `lever`), so the jump arm is its default and a request
-  reaches the step arm there by asking for `logprobs`. `timings.constrained` counts the arm's work
-  (`spans`, `span_ids`, `decisions`, `free_steps`, `next_calls`, `prefill_calls`, `next_after_calls`, `lead`, `tail`).
-  A watched call's has `overruled` too: at how many of the picks that are not inside a string or a number the model's
-  likeliest id was one the schema does not allow. An id the schema leaves alone is taken with no row read, so it is
-  not counted.
+  run costs one engine call. A watched call is fed its runs only where its ids are stepped: a draft that takes every
+  request writes them in its passes (section 11.3, "What a watch costs"), and `spans` is then 0.
+  `BLOOMERY_SCHEMAJUMP=off` returns to stepping every id. The two arms give the same text and finish reason; their token
+  lists can differ in the last id, and a decision inside a rounding tie can differ. A request that asks for `logprobs`
+  or sets a penalty takes the step arm. `bloomery-serve-metal` reads no `BLOOMERY_SCHEMAJUMP`: a set one is refused at
+  start (exit 78, `lever`), so the jump arm is its default and a request reaches the step arm there by asking for
+  `logprobs`. `timings.constrained` counts the arm's work (`spans`, `span_ids`, `decisions`, `free_steps`, `next_calls`,
+  `prefill_calls`, `next_after_calls`, `lead`, `tail`). A watched call's has `overruled` too: at how many of the picks
+  that are not inside a string or a number the model's likeliest id was one the schema does not allow. An id where the
+  schema fixes the text is not counted.
 - **Refused by name**: any other schema keyword (`oneOf`, `allOf`, `pattern`, `minLength`, `minItems`, `minimum`,
   `minProperties`, a list of types, ...), a `$ref` outside the schema or a recursive one, a schema that writes out to
   more than 4,096 schemas or past 128 nested levels, a schema or tools that write out past 64 MiB, a program of more than

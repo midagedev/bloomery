@@ -55,7 +55,9 @@
 //! The jump arm feeds a run of ids the program fixes ([`Walk::forced_run`])
 //! as one prompt call instead of one step each, and reads the next decision
 //! from the row of the step that closes the run. It takes the same picks as
-//! the step arm from the same rows: nothing is taken back.
+//! the step arm from the same rows: nothing is taken back. A watched call that an
+//! engine drafts is fed none: its passes write the text the program fixes, spelled
+//! as the model does ([`Walk::let_model_spell`]).
 
 mod jsonstr;
 mod kept;
