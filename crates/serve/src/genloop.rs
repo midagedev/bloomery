@@ -7,7 +7,8 @@
 //! out, and the predicted phase runs from there to the end, so `predicted_ms`
 //! spans `predicted_n - 1` decode steps. `cache_ms`, which llama-server does
 //! not report, is the phase before the prompt's: the prompt cache's work on
-//! the slot (its state saved, a cached state put back, the cut), which
+//! the slot (its state saved, a cached state put back, the cut), and on the
+//! idle slots emptied ahead of the prompt's calls ([`Slot::idle_first`]), which
 //! `prompt_ms` does not count. Nor does it count, on a prompt the engine
 //! thread runs a call a round ([`Prompt`]), the other slots' decode rounds
 //! between its calls: `prompt_ms`, and so `prompt_per_second`, are the
@@ -222,8 +223,9 @@ pub(crate) struct Timings {
     /// Prompt positions kept from the previous request instead of evaluated.
     pub cache_n: usize,
     /// The prompt cache's work before the prompt phase: the slot's state
-    /// saved, a cached state put back, the cut (ours; llama-server has no
-    /// such field).
+    /// saved, a cached state put back, the cut, and the idle slots' states
+    /// saved ahead of the prompt's calls (ours; llama-server has no such
+    /// field).
     pub cache_ms: f64,
     /// The whole prompt, kept and evaluated (llama-server's `n_prompt_tokens`;
     /// not a `timings` field).
@@ -1075,6 +1077,29 @@ pub(crate) trait IdleSlots: Send {
     fn give_back(&self, slot: usize, positions: usize);
 }
 
+/// What idle slots give their memory up for ([`Slot::room_from_idle`]).
+#[derive(Clone, Copy, Debug)]
+enum Want {
+    /// A call the engine refused memory ([`Slot::enough_of`]).
+    Refused,
+    /// A prompt that would read its cache from host memory ([`Slot::worth_of`]).
+    HostReads,
+}
+
+/// The bytes a prompt must read less from host memory for each byte an idle conversation holds, for that
+/// conversation to leave the device ahead of it ([`Slot::worth_of`]).
+///
+/// The conversation goes to the prompt cache now and comes back with its next request. On an RTX 5090,
+/// 42,001 positions of Qwen4-35B-A3B (0.97 GB) come back in 0.4 s, and a prompt reads its host rows at 21.7
+/// GB/s: with as long for the way out, 18 bytes read for each byte held. At 32 the prompt gains nearly twice
+/// what the move costs, the way back counted, so two conversations that take turns move only on turns that
+/// are the shorter for it, and a turn of a few hundred ids moves none.
+const IDLE_BYTE: u64 = 32;
+
+/// How many times over [`IDLE_BYTE`] counts for the part of a conversation the prompt cache does not keep: its next
+/// request evaluates it again, 3.3 s for the positions that come back in 0.8 s both ways.
+const LOST: u64 = 4;
+
 /// Where a prompt call that runs a part a round is cut: what the engine says of its own calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pace {
@@ -1687,7 +1712,7 @@ impl Slot {
                 rows,
                 shares: false,
             };
-            if self.room_from_idle(ask, ran, &mut emptied)? {
+            if self.room_from_idle(ask, Want::Refused, ran, &mut emptied)? {
                 continue;
             }
             if !pass || plain.contains(&slot) || !self.engine.plain_passes(slot)? {
@@ -1721,7 +1746,7 @@ impl Slot {
                 r => return r,
             };
             // Before the reset: what the put took counts towards its rows.
-            let gave = self.room_from_idle(ask, &ran, &mut emptied)?;
+            let gave = self.room_from_idle(ask, Want::Refused, &ran, &mut emptied)?;
             self.rows()?.reset()?;
             if !gave {
                 return Err(full);
@@ -1729,23 +1754,49 @@ impl Slot {
         }
     }
 
-    /// Device memory for `ask`, which a call of the slots `ran` was refused: slots
-    /// nothing runs on are emptied for it ([`Slot::empty_for`]), only where
-    /// together they cover it and no more of them than that takes
-    /// ([`Slot::enough_of`]): one that holds no sequence first, then the one left
-    /// longest ago. `emptied` holds those this call emptied already, which are
-    /// not asked again: what makes a call again after each true ends. True once
-    /// one gave; false with every slot as it was. The selection is as before.
+    /// Ahead of a prompt's calls on the selected slot, or of its next part's,
+    /// `rows` rows to the prompt's end: slots nothing runs on give their memory
+    /// up where the prompt would otherwise read its cache from host memory and
+    /// that costs more than moving what they hold ([`Slot::worth_of`]). The call
+    /// runs either way. A step, a pass or a run of fixed ids asks nothing: it
+    /// reads a few rows, which no conversation is worth moving for. Before the
+    /// engine is asked where the part ends ([`Engine::prompt_part`]), which is
+    /// the last it is asked ahead of the call. `emptied` holds the slots emptied
+    /// for the prompt, each once over all its parts: a part takes the pages of
+    /// its own rows, so a conversation that comes back between two of them takes
+    /// again what it gave, and would leave ahead of every part after a turn.
+    /// Returns the ms it took, the prompt cache's and not the prompt's.
+    fn idle_first(&mut self, rows: usize, emptied: &mut Vec<usize>) -> Result<f64, EngineError> {
+        let t = Instant::now();
+        let slot = self.cur;
+        let ask = RoomAsk {
+            slot,
+            rows,
+            shares: false,
+        };
+        self.room_from_idle(ask, Want::HostReads, &[slot], emptied)?;
+        Ok(ms_since(t))
+    }
+
+    /// Device memory for `ask`, a call of the slots `ran`, for what `want` says:
+    /// slots nothing runs on are emptied for it ([`Slot::empty_for`]), one that
+    /// holds no sequence first, then the one left longest ago; for a refused call
+    /// only where together they cover it, and no more of them than that takes
+    /// ([`Slot::enough_of`]). `emptied` holds those this call emptied already,
+    /// which are not asked again: what makes a call again after each true ends.
+    /// True once one gave; false with every slot as it was. The selection is as
+    /// before.
     fn room_from_idle(
         &mut self,
         ask: RoomAsk,
+        want: Want,
         ran: &[usize],
         emptied: &mut Vec<usize>,
     ) -> Result<bool, EngineError> {
         let Some(idle) = self.idle.take() else {
             return Ok(false);
         };
-        let gave = self.empty_enough(idle.as_ref(), ask, ran, emptied);
+        let gave = self.empty_enough(idle.as_ref(), (ask, want), ran, emptied);
         self.idle = Some(idle);
         gave
     }
@@ -1753,7 +1804,7 @@ impl Slot {
     fn empty_enough(
         &mut self,
         idle: &dyn IdleSlots,
-        ask: RoomAsk,
+        (ask, want): (RoomAsk, Want),
         ran: &[usize],
         emptied: &mut Vec<usize>,
     ) -> Result<bool, EngineError> {
@@ -1762,10 +1813,13 @@ impl Slot {
         free.retain(|s| !ran.contains(s) && !emptied.contains(s));
         free.sort_by_key(|&s| !self.held_of(s).is_empty());
         // One that an action took since is left out and the choice made again.
-        let chosen = loop {
-            let chosen = self.enough_of(ask, free.clone())?;
+        let (chosen, saves) = loop {
+            let (chosen, saves) = match want {
+                Want::Refused => (self.enough_of(ask, free.clone())?, None),
+                Want::HostReads => self.worth_of(ask, free.clone())?,
+            };
             let Some(gone) = chosen.iter().position(|&s| !idle.take(s)) else {
-                break chosen;
+                break (chosen, saves);
             };
             for &slot in &chosen[..gone] {
                 idle.give_back(slot, self.held_of(slot).len());
@@ -1775,7 +1829,7 @@ impl Slot {
         let mut gave: Result<bool, EngineError> = Ok(false);
         for slot in chosen {
             emptied.push(slot);
-            gave = gave.and_then(|gave| Ok(self.empty_for(slot, ask.slot)? || gave));
+            gave = gave.and_then(|gave| Ok(self.empty_for(slot, ask.slot, saves)? || gave));
             idle.give_back(slot, self.held_of(slot).len());
         }
         let gave = gave?;
@@ -1800,13 +1854,88 @@ impl Slot {
         Ok(free)
     }
 
+    /// The slots of `free` to empty ahead of the prompt call `ask`, and the
+    /// bytes it reads less from host memory for them ([`Engine::host_reads`]):
+    /// of none, the first, the first two of `free` and so on, the set whose reads
+    /// and what moving it costs ([`IDLE_BYTE`], [`LOST`]) are together the least,
+    /// less each one, the last first, without which they are no more. None where
+    /// the call reads nothing there. The engine is asked at most twice for each
+    /// slot and once more.
+    fn worth_of(
+        &mut self,
+        ask: RoomAsk,
+        mut free: Vec<usize>,
+    ) -> Result<(Vec<usize>, Option<u64>), EngineError> {
+        if free.is_empty() {
+            return Ok((free, None));
+        }
+        let now = self.engine.host_reads(ask, &[])?.reads;
+        // What the call costs beside each set, in bytes read, and what it reads;
+        // and the bytes each slot's conversation holds.
+        let (mut least, mut reads, mut n) = (now, now, 0);
+        let mut held = Vec::new();
+        for i in 1..=free.len() {
+            if now == 0 {
+                break;
+            }
+            let of = self.engine.host_reads(ask, &free[..i])?;
+            held.push(of.held.saturating_sub(held.iter().sum()));
+            let cost = of.reads.saturating_add(self.moving(&free[..i], &held));
+            if cost < least {
+                (least, reads, n) = (cost, of.reads, i);
+            }
+        }
+        free.truncate(n);
+        held.truncate(n);
+        for i in (0..n).rev() {
+            let (slot, bytes) = (free.remove(i), held.remove(i));
+            let of = self.engine.host_reads(ask, &free)?;
+            let cost = of.reads.saturating_add(self.moving(&free, &held));
+            if cost <= least {
+                (least, reads) = (cost, of.reads);
+            } else {
+                free.insert(i, slot);
+                held.insert(i, bytes);
+            }
+        }
+        Ok((free, Some(now.saturating_sub(reads))))
+    }
+
+    /// What moving the conversations of `slots`, `held` bytes each, costs, as
+    /// bytes read ([`IDLE_BYTE`]). One the prompt cache has no room for beside
+    /// those before it and the pinned states ([`PromptCache::admission`]) is
+    /// lost whole ([`LOST`]), one it does not save past what it holds of it
+    /// already ([`Slot::unsaved`]).
+    fn moving(&self, slots: &[usize], held: &[u64]) -> u64 {
+        let (mut kept, mut cost) = (0u64, 0u64);
+        for (&slot, &bytes) in slots.iter().zip(held) {
+            let all = kept.saturating_add(bytes);
+            let lost = if self.cache.admission(0, all).is_some() {
+                bytes
+            } else {
+                kept = all;
+                let n = self.held_of(slot).len().max(1);
+                bytes / n as u64 * self.unsaved(slot) as u64
+            };
+            let counts = bytes.saturating_add(lost.saturating_mul(LOST - 1));
+            cost = cost.saturating_add(counts.saturating_mul(IDLE_BYTE));
+        }
+        cost
+    }
+
     /// `slot`, on which nothing runs, emptied so that its device memory is
-    /// slot `to`'s to take: its sequence goes into the prompt cache as it does
-    /// ahead of a request that replaces it ([`Slot::save_replaced`]), then the
-    /// slot is reset, which gives back all it holds past the engine's reserve
-    /// ([`Engine::yield_room`]). False when that is nothing: the slot keeps its
-    /// sequence.
-    pub(crate) fn empty_for(&mut self, slot: usize, to: usize) -> Result<bool, EngineError> {
+    /// slot `to`'s to take, which was refused memory (`saves` `None`) or whose
+    /// prompt then reads `saves` bytes less from host memory: its sequence goes
+    /// into the prompt cache as it does ahead of a request that replaces it
+    /// ([`Slot::save_replaced`]), then the slot is reset, which gives back all it
+    /// holds past the engine's reserve ([`Engine::yield_room`]). False when that
+    /// is nothing: the slot keeps its sequence.
+    pub(crate) fn empty_for(
+        &mut self,
+        slot: usize,
+        to: usize,
+        saves: Option<u64>,
+    ) -> Result<bool, EngineError> {
         self.select(slot)?;
         let bytes = self.engine.yield_room()?;
         if bytes == 0 {
@@ -1823,6 +1952,7 @@ impl Slot {
             positions,
             bytes,
             to,
+            saves,
         });
         Ok(true)
     }
@@ -2319,6 +2449,19 @@ impl Slot {
             from_named: false,
         };
         Ok(Some((ask, lost)))
+    }
+
+    /// The rows of what `slot` holds that emptying it loses because its request
+    /// started from a named cache and did not ask to keep its end: the state is
+    /// not copied then ([`Slot::tail_ask`]), however many they are. 0 for any
+    /// other: a state the trade skips costs less to read again than to copy.
+    fn unsaved(&self, slot: usize) -> usize {
+        let held = self.held_of(slot);
+        if !self.from_named[slot] || self.cache.covers(held) {
+            return 0;
+        }
+        let lost = self.cache.lost_tail(held);
+        lost.cover_bytes().map_or(0, |_| lost.rows)
     }
 
     /// Whether the state `slot` holds is not copied under the tail rule, `at`
@@ -3785,7 +3928,7 @@ fn refuse_link(path: &Path) -> Result<(), StateError> {
 
 /// What a prompt's opening kept ([`Gen::open`]): the positions the cache
 /// keeps of it, where its prompt call starts, and the wall time of the cache's
-/// work (`cache_ms`).
+/// work (`cache_ms`), to which that ahead of its calls is added.
 #[derive(Clone, Copy)]
 pub(crate) struct Kept {
     pub cache_n: usize,
@@ -3820,6 +3963,8 @@ pub(crate) struct Prompt {
     /// Where the calls run so far ended; what the cache kept before the first.
     at: usize,
     progress: bool,
+    /// The idle slots emptied ahead of a call of it ([`Slot::idle_first`]).
+    emptied: Vec<usize>,
 }
 
 impl Prompt {
@@ -4588,10 +4733,12 @@ impl Gen {
         slot: &mut Slot,
         ids: &[u32],
         media: &[MediaFeed],
-        kept: Kept,
+        mut kept: Kept,
         p: &GenParams,
         sink: &mut dyn FnMut(Event<'_>) -> io::Result<()>,
     ) -> Result<(), GenError> {
+        let rows = ids.len() + self.lead.len() - kept.cache_n;
+        kept.cache_ms += slot.idle_first(rows, &mut Vec::new())?;
         let t0 = Instant::now();
         let ids = if self.lead.is_empty() {
             Cow::Borrowed(ids)
@@ -4697,6 +4844,7 @@ impl Gen {
             pace,
             at: kept.cache_n,
             progress,
+            emptied: Vec::new(),
         })
     }
 
@@ -4716,6 +4864,8 @@ impl Gen {
         if from > p.kept.cache_n {
             sink(Event::Text("", &[], &self.tim))?;
         }
+        p.kept.cache_ms += slot.idle_first(p.ids.len() - from, &mut p.emptied)?;
+        self.tim.cache_ms = p.kept.cache_ms;
         let t = Instant::now();
         let to = p.next_end(slot)?;
         p.at = to;

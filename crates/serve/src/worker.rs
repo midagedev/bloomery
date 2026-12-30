@@ -3971,3 +3971,8 @@ mod part_tests;
 #[cfg(test)]
 #[path = "worker_full_tests.rs"]
 pub(crate) mod full_tests;
+
+/// The tests of a prompt that would read its cache from host memory: idle slots leave the device ahead of it.
+#[cfg(test)]
+#[path = "worker_hostread_tests.rs"]
+mod hostread_tests;

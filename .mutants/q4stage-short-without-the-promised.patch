@@ -4,7 +4,7 @@
 --- a/crates/gpu/src/room/kv_stage.rs
 +++ b/crates/gpu/src/room/kv_stage.rs
 @@ -262,7 +262,7 @@
-         let asks = self.rows.asks(usize::MAX) as u64;
+         let asks = self.asks();
          // The first reading binds the context the second one reads on.
          let kept = self.lacks(keep, asks.saturating_add(leave))?;
 -        Ok(kept.max(self.room()?.past_promised(asks)?))

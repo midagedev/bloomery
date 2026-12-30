@@ -180,6 +180,19 @@ impl<T: DeviceCopy> KvStage<T> {
     }
 }
 
+/// What a card has for a spill room's pages and a stage's ([`RoomStage::card`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CardRoom {
+    /// Its free bytes, under the keep's budget.
+    pub(crate) free: u64,
+    /// The bytes of them the keep leaves free.
+    pub(crate) kept: u64,
+    /// The bytes its card-only rooms may still back, which a stage's pages never take.
+    pub(crate) promised: u64,
+    /// The bytes of a page of either.
+    pub(crate) page: u64,
+}
+
 /// A card copy of the rows of stores that hold several buffers ([`Roomed`]), laid out as the stores are, so a
 /// launch reads either by the same offsets ([module doc](self)).
 pub(crate) struct RoomStage<V: Views> {
@@ -222,7 +235,7 @@ impl<V: Views> RoomStage<V> {
 
     /// Whether the stage has its pages.
     pub(crate) fn is_open(&self) -> bool {
-        self.rows.asks(usize::MAX) == 0
+        self.asks() == 0
     }
 
     /// A room of the stage's, all of them on one device.
@@ -233,6 +246,28 @@ impl<V: Views> RoomStage<V> {
         })
     }
 
+    /// What the card has under `keep`, as [`RoomStage::lacks`] and [`RoomStage::short`] read it.
+    ///
+    /// # Errors
+    ///
+    /// The card's free bytes unreadable.
+    pub(crate) fn card(&self, keep: CardKeep) -> Result<CardRoom, GpuError> {
+        let room = self.room()?;
+        let promised = room.promised.bytes();
+        let held = if keep.hold_growth { promised } else { 0 };
+        Ok(CardRoom {
+            free: keep.free(room.stream.context())?,
+            kept: keep.margin.saturating_add(held),
+            promised,
+            page: room.page as u64,
+        })
+    }
+
+    /// The card bytes opening the stage takes: 0 while it is open.
+    pub(crate) fn asks(&self) -> u64 {
+        self.rows.asks(usize::MAX) as u64
+    }
+
     /// The bytes the card lacks to give `bytes` more and still have what `keep` leaves free: 0 where it has
     /// them.
     ///
@@ -240,14 +275,8 @@ impl<V: Views> RoomStage<V> {
     ///
     /// The card's free bytes unreadable.
     pub(crate) fn lacks(&self, keep: CardKeep, bytes: u64) -> Result<u64, GpuError> {
-        let room = self.room()?;
-        let promised = match keep.hold_growth {
-            true => room.promised.bytes(),
-            false => 0,
-        };
-        let kept = keep.margin.saturating_add(promised);
-        let free = keep.free(room.stream.context())?;
-        Ok(bytes.saturating_add(kept).saturating_sub(free))
+        let card = self.card(keep)?;
+        Ok(bytes.saturating_add(card.kept).saturating_sub(card.free))
     }
 
     /// The bytes the card lacks for the stage to open ([`RoomStage::open`]), 0 where it has them: for the
@@ -259,7 +288,7 @@ impl<V: Views> RoomStage<V> {
     ///
     /// The card's free bytes unreadable.
     pub(crate) fn short(&self, keep: CardKeep, leave: u64) -> Result<u64, GpuError> {
-        let asks = self.rows.asks(usize::MAX) as u64;
+        let asks = self.asks();
         // The first reading binds the context the second one reads on.
         let kept = self.lacks(keep, asks.saturating_add(leave))?;
         Ok(kept.max(self.room()?.past_promised(asks)?))
@@ -378,6 +407,12 @@ impl<V: Views> Roomed<V> {
     /// The host bytes of the pages the rows of the first `positions` positions lie on.
     pub(crate) fn host_within(&self, positions: usize) -> usize {
         self.rooms.iter().map(|r| r.host_within(positions)).sum()
+    }
+
+    /// The bytes of the pages the rows of the first `positions` positions lie on, backed or not, on either side.
+    pub(crate) fn pages_within(&self, positions: usize) -> usize {
+        let pages = |r: &Room| r.wanted(positions).iter().filter(|&&w| w).count() * r.page;
+        self.rooms.iter().map(pages).sum()
     }
 
     /// The card bytes [`Roomed::move_past`] would give back.

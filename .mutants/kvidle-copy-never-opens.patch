@@ -1,0 +1,14 @@
+# kvidle mutant copy-never-opens
+# clause: gate-gpu-qwen4exp-e2e (kvi): the line `kvidle`, by the question with room for the copy alone (over a tenth)
+# site: crates/gpu/src/arch/qwen3moe/body38.rs: a prompt is told of reads in place where its ubatches would read the copy
+--- a/crates/gpu/src/arch/qwen3moe/body38.rs
++++ b/crates/gpu/src/arch/qwen3moe/body38.rs
+@@ -4986,7 +4986,7 @@
+         let floor = self.kv_floor.unwrap_or(0).min(self.ctx);
+         let live: u64 = self.stores.iter().map(|s| s.unbacked_within(floor)).sum();
+         let beside = live.saturating_add(others).saturating_add(keys);
+-        let copy = units.then(|| CardCopy {
++        let copy = (units && self.ctx == 0).then(|| CardCopy {
+             asks: if closes {
+                 stage.whole() as u64
+             } else {

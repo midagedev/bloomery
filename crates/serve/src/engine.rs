@@ -46,7 +46,9 @@
 //! again once as many idle slots as it needs gave their memory up for it
 //! ([`Engine::idle_covers`], [`Engine::yield_room`]); where all of them together
 //! do not cover it, or part of that slot's rows ran, only that slot's request
-//! ends.
+//! ends. A prompt that would run with its cache in host memory is refused
+//! nothing: the server asks ahead of it what that costs and what idle slots
+//! would save of it ([`Engine::host_reads`]).
 //!
 //! Slot persistence (`POST /slots/{id}?action=save|restore|erase`): the server owns
 //! the file, its header and the slot's ids, and hands the engine the stream
@@ -539,6 +541,20 @@ pub trait Engine: Send {
         let _ = (ask, idle);
         Ok(false)
     }
+    /// What the prompt call of `ask`, which has not run, reads of its slot's
+    /// cache from host memory, were the slots `idle`, none of them `ask.slot`
+    /// and no request on any, each reset after an [`Engine::yield_room`] first;
+    /// and what their sequences hold ([`HostReads`]). Asked ahead of a prompt
+    /// call while a slot is idle, first with none of them: 0 reads then, the
+    /// device having the room or a row in host memory costing the call
+    /// nothing, and the server asks no more. Else it empties the slots whose
+    /// going saves the call more than it costs, and makes the call, whatever
+    /// they gave. Nothing changes. The default, for an engine whose caches
+    /// never leave the device or that cannot tell, is none.
+    fn host_reads(&mut self, ask: RoomAsk, idle: &[usize]) -> Result<HostReads, EngineError> {
+        let _ = (ask, idle);
+        Ok(HostReads::default())
+    }
     /// Whether `slot`'s [`Engine::advance`] and [`Engine::advance_sampled`]
     /// evaluate `last` alone from here to its next prompt call or, for a
     /// draft that joins at position 0 alone, its next reset, because the device
@@ -1013,17 +1029,29 @@ pub struct RefusedGrowth {
     pub unrun: bool,
 }
 
-/// What a refused call needs memory for ([`Engine::idle_covers`]).
+/// What a call needs memory for, one that was refused it
+/// ([`Engine::idle_covers`]) or that runs next ([`Engine::host_reads`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoomAsk {
-    /// The slot the device had no memory for.
+    /// The slot the call runs on.
     pub slot: usize,
     /// The positions past those the slot stands at: the call's, and those of
-    /// the prompt's later calls, which are refused as this one is.
+    /// the prompt's later calls, which meet the same device.
     pub rows: usize,
     /// The positions are another slot's ([`Engine::share_prefix`]), whose
     /// memory the slot maps where they fill it.
     pub shares: bool,
+}
+
+/// What a prompt call pays for the part of its cache in host memory, and what
+/// the slots that would make room for it hold ([`Engine::host_reads`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostReads {
+    /// The bytes the call reads over the device's link, a row it reads again
+    /// counted again.
+    pub reads: u64,
+    /// The bytes a copy of the idle slots' sequences takes.
+    pub held: u64,
 }
 
 /// One row of [`Engine::step_slots`]: the slot, the id it evaluates, and the
@@ -1484,13 +1512,16 @@ pub enum CacheNote {
     /// The slot's state of `positions` was not cached, for `why`.
     Skip { positions: usize, why: String },
     /// Slot `slot`, on which no request runs, was emptied of the `positions` it
-    /// held: slot `to` had no device memory to grow, and `bytes` of the idle
-    /// slot's went back for it ([`Engine::yield_room`]).
+    /// held, and `bytes` of its device memory went back for slot `to`
+    /// ([`Engine::yield_room`]), which had none to grow (`saves` `None`) or
+    /// whose prompt reads `saves` bytes fewer of its cache from host memory for
+    /// what the idle slots gave together ([`Engine::host_reads`]).
     Room {
         slot: usize,
         positions: usize,
         bytes: u64,
         to: usize,
+        saves: Option<u64>,
     },
     /// A prompt call from `first` to `end` ran as calls cut at `at`, so a
     /// later request keeps those positions.
@@ -1635,11 +1666,21 @@ impl std::fmt::Display for CacheNote {
                 positions,
                 bytes,
                 to,
-            } => write!(
-                f,
-                "cache room slot={slot} positions={positions} bytes={bytes} to={to}: an idle \
-                 slot is emptied for one with no memory to grow"
-            ),
+                saves,
+            } => {
+                write!(
+                    f,
+                    "cache room slot={slot} positions={positions} bytes={bytes} to={to}"
+                )?;
+                match saves {
+                    None => f.write_str(": an idle slot is emptied for one with no memory to grow"),
+                    Some(saves) => write!(
+                        f,
+                        " saves={saves}: an idle slot is emptied for a prompt that would read \
+                         that many bytes more of its cache from host memory"
+                    ),
+                }
+            }
             CacheNote::Split { first, end, at } => {
                 write!(f, "prefill split first={first} end={end} at={at:?}")
             }
