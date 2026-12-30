@@ -817,7 +817,7 @@ fn an_opener_launched_ahead_is_taken_and_its_row_read() {
 /// one the walk's picks of the whole rows give one at a time, and its call is of
 /// the schema.
 /// Mutants: `Gen::lend_out` ends no pass with the opener, on an engine whose passes
-/// read no row; `Walk::spelled` with the program's own id alone.
+/// read no row; `Walk::fixed_by` with the program's own id alone.
 #[test]
 fn every_form_of_the_opener_ends_the_free_text() {
     let split: Arc<dyn Tokenizer> = Arc::new(Pieces(Arc::new(PieceTok(&SPLIT_OPENER))));
