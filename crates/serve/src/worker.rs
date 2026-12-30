@@ -76,8 +76,8 @@ use crate::engine::{
 };
 use crate::genloop::forkjob::CacheAsk;
 use crate::genloop::{
-    Depth, Event, Gen, GenError, GenParams, Need, Outcome, Pace, Prompt, SaveRefused, Slot,
-    StopKind, Timings, cause_word, interleaves, ms_since,
+    CallError, Depth, Event, Gen, GenError, GenParams, IdleSlots, Need, Outcome, Pace, Prompt,
+    SaveRefused, Slot, SlotFull, StopKind, Timings, cause_word, interleaves, ms_since,
 };
 use crate::live::{Ending, Finished, Ring};
 use crate::media::{Held, MediaFeed};
@@ -665,9 +665,9 @@ enum Switched {
     Done,
     /// The live request on the engine could not be parked: nothing moved.
     Refused(String),
-    /// The target's live request lost its parked state: the engine holds
-    /// nothing for it.
-    Lost(String),
+    /// The target's live request lost its parked state, and ends with this:
+    /// the engine holds nothing for it.
+    Lost(GenError),
 }
 
 /// A request whose prompt runs in parts, at most one a round ([`Prompt`]).
@@ -927,6 +927,30 @@ fn expire_action(sh: &Arc<Shared>, slot: usize, ttl: Duration) -> Action {
     )
 }
 
+/// The board's free slots, for a call the engine has no memory for
+/// ([`Slot::idle`]).
+struct BoardIdle(Arc<Shared>);
+
+impl IdleSlots for BoardIdle {
+    fn free(&self) -> Vec<usize> {
+        relock(&self.0.board).longest_free()
+    }
+
+    fn take(&self, slot: usize) -> bool {
+        relock(&self.0.board).take_free(slot)
+    }
+
+    fn give_back(&self, slot: usize, positions: usize) {
+        relock(&self.0.board).put_free(slot, positions);
+    }
+}
+
+/// [`Slot::idle`] of a server whose slots each keep a sequence of their own on
+/// the engine.
+fn idle_of(sh: &Arc<Shared>) -> Box<dyn IdleSlots> {
+    Box::new(BoardIdle(Arc::clone(sh)))
+}
+
 /// What the server states before its engine thread runs, so a read right
 /// after [`crate::Server::spawn`] finds it: the cache time to live, and the
 /// cache view with the policy and no state yet.
@@ -953,7 +977,7 @@ pub(crate) fn announce(slot: &Slot, sh: &Shared) {
 /// corrupt the process's heap. What the Drop would tell other processes
 /// the thread tells them itself, before the loop's end is published
 /// ([`crate::Engine::close`]).
-pub(crate) fn serve(slot: Slot, sh: Arc<Shared>) {
+pub(crate) fn serve(mut slot: Slot, sh: Arc<Shared>) {
     let n = relock(&sh.board).slots().len();
     let turns = slot.engine.turns().map(|park| {
         *relock(&sh.turns) = Some(vec![Turn::Idle; n]);
@@ -978,6 +1002,7 @@ pub(crate) fn serve(slot: Slot, sh: Arc<Shared>) {
     } else {
         slot.engine_pace()
     };
+    slot.idle = turns.is_none().then(|| idle_of(&sh));
     let waits_from = slot.engine.waits();
     let idle = slot.cache_ttl().map(|ttl| Idle::new(ttl, n));
     let view_at = slot.cache_changes();
@@ -1037,7 +1062,7 @@ pub(crate) fn serve(slot: Slot, sh: Arc<Shared>) {
 
 /// `a`'s call of `need` on its slot alone, the round's only call of it:
 /// a select, then the step, the drafted pass or the sampled pass.
-fn call_alone(slot: &mut Slot, a: &mut Active, need: Need) -> Result<(), EngineError> {
+fn call_alone(slot: &mut Slot, a: &mut Active, need: Need) -> Result<(), CallError> {
     slot.select(a.slot)?;
     match need {
         Need::Step(t) => step_alone(slot, a, t),
@@ -1053,7 +1078,7 @@ fn call_alone(slot: &mut Slot, a: &mut Active, need: Need) -> Result<(), EngineE
 /// engine launch the answer's step before the answer is read back
 /// ([`Slot::next_ahead`]); any other a plain step. Slots that take the engine
 /// in turns step plainly: a turn may end between two steps.
-fn step_alone(slot: &mut Slot, a: &mut Active, t: u32) -> Result<(), EngineError> {
+fn step_alone(slot: &mut Slot, a: &mut Active, t: u32) -> Result<(), CallError> {
     let g = match a.job.step_ahead() {
         Some(ahead) => slot.next_ahead(t, ahead && slot.slots() == 1)?,
         None if a.job.deferred_logits_step(slot.supports_deferred_logits()) => {
@@ -1956,8 +1981,9 @@ impl Worker {
     /// The next call of the request's prompt whose turn is first
     /// ([`Worker::part`]). A prompt whose last call ran joins the
     /// running requests; a request whose client left ends, its slot freed
-    /// with what the engine keeps of the calls run ([`Slot::end_parts`]); an
-    /// engine error is fatal, as at a start.
+    /// with what the engine keeps of the calls run ([`Slot::end_parts`]),
+    /// or emptied where the engine had no memory for the next one
+    /// ([`Worker::end_request`]); an engine error is fatal, as at a start.
     fn prompt_part(&mut self) -> Result<(), Dead> {
         let Prompting { a, plan, .. } = &mut self.prompting[0];
         let r = match self.slot.select(a.slot) {
@@ -2018,12 +2044,11 @@ impl Worker {
                     let quantum = self.yields.and_then(Pace::grid);
                     let quantum = quantum.filter(|_| self.active.len() > 1);
                     let a = &mut self.active[k];
-                    let called = self
-                        .slot
-                        .select(a.slot)
+                    let called = (self.slot.select(a.slot).map_err(CallError::from))
                         .and_then(|()| a.job.fill(&mut self.slot, quantum));
                     if let Err(e) = called {
-                        return Err(self.die(&e));
+                        self.failed(e)?;
+                        continue;
                     }
                     // `/slots` shows the run's positions as its calls run.
                     tick_of(&self.sh, a.slot, &a.name, &mut a.noted)(a.job.timings());
@@ -2044,22 +2069,51 @@ impl Worker {
             return Ok(());
         }
         let (started, before) = (Instant::now(), self.slot.engine.waits());
-        let called = self.call_round(needs);
-        self.book_round(width, started, before);
-        let Err(e) = called else {
-            return Ok(());
+        let (ran, called) = self.call_round(needs);
+        if ran > 0 {
+            self.book_round(ran, started, before);
+        }
+        called.or_else(|e| self.failed(e))
+    }
+
+    /// What a failed call of the running requests ends: the one request whose
+    /// slot the engine had no memory for and no idle slot could give any to
+    /// ([`Slot::room_from_idle`]; [`Worker::end_request`] empties the slot),
+    /// the others going on with the calls they still hold ([`Active::need`]);
+    /// or, on the engine's own failure, all of them and the server.
+    fn failed(&mut self, e: CallError) -> Result<(), Dead> {
+        let full = match e {
+            CallError::Engine(e) => return Err(self.die(&e)),
+            CallError::Full(full) => full,
         };
-        Err(self.die(&e))
+        let i = (self.index_of(full.slot)).expect("a call names a slot it ran, a request's");
+        let a = self.active.remove(i);
+        if let Some(t) = &mut self.turns
+            && t.running == Some(a.slot)
+        {
+            t.running = None;
+        }
+        self.end_request(a, Err(full.into()));
+        Ok(())
     }
 
     /// The engine calls of one decode round, `needs` the running requests'
     /// in `active`'s order (a fill's already run): one slot's alone, or
     /// every slot's in one call of each kind. An orderly stop read between
-    /// the two calls ends the round with no error.
-    fn call_round(&mut self, mut needs: Vec<Need>) -> Result<(), EngineError> {
+    /// the two calls ends the round with no error. Returns the rows its calls
+    /// ran beside what ended it: a call the engine refused for one slot's
+    /// memory ran none ([`CallError::Full`]), and its rows keep their needs
+    /// ([`Active::need`]) for the next round.
+    fn call_round(&mut self, mut needs: Vec<Need>) -> (usize, Result<(), CallError>) {
+        // The rows of a call of `n`, whatever it returned but a refusal: a failed one still ran.
+        let ran = |n: usize, called: &Result<(), CallError>| match called {
+            Err(CallError::Full(_)) => 0,
+            _ => n,
+        };
         if let [a] = self.active.as_mut_slice() {
             let need = needs.pop().expect("one running request, one need");
-            call_alone(&mut self.slot, a, need)
+            let called = call_alone(&mut self.slot, a, need);
+            (ran(1, &called), called)
         } else {
             // One engine round, its rows split by what they need: the steps
             // of two slots or more in one call (one step is a select and a
@@ -2099,24 +2153,28 @@ impl Worker {
             let mut called = if steps.len() > 1 {
                 self.slot.step_slots(&mut steps)
             } else if let [row] = steps.as_mut_slice() {
-                self.slot
-                    .select(row.slot)
+                (self.slot.select(row.slot).map_err(CallError::from))
                     .and_then(|()| self.slot.next(row.last, row.logits.as_deref_mut()))
                     .map(|g| row.next = g)
             } else {
                 Ok(())
             };
-            if called.is_ok() {
-                let answers: Vec<u32> = steps.iter().map(|r| r.next).collect();
-                drop(steps);
+            let mut rows = ran(steps.len(), &called);
+            let answers: Vec<(u32, u32)> = steps.iter().map(|r| (r.last, r.next)).collect();
+            drop(steps);
+            if let Err(CallError::Full(_)) = called {
+                for (i, (last, _)) in step_at.into_iter().zip(answers) {
+                    self.active[i].need = Some(Need::Step(last));
+                }
+            } else if called.is_ok() {
                 let mixed = !step_at.is_empty() && !pass_at.is_empty();
-                for (i, g) in step_at.into_iter().zip(answers) {
+                for (i, (_, g)) in step_at.into_iter().zip(answers) {
                     self.active[i].job.stepped(g);
                 }
                 if mixed {
                     self.pump_ready();
                     if self.sh.stopped() {
-                        return Ok(());
+                        return (rows, Ok(()));
                     }
                 }
                 // Pumping may end a request and move the remaining entries.
@@ -2132,7 +2190,8 @@ impl Worker {
                         .expect("an original pass keeps its uncalled need");
                     uncalled.push((i, need));
                 }
-                called = match uncalled.len() {
+                let passing = uncalled.len();
+                called = match passing {
                     0 => Ok(()),
                     1 => {
                         let (i, need) = uncalled.pop().expect("one uncalled pass");
@@ -2150,18 +2209,25 @@ impl Worker {
                             passes.push(a.job.pass_row(a.slot, last));
                         }
                         let called = self.slot.advance_slots(&mut passes);
-                        if called.is_ok() {
-                            let drafted: Vec<Drafted> = passes.iter().map(|r| r.drafted).collect();
-                            drop(passes);
-                            for ((i, _), d) in uncalled.into_iter().zip(drafted) {
-                                self.active[i].job.advanced(d);
+                        let drafted: Vec<Drafted> = passes.iter().map(|r| r.drafted).collect();
+                        drop(passes);
+                        for ((i, need), d) in uncalled.into_iter().zip(drafted) {
+                            let a = &mut self.active[i];
+                            match &called {
+                                Ok(()) => a.job.advanced(d),
+                                Err(CallError::Full(_)) => {
+                                    a.job.not_passed();
+                                    a.need = Some(need);
+                                }
+                                Err(CallError::Engine(_)) => {}
                             }
                         }
                         called
                     }
                 };
+                rows += ran(passing, &called);
             }
-            called
+            (rows, called)
         }
     }
 
@@ -2311,7 +2377,10 @@ impl Worker {
     }
 
     /// Books a request's counters and view, releases its slot, and sends its
-    /// last message.
+    /// last message. A request the engine had no memory for
+    /// ([`GenError::Full`]) has its slot emptied first: the memory its
+    /// sequence holds is back before another slot asks for more and before
+    /// its client reads the refusal.
     fn end_request(&mut self, a: Active, r: Result<Outcome, GenError>) {
         let t = a.job.timings();
         let ending = match &r {
@@ -2325,7 +2394,7 @@ impl Worker {
         // If `POST /cache/release` marked this slot while it was busy running
         // a request for the same key, erase it now before releasing the slot
         // and sending the final event.
-        let mut deferred_erased = false;
+        let mut erased = false;
         let deferred_key = if !matches!(r, Err(GenError::Engine(_))) {
             self.slot
                 .take_pending_release(a.slot)
@@ -2336,7 +2405,7 @@ impl Worker {
         if let Some(key) = deferred_key {
             match self.erase_released_slot(a.slot) {
                 Ok(n) => {
-                    deferred_erased = true;
+                    erased = true;
                     if let Some(idle) = &mut self.idle {
                         idle.dropped(a.slot);
                     }
@@ -2365,17 +2434,39 @@ impl Worker {
                 }
             }
         }
-        // An engine failure leaves no state to save; a deferred release already
-        // erased the slot (preserving a trunk if none existed).
-        if !deferred_erased && self.turns.is_none() && !matches!(r, Err(GenError::Engine(_))) {
+        if let Err(GenError::Full(f)) = &r {
+            self.sh.note(format!(
+                "bloomery-serve: request {}: slot {} has no memory to grow and is emptied, the \
+                 other slots go on: {}",
+                req_tag(&a.name),
+                a.slot,
+                f.why
+            ));
+            erased = true;
+            match (self.slot.select(a.slot)).and_then(|()| self.slot.erase()) {
+                Ok(_) => {
+                    if let Some(idle) = &mut self.idle {
+                        idle.dropped(a.slot);
+                    }
+                }
+                Err(e) => {
+                    let f = self.fail(&e);
+                    self.end(f);
+                }
+            }
+        }
+        // An engine failure leaves no state to save; a deferred release or a
+        // refused growth already erased the slot (a release preserving a
+        // trunk if none existed).
+        if !erased && self.turns.is_none() && !matches!(r, Err(GenError::Engine(_))) {
             self.ended.push(a.slot);
         }
         {
             let mut b = relock(&self.sh.board);
             let v = b.view_mut(a.slot);
-            v.n_past = if deferred_erased { 0 } else { t.n_past };
+            v.n_past = if erased { 0 } else { t.n_past };
             v.n_decoded = t.predicted_n;
-            v.draft_why = if deferred_erased {
+            v.draft_why = if erased {
                 self.slot.draft_off_of(a.slot)
             } else {
                 t.draft_state
@@ -2625,7 +2716,7 @@ impl Worker {
                 self.t_mut().running = None;
                 if let Some(i) = self.index_of(to) {
                     let a = self.active.remove(i);
-                    self.end_request(a, Err(GenError::Engine(EngineError(why))));
+                    self.end_request(a, Err(why));
                 }
             }
             Switched::Done => {
@@ -2707,10 +2798,8 @@ impl Worker {
             return Ok(());
         };
         if matches!(need, Need::Fill) {
-            return match self.active[i].job.fill(&mut self.slot, None) {
-                Ok(()) => Ok(()),
-                Err(e) => Err(self.die(&e)),
-            };
+            let called = self.active[i].job.fill(&mut self.slot, None);
+            return called.or_else(|e| self.failed(e));
         }
         let (started, before) = (Instant::now(), self.slot.engine.waits());
         let a = &mut self.active[i];
@@ -2726,11 +2815,10 @@ impl Worker {
             Need::Sampled(t) => a.job.advance_sampled(&mut self.slot, t),
             Need::Fill | Need::Done => unreachable!("a fill is run above, a finished request left"),
         };
-        self.book_round(1, started, before);
-        match called {
-            Ok(()) => Ok(()),
-            Err(e) => Err(self.die(&e)),
+        if !matches!(called, Err(CallError::Full(_))) {
+            self.book_round(1, started, before);
         }
+        called.or_else(|e| self.failed(e))
     }
 
     /// The slots whose parked idle states stay through a move to `to`: `to`,
@@ -2874,9 +2962,16 @@ impl Worker {
                             return Err(self.die(&e));
                         }
                         if live_to {
-                            out = Switched::Lost(format!(
-                                "the parked state of slot {to} did not resume: {e}"
-                            ));
+                            let why = format!("the parked state of slot {to} did not resume: {e}");
+                            out = Switched::Lost(match e {
+                                StateError::Full(_) => SlotFull {
+                                    slot: to,
+                                    why,
+                                    unrun: false,
+                                }
+                                .into(),
+                                _ => EngineError(why).into(),
+                            });
                         }
                     }
                 }
@@ -2888,23 +2983,33 @@ impl Worker {
                 // Ids carry no image to feed a span again; the server refuses
                 // an engine of images whose slots park ids when it binds.
                 let fed = if held.media.is_empty() {
-                    self.slot
-                        .engine
-                        .reset()
-                        .and_then(|()| self.slot.engine.prefill(&held.ids))
+                    let engine = &mut self.slot.engine;
+                    let fed = engine.reset().and_then(|()| engine.prefill(&held.ids));
+                    fed.map_err(|e| self.slot.failed(e))
                 } else {
                     Err(EngineError(format!(
                         "slot {to} holds {} image span(s); ids parking cannot feed them again",
                         held.media.len()
-                    )))
+                    ))
+                    .into())
                 };
-                if let Err(e) = fed {
-                    return Err(self.die(&e));
+                match fed {
+                    Ok(()) => {
+                        fed_ms = ms_since(t1);
+                        let mut s = relock(&self.sh.stats);
+                        s.n_reprefill_total += held.ids.len() as u64;
+                        s.t_reprefill_ms_total += fed_ms;
+                    }
+                    Err(CallError::Engine(e)) => return Err(self.die(&e)),
+                    Err(CallError::Full(full)) => {
+                        if let Err(e) = self.slot.erase() {
+                            return Err(self.die(&e));
+                        }
+                        if live_to {
+                            out = Switched::Lost(full.into());
+                        }
+                    }
                 }
-                fed_ms = ms_since(t1);
-                let mut s = relock(&self.sh.stats);
-                s.n_reprefill_total += held.ids.len() as u64;
-                s.t_reprefill_ms_total += fed_ms;
             }
             None => {
                 assert!(
@@ -3861,3 +3966,8 @@ mod stale_tests;
 #[cfg(test)]
 #[path = "worker_part_tests.rs"]
 mod part_tests;
+
+/// The tests of a slot the engine has no memory for: its request alone ends.
+#[cfg(test)]
+#[path = "worker_full_tests.rs"]
+pub(crate) mod full_tests;

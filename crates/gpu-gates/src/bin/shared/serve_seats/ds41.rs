@@ -236,8 +236,8 @@ use bloomery_gpu_deepseek41::swap;
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
     AutoSlots, CacheRam, ChatSurface, HoldsCache, Listen, Pass, Seat, SeatEngine, SlotFlags,
-    SlotStep, SlotsFrom, TemplateFile, Vocab, arm_screen, bind_server, cache_identity, call_token,
-    model_props, parallel_line, placement_of,
+    SlotStep, SlotsFrom, TemplateFile, Vocab, arm_screen, bind_server, byte_failure,
+    cache_identity, call_token, model_props, parallel_line, placement_of,
 };
 use bloomery_gpu_gates::ds41_r8;
 use bloomery_gpu_gates::generate::{DraftSeat, Lane, Place, lane_at, mode_name, stage_host_page};
@@ -1445,7 +1445,7 @@ impl Saved for Ds41Saved {
     /// The snapshot's byte form: the bytes [`body::save_state`] streams for the same state, which
     /// [`body::restore_state`] reads back ([`body::SeqSnapshot::write_state`]).
     fn write_state(&self, out: &mut dyn Write) -> Result<u64, StateError> {
-        self.state.write_state(out).map_err(state_error)
+        self.state.write_state(out).map_err(byte_failure)
     }
 }
 
@@ -1482,6 +1482,7 @@ impl V41 {
         let mut input: &[u8] = file.bytes();
         let at = Seat::restore_state(self, &mut input).map_err(|e| match e {
             StateError::Engine(e) => GateError::from(e.to_string()),
+            e @ StateError::Full(_) => e.into(),
             e => GpuError::shape("deepseek41::resume_bytes", e.to_string()).into(),
         })?;
         if at != file.n_tokens() {
@@ -1940,6 +1941,14 @@ impl Seat for V41 {
         }))
     }
 
+    /// The stores are backed for all of a state before its first row is
+    /// copied (`Body::load`, and `Body::take_state` for one read from a file),
+    /// on a sequence the put has just reset, and the draft forgot the slot
+    /// before that ([`V41::replaced`]): [`Seat::reset`] clears the rest.
+    fn refused_put_resets(&self) -> bool {
+        true
+    }
+
     fn resume(&mut self, state: &dyn Saved) -> Result<(), GateError> {
         if let Some(file) = state.as_any().downcast_ref::<StateBytes>() {
             return self.resume_bytes(file).map(drop);
@@ -1963,7 +1972,7 @@ impl Seat for V41 {
         state: Vec<u8>,
         n_tokens: usize,
     ) -> Result<Arc<dyn Saved>, StateError> {
-        let held = body::check_state_head(self.s.model_mut(), &state).map_err(state_error)?;
+        let held = body::check_state_head(self.s.model_mut(), &state).map_err(byte_failure)?;
         if held != n_tokens {
             return Err(StateError::Format(format!(
                 "the state holds {held} positions; the entry says {n_tokens}"
@@ -1979,7 +1988,7 @@ impl Seat for V41 {
     /// The selected slot's state in the body's byte form
     /// ([`body::save_state`]).
     fn save_state(&mut self, out: &mut dyn Write) -> Result<u64, StateError> {
-        body::save_state(self.s.model_mut(), out).map_err(state_error)
+        body::save_state(self.s.model_mut(), out).map_err(byte_failure)
     }
 
     /// The body's byte form put back into the selected slot
@@ -1989,7 +1998,7 @@ impl Seat for V41 {
     fn restore_state(&mut self, input: &mut dyn Read) -> Result<usize, StateError> {
         self.replaced()
             .map_err(|e| StateError::Engine(EngineError(e.to_string())))?;
-        body::restore_state(self.s.model_mut(), input).map_err(state_error)
+        body::restore_state(self.s.model_mut(), input).map_err(byte_failure)
     }
 
     /// `engine.draft`, and the draft's resident bytes in its card's
@@ -2078,22 +2087,11 @@ impl Seat for V41 {
                 .u("end", end)
                 .csv("at", at),
             // The seat shares no prefix between slots (`Seat::share_keep`).
-            CacheNote::Share { .. } => return bloomery_gpu_gates::bind::note_line(WHAT, note),
+            CacheNote::Share { .. } | CacheNote::Room { .. } => {
+                return bloomery_gpu_gates::bind::note_line(WHAT, note);
+            }
         };
         r.eprint();
-    }
-}
-
-/// The body's state failure as the server's kind: a refusal is the
-/// request's (a 400 or a 500 that keeps the server), a stream's error is the
-/// file's (`Io`), a card failure the model's, which ends it, and so does a
-/// restore whose reset failed too.
-fn state_error(e: body::StateFail) -> StateError {
-    match e {
-        body::StateFail::Refused(e) => StateError::Format(e.to_string()),
-        body::StateFail::Io(e) => StateError::Io(e),
-        body::StateFail::Card(e) => StateError::Engine(EngineError(e.to_string())),
-        e @ body::StateFail::Reset { .. } => StateError::Engine(EngineError(e.to_string())),
     }
 }
 

@@ -49,6 +49,7 @@
 //! once, before the load; the engine hands it back unchanged.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
@@ -74,8 +75,9 @@ use serve::event::Tier;
 use serve::media::{MediaFeed, SharedMediaModel};
 use serve::{
     Ahead, CacheNote, DeviceProps, Drafted, Engine, EngineError, EngineProps, FATAL_LINGER, Flight,
-    Landed, ModelProps, Pending, PlacementProps, ResidencyReset, Saved, SavedState, ServeError,
-    Server, ServerConfig, SharedPrefix, SlotConfig, StateError, Tokenizer, Waits,
+    Landed, ModelProps, Pending, PlacementProps, RefusedGrowth, ResidencyReset, RoomAsk, Saved,
+    SavedState, ServeError, Server, ServerConfig, SharedPrefix, SlotConfig, StateError, Tokenizer,
+    Waits,
 };
 
 use crate::GateError;
@@ -1846,6 +1848,15 @@ enum Cmd {
     /// order, the kept ids and what each pass drafted back with the one
     /// reply.
     PassSlots(Vec<SlotPassRow>),
+    /// What the selected slot's next reset gives back of its memory
+    /// ([`Seat::yield_room`]).
+    YieldRoom,
+    /// Whether what those slots' resets give back covers the call that was
+    /// refused ([`Seat::idle_covers`]).
+    IdleCovers(RoomAsk, Vec<usize>),
+    /// Whether that slot's passes run one row from here on
+    /// ([`Seat::plain_passes`]).
+    PlainPasses(usize),
 }
 
 /// One row of a [`Cmd::StepSlots`] and of a [`Seat::step_slots`] round: the
@@ -1880,6 +1891,18 @@ pub struct RowDraw {
     pub history: Vec<u32>,
     pub sampler: serve::Sampler,
     pub best: Option<usize>,
+}
+
+/// What a [`Seat::grow`] makes room for: the call each of its slots runs next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Upcoming {
+    /// One plain step.
+    Step,
+    /// One drafted pass ([`Seat::pass`]), at most its rows.
+    Pass,
+    /// A prompt call of this many rows, the step of its last id one of them,
+    /// on the one slot asked for, the selected one.
+    Rows(usize),
 }
 
 /// What a reply carries besides its result.
@@ -1933,6 +1956,8 @@ enum Extra {
     StepSlots(Vec<SlotStep>),
     /// A `PassSlots`' rows, their kept ids and drafted counts set.
     PassSlots(Vec<SlotPassRow>),
+    /// A `YieldRoom`'s bytes.
+    Yielded(u64),
 }
 
 /// Its answer: the argmax of a `Next` (the kept length of a `Keep`), the
@@ -1943,6 +1968,9 @@ enum Extra {
 /// its kind.
 struct Reply {
     result: Result<u32, String>,
+    /// On an error, the slot whose growth was refused before anything of another slot ran
+    /// ([`refused_slot`]), and whether anything of its own did; `None` for every other failure.
+    refused: Option<RefusedGrowth>,
     logits: Option<Vec<f32>>,
     pos: usize,
     extra: Extra,
@@ -2062,6 +2090,55 @@ pub trait Seat: 'static {
     ) -> Result<usize, GateError> {
         let _ = (at, marks);
         Ok(call.end)
+    }
+    /// The caches of each of `slots` backed for the rows its `next` call
+    /// writes, asked before anything of that call or round runs: a drafted
+    /// pass walks its draft before the target's rows, and a round of several
+    /// slots runs some of them before others, so a refusal met inside either
+    /// would cost a slot that can go on. A slot that cannot grow is a
+    /// `bloomery_gpu::GpuError::SlotRoom` in the error's chain: nothing of the
+    /// call ran, so the server makes it again once an idle slot gave its memory
+    /// ([`Seat::yield_room`]), or ends that slot's request alone
+    /// (`serve::Engine::refused_growth`); any other error ends the server. The
+    /// slot selected before stays selected. The default asks nothing: a seat
+    /// whose caches are whole from the load, or whose calls still meet a
+    /// refusal inside, where it ends the server.
+    fn grow(&mut self, _slots: &[usize], _next: Upcoming) -> Result<(), GateError> {
+        Ok(())
+    }
+    /// `serve::Engine::yield_room`: the selected slot's next reset gives the
+    /// card back all the slot holds past the seat's floor, whatever its
+    /// give-back rule keeps, and this is how many bytes that is (a page it
+    /// shares with another slot counted as its own). 0 marks nothing. The
+    /// default is 0: a seat whose slots hold the same memory from the load on.
+    fn yield_room(&mut self) -> Result<u64, GateError> {
+        Ok(0)
+    }
+    /// `serve::Engine::idle_covers`: whether the slots `idle`, reset after a
+    /// [`Seat::yield_room`], give the card back what the call of `ask` was
+    /// refused for. The default is false: a seat that cannot tell, whose idle
+    /// slots then keep their sequences.
+    fn idle_covers(&mut self, ask: RoomAsk, idle: &[usize]) -> Result<bool, GateError> {
+        let _ = (ask, idle);
+        Ok(false)
+    }
+    /// Whether a state the card had no memory for (`StateError::Full` of
+    /// [`Seat::resume`], [`Seat::resume_prefix`], [`Seat::share_prefix`] or
+    /// [`Seat::restore_state`]) leaves nothing of itself in use: the reset the
+    /// server makes of the slot after it clears all the put wrote, of the
+    /// model, the draft and the seat's own record of the slot, and no other
+    /// slot was written. True for a seat whose every such path was read for it;
+    /// the default is false, and the refusal ends the server ([`kept_fatal`]).
+    fn refused_put_resets(&self) -> bool {
+        false
+    }
+    /// `serve::Engine::plain_passes`: whether `slot`, whose pass
+    /// [`Seat::grow`] just refused, has room for a pass of one row, which its
+    /// passes are from then to its next prompt call or its next reset, as its
+    /// draft can come back. The default is false: a seat that has no such pass.
+    fn plain_passes(&mut self, slot: usize) -> Result<bool, GateError> {
+        let _ = slot;
+        Ok(false)
     }
     /// One pass from `last` (`serve::Engine::advance`): the kept tokens into
     /// `out`, and what the draft proposed and kept. Without a draft, one step.
@@ -2388,6 +2465,9 @@ pub struct SeatEngine {
 struct Link {
     tx: Option<Sender<Cmd>>,
     rx: Receiver<Reply>,
+    /// The last reply's [`Reply::refused`], until it is read
+    /// ([`serve::Engine::refused_growth`]).
+    refused: Cell<Option<RefusedGrowth>>,
     /// The logits row a sampled `next` reads (`n_vocab` f32), lent to the
     /// engine thread for the call; empty while lent or when it never came back.
     logits: Vec<f32>,
@@ -2500,13 +2580,13 @@ impl SeatEngine {
                         _ => None,
                     };
                     let round = matches!(cmd, Cmd::StepSlots(_) | Cmd::PassSlots(_));
-                    let (mut result, logits, extra) = match cmd {
+                    let (result, logits, extra): (Result<u32, Failed>, _, _) = match cmd {
                         Cmd::Keep(n, reply) => {
                             let (k, why) = g.keep_for(n.min(g.pos()), reply);
                             let past = why.as_ref().and_then(|_| g.keep_past(n.min(g.pos())));
                             (
                                 u32::try_from(k).map_err(|_| {
-                                    format!("a kept prefix of at most {n} passes u32")
+                                    Failed::from(format!("a kept prefix of at most {n} passes u32"))
                                 }),
                                 None,
                                 Extra::Why(why, past),
@@ -2516,15 +2596,24 @@ impl SeatEngine {
                             (Ok(0), None, Extra::Splits(g.splits(first, end, &marks)))
                         }
                         Cmd::NextAhead { last, ahead } => {
-                            let at = g.pos() - usize::from(ran_ahead == Some(last));
+                            let ran = ran_ahead == Some(last);
+                            let at = g.pos() - usize::from(ran);
+                            let refuse = |e: String| format!("step at position {at}: {e}");
                             let r = if at >= g.ctx_max() {
-                                Err(format!(
-                                    "step at position {at}: step: the context {} is full",
-                                    g.ctx_max()
-                                ))
+                                let full = format!("step: the context {} is full", g.ctx_max());
+                                Err(Failed::from(refuse(full)))
                             } else {
-                                g.step_ahead(last, ahead)
-                                    .map_err(|e| format!("step at position {at}: {e}"))
+                                // The rows of a step that ran ahead are there.
+                                let own = selected.as_slice();
+                                let room = if ran {
+                                    Ok(())
+                                } else {
+                                    grown(&mut g, own, Upcoming::Step)
+                                };
+                                room.and_then(|()| {
+                                    g.step_ahead(last, ahead)
+                                        .map_err(|e| Failed::of(&*e, refuse))
+                                })
                             };
                             let (next, did) = match r {
                                 Ok((next, did)) => (Ok(next), did),
@@ -2536,13 +2625,14 @@ impl SeatEngine {
                         Cmd::Pass { last, mut out } => {
                             let at = g.pos();
                             out.clear();
-                            match pass(&mut g, last, &mut out) {
+                            let r =
+                                grown(&mut g, selected.as_slice(), Upcoming::Pass).and_then(|()| {
+                                    pass(&mut g, last, &mut out)
+                                        .map_err(|e| format!("pass at position {at}: {e}").into())
+                                });
+                            match r {
                                 Ok(d) => (Ok(0), None, Extra::Pass(out, d)),
-                                Err(e) => (
-                                    Err(format!("pass at position {at}: {e}")),
-                                    None,
-                                    Extra::Pass(out, Drafted::default()),
-                                ),
+                                Err(e) => (Err(e), None, Extra::Pass(out, Drafted::default())),
                             }
                         }
                         Cmd::PassSampled {
@@ -2554,20 +2644,23 @@ impl SeatEngine {
                         } => {
                             let at = g.pos();
                             out.clear();
-                            let r = pass_sampled(
-                                &mut g,
-                                last,
-                                &mut history,
-                                &mut sampler,
-                                best,
-                                &mut out,
-                            );
+                            let r =
+                                grown(&mut g, selected.as_slice(), Upcoming::Pass).and_then(|()| {
+                                    pass_sampled(
+                                        &mut g,
+                                        last,
+                                        &mut history,
+                                        &mut sampler,
+                                        best,
+                                        &mut out,
+                                    )
+                                    .map_err(|e| {
+                                        format!("sampled pass at position {at}: {e}").into()
+                                    })
+                                });
                             let (result, drafted) = match r {
                                 Ok(d) => (Ok(0), d),
-                                Err(e) => (
-                                    Err(format!("sampled pass at position {at}: {e}")),
-                                    Drafted::default(),
-                                ),
+                                Err(e) => (Err(e), Drafted::default()),
                             };
                             let extra = Extra::PassSampled {
                                 out,
@@ -2589,16 +2682,15 @@ impl SeatEngine {
                         }
                         Cmd::ResidencyReset => match g.residency_reset() {
                             Ok(r) => (Ok(0), None, Extra::Residency(r)),
-                            Err(e) => (
-                                Err(format!("residency reset at position {}: {e}", g.pos())),
-                                None,
-                                Extra::None,
-                            ),
+                            Err(e) => {
+                                let why = format!("residency reset at position {}: {e}", g.pos());
+                                (Err(why.into()), None, Extra::None)
+                            }
                         },
                         Cmd::Close => (
                             g.close()
                                 .map(|()| 0)
-                                .map_err(|e| format!("closing the seat: {e}")),
+                                .map_err(|e| format!("closing the seat: {e}").into()),
                             None,
                             Extra::None,
                         ),
@@ -2611,8 +2703,9 @@ impl SeatEngine {
                             Extra::Prefix(resume_prefix_of(&mut g, &*state, n)),
                         ),
                         Cmd::ShareKeep(from, n) => (
-                            u32::try_from(g.share_keep(from, n))
-                                .map_err(|_| format!("a shared prefix of at most {n} passes u32")),
+                            u32::try_from(g.share_keep(from, n)).map_err(|_| {
+                                format!("a shared prefix of at most {n} passes u32").into()
+                            }),
                             None,
                             Extra::None,
                         ),
@@ -2629,20 +2722,50 @@ impl SeatEngine {
                             // The seat's round ([`Seat::step_slots`]): one
                             // command on the thread, its rows back with the
                             // one reply — not two round trips a row.
-                            let r = g.step_slots(&mut rows).map(|()| 0);
+                            let slots: Vec<usize> = rows.iter().map(|r| r.slot).collect();
+                            let r = grown(&mut g, &slots, Upcoming::Step).and_then(|()| {
+                                g.step_slots(&mut rows).map(|()| 0).map_err(Failed::from)
+                            });
                             (r, None, Extra::StepSlots(rows))
                         }
                         Cmd::PassSlots(mut rows) => {
                             // The seat's round ([`Seat::pass_slots`]): one
                             // command on the thread, its rows back with the
                             // one reply — not two round trips a row.
-                            let r = g.pass_slots(&mut rows).map(|()| 0);
+                            let slots: Vec<usize> = rows.iter().map(|r| r.slot).collect();
+                            let r = grown(&mut g, &slots, Upcoming::Pass).and_then(|()| {
+                                g.pass_slots(&mut rows).map(|()| 0).map_err(Failed::from)
+                            });
                             (r, None, Extra::PassSlots(rows))
                         }
+                        Cmd::YieldRoom => match g.yield_room() {
+                            Ok(bytes) => (Ok(0), None, Extra::Yielded(bytes)),
+                            Err(e) => {
+                                let why = format!("yield of a slot's memory: {e}");
+                                (Err(why.into()), None, Extra::None)
+                            }
+                        },
+                        Cmd::IdleCovers(ask, idle) => {
+                            let r = g.idle_covers(ask, &idle).map(u32::from);
+                            let why = |e| format!("what slots {idle:?} give back: {e}").into();
+                            (r.map_err(why), None, Extra::None)
+                        }
+                        Cmd::PlainPasses(slot) => {
+                            let r = g.plain_passes(slot).map(u32::from);
+                            let why = |e| format!("plain passes of slot {slot}: {e}").into();
+                            (r.map_err(why), None, Extra::None)
+                        }
                         cmd => {
-                            let (result, logits) = serve_cmd(&mut g, cmd, n_vocab);
+                            let (result, logits) = match room_for(&mut g, selected, &cmd) {
+                                Ok(()) => serve_cmd(&mut g, cmd, n_vocab),
+                                Err(e) => (Err(e), lent_row(cmd)),
+                            };
                             (result, logits, Extra::None)
                         }
+                    };
+                    let (mut result, refused) = match result {
+                        Ok(v) => (Ok(v), None),
+                        Err(Failed { why, refused }) => (Err(why), refused),
                     };
                     if let Some(slot) = select {
                         selected = result.is_ok().then_some(slot);
@@ -2659,6 +2782,7 @@ impl SeatEngine {
                     if replies
                         .send(Reply {
                             result,
+                            refused,
                             logits,
                             pos: g.pos(),
                             extra,
@@ -2698,6 +2822,7 @@ impl SeatEngine {
             link: Link {
                 tx: Some(tx),
                 rx,
+                refused: Cell::new(None),
                 logits: bloomery_gpu::host_filled(n_vocab),
                 scratch: Vec::new(),
             },
@@ -2745,6 +2870,7 @@ impl SeatEngine {
 fn gave_back_reply<S: Seat>(g: &S) -> Reply {
     Reply {
         result: Ok(0),
+        refused: None,
         logits: None,
         pos: g.pos(),
         extra: Extra::GaveBack(g.gave_back_bytes()),
@@ -2795,11 +2921,15 @@ impl Link {
         }
     }
 
-    /// The answer to the command sent last.
+    /// The answer to the command sent last, what it refused kept beside it.
     fn reply(&self) -> Result<Reply, EngineError> {
-        self.rx
+        self.refused.set(None);
+        let reply = self
+            .rx
             .recv()
-            .map_err(|_| EngineError("the engine thread ended mid-call".to_owned()))
+            .map_err(|_| EngineError("the engine thread ended mid-call".to_owned()))?;
+        self.refused.set(reply.refused);
+        Ok(reply)
     }
 
     /// The seat's give-back total ([`Seat::gave_back_bytes`]) as the engine thread reads it now.
@@ -3261,6 +3391,97 @@ impl Link {
     }
 }
 
+/// A command that failed on the engine thread: its words, and the slot whose
+/// growth was refused before anything of another slot ran ([`refused_slot`]).
+#[derive(Debug, PartialEq, Eq)]
+struct Failed {
+    why: String,
+    refused: Option<RefusedGrowth>,
+}
+
+impl Failed {
+    /// `e`, met inside a call, in the words `say` puts around it, its kind
+    /// kept. Part of the call may have run.
+    fn of(e: &(dyn std::error::Error + 'static), say: impl FnOnce(String) -> String) -> Failed {
+        Failed {
+            why: say(e.to_string()),
+            refused: refused_slot(e).map(|slot| RefusedGrowth { slot, unrun: false }),
+        }
+    }
+}
+
+/// A failure of no kind the server answers by itself.
+impl From<String> for Failed {
+    fn from(why: String) -> Failed {
+        Failed { why, refused: None }
+    }
+}
+
+/// The card's error in the chain of `e` that comes first, a session's error
+/// read as the card's it is (`app::SessionError::card`, which its source
+/// skips): what the call failed with, not that error's own cause.
+fn card_error<'e>(e: &'e (dyn std::error::Error + 'static)) -> Option<&'e GpuError> {
+    std::iter::successors(Some(e), |e| e.source()).find_map(|e| {
+        let session = || e.downcast_ref::<app::SessionError>()?.card();
+        e.downcast_ref::<GpuError>().or_else(session)
+    })
+}
+
+/// The slot whose growth `e` says was refused (`GpuError::SlotRoom`), read off
+/// [`card_error`]: a refusal the fault word was read behind
+/// (`GpuError::Fault`) is the fault's.
+fn refused_slot(e: &(dyn std::error::Error + 'static)) -> Option<usize> {
+    match card_error(e) {
+        Some(GpuError::SlotRoom { slot, .. }) => Some(*slot),
+        _ => None,
+    }
+}
+
+/// [`Seat::grow`] of `slots` for their `next` call, a refusal with its slot,
+/// which ran nothing.
+fn grown<S: Seat + ?Sized>(g: &mut S, slots: &[usize], next: Upcoming) -> Result<(), Failed> {
+    g.grow(slots, next).map_err(|e| {
+        let f = Failed::of(&*e, |e| {
+            format!("before a {next:?} of slots {slots:?}: {e}")
+        });
+        let refused = f.refused.map(|r| RefusedGrowth { unrun: true, ..r });
+        Failed { refused, ..f }
+    })
+}
+
+/// [`grown`] for every row the call `cmd` writes on the slot `selected`, so
+/// that a refusal finds nothing of it run; a command that writes none, or more
+/// than the context has left (which the call refuses by name), asks nothing.
+fn room_for<S: Seat>(g: &mut S, selected: Option<usize>, cmd: &Cmd) -> Result<(), Failed> {
+    let next = match cmd {
+        Cmd::Next { .. } => Upcoming::Step,
+        Cmd::Prefill(ids)
+        | Cmd::PrefillMedia(ids, _)
+        | Cmd::NextAfter { ids, .. }
+        | Cmd::PrefillNext { ids, .. } => Upcoming::Rows(ids.len()),
+        _ => return Ok(()),
+    };
+    let rows = match next {
+        Upcoming::Rows(n) => n,
+        Upcoming::Step | Upcoming::Pass => 1,
+    };
+    if rows == 0 || g.pos() + rows > g.ctx_max() {
+        return Ok(());
+    }
+    grown(g, selected.as_slice(), next)
+}
+
+/// The logits buffer lent with a `cmd` that does not run, which goes back with
+/// its reply.
+fn lent_row(cmd: Cmd) -> Option<Vec<f32>> {
+    match cmd {
+        Cmd::Next { logits, .. }
+        | Cmd::NextAfter { logits, .. }
+        | Cmd::PrefillNext { logits, .. } => logits,
+        _ => None,
+    }
+}
+
 /// Whether a feed of `n` ids may start at `g`'s position: at least one, and
 /// all inside the context.
 fn check_feed<S: Seat>(g: &S, n: usize) -> Result<(), String> {
@@ -3346,17 +3567,19 @@ fn serve_cmd<S: Seat>(
     g: &mut S,
     cmd: Cmd,
     n_vocab: usize,
-) -> (Result<u32, String>, Option<Vec<f32>>) {
+) -> (Result<u32, Failed>, Option<Vec<f32>>) {
     let at = g.pos();
     let result = match cmd {
         Cmd::Prefill(ids) => {
             let refuse =
                 |e: String| format!("prefill of {} ids from position {at}: {e}", ids.len());
-            check_feed(g, ids.len()).map_err(refuse).and_then(|()| {
-                g.prompt_call(&ids, CallEnd::Unread)
-                    .map(|_| 0)
-                    .map_err(|e| refuse(e.to_string()))
-            })
+            check_feed(g, ids.len())
+                .map_err(|e| refuse(e).into())
+                .and_then(|()| {
+                    g.prompt_call(&ids, CallEnd::Unread)
+                        .map(|_| 0)
+                        .map_err(|e| Failed::of(&*e, refuse))
+                })
         }
         Cmd::PrefillMedia(ids, feeds) => {
             let refuse = |e: String| {
@@ -3366,10 +3589,12 @@ fn serve_cmd<S: Seat>(
                     feeds.len()
                 )
             };
-            check_feed(g, ids.len()).map_err(refuse).and_then(|()| {
-                g.prefill_media(&ids, &feeds)
-                    .map_err(|e| refuse(e.to_string()))
-            })
+            check_feed(g, ids.len())
+                .map_err(|e| refuse(e).into())
+                .and_then(|()| {
+                    g.prefill_media(&ids, &feeds)
+                        .map_err(|e| Failed::of(&*e, refuse))
+                })
         }
         Cmd::Next { last, mut logits } => {
             let arg = next_row(g, last, logits.as_deref_mut(), n_vocab);
@@ -3380,14 +3605,13 @@ fn serve_cmd<S: Seat>(
                 Some(row) if row.len() == n_vocab => g
                     .logits_into(row)
                     .map(|()| 0)
-                    .map_err(|e| format!("last logits at position {at}: {e}")),
+                    .map_err(|e| format!("last logits at position {at}: {e}").into()),
                 Some(row) => Err(format!(
                     "last logits at position {at}: buffer holds {}, vocab is {n_vocab}",
                     row.len()
-                )),
-                None => Err(format!(
-                    "last logits at position {at}: no logits buffer lent"
-                )),
+                )
+                .into()),
+                None => Err(format!("last logits at position {at}: no logits buffer lent").into()),
             };
             return (res, logits);
         }
@@ -3413,24 +3637,25 @@ fn serve_cmd<S: Seat>(
                 format!("the part from {from} of the prompt call {first}..{end}: {e}")
             };
             g.prompt_part(call.clone(), from, &marks)
-                .map_err(|e| refuse(e.to_string()))
+                .map_err(|e| refuse(e.to_string()).into())
                 .and_then(|end| {
-                    u32::try_from(end).map_err(|_| refuse(format!("its end {end} passes u32")))
+                    u32::try_from(end)
+                        .map_err(|_| refuse(format!("its end {end} passes u32")).into())
                 })
         }
         Cmd::Reset => g
             .reset()
             .map(|()| 0)
-            .map_err(|e| format!("reset at position {at}: {e}")),
+            .map_err(|e| format!("reset at position {at}: {e}").into()),
         Cmd::Select(slot) => g
             .select(slot)
             .map(|()| 0)
-            .map_err(|e| format!("select of slot {slot}: {e}")),
+            .map_err(|e| format!("select of slot {slot}: {e}").into()),
         Cmd::Rollback(pos) if pos as usize == at => Ok(0),
         Cmd::Rollback(pos) => g
             .rollback(pos)
             .map(|()| 0)
-            .map_err(|e| format!("rollback to position {pos} from {at}: {e}")),
+            .map_err(|e| format!("rollback to position {pos} from {at}: {e}").into()),
         Cmd::Keep(..)
         | Cmd::Splits { .. }
         | Cmd::Save
@@ -3450,13 +3675,17 @@ fn serve_cmd<S: Seat>(
         | Cmd::PassSampled { .. }
         | Cmd::StepSlots(..)
         | Cmd::PassSlots(..)
+        | Cmd::YieldRoom
+        | Cmd::IdleCovers(..)
+        | Cmd::PlainPasses(_)
         | Cmd::ResidencyReset
         | Cmd::GaveBack
         | Cmd::Close => Err(
             "a keep, split, pass, step or pass of several slots, save, resume, slot file's save \
-             or restore, give-back read, residency reset or close of the seat reached the step \
-             loop; the engine thread answers it"
-                .to_owned(),
+             or restore, give-back read, yield, plain-pass switch, residency reset or close of \
+             the seat reached the step loop; the engine thread answers it"
+                .to_owned()
+                .into(),
         ),
         Cmd::Pos => Ok(0),
     };
@@ -3472,7 +3701,7 @@ fn next_row<S: Seat>(
     last: u32,
     row: Option<&mut [f32]>,
     n_vocab: usize,
-) -> Result<u32, String> {
+) -> Result<u32, Failed> {
     if let Some(row) = row.as_ref()
         && row.len() != n_vocab
     {
@@ -3480,7 +3709,8 @@ fn next_row<S: Seat>(
         return Err(format!(
             "a logits buffer of {} at position {at}, the vocabulary has {n_vocab}",
             row.len()
-        ));
+        )
+        .into());
     }
     next_lent_row(g, last, row)
 }
@@ -3569,7 +3799,7 @@ fn prefill_row<S: Seat>(
     row: Option<&mut [f32]>,
     n_vocab: usize,
     call: impl FnOnce(&mut S, &[u32], Option<&mut [f32]>) -> Result<u32, GateError>,
-) -> Result<u32, String> {
+) -> Result<u32, Failed> {
     let at = g.pos();
     let refuse = |e: String| format!("{} ids and a step from position {at}: {e}", ids.len());
     if let Some(row) = row.as_ref()
@@ -3578,15 +3808,16 @@ fn prefill_row<S: Seat>(
         return Err(refuse(format!(
             "a logits buffer of {}, the vocabulary has {n_vocab}",
             row.len()
-        )));
+        ))
+        .into());
     }
     check_feed(g, ids.len()).map_err(refuse)?;
     let Some(row) = row else {
-        return call(g, ids, None).map_err(|e| refuse(e.to_string()));
+        return call(g, ids, None).map_err(|e| Failed::of(&*e, refuse));
     };
-    let arg = call(g, ids, Some(&mut *row)).map_err(|e| refuse(e.to_string()))?;
+    let arg = call(g, ids, Some(&mut *row)).map_err(|e| Failed::of(&*e, refuse))?;
     if let Some(i) = row.iter().position(|v| v.is_nan()) {
-        return Err(refuse(format!("logit {i} is NaN")));
+        return Err(refuse(format!("logit {i} is NaN")).into());
     }
     Ok(arg)
 }
@@ -3599,24 +3830,18 @@ fn next_lent_row<S: Seat + ?Sized>(
     g: &mut S,
     last: u32,
     row: Option<&mut [f32]>,
-) -> Result<u32, String> {
+) -> Result<u32, Failed> {
     let at = g.pos();
+    let refuse = |e: String| format!("step at position {at}: {e}");
     if at >= g.ctx_max() {
-        return Err(format!(
-            "step at position {at}: step: the context {} is full",
-            g.ctx_max()
-        ));
+        return Err(refuse(format!("step: the context {} is full", g.ctx_max())).into());
     }
     let Some(row) = row else {
-        return g
-            .step(last)
-            .map_err(|e| format!("step at position {at}: {e}"));
+        return g.step(last).map_err(|e| Failed::of(&*e, refuse));
     };
-    let arg = g
-        .step_row(last, row)
-        .map_err(|e| format!("step at position {at}: {e}"))?;
+    let arg = g.step_row(last, row).map_err(|e| Failed::of(&*e, refuse))?;
     if let Some(i) = row.iter().position(|v| v.is_nan()) {
-        return Err(format!("logit {i} is NaN after position {at}"));
+        return Err(format!("logit {i} is NaN after position {at}").into());
     }
     Ok(arg)
 }
@@ -3633,7 +3858,7 @@ pub fn step_rows_in_turn<S: Seat + ?Sized>(g: &mut S, rows: &mut [SlotStep]) -> 
         let run = g
             .select(r.slot)
             .map_err(|e| e.to_string())
-            .and_then(|()| next_lent_row(g, r.last, r.logits.as_deref_mut()));
+            .and_then(|()| next_lent_row(g, r.last, r.logits.as_deref_mut()).map_err(|f| f.why));
         match run {
             Ok(next) => r.next = next,
             Err(e) => {
@@ -3752,10 +3977,8 @@ fn snapshot_size_of<S: Seat + ?Sized>(g: &mut S) -> Result<Option<u64>, StateErr
 /// thread; a failure with its kind ([`seat_failure`]).
 fn resume_of<S: Seat + ?Sized>(g: &mut S, state: &dyn Saved) -> Result<(), StateError> {
     g.resume(state).map_err(|e| {
-        seat_failure(
-            &*e,
-            format!("resume of a state of {} positions", state.n_tokens()),
-        )
+        let what = format!("resume of a state of {} positions", state.n_tokens());
+        kept_fatal(g, seat_failure(&*e, what))
     })
 }
 
@@ -3777,13 +4000,11 @@ fn resume_prefix_of<S: Seat + ?Sized>(
     n: usize,
 ) -> Result<usize, StateError> {
     g.resume_prefix(state, n).map_err(|e| {
-        seat_failure(
-            &*e,
-            format!(
-                "resume of the first {n} positions of a state of {} positions",
-                state.n_tokens()
-            ),
-        )
+        let what = format!(
+            "resume of the first {n} positions of a state of {} positions",
+            state.n_tokens()
+        );
+        kept_fatal(g, seat_failure(&*e, what))
     })
 }
 
@@ -3796,11 +4017,19 @@ fn share_of<S: Seat + ?Sized>(
     n: usize,
 ) -> Result<SharedPrefix, StateError> {
     g.share_prefix(from, n).map_err(|e| {
-        seat_failure(
-            &*e,
-            format!("share of the first {n} positions of slot {from}"),
-        )
+        let what = format!("share of the first {n} positions of slot {from}");
+        kept_fatal(g, seat_failure(&*e, what))
     })
+}
+
+/// `e`, the failure of a state put on a slot of `g`: a card with no memory for
+/// it (`StateError::Full`) ends the server unless the seat says that the slot's
+/// reset leaves nothing of the state ([`Seat::refused_put_resets`]).
+fn kept_fatal<S: Seat + ?Sized>(g: &S, e: StateError) -> StateError {
+    match e {
+        StateError::Full(why) if !g.refused_put_resets() => StateError::Engine(EngineError(why)),
+        e => e,
+    }
 }
 
 /// A seat's failure of a prompt-cache state with `what` before it, as the
@@ -3808,40 +4037,39 @@ fn share_of<S: Seat + ?Sized>(
 /// (`bloomery_gpu::checkpoint::staging::NoRoom` anywhere in the chain) is
 /// `NoRoom`, its three numbers one to one, which the server answers by giving
 /// up its landed states, oldest first, until the copy fits; a refusal by name
-/// (a `GpuError` of kind `State` or `Shape` anywhere in the chain,
-/// [`Seat::snapshot`]) is `Format`, the request's, which the server answers
-/// by keeping no state or by resetting the slot; any other failure — the
-/// card's, the driver's, a fault, an error of no known kind — is `Engine`,
-/// which ends it.
+/// (the chain's [`card_error`] of kind `State` or `Shape`, [`Seat::snapshot`])
+/// is `Format`, the request's, which the server answers by keeping no state or
+/// by resetting the slot; a card with no page for the state's rows (one of kind
+/// `NoRoom` or `SlotRoom`) is `Full`, the request's too, which a later try may
+/// pass where the seat is one a refused put leaves whole ([`kept_fatal`]), and
+/// so is a `StateError::Full` that a seat's byte form answered; any other
+/// failure — the card's, the driver's, a fault, an error of no known kind — is
+/// `Engine`, which ends it.
 pub fn seat_failure(e: &(dyn std::error::Error + 'static), what: String) -> StateError {
-    let chain = || std::iter::successors(Some(e), |e| e.source());
-    if let Some(short) = chain().find_map(|e| e.downcast_ref::<NoRoom>()) {
+    let mut chain = std::iter::successors(Some(e), |e| e.source());
+    if let Some(short) = chain.find_map(|e| e.downcast_ref::<NoRoom>()) {
         return StateError::NoRoom {
             need: short.need,
             held: short.held,
             lent: short.lent,
         };
     }
-    let refused = chain()
-        .find_map(|e| e.downcast_ref::<bloomery_gpu::GpuError>())
-        .is_some_and(|g| {
-            matches!(
-                g,
-                bloomery_gpu::GpuError::State { .. } | bloomery_gpu::GpuError::Shape { .. }
-            )
-        });
-    if refused {
-        StateError::Format(format!("{what}: {e}"))
-    } else {
-        StateError::Engine(EngineError(format!("{what}: {e}")))
+    let why = format!("{what}: {e}");
+    if let Some(StateError::Full(_)) = e.downcast_ref::<StateError>() {
+        return StateError::Full(why);
+    }
+    match card_error(e) {
+        Some(GpuError::State { .. } | GpuError::Shape { .. }) => StateError::Format(why),
+        Some(GpuError::NoRoom { .. } | GpuError::SlotRoom { .. }) => StateError::Full(why),
+        _ => StateError::Engine(EngineError(why)),
     }
 }
 
 /// A failure of a slot file's byte form (`bloomery_gpu::checkpoint::bytes`) as
 /// the server's kind: a refusal by name is the request's (`Format`), a failure
 /// of the stream the file's (`Io`), a failure of the card's copy the engine's
-/// ([`seat_failure`]), and so is a restore whose reset failed too: what the
-/// model holds is unknown.
+/// ([`seat_failure`]) but for a page it had none of, and so is a restore whose
+/// reset failed too: what the model holds is unknown.
 pub fn byte_failure(e: Fail) -> StateError {
     match e {
         Fail::Refused(e) => StateError::Format(e.to_string()),
@@ -4124,7 +4352,7 @@ fn restore_from<S: Seat + ?Sized>(
     };
     let n_tokens = g
         .restore_state(&mut r)
-        .map_err(|e| at_position(e, "restore", at))?;
+        .map_err(|e| at_position(kept_fatal(g, e), "restore", at))?;
     Ok(SavedState {
         n_tokens,
         n_bytes: r.bytes,
@@ -4364,7 +4592,12 @@ impl Engine for SeatEngine {
             return self.link.prefill_next(ids, logits_out);
         }
         self.prefill_marked(run, media, marks)?;
-        self.next(last, logits_out)
+        let next = self.next(last, logits_out);
+        // The rows before the step ran.
+        let refused = self.link.refused.take();
+        let part = refused.map(|r| RefusedGrowth { unrun: false, ..r });
+        self.link.refused.set(part);
+        next
     }
 
     /// The seat's ([`Seat::prompt_quantum`]), read once at the load.
@@ -4450,6 +4683,31 @@ impl Engine for SeatEngine {
     /// exchange happens there, with every other call the seat runs.
     fn select_slot(&mut self, slot: usize) -> Result<(), EngineError> {
         self.link.call(Cmd::Select(slot)).map(|_| ())
+    }
+
+    /// What the last reply named ([`Reply::refused`]).
+    fn refused_growth(&mut self) -> Option<RefusedGrowth> {
+        self.link.refused.take()
+    }
+
+    fn yield_room(&mut self) -> Result<u64, EngineError> {
+        let reply = self.link.ask(Cmd::YieldRoom)?;
+        reply.result.map_err(EngineError)?;
+        match reply.extra {
+            Extra::Yielded(bytes) => Ok(bytes),
+            _ => Err(EngineError(
+                "the engine thread answered a yield with no bytes".to_owned(),
+            )),
+        }
+    }
+
+    fn idle_covers(&mut self, ask: RoomAsk, idle: &[usize]) -> Result<bool, EngineError> {
+        let cmd = Cmd::IdleCovers(ask, idle.to_vec());
+        self.link.call(cmd).map(|covers| covers != 0)
+    }
+
+    fn plain_passes(&mut self, slot: usize) -> Result<bool, EngineError> {
+        self.link.call(Cmd::PlainPasses(slot)).map(|on| on != 0)
     }
 
     /// One command for a round of several rows ([`serve::Engine`'s
@@ -4947,6 +5205,7 @@ mod tests {
                         }
                         Reply {
                             result: Ok(last + 1),
+                            refused: None,
                             logits,
                             pos: at + 1,
                             extra: super::Extra::None,
@@ -4961,6 +5220,7 @@ mod tests {
                         }
                         Reply {
                             result: Ok(0),
+                            refused: None,
                             logits: None,
                             pos: at + 1,
                             extra: super::Extra::StepSlots(rows),
@@ -4984,6 +5244,7 @@ mod tests {
                         }
                         Reply {
                             result: Ok(0),
+                            refused: None,
                             logits: None,
                             pos: at + 1,
                             extra: super::Extra::PassSlots(rows),
@@ -4999,6 +5260,7 @@ mod tests {
         let link = Link {
             tx: Some(tx),
             rx,
+            refused: std::cell::Cell::new(None),
             logits: vec![0.0; N_VOCAB],
             scratch: Vec::new(),
         };
@@ -6146,9 +6408,11 @@ mod tests {
     }
 
     /// A slot file's byte-form failures reach the server as their kinds: a refusal by name the
-    /// request's, the stream's error the file's, the card's the engine's, and a restore whose
+    /// request's, the stream's error the file's, a card with no page for the state's rows the
+    /// request's too, any other failure of the card the engine's, and a restore whose
     /// reset failed too the engine's, whatever the restore's own kind was, with both named: only
-    /// the engine's ends the server. Mutant: the `Reset` arm of [`byte_failure`] as `Format`.
+    /// the engine's ends the server. Mutants: the `Reset` arm of [`byte_failure`] as `Format`; its
+    /// `Card` arm as `Engine` for every error.
     #[test]
     fn a_slot_files_failures_reach_the_server_as_their_kinds() {
         use super::byte_failure;
@@ -6167,6 +6431,23 @@ mod tests {
             byte_failure(Fail::Card(driver())),
             StateError::Engine(_)
         ));
+        let full = || GpuError::NoRoom {
+            what: "a test room",
+            detail: "2097152 B of new pages".to_owned(),
+            source: Box::new(driver()),
+            asked: 2 << 20,
+            free: Some(0),
+            page: 2 << 20,
+            spill: false,
+        };
+        assert!(matches!(
+            byte_failure(Fail::Card(full())),
+            StateError::Full(_)
+        ));
+        let StateError::Engine(_) = byte_failure(Fail::Card(full()).with_reset(Err(driver())))
+        else {
+            panic!("a failed reset after a full card is not the engine's");
+        };
         let StateError::Engine(e) = byte_failure(refusal().with_reset(Err(driver()))) else {
             panic!("a failed reset after a refusal is not the engine's");
         };
@@ -6489,7 +6770,10 @@ mod tests {
             }
             let (r, _) = serve_cmd(&mut g, part(4), 4);
             let e = r.expect_err("a part before its call");
-            assert!(e.contains("part from 4 of the prompt call 5..230"), "{e}");
+            assert!(
+                e.why.contains("part from 4 of the prompt call 5..230"),
+                "{e:?}"
+            );
             assert!(g.took.is_empty(), "asking runs nothing");
         }
 
@@ -6509,6 +6793,442 @@ mod tests {
             assert_eq!(g.end(1024, 2559), 2559, "511 ids after the grid's next");
             assert_eq!(g.end(1024, 2560), 2048);
             assert_eq!(g.end(0, 900), 900);
+        }
+    }
+
+    mod growth {
+        use std::sync::{Arc, Mutex};
+
+        use bloomery_gpu::GpuError;
+        use gguf::Value;
+        use serve::media::MediaFeed;
+        use serve::{
+            CacheNote, Engine, RefusedGrowth, RoomAsk, Saved, SlotPass, SlotRow, StateError,
+        };
+
+        use super::super::{
+            Failed, Seat, SeatEngine, SlotPassRow, SlotStep, Upcoming, Vocab, refused_slot,
+            seat_failure,
+        };
+        use crate::GateError;
+
+        /// The driver's refusal of one page.
+        fn no_room() -> GpuError {
+            GpuError::NoRoom {
+                what: "a pooled key room",
+                detail: "2097152 B of new pages".to_owned(),
+                source: Box::new(GpuError::state("a page", "card bytes")),
+                asked: 2 << 20,
+                free: Some(0),
+                page: 2 << 20,
+                spill: false,
+            }
+        }
+
+        /// [`no_room`] as the refusal of slot `slot`'s growth.
+        fn slot_room(slot: usize) -> GpuError {
+            GpuError::SlotRoom {
+                slot,
+                source: Box::new(no_room()),
+            }
+        }
+
+        /// The refused slot is read through a session's error, whose source skips the card's error
+        /// it holds, and never from an error that ends the engine: a page refused inside a call,
+        /// and a fault word. A state whose rows have no page is the request's refusal that a later
+        /// try may pass, a broken contract the one that no try passes.
+        /// Mutants: `card_error` reading the error's sources without its `SessionError` arm (a
+        /// session's refusal names no slot, and a state's reads as `Format`, the page's own cause);
+        /// `seat_failure` with no `Full` arm.
+        #[test]
+        fn a_refused_growth_names_its_slot_through_the_sessions_error() {
+            let session = |e: GpuError| app::SessionError::from(e);
+            assert_eq!(refused_slot(&slot_room(2)), Some(2));
+            assert_eq!(refused_slot(&session(slot_room(2))), Some(2));
+            assert_eq!(refused_slot(&session(no_room())), None);
+            let poisoned = GpuError::state("a step", "a sound model");
+            assert_eq!(refused_slot(&session(poisoned)), None);
+            for e in [slot_room(1), no_room()] {
+                let e = session(e);
+                assert!(
+                    matches!(seat_failure(&e, "a resume".to_owned()), StateError::Full(why)
+                        if why.starts_with("a resume: ") && why.contains("a pooled key room")),
+                    "{e}"
+                );
+            }
+            let shape = session(GpuError::shape("a resume", "another layout"));
+            assert!(matches!(
+                seat_failure(&shape, "a resume".to_owned()),
+                StateError::Format(_)
+            ));
+        }
+
+        /// What the seat was asked, in order.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum Did {
+            Grow(Vec<usize>, Upcoming),
+            Steps(Vec<usize>),
+            Passes(Vec<usize>),
+            Pass,
+            /// A prompt call of this many ids.
+            Prompt(usize),
+            Step,
+            Yield(usize),
+            Covers(RoomAsk, Vec<usize>),
+            Plain(usize),
+            Resume,
+        }
+
+        /// A seat of three slots, one of which (`short`) has no page for its next row until it is
+        /// reset, or its passes are one row. A resume finds no page for the state's rows, which
+        /// the seat says its reset clears (`resets`) or does not.
+        struct Short {
+            short: Option<usize>,
+            resets: bool,
+            selected: usize,
+            did: Arc<Mutex<Vec<Did>>>,
+        }
+
+        impl Short {
+            fn note(&self, did: Did) {
+                self.did.lock().expect("the record").push(did);
+            }
+        }
+
+        impl Seat for Short {
+            fn pos(&self) -> usize {
+                1
+            }
+            fn ctx_max(&self) -> usize {
+                1 << 10
+            }
+            fn pass_rows(&self) -> usize {
+                2
+            }
+            fn slots(&self) -> usize {
+                3
+            }
+            fn slot_drafts(&self) -> bool {
+                true
+            }
+            fn select(&mut self, slot: usize) -> Result<(), GateError> {
+                self.selected = slot;
+                Ok(())
+            }
+            fn grow(&mut self, slots: &[usize], next: Upcoming) -> Result<(), GateError> {
+                self.note(Did::Grow(slots.to_vec(), next));
+                match self.short.filter(|s| slots.contains(s)) {
+                    Some(slot) => Err(app::SessionError::from(slot_room(slot)).into()),
+                    None => Ok(()),
+                }
+            }
+            fn yield_room(&mut self) -> Result<u64, GateError> {
+                self.note(Did::Yield(self.selected));
+                Ok(4096)
+            }
+            fn idle_covers(&mut self, ask: RoomAsk, idle: &[usize]) -> Result<bool, GateError> {
+                self.note(Did::Covers(ask, idle.to_vec()));
+                Ok(idle.contains(&2))
+            }
+            fn plain_passes(&mut self, slot: usize) -> Result<bool, GateError> {
+                self.note(Did::Plain(slot));
+                Ok(self.short.take_if(|s| *s == slot).is_some())
+            }
+            fn refused_put_resets(&self) -> bool {
+                self.resets
+            }
+            fn prefill(&mut self, ids: &[u32]) -> Result<u32, GateError> {
+                self.note(Did::Prompt(ids.len()));
+                Ok(ids[ids.len() - 1] + 1)
+            }
+            fn prefill_media(&mut self, ids: &[u32], _: &[MediaFeed]) -> Result<u32, GateError> {
+                self.prefill(ids)
+            }
+            fn step(&mut self, last: u32) -> Result<u32, GateError> {
+                self.note(Did::Step);
+                Ok(last + 1)
+            }
+            fn step_slots(&mut self, rows: &mut [SlotStep]) -> Result<(), String> {
+                self.note(Did::Steps(rows.iter().map(|r| r.slot).collect()));
+                for r in rows {
+                    r.next = r.last + 1;
+                }
+                Ok(())
+            }
+            fn pass(&mut self, last: u32, out: &mut Vec<u32>) -> Result<serve::Drafted, GateError> {
+                self.note(Did::Pass);
+                out.push(last + 1);
+                Ok(serve::Drafted::default())
+            }
+            fn pass_slots(&mut self, rows: &mut [SlotPassRow]) -> Result<(), String> {
+                self.note(Did::Passes(rows.iter().map(|r| r.slot).collect()));
+                for r in rows {
+                    r.out.push(r.last + 1);
+                }
+                Ok(())
+            }
+            fn logits_into(&self, row: &mut [f32]) -> Result<(), GateError> {
+                row.fill(0.5);
+                Ok(())
+            }
+            fn reset(&mut self) -> Result<(), GateError> {
+                if self.short == Some(self.selected) {
+                    self.short = None;
+                }
+                Ok(())
+            }
+            fn rollback(&mut self, _: u32) -> Result<(), GateError> {
+                Ok(())
+            }
+            fn keep(&self, _: usize) -> (usize, Option<String>) {
+                (0, None)
+            }
+            fn splits(&self, _: usize, _: usize, _: &[usize]) -> Vec<usize> {
+                Vec::new()
+            }
+            fn snapshot(&mut self) -> Result<Arc<dyn Saved>, GateError> {
+                Err("this seat serves rounds alone".into())
+            }
+            fn resume(&mut self, _: &dyn Saved) -> Result<(), GateError> {
+                self.note(Did::Resume);
+                Err(app::SessionError::from(no_room()).into())
+            }
+            fn note(_: &CacheNote) {}
+        }
+
+        /// The engine over [`Short`] with slot `short` out of pages, and its record.
+        fn engine(short: usize) -> (SeatEngine, Arc<Mutex<Vec<Did>>>) {
+            engine_of(short, true)
+        }
+
+        /// [`engine`] over a seat whose refused resume its reset clears, or not (`resets`).
+        fn engine_of(short: usize, resets: bool) -> (SeatEngine, Arc<Mutex<Vec<Did>>>) {
+            let s = |t: &str| Value::String(t.to_owned());
+            let k = |k: &str, v: Value| (format!("tokenizer.ggml.{k}"), v);
+            let keys = [
+                k("model", s("gpt2")),
+                k("pre", s("qwen2")),
+                k("tokens", Value::Array(["a", "b", "<end>"].map(s).to_vec())),
+                k(
+                    "token_type",
+                    Value::Array([1, 1, 3].map(Value::I32).to_vec()),
+                ),
+                k("merges", Value::Array(vec![s("a b")])),
+                k("eos_token_id", Value::U32(2)),
+            ];
+            let tok = tokenizer::Tokenizer::from_keys(&keys).expect("three tokens");
+            let vocab = Arc::new(Vocab::new(tok).expect("a vocabulary with an end"));
+            let did = Arc::new(Mutex::new(Vec::new()));
+            let seat = Short {
+                short: Some(short),
+                resets,
+                selected: 0,
+                did: Arc::clone(&did),
+            };
+            let engine = SeatEngine::spawn(
+                move || Ok(seat),
+                1 << 10,
+                vocab,
+                "no card".to_owned(),
+                serve::EngineProps::default(),
+                0,
+            )
+            .expect("the engine");
+            (engine, did)
+        }
+
+        /// One step each of `slots`.
+        fn steps(engine: &mut SeatEngine, slots: &[usize]) -> Result<Vec<u32>, String> {
+            let mut rows: Vec<SlotRow<'_>> = (slots.iter())
+                .map(|&slot| SlotRow {
+                    slot,
+                    last: 10 * slot as u32,
+                    logits: None,
+                    next: 0,
+                })
+                .collect();
+            engine.step_slots(&mut rows).map_err(|e| e.to_string())?;
+            Ok(rows.iter().map(|r| r.next).collect())
+        }
+
+        /// One pass each of `slots`.
+        fn passes(engine: &mut SeatEngine, slots: &[usize]) -> Result<Vec<Vec<u32>>, String> {
+            let mut outs = vec![Vec::new(); slots.len()];
+            let mut rows: Vec<SlotPass<'_>> = (slots.iter().zip(&mut outs))
+                .map(|(&slot, out)| SlotPass {
+                    slot,
+                    last: 10 * slot as u32,
+                    out,
+                    drafted: serve::Drafted::default(),
+                    draw: None,
+                })
+                .collect();
+            engine.advance_slots(&mut rows).map_err(|e| e.to_string())?;
+            Ok(outs)
+        }
+
+        /// The refusal of slot 1's growth before anything of the call ran.
+        const UNRUN: Option<RefusedGrowth> = Some(RefusedGrowth {
+            slot: 1,
+            unrun: true,
+        });
+
+        /// The record so far, taken.
+        fn taken(did: &Mutex<Vec<Did>>) -> Vec<Did> {
+            std::mem::take(&mut *did.lock().expect("the record"))
+        }
+
+        /// A round, of steps or of passes, asks for every slot's pages before its first row: the
+        /// slot that has none is named once, no row of the round runs, and the same round without
+        /// it answers. The refusal is the last call's: a call that ran names no slot. After its
+        /// reset the slot runs again.
+        /// Mutants: either `grown` before a round removed (the round runs, `Steps`/`Passes` of
+        /// three slots in the record); [`Link::reply`] leaving an older refusal in place.
+        ///
+        /// [`Link::reply`]: super::super::Link::reply
+        #[test]
+        fn a_round_runs_no_row_when_one_slot_cannot_grow() {
+            let (mut e, did) = engine(1);
+            let why = steps(&mut e, &[0, 1, 2]).expect_err("slot 1 has no page");
+            assert!(why.contains("slot 1 cannot grow"), "{why}");
+            assert_eq!(taken(&did), [Did::Grow(vec![0, 1, 2], Upcoming::Step)]);
+            assert_eq!(e.refused_growth(), UNRUN);
+            assert_eq!(e.refused_growth(), None, "a refusal is read once");
+
+            assert_eq!(steps(&mut e, &[0, 2]), Ok(vec![1, 21]));
+            passes(&mut e, &[0, 1, 2]).expect_err("slot 1 has no page");
+            assert_eq!(
+                taken(&did),
+                [
+                    Did::Grow(vec![0, 2], Upcoming::Step),
+                    Did::Steps(vec![0, 2]),
+                    Did::Grow(vec![0, 1, 2], Upcoming::Pass),
+                ]
+            );
+            // Unread, the refusal is not the next call's.
+            assert_eq!(passes(&mut e, &[0, 2]), Ok(vec![vec![1], vec![21]]));
+            assert_eq!(e.refused_growth(), None);
+
+            e.select_slot(1).expect("the slot");
+            let mut out = Vec::new();
+            e.advance(10, &mut out).expect_err("slot 1 has no page");
+            assert_eq!(e.refused_growth(), UNRUN);
+            e.reset().expect("the reset");
+            taken(&did);
+            e.advance(10, &mut out).expect("the slot has its page");
+            assert_eq!(out, [11]);
+            assert_eq!(taken(&did), [Did::Grow(vec![1], Upcoming::Pass), Did::Pass]);
+        }
+
+        /// Every call of one slot asks for all its rows' pages before it runs one, so that the
+        /// server may make a refused call again: a step, a prompt call, a prompt call and the step
+        /// after it. The logits buffer lent with a call that did not run is there for the next. A
+        /// call of more rows than the context has left asks for none and is refused by its own
+        /// name.
+        /// Mutants: `room_for` answering at once (the calls run, `Step`/`Prompt` in the record);
+        /// `lent_row` answering `None` (the last call has no buffer to fill).
+        #[test]
+        fn a_call_of_one_slot_runs_nothing_when_its_rows_have_no_page() {
+            let (mut e, did) = engine(1);
+            e.select_slot(1).expect("the slot");
+            let mut row = [0.0; 3];
+            let ask = |rows| vec![Did::Grow(vec![1], rows)];
+
+            e.next(10, Some(&mut row)).expect_err("no page");
+            assert_eq!(
+                (e.refused_growth(), taken(&did)),
+                (UNRUN, ask(Upcoming::Step))
+            );
+            e.prefill(&[7, 8, 9]).expect_err("no page");
+            assert_eq!(
+                (e.refused_growth(), taken(&did)),
+                (UNRUN, ask(Upcoming::Rows(3)))
+            );
+            e.next_after(&[7, 8], Some(&mut row)).expect_err("no page");
+            assert_eq!(
+                (e.refused_growth(), taken(&did)),
+                (UNRUN, ask(Upcoming::Rows(2)))
+            );
+            e.prefill(&vec![7; 1 << 10]).expect_err("past the context");
+            assert_eq!((e.refused_growth(), taken(&did)), (None, Vec::new()));
+
+            e.reset().expect("the reset");
+            assert_eq!(e.next(10, Some(&mut row)).expect("a step"), 11);
+            assert_eq!(row, [0.5; 3]);
+        }
+
+        /// What the server asks of a refused slot and of an idle one reaches the seat on the slot
+        /// it names, and the passes after a yes run.
+        /// Mutants: any of the commands answering the trait's default in the thread.
+        #[test]
+        fn an_idle_slots_memory_and_a_one_row_pass_are_the_seats_answers() {
+            let (mut e, did) = engine(1);
+            e.select_slot(2).expect("the slot");
+            assert_eq!(e.yield_room().expect("the bytes"), 4096);
+            let ask = RoomAsk {
+                slot: 1,
+                rows: 7,
+                shares: true,
+            };
+            assert!(!e.idle_covers(ask, &[0]).expect("an answer"));
+            assert!(e.idle_covers(ask, &[0, 2]).expect("an answer"));
+            assert_eq!(
+                taken(&did),
+                [
+                    Did::Yield(2),
+                    Did::Covers(ask, vec![0]),
+                    Did::Covers(ask, vec![0, 2])
+                ]
+            );
+            assert!(!e.plain_passes(0).expect("slot 0 was not refused"));
+            assert!(e.plain_passes(1).expect("slot 1 has a page for a row"));
+            assert_eq!(taken(&did), [Did::Plain(0), Did::Plain(1)]);
+            assert_eq!(passes(&mut e, &[1]), Ok(vec![vec![11]]));
+        }
+
+        /// A state the card has no page for is the request's refusal on a seat whose reset clears
+        /// what the put wrote, and ends the server on one that does not say so, with the card's
+        /// words in both.
+        /// Mutants: `kept_fatal` passing `Full` through for every seat; its condition turned.
+        #[test]
+        fn a_state_with_no_page_is_refused_only_where_the_reset_clears_it() {
+            struct State;
+            impl Saved for State {
+                fn n_tokens(&self) -> usize {
+                    4
+                }
+                fn n_bytes(&self) -> u64 {
+                    0
+                }
+                fn keepable(&self, n: usize) -> usize {
+                    n
+                }
+                fn as_any(&self) -> &dyn std::any::Any {
+                    self
+                }
+            }
+            for resets in [true, false] {
+                let (mut e, did) = engine_of(1, resets);
+                let refused = e.resume(&(Arc::new(State) as Arc<dyn Saved>));
+                let full = match refused.expect_err("no page for the state") {
+                    StateError::Full(why) => Some(why),
+                    StateError::Engine(why) => {
+                        assert!(why.0.contains("a pooled key room"), "{why}");
+                        None
+                    }
+                    e => panic!("{e}"),
+                };
+                assert_eq!(full.is_some(), resets, "{full:?}");
+                assert!(full.is_none_or(|why| why.contains("a pooled key room")));
+                assert_eq!(taken(&did), [Did::Resume]);
+            }
+        }
+
+        /// A failure with no kind keeps its words and names no slot.
+        #[test]
+        fn a_failure_in_words_names_no_slot() {
+            let f = Failed::from("a refused call".to_owned());
+            assert_eq!((f.why.as_str(), f.refused), ("a refused call", None));
         }
     }
 
@@ -6683,8 +7403,9 @@ mod tests {
                 .0
                 .expect_err("a call past the context");
             assert!(
-                e.contains("prefill of 1024 ids with 1 image(s) from position 7"),
-                "{e}"
+                e.why
+                    .contains("prefill of 1024 ids with 1 image(s) from position 7"),
+                "{e:?}"
             );
             assert_eq!(g.took.len(), 1, "the refused call reached no seat");
         }
@@ -6706,7 +7427,7 @@ mod tests {
             )
             .0
             .expect_err("an image the default refuses");
-            assert!(e.contains("this seat takes no image input"), "{e}");
+            assert!(e.why.contains("this seat takes no image input"), "{e:?}");
             assert_eq!(g.took.len(), 1, "the refused call reached no prefill");
         }
     }
@@ -6805,6 +7526,7 @@ mod tests {
             let link = Link {
                 tx: Some(tx),
                 rx,
+                refused: std::cell::Cell::new(None),
                 logits: Vec::new(),
                 scratch: Vec::new(),
             };
@@ -6815,6 +7537,7 @@ mod tests {
         fn answered(seat: &Gives) -> Reply {
             Reply {
                 result: Ok(0),
+                refused: None,
                 logits: None,
                 pos: seat.pos(),
                 extra: super::super::Extra::None,
@@ -7140,6 +7863,7 @@ mod tests {
                     };
                     let reply = Reply {
                         result: Ok(0),
+                        refused: None,
                         logits: None,
                         pos: seat.pos(),
                         extra,
@@ -7153,6 +7877,7 @@ mod tests {
             let link = Link {
                 tx: Some(tx),
                 rx,
+                refused: std::cell::Cell::new(None),
                 logits: Vec::new(),
                 scratch: Vec::new(),
             };

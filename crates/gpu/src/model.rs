@@ -121,6 +121,28 @@ pub trait ChainBody: Sized {
     /// needs work issued ahead of it does that here, not in `refresh`.
     fn decode_input(&mut self, token: u32, pos: u32) -> Result<Self::Input, GpuError>;
 
+    /// Back the pages of the live sequence's caches that `rows` rows from
+    /// `pos` lie on, before anything of the call that writes them is staged or
+    /// launched, so that call's own fit asks nothing. A named
+    /// [`GpuError::NoRoom`] leaves the sequence's rows as they were and the
+    /// pages it took with the sequence, for its reset to give back. Nothing by
+    /// default: a body whose caches were allocated whole at the load, or whose
+    /// calls still fit their own rows ([`GpuModel::grow`] then never refuses).
+    fn grow(&mut self, pos: usize, rows: usize) -> Result<(), GpuError> {
+        let _ = (pos, rows);
+        Ok(())
+    }
+
+    /// Have the live sequence's next reset keep no page past what the plan
+    /// reserved for it, whatever the load's give-back keeps for the next
+    /// sequence, and say how many bytes that gives back: a page it shares with
+    /// another sequence is counted, and stays while the other holds it. 0 marks
+    /// nothing. The default is 0: a body whose caches were allocated whole at
+    /// the load, or whose idle slots keep what they reached.
+    fn yield_room(&mut self) -> u64 {
+        0
+    }
+
     /// Write `input` into the device buffers the captured graph reads, so one
     /// capture serves every position. Runs before an eager enqueue or a replay
     /// and never inside a capture.
@@ -616,6 +638,81 @@ impl Graphs {
     }
 }
 
+/// The captures a call makes on its first use in graph mode, held back while
+/// the card is full: the body walks the same launches over the same buffers
+/// eager, so a chain with no capture runs all the same, bit for bit, and the
+/// host submits its launches on every run instead of once.
+///
+/// A capture the card has no room for ends no call. It holds back every later
+/// one, each of which would record its whole chain to be refused again, until
+/// something gives card memory back: a slot's reset ([`GpuModel::reset`]) or
+/// the captures dropped ([`GpuModel::drop_captures`]). A capture asked for by
+/// name at the load ([`GpuModel::capture_step`],
+/// [`GpuModel::capture_slots`]) is its caller's error as ever.
+#[derive(Default)]
+pub(crate) struct FirstUse {
+    held_back: bool,
+}
+
+impl FirstUse {
+    /// Whether a call captures its graph now.
+    fn open(&self) -> bool {
+        !self.held_back
+    }
+
+    /// The capture a call of `what` made on its first use, or `None` where
+    /// the card is full: that call and the later ones with no capture held
+    /// run eager, which a line says once.
+    fn made<G>(&mut self, what: &str, made: Result<G, Unmade>) -> Result<Option<G>, GpuError> {
+        match made {
+            Ok(graph) => Ok(Some(graph)),
+            Err(Unmade::Failed(e)) => Err(e),
+            Err(Unmade::Full(e)) => {
+                eprintln!(
+                    "{what}: no card memory for a captured graph ({e}): a pass with none held runs eager until a slot is reset"
+                );
+                self.held_back = true;
+                Ok(None)
+            }
+        }
+    }
+
+    /// No capture until card memory comes back: a slot's growth took what
+    /// the captures held.
+    fn hold_back(&mut self) {
+        self.held_back = true;
+    }
+
+    /// Card memory may have come back: the next call without a capture tries
+    /// one again.
+    fn lift(&mut self) {
+        self.held_back = false;
+    }
+}
+
+/// Why a non-K/V card allocation was not made ([`try_card_room`]).
+#[derive(Debug)]
+pub(crate) enum Unmade {
+    /// The card has no room, whatever the body's residency machine gave back.
+    Full(GpuError),
+    /// Any other failure.
+    Failed(GpuError),
+}
+
+impl From<GpuError> for Unmade {
+    fn from(e: GpuError) -> Unmade {
+        Unmade::Failed(e)
+    }
+}
+
+impl From<Unmade> for GpuError {
+    fn from(e: Unmade) -> GpuError {
+        match e {
+            Unmade::Full(e) | Unmade::Failed(e) => e,
+        }
+    }
+}
+
 // ------------------------------------------------------------------ model
 
 /// Everything one card holds for a model, as the model's constructor hands it
@@ -705,6 +802,8 @@ pub struct GpuModel<B: ChainBody> {
     /// weights and the card: a parked capture addresses those buffers (and
     /// its own sequence's stores, which its entry drops after the capture).
     parked: Vec<ParkedSlot<B>>,
+    /// Whether a call may capture its graph on its first use ([`FirstUse`]).
+    first_use: FirstUse,
     /// Row `r`'s output head: row 0's is the one-token step's, made at load
     /// when the load carries the head; rows 1 on are made by the first pass
     /// of [`Rows`] that needs them. Empty on a load without the head.
@@ -804,6 +903,7 @@ impl<B: ChainBody> GpuModel<B> {
         GpuModel {
             graphs: Graphs::new(),
             slot_graphs: SlotGraphs::new(),
+            first_use: FirstUse::default(),
             parked: Vec::new(),
             heads: head.into_iter().collect(),
             pass_heads: (0..MAX_PASS_ROWS).map(|_| None).collect(),
@@ -1309,6 +1409,7 @@ impl<B: ChainBody> GpuModel<B> {
     pub(crate) fn drop_captures(&mut self) {
         self.graphs.clear();
         self.slot_graphs.clear();
+        self.first_use.lift();
         for p in &mut self.parked {
             p.graphs.clear();
         }
@@ -1373,6 +1474,8 @@ impl<B: ChainBody> GpuModel<B> {
         self.settle_ahead(WHAT)?;
         // The body owns its row store, so it owns what "empty" means there.
         self.body.reset(&self.gpu)?;
+        // The sequence's memory past its floor may be the card's again.
+        self.first_use.lift();
         // From here the sequence is gone: the position and the calls in flight go with it,
         // before anything that can fail.
         self.one_pass = None;
@@ -1482,26 +1585,37 @@ impl<B: ChainBody> GpuModel<B> {
     /// (a chain of 27 launches would pay 27 host submits per token).
     pub fn capture_step(&mut self) -> Result<usize, GpuError> {
         const WHAT: &str = "GpuModel::capture_step";
+        let graph = self.record_step(WHAT)?;
+        let nodes = graph.node_count();
+        *self.graphs.slot(1, WHAT)? = Some(graph);
+        Ok(nodes)
+    }
+
+    /// The one-token step recorded, not kept: [`GpuModel::capture_step`]'s
+    /// capture.
+    fn record_step(&mut self, what: &'static str) -> Result<Graph, Unmade> {
         let GpuModel {
-            graphs,
             heads,
             body,
             weights,
             gpu,
             ..
         } = self;
-        let head = heads.first_mut().ok_or(no_head(WHAT))?;
+        let head = heads.first_mut().ok_or(no_head(what))?;
         load_progress::step(Step::Graphs);
-        let graph = with_card_room(
+        try_card_room(
             body.as_mut(),
-            WHAT,
+            what,
             "capture",
             crate::room::elastic::CARD_ROOM_ASK,
             |body| gpu.capture(|_| body.enqueue_chain(gpu, weights, head)),
-        )?;
-        let nodes = graph.node_count();
-        *graphs.slot(1, WHAT)? = Some(graph);
-        Ok(nodes)
+        )
+    }
+
+    /// Whether the chain of `rows` rows runs as a replay: graph mode with its
+    /// capture held. Every other run of it is eager ([`FirstUse`]).
+    fn replays(&self, rows: usize) -> bool {
+        self.mode == StepMode::Graph && self.graphs.get(rows).is_some()
     }
 
     /// Capture the graphs the body keeps beside the chain for the live
@@ -1579,22 +1693,83 @@ impl<B: ChainBody> GpuModel<B> {
             return Err(GpuError::shape("GpuModel::step", "empty token slice"));
         }
         self.ready_step("GpuModel::step")?;
+        self.grow(tokens.len())?;
         let token = self.run_tokens(tokens);
         self.note_fault("GpuModel::step", token)
+    }
+
+    /// The selected slot's caches backed for the next `rows` rows from where
+    /// the model stands, at most to the end of its context
+    /// ([`ChainBody::grow`]): the one place a slot's growth is refused as the
+    /// slot's own, [`GpuError::SlotRoom`]. A step, a step ahead and a prompt
+    /// call run it before anything of the call; a caller whose call launches
+    /// something before the target's rows (a draft's walks) or runs several
+    /// slots ([`GpuModel::grow_slots`]) runs it ahead of the whole call, whose
+    /// own fits then ask nothing. A refusal inside a call stays the plain
+    /// [`GpuError::NoRoom`], after which what ran is unknown.
+    ///
+    /// A sequence goes before the passes of several slots captured on their
+    /// first use, which no plan counts: a refusal drops them, holds back new
+    /// ones ([`FirstUse`]) and asks once more.
+    ///
+    /// The refusal passes through [`GpuModel::note_fault`] first: a fault an
+    /// earlier launch raised is the error and poisons the slot, as at any
+    /// other call's end.
+    pub fn grow(&mut self, rows: usize) -> Result<(), GpuError> {
+        const WHAT: &str = "GpuModel::grow";
+        self.refuse_if_poisoned(WHAT)?;
+        self.refuse_if_slots_wait(WHAT)?;
+        let at = self.pos as usize;
+        let rows = rows.min(self.ctx_max.saturating_sub(at));
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut grown = self.body.grow(at, rows);
+        if let Err(e) = &grown
+            && crate::room::elastic::is_card_oom(e)
+        {
+            let dropped = self.slot_graphs.drop_first_use();
+            if dropped > 0 {
+                eprintln!(
+                    "{WHAT}: slot {}: no card memory for its cache ({e}): {dropped} captured passes of several slots are dropped for it",
+                    self.selected
+                );
+                self.first_use.hold_back();
+                grown = self.body.grow(at, rows);
+            }
+        }
+        self.note_fault(WHAT, grown).map_err(|e| match e {
+            e @ GpuError::NoRoom { .. } => GpuError::SlotRoom {
+                slot: self.selected,
+                source: Box::new(e),
+            },
+            e => e,
+        })
+    }
+
+    /// Have the live slot's next [`GpuModel::reset`] keep no page past what the
+    /// plan reserved for the slot, and the bytes it gives back
+    /// ([`ChainBody::yield_room`]). Nothing moves until that reset.
+    pub fn yield_room(&mut self) -> u64 {
+        self.body.yield_room()
     }
 
     /// The checks of a one-token step, [`GpuModel::step`]'s and
     /// [`GpuModel::step_ahead`]'s: refused by name on a poisoned model,
     /// while a pass of several slots waits for its commit and with no head;
-    /// in graph mode the step captured on its first use.
+    /// in graph mode the step captured on its first use, where the card has
+    /// room for it ([`FirstUse`]).
     fn ready_step(&mut self, what: &'static str) -> Result<(), GpuError> {
         self.refuse_if_poisoned(what)?;
         self.refuse_if_slots_wait(what)?;
         if self.heads.is_empty() {
             return Err(no_head(what));
         }
-        if self.mode == StepMode::Graph && self.graphs.get(1).is_none() {
-            self.capture_step()?;
+        if self.mode == StepMode::Graph && self.graphs.get(1).is_none() && self.first_use.open() {
+            let made = self.record_step(what);
+            if let Some(graph) = self.first_use.made(what, made)? {
+                *self.graphs.slot(1, what)? = Some(graph);
+            }
         }
         Ok(())
     }
@@ -1630,11 +1805,11 @@ impl<B: ChainBody> GpuModel<B> {
         let pos = self.pos;
         self.check_pos(pos, "GpuModel::step")?;
         self.refresh_params(token, pos)?;
-        let r = match self.mode {
-            StepMode::Eager => self
-                .pass_boundary()
-                .and_then(|()| self.enqueue_chain_step()),
-            StepMode::Graph => self.replay(1, Chain::Step),
+        let r = if self.replays(1) {
+            self.replay(1, Chain::Step)
+        } else {
+            self.pass_boundary()
+                .and_then(|()| self.enqueue_chain_step())
         };
         self.name_host_refusal(r)?;
         self.keep_rows(
@@ -1651,8 +1826,8 @@ impl<B: ChainBody> GpuModel<B> {
     /// back unless its generation stops there: the step of `token` (taken as
     /// it runs when it is the answer whose step the last call launched),
     /// then, when the answer's position is below `within` (the positions the
-    /// caller holds; 0 for none) and the model can (graph mode, the position
-    /// inside the cache, a body that takes its input from the card,
+    /// caller holds; 0 for none) and the model can (the step's capture held,
+    /// the position inside the cache, a body that takes its input from the card,
     /// [`ChainBody::refresh_chained`]), the step of the answer launched
     /// before the answer is read back ([`GpuModel::launch_chained`]). When
     /// it launched, the model stands past the answer: the next `step_ahead`
@@ -1673,6 +1848,7 @@ impl<B: ChainBody> GpuModel<B> {
         const WHAT: &str = "GpuModel::step_ahead";
         let took = self.ahead.take() == Some(token);
         if !took {
+            self.grow(1)?;
             self.one_pass = None;
             self.slot_rows = None;
             self.launch_token(token)?;
@@ -1680,7 +1856,7 @@ impl<B: ChainBody> GpuModel<B> {
         }
         let pos = self.pos;
         if pos < within
-            && self.mode == StepMode::Graph
+            && self.replays(1)
             && self.check_pos(pos, WHAT).is_ok()
             && let Some(answer) = self.launch_chained(pos)?
         {
@@ -1699,7 +1875,8 @@ impl<B: ChainBody> GpuModel<B> {
     /// answer read back and handed to the body ([`ChainBody::chained_token`])
     /// before the replay's host service, its kept row and the next pass's
     /// boundary; the model stands past it, marked as launched ahead. Returns
-    /// the answer, or `None` when the body stages nothing. Once the replay
+    /// the answer, or `None` when the body stages nothing or the slot's caches
+    /// have no page for the step ([`ChainBody::grow`]). Once the replay
     /// is launched the body hears of the answer on every path, a failed
     /// readback included, so the replay ends.
     fn launch_chained(&mut self, pos: u32) -> Result<Option<u32>, GpuError> {
@@ -1713,6 +1890,13 @@ impl<B: ChainBody> GpuModel<B> {
             ..
         } = self;
         let head = heads.first_mut().ok_or(no_head(WHAT))?;
+        // The step before has launched and its answer is unread: a slot that cannot grow for the
+        // step behind it launches none, and the next call's own growth is what is refused.
+        match body.grow(pos as usize, 1) {
+            Ok(()) => {}
+            Err(GpuError::NoRoom { .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        }
         if !body.refresh_chained(gpu.stream(), pos, head.token_words())? {
             return Ok(None);
         }
@@ -2051,18 +2235,7 @@ impl<B: ChainBody> GpuModel<B> {
         if reads_on_host {
             return Ok(false);
         }
-        let n_vocab = self.n_vocab()?;
-        if self.best.is_none() {
-            let GpuModel { body, gpu, .. } = self;
-            let made = with_card_room(
-                body.as_mut(),
-                what,
-                "best",
-                crate::room::elastic::CARD_ROOM_ASK,
-                |_| Best::new(gpu, n_vocab),
-            )?;
-            self.best = Some(made);
-        }
+        self.make_best(what)?;
         let launches = self.best.as_mut().expect("best initialized above");
         let at = match read.layout {
             RowHeads::PerRow => {
@@ -2107,23 +2280,32 @@ impl<B: ChainBody> GpuModel<B> {
         if head.reads_on_host() {
             return Ok(false);
         }
-        let n_vocab = self.n_vocab()?;
-        if self.best.is_none() {
-            let GpuModel { body, gpu, .. } = self;
-            let made = with_card_room(
-                body.as_mut(),
-                WHAT,
-                "best",
-                crate::room::elastic::CARD_ROOM_ASK,
-                |_| Best::new(gpu, n_vocab),
-            )?;
-            self.best = Some(made);
-        }
+        self.make_best(WHAT)?;
         let launches = self.best.as_mut().expect("best initialized above");
         let head = self.heads.first().ok_or(no_head(WHAT))?;
         launches.enqueue(&self.gpu, head.logits(), 1)?;
         launches.read(&self.gpu, 1, row)?;
         Ok(true)
+    }
+
+    /// The buffers the best logits of a pass's rows are read through, made on
+    /// their first use, or before one by a load
+    /// ([`GpuModel::ready_passes`]).
+    fn make_best(&mut self, what: &'static str) -> Result<(), GpuError> {
+        if self.best.is_some() {
+            return Ok(());
+        }
+        let n_vocab = self.n_vocab()?;
+        let GpuModel { body, gpu, .. } = self;
+        let made = with_card_room(
+            body.as_mut(),
+            what,
+            "best",
+            crate::room::elastic::CARD_ROOM_ASK,
+            |_| Best::new(gpu, n_vocab),
+        )?;
+        self.best = Some(made);
+        Ok(())
     }
 
     /// The heads a pass of `m` rows laid as `layout` writes: for
@@ -3458,7 +3640,8 @@ impl<B: Rows> GpuModel<B> {
     /// model stands `M` positions on. `M` is 2 to the body's
     /// [`Rows::MAX_ROWS`], or the call does not compile. The first pass of
     /// `M` rows makes the heads it needs ([`Rows::HEADS`]), and in graph mode
-    /// captures the pass (key `M`). A caller that does not keep the later
+    /// captures the pass (key `M`), or runs it eager while the card has no
+    /// room for the capture ([`FirstUse`]). A caller that does not keep the later
     /// rows takes them back with [`GpuModel::rollback`]. A fault the pass
     /// raised is its error, as [`GpuModel::step`]'s is.
     ///
@@ -3482,8 +3665,11 @@ impl<B: Rows> GpuModel<B> {
         let pos = self.pos;
         self.check_pos(pos + crate::launch_u32(WHAT, "rows", M - 1)?, WHAT)?;
         self.make_heads(M, B::HEADS, WHAT)?;
-        if self.mode == StepMode::Graph && self.graphs.get(M).is_none() {
-            self.capture_rows::<M>()?;
+        if self.mode == StepMode::Graph && self.graphs.get(M).is_none() && self.first_use.open() {
+            let made = self.record_rows::<M>(WHAT);
+            if let Some(graph) = self.first_use.made(WHAT, made)? {
+                *self.graphs.slot(M, WHAT)? = Some(graph);
+            }
         }
         self.body.plan_rows(self.gpu.stream(), &tokens, pos)?;
         let launched = self.launch_pass::<M>(pos);
@@ -3514,8 +3700,10 @@ impl<B: Rows> GpuModel<B> {
         const WHAT: &str = "GpuModel::step_rows";
         self.one_pass = (B::HEADS == RowHeads::One).then_some(M);
         self.slot_rows = None;
-        let r = match self.mode {
-            StepMode::Eager => self.pass_boundary().and_then(|()| {
+        let r = if self.replays(M) {
+            self.replay(M, B::chain_of(M))
+        } else {
+            self.pass_boundary().and_then(|()| {
                 let GpuModel {
                     heads,
                     pass_heads,
@@ -3526,8 +3714,7 @@ impl<B: Rows> GpuModel<B> {
                 } = self;
                 let heads = pass_slice(heads, pass_heads, M, B::HEADS, WHAT)?;
                 body.enqueue_rows(gpu, weights, heads)
-            }),
-            StepMode::Graph => self.replay(M, B::chain_of(M)),
+            })
         };
         self.name_host_refusal(r)?;
         self.stand_at(pos + crate::launch_u32(WHAT, "rows", M)?);
@@ -3581,8 +3768,16 @@ impl<B: Rows> GpuModel<B> {
         const WHAT: &str = "GpuModel::capture_rows";
         const { rows_fit::<B>(M) };
         self.make_heads(M, B::HEADS, WHAT)?;
+        let graph = self.record_rows::<M>(WHAT)?;
+        let nodes = graph.node_count();
+        *self.graphs.slot(M, WHAT)? = Some(graph);
+        Ok(nodes)
+    }
+
+    /// The pass of `M` rows recorded over its heads, which stand made, not
+    /// kept: [`GpuModel::capture_rows`]'s capture.
+    fn record_rows<const M: usize>(&mut self, what: &'static str) -> Result<Graph, Unmade> {
         let GpuModel {
-            graphs,
             heads,
             pass_heads,
             body,
@@ -3590,17 +3785,14 @@ impl<B: Rows> GpuModel<B> {
             gpu,
             ..
         } = self;
-        let heads = pass_slice(heads, pass_heads, M, B::HEADS, WHAT)?;
-        let graph = with_card_room(
+        let heads = pass_slice(heads, pass_heads, M, B::HEADS, what)?;
+        try_card_room(
             body.as_mut(),
-            WHAT,
+            what,
             "capture",
             crate::room::elastic::CARD_ROOM_ASK,
             |body| gpu.capture(|_| body.enqueue_rows(gpu, weights, heads)),
-        )?;
-        let nodes = graph.node_count();
-        *graphs.slot(M, WHAT)? = Some(graph);
-        Ok(nodes)
+        )
     }
 
     /// Every node of the captured pass of `M` rows, as the driver lists them.
@@ -3808,52 +4000,71 @@ impl<B: WideRows> GpuModel<B> {
 /// more than one step).
 const CARD_ROOM_TRIES: u32 = 2;
 
-/// Run a non-K/V card allocation `op` (a lazy CUDA graph instantiation, an
-/// output head, or the best-logits buffer). On card OOM, ask the body's
-/// elastic residency machine for card room ([`ChainBody::free_card_room`]) and
-/// retry up to [`CARD_ROOM_TRIES`] times with doubling asks.
+/// [`try_card_room`] for an allocation its caller cannot go on without: a
+/// full card is the caller's error as any other failure is.
 pub(crate) fn with_card_room<B: ChainBody, T>(
     body: &mut B,
     what: &'static str,
     site: &'static str,
     ask: u64,
-    mut op: impl FnMut(&mut B) -> Result<T, GpuError>,
+    op: impl FnMut(&mut B) -> Result<T, GpuError>,
 ) -> Result<T, GpuError> {
+    Ok(try_card_room(body, what, site, ask, op)?)
+}
+
+/// Run a non-K/V card allocation `op` (a lazy CUDA graph instantiation, an
+/// output head, or the best-logits buffer). On card OOM, ask the body's
+/// elastic residency machine for card room ([`ChainBody::free_card_room`]) and
+/// retry up to [`CARD_ROOM_TRIES`] times with doubling asks. What is still
+/// refused then, and a machine that refuses by name to give back more (a
+/// `State` or a `Shape`), is a full card ([`Unmade::Full`]).
+pub(crate) fn try_card_room<B: ChainBody, T>(
+    body: &mut B,
+    what: &'static str,
+    site: &'static str,
+    ask: u64,
+    mut op: impl FnMut(&mut B) -> Result<T, GpuError>,
+) -> Result<T, Unmade> {
     let mut err = match op(body) {
         Ok(v) => return Ok(v),
         Err(e) if crate::room::elastic::is_card_oom(&e) => e,
-        Err(e) => return Err(e),
+        Err(e) => return Err(Unmade::Failed(e)),
     };
     let mut freed_any = false;
     for attempt in 0..CARD_ROOM_TRIES {
         let want = ask.saturating_mul(1u64 << attempt);
         match body.free_card_room(site, want) {
-            Ok(false) => return Err(err),
+            Ok(false) => return Err(Unmade::Full(err)),
             Ok(true) => freed_any = true,
             Err(e) => {
-                return Err(GpuError::shape(
+                let refused = matches!(e, GpuError::State { .. } | GpuError::Shape { .. });
+                let named = GpuError::shape(
                     what,
                     format!(
                         "{site}: out of card memory ({err}) and elastic give-back of {want} B \
                          failed: {e}"
                     ),
-                ));
+                );
+                return Err(match refused {
+                    true => Unmade::Full(named),
+                    false => Unmade::Failed(named),
+                });
             }
         }
         match op(body) {
             Ok(v) => return Ok(v),
             Err(e) if crate::room::elastic::is_card_oom(&e) => err = e,
-            Err(e) => return Err(e),
+            Err(e) => return Err(Unmade::Failed(e)),
         }
     }
-    if freed_any {
-        Err(GpuError::shape(
+    Err(Unmade::Full(if freed_any {
+        GpuError::shape(
             what,
             format!("{site}: still out of card memory after elastic give-back: {err}"),
-        ))
+        )
     } else {
-        Err(err)
-    }
+        err
+    }))
 }
 
 /// Holds when `B` can walk a wide window: more rows than a captured pass takes, read through the
@@ -4044,8 +4255,9 @@ impl<B: Instrumented> Engine for GpuModel<B> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChainBody, GpuModel, NoHost, PoisonWhy, Resident, Rollback, SlotFault, SlotSet, beside,
-        refuse_partial_folder, refuse_reserve_past, refuse_tier_cols, sidecar_unread_note,
+        ChainBody, FirstUse, GpuModel, NoHost, PoisonWhy, Resident, Rollback, SlotFault, SlotSet,
+        Unmade, beside, refuse_partial_folder, refuse_reserve_past, refuse_tier_cols,
+        sidecar_unread_note, try_card_room, with_card_room,
     };
     use crate::head::Head;
     use crate::weights::Weights;
@@ -4068,6 +4280,7 @@ mod tests {
     /// A body of no layer whose reset and reset tail each fail on request: what
     /// [`GpuModel::reset`] does around them is the thing under test. It keeps the position its
     /// stores stand at and the take backs asked of it; `KNOWS` is its [`Rollback::KNOWS_POS`].
+    /// Its caches grow to `limit` positions (any number without one), each growth kept in `grown`.
     #[derive(Default)]
     struct Toy<const KNOWS: bool = true> {
         fail_reset: bool,
@@ -4076,6 +4289,28 @@ mod tests {
         tails: u32,
         held: u32,
         cuts: Vec<u32>,
+        limit: Option<usize>,
+        /// Growths refused whatever the limit, one off each time.
+        refusals: usize,
+        grown: Vec<(usize, usize)>,
+    }
+
+    /// Each sequence is a whole [`Toy`].
+    impl super::slots::Slots for Toy {
+        type Seq = Toy;
+
+        fn new_seq(&mut self, _: &Gpu) -> Result<Toy, GpuError> {
+            Ok(Toy::default())
+        }
+
+        fn swap_seq(&mut self, _: &Gpu, seq: &mut Toy) -> Result<(), GpuError> {
+            std::mem::swap(self, seq);
+            Ok(())
+        }
+
+        fn seq_bytes(&self) -> usize {
+            0
+        }
     }
 
     impl<const KNOWS: bool> Rollback for Toy<KNOWS> {
@@ -4100,6 +4335,26 @@ mod tests {
 
         fn decode_input(&mut self, _: u32, _: u32) -> Result<(), GpuError> {
             Ok(())
+        }
+
+        fn grow(&mut self, pos: usize, rows: usize) -> Result<(), GpuError> {
+            self.grown.push((pos, rows));
+            let refused = self.refusals > 0;
+            self.refusals -= usize::from(refused);
+            match self.limit {
+                limit if refused || limit.is_some_and(|l| pos + rows > l) => {
+                    Err(GpuError::NoRoom {
+                        what: "the toy's keys",
+                        detail: format!("{} positions", pos + rows),
+                        source: Box::new(GpuError::state("a page", "card bytes")),
+                        asked: 2 << 20,
+                        free: Some(0),
+                        page: 2 << 20,
+                        spill: false,
+                    })
+                }
+                _ => Ok(()),
+            }
         }
 
         fn refresh(&mut self, _: &CudaStream, _: &()) -> Result<(), GpuError> {
@@ -4235,6 +4490,102 @@ mod tests {
         assert!(model.body.cuts.is_empty(), "nothing to ask");
         model.cut_checkpointed(3).expect("a cut below");
         assert_eq!((model.pos(), &model.body.cuts[..]), (3, &[3][..]));
+    }
+
+    /// A growth the card has no page for is the selected slot's own error: the slot named over the
+    /// room's refusal, the position kept, nothing poisoned. The body is asked for no row past the
+    /// context, and for none at its end. Ahead of a round the slots are asked in order up to the
+    /// one refused, each at its own position, and the slot selected before is selected after. A
+    /// poisoned model is refused as poisoned and asks nothing.
+    /// Mutants: `grow` handing the `NoRoom` on; the clamp to the context dropped; `grow_slots`
+    /// leaving the refused slot selected, or asking the slots behind it.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_refused_growth_is_the_slots_own() {
+        let mut model = toy::<true>(5);
+        model.grow(3).expect("three rows");
+        model.grow(64).expect("the rows to the context's end");
+        model.stand_at(16);
+        model.grow(1).expect("no row left to ask for");
+        assert_eq!(model.body.grown, [(5, 3), (5, 11)]);
+
+        model.stand_at(5);
+        model.add_slots(4).expect("three more slots");
+        for (slot, limit) in [(1, 9), (2, 7), (3, 0)] {
+            model.select_slot(slot).expect("the slot");
+            model.stand_at(7);
+            model.body.limit = Some(limit);
+        }
+        model.select_slot(0).expect("the first slot");
+        let e = model
+            .grow_slots(&[(0, 1), (1, 2), (2, 1), (3, 1)])
+            .expect_err("slot 2 has no page");
+        assert!(matches!(e, GpuError::SlotRoom { slot: 2, .. }), "{e}");
+        assert!(
+            e.to_string().starts_with("slot 2 cannot grow: "),
+            "the slot before the room's words: {e}"
+        );
+        assert!(model.poisoned.is_none(), "nothing ran");
+        assert_eq!((model.selected(), model.pos()), (0, 5));
+        for (slot, asked) in [(1, &[(7, 2)][..]), (2, &[(7, 1)]), (3, &[])] {
+            model.select_slot(slot).expect("the slot");
+            assert_eq!((model.pos(), &model.body.grown[..]), (7, asked));
+        }
+
+        let mut model = toy_at_5();
+        let e = model.grow(1).expect_err("a poisoned model");
+        assert!(!matches!(e, GpuError::SlotRoom { .. }), "{e}");
+        assert!(model.body.grown.is_empty(), "the body is asked nothing");
+    }
+
+    /// A capture the card has no room for ends no call: the call and those after it go on with none
+    /// (`None`) and no other is tried until the hold lifts; any other failure is the call's error
+    /// and holds nothing back. Mutants: `made` handing [`Unmade::Full`] on as an error; `held_back`
+    /// not set.
+    #[test]
+    fn a_first_use_capture_without_card_room_holds_back_the_next() {
+        let full = || Err(Unmade::Full(GpuError::shape("a capture", "a full card")));
+        let mut captures = FirstUse::default();
+        assert!(captures.open());
+        assert_eq!(captures.made("test", Ok(7)).expect("made"), Some(7));
+        assert!(captures.open(), "a capture made holds nothing back");
+        let none = captures.made::<u32>("test", full()).expect("no error");
+        assert_eq!(none, None, "the call runs without it");
+        assert!(!captures.open(), "and no later call tries one");
+        captures.lift();
+        assert!(captures.open());
+        let other = Err(Unmade::Failed(GpuError::state("a capture", "other")));
+        let e = captures.made::<u32>("test", other).expect_err("the call's");
+        assert!(e.to_string().contains("other"), "{e}");
+        assert!(captures.open());
+    }
+
+    /// A growth the card has no page for takes back the passes of several slots captured on their
+    /// first use and asks once more: with one held the growth goes through, the captures of the
+    /// load stay and new ones are held back until a reset; with the load's alone the refusal stands
+    /// and is asked once. Mutants: `grow` without its second ask; the load's captures dropped too;
+    /// `reset` without its lift.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_growth_goes_before_the_first_use_captures() {
+        let mut model = toy::<true>(5);
+        let empty = model.gpu.capture(|_| Ok(())).expect("an empty graph");
+        model.slot_graphs.hold(&[(0, 1), (1, 1)], empty, false);
+        let empty = model.gpu.capture(|_| Ok(())).expect("an empty graph");
+        model.slot_graphs.hold(&[(1, 1), (2, 1)], empty, true);
+        model.body.refusals = 1;
+        model.grow(1).expect("the page the dropped capture gave");
+        assert_eq!(model.body.grown, [(5, 1), (5, 1)], "asked once more");
+        assert_eq!(model.slot_graphs.held(), 1, "the load's stays");
+        assert!(!model.first_use.open());
+
+        model.body.refusals = 1;
+        let e = model.grow(1).expect_err("nothing left to give");
+        assert!(matches!(e, GpuError::SlotRoom { slot: 0, .. }), "{e}");
+        assert_eq!(model.body.grown.len(), 3, "asked once");
+        assert_eq!(model.slot_graphs.held(), 1);
+        model.reset().expect("a reset");
+        assert!(model.first_use.open(), "its memory may be the card's again");
     }
 
     /// A sidecar the load leaves unread is named: no sidecar directory, no paged bytes or an
@@ -4382,7 +4733,6 @@ mod tests {
     /// holds no elastic machine.
     #[test]
     fn with_card_room_retries_oom_doubles_and_preserves_other_errors() {
-        use super::with_card_room;
         struct ElasticToy {
             has_machine: bool,
             fail_free: bool,
@@ -4494,5 +4844,27 @@ mod tests {
         .expect_err("machine refusal named");
         let msg = e.to_string();
         assert!(msg.contains("at floor") && msg.contains("capture"), "{msg}");
+
+        // 5. The three refusals above are a full card; any other failure is not.
+        for (has_machine, fail_free) in [(false, false), (true, true), (true, false)] {
+            let mut t = ElasticToy {
+                has_machine,
+                fail_free,
+                asks: Vec::new(),
+            };
+            let e = try_card_room(&mut t, "test", "capture", 64, |_| -> Result<(), _> {
+                Err(drv_oom())
+            })
+            .expect_err("no room");
+            assert!(
+                matches!(e, Unmade::Full(_)),
+                "{has_machine} {fail_free}: {e:?}"
+            );
+        }
+        let e = try_card_room(&mut t, "test", "capture", 64, |_| -> Result<(), _> {
+            Err(GpuError::state("op", "other"))
+        })
+        .expect_err("another failure");
+        assert!(matches!(e, Unmade::Failed(_)), "{e:?}");
     }
 }

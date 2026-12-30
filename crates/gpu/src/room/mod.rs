@@ -51,6 +51,7 @@
 //! can corrupt another room without a device fault, and a missed `own_from`
 //! another sequence's rows.
 
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -176,6 +177,21 @@ impl Owned {
             (Owned::Host(x), Owned::Host(y)) => Arc::ptr_eq(x, y),
             _ => false,
         }
+    }
+}
+
+/// The card pages that rooms of several sequences give back together
+/// ([`Room::give_past`]): for each, the rooms that map it and are not among
+/// them yet, and its bytes.
+#[derive(Default)]
+pub(crate) struct Given(HashMap<usize, (usize, u64)>);
+
+impl Given {
+    /// The bytes free once every room counted gave its pages back: a page that
+    /// another room still maps is none of them.
+    pub(crate) fn bytes(&self) -> u64 {
+        let free = |&&(left, _): &&(usize, u64)| left == 0;
+        self.0.values().filter(free).map(|&(_, bytes)| bytes).sum()
     }
 }
 
@@ -610,6 +626,40 @@ impl Room {
         match self.backing {
             Backing::Card => 0,
             Backing::Host | Backing::Spill { .. } => self.asks(positions),
+        }
+    }
+
+    /// The card bytes a call that writes the rows from position `pos` to
+    /// `through` still asks of the card once it was refused a page: the pages
+    /// its rows lie on that map no memory of their own, and the shared ones it
+    /// writes, each of which takes a copy ([`Room::own_from`]). With `shares`
+    /// the rows come from another room ([`Room::share`]), and only the pages
+    /// they do not fill alone take memory. 0 for a room whose pages may land on
+    /// the host.
+    pub(crate) fn lacks(&self, pos: usize, through: usize, shares: bool) -> u64 {
+        if !matches!(self.backing, Backing::Card) {
+            return 0;
+        }
+        let want = self.wanted(through);
+        let takes = |i: usize| match self.own(i) {
+            None => want[i] && !(shares && self.below(i, through)),
+            Some(_) => !shares && self.is_shared(i) && self.written_from(i, pos),
+        };
+        ((0..want.len()).filter(|&i| takes(i)).count() * self.page) as u64
+    }
+
+    /// The card pages past the first `positions` positions' counted into
+    /// `given`: what this room's part of [`Given`] is once it settles within
+    /// them ([`Room::settle_within`]).
+    pub(crate) fn give_past(&self, positions: usize, given: &mut Given) {
+        let want = self.wanted(positions);
+        for i in (0..want.len()).filter(|&i| !want[i]) {
+            if let Some(Owned::Card(page)) = self.own(i) {
+                let id = Arc::as_ptr(page) as usize;
+                let holders = Arc::strong_count(page);
+                let (left, _) = given.0.entry(id).or_insert((holders, self.page as u64));
+                *left -= 1;
+            }
         }
     }
 
@@ -1432,6 +1482,19 @@ impl<V: Views> Roomed<V> {
     /// may land on the host ([`Room::host_asks`]).
     pub(crate) fn host_asks(&self, positions: usize) -> usize {
         self.rooms.iter().map(|r| r.host_asks(positions)).sum()
+    }
+
+    /// [`Room::lacks`] summed over the rooms.
+    pub(crate) fn lacks(&self, pos: usize, through: usize, shares: bool) -> u64 {
+        let lacks = |r: &Room| r.lacks(pos, through, shares);
+        self.rooms.iter().map(lacks).sum()
+    }
+
+    /// [`Room::give_past`] of every room.
+    pub(crate) fn give_past(&self, positions: usize, given: &mut Given) {
+        self.rooms
+            .iter()
+            .for_each(|r| r.give_past(positions, given));
     }
 
     /// Every row backed: what a read or write of the whole buffers takes.
@@ -2300,7 +2363,11 @@ mod tests {
     /// the same bytes, after which a write there leaves the source's row as
     /// it was; a settle gives the shared pages back and the source keeps its
     /// rows; a room of another layout, and a source that backs no page
-    /// under the rows, are refused by name.
+    /// under the rows, are refused by name. The two rooms emptied together
+    /// give back every page, one of them alone none that the other maps
+    /// ([`Given`]), and a call lacks the pages it has none of and the shared
+    /// ones it writes ([`Room::lacks`]). Mutants: `give_past` counting a page
+    /// whoever maps it, or once a room; `lacks` without the shared pages.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_rooms_share_the_rows_below_a_point() {
@@ -2369,6 +2436,24 @@ mod tests {
             "pages 0, 1, 5 of each buffer mapped, 2, 4, 6 copied"
         );
         assert_eq!((a.shared(), b.shared()), (6 * page, 6 * page));
+        let pages = |bytes: u64| bytes / page as u64;
+        let given = |rooms: &[&Roomed<[DeviceBuffer<u16>; 2]>]| {
+            let mut given = Given::default();
+            for r in rooms {
+                r.give_past(0, &mut given);
+            }
+            pages(given.bytes())
+        };
+        assert_eq!([given(&[&a]), given(&[&b]), given(&[&a, &b])], [10, 6, 22]);
+        let lacks = [b.lacks(9, 13, false), b.lacks(5, 13, false)].map(pages);
+        assert_eq!(lacks, [4, 8], "pages 3 and 7, then the shared 1 and 5 too");
+        let bare = room(ctx_rows);
+        let lacks = [bare.lacks(0, 9, false), bare.lacks(0, 9, true)].map(pages);
+        assert_eq!(
+            lacks,
+            [12, 6],
+            "every page of nine, then those a share copies"
+        );
         let to_come = |r: &Roomed<[DeviceBuffer<u16>; 2]>| -> usize {
             r.rooms.iter().map(Room::to_come).sum()
         };

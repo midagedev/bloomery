@@ -28,7 +28,7 @@ use crate::linear::{self, LinearShape};
 use crate::ple;
 use crate::qsa::{self, QsaScratch};
 use crate::room::kv::{CardKeep, kv_backing};
-use crate::room::{Backing, Room, Roomed, Run, SharedPages};
+use crate::room::{Backing, Given, Room, Roomed, Run, SharedPages};
 use crate::route_softmax::{RouterDims, RouterOut};
 use crate::site::ByName;
 use crate::tensor::WindowMut;
@@ -284,6 +284,27 @@ impl Store38 {
         }
     }
 
+    /// The card bytes the store still asks for the rows from `pos` to `through`,
+    /// another sequence's under `shares`, after the card refused it a page
+    /// ([`Roomed::lacks`]); 0 for a delta store.
+    pub(super) fn lacks(&self, pos: usize, through: usize, shares: bool) -> u64 {
+        match self {
+            Store38::Rec(_) => 0,
+            Store38::Qsa { kv, pooled, .. } => {
+                kv.lacks(pos, through, shares) + pooled.lacks(pos, through, shares)
+            }
+        }
+    }
+
+    /// A selecting store's card pages past the first `positions` positions
+    /// counted into `given` ([`Roomed::give_past`]).
+    pub(super) fn give_past(&self, positions: usize, given: &mut Given) {
+        if let Store38::Qsa { kv, pooled, .. } = self {
+            kv.give_past(positions, given);
+            pooled.give_past(positions, given);
+        }
+    }
+
     /// A selecting store's pages a write from position `pos` on reaches given
     /// memory no other sequence's store maps ([`Room::own_from`]): every
     /// writer's first step after its fit. Never inside a capture.
@@ -339,6 +360,20 @@ impl Store38 {
     /// first `within` positions (and past the rows it reached) given back.
     pub(super) fn settle_within(&mut self, within: usize) -> Result<(), GpuError> {
         self.rooms().try_for_each(|r| r.settle_within(within))
+    }
+
+    /// The card bytes of a selecting store's pages past the first `positions`
+    /// positions ([`Roomed::backed_past`], less those of its planes that lie on
+    /// the host); 0 for a delta store.
+    pub(super) fn card_past(&self, positions: usize) -> u64 {
+        match self {
+            Store38::Rec(_) => 0,
+            Store38::Qsa { kv, pooled, .. } => {
+                let host = kv.host_mapped().saturating_sub(kv.host_within(positions));
+                let planes = kv.backed_past(positions).saturating_sub(host as u64);
+                planes + pooled.backed_past(positions)
+            }
+        }
     }
 
     /// The device bytes of unbacked card pages within the first `positions`

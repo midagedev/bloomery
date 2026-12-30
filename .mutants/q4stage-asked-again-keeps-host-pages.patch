@@ -1,0 +1,15 @@
+# q4stage mutant asked-again-keeps-host-pages
+# clause: gate-gpu-qwen4exp-e2e (kvy): the line `kvyield again`, by the host bytes after the second ask
+# site: crates/gpu/src/arch/qwen3moe/body38.rs: a prompt asked again from position 0 runs on the host pages its refused ask left
+--- a/crates/gpu/src/arch/qwen3moe/body38.rs
++++ b/crates/gpu/src/arch/qwen3moe/body38.rs
+@@ -5881,9 +5881,6 @@
+         let start = self.pos() as usize;
+         let others = self.others_floor()?;
+         let (_, _, body) = self.body_parts("qwen4exp prompt pages")?;
+-        if start == 0 && body.hosting == 0 {
+-            body.host_pages_back()?;
+-        }
+         if path == Prompt38::Gemm {
+             body.open_kv_stage(start, n, others)?;
+         }

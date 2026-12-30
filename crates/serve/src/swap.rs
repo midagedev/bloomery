@@ -41,8 +41,8 @@ use std::sync::Arc;
 
 use crate::api::ServeError;
 use crate::engine::{
-    CacheNote, Drafted, Engine, EngineError, EngineProps, ResidencyReset, Saved, SavedState,
-    SlotRow, StateError, Tokenizer, Waits,
+    CacheNote, Drafted, Engine, EngineError, EngineProps, RefusedGrowth, ResidencyReset, Saved,
+    SavedState, SlotRow, StateError, Tokenizer, Waits,
 };
 use crate::media::{MediaFeed, SharedMediaModel};
 
@@ -69,6 +69,8 @@ pub enum Park {
 pub struct SwapEngine {
     inner: Box<dyn Engine>,
     slots: usize,
+    /// The slot the inner engine's calls run for ([`Engine::select_slot`]).
+    on: usize,
     park: Park,
 }
 
@@ -95,7 +97,12 @@ impl SwapEngine {
         if park == (Park::States { budget: 0 }) {
             return refuse("a park budget of 0 bytes parks no state".to_owned());
         }
-        Ok(SwapEngine { inner, slots, park })
+        Ok(SwapEngine {
+            inner,
+            slots,
+            on: 0,
+            park,
+        })
     }
 }
 
@@ -129,6 +136,7 @@ impl Engine for SwapEngine {
     }
     fn select_slot(&mut self, slot: usize) -> Result<(), EngineError> {
         if slot < self.slots {
+            self.on = slot;
             Ok(())
         } else {
             Err(EngineError(format!(
@@ -136,6 +144,18 @@ impl Engine for SwapEngine {
                 self.slots
             )))
         }
+    }
+    /// The inner engine's one sequence is the selected slot's.
+    fn refused_growth(&mut self) -> Option<RefusedGrowth> {
+        let RefusedGrowth { unrun, .. } = self.inner.refused_growth()?;
+        Some(RefusedGrowth {
+            slot: self.on,
+            unrun,
+        })
+    }
+    /// The inner engine's one sequence is its slot 0's.
+    fn plain_passes(&mut self, _: usize) -> Result<bool, EngineError> {
+        self.inner.plain_passes(0)
     }
     fn step_slots(&mut self, rows: &mut [SlotRow<'_>]) -> Result<(), EngineError> {
         Err(EngineError(format!(

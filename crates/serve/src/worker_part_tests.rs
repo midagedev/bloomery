@@ -11,7 +11,7 @@ use crate::engine::Waits;
 use crate::genloop::{Gen, Pace, Prompt, Slot};
 use crate::media::Held;
 use crate::sched::{Board, FifoPicker, Reserve, Use};
-use crate::{MockEngine, sampling};
+use crate::{Engine, MockEngine, sampling};
 
 /// The ids of a part.
 const Q: usize = 4;
@@ -22,18 +22,25 @@ const ROOM: u64 = 1 << 20;
 
 /// A worker of `slots` slots over `engine`, as [`super::serve`] makes one for an engine of that many.
 fn worker(engine: MockEngine, slots: usize) -> Worker {
-    let slot = Slot::with_slots(
+    worker_over(
         Box::new(engine.with_slots(slots).with_cache_ram(ROOM)),
         slots,
-    );
+    )
+}
+
+/// A worker of `slots` slots over `engine`, which serves that many.
+pub(super) fn worker_over(engine: Box<dyn Engine>, slots: usize) -> Worker {
+    let mut slot = Slot::with_slots(engine, slots);
     let yields = slot.engine_pace();
+    let sh = Arc::new(Shared::new(
+        Board::new(slots, 4, Box::new(FifoPicker)),
+        mpsc::channel().0,
+        sampling::reference_factory(),
+    ));
+    slot.idle = Some(super::idle_of(&sh));
     Worker {
         slot,
-        sh: Arc::new(Shared::new(
-            Board::new(slots, 4, Box::new(FifoPicker)),
-            mpsc::channel().0,
-            sampling::reference_factory(),
-        )),
+        sh,
         active: Vec::new(),
         prompting: Vec::new(),
         resuming: Vec::new(),
@@ -67,7 +74,7 @@ fn start(w: &mut Worker, ids: &[u32], n_predict: i64) -> (usize, mpsc::Receiver<
 }
 
 /// A round of the loop, no work arriving.
-fn round(w: &mut Worker) {
+pub(super) fn round(w: &mut Worker) {
     assert!(w.part().is_ok());
     assert!(w.step().is_ok());
     w.pump_ready();

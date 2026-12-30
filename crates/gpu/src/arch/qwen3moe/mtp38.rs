@@ -141,7 +141,7 @@ use crate::q8f32::{
     Q8_0GemvIdsArgs, SelArgs,
 };
 use crate::q38::{EmbedArgs, EmbedRows, OutGateArgs, SharedAddArgs};
-use crate::room::{Roomed, SharedPages};
+use crate::room::{Given, Roomed, SharedPages};
 use crate::route_softmax::{RouterDims, RouterOut};
 use crate::site::{self, WideIn, WideKernels};
 use crate::tensor::{Q8Act, Window, WindowMut};
@@ -274,6 +274,12 @@ impl DraftSeq38 {
     /// Positions of the sequence the store holds ([`Mtp38::held`]'s, parked).
     pub(super) fn held(&self) -> usize {
         self.held
+    }
+
+    /// The store's card pages past the first `positions` positions counted into
+    /// `given` ([`Roomed::give_past`]).
+    pub(super) fn give_past(&self, positions: usize, given: &mut Given) {
+        self.store.give_past(positions, given);
     }
 }
 
@@ -865,6 +871,12 @@ impl Mtp38 {
     /// `within` positions (and past the rows its walks reached) given back.
     pub(super) fn settle_within(&mut self, within: usize) -> Result<(), GpuError> {
         self.store.settle_within(within)
+    }
+
+    /// The bytes of the store's pages past the first `positions` positions
+    /// ([`Roomed::backed_past`]).
+    pub(super) fn backed_past(&self, positions: usize) -> u64 {
+        self.store.backed_past(positions)
     }
 
     /// Device bytes the live sequence's store holds: its mapped pages, and

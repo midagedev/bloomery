@@ -5443,25 +5443,35 @@ fn run_choices(
                 leave();
                 return Err(fork::named_refusal(r));
             }
+            Msg::Done(Err(e @ GenError::Full(_))) => {
+                leave();
+                return Err(not_now(e.to_string()));
+            }
             Msg::Done(Err(e)) => {
                 leave();
                 return Ok(Err(e));
             }
             Msg::Refused(why) => {
                 leave();
-                return Err(ApiError {
-                    retry_after: true,
-                    param: None,
-                    code: 503,
-                    kind: "unavailable_error",
-                    message: why,
-                });
+                return Err(not_now(why));
             }
         };
         if let Err(e) = sent {
             leave();
             return Ok(Err(GenError::Client(e)));
         }
+    }
+}
+
+/// The answer to a request the server cannot hold now, `why` naming what stands
+/// in its way: the 503 of a full queue, with its `Retry-After`.
+fn not_now(why: String) -> ApiError {
+    ApiError {
+        retry_after: true,
+        param: None,
+        code: 503,
+        kind: "unavailable_error",
+        message: why,
     }
 }
 
@@ -6354,6 +6364,7 @@ fn state_error(
             None,
         ),
         StateError::Engine(e) => (Err(engine_error(&e)), Some(e)),
+        StateError::Full(_) => (Err(not_now(format!("{what}: {e}"))), None),
         StateError::Format(_) | StateError::Io(_) | StateError::NoRoom { .. } => (
             Err(ApiError {
                 retry_after: false,
@@ -7253,6 +7264,11 @@ mod ctl_tests;
 #[cfg(test)]
 #[path = "jsonstart_tests.rs"]
 mod jsonstart_tests;
+
+/// What a client reads when the engine has no memory for its slot.
+#[cfg(test)]
+#[path = "slotfull_tests.rs"]
+mod slotfull_tests;
 
 /// Which templates take a message's text parts as the list the request sent, and the preparation the
 /// Mistral 5 row's template is served with.

@@ -27,8 +27,8 @@
 //! keyed by the busy slots and their row counts ([`SlotGraphs`]).
 
 use super::{
-    ChainBody, GpuModel, Graphs, MAX_PASS_ROWS, PassRead, RowHeads, StepMode, launch_served,
-    no_head, pass_slice, with_card_room,
+    ChainBody, GpuModel, Graphs, MAX_PASS_ROWS, PassRead, RowHeads, StepMode, Unmade,
+    launch_served, no_head, pass_slice, try_card_room,
 };
 use crate::fault::Fault;
 use crate::head::Head;
@@ -76,6 +76,23 @@ pub trait Slots: ChainBody {
     /// leaves them free for `seq`. 0 for a body with no K/V floor.
     fn parked_unbacked_floor(&self, _seq: &Self::Seq) -> u64 {
         0
+    }
+
+    /// Whether the card bytes the parked sequences `idle` give back together,
+    /// each reset after its [`ChainBody::yield_room`], cover what the live one
+    /// still lacks for the rows from `pos` to `through` (another slot's, mapped,
+    /// under `shares`), whose memory the card just refused it: it holds no page
+    /// more, so nothing free is counted. A page a sequence outside `idle` maps
+    /// is not given back. No driver call. False, the default, for a body that
+    /// cannot tell.
+    fn idle_covers(
+        &self,
+        (pos, through): (usize, usize),
+        shares: bool,
+        idle: &[&Self::Seq],
+    ) -> bool {
+        let _ = (pos, through, shares, idle);
+        false
     }
 }
 
@@ -445,7 +462,18 @@ pub(super) enum PoisonWhy {
 /// The captures stand in the order of their last use, the latest last, so a
 /// body that bounds them ([`SlotRows::HELD_PASSES`]) drops the one unused
 /// longest.
-pub(super) struct SlotGraphs<G = Graph>(Vec<(Vec<(usize, usize)>, G)>);
+pub(super) struct SlotGraphs<G = Graph>(Vec<SlotGraph<G>>);
+
+/// One captured pass of several slots.
+struct SlotGraph<G> {
+    /// Its slots and row counts, in pass order.
+    key: Vec<(usize, usize)>,
+    graph: G,
+    /// Captured by a pass on its first use, not by name at the load
+    /// ([`GpuModel::capture_slots`], which a plan counts): what a slot's
+    /// growth takes back ([`SlotGraphs::drop_first_use`]).
+    first_use: bool,
+}
 
 impl<G> SlotGraphs<G> {
     pub(super) fn new() -> SlotGraphs<G> {
@@ -457,8 +485,8 @@ impl<G> SlotGraphs<G> {
     fn get(&self, key: impl Iterator<Item = (usize, usize)> + Clone) -> Option<&G> {
         self.0
             .iter()
-            .find(|(k, _)| k.iter().copied().eq(key.clone()))
-            .map(|(_, g)| g)
+            .find(|g| g.key.iter().copied().eq(key.clone()))
+            .map(|g| &g.graph)
     }
 
     /// Whether the pass of `key` is held, now the latest used.
@@ -466,7 +494,7 @@ impl<G> SlotGraphs<G> {
         let Some(i) = self
             .0
             .iter()
-            .position(|(k, _)| k.iter().copied().eq(key.clone()))
+            .position(|g| g.key.iter().copied().eq(key.clone()))
         else {
             return false;
         };
@@ -477,15 +505,15 @@ impl<G> SlotGraphs<G> {
     /// `capture`'s graph; where the card has no room for it and the store is
     /// bounded, once more after every capture held is dropped, which a line
     /// says: a later pass captures its own again. An unbounded store keeps
-    /// what its load captured, and the refusal stands.
+    /// what it holds, and the refusal stands.
     fn captured(
         &mut self,
         held: Option<NonZeroUsize>,
         what: &str,
-        mut capture: impl FnMut() -> Result<G, GpuError>,
-    ) -> Result<G, GpuError> {
+        mut capture: impl FnMut() -> Result<G, Unmade>,
+    ) -> Result<G, Unmade> {
         match capture() {
-            Err(e) if held.is_some() && self.any() && crate::room::elastic::is_card_oom(&e) => {
+            Err(Unmade::Full(e)) if held.is_some() && self.any() => {
                 eprintln!(
                     "{what}: no card memory for a captured pass of several slots ({e}): the {} held are dropped",
                     self.0.len()
@@ -504,11 +532,33 @@ impl<G> SlotGraphs<G> {
         key: impl Iterator<Item = (usize, usize)> + Clone,
         held: Option<NonZeroUsize>,
     ) {
-        self.0.retain(|(k, _)| !k.iter().copied().eq(key.clone()));
+        self.0.retain(|g| !g.key.iter().copied().eq(key.clone()));
         if let Some(held) = held {
             self.0
                 .drain(..(self.0.len() + 1).saturating_sub(held.get()));
         }
+    }
+
+    /// `graph` of the pass `key` held, the latest used.
+    pub(super) fn hold(&mut self, key: &[(usize, usize)], graph: G, first_use: bool) {
+        self.0.push(SlotGraph {
+            key: key.to_vec(),
+            graph,
+            first_use,
+        });
+    }
+
+    /// The captures held.
+    pub(super) fn held(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The passes captured on their first use dropped; how many. Those of the
+    /// load stay.
+    pub(super) fn drop_first_use(&mut self) -> usize {
+        let held = self.0.len();
+        self.0.retain(|g| !g.first_use);
+        held - self.0.len()
     }
 
     pub(super) fn any(&self) -> bool {
@@ -669,6 +719,45 @@ where
             self.selected = slot;
         }
         Ok(())
+    }
+
+    /// [`GpuModel::grow`] of each `(slot, rows)` on its own slot, in order,
+    /// ahead of a round of them all: the first slot that cannot grow is the
+    /// error's ([`GpuError::SlotRoom`]), it alone needs a reset, and nothing of
+    /// the round has run for any slot. The slot that was selected is selected
+    /// after, on a refusal too.
+    pub fn grow_slots(&mut self, rows: &[(usize, usize)]) -> Result<(), GpuError> {
+        let selected = self.selected;
+        let grown = rows
+            .iter()
+            .try_for_each(|&(slot, rows)| self.select_slot(slot).and_then(|()| self.grow(rows)));
+        match grown {
+            // A poisoned model is left as the fault found it.
+            Err(e) if self.poisoned.is_some() => Err(e),
+            grown => self.select_slot(selected).and(grown),
+        }
+    }
+
+    /// Whether the slots `idle`, reset, free what `slot` still lacks to run
+    /// `rows` rows from where it stands ([`Slots::idle_covers`]): asked after a
+    /// growth, a restore or a share of `slot` was refused, before anything is
+    /// reset for it. False where `idle` names `slot` or no slot of the model.
+    /// The slot that was selected is selected after.
+    pub fn idle_covers(
+        &mut self,
+        slot: usize,
+        rows: usize,
+        shares: bool,
+        idle: &[usize],
+    ) -> Result<bool, GpuError> {
+        let selected = self.selected;
+        self.select_slot(slot)?;
+        let pos = self.pos as usize;
+        let through = self.ctx_max.min(pos.saturating_add(rows));
+        let seqs: Option<Vec<&B::Seq>> = idle.iter().map(|&s| self.parked_ref(s)).collect();
+        let covers = seqs.is_some_and(|seqs| self.body.idle_covers((pos, through), shares, &seqs));
+        self.select_slot(selected)?;
+        Ok(covers)
     }
 
     /// Capture, on every resident slot, the one-token step and the body's
@@ -1089,14 +1178,45 @@ where
         self.refuse_if_slots_wait(WHAT)?;
         let ranges = self.slot_ranges(key.iter().copied(), (B::MAX_ROWS, B::MAX_SLOTS), WHAT)?;
         self.canonical_homes(&ranges, WHAT)?;
-        self.capture_ranges(&ranges, WHAT)
+        let graph = self.record_ranges(&ranges, WHAT)?;
+        let nodes = graph.node_count();
+        self.slot_graphs.hold(key, graph, false);
+        Ok(nodes)
+    }
+
+    /// Make now what a pass of 1 to `rows` rows makes on the card on its
+    /// first use besides its capture: the head of each row count
+    /// ([`SlotRows::HEADS`]) and the buffers a pass's best logits are read
+    /// through. A pass runs eager where the card has no room for its capture
+    /// ([`FirstUse`](super::FirstUse)); nothing stands in for these, so a
+    /// load whose slots may fill the card makes them before any does.
+    /// Load-time allocation; refused by name past [`SlotRows::MAX_ROWS`].
+    pub fn ready_passes(&mut self, rows: usize) -> Result<(), GpuError> {
+        const WHAT: &str = "GpuModel::ready_passes";
+        const { slots_fit::<B>() };
+        if rows > B::MAX_ROWS {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "passes of {rows} rows; the body's take 1 to {}",
+                    B::MAX_ROWS
+                ),
+            ));
+        }
+        for m in 1..=rows {
+            self.make_heads(m, B::HEADS, WHAT)?;
+        }
+        if self.heads.iter().any(Head::reads_on_host) {
+            return Ok(());
+        }
+        self.make_best(WHAT)
     }
 
     /// The captured passes of several slots held now, at most
     /// [`SlotRows::HELD_PASSES`].
     #[must_use]
     pub fn slot_graphs_held(&self) -> usize {
-        self.slot_graphs.0.len()
+        self.slot_graphs.held()
     }
 
     /// Every node of the captured pass of `key` ([`GpuModel::capture_slots`]),
@@ -1238,7 +1358,8 @@ where
         Ok(())
     }
 
-    /// The pass of `rows` refused, planned and, in graph mode, captured:
+    /// The pass of `rows` refused, planned and, in graph mode, captured where
+    /// the card has room for it ([`FirstUse`](super::FirstUse)):
     /// [`GpuModel::step_slots`]' and [`GpuModel::verify_slots`]' first
     /// half, which returns its ranges. A `pass` that keeps every row the
     /// body refuses ([`SlotRows::refuse_kept`]) is refused before anything
@@ -1273,8 +1394,15 @@ where
             let mut seqs = parked_seqs(parked, ranges.iter().map(|r| r.slot), what)?;
             body.plan_slots(gpu.stream(), &mut seqs, &ranges, &ids)?;
         }
-        if self.mode == StepMode::Graph && !self.slot_graphs.touch(key_of(&ranges)) {
-            self.capture_ranges(&ranges, what)?;
+        if self.mode == StepMode::Graph
+            && !self.slot_graphs.touch(key_of(&ranges))
+            && self.first_use.open()
+        {
+            let made = self.record_ranges(&ranges, what);
+            if let Some(graph) = self.first_use.made(what, made)? {
+                let key: Vec<_> = key_of(&ranges).collect();
+                self.slot_graphs.hold(&key, graph, true);
+            }
         }
         Ok(ranges)
     }
@@ -1321,14 +1449,10 @@ where
         self.make_heads(rows_of(ranges), B::HEADS, what)
     }
 
-    /// Capture the pass of `ranges` into the model-wide cache (replacing a
-    /// capture of the same key, and past [`SlotRows::HELD_PASSES`] the one
-    /// unused longest) and return its node count.
-    fn capture_ranges(
-        &mut self,
-        ranges: &[SlotRange],
-        what: &'static str,
-    ) -> Result<usize, GpuError> {
+    /// The pass of `ranges` recorded, for the caller to keep in the model-wide
+    /// cache: the room for it made there (a capture of the same key gone, and
+    /// past [`SlotRows::HELD_PASSES`] the one unused longest).
+    fn record_ranges(&mut self, ranges: &[SlotRange], what: &'static str) -> Result<Graph, Unmade> {
         let GpuModel {
             slot_graphs,
             parked,
@@ -1341,8 +1465,8 @@ where
         } = self;
         let heads = pass_slice(heads, pass_heads, rows_of(ranges), B::HEADS, what)?;
         slot_graphs.make_room(key_of(ranges), B::HELD_PASSES);
-        let graph = slot_graphs.captured(B::HELD_PASSES, what, || {
-            with_card_room(
+        slot_graphs.captured(B::HELD_PASSES, what, || {
+            try_card_room(
                 body.as_mut(),
                 what,
                 "capture",
@@ -1351,16 +1475,13 @@ where
                     gpu.capture(|_| enqueue_ranges(gpu, weights, body, heads, parked, ranges, what))
                 },
             )
-        })?;
-        let nodes = graph.node_count();
-        slot_graphs.0.push((key_of(ranges).collect(), graph));
-        Ok(nodes)
+        })
     }
 
     /// A pass of several slots once planned, in the step's order
-    /// (`GpuModel::run_tokens`): the eager enqueue behind the residency
-    /// boundary, or the replay served as [`SlotRows::chain_of`]
-    /// ([`launch_served`]); a host refusal named with its row's slot; for
+    /// (`GpuModel::run_tokens`): the replay of its capture served as
+    /// [`SlotRows::chain_of`] ([`launch_served`]), or with none held the
+    /// eager enqueue behind the residency boundary; a host refusal named with its row's slot; for
     /// [`SlotPass::Kept`] every row kept and the next pass's boundary made
     /// ahead; each slot's position moved past its rows, then every row's
     /// readback in row order; for [`SlotPass::Kept`] each slot's rows then
@@ -1376,8 +1497,21 @@ where
         let total = rows_of(ranges);
         self.one_pass = None;
         self.slot_rows = None;
-        let r = match self.mode {
-            StepMode::Eager => self.pass_boundary().and_then(|()| {
+        let graph = match self.mode {
+            StepMode::Eager => None,
+            StepMode::Graph => self.slot_graphs.get(key_of(ranges)),
+        };
+        let r = match graph {
+            // The capture addresses each busy slot's own stores, which no
+            // select since has moved ([`SlotGraphs`]).
+            Some(graph) => launch_served(
+                graph,
+                self.body.as_mut(),
+                &self.gpu,
+                self.reads,
+                B::chain_of(ranges),
+            ),
+            None => self.pass_boundary().and_then(|()| {
                 let GpuModel {
                     parked,
                     heads,
@@ -1390,21 +1524,6 @@ where
                 let heads = pass_slice(heads, pass_heads, total, B::HEADS, what)?;
                 enqueue_ranges(gpu, weights, body.as_mut(), heads, parked, ranges, what)
             }),
-            // The capture addresses each busy slot's own stores, which no
-            // select since has moved ([`SlotGraphs`]).
-            StepMode::Graph => {
-                let GpuModel {
-                    slot_graphs,
-                    body,
-                    gpu,
-                    reads,
-                    ..
-                } = self;
-                let graph = slot_graphs
-                    .get(key_of(ranges))
-                    .ok_or(GpuError::state(what, "no captured pass of these slots"))?;
-                launch_served(graph, body.as_mut(), gpu, *reads, B::chain_of(ranges))
-            }
         };
         self.name_host_refusal_by(r, SlotSet::of(ranges), |refusal| {
             name_slots(refusal, ranges)
@@ -1580,8 +1699,9 @@ fn no_home(slot: usize, what: &'static str) -> GpuError {
 
 #[cfg(test)]
 mod tests {
-    use super::{SlotGraphs, SlotRange, SlotRowOrder};
+    use super::{SlotGraph, SlotGraphs, SlotRange, SlotRowOrder};
     use crate::GpuError;
+    use crate::model::Unmade;
     use std::num::NonZeroUsize;
     use std::ops::Range;
 
@@ -1593,9 +1713,9 @@ mod tests {
         let mut g: SlotGraphs<usize> = SlotGraphs::new();
         let put = |g: &mut SlotGraphs<usize>, slot: usize, bound| {
             g.make_room(key(slot), bound);
-            g.0.push((key(slot).collect(), slot));
+            g.hold(&key(slot).collect::<Vec<_>>(), slot, true);
         };
-        let order = |g: &SlotGraphs<usize>| g.0.iter().map(|(_, s)| *s).collect::<Vec<_>>();
+        let order = |g: &SlotGraphs<usize>| g.0.iter().map(|g| g.graph).collect::<Vec<_>>();
         for slot in 1..=3 {
             put(&mut g, slot, held);
         }
@@ -1618,12 +1738,9 @@ mod tests {
     #[test]
     fn a_capture_without_card_room_takes_a_bounded_stores_captures() {
         let held = NonZeroUsize::new(3);
-        let oom = || GpuError::Driver {
-            op: Some("cuGraphInstantiateWithFlags"),
-            source: cuda_core::DriverError(cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY),
-        };
-        let store = |n: usize| SlotGraphs((0..n).map(|s| (vec![(s, 1)], s)).collect::<Vec<_>>());
-        let run = |g: &mut SlotGraphs<usize>, held, refusals: usize, oom: &dyn Fn() -> GpuError| {
+        let oom = || Unmade::Full(GpuError::shape("test", "capture: out of card memory"));
+        let store = |n: usize| SlotGraphs((0..n).map(|s| pass(s, true)).collect());
+        let run = |g: &mut SlotGraphs<usize>, held, refusals: usize, oom: &dyn Fn() -> Unmade| {
             let mut calls = 0;
             let got = g.captured(held, "test", || {
                 calls += 1;
@@ -1636,8 +1753,33 @@ mod tests {
         assert_eq!(run(&mut store(2), held, 2, &oom), (None, 2, 0));
         assert_eq!(run(&mut store(2), None, 1, &oom), (None, 1, 2));
         assert_eq!(run(&mut store(0), held, 1, &oom), (None, 1, 0));
-        let other = || GpuError::state("op", "other");
+        let other = || Unmade::Failed(GpuError::state("op", "other"));
         assert_eq!(run(&mut store(2), held, 1, &other), (None, 1, 2));
+    }
+
+    /// A pass of slot `slot` alone, its slot its graph.
+    fn pass(slot: usize, first_use: bool) -> SlotGraph<usize> {
+        SlotGraph {
+            key: vec![(slot, 1)],
+            graph: slot,
+            first_use,
+        }
+    }
+
+    /// What a growth takes back is the passes captured on their first use; those of the load, which
+    /// the plan counts, stay in their order. Mutant: the store cleared whole, or `first_use` read
+    /// the other way.
+    #[test]
+    fn a_growth_takes_back_the_first_use_passes_alone() {
+        let mut g = SlotGraphs(vec![
+            pass(0, true),
+            pass(1, false),
+            pass(2, true),
+            pass(3, false),
+        ]);
+        assert_eq!(g.drop_first_use(), 2);
+        assert_eq!(g.0.iter().map(|g| g.graph).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(g.drop_first_use(), 0, "nothing left to take");
     }
 
     fn range(slot: usize, rows: Range<usize>) -> SlotRange {

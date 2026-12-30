@@ -78,6 +78,18 @@ pub enum SessionError {
     Caller(Box<dyn std::error::Error>),
 }
 
+impl SessionError {
+    /// The card's error this is, which its source is not: the text being the
+    /// same, [`std::error::Error::source`] goes on to that error's own cause.
+    #[must_use]
+    pub fn card(&self) -> Option<&GpuError> {
+        match self {
+            SessionError::Fault(e) | SessionError::Gpu(e) => Some(e),
+            SessionError::Refused(_) | SessionError::Caller(_) => None,
+        }
+    }
+}
+
 impl From<GpuError> for SessionError {
     fn from(e: GpuError) -> SessionError {
         match e {
@@ -978,6 +990,40 @@ where
         self.idle("select_slot")?;
         Ok(self.model.select_slot(slot)?)
     }
+
+    /// The caches of each `(slot, rows)` backed for the rows its next call
+    /// writes ([`GpuModel::grow_slots`]), ahead of a call that launches
+    /// something before the target's rows (a draft's walks) or runs several
+    /// slots: a slot that cannot grow is the error by name
+    /// ([`GpuError::SlotRoom`]), nothing of the call has run, and the
+    /// selected slot stays selected. Refused by name while a verify's rows wait
+    /// for their commit, as [`Session::select_slot`] is.
+    pub fn grow_slots(&mut self, rows: &[(usize, usize)]) -> Result<(), SessionError> {
+        self.idle("grow_slots")?;
+        Ok(self.model.grow_slots(rows)?)
+    }
+
+    /// Have the selected slot's next reset give back every page past what the
+    /// plan reserved for it, and the bytes of those
+    /// ([`GpuModel::yield_room`]).
+    pub fn yield_room(&mut self) -> Result<u64, SessionError> {
+        self.idle("yield_room")?;
+        Ok(self.model.yield_room())
+    }
+
+    /// Whether the slots `idle`, each reset after a [`Session::yield_room`],
+    /// free what `slot` was just refused for `rows` rows more
+    /// ([`GpuModel::idle_covers`]); `shares` for rows another slot shares.
+    pub fn idle_covers(
+        &mut self,
+        slot: usize,
+        rows: usize,
+        shares: bool,
+        idle: &[usize],
+    ) -> Result<bool, SessionError> {
+        self.idle("idle_covers")?;
+        Ok(self.model.idle_covers(slot, rows, shares, idle)?)
+    }
 }
 
 impl<B: SlotRows> Session<B>
@@ -994,6 +1040,15 @@ where
         let out = self.model.step_slots(rows)?;
         self.card_check(CardPhase::FirstStep)?;
         Ok(out)
+    }
+
+    /// What a round of up to `rows` rows makes on the card on its first use
+    /// besides its capture, made now ([`GpuModel::ready_passes`]): the heads
+    /// and the best-logits buffers, which a round cannot go without once its
+    /// slots' sequences have filled the card. Load-time.
+    pub fn ready_passes(&mut self, rows: usize) -> Result<(), SessionError> {
+        self.idle("ready_passes")?;
+        Ok(self.model.ready_passes(rows)?)
     }
 
     /// Capture every pass a round of slots `0..slots` runs when each busy

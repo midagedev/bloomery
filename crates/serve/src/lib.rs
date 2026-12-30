@@ -84,9 +84,9 @@ pub use defaults::SamplingDefaults;
 pub use engine::{
     Ahead, AutotuneProps, CacheNote, Decoder, DeviceProps, DraftProps, Drafted, Engine,
     EngineError, EngineProps, Flight, Keeps, Landed, ModelProps, Pending, PickProps,
-    PlacementProps, ResidencyReset, Sampler, SamplerDraw, SamplerFactory, SamplerRefused,
-    SamplingParams, SaveInFlight, Saved, SavedState, SharedPrefix, SlotDraw, SlotPass, SlotRow,
-    StateBytes, StateError, Tokenizer, Waits,
+    PlacementProps, RefusedGrowth, ResidencyReset, RoomAsk, Sampler, SamplerDraw, SamplerFactory,
+    SamplerRefused, SamplingParams, SaveInFlight, Saved, SavedState, SharedPrefix, SlotDraw,
+    SlotPass, SlotRow, StateBytes, StateError, Tokenizer, Waits,
 };
 pub use genloop::message_starts;
 pub use jinja::{ChatTemplate, TemplateError};

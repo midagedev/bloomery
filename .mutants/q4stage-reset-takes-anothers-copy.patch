@@ -3,8 +3,8 @@
 # site: crates/gpu/src/arch/qwen3moe/body38.rs: a slot's reset gives back the copy that a parked slot's host rows are read from
 --- a/crates/gpu/src/arch/qwen3moe/body38.rs
 +++ b/crates/gpu/src/arch/qwen3moe/body38.rs
-@@ -7664,11 +7664,10 @@
-         }
+@@ -7742,11 +7742,10 @@
+         self.ran_short = false;
          self.note_host_rows(0);
          match self.kv_stage.as_mut() {
 -            Some(stage) if self.hosting == 0 => {

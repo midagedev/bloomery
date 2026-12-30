@@ -48,7 +48,7 @@
 //! What is asserted:
 //! - (s) structure: the captured decode step holds the header's node count
 //!   (the embedding row, each layer's launches by its kind, the PLE site and the
-//!   head, less what the file's one-launch forms save: 1,105 on the real file),
+//!   head, less what the file's one-launch forms save: 1,057 on the real file),
 //!   one pair of memory-operation batches a layer of them stream (each layer's go and
 //!   wait) and the rest kernels, and the program's own count
 //!   (`Body38::step_launches`) is the same; the selecting layers are every
@@ -300,6 +300,31 @@
 //!   reset gives back slot 1's host pages too where the card may hold them, and
 //!   none where the lever keeps every plane on the host. A call of two ids with
 //!   host rows takes the copy only where that costs the link less than its reads.
+//! - (kvg) a slot whose caches the card has no page for (`GpuModel::grow`), on two
+//!   slots of a load with its K/V on the card and no machine to free expert bytes,
+//!   the card's memory held to under one page: the growth of slot 1's next row,
+//!   asked for both slots at once, alone and by a prompt call from an empty slot,
+//!   is refused as slot 1's (`GpuError::SlotRoom`) with the position kept and
+//!   nothing poisoned; slot 0's step launches none ahead over the same page edge
+//!   and answers; slot 1's reset gives every page of its planes back, which slot 0
+//!   then grows into. Slot 0's ids and last logits row, and slot 1's once the card
+//!   has its memory again, are the bits of the same calls with the memory free.
+//! - (kvy) what a slot with no page is given before its request ends, on two slots,
+//!   the card's memory held to under one page, for K/V on the card and under
+//!   `BLOOMERY_KV_HOST=spill` (the load's default): slot 1 idle over a finished
+//!   prompt keeps its pages at a plain reset, says what it holds
+//!   (`GpuModel::yield_room`) with its position kept, covers what the refused call
+//!   lacks where no slot does not (`GpuModel::idle_covers`), and gives every page of its
+//!   planes back at the reset after that. On the card's arm slot 0's step over its
+//!   page is refused, then made again as it stands; on the spill arm slot 0's
+//!   prompt takes its planes on the host, is refused for its pooled keys' first
+//!   page, holds no page on either side after its reset, and is made again from
+//!   position 0. Both answer the ids and the last logits row of the calls with the
+//!   memory free. A prompt refused with planes on the host and asked again with
+//!   the card free, no reset between, has every plane on the card and the same
+//!   id. Then a pass of both slots captured on its first use goes back
+//!   for a growth, the rounds after it run without a capture, a reset lets one be
+//!   made again, and every round's ids and logits are the captured ones.
 //! - (r) refusals: `Prompt38::parse` takes `step`, `pass`, `gemm` and `auto`
 //!   and refuses any other name by name; the image placeholder
 //!   the header's image placeholder (`ple.image_token_id`) as a step, as a pass and as a ubatch is refused by name
@@ -513,14 +538,18 @@ mod gate {
     /// launch, as a verify's do: the wait on the host's flag and the rows'
     /// copy, two nodes more: 1139 + 2.
     /// PIN(2026-12-23): a delta layer's conv and delta step are one launch in
-    /// the step (`linear::conv_step`), a verify's still two: 1141 − 36. The
-    /// file's 2,560-value streams and 640-value experts have none of the other
-    /// one-launch forms (`Shape::folds`).
+    /// the step (`linear::conv_step`), a verify's still two: 1141 − 36.
+    /// PIN(2026-12-30): a selecting layer's five input sites are one launch in
+    /// the step (`site::join_fits`: q, k and v of Q8_0 and the indexer's key
+    /// and query of BF16, all over rows of 2,560 values, a multiple of 256), a
+    /// verify's still five: 1105 − 12·4. The other one-launch forms
+    /// (`Shape::folds`) ask for streams of 2,048 values or experts of 512; the
+    /// file's are 2,560 and 640, so it has none of them.
     const REAL_N_LAYER: usize = 48;
     const REAL_PLE_LAYER: usize = 1;
     const REAL_N_QSA: usize = 12;
     const REAL_N_GDN: usize = 36;
-    const REAL_NODES_DECODE: usize = 1105;
+    const REAL_NODES_DECODE: usize = 1057;
 
     /// PIN(2026-09-27): each layer's go and wait.
     const REAL_MEMOPS: usize = 2 * REAL_N_LAYER;
@@ -588,7 +617,8 @@ mod gate {
     /// PIN(2026-10-31): the verify's [`REAL_NODES_VERIFY`]: 1141 + 5·48.
     /// PIN(2026-11-01): the step's [`REAL_NODES_DECODE`]: 1141 + 5·48.
     /// PIN(2026-12-23): the step's [`REAL_NODES_DECODE`]: 1105 + 5·48.
-    const REAL_NODES_DECODE_CARD: usize = 1345;
+    /// PIN(2026-12-30): the step's [`REAL_NODES_DECODE`]: 1057 + 5·48.
+    const REAL_NODES_DECODE_CARD: usize = 1297;
     const REAL_NODES_VERIFY_CARD: usize = 1381;
 
     // PIN(2026-10-11): the split prompt walk moves none of the counts
@@ -1287,7 +1317,7 @@ mod gate {
     /// The clause's calls on `m`: `ids` to [`STAGE_CUT`], past [`ONSET`] and 400 more on slot 0,
     /// `other` on slot 1, `other` from the cut on slot 0, and `other` on slot 0 after a reset,
     /// before which the card memory in `held` is given back: a copy the card had no room for
-    /// finds it then. After them both slots are reset, and slot 1 runs one id.
+    /// finds it then. Every other call's pages are asked for ahead of it, which changes nothing. After them both slots are reset, and slot 1 runs one id.
     fn stage_calls(
         m: &mut Qwen38Model,
         held: Vec<DeviceBuffer<u32>>,
@@ -1298,6 +1328,10 @@ mod gate {
         let mut reads = Vec::new();
         let mut call = |m: &mut Qwen38Model, ids: &[u32]| -> Result<(usize, usize), GateError> {
             let before = m.body("kvstage")?.kv_stage();
+            if calls.len() % 2 == 1 {
+                // As the server asks, ahead of the call.
+                m.grow_prompt38(Prompt38::Gemm, ids.len())?;
+            }
             let id = m.prompt38(ids, Prompt38::Gemm)?;
             calls.push((m.logits()?.iter().map(|v| v.to_bits()).collect(), id));
             let body = m.body("kvstage")?;
@@ -1407,6 +1441,505 @@ mod gate {
             run.turn = Some(short_turn(&mut m, (margin + whole / 4, keys), other)?);
         }
         Ok(run)
+    }
+
+    /// The `kvgrow` clause's steps a slot, the first over the last row of the planes' first page.
+    const GROW_STEPS: u32 = 12;
+
+    /// Card memory held until the card refuses one page more.
+    fn hold_every_page(gpu: &bloomery_gpu::Gpu) -> Result<Vec<DeviceBuffer<u32>>, GateError> {
+        gpu.settle_frees()?;
+        let page = gpu.allocation_granularity()?;
+        let mut held = Vec::new();
+        let mut chunk = page << 9;
+        while chunk >= page {
+            match DeviceBuffer::zeroed(gpu.stream(), chunk / 4) {
+                Ok(b) => held.push(b),
+                Err(_) => chunk /= 2,
+            }
+        }
+        Ok(held)
+    }
+
+    /// What one ask of a slot's growth left: the slot refused, whether the model was sound after,
+    /// the slot selected and its position.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct GrowAsk {
+        refused: Option<usize>,
+        sound: bool,
+        slot: usize,
+        pos: u32,
+    }
+
+    /// What one run of the `kvgrow` clause's calls read ([`grow_calls`]).
+    struct GrowRun {
+        /// Slot 1's next row asked with slot 0's ahead of a round, by a step of its own, and by a
+        /// prompt call after a reset.
+        asks: Vec<GrowAsk>,
+        /// The card bytes of slot 1's planes before and after the reset that follows the step.
+        planes: [usize; 2],
+        /// Whether slot 0's first step launched the next one ahead.
+        ahead: bool,
+        /// Each slot's ids and its last logits row, as bits.
+        slots: [(Vec<u32>, Vec<u32>); 2],
+    }
+
+    /// One ask of [`GrowRun::asks`] that answered `r`.
+    fn asked<T>(m: &Qwen38Model, r: Result<T, GpuError>) -> Result<GrowAsk, GateError> {
+        let refused = match r {
+            Ok(_) => None,
+            Err(GpuError::SlotRoom { slot, .. }) => Some(slot),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(GrowAsk {
+            refused,
+            sound: m.poisoned().is_none(),
+            slot: m.selected(),
+            pos: m.pos(),
+        })
+    }
+
+    /// The clause's calls on `m`, two slots: slot 0's prompt to the last row of its planes' first
+    /// page and slot 1's over that row, the asks ([`GrowRun::asks`]), [`GROW_STEPS`] steps of slot
+    /// 0, and slot 1's prompt and steps after a reset. With `full` the card's memory is held from
+    /// the prompts to slot 0's last step, and slot 1 asks for itself behind slot 0's first step,
+    /// which finds the card as the round did; without it before, so no slot is selected over a
+    /// step launched ahead.
+    fn grow_calls(
+        m: &mut Qwen38Model,
+        ids: &[u32],
+        other: &[u32],
+        full: bool,
+    ) -> Result<GrowRun, GateError> {
+        // The steps from `feed` until the model stands at `end`, every launched one read.
+        let steps = |m: &mut Qwen38Model, mut feed: u32, end: u32| {
+            let mut ids = Vec::new();
+            loop {
+                let (id, ahead) = m.step_ahead(feed, end)?;
+                ids.push(id);
+                feed = id;
+                if !ahead.launched && m.pos() >= end {
+                    let row: Vec<u32> = m.logits()?.iter().map(|v| v.to_bits()).collect();
+                    return Ok::<_, GateError>((ids, row));
+                }
+            }
+        };
+        let (edge, over) = (&ids[..STAGE_SIDE - 1], &other[..STAGE_SIDE]);
+        let mut fed = [0u32; 2];
+        for (slot, prompt) in [(0, edge), (1, over)] {
+            m.select_slot(slot)?;
+            // A reset keeps the pages its sequence reached: one id between two resets leaves the
+            // first row's.
+            m.reset()?;
+            let _id = m.prompt38(&prompt[..1], Prompt38::Gemm)?;
+            m.reset()?;
+            fed[slot] = m.prompt38(prompt, Prompt38::Gemm)?;
+        }
+        m.select_slot(0)?;
+        let end = m.pos() + GROW_STEPS;
+        let held = match full {
+            true => hold_every_page(m.gpu())?,
+            false => Vec::new(),
+        };
+        let round = m.grow_slots(&[(0, 1), (1, 1)]);
+        let mut asks = vec![asked(m, round)?];
+        let mut alone = |m: &mut Qwen38Model| -> Result<[usize; 2], GateError> {
+            m.select_slot(1)?;
+            let before = m.body("kvgrow")?.kv_planes_room().0;
+            let step = m.step(&[fed[1]]);
+            asks.push(asked(m, step)?);
+            m.reset()?;
+            let after = m.body("kvgrow")?.kv_planes_room().0;
+            let prompt = m.prompt38(&other[..2 * STAGE_SIDE + 1], Prompt38::Gemm);
+            asks.push(asked(m, prompt)?);
+            m.reset()?;
+            m.select_slot(0)?;
+            Ok([before, after])
+        };
+        let (planes, ahead, zero) = if full {
+            let (first, ahead) = m.step_ahead(fed[0], end)?;
+            let planes = alone(m)?;
+            let (rest, row) = steps(m, first, end)?;
+            let ids = std::iter::once(first).chain(rest).collect();
+            (planes, ahead.launched, (ids, row))
+        } else {
+            let planes = alone(m)?;
+            let (first, ahead) = m.step_ahead(fed[0], end)?;
+            let (rest, row) = steps(m, first, end)?;
+            let ids = std::iter::once(first).chain(rest).collect();
+            (planes, ahead.launched, (ids, row))
+        };
+        drop(held);
+        m.gpu().settle_frees()?;
+        m.select_slot(1)?;
+        m.reset()?;
+        let first = m.prompt38(over, Prompt38::Gemm)?;
+        let end = m.pos() + GROW_STEPS;
+        let one = steps(m, first, end)?;
+        Ok(GrowRun {
+            asks,
+            planes,
+            ahead,
+            slots: [zero, one],
+        })
+    }
+
+    /// (kvg): a slot the card has no page for (module doc). An integrated card's memory is the
+    /// host's, which the clause does not hold, so it does not run there. Mutants: `GpuModel::grow`
+    /// handing the rooms' `NoRoom` on as it is; `grow_slots` leaving the refused slot selected; a
+    /// step ahead that fails on the page its next row lacks; `KvGiveback::keeps` keeping what the
+    /// refused sequence reached.
+    fn kv_grow() -> Result<bool, GateError> {
+        if card()?.integrated {
+            println!("kvgrow: not run, the card's memory is the host's");
+            return Ok(true);
+        }
+        let ids = prose_ids("qwen4exp", CTX)?;
+        let other: Vec<u32> = ids.iter().rev().copied().collect();
+        let experts = match Tier::from_env()? {
+            Tier::Fixture => Experts::Card,
+            Tier::Real => Experts::Host,
+        };
+        let ub = bloomery_gpu::arch::qwen3moe::ubatch::ubatch_for(CTX)?;
+        let kv = (KvQ8::F16, KvHost::Off);
+        let mut m = open_ctx(experts, 2, CTX, ub, None, kv, Planned38::open)?.model;
+        m.add_slots(2)?;
+        m.set_mode(StepMode::Graph);
+        // The free run captures every graph the full one replays.
+        let free = grow_calls(&mut m, &ids, &other, false)?;
+        let full = grow_calls(&mut m, &ids, &other, true)?;
+        let side = u32::try_from(STAGE_SIDE)?;
+        let long = 2 * side + 1;
+        let asks = |refused: Option<usize>, stood: [(usize, u32); 3]| {
+            let sound = true;
+            let one = |(slot, pos)| GrowAsk {
+                refused,
+                sound,
+                slot,
+                pos,
+            };
+            stood.map(one).to_vec()
+        };
+        let taken = free.asks == asks(None, [(0, side - 1), (1, side + 1), (1, long)]);
+        let refused = full.asks == asks(Some(1), [(0, side - 1), (1, side), (1, 0)]);
+        let gave = full.planes[0] > 0 && full.planes[1] == 0;
+        let ahead = (free.ahead, full.ahead) == (true, false);
+        let same = [0, 1].map(|s| free.slots[s] == full.slots[s]);
+        let ok = taken && refused && gave && ahead && same == [true; 2];
+        println!(
+            "kvgrow: slot 1's next row asked with slot 0's, by a step and by a prompt call: on a \
+             full card {:?} (want slot 1 refused each time), with the memory free {:?} (want \
+             none), slot 1's planes {:?} card B before and after its reset (want none after), slot \
+             0's step launched the next ahead {} (want not; with the memory free {}), the ids and \
+             last rows of slots 0 and 1 those of the free run {same:?} {}",
+            full.asks,
+            free.asks,
+            full.planes,
+            full.ahead,
+            free.ahead,
+            verdict(ok)
+        );
+        Ok(ok)
+    }
+
+    /// The live slot with no page of its stores: its own given back whatever it reached.
+    fn emptied(m: &mut Qwen38Model, slot: usize) -> Result<(), GateError> {
+        m.select_slot(slot)?;
+        m.yield_room();
+        Ok(m.reset()?)
+    }
+
+    /// What one run of the `kvyield` clause's calls read ([`yield_calls`]).
+    #[derive(Debug, PartialEq, Eq)]
+    struct YieldRun {
+        /// Slot 0's pages asked for ahead of its call, as the server asks.
+        early: GrowAsk,
+        /// Slot 0's call the full card has no page for, and the same call made again.
+        asks: [GrowAsk; 2],
+        /// Slot 0's planes on the host after the refusal, and all it has of them after the reset
+        /// the spill arm makes.
+        refused: [usize; 2],
+        /// Whether slot 1's pages, then none, cover what the refused call lacks
+        /// (`GpuModel::idle_covers`).
+        covers: [bool; 2],
+        /// The bytes slot 1 says it gives, its position after it said so, and its planes on the
+        /// card before and after its reset.
+        gave: (u64, u32, [usize; 2]),
+        /// Slot 0's ids and last logits row, as bits.
+        slot: (Vec<u32>, Vec<u32>),
+    }
+
+    /// The clause's calls on `m`: slot 1's prompt over three pages of its planes, then slot 0's
+    /// request, whose prompt ends on its planes' first page (a load with its K/V on the card) or
+    /// is made from a slot with no page (`spill`). With `full` the card's memory is held from
+    /// before the call slot 0 has no page for to its last step, and slot 1 says what it gives
+    /// before it is reset; without it slot 1's reset is a plain one.
+    fn yield_calls(
+        m: &mut Qwen38Model,
+        (ids, other): (&[u32], &[u32]),
+        spill: bool,
+        full: bool,
+    ) -> Result<YieldRun, GateError> {
+        let long = 2 * STAGE_SIDE + 1;
+        emptied(m, 0)?;
+        emptied(m, 1)?;
+        m.prompt38(&other[..long], Prompt38::Gemm)?;
+        m.select_slot(0)?;
+        let mut fed = match spill {
+            true => 0,
+            false => m.prompt38(&ids[..STAGE_SIDE], Prompt38::Gemm)?,
+        };
+        let held = match full {
+            true => hold_every_page(m.gpu())?,
+            false => Vec::new(),
+        };
+        let mut call = |m: &mut Qwen38Model| -> Result<GrowAsk, GateError> {
+            let r = match spill {
+                true => m.prompt38(&ids[..long], Prompt38::Gemm),
+                false => m.step(&[fed]),
+            };
+            if let Ok(id) = &r {
+                fed = *id;
+            }
+            asked(m, r)
+        };
+        let ahead = match spill {
+            true => m.grow_prompt38(Prompt38::Gemm, long),
+            false => m.grow_slots(&[(0, 1)]),
+        };
+        let early = asked(m, ahead)?;
+        let first = call(m)?;
+        let host = m.body("kvyield")?.kv_planes_room().1;
+        let rows = if spill { long } else { 1 };
+        let covers = match first.refused {
+            Some(slot) => [
+                m.idle_covers(slot, rows, false, &[1])?,
+                m.idle_covers(slot, rows, false, &[])?,
+            ],
+            None => [false; 2],
+        };
+        let mut left = 0;
+        if first.refused.is_some() && spill {
+            m.reset()?;
+            let (card, host) = m.body("kvyield")?.kv_planes_room();
+            left = card + host;
+        }
+        m.select_slot(1)?;
+        let before = m.body("kvyield")?.kv_planes_room().0;
+        let bytes = if full { m.yield_room() } else { 0 };
+        let pos = m.pos();
+        m.reset()?;
+        let after = m.body("kvyield")?.kv_planes_room().0;
+        m.select_slot(0)?;
+        let again = match first.refused {
+            Some(_) => call(m)?,
+            None => first,
+        };
+        let mut got = vec![fed];
+        for _ in 0..GROW_STEPS {
+            fed = m.step(&[fed])?;
+            got.push(fed);
+        }
+        let row = m.logits()?.iter().map(|v| v.to_bits()).collect();
+        drop(held);
+        m.gpu().settle_frees()?;
+        Ok(YieldRun {
+            early,
+            asks: [first, again],
+            refused: [host, left],
+            covers,
+            gave: (bytes, pos, [before, after]),
+            slot: (got, row),
+        })
+    }
+
+    /// Slot 0's prompt asked for on a full card, then again with the card free and run, with no
+    /// reset between: the host bytes of its planes after each ask, and the prompt's id.
+    fn again_calls(m: &mut Qwen38Model, ids: &[u32]) -> Result<([usize; 2], u32), GateError> {
+        let ids = &ids[..2 * STAGE_SIDE + 1];
+        emptied(m, 1)?;
+        emptied(m, 0)?;
+        let mut host = [0; 2];
+        let held = hold_every_page(m.gpu())?;
+        let full = m.grow_prompt38(Prompt38::Gemm, ids.len());
+        if asked(m, full)?.refused != Some(0) {
+            return Err("kvyield again: a full card gave slot 0's prompt its pages".into());
+        }
+        host[0] = m.body("kvyield")?.kv_planes_room().1;
+        drop(held);
+        m.gpu().settle_frees()?;
+        m.grow_prompt38(Prompt38::Gemm, ids.len())?;
+        host[1] = m.body("kvyield")?.kv_planes_room().1;
+        let next = m.prompt38(ids, Prompt38::Gemm)?;
+        m.reset()?;
+        Ok((host, next))
+    }
+
+    /// What three rounds of both slots read ([`round_calls`]): the captured passes held at the
+    /// start and after each round, each round's ids, and its logits as bits.
+    type Rounds = ([usize; 4], Vec<Vec<u32>>, Vec<Vec<u32>>);
+
+    /// Three rounds of a step of each slot of `m`, both from a prompt of eight ids, and slot 0's
+    /// reset after them. With `full` the card's memory is held from the first round to the end of
+    /// the second, and slot 0 asks between them for every row its context has left.
+    fn round_calls(
+        m: &mut Qwen38Model,
+        (ids, other): (&[u32], &[u32]),
+        full: bool,
+    ) -> Result<Rounds, GateError> {
+        let mut last = [0u32; 2];
+        for (slot, prompt) in [(0, ids), (1, other)] {
+            emptied(m, slot)?;
+            last[slot] = m.prompt38(&prompt[..8], Prompt38::Gemm)?;
+        }
+        let mut passes = [m.slot_graphs_held(); 4];
+        let (mut took, mut rows) = (Vec::new(), Vec::new());
+        let mut held = Vec::new();
+        for round in 0..3 {
+            if full && round == 1 {
+                held = hold_every_page(m.gpu())?;
+                m.select_slot(0)?;
+                let left = CTX - usize::try_from(m.pos())?;
+                let grown = m.grow(left);
+                asked(m, grown)?;
+            }
+            let got = m.step_slots(&[(0, &last[..1]), (1, &last[1..])])?.ids;
+            last = [got[0], got[1]];
+            took.push(got);
+            let bits = m.slots_logits()?;
+            rows.push(bits.concat().iter().map(|v| v.to_bits()).collect());
+            passes[round + 1] = m.slot_graphs_held();
+            if round == 1 {
+                held.clear();
+                m.gpu().settle_frees()?;
+            }
+        }
+        m.select_slot(0)?;
+        m.reset()?;
+        Ok((passes, took, rows))
+    }
+
+    /// (kvy): what a slot with no page is given before its request ends (module doc). Not on an
+    /// integrated card, as [`kv_grow`]. Mutants: `Body38::yield_room` that marks nothing (slot 1
+    /// keeps its pages and slot 0 is refused again), or that answers 0; `Store38::card_past`
+    /// without the pooled keys; `KvGiveback::keeps` keeping what a refused sequence reached (the
+    /// spill arm's host pages stay); `run_slots` ending the round it has no capture for;
+    /// `GpuModel::grow` keeping the first-use pass; `reset` without its lift; `grow_prompt38` that
+    /// asks for nothing; `Room::lacks` or `Room::give_past` that counts nothing;
+    /// `prompt_room` without its `host_pages_back`.
+    fn kv_yield() -> Result<bool, GateError> {
+        let card = card()?;
+        if card.integrated {
+            println!("kvyield: not run, the card's memory is the host's");
+            return Ok(true);
+        }
+        let ids = prose_ids("qwen4exp", CTX)?;
+        let other: Vec<u32> = ids.iter().rev().copied().collect();
+        let prompts = (&ids[..], &other[..]);
+        let experts = match Tier::from_env()? {
+            Tier::Fixture => Experts::Card,
+            Tier::Real => Experts::Host,
+        };
+        let (side, long) = (
+            u32::try_from(STAGE_SIDE)?,
+            u32::try_from(2 * STAGE_SIDE + 1)?,
+        );
+        let mut ok = true;
+        for word in [KvHost::Off, KvHost::Spill] {
+            let spill = word == KvHost::Spill;
+            let levers = PlanLevers {
+                kv_host: word,
+                ..PlanLevers::default()
+            };
+            let mut m = Open38 {
+                card,
+                ctx: CTX,
+                ub: bloomery_gpu::arch::qwen3moe::ubatch::ubatch_for(CTX)?,
+                experts,
+                slots: 2,
+                plan_levers: &levers,
+                host: cfg().host,
+                room: None,
+                residency: Residency::Off,
+                kv: KvQ8::F16,
+                kv_host: word,
+            }
+            .plan(open_split()?)?
+            .open()?
+            .model;
+            m.add_slots(2)?;
+            m.set_mode(StepMode::Graph);
+            let free = yield_calls(&mut m, prompts, spill, false)?;
+            let full = yield_calls(&mut m, prompts, spill, true)?;
+            let ask = |refused, pos| GrowAsk {
+                refused,
+                sound: true,
+                slot: 0,
+                pos,
+            };
+            let (from, to) = match spill {
+                true => (0, long),
+                false => (side, side + 1),
+            };
+            let asks = (free.early, free.asks) == (ask(None, from), [ask(None, to); 2])
+                && full.early == ask(Some(0), from)
+                && full.asks == [ask(Some(0), from), ask(None, to)];
+            let hosted = (full.refused[0] > 0) == spill && full.refused[1] == 0;
+            let kept = free.gave.2[0] > 0 && free.gave.2[1] == free.gave.2[0];
+            let (bytes, pos, [before, after]) = full.gave;
+            let gave = bytes > before as u64 && pos == long && before > 0 && after == 0;
+            let same = free.slot == full.slot;
+            let covers = full.covers == [true, false];
+            let one = asks && hosted && covers && kept && gave && same;
+            println!(
+                "kvyield {word:?}: slot 0's pages asked for on a full card {:?}, its call, then the \
+                 call made again {:?} (want refused at {from} twice, then at {to}; with the memory \
+                 free {:?}), its planes on the \
+                 host after the refusal and at all after a reset {:?} B (want {}, 0), slot 1's \
+                 pages then none cover the call {:?} (want [true, false]), slot 1 gives \
+                 {bytes} B standing at {pos}, its planes {before} card B then {after} (want 0; \
+                 after a plain reset {:?}), slot 0's ids and last row those of the free run {same} \
+                 {}",
+                full.early,
+                full.asks,
+                (free.early, free.asks),
+                full.refused,
+                if spill { "some" } else { "0" },
+                full.covers,
+                free.gave.2,
+                verdict(one)
+            );
+            ok &= one;
+            if spill {
+                let (host, next) = again_calls(&mut m, &ids)?;
+                let want = free.slot.0[0];
+                let one = host[0] > 0 && host[1] == 0 && next == want;
+                println!(
+                    "kvyield again: slot 0's prompt refused on a full card, then asked again with \
+                     the card free and no reset between: its planes' host bytes {host:?} (want \
+                     some, then 0), its id {next} (want {want}) {}",
+                    verdict(one)
+                );
+                ok &= one;
+                continue;
+            }
+            let (squeezed, ids, rows) = round_calls(&mut m, prompts, true)?;
+            let (again, free_ids, free_rows) = round_calls(&mut m, prompts, false)?;
+            let base = squeezed[0];
+            let passes = squeezed == [base, base + 1, base, base]
+                && again == [base, base + 1, base + 1, base + 1];
+            let same = (ids == free_ids, rows == free_rows);
+            let one = passes && same == (true, true);
+            println!(
+                "kvyield rounds: captured passes held before and after each round, a growth past \
+                 the card between the first two {squeezed:?} (want the first round's gone and none \
+                 made after), again after a reset {again:?} (want one made and kept), ids and \
+                 logits those of the captured rounds {same:?} {}",
+                verdict(one)
+            );
+            ok &= one;
+        }
+        Ok(ok)
     }
 
     /// (kvst): the copy a ubatch reads host K/V from (module doc). The fixture's experts all lie on
@@ -7068,6 +7601,13 @@ mod gate {
     /// (kvst)'s clause line.
     const KV_STAGE_CLAUSE: &str =
         "(kvst) a ubatch's card copy of host K/V: the same bits, and in place with no room for it";
+    /// (kvg)'s clause line.
+    const KV_GROW_CLAUSE: &str =
+        "(kvg) a slot the card has no page for: refused alone, its pages given back, the same bits";
+
+    /// (kvy)'s clause line.
+    const KV_YIELD_CLAUSE: &str =
+        "(kvy) an idle slot's pages, a spilled slot's reset and a round with no capture: same bits";
 
     pub fn run() -> Result<(), GateError> {
         let mut ok = init()?;
@@ -7138,6 +7678,10 @@ mod gate {
         ok &= kv_host()?;
         tier::sc(KV_STAGE_CLAUSE)?;
         ok &= kv_stage()?;
+        tier::sc(KV_GROW_CLAUSE)?;
+        ok &= kv_grow()?;
+        tier::sc(KV_YIELD_CLAUSE)?;
+        ok &= kv_yield()?;
         tier::sc("(z) the PLE table on the NVMe tier = on the host")?;
         ok &= ple_nvme(&toks)?;
         tier::sc("(y) resident slots: the plan's bytes and the harness's contracts")?;
