@@ -2560,6 +2560,7 @@ mod gate {
                 erase: true,
                 pass: Pass::One,
                 twist: crate::serve_gate::Twist::default(),
+                past_eos: false,
             },
             &dir,
         )?;
