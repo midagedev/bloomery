@@ -84,6 +84,9 @@
 //! window has no room goes on one row at a time (`Q38::plain_passes`; not under the block draft);
 //! with neither the request ends alone and the other slots go on
 //! (`serve::Engine::refused_growth`).
+//! A prompt whose planes would lie on the host is refused nothing: ahead of it the server asks what
+//! it reads there, beside every slot and with idle ones reset (`Q38::host_reads`), and resets the
+//! idle ones that save it more than their conversations cost to move.
 //!
 //! `--place` is `a`, `gate`, `bp` or a card list `<stage>[+<tier>…]`
 //! (`generate::Place`, read by `bind::place_word` as every seat reads it); a
@@ -564,8 +567,8 @@ use runtime::width::Mode as WidthMode;
 #[cfg(feature = "vision")]
 use serve::media::{MediaFeed, SharedMediaModel};
 use serve::{
-    AutotuneProps, CacheNote, DraftProps, Drafted, EngineProps, Keeps, Pending, PickProps,
-    ResidencyReset, RoomAsk, Saved, ServeError, SharedPrefix, StateBytes, StateError,
+    AutotuneProps, CacheNote, DraftProps, Drafted, EngineProps, HostReads, Keeps, Pending,
+    PickProps, ResidencyReset, RoomAsk, Saved, ServeError, SharedPrefix, StateBytes, StateError,
 };
 use tokenizer::Tokenizer;
 
@@ -4634,6 +4637,17 @@ impl Seat for Q38 {
     fn idle_covers(&mut self, ask: RoomAsk, idle: &[usize]) -> Result<bool, GateError> {
         let RoomAsk { slot, rows, shares } = ask;
         Ok(self.s.idle_covers(slot, rows, shares, idle)?)
+    }
+
+    /// The prompt call's reads of the planes' host pages
+    /// ([`GpuModel::host_reads38`]).
+    fn host_reads(&mut self, ask: RoomAsk, idle: &[usize]) -> Result<HostReads, GateError> {
+        let call = (ask.slot, ask.rows);
+        let of = (self.s.model_mut()).host_reads38(self.feed, call, idle)?;
+        Ok(HostReads {
+            reads: of.reads,
+            held: of.held,
+        })
     }
 
     /// The MTP draft of `slot` sits out to the slot's next request from

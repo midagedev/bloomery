@@ -19,7 +19,8 @@
 //! prompt call is cut into batches and walked in groups, [`state`], the
 //! stores a layer keeps and how later positions read them, [`stores`], their
 //! sizes, [`seqstate`], the
-//! checkpoints of the recurrent ones and which cuts they serve, and
+//! checkpoints of the recurrent ones and which cuts they serve, [`hostread`],
+//! what a prompt call reads of them from host memory, and
 //! [`layer`], the sub-layer programs a layer's description names.
 //! [`words`] is smaller and sits below all of them: the word count of a
 //! flat weight stream, the one count the loader's staging and the packings
@@ -33,6 +34,7 @@ pub mod costs;
 pub mod dspark;
 pub mod hc_gated;
 mod history;
+pub mod hostread;
 pub mod layer;
 mod lookup;
 pub mod msa;

@@ -1,0 +1,14 @@
+# kvidle mutant idle-slots-give-nothing
+# clause: gate-gpu-qwen4exp-e2e (kvi): the line `kvidle`, by the full card's second question (reads beside slot 1 given: not 0)
+# site: crates/gpu/src/arch/qwen3moe/body38.rs: what an idle slot gives back is left out of the card's room
+--- a/crates/gpu/src/arch/qwen3moe/body38.rs
++++ b/crates/gpu/src/arch/qwen3moe/body38.rs
+@@ -5024,7 +5024,7 @@
+             hosted,
+             planes,
+             page: card.page,
+-            free: card.free + given.bytes() + filled + closed,
++            free: card.free + filled + closed,
+             kept: card.kept.saturating_add(keys),
+             copy,
+         };

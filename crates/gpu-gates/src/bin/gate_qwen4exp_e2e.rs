@@ -325,6 +325,16 @@
 //!   id. Then a pass of both slots captured on its first use goes back
 //!   for a growth, the rounds after it run without a capture, a reset lets one be
 //!   made again, and every round's ids and logits are the captured ones.
+//! - (kvi) what a prompt is told of the host before it runs (`GpuModel::host_reads38`), on two
+//!   slots of a load whose K/V may spill, slot 1 idle over a finished prompt of three pages of
+//!   its planes and slot 0 about to run one as long. With the card free it reads nothing there,
+//!   beside slot 1 or not. With the card held down to its margin and what the pooled keys may
+//!   still take, each of its ids reads the planes' rows of the positions up to its own, 2,048 of
+//!   them at most, all on the host as the call then lays them, and nothing once slot 1 is reset,
+//!   whose state is told at the bytes it is saved at; with one layer's room more, which their
+//!   copy takes, a tenth of that at most. Slot 0's prompt lies on the host beside slot 1 and on
+//!   the card after slot 1 gave, and its last logits row and id are the same bits. Every question
+//!   leaves the selection and every page where they were.
 //! - (r) refusals: `Prompt38::parse` takes `step`, `pass`, `gemm` and `auto`
 //!   and refuses any other name by name; the image placeholder
 //!   the header's image placeholder (`ple.image_token_id`) as a step, as a pass and as a ubatch is refused by name
@@ -1939,6 +1949,114 @@ mod gate {
             );
             ok &= one;
         }
+        Ok(ok)
+    }
+
+    /// (kvi): what a prompt is told of the host before it runs (module doc). Not on an integrated
+    /// card, as [`kv_grow`]. Mutants: `Body38::prompt_reads` with nothing given for the idle slots
+    /// (slot 1's reset saves nothing), without the card's margin or the pooled keys' promise (the
+    /// full card reads nothing), whose copy never opens (the third question reads as the first),
+    /// or whose rows fill their pages (the full card reads twice as much);
+    /// `GpuModel::host_reads38` leaving another slot selected.
+    fn kv_idle() -> Result<bool, GateError> {
+        let card = card()?;
+        if card.integrated {
+            println!("kvidle: not run, the card's memory is the host's");
+            return Ok(true);
+        }
+        let ids = prose_ids("qwen4exp", CTX)?;
+        let other: Vec<u32> = ids.iter().rev().copied().collect();
+        let long = 2 * STAGE_SIDE + 1;
+        let experts = match Tier::from_env()? {
+            Tier::Fixture => Experts::Card,
+            Tier::Real => Experts::Host,
+        };
+        let levers = PlanLevers {
+            kv_host: KvHost::Spill,
+            ..PlanLevers::default()
+        };
+        let mut m = Open38 {
+            card,
+            ctx: CTX,
+            ub: bloomery_gpu::arch::qwen3moe::ubatch::ubatch_for(CTX)?,
+            experts,
+            slots: 2,
+            plan_levers: &levers,
+            host: cfg().host,
+            room: None,
+            residency: Residency::Off,
+            kv: KvQ8::F16,
+            kv_host: KvHost::Spill,
+        }
+        .plan(open_split()?)?
+        .open()?
+        .model;
+        m.add_slots(2)?;
+        m.body_parts("kvidle")?.2.set_checkpoints(true);
+        let whole = m.body("kvidle")?.kv_stage().map_or(0, |s| s.whole);
+        let growth = |m: &Qwen38Model| -> Result<usize, GateError> {
+            Ok(m.body("kvidle")?.held_growth().unwrap_or(0))
+        };
+        let keys = growth(&m)?;
+
+        m.select_slot(1)?;
+        m.prompt38(&other[..long], Prompt38::Gemm)?;
+        let state = m.seq_save_bytes()?;
+        // What the pooled keys of both slots may still take, slot 0's holding none yet.
+        let to_come = growth(&m)?;
+        m.select_slot(0)?;
+        let ask = |m: &mut Qwen38Model, idle: &[usize]| -> Result<(u64, u64), GateError> {
+            let of = m.host_reads38(Prompt38::Gemm, (0, long), idle)?;
+            Ok((of.reads, of.held))
+        };
+        // The planes' (card, host) bytes after slot 0's prompt, and its last row's bits, then its id.
+        let run = |m: &mut Qwen38Model| -> Result<((usize, usize), Vec<u32>), GateError> {
+            let id = m.prompt38(&ids[..long], Prompt38::Gemm)?;
+            let row = m.logits()?.into_iter().map(f32::to_bits);
+            let bits = row.chain([id]).collect();
+            Ok((m.body("kvidle")?.kv_planes_room(), bits))
+        };
+        let free = [ask(&mut m, &[])?, ask(&mut m, &[1])?];
+
+        let margin = usize::try_from(card.margin())?;
+        let copy = hold_card_to(m.gpu(), margin + to_come + whole)?;
+        let copied = ask(&mut m, &[])?.0;
+        let held = hold_card_to(m.gpu(), margin + to_come)?;
+        let full = [ask(&mut m, &[])?, ask(&mut m, &[1])?];
+        let stood = (m.selected(), m.pos());
+        let (on_host, host_bits) = run(&mut m)?;
+
+        emptied(&mut m, 1)?;
+        emptied(&mut m, 0)?;
+        m.gpu().settle_frees()?;
+        let gave = ask(&mut m, &[])?;
+        let (on_card, card_bits) = run(&mut m)?;
+        drop((copy, held));
+        m.gpu().settle_frees()?;
+
+        // Id `i` of the prompt reads the rows of the `i` positions up to its own, the 2,048 the
+        // selector keeps past as many: a key and a value row a head and selecting layer, all of
+        // them on the host. Their pages hold the rows of positions past the prompt too.
+        let picked: usize = (1..=long).map(|live| live.min(2_048)).sum();
+        let row = n_qsa() * 2 * N_KV * HEAD * size_of::<u16>();
+        let in_place = (picked * row) as u64;
+        let told = free == [(0, 0), (0, state)]
+            && full == [(in_place, 0), (0, state)]
+            && copied > 0
+            && copied <= in_place / 10
+            && gave == (0, 0);
+        let placed = on_host.0 == 0 && on_host.1 > 0 && on_card == (on_host.1, 0);
+        let same = host_bits == card_bits;
+        let ok = told && placed && same && stood == (0, 0) && keys > 0;
+        println!(
+            "kvidle: slot 0's prompt of {long} ids reads of the host, and slot 1's state, with the \
+             card free {free:?} (want 0 twice, {state} B), on a full card {full:?} (want \
+             {in_place} B, then 0 once slot 1 gave), with room for a copy alone {copied} B (want a \
+             tenth at most), after slot 1 gave {gave:?}; slot 0 selected at 0 after the questions \
+             {stood:?}, its planes (card, host) beside slot 1 {on_host:?}, after it gave \
+             {on_card:?}, the same id and last row {same} {}",
+            verdict(ok)
+        );
         Ok(ok)
     }
 
@@ -7598,6 +7716,8 @@ mod gate {
     const KV_CLAUSE: &str = "(kv) the q8_0 cache: store bytes, graph = eager = pass, D3K's step";
     const KV_HOST_CLAUSE: &str =
         "(kvh) BLOOMERY_KV_HOST=all: the planes on the host, the same bits";
+    /// (kvi)'s clause line.
+    const KV_IDLE_CLAUSE: &str = "(kvi) a prompt's reads of the host, told ahead: none once an idle slot gave, the same bits";
     /// (kvst)'s clause line.
     const KV_STAGE_CLAUSE: &str =
         "(kvst) a ubatch's card copy of host K/V: the same bits, and in place with no room for it";
@@ -7682,6 +7802,8 @@ mod gate {
         ok &= kv_grow()?;
         tier::sc(KV_YIELD_CLAUSE)?;
         ok &= kv_yield()?;
+        tier::sc(KV_IDLE_CLAUSE)?;
+        ok &= kv_idle()?;
         tier::sc("(z) the PLE table on the NVMe tier = on the host")?;
         ok &= ple_nvme(&toks)?;
         tier::sc("(y) resident slots: the plan's bytes and the harness's contracts")?;

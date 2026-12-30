@@ -7,6 +7,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use super::part_tests::{round, worker_over};
 use super::stale_tests::submit;
@@ -14,8 +15,8 @@ use super::{Action, Msg, ParkTable, Pending, Submit, Turns, Worker};
 use crate::api::relock;
 use crate::constrain::tests::freetext::held::{self, Drafts};
 use crate::engine::{
-    Drafted, Engine, EngineError, RefusedGrowth, RoomAsk, Sampler, SamplingParams, Saved,
-    SharedPrefix, SlotPass, SlotRow, StateError, Tokenizer, advance_row,
+    CacheNote, Drafted, Engine, EngineError, HostReads, RefusedGrowth, RoomAsk, Sampler,
+    SamplingParams, Saved, SharedPrefix, SlotPass, SlotRow, StateError, Tokenizer, advance_row,
 };
 use crate::genloop::{GenError, GenParams, Slot, sampler_of};
 use crate::media::{Held, MediaFeed};
@@ -24,15 +25,15 @@ use crate::sched::{Reserve, Use};
 use crate::{MockEngine, Park, SwapEngine, sampling};
 
 /// The ids of a part.
-const Q: usize = 4;
+pub(super) const Q: usize = 4;
 /// Three prompts whose answers, the mock's echo of them, never end.
-const PROMPTS: [&[u32]; 3] = [
+pub(super) const PROMPTS: [&[u32]; 3] = [
     &[120, 121, 122, 120, 121, 122, 120, 121],
     &[97, 98, 97, 98, 97, 98, 97, 98, 97, 98],
     &[101, 102, 103, 104, 101, 102, 103, 104, 101, 102, 103, 104],
 ];
 /// The tokens each asks for.
-const ANSWER: usize = 24;
+pub(super) const ANSWER: usize = 24;
 
 /// What a [`Paged`] engine did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,7 +58,7 @@ pub(crate) struct Paged {
     backed: Vec<usize>,
     /// The slots whose next reset gives their memory back, all but `floor` positions.
     gives: Vec<bool>,
-    floor: usize,
+    pub(super) floor: usize,
     refused: Option<RefusedGrowth>,
     /// The slots whose passes run without the draft ([`Engine::plain_passes`]); `None` for an engine that has
     /// no such pass.
@@ -66,9 +67,55 @@ pub(crate) struct Paged {
     in_two: bool,
     /// Whether any slot says it gives and covers a call, and a pass that it goes plain, whatever they have:
     /// what no engine does.
-    lies: bool,
+    pub(super) lies: bool,
     /// The calls refused since one ran, at most [`REFUSED_IN_A_ROW`].
     refusals: usize,
+    /// Set, no call is refused: the positions past the pool lie in host memory.
+    pub(super) host: Option<HostMemory>,
+}
+
+/// The host memory of a [`Paged`] engine. A row reads every position of its slot that lies there; a slot's
+/// positions stay where they were put until it starts again from none.
+pub(super) struct HostMemory {
+    /// The bytes a row reads of one position there, and those a copy of one position's state takes.
+    pub link: u64,
+    pub state: u64,
+    /// The slots' positions there.
+    pub at: Vec<usize>,
+    /// Whether [`Engine::host_reads`] says there is nothing to gain.
+    pub mute: bool,
+    /// How long a copy of a state out takes.
+    pub takes: Duration,
+    pub saw: Arc<Mutex<Saw>>,
+    /// The questions since a call ran.
+    asked: usize,
+}
+
+/// What the calls of a [`Paged`] engine over a [`HostMemory`] cost.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Saw {
+    /// The bytes the rows read from host memory.
+    pub reads: u64,
+    /// The bytes of states copied out and put back.
+    pub moved: u64,
+    /// The questions [`Engine::host_reads`] was asked.
+    pub asked: usize,
+    /// Each [`CacheNote::Room`]: the slot emptied, the one it was for, the bytes that saves it.
+    pub rooms: Vec<(usize, usize, Option<u64>)>,
+}
+
+impl HostMemory {
+    pub(super) fn new(slots: usize, link: u64, state: u64) -> HostMemory {
+        HostMemory {
+            link,
+            state,
+            at: vec![0; slots],
+            mute: false,
+            takes: Duration::ZERO,
+            saw: Arc::default(),
+            asked: 0,
+        }
+    }
 }
 
 /// The refusals in a row past which a [`Paged`] engine panics: more than any test's slots, so that a server
@@ -96,6 +143,7 @@ impl Paged {
             in_two: false,
             lies: false,
             refusals: 0,
+            host: None,
         };
         (paged, pool, log)
     }
@@ -111,6 +159,13 @@ impl Paged {
     /// The positions a state put back on the selected slot takes, counted from none.
     fn put(&mut self, n: usize) -> Result<(), StateError> {
         self.at[self.cur] = 0;
+        if let Some(mut host) = self.host.take() {
+            self.spill(&mut host, &[(self.cur, n)], 0);
+            relock(&host.saw).moved += n as u64 * host.state;
+            self.host = Some(host);
+            self.at[self.cur] = n;
+            return Ok(());
+        }
         let grown = self.grow(&[(self.cur, n)]);
         self.refused = None;
         grown.map_err(|e| StateError::Full(e.0))?;
@@ -118,10 +173,47 @@ impl Paged {
         Ok(())
     }
 
+    /// The positions of `slot` in host memory once it holds `rows` past where it stands, the slots `idle`
+    /// having given theirs back.
+    fn hosted(&self, host: &HostMemory, slot: usize, rows: usize, idle: &[usize]) -> usize {
+        let others: usize = (self.backed.iter().enumerate())
+            .filter(|&(s, _)| s != slot)
+            .map(|(s, &n)| {
+                if idle.contains(&s) {
+                    n.min(self.floor)
+                } else {
+                    n
+                }
+            })
+            .sum();
+        let stays = if self.at[slot] == 0 { 0 } else { host.at[slot] };
+        let card = self.pool.load(SeqCst).saturating_sub(others);
+        let more = (self.at[slot] + rows).saturating_sub(self.backed[slot] + stays);
+        stays + more.saturating_sub(card.saturating_sub(self.backed[slot]))
+    }
+
+    /// [`Paged::grow`] over `host`, `link` the bytes a row reads of one position there.
+    fn spill(&mut self, host: &mut HostMemory, of: &[(usize, usize)], link: u64) {
+        host.asked = 0;
+        for &(slot, rows) in of {
+            let there = self.hosted(host, slot, rows, &[]);
+            host.at[slot] = there;
+            self.backed[slot] = self.backed[slot].max(self.at[slot] + rows - there);
+            relock(&host.saw).reads += (rows * there) as u64 * link;
+        }
+    }
+
     /// The positions of each `(slot, rows)` past where it stands.
     fn grow(&mut self, of: &[(usize, usize)]) -> Result<(), EngineError> {
         let slots: Vec<usize> = of.iter().map(|&(slot, _)| slot).collect();
         self.refused = None;
+        if let Some(mut host) = self.host.take() {
+            let link = host.link;
+            self.spill(&mut host, of, link);
+            self.host = Some(host);
+            relock(&self.log).push(Did::Ran(slots));
+            return Ok(());
+        }
         for &(slot, rows) in of {
             let want = self.backed[slot].max(self.at[slot] + rows);
             let others: usize = self.backed.iter().sum::<usize>() - self.backed[slot];
@@ -281,6 +373,34 @@ impl Engine for Paged {
         let want = self.backed[ask.slot].max(self.at[ask.slot] + ask.rows);
         Ok(left + want <= self.pool.load(SeqCst))
     }
+    fn host_reads(&mut self, ask: RoomAsk, idle: &[usize]) -> Result<HostReads, EngineError> {
+        let slots = self.backed.len();
+        let Some(mut host) = self.host.take() else {
+            return Ok(HostReads::default());
+        };
+        host.asked += 1;
+        // Of none, of the first `n` for each slot but the call's, and without each.
+        let most = 1 + 2 * (slots - 1);
+        assert!(host.asked <= most, "asked {} times", host.asked);
+        relock(&host.saw).asked += 1;
+        assert!(!idle.contains(&ask.slot), "{ask:?} beside {idle:?}");
+        let of = if self.lies {
+            HostReads {
+                reads: u64::MAX >> idle.len(),
+                held: 0,
+            }
+        } else if host.mute {
+            HostReads::default()
+        } else {
+            let there = self.hosted(&host, ask.slot, ask.rows, idle);
+            HostReads {
+                reads: (ask.rows * there) as u64 * host.link,
+                held: idle.iter().map(|&s| self.at[s] as u64 * host.state).sum(),
+            }
+        };
+        self.host = Some(host);
+        Ok(of)
+    }
     fn plain_passes(&mut self, slot: usize) -> Result<bool, EngineError> {
         if self.lies {
             return Ok(true);
@@ -326,6 +446,9 @@ impl Engine for Paged {
         self.at[self.cur] = 0;
         if std::mem::take(&mut self.gives[self.cur]) {
             self.backed[self.cur] = self.backed[self.cur].min(self.floor);
+            if let Some(host) = &mut self.host {
+                host.at[self.cur] = 0;
+            }
         }
         if let Some(plain) = &mut self.plain {
             plain[self.cur] = false;
@@ -349,6 +472,10 @@ impl Engine for Paged {
         self.inner.cache_ram()
     }
     fn snapshot(&self) -> Result<Arc<dyn Saved>, StateError> {
+        if let Some(host) = &self.host {
+            relock(&host.saw).moved += self.at[self.cur] as u64 * host.state;
+            std::thread::sleep(host.takes);
+        }
         self.inner.snapshot()
     }
     fn resume(&mut self, state: &Arc<dyn Saved>) -> Result<(), StateError> {
@@ -365,6 +492,18 @@ impl Engine for Paged {
     fn share_prefix(&mut self, from: usize, n: usize) -> Result<SharedPrefix, StateError> {
         self.put(n)?;
         self.inner.share_prefix(from, n)
+    }
+    fn note(&self, note: &CacheNote) {
+        if let (
+            Some(host),
+            CacheNote::Room {
+                slot, to, saves, ..
+            },
+        ) = (&self.host, note)
+        {
+            relock(&host.saw).rooms.push((*slot, *to, *saves));
+        }
+        self.inner.note(note);
     }
     fn prompt_quantum(&self) -> Option<NonZeroUsize> {
         self.inner.prompt_quantum()
@@ -384,14 +523,14 @@ impl Engine for Paged {
 
 /// How a request ended, and the ids it generated.
 #[derive(Debug, PartialEq, Eq)]
-enum Ended {
+pub(super) enum Ended {
     Whole(Vec<u32>),
     /// Refused for its slot's growth.
     Full(usize),
 }
 
 /// A request of `ids`, greedy or drawing with a seed of its own, started as the loop starts it.
-fn start(
+pub(super) fn start(
     w: &mut Worker,
     ids: &[u32],
     sampled: bool,
@@ -415,7 +554,7 @@ fn start(
 }
 
 /// `ids` queued and given its slot.
-fn admitted(w: &mut Worker, ids: &[u32], sub: Submit) -> (usize, Held, Submit) {
+pub(super) fn admitted(w: &mut Worker, ids: &[u32], sub: Submit) -> (usize, Held, Submit) {
     relock(&w.sh.board)
         .enqueue(Held::from(ids.to_vec()), sub)
         .unwrap_or_else(|_| panic!("the queue refused"));
@@ -426,7 +565,7 @@ fn admitted(w: &mut Worker, ids: &[u32], sub: Submit) -> (usize, Held, Submit) {
 }
 
 /// The end the client of `rx` read, `None` while its request runs.
-fn ended(rx: &mpsc::Receiver<(usize, Msg)>) -> Option<Ended> {
+pub(super) fn ended(rx: &mpsc::Receiver<(usize, Msg)>) -> Option<Ended> {
     rx.try_iter().find_map(|(_, m)| match m {
         Msg::Done(Ok(o)) => Some(Ended::Whole(o.tokens)),
         Msg::Done(Err(GenError::Full(f))) => Some(Ended::Full(f.slot)),
@@ -576,7 +715,7 @@ fn paged(engine: Box<dyn Engine>, pool: usize) -> (Worker, Arc<AtomicUsize>, Arc
 }
 
 /// Rounds until nothing runs, and the end `rx`'s client read.
-fn run_out(w: &mut Worker, rx: &mpsc::Receiver<(usize, Msg)>) -> Ended {
+pub(super) fn run_out(w: &mut Worker, rx: &mpsc::Receiver<(usize, Msg)>) -> Ended {
     while !w.active.is_empty() || !w.prompting.is_empty() {
         round(w);
     }
@@ -585,18 +724,18 @@ fn run_out(w: &mut Worker, rx: &mpsc::Receiver<(usize, Msg)>) -> Ended {
 }
 
 /// A greedy request of `ids` run to its end: its slot, and the end its client read.
-fn ran_on(w: &mut Worker, ids: &[u32]) -> (usize, Ended) {
+pub(super) fn ran_on(w: &mut Worker, ids: &[u32]) -> (usize, Ended) {
     let (slot, rx, _) = start(w, ids, false);
     (slot, run_out(w, &rx))
 }
 
 /// `n` ids, `seed` the first, that come round every 20: past those the mock's echo does not end by itself.
-fn prompt(n: usize, seed: usize) -> Vec<u32> {
+pub(super) fn prompt(n: usize, seed: usize) -> Vec<u32> {
     (0..n).map(|i| 97 + ((seed + i) % 20) as u32).collect()
 }
 
 /// What a request that goes on from `ids` starts from, in positions.
-fn kept_of(w: &mut Worker, ids: &[u32]) -> usize {
+pub(super) fn kept_of(w: &mut Worker, ids: &[u32]) -> usize {
     let (sub, _rx) = submit(1);
     let (slot, held, sub) = admitted(w, &[ids, &prompt(3, 1)].concat(), sub);
     assert!(w.start(slot, &held, sub).is_ok_and(|ran| ran));
@@ -608,7 +747,7 @@ fn kept_of(w: &mut Worker, ids: &[u32]) -> usize {
 }
 
 /// The slots reset since the log was last read, in order.
-fn resets(log: &Mutex<Vec<Did>>) -> Vec<usize> {
+pub(super) fn resets(log: &Mutex<Vec<Did>>) -> Vec<usize> {
     (std::mem::take(&mut *relock(log)).iter())
         .filter_map(|d| match d {
             Did::Reset(slot) => Some(*slot),
@@ -777,7 +916,7 @@ fn the_slot_left_longest_ago_gives_first() {
 }
 
 /// What each slot of `w` holds, in positions, and what the board says of it.
-fn holds(w: &Worker) -> Vec<(usize, usize)> {
+pub(super) fn holds(w: &Worker) -> Vec<(usize, usize)> {
     let b = relock(&w.sh.board);
     (0..b.slots().len())
         .map(|i| (w.slot.held_of(i).len(), b.slots()[i].view.n_past))
@@ -853,7 +992,9 @@ fn a_cached_conversation_outlives_a_full_card() {
     let (mut w, pool, log) = paged(Box::new(mock), usize::MAX);
     let talk = prompt(60, 0);
     let (first, _) = ran_on(&mut w, &talk);
-    w.slot.empty_for(first, first).expect("into the cache");
+    w.slot
+        .empty_for(first, first, None)
+        .expect("into the cache");
     let next = [talk.as_slice(), &prompt(3, 1)].concat();
     let (_, other, _) = start(&mut w, PROMPTS[0], false);
     pool.store(PROMPTS[0].len() + ANSWER + 20, SeqCst);
@@ -922,7 +1063,9 @@ fn a_refused_call_is_made_again_a_bounded_number_of_times() {
     let mut w = worker_over(Box::new(engine), 4);
     let talk = prompt(60, 0);
     let (first, _) = ran_on(&mut w, &talk);
-    w.slot.empty_for(first, first).expect("into the cache");
+    w.slot
+        .empty_for(first, first, None)
+        .expect("into the cache");
     pool.store(40, SeqCst);
     relock(&log).clear();
     let (_, end) = ran_on(&mut w, &[talk.as_slice(), &prompt(3, 1)].concat());

@@ -75,9 +75,9 @@ use serve::event::Tier;
 use serve::media::{MediaFeed, SharedMediaModel};
 use serve::{
     Ahead, CacheNote, DeviceProps, Drafted, Engine, EngineError, EngineProps, FATAL_LINGER, Flight,
-    Landed, ModelProps, Pending, PlacementProps, RefusedGrowth, ResidencyReset, RoomAsk, Saved,
-    SavedState, ServeError, Server, ServerConfig, SharedPrefix, SlotConfig, StateError, Tokenizer,
-    Waits,
+    HostReads, Landed, ModelProps, Pending, PlacementProps, RefusedGrowth, ResidencyReset, RoomAsk,
+    Saved, SavedState, ServeError, Server, ServerConfig, SharedPrefix, SlotConfig, StateError,
+    Tokenizer, Waits,
 };
 
 use crate::GateError;
@@ -1854,6 +1854,9 @@ enum Cmd {
     /// Whether what those slots' resets give back covers the call that was
     /// refused ([`Seat::idle_covers`]).
     IdleCovers(RoomAsk, Vec<usize>),
+    /// What the prompt call reads of its cache from host memory once those
+    /// slots are reset ([`Seat::host_reads`]).
+    HostReads(RoomAsk, Vec<usize>),
     /// Whether that slot's passes run one row from here on
     /// ([`Seat::plain_passes`]).
     PlainPasses(usize),
@@ -1958,6 +1961,8 @@ enum Extra {
     PassSlots(Vec<SlotPassRow>),
     /// A `YieldRoom`'s bytes.
     Yielded(u64),
+    /// A `HostReads`' answer.
+    HostReads(HostReads),
 }
 
 /// Its answer: the argmax of a `Next` (the kept length of a `Keep`), the
@@ -2121,6 +2126,14 @@ pub trait Seat: 'static {
     fn idle_covers(&mut self, ask: RoomAsk, idle: &[usize]) -> Result<bool, GateError> {
         let _ = (ask, idle);
         Ok(false)
+    }
+    /// `serve::Engine::host_reads`: what the prompt call of `ask` reads of its
+    /// cache from host memory, were the slots `idle` reset first after a
+    /// [`Seat::yield_room`], and what their states take. The default is none: a
+    /// seat whose caches stay on the card, or that cannot tell.
+    fn host_reads(&mut self, ask: RoomAsk, idle: &[usize]) -> Result<HostReads, GateError> {
+        let _ = (ask, idle);
+        Ok(HostReads::default())
     }
     /// Whether a state the card had no memory for (`StateError::Full` of
     /// [`Seat::resume`], [`Seat::resume_prefix`], [`Seat::share_prefix`] or
@@ -2752,6 +2765,13 @@ impl SeatEngine {
                             let why = |e| format!("what slots {idle:?} give back: {e}").into();
                             (r.map_err(why), None, Extra::None)
                         }
+                        Cmd::HostReads(ask, idle) => match g.host_reads(ask, &idle) {
+                            Ok(reads) => (Ok(0), None, Extra::HostReads(reads)),
+                            Err(e) => {
+                                let why = format!("host reads beside slots {idle:?}: {e}");
+                                (Err(why.into()), None, Extra::None)
+                            }
+                        },
                         Cmd::PlainPasses(slot) => {
                             let r = g.plain_passes(slot).map(u32::from);
                             let why = |e| format!("plain passes of slot {slot}: {e}").into();
@@ -3679,12 +3699,14 @@ fn serve_cmd<S: Seat>(
         | Cmd::PassSlots(..)
         | Cmd::YieldRoom
         | Cmd::IdleCovers(..)
+        | Cmd::HostReads(..)
         | Cmd::PlainPasses(_)
         | Cmd::ResidencyReset
         | Cmd::GaveBack
         | Cmd::Close => Err(
             "a keep, split, pass, step or pass of several slots, save, resume, slot file's save \
-             or restore, give-back read, yield, plain-pass switch, residency reset or close of \
+             or restore, give-back read, yield, host-read question, plain-pass switch, residency \
+             reset or close of \
              the seat reached the step loop; the engine thread answers it"
                 .to_owned()
                 .into(),
@@ -4706,6 +4728,17 @@ impl Engine for SeatEngine {
     fn idle_covers(&mut self, ask: RoomAsk, idle: &[usize]) -> Result<bool, EngineError> {
         let cmd = Cmd::IdleCovers(ask, idle.to_vec());
         self.link.call(cmd).map(|covers| covers != 0)
+    }
+
+    fn host_reads(&mut self, ask: RoomAsk, idle: &[usize]) -> Result<HostReads, EngineError> {
+        let reply = self.link.ask(Cmd::HostReads(ask, idle.to_vec()))?;
+        reply.result.map_err(EngineError)?;
+        match reply.extra {
+            Extra::HostReads(reads) => Ok(reads),
+            _ => Err(EngineError(
+                "the engine thread answered a host-read question with no bytes".to_owned(),
+            )),
+        }
     }
 
     fn plain_passes(&mut self, slot: usize) -> Result<bool, EngineError> {
@@ -6805,7 +6838,8 @@ mod tests {
         use gguf::Value;
         use serve::media::MediaFeed;
         use serve::{
-            CacheNote, Engine, RefusedGrowth, RoomAsk, Saved, SlotPass, SlotRow, StateError,
+            CacheNote, Engine, HostReads, RefusedGrowth, RoomAsk, Saved, SlotPass, SlotRow,
+            StateError,
         };
 
         use super::super::{
@@ -6877,6 +6911,7 @@ mod tests {
             Step,
             Yield(usize),
             Covers(RoomAsk, Vec<usize>),
+            Reads(RoomAsk, Vec<usize>),
             Plain(usize),
             Resume,
         }
@@ -6931,6 +6966,13 @@ mod tests {
             fn idle_covers(&mut self, ask: RoomAsk, idle: &[usize]) -> Result<bool, GateError> {
                 self.note(Did::Covers(ask, idle.to_vec()));
                 Ok(idle.contains(&2))
+            }
+            fn host_reads(&mut self, ask: RoomAsk, idle: &[usize]) -> Result<HostReads, GateError> {
+                self.note(Did::Reads(ask, idle.to_vec()));
+                Ok(HostReads {
+                    reads: 1 << 40,
+                    held: idle.len() as u64,
+                })
             }
             fn plain_passes(&mut self, slot: usize) -> Result<bool, GateError> {
                 self.note(Did::Plain(slot));
@@ -7174,12 +7216,18 @@ mod tests {
             };
             assert!(!e.idle_covers(ask, &[0]).expect("an answer"));
             assert!(e.idle_covers(ask, &[0, 2]).expect("an answer"));
+            let reads = HostReads {
+                reads: 1 << 40,
+                held: 2,
+            };
+            assert_eq!(e.host_reads(ask, &[0, 2]).expect("an answer"), reads);
             assert_eq!(
                 taken(&did),
                 [
                     Did::Yield(2),
                     Did::Covers(ask, vec![0]),
-                    Did::Covers(ask, vec![0, 2])
+                    Did::Covers(ask, vec![0, 2]),
+                    Did::Reads(ask, vec![0, 2])
                 ]
             );
             assert!(!e.plain_passes(0).expect("slot 0 was not refused"));
