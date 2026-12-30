@@ -122,9 +122,9 @@ use crate::api::logprobs::{Ask, Collector, RowError};
 use crate::api::relock;
 use crate::constrain::{Constraint, Draw, StepError, Walk};
 use crate::engine::{
-    CacheNote, Decoder, Drafted, Engine, EngineError, Landed, Pending, Sampler, SamplerDraw,
-    SamplerFactory, SamplerRefused, SamplingParams, SaveInFlight, Saved, SharedPrefix, SlotDraw,
-    SlotPass, SlotRow, StateError, Tokenizer,
+    CacheNote, Decoder, Drafted, Engine, EngineError, Landed, Pending, RefusedGrowth, RoomAsk,
+    Sampler, SamplerDraw, SamplerFactory, SamplerRefused, SamplingParams, SaveInFlight, Saved,
+    SharedPrefix, SlotDraw, SlotPass, SlotRow, StateError, Tokenizer,
 };
 use crate::media::{Held, MediaFeed, MediaSpan, common_prefix, keep_whole_spans};
 use crate::promptcache::{
@@ -485,10 +485,50 @@ pub(crate) enum Event<'a> {
     Text(&'a str, &'a [(usize, usize)], &'a Timings),
 }
 
+/// A slot the engine had no memory for the next rows of, `why` in the engine's
+/// words ([`Engine::refused_growth`]).
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "slot {slot} is out of memory for its cache: {why}; this request ended and its memory was given \
+     back, the other requests go on; try again when they have ended, or start the server with a \
+     smaller --ctx-size or --parallel"
+)]
+pub(crate) struct SlotFull {
+    pub slot: usize,
+    pub why: String,
+    /// Nothing of the call ran ([`RefusedGrowth::unrun`]).
+    pub unrun: bool,
+}
+
+/// Why an engine call of a generation answered nothing.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CallError {
+    /// The engine failed: fatal to the server.
+    #[error(transparent)]
+    Engine(#[from] EngineError),
+    /// The slot's own: nothing of another slot ran, and the slot is to be
+    /// emptied ([`Slot::erase`]) before its next call.
+    #[error(transparent)]
+    Full(#[from] SlotFull),
+}
+
+impl From<CallError> for GenError {
+    fn from(e: CallError) -> GenError {
+        match e {
+            CallError::Engine(e) => GenError::Engine(e),
+            CallError::Full(f) => GenError::Full(f),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum GenError {
     #[error(transparent)]
     Engine(#[from] EngineError),
+    /// The engine had no memory for the request's next rows: the request ends
+    /// and its slot is emptied; the server keeps serving the others.
+    #[error(transparent)]
+    Full(#[from] SlotFull),
     /// The sink failed: the client went away.
     #[error("client: {0}")]
     Client(#[from] io::Error),
@@ -1018,6 +1058,21 @@ pub(crate) struct Slot {
     /// is generating or has a prompt running in parts, set by the engine thread before each action runs
     /// ([`crate::worker`]); `None` runs the prompt in one go, as a request's is when no other slot is busy.
     pub(crate) pace: Option<Pace>,
+    /// Which slots nothing runs on, for a call the device has no memory for
+    /// ([`Slot::room_from_idle`]); `None` where no slot has memory another
+    /// could take (the slots take the engine in turns).
+    pub(crate) idle: Option<Box<dyn IdleSlots>>,
+}
+
+/// The slots no request and no action uses, as the worker's board has them.
+pub(crate) trait IdleSlots: Send {
+    /// The free slots, the one a request or an action left longest ago first.
+    fn free(&self) -> Vec<usize>;
+    /// Keeps `slot` from every request and action until
+    /// [`IdleSlots::give_back`]; false when it is not free any more.
+    fn take(&self, slot: usize) -> bool;
+    /// `slot`, which holds `positions` now, is free again.
+    fn give_back(&self, slot: usize, positions: usize);
 }
 
 /// Where a prompt call that runs a part a round is cut: what the engine says of its own calls.
@@ -1095,14 +1150,15 @@ struct Loaded {
 }
 
 /// Whether an engine's refusal to take a cached state back is final for that
-/// state, which no later try changes, so a named cache the refusal names is
-/// dropped; any other refusal keeps it. The kinds an engine answers a
+/// state, which no later try changes, so it is dropped, a named cache too; any
+/// other refusal keeps it. The kinds an engine answers a
 /// `resume`/`resume_prefix` with (`StateError`; [`StateError::Engine`] is the
 /// server's end and never reaches the caller of this):
 ///
 /// | error | what it says | final |
 /// |---|---|---|
-/// | `Format` | refused by name: another model's state, a layout, a draft side or a count that does not fit, a corrupt state (the seats' `GpuError::State` and `Shape`); also a state whose draft store the card has no memory for (`Shape` as well), which a later try may pass but is final for the cache it names all the same, no kind for "no room now" being there | yes |
+/// | `Format` | refused by name: another model's state, a layout, a draft side or a count that does not fit, a corrupt state (the seats' `GpuError::State` and `Shape`); also a state whose draft store the card has no memory for (`Shape` as well), which a later try may pass but is final for the cache it names all the same | yes |
+/// | `Full` | the device has no memory now for the state's positions | no |
 /// | `NoRoom` | the staging pool has no room now | no |
 /// | `Io` | a read failed | no |
 /// | `Unsupported` | the engine takes no state back: it has no state of its own to lose by it | no |
@@ -1157,6 +1213,7 @@ impl Slot {
             media_ms: 0.0,
             clock: Instant::now,
             pace: None,
+            idle: None,
         }
     }
 
@@ -1575,12 +1632,220 @@ impl Slot {
         }
     }
 
+    /// What the failure `e` of a call that ran the slots `ran` is: that
+    /// slot's, when the engine names one of them as out of memory
+    /// ([`Engine::refused_growth`]), else the engine's. A slot the call did
+    /// not run is no one's request to end: the engine's error.
+    fn call_failed(&mut self, e: EngineError, ran: &[usize]) -> CallError {
+        match self.engine.refused_growth() {
+            Some(RefusedGrowth { slot, unrun }) if ran.contains(&slot) => SlotFull {
+                slot,
+                why: e.0,
+                unrun,
+            }
+            .into(),
+            Some(RefusedGrowth { slot, .. }) => EngineError(format!(
+                "a call of slots {ran:?} was refused for the growth of slot {slot}: {}",
+                e.0
+            ))
+            .into(),
+            None => e.into(),
+        }
+    }
+
+    /// `f`, an engine call that runs the slots `ran`, each for `rows` positions
+    /// (a prompt's part: to the prompt's end). One the engine refused
+    /// for a slot's memory before anything of it ran
+    /// ([`RefusedGrowth::unrun`]) is made again each time idle slots gave their
+    /// memory up for it ([`Slot::room_from_idle`]); where they cannot, a
+    /// drafted `pass` is made again as a plain step where the engine has room
+    /// for that ([`Engine::plain_passes`]). Every other failure, and a refusal
+    /// nothing helps, is the call's. Each idle slot is emptied once and each slot
+    /// of `ran` goes plain once, so the call is made at most once more for
+    /// every slot, whatever the engine answers.
+    fn call<T>(
+        &mut self,
+        ran: &[usize],
+        rows: usize,
+        pass: bool,
+        mut f: impl FnMut(&mut dyn Engine) -> Result<T, EngineError>,
+    ) -> Result<T, CallError> {
+        let (mut emptied, mut plain) = (Vec::new(), Vec::new());
+        loop {
+            let e = match f(self.engine.as_mut()) {
+                Ok(v) => return Ok(v),
+                Err(e) => self.call_failed(e, ran),
+            };
+            let CallError::Full(SlotFull {
+                slot, unrun: true, ..
+            }) = e
+            else {
+                return Err(e);
+            };
+            let ask = RoomAsk {
+                slot,
+                rows,
+                shares: false,
+            };
+            if self.room_from_idle(ask, ran, &mut emptied)? {
+                continue;
+            }
+            if !pass || plain.contains(&slot) || !self.engine.plain_passes(slot)? {
+                return Err(e);
+            }
+            plain.push(slot);
+        }
+    }
+
+    /// `put`, which puts a state of `rows` positions on the selected slot, those
+    /// of slot `from` where it shares them, made again each time it is refused
+    /// for memory ([`StateError::Full`]) and idle slots gave their own up
+    /// ([`Slot::room_from_idle`]), each once. The slot is reset after each
+    /// refusal: part of the state may be on it.
+    fn put_state<T>(
+        &mut self,
+        rows: usize,
+        from: Option<usize>,
+        mut put: impl FnMut(&mut dyn Engine) -> Result<T, StateError>,
+    ) -> Result<T, StateError> {
+        let ask = RoomAsk {
+            slot: self.cur,
+            rows,
+            shares: from.is_some(),
+        };
+        let ran = [self.cur, from.unwrap_or(self.cur)];
+        let mut emptied = Vec::new();
+        loop {
+            let full = match put(self.rows()?) {
+                Err(e @ StateError::Full(_)) => e,
+                r => return r,
+            };
+            // Before the reset: what the put took counts towards its rows.
+            let gave = self.room_from_idle(ask, &ran, &mut emptied)?;
+            self.rows()?.reset()?;
+            if !gave {
+                return Err(full);
+            }
+        }
+    }
+
+    /// Device memory for `ask`, which a call of the slots `ran` was refused: slots
+    /// nothing runs on are emptied for it ([`Slot::empty_for`]), only where
+    /// together they cover it and no more of them than that takes
+    /// ([`Slot::enough_of`]): one that holds no sequence first, then the one left
+    /// longest ago. `emptied` holds those this call emptied already, which are
+    /// not asked again: what makes a call again after each true ends. True once
+    /// one gave; false with every slot as it was. The selection is as before.
+    fn room_from_idle(
+        &mut self,
+        ask: RoomAsk,
+        ran: &[usize],
+        emptied: &mut Vec<usize>,
+    ) -> Result<bool, EngineError> {
+        let Some(idle) = self.idle.take() else {
+            return Ok(false);
+        };
+        let gave = self.empty_enough(idle.as_ref(), ask, ran, emptied);
+        self.idle = Some(idle);
+        gave
+    }
+
+    fn empty_enough(
+        &mut self,
+        idle: &dyn IdleSlots,
+        ask: RoomAsk,
+        ran: &[usize],
+        emptied: &mut Vec<usize>,
+    ) -> Result<bool, EngineError> {
+        let (cur, selected) = (self.cur, self.selected);
+        let mut free = idle.free();
+        free.retain(|s| !ran.contains(s) && !emptied.contains(s));
+        free.sort_by_key(|&s| !self.held_of(s).is_empty());
+        // One that an action took since is left out and the choice made again.
+        let chosen = loop {
+            let chosen = self.enough_of(ask, free.clone())?;
+            let Some(gone) = chosen.iter().position(|&s| !idle.take(s)) else {
+                break chosen;
+            };
+            for &slot in &chosen[..gone] {
+                idle.give_back(slot, self.held_of(slot).len());
+            }
+            free.retain(|&s| s != chosen[gone]);
+        };
+        let mut gave: Result<bool, EngineError> = Ok(false);
+        for slot in chosen {
+            emptied.push(slot);
+            gave = gave.and_then(|gave| Ok(self.empty_for(slot, ask.slot)? || gave));
+            idle.give_back(slot, self.held_of(slot).len());
+        }
+        let gave = gave?;
+        self.select(cur)?;
+        self.selected = selected;
+        Ok(gave)
+    }
+
+    /// The slots of `free` to empty for `ask`: none where all of them do not
+    /// cover it ([`Engine::idle_covers`]), else those left after each one the
+    /// others cover it without is taken out, the last of `free` first.
+    fn enough_of(&mut self, ask: RoomAsk, mut free: Vec<usize>) -> Result<Vec<usize>, EngineError> {
+        if free.is_empty() || !self.engine.idle_covers(ask, &free)? {
+            return Ok(Vec::new());
+        }
+        for i in (0..free.len()).rev() {
+            let slot = free.remove(i);
+            if !self.engine.idle_covers(ask, &free)? {
+                free.insert(i, slot);
+            }
+        }
+        Ok(free)
+    }
+
+    /// `slot`, on which nothing runs, emptied so that its device memory is
+    /// slot `to`'s to take: its sequence goes into the prompt cache as it does
+    /// ahead of a request that replaces it ([`Slot::save_replaced`]), then the
+    /// slot is reset, which gives back all it holds past the engine's reserve
+    /// ([`Engine::yield_room`]). False when that is nothing: the slot keeps its
+    /// sequence.
+    pub(crate) fn empty_for(&mut self, slot: usize, to: usize) -> Result<bool, EngineError> {
+        self.select(slot)?;
+        let bytes = self.engine.yield_room()?;
+        if bytes == 0 {
+            return Ok(false);
+        }
+        let sealed = self.sealed[slot].take();
+        let told = std::mem::take(&mut self.told[slot]);
+        self.settle(slot)?;
+        self.refresh()?;
+        self.save_replaced(None, sealed.as_ref(), told)?;
+        let positions = self.erase()?;
+        self.engine.note(&CacheNote::Room {
+            slot,
+            positions,
+            bytes,
+            to,
+        });
+        Ok(true)
+    }
+
+    /// The rows of a round's call that the engine refused for one slot's
+    /// memory ([`CallError::Full`]) hold what they held before it: nothing of
+    /// them ran.
+    fn unran(&mut self, ran: &[usize], held: Vec<Held>, e: &CallError) {
+        if matches!(e, CallError::Full(_)) {
+            for (&slot, h) in ran.iter().zip(held) {
+                *self.held_mut(slot) = h;
+            }
+        }
+    }
+
     /// One step of several slots ([`Engine::step_slots`]) that books what
     /// each fed. While the call is in flight the rows' ids are empty, so a
-    /// failed call leaves no claim about their caches. A row the engine
+    /// failed call leaves no claim about their caches; one refused for a
+    /// slot's memory ran nothing and puts them back ([`CallError::Full`]), so
+    /// the other rows can be sent again. A row the engine
     /// answers with no id of the vocabulary (its `next` left as it was) is the
     /// engine's error.
-    pub(crate) fn step_slots(&mut self, rows: &mut [SlotRow<'_>]) -> Result<(), EngineError> {
+    pub(crate) fn step_slots(&mut self, rows: &mut [SlotRow<'_>]) -> Result<(), CallError> {
         let held: Vec<Held> = rows
             .iter()
             .map(|r| std::mem::take(self.held_mut(r.slot)))
@@ -1589,7 +1854,11 @@ impl Slot {
         for r in rows.iter_mut() {
             r.next = u32::MAX;
         }
-        self.engine.step_slots(rows)?;
+        let ran: Vec<usize> = rows.iter().map(|r| r.slot).collect();
+        if let Err(e) = self.call(&ran, 1, false, |engine| engine.step_slots(rows)) {
+            self.unran(&ran, held, &e);
+            return Err(e);
+        }
         let n_vocab = self.vocab.n_vocab();
         if let Some(r) = rows.iter().find(|r| r.next as usize >= n_vocab) {
             return Err(EngineError(format!(
@@ -1597,7 +1866,8 @@ impl Slot {
                 rows.len(),
                 r.slot,
                 r.next
-            )));
+            ))
+            .into());
         }
         for (r, h) in rows.iter().zip(held) {
             let held = self.held_mut(r.slot);
@@ -1610,11 +1880,12 @@ impl Slot {
     /// One drafted pass of several slots ([`Engine::advance_slots`]) that
     /// books what each fed: `last` and every kept token but the last. While
     /// the call is in flight the rows' ids are empty, so a failed call leaves
-    /// no claim about their caches. A row whose pass kept no token, more than
+    /// no claim about their caches; one refused for a slot's memory puts them
+    /// back, as [`Slot::step_slots`] does. A row whose pass kept no token, more than
     /// the engine's rows, or other than one more than its draft's accepted
     /// ids, or a sampled row whose sampler did not come back, is the engine's
     /// error.
-    pub(crate) fn advance_slots(&mut self, rows: &mut [SlotPass<'_>]) -> Result<(), EngineError> {
+    pub(crate) fn advance_slots(&mut self, rows: &mut [SlotPass<'_>]) -> Result<(), CallError> {
         let held: Vec<Held> = rows
             .iter()
             .map(|r| std::mem::take(self.held_mut(r.slot)))
@@ -1623,14 +1894,20 @@ impl Slot {
         for r in rows.iter_mut() {
             r.out.clear();
         }
-        self.engine.advance_slots(rows)?;
+        let ran: Vec<usize> = rows.iter().map(|r| r.slot).collect();
+        let window = self.engine.advance_rows();
+        if let Err(e) = self.call(&ran, window, true, |engine| engine.advance_slots(rows)) {
+            self.unran(&ran, held, &e);
+            return Err(e);
+        }
         let rows_n = self.engine.advance_rows();
         for r in rows.iter() {
             if r.draw.as_ref().is_some_and(|d| d.sampler.is_none()) {
                 return Err(EngineError(format!(
                     "slot {}: a sampled pass kept the request's sampler",
                     r.slot
-                )));
+                ))
+                .into());
             }
             if r.out.is_empty()
                 || r.out.len() > rows_n
@@ -1644,7 +1921,8 @@ impl Slot {
                     r.out.len(),
                     r.drafted.accepted,
                     r.drafted.proposed
-                )));
+                ))
+                .into());
             }
         }
         for (r, h) in rows.iter().zip(held) {
@@ -1724,14 +2002,8 @@ impl Slot {
         } else {
             2 * k < self.held.len()
         };
-        if self.cache.enabled()
-            && !self.held.is_empty()
-            && (picked.is_some() || lent.is_some() || (saves_cut && !continues))
-            && !sealed
-                .as_ref()
-                .is_some_and(|s| self.cache.contains(s, &self.held))
-        {
-            self.save_held(away.as_ref(), told)?;
+        if picked.is_some() || lent.is_some() || (saves_cut && !continues) {
+            self.save_replaced(away.as_ref(), sealed.as_ref(), told)?;
         }
         // Any prior state on this slot has now been saved under its old owner;
         // from here the slot belongs to the incoming request.
@@ -1828,7 +2100,7 @@ impl Slot {
     fn share(&mut self, from: usize, n: usize) -> Result<Option<(SharedPrefix, f64)>, EngineError> {
         self.held = Held::default();
         let t = Instant::now();
-        match self.rows()?.share_prefix(from, n) {
+        match self.put_state(n, Some(from), |engine| engine.share_prefix(from, n)) {
             Ok(shared) => {
                 if shared.positions == 0 || shared.positions > n {
                     return Err(EngineError(format!(
@@ -1888,6 +2160,24 @@ impl Slot {
             away.map_or_else(|| self.engine.keepable(n), |s| s.keepable(n))
         });
         (common, ask, kept)
+    }
+
+    /// The selected slot's state into the prompt cache ahead of what replaces
+    /// it on the slot ([`Slot::save_held`]): nothing for a cache that is off, a
+    /// slot that holds nothing, or a state its seal put there (`sealed`).
+    fn save_replaced(
+        &mut self,
+        away: Option<&Arc<dyn Saved>>,
+        sealed: Option<&Weak<dyn Saved>>,
+        told: bool,
+    ) -> Result<(), EngineError> {
+        if !self.cache.enabled()
+            || self.held.is_empty()
+            || sealed.is_some_and(|s| self.cache.contains(s, &self.held))
+        {
+            return Ok(());
+        }
+        self.save_held(away, told)
     }
 
     /// The slot's state into the prompt cache, unless a cached state already
@@ -2293,6 +2583,7 @@ impl Slot {
             Ok(_)
             | Err(
                 StateError::Format(_)
+                | StateError::Full(_)
                 | StateError::Io(_)
                 | StateError::Unsupported(_)
                 | StateError::NoRoom { .. },
@@ -2396,9 +2687,9 @@ impl Slot {
     /// then holding them; returns what went back: the state's positions and
     /// bytes, the positions the engine put back, the wall time of the resume
     /// and what the request path waited for the state's copy to land first.
-    /// A state the engine refuses leaves the cache, the engine is reset and
-    /// the slot holds nothing (`None`); an engine failure is the request's
-    /// error.
+    /// After a state the engine refuses ([`Slot::refuse_state`]) the engine is
+    /// reset and the slot holds nothing (`None`); an engine failure is the
+    /// request's error.
     fn load(&mut self, taken: Taken, n: usize) -> Result<Option<Loaded>, EngineError> {
         let Taken {
             mut held,
@@ -2415,7 +2706,7 @@ impl Slot {
             },
             None => 0.0,
         };
-        match self.rows()?.resume_prefix(&state, n) {
+        match self.put_state(n, None, |engine| engine.resume_prefix(&state, n)) {
             Ok(resumed) => {
                 let positions = held.ids.len();
                 if resumed > positions {
@@ -2445,13 +2736,13 @@ impl Slot {
         }
     }
 
-    /// A cached state `state` the engine refused to take back, for `why`:
-    /// an unnamed state leaves the cache, noted. A named cache (`pinned`: its
-    /// id and name) is the user's, so it leaves only for a refusal that is
-    /// final for it ([`refusal_is_final`]), and both ways it is named in the
-    /// note and in the request's timings ([`Timings::cache_refused`]), the
-    /// request running from a full prefill: a transient refusal never costs
-    /// the user a cache. `what` is what the note calls the state.
+    /// A cached state `state` the engine refused to take back, for `why`: it
+    /// leaves the cache only for a refusal that is final for it
+    /// ([`refusal_is_final`]), so that a transient one never costs a
+    /// conversation its state. Either way it is noted and this request runs
+    /// from a full prefill, not asking for it again. A named cache (`pinned`:
+    /// its id and name) is named in the note and in the request's timings
+    /// ([`Timings::cache_refused`]). `what` is what the note calls the state.
     fn refuse_state(
         &mut self,
         state: &Arc<dyn Saved>,
@@ -2460,16 +2751,18 @@ impl Slot {
         why: &StateError,
         what: &str,
     ) {
-        let Some((id, name)) = pinned else {
+        let gone = refusal_is_final(why);
+        if gone {
             self.cache.remove(state);
+        }
+        let Some((id, name)) = pinned else {
             self.engine.note(&CacheNote::Skip {
                 positions,
                 why: format!("the engine refused to take {what} back: {why}"),
             });
             return;
         };
-        let (word, tag) = if refusal_is_final(why) {
-            self.cache.remove(state);
+        let (word, tag) = if gone {
             ("refused it for good: it is dropped", NAMED_DROPPED)
         } else {
             ("could not take it back now: it stays cached", NAMED_KEPT)
@@ -2505,9 +2798,9 @@ impl Slot {
     }
 
     /// The slot's own handed-back `state` into the engine; true once it is
-    /// there. A state the engine refuses leaves the cache (where the rule
-    /// saved it just now), the engine is reset and the slot holds nothing
-    /// (false); an engine failure is the request's error.
+    /// there. After a state the engine refuses ([`Slot::refuse_state`]) the
+    /// engine is reset and the slot holds nothing (false); an engine failure is
+    /// the request's error.
     fn put_back(&mut self, state: &Arc<dyn Saved>) -> Result<bool, EngineError> {
         let held = std::mem::take(&mut self.held);
         match self.engine.resume(state) {
@@ -2564,20 +2857,29 @@ impl Slot {
         }
     }
 
+    /// [`Slot::call_failed`] of a call on the selected slot alone. The slot's
+    /// ids stay gone, whichever it is: part of the call may have run.
+    pub(crate) fn failed(&mut self, e: EngineError) -> CallError {
+        self.call_failed(e, &[self.cur])
+    }
+
     /// [`Engine::prefill_marked`] of the prompt's positions
     /// `at..at + ids.len()` ([`call_parts`] of them: `media` the prompt's
-    /// feeds, `marks` the prompt call's) that books what it fed.
+    /// feeds, `marks` the prompt call's) that books what it fed. `end` is
+    /// where the prompt ends, in this call or past it.
     fn prefill_range(
         &mut self,
         ids: &[u32],
-        at: usize,
+        (at, end): (usize, usize),
         media: &[MediaFeed],
         marks: &[usize],
-    ) -> Result<(), EngineError> {
+    ) -> Result<(), CallError> {
         let (feeds, inside) = call_parts(at, at + ids.len(), media, marks)?;
         let held = std::mem::take(&mut self.held);
         let t = (!feeds.is_empty()).then(Instant::now);
-        self.engine.prefill_marked(ids, &feeds, &inside)?;
+        self.call(&[self.cur], end - at, false, |engine| {
+            engine.prefill_marked(ids, &feeds, &inside)
+        })?;
         self.media_ms += t.map_or(0.0, ms_since);
         self.held = held;
         self.book(ids, at, &feeds);
@@ -2636,10 +2938,12 @@ impl Slot {
     pub(crate) fn next(
         &mut self,
         last: u32,
-        logits: Option<&mut [f32]>,
-    ) -> Result<u32, EngineError> {
+        mut logits: Option<&mut [f32]>,
+    ) -> Result<u32, CallError> {
         let held = std::mem::take(&mut self.held);
-        let g = self.engine.next(last, logits)?;
+        let g = self.call(&[self.cur], 1, false, |engine| {
+            engine.next(last, logits.as_deref_mut())
+        })?;
         self.held = held;
         self.held.push(last);
         Ok(g)
@@ -2657,9 +2961,11 @@ impl Slot {
     /// the call before fed it ahead, and the answer when the engine launched
     /// its step. What the slot holds is then what the engine holds, whatever
     /// the next call is.
-    pub(crate) fn next_ahead(&mut self, last: u32, ahead: bool) -> Result<u32, EngineError> {
+    pub(crate) fn next_ahead(&mut self, last: u32, ahead: bool) -> Result<u32, CallError> {
         let held = std::mem::take(&mut self.held);
-        let r = self.engine.next_ahead(last, ahead);
+        let r = self.call(&[self.cur], 1, false, |engine| {
+            engine.next_ahead(last, ahead)
+        });
         self.held = held;
         let (g, a) = r?;
         if !a.took {
@@ -2675,10 +2981,12 @@ impl Slot {
     pub(crate) fn next_after(
         &mut self,
         ids: &[u32],
-        logits: Option<&mut [f32]>,
-    ) -> Result<u32, EngineError> {
+        mut logits: Option<&mut [f32]>,
+    ) -> Result<u32, CallError> {
         let held = std::mem::take(&mut self.held);
-        let g = self.engine.next_after(ids, logits)?;
+        let g = self.call(&[self.cur], ids.len(), false, |engine| {
+            engine.next_after(ids, logits.as_deref_mut())
+        })?;
         self.held = held;
         self.held.ids.extend_from_slice(ids);
         Ok(g)
@@ -2692,13 +3000,15 @@ impl Slot {
     fn close_call(
         &mut self,
         (ids, at, media, marks): Call<'_>,
-        logits: Option<&mut [f32]>,
-    ) -> Result<u32, EngineError> {
+        mut logits: Option<&mut [f32]>,
+    ) -> Result<u32, CallError> {
         let run = ids.len().checked_sub(1).expect("the prompt's last id");
         let (feeds, inside) = call_parts(at, at + run, media, marks)?;
         let held = std::mem::take(&mut self.held);
         let t = (!feeds.is_empty()).then(Instant::now);
-        let g = self.engine.prefill_next(ids, &feeds, &inside, logits)?;
+        let g = self.call(&[self.cur], ids.len(), false, |engine| {
+            engine.prefill_next(ids, &feeds, &inside, logits.as_deref_mut())
+        })?;
         self.media_ms += t.map_or(0.0, ms_since);
         self.held = held;
         self.book(ids, at, &feeds);
@@ -2709,14 +3019,13 @@ impl Slot {
     /// last. `out` is cleared first. A pass that kept no token, more than the
     /// engine's rows, or other than one more than its draft's accepted ids is
     /// the engine's error.
-    pub(crate) fn advance(
-        &mut self,
-        last: u32,
-        out: &mut Vec<u32>,
-    ) -> Result<Drafted, EngineError> {
+    pub(crate) fn advance(&mut self, last: u32, out: &mut Vec<u32>) -> Result<Drafted, CallError> {
         let held = std::mem::take(&mut self.held);
         out.clear();
-        let d = self.engine.advance(last, out)?;
+        let window = self.engine.advance_rows();
+        let d = self.call(&[self.cur], window, true, |engine| {
+            engine.advance(last, out)
+        })?;
         self.check_pass(out, d)?;
         self.held = held;
         self.held.push(last);
@@ -2737,14 +3046,22 @@ impl Slot {
         sampler: Sampler,
         best: Option<usize>,
         out: &mut Vec<u32>,
-    ) -> (Result<Drafted, EngineError>, Sampler) {
+    ) -> (Result<Drafted, CallError>, Sampler) {
         let held = std::mem::take(&mut self.held);
         out.clear();
         lent.clear();
         lent.extend_from_slice(history);
-        let (d, back, sampler) =
-            self.engine
-                .advance_sampled(last, std::mem::take(lent), sampler, best, out);
+        // Out of the slot for a call alone: each hands both back.
+        let (mut back, mut held_sampler) = (std::mem::take(lent), Some(sampler));
+        let window = self.engine.advance_rows();
+        let d = self.call(&[self.cur], window, true, |engine| {
+            let sampler = held_sampler.take().expect("the call before handed it back");
+            let (d, history, sampler) =
+                engine.advance_sampled(last, std::mem::take(&mut back), sampler, best, out);
+            (back, held_sampler) = (history, Some(sampler));
+            d
+        });
+        let sampler = held_sampler.expect("the call handed it back");
         let d = d.and_then(|d| {
             self.check_pass(out, d)?;
             if back != history {
@@ -2752,7 +3069,8 @@ impl Slot {
                     "a sampled pass was lent a history of {} ids and handed back another of {}",
                     history.len(),
                     back.len()
-                )));
+                ))
+                .into());
             }
             Ok(d)
         });
@@ -2949,7 +3267,7 @@ impl Slot {
             .map_err(StateError::Engine)?
             .read_saved(state, stored.len())?;
         self.held = Held::default();
-        match self.rows().map_err(StateError::Engine)?.resume(&saved) {
+        match self.put_state(stored.len(), None, |engine| engine.resume(&saved)) {
             Ok(()) => {}
             Err(e @ StateError::Engine(_)) => return Err(e),
             Err(e) => {
@@ -4284,7 +4602,7 @@ impl Gen {
         let Marks { marks, cuts } = slot.marked_cuts(&ids, media, kept.cache_n, to)?;
         let mut first = kept.cache_n;
         for &u in &cuts {
-            slot.prefill_range(&ids[first..u], first, media, &marks)?;
+            slot.prefill_range(&ids[first..u], (first, ids.len()), media, &marks)?;
             first = u;
         }
         slot.note_split(kept.cache_n, to, cuts);
@@ -4406,7 +4724,7 @@ impl Gen {
             // length of the one before says nothing of what it holds, however
             // the request ends from here.
             slot.prompts[slot.cur] = 0;
-            slot.prefill_range(&p.ids[from..to], from, &p.media, &p.marks)?;
+            slot.prefill_range(&p.ids[from..to], (from, p.ids.len()), &p.media, &p.marks)?;
             self.tim.prompt_ms += ms_since(t);
             self.tim.prompt_n = to.min(self.n) - p.kept.cache_n;
             self.tim.n_past = to;
@@ -4781,7 +5099,7 @@ impl Gen {
         &mut self,
         slot: &mut Slot,
         quantum: Option<NonZeroUsize>,
-    ) -> Result<(), EngineError> {
+    ) -> Result<(), CallError> {
         let span = self.span.as_mut().expect("a run being fed");
         let end = quantum.map_or(span.feed.len(), |q| {
             let at = slot.held.len();
@@ -4797,7 +5115,9 @@ impl Gen {
             };
             Some(slot.next_after(ids, logits)?)
         } else {
-            slot.prefill_range(ids, slot.held.len(), &[], &[])?;
+            let at = slot.held.len();
+            let rest = span.feed.len() - span.fed;
+            slot.prefill_range(ids, (at, at + rest), &[], &[])?;
             None
         };
         span.fed = end;
@@ -4848,6 +5168,15 @@ impl Gen {
         self.taken = 1;
     }
 
+    /// The row of a round that ran nothing ([`CallError::Full`]) comes back
+    /// as it was before [`Gen::pass_row`]: the pick it held is the request's
+    /// again, and the next round lends it anew.
+    pub(crate) fn not_passed(&mut self) {
+        if std::mem::take(&mut self.lending) {
+            self.take_back();
+        }
+    }
+
     /// The request's pick lent to a pass ([`Gen::lend`]), its count of rows
     /// answered from zero.
     fn lend_out(&mut self) {
@@ -4876,11 +5205,7 @@ impl Gen {
     /// then the generated ids. Its tokens are then in hand as an
     /// [`Engine::advance`] pass's, the loop adding each to the generated ids
     /// as it takes it.
-    pub(crate) fn advance_sampled(
-        &mut self,
-        slot: &mut Slot,
-        last: u32,
-    ) -> Result<(), EngineError> {
+    pub(crate) fn advance_sampled(&mut self, slot: &mut Slot, last: u32) -> Result<(), CallError> {
         let draw = self
             .draw
             .take()
@@ -5134,7 +5459,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bloomery-slot-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("the folder");
         let mut slot = Slot::with_slots(Box::new(MockEngine::new(64)), 1);
-        slot.prefill_range(&[1, 2, 3, 4], 0, &[], &[])
+        slot.prefill_range(&[1, 2, 3, 4], (0, 4), &[], &[])
             .expect("a prompt");
         let path = dir.join("kv.bin");
         let refuse = |_: &Path| Err(os::OsError::Io(io::Error::from(io::ErrorKind::Unsupported)));
@@ -5860,16 +6185,15 @@ mod cache_tests {
             .collect()
     }
 
-    /// A named cache is the user's: an engine that refuses to take it back
-    /// only for now (no room, a failed read) leaves it cached and says so by
-    /// name in the note and in the request's timings, the request running from
-    /// a full prefill; a refusal that is final for that state (its identity,
-    /// layout or bytes: [`StateError::Format`]) drops it, loudly, by name. An
-    /// unnamed state leaves on any refusal as before, and says nothing in the
-    /// timings. Mutants: a pinned state removed on any refusal; a final
+    /// An engine that refuses to take a cached state back only for now (no
+    /// room, a failed read) leaves it cached, the request running from a full
+    /// prefill; a refusal that is final for that state (its identity, layout or bytes: [`StateError::Format`]) drops
+    /// it. A named cache is the user's: both are said by its name in the note
+    /// and in the request's timings, an unnamed state's in the note alone.
+    /// Mutants: a state, pinned or not, removed on any refusal; a final
     /// refusal that keeps it; the timings not saying; the note not naming it.
     #[test]
-    fn a_named_cache_leaves_only_on_a_refusal_that_is_final() {
+    fn a_cached_state_leaves_only_on_a_refusal_that_is_final() {
         type Kind = fn() -> StateError;
         let no_room: Kind = || StateError::NoRoom {
             need: 8,
@@ -5879,6 +6203,7 @@ mod cache_tests {
         let io: Kind = || StateError::Io(std::io::Error::other("probe: read failed"));
         let unsupported: Kind = || StateError::Unsupported("a restore");
         let format: Kind = || StateError::Format("probe: another model's state".to_owned());
+        let full: Kind = || StateError::Full("probe: no page for its rows".to_owned());
         let named_ids = enc("<｜User｜>the cat sat on the mat and the ");
         let mut ask = named_ids.clone();
         ask.extend(enc("<｜User｜>and then the "));
@@ -5887,6 +6212,7 @@ mod cache_tests {
 
         for (kind, what, stays) in [
             (no_room, "no room", true),
+            (full, "no device memory", true),
             (io, "a failed read", true),
             (unsupported, "an engine that takes none back", true),
             (format, "a state that is not its own", false),
@@ -5920,10 +6246,9 @@ mod cache_tests {
                 if !pinned {
                     assert_eq!(o.timings.cache_refused, None, "{case}");
                     assert!(held.is_empty(), "{case}");
-                    assert!(
-                        !slot.cache.covers(&Held::from(named_ids.clone())),
-                        "{case}: the unnamed state is still cached"
-                    );
+                    let cached = slot.cache_states().2;
+                    let cached = cached.iter().any(|e| e.tokens == named_ids.len());
+                    assert_eq!(cached, stays, "{case}: the unnamed state is cached");
                     assert!(
                         !refused[0].contains("named cache"),
                         "{case}: {}",
@@ -6121,10 +6446,9 @@ mod cache_tests {
 
     /// The state a slot handed back to the engine is a named cache's too
     /// when the slot's parked state was made one: the same rule as for a
-    /// state taken from the cache (a refusal that may pass keeps the named
-    /// cache, a final one drops it, both by name), and an unnamed parked
-    /// state leaves on any refusal. Mutant: the parked state's refusal not
-    /// looking for its name.
+    /// state taken from the cache (a refusal that may pass keeps it, a final
+    /// one drops it, a named one by name). Mutant: the parked state's refusal
+    /// not looking for its name.
     #[test]
     fn a_parked_state_refused_follows_the_rule_of_the_cache_that_holds_it() {
         type Kind = fn() -> StateError;
@@ -6158,7 +6482,7 @@ mod cache_tests {
                 assert!(!slot.put_back(&state).expect("a refusal is not fatal"));
                 let case = format!("pinned {pinned}, stays {stays}");
                 let kept = !slot.cache_states().2.is_empty();
-                assert_eq!(kept, pinned && stays, "{case}");
+                assert_eq!(kept, stays, "{case}");
                 let notes = log.lock().expect("log").notes.clone();
                 let said: Vec<&String> = notes
                     .iter()
@@ -7369,7 +7693,10 @@ mod slot_tests {
         let e = mute
             .step_slots(&mut rows())
             .expect_err("a row left unanswered");
-        assert!(e.0.contains("answered slot 0 with id 4294967295"), "{e}");
+        assert!(
+            e.to_string().contains("answered slot 0 with id 4294967295"),
+            "{e}"
+        );
     }
 }
 

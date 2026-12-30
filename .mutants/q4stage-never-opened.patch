@@ -3,12 +3,12 @@
 # site: crates/gpu/src/arch/qwen3moe/body38.rs: a prompt call takes no pages for the copy, so every host row is read in place
 --- a/crates/gpu/src/arch/qwen3moe/body38.rs
 +++ b/crates/gpu/src/arch/qwen3moe/body38.rs
-@@ -5845,7 +5845,7 @@
-         let (gpu, _, body) = self.body_parts(WHAT_B)?;
-         body.prompt_calls += 1;
+@@ -5885,7 +5885,7 @@
+             body.host_pages_back()?;
+         }
          if path == Prompt38::Gemm {
 -            body.open_kv_stage(start, n, others)?;
 +            let _ = others;
          }
-         body.fit_stores(start, n)?;
-         body.note_host_rows(end);
+         self.grow(n)
+     }

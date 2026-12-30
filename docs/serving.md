@@ -211,6 +211,62 @@ A placed load's plan counts every slot, so `--parallel 2` puts fewer experts on 
 has one plan's counts). A load that holds every expert on the card plans the same experts at any slot count, and a slot
 count it cannot hold is refused by the plan.
 
+**A slot the card has no memory for (Qwen3.8 and Qwen4).** A slot's caches take card pages of 2 MiB as its sequence
+grows. A load with every expert on the card has no expert to give up for one more page. Its K/V planes go on in host
+memory (`BLOOMERY_KV_HOST=spill`), but the pooled keys of the selecting layers stay on the card. Where all the slots
+grown to their context would ask for more pooled keys than the card has free after the load, the start prints a `setup
+warning: the pooled keys of N slots ...` with the bytes asked, the bytes free and the shortfall.
+
+When such a page cannot be had, only the request that needed it ends. Before a step, a drafted pass or a prompt call
+runs, the server backs the pages of every slot in it. If one slot's cannot be backed, nothing of the call has run, and
+the server looks for the memory before it ends a request, in this order:
+
+1. Passes of several slots captured on their first use go back to the card. Until a slot is next emptied, a round whose
+   pass the load did not capture runs without a capture: the same kernels and the same tokens, each launched by the host
+   (about 5.5 ms more host work a round on Qwen4-35B, 1,381 launches at 4 µs [derived]). A round's first capture that
+   finds no card memory is handled the same way. The log says so once.
+2. Slots no request runs on give their pages back, as many as the call needs and the one used longest ago first, also
+   with `--kv-giveback off`. A call that all of them together do not cover empties none, so a request that can never fit
+   costs no other conversation its place; a prompt is counted to its end, also when it runs in parts. What the server
+   cannot count, it counts as nothing given: a page that a running slot shares, and every page when the host has no
+   memory left either. A slot that an action holds (a save, a restore, a fork) is left alone. The call is then made again.
+   A prompt made again from an empty slot first takes the K/V pages its refused try had put in host memory back to the
+   card, while no other slot has K/V in host memory; a slot that holds rows keeps them where they are. The call leaves the
+   plan's margin and the room of every slot's pooled keys free, so where the idle slots gave less than that, the prompt's
+   K/V planes go to host memory and it reads them there, which is slow for a long one: the slot's `kv room` line then has
+   `kv_stage=no-room`.
+3. A drafted pass goes on one token at a time, if the card has a page for one row and not for the draft's window (the
+   MTP and the lookup draft; a DFlash 2 draft has no such pass). The log names the slot and the reason. The lookup draft
+   is back with the conversation's next request, the MTP draft where section 4 says it joins again.
+
+A slot emptied this way first moves its conversation to the prompt cache, as when another request takes the slot, and the
+log has a `cache room slot=N positions=P bytes=B to=M` line. Every stream waits while the state is copied, and an action on
+that slot is refused as busy. With the prompt cache off (`--cache-ram 0`), or for a state larger than the cache, the
+conversation is lost: its next request evaluates its whole prompt again.
+
+Only when none of these helps does that slot's request end. The slot is emptied and its pages past the K/V floor go back
+to the card. The round then runs for the other slots, which lose no token.
+
+- A request that has sent nothing yet gets a 503 `unavailable_error` with `Retry-After`. The message starts with `slot N
+  is out of memory for its cache:` and names the bytes the card lacked.
+- A stream that is open gets the tokens it has, then the route's error event with the same type and message
+  (`response.failed` on `/v1/responses`), and closes.
+- The server's log has one line: `request <id>: slot N has no memory to grow and is emptied, the other slots go on:
+  <why>`.
+- A kept state whose rows the card has no page for does not end the server either. A prompt-cache state or another slot's
+  prefix is not taken: the slot is emptied and the request evaluates its whole prompt, which asks for its own pages as
+  above. The state stays in the cache for a later request, named or not, and `timings.cache_refused` says so for a named
+  one; only a refusal for another reason takes a state out of the cache. A parked slot in the middle of its answer and a
+  slot restore get the 503, and a `POST /cache/fork` a 503 `cache_unavailable`. Idle slots give their pages for it first
+  here too, by the same count. On DeepSeek V4.1 a prompt-cache state and a slot restore are refused the same way, without
+  the idle slots' pages.
+
+`Retry-After` is 1 s, the shortest wait and not an estimate. The retry has its memory once another request has ended:
+that slot is then idle, and gives its pages as above. A request that asks for more than the card has with every other
+slot empty is refused each time; it needs a smaller `--ctx-size`, a smaller `--parallel` or a shorter prompt. A page
+refused once a call has begun, or any other failure of the card, still ends the server (section 8.3). On the other seats
+so does every page refused to a step, a pass or a prompt call.
+
 **A new request's prompt.** On most seats a new prompt runs in one call between rounds, while the other streams wait
 for all of it. On the seats below, a long prompt that starts while another slot is generating or reading a long prompt
 runs in parts instead: a part, one round of the other streams, the next part. A round runs one part, however many long
@@ -317,8 +373,8 @@ positions, which the step arena no longer holds, and running the target's rows a
 request is to save. A chat turn that continues the sequence after memory is back therefore goes on with plain steps; its next
 position-0 request drafts again. A save of the state of a skipped slot is the one other ask of the draft's store beyond the
 rows it holds: it backs the pages for the rows of its position through the same door and cap, and a refusal is the request's
-(below). The target's own pages are not covered: a growth of the target's store and the target's side of a state still end
-the server with `cuMemCreate: out of memory`. A state save, restore, slot-file load or shared prefix that needs the
+(below). The target's own pages are another matter: a slot the card has them for one row and not for the draft's window goes
+on without its draft, one it has none for may lose its request, and a state whose target rows have none is not taken back (section 3). A state save, restore, slot-file load or shared prefix that needs the
 draft's pages the card cannot give is refused by name as the request's, not the engine's: the end-of-request snapshot is
 not kept (the engine notes it), and a resume or a share that cannot take the draft's rows fails as any state the
 engine refuses (the cache it names is dropped, the slot is reset), the server going on. The `setup` line adds a `setup warning`
@@ -1006,7 +1062,7 @@ The errors of the two routes, with the work they cost the engine:
 | `cache_system_unsupported` | 400 | the Messages route's `system` beside `cache`: the cache holds its system prompt, so fork it with the system message among the messages and leave `system` out | 0 |
 | `cache_fork_cancelled` | 499 | the client of a fork left while its prompt ran as calls; the slot is reset and nothing was kept (no one reads the answer) | the calls that ran |
 | `cache_lost` | 410 | the engine will never take the cache back; it is dropped | 0 |
-| `cache_unavailable` | 503 | the engine could not take the cache back now; it is kept (`Retry-After`). A fork's snapshot that holds other positions than the fork does is refused with it, without `Retry-After`, nothing kept | 0; for the snapshot, the fork's rows, then the slot is erased |
+| `cache_unavailable` | 503 | the engine could not take the cache back now; it is kept (`Retry-After`). A fork's snapshot that holds other positions than the fork does is refused with it, without `Retry-After`, nothing kept. So is a fork whose slot the card has no memory for (section 3) | 0; for the snapshot, the fork's rows, then the slot is erased; for the slot, the rows that ran before it, then the slot is erased |
 | `cache_slot_empty` / `cache_slot_unavailable` | 409 | a fork from a slot that holds no prompt; whose engine keeps none of its prompt; or whose positions past what the engine keeps of it hold an image (the message names both counts and the image's positions) | 0; when the reuse fell below the cut with an image past it, the slot is erased |
 | `cache_unsupported_route` | 400 | the `cache` field sent to a route that has no named-cache path | 0 |
 
@@ -1719,7 +1775,8 @@ runs the built-in rule with no timing and no store.
 the cause; a second signal ends it at once. While `bloomery-serve` is still fetching or loading its model, the signal
 ends the start at once, with exit 0 as well. `POST /shutdown` does the same as the signal over HTTP once the server is
 ready, accepted only from a loopback peer. Use it under WSL2, where signalling a GPU process has locked the host up.
-An engine error ends the process with exit code 70 after the request gets a 500.
+An engine error ends the process with exit code 70 after the request gets a 500. A slot whose cache the card has no
+memory for is not one on Qwen3.8 and Qwen4: its request ends with a 503 and the server goes on (section 3).
 
 ### 8.4 Starting under a broker
 

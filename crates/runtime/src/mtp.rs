@@ -49,7 +49,9 @@
 //! (a prompt call: for each unit's rows once the target's rows of that unit
 //! are backed, so the draft never takes memory ahead of the target for the
 //! same unit); a store with no room for them skips the draft the same way
-//! ([`STORE_NO_ROOM`]), and the call is the target's alone.
+//! ([`STORE_NO_ROOM`]), and the call is the target's alone. So does a caller
+//! whose target has room for its next row and not for a window's
+//! ([`MtpDraft::sit_out`], [`WINDOW_NO_ROOM`]).
 //!
 //! Every decision of those calls — which rows wait, which walks a call runs
 //! and in which mode, the join checks, the refusals, what a park keeps — is
@@ -85,7 +87,8 @@ pub use draft::{MtpDraft, WindowDraft};
 pub use host::{Host, HostSink, Unit};
 pub use points::PointRows;
 pub use policy::{
-    Backed, Call, Chain, Exec, Fail, Policy, Refresh, Refused, SKIPS, STORE_NO_ROOM, Shape, Walk,
+    Backed, Call, Chain, Exec, Fail, Policy, Refresh, Refused, SKIPS, STORE_NO_ROOM, Shape,
+    WINDOW_NO_ROOM, Walk,
 };
 
 /// The window's name in its refusals.

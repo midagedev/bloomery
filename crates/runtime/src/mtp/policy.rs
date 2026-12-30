@@ -41,15 +41,22 @@ pub const STORE_NO_ROOM: &str = "the draft's store could not be given memory for
                                  the call writes: the draft proposes nothing until a request \
                                  starts from position 0";
 
+/// A window the target's own cache has no room for: the card had memory for the
+/// target's next row and not for the window's, so the draft proposes nothing
+/// from there on and every pass writes one row ([`Policy::sit_out`]).
+pub const WINDOW_NO_ROOM: &str = "the target's cache could be given memory for its next row and \
+                                  not for a draft's window of them";
+
 /// Every reason the window skips for, in the order a parked draft's byte form
 /// codes them (`ParkedBytes::put`, in `bloomery_app`). Append only: a saved
 /// file names each by its place here.
-pub const SKIPS: [&str; 5] = [
+pub const SKIPS: [&str; 6] = [
     NOTHING_WAITS,
     ENDS_ELSEWHERE,
     STORE_BEHIND,
     PROMPT_ARENA,
     STORE_NO_ROOM,
+    WINDOW_NO_ROOM,
 ];
 
 /// A call the window refuses, by name: the text the session reports.
@@ -286,6 +293,18 @@ impl<A: Copy + Eq + fmt::Debug> Policy<A> {
                 self.cause = Some(why);
                 Ok(false)
             }
+        }
+    }
+
+    /// The draft proposes nothing from the target's position `here` on, for
+    /// [`WINDOW_NO_ROOM`]: the caller could back one row of the target's cache
+    /// there and not a window's. The rows waiting for a walk are let go, as at
+    /// any skip; the store's rows stay, so a cut the body kept the draft's side
+    /// at rejoins ([`Policy::rejoin`]). Nothing while the draft skips already:
+    /// the reason that stands stays.
+    pub fn sit_out(&mut self, here: u32) {
+        if self.skip.is_none() {
+            self.skip_from(here, WINDOW_NO_ROOM);
         }
     }
 
@@ -1530,6 +1549,46 @@ mod tests {
                 .is_none()
         );
         assert_eq!(rig.p.park().skip, rig.p.skip);
+
+        rig.c.pos = 0;
+        rig.prompt(&IDS, 4, Ar::Ubatch).unwrap();
+        assert!(!rig.p.skipping());
+    }
+
+    /// A draft made to sit out in mid-request does nothing for the calls after
+    /// it and names why once, at the position it was asked at; a second ask
+    /// leaves the reason that stands; a prompt call from position 0 starts it
+    /// over. Mutants: the ask doing nothing (a step walks the waiting refresh),
+    /// and the second ask naming its own reason over the first.
+    #[test]
+    fn a_draft_told_to_sit_out_does_nothing_until_a_prompt_from_position_0() {
+        let mut rig = after_prompt(64);
+        rig.begin().unwrap();
+        rig.c.take();
+        let at = rig.c.pos;
+        rig.p.sit_out(at);
+        assert!(rig.p.skipping());
+        rig.plain_step().unwrap();
+        rig.plain_step().unwrap();
+        assert!(rig.c.take().is_empty());
+        assert!(
+            rig.p
+                .chain(rig.c.pos, rig.c.ctx, rig.last, 3)
+                .unwrap()
+                .is_none()
+        );
+        let got = rig.p.take_joined().unwrap();
+        assert_eq!(
+            (got.start, got.caught_up, got.skipped),
+            (at, 0, Some(WINDOW_NO_ROOM))
+        );
+        assert_eq!(rig.p.take_skip_cause(), None);
+        assert_eq!(rig.p.park().skip, Some(WINDOW_NO_ROOM));
+
+        rig.p.skip = Some(STORE_NO_ROOM);
+        rig.p.sit_out(at + 2);
+        assert_eq!(rig.p.skip, Some(STORE_NO_ROOM));
+        assert!(rig.p.take_joined().is_none());
 
         rig.c.pos = 0;
         rig.prompt(&IDS, 4, Ar::Ubatch).unwrap();

@@ -39,7 +39,14 @@
 //!
 //! Any `EngineError` is fatal to the server: the request that met it gets a 500,
 //! `/health` answers 503, and [`crate::Server::run`] returns the error so the
-//! process exits instead of serving an engine in an unknown state.
+//! process exits instead of serving an engine in an unknown state. The one
+//! exception is the error of a call the engine names a slot for
+//! ([`Engine::refused_growth`]): it had no memory for that slot's next rows
+//! and ran nothing of any other slot. A call it ran nothing of at all is made
+//! again once as many idle slots as it needs gave their memory up for it
+//! ([`Engine::idle_covers`], [`Engine::yield_room`]); where all of them together
+//! do not cover it, or part of that slot's rows ran, only that slot's request
+//! ends.
 //!
 //! Slot persistence (`POST /slots/{id}?action=save|restore|erase`): the server owns
 //! the file, its header and the slot's ids, and hands the engine the stream
@@ -107,6 +114,10 @@ pub enum StateError {
     /// version, a count or an id is out of what they accept.
     #[error("{0}")]
     Format(String),
+    /// The device has no memory now for the positions of the state that is put
+    /// back: the state is one this engine takes, and a later try may pass.
+    #[error("{0}")]
+    Full(String),
     /// Reading or writing the file failed (a short file reads as `UnexpectedEof`).
     #[error("{0}")]
     Io(#[from] io::Error),
@@ -488,6 +499,57 @@ pub trait Engine: Send {
                 "slot {slot}: this engine serves slot 0 alone"
             )))
         }
+    }
+    /// The slot whose growth the call that just failed was refused for: the
+    /// device had no memory for the positions that slot's next rows need, and
+    /// no other slot's sequence moved. The server asks once after a failed
+    /// `prefill*`, `next*`, `advance*`, [`Engine::step_slots`] or
+    /// [`Engine::advance_slots`], and the answer is taken with it. A call of
+    /// which nothing ran ([`RefusedGrowth::unrun`]) the server makes again
+    /// after the idle slots that cover it gave their memory up
+    /// ([`Engine::idle_covers`], [`Engine::yield_room`]), and a
+    /// drafted pass after the engine said it goes on without its draft
+    /// ([`Engine::plain_passes`]). With neither the failure is that request's:
+    /// the server resets the slot, which gives its memory back, ends the
+    /// request, and sends the call's other rows again. `None`, the default, is
+    /// an engine's failure, fatal.
+    fn refused_growth(&mut self) -> Option<RefusedGrowth> {
+        None
+    }
+    /// The selected slot's next [`Engine::reset`] gives the device back all the
+    /// memory its sequence holds past what the engine reserved for the slot,
+    /// whatever the engine keeps for the next sequence otherwise. Returns those
+    /// bytes, a page another slot shares counted (it is free once the last of
+    /// them gave it back); with 0 the slot has nothing to give, and the server
+    /// leaves its sequence as it is. Asked of a slot no request runs on, before
+    /// the server saves its sequence and resets it for a slot that had no
+    /// memory to grow ([`Engine::refused_growth`]). The default, for an engine
+    /// that names no refused growth, is 0.
+    fn yield_room(&mut self) -> Result<u64, EngineError> {
+        Ok(0)
+    }
+    /// Whether the memory the slots `idle`, none of them `ask.slot`, give back
+    /// together when each is reset after an [`Engine::yield_room`] covers what
+    /// the call of `ask` was refused for, one that shares it with a slot outside
+    /// `idle` counted for nothing. Asked only after a refusal, before any slot is
+    /// emptied for it: on false the server leaves every one of them its sequence.
+    /// Nothing changes and the device is not asked. An engine that cannot tell
+    /// answers false, as the default does.
+    fn idle_covers(&mut self, ask: RoomAsk, idle: &[usize]) -> Result<bool, EngineError> {
+        let _ = (ask, idle);
+        Ok(false)
+    }
+    /// Whether `slot`'s [`Engine::advance`] and [`Engine::advance_sampled`]
+    /// evaluate `last` alone from here to its next prompt call or, for a
+    /// draft that joins at position 0 alone, its next reset, because the device
+    /// has memory for that row and had none for the whole pass's. Asked after a
+    /// pass refused for `slot`'s growth ([`RefusedGrowth::unrun`]) that no idle
+    /// slot could give memory for; on true the server makes the pass again. No
+    /// slot's sequence moves. False, the default, leaves the refusal the
+    /// request's.
+    fn plain_passes(&mut self, slot: usize) -> Result<bool, EngineError> {
+        let _ = slot;
+        Ok(false)
     }
     /// One step of several slots in one call: each row evaluates its `last`
     /// on its own `slot` (distinct, each below [`Engine::slots`]) at that
@@ -935,6 +997,33 @@ impl std::ops::AddAssign for Waits {
         self.card += w.card;
         self.ple += w.ple;
     }
+}
+
+/// What a call was refused for ([`Engine::refused_growth`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefusedGrowth {
+    /// The slot the device had no memory to grow.
+    pub slot: usize,
+    /// Nothing of the engine call the server made ran, of `slot`'s rows
+    /// either, so the same call may be made again once the device has memory.
+    /// False where part of `slot`'s rows may have run: the slot then holds
+    /// nothing known until its reset. A call the engine runs as several of its
+    /// own (the default [`Engine::prefill_next`]: a prefill, then a step) is
+    /// one call here.
+    pub unrun: bool,
+}
+
+/// What a refused call needs memory for ([`Engine::idle_covers`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomAsk {
+    /// The slot the device had no memory for.
+    pub slot: usize,
+    /// The positions past those the slot stands at: the call's, and those of
+    /// the prompt's later calls, which are refused as this one is.
+    pub rows: usize,
+    /// The positions are another slot's ([`Engine::share_prefix`]), whose
+    /// memory the slot maps where they fill it.
+    pub shares: bool,
 }
 
 /// One row of [`Engine::step_slots`]: the slot, the id it evaluates, and the
@@ -1394,6 +1483,15 @@ pub enum CacheNote {
     },
     /// The slot's state of `positions` was not cached, for `why`.
     Skip { positions: usize, why: String },
+    /// Slot `slot`, on which no request runs, was emptied of the `positions` it
+    /// held: slot `to` had no device memory to grow, and `bytes` of the idle
+    /// slot's went back for it ([`Engine::yield_room`]).
+    Room {
+        slot: usize,
+        positions: usize,
+        bytes: u64,
+        to: usize,
+    },
     /// A prompt call from `first` to `end` ran as calls cut at `at`, so a
     /// later request keeps those positions.
     Split {
@@ -1532,6 +1630,16 @@ impl std::fmt::Display for CacheNote {
             CacheNote::Skip { positions, why } => {
                 write!(f, "cache skip positions={positions} why={why}")
             }
+            CacheNote::Room {
+                slot,
+                positions,
+                bytes,
+                to,
+            } => write!(
+                f,
+                "cache room slot={slot} positions={positions} bytes={bytes} to={to}: an idle \
+                 slot is emptied for one with no memory to grow"
+            ),
             CacheNote::Split { first, end, at } => {
                 write!(f, "prefill split first={first} end={end} at={at:?}")
             }

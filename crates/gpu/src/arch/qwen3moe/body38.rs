@@ -181,6 +181,7 @@ use crate::model::{
     SlotRows, Slots,
 };
 use crate::prompt_timing::{PromptStats, PromptTiming, nanos};
+use crate::room::Given;
 use crate::room::kv_stage::{RoomStage, pays_moving};
 use crate::rope_table::{RopeSpec, RopeTable};
 use crate::rows::{Laid, RowFormat, RowKernels, RowRead};
@@ -496,6 +497,8 @@ pub struct Slot38 {
     held: u32,
     /// Whether the sequence has rows on the host ([`Body38::on_host`]).
     on_host: bool,
+    /// Whether a growth of the sequence was refused ([`Body38::ran_short`]).
+    ran_short: bool,
     wrote: Wrote38,
     last_walk: TargetRows,
     arms: Arms38,
@@ -1565,6 +1568,15 @@ pub struct Body38 {
     /// last prompt call, restore, share or new page of it
     /// ([`Body38::note_host_rows`]); a parked one's is its own.
     on_host: bool,
+    /// Whether the last fit, restore or share of a sequence ended on a refusal of the
+    /// host's memory, which a sequence's card pages say nothing of
+    /// ([`Slots::idle_covers`]).
+    host_short: bool,
+    /// Whether a growth of the live sequence was refused for memory since its last reset
+    /// ([`Body38::fit_stores`]), or another's was and this one gives its own up for it
+    /// ([`ChainBody::yield_room`]): that reset then keeps no page past the plan's floor
+    /// ([`KvGiveback::keeps`]). A parked one's is its own.
+    ran_short: bool,
     /// The sequences, live and parked, that have such rows.
     hosting: usize,
     /// The prompt calls begun since the load ([`KvStage38::calls`]).
@@ -2652,6 +2664,8 @@ impl Body38 {
             kv_levers,
             kv_stage,
             on_host: false,
+            ran_short: false,
+            host_short: false,
             hosting: 0,
             prompt_calls: 0,
             card_page,
@@ -4552,10 +4566,7 @@ impl Body38 {
         // as it does for a call's rows.
         let kept = s.keep_point(ask) as usize;
         take_fill_first(self, kept)?;
-        for st in &mut self.stores {
-            st.fit(kept)?;
-        }
-        self.note_host_rows(kept);
+        self.fit_state(kept)?;
         if let Some(d) = self.mtp.as_mut() {
             d.fit_store(kept)?;
         }
@@ -4683,10 +4694,11 @@ impl Body38 {
                 ),
             ));
         };
-        let mut moved = SharedPages::default();
-        for (st, from) in self.stores.iter_mut().zip(&src.stores) {
-            moved = moved + st.share(from, at as usize)?;
-        }
+        let shared = (self.stores.iter_mut().zip(&src.stores))
+            .try_fold(SharedPages::default(), |m, (st, from)| {
+                Ok(m + st.share(from, at as usize)?)
+            });
+        let mut moved = self.noting_host(shared)?;
         self.note_host_rows(at as usize);
         if let (Some(d), Some(from)) = (self.mtp.as_mut(), src.draft.as_ref()) {
             moved = moved + d.share_store(from, at as usize)?;
@@ -4784,14 +4796,33 @@ impl Body38 {
     /// refusal, a machine that refuses to free and a load with no machine
     /// are the refusal, naming what the machine freed or why it freed
     /// nothing; a spill fit that runs out names the host bytes, which no
-    /// freed card bytes can make.
+    /// freed card bytes can make. The refusal is kept with the sequence for
+    /// its reset ([`Body38::ran_short`]).
     fn fit_stores(&mut self, pos: usize, rows: usize) -> Result<(), GpuError> {
         let asked = self.asks(pos + rows) > 0;
-        fit_rooms(self, pos, rows)?;
+        let fitted = fit_rooms(self, pos, rows);
+        self.ran_short |= matches!(fitted, Err(GpuError::NoRoom { .. }));
+        self.noting_host(fitted)?;
         if asked {
             self.note_host_rows(pos + rows);
         }
         Ok(())
+    }
+
+    /// The stores' rows of the first `n` positions backed for a state put on the
+    /// sequence, which was just reset.
+    fn fit_state(&mut self, n: usize) -> Result<(), GpuError> {
+        let fitted = self.stores.iter_mut().try_for_each(|st| st.fit(n));
+        self.noting_host(fitted)?;
+        self.note_host_rows(n);
+        Ok(())
+    }
+
+    /// `taken`, whether it is a refusal of the host's memory kept
+    /// ([`Body38::host_short`]).
+    fn noting_host<T>(&mut self, taken: Result<T, GpuError>) -> Result<T, GpuError> {
+        self.host_short = matches!(taken, Err(GpuError::NoRoom { spill: true, .. }));
+        taken
     }
 
     /// The host bytes of the pages the rows of the live sequence's planes below
@@ -5826,28 +5857,57 @@ impl GpuModel<Body38> {
         Ok(floors_to_come(parked, unmade, whole))
     }
 
+    /// The pages a prompt call of `n` ids asked by `path` takes, taken now and
+    /// by the call's own order, so that the call finds them and one the card has
+    /// no room for is refused with nothing of it run ([`GpuModel::grow`]'s
+    /// [`GpuError::SlotRoom`]). A caller that asked with `grow` instead would
+    /// have the planes take the K/V stage's room.
+    pub fn grow_prompt38(&mut self, path: Prompt38, n: usize) -> Result<(), GpuError> {
+        const WHAT_G: &str = "qwen4exp prompt growth";
+        self.refuse_if_poisoned(WHAT_G)?;
+        let path = self.body(WHAT_G)?.resolve_call(path, self.pos(), n);
+        self.prompt_room(path, n)
+    }
+
+    /// The K/V stage of a prompt call of `n` ids the ubatch walk takes
+    /// ([`Body38::open_kv_stage`]), then the stores backed through the call's
+    /// end ([`GpuModel::grow`]). Asked again before the call runs, it finds
+    /// the stores backed and the stage as the first ask left it. A sequence
+    /// that holds no row first gives back the host pages a refused ask left
+    /// it, as far as the card has room by now ([`Body38::host_pages_back`]) and
+    /// where no slot has rows on the host, as at its reset; one that holds
+    /// rows keeps its pages where they lie.
+    fn prompt_room(&mut self, path: Prompt38, n: usize) -> Result<(), GpuError> {
+        let start = self.pos() as usize;
+        let others = self.others_floor()?;
+        let (_, _, body) = self.body_parts("qwen4exp prompt pages")?;
+        if start == 0 && body.hosting == 0 {
+            body.host_pages_back()?;
+        }
+        if path == Prompt38::Gemm {
+            body.open_kv_stage(start, n, others)?;
+        }
+        self.grow(n)
+    }
+
     /// Open the prompt call's streaming ([`PromptStream::begin`]) with the
     /// body's own facts: the call's ids and end position, whether the path
     /// is the ubatch walk's, the pick's no-probe floor ([`STREAM_FLOOR`]),
     /// the card's tail rate a card pick (the stream's priced card column) and
     /// the map's layers. A pass runs at most [`PASS_ROWS`] rows, under
     /// the floor, so no pass-fed call opens one. The stores are backed
-    /// through the call's end first ([`Body38::fit_stores`], which runs
+    /// through the call's end first ([`GpuModel::grow`], whose fit runs
     /// host-yield, elastic fill-first, and planned-expert demotion): the
-    /// machine refuses a give-back while the call is open. A ubatch call's
-    /// K/V stage is opened before them ([`Body38::open_kv_stage`]).
+    /// machine refuses a give-back while the call is open, and a slot whose
+    /// pages the card does not have is refused before any unit of the call
+    /// (`prompt_room`, which opens a ubatch call's K/V stage before them).
     fn stream_begin(&mut self, path: Prompt38, n: usize, returns: bool) -> Result<(), GpuError> {
         const _: () = assert!(PASS_ROWS < STREAM_FLOOR as usize);
         const WHAT_B: &str = "qwen4exp prompt streaming";
-        let start = self.pos() as usize;
-        let end = start + n;
-        let others = self.others_floor()?;
+        let end = self.pos() as usize + n;
+        self.body_parts(WHAT_B)?.2.prompt_calls += 1;
+        self.prompt_room(path, n)?;
         let (gpu, _, body) = self.body_parts(WHAT_B)?;
-        body.prompt_calls += 1;
-        if path == Prompt38::Gemm {
-            body.open_kv_stage(start, n, others)?;
-        }
-        body.fit_stores(start, n)?;
         body.note_host_rows(end);
         // The card route's tail past a layer's last copy a card pick: a card
         // column's cost as the stream prices it on this device, none before
@@ -6786,10 +6846,7 @@ impl GpuModel<Body38> {
         let n = head.positions() as usize;
         let (gpu, _, body) = self.body_parts(WHAT_R).map_err(Fail::card)?;
         take_fill_first(body, n).map_err(Fail::card)?;
-        for st in &mut body.stores {
-            st.fit(n).map_err(Fail::card)?;
-        }
-        body.note_host_rows(n);
+        body.fit_state(n).map_err(Fail::card)?;
         if let Some(d) = body.mtp.as_mut() {
             d.fit_store(n).map_err(Fail::card)?;
         }
@@ -7446,6 +7503,27 @@ impl ChainBody for Body38 {
         Arch::Qwen35moe
     }
 
+    /// The stores' pages through the common loop ([`Body38::fit_stores`]).
+    fn grow(&mut self, pos: usize, rows: usize) -> Result<(), GpuError> {
+        self.fit_stores(pos, rows)
+    }
+
+    /// The stores' and the draft store's pages past the plan's floor, all of
+    /// them on a load that reserved none, and the K/V stage where this is the
+    /// one sequence it stands for: what the reset of a sequence whose growth was
+    /// refused gives back ([`Body38::ran_short`]), which this one is marked as.
+    fn yield_room(&mut self) -> u64 {
+        let within = self.giveback.mode().keeps(self.kv_floor, true);
+        let stores: u64 = self.stores.iter().map(|s| s.card_past(within)).sum();
+        let draft = self.mtp.as_ref().map_or(0, |d| d.backed_past(within));
+        let stage = (self.kv_stage.as_ref())
+            .filter(|_| self.on_host && self.hosting == 1)
+            .map_or(0, |s| s.mapped() as u64);
+        let bytes = stores + draft + stage;
+        self.ran_short |= bytes > 0;
+        bytes
+    }
+
     /// The step at `pos`, where the stores stand: the map check
     /// ([`MapCheck::refuse`], at every step: a planted map may change between
     /// two replays of one capture), its PLE rows named
@@ -7626,9 +7704,11 @@ impl ChainBody for Body38 {
     /// or past a live count, and every row below it is written by its own
     /// step first; the pages of the planes and the pooled keys past the rows
     /// the ended sequence reached give their memory back, as do the draft
-    /// store's ([`Store38::settle`]) and, once no parked slot has rows on the
-    /// host, every page of the K/V stage and the host pages of this slot's planes
-    /// the card then has room for ([`Body38::host_pages_back`]).
+    /// store's ([`Store38::settle`]), every page past the plan's floor of a
+    /// sequence whose growth was refused ([`KvGiveback::keeps`]) and, once no
+    /// parked slot has rows on the host, every page of the K/V stage and the host
+    /// pages of this slot's planes the card then has room for
+    /// ([`Body38::host_pages_back`]).
     /// Synchronizes: the engine stream waited for within
     /// [`crate::host::ENGINE_BOUND`] before zeroing the stores and at
     /// the end ([`crate::host::await_done`]).
@@ -7641,10 +7721,7 @@ impl ChainBody for Body38 {
         self.hybrid.settle(stream)?;
         self.giveback.phases.settle = t_settle.elapsed();
         crate::host::await_done(WHAT, || stream.query()).map_err(|e| self.hybrid.noted(e))?;
-        let within = match self.giveback.mode() {
-            KvGiveback::Off => usize::MAX,
-            KvGiveback::Reset => self.kv_floor.unwrap_or(usize::MAX),
-        };
+        let within = (self.giveback.mode()).keeps(self.kv_floor, self.ran_short);
         let t_clear = Instant::now();
         for s in &mut self.stores {
             if let Store38::Rec(rec) = s {
@@ -7662,6 +7739,7 @@ impl ChainBody for Body38 {
             d.forget();
             d.settle_within(within)?;
         }
+        self.ran_short = false;
         self.note_host_rows(0);
         match self.kv_stage.as_mut() {
             Some(stage) if self.hosting == 0 => {
@@ -7866,6 +7944,7 @@ impl Slots for Body38 {
             ple_hist,
             held: 0,
             on_host: false,
+            ran_short: false,
             wrote: Wrote38::default(),
             last_walk: TargetRows::Step,
             arms: Arms38::default(),
@@ -7940,6 +8019,34 @@ impl Slots for Body38 {
             return 0;
         };
         seq.stores.iter().map(|s| s.unbacked_within(floor)).sum()
+    }
+
+    /// The pages [`ChainBody::yield_room`] counts, of `idle` together, with the
+    /// K/V stage where they are the sequences it stands for, against what the
+    /// live one's card rooms lack. Planes that may spill lack nothing of the card.
+    /// False after a refusal of the host's memory: what the host holds is not
+    /// read here. A page the live sequence would copy is counted though the reset
+    /// of the one it shares it with would leave it alone there.
+    fn idle_covers(&self, rows: (usize, usize), shares: bool, idle: &[&Slot38]) -> bool {
+        if self.host_short {
+            return false;
+        }
+        let within = self.giveback.mode().keeps(self.kv_floor, true);
+        let mut given = Given::default();
+        for seq in idle {
+            for s in &seq.stores {
+                s.give_past(within, &mut given);
+            }
+            if let Some(d) = &seq.draft {
+                d.give_past(within, &mut given);
+            }
+        }
+        let hosted = idle.iter().filter(|seq| seq.on_host).count();
+        let stage = (self.kv_stage.as_ref())
+            .filter(|_| hosted > 0 && hosted == self.hosting)
+            .map_or(0, |s| s.mapped() as u64);
+        let lacks = |s: &Store38| s.lacks(rows.0, rows.1, shares);
+        given.bytes() + stage >= self.stores.iter().map(lacks).sum()
     }
 }
 
@@ -8083,6 +8190,7 @@ impl Body38 {
         std::mem::swap(&mut self.ple.hist, &mut seq.ple_hist);
         std::mem::swap(&mut self.held, &mut seq.held);
         std::mem::swap(&mut self.on_host, &mut seq.on_host);
+        std::mem::swap(&mut self.ran_short, &mut seq.ran_short);
         std::mem::swap(&mut self.wrote, &mut seq.wrote);
         std::mem::swap(&mut self.seq_rope, &mut seq.rope);
         // The ubatch arena is the load's, not the sequence's: another

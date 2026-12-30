@@ -78,6 +78,13 @@
 //! line says when the draft stores of all the slots, grown to the slot's context, ask for more
 //! than the card has free after the load.
 //!
+//! The target's own stores are backed ahead of every step, pass and prompt call of a slot
+//! (`Q38::grow`), so a slot the card has no page for ran nothing of the call. The server then
+//! has the slots no request runs on give their pages back (`Q38::yield_room`), and a pass whose
+//! window has no room goes on one row at a time (`Q38::plain_passes`; not under the block draft);
+//! with neither the request ends alone and the other slots go on
+//! (`serve::Engine::refused_growth`).
+//!
 //! `--place` is `a`, `gate`, `bp` or a card list `<stage>[+<tier>…]`
 //! (`generate::Place`, read by `bind::place_word` as every seat reads it); a
 //! list of more tier cards than the Qwen3.8 body serves (`q38place::Q38_RULE`)
@@ -511,9 +518,10 @@ use bloomery_gpu::{ElasticBody, Gpu, GpuError, GpuModel};
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
     AutoSlots, CacheRam, Cached, ChatSurface, HoldsCache, Landing, Listen, Pass, PutBack, Seat,
-    SeatEngine, SlotFlags, SlotPassRow, SlotStep, SlotsFrom, TemplateFile, Vocab, arm_screen,
-    begin_with, bind_server, byte_failure, cache_identity, eprint_noted, model_props, note_line,
-    parallel_line, place_word, placement_of, prefill_closing, put_back, seat_failure, slots_of,
+    SeatEngine, SlotFlags, SlotPassRow, SlotStep, SlotsFrom, TemplateFile, Upcoming, Vocab,
+    arm_screen, begin_with, bind_server, byte_failure, cache_identity, eprint_noted, model_props,
+    note_line, parallel_line, place_word, placement_of, prefill_closing, put_back, seat_failure,
+    slots_of,
 };
 use bloomery_gpu_gates::generate::{
     BreakEven, DraftYield, FloorShort, Lane, Place, draft_yield, lane_of,
@@ -557,7 +565,7 @@ use runtime::width::Mode as WidthMode;
 use serve::media::{MediaFeed, SharedMediaModel};
 use serve::{
     AutotuneProps, CacheNote, DraftProps, Drafted, EngineProps, Keeps, Pending, PickProps,
-    ResidencyReset, Saved, ServeError, SharedPrefix, StateBytes, StateError,
+    ResidencyReset, RoomAsk, Saved, ServeError, SharedPrefix, StateBytes, StateError,
 };
 use tokenizer::Tokenizer;
 
@@ -1115,7 +1123,7 @@ fn draft_store_grow(slots: usize, store: (usize, usize)) -> usize {
 
 /// The bytes `growth`, what the pooled keys of every slot may still ask on a load that holds for
 /// them (`Body38::held_growth`), passes the card's `free` ones by; `None` when they hold it. Past them the
-/// K/V planes take host pages from the first and a pooled key with no page ends the engine.
+/// K/V planes take host pages from the first and a slot whose pooled keys have no page loses its request.
 fn pooled_growth_short(growth: Option<usize>, free: usize) -> Option<(usize, usize)> {
     let growth = growth?;
     let short = growth.checked_sub(free).filter(|&s| s > 0)?;
@@ -3322,6 +3330,7 @@ impl Q38 {
         let mut input: &[u8] = file.bytes();
         let at = Seat::restore_state(self, &mut input).map_err(|e| match e {
             StateError::Engine(e) => GateError::from(e.to_string()),
+            e @ StateError::Full(_) => e.into(),
             e => GpuError::shape("qwen38::resume_bytes", e.to_string()).into(),
         })?;
         if at != file.n_tokens() {
@@ -3680,6 +3689,14 @@ impl Q38 {
         // does not fit steps instead): the rounds the plan counted
         // ([`qwen38_captures::capture_rule38`]).
         let rounds = a.captures.and_then(|r| r.of(a.slots, a.mtp, a.ctx).rounds);
+        // The rounds' heads, which the plan counts at every row count a pass takes, and the
+        // buffers a sampled row is read through: made before a slot's cache can take their bytes,
+        // since a round without a capture runs eager and one without its head does not run.
+        if pass_of_slots && a.slots > 1 {
+            let rows = Prompt38::PASS_ROWS;
+            let ((), bytes) = s.made_by(|s| s.ready_passes(rows))?;
+            eprintln!("load rounds heads=1..={rows} bytes={bytes}");
+        }
         if let Some(rounds) = rounds {
             let (r, bytes) = s.made_by(|s| s.capture_rounds(a.slots, rounds.rows))?;
             eprintln!(
@@ -3815,9 +3832,9 @@ impl Q38 {
                 eprint_noted(&format!(
                     "setup warning: the pooled keys of {} slots at ctx={} may ask {growth} B of the card \
                      as the sequences grow, and the card has {free} B free after the load, {short} B short, with no residency machine to free \
-                     expert bytes: the K/V goes to the host from its next page, and the server \
-                     stops at a pooled key the card cannot hold; a smaller --ctx-size or \
-                     --parallel leaves them room (runtime value)",
+                     expert bytes: the K/V goes to the host from its next page, and a request whose \
+                     slot needs a pooled key the card cannot hold ends with a 503 while the other \
+                     slots go on; a smaller --ctx-size or --parallel leaves them room (runtime value)",
                     a.slots, a.ctx
                 ));
             }
@@ -4240,6 +4257,24 @@ pub(crate) fn prompt_cuts(feed: Prompt38, first: usize, end: usize, marks: &[usi
     at
 }
 
+/// Whether a pass of `window` rows a slot had no page for goes on as one row:
+/// `one` backs that row, and is not asked where the window is one already. A
+/// slot with no page for it either goes on with nothing; any other failure is
+/// the engine's.
+fn narrows(
+    window: usize,
+    one: impl FnOnce() -> Result<(), app::SessionError>,
+) -> Result<bool, app::SessionError> {
+    if window == 1 {
+        return Ok(false);
+    }
+    match one() {
+        Ok(()) => Ok(true),
+        Err(e) if matches!(e.card(), Some(GpuError::SlotRoom { .. })) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// The line that says the MTP draft proposes nothing from `pos` on, for
 /// `what` (a cut or a state put back).
 fn draft_off(pos: u32, what: &str) {
@@ -4568,6 +4603,72 @@ impl Seat for Q38 {
         }
         self.drafts.close();
         Ok(self.s.model_mut().close_nodes()?)
+    }
+
+    /// The slots' caches backed for the rows of their `next` call
+    /// ([`Session::grow_slots`]): one a plain step, the draft's window a pass
+    /// ([`SlotDrafts::window_rows`]), whichever rows the pass then runs, and a
+    /// prompt call's as the call takes them ([`GpuModel::grow_prompt38`]).
+    fn grow(&mut self, slots: &[usize], next: Upcoming) -> Result<(), GateError> {
+        let pass = match next {
+            Upcoming::Rows(n) => return Ok(self.s.model_mut().grow_prompt38(self.feed, n)?),
+            Upcoming::Pass => true,
+            Upcoming::Step => false,
+        };
+        let rows = |slot: usize| match &self.dspark {
+            _ if !pass => 1,
+            Some(sp) => sp.rows(),
+            None => self.drafts.window_rows(slot),
+        };
+        let asks: Vec<(usize, usize)> = slots.iter().map(|&s| (s, rows(s))).collect();
+        Ok(self.s.grow_slots(&asks)?)
+    }
+
+    /// The body's pages of the slot ([`Session::yield_room`]).
+    fn yield_room(&mut self) -> Result<u64, GateError> {
+        Ok(self.s.yield_room()?)
+    }
+
+    /// The body's pages of the slots against those of the call
+    /// ([`Session::idle_covers`]).
+    fn idle_covers(&mut self, ask: RoomAsk, idle: &[usize]) -> Result<bool, GateError> {
+        let RoomAsk { slot, rows, shares } = ask;
+        Ok(self.s.idle_covers(slot, rows, shares, idle)?)
+    }
+
+    /// The MTP draft of `slot` sits out to the slot's next request from
+    /// position 0, the lookup to its next prompt call
+    /// ([`SlotDrafts::sit_out`]), where one row has room
+    /// and the window's had none. A window that is one row already, and the
+    /// block draft's, whose rows are its block, have no narrower pass.
+    fn plain_passes(&mut self, slot: usize) -> Result<bool, GateError> {
+        let window = self.drafts.window_rows(slot);
+        if self.dspark.is_some() || !narrows(window, || self.s.grow_slots(&[(slot, 1)]))? {
+            return Ok(false);
+        }
+        let sel = self.s.selected();
+        self.s.select_slot(slot)?;
+        let pos = self.s.pos();
+        self.s.select_slot(sel)?;
+        self.drafts.sit_out(slot, pos)?;
+        if self.drafts.serves_history() {
+            // The MTP draft's own record says so (`mtp prompt … skipped=`).
+            eprintln!(
+                "bloomery-serve-qwen38: slot {slot}: the lookup draft proposes nothing from \
+                 position {pos} until the slot's next request: {}",
+                runtime::mtp::WINDOW_NO_ROOM
+            );
+        }
+        Ok(true)
+    }
+
+    /// Every put runs on the slot after its reset, and each writes the slot's
+    /// own stores alone (a share maps another slot's pages, which the reset
+    /// gives back whatever the slot reached, `Room::settle_within`):
+    /// [`Q38::reset_slot`] clears the stores, the points, the draft's store and
+    /// the draft's window, all a put writes.
+    fn refused_put_resets(&self) -> bool {
+        true
     }
 
     /// One pass from `last`: under the draft the window of at most its four
@@ -5075,10 +5176,32 @@ impl Seat for Q38 {
 #[cfg(test)]
 mod tests {
     use super::draft_store_short;
+    use super::narrows;
     use super::parse_args;
     use super::pooled_growth_short;
     use super::ubatch_rule;
+    use bloomery_gpu::GpuError;
     use bloomery_gpu::arch::qwen3moe::ubatch::UBATCH;
+
+    /// A refused window goes on as one row where the card has a page for that row, and not where
+    /// the window was one row already, which asks nothing, or the row has no page either; a
+    /// failure of another kind stays one. Mutants: the row not asked for (the third answer), its
+    /// refusal taken for the engine's failure (an error there), every failure taken for a refusal
+    /// (the last).
+    #[test]
+    fn a_window_with_no_page_goes_on_as_one_row_where_that_has_one() {
+        let state = || GpuError::state("a step", "a sound model");
+        let refused = || {
+            Err(app::SessionError::from(GpuError::SlotRoom {
+                slot: 1,
+                source: Box::new(state()),
+            }))
+        };
+        assert!(!narrows(1, || unreachable!("one row already")).unwrap());
+        assert!(narrows(4, || Ok(())).unwrap());
+        assert!(!narrows(4, refused).unwrap());
+        assert!(narrows(4, || Err(state().into())).is_err());
+    }
 
     /// The draft's stores ask the card only as far as it holds them: the whole of every slot's
     /// store less what is mapped, short by the bytes past the free ones, and nothing when the

@@ -231,6 +231,10 @@ impl From<super::GenError> for ForkFail {
         match e {
             super::GenError::Engine(e) => ForkFail::Engine(e),
             super::GenError::Named(r) => ForkFail::Refused(r),
+            // No `Retry-After`: the slot is emptied, and a slot parent is gone with it.
+            e @ super::GenError::Full(_) => {
+                ForkFail::Refused(Refusal::new(503, "cache_unavailable", e.to_string()))
+            }
             other => ForkFail::Engine(EngineError(format!("the fork's prompt failed: {other}"))),
         }
     }

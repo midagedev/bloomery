@@ -43,6 +43,22 @@ pub enum KvGiveback {
     Reset,
 }
 
+impl KvGiveback {
+    /// The positions whose pages a reset keeps backed for the next sequence
+    /// (`Room::settle_within`), on a load whose plan reserved `floor` of them: every one the
+    /// sequence reached, or under [`KvGiveback::Reset`] the floor's. A sequence that `ran_short`
+    /// (a growth of it was refused) keeps no more than the floor in either mode: the pages past
+    /// it are what another slot lacks, and a kept page of an idle slot is one no other slot can
+    /// take.
+    pub(crate) fn keeps(self, floor: Option<usize>, ran_short: bool) -> usize {
+        match self {
+            _ if ran_short => floor.unwrap_or(0),
+            KvGiveback::Off => usize::MAX,
+            KvGiveback::Reset => floor.unwrap_or(usize::MAX),
+        }
+    }
+}
+
 /// Where one reset's wall went (`kv_giveback_phases`, read after the reset): each phase's
 /// host wall and what it handled. A measurement kept beside the reset, never an input to it, and
 /// reset to zero at the start of every reset: a phase the reset did not reach reads 0.
@@ -1180,6 +1196,23 @@ mod tests {
                 },
             }]
         ));
+    }
+
+    /// The pages a reset keeps: what the sequence reached, or the plan's floor under the reset's
+    /// give-back; a sequence whose growth was refused leaves at most the floor in both modes, and
+    /// nothing without one.
+    ///
+    /// FAIL-first: `keeps` without its `ran_short` arm leaves a refused sequence's pages with an
+    /// idle slot, and the last three assertions go red.
+    #[test]
+    fn a_refused_sequence_keeps_no_page_past_the_floor() {
+        let (off, reset) = (KvGiveback::Off, KvGiveback::Reset);
+        assert_eq!(off.keeps(Some(4_096), false), usize::MAX);
+        assert_eq!(reset.keeps(Some(4_096), false), 4_096);
+        assert_eq!(reset.keeps(None, false), usize::MAX);
+        assert_eq!(off.keeps(Some(4_096), true), 4_096);
+        assert_eq!(off.keeps(None, true), 0);
+        assert_eq!(reset.keeps(None, true), 0);
     }
 
     /// `is_card_oom` matches card `NoRoom` and driver OOM; `is_driver_oom` matches only driver OOM.

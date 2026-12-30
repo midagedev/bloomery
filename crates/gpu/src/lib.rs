@@ -375,6 +375,12 @@ pub enum GpuError {
         page: usize,
         spill: bool,
     },
+    /// Slot `slot`'s rooms could not be backed for the rows its next call
+    /// writes, asked before anything of that call ran ([`model::GpuModel::grow`]):
+    /// `source` is the room's [`GpuError::NoRoom`]. No other slot's sequence
+    /// moved and the model is not poisoned; the slot's own reset gives its
+    /// pages back and leaves it whole.
+    SlotRoom { slot: usize, source: Box<GpuError> },
 }
 
 impl GpuError {
@@ -742,6 +748,9 @@ impl std::fmt::Display for GpuError {
                 source,
                 ..
             } => write!(f, "{what}: {detail}: {source}"),
+            GpuError::SlotRoom { slot, source } => {
+                write!(f, "slot {slot} cannot grow: {source}")
+            }
             GpuError::Stalled {
                 what,
                 waited,
@@ -772,7 +781,7 @@ impl std::error::Error for GpuError {
             GpuError::Model(e) => Some(&**e),
             GpuError::Plan { source, .. } => Some(&**source),
             GpuError::Unsettled { source, .. } => Some(&**source),
-            GpuError::NoRoom { source, .. } => Some(&**source),
+            GpuError::NoRoom { source, .. } | GpuError::SlotRoom { source, .. } => Some(&**source),
             GpuError::Fault {
                 behind: Some(e), ..
             } => Some(&**e),

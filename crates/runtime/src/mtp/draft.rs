@@ -131,6 +131,16 @@ impl<H: Host> MtpDraft<H> {
         }
     }
 
+    /// The draft proposes nothing from the target's position `here` on
+    /// ([`Policy::sit_out`]): the target's cache has room for one row there and
+    /// not for a window's.
+    pub fn sit_out(&mut self, here: u32) {
+        self.policy.sit_out(here);
+        if let Some(w) = &mut self.windows {
+            w.pending = None;
+        }
+    }
+
     /// Whether the draft proposes nothing until the next prompt call from
     /// position 0 or a restart ([`Join::skipped`] names why).
     #[must_use]

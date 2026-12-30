@@ -488,6 +488,37 @@ impl<R, A> Board<R, A> {
         s.last_used = self.clock;
     }
 
+    /// The free slots, the one released longest ago first (one never used
+    /// leads).
+    pub(crate) fn longest_free(&self) -> Vec<usize> {
+        let mut free: Vec<usize> = (0..self.slots.len())
+            .filter(|&i| self.slots[i].state == Use::Free)
+            .collect();
+        free.sort_by_key(|&i| self.slots[i].last_used);
+        free
+    }
+
+    /// Takes free slot `slot` for the engine thread between two of its calls,
+    /// so that no action is reserved on it meanwhile; false when it is not
+    /// free. [`Board::put_free`] ends it. No request can take the slot either:
+    /// the one thread that admits them is the one that holds it.
+    pub(crate) fn take_free(&mut self, slot: usize) -> bool {
+        let free = self.slots[slot].state == Use::Free;
+        if free {
+            self.slots[slot].state = Use::Held;
+        }
+        free
+    }
+
+    /// `slot`, which [`Board::take_free`] took, is free again and holds
+    /// `n_past` positions. Its last use stays the one before: it served
+    /// nothing.
+    pub(crate) fn put_free(&mut self, slot: usize, n_past: usize) {
+        let s = &mut self.slots[slot];
+        s.state = Use::Free;
+        s.view.n_past = n_past;
+    }
+
     /// Refuses every later request and action with `reason`, and hands back
     /// what waits: the requests' payloads and the actions, those waiting for
     /// the slots among them.
