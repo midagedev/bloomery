@@ -195,7 +195,6 @@ fn place(walk: &Walk, h: &Head) -> &'static str {
             Body::Raw { .. } => "a raw value",
         },
         Ctx::Num { .. } => "a number",
-        Ctx::Text { .. } => "a text cut by the model",
         Ctx::Idle => "between steps",
     }
 }
@@ -242,7 +241,6 @@ fn an_id_is_admitted_where_it_is_listed() {
     }
     for at in [
         "a text in any spelling",
-        "a text cut by the model",
         "a text or its join",
         "the stop",
         "whitespace",
@@ -320,27 +318,18 @@ fn chains() -> Vec<(&'static str, Option<SamplingParams>)> {
     ]
 }
 
-/// The pick of `row` where every head of `walk` fixes the next id alike, and whether it is
-/// not that id: read from the bytes of every id of the vocabulary, none of which writes a
-/// part of a special token.
+/// The pick of `row` where the program of `walk` fixes the next id, and whether it is not
+/// the program's own: the row's argmax where its bytes write the text in a watched call.
 fn own_pick(walk: &Walk, row: &[f32]) -> (u32, bool) {
     let own = walk.fixed_id().expect("a fixed id");
-    let writes = |id: u32| {
-        walk.heads.iter().any(|h| {
-            let text = walk.forced_text(h);
-            let text = text.map(|(f, at)| &f.text.as_bytes()[at..f.plain(at)]);
-            walk.vocab.is_text(id) && text.is_some_and(|t| t.starts_with(walk.vocab.bytes(id)))
-        })
+    let top = sampler::argmax((0..).zip(row.iter().copied())).0;
+    let writes = |h: &Head| {
+        let text = walk.forced_text(h);
+        let text = text.map(|(f, at)| &f.text.as_bytes()[at..f.plain(at)]);
+        text.is_some_and(|t| t.starts_with(walk.vocab.bytes(top)))
     };
-    let mut pick = own;
-    if walk.model_spells {
-        for id in (0..row.len() as u32).filter(|&id| id == own || writes(id)) {
-            let (l, most) = (row[id as usize], row[pick as usize]);
-            if l > most || l == most && id < pick {
-                pick = id;
-            }
-        }
-    }
+    let spelt = walk.by_text && walk.vocab.is_text(top) && walk.heads.iter().all(writes);
+    let pick = if spelt { top } else { own };
     (pick, pick != own)
 }
 
@@ -361,14 +350,13 @@ struct Made {
 /// parts the rest of the walk) and the counts of the picks, the overruled ones
 /// among them. The plain chains read few rows whole; those that need the whole
 /// row's statistics read each. Where the program fixes the text the id is its own, or
-/// where the model spells it the likeliest that writes it, no draw of any chain.
-/// Mutants: [`Walk::spelled`] or [`Walk::choose_listed`] with the program's own id where
-/// another writes its text; a draw of the request's sampler there; [`Walk::fixed_next`]
-/// blind to the other ids; [`Draw::pick_listed`] answering the best allowed id where the
-/// list does not decide; `Sampler::sample_allowed` counting the forbidden ids among its
-/// `top_k`; [`Walk::choose_top`] taking an argmax the program does not allow, or
-/// for an id it fixes otherwise; [`Walk::choose_listed`] counting no overruled
-/// pick, or each one.
+/// in a watched call the row's argmax where that writes it, no draw of any chain.
+/// Mutants: [`Walk::fixed_by`] the program's own id where the argmax writes its text;
+/// a draw of the request's sampler there; [`Draw::pick_listed`] answering the best
+/// allowed id where the list does not decide; `Sampler::sample_allowed` counting the
+/// forbidden ids among its `top_k`; [`Walk::choose_top`] taking an argmax the program
+/// does not allow, or for an id it fixes otherwise; [`Walk::choose_listed`] counting no
+/// overruled pick, or each one.
 #[test]
 fn the_best_of_a_row_picks_what_the_whole_row_does() {
     let factory = sampling::sampler_factory();
@@ -379,10 +367,7 @@ fn the_best_of_a_row_picks_what_the_whole_row_does() {
         for _ in 0..3 {
             let all = formats();
             let some = [(); 3].map(|()| all[rng.below(all.len())]);
-            for (tok, what, mut start) in starts(&mut rng, &some) {
-                if rng.below(2) == 0 {
-                    start.let_model_spell();
-                }
+            for (tok, what, start) in starts(&mut rng, &some) {
                 let vocab = Vocab::read(&*tok);
                 let n = vocab.n_vocab();
                 let sampler = || params.as_ref().map(|p| factory(p).expect("a chain"));
@@ -394,9 +379,16 @@ fn the_best_of_a_row_picks_what_the_whole_row_does() {
                     if whole.in_free_text() {
                         break;
                     }
-                    let row = a_row(&mut rng, &vocab);
+                    let mut row = a_row(&mut rng, &vocab);
                     let spent = whole.spent();
                     let fixed = whole.fixes();
+                    if fixed && whole.by_text && rng.below(2) == 0 {
+                        // A model that writes the text, in an id of its own where there is one.
+                        let ways = whole.splits(&whole.heads[0]);
+                        if !ways.is_empty() {
+                            row[ways[rng.below(ways.len())] as usize] = 40.0;
+                        }
+                    }
                     let own = fixed.then(|| own_pick(&whole, &row));
                     let recent = &history[history.len().saturating_sub(12)..];
                     let mut draw = match a.as_mut() {

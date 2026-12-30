@@ -9,6 +9,7 @@ use crate::engine::{Ahead, SamplerFactory, SlotPass};
 use crate::genloop::{Gen, Need, sampler_of};
 use crate::media::Held;
 
+mod fixed;
 pub(crate) mod held;
 pub(crate) mod short;
 mod window;
@@ -487,19 +488,21 @@ fn make(model: &Model, can: Can, jump: bool, p: &GenParams) -> Made {
 
 /// The answer of `p`, a watched request, one id at a time from whole rows with no
 /// engine: in free text the request's draw, in a call the walk's pick, the text the
-/// program fixes spelled as the model does where `can` drafts held calls.
-fn stepped(model: &Model, can: Can, p: &GenParams) -> Vec<u32> {
+/// program fixes spelled as the model does; and whether one of its ids there is not the
+/// program's own.
+fn stepped(model: &Model, p: &GenParams) -> (Vec<u32>, bool) {
     let c = p.constraint.as_ref().expect("a watched request");
     let mut walk = Walk::new(c, false);
-    if can.draft > 0 && can.sampled {
-        walk.let_model_spell();
-    }
     let mut sampler = sampler_of(&factory(), p).expect("the sampler takes it");
     let (mut fed, mut masked) = (model.tok.encode(PROMPT), Vec::new());
     let (mut dec, mut out) = (model.tok.decoder(), Vec::new());
+    let mut parted = false;
     for _ in 0..p.n_predict {
         let row = model.row(&fed);
         let free = walk.in_free_text();
+        let own = walk
+            .fixes()
+            .then(|| walk.ahead().choose(&[]).expect("an id"));
         let id = match sampler.as_mut() {
             None if free => sampling::argmax(&row),
             Some(sampler) if free => sampler.sample(&row, &out),
@@ -513,6 +516,7 @@ fn stepped(model: &Model, can: Can, p: &GenParams) -> Vec<u32> {
                 walk.choose_by(&row, &row, &mut draw).expect("a pick")
             }
         };
+        parted |= own.is_some_and(|own| own != id);
         let text = dec.push(id).unwrap_or_default();
         if free {
             walk.saw(id, &text).expect("the opener is taken");
@@ -523,7 +527,7 @@ fn stepped(model: &Model, can: Can, p: &GenParams) -> Vec<u32> {
             break;
         }
     }
-    out
+    (out, parted)
 }
 
 /// The sampler the server ships, which draws from a row's best pairs.
@@ -752,11 +756,11 @@ fn a_pass_goes_on_past_the_call_opener_where_its_rows_can_be_read() {
 
 /// A step launched ahead of a watch's answer that turns out to be its call
 /// opener is the opener's own step: it is taken, its row read whole for the
-/// program's first pick, and no position is run twice; on the jump arm the
-/// run after the opener is fed behind it. An engine that cannot read a
+/// program's first pick, and no position is run twice; with the jump arm on
+/// too no run after it is fed. An engine that cannot read a
 /// step's row once it ran is asked for no launch while a watch waits.
-/// Mutants: `Gen::step` or `Gen::plan_span` blind to `fed_ahead` feeds the
-/// opener's last id twice; a launch asked of an engine with no late read.
+/// Mutants: `Gen::step` blind to `fed_ahead` feeds the opener's last id twice; a
+/// launch asked of an engine with no late read; `Gen::new` arms a watch's jump.
 #[test]
 fn an_opener_launched_ahead_is_taken_and_its_row_read() {
     let tok = bytes_tok();
@@ -782,7 +786,7 @@ fn an_opener_launched_ahead_is_taken_and_its_row_read() {
                 did.iter()
                     .map(|d| match d {
                         Did::Step | Did::Launched => 1,
-                        Did::Fed(n) => *n,
+                        Did::Fed(_) => panic!("{what}: a run fed: {did:?}"),
                         _ => 0,
                     })
                     .sum()
@@ -854,7 +858,7 @@ fn every_form_of_the_opener_ends_the_free_text() {
                         let made = make(&model, can, jump, &watched);
                         let n = calls(tok, format, &made.out);
                         assert!(n >= 1, "{what}: {}", made.out.content);
-                        assert_eq!(made.out.tokens, stepped(&model, can, &watched), "{what}");
+                        assert_eq!(made.out.tokens, stepped(&model, &watched).0, "{what}");
                         let plain = make(&model, can, jump, &p);
                         assert_eq!(
                             made.out.tokens[..first],

@@ -566,6 +566,12 @@ impl Server {
             );
         }
         let vocab = Arc::new(constrain::Vocab::read(&*tok));
+        constrain::Vocab::read_for(&constrain::Ask {
+            tok: &*tok,
+            vocab: &vocab,
+            format: tool_format,
+            think: ThinkTags::THINK,
+        });
         let state = State {
             shared: Arc::new(shared),
             parallel,
@@ -15463,6 +15469,34 @@ mod tests {
         let off = message(Some(ThinkTags::SOLAR), ",\"reasoning_effort\":\"none\"");
         assert!(off.get("reasoning_content").is_none(), "{off}");
         assert_eq!(off["content"], "Add.<|think:end|>Four.", "{off}");
+    }
+
+    /// A server reads its vocabulary for the strings and values of its own format's calls as
+    /// it starts: a request with tools builds no table and reads no state of one.
+    /// Mutant: `Server::bind_listener` with no [`constrain::Vocab::read_for`].
+    #[test]
+    fn a_servers_start_reads_the_tables_its_calls_need() {
+        let tools = json!([{"type": "function", "function": {"name": "find", "parameters": {
+            "type": "object", "properties": {
+                "path": {"type": "string"}, "limit": {"type": "integer"}, "any": {},
+                "all": {"type": "array", "items": {"type": "string"}}}}}}]);
+        let body = json!({"messages": [{"role": "user", "content": "hi"}], "tools": tools});
+        let mut tagged = 0;
+        for (name, template) in FIXTURE_TEMPLATES {
+            let engine = Box::new(crate::MockEngine::new(64));
+            let server = Server::bind("127.0.0.1:0", engine, templated(template)).expect("bind");
+            let state = &server.state;
+            let built = state.vocab.built();
+            let plan = super::chat_plan(state, body.as_object().expect("a body"), None);
+            let held = plan.is_ok_and(|plan| plan.p.constraint.is_some());
+            assert_eq!(state.vocab.built(), built, "{name}");
+            // The plain string's body is every server's.
+            tagged += usize::from(held && built.0 > 1);
+        }
+        assert!(
+            tagged > 4,
+            "{tagged} templates whose calls have tags to keep clear of"
+        );
     }
 
     /// Kimi K3's template (the checked-in header table's) on `engine`, served on the tags its

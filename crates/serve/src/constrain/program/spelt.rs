@@ -8,15 +8,18 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
-use super::super::tests::freetext::short::drafted_as_stepped;
+use super::super::tests::freetext::short::made_as_stepped;
 use super::super::tests::widened::{WATCHED, asked, tools_of};
 use super::super::tests::{parser, written_call};
+use super::super::vocab::SCANS;
+use super::super::{Ask, Vocab};
 use super::listed::a_row;
 use super::tests::Rng;
 use super::*;
 use crate::dsml::ToolFormat;
 use crate::engine::{Decoder, Tokenizer};
 use crate::qwenxml::{CALL_CLOSE, CALL_OPEN};
+use crate::reasoning::ThinkTags;
 
 /// A vocabulary of the bytes, each a token, and tokens of any others beside them,
 /// halves of characters among them, with some tags special: the production
@@ -684,16 +687,69 @@ fn a_call_of_any_allowed_tokens_is_the_tools_own() {
     }
 }
 
-/// A held call drafted is the call stepped: over random tools, calls and vocabularies
-/// the ids a request's passes keep, whatever their draft misses, and the steps that end
-/// its budget take, are the walk's picks from whole rows one at a time. The model writes
-/// a call the tools admit in any tokens, or one the program must overrule.
-/// Mutants: `Walk::choose_top`, `Walk::choose_listed` or `Walk::spelled` with the
-/// program's own id where the model spells another; `Gen::plan_span` feeding a run of a
-/// call the model spells; a sampled request's draw at an id the program fixes;
-/// `Walk::fixed_next` blind to the other spellings (the steps).
+/// What a server reads of its vocabulary as it starts ([`Vocab::read_for`]) is all that a
+/// held call's picks read of it whole: in no format does one over random tools, its rows
+/// random, add a string's body or a raw value's automaton, or a state of one.
+/// Mutants: `Vocab::read_for` with no undeclared argument, or that reads no automaton's state;
+/// `JsonStr::read_all` of the states outside an escape alone.
 #[test]
-fn a_drafted_held_call_is_the_stepped_one() {
+fn a_started_server_has_read_what_a_calls_picks_read() {
+    for format in WATCHED {
+        let mut rng = Rng(0x3C6E_F372_FE94_F82B);
+        let mut late = 0;
+        for round in 0..24 {
+            let call = said(&mut rng, format);
+            let cut = cut_from(&mut rng, format, std::slice::from_ref(&call.text));
+            let tok: Arc<dyn Tokenizer> = Arc::new(cut);
+            let vocab = Arc::new(Vocab::read(&*tok));
+            let started = round % 2 == 0;
+            if started {
+                Vocab::read_for(&Ask {
+                    tok: &*tok,
+                    vocab: &vocab,
+                    format,
+                    think: ThinkTags::THINK,
+                });
+            }
+            let before = SCANS.get();
+            let asked = asked((&tok, &vocab), format, &call.tools, "auto").expect("served");
+            let c = asked.constraint.expect("held");
+            for _ in 0..6 {
+                let mut walk = Walk::new(&c, false);
+                for id in tok.encode(&call.text) {
+                    walk.saw(id, &tok.decode(&[id])).expect("the opener");
+                    if !walk.in_free_text() {
+                        break;
+                    }
+                }
+                for _ in 0..200 {
+                    if walk.in_free_text() {
+                        break;
+                    }
+                    walk.choose(&a_row(&mut rng, &vocab)).expect("a pick");
+                }
+            }
+            let read = SCANS.get() - before;
+            if started {
+                assert_eq!(read, 0, "{format:?} {round}");
+            }
+            late += read;
+        }
+        // Mistral's strings are plain ones, read with the vocabulary.
+        let tagged = !matches!(format, ToolFormat::Mistral);
+        assert_eq!(late > 24, tagged, "{format:?}: {late} reads with no start");
+    }
+}
+
+/// A held call has the same ids on every engine: over random tools, calls and vocabularies
+/// the ids a request's passes keep, whatever their draft misses, and its steps take, are
+/// the walk's picks from whole rows one at a time. The model writes a call the tools
+/// admit in any tokens, or one the program must overrule.
+/// Mutants: `Gen::new` arming a watch's jump; `Walk::choose_top` taking an argmax for
+/// an id the program fixes otherwise; a step whose pick of a fixed id reads the row the
+/// step did not.
+#[test]
+fn a_held_call_has_the_same_ids_on_every_engine() {
     let run = |format: ToolFormat| {
         let mut rng = Rng(0xA54F_F53A_5F1D_36F1);
         let mut parted = 0;
@@ -713,7 +769,7 @@ fn a_drafted_held_call_is_the_stepped_one() {
                 let ids = cut.cut(&mut rng, text, stops);
                 let limit = 8 + rng.below(ids.len() + 24);
                 let what = format!("{format:?} {round}: {text:?}");
-                parted += drafted_as_stepped(&tok, ids, &c, limit, &what);
+                parted += made_as_stepped(&tok, ids, &c, limit, &what);
             }
         }
         parted

@@ -4086,8 +4086,8 @@ pub(super) fn spelled_tools() -> (Arc<dyn Tokenizer>, Value) {
 /// it: the joined text's canonical tokens (`=s` `hell`) and the name apart
 /// from the `=` before it (`=` `shell`), the spelling a model writes when its
 /// training tokenised names on their own. Each is a call to `shell`, and `=`
-/// `read` stays a call to `read`, on the step arm and on the jump arm, which
-/// feeds a forced run whole. Mutant: a fork that takes each option in the
+/// `read` stays a call to `read`, in the model's own ids, whether the server's
+/// jump arm is on or off. Mutant: a fork that takes each option in the
 /// canonical ids of its joined text alone reads `=` `shell` as `read`.
 #[test]
 fn a_watched_call_takes_a_tool_name_in_each_spelling() {
@@ -4126,6 +4126,7 @@ fn a_watched_call_takes_a_tool_name_in_each_spelling() {
             .collect();
         let p = params(Some(c), ThinkEntry::Closed);
         let o = scripted_in(&tok, &p, 0, peaks, jump, 4096).out;
+        assert_eq!(o.tokens, want, "{name}, jump {jump}: {}", o.content);
         let mut m = parser(QWEN, &tools).reading_specials(&*tok);
         m.try_push(&o.content, &o.specials)
             .and_then(|_| m.try_finish())
@@ -4157,7 +4158,11 @@ fn name_odds(
     out: &mut std::collections::BTreeMap<String, f64>,
 ) {
     let mut walk = walk.ahead();
-    let run = walk.forced_run(usize::MAX).expect("a fixed run");
+    // The text the program fixes splits no probability: every spelling writes it.
+    let mut run = Vec::new();
+    while walk.fixes() {
+        run.push(walk.choose(&[]).expect("the program's own id"));
+    }
     let text = format!("{text}{}", tok.decode(&run));
     if let Some((name, _)) = text
         .split_once("<function=")
@@ -6472,7 +6477,7 @@ fn forced_walk(tok: &dyn Tokenizer, c: &Constraint, free: &[u32]) -> Result<Vec<
         w.choose(&row).ok().filter(|&id| id == want)
     };
     while !w.spent() {
-        if w.fixed_next() {
+        if w.fixes() {
             taken.push(w.choose(&[]).expect("a fixed id"));
             continue;
         }
@@ -6524,7 +6529,7 @@ fn a_json_strings_first_token_may_join_its_opening_quote() {
     tight["tools"][0]["function"]["parameters"]["properties"]["content"]["maxLength"] = json!(0);
     let c = build(&tok, ToolFormat::Hermes, &tight).expect("served");
     let mut w = Walk::new(&c, false);
-    while w.fixed_next() {
+    while w.fixes() {
         w.choose(&[]).expect("a fixed id");
     }
     assert!(

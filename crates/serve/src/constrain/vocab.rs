@@ -5,7 +5,8 @@
 //! every id at bind, not a scan a request or a step repeats. A JSON string's
 //! body ([`JsonStr`]: JSON's escapes, and inside markup none of the format's
 //! tags) and a raw value's automaton ([`RawTags`]) are built for each set of
-//! tags on first use (a handful ever occur); the plain JSON body's every
+//! tags on first use (a handful ever occur), and those of a call in the server's
+//! own format at its start ([`Vocab::read_for`]); the plain JSON body's every
 //! state and the index of ids by their bytes ([`Vocab::writing`]) are read
 //! here, at bind.
 //! A token's text is its single-id decode. A byte-level token that is half a
@@ -19,10 +20,20 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::Refusal;
+use serde_json::json;
+
 use super::jsonstr::JsonStr;
 use super::raw::{Ends, RawTags};
+use super::{Ask, Refusal, schema};
+use crate::api::relock;
 use crate::engine::Tokenizer;
+
+#[cfg(test)]
+thread_local! {
+    /// The times this thread has read the whole vocabulary for a state of a body or of
+    /// a raw value's automaton.
+    pub(super) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// A set of ids.
 #[derive(Debug)]
@@ -186,6 +197,26 @@ impl Vocab {
         vocab
     }
 
+    /// Builds and reads now the bodies and automata a call of `ask`'s format may stand
+    /// in, for a server's start: those of one tool that takes an argument of any value, an
+    /// array of any and any others. A format or a vocabulary that holds no such call has
+    /// none to read, and a request that asks for one is told so by name.
+    pub(crate) fn read_for(ask: &Ask<'_>) {
+        let any = json!([{"type": "function", "function": {"name": "f", "parameters": {
+            "type": "object", "properties": {"a": {}, "b": {"type": "array"}}}}}]);
+        if schema::watch(&any, ask).is_err() {
+            return;
+        }
+        let json: Vec<_> = relock(&ask.vocab.json).values().cloned().collect();
+        let raw: Vec<_> = relock(&ask.vocab.raw).values().cloned().collect();
+        for body in json {
+            body.read_all(ask.vocab);
+        }
+        for tags in raw {
+            tags.read_all(ask.vocab);
+        }
+    }
+
     /// The byte length of the longest piece.
     pub(crate) fn longest_piece(&self) -> usize {
         self.longest
@@ -202,16 +233,11 @@ impl Vocab {
     /// A JSON string's body that spells none of `tags`' (none for `None`),
     /// built on first use.
     pub(crate) fn json_str(&self, tags: Option<Ends>) -> Result<Arc<JsonStr>, Refusal> {
-        if let Some(t) = self
-            .json
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&tags)
-        {
+        if let Some(t) = relock(&self.json).get(&tags) {
             return Ok(Arc::clone(t));
         }
         let built = Arc::new(JsonStr::new(tags, Arc::clone(&self.chars))?);
-        let mut cache = self.json.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = relock(&self.json);
         Ok(Arc::clone(cache.entry(tags).or_insert(built)))
     }
 
@@ -222,17 +248,21 @@ impl Vocab {
         ends: Ends,
         tok: &dyn Tokenizer,
     ) -> Result<Arc<RawTags>, Refusal> {
-        if let Some(t) = self
-            .raw
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&ends)
-        {
+        if let Some(t) = relock(&self.raw).get(&ends) {
             return Ok(Arc::clone(t));
         }
         let built = Arc::new(RawTags::new(ends, tok, self)?);
-        let mut cache = self.raw.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = relock(&self.raw);
         Ok(Arc::clone(cache.entry(ends).or_insert(built)))
+    }
+
+    /// The bodies and automata built so far, and the states read of them.
+    #[cfg(test)]
+    pub(crate) fn built(&self) -> (usize, usize) {
+        let (json, raw) = (relock(&self.json), relock(&self.raw));
+        let bodies = json.values().map(|body| body.states_read());
+        let states = bodies.chain(raw.values().map(|tags| tags.states_read()));
+        (json.len() + raw.len(), states.sum())
     }
 
     /// Whether `id` may be text a value holds: a non-empty piece, neither a

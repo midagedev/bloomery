@@ -312,6 +312,8 @@ impl JsonStr {
         if let Some(r) = &relock(&self.read)[state] {
             return r.clone();
         }
+        #[cfg(test)]
+        super::vocab::SCANS.with(|n| n.set(n.get() + 1));
         let n = vocab.n_vocab();
         let (mut ok, mut open) = (Bits::new(n), Bits::new(n));
         for id in 0..n {
@@ -362,10 +364,18 @@ impl JsonStr {
         room == usize::MAX || join.2 + esc_need(self.esc(join.1)) <= room
     }
 
-    /// Reads every state's tokens now: the plain body's at bind, so no step
-    /// reads the vocabulary for it.
+    /// How many states' tokens are read.
+    #[cfg(test)]
+    pub(crate) fn states_read(&self) -> usize {
+        relock(&self.read).iter().flatten().count()
+    }
+
+    /// Reads now the tokens of every state a body stands at, so no step reads the
+    /// vocabulary for one: an escape begins with a `\`, which no tag holds, so
+    /// inside one no part of a tag is open.
     pub(crate) fn read_all(&self, vocab: &Vocab) {
-        for s in 0..ESCS * self.tags() {
+        let n = self.tags();
+        for s in (0..ESCS * n).filter(|s| s / n == usize::from(TEXT) || s % n == 0) {
             self.tokens(s, vocab);
         }
     }

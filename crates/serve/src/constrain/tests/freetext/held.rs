@@ -127,8 +127,8 @@ pub(crate) fn call_ids() -> std::ops::Range<usize> {
 }
 
 /// A watched call says how often its program let in another id than the likeliest at a name: here a model that
-/// has a name in mind the schema does not have, where two are left that part at their third letter. Steps, draft
-/// passes and runs fed ahead count alike. A string's ids are not counted, and a forced call has no count.
+/// has a name in mind the schema does not have, where two are left that part at their third letter. Steps and
+/// draft passes count alike. A string's ids are not counted, and a forced call has no count.
 ///
 /// Mutants: a string's ids counted (a JSON string takes no line feed); only the ids of greedy requests counted.
 #[test]
@@ -189,11 +189,10 @@ fn pass_ends(made: &Made, prompt: usize) -> Vec<usize> {
 /// A held call goes through drafted passes as through steps, its arguments out of the schema's order and a
 /// name begun a second time: whichever of a pass's ids are not the draft's, the pass that ends inside a name
 /// among them, the next one goes on with the names the object has written, so each stands once with its own
-/// value and the call is the one the schema leaves of what the model has in mind. So does a run the program
-/// feeds ahead.
+/// value and the call is the one the schema leaves of what the model has in mind.
 ///
-/// Mutants: `Written::has` answering false; `Walk::ahead` copying a walk without its objects' names (the jump
-/// arm); `Gen::take_back` with the walk as it was lent (a sampled draft): each writes `limit` twice.
+/// Mutants: `Written::has` answering false; `Gen::take_back` with the walk as it was lent (a sampled draft):
+/// each writes `limit` twice.
 #[test]
 fn a_held_call_goes_on_with_its_written_names_across_passes() {
     let tok = bytes_tok();
@@ -290,8 +289,7 @@ fn a_held_call_reads_a_row_whole_only_where_its_best_leaves_the_pick_open() {
                                     continue;
                                 }
                             };
-                            // The step that feeds a run reads its row with it.
-                            if draw == "greedy" && (passing || (can.late && !jump)) {
+                            if draw == "greedy" && (passing || can.late) {
                                 assert_ne!(argmax(at), want.tokens[at], "{what}: row {at}");
                             }
                             if passing && best.is_some() {

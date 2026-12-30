@@ -387,6 +387,8 @@ impl RawTags {
         if let Some(r) = &relock(&self.read)[state] {
             return r.clone();
         }
+        #[cfg(test)]
+        super::vocab::SCANS.with(|n| n.set(n.get() + 1));
         let n = vocab.n_vocab();
         let mut ok = Bits::new(n);
         let mut done = Vec::new();
@@ -404,5 +406,19 @@ impl RawTags {
         let r: Read = (Arc::new(ok), done.into());
         relock(&self.read)[state] = Some(r.clone());
         r
+    }
+
+    /// How many states' tokens are read.
+    #[cfg(test)]
+    pub(crate) fn states_read(&self) -> usize {
+        relock(&self.read).iter().flatten().count()
+    }
+
+    /// Reads now the tokens of every state a value stands at, so no step reads
+    /// the vocabulary for one.
+    pub(crate) fn read_all(&self, vocab: &Vocab) {
+        for s in (0..self.hit.len()).filter(|&s| self.hit[s] == Hit::No) {
+            self.tokens(s, vocab);
+        }
     }
 }

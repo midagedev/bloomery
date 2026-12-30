@@ -85,27 +85,28 @@
 //! request reads its rows as any program's does, and a pass runs through the
 //! opener, the call and its close: a row whose best leaves the program's pick
 //! open is read whole, wherever the pass began. The model spells the text the
-//! program fixes there ([`Walk::let_model_spell`]), so a call takes the passes
-//! its ids take with nothing held, and none of its text is fed apart. A step
-//! launched ahead of the opener was the opener's own: the call after it takes
-//! that step and reads its row. On an engine that drafts greedy requests alone
-//! the greedy watch passes its free text ([`Engine::drafts_watched`]) and steps
-//! its calls. Such a pass reads no row, so it ends with the opener's id
-//! ([`Pick::ends_pass`]): what it ran past that id is taken back as a rejected
-//! proposal is, and the next id is the program's, from the next step. Where the
-//! opener's id
-//! also wrote text past the opener that the program does not start with, the
-//! refusal is returned once that id is taken, after its stop words: a stop
-//! word that matches the opener ends the request as a stop word does.
+//! program fixes there ([`Walk::choose_fixed`]), so a call takes the passes or the
+//! steps its ids take with nothing held, and none of its text is fed apart. A
+//! step launched ahead of the opener was the opener's own: the call after it takes
+//! that step and reads its row, and inside the call no step is launched ahead,
+//! since the program may refuse the argmax it would feed. On an engine that
+//! drafts greedy requests alone the greedy watch passes its free text
+//! ([`Engine::drafts_watched`]) and steps its calls. Such a pass reads no row, so
+//! it ends with the opener's id ([`Pick::ends_pass`]): what it ran past that id
+//! is taken back as a rejected proposal is, and the next id is the program's,
+//! from the next step. Where the opener's id also wrote text past the opener
+//! that the program does not start with, the refusal is returned once that id is
+//! taken, after its stop words: a stop word that matches the opener ends the
+//! request as a stop word does.
 //!
-//! That is the step arm. The jump arm (on by default, [`Slot::schema_jump`])
-//! feeds the ids the program fixes in the calls that read the decisions'
-//! rows. The run that opens the answer, the lead, rides the prompt's call
-//! ([`Gen::take_lead`]), so the step that closes the prompt's call reads the
-//! first decision's row. Each run after a
-//! decision is fed as one call ([`Need::Fill`]): the id just taken and the
-//! run, the call's last id stepped with it ([`Engine::next_after`]), so its
-//! row is the next decision's; a run the bounds cut (the request's budget,
+//! That is the step arm, and a watch's only one. The jump arm (on by default,
+//! [`Slot::schema_jump`]) feeds the ids any other program fixes in the calls
+//! that read the decisions' rows. The run that opens the answer, the lead, rides
+//! the prompt's call ([`Gen::take_lead`]), so the step that closes the prompt's
+//! call reads the first decision's row. Each run after a decision is fed as one
+//! call ([`Need::Fill`]): the id just taken and the run, the call's last id
+//! stepped with it ([`Engine::next_after`]), so its row is the next decision's; a
+//! run the bounds cut (the request's budget,
 //! the cache's positions) is fed without its last id, which the loop then
 //! takes as the step arm does. The call is the engine thread's, run like a
 //! prompt's call (cut on the quantum's grid, a call a round beside other busy
@@ -120,11 +121,9 @@
 //! fixed ids in its history before each draw, so each takes the step arm.
 //! A run shorter than [`MIN_FILL`] ids is taken as the step arm takes it: a
 //! call of one id is no cheaper than the step it replaces. On a drafting
-//! engine either arm's picks ride its passes where it would step, and so do a
-//! watched call's runs: feeding one takes a prompt call and a step and drafts
-//! nothing after it, the time of two or three passes [derived], which write nearly
-//! every run a tool call has; and where a run is fed, its ids would hang on where
-//! the pass before it ended.
+//! engine either arm's picks ride its passes where it would step. A watched
+//! call's runs are a few ids each: feeding one takes a prompt call and a step,
+//! which cost more than the steps or the passes that write it.
 //!
 //! A request runs as a [`Gen`], one engine call at a time, so the engine
 //! thread can make one call of several slots' steps: each running request's
@@ -1073,9 +1072,12 @@ impl Pick {
         history: &[u32],
         of: Row,
     ) -> Option<Result<u32, StepError>> {
-        let walk = self.walk.as_mut().filter(|_| self.lists)?;
-        // An id the program fixes reads no row: this one may hold another step's.
-        if walk.fixed_next() {
+        let walk = self.walk.as_mut()?;
+        // A step reads no row for an id the program fixes: this one may hold another's.
+        if let Some(fixed) = walk.choose_fixed(|| of.argmax(row)) {
+            return Some(fixed);
+        }
+        if !self.lists {
             return None;
         }
         if self.greedy {
@@ -1099,7 +1101,7 @@ impl Pick {
         }
         let walk = self.walk.as_mut().expect("a program that picks");
         let script_active = self.script.as_ref().is_some_and(ScriptGuard::active);
-        let steer = if (self.bias.add.is_empty() && !script_active) || walk.fixes() {
+        let steer = if self.bias.add.is_empty() && !script_active {
             row
         } else {
             self.bias.apply(row, false, &mut self.biased_row);
@@ -4548,9 +4550,9 @@ pub(crate) struct Gen {
     /// at the end of a sequence that the model ended ([`Gen::span_open_chars`]); `None` on a
     /// request whose output is not split.
     think_probe: Option<ThinkSplit>,
-    /// Whether the request takes the jump arm: it follows a program, asks for
-    /// no probabilities, has no think budget and no penalty, and the server
-    /// has the arm on.
+    /// Whether the request takes the jump arm: it follows a program that waits
+    /// for no call of the model's own, asks for no probabilities, has no think
+    /// budget and no penalty, and the server has the arm on.
     jump: bool,
     /// The run being fed, `None` between runs.
     span: Option<Span>,
@@ -4688,13 +4690,6 @@ impl Gen {
         let passes = passes_of(&mut pick, slot.engine.as_ref());
         let steps = passes == Passes::Never;
         let rows = if steps { 1 } else { engine_rows };
-        // Passes that read every row write a watched call as the model spells it, and
-        // the steps between them take the same ids from the same rows.
-        if rows > 1 && passes == Passes::Always {
-            for walk in pick.walk.iter_mut().chain(&mut pick.held) {
-                walk.let_model_spell();
-            }
-        }
         let draft_off = (engine_rows > 1 && steps).then(|| plain_why(p, greedy, &pick));
         struct LentPick(Arc<Mutex<Pick>>);
         impl SamplerDraw for LentPick {
@@ -4773,9 +4768,10 @@ impl Gen {
             }),
             // A think budget's forced close would compete with a run for the
             // ids after it, and a penalized draw reads the ids a run feeds
-            // after it, so a request with either steps.
+            // after it, so a request with either steps. So does a watched one,
+            // whose call takes the engine calls it takes with nothing held.
             jump: slot.jump
-                && p.constraint.is_some()
+                && p.constraint.as_ref().is_some_and(|c| !c.waits_for_call())
                 && p.logprobs.is_none()
                 && p.reasoning_budget.is_none()
                 && !p.sampling.reads_history(),
@@ -4815,7 +4811,7 @@ impl Gen {
     pub(crate) fn logits_out(&mut self) -> Option<&mut [f32]> {
         let k = &mut self.pick;
         let script_active = k.script.as_ref().is_some_and(ScriptGuard::active);
-        let unread = k.walk.as_mut().is_some_and(Walk::fixed_next)
+        let unread = k.walk.as_mut().is_some_and(Walk::fixes)
             || (k.in_free_text() && k.greedy && k.bias.is_empty() && !script_active)
             || (k.greedy
                 && k.sampler.is_none()
@@ -5525,7 +5521,7 @@ impl Gen {
         if !self.tail {
             // A walk with no id fixed ahead that is not spent stands at a
             // pick or inside a free string: it has no run to look along.
-            if !walk.fixed_next() && !walk.spent() {
+            if !walk.fixes() && !walk.spent() {
                 return Ok(None);
             }
             let mut ahead = walk.ahead();
@@ -5534,11 +5530,7 @@ impl Gen {
             }
             self.tail = true;
         }
-        let id = if walk.fixed_next() {
-            walk.choose(&[])?
-        } else {
-            end
-        };
+        let id = if walk.fixes() { walk.choose(&[])? } else { end };
         if let Some(j) = self.tim.jump.as_mut() {
             j.tail += 1;
         }
@@ -5547,9 +5539,7 @@ impl Gen {
 
     /// Whether the ids the program fixes after `tok`, just taken, are fed as
     /// a call: [`MIN_FILL`] of them at least, and no more than the ids the
-    /// request may still generate and the positions the cache has left. None is
-    /// fed of a call that passes write as the model spells it
-    /// ([`Walk::let_model_spell`]). The
+    /// request may still generate and the positions the cache has left. The
     /// run's ids are then taken from the walk and held in [`Gen::span`]. When
     /// the step arm would step the run's last id too (the request may
     /// generate past the run and the cache holds its position), the span's
@@ -5562,7 +5552,7 @@ impl Gen {
         let Some(walk) = self.pick.walk.as_mut() else {
             return false;
         };
-        if walk.model_spells() || !walk.fixed_next() {
+        if !walk.fixes() {
             return false;
         }
         let (n, len) = (self.n, self.generated.len());
@@ -5587,15 +5577,13 @@ impl Gen {
         let mut feed = Vec::with_capacity(run.len() + 1);
         feed.push(tok);
         feed.extend_from_slice(&run[..run.len() - usize::from(!close)]);
-        // A step launched ahead fed `tok` already.
-        let fed = usize::from(std::mem::take(&mut self.fed_ahead));
         if let Some(j) = self.tim.jump.as_mut() {
             j.spans += 1;
-            j.span_ids += feed.len() - fed;
+            j.span_ids += feed.len();
         }
         self.span = Some(Span {
             feed,
-            fed,
+            fed: 0,
             run,
             close,
         });

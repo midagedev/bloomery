@@ -53,9 +53,9 @@
 //! A greedy pick is the largest logit among the allowed ids, ties to the lowest
 //! id ([`sampling::greedy_in`]): the engine's argmax rule over the allowed set.
 //! The walk reads no row at an id every head fixes alike: a forced id, or the
-//! only child of a choice's node ([`Walk::fixed_next`]). In a watched call whose text
-//! the model spells ([`Walk::let_model_spell`]) that holds where one id alone can
-//! write it, and elsewhere the pick is the greedy one among those that can.
+//! only child of a choice's node ([`Walk::fixes`]). In a watched call, whose text the
+//! model spells, the id there is the row's argmax where that writes the text, and the
+//! program's own where it does not ([`Walk::choose_fixed`]).
 //!
 //! Elsewhere a pick asks the program about the row's best ids alone where they
 //! decide it, one id at a time ([`Walk::admits`]), and reads the vocabulary only
@@ -302,8 +302,8 @@ impl Ids {
     }
 
     /// The ids that write `text`, these ids' own, from its byte `at` on: those of
-    /// them that begin there, or, inside one of them, the id that writes the rest
-    /// of it and those after it. `None` where no id writes that rest alone.
+    /// them that begin there, or, inside one of them, the longest ids that write the
+    /// rest of it and those after it. `None` where no id writes a byte of that rest.
     fn left(&self, text: &str, at: usize, vocab: &Vocab) -> Option<Left> {
         let mut read = 0;
         for taken in self.ids.len() - self.spelt..=self.ids.len() {
@@ -317,10 +317,19 @@ impl Ids {
                 });
             }
             if next > at {
-                let writes = vocab.writing(&text.as_bytes()[at..next]);
-                let rest = writes.iter().copied().find(|&id| vocab.is_text(id))?;
-                let ids: Arc<[u32]> = [&[rest], &self.ids[taken..]].concat().into();
+                let (mut ids, mut from) = (Vec::new(), at);
+                while from < next {
+                    let (id, end) = (from + 1..=next).rev().find_map(|end| {
+                        let writes = vocab.writing(&text.as_bytes()[from..end]);
+                        let id = writes.iter().copied().find(|&id| vocab.is_text(id))?;
+                        Some((id, end))
+                    })?;
+                    ids.push(id);
+                    from = end;
+                }
+                ids.extend_from_slice(&self.ids[taken..]);
                 let spelt = ids.len();
+                let ids = ids.into();
                 return Some(Left::new(&Ids { ids, spelt, at }));
             }
             read += (self.ids.get(taken)).map_or(0, |&id| vocab.bytes(id).len());
@@ -2774,14 +2783,6 @@ enum Ctx {
         /// Its bytes so far where it is a name ([`Part::Name`]), else empty.
         said: Vec<u8>,
     },
-    /// In a watched program's text ([`Step::Forced`]), the step before its last
-    /// frame's place, at a byte from which the program has no ids to write the rest
-    /// with ([`Ids::left`]): a token of the model's own cut it there.
-    Text {
-        at: usize,
-        /// The ids that write more of it or go on past it, ascending, once read.
-        ends: Option<Arc<[u32]>>,
-    },
     /// In a choice of a watched program ([`Step::Word`]), past the first `said`
     /// bytes of its option `of`.
     Word {
@@ -2979,7 +2980,6 @@ impl Head {
             Ctx::Num { at, .. } => (4, *at as usize, 0, 0),
             Ctx::Space { at, .. } => (5, at.chars, usize::from(at.line), 0),
             Ctx::Word { of, said, .. } => (6, *of, *said, 0),
-            Ctx::Text { at, .. } => (7, *at, 0, 0),
         }
     }
 
@@ -3232,8 +3232,6 @@ pub(crate) struct Walk {
     vocab: Arc<Vocab>,
     /// Whether the program is a watched call's ([`Env::watched`]).
     by_text: bool,
-    /// Whether the model spells the text the program fixes ([`Walk::let_model_spell`]).
-    model_spells: bool,
     taken: usize,
     picks: Picks,
     watch: Option<Watch>,
@@ -3284,7 +3282,6 @@ impl Walk {
             rules: Arc::clone(&c.rules),
             vocab: Arc::clone(&c.vocab),
             by_text: c.by_text,
-            model_spells: false,
             taken: 0,
             picks: Picks::default(),
             watch: c.watch.clone(),
@@ -3300,24 +3297,9 @@ impl Walk {
         self.waiting.is_some() && self.heads.is_empty()
     }
 
-    /// From here the model spells the text a watched call's program fixes: where more ids
-    /// than the program's own write it, the pick is the likeliest of them, by the greedy
-    /// rule for every request, so a sampled one draws no more often than where the program's
-    /// own id is taken. For a request whose passes read every row: its draft writes the
-    /// markup as the model would, and an id swapped for another of the same text would end
-    /// the pass there. Any other program keeps its own ids.
-    pub(crate) fn let_model_spell(&mut self) {
-        self.model_spells = self.by_text;
-    }
-
-    /// Whether the model spells the program's text ([`Walk::let_model_spell`]): no run of
-    /// it is fed.
-    pub(crate) fn model_spells(&self) -> bool {
-        self.model_spells
-    }
-
     /// Whether the program is a watched call's: its picks count
-    /// [`Picks::overruled`].
+    /// [`Picks::overruled`], and the model spells the text it fixes
+    /// ([`Walk::choose_fixed`]).
     pub(crate) fn by_text(&self) -> bool {
         self.by_text
     }
@@ -3794,26 +3776,22 @@ impl Walk {
         }
     }
 
-    /// Moves `h`, past the step of `f`, back to byte `at` of its text: on the ids
-    /// the program writes the rest with, or, in a watched program where it has none
-    /// ([`Ids::left`]), on any that write it. `false` where another program holds
-    /// none for that byte.
+    /// Moves `h`, past the step of `f`, back to byte `at` of its text, on the ids that
+    /// write the rest: the program's own, or, in a watched program where a token of the
+    /// model's cut one of those, others up to the next of them ([`Ids::left`]). `false`
+    /// where there are none.
     fn stand(&self, h: &mut Head, f: &Forced, at: usize) -> bool {
         h.ctx = Ctx::Idle;
-        h.forced = if at == f.text.len() {
-            Left::default()
-        } else if !self.by_text {
-            match f.rest(at) {
-                Some(rest) => Left::new(rest),
-                None => return false,
-            }
-        } else if let Some(left) = f.ids.left(&f.text, at, &self.vocab) {
-            left
+        let left = if at == f.text.len() {
+            Some(Left::default())
+        } else if self.by_text {
+            f.ids.left(&f.text, at, &self.vocab)
         } else {
-            h.ctx = Ctx::Text { at, ends: None };
-            Left::default()
+            f.rest(at).map(Left::new)
         };
-        true
+        let stands = left.is_some();
+        h.forced = left.unwrap_or_default();
+        stands
     }
 
     /// Where the name `h` is in, no member's own text, spells one its object
@@ -4144,9 +4122,7 @@ impl Walk {
                 && match &h.ctx {
                     Ctx::Free { ends, .. } => ends.is_none(),
                     Ctx::Num { ends, at, .. } => ends.is_none() && at.whole(),
-                    Ctx::Space { ends, .. } | Ctx::Word { ends, .. } | Ctx::Text { ends, .. } => {
-                        ends.is_none()
-                    }
+                    Ctx::Space { ends, .. } | Ctx::Word { ends, .. } => ends.is_none(),
                     _ => false,
                 };
             if !wants {
@@ -4161,13 +4137,11 @@ impl Walk {
                 },
                 Ctx::Space { at, .. } => self.past_blanks(h, Some(*at), &mut past),
                 Ctx::Word { .. } => self.word_ends(h, &mut past),
-                Ctx::Text { .. } => self.text_ends(h, &mut past),
                 _ => self.ends_of(h, &mut past),
             };
             if let Ctx::Free { ends, .. }
             | Ctx::Num { ends, .. }
             | Ctx::Word { ends, .. }
-            | Ctx::Text { ends, .. }
             | Ctx::Space { ends, .. } = &mut self.heads[i].ctx
             {
                 *ends = Some(read);
@@ -4317,9 +4291,7 @@ impl Walk {
         let ends = |e: &'a Option<Arc<[u32]>>| e.iter().flat_map(|e| e.iter().copied());
         match &h.ctx {
             Ctx::Done => Box::new(self.stops().iter().copied()),
-            Ctx::Space { ends: e, .. } | Ctx::Word { ends: e, .. } | Ctx::Text { ends: e, .. } => {
-                Box::new(ends(e))
-            }
+            Ctx::Space { ends: e, .. } | Ctx::Word { ends: e, .. } => Box::new(ends(e)),
             Ctx::Trie { prog, step, node } => match &prog.steps[*step] {
                 Step::Pick(t) => Box::new(t.nodes[*node].kids.iter().map(|&(id, _)| id)),
                 _ => Box::new(std::iter::empty()),
@@ -4459,9 +4431,7 @@ impl Walk {
         };
         match &h.ctx {
             Ctx::Done => Box::new(move |id| self.stops().contains(&id)),
-            Ctx::Space { ends: e, .. } | Ctx::Word { ends: e, .. } | Ctx::Text { ends: e, .. } => {
-                Box::new(ends(e))
-            }
+            Ctx::Space { ends: e, .. } | Ctx::Word { ends: e, .. } => Box::new(ends(e)),
             Ctx::Trie { prog, step, node } => match &prog.steps[*step] {
                 Step::Pick(t) => {
                     let kids = &t.nodes[*node].kids;
@@ -4656,12 +4626,6 @@ impl Walk {
                     }
                 }
             }
-            Ctx::Text { at, ends: e } => {
-                if ends(&e) {
-                    h.ctx = Ctx::Text { at, ends: e };
-                    self.text_into(h, id, out);
-                }
-            }
             Ctx::Space { at, ends: e } => {
                 if !ends(&e) {
                     return;
@@ -4788,17 +4752,10 @@ impl Walk {
         }
     }
 
-    /// Whether the next id is the program's alone to give: one every head
-    /// fixes alike, a forced id or the only child of a choice's node, and where
-    /// the model spells the text ([`Walk::let_model_spell`]) one no other id could stand for.
-    /// [`Walk::choose`] reads no row for it.
-    pub(crate) fn fixed_next(&mut self) -> bool {
-        self.fixes()
-            && !(self.model_spells && self.heads.iter().any(|h| !self.splits(h).is_empty()))
-    }
-
-    /// Whether every head fixes the next id alike, however the model may spell its
-    /// text: the pick there is no draw, and neither a bias nor a filter steers it.
+    /// Whether the program fixes the next id: one every head does, a forced id or the
+    /// only child of a choice's node, with no other id that chooses between the heads
+    /// or goes on past the text. The pick there is no draw, neither a bias nor a filter
+    /// steers it, and no logit is read for it ([`Walk::choose_fixed`]).
     pub(crate) fn fixes(&mut self) -> bool {
         self.settle();
         self.fixed_id().is_some()
@@ -4807,14 +4764,40 @@ impl Walk {
     fn fixed_id(&self) -> Option<u32> {
         let (first, rest) = self.heads.split_first()?;
         let id = first.fixed()?;
-        if self.by_text {
-            if self.heads.iter().any(|h| !h.forced.ons().is_empty()) {
-                return None;
-            }
-        } else if self.heads.iter().any(|h| self.joining(h).is_some()) {
-            return None;
+        let goes_on = |h: &Head| match self.by_text {
+            true => !h.forced.ons().is_empty(),
+            false => self.joining(h).is_some(),
+        };
+        let alike = rest.iter().all(|h| h.fixed() == Some(id));
+        (alike && !self.heads.iter().any(goes_on) && !self.parts()).then_some(id)
+    }
+
+    /// Whether an id writes more of one head's text than another head's shares, in a
+    /// watched call: `=com` where the heads' texts are `=command>` and `=content>`, whose
+    /// own next id is `=` alike. The model picks an argument with it.
+    fn parts(&self) -> bool {
+        if !self.by_text || self.heads.len() < 2 {
+            return false;
         }
-        rest.iter().all(|h| h.fixed() == Some(id)).then_some(id)
+        let left = |h| {
+            let text = self.forced_text(h);
+            text.map_or(&[][..], |(f, at)| &f.text.as_bytes()[at..f.plain(at)])
+        };
+        let first = left(&self.heads[0]);
+        let shared = |h| {
+            first
+                .iter()
+                .zip(left(h))
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
+        let shared = self.heads.iter().map(shared).min().unwrap_or(0);
+        self.heads.iter().map(left).any(|text| {
+            (shared + 1..=text.len().min(self.vocab.longest_piece())).any(|end| {
+                let writes = self.vocab.writing(&text[..end]);
+                writes.iter().any(|&id| self.vocab.is_text(id))
+            })
+        })
     }
 
     /// Where `h`'s last forced id ends the text before a JSON string: the
@@ -4851,12 +4834,9 @@ impl Walk {
             return None;
         };
         if self.by_text {
-            return Some(match h.ctx {
-                Ctx::Text { at, .. } => (f, at),
-                // Its first ids stand at its start, whatever they spell.
-                _ if h.forced.taken == 0 => (f, h.forced.at().unwrap_or(0)),
-                _ => (f, h.forced.at()?),
-            });
+            // Its first ids stand at its start, whatever they spell.
+            let start = (h.forced.taken == 0).then_some(0);
+            return Some((f, h.forced.at().or(start)?));
         }
         let at = h.forced.at()?;
         f.text.is_char_boundary(at).then_some((f, at))
@@ -4867,20 +4847,6 @@ impl Walk {
     fn writes(&self, f: &Forced, at: usize, id: u32) -> bool {
         let left = f.text.as_bytes().get(at..f.plain(at)).unwrap_or_default();
         self.vocab.is_text(id) && left.starts_with(self.vocab.bytes(id))
-    }
-
-    /// The ids that write more of the text `h` stands in ([`Ctx::Text`]) or go on
-    /// past its end, ascending.
-    fn text_ends(&self, h: &Head, past: &mut Past) -> Arc<[u32]> {
-        let Some((f, at)) = self.forced_text(h) else {
-            return Arc::from([]);
-        };
-        let tag = f.tag(at).filter(|t| t.at == at).map(|t| t.id);
-        let mut found = self.spellings(f, at, None);
-        found.extend(tag);
-        found.extend(self.run_ons(h, past).iter());
-        found.sort_unstable();
-        found.into()
     }
 
     /// The heads `h`, in a watched program's text, leads to once it takes `id`,
@@ -4897,12 +4863,11 @@ impl Walk {
             return;
         };
         let bytes = self.vocab.bytes(id);
-        let tag = f.tag(at).is_some_and(|t| t.at == at && t.id == id);
-        if tag || self.writes(f, at, id) {
+        if self.writes(f, at, id) {
             if self.stand(&mut h, f, at + bytes.len()) {
                 out.push(h);
             }
-        } else if matches!(h.ctx, Ctx::Text { .. }) || h.forced.ons().binary_search(&id).is_ok() {
+        } else if h.forced.ons().binary_search(&id).is_ok() {
             self.eat(h.after(), &bytes[f.text.len() - at..], id, out);
         }
     }
@@ -5002,11 +4967,11 @@ impl Walk {
     /// children of a choice's nodes, up to the next decision, the next free
     /// string or the program's end, and at most `max` of them. The walk stands
     /// past them, as [`Walk::choose`] would leave it after each; a run is
-    /// what `choose` gives for as long as [`Walk::fixed_next`] holds, so it
+    /// what `choose` gives for as long as [`Walk::fixes`] holds, so it
     /// reads no row.
     pub(crate) fn forced_run(&mut self, max: usize) -> Result<Vec<u32>, StepError> {
         let mut run = Vec::new();
-        while run.len() < max && self.fixed_next() {
+        while run.len() < max && self.fixes() {
             run.push(self.choose(&[])?);
         }
         Ok(run)
@@ -5019,12 +4984,12 @@ impl Walk {
         self.choose_by(row, row, &mut Draw::Greedy)
     }
 
-    /// The next id: the fixed one, as the model spells it where it does
-    /// ([`Walk::let_model_spell`]), or `draw`'s pick from `row` among the ids
-    /// the program allows here; the walk then stands past it. `evidence` is the
-    /// engine's own row, the one a decision's logits are read from ([`Kid`]): `row` is
-    /// a copy a bias or the script filter changed to steer the pick, and the
-    /// evidence of a choice is what the model scored, not what steered it. A stop id
+    /// The next id: the fixed one ([`Walk::choose_fixed`]), or `draw`'s pick from `row`
+    /// among the ids the program allows here; the walk then stands past it.
+    ///
+    /// `evidence` is the engine's own row, the one a decision's logits are read from
+    /// ([`Kid`]): `row` is a copy a bias or the script filter changed to steer the pick,
+    /// and the evidence of a choice is what the model scored, not what steered it. A stop id
     /// before the program is spent, or a drawn id the program does not allow,
     /// is an error, and so is a pick of a waiting walk: its free text is the
     /// request's own draw, which the walk only watches ([`Walk::saw`]).
@@ -5037,27 +5002,34 @@ impl Walk {
         if self.waiting() {
             return Err(self.stuck("a waiting walk picks nothing: free text is the request's own"));
         }
-        self.settle();
-        let id = match self.fixed_id() {
-            Some(id) => self.spelled(id, row),
-            None => {
-                self.prime();
-                self.pick(row, evidence, draw)?
-            }
-        };
+        let argmax = || sampler::argmax((0..=u32::MAX).zip(evidence.iter().copied())).0;
+        if let Some(fixed) = self.choose_fixed(argmax) {
+            return fixed;
+        }
+        self.prime();
+        let id = self.pick(row, evidence, draw)?;
         self.take(id)
     }
 
-    /// The id that writes the text the program fixes here, `id` its own: where the model
-    /// spells it, the largest logit of `row` among the ids that write it, and `id` where
-    /// none has one.
-    fn spelled(&self, id: u32, row: &[f32]) -> u32 {
-        if !self.model_spells {
-            return id;
-        }
-        sampling::greedy_in(row, self.choices(row.len()))
-            .filter(|&spelled| row[spelled as usize].is_finite())
-            .unwrap_or(id)
+    /// The id where the program fixes it ([`Walk::fixes`]), taken; `None`, the walk where
+    /// it was, elsewhere. `argmax` is its row's, all it needs of the row.
+    pub(crate) fn choose_fixed(
+        &mut self,
+        argmax: impl FnOnce() -> u32,
+    ) -> Option<Result<u32, StepError>> {
+        self.settle();
+        let id = self.fixed_by(argmax)?;
+        Some(self.take(id))
+    }
+
+    /// The id the program fixes here. The model spells a watched call's text: there it is
+    /// the row's `argmax` where that writes the text, for a sampled request too, so a
+    /// draft that writes the markup as the model would misses at none of it. Where the
+    /// model wants other text, and in any other program, it is the program's own.
+    fn fixed_by(&self, argmax: impl FnOnce() -> u32) -> Option<u32> {
+        let own = self.fixed_id()?;
+        let spelt = self.by_text.then(argmax).filter(|&id| self.admitted(id));
+        Some(spelt.unwrap_or(own))
     }
 
     /// Whether a pick here may leave its row unread or read its best alone
@@ -5068,9 +5040,9 @@ impl Walk {
     }
 
     /// Whether the next id needs no logit read once the engine names its row's `argmax`: the
-    /// id is fixed and no other could write its text, or it is `argmax` itself.
+    /// program fixes it, or it is `argmax` itself.
     pub(crate) fn settled_by(&mut self, argmax: u32) -> bool {
-        self.picks_unread() && (self.fixed_next() || self.allows(argmax))
+        self.fixes() || self.picks_unread() && self.allows(argmax)
     }
 
     /// Whether the program allows `id` here, a pick's place ([`Walk::settle`]).
@@ -5085,18 +5057,14 @@ impl Walk {
     }
 
     /// [`Walk::choose`] where the pick is `argmax`, the engine's own of the row it is made
-    /// from: the id the program fixes, another that writes its text where the model spells it
-    /// ([`Walk::let_model_spell`]), or one it allows. `None`, the walk where it was, where
-    /// the pick is another id: one the program fixes, or one that needs logits.
+    /// from: the id the program fixes, or one it allows. `None`, the walk where it was,
+    /// where the pick is another id: one the program fixes, or one that needs logits.
     pub(crate) fn choose_top(&mut self, argmax: u32) -> Option<Result<u32, StepError>> {
-        if !self.picks_unread() {
-            return None;
-        }
-        match self.fixed_id() {
-            Some(id) if id == argmax || self.model_spells && self.allows(argmax) => {}
-            Some(_) => return None,
-            None if self.allows(argmax) => self.count_pick(),
-            None => return None,
+        self.settle();
+        match self.fixed_by(|| argmax) {
+            Some(id) if id == argmax => {}
+            None if self.picks_unread() && self.allows(argmax) => self.count_pick(),
+            _ => return None,
         }
         Some(self.take(argmax))
     }
@@ -5111,20 +5079,14 @@ impl Walk {
         n: usize,
         draw: &mut Draw<'_>,
     ) -> Option<Result<u32, StepError>> {
+        let (&top, &last) = (best.first()?, best.last()?);
+        if let Some(fixed) = self.choose_fixed(|| top.0) {
+            return Some(fixed);
+        }
         if !self.picks_unread() {
             return None;
         }
-        if self.fixed_next() {
-            return self.fixed_id().map(|id| self.take(id));
-        }
-        if self.fixed_id().is_some() {
-            // The first of the list that writes the text is the row's likeliest that does.
-            let writes = |&&(id, l): &&(u32, f32)| l.is_finite() && self.admitted(id);
-            let &(id, _) = best.iter().find(writes)?;
-            return Some(self.take(id));
-        }
         self.prime();
-        let (&top, &last) = (best.first()?, best.last()?);
         let heads: Vec<_> = self.heads.iter().map(|h| self.admits(h)).collect();
         let allowed = |&(id, _): &(u32, f32)| heads.iter().any(|admits| admits(id));
         let allowed: Vec<(u32, f32)> = match draw {
@@ -5355,9 +5317,7 @@ impl Walk {
             // The forced id before a string, a token that joins it and the
             // string's start ([`Walk::joining`]), or another spelling of the
             // forced text ([`Walk::split_rest`]).
-            [h] if !h.forced.is_empty() || matches!(h.ctx, Ctx::Text { .. }) => {
-                &mut self.picks.free
-            }
+            [h] if !h.forced.is_empty() => &mut self.picks.free,
             [h] if matches!(h.ctx, Ctx::Done) => return,
             heads => {
                 let value = |h: &Head| matches!(h.ctx, Ctx::Free { .. } | Ctx::Num { .. });
@@ -5392,7 +5352,6 @@ impl Walk {
                 }
             }
             Ctx::Space { .. } => "the row holds no token whitespace may go on with",
-            Ctx::Text { .. } => "the row holds no token the program's text may go on with",
             Ctx::Num { .. } => "the row holds no token a number may take",
             Ctx::Idle => "the walk stands between steps",
         }
@@ -5813,7 +5772,7 @@ mod tests {
             )
             .watched(&watch);
             let mut walk = Walk::new(&c, false);
-            while walk.fixed_next() {
+            while walk.fixes() {
                 walk.choose(&[]).unwrap();
             }
             walk.choose_by(&evidence, &evidence, &mut Draw::Greedy)

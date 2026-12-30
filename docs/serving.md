@@ -1749,9 +1749,10 @@ A key file line can narrow its key with fields after it, separated by whitespace
 `bloomery-serve: request <task id> <endpoint path>: prompt <N> ids (<C> reused) in <S> s, <R> ids/s; generated <G> ids
 in <S> s, <R> ids/s; stop <reason>; ctx <n_past>/<n_ctx>`. `<reason>` is `eos`, `stop`, `length`, `cancel` or `error`.
 A request that followed a program (a forced or watched tool call, a JSON `response_format`) ends the line with
-`; constrained jump` or `; constrained step`, the arm it took; one that followed none (no tools, or tools the watch
-does not serve) has no suffix. A watched call (`tool_choice: auto`) adds `, <n> overruled` where the server let in
-another id than the model's likeliest one `<n>` times, at a tool's or an argument's name, a listed value or the call's markup.
+`; constrained jump` or `; constrained step`, the arm it took (section 11.4; a watched call's is `step`); one that
+followed none (no tools, or tools the watch does not serve) has no suffix. A watched call (`tool_choice: auto`) adds
+`, <n> overruled` where the server let in another id than the model's likeliest one `<n>` times, at a tool's or an
+argument's name, a listed value or the call's markup.
 A request that generates for more than 30 s prints a shorter `generating` line every 30 s. A request of several choices
 prints one line a choice.
 
@@ -2527,24 +2528,32 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
   of section 11.4: the call is then held to a wider schema, as the next item says. Muse Spark's replies, Inkling 2's and
   Qwen3-Coder's bare first call are not watched.
 - **What a watch costs.** While a watched reply is free text, reasoning included, the request takes the steps, the draft
-  passes and the logits reads it would take without the watch, and writes the same ids. A draft that takes sampled
-  requests goes on through the opener, the names and the markup: a pass ends where the draft missed or the program
-  overruled it, as it ends at a miss with nothing held, and no part of the call is fed apart. A call whose ids the
-  program all allows takes the passes the same ids take without the watch. Where the program fixes the text the model
-  spells it in tokens of its own: the id is the likeliest of those that write the text, for a sampled request too, and
-  neither `logit_bias` nor `output_lang` moves it. The rows are read only as far as a pick needs:
+  passes and the logits reads it would take without the watch, and writes the same ids. In a call no part of the text is
+  fed apart: a call whose ids the program all allows takes the steps or the passes the same ids take without the watch.
+  A draft that takes sampled requests goes on through the opener, the names and the markup: a pass ends where the draft
+  missed or the program overruled it, as it ends at a miss with nothing held. A model served with no draft takes one step
+  an id, held or not. Where the program fixes the text the model spells it in tokens of its own: the id is its likeliest
+  one where that writes the text, and the program's own where the model wants other text, for a sampled request too, and
+  neither `logit_bias` nor `output_lang` moves it. A token that goes on into one argument's name and not another's is a
+  choice, not fixed text, and the request draws it. The rows are read only as far as a pick needs:
   - A greedy request takes a row's likeliest id with no logit read where the program allows it, and so does a sampled
     one where the program fixes the text.
-  - Any other row is read as its 64 best logits, and the id is picked among those the program allows.
+  - Any other row of a pass is read as its 64 best logits, and the id is picked among those the program allows.
   - A row those do not decide is read whole, for that one id: a number's digits can all lie past the 64 best.
+  - A sampled request's step reads its row whole, as it does without the watch, but none where the program fixes the
+    text.
 
   The id is the one the whole row gives in every case. A request reads whole rows inside a call with `logprobs`,
   `logit_bias` or `output_lang`, with `top_k` 0 or below, with `top_k` over 64 (the penalties' window added where they
   are on), and with a sampler that reads whole rows outside a call too (DRY, XTC, typical-p, top-n-sigma, dynamic
   temperature, mirostat, a `samplers` list of its own order). A forced call and a `response_format` read their rows the
   same way.
-  The Metal server's drafts serve the free text of a greedy request, end their pass with the opener and leave its calls
-  to plain steps; behind a call, and in the next turn on the same slot, they propose again.
+  Two servers do more for a greedy request with nothing held. The Metal server's drafts serve the free text of a greedy
+  request, end their pass with the opener and leave its calls to plain steps; behind a call, and in the next turn on the
+  same slot, they propose again. A server that launches a greedy request's next step before it has read the last one's id
+  (Qwen4 with no draft) launches none inside a call, since the program may refuse that id.
+  What the picks inside a call read of the whole vocabulary is read as the server starts (0.24 s for Qwen4's and 0.23 s
+  for V4.1's, on an Apple M4 Pro), so the first call waits for none of it.
 - **The same tools again.** The server keeps the programs of the tools it was sent last, up to 64 MiB of them, and a
   request under `"auto"` whose `tools` are the same JSON, its keys in the same order, takes its program from there. Tools
   whose text is past what one program may hold (16 MiB) are refused a program before any of it is tokenised.
@@ -2725,8 +2734,9 @@ Structured output is served for `response_format` of type `json_schema` or `json
   change), and the default arm's gap to the free no-thinking answer is +2.0 points (p 0.125): the effort line this
   template writes at its default stays in the render, so the default arm is not the no-thinking arm byte for byte.
 - **The jump arm.** By default each run of ids the schema fixes is fed as one call instead of one step each, so a fixed
-  run costs one engine call. A watched call is fed its runs only where its ids are stepped: a draft that takes every
-  request writes them in its passes (section 11.3, "What a watch costs"), and `spans` is then 0.
+  run costs one engine call. A watched call takes the step arm whatever the setting: its runs are a few ids each, and
+  feeding one costs more than the steps or passes that write it (section 11.3, "What a watch costs"). Its `arm` is `step`
+  and its `spans` 0.
   `BLOOMERY_SCHEMAJUMP=off` returns to stepping every id. The two arms give the same text and finish reason; their token
   lists can differ in the last id, and a decision inside a rounding tie can differ. A request that asks for `logprobs`
   or sets a penalty takes the step arm. `bloomery-serve-metal` reads no `BLOOMERY_SCHEMAJUMP`: a set one is refused at
