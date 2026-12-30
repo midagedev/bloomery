@@ -369,6 +369,14 @@ pub trait Pick<T: Target> {
     /// The id taken at row `r` of `t`'s last call (a step's row 0, or row
     /// `r` of a verify waiting for its commit), whose argmax is `argmax`.
     fn pick(&mut self, t: &mut T, r: usize, argmax: u32) -> Result<u32, T::Error>;
+
+    /// Whether the pass ends with the id just taken, whatever the proposal
+    /// holds after it: that id is the pass's last kept, as one that ends the
+    /// answer is ([`stops_after`]). Asked once after each pick. The default
+    /// ends none.
+    fn ends_pass(&mut self) -> bool {
+        false
+    }
 }
 
 /// The greedy pick: each row's argmax. It reads nothing back.
@@ -382,6 +390,32 @@ impl<T: Target> Pick<T> for Argmax {
     }
 }
 
+/// The greedy pick told to a closure: each row's argmax, handed to `hear`,
+/// which says whether the pass ends with it ([`Pick::ends_pass`]). It reads
+/// nothing back, so a verify that keeps no row's logits takes it too.
+pub struct Told<F> {
+    hear: F,
+    ends: bool,
+}
+
+impl<F: FnMut(u32) -> bool> Told<F> {
+    /// The pick told to `hear`.
+    pub fn to(hear: F) -> Told<F> {
+        Told { hear, ends: false }
+    }
+}
+
+impl<T: Target, F: FnMut(u32) -> bool> Pick<T> for Told<F> {
+    fn pick(&mut self, _t: &mut T, _r: usize, argmax: u32) -> Result<u32, T::Error> {
+        self.ends = (self.hear)(argmax);
+        Ok(argmax)
+    }
+
+    fn ends_pass(&mut self) -> bool {
+        self.ends
+    }
+}
+
 /// The sampled pick: each row's id drawn by the closure from that row's
 /// logits ([`RowLogits::row_logits`]), one call a taken id.
 pub struct Sample<F>(pub F);
@@ -392,10 +426,30 @@ impl<T: RowLogits, F: FnMut(&[f32]) -> u32> Pick<T> for Sample<F> {
     }
 }
 
-/// A row picker that can draw directly from compact best `(id, logit)` pairs
-/// ([`BestPick::pick_best`]) and falls back to a full logits row
-/// ([`BestPick::pick_row`]).
+/// A row picker that takes the row's argmax unread where that is its pick
+/// ([`BestPick::takes_argmax`]), can draw directly from compact best
+/// `(id, logit)` pairs ([`BestPick::pick_best`]) and falls back to a full
+/// logits row ([`BestPick::pick_row`]).
 pub trait BestPick {
+    /// Whether the next id is its row's argmax, no logit read: the caller
+    /// takes it and tells the picker ([`BestPick::took`]). The default reads
+    /// the row.
+    fn takes_argmax(&self) -> bool {
+        false
+    }
+
+    /// The row's argmax was taken as the next id. Called only while
+    /// [`BestPick::takes_argmax`] holds.
+    fn took(&mut self, argmax: u32) {
+        let _ = argmax;
+    }
+
+    /// Whether the pass ends with the id just taken ([`Pick::ends_pass`]).
+    /// The default ends none.
+    fn ends_pass(&mut self) -> bool {
+        false
+    }
+
     /// Draw an id from a full vocabulary-sized logits row.
     fn pick_row(&mut self, row: &[f32]) -> u32;
 
@@ -413,20 +467,36 @@ impl<F: FnMut(&[f32]) -> u32> BestPick for F {
     }
 }
 
-/// The sampled pick that reads only a row's best: it draws directly from
-/// compact `(id, logit)` pairs ([`RowLogits::row_best_pairs`]) when both the
-/// target and [`BestPick::pick_best`] provide them, and falls back to
-/// [`RowLogits::row_best`] otherwise.
-pub struct SampleBestPairs<'a, P: BestPick + ?Sized>(pub &'a mut P);
+/// The pick of a request's draw. A row whose argmax the draw takes
+/// ([`BestPick::takes_argmax`]) is not read. Of any other a draw that reads
+/// only its `best` logits is handed the compact `(id, logit)` pairs
+/// ([`RowLogits::row_best_pairs`]) when both the target and
+/// [`BestPick::pick_best`] provide them and [`RowLogits::row_best`]
+/// otherwise; a draw that reads the row whole, [`RowLogits::row_logits`].
+pub struct Drawn<'a, P: BestPick + ?Sized> {
+    pub draw: &'a mut P,
+    pub best: bool,
+}
 
-impl<T: RowLogits, P: BestPick + ?Sized> Pick<T> for SampleBestPairs<'_, P> {
-    fn pick(&mut self, t: &mut T, r: usize, _argmax: u32) -> Result<u32, T::Error> {
+impl<T: RowLogits, P: BestPick + ?Sized> Pick<T> for Drawn<'_, P> {
+    fn pick(&mut self, t: &mut T, r: usize, argmax: u32) -> Result<u32, T::Error> {
+        if self.draw.takes_argmax() {
+            self.draw.took(argmax);
+            return Ok(argmax);
+        }
+        if !self.best {
+            return Ok(self.draw.pick_row(t.row_logits(r)?));
+        }
         if let Some(pairs) = t.row_best_pairs(r)?
-            && let Some(id) = self.0.pick_best(pairs)
+            && let Some(id) = self.draw.pick_best(pairs)
         {
             return Ok(id);
         }
-        Ok(self.0.pick_row(t.row_best(r)?))
+        Ok(self.draw.pick_row(t.row_best(r)?))
+    }
+
+    fn ends_pass(&mut self) -> bool {
+        self.draw.ends_pass()
     }
 }
 
@@ -621,8 +691,8 @@ impl<T: Target, A: Picking<T>, P: Pick<T>> Advance<T> for Picked<'_, A, P> {
 /// One verify of the proposal in `rows`, [`Width::run`] at the proposal's
 /// width: each row's id taken by `pick` in position order, the rows through
 /// the first whose id is not the proposal's next, or ends the answer
-/// ([`stops_after`]), kept, the draft hearing of them before the rest is
-/// taken back.
+/// ([`stops_after`]) or the pass ([`Pick::ends_pass`]), kept, the draft
+/// hearing of them before the rest is taken back.
 struct VerifyRows<'a, T, D, P> {
     t: &'a mut T,
     draft: &'a mut D,
@@ -663,7 +733,8 @@ impl<T: Verify, D: Draft<T>, P: Pick<T>> VerifyRows<'_, T, D, P> {
         let mut kept = R;
         for (r, (id, &a)) in taken.iter_mut().zip(&argmax).enumerate() {
             *id = self.pick.pick(self.t, r, a)?;
-            if stops_after(&rows, r, *id, |i| self.t.ends_answer(i)) {
+            let ends = self.pick.ends_pass();
+            if ends || stops_after(&rows, r, *id, |i| self.t.ends_answer(i)) {
                 kept = r + 1;
                 break;
             }
@@ -711,7 +782,8 @@ where
     /// `common_sampler_sample_and_accept_n`: propose `n` ids behind `last`
     /// and verify them in one pass of `n + 1` rows; then, row by row in
     /// position order, the id `pick` takes is appended to `out`, until the
-    /// first that is not the proposal's next id, or the last row. Those rows
+    /// first that is not the proposal's next id or that ends the pass
+    /// ([`Pick::ends_pass`]), or the last row. Those rows
     /// are kept, the draft hearing of the taken ids before the rest is taken
     /// back. With no proposal, one step and its row's id. Each row is picked
     /// once, before the draft hears of it.
@@ -1364,6 +1436,89 @@ mod tests {
         );
     }
 
+    /// A draw that takes every row's argmax and ends the pass with each id
+    /// of `ends`; the rows it would read fail the test.
+    struct Ending<'a> {
+        ends: &'a [u32],
+        took: Option<u32>,
+    }
+
+    impl BestPick for Ending<'_> {
+        fn takes_argmax(&self) -> bool {
+            true
+        }
+        fn took(&mut self, argmax: u32) {
+            self.took = Some(argmax);
+        }
+        fn ends_pass(&mut self) -> bool {
+            self.took.is_some_and(|id| self.ends.contains(&id))
+        }
+        fn pick_row(&mut self, _: &[f32]) -> u32 {
+            panic!("the draw takes the argmax unread")
+        }
+    }
+
+    /// A pick that ends the pass at an id keeps nothing after it, whatever
+    /// the proposal held there: the target's commit is of the rows through
+    /// that id and the draft hears of those alone, so the passes after it go
+    /// on to the ids the greedy passes take, no row read. The ending id sits
+    /// at a window's first row, inside it and at its last. Mutants: `keep`
+    /// blind to `ends_pass` keeps ids past the ending one; `Drawn` blind to
+    /// `takes_argmax` reads rows.
+    #[test]
+    fn a_pick_that_ends_the_pass_keeps_nothing_after_its_id() {
+        let prompt = [1, 2, 3, 1, 2];
+        let want = run(&mut Plain, &prompt, &Stop::new(60, 1000).unwrap())
+            .0
+            .tokens;
+        let ends = [2, 4];
+        let drive = |drawn: bool| {
+            let mut t = Mock::new();
+            let mut spec = Speculative::<Heard, 4>::new(Heard::new(&[3, 1, 0, 2]));
+            let mut ids = vec![spec.prompt(&mut t, &prompt).unwrap()];
+            spec.begin(&t, &prompt, ids[0]).unwrap();
+            let mut at = [0; 4];
+            while ids.len() < 60 {
+                let last = ids[ids.len() - 1];
+                let mut out = Vec::new();
+                let c = if drawn {
+                    let mut draw = Ending {
+                        ends: &ends,
+                        took: None,
+                    };
+                    let mut pick = Drawn {
+                        draw: &mut draw,
+                        best: true,
+                    };
+                    spec.pass_picking(&mut t, last, &mut pick, &mut out)
+                } else {
+                    let mut pick = Told::to(|id| ends.contains(&id));
+                    spec.pass_picking(&mut t, last, &mut pick, &mut out)
+                }
+                .unwrap();
+                let (_, before) = out.split_last().unwrap();
+                assert!(
+                    before.iter().all(|id| !ends.contains(id)),
+                    "a pass kept {out:?} past an id that ends it"
+                );
+                if c.rows == 4 && ends.contains(&out[out.len() - 1]) {
+                    at[out.len() - 1] += 1;
+                }
+                ids.extend(out);
+                assert_eq!(t.pos() as usize, prompt.len() + ids.len() - 1);
+            }
+            assert_eq!(t.logit_reads(), 0, "a pass that reads no row read one");
+            assert_eq!(spec.draft().heard, ids[1..], "the draft heard other ids");
+            assert!(
+                at[0] > 0 && at[1] + at[2] > 0 && at[3] > 0,
+                "the ending ids stood at {at:?} of the four-row windows"
+            );
+            ids
+        };
+        assert_eq!(drive(true)[..60], want[..]);
+        assert_eq!(drive(false)[..60], want[..]);
+    }
+
     /// `n` ids over `prompt` that follow the mock's own argmax at about
     /// half the positions and leave it at the others (seeded), so a draft
     /// that proposes the target's argmax is right on some rows and wrong on
@@ -1875,10 +2030,10 @@ mod tests {
         assert_eq!(e.to_string(), "the MTP draft program is not built yet");
     }
 
-    use crate::{BestPick, Pick, SampleBestPairs, Target};
+    use crate::{BestPick, Drawn, Pick, Target, Told};
 
     #[test]
-    fn sample_best_pairs_uses_pairs_when_available_and_falls_back() {
+    fn a_draw_reads_pairs_when_available_and_falls_back() {
         struct PairsTarget {
             mock: Mock,
             pairs: Option<Vec<(u32, f32)>>,
@@ -1949,7 +2104,10 @@ mod tests {
             use_pairs: true,
             fallback: 99,
         };
-        let mut p = SampleBestPairs(&mut picker);
+        let mut p = Drawn {
+            draw: &mut picker,
+            best: true,
+        };
         assert_eq!(p.pick(&mut t, 0, 0).expect("direct pair pick"), 3);
         assert_eq!(t.full_reads, 0, "direct pair pick must not read full row");
 
@@ -1958,7 +2116,10 @@ mod tests {
             use_pairs: false,
             fallback: 0,
         };
-        let mut p = SampleBestPairs(&mut picker);
+        let mut p = Drawn {
+            draw: &mut picker,
+            best: true,
+        };
         let got = p.pick(&mut t, 0, 0).expect("fallback on pick_best None");
         assert!(got > 0, "fallback must read non-empty full row");
         assert_eq!(t.full_reads, 1, "fallback must read row_best once");
@@ -1969,7 +2130,10 @@ mod tests {
             use_pairs: true,
             fallback: 42,
         };
-        let mut p = SampleBestPairs(&mut picker);
+        let mut p = Drawn {
+            draw: &mut picker,
+            best: true,
+        };
         assert_eq!(p.pick(&mut t, 0, 0).expect("fallback on target None"), 42);
         assert_eq!(t.full_reads, 2, "target None must read row_best");
     }

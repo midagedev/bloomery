@@ -412,6 +412,8 @@ pub trait Engine: Send {
     /// program) takes [`Engine::advance_sampled`] passes on an engine that
     /// [`Engine::drafts_sampled`], and plain [`Engine::next`] steps on any
     /// other, since a greedy pass keeps the target's argmax and reads no row.
+    /// The free text of a greedy request watched for a call opener reads no
+    /// row either: its passes need [`Engine::drafts_watched`] alone.
     /// Under a draft, `next` with `Some(out)` writes the target's row of the
     /// step it ran.
     fn advance_rows(&self) -> usize {
@@ -444,10 +446,16 @@ pub trait Engine: Send {
     /// proposes after it are evaluated together. Then, row by row in position
     /// order, `sampler` takes an id from that row's logits, given `history`
     /// (the ids its draws see: the prompt's tail then the generated ids so
-    /// far) followed by the ids this pass already appended. Each taken id is
-    /// appended to `out`. The pass stops after the
+    /// far) followed by the ids this pass already appended; or, where it takes
+    /// the row's argmax ([`SamplerDraw::takes_argmax`]), it is told that id
+    /// ([`SamplerDraw::took`]) and the engine reads no logit of the row. Each
+    /// taken id is appended to `out`. The pass stops after the
     /// first taken id that differs from the draft's id at its row, or after
-    /// the row past the last drafted id. The engine then stands as after an
+    /// the row past the last drafted id, or after an id the sampler ends the
+    /// pass with ([`SamplerDraw::ends_pass`]), whatever the draft proposed
+    /// next: what was evaluated past it is taken back as a rejected proposal
+    /// is, and nothing asks the sampler for another id of this pass. The
+    /// engine then stands as after an
     /// [`Engine::advance`] that kept those ids, its draft anchored on the
     /// last taken id. `history` and `sampler` come back with the outcome. The
     /// sampler's draws are exactly one per appended id, as one
@@ -456,7 +464,9 @@ pub trait Engine: Send {
     /// row's best logits `sampler` reads, `None` the whole row: an engine may
     /// hand it each row with that many best logits in place and every other
     /// id at -inf, which it draws the same id from. Called only when
-    /// [`Engine::drafts_sampled`]; the default refuses by name.
+    /// [`Engine::drafts_sampled`], or by a sampler that takes the argmax of
+    /// every row until it ends the pass, when [`Engine::drafts_watched`]; the
+    /// default refuses by name.
     fn advance_sampled(
         &mut self,
         last: u32,
@@ -478,6 +488,15 @@ pub trait Engine: Send {
     /// its verify rows' logits. The default is false.
     fn drafts_sampled(&self) -> bool {
         false
+    }
+    /// Whether [`Engine::advance_sampled`] runs for a sampler that takes the
+    /// argmax of every row until it ends the pass, the free text of a greedy
+    /// request watched for its call opener: a drafting engine that keeps the
+    /// ids of its verify rows through the one its caller names, which reads
+    /// no row's logits. The default is [`Engine::drafts_sampled`]; an engine
+    /// that drafts greedy requests alone declares it apart.
+    fn drafts_watched(&self) -> bool {
+        self.drafts_sampled()
     }
     /// The sequences this engine serves at once, each with a cache of its own
     /// of [`Engine::ctx_max`] positions: the most `--parallel` it takes. The
@@ -574,7 +593,9 @@ pub trait Engine: Send {
     /// row with a [`SlotDraw`] as [`Engine::advance_sampled`] does: its ids
     /// the ones its pass alone draws, so a sampled request of one seed takes
     /// the same ids beside other slots as alone. The server sends a row with
-    /// a draw only to an engine that [`Engine::drafts_sampled`]. Afterwards
+    /// a draw only to an engine that [`Engine::drafts_sampled`], or that
+    /// [`Engine::drafts_watched`] for a draw [`Engine::advance_sampled`]
+    /// names. Afterwards
     /// the selected slot is unspecified: the server selects before its next
     /// per-slot call. The server calls this only with two rows or more (one
     /// row is an `advance`, which an engine may run another way than a round:
@@ -1050,7 +1071,8 @@ pub struct SlotPass<'a> {
     pub out: &'a mut Vec<u32>,
     pub drafted: Drafted,
     /// `None` for a greedy pass ([`Engine::advance`]'s); `Some` for a
-    /// request that draws, whose pass is [`Engine::advance_sampled`]'s.
+    /// request whose pick takes the pass's ids, whose pass is
+    /// [`Engine::advance_sampled`]'s.
     pub draw: Option<SlotDraw<'a>>,
 }
 
@@ -1900,7 +1922,30 @@ impl SamplingParams {
 /// `(id, logit)` pairs ([`SamplerDraw::sample_best`]) without scattering into
 /// a vocabulary-sized buffer. Every `FnMut(&[f32], &[u32]) -> u32 + Send`
 /// implements this trait automatically, returning `None` from `sample_best`.
+/// In a drafted pass ([`Engine::advance_sampled`]) a draw may also take a
+/// row's argmax with no logit read ([`SamplerDraw::takes_argmax`]) and end
+/// the pass ([`SamplerDraw::ends_pass`]).
 pub trait SamplerDraw: Send {
+    /// Whether the next id is its row's argmax, no logit read: the pass takes
+    /// it and tells the draw ([`SamplerDraw::took`]) in place of a sample.
+    /// The default reads the row.
+    fn takes_argmax(&self) -> bool {
+        false
+    }
+
+    /// The pass took its row's argmax as the next id. Called only while
+    /// [`SamplerDraw::takes_argmax`] holds.
+    fn took(&mut self, argmax: u32) {
+        let _ = argmax;
+    }
+
+    /// Whether the pass ends with the id just taken, asked after each: the
+    /// next id is drawn from a row the pass did not read for this draw. The
+    /// default ends none.
+    fn ends_pass(&mut self) -> bool {
+        false
+    }
+
     /// Draw the next token id from a full logits row and recent history.
     fn sample(&mut self, logits: &[f32], history: &[u32]) -> u32;
 

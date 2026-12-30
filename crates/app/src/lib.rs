@@ -1174,11 +1174,13 @@ where
     /// [`SlotRows::MAX_SLOTS`] sequences, the pass that holds slot 0 last
     /// (`round_passes`), each pass run as one ([`Session::verify_slots`]),
     /// each row bit for bit its step; then each window's ids taken row by
-    /// row in position order — the argmax, or a drawing window's draw from
-    /// that row's logits ([`Session::slots_row`], or [`Session::slots_best`]
-    /// for a draw that reads only the row's best) — up to the first that is
-    /// not the proposal's next or ends the answer ([`runtime::stops_after`],
-    /// [`Session::set_answer_ends`]; runtime's `Speculative::pass_picking`
+    /// row in position order — the argmax, or a drawing window's draw: the
+    /// row's argmax unread where the draw takes it, else from that row's
+    /// logits ([`Session::slots_row`], or [`Session::slots_best`] for a draw
+    /// that reads only the row's best) — up to the first that is not the
+    /// proposal's next, ends the answer ([`runtime::stops_after`],
+    /// [`Session::set_answer_ends`]) or ends the draw's pass
+    /// (`runtime::BestPick::ends_pass`; runtime's `Speculative::pass_picking`
     /// keeps by the same rule), those rows kept, `heard` told of them (the window's index, the ids taken and
     /// how many were kept) and the ids appended to its `out`, before the
     /// commit of the pass's kept rows together ([`Session::commit_slots`]).
@@ -1225,8 +1227,11 @@ where
                     }
                     Some(draw) => {
                         taken.clear();
-                        for j in 0..r.len() {
-                            let id = if draw.best {
+                        for (j, &argmax) in got.iter().enumerate() {
+                            let id = if draw.take.takes_argmax() {
+                                draw.take.took(argmax);
+                                argmax
+                            } else if draw.best {
                                 let pairs = self.slots_best_pairs(at + j, best_fetched)?;
                                 best_fetched = true;
                                 match draw.take.pick_best(pairs) {
@@ -1242,7 +1247,9 @@ where
                                 draw.take.pick_row(row)
                             };
                             taken.push(id);
-                            if runtime::stops_after(r, j, id, |i| self.ends_at(i)) {
+                            if draw.take.ends_pass()
+                                || runtime::stops_after(r, j, id, |i| self.ends_at(i))
+                            {
                                 break;
                             }
                         }
@@ -1377,10 +1384,11 @@ pub struct RoundWindow<'a> {
     pub draw: Option<Draw<'a>>,
 }
 
-/// A drawing window's draw ([`RoundWindow::draw`]): the id it takes from a
-/// row's logits, one call a taken id (`runtime::BestPick`), and whether it
-/// reads only the row's best ([`Session::slots_best_pairs`] /
-/// [`Session::slots_best`]) in place of the whole row ([`Session::slots_row`]).
+/// A drawing window's draw ([`RoundWindow::draw`]): the id it takes at each
+/// row, the row's argmax unread or a draw from its logits, one call a taken
+/// id (`runtime::BestPick`), and whether it reads only the row's best
+/// ([`Session::slots_best_pairs`] / [`Session::slots_best`]) in place of the
+/// whole row ([`Session::slots_row`]).
 pub struct Draw<'a> {
     pub take: &'a mut dyn runtime::BestPick,
     pub best: bool,

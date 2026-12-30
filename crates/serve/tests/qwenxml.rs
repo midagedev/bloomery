@@ -96,7 +96,8 @@ const BARE_CALL: &str =
 fn tools() -> Value {
     json!([
         {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object",
-            "properties": {"location": {"type": "string"}, "days": {"type": "integer"}}}}},
+            "properties": {"location": {"type": "string"}, "days": {"type": "integer"}},
+            "additionalProperties": false}}},
         {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object",
             "properties": {}}}},
         {"type": "function", "function": {"name": "run_python", "parameters": {"type": "object",
@@ -106,6 +107,9 @@ fn tools() -> Value {
                            "pinned": {"type": "boolean"}, "text": {"type": "string"}}}}},
         {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object",
             "properties": {"q": {"type": ["string", "null"]}, "n": {}}}}},
+        {"type": "function", "function": {"name": "tag", "parameters": {"type": "object",
+            "properties": {"id": {"type": "integer"}},
+            "additionalProperties": {"type": "string"}}}},
         {"type": "function", "function": {"name": "empty_args_no_props",
             "parameters": {"type": "object"}}},
         {"type": "function", "function": {"name": "resolve", "parameters": {"type": "object",
@@ -135,6 +139,33 @@ fn fixtures() -> Vec<(
 )> {
     use ReasoningFormat::{Deepseek, None};
     vec![
+        // Mutant: such a parameter read as one no schema describes.
+        (
+            "parameters the schema does not name and says are text",
+            ON,
+            Deepseek,
+            "</think><tool_call>\n<function=tag>\n<parameter=id>\n5\n</parameter>\n<parameter=rank>\n5\n</parameter>\n<parameter=on>\ntrue\n</parameter>\n</function>\n</tool_call>",
+            msg(
+                "",
+                "",
+                vec![call(0, "tag", r#"{"id":5,"rank":"5","on":"true"}"#)],
+            ),
+        ),
+        (
+            "parameters the schema does not name, JSON where it parses",
+            ON,
+            Deepseek,
+            "</think><tool_call>\n<function=lookup>\n<parameter=page>\n5\n</parameter>\n<parameter=why>\nmore of it\n</parameter>\n<parameter=q>\n7\n</parameter>\n</function>\n</tool_call>",
+            msg(
+                "",
+                "",
+                vec![call(
+                    0,
+                    "lookup",
+                    r#"{"page":5,"why":"more of it","q":"7"}"#,
+                )],
+            ),
+        ),
         (
             "one call, a string and an integer parameter",
             ON,
@@ -443,7 +474,7 @@ fn malformed() -> Vec<(&'static str, &'static str, QwenXmlError)> {
             },
         ),
         (
-            "a parameter the schema lacks",
+            "a parameter of a schema that takes no other",
             "</think><tool_call>\n<function=get_weather>\n<parameter=unit>\nC\n</parameter>\n</function>\n</tool_call>",
             QwenXmlError::UnknownParameter {
                 index: 0,
@@ -902,7 +933,7 @@ fn compact_malformed() -> Vec<(&'static str, &'static str, QwenXmlError)> {
             },
         ),
         (
-            "a parameter the schema lacks",
+            "a parameter of a schema that takes no other",
             "<tool_call><function=get_weather><parameter=unit>C</parameter></function></tool_call>",
             QwenXmlError::UnknownParameter {
                 index: 0,
@@ -1215,7 +1246,8 @@ fn hw_qwen_chat_tool_calls_stream_and_non_stream() {
 /// on the chat route and on both text-completion routes, whose prompt ends
 /// in `<think>`. The mock spells `<tool_call>` a byte an id: after `r` and
 /// the first ten opener ids the budget of 12 has one left. Four-row passes
-/// resume as soon as the opener ends, and a repeated argument stays whole.
+/// resume as soon as the opener ends, and a repeated argument stays whole. The
+/// chat request is unwatched ([`common::unwatched`]): a watched greedy one steps.
 #[test]
 #[ignore = "gate: just gate-serve"]
 fn hw_a_call_ends_the_span_for_the_budget_and_the_loop_guard() {
@@ -1309,7 +1341,7 @@ fn hw_a_call_ends_the_span_for_the_budget_and_the_loop_guard() {
                     );
                 }
             };
-            let mut chat = common::tool_body(tools(), false);
+            let mut chat = common::unwatched(common::tool_body(tools(), false));
             chat["max_tokens"] = json!(1024);
             let r = post(addr, "/v1/chat/completions", &with(chat));
             assert_eq!(r.status, 200, "{drafting}, {extra}: {}", r.body);
@@ -1475,7 +1507,8 @@ fn hw_qwen_messages_tool_use() {
 
 /// Markup that does not parse is the request's named error: a 500 without a
 /// stream, an error event that ends a stream (no `[DONE]`), for a malformed
-/// call and for one the generation leaves open.
+/// call and for one the generation leaves open. The request is unwatched
+/// ([`common::unwatched`]): a watched call's program writes no such markup.
 #[test]
 #[ignore = "gate: just gate-serve"]
 fn hw_qwen_malformed_call_is_an_api_error() {
@@ -1492,7 +1525,7 @@ fn hw_qwen_malformed_call_is_an_api_error() {
     ] {
         common::check_api_error(
             start(script),
-            |stream| common::tool_body(tools(), stream),
+            |stream| common::unwatched(common::tool_body(tools(), stream)),
             want,
             fold_stream,
         );

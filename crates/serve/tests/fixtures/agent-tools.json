@@ -1,0 +1,1209 @@
+[
+ {
+  "type": "function",
+  "function": {
+   "name": "Shell",
+   "description": "Runs a command in the project's shell and returns its output. The working directory carries over between calls; shell variables do not. Quote every path that holds a space. Prefer the dedicated read, search and edit tools to cat, grep and sed: they show the user what changed. Give a command that may run long a timeout, or run it in the background and read its output later. Never start an interactive program: there is no terminal to answer it.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "command": {
+      "description": "The command to run",
+      "type": "string",
+      "minLength": 1
+     },
+     "description": {
+      "description": "What the command does, in five to ten words of active voice",
+      "type": "string"
+     },
+     "timeout": {
+      "description": "How long to wait, in milliseconds, at most 600000",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 600000
+     },
+     "run_in_background": {
+      "description": "Run the command detached and return at once",
+      "type": "boolean",
+      "default": false
+     },
+     "env": {
+      "description": "Variables to set for this command alone",
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "command"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "Read",
+   "description": "Reads a file from the disk with its line numbers. The path is absolute. A long file is read in parts: give the first line and how many lines to read. An image is shown, and a notebook is read as its cells.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "file_path": {
+      "description": "The absolute path of the file",
+      "type": "string"
+     },
+     "offset": {
+      "description": "The first line to read",
+      "type": "integer",
+      "minimum": 0
+     },
+     "limit": {
+      "description": "How many lines to read",
+      "type": "integer",
+      "exclusiveMinimum": 0
+     },
+     "pages": {
+      "description": "The pages of a PDF, such as \"1-5\"",
+      "type": "string",
+      "pattern": "^[0-9]+(-[0-9]+)?$"
+     }
+    },
+    "required": [
+     "file_path"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "Edit",
+   "description": "Replaces one exact piece of text in a file. The old text must occur once, or replace_all must be set; it is matched byte for byte, indentation included. Read the file first.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "file_path": {
+      "description": "The absolute path of the file",
+      "type": "string"
+     },
+     "old_string": {
+      "description": "The text to replace",
+      "type": "string"
+     },
+     "new_string": {
+      "description": "The text to put in its place",
+      "type": "string"
+     },
+     "replace_all": {
+      "description": "Replace every occurrence",
+      "type": "boolean",
+      "default": false
+     }
+    },
+    "required": [
+     "file_path",
+     "old_string",
+     "new_string"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "MultiEdit",
+   "description": "Makes several exact replacements in one file, one after another. Every one of them applies, or none does.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "file_path": {
+      "description": "The absolute path of the file",
+      "type": "string"
+     },
+     "edits": {
+      "description": "The replacements, in order",
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "old_string": {
+         "description": "The text to replace",
+         "type": "string"
+        },
+        "new_string": {
+         "description": "The text to put in its place",
+         "type": "string"
+        },
+        "replace_all": {
+         "description": "Replace every occurrence",
+         "type": "boolean",
+         "default": false
+        }
+       },
+       "required": [
+        "old_string",
+        "new_string"
+       ],
+       "additionalProperties": false
+      },
+      "minItems": 1
+     }
+    },
+    "required": [
+     "file_path",
+     "edits"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "Write",
+   "description": "Writes a file, replacing the one that stands there. Prefer an edit to a file that exists.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "file_path": {
+      "description": "The absolute path of the file",
+      "type": "string"
+     },
+     "content": {
+      "description": "The whole text of the file",
+      "type": "string"
+     }
+    },
+    "required": [
+     "file_path",
+     "content"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "Grep",
+   "description": "Searches the contents of files for a regular expression. Give a glob or a file type to narrow the search. The output is the matching lines, the paths alone, or a count per file.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "pattern": {
+      "description": "The regular expression to search for",
+      "type": "string",
+      "minLength": 1
+     },
+     "path": {
+      "description": "The file or directory to search",
+      "type": "string"
+     },
+     "glob": {
+      "description": "The files to search, such as \"*.rs\" or \"**/*.{ts,tsx}\"",
+      "type": "string"
+     },
+     "output_mode": {
+      "description": "What to print",
+      "type": "string",
+      "enum": [
+       "content",
+       "files_with_matches",
+       "count"
+      ]
+     },
+     "-A": {
+      "description": "Lines of context after a match",
+      "type": "number",
+      "minimum": 0
+     },
+     "-B": {
+      "description": "Lines of context before a match",
+      "type": "number",
+      "minimum": 0
+     },
+     "-i": {
+      "description": "Ignore the case",
+      "type": "boolean"
+     },
+     "type": {
+      "description": "A file type the search tool knows, such as rust or py",
+      "type": "string"
+     },
+     "head_limit": {
+      "description": "The most lines to print",
+      "type": "integer",
+      "minimum": 0,
+      "default": 250
+     },
+     "multiline": {
+      "description": "Let a match run over several lines",
+      "type": "boolean",
+      "default": false
+     }
+    },
+    "required": [
+     "pattern"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "Glob",
+   "description": "Finds files by a pattern of their paths, newest first.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "pattern": {
+      "description": "The pattern, such as src/**/*.rs",
+      "type": "string"
+     },
+     "path": {
+      "description": "The directory to search, the project's by default",
+      "type": "string"
+     }
+    },
+    "required": [
+     "pattern"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "List",
+   "description": "Lists a directory: its files and directories, with their sizes.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "path": {
+      "description": "The absolute path of the directory",
+      "type": "string"
+     },
+     "ignore": {
+      "description": "Patterns of paths to leave out",
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "path"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "Task",
+   "description": "Starts another agent on a piece of work that stands on its own and returns its last message. The agent knows only what the prompt says: name the files, what was ruled out and what to report.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "description": {
+      "description": "The task in three to five words",
+      "type": "string"
+     },
+     "prompt": {
+      "description": "The task for the agent to perform",
+      "type": "string"
+     },
+     "agent_type": {
+      "description": "The kind of agent",
+      "type": "string",
+      "enum": [
+       "general",
+       "explore",
+       "plan",
+       "review"
+      ]
+     },
+     "model": {
+      "description": "The model the agent runs, the session's own by default",
+      "type": "string",
+      "enum": [
+       "small",
+       "medium",
+       "large"
+      ]
+     },
+     "max_turns": {
+      "description": "The most turns the agent may take",
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "maximum": 200
+     }
+    },
+    "required": [
+     "description",
+     "prompt"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "TaskOutput",
+   "description": "Reads what a background task has printed since it was last read.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "task_id": {
+      "description": "The task's id",
+      "type": "string"
+     },
+     "block": {
+      "description": "Wait for the task to end",
+      "type": "boolean",
+      "default": true
+     },
+     "timeout": {
+      "description": "How long to wait, in milliseconds",
+      "type": "number",
+      "minimum": 0,
+      "maximum": 600000,
+      "default": 30000
+     }
+    },
+    "required": [
+     "task_id"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "TaskStop",
+   "description": "Ends a background task.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "task_id": {
+      "description": "The task's id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "task_id"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "WebFetch",
+   "description": "Fetches a page and answers a question about it. The page is read as text; a redirect to another host is reported and not followed.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "url": {
+      "description": "The page's address",
+      "type": "string",
+      "format": "uri"
+     },
+     "prompt": {
+      "description": "What to find on the page",
+      "type": "string"
+     }
+    },
+    "required": [
+     "url",
+     "prompt"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "WebSearch",
+   "description": "Searches the web and returns the results' titles and addresses.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "query": {
+      "description": "What to search for",
+      "type": "string",
+      "minLength": 2
+     },
+     "allowed_domains": {
+      "description": "Only results from these hosts",
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "blocked_domains": {
+      "description": "No results from these hosts",
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "query"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "NotebookEdit",
+   "description": "Replaces, adds or deletes one cell of a notebook.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "notebook_path": {
+      "description": "The absolute path of the notebook",
+      "type": "string"
+     },
+     "cell_id": {
+      "description": "The cell to change; a new cell goes after it",
+      "type": "string"
+     },
+     "new_source": {
+      "description": "The cell's new text",
+      "type": "string"
+     },
+     "cell_type": {
+      "description": "What the cell holds",
+      "type": "string",
+      "enum": [
+       "code",
+       "markdown"
+      ]
+     },
+     "edit_mode": {
+      "description": "What to do with the cell",
+      "type": "string",
+      "enum": [
+       "replace",
+       "insert",
+       "delete"
+      ]
+     }
+    },
+    "required": [
+     "notebook_path",
+     "new_source"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "TodoWrite",
+   "description": "Keeps the list of what is left to do in this session. Give the whole list each time. Keep one item in progress at a time, and mark an item done as soon as it is.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "todos": {
+      "description": "The whole list",
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "description": "The item",
+         "type": "string",
+         "minLength": 1
+        },
+        "status": {
+         "type": "string",
+         "enum": [
+          "pending",
+          "in_progress",
+          "completed"
+         ]
+        },
+        "active_form": {
+         "description": "The item while it is being done",
+         "type": "string",
+         "minLength": 1
+        }
+       },
+       "required": [
+        "content",
+        "status",
+        "active_form"
+       ],
+       "additionalProperties": false
+      }
+     }
+    },
+    "required": [
+     "todos"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "AskUser",
+   "description": "Asks the user one to four questions, each with two to four answers to choose from. Ask only what the work cannot settle.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "questions": {
+      "description": "The questions",
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "question": {
+         "description": "The question",
+         "type": "string"
+        },
+        "header": {
+         "description": "A label of twelve characters at most",
+         "type": "string",
+         "maxLength": 12
+        },
+        "options": {
+         "description": "The answers to choose from",
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "label": {
+            "description": "The answer in one to five words",
+            "type": "string"
+           },
+           "description": {
+            "description": "What the answer means",
+            "type": "string"
+           }
+          },
+          "required": [
+           "label",
+           "description"
+          ],
+          "additionalProperties": false
+         },
+         "minItems": 2,
+         "maxItems": 4
+        },
+        "multi_select": {
+         "description": "Let the user choose several",
+         "type": "boolean",
+         "default": false
+        }
+       },
+       "required": [
+        "question",
+        "header",
+        "options"
+       ],
+       "additionalProperties": false
+      },
+      "minItems": 1,
+      "maxItems": 4
+     }
+    },
+    "required": [
+     "questions"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "EnterPlanMode",
+   "description": "Turns to planning: nothing is changed until the user agrees to the plan.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "ExitPlanMode",
+   "description": "Gives the user the plan and asks to go on.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "allowed": {
+      "description": "What the plan needs to be allowed",
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "tool": {
+         "type": "string",
+         "enum": [
+          "Shell"
+         ]
+        },
+        "prompt": {
+         "description": "The kind of action, such as \"run tests\"",
+         "type": "string"
+        }
+       },
+       "required": [
+        "tool",
+        "prompt"
+       ],
+       "additionalProperties": false
+      }
+     }
+    },
+    "additionalProperties": {}
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "Skill",
+   "description": "Runs one of the skills the session lists, by its name.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "skill": {
+      "description": "The skill's name",
+      "type": "string"
+     },
+     "args": {
+      "description": "Its arguments",
+      "type": "string"
+     }
+    },
+    "required": [
+     "skill"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "LanguageServer",
+   "description": "Asks the language server about a symbol: where it is defined, where it is used, what its type says.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "operation": {
+      "description": "What to ask",
+      "type": "string",
+      "enum": [
+       "goToDefinition",
+       "findReferences",
+       "hover",
+       "documentSymbol",
+       "workspaceSymbol",
+       "goToImplementation"
+      ]
+     },
+     "file_path": {
+      "description": "The file the symbol stands in",
+      "type": "string"
+     },
+     "line": {
+      "description": "Its line, from 1",
+      "type": "integer",
+      "exclusiveMinimum": 0
+     },
+     "character": {
+      "description": "Its column, from 1",
+      "type": "integer",
+      "exclusiveMinimum": 0
+     }
+    },
+    "required": [
+     "operation",
+     "file_path",
+     "line",
+     "character"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "Monitor",
+   "description": "Watches a command's output and reports each new line that matches.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "command": {
+      "description": "The command to watch",
+      "type": "string"
+     },
+     "until": {
+      "description": "A regular expression that ends the watch",
+      "type": "string"
+     },
+     "interval": {
+      "description": "Seconds between two reads",
+      "type": "number",
+      "minimum": 1,
+      "maximum": 3600
+     }
+    },
+    "required": [
+     "command"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "ScheduleCreate",
+   "description": "Runs a prompt at the times a cron line gives.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "cron": {
+      "description": "Five fields: minute, hour, day of the month, month, day of the week",
+      "type": "string",
+      "pattern": "^(\\S+\\s+){4}\\S+$"
+     },
+     "prompt": {
+      "description": "What to run",
+      "type": "string"
+     },
+     "recurring": {
+      "description": "Run it at every match, not at the next one alone",
+      "type": "boolean",
+      "default": true
+     }
+    },
+    "required": [
+     "cron",
+     "prompt"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "ScheduleDelete",
+   "description": "Removes a scheduled prompt.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "id": {
+      "description": "The schedule's id",
+      "type": "string",
+      "format": "uuid"
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "SendMessage",
+   "description": "Sends a message to another agent of the session.",
+   "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+     "to": {
+      "description": "The agent's name",
+      "type": "string",
+      "pattern": "^[^\\n\\r]*$",
+      "maxLength": 300
+     },
+     "message": {
+      "description": "Plain text, or a request of the protocol",
+      "oneOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "object",
+        "properties": {
+         "type": {
+          "const": "shutdown_request"
+         },
+         "reason": {
+          "description": "Why",
+          "type": "string"
+         }
+        },
+        "required": [
+         "type"
+        ],
+        "additionalProperties": false
+       },
+       {
+        "type": "object",
+        "properties": {
+         "type": {
+          "const": "plan_approval"
+         },
+         "approve": {
+          "type": "boolean"
+         },
+         "feedback": {
+          "description": "What to change",
+          "type": "string"
+         }
+        },
+        "required": [
+         "type",
+         "approve"
+        ],
+        "additionalProperties": false
+       }
+      ]
+     }
+    },
+    "required": [
+     "to",
+     "message"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "tracker_create_issue",
+   "description": "Creates an issue in the project's tracker.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "title": {
+      "description": "The issue's title",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+     },
+     "body": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Body"
+     },
+     "labels": {
+      "description": "The issue's labels",
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "uniqueItems": true
+     },
+     "priority": {
+      "anyOf": [
+       {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 4
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null
+     },
+     "assignee": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "A login"
+     },
+     "fields": {
+      "type": "object",
+      "description": "The project's own fields by their names"
+     }
+    },
+    "required": [
+     "title"
+    ]
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "tracker_search",
+   "description": "Searches the tracker's issues.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "query": {
+      "description": "The search",
+      "type": "string"
+     },
+     "state": {
+      "description": "Which issues",
+      "type": "string",
+      "enum": [
+       "open",
+       "closed",
+       "all"
+      ],
+      "default": "open"
+     },
+     "sort": {
+      "$ref": "#/$defs/Sort"
+     },
+     "page": {
+      "description": "The page",
+      "type": "integer",
+      "minimum": 1
+     },
+     "per_page": {
+      "description": "Issues a page",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+     }
+    },
+    "required": [
+     "query"
+    ],
+    "$defs": {
+     "Sort": {
+      "type": "object",
+      "properties": {
+       "field": {
+        "type": "string",
+        "enum": [
+         "created",
+         "updated",
+         "comments"
+        ]
+       },
+       "descending": {
+        "type": "boolean",
+        "default": true
+       }
+      },
+      "required": [
+       "field"
+      ]
+     }
+    }
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "db_query",
+   "description": "Runs one read-only statement against the project's database and returns the rows.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "sql": {
+      "description": "The statement",
+      "type": "string"
+     },
+     "params": {
+      "description": "The values of its placeholders",
+      "type": "array"
+     },
+     "max_rows": {
+      "description": "The most rows to return",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000,
+      "default": 100
+     },
+     "since": {
+      "description": "Only rows changed after this",
+      "type": "string",
+      "format": "date-time"
+     }
+    },
+    "required": [
+     "sql"
+    ]
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "browser_click",
+   "description": "Clicks an element of the open page.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "element": {
+      "description": "The element in words",
+      "type": "string"
+     },
+     "ref": {
+      "description": "Its reference in the last snapshot",
+      "type": "string"
+     },
+     "button": {
+      "description": "The button",
+      "type": "string",
+      "enum": [
+       "left",
+       "right",
+       "middle"
+      ]
+     },
+     "modifiers": {
+      "description": "Keys held down",
+      "type": "array",
+      "items": {
+       "type": "string",
+       "enum": [
+        "Alt",
+        "Control",
+        "Meta",
+        "Shift"
+       ]
+      }
+     },
+     "position": {
+      "type": "object",
+      "properties": {
+       "x": {
+        "type": "number"
+       },
+       "y": {
+        "type": "number"
+       }
+      },
+      "required": [
+       "x",
+       "y"
+      ]
+     }
+    },
+    "required": [
+     "element",
+     "ref"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "browser_snapshot",
+   "description": "Reads the open page as a tree of its elements.",
+   "parameters": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "memory_store",
+   "description": "Keeps a fact for later sessions.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "key": {
+      "description": "The fact's name",
+      "type": "string",
+      "pattern": "^[a-z0-9-]+$"
+     },
+     "value": {
+      "description": "The fact, any JSON value"
+     },
+     "tags": {
+      "type": "array"
+     },
+     "metadata": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "expires": {
+      "oneOf": [
+       {
+        "type": "string",
+        "format": "date"
+       },
+       {
+        "type": "integer",
+        "minimum": 0
+       }
+      ]
+     }
+    },
+    "required": [
+     "key",
+     "value"
+    ]
+   }
+  }
+ }
+]

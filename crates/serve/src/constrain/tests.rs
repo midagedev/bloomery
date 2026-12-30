@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, Value, json};
 
 use super::program::{self, Env};
-use super::{Ask, Constraint, Part, Refusal, Vocab, Walk, request};
+use super::{Ask, Constraint, Fit, Part, Refusal, Vocab, Walk};
 use crate::api::logprobs::Ask as Probs;
 use crate::callstream::CallPiece;
 use crate::dsml::{ChatParser, DSML, DsmlScan, MarkupError, Spelling, ToolFormat, Tools};
@@ -27,7 +27,11 @@ use crate::qwenxml::{CALL_CLOSE, CALL_OPEN, Framing, ParamKinds, QwenScan};
 use crate::reasoning::{ReasoningFormat, ThinkEntry, ThinkSplit, ThinkTags};
 use crate::sampling;
 
+pub(crate) mod freetext;
 mod limits;
+mod orders;
+mod sets;
+pub(crate) mod widened;
 
 /// The key/value markup in each spelling.
 const GLM: ToolFormat = ToolFormat::KvMarkup(KvSpelling::Glm);
@@ -303,6 +307,7 @@ fn params(constraint: Option<Constraint>, think: ThinkEntry) -> GenParams {
         think_split: None,
         logprobs: None,
         constraint,
+        unheld: None,
         logit_bias: Vec::new(),
         script: None,
     }
@@ -342,6 +347,14 @@ fn run(
     want: &[u32],
 ) -> Outcome {
     run_read(tok, &params(constraint, think), want).0
+}
+
+/// The program `o`'s fields ask for, `None` where it is served without one.
+pub(super) fn request(
+    o: &Map<String, Value>,
+    ask: &Ask<'_>,
+) -> Result<Option<Constraint>, Refusal> {
+    super::request(o, ask).map(|asked| asked.constraint)
 }
 
 fn build(
@@ -535,7 +548,7 @@ impl Engine for Drafts {
             let id = sampler.sample(row, &history);
             history.push(id);
             out.push(id);
-            if draft.get(i) != Some(&id) {
+            if sampler.ends_pass() || draft.get(i) != Some(&id) {
                 break;
             }
         }
@@ -836,7 +849,7 @@ fn a_walk_that_cannot_step_is_a_named_error() {
 
 /// Every refusal is named, with the path of the keyword, and says whether
 /// the request is invalid or valid but outside what the compiler serves
-/// (a watched call serves the second with no watch).
+/// (a watched call is held to something wider than the second).
 #[test]
 fn each_refusal_names_its_field() {
     let tok = bytes_tok();
@@ -3928,6 +3941,11 @@ fn a_merged_close_writes_nothing_outside_the_held_program() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+/// Whether `v` is an integer as JSON writes one, `5.0` and `1e3` among them.
+fn integer(v: &Value) -> bool {
+    v.as_f64().is_some_and(|x| x.fract() == 0.0)
+}
+
 /// A `tool_choice: auto` request's call, watched: the free text before the
 /// opener is the model's own, and once the opener arrives the arguments the
 /// schema types an array cannot be written as a Python literal — the mask
@@ -3941,10 +3959,10 @@ fn a_merged_close_writes_nothing_outside_the_held_program() {
 fn a_watched_call_is_held_to_its_schema_once_it_opens() {
     let schema = json!({"type": "object", "properties": {
         "edits": {"type": "array", "items": {"type": "integer"}}},
-        "required": ["edits"]});
+        "required": ["edits"], "additionalProperties": false});
     let tools = json!([{"type": "function", "function": {"name": "edit", "parameters": schema}}]);
     let body = json!({"tools": tools, "tool_choice": "auto"});
-    let literal = cycling(b"[{'a': 1}]", 40);
+    let literal = cycling(b"[{'a': 1}]", 120);
     for (tok, opener_special, spelled_opens) in [
         (bytes_tok(), false, true),
         (
@@ -3994,7 +4012,7 @@ fn a_watched_call_is_held_to_its_schema_once_it_opens() {
         assert!(
             args["edits"]
                 .as_array()
-                .is_some_and(|a| a.iter().all(Value::is_i64)),
+                .is_some_and(|a| a.iter().all(integer)),
             "{}: {}",
             o.content,
             m.calls[0].arguments
@@ -4220,7 +4238,7 @@ fn each_watched_format_holds_its_typed_value() {
     let tok = bytes_tok();
     let schema = json!({"type": "object", "properties": {
         "edits": {"type": "array", "items": {"type": "integer"}}},
-        "required": ["edits"]});
+        "required": ["edits"], "additionalProperties": false});
     let tools = json!([{"type": "function", "function": {"name": "edit", "parameters": schema}}]);
     let body = json!({"tools": tools, "tool_choice": "auto"});
     let openers = [
@@ -4237,7 +4255,7 @@ fn each_watched_format_holds_its_typed_value() {
         let c = build(&tok, format, &body).unwrap_or_else(|e| panic!("{format:?}: {e}"));
         let mut want = ids(&tok, "hi ");
         want.extend(ids(&tok, opener));
-        want.extend(cycling(b"[{'a': 1}]", 40).iter().copied());
+        want.extend(cycling(b"[{'a': 1}]", 120).iter().copied());
         let o = run(&tok, Some(c), ThinkEntry::Closed, &want);
         let mut m = parser(format, &tools);
         m.try_push(&o.content, &o.specials)
@@ -4251,7 +4269,7 @@ fn each_watched_format_holds_its_typed_value() {
         assert!(
             args["edits"]
                 .as_array()
-                .is_some_and(|a| a.iter().all(Value::is_i64)),
+                .is_some_and(|a| a.iter().all(integer)),
             "{format:?}: {}",
             m.calls[0].arguments
         );
@@ -4272,7 +4290,7 @@ fn the_free_text_around_a_watched_call_is_unconstrained() {
     let tok = bytes_tok();
     let schema = json!({"type": "object", "properties": {
         "edits": {"type": "array", "items": {"type": "integer"}}},
-        "required": ["edits"]});
+        "required": ["edits"], "additionalProperties": false});
     let tools = json!([{"type": "function", "function": {"name": "edit", "parameters": schema}}]);
     let body = json!({"tools": tools, "tool_choice": "auto"});
     let c = build(&tok, QWEN, &body).expect("served");
@@ -4304,7 +4322,7 @@ fn the_free_text_around_a_watched_call_is_unconstrained() {
         assert!(
             args["edits"]
                 .as_array()
-                .is_some_and(|a| a.iter().all(Value::is_i64)),
+                .is_some_and(|a| a.iter().all(integer)),
             "{}",
             o.content
         );
@@ -4416,9 +4434,9 @@ fn a_null_required_or_properties_reads_as_absent() {
 /// A required property another keyword supplies (`additionalProperties`
 /// true, a schema, or none at all: JSON Schema allows any property then) is
 /// valid JSON Schema the compiler cannot write: outside the subset, so
-/// `tool_choice: auto` serves it with no watch, and a forced call and a JSON
-/// `response_format` refuse it rather than write an object that leaves the
-/// property out. Mutant: the object rule compiles the declared properties
+/// `tool_choice: auto` lets its call write any property more, and a forced
+/// call and a JSON `response_format` refuse it rather than write an object that
+/// leaves the property out. Mutant: the object rule compiles the declared properties
 /// alone, or the validator reads an absent `additionalProperties` as `false`.
 #[test]
 fn a_required_property_with_no_schema_is_outside_the_subset() {
@@ -4441,14 +4459,16 @@ fn a_required_property_with_no_schema_is_outside_the_subset() {
     ] {
         let tools = json!([{"type": "function", "function": {"name": "f",
             "parameters": schema}}]);
-        let auto = request(
+        let auto = super::request(
             json!({"tools": tools, "tool_choice": "auto"})
                 .as_object()
                 .unwrap(),
             &ask,
         )
         .unwrap_or_else(|e| panic!("{schema}: auto refused: {e}"));
-        assert!(auto.is_none(), "{schema}: auto watched");
+        assert!(auto.constraint.is_some(), "{schema}: auto unwatched");
+        let unheld = auto.unheld.expect("a wider schema is named");
+        assert!(unheld.contains("\"x\""), "{schema}: {unheld}");
         for body in [
             json!({"tools": tools, "tool_choice": "required"}),
             json!({"response_format": {"type": "json_schema",
@@ -4500,16 +4520,15 @@ fn a_required_name_no_keyword_supplies_is_invalid() {
 /// Under `tool_choice: auto` a tool whose schema is invalid (it contradicts
 /// itself or JSON Schema) is refused by name, the refusal a forced choice
 /// gives, and one that is valid but outside what the compiler serves (a
-/// keyword it does not read, a shape or text it cannot write) is served with
-/// no watch: the reply is the model's.
+/// keyword it does not read, a shape or text it cannot write) is held to a wider
+/// one, which the request's note names. A tool no call can be told by leaves the
+/// reply to the model, and the note says that.
 #[test]
-fn an_invalid_tool_schema_under_auto_is_refused_and_one_outside_the_subset_is_unwatched() {
+fn an_invalid_tool_schema_under_auto_is_refused_and_one_outside_the_subset_is_widened() {
     let tok = bytes_tok();
     let vocab = Arc::new(Vocab::read(&*tok));
-    let watch = |format: ToolFormat, parameters: &Value| {
-        let tools = json!([{"type": "function", "function": {"name": "f",
-            "parameters": parameters}}]);
-        request(
+    let watch_tools = |format: ToolFormat, tools: &Value| {
+        super::request(
             json!({"tools": tools, "tool_choice": "auto"})
                 .as_object()
                 .unwrap(),
@@ -4520,6 +4539,11 @@ fn an_invalid_tool_schema_under_auto_is_refused_and_one_outside_the_subset_is_un
                 think: ThinkTags::THINK,
             },
         )
+    };
+    let watch = |format: ToolFormat, parameters: &Value| {
+        let tools = json!([{"type": "function", "function": {"name": "f",
+            "parameters": parameters}}]);
+        watch_tools(format, &tools)
     };
     let prop = |p: Value| json!({"type": "object", "properties": {"p": p}});
     let invalid = [
@@ -4605,7 +4629,6 @@ fn an_invalid_tool_schema_under_auto_is_refused_and_one_outside_the_subset_is_un
         (ToolFormat::Hermes, prop(json!({"description": "no type"}))),
         (ToolFormat::Hermes, prop(json!({"enum": [1, "a"]}))),
         (ToolFormat::Hermes, prop(json!({"enum": ["a", "a"]}))),
-        (ToolFormat::Hermes, prop(json!({"enum": ["a", "ab"]}))),
         (
             ToolFormat::Hermes,
             prop(json!({"type": "number", "const": 1})),
@@ -4630,19 +4653,60 @@ fn an_invalid_tool_schema_under_auto_is_refused_and_one_outside_the_subset_is_un
     for (format, parameters) in &outside {
         let served = watch(*format, parameters)
             .unwrap_or_else(|e| panic!("{format:?} {parameters}: refused: {e}"));
-        assert!(served.is_none(), "{format:?} {parameters}: watched");
+        assert!(
+            served.constraint.is_some(),
+            "{format:?} {parameters}: unwatched"
+        );
+        let unheld = served
+            .unheld
+            .unwrap_or_else(|| panic!("{format:?} {parameters}: no note"));
+        assert!(
+            unheld.starts_with(
+                "its tool calls are held to a wider schema than its tools', first at \
+                 tools[0].f.parameters"
+            ),
+            "{format:?} {parameters}: {unheld}"
+        );
     }
-    // What the compiler serves is watched, as before.
-    let served = watch(
-        ToolFormat::Hermes,
-        &prop(json!({"type": "array", "items": {"type": "integer"}})),
-    )
-    .expect("served");
-    assert!(served.is_some());
+    // What the compiler serves is held as it is, with nothing to say. One
+    // option that begins another is told from it as the ids part them.
     // PIN(2026-12-27): GLM's text argument with an `enum` alone reads as one of the listed values, so it is
     // watched; until then it was outside the subset.
-    let served = watch(GLM, &prop(json!({"enum": ["a"]}))).expect("served");
-    assert!(served.is_some());
+    for (format, parameters) in [
+        (
+            ToolFormat::Hermes,
+            prop(json!({"type": "array", "items": {"type": "integer"}})),
+        ),
+        (ToolFormat::Hermes, prop(json!({"enum": ["a", "ab"]}))),
+        (GLM, prop(json!({"enum": ["a"]}))),
+    ] {
+        let served = watch(format, &parameters).expect("served");
+        assert!(served.constraint.is_some(), "{format:?} {parameters}");
+        assert_eq!(served.unheld, None, "{format:?} {parameters}");
+    }
+    // A tool listed twice, and one whose name the markup cannot hold.
+    let tool = |name: &str| json!({"type": "function", "function": {"name": name}});
+    for (tools, why) in [
+        (
+            json!([tool("f"), tool("g"), tool("f")]),
+            "tools[2]: the tool f is listed twice",
+        ),
+        (
+            json!([tool("f"), tool("a<b")]),
+            "tools[1]: the tool name \"a<b\"",
+        ),
+    ] {
+        let served = watch_tools(ToolFormat::Hermes, &tools).expect("served");
+        assert!(served.constraint.is_none(), "{tools}: watched");
+        let unheld = served.unheld.unwrap_or_else(|| panic!("{tools}: no note"));
+        assert!(
+            unheld.starts_with("its tool calls are not held") && unheld.contains(why),
+            "{tools}: {unheld}"
+        );
+    }
+    // A format no call is watched in has nothing to hold them to, and no note.
+    let served = watch(ToolFormat::MuseSpark, &outside[0].1).expect("served");
+    assert!(served.constraint.is_none() && served.unheld.is_none());
 }
 
 /// Whether a schema is invalid does not depend on what else the compiler
@@ -4652,7 +4716,7 @@ fn an_invalid_tool_schema_under_auto_is_refused_and_one_outside_the_subset_is_un
 /// unresolved or boolean sibling, on every route that reads a schema:
 /// `tool_choice` auto, a forced call and `response_format`. Mutant: the
 /// compiler's own order decides, the outside refusal first (and under auto,
-/// the request served unwatched).
+/// the request served).
 #[test]
 fn an_invalid_node_is_refused_beside_an_outside_one() {
     let tok = bytes_tok();
@@ -5001,7 +5065,7 @@ fn a_schema_is_invalid_on_every_route_or_on_none() {
 fn a_watched_call_waits_for_the_think_spans_own_end() {
     let schema = json!({"type": "object", "properties": {
         "edits": {"type": "array", "items": {"type": "integer"}}},
-        "required": ["edits"]});
+        "required": ["edits"], "additionalProperties": false});
     let tools = json!([{"type": "function", "function": {"name": "edit", "parameters": schema}}]);
     let body = json!({"tools": tools, "tool_choice": "auto"});
     let mut bad = Vec::new();
@@ -5031,11 +5095,8 @@ fn a_watched_call_waits_for_the_think_spans_own_end() {
             && m.reasoning == reasoning
             && m.calls.len() == 1
             && m.calls[0].name == "edit"
-            && serde_json::from_str::<Value>(&m.calls[0].arguments).is_ok_and(|v| {
-                v["edits"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().all(Value::is_i64))
-            });
+            && serde_json::from_str::<Value>(&m.calls[0].arguments)
+                .is_ok_and(|v| v["edits"].as_array().is_some_and(|a| a.iter().all(integer)));
         (ok, o.content, m.reasoning.clone(), m.calls.len())
     };
     // A prompt that left the span open, Hermes' markup: the opener inside
@@ -5094,11 +5155,8 @@ fn a_watched_call_waits_for_the_think_spans_own_end() {
         && m.reasoning == "mull "
         && m.calls.len() == 1
         && m.calls[0].name == "edit"
-        && serde_json::from_str::<Value>(&m.calls[0].arguments).is_ok_and(|v| {
-            v["edits"]
-                .as_array()
-                .is_some_and(|a| a.iter().all(Value::is_i64))
-        }))
+        && serde_json::from_str::<Value>(&m.calls[0].arguments)
+            .is_ok_and(|v| v["edits"].as_array().is_some_and(|a| a.iter().all(integer))))
     {
         bad.push(format!(
             "qwen open: {:?} reasoning={:?} calls={}",
@@ -5253,28 +5311,38 @@ fn city_args(keys: &[&str]) -> Value {
 /// `format`'s markup of one `get_weather` call over [`city_tools`] with
 /// `keys` written, in the order given.
 fn city_call(format: ToolFormat, keys: &[&str]) -> String {
+    let args: Vec<(&str, &str, bool)> = keys
+        .iter()
+        .map(|&k| match k {
+            "city" => (k, "Seoul", true),
+            "days" => (k, "3", false),
+            "ok" => (k, "true", false),
+            other => unreachable!("{other}"),
+        })
+        .collect();
+    written_call(format, "get_weather", &args)
+}
+
+/// `format`'s markup of one call of `name` with `args` written in the order
+/// given: each one's key, its value's text, and whether that is text, which the
+/// formats that write JSON quote.
+fn written_call(format: ToolFormat, name: &str, args: &[(&str, &str, bool)]) -> String {
     if format == HY41 {
-        return hy41(&city_call(HY4, keys));
+        return hy41(&written_call(HY4, name, args));
     }
-    let value = |k: &str| match k {
-        "city" => ("Seoul", true),
-        "days" => ("3", false),
-        "ok" => ("true", false),
-        other => unreachable!("{other}"),
-    };
     let mut members = Vec::new();
-    for (i, k) in keys.iter().enumerate() {
-        let (v, text) = value(k);
+    for (i, &(k, v, text)) in args.iter().enumerate() {
         members.push(match format {
             HY41 => unreachable!("Hy4's, above"),
             ToolFormat::Hermes
             | ToolFormat::Mistral
             | ToolFormat::Inkling
             | ToolFormat::ErgoCall => format!(
-                "{}\"{k}\": {}",
+                "{}{}: {}",
                 if i == 0 { "" } else { ", " },
+                Value::from(k),
                 if text {
-                    format!("\"{v}\"")
+                    Value::from(v).to_string()
                 } else {
                     v.to_owned()
                 }
@@ -5299,35 +5367,35 @@ fn city_call(format: ToolFormat, keys: &[&str]) -> String {
     let joined = match format {
         HY41 => unreachable!("Hy4's, above"),
         ToolFormat::Hermes => format!(
-            "<tool_call>\n{{\"name\": \"get_weather\", \"arguments\": {{{members}}}}}\n</tool_call>"
+            "<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {{{members}}}}}\n</tool_call>"
         ),
         QWEN | QWEN_CODER | QWEN_COMPACT => {
-            format!("<tool_call>\n<function=get_weather>\n{members}</function>\n</tool_call>")
+            format!("<tool_call>\n<function={name}>\n{members}</function>\n</tool_call>")
         }
-        GLM => format!("<tool_call>get_weather{members}</tool_call>"),
-        LINES => format!("<tool_call>get_weather\n{members}</tool_call>"),
-        SOLAR => format!("<|tool_call:start|>get_weather\n{members}<|tool_call:end|>"),
+        GLM => format!("<tool_call>{name}{members}</tool_call>"),
+        LINES => format!("<tool_call>{name}\n{members}</tool_call>"),
+        SOLAR => format!("<|tool_call:start|>{name}\n{members}<|tool_call:end|>"),
         HY4 => format!(
-            "<tool_calls:6124c78e><tool_call:6124c78e>get_weather{members}</tool_call:6124c78e></tool_calls:6124c78e>"
+            "<tool_calls:6124c78e><tool_call:6124c78e>{name}{members}</tool_call:6124c78e></tool_calls:6124c78e>"
         ),
         ToolFormat::Dsml(_) => format!(
-            "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n{members}\
+            "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"{name}\">\n{members}\
              </｜DSML｜invoke>\n</｜DSML｜tool_calls>"
         ),
         ToolFormat::MuseSpark => format!(
-            " to=get_weather<|message|><atem:function_calls>\n\
-             <atem:invoke name=\"get_weather\">\n{members}</atem:invoke>\n</atem:function_calls>"
+            " to={name}<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"{name}\">\n{members}</atem:invoke>\n</atem:function_calls>"
         ),
-        ToolFormat::Mistral => format!("[TOOL_CALLS]get_weather[ARGS]{{{members}}}"),
+        ToolFormat::Mistral => format!("[TOOL_CALLS]{name}[ARGS]{{{members}}}"),
         ToolFormat::Inkling => format!(
-            "<|message_model|>get_weather<|content_invoke_tool_json|>\
-             {{\"name\":\"get_weather\",\"args\":{{{members}}}}}<|end_message|>"
+            "<|message_model|>{name}<|content_invoke_tool_json|>\
+             {{\"name\":\"{name}\",\"args\":{{{members}}}}}<|end_message|>"
         ),
         ToolFormat::ErnieXml => format!(
-            "<ernie:tool_call>\n<invoke name=\"get_weather\">{members}</invoke>\n</ernie:tool_call>"
+            "<ernie:tool_call>\n<invoke name=\"{name}\">{members}</invoke>\n</ernie:tool_call>"
         ),
         ToolFormat::ErgoCall => {
-            format!("<ctrl3>{{\"name\":\"get_weather\",\"arguments\":{{{members}}}}}<ctrl4>")
+            format!("<ctrl3>{{\"name\":\"{name}\",\"arguments\":{{{members}}}}}<ctrl4>")
         }
         ToolFormat::Unparsed => unreachable!("a parsed format"),
     };
@@ -5624,7 +5692,7 @@ enum Asked {
 /// keeps three ids: a greedy one the rows' argmaxes; a sampled one (on an
 /// engine that drafts sampled requests, where `sampled`) the request's pick
 /// from each verified row, stopping after the first pick that is not the
-/// draft's. The rows follow the positions fed whatever the calls were.
+/// draft's or that ends the pass. The rows follow the positions fed whatever the calls were.
 struct Passes {
     tok: Arc<dyn Tokenizer>,
     want: Vec<u32>,
@@ -5691,7 +5759,7 @@ impl Engine for Passes {
             seen.push(id);
             out.push(id);
             self.pos += 1;
-            if id != draft {
+            if sampler.ends_pass() || id != draft {
                 break;
             }
         }
@@ -5793,7 +5861,7 @@ fn a_watch_drafts_its_free_text_and_its_call() {
     let tok = bytes_tok();
     let schema = json!({"type": "object", "properties": {
         "edits": {"type": "array", "items": {"type": "integer"}}},
-        "required": ["edits"]});
+        "required": ["edits"], "additionalProperties": false});
     let tools = json!([{"type": "function", "function": {"name": "edit", "parameters": schema}}]);
     let body = json!({"tools": tools, "tool_choice": "auto"});
     for think in [ThinkEntry::Closed, ThinkEntry::Open] {
@@ -5807,7 +5875,7 @@ fn a_watch_drafts_its_free_text_and_its_call() {
             want.extend(ids(&tok, CALL_OPEN));
             // The generated index of the opener's last id.
             let opener = want.len() - 1;
-            want.extend(cycling(b"[{'a': 1}]", 40));
+            want.extend(cycling(b"[{'a': 1}]", 120));
             let stepped = run(
                 &tok,
                 Some(build(&tok, QWEN, &body).expect("served")),
@@ -5850,7 +5918,7 @@ fn a_watch_drafts_its_free_text_and_its_call() {
                 assert!(
                     serde_json::from_str::<Value>(&m.calls[0].arguments).is_ok_and(|v| v["edits"]
                         .as_array()
-                        .is_some_and(|a| a.iter().all(Value::is_i64))),
+                        .is_some_and(|a| a.iter().all(integer))),
                     "{label}: {}",
                     o.content
                 );
@@ -5896,7 +5964,7 @@ fn a_watch_on_an_engine_that_drafts_no_sampled_pass_steps() {
     let tok = bytes_tok();
     let schema = json!({"type": "object", "properties": {
         "edits": {"type": "array", "items": {"type": "integer"}}},
-        "required": ["edits"]});
+        "required": ["edits"], "additionalProperties": false});
     let tools = json!([{"type": "function", "function": {"name": "edit", "parameters": schema}}]);
     let body = json!({"tools": tools, "tool_choice": "auto"});
     for lead in ["ab", "abc", "a"] {
@@ -6093,12 +6161,12 @@ fn a_text_opener_split_over_pieces_opens_the_watch() {
     let piece = |text: &str| PieceTok(&SPLIT_OPENER).piece(text);
     let schema = json!({"type": "object", "properties": {
         "edits": {"type": "array", "items": {"type": "integer"}}},
-        "required": ["edits"]});
+        "required": ["edits"], "additionalProperties": false});
     let tools = json!([{"type": "function", "function": {"name": "edit", "parameters": schema}}]);
     let body = json!({"tools": tools, "tool_choice": "auto"});
     let mut want = ids(&tok, "sure. ");
     want.extend([piece("<tool_call"), piece(">\n")]);
-    want.extend(cycling(b"[{'a': 1}]", 40));
+    want.extend(cycling(b"[{'a': 1}]", 120));
     let o = run(
         &tok,
         Some(build(&tok, QWEN, &body).expect("served")),
@@ -6112,9 +6180,8 @@ fn a_text_opener_split_over_pieces_opens_the_watch() {
     let m = m.message();
     assert_eq!(m.calls.len(), 1, "{}", o.content);
     assert!(
-        serde_json::from_str::<Value>(&m.calls[0].arguments).is_ok_and(|v| v["edits"]
-            .as_array()
-            .is_some_and(|a| a.iter().all(Value::is_i64))),
+        serde_json::from_str::<Value>(&m.calls[0].arguments)
+            .is_ok_and(|v| v["edits"].as_array().is_some_and(|a| a.iter().all(integer))),
         "{}",
         o.content
     );

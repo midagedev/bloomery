@@ -339,11 +339,10 @@ impl Engine for RowEngine {
                 break;
             };
             proposed += 1;
-            if picked == draft {
-                accepted += 1;
-            } else {
+            if sampler.ends_pass() || picked != draft {
                 break;
             }
+            accepted += 1;
         }
         history.truncate(orig_len);
         (Ok(Drafted { proposed, accepted }), history, sampler)

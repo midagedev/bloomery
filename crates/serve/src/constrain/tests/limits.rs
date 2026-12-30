@@ -178,9 +178,10 @@ fn a_chain_of_refs_is_refused_by_name_at_any_length() {
             SCHEMA,
             "written out (the JSON parser reads 127 levels of arrays and objects)",
         );
-        // A watched call of a chain is served without a program.
+        // A watched call of a chain writes any value where the chain goes past
+        // the bound.
         let body = tool_body(&deep, &json!({"tool_choice": "auto"}));
-        assert!(asked(QWEN, &body).expect("served").is_none());
+        assert!(asked(QWEN, &body).expect("served").is_some());
         // A type read through anyOf as well as $ref.
         let deep = chain(25_000, |_| Link::AnyOf);
         let more = json!({"response_format": {"type": "json_object"}});
@@ -412,13 +413,13 @@ fn schemas_that_begin_alike_are_refused_past_the_strings_open_at_once() {
                 says,
             );
             assert!(e.outside_subset && e.message.contains("up to 65 "), "{e}");
-            // A forced call's refusal names the tool; a watched call is served
-            // without a program.
+            // A forced call's refusal names the tool; a watched call is held to
+            // the tool's name, its arguments any object.
             let parameters = one(of);
             let body = tool_body(&parameters, &json!({"tool_choice": "required"}));
             refused(ToolFormat::Hermes, &body, "tools[0].f.parameters", says);
             let body = tool_body(&parameters, &json!({"tool_choice": "auto"}));
-            assert!(asked(ToolFormat::Hermes, &body).expect("served").is_none());
+            assert!(asked(ToolFormat::Hermes, &body).expect("served").is_some());
         }
         let c = served(&one(json!({"anyOf": tagged(500, true)})));
         writes(&c, r#"{"k": {"tag": "v0499", "text": "abc"}}"#);
@@ -501,10 +502,9 @@ fn a_schema_at_every_width_is_walked_to_its_end() {
     });
 }
 
-/// A block of calls that may go on holds the next call once, however many
-/// functions may come before it: the parts of a watched call grow with the
-/// functions, not with their square. Mutant: the next call copied into each
-/// function's alternative.
+/// A block of calls that may go on holds the call once, the first and each after
+/// it, however many functions it may name. Mutant: the next call built beside
+/// the first.
 #[test]
 fn a_watched_block_holds_its_next_call_once() {
     let names = ["a", "b", "c"];
@@ -513,7 +513,11 @@ fn a_watched_block_holds_its_next_call_once() {
             .iter()
             .map(|name| Fun {
                 name,
+                path: (*name).to_owned(),
                 args: Vec::new(),
+                others: None,
+                loose: false,
+                fit: Fit::Exact,
             })
             .collect()
     };
@@ -527,19 +531,15 @@ fn a_watched_block_holds_its_next_call_once() {
         let call = format
             .call_parts(&funs(), CallMode::Watched)
             .unwrap_or_else(|e| panic!("{e}"));
-        let Some(Part::Pick(alts)) = call.parts.last() else {
+        let [.., Part::Run(first), Part::Rep { more, .. }] = call.parts.as_slice() else {
+            panic!("{format:?}: a call and those after it");
+        };
+        let [Part::Any(alts)] = &first[..] else {
             panic!("{format:?}: a choice of functions");
         };
-        let next: Vec<&Arc<[Part]>> = alts
-            .iter()
-            .filter_map(|alt| match alt.then.last() {
-                Some(Part::Run(run)) => Some(run),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(next.len(), names.len(), "{format:?}");
+        assert_eq!(alts.len(), names.len(), "{format:?}");
         assert!(
-            next.iter().all(|run| Arc::ptr_eq(run, next[0])),
+            matches!(more.last(), Some(Part::Run(next)) if Arc::ptr_eq(first, next)),
             "{format:?}"
         );
     }

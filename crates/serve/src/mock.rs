@@ -2046,9 +2046,10 @@ impl DraftMock {
     }
 
     /// The sampled pass ([`Engine::advance_sampled`]'s rule): the proposals
-    /// and the verify of `last` and each, every row read; the sampler's ids
-    /// row by row, `history` holding this pass's ids too while it draws; the
-    /// rows past the last kept id taken back.
+    /// and the verify of `last` and each; the sampler's ids row by row, a
+    /// row's argmax where it takes that, `history` holding this pass's ids
+    /// too while it draws; the rows past the last kept id, the one the
+    /// sampler ends the pass with among them, taken back.
     fn pass_sampled(
         &mut self,
         last: u32,
@@ -2068,9 +2069,11 @@ impl DraftMock {
         let vocab = u32::try_from(n_vocab).expect("the mock's vocabulary fits u32");
         let mut rows = vec![0.0f32; (self.n_draft + 1) * n_vocab];
         let mut draft = Vec::with_capacity(self.n_draft);
+        let mut argmaxes = Vec::with_capacity(self.n_draft + 1);
         let mut fed = last;
         for (i, row) in rows.chunks_exact_mut(n_vocab).enumerate() {
             let argmax = self.inner.next(fed, Some(row))?;
+            argmaxes.push(argmax);
             if i == self.n_draft {
                 break;
             }
@@ -2090,10 +2093,15 @@ impl DraftMock {
         }
         let n = history.len();
         for (i, row) in rows.chunks_exact(n_vocab).enumerate() {
-            let id = sampler.sample(row, history);
+            let id = if sampler.takes_argmax() {
+                sampler.took(argmaxes[i]);
+                argmaxes[i]
+            } else {
+                sampler.sample(row, history)
+            };
             history.push(id);
             out.push(id);
-            if draft.get(i) != Some(&id) {
+            if sampler.ends_pass() || draft.get(i) != Some(&id) {
                 break;
             }
         }
@@ -2300,8 +2308,9 @@ impl ScriptedEngine {
 
     /// The same engine drafting: a pass proposes the script's next ids, so a
     /// greedy pass keeps the next `rows` up to the end of generation, and a
-    /// pass whose rows a request's pick reads keeps the picks, stopping
-    /// after the first that is not the script's ([`Engine::advance_sampled`]).
+    /// pass whose ids a request's pick takes keeps the picks, stopping after
+    /// the first that is not the script's or that the pick ends the pass with
+    /// ([`Engine::advance_sampled`]).
     /// It grants no cut.
     #[must_use]
     pub fn drafting(self, rows: usize) -> Self {
@@ -2484,10 +2493,16 @@ impl Engine for ScriptedEngine {
                 Ok(id) => id,
                 Err(e) => break Err(e),
             };
-            let id = sampler.sample(&row, &seen);
+            let id = if sampler.takes_argmax() {
+                sampler.took(draft);
+                draft
+            } else {
+                sampler.sample(&row, &seen)
+            };
             seen.push(id);
             out.push(id);
-            if id != draft || out.len() == self.rows || id == self.tok.eos() {
+            let ends = sampler.ends_pass() || id == self.tok.eos();
+            if ends || id != draft || out.len() == self.rows {
                 break Ok(Drafted {
                     proposed: self.rows - 1,
                     accepted: out.len() - 1,

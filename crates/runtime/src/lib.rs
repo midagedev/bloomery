@@ -9,7 +9,7 @@
 //! [`generate`] is the one loop over both, until the [`Stop`] rule ends it.
 //!
 //! A pass takes each row's id by a [`Pick`]: the target's argmax
-//! ([`Argmax`], the greedy pass), a draw from the row's logits ([`Sample`]
+//! ([`Argmax`], the greedy pass), a request's draw ([`Drawn`]
 //! over a [`RowLogits`] target), or the next id of a fixed stream
 //! ([`Forced`], driven through [`Picked`]), one call a taken id. Either way a
 //! draft changes which passes run and never a token.
@@ -63,9 +63,9 @@ pub use history::HistoryDraft;
 pub use lookup::Lookup;
 pub use recall::{Matched, Recall, RecallError};
 pub use speculative::{
-    Argmax, BestPair, BestPick, Draft, Exhausted, Forced, NotAnId, NotBuilt, Pick, Picked, Picking,
-    Program, RowLogits, Sample, SampleBestPairs, Speculative, TapNeed, TapSink, Tapped,
-    TappedPrompt, Width, Widths, Window, accepted_rows, ids_from, kept_rows, program, stops_after,
+    Argmax, BestPair, BestPick, Draft, Drawn, Exhausted, Forced, NotAnId, NotBuilt, Pick, Picked,
+    Picking, Program, RowLogits, Sample, Speculative, TapNeed, TapSink, Tapped, TappedPrompt, Told,
+    Width, Widths, Window, accepted_rows, ids_from, kept_rows, program, stops_after,
 };
 pub use stop::{NoTokens, Stop, StopReason};
 pub use width::{Choosing, Chosen, Rule, Tally, WidthError};

@@ -25,14 +25,26 @@
 //! [`DraftWindow`]: the prompt call, the steps and the passes go through the
 //! window, and `advance` is one pass of it, [`Engine::advance_rows`] rows at
 //! most. The window's draft proposes and the target verifies, so a kept id is
-//! the target's own argmax and a request's ids are the plain engine's. The
+//! the target's own argmax and a request's ids are the plain engine's.
+//! `advance_sampled` is that pass told to the request's pick, for one that
+//! takes the argmaxes alone ([`Engine::drafts_watched`]: a request watched
+//! for a call opener, in its free text). The
 //! draft joins a sequence only where it holds the rows below the position: a
 //! reset starts it over, and a cut to a position the draft rejoins keeps it
 //! ([`DraftWindow::rejoins`]: the MTP draft where the checkpoint carries the
 //! target's hidden row, the lookup anywhere, its context following the
-//! target by positions). A cut to a position it cannot rejoin and a step
-//! that reads the logits row turn the MTP draft off until the next reset,
-//! every call then the target's own.
+//! target by positions). A cut to a position it cannot rejoin turns the MTP
+//! draft off until the next reset, every call then the target's own.
+//!
+//! A step that reads the logits row leaves what a greedy one leaves: the
+//! target's hidden row of its position, where the draft's next walk reads it.
+//! So in a request that takes passes ([`Engine::will_reply`]), a call's steps
+//! before, between and behind its free text are told to the draft as greedy
+//! steps are, one row of its store walked a step, and the next pass proposes.
+//! Without them the draft would need the hidden row of every position of the
+//! call, which nothing keeps. In a request that takes none (one that samples)
+//! the draft would be walked for nothing: the first such step turns it off
+//! until the next reset.
 //!
 //! An engine built [`TargetEngine::with_media`] takes images: the server
 //! renders an image part as the [`MediaTarget`]'s model's placeholder, and a
@@ -52,15 +64,16 @@ use std::time::Instant;
 use crate::media::{MediaFeed, SharedMediaModel};
 use crate::target_seq;
 use crate::{
-    Drafted, Engine, EngineError, EngineProps, Saved, SavedState, StateBytes, StateError, Tokenizer,
+    Drafted, Engine, EngineError, EngineProps, Sampler, Saved, SavedState, StateBytes, StateError,
+    Tokenizer,
 };
 use runtime::mtp::side as mtp_side;
 use runtime::mtp::{Host, MtpDraft, Parked, Refused};
 use runtime::prompt::CallEnd;
 use runtime::seqbytes::{SeqBytes, StateFault};
 use runtime::{
-    Advance, Choosing, Committed, Draft, Lookup, Out, Plain, Speculative, Target, Verify, Want,
-    WidthError, Widths, Window,
+    Choosing, Committed, Draft, Lookup, Out, Picking, Plain, Speculative, Target, Told, Verify,
+    Want, WidthError, Widths, Window,
 };
 use std::io::Write;
 
@@ -94,12 +107,20 @@ pub trait DraftWindow<T: Target> {
     /// The target's, or the draft's.
     fn stepped(&mut self, t: &mut T, last: u32, next: u32) -> Result<(), T::Error>;
 
-    /// One greedy pass from `last`, the tokens it keeps appended to `out`.
+    /// One greedy pass from `last`, the tokens it keeps appended to `out`:
+    /// each kept token told to `hear`, and none kept past one it answers
+    /// `true` to ([`Told`]).
     ///
     /// # Errors
     ///
     /// The target's, or the draft's.
-    fn pass(&mut self, t: &mut T, last: u32, out: &mut Vec<u32>) -> Result<Committed, T::Error>;
+    fn pass(
+        &mut self,
+        t: &mut T,
+        last: u32,
+        hear: &mut dyn FnMut(u32) -> bool,
+        out: &mut Vec<u32>,
+    ) -> Result<Committed, T::Error>;
 
     /// The target was reset: the draft starts over and drafts again.
     fn reset(&mut self);
@@ -115,8 +136,8 @@ pub trait DraftWindow<T: Target> {
     fn cut(&mut self, at: u32, rejoins: bool);
 
     /// The draft proposes nothing, and every call is the target's own, until
-    /// the next reset: a step read the logits row, or the target moved where
-    /// the draft holds no rows to rejoin at.
+    /// the next reset: a step read the logits row in a request that takes no
+    /// pass, or the target moved where the draft holds no rows to rejoin at.
     fn skip(&mut self, why: &'static str);
 
     /// How the last prompt call joined the draft to the sequence, once.
@@ -195,8 +216,14 @@ impl<T: Target> DraftWindow<T> for Undrafted {
         Ok(())
     }
 
-    fn pass(&mut self, t: &mut T, last: u32, out: &mut Vec<u32>) -> Result<Committed, T::Error> {
-        Plain.pass(t, last, out)
+    fn pass(
+        &mut self,
+        t: &mut T,
+        last: u32,
+        hear: &mut dyn FnMut(u32) -> bool,
+        out: &mut Vec<u32>,
+    ) -> Result<Committed, T::Error> {
+        Plain.pass_with(t, last, &mut Told::to(hear), out)
     }
 
     fn reset(&mut self) {}
@@ -219,7 +246,8 @@ impl<T: Target> DraftWindow<T> for Undrafted {
 /// target's hidden row of the position before it.
 const CUT_SKIP: &str = "a cut to a position the draft cannot rejoin (the checkpoint there carries no hidden row, or the draft's store stops short of it)";
 
-/// Why a step that reads the logits row leaves the MTP draft off.
+/// Why a step that reads the logits row leaves the MTP draft off in a request
+/// that takes no pass.
 const ROW_SKIP: &str = "a step that reads the logits row (a request that samples or asks for probabilities) is not drafted";
 
 /// The MTP window of a [`Host`] behind the width chooser: the draft layer
@@ -257,8 +285,14 @@ where
 
     /// The pass lands at its end, so the time between two of the server's
     /// calls is no part of its wall.
-    fn pass(&mut self, t: &mut H, last: u32, out: &mut Vec<u32>) -> Result<Committed, H::Error> {
-        let c = Advance::pass(self, t, last, out)?;
+    fn pass(
+        &mut self,
+        t: &mut H,
+        last: u32,
+        hear: &mut dyn FnMut(u32) -> bool,
+        out: &mut Vec<u32>,
+    ) -> Result<Committed, H::Error> {
+        let c = self.pass_picking(t, last, &mut Told::to(hear), out)?;
         self.draft_mut().finish_pass(t.pos())?;
         Ok(c)
     }
@@ -359,7 +393,7 @@ where
 /// The word a reason the MTP draft is off goes by in `/slots` and `timings` (`draft_why`): the state
 /// put back carried no side (`no-side`), the side of another kind of draft (`other-kind`) or one saved
 /// with its draft off (`saved-off`); the draft skipped after a cut it cannot rejoin (`cut`), a step
-/// that read the logits row (`logits-row`), an image call (`image`), a state saved after the draft's
+/// that read the logits row in a request that takes no pass (`logits-row`), an image call (`image`), a state saved after the draft's
 /// store could not be given memory for its pages (`no-room`) or a join it could not make
 /// (`no-join`). The reason's own text goes to the server's log.
 fn off_word(why: &'static str) -> &'static str {
@@ -481,9 +515,15 @@ where
     /// The context stands at the target's position with `last`, then the
     /// pass lands at its end, so the time between two of the server's calls
     /// is no part of its wall.
-    fn pass(&mut self, t: &mut T, last: u32, out: &mut Vec<u32>) -> Result<Committed, T::Error> {
+    fn pass(
+        &mut self,
+        t: &mut T,
+        last: u32,
+        hear: &mut dyn FnMut(u32) -> bool,
+        out: &mut Vec<u32>,
+    ) -> Result<Committed, T::Error> {
         self.draft_mut().draft_mut().stand(t.pos() as usize, last);
-        let c = Advance::pass(self, t, last, out)?;
+        let c = self.pass_picking(t, last, &mut Told::to(hear), out)?;
         self.draft_mut().finish_pass(t.pos())?;
         Ok(c)
     }
@@ -624,6 +664,9 @@ pub struct TargetEngine<T, W = Undrafted> {
     what: String,
     props: EngineProps,
     passes: Passes,
+    /// Whether the request told last takes passes ([`Engine::will_reply`]): a
+    /// step of it that reads the logits row keeps the draft's rows up for them.
+    passing: bool,
     /// The host bytes the server's prompt cache may hold this engine's saved states in; 0 is
     /// off ([`TargetEngine::with_cache_ram`]).
     cache_ram: u64,
@@ -667,6 +710,7 @@ impl<T: Target, W: DraftWindow<T>> TargetEngine<T, W> {
             what,
             props,
             passes: Passes::default(),
+            passing: false,
             cache_ram: 0,
         })
     }
@@ -747,6 +791,32 @@ impl<T: Target, W: DraftWindow<T>> TargetEngine<T, W> {
         &self.window
     }
 
+    /// One pass of the window from `last`, each kept id told to `hear`
+    /// ([`DraftWindow::pass`]), counted for [`TargetEngine::say_passes`].
+    fn pass(
+        &mut self,
+        last: u32,
+        hear: &mut dyn FnMut(u32) -> bool,
+        out: &mut Vec<u32>,
+    ) -> Result<Drafted, EngineError> {
+        let c = self
+            .window
+            .pass(&mut self.target, last, hear, out)
+            .map_err(engine_error)?;
+        let drafted = if c.proposed {
+            Drafted {
+                proposed: c.rows - 1,
+                accepted: c.kept - 1,
+            }
+        } else {
+            Drafted::default()
+        };
+        self.passes.passes += 1;
+        self.passes.proposed += drafted.proposed as u64;
+        self.passes.kept += drafted.accepted as u64;
+        Ok(drafted)
+    }
+
     /// The line a drafted request's passes leave, printed once as the next
     /// request opens.
     fn say_passes(&mut self) {
@@ -825,13 +895,15 @@ impl<T: Target + Send, W: DraftWindow<T> + Send> Engine for TargetEngine<T, W> {
         Ok(())
     }
 
-    /// One step. A step that reads the logits row turns the draft off until
-    /// the next reset; a greedy step is told to the draft, after the rows it
-    /// left waiting are walked.
+    /// One step, told to the draft after the rows it left waiting are walked.
+    /// One that reads the logits row in a request that takes no pass turns the
+    /// draft off until the next reset.
     fn next(&mut self, last: u32, logits_out: Option<&mut [f32]>) -> Result<u32, EngineError> {
         let want = match logits_out {
             Some(_) => {
-                self.window.skip(ROW_SKIP);
+                if !self.passing {
+                    self.window.skip(ROW_SKIP);
+                }
                 Want::Logits
             }
             None => Want::Argmax,
@@ -861,26 +933,42 @@ impl<T: Target + Send, W: DraftWindow<T> + Send> Engine for TargetEngine<T, W> {
     /// One pass of the draft window: `last` and what the draft proposes,
     /// verified together.
     fn advance(&mut self, last: u32, out: &mut Vec<u32>) -> Result<Drafted, EngineError> {
-        let c = self
-            .window
-            .pass(&mut self.target, last, out)
-            .map_err(engine_error)?;
-        let drafted = if c.proposed {
-            Drafted {
-                proposed: c.rows - 1,
-                accepted: c.kept - 1,
-            }
-        } else {
-            Drafted::default()
+        self.pass(last, &mut |_| false, out)
+    }
+
+    /// The pass of a sampler that takes the argmax of every row until it ends
+    /// the pass: the window keeps no row's logits, so one that reads a row is
+    /// refused by name before anything runs.
+    fn advance_sampled(
+        &mut self,
+        last: u32,
+        history: Vec<u32>,
+        mut sampler: Sampler,
+        _best: Option<usize>,
+        out: &mut Vec<u32>,
+    ) -> (Result<Drafted, EngineError>, Vec<u32>, Sampler) {
+        if !sampler.takes_argmax() {
+            let e = format!("{}: the draft keeps no row's logits to sample", self.what);
+            return (Err(EngineError(e)), history, sampler);
+        }
+        let mut hear = |id| {
+            sampler.took(id);
+            sampler.ends_pass()
         };
-        self.passes.passes += 1;
-        self.passes.proposed += drafted.proposed as u64;
-        self.passes.kept += drafted.accepted as u64;
-        Ok(drafted)
+        let d = self.pass(last, &mut hear, out);
+        (d, history, sampler)
+    }
+
+    fn drafts_watched(&self) -> bool {
+        W::ROWS > 1
     }
 
     fn advance_rows(&self) -> usize {
         W::ROWS
+    }
+
+    fn will_reply(&mut self, tokens: Option<usize>) {
+        self.passing = tokens != Some(0);
     }
 
     fn reset(&mut self) -> Result<(), EngineError> {
@@ -1144,6 +1232,7 @@ mod tests {
             &mut self,
             t: &mut Rows,
             last: u32,
+            _hear: &mut dyn FnMut(u32) -> bool,
             out: &mut Vec<u32>,
         ) -> Result<Committed, io::Error> {
             self.calls.push(format!("pass {last}"));
@@ -1207,10 +1296,13 @@ mod tests {
 
     /// A drafted engine's prompt call is the window's, its marks handed on in
     /// one call; a step is walked before and told after, except that a step
-    /// that reads the logits row turns the draft off first.
+    /// that reads the logits row in a request that takes no pass turns the
+    /// draft off first.
     ///
     /// Mutant: the prompt run on the target alone, a mark dropped, the step
-    /// told to the draft before the walk, or the row's step left drafting.
+    /// told to the draft before the walk, or the row's step turning the draft
+    /// off in a request that takes passes, or left drafting in one that takes
+    /// none.
     #[test]
     fn a_drafted_prompt_and_step_go_through_the_window() {
         let mut e = drafted(committed(1, 1, false));
@@ -1236,6 +1328,19 @@ mod tests {
                 "stepped 6 0"
             ]
         );
+        for (reply, skips) in [(None, false), (Some(0), true), (Some(3), false)] {
+            e.will_reply(reply);
+            // The reply is told ahead of what starts the sequence over.
+            e.reset().expect("a reset");
+            e.window.calls.clear();
+            e.next(8, Some(&mut buf)).expect("a step with a row");
+            let skip = skips.then_some("skip a ste");
+            let calls: Vec<&str> = skip
+                .into_iter()
+                .chain(["before 8", "stepped 8 0"])
+                .collect();
+            assert_eq!(e.window.calls, calls, "{reply:?}");
+        }
         assert_eq!(e.advance_rows(), 2);
         assert_eq!(
             engine(MockTokenizer.n_vocab(), MockTokenizer.n_vocab())
@@ -1600,6 +1705,88 @@ mod tests {
         assert_eq!(context(&e), Vec::<u32>::new());
     }
 
+    /// A draw that takes every row's argmax, writes each into `took` and ends
+    /// the pass with the id `ends`.
+    struct Hears {
+        ends: u32,
+        took: Arc<std::sync::Mutex<Vec<u32>>>,
+    }
+
+    impl crate::SamplerDraw for Hears {
+        fn takes_argmax(&self) -> bool {
+            true
+        }
+        fn took(&mut self, argmax: u32) {
+            self.took.lock().expect("the ids").push(argmax);
+        }
+        fn ends_pass(&mut self) -> bool {
+            self.took.lock().expect("the ids").last() == Some(&self.ends)
+        }
+        fn sample(&mut self, _: &[f32], _: &[u32]) -> u32 {
+            unreachable!("the window keeps no row's logits")
+        }
+    }
+
+    /// The pass of a draw that takes the argmaxes ([`Engine::drafts_watched`])
+    /// is the greedy pass, each kept id told to the draw, and keeps nothing
+    /// past the id the draw ends it with, though the draft proposed the next:
+    /// the target and the lookup's context stand at that id, and the next
+    /// pass goes on from it. A draw that reads a row is refused by name with
+    /// the target where it stood. An undrafted engine declares no such pass.
+    ///
+    /// Mutant: `hear` answers false whatever the draw ends, or a draw that
+    /// reads its rows runs the pass.
+    #[test]
+    fn a_watched_pass_ends_with_the_id_its_draw_ends_it_with() {
+        let n = MockTokenizer.n_vocab();
+        let window = Speculative::<_, 2>::new(
+            Chosen::<Cycle>::choosing(Lookup::new(), Mode::Fixed).expect("the lookup's rule"),
+        );
+        let target = Cycle {
+            pos: 0,
+            row: vec![0.0; n],
+            rows: 0,
+        };
+        let mut e = TargetEngine::drafted(
+            target,
+            window,
+            n,
+            Arc::new(MockTokenizer),
+            "cycle".to_owned(),
+            EngineProps::default(),
+        )
+        .expect("a head of the vocabulary's rows");
+        assert!(e.drafts_watched() && !e.drafts_sampled());
+        assert!(!engine(n, n).expect("an engine").drafts_watched());
+        e.prefill(&[0, 1, 2, 3, 4, 0, 1, 2]).expect("a prompt call");
+        assert_eq!(e.next(3, None).expect("the last id's step"), 4);
+        let pass = |e: &mut TargetEngine<Cycle, _>, last: u32, ends: u32| {
+            let took = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let draw = Box::new(Hears {
+                ends,
+                took: Arc::clone(&took),
+            });
+            let mut out = Vec::new();
+            let (d, history, _) = e.advance_sampled(last, vec![9], draw, Some(1), &mut out);
+            let d = d.expect("a pass");
+            assert_eq!(history, [9], "the history comes back as it was lent");
+            assert_eq!(*took.lock().expect("the ids"), out);
+            (d.proposed, d.accepted, out)
+        };
+        assert_eq!(pass(&mut e, 4, 0), (1, 0, vec![0]));
+        assert_eq!(e.target.pos, 10);
+        let context = e.window.draft().draft().context().to_vec();
+        assert_eq!(context, [0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0]);
+        assert_eq!(pass(&mut e, 0, u32::MAX), (1, 1, vec![1, 2]));
+        assert_eq!(e.target.pos, 12);
+        let reads: crate::Sampler = Box::new(|_: &[f32], _: &[u32]| -> u32 { unreachable!() });
+        let mut out = Vec::new();
+        let (d, history, _) = e.advance_sampled(2, vec![9], reads, Some(1), &mut out);
+        let e_name = d.expect_err("no row to sample").0;
+        assert!(e_name.contains("keeps no row's logits"), "{e_name}");
+        assert_eq!((history, out, e.target.pos), (vec![9], vec![], 12));
+    }
+
     /// A target whose sequence is its ids and whose byte form is those ids as words, 4 bytes
     /// each behind a one-word position. `lie`: its restore answers Ok with the saved position and
     /// keeps nothing, the defect the engine's position check refuses.
@@ -1855,6 +2042,7 @@ mod tests {
             &mut self,
             t: &mut Held,
             last: u32,
+            _hear: &mut dyn FnMut(u32) -> bool,
             _out: &mut Vec<u32>,
         ) -> Result<Committed, io::Error> {
             let pos = t.pos();

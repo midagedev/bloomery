@@ -46,6 +46,20 @@ impl Bits {
 /// fits no length limit.
 pub(super) const CHARS_CAP: u8 = u8::MAX;
 
+/// Whether `piece` begins with JSON's whitespace and then ends, or goes on with
+/// what JSON writes outside its strings or with a tag.
+fn goes_on(piece: &str) -> bool {
+    let rest = piece.trim_start_matches([' ', '\t', '\r', '\n']);
+    rest.len() < piece.len()
+        && match rest.as_bytes().first() {
+            None | Some(b'"' | b'{' | b'}' | b'[' | b']' | b',' | b':' | b'-' | b'<') => true,
+            Some(b) if b.is_ascii_digit() => true,
+            Some(_) => ["true", "false", "null"]
+                .iter()
+                .any(|word| word.starts_with(rest) || rest.starts_with(word)),
+        }
+}
+
 /// The vocabulary read once: every id's text, its length in characters, the
 /// stop ids, the special ids, and the JSON string bodies.
 pub(crate) struct Vocab {
@@ -59,6 +73,11 @@ pub(crate) struct Vocab {
     /// The ids whose text is only a JSON number's characters (digits, sign,
     /// point, exponent), ascending.
     numeric: Vec<u32>,
+    /// The ids whose text is whitespace, or whitespace and then what JSON or a
+    /// tag goes on with ([`goes_on`]), ascending.
+    spaced: Vec<u32>,
+    /// The ids whose text holds a `<`.
+    angled: Bits,
     /// The ids with a non-empty text, by that text, each list ascending.
     by_text: HashMap<Box<str>, Vec<u32>>,
     stops: Arc<[u32]>,
@@ -82,6 +101,8 @@ impl Vocab {
         let mut numeric = Vec::new();
         let mut by_text: HashMap<Box<str>, Vec<u32>> = HashMap::new();
         let mut special = Bits::new(n);
+        let mut spaced = Vec::new();
+        let mut angled = Bits::new(n);
         for id in 0..n {
             let id32 = u32::try_from(id).expect("a vocabulary fits u32");
             at.push(u32::try_from(text.len()).expect("the vocabulary's text fits u32"));
@@ -100,6 +121,12 @@ impl Vocab {
             let stop = stops.contains(&id32);
             if tok.is_special(id32) {
                 special.set(id);
+            }
+            if piece.contains('<') {
+                angled.set(id);
+            }
+            if !stop && goes_on(&piece) {
+                spaced.push(id32);
             }
             if !stop
                 && !piece.is_empty()
@@ -130,6 +157,8 @@ impl Vocab {
             chars,
             first,
             numeric,
+            spaced,
+            angled,
             by_text,
             stops,
             special,
@@ -217,6 +246,17 @@ impl Vocab {
     /// The ids whose text is only a JSON number's characters, ascending.
     pub(crate) fn numeric(&self) -> &[u32] {
         &self.numeric
+    }
+
+    /// The ids whose text begins with whitespace and that a JSON text holds
+    /// outside its strings, ascending ([`goes_on`]).
+    pub(crate) fn spaced(&self) -> &[u32] {
+        &self.spaced
+    }
+
+    /// Whether `id`'s text holds a `<`.
+    pub(crate) fn angled(&self, id: u32) -> bool {
+        self.angled.has(id)
     }
 
     /// Whether some id's text is a non-empty prefix of `tail`. A stop id is none of them.

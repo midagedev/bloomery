@@ -30,7 +30,7 @@
 
 use std::collections::HashSet;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::{Refusal, Scalar, refuse, type_of};
 use crate::qwenxml::StringReads;
@@ -80,7 +80,11 @@ pub(super) struct Tool<'a> {
     pub path: String,
     /// `tools[i].name.parameters`, the path of its schema's root.
     pub here: String,
-    pub parameters: Option<&'a Map<String, Value>>,
+    /// Its parameters, an object.
+    pub parameters: Option<&'a Value>,
+    /// Whether each of their `properties`, in order, admits a string
+    /// ([`StringReads::is_string`]).
+    pub text: Vec<bool>,
 }
 
 /// The tools of a request, every one's parameters walked: the first invalid
@@ -98,6 +102,7 @@ pub(super) fn tools(tools: &Value) -> Result<Vec<Tool<'_>>, Refusal> {
             let f = tool.get("function").unwrap_or(tool);
             let name = f.get("name").and_then(Value::as_str).unwrap_or_default();
             let here = format!("{path}.{name}.parameters");
+            let mut text = Vec::new();
             let parameters = match f.get("parameters") {
                 None | Some(Value::Null) => None,
                 Some(v @ Value::Object(p)) => {
@@ -110,11 +115,12 @@ pub(super) fn tools(tools: &Value) -> Result<Vec<Tool<'_>>, Refusal> {
                     schema(v, Some("object"), &here)?;
                     let props = p.get("properties").and_then(Value::as_object);
                     for (key, s) in props.into_iter().flatten() {
-                        reads
+                        let string = reads
                             .is_string(s, v)
                             .map_err(|e| refuse(&format!("{here}.properties.{key}"), e))?;
+                        text.push(string);
                     }
-                    Some(p)
+                    Some(v)
                 }
                 Some(v) => {
                     return Err(refuse(
@@ -128,6 +134,7 @@ pub(super) fn tools(tools: &Value) -> Result<Vec<Tool<'_>>, Refusal> {
                 path,
                 here,
                 parameters,
+                text,
             })
         })
         .collect()
@@ -195,10 +202,9 @@ pub(super) fn schema(root: &Value, root_type: Option<&str>, path: &str) -> Resul
     Ok(())
 }
 
-/// One node held to what it must be (the list above), and the nodes below it.
 /// The keywords beside `properties` through which a JSON Schema object may
 /// hold a property its `required` names.
-const SUPPLIES_PROPERTIES: [&str; 11] = [
+pub(super) const SUPPLIES_PROPERTIES: [&str; 11] = [
     "allOf",
     "anyOf",
     "oneOf",
@@ -212,6 +218,12 @@ const SUPPLIES_PROPERTIES: [&str; 11] = [
     "unevaluatedProperties",
 ];
 
+/// The node at `path` alone, of the schema `root`, held as [`schema`] holds each.
+pub(super) fn one(at: &Value, path: &str, root: &Value) -> Result<(), Refusal> {
+    node(at, None, path, root).map(drop)
+}
+
+/// One node held to what it must be (the list above), and the nodes below it.
 fn node<'a>(
     node: &'a Value,
     root_type: Option<&str>,

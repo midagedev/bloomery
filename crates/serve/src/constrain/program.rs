@@ -62,8 +62,16 @@
 //! opener ([`Walk::saw`]) — the one special token the vocabulary holds for
 //! it, or its characters in the text of ordinary ones, across pieces, the
 //! text after it in the same piece the program's first. Where the model
-//! writes it, the program a forced call compiles runs to the call's close
-//! and the walk returns to free text.
+//! writes it, the call's program runs to the call's close and the walk returns
+//! to free text.
+//!
+//! That program ([`Env::watched`]) is the model's own call held, not one
+//! written for it, so the walk goes by text and not by one tokenization of it:
+//! any token is allowed whose text the program takes from where the walk
+//! stands, whatever texts, values and forks it runs through
+//! ([`Walk::run_ons`]). An object's members are a [`Set`]: the walk carries
+//! which are written ([`Written`]), so any order of them costs one place a
+//! member and one program each, where a program an order would cost `n!`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -73,6 +81,7 @@ use super::Refusal;
 use super::jsonstr::{Join, JsonStr};
 use super::limits::{BRANCHES_MAX, OPEN_MAX, PLACES_MAX};
 use super::raw::{Ends, RawTags, Run};
+use super::set::{Blank, Names, Set, Written};
 use super::vocab::Vocab;
 use crate::api::relock;
 use crate::dsml;
@@ -133,15 +142,52 @@ pub(crate) enum Part {
     Any(Vec<Vec<Part>>),
     /// A JSON array: no item or `item` again and again apart by `, `.
     List { item: Vec<Part> },
-    /// The rule of the program's grammar at this index ([`json_object`]).
-    Rule(usize),
-    /// After an item of a grammar's array or object: `close`, or `more` (the
-    /// next item) and back to this part.
+    /// Any JSON value and the text before it, its strings in `style`: a rule of
+    /// the program's grammar, which the values inside it go back to
+    /// ([`any_value`]).
+    Rule { after: After, style: Style },
+    /// After an item of a grammar's array or object, or before the first where
+    /// there may be none: `close`, or `more` (the next item) and back to this
+    /// part.
     Rep { close: Vec<Part>, more: Vec<Part> },
     /// A run of parts the program holds once and stands wherever it is
     /// repeated: the object rule's alternatives repeat a property's parts,
     /// and a schema's build costs its size, not its alternatives' product.
     Run(std::sync::Arc<[Part]>),
+    /// An object's members, in any order, each at most once ([`Set`]). A watched
+    /// program's alone, as the two after it are.
+    Set(Arc<Set>),
+    /// The name of a member its object does not declare: a string `names` holds
+    /// apart from the names it may not be.
+    Name { style: Style, names: Arc<Names> },
+    /// JSON's whitespace, any the model writes ([`Blank`]).
+    Space,
+}
+
+/// What a [`Part::Rule`] writes its value after: the text between the two is
+/// tokenised with the value's first characters (a space joins the quote, brace
+/// or word after it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum After {
+    /// A member's name, whose closing quote the text begins with.
+    Name,
+    /// An array's item.
+    Item,
+    /// An array's opening, no text between.
+    Opening,
+}
+
+impl After {
+    /// In the order a style's rules are held in ([`Env::rule`]).
+    const ALL: [After; 3] = [After::Name, After::Item, After::Opening];
+
+    fn text(self) -> &'static str {
+        match self {
+            After::Name => "\": ",
+            After::Item => ", ",
+            After::Opening => "",
+        }
+    }
 }
 
 /// One option of a [`Part::Pick`].
@@ -157,17 +203,21 @@ pub(crate) struct Alt {
 /// A program as ids.
 #[derive(Debug)]
 pub(crate) struct Program {
-    steps: Vec<Step>,
+    steps: Box<[Step]>,
 }
 
 #[derive(Debug)]
 enum Step {
-    Forced(Forced),
-    Pick(Trie),
+    Forced(Arc<Forced>),
+    Pick(Box<Trie>),
+    /// A choice in a watched program, read by its text ([`Words`]).
+    Word(Words),
     Free(FreeStep),
-    Num {
-        integer: bool,
-    },
+    Num(Digits),
+    /// The members of an object, in any order.
+    Set(SetStep),
+    /// Whitespace, as much as the model writes.
+    Space,
     /// The walk goes on in each program, then after this step. `array` is
     /// set where the fork is a JSON array's (no item or one more), not an
     /// anyOf's or an optional property's.
@@ -185,6 +235,17 @@ enum Step {
     Sub(Arc<Program>),
     /// The grammar's rule at this index, then the step after this one.
     Rule(usize),
+}
+
+/// A [`Set`] as programs. The walk stands at the step while it writes the
+/// members, the frame saying which it has written ([`Frame::written`]).
+#[derive(Debug)]
+struct SetStep {
+    /// Each declared member, and whether it is required.
+    members: Vec<(Arc<Program>, bool)>,
+    other: Option<Arc<Program>>,
+    sep: Option<Arc<Program>>,
+    none: Option<Arc<Program>>,
 }
 
 /// The ids of a forced text or of the end of one, and where in it they stand.
@@ -224,13 +285,16 @@ impl Ids {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Forced {
     ids: Ids,
     text: String,
     /// The first special token's byte offset and id: an end piece cannot
     /// consume its text as ordinary tokens.
     first_special: Option<(usize, u32)>,
+    /// The byte past the last special token: from there on ordinary tokens spell
+    /// the text.
+    plain: usize,
     /// For each token-reachable character boundary inside the text, by byte
     /// offset ascending, the ids after it. No end token reaches beyond the
     /// longest vocabulary piece. A fork's option also holds the boundaries
@@ -250,6 +314,26 @@ impl Forced {
     fn rest(&self, at: usize) -> Option<&Ids> {
         let p = self.rests.binary_search_by_key(&at, |r| r.0).ok()?;
         Some(&self.rests[p].1)
+    }
+}
+
+/// A watched call's choice: the texts of its options, ascending, each once. The
+/// model may spell one with any tokens, go on past its end in the same token,
+/// and choose one that another begins with.
+#[derive(Debug)]
+struct Words(Box<[Box<str>]>);
+
+impl Words {
+    /// The options that begin with `said`.
+    fn from(&self, said: &str) -> &[Box<str>] {
+        let from = self.0.partition_point(|w| **w < *said);
+        let on = &self.0[from..];
+        &on[..on.partition_point(|w| w.starts_with(said))]
+    }
+
+    /// Whether `said` is an option.
+    fn whole(&self, said: &str) -> bool {
+        self.0.binary_search_by(|w| (**w).cmp(said)).is_ok()
     }
 }
 
@@ -329,6 +413,8 @@ struct Node {
 struct FreeStep {
     body: Body,
     max: Option<usize>,
+    /// What the string may not be, where it is an undeclared member's name.
+    names: Option<Arc<Names>>,
 }
 
 /// What a free string's body may hold.
@@ -351,7 +437,21 @@ impl FreeStep {
     fn room(&self, chars: usize) -> usize {
         self.max.map_or(usize::MAX, |m| m.saturating_sub(chars))
     }
+
+    /// The text of a string that held `said` once it takes `text`, kept where it
+    /// is a name.
+    fn said(&self, said: &str, text: &str) -> String {
+        match self.names {
+            Some(_) => format!("{said}{text}"),
+            None => String::new(),
+        }
+    }
 }
+
+/// The values of any kind a watched call may write one inside another: the scans
+/// read a call's JSON to 127 levels and refuse a deeper one, and the rest are the
+/// schema's own and the call's around it.
+const VALUES_MAX: usize = 64;
 
 /// The bytes of text one request's program may tokenise. An `anyOf` repeats
 /// the text on each side of it in every option, and the text after a string
@@ -364,13 +464,24 @@ pub(super) const COMPILE_BYTES: usize = 1 << 24;
 /// name.
 type Runs = HashMap<(*const Part, bool), (Arc<[Part]>, Arc<Program>)>;
 
-/// What [`compile`] tokenises with, the bytes it has left to tokenise and the
-/// runs it has compiled.
+/// What [`compile`] tokenises with, the bytes it has left to tokenise, the
+/// runs it has compiled and the rules its programs name.
 pub(crate) struct Env<'a> {
     pub tok: &'a dyn Tokenizer,
     pub vocab: &'a Vocab,
     bytes_left: Cell<usize>,
     runs: RefCell<Runs>,
+    /// The styles of the rules named so far, a rule of each [`After`] a style.
+    styles: RefCell<Vec<Style>>,
+    /// Whether the programs are a watched call's ([`Env::watched`]).
+    by_text: bool,
+    /// A watched call's texts, each tokenised and held once however many
+    /// members, tools or `$ref`s write it, and by the points where it parts from
+    /// the texts beside it ([`parted`]), none for one that stands by itself.
+    texts: RefCell<HashMap<Standing, Arc<Forced>>>,
+    /// What stands between two members and where there is none, each held once
+    /// ([`Env::between`]).
+    between: RefCell<HashMap<&'static str, Arc<Program>>>,
 }
 
 impl<'a> Env<'a> {
@@ -380,7 +491,59 @@ impl<'a> Env<'a> {
             vocab,
             bytes_left: Cell::new(COMPILE_BYTES),
             runs: RefCell::default(),
+            styles: RefCell::default(),
+            by_text: false,
+            texts: RefCell::default(),
+            between: RefCell::default(),
         }
+    }
+
+    /// What a watched call's program is compiled with. Its walk takes any token
+    /// whose text the program takes there, whichever texts and forks the token
+    /// runs through ([`Walk::run_ons`]), so each text stands apart from the
+    /// forks beside it, is held once, and can be entered inside.
+    pub(crate) fn watched(tok: &'a dyn Tokenizer, vocab: &'a Vocab) -> Self {
+        Self {
+            by_text: true,
+            ..Self::new(tok, vocab)
+        }
+    }
+
+    /// The index of the rule for any JSON value `after` what stands before it,
+    /// its strings in `style`, among those [`Env::rules`] gives.
+    fn rule(&self, after: After, style: Style) -> usize {
+        let mut styles = self.styles.borrow_mut();
+        let at = styles.iter().position(|s| *s == style).unwrap_or_else(|| {
+            styles.push(style);
+            styles.len() - 1
+        });
+        if self.by_text {
+            return 2 * at;
+        }
+        at * After::ALL.len() + after as usize
+    }
+
+    /// The rules the programs compiled so far name, for
+    /// [`Constraint::new`]. A rule names those of its own style alone, so
+    /// compiling them adds none. A watched program's are two a style, a value and
+    /// one that holds no other ([`Walk::enter`]).
+    pub(super) fn rules(&self) -> Result<Vec<Arc<Program>>, Refusal> {
+        let styles = self.styles.borrow().clone();
+        if self.by_text {
+            return styles
+                .into_iter()
+                .flat_map(|style| [any_spaced(style), flat_value(style)])
+                .map(|value| compile_in(&[value], self, true).map(Arc::new))
+                .collect();
+        }
+        styles
+            .into_iter()
+            .flat_map(|style| After::ALL.map(|after| (after, style)))
+            .map(|(after, style)| {
+                let parts = [Part::Text(after.text().to_owned()), any_value(style)];
+                compile_in(&parts, self, true).map(Arc::new)
+            })
+            .collect()
     }
 
     /// The bytes of text tokenised so far.
@@ -402,6 +565,23 @@ impl<'a> Env<'a> {
             .borrow_mut()
             .insert(key, (Arc::clone(run), Arc::clone(&prog)));
         Ok(prog)
+    }
+
+    /// The program of `text` and, with `space`, the whitespace after it, one for
+    /// every object that writes it; `None` for no text.
+    fn between(&self, text: &'static str, space: bool) -> Result<Option<Arc<Program>>, Refusal> {
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let held = self.between.borrow().get(text).map(Arc::clone);
+        if held.is_some() {
+            return Ok(held);
+        }
+        let mut parts = vec![Part::Text(text.to_owned())];
+        parts.extend(space.then_some(Part::Space));
+        let prog = Arc::new(compile_in(&parts, self, true)?);
+        self.between.borrow_mut().insert(text, Arc::clone(&prog));
+        Ok(Some(prog))
     }
 
     /// The ids of `text`, its bytes charged to the compile's budget.
@@ -481,6 +661,20 @@ impl Width {
         open: 1,
         ..Width::FIXED
     };
+    /// Any JSON value ([`Part::Rule`]): the starts of [`any_value`], one of them
+    /// a number's, and inside an array the close beside them.
+    const RULE: Width = Width {
+        start: 9,
+        places: 10,
+        ..Width::FREE
+    };
+    /// The same in a watched call: the starts of [`any_spaced`], which no place
+    /// inside one stands beside.
+    const VALUE: Width = Width {
+        start: 7,
+        places: 7,
+        ..Width::FREE
+    };
 }
 
 /// The bytes of an option's first text two options are told apart by: two that
@@ -497,6 +691,10 @@ const LEADS_MAX: usize = 1 << 14;
 struct Widths {
     /// By the part a list, or the end of one, begins with.
     read: HashMap<*const Part, Width>,
+    /// Whether the parts are a watched call's ([`Env::watched`]): a text is one
+    /// place of its own before every fork that does not take it in
+    /// ([`takes_before`]).
+    by_text: bool,
 }
 
 impl Widths {
@@ -539,6 +737,9 @@ impl Widths {
                         };
                         start += s;
                         joined += j;
+                    }
+                    if !takes_before(part, self.by_text) {
+                        joined = 1;
                     }
                     let runs = passes(part);
                     let after = if runs {
@@ -593,7 +794,29 @@ impl Widths {
     /// The width of one part that is neither a text nor a fork of part lists.
     fn one(&mut self, part: &Part) -> Width {
         match part {
-            Part::Free { .. } | Part::Num { .. } | Part::Rule(_) => Width::FREE,
+            Part::Free { .. } | Part::Num { .. } | Part::Name { .. } => Width::FREE,
+            Part::Space => Width::FIXED,
+            Part::Rule { .. } if self.by_text => Width::VALUE,
+            Part::Rule { .. } => Width::RULE,
+            // The members end their names apart, and a name that is a declared
+            // one's is no undeclared one's, so past its name each stands alone.
+            // The object's end stands beside their starts.
+            Part::Set(set) => {
+                let mut all = Width {
+                    start: 1,
+                    joined: 1,
+                    places: 1,
+                    open: usize::from(set.other.is_some()),
+                };
+                for parts in set.members.iter().map(|m| &m.parts).chain(&set.other) {
+                    let member = self.of(parts);
+                    all.start += member.start;
+                    all.places = all.places.max(member.places);
+                    all.open = all.open.max(member.open);
+                }
+                all.places = all.places.max(all.start);
+                all
+            }
             Part::Pick(alts) => alts.iter().fold(Width::FIXED, |w, alt| {
                 let then = self.of(&alt.then);
                 Width {
@@ -711,6 +934,9 @@ impl Widths {
                     let here = if folded { joined } else { start };
                     return starts + leads.place([lead], here, option);
                 }
+                Part::Any(alts) if !takes_before(part, self.by_text) && !passes(part) => {
+                    alts.iter().map(|a| &a[..]).collect()
+                }
                 Part::Any(alts) => {
                     for alt in alts.iter().filter(|a| !writes_nothing(a)) {
                         starts += self.firsts(alt, lead.clone(), folded, option, leads);
@@ -743,7 +969,13 @@ impl Widths {
                     let texts = NUMBER_STARTS.iter().map(|t| extended(&lead, t));
                     return starts + leads.place(texts, 1, option);
                 }
-                Part::Pick(_) | Part::Num { .. } | Part::Free { .. } | Part::Rule(_) => break,
+                Part::Pick(_)
+                | Part::Num { .. }
+                | Part::Free { .. }
+                | Part::Name { .. }
+                | Part::Rule { .. }
+                | Part::Set(_)
+                | Part::Space => break,
             };
             // The text before them is one place of its own.
             let mut n = 0;
@@ -995,11 +1227,22 @@ fn extended(lead: &str, text: &str) -> String {
     lead
 }
 
+/// The places, and the free strings and numbers, a walk of `parts`' program can
+/// have open at once; `by_text` as [`Env::watched`] compiles them.
+pub(super) fn width(parts: &[Part], by_text: bool) -> (usize, usize) {
+    let mut widths = Widths {
+        by_text,
+        ..Widths::default()
+    };
+    let Width { places, open, .. } = widths.of(parts);
+    (places, open)
+}
+
 /// Refuses `parts` when a walk of their program could stand in more places at
 /// once than a token is allowed to cost ([`PLACES_MAX`], [`OPEN_MAX`]), before
 /// the program is built.
-pub(super) fn held(parts: &[Part]) -> Result<(), Refusal> {
-    let Width { places, open, .. } = Widths::default().of(parts);
+pub(super) fn held(parts: &[Part], env: &Env<'_>) -> Result<(), Refusal> {
+    let (places, open) = width(parts, env.by_text);
     if open > OPEN_MAX {
         return Err(outside(format!(
             "up to {open} free strings and numbers of the schema can be open at once, more than \
@@ -1025,12 +1268,14 @@ pub(crate) fn compile(parts: &[Part], env: &Env<'_>) -> Result<Program, Refusal>
 /// first step (an option of a fork, what follows a string or a number, or a
 /// watched call's program, which the text after its opener enters).
 pub(super) fn compile_in(parts: &[Part], env: &Env<'_>, reached: bool) -> Result<Program, Refusal> {
+    #[cfg(test)]
+    COMPILED.with(|n| n.set(n.get() + 1));
     // Each choice's pointer, by the choice's place among the choices (merging
     // texts moves no choice).
     let mut pointers = pointers(parts).into_iter();
     let parts = merged(parts);
     let mut steps = Vec::new();
-    let mut reach = reached;
+    let mut reach = reached || env.by_text;
     let mut pre = String::new();
     // The bytes of the next text a raw value's step holds as its close.
     let mut cut = 0;
@@ -1041,20 +1286,33 @@ pub(super) fn compile_in(parts: &[Part], env: &Env<'_>, reached: bool) -> Result
         let part = &parts[i];
         i += 1;
         match part {
-            Part::Text(t) if matches!(parts.get(i), Some(Part::Any(_) | Part::List { .. })) => {
+            Part::Text(t)
+                if parts
+                    .get(i)
+                    .is_some_and(|next| takes_before(next, env.by_text)) =>
+            {
                 pre = t[std::mem::take(&mut cut)..].to_owned();
             }
             Part::Text(t) => {
                 let mut t = &t[std::mem::take(&mut cut)..];
-                if raw_next(&parts, i) {
+                if raw_next(&parts, i) && !env.by_text {
                     let (head, l) = heal(t, env)?;
                     t = head;
                     lead = l;
                 }
                 if !t.is_empty() {
-                    steps.push(Step::Forced(forced(t, reach, env)?));
-                    reach = false;
+                    steps.push(Step::Forced(text_step(t, reach, env)?));
+                    reach = env.by_text;
                 }
+            }
+            Part::Pick(alts) if env.by_text && alts.iter().all(|a| a.then.is_empty()) => {
+                steps.push(match alts.as_slice() {
+                    [only] if !only.text.is_empty() => {
+                        Step::Forced(text_step(&only.text, true, env)?)
+                    }
+                    _ => Step::Word(words(alts, env)?),
+                });
+                reach = true;
             }
             Part::Pick(alts) => {
                 if alts.iter().any(|a| !a.then.is_empty()) && i != parts.len() {
@@ -1071,8 +1329,8 @@ pub(super) fn compile_in(parts: &[Part], env: &Env<'_>, reached: bool) -> Result
                 let mut t = trie(alts, env, quoted)?;
                 // A forced call's tool is no property's value.
                 t.field = pointers.next().flatten().filter(|_| !t.tool).map(Arc::from);
-                steps.push(Step::Pick(t));
-                reach = false;
+                steps.push(Step::Pick(Box::new(t)));
+                reach = env.by_text;
             }
             Part::Free { max, style } => {
                 let (step, close) = free_step(*max, *style, parts.get(i), lead.take(), env)?;
@@ -1080,12 +1338,25 @@ pub(super) fn compile_in(parts: &[Part], env: &Env<'_>, reached: bool) -> Result
                 cut = close;
                 reach = true;
             }
-            Part::Num { integer } => {
-                steps.push(Step::Num { integer: *integer });
+            Part::Name { style, names } => {
+                let (mut step, close) = free_step(None, *style, parts.get(i), lead.take(), env)?;
+                step.names = Some(Arc::clone(names));
+                steps.push(Step::Free(step));
+                cut = close;
                 reach = true;
             }
-            Part::Rule(r) => {
-                steps.push(Step::Rule(*r));
+            Part::Num { integer } => {
+                steps.push(Step::Num(match (integer, env.by_text) {
+                    (false, _) => Digits::Any,
+                    (true, false) => Digits::Plain,
+                    (true, true) => Digits::Whole,
+                }));
+                reach = true;
+            }
+            Part::Space => steps.push(Step::Space),
+            Part::Set(set) => steps.push(Step::Set(set_step(set, env)?)),
+            Part::Rule { after, style } => {
+                steps.push(Step::Rule(env.rule(*after, *style)));
                 reach = true;
             }
             Part::Rep { close, more } => {
@@ -1101,13 +1372,13 @@ pub(super) fn compile_in(parts: &[Part], env: &Env<'_>, reached: bool) -> Result
             }
             Part::Any(_) | Part::List { .. } => {
                 let mut post = match parts.get(i) {
-                    Some(Part::Text(t)) => {
+                    Some(Part::Text(t)) if takes_after(part, env.by_text) => {
                         i += 1;
                         t.as_str()
                     }
                     _ => "",
                 };
-                if raw_next(&parts, i) {
+                if raw_next(&parts, i) && !env.by_text {
                     let (head, l) = heal(post, env)?;
                     post = head;
                     lead = l;
@@ -1117,18 +1388,62 @@ pub(super) fn compile_in(parts: &[Part], env: &Env<'_>, reached: bool) -> Result
             }
         }
     }
-    Ok(Program { steps })
+    Ok(Program {
+        steps: steps.into(),
+    })
 }
 
 /// Whether the part at `i` is a raw value.
 fn raw_next(parts: &[Part], i: usize) -> bool {
+    parts.get(i).is_some_and(is_raw)
+}
+
+fn is_raw(part: &Part) -> bool {
     matches!(
-        parts.get(i),
-        Some(Part::Free {
+        part,
+        Part::Free {
             style: Style::Raw(_),
             ..
-        })
+        } | Part::Name {
+            style: Style::Raw(_),
+            ..
+        }
     )
+}
+
+/// Whether the text before `part` goes into each of its options: a fork's does,
+/// but in a watched program, whose walk goes on past a text's end by itself.
+fn takes_before(part: &Part, by_text: bool) -> bool {
+    match part {
+        Part::Any(_) => !by_text,
+        Part::List { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether the text after `part`, a fork, goes into each of its options: in a
+/// watched program one's with a raw value last, whose step holds its close.
+fn takes_after(part: &Part, by_text: bool) -> bool {
+    match part {
+        Part::Any(alts) => !by_text || alts.iter().any(|a| a.last().is_some_and(is_raw)),
+        _ => true,
+    }
+}
+
+/// `set`'s members as programs, each compiled once wherever it stands among the
+/// others, and the texts between them.
+fn set_step(set: &Set, env: &Env<'_>) -> Result<SetStep, Refusal> {
+    let program = |parts: &[Part]| compile_in(parts, env, true);
+    let members = set.members.iter().map(|m| program(&m.parts));
+    let members = parted(members.collect::<Result<_, Refusal>>()?, env)?;
+    let required = set.members.iter().map(|m| m.required);
+    let other = set.other.as_deref().map(program);
+    Ok(SetStep {
+        members: members.into_iter().zip(required).collect(),
+        other: other.transpose()?.map(Arc::new),
+        sep: env.between(set.sep, true)?,
+        none: env.between(set.none, false)?,
+    })
 }
 
 /// `text`, the tag before a raw value, split where the value's first token
@@ -1151,6 +1466,34 @@ fn heal<'t>(text: &'t str, env: &Env<'_>) -> Result<(&'t str, Option<String>), R
     Ok((&text[..text.len() - piece.len()], Some(piece.to_owned())))
 }
 
+/// A text and the points where it parts from the texts beside it.
+type Standing = (String, Vec<usize>);
+
+/// [`forced`] as a step holds it: a watched program's texts once each
+/// ([`Env::watched`]).
+fn text_step(text: &str, reached: bool, env: &Env<'_>) -> Result<Arc<Forced>, Refusal> {
+    if !env.by_text {
+        return forced(text, reached, env).map(Arc::new);
+    }
+    held_once((text.to_owned(), Vec::new()), env, || {
+        forced(text, true, env)
+    })
+}
+
+/// The text of `key` that `make` builds, held in `env` from then on.
+fn held_once(
+    key: Standing,
+    env: &Env<'_>,
+    make: impl FnOnce() -> Result<Forced, Refusal>,
+) -> Result<Arc<Forced>, Refusal> {
+    if let Some(held) = env.texts.borrow().get(&key) {
+        return Ok(Arc::clone(held));
+    }
+    let f = Arc::new(make()?);
+    env.texts.borrow_mut().insert(key, Arc::clone(&f));
+    Ok(f)
+}
+
 /// A forced text's step; `reached` adds the rest after each character
 /// boundary an end token can reach inside it, bounded by the longest piece.
 fn forced(text: &str, reached: bool, env: &Env<'_>) -> Result<Forced, Refusal> {
@@ -1160,6 +1503,10 @@ fn forced(text: &str, reached: bool, env: &Env<'_>) -> Result<Forced, Refusal> {
         .iter()
         .position(|&id| env.tok.is_special(id))
         .map(|i| (env.tok.decode(&ids[..i]).len(), ids[i]));
+    let plain = ids
+        .iter()
+        .rposition(|&id| env.tok.is_special(id))
+        .map_or(0, |i| env.tok.decode(&ids[..=i]).len());
     let mut rests = Vec::new();
     if reached {
         let max_bytes = env.vocab.longest_piece();
@@ -1173,12 +1520,18 @@ fn forced(text: &str, reached: bool, env: &Env<'_>) -> Result<Forced, Refusal> {
             rests.push((at, Ids::of(rest, text, env.vocab)));
         }
     }
-    Ok(Forced {
+    let mut f = Forced {
         ids: Ids::of(ids, text, env.vocab),
         text: text.to_owned(),
         first_special,
+        plain,
         rests,
-    })
+    };
+    if env.by_text && text.len() > env.vocab.longest_piece() {
+        // A token may run on from here into what follows, or stop short of it.
+        rests_near(&mut f, &[text.len()], env)?;
+    }
+    Ok(f)
 }
 
 /// Adds to `f` the rest after each character boundary within the longest
@@ -1207,10 +1560,22 @@ fn parted(mut progs: Vec<Program>, env: &Env<'_>) -> Result<Vec<Arc<Program>>, R
     let firsts: Vec<Option<&str>> = progs.iter().map(first_text).collect();
     let points = parting_points(&firsts);
     for (p, points) in progs.iter_mut().zip(&points) {
-        if let Some(Step::Forced(f)) = p.steps.first_mut()
-            && !points.is_empty()
-        {
-            rests_near(f, points, env)?;
+        let Some(Step::Forced(f)) = p.steps.first_mut() else {
+            continue;
+        };
+        if points.is_empty() {
+            continue;
+        }
+        if !env.by_text {
+            rests_near(Arc::make_mut(f), points, env)?;
+        } else if f.text.len() > env.vocab.longest_piece() {
+            // A shorter one holds every rest already.
+            let alone = Arc::clone(f);
+            *f = held_once((alone.text.clone(), points.clone()), env, || {
+                let mut near = Forced::clone(&alone);
+                rests_near(&mut near, points, env)?;
+                Ok(near)
+            })?;
         }
     }
     Ok(progs.into_iter().map(Arc::new).collect())
@@ -1257,7 +1622,7 @@ fn parting_points(texts: &[Option<&str>]) -> Vec<Vec<usize>> {
 /// A program of one forced text that an end token can reach.
 fn text_program(text: &str, env: &Env<'_>) -> Result<Arc<Program>, Refusal> {
     Ok(Arc::new(Program {
-        steps: vec![Step::Forced(forced(text, true, env)?)],
+        steps: Box::new([Step::Forced(text_step(text, true, env)?)]),
     }))
 }
 
@@ -1306,23 +1671,35 @@ fn fork(part: &Part, pre: &str, post: &str, env: &Env<'_>) -> Result<Step, Refus
                 Some(Arc::new(compile_in(&body, env, true)?))
             };
             let item_after = |text: String| -> Result<Vec<Step>, Refusal> {
-                let mut steps = vec![Step::Forced(forced(&text, true, env)?)];
+                let mut steps = vec![Step::Forced(text_step(&text, true, env)?)];
                 steps.extend(body.clone().map(Step::Sub));
                 Ok(steps)
             };
             let rep = Step::Rep {
                 close: text_program(&format!("{trail}]{post}"), env)?,
                 more: Arc::new(Program {
-                    steps: item_after(format!("{trail}, {lead}"))?,
+                    steps: item_after(format!("{trail}, {lead}"))?.into(),
                 }),
             };
             let mut first = item_after(format!("{pre}[{lead}"))?;
             first.push(rep);
             let empty = Program {
-                steps: vec![Step::Forced(forced(&format!("{pre}[]{post}"), true, env)?)],
+                steps: Box::new([Step::Forced(text_step(
+                    &format!("{pre}[]{post}"),
+                    true,
+                    env,
+                )?)]),
             };
             Ok(Step::Fork {
-                progs: parted(vec![empty, Program { steps: first }], env)?,
+                progs: parted(
+                    vec![
+                        empty,
+                        Program {
+                            steps: first.into(),
+                        },
+                    ],
+                    env,
+                )?,
                 array: true,
             })
         }
@@ -1345,6 +1722,21 @@ fn common_prefix(a: &str, b: &str) -> usize {
         .zip(b.chars())
         .find(|&((_, x), y)| x != y)
         .map_or_else(|| a.len().min(b.len()), |((at, _), _)| at)
+}
+
+/// `alts`, each the whole of its option, as a watched program's choice.
+fn words(alts: &[Alt], env: &Env<'_>) -> Result<Words, Refusal> {
+    if alts.is_empty() {
+        return Err(refuse("a choice with no option".to_owned()));
+    }
+    let mut all = Vec::with_capacity(alts.len());
+    for alt in alts {
+        no_stop(&env.encode(&alt.text)?, &alt.text, env)?;
+        all.push(Box::from(alt.text.as_str()));
+    }
+    all.sort_unstable();
+    all.dedup();
+    Ok(Words(all.into()))
 }
 
 /// `alts` as a choice's trie; `quoted` says the program writes the options
@@ -1550,7 +1942,14 @@ fn free_step(
                 tags,
                 lead: lead.map(String::into_boxed_str),
             };
-            return Ok((FreeStep { body, max }, held));
+            return Ok((
+                FreeStep {
+                    body,
+                    max,
+                    names: None,
+                },
+                held,
+            ));
         }
     };
     if let Some(tail) = tail
@@ -1565,61 +1964,156 @@ fn free_step(
         FreeStep {
             body: Body::Json(body),
             max,
+            names: None,
         },
         0,
     ))
 }
 
-/// Any JSON object of at least one member, its strings in `style`: the
-/// program and the rules it reaches. An empty reply object answers no request,
-/// and a model that would open a pretty-printed one (`{` and a newline) is
-/// left `{}` or `{"` to pick from, so the empty one is the nested values'
-/// alone. Its text is compact with one space after `:` and `,`, as a
-/// schema's is. The rules are any JSON value after `": `, after `, ` and after
-/// nothing, so the text before a value is tokenised with the value's first
-/// characters (a space joins the quote, brace or word after it).
-pub(crate) fn json_object(
-    style: Style,
-    env: &Env<'_>,
-) -> Result<(Program, Vec<Arc<Program>>), Refusal> {
-    const PRES: [&str; 3] = ["\": ", ", ", ""];
-    let (colon, comma, bare) = (0, 1, 2);
+/// Any JSON value, its strings in `style`: compact, with one space after `:` and
+/// `,`, as a schema's text is. The values an object or an array of it holds are
+/// the program's rules ([`Part::Rule`]).
+pub(crate) fn any_value(style: Style) -> Part {
     let text = |t: &str| Part::Text(t.to_owned());
-    let free = Part::Free { max: None, style };
-    let member = |open: &str| vec![text(open), free.clone(), Part::Rule(colon)];
-    let mut first = member("{\"");
-    first.push(Part::Rep {
-        close: vec![text("}")],
-        more: member(", \""),
-    });
-    let object = Part::Any(vec![vec![text("{}")], first.clone()]);
-    let array = Part::Any(vec![
+    Part::Any(vec![
+        vec![text("\""), Part::Free { max: None, style }, text("\"")],
+        vec![Part::Num { integer: false }],
+        vec![any_object(style)],
+        vec![any_array(style)],
+        vec![text("true")],
+        vec![text("false")],
+        vec![text("null")],
+    ])
+}
+
+/// Any JSON object, the empty one too ([`any_value`]).
+pub(super) fn any_object(style: Style) -> Part {
+    Part::Any(vec![
+        vec![Part::Text("{}".to_owned())],
+        members("{\"", &any_member(style)),
+    ])
+}
+
+/// Any JSON array, the empty one too ([`any_value`]).
+pub(super) fn any_array(style: Style) -> Part {
+    let text = |t: &str| Part::Text(t.to_owned());
+    let item = |after| Part::Rule { after, style };
+    Part::Any(vec![
         vec![text("[]")],
         vec![
             text("["),
-            Part::Rule(bare),
+            item(After::Opening),
             Part::Rep {
                 close: vec![text("]")],
-                more: vec![Part::Rule(comma)],
+                more: vec![item(After::Item)],
             },
         ],
-    ]);
-    let rules = PRES
-        .iter()
-        .map(|pre| {
-            let value = Part::Any(vec![
-                vec![text(&format!("{pre}\"")), free.clone(), text("\"")],
-                vec![text(pre), Part::Num { integer: false }],
-                vec![text(pre), object.clone()],
-                vec![text(pre), array.clone()],
-                vec![text(&format!("{pre}true"))],
-                vec![text(&format!("{pre}false"))],
-                vec![text(&format!("{pre}null"))],
-            ]);
-            compile_in(&[value], env, true).map(Arc::new)
-        })
-        .collect::<Result<_, Refusal>>()?;
-    Ok((compile(&first, env)?, rules))
+    ])
+}
+
+/// Any JSON value a watched call writes, its strings in `style`: as
+/// [`any_value`], with the whitespace the model writes.
+fn any_spaced(style: Style) -> Part {
+    let text = |t: &str| Part::Text(t.to_owned());
+    Part::Any(vec![
+        vec![text("\""), Part::Free { max: None, style }, text("\"")],
+        vec![Part::Num { integer: false }],
+        spaced_object(style),
+        spaced_array(style),
+        vec![text("true")],
+        vec![text("false")],
+        vec![text("null")],
+    ])
+}
+
+/// [`any_spaced`] with no value in its arrays and objects.
+fn flat_value(style: Style) -> Part {
+    let text = |t: &str| Part::Text(t.to_owned());
+    Part::Any(vec![
+        vec![text("\""), Part::Free { max: None, style }, text("\"")],
+        vec![Part::Num { integer: false }],
+        vec![text("{"), Part::Space, text("}")],
+        vec![text("["), Part::Space, text("]")],
+        vec![text("true")],
+        vec![text("false")],
+        vec![text("null")],
+    ])
+}
+
+/// A value of [`any_spaced`] by its rule, which a program holds once.
+pub(crate) fn spaced_value(style: Style) -> Part {
+    Part::Rule {
+        after: After::Opening,
+        style,
+    }
+}
+
+/// Any JSON object a watched call writes ([`any_spaced`]).
+pub(super) fn spaced_object(style: Style) -> Vec<Part> {
+    let member = vec![
+        Part::Text("\"".to_owned()),
+        Part::Free { max: None, style },
+        Part::Text("\":".to_owned()),
+        Part::Space,
+        spaced_value(style),
+    ];
+    spaced(["{", "}"], member)
+}
+
+/// Any JSON array a watched call writes ([`any_spaced`]).
+pub(super) fn spaced_array(style: Style) -> Vec<Part> {
+    spaced(["[", "]"], vec![spaced_value(style)])
+}
+
+/// `open`, any number of `item`s apart by commas, and `close`, with the
+/// whitespace the model writes around each: a [`Set`] of undeclared members
+/// alone, which holds the item once.
+pub(super) fn spaced([open, close]: [&str; 2], mut item: Vec<Part>) -> Vec<Part> {
+    let text = |t: &str| Part::Text(t.to_owned());
+    item.push(Part::Space);
+    let items = Set {
+        members: Vec::new(),
+        other: Some(item),
+        sep: ",",
+        none: "",
+    };
+    vec![
+        text(open),
+        Part::Space,
+        Part::Set(Arc::new(items)),
+        text(close),
+    ]
+}
+
+/// A member of any name and any value, from the name's first character
+/// ([`members`]).
+pub(super) fn any_member(style: Style) -> [Part; 2] {
+    let after = After::Name;
+    [Part::Free { max: None, style }, Part::Rule { after, style }]
+}
+
+/// One `member` or more, each written from its name's first character, and the
+/// close of the object they end: `open` is the text up to the first one's name.
+pub(super) fn members(open: &str, member: &[Part]) -> Vec<Part> {
+    let after = |open: &str| {
+        let mut parts = vec![Part::Text(open.to_owned())];
+        parts.extend(member.iter().cloned());
+        parts
+    };
+    let mut parts = after(open);
+    parts.push(Part::Rep {
+        close: vec![Part::Text("}".to_owned())],
+        more: after(", \""),
+    });
+    parts
+}
+
+/// Any JSON object of at least one member, its strings in `style`. An empty
+/// reply object answers no request, and a model that would open a
+/// pretty-printed one (`{` and a newline) is left `{}` or `{"` to pick from, so
+/// the empty one is the nested values' alone.
+pub(crate) fn json_object(style: Style, env: &Env<'_>) -> Result<Program, Refusal> {
+    compile(&members("{\"", &any_member(style)), env)
 }
 
 /// One child of a choice's node at a decision: its id, the logit the engine's own
@@ -1737,6 +2231,13 @@ pub(crate) fn log_sum_exp(row: &[f32]) -> f32 {
     max + (exp_sum(row, max).ln() as f32)
 }
 
+/// Whether `row` holds a value over `most`. A block is read whole, so the compiler
+/// has its compares side by side, and the first that holds one ends the read.
+fn any_over(row: &[f32], most: f32) -> bool {
+    let mut blocks = row.chunks(1024);
+    blocks.any(|block| block.iter().fold(false, |over, &l| over | (l > most)))
+}
+
 /// The text that opens a call in a chat format's markup, and the program a
 /// walk follows from it: what a `tool_choice: auto` request's free text is
 /// watched for. `special` is the one id that writes `text` when the
@@ -1771,6 +2272,8 @@ pub(crate) struct Constraint {
     /// chooses to open one (`tool_choice: auto`): `None` on a program that
     /// starts at once.
     waiting_for_call: Option<Arc<Opener>>,
+    /// Whether the program was compiled as a watched call's ([`Env::watched`]).
+    by_text: bool,
     vocab: Arc<Vocab>,
     /// Where its walks write their decisions, `None` for a request that reads
     /// none.
@@ -1798,6 +2301,7 @@ impl Constraint {
             close: close.into(),
             follows_reasoning: false,
             waiting_for_call: None,
+            by_text: false,
             vocab,
             watch: None,
         }
@@ -1809,13 +2313,19 @@ impl Constraint {
     /// again past it, each further opener starting the program again. The
     /// model's own close of an open think span comes first, as a forced
     /// call's does.
-    pub(crate) fn waiting_for(opener: Opener, close: Vec<u32>, vocab: Arc<Vocab>) -> Constraint {
+    pub(crate) fn waiting_for(
+        opener: Opener,
+        rules: Vec<Arc<Program>>,
+        close: Vec<u32>,
+        vocab: Arc<Vocab>,
+    ) -> Constraint {
         Constraint {
             prog: Arc::clone(&opener.prog),
-            rules: Vec::new().into(),
+            rules: rules.into(),
             close: close.into(),
             follows_reasoning: true,
             waiting_for_call: Some(Arc::new(opener)),
+            by_text: true,
             vocab,
             watch: None,
         }
@@ -1939,11 +2449,18 @@ impl Constraint {
                     self.check_picks(more, seen, tally, within)?;
                 }
                 Step::Sub(p) => self.check_picks(p, seen, tally, within)?,
+                Step::Set(set) => {
+                    tally.branch.get_or_insert(BRANCHES);
+                    let progs = set.members.iter().map(|(p, _)| p).chain(&set.other);
+                    for p in progs {
+                        self.check_picks(p, seen, tally, within.or(Some(BRANCHES)))?;
+                    }
+                }
                 Step::Rule(r) => {
                     tally.branch.get_or_insert(FREE_FORM);
                     self.check_picks(&self.rules[*r], seen, tally, within.or(Some(FREE_FORM)))?;
                 }
-                Step::Forced(_) | Step::Free(_) | Step::Num { .. } => {}
+                Step::Forced(_) | Step::Word(_) | Step::Free(_) | Step::Num(_) | Step::Space => {}
             }
         }
         Ok(())
@@ -2002,9 +2519,10 @@ pub(crate) enum Draw<'a> {
 }
 
 impl Draw<'_> {
-    fn pick(&mut self, row: &[f32], ids: impl Iterator<Item = u32>) -> Option<u32> {
+    /// The id picked of `ids`, and the most `row` holds at one of them.
+    fn pick(&mut self, row: &[f32], ids: impl Iterator<Item = u32>) -> Option<(u32, f32)> {
         match self {
-            Draw::Greedy => sampling::argmax_in(row, ids),
+            Draw::Greedy => sampling::argmax_in(row, ids).map(|id| (id, row[id as usize])),
             Draw::Sampled {
                 sampler,
                 history,
@@ -2016,22 +2534,25 @@ impl Draw<'_> {
                 masked.resize(row.len(), f32::NEG_INFINITY);
                 let mut first = None;
                 let mut any_finite = false;
+                let mut most = f32::NEG_INFINITY;
                 for id in ids {
                     if let Some(&l) = row.get(id as usize) {
                         if first.is_none() {
                             first = Some(id);
                         }
                         masked[id as usize] = l;
+                        most = if l > most { l } else { most };
                         if l.is_finite() {
                             any_finite = true;
                         }
                     }
                 }
-                if any_finite {
+                let id = if any_finite {
                     Some(sampler.sample(masked, history))
                 } else {
                     first
-                }
+                };
+                id.map(|id| (id, most))
             }
         }
     }
@@ -2041,6 +2562,8 @@ impl Draw<'_> {
 struct Frame {
     prog: Arc<Program>,
     at: usize,
+    /// The members written of the [`Step::Set`] at `at`, `None` for none.
+    written: Option<Arc<Written>>,
 }
 
 impl Frame {
@@ -2048,8 +2571,21 @@ impl Frame {
         Frame {
             prog: Arc::clone(prog),
             at: 0,
+            written: None,
         }
     }
+}
+
+/// The numbers a [`Step::Num`] takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Digits {
+    /// Any JSON number.
+    Any,
+    /// An integer written as its digits.
+    Plain,
+    /// An integer however JSON writes it: `5`, `5.0` and `1e3` are integers, and
+    /// one masked past its digits would be another number.
+    Whole,
 }
 
 /// Where a JSON number stands, by the characters it has.
@@ -2065,19 +2601,27 @@ enum NumAt {
     E,
     ESign,
     Exp,
+    /// Past the second digit of an integer's exponent: a reader's number holds
+    /// no integer this large, and one a few digits further no number at all.
+    Far,
 }
 
 impl NumAt {
-    fn next(self, c: u8, integer: bool) -> Option<NumAt> {
-        use NumAt::{Dot, E, ESign, Exp, Frac, Int, Minus, Start, Zero};
+    fn next(self, c: u8, digits: Digits) -> Option<NumAt> {
+        use NumAt::{Dot, E, ESign, Exp, Far, Frac, Int, Minus, Start, Zero};
         Some(match (self, c) {
             (Start, b'-') => Minus,
             (Start | Minus, b'0') => Zero,
             (Start | Minus, b'1'..=b'9') | (Int, b'0'..=b'9') => Int,
-            (Zero | Int, b'.') if !integer => Dot,
+            (Zero | Int, b'.') if digits != Digits::Plain => Dot,
+            // One zero: more say nothing, and a model held from what it would
+            // write next could write them for ever.
+            (Dot, b'1'..=b'9') | (Frac, b'0'..=b'9') if digits == Digits::Whole => return None,
             (Dot | Frac, b'0'..=b'9') => Frac,
-            (Zero | Int | Frac, b'e' | b'E') if !integer => E,
+            (Zero | Int | Frac, b'e' | b'E') if digits != Digits::Plain => E,
+            (E, b'-') if digits == Digits::Whole => return None,
             (E, b'+' | b'-') => ESign,
+            (Exp, b'0'..=b'9') if digits == Digits::Whole => Far,
             (E | ESign | Exp, b'0'..=b'9') => Exp,
             _ => return None,
         })
@@ -2085,16 +2629,32 @@ impl NumAt {
 
     /// Where the number stands after a token's text, `None` when the text
     /// is empty or leaves no number.
-    fn after(self, text: &str, integer: bool) -> Option<NumAt> {
+    fn after(self, text: &str, digits: Digits) -> Option<NumAt> {
         if text.is_empty() {
             return None;
         }
-        text.bytes().try_fold(self, |at, c| at.next(c, integer))
+        text.bytes().try_fold(self, |at, c| at.next(c, digits))
+    }
+
+    /// Where a number stands after what of it `text` begins with, and the bytes
+    /// of that.
+    fn run(self, text: &str, digits: Digits) -> (NumAt, usize) {
+        let mut at = self;
+        for (k, c) in text.bytes().enumerate() {
+            match at.next(c, digits) {
+                Some(next) => at = next,
+                None => return (at, k),
+            }
+        }
+        (at, text.len())
     }
 
     /// Whether the characters so far are a whole number.
     fn whole(self) -> bool {
-        matches!(self, NumAt::Zero | NumAt::Int | NumAt::Frac | NumAt::Exp)
+        matches!(
+            self,
+            NumAt::Zero | NumAt::Int | NumAt::Frac | NumAt::Exp | NumAt::Far
+        )
     }
 }
 
@@ -2122,6 +2682,25 @@ enum Ctx {
         state: usize,
         /// The bytes of a raw value's lead written so far.
         led: usize,
+        /// Its text so far where it is a name ([`Part::Name`]), else empty.
+        said: String,
+    },
+    /// In a choice of a watched program ([`Step::Word`]), past the first `said`
+    /// bytes of its option `of`.
+    Word {
+        prog: Arc<Program>,
+        step: usize,
+        of: usize,
+        said: usize,
+        /// The ids that write more of an option or go on past one, ascending,
+        /// once read.
+        ends: Option<Arc<[u32]>>,
+    },
+    /// In whitespace ([`Step::Space`]).
+    Space {
+        at: Blank,
+        /// The ids it goes on with or that go on past it, ascending, once read.
+        ends: Option<Arc<[u32]>>,
     },
     Num {
         prog: Arc<Program>,
@@ -2143,6 +2722,9 @@ struct Left {
     taken: usize,
     /// The bytes those taken spell of the text's end ([`Ids::spelt`]).
     read: usize,
+    /// The ids that write all that is left of the text and go on past it,
+    /// ascending ([`Walk::run_ons`]), once read.
+    on: Option<Arc<[u32]>>,
 }
 
 impl Left {
@@ -2189,7 +2771,13 @@ impl Left {
                 self.read += vocab.piece(id).len();
             }
             self.taken += 1;
+            self.on = None;
         }
+    }
+
+    /// The ids that run on past what is left, where they are read and any does.
+    fn ons(&self) -> &[u32] {
+        self.on.as_deref().unwrap_or_default()
     }
 
     /// The byte of the text they start at, `None` where they do not spell its
@@ -2212,12 +2800,23 @@ struct Head {
 }
 
 /// Where a head goes on past its string or number: the frames it has steps left
-/// in.
-type Spot = Vec<(*const Program, usize)>;
+/// in, each with the members its object has written.
+type Spot = Vec<(*const Program, usize, Option<Arc<Written>>)>;
 
 impl Head {
     fn settled(&self) -> bool {
         !self.forced.is_empty() || !matches!(self.ctx, Ctx::Idle)
+    }
+
+    /// Whether the head stands in a value the model writes as it likes, a string or a
+    /// number: not in the name of an argument its tool does not declare.
+    fn in_value(&self) -> bool {
+        self.forced.is_empty()
+            && match &self.ctx {
+                Ctx::Free { prog, step, .. } => free_of(prog, *step).names.is_none(),
+                Ctx::Num { .. } => true,
+                _ => false,
+            }
     }
 
     /// The id this head alone allows and needs no row for.
@@ -2251,8 +2850,23 @@ impl Head {
         self.frames
             .iter()
             .filter(|f| f.at < f.prog.steps.len())
-            .map(|f| (Arc::as_ptr(&f.prog), f.at))
+            .map(|f| (Arc::as_ptr(&f.prog), f.at, f.written.clone()))
             .collect()
+    }
+
+    /// The members written of the object an undeclared one's name is read in:
+    /// the name's own program is the last frame, its object's the one below.
+    fn naming(&mut self) -> Option<&mut Option<Arc<Written>>> {
+        let below = self.frames.len().checked_sub(2)?;
+        Some(&mut self.frames[below].written)
+    }
+
+    /// Writes `name`, an undeclared member's, down among those its object holds.
+    fn named(&mut self, name: Box<str>) {
+        if let Some(written) = self.naming() {
+            let was = written.take().unwrap_or_default();
+            *written = Some(was.named(name));
+        }
     }
 
     /// The head's place inside its step, beside its frames: the context's
@@ -2266,6 +2880,8 @@ impl Head {
                 chars, state, led, ..
             } => (3, *chars, *state, *led),
             Ctx::Num { at, .. } => (4, *at as usize, 0, 0),
+            Ctx::Space { at, .. } => (5, at.chars, usize::from(at.line), 0),
+            Ctx::Word { of, said, .. } => (6, *of, *said, 0),
         }
     }
 
@@ -2286,13 +2902,65 @@ impl Head {
         COMPARED.with(|n| n.set(n.get() + 1));
         self.mark() == o.mark()
             && self.frames.len() == o.frames.len()
-            && self
-                .frames
-                .iter()
-                .zip(&o.frames)
-                .all(|(a, b)| a.at == b.at && Arc::ptr_eq(&a.prog, &b.prog))
+            && self.frames.iter().zip(&o.frames).all(|(a, b)| {
+                a.at == b.at && Arc::ptr_eq(&a.prog, &b.prog) && a.written == b.written
+            })
             && self.forced.same(&o.forced)
     }
+}
+
+impl Ctx {
+    /// At the start of the free string at `step` of `prog`.
+    fn free(prog: &Arc<Program>, step: usize) -> Ctx {
+        Ctx::Free {
+            prog: Arc::clone(prog),
+            step,
+            chars: 0,
+            ends: None,
+            state: 0,
+            led: 0,
+            said: String::new(),
+        }
+    }
+}
+
+/// The step at `at` of `prog`, where it is a raw value.
+fn raw_step(prog: &Program, at: usize) -> Option<&FreeStep> {
+    match &prog.steps[at] {
+        Step::Free(f) if matches!(f.body, Body::Raw { .. }) => Some(f),
+        _ => None,
+    }
+}
+
+/// What a step takes of a text that runs into it ([`Walk::takes`]).
+struct Took {
+    /// The context inside the step, where the text ends there.
+    ctx: Option<Ctx>,
+    /// The bytes of the text it takes.
+    used: usize,
+    /// The undeclared member's name the text ends.
+    name: Option<Box<str>>,
+}
+
+/// The byte the JSON string whose body `text` begins ends at: its first quote no
+/// `\` escapes, or all of `text`.
+fn string_end(text: &str) -> usize {
+    let mut escaped = false;
+    for (at, b) in text.bytes().enumerate() {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => return at,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// `text` without its last `n` characters.
+fn all_but(text: &str, n: usize) -> &str {
+    let end = text.char_indices().rev().nth(n.wrapping_sub(1));
+    end.map_or(text, |(at, _)| &text[..at])
 }
 
 /// The free string's step at `step` of `prog`, where a free string's context
@@ -2409,6 +3077,22 @@ pub(crate) struct Picks {
     pub decisions: usize,
     /// Inside a free string or a number, its end token included.
     pub free: usize,
+    /// Those of a watched call's names, listed values and markup at which the row's
+    /// likeliest id was one the program does not allow: the call the client reads parts
+    /// there from the one the model had in mind. A value the model writes as it likes is
+    /// not in it, nor an id the program fixes, before which no row is read.
+    pub overruled: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static COMPILED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The lists of parts [`compile_in`] was given on this thread.
+#[cfg(test)]
+pub(super) fn compiled() -> usize {
+    COMPILED.with(Cell::get)
 }
 
 #[cfg(test)]
@@ -2442,6 +3126,8 @@ pub(crate) struct Walk {
     heads: Vec<Head>,
     rules: Arc<[Arc<Program>]>,
     vocab: Arc<Vocab>,
+    /// Whether the program is a watched call's ([`Env::watched`]).
+    by_text: bool,
     taken: usize,
     picks: Picks,
     watch: Option<Watch>,
@@ -2491,6 +3177,7 @@ impl Walk {
             },
             rules: Arc::clone(&c.rules),
             vocab: Arc::clone(&c.vocab),
+            by_text: c.by_text,
             taken: 0,
             picks: Picks::default(),
             watch: c.watch.clone(),
@@ -2504,6 +3191,12 @@ impl Walk {
     /// id allowed, none forced.
     pub(crate) fn waiting(&self) -> bool {
         self.waiting.is_some() && self.heads.is_empty()
+    }
+
+    /// Whether the program is a watched call's: its picks count
+    /// [`Picks::overruled`].
+    pub(crate) fn by_text(&self) -> bool {
+        self.by_text
     }
 
     /// The ids picked from a row so far, by kind.
@@ -2534,6 +3227,16 @@ impl Walk {
             }
             self.heads = out.heads;
         }
+        if self.by_text {
+            let mut past = Past::default();
+            for i in 0..self.heads.len() {
+                let h = &self.heads[i];
+                if !h.forced.is_empty() && h.forced.on.is_none() {
+                    let on = self.run_ons(h, &mut past);
+                    self.heads[i].forced.on = Some(on);
+                }
+            }
+        }
         if !self.heads.iter().any(Head::done)
             && self.heads.iter().any(|h| {
                 h.forced.is_empty()
@@ -2557,6 +3260,7 @@ impl Walk {
     /// The heads the step at `h`'s place leads into when it holds no ids of
     /// its own: a sub-program or a rule, each option of a fork, an array's
     /// close (past the step) and its next item (back to the step after it).
+    /// An object's step leads to each member it may write next ([`Walk::members`]).
     /// `None` for any other step.
     fn enter(&self, h: &Head) -> Option<Vec<Head>> {
         #[cfg(test)]
@@ -2574,16 +3278,253 @@ impl Walk {
         };
         Some(match frame.prog.steps.get(frame.at)? {
             Step::Sub(p) => vec![into(p, false)],
-            Step::Rule(r) => vec![into(&self.rules[*r], false)],
+            Step::Rule(r) => {
+                let rule = &self.rules[*r];
+                let inside = |f: &&Frame| Arc::ptr_eq(&f.prog, rule);
+                let deep = self.by_text && h.frames.iter().filter(inside).count() >= VALUES_MAX;
+                vec![into(&self.rules[*r + usize::from(deep)], false)]
+            }
+            Step::Set(set) => Self::members(h, set),
             Step::Fork { progs, .. } => progs.iter().map(|a| into(a, false)).collect(),
             Step::Rep { close, more } => vec![into(close, false), into(more, true)],
-            Step::Forced(_) | Step::Pick(_) | Step::Free(_) | Step::Num { .. } => return None,
+            Step::Forced(_)
+            | Step::Pick(_)
+            | Step::Word(_)
+            | Step::Free(_)
+            | Step::Num(_)
+            | Step::Space => return None,
         })
     }
 
-    /// The heads `h` leads to before the next token, into `out`. A run of
-    /// optional properties enters a fork from inside the fork before it, once a
-    /// property, so the heads still to settle are kept on the heap.
+    /// The heads the object `set` at `h`'s place leads into: every member it has
+    /// not written, an undeclared one, and past the step once each required one
+    /// is there; after a member, the text that comes before the next, which
+    /// commits the call to one, stands for all of them.
+    fn members(h: &Head, set: &SetStep) -> Vec<Head> {
+        let written = h.frames.last().and_then(|f| f.written.as_deref());
+        let left = |i: usize| !written.is_some_and(|w| w.has(i));
+        let into = |prog: &Arc<Program>, now: Arc<Written>| {
+            let mut k = h.clone();
+            if let Some(f) = k.frames.last_mut() {
+                f.written = Some(now);
+            }
+            k.frames.push(Frame::of(prog));
+            k
+        };
+        let mut out = Vec::new();
+        match (&set.sep, written) {
+            (Some(sep), Some(w)) if !w.due() => {
+                if set.other.is_some() || (0..set.members.len()).any(left) {
+                    out.push(into(sep, w.separated()));
+                }
+            }
+            _ => {
+                for (i, (member, _)) in set.members.iter().enumerate() {
+                    if left(i) {
+                        out.push(into(member, Written::with(written, i)));
+                    }
+                }
+                if let Some(other) = &set.other {
+                    out.push(into(other, Arc::new(Written::begun(written))));
+                }
+            }
+        }
+        let missing = (set.members.iter().enumerate()).any(|(i, m)| m.1 && left(i));
+        if !missing && !written.is_some_and(Written::due) {
+            let mut k = h.clone();
+            if let Some(f) = k.frames.last_mut() {
+                f.at += 1;
+                f.written = None;
+            }
+            if let (None, Some(none)) = (written, &set.none) {
+                k.frames.push(Frame::of(none));
+            }
+            out.push(k);
+        }
+        out
+    }
+
+    /// The ways the step at `at` of `prog`, a string, a number, a choice or
+    /// whitespace, takes the start of `text`, `id`'s: its context where the text
+    /// ends inside it, or the bytes it takes before what follows it. `written` is
+    /// the members of the object an undeclared member's name stands in. None
+    /// where the text is not the step's, and for any other step.
+    fn takes(
+        &self,
+        prog: &Arc<Program>,
+        at: usize,
+        written: Option<&Written>,
+        text: &str,
+        id: u32,
+    ) -> Vec<Took> {
+        let inside = |ctx| Took {
+            ctx: Some(ctx),
+            used: text.len(),
+            name: None,
+        };
+        let past = |used, name| Took {
+            ctx: None,
+            used,
+            name,
+        };
+        match &prog.steps[at] {
+            Step::Space => {
+                let (blank, used) = Blank::default().run(text);
+                vec![if used == text.len() {
+                    inside(Ctx::Space {
+                        at: blank,
+                        ends: None,
+                    })
+                } else {
+                    past(used, None)
+                }]
+            }
+            Step::Num(digits) => {
+                let (to, used) = NumAt::Start.run(text, *digits);
+                if used == text.len() {
+                    return vec![inside(Ctx::Num {
+                        prog: Arc::clone(prog),
+                        step: at,
+                        at: to,
+                        ends: None,
+                    })];
+                }
+                to.whole().then(|| past(used, None)).into_iter().collect()
+            }
+            Step::Word(words) if self.spells(id) => self.words(prog, at, words, "", text),
+            Step::Free(f) => {
+                let Body::Json(body) = &f.body else {
+                    return Vec::new();
+                };
+                let end = string_end(text);
+                let string = &text[..end];
+                let Some(state) = body.run(0, string).filter(|_| self.spells(id)) else {
+                    return Vec::new();
+                };
+                let chars = string.chars().count();
+                if !body.room_for(state, chars, f.room(0)) {
+                    return Vec::new();
+                }
+                if end == text.len() {
+                    return vec![inside(Ctx::Free {
+                        prog: Arc::clone(prog),
+                        step: at,
+                        chars,
+                        ends: None,
+                        state,
+                        led: 0,
+                        said: f.said("", string),
+                    })];
+                }
+                let name = f.names.as_ref().map(|names| names.read(string, written));
+                if name == Some(None) || !body.closes(state) {
+                    return Vec::new();
+                }
+                vec![past(end, name.flatten())]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether `id` writes its text in a string or a choice: a special token does
+    /// not. The text after a call's opener has no id of its own.
+    fn spells(&self, id: u32) -> bool {
+        id == u32::MAX || self.vocab.is_text(id)
+    }
+
+    /// The ways the choice `words`, at `at` of `prog`, takes the start of `text`
+    /// after `said` ([`Walk::takes`]).
+    fn words(
+        &self,
+        prog: &Arc<Program>,
+        at: usize,
+        words: &Words,
+        said: &str,
+        text: &str,
+    ) -> Vec<Took> {
+        let mut out = Vec::new();
+        let all = format!("{said}{text}");
+        if !words.from(&all).is_empty() {
+            out.push(Took {
+                ctx: Some(Ctx::Word {
+                    prog: Arc::clone(prog),
+                    step: at,
+                    of: words.0.partition_point(|w| **w < *all),
+                    said: all.len(),
+                    ends: None,
+                }),
+                used: text.len(),
+                name: None,
+            });
+        }
+        for (used, _) in text.char_indices() {
+            let begun = &all[..said.len() + used];
+            if words.whole(begun) {
+                out.push(Took {
+                    ctx: None,
+                    used,
+                    name: None,
+                });
+            }
+            if words.from(begun).is_empty() {
+                break;
+            }
+        }
+        out
+    }
+
+    /// The ids that write more of the option `h` stands in or go on past one it
+    /// has written, ascending.
+    fn word_ends(&self, h: &Head, past: &mut Past) -> Arc<[u32]> {
+        let Ctx::Word {
+            prog,
+            step,
+            of,
+            said,
+            ..
+        } = &h.ctx
+        else {
+            return Arc::from([]);
+        };
+        let Step::Word(words) = &prog.steps[*step] else {
+            return Arc::from([]);
+        };
+        let said = &words.0[*of][..*said];
+        let after = h.after();
+        let mut marks = [false; 256];
+        if words.whole(said) {
+            marks = self.firsts(after.clone(), past);
+        }
+        for word in words.from(said) {
+            if let Some(&b) = word.as_bytes().get(said.len()) {
+                marks[usize::from(b)] = true;
+            }
+        }
+        let mut found = Vec::new();
+        let mut on = Vec::new();
+        for b in (0..=u8::MAX).filter(|&b| marks[usize::from(b)]) {
+            for &id in self.vocab.starting_with(b) {
+                if !self.vocab.is_text(id) {
+                    if words.whole(said) {
+                        on.push((id, 0));
+                    }
+                    continue;
+                }
+                for took in self.words(prog, *step, words, said, self.vocab.piece(id)) {
+                    match took.ctx {
+                        Some(_) => found.push(id),
+                        None => on.push((id, took.used)),
+                    }
+                }
+            }
+        }
+        on.retain(|(id, _)| !self.stops().contains(id));
+        found.extend(self.takers(after, &on, past).iter().copied());
+        found.sort_unstable();
+        found.dedup();
+        found.into()
+    }
+
     fn settle_into(&self, h: Head, out: &mut Heads) {
         let mut open = Vec::new();
         let mut next = Some(h);
@@ -2617,19 +3558,23 @@ impl Walk {
                         h.forced = Left::new(&f.ids);
                         Ctx::Idle
                     }
+                    Step::Space => Ctx::Space {
+                        at: Blank::default(),
+                        ends: None,
+                    },
                     Step::Pick(_) => Ctx::Trie {
                         prog,
                         step,
                         node: 0,
                     },
-                    Step::Free(_) => Ctx::Free {
+                    Step::Word(_) => Ctx::Word {
                         prog,
                         step,
-                        chars: 0,
+                        of: 0,
+                        said: 0,
                         ends: None,
-                        state: 0,
-                        led: 0,
                     },
+                    Step::Free(_) => Ctx::free(&prog, step),
                     _ => Ctx::Num {
                         prog,
                         step,
@@ -2666,11 +3611,37 @@ impl Walk {
                     open.extend(into.into_iter().rev().map(|k| (k, text)));
                     continue 'heads;
                 }
+                let written = h.naming().and_then(|w| w.clone());
                 let Some(frame) = h.frames.last_mut() else {
                     continue 'heads;
                 };
                 let prog = Arc::clone(&frame.prog);
                 let Step::Forced(f) = &prog.steps[frame.at] else {
+                    if !self.by_text {
+                        continue 'heads;
+                    }
+                    let at = frame.at;
+                    frame.at += 1;
+                    if let Some(f) = raw_step(&prog, at) {
+                        if self.spells(id) {
+                            h.ctx = Ctx::free(&prog, at);
+                            self.raw_into(h, f, text, id, out);
+                        }
+                        continue 'heads;
+                    }
+                    let ways = self.takes(&prog, at, written.as_deref(), text, id);
+                    for took in ways {
+                        let mut k = h.clone();
+                        if let Some(name) = took.name {
+                            k.named(name);
+                        }
+                        if let Some(ctx) = took.ctx {
+                            k.ctx = ctx;
+                            out.push(k);
+                        } else {
+                            open.push((k, &text[took.used..]));
+                        }
+                    }
                     continue 'heads;
                 };
                 if f.bars(text, id) {
@@ -2716,28 +3687,65 @@ impl Walk {
                     open.extend(into);
                     continue 'heads;
                 }
+                let written = h.naming().and_then(|w| w.clone());
                 let Some(frame) = h.frames.last_mut() else {
                     continue 'heads;
                 };
                 let prog = Arc::clone(&frame.prog);
-                let Step::Forced(f) = &prog.steps[frame.at] else {
-                    continue 'heads;
-                };
+                let at = frame.at;
                 frame.at += 1;
                 let mut more = Vec::new();
-                for p in &on {
-                    let (text, id) = (left(p), p.0);
-                    if f.bars(text, id) {
-                        continue;
-                    }
-                    match text.strip_prefix(f.text.as_str()) {
-                        Some("") => found.push(id),
-                        Some(_) => more.push((id, p.1 + f.text.len())),
-                        None if f.text.starts_with(text) && f.rest(text.len()).is_some() => {
-                            found.push(id);
+                match &prog.steps[at] {
+                    Step::Forced(f) => {
+                        for p in &on {
+                            let (text, id) = (left(p), p.0);
+                            if f.bars(text, id) {
+                                continue;
+                            }
+                            match text.strip_prefix(f.text.as_str()) {
+                                Some("") => found.push(id),
+                                Some(_) => more.push((id, p.1 + f.text.len())),
+                                None if f.text.starts_with(text)
+                                    && f.rest(text.len()).is_some() =>
+                                {
+                                    found.push(id);
+                                }
+                                None => {}
+                            }
                         }
-                        None => {}
                     }
+                    _ if raw_step(&prog, at).is_some() => {
+                        let Some(f) = raw_step(&prog, at).filter(|_| self.by_text) else {
+                            continue 'heads;
+                        };
+                        h.ctx = Ctx::free(&prog, at);
+                        for p in on.iter().filter(|p| self.spells(p.0)) {
+                            let mut into = Heads::default();
+                            self.raw_into(h.clone(), f, left(p), p.0, &mut into);
+                            if !into.is_empty() {
+                                found.push(p.0);
+                            }
+                        }
+                    }
+                    _ if self.by_text => {
+                        for p in &on {
+                            let text = left(p);
+                            for took in self.takes(&prog, at, written.as_deref(), text, p.0) {
+                                let to = (p.0, p.1 + took.used);
+                                match took.name {
+                                    _ if took.ctx.is_some() => found.push(p.0),
+                                    // The text may go on to a name after this one.
+                                    Some(name) if text[took.used..].contains(',') => {
+                                        let mut k = h.clone();
+                                        k.named(name);
+                                        found.extend(self.takers(k, &[to], past).iter());
+                                    }
+                                    _ => more.push(to),
+                                }
+                            }
+                        }
+                    }
+                    _ => continue 'heads,
                 }
                 if !more.is_empty() {
                     let marks = self.firsts(h.clone(), past);
@@ -2785,10 +3793,41 @@ impl Walk {
                     open.extend(into);
                     continue 'heads;
                 }
-                if let Step::Forced(f) = &frame.prog.steps[frame.at]
-                    && let Some(&b) = f.text.as_bytes().first()
-                {
-                    marks[usize::from(b)] = true;
+                match &frame.prog.steps[frame.at] {
+                    Step::Forced(f) => {
+                        if let Some(&b) = f.text.as_bytes().first() {
+                            marks[usize::from(b)] = true;
+                        }
+                    }
+                    Step::Space => {
+                        for b in 0..=u8::MAX {
+                            marks[usize::from(b)] |= Blank::is(b);
+                        }
+                        if let Some(frame) = h.frames.last_mut() {
+                            frame.at += 1;
+                        }
+                        continue;
+                    }
+                    Step::Num(_) if self.by_text => {
+                        for text in NUMBER_STARTS {
+                            marks[usize::from(text.as_bytes()[0])] = true;
+                        }
+                    }
+                    Step::Word(words) => {
+                        for word in &words.0 {
+                            if let Some(&b) = word.as_bytes().first() {
+                                marks[usize::from(b)] = true;
+                            }
+                        }
+                        if words.whole("") {
+                            if let Some(frame) = h.frames.last_mut() {
+                                frame.at += 1;
+                            }
+                            continue;
+                        }
+                    }
+                    Step::Free(_) if self.by_text => marks = [true; 256],
+                    _ => {}
                 }
                 continue 'heads;
             }
@@ -2800,6 +3839,9 @@ impl Walk {
     /// The ids that end a string or a number whose head is `h`, ascending:
     /// those whose text the text that can follow takes.
     fn ends_of(&self, h: &Head, past: &mut Past) -> Arc<[u32]> {
+        if self.by_text {
+            return self.past_blanks(h, None, past);
+        }
         let after = h.after();
         let marks = self.firsts(after.clone(), past);
         let ids: Vec<(u32, usize)> = (0..=u8::MAX)
@@ -2809,6 +3851,87 @@ impl Walk {
             .map(|&id| (id, 0))
             .collect();
         self.takers(after, &ids, past)
+    }
+
+    /// [`Walk::ends_of`] in a watched program, where whitespace may follow, or,
+    /// with `at`, a head standing in whitespace goes on with more of it. Half a
+    /// vocabulary begins with a space, so of those only the ones that JSON or a
+    /// tag goes on after are read ([`Vocab::spaced`]).
+    fn past_blanks(&self, h: &Head, at: Option<Blank>, past: &mut Past) -> Arc<[u32]> {
+        let after = h.after();
+        let marks = self.firsts(after.clone(), past);
+        let mut found = Vec::new();
+        let mut on: Vec<(u32, usize)> = Vec::new();
+        if let Some(at) = at {
+            for &id in self.vocab.spaced() {
+                let piece = self.vocab.piece(id).as_bytes();
+                let (_, used) = at.run(self.vocab.piece(id));
+                match piece.get(used) {
+                    None => found.push(id),
+                    Some(&b) if used > 0 && marks[usize::from(b)] => on.push((id, used)),
+                    Some(_) => {}
+                }
+            }
+        }
+        for b in (0..=u8::MAX).filter(|&b| marks[usize::from(b)]) {
+            let ids = if Blank::is(b) {
+                // Read above, or once for all four.
+                if at.is_some() {
+                    continue;
+                }
+                self.vocab.spaced()
+            } else {
+                self.vocab.starting_with(b)
+            };
+            let begins = |id: &&u32| self.vocab.piece(**id).as_bytes()[0] == b;
+            let ids = ids.iter().filter(begins);
+            on.extend(
+                ids.filter(|id| !self.stops().contains(id))
+                    .map(|&id| (id, 0)),
+            );
+        }
+        let read = self.takers(after, &on, past);
+        if found.is_empty() {
+            return read;
+        }
+        found.extend(read.iter().copied());
+        found.sort_unstable();
+        found.dedup();
+        found.into()
+    }
+
+    /// The ids that write all that is left of `h`'s forced text and go on into
+    /// what follows it, ascending: `{"` where the text ends at the `{` and a
+    /// member's name follows. A model that writes one is taken at its word; held
+    /// to the text's own ids it would write `{` alone, after which it expects no
+    /// name. None past a special token's text, and in a program that is not a
+    /// watched call's.
+    fn run_ons(&self, h: &Head, past: &mut Past) -> Arc<[u32]> {
+        let none = || Arc::from([]);
+        let Some((f, at)) = self.forced_text(h).filter(|&(f, at)| at >= f.plain) else {
+            return none();
+        };
+        let left = &f.text[at..];
+        let Some(&first) = left.as_bytes().first() else {
+            return none();
+        };
+        if left.len() >= self.vocab.longest_piece() {
+            return none();
+        }
+        let ids: Vec<(u32, usize)> = self
+            .vocab
+            .starting_with(first)
+            .iter()
+            .filter(|&&id| {
+                let piece = self.vocab.piece(id);
+                piece.len() > left.len() && piece.starts_with(left) && self.vocab.is_text(id)
+            })
+            .map(|&id| (id, left.len()))
+            .collect();
+        if ids.is_empty() {
+            return none();
+        }
+        self.takers(h.after(), &ids, past)
     }
 
     /// Reads the end ids of each string, and of each whole number, that a
@@ -2821,6 +3944,7 @@ impl Walk {
                 && match &h.ctx {
                     Ctx::Free { ends, .. } => ends.is_none(),
                     Ctx::Num { ends, at, .. } => ends.is_none() && at.whole(),
+                    Ctx::Space { ends, .. } | Ctx::Word { ends, .. } => ends.is_none(),
                     _ => false,
                 };
             if !wants {
@@ -2833,9 +3957,15 @@ impl Walk {
                     Body::Raw { tags, .. } => self.raw_ends(h, tags, *state, &mut past),
                     Body::Json(_) => self.ends_of(h, &mut past),
                 },
+                Ctx::Space { at, .. } => self.past_blanks(h, Some(*at), &mut past),
+                Ctx::Word { .. } => self.word_ends(h, &mut past),
                 _ => self.ends_of(h, &mut past),
             };
-            if let Ctx::Free { ends, .. } | Ctx::Num { ends, .. } = &mut self.heads[i].ctx {
+            if let Ctx::Free { ends, .. }
+            | Ctx::Num { ends, .. }
+            | Ctx::Word { ends, .. }
+            | Ctx::Space { ends, .. } = &mut self.heads[i].ctx
+            {
                 *ends = Some(read);
             }
         }
@@ -2858,6 +3988,7 @@ impl Walk {
             chars,
             ends,
             state,
+            said,
             ..
         } = std::mem::replace(&mut h.ctx, Ctx::Idle)
         else {
@@ -2866,12 +3997,19 @@ impl Walk {
         let Body::Raw { tags, lead } = &f.body else {
             return;
         };
+        let said = f.said(&said, text);
         let held = chars + tags.pending(state);
         let fits = |n: usize| f.max.is_none_or(|m| n <= m);
         match tags.run(state, text) {
             Run::Value(next) => {
-                let chars = held + text.chars().count() - tags.pending(next);
-                if fits(chars.saturating_add(tags.need(next))) {
+                let pending = tags.pending(next);
+                let chars = held + text.chars().count() - pending;
+                // A name holds no `<`, so one that starts the close goes on to
+                // the end of it: what is before it has to be a name.
+                let name = all_but(&said, pending);
+                let begun = pending == 0 || self.names(&h, f, name);
+                let named = f.names.is_none() || (begun && !name.contains('<'));
+                if named && fits(chars.saturating_add(tags.need(next))) {
                     h.ctx = Ctx::Free {
                         prog,
                         step,
@@ -2879,14 +4017,25 @@ impl Walk {
                         ends: ends.filter(|_| next == state),
                         state: next,
                         led: lead.as_deref().map_or(0, str::len),
+                        said,
                     };
                     out.push(h);
                 }
             }
             Run::Close(at) => {
                 let value = held + text[..at].chars().count() - tags.close().chars().count();
+                let mut after = h.after();
+                if let Some(names) = &f.names {
+                    // What `text` holds past the close is no part of it.
+                    let name = &said[..said.len() - (text.len() - at) - tags.close().len()];
+                    let written = after.naming().and_then(|w| w.clone());
+                    let Some(name) = names.read(name, written.as_deref()) else {
+                        return;
+                    };
+                    after.named(name);
+                }
                 if fits(value) {
-                    self.eat(h.after(), &text[at..], id, out);
+                    self.eat(after, &text[at..], id, out);
                 }
             }
             Run::Refused => {}
@@ -2945,6 +4094,10 @@ impl Walk {
     /// the ids that end it.
     fn allowed<'a>(&'a self, h: &'a Head, n: usize) -> Box<dyn Iterator<Item = u32> + 'a> {
         if let Some(id) = h.forced.first() {
+            if self.by_text {
+                let ons = h.forced.ons().iter().copied();
+                return Box::new(std::iter::once(id).chain(ons).chain(self.splits(h)));
+            }
             let joins: Vec<u32> = self
                 .joining(h)
                 .map(|(f, _, joins)| {
@@ -2961,6 +4114,7 @@ impl Walk {
         let ends = |e: &'a Option<Arc<[u32]>>| e.iter().flat_map(|e| e.iter().copied());
         match &h.ctx {
             Ctx::Done => Box::new(self.stops().iter().copied()),
+            Ctx::Space { ends: e, .. } | Ctx::Word { ends: e, .. } => Box::new(ends(e)),
             Ctx::Trie { prog, step, node } => match &prog.steps[*step] {
                 Step::Pick(t) => Box::new(t.nodes[*node].kids.iter().map(|&(id, _)| id)),
                 _ => Box::new(std::iter::empty()),
@@ -2972,6 +4126,7 @@ impl Walk {
                 ends: e,
                 state,
                 led,
+                said,
             } => {
                 let f = free_of(prog, *step);
                 let room = f.room(*chars);
@@ -2987,7 +4142,7 @@ impl Walk {
                         let value = (0..n)
                             .filter_map(|i| u32::try_from(i).ok())
                             .filter(move |&id| body.fits(&read, state, id, room, &self.vocab));
-                        let closes = body.closes(state);
+                        let closes = body.closes(state) && self.names(h, f, said);
                         Box::new(value.chain(ends(e).filter(move |_| closes)))
                     }
                     Body::Raw { tags, lead } => {
@@ -2997,7 +4152,9 @@ impl Walk {
                             return Box::new(self.leading(h, f, rest).into_iter());
                         }
                         let ok = tags.tokens(*state, &self.vocab).0;
-                        let exit = tags.exit(*state).map(|x| x.0);
+                        let pending = tags.pending(*state);
+                        let named = self.names(h, f, all_but(said, pending));
+                        let exit = tags.exit(*state).map(|x| x.0).filter(|_| named);
                         // Under a limit, each token is held to it: its
                         // characters depend on the tag it leaves pending.
                         let fits = move |id: u32| {
@@ -3007,6 +4164,30 @@ impl Walk {
                                 !out.is_empty()
                             }
                         };
+                        if f.names.is_some() {
+                            // In a name every token with a `<`, and every one after the start
+                            // of the close, is run, and the others are text.
+                            let takes = move |id: u32| {
+                                let mut out = Heads::default();
+                                self.raw_into(h.clone(), f, self.vocab.piece(id), id, &mut out);
+                                !out.is_empty()
+                            };
+                            let next = tags.close().as_bytes().get(pending);
+                            let value: Box<dyn Iterator<Item = u32>> = match next {
+                                Some(&b) if pending > 0 => {
+                                    let on = self.vocab.starting_with(b).iter().copied();
+                                    Box::new(on.filter(move |&id| ok.has(id) && takes(id)))
+                                }
+                                _ => Box::new(
+                                    (0..n.min(self.vocab.n_vocab()))
+                                        .filter_map(|i| u32::try_from(i).ok())
+                                        .filter(move |&id| ok.has(id))
+                                        .filter(move |&id| !self.vocab.angled(id) || takes(id)),
+                                ),
+                            };
+                            let ends = ends(e).filter(move |&id| takes(id));
+                            return Box::new(value.chain(ends).chain(exit));
+                        }
                         let value = (0..n.min(self.vocab.n_vocab()))
                             .filter_map(|i| u32::try_from(i).ok())
                             .filter(move |&id| ok.has(id));
@@ -3020,7 +4201,7 @@ impl Walk {
                 at,
                 ends: e,
             } => {
-                let Step::Num { integer } = prog.steps[*step] else {
+                let Step::Num(digits) = prog.steps[*step] else {
                     return Box::new(std::iter::empty());
                 };
                 let at = *at;
@@ -3029,11 +4210,22 @@ impl Walk {
                     .numeric()
                     .iter()
                     .copied()
-                    .filter(move |&id| at.after(self.vocab.piece(id), integer).is_some());
+                    .filter(move |&id| at.after(self.vocab.piece(id), digits).is_some());
                 Box::new(more.chain(ends(e).filter(move |_| at.whole())))
             }
             Ctx::Idle => Box::new(std::iter::empty()),
         }
+    }
+
+    /// Whether the string of `f` `h` stands in may be `text`: where it is a name,
+    /// one an undeclared member may have.
+    fn names(&self, h: &Head, f: &FreeStep, text: &str) -> bool {
+        let Some(names) = &f.names else {
+            return true;
+        };
+        let below = h.frames.len().checked_sub(2).map(|k| &h.frames[k]);
+        let written = below.and_then(|f| f.written.as_deref());
+        names.read(text, written).is_some()
     }
 
     /// The heads `h` leads to once it takes `id`, into `out`.
@@ -3044,8 +4236,15 @@ impl Walk {
                 out.push(h);
                 return;
             }
+            if h.forced.ons().binary_search(&id).is_ok() {
+                let piece = self.vocab.piece(id);
+                let left = self.forced_text(&h).map_or(0, |(f, at)| f.text.len() - at);
+                self.eat(h.after(), &piece[left..], id, out);
+                return;
+            }
             // A token that writes the forced id and goes on into the string.
-            let joined = self.joining(&h).and_then(|(free, at, joins)| {
+            let joining = (!self.by_text).then(|| self.joining(&h)).flatten();
+            let joined = joining.and_then(|(free, at, joins)| {
                 let k = joins.binary_search_by_key(&id, |j| j.0).ok()?;
                 let j = joins[k];
                 json_body(free)
@@ -3065,6 +4264,7 @@ impl Walk {
                     ends: None,
                     state,
                     led: 0,
+                    said: String::new(),
                 };
                 out.push(h);
                 return;
@@ -3110,6 +4310,48 @@ impl Walk {
                 }
                 out.push(h);
             }
+            Ctx::Word {
+                prog,
+                step,
+                of,
+                said,
+                ends: e,
+            } => {
+                let Step::Word(words) = &prog.steps[step] else {
+                    return;
+                };
+                if !ends(&e) {
+                    return;
+                }
+                let piece = self.vocab.piece(id);
+                let said = &words.0[of][..said];
+                if !self.vocab.is_text(id) {
+                    self.eat(h, piece, id, out);
+                    return;
+                }
+                for took in self.words(&prog, step, words, said, piece) {
+                    let mut k = h.clone();
+                    if let Some(ctx) = took.ctx {
+                        k.ctx = ctx;
+                        out.push(k);
+                    } else {
+                        self.eat(k, &piece[took.used..], id, out);
+                    }
+                }
+            }
+            Ctx::Space { at, ends: e } => {
+                if !ends(&e) {
+                    return;
+                }
+                let piece = self.vocab.piece(id);
+                let (at, used) = at.run(piece);
+                if used == piece.len() {
+                    h.ctx = Ctx::Space { at, ends: None };
+                    out.push(h);
+                } else {
+                    self.eat(h, &piece[used..], id, out);
+                }
+            }
             Ctx::Free {
                 prog,
                 step,
@@ -3117,11 +4359,19 @@ impl Walk {
                 ends: e,
                 state,
                 led,
+                said,
             } => {
                 let f = free_of(&prog, step);
                 match &f.body {
                     Body::Json(body) => {
                         if body.closes(state) && ends(&e) {
+                            if let Some(names) = &f.names {
+                                let written = h.naming().and_then(|w| w.clone());
+                                let Some(name) = names.read(&said, written.as_deref()) else {
+                                    return;
+                                };
+                                h.named(name);
+                            }
                             self.eat(h, self.vocab.piece(id), id, out);
                         } else if let Some(to) = body.take(state, id, f.room(chars), &self.vocab) {
                             h.ctx = Ctx::Free {
@@ -3131,6 +4381,7 @@ impl Walk {
                                 ends: e,
                                 state: to,
                                 led,
+                                said: f.said(&said, self.vocab.piece(id)),
                             };
                             out.push(h);
                         }
@@ -3141,6 +4392,14 @@ impl Walk {
                             && lead.as_deref().is_none_or(|l| led == l.len())
                         {
                             let mut k = h.after();
+                            if let Some(names) = &f.names {
+                                let name = all_but(&said, tags.pending(state));
+                                let written = k.naming().and_then(|w| w.clone());
+                                let Some(name) = names.read(name, written.as_deref()) else {
+                                    return;
+                                };
+                                k.named(name);
+                            }
                             k.forced = Left::plain(rest);
                             out.push(k);
                             return;
@@ -3163,6 +4422,7 @@ impl Walk {
                                     ends: e,
                                     state,
                                     led: led + piece.len(),
+                                    said,
                                 };
                                 out.push(h);
                             }
@@ -3175,6 +4435,7 @@ impl Walk {
                             ends: e,
                             state,
                             led,
+                            said,
                         };
                         self.raw_into(h, f, text, id, out);
                     }
@@ -3186,13 +4447,13 @@ impl Walk {
                 at,
                 ends: e,
             } => {
-                let Step::Num { integer } = prog.steps[step] else {
+                let Step::Num(digits) = prog.steps[step] else {
                     return;
                 };
                 let piece = self.vocab.piece(id);
                 if at.whole() && ends(&e) {
                     self.eat(h, piece, id, out);
-                } else if let Some(at) = at.after(piece, integer) {
+                } else if let Some(at) = at.after(piece, digits) {
                     h.ctx = Ctx::Num {
                         prog,
                         step,
@@ -3217,7 +4478,11 @@ impl Walk {
     fn fixed_id(&self) -> Option<u32> {
         let (first, rest) = self.heads.split_first()?;
         let id = first.fixed()?;
-        if self.heads.iter().any(|h| self.joining(h).is_some()) {
+        if self.by_text {
+            if self.heads.iter().any(|h| !h.forced.ons().is_empty()) {
+                return None;
+            }
+        } else if self.heads.iter().any(|h| self.joining(h).is_some()) {
             return None;
         }
         rest.iter().all(|h| h.fixed() == Some(id)).then_some(id)
@@ -3554,10 +4819,15 @@ impl Walk {
         draw: &mut Draw<'_>,
     ) -> Result<u32, StepError> {
         let n = row.len();
+        // One read of the row, at a watched call's choices alone: a string's ids are
+        // most of a long call's.
+        let chooses = self.by_text && !self.heads.iter().all(Head::in_value);
+        let overrules = |most: f32| usize::from(chooses && any_over(row, most));
         let [h] = self.heads.as_slice() else {
-            let id = draw.pick(row, self.choices(n));
-            let id =
-                id.ok_or_else(|| self.stuck("the row holds none of the ids the program allows"))?;
+            let picked = draw.pick(row, self.choices(n));
+            let (id, most) = picked
+                .ok_or_else(|| self.stuck("the row holds none of the ids the program allows"))?;
+            self.picks.overruled += overrules(most);
             if self
                 .heads
                 .iter()
@@ -3570,6 +4840,8 @@ impl Walk {
             return Ok(id);
         };
         let picked = draw.pick(row, self.allowed(h, n));
+        self.picks.overruled += picked.map_or(0, |(_, most)| overrules(most));
+        let picked = picked.map(|(id, _)| id);
         if !h.forced.is_empty() {
             // The forced id before a string, a token that joins it and the
             // string's start ([`Walk::joining`]), or another spelling of the
@@ -3623,6 +4895,18 @@ impl Walk {
                 self.picks.free += 1;
                 Ok(id)
             }
+            Ctx::Word { .. } => {
+                let id =
+                    picked.ok_or_else(|| self.stuck("the row holds none of the option ids"))?;
+                self.picks.decisions += 1;
+                Ok(id)
+            }
+            Ctx::Space { .. } => {
+                let why = "the row holds no token whitespace may go on with";
+                let id = picked.ok_or_else(|| self.stuck(why))?;
+                self.picks.decisions += 1;
+                Ok(id)
+            }
             Ctx::Num { .. } => {
                 let id =
                     picked.ok_or_else(|| self.stuck("the row holds no token a number may take"))?;
@@ -3636,6 +4920,7 @@ impl Walk {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Fit;
     use super::super::tests::{PieceTok, Pieces, STOP_PIECE, spelled_tools};
     use super::*;
     use crate::mock::{MockTokenizer, SPECIALS};
@@ -3654,7 +4939,8 @@ mod tests {
                 "first": {"type": "string"},
                 (key.clone()): {"type": "null"}
             }, "required": ["first", key]});
-            let parts = super::super::schema::value(&schema, Style::Json, "schema").unwrap();
+            let parts =
+                super::super::schema::value(&schema, Style::Json, "schema", Fit::Exact).unwrap();
             let prog = compile(&parts, &env).unwrap();
             let Step::Forced(tail) = prog.steps.last().unwrap() else {
                 panic!("the property after the free string is forced");
@@ -3983,9 +5269,13 @@ mod tests {
     fn a_decision_reads_the_evidence_row_and_the_pick_follows_the_steered_one() {
         let tok = MockTokenizer;
         let vocab = Arc::new(Vocab::read(&tok));
-        let parts =
-            super::super::schema::value(&json!({"enum": ["ab", "cd"]}), Style::Json, "schema")
-                .unwrap();
+        let parts = super::super::schema::value(
+            &json!({"enum": ["ab", "cd"]}),
+            Style::Json,
+            "schema",
+            Fit::Exact,
+        )
+        .unwrap();
         let prog = compile(&parts, &Env::new(&tok, &vocab)).unwrap();
         let watch = Watch::default();
         let c = Constraint::new(prog, Vec::new(), Vec::new(), Arc::clone(&vocab)).watched(&watch);
@@ -4024,7 +5314,8 @@ mod tests {
         let schema = json!({"type": "object", "properties": {
             "label": {"type": "string", "enum": ["ab", "cd"]},
         }, "required": ["label"]});
-        let parts = super::super::schema::value(&schema, Style::Json, "schema").unwrap();
+        let parts =
+            super::super::schema::value(&schema, Style::Json, "schema", Fit::Exact).unwrap();
         let prog = compile(&parts, &Env::new(&tok, &vocab)).unwrap();
         let id = |b: u8| u32::try_from(SPECIALS.len()).unwrap() + u32::from(b);
         let mut evidence = vec![-8.0f32; SPECIALS.len() + 256];
@@ -4076,7 +5367,8 @@ mod tests {
             let schema = json!({"type": "object", "properties": {
                 key: {"type": "string", "enum": options},
             }, "required": [key]});
-            let parts = super::super::schema::value(&schema, Style::Json, "schema").unwrap();
+            let parts =
+                super::super::schema::value(&schema, Style::Json, "schema", Fit::Exact).unwrap();
             let prog = compile(&parts, &Env::new(&tok, &vocab)).unwrap();
             Constraint::new(prog, Vec::new(), Vec::new(), Arc::clone(&vocab)).checked_picks()
         };

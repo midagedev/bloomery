@@ -2657,7 +2657,7 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
         return Err(invalid(format!("{field} is not supported by this server")).at(field));
     }
     let sampler_fields = sampler_fields(o)?;
-    let constraint = constrain::request(
+    let constrain::Asked { constraint, unheld } = constrain::request(
         o,
         &constrain::Ask {
             tok: &*state.tok,
@@ -2794,6 +2794,7 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
         think_split: None,
         logprobs: None,
         constraint,
+        unheld,
         logit_bias,
         script,
     };
@@ -3168,6 +3169,7 @@ fn default_params(state: &State) -> GenParams {
         think_split: None,
         logprobs: None,
         constraint: None,
+        unheld: None,
         logit_bias: Vec::new(),
         script: None,
     }
@@ -5376,6 +5378,10 @@ fn run_choices(
         }
     }
     state.shared.work.notify_one();
+    // The choices are one request's, with one set of tools.
+    if let Some(unheld) = ps.first().and_then(|p| p.unheld.as_deref()) {
+        state.shared.note(unheld_calls_line(&tags, unheld));
+    }
     // The request ends before every choice took a slot: the ones still
     // queued leave it, each counted as cancelled before its prompt.
     let leave = || {
@@ -6829,6 +6835,24 @@ fn tool_markup_error(e: &MarkupError) -> ApiError {
         message: format!("tool-call markup: {e}"),
     }
 }
+
+/// The stderr line of a request whose tool calls are not held to its tools' schemas: how far
+/// they are and why, as [`constrain::Asked::unheld`] says it. `tags` name the request's choices
+/// as their other lines do ([`worker::req_tag`]). The answer has no field that says so. What it
+/// quotes is the client's text: the characters that would end the line or show as another
+/// text are escaped ([`crate::cachefile::plain`]) and it ends at [`UNHELD_CHARS`], so it is one
+/// short line whatever the tools are.
+fn unheld_calls_line(tags: &str, unheld: &str) -> String {
+    let kept: String = unheld.chars().take(UNHELD_CHARS).collect();
+    let mut said = crate::cachefile::plain(&kept);
+    if unheld.chars().nth(UNHELD_CHARS).is_some() {
+        said.push('…');
+    }
+    format!("bloomery-serve: request {tags}: {said}")
+}
+
+/// The most characters of a request's own note [`unheld_calls_line`] prints.
+const UNHELD_CHARS: usize = 400;
 
 /// The stderr line naming the blocks of an Inkling 2 reply that opened like a tool call and
 /// named no function ([`ChatParser::unnamed_blocks`]), once per request, after the id the answer
@@ -9592,13 +9616,161 @@ mod tests {
         }
     }
 
+    /// A coding agent's tools under `tool_choice: auto`, with schemas outside the subset among
+    /// them, are held: a model that leaves out the markup which ends a call's value answers the
+    /// call it was writing, and one that writes a value only a widened schema takes answers that
+    /// value, streamed and not. One stderr line a request, whatever its choices, names the first
+    /// tool and path that is not held to its schema; a request whose tools are all held prints
+    /// none, and one whose tools cannot be told apart says its calls are not held. Mutants: the
+    /// first schema outside the subset drops the watch, and the broken call is a 500; the line
+    /// printed for each choice; the client's text printed as it is, or with its control
+    /// characters alone escaped.
+    #[test]
+    fn an_agents_tools_are_held_and_the_request_says_how_far() {
+        let agent: Value = serde_json::from_str(include_str!("../tests/fixtures/agent-tools.json"))
+            .expect("the fixture is JSON");
+        let hermes = include_str!("../tests/fixtures/qwen3-chat-template.jinja");
+        let qwen = include_str!("../tests/fixtures/qwen38-chat-template.jinja");
+        let env = json!({"command": "make", "env": {"CC": "clang", "V": "1"}});
+        let ask = |template: &str, script: &str, more: Value| {
+            let (addr, state, _ended) = super::testserve::spawn(
+                Box::new(crate::ScriptedEngine::new(65536, script)),
+                templated(template),
+            );
+            let mut body = json!({"messages": [{"role": "user", "content": "q"}],
+                "max_tokens": 400, "chat_template_kwargs": {"enable_thinking": false}});
+            let o = body.as_object_mut().expect("a body");
+            o.extend(more.as_object().expect("fields").clone());
+            let (status, text) = roundtrip(addr, "POST", "/v1/chat/completions", &body.to_string());
+            assert_eq!(status, 200, "{script}: {text}");
+            let lines: Vec<String> = state
+                .shared
+                .notes()
+                .into_iter()
+                .filter(|l| l.contains("tool calls are"))
+                .collect();
+            (text, lines)
+        };
+        let calls = [
+            // The call's JSON and its element left open where the value ends.
+            (
+                hermes,
+                "<tool_call>\n{\"name\": \"TaskStop\", \"arguments\": {\"task_id\": \"7\"\n</tool_call>",
+                "TaskStop",
+                json!({"task_id": "7"}),
+            ),
+            (
+                qwen,
+                "<tool_call>\n<function=TaskStop>\n<parameter=task_id>\n7\n</parameter>\n</tool_call>",
+                "TaskStop",
+                json!({"task_id": "7"}),
+            ),
+            (
+                hermes,
+                "<tool_call>\n{\"name\": \"Shell\", \"arguments\": {\"command\": \"make\", \"env\": \
+                 {\"CC\": \"clang\", \"V\": \"1\"}}}\n</tool_call>",
+                "Shell",
+                env.clone(),
+            ),
+            (
+                qwen,
+                "<tool_call>\n<function=Shell>\n<parameter=command>\nmake\n</parameter>\n\
+                 <parameter=env>\n{\"CC\": \"clang\", \"V\": \"1\"}\n</parameter>\n</function>\n\
+                 </tool_call>",
+                "Shell",
+                env,
+            ),
+        ];
+        for (template, script, name, args) in &calls {
+            for stream in [false, true] {
+                let (text, lines) =
+                    ask(template, script, json!({"tools": agent, "stream": stream}));
+                let parts: Vec<Value> = if stream {
+                    text.lines()
+                        .filter_map(|l| l.strip_prefix("data: "))
+                        .filter(|d| *d != "[DONE]")
+                        .map(|d| serde_json::from_str::<Value>(d).expect("a chunk"))
+                        .map(|c| c["choices"][0].clone())
+                        .collect()
+                } else {
+                    let v: Value = serde_json::from_str(&text).expect("JSON");
+                    vec![v["choices"][0].clone()]
+                };
+                let of = if stream { "delta" } else { "message" };
+                let pieces: Vec<&Value> = parts
+                    .iter()
+                    .filter_map(|c| c[of]["tool_calls"].as_array())
+                    .flatten()
+                    .collect();
+                let head = &pieces[0]["function"]["name"];
+                assert_eq!(head, name, "{script}: {text}");
+                let written: String = pieces
+                    .iter()
+                    .filter_map(|p| p["function"]["arguments"].as_str())
+                    .collect();
+                let read: Value = serde_json::from_str(&written).expect("JSON arguments");
+                assert_eq!(read, *args, "{script}: {text}");
+                assert!(text.contains("\"finish_reason\":\"tool_calls\""), "{text}");
+                let [line] = &lines[..] else {
+                    panic!("one line a request: {lines:?}");
+                };
+                assert!(
+                    line.starts_with("bloomery-serve: request ")
+                        && line.contains(
+                            " /v1/chat/completions: its tool calls are held to a wider schema than \
+                             its tools', first at tools[0].Shell.parameters.properties.command: the \
+                             keyword \"minLength\" is not supported by this server"
+                        ),
+                    "{line}"
+                );
+            }
+        }
+        let stop = agent.as_array().expect("tools").iter();
+        let stop = stop.filter(|t| t["function"]["name"] == "TaskStop");
+        let stop: Vec<&Value> = stop.collect();
+        // A name of the client's own, with a line feed and of any length, is one short line.
+        let long = format!("a\nb{}", "c".repeat(5000));
+        let odd = json!({"type": "function", "function": {"name": "f", "parameters":
+            {"type": "object", "properties": {"o": {"type": "object",
+                "properties": {long: {"type": "string", "pattern": "x"}}}}}}});
+        // One that would end the line or turn it around where a terminal reads Unicode.
+        let turned = "a\u{2028}b\u{202e}c";
+        let shown = "properties.a\\u{2028}b\\u{202e}c";
+        let turned = json!({"type": "function", "function": {"name": "f", "parameters":
+            {"type": "object", "properties": {turned: {"type": "string", "pattern": "x"}}}}});
+        for (tools, choices, says) in [
+            (json!([odd]), 1, Some("properties.o.properties.a\\nbccc")),
+            (json!([turned]), 1, Some(shown)),
+            (json!([stop[0]]), 1, None),
+            (json!(agent), 2, Some("held to a wider schema")),
+            (
+                json!([stop[0], stop[0]]),
+                2,
+                Some(
+                    "not held to its tools' names or schemas: tools[1]: the tool TaskStop is listed twice",
+                ),
+            ),
+        ] {
+            let (_, lines) = ask(hermes, "Done.", json!({"tools": tools, "n": choices}));
+            assert_eq!(lines.len(), usize::from(says.is_some()), "{lines:?}");
+            assert!(
+                lines.iter().all(|l| {
+                    l.contains(says.unwrap_or_default())
+                        && !l.contains(['\n', '\u{2028}', '\u{202e}'])
+                        && l.chars().count() < 500
+                }),
+                "{lines:?}"
+            );
+        }
+    }
+
     /// A tool request in `tool_choice` auto whose model ends its sequence inside the think span
     /// gets what it always got, an HTTP 200 with `finish_reason` `stop`, no content and no call,
     /// and now the fact: `timings.think_open` (with `think_chars`, the reasoning's characters as
     /// the reply carries them) on a non-streamed answer and on a stream's final chunk, and one
     /// stderr line with the request's slot, its generated ids and the span's characters. It holds
-    /// for a call the server watches for and for one it leaves to the model (a tool its program
-    /// subset cannot hold), on a template that leaves the span for the model to open and on one
+    /// for a call the server watches for and for one it leaves to the model (a tool listed
+    /// twice), on a template that leaves the span for the model to open and on one
     /// whose prompt opens it. A reply that closed the span, one that answered with no span, and
     /// one that called a tool carry none of it. Mutants: the booking at the end of the sequence
     /// dropped (no field, no line); the field booked for a reply whose span closed; the booking
@@ -9620,15 +9792,9 @@ mod tests {
         ];
         let watched = json!([{"type": "function", "function": {"name": "get_time",
             "parameters": {"type": "object", "properties": {}}}}]);
-        // One more tool whose `tags` array the structured-output subset cannot compile: the
-        // reply is left to the model, no watch.
-        let mut unwatched = watched.clone();
-        unwatched
-            .as_array_mut()
-            .expect("tools")
-            .push(json!({"type": "function",
-            "function": {"name": "note", "parameters": {"type": "object",
-                "properties": {"tags": {"type": "array"}}}}}));
+        // The tool listed twice, which no call can tell apart: the reply is left to the model,
+        // no watch.
+        let unwatched = json!([watched[0], watched[0]]);
         let ask = |template: &str, tools: &Value, script: &str, stream: bool| {
             let (addr, state, _ended) = super::testserve::spawn(
                 Box::new(crate::ScriptedEngine::new(4096, script)),

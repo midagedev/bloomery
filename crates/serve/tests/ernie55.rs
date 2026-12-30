@@ -944,8 +944,8 @@ fn hw_ernie55_chat_tool_calls_stream_and_non_stream() {
     const TWO: &str = "Both.</ernie:think>Checking both.<ernie:tool_call>\n\
                        <invoke name=\"get_weather\"><parameter name=\"location\">Seoul</parameter></invoke>\n\
                        <invoke name=\"get_time\"></invoke>\n</ernie:tool_call>";
-    // `tools()` holds a schema the structured-output subset cannot compile, so a `tool_choice: auto` request
-    // leaves the reply to the model: the script's markup reaches the scan as it is.
+    // `tools()` holds a schema outside the structured-output subset, so a `tool_choice: auto` request holds the calls
+    // to a wider one, which writes the script as it is.
     let addr = mock(TWO);
     let r = post(
         addr,
@@ -1025,7 +1025,7 @@ fn hw_ernie55_a_watch_holds_the_second_call_to_its_schema() {
     let served = json!([
         {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object",
             "properties": {"location": {"type": "string"}, "nights": {"type": "integer"}},
-            "required": ["location"]}}},
+            "required": ["location"], "additionalProperties": false}}},
         {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {}}}},
     ]);
     let addr = mock(SCRIPT);
@@ -1061,8 +1061,9 @@ fn hw_ernie55_a_watch_holds_the_second_call_to_its_schema() {
         let second: Value =
             serde_json::from_str(calls[1]["arguments"].as_str().expect("text")).expect("JSON");
         assert_eq!(second["location"], "Busan", "stream {stream}: {second}");
+        // Any spelling of one: `5.0` is an integer of JSON Schema too.
         assert!(
-            second["nights"].is_i64(),
+            second["nights"].as_f64().is_some_and(|n| n.fract() == 0.0),
             "stream {stream}: the watch held the second call's nights to an integer: {second}"
         );
     }
@@ -1119,7 +1120,8 @@ fn hw_ernie55_calls_round_trip_through_the_template() {
 }
 
 /// Markup that does not parse is the request's named error: a 500 without a stream, an error event that ends a
-/// stream (no `[DONE]`), for a malformed call and for one the generation leaves open.
+/// stream (no `[DONE]`), for a malformed call and for one the generation leaves open. The request is unwatched
+/// ([`common::unwatched`]): a watched call's program writes no such markup.
 #[test]
 #[ignore = "gate: just gate-serve"]
 fn hw_ernie55_malformed_call_is_an_api_error() {
@@ -1141,7 +1143,7 @@ fn hw_ernie55_malformed_call_is_an_api_error() {
     ] {
         common::check_api_error(
             mock(script),
-            |stream| common::tool_body(tools(), stream),
+            |stream| common::unwatched(common::tool_body(tools(), stream)),
             want,
             fold_stream,
         );

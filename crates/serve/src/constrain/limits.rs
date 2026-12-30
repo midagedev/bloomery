@@ -67,8 +67,8 @@ pub(super) const ENUM_MAX: usize = 4096;
 pub(super) const BRANCHES_MAX: usize = 1024;
 
 /// The places of its program one walk may stand in at once: an object of
-/// [`BRANCHES_MAX`] optional properties and half as many again, or the starts of
-/// a call among 120 tools of ten optional parameters each (1,320).
+/// [`BRANCHES_MAX`] optional properties and half as many again. A watched call's
+/// object stands in one a property too, whatever the order they may come in.
 ///
 /// What a token costs on the engine's thread grows with them. At this many, all
 /// [derived], from operations counted in the code at 1 to 50 ns each:

@@ -41,8 +41,8 @@ use std::sync::Arc;
 
 use crate::api::ServeError;
 use crate::engine::{
-    CacheNote, Drafted, Engine, EngineError, EngineProps, RefusedGrowth, ResidencyReset, Saved,
-    SavedState, SlotRow, StateError, Tokenizer, Waits,
+    CacheNote, Drafted, Engine, EngineError, EngineProps, RefusedGrowth, ResidencyReset, Sampler,
+    Saved, SavedState, SlotRow, StateError, Tokenizer, Waits,
 };
 use crate::media::{MediaFeed, SharedMediaModel};
 
@@ -71,6 +71,9 @@ pub struct SwapEngine {
     slots: usize,
     /// The slot the inner engine's calls run for ([`Engine::select_slot`]).
     on: usize,
+    /// The reply each slot's request told ([`Engine::will_reply`]), told again
+    /// when the inner engine turns to the slot.
+    replies: Vec<Option<usize>>,
     park: Park,
 }
 
@@ -101,6 +104,7 @@ impl SwapEngine {
             inner,
             slots,
             on: 0,
+            replies: vec![Some(0); slots],
             park,
         })
     }
@@ -125,6 +129,23 @@ impl Engine for SwapEngine {
     fn advance(&mut self, last: u32, out: &mut Vec<u32>) -> Result<Drafted, EngineError> {
         self.inner.advance(last, out)
     }
+    /// The inner engine's pass for the one sampler it may be asked for here:
+    /// this engine declares no sampled drafting ([`Engine::drafts_sampled`]'s
+    /// default), only the inner engine's [`Engine::drafts_watched`].
+    fn advance_sampled(
+        &mut self,
+        last: u32,
+        history: Vec<u32>,
+        sampler: Sampler,
+        best: Option<usize>,
+        out: &mut Vec<u32>,
+    ) -> (Result<Drafted, EngineError>, Vec<u32>, Sampler) {
+        self.inner
+            .advance_sampled(last, history, sampler, best, out)
+    }
+    fn drafts_watched(&self) -> bool {
+        self.inner.drafts_watched()
+    }
     fn advance_rows(&self) -> usize {
         self.inner.advance_rows()
     }
@@ -136,7 +157,10 @@ impl Engine for SwapEngine {
     }
     fn select_slot(&mut self, slot: usize) -> Result<(), EngineError> {
         if slot < self.slots {
-            self.on = slot;
+            if slot != self.on {
+                self.on = slot;
+                self.inner.will_reply(self.replies[slot]);
+            }
             Ok(())
         } else {
             Err(EngineError(format!(
@@ -170,6 +194,7 @@ impl Engine for SwapEngine {
         self.inner.reset()
     }
     fn will_reply(&mut self, tokens: Option<usize>) {
+        self.replies[self.on] = tokens;
         self.inner.will_reply(tokens);
     }
     fn keepable(&self, n: usize) -> usize {
@@ -642,6 +667,83 @@ mod tests {
         let plain = SwapEngine::new(Box::new(MockEngine::new(64)), 2, Park::Ids).expect("one");
         assert_eq!(plain.draft_off(), None);
         assert!(!plain.reads_saved());
+    }
+
+    /// The inner engine knows the reply of the request it runs: the one told on a slot is told again when the
+    /// engine turns back to it, whatever another slot's request told meanwhile. Mutant: the reply handed on
+    /// once, so a slot's request runs under the other's.
+    #[test]
+    fn a_swap_engine_tells_each_slots_reply_at_its_turn() {
+        struct Told(MockEngine, Arc<std::sync::Mutex<Vec<Option<usize>>>>);
+        impl Engine for Told {
+            fn tokenizer(&self) -> Arc<dyn Tokenizer> {
+                self.0.tokenizer()
+            }
+            fn prefill(&mut self, ids: &[u32]) -> Result<(), EngineError> {
+                self.0.prefill(ids)
+            }
+            fn next(
+                &mut self,
+                last: u32,
+                logits_out: Option<&mut [f32]>,
+            ) -> Result<u32, EngineError> {
+                self.0.next(last, logits_out)
+            }
+            fn reset(&mut self) -> Result<(), EngineError> {
+                self.0.reset()
+            }
+            fn ctx_max(&self) -> usize {
+                self.0.ctx_max()
+            }
+            fn describe(&self) -> String {
+                "told".to_owned()
+            }
+            fn will_reply(&mut self, tokens: Option<usize>) {
+                self.1.lock().expect("the log").push(tokens);
+            }
+        }
+        let log = Arc::default();
+        let told = Told(MockEngine::new(64), Arc::clone(&log));
+        let mut e = SwapEngine::new(Box::new(told), 2, Park::Ids).expect("one slot inside");
+        let ran = || log.lock().expect("the log").last().copied();
+        e.select_slot(0).expect("a slot");
+        e.will_reply(None);
+        assert_eq!(ran(), Some(None));
+        e.select_slot(1).expect("a slot");
+        assert_eq!(ran(), Some(Some(0)), "a slot no request has told of");
+        e.will_reply(Some(7));
+        e.select_slot(0).expect("a slot");
+        assert_eq!(ran(), Some(None));
+        e.select_slot(1).expect("a slot");
+        assert_eq!(ran(), Some(Some(7)));
+    }
+
+    /// The pass of a request watched for its call opener is the inner engine's:
+    /// a swap engine over one that drafts greedy requests declares it
+    /// ([`Engine::drafts_watched`]) and hands the pass on, sampler and history
+    /// back with its ids; over one with no draft it declares none.
+    /// Mutant: either left to the trait's default.
+    #[test]
+    fn a_swap_engine_hands_a_watched_pass_on() {
+        struct Takes;
+        impl crate::SamplerDraw for Takes {
+            fn takes_argmax(&self) -> bool {
+                true
+            }
+            fn sample(&mut self, _: &[f32], _: &[u32]) -> u32 {
+                unreachable!("every row's argmax is taken")
+            }
+        }
+        let plain = SwapEngine::new(Box::new(MockEngine::new(64)), 2, Park::Ids).expect("one");
+        assert!(!plain.drafts_watched());
+        let drafts = crate::DraftMock::new(64);
+        let mut e = SwapEngine::new(Box::new(drafts), 2, Park::Ids).expect("one slot inside");
+        assert!(e.drafts_watched() && !e.drafts_sampled());
+        e.prefill(&[7, 8, 9, 7]).expect("fits");
+        let mut out = Vec::new();
+        let (d, history, _) = e.advance_sampled(8, vec![7], Box::new(Takes), Some(1), &mut out);
+        assert_eq!(d.expect("a pass").accepted, 1);
+        assert_eq!((history, out), (vec![7], vec![9, 7]));
     }
 
     /// The swap engine answers for its inner engine's K/V give-back: the total goes through as the

@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::super::tests::{PieceTok, Pieces, STOP_PIECE, spelled_tools};
-use super::super::{Ask, request, schema};
+use super::super::tests::{PieceTok, Pieces, STOP_PIECE, request, spelled_tools};
+use super::super::{Ask, Fit, schema};
 use super::tests::Rng;
 use super::*;
 use crate::dsml::{Spelling, ToolFormat};
@@ -30,7 +30,7 @@ fn object(props: &[(&str, Value)], required: usize) -> Value {
 
 /// `schema`'s parts in JSON.
 fn parts_of(schema: &Value) -> Vec<Part> {
-    schema::value(schema, Style::Json, "schema").expect("a schema of the subset")
+    schema::value(schema, Style::Json, "schema", Fit::Exact).expect("a schema of the subset")
 }
 
 /// `schema` compiled in JSON over `tok`.
@@ -191,6 +191,137 @@ fn a_programs_width_is_the_most_places_its_walk_reaches() {
             });
         }
         assert_eq!(most, want, "a walk of {schema}");
+    }
+}
+
+/// Any JSON value counts as the places it may start at and the most a walk of it
+/// reaches, and what holds one counts no fewer than its walk reaches. Mutants:
+/// [`Width::RULE`]'s starts, or its places, one fewer.
+#[test]
+fn any_value_is_as_wide_as_its_walk() {
+    let tok = MockTokenizer;
+    let vocab = Arc::new(Vocab::read(&tok));
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let style = Style::Json;
+    let text = |t: &str| Part::Text(t.to_owned());
+    let after = After::Opening;
+    let rule = vec![text("["), Part::Rule { after, style }, text("]")];
+    let mut walked = |parts: &[Part]| {
+        let env = Env::new(&tok, &vocab);
+        let prog = compile(parts, &env).expect("a program");
+        let rules = env.rules().expect("its rules");
+        let c = Constraint::new(prog, rules, Vec::new(), Arc::clone(&vocab));
+        let mut start = 0;
+        let mut most = (0, 0);
+        for _ in 0..200 {
+            let mut at = 0;
+            drive(&c, &mut rng, 60, |walk| {
+                at += 1;
+                if at == 2 {
+                    start = start.max(walk.heads.len());
+                }
+                most.0 = most.0.max(walk.heads.len());
+                most.1 = most.1.max(walk.heads.iter().filter(|h| is_open(h)).count());
+            });
+        }
+        (start, most)
+    };
+    let (start, most) = walked(&rule);
+    assert_eq!(start, Width::RULE.start, "past the bracket");
+    assert_eq!(most, (Width::RULE.places, Width::RULE.open));
+    for parts in [
+        rule,
+        vec![any_value(style)],
+        vec![any_object(style)],
+        vec![any_array(style)],
+    ] {
+        let Width { places, open, .. } = Widths::default().of(&parts);
+        let (_, most) = walked(&parts);
+        assert!(
+            most.0 <= places && most.1 <= open,
+            "{most:?} past {places} and {open}: {parts:?}"
+        );
+    }
+}
+
+/// `schema`'s parts in JSON as a watched call holds it.
+fn watched_parts(schema: &Value) -> Vec<Part> {
+    let noted = schema::Widened::default();
+    schema::value(schema, Style::Json, "schema", Fit::Widened(&noted)).expect("a watched schema")
+}
+
+/// The same of a watched call's program: no walk stands in more places than are
+/// counted, or in more open strings; an object is as wide as its members and its
+/// end, not as the orders they come in or the objects beside it. Mutants: a
+/// member counted beside all that may follow it is past what is pinned here, and
+/// the object's end not counted is under what its walk reaches.
+#[test]
+fn a_watched_programs_width_holds_its_walk() {
+    let (int, text) = (json!({"type": "integer"}), json!({"type": "string"}));
+    let closed = |props: &[(&str, Value)], required| {
+        let mut o = object(props, required);
+        o["additionalProperties"] = json!(false);
+        o
+    };
+    let four = [
+        ("a", int.clone()),
+        ("b", text.clone()),
+        ("c", int.clone()),
+        ("d", json!({"enum": ["x", "xy", "z"]})),
+    ];
+    let inner = closed(&four, 1);
+    // What is counted, and what the walks below reach: whitespace may stand
+    // before a member, so the object's end is a place beside its members' only
+    // where one token ends a value and the next begins there.
+    let cases = [
+        (closed(&four, 1), (5, 1), (4, 1)),
+        (object(&four, 1), (7, 1), (5, 1)),
+        (
+            closed(&[("in", inner.clone()), ("also", inner.clone())], 0),
+            (5, 1),
+            (4, 1),
+        ),
+        (json!({"type": "array", "items": inner}), (5, 1), (4, 1)),
+        (json!({"type": "array"}), (8, 1), (1, 1)),
+        (json!({}), (7, 1), (7, 1)),
+        (
+            json!({"anyOf": [closed(&four, 1), closed(&four, 1)]}),
+            (10, 2),
+            (8, 2),
+        ),
+        (
+            json!({"anyOf": [text, {"type": "string", "maxLength": 5}, int]}),
+            (3, 2),
+            (3, 2),
+        ),
+    ];
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let toks: [Arc<dyn Tokenizer>; 2] = [
+        Arc::new(MockTokenizer),
+        Arc::new(Pieces(Arc::new(PieceTok(&[
+            "{\"", "\": ", "\", \"", ", \"", "\"}", STOP_PIECE,
+        ])))),
+    ];
+    for tok in toks {
+        let vocab = Arc::new(Vocab::read(&*tok));
+        for (schema, want, reached) in &cases {
+            let parts = watched_parts(schema);
+            assert_eq!(width(&parts, true), *want, "{schema}");
+            let env = Env::watched(&*tok, &vocab);
+            let prog = compile(&parts, &env).expect("a program");
+            let rules = env.rules().expect("its rules");
+            let mut c = Constraint::new(prog, rules, Vec::new(), Arc::clone(&vocab));
+            c.by_text = true;
+            let mut most = (0, 0);
+            for _ in 0..40 {
+                drive(&c, &mut rng, 60, |walk| {
+                    most.0 = most.0.max(walk.heads.len());
+                    most.1 = most.1.max(walk.heads.iter().filter(|h| is_open(h)).count());
+                });
+            }
+            assert_eq!(most, *reached, "a walk of {schema}");
+            assert!(most.0 <= want.0 && most.1 <= want.1, "{schema}");
+        }
     }
 }
 
@@ -529,12 +660,11 @@ fn strings_open_together_read_the_places_after_them_once() {
     assert!(walk.heads.iter().all(|h| ends(h) == 4));
 }
 
-/// A plain list of 120 tools keeps its watch in every format that watches for a
-/// call, over a vocabulary whose longest piece is as long as a served one's: ten
-/// optional parameters each where the call is JSON, and five where the calls
-/// that may follow repeat every tool. Mutants: a run compiled wherever it
-/// stands is past the bytes a compile may tokenise, and a place bound of an
-/// object's optional properties is past the list's 1,320.
+/// A plain list of 120 tools of ten optional parameters each keeps its watch in
+/// every format that watches for a call, those that write a group of calls among
+/// them, over a vocabulary whose longest piece is as long as a served one's. The
+/// walk stands at one place a tool where their names part and compares none
+/// twice. Mutant: a member counted beside all that follow it is past the places.
 #[test]
 fn a_plain_list_of_tools_keeps_its_watch() {
     let pieces: Vec<&'static str> = vec![&*Box::leak(" ".repeat(128).into_boxed_str()), STOP_PIECE];
@@ -542,25 +672,26 @@ fn a_plain_list_of_tools_keeps_its_watch() {
     let vocab = Arc::new(Vocab::read(&tok));
     assert_eq!(vocab.longest_piece(), 128);
     let names: Vec<String> = (0..10).map(|i| format!("some_param_{i}")).collect();
-    let body = |params: usize| {
-        let props: Vec<(&str, Value)> = names[..params]
-            .iter()
-            .map(|n| (n.as_str(), json!({"type": "string"})))
-            .collect();
-        let tools: Vec<Value> = (0..120)
-            .map(|i| {
-                json!({"type": "function", "function": {
-                    "name": format!("mcp__server__do_thing_{i:03}"),
-                    "parameters": object(&props, 0)}})
-            })
-            .collect();
-        json!({"tool_choice": "auto", "tools": tools})
-    };
-    for (format, params, starts) in [
-        (ToolFormat::Hermes, 10, 1320),
-        (ToolFormat::Dsml(Spelling::Joined), 5, 720),
-        (ToolFormat::ErnieXml, 5, 240),
-        (ToolFormat::KvMarkup(KvSpelling::Hy4), 5, 240),
+    let props: Vec<(&str, Value)> = names
+        .iter()
+        .map(|n| (n.as_str(), json!({"type": "string"})))
+        .collect();
+    let tools: Vec<Value> = (0..120)
+        .map(|i| {
+            json!({"type": "function", "function": {
+                "name": format!("mcp__server__do_thing_{i:03}"),
+                "parameters": object(&props, 0)}})
+        })
+        .collect();
+    let body = json!({"tool_choice": "auto", "tools": tools});
+    for format in [
+        ToolFormat::Hermes,
+        ToolFormat::Mistral,
+        ToolFormat::QwenXml(Framing::Lines),
+        ToolFormat::KvMarkup(KvSpelling::Glm),
+        ToolFormat::Dsml(Spelling::Joined),
+        ToolFormat::ErnieXml,
+        ToolFormat::KvMarkup(KvSpelling::Hy4),
     ] {
         let ask = Ask {
             tok: &tok,
@@ -568,11 +699,20 @@ fn a_plain_list_of_tools_keeps_its_watch() {
             format,
             think: ThinkTags::THINK,
         };
-        let c = request(body(params).as_object().expect("a body"), &ask)
+        let c = request(body.as_object().expect("a body"), &ask)
             .expect("served")
             .unwrap_or_else(|| panic!("{format:?}: the list lost its watch"));
-        let (walk, compared) = started(&c);
-        assert_eq!(walk.heads.len(), starts, "{format:?}");
-        assert!(compared <= starts, "{format:?}: {compared} compared");
+        let (mut walk, _) = started(&c);
+        while walk.heads.len() == 1 {
+            let mut row = vec![0.0f32; vocab.n_vocab()];
+            let id = walk.heads[0].fixed().expect("the text before the names");
+            row[id as usize] = 1.0;
+            walk.choose(&row).expect("the walk goes on");
+            COMPARED.with(|n| n.set(0));
+            walk.settle();
+        }
+        assert_eq!(walk.heads.len(), 120, "{format:?}");
+        let compared = COMPARED.with(Cell::get);
+        assert!(compared <= 120, "{format:?}: {compared} compared");
     }
 }

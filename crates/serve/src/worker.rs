@@ -1065,33 +1065,12 @@ pub(crate) fn serve(mut slot: Slot, sh: Arc<Shared>) {
 fn call_alone(slot: &mut Slot, a: &mut Active, need: Need) -> Result<(), CallError> {
     slot.select(a.slot)?;
     match need {
-        Need::Step(t) => step_alone(slot, a, t),
+        Need::Step(t) => a.job.step(slot, t),
         Need::Advance(t) => slot.advance(t, a.job.kept_mut()).map(|d| a.job.advanced(d)),
         Need::Sampled(t) => a.job.advance_sampled(slot, t),
         Need::Fill => unreachable!("a round of fills alone makes no decode call"),
         Need::Done => unreachable!("a finished request left the running ones"),
     }
-}
-
-/// `a`'s step of `t` on its slot alone: on an engine of one slot, a request
-/// that feeds the answer back unless it stops ([`Gen::step_ahead`]) lets the
-/// engine launch the answer's step before the answer is read back
-/// ([`Slot::next_ahead`]); any other a plain step. Slots that take the engine
-/// in turns step plainly: a turn may end between two steps.
-fn step_alone(slot: &mut Slot, a: &mut Active, t: u32) -> Result<(), CallError> {
-    let g = match a.job.step_ahead() {
-        Some(ahead) => slot.next_ahead(t, ahead && slot.slots() == 1)?,
-        None if a.job.deferred_logits_step(slot.supports_deferred_logits()) => {
-            let g = slot.next(t, None)?;
-            if a.job.needs_logits_for(g) {
-                slot.last_logits(a.job.logits_slice_mut())?;
-            }
-            g
-        }
-        None => slot.next(t, a.job.logits_out())?,
-    };
-    a.job.stepped(g);
-    Ok(())
 }
 
 /// The sink a request's generation writes to: its channel.
@@ -1176,7 +1155,8 @@ pub(crate) fn req_tag(name: &ReqName) -> String {
 /// The finish line, the one stderr line a request's end prints: its prompt
 /// and generated phases, its stop cause, where its context stands, and, for
 /// a request that followed a program (a forced or watched tool call, a JSON
-/// reply), the arm it took, and, where the output-language filter's answer carries
+/// reply), the arm it took and how many of a watched call's picks the program
+/// overruled the model at ([`crate::genloop::Jump::overruled`]), and, where the output-language filter's answer carries
 /// a broken sequence, `output_lang cut <n>` ([`Timings::script_cut`]).
 fn finish_line(name: &ReqName, t: &Timings, cause: &str) -> String {
     let arm = match &t.jump {
@@ -1184,12 +1164,16 @@ fn finish_line(name: &ReqName, t: &Timings, cause: &str) -> String {
         Some(_) => "; constrained step",
         None => "",
     };
+    let over = match t.jump.and_then(|j| j.overruled) {
+        None | Some(0) => String::new(),
+        Some(n) => format!(", {n} overruled"),
+    };
     let cut = match t.script_cut {
         0 => String::new(),
         n => format!("; output_lang cut {n}"),
     };
     format!(
-        "bloomery-serve: request {}: prompt {}; generated {}; stop {cause}; ctx {}/{}{arm}{cut}",
+        "bloomery-serve: request {}: prompt {}; generated {}; stop {cause}; ctx {}/{}{arm}{over}{cut}",
         req_tag(name),
         phase(t.prompt_n, t.prompt_ms, Some(t.cache_n)),
         phase(t.predicted_n, t.predicted_ms, None),
@@ -3246,6 +3230,34 @@ mod tests {
         }
     }
 
+    /// A watched call whose program let in another id than the model's likeliest says how often on its
+    /// finish line; one it did not, and a program that does not count them, print the arm alone.
+    #[test]
+    fn the_finish_line_counts_the_overruled_picks() {
+        let name = ReqName {
+            id: 10,
+            route: "/v1/chat/completions".to_owned(),
+            choice: 0,
+            choices: 1,
+        };
+        let line = |overruled| {
+            let jump = Some(crate::genloop::Jump {
+                arm: true,
+                overruled,
+                ..Default::default()
+            });
+            let t = Timings {
+                n_ctx: 64,
+                jump,
+                ..Timings::default()
+            };
+            finish_line(&name, &t, "eos")
+        };
+        assert!(line(None).ends_with("; ctx 0/64; constrained jump"));
+        assert_eq!(line(Some(0)), line(None));
+        assert_eq!(line(Some(3)), format!("{}, 3 overruled", line(None)));
+    }
+
     /// The line of a sequence that ended inside the think span names the request, its slot, the
     /// ids it generated and the characters of reasoning the span held.
     #[test]
@@ -3824,12 +3836,13 @@ mod tests {
         }
     }
 
-    /// `step_alone` defers the logits readback when `ignore_eos` is greedy and
-    /// the engine supports deferred logits: non-EOS steps pass `None` to
-    /// `Engine::next`, and only an EOS argmax triggers `Engine::last_logits`.
-    /// Mutant: dropping the `deferred_logits_step` arm in `step_alone`.
+    /// A step alone ([`Gen::step`]) defers the logits readback when
+    /// `ignore_eos` is greedy and the engine supports deferred logits: non-EOS
+    /// steps pass `None` to `Engine::next`, and only an EOS argmax triggers
+    /// `Engine::last_logits`.
+    /// Mutant: dropping the `deferred_logits_step` arm in `Gen::step`.
     #[test]
-    fn step_alone_defers_logits_until_eos_argmax() {
+    fn a_step_alone_defers_logits_until_eos_argmax() {
         use crate::engine::SamplingParams;
         use crate::genloop::{Gen, GenParams, Need};
         use crate::media::Held;
@@ -3917,6 +3930,7 @@ mod tests {
             think_split: None,
             logprobs: None,
             constraint: None,
+            unheld: None,
             logit_bias: Vec::new(),
             script: None,
         };
@@ -3943,9 +3957,9 @@ mod tests {
         };
         loop {
             match active.job.pump(&mut |_| Ok(()), &mut |_| {}).expect("pump") {
-                Need::Step(t) => super::step_alone(&mut slot, &mut active, t).expect("step"),
+                Need::Step(t) => active.job.step(&mut slot, t).expect("step"),
                 Need::Done => break,
-                _ => panic!("unexpected need in deferred step_alone test"),
+                _ => panic!("unexpected need in a deferred step's test"),
             }
         }
         let outcome = active.job.finish(&mut |_| Ok(())).expect("finish");

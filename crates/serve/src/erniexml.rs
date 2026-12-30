@@ -38,16 +38,14 @@
 //! where that token wrote it ([`SpecialTags`]): spelled in ordinary tokens it
 //! is text, content outside a block and no close inside one.
 
-use std::sync::Arc;
-
 use crate::callstream::{self, Reading, find_from, held, read_value};
 use crate::constrain::{
-    Arg, Call, CallMode, Ends, Fun, Order, Part, Refusal, call, object_parameters,
+    Arg, Call, CallMode, Ends, Fun, Order, Part, Refusal, Undeclared, call, grouped,
 };
 use crate::dsml::{Scanned, ToolCall};
 use crate::engine::Tokenizer;
 use crate::ernie::{CALL_CLOSE, CALL_OPEN};
-use crate::glmxml::{ArgTypes, argument_parts};
+use crate::glmxml::{ArgTypes, argument_parts, undeclared_parts};
 use crate::qwenxml::Begun;
 use crate::reasoning::{Marked, SpecialTags, partial_suffix};
 
@@ -602,7 +600,8 @@ impl CallRead {
 /// inverse of [`ErnieScan`]. The block's opening, then an `invoke` a call —
 /// `<invoke name="NAME">` and a `<parameter name="KEY">` block per parameter
 /// in key order, as the protocol's renderer writes every call the model sees,
-/// each optional one left out or written in its place — each value written
+/// each optional one left out or written in its place (watched, in any order,
+/// [`Fun::parameters`]) — each value written
 /// as the schema reads it (raw text for a string, ended by the first
 /// `</parameter>` and holding no block close; JSON for the rest), then
 /// `</invoke>` and the line feed after it. Forced, one call and the block's
@@ -619,38 +618,44 @@ pub(crate) fn call_parts(funs: &[Fun<'_>], mode: CallMode) -> Result<Call, Refus
         parts.push(Part::Text(PARAM_CLOSE.to_owned()));
         Ok(parts)
     };
+    // An argument the tool does not name: its name up to the quote that ends
+    // it, and its value, which the scan reads as the JSON it parses as or as text.
+    let other = |u: Undeclared<'_>| -> Result<Vec<Part>, Refusal> {
+        let mut parts = vec![
+            Part::Text(format!("<parameter {NAME_ATTR}")),
+            u.name(Ends {
+                close: "\"",
+                never: &["<"],
+            }),
+            Part::Text("\">".to_owned()),
+        ];
+        parts.extend(undeclared_parts(
+            &u,
+            Ends {
+                close: PARAM_CLOSE,
+                never: &[CALL_CLOSE],
+            },
+        )?);
+        parts.push(Part::Text(PARAM_CLOSE.to_owned()));
+        Ok(parts)
+    };
     let name = |name: &str| format!("{name}\">");
     // One call after its function's name: its parameters, `</invoke>` and the line feed the
     // protocol writes after it, which is all that stands between two calls.
-    let one = |f: &Fun<'_>| {
-        let mut parts = object_parameters(&f.args, Order::Sorted, &block)?;
-        parts.push(Part::Text(format!("{INVOKE_CLOSE}\n")));
-        Ok(parts)
-    };
+    let end = format!("{INVOKE_CLOSE}\n");
+    let one = |f: &Fun<'_>| f.parameters(Order::Sorted, "", &end, &block, &other);
     let invoke = format!("{INVOKE} {NAME_ATTR}");
     // The first call follows the block's opening and the line feed after it.
     let first = format!("\n{invoke}");
     let close = Part::Text(CALL_CLOSE.to_owned());
     let body = match mode {
-        CallMode::Forced => call(funs, &first, name, |f| {
+        CallMode::Forced => call(mode, funs, &first, name, |f| {
             let mut parts = one(f)?;
             parts.push(close.clone());
             Ok(parts)
         })?,
-        CallMode::Watched => {
-            // The block's end after a call: the model closes it or opens
-            // another invoke, which ends the same way. Held once: it holds
-            // every function, and every function's alternative repeats it.
-            let again: Arc<[Part]> = Arc::from([Part::Rep {
-                close: vec![close],
-                more: call(funs, &invoke, name, one)?,
-            }]);
-            call(funs, &first, name, |f| {
-                let mut parts = one(f)?;
-                parts.push(Part::Run(Arc::clone(&again)));
-                Ok(parts)
-            })?
-        }
+        // After a call the model closes the block or opens another invoke.
+        CallMode::Watched => grouped(funs, [&first, &invoke, CALL_CLOSE], name, one)?,
     };
     Ok(Call::opened(CALL_OPEN, mode, body))
 }

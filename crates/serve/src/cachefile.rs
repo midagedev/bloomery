@@ -372,7 +372,8 @@ fn place(entry: &Option<usize>, chunk: &Option<u64>) -> String {
 /// order mark, soft hyphen, tag characters) and the line and paragraph separators (Zl, Zp), as inclusive ranges
 /// (Unicode 16.0). They print as nothing or reorder what is around them, so a name that holds one reads as
 /// another name on a terminal. The cache name rule refuses them in a name (`slotfile`); this list is for the
-/// text of an error, which shows what a file holds whether or not a name rule would let it through.
+/// text of an error or a log line, which shows what a file or a request holds whether or not a name rule would let
+/// it through.
 const UNSEEN: [(u32, u32); 21] = [
     (0x00AD, 0x00AD),
     (0x0600, 0x0605),
@@ -403,9 +404,9 @@ fn shown_raw(c: char) -> bool {
     !c.is_control() && !UNSEEN.iter().any(|&(a, b)| (a..=b).contains(&u))
 }
 
-/// `s` with each control, format and separator character written as an escape, so no error text a file's bytes
-/// reach moves a cursor, recolours a terminal or reorders what is shown (U+202E).
-fn plain(s: &str) -> String {
+/// `s` with each control, format and separator character written as an escape, so no text a file's bytes or a
+/// client's reach moves a cursor, recolours a terminal, ends a line (U+2028) or reorders what is shown (U+202E).
+pub(crate) fn plain(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if shown_raw(c) {

@@ -28,7 +28,7 @@ use runtime::width::{Mode as WidthMode, Seed};
 use runtime::{Target as _, Want, Widths, Window};
 use serve::{Drafted, EngineProps, Sampler};
 
-use super::hybrid_draft::{BlockDraft, BlockName, SeatDraft};
+use super::hybrid_draft::{BlockDraft, BlockName, SeatDraft, draw_stepped};
 use super::served::Spark;
 
 /// The DSpark draft `D` of the seat's one sequence, a window of `M` rows ([module doc](self)).
@@ -161,12 +161,8 @@ where
                 .block
                 .pass_sampled(s, last, history, sampler, best, out);
         }
-        let mut row = vec![0.0; s.model().n_vocab()?];
-        SeatDraft::step_row(self, s, last, &mut row)?;
-        if let Some(i) = row.iter().position(|v| v.is_nan()) {
-            return Err(format!("the step's logit {i} is NaN").into());
-        }
-        out.push(sampler.sample(&row, history));
+        let argmax = SeatDraft::step(self, s, last)?;
+        out.push(draw_stepped(s, argmax, history, sampler)?);
         Ok(Drafted::default())
     }
 

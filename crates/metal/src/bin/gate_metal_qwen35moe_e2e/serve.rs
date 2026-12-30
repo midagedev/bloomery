@@ -10,7 +10,10 @@
 //!   that continues the cache from the mark (a cut to a checkpoint, which
 //!   rejoins the draft with the checkpoint's hidden row, so the draft still
 //!   proposes) and one that starts over after a reset
-//!   all pick the plain run's ids. SKIPs as `v_mtp` does.
+//!   all pick the plain run's ids. A request that steps some ids between two
+//!   stretches of passes, each step's logits row read as inside a tool call,
+//!   picks them too, and its draft proposes and keeps after those steps what it
+//!   does after greedy ones. SKIPs as `v_mtp` does.
 //! - `v_mtp_point`: the hidden row a checkpoint keeps beside it is the plain
 //!   steps' row of the position before it: bit for bit when the prompt call ran
 //!   by steps, nearer to it than to either neighbouring position's when it ran in
@@ -56,6 +59,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,6 +93,9 @@ const MARK: usize = 24;
 /// row, taking the argmax as the draw: the step the server runs for a request
 /// that samples.
 const DRAWN: usize = 3;
+
+/// The ids of a request that [`serve_held`] steps, a tool call's between free text on both sides.
+const HELD: Range<usize> = 12..28;
 
 /// A fresh request's counts, and how many ids its last pass kept past the answer's kth pick (the walk's `past`).
 type Fresh = (Counts, usize);
@@ -125,6 +132,40 @@ fn serve_request_n<E: Engine + ?Sized>(
 ) -> Result<(Vec<u32>, Counts), String> {
     let w = walk_request(e, ids, marks, drawn, n, Tail::Served, what)?;
     Ok((w.ids, w.counts))
+}
+
+/// One request through `e` from position 0, told as one that takes passes, whose ids of [`HELD`] are steps, each
+/// reading its logits row when `rows` says, and the others passes: the ids, and the draft's counts behind the steps.
+fn serve_held<E: Engine + ?Sized>(
+    e: &mut E,
+    ids: &[u32],
+    rows: bool,
+    what: &str,
+) -> Result<(Vec<u32>, Counts), String> {
+    let says = |err: serve::EngineError| format!("{what}: {err}");
+    let mut logits = vec![0.0f32; e.tokenizer().n_vocab()];
+    e.will_reply(Some(GEN - 1));
+    let mut got = vec![e.prefill_next(ids, &[], &[], None).map_err(says)?];
+    let mut counts = Counts {
+        proposed: 0,
+        accepted: 0,
+    };
+    while got.len() < GEN {
+        let last = *got.last().expect("the first id is in hand");
+        if HELD.contains(&got.len()) {
+            let next = e.next(last, rows.then_some(&mut logits[..]));
+            got.push(next.map_err(says)?);
+            continue;
+        }
+        let behind = got.len() >= HELD.end;
+        let d = e.advance(last, &mut got).map_err(says)?;
+        if behind {
+            counts.proposed += d.proposed;
+            counts.accepted += d.accepted;
+        }
+    }
+    got.truncate(GEN);
+    Ok((got, counts))
 }
 
 /// How a request's last ids are taken.
@@ -386,15 +427,48 @@ pub fn v_mtp_serve(
         if again.proposed == 0 {
             return Err(format!("{what}: the draft proposed nothing"));
         }
+        // Steps between two stretches of passes, their rows read and not: the draft's store is walked over
+        // either, so what it proposes behind them is the same.
+        let mut behind = Vec::new();
+        for rows in [false, true] {
+            e.reset().map_err(|err| format!("a reset: {err}"))?;
+            let of = if rows {
+                "read their rows"
+            } else {
+                "are greedy"
+            };
+            let what = format!("a request whose ids {HELD:?} {of}, prefill by {how}");
+            let (ids, counts) = serve_held(&mut e, &prompt, rows, &what)?;
+            same(&ids, plain_ids, &what)?;
+            if let Some(why) = e.draft_off() {
+                return Err(format!("{what}: the draft is off: {why}"));
+            }
+            if counts.proposed == 0 {
+                return Err(format!("{what}: the draft proposed nothing behind them"));
+            }
+            behind.push(counts);
+        }
+        let [greedy, held] = behind[..] else {
+            return Err("two requests ran".to_owned());
+        };
+        if greedy != held {
+            return Err(format!(
+                "prefill by {how}: behind the steps of the ids {HELD:?} the draft did {held:?} where each \
+                 read its row and {greedy:?} where none did"
+            ));
+        }
         lines.push(format!(
-            "prefill by {how}: fresh {}/{}, after the cut {}/{}, after the reset {}/{} \
-             (kept/proposed)",
+            "prefill by {how}: fresh {}/{}, after the cut {}/{}, after the reset {}/{}, behind {} steps that \
+             read their rows {}/{} (kept/proposed)",
             fresh.accepted,
             fresh.proposed,
             cut.accepted,
             cut.proposed,
             again.accepted,
-            again.proposed
+            again.proposed,
+            HELD.len(),
+            held.accepted,
+            held.proposed
         ));
     }
     Ok(Verdict::Noted(format!(

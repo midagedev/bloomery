@@ -38,8 +38,6 @@
 //! streams its calls ([`ChatParser::streaming_calls`]) differs in one thing:
 //! DSML that stops being a call after its name went out is an error, not content.
 
-use std::sync::Arc;
-
 use jinja::{ChatTemplate, TemplateError};
 use serde_json::{Map, Value, json};
 
@@ -47,8 +45,8 @@ use crate::callstream::{
     self, Advance, Args, CallPiece, Progress, Reading, Streamer, find_from, held, read_value,
 };
 use crate::constrain::{
-    Arg, Call, CallMode, Ends, Fun, Order, Part, Refusal, Style, any_start, call, is_text,
-    object_parameters, value,
+    Arg, Call, CallMode, Ends, Fun, Leaf, Order, Part, Refusal, Style, Undeclared, any_start, call,
+    grouped, is_text, leaves, spaced_value, value,
 };
 use crate::engine::Tokenizer;
 use crate::ergocall::{self, ErgoCallError, ErgoScan};
@@ -1482,25 +1480,15 @@ pub(crate) fn call_parts(
     let open = format!("\n{}", t.invoke_open);
     let close = t.calls_close.to_owned();
     let parts = match mode {
-        CallMode::Forced => call(funs, &open, str::to_owned, |f| {
+        CallMode::Forced => call(mode, funs, &open, str::to_owned, |f| {
             let mut parts = body(t, f)?;
             parts.push(Part::Text(close.clone()));
             Ok(parts)
         })?,
-        CallMode::Watched => {
-            // The block's end after an invoke: the model closes it or opens
-            // another invoke, which ends the same way. Held once: it holds
-            // every function, and every function's alternative repeats it.
-            let again: Arc<[Part]> = Arc::from([Part::Rep {
-                close: vec![Part::Text(close)],
-                more: call(funs, t.invoke_open, str::to_owned, |f| body(t, f))?,
-            }]);
-            call(funs, &open, str::to_owned, |f| {
-                let mut parts = body(t, f)?;
-                parts.push(Part::Run(Arc::clone(&again)));
-                Ok(parts)
-            })?
-        }
+        // After an invoke the model closes the block or opens another.
+        CallMode::Watched => grouped(funs, [&open, t.invoke_open, &close], str::to_owned, |f| {
+            body(t, f)
+        })?,
     };
     Ok(Call::opened(t.calls_open, mode, parts))
 }
@@ -1510,43 +1498,95 @@ pub(crate) fn call_parts(
 /// schema's order, then the optional ones, each of which may be left out
 /// (`string="true"` around a text value, `string="false"` around any other)
 /// — the template's own empty line for a call that writes no parameter at
-/// all, and the invoke's close with the line feed after it.
+/// all, and the invoke's close with the line feed after it. The attribute says
+/// which of the two a value is, so a widened value that may be either is written
+/// as either.
 fn body(t: &'static Tags, f: &Fun<'_>) -> Result<Vec<Part>, Refusal> {
-    let block = |a: &Arg<'_>| -> Result<Vec<Part>, Refusal> {
-        let mut parts = vec![Part::Text(format!(
-            "{}{}\" string=\"{}\">",
-            t.param_open,
-            a.key,
-            is_text(&a.schema)
-        ))];
-        // The scan cuts the invoke at its close before it reads a value.
-        let ends = Ends {
-            close: t.param_close,
-            never: std::slice::from_ref(&t.invoke_close),
-        };
-        parts.extend(value(&a.schema, Style::Raw(ends), &a.path)?);
+    // The scan cuts the invoke at its close before it reads a value.
+    let ends = Ends {
+        close: t.param_close,
+        never: std::slice::from_ref(&t.invoke_close),
+    };
+    let (raw, json) = (Style::Raw(ends), Style::JsonInMarkup(ends));
+    // What stands after a parameter's name up to its `string` attribute, and,
+    // after `lead`, that attribute (whether the value is text), the value and
+    // the parameter's close.
+    let attribute = "\" string=\"";
+    let valued = |lead: &str, text: bool, value: Vec<Part>| {
+        let mut parts = vec![Part::Text(format!("{lead}{text}\">"))];
+        parts.extend(value);
         parts.push(Part::Text(format!("{}\n", t.param_close)));
+        parts
+    };
+    // A widened value after its name, each way it may be written.
+    let either = |a: &Arg<'_>| -> Result<Vec<Part>, Refusal> {
+        let mut all = Vec::new();
+        leaves(&a.schema, a.path.clone(), a.fit, &mut all);
+        let mut ways = Vec::new();
+        for leaf in all.iter().filter(|leaf| leaf.is_text() || leaf.is_any()) {
+            ways.push(valued("", true, leaf.parts(raw, a.fit)?));
+        }
+        if !all.iter().all(Leaf::is_text_alone) {
+            ways.push(valued("", false, value(&a.schema, json, &a.path, a.fit)?));
+        }
+        Ok(if ways.len() == 1 {
+            ways.remove(0)
+        } else {
+            vec![Part::Any(ways)]
+        })
+    };
+    let block = |a: &Arg<'_>| -> Result<Vec<Part>, Refusal> {
+        let lead = format!("{}{}{attribute}", t.param_open, a.key);
+        if !a.fit.widens() {
+            let value = value(&a.schema, raw, &a.path, a.fit)?;
+            return Ok(valued(&lead, is_text(&a.schema), value));
+        }
+        let mut parts = vec![Part::Text(lead)];
+        parts.extend(either(a)?);
         Ok(parts)
     };
-    let optional: Vec<&Arg<'_>> = f.args.iter().filter(|a| !a.required).collect();
+    // A parameter the tool does not name: its name up to the quote that ends it,
+    // and its value.
+    let other = |u: Undeclared<'_>| -> Result<Vec<Part>, Refusal> {
+        let any = |style| match style {
+            Style::Raw(_) => Part::Free { max: None, style },
+            _ => spaced_value(style),
+        };
+        let mut parts = vec![
+            Part::Text(t.param_open.to_owned()),
+            u.name(Ends {
+                close: "\"",
+                never: &["<"],
+            }),
+            Part::Text(attribute.to_owned()),
+        ];
+        parts.extend(if u.is_any() {
+            vec![Part::Any(vec![
+                valued("", true, vec![any(raw)]),
+                valued("", false, vec![any(json)]),
+            ])]
+        } else {
+            either(&u.value)?
+        });
+        Ok(parts)
+    };
+    let close = format!("{}\n", t.invoke_close);
+    // The template's own empty line for a call of no parameters.
+    let empty = "\n";
     let mut parts = vec![Part::Text("\">\n".to_owned())];
-    if !optional.is_empty() && !f.args.iter().any(|a| a.required) {
-        // No parameter is required: whichever are written come in order, and
-        // the template's own empty line where none is.
-        parts.push(any_start(
-            &optional,
-            &block,
-            "",
-            vec![Part::Text("\n".to_owned())],
-        )?);
-    } else {
-        parts.extend(object_parameters(&f.args, Order::Schema, &block)?);
+    if !f.fit.widens() && f.args.iter().all(|a| !a.required) {
         if f.args.is_empty() {
-            // The template's own empty line for a call of no parameters.
-            parts.push(Part::Text("\n".to_owned()));
+            parts.push(Part::Text(empty.to_owned()));
+        } else {
+            // Whichever parameters are written come in order.
+            let optional: Vec<&Arg<'_>> = f.args.iter().collect();
+            let none = vec![Part::Text(empty.to_owned())];
+            parts.push(any_start(&optional, &block, "", none)?);
         }
+        parts.push(Part::Text(close));
+        return Ok(parts);
     }
-    parts.push(Part::Text(format!("{}\n", t.invoke_close)));
+    parts.extend(f.parameters(Order::Schema, empty, &close, &block, &other)?);
     Ok(parts)
 }
 

@@ -260,6 +260,13 @@ impl JsonStr {
         n < CHARS_CAP && usize::from(n) + esc_need(self.esc(to)) <= room
     }
 
+    /// Whether a body of `chars` characters at `state` keeps within `room`
+    /// characters (`usize::MAX` for no limit), those its open escape still needs
+    /// counted.
+    pub(crate) fn room_for(&self, state: usize, chars: usize, room: usize) -> bool {
+        room == usize::MAX || chars + esc_need(self.esc(state)) <= room
+    }
+
     fn esc(&self, state: usize) -> u8 {
         u8::try_from(state / self.tags()).expect("a state's escape place is below ESCS")
     }

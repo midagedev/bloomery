@@ -442,8 +442,8 @@ fn hw_hermes_malformed_call_is_an_api_error() {
 /// On a drafting engine `tool_choice` auto arms its watch and keeps the
 /// engine's passes: the reply drafts, its pick reading the free text inside
 /// each pass for the call opener, and the call is held to its schema, an
-/// integer where the script writes a string. With no watch (a tool the
-/// subset cannot compile) the same script reads back as the model wrote it.
+/// integer where the script writes a string. With no watch (a tool listed
+/// twice) the same script reads back as the model wrote it.
 /// Mutant: a drafting engine arms no auto watch, and `days` is the string.
 #[test]
 #[ignore = "gate: just gate-serve"]
@@ -469,7 +469,11 @@ fn hw_a_drafting_engine_keeps_its_passes_and_the_auto_watch() {
             serde_json::from_str(call["arguments"].as_str().expect("text")).expect("JSON");
         args
     };
-    let watched = call_of(&common::tool_body(tools(), false));
+    // The script goes on by its own count of tokens: a schema that takes no
+    // other name is what ends the call once the mask has moved it off.
+    let mut closed = tools();
+    closed[0]["function"]["parameters"]["additionalProperties"] = json!(false);
+    let watched = call_of(&common::tool_body(closed, false));
     assert_eq!(watched["location"], "Seoul", "{watched}");
     assert!(watched["days"].is_i64(), "{watched}");
     let free = call_of(&common::unwatched(common::tool_body(tools(), false)));
@@ -565,7 +569,7 @@ fn hw_an_auto_watch_keeps_ignore_eos_and_the_think_budget() {
 
 /// An auto watch keeps the free-text sampling default: a request with tools
 /// and no `temperature` reports 0.8, as the same request with no watch (a
-/// tool the subset cannot compile) does, while a forced call, which starts
+/// tool listed twice) does, while a forced call, which starts
 /// its program at once, defaults to 0 (greedy). A `temperature` given wins on
 /// every one.
 /// Mutant: every constraint defaults to 0, and the watched requests report 0.
@@ -606,8 +610,8 @@ fn hw_an_auto_watch_keeps_the_free_text_temperature() {
 }
 
 /// Under `tool_choice` auto (given or not) a tool whose schema is invalid is a
-/// 400 naming the field, as a forced choice answers it; a valid one the
-/// structured-output subset cannot compile is served, the reply the model's.
+/// 400 naming the field, as a forced choice answers it; a valid one outside
+/// the structured-output subset is served, its text the model's.
 #[test]
 #[ignore = "gate: just gate-serve"]
 fn hw_an_invalid_tool_schema_is_a_400_under_auto_and_an_unservable_one_is_served() {
@@ -640,7 +644,7 @@ fn hw_an_invalid_tool_schema_is_a_400_under_auto_and_an_unservable_one_is_served
         );
     }
     // A required name no keyword supplies is valid while `additionalProperties`
-    // is absent (JSON Schema's default allows any property): served unwatched.
+    // is absent (JSON Schema's default allows any property).
     for parameters in [
         json!({"type": "object", "properties": {"tags": {"type": "array"}}}),
         json!({"type": "object", "required": ["x"]}),
@@ -658,9 +662,9 @@ fn hw_an_invalid_tool_schema_is_a_400_under_auto_and_an_unservable_one_is_served
 
 /// An invalid tool schema is a 400 under `tool_choice` auto whatever else the
 /// request holds: beside a keyword the subset does not serve on its own node
-/// (a text completion's request), and in a tool after one the subset cannot
-/// compile. Mutant: the compiler's order decides, and the request is served
-/// unwatched with a 200.
+/// (a text completion's request), and in a tool after one listed twice.
+/// Mutant: the compiler's order decides, and the request is served unwatched
+/// with a 200.
 #[test]
 #[ignore = "gate: just gate-serve"]
 fn hw_an_invalid_tool_schema_is_a_400_beside_an_unservable_one() {
@@ -682,7 +686,7 @@ fn hw_an_invalid_tool_schema_is_a_400_beside_an_unservable_one() {
         "{}",
         r.body
     );
-    // The tool the subset cannot compile first, then the invalid one.
+    // The tool no call can be told by first, then the invalid one.
     let mut b = common::unwatched(common::tool_body(tools(), false));
     b["tools"]
         .as_array_mut()

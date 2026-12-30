@@ -50,14 +50,13 @@
 //! decision is independent of how the text and special-token offsets were cut into pieces.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use serde_json::Value;
 
 use crate::callstream::{Args, Reading, find_from, held, read_value, string};
 use crate::constrain::{
-    Arg, Call, CallMode, Ends, Fun, Order, Part, Refusal, Style, call, is_text, object_parameters,
-    value,
+    Arg, Call, CallMode, Ends, Fun, Leaf, Order, Part, Refusal, Style, Takes, Undeclared, call,
+    grouped, leaves, other_arguments, value,
 };
 use crate::dsml::{Scanned, ToolCall};
 use crate::engine::Tokenizer;
@@ -111,6 +110,14 @@ macro_rules! hy_markers {
             newline: false,
             value_line: false,
             call_line: CallLine::None,
+            not_in_key: &[
+                concat!("</tool_calls", $suffix, ">"),
+                concat!("<tool_call", $suffix, ">"),
+                concat!("</tool_call", $suffix, ">"),
+                concat!("<arg_key", $suffix, ">"),
+                concat!("<arg_value", $suffix, ">"),
+                concat!("</arg_value", $suffix, ">"),
+            ],
         }
     };
 }
@@ -143,6 +150,8 @@ struct Markers {
     value_line: bool,
     /// The line feed the template writes beside a call.
     call_line: CallLine,
+    /// The tags beside its close that an argument's name spells none of.
+    not_in_key: &'static [&'static str],
 }
 
 static GLM: Markers = Markers {
@@ -157,6 +166,13 @@ static GLM: Markers = Markers {
     newline: false,
     value_line: false,
     call_line: CallLine::None,
+    not_in_key: &[
+        "<tool_call>",
+        "</tool_call>",
+        "<arg_key>",
+        "<arg_value>",
+        "</arg_value>",
+    ],
 };
 
 static GLM_LINES: Markers = Markers {
@@ -178,6 +194,12 @@ static SOLAR: Markers = Markers {
     newline: true,
     value_line: false,
     call_line: CallLine::After,
+    not_in_key: &[
+        "<|tool_call:start|>",
+        "<|tool_call:end|>",
+        "<|tool_arg:start|>",
+        "<|tool_arg:end|>",
+    ],
 };
 
 static HY4: Markers = hy_markers!(":6124c78e");
@@ -413,10 +435,15 @@ enum Kind {
 /// - Anything else (a schema that names no type, an argument or a function the
 ///   tools do not declare): the JSON the text parses as, else the raw text.
 ///
+/// An argument its tool does not name is of the first kind where the tool's
+/// `additionalProperties` admits a string, and else of the third.
+///
 /// Only an argument of the first kind is known before its value is whole.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ArgTypes {
     kinds: HashMap<String, HashMap<String, Kind>>,
+    /// The functions whose arguments beside the named ones admit a string.
+    others: HashMap<String, Kind>,
 }
 
 impl ArgTypes {
@@ -473,6 +500,14 @@ impl ArgTypes {
                 args.insert(key.clone(), kind);
             }
         }
+        if let Some(other) = other_arguments(root) {
+            let text = reads
+                .text(other, root)
+                .map_err(|why| ParamUnread::of_others(index, name, why))?;
+            if let Some(text) = text {
+                self.others.insert(name.to_owned(), Kind::Text(text));
+            }
+        }
         Ok(())
     }
 
@@ -482,7 +517,8 @@ impl ArgTypes {
     }
 
     fn kind(&self, name: &str, key: &str) -> Option<&Kind> {
-        self.kinds.get(name)?.get(key)
+        let args = self.kinds.get(name)?;
+        args.get(key).or_else(|| self.others.get(name))
     }
 
     /// What `so_far`, the text of the argument `key` of `name` from its first
@@ -530,48 +566,51 @@ fn kind_of(schema: &Value, text: Option<RawText>) -> Option<Kind> {
 /// every markup that writes a string raw. A union whose branches are strings
 /// and null is written as one of them unquoted: the branch alone where its own
 /// text can be `null` or the union admits none, else the branch or `null`. Any
-/// other union with a string in it is refused by name ([`value`]).
+/// other union with a string in it is refused by name ([`value`]), or, widened,
+/// any text, which reads back as the string it is. A widened argument of
+/// another type is JSON whatever is left of its schema, as it is read.
 pub(crate) fn argument_parts(a: &Arg<'_>, ends: Ends) -> Result<Vec<Part>, Refusal> {
-    let mut leaves = Vec::new();
-    branches(&a.schema, a.path.clone(), &mut leaves);
-    let raw = |(schema, path): &(&Value, String)| value(schema, Style::Raw(ends), path);
-    let (texts, others): (Vec<_>, Vec<_>) = leaves.into_iter().partition(|(s, _)| is_text(s));
-    let nulls = others
-        .iter()
-        .all(|(s, _)| s.get("type").and_then(Value::as_str) == Some(NULL));
+    if a.fit.widens() && matches!(a.takes, Takes::Boolean | Takes::Json) {
+        return value(&a.schema, Style::JsonInMarkup(ends), &a.path, a.fit);
+    }
+    let mut all = Vec::new();
+    leaves(&a.schema, a.path.clone(), a.fit, &mut all);
+    let style = Style::Raw(ends);
+    let (texts, others): (Vec<_>, Vec<_>) = all.into_iter().partition(Leaf::is_text);
+    let nulls = others.iter().all(Leaf::is_null);
     match &texts[..] {
-        [text] if nulls && (others.is_empty() || writes_null(text.0)) => raw(text),
-        [text] if nulls && !is_free(text.0) => Ok(vec![Part::Any(vec![
-            raw(text)?,
+        [text] if nulls && (others.is_empty() || writes_null(text)) => text.parts(style, a.fit),
+        [text] if nulls && !is_free(text) => Ok(vec![Part::Any(vec![
+            text.parts(style, a.fit)?,
             vec![Part::Text(NULL.to_owned())],
         ])]),
-        _ => value(&a.schema, Style::Raw(ends), &a.path),
+        _ => value(&a.schema, style, &a.path, a.fit),
     }
 }
 
-/// The schemas a value of `schema` may be of, each with its path: itself, or
-/// what the branches of its `anyOf` give. The compiler has read the schema as
-/// JSON before a markup writes it (`constrain::request`), so an `anyOf` stands
-/// alone in its schema.
-fn branches<'v>(schema: &'v Value, path: String, out: &mut Vec<(&'v Value, String)>) {
-    match schema.get("anyOf").and_then(Value::as_array) {
-        Some(alts) => {
-            for (i, alt) in alts.iter().enumerate() {
-                branches(alt, format!("{path}.anyOf[{i}]"), out);
-            }
-        }
-        None => out.push((schema, path)),
+/// The value of an argument the tool does not name, between the tags of a markup
+/// that writes a string raw: any text, or a value of the schema the tool gives
+/// such arguments.
+pub(crate) fn undeclared_parts(u: &Undeclared<'_>, ends: Ends) -> Result<Vec<Part>, Refusal> {
+    if u.is_any() {
+        return Ok(vec![Part::Free {
+            max: None,
+            style: Style::Raw(ends),
+        }]);
     }
+    argument_parts(&u.value, ends)
 }
 
 /// Whether the text schema `s` is a free string's: no literals name its values.
-fn is_free(s: &Value) -> bool {
-    s.get("enum").is_none() && s.get("const").is_none()
+fn is_free(s: &Leaf<'_>) -> bool {
+    s.ty.is_some() || s.node.get("enum").is_none() && s.node.get("const").is_none()
 }
 
 /// Whether a text of the text schema `s` may be `null`.
-fn writes_null(s: &Value) -> bool {
-    if is_free(s) {
+fn writes_null(s: &Leaf<'_>) -> bool {
+    let free = is_free(s);
+    let s = s.node;
+    if free {
         return s
             .get("maxLength")
             .and_then(Value::as_u64)
@@ -1076,7 +1115,8 @@ impl CallRead {
 /// The call `spelling` spells, as the parts structured output forces: the
 /// inverse of [`KvScan`]. The name, then the parameters as the object rule
 /// writes them: the required ones, in the schema's order, then the optional
-/// ones, each of which may be left out.
+/// ones, each of which may be left out; watched, in any order
+/// ([`Fun::parameters`]).
 pub(crate) fn call_parts(
     spelling: KvSpelling,
     funs: &[Fun<'_>],
@@ -1099,38 +1139,47 @@ pub(crate) fn call_parts(
         parts.push(Part::Text(format!("{}{}", m.value_close, m.line())));
         Ok(parts)
     };
-    let name = |name: &str| format!("{name}{}", m.line());
-    let one = |f: &Fun<'_>| {
-        let mut parts = object_parameters(&f.args, Order::Schema, &block)?;
-        parts.push(Part::Text(m.call_close.to_owned()));
+    // An argument the tool does not name: its name up to the tag that ends it,
+    // and its value, which the scan reads as the JSON it parses as or as text.
+    let other = |u: Undeclared<'_>| -> Result<Vec<Part>, Refusal> {
+        let mut parts = vec![
+            Part::Text(m.key_open.to_owned()),
+            u.name(Ends {
+                close: m.key_close,
+                never: m.not_in_key,
+            }),
+            Part::Text(m.to_value()),
+        ];
+        parts.extend(undeclared_parts(
+            &u,
+            Ends {
+                close: m.value_close,
+                never: std::slice::from_ref(&m.call_close),
+            },
+        )?);
+        parts.push(Part::Text(format!("{}{}", m.value_close, m.line())));
         Ok(parts)
     };
+    let name = |name: &str| format!("{name}{}", m.line());
+    let one = |f: &Fun<'_>| f.parameters(Order::Schema, "", m.call_close, &block, &other);
     if !m.grouped() {
-        return Ok(Call::opened(m.call_open, mode, call(funs, "", name, one)?));
+        return Ok(Call::opened(
+            m.call_open,
+            mode,
+            call(mode, funs, "", name, one)?,
+        ));
     }
     // The call stands in its group: forced, one call and the group's close; watched, the group
     // holds one call after another, each held to its schema, until the model closes it (the
     // template writes a conversation's calls in one group).
     let close = Part::Text(m.group_close.to_owned());
     let body = match mode {
-        CallMode::Forced => call(funs, m.call_open, name, |f| {
+        CallMode::Forced => call(mode, funs, m.call_open, name, |f| {
             let mut parts = one(f)?;
             parts.push(close.clone());
             Ok(parts)
         })?,
-        CallMode::Watched => {
-            // Held once: it holds every function, and every function's
-            // alternative repeats it.
-            let again: Arc<[Part]> = Arc::from([Part::Rep {
-                close: vec![close],
-                more: call(funs, m.call_open, name, one)?,
-            }]);
-            call(funs, m.call_open, name, |f| {
-                let mut parts = one(f)?;
-                parts.push(Part::Run(Arc::clone(&again)));
-                Ok(parts)
-            })?
-        }
+        CallMode::Watched => grouped(funs, [m.call_open, m.call_open, m.group_close], name, one)?,
     };
     Ok(Call::opened(m.opener(), mode, body))
 }
@@ -1257,7 +1306,9 @@ mod tests {
     /// An argument's schema says whether its text is a string, in every markup
     /// that writes a string raw, streamed and whole: where it admits a string
     /// the text is kept byte for byte, whatever else it admits, and `null` alone
-    /// is the null of a schema that admits one. `None` is the raw text. Mutants:
+    /// is the null of a schema that admits one. So does the schema a tool gives the
+    /// arguments it does not name. `None` is the raw text. Mutants: the arguments
+    /// a tool does not name read as ones no schema describes, here and in Qwen's scan;
     /// `RawText::json` without its `NULL` arm reads `null` as text under a
     /// nullable string; `kind_of` giving no kind for a schema with an `anyOf`
     /// reads `12345` as a number under a union; `ToolNames::argument` reading by
@@ -1314,13 +1365,19 @@ mod tests {
         ));
         let mut wrong = Vec::new();
         for (schema, string, cases) in &rows {
-            let tools = tools(schema);
+            let named = tools(schema);
+            let mut unnamed = named.clone();
+            let parameters = &mut unnamed[0]["function"]["parameters"];
+            parameters["properties"] = json!({});
+            parameters["additionalProperties"] = schema.clone();
             for &(raw, json) in cases {
                 let value = json.map_or_else(|| Value::from(raw).to_string(), str::to_owned);
                 let want = format!("{{\"v\":{value}}}");
-                let mut read = calls(&tools, raw);
+                let mut read = calls(&named, raw);
+                read.extend(calls(&unnamed, raw));
                 if *string {
-                    read.extend(qwen_calls(&tools, raw));
+                    read.extend(qwen_calls(&named, raw));
+                    read.extend(qwen_calls(&unnamed, raw));
                 }
                 for (markup, scan, text) in read {
                     let (whole, streamed) = arguments(&scan, &text);
