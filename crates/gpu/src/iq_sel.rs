@@ -442,6 +442,15 @@ impl RawSb for Iq1M {
     }
 }
 
+/// The words holding the first and the last of the four bytes at `byte`: one
+/// word twice when `byte` is a word start. A window that ends its block must
+/// not name the word after it, which for a stack's last block lies past the
+/// stream (`gemm`'s `win` has the same rule).
+#[inline(always)]
+fn window4(byte: usize) -> (usize, usize) {
+    (byte >> 2, (byte + 3) >> 2)
+}
+
 /// IQ3_XXS's raw super-block ([`RawSb`]).
 pub(crate) struct Iq3Xxs;
 
@@ -468,13 +477,13 @@ impl RawSb for Iq3Xxs {
             (q8_0_code(v0, v1, sh), q8_0_code(v1, v2, sh))
         };
         let aa = x + 66 + 4 * ib;
-        let aw = aa >> 2;
+        let (a0, a1) = window4(aa);
         // SAFETY: bytes aa .. aa + 4 (the sub-block's aux word) lie inside
-        // the stream, so the two words of their window do.
+        // the stream, so the words holding the first and the last of them do.
         let ax = unsafe {
             q8_0_code(
-                *w.get_unchecked(aw),
-                *w.get_unchecked(aw + 1),
+                *w.get_unchecked(a0),
+                *w.get_unchecked(a1),
                 8 * (aa & 3) as u32,
             )
         };
@@ -1922,7 +1931,7 @@ impl QuantSelKernels {
 
 #[cfg(test)]
 mod tests {
-    use super::{IQ4_NL_BLOCK_BYTES, spread2};
+    use super::{IQ4_NL_BLOCK_BYTES, Iq3Xxs, RawSb, spread2, window4};
     use gguf::quant::half_to_f32;
 
     /// Words of a byte stream as the card holds it: little-endian words,
@@ -1936,6 +1945,23 @@ mod tests {
                 u32::from_le_bytes(w)
             })
             .collect()
+    }
+
+    /// The aux windows of a stack's last IQ3_XXS block stay inside the stream, at both
+    /// word phases a block can start at.
+    #[test]
+    fn iq3_xxs_aux_windows_stay_inside_the_stream() {
+        for blocks in 1..=4usize {
+            let words = (blocks * Iq3Xxs::BB).div_ceil(4);
+            let x = (blocks - 1) * Iq3Xxs::BB;
+            for ib in 0..8 {
+                let (lo, hi) = window4(x + 66 + 4 * ib);
+                assert!(
+                    lo <= hi && hi < words,
+                    "{blocks} blocks, sub-block {ib}: word {hi} of {words}"
+                );
+            }
+        }
     }
 
     /// The host twin's block decode at both parities: for seeded blocks, the
