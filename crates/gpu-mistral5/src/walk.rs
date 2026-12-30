@@ -66,21 +66,22 @@ pub fn kept_of(rows: &[u32], best: &[u32], room: usize, ends: &[u32]) -> (usize,
     (earned, take)
 }
 
-/// [`kept_of`] of a request that samples: row `r`'s id is `pick(r)`, asked in row order and never past
-/// the first id that is not the next draft, the last id wanted or an end id, so each id is one draw
-/// from its own row, as its steps would draw it. The ids.
+/// [`kept_of`] of a request that samples: row `r`'s id is `pick(r)`'s, asked in row order and never past
+/// the first id that is not the next draft, the last id wanted, an end id or one the pick ends the
+/// window with (its answer's second part), so each id is one draw from its own row, as its steps would
+/// draw it. The ids.
 fn kept_by<E>(
     rows: &[u32],
     room: usize,
     ends: &[u32],
-    mut pick: impl FnMut(usize) -> Result<u32, E>,
+    mut pick: impl FnMut(usize) -> Result<(u32, bool), E>,
 ) -> Result<Vec<u32>, E> {
     let mut ids = Vec::with_capacity(rows.len());
     loop {
         let r = ids.len();
-        let id = pick(r)?;
+        let (id, last) = pick(r)?;
         ids.push(id);
-        if ids.len() >= room || ends.contains(&id) || rows.get(r + 1) != Some(&id) {
+        if last || ids.len() >= room || ends.contains(&id) || rows.get(r + 1) != Some(&id) {
             return Ok(ids);
         }
     }
@@ -230,14 +231,17 @@ impl MtpWalk {
 
     /// [`MtpWalk::window`] whose ids are `pick(model, (m, r), argmax)` at row `r` of the pass of `m`
     /// rows that just ran (a step's one, or a verify's before its take-back, whose logits the model
-    /// still holds), asked in row order up to the first that is not the next draft; `None` keeps the
-    /// argmaxes. A pick that draws from its row leaves the distribution its steps leave.
+    /// still holds), asked in row order up to the first that is not the next draft or that the pick
+    /// says ends the window (its answer's second part); `None` keeps the argmaxes. A pick that draws
+    /// from its row leaves the distribution its steps leave.
     pub fn window_by<E: From<GpuError>>(
         &mut self,
         model: &mut GpuModel<Body>,
         last: u32,
         (k, room): (usize, usize),
-        mut pick: Option<impl FnMut(&mut GpuModel<Body>, (usize, usize), u32) -> Result<u32, E>>,
+        mut pick: Option<
+            impl FnMut(&mut GpuModel<Body>, (usize, usize), u32) -> Result<(u32, bool), E>,
+        >,
     ) -> Result<Vec<u32>, E> {
         let kk = k.min(room);
         if kk == 0 {
@@ -270,7 +274,7 @@ impl MtpWalk {
             let mut next = model.step(&[last])?;
             self.spent[1] += t1.elapsed();
             if let Some(pick) = pick.as_mut() {
-                next = pick(model, (1, 0), next)?;
+                (next, _) = pick(model, (1, 0), next)?;
             }
             self.kept[1] += 1;
             self.windows += 1;
@@ -384,7 +388,7 @@ mod tests {
             let ids = kept_by(&[10, 11, 12], room, ends, |r| {
                 assert_eq!(r, asked, "rows are asked in order, each once");
                 asked += 1;
-                Ok::<u32, ()>(draws[r])
+                Ok::<_, ()>((draws[r], false))
             });
             (ids.expect("the draws refuse nothing"), asked)
         };
@@ -401,12 +405,19 @@ mod tests {
             (vec![11], 1),
             "none past an end id"
         );
-        let refused = kept_by(
-            &[10, 11],
-            9,
-            &[],
-            |r| if r == 0 { Ok(11) } else { Err("nan") },
+        let mut asked = 0;
+        let ended = kept_by(&[10, 11, 12], 9, &[], |r| {
+            asked += 1;
+            Ok::<_, ()>(([11, 12, 13][r], r == 0))
+        });
+        assert_eq!(
+            (ended, asked),
+            (Ok(vec![11]), 1),
+            "none past an id the pick ends the window with, though the draft held the next"
         );
+        let refused = kept_by(&[10, 11], 9, &[], |r| {
+            if r == 0 { Ok((11, false)) } else { Err("nan") }
+        });
         assert_eq!(refused, Err("nan"), "a refused draw ends the window");
     }
 
@@ -432,7 +443,7 @@ mod tests {
             let last = ids[ids.len() - 1];
             let rows = [last, turn(&mut guess) % 7, turn(&mut guess) % 7];
             let took = kept_by(&rows, 9, &[], |r| {
-                Ok::<u32, ()>(drawn(rows[r], turn(&mut g)))
+                Ok::<_, ()>((drawn(rows[r], turn(&mut g)), false))
             })
             .expect("the draws refuse nothing");
             kept[took.len() - 1] += 1;

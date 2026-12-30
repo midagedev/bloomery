@@ -1214,9 +1214,9 @@ fn hw_inkling2_malformed_call_is_an_api_error() {
 /// `content` is the block as the model wrote it (header and end tag with it), the reasoning before
 /// it kept, the finish `stop` and no call, streamed and not, on both templates; after a first call
 /// the call is kept, the block is `content` and the finish is `tool_calls`. The request is the
-/// default one with tools (watched) and the same with a tool outside the schema subset (unwatched),
-/// since a watch writes a call's program and must not decide this. Mutant: a scan that refuses the
-/// block answers a 500 (an error event that ends a stream) naming the call.
+/// default one with tools (watched) and the same with a tool listed twice (unwatched), since a
+/// watch writes a call's program and must not decide this. Mutant: a scan that refuses the block
+/// answers a 500 (an error event that ends a stream) naming the call.
 #[test]
 #[ignore = "gate: just gate-serve"]
 fn hw_inkling2_a_block_that_names_no_function_is_an_answer() {

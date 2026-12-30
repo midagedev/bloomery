@@ -52,9 +52,20 @@
 //! and once the program is spent the vocabulary's stop ids are the only ones
 //! left. The request's `logit_bias` is added before the mask, so it reorders
 //! allowed ids and lets in no other; a fixed id takes no bias. The row is
-//! read only where the pick needs it: a token the program
+//! read only where the pick needs it, and only as far. A token the program
 //! fixes (a forced id, the only child of a choice's node) asks the engine for
-//! none unless the request wants probabilities. A pick the program cannot make ends the request with a
+//! none. A greedy request whose row's argmax the program allows takes it with
+//! no logit read. A pass's row it does not settle comes as its best
+//! [`HELD_BEST`] logits, and the pick is made among those the program allows,
+//! where they decide it ([`Walk::choose_listed`]): the id is the whole masked
+//! row's in every case, and where the list cannot tell, the pass reads that same
+//! row whole, for that one id, before it goes on
+//! ([`SamplerDraw::reads_whole`]). A step's sampled pick asks the best of the row
+//! it read first in the same way. Whole rows stay for a request that wants
+//! probabilities, one whose `logit_bias` or script filter changes its rows, one
+//! whose decisions are read as evidence, and one whose sampler reads the whole
+//! row outside a program too ([`best_read`]). A pick the program cannot make
+//! ends the request with a
 //! named error ([`GenError::Constrained`]). A pass draws one id a kept row, so
 //! the program moves through the kept ids alone and nothing is taken back. A
 //! forced call's program held while the model reasons steps until the
@@ -64,24 +75,38 @@
 //! A watch (a `tool_choice: auto` request's program) waits in free text for
 //! the model's own call opener. Its pick reads the free text it takes itself
 //! ([`FreeText`]): the think span's close while its program is held, then the
-//! opener. So it passes where any request that reads its rows passes, its
-//! reasoning and its free text included: within one pass the ids up to the
-//! opener's are free picks, and every id after it is the program's pick from
-//! its verified row. A free pick is the unwatched request's (its draw, or the
-//! argmax), and a greedy watch that changes no row reads no row on a step
-//! until its call opens. Where the opener's id also wrote text past the
-//! opener that the program does not start with, the refusal is returned once
-//! that id is taken, after its stop words: a stop word that matches the
-//! opener ends the request as a stop word does.
+//! opener. A free pick is the unwatched request's (its draw, or the argmax),
+//! and while the walk waits, in its reasoning and its free text, the request
+//! takes the unwatched request's calls and reads: the same passes, each row
+//! read to the best logits its own draw reads or, for a greedy watch that
+//! changes no row, not at all ([`Pick::takes_argmax`]); the same steps, their
+//! rows unread, read once the argmax is known to move or launched ahead where
+//! that request's are ([`Gen::step`]). From the opener to the call's close the
+//! request reads its rows as any program's does, and a pass runs through the
+//! opener, the call and its close: a row whose best leaves the program's pick
+//! open is read whole, wherever the pass began. The model spells the text the
+//! program fixes there ([`Walk::choose_fixed`]), so a call takes the passes or the
+//! steps its ids take with nothing held, and none of its text is fed apart. A
+//! step launched ahead of the opener was the opener's own: the call after it takes
+//! that step and reads its row, and inside the call no step is launched ahead,
+//! since the program may refuse the argmax it would feed. On an engine that
+//! drafts greedy requests alone the greedy watch passes its free text
+//! ([`Engine::drafts_watched`]) and steps its calls. Such a pass reads no row, so
+//! it ends with the opener's id ([`Pick::ends_pass`]): what it ran past that id
+//! is taken back as a rejected proposal is, and the next id is the program's,
+//! from the next step. Where the opener's id also wrote text past the opener
+//! that the program does not start with, the refusal is returned once that id is
+//! taken, after its stop words: a stop word that matches the opener ends the
+//! request as a stop word does.
 //!
-//! That is the step arm. The jump arm (on by default, [`Slot::schema_jump`])
-//! feeds the ids the program fixes in the calls that read the decisions'
-//! rows. The run that opens the answer, the lead, rides the prompt's call
-//! ([`Gen::take_lead`]), so the step that closes the prompt's call reads the
-//! first decision's row. Each run after a
-//! decision is fed as one call ([`Need::Fill`]): the id just taken and the
-//! run, the call's last id stepped with it ([`Engine::next_after`]), so its
-//! row is the next decision's; a run the bounds cut (the request's budget,
+//! That is the step arm, and a watch's only one. The jump arm (on by default,
+//! [`Slot::schema_jump`]) feeds the ids any other program fixes in the calls
+//! that read the decisions' rows. The run that opens the answer, the lead, rides
+//! the prompt's call ([`Gen::take_lead`]), so the step that closes the prompt's
+//! call reads the first decision's row. Each run after a decision is fed as one
+//! call ([`Need::Fill`]): the id just taken and the run, the call's last id
+//! stepped with it ([`Engine::next_after`]), so its row is the next decision's; a
+//! run the bounds cut (the request's budget,
 //! the cache's positions) is fed without its last id, which the loop then
 //! takes as the step arm does. The call is the engine thread's, run like a
 //! prompt's call (cut on the quantum's grid, a call a round beside other busy
@@ -96,7 +121,9 @@
 //! fixed ids in its history before each draw, so each takes the step arm.
 //! A run shorter than [`MIN_FILL`] ids is taken as the step arm takes it: a
 //! call of one id is no cheaper than the step it replaces. On a drafting
-//! engine either arm's picks ride its passes where it would step.
+//! engine either arm's picks ride its passes where it would step. A watched
+//! call's runs are a few ids each: feeding one takes a prompt call and a step,
+//! which cost more than the steps or the passes that write it.
 //!
 //! A request runs as a [`Gen`], one engine call at a time, so the engine
 //! thread can make one call of several slots' steps: each running request's
@@ -123,9 +150,9 @@ use crate::api::logprobs::{Ask, Collector, RowError};
 use crate::api::relock;
 use crate::constrain::{Constraint, Draw, StepError, Walk};
 use crate::engine::{
-    CacheNote, Decoder, Drafted, Engine, EngineError, Landed, Pending, RefusedGrowth, RoomAsk,
-    Sampler, SamplerDraw, SamplerFactory, SamplerRefused, SamplingParams, SaveInFlight, Saved,
-    SharedPrefix, SlotDraw, SlotPass, SlotRow, StateError, Tokenizer,
+    CacheNote, Decoder, Drafted, Engine, EngineError, HELD_BEST, Landed, Pending, RefusedGrowth,
+    RoomAsk, Sampler, SamplerDraw, SamplerFactory, SamplerRefused, SamplingParams, SaveInFlight,
+    Saved, SharedPrefix, SlotDraw, SlotPass, SlotRow, StateError, Tokenizer,
 };
 use crate::media::{Held, MediaFeed, MediaSpan, common_prefix, keep_whole_spans};
 use crate::promptcache::{
@@ -199,6 +226,11 @@ pub(crate) struct GenParams {
     /// allows: the largest logit when it decodes greedily, else its sampler's
     /// draw from the row with every other id masked out.
     pub constraint: Option<Constraint>,
+    /// How far a `tool_choice: auto` request's calls fall short of being held to
+    /// its tools' schemas, and why ([`crate::constrain::Asked`]): the request's
+    /// own stderr line says it. `None` where they are held, and where the chat
+    /// format has no call to watch for.
+    pub unheld: Option<String>,
     /// OpenAI's `logit_bias`: each id's addition to its logit before every
     /// pick, by id, none zero; empty changes nothing.
     pub logit_bias: Vec<(u32, f32)>,
@@ -286,6 +318,9 @@ pub(crate) struct Jump {
     /// The ids picked among a choice's options, and inside free strings.
     pub decisions: usize,
     pub free_steps: usize,
+    /// A watched call's [`Picks::overruled`](program::Picks::overruled), `None` of any other
+    /// program.
+    pub overruled: Option<usize>,
     /// The engine's [`Engine::next`], [`Engine::prefill`] and
     /// [`Engine::next_after`] calls.
     pub next_calls: usize,
@@ -350,7 +385,7 @@ impl Timings {
             v["think_chars"] = json!(self.think_chars);
         }
         if let Some(j) = &self.jump {
-            v["constrained"] = json!({
+            let mut c = json!({
                 "arm": if j.arm { "jump" } else { "step" },
                 "spans": j.spans,
                 "span_ids": j.span_ids,
@@ -362,6 +397,10 @@ impl Timings {
                 "lead": j.lead,
                 "tail": j.tail,
             });
+            if let Some(n) = j.overruled {
+                c["overruled"] = json!(n);
+            }
+            v["constrained"] = c;
         }
         v
     }
@@ -706,6 +745,25 @@ struct Pick {
     /// The rows answered since the pick was last lent to a pass
     /// ([`Gen::lend_out`]): the place among the pass's rows a refusal names.
     answered: usize,
+    /// Whether the pass the pick is lent to can read no row for a program's pick:
+    /// a watch's free text on an engine that drafts greedy requests alone, whose
+    /// pass ends with the call opener ([`Pick::ends_pass`]).
+    partial: bool,
+    /// Whether the pass the pick is lent to was asked for each row's best alone:
+    /// a program's id its best does not decide is then drawn from no row but one
+    /// handed as whole ([`Row::Whole`]).
+    cut: bool,
+    /// Whether the best of the row being answered left a program's pick open
+    /// ([`Pick::held_best`]): the row, handed whole, is not asked for its best again.
+    open: bool,
+    /// Whether a program's pick may come from its row's argmax or its best list:
+    /// a sampler the best of a row can decide ([`best_read`]), no `logit_bias`
+    /// or script filter that changes the row, and no decision read as evidence.
+    lists: bool,
+    /// The logits of a row.
+    n_vocab: usize,
+    /// The best of a whole row ([`Pick::held_unmasked`]), kept for its capacity.
+    best: Vec<sampler::Candidate>,
     /// The program's refusal of a pick, with its row's place among its
     /// pass's (`answered` then) and what it refuses. A step's, or a pass's at
     /// its first row, the next [`Gen::pump`] returns before it takes the
@@ -716,6 +774,37 @@ struct Pick {
     /// stop words read, and the refusal follows it ([`Gen::answer`] holds a
     /// step's).
     refused: Option<(usize, StepError, Refuses)>,
+}
+
+/// Where the row [`Pick::answer`] reads comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Row {
+    /// A step, which read every logit of it, or none where the pick needs none;
+    /// the engine's argmax beside it.
+    Step(u32),
+    /// A pass, as the engine hands it: whole, or cut to its best where the pass
+    /// was asked for those alone.
+    Pass,
+    /// A pass that read this row whole ([`SamplerDraw::sample_whole`]).
+    Whole,
+}
+
+impl Row {
+    /// The row's argmax where the engine named it.
+    fn named(self) -> Option<u32> {
+        match self {
+            Row::Step(g) => Some(g),
+            Row::Pass | Row::Whole => None,
+        }
+    }
+
+    /// The argmax of `row`, this one. A pass's comes with none named: its
+    /// stand-in takes the engine's rule, `-0` tied with `+0` by id and a NaN
+    /// never.
+    fn argmax(self, row: &[f32]) -> u32 {
+        let read = || sampler::argmax((0..=u32::MAX).zip(row.iter().copied())).0;
+        self.named().unwrap_or_else(read)
+    }
 }
 
 /// What a [`Pick`]'s refusal refuses.
@@ -761,14 +850,12 @@ impl Pick {
     /// The id taken from `row` for the next generated token: `forced` when
     /// the think budget forces its close, else [`Pick::choose`]'s; the row is
     /// read for the probabilities first and the id's value held for its text.
-    /// `g` is the engine's argmax of the row where the engine gave it (a
-    /// step's), `None` for a pass's verified row.
-    fn answer(&mut self, row: &[f32], history: &[u32], forced: Option<u32>, g: Option<u32>) -> u32 {
+    fn answer(&mut self, row: &[f32], history: &[u32], forced: Option<u32>, of: Row) -> u32 {
         if let Some(c) = self.probs.as_mut() {
             c.read(row);
         }
-        let free = self.free.is_some() && self.refused.is_none() && self.in_free_text();
-        let id = forced.unwrap_or_else(|| self.choose(row, history, g));
+        let free = self.watches();
+        let id = forced.unwrap_or_else(|| self.choose(row, history, of));
         if let Some(c) = self.probs.as_mut() {
             c.pick(id, row);
         }
@@ -776,20 +863,23 @@ impl Pick {
             s.observe(id);
         }
         self.answered += 1;
-        if free && let Err(e) = self.read(id) {
-            self.refused = Some((self.answered, e, Refuses::Text));
+        if free {
+            self.heard(id);
         }
         id
     }
 
     /// Direct draw from compact best `(id, logit)` pairs when this request has
-    /// no logprobs, constraints, script filter, bias, or pending refusal and
-    /// its sampler supports [`SamplerDraw::sample_best`].
+    /// no logprobs, script filter, bias or pending refusal, and its next id is a
+    /// program's that the pairs decide ([`Pick::held_best`]) or no program's, of
+    /// a sampler that supports [`SamplerDraw::sample_best`].
     fn answer_best(&mut self, best: &[(u32, f32)], history: &[u32]) -> Option<u32> {
+        if self.follows() {
+            return self.held_best(best, history);
+        }
+        let free = self.watches();
         if self.probs.is_some()
-            || self.walk.is_some()
-            || self.held.is_some()
-            || self.free.is_some()
+            || (!free && (self.walk.is_some() || self.held.is_some()))
             || self.script.is_some()
             || !self.bias.is_empty()
             || self.refused.is_some()
@@ -799,7 +889,133 @@ impl Pick {
         }
         let id = self.sampler.as_mut()?.sample_best(best, history)?;
         self.answered += 1;
+        if free {
+            self.heard(id);
+        }
         Some(id)
+    }
+
+    /// Whether the next id is a watch's free text and its row's argmax: a
+    /// greedy request that changes no row and asks for no probabilities, its
+    /// row unread as the unwatched request's is.
+    fn takes_argmax(&mut self) -> bool {
+        self.greedy
+            && self.bias.is_empty()
+            && self.probs.is_none()
+            && self.script.is_none()
+            && self.watches()
+    }
+
+    /// The free id `argmax` a pass took unread ([`Pick::takes_argmax`]).
+    fn took(&mut self, argmax: u32) {
+        self.answered += 1;
+        self.heard(argmax);
+    }
+
+    /// Whether the next id is `argmax`, its row's, with no logit read, and then
+    /// taken: free text ([`Pick::takes_argmax`]), or the pick of a program that
+    /// allows it ([`Walk::choose_top`]) for a greedy request, and for any where the
+    /// program fixes the text, whose pick is no draw ([`Walk::fixes`]).
+    fn take_argmax(&mut self, argmax: u32) -> bool {
+        if self.takes_argmax() {
+            self.took(argmax);
+            return true;
+        }
+        if !self.picks_from_best() {
+            return false;
+        }
+        let walk = self.walk.as_mut().expect("a program that picks");
+        if !self.greedy && !walk.fixes() {
+            return false;
+        }
+        let Some(picked) = walk.choose_top(argmax) else {
+            return false;
+        };
+        if let Err(e) = picked {
+            self.refused = Some((self.answered, e, Refuses::Row));
+        }
+        self.answered += 1;
+        true
+    }
+
+    /// Whether the next id is a program's: neither free text nor a held
+    /// program's reasoning.
+    fn follows(&mut self) -> bool {
+        self.walk.as_mut().is_some_and(|w| !w.in_free_text())
+    }
+
+    /// Whether the next id is a program's that a pass may pick from its row's
+    /// argmax or best alone.
+    fn picks_from_best(&mut self) -> bool {
+        self.lists
+            && self.probs.is_none()
+            && self.refused.is_none()
+            && !self.partial
+            && self.follows()
+    }
+
+    /// The program's pick from `best`, a pass's row's best `(id, logit)` pairs,
+    /// `None` where they do not decide it: the pass then reads the row whole
+    /// ([`Pick::reads_whole`]).
+    fn held_best(&mut self, best: &[(u32, f32)], history: &[u32]) -> Option<u32> {
+        if !self.picks_from_best() {
+            return None;
+        }
+        let Some(picked) = self.held_listed(best, self.n_vocab, history) else {
+            self.open = true;
+            return None;
+        };
+        let id = picked.unwrap_or_else(|e| {
+            self.refused = Some((self.answered, e, Refuses::Row));
+            best.first().map_or(0, |&(id, _)| id)
+        });
+        self.answered += 1;
+        Some(id)
+    }
+
+    /// [`Walk::choose_listed`] of `best`, the best of a row of `n`, by the
+    /// request's draw.
+    fn held_listed(
+        &mut self,
+        best: &[(u32, f32)],
+        n: usize,
+        history: &[u32],
+    ) -> Option<Result<u32, StepError>> {
+        let walk = self.walk.as_mut()?;
+        let mut draw = match self.sampler.as_mut() {
+            Some(sampler) => Draw::Sampled {
+                sampler,
+                history,
+                masked: &mut self.masked,
+            },
+            None => Draw::Greedy,
+        };
+        walk.choose_listed(best, n, &mut draw)
+    }
+
+    /// Whether the pass must hand the next id's row whole: a program's id that
+    /// the best the pass was asked for did not decide.
+    fn reads_whole(&mut self) -> bool {
+        self.cut && !self.partial && self.refused.is_none() && self.follows()
+    }
+
+    /// Whether the pass the pick is lent to ends with the id just taken: it reads
+    /// no row, and the next id is the program's, or refused.
+    fn ends_pass(&mut self) -> bool {
+        self.partial && self.free.is_some() && !self.watches()
+    }
+
+    /// Whether the next id is free text a watch reads ([`Pick::read`]).
+    fn watches(&mut self) -> bool {
+        self.free.is_some() && self.refused.is_none() && self.in_free_text()
+    }
+
+    /// A watch's free id, just taken and counted, read ([`Pick::read`]); its
+    /// refusal is held for the row after it.
+    fn heard(&mut self, id: u32) {
+        if let Err(e) = self.read(id) {
+            self.refused = Some((self.answered, e, Refuses::Text));
+        }
     }
 
     /// Whether the next id is free text: the program held, or a walk that
@@ -846,51 +1062,96 @@ impl Pick {
         Err(walk.stuck("the call opener's id also wrote part of a character after it"))
     }
 
-    /// The request's pick from `row`: its program's pick from the biased copy
-    /// (a sampled one drawing among the ids the program allows), else its
-    /// draw (a sampled one, or one that changes its rows: [`biased`] draws
-    /// from a copy) or the engine's argmax, which a greedy request whose
-    /// change cannot move it takes as `g` where the engine gave it. Past a
-    /// refusal the pick is the argmax, never taken.
-    fn choose(&mut self, row: &[f32], history: &[u32], g: Option<u32>) -> u32 {
-        // A pass's row comes without `g`: its stand-in takes the engine's
-        // rule, `-0` tied with `+0` by id and a NaN never, as `g` would.
-        let argmax = |row: &[f32]| {
-            g.unwrap_or_else(|| sampler::argmax((0..=u32::MAX).zip(row.iter().copied())).0)
+    /// The program's pick from as little of `row`, whole, as decides it: the row's
+    /// argmax where the program allows it, unread at a step, which has it from the
+    /// engine; for a sampled request the row's best, one scan of it in place of a
+    /// masked copy. `None` where they do not decide it.
+    fn held_unmasked(
+        &mut self,
+        row: &[f32],
+        history: &[u32],
+        of: Row,
+    ) -> Option<Result<u32, StepError>> {
+        let walk = self.walk.as_mut()?;
+        // A step reads no row for an id the program fixes: this one may hold another's.
+        if let Some(fixed) = walk.choose_fixed(|| of.argmax(row)) {
+            return Some(fixed);
+        }
+        if !self.lists {
+            return None;
+        }
+        if self.greedy {
+            return walk.choose_top(of.argmax(row));
+        }
+        let mut listed = std::mem::take(&mut self.best);
+        sampler::best_of(row, HELD_BEST, &mut listed);
+        let pairs: Vec<(u32, f32)> = listed.iter().map(|c| (c.id, c.logit)).collect();
+        self.best = listed;
+        self.held_listed(&pairs, row.len(), history)
+    }
+
+    /// The program's pick from `row`, whole: from what of it decides the pick
+    /// ([`Pick::held_unmasked`]), else among the ids the program allows of
+    /// the biased copy, a sampled request drawing with every other id masked.
+    fn held_pick(&mut self, row: &[f32], history: &[u32], of: Row) -> Result<u32, StepError> {
+        if !std::mem::take(&mut self.open)
+            && let Some(picked) = self.held_unmasked(row, history, of)
+        {
+            return picked;
+        }
+        let walk = self.walk.as_mut().expect("a program that picks");
+        let script_active = self.script.as_ref().is_some_and(ScriptGuard::active);
+        let steer = if self.bias.add.is_empty() && !script_active {
+            row
+        } else {
+            self.bias.apply(row, false, &mut self.biased_row);
+            if let Some(s) = self.script.as_mut() {
+                s.apply(&mut self.biased_row);
+            }
+            &self.biased_row
         };
+        // The pick is drawn from the steered row; a choice's evidence is read
+        // from the engine's own `row`, which neither the bias nor the filter changed.
+        match self.sampler.as_mut() {
+            Some(sampler) => walk.choose_by(
+                steer,
+                row,
+                &mut Draw::Sampled {
+                    sampler,
+                    history,
+                    masked: &mut self.masked,
+                },
+            ),
+            None => walk.choose_by(steer, row, &mut Draw::Greedy),
+        }
+    }
+
+    /// The request's pick from `row`: its program's pick ([`Pick::held_pick`]),
+    /// else its draw (a sampled one, or one that changes its rows: [`biased`]
+    /// draws from a copy) or the engine's argmax, which a greedy request whose
+    /// change cannot move it takes as the step gave it. Past a
+    /// refusal the pick is the argmax, never taken. A program's pick asked of
+    /// a pass that reads no row for it is refused by name: the
+    /// pass went on past the id it ends with ([`Pick::ends_pass`]); and so is
+    /// one asked of a row that may be cut to its best, whose missing ids the
+    /// program may allow.
+    fn choose(&mut self, row: &[f32], history: &[u32], of: Row) -> u32 {
         if self.refused.is_some() {
-            return argmax(row);
+            return of.argmax(row);
         }
         if let Some(walk) = self.walk.as_mut()
             && !walk.in_free_text()
         {
-            let script_active = self.script.as_ref().is_some_and(ScriptGuard::active);
-            let steer = if (self.bias.add.is_empty() && !script_active) || walk.fixed_next() {
-                row
+            let picked = if self.partial {
+                Err(walk.stuck("a drafted pass went on past the call opener it ends with"))
+            } else if self.cut && of == Row::Pass {
+                Err(walk.stuck("a drafted pass gave the program's pick no whole row"))
             } else {
-                self.bias.apply(row, false, &mut self.biased_row);
-                if let Some(s) = self.script.as_mut() {
-                    s.apply(&mut self.biased_row);
-                }
-                &self.biased_row
-            };
-            // The pick is drawn from the steered row; a choice's evidence is read
-            // from the engine's own `row`, which neither the bias nor the filter changed.
-            let picked = match self.sampler.as_mut() {
-                Some(sampler) => walk.choose_by(
-                    steer,
-                    row,
-                    &mut Draw::Sampled {
-                        sampler,
-                        history,
-                        masked: &mut self.masked,
-                    },
-                ),
-                None => walk.choose_by(steer, row, &mut Draw::Greedy),
+                self.held_pick(row, history, of)
             };
             return picked.unwrap_or_else(|e| {
                 self.refused = Some((self.answered, e, Refuses::Row));
-                argmax(steer)
+                of.argmax(row)
             });
         }
         // Free text is one path: an unwatched request's, a held program's
@@ -898,7 +1159,8 @@ impl Pick {
         // request keeps its bias out of its sampler ([`Gen::new`]), so its
         // free text draws from the copy made here by [`biased`]'s rule.
         let script_active = self.script.as_ref().is_some_and(ScriptGuard::active);
-        let moves = g
+        let moves = of
+            .named()
             .is_none_or(|g| self.bias.moves(g) || self.script.as_ref().is_some_and(|s| s.moves(g)));
         let program = self.walk.is_some() || self.held.is_some();
         let has_inline_bias = (program || self.script.is_some()) && !self.bias.is_empty();
@@ -915,7 +1177,7 @@ impl Pick {
         match self.sampler.as_mut() {
             Some(draw) if !self.greedy || moves => draw.sample(row, history),
             None if biased => sampling::argmax(row),
-            _ => argmax(row),
+            _ => of.argmax(row),
         }
     }
 }
@@ -941,13 +1203,31 @@ fn special_at(
     Ok(Some((at, text.len())))
 }
 
-/// Whether a request takes its tokens after the first through the engine's
-/// passes when the engine drafts: one that reads no row greedily
-/// ([`Engine::advance`]), and one that reads its rows ([`Pick::reads_rows`])
-/// on an engine that drafts sampled requests ([`Engine::advance_sampled`]),
-/// each kept id its pick from its verified row.
-fn takes_passes(reads_rows: bool, engine: &dyn Engine) -> bool {
-    !reads_rows || engine.drafts_sampled()
+/// Which of a request's tokens after the first the engine's passes take when
+/// the engine drafts ([`passes_of`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Passes {
+    /// None: it steps.
+    Never,
+    /// A greedy watch's free text, on an engine that drafts greedy requests
+    /// alone ([`Engine::drafts_watched`]): its calls step.
+    FreeText,
+    /// Every one: a request that reads no row greedily ([`Engine::advance`]),
+    /// and one that reads its rows ([`Pick::reads_rows`]) on an engine that
+    /// drafts sampled requests ([`Engine::advance_sampled`]), each kept id
+    /// its pick from its verified row.
+    Always,
+}
+
+/// The passes of a request whose `pick` has taken no id yet.
+fn passes_of(pick: &mut Pick, engine: &dyn Engine) -> Passes {
+    if !pick.reads_rows() || engine.drafts_sampled() {
+        Passes::Always
+    } else if pick.takes_argmax() && engine.drafts_watched() {
+        Passes::FreeText
+    } else {
+        Passes::Never
+    }
 }
 
 /// Why `p`'s request, which reads its rows, takes a drafting engine's steps
@@ -3103,8 +3383,8 @@ impl Slot {
     /// [`Engine::next_ahead`] that books what the engine fed: `last` unless
     /// the call before fed it ahead, and the answer when the engine launched
     /// its step. What the slot holds is then what the engine holds, whatever
-    /// the next call is.
-    pub(crate) fn next_ahead(&mut self, last: u32, ahead: bool) -> Result<u32, CallError> {
+    /// the next call is. The answer, and whether its step was launched.
+    pub(crate) fn next_ahead(&mut self, last: u32, ahead: bool) -> Result<(u32, bool), CallError> {
         let held = std::mem::take(&mut self.held);
         let r = self.call(&[self.cur], 1, false, |engine| {
             engine.next_ahead(last, ahead)
@@ -3117,7 +3397,7 @@ impl Slot {
         if a.launched {
             self.held.push(g);
         }
-        Ok(g)
+        Ok((g, a.launched))
     }
 
     /// [`Engine::next_after`] that books what it fed: `ids`, at least one.
@@ -4187,7 +4467,7 @@ impl Think {
 /// when the sink failed midway (the caller's counters still see the work
 /// done). A request that reads no row ([`Pick::reads_rows`]) never asks the
 /// engine for its logits; one that does takes them from its steps' rows or
-/// its passes' verified rows ([`takes_passes`]). `tick` sees the timings
+/// its passes' verified rows ([`passes_of`]). `tick` sees the timings
 /// after every generated token.
 pub(crate) struct Gen {
     n: usize,
@@ -4202,8 +4482,9 @@ pub(crate) struct Gen {
     /// Whether a pass of several slots holds the pick, from its row's making
     /// ([`Gen::pass_row`]) to the round's count ([`Gen::advanced`]).
     lending: bool,
-    /// The most of a row's best logits the pick reads in a pass
-    /// ([`Engine::advance_sampled`]'s `best`, [`best_read`]).
+    /// The most of a row's best logits the request's own draw reads
+    /// ([`best_read`]), which a pass asks for where its first id is that
+    /// draw's ([`Gen::pass_best`]).
     best: Option<usize>,
     stops: Vec<u32>,
     /// The engine's logits row, or empty on a request that reads none.
@@ -4233,10 +4514,15 @@ pub(crate) struct Gen {
     stop: StopKind,
     stopping_word: String,
     truncated: bool,
-    /// A pass's rows; 1 steps. A request passes when it reads no row, or
-    /// reads its rows ([`Pick::reads_rows`]) on an engine that drafts sampled
-    /// requests.
+    /// A pass's rows; 1 steps.
     rows: usize,
+    /// Whether a pass starts only in a watch's free text
+    /// ([`Passes::FreeText`]).
+    free_only: bool,
+    /// Whether the last step also launched the step of the id it answered
+    /// ([`Slot::next_ahead`]): the engine holds that id, and no call feeds it
+    /// again.
+    fed_ahead: bool,
     /// The engine's declaration ([`Engine::steps_answer_tail`]): a pass starts
     /// only while the request's own budget holds its `rows`.
     tail_steps: bool,
@@ -4264,9 +4550,9 @@ pub(crate) struct Gen {
     /// at the end of a sequence that the model ended ([`Gen::span_open_chars`]); `None` on a
     /// request whose output is not split.
     think_probe: Option<ThinkSplit>,
-    /// Whether the request takes the jump arm: it follows a program, asks for
-    /// no probabilities, has no think budget and no penalty, and the server
-    /// has the arm on.
+    /// Whether the request takes the jump arm: it follows a program that waits
+    /// for no call of the model's own, asks for no probabilities, has no think
+    /// budget and no penalty, and the server has the arm on.
     jump: bool,
     /// The run being fed, `None` between runs.
     span: Option<Span>,
@@ -4286,12 +4572,14 @@ pub(crate) struct Gen {
 /// from ([`Engine::advance_sampled`]'s `best`): its sampler's
 /// ([`SamplingParams::best_read`]) or a greedy request's argmax, plus each
 /// id its `bias` lowers, which can make room among the best for the next.
-/// `None`, the whole row, for a request that asks for probabilities or
-/// follows a program, and for a bias that raises an id, which can come from
-/// anywhere in the row.
+/// `None`, the whole row, for a request that asks for probabilities or whose
+/// program's decisions are read as evidence, and for a bias that raises an id,
+/// which can come from anywhere in the row. It is the draw's in free text; a
+/// program's pick reads [`Gen::pass_best`].
 fn best_read(p: &GenParams, bias: &Bias, greedy: bool) -> Option<usize> {
     let raises = bias.add.iter().any(|&(_, b)| b > 0.0);
-    if p.logprobs.is_some() || p.constraint.is_some() || p.script.is_some() || raises {
+    let evidence = p.constraint.as_ref().is_some_and(Constraint::reads_rows);
+    if p.logprobs.is_some() || evidence || p.script.is_some() || raises {
         return None;
     }
     let k = if greedy { 1 } else { p.sampling.best_read()? };
@@ -4370,7 +4658,7 @@ impl Gen {
                 p.think_split.clone(),
             )
         });
-        let pick = Pick {
+        let mut pick = Pick {
             sampler,
             bias,
             script,
@@ -4382,25 +4670,52 @@ impl Gen {
             biased_row: Vec::new(),
             masked: Vec::new(),
             answered: 0,
+            partial: false,
+            cut: false,
+            open: false,
+            lists: best.is_some() && p.logit_bias.is_empty(),
+            n_vocab: slot.vocab.n_vocab(),
+            best: Vec::new(),
             refused: None,
         };
         // A greedy request that changes no row reads the logits only for the
         // probabilities it asked for, or to pick among the ids its program
         // allows.
         let reads = pick.reads_rows();
-        let holds = pick.held.is_some();
+        // A forced call's program is handed over by the loop's think tracker
+        // ([`Gen::spend`]); a watch's own pick reads its span's close.
+        let holds = pick.held.as_ref().is_some_and(|w| !w.waiting());
         let logits = vec![0.0f32; if reads { slot.vocab.n_vocab() } else { 0 }];
         let engine_rows = slot.engine.advance_rows();
-        let passes = takes_passes(reads, slot.engine.as_ref());
-        let rows = if passes { engine_rows } else { 1 };
-        let draft_off = (engine_rows > 1 && !passes).then(|| plain_why(p, greedy, &pick));
+        let passes = passes_of(&mut pick, slot.engine.as_ref());
+        let steps = passes == Passes::Never;
+        let rows = if steps { 1 } else { engine_rows };
+        let draft_off = (engine_rows > 1 && steps).then(|| plain_why(p, greedy, &pick));
         struct LentPick(Arc<Mutex<Pick>>);
         impl SamplerDraw for LentPick {
             fn sample(&mut self, row: &[f32], history: &[u32]) -> u32 {
-                relock(&self.0).answer(row, history, None, None)
+                relock(&self.0).answer(row, history, None, Row::Pass)
+            }
+            fn sample_whole(&mut self, row: &[f32], history: &[u32]) -> u32 {
+                relock(&self.0).answer(row, history, None, Row::Whole)
+            }
+            fn reads_whole(&mut self) -> bool {
+                relock(&self.0).reads_whole()
             }
             fn sample_best(&mut self, best: &[(u32, f32)], history: &[u32]) -> Option<u32> {
                 relock(&self.0).answer_best(best, history)
+            }
+            fn takes_argmax(&self) -> bool {
+                relock(&self.0).takes_argmax()
+            }
+            fn took(&mut self, argmax: u32) {
+                relock(&self.0).took(argmax);
+            }
+            fn take_argmax(&mut self, argmax: u32) -> bool {
+                relock(&self.0).take_argmax(argmax)
+            }
+            fn ends_pass(&mut self) -> bool {
+                relock(&self.0).ends_pass()
             }
         }
         let lent = Arc::new(Mutex::new(Pick::default()));
@@ -4433,6 +4748,8 @@ impl Gen {
             stopping_word: String::new(),
             truncated: false,
             rows,
+            free_only: passes == Passes::FreeText,
+            fed_ahead: false,
             tail_steps: slot.engine.steps_answer_tail(),
             kept: Vec::with_capacity(rows),
             taken: 0,
@@ -4451,9 +4768,10 @@ impl Gen {
             }),
             // A think budget's forced close would compete with a run for the
             // ids after it, and a penalized draw reads the ids a run feeds
-            // after it, so a request with either steps.
+            // after it, so a request with either steps. So does a watched one,
+            // whose call takes the engine calls it takes with nothing held.
             jump: slot.jump
-                && p.constraint.is_some()
+                && p.constraint.as_ref().is_some_and(|c| !c.waits_for_call())
                 && p.logprobs.is_none()
                 && p.reasoning_budget.is_none()
                 && !p.sampling.reads_history(),
@@ -4493,7 +4811,7 @@ impl Gen {
     pub(crate) fn logits_out(&mut self) -> Option<&mut [f32]> {
         let k = &mut self.pick;
         let script_active = k.script.as_ref().is_some_and(ScriptGuard::active);
-        let unread = k.walk.as_mut().is_some_and(Walk::fixed_next)
+        let unread = k.walk.as_mut().is_some_and(Walk::fixes)
             || (k.in_free_text() && k.greedy && k.bias.is_empty() && !script_active)
             || (k.greedy
                 && k.sampler.is_none()
@@ -4508,19 +4826,23 @@ impl Gen {
     }
 
     /// Whether this request's [`Need::Step`] can skip reading the full logits
-    /// row unless the returned argmax `g` is moved by `bias` or `script`
-    /// ([`Gen::needs_logits_for`]): a greedy request with no logprobs or
-    /// grammar constraint whose `logit_bias` has no positive additions (e.g.
-    /// `ignore_eos`, negative `logit_bias`, or greedy `output_lang`).
-    pub(crate) fn deferred_logits_step(&self, supported: bool) -> bool {
+    /// row unless the returned argmax `g` is moved by `bias` or `script`, or is
+    /// no pick of its program ([`Gen::needs_logits_for`]): a greedy request with
+    /// no logprobs whose next id is its program's ([`Pick::picks_from_best`]), or
+    /// no program's (it follows none, or its watch waits) and whose
+    /// `logit_bias` has no positive additions (e.g. `ignore_eos`, negative
+    /// `logit_bias`, or greedy `output_lang`).
+    fn deferred_logits_step(&mut self, supported: bool) -> bool {
         if !supported {
             return false;
         }
-        let k = &self.pick;
+        let k = &mut self.pick;
+        if k.greedy && k.picks_from_best() {
+            return true;
+        }
         k.greedy
             && k.probs.is_none()
-            && k.walk.is_none()
-            && k.held.is_none()
+            && ((k.walk.is_none() && k.held.is_none()) || k.watches())
             && k.refused.is_none()
             && k.bias.add.iter().all(|&(_, b)| b <= 0.0)
             && (!k.bias.is_empty() || k.script.as_ref().is_some_and(ScriptGuard::active))
@@ -4529,32 +4851,69 @@ impl Gen {
     /// Whether [`Gen::answer`] needs the full logits row to decide the token
     /// for engine argmax `g` when [`Gen::deferred_logits_step`] skipped reading
     /// it up front.
-    pub(crate) fn needs_logits_for(&self, g: u32) -> bool {
+    fn needs_logits_for(&mut self, g: u32) -> bool {
         if self.think.as_ref().is_some_and(Think::forcing) {
             return false;
         }
-        let k = &self.pick;
+        let k = &mut self.pick;
+        if k.follows() {
+            return !k.walk.as_mut().is_some_and(|w| w.settled_by(g));
+        }
         k.bias.moves(g) || k.script.as_ref().is_some_and(|s| s.moves(g))
-    }
-
-    /// Mutable logits buffer for deferred readback after [`Gen::needs_logits_for`].
-    pub(crate) fn logits_slice_mut(&mut self) -> &mut [f32] {
-        &mut self.logits
     }
 
     /// How this request's [`Need::Step`] goes to the engine: `None` as an
     /// [`Engine::next`]; `Some(ahead)` as an [`Engine::next_ahead`] for a
-    /// greedy request that reads no row, changes none, forces no id and
-    /// passes none, so the call that follows is the answer's step unless the
-    /// request stops there; `ahead` while it would feed the answer, the
-    /// budget and the cache holding one id past it.
-    pub(crate) fn step_ahead(&self) -> Option<bool> {
-        let k = &self.pick;
-        if k.reads_rows() || !k.bias.is_empty() || self.think.is_some() || self.rows > 1 {
+    /// greedy request that reads no row (a watch in its free text among
+    /// them), changes none, forces no id and passes none, so the call that
+    /// follows is the answer's step unless the request stops there; `ahead`
+    /// while it would feed the answer, the budget and the cache holding one
+    /// id past it.
+    fn step_ahead(&mut self) -> Option<bool> {
+        let k = &mut self.pick;
+        let unread = !k.reads_rows() || k.takes_argmax();
+        if !unread || !k.bias.is_empty() || self.think.is_some() || self.rows > 1 {
             return None;
         }
         let len = self.generated.len();
         Some(len + 1 < self.budget && self.n + len < self.ctx_max)
+    }
+
+    /// A [`Need::Step`] of `t` on the selected slot, the round's only call of
+    /// it, and its answer taken: the answer's own step launched before the
+    /// answer is read back where the engine serves this one slot
+    /// ([`Gen::step_ahead`]; slots that take the engine in turns step
+    /// plainly, a turn may end between two steps), its row read only once
+    /// the argmax is known to move ([`Gen::deferred_logits_step`]), or a
+    /// plain step. A watch's answer is launched ahead only on an engine that
+    /// reads a step's row after it ran ([`Engine::last_logits`]): where the
+    /// answer is its call opener, that launched step's row is the program's
+    /// first, and this call takes the step, feeding nothing, and reads it.
+    pub(crate) fn step(&mut self, slot: &mut Slot, t: u32) -> Result<(), CallError> {
+        let late = slot.supports_deferred_logits();
+        let fed = std::mem::take(&mut self.fed_ahead);
+        let g = if let Some(ahead) = self.step_ahead() {
+            let ahead = ahead && slot.slots() == 1 && (late || !self.pick.reads_rows());
+            let (g, launched) = slot.next_ahead(t, ahead)?;
+            self.fed_ahead = launched;
+            g
+        } else if fed {
+            let (g, _) = slot.next_ahead(t, false)?;
+            if let Some(row) = self.logits_out() {
+                slot.last_logits(row)?;
+            }
+            g
+        } else if self.deferred_logits_step(late) {
+            let g = slot.next(t, None)?;
+            if self.needs_logits_for(g) {
+                slot.last_logits(&mut self.logits)?;
+            }
+            g
+        } else {
+            slot.next(t, self.logits_out())?
+        };
+        self.stepped(g);
+        Ok(())
     }
 
     /// The id the loop takes for an engine answer `g`: the next forced close id
@@ -4567,7 +4926,7 @@ impl Gen {
         let forced = self.think.as_mut().and_then(Think::next_forced);
         let id = self
             .pick
-            .answer(&self.logits, &self.history, forced, Some(g));
+            .answer(&self.logits, &self.history, forced, Row::Step(g));
         self.count_picks();
         if let Some((_, e, _)) = self.pick.refused.take_if(|(_, _, of)| *of == Refuses::Text) {
             self.refused_text = Some(e);
@@ -4581,6 +4940,7 @@ impl Gen {
             let picks = walk.picks();
             j.decisions = picks.decisions;
             j.free_steps = picks.free;
+            j.overruled = walk.by_text().then_some(picks.overruled);
         }
     }
 
@@ -4708,7 +5068,7 @@ impl Gen {
         }
         // A request that passes has its first token from the prompt's step:
         // the passes make at most the rest.
-        let passes = takes_passes(self.pick.reads_rows(), slot.engine.as_ref());
+        let passes = passes_of(&mut self.pick, slot.engine.as_ref()) != Passes::Never;
         slot.engine.will_reply(match usize::try_from(p.n_predict) {
             Ok(n) if passes => Some(n.saturating_sub(1)),
             Err(_) if passes => None,
@@ -5105,12 +5465,15 @@ impl Gen {
             // that continues it answers the same bits whether the answer was
             // drafted or not; the ids left take one step each. A forced
             // call's held program steps until it takes over; a watch's pick
-            // reads the span's close inside a pass.
+            // reads the span's close inside a pass. An engine that drafts
+            // greedy requests alone passes a watch's free text and steps its
+            // calls.
             if self.rows > 1
                 && self.think_left() >= self.rows
                 && (!self.tail_steps || self.budget.saturating_sub(len) >= self.rows)
                 && n + len + self.rows - 1 <= self.ctx_max
                 && self.pick.held.as_ref().is_none_or(Walk::waiting)
+                && (!self.free_only || self.pick.takes_argmax())
             {
                 return Ok(if self.pick.reads_rows() {
                     Need::Sampled(tok)
@@ -5158,7 +5521,7 @@ impl Gen {
         if !self.tail {
             // A walk with no id fixed ahead that is not spent stands at a
             // pick or inside a free string: it has no run to look along.
-            if !walk.fixed_next() && !walk.spent() {
+            if !walk.fixes() && !walk.spent() {
                 return Ok(None);
             }
             let mut ahead = walk.ahead();
@@ -5167,11 +5530,7 @@ impl Gen {
             }
             self.tail = true;
         }
-        let id = if walk.fixed_next() {
-            walk.choose(&[])?
-        } else {
-            end
-        };
+        let id = if walk.fixes() { walk.choose(&[])? } else { end };
         if let Some(j) = self.tim.jump.as_mut() {
             j.tail += 1;
         }
@@ -5193,7 +5552,7 @@ impl Gen {
         let Some(walk) = self.pick.walk.as_mut() else {
             return false;
         };
-        if !walk.fixed_next() {
+        if !walk.fixes() {
             return false;
         }
         let (n, len) = (self.n, self.generated.len());
@@ -5250,7 +5609,7 @@ impl Gen {
         slot: &mut Slot,
         quantum: Option<NonZeroUsize>,
     ) -> Result<(), CallError> {
-        let span = self.span.as_mut().expect("a run being fed");
+        let mut span = self.span.take().expect("a run being fed");
         let end = quantum.map_or(span.feed.len(), |q| {
             let at = slot.held.len();
             span.fed + quantum_end(at, at + span.feed.len() - span.fed, &[], q.get()) - at
@@ -5258,12 +5617,7 @@ impl Gen {
         let closing = span.close && end == span.feed.len();
         let ids = &span.feed[span.fed..end];
         let greedy = if closing {
-            let logits = if self.pick.walk.as_mut().is_some_and(Walk::fixed_next) {
-                None
-            } else {
-                out(&mut self.logits)
-            };
-            Some(slot.next_after(ids, logits)?)
+            Some(slot.next_after(ids, self.logits_out())?)
         } else {
             let at = slot.held.len();
             let rest = span.feed.len() - span.fed;
@@ -5280,11 +5634,9 @@ impl Gen {
             }
         }
         if end < span.feed.len() {
+            self.span = Some(span);
             return Ok(());
         }
-        let Some(span) = self.span.take() else {
-            return Ok(());
-        };
         self.kept = span.run;
         if let Some(g) = greedy {
             let picked = self.answer(g);
@@ -5327,10 +5679,29 @@ impl Gen {
         }
     }
 
-    /// The request's pick lent to a pass ([`Gen::lend`]), its count of rows
-    /// answered from zero.
-    fn lend_out(&mut self) {
+    /// The most of a row's best logits the pick reads in the pass that
+    /// starts now ([`Engine::advance_sampled`]'s `best`): the request's own
+    /// draw's ([`Gen::best`]) in free text, a program's pick past the call opener
+    /// asking for its row whole where those do not decide it
+    /// ([`Pick::reads_whole`]). A pass that starts inside a program
+    /// reads [`HELD_BEST`], and can go on past its close into free text, whose
+    /// draw must find its own best among them: a request that reads more in free
+    /// text, or whose program picks from no list, has whole rows there.
+    fn pass_best(&mut self) -> Option<usize> {
+        if !self.pick.follows() {
+            return self.best;
+        }
+        let fits = self.pick.lists && self.best.is_some_and(|best| best <= HELD_BEST);
+        fits.then_some(HELD_BEST)
+    }
+
+    /// The request's pick lent to a pass ([`Gen::lend`]) that reads at most
+    /// `best` of each row's best logits, its count of rows answered from
+    /// zero.
+    fn lend_out(&mut self, best: Option<usize>) {
         self.pick.answered = 0;
+        self.pick.cut = best.is_some();
+        self.pick.partial = self.free_only;
         self.lend();
     }
 
@@ -5344,6 +5715,9 @@ impl Gen {
     /// pass's draws moved: the sampler's state, the program, the values held.
     fn take_back(&mut self) {
         self.lend();
+        self.pick.partial = false;
+        self.pick.cut = false;
+        self.pick.open = false;
         self.count_picks();
     }
 
@@ -5360,13 +5734,14 @@ impl Gen {
             .draw
             .take()
             .expect("a request's pass sampler is back between passes");
-        self.lend_out();
+        let best = self.pass_best();
+        self.lend_out(best);
         let (d, draw) = slot.advance_sampled(
             last,
             &self.history,
             &mut self.lent_history,
             draw,
-            self.best,
+            best,
             &mut self.kept,
         );
         self.take_back();
@@ -5382,12 +5757,13 @@ impl Gen {
     /// until [`Gen::advanced`] takes the round's count.
     pub(crate) fn pass_row(&mut self, slot: usize, last: u32) -> SlotPass<'_> {
         let draw = if self.pick.reads_rows() {
-            self.lend_out();
+            let best = self.pass_best();
+            self.lend_out(best);
             self.lending = true;
             Some(SlotDraw {
                 history: &self.history,
                 sampler: &mut self.draw,
-                best: self.best,
+                best,
             })
         } else {
             None
@@ -5477,18 +5853,7 @@ impl Gen {
         loop {
             match self.pump(sink, tick)? {
                 Need::Done => return self.finish(sink),
-                Need::Step(t) => {
-                    let g = if self.deferred_logits_step(slot.supports_deferred_logits()) {
-                        let g = slot.next(t, None)?;
-                        if self.needs_logits_for(g) {
-                            slot.last_logits(self.logits_slice_mut())?;
-                        }
-                        g
-                    } else {
-                        slot.next(t, self.logits_out())?
-                    };
-                    self.stepped(g);
-                }
+                Need::Step(t) => self.step(slot, t)?,
                 Need::Advance(t) => {
                     let d = slot.advance(t, &mut self.kept)?;
                     self.advanced(d);
@@ -6016,6 +6381,7 @@ mod cache_tests {
             think_split: None,
             logprobs: None,
             constraint: None,
+            unheld: None,
             logit_bias: Vec::new(),
             script: None,
         };
@@ -6233,6 +6599,7 @@ mod cache_tests {
             think_split: None,
             logprobs: None,
             constraint: None,
+            unheld: None,
             logit_bias: Vec::new(),
             script: None,
         };
@@ -6725,6 +7092,7 @@ mod cache_tests {
             think_split: None,
             logprobs: None,
             constraint: None,
+            unheld: None,
             logit_bias: Vec::new(),
             script: None,
         };
@@ -6770,6 +7138,7 @@ mod cache_tests {
             think_split: None,
             logprobs: Some(Ask::new(2, MockTokenizer.n_vocab())),
             constraint: None,
+            unheld: None,
             logit_bias: Vec::new(),
             script: None,
         };
@@ -7477,6 +7846,7 @@ mod media_tests {
             think_split: None,
             logprobs: None,
             constraint: None,
+            unheld: None,
             logit_bias: Vec::new(),
             script: None,
         };
@@ -7960,6 +8330,7 @@ mod think_tests {
             think_split: None,
             logprobs: None,
             constraint: None,
+            unheld: None,
             logit_bias: Vec::new(),
             script: None,
         };
@@ -8394,6 +8765,38 @@ mod sampled_tests {
         }
     }
 
+    /// A request with a repeat penalty over the last `repeat_last_n` ids.
+    fn penalized(repeat_last_n: usize) -> GenParams {
+        GenParams {
+            n_predict: 40,
+            sampling: SamplingParams {
+                temperature: 0.8,
+                repeat_penalty: 1.1,
+                repeat_last_n,
+                seed: 7,
+                ..SamplingParams::default()
+            },
+            stop: Vec::new(),
+            ignore_eos: true,
+            stream: false,
+            timings_per_token: false,
+            return_progress: false,
+            include_usage: false,
+            cache_prompt: false,
+            cache_key: None,
+            reasoning_budget: None,
+            reasoning_loop: false,
+            think_entry: ThinkEntry::Closed,
+            think: ThinkTags::THINK,
+            think_split: None,
+            logprobs: None,
+            constraint: None,
+            unheld: None,
+            logit_bias: Vec::new(),
+            script: None,
+        }
+    }
+
     #[test]
     fn a_greedy_banning_draw_ties_signed_zeros_by_id() {
         let mut draw = biased(None, ban(&[2]));
@@ -8512,6 +8915,7 @@ mod sampled_tests {
                 think_split: None,
                 logprobs: None,
                 constraint: None,
+                unheld: None,
                 logit_bias: Vec::new(),
                 script: None,
             };
@@ -8563,6 +8967,7 @@ mod sampled_tests {
                 think_split: None,
                 logprobs: None,
                 constraint: None,
+                unheld: None,
                 logit_bias: Vec::new(),
                 script: None,
             };
@@ -8676,6 +9081,7 @@ mod sampled_tests {
             think_split: None,
             logprobs: None,
             constraint: None,
+            unheld: None,
             logit_bias: Vec::new(),
             script: None,
         };
@@ -8838,33 +9244,7 @@ mod sampled_tests {
             }))
         });
 
-        let base = |repeat_last_n: usize| GenParams {
-            n_predict: 40,
-            sampling: SamplingParams {
-                temperature: 0.8,
-                repeat_penalty: 1.1,
-                repeat_last_n,
-                seed: 7,
-                ..SamplingParams::default()
-            },
-            stop: Vec::new(),
-            ignore_eos: true,
-            stream: false,
-            timings_per_token: false,
-            return_progress: false,
-            include_usage: false,
-            cache_prompt: false,
-            cache_key: None,
-            reasoning_budget: None,
-            reasoning_loop: false,
-            think_entry: ThinkEntry::Closed,
-            think: ThinkTags::THINK,
-            think_split: None,
-            logprobs: None,
-            constraint: None,
-            logit_bias: Vec::new(),
-            script: None,
-        };
+        let base = penalized;
 
         let mut tim = Timings::default();
         generate(
@@ -8907,7 +9287,7 @@ mod sampled_tests {
         p.ignore_eos = false;
         let s = super::sampler_of(&chain, &p).expect("valid sampler");
         let mut g = super::Gen::new(&slot, s, prompt.len(), &p);
-        g.lend_out();
+        g.lend_out(g.best);
         let best_id = g
             .draw
             .as_mut()
@@ -8922,7 +9302,7 @@ mod sampled_tests {
         p.logprobs = Some(crate::api::logprobs::Ask::new(2, MockTokenizer.n_vocab()));
         let s = super::sampler_of(&chain, &p).expect("valid sampler");
         let mut g_lp = super::Gen::new(&slot, s, prompt.len(), &p);
-        g_lp.lend_out();
+        g_lp.lend_out(g_lp.best);
         let lp_id = g_lp
             .draw
             .as_mut()
@@ -8939,7 +9319,7 @@ mod sampled_tests {
         p_bias.logit_bias = vec![(3, -5.0)];
         let s = super::sampler_of(&chain, &p_bias).expect("valid sampler");
         let mut g_bias = super::Gen::new(&slot, s, prompt.len(), &p_bias);
-        g_bias.lend_out();
+        g_bias.lend_out(g_bias.best);
         let bias_id = g_bias
             .draw
             .as_mut()
@@ -8964,24 +9344,108 @@ mod sampled_tests {
                 think: ThinkTags::THINK,
             },
         )
-        .expect("valid json_object constraint");
+        .expect("valid json_object constraint")
+        .constraint;
         assert!(
             p_con.constraint.is_some(),
             "json_object builds a constraint"
         );
         let s = super::sampler_of(&chain, &p_con).expect("valid sampler");
         let mut g_con = super::Gen::new(&slot, s, prompt.len(), &p_con);
-        g_con.lend_out();
+        let best = g_con.pass_best();
+        assert_eq!(best, Some(super::HELD_BEST));
+        g_con.lend_out(best);
         let con_id = g_con
             .draw
             .as_mut()
             .expect("pass sampler")
             .sample_best(&[(3, 9.0), (1, 2.0)], &[]);
         g_con.take_back();
-        assert!(
-            con_id.is_none(),
-            "constrained request must decline best-pairs and read the full row"
+        assert_eq!(
+            con_id,
+            MockTokenizer.encode("{").first().copied(),
+            "a program's pick is its own, whatever the best pairs hold"
         );
+    }
+
+    /// A program's pick from a pass that was asked for each row's best: a row whose
+    /// best holds an allowed id is picked from it, greedy where that is the argmax
+    /// from no logit; one whose best holds none is asked for whole, the id then the
+    /// whole masked row's; and a row handed as if it were whole, which may be cut to
+    /// its best, is refused by name, not picked from. Free text and a request with no
+    /// program ask for no row whole.
+    /// Mutants: `Pick::choose` without the refusal of a cut row (an id of what the cut
+    /// left); `Pick::reads_whole` always true, or false.
+    #[test]
+    fn a_programs_pick_asks_for_the_row_its_best_does_not_decide() {
+        use crate::engine::HELD_BEST;
+        let id = |text: &str| MockTokenizer.encode(text)[0];
+        let vocab = Arc::new(crate::constrain::Vocab::read(&MockTokenizer));
+        let body = serde_json::json!({"response_format": {"type": "json_schema",
+            "json_schema": {"name": "n", "schema": {"type": "integer"}}}});
+        let held = crate::constrain::request(
+            body.as_object().expect("json object"),
+            &crate::constrain::Ask {
+                tok: &MockTokenizer,
+                vocab: &vocab,
+                format: crate::dsml::ToolFormat::Hermes,
+                think: ThinkTags::THINK,
+            },
+        )
+        .expect("a schema of the subset")
+        .constraint;
+        let slot = Slot::new(Box::new(MockEngine::new(4096)));
+        let mut row = vec![-9.0f32; MockTokenizer.n_vocab()];
+        for (text, logit) in [("a", 9.0), ("b", 8.0), ("c", 7.0), ("4", 3.0), ("5", 1.0)] {
+            row[id(text) as usize] = logit;
+        }
+        let listed = [(id("a"), 9.0), (id("4"), 3.0)];
+        let forbidden = [(id("a"), 9.0), (id("b"), 8.0)];
+        let mut cut = vec![f32::NEG_INFINITY; row.len()];
+        for (id, logit) in forbidden {
+            cut[id as usize] = logit;
+        }
+        for temperature in [0.0, 0.8] {
+            let mut p = penalized(0);
+            p.ignore_eos = false;
+            p.sampling.temperature = temperature;
+            p.sampling.top_k = 1;
+            let new = |constraint: Option<crate::constrain::Constraint>| {
+                let mut p = p.clone();
+                p.constraint = constraint;
+                let sampler = super::sampler_of(&sampling::sampler_factory(), &p);
+                let mut g = super::Gen::new(&slot, sampler.expect("valid sampler"), 1, &p);
+                let best = g.pass_best();
+                g.lend_out(best);
+                (g, best)
+            };
+            let (mut g, best) = new(held.clone());
+            assert_eq!(best, Some(HELD_BEST));
+            let draw = g.draw.as_mut().expect("pass sampler");
+            assert!(!draw.take_argmax(id("a")), "a letter is no number's");
+            assert_eq!(draw.sample_best(&listed, &[]), Some(id("4")));
+            assert_eq!(draw.take_argmax(id("5")), temperature == 0.0);
+            assert_eq!(draw.sample_best(&forbidden, &[]), None);
+            assert!(draw.reads_whole());
+            assert_eq!(draw.sample_whole(&row, &[]), id("4"));
+            g.take_back();
+            assert!(g.pick.refused.is_none(), "{temperature}");
+
+            let (mut g, _) = new(held.clone());
+            let draw = g.draw.as_mut().expect("pass sampler");
+            assert_eq!(draw.sample_best(&forbidden, &[]), None);
+            draw.sample(&cut, &[]);
+            assert!(!draw.reads_whole(), "a refused pass reads no more");
+            g.take_back();
+            let (at, e, _) = g.pick.refused.as_ref().expect("the cut row is refused");
+            assert_eq!(*at, 0);
+            assert!(e.to_string().contains("no whole row"), "{e}");
+
+            let (mut g, _) = new(None);
+            let draw = g.draw.as_mut().expect("pass sampler");
+            assert!(!draw.reads_whole(), "no program");
+            assert_eq!(draw.sample(&cut, &[]), id("a"));
+        }
     }
 
     #[test]
@@ -9070,6 +9534,7 @@ mod sampled_tests {
             think_split: None,
             logprobs: None,
             constraint: None,
+            unheld: None,
             logit_bias: Vec::new(),
             script: None,
         };

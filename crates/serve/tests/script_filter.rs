@@ -332,18 +332,17 @@ impl Engine for RowEngine {
         let mut accepted = 0;
         for _ in 0..self.advance_rows() {
             let row = self.next_row();
-            let picked = sampler.sample(&row, &history);
+            let picked = sampler.sample_whole(&row, &history);
             out.push(picked);
             history.push(picked);
             let Some(draft) = self.draft_proposals.as_mut().and_then(VecDeque::pop_front) else {
                 break;
             };
             proposed += 1;
-            if picked == draft {
-                accepted += 1;
-            } else {
+            if sampler.ends_pass() || picked != draft {
                 break;
             }
+            accepted += 1;
         }
         history.truncate(orig_len);
         (Ok(Drafted { proposed, accepted }), history, sampler)

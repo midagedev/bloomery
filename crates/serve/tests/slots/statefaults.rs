@@ -516,8 +516,14 @@ impl DraftWindow<Seq> for Mangled {
         DraftWindow::stepped(&mut self.inner, t, last, next)
     }
 
-    fn pass(&mut self, t: &mut Seq, last: u32, out: &mut Vec<u32>) -> Result<Committed, SeqError> {
-        DraftWindow::pass(&mut self.inner, t, last, out)
+    fn pass(
+        &mut self,
+        t: &mut Seq,
+        last: u32,
+        hear: &mut dyn FnMut(u32) -> bool,
+        out: &mut Vec<u32>,
+    ) -> Result<Committed, SeqError> {
+        DraftWindow::pass(&mut self.inner, t, last, hear, out)
     }
 
     fn reset(&mut self) {
@@ -593,8 +599,14 @@ impl DraftWindow<Seq> for Offable {
         DraftWindow::stepped(&mut self.inner, t, last, next)
     }
 
-    fn pass(&mut self, t: &mut Seq, last: u32, out: &mut Vec<u32>) -> Result<Committed, SeqError> {
-        DraftWindow::pass(&mut self.inner, t, last, out)
+    fn pass(
+        &mut self,
+        t: &mut Seq,
+        last: u32,
+        hear: &mut dyn FnMut(u32) -> bool,
+        out: &mut Vec<u32>,
+    ) -> Result<Committed, SeqError> {
+        DraftWindow::pass(&mut self.inner, t, last, hear, out)
     }
 
     fn reset(&mut self) {

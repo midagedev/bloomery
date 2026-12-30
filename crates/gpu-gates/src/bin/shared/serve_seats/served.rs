@@ -37,8 +37,7 @@ use bloomery_gpu_gates::bind::{SlotsFrom, nvidia_smi_index};
 use model::placement::workstation::DeviceId;
 use runtime::width::{Choosing, Chosen, Mode as WidthMode};
 use runtime::{
-    Advance, Argmax, Committed, Draft as RtDraft, Pick, Sample, SampleBestPairs, Speculative,
-    Widths, Window,
+    Advance, Argmax, Committed, Draft as RtDraft, Drawn, Pick, Speculative, Widths, Window,
 };
 use serve::{DeviceProps, DraftProps, Drafted, EngineProps, PlacementProps, Sampler};
 
@@ -250,10 +249,9 @@ where
     ) -> Result<Committed, SessionError> {
         match take {
             Taking::Argmax => pass_in_turn(self, s, last, &mut Argmax, out),
-            Taking::Sample(f) => {
-                pass_in_turn(self, s, last, &mut Sample(|row: &[f32]| f(row)), out)
+            Taking::Drawn(draw, best) => {
+                pass_in_turn(self, s, last, &mut Drawn { draw, best }, out)
             }
-            Taking::SampleBest(f) => pass_in_turn(self, s, last, &mut SampleBestPairs(f), out),
         }
     }
 
@@ -377,19 +375,9 @@ impl<B: ChainBody + 'static> ServedSpark<B> {
         out: &mut Vec<u32>,
     ) -> Result<Drafted, GateError> {
         let from = history.len();
-        let d = if reads_best(best) {
-            let mut row = SampleRow { sampler, history };
-            self.window
-                .pass_taking(s, last, Taking::SampleBest(&mut row), out)
-        } else {
-            let mut draw = |row: &[f32]| {
-                let id = sampler.sample(row, history);
-                history.push(id);
-                id
-            };
-            self.window
-                .pass_taking(s, last, Taking::Sample(&mut draw), out)
-        };
+        let mut draw = SampleRow { sampler, history };
+        let take = Taking::Drawn(&mut draw, reads_best(best));
+        let d = self.window.pass_taking(s, last, take, out);
         history.truncate(from);
         Ok(drafted(d?))
     }
@@ -702,17 +690,9 @@ where
         if let Some(l) = &mut self.history_drafts {
             let slot = s.selected();
             let from = history.len();
-            let d = if reads_best(best) {
-                let mut row = SampleRow { sampler, history };
-                l.pass(s, slot, last, Taking::SampleBest(&mut row), out)
-            } else {
-                let mut draw = |row: &[f32]| {
-                    let id = sampler.sample(row, history);
-                    history.push(id);
-                    id
-                };
-                l.pass(s, slot, last, Taking::Sample(&mut draw), out)
-            };
+            let mut draw = SampleRow { sampler, history };
+            let take = Taking::Drawn(&mut draw, reads_best(best));
+            let d = l.pass(s, slot, last, take, out);
             history.truncate(from);
             return d;
         }
@@ -912,17 +892,11 @@ where
     B: Prompt + Keep + Rows + Rollback,
 {
     let from = history.len();
-    let id = if reads_best(best) {
-        let mut row = SampleRow { sampler, history };
-        SampleBestPairs(&mut row).pick(s, 0, argmax)
-    } else {
-        let mut draw = |row: &[f32]| {
-            let id = sampler.sample(row, history);
-            history.push(id);
-            id
-        };
-        Sample(&mut draw).pick(s, 0, argmax)
+    let mut pick = Drawn {
+        draw: &mut SampleRow { sampler, history },
+        best: reads_best(best),
     };
+    let id = pick.pick(s, 0, argmax);
     history.truncate(from);
     out.push(id?);
     Ok(Drafted::default())

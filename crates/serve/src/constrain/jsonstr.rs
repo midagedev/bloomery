@@ -213,15 +213,15 @@ impl JsonStr {
 
     /// The state `piece`, taken at `state`, leaves the body at; `None` where
     /// it holds no body text there: a raw quote or control character, a broken
-    /// escape, a whole tag, or a split character (U+FFFD in a single-id
-    /// decode) inside an escape or where a tag could go on with one.
-    pub(crate) fn run(&self, state: usize, piece: &str) -> Option<usize> {
+    /// escape, a whole tag, or a split character (read as U+FFFD) inside an
+    /// escape or where a tag could go on with one.
+    pub(crate) fn run(&self, state: usize, piece: &[u8]) -> Option<usize> {
         let n = self.tags();
         let (mut e, mut t) = (
             u8::try_from(state / n).expect("a state's escape place is below ESCS"),
             state % n,
         );
-        for c in piece.chars() {
+        for c in String::from_utf8_lossy(piece).chars() {
             if c == char::REPLACEMENT_CHARACTER && (e != TEXT || self.wild[t]) {
                 return None;
             }
@@ -260,6 +260,13 @@ impl JsonStr {
         n < CHARS_CAP && usize::from(n) + esc_need(self.esc(to)) <= room
     }
 
+    /// Whether a body of `chars` characters at `state` keeps within `room`
+    /// characters (`usize::MAX` for no limit), those its open escape still needs
+    /// counted.
+    pub(crate) fn room_for(&self, state: usize, chars: usize, room: usize) -> bool {
+        room == usize::MAX || chars + esc_need(self.esc(state)) <= room
+    }
+
     fn esc(&self, state: usize) -> u8 {
         u8::try_from(state / self.tags()).expect("a state's escape place is below ESCS")
     }
@@ -271,7 +278,7 @@ impl JsonStr {
         if !vocab.is_text(id) {
             return None;
         }
-        let to = self.run(state, vocab.piece(id))?;
+        let to = self.run(state, vocab.bytes(id))?;
         self.fits_to(id, room, to).then_some(to)
     }
 
@@ -295,7 +302,7 @@ impl JsonStr {
         if !read.1.has(id) {
             return self.fits_to(id, room, usize::from(TEXT));
         }
-        self.run(state, vocab.piece(id))
+        self.run(state, vocab.bytes(id))
             .is_some_and(|to| self.fits_to(id, room, to))
     }
 
@@ -305,6 +312,8 @@ impl JsonStr {
         if let Some(r) = &relock(&self.read)[state] {
             return r.clone();
         }
+        #[cfg(test)]
+        super::vocab::SCANS.with(|n| n.set(n.get() + 1));
         let n = vocab.n_vocab();
         let (mut ok, mut open) = (Bits::new(n), Bits::new(n));
         for id in 0..n {
@@ -312,7 +321,7 @@ impl JsonStr {
             if !vocab.is_text(id32) {
                 continue;
             }
-            if let Some(to) = self.run(state, vocab.piece(id32)) {
+            if let Some(to) = self.run(state, vocab.bytes(id32)) {
                 ok.set(id);
                 if !self.closes(to) {
                     open.set(id);
@@ -324,23 +333,23 @@ impl JsonStr {
         r
     }
 
-    /// The tokens other than `last` whose text is `last`'s and then body text
+    /// The tokens other than `last` whose bytes are `last`'s and then body text
     /// from the start, ascending, each with the body's state after it and the
     /// characters it adds (none for a `last` that is no value text).
     pub(crate) fn joins(&self, last: u32, vocab: &Vocab) -> Arc<[Join]> {
         if let Some(j) = relock(&self.joins).get(&last) {
             return Arc::clone(j);
         }
-        let head = vocab.piece(last);
-        let read: Arc<[Join]> = match head.as_bytes().first() {
+        let head = vocab.bytes(last);
+        let read: Arc<[Join]> = match head.first() {
             Some(&b) if vocab.is_text(last) => vocab
                 .starting_with(b)
                 .iter()
                 .filter(|&&id| id != last && vocab.is_text(id))
                 .filter_map(|&id| {
-                    let rest = vocab.piece(id).strip_prefix(head)?;
+                    let rest = vocab.bytes(id).strip_prefix(head)?;
                     let to = self.run(0, rest).filter(|_| !rest.is_empty())?;
-                    Some((id, to, rest.chars().count()))
+                    Some((id, to, String::from_utf8_lossy(rest).chars().count()))
                 })
                 .collect(),
             _ => Arc::from([]),
@@ -355,10 +364,18 @@ impl JsonStr {
         room == usize::MAX || join.2 + esc_need(self.esc(join.1)) <= room
     }
 
-    /// Reads every state's tokens now: the plain body's at bind, so no step
-    /// reads the vocabulary for it.
+    /// How many states' tokens are read.
+    #[cfg(test)]
+    pub(crate) fn states_read(&self) -> usize {
+        relock(&self.read).iter().flatten().count()
+    }
+
+    /// Reads now the tokens of every state a body stands at, so no step reads the
+    /// vocabulary for one: an escape begins with a `\`, which no tag holds, so
+    /// inside one no part of a tag is open.
     pub(crate) fn read_all(&self, vocab: &Vocab) {
-        for s in 0..ESCS * self.tags() {
+        let n = self.tags();
+        for s in (0..ESCS * n).filter(|s| s / n == usize::from(TEXT) || s % n == 0) {
             self.tokens(s, vocab);
         }
     }

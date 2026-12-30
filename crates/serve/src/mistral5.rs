@@ -6,7 +6,7 @@
 //! user turn, the way mistral-common writes `response_format` into the settings it encodes
 //! (`{"json_schema": {...}, "reasoning_effort": "high"}`): the model was trained to follow a
 //! schema it reads there. The server reads the same field to constrain the reply
-//! ([`crate::constrain::request`]), so the prompt and the program name one schema.
+//! ([`crate::constrain::Kept::request`]), so the prompt and the program name one schema.
 //!
 //! The text parts of a message reach the template as the list the request sent
 //! (`keeps_typed_content` in `api.rs`): the template concatenates a message's text chunks as the

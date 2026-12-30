@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::super::schema;
+use super::super::{Fit, schema};
 use super::*;
 use crate::mock::{MockTokenizer, SPECIALS};
 
@@ -13,7 +13,7 @@ use crate::mock::{MockTokenizer, SPECIALS};
 fn constraint(schema: &Value, style: Style) -> (Constraint, Arc<Vocab>) {
     let tok = MockTokenizer;
     let vocab = Arc::new(Vocab::read(&tok));
-    let parts = schema::value(schema, style, "schema").unwrap();
+    let parts = schema::value(schema, style, "schema", Fit::Exact).unwrap();
     let prog = compile(&parts, &Env::new(&tok, &vocab)).unwrap();
     (
         Constraint::new(prog, Vec::new(), Vec::new(), Arc::clone(&vocab)),
@@ -37,7 +37,7 @@ fn first_decision(schema: &Value, raised: &[(u8, f32)]) -> Decision {
     let watch = Watch::default();
     let c = c.watched(&watch);
     let mut walk = Walk::new(&c, false);
-    while walk.fixed_next() {
+    while walk.fixes() {
         walk.choose(&[]).unwrap();
     }
     let mut row = vec![-8.0f32; SPECIALS.len() + 256];
@@ -101,7 +101,7 @@ fn a_choice_has_the_json_pointer_of_its_property() {
     row[id(b'x') as usize] = 1.0;
     row[id(b'1') as usize] = 1.0;
     while !walk.spent() {
-        if walk.fixed_next() {
+        if walk.fixes() {
             walk.choose(&[]).unwrap();
         } else {
             walk.choose_by(&row, &row, &mut Draw::Greedy).unwrap();
@@ -204,7 +204,7 @@ fn the_choice_of_a_forced_calls_tools_is_a_tool_decision() {
     let watch = Watch::default();
     let c = Constraint::new(prog, Vec::new(), Vec::new(), vocab).watched(&watch);
     let mut walk = Walk::new(&c, false);
-    while walk.fixed_next() {
+    while walk.fixes() {
         walk.choose(&[]).unwrap();
     }
     let mut row = vec![-8.0f32; SPECIALS.len() + 256];
@@ -340,7 +340,7 @@ fn a_program_with_branches_is_refused_naming_the_construct() {
 fn a_calls_pointers_are_relative_to_its_arguments_in_each_format() {
     use std::borrow::Cow;
 
-    use crate::constrain::{Arg, CallMode, Fun};
+    use crate::constrain::{Arg, CallMode, Fun, Takes};
 
     let label = json!({"type": "string", "enum": ["a", "b"]});
     let meta = json!({"type": "object", "properties": {"kind": {"type": "string",
@@ -350,10 +350,17 @@ fn a_calls_pointers_are_relative_to_its_arguments_in_each_format() {
         schema: Cow::Owned(schema.clone()),
         path: key.to_owned(),
         required: true,
+        takes: Takes::Json,
+        tagged: true,
+        fit: Fit::Exact,
     };
     let funs = [Fun {
         name: "f",
+        path: "f".to_owned(),
         args: vec![arg("label", &label), arg("meta", &meta)],
+        others: None,
+        loose: false,
+        fit: Fit::Exact,
     }];
     let want = [Some("/label".to_owned()), Some("/meta/kind".to_owned())];
     for (format, call) in [

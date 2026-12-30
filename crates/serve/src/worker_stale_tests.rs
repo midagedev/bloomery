@@ -52,6 +52,7 @@ pub(super) fn params(n_predict: i64) -> GenParams {
         think_split: None,
         logprobs: None,
         constraint: None,
+        unheld: None,
         logit_bias: Vec::new(),
         script: None,
     }

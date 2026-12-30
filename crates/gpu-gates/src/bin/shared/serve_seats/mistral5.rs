@@ -570,10 +570,13 @@ struct Drafts {
     read: RowRead,
 }
 
-/// A pass's row as a sampler reads it: its best logits from the card where the draw takes them
-/// ([`reads_best`]), else the whole row. The buffers are grown once and reused.
+/// A pass's row as a sampler reads it: not at all where the draw takes its argmax, its best logits
+/// from the card where the draw takes them ([`reads_best`]), else the whole row. The buffers are
+/// grown once and reused.
 #[derive(Default)]
 struct RowRead {
+    /// Whether `stage` holds the best logits of the pass's rows, all read at the first row asked for.
+    staged: bool,
     stage: Vec<u32>,
     words: Vec<u32>,
     pairs: Vec<(u32, f32)>,
@@ -582,45 +585,80 @@ struct RowRead {
 }
 
 impl RowRead {
-    /// `draw`'s id from row `r` of the pass of `m` rows the model just ran (`m` 1: a step's).
-    /// Refused by name for a row that holds a NaN.
-    fn draw(
+    /// `draw`'s id at row `r` of the pass of `m` rows the model just ran (`m` 1: a step's), whose
+    /// argmax is `argmax`, and whether the pass ends with it (`runtime::BestPick::ends_pass`).
+    fn take(
         &mut self,
         model: &mut GpuModel<Body>,
-        (m, r): (usize, usize),
+        at: (usize, usize),
+        argmax: u32,
         draw: &mut SampleRow<'_>,
         best: Option<usize>,
-    ) -> Result<u32, GateError> {
-        if reads_best(best) {
-            self.words.resize(best::ROW_WORDS, 0);
-            let on_card = if m == 1 {
-                model.step_best_into(&mut self.words)?
-            } else {
-                model.pass_best_into(m, r, &mut self.stage, r > 0, &mut self.words)?
-            };
-            if on_card {
-                if let Some(i) = best::row_nan(&self.words) {
-                    return Err(format!("row {r}'s logit {i} is NaN").into());
-                }
-                self.pairs.clear();
-                self.pairs.extend(best::row_pairs(&self.words));
-                if let Some(id) = draw.pick_best(&self.pairs) {
-                    return Ok(id);
-                }
-            }
-        }
-        self.row.resize(model.n_vocab()?, 0.0);
-        if m == 1 {
-            model.logits_into(&mut self.row)?;
+    ) -> Result<(u32, bool), GateError> {
+        let (m, r) = at;
+        let mut row = PassRow {
+            read: self,
+            model,
+            m,
+            r,
+        };
+        let id = runtime::take_row(draw, reads_best(best), argmax, &mut row)?;
+        Ok((id, draw.ends_pass()))
+    }
+}
+
+/// Row `r` of the pass of `m` rows the model just ran (`m` 1: a step's), read into `read`'s buffers.
+/// Each read is refused by name for a row that holds a NaN.
+struct PassRow<'a> {
+    read: &'a mut RowRead,
+    model: &'a mut GpuModel<Body>,
+    m: usize,
+    r: usize,
+}
+
+impl runtime::RowReads for PassRow<'_> {
+    type Error = GateError;
+
+    fn whole(&mut self) -> Result<&[f32], GateError> {
+        let row = &mut self.read.row;
+        row.resize(self.model.n_vocab()?, 0.0);
+        if self.m == 1 {
+            self.model.logits_into(row)?;
         } else {
             // A row the best read answered left the whole rows unfetched: the first row, and any row
             // after one, fetches them again, which costs a copy and no wrong row.
-            model.pass_row_into(m, r, &mut self.pass, false, &mut self.row)?;
+            let pass = &mut self.read.pass;
+            self.model.pass_row_into(self.m, self.r, pass, false, row)?;
         }
-        if let Some(i) = self.row.iter().position(|v| v.is_nan()) {
-            return Err(format!("row {r}'s logit {i} is NaN").into());
+        if let Some(i) = row.iter().position(|v| v.is_nan()) {
+            return Err(format!("row {}'s logit {i} is NaN", self.r).into());
         }
-        Ok(draw.pick_row(&self.row))
+        Ok(row)
+    }
+
+    fn best(&mut self) -> Result<&[f32], GateError> {
+        self.whole()
+    }
+
+    fn pairs(&mut self) -> Result<Option<&[(u32, f32)]>, GateError> {
+        let read = &mut *self.read;
+        read.words.resize(best::ROW_WORDS, 0);
+        read.staged = if self.m == 1 {
+            self.model.step_best_into(&mut read.words)?
+        } else {
+            let (stage, words) = (&mut read.stage, &mut read.words);
+            self.model
+                .pass_best_into(self.m, self.r, stage, read.staged, words)?
+        };
+        if !read.staged {
+            return Ok(None);
+        }
+        if let Some(i) = best::row_nan(&read.words) {
+            return Err(format!("row {}'s logit {i} is NaN", self.r).into());
+        }
+        read.pairs.clear();
+        read.pairs.extend(best::row_pairs(&read.words));
+        Ok(Some(&read.pairs))
     }
 }
 
@@ -723,8 +761,8 @@ impl SeatDraft<Body> for Drafts {
         self.k + 1
     }
 
-    /// [`SeatDraft::pass`] whose ids are `sampler`'s draws ([`RowRead::draw`]); `history` comes back as
-    /// it was given.
+    /// [`SeatDraft::pass`] whose ids are `sampler`'s ([`RowRead::take`]); `history` comes back as it was
+    /// given.
     fn pass_sampled(
         &mut self,
         s: &mut Session<Body>,
@@ -736,18 +774,20 @@ impl SeatDraft<Body> for Drafts {
     ) -> Result<Drafted, GateError> {
         let from = history.len();
         let read = &mut self.read;
+        read.staged = false;
         let mut row = SampleRow { sampler, history };
         let took = if self.plain || !self.walk.ready(s.model()) {
             let pos = s.model().pos();
-            s.model_mut().step(&[last])?;
-            read.draw(s.model_mut(), (1, 0), &mut row, best).map(|id| {
-                self.walk.stepped(pos, id);
-                out.push(id);
-                Drafted::default()
-            })
+            let argmax = s.model_mut().step(&[last])?;
+            read.take(s.model_mut(), (1, 0), argmax, &mut row, best)
+                .map(|(id, _)| {
+                    self.walk.stepped(pos, id);
+                    out.push(id);
+                    Drafted::default()
+                })
         } else {
-            let pick = |m: &mut GpuModel<Body>, at: (usize, usize), _argmax: u32| {
-                read.draw(m, at, &mut row, best)
+            let pick = |m: &mut GpuModel<Body>, at: (usize, usize), argmax: u32| {
+                read.take(m, at, argmax, &mut row, best)
             };
             self.walk
                 .window_by(s.model_mut(), last, (self.k, usize::MAX), Some(pick))

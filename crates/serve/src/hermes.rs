@@ -432,7 +432,7 @@ pub(crate) fn call_parts(funs: &[Fun<'_>], mode: CallMode) -> Result<Call, Refus
         close: CALL_CLOSE,
         never: &[],
     });
-    let body = call(funs, "\n{\"name\": \"", str::to_owned, |f| {
+    let body = call(mode, funs, "\n{\"name\": \"", str::to_owned, |f| {
         let mut parts = vec![Part::Text("\", \"arguments\": ".to_owned())];
         parts.extend(f.object(inside)?);
         parts.push(Part::Text(format!("}}\n{CALL_CLOSE}")));

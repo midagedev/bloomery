@@ -1749,8 +1749,10 @@ A key file line can narrow its key with fields after it, separated by whitespace
 `bloomery-serve: request <task id> <endpoint path>: prompt <N> ids (<C> reused) in <S> s, <R> ids/s; generated <G> ids
 in <S> s, <R> ids/s; stop <reason>; ctx <n_past>/<n_ctx>`. `<reason>` is `eos`, `stop`, `length`, `cancel` or `error`.
 A request that followed a program (a forced or watched tool call, a JSON `response_format`) ends the line with
-`; constrained jump` or `; constrained step`, the arm it took; one that followed none (no tools, or tools the watch
-does not serve) has no suffix.
+`; constrained jump` or `; constrained step`, the arm it took (section 11.4; a watched call's is `step`); one that
+followed none (no tools, or tools the watch does not serve) has no suffix. A watched call (`tool_choice: auto`) adds
+`, <n> overruled` where the server let in another id than the model's likeliest one `<n>` times, at a tool's or an
+argument's name, a listed value or the call's markup.
 A request that generates for more than 30 s prints a shorter `generating` line every 30 s. A request of several choices
 prints one line a choice.
 
@@ -2521,19 +2523,86 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
   unterminated call. `bash tools/ref/serve-control-markers.sh URL OUTPUT_DIR` saves reproductions of these cases
   against a running server.
 - **Watched calls.** Under `tool_choice` `"auto"` (or none) with tools, the reply is free until the model writes its
-  format's call opener; from there the call follows the program a forced call compiles, until it closes. A tool schema
-  that is invalid is a 400; a valid one outside the subset of section 11.4 leaves that request's calls unwatched. Muse
-  Spark's replies and Qwen3-Coder's bare first call are not watched. With a draft on, the watched reply keeps the
-  draft's passes. A forced call whose model ends its sequence inside the think span is an error by name (the generation
-  ended inside the think span, before the forced tool call). Under `"auto"` it is not: the model may answer without a
-  call, so the reply is an HTTP 200 with `finish_reason` `"stop"`, reasoning and no content and no call. The server
+  format's call opener; from there the call follows a program until it closes. The program holds the format's markup,
+  the tools' names and each tool's schema. A tool schema that is invalid is a 400. A valid one may go outside the subset
+  of section 11.4: the call is then held to a wider schema, as the next item says. Muse Spark's replies, Inkling 2's and
+  Qwen3-Coder's bare first call are not watched.
+- **What a watch costs.** While a watched reply is free text, reasoning included, the request takes the steps, the draft
+  passes and the logits reads it would take without the watch, and writes the same ids. In a call no part of the text is
+  fed apart: a call whose ids the program all allows takes the steps or the passes the same ids take without the watch.
+  A draft that takes sampled requests goes on through the opener, the names and the markup: a pass ends where the draft
+  missed or the program overruled it, as it ends at a miss with nothing held. A model served with no draft takes one step
+  an id, held or not. Where the program fixes the text the model spells it in tokens of its own: the id is its likeliest
+  one where that writes the text, and the program's own where the model wants other text, for a sampled request too, and
+  neither `logit_bias` nor `output_lang` moves it. A token that goes on into one argument's name and not another's is a
+  choice, not fixed text, and the request draws it. The rows are read only as far as a pick needs:
+  - A greedy request takes a row's likeliest id with no logit read where the program allows it, and so does a sampled
+    one where the program fixes the text.
+  - Any other row of a pass is read as its 64 best logits, and the id is picked among those the program allows.
+  - A row those do not decide is read whole, for that one id: a number's digits can all lie past the 64 best.
+  - A sampled request's step reads its row whole, as it does without the watch, but none where the program fixes the
+    text.
+
+  The id is the one the whole row gives in every case. A request reads whole rows inside a call with `logprobs`,
+  `logit_bias` or `output_lang`, with `top_k` 0 or below, with `top_k` over 64 (the penalties' window added where they
+  are on), and with a sampler that reads whole rows outside a call too (DRY, XTC, typical-p, top-n-sigma, dynamic
+  temperature, mirostat, a `samplers` list of its own order). A forced call and a `response_format` read their rows the
+  same way.
+  Two servers do more for a greedy request with nothing held. The Metal server's drafts serve the free text of a greedy
+  request, end their pass with the opener and leave its calls to plain steps; behind a call, and in the next turn on the
+  same slot, they propose again. A server that launches a greedy request's next step before it has read the last one's id
+  (Qwen4 with no draft) launches none inside a call, since the program may refuse that id.
+  What the picks inside a call read of the whole vocabulary is read as the server starts (0.24 s for Qwen4's and 0.23 s
+  for V4.1's, on an Apple M4 Pro), so the first call waits for none of it.
+- **The same tools again.** The server keeps the programs of the tools it was sent last, up to 64 MiB of them, and a
+  request under `"auto"` whose `tools` are the same JSON, its keys in the same order, takes its program from there. Tools
+  whose text is past what one program may hold (16 MiB) are refused a program before any of it is tokenised.
+- **What a watched call may write.** The call's arguments, and every object inside them, follow these rules:
+  - The properties come in any order, each at most once. The object closes only when every `required` one is written.
+  - A property the schema does not name may be written too, as JSON Schema reads it. Where `additionalProperties` is
+    absent or `true` it has any name and any value; where it is a schema, the value is of that schema, and in a markup
+    that writes a string raw its text is read as a named property's is (`5` is the string `5` where the schema admits
+    a string); where it is `false`, no other property is written. Its name is never one the schema names or one the object already has. A tool
+    that wants its own names only says `"additionalProperties": false`.
+  - The model may write a name in any tokens, ones that cut a character among them, and in JSON with any escapes
+    (`"li\u006dit"` is the property `limit`). A name the schema has is always that property and takes its value: one
+    whose schema has no `type` (`anyOf`, `enum`, `$ref`) is read by that schema too, not by `additionalProperties`.
+  - A model that begins a name the object already has can only make it a longer one, which the schema does not name.
+    Where the schema takes no other names, the model picks again among the ones left.
+  - JSON takes the whitespace the model writes, up to 242 characters in one place. An integer may be `5`, `5.0` or `1e3`.
+- **What a watched call is widened to.** What the server cannot hold is let through, and the tool checks it:
+  - A keyword that only narrows a value is not enforced (`pattern`, `format`, `minimum`, `minLength`, `minItems` and
+    the like). The type still is.
+  - `oneOf` is read as `anyOf`, and a list of types as one of them.
+  - An array without `items` holds any JSON values. An object without `properties` is any JSON object.
+  - A node with no better reading is any JSON value: `allOf`, `not` or `if` with no `type`, a `$ref` that leads back to
+    itself, an `enum` that holds an array or an object, or no `type` at all. Where the format writes text as it is, a
+    parameter that may be a string is any text.
+  - An object of more than 1,533 properties is any JSON object. Tools that hold more than 32,768 schemas together, once
+    their `$ref`s are written out, are held to the first ones; the schemas after them are any value.
+  - Tools too large for one program are held to their names and the markup. Their arguments are any JSON object, or any
+    value of each argument's type where the markup writes the arguments apart.
+  - A tool listed twice, or one whose name the markup cannot hold, leaves the request's calls to the model.
+
+  Each such request prints one stderr line that names the first tool and path and the reason: `request <id> <route>: its
+  tool calls are held to a wider schema than its tools', first at tools[0].Shell.parameters.properties.command: …`. The
+  answer has no field for it. A forced call and a JSON `response_format` are never widened: they refuse such a schema by
+  name.
+- **What a watched call cannot write.** A few values a schema admits are left out, because the format's own reader does
+  not read them. A value of no declared shape may stop at 64 levels of arrays and objects, and sooner where the schema's
+  own around it bring the call near the 127 the reader takes. Text between a format's tags
+  cannot hold the tag that ends it. The name of a parameter between tags is at least one character and cannot hold what
+  ends it (a `<`, or a `"` where it is quoted).
+- **A reply that ends in its thinking.** A forced call whose model ends its sequence inside the think span is an error
+  by name (the generation ended inside the think span, before the forced tool call). Under `"auto"` it is not: the model
+  may answer without a call, so the reply is an HTTP 200 with `finish_reason` `"stop"`, reasoning and no content and no call. The server
   states that fact beside the answer, in the `timings` block (llama-server's, with this server's additions) of a
   non-streamed reply and of a stream's final chunk (on `/v1/chat/completions`, and on a `/v1/responses` stream's final event;
   `/v1/messages` and a non-streamed `/v1/responses` reply have no `timings` block, so they carry the stderr line below only; a raw
   `/completion` carries the keys only where its generation reads a think split): `"think_open": true` and `"think_chars"`, the characters of reasoning
   the span held (the ids generated are `predicted_n`); neither key is there on any other reply. It is read where the
   model ends its sequence, from the same think split the reply's `reasoning_content` comes from, so it holds for every
-  request whose reply the server splits that way, a watched call or one left to the model (a tool outside the subset)
+  request whose reply the server splits that way, a watched call or one left to the model (a tool listed twice)
   alike, and on a template whose prompt opens the span as on one that leaves it to the model. Muse Spark's and Inkling 2's
   replies, whose reasoning is not a think span, carry neither key. Each such request also prints one stderr line after
   its finish line, `request <id> <route>: slot <n>: the sequence ended inside the think span, after <g> generated ids,
@@ -2665,12 +2734,17 @@ Structured output is served for `response_format` of type `json_schema` or `json
   change), and the default arm's gap to the free no-thinking answer is +2.0 points (p 0.125): the effort line this
   template writes at its default stays in the render, so the default arm is not the no-thinking arm byte for byte.
 - **The jump arm.** By default each run of ids the schema fixes is fed as one call instead of one step each, so a fixed
-  run costs one engine call. `BLOOMERY_SCHEMAJUMP=off` returns to stepping every id. The two arms give the same text and
-  finish reason; their token lists can differ in the last id, and a decision inside a rounding tie can differ. A
-  request that asks for `logprobs` or sets a penalty takes the step arm. `bloomery-serve-metal` reads no
-  `BLOOMERY_SCHEMAJUMP`: a set one is refused at start (exit 78, `lever`), so the jump arm is its default and a request
-  reaches the step arm there by asking for `logprobs`. `timings.constrained` counts the arm's work
-  (`spans`, `span_ids`, `decisions`, `free_steps`, `next_calls`, `prefill_calls`, `next_after_calls`, `lead`, `tail`).
+  run costs one engine call. A watched call takes the step arm whatever the setting: its runs are a few ids each, and
+  feeding one costs more than the steps or passes that write it (section 11.3, "What a watch costs"). Its `arm` is `step`
+  and its `spans` 0.
+  `BLOOMERY_SCHEMAJUMP=off` returns to stepping every id. The two arms give the same text and finish reason; their token
+  lists can differ in the last id, and a decision inside a rounding tie can differ. A request that asks for `logprobs`
+  or sets a penalty takes the step arm. `bloomery-serve-metal` reads no `BLOOMERY_SCHEMAJUMP`: a set one is refused at
+  start (exit 78, `lever`), so the jump arm is its default and a request reaches the step arm there by asking for
+  `logprobs`. `timings.constrained` counts the arm's work (`spans`, `span_ids`, `decisions`, `free_steps`, `next_calls`,
+  `prefill_calls`, `next_after_calls`, `lead`, `tail`). A watched call's has `overruled` too: at how many of the picks
+  that are not inside a string or a number the model's likeliest id was one the schema does not allow. An id where the
+  schema fixes the text is not counted.
 - **Refused by name**: any other schema keyword (`oneOf`, `allOf`, `pattern`, `minLength`, `minItems`, `minimum`,
   `minProperties`, a list of types, ...), a `$ref` outside the schema or a recursive one, a schema that writes out to
   more than 4,096 schemas or past 128 nested levels, a schema or tools that write out past 64 MiB, a program of more than

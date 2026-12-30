@@ -106,9 +106,11 @@
 //! rejoins it at a checkpoint: a prompt call keeps the target's hidden row of the
 //! position before each point it takes, so a request that cuts back to a
 //! checkpoint keeps drafting (`runtime::mtp::PointRows`, written to the step arena
-//! by the cut). A step that reads the logits row (a request that samples) leaves
-//! the draft off until the next reset, and a cut to a position whose checkpoint
-//! holds no row does too; a line on stderr names why.
+//! by the cut), and it goes on past the steps of a held tool call, each of which
+//! walks one row of its store. In a request that takes no pass (one that samples), a
+//! step that reads the logits row leaves the draft off until the next
+//! reset, and a cut to a position whose checkpoint holds no row does too; a line
+//! on stderr names why.
 //!
 //! `--draft lookup` serves with the n-gram lookup draft (`runtime::Lookup`, the
 //! one `generate_metal --draft lookup` runs) behind the same chooser and rows: no

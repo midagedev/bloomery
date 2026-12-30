@@ -490,7 +490,7 @@ pub(crate) fn call_parts(funs: &[Fun<'_>], mode: CallMode) -> Result<Call, Refus
     if mode == CallMode::Watched {
         return Ok(Call::unopened(Vec::new()));
     }
-    let parts = call(funs, HEADER, str::to_owned, |f| {
+    let parts = call(mode, funs, HEADER, str::to_owned, |f| {
         let mut parts = vec![Part::Text(format!("{TOOL_JSON}{}", prefix(f.name)))];
         // The scan ends the arguments by the JSON value itself: no tag cuts a
         // string.

@@ -61,12 +61,12 @@ use serde_json::Value;
 
 use crate::callstream::{self, Reading, held, read_value};
 use crate::constrain::{
-    Arg, Call, CallMode, DEPTH_MAX, Ends, Fun, Order, Part, READ_STEPS_MAX, Refusal, call,
-    object_parameters,
+    Arg, Call, CallMode, DEPTH_MAX, Ends, Fit, Fun, Order, Part, READ_STEPS_MAX, Refusal, Style,
+    Takes, Undeclared, call, other_arguments, value,
 };
 use crate::dsml::{Scanned, ToolCall};
 use crate::engine::Tokenizer;
-use crate::glmxml::argument_parts;
+use crate::glmxml::{argument_parts, undeclared_parts};
 use crate::reasoning::{Marked, SpecialTags, partial_suffix};
 
 // The format's markup is its description's (the models crate's `function_xml`, not this crate's `models` module),
@@ -228,20 +228,31 @@ enum Kind {
     /// Every other schema: the value must be JSON. The type as written, for
     /// the error.
     Json(String),
+    /// A parameter the function takes and does not name, whose schema, if it gives
+    /// one, admits no string: JSON where the text parses as it, else text
+    /// ([`undeclared`]).
+    Undeclared,
 }
 
 /// Parameter kinds by function and parameter name, from a request's `tools`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParamKinds {
     kinds: HashMap<String, HashMap<String, Kind>>,
+    /// The functions whose schema admits a parameter it does not name, and that
+    /// one's kind: a text where its schema ([`other_arguments`]) admits a string,
+    /// as a named one's is.
+    open: HashMap<String, Kind>,
 }
 
 impl ParamKinds {
     /// Reads OpenAI `tools` (each `{"type": "function", "function": {...}}` or
     /// the function object itself, as the template accepts both): every
-    /// `parameters.properties.<key>`'s schema as a [`Kind`]. A function or a
-    /// parameter the tools do not name is left out, and a call that writes it
-    /// meets [`QwenXmlError::UnknownFunction`] or
+    /// `parameters.properties.<key>`'s schema as a [`Kind`]. A function the
+    /// tools do not name is left out, and a call that writes it meets
+    /// [`QwenXmlError::UnknownFunction`]; a parameter its function does not name
+    /// is JSON where its text parses as it and else text, and text alone where the
+    /// function's `additionalProperties` admits a string, unless the function's
+    /// schema says it takes none: then it is a
     /// [`QwenXmlError::UnknownParameter`].
     ///
     /// # Panics
@@ -257,6 +268,7 @@ impl ParamKinds {
     /// [`ParamKinds::of_tools`] of a request's tools.
     pub(crate) fn try_of_tools(tools: Option<&Value>) -> Result<ParamKinds, ParamUnread> {
         let mut kinds: HashMap<String, HashMap<String, Kind>> = HashMap::new();
+        let mut open = HashMap::new();
         let mut reads = StringReads::new();
         for (i, tool) in tools
             .and_then(Value::as_array)
@@ -270,6 +282,12 @@ impl ParamKinds {
             };
             let root = f.get("parameters").unwrap_or(&Value::Null);
             let props = root.get("properties").and_then(Value::as_object);
+            if let Some(other) = other_arguments(root) {
+                let text = reads
+                    .text(other, root)
+                    .map_err(|why| ParamUnread::of_others(i, name, why))?;
+                open.insert(name.to_owned(), text.map_or(Kind::Undeclared, Kind::Text));
+            }
             let args = kinds.entry(name.to_owned()).or_default();
             for (key, schema) in props.into_iter().flatten() {
                 let text = reads
@@ -278,7 +296,7 @@ impl ParamKinds {
                 args.insert(key.clone(), kind_of(schema, text));
             }
         }
-        Ok(ParamKinds { kinds })
+        Ok(ParamKinds { kinds, open })
     }
 
     fn names(&self, name: &str) -> bool {
@@ -292,7 +310,8 @@ impl ParamKinds {
     }
 
     fn kind(&self, name: &str, key: &str) -> Option<&Kind> {
-        self.kinds.get(name)?.get(key)
+        let args = self.kinds.get(name)?;
+        args.get(key).or_else(|| self.open.get(name))
     }
 }
 
@@ -597,6 +616,15 @@ impl ParamUnread {
             why,
         }
     }
+
+    /// `why` of the arguments the tool `tools[index]`, named `name`, takes and does
+    /// not name.
+    pub(crate) fn of_others(index: usize, name: &str, why: StringUnread) -> ParamUnread {
+        ParamUnread {
+            at: format!("tools[{index}].{name}.parameters.additionalProperties"),
+            why,
+        }
+    }
 }
 
 /// Why the scans' own constructors (`of_tools`) do not fail: the message of
@@ -866,6 +894,15 @@ fn boolean(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// The text to write into `arguments` for a parameter no schema describes: the
+/// value its text is as JSON, else the text as a string.
+fn undeclared(raw: &str) -> String {
+    match json_value(raw) {
+        Some(value) => value.into_owned(),
+        None => Value::from(raw).to_string(),
+    }
+}
+
 /// The text to write into `arguments` for a JSON-typed parameter: `raw` as the
 /// model wrote it when it parses, else the same text with every control
 /// character U+0000–U+001F inside a string literal escaped (`\n`, `\r`, `\t`
@@ -1036,6 +1073,7 @@ fn parse_call(
         }
         let value = match kinds.kind(name, key) {
             Some(Kind::Text(text)) => text.json(raw),
+            Some(Kind::Undeclared) => undeclared(raw),
             Some(Kind::Bool) => {
                 boolean(raw)
                     .map(str::to_owned)
@@ -1168,6 +1206,7 @@ impl CallRead {
                             None => return parse_call(m, specials, index, kinds, framing, false),
                         },
                         Some(Kind::Text(text)) => self.call.args.push_str(&text.json(raw)),
+                        Some(Kind::Undeclared) => self.call.args.push_str(&undeclared(raw)),
                         Some(Kind::Json(_)) => match json_value(raw) {
                             Some(value) => self.call.args.push_str(&value),
                             None => return parse_call(m, specials, index, kinds, framing, false),
@@ -1219,8 +1258,8 @@ impl CallRead {
 /// The call this markup spells, as the parts structured output forces: the
 /// inverse of [`QwenScan`]. `<function=NAME>` with a `<parameter=KEY>` block
 /// per parameter as the object rule writes them — the required ones, in the
-/// schema's order, then the optional ones, each of which may be left out —
-/// each value written as the schema reads it (raw text for a string, JSON
+/// schema's order, then the optional ones, each of which may be left out
+/// (watched, in any order, [`Fun::parameters`]) — each value written as the schema reads it (raw text for a string, JSON
 /// for the rest) and framed as `framing` says ([`Framing::Lines`] a line
 /// each, [`Framing::Compact`] none between the tags, as the compact
 /// template writes them). The opener is `<tool_call>`.
@@ -1229,28 +1268,73 @@ pub(crate) fn call_parts(
     funs: &[Fun<'_>],
     mode: CallMode,
 ) -> Result<Call, Refusal> {
+    let ends = Ends {
+        close: framing.value_close(),
+        never: &[],
+    };
     let block = |a: &Arg<'_>| -> Result<Vec<Part>, Refusal> {
         let mut parts = vec![Part::Text(format!(
             "{PARAM_OPEN}{}>{}",
             a.key,
             framing.value_open()
         ))];
-        let ends = Ends {
-            close: framing.value_close(),
-            never: &[],
-        };
-        parts.extend(argument_parts(a, ends)?);
-        parts.push(Part::Text(match framing {
-            Framing::Lines | Framing::Coder => PARAM_VALUE_CLOSE.to_owned(),
-            Framing::Compact => PARAM_CLOSE.to_owned(),
-        }));
+        parts.extend(match a.takes {
+            // A boolean's text is one of the two and nothing else, whatever
+            // more a widened schema admits. A watched call may write Python's
+            // spelling, which the scan reads ([`boolean`]).
+            Takes::Boolean => match value(&a.schema, Style::Raw(ends), &a.path, Fit::Exact) {
+                Ok(parts)
+                    if !a.fit.widens()
+                        || ["const", "enum"].iter().any(|k| a.schema.get(k).is_some()) =>
+                {
+                    parts
+                }
+                exact => {
+                    if let Err(refused) = exact {
+                        a.fit.pass(refused)?;
+                    }
+                    let words = ["true", "false", "True", "False"];
+                    vec![Part::Any(
+                        words.map(|w| vec![Part::Text(w.to_owned())]).to_vec(),
+                    )]
+                }
+            },
+            // The scan reads a value of no type as JSON too.
+            Takes::Untyped if a.fit.widens() => {
+                value(&a.schema, Style::JsonInMarkup(ends), &a.path, a.fit)?
+            }
+            _ => argument_parts(a, ends)?,
+        });
+        parts.push(Part::Text(framing.value_close().to_owned()));
         Ok(parts)
     };
-    let body = call(funs, &format!("\n{FUNCTION_OPEN}"), str::to_owned, |f| {
-        let mut parts = vec![Part::Text(">\n".to_owned())];
-        parts.extend(object_parameters(&f.args, Order::Schema, &block)?);
-        parts.push(Part::Text(format!("{FUNCTION_CLOSE}\n{CALL_CLOSE}")));
+    // A parameter the tool does not name, where its schema admits one: its name
+    // up to the `>` that ends it, and its value, which the scan reads as the JSON
+    // it parses as or as text.
+    let other = |u: Undeclared<'_>| -> Result<Vec<Part>, Refusal> {
+        let mut parts = vec![
+            Part::Text(PARAM_OPEN.to_owned()),
+            u.name(Ends {
+                close: ">",
+                never: &["<", "\n", "\""],
+            }),
+            Part::Text(format!(">{}", framing.value_open())),
+        ];
+        parts.extend(undeclared_parts(&u, ends)?);
+        parts.push(Part::Text(framing.value_close().to_owned()));
         Ok(parts)
-    })?;
+    };
+    let body = call(
+        mode,
+        funs,
+        &format!("\n{FUNCTION_OPEN}"),
+        str::to_owned,
+        |f| {
+            let mut parts = vec![Part::Text(">\n".to_owned())];
+            let close = format!("{FUNCTION_CLOSE}\n{CALL_CLOSE}");
+            parts.extend(f.parameters(Order::Schema, "", &close, &block, &other)?);
+            Ok(parts)
+        },
+    )?;
     Ok(Call::opened(CALL_OPEN, mode, body))
 }

@@ -97,9 +97,10 @@ pub struct SlotConfig {
     /// [`crate::MAX_CONNECTIONS`]: `MAX_CONNECTIONS - parallel`.
     pub queue_depth: Option<usize>,
     pub picker: Box<dyn SlotPicker>,
-    /// Whether a request that follows a program takes the jump arm: the ids
-    /// the program fixes fed as one call ([`crate::genloop`]). `false` is the
-    /// step arm alone (`BLOOMERY_SCHEMAJUMP=off`).
+    /// Whether a request that follows a program, a watched call's apart, takes
+    /// the jump arm: the ids the program fixes fed as one call
+    /// ([`crate::genloop`]). `false` is the step arm alone
+    /// (`BLOOMERY_SCHEMAJUMP=off`).
     pub schema_jump: bool,
     /// Whether a long prompt that starts beside a slot that is generating or
     /// reading a long prompt runs as several calls with decode rounds between

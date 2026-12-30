@@ -355,6 +355,7 @@ fn params() -> GenParams {
         think_split: None,
         logprobs: None,
         constraint: None,
+        unheld: None,
         logit_bias: Vec::new(),
         script: None,
     }

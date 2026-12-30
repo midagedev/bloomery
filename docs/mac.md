@@ -263,11 +263,13 @@ and exits 0.
 `--draft lookup` and `--draft mtp --mtp SIDECAR` (off by default) serve with a draft, as `generate_metal --draft` runs it:
 the shared window (`serve::TargetEngine::drafted` over `runtime::Speculative` behind the width chooser, two rows a pass),
 `BLOOMERY_MTP_WIDTH=cost|fixed` as above. A greedy request is verified in passes and returns the plain server's ids, bit for bit;
-a request that samples runs plain steps. The lookup draft needs no model: its context follows the target by position, so a
+a request that samples runs plain steps, and a greedy one with tools is verified in passes while its reply is free text and steps its calls. The lookup draft needs no model: its context follows the target by position, so a
 request cut back to a checkpoint and one that samples both keep drafting. The MTP draft needs the sidecar folder; it
 rejoins a request that cuts back to a checkpoint because each checkpoint a prompt call takes keeps the target's hidden row
-of the position before it (one row of `hidden` values, written to the step arena by the cut), and it stays off after a step that
-reads the logits row until the next reset. `--cache-ram` is taken beside either draft: a state the engine saves (host
+of the position before it (one row of `hidden` values, written to the step arena by the cut). It goes on after a tool call: a
+step that reads the logits row leaves the target's hidden row where a greedy step leaves it, so each of the call's steps walks one
+row of the draft's store, and the next free text and the next turn are drafted. In a request that takes no pass (one that samples)
+such a step turns it off until the next reset. `--cache-ram` is taken beside either draft: a state the engine saves (host
 cache, slot file, cache file) carries the draft's side after the target's bytes (the MTP draft's K/V store through the
 positions it walked, the rows waiting for its next walk and their hidden rows; the lookup's context ids), so a restore
 leaves the draft where the saved sequence's stood and it proposes from the first decode step after the restoring

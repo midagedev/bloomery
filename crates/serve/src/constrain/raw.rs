@@ -10,9 +10,9 @@
 //! tag the value's tail spells across tokens, so a `<` or a line feed is text
 //! like any other until the close is whole.
 //!
-//! A token's text is its single-id decode, where the bytes of a split
-//! character read as U+FFFD: where a tag could go on with a byte past ASCII,
-//! such a token cannot be read and is no value text. A special token is no
+//! The bytes of a split character in a token read as U+FFFD: where a tag could
+//! go on with a byte past ASCII, such a token cannot be read and is no value
+//! text. A special token is no
 //! value text either. Where the close's next id is one of those (a close that
 //! holds a special token, or a character this vocabulary splits), that id
 //! ends the value and the close's ids up to `held` follow it forced: the exit.
@@ -35,6 +35,9 @@ pub(crate) struct Ends {
     /// too.
     pub never: &'static [&'static str],
 }
+
+/// U+FFFD, which half a character reads as: no tag holds it.
+const REPLACED: &[u8] = "\u{FFFD}".as_bytes();
 
 /// What a tag the automaton reaches is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,7 +298,7 @@ impl RawTags {
             .iter()
             .any(|&id| {
                 vocab.is_text(id)
-                    && match tags.run(0, vocab.piece(id)) {
+                    && match tags.run(0, vocab.bytes(id)) {
                         Run::Close(_) => true,
                         Run::Value(s) => ends_from[s],
                         Run::Refused => false,
@@ -321,19 +324,33 @@ impl RawTags {
         self.held
     }
 
-    /// Where `piece`, taken at `state`, leaves the value.
-    pub(crate) fn run(&self, mut state: usize, piece: &str) -> Run {
-        for (at, c) in piece.char_indices() {
-            if c == char::REPLACEMENT_CHARACTER && self.wild[state] {
-                return Run::Refused;
+    /// Where `piece`, taken at `state`, leaves the value: half a character in it
+    /// reads as U+FFFD.
+    pub(crate) fn run(&self, mut state: usize, piece: &[u8]) -> Run {
+        let mut at = 0;
+        for chunk in piece.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                if c == char::REPLACEMENT_CHARACTER && self.wild[state] {
+                    return Run::Refused;
+                }
+                let mut buf = [0u8; 4];
+                for &b in c.encode_utf8(&mut buf).as_bytes() {
+                    at += 1;
+                    state = usize::from(self.next[state * 256 + usize::from(b)]);
+                    match self.hit[state] {
+                        Hit::No => {}
+                        Hit::Close if !self.close_special => return Run::Close(at),
+                        Hit::Close | Hit::Never => return Run::Refused,
+                    }
+                }
             }
-            let mut buf = [0u8; 4];
-            for (k, &b) in c.encode_utf8(&mut buf).as_bytes().iter().enumerate() {
-                state = usize::from(self.next[state * 256 + usize::from(b)]);
-                match self.hit[state] {
-                    Hit::No => {}
-                    Hit::Close if !self.close_special => return Run::Close(at + k + 1),
-                    Hit::Close | Hit::Never => return Run::Refused,
+            if !chunk.invalid().is_empty() {
+                if self.wild[state] {
+                    return Run::Refused;
+                }
+                at += chunk.invalid().len();
+                for &b in REPLACED {
+                    state = usize::from(self.next[state * 256 + usize::from(b)]);
                 }
             }
         }
@@ -370,6 +387,8 @@ impl RawTags {
         if let Some(r) = &relock(&self.read)[state] {
             return r.clone();
         }
+        #[cfg(test)]
+        super::vocab::SCANS.with(|n| n.set(n.get() + 1));
         let n = vocab.n_vocab();
         let mut ok = Bits::new(n);
         let mut done = Vec::new();
@@ -378,7 +397,7 @@ impl RawTags {
             if !vocab.is_text(id32) {
                 continue;
             }
-            match self.run(state, vocab.piece(id32)) {
+            match self.run(state, vocab.bytes(id32)) {
                 Run::Value(_) => ok.set(id),
                 Run::Close(at) => done.push((id32, at)),
                 Run::Refused => {}
@@ -387,5 +406,19 @@ impl RawTags {
         let r: Read = (Arc::new(ok), done.into());
         relock(&self.read)[state] = Some(r.clone());
         r
+    }
+
+    /// How many states' tokens are read.
+    #[cfg(test)]
+    pub(crate) fn states_read(&self) -> usize {
+        relock(&self.read).iter().flatten().count()
+    }
+
+    /// Reads now the tokens of every state a value stands at, so no step reads
+    /// the vocabulary for one.
+    pub(crate) fn read_all(&self, vocab: &Vocab) {
+        for s in (0..self.hit.len()).filter(|&s| self.hit[s] == Hit::No) {
+            self.tokens(s, vocab);
+        }
     }
 }

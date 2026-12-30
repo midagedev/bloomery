@@ -108,14 +108,18 @@ fn exp_approx(d: f64) -> f64 {
 /// mass, each weight over `norm` accumulated in order, reaches `target`; all of `surv` when
 /// none does.
 pub(crate) fn keep(surv: &[Candidate], max: f32, target: f64, norm: f64) -> usize {
+    reached(surv, max, target, norm).unwrap_or(surv.len())
+}
+
+/// The shortest prefix of `surv` whose mass reaches `target`, `None` when none does. A larger
+/// `norm` never gives a shorter one: every division and sum rounds monotonically.
+pub(crate) fn reached(surv: &[Candidate], max: f32, target: f64, norm: f64) -> Option<usize> {
     let mut mass = 0.0;
-    for (i, c) in surv.iter().enumerate() {
+    let at = surv.iter().position(|c| {
         mass += weight(c.logit, max, 1.0) / norm;
-        if mass >= target {
-            return i + 1;
-        }
-    }
-    surv.len()
+        mass >= target
+    });
+    at.map(|i| i + 1)
 }
 
 /// [`keep`] decided from the normalizer's bounds alone: `Some` when every prefix up to the cut

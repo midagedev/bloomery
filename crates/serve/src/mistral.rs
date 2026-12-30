@@ -450,7 +450,7 @@ fn number_end(s: &str, at_end: bool) -> ValueEnd {
 /// `[TOOL_CALLS]` the model writes opens one call (the template writes a
 /// conversation's calls one opener each).
 pub(crate) fn call_parts(funs: &[Fun<'_>], mode: CallMode) -> Result<Call, Refusal> {
-    let body = call(funs, "", str::to_owned, |f| {
+    let body = call(mode, funs, "", str::to_owned, |f| {
         let mut parts = vec![Part::Text(ARGS.to_owned())];
         // The scan ends the arguments by the JSON value itself ([`value_end`]):
         // no tag cuts a string, a `[TOOL_CALLS]` in one is text.

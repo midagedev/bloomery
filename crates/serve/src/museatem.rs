@@ -584,7 +584,7 @@ pub(crate) fn call_parts(funs: &[Fun<'_>], mode: CallMode) -> Result<Call, Refus
         parts.push(Part::Text(format!("{PARAM_CLOSE}\n")));
         Ok(parts)
     };
-    let parts = call(funs, TO, str::to_owned, |f| {
+    let parts = call(mode, funs, TO, str::to_owned, |f| {
         let mut parts = vec![Part::Text(format!(
             "{MESSAGE}{CALLS_OPEN}\n{INVOKE_OPEN}{name}\">\n",
             name = f.name

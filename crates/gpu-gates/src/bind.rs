@@ -2170,7 +2170,9 @@ pub trait Seat: 'static {
     /// `out`, and what the draft proposed and kept. `history` comes back as
     /// it was given, the sampler with its state moved one draw a taken id.
     /// `best` is the most of a row's best logits the sampler reads
-    /// (`serve::Engine::advance_sampled`'s). Asked only of a seat that
+    /// (`serve::Engine::advance_sampled`'s). A sampler that takes a row's
+    /// argmax is told it, the row unread, and one that ends the pass keeps
+    /// nothing past its id (`serve::SamplerDraw`). Asked only of a seat that
     /// [`Seat::drafts_sampled`]; the default refuses by name.
     fn pass_sampled(
         &mut self,

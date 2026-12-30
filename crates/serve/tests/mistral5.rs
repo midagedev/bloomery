@@ -180,10 +180,8 @@ fn fold(body: &str) -> (Value, String, String, Vec<Value>) {
 /// arguments are the JSON it wrote; streamed or not, the same. Neither markup reaches the content.
 ///
 /// The request is unwatched ([`common::unwatched`]): no program reads the reply, so the ids the
-/// script holds (tekken's BPE of the whole text) reach the scan as they are. A watched call is
-/// held to its schema by a program that feeds the ids it fixes (the jump arm), which a scripted
-/// engine cannot follow over this vocabulary; the model's own call under a watch is a real-engine
-/// run, not this gate's.
+/// script holds (tekken's BPE of the whole text) reach the scan as they are. The model's own call
+/// under a watch is a real-engine run, not this gate's.
 
 #[test]
 #[ignore = "gate: just gate-serve"]

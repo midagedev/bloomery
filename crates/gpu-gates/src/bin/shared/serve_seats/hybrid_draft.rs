@@ -22,8 +22,7 @@ use runtime::prompt::CallEnd;
 use runtime::stores::PASS_ROWS;
 use runtime::width::{Choosing, Chosen, Mode as WidthMode, Rule, Seed, Wall};
 use runtime::{
-    Argmax, Draft, Sample, SampleBestPairs, Speculative, TapNeed, Target as _, Verify, Want,
-    Widths, Window,
+    Argmax, Draft, Drawn, Speculative, TapNeed, Target as _, Verify, Want, Widths, Window,
 };
 use serve::{DraftProps, Drafted, EngineProps, Sampler};
 
@@ -257,6 +256,28 @@ where
     }
 }
 
+/// `sampler`'s id after the plain step `s` just ran, whose argmax is `argmax`: that one unread where
+/// the draw takes it, else drawn from the step's row, read whole. Refused by name for a row that
+/// holds a NaN.
+pub(super) fn draw_stepped<B: ChainBody>(
+    s: &Session<B>,
+    argmax: u32,
+    history: &[u32],
+    sampler: &mut Sampler,
+) -> Result<u32, GateError> {
+    if sampler.take_argmax(argmax) {
+        return Ok(argmax);
+    }
+    let mut row = vec![0.0; s.model().n_vocab()?];
+    s.model()
+        .logits_into(&mut row)
+        .map_err(|e| format!("logits of the step: {e}"))?;
+    if let Some(i) = row.iter().position(|v| v.is_nan()) {
+        return Err(format!("the step's logit {i} is NaN").into());
+    }
+    Ok(sampler.sample_whole(&row, history))
+}
+
 /// The lookup draft of the seat's one sequence ([`HistoryDrafts::lookup`]): it proposes the id that
 /// followed the last ids' earlier occurrence in the prompt and the answer, and the target verifies
 /// it beside the last id. It holds no device state: a cut keeps its context below the position, and
@@ -395,28 +416,14 @@ where
         out: &mut Vec<u32>,
     ) -> Result<Drafted, GateError> {
         if self.blind {
-            let mut row = vec![0.0; s.model().n_vocab()?];
-            SeatDraft::step_row(self, s, last, &mut row)?;
-            if let Some(i) = row.iter().position(|v| v.is_nan()) {
-                return Err(format!("the step's logit {i} is NaN").into());
-            }
-            out.push(sampler.sample(&row, history));
+            let argmax = SeatDraft::step(self, s, last)?;
+            out.push(draw_stepped(s, argmax, history, sampler)?);
             return Ok(Drafted::default());
         }
         let (sel, from) = (s.selected(), history.len());
-        let d = if reads_best(best) {
-            let mut row = SampleRow { sampler, history };
-            self.drafts
-                .pass(s, sel, last, Taking::SampleBest(&mut row), out)
-        } else {
-            let mut draw = |row: &[f32]| {
-                let id = sampler.sample(row, history);
-                history.push(id);
-                id
-            };
-            self.drafts
-                .pass(s, sel, last, Taking::Sample(&mut draw), out)
-        };
+        let mut draw = SampleRow { sampler, history };
+        let take = Taking::Drawn(&mut draw, reads_best(best));
+        let d = self.drafts.pass(s, sel, last, take, out);
         history.truncate(from);
         d
     }
@@ -804,18 +811,11 @@ where
         out: &mut Vec<u32>,
     ) -> Result<Drafted, GateError> {
         let from = history.len();
-        let kept = if reads_best(best) {
-            let mut row = SampleRow { sampler, history };
-            let mut pick = SampleBestPairs(&mut row);
-            pass_in_turn(&mut self.spec, s, last, &mut pick, out)
-        } else {
-            let mut pick = Sample(|row: &[f32]| {
-                let id = sampler.sample(row, history);
-                history.push(id);
-                id
-            });
-            pass_in_turn(&mut self.spec, s, last, &mut pick, out)
+        let mut pick = Drawn {
+            draw: &mut SampleRow { sampler, history },
+            best: reads_best(best),
         };
+        let kept = pass_in_turn(&mut self.spec, s, last, &mut pick, out);
         history.truncate(from);
         Ok(drafted(kept?))
     }

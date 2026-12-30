@@ -13,11 +13,12 @@ use super::part_tests::{round, worker_over};
 use super::stale_tests::submit;
 use super::{Action, Msg, ParkTable, Pending, Submit, Turns, Worker};
 use crate::api::relock;
+use crate::constrain::tests::freetext::held::{self, Drafts};
 use crate::engine::{
     CacheNote, Drafted, Engine, EngineError, HostReads, RefusedGrowth, RoomAsk, Sampler,
     SamplingParams, Saved, SharedPrefix, SlotPass, SlotRow, StateError, Tokenizer, advance_row,
 };
-use crate::genloop::{GenError, Slot, sampler_of};
+use crate::genloop::{GenError, GenParams, Slot, sampler_of};
 use crate::media::{Held, MediaFeed};
 use crate::mock::DraftMock;
 use crate::sched::{Reserve, Use};
@@ -302,10 +303,22 @@ impl Engine for Paged {
         if let Err(e) = self.grow(&[(self.cur, rows)]) {
             return (Err(e), history, sampler);
         }
-        let r = if rows == 1 {
+        let r = if rows == 1 && sampler.takes_argmax() {
+            let step = self.inner.next(last, None).map(|id| {
+                sampler.took(id);
+                out.push(id);
+                Drafted::default()
+            });
+            (step, history, sampler)
+        } else if rows == 1 {
             let mut row = vec![0.0; self.inner.tokenizer().n_vocab()];
-            let step = self.inner.next(last, Some(&mut row)).map(|_| {
-                out.push(sampler.sample(&row, &history));
+            let step = self.inner.next(last, Some(&mut row)).map(|g| {
+                let id = if sampler.take_argmax(g) {
+                    g
+                } else {
+                    sampler.sample_whole(&row, &history)
+                };
+                out.push(id);
                 Drafted::default()
             });
             (step, history, sampler)
@@ -317,6 +330,9 @@ impl Engine for Paged {
     }
     fn drafts_sampled(&self) -> bool {
         self.inner.drafts_sampled()
+    }
+    fn drafts_watched(&self) -> bool {
+        self.inner.drafts_watched()
     }
     fn slot_drafts(&self) -> bool {
         self.inner.slot_drafts()
@@ -1119,6 +1135,161 @@ fn a_pass_with_room_for_one_row_runs_without_its_draft() {
         assert_eq!(run(just, true), free, "sampled {sampled}");
         assert_eq!(run(just, false), Ended::Full(0), "sampled {sampled}");
         assert_eq!(run(just - 1, true), Ended::Full(0), "sampled {sampled}");
+    }
+}
+
+/// The `i`-th prompt of [`held::engine`] with one of its [`held::requests`], started as the loop starts it.
+fn start_held(w: &mut Worker, i: u8, p: &GenParams) -> (usize, mpsc::Receiver<(usize, Msg)>) {
+    let (mut sub, rx) = submit(0);
+    (sub.p, sub.sampler) = (p.clone(), held::sampler(p));
+    let (slot, ids, sub) = admitted(w, &held::prompt(i), sub);
+    assert!(w.start(slot, &ids, sub).is_ok_and(|ran| ran), "it runs");
+    (slot, rx)
+}
+
+/// A worker of `slots` slots over a [`Paged`] [`held::engine`] on the arm `jump` names, its room and what it
+/// did.
+fn held_over(
+    drafts: Drafts,
+    slots: usize,
+    plain: bool,
+    jump: bool,
+) -> (Worker, Arc<AtomicUsize>, Arc<Mutex<Vec<Did>>>) {
+    let (mut engine, pool, log) = Paged::new(held::engine(drafts, slots), usize::MAX);
+    engine.plain = plain.then(|| vec![false; slots]);
+    let mut w = worker_over(Box::new(engine), slots);
+    w.slot = w.slot.schema_jump(jump);
+    (w, pool, log)
+}
+
+/// The arms a held call runs on: stepped or drafted, and with the program's runs fed ahead or picked.
+fn held_arms() -> impl Iterator<Item = (Drafts, bool)> {
+    [Drafts::None, Drafts::Greedy, Drafts::Sampled]
+        .into_iter()
+        .flat_map(|drafts| [false, true].map(|jump| (drafts, jump)))
+}
+
+/// A round refused for one slot's room while each slot has a held call open, its arguments out of the
+/// schema's order, ends that slot's request alone. The others' rows are made again and their calls go on as
+/// if nothing was refused: the same names, each once, the same values, greedy and sampled.
+///
+/// Mutant: `Gen::not_passed` doing nothing (the picks lent to the refused round stay out: the other slots'
+/// answers end where it was refused).
+#[test]
+fn a_refused_round_leaves_the_other_slots_held_calls_as_they_were() {
+    let (prompt, answer) = (held::prompt(0).len(), held::answer());
+    let [greedy, sampled] = held::requests();
+    for (drafts, jump) in held_arms() {
+        let (mut pools, mut inside) = (0, 0);
+        // Room for two answers whole with the rows of a last pass each, and for part of the third's call.
+        let two = 2 * (prompt + answer.len() + 3);
+        for pool in (two..3 * (prompt + answer.len()) - 12).step_by(7) {
+            let what = format!("{drafts:?} jump={jump} pool {pool}");
+            let (mut w, room, log) = held_over(drafts, 3, false, jump);
+            room.store(pool, SeqCst);
+            let clients: Vec<_> = (0..)
+                .zip([&greedy, &sampled, &greedy])
+                .map(|(i, p)| start_held(&mut w, i, p))
+                .collect();
+            let mut ends: Vec<Option<Ended>> = vec![None, None, None];
+            while !w.active.is_empty() {
+                round(&mut w);
+                for ((_, rx), end) in clients.iter().zip(&mut ends) {
+                    let Some(e) = ended(rx) else { continue };
+                    if matches!(e, Ended::Full(_)) {
+                        // Where the others' calls stood: the ids their slots hold past the prompt.
+                        inside += (w.active.iter())
+                            .filter(|a| {
+                                let at = w.slot.held_of(a.slot).ids.len() - prompt;
+                                held::call_ids().contains(&at)
+                            })
+                            .count();
+                    }
+                    *end = Some(e);
+                }
+            }
+            assert!(relock(&w.sh.fatal).is_none(), "{what}: the server is up");
+            let whole = |e: &&Option<Ended>| matches!(e, Some(Ended::Whole(ids)) if ids.starts_with(&answer));
+            let full = (ends.iter().flatten()).filter(|e| matches!(e, Ended::Full(_)));
+            let (whole, full) = (ends.iter().filter(whole).count(), full.count());
+            assert_eq!(whole + full, 3, "{what}: {ends:?}");
+            assert!(full <= 1, "{what}: {ends:?}");
+            let refused = relock(&log).iter().any(|d| matches!(d, Did::Refused(..)));
+            assert!(refused || full == 0, "{what}");
+            pools += 1;
+        }
+        // Most refusals found both the others inside their calls, at each of the arms.
+        assert!(
+            inside > pools,
+            "{drafts:?} jump={jump}: {inside} open calls at a refusal in {pools} pools"
+        );
+    }
+}
+
+/// A call refused for room while its request has a held call open is made again once an idle slot gave its
+/// memory, wherever in the call that falls, inside a name among them: a step, a drafted pass that draws, and a
+/// run the program feeds ahead. The answer is the one a run nothing was refused in gives.
+///
+/// Mutants: `Slot::call` refusing at once (a `Full` end); `Slot::advance_sampled` keeping the history of a
+/// pass that was refused (an empty one lent to the next).
+#[test]
+fn a_held_call_goes_on_after_an_idle_slot_gave_its_memory() {
+    let (prompt, answer) = (held::prompt(0).len(), held::answer());
+    // A pass asks for this many rows past the one it feeds.
+    let past = 3;
+    let requests = held::requests();
+    for (drafts, jump) in held_arms() {
+        for (p, sampled) in requests.iter().zip([false, true]) {
+            for at in held::call_ids().step_by(7) {
+                let what = format!("{drafts:?} jump={jump} sampled={sampled} at {at}");
+                let (mut w, room, log) = held_over(drafts, 2, false, jump);
+                let (idle, rx) = start_held(&mut w, 0, &requests[0]);
+                assert!(matches!(run_out(&mut w, &rx), Ended::Whole(_)), "{what}");
+                // What the first request left on its slot, at most, and the second's up to `at`.
+                room.store(prompt + answer.len() + past + prompt + at, SeqCst);
+                let (slot, rx) = start_held(&mut w, 1, p);
+                assert_ne!(slot, idle, "{what}");
+                relock(&log).clear();
+                match run_out(&mut w, &rx) {
+                    Ended::Whole(ids) => assert_eq!(ids[..answer.len()], answer, "{what}"),
+                    e @ Ended::Full(_) => panic!("{what}: {e:?}"),
+                }
+                let did = relock(&log).clone();
+                let gave: Vec<&Did> = (did.iter())
+                    .filter(|d| matches!(d, Did::Refused(..) | Did::Reset(_)))
+                    .collect();
+                if at + 2 * past < answer.len() {
+                    let refused = Did::Refused(vec![slot], slot);
+                    assert_eq!(gave, [&refused, &Did::Reset(idle)], "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// A drafted pass inside a held call with room for its first row alone runs that row, its id the program's
+/// pick as in a pass: the call ends as it ends with room to spare. Mutant: `Slot::call` never asking
+/// [`Engine::plain_passes`] (a `Full` end).
+#[test]
+fn a_held_call_ends_without_its_draft_where_one_row_fits() {
+    let (prompt, answer) = (held::prompt(0).len(), held::answer());
+    for (p, sampled) in held::requests().iter().zip([false, true]) {
+        for (pool, plain, whole) in [
+            // Every row the answer feeds, and none of a window past its end.
+            (prompt + answer.len(), true, true),
+            (prompt + answer.len(), false, false),
+            (prompt + answer.len() - 1, true, false),
+        ] {
+            let what = format!("sampled={sampled} pool={pool} plain={plain}");
+            let (mut w, room, _) = held_over(Drafts::Sampled, 1, plain, false);
+            room.store(pool, SeqCst);
+            let (_, rx) = start_held(&mut w, 0, p);
+            match run_out(&mut w, &rx) {
+                Ended::Whole(ids) if whole => assert_eq!(ids[..answer.len()], answer, "{what}"),
+                Ended::Full(0) if !whole => {}
+                e => panic!("{what}: {e:?}"),
+            }
+        }
     }
 }
 

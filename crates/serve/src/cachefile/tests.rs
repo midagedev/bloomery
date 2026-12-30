@@ -83,6 +83,13 @@ fn peak_bytes<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (out, PEAK.with(Cell::get))
 }
 
+/// Runs `f` and returns what it returned and the bytes this thread allocated in it and still holds, with
+/// [`peak_bytes`]'s count.
+pub(crate) fn allocated<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let (out, _) = peak_bytes(f);
+    (out, LIVE.with(Cell::get))
+}
+
 type Edit = fn(&mut Value);
 
 // ---------------------------------------------------------------- fixtures

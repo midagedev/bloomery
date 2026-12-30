@@ -57,8 +57,8 @@ use runtime::prompt::CallEnd;
 use runtime::stores::PASS_ROWS;
 use runtime::width::{Choosing, Chosen, Clock, Mode as WidthMode, Wall};
 use runtime::{
-    Advance, Argmax, BestPick, Committed, Draft, HistoryDraft, Lookup, Pick, Plain, RowLogits,
-    Rule, Sample, SampleBestPairs, Speculative, Target, Verify, Want, WidthError, Widths, Window,
+    Advance, Argmax, BestPick, Committed, Draft, Drawn, HistoryDraft, Lookup, Pick, Plain,
+    RowLogits, Rule, Speculative, Target, Verify, Want, WidthError, Widths, Window,
 };
 use serve::{DraftProps, Drafted, EngineProps, Sampler};
 
@@ -77,25 +77,57 @@ pub(crate) type History<T> = fn(&T) -> Option<&[u32]>;
 pub(crate) enum Taking<'a> {
     /// The row's argmax.
     Argmax,
-    /// Drawn from the row's logits, read whole.
-    Sample(&'a mut dyn FnMut(&[f32]) -> u32),
-    /// Drawn from the row read as its best logits (compact pairs when the
-    /// sampler supports [`serve::SamplerDraw::sample_best`], falling back to
-    /// the scattered best row), for a draw that reads only those
-    /// ([`reads_best`]).
-    SampleBest(&'a mut dyn BestPick),
+    /// A request's draw ([`Drawn`]): the row's argmax unread where the draw
+    /// takes it, else its own id from the row, read as its best logits
+    /// (compact pairs when the sampler supports
+    /// [`serve::SamplerDraw::sample_best`], falling back to the scattered
+    /// best row) where the draw reads only those ([`reads_best`], the second
+    /// field), or whole.
+    Drawn(&'a mut dyn BestPick, bool),
 }
 
 /// Bridges a `serve::Sampler` and its pass `history` to [`runtime::BestPick`]
 /// so both single-slot passes ([`SlotDrafts::pass_sampled`]) and multi-slot
 /// rounds (`rounds::pass_slots_round`) sample directly from compact best pairs
-/// when supported, falling back to the scattered best row otherwise.
+/// when supported, falling back to the scattered best row, or to the row whole
+/// where the sampler asks for it ([`serve::SamplerDraw::reads_whole`]).
 pub(crate) struct SampleRow<'a> {
     pub(crate) sampler: &'a mut Sampler,
     pub(crate) history: &'a mut Vec<u32>,
 }
 
 impl BestPick for SampleRow<'_> {
+    fn takes_argmax(&self) -> bool {
+        self.sampler.takes_argmax()
+    }
+
+    fn took(&mut self, argmax: u32) {
+        self.sampler.took(argmax);
+        self.history.push(argmax);
+    }
+
+    fn take_argmax(&mut self, argmax: u32) -> bool {
+        let takes = self.sampler.take_argmax(argmax);
+        if takes {
+            self.history.push(argmax);
+        }
+        takes
+    }
+
+    fn ends_pass(&mut self) -> bool {
+        self.sampler.ends_pass()
+    }
+
+    fn reads_whole(&mut self) -> bool {
+        self.sampler.reads_whole()
+    }
+
+    fn pick_whole(&mut self, row: &[f32]) -> u32 {
+        let id = self.sampler.sample_whole(row, self.history);
+        self.history.push(id);
+        id
+    }
+
     fn pick_row(&mut self, row: &[f32]) -> u32 {
         let id = self.sampler.sample(row, self.history);
         self.history.push(id);
@@ -115,6 +147,10 @@ impl BestPick for SampleRow<'_> {
 pub(crate) fn reads_best(best: Option<usize>) -> bool {
     best.is_some_and(|k| k <= best::BEST)
 }
+
+// A pass inside a tool call asks for this many: past the card's list its rows would all be read
+// whole.
+const _: () = assert!(serve::HELD_BEST <= best::BEST);
 
 /// A slot's history-draft window behind its width chooser, as [`HistoryDrafts`]
 /// drives it: a trait object, so the owner is generic over its target alone,
@@ -189,10 +225,9 @@ where
     ) -> Result<Committed, GateError> {
         Ok(match take {
             Taking::Argmax => pass_in_turn(self, t, last, &mut Argmax, out),
-            Taking::Sample(f) => {
-                pass_in_turn(self, t, last, &mut Sample(|row: &[f32]| f(row)), out)
+            Taking::Drawn(draw, best) => {
+                pass_in_turn(self, t, last, &mut Drawn { draw, best }, out)
             }
-            Taking::SampleBest(f) => pass_in_turn(self, t, last, &mut SampleBestPairs(f), out),
         }?)
     }
 
@@ -200,8 +235,7 @@ where
         let argmax = t.step(last, Want::Argmax)?.argmax();
         Ok(match take {
             Taking::Argmax => argmax,
-            Taking::Sample(f) => Sample(|row: &[f32]| f(row)).pick(t, 0, argmax)?,
-            Taking::SampleBest(f) => SampleBestPairs(f).pick(t, 0, argmax)?,
+            Taking::Drawn(draw, best) => Drawn { draw, best }.pick(t, 0, argmax)?,
         })
     }
 
@@ -400,7 +434,7 @@ impl<T> HistoryDrafts<T> {
     }
 
     /// Whether a pass can take each row's id by a draw from the row's logits
-    /// ([`Taking::Sample`], [`Taking::SampleBest`]): a window within the captured pass
+    /// ([`Taking::Drawn`]): a window within the captured pass
     /// ([`PASS_ROWS`] rows) can. A wide window's widest proposal is walked as one wide pass
     /// ([`Verify::verify_wide`]) that keeps no row's logits, only each row's argmax; a proposal of
     /// up to [`PASS_ROWS`] − 1 ids on the same window verifies captured and keeps them. The rule is
@@ -1252,11 +1286,10 @@ where
 
     /// One sampled pass on `slot`, the session's selected one, from `last`
     /// (`serve::Engine::advance_sampled`): [`SlotDrafts::pass_taking`] with
-    /// each row's id drawn by `sampler` from that row's logits, given
-    /// `history` and the ids this pass took before it; each row read as its
-    /// best logits when the sampler reads at most `best` of them and the
-    /// card's best read holds that many ([`reads_best`]). `history` comes
-    /// back as it was given.
+    /// each row's id taken by `sampler` ([`Drawn`]), given `history` and the
+    /// ids this pass took before it; each row read as its best logits when
+    /// the sampler reads at most `best` of them and the card's best read
+    /// holds that many ([`reads_best`]). `history` comes back as it was given.
     #[allow(
         clippy::too_many_arguments,
         reason = "the sampled pass's operands, as `Seat::pass_sampled` names them"
@@ -1271,23 +1304,11 @@ where
         best: Option<usize>,
         out: &mut Vec<u32>,
     ) -> Result<Drafted, GateError> {
-        let from = history.len();
-        let d = if reads_best(best) {
-            let mut row = SampleRow { sampler, history };
-            match &mut self.history_drafts {
-                Some(l) => l.pass(s, slot, last, Taking::SampleBest(&mut row), out),
-                None => self.pass_taking(s, slot, last, &mut SampleBestPairs(&mut row), out),
-            }
-        } else {
-            let mut draw = |row: &[f32]| {
-                let id = sampler.sample(row, history);
-                history.push(id);
-                id
-            };
-            match &mut self.history_drafts {
-                Some(l) => l.pass(s, slot, last, Taking::Sample(&mut draw), out),
-                None => self.pass_taking(s, slot, last, &mut Sample(&mut draw), out),
-            }
+        let (from, best) = (history.len(), reads_best(best));
+        let draw = &mut SampleRow { sampler, history };
+        let d = match &mut self.history_drafts {
+            Some(l) => l.pass(s, slot, last, Taking::Drawn(draw, best), out),
+            None => self.pass_taking(s, slot, last, &mut Drawn { draw, best }, out),
         };
         history.truncate(from);
         d
@@ -2107,9 +2128,9 @@ mod tests {
         t.begin(&mut l, 0);
         let (pos, context) = (t.pos, l.windows[0].history().context().to_vec());
         let last = t.id(pos);
-        let mut draw = |_: &[f32]| 0_u32;
         let mut out = Vec::new();
-        for take in [Taking::Sample(&mut draw), Taking::SampleBest(&mut NoBest)] {
+        for best in [false, true] {
+            let take = Taking::Drawn(&mut NoRow, best);
             let e = l.pass(&mut t, 0, last, take, &mut out).unwrap_err();
             assert_eq!(
                 e.to_string(),
@@ -2128,9 +2149,65 @@ mod tests {
         assert!(t.pos > pos, "the greedy pass ran");
     }
 
+    /// A sampler that takes its rows' argmaxes drafts as the greedy pass does, no row's logits
+    /// read, each kept id in its history, and a pass it ends keeps nothing past that id though the
+    /// proposal held the next. Mutant: `SampleRow` that leaves `ends_pass` or `takes_argmax` to
+    /// [`BestPick`]'s defaults.
+    #[test]
+    fn a_draw_that_takes_argmaxes_drafts_as_the_greedy_pass() {
+        struct Ending {
+            ends: u32,
+            last: Option<u32>,
+        }
+        impl serve::SamplerDraw for Ending {
+            fn takes_argmax(&self) -> bool {
+                true
+            }
+            fn took(&mut self, argmax: u32) {
+                self.last = Some(argmax);
+            }
+            fn ends_pass(&mut self) -> bool {
+                self.last == Some(self.ends)
+            }
+            fn sample(&mut self, _: &[f32], _: &[u32]) -> u32 {
+                unreachable!()
+            }
+        }
+        let pass = |ends: Option<u32>| {
+            let clock = Rc::new(Cell::new(Duration::ZERO));
+            let ids: Rc<[u32]> = Rc::new([1_u32, 2, 3, 4]);
+            let mut t = Position::new(&ids, &clock);
+            let mut l = recalls(1, &clock);
+            t.begin(&mut l, 0);
+            while (t.pos as usize) < 3 * ids.len() {
+                t.pass(&mut l, 0);
+            }
+            let (from, last, mut out) = (t.pos, t.id(t.pos), Vec::new());
+            let mut history = vec![9];
+            if let Some(ends) = ends {
+                let mut sampler: Sampler = Box::new(Ending { ends, last: None });
+                let mut row = SampleRow {
+                    sampler: &mut sampler,
+                    history: &mut history,
+                };
+                l.pass(&mut t, 0, last, Taking::Drawn(&mut row, true), &mut out)
+                    .unwrap();
+                assert_eq!(history[1..], out, "the history holds the ids the pass kept");
+            } else {
+                l.pass(&mut t, 0, last, Taking::Argmax, &mut out).unwrap();
+            }
+            assert_eq!(t.pos - from, u32::try_from(out.len()).unwrap());
+            out
+        };
+        let greedy = pass(None);
+        assert!(greedy.len() > 3, "ids to keep past the end: {greedy:?}");
+        assert_eq!(pass(Some(u32::MAX)), greedy);
+        assert_eq!(pass(Some(greedy[2])), greedy[..3]);
+    }
+
     /// A draw nothing reads: the wide window's refusal comes before any row is.
-    struct NoBest;
-    impl BestPick for NoBest {
+    struct NoRow;
+    impl BestPick for NoRow {
         fn pick_row(&mut self, _: &[f32]) -> u32 {
             unreachable!()
         }

@@ -9,18 +9,23 @@
 //!   may be left out — llama.cpp's object rule), arrays with `items`,
 //!   `anyOf`, `$ref` into the schema, string, integer and boolean enums,
 //!   `const`, booleans, null, integers, numbers and free strings with an
-//!   optional `maxLength`; anything else is a 400 naming the keyword.
+//!   optional `maxLength`; anything else is a 400 naming the keyword. The calls
+//!   a `tool_choice: auto` request may write read a wider schema instead, their
+//!   properties in any order ([`schema::Fit`], [`set`]).
 //! - [`program`]: the program as ids, built with the serve `Tokenizer`, and
 //!   the [`Walk`] over it that picks every token. A forced text is one id
 //!   after another, a choice is a trie, a free string or number takes any
 //!   token of its class and ends on a token that opens the text after it, and
 //!   a fork's options are followed side by side until the ids part them.
+//! - [`set`]: an object's members in any order, and what the walk remembers of
+//!   those it has written.
 //! - [`raw`]: a raw value's automaton over its format's tags, which says
 //!   what text the value may hold and where it ends.
 //! - [`jsonstr`]: a free JSON string body's automaton — JSON's escapes across
 //!   tokens, and inside markup none of the format's tags.
 //! - [`vocab`]: the vocabulary read once at bind, which the JSON string bodies
 //!   and the raw values' automata are read over.
+//! - [`kept`]: the programs of the tools the last requests brought.
 //! - [`limits`]: how deep, how long and how wide one request's schemas may make
 //!   any of this.
 //!
@@ -50,25 +55,34 @@
 //! The jump arm feeds a run of ids the program fixes ([`Walk::forced_run`])
 //! as one prompt call instead of one step each, and reads the next decision
 //! from the row of the step that closes the run. It takes the same picks as
-//! the step arm from the same rows: nothing is taken back.
+//! the step arm from the same rows: nothing is taken back. A watched call takes
+//! the step arm: the model writes the text the program fixes, in the ids it
+//! spells it in ([`Walk::choose_fixed`]).
 
 mod jsonstr;
+mod kept;
 mod limits;
 mod program;
 mod raw;
 mod schema;
+mod set;
 mod vocab;
 
+#[cfg(test)]
+pub(crate) use kept::request;
+pub(crate) use kept::{KEPT_BYTES, Kept};
 pub(crate) use limits::{DEPTH_MAX, READ_STEPS_MAX, REREAD_MAX};
 #[cfg(test)]
 pub(crate) use program::Kid;
 pub(crate) use program::{
     Constraint, Decision, Draw, Part, PickError, StepError, Style, Walk, Watch, exp_sum,
+    spaced_value,
 };
 pub(crate) use raw::Ends;
 pub(crate) use schema::{
-    Arg, Ask, Call, CallMode, Fun, Order, ReplyKind, any_start, call, is_text, object_parameters,
-    reply_kind, request, value,
+    Arg, Ask, Asked, Call, CallMode, Fit, Fun, Leaf, Order, ReplyKind, Takes, Undeclared,
+    any_start, call, grouped, is_text, leaves, object_parameters, other_arguments, reply_kind,
+    value,
 };
 pub(crate) use vocab::{Bits, Vocab};
 
@@ -84,7 +98,8 @@ pub(crate) struct Refusal {
     /// The request is valid and names a keyword or shape the compiler does
     /// not serve (a schema keyword outside the subset, text the vocabulary
     /// cannot spell). A forced choice refuses it all the same; a watched
-    /// call serves it with no watch.
+    /// call is held to a wider schema, and where nothing wider holds it either
+    /// is served with no watch.
     pub outside_subset: bool,
     /// The path of the request field refused (`response_format.json_schema.schema.items`),
     /// when the refusal is about one.
@@ -111,4 +126,4 @@ impl Refusal {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
