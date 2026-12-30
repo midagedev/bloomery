@@ -419,6 +419,7 @@ impl<'a> SecondSlot<'a> {
             erase: true,
             pass: self.pass,
             twist: Twist::default(),
+            past_eos: false,
         }
     }
 }
@@ -1244,6 +1245,9 @@ pub struct Slots<'a> {
     pub pass: Pass,
     /// The twist pair's requests the server does not take, each with its reason.
     pub twist: Twist,
+    /// Whether the plain requests of the clause go on past an end-of-text id (`ignore_eos`): for a file
+    /// that ends one of them at once, so that two answers never run together.
+    pub past_eos: bool,
 }
 
 /// The requests of the clause's twist pair a seat cannot run through the common server, each a
@@ -1257,6 +1261,15 @@ pub struct Twist {
 }
 
 impl<'a> Slots<'a> {
+    /// One plain greedy request of the clause.
+    fn plain(&self, prompt: &str, n: u64) -> serde_json::Value {
+        let mut body = plain_body(prompt, n);
+        if self.past_eos {
+            body["ignore_eos"] = json!(true);
+        }
+        body
+    }
+
     /// The seat of `c`: `bloomery-serve --model <c.model> -m <the profile's file>`.
     pub fn of(c: &'a Clauses, pass: Pass) -> Slots<'a> {
         Slots {
@@ -1268,6 +1281,7 @@ impl<'a> Slots<'a> {
             erase: true,
             pass,
             twist: Twist::default(),
+            past_eos: false,
         }
     }
 }
@@ -1726,7 +1740,7 @@ pub fn slots_together_as_alone(s: &Slots, dir: &Path) -> Result<bool, GateError>
         };
         let od = d.join("one");
         let mut turns = 0;
-        for (i, body) in pair_bodies().iter().enumerate() {
+        for (i, body) in pair_bodies(s).iter().enumerate() {
             let r = match ran(&addr, &od, &format!("turn_{i}"), body) {
                 Ok(r) => r,
                 Err(e) => {
@@ -1765,7 +1779,7 @@ fn two_slot_steps(
     ok: &mut bool,
 ) -> Result<[Vec<u32>; 2], GateError> {
     let td = d.join("two");
-    let pair_bodies = pair_bodies();
+    let pair_bodies = pair_bodies(s);
     let addr = two.addr.clone();
     let first = together(
         &addr,
@@ -1899,6 +1913,7 @@ pub fn slots_together_keep_their_own(
         erase: s.erase,
         pass: s.pass,
         twist: s.twist,
+        past_eos: s.past_eos,
     };
     let (served, addr, err_log) = slots_server(&unset, &d, "two", 2, false)?;
     let mut two = Two {
@@ -1983,11 +1998,8 @@ pub fn slots_together_keep_their_own(
 }
 
 /// The two greedy requests of steps 1 to 3.
-fn pair_bodies() -> [serde_json::Value; 2] {
-    [
-        plain_body(TOGETHER_P[0], TOGETHER_N),
-        plain_body(TOGETHER_P[1], TOGETHER_N),
-    ]
+fn pair_bodies(s: &Slots) -> [serde_json::Value; 2] {
+    TOGETHER_P.map(|p| s.plain(p, TOGETHER_N))
 }
 
 /// The twist pair (step 4 of [`slots_together_as_alone`]) on the two-slot server `two`.
@@ -2003,7 +2015,7 @@ fn twist_pair(s: &Slots, two: &mut Two, dir: &Path) -> Result<bool, GateError> {
             "additionalProperties": false,
         } } },
     });
-    let mut lang_body = plain_body(TOGETHER_P[1], TWIST_LANG_N);
+    let mut lang_body = s.plain(TOGETHER_P[1], TWIST_LANG_N);
     lang_body["output_lang"] = json!("ko");
     // A request the seat cannot run through the common server is replaced by a plain one, so the
     // pair still runs; the reason is printed.
@@ -2011,14 +2023,14 @@ fn twist_pair(s: &Slots, two: &mut Two, dir: &Path) -> Result<bool, GateError> {
         None => (jump_body, "schema jump"),
         Some(why) => {
             println!("slots: twist: the schema request is skipped: {why}");
-            (plain_body(TOGETHER_P[0], TOGETHER_N), "plain")
+            (s.plain(TOGETHER_P[0], TOGETHER_N), "plain")
         }
     };
     let (b_body, b_what) = match s.twist.lang {
         None => (lang_body, "output_lang ko"),
         Some(why) => {
             println!("slots: twist: the output-language request is skipped: {why}");
-            (plain_body(TOGETHER_P[1], TWIST_LANG_N), "plain")
+            (s.plain(TOGETHER_P[1], TWIST_LANG_N), "plain")
         }
     };
     // The long request first, the short one posted once the long one decodes: the short one's

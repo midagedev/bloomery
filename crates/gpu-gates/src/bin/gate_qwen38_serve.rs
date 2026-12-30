@@ -8628,6 +8628,7 @@ mod gate {
                     erase: true,
                     pass: Pass::One,
                     twist: serve_gate::Twist::default(),
+                    past_eos: false,
                 },
                 &a.dir,
             )?,
