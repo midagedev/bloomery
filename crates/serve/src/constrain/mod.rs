@@ -25,6 +25,7 @@
 //!   tokens, and inside markup none of the format's tags.
 //! - [`vocab`]: the vocabulary read once at bind, which the JSON string bodies
 //!   and the raw values' automata are read over.
+//! - [`kept`]: the programs of the tools the last requests brought.
 //! - [`limits`]: how deep, how long and how wide one request's schemas may make
 //!   any of this.
 //!
@@ -57,6 +58,7 @@
 //! the step arm from the same rows: nothing is taken back.
 
 mod jsonstr;
+mod kept;
 mod limits;
 mod program;
 mod raw;
@@ -64,6 +66,9 @@ mod schema;
 mod set;
 mod vocab;
 
+#[cfg(test)]
+pub(crate) use kept::request;
+pub(crate) use kept::{KEPT_BYTES, Kept};
 pub(crate) use limits::{DEPTH_MAX, READ_STEPS_MAX, REREAD_MAX};
 #[cfg(test)]
 pub(crate) use program::Kid;
@@ -75,7 +80,7 @@ pub(crate) use raw::Ends;
 pub(crate) use schema::{
     Arg, Ask, Asked, Call, CallMode, Fit, Fun, Leaf, Order, ReplyKind, Takes, Undeclared,
     any_start, call, grouped, is_text, leaves, object_parameters, other_arguments, reply_kind,
-    request, value,
+    value,
 };
 pub(crate) use vocab::{Bits, Vocab};
 

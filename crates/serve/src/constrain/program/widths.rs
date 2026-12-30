@@ -353,7 +353,7 @@ fn ended(walk: &Walk, h: &Head) -> Option<Vec<u32>> {
         .into_iter()
         .filter(|&(id, at)| {
             let mut out = Heads::default();
-            walk.eat(after.clone(), &walk.vocab.piece(id)[at..], id, &mut out);
+            walk.eat(after.clone(), &walk.vocab.bytes(id)[at..], id, &mut out);
             !out.is_empty()
         })
         .map(|(id, _)| id)

@@ -14,7 +14,10 @@
 //! - A name the object does not declare is written where its schema admits one
 //!   ([`Set::other`]), and is held to be that: the text of a declared name, or of
 //!   one the call has written, does not end it ([`Names`]). So a declared value
-//!   is always written as its own schema says, and no name twice.
+//!   is always written as its own schema says, and no name twice. A name is
+//!   compared whole, not a token at a time: a vocabulary may cut its characters.
+//!   A declared name in another of JSON's spellings, with an escape in it, is that
+//!   member's all the same ([`Names::respelt`]).
 //! - JSON's whitespace ([`Blank`]) is the model's own, a pretty-printed object
 //!   as much as a compact one, up to a bound a model that would go on for ever
 //!   ends at.
@@ -67,22 +70,43 @@ impl Names {
         }
     }
 
-    /// The name `text` spells, where an undeclared member may have it beside
-    /// those `written` holds: one the call has written is a second value for it,
-    /// which the scans refuse or drop the first for, and between tags a name of
+    /// The bytes of the declared names.
+    pub(super) fn bytes(&self) -> usize {
+        let texts = self.declared.iter().map(|n| n.len()).sum::<usize>();
+        size_of_val(&*self.declared) + texts
+    }
+
+    /// The name the bytes `said` spell, as the reader of the reply sees it: whole,
+    /// however the tokens cut its characters. `None` where they are no name.
+    fn spelt(&self, said: &[u8]) -> Option<Box<str>> {
+        let text = String::from_utf8_lossy(said);
+        if self.json {
+            let name = serde_json::from_str::<String>(&format!("\"{text}\"")).ok()?;
+            return Some(name.into());
+        }
+        Some(text.into())
+    }
+
+    /// The name the bytes `said` spell, where an undeclared member may have it
+    /// beside those `written` holds: one the call has written is a second value for
+    /// it, which the scans refuse or drop the first for, and between tags a name of
     /// no character is none.
-    pub(super) fn read(&self, text: &str, written: Option<&Written>) -> Option<Box<str>> {
-        let name: Box<str> = if self.json {
-            serde_json::from_str::<String>(&format!("\"{text}\""))
-                .ok()?
-                .into()
-        } else {
-            text.into()
-        };
+    pub(super) fn read(&self, said: &[u8], written: Option<&Written>) -> Option<Box<str>> {
+        let name = self.spelt(said)?;
         let free = self.declared.binary_search(&name).is_err()
             && !written.is_some_and(|w| w.names.contains(&name))
             && (self.json || !name.is_empty());
         free.then_some(name)
+    }
+
+    /// The declared name the bytes `said` spell, where JSON has more than one
+    /// spelling of it: an escape in it, or a `<`, which the program writes as one.
+    pub(super) fn respelt(&self, said: &[u8]) -> Option<Box<str>> {
+        if !self.json || !said.iter().any(|b| b"\\<".contains(b)) {
+            return None;
+        }
+        let name = self.spelt(said)?;
+        self.declared.binary_search(&name).is_ok().then_some(name)
     }
 }
 
@@ -161,8 +185,8 @@ pub(super) struct Blank {
 impl Blank {
     /// Where the run stands after the whitespace `text` begins with, and the
     /// bytes of it.
-    pub(super) fn run(mut self, text: &str) -> (Blank, usize) {
-        for (at, b) in text.bytes().enumerate() {
+    pub(super) fn run(mut self, text: &[u8]) -> (Blank, usize) {
+        for (at, &b) in text.iter().enumerate() {
             let on = match b {
                 b' ' | b'\t' | b'\r' => true,
                 b'\n' => !self.line,

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use super::super::tests::widened::WATCHED;
 use super::super::tests::{PieceTok, Pieces, STOP_PIECE, request};
 use super::super::{Ask, Fit, schema};
 use super::tests::Rng;
@@ -115,10 +116,38 @@ fn walks(tok: &Arc<dyn Tokenizer>) -> Vec<(String, Walk)> {
     walks
 }
 
+/// The formats whose calls a vocabulary cut out of them is read in: each that has
+/// tags of special tokens, and JSON's.
+fn formats() -> Vec<ToolFormat> {
+    let mut all = WATCHED.to_vec();
+    all.push(ToolFormat::MuseSpark);
+    all
+}
+
+/// The walks to pick with: [`walks`] over random pieces, and those inside calls of
+/// `formats` over tokens that cut the calls' texts and characters
+/// ([`spelt::inside`]).
+fn starts(rng: &mut Rng, formats: &[ToolFormat]) -> Vec<(Arc<dyn Tokenizer>, String, Walk)> {
+    let tok = pieces(rng);
+    let mut all: Vec<_> = walks(&tok)
+        .into_iter()
+        .map(|(what, walk)| (Arc::clone(&tok), what, walk))
+        .collect();
+    for format in formats {
+        let (tok, walks) = spelt::inside(rng, *format);
+        let what = |walk: &Walk| match walk.by_text {
+            true => format!("{format:?} auto, cut"),
+            false => format!("{format:?} required, cut"),
+        };
+        all.extend((walks.into_iter()).map(|walk| (Arc::clone(&tok), what(&walk), walk)));
+    }
+    all
+}
+
 /// A row over `vocab` in one of several shapes: flat or peaked, with many equal
 /// logits, zeros of both signs, or one id far above the rest; the ids that end a
 /// text raised in half of them, so walks get past their strings.
-fn a_row(rng: &mut Rng, vocab: &Vocab) -> Vec<f32> {
+pub(super) fn a_row(rng: &mut Rng, vocab: &Vocab) -> Vec<f32> {
     let n = vocab.n_vocab();
     let shape = rng.below(6);
     let ends = rng.below(2) == 0;
@@ -166,6 +195,7 @@ fn place(walk: &Walk, h: &Head) -> &'static str {
             Body::Raw { .. } => "a raw value",
         },
         Ctx::Num { .. } => "a number",
+        Ctx::Text { .. } => "a text cut by the model",
         Ctx::Idle => "between steps",
     }
 }
@@ -175,15 +205,16 @@ fn place(walk: &Walk, h: &Head) -> &'static str {
 /// id at every place.
 /// Mutants, each in [`Walk::admits`]: a string that has no room asked for its
 /// tokens still; the ends of a string that is no name of its object's admitted; a
-/// raw value's characters not counted; a number's end admitted after a sign.
+/// raw value's characters not counted; a number's end admitted after a sign; an id
+/// that spells part of a special token's text admitted as text; a text's ids asked
+/// for by their decode and not by their bytes.
 #[test]
 fn an_id_is_admitted_where_it_is_listed() {
     let mut rng = Rng(0x9E6D_1B2C_44F1_0A37);
     let mut reached: BTreeMap<&str, usize> = BTreeMap::new();
     for _ in 0..4 {
-        let tok = pieces(&mut rng);
-        let vocab = Vocab::read(&*tok);
-        for (what, start) in walks(&tok) {
+        for (tok, what, start) in starts(&mut rng, &formats()) {
+            let vocab = Vocab::read(&*tok);
             for _ in 0..3 {
                 let mut walk = start.clone();
                 for _ in 0..70 {
@@ -211,6 +242,7 @@ fn an_id_is_admitted_where_it_is_listed() {
     }
     for at in [
         "a text in any spelling",
+        "a text cut by the model",
         "a text or its join",
         "the stop",
         "whitespace",
@@ -318,10 +350,11 @@ fn the_best_of_a_row_picks_what_the_whole_row_does() {
         let mut made = Made::default();
         let mut overruled = 0;
         for _ in 0..3 {
-            let tok = pieces(&mut rng);
-            let vocab = Vocab::read(&*tok);
-            let n = vocab.n_vocab();
-            for (what, start) in walks(&tok) {
+            let all = formats();
+            let some = [(); 3].map(|()| all[rng.below(all.len())]);
+            for (tok, what, start) in starts(&mut rng, &some) {
+                let vocab = Vocab::read(&*tok);
+                let n = vocab.n_vocab();
                 let sampler = || params.as_ref().map(|p| factory(p).expect("a chain"));
                 let (mut a, mut b) = (sampler(), sampler());
                 let (mut whole, mut short) = (start.clone(), start);

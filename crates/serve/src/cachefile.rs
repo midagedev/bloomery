@@ -4100,4 +4100,4 @@ impl fmt::Display for Sweep {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

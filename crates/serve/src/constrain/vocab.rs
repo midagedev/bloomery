@@ -6,12 +6,14 @@
 //! body ([`JsonStr`]: JSON's escapes, and inside markup none of the format's
 //! tags) and a raw value's automaton ([`RawTags`]) are built for each set of
 //! tags on first use (a handful ever occur); the plain JSON body's every
-//! state and the index of ids by their text ([`Vocab::with_text`]) are read
+//! state and the index of ids by their bytes ([`Vocab::writing`]) are read
 //! here, at bind.
-//! A token's text is its single-id decode: a byte-level token that is half a
-//! character decodes to the replacement character, which holds none of the
-//! bytes a JSON body or a tag reads, and the automata refuse it only where a
-//! split character could matter (inside an escape, or where a tag could go on
+//! A token's text is its single-id decode. A byte-level token that is half a
+//! character has none: its decode is the replacement character, the same for
+//! every half. What such a token writes is its bytes ([`Vocab::bytes`]), which a
+//! walk compares, and a value's automata read each half as that character, which
+//! holds none of the bytes a JSON body or a tag reads: they refuse it only where
+//! a split character could matter (inside an escape, or where a tag could go on
 //! with one).
 
 use std::collections::HashMap;
@@ -66,9 +68,12 @@ pub(crate) struct Vocab {
     /// Every id's text, concatenated; id `i` is `text[at[i]..at[i + 1]]`.
     text: String,
     at: Vec<u32>,
+    /// Every id's bytes, held as `text` holds its text ([`Vocab::bytes`]).
+    bytes: Vec<u8>,
+    bytes_at: Vec<u32>,
     longest: usize,
     chars: Arc<[u8]>,
-    /// The ids with a non-empty text, by the first byte of it.
+    /// The ids that write any byte, by the first of them.
     first: Vec<Vec<u32>>,
     /// The ids whose text is only a JSON number's characters (digits, sign,
     /// point, exponent), ascending.
@@ -78,8 +83,8 @@ pub(crate) struct Vocab {
     spaced: Vec<u32>,
     /// The ids whose text holds a `<`.
     angled: Bits,
-    /// The ids with a non-empty text, by that text, each list ascending.
-    by_text: HashMap<Box<str>, Vec<u32>>,
+    /// The ids that write any byte, by the bytes, each list ascending.
+    by_bytes: HashMap<Box<[u8]>, Vec<u32>>,
     stops: Arc<[u32]>,
     special: Bits,
     /// The JSON string bodies built so far, by the tags they keep clear of
@@ -96,28 +101,38 @@ impl Vocab {
         let stops: Arc<[u32]> = tok.stops().into();
         let mut text = String::new();
         let mut at = Vec::with_capacity(n + 1);
+        let mut bytes = Vec::new();
+        let mut bytes_at = Vec::with_capacity(n + 1);
         let mut chars = Vec::with_capacity(n);
         let mut first: Vec<Vec<u32>> = vec![Vec::new(); 256];
         let mut numeric = Vec::new();
-        let mut by_text: HashMap<Box<str>, Vec<u32>> = HashMap::new();
+        let mut by_bytes: HashMap<Box<[u8]>, Vec<u32>> = HashMap::new();
         let mut special = Bits::new(n);
         let mut spaced = Vec::new();
         let mut angled = Bits::new(n);
         for id in 0..n {
             let id32 = u32::try_from(id).expect("a vocabulary fits u32");
             at.push(u32::try_from(text.len()).expect("the vocabulary's text fits u32"));
+            bytes_at.push(u32::try_from(bytes.len()).expect("the vocabulary's bytes fit u32"));
             let piece = tok.decode(&[id32]);
+            let raw = tok.piece_bytes(id32);
+            // Whole characters are the text the reader of a reply sees.
+            let raw = match std::str::from_utf8(&raw) {
+                Ok(_) => piece.as_bytes(),
+                Err(_) => &raw,
+            };
             let n_chars = piece.chars().count();
             chars.push(u8::try_from(n_chars).unwrap_or(CHARS_CAP));
-            if let Some(&b) = piece.as_bytes().first() {
+            if let Some(&b) = raw.first() {
                 first[usize::from(b)].push(id32);
-                match by_text.get_mut(piece.as_str()) {
+                match by_bytes.get_mut(raw) {
                     Some(ids) => ids.push(id32),
                     None => {
-                        by_text.insert(piece.as_str().into(), vec![id32]);
+                        by_bytes.insert(raw.into(), vec![id32]);
                     }
                 }
             }
+            bytes.extend_from_slice(raw);
             let stop = stops.contains(&id32);
             if tok.is_special(id32) {
                 special.set(id);
@@ -139,6 +154,7 @@ impl Vocab {
             text.push_str(&piece);
         }
         at.push(u32::try_from(text.len()).expect("the vocabulary's text fits u32"));
+        bytes_at.push(u32::try_from(bytes.len()).expect("the vocabulary's bytes fit u32"));
         let longest = at
             .windows(2)
             .map(|w| (w[1] - w[0]) as usize)
@@ -153,13 +169,15 @@ impl Vocab {
             json: Mutex::new(HashMap::from([(None, Arc::clone(&plain))])),
             text,
             at,
+            bytes,
+            bytes_at,
             longest,
             chars,
             first,
             numeric,
             spaced,
             angled,
-            by_text,
+            by_bytes,
             stops,
             special,
             raw: Mutex::new(HashMap::new()),
@@ -232,15 +250,25 @@ impl Vocab {
         }
     }
 
-    /// The ids whose text begins with `b`, ascending.
+    /// The bytes `id` writes: its text's, or, of a token that is or ends in half
+    /// a character, its own. Empty for an id past the vocabulary.
+    pub(crate) fn bytes(&self, id: u32) -> &[u8] {
+        let id = id as usize;
+        match (self.bytes_at.get(id), self.bytes_at.get(id + 1)) {
+            (Some(&a), Some(&b)) => &self.bytes[a as usize..b as usize],
+            _ => &[],
+        }
+    }
+
+    /// The ids whose bytes begin with `b`, ascending.
     pub(crate) fn starting_with(&self, b: u8) -> &[u32] {
         &self.first[usize::from(b)]
     }
 
-    /// The ids whose text is exactly `text`, ascending: one lookup, where a
+    /// The ids whose bytes are exactly `bytes`, ascending: one lookup, where a
     /// scan of [`Vocab::starting_with`] reads every id of a first byte.
-    pub(crate) fn with_text(&self, text: &str) -> &[u32] {
-        self.by_text.get(text).map_or(&[], Vec::as_slice)
+    pub(crate) fn writing(&self, bytes: &[u8]) -> &[u32] {
+        self.by_bytes.get(bytes).map_or(&[], Vec::as_slice)
     }
 
     /// The ids whose text is only a JSON number's characters, ascending.

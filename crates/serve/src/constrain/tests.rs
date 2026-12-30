@@ -28,6 +28,7 @@ use crate::reasoning::{ReasoningFormat, ThinkEntry, ThinkSplit, ThinkTags};
 use crate::sampling;
 
 pub(crate) mod freetext;
+mod kept;
 mod limits;
 mod orders;
 mod sets;
@@ -163,6 +164,9 @@ impl Tokenizer for Pieces {
     fn decode(&self, ids: &[u32]) -> String {
         let bytes: Vec<u8> = ids.iter().flat_map(|&i| self.0.bytes_of(i)).collect();
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+    fn piece_bytes(&self, id: u32) -> std::borrow::Cow<'_, [u8]> {
+        self.0.bytes_of(id).into()
     }
     /// The production decoder over a vocabulary of these pieces: a byte id is its
     /// `<0xNN>` BYTE token, every other id a CONTROL token that renders its text, so
@@ -2399,7 +2403,7 @@ fn a_response_format_string_may_hold_an_angle_bracket() {
 }
 
 /// The request's chat parser, with its format and parameter types.
-fn parser(format: ToolFormat, tools: &Value) -> ChatParser {
+pub(super) fn parser(format: ToolFormat, tools: &Value) -> ChatParser {
     let scan = match format {
         ToolFormat::Hermes => Tools::Hermes,
         ToolFormat::QwenXml(framing) => Tools::QwenXml(framing, ParamKinds::of_tools(Some(tools))),
@@ -5326,7 +5330,7 @@ fn city_call(format: ToolFormat, keys: &[&str]) -> String {
 /// `format`'s markup of one call of `name` with `args` written in the order
 /// given: each one's key, its value's text, and whether that is text, which the
 /// formats that write JSON quote.
-fn written_call(format: ToolFormat, name: &str, args: &[(&str, &str, bool)]) -> String {
+pub(super) fn written_call(format: ToolFormat, name: &str, args: &[(&str, &str, bool)]) -> String {
     if format == HY41 {
         return hy41(&written_call(HY4, name, args));
     }

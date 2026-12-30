@@ -999,6 +999,10 @@ impl Tokenizer for MockTokenizer {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
+    fn piece_bytes(&self, id: u32) -> Cow<'_, [u8]> {
+        token_bytes(id).into()
+    }
+
     fn decoder(&self) -> Box<dyn Decoder> {
         Box::new(Utf8Decoder { held: Vec::new() })
     }

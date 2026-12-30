@@ -31,7 +31,7 @@ pub(crate) fn agent_tools() -> Value {
 }
 
 /// What `tools` under `tool_choice` ask for.
-pub(super) fn asked(
+pub(in crate::constrain) fn asked(
     (tok, vocab): (&Arc<dyn Tokenizer>, &Arc<Vocab>),
     format: ToolFormat,
     tools: &Value,
@@ -118,7 +118,7 @@ pub(super) fn read_back(format: ToolFormat, tools: &Value, text: &str) -> Result
 
 /// The tools of a request that may call `f` with `parameters`, or another tool
 /// whose name `f` begins.
-pub(super) fn tools_of(parameters: &Value) -> Value {
+pub(in crate::constrain) fn tools_of(parameters: &Value) -> Value {
     json!([
         {"type": "function", "function": {"name": "find", "parameters": {
             "type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}}},

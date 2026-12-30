@@ -88,6 +88,8 @@
 //! which are written ([`Written`]), so any order of them costs one place a
 //! member and one program each, where a program an order would cost `n!`.
 
+mod size;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -96,6 +98,7 @@ use super::Refusal;
 use super::jsonstr::{Join, JsonStr};
 use super::limits::{BRANCHES_MAX, OPEN_MAX, PLACES_MAX};
 use super::raw::{Ends, RawTags, Run};
+use super::schema::json_inner;
 use super::set::{Blank, Names, Set, Written};
 use super::vocab::Vocab;
 use crate::api::relock;
@@ -268,24 +271,26 @@ struct SetStep {
 struct Ids {
     ids: Arc<[u32]>,
     /// How many of the last of them spell the text's end, a piece each: all of
-    /// them, but where one is no text of its own (half a character).
+    /// them, but where one does not write the text's own bytes, or, outside a
+    /// watched program, is half a character.
     spelt: usize,
     /// The byte of the text those begin at.
     at: usize,
 }
 
 impl Ids {
-    /// `ids`, which `text` ends with.
-    fn of(ids: Vec<u32>, text: &str, vocab: &Vocab) -> Ids {
+    /// `ids`, which `text` ends with; `cut` says whether one may be half a
+    /// character.
+    fn of(ids: Vec<u32>, text: &str, vocab: &Vocab, cut: bool) -> Ids {
         let text = text.as_bytes();
         let (mut spelt, mut at) = (0, text.len());
         for &id in ids.iter().rev() {
-            let piece = vocab.piece(id).as_bytes();
-            if !text[..at].ends_with(piece) {
+            let bytes = vocab.bytes(id);
+            if !text[..at].ends_with(bytes) || (!cut && vocab.piece(id).as_bytes() != bytes) {
                 break;
             }
             spelt += 1;
-            at -= piece.len();
+            at -= bytes.len();
         }
         Ids {
             ids: ids.into(),
@@ -294,36 +299,81 @@ impl Ids {
         }
     }
 
+    /// The ids that write `text`, these ids' own, from its byte `at` on: those of
+    /// them that begin there, or, inside one of them, the id that writes the rest
+    /// of it and those after it. `None` where no id writes that rest alone.
+    fn left(&self, text: &str, at: usize, vocab: &Vocab) -> Option<Left> {
+        let mut read = 0;
+        for taken in self.ids.len() - self.spelt..=self.ids.len() {
+            let next = self.at + read;
+            if next == at {
+                return Some(Left {
+                    of: self.clone(),
+                    taken,
+                    read,
+                    on: None,
+                });
+            }
+            if next > at {
+                let writes = vocab.writing(&text.as_bytes()[at..next]);
+                let rest = writes.iter().copied().find(|&id| vocab.is_text(id))?;
+                let ids: Arc<[u32]> = [&[rest], &self.ids[taken..]].concat().into();
+                let spelt = ids.len();
+                return Some(Left::new(&Ids { ids, spelt, at }));
+            }
+            read += (self.ids.get(taken)).map_or(0, |&id| vocab.bytes(id).len());
+        }
+        None
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.ids.len()
     }
 }
 
+/// A special token of a forced text: ordinary tokens cannot write its bytes.
+#[derive(Clone, Copy, Debug)]
+struct Tag {
+    id: u32,
+    /// The bytes of the text it writes.
+    at: usize,
+    end: usize,
+}
+
 #[derive(Clone, Debug)]
 struct Forced {
     ids: Ids,
     text: String,
-    /// The first special token's byte offset and id: an end piece cannot
-    /// consume its text as ordinary tokens.
-    first_special: Option<(usize, u32)>,
-    /// The byte past the last special token: from there on ordinary tokens spell
-    /// the text.
-    plain: usize,
+    /// The special tokens among its ids, in order.
+    tags: Box<[Tag]>,
     /// For each token-reachable character boundary inside the text, by byte
     /// offset ascending, the ids after it. No end token reaches beyond the
     /// longest vocabulary piece. A fork's option also holds the boundaries
     /// within the longest piece of where it parts from the other options
-    /// ([`parted`]). Empty for a text no end token reaches.
+    /// ([`parted`]). Empty for a text no end token reaches, and in a watched
+    /// program, whose walk stands at any byte of a text ([`Walk::stand`]).
     rests: Vec<(usize, Ids)>,
 }
 
 impl Forced {
-    /// Whether `text`, what is left of `id`'s, would write part of this text's
-    /// first special token without being that token.
-    fn bars(&self, text: &str, id: u32) -> bool {
-        self.first_special
-            .is_some_and(|(at, tag)| at < text.len() && (at != 0 || id != tag))
+    /// The first special token that ends past byte `at`.
+    fn tag(&self, at: usize) -> Option<Tag> {
+        let past = self.tags.partition_point(|t| t.end <= at);
+        self.tags.get(past).copied()
+    }
+
+    /// The byte up to which ordinary tokens write the text from byte `at` on:
+    /// where the next special token stands, or its end.
+    fn plain(&self, at: usize) -> usize {
+        self.tag(at).map_or(self.text.len(), |t| t.at)
+    }
+
+    /// Whether `len` bytes of `id` from the text's start on would write part of
+    /// a special token without being that token.
+    fn bars(&self, len: usize, id: u32) -> bool {
+        self.tag(0)
+            .is_some_and(|t| t.at < len && (t.at != 0 || id != t.id))
     }
 
     fn rest(&self, at: usize) -> Option<&Ids> {
@@ -339,16 +389,21 @@ impl Forced {
 struct Words(Box<[Box<str>]>);
 
 impl Words {
+    /// The first option not below `said`.
+    fn first(&self, said: &[u8]) -> usize {
+        self.0.partition_point(|w| w.as_bytes() < said)
+    }
+
     /// The options that begin with `said`.
-    fn from(&self, said: &str) -> &[Box<str>] {
-        let from = self.0.partition_point(|w| **w < *said);
-        let on = &self.0[from..];
-        &on[..on.partition_point(|w| w.starts_with(said))]
+    fn from(&self, said: &[u8]) -> &[Box<str>] {
+        let on = &self.0[self.first(said)..];
+        &on[..on.partition_point(|w| w.as_bytes().starts_with(said))]
     }
 
     /// Whether `said` is an option.
-    fn whole(&self, said: &str) -> bool {
-        self.0.binary_search_by(|w| (**w).cmp(said)).is_ok()
+    fn whole(&self, said: &[u8]) -> bool {
+        let at = self.0.get(self.first(said));
+        at.is_some_and(|w| w.as_bytes() == said)
     }
 }
 
@@ -453,20 +508,25 @@ impl FreeStep {
         self.max.map_or(usize::MAX, |m| m.saturating_sub(chars))
     }
 
-    /// The text of a string that held `said` once it takes `text`, kept where it
+    /// The bytes of a string that held `said` once it takes `text`, kept where it
     /// is a name.
-    fn said(&self, said: &str, text: &str) -> String {
+    fn said(&self, said: &[u8], text: &[u8]) -> Vec<u8> {
         match self.names {
-            Some(_) => format!("{said}{text}"),
-            None => String::new(),
+            Some(_) => [said, text].concat(),
+            None => Vec::new(),
         }
     }
 }
 
-/// The values of any kind a watched call may write one inside another: the scans
-/// read a call's JSON to 127 levels and refuse a deeper one, and the rest are the
-/// schema's own and the call's around it.
+/// The values of any kind a watched call may write one inside another.
 const VALUES_MAX: usize = 64;
+
+/// The arrays and objects a watched call may stand inside, its arguments' own
+/// among them, for a value of any kind to hold others: the scans read a call's
+/// JSON to 127 levels and refuse a deeper one, and an empty array or object there
+/// and the object around the arguments are one each. A schema declares no more
+/// (`CALL_DEPTH` in the schema's reading).
+const SETS_MAX: usize = 125;
 
 /// The bytes of text one request's program may tokenise. An `anyOf` repeats
 /// the text on each side of it in every option, and the text after a string
@@ -491,9 +551,8 @@ pub(crate) struct Env<'a> {
     /// Whether the programs are a watched call's ([`Env::watched`]).
     by_text: bool,
     /// A watched call's texts, each tokenised and held once however many
-    /// members, tools or `$ref`s write it, and by the points where it parts from
-    /// the texts beside it ([`parted`]), none for one that stands by itself.
-    texts: RefCell<HashMap<Standing, Arc<Forced>>>,
+    /// members, tools or `$ref`s write it.
+    texts: RefCell<HashMap<String, Arc<Forced>>>,
     /// What stands between two members and where there is none, each held once
     /// ([`Env::between`]).
     between: RefCell<HashMap<&'static str, Arc<Program>>>,
@@ -602,15 +661,19 @@ impl<'a> Env<'a> {
     /// The ids of `text`, its bytes charged to the compile's budget.
     fn encode(&self, text: &str) -> Result<Vec<u32>, Refusal> {
         let Some(left) = self.bytes_left.get().checked_sub(text.len()) else {
-            return Err(outside(format!(
-                "the schema's fixed text is too long: its program tokenises more than \
-                 {COMPILE_BYTES} bytes (an anyOf repeats the text on each side of it in every \
-                 option)"
-            )));
+            return Err(too_long());
         };
         self.bytes_left.set(left);
         Ok(self.tok.encode(text))
     }
+}
+
+/// The refusal of a program whose text passes [`COMPILE_BYTES`].
+fn too_long() -> Refusal {
+    outside(format!(
+        "the schema's fixed text is too long: its program tokenises more than {COMPILE_BYTES} \
+         bytes (an anyOf repeats the text on each side of it in every option)"
+    ))
 }
 
 fn refuse(message: String) -> Refusal {
@@ -1254,9 +1317,13 @@ pub(super) fn width(parts: &[Part], by_text: bool) -> (usize, usize) {
 }
 
 /// Refuses `parts` when a walk of their program could stand in more places at
-/// once than a token is allowed to cost ([`PLACES_MAX`], [`OPEN_MAX`]), before
-/// the program is built.
+/// once than a token is allowed to cost ([`PLACES_MAX`], [`OPEN_MAX`]), or a
+/// watched one's text is more than a compile may tokenise ([`COMPILE_BYTES`]),
+/// before the program is built.
 pub(super) fn held(parts: &[Part], env: &Env<'_>) -> Result<(), Refusal> {
+    if env.by_text && size::tokenised(parts, COMPILE_BYTES) > COMPILE_BYTES {
+        return Err(too_long());
+    }
     let (places, open) = width(parts, env.by_text);
     if open > OPEN_MAX {
         return Err(outside(format!(
@@ -1449,12 +1516,13 @@ fn takes_after(part: &Part, by_text: bool) -> bool {
 /// others, and the texts between them.
 fn set_step(set: &Set, env: &Env<'_>) -> Result<SetStep, Refusal> {
     let program = |parts: &[Part]| compile_in(parts, env, true);
-    let members = set.members.iter().map(|m| program(&m.parts));
-    let members = parted(members.collect::<Result<_, Refusal>>()?, env)?;
-    let required = set.members.iter().map(|m| m.required);
+    let members = set
+        .members
+        .iter()
+        .map(|m| Ok((Arc::new(program(&m.parts)?), m.required)));
     let other = set.other.as_deref().map(program);
     Ok(SetStep {
-        members: members.into_iter().zip(required).collect(),
+        members: members.collect::<Result<_, Refusal>>()?,
         other: other.transpose()?.map(Arc::new),
         sep: env.between(set.sep, true)?,
         none: env.between(set.none, false)?,
@@ -1481,32 +1549,31 @@ fn heal<'t>(text: &'t str, env: &Env<'_>) -> Result<(&'t str, Option<String>), R
     Ok((&text[..text.len() - piece.len()], Some(piece.to_owned())))
 }
 
-/// A text and the points where it parts from the texts beside it.
-type Standing = (String, Vec<usize>);
-
 /// [`forced`] as a step holds it: a watched program's texts once each
 /// ([`Env::watched`]).
 fn text_step(text: &str, reached: bool, env: &Env<'_>) -> Result<Arc<Forced>, Refusal> {
     if !env.by_text {
         return forced(text, reached, env).map(Arc::new);
     }
-    held_once((text.to_owned(), Vec::new()), env, || {
-        forced(text, true, env)
-    })
-}
-
-/// The text of `key` that `make` builds, held in `env` from then on.
-fn held_once(
-    key: Standing,
-    env: &Env<'_>,
-    make: impl FnOnce() -> Result<Forced, Refusal>,
-) -> Result<Arc<Forced>, Refusal> {
-    if let Some(held) = env.texts.borrow().get(&key) {
+    if let Some(held) = env.texts.borrow().get(text) {
         return Ok(Arc::clone(held));
     }
-    let f = Arc::new(make()?);
-    env.texts.borrow_mut().insert(key, Arc::clone(&f));
+    let f = Arc::new(forced(text, false, env)?);
+    env.texts
+        .borrow_mut()
+        .insert(text.to_owned(), Arc::clone(&f));
     Ok(f)
+}
+
+/// The special tokens among `ids`, a text's.
+fn tags(ids: &[u32], env: &Env<'_>) -> Box<[Tag]> {
+    let mut end = 0;
+    let all = ids.iter().map(|&id| {
+        let at = end;
+        end += env.vocab.bytes(id).len();
+        Tag { id, at, end }
+    });
+    all.filter(|t| env.tok.is_special(t.id)).collect()
 }
 
 /// A forced text's step; `reached` adds the rest after each character
@@ -1514,14 +1581,7 @@ fn held_once(
 fn forced(text: &str, reached: bool, env: &Env<'_>) -> Result<Forced, Refusal> {
     let ids = env.encode(text)?;
     no_stop(&ids, text, env)?;
-    let first_special = ids
-        .iter()
-        .position(|&id| env.tok.is_special(id))
-        .map(|i| (env.tok.decode(&ids[..i]).len(), ids[i]));
-    let plain = ids
-        .iter()
-        .rposition(|&id| env.tok.is_special(id))
-        .map_or(0, |i| env.tok.decode(&ids[..=i]).len());
+    let tags = tags(&ids, env);
     let mut rests = Vec::new();
     if reached {
         let max_bytes = env.vocab.longest_piece();
@@ -1532,21 +1592,15 @@ fn forced(text: &str, reached: bool, env: &Env<'_>) -> Result<Forced, Refusal> {
         {
             let rest = env.encode(&text[at..])?;
             no_stop(&rest, text, env)?;
-            rests.push((at, Ids::of(rest, text, env.vocab)));
+            rests.push((at, Ids::of(rest, text, env.vocab, false)));
         }
     }
-    let mut f = Forced {
-        ids: Ids::of(ids, text, env.vocab),
+    Ok(Forced {
+        ids: Ids::of(ids, text, env.vocab, env.by_text),
         text: text.to_owned(),
-        first_special,
-        plain,
+        tags,
         rests,
-    };
-    if env.by_text && text.len() > env.vocab.longest_piece() {
-        // A token may run on from here into what follows, or stop short of it.
-        rests_near(&mut f, &[text.len()], env)?;
-    }
-    Ok(f)
+    })
 }
 
 /// Adds to `f` the rest after each character boundary within the longest
@@ -1558,7 +1612,7 @@ fn rests_near(f: &mut Forced, points: &[usize], env: &Env<'_>) -> Result<(), Ref
         if f.rest(at).is_none() && points.iter().any(|&p| at + reach > p && at <= p + reach) {
             let rest = env.encode(&f.text[at..])?;
             no_stop(&rest, &f.text, env)?;
-            added.push((at, Ids::of(rest, &f.text, env.vocab)));
+            added.push((at, Ids::of(rest, &f.text, env.vocab, false)));
         }
     }
     f.rests.extend(added);
@@ -1570,27 +1624,17 @@ fn rests_near(f: &mut Forced, points: &[usize], env: &Env<'_>) -> Result<(), Ref
 /// parts from the other options' first texts ([`parting_points`]). The walk
 /// follows the options together up to there, and at a decision a head takes
 /// any token that spells a prefix of its text and goes on with the rest after
-/// it ([`Walk::split_rest`]).
+/// it ([`Walk::split_rest`]). A watched program's need none.
 fn parted(mut progs: Vec<Program>, env: &Env<'_>) -> Result<Vec<Arc<Program>>, Refusal> {
-    let firsts: Vec<Option<&str>> = progs.iter().map(first_text).collect();
-    let points = parting_points(&firsts);
-    for (p, points) in progs.iter_mut().zip(&points) {
-        let Some(Step::Forced(f)) = p.steps.first_mut() else {
-            continue;
-        };
-        if points.is_empty() {
-            continue;
-        }
-        if !env.by_text {
-            rests_near(Arc::make_mut(f), points, env)?;
-        } else if f.text.len() > env.vocab.longest_piece() {
-            // A shorter one holds every rest already.
-            let alone = Arc::clone(f);
-            *f = held_once((alone.text.clone(), points.clone()), env, || {
-                let mut near = Forced::clone(&alone);
-                rests_near(&mut near, points, env)?;
-                Ok(near)
-            })?;
+    if !env.by_text {
+        let firsts: Vec<Option<&str>> = progs.iter().map(first_text).collect();
+        let points = parting_points(&firsts);
+        for (p, points) in progs.iter_mut().zip(&points) {
+            if let Some(Step::Forced(f)) = p.steps.first_mut()
+                && !points.is_empty()
+            {
+                rests_near(Arc::make_mut(f), points, env)?;
+            }
         }
     }
     Ok(progs.into_iter().map(Arc::new).collect())
@@ -2672,18 +2716,18 @@ impl NumAt {
 
     /// Where the number stands after a token's text, `None` when the text
     /// is empty or leaves no number.
-    fn after(self, text: &str, digits: Digits) -> Option<NumAt> {
+    fn after(self, text: &[u8], digits: Digits) -> Option<NumAt> {
         if text.is_empty() {
             return None;
         }
-        text.bytes().try_fold(self, |at, c| at.next(c, digits))
+        text.iter().try_fold(self, |at, &c| at.next(c, digits))
     }
 
     /// Where a number stands after what of it `text` begins with, and the bytes
     /// of that.
-    fn run(self, text: &str, digits: Digits) -> (NumAt, usize) {
+    fn run(self, text: &[u8], digits: Digits) -> (NumAt, usize) {
         let mut at = self;
-        for (k, c) in text.bytes().enumerate() {
+        for (k, &c) in text.iter().enumerate() {
             match at.next(c, digits) {
                 Some(next) => at = next,
                 None => return (at, k),
@@ -2725,8 +2769,16 @@ enum Ctx {
         state: usize,
         /// The bytes of a raw value's lead written so far.
         led: usize,
-        /// Its text so far where it is a name ([`Part::Name`]), else empty.
-        said: String,
+        /// Its bytes so far where it is a name ([`Part::Name`]), else empty.
+        said: Vec<u8>,
+    },
+    /// In a watched program's text ([`Step::Forced`]), the step before its last
+    /// frame's place, at a byte from which the program has no ids to write the rest
+    /// with ([`Ids::left`]): a token of the model's own cut it there.
+    Text {
+        at: usize,
+        /// The ids that write more of it or go on past it, ascending, once read.
+        ends: Option<Arc<[u32]>>,
     },
     /// In a choice of a watched program ([`Step::Word`]), past the first `said`
     /// bytes of its option `of`.
@@ -2811,7 +2863,7 @@ impl Left {
     fn take(&mut self, vocab: &Vocab) {
         if let Some(id) = self.first() {
             if self.len() <= self.of.spelt {
-                self.read += vocab.piece(id).len();
+                self.read += vocab.bytes(id).len();
             }
             self.taken += 1;
             self.on = None;
@@ -2925,6 +2977,7 @@ impl Head {
             Ctx::Num { at, .. } => (4, *at as usize, 0, 0),
             Ctx::Space { at, .. } => (5, at.chars, usize::from(at.line), 0),
             Ctx::Word { of, said, .. } => (6, *of, *said, 0),
+            Ctx::Text { at, .. } => (7, *at, 0, 0),
         }
     }
 
@@ -2962,7 +3015,7 @@ impl Ctx {
             ends: None,
             state: 0,
             led: 0,
-            said: String::new(),
+            said: Vec::new(),
         }
     }
 }
@@ -2987,9 +3040,9 @@ struct Took {
 
 /// The byte the JSON string whose body `text` begins ends at: its first quote no
 /// `\` escapes, or all of `text`.
-fn string_end(text: &str) -> usize {
+fn string_end(text: &[u8]) -> usize {
     let mut escaped = false;
-    for (at, b) in text.bytes().enumerate() {
+    for (at, &b) in text.iter().enumerate() {
         match b {
             _ if escaped => escaped = false,
             b'\\' => escaped = true,
@@ -3000,10 +3053,16 @@ fn string_end(text: &str) -> usize {
     text.len()
 }
 
-/// `text` without its last `n` characters.
-fn all_but(text: &str, n: usize) -> &str {
-    let end = text.char_indices().rev().nth(n.wrapping_sub(1));
-    end.map_or(text, |(at, _)| &text[..at])
+/// `text` without its last `n` characters, each a whole one.
+fn all_but(text: &[u8], n: usize) -> &[u8] {
+    let begins = |&at: &usize| text[at] & 0xC0 != 0x80;
+    let from = (0..text.len()).rev().filter(begins).nth(n.wrapping_sub(1));
+    from.map_or(text, |at| &text[..at])
+}
+
+/// The characters of `text`, half a character one.
+fn count(text: &[u8]) -> usize {
+    String::from_utf8_lossy(text).chars().count()
 }
 
 /// The free string's step at `step` of `prog`, where a free string's context
@@ -3271,6 +3330,13 @@ impl Walk {
             self.heads = out.heads;
         }
         if self.by_text {
+            for i in 0..self.heads.len() {
+                if let Some(k) = self.declared(&self.heads[i])
+                    && !self.heads.iter().any(|o| o.same(&k))
+                {
+                    self.heads.push(k);
+                }
+            }
             let mut past = Past::default();
             for i in 0..self.heads.len() {
                 let h = &self.heads[i];
@@ -3324,7 +3390,11 @@ impl Walk {
             Step::Rule(r) => {
                 let rule = &self.rules[*r];
                 let inside = |f: &&Frame| Arc::ptr_eq(&f.prog, rule);
-                let deep = self.by_text && h.frames.iter().filter(inside).count() >= VALUES_MAX;
+                // An array or an object holds its step until its close.
+                let open = |f: &&Frame| matches!(f.prog.steps.get(f.at), Some(Step::Set(_)));
+                let deep = self.by_text
+                    && (h.frames.iter().filter(inside).count() >= VALUES_MAX
+                        || h.frames.iter().filter(open).count() >= SETS_MAX);
                 vec![into(&self.rules[*r + usize::from(deep)], false)]
             }
             Step::Set(set) => Self::members(h, set),
@@ -3397,7 +3467,7 @@ impl Walk {
         prog: &Arc<Program>,
         at: usize,
         written: Option<&Written>,
-        text: &str,
+        text: &[u8],
         id: u32,
     ) -> Vec<Took> {
         let inside = |ctx| Took {
@@ -3434,7 +3504,7 @@ impl Walk {
                 }
                 to.whole().then(|| past(used, None)).into_iter().collect()
             }
-            Step::Word(words) if self.spells(id) => self.words(prog, at, words, "", text),
+            Step::Word(words) if self.spells(id) => self.words(prog, at, words, b"", text),
             Step::Free(f) => {
                 let Body::Json(body) = &f.body else {
                     return Vec::new();
@@ -3444,7 +3514,7 @@ impl Walk {
                 let Some(state) = body.run(0, string).filter(|_| self.spells(id)) else {
                     return Vec::new();
                 };
-                let chars = string.chars().count();
+                let chars = count(string);
                 if !body.room_for(state, chars, f.room(0)) {
                     return Vec::new();
                 }
@@ -3456,7 +3526,7 @@ impl Walk {
                         ends: None,
                         state,
                         led: 0,
-                        said: f.said("", string),
+                        said: f.said(b"", string),
                     })];
                 }
                 let name = f.names.as_ref().map(|names| names.read(string, written));
@@ -3482,17 +3552,17 @@ impl Walk {
         prog: &Arc<Program>,
         at: usize,
         words: &Words,
-        said: &str,
-        text: &str,
+        said: &[u8],
+        text: &[u8],
     ) -> Vec<Took> {
         let mut out = Vec::new();
-        let all = format!("{said}{text}");
+        let all = [said, text].concat();
         if !words.from(&all).is_empty() {
             out.push(Took {
                 ctx: Some(Ctx::Word {
                     prog: Arc::clone(prog),
                     step: at,
-                    of: words.0.partition_point(|w| **w < *all),
+                    of: words.first(&all),
                     said: all.len(),
                     ends: None,
                 }),
@@ -3500,7 +3570,7 @@ impl Walk {
                 name: None,
             });
         }
-        for (used, _) in text.char_indices() {
+        for used in 0..text.len() {
             let begun = &all[..said.len() + used];
             if words.whole(begun) {
                 out.push(Took {
@@ -3532,7 +3602,7 @@ impl Walk {
         let Step::Word(words) = &prog.steps[*step] else {
             return Arc::from([]);
         };
-        let said = &words.0[*of][..*said];
+        let said = &words.0[*of].as_bytes()[..*said];
         let after = h.after();
         let mut marks = [false; 256];
         if words.whole(said) {
@@ -3553,7 +3623,7 @@ impl Walk {
                     }
                     continue;
                 }
-                for took in self.words(prog, *step, words, said, self.vocab.piece(id)) {
+                for took in self.words(prog, *step, words, said, self.vocab.bytes(id)) {
                     match took.ctx {
                         Some(_) => found.push(id),
                         None => on.push((id, took.used)),
@@ -3634,7 +3704,7 @@ impl Walk {
     /// ending inside a forced text with the rest of it forced. The ending
     /// `id` may reach a special token only when it is that token itself. The
     /// heads still to go on are kept on the heap ([`Walk::settle_into`]).
-    fn eat(&self, h: Head, text: &str, id: u32, out: &mut Heads) {
+    fn eat(&self, h: Head, text: &[u8], id: u32, out: &mut Heads) {
         let mut open = Vec::new();
         let mut next = Some((h, text));
         'heads: while let Some((mut h, mut text)) = next.take().or_else(|| open.pop()) {
@@ -3687,23 +3757,89 @@ impl Walk {
                     }
                     continue 'heads;
                 };
-                if f.bars(text, id) {
+                if f.bars(text.len(), id) {
                     continue 'heads;
                 }
                 frame.at += 1;
-                if let Some(rest) = text.strip_prefix(f.text.as_str()) {
+                if let Some(rest) = text.strip_prefix(f.text.as_bytes()) {
                     text = rest;
                 } else {
-                    if f.text.starts_with(text)
-                        && let Some(rest) = f.rest(text.len())
-                    {
-                        h.forced = Left::new(rest);
+                    if f.text.as_bytes().starts_with(text) && self.stand(&mut h, f, text.len()) {
                         out.push(h);
                     }
                     continue 'heads;
                 }
             }
         }
+    }
+
+    /// Moves `h`, past the step of `f`, back to byte `at` of its text: on the ids
+    /// the program writes the rest with, or, in a watched program where it has none
+    /// ([`Ids::left`]), on any that write it. `false` where another program holds
+    /// none for that byte.
+    fn stand(&self, h: &mut Head, f: &Forced, at: usize) -> bool {
+        h.ctx = Ctx::Idle;
+        h.forced = if at == f.text.len() {
+            Left::default()
+        } else if !self.by_text {
+            match f.rest(at) {
+                Some(rest) => Left::new(rest),
+                None => return false,
+            }
+        } else if let Some(left) = f.ids.left(&f.text, at, &self.vocab) {
+            left
+        } else {
+            h.ctx = Ctx::Text { at, ends: None };
+            Left::default()
+        };
+        true
+    }
+
+    /// Where the name `h` is in, no member's own text, spells one its object
+    /// declares another way ([`Names::respelt`]): `h` at the end of that name in the
+    /// member's text, which goes on from there. A name as the member's own text
+    /// spells it is a head of that member's already.
+    fn declared(&self, h: &Head) -> Option<Head> {
+        let Ctx::Free {
+            prog,
+            step,
+            state,
+            said,
+            ..
+        } = &h.ctx
+        else {
+            return None;
+        };
+        let f = free_of(prog, *step);
+        let name = f.names.as_ref()?.respelt(said)?;
+        let object = h.frames.len().checked_sub(2)?;
+        let frame = &h.frames[object];
+        let (Body::Json(body), Step::Set(set)) = (&f.body, frame.prog.steps.get(frame.at)?) else {
+            return None;
+        };
+        let text = format!("\"{}\"", json_inner(&name));
+        let i = (set.members.iter())
+            .position(|(m, _)| first_text(m).is_some_and(|t| t.starts_with(&text)))?;
+        let written = frame.written.as_deref();
+        let end = text.len() - 1;
+        if !body.closes(*state)
+            || written.is_some_and(|w| w.has(i))
+            || *said == text.as_bytes()[1..end]
+        {
+            return None;
+        }
+        let member = &set.members[i].0;
+        let mut k = h.after();
+        k.frames.truncate(object + 1);
+        k.frames[object].written = Some(Written::with(written, i));
+        k.frames.push(Frame {
+            at: 1,
+            ..Frame::of(member)
+        });
+        let Step::Forced(f) = &member.steps[0] else {
+            return None;
+        };
+        self.stand(&mut k, f, end).then_some(k)
     }
 
     /// Those of `ids`, each with the byte of its text the place after `h` goes
@@ -3713,7 +3849,7 @@ impl Walk {
     /// kept, so a run of forks reads few of them, and what the places after it
     /// take of those is read once (`past`).
     fn takers(&self, h: Head, ids: &[(u32, usize)], past: &mut Past) -> Arc<[u32]> {
-        let left = |&(id, at): &(u32, usize)| &self.vocab.piece(id)[at..];
+        let left = |&(id, at): &(u32, usize)| &self.vocab.bytes(id)[at..];
         let (on, spent): (Vec<_>, Vec<_>) = ids.iter().copied().partition(|p| !left(p).is_empty());
         let mut found: Vec<u32> = spent.into_iter().map(|(id, _)| id).collect();
         let mut open = if on.is_empty() { Vec::new() } else { vec![h] };
@@ -3742,14 +3878,14 @@ impl Walk {
                     Step::Forced(f) => {
                         for p in &on {
                             let (text, id) = (left(p), p.0);
-                            if f.bars(text, id) {
+                            if f.bars(text.len(), id) {
                                 continue;
                             }
-                            match text.strip_prefix(f.text.as_str()) {
-                                Some("") => found.push(id),
+                            match text.strip_prefix(f.text.as_bytes()) {
+                                Some(b"") => found.push(id),
                                 Some(_) => more.push((id, p.1 + f.text.len())),
-                                None if f.text.starts_with(text)
-                                    && f.rest(text.len()).is_some() =>
+                                None if f.text.as_bytes().starts_with(text)
+                                    && (self.by_text || f.rest(text.len()).is_some()) =>
                                 {
                                     found.push(id);
                                 }
@@ -3778,7 +3914,7 @@ impl Walk {
                                 match took.name {
                                     _ if took.ctx.is_some() => found.push(p.0),
                                     // The text may go on to a name after this one.
-                                    Some(name) if text[took.used..].contains(',') => {
+                                    Some(name) if text[took.used..].contains(&b',') => {
                                         let mut k = h.clone();
                                         k.named(name);
                                         found.extend(self.takers(k, &[to], past).iter());
@@ -3792,7 +3928,7 @@ impl Walk {
                 }
                 if !more.is_empty() {
                     let marks = self.firsts(h.clone(), past);
-                    more.retain(|p| marks[usize::from(left(p).as_bytes()[0])]);
+                    more.retain(|p| marks[usize::from(left(p)[0])]);
                 }
                 if !more.is_empty() {
                     let key = (h.spot(), more);
@@ -3862,7 +3998,7 @@ impl Walk {
                                 marks[usize::from(b)] = true;
                             }
                         }
-                        if words.whole("") {
+                        if words.whole(b"") {
                             if let Some(frame) = h.frames.last_mut() {
                                 frame.at += 1;
                             }
@@ -3907,8 +4043,8 @@ impl Walk {
         let mut on: Vec<(u32, usize)> = Vec::new();
         if let Some(at) = at {
             for &id in self.vocab.spaced() {
-                let piece = self.vocab.piece(id).as_bytes();
-                let (_, used) = at.run(self.vocab.piece(id));
+                let piece = self.vocab.bytes(id);
+                let (_, used) = at.run(piece);
                 match piece.get(used) {
                     None => found.push(id),
                     Some(&b) if used > 0 && marks[usize::from(b)] => on.push((id, used)),
@@ -3926,7 +4062,7 @@ impl Walk {
             } else {
                 self.vocab.starting_with(b)
             };
-            let begins = |id: &&u32| self.vocab.piece(**id).as_bytes()[0] == b;
+            let begins = |id: &&u32| self.vocab.bytes(**id)[0] == b;
             let ids = ids.iter().filter(begins);
             on.extend(
                 ids.filter(|id| !self.stops().contains(id))
@@ -3951,11 +4087,11 @@ impl Walk {
     /// watched call's.
     fn run_ons(&self, h: &Head, past: &mut Past) -> Arc<[u32]> {
         let none = || Arc::from([]);
-        let Some((f, at)) = self.forced_text(h).filter(|&(f, at)| at >= f.plain) else {
+        let Some((f, at)) = self.forced_text(h).filter(|&(f, at)| f.tag(at).is_none()) else {
             return none();
         };
-        let left = &f.text[at..];
-        let Some(&first) = left.as_bytes().first() else {
+        let left = &f.text.as_bytes()[at..];
+        let Some(&first) = left.first() else {
             return none();
         };
         if left.len() >= self.vocab.longest_piece() {
@@ -3966,7 +4102,7 @@ impl Walk {
             .starting_with(first)
             .iter()
             .filter(|&&id| {
-                let piece = self.vocab.piece(id);
+                let piece = self.vocab.bytes(id);
                 piece.len() > left.len() && piece.starts_with(left) && self.vocab.is_text(id)
             })
             .map(|&id| (id, left.len()))
@@ -3987,7 +4123,9 @@ impl Walk {
                 && match &h.ctx {
                     Ctx::Free { ends, .. } => ends.is_none(),
                     Ctx::Num { ends, at, .. } => ends.is_none() && at.whole(),
-                    Ctx::Space { ends, .. } | Ctx::Word { ends, .. } => ends.is_none(),
+                    Ctx::Space { ends, .. } | Ctx::Word { ends, .. } | Ctx::Text { ends, .. } => {
+                        ends.is_none()
+                    }
                     _ => false,
                 };
             if !wants {
@@ -4002,11 +4140,13 @@ impl Walk {
                 },
                 Ctx::Space { at, .. } => self.past_blanks(h, Some(*at), &mut past),
                 Ctx::Word { .. } => self.word_ends(h, &mut past),
+                Ctx::Text { .. } => self.text_ends(h, &mut past),
                 _ => self.ends_of(h, &mut past),
             };
             if let Ctx::Free { ends, .. }
             | Ctx::Num { ends, .. }
             | Ctx::Word { ends, .. }
+            | Ctx::Text { ends, .. }
             | Ctx::Space { ends, .. } = &mut self.heads[i].ctx
             {
                 *ends = Some(read);
@@ -4024,7 +4164,7 @@ impl Walk {
     /// `text`, the text of `id` past the lead, into `out`: the value goes on,
     /// or it ends where `text` completes its close and the rest of `text` is
     /// the text after it's. Its characters must fit the value's limit.
-    fn raw_into(&self, mut h: Head, f: &FreeStep, text: &str, id: u32, out: &mut Heads) {
+    fn raw_into(&self, mut h: Head, f: &FreeStep, text: &[u8], id: u32, out: &mut Heads) {
         let Ctx::Free {
             prog,
             step,
@@ -4046,12 +4186,12 @@ impl Walk {
         match tags.run(state, text) {
             Run::Value(next) => {
                 let pending = tags.pending(next);
-                let chars = held + text.chars().count() - pending;
+                let chars = held + count(text) - pending;
                 // A name holds no `<`, so one that starts the close goes on to
                 // the end of it: what is before it has to be a name.
                 let name = all_but(&said, pending);
                 let begun = pending == 0 || self.names(&h, f, name);
-                let named = f.names.is_none() || (begun && !name.contains('<'));
+                let named = f.names.is_none() || (begun && !name.contains(&b'<'));
                 if named && fits(chars.saturating_add(tags.need(next))) {
                     h.ctx = Ctx::Free {
                         prog,
@@ -4066,7 +4206,7 @@ impl Walk {
                 }
             }
             Run::Close(at) => {
-                let value = held + text[..at].chars().count() - tags.close().chars().count();
+                let value = held + count(&text[..at]) - tags.close().chars().count();
                 let mut after = h.after();
                 if let Some(names) = &f.names {
                     // What `text` holds past the close is no part of it.
@@ -4098,14 +4238,13 @@ impl Walk {
                 if !self.vocab.is_text(id) {
                     return false;
                 }
-                match piece.strip_prefix(rest) {
-                    Some(text) => {
-                        let mut out = Heads::default();
-                        self.raw_into(h.clone(), f, text, id, &mut out);
-                        !out.is_empty()
-                    }
-                    None => rest.starts_with(piece),
+                if piece.starts_with(rest) {
+                    let mut out = Heads::default();
+                    let text = &self.vocab.bytes(id)[rest.len()..];
+                    self.raw_into(h.clone(), f, text, id, &mut out);
+                    return !out.is_empty();
                 }
+                rest.starts_with(piece)
             })
             .collect()
     }
@@ -4157,7 +4296,9 @@ impl Walk {
         let ends = |e: &'a Option<Arc<[u32]>>| e.iter().flat_map(|e| e.iter().copied());
         match &h.ctx {
             Ctx::Done => Box::new(self.stops().iter().copied()),
-            Ctx::Space { ends: e, .. } | Ctx::Word { ends: e, .. } => Box::new(ends(e)),
+            Ctx::Space { ends: e, .. } | Ctx::Word { ends: e, .. } | Ctx::Text { ends: e, .. } => {
+                Box::new(ends(e))
+            }
             Ctx::Trie { prog, step, node } => match &prog.steps[*step] {
                 Step::Pick(t) => Box::new(t.nodes[*node].kids.iter().map(|&(id, _)| id)),
                 _ => Box::new(std::iter::empty()),
@@ -4203,7 +4344,7 @@ impl Walk {
                         let fits = move |id: u32| {
                             f.max.is_none() || {
                                 let mut out = Heads::default();
-                                self.raw_into(h.clone(), f, self.vocab.piece(id), id, &mut out);
+                                self.raw_into(h.clone(), f, self.vocab.bytes(id), id, &mut out);
                                 !out.is_empty()
                             }
                         };
@@ -4212,7 +4353,7 @@ impl Walk {
                             // of the close, is run, and the others are text.
                             let takes = move |id: u32| {
                                 let mut out = Heads::default();
-                                self.raw_into(h.clone(), f, self.vocab.piece(id), id, &mut out);
+                                self.raw_into(h.clone(), f, self.vocab.bytes(id), id, &mut out);
                                 !out.is_empty()
                             };
                             let next = tags.close().as_bytes().get(pending);
@@ -4253,7 +4394,7 @@ impl Walk {
                     .numeric()
                     .iter()
                     .copied()
-                    .filter(move |&id| at.after(self.vocab.piece(id), digits).is_some());
+                    .filter(move |&id| at.after(self.vocab.bytes(id), digits).is_some());
                 Box::new(more.chain(ends(e).filter(move |_| at.whole())))
             }
             Ctx::Idle => Box::new(std::iter::empty()),
@@ -4267,8 +4408,11 @@ impl Walk {
         if let Some(next) = h.forced.first() {
             if self.by_text {
                 let ons = h.forced.ons();
+                let text = self.forced_text(h);
                 return Box::new(move |id| {
-                    id == next || ons.binary_search(&id).is_ok() || self.split_rest(h, id).is_some()
+                    id == next
+                        || ons.binary_search(&id).is_ok()
+                        || text.is_some_and(|(f, at)| self.writes(f, at, id))
                 });
             }
             let joining = self.joining(h);
@@ -4287,14 +4431,16 @@ impl Walk {
         };
         // Whether a raw value goes on or ends with the id, its characters counted and its
         // name read.
-        let runs = move |f: &FreeStep, id: u32, text: &str| {
+        let runs = move |f: &FreeStep, id: u32, text: &[u8]| {
             let mut out = Heads::default();
             self.raw_into(h.clone(), f, text, id, &mut out);
             !out.is_empty()
         };
         match &h.ctx {
             Ctx::Done => Box::new(move |id| self.stops().contains(&id)),
-            Ctx::Space { ends: e, .. } | Ctx::Word { ends: e, .. } => Box::new(ends(e)),
+            Ctx::Space { ends: e, .. } | Ctx::Word { ends: e, .. } | Ctx::Text { ends: e, .. } => {
+                Box::new(ends(e))
+            }
             Ctx::Trie { prog, step, node } => match &prog.steps[*step] {
                 Step::Pick(t) => {
                     let kids = &t.nodes[*node].kids;
@@ -4330,10 +4476,10 @@ impl Walk {
                             return Box::new(move |id| {
                                 let piece = self.vocab.piece(id);
                                 self.vocab.is_text(id)
-                                    && !piece.is_empty()
-                                    && match piece.strip_prefix(rest) {
-                                        Some(text) => runs(f, id, text),
-                                        None => rest.starts_with(piece),
+                                    && if piece.starts_with(rest) {
+                                        runs(f, id, &self.vocab.bytes(id)[rest.len()..])
+                                    } else {
+                                        rest.starts_with(piece)
                                     }
                             });
                         }
@@ -4345,7 +4491,7 @@ impl Walk {
                         Box::new(move |id| {
                             exit == Some(id)
                                 || ((ok.has(id) || ends(id))
-                                    && (!counted || runs(f, id, self.vocab.piece(id))))
+                                    && (!counted || runs(f, id, self.vocab.bytes(id))))
                         })
                     }
                 }
@@ -4362,7 +4508,7 @@ impl Walk {
                 let (at, ends) = (*at, ends(e));
                 Box::new(move |id| {
                     (self.vocab.numeric().binary_search(&id).is_ok()
-                        && at.after(self.vocab.piece(id), digits).is_some())
+                        && at.after(self.vocab.bytes(id), digits).is_some())
                         || (at.whole() && ends(id))
                 })
             }
@@ -4372,7 +4518,7 @@ impl Walk {
 
     /// Whether the string of `f` `h` stands in may be `text`: where it is a name,
     /// one an undeclared member may have.
-    fn names(&self, h: &Head, f: &FreeStep, text: &str) -> bool {
+    fn names(&self, h: &Head, f: &FreeStep, text: &[u8]) -> bool {
         let Some(names) = &f.names else {
             return true;
         };
@@ -4389,15 +4535,12 @@ impl Walk {
                 out.push(h);
                 return;
             }
-            if h.forced.ons().binary_search(&id).is_ok() {
-                let piece = self.vocab.piece(id);
-                let left = self.forced_text(&h).map_or(0, |(f, at)| f.text.len() - at);
-                self.eat(h.after(), &piece[left..], id, out);
+            if self.by_text {
+                self.text_into(h, id, out);
                 return;
             }
             // A token that writes the forced id and goes on into the string.
-            let joining = (!self.by_text).then(|| self.joining(&h)).flatten();
-            let joined = joining.and_then(|(free, at, joins)| {
+            let joined = self.joining(&h).and_then(|(free, at, joins)| {
                 let k = joins.binary_search_by_key(&id, |j| j.0).ok()?;
                 let j = joins[k];
                 json_body(free)
@@ -4417,7 +4560,7 @@ impl Walk {
                     ends: None,
                     state,
                     led: 0,
-                    said: String::new(),
+                    said: Vec::new(),
                 };
                 out.push(h);
                 return;
@@ -4476,8 +4619,8 @@ impl Walk {
                 if !ends(&e) {
                     return;
                 }
-                let piece = self.vocab.piece(id);
-                let said = &words.0[of][..said];
+                let piece = self.vocab.bytes(id);
+                let said = &words.0[of].as_bytes()[..said];
                 if !self.vocab.is_text(id) {
                     self.eat(h, piece, id, out);
                     return;
@@ -4492,11 +4635,17 @@ impl Walk {
                     }
                 }
             }
+            Ctx::Text { at, ends: e } => {
+                if ends(&e) {
+                    h.ctx = Ctx::Text { at, ends: e };
+                    self.text_into(h, id, out);
+                }
+            }
             Ctx::Space { at, ends: e } => {
                 if !ends(&e) {
                     return;
                 }
-                let piece = self.vocab.piece(id);
+                let piece = self.vocab.bytes(id);
                 let (at, used) = at.run(piece);
                 if used == piece.len() {
                     h.ctx = Ctx::Space { at, ends: None };
@@ -4525,7 +4674,7 @@ impl Walk {
                                 };
                                 h.named(name);
                             }
-                            self.eat(h, self.vocab.piece(id), id, out);
+                            self.eat(h, self.vocab.bytes(id), id, out);
                         } else if let Some(to) = body.take(state, id, f.room(chars), &self.vocab) {
                             h.ctx = Ctx::Free {
                                 prog: Arc::clone(&prog),
@@ -4534,7 +4683,7 @@ impl Walk {
                                 ends: e,
                                 state: to,
                                 led,
-                                said: f.said(&said, self.vocab.piece(id)),
+                                said: f.said(&said, self.vocab.bytes(id)),
                             };
                             out.push(h);
                         }
@@ -4562,10 +4711,8 @@ impl Walk {
                         }
                         let piece = self.vocab.piece(id);
                         let rest = lead.as_deref().map_or("", |l| &l[led..]);
-                        let text = if rest.is_empty() {
-                            piece
-                        } else if let Some(text) = piece.strip_prefix(rest) {
-                            text
+                        let text = if piece.starts_with(rest) {
+                            &self.vocab.bytes(id)[rest.len()..]
                         } else {
                             if rest.starts_with(piece) {
                                 h.ctx = Ctx::Free {
@@ -4603,7 +4750,7 @@ impl Walk {
                 let Step::Num(digits) = prog.steps[step] else {
                     return;
                 };
-                let piece = self.vocab.piece(id);
+                let piece = self.vocab.bytes(id);
                 if at.whole() && ends(&e) {
                     self.eat(h, piece, id, out);
                 } else if let Some(at) = at.after(piece, digits) {
@@ -4674,8 +4821,61 @@ impl Walk {
         let Step::Forced(f) = &frame.prog.steps[frame.at.checked_sub(1)?] else {
             return None;
         };
+        if self.by_text {
+            return Some(match h.ctx {
+                Ctx::Text { at, .. } => (f, at),
+                // Its first ids stand at its start, whatever they spell.
+                _ if h.forced.taken == 0 => (f, h.forced.at().unwrap_or(0)),
+                _ => (f, h.forced.at()?),
+            });
+        }
         let at = h.forced.at()?;
         f.text.is_char_boundary(at).then_some((f, at))
+    }
+
+    /// Whether `id`, no special token, writes more of `f`'s text from byte `at`
+    /// on, in a watched program: up to the next special token of it, or the end.
+    fn writes(&self, f: &Forced, at: usize, id: u32) -> bool {
+        let left = f.text.as_bytes().get(at..f.plain(at)).unwrap_or_default();
+        self.vocab.is_text(id) && left.starts_with(self.vocab.bytes(id))
+    }
+
+    /// The ids that write more of the text `h` stands in ([`Ctx::Text`]) or go on
+    /// past its end, ascending.
+    fn text_ends(&self, h: &Head, past: &mut Past) -> Arc<[u32]> {
+        let Some((f, at)) = self.forced_text(h) else {
+            return Arc::from([]);
+        };
+        let tag = f.tag(at).filter(|t| t.at == at).map(|t| t.id);
+        let mut found = self.spellings(f, at, None);
+        found.extend(tag);
+        found.extend(self.run_ons(h, past).iter());
+        found.sort_unstable();
+        found.into()
+    }
+
+    /// The heads `h`, in a watched program's text, leads to once it takes `id`,
+    /// into `out`: further into the text, or past it into what follows.
+    fn text_into(&self, mut h: Head, id: u32, out: &mut Heads) {
+        let Some(frame) = h.frames.last() else {
+            return;
+        };
+        let prog = Arc::clone(&frame.prog);
+        let (Some((_, at)), Some(Step::Forced(f))) = (
+            self.forced_text(&h),
+            frame.at.checked_sub(1).map(|step| &prog.steps[step]),
+        ) else {
+            return;
+        };
+        let bytes = self.vocab.bytes(id);
+        let tag = f.tag(at).is_some_and(|t| t.at == at && t.id == id);
+        if tag || self.writes(f, at, id) {
+            if self.stand(&mut h, f, at + bytes.len()) {
+                out.push(h);
+            }
+        } else if matches!(h.ctx, Ctx::Text { .. }) || h.forced.ons().binary_search(&id).is_ok() {
+            self.eat(h.after(), &bytes[f.text.len() - at..], id, out);
+        }
     }
 
     /// The ids `h` goes on with once it takes `id`, a token other than its
@@ -4699,12 +4899,9 @@ impl Walk {
         if next == Some(id) || !self.vocab.is_text(id) {
             return None;
         }
-        let piece = self.vocab.piece(id);
+        let piece = self.vocab.bytes(id);
         let end = at + piece.len();
-        if piece.contains(char::REPLACEMENT_CHARACTER)
-            || !f.text.as_bytes()[at..].starts_with(piece.as_bytes())
-            || f.first_special.is_some_and(|(special, _)| end > special)
-        {
+        if !f.text.as_bytes()[at..].starts_with(piece) || f.tag(0).is_some_and(|t| end > t.at) {
             return None;
         }
         if end == f.text.len() {
@@ -4725,9 +4922,20 @@ impl Walk {
     /// than the vocabulary's longest and the step holds a rest only at the
     /// boundaries an end token reaches, so the ends to try are the step's
     /// rests within that reach of `at` and the text's end, and each end's
-    /// text is one lookup of the ids that spell it.
+    /// text is one lookup of the ids that spell it. In a watched program they are
+    /// every byte up to the next special token ([`Walk::writes`]).
     fn spellings(&self, f: &Forced, at: usize, next: Option<u32>) -> Vec<u32> {
         let reach = self.vocab.longest_piece();
+        let text = f.text.as_bytes();
+        if self.by_text {
+            let mut ids: Vec<u32> = (at + 1..=f.plain(at).min(at + reach))
+                .flat_map(|end| self.vocab.writing(&text[at..end]))
+                .copied()
+                .filter(|&id| next != Some(id) && self.vocab.is_text(id))
+                .collect();
+            ids.sort_unstable();
+            return ids;
+        }
         let rests = &f.rests[f.rests.partition_point(|&(end, _)| end <= at)..];
         let ends = rests
             .iter()
@@ -4736,7 +4944,7 @@ impl Walk {
         let last = (at < f.text.len() && f.text.len() - at <= reach).then_some(f.text.len());
         let mut ids: Vec<u32> = ends
             .chain(last)
-            .flat_map(|end| self.vocab.with_text(&f.text[at..end]))
+            .flat_map(|end| self.vocab.writing(&text[at..end]))
             .copied()
             .filter(|&id| self.split_at(f, at, next, id).is_some())
             .collect();
@@ -4989,7 +5197,7 @@ impl Walk {
         }
         let mut out = Heads::default();
         for h in std::mem::take(&mut self.heads) {
-            self.eat(h, &rest, u32::MAX, &mut out);
+            self.eat(h, rest.as_bytes(), u32::MAX, &mut out);
         }
         if out.is_empty() {
             return Err(self.stuck(&format!(
@@ -5093,7 +5301,9 @@ impl Walk {
             // The forced id before a string, a token that joins it and the
             // string's start ([`Walk::joining`]), or another spelling of the
             // forced text ([`Walk::split_rest`]).
-            [h] if !h.forced.is_empty() => &mut self.picks.free,
+            [h] if !h.forced.is_empty() || matches!(h.ctx, Ctx::Text { .. }) => {
+                &mut self.picks.free
+            }
             [h] if matches!(h.ctx, Ctx::Done) => return,
             heads => {
                 let value = |h: &Head| matches!(h.ctx, Ctx::Free { .. } | Ctx::Num { .. });
@@ -5128,6 +5338,7 @@ impl Walk {
                 }
             }
             Ctx::Space { .. } => "the row holds no token whitespace may go on with",
+            Ctx::Text { .. } => "the row holds no token the program's text may go on with",
             Ctx::Num { .. } => "the row holds no token a number may take",
             Ctx::Idle => "the walk stands between steps",
         }
@@ -5275,7 +5486,10 @@ mod tests {
     fn same_as_scan(walk: &Walk, f: &Forced, got: &mut Reached) {
         let reach = walk.vocab.longest_piece();
         for (at, c) in f.text.char_indices() {
-            let char_id = walk.vocab.with_text(&f.text[at..at + c.len_utf8()]).first();
+            let char_id = walk
+                .vocab
+                .writing(&f.text.as_bytes()[at..at + c.len_utf8()])
+                .first();
             for next in [None, char_id.copied()] {
                 let ids = walk.spellings(f, at, next);
                 assert_eq!(
@@ -5442,36 +5656,35 @@ mod tests {
         );
     }
 
-    /// An id's text finds the id in the index, in ascending order beside the
-    /// ids that spell it alike (the byte ids of half a character all decode to
-    /// the replacement character), and a text no id spells, or none, finds
+    /// An id's bytes find the id in the index, in ascending order beside the ids
+    /// that write the same, each half of a character by its own byte though all of
+    /// them decode to the replacement character; bytes no id writes, or none, find
     /// nothing.
     #[test]
-    fn the_vocabulary_finds_ids_by_their_text() {
+    fn the_vocabulary_finds_ids_by_their_bytes() {
         let tok = MockTokenizer;
         let vocab = Vocab::read(&tok);
         let mut spelled = 0;
         for id in (0..vocab.n_vocab()).map(|i| u32::try_from(i).expect("an id")) {
-            let piece = vocab.piece(id);
-            let ids = vocab.with_text(piece);
+            let bytes = vocab.bytes(id);
+            let ids = vocab.writing(bytes);
             assert_eq!(
                 ids.is_empty(),
-                piece.is_empty(),
-                "an id with a text is found by it: id {id} {piece:?}"
+                bytes.is_empty(),
+                "an id that writes any byte is found by them: id {id} {bytes:?}"
             );
             assert!(
-                ids.windows(2).all(|w| w[0] < w[1]) && ids.iter().all(|&i| vocab.piece(i) == piece),
-                "the ids of a text ascend and spell it: {piece:?} {ids:?}"
+                ids.windows(2).all(|w| w[0] < w[1]) && ids.iter().all(|&i| vocab.bytes(i) == bytes),
+                "the ids of some bytes ascend and write them: {bytes:?} {ids:?}"
             );
             spelled += usize::from(ids.first() == Some(&id));
         }
-        let half_characters = vocab.with_text(&char::REPLACEMENT_CHARACTER.to_string());
-        assert_eq!(
-            half_characters.len(),
-            128,
-            "the 128 byte ids from 0x80 on all decode to the replacement character"
-        );
-        assert!(vocab.with_text("zz").is_empty(), "no id spells `zz`");
+        for b in 0x80..=u8::MAX {
+            let ids = vocab.writing(&[b]);
+            assert_eq!(ids.len(), 1, "half a character is found by its own byte");
+            assert_eq!(vocab.piece(ids[0]), "\u{FFFD}");
+        }
+        assert!(vocab.writing(b"zz").is_empty(), "no id writes `zz`");
         assert!(
             spelled > 0,
             "the loop reached an id that is first of its text"
@@ -5727,5 +5940,7 @@ mod tests {
 mod follow_ups;
 #[cfg(test)]
 mod listed;
+#[cfg(test)]
+mod spelt;
 #[cfg(test)]
 mod widths;

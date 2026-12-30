@@ -417,6 +417,8 @@ enum Kind {
     Text(RawText),
     /// A `type` without `"string"`: the value is JSON; the type as written.
     Json(String),
+    /// Neither: JSON where the text parses as it, else the raw text.
+    Untyped,
 }
 
 /// What each argument's text is, by function and argument name, from a
@@ -436,7 +438,8 @@ enum Kind {
 ///   tools do not declare): the JSON the text parses as, else the raw text.
 ///
 /// An argument its tool does not name is of the first kind where the tool's
-/// `additionalProperties` admits a string, and else of the third.
+/// `additionalProperties` admits a string, and else of the third. They say nothing
+/// of one it names, whatever that one's own schema leaves out.
 ///
 /// Only an argument of the first kind is known before its value is whole.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -496,9 +499,7 @@ impl ArgTypes {
             let text = reads
                 .text(schema, root)
                 .map_err(|why| ParamUnread::of(index, name, key, why))?;
-            if let Some(kind) = kind_of(schema, text) {
-                args.insert(key.clone(), kind);
-            }
+            args.insert(key.clone(), kind_of(schema, text));
         }
         if let Some(other) = other_arguments(root) {
             let text = reads
@@ -527,7 +528,7 @@ impl ArgTypes {
     pub(crate) fn begun(&self, name: &str, key: &str, so_far: &str, close: &str) -> Option<Begun> {
         match self.kind(name, key)? {
             Kind::Text(text) => Some(text.begun(so_far, close)),
-            Kind::Json(_) => None,
+            Kind::Json(_) | Kind::Untyped => None,
         }
     }
 
@@ -539,25 +540,28 @@ impl ArgTypes {
         match self.kind(name, key) {
             Some(Kind::Text(text)) => Ok(text.json(raw)),
             Some(Kind::Json(ty)) => json().map_err(|_| ty.as_str()),
-            None => Ok(json().unwrap_or_else(|_| string(raw))),
+            Some(Kind::Untyped) | None => Ok(json().unwrap_or_else(|_| string(raw))),
         }
     }
 }
 
 /// The [`Kind`] of an argument whose schema is `schema`, `text` what its text
-/// is when that admits a string ([`StringReads::text`]); `None` when the schema
-/// names no type.
-fn kind_of(schema: &Value, text: Option<RawText>) -> Option<Kind> {
+/// is when that admits a string ([`StringReads::text`]).
+fn kind_of(schema: &Value, text: Option<RawText>) -> Kind {
     if let Some(text) = text {
-        return Some(Kind::Text(text));
+        return Kind::Text(text);
     }
-    match schema.get("type")? {
-        Value::String(s) => Some(Kind::Json(s.clone())),
-        Value::Array(a) => {
+    match schema.get("type") {
+        Some(Value::String(s)) => Kind::Json(s.clone()),
+        Some(Value::Array(a)) => {
             let names: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
-            (names.len() == a.len()).then(|| Kind::Json(names.join("|")))
+            if names.len() == a.len() {
+                Kind::Json(names.join("|"))
+            } else {
+                Kind::Untyped
+            }
         }
-        _ => None,
+        _ => Kind::Untyped,
     }
 }
 
@@ -1204,6 +1208,7 @@ mod tests {
                 "text": {"type": "string"},
                 "maybe": {"anyOf": [{"$ref": "#/$defs/text"}, {"type": "null"}]},
                 "loop": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/loop"}]},
+                "count": {"type": "integer"},
             },
             "properties": {"v": schema}}}}])
     }
@@ -1387,6 +1392,32 @@ mod tests {
                              want {want}"
                         ));
                     }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A declared argument is read by its own schema, one that names no `type` too:
+    /// what the tool says of the arguments it does not name is no word on it.
+    /// Mutant: a `declare` that keeps no kind for such a schema reads `20` as the
+    /// string its tool takes elsewhere.
+    #[test]
+    fn a_declared_argument_is_not_read_as_an_undeclared_one() {
+        let mut wrong = Vec::new();
+        for schema in [
+            json!({"anyOf": [{"type": "integer"}, {"type": "number"}]}),
+            json!({"enum": [1, 20]}),
+            json!({"const": 20}),
+            json!({"$ref": "#/$defs/count"}),
+            json!({}),
+        ] {
+            let mut tools = tools(&schema);
+            tools[0]["function"]["parameters"]["additionalProperties"] = json!({"type": "string"});
+            for (markup, scan, text) in calls(&tools, "20") {
+                let read = arguments(&scan, &text);
+                if read != ("{\"v\":20}".to_owned(), "{\"v\":20}".to_owned()) {
+                    wrong.push(format!("{markup} {schema}: {read:?}"));
                 }
             }
         }

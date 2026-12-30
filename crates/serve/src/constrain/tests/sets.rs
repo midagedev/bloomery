@@ -197,6 +197,44 @@ fn a_value_is_no_deeper_than_the_parsers_read() {
     });
 }
 
+/// The depth a schema declares counts toward the parsers' too: under arrays or
+/// objects declared any number of levels down, the values of any kind stop where a
+/// deeper one would not be read, and one declared past that is any value from there
+/// on. Mutants: a bound on the values of any kind alone, and the parser refuses 126
+/// arrays, 70 of them declared; a schema read as if nothing stood around the
+/// arguments, and 125 declared ones leave no room for a value in the last.
+#[test]
+fn a_declared_depth_counts_toward_what_the_parsers_read() {
+    let tok = bytes_tok();
+    each(WATCHED, |format| {
+        for (declared, open, close) in [
+            (1, "[", "]"),
+            (70, "[", "]"),
+            (125, "[", "]"),
+            (140, "[", "]"),
+            (90, "{\"k\": ", "}"),
+        ] {
+            let schema = (0..declared).fold(json!({}), |inner, _| match open {
+                "[" => json!({"type": "array", "items": inner}),
+                _ => json!({"type": "object", "properties": {"k": inner}}),
+            });
+            let tools = tools_of(&json!({"type": "object", "properties": {"v": schema}}));
+            let c = held(&tok, format, &tools).0.expect("held");
+            let deepest = 124.min(declared + 60);
+            for (levels, core) in [(deepest, "1"), (125, "[]"), (126, "1"), (130, "1")] {
+                let v = format!("{}{core}{}", open.repeat(levels), close.repeat(levels));
+                let text = written_call(format, "f", &[("v", &v, false)]);
+                let whole = takes(&tok, &c, &text);
+                let under = format!("{format:?}: {levels} of {open} around {core:?}, {declared}");
+                assert!(whole || levels > deepest, "{under} declared");
+                if whole && let Err(e) = read_back(format, &tools, &text) {
+                    panic!("{under} declared: {e}");
+                }
+            }
+        }
+    });
+}
+
 /// An integer is written in every spelling JSON has for one that the parsers
 /// read, and no other number is. Mutant: the digits alone.
 #[test]

@@ -572,6 +572,7 @@ impl Server {
             depth,
             tok,
             vocab,
+            programs: constrain::Kept::new(constrain::KEPT_BYTES),
             script_filter: None,
             sampling: crate::defaults::SamplingDefaults::built_in(),
             script_cache: script::FilterCache::default(),
@@ -976,6 +977,8 @@ struct State {
     /// What structured output needs of the vocabulary, read once when the
     /// server binds ([`crate::constrain::Vocab`]).
     vocab: Arc<constrain::Vocab>,
+    /// The programs of the tools the last requests brought ([`constrain::Kept`]).
+    programs: constrain::Kept,
     /// Default output-language script filter (`--output-lang`), inherited by
     /// requests that do not override `output_lang`.
     script_filter: Option<script::ScriptFilter>,
@@ -2609,7 +2612,7 @@ fn sampler_order(o: &Map<String, Value>) -> Result<Option<Vec<sampler::Stage>>, 
 /// unknown fields are ignored, and logged once each per process
 /// ([`crate::fields::Unknown`]). `logit_bias` is read by [`logit_bias`].
 ///
-/// Structured output ([`constrain::request`]) is served for a `response_format`
+/// Structured output ([`constrain::Kept::request`]) is served for a `response_format`
 /// of type `json_object`, or `json_schema` in the subset it reads, and for
 /// `tool_choice` `"required"` or a named function over the request's tools;
 /// any other `response_format`, `json_schema`, `tool_choice` or schema keyword
@@ -2657,16 +2660,14 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
         return Err(invalid(format!("{field} is not supported by this server")).at(field));
     }
     let sampler_fields = sampler_fields(o)?;
-    let constrain::Asked { constraint, unheld } = constrain::request(
-        o,
-        &constrain::Ask {
-            tok: &*state.tok,
-            vocab: &state.vocab,
-            format: state.tool_format,
-            think: state.think,
-        },
-    )
-    .map_err(|r| {
+    let ask = constrain::Ask {
+        tok: &*state.tok,
+        vocab: &state.vocab,
+        format: state.tool_format,
+        think: state.think,
+    };
+    let asked = state.programs.request(o, &ask);
+    let constrain::Asked { constraint, unheld } = asked.map_err(|r| {
         if r.unsupported {
             ApiError {
                 retry_after: false,

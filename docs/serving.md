@@ -2525,6 +2525,9 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
   same way.
   The Metal server's drafts serve the free text of a greedy request and leave its calls to plain steps; behind a call,
   and in the next turn on the same slot, they propose again.
+- **The same tools again.** The server keeps the programs of the tools it was sent last, up to 64 MiB of them, and a
+  request under `"auto"` whose `tools` are the same JSON, its keys in the same order, takes its program from there. Tools
+  whose text is past what one program may hold (16 MiB) are refused a program before any of it is tokenised.
 - **What a watched call may write.** The call's arguments, and every object inside them, follow these rules:
   - The properties come in any order, each at most once. The object closes only when every `required` one is written.
   - A property the schema does not name may be written too, as JSON Schema reads it. Where `additionalProperties` is
@@ -2532,6 +2535,9 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
     that writes a string raw its text is read as a named property's is (`5` is the string `5` where the schema admits
     a string); where it is `false`, no other property is written. Its name is never one the schema names or one the object already has. A tool
     that wants its own names only says `"additionalProperties": false`.
+  - The model may write a name in any tokens, ones that cut a character among them, and in JSON with any escapes
+    (`"li\u006dit"` is the property `limit`). A name the schema has is always that property and takes its value: one
+    whose schema has no `type` (`anyOf`, `enum`, `$ref`) is read by that schema too, not by `additionalProperties`.
   - A model that begins a name the object already has can only make it a longer one, which the schema does not name.
     Where the schema takes no other names, the model picks again among the ones left.
   - JSON takes the whitespace the model writes, up to 242 characters in one place. An integer may be `5`, `5.0` or `1e3`.
@@ -2554,7 +2560,8 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
   answer has no field for it. A forced call and a JSON `response_format` are never widened: they refuse such a schema by
   name.
 - **What a watched call cannot write.** A few values a schema admits are left out, because the format's own reader does
-  not read them. A value of no declared shape may stop at 64 levels of arrays and objects. Text between a format's tags
+  not read them. A value of no declared shape may stop at 64 levels of arrays and objects, and sooner where the schema's
+  own around it bring the call near the 127 the reader takes. Text between a format's tags
   cannot hold the tag that ends it. The name of a parameter between tags is at least one character and cannot hold what
   ends it (a `<`, or a `"` where it is quoted).
 - **A reply that ends in its thinking.** A forced call whose model ends its sequence inside the think span is an error

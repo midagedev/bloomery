@@ -855,7 +855,9 @@ fn hw_ernie55_reads_on_where_the_vendor_refuses() {
 
 /// On the folder's vocabulary a marker is markup only where its token wrote it: a `<ernie:tool_call>` spelled by
 /// ordinary tokens is content, and the same characters as the token open a block; a spelled `</ernie:think>` is
-/// reasoning, the token's ends the span. FAIL-first: with the tags read by their text, the spelled block is a call.
+/// reasoning, the token's ends the span. The requests are unwatched ([`common::unwatched`]): a watched call's program
+/// writes a line feed after the opening, which this block has not. FAIL-first: with the tags read by their text, the
+/// spelled block is a call.
 #[test]
 #[ignore = "gate: the ERNIE 5.5 folder's tokenizer.json on the box"]
 fn hw_ernie55_markers_are_markup_only_where_their_tokens_wrote_them() {
@@ -866,7 +868,7 @@ fn hw_ernie55_markers_are_markup_only_where_their_tokens_wrote_them() {
         let r = post(
             addr,
             "/v1/chat/completions",
-            &common::tool_body(tools(), false),
+            &common::unwatched(common::tool_body(tools(), false)),
         );
         assert_eq!(r.status, 200, "{}", r.body);
         r.json()["choices"][0].clone()

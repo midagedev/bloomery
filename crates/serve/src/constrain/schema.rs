@@ -252,7 +252,7 @@ fn type_of(v: &Value) -> &'static str {
 /// The text a JSON string body spells `s` as: the escapes of its characters,
 /// without the quotes, and a `<` as `\u003c`. `/v1/systemone` cuts each option of a
 /// question with the same text, so one function owns it.
-fn json_inner(s: &str) -> String {
+pub(super) fn json_inner(s: &str) -> String {
     ::decision::generative::json_body(s)
 }
 
@@ -977,6 +977,10 @@ impl<'a> Inliner<'a, '_> {
     }
 }
 
+/// The objects around a watched call's arguments in the JSON its scan reads: the
+/// schema of the arguments does not show the call's own.
+const CALL_DEPTH: usize = 1;
+
 /// `schema` with its `$ref`s written out ([`Inliner::node`]) within the
 /// request's `budget`, refused when the JSON parser that
 /// read the request could not read it back: a value nests no deeper than its
@@ -997,10 +1001,10 @@ fn written_out(
         budget,
         fit,
     };
-    let out = inliner.node(schema, path, 0)?;
     if fit.widens() {
-        return Ok(out);
+        return inliner.node(schema, path, CALL_DEPTH);
     }
+    let out = inliner.node(schema, path, 0)?;
     serde_json::from_str(&out.to_string()).map_err(|e| inliner.too_deep(&e.to_string()))
 }
 
@@ -2032,7 +2036,7 @@ fn response_schema(o: &Map<String, Value>) -> Result<Reply<'_>, Refusal> {
 }
 
 /// What a request's fields ask for ([`request`]).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Asked {
     /// The program the output follows, `None` for free text.
     pub constraint: Option<Constraint>,
@@ -2063,10 +2067,7 @@ pub(crate) struct Asked {
 /// refuses it ([`Refusal::outside_subset`] tells the two apart), however many
 /// tools or keywords outside the subset come before it: [`valid`] reads every
 /// tool before the first is compiled.
-fn watch(o: &Map<String, Value>, ask: &Ask<'_>) -> Result<Asked, Refusal> {
-    let tools = o
-        .get("tools")
-        .expect("parses_tools held a non-empty tools array");
+pub(super) fn watch(tools: &Value, ask: &Ask<'_>) -> Result<Asked, Refusal> {
     let widened = Widened::default();
     let funs = funs(tools, Fit::Widened(&widened));
     // A call of no functions is the format's opener alone.
@@ -2193,9 +2194,14 @@ pub(crate) fn reply_kind(o: &Map<String, Value>) -> ReplyKind {
     }
 }
 
-/// What a request's fields ask for: a constraint, or none. A tool call and a
-/// schema together are refused: a request has one program.
-pub(crate) fn request(o: &Map<String, Value>, ask: &Ask<'_>) -> Result<Asked, Refusal> {
+/// What a request's fields ask for: a constraint, or none, that of the tools of
+/// a `tool_choice: auto` request from `watch` ([`watch`]). A tool call and a schema
+/// together are refused: a request has one program.
+pub(super) fn request(
+    o: &Map<String, Value>,
+    ask: &Ask<'_>,
+    watch: impl FnOnce(&Value, &Ask<'_>) -> Result<Asked, Refusal>,
+) -> Result<Asked, Refusal> {
     if o.get("json_schema").is_some_and(|v| !v.is_null()) {
         return Err(Refusal {
             field: Some("json_schema".to_owned()),
@@ -2226,7 +2232,8 @@ pub(crate) fn request(o: &Map<String, Value>, ask: &Ask<'_>) -> Result<Asked, Re
         valid::tools(o.get("tools").expect("parses_tools held a tools array"))?;
     }
     if forces.is_none() && matches!(reply, Reply::Text) && parses_tools(o) {
-        return watch(o, ask);
+        let tools = o.get("tools").expect("parses_tools held a tools array");
+        return watch(tools, ask);
     }
     let call = forces.is_some();
     let prog = match (reply, &forces) {
