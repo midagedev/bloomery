@@ -18,7 +18,7 @@
   <a href="#models">Models</a> ·
   <a href="#install">Install</a> ·
   <a href="#docs">Docs</a> ·
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.20">v0.4.20</a>
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.21">v0.4.21</a>
 </p>
 
 ---
@@ -73,11 +73,15 @@ bloomery-serve --recommend --json
 
 ---
 
-## Status (0.4.20)
+## Status (0.4.21)
 
-**What's new in [v0.4.20](https://github.com/midagedev/bloomery/releases/tag/v0.4.20):**
-- **Muse Glimmer 1.5 runs several chats as one pass.** Four chats at once make 268 tokens a second in total on an RTX 5090 (90 in 0.4.19) and 42 on a DGX Spark (12.7), with `--parallel 2` or more and no draft. A chat that runs beside others can word its answer differently from the same chat alone; `BLOOMERY_SLOT_ROWS=exact` keeps the text the same.
-- **Shorter stops on a DGX Spark.** With Muse Glimmer 1.5, a new chat that took a used slot stopped the other chats for 0.6 to 0.7 s. It now takes under 0.03 s.
+**What's new in [v0.4.21](https://github.com/midagedev/bloomery/releases/tag/v0.4.21):**
+- **Tool calls keep their arguments.** When the model wrote a call's optional arguments in its own order, a value could end up under another argument's name. They now come in any order. One unusual tool schema also no longer switches the checking off for all the other tools.
+- **Tool calls are written at full speed.** Qwen4 writes a long file through one simple tool at 564 tokens a second on an RTX 5090 (300 in 0.4.20).
+- **A full graphics card no longer stops the server** on Qwen3.8 and Qwen4. Idle conversations move to system memory first. If that is not enough, only the new request is refused.
+- **A long prompt beside idle conversations is no longer slow** when they fill the card: a 42,000-token prompt on Qwen4 took 78 s and now takes 3.3 s.
+
+**[v0.4.20](https://github.com/midagedev/bloomery/releases/tag/v0.4.20) made several chats at once faster on Muse Glimmer 1.5:** four chats make 268 tokens a second in total on an RTX 5090 (90 in 0.4.19) and 42 on a DGX Spark (12.7), with `--parallel 2` or more and no draft.
 
 **[v0.4.19](https://github.com/midagedev/bloomery/releases/tag/v0.4.19) fixed a security problem in DeepSeek's tool calls.** Please update if you use DeepSeek with tools on 0.4.18 or older.
 
@@ -175,7 +179,7 @@ bloomery-quantize --help   # see docs/quantize.md
 
 ## Install
 
-Prebuilt archives are on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.20](https://github.com/midagedev/bloomery/releases/tag/v0.4.20)). Build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
+Prebuilt archives are on the [releases page](https://github.com/midagedev/bloomery/releases) ([v0.4.21](https://github.com/midagedev/bloomery/releases/tag/v0.4.21)). Build from source: [`docs/BUILD.md`](docs/BUILD.md) (Linux/Windows) · [`docs/mac.md`](docs/mac.md#build-from-source) (macOS).
 
 | Platform | Requirements | Recommended | Guide |
 |---|---|---|---|
@@ -193,7 +197,7 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # Plain tarball (RTX 50 / Blackwell users should pick the sm120a archive)
-tar -xzf bloomery-0.4.20-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.20-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.21-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.21-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
