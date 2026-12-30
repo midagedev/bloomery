@@ -71,6 +71,7 @@ const ANY: &[SiteTy] = &[
     SiteTy::F32,
     SiteTy::Nvfp4,
     SiteTy::Mxfp8,
+    SiteTy::Mxfp6,
     SiteTy::Fp8B128,
     SiteTy::Bf16,
     SiteTy::MlxA4,
