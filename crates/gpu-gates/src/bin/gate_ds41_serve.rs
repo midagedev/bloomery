@@ -199,7 +199,9 @@
 //! `--slots` and `--need-path`), the gate runs the image clauses alone — a
 //! build of the server with the `vision` feature, which the weekly recipe
 //! builds — and nothing above, over four servers, each started after the
-//! one before it is gone (one load on the cards at a time):
+//! one before it is gone (one load on the cards at a time). The two of
+//! [`BP_SERVER_ARGS`] need two cards in view; on one they are a
+//! `deferred(two cards)` line:
 //!
 //! - a `--plan` run of [`BP_SERVER_ARGS`] without `--ctx`, with `--mmproj
 //!   <the vision set's encoder file>` and `BLOOMERY_RESIDENCY=off`: it prints
@@ -2561,6 +2563,97 @@ mod gate {
         Ok(ok)
     }
 
+    /// The reserve path: under bp every held card is on the plan, so the
+    /// encoder takes a named reserve on the stage card — the plan's bytes
+    /// carry it (the encoder displaces experts from the stage card).
+    fn bp_reserve_is_in_the_plan(
+        a: &Args,
+        s: &Scene,
+        mmproj: &str,
+        levers: &PlanLevers,
+    ) -> Result<bool, GateError> {
+        let mut ok = true;
+        let dir = a.dir.join("mmproj-bp");
+        std::fs::create_dir_all(&dir)?;
+        let mut cmd = Command::new(Served::exe()?);
+        cmd.env("BLOOMERY_RESIDENCY", "off");
+        let mut args: Vec<&str> = BP_SERVER_ARGS.to_vec();
+        args.extend(["--mmproj", mmproj]);
+        let err_log = dir.join("server.err");
+        let mut served = Served::spawn_cmd(cmd, &args, &dir)?;
+        println!("bp server pid {}", served.child.id());
+        let addr = served.address(&err_log, POLLS, POLL)?;
+        let url = |p: &str| format!("http://{addr}{p}");
+        let path = ref_model_path()?;
+        let split = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let inputs = seat_inputs(&split, Place::Bp.card_specs()?[0])?;
+        let machine_of = Place::Bp.machine(None, Some(place::tier_batch(&inputs.hp)))?;
+        let mut machine = machine_of(inputs.model.layers);
+        machine.cards[0].free_bytes = Some(server_card_free(&err_log)?);
+        // The reserve's name is the seat's own word ("image encoder"); the
+        // plan's arithmetic reads only its bytes. The same plan without it
+        // holds the reserve's worth of experts more on the stage card — the
+        // reserve is in the bytes, not beside them.
+        let plain_stage = {
+            let mut plain = machine_of(inputs.model.layers);
+            plain.cards[0].free_bytes = machine.cards[0].free_bytes;
+            let p = inputs.plan(&plain, workstation::CTX_MAX, levers)?;
+            p.cards[0].dense_bytes + p.cards[0].expert_bytes
+        };
+        machine.cards[0]
+            .reserves
+            .push(("image encoder".to_owned(), s.bytes.total()));
+        let plan = inputs.plan(&machine, workstation::CTX_MAX, levers)?;
+        let [card, tcard, ..] = plan.cards.as_slice() else {
+            return Err("plan (b′) is not a stage card and a tier card".into());
+        };
+        let (stage_bytes, tier_bytes) = (
+            card.dense_bytes + card.expert_bytes,
+            tcard.dense_bytes + tcard.expert_bytes,
+        );
+        let host_bytes = plan.host.expert_bytes + plan.host.table_bytes;
+        println!(
+            "plan (b′) with the encoder's {} B reserve: stage {stage_bytes} B (the same plan \
+             without it {plain_stage} B), tier {tier_bytes} B, host {host_bytes} B",
+            s.bytes.total(),
+        );
+        let (st, body) = curl(&url("/props"), None, false)?;
+        let props = json_of("/props", st, &body)?;
+        let devices = props["engine"]["placement"]["devices"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        check(
+            &mut ok,
+            "mmproj_bp_vision_true",
+            props["modalities"]["vision"] == json!(true),
+        );
+        check(
+            &mut ok,
+            "mmproj_bp_the_reserve_moves_experts",
+            stage_bytes != plain_stage,
+        );
+        check(
+            &mut ok,
+            "mmproj_bp_bytes_are_the_plans_with_the_reserve",
+            devices.len() == 3
+                && devices[0]["bytes"] == json!(stage_bytes)
+                && devices[1]["bytes"] == json!(tier_bytes)
+                && devices[2]["bytes"] == json!(host_bytes),
+        );
+        let (card, seat, _, _) =
+            vision_line(&err_log)?.ok_or("the bp server printed no vision line")?;
+        let (bp_card, bp_seat) = seat_of(Place::Bp)?;
+        println!("bp vision line: card={card} seat={seat}");
+        check(
+            &mut ok,
+            "mmproj_bp_encoder_on_the_stage_card",
+            card == bp_card && seat == bp_seat && seat == "stage-reserve",
+        );
+        println!("bp server stopped: {}", served.stop()?);
+        Ok(ok)
+    }
+
     /// The image clauses (module header): four servers, each started after
     /// the one before it is gone.
     fn images(a: &Args, levers: &PlanLevers) -> Result<bool, GateError> {
@@ -2578,7 +2671,16 @@ mod gate {
             s.token
         );
         let mut ok = true;
-        ok &= ctx_reserve_names_the_drop(a, s.bytes.total(), &mmproj, levers)?;
+        let cards = bloomery_gpu::census()?.len();
+        let two_cards = cards >= 2;
+        if two_cards {
+            ok &= ctx_reserve_names_the_drop(a, s.bytes.total(), &mmproj, levers)?;
+        } else {
+            println!(
+                "deferred(two cards) mmproj_a_dropped_rung_names_the_reserve and the mmproj_bp_ checks: \
+                 {cards} card in view; --place bp needs two"
+            );
+        }
 
         // The gate server with the encoder: (a) vision on, the encoder's seat
         // and bytes; (b) the chart read; (c) the span kept.
@@ -2657,87 +2759,9 @@ mod gate {
         );
         println!("server stopped: {}", served.stop()?);
 
-        // The reserve path: under bp every held card is on the plan, so the
-        // encoder takes a named reserve on the stage card — the plan's bytes
-        // carry it (the encoder displaces experts from the stage card).
-        let dir = a.dir.join("mmproj-bp");
-        std::fs::create_dir_all(&dir)?;
-        let mut cmd = Command::new(Served::exe()?);
-        cmd.env("BLOOMERY_RESIDENCY", "off");
-        let mut args: Vec<&str> = BP_SERVER_ARGS.to_vec();
-        args.extend(["--mmproj", mmproj.as_str()]);
-        let err_log = dir.join("server.err");
-        let mut served = Served::spawn_cmd(cmd, &args, &dir)?;
-        println!("bp server pid {}", served.child.id());
-        let addr = served.address(&err_log, POLLS, POLL)?;
-        let url = |p: &str| format!("http://{addr}{p}");
-        let path = ref_model_path()?;
-        let split = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let inputs = seat_inputs(&split, Place::Bp.card_specs()?[0])?;
-        let machine_of = Place::Bp.machine(None, Some(place::tier_batch(&inputs.hp)))?;
-        let mut machine = machine_of(inputs.model.layers);
-        machine.cards[0].free_bytes = Some(server_card_free(&err_log)?);
-        // The reserve's name is the seat's own word ("image encoder"); the
-        // plan's arithmetic reads only its bytes. The same plan without it
-        // holds the reserve's worth of experts more on the stage card — the
-        // reserve is in the bytes, not beside them.
-        let plain_stage = {
-            let mut plain = machine_of(inputs.model.layers);
-            plain.cards[0].free_bytes = machine.cards[0].free_bytes;
-            let p = inputs.plan(&plain, workstation::CTX_MAX, levers)?;
-            p.cards[0].dense_bytes + p.cards[0].expert_bytes
-        };
-        machine.cards[0]
-            .reserves
-            .push(("image encoder".to_owned(), s.bytes.total()));
-        let plan = inputs.plan(&machine, workstation::CTX_MAX, levers)?;
-        let [card, tcard, ..] = plan.cards.as_slice() else {
-            return Err("plan (b′) is not a stage card and a tier card".into());
-        };
-        let (stage_bytes, tier_bytes) = (
-            card.dense_bytes + card.expert_bytes,
-            tcard.dense_bytes + tcard.expert_bytes,
-        );
-        let host_bytes = plan.host.expert_bytes + plan.host.table_bytes;
-        println!(
-            "plan (b′) with the encoder's {} B reserve: stage {stage_bytes} B (the same plan \
-             without it {plain_stage} B), tier {tier_bytes} B, host {host_bytes} B",
-            s.bytes.total(),
-        );
-        let (st, body) = curl(&url("/props"), None, false)?;
-        let props = json_of("/props", st, &body)?;
-        let devices = props["engine"]["placement"]["devices"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        check(
-            &mut ok,
-            "mmproj_bp_vision_true",
-            props["modalities"]["vision"] == json!(true),
-        );
-        check(
-            &mut ok,
-            "mmproj_bp_the_reserve_moves_experts",
-            stage_bytes != plain_stage,
-        );
-        check(
-            &mut ok,
-            "mmproj_bp_bytes_are_the_plans_with_the_reserve",
-            devices.len() == 3
-                && devices[0]["bytes"] == json!(stage_bytes)
-                && devices[1]["bytes"] == json!(tier_bytes)
-                && devices[2]["bytes"] == json!(host_bytes),
-        );
-        let (card, seat, _, _) =
-            vision_line(&err_log)?.ok_or("the bp server printed no vision line")?;
-        let (bp_card, bp_seat) = seat_of(Place::Bp)?;
-        println!("bp vision line: card={card} seat={seat}");
-        check(
-            &mut ok,
-            "mmproj_bp_encoder_on_the_stage_card",
-            card == bp_card && seat == bp_seat && seat == "stage-reserve",
-        );
-        println!("bp server stopped: {}", served.stop()?);
+        if two_cards {
+            ok &= bp_reserve_is_in_the_plan(a, &s, &mmproj, levers)?;
+        }
 
         // (d) Without the encoder: no vision, no vision line, and the plan of
         // no reserve (props_engine's own check).
@@ -3764,6 +3788,8 @@ mod gate {
                 erase: true,
                 pass: Pass::One,
                 twist: serve_gate::Twist::default(),
+                // The recipe's file answers the second prompt with an end-of-text id first.
+                past_eos: true,
             },
             &a.dir,
         )?;
