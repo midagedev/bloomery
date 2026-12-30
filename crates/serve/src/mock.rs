@@ -2086,18 +2086,16 @@ impl DraftMock {
             };
             draft.push(fed);
         }
-        if let (true, Some(k)) = (self.best_rows, best) {
-            for row in rows.chunks_exact_mut(n_vocab) {
-                keep_best(row, k);
-            }
-        }
+        let cut = best.filter(|_| self.best_rows);
         let n = history.len();
-        for (i, row) in rows.chunks_exact(n_vocab).enumerate() {
-            let id = if sampler.takes_argmax() {
-                sampler.took(argmaxes[i]);
+        for (i, row) in rows.chunks_exact_mut(n_vocab).enumerate() {
+            let id = if sampler.take_argmax(argmaxes[i]) {
                 argmaxes[i]
-            } else {
+            } else if let Some(k) = cut.filter(|_| !sampler.reads_whole()) {
+                keep_best(row, k);
                 sampler.sample(row, history)
+            } else {
+                sampler.sample_whole(row, history)
             };
             history.push(id);
             out.push(id);
@@ -2493,11 +2491,10 @@ impl Engine for ScriptedEngine {
                 Ok(id) => id,
                 Err(e) => break Err(e),
             };
-            let id = if sampler.takes_argmax() {
-                sampler.took(draft);
+            let id = if sampler.take_argmax(draft) {
                 draft
             } else {
-                sampler.sample(&row, &seen)
+                sampler.sample_whole(&row, &seen)
             };
             seen.push(id);
             out.push(id);

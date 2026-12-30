@@ -71,6 +71,16 @@ impl SamplerDraw for ChainSampler {
     fn sample_best(&mut self, best: &[(u32, f32)], history: &[u32]) -> Option<u32> {
         self.0.sample_best(best, history)
     }
+
+    fn sample_allowed(
+        &mut self,
+        allowed: &[(u32, f32)],
+        last: (u32, f32),
+        n: usize,
+        history: &[u32],
+    ) -> Option<u32> {
+        self.0.sample_allowed(allowed, last, n, history)
+    }
 }
 
 /// A factory of sampler-crate samplers. A parameter the chain still refuses
@@ -101,9 +111,24 @@ pub fn argmax(logits: &[f32]) -> u32 {
 /// row. `None` for an empty set or an id past the row.
 #[must_use]
 pub fn argmax_in(logits: &[f32], ids: impl IntoIterator<Item = u32>) -> Option<u32> {
+    largest(logits, ids, |v| v)
+}
+
+/// [`argmax_in`] by the engine's tie rule: `-0.0` and `0.0` are one logit, theirs the lowest
+/// id. A program's greedy pick, so that a row's argmax the program allows is its pick.
+pub(crate) fn greedy_in(logits: &[f32], ids: impl IntoIterator<Item = u32>) -> Option<u32> {
+    largest(logits, ids, |v| v + 0.0)
+}
+
+/// The id of `ids` with the largest `read` logit by `total_cmp`, the lowest of equals.
+fn largest(
+    logits: &[f32],
+    ids: impl IntoIterator<Item = u32>,
+    read: impl Fn(f32) -> f32,
+) -> Option<u32> {
     let mut best: Option<(u32, f32)> = None;
     for id in ids {
-        let v = *logits.get(usize::try_from(id).ok()?)?;
+        let v = read(*logits.get(usize::try_from(id).ok()?)?);
         best = match best {
             Some((b, bv)) => match v.total_cmp(&bv) {
                 std::cmp::Ordering::Greater => Some((id, v)),

@@ -2511,10 +2511,20 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
   Qwen3-Coder's bare first call are not watched.
 - **What a watch costs.** While a watched reply is free text, reasoning included, the request takes the steps, the draft
   passes and the logits reads it would take without the watch, and writes the same ids. A draft pass that writes the
-  opener ends there: what the draft had proposed after it is dropped, and the call's first id is picked from a whole
-  logits row. Inside a call every id the schema leaves open is picked from a whole row. A draft that takes sampled
-  requests keeps its passes there. The Metal server's drafts serve the free text of a greedy request and leave its calls
-  to plain steps; behind a call, and in the next turn on the same slot, they propose again.
+  opener ends there: what the draft had proposed after it is dropped, and the call's first id is the program's, in the
+  next pass or step. A draft that takes sampled requests keeps its passes inside a call, and the rows there are read
+  only as far as a pick needs:
+  - A greedy request takes a row's likeliest id with no logit read where the program allows it.
+  - Any other row is read as its 64 best logits, and the id is picked among those the program allows.
+  - A row those do not decide is read whole, for that one id: a number's digits can all lie past the 64 best.
+
+  The id is the one the whole row gives in every case. A request reads whole rows inside a call with `logprobs`,
+  `logit_bias` or `output_lang`, with `top_k` 0 or below, with `top_k` over 64 (the penalties' window added where they
+  are on), and with a sampler that reads whole rows outside a call too (DRY, XTC, typical-p, top-n-sigma, dynamic
+  temperature, mirostat, a `samplers` list of its own order). A forced call and a `response_format` read their rows the
+  same way.
+  The Metal server's drafts serve the free text of a greedy request and leave its calls to plain steps; behind a call,
+  and in the next turn on the same slot, they propose again.
 - **What a watched call may write.** The call's arguments, and every object inside them, follow these rules:
   - The properties come in any order, each at most once. The object closes only when every `required` one is written.
   - A property the schema does not name may be written too, as JSON Schema reads it. Where `additionalProperties` is

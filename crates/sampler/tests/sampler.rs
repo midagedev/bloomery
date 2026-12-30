@@ -1234,3 +1234,175 @@ fn sample_best_matches_sample_bit_for_bit() {
         "non-plain chain must return None from sample_best"
     );
 }
+
+/// [`Sampler::sample_allowed`] over a row's 64 best against [`Sampler::sample`] over the whole
+/// row with every forbidden id at `-inf`: random rows (ties, NaN, infinities, flat ones), random
+/// rules from one that forbids nothing to one that forbids nearly everything, the row's best
+/// among them, and random chains. Where the list decides, the id, the candidates and the random
+/// stream after it are the whole row's bit for bit; where it does not, the sampler is as it was,
+/// so the whole row's draw follows from the same state.
+#[test]
+fn a_draw_from_the_allowed_part_of_a_list_is_the_masked_rows() {
+    const BEST: usize = 64;
+    let mut g = Gen(23);
+    let (mut decided, mut closed, mut declined, mut greedy) = (0, 0, 0, 0);
+    let mut listed = Vec::new();
+    for r in 0..6000 {
+        let n = match g.below(3) {
+            0 => 2 + g.below(60) as usize,
+            1 => 64 + g.below(256) as usize,
+            _ => 512 + g.below(2048) as usize,
+        };
+        let shape = g.below(7);
+        let mut row = shaped_row(&mut g, n, shape);
+        // A model's row: a few ids far above the rest, whose nucleus a short list closes.
+        if g.below(2) == 0 {
+            for _ in 0..1 + g.below(6) {
+                row[g.below(n as u64) as usize] = 40.0 + 4.0 * g.unit() as f32;
+            }
+        }
+        sampler::best_of(&row, BEST, &mut listed);
+        // One id in `keep` is allowed; the row's best ids are forbidden half the time.
+        let keep = g.pick(&[1u64, 2, 8, 200]);
+        let mut allowed: Vec<bool> = (0..n).map(|_| g.below(keep) == 0).collect();
+        if g.below(2) == 0 {
+            for c in listed.iter().take(g.below(5) as usize) {
+                allowed[c.id as usize] = false;
+            }
+        }
+        let masked: Vec<f32> = (row.iter().zip(&allowed))
+            .map(|(&v, &a)| if a { v } else { f32::NEG_INFINITY })
+            .collect();
+        let penalize = g.below(3) == 0;
+        let p = SamplerParams {
+            temperature: if g.below(6) == 0 {
+                0.0
+            } else {
+                0.2 + 1.8 * g.unit() as f32
+            },
+            top_k: g.pick(&[0, 1, 5, 20, 40, 64, 100]),
+            top_p: g.pick(&[1.0, 0.95, 0.9, 0.5, 0.0]),
+            min_p: g.pick(&[0.0, 0.0, 0.05, 0.2, 1.0]),
+            repeat_penalty: if penalize {
+                g.pick(&[1.0, 1.15, 1.5, 0.8])
+            } else {
+                1.0
+            },
+            frequency_penalty: if penalize {
+                g.pick(&[0.0, 0.4, -0.3])
+            } else {
+                0.0
+            },
+            presence_penalty: if penalize { g.pick(&[0.0, 0.6]) } else { 0.0 },
+            repeat_last_n: g.pick(&[0, 4, 16, 64]),
+            seed: g.u64(),
+        };
+        let extras = sampler::Extras {
+            penalty_exempt: (g.below(3) == 0).then(|| g.below(n as u64) as u32),
+            ..sampler::Extras::default()
+        };
+        let mut whole = Sampler::with_extras(p, extras.clone()).expect("a valid chain");
+        let mut short = Sampler::with_extras(p, extras).expect("a valid chain");
+        let list: Vec<(u32, f32)> = (listed.iter())
+            .filter(|c| allowed[c.id as usize])
+            .map(|c| (c.id, c.logit))
+            .collect();
+        let last = listed.last().map(|c| (c.id, c.logit)).expect("a list");
+        let mut recent: Vec<u32> = (0..g.below(80)).map(|_| g.below(n as u64) as u32).collect();
+        for _ in 0..3 {
+            let want = whole.sample(&masked, &recent);
+            let what = || format!("row {r} (n={n}, keep 1/{keep}) under {p:?}");
+            match short.sample_allowed(&list, last, n, &recent) {
+                Some(got) => {
+                    assert_eq!(got, want, "{}", what());
+                    let bits = |s: &Sampler| -> Vec<(u32, u32)> {
+                        let c = s.candidates().iter();
+                        c.map(|c| (c.id, c.logit.to_bits())).collect()
+                    };
+                    assert_eq!(bits(&short), bits(&whole), "{}", what());
+                    decided += 1;
+                    greedy += usize::from(p.temperature <= 0.0);
+                    closed += usize::from(p.temperature > 0.0 && list.len() < p.top_k as usize);
+                }
+                None => {
+                    assert_eq!(short.sample(&masked, &recent), want, "{}", what());
+                    declined += 1;
+                }
+            }
+            recent.push(want);
+        }
+    }
+    println!("{decided} decided ({greedy} greedy, {closed} by the nucleus), {declined} declined");
+    assert!(decided > 6000 && declined > 1000, "{decided} {declined}");
+    assert!(greedy > 500 && closed > 500, "{greedy} {closed}");
+}
+
+/// The chains and lists [`Sampler::sample_allowed`] never decides from: a stage beyond the plain
+/// chain's, a penalty that raises, no top-k, and no allowed id at a finite logit.
+#[test]
+fn a_list_decides_for_no_chain_it_cannot_close() {
+    let list = [(3, 5.0), (1, 4.0), (0, 1.0)];
+    let last = (0, 1.0);
+    let ask = |p: SamplerParams, extras: sampler::Extras, list: &[(u32, f32)], recent: &[u32]| {
+        let mut s = Sampler::with_extras(p, extras).expect("a valid chain");
+        s.sample_allowed(list, last, 100, recent)
+    };
+    let plain = SamplerParams {
+        top_k: 2,
+        repeat_penalty: 1.0,
+        ..SamplerParams::default()
+    };
+    let none = sampler::Extras::default;
+    assert!(ask(plain, none(), &list, &[]).is_some());
+    let typical = sampler::Extras {
+        typical_p: 0.9,
+        ..none()
+    };
+    assert_eq!(ask(plain, typical, &list, &[]), None, "typical-p");
+    let raises = SamplerParams {
+        repeat_penalty: 0.5,
+        ..plain
+    };
+    assert_eq!(ask(raises, none(), &list, &[1]), None, "a raising penalty");
+    assert!(ask(raises, none(), &list, &[]).is_some(), "an empty window");
+    for top_k in [0, 100] {
+        let p = SamplerParams { top_k, ..plain };
+        assert_eq!(ask(p, none(), &list, &[]), None, "top_k {top_k} of 100");
+    }
+    assert_eq!(ask(plain, none(), &[], &[]), None, "nothing allowed");
+    let sunk = [(3, f32::NEG_INFINITY)];
+    assert_eq!(ask(plain, none(), &sunk, &[]), None, "nothing finite");
+    let over = [(3, f32::INFINITY), (1, 4.0)];
+    assert_eq!(ask(plain, none(), &over, &[]), None, "no softmax");
+}
+
+/// [`sampler::best_of`] is the front of the row's full order.
+#[test]
+fn best_of_is_the_front_of_the_rows_order() {
+    let mut g = Gen(5);
+    let mut got = Vec::new();
+    for r in 0..300 {
+        let n = 1 + g.below(3000) as usize;
+        let shape = g.below(7);
+        let row = shaped_row(&mut g, n, shape);
+        let mut all: Vec<(u32, f32)> = (0u32..)
+            .zip(&row)
+            .map(|(id, &v)| {
+                (
+                    id,
+                    if v.is_nan() {
+                        f32::NEG_INFINITY
+                    } else {
+                        v + 0.0
+                    },
+                )
+            })
+            .collect();
+        all.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        for k in [0, 1, 64, n, n + 1] {
+            sampler::best_of(&row, k, &mut got);
+            let pairs: Vec<(u32, f32)> = got.iter().map(|c| (c.id, c.logit)).collect();
+            assert_eq!(pairs, all[..k.min(n)], "row {r} (n={n}), k {k}");
+        }
+    }
+}

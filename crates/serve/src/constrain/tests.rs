@@ -545,7 +545,7 @@ impl Engine for Drafts {
         }
         let from = history.len();
         for (i, row) in rows.chunks_exact(n).enumerate() {
-            let id = sampler.sample(row, &history);
+            let id = sampler.sample_whole(row, &history);
             history.push(id);
             out.push(id);
             if sampler.ends_pass() || draft.get(i) != Some(&id) {
@@ -5755,7 +5755,7 @@ impl Engine for Passes {
         let mut seen = history.clone();
         for _ in 0..3 {
             let (logits, draft) = row(&*self.tok, &self.want, self.pos - start);
-            let id = sampler.sample(&logits, &seen);
+            let id = sampler.sample_whole(&logits, &seen);
             seen.push(id);
             out.push(id);
             self.pos += 1;

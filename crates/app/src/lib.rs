@@ -1174,10 +1174,11 @@ where
     /// [`SlotRows::MAX_SLOTS`] sequences, the pass that holds slot 0 last
     /// (`round_passes`), each pass run as one ([`Session::verify_slots`]),
     /// each row bit for bit its step; then each window's ids taken row by
-    /// row in position order — the argmax, or a drawing window's draw: the
-    /// row's argmax unread where the draw takes it, else from that row's
-    /// logits ([`Session::slots_row`], or [`Session::slots_best`] for a draw
-    /// that reads only the row's best) — up to the first that is not the
+    /// row in position order — the argmax, or a drawing window's draw
+    /// ([`runtime::take_row`]: the row's argmax unread where the draw takes it,
+    /// else from that row's logits, [`Session::slots_row`], or
+    /// [`Session::slots_best_pairs`] for a draw that reads only the row's
+    /// best) — up to the first that is not the
     /// proposal's next, ends the answer ([`runtime::stops_after`],
     /// [`Session::set_answer_ends`]) or ends the draw's pass
     /// (`runtime::BestPick::ends_pass`; runtime's `Speculative::pass_picking`
@@ -1228,24 +1229,14 @@ where
                     Some(draw) => {
                         taken.clear();
                         for (j, &argmax) in got.iter().enumerate() {
-                            let id = if draw.take.takes_argmax() {
-                                draw.take.took(argmax);
-                                argmax
-                            } else if draw.best {
-                                let pairs = self.slots_best_pairs(at + j, best_fetched)?;
-                                best_fetched = true;
-                                match draw.take.pick_best(pairs) {
-                                    Some(id) => id,
-                                    None => {
-                                        let row = self.slots_best(at + j, best_fetched)?;
-                                        draw.take.pick_row(row)
-                                    }
-                                }
-                            } else {
-                                let row = self.slots_row(at + j, fetched)?;
-                                fetched = true;
-                                draw.take.pick_row(row)
+                            let mut row = SlotsRow {
+                                s: self,
+                                r: at + j,
+                                fetched: &mut fetched,
+                                best_fetched: &mut best_fetched,
                             };
+                            let id =
+                                runtime::take_row(&mut *draw.take, draw.best, argmax, &mut row)?;
                             taken.push(id);
                             if draw.take.ends_pass()
                                 || runtime::stops_after(r, j, id, |i| self.ends_at(i))
@@ -1392,6 +1383,37 @@ pub struct RoundWindow<'a> {
 pub struct Draw<'a> {
     pub take: &'a mut dyn runtime::BestPick,
     pub best: bool,
+}
+
+/// Row `r` of the pass of several slots waiting for its commit, and whether an
+/// earlier row's read fetched the pass's head, or its rows' best.
+struct SlotsRow<'a, B: ChainBody> {
+    s: &'a mut Session<B>,
+    r: usize,
+    fetched: &'a mut bool,
+    best_fetched: &'a mut bool,
+}
+
+impl<B: SlotRows> runtime::RowReads for SlotsRow<'_, B>
+where
+    B::Seq: 'static,
+{
+    type Error = SessionError;
+
+    fn whole(&mut self) -> Result<&[f32], SessionError> {
+        let fetched = std::mem::replace(self.fetched, true);
+        self.s.slots_row(self.r, fetched)
+    }
+
+    fn best(&mut self) -> Result<&[f32], SessionError> {
+        let fetched = std::mem::replace(self.best_fetched, true);
+        self.s.slots_best(self.r, fetched)
+    }
+
+    fn pairs(&mut self) -> Result<Option<&[(u32, f32)]>, SessionError> {
+        let fetched = std::mem::replace(self.best_fetched, true);
+        self.s.slots_best_pairs(self.r, fetched).map(Some)
+    }
 }
 
 /// Read and validate a requested row; an unrequested row touches no logits.

@@ -64,8 +64,9 @@ pub use lookup::Lookup;
 pub use recall::{Matched, Recall, RecallError};
 pub use speculative::{
     Argmax, BestPair, BestPick, Draft, Drawn, Exhausted, Forced, NotAnId, NotBuilt, Pick, Picked,
-    Picking, Program, RowLogits, Sample, Speculative, TapNeed, TapSink, Tapped, TappedPrompt, Told,
-    Width, Widths, Window, accepted_rows, ids_from, kept_rows, program, stops_after,
+    Picking, Program, RowLogits, RowReads, Sample, Speculative, TapNeed, TapSink, Tapped,
+    TappedPrompt, Told, Width, Widths, Window, accepted_rows, ids_from, kept_rows, program,
+    stops_after, take_row,
 };
 pub use stop::{NoTokens, Stop, StopReason};
 pub use width::{Choosing, Chosen, Rule, Tally, WidthError};

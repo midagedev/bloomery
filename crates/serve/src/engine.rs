@@ -447,8 +447,8 @@ pub trait Engine: Send {
     /// order, `sampler` takes an id from that row's logits, given `history`
     /// (the ids its draws see: the prompt's tail then the generated ids so
     /// far) followed by the ids this pass already appended; or, where it takes
-    /// the row's argmax ([`SamplerDraw::takes_argmax`]), it is told that id
-    /// ([`SamplerDraw::took`]) and the engine reads no logit of the row. Each
+    /// the row's argmax ([`SamplerDraw::take_argmax`]), the engine reads no
+    /// logit of the row. Each
     /// taken id is appended to `out`. The pass stops after the
     /// first taken id that differs from the draft's id at its row, or after
     /// the row past the last drafted id, or after an id the sampler ends the
@@ -463,7 +463,13 @@ pub trait Engine: Send {
     /// a plain run of one seed take the same ids. `best` is the most of a
     /// row's best logits `sampler` reads, `None` the whole row: an engine may
     /// hand it each row with that many best logits in place and every other
-    /// id at -inf, which it draws the same id from. Called only when
+    /// id at -inf, which it draws the same id from. The one id it does not is a
+    /// program's, whose allowed ids may all lie past the best: where the best
+    /// pairs do not decide it ([`SamplerDraw::sample_best`]),
+    /// [`SamplerDraw::reads_whole`] asks for that row's every logit, the model's
+    /// own at that position of this pass, and the id is drawn from it by
+    /// [`SamplerDraw::sample_whole`]. An engine that hands its rows whole hands
+    /// each through that call. Called only when
     /// [`Engine::drafts_sampled`], or by a sampler that takes the argmax of
     /// every row until it ends the pass, when [`Engine::drafts_watched`]; the
     /// default refuses by name.
@@ -1917,6 +1923,11 @@ impl SamplingParams {
     }
 }
 
+/// The best logits of a row a pass that starts inside a program is asked for
+/// ([`Engine::advance_sampled`]'s `best`): what a device lists beside its argmax.
+/// More would have every such row read whole.
+pub const HELD_BEST: usize = 64;
+
 /// One request's sampler draw interface: draws from a full logits row
 /// ([`SamplerDraw::sample`]), and optionally directly from compact best
 /// `(id, logit)` pairs ([`SamplerDraw::sample_best`]) without scattering into
@@ -1939,6 +1950,18 @@ pub trait SamplerDraw: Send {
         let _ = argmax;
     }
 
+    /// Whether the next id is `argmax`, the engine's own argmax of the next id's
+    /// row, with no logit read; the draw has then taken it. The one question a
+    /// pass that holds each row's argmax asks before it reads any of the row. The
+    /// default is [`SamplerDraw::takes_argmax`] and then [`SamplerDraw::took`].
+    fn take_argmax(&mut self, argmax: u32) -> bool {
+        let takes = self.takes_argmax();
+        if takes {
+            self.took(argmax);
+        }
+        takes
+    }
+
     /// Whether the pass ends with the id just taken, asked after each: the
     /// next id is drawn from a row the pass did not read for this draw. The
     /// default ends none.
@@ -1953,6 +1976,40 @@ pub trait SamplerDraw: Send {
     /// recent history, returning `None` when a full row is required.
     fn sample_best(&mut self, best: &[(u32, f32)], history: &[u32]) -> Option<u32> {
         let _ = (best, history);
+        None
+    }
+
+    /// Whether the next id, which the row's best pairs did not decide
+    /// ([`SamplerDraw::sample_best`]) or which was offered none, is drawn from its
+    /// row whole ([`SamplerDraw::sample_whole`]) though
+    /// the pass was asked for the row's best alone: a program's id, whose allowed
+    /// ids can lie anywhere in the row. The pass then reads that same row again,
+    /// every logit of it, before it takes the id. The default needs no more than
+    /// the best.
+    fn reads_whole(&mut self) -> bool {
+        false
+    }
+
+    /// [`SamplerDraw::sample`] from a row the engine knows to be whole, every
+    /// logit the model's: the one row a draw that [`SamplerDraw::reads_whole`]
+    /// takes, so an engine that hands it a row cut to the best is refused, not
+    /// answered from what the cut left. The default draws from it as from any.
+    fn sample_whole(&mut self, logits: &[f32], history: &[u32]) -> u32 {
+        self.sample(logits, history)
+    }
+
+    /// The draw from a row of `n` logits masked to the ids a program allows, from
+    /// the row's best list alone: `allowed` is the list's allowed ids, best first,
+    /// and `last` its last pair, allowed or not. `None`, nothing drawn, where they
+    /// do not decide the id the whole masked row gives. The default never does.
+    fn sample_allowed(
+        &mut self,
+        allowed: &[(u32, f32)],
+        last: (u32, f32),
+        n: usize,
+        history: &[u32],
+    ) -> Option<u32> {
+        let _ = (allowed, last, n, history);
         None
     }
 }

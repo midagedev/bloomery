@@ -427,9 +427,10 @@ impl<T: RowLogits, F: FnMut(&[f32]) -> u32> Pick<T> for Sample<F> {
 }
 
 /// A row picker that takes the row's argmax unread where that is its pick
-/// ([`BestPick::takes_argmax`]), can draw directly from compact best
+/// ([`BestPick::take_argmax`]), can draw directly from compact best
 /// `(id, logit)` pairs ([`BestPick::pick_best`]) and falls back to a full
-/// logits row ([`BestPick::pick_row`]).
+/// logits row ([`BestPick::pick_row`], [`BestPick::pick_whole`]). The caller asks
+/// them in [`take_row`]'s order.
 pub trait BestPick {
     /// Whether the next id is its row's argmax, no logit read: the caller
     /// takes it and tells the picker ([`BestPick::took`]). The default reads
@@ -442,6 +443,17 @@ pub trait BestPick {
     /// [`BestPick::takes_argmax`] holds.
     fn took(&mut self, argmax: u32) {
         let _ = argmax;
+    }
+
+    /// Whether the next id is `argmax`, its row's own, with no logit read; the
+    /// picker has then taken it. The default is [`BestPick::takes_argmax`] and
+    /// then [`BestPick::took`].
+    fn take_argmax(&mut self, argmax: u32) -> bool {
+        let takes = self.takes_argmax();
+        if takes {
+            self.took(argmax);
+        }
+        takes
     }
 
     /// Whether the pass ends with the id just taken ([`Pick::ends_pass`]).
@@ -459,6 +471,19 @@ pub trait BestPick {
         let _ = pairs;
         None
     }
+
+    /// Whether the next id, which the row's best pairs did not decide, is drawn
+    /// from the row whole ([`BestPick::pick_whole`]) and not from its best alone.
+    /// The default draws from the best ([`BestPick::pick_row`]).
+    fn reads_whole(&mut self) -> bool {
+        false
+    }
+
+    /// Draw an id from a row the caller knows to be whole: every logit the
+    /// target's. The default is [`BestPick::pick_row`].
+    fn pick_whole(&mut self, row: &[f32]) -> u32 {
+        self.pick_row(row)
+    }
 }
 
 impl<F: FnMut(&[f32]) -> u32> BestPick for F {
@@ -467,12 +492,77 @@ impl<F: FnMut(&[f32]) -> u32> BestPick for F {
     }
 }
 
-/// The pick of a request's draw. A row whose argmax the draw takes
-/// ([`BestPick::takes_argmax`]) is not read. Of any other a draw that reads
-/// only its `best` logits is handed the compact `(id, logit)` pairs
-/// ([`RowLogits::row_best_pairs`]) when both the target and
-/// [`BestPick::pick_best`] provide them and [`RowLogits::row_best`]
-/// otherwise; a draw that reads the row whole, [`RowLogits::row_logits`].
+/// The reads of one row a call ran, each of that row and no other however many
+/// of them [`take_row`] makes.
+pub trait RowReads {
+    /// Why a read is refused.
+    type Error;
+
+    /// Every logit of the row ([`RowLogits::row_logits`]).
+    fn whole(&mut self) -> Result<&[f32], Self::Error>;
+
+    /// The row's best logits in place, every other id at -inf, or the whole row
+    /// ([`RowLogits::row_best`]).
+    fn best(&mut self) -> Result<&[f32], Self::Error>;
+
+    /// The row's best pairs, where the caller has them
+    /// ([`RowLogits::row_best_pairs`]).
+    fn pairs(&mut self) -> Result<Option<&[BestPair]>, Self::Error>;
+}
+
+/// The id `draw` takes at a row whose argmax is `argmax`, from as little of the
+/// row as it needs, the one order every pass asks it in. A row whose argmax the
+/// draw takes ([`BestPick::take_argmax`]) is not read. Of any other a draw that
+/// reads only its `best` logits is handed the compact pairs
+/// ([`RowReads::pairs`]); where there are none or it declines them, the same row
+/// whole if its id needs that ([`BestPick::reads_whole`]), else the row's best
+/// ([`RowReads::best`]). A draw that reads its rows whole is handed each so.
+pub fn take_row<R: RowReads, P: BestPick + ?Sized>(
+    draw: &mut P,
+    best: bool,
+    argmax: u32,
+    row: &mut R,
+) -> Result<u32, R::Error> {
+    if draw.take_argmax(argmax) {
+        return Ok(argmax);
+    }
+    if best {
+        if let Some(pairs) = row.pairs()?
+            && let Some(id) = draw.pick_best(pairs)
+        {
+            return Ok(id);
+        }
+        if !draw.reads_whole() {
+            return Ok(draw.pick_row(row.best()?));
+        }
+    }
+    Ok(draw.pick_whole(row.whole()?))
+}
+
+/// Row `r` of a target's last call.
+struct RowOf<'a, T> {
+    t: &'a mut T,
+    r: usize,
+}
+
+impl<T: RowLogits> RowReads for RowOf<'_, T> {
+    type Error = T::Error;
+
+    fn whole(&mut self) -> Result<&[f32], T::Error> {
+        self.t.row_logits(self.r)
+    }
+
+    fn best(&mut self) -> Result<&[f32], T::Error> {
+        self.t.row_best(self.r)
+    }
+
+    fn pairs(&mut self) -> Result<Option<&[BestPair]>, T::Error> {
+        self.t.row_best_pairs(self.r)
+    }
+}
+
+/// The pick of a request's draw ([`take_row`]), `best` whether it reads only a
+/// row's best logits.
 pub struct Drawn<'a, P: BestPick + ?Sized> {
     pub draw: &'a mut P,
     pub best: bool,
@@ -480,19 +570,7 @@ pub struct Drawn<'a, P: BestPick + ?Sized> {
 
 impl<T: RowLogits, P: BestPick + ?Sized> Pick<T> for Drawn<'_, P> {
     fn pick(&mut self, t: &mut T, r: usize, argmax: u32) -> Result<u32, T::Error> {
-        if self.draw.takes_argmax() {
-            self.draw.took(argmax);
-            return Ok(argmax);
-        }
-        if !self.best {
-            return Ok(self.draw.pick_row(t.row_logits(r)?));
-        }
-        if let Some(pairs) = t.row_best_pairs(r)?
-            && let Some(id) = self.draw.pick_best(pairs)
-        {
-            return Ok(id);
-        }
-        Ok(self.draw.pick_row(t.row_best(r)?))
+        take_row(self.draw, self.best, argmax, &mut RowOf { t, r })
     }
 
     fn ends_pass(&mut self) -> bool {
@@ -2032,49 +2110,76 @@ mod tests {
 
     use crate::{BestPick, Drawn, Pick, Target, Told};
 
+    /// A target whose rows' best pairs a draw may read: `pairs` for each row, or the best
+    /// two of the row where the call's `rows` are given.
+    struct PairsTarget {
+        mock: Mock,
+        pairs: Option<Vec<(u32, f32)>>,
+        rows: Vec<Vec<f32>>,
+        full_reads: usize,
+        /// The rows read, each with whether whole.
+        read: Vec<(usize, bool)>,
+        /// A row of `rows` cut to its best two.
+        cut: Vec<f32>,
+    }
+    impl Target for PairsTarget {
+        type Error = MockError;
+        fn pos(&self) -> u32 {
+            self.mock.pos()
+        }
+        fn ctx(&self) -> u32 {
+            self.mock.ctx()
+        }
+        fn prompt(&mut self, ids: &[u32], want: Want) -> Result<Out<'_>, MockError> {
+            self.mock.prompt(ids, want)
+        }
+        fn step(&mut self, id: u32, want: Want) -> Result<Out<'_>, MockError> {
+            self.mock.step(id, want)
+        }
+        fn keepable(&self, n: u32) -> u32 {
+            self.mock.keepable(n)
+        }
+        fn cut(&mut self, n: u32) -> Result<(), MockError> {
+            self.mock.cut(n)
+        }
+        fn reset(&mut self) -> Result<(), MockError> {
+            self.mock.reset()
+        }
+    }
+    impl RowLogits for PairsTarget {
+        fn row_logits(&mut self, r: usize) -> Result<&[f32], MockError> {
+            self.full_reads += 1;
+            self.read.push((r, true));
+            match self.rows.get(r) {
+                Some(row) => Ok(row),
+                None => self.mock.row_logits(r),
+            }
+        }
+        fn row_best(&mut self, r: usize) -> Result<&[f32], MockError> {
+            if self.rows.is_empty() {
+                return self.row_logits(r);
+            }
+            self.row_best_pairs(r)?;
+            self.cut = vec![f32::NEG_INFINITY; self.rows[r].len()];
+            for &(id, logit) in self.pairs.iter().flatten() {
+                self.cut[id as usize] = logit;
+            }
+            Ok(&self.cut)
+        }
+        fn row_best_pairs(&mut self, r: usize) -> Result<Option<&[super::BestPair]>, MockError> {
+            self.read.push((r, false));
+            if let Some(row) = self.rows.get(r) {
+                let mut best: Vec<(u32, f32)> = (0..).zip(row.iter().copied()).collect();
+                best.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                best.truncate(2);
+                self.pairs = Some(best);
+            }
+            Ok(self.pairs.as_deref())
+        }
+    }
+
     #[test]
     fn a_draw_reads_pairs_when_available_and_falls_back() {
-        struct PairsTarget {
-            mock: Mock,
-            pairs: Option<Vec<(u32, f32)>>,
-            full_reads: usize,
-        }
-        impl Target for PairsTarget {
-            type Error = MockError;
-            fn pos(&self) -> u32 {
-                self.mock.pos()
-            }
-            fn ctx(&self) -> u32 {
-                self.mock.ctx()
-            }
-            fn prompt(&mut self, ids: &[u32], want: Want) -> Result<Out<'_>, MockError> {
-                self.mock.prompt(ids, want)
-            }
-            fn step(&mut self, id: u32, want: Want) -> Result<Out<'_>, MockError> {
-                self.mock.step(id, want)
-            }
-            fn keepable(&self, n: u32) -> u32 {
-                self.mock.keepable(n)
-            }
-            fn cut(&mut self, n: u32) -> Result<(), MockError> {
-                self.mock.cut(n)
-            }
-            fn reset(&mut self) -> Result<(), MockError> {
-                self.mock.reset()
-            }
-        }
-        impl RowLogits for PairsTarget {
-            fn row_logits(&mut self, r: usize) -> Result<&[f32], MockError> {
-                self.full_reads += 1;
-                self.mock.row_logits(r)
-            }
-            fn row_best_pairs(
-                &mut self,
-                _r: usize,
-            ) -> Result<Option<&[super::BestPair]>, MockError> {
-                Ok(self.pairs.as_deref())
-            }
-        }
         struct PairPicker {
             use_pairs: bool,
             fallback: u32,
@@ -2095,7 +2200,10 @@ mod tests {
         let mut t = PairsTarget {
             mock: Mock::new(),
             pairs: Some(vec![(3, 9.0), (1, 2.0)]),
+            rows: Vec::new(),
             full_reads: 0,
+            read: Vec::new(),
+            cut: Vec::new(),
         };
         t.prompt(&[1, 2], Want::Argmax).expect("prompt succeeds");
 
@@ -2136,6 +2244,89 @@ mod tests {
         };
         assert_eq!(p.pick(&mut t, 0, 0).expect("fallback on target None"), 42);
         assert_eq!(t.full_reads, 2, "target None must read row_best");
+    }
+
+    /// A draw whose ids are the largest logits among those it allows, wherever they lie: a row
+    /// whose best pairs hold one is read no further, and one whose pairs hold none is read
+    /// whole, that same row, before the row after it, whichever of the pass it is. A row whose
+    /// argmax it takes is not read, and one that reads its rows whole asks for no pairs.
+    /// Mutants: `take_row` without the whole read (the row's best, handed as whole: the id is
+    /// one the pairs left); `RowOf::whole` reading the row after, or row 0.
+    #[test]
+    fn a_row_its_pairs_leave_open_is_read_whole_and_no_other() {
+        /// The ids from `from` on.
+        struct Allowed {
+            from: u32,
+            unread: bool,
+        }
+        impl BestPick for Allowed {
+            fn take_argmax(&mut self, argmax: u32) -> bool {
+                self.unread && argmax >= self.from
+            }
+            fn pick_best(&mut self, pairs: &[(u32, f32)]) -> Option<u32> {
+                pairs.iter().map(|p| p.0).find(|&id| id >= self.from)
+            }
+            fn reads_whole(&mut self) -> bool {
+                true
+            }
+            fn pick_row(&mut self, _: &[f32]) -> u32 {
+                panic!("a row that may be cut to its best")
+            }
+            fn pick_whole(&mut self, row: &[f32]) -> u32 {
+                let allowed = (0..).zip(row.iter().copied()).skip(self.from as usize);
+                allowed.max_by(|a, b| a.1.total_cmp(&b.1)).expect("an id").0
+            }
+        }
+        // The pick of each is the argmax; third, so past the pairs; second; fourth.
+        let rows = [
+            [0.0, 0.0, 1.0, 9.0, 2.0, 3.0, 4.0],
+            [9.0, 8.0, 0.0, 1.0, 7.0, 2.0, 3.0],
+            [0.0, 9.0, 1.0, 2.0, 3.0, 4.0, 8.0],
+            [7.0, 8.0, 9.0, 6.0, 1.0, 2.0, 3.0],
+        ];
+        let argmaxes = [3, 0, 1, 2];
+        let (listed, whole) = (|r| (r, false), |r| (r, true));
+        let cases = [
+            (
+                true,
+                true,
+                [listed(1), whole(1), listed(2), listed(3), whole(3)].to_vec(),
+            ),
+            (
+                false,
+                true,
+                [
+                    listed(0),
+                    listed(1),
+                    whole(1),
+                    listed(2),
+                    listed(3),
+                    whole(3),
+                ]
+                .to_vec(),
+            ),
+            (false, false, (0..4).map(whole).collect()),
+        ];
+        for (unread, best, read) in cases {
+            let mut t = PairsTarget {
+                mock: Mock::new(),
+                pairs: None,
+                rows: rows.map(|r| r.to_vec()).to_vec(),
+                full_reads: 0,
+                read: Vec::new(),
+                cut: Vec::new(),
+            };
+            let mut draw = Allowed { from: 3, unread };
+            let mut pick = Drawn {
+                draw: &mut draw,
+                best,
+            };
+            let ids: Vec<u32> = (0..4)
+                .map(|r| pick.pick(&mut t, r, argmaxes[r]).expect("a pick"))
+                .collect();
+            assert_eq!(ids, [3, 4, 6, 3], "unread {unread}, best {best}");
+            assert_eq!(t.read, read, "unread {unread}, best {best}");
+        }
     }
 
     fn run<A: Advance<Mock>>(

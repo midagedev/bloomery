@@ -51,6 +51,7 @@ fn caller(tok: &Arc<dyn Tokenizer>, format: ToolFormat, after: &str) -> (Model, 
         free,
         close: ids(tok, CALL_CLOSE),
         call: ids(tok, rest),
+        deep: Vec::new(),
     };
     (model, format!("{LEAD}{held}{after}"))
 }
@@ -147,6 +148,7 @@ fn a_watched_call_counts_the_names_its_program_overruled() {
             free: vec![ids(&tok, CALL_OPEN)],
             close: ids(&tok, CALL_CLOSE),
             call: ids(&tok, rest),
+            deep: Vec::new(),
         };
         for (choice, want) in [("auto", Some(1)), ("required", None)] {
             let body = json!({"tools": tools, "tool_choice": choice});
@@ -177,20 +179,11 @@ fn a_watched_call_counts_the_names_its_program_overruled() {
 
 /// Where a pass ended in the answer of `made`: the index of the last id each kept.
 fn pass_ends(made: &Made, prompt: usize) -> Vec<usize> {
-    let mut ends = Vec::new();
-    let mut last = None;
-    let mut passing = false;
-    for d in &made.did {
-        match *d {
-            Did::Read { at, .. } => last = passing.then_some(at - prompt),
-            did => {
-                ends.extend(last.take());
-                passing = matches!(did, Did::Pass(_));
-            }
-        }
-    }
-    ends.extend(last);
-    ends
+    let kept = |d: &Did| match *d {
+        Did::Kept { to, .. } => Some(to - prompt),
+        _ => None,
+    };
+    made.did.iter().filter_map(kept).collect()
 }
 
 /// A held call goes through drafted passes as through steps, its arguments out of the schema's order and a
@@ -234,6 +227,95 @@ fn a_held_call_goes_on_with_its_written_names_across_passes() {
                     "{format:?} {draw} jump={jump}: passes ended at {cut:?} of {inside:?}"
                 );
             }
+        }
+    }
+}
+
+/// A held call reads its rows as far as its picks need them. A greedy request reads
+/// none whose argmax the program allows, in a pass or at a step that can read its row
+/// late. A drafted pass reads any other row's best once, and whole only one whose
+/// best leaves the pick open: here a number's whose digits lie past it, at each row of
+/// a pass in turn, the pass going on past it. The ids are those of a request that
+/// reads every row whole, whose probabilities it asks for.
+///
+/// Mutants: `Pick::reads_whole` answering false (the pass is refused by name);
+/// `Pick::held_best` answering the list's best id where it is open; `Pick::take_argmax`
+/// left to free text alone (a greedy pass reads every row); `Gen::pass_best` `None`
+/// inside a call (every row whole).
+#[test]
+fn a_held_call_reads_a_row_whole_only_where_its_best_leaves_the_pick_open() {
+    let tok = bytes_tok();
+    let prompt = tok.encode(PROMPT).len();
+    for format in [QWEN, ToolFormat::Hermes] {
+        let (mut model, wrote) = caller(&tok, format, " that is it.");
+        model.deep = (wrote.bytes().enumerate())
+            .filter(|(_, b)| b.is_ascii_digit())
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(model.deep.len(), 5, "{wrote}");
+        for (draw, p) in asks(&tok, format) {
+            let mut whole = p.clone();
+            whole.logprobs = Some(Probs::new(2, tok.n_vocab()));
+            // The places in their passes of the rows read whole, and how many passes went on.
+            let mut places = std::collections::BTreeSet::new();
+            let mut between = 0;
+            for jump in [false, true] {
+                let want = make(&model, STEPS, jump, &whole).out;
+                assert_eq!(want.content, wrote, "{format:?} {draw} jump={jump}");
+                for can in ENGINES {
+                    for miss in 0..=if can.draft > 0 { 7 } else { 0 } {
+                        let can = Can { miss, ..can };
+                        let what = format!("{format:?} {draw} jump={jump} {can:?}");
+                        let made = make(&model, can, jump, &p);
+                        assert_eq!(made.out.tokens, want.tokens, "{what}");
+                        let argmax = |at: usize| {
+                            let fed = [&tok.encode(PROMPT), &want.tokens[..at]].concat();
+                            sampling::argmax(&model.row(&fed))
+                        };
+                        // The rows a pass read the best of, and those of them it read whole.
+                        let (mut rows, mut whole, mut passing) = (Vec::new(), Vec::new(), false);
+                        for d in &made.did {
+                            let (at, best) = match *d {
+                                Did::Read { at, best } => (at - prompt, best),
+                                Did::Kept { from, to } => {
+                                    for at in whole.drain(..) {
+                                        places.insert(at + prompt - from);
+                                        between += usize::from(at + prompt < to);
+                                    }
+                                    rows.clear();
+                                    passing = false;
+                                    continue;
+                                }
+                                d => {
+                                    passing = matches!(d, Did::Pass(_));
+                                    continue;
+                                }
+                            };
+                            // The step that feeds a run reads its row with it.
+                            if draw == "greedy" && (passing || (can.late && !jump)) {
+                                assert_ne!(argmax(at), want.tokens[at], "{what}: row {at}");
+                            }
+                            if passing && best.is_some() {
+                                assert!(!rows.contains(&at), "{what}: row {at} twice");
+                                rows.push(at);
+                            } else if passing {
+                                assert_eq!(rows.last(), Some(&at), "{what}: its best first");
+                                assert!(model.deep.contains(&at), "{what}: row {at} whole");
+                                whole.push(at);
+                            }
+                        }
+                        if can.sampled {
+                            let whole = |at: &usize| {
+                                let at = at + prompt;
+                                made.did.contains(&Did::Read { at, best: None })
+                            };
+                            assert!(model.deep.iter().all(whole), "{what}: {:?}", made.did);
+                        }
+                    }
+                }
+            }
+            assert_eq!(places.len(), 4, "{format:?} {draw}: each row of a pass");
+            assert!(between > 20, "{format:?} {draw}: {between} passes went on");
         }
     }
 }

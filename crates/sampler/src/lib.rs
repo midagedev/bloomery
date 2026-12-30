@@ -380,24 +380,10 @@ impl Sampler {
         if cands.is_empty() {
             return Some(0);
         }
-        let window = &recent[recent.len().saturating_sub(p.repeat_last_n)..];
-        let penalize = !window.is_empty()
-            && (p.repeat_penalty != 1.0 || p.frequency_penalty != 0.0 || p.presence_penalty != 0.0);
-        let exempt = self.extras.penalty_exempt;
+        let window = self.penalty_window(recent);
         self.cand.reserve(cands.len());
         for &(id, v) in cands {
-            let mut logit = sanitize(v);
-            if penalize && exempt != Some(id) {
-                let mut count = 0u32;
-                for &t in window {
-                    if t == id {
-                        count += 1;
-                    }
-                }
-                if count > 0 {
-                    logit = p.penalized(logit, count);
-                }
-            }
+            let logit = self.listed_logit(id, v, window);
             self.cand.push(Candidate { id, logit });
         }
         if p.temperature <= 0.0 {
@@ -414,6 +400,131 @@ impl Sampler {
         self.cand.sort_unstable_by(best_first);
         self.top_p_min_p();
         Some(self.draw())
+    }
+
+    /// The draw [`Sampler::sample`] makes from a row of `n` logits that holds `-inf` at every id
+    /// a rule forbids, from `allowed`, the ids of the row's best-first list that the rule allows
+    /// with the logits the row has there, and `last`, the last entry of that list, allowed or
+    /// not. `None` where the list does not decide the draw: then nothing is drawn, the sampler
+    /// stands as it stood, and the caller asks [`Sampler::sample`] for the whole masked row.
+    ///
+    /// Why the id is the whole row's. The list is complete to its length: an id it does not hold
+    /// ranks after `last`, by a lower logit or by a higher id at the same one. Penalties that
+    /// only lower keep it there, and a forbidden id is at `-inf`. So the allowed ids that still
+    /// rank at or before `last` once penalized are the masked row's best ones, in order, with
+    /// nothing between them:
+    ///
+    /// - At temperature 0 the first of them is the argmax.
+    /// - `top_k` of them are the chain's top-k survivors, and the rest of the chain runs on them
+    ///   as it does in [`Sampler::sample`].
+    /// - Fewer of them than `top_k` are its first survivors, and those after them hold logits no
+    ///   higher than `last`'s: top-p's normalizer lies between the sum over the known ones and
+    ///   that sum with every missing one at `last`'s weight. The draw is made where both ends cut
+    ///   the survivors at one known candidate, or where min-p drops everything as low as `last`.
+    ///
+    /// It never decides for a chain other than the plain one, a penalty that can raise a logit,
+    /// no top-k (`top_k` 0, or `n` and more), and a list with no allowed id at a finite logit.
+    #[must_use]
+    pub fn sample_allowed(
+        &mut self,
+        allowed: &[(u32, f32)],
+        last: (u32, f32),
+        n: usize,
+        recent: &[u32],
+    ) -> Option<u32> {
+        if !matches!(self.plan, chain::Plan::Plain) {
+            return None;
+        }
+        let p = self.params;
+        let greedy = p.temperature <= 0.0;
+        let k = p.top_k as usize;
+        let window = self.penalty_window(recent);
+        let lowering =
+            p.repeat_penalty >= 1.0 && p.frequency_penalty >= 0.0 && p.presence_penalty >= 0.0;
+        if (!window.is_empty() && !lowering) || (!greedy && (k == 0 || k >= n)) {
+            return None;
+        }
+        let last = Candidate {
+            id: last.0,
+            logit: sanitize(last.1),
+        };
+        self.cand.clear();
+        for &(id, v) in allowed {
+            let logit = self.listed_logit(id, v, window);
+            let c = Candidate { id, logit };
+            if logit > f32::NEG_INFINITY && best_first(&c, &last).is_le() {
+                self.cand.push(c);
+            }
+        }
+        self.cand.sort_unstable_by(best_first);
+        let best = *self.cand.first().filter(|c| c.logit.is_finite())?;
+        if greedy {
+            self.cand.truncate(1);
+            return Some(best.id);
+        }
+        if self.cand.len() >= k {
+            self.cand.truncate(k);
+            self.top_p_min_p();
+        } else {
+            let keep = self.closed_by(best.logit, last.logit, k - self.cand.len())?;
+            self.cand.truncate(keep);
+        }
+        Some(self.draw())
+    }
+
+    /// How many of `cand`, the first top-k survivors sorted best first with `max` the best one's
+    /// logit, top-p and min-p keep when `missing` more survivors follow them, none over `most`:
+    /// `None` where the cut depends on what those hold, or falls among them.
+    fn closed_by(&self, max: f32, most: f32, missing: usize) -> Option<usize> {
+        let p = self.params;
+        let floor = if p.min_p > 0.0 {
+            max + p.min_p.ln()
+        } else {
+            f32::NEG_INFINITY
+        };
+        let known = &self.cand[..self.cand.partition_point(|c| c.logit >= floor)];
+        // Whether min-p drops every survivor that is not known.
+        let alone = p.min_p > 0.0 && most < floor;
+        if p.top_p >= 1.0 {
+            return alone.then_some(known.len());
+        }
+        // The normalizer is summed best first: each addend rounds monotonically, so it lies
+        // between the known sum alone and the known sum followed by `missing` of the largest
+        // weight a missing one can have (an `exp` is within an ulp, which the factor covers).
+        let least: f64 = self.cand.iter().map(|c| weight(c.logit, max, 1.0)).sum();
+        let each = weight(most, max, 1.0) * (1.0 + 4.0 * f64::EPSILON);
+        let largest = (0..missing).fold(least, |sum, _| sum + each);
+        let target = f64::from(p.top_p);
+        let cut = |norm| norm::reached(known, max, target, norm);
+        let (first, second) = (cut(least), cut(largest));
+        if alone {
+            let whole = known.len();
+            let keep = first.unwrap_or(whole);
+            return (keep == second.unwrap_or(whole)).then_some(keep);
+        }
+        second.filter(|_| first == second)
+    }
+
+    /// The tail of `recent` the penalties read, empty where the sampler penalizes nothing.
+    fn penalty_window<'r>(&self, recent: &'r [u32]) -> &'r [u32] {
+        let p = &self.params;
+        if p.repeat_penalty == 1.0 && p.frequency_penalty == 0.0 && p.presence_penalty == 0.0 {
+            return &[];
+        }
+        &recent[recent.len().saturating_sub(p.repeat_last_n)..]
+    }
+
+    /// The logit `v` a list holds for `id`, after the penalties over `window`
+    /// ([`Sampler::penalty_window`]).
+    fn listed_logit(&self, id: u32, v: f32, window: &[u32]) -> f32 {
+        let logit = sanitize(v);
+        if window.is_empty() || self.extras.penalty_exempt == Some(id) {
+            return logit;
+        }
+        match window.iter().fold(0u32, |n, &t| n + u32::from(t == id)) {
+            0 => logit,
+            count => self.params.penalized(logit, count),
+        }
     }
 
     /// The candidates the last [`sample`](Self::sample) drew from, best first
@@ -770,6 +881,27 @@ impl Scan<'_> {
             self.cand.truncate(self.k);
         }
     }
+}
+
+/// `best` becomes the `k` best `(id, logit)` pairs of `row`, all of them where it holds no more,
+/// best first: the larger logit, the lower id at equal ones, `-0.0` read as `+0.0` and a NaN as
+/// `-inf`. The list a device computes beside its argmax, from a row the host holds, for
+/// [`Sampler::sample_allowed`].
+pub fn best_of(row: &[f32], k: usize, best: &mut Vec<Candidate>) {
+    best.clear();
+    let row = &row[..row.len().min(ID_SPAN)];
+    if k == 0 {
+        return;
+    }
+    if k < row.len() {
+        top_k(best, row, k);
+        return;
+    }
+    best.extend(ids(row).map(|(id, v)| Candidate {
+        id,
+        logit: sanitize(v),
+    }));
+    best.sort_unstable_by(best_first);
 }
 
 /// `(id, logit)` pairs of a row; ids stop at `u32::MAX`.

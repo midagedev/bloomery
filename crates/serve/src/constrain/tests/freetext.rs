@@ -1,10 +1,10 @@
 //! A watch's free text costs what the same request costs unwatched: while the
 //! walk waits for its call opener the engine is asked for the same work and
 //! reads the same logits, and from the opener on every id is the program's
-//! pick from a whole row, whatever the engine had run past it.
+//! pick of its row, whatever the engine had run past it.
 
 use super::*;
-use crate::engine::{Ahead, SamplerFactory, SlotPass};
+use crate::engine::{Ahead, HELD_BEST, SamplerFactory, SlotPass};
 use crate::genloop::{Gen, Need};
 use crate::media::Held;
 
@@ -79,6 +79,8 @@ enum Did {
     Took,
     /// A pass over this many rows.
     Pass(usize),
+    /// The end of a pass, which kept the ids of its rows after `from` ids to `to`.
+    Kept { from: usize, to: usize },
     /// Ids fed by a prompt call.
     Fed(usize),
     /// The logits of the row after `at` ids read to the host: the `best`
@@ -90,7 +92,10 @@ enum Did {
 /// favourite, it favours `free[k]`, the free text and the opener before its
 /// `k`-th call; then, until the text holds that call's `close`, the ids of
 /// `call` in a cycle, which no schema here allows as they stand; and the end
-/// of generation after the last text, or where `call` is empty.
+/// of generation after the last text, or where `call` is empty. At the answer's
+/// ids `deep` it favours the same id under every one that is no digit, sign or
+/// control character, so that none of a number's is among the row's best
+/// [`HELD_BEST`]; a draft proposes it all the same.
 #[derive(Clone)]
 struct Model {
     tok: Arc<dyn Tokenizer>,
@@ -98,6 +103,7 @@ struct Model {
     free: Vec<Vec<u32>>,
     close: Vec<u32>,
     call: Vec<u32>,
+    deep: Vec<usize>,
 }
 
 impl Model {
@@ -129,6 +135,19 @@ impl Model {
         })
     }
 
+    /// The answer's ids of `fed`, which the prompt's begin.
+    fn made<'a>(&self, fed: &'a [u32]) -> &'a [u32] {
+        &fed[self.tok.encode(PROMPT).len()..]
+    }
+
+    /// What a draft proposes after `fed`: the row's argmax `g`, but the id favoured
+    /// where the row holds it deep.
+    fn proposes(&self, fed: &[u32], g: u32) -> u32 {
+        let made = self.made(fed);
+        let deep = self.deep.contains(&made.len());
+        self.favours(made).filter(|_| deep).unwrap_or(g)
+    }
+
     /// The row after `fed`, the prompt's ids first: a function of the ids
     /// alone, whichever calls fed them. Letters are its noise.
     fn row(&self, fed: &[u32]) -> Vec<f32> {
@@ -145,8 +164,16 @@ impl Model {
                 if letters.contains(&i) { v } else { v - 30.0 }
             })
             .collect();
-        if let Some(id) = self.favours(&fed[self.tok.encode(PROMPT).len()..]) {
-            row[id as usize] = 12.0;
+        let made = self.made(fed);
+        let mut most = 12.0;
+        if self.deep.contains(&made.len()) {
+            for id in (0..BYTES + 0x80).filter(|id| !letters.contains(id)) {
+                row[id as usize] -= 50.0;
+            }
+            most = -70.0;
+        }
+        if let Some(id) = self.favours(made) {
+            row[id as usize] = most;
         }
         row
     }
@@ -217,7 +244,8 @@ impl Fast {
                 let n = &mut self.proposals[self.cur];
                 *n += 1;
                 let misses = self.can.miss > 0 && n.is_multiple_of(self.can.miss);
-                fed.push((g + u32::from(misses)) % vocab);
+                let id = self.model.proposes(&fed, g);
+                fed.push((id + u32::from(misses)) % vocab);
             }
         }
         self.with(|s| s.did.push(Did::Pass(rows.len())));
@@ -241,7 +269,13 @@ impl Fast {
             history.truncate(drawn);
         }
         fed.truncate(held + out.len());
-        self.with(|s| s.ids = fed);
+        self.with(|s| {
+            s.ids = fed;
+            s.did.push(Did::Kept {
+                from: held + 1,
+                to: held + out.len(),
+            });
+        });
         Drafted {
             proposed: self.can.draft,
             accepted: out.len() - 1,
@@ -249,7 +283,8 @@ impl Fast {
     }
 
     /// `sampler`'s id of a verified row: its argmax `g` unread, or drawn from
-    /// the `best` pairs, the row cut to them, or the whole row.
+    /// the `best` pairs, the row cut to them, or the whole row, that one after the
+    /// pairs where they do not decide the id.
     fn pick(
         &self,
         row: &[f32],
@@ -259,25 +294,29 @@ impl Fast {
         history: &[u32],
         best: Option<usize>,
     ) -> u32 {
-        if sampler.takes_argmax() {
-            sampler.took(g);
+        if sampler.take_argmax(g) {
             return g;
         }
         assert!(self.can.sampled, "a pass of argmaxes alone reads a row");
         self.with(|s| s.did.push(Did::Read { at, best }));
         let Some(k) = best else {
-            return sampler.sample(row, history);
+            return sampler.sample_whole(row, history);
         };
         let mut pairs: Vec<(u32, f32)> = (0..).zip(row.iter().copied()).collect();
         pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         pairs.truncate(k);
-        sampler.sample_best(&pairs, history).unwrap_or_else(|| {
-            let mut cut = vec![f32::NEG_INFINITY; row.len()];
-            for (id, v) in pairs {
-                cut[id as usize] = v;
-            }
-            sampler.sample(&cut, history)
-        })
+        if let Some(id) = sampler.sample_best(&pairs, history) {
+            return id;
+        }
+        if sampler.reads_whole() {
+            self.with(|s| s.did.push(Did::Read { at, best: None }));
+            return sampler.sample_whole(row, history);
+        }
+        let mut cut = vec![f32::NEG_INFINITY; row.len()];
+        for (id, v) in pairs {
+            cut[id as usize] = v;
+        }
+        sampler.sample(&cut, history)
     }
 }
 
@@ -554,6 +593,7 @@ fn a_waiting_watch_asks_for_the_unwatched_requests_work() {
             free: vec![free],
             close: Vec::new(),
             call: Vec::new(),
+            deep: Vec::new(),
         };
         for can in ENGINES {
             for (name, p) in &asks {
@@ -578,12 +618,12 @@ fn a_waiting_watch_asks_for_the_unwatched_requests_work() {
 }
 
 /// Wherever a pass's rows reach the call opener's last id, each of the four
-/// rows of a pass in turn, the pass keeps nothing after it: the ids up to the
-/// opener's are the unwatched request's, the next is the program's pick from
-/// a whole row, and the answer is the one steps alone give, greedy and
-/// sampled, on an engine that drafts both and on one that drafts greedy
-/// requests alone, on either arm. No row past the opener's is read before the
-/// program's first.
+/// rows of a pass in turn, the pass keeps nothing after it and reads no row
+/// past it: the ids up to the opener's are the unwatched request's, the next is
+/// the program's pick in the next pass or step, which reads its rows as far as
+/// a program's pick may need, not as far as the free text did, and the answer
+/// is the one steps alone give, greedy and sampled, on an engine that drafts
+/// both and on one that drafts greedy requests alone, on either arm.
 /// Mutants: `Pick::ends_pass` answers false, and the program's pick refuses
 /// the row; `Pick::choose` without that refusal too, and the call's ids are
 /// the free draw's.
@@ -604,6 +644,7 @@ fn a_pass_ends_with_the_call_opener_wherever_it_falls() {
             free: vec![free],
             close: ids(&tok, CALL_CLOSE),
             call: cycling(b"[{'a': 1}]", 10),
+            deep: Vec::new(),
         };
         for (draw, p) in draws(ThinkEntry::Closed) {
             let mut watched = p.clone();
@@ -621,24 +662,33 @@ fn a_pass_ends_with_the_call_opener_wherever_it_falls() {
                         plain.out.tokens[..first],
                         "{what}"
                     );
-                    // The reads in order: none past the opener's row before
-                    // the program's first, which is whole.
-                    let reads: Vec<(usize, bool)> = made
-                        .did
-                        .iter()
-                        .filter_map(|d| match d {
-                            Did::Read { at, best } => Some((at - prompt, best.is_none())),
-                            _ => None,
-                        })
-                        .collect();
-                    let whole = reads
-                        .iter()
-                        .position(|&(at, _)| at >= first)
-                        .unwrap_or_else(|| panic!("{what}: {reads:?}"));
-                    assert!(reads[whole].1, "{what}: {reads:?}");
-                    if can.draft > 0 && draw == "greedy" {
-                        assert_eq!(whole, 0, "{what}: a free row read: {reads:?}");
+                    let passes = can.draft > 0 && (can.sampled || draw == "greedy");
+                    let kept = (made.did.iter())
+                        .any(|d| matches!(d, Did::Kept { to, .. } if *to == prompt + first - 1));
+                    assert_eq!(kept, passes, "{what}: {:?}", made.did);
+                    // The rows each pass or step read: all of the free text and
+                    // its opener, or all past them.
+                    let mut read: Vec<Vec<usize>> = Vec::new();
+                    let call = &spans(&made.out.tokens, &open, &model.close)[0];
+                    assert_eq!(*call.start(), first, "{what}");
+                    for d in &made.did {
+                        let Did::Read { at, best } = *d else {
+                            read.push(Vec::new());
+                            continue;
+                        };
+                        let at = at - prompt;
+                        read.last_mut().expect("a run row").push(at);
+                        if call.contains(&at) {
+                            assert!(matches!(best, None | Some(HELD_BEST)), "{what}: {best:?}");
+                        } else if passes && at < first {
+                            assert_eq!(draw, "sampled", "{what}: a free row read");
+                        }
                     }
+                    for rows in &read {
+                        let past = rows.iter().filter(|&&at| at >= first).count();
+                        assert!(past == 0 || past == rows.len(), "{what}: {rows:?}");
+                    }
+                    assert!(read.iter().flatten().any(|&at| at >= first), "{what}");
                 }
             }
         }
@@ -662,6 +712,7 @@ fn an_opener_launched_ahead_is_taken_and_its_row_read() {
         free: vec![ids(&tok, "sure. <tool_call>"), ids(&tok, " done")],
         close: ids(&tok, CALL_CLOSE),
         call: cycling(b"[{'a': 1}]", 10),
+        deep: Vec::new(),
     };
     let mut p = params(Some(watch(&tok, QWEN)), ThinkEntry::Closed);
     // The arms' first opener, then a run the program fixes and one it picks.
@@ -736,6 +787,7 @@ fn every_form_of_the_opener_ends_the_free_text() {
                 free: vec![free],
                 close: ids(tok, close),
                 call: cycling(b"[{'a': 1}]", 10),
+                deep: Vec::new(),
             };
             for (draw, p) in draws(ThinkEntry::Closed) {
                 let mut watched = p.clone();
@@ -764,7 +816,7 @@ fn every_form_of_the_opener_ends_the_free_text() {
 /// Two calls with free text between them: once the first call closes the
 /// request reads its free text as it did before it opened, no whole row, and
 /// the second opener ends that text as the first did. The rows of a pass that
-/// ran through the close are read whole as the call's are.
+/// ran through the close are read as the call's are.
 /// Mutant: `pass_best` answers `None` once the walk has opened a call.
 #[test]
 fn the_free_text_after_a_call_is_fast_again() {
@@ -782,6 +834,7 @@ fn the_free_text_after_a_call_is_fast_again() {
             ],
             close: close.clone(),
             call: cycling(b"[{'a': 1}]", 10),
+            deep: Vec::new(),
         };
         for (draw, mut p) in draws(ThinkEntry::Closed) {
             p.constraint = Some(watch(&tok, QWEN));
@@ -813,7 +866,7 @@ fn the_free_text_after_a_call_is_fast_again() {
                         if best.is_none() && (passed || draw == "greedy") {
                             assert!(spans.iter().any(held), "{what}: row {i} of {spans:?}");
                         }
-                        fast += usize::from(best.is_some() && i > *spans[0].end());
+                        fast += usize::from(best.is_some() && !spans.iter().any(held));
                     }
                     if can.sampled && draw == "sampled" {
                         assert!(
@@ -824,9 +877,9 @@ fn the_free_text_after_a_call_is_fast_again() {
                     // A drafting engine passes the text between the calls,
                     // the greedy request on one that drafts nothing else too.
                     if can.draft > 0 && (can.sampled || draw == "greedy") {
-                        let after = made.did.iter().rposition(|d| {
-                            matches!(d, Did::Read { at, best: None } if at - prompt <= *spans[0].end())
-                        });
+                        let after = made.did.iter().rposition(
+                            |d| matches!(d, Did::Read { at, .. } if at - prompt <= *spans[0].end()),
+                        );
                         let rest = &made.did[after.map_or(0, |k| k + 1)..];
                         let passes = rest.iter().filter(|d| matches!(d, Did::Pass(_))).count();
                         assert!(passes >= between.len() / 4, "{what}: {passes} passes");
@@ -852,6 +905,7 @@ fn a_limit_or_a_stop_word_at_the_opener_ends_the_request() {
         free: vec![free.clone()],
         close: ids(&tok, CALL_CLOSE),
         call: cycling(b"[{'a': 1}]", 10),
+        deep: Vec::new(),
     };
     for (draw, mut p) in draws(ThinkEntry::Closed) {
         p.constraint = Some(watch(&tok, QWEN));
@@ -897,6 +951,7 @@ fn slots_that_pass_together_end_their_own_free_text() {
         ],
         close: ids(&tok, CALL_CLOSE),
         call: cycling(b"[{'a': 1}]", 10),
+        deep: Vec::new(),
     };
     let model = model("some text first ");
     for can in [DRAFTS, MISSES] {

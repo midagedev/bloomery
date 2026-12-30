@@ -220,8 +220,13 @@ impl Engine for Paged {
             (step, history, sampler)
         } else if rows == 1 {
             let mut row = vec![0.0; self.inner.tokenizer().n_vocab()];
-            let step = self.inner.next(last, Some(&mut row)).map(|_| {
-                out.push(sampler.sample(&row, &history));
+            let step = self.inner.next(last, Some(&mut row)).map(|g| {
+                let id = if sampler.take_argmax(g) {
+                    g
+                } else {
+                    sampler.sample_whole(&row, &history)
+                };
+                out.push(id);
                 Drafted::default()
             });
             (step, history, sampler)

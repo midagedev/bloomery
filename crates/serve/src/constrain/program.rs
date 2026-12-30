@@ -51,9 +51,24 @@
 //!   and the walk refuses to take one before the program is spent.
 //!
 //! A greedy pick is the largest logit among the allowed ids, ties to the lowest
-//! id ([`sampling::argmax_in`]): the engine's argmax rule over the allowed set.
+//! id ([`sampling::greedy_in`]): the engine's argmax rule over the allowed set.
 //! The walk reads no row at an id every head fixes alike: a forced id, or the
 //! only child of a choice's node ([`Walk::fixed_next`]).
+//!
+//! Elsewhere a pick asks the program about the row's best ids alone where they
+//! decide it, one id at a time ([`Walk::admits`]), and reads the vocabulary only
+//! where they do not. The ids are the whole row's in every case:
+//!
+//! - The row's argmax, where the program allows it, is the largest logit among
+//!   the allowed ids: no other id has a larger one, and an equal one has a
+//!   higher id ([`Walk::choose_top`]). No logit is read for it.
+//! - Of a list of the row's best, sorted by logit and then id and complete to its
+//!   length, the first allowed id is the greedy pick: every id before it is
+//!   forbidden, and every id the list does not hold ranks after its last entry.
+//!   A sampled pick is the sampler's draw from the masked row where the allowed
+//!   ids of the list decide that (the sampler crate's `Sampler::sample_allowed`
+//!   holds the proof), else the caller hands the whole row
+//!   ([`Walk::choose_listed`]).
 //!
 //! A watched program ([`Opener`], a `tool_choice: auto` request) stands in
 //! free text before and between its runs: every id allowed, the pick plain
@@ -2352,6 +2367,12 @@ impl Constraint {
         self.waiting_for_call.is_some()
     }
 
+    /// Whether the walk's decisions are read as evidence, each from its row's own
+    /// logits ([`Decision`]): its picks read whole rows.
+    pub(crate) fn reads_rows(&self) -> bool {
+        self.watch.is_some()
+    }
+
     /// Whether the reply is this program's alone from the think span's own
     /// close, so a call opener inside the span is reasoning
     /// ([`crate::dsml::ChatParser::following_reasoning`]): a forced call
@@ -2522,7 +2543,7 @@ impl Draw<'_> {
     /// The id picked of `ids`, and the most `row` holds at one of them.
     fn pick(&mut self, row: &[f32], ids: impl Iterator<Item = u32>) -> Option<(u32, f32)> {
         match self {
-            Draw::Greedy => sampling::argmax_in(row, ids).map(|id| (id, row[id as usize])),
+            Draw::Greedy => sampling::greedy_in(row, ids).map(|id| (id, row[id as usize])),
             Draw::Sampled {
                 sampler,
                 history,
@@ -2553,6 +2574,28 @@ impl Draw<'_> {
                     first
                 };
                 id.map(|id| (id, most))
+            }
+        }
+    }
+
+    /// [`Draw::pick`] of a whole row of `n` from its list alone: `allowed` holds the
+    /// list's ids the program allows, best first with the row's logits, and `last` is
+    /// the list's last entry. `None` where they do not decide it.
+    fn pick_listed(
+        &mut self,
+        allowed: &[(u32, f32)],
+        last: (u32, f32),
+        n: usize,
+    ) -> Option<(u32, f32)> {
+        // No finite logit: the whole row's pick goes by the ids' order, not by logit.
+        let &(first, most) = allowed.first().filter(|(_, l)| l.is_finite())?;
+        match self {
+            Draw::Greedy => Some((first, most)),
+            Draw::Sampled {
+                sampler, history, ..
+            } => {
+                let id = sampler.sample_allowed(allowed, last, n, history)?;
+                Some((id, most))
             }
         }
     }
@@ -4217,6 +4260,116 @@ impl Walk {
         }
     }
 
+    /// Whether `h` allows an id, asked one id at a time: the ids [`Walk::allowed`]
+    /// lists, each answered from the id's own text. What the place alone settles (its
+    /// automaton's state, the name it may end) is read once, for every id asked.
+    fn admits<'a>(&'a self, h: &'a Head) -> Box<dyn Fn(u32) -> bool + 'a> {
+        if let Some(next) = h.forced.first() {
+            if self.by_text {
+                let ons = h.forced.ons();
+                return Box::new(move |id| {
+                    id == next || ons.binary_search(&id).is_ok() || self.split_rest(h, id).is_some()
+                });
+            }
+            let joining = self.joining(h);
+            return Box::new(move |id| {
+                let joins = || {
+                    let (f, _, joins) = joining.as_ref()?;
+                    let k = joins.binary_search_by_key(&id, |j| j.0).ok()?;
+                    Some(json_body(f).join_fits(&joins[k], f.room(0)))
+                };
+                id == next || joins() == Some(true) || self.split_rest(h, id).is_some()
+            });
+        }
+        let ends = |e: &'a Option<Arc<[u32]>>| {
+            let e = e.as_deref().unwrap_or_default();
+            move |id: u32| e.binary_search(&id).is_ok()
+        };
+        // Whether a raw value goes on or ends with the id, its characters counted and its
+        // name read.
+        let runs = move |f: &FreeStep, id: u32, text: &str| {
+            let mut out = Heads::default();
+            self.raw_into(h.clone(), f, text, id, &mut out);
+            !out.is_empty()
+        };
+        match &h.ctx {
+            Ctx::Done => Box::new(move |id| self.stops().contains(&id)),
+            Ctx::Space { ends: e, .. } | Ctx::Word { ends: e, .. } => Box::new(ends(e)),
+            Ctx::Trie { prog, step, node } => match &prog.steps[*step] {
+                Step::Pick(t) => {
+                    let kids = &t.nodes[*node].kids;
+                    Box::new(move |id| kids.binary_search_by_key(&id, |&(kid, _)| kid).is_ok())
+                }
+                _ => Box::new(|_| false),
+            },
+            Ctx::Free {
+                prog,
+                step,
+                chars,
+                ends: e,
+                state,
+                led,
+                said,
+            } => {
+                let f = free_of(prog, *step);
+                let ends = ends(e);
+                match &f.body {
+                    Body::Json(body) => {
+                        let (state, room) = (*state, f.room(*chars));
+                        let read = body.tokens(state, &self.vocab);
+                        let closes = body.closes(state) && self.names(h, f, said);
+                        Box::new(move |id| {
+                            (room > 0 && body.fits(&read, state, id, room, &self.vocab))
+                                || (closes && ends(id))
+                        })
+                    }
+                    Body::Raw { tags, lead } => {
+                        if let Some(rest) = lead.as_deref().map(|l| &l[*led..])
+                            && !rest.is_empty()
+                        {
+                            return Box::new(move |id| {
+                                let piece = self.vocab.piece(id);
+                                self.vocab.is_text(id)
+                                    && !piece.is_empty()
+                                    && match piece.strip_prefix(rest) {
+                                        Some(text) => runs(f, id, text),
+                                        None => rest.starts_with(piece),
+                                    }
+                            });
+                        }
+                        let ok = tags.tokens(*state, &self.vocab).0;
+                        let pending = tags.pending(*state);
+                        let named = self.names(h, f, all_but(said, pending));
+                        let exit = tags.exit(*state).map(|x| x.0).filter(|_| named);
+                        let counted = f.max.is_some() || f.names.is_some();
+                        Box::new(move |id| {
+                            exit == Some(id)
+                                || ((ok.has(id) || ends(id))
+                                    && (!counted || runs(f, id, self.vocab.piece(id))))
+                        })
+                    }
+                }
+            }
+            Ctx::Num {
+                prog,
+                step,
+                at,
+                ends: e,
+            } => {
+                let Step::Num(digits) = prog.steps[*step] else {
+                    return Box::new(|_| false);
+                };
+                let (at, ends) = (*at, ends(e));
+                Box::new(move |id| {
+                    (self.vocab.numeric().binary_search(&id).is_ok()
+                        && at.after(self.vocab.piece(id), digits).is_some())
+                        || (at.whole() && ends(id))
+                })
+            }
+            Ctx::Idle => Box::new(|_| false),
+        }
+    }
+
     /// Whether the string of `f` `h` stands in may be `text`: where it is a name,
     /// one an undeclared member may have.
     fn names(&self, h: &Head, f: &FreeStep, text: &str) -> bool {
@@ -4654,6 +4807,80 @@ impl Walk {
                 self.pick(row, evidence, draw)?
             }
         };
+        self.take(id)
+    }
+
+    /// Whether a pick here may leave its row unread or read its best alone
+    /// ([`Walk::choose_top`], [`Walk::choose_listed`]): not in free text, whose pick is the
+    /// request's own, nor where a decision's logits are the answer's evidence.
+    pub(crate) fn picks_unread(&mut self) -> bool {
+        self.watch.is_none() && !self.in_free_text()
+    }
+
+    /// Whether the next id needs no logit read once the engine names its row's `argmax`: the
+    /// id is fixed, or it is `argmax` itself.
+    pub(crate) fn settled_by(&mut self, argmax: u32) -> bool {
+        self.picks_unread() && (self.fixed_next() || self.allows(argmax))
+    }
+
+    /// Whether the program allows `id` here, a pick's place ([`Walk::settle`]).
+    fn allows(&mut self, id: u32) -> bool {
+        self.prime();
+        self.heads.iter().any(|h| self.admits(h)(id))
+    }
+
+    /// [`Walk::choose`] where the pick is `argmax`, the engine's own of the row it is made
+    /// from: the id the program fixes, or one it allows. `None`, the walk where it was, where
+    /// the pick is another id: one the program fixes, or one that needs logits.
+    pub(crate) fn choose_top(&mut self, argmax: u32) -> Option<Result<u32, StepError>> {
+        if !self.picks_unread() {
+            return None;
+        }
+        match self.fixed_id() {
+            Some(id) if id != argmax => return None,
+            Some(_) => {}
+            None if self.allows(argmax) => self.count_pick(),
+            None => return None,
+        }
+        Some(self.take(argmax))
+    }
+
+    /// [`Walk::choose_by`] of a whole row of `n` logits, asked of `best` alone: the row's
+    /// best `(id, logit)` pairs, sorted by logit and then id and complete to their length.
+    /// `None`, the walk and the sampler where they were, where they do not decide the pick:
+    /// the caller then asks [`Walk::choose_by`] for the whole row.
+    pub(crate) fn choose_listed(
+        &mut self,
+        best: &[(u32, f32)],
+        n: usize,
+        draw: &mut Draw<'_>,
+    ) -> Option<Result<u32, StepError>> {
+        if !self.picks_unread() {
+            return None;
+        }
+        if let Some(id) = self.fixed_id() {
+            return Some(self.take(id));
+        }
+        self.prime();
+        let (&top, &last) = (best.first()?, best.last()?);
+        let heads: Vec<_> = self.heads.iter().map(|h| self.admits(h)).collect();
+        let allowed = |&(id, _): &(u32, f32)| heads.iter().any(|admits| admits(id));
+        let allowed: Vec<(u32, f32)> = match draw {
+            // The first is the pick.
+            Draw::Greedy => best.iter().copied().find(allowed).into_iter().collect(),
+            Draw::Sampled { .. } => best.iter().copied().filter(allowed).collect(),
+        };
+        drop(heads);
+        let (id, most) = draw.pick_listed(&allowed, last, n)?;
+        // The list opens with the row's largest logit, and its first allowed id has the
+        // largest among the allowed: what a read of the row compares.
+        self.picks.overruled += usize::from(self.chooses() && top.1 > most);
+        self.count_pick();
+        Some(self.take(id))
+    }
+
+    /// `id`, fixed or just picked, taken: the walk stands past it.
+    fn take(&mut self, id: u32) -> Result<u32, StepError> {
         if self.stops().contains(&id) && !self.heads.iter().any(Head::done) {
             return Err(self.stuck("a stop id occurs before the program is spent"));
         }
@@ -4819,101 +5046,90 @@ impl Walk {
         draw: &mut Draw<'_>,
     ) -> Result<u32, StepError> {
         let n = row.len();
+        let picked = match self.heads.as_slice() {
+            [h] => draw.pick(row, self.allowed(h, n)),
+            _ => draw.pick(row, self.choices(n)),
+        };
+        let (id, most) = picked.ok_or_else(|| self.stuck(self.none_held()))?;
         // One read of the row, at a watched call's choices alone: a string's ids are
         // most of a long call's.
-        let chooses = self.by_text && !self.heads.iter().all(Head::in_value);
-        let overrules = |most: f32| usize::from(chooses && any_over(row, most));
-        let [h] = self.heads.as_slice() else {
-            let picked = draw.pick(row, self.choices(n));
-            let (id, most) = picked
-                .ok_or_else(|| self.stuck("the row holds none of the ids the program allows"))?;
-            self.picks.overruled += overrules(most);
-            if self
-                .heads
-                .iter()
-                .any(|h| matches!(h.ctx, Ctx::Free { .. } | Ctx::Num { .. }))
-            {
-                self.picks.free += 1;
-            } else {
-                self.picks.decisions += 1;
-            }
-            return Ok(id);
-        };
-        let picked = draw.pick(row, self.allowed(h, n));
-        self.picks.overruled += picked.map_or(0, |(_, most)| overrules(most));
-        let picked = picked.map(|(id, _)| id);
-        if !h.forced.is_empty() {
+        self.picks.overruled += usize::from(self.chooses() && any_over(row, most));
+        if let (Some(w), [h]) = (&self.watch, self.heads.as_slice())
+            && h.forced.is_empty()
+            && let Ctx::Trie { prog, step, node } = &h.ctx
+            && let Step::Pick(t) = &prog.steps[*step]
+        {
+            let kids = &t.nodes[*node].kids;
+            relock(&w.record).push(Decision {
+                kids: kids
+                    .iter()
+                    .map(|&(kid, below)| Kid {
+                        id: kid,
+                        logit: evidence.get(kid as usize).copied().unwrap_or(f32::NAN),
+                        option: t.sole_option(below),
+                    })
+                    .collect(),
+                picked: id,
+                labels: Arc::clone(&t.labels),
+                field: t.field.clone(),
+                lse: w.mass.then(|| log_sum_exp(evidence)),
+                exact: kids.iter().all(|&(_, below)| t.nodes[below].leaf.is_some()),
+                tool: t.tool,
+            });
+        }
+        self.count_pick();
+        Ok(id)
+    }
+
+    /// Whether a pick here is one of a watched call's names, listed values and markup, which
+    /// [`Picks::overruled`] counts, and not a value the model writes as it likes.
+    fn chooses(&self) -> bool {
+        self.by_text && !self.heads.iter().all(Head::in_value)
+    }
+
+    /// One pick from a row counted by its kind ([`Picks`]); the stop's is of neither.
+    fn count_pick(&mut self) {
+        let kind = match self.heads.as_slice() {
             // The forced id before a string, a token that joins it and the
             // string's start ([`Walk::joining`]), or another spelling of the
             // forced text ([`Walk::split_rest`]).
-            let id =
-                picked.ok_or_else(|| self.stuck("the row holds none of a string's openers"))?;
-            self.picks.free += 1;
-            return Ok(id);
+            [h] if !h.forced.is_empty() => &mut self.picks.free,
+            [h] if matches!(h.ctx, Ctx::Done) => return,
+            heads => {
+                let value = |h: &Head| matches!(h.ctx, Ctx::Free { .. } | Ctx::Num { .. });
+                if heads.iter().any(value) {
+                    &mut self.picks.free
+                } else {
+                    &mut self.picks.decisions
+                }
+            }
+        };
+        *kind += 1;
+    }
+
+    /// Why a row holds no id for a pick here.
+    fn none_held(&self) -> &'static str {
+        let [h] = self.heads.as_slice() else {
+            return "the row holds none of the ids the program allows";
+        };
+        if !h.forced.is_empty() {
+            return "the row holds none of a string's openers";
         }
         match &h.ctx {
-            Ctx::Done => picked.ok_or_else(|| self.stuck("the row holds none of the stop ids")),
-            Ctx::Trie { prog, step, node } => {
-                let Step::Pick(t) = &prog.steps[*step] else {
-                    return Err(self.stuck("a choice context stands on another step"));
-                };
-                let id =
-                    picked.ok_or_else(|| self.stuck("the row holds none of the option ids"))?;
-                let kids = &t.nodes[*node].kids;
-                if let Some(w) = &self.watch {
-                    relock(&w.record).push(Decision {
-                        kids: kids
-                            .iter()
-                            .map(|&(kid, below)| Kid {
-                                id: kid,
-                                logit: evidence.get(kid as usize).copied().unwrap_or(f32::NAN),
-                                option: t.sole_option(below),
-                            })
-                            .collect(),
-                        picked: id,
-                        labels: Arc::clone(&t.labels),
-                        field: t.field.clone(),
-                        lse: w.mass.then(|| log_sum_exp(evidence)),
-                        exact: kids.iter().all(|&(_, below)| t.nodes[below].leaf.is_some()),
-                        tool: t.tool,
-                    });
-                }
-                self.picks.decisions += 1;
-                Ok(id)
-            }
+            Ctx::Done => "the row holds none of the stop ids",
+            Ctx::Trie { .. } | Ctx::Word { .. } => "the row holds none of the option ids",
             Ctx::Free {
                 prog, step, chars, ..
             } => {
-                let room = free_of(prog, *step).room(*chars);
-                let id = picked.ok_or_else(|| {
-                    self.stuck(if room == 0 {
-                        "a free string reached its length limit and no end token is allowed"
-                    } else {
-                        "the row holds no token a free string may take"
-                    })
-                })?;
-                self.picks.free += 1;
-                Ok(id)
+                if free_of(prog, *step).room(*chars) == 0 {
+                    "a free string reached its length limit and no end token is allowed"
+                } else {
+                    "the row holds no token a free string may take"
+                }
             }
-            Ctx::Word { .. } => {
-                let id =
-                    picked.ok_or_else(|| self.stuck("the row holds none of the option ids"))?;
-                self.picks.decisions += 1;
-                Ok(id)
-            }
-            Ctx::Space { .. } => {
-                let why = "the row holds no token whitespace may go on with";
-                let id = picked.ok_or_else(|| self.stuck(why))?;
-                self.picks.decisions += 1;
-                Ok(id)
-            }
-            Ctx::Num { .. } => {
-                let id =
-                    picked.ok_or_else(|| self.stuck("the row holds no token a number may take"))?;
-                self.picks.free += 1;
-                Ok(id)
-            }
-            Ctx::Idle => Err(self.stuck("the walk stands between steps")),
+            Ctx::Space { .. } => "the row holds no token whitespace may go on with",
+            Ctx::Num { .. } => "the row holds no token a number may take",
+            Ctx::Idle => "the walk stands between steps",
         }
     }
 }
@@ -5509,5 +5725,7 @@ mod tests {
 
 #[cfg(test)]
 mod follow_ups;
+#[cfg(test)]
+mod listed;
 #[cfg(test)]
 mod widths;

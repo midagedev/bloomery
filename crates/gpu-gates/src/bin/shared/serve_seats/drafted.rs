@@ -89,7 +89,8 @@ pub(crate) enum Taking<'a> {
 /// Bridges a `serve::Sampler` and its pass `history` to [`runtime::BestPick`]
 /// so both single-slot passes ([`SlotDrafts::pass_sampled`]) and multi-slot
 /// rounds (`rounds::pass_slots_round`) sample directly from compact best pairs
-/// when supported, falling back to the scattered best row otherwise.
+/// when supported, falling back to the scattered best row, or to the row whole
+/// where the sampler asks for it ([`serve::SamplerDraw::reads_whole`]).
 pub(crate) struct SampleRow<'a> {
     pub(crate) sampler: &'a mut Sampler,
     pub(crate) history: &'a mut Vec<u32>,
@@ -105,8 +106,26 @@ impl BestPick for SampleRow<'_> {
         self.history.push(argmax);
     }
 
+    fn take_argmax(&mut self, argmax: u32) -> bool {
+        let takes = self.sampler.take_argmax(argmax);
+        if takes {
+            self.history.push(argmax);
+        }
+        takes
+    }
+
     fn ends_pass(&mut self) -> bool {
         self.sampler.ends_pass()
+    }
+
+    fn reads_whole(&mut self) -> bool {
+        self.sampler.reads_whole()
+    }
+
+    fn pick_whole(&mut self, row: &[f32]) -> u32 {
+        let id = self.sampler.sample_whole(row, self.history);
+        self.history.push(id);
+        id
     }
 
     fn pick_row(&mut self, row: &[f32]) -> u32 {
@@ -128,6 +147,10 @@ impl BestPick for SampleRow<'_> {
 pub(crate) fn reads_best(best: Option<usize>) -> bool {
     best.is_some_and(|k| k <= best::BEST)
 }
+
+// A pass inside a tool call asks for this many: past the card's list its rows would all be read
+// whole.
+const _: () = assert!(serve::HELD_BEST <= best::BEST);
 
 /// A slot's history-draft window behind its width chooser, as [`HistoryDrafts`]
 /// drives it: a trait object, so the owner is generic over its target alone,

@@ -265,8 +265,7 @@ pub(super) fn draw_stepped<B: ChainBody>(
     history: &[u32],
     sampler: &mut Sampler,
 ) -> Result<u32, GateError> {
-    if sampler.takes_argmax() {
-        sampler.took(argmax);
+    if sampler.take_argmax(argmax) {
         return Ok(argmax);
     }
     let mut row = vec![0.0; s.model().n_vocab()?];
@@ -276,7 +275,7 @@ pub(super) fn draw_stepped<B: ChainBody>(
     if let Some(i) = row.iter().position(|v| v.is_nan()) {
         return Err(format!("the step's logit {i} is NaN").into());
     }
-    Ok(sampler.sample(&row, history))
+    Ok(sampler.sample_whole(&row, history))
 }
 
 /// The lookup draft of the seat's one sequence ([`HistoryDrafts::lookup`]): it proposes the id that
