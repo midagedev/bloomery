@@ -114,7 +114,7 @@ to the entries). A row "checked" a shape only where its clauses passed. The path
 | `qwen35d9` | 4-bit | four-layer cut | a slot or cache file restored beside a draft (v_restore_serve, v_restore_to_plain, v_restore_from_plain); the MTP draft (v_mtp, v_mtp_serve, v_mtp_point, k_cache_mtp) |
 | `qwen35d9q8` | 8-bit | four-layer cut | the prompt cache, cache files and slot files through the server's routes (k_cache); the lookup draft (k_cache_lookup); the MTP draft (v_mtp, v_mtp_serve, v_mtp_point, k_cache_mtp) |
 | `qwen2` | 4-bit | four-layer cut | the lookup draft (v_forced, v_count, v_segments, v_lookup, v_lookup_serve, v_cut, k_cache_lookup); a slot or cache file restored beside a draft (v_restore_serve, v_restore_to_plain, v_restore_from_plain); the MTP draft (v_mtp, v_mtp_serve, v_mtp_point, k_cache_mtp) |
-| `qwen38d` | 4-bit | four-layer cut | nothing (its MTP clauses run where the sidecar folder is there) |
+| `qwen38d` | 4-bit | four-layer cut | several slots that take the session in turns (v_slots_turns) |
 | `qwen3` | 4-bit | four-layer cut | the MTP draft (v_mtp, v_mtp_serve, v_mtp_point, k_cache_mtp) |
 | `qwen3t` | 4-bit | four-layer cut | the MTP draft (v_mtp, v_mtp_serve, v_mtp_point, k_cache_mtp) |
 | `llama` | 4-bit | four-layer cut | the lookup draft (v_forced, v_count, v_segments, v_lookup, v_lookup_serve, v_cut, k_cache_lookup); a slot or cache file restored beside a draft (v_restore_serve, v_restore_to_plain, v_restore_from_plain); the MTP draft (v_mtp, v_mtp_serve, v_mtp_point, k_cache_mtp) |

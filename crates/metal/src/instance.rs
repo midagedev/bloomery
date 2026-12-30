@@ -748,6 +748,10 @@ const PATHS: &[(&str, &[&str])] = &[
         RESTORE_CLAUSES,
     ),
     ("the MTP draft", MTP_CLAUSES),
+    (
+        "several slots that take the session in turns",
+        &["v_slots_turns"],
+    ),
 ];
 
 impl Gated {
@@ -926,7 +930,8 @@ const fn qwen3_dense(hidden: u32, ff: u32) -> Key {
 ///   red on main before this table (the save held 160 positions where the walk held 159: the gate's
 ///   request walk let a draft pass keep an id past the request's last), pass since that walk was
 ///   fixed (2026-12-08), so no row is `red`. `qwen38d` runs its MTP clauses
-///   where the sidecar folder is there (`just lab-metal-e2e`).
+///   where the sidecar folder is there (`just lab-metal-e2e`), and skips `v_slots_turns`: its cut
+///   picks the same ids for both prompts (`row.rs`).
 pub const GATED: &[Gated] = &[
     cut4("qwen35d4", qwen35_dense(2560, 9216)),
     cut4("kestrel", qwen35_dense(2560, 9216)),
@@ -959,6 +964,7 @@ pub const GATED: &[Gated] = &[
     },
     Gated {
         mtp: true,
+        skips: &["v_slots_turns"],
         ..cut4(
             "qwen38d",
             Key {
@@ -2519,8 +2525,9 @@ mod tests {
         );
         assert_eq!(
             tail(&note("qwen38d").unwrap()),
-            "the e2e gate's row qwen38d (4-bit) checked it, on a four-layer cut of its folder",
-            "a row whose every clause passes (its MTP clauses with the sidecar) says nothing more"
+            "the e2e gate's row qwen38d (4-bit) checked it, on a four-layer cut of its folder. \
+             Not checked on row qwen38d (4-bit): several slots that take the session in turns (v_slots_turns)",
+            "its MTP clauses pass with the sidecar, so the start does not name them"
         );
         let mut loose = gated("qwen35d4").unwrap().key;
         loose.ffn = FfnAxes::Dense { ff: 9472 };
