@@ -1,0 +1,14 @@
+# kvidle mutant rows-fill-their-pages
+# clause: gate-gpu-qwen4exp-e2e (kvi): the line `kvidle`, by the full card's first question (twice the reads in place)
+# site: crates/gpu/src/arch/qwen3moe/body38.rs: a position's rows are taken to be its share of their pages, slack and all
+--- a/crates/gpu/src/arch/qwen3moe/body38.rs
++++ b/crates/gpu/src/arch/qwen3moe/body38.rs
+@@ -4851,7 +4851,7 @@
+     fn plane_bytes(&self, through: usize) -> (u64, u64) {
+         let of = |s: &Store38| match s {
+             Store38::Qsa { kv, .. } => (
+-                kv_rows_bytes(1, kv.format()),
++                (kv.pages_within(through) / through) as u64,
+                 kv.pages_within(through) as u64,
+             ),
+             Store38::Rec(_) => (0, 0),

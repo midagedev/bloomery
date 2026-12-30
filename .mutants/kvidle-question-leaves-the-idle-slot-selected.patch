@@ -1,0 +1,14 @@
+# kvidle mutant question-leaves-the-idle-slot-selected
+# clause: gate-gpu-qwen4exp-e2e (kvi): the line `kvidle`, by the slot selected after the questions (1 for 0)
+# site: crates/gpu/src/arch/qwen3moe/body38.rs: the selection stays on the last idle slot asked of
+--- a/crates/gpu/src/arch/qwen3moe/body38.rs
++++ b/crates/gpu/src/arch/qwen3moe/body38.rs
+@@ -5989,7 +5989,7 @@
+                 _ => sum + self.seq_save_bytes()?,
+             })
+         });
+-        self.select_slot(selected)?;
++        let _ = selected;
+         Ok(KvReads38 {
+             reads: reads?,
+             held: held?,

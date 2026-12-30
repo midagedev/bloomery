@@ -233,16 +233,33 @@ the server looks for the memory before it ends a request, in this order:
    A prompt made again from an empty slot first takes the K/V pages its refused try had put in host memory back to the
    card, while no other slot has K/V in host memory; a slot that holds rows keeps them where they are. The call leaves the
    plan's margin and the room of every slot's pooled keys free, so where the idle slots gave less than that, the prompt's
-   K/V planes go to host memory and it reads them there, which is slow for a long one: the slot's `kv room` line then has
-   `kv_stage=no-room`.
+   K/V planes go to host memory (below).
 3. A drafted pass goes on one token at a time, if the card has a page for one row and not for the draft's window (the
    MTP and the lookup draft; a DFlash 2 draft has no such pass). The log names the slot and the reason. The lookup draft
    is back with the conversation's next request, the MTP draft where section 4 says it joins again.
 
-A slot emptied this way first moves its conversation to the prompt cache, as when another request takes the slot, and the
-log has a `cache room slot=N positions=P bytes=B to=M` line. Every stream waits while the state is copied, and an action on
-that slot is refused as busy. With the prompt cache off (`--cache-ram 0`), or for a state larger than the cache, the
-conversation is lost: its next request evaluates its whole prompt again.
+**A prompt whose K/V planes would lie in host memory.** Nothing is refused then, but each of its rows reads the rows up
+to its own, at most 2,048, of every selecting layer over PCIe: 42,001 ids of Qwen4-35B-A3B took 78.4 s beside an idle
+conversation with 1,400 MiB of an RTX 5090 free, and 3.3 s with 3,000 MiB [measured]. So before a prompt runs (before
+each part, where it runs in parts) the server counts the bytes it would read there, and what it would read with the idle
+slots empty. Idle slots are emptied first where that saves the prompt more than 32 bytes read for each byte of their
+conversations, the fewest that pay, one that holds nothing before the one used longest ago. The copy to the prompt cache
+and back takes the time of about 18 [derived], so the prompt gains more than the move costs. A conversation of 42,000
+positions leaves for a new prompt of about 1,750 ids or more whose planes would all be read in place, one of 120,000 for
+about 3,000; for a later turn of a long conversation, whose rows all read 2,048, it is about 750 and 2,000 [derived]. A
+shorter prompt, a step or a pass empties no slot, and a prompt in parts empties a slot once at most: a conversation that
+comes back between two parts stays. What the prompt cache does not keep counts four times as much, since the next
+request evaluates it again: a whole conversation where the cache is off or has no room for it beside the named caches,
+and the rows past the named cache of one that started from it without `"keep": true`. A slot at work or held by an
+action is never taken. The conversation that comes back takes the room the other one left, so its planes may then lie in
+host memory: a step there takes about 1.9 ms more [derived]. Where a long prompt still reads its planes in place, the
+slot's `kv room` line has `kv_stage=no-room`.
+
+A slot emptied either way first moves its conversation to the prompt cache, as when another request takes the slot, and
+the log has a `cache room slot=N positions=P bytes=B to=M` line, with `saves=S` for a prompt that reads S bytes fewer
+from host memory for it. Every stream waits while the state is copied, and an action on that slot is refused as busy;
+ahead of such a prompt the time is in its `cache_ms`, not its `prompt_ms`. With the prompt cache off (`--cache-ram 0`),
+or for a state the cache has no room for, the conversation is lost: its next request evaluates its whole prompt again.
 
 Only when none of these helps does that slot's request end. The slot is emptied and its pages past the K/V floor go back
 to the card. The round then runs for the other slots, which lose no token.

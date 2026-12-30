@@ -1,0 +1,14 @@
+# kvidle mutant margin-not-kept
+# clause: gate-gpu-qwen4exp-e2e (kvi): the line `kvidle`, by the full card's first question (0 for the reads in place)
+# site: crates/gpu/src/arch/qwen3moe/body38.rs: a prompt is told that its planes take the margin and the pooled keys' room
+--- a/crates/gpu/src/arch/qwen3moe/body38.rs
++++ b/crates/gpu/src/arch/qwen3moe/body38.rs
+@@ -5025,7 +5025,7 @@
+             planes,
+             page: card.page,
+             free: card.free + given.bytes() + filled + closed,
+-            kept: card.kept.saturating_add(keys),
++            kept: 0,
+             copy,
+         };
+         Ok(read.link_bytes())
