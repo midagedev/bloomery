@@ -304,7 +304,7 @@ raw_cols_module! {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{COLS, TYPES};
     use crate::quant_sel::QuantSelKernels;
     use crate::span_test::Lcg;
@@ -319,6 +319,7 @@ mod tests {
             // IQ1_M packs its scale over the high nibbles of its four sub-block words.
             GgmlType::IQ1_M => &[],
             GgmlType::Q2_K => &[80, 82],
+            GgmlType::Q5_K => &[0, 2],
             // Four 64-value blocks of 18 bytes.
             GgmlType::Q2_0 => &[0, 18, 36, 54],
             _ => &[0],
@@ -326,7 +327,13 @@ mod tests {
     }
 
     /// `rows` rows of `n_sb` random super-blocks of `ty`, `bb` bytes each, every scale finite.
-    fn matrix(ty: GgmlType, bb: usize, rows: usize, n_sb: usize, rng: &mut Lcg) -> Vec<u8> {
+    pub(crate) fn matrix(
+        ty: GgmlType,
+        bb: usize,
+        rows: usize,
+        n_sb: usize,
+        rng: &mut Lcg,
+    ) -> Vec<u8> {
         let mut out = Vec::with_capacity(rows * n_sb * bb);
         for _ in 0..rows * n_sb {
             let mut b: Vec<u8> = (0..bb).map(|_| (rng.next_u32() >> 13) as u8).collect();

@@ -54,6 +54,7 @@
 use crate::Gpu;
 use crate::GpuError;
 use crate::argmax_spread::ArgmaxSpread;
+use crate::cols4::{self, Q8Cols};
 use crate::fault::{Fault, FaultSink, LAYER_HEAD};
 use crate::mxfp4::{Nvfp4Kernels, W4A16_COLS};
 use crate::q5::Q8Blocks32;
@@ -733,6 +734,9 @@ pub struct Head {
 struct OneExpertHead {
     kernels: QuantSelKernels,
     one: DeviceBuffer<u32>,
+    /// The normed rows' interleaved form, in place of the head's q8_1 form where the projection reads
+    /// it ([`cols4::runs`]).
+    cols: Option<Q8Cols>,
 }
 
 /// The BF16 arm of a head in the file's own low-bit blocks: the normed rows' pairs and the entry
@@ -868,9 +872,12 @@ impl Head {
         // The rows one gemv launch takes: the quantized form and the ids are one launch's.
         let cols = m.min(HEAD_GEMV_ROWS);
         let one_sel = match out_w {
-            OutW::OneExpert { .. } => Some(OneExpertHead {
+            OutW::OneExpert { ty, .. } => Some(OneExpertHead {
                 kernels: QuantSelKernels::load(gpu.context(), gpu.fault_word())?,
                 one: DeviceBuffer::zeroed(stream, cols)?,
+                cols: cols4::runs(gpu, ty, m)
+                    .then(|| Q8Cols::new(stream, hidden))
+                    .transpose()?,
             }),
             _ => None,
         };
@@ -916,7 +923,7 @@ impl Head {
             n_vocab,
             m,
             x,
-            act: if out_w.reads_q8_1() {
+            act: if out_w.reads_q8_1() && one_sel.as_ref().is_none_or(|q| q.cols.is_none()) {
                 Some(Q8Act::with_k(stream, cols, hidden)?)
             } else {
                 None
@@ -1076,7 +1083,9 @@ impl Head {
             + self.token_out.num_bytes()
             + self.argmax.as_ref().map_or(0, ArgmaxSpread::bytes)
             + self.rows.as_ref().map_or(0, |r| r.cols.num_bytes())
-            + self.one_sel.as_ref().map_or(0, |q| q.one.num_bytes())
+            + self.one_sel.as_ref().map_or(0, |q| {
+                q.one.num_bytes() + q.cols.as_ref().map_or(0, Q8Cols::device_bytes)
+            })
             + self.nvfp4.as_ref().map_or(0, |n| {
                 n.kernels.device_bytes()
                     + n.act32
@@ -1253,37 +1262,38 @@ impl Head {
                     Final::Rms { normed } => normed,
                     Final::Mixed => &self.x,
                 };
-                let act = held(&mut self.act)?;
-                gpu.enqueue_quantize_q8_1_head(rows, act)?;
                 let q = self.one_sel.as_mut().ok_or_else(|| {
                     GpuError::state(
                         "Head::enqueue",
                         "a one-expert head's kernels (made with the head)",
                     )
                 })?;
-                let dense = (out_w, &*act, &q.one);
-                match self.rows.as_mut() {
-                    None => q.kernels.enqueue_gemv_one_expert(
+                let y = match self.rows.as_mut() {
+                    Some(r) => &mut r.cols,
+                    None => &mut self.logits,
+                };
+                if let Some(act) = q.cols.as_mut() {
+                    let cols4 = &q.kernels.cols4;
+                    cols4.enqueue_quantize(stream, rows, self.m, act, fault)?;
+                    cols4.enqueue(stream, ty, (out_w, &*act), y)?;
+                } else {
+                    let act = held(&mut self.act)?;
+                    gpu.enqueue_quantize_q8_1_head(rows, act)?;
+                    let dense = (out_w, &*act, &q.one);
+                    q.kernels
+                        .enqueue_gemv_one_expert(stream, ty, dense, fault, y)?;
+                }
+                if let Some(r) = self.rows.as_mut() {
+                    // `logits[v · m + c] = cols[c · n_vocab + v]`: the
+                    // copy of an `m`-row, `n_vocab`-column matrix with
+                    // the two counts as `token_major`'s `rows` and `m`.
+                    r.token_major.enqueue(
                         stream,
-                        ty,
-                        dense,
-                        fault,
+                        &r.cols,
+                        self.m,
+                        self.n_vocab,
                         &mut self.logits,
-                    )?,
-                    Some(r) => {
-                        q.kernels
-                            .enqueue_gemv_one_expert(stream, ty, dense, fault, &mut r.cols)?;
-                        // `logits[v · m + c] = cols[c · n_vocab + v]`: the
-                        // copy of an `m`-row, `n_vocab`-column matrix with
-                        // the two counts as `token_major`'s `rows` and `m`.
-                        r.token_major.enqueue(
-                            stream,
-                            &r.cols,
-                            self.m,
-                            self.n_vocab,
-                            &mut self.logits,
-                        )?;
-                    }
+                    )?;
                 }
                 false
             }

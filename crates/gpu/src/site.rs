@@ -85,6 +85,7 @@
 //! decision, the quantization and the token-major copy the type needs, and
 //! an output that is a part of a joined layout.
 
+use crate::cols4::{self, Q8Cols};
 use crate::dense_join::{Bf16Site, DenseJoinKernels, Q8Site};
 use crate::gemm::{
     BlockOrder, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput,
@@ -1465,10 +1466,14 @@ impl<'y> Out<'y> {
 /// [`resident_gemv_cols`]'s launches; a K-quant or NVFP4 site quantizes the
 /// columns into the q8_1 form of its width ([`ByName::for_sites`] made one a
 /// width and column count), runs [`kgemv`] and copies a row-major result
-/// token-major ([`kgemv_order`]). Each column is the site's one-column launch
-/// on that row bit for bit.
+/// token-major ([`kgemv_order`]); two to four columns of a Q5_K or raw-block site
+/// are quantized interleaved instead and take [`cols4`]'s launch. Each column is
+/// the site's one-column launch on that row bit for bit.
 pub struct ByName {
     acts: Vec<Q8Act>,
+    /// The interleaved form of two to four columns, one a width, for the sites whose launch reads it
+    /// ([`cols4::runs`]).
+    cols: Vec<Q8Cols>,
     /// A row-major gemv's output, or a part before its strided copy:
     /// `rows · columns` values at the widest site.
     stage: DeviceBuffer<f32>,
@@ -1496,6 +1501,7 @@ impl ByName {
         }
         let stream = gpu.stream();
         let mut acts: Vec<Q8Act> = Vec::new();
+        let mut inter: Vec<Q8Cols> = Vec::new();
         let mut widest = 0usize;
         for name in names {
             let weight = w.resident(WHAT, name)?;
@@ -1508,6 +1514,12 @@ impl ByName {
             }
             let k = weight.k();
             for m in 1..=cols {
+                if cols4::runs(gpu, ty.ggml(), m) {
+                    if !inter.iter().any(|a| a.k() == k) {
+                        inter.push(Q8Cols::new(stream, k)?);
+                    }
+                    continue;
+                }
                 if !acts.iter().any(|a| a.k() == k && a.m() == m) {
                     acts.push(if m == 1 {
                         Q8Act::with_k(stream, 1, k)?
@@ -1519,6 +1531,7 @@ impl ByName {
         }
         Ok(ByName {
             acts,
+            cols: inter,
             stage: DeviceBuffer::zeroed(stream, (widest * cols).max(1))?,
             rows: DeviceBuffer::zeroed(stream, (widest * cols).max(1))?,
         })
@@ -1528,6 +1541,7 @@ impl ByName {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.acts.iter().map(Q8Act::device_bytes).sum::<usize>()
+            + self.cols.iter().map(Q8Cols::device_bytes).sum::<usize>()
             + self.stage.num_bytes()
             + self.rows.num_bytes()
     }
@@ -1603,6 +1617,24 @@ impl ByName {
                     return launch(gpu, stream, g32, (None, w, name), x, 1, &mut win);
                 }
                 launch(gpu, stream, g32, (None, w, name), x, m, &mut self.stage)?;
+                scatter(stream, &self.stage, (rows, m), y, (at, stride))
+            }
+            Form::Q8x128 if cols4::runs(gpu, ty.ggml(), m) => {
+                let k = k.ok_or(GpuError::state(WHAT, "the by-name kernels"))?;
+                let wk = weight.k();
+                let act = self.cols.iter_mut().find(|a| a.k() == wk).ok_or_else(|| {
+                    GpuError::shape(
+                        WHAT,
+                        format!("{name}: no interleaved q8_1 form of {wk} values was made"),
+                    )
+                })?;
+                let cols4 = &k.kgemv.kq.cols4;
+                cols4.enqueue_quantize(stream, x, m, act, fault)?;
+                let site = (kq(w, WHAT, name)?, &*act);
+                if whole {
+                    return cols4.enqueue(stream, ty.ggml(), site, y);
+                }
+                cols4.enqueue(stream, ty.ggml(), site, &mut self.stage)?;
                 scatter(stream, &self.stage, (rows, m), y, (at, stride))
             }
             Form::Q8x128 => {
@@ -3791,8 +3823,8 @@ mod tests {
 
     /// [`super::kgemv_tokens_on`] over several columns is each column's own launch ([`super::kgemv`]
     /// at one column), bit for bit and token-major, for every K-quant a dense site runs: a pass of
-    /// several rows takes a site in one launch and stays the steps it stands for. Q5_K runs both
-    /// forms a device picks from. Rows past the columns stay as they were.
+    /// several rows takes a site in one launch and stays the steps it stands for. Q5_K runs as a
+    /// device of either kind picks its one-column form. Rows past the columns stay as they were.
     ///
     /// Mutants: the token-major copy left out (Q3_K, Q4_K and Q6_K rows land across the columns); a
     /// column's partial taken for another's in `walk::store_token_major` (Q5_K read once).
@@ -3817,7 +3849,10 @@ mod tests {
             kernels.kgemv.kq.read_once = once;
             kernels
         };
-        let forms = [("a slot a column", load(false)), ("read once", load(true))];
+        let forms = [
+            ("one column by the down", load(false)),
+            ("read once", load(true)),
+        ];
         let mut rng = crate::span_test::Lcg(0x5eed_0051);
         for (ty, sb, scales) in types {
             let site = SiteTy::of_ggml(ty).expect("a site's type");
