@@ -1756,6 +1756,10 @@ mod picks {
     /// products in another order, each sum of 32 lanes off by a few of its largest partial's ulps.
     const SCAN_BAND: f32 = 1e-5;
 
+    /// A launch of one column, by its place, into its own rows.
+    type OneColumn<'a> =
+        dyn Fn(&CudaStream, usize, &mut DeviceBuffer<f32>) -> Result<(), GpuError> + 'a;
+
     /// The head read in two bits a value, and the engine's exact launch beside it (module doc).
     fn headscan(gpu: &Gpu, o: &Opts) -> Result<(), GateError> {
         const LABEL: &str = "headscan_248320x2048";
@@ -1784,18 +1788,16 @@ mod picks {
             .collect::<Result<Vec<_>, _>>()?;
         let words = q6k_words(rows, k);
         // The one-column launches of the columns, the reference of every width.
-        let one_by_one =
-            |one: &dyn Fn(&CudaStream, usize, &mut DeviceBuffer<f32>) -> Result<(), GpuError>,
-             s: &CudaStream| {
-                let mut out = Vec::with_capacity(rows * wide);
-                for c in 0..wide {
-                    let mut y = DeviceBuffer::<f32>::zeroed(s, rows)?;
-                    one(s, c, &mut y)?;
-                    s.synchronize()?;
-                    out.extend(y.to_host_vec(s)?.iter().map(|v| v.to_bits()));
-                }
-                Ok(out)
-            };
+        let one_by_one = |one: &OneColumn<'_>, s: &CudaStream| {
+            let mut out = Vec::with_capacity(rows * wide);
+            for c in 0..wide {
+                let mut y = DeviceBuffer::<f32>::zeroed(s, rows)?;
+                one(s, c, &mut y)?;
+                s.synchronize()?;
+                out.extend(y.to_host_vec(s)?.iter().map(|v| v.to_bits()));
+            }
+            Ok(out)
+        };
         let cfg = |label: &str, bytes: usize| Cfg {
             label: label.to_owned(),
             family: "headscan",
