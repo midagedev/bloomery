@@ -353,6 +353,8 @@ pub(super) struct Card38 {
     hostless: Vec<bool>,
     /// Per layer, whether a one-row step's gate·up routes ([`Card38::routes`]).
     routes: Vec<bool>,
+    /// Per layer, whether a gate·up over more rows leaves q8_1 ([`Card38::fuses`]).
+    fuses: Vec<bool>,
     /// Per layer, the experts the map holds on the card as of the last residency
     /// boundary that moved them ([`Card38::follow`]); the load's count until then.
     live: Vec<AtomicUsize>,
@@ -584,11 +586,23 @@ impl Card38 {
                 _ => false,
             });
         }
+        let fuses = per
+            .iter()
+            .zip(&id_is_slot)
+            .map(|(c, &own)| match (c, &run) {
+                (Some(c), Some(r)) => {
+                    let leg = &r.sel;
+                    own && leg.leg.quantizes(&leg.bufs, c.gate_up_ty, c.down_ty)
+                }
+                _ => false,
+            })
+            .collect();
         Ok(Card38 {
             geo: g,
             layers: per,
             hostless,
             routes,
+            fuses,
             live,
             down,
             blocks32_gate_up,
@@ -643,6 +657,45 @@ impl Card38 {
     /// it is the joined one. The load decides it once.
     pub(super) fn routes(&self, l: usize) -> bool {
         self.joins_down(l) && self.routes[l]
+    }
+
+    /// Layer `l`'s gate·up over two rows or more reads the router's ids and
+    /// leaves its activation in q8_1 ([`CardLeg::enqueue_gate_up_q8`]): the ids
+    /// are the card's places as they are, as [`Card38::routes`]' are, and the
+    /// down after it is a raw type's joined one. The load decides it once.
+    pub(super) fn fuses(&self, l: usize) -> bool {
+        self.joins_down(l) && self.fuses[l]
+    }
+
+    /// [`Card38::enqueue_rows`] of a layer that [`Card38::fuses`], over the
+    /// router's `ids`. One launch.
+    pub(super) fn enqueue_fused(
+        &mut self,
+        c: &Ctx38<'_>,
+        l: usize,
+        m: usize,
+        ids: &DeviceBuffer<u32>,
+    ) -> Result<(), GpuError> {
+        let (Some(cl), Some(r)) = (
+            self.layers.get(l).and_then(Option::as_ref),
+            self.run.as_mut(),
+        ) else {
+            return Err(no_card(l));
+        };
+        let stacks = cl.leg_stacks(c.w)?;
+        stacks.check(cl.slots, r.sel.bufs.shape())?;
+        let run = HeldRun {
+            layer: l,
+            stacks: &stacks,
+            m,
+            sel: ids,
+            n_card: cl.reach,
+            rule: Act::SiluMul,
+        };
+        let pitch = self.geo.w_pitch();
+        r.sel
+            .leg
+            .enqueue_gate_up_q8(c.gpu, &mut r.sel.bufs, &run, pitch)
     }
 
     /// [`Card38::enqueue_rows`] of a layer that [`Card38::routes`], the
@@ -942,12 +995,18 @@ impl Card38 {
     }
 
     /// Sum a hostless layer's retained down rows and add its gated shared
-    /// expert in one launch, with the same slot order as the card sum.
+    /// expert in one launch, with the same slot order as the card sum. `sel`
+    /// holds `sel_pitch` places a token, the slots' first; a pitch past the
+    /// slots is a raw joined down's alone.
     pub(super) fn enqueue_hostless_join(
         &mut self,
         c: &Ctx38<'_>,
         (l, m): (usize, usize),
-        (sel, sh, weights): (&DeviceBuffer<u32>, &DeviceBuffer<f32>, &DeviceBuffer<f32>),
+        ((sel, sel_pitch), sh, weights): (
+            (&DeviceBuffer<u32>, usize),
+            &DeviceBuffer<f32>,
+            &DeviceBuffer<f32>,
+        ),
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let joined = self.joins_down(l);
@@ -961,6 +1020,7 @@ impl Card38 {
             let a = DownJoin {
                 weights,
                 sel,
+                sel_pitch,
                 sh,
                 n: self.geo.hidden,
                 m,
@@ -974,6 +1034,12 @@ impl Card38 {
                 .sel
                 .leg
                 .enqueue_down_join(c.gpu, &mut r.sel.bufs, &stacks, &a, y);
+        }
+        if sel_pitch != self.geo.n_used {
+            return Err(GpuError::state(
+                WHAT,
+                "places at a pitch of a join that reads the slots' alone",
+            ));
         }
         let a = CardJoin {
             down: DownRows::F32(&r.down),

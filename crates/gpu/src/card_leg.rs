@@ -112,6 +112,7 @@ use crate::q6k_sel::Q6kSelKernels;
 use crate::q8_0_sel32::{Q80SelDown, Q80SelKernels};
 use crate::quant_sel::QuantSelKernels;
 use crate::raw_down_join::raw_type;
+use crate::raw_gate_up_q8::{self, RawGateUpQ8, RawGateUpQ8Kernels};
 use crate::relu2_clamp::{CLAMP_SCALE, Relu2ClampKernels};
 use crate::route_softmax::RouterOut;
 use crate::weights::{DevWeight, Weights};
@@ -1239,6 +1240,8 @@ pub struct CardLeg {
     q51: Q51SelKernels,
     q80: Q80SelKernels,
     down_join: DownJoinKernels,
+    /// The gate·ups into q8_1 of [`CardLeg::quantizes`]; none on an integrated device.
+    gate_up_q8: Option<RawGateUpQ8Kernels>,
     slots: CardSlotKernels,
     /// The gate·ups over two types, on a leg [`CardLeg::load_pairs`] loaded.
     pairs: Option<GateUpPairKernels>,
@@ -1270,6 +1273,9 @@ impl CardLeg {
             q51: Q51SelKernels::load(ctx, word)?,
             q80: Q80SelKernels::load(ctx, word)?,
             down_join: DownJoinKernels::load(ctx)?,
+            gate_up_q8: (!gpu.row_prefetch())
+                .then(|| RawGateUpQ8Kernels::load(ctx))
+                .transpose()?,
             slots: CardSlotKernels::load(ctx)?,
             pairs: None,
             read_once: crate::reads_once(ctx)?,
@@ -1551,6 +1557,66 @@ impl CardLeg {
             protection,
         };
         self.launch(gpu, scratch, Source::Held, &run.common(), Until::Columns)
+    }
+
+    /// Whether the gate·up of a run over `bufs` with gate and up stacks of
+    /// `gate_up` and a down stack of `down` can leave its rows in q8_1 itself
+    /// ([`CardLeg::enqueue_gate_up_q8`]): a discrete device, a raw type with
+    /// an entry, the entry's widths, and a down that is a raw type's joined one
+    /// ([`CardLeg::joined`]), the one reader of the two planes it writes.
+    #[must_use]
+    pub fn quantizes(&self, bufs: &LegBufs, gate_up: GgmlType, down: GgmlType) -> bool {
+        let s = bufs.shape;
+        self.gate_up_q8.is_some()
+            && RawGateUpQ8Kernels::reads(gate_up)
+            && (s.n, s.ff) == (raw_gate_up_q8::K, raw_gate_up_q8::FF)
+            && matches!(Self::joined(bufs, down), Some(DownJoinTy::Raw(_)))
+    }
+
+    /// [`CardLeg::enqueue_gate_up_held`] of a run whose `sel` holds
+    /// `ids_pitch` ids a token, the slots' first, that are the stacks' experts:
+    /// the gate·up and the quantizer in one launch, the same bits in the planes
+    /// [`CardLeg::enqueue_down_join`] reads of a raw down. Refused by name where
+    /// [`CardLeg::quantizes`] is false. Asynchronous, allocation-free,
+    /// capturable.
+    pub fn enqueue_gate_up_q8(
+        &self,
+        gpu: &Gpu,
+        bufs: &mut LegBufs,
+        run: &HeldRun<'_>,
+        ids_pitch: usize,
+    ) -> Result<(), GpuError> {
+        let st = run.stacks;
+        let (gate_up, down) = (st.gate.ty, st.down.ty);
+        let kernels = match &self.gate_up_q8 {
+            Some(k) if !st.mixed() && self.quantizes(bufs, gate_up, down) => k,
+            _ => {
+                return Err(GpuError::state(
+                    WHAT,
+                    "a gate·up into q8_1 of a leg without the form",
+                ));
+            }
+        };
+        if run.m == 0 || run.m > bufs.shape.cap {
+            return Err(GpuError::Shape {
+                what: WHAT,
+                detail: format!("a run of {} tokens in buffers of {}", run.m, bufs.shape.cap),
+            });
+        }
+        let a = RawGateUpQ8 {
+            ty: gate_up,
+            wg: st.gate.words()?,
+            wu: st.up.words()?,
+            act: &bufs.act_x,
+            ids: run.sel,
+            ids_pitch,
+            m: run.m,
+            rule: run.rule,
+        };
+        let Some(ActH::Q8Act(act)) = bufs.act_h.of(DownAct::Q8Act) else {
+            return Err(st.down.unrun());
+        };
+        kernels.enqueue(gpu.stream(), &a, gpu.layer_sink(run.layer)?, act)
     }
 
     /// The routed gate·up's format over gate and up stacks of `ty`, `None`
@@ -3344,6 +3410,7 @@ pub(crate) mod tests {
                     let j = DownJoin {
                         weights: &weights,
                         sel: &sel,
+                        sel_pitch: SPC,
                         sh: &sh,
                         n: N,
                         m,
@@ -3425,6 +3492,261 @@ pub(crate) mod tests {
         bufs.set_expert_input(&gpu, ExpertInput::AmaxF16)
             .expect("the policy");
         assert_eq!(CardLeg::joined(&bufs, GgmlType::Q5_K), None);
+    }
+
+    /// The gate and up stacks `names` of `w` and the down stack `down` of `wd`.
+    fn q8_stacks<'a>(
+        (w, names): (&'a Weights, &'a [String; 2]),
+        (wd, down): (&'a Weights, &'a str),
+    ) -> LegStacks<'a> {
+        let stack = |w, name| LegStack::of(w, name, |_| true, "a stack").expect("a stack");
+        LegStacks {
+            gate: stack(w, &names[0]),
+            up: stack(w, &names[1]),
+            down: stack(wd, down),
+        }
+    }
+
+    /// The gate·up into q8_1 is the two launches it replaces, bit for bit in the
+    /// planes the raw joined down reads, for every type it reads and runs of
+    /// two rows and of every row the buffers hold; ids at the router's pitch,
+    /// whose last column no slot reads. A row with a value that is not finite
+    /// raises the product's fault and the column's and leaves the same columns,
+    /// a place the card does not serve leaves its column alone, an id past the
+    /// experts that is not the host's raises [`FaultSite::ExpertId`], and a leg
+    /// of other widths or another down has no such form. Mutants: the next pair
+    /// asked for a row further; the second stride's scale taken from the first;
+    /// a warp's rows at `8 · lane`; the ids at the slots' pitch; the block's
+    /// scale at part 0.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_the_gate_up_into_q8_1_is_the_two_launches_it_replaces() {
+        use crate::fault::FaultSite;
+        const K: usize = raw_gate_up_q8::FF;
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        if gpu.row_prefetch() {
+            eprintln!("skip: an integrated device keeps the two launches");
+            return;
+        }
+        let stream = gpu.stream();
+        let leg = CardLeg::load(&gpu).expect("the leg");
+        let shape = LegShape { ff: K, ..SHAPE };
+        let pitch = SPC + 1;
+        let tys = [
+            GgmlType::IQ1_S,
+            GgmlType::IQ1_M,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ3_S,
+            GgmlType::IQ4_XS,
+        ];
+        let sel = DeviceBuffer::from_host(stream, &SEL).expect("the places");
+        let pitched = |places: &[u32]| -> Vec<u32> {
+            let rows = places.chunks(SPC);
+            rows.flat_map(|r| r.iter().copied().chain([7_777]))
+                .collect()
+        };
+        let ids = DeviceBuffer::from_host(stream, &pitched(&SEL)).expect("the ids");
+        let mut normed: Vec<f32> = (0..CAP).flat_map(|t| row_of(t, N)).collect();
+        let mark = |bufs: &mut LegBufs| {
+            let Some(ActH::Q8Act(act)) = bufs.act_h.of(DownAct::Q8Act) else {
+                panic!("the down's columns");
+            };
+            let words = vec![0xa5a5_a5a5_u32; act.q4.len()];
+            act.q4 = DeviceBuffer::from_host(stream, &words).expect("the marked words");
+            act.d8 = DeviceBuffer::from_host(stream, &vec![SENT; act.d8.len()]).expect("scales");
+        };
+        let planes = |bufs: &mut LegBufs| -> (Vec<u32>, Vec<u32>) {
+            let Some(ActH::Q8Act(act)) = bufs.act_h.of(DownAct::Q8Act) else {
+                panic!("the down's columns");
+            };
+            let d = act.d8.to_host_vec(stream).expect("the scales");
+            let d = d
+                .iter()
+                .map(|v| if v.is_nan() { u32::MAX } else { v.to_bits() });
+            (act.q4.to_host_vec(stream).expect("the words"), d.collect())
+        };
+        for bad in [false, true] {
+            if bad {
+                normed[N + 300] = f32::INFINITY;
+            }
+            let x = DeviceBuffer::from_host(stream, &normed).expect("the normed rows");
+            for &ty in &tys {
+                let down = GgmlType::IQ3_S;
+                let w = weights_for(&gpu, shape, &[ty], |role, _| role != "down");
+                let wd = weights_for(&gpu, shape, &[down], |role, _| role == "down");
+                let names = ["gate", "up"].map(|role| stack_name(role, ty));
+                let down_name = stack_name("down", down);
+                let stacks = q8_stacks((&w, &names), (&wd, &down_name));
+                let mut bufs = LegBufs::new(stream, shape).expect("the buffers");
+                assert!(leg.quantizes(&bufs, ty, down), "{ty}");
+                for m in [2, CAP] {
+                    let case = format!("{ty}, {m} tokens, bad {bad}");
+                    leg.enqueue_quantize(&gpu, stream, &mut bufs, &x, m, 0)
+                        .expect("the normed columns");
+                    let _ = gpu.take_fault().expect("the fault word");
+                    let run = HeldRun {
+                        layer: 0,
+                        stacks: &stacks,
+                        m,
+                        sel: &sel,
+                        n_card: N_CARD,
+                        rule: Act::SiluMul,
+                    };
+                    mark(&mut bufs);
+                    leg.enqueue_gate_up_held(&gpu, &mut bufs, &run)
+                        .expect("the two launches");
+                    let want = planes(&mut bufs);
+                    let first = gpu.take_fault().expect("the fault word");
+                    assert_eq!(first.is_some(), bad, "{case}: {first:?}");
+                    mark(&mut bufs);
+                    let run = HeldRun { sel: &ids, ..run };
+                    leg.enqueue_gate_up_q8(&gpu, &mut bufs, &run, pitch)
+                        .expect("the one launch");
+                    let got = planes(&mut bufs);
+                    let fault = gpu.take_fault().expect("the fault word");
+                    assert_eq!(fault.is_some(), bad, "{case}: {fault:?}");
+                    assert!(got.1.iter().filter(|&&d| d == SENT.to_bits()).count() > 0);
+                    assert_eq!(got.1, want.1, "{case}: the scales");
+                    let off = got.0.iter().zip(&want.0).filter(|(g, w)| g != w).count();
+                    assert_eq!(off, 0, "{case}: {off} words of {}", want.0.len());
+                    assert_eq!(want.1.contains(&u32::MAX), bad, "{case}: a refused block");
+                    if bad {
+                        continue;
+                    }
+                    let mut past = SEL.to_vec();
+                    past[SPC - 1] = u32::try_from(N_CARD).expect("a count");
+                    let past = DeviceBuffer::from_host(stream, &pitched(&past)).expect("ids");
+                    let run = HeldRun { sel: &past, ..run };
+                    leg.enqueue_gate_up_q8(&gpu, &mut bufs, &run, pitch)
+                        .expect("a launch");
+                    let site = gpu.take_fault().expect("the fault word").map(|f| f.site());
+                    assert_eq!(site, Some(Some(FaultSite::ExpertId)), "{case}: an id past");
+                    let short = leg.enqueue_gate_up_q8(&gpu, &mut bufs, &run, SPC - 1);
+                    assert!(short.is_err(), "{case}: a pitch under the slots");
+                }
+                assert!(
+                    !leg.quantizes(&bufs, ty, GgmlType::Q5_K),
+                    "{ty}: a Q5_K down"
+                );
+            }
+        }
+        let bufs = LegBufs::new(stream, shape).expect("the buffers");
+        assert!(!leg.quantizes(&bufs, GgmlType::Q5_K, GgmlType::IQ3_S));
+        let wide = LegBufs::new(stream, SHAPE).expect("the buffers");
+        assert!(!leg.quantizes(&wide, GgmlType::IQ3_S, GgmlType::IQ3_S));
+    }
+
+    /// The joined down of a captured walk's block, set up while both launches it joins run, the
+    /// gate·up into q8_1 on the main stream and a slow writer of the shared rows on a branch,
+    /// leaves the bits it leaves when each launch ends before the next is made: both edges into
+    /// it are programmatic, and its one wait is for the two. The shared rows and the gate·up's
+    /// columns hold other values before each replay. Mutants: the wait of `join_block` moved
+    /// behind the slot's columns; the edge from the branch left out of the wait by making it
+    /// ordinary (a count short of the three).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_the_joined_down_waits_for_both_paths_it_joins() {
+        use crate::graph::{Branch, Graph};
+        use crate::overlap::tests::{HANDED, Slow, bits};
+        use crate::raw_async::DeviceBufferRaw;
+        use std::cell::RefCell;
+        const K: usize = raw_gate_up_q8::FF;
+        const TY: GgmlType = GgmlType::IQ3_S;
+        const REPLAYS: usize = 20;
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        if gpu.row_prefetch() {
+            eprintln!("skip: an integrated device keeps the two launches");
+            return;
+        }
+        let stream = gpu.stream();
+        let leg = CardLeg::load(&gpu).expect("the leg");
+        let shape = LegShape { ff: K, ..SHAPE };
+        let (pitch, m) = (SPC + 1, CAP);
+        let w = weights_for(&gpu, shape, &[TY], |_, _| true);
+        let names = ["gate", "up"].map(|role| stack_name(role, TY));
+        let down_name = stack_name("down", TY);
+        let stacks = q8_stacks((&w, &names), (&w, &down_name));
+        let rows: Vec<f32> = (0..CAP).flat_map(|t| row_of(t, N)).collect();
+        let x = DeviceBuffer::from_host(stream, &rows).expect("the normed rows");
+        let places: Vec<u32> = (0..m * pitch).map(|i| (i % N_CARD) as u32).collect();
+        let ids = DeviceBuffer::from_host(stream, &places).expect("the ids");
+        let share: Vec<f32> = (0..m * pitch).map(|i| 0.05 + 0.01 * i as f32).collect();
+        let share = DeviceBuffer::from_host(stream, &share).expect("the weights");
+        let slow = Slow::new(stream);
+        let bufs = RefCell::new(LegBufs::new(stream, shape).expect("the buffers"));
+        let sh = RefCell::new(DeviceBuffer::<f32>::zeroed(stream, HANDED).expect("shared rows"));
+        let y = RefCell::new(DeviceBuffer::<f32>::zeroed(stream, m * N).expect("y"));
+        let quantize =
+            |s: &CudaStream| leg.enqueue_quantize(&gpu, s, &mut bufs.borrow_mut(), &x, m, 0);
+        let gate_up = || {
+            let run = HeldRun {
+                layer: 0,
+                stacks: &stacks,
+                m,
+                sel: &ids,
+                n_card: N_CARD,
+                rule: Act::SiluMul,
+            };
+            leg.enqueue_gate_up_q8(&gpu, &mut bufs.borrow_mut(), &run, pitch)
+        };
+        let join = || {
+            let j = DownJoin {
+                weights: &share,
+                sel: &ids,
+                sel_pitch: pitch,
+                sh: &sh.borrow(),
+                n: N,
+                m,
+                n_card: N_CARD,
+                w_pitch: pitch,
+                gate: Some(SPC),
+                fault: gpu.unlabelled_sink(),
+            };
+            let (bufs, y) = (&mut bufs.borrow_mut(), &mut y.borrow_mut());
+            leg.enqueue_down_join(&gpu, bufs, &stacks, &j, y)
+        };
+        let ended = || stream.synchronize().expect("a launch's end");
+        quantize(stream).expect("the normed columns");
+        ended();
+        slow.launch(&gpu, stream, &mut sh.borrow_mut())
+            .expect("the shared rows");
+        ended();
+        gate_up().expect("the gate·up");
+        ended();
+        join().expect("the join");
+        let want = bits(stream, &y.borrow());
+        assert!(want.iter().filter(|v| **v << 1 == 0).count() < want.len() / 8);
+        let branch = RefCell::new(Branch::new(gpu.stream_handle()).expect("a branch"));
+        let graph = Graph::capture(stream, |s| {
+            quantize(s)?;
+            let mut branch = branch.borrow_mut();
+            let fork = branch.fork()?;
+            slow.launch(&gpu, fork.stream(), &mut sh.borrow_mut())?;
+            fork.leave();
+            gate_up()?;
+            branch.rejoin()?;
+            join()
+        })
+        .expect("the capture");
+        assert_eq!(graph.node_count(), 4);
+        // The two into the join, and the slow launch's own, an early entry behind the quantizer.
+        let early = 3 * usize::from(cfg!(bloomery_grid_wait));
+        assert_eq!(graph.overlapped(), early, "the edges made programmatic");
+        for r in 0..REPLAYS {
+            sh.borrow_mut().zero_raw(stream).expect("zeros");
+            if let Some(ActH::Q8Act(act)) = bufs.borrow_mut().act_h.of(DownAct::Q8Act) {
+                act.q4.zero_raw(stream).expect("zeros");
+                act.d8.zero_raw(stream).expect("zeros");
+            }
+            graph.launch(stream).expect("a replay");
+            let got = bits(stream, &y.borrow());
+            let off = got.iter().zip(&want).filter(|(g, w)| g != w).count();
+            assert_eq!(off, 0, "replay {r}: {off} of {} values part", want.len());
+        }
+        assert!(gpu.take_fault().expect("the fault word").is_none());
     }
 
     /// Prequantized inputs preserve the loaded protection policy and changed-input replay.

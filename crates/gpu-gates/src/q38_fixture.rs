@@ -90,6 +90,10 @@ pub struct Folds {
     /// Of [`Folds::downs`], the ones whose gate·up routes the row itself: one less there in a
     /// step on the f32 arm.
     pub routes: Vec<usize>,
+    /// Of [`Folds::downs`], the ones whose gate·up reads the router's ids and leaves its rows in
+    /// q8_1 where the device is a discrete one: the handoff and the quantizer less there in a
+    /// verify.
+    pub fused: Vec<usize>,
 }
 
 /// The extra launches of a file's by-name dense projections ([`Shape::by_name`]).
@@ -253,6 +257,20 @@ impl Shape {
             .count()
     }
 
+    /// Of the layers `hostless` names, the ones whose gate·up of two rows or more is the handoff's
+    /// and the quantizer's launch too ([`Folds::fused`]), none on an integrated device: a card
+    /// plan's verify launches no handoff on them.
+    #[must_use]
+    pub fn fused_gate_ups(&self, hostless: &[usize], integrated: bool) -> usize {
+        if integrated {
+            return 0;
+        }
+        hostless
+            .iter()
+            .filter(|l| self.folds.fused.contains(l))
+            .count()
+    }
+
     /// The PLE rows' arrivals of a captured step or verify: one on a file with a PLE site. Each
     /// is one batch memory operation and one copy among the call's nodes.
     #[must_use]
@@ -349,6 +367,7 @@ mod tests {
             joined: 2 * 4,
             downs: vec![0, 1, 3],
             routes: vec![0, 3],
+            fused: vec![1, 3],
         };
         let folded = fix.with_folds(folds);
         assert_eq!(folded.nodes_decode(), 111 - 16);
@@ -356,6 +375,8 @@ mod tests {
         assert_eq!(folded.nodes_verify(), 113);
         assert_eq!(folded.folded_routes(&[0, 1, 2]), 1);
         assert_eq!(folded.folded_downs(&[1, 2, 3]), 2);
+        assert_eq!(folded.fused_gate_ups(&[0, 1, 2], false), 1);
+        assert_eq!(folded.fused_gate_ups(&[0, 1, 2], true), 0);
         assert_eq!(folded.folded_downs(&[]), 0);
     }
 

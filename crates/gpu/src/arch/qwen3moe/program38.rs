@@ -41,7 +41,9 @@
 //! not told of it, and its back sums the retained card rows with the gated
 //! shared expert in one launch, including the empty host list's zero addition;
 //! where the down's format has the form ([`Card38::joins_down`]) that launch
-//! runs the down too.
+//! runs the down too. Where the router's ids are the card's places and the
+//! gate·up's format has the form ([`Card38::fuses`]), a walk of two rows or more
+//! launches no handoff there and its gate·up quantizes its own rows.
 //!
 //! One row on the f32 arm launches less for the same bits: a mix after a
 //! combine or an init folds its norm into its down, from one of the arena's
@@ -246,6 +248,8 @@ fn walk_launches(
             } else {
                 FFN_LAUNCHES
             };
+            // The handoff, and the quantizer behind the gate·up.
+            let fused = 2 * usize::from(m > 1 && untiered && card.fuses(l));
             MIX_LAUNCHES + mixer
                 - if one { p.one_row_saves() } else { 0 }
                 - if enters { p.entries() } else { 0 }
@@ -259,6 +263,7 @@ fn walk_launches(
                     (true, false) => CARD_LAUNCHES,
                     (false, _) => 0,
                 }
+                - fused
         })
         .sum::<usize>()
         + HEAD_MIX_LAUNCHES
@@ -1092,6 +1097,9 @@ impl Parts38<'_> {
             return self.card.enqueue_routed(&self.c, l, &mut self.s.route);
         }
         let s = &*self.s;
+        if self.fuses(l) {
+            return self.card.enqueue_fused(&self.c, l, self.m, &s.route.ids);
+        }
         if joins_rows(self.card, self.tier.as_deref(), l) {
             return self.card.enqueue_rows(&self.c, l, self.m, &s.sel);
         }
@@ -1108,6 +1116,12 @@ impl Parts38<'_> {
             && self.taps.is_none()
             && self.tier_k(l) == 0
             && self.card.routes(l)
+    }
+
+    /// Layer `l`'s gate·up reads the router's ids and leaves q8_1
+    /// ([`Card38::fuses`]): two rows or more, no tier.
+    fn fuses(&self, l: usize) -> bool {
+        self.m > 1 && self.tier_k(l) == 0 && self.card.fuses(l)
     }
 
     /// The tier's experts of layer `l`: 0 off the tier and on a load
@@ -1132,8 +1146,8 @@ impl Parts38<'_> {
             &mut DeviceBuffer<u32>,
         ) -> Result<(), GpuError>,
     ) -> Result<(), GpuError> {
-        if self.routes(l) {
-            // The gate·up leaves the ids, which are the places.
+        if self.routes(l) || self.fuses(l) {
+            // The ids are the places, and no host leg reads the image.
             return Ok(());
         }
         let sink = self.c.gpu.layer_sink(l)?;
@@ -1213,9 +1227,16 @@ impl Parts38<'_> {
     /// weight.
     fn shared_add(&mut self, l: usize, hsum: Option<&DeviceBuffer<f32>>) -> Result<(), GpuError> {
         let Some(hsum) = hsum else {
-            let own = self.routes(l);
+            let (own, fused) = (self.routes(l), self.fuses(l));
+            let g = self.c.geo;
             let s = &mut *self.s;
-            let sel = if own { &s.route.ids } else { &s.sel };
+            let sel = if fused {
+                (&s.route.ids, g.w_pitch())
+            } else if own {
+                (&s.route.ids, g.n_used)
+            } else {
+                (&s.sel, g.n_used)
+            };
             return self.card.enqueue_hostless_join(
                 &self.c,
                 (l, self.m),
@@ -2483,6 +2504,8 @@ impl<'a> LayerProgram for Pass38<'a> {
         self.p.route(&mut self.branch, l, None)?;
         let key = port.key(at);
         let stream = self.p.c.gpu.stream();
+        // The gate·up of such a layer reads the ids themselves.
+        let fused = self.p.fuses(l);
         let s = &mut *self.p.s;
         let g = self.p.c.geo;
         if !self.p.card.hostless(l) {
@@ -2494,7 +2517,7 @@ impl<'a> LayerProgram for Pass38<'a> {
                 key,
             )?;
         }
-        if !self.p.card.has(l) {
+        if !self.p.card.has(l) || fused {
             return Ok(());
         }
         let p = Places {

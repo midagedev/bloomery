@@ -141,7 +141,8 @@ pub(crate) fn next_may_start() {
 
 /// Hold this thread until the grids this one depends on have ended and their writes are there. An entry that calls it is
 /// launched early (`crate::overlap`), so the call stands before the first read of anything a launch writes and before
-/// the first write, on every path that has one; ahead of it stand loads of weights alone.
+/// the first write, on every path that has one; ahead of it stand loads of weights, and of what names them where the
+/// launch that writes that has ended before any grid this one depends on starts.
 #[inline(always)]
 pub(crate) fn wait_for_last() {
     // SAFETY: the instruction waits and orders memory; it has no operand and no effect behind an ordinary edge.
