@@ -1280,7 +1280,7 @@ pub fn note_line(name: &str, note: &CacheNote) {
 /// routed experts and every engram tensor with the n-gram tables.
 fn class_of(role: Role) -> &'static str {
     match role {
-        Role::Attention | Role::IndexPool | Role::DampGate => "attention",
+        Role::Attention | Role::IndexPool | Role::LatentHeads | Role::DampGate => "attention",
         Role::Router | Role::HashTable | Role::SharedExpert | Role::RoutedExperts => "experts",
         Role::FfnNorm | Role::DenseFfn => "ffn",
         Role::EngramDense | Role::EngramGain | Role::EngramTable | Role::EngramHash => "ngram",

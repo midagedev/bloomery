@@ -9,18 +9,23 @@
 //! are pinned ([`ListDef::sha256`]): a list whose bytes are not the pinned
 //! ones is refused by name before it is read. On a target whose tokenizer is
 //! not the one the list's first line names (another vocabulary size or
-//! another digest) the head is the full head, and the pick says why.
-//! `full` is the full head; a path is that list, any refusal of it by name.
+//! another digest), or whose `output` is of a type no row-list launch reads
+//! ([`reads_rows`](super::mtp::BorrowedHead::reads_rows)), the head is the full head, and the pick says why.
+//! `full` is the full head; a path is that list, any refusal of it by name, an `output` no
+//! row-list launch reads among them.
 
 use std::fmt;
 
 use bloomery_levers::MtpHead;
-use gguf::Split;
+use gguf::{GgmlType, Split};
 use models::headpick::{
     HeadRowsError, HeadSet, ListDef, parse_head_rows, read_head_rows, vocab_sha256,
 };
 
+use super::mtp::output_form;
 use super::place::PlaceError;
+use crate::arch::draft::HEAD;
+use crate::placement::PlacementError;
 use gguf::digest::sha256_hex;
 
 /// The shipped list: Qwen3.8's Korean, Chinese and Japanese list at 76,000 rows.
@@ -52,6 +57,9 @@ pub enum HeadWhy {
     /// Unset, and the target's tokenizer is not the shipped list's: the
     /// full head, with the reader's sentence.
     OtherTokenizer(String),
+    /// Unset, and no row-list launch reads the target's `output`, of this type:
+    /// the full head.
+    WholeOutput(GgmlType),
     /// `BLOOMERY_MTP_HEAD_ROWS=full`.
     SetFull,
     /// `BLOOMERY_MTP_HEAD_ROWS=<path>`.
@@ -59,12 +67,13 @@ pub enum HeadWhy {
 }
 
 impl HeadWhy {
-    /// The record's `from`: `shipped`, `other-tokenizer` or `set`.
+    /// The record's `from`: `shipped`, `other-tokenizer`, `whole-output` or `set`.
     #[must_use]
     pub fn from_word(&self) -> &'static str {
         match self {
             HeadWhy::Shipped => "shipped",
             HeadWhy::OtherTokenizer(_) => "other-tokenizer",
+            HeadWhy::WholeOutput(_) => "whole-output",
             HeadWhy::SetFull | HeadWhy::SetList(_) => "set",
         }
     }
@@ -84,6 +93,11 @@ impl fmt::Display for HeadWhy {
                 "BLOOMERY_MTP_HEAD_ROWS unset: the full head, the shipped list {} \
                  is another tokenizer's ({why})",
                 SHIPPED.name
+            ),
+            HeadWhy::WholeOutput(ty) => write!(
+                f,
+                "BLOOMERY_MTP_HEAD_ROWS unset: the full head, no row-list launch reads the \
+                 target's {ty} output"
             ),
             HeadWhy::SetFull => write!(f, "BLOOMERY_MTP_HEAD_ROWS=full"),
             HeadWhy::SetList(path) => write!(f, "BLOOMERY_MTP_HEAD_ROWS={path}"),
@@ -126,19 +140,49 @@ pub fn head_rows_of(
     target: &Split,
     vocab: u32,
 ) -> Result<HeadPick, HeadListError> {
+    let whole = target.find(HEAD).map(|(_, t)| t.ty);
+    let whole = whole.filter(|&ty| output_form(ty).is_some_and(|form| !form.reads_rows()));
     match set {
         Some(MtpHead::Full) => Ok(HeadPick {
             rows: HeadSet::Full,
             why: HeadWhy::SetFull,
         }),
-        Some(MtpHead::List(path)) => Ok(HeadPick {
-            rows: read_head_rows(path, target, vocab).map_err(PlaceError::from)?,
-            why: HeadWhy::SetList(path.display().to_string()),
-        }),
-        None => {
-            let digest = vocab_sha256(target).map_err(PlaceError::from)?;
-            Ok(shipped_rows(SHIPPED.text, vocab, &digest)?)
+        Some(MtpHead::List(path)) => {
+            if let Some(ty) = whole {
+                return Err(PlaceError::from(no_row_list(ty)).into());
+            }
+            Ok(HeadPick {
+                rows: read_head_rows(path, target, vocab).map_err(PlaceError::from)?,
+                why: HeadWhy::SetList(path.display().to_string()),
+            })
         }
+        None => match whole {
+            Some(ty) => Ok(HeadPick {
+                rows: HeadSet::Full,
+                why: HeadWhy::WholeOutput(ty),
+            }),
+            None => tokenizer_rows(target, vocab),
+        },
+    }
+}
+
+/// The shipped list where `target`'s tokenizer, of `vocab` tokens, is the list's, else the full
+/// head: the tokenizer's half of [`head_rows_of`]'s unset rule, for a draft whose head is not the
+/// target's `output`.
+pub fn tokenizer_rows(target: &Split, vocab: u32) -> Result<HeadPick, HeadListError> {
+    let digest = vocab_sha256(target).map_err(PlaceError::from)?;
+    Ok(shipped_rows(SHIPPED.text, vocab, &digest)?)
+}
+
+/// The refusal of a row list over a target `output` of type `ty`
+/// ([`reads_rows`](super::mtp::BorrowedHead::reads_rows)).
+pub(super) fn no_row_list(ty: GgmlType) -> PlacementError {
+    PlacementError::Tensor {
+        name: HEAD.to_string(),
+        detail: format!(
+            "is {ty}, which no row-list launch of the MTP draft's head reads: its head is the \
+             full one (BLOOMERY_MTP_HEAD_ROWS=full)"
+        ),
     }
 }
 

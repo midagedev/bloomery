@@ -1323,6 +1323,23 @@ const TYPE_PINS: &[TypePin] = &[
         what: "hyper-connection fn (the chain reads q3_K and f32)",
         reads: &[GgmlType::Q3_K],
     },
+    // `gpu/src/arch/inkling2/body.rs` `DENSE_TYPES`: every site of a mixer and the loop's controllers,
+    // f32 beside these.
+    TypePin {
+        programs: &[Program::Inkling2Body],
+        role: Role::Attention,
+        matrices: true,
+        names: None,
+        what: "attention matrices (the body's dense sites: q4_K, q5_K, q6_K, iq4_xs, q8_0 and bf16)",
+        reads: &[
+            GgmlType::Q4_K,
+            GgmlType::Q5_K,
+            GgmlType::Q6_K,
+            GgmlType::IQ4_XS,
+            GgmlType::Q8_0,
+            GgmlType::BF16,
+        ],
+    },
     // The absorbed pair is the one mixer site with no common dense entry: a
     // per-head gemv over the weight's heads, which only q8_0 planes have.
     TypePin {
@@ -1914,6 +1931,14 @@ const ROW_PINS: &[RowPin] = &[
     // (`ModelTensors::bf16_words`), which the head and the embedding rows
     // read, so these two rows keep BF16 where the qwen3moe body's
     // (`head_of_widened`, `embed_of_widened`) do not.
+    RowPin {
+        programs: &[Program::Hy4Body, Program::Inkling2Body],
+        role: Role::Head,
+        matrices: true,
+        names: None,
+        what: "output head (the types the card kernel table's head rows name)",
+        row: |ty| crate::placement::kernels::head(ty).is_some(),
+    },
     RowPin {
         programs: &[Program::Qwen38Body],
         role: Role::Head,

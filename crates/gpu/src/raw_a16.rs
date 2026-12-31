@@ -178,9 +178,12 @@ impl RawSb for Q3k {
     const BB: usize = 110;
     type Fac = (i32, i32);
     type Tab = ();
+    /// The sub-block's eight words of codes and of high bits, the scale field's three and the word
+    /// that holds `d`.
+    type Raw = ([u32; 8], [u32; 8], [u32; 3], u32);
 
     #[inline(always)]
-    fn sub(w: &[u32], x: usize, ib: usize, _: ()) -> ([u32; 8], (i32, i32), f32) {
+    fn load(w: &[u32], x: usize, ib: usize) -> Self::Raw {
         // SAFETY: the whole super-block lies inside the stream by this fn's contract, x is even,
         // and every window starts inside it: a high-bit window ends at byte x + 35 and a code
         // window at x + 99 at the latest, and the last scale window ends at most in the word that holds
@@ -192,34 +195,50 @@ impl RawSb for Q3k {
                 8 * (at & 3) as u32,
             )
         };
-        let (field, high) = (2 * (ib & 3) as u32, ib as u32);
         let codes = x + Q3K_CODES + 32 * (ib >> 2);
+        let eight = |at: usize| {
+            [
+                win(at),
+                win(at + 4),
+                win(at + 8),
+                win(at + 12),
+                win(at + 16),
+                win(at + 20),
+                win(at + 24),
+                win(at + 28),
+            ]
+        };
+        let a = x + Q3K_SCALES;
+        // SAFETY: x + Q3K_D + 1 is the super-block's last byte, and x even keeps both in one word.
+        let dw = unsafe { *w.get_unchecked((x + Q3K_D) >> 2) };
+        (eight(codes), eight(x), [win(a), win(a + 4), win(a + 8)], dw)
+    }
+
+    #[inline(always)]
+    fn decode(raw: Self::Raw, x: usize, ib: usize, _: ()) -> ([u32; 8], (i32, i32), f32) {
+        let (q, h, t, dw) = raw;
+        let (field, high) = (2 * (ib & 3) as u32, ib as u32);
         // `code − 4 · (1 − high)` a byte, the bias keeping the subtract from borrowing.
-        let word = |i: usize| {
-            let (q, h) = (win(codes + 4 * i), win(x + 4 * i));
+        let word = |q: u32, h: u32| {
             (((q >> field) & 0x0303_0303) | 0x8080_8080)
                 .wrapping_sub(((!h >> high) & 0x0101_0101) << 2)
                 ^ 0x8080_8080
         };
         let wv = [
-            word(0),
-            word(1),
-            word(2),
-            word(3),
-            word(4),
-            word(5),
-            word(6),
-            word(7),
+            word(q[0], h[0]),
+            word(q[1], h[1]),
+            word(q[2], h[2]),
+            word(q[3], h[3]),
+            word(q[4], h[4]),
+            word(q[5], h[5]),
+            word(q[6], h[6]),
+            word(q[7], h[7]),
         ];
-        let a = x + Q3K_SCALES;
-        let t = q3k_aux_scales(win(a), win(a + 4), win(a + 8));
-        let at = x + Q3K_D;
-        // SAFETY: at + 1 is the super-block's last byte, and x even keeps both in one word.
-        let dw = unsafe { *w.get_unchecked(at >> 2) };
+        let t = q3k_aux_scales(t[0], t[1], t[2]);
         (
             wv,
             (q3k_sub_scale(&t, 2 * ib), q3k_sub_scale(&t, 2 * ib + 1)),
-            half_to_f32((dw >> (8 * (at & 2) as u32)) as u16),
+            half_to_f32((dw >> (8 * ((x + Q3K_D) & 2) as u32)) as u16),
         )
     }
 

@@ -26,8 +26,8 @@ use super::gemm32::{RASTER_BYTES, raster_group, raster32};
 use super::grouped::{B_COL_W, GEMM_NT, GemmLaunch, scale_off, scaled_sum, sum32, sum32_one};
 use super::route::one_expert_listed;
 use super::wide_rows::{
-    A_FACTOR, A_ROW_W, A_SCALE, Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Min, Q2k,
-    Q3k, Q4k, Q5k, Q6k, Sum, WideRow,
+    A_FACTOR, A_ROW_W, A_SCALE, Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Min, Q1_0,
+    Q2k, Q3k, Q4k, Q5k, Q6k, Sum, WideRow,
 };
 use super::{GEMM_BN, GemmArgs, GemmWeight};
 use crate::{GpuError, launch_u32};
@@ -903,6 +903,7 @@ wide_entries! {
     gemm_iq2s_wide, prepare_gemm_iq2s_wide: Iq2S, 82, f32;
     gemm_iq1s_wide, prepare_gemm_iq1s_wide: Iq1S, 50, f32;
     gemm_iq1m_wide, prepare_gemm_iq1m_wide: Iq1M, 56, f32;
+    gemm_q1_0_wide, prepare_gemm_q1_0_wide: Q1_0, 36, f32;
     gemm_iq3xxs_wide, prepare_gemm_iq3xxs_wide: Iq3Xxs, 98, f32;
     gemm_iq3s_wide, prepare_gemm_iq3s_wide: Iq3S, 110, f32;
     gemm_iq4xs_wide, prepare_gemm_iq4xs_wide: Iq4Xs, 136, f32;
@@ -1083,6 +1084,7 @@ impl WideKernels {
             GemmWeight::Iq2S => launch!(prepare_gemm_iq2s_wide, gemm_iq2s_wide),
             GemmWeight::Iq1S => launch!(prepare_gemm_iq1s_wide, gemm_iq1s_wide),
             GemmWeight::Iq1M => launch!(prepare_gemm_iq1m_wide, gemm_iq1m_wide),
+            GemmWeight::Q1_0 => launch!(prepare_gemm_q1_0_wide, gemm_q1_0_wide),
             GemmWeight::Iq3Xxs => launch!(prepare_gemm_iq3xxs_wide, gemm_iq3xxs_wide),
             GemmWeight::Iq3S => launch!(prepare_gemm_iq3s_wide, gemm_iq3s_wide),
             GemmWeight::Iq4Xs => launch!(prepare_gemm_iq4xs_wide, gemm_iq4xs_wide),
@@ -1118,6 +1120,7 @@ impl WideKernels {
             | GemmWeight::Iq2S
             | GemmWeight::Iq1S
             | GemmWeight::Iq1M
+            | GemmWeight::Q1_0
             | GemmWeight::Iq3Xxs
             | GemmWeight::Iq3S => {
                 return Err(GpuError::shape(

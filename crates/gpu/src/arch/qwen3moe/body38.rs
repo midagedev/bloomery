@@ -2205,7 +2205,7 @@ impl Body38 {
                     let rows = body.rope.table.len() / body.rope.width;
                     let store = mtp.map_or(0, |(_, _, p)| p.store.rows());
                     d.arm(
-                        gpu.stream(),
+                        gpu,
                         body.s.route.dims(),
                         (body.vocab, rows),
                         (

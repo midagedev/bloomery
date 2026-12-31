@@ -2746,10 +2746,7 @@ mod cli {
                     && (!file.is_file() || unfit.is_some())
                     && let Ok(ts) = Split::open(&target)
                     && let Ok(inputs) = PlanInputs::describe(&ts)
-                    && matches!(
-                        model::arch::qwen35moe::mtp::mtp_in_file(&ts, &inputs.spec),
-                        Ok(Some(_))
-                    )
+                    && model::arch::qwen35moe::mtp::has_in_file(&ts, &inputs.spec)
                 {
                     file = target.clone();
                     unfit = unfit_draft(&target, &file);

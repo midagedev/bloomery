@@ -1434,6 +1434,34 @@ pub fn kgemv_tokens_on(
     kgemv_on(gpu, stream, &k.kgemv, (ty, w, name), act, fault, y)
 }
 
+/// [`kgemv`] into row-major rows, `y[r · m + c]` (the layout a head's argmax reads), whatever the
+/// type's [`kgemv_order`]: a token-major gemv of more than one column writes `stage` (`rows ·
+/// act.m()` values) and copies it row-major; any other writes `y` itself. The values are
+/// [`kgemv_tokens_on`]'s.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card, the kernels, the site, the activation, the sink, the staging and the output (rust-quality R8)"
+)]
+pub fn kgemv_rows(
+    gpu: &Gpu,
+    k: &ByNameKernels,
+    (ty, w, name): (SiteTy, &Weights, &str),
+    act: &Q8Act,
+    fault: FaultSink,
+    stage: &mut DeviceBuffer<f32>,
+    y: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
+    let m = act.m();
+    if m > 1 && kgemv_order(ty) == Some(Order::TokenMajor) {
+        let rows = w.resident("site::kgemv_rows", name)?.rows();
+        kgemv(gpu, &k.kgemv, (ty, w, name), act, fault, stage)?;
+        // `y[r · m + c] = stage[c · rows + r]`: the copy of an `m`-row, `rows`-column matrix with the
+        // two counts as `token_major`'s `rows` and `m`.
+        return k.tm.enqueue(gpu.stream(), stage, m, rows, y);
+    }
+    kgemv(gpu, &k.kgemv, (ty, w, name), act, fault, y)
+}
+
 /// Where a [`ByName`] projection's output goes: column `c`, row `r` to
 /// `y[c · stride + at + r]`. A whole weight into its own buffer is
 /// `stride = rows, at = 0` ([`Out::whole`]); a part of a stack the consumer
@@ -3475,7 +3503,7 @@ mod tests {
     use crate::gemm::{Gemm32Kernels, GemmKernels, GemmWeight, MmaForm};
     use crate::kquant::Act;
     use gguf::Split;
-    use gguf::quant::GgmlType;
+    use gguf::quant::{GgmlType, dequant_row};
     use gguf::write::{Layout, TensorDecl};
     use model::placement::kernels;
 
@@ -3931,10 +3959,15 @@ mod tests {
     /// [`super::kgemv_tokens_on`] over several columns is each column's own launch ([`super::kgemv`]
     /// at one column), bit for bit and token-major, for every K-quant a dense site runs: a pass of
     /// several rows takes a site in one launch and stays the steps it stands for. Q5_K runs as a
-    /// device of either kind picks its one-column form. Rows past the columns stay as they were.
+    /// device of either kind picks its one-column form. Rows past the columns stay as they were. A
+    /// column's rows are the host's f64 dots of the dequantized rows with its values, within the rounding of
+    /// its q8_1 form, and [`kgemv_rows`](super::kgemv_rows) writes the same bits row-major from a form of
+    /// eight columns narrowed to the launch's (the draft head's launch).
     ///
     /// Mutants: the token-major copy left out (Q3_K, Q4_K and Q6_K rows land across the columns); a
-    /// column's partial taken for another's in `walk::store_token_major` (Q5_K read once).
+    /// column's partial taken for another's in `walk::store_token_major` (Q5_K read once); the copy's two
+    /// counts exchanged in `kgemv_rows` (Q5_K: "into rows: column 0 is not its own launch"); the form left
+    /// at its eight columns ("into rows: past").
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_a_k_quant_site_over_several_columns_is_each_columns_launch() {
@@ -4029,6 +4062,60 @@ mod tests {
                     alone[0] != alone[1],
                     "{ty} {n_sb}: two columns of one value"
                 );
+                let mut row = vec![0.0f32; k];
+                for r in 0..ROWS {
+                    let at = r * n_sb * sb;
+                    dequant_row(ty, &bytes[at..at + n_sb * sb], &mut row).expect("a row");
+                    for (c, got) in alone.iter().enumerate() {
+                        let terms = row
+                            .iter()
+                            .zip(&x[c * k..])
+                            .map(|(&w, &x)| f64::from(w) * f64::from(x));
+                        let want: f64 = terms.clone().sum();
+                        let scale = terms.map(|t| t * t).sum::<f64>().sqrt();
+                        let got = f64::from(f32::from_bits(got[r]));
+                        assert!(
+                            (got - want).abs() <= 0.03 * scale + 1e-6,
+                            "{ty} {n_sb}, column {c}, row {r}: {got}, the host's {want} ({scale})"
+                        );
+                    }
+                }
+                let held = cuda_core::DeviceBuffer::from_host(stream, &x).expect("x");
+                let mut act = crate::Q8Act::with_k(stream, COLS, k).expect("the form");
+                assert!(act.take_cols(COLS + 1).is_err() && act.take_cols(0).is_err());
+                for (form, kernels) in &forms {
+                    for m in 1..=COLS {
+                        act.take_cols(m).expect("a narrower form");
+                        gpu.enqueue_quantize_q8_1(&held, &mut act)
+                            .expect("quantize");
+                        let rows = vec![SENT; (COLS + 1) * ROWS];
+                        let mut stage =
+                            cuda_core::DeviceBuffer::from_host(stream, &rows).expect("the stage");
+                        let mut y = cuda_core::DeviceBuffer::from_host(stream, &rows).expect("y");
+                        super::kgemv_rows(
+                            &gpu,
+                            kernels,
+                            (site, &w, &name),
+                            &act,
+                            gpu.unlabelled_sink(),
+                            &mut stage,
+                            &mut y,
+                        )
+                        .expect("the launch");
+                        let y = y.to_host_vec(stream).expect("rows");
+                        assert!(
+                            y[m * ROWS..].iter().all(|&v| v == SENT),
+                            "{ty}, {n_sb} super-blocks, {m} columns, {form}, into rows: past"
+                        );
+                        for (c, want) in alone.iter().take(m).enumerate() {
+                            assert!(
+                                (0..ROWS).all(|r| y[r * m + c].to_bits() == want[r]),
+                                "{ty}, {n_sb} super-blocks, {m} columns, {form}, into rows: column \
+                                 {c} is not its own launch"
+                            );
+                        }
+                    }
+                }
                 for (form, kernels) in &forms {
                     for m in 1..=COLS {
                         let got = run(kernels, &x[..m * k], m);

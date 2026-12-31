@@ -375,8 +375,9 @@ pub enum PlaceError {
     /// absent, or in another format than the one the draft's program reads.
     #[error(
         "the target's {name} is {}; the MTP draft reads the target's token_embd as Q8_0 or BF16 \
-         and its output as Q8_0, Q6_K or BF16",
-        ty.map_or("absent".to_string(), |t| t.to_string())
+         and its output as {}",
+        ty.map_or("absent".to_string(), |t| t.to_string()),
+        mtp::output_types()
     )]
     DraftBorrow { name: String, ty: Option<GgmlType> },
 }
@@ -663,7 +664,7 @@ impl PlanInputs {
     /// The target's matrices an MTP draft file borrows, `token_embd` and
     /// `output`, each in a format the draft's program reads: `token_embd`
     /// Q8_0 or BF16 (the embedding rows read either), `output` one of
-    /// [`mtp::head_kind`]'s forms (Q8_0, Q6_K or BF16, one owner with it in
+    /// [`mtp::head_kind`]'s forms (the kernel table's head types, one owner with it in
     /// [`mtp::output_form`]); else the first that is absent or another
     /// format, by name ([`PlaceError::DraftBorrow`]). [`MtpInputs::read`]
     /// refuses a draft by it; the Qwen3.8 seat's unset `BLOOMERY_DRAFT`
@@ -2067,9 +2068,12 @@ const MTP_FLASH_SEGMENTS: u64 = 80;
 /// columns: `MTP_ROWS` restated, the model crate not reading the gpu crate's.
 const MTP_HEAD_ROWS: u64 = 8;
 
-/// Card bytes a Q6_K borrowed head's walk adds to the program's arena beside
-/// [`mtp_arena_bytes`]: the head's input rows quantized to q8_1, 0 for a
-/// Q8_0 or BF16 head whose projection reads the f32 rows. [derived: `Q8Act::with_k`
+/// Card bytes the borrowed head's walk adds to the program's arena beside
+/// [`mtp_arena_bytes`]: 0 for a Q8_0 or BF16 head, whose projection reads the
+/// f32 rows; for any other the head's input rows quantized to q8_1; and for one
+/// of a [`BorrowedHead::Site`](mtp::BorrowedHead::Site) type the dense matmul's
+/// one-expert ids, a u32 a column, and the column-major logits it writes past one
+/// row, `MTP_HEAD_ROWS · vocab` f32. [derived: `Q8Act::with_k`
 /// at `MTP_HEAD_ROWS` columns of `hidden` values — per column, at n_sb =
 /// hidden/256 super-blocks, q3 `64 · ⌈n_sb/2⌉` u64, q4 `256 · ⌈n_sb/4⌉`
 /// u32, q6 `128 · ⌈n_sb/2⌉` u32, s8 `8 · n_sb` i32 and d8 `2 · n_sb` f32,
@@ -2078,10 +2082,12 @@ const MTP_HEAD_ROWS: u64 = 8;
 ///
 /// [`MtpArena::new`]: bloomery_gpu::arch::qwen3moe::Mtp38
 #[must_use]
-pub fn mtp_head_act_bytes(head: mtp::BorrowedHead, hidden: u64) -> u64 {
+pub fn mtp_head_bytes(head: mtp::BorrowedHead, hidden: u64, vocab: u64) -> u64 {
+    let act = || crate::placement::kernels::q8_act_bytes(MTP_HEAD_ROWS, hidden);
     match head {
         mtp::BorrowedHead::Q8_0 | mtp::BorrowedHead::Bf16 => 0,
-        mtp::BorrowedHead::Q6K => crate::placement::kernels::q8_act_bytes(MTP_HEAD_ROWS, hidden),
+        mtp::BorrowedHead::Q6K => act(),
+        mtp::BorrowedHead::Site(_) => act() + 4 * MTP_HEAD_ROWS * (1 + vocab),
     }
 }
 
@@ -3556,9 +3562,9 @@ pub struct MtpInputs {
     /// so the plan with a row list is the plan with the full head.
     pub map_bytes: u64,
     /// The borrowed `output`'s form as [`MtpInputs::read`] read it from the
-    /// target ([`mtp::head_kind`]): a Q6_K head's walk quantizes its input
+    /// target ([`mtp::head_kind`]): a K-quant head's walk quantizes its input
     /// rows, which the plan counts beside the arena
-    /// ([`mtp_head_act_bytes`]). [`MtpInputs::from_parts`] reads no target,
+    /// ([`mtp_head_bytes`]). [`MtpInputs::from_parts`] reads no target,
     /// so it records the Q8_0 form.
     pub borrowed_head: mtp::BorrowedHead,
     /// The store walk's rows when the inputs name them
@@ -3579,14 +3585,18 @@ impl MtpInputs {
 
     /// Card bytes the draft's program arena holds at `rows`:
     /// [`mtp_arena_bytes`] at the draft's vocabulary and its borrowed head's
-    /// activation ([`mtp_head_act_bytes`]). The one owner of the arena term:
+    /// buffers ([`mtp_head_bytes`]). The one owner of the arena term:
     /// the reserve the target's expert rule spreads within
     /// ([`MtpInputs::draft_plan_at`]), the drafted plan's card bound and its
     /// [`MtpPlan::arena_bytes`] all take it from here.
     #[must_use]
     pub fn arena_bytes_at(&self, rows: StoreRows) -> u64 {
         mtp_arena_bytes_of(&self.draft, rows.rows())
-            + mtp_head_act_bytes(self.borrowed_head, u64::from(self.draft.hidden))
+            + mtp_head_bytes(
+                self.borrowed_head,
+                u64::from(self.draft.hidden),
+                u64::from(self.draft.vocab),
+            )
     }
 
     /// The draft's plan at `ctx_max` positions on its own card
@@ -3731,6 +3741,10 @@ impl MtpInputs {
                 nbytes: t.nbytes,
             })
             .collect();
+        let head = mtp::head_kind(target, inputs.spec.hidden, inputs.spec.vocab)?;
+        if let (HeadSet::List { .. }, mtp::BorrowedHead::Site(ty)) = (&rows, head) {
+            return Err(super::head_list::no_row_list(ty).into());
+        }
         Ok(MtpInputs::from_parts(
             MtpDraft {
                 head_rows: rows,
@@ -3738,11 +3752,7 @@ impl MtpInputs {
             },
             &file,
         )?
-        .with_head(mtp::head_kind(
-            target,
-            inputs.spec.hidden,
-            inputs.spec.vocab,
-        )?)
+        .with_head(head)
         .with_kv_pair(inputs.kv.kv_pair()))
     }
 
@@ -8127,15 +8137,21 @@ mod tests {
         }
 
         /// The target's `token_embd` and `output`, which an MTP draft file
-        /// borrows, pass as Q8_0 or BF16, and `output` besides as the Q6_K
-        /// form its gemv also reads (the UD-Q3_K_XL file's `output`); the
-        /// first absent or of another format is named.
+        /// borrows, pass as the kernel table's embedding and head types read them,
+        /// `output` as Q6_K (the UD-Q3_K_XL file's) and Q5_K (ISTA-DASLab's
+        /// Qwen4-35B-A3B-GSQ-RCO-IQ2_S and -Q3_K_XXS) among them; the first absent
+        /// or of another format is named.
         // PIN(2026-10-06): `output` widened to `mtp::head_kind`'s set (Q8_0
         // or Q6_K, one owner `mtp::output_form`) so the UD-Q3_K_XL target
         // lends its Q6_K head to the draft; `token_embd` stays Q8_0 alone —
         // the old test refused a Q6_K `output` by name.
         // PIN(2026-10-20): `token_embd` and `output` also pass as BF16, the
         // words the bf16 embedding rows and head gemvs read.
+        // PIN(2026-12-31): `output` passes as every type `kernels::head` reads.
+        // derivation: the draft's walk runs a head of a type with no launch of its
+        // own through `site::kgemv`, the dense matmul the target's own head of that
+        // type is (`BorrowedHead::Site`), so the refused example is F16, which the
+        // head table has no entry for, where it was Q4_K, which it has.
         #[test]
         fn mtp_borrows_name_a_matrix_the_head_does_not_read() {
             let matrix = |name: &str, ty: GgmlType| ModelTensor {
@@ -8158,7 +8174,14 @@ mod tests {
                 );
                 i.mtp_borrows()
             };
-            for out in [GgmlType::Q8_0, GgmlType::Q6_K, GgmlType::BF16] {
+            for out in [
+                GgmlType::Q8_0,
+                GgmlType::Q6_K,
+                GgmlType::BF16,
+                GgmlType::Q5_K,
+                GgmlType::Q4_K,
+                GgmlType::NVFP4,
+            ] {
                 for embd in [GgmlType::Q8_0, GgmlType::BF16, GgmlType::IQ4_NL] {
                     assert!(with(Some(embd), Some(out)).is_ok(), "{embd} {out}");
                 }
@@ -8168,9 +8191,9 @@ mod tests {
             for (embd, out, name, ty) in [
                 (
                     Some(GgmlType::Q8_0),
-                    Some(GgmlType::Q4_K),
+                    Some(GgmlType::F16),
                     "output.weight",
-                    Some(GgmlType::Q4_K),
+                    Some(GgmlType::F16),
                 ),
                 (
                     Some(GgmlType::F32),
@@ -8187,13 +8210,21 @@ mod tests {
                     other => panic!("{embd:?} {out:?}: {other:?}"),
                 }
             }
-            match with(Some(GgmlType::Q8_0), Some(GgmlType::Q4_K)) {
-                Err(e) => assert_eq!(
-                    e.to_string(),
-                    "the target's output.weight is q4_K; the MTP draft reads the target's \
-                     token_embd as Q8_0 or BF16 and its output as Q8_0, Q6_K or BF16"
-                ),
-                Ok(()) => panic!("a Q4_K output passed"),
+            // The refusal's list is the table's, not a copy of it.
+            match with(Some(GgmlType::Q8_0), Some(GgmlType::F16)) {
+                Err(e) => {
+                    let e = e.to_string();
+                    let (what, types) = e.split_once(" and its output as ").expect("the list");
+                    assert_eq!(
+                        what,
+                        "the target's output.weight is f16; the MTP draft reads the target's \
+                         token_embd as Q8_0 or BF16"
+                    );
+                    for ty in ["q8_0", "q4_K", "q5_K", "q6_K", "bf16", "nvfp4"] {
+                        assert!(types.split([',', ' ']).any(|w| w == ty), "{ty}: {types}");
+                    }
+                }
+                Ok(()) => panic!("an F16 output passed"),
             }
         }
 

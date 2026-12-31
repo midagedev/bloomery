@@ -90,6 +90,20 @@ Qwen3.8-Flash-Next's Unsloth Dynamic V3.1 low-bit files (`UD-IQ2_XS` and the oth
 Sage-A1.5's `Q4_K_M` plans the same weight bytes as Qwen3.6-35B's too (21,311,258,624 B, `--plan` on both files). It passes the `qwen3` serve gate, and it answers with thinking on and off, calls tools on `/v1/chat/completions` and reads an image through its `mmproj`. `BLOOMERY_DRAFT=mtp` drafts its next-token layer on a whole-card load of one sequence; a media load, a placed load and `--parallel` above 1 refuse it by name.
 `nvidia/Qwen3.8-27B-NVFP4` opens as a checkpoint folder: NVFP4 feed-forward blocks and head, FP8 attention and gated-delta projections. On a GPU with FP8 units (RTX 50 series, DGX Spark) the projections keep their FP8 values and a prompt's products run on those units; any other GPU reads them as Q8_0, quantized at load. On one RTX 5090 (driver 615.71.09, 600 W, `--ctx-size 40000`) the FP8 projections against the same folder's read as Q8_0: a prompt of 3,914 tokens in 531 ms against 689 ms, one of 16,088 in 2.40 s against 3.05 s, decode at 74.0 against 73.2 tok/s, and 25,632 MiB of card memory against 25,880 MiB. Its next-token layer (`mtp.*`) is not read.
 
+**ISTA-DASLab's GSQ-RCO builds** of three more models open from the published files, by `-m`, with nothing converted. What
+follows is read from the files' headers; none of them has been run on a card yet.
+
+- **Qwen4-35B-A3B** (`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`). A build is file 1 of 2, and every build shares file 2, the
+  n-gram table in the repository's `ngram/` folder (BF16, 40.96 GB, or Q8_0, 21.76 GB). Link the table beside the build
+  as `<build>-00002-of-00002.gguf`, as the repository's page does for llama.cpp. The MTP layer in the file drafts by
+  default. `IQ2_S` and `Q3_K_XXS` carry a Q5_K `output`: their draft scores the whole vocabulary, as
+  [`serving.md`](serving.md#4-speculative-decoding) says.
+- **Hy4.1-Flash** (`ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF`). The n-gram table is a file of its own,
+  `Hy4.1-flash-Engram-BF16.gguf`: download it beside the build, or name it with `--ple`
+  ([`serving.md`](serving.md#1-start-a-server)).
+- **Inkling 2 Mini** (`ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF`). The files have the form llama.cpp's main branch writes
+  (`inkling2_loop`), where unsloth's have an earlier one (`inkling2`). Both are the same model on the same seat.
+
 **The NVMe expert tier** (Qwen3.8, GLM-5.3, V4.1, MiniMax-M3, Muse Spark, Solar-Open2, Flint, GLM-5.4, Ling-3.3-flash, Amazon Ergo and the Nemotron-H MoE models): when the host RAM cannot hold the experts the plan leaves on the
 host, the plan pages the overflow through a RAM arena filled from the model file on NVMe (Amazon Ergo's mixed file on our workstation has no arena and pages its id tail through the file mapping). The tokens equal the
 all-RAM load's where the host computes the arena's experts; where GLM-5.3's card computes them at decode, they can

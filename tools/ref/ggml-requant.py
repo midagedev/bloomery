@@ -20,7 +20,7 @@ A SOURCE not named as a shard is one whole file, and is written as OUT_STEM.gguf
 
 FTYPE is read by nothing here: every tensor of the source needs a rule, and a tensor without one is refused, as is an
 argument this does not know. A tensor whose rule names its own type is copied bit for bit. Sources are the K-quants,
-Q8_0 and F32. `fixture variant-check` holds the written set to its source either way.
+Q8_0 and F32; an NVFP4 tensor is copied alone. `fixture variant-check` holds the written set to its source either way.
 """
 
 import ctypes
@@ -29,6 +29,7 @@ import re
 import struct
 import sys
 import tempfile
+import types
 from concurrent.futures import ThreadPoolExecutor
 
 SCALAR = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
@@ -37,12 +38,14 @@ TYPES = {"f32": (0, 1, 4), "f16": (1, 1, 2), "q8_0": (8, 32, 34), "q2_k": (10, 2
          "q4_k": (12, 256, 144), "q5_k": (13, 256, 176), "q6_k": (14, 256, 210), "iq2_xxs": (16, 256, 66),
          "iq2_xs": (17, 256, 74), "iq3_xxs": (18, 256, 98), "iq1_s": (19, 256, 50), "iq4_nl": (20, 32, 18),
          "iq3_s": (21, 256, 110), "iq2_s": (22, 256, 82), "iq4_xs": (23, 256, 136), "iq1_m": (29, 256, 56),
-         "bf16": (30, 1, 2), "q1_0": (41, 128, 18), "q2_0": (42, 64, 18), "f8e4m3": (43, 1, 1)}
+         "bf16": (30, 1, 2), "nvfp4": (40, 64, 36), "q1_0": (41, 128, 18), "q2_0": (42, 64, 18), "f8e4m3": (43, 1, 1)}
 BY_ID = {v[0]: k for k, v in TYPES.items()}
 # The values a thread takes at a time.
 JOB_VALUES = 1 << 22
 WIDEN = {"q2_k": "dequantize_row_q2_K", "q3_k": "dequantize_row_q3_K", "q4_k": "dequantize_row_q4_K",
          "q5_k": "dequantize_row_q5_K", "q6_k": "dequantize_row_q6_K", "q8_0": "dequantize_row_q8_0"}
+# A type whose rows are one factor short of their values (a scale tensor beside them): copied, never made or widened.
+COPIED = {"nvfp4"}
 
 
 def die(text, rc=65):
@@ -234,6 +237,8 @@ def plan(headers, rules):
             to = rules[name]
             if to != frm and frm != "f32" and frm not in WIDEN:
                 raise ValueError(f"{name}: a {frm} source is not one this widens")
+            if to != frm and to in COPIED:
+                raise ValueError(f"{name}: {to} is copied where the source has it, never made")
             size(to, dims)
     if seen != set(rules):
         raise ValueError(f"rules for tensors the source lacks: {sorted(set(rules) - seen)[:3]}")
@@ -341,8 +346,10 @@ def self_test():
         assert shards(src) == [(src, "-00001-of-00001.gguf")]
         assert row_jobs(2, 5, JOB_VALUES // 2) == [(0, 0, 2), (0, 2, 2), (0, 4, 1), (1, 0, 2), (1, 2, 2), (1, 4, 1)]
         assert row_jobs(1, 2, 2 * JOB_VALUES) == [(0, 0, 1), (0, 1, 1)]
+        wide = types.SimpleNamespace(tensors=[("a", [64], "f32", 0)])
+        plan([wide], {"a": "f32"})
         for bad in (lambda: shards("d/a-00002-of-00002.gguf"), lambda: shards("d/a"), lambda: plan([h], {"a": "f32"}), lambda: plan([h], {**rules, "c": "f32"}),
-                    lambda: plan([h], {**rules, "b": "iq1_s"}), lambda: with_override(h.keys, "v=int:3")):
+                    lambda: plan([h], {**rules, "b": "iq1_s"}), lambda: plan([wide], {"a": "nvfp4"}), lambda: with_override(h.keys, "v=int:3")):
             try:
                 bad()
             except ValueError:

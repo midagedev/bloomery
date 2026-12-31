@@ -2051,7 +2051,7 @@ mod gate {
     }
 
     /// Every type the GEMM reads, by its word in a case's or an arm's name.
-    const GEMM_TYPES: [(GemmWeight, &str); 13] = [
+    const GEMM_TYPES: [(GemmWeight, &str); 14] = [
         (GemmWeight::Q2K, "q2k"),
         (GemmWeight::Q3K, "q3k"),
         (GemmWeight::Q4K, "q4k"),
@@ -2059,6 +2059,7 @@ mod gate {
         (GemmWeight::Q6K, "q6k"),
         (GemmWeight::Iq1S, "iq1s"),
         (GemmWeight::Iq1M, "iq1m"),
+        (GemmWeight::Q1_0, "q1_0"),
         (GemmWeight::Iq2Xxs, "iq2xxs"),
         (GemmWeight::Iq2Xs, "iq2xs"),
         (GemmWeight::Iq2S, "iq2s"),

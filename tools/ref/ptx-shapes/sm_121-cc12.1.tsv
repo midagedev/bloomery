@@ -1064,6 +1064,7 @@ generate_ds41 gemm_iq3s_wide 0 0
 generate_ds41 gemm_iq3xxs_wide 0 0
 generate_ds41 gemm_iq4xs_wide 0 0
 generate_ds41 gemm_iq4xs_wide_bf16 0 0
+generate_ds41 gemm_q1_0_wide 0 0
 generate_ds41 gemm_q2k_wide 0 0
 generate_ds41 gemm_q3k_wide 0 0
 generate_ds41 gemm_q3k_wide_bf16 0 0

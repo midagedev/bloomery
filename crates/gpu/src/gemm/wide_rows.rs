@@ -18,19 +18,20 @@
 //! - Q2_K stages `A = sc·q`, at most 45, and its eight minima as the factors, whose sums `Σ m·a` the
 //!   tensor cores take over the byte `m` repeated.
 //! - Q4_K and Q5_K stage their codes, with four scales and four minima as the factors.
+//! - Q1_0 stages its `±1`, with no factor; the float is the half's own `d`.
 //! - Every other type stages its codes, with a factor per 32 values or per 16.
 
 use super::grouped::{
     IQ1M_SB_BYTES, IQ1S_SB_BYTES, IQ2S_SB_BYTES, IQ2XS_SB_BYTES, IQ2XXS_SB_BYTES, IQ3S_QH, IQ3S_QS,
-    IQ3S_SB_BYTES, IQ3S_SCALES, IQ3S_SIGNS, IQ3XXS_SB_BYTES, IQ4XS_SB_WORDS, Q2K_SB_BYTES, Q3K_D,
-    Q3K_QS, Q3K_SB_BYTES, Q3K_SCALES, Q4K_SB_BYTES, Q5K_SB_BYTES, Q6K_D, Q6K_QH, Q6K_SB_BYTES,
-    Q6K_SCALES, iq4xs_scale, q2k_scaled, q3k_code, q5k_code,
+    IQ3S_SB_BYTES, IQ3S_SCALES, IQ3S_SIGNS, IQ3XXS_SB_BYTES, IQ4XS_SB_WORDS, Q1_0_SB_BYTES,
+    Q2K_SB_BYTES, Q3K_D, Q3K_QS, Q3K_SB_BYTES, Q3K_SCALES, Q4K_SB_BYTES, Q5K_SB_BYTES, Q6K_D,
+    Q6K_QH, Q6K_SB_BYTES, Q6K_SCALES, iq4xs_scale, q2k_scaled, q3k_code, q5k_code,
 };
 use crate::cores::{q4k_scale_min, q6k_dequant};
 use crate::flash::half_bits_to_f32;
 use crate::iq::{
     iq1_sel, iq1m_scale_bits, iq2_group, iq2s_group, iq2xxs_grid_half, iq3_group, iq3s_group,
-    iq4_word, sign_mask4, signed4, signs_of,
+    iq4_word, sign_mask4, signed4, signs_of, unit_signs4,
 };
 use crate::kquant::q8_0::q8_0_code;
 use cuda_device::prmt::prmt;
@@ -762,6 +763,50 @@ impl WideRow for Iq1M {
     }
 }
 
+pub(super) struct Q1_0;
+
+impl WideRow for Q1_0 {
+    const BB: usize = Q1_0_SB_BYTES;
+    const SUM: Sum = Sum::Plain;
+    const MIN: Min = Min::None;
+    const RUN: bool = true;
+
+    #[inline(always)]
+    fn load(w: &[u32], x: u32, hh: u32, u: u32) -> [u32; 8] {
+        // A half is a block of its own: `d`, then a bit a value.
+        let (d, q) = (x + 18 * hh, x + 18 * hh + 2 + 2 * u);
+        // SAFETY: bytes below 36 of a word-aligned super-block, each halfword in one word, inside `w` by the
+        // trait's contract.
+        let (d, q) = unsafe { (half(word(w, d), d), half(word(w, q), q)) };
+        [d, q, 0, 0, 0, 0, 0, 0]
+    }
+
+    #[inline(always)]
+    fn codes(r: &[u32; 8], _: u32, _: u32, _: u32) -> [u32; 4] {
+        [
+            unit_signs4(r[1]),
+            unit_signs4(r[1] >> 4),
+            unit_signs4(r[1] >> 8),
+            unit_signs4(r[1] >> 12),
+        ]
+    }
+
+    #[inline(always)]
+    fn at(u: usize, i: usize) -> usize {
+        at_run(u, i)
+    }
+
+    #[inline(always)]
+    fn factor(_: &[u32; 8], _: u32, _: u32, _: u32) -> u32 {
+        0
+    }
+
+    #[inline(always)]
+    fn scales(r: &[u32; 8], _: u32) -> [f32; 2] {
+        [float(r[0]), 0.0]
+    }
+}
+
 pub(super) struct Iq3Xxs;
 
 impl WideRow for Iq3Xxs {
@@ -1034,6 +1079,7 @@ mod tests {
         check::<Iq2S>(GgmlType::IQ2_S, &[0]);
         check::<Iq3Xxs>(GgmlType::IQ3_XXS, &[0]);
         check::<Iq3S>(GgmlType::IQ3_S, &[0]);
+        check::<Q1_0>(GgmlType::Q1_0, &[0, 18]);
     }
 
     #[test]

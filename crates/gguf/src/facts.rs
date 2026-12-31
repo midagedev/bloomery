@@ -64,17 +64,27 @@ impl Fact {
     }
 }
 
-/// One hash constant: a KV array under any of its spellings, or its tensor.
+/// One hash constant: a KV array under any of its spellings, or the tensor a
+/// publisher stores it as.
 #[derive(Clone, Copy, Debug)]
 pub struct HashFact {
     pub(crate) kv: Fact,
-    tensor: &'static str,
+    tensor: Option<&'static str>,
 }
 
 impl HashFact {
     #[must_use]
     pub const fn new(kv: Fact, tensor: &'static str) -> HashFact {
-        HashFact { kv, tensor }
+        HashFact {
+            kv,
+            tensor: Some(tensor),
+        }
+    }
+
+    /// A constant no publisher of the architecture stores as a tensor.
+    #[must_use]
+    pub const fn of_key(kv: Fact) -> HashFact {
+        HashFact { kv, tensor: None }
     }
 
     /// The canonical key of the array spelling, after `<arch>.`.
@@ -83,10 +93,10 @@ impl HashFact {
         self.kv.name
     }
 
-    /// The name of the tensor spelling.
+    /// The name of the tensor spelling, else the canonical key's.
     #[must_use]
-    pub const fn tensor_name(&self) -> &'static str {
-        self.tensor
+    pub fn tensor_name(&self) -> &'static str {
+        self.tensor.unwrap_or(self.kv.name)
     }
 }
 
@@ -428,7 +438,10 @@ pub fn hash_constant(
     sites: usize,
 ) -> Result<HashConstant, FactError> {
     let kv = resolve(&inv.meta, arch, &fact.kv, sites)?;
-    let tensor = int_tensor(inv, fact.tensor)?;
+    let tensor = match fact.tensor {
+        Some(name) => int_tensor(inv, name)?,
+        None => None,
+    };
     match (kv, tensor) {
         (Some((_, Norm::Counts(values))), None) => Ok(HashConstant { values, dims: None }),
         (None, Some(t)) => Ok(HashConstant {
@@ -440,7 +453,7 @@ pub fn hash_constant(
                 return Err(FactError::Conflict {
                     first: key,
                     first_value: Norm::Counts(values).to_string(),
-                    second: fact.tensor.to_string(),
+                    second: fact.tensor_name().to_string(),
                     second_value: Norm::Counts(t.values).to_string(),
                 });
             }
@@ -451,7 +464,7 @@ pub fn hash_constant(
         }
         (None, None) => Err(FactError::Absent {
             key: full_key(arch, fact.kv.name),
-            others: vec![fact.tensor.to_string()],
+            others: fact.tensor.iter().map(ToString::to_string).collect(),
         }),
         (Some(_), _) => unreachable!("a Counts fact resolves to Counts"),
     }

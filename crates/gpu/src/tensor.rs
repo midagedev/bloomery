@@ -1295,6 +1295,21 @@ impl Q8Act {
         self.m
     }
 
+    /// Read as a form of its first `m` columns, 1 to the count it was made with: what the launches
+    /// that take their columns from [`Q8Act::m`] run. The planes hold column after column, so those
+    /// columns are a form of `m` columns'.
+    pub(crate) fn take_cols(&mut self, m: usize) -> Result<(), GpuError> {
+        let made = self.d8.len() / (2 * self.n_sb());
+        if !(1..=made).contains(&m) {
+            return Err(GpuError::shape(
+                "Q8Act::take_cols",
+                format!("{m} columns of a form made with {made}"),
+            ));
+        }
+        self.m = m;
+        Ok(())
+    }
+
     pub(crate) fn k(&self) -> usize {
         self.k
     }

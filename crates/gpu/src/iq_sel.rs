@@ -879,23 +879,29 @@ impl RawSb for Q1_0 {
     const BB: usize = 2 * Q1_0_BLOCK_BYTES;
     type Fac = ();
     type Tab = ();
+    type Raw = [u32; 3];
 
     #[inline(always)]
-    fn sub(w: &[u32], x: usize, ib: usize, _: ()) -> ([u32; 8], (), f32) {
-        let half = ib >> 2;
-        let wb = (x >> 2) + 4 * half;
+    fn load(w: &[u32], x: usize, ib: usize) -> Self::Raw {
+        let wb = (x >> 2) + 4 * (ib >> 2);
         let c = wb + (ib & 3);
         // SAFETY: the super-block is words x/4 .. x/4 + 9, inside the stream by
         // this fn's contract (36-byte super-blocks keep x word-aligned): block
-        // `half` lies in the five words from wb, its d half `half` of the first
+        // `ib >> 2` lies in the five words from wb, its d in one half of the first
         // and the sub-block's four code bytes across c and c + 1.
-        let (dw, lo, hi) = unsafe {
-            (
+        unsafe {
+            [
                 *w.get_unchecked(wb),
                 *w.get_unchecked(c),
                 *w.get_unchecked(c + 1),
-            )
-        };
+            ]
+        }
+    }
+
+    #[inline(always)]
+    fn decode(raw: Self::Raw, _: usize, ib: usize, _: ()) -> ([u32; 8], (), f32) {
+        let [dw, lo, hi] = raw;
+        let half = ib >> 2;
         let c = q8_0_code(lo, hi, 16 + 16 * half as u32);
         (
             [

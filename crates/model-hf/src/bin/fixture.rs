@@ -17,6 +17,7 @@
 //!     fixture reach [--root DIR] [--table FILE]
 //!     fixture reach-check [--root DIR] [--table FILE]
 //!     fixture other-form <glm_loop GGUF> <out> [--shard-bytes B] [--header FILE]
+//!     fixture other-form <looped inkling2 GGUF> <out>
 //!     fixture next-token <glm_loop GGUF> <out> [--header FILE]
 //!     fixture registry
 //!
@@ -78,7 +79,8 @@
 //! folder that holds only the shards of the tensors the spec keeps (`cut::Shards::Kept`). `other-form` writes the trunk of a `glm_loop`
 //! file in the family's other form (`glm_loop::fixture::write_form`), this workspace's or the one
 //! llama.cpp's converter gives the same model; with `--shard-bytes` as a split, `<out>` standing before
-//! each shard's suffix. `next-token` writes that file's next-token layer alone, in the source's form.
+//! each shard's suffix. Of a looped `inkling2` file it writes the whole model as llama.cpp master's converter
+//! spells it (`inkling2::fixture::write_master`). `next-token` writes that file's next-token layer alone, in the source's form.
 //! `--header` names a file of lines `key<TAB>str|u32|f32<TAB>value`, a key both state in place of the
 //! source's, or `key<TAB>drop`, one they leave out. A file is renamed to its name when it is whole, and
 //! one that is there already is kept when its header is the one asked for and refused when it is not,
@@ -118,6 +120,7 @@ const USAGE: &str = "usage: fixture plan <real first shard> [--draft <real draft
        fixture variant-budget <variant first shard>
        fixture rebudget <fixture first shard> [--card-budget B]
        fixture other-form <glm_loop GGUF> <out> [--shard-bytes B] [--header FILE]
+       fixture other-form <looped inkling2 GGUF> <out>
        fixture next-token <glm_loop GGUF> <out> [--header FILE]
        fixture reach [--root DIR] [--table FILE]
        fixture reach-check [--root DIR] [--table FILE]
@@ -214,7 +217,7 @@ fn run(args: &[String]) -> Res<()> {
         ("variant-check", [variant]) => variant_check(variant, &a),
         ("variant-budget", [variant]) => variant_budget(variant),
         ("rebudget", [first]) => rebudget(first, a.card_budget),
-        ("other-form", [from, out]) => glm_form(from, out, false, &a),
+        ("other-form", [from, out]) => other_form(from, out, &a),
         ("next-token", [from, out]) => glm_form(from, out, true, &a),
         ("reach", []) => reach(&a, false),
         ("reach-check", []) => reach(&a, true),
@@ -224,6 +227,20 @@ fn run(args: &[String]) -> Res<()> {
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// The model of the GGUF `from` written to `out` as the other of its family's two forms spells it.
+fn other_form(from: &str, out: &str, a: &Args) -> Res<()> {
+    let split = Split::open(from)?;
+    if split.architecture() != Some(model::arch::Arch::Inkling2.name()) {
+        return glm_form(from, out, false, a);
+    }
+    if a.shard_bytes.is_some() || a.header.is_some() {
+        return Err("an inkling2 file's other form takes no --shard-bytes and no --header".into());
+    }
+    let kept = model::arch::inkling2::fixture::write_master(&split, Path::new(out))?;
+    println!("{} {out}", if kept { "kept" } else { "wrote" });
+    Ok(())
 }
 
 /// The trunk of the `glm_loop` GGUF `from` written to `out` in the family's other form, or its
@@ -237,7 +254,9 @@ fn glm_form(from: &str, out: &str, next_token: bool, a: &Args) -> Res<()> {
         Some(_) if next_token => Keep::NextToken,
         Some(Dialect::Bloomery) => Keep::Trunk(Dialect::LlamaCpp),
         Some(Dialect::LlamaCpp) => Keep::Trunk(Dialect::Bloomery),
-        None => return Err(format!("a glm_loop file is asked for, not {word:?}").into()),
+        None => {
+            return Err(format!("a glm_loop or inkling2 file is asked for, not {word:?}").into());
+        }
     };
     let header = match &a.header {
         Some(path) => header_edits(&std::fs::read_to_string(path)?)?,

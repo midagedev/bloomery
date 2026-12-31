@@ -100,6 +100,7 @@ pub use variant::{
 pub use verify::{
     Sample, VerifyStats, check_tensor, check_units, rms_within, sample_chunks, verify,
 };
+pub(crate) use write::write_whole;
 pub use write::{GenerateStats, TensorStat, generate};
 
 /// The format of the fixture's own keys.

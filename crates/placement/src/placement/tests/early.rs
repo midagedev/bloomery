@@ -881,6 +881,23 @@ fn an_f32_index_pool_projection_plans_as_the_q8_0_planes_it_is_requantized_to() 
             "{role:?}"
         );
     }
+    // The same two roles in bf16, and an attention matrix, whose bf16 is the site's own to read.
+    for role in [Role::IndexPool, Role::LatentHeads] {
+        assert_eq!(
+            card_format_of_role(GgmlType::BF16, role),
+            Some(Q8_0Planes),
+            "{role:?}"
+        );
+    }
+    assert_ne!(
+        card_format_of_role(GgmlType::BF16, Role::Attention),
+        Some(Q8_0Planes)
+    );
+    assert_eq!(
+        Q8_0Planes.resident_bytes(GgmlType::BF16, 192, 512 * 32),
+        Some(192 * 512 * 32 / 32 * 34),
+        "a per-head key matrix of Hy4.1-flash"
+    );
     let pool = |name: &str, ty: GgmlType, file_bytes: u64| ModelTensor {
         name: name.into(),
         shard: 0,

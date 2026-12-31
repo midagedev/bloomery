@@ -20,18 +20,17 @@
 //! dialects ([`Dialect`]), so a gate holds both to the same bits.
 
 use std::borrow::Cow;
-use std::io::Read;
 use std::path::Path;
 
 use gguf::quant::GgmlType;
-use gguf::write::{Layout, SPLIT_KEYS, TensorDecl, Writer, split_kvs};
+use gguf::write::{SPLIT_KEYS, TensorDecl, split_kvs};
 use gguf::{Split, Value, shard_suffix};
 
 use super::hparams::{ARCH, ARCH_LLAMA_CPP, Dialect, Hparams, INDEX_NORM_EPS, Region};
 use super::names;
 use crate::arch::mistrallarge4::rows::rope_rows_to_tail;
 use crate::arch::names::blk;
-use crate::fixture::FixtureError;
+use crate::fixture::{FixtureError, write_whole};
 
 /// Fixture layer `f` holds source layer `LAYERS[f]` (the table above).
 pub const LAYERS: [usize; 7] = [0, 3, 26, 27, 54, 55, 78];
@@ -233,7 +232,7 @@ pub fn write_form(
         })
         .collect::<Result<_, FixtureError>>()?;
     let Some(cap) = out.shard_bytes else {
-        let kept = write_file(out.path, &keys, &forms)?;
+        let kept = write_whole(out.path, &keys, &forms)?;
         done(out.path, kept);
         return Ok(());
     };
@@ -261,7 +260,7 @@ pub fn write_form(
         keys.extend(split_kvs(i, n, forms.len() as i32));
         let mut path = out.path.as_os_str().to_owned();
         path.push(shard_suffix(i.into(), n.into()));
-        let kept = write_file(path.as_ref(), &keys, shard)?;
+        let kept = write_whole(path.as_ref(), &keys, shard)?;
         done(path.as_ref(), kept);
     }
     Ok(())
@@ -300,50 +299,6 @@ fn keys_of(
         }
     }
     Ok(keys)
-}
-
-/// The file of `keys` and `tensors` at `path`, written beside it and renamed when its last byte is on
-/// disk; `true` when it stood there already.
-fn write_file(
-    path: &Path,
-    keys: &[(String, Value)],
-    tensors: &[(TensorDecl, Cow<[u8]>)],
-) -> Result<bool, FixtureError> {
-    let io = |op| {
-        let path = path.to_owned();
-        move |source| FixtureError::Io { path, op, source }
-    };
-    let write = |source| FixtureError::Write {
-        path: path.to_owned(),
-        source,
-    };
-    let decls = tensors.iter().map(|(t, _)| t.clone()).collect();
-    let layout = Layout::new(keys, decls).map_err(write)?;
-    if path.try_exists().map_err(io("look for"))? {
-        let mut file = std::fs::File::open(path).map_err(io("open"))?;
-        let mut header = vec![0; layout.header_bytes().len()];
-        let whole = file.metadata().map_err(io("stat"))?.len() == layout.file_len();
-        if whole {
-            file.read_exact(&mut header).map_err(io("read"))?;
-        }
-        if !whole || header != layout.header_bytes() {
-            return Err(FixtureError::Exists {
-                path: path.to_owned(),
-            });
-        }
-        return Ok(true);
-    }
-    let mut part = path.as_os_str().to_owned();
-    part.push(".part");
-    let file = std::fs::File::create(&part).map_err(io("create"))?;
-    let mut w = Writer::new(std::io::BufWriter::new(file), layout).map_err(write)?;
-    for (t, bytes) in tensors {
-        w.tensor(&t.name, bytes).map_err(write)?;
-    }
-    let file = w.finish().map_err(write)?;
-    file.get_ref().sync_all().map_err(io("sync"))?;
-    std::fs::rename(&part, path).map_err(io("rename"))?;
-    Ok(false)
 }
 
 /// Key `k` of a file of `hp` as `form`, the other one, states it; `None` for one it does not hold and

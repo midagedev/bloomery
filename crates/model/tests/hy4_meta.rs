@@ -31,8 +31,11 @@ use models::{
 
 use runtime::stores::{Access, PosBuf};
 
+#[path = "common/hy4_gsq.rs"]
+mod hy4_gsq;
 #[path = "common/hy4_header.rs"]
 mod hy4_header;
+use hy4_gsq::{GSQ_FILES, gsq_header};
 use hy4_header::{
     KV, PAD_MAPPED, TENSORS, VOCAB, converted_header, converted_kv, converted_tensors, header,
     header_tables, kv_with, retag, token_map,
@@ -1128,14 +1131,15 @@ fn the_published_stacks_open_or_are_refused_by_name() {
 }
 
 /// A whole-card load holds every tensor in the format a placed plan gives it, on Tencent's header and
-/// on the converted one: the loader's rule for the file's type, and the role's where it differs
+/// on a converted and a published GSQ-RCO one: the loader's rule for the file's type, and the role's where it differs
 /// (`roles::card_format`). Mutant: `roles::card_format` answering `None` (the two f32 projections of a
 /// sparse layer load as f32 rows, which the pool kernels refuse).
 #[test]
 fn a_whole_load_takes_the_plans_formats() {
     use model::arch::hy4::roles;
     use model::placement::file_card_format;
-    for split in [header("hy4-formats"), converted_header("hy41-formats")] {
+    let gsq = gsq_header("hy41-gsq-formats", &GSQ_FILES[0], routed_runs);
+    for split in [header("hy4-formats"), converted_header("hy41-formats"), gsq] {
         let hp = Hparams::read(&split).unwrap_or_else(|e| panic!("hparams: {e}"));
         let model = roles::classify(&split, &hp).unwrap_or_else(|e| panic!("roles: {e}"));
         for t in model.tensors.iter().filter(|t| t.role != Role::EngramTable) {
@@ -1186,35 +1190,134 @@ fn a_bf16_dense_part_keeps_its_words() {
     assert!(words > 42 * 5, "{words}");
 }
 
-/// BF16 where only the next-token block has a use for it is refused at the header, by the tensor's name
-/// and the types its trunk site runs: the per-head latent matrices and the pooled compressor, on a
-/// trunk layer. The same types on block 42 read. Mutant: `hparams::read` without `trunk_types_agree`
-/// (the file reads, plans and loads, and stops at its first token).
+/// What a trunk layer's BF16 loads as where its kernel reads Q8_0 planes alone, the per-head latent
+/// matrices and the pooled compressor: those planes, listed among the requantized tensors with the
+/// bytes a Q8_0 tensor of the same rows takes. The same stems on the next-token block 42, which no load
+/// holds, stay as they are. Mutant: `roles::role_in_block` answering the table's role (the per-head
+/// matrices widen to f32 rows, which `Weights::q8_planes` refuses at the first token).
 #[test]
-fn a_trunk_block_in_bf16_where_no_site_reads_it_is_refused() {
+fn a_trunk_block_in_bf16_loads_as_the_planes_its_kernels_read() {
+    use model::arch::hy4::roles;
+    use model::placement::CardFormat;
+    let read = |tag: &str, stem: &str, ty: &str| {
+        let name = format!("blk.5.{stem}");
+        let split = header_edited(
+            tag,
+            |_| {},
+            |line| {
+                let mut col: Vec<&str> = line.split('\t').collect();
+                if col[0] == name {
+                    col[1] = ty;
+                }
+                Some(col.join("\t"))
+            },
+        );
+        let hp = Hparams::read(&split).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let model = roles::classify(&split, &hp).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let list: Vec<String> = model
+            .requantized()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let at = |n: &str| {
+            model
+                .tensors
+                .iter()
+                .find(|t| t.name == n)
+                .expect("a tensor")
+        };
+        let nextn = model.card_format(at(&format!("blk.42.{stem}")));
+        assert_ne!(nextn, Some(CardFormat::Q8_0Planes), "blk.42.{stem}");
+        let t = at(&name);
+        let whole = roles::card_format(&hp, &name, t.ty);
+        assert_eq!(
+            whole.or(CardFormat::of(t.ty)),
+            model.card_format(t),
+            "{name}"
+        );
+        let bytes = model.card_format(t).and_then(|f| {
+            let rows = t.dims[1..].iter().product();
+            f.resident_bytes(t.ty, t.dims[0], rows)
+        });
+        (list.contains(&format!("{name}:bf16:q8_0_planes")), bytes)
+    };
     for stem in [
         "attn_k_b.weight",
         "attn_v_b.weight",
         "indexer_compressor_gate.weight",
         "indexer_compressor_value.weight",
     ] {
-        let name = format!("blk.5.{stem}");
-        let split = header_edited(
-            "hy4-trunk-bf16",
-            |_| {},
-            |line| {
-                let mut col: Vec<&str> = line.split('\t').collect();
-                if col[0] == name {
-                    col[1] = "BF16";
-                }
-                Some(col.join("\t"))
-            },
-        );
-        let got = refusal(&split);
-        assert!(
-            got.contains(&name) && got.contains("trunk reader runs") && got.contains("q8_0"),
-            "{name}: {got}"
-        );
+        let (listed, bytes) = read("hy4-trunk-bf16", stem, "BF16");
+        let (_, want) = read("hy4-trunk-q8", stem, "Q8_0");
+        assert!(listed && bytes.is_some(), "{stem}: {listed} {bytes:?}");
+        assert_eq!(bytes, want, "{stem}");
+    }
+}
+
+/// The types of a published file's routed stacks and head that stand in for the ones whose kernels are
+/// another owner's to add: Q1_0, Q2_K and Q3_K gates and ups, Q1_0 and Q2_K downs, and the head's three.
+fn routed_runs(stem: &str, ty: &str) -> Option<&'static str> {
+    match (stem, ty) {
+        ("ffn_gate_exps" | "ffn_up_exps", "Q1_0" | "Q2_K" | "Q3_K") => Some("IQ1_S"),
+        ("ffn_down_exps", "Q1_0" | "Q2_K") => Some("IQ1_S"),
+        ("output", "IQ3_S" | "IQ4_XS" | "Q3_K") => Some("Q4_K"),
+        _ => None,
+    }
+}
+
+/// Every published `Hy4.1-flash-GSQ-RCO-*` file, its tables' file attached: the tables, the BF16
+/// embedding, per-head matrices, indexer and dense block, and the IQ4_XS and Q4_K projections read, are
+/// covered and plan on one card with a host share. What a file is refused for is a routed stack or the
+/// head in a type its kernels do not run, by that tensor's name or the head's feature. Mutants: BF16
+/// out of the table's `TABLE`, `EMBED` or `PER_HEAD`; IQ4_XS out of its `DENSE`; `hy_v4_flash.ple.file`
+/// out of `READ` (the key is listed as unread).
+#[test]
+fn the_published_gsq_files_read_and_plan() {
+    const GIB: u64 = 1 << 30;
+    for file in &GSQ_FILES {
+        let what = file.0;
+        let split = gsq_header(&format!("hy41-gsq-{what}"), file, routed_runs);
+        let unread = unread_keys(&split);
+        assert!(!unread.iter().any(|k| k.contains("ple.")), "{unread:?}");
+        let hp = Hparams::read(&split).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let g = hp.engram.as_ref().expect("the sites");
+        assert_eq!((g.rows, g.row_bytes), (660_006_416, 2 * 96), "{what}");
+        let mut inputs = PlanInputs::describe(&split)
+            .and_then(|i| i.runnable())
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        inputs.room = (workstation::HOST_USABLE, workstation::HostRead::Given);
+        let machine = workstation::plan_on(card_of(32 * GIB), inputs.model.layers);
+        let plan = inputs
+            .plan(&machine, 32_768, &PlanLevers::default())
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(plan.n_l.iter().sum::<u64>() > 0, "{what}");
+
+        // The head in the file's own type is refused by its own rule where no head kernel reads it.
+        let head = gsq_header(&format!("hy41-gsq-head-{what}"), file, |stem, ty| {
+            routed_runs(stem, ty).filter(|_| stem != "output")
+        });
+        let ty = head.find("output.weight").expect("the head").1.ty;
+        let read = model::arch::hy4::spec::read(&head).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let missing = model::arch::coverage::check(&read.spec, &read.tensors);
+        let runs = model::placement::kernels::head(ty).is_some();
+        assert_eq!(missing.is_empty(), runs, "{what}: head {ty}: {missing:?}");
+
+        // The file's own types: read whole, or refused for a stack or the head alone.
+        let own = gsq_header(&format!("hy41-gsq-own-{what}"), file, |_, _| None);
+        let refused: Vec<String> = match PlanInputs::describe(&own) {
+            Ok(i) => model::arch::coverage::check(&i.spec, &i.model)
+                .iter()
+                .map(|u| u.feature.clone())
+                .collect(),
+            Err(e) => e.to_string().split(", blk.").map(str::to_string).collect(),
+        };
+        for r in &refused {
+            assert!(
+                r.contains("_exps.weight") || r.contains("routed") || r.contains("head"),
+                "{what}: {r}"
+            );
+        }
+        println!("{what}: {} refusals left", refused.len());
     }
 }
 
@@ -1236,6 +1339,21 @@ fn fast_type(name: &str) -> Option<&'static str> {
     }
 }
 
+/// A card of `total` bytes with no device behind it.
+fn card_of(total: u64) -> CardSpec {
+    CardSpec {
+        name: "card",
+        total_bytes: total,
+        driver_reserve_bytes: 550 << 20,
+        device: None,
+        free_bytes: None,
+        held_by: None,
+        integrated: false,
+        margin_bytes: None,
+        granule_bytes: workstation::GRANULE,
+    }
+}
+
 /// The narrower set (`tools/quant-rules/hy41-flash-fast.rules`: `attn_gate` and the experts Q4_K, the
 /// other dense projections Q5_K, the head Q6_K, the n-gram table F8_E4M3) reads, is covered by the
 /// body and plans on one card with a host share and on a card that holds every expert, each dense
@@ -1244,7 +1362,6 @@ fn fast_type(name: &str) -> Option<&'static str> {
 /// counted at Q8_0's bytes.
 #[test]
 fn the_narrower_set_reads_and_plans() {
-    const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     /// What the written file's header sums to over every tensor but the experts, the embedding and the
     /// n-gram table (4,871,022,900 bytes), less what the compressor's 24 f32 projections shed as Q8_0
@@ -1269,18 +1386,7 @@ fn the_narrower_set_reads_and_plans() {
         .unwrap_or_else(|e| panic!("inputs: {e}"));
     inputs.room = (workstation::HOST_USABLE, workstation::HostRead::Given);
     let on = |total: u64| {
-        let card = CardSpec {
-            name: "card",
-            total_bytes: total,
-            driver_reserve_bytes: 550 * MIB,
-            device: None,
-            free_bytes: None,
-            held_by: None,
-            integrated: false,
-            margin_bytes: None,
-            granule_bytes: workstation::GRANULE,
-        };
-        let machine = workstation::plan_on(card, inputs.model.layers);
+        let machine = workstation::plan_on(card_of(total), inputs.model.layers);
         let plan = inputs
             .plan(&machine, 32_768, &PlanLevers::default())
             .unwrap_or_else(|e| panic!("a card of {total} B: {e}"));

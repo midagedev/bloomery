@@ -458,7 +458,7 @@ where
 /// (`model::arch::qwen35moe::head_list`); a target of another tokenizer has none, and its line says so.
 fn other_rows(target: &Split, hp: &Hparams) -> Option<Arc<[u32]>> {
     let vocab = u32::try_from(hp.n_vocab).ok()?;
-    match model::arch::qwen35moe::head_list::head_rows_of(None, target, vocab) {
+    match model::arch::qwen35moe::head_list::tokenizer_rows(target, vocab) {
         Ok(pick) => match pick.rows {
             HeadSet::List { ids, .. } => Some(ids),
             HeadSet::Full => {

@@ -126,6 +126,7 @@ const DENSE: &[SiteTy] = &[
     SiteTy::Q6K,
     SiteTy::Q5K,
     SiteTy::Q4K,
+    SiteTy::Iq4Xs,
     SiteTy::Bf16,
 ];
 /// The indexer's head weights: F32 in the file.

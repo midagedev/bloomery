@@ -28,7 +28,8 @@ const MIXER_EXTRA: &[Stem] = &[
     req("post_attention_norm.weight", Role::Attention),
 ];
 
-/// Every layer's mixer: the common latent layer's stems, the per-head sink and the sandwich norm.
+/// Every layer's mixer: the common latent layer's stems, the per-head sink and the sandwich norm. The
+/// role of the two per-head latent matrices is [`role_in_block`]'s.
 pub(super) const MIXER: &[Stem] = &join::<12>(&[MLA, MIXER_EXTRA]);
 
 /// A sparse-attention layer's indexer: the query and key projections, the head weights, the key's
@@ -175,6 +176,16 @@ pub(super) fn stems_of(kind: Kind) -> Vec<&'static [Stem]> {
     groups
 }
 
+/// The role of the stem `s` a trunk block holds: the table's, but for the two per-head latent matrices,
+/// whose per-head product reads Q8_0 planes alone ([`Role::LatentHeads`]: a file's bf16 ones load as
+/// those planes).
+fn role_in_block(s: &Stem) -> Role {
+    match s.name {
+        "attn_k_b.weight" | "attn_v_b.weight" => Role::LatentHeads,
+        _ => s.role,
+    }
+}
+
 /// The role and layer of `name` in a file of `hp`: the model-level names, the per-layer table, and
 /// each block's stems by its kind. A next-token block's every stem is [`Role::Unused`].
 fn role_of(name: &str, hp: &Hparams) -> Option<(Role, Option<usize>)> {
@@ -195,7 +206,7 @@ fn role_of(name: &str, hp: &Hparams) -> Option<(Role, Option<usize>)> {
     let role = if hp.is_nextn(layer) {
         Role::Unused
     } else {
-        held.role
+        role_in_block(held)
     };
     Some((role, Some(layer)))
 }
@@ -245,7 +256,8 @@ fn reads_words(name: &str) -> bool {
 }
 
 /// The format a card holds tensor `name` of type `ty` in where its role asks another than its type's
-/// own: an f32 compressor projection's Q8_0 planes, a BF16 projection's words. `None` keeps the type's
+/// own: the Q8_0 planes of an f32 or BF16 compressor projection or per-head matrix, a BF16
+/// projection's words. `None` keeps the type's
 /// own. It is the loader's rule for a whole-card load as [`ModelTensors::card_format`] is a plan's.
 #[must_use]
 pub fn card_format(hp: &Hparams, name: &str, ty: GgmlType) -> Option<CardFormat> {
