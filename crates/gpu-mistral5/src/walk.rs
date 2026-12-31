@@ -259,6 +259,9 @@ impl MtpWalk {
         if let Some(t) = rnext.last_mut() {
             *t = last;
         }
+        // One guarded call over the drafts, the verify and the take-back: the frees hold asked for
+        // under the first draft is the verify's.
+        let _call = model.window_busy();
         let sure = self.sure;
         let t0 = Instant::now();
         let (mut drafts, p) = Body::draft_while(model, rpos, &rnext, kk, |p| {
@@ -324,13 +327,13 @@ impl MtpWalk {
 pub use super::draft::{DraftSource, draft_source};
 
 /// Arm the draft of `source` ([`Body::arm_draft`]) on the model of header `hp` for the context
-/// its state was opened at, within the plan's `reserve`.
+/// its state was opened at, within the plan's `reserve`: its load line's words, where it has any.
 pub fn arm_source(
     model: &mut GpuModel<Body>,
     source: &DraftSource,
     hp: &Hparams,
     reserve: u64,
-) -> Result<(), GpuError> {
+) -> Result<Option<String>, GpuError> {
     let ctx = model.body(WHAT)?.mixers.ctx();
     Body::arm_draft(model, (hp, source), (ctx, reserve))
 }

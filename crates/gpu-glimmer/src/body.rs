@@ -25,7 +25,7 @@ use bloomery_gpu::site::{ByName, ByNameKernels};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
 
-use bloomery_levers::HostCfg;
+use bloomery_levers::{HostCfg, PassWeights};
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::Split;
 use model::arch::Arch;
@@ -38,7 +38,7 @@ use models::{Ffn, LayerSpec, Mixer, ModelSpec, RopeMode};
 use crate::host::HostRows;
 use crate::pass::fused_unset;
 use crate::seq::RingMark;
-use crate::wide::DenseArm;
+use crate::wide::{DenseArm, FfnWide};
 use bloomery_gpu::dspark::ring::CUT_REACH;
 
 pub(crate) const WHAT: &str = "glimmer Body";
@@ -146,7 +146,7 @@ impl Bufs {
         rows: usize,
         widths: (usize, usize),
     ) -> Result<Self, GpuError> {
-        Self::shaped(gpu, bindings, (rows, rows, rows), widths)
+        Self::shaped(gpu, bindings, (rows, rows, rows), widths, None)
     }
 
     /// Buffers of `rows` rows whose gate, up and SwiGLU rows hold `ff_rows` and whose attention's partial segments
@@ -156,11 +156,15 @@ impl Bufs {
         bindings: &[Binding],
         (rows, ff_rows, part_rows): (usize, usize, usize),
         (hidden, ff): (usize, usize),
+        twins: Option<&Weights>,
     ) -> Result<Self, GpuError> {
         Ok(Self {
             s: Rows::new(gpu.stream(), rows, hidden)?,
             f: FfnRows::new(gpu.stream(), (rows, ff_rows), (hidden, ff))?,
-            attention: AttnScratch::new_prompt(gpu, bindings, (rows, part_rows))?,
+            attention: match twins.filter(|_| bindings.iter().any(Binding::has_twin)) {
+                Some(w) => AttnScratch::new_prompt_twin(gpu, w, bindings, (rows, part_rows))?,
+                None => AttnScratch::new_prompt(gpu, bindings, (rows, part_rows))?,
+            },
         })
     }
 
@@ -712,6 +716,15 @@ impl ChainBody for GlimmerBody {
         }
     }
 
+    fn prompt_on_card(
+        m: &mut GpuModel<Self>,
+        ids: &[u32],
+        window: usize,
+        sink: &mut bloomery_gpu::draft_taps::CardTapsSink<'_>,
+    ) -> Result<Option<u32>, GpuError> {
+        crate::pass::prompt_on_card(m, ids, window, sink)
+    }
+
     fn arch() -> Arch {
         Arch::MuseGlimmer
     }
@@ -1015,7 +1028,7 @@ pub fn set_pass_dense(m: &mut GlimmerModel, arm: DenseArm) -> Result<(), GpuErro
             p.rows, p.ff_rows
         )));
     }
-    if arm != DenseArm::Split && !body.pass.as_ref().is_some_and(|p| p.wide.holds(arm)) {
+    if arm != DenseArm::Split && !body.pass.as_ref().is_some_and(|p| p.long().holds(arm)) {
         return Err(shape(format!(
             "the prompt pass's gate and up in one launch (BLOOMERY_PASS_MLP={}): it takes a prompt pass, a build with the \
              native FP4 product, NVFP4 at every dense site and a width of whole 256-row steps; split runs here",
@@ -1059,7 +1072,7 @@ fn pass_join_missing(m: &GlimmerModel) -> Result<Option<(&'static str, &'static 
             "no-prompt-pass",
             "no prompt pass is attached (a step's rows are joined and normed one launch each)",
         )),
-        Some(p) if !p.wide.joins() => Some((
+        Some(p) if !p.long().joins() => Some((
             "no-fp4-rows",
             "it takes a build with the native FP4 product and NVFP4 at every dense site",
         )),
@@ -1177,6 +1190,10 @@ fn attention_fp4_missing(
             "no-prompt-pass",
             "no prompt pass is attached (a prompt fed by steps runs the step's projections)",
         )),
+        Some(p) if p.shape().weights == PassWeights::Fp4Weights => Some((
+            "eight-bit-rows",
+            "BLOOMERY_PASS_WEIGHTS=fp4-weights reads its NVFP4 with 8-bit rows",
+        )),
         Some(p) if p.b.attention.holds_wide_fp4() => None,
         Some(_) if !bloomery_gpu::NATIVE_FP4 => {
             Some(("no-fp4-product", "this build has no native FP4 product"))
@@ -1190,8 +1207,8 @@ fn attention_fp4_missing(
 
 /// Whether a pass unit or a verify of `rows` rows takes the dense block's wide arm ([`crate::wide`]): never while
 /// [`set_rows_exact`] holds the rows to the step's or with no prompt pass attached; else past
-/// [`BY_NAME_COLS`](bloomery_gpu::site::BY_NAME_COLS) rows, and at verify widths where every site's GEMM is the native FP4
-/// product.
+/// [`BY_NAME_COLS`](bloomery_gpu::site::BY_NAME_COLS) rows, and below them where every site has an entry that reads BF16
+/// rows or its GEMM is the native FP4 product.
 pub fn rows_wide(m: &GlimmerModel, rows: usize) -> Result<bool, GpuError> {
     let body = m.body(WHAT)?;
     Ok(!body.rows_exact && body.pass.as_ref().is_some_and(|p| p.wide.takes(rows)))
@@ -1220,8 +1237,8 @@ pub fn pass_take_arm_sites(m: &mut GlimmerModel) -> Result<ArmSites, GpuError> {
         .map_or_else(ArmSites::default, |p| p.b.attention.take_arm_sites()))
 }
 
-/// The dense block's W4A16 layer runs ([`crate::wide`]: a served unit or verify of 2..=`BY_NAME_COLS` rows on a load
-/// whose dense sites are all NVFP4 at widths of whole 128-value steps) the load's prompt pass enqueued since the last
+/// The dense block's W4A16 layer runs ([`crate::wide`]: a served unit or verify of 2 to 16 rows on a load
+/// whose dense sites all have an entry that reads BF16 rows) the load's prompt pass enqueued since the last
 /// call, and zero them: zero on a load without the pass.
 pub fn pass_take_ffn_w4a16(m: &mut GlimmerModel) -> Result<u64, GpuError> {
     let (_, _, body) = m.body_parts(WHAT)?;
@@ -1232,14 +1249,20 @@ pub fn pass_take_ffn_w4a16(m: &mut GlimmerModel) -> Result<u64, GpuError> {
 /// call, and zero them: zero on a load without the pass.
 pub fn pass_take_ffn_fused(m: &mut GlimmerModel) -> Result<u64, GpuError> {
     let (_, _, body) = m.body_parts(WHAT)?;
-    Ok(body.pass.as_mut().map_or(0, |p| p.wide.take_runs_fused()))
+    Ok(body
+        .pass
+        .as_mut()
+        .map_or(0, |p| p.arms_mut().map(FfnWide::take_runs_fused).sum()))
 }
 
 /// The joined norm launches of the load's prompt pass ([`set_pass_join`]) since the last call, and zero them: zero on a load
 /// without the pass.
 pub fn pass_take_joins(m: &mut GlimmerModel) -> Result<u64, GpuError> {
     let (_, _, body) = m.body_parts(WHAT)?;
-    Ok(body.pass.as_mut().map_or(0, |p| p.wide.take_runs_joined()))
+    Ok(body
+        .pass
+        .as_mut()
+        .map_or(0, |p| p.arms_mut().map(FfnWide::take_runs_joined).sum()))
 }
 
 /// Arm or disarm the taps of a loaded body, under eager steps (a capture then carries them): the

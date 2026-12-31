@@ -821,14 +821,8 @@ pub unsafe fn open<R: RouterEntry>(
     };
     // SAFETY: the caller runs the draft only while the target's weights stand allocated and in place, and
     // the check above holds `gpu` to their context.
-    let projection = unsafe {
-        TargetHead::in_place(
-            target.weights(),
-            (&output(), e),
-            shape.first_row() + WIDEST,
-            gpu.context(),
-        )
-    }?;
+    let projection =
+        unsafe { TargetHead::in_place(target.weights(), (&output(), e), gpu.context()) }?;
     let head = HeadWeights {
         norm: gain(gpu, draft, &names::output_norm(), e)?,
         eps: hp.rms_eps,

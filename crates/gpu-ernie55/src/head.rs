@@ -14,8 +14,7 @@
 //! values, finite or refused by name at load.
 
 use bloomery_gpu::hc::{HC_MIX, HC_STREAMS, HcKernels, HcPreScratch};
-use bloomery_gpu::hc_f32::{HcF32Args, HcF32Params};
-use bloomery_gpu::hc_f32_pieces::{HcF32PiecesKernels, LEAD};
+use bloomery_gpu::hc_f32_pieces::{HcF32Args, HcF32Params, HcF32PiecesKernels, LEAD};
 use bloomery_gpu::multimax::{MULTIMAX, MultiMaxArgs, MultiMaxKernels};
 use bloomery_gpu::site;
 use bloomery_gpu::weights::{DevWeight, Weights};

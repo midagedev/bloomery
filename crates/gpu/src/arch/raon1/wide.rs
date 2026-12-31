@@ -1347,12 +1347,16 @@ mod tests {
     }
 
     /// An output projection and `attn_q_b` run wide over q8 blocks of 32 alone:
-    /// Q8_0 and Q5_0 do; every K-quant and every f32-row type is refused by name.
+    /// Q8_0, Q5_0, NVFP4 and Q2_0 do; every K-quant, I-quant and f32-row type is refused by name.
     #[test]
     fn an_output_projection_runs_wide_only_over_blocks_of_32() {
         for &ty in SiteTy::ALL {
-            // NVFP4's wide GEMM reads the q8 blocks of 32 too (`site::reads_wide`).
-            let runs = matches!(ty, SiteTy::Q8_0 | SiteTy::Q5_0 | SiteTy::Nvfp4);
+            // NVFP4's and Q2_0's wide GEMMs read the q8 blocks of 32 too (`site::reads_wide`).
+            // PIN(2026-12-31): Q2_0 joined with its dense entry (`Gemm32Weight::Q2_0File`).
+            let runs = matches!(
+                ty,
+                SiteTy::Q8_0 | SiteTy::Q5_0 | SiteTy::Nvfp4 | SiteTy::Q2_0
+            );
             for (what, r) in [
                 ("an output projection", out_runs(ty)),
                 ("a query up projection", qb_runs(ty)),

@@ -468,7 +468,8 @@ pub struct JoinHosted<'a> {
 /// weights, the routed norm's gain, for `m` tokens of [`N_USED`] slots of `latent` values.
 pub struct Join<'a> {
     pub card: &'a DeviceBuffer<f32>,
-    pub host: &'a DeviceBuffer<f32>,
+    /// The host tier's rows; `None` where every slot is on the card (`sel` below `n_card`).
+    pub host: Option<&'a DeviceBuffer<f32>>,
     pub sel: &'a DeviceBuffer<u32>,
     pub weights: &'a DeviceBuffer<f32>,
     pub gain: &'a DeviceBuffer<f32>,
@@ -481,19 +482,29 @@ pub struct Join<'a> {
 /// The loaded join module.
 pub struct JoinKernels {
     module: moe_kernels::LoadedModule,
+    /// The host's sums of [`LANE_ROWS`] tokens with no slot on the host: zeros, [`LANE_LATENT`] a token.
+    no_host: DeviceBuffer<f32>,
 }
 
 impl JoinKernels {
-    /// Load this crate's join entry into `ctx`. Load-time only.
-    pub fn load(ctx: &Arc<CudaContext>) -> Result<JoinKernels, GpuError> {
+    /// Load this crate's join entries into `ctx`, on `stream`. Load-time only.
+    pub fn load(ctx: &Arc<CudaContext>, stream: &CudaStream) -> Result<JoinKernels, GpuError> {
         // SAFETY: this package owns the embedded device bundle produced for the module above;
         // the launcher checks its launch contract.
         let module = unsafe { bloomery_gpu::shared_module!(moe_kernels, ctx)? };
-        Ok(JoinKernels { module })
+        let no_host = DeviceBuffer::zeroed(stream, LANE_ROWS * LANE_LATENT)?;
+        Ok(JoinKernels { module, no_host })
     }
 
-    /// Enqueue the join of `j` into `sum` (the slots' weighted sum) and `out` (normed). Shapes
-    /// outside the buffers are refused by name before the launch. One launch. Asynchronous,
+    /// Device bytes held beside the module.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.no_host.num_bytes()
+    }
+
+    /// Enqueue the join of `j` into `sum` (the slots' weighted sum) and `out` (normed). A few tokens
+    /// with every slot on the card take the placed join's lane form over a host sum of zeros, whose
+    /// chain starts from the same 0. Shapes outside the buffers are refused by name before the launch. One launch. Asynchronous,
     /// allocation-free, capturable.
     pub fn enqueue(
         &self,
@@ -505,10 +516,25 @@ impl JoinKernels {
     ) -> Result<(), GpuError> {
         const WHAT: &str = "mistral5::JoinKernels::enqueue";
         let (m, l, u) = (j.m, j.latent, N_USED);
+        if j.host.is_none() && l == LANE_LATENT && m <= LANE_ROWS {
+            let hosted = JoinHosted {
+                card: j.card,
+                hsum: &self.no_host,
+                sel: j.sel,
+                weights: j.weights,
+                gain: j.gain,
+                n_card: j.n_card,
+                latent: l,
+                m,
+                eps: j.eps,
+            };
+            return self.enqueue_hosted(stream, &hosted, sum, out, fault);
+        }
+        let host = j.host.unwrap_or(j.card);
         if m == 0
             || l == 0
             || j.card.len() < m * u * l
-            || j.host.len() < m * u * l
+            || host.len() < m * u * l
             || j.sel.len() < m * u
             || j.weights.len() < m * u
             || j.gain.len() < l
@@ -521,7 +547,7 @@ impl JoinKernels {
                     "{m} tokens (at least one) of {u} slots of {l}: card rows {}, host rows {}, \
                      places {}, weights {}, gain {}, sum {}, out {}",
                     j.card.len(),
-                    j.host.len(),
+                    host.len(),
                     j.sel.len(),
                     j.weights.len(),
                     j.gain.len(),
@@ -538,7 +564,7 @@ impl JoinKernels {
             stream,
             &prep,
             j.card,
-            j.host,
+            host,
             j.sel,
             j.weights,
             j.gain,

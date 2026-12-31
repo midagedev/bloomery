@@ -90,6 +90,20 @@ Qwen3.8-Flash-Next's Unsloth Dynamic V3.1 low-bit files (`UD-IQ2_XS` and the oth
 Sage-A1.5's `Q4_K_M` plans the same weight bytes as Qwen3.6-35B's too (21,311,258,624 B, `--plan` on both files). It passes the `qwen3` serve gate, and it answers with thinking on and off, calls tools on `/v1/chat/completions` and reads an image through its `mmproj`. `BLOOMERY_DRAFT=mtp` drafts its next-token layer on a whole-card load of one sequence; a media load, a placed load and `--parallel` above 1 refuse it by name.
 `nvidia/Qwen3.8-27B-NVFP4` opens as a checkpoint folder: NVFP4 feed-forward blocks and head, FP8 attention and gated-delta projections. On a GPU with FP8 units (RTX 50 series, DGX Spark) the projections keep their FP8 values and a prompt's products run on those units; any other GPU reads them as Q8_0, quantized at load. On one RTX 5090 (driver 615.71.09, 600 W, `--ctx-size 40000`) the FP8 projections against the same folder's read as Q8_0: a prompt of 3,914 tokens in 531 ms against 689 ms, one of 16,088 in 2.40 s against 3.05 s, decode at 74.0 against 73.2 tok/s, and 25,632 MiB of card memory against 25,880 MiB. Its next-token layer (`mtp.*`) is not read.
 
+**ISTA-DASLab's GSQ-RCO builds** of three more models open from the published files, by `-m`, with nothing converted. What
+follows is read from the files' headers; none of them has been run on a card yet.
+
+- **Qwen4-35B-A3B** (`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`). A build is file 1 of 2, and every build shares file 2, the
+  n-gram table in the repository's `ngram/` folder (BF16, 40.96 GB, or Q8_0, 21.76 GB). Link the table beside the build
+  as `<build>-00002-of-00002.gguf`, as the repository's page does for llama.cpp. The MTP layer in the file drafts by
+  default. `IQ2_S` and `Q3_K_XXS` carry a Q5_K `output`: their draft scores the whole vocabulary, as
+  [`serving.md`](serving.md#4-speculative-decoding) says.
+- **Hy4.1-Flash** (`ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF`). The n-gram table is a file of its own,
+  `Hy4.1-flash-Engram-BF16.gguf`: download it beside the build, or name it with `--ple`
+  ([`serving.md`](serving.md#1-start-a-server)).
+- **Inkling 2 Mini** (`ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF`). The files have the form llama.cpp's main branch writes
+  (`inkling2_loop`), where unsloth's have an earlier one (`inkling2`). Both are the same model on the same seat.
+
 **The NVMe expert tier** (Qwen3.8, GLM-5.3, V4.1, MiniMax-M3, Muse Spark, Solar-Open2, Flint, GLM-5.4, Ling-3.3-flash, Amazon Ergo and the Nemotron-H MoE models): when the host RAM cannot hold the experts the plan leaves on the
 host, the plan pages the overflow through a RAM arena filled from the model file on NVMe (Amazon Ergo's mixed file on our workstation has no arena and pages its id tail through the file mapping). The tokens equal the
 all-RAM load's where the host computes the arena's experts; where GLM-5.3's card computes them at decode, they can
@@ -103,19 +117,18 @@ takes its type's room on the host or, past it, the NVMe tier. Qwen3.8's `UD-Q3_K
 IQ4_XS and IQ4_NL expert stacks are on the card, and the README's status rows name the types still not loaded.
 
 **Quant types.** A card runs a routed expert stack of Q4_K, Q5_K, Q6_K, Q8_0, MXFP4, NVFP4, IQ1_S, IQ1_M, IQ2_XXS,
-IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS (a gate·up and a down), and the down of a Q2_K, Q2_0, Q3_K, Q5_0, Q5_1 or
-IQ4_NL stack. A gate·up of Q2_K has a host matmul only, so a `UD-Q2_K_XL` file loads with those experts on the host. The
-types with no card kernel are Q4_0, Q4_1, Q8_1, Q8_K, Q1_0, TQ1_0 and TQ2_0, and none of them has a host matmul. A
-dense weight of Muse Glimmer (an attention projection, a block's gate, up or down) may be of a type of its own, tensor by
-tensor: Q2_K to Q6_K, Q8_0, Q2_0, BF16, NVFP4, or IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS. Its
-output head may be Q3_K to Q6_K, Q8_0, IQ3_S, IQ4_XS or NVFP4, and its token embedding any of the head's types, IQ1_M,
-IQ2_S, IQ4_NL or BF16. Those are the types of ISTA-DASLab's
-[`GSQ-RCO`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) files; no published one has been timed
-or scored here yet. Qwen3.8-27B takes the same low-bit types in every attention, gated-delta and feed-forward weight,
+IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q1_0, Q2_K, Q3_K and Q2_0 (a gate·up and a down), and the down of a Q5_0, Q5_1
+or IQ4_NL stack. A layer with a stack in none of these runs its experts on the host. The types with no card kernel and no
+host matmul are Q4_0, Q4_1, Q8_1, Q8_K, TQ1_0 and TQ2_0. A dense weight of Muse Glimmer (an attention projection, a
+block's gate, up or down) may be of a type of its own, tensor by tensor: Q2_K to Q6_K, Q8_0, Q2_0, BF16, NVFP4, or IQ1_S,
+IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS. Its output head may be Q3_K to Q6_K, Q8_0, IQ3_S, IQ4_XS or
+NVFP4, and its token embedding any of the head's types, IQ1_M, IQ2_S, IQ4_NL or BF16. Those are the types of
+ISTA-DASLab's [`GSQ-RCO`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) files; no published one
+has been timed or scored here yet. Qwen3.8-27B takes the same low-bit types in every attention, gated-delta and feed-forward weight,
 with BF16 β and α, an IQ1_M or IQ2_S token embedding and an IQ4_XS or Q4_K head. Qwen3.8-Flash-Next takes them in its
 dense weights and its shared expert, whose Q2_0, Q4_0, Q5_0 or IQ4_NL down loads as Q8_0 planes of the same values.
-Those are the types of the `GSQ-RCO` files of the two models; a routed gate·up of Q2_0 (the Flash-Next `Q2_0` file) has
-no card kernel yet, and none of the files has been timed or scored here. GLM-5.3's token embedding may be q4_K, q5_K or q6_K. On GLM-5.3 a
+Those are the types of the `GSQ-RCO` files
+of the two models. GLM-5.3's token embedding may be q4_K, q5_K or q6_K. On GLM-5.3 a
 layer whose down is Q6_K runs its experts on the card beside a card gate and up.
 
 **Recommended** (the configuration the maintainers' numbers in the README ran on): a 32-core AVX2 CPU with 8 DDR4

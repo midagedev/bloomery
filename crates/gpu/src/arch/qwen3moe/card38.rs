@@ -231,7 +231,7 @@ pub(super) struct Stacks38<'w> {
     pub(super) gate: StackW<'w>,
     pub(super) up: StackW<'w>,
     pub(super) down: StackW<'w>,
-    /// The gate's and the up's type: Q4_K, Q5_K, IQ3_XXS, IQ4_XS or NVFP4.
+    /// The gate's and the up's one type (`accepts::qwen38_gate_up`).
     pub(super) gate_up_ty: GgmlType,
     /// The down's type: Q5_1, Q8_0, IQ4_NL or NVFP4.
     pub(super) down_ty: GgmlType,
@@ -360,8 +360,8 @@ pub(super) struct Card38 {
     live: Vec<AtomicUsize>,
     /// [`Card38::down_store`].
     down: DownStore,
-    /// [`Card38::blocks32_gate_up`].
-    blocks32_gate_up: bool,
+    /// [`Card38::gate_up_forms`].
+    gate_up_forms: GateUpForms,
     run: Option<CardRun>,
 }
 
@@ -472,30 +472,30 @@ pub(super) fn leg_types(stacks: &Qwen38Stacks, l: usize) -> Result<(GgmlType, Gg
     }
 }
 
-/// Whether a load's card gate and up are read by the 32-value GEMM in the
-/// ubatch route, from each card layer's `(layer, read by it)`: the route
-/// holds the run's rows in one input form, the q8_1 rows of the grouped GEMM
-/// or the 32-value rows, and the plan counts a run of the q8_1 form, the
-/// larger, unless the native form holds them (`place::RouteForm`). A load
-/// whose card layers read both is refused by name, naming a layer of each;
-/// one with no card layer reads the q8_1 form.
-fn one_gate_up_form(forms: &[(usize, bool)]) -> Result<bool, GpuError> {
-    let Some(&(first, blocks32)) = forms.first() else {
-        return Ok(false);
-    };
-    match forms.iter().find(|&&(_, b)| b != blocks32) {
-        None => Ok(blocks32),
-        Some(&(l, _)) => {
-            let [a, b] = if blocks32 { [first, l] } else { [l, first] };
-            Err(GpuError::shape(
-                WHAT,
-                format!(
-                    "card gate and up stacks the ubatch route reads by two GEMMs (layer {a} by \
-                     the 32-value GEMM, layer {b} by the grouped GEMM): the route holds the \
-                     run's rows in one form, the one the plan counts"
-                ),
-            ))
+/// The input forms a load's card gates and ups read in the ubatch route, each
+/// of which the route holds a run's rows in: the q8_1 rows of the grouped GEMM,
+/// the 32-value rows of the 32-value GEMM, or both where the file mixes the
+/// two (`place::RouteForm` counts either).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GateUpForms {
+    pub(super) grouped: bool,
+    pub(super) blocks32: bool,
+}
+
+impl GateUpForms {
+    /// The forms of the card layers, each by whether the 32-value GEMM reads
+    /// it; a load with no card layer reads the q8_1 form.
+    fn of(layers: impl IntoIterator<Item = bool>) -> GateUpForms {
+        let mut forms = GateUpForms {
+            grouped: false,
+            blocks32: false,
+        };
+        for blocks32 in layers {
+            forms.blocks32 |= blocks32;
+            forms.grouped |= !blocks32;
         }
+        forms.grouped |= !forms.blocks32;
+        forms
     }
 }
 
@@ -539,13 +539,11 @@ impl Card38 {
             })
             .collect();
         let mut forms = Vec::new();
-        for (l, c) in per.iter().enumerate() {
-            if let Some(c) = c {
-                let route = c.stacks(w, g)?.gate.route(c.gate_up_ty);
-                forms.push((l, matches!(route, Some(RouteW::Blocks32(_)))));
-            }
+        for c in per.iter().flatten() {
+            let route = c.stacks(w, g)?.gate.route(c.gate_up_ty);
+            forms.push(matches!(route, Some(RouteW::Blocks32(_))));
         }
-        let blocks32_gate_up = one_gate_up_form(&forms)?;
+        let gate_up_forms = GateUpForms::of(forms);
         let mut downs = DownForms::NONE;
         for c in per.iter().flatten() {
             if let Some((_, act)) = kernels::down(c.down_ty) {
@@ -605,7 +603,7 @@ impl Card38 {
             fuses,
             live,
             down,
-            blocks32_gate_up,
+            gate_up_forms,
             run,
         })
     }
@@ -842,11 +840,10 @@ impl Card38 {
         counts
     }
 
-    /// The load's card gate and up are read by the 32-value GEMM in the
-    /// ubatch route ([`StackW::route`]), over the 32-value activation; else
-    /// by the grouped GEMM over the q8_1 rows ([`one_gate_up_form`]).
-    pub(super) fn blocks32_gate_up(&self) -> bool {
-        self.blocks32_gate_up
+    /// The input forms the load's card gates and ups read in the ubatch route
+    /// ([`StackW::route`]).
+    pub(super) fn gate_up_forms(&self) -> GateUpForms {
+        self.gate_up_forms
     }
 
     pub(super) fn routed_types(&self) -> impl Iterator<Item = (GgmlType, GgmlType)> + '_ {
@@ -1115,21 +1112,19 @@ fn no_card(l: usize) -> GpuError {
 mod tests {
     use super::*;
 
-    /// A load reads its card gate and up by one GEMM: none, all grouped and
-    /// all 32-value pass as such, and a mix is refused naming a layer of
-    /// each. Mutants: a mix taken as either form, or the layers swapped in
-    /// the refusal.
+    /// A load holds each input form its card gates and ups read and no other:
+    /// one form for a file of one, both for a mix in either order, the q8_1
+    /// rows with no card layer. Mutants: a mix taken as either form alone; no
+    /// form with no card layer.
+    // PIN(2026-12-31): a mix was refused by name while the route held one form; published files mix
+    // Q2_0 (32-value) with K-quant gates and ups, so the route holds both.
     #[test]
-    fn a_load_reads_its_card_gate_up_in_one_form() {
-        assert!(!one_gate_up_form(&[]).expect("no card layer"));
-        assert!(!one_gate_up_form(&[(0, false), (3, false)]).expect("all grouped"));
-        assert!(one_gate_up_form(&[(1, true), (2, true)]).expect("all 32-value"));
-        for forms in [[(4, true), (7, false)], [(7, false), (4, true)]] {
-            let err = one_gate_up_form(&forms).expect_err("a mix").to_string();
-            assert!(
-                err.contains("layer 4 by the 32-value GEMM, layer 7 by the grouped GEMM"),
-                "{err}"
-            );
-        }
+    fn a_load_holds_the_forms_its_card_gate_ups_read() {
+        let forms = |grouped, blocks32| GateUpForms { grouped, blocks32 };
+        assert_eq!(GateUpForms::of([]), forms(true, false));
+        assert_eq!(GateUpForms::of([false, false]), forms(true, false));
+        assert_eq!(GateUpForms::of([true, true]), forms(false, true));
+        assert_eq!(GateUpForms::of([true, false]), forms(true, true));
+        assert_eq!(GateUpForms::of([false, true]), forms(true, true));
     }
 }

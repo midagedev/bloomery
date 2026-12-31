@@ -1,0 +1,25 @@
+# V4.1's one-pass prompt read on DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M: the batch-wide attention front over a Q8_0 attn_q_a and attn_kv, and
+# the batch-wide Engram step over a Q5_K engram_kv, against 83891c473, whose passes run those layers in launches of eight rows (wo_a: of one).
+# Decomposition [derived from docs/cards/bulkiq-iq.card and bulkiq-ours.card's asks]. Between 16,384 and 32,000 ids a row of a layer costs 57.5 us on
+# this file and 15.6 on our Q3_K_M, whose front is wide; what is left of the 8,302-id ask is 0.5 s. Of the 57.5 the GEMM of six slots and the
+# host's share take 8 to 13, so the front takes 45 to 50, and the wide one about 3. The Engram projection is 0.35 s of the ask beside it.
+# Timeline, a full layer of 8,302 rows, ms busy: the host's union 89, the lane 28, the card 66 to 91 (front 25, GEMM 41 to 66) where it was 477.
+# The wall is the longest of the three: the card before, the host or the card after.
+# tok/s after, at 11 to 13 us a row and layer: 8,302 ids 1,600 to 2,000 on a server's first long ask, 2,100 to 2,700 on its second; 16,384 ids
+# 2,700 to 3,300; 32,000 ids 3,100 to 3,800. Beside the A/B, not in its term: the same server at BLOOMERY_PREFILL_BULK=16384 for prompts of
+# 2,048 and 4,096 ids, 2.0 to 2.7 s of prompt each against 5.4 and 10.8 in groups [derived], the 128 steps after them counted.
+kind: ab
+question: were the eight-row attention launches the 45 to 50 us a row and layer that this file's prompt read has over our Q3_K_M's?
+term: pp tok/s of the second ask of one server @ n=128, depth 8302, DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M, RTX 5090, bloomery-serve --ctx-size
+  32768, (new - base) / base
+unit: %
+predict: +190..+275
+rounds: 2
+sd: 6 % two sittings of the pass at 8K read 835 and 943 tok/s (docs/serving.md), half their distance
+condition: one lease, one server an arm and a round, both arms on the same plan; the new arm's load line `bulk prompt pass:` ends in `every projection
+  batch-wide` and every timed prompt's line says it ran in bulk; the file's pages are in RAM before the first ask; no [cold], [cpu-busy] or
+  [other-busy] row in a mean; the answers' text reads as text
+decide-in: land it, then price the unset lever's floor (BULK_FROM, 8,192 ids) for this file by the 2,048 and 4,096 asks
+decide-below: read the pass's own line (generate_ds41, `bulk pass:` and `bulk loans:`): the routes' wait large means the card still, the unions' ms
+  large means the host; name that term before another change
+decide-above: the first ask's setup or the GEMM was priced too high; re-derive the floor with the measured slope

@@ -1619,6 +1619,14 @@ mod gate {
         Ok((slot, ids, v["timings"]["cache_n"].clone()))
     }
 
+    /// The server of an arm with no draft: `BLOOMERY_DRAFT=off`, for a seat with the variable unset serves the DSpark
+    /// file it finds beside the model, and the drafted run is held to these servers' ids.
+    fn plain_server() -> Result<Command, GateError> {
+        let mut cmd = Command::new(Served::exe()?);
+        cmd.env(bloomery_levers::DRAFT, "off");
+        Ok(cmd)
+    }
+
     /// (s4) [`SLOTS_OVER`] slots of [`GATE_CTX`], which the gate card or its
     /// host cannot hold, refused before the load (module header), into
     /// `<dir>/slots-over`.
@@ -1640,7 +1648,7 @@ mod gate {
             &total,
         ];
         let err_log = dir.join("server.err");
-        let mut served = Served::spawn(&args, &dir)?;
+        let mut served = Served::spawn_cmd(plain_server()?, &args, &dir)?;
         let refused = match served.address(&err_log, POLLS, POLL) {
             Ok(addr) => format!("listening on {addr}"),
             Err(e) => e.to_string(),
@@ -1694,7 +1702,7 @@ mod gate {
             },
             || {
                 Ok((
-                    Command::new(Served::exe()?),
+                    plain_server()?,
                     SERVER_ARGS[..8]
                         .iter()
                         .map(|arg| (*arg).to_owned())
@@ -1732,7 +1740,7 @@ mod gate {
         let dir = a.dir.join("ctx-default");
         std::fs::create_dir_all(&dir)?;
         let err_log = dir.join("server.err");
-        let mut served = Served::spawn(&SERVER_ARGS[..8], &dir)?;
+        let mut served = Served::spawn_cmd(plain_server()?, &SERVER_ARGS[..8], &dir)?;
         let mut text = String::new();
         for _ in 0..POLLS {
             text = std::fs::read_to_string(&err_log).unwrap_or_default();
@@ -1819,7 +1827,7 @@ mod gate {
         args.extend(["--slot-save-path", save.as_str()]);
         // The rounds clause counts the seat's rounds: the lever set on this
         // process alone, so the servers below run without it.
-        let mut cmd = Command::new(Served::exe()?);
+        let mut cmd = plain_server()?;
         cmd.env(bloomery_levers::STEP_STATS, "1");
         let mut served = Served::spawn_cmd(cmd, &args, &dir)?;
         println!("slots server pid {}", served.child.id());
@@ -1967,7 +1975,7 @@ mod gate {
         let mut args = SLOTS_SERVER_ARGS.to_vec();
         args.extend(SLOTS_CTX);
         args.extend(["--slot-save-path", save]);
-        let mut served = Served::spawn(&args, &dir)?;
+        let mut served = Served::spawn_cmd(plain_server()?, &args, &dir)?;
         println!("slot-file server pid {}", served.child.id());
         let addr = served.address(&dir.join("server.err"), POLLS, POLL)?;
         let url = |p: &str| format!("http://{addr}{p}");
@@ -2061,7 +2069,7 @@ mod gate {
         let mut args = SLOTS_SERVER_ARGS.to_vec();
         args.extend(SLOTS_CTX);
         args.extend(["--slot-save-path", save]);
-        let mut served = Served::spawn(&args, &dir)?;
+        let mut served = Served::spawn_cmd(plain_server()?, &args, &dir)?;
         println!("cache-file server pid {}", served.child.id());
         let addr = served.address(&dir.join("server.err"), POLLS, POLL)?;
         let url = |p: &str| format!("http://{addr}{p}");
@@ -2150,7 +2158,7 @@ mod gate {
         let total = whole.to_string();
         let mut args = SLOTS_SERVER_ARGS.to_vec();
         args.extend(["--ctx", total.as_str(), "--slot-save-path", save]);
-        let mut served = Served::spawn(&args, &dir)?;
+        let mut served = Served::spawn_cmd(plain_server()?, &args, &dir)?;
         println!("other-context server pid {}", served.child.id());
         let addr = served.address(&dir.join("server.err"), POLLS, POLL)?;
         let url = |p: &str| format!("http://{addr}{p}");
@@ -2384,7 +2392,7 @@ mod gate {
     /// without `--slot-save-path` on it, nothing else: one load.
     fn need_path(a: &Args) -> Result<(), GateError> {
         std::fs::create_dir_all(&a.dir)?;
-        let mut served = Served::spawn(&SERVER_ARGS, &a.dir)?;
+        let mut served = Served::spawn_cmd(plain_server()?, &SERVER_ARGS, &a.dir)?;
         println!("server pid {}", served.child.id());
         let addr = served.address(&a.dir.join("server.err"), POLLS, POLL)?;
         let url = |p: &str| format!("http://{addr}{p}");
@@ -2517,7 +2525,7 @@ mod gate {
     ) -> Result<bool, GateError> {
         let dir = a.dir.join("mmproj-ctx");
         std::fs::create_dir_all(&dir)?;
-        let mut cmd = Command::new(Served::exe()?);
+        let mut cmd = plain_server()?;
         cmd.env("BLOOMERY_RESIDENCY", "off");
         let mut args: Vec<&str> = BP_SERVER_ARGS[..8].to_vec();
         args.extend(["--mmproj", mmproj]);
@@ -2575,7 +2583,7 @@ mod gate {
         let mut ok = true;
         let dir = a.dir.join("mmproj-bp");
         std::fs::create_dir_all(&dir)?;
-        let mut cmd = Command::new(Served::exe()?);
+        let mut cmd = plain_server()?;
         cmd.env("BLOOMERY_RESIDENCY", "off");
         let mut args: Vec<&str> = BP_SERVER_ARGS.to_vec();
         args.extend(["--mmproj", mmproj]);
@@ -2689,7 +2697,7 @@ mod gate {
         let mut args: Vec<&str> = SERVER_ARGS.to_vec();
         args.extend(["--mmproj", mmproj.as_str()]);
         let err_log = dir.join("server.err");
-        let mut served = Served::spawn(&args, &dir)?;
+        let mut served = Served::spawn_cmd(plain_server()?, &args, &dir)?;
         println!("server pid {}", served.child.id());
         let addr = served.address(&err_log, POLLS, POLL)?;
         let url = |p: &str| format!("http://{addr}{p}");
@@ -2768,7 +2776,7 @@ mod gate {
         let dir = a.dir.join("no-mmproj");
         std::fs::create_dir_all(&dir)?;
         let err_log = dir.join("server.err");
-        let mut served = Served::spawn(&SERVER_ARGS, &dir)?;
+        let mut served = Served::spawn_cmd(plain_server()?, &SERVER_ARGS, &dir)?;
         println!("plain server pid {}", served.child.id());
         let addr = served.address(&err_log, POLLS, POLL)?;
         let url = |p: &str| format!("http://{addr}{p}");
@@ -3240,8 +3248,9 @@ mod gate {
         };
         let plain_ids = read_ids(COMPLETION_IDS)?;
         let plain_probe = read_ids(PROBE_IDS)?;
-        let (_, hp) = dspark::draft_hparams()?;
-        let draft_path = dspark::draft_path()?;
+        let target = ref_model_path()?;
+        let (_, hp) = dspark::draft_hparams(&target)?;
+        let draft_path = dspark::draft_path(&target)?;
         let draft_card = dspark::draft_card(Place::Gate)?.spec;
         let draft_device = format!(
             "GPU{}",
@@ -3527,9 +3536,9 @@ mod gate {
     fn tiered(a: &Args, levers: &PlanLevers) -> Result<(), GateError> {
         let reference = gen_tokens(&a.gen_log)?;
         let reference_picks = gen_picks(&a.gen_log)?;
-        let (draft, _) = dspark::draft_hparams()?;
-        let draft_path = dspark::draft_path()?;
         let path = ref_model_path()?;
+        let (draft, _) = dspark::draft_hparams(&path)?;
+        let draft_path = dspark::draft_path(&path)?;
         let on = dspark::draft_seat(Place::Bp, &draft, &path)?;
         let reserve = on.reserve.bytes;
         let split = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -3781,7 +3790,7 @@ mod gate {
                 command: Box::new(
                     || -> Result<(std::process::Command, Vec<String>), GateError> {
                         let args = ["--host", "127.0.0.1", "--place", "gate"].map(str::to_owned);
-                        Ok((std::process::Command::new(Served::exe()?), args.to_vec()))
+                        Ok((plain_server()?, args.to_vec()))
                     },
                 ),
                 slot_ctx: 4096,
@@ -3795,7 +3804,7 @@ mod gate {
         )?;
         let exe = Served::exe()?;
         let err_log = a.dir.join("server.err");
-        let mut served = Served::spawn(&SERVER_ARGS, &a.dir)?;
+        let mut served = Served::spawn_cmd(plain_server()?, &SERVER_ARGS, &a.dir)?;
         println!("server pid {}", served.child.id());
         let addr = served.address(&err_log, POLLS, POLL)?;
         let url = |p: &str| format!("http://{addr}{p}");

@@ -1,5 +1,6 @@
 //! Where the DSpark draft a V4.1 run serves comes from: its file
-//! (`BLOOMERY_DSPARK_MODEL`) and its card (`BLOOMERY_DSPARK_CARD`). The draft
+//! (`BLOOMERY_DSPARK_MODEL`, else the one DSpark file beside the target) and
+//! its card (`BLOOMERY_DSPARK_CARD`). The draft
 //! itself is the session's (`app::arch::deepseek41::Ds41Draft`).
 //!
 //! The draft's card is a card of the plan, by its place in the plan's device
@@ -12,33 +13,31 @@
 //! experts ([`draft_seat`]), and the load opens on that device
 //! (`ds41_draft::open_dspark`).
 
-use std::path::PathBuf;
-
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bloomery_gpu_gates::GateError;
 use bloomery_gpu_gates::generate::{DraftCard, DraftSeat, Place};
 use bloomery_gpu_gates::tier::Tier;
 use gguf::{Gguf, Split};
-use model::arch::dspark::{self, DraftCardBytes, DraftHparams};
-use model::placement::workstation;
+use model::arch::dspark::{self, DraftCardBytes, DraftHparams, HeadAt};
+use model::placement::{Device, workstation};
+use refset::arch::draft::{DSPARK_LEVER, dspark_lever, dspark_pick};
 
-/// The draft file: `$BLOOMERY_DSPARK_MODEL`, which the recipes export from
+/// The draft file of the target at `target`: `$BLOOMERY_DSPARK_MODEL`, else the one DSpark file
+/// beside it ([`dspark_pick`]). The recipes export the first from
 /// the V4.1 profile's `DSPARK_MODEL` (`tools/ref/models/deepseek41.sh`), and under
 /// `ref-paths.sh`'s fixture tier the fixture's own draft. In the fixture tier the file must be a
 /// whole fixture ([`bloomery_gpu_gates::tier`]): a run whose target is a fixture never reads the
 /// real draft, whose `target_layers` point past the fixture's layers.
-pub fn draft_path() -> Result<PathBuf, GateError> {
-    let path = match std::env::var_os("BLOOMERY_DSPARK_MODEL") {
-        Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => {
-            return Err(
-                "BLOOMERY_DSPARK_MODEL unset — export the V4.1 profile's DSPARK_MODEL \
-                  (`. tools/ref/ref-paths.sh` under BLOOMERY_MODEL=deepseek41), as the dspark \
-                  recipes do"
-                    .into(),
-            );
-        }
+pub fn draft_path(target: &Path) -> Result<PathBuf, GateError> {
+    let set = dspark_lever();
+    let picked = dspark_pick(set.as_deref().map(Path::new), target).map_err(|e| e.to_string())?;
+    let Some((path, _)) = picked else {
+        return Err(format!(
+            "no DSpark draft beside {}: put its dspark-*.gguf there, or name it with {DSPARK_LEVER}",
+            target.display()
+        )
+        .into());
     };
     let tier = Tier::from_env()?;
     if tier == Tier::Fixture {
@@ -48,9 +47,10 @@ pub fn draft_path() -> Result<PathBuf, GateError> {
     Ok(path)
 }
 
-/// The draft file's hyperparameters, read from its header alone.
-pub fn draft_hparams() -> Result<(Split, DraftHparams), GateError> {
-    let path = draft_path()?;
+/// The draft file of the target at `target` ([`draft_path`]) and its hyperparameters, read from its
+/// header alone.
+pub fn draft_hparams(target: &Path) -> Result<(Split, DraftHparams), GateError> {
+    let path = draft_path(target)?;
     let draft = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let hp = DraftHparams::read(&draft)?;
     Ok((draft, hp))
@@ -78,21 +78,36 @@ pub fn draft_card(place: Place) -> Result<DraftCard, GateError> {
 /// before any load. A load of the draft always has one: the card is the
 /// stage, a tier, or a reserve-only member of the plan.
 pub fn draft_seat(place: Place, draft: &Split, target: &Path) -> Result<DraftSeat, GateError> {
-    Ok(draft_card(place)?.seat(draft_bytes(draft, target)?))
+    let on = draft_card(place)?;
+    Ok(on.seat(draft_bytes(draft, target, head_at(&on))?))
+}
+
+/// Where a draft on `card` reads the target's head: in place on the stage card, which holds the
+/// target's `output.weight`, and from a copy of its own on any other.
+pub fn head_at(card: &DraftCard) -> HeadAt {
+    if card.at == Device::Card(0) && !card.holder {
+        HeadAt::Target
+    } else {
+        HeadAt::Own
+    }
 }
 
 /// The draft's resident bytes on its card from the two files' headers
 /// (`model::arch::dspark::card_bytes`, the target's head and mask row read
-/// from `target`).
-pub fn draft_bytes(draft: &Split, target: &Path) -> Result<u64, GateError> {
+/// from `target`'s header, the head's bytes counted where `head` makes it a copy).
+pub fn draft_bytes(draft: &Split, target: &Path, head: HeadAt) -> Result<u64, GateError> {
     let t = Split::open(target).map_err(|e| format!("open {}: {e}", target.display()))?;
-    Ok(plan_bytes(draft, &t)?.total())
+    Ok(plan_bytes(draft, &t, head)?.total())
 }
 
 /// The DSpark draft's card bytes from the two files' headers, on the plan's
 /// allocation granule ([`workstation::GRANULE`]): the one formula
 /// [`draft_bytes`] sums and a load is held to (`ds41_draft::open_dspark`).
-pub fn plan_bytes(draft: &Split, target: &Split) -> Result<DraftCardBytes, GateError> {
-    dspark::card_bytes(draft, target, workstation::GRANULE)
+pub fn plan_bytes(
+    draft: &Split,
+    target: &Split,
+    head: HeadAt,
+) -> Result<DraftCardBytes, GateError> {
+    dspark::card_bytes(draft, target, head, workstation::GRANULE)
         .map_err(|e| format!("the DSpark draft's card bytes: {e}").into())
 }

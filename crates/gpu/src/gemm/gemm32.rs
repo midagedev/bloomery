@@ -6,7 +6,9 @@
 //! only in its store:
 //! - `gemm_q8_0p`: Q8_0 in the q8f32 planes (`qs` u32 words, eight per
 //!   block, and `d` the blocks' f16 bits, `q8f32.rs`'s layout) — the dense
-//!   projections, through a one-expert table; `gemm_q8_0p_slab` reads the
+//!   projections, through a one-expert table; `gemm_q8_0p_even` is the
+//!   same over tiles as narrow as spread a matrix of few rows over the
+//!   card ([`narrow_tiles`]); `gemm_q8_0p_slab` reads the
 //!   same planes for a launch of a wave or more whose tiles share its slabs
 //!   ([`Gemm32Kernels::q8_0p_slab`]):
 //!   a slab row's step in one request, its scales eight at a time, and the
@@ -1133,6 +1135,9 @@ macro_rules! nv_frags {
 /// the entry's launch contract and on the route table the host guarantees
 /// was built for this stack and slot count.
 ///
+/// `tile: even` cuts a one-expert table's slots into the launch's `max_tiles`
+/// equal tiles ([`even_tile`]) instead of taking the table's.
+///
 /// The blocks of tile index 0 — there is one per slab whatever the table
 /// holds — first write NaN over their slab's rows of every slot the route
 /// refused, as the K-quant block does.
@@ -1141,6 +1146,7 @@ macro_rules! gemm32_block {
         wt: $kind:ident($($w:ident),+),
         mins: $mins:literal,
         epi: $epi:ident,
+        $(tile: $tile:ident,)?
         params: (
             $q:ident, $d:ident, $s:ident, $cols:ident, $tiles:ident, $n_tiles:ident,
             $n_experts:ident, $rows:ident, $kb:ident, $steps:ident, $act_cols:ident,
@@ -1212,19 +1218,12 @@ macro_rules! gemm32_block {
                 }
             }
         }
-        // SAFETY: n_tiles.len() >= 2 by the launch contract.
-        if tile >= unsafe { *$n_tiles.get_unchecked(0) } as usize {
-            return; // block-uniform: the grid's bound is the table's worst case
-        }
-        // SAFETY: tile < n_tiles <= max_tiles, and tiles.len() >= 2*max_tiles.
-        let (e, packed) = unsafe {
-            (
-                *$tiles.get_unchecked(2 * tile) as usize,
-                *$tiles.get_unchecked(2 * tile + 1),
-            )
+        // Block-uniform: the grid's bound is the tiles' worst case.
+        let Some((e, start, len)) =
+            gemm32_block!(@tile [$($tile)?] tile, $tiles, $n_tiles, $n_slots, $max_tiles)
+        else {
+            return;
         };
-        let (start, len) = tile_parts(packed);
-        let (start, len) = (start as usize, len as usize);
         let tid = thread::threadIdx_x() as usize;
         let lane = warp::lane_id() as usize;
         let wid = tid / 32;
@@ -1291,6 +1290,32 @@ macro_rules! gemm32_block {
             nt_live,
             votes
         );
+    }};
+    // Tile `tile` as `(expert, first index, length)`, or `None` past the live ones: the table's.
+    (@tile [] $tile:ident, $tiles:ident, $n_tiles:ident, $n_slots:ident, $max_tiles:ident) => {{
+        // SAFETY: n_tiles.len() >= 2 by the launch contract.
+        if $tile >= unsafe { *$n_tiles.get_unchecked(0) } as usize {
+            None
+        } else {
+            // SAFETY: tile < n_tiles <= max_tiles, and tiles.len() >= 2*max_tiles.
+            let (e, packed) = unsafe {
+                (
+                    *$tiles.get_unchecked(2 * $tile) as usize,
+                    *$tiles.get_unchecked(2 * $tile + 1),
+                )
+            };
+            let (start, len) = tile_parts(packed);
+            Some((e, start as usize, len as usize))
+        }
+    }};
+    // The launch's own, `max_tiles` of a one-expert table ([`even_tile`]).
+    (@tile [even] $tile:ident, $tiles:ident, $n_tiles:ident, $n_slots:ident, $max_tiles:ident) => {{
+        // SAFETY: n_tiles.len() >= 2 by the launch contract. The fill made at most
+        // ceil(n_slots / GEMM_BN) tiles of one expert, and `tiles` is whole tiles of two words
+        // (`GemmRoute::new`), so the contract's 32 · tiles.len() >= n_slots holds them all.
+        let listed = unsafe { one_expert_listed($tiles, $n_tiles) };
+        even_tile($tile, listed, $n_slots as usize, $max_tiles as usize)
+            .map(|(start, len)| (0usize, start, len))
     }};
     (
         @walk $mode:ident, $nx:expr, $acc:ident, $off:ident, nvfp4p($qs:ident, $e:ident, $sc:ident),
@@ -1655,10 +1680,11 @@ impl Gemm32Launch {
         let n_slots = route
             .filled
             .ok_or_else(|| GpuError::state(what, "a filled route table (enqueue_route first)"))?;
-        if rows == 0 || !rows.is_multiple_of(16) {
+        let tile = model::placement::kernels::GEMM_ROWS;
+        if rows == 0 || !rows.is_multiple_of(tile) {
             return Err(GpuError::shape(
                 what,
-                format!("rows_per_expert must be a positive multiple of 16, got {rows}"),
+                format!("rows_per_expert must be a positive multiple of {tile}, got {rows}"),
             ));
         }
         let n_rows = route.n_experts * rows;
@@ -1894,6 +1920,18 @@ macro_rules! launch_gemm32 {
     }};
 }
 
+/// The equal tiles a launch of `row_tiles` slabs over `n_slots` slots of a one-expert table takes on a card
+/// of `sms` SMs: tiles of 8, 16 or 32 columns, the narrowest whose blocks are at most one an SM, or `None`
+/// where that is no narrower than the table's own. A matrix of few rows otherwise makes fewer blocks than
+/// the card has SMs, and each walks 64 columns alone.
+fn narrow_tiles(row_tiles: usize, n_slots: usize, sms: usize) -> Option<usize> {
+    [8, 16, 32]
+        .into_iter()
+        .map(|cols| n_slots.div_ceil(cols))
+        .find(|&tiles| row_tiles * tiles <= sms)
+        .filter(|&tiles| tiles > n_slots.div_ceil(GEMM_BN))
+}
+
 /// The two entries a Q8_0-plane launch can run, for a caller that names one
 /// instead of taking [`Gemm32Kernels::q8_0p_slab`]'s rule
 /// ([`Gemm32Kernels::enqueue_gemm32_entry`]). Both give the same bits.
@@ -1943,6 +1981,34 @@ impl Gemm32Kernels {
             crate::tensor::check_alignment::<U32x4, _>(what, "Q8_0 scale plane", d.buf())?;
         }
         Ok(slab)
+    }
+
+    /// The tiles a Q8_0-plane launch inside one wave of the slab entry takes over `n_slots` slots of a
+    /// one-expert table and `rows` rows (`gemm_q8_0p_even`), or `None` where it takes the table's own
+    /// (`gemm_q8_0p`).
+    #[must_use]
+    pub fn q8_0p_even(&self, rows: usize, n_slots: usize) -> Option<usize> {
+        narrow_tiles(rows.div_ceil(GEMM_BM), n_slots, self.sms)
+    }
+
+    /// `g` over a one-expert table in tiles narrow enough to spread a matrix of few rows over the card
+    /// ([`narrow_tiles`]), or `None` where the table's own tiles are to run.
+    fn narrow(
+        &self,
+        what: &'static str,
+        g: &Gemm32Launch,
+    ) -> Result<Option<Gemm32Launch>, GpuError> {
+        if g.n_experts != 1 {
+            return Ok(None);
+        }
+        let Some(tiles) = self.q8_0p_even(g.rows as usize, g.n_slots as usize) else {
+            return Ok(None);
+        };
+        Ok(Some(Gemm32Launch {
+            grid: launch_u32(what, "grid", g.row_tiles as usize * tiles)?,
+            max_tiles: launch_u32(what, "max_tiles", tiles)?,
+            ..*g
+        }))
     }
 
     /// Enqueue `y[s][r] = Σ_k w[e(s)][r][k] · x[c(s)][k]` for every slot of
@@ -1995,6 +2061,24 @@ impl Gemm32Kernels {
                     } else {
                         launch!(prepare_gemm_q8_0p_slab, gemm_q8_0p_slab, qs.buf(), d.buf());
                     }
+                } else if let Some(g) = force
+                    .is_none()
+                    .then(|| self.narrow("Gemm32Kernels::enqueue_gemm32", &g))
+                    .transpose()?
+                    .flatten()
+                {
+                    let cfg = LaunchConfig1D::new(g.grid, GEMM32_THREADS_U32, 0);
+                    launch_gemm32!(
+                        self,
+                        stream,
+                        cfg,
+                        g,
+                        (act, route, y),
+                        prepare_gemm_q8_0p_even,
+                        gemm_q8_0p_even,
+                        qs.buf(),
+                        d.buf()
+                    );
                 } else {
                     launch!(prepare_gemm_q8_0p, gemm_q8_0p, qs.buf(), d.buf());
                 }
@@ -2121,6 +2205,19 @@ impl Gemm32Kernels {
                     launch!(
                         prepare_gemm_q8_0p_slab_bf16,
                         gemm_q8_0p_slab_bf16,
+                        qs.buf(),
+                        d.buf()
+                    );
+                } else if let Some(g) = self.narrow(what, &g)? {
+                    let cfg = LaunchConfig1D::new(g.grid, GEMM32_THREADS_U32, 0);
+                    launch_gemm32!(
+                        self,
+                        stream,
+                        cfg,
+                        g,
+                        (act, route, y),
+                        prepare_gemm_q8_0p_even_bf16,
+                        gemm_q8_0p_even_bf16,
                         qs.buf(),
                         d.buf()
                     );
@@ -2466,5 +2563,23 @@ impl Gemm32Kernels {
             act,
             fault,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_matrix_of_few_rows_takes_the_narrowest_tiles_that_fit_the_card() {
+        // 256 rows by 512 columns on 170 SMs: 16 blocks of the table's tiles, 128 of 8 columns.
+        assert_eq!(narrow_tiles(2, 512, 170), Some(64));
+        assert_eq!(narrow_tiles(4, 512, 170), Some(32));
+        // At 48 SMs only the widest of the narrow tiles fits; past a block an SM at that, the table's.
+        assert_eq!(narrow_tiles(2, 512, 48), Some(16));
+        assert_eq!(narrow_tiles(12, 512, 170), None);
+        // One n-tile is one tile either way.
+        assert_eq!(narrow_tiles(2, 8, 170), None);
+        assert_eq!(narrow_tiles(2, 9, 170), Some(2));
     }
 }

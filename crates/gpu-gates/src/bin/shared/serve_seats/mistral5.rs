@@ -72,6 +72,7 @@ use bloomery_gpu_mistral5::body::seq::{
 };
 use bloomery_gpu_mistral5::body::walk::{self, MtpWalk};
 use bloomery_levers::DraftWord;
+use gguf::arch::nemochonk;
 use gguf::{GgmlType, Split};
 use model::arch::Arch;
 use model::arch::mistral5::hparams::Hparams;
@@ -79,7 +80,7 @@ use model::arch::mistral5::place::{
     DEFAULT_DRAFT_DEPTH, PlanInputs, draft_depth, plan_inputs, plan_inputs_drafted, ship,
 };
 use model::arch::models::ReasoningFormat;
-use model::arch::models::mistral5::{CHAT_TEMPLATE, owns_template};
+use model::arch::models::mistral5::{CHAT_TEMPLATE, is_llama_cpp_template, owns_template};
 use model::placement::{PlacementError, Plan, PlanLevers};
 use runtime::BestPick as _;
 use runtime::Target as _;
@@ -178,6 +179,39 @@ fn found_of(path: &Path, header: &Split) -> Result<Option<Found>, GateError> {
     }))
 }
 
+/// The GGUF model `read` as this seat serves it. A file that carries the chat template llama.cpp's converter
+/// writes is served the row's ([`CHAT_TEMPLATE`]), as a folder is; any other template is the file's own word. A
+/// `nemochonk` file's lines say so once, with the checkpoint's facts the file does not hold.
+fn of_file(path: &Path, mut read: Read) -> Read {
+    let theirs = read
+        .split
+        .value("tokenizer.chat_template")
+        .and_then(gguf::Value::as_str)
+        .is_some_and(is_llama_cpp_template);
+    if FOUND.get().is_none() {
+        let word = read.split.file_architecture();
+        if word == Some(nemochonk::ARCH) {
+            eprintln!(
+                "{FAMILY}: {} is a {} file: {}",
+                path.display(),
+                nemochonk::ARCH,
+                nemochonk::stated_line(&read.split)
+            );
+        }
+        if theirs {
+            eprintln!(
+                "{FAMILY}: the file's chat template is llama.cpp's own; prompts are rendered by the \
+                 model's (mistral-common's), as for a checkpoint folder"
+            );
+        }
+    }
+    if theirs {
+        let own = gguf::Value::String(CHAT_TEMPLATE.to_owned());
+        read.split = read.split.with_overlay("tokenizer.chat_template", own);
+    }
+    read
+}
+
 /// The types of the tensors `header` holds.
 fn types_of(header: &Split) -> impl Iterator<Item = GgmlType> {
     header.iter_tensors().map(|(_, t)| t.ty)
@@ -226,7 +260,7 @@ impl Family for Mistral5 {
 
     /// A checkpoint folder of a `mistral5` model ([`super::folder::open`]): its located header
     /// (the tokenizer's keys, the chat template and the sampling defaults among them), tokenizer
-    /// and part source; a path that is not a directory is a GGUF split. The model's next-token
+    /// and part source; a path that is not a directory is a GGUF split ([`of_file`]). The model's next-token
     /// block is looked for once here ([`FOUND`]), which the draft's default reads.
     fn read_model(path: &Path) -> Result<Read, GateError> {
         let read = if path.is_dir() {
@@ -237,7 +271,7 @@ impl Family for Mistral5 {
                 source: Some(f.source),
             }
         } else {
-            tiered::read_file(path)?
+            of_file(path, tiered::read_file(path)?)
         };
         if FOUND.get().is_none() {
             let found = found_of(path, &read.split)?;
@@ -281,7 +315,9 @@ impl Family for Mistral5 {
                 found.path.display()
             )
         })?;
-        walk::arm_source(s.model_mut(), &source, &found.hp, found.reserve)?;
+        if let Some(line) = walk::arm_source(s.model_mut(), &source, &found.hp, found.reserve)? {
+            println!("{line}");
+        }
         eprintln!(
             "draft: the next-token block of {} from {}, {} drafts a window (BLOOMERY_DRAFT=off \
              runs plain steps)",

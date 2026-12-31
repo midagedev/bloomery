@@ -10,13 +10,25 @@
 //!
 //! The fixture tier's model is the NVFP4 cut of `nvidia/Qwen3.8-27B-NVFP4` (`tools/fixture-cuts/qwen38nv.json`: layers 0 to
 //! 3, a folder in its stored bits) and its GGUF twin, which mainline's converter makes of the cut (`tools/ref/models/
-//! qwen38nv.sh`); the twin is the file mainline reads, as it reads no folder and ik reads no NVFP4. Three fixture-oracle
+//! qwen38nv.sh`); the twin is the file mainline reads, as it reads no folder and ik reads no NVFP4. Four fixture-oracle
 //! clauses (module `nv`) hold that route: G3, ours on the twin against mainline's forced-logits rows, within bands that are
 //! multiples of the oracle's own CPU floor; G4, ours on the folder with its FP8 projections read as Q8_0 equal bit for bit
 //! to ours on the twin, which is the folder map's bytes held to the converter's; G5, ours on the folder as a server opens
 //! it, which on a card with FP8 products keeps those projections as FP8, against ours on the twin within a derived band,
-//! and bit for bit on any other. Clauses (a) to (f) run on the real file in the real tier only (the
+//! and bit for bit on any other; G6, ours on the twin with its attention on the tensor-core pass of two rows a block
+//! (`BLOOMERY_QWEN35_FLASH=rows`), within G3's bands of mainline and a pass of five rows its five steps. Clauses (a) to (f) run on the real file in the real tier only (the
 //! family's rotation schedules them); the fixture tier holds no run of them on any file.
+//!
+//! The twin clauses (module `twin`, real tier, `--only t` alone) hold the prompt pass that reads each low-bit matrix as NVFP4
+//! made on the card (`BLOOMERY_PASS_WEIGHTS=fp4`), and the two words that round one side alone (`fp4-weights`, `fp4-rows`), against the same file's load on its own values. They read no reference set,
+//! so they run on any low-bit file of the family by its path. `t_short_is_file`: a prompt under a twin's least rows and the steps after
+//! it, bit for bit. `t_block_is_file`: a first, a middle and the last layer's dense block over more rows than that, within
+//! [`twin::TWIN_BAND`]. `t_long_moves`: a long prompt's last row differs from the file's (the arm ran), within the distance of
+//! two unrelated rows; what it costs in quality is `docs/cards/gsqtwin27-kld.card`'s to say. On a build with no native FP4 product
+//! the word is refused by name (`t_refused`). Mutants: `Wide::twin` never hung (`hang_twin` without its assignment: `t_block_is_file`
+//! reads 0 and `t_long_moves` is red); the up's planes in the gate's slot (`twin_sites` adding every site to the first list: the
+//! first long unit is refused by name); the FFN norm's rows quantized for the file's types (`ffn_front` with `n.gate_ty`: the
+//! same).
 
 #[cfg(feature = "gpu")]
 fn main() -> std::process::ExitCode {
@@ -101,8 +113,8 @@ mod gate {
     /// sets or the twin moved, not the engine.
     const OTHER_ROWS: [usize; 2] = [20, 17];
 
-    /// The Qwen3.8-27B's row: the scalar flash (the file's group of 6 runs the pairs' pass, which has no tensor-core
-    /// form).
+    /// The Qwen3.8-27B's row: the scalar flash (the file's group of 6 opens on the pairs' pass; its tensor-core pass is
+    /// the fixture tier's G6).
     const ROW: Row = Row {
         gate: "gate_qwen35_dense",
         model: MODEL,
@@ -122,13 +134,152 @@ mod gate {
     /// The real tier runs the real file's clauses and leaves the cut's to the fixture tier by name; the fixture tier runs
     /// the cut's.
     pub fn run() -> Result<(), GateError> {
+        let only = std::env::args().skip_while(|a| a != "--only").nth(1);
         match Tier::from_env()? {
+            Tier::Real if only.as_deref() == Some("t") => super::twin::run(),
             Tier::Real => {
                 dense_e2e::run::<Qwen38d>(&ROW)?;
+                if only.is_none() {
+                    super::twin::run()?;
+                }
                 super::nv::declare()
             }
             Tier::Fixture => super::nv::run(),
         }
+    }
+}
+
+/// The module doc's twin clauses.
+#[cfg(feature = "gpu")]
+mod twin {
+    use super::q35_clauses::lcg_ids;
+    use bloomery_gpu::arch::qwen3moe::{Body35, Open35};
+    use bloomery_gpu::kv_format::KvQ8;
+    use bloomery_gpu::model::StepMode;
+    use bloomery_gpu_gates::rel::rel;
+    use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path, verdict};
+    use bloomery_levers::PassWeights;
+    use std::path::Path;
+
+    /// The distance of a dense block's rows between the two loads. [derived, no reading yet] The body gate of Muse Glimmer's
+    /// `TWIN_BAND`: 0.23 to 0.28 on simulated blocks of random low-bit matrices, past 1 for a block that reads another matrix.
+    pub(super) const TWIN_BAND: f64 = 0.4;
+    /// What a block with four bits on either side is past. [derived, no reading yet] The same gate's `ROUNDED_LEAST`.
+    const ROUNDED_LEAST: f64 = 0.03;
+    /// The rows of the block clause and the ids of the long prompt, no multiple of a tile or a block, and a prompt under a
+    /// twin's least rows; steps after each.
+    const LONG: usize = 1_333;
+    const SHORT: usize = 100;
+    const STEPS: usize = 4;
+
+    /// What one load leaves: the short prompt's rows and its steps', the blocks' own outputs by layer, the long
+    /// prompt's last row.
+    struct Side {
+        short: Vec<Vec<f32>>,
+        blocks: Vec<(usize, Vec<f32>)>,
+        long: Vec<f32>,
+    }
+
+    fn side(path: &Path, weights: PassWeights) -> Result<Side, GateError> {
+        let o = Open35 {
+            ctx: 2 * LONG,
+            mma: false,
+            ubatch: LONG,
+            kv: KvQ8::F16,
+            media: false,
+            weights,
+        };
+        let (mut m, split) = super::qwen35_open::open_options(path, o, &|_| {})?;
+        let hidden = split
+            .find("blk.0.ffn_gate.weight")
+            .map(|(_, t)| t.dims[0] as usize)
+            .ok_or("the file holds no blk.0.ffn_gate.weight")?;
+        drop(split);
+        m.set_mode(StepMode::Eager);
+        let ids = lcg_ids(LONG, m.n_vocab()?);
+        let mut tok = <Body35 as app::Prompt>::prompt(&mut m, &ids[..SHORT])?;
+        let mut short = vec![m.logits()?];
+        for _ in 0..STEPS {
+            tok = m.step(&[tok])?;
+            short.push(m.logits()?);
+        }
+        let layers = m.layers().len();
+        // Rows of independent values about 1 in size: the block norms its input, so their scale is not the clause's.
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let inp: Vec<f32> = (0..LONG * hidden)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+            })
+            .collect();
+        let mut blocks = Vec::new();
+        for l in [0, layers / 2, layers - 1] {
+            let out = m.ffn_rows_wide(l, &inp)?.l_out;
+            blocks.push((l, out.iter().zip(&inp).map(|(o, x)| o - x).collect()));
+        }
+        m.reset()?;
+        <Body35 as app::Prompt>::prompt(&mut m, &ids)?;
+        let long = m.logits()?;
+        Ok(Side {
+            short,
+            blocks,
+            long,
+        })
+    }
+
+    pub fn run() -> Result<(), GateError> {
+        let path = ref_model_path()?;
+        println!("(t) the prompt pass over NVFP4 twins of {}", path.display());
+        if !bloomery_gpu::NATIVE_FP4 {
+            let said = side(&path, PassWeights::Fp4).err().map(|e| e.to_string());
+            let said = said.unwrap_or_default();
+            let ok = said.contains("BLOOMERY_PASS_WEIGHTS=fp4")
+                && said.contains("no native FP4 product");
+            println!("  t_refused: {said:?} {}", verdict(ok));
+            return if ok { Ok(()) } else { Err(checks_failed()) };
+        }
+        let file = side(&path, PassWeights::File)?;
+        let bits = |a: &[f32], b: &[f32]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+        };
+        let mut ok = true;
+        for word in [
+            PassWeights::Fp4,
+            PassWeights::Fp4Weights,
+            PassWeights::Fp4Rows,
+        ] {
+            println!(" {}:", word.as_str());
+            let twin = side(&path, word)?;
+            let same = (file.short.iter().zip(&twin.short))
+                .filter(|(a, b)| bits(a, b))
+                .count();
+            let short = same == STEPS + 1;
+            println!(
+                "  t_short_is_file: {same}/{} rows of a prompt of {SHORT} ids and its steps bit for bit {}",
+                STEPS + 1,
+                verdict(short)
+            );
+            ok &= short;
+            for ((l, a), (_, b)) in file.blocks.iter().zip(&twin.blocks) {
+                let d = rel(b, a);
+                let block = d > ROUNDED_LEAST && d < TWIN_BAND;
+                println!(
+                    "  t_block_is_file: layer {l}, {LONG} rows, distance {d:.3e} (above {ROUNDED_LEAST:.1e}, band {TWIN_BAND:.1e}) {}",
+                    verdict(block)
+                );
+                ok &= block;
+            }
+            let d = rel(&twin.long, &file.long);
+            let long = d > 0.0 && d < 1.0;
+            println!(
+                "  t_long_moves: the last row of {LONG} ids, distance {d:.3e} (above 0, under 1) {}",
+                verdict(long)
+            );
+            ok &= long;
+        }
+        if ok { Ok(()) } else { Err(checks_failed()) }
     }
 }
 
@@ -154,7 +305,8 @@ mod nv {
     const G3: &str = "g3_twin_against_mainline";
     const G4: &str = "g4_folder_is_twin";
     const G5: &str = "g5_served_folder_against_twin";
-    const DECLARED: usize = 3;
+    const G6: &str = "g6_row_flash_against_mainline";
+    const DECLARED: usize = 4;
 
     /// The cache both clauses load with: the sets' context (a 4,096-id prompt and 31 forced steps fit) at the real
     /// file's gate ubatch, f16 K/V, the scalar flash (the model's group of 6 query heads runs the pairs' pass).
@@ -215,12 +367,13 @@ mod nv {
             ubatch: U_GATE,
             kv: KvQ8::F16,
             media: false,
+            weights: bloomery_levers::PassWeights::File,
         }
     }
 
     /// The real tier leaves the clauses to the fixture tier, each a [`tier::FIXTURE_ONLY`] line the batch counts.
     pub fn declare() -> Result<(), GateError> {
-        for clause in [G3, G4, G5] {
+        for clause in [G3, G4, G5, G6] {
             tier::run_clause(clause, Tag::FixtureOracle)?;
         }
         tier::expect_fixture_oracle(GATE, DECLARED)?;
@@ -251,12 +404,12 @@ mod nv {
             )
             .into());
         }
-        // `--only g3|g4|g5` runs one clause (the FAIL-first mutants' loop); no flag runs all.
+        // `--only g3|g4|g5|g6` runs one clause (the FAIL-first mutants' loop); no flag runs all.
         let only = std::env::args().skip_while(|a| a != "--only").nth(1);
         if let Some(o) = &only
-            && !["g3", "g4", "g5"].contains(&o.as_str())
+            && !["g3", "g4", "g5", "g6"].contains(&o.as_str())
         {
-            return Err(format!("--only {o}: a clause is one of g3, g4, g5").into());
+            return Err(format!("--only {o}: a clause is one of g3, g4, g5, g6").into());
         }
         let want = |c: &str| only.as_deref().is_none_or(|o| o == c);
         let sets = [(NV_P64, 64usize), (NV_P4096, 4096usize)];
@@ -287,6 +440,9 @@ mod nv {
             within_budget("the served folder", &served, budget)?;
             ok &= g5(&served, &twin_side, sets)?;
         }
+        if want("g6") && tier::run_clause(G6, Tag::FixtureOracle)? {
+            ok &= g6(twin, sets)?;
+        }
         if only.is_none() {
             tier::expect_fixture_oracle(GATE, DECLARED)?;
         }
@@ -304,6 +460,14 @@ mod nv {
 
     fn load_twin(path: &Path) -> Result<Qwen35moeModel, GateError> {
         super::qwen35_open::open_options(path, options(), &|_| {}).map(|(m, _)| m)
+    }
+
+    /// The twin with its attention on the two-row tensor-core pass.
+    fn load_row_flash(path: &Path) -> Result<Qwen35moeModel, GateError> {
+        let mut m = load_twin(path)?;
+        let layers = m.set_row_flash(true)?;
+        println!("  attention layers on the two-row pass: {layers}");
+        Ok(m)
     }
 
     /// The checkpoint folder at `path` with every FP8 projection read as Q8_0, as the twin stores them.
@@ -432,6 +596,25 @@ mod nv {
             ok &= dense_e2e::oracle(ours, bands, (*name, *prompt), (set, cpu), i)?;
         }
         Ok(ok)
+    }
+
+    /// G6: the twin with its attention on the two-row tensor-core pass. A pass of five rows, which that pass takes as two
+    /// pairs and a row alone, leaves the logits, the tokens and the stores of its five steps bit for bit, eager and in the
+    /// graph; and both sets' rows are within G3's bands of mainline's. The queries' rounding to f16 is at
+    /// most 2^-11 of a value (4.9e-4), a twentieth of the least of those bands' terms: in quadrature it adds nothing.
+    fn g6(twin: &Path, sets: [(&str, usize); 2]) -> Result<bool, GateError> {
+        println!("(G6) the twin with its attention on the two-row pass");
+        let toks: Vec<u32> = NvForcedLogits::open(&data_dir().join(NV_P64))?
+            .prompt
+            .iter()
+            .take(5)
+            .copied()
+            .collect();
+        let paths = {
+            let mut m = load_row_flash(twin)?;
+            super::q35_clauses::paths(&mut m, &toks)?.0
+        };
+        Ok(g3(&run_side(twin, load_row_flash)?, sets)? && paths)
     }
 
     /// Where two runs of the same rows differ, bit for bit. A NaN in either reads as a difference unless both bit patterns

@@ -32,7 +32,7 @@ pub use body::{
 pub use host::{HostHead, HostSeq, HostShape, attach as attach_host};
 pub use pass::{
     PASS_ROWS, PASS_ROWS_MAX, PassShape, attach_shaped as attach_pass_shaped, dense_fallback,
-    pass_bytes_of, prompt_tapped, unit_rows,
+    pass_bytes_of, prompt_on_card, prompt_tapped, unit_rows,
 };
 pub use prefill::{
     PrefillMode, pass_shape, prefill_inputs_shaped, prefill_mode, prompt, prompt_steps,

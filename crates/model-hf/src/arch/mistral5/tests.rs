@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 
 use gguf::write::Layout;
@@ -96,7 +95,7 @@ fn checkpoint() -> Checkpoint {
     Checkpoint::parse(&params()).unwrap()
 }
 
-fn plan(entries: &Entries) -> Result<Planning<Infallible>, folder::Error> {
+fn plan(entries: &Entries) -> Result<Planning<super::Step>, folder::Error> {
     let ck = checkpoint();
     let config = ck.quant_config(Path::new("")).unwrap();
     folder::plan_tensors(&ck, &config, entries, false, Keep::InPlace)
@@ -436,6 +435,60 @@ fn the_header_reads_as_the_model_crates_hparams() {
     );
 }
 
+#[path = "../../../../model/tests/common/header_tables.rs"]
+mod header_tables;
+
+/// llama.cpp's GGUF of the model (the published IQ3_XXS file's header with its next-token block's,
+/// `crates/model/tests/nemochonk_*`) opens as the header the folder gives: the same keys of the
+/// model with the same values, so the facts the reader states are `params.json`'s, and the same
+/// tensors of the same dims.
+#[test]
+fn the_published_ggufs_header_is_the_folders() {
+    let ck = checkpoint();
+    let kvs = super::super::trunk::header(ARCHITECTURE, &ck.keys);
+    let decls = plan(&released()).unwrap().planned;
+    let decls = decls.iter().map(|t| t.decl.clone()).collect();
+    let layout = Layout::new(&kvs, decls).unwrap();
+    let folder = gguf::Split::header_only(PathBuf::from("mistral5.gguf"), &layout).unwrap();
+    let trunk = (
+        include_str!("../../../../model/tests/nemochonk_hdr.kv.json"),
+        include_str!("../../../../model/tests/nemochonk_tensors.tsv"),
+    );
+    let file = gguf::Split::from_headers(vec![
+        header_tables::shard_of("hf-trunk", trunk.0, trunk.1),
+        header_tables::shard_of(
+            "hf-block",
+            include_str!("../../../../model/tests/nemochonk_mtp_hdr.kv.json"),
+            include_str!("../../../../model/tests/nemochonk_mtp_tensors.tsv"),
+        ),
+    ])
+    .unwrap();
+    let keys = |s: &gguf::Split| -> BTreeMap<String, String> {
+        s.keys()
+            .iter()
+            .filter(|(k, _)| k.starts_with("mistral5."))
+            .map(|(k, v)| (k.clone(), format!("{v:?}")))
+            .collect()
+    };
+    assert_eq!(keys(&file), keys(&folder));
+    let tensors = |s: &gguf::Split| -> BTreeMap<String, Vec<u64>> {
+        s.iter_tensors()
+            .map(|(_, t)| (t.name.clone(), t.dims.clone()))
+            .collect()
+    };
+    assert_eq!(tensors(&file), tensors(&folder));
+    assert_eq!(Hparams::read(&file).unwrap(), ck.hp);
+    // Without the block's file, the model without a draft.
+    let alone = header_tables::header_of("hf-alone", trunk.0, trunk.1);
+    let undrafted = Hparams {
+        n_layer: 40,
+        n_nextn: 0,
+        mtp: None,
+        ..ck.hp
+    };
+    assert_eq!(Hparams::read(&alone).unwrap(), undrafted);
+}
+
 #[test]
 fn a_name_the_map_does_not_know_is_refused_by_name() {
     let tensor = |name: &str| (name.to_string(), Dtype::Bf16, vec![8usize]);
@@ -771,7 +824,7 @@ mod flash {
         from_params(json("mistral5-flash-params.json")).unwrap()
     }
 
-    fn planned(entries: &Entries) -> Result<Planning<Infallible>, folder::Error> {
+    fn planned(entries: &Entries) -> Result<Planning<super::Step>, folder::Error> {
         // This folder keeps its eight-bit words whatever the card reads.
         let ck = Checkpoint::parse(&params()).unwrap().for_six();
         let config = ck.quant_config(Path::new("")).unwrap();

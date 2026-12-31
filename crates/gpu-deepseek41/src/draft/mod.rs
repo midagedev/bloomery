@@ -1,10 +1,12 @@
 //! The DSpark draft on its own card, V4.1's side of the common owner
 //! ([`bloomery_gpu::dspark`]): the draft file's tensors and the two the
-//! target lends it ([`load`]), the layers' context append ([`kv`]) and the
+//! target lends it ([`load`]: its embedding rows, and its output projection,
+//! read in place on the target's card and from a copy on another), the
+//! layers' context append ([`kv`]) and the
 //! block pass over `[id_last, mask × (w − 1)]` ([`block`]), which
 //! [`layers::V41Layers`] runs as the owner's
 //! [`DraftLayers`](bloomery_gpu::dspark::DraftLayers). [`open`] moves fc, the
-//! head and the Markov tables out of the weights into the owner's inputs and
+//! head's norm and the Markov tables out of the weights into the owner's inputs and
 //! builds [`DraftBody`], the owner over these layers: the sequence of calls,
 //! the positions' rules and the graphs per shape are
 //! [`DsparkBody`](bloomery_gpu::dspark::DsparkBody)'s. [`held`] counts the
@@ -50,6 +52,7 @@ pub mod load;
 use std::sync::Arc;
 
 use bloomery_gpu::dspark::DsparkBody;
+use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError};
 use gguf::Split;
 use model::arch::dspark::{DraftHeld, shape};
@@ -62,17 +65,58 @@ const WHAT: &str = "draft";
 /// V4.1's draft: the common owner over [`V41Layers`].
 pub type DraftBody = DsparkBody<V41Layers>;
 
-/// Open V4.1's draft on `gpu`: the owner's inputs moved out of `weights`
-/// ([`load::owner_inputs`]), the layers over the rest (the target's file
-/// `target` serves each block's first-id embedding row) and the owner over
-/// both. Load-time only.
-pub fn open(
+/// Open V4.1's draft on `gpu`, its projection its own copy: `weights` loaded with
+/// [`HeadAt::Own`](model::arch::dspark::HeadAt::Own), refused by name without one. The owner's
+/// inputs are moved out of `weights` ([`load::owner_inputs`]), the layers built over the rest (the
+/// target's file `target` serves each block's first-id embedding row) and the owner over both.
+/// Load-time only.
+pub fn open(gpu: &Gpu, weights: DraftWeights, target: Arc<Split>) -> Result<DraftBody, GpuError> {
+    // SAFETY: no target's weights are read, and the body's layers hold `weights` from here on: the
+    // body drops its graphs before them and nothing replaces them.
+    unsafe { build(gpu, weights, None, target) }
+}
+
+/// [`open`] with the draft's projection the target's own, read in place in `held`, the target's
+/// weights: `gpu` is another `Gpu` of the card they stand on, else refused by name. A copy
+/// `weights` holds is read instead. Load-time only.
+///
+/// # Safety
+///
+/// The returned draft runs no call after `held` is moved off the card, replaced or freed.
+pub unsafe fn open_beside(
+    gpu: &Gpu,
+    weights: DraftWeights,
+    (of, held): (&Gpu, &Weights),
+    target: Arc<Split>,
+) -> Result<DraftBody, GpuError> {
+    if of.context().cu_ctx() != gpu.context().cu_ctx() {
+        return Err(GpuError::Shape {
+            what: WHAT,
+            detail: "the target's output is read in place on its card's context; the draft opened \
+                     on another card"
+                .to_string(),
+        });
+    }
+    // SAFETY: this fn's contract for `held`, whose context the check above holds `gpu` to; the
+    // draft's own weights as in `open`.
+    unsafe { build(gpu, weights, Some(held), target) }
+}
+
+/// The body over `weights` and, where they hold no copy of it, `held`'s projection.
+///
+/// # Safety
+///
+/// As [`load::owner_inputs`] for `held`.
+unsafe fn build(
     gpu: &Gpu,
     mut weights: DraftWeights,
+    held: Option<&Weights>,
     target: Arc<Split>,
 ) -> Result<DraftBody, GpuError> {
     let shape = shape(weights.hp());
-    let (fc, head, embed) = load::owner_inputs(&mut weights)?;
+    // SAFETY: this fn's contract for `held`; `weights` move into the layers the body holds, and a
+    // moved `Weights` leaves its device buffers where they are.
+    let (fc, head, embed) = unsafe { load::owner_inputs(gpu, &mut weights, held) }?;
     let layers = V41Layers::new(gpu, weights, target)?;
     DsparkBody::new(gpu, &shape, layers, fc, head, embed)
 }

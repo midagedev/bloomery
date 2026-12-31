@@ -43,6 +43,7 @@ pub const MTP_WINDOWS: &str = "BLOOMERY_MTP_WINDOWS";
 pub const MTP_WIDTH: &str = "BLOOMERY_MTP_WIDTH";
 pub const RESIDENCY: &str = "BLOOMERY_RESIDENCY";
 pub const NODE_LEND: &str = "BLOOMERY_NODE_LEND";
+pub const FP4_DENSE: &str = "BLOOMERY_FP4_DENSE";
 pub const METAL_BREADCRUMB: &str = "BLOOMERY_METAL_BREADCRUMB";
 pub const METAL_MX8: &str = "BLOOMERY_METAL_MX8";
 pub const HOSTSTREAM: &str = "BLOOMERY_HOSTSTREAM";
@@ -56,6 +57,9 @@ pub const ROUTE_TRACE: &str = "BLOOMERY_ROUTE_TRACE";
 pub const WARM_PROFILE: &str = "BLOOMERY_WARM_PROFILE";
 pub const QWEN38_EXPERTS: &str = "BLOOMERY_QWEN38_EXPERTS";
 pub const QWEN38_NARROW: &str = "BLOOMERY_QWEN38_NARROW";
+pub const QWEN38_HC: &str = "BLOOMERY_QWEN38_HC";
+pub const QWEN35_TILE: &str = "BLOOMERY_QWEN35_TILE";
+pub const QWEN35_FLASH: &str = "BLOOMERY_QWEN35_FLASH";
 pub const QWEN3_KV: &str = "BLOOMERY_QWEN3_KV";
 pub const KV_FLOOR: &str = "BLOOMERY_KV_FLOOR";
 pub const KV_HOST: &str = "BLOOMERY_KV_HOST";
@@ -75,6 +79,9 @@ pub const TP_NODES: &str = "BLOOMERY_TP_NODES";
 pub const LINK_PUMP: &str = "BLOOMERY_LINK_PUMP";
 pub const WORD_OPS: &str = "BLOOMERY_WORD_OPS";
 pub const OVERLAP: &str = "BLOOMERY_OVERLAP";
+/// Whether the experts' large products run behind the path beside them ([`crate::behind`]).
+pub const BEHIND: &str = "BLOOMERY_BEHIND";
+pub const KV_BESIDE: &str = "BLOOMERY_KV_BESIDE";
 pub const PROMPT_ATTENTION: &str = "BLOOMERY_PROMPT_ATTENTION";
 /// The word an unset [`PROMPT_ATTENTION`] stands for.
 pub const PROMPT_ATTENTION_UNSET: &str = "rows";
@@ -94,6 +101,7 @@ pub const PROJ_ACT: &str = "BLOOMERY_PROJ_ACT";
 pub const PASS_ATTN: &str = "BLOOMERY_PASS_ATTN";
 pub const PASS_MLP: &str = "BLOOMERY_PASS_MLP";
 pub const PASS_JOIN: &str = "BLOOMERY_PASS_JOIN";
+pub const PASS_WEIGHTS: &str = "BLOOMERY_PASS_WEIGHTS";
 pub const PASS_ROWS: &str = "BLOOMERY_PASS_ROWS";
 pub const SLOT_ROWS: &str = "BLOOMERY_SLOT_ROWS";
 pub const REPLAY_POISON: &str = "BLOOMERY_REPLAY_POISON";
@@ -149,6 +157,8 @@ pub const PREFILL_BULK_MAX: u64 = 65_536;
 
 /// The largest `BLOOMERY_BULK_SHARE`: the ids of the widest walk.
 pub const BULK_SHARE_MAX: u64 = 16_384;
+/// The largest `BLOOMERY_QWEN35_TILE`: the rows of the widest pass (`gpu::model::MAX_PASS_ROWS`).
+pub const QWEN35_TILE_MAX: u64 = 8;
 /// The largest `BLOOMERY_RESEAT`: past an answer's length a move pays for itself on any difference.
 pub const RESEAT_MAX: u64 = 4_096;
 
@@ -361,8 +371,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              else the default groups, the reason printed at the load",
         ),
         doc: "V4.1: the most positions a bulk prompt pass holds, a multiple of 512 from 1024; \
-              `off` or 0 runs none. A text prompt of 8192 ids or more (2048 under a set \
-              lever, or its positions where they are fewer) runs layer by layer over all a pass's \
+              `off` or 0 runs none. A text prompt of 2048, 4096 or 8192 ids or more (one id \
+              for each 50 MB of routed experts the card leaves to the host, the number printed at the \
+              load; 2048 under a set lever, or its positions where they are fewer) runs layer by layer over all a pass's \
               batches: a layer's resident experts where they are, and its host experts split by \
               the rows that routed them, the hot ones copied over the link into card segments and \
               read there by the grouped GEMM over the pass's rows, the cold ones summed by the CPU \
@@ -838,6 +849,34 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         },
     },
     LeverSpec {
+        name: BEHIND,
+        class: Class::A,
+        kind: Kind::OnOff,
+        default: Unset::Is("off"),
+        doc: "Whether, in a captured graph, a routed experts' product of more blocks than the card holds takes the least \
+              priority where another path runs beside it (`crates/gpu/src/behind.rs`): `on` lets the other path's \
+              launches have the next free slots, `off` places the blocks in launch order, the same-binary arm. Both \
+              write the same bits. Read once, where the first graph is captured.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: KV_BESIDE,
+        class: Class::A,
+        kind: Kind::OnOff,
+        default: Unset::Is("off"),
+        doc: "Whether a verify of 2 to 16 rows runs an attention layer's Q8_0 k and v in the launch of its low-bit q (the \
+              Glimmer seat's published low-bit files; `crates/gpu/src/raw_a16.rs`): `on` is one launch for the three, \
+              `off` one each. Both write the same bits. A layer whose q is NVFP4, Q4_K or Q8_0, or whose k or v is not \
+              Q8_0, runs the same launches either way. Read where an attention scratch is built.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
         name: PROMPT_ATTENTION,
         class: Class::A,
         kind: Kind::Words(&["segments", "rows"]),
@@ -919,11 +958,17 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              the plain path (the seat drafts only under `mtp`: its saved state does not carry \
              the draft's store); `mtp` at `DEFAULT_DRAFT_DEPTH` drafts a window on one slot where the model's \
              next-token block is found (`bloomery_gpu_mistral5::body::walk::draft_source`), with \
-             a `load draft=mtp` record, else the plain path",
+             a `load draft=mtp` record, else the plain path; the Glimmer seat of `bloomery-serve`: the \
+             DFlash2 draft found beside a GGUF file, on one slot beside a trunk the card holds whole, \
+             else the plain path, a `draft unset` record naming why where one was found and not used; \
+             the V4.1 seat of `bloomery-serve`: the DSpark draft found beside the model file, on one \
+             slot with no image encoder, else the plain path, a `draft unset` or `draft yield` record \
+             naming why",
         ),
         doc: "`generate_ds41` and `bloomery-serve-ds41`: `lookup` serves an n-gram lookup \
-              draft, `dspark` the DSpark draft (`$BLOOMERY_DSPARK_MODEL`), through the skewed \
-              two-row pass; the Mistral Large 4 seat of `bloomery-serve`: `lookup` serves the \
+              draft, `dspark` the DSpark draft (`$BLOOMERY_DSPARK_MODEL`, else the one beside the \
+              model file), through the skewed \
+              two-row pass, `off` the plain path; the Mistral Large 4 seat of `bloomery-serve`: `lookup` serves the \
               n-gram lookup draft, one context a resident slot, and `dspark` the DSpark draft \
               (`$BLOOMERY_DSPARK_MODEL`, the file whose `target_layers` the target taps) on \
               one slot, each through the body's two-row verify pass, the DSpark draft's bytes \
@@ -1058,22 +1103,27 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
     LeverSpec {
         name: MTP_HEAD_ROWS,
         class: Class::C,
-        kind: Kind::PathOr(&["full"]),
+        kind: Kind::PathOr(&["full", "wide"]),
         default: Unset::Means(
             "the list the model crate ships (Qwen3.8's Korean, Chinese and Japanese list, 76,000 \
-             rows) when the target's tokenizer is the one its first line names; the full head on \
-             any other target, the load's `mtp head` record saying why",
+             rows) when the target's tokenizer is the one its first line names and a row-list \
+             launch reads its `output`'s type (Q8_0, BF16, MXFP8, Q6_K; over Q5_K, Q4_K and \
+             IQ4_XS that list widened to 132,956 rows by every id below 100,000); the \
+             full head on any other target, the load's `mtp head` record saying why",
         ),
-        doc: "Qwen3.8's MTP draft: the head its walks score with. Unset is the shipped row list \
+        doc: "Qwen3.8's MTP draft, a qwen4exp file's or the next-token layer in a qwen35moe or \
+              qwen35 file: the head its walks score with. Unset is the shipped row list \
               (`crates/model/data/`, built in, its bytes pinned beside it: a list whose bytes \
               are not the pinned ones is refused by name); `full` is every token of the \
-              vocabulary; any other value is the path of a row list (`tools/ref/draft-vocab.py`; \
-              a file named `full` is `./full`). A list is the vocabulary ids its head scores, \
+              vocabulary; `wide` the shipped list and every id below 100,000 on any target of its \
+              tokenizer; any other value is the path of a row list (`tools/ref/draft-vocab.py`; \
+              a file named `full` or `wide` is `./full`, `./wide`). A list is the vocabulary ids its head scores, \
               read in place from the target's `output` through the head's map; its first line \
               names the list's vocabulary and the target tokenizer's digest. A given list of \
               another tokenizer, unsorted, with an id repeated or past the vocabulary, or of no \
-              row is refused by name; the shipped list on a target of another tokenizer is the \
-              full head, said in the `mtp head` record. The load's plan is the full head's, \
+              row is refused by name, and so is any given list over an `output` of a type no \
+              row-list launch reads (Q3_K, IQ3_S, NVFP4); the shipped list on such a target or one of another \
+              tokenizer is the full head, said in the `mtp head` record. The load's plan is the full head's, \
               byte for byte (the map is one word a vocabulary id either way), so the target is \
               the full head's target, and a drafted run's ids are its plain run's under any \
               head: the list moves only the drafts' acceptance, and the emitted tokens are the \
@@ -1138,11 +1188,15 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               highest, and none while no width beats the plain step by its margin. A \
               single-sequence pass can cut a full proposal to a prefix. Batched MTP rounds \
               price all active slots together, choose proposal depths before drafting and \
-              pack complete windows within the body's row bounds. While no expert moves \
-              (`BLOOMERY_RESIDENCY=off`) widths never change a generated token; under adaptive \
-              residency a flip lands a fixed number of passes after it is planned, so a width \
-              that changes the pass sequence moves the token a flip lands at, and a reply can \
-              differ at a near-tie. `fixed` verifies every proposal whole, the same-binary arm. A drafting \
+              pack complete windows within the body's row bounds. Where a verify's rows are the \
+              step's bit for bit and no expert moves (`BLOOMERY_RESIDENCY=off`) widths never \
+              change a generated token. Under adaptive residency a flip lands a fixed number of \
+              passes after it is planned, so a width that changes the pass sequence moves the \
+              token a flip lands at; and where a served verify rounds its rows to BF16 (the \
+              Glimmer seat's) a row's bits follow whether a step or a verify ran it. `cost` reads \
+              the wall, so two runs can then part at a near-tie. `fixed` reads no clock and \
+              verifies every proposal whole: the same requests run the same passes, the arm to \
+              compare texts by. A drafting \
               server prints an `mtp width` record a request under `cost`. Refused by name on a \
               run that drafts nothing. Read once at `main`, the policy every window of the \
               process runs by; no setter changes it between calls.",
@@ -1507,6 +1561,22 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         },
     },
     LeverSpec {
+        name: FP4_DENSE,
+        class: Class::A,
+        kind: Kind::OnOff,
+        default: Unset::Is("off"),
+        doc: "Whether a one-matrix NVFP4 product of many columns runs in blocks of 128 rows by 256 columns, \
+              or by 128 in a build whose 256 do not fit the registers (`COLS` in \
+              `crates/gpu/src/gemm/fp4_dense.rs`), on a card with the FP4 tensor-core instruction: `on` takes them \
+              where the matrix has whole 128-row tiles, K is a multiple of 256 and the columns fill the card's \
+              multiprocessors, `off` keeps the routed products' 128 by 64 blocks, the same-binary arm. Both write \
+              the same bits. Read where the product kernels are loaded.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
         name: QWEN38_EXPERTS,
         class: Class::A,
         kind: Kind::Words(&["host", "card"]),
@@ -1541,6 +1611,73 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               too, unless the lever names one arm for both. The prompt's ubatches run their own GEMMs either \
               way, and a site of another type keeps its launch. `generate_qwen3moe` refuses it \
               set on another family's file by name.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: QWEN38_HC,
+        class: Class::A,
+        kind: Kind::Words(&["q8_0", "file"]),
+        default: Unset::Means("`file`"),
+        doc: "The format a qwen4exp load holds its layers' hyper-connection downs and ups in where the \
+              file stores them in BF16: `q8_0` requantizes them to Q8_0 planes at load, about half the \
+              bytes of matrices every step reads whole, and leaves the card that much more room for \
+              experts; `file` keeps the file's BF16 words. The values differ, so texts can part. The \
+              plan record lists each tensor under `requantized`. Set to `q8_0` on a file with none in \
+              BF16, the load is refused by name.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: QWEN35_TILE,
+        class: Class::A,
+        kind: Kind::CountOr {
+            min: 2,
+            max: QWEN35_TILE_MAX,
+            word: "off",
+        },
+        default: Unset::Means(
+            "`3` on a dense trunk (Qwen3.8-27B, Qwen3.5-9B) that drafts two ids a round or more on one \
+             slot (the file's next-token layer, DSpark, recall) and whose file has a site the tile \
+             reads; else `off`, a trunk that routes experts included",
+        ),
+        doc: "The least rows of a whole-card qwen35 or qwen35moe pass (a verify of drafted rows, a \
+              pass of several slots) whose low-bit sites run on the BF16 tensor cores \
+              (`site::a16_beside`): each weight is read and decoded once for every row, so a pass's \
+              cost hardly depends on its rows. The tile rounds a row's values and the weights' \
+              scales to BF16 where the gemv rounds the row to q8_1, so a row of such a pass is not \
+              its step's bit for bit, and a drafted run's text can part from the plain one's: a mean \
+              KL divergence of 0.0013 from the gemv's rows and the same first id on 98.6 % of \
+              positions (Qwen3.8-27B IQ3_XXS, 48 documents, 8,695 positions). On a trunk that routes \
+              experts the other rounding can move a pick too, which that number does not cover, so \
+              only a set count puts it on the tile. `off` keeps every pass \
+              on its q8_1 gemvs, the exact rows. The step, a shorter pass and the prompt's ubatches \
+              keep their launches, as a site of a type the tile does not read and one folded into \
+              its neighbour's launch do. A set count is refused by name on a placed load, a file \
+              with no site the tile reads, and a qwen3moe file; unset, those stay on their gemvs and \
+              a drafted load's line says so.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: QWEN35_FLASH,
+        class: Class::A,
+        kind: Kind::Words(&["rows", "pairs"]),
+        default: Unset::Means("`pairs`"),
+        doc: "The attention of a qwen35 or qwen35moe file's steps and verifies where the file has six \
+              256-wide query heads a key head (Qwen3.8-27B's 24 over 4): `rows` runs the tensor-core \
+              pass that takes two rows of a pass a block (`flash_gqa_rows`), so a step reads each key \
+              head's K and V once and a verify once for every two rows; `pairs` the scalar pass of two \
+              heads a block, which reads them three times a row. `rows` rounds the queries to f16, as \
+              the prompt's pass does, so texts can part between the two words; a verify's rows are \
+              its steps' bit for bit under either. Refused by name on a file of another head shape \
+              and on a q8_0 cache.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,
@@ -2284,6 +2421,30 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         },
     },
     LeverSpec {
+        name: PASS_WEIGHTS,
+        class: Class::A,
+        kind: Kind::Words(&["file", "fp4", "fp4-weights", "fp4-rows"]),
+        default: Unset::Means("`file`"),
+        doc: "What the matrix products of a long prompt unit read where a site is a low-bit K- or I-quant or \
+              Q2_0 (the Glimmer seat reads it, and a dense Qwen3.5 to Qwen3.8 load). `file` reads the file's \
+              values. `fp4` rounds each such matrix to NVFP4 on the card once a unit of 128 rows \
+              or more, into a scratch the layers take turns in, and reads that with FP4 rows: faster, and an \
+              accuracy lever, since a prompt's K/V then comes from rounded weights and rows. Steps, short \
+              units and verify passes read the file's values under either word, and Q8_0 sites do everywhere. \
+              With `fp4` the dense blocks run the fused launch \
+              (`BLOOMERY_PASS_MLP`) and a unit is 2,048 rows unless `BLOOMERY_PASS_ROWS` says otherwise; the scratch \
+              is about two dense matrices at 4.5 bits a value. A named `fp4` stops the load by name where the build \
+              has no native FP4 product, where a dense site has no such type, beside `BLOOMERY_PASS_MLP=split`, \
+              beside host layers, and beside `BLOOMERY_PREFILL=steps`. The seat's load line prints the word \
+              (`pass_weights`). Two words measure `fp4`'s two roundings apart and are slower than it, on the \
+              split launches and 512-row units: `fp4-weights` reads the NVFP4 matrices with 8-bit rows, `fp4-rows` the \
+              file's values with rows rounded to FP4.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
         name: PASS_JOIN,
         class: Class::A,
         kind: Kind::Words(&["split", "fused"]),
@@ -2515,14 +2676,14 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         },
         default: Unset::Means(
             "0.3 on a DeepSeek V4.1 decode whose layers keep some of their experts on the stage \
-             card, beside no draft and no expert tier card (0.1 beside a tier card; the ramp \
-             0.15:0.70 on a pyramid file); 0 beside a \
-             draft, on a load that keeps all or none of a layer's experts on the stage card, in \
-             the other families and in a binary that does not act on the lever",
+             card, with a draft or without (0.1 beside an expert tier card; the ramp 0.15:0.70 on a \
+             pyramid file); 0 on a load that keeps all or none of a layer's experts on the stage \
+             card, in the other families and in a binary that does not act on the lever",
         ),
         doc: "Routed MoE decode on a load that keeps a hot subset of experts on the card \
               (DeepSeek V4.1's step and pair rows; the decode rows of the bodies on the common \
-              routed block that take it, GLM-5.4's and Ling 3.3's): a bias toward the experts that are on \
+              routed block that take it, GLM-5.4's and Ling 3.3's; a qwen4exp file's of 512 experts a \
+              layer, Qwen3.8-Flash-Next): a bias toward the experts that are on \
               the stage card at that moment. Takes a single decimal λ (0 to 100, at most 3 places) \
               or a linear per-layer ramp `lo:hi` (e.g. `0.15:0.70`, interpolated from the first \
               routed layer at `lo` to the last at `hi`). The rule, per routed layer and decode step: the \
@@ -2546,13 +2707,16 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               `BLOOMERY_DRAFT` too: a verify row picks as the step at its position does, so the text is \
               the biased model's whatever the draft proposes. It is refused by name \
               on a router that selects by probability alone (a softmax entry, which has no selection bias: \
-              Mistral-Large-4's; ERNIE 5.5's split sigmoid router takes the bias in place). \
+              Mistral-Large-4's; ERNIE 5.5's split sigmoid router takes the bias in place). A qwen4exp \
+              router is a softmax too, and there λ (0 to 32) is on the logit: a launch behind the \
+              router's, in each layer with experts on the card and a host leg, picks again with the \
+              probabilities of the experts off the card taken at e^-λ, and weighs the picks by their own. \
               Unset, a V4.1 load takes 0.3 (0.1 beside an expert tier card, the ramp 0.15:0.70 on a \
               pyramid file) when some routed \
-              layer keeps some, not all and not none, of its experts on the stage card and no \
-              draft runs; the picks leave the trained router's, more with λ. Unset resolves to \
+              layer keeps some, not all and not none, of its experts on the stage card, beside a \
+              draft too; the picks leave the trained router's, more with λ. Unset resolves to \
               0, with no launch and no refusal, \
-              beside a draft, on a load whose layers keep every expert or none on the stage card, \
+              on a load whose layers keep every expert or none on the stage card, \
               in every other family (ERNIE 5.5 takes no default: one score only, at one bonus) and in \
               a binary that does not list the lever among those it acts on; the `route bonus` record after the load names λ and why. \
               `0` or `0:0` is off: no launch, today's bias buffer and bits. A decimal or `lo:hi` ramp of at most 3 \

@@ -14,6 +14,7 @@ pub mod ernie55;
 pub mod exaone_moe;
 pub mod hy_v4_flash;
 pub mod kimi_k3;
+pub mod nemochonk;
 
 /// The Engram facts of architecture `arch`; `None` for an architecture whose
 /// files carry no Engram table.
@@ -21,6 +22,7 @@ pub mod kimi_k3;
 pub fn engram_facts(arch: &str) -> Option<&'static EngramFacts> {
     match arch {
         deepseek41::ARCH => Some(&deepseek41::ENGRAM),
+        hy_v4_flash::ARCH => Some(&hy_v4_flash::ENGRAM),
         _ => None,
     }
 }
@@ -28,7 +30,9 @@ pub fn engram_facts(arch: &str) -> Option<&'static EngramFacts> {
 /// The Engram companion of every architecture that has one: what a setting
 /// given before any model is open is held to.
 pub(crate) fn companions() -> impl Iterator<Item = &'static Companion> {
-    [&deepseek41::ENGRAM].into_iter().map(|f| &f.companion)
+    [&deepseek41::ENGRAM, &hy_v4_flash::ENGRAM]
+        .into_iter()
+        .map(|f| &f.companion)
 }
 
 /// The types a tensor of stem `stem` may carry in a file of architecture `arch`

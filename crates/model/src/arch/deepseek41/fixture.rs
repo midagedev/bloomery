@@ -729,7 +729,7 @@ pub fn check_draft(
         });
     }
     if whole {
-        dspark::inventory(draft, &hp, target)?.check()?;
+        dspark::inventory(draft, &hp, target, dspark::HeadAt::Own)?.check()?;
     }
     Ok(hp)
 }

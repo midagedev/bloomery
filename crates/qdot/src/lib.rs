@@ -1,7 +1,7 @@
 //! qdot — fused quantized row dots for host CPU: Q3_K x Q8_K, Q4_K/Q5_K x Q8_2_X4,
 //! Q6_K x Q8_2_X4, Q5_0 x Q8_2_X4, Q5_1 x Q8_2_X4, Q8_0 x Q8_2_X4, Q2_K x Q8_K, IQ2_XS x Q8_K,
 //! IQ2_XXS x Q8_K, IQ1_S x Q8_K, IQ1_M x Q8_K, IQ3_XXS x Q8_K, IQ3_S x Q8_K, MXFP4 x Q8_2_X4, NVFP4 x Q8_2_X4, IQ4_NL x Q8_2_X4,
-//! IQ4_XS x Q8_K, Q2_0 x Q8_0, and Q8_0 x act cell kernels.
+//! IQ4_XS x Q8_K, Q1_0 x Q8_K, Q2_0 x Q8_0, and Q8_0 x act cell kernels.
 //!
 //! Dots quantized weight rows directly against quantized activation columns without
 //! materializing f32 weights, scaling once per block:
@@ -24,8 +24,10 @@
 //! - IQ1_S x Q8_K: port of ik's `mul_mat_iq1_s_q8_K<nrc_y>` (iqk_gemm_1bit.cpp:793), the
 //!   body its AVX2 (non-AVX512) build runs at every column count below the 32 where it
 //!   converts the weights to Q8_K_R8 instead (iqk_mul_mat.cpp:315): the grid values offset
-//!   by +1 onto maddubs' unsigned side, the `8·(2s + 1)` scale inside the i16 dot pairs,
-//!   and the `±1` delta folded back out through the column's bsums.
+//!   by +1 onto maddubs' unsigned side and multiplied there by their sub-block's `2s + 1`,
+//!   and the `±1` delta folded back out through the column's bsums. A chunk of rows against
+//!   two columns or more runs in bands of eight rows, so the columns stay in L1
+//!   ([`dot_rows_cols`]).
 //! - IQ1_M x Q8_K: port of ik's `mul_mat_iq1_m_q8_K<nrc_y>` (iqk_gemm_1bit.cpp:868), the body
 //!   its AVX2 build runs at every column count below the 32 where it converts the weights to
 //!   Q8_K_R8 instead (iqk_mul_mat.cpp:316): the signed codes `8·grid ± 1` (one `±1` delta a
@@ -52,11 +54,13 @@
 //!   with its signed table and `multiply_add_avx2`, the body its AVX2 build runs.
 //! - Q8_0 x Q8_2_X4: port of ik's `mul_mat_qX_0_q8_0_T<Q8_0_Unpacker, 1, block_q8_2>`
 //!   (iqk_gemm_legacy_quants.cpp:404, :753), the body its AVX2 (no AVX512-VNNI) build runs.
+//! - Q1_0 x Q8_K: this crate's own form over the K-quants' column (`q1f0.rs`), where mainline's
+//!   `ggml_vec_dot_q1_0_q8_0` reads q8_0 blocks.
 //! - Q2_0 x Q8_0: port of mainline's `ggml_vec_dot_q2_0_q8_0_generic` (llama.cpp `f2cc7282c`
 //!   ggml-cpu/quants.c:177), the loop its x86 build runs (arch-fallback.h:90), with its float
 //!   steps fused as a native GCC or Clang build contracts them; ik has no Q2_0.
 //! - Q8_0 x act cells: fused cell kernel for `q_nope2_absorbed` (model::arch::deepseek2::attn).
-//! - Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q5_1, Q8_0, IQ2_XS, IQ2_XXS, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL and MXFP4 tiles: one weight row against up
+//! - Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q5_1, Q8_0, IQ2_XS, IQ2_XXS, IQ1_S, IQ1_M, Q1_0, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL and MXFP4 tiles: one weight row against up
 //!   to [`TILE_COLS`] columns, each block unpacked once, every column bit-identical to its
 //!   one-column kernel ([`dot_row_cols`]); the Q5_1 and Q8_0 tiles are ik's `AccumT::compute` at `nrc_y` = the
 //!   column count (iqk_gemm_legacy_quants.cpp:302); the Q6_K tile is `mul_mat_qY_K_q8_2_X4_T` at `nrc_y` = the
@@ -104,6 +108,7 @@ use gguf::quant::{f32_to_f16_bits, non_finite_activation, q80_inverse};
 
 pub mod generic;
 mod mxfp8;
+mod q1f0;
 pub mod tanh;
 
 /// `sizeof(block_q3_K)` (ggml-common.h): 110 bytes / 256 values.
@@ -268,6 +273,7 @@ fn has_kernel(w: GgmlType) -> bool {
             | GgmlType::MXFP8
             | GgmlType::IQ4_NL
             | GgmlType::IQ4_XS
+            | GgmlType::Q1_0
             | GgmlType::Q2_0
     ) || generic::entry(w).is_some()
 }
@@ -319,7 +325,7 @@ fn has_features(w: GgmlType) -> bool {
         // dot_q4k/q5k/q6k_q82x4_avx2, dot_q5f0/q5f1/q8f0_q82x4_avx2, dot_q2k_q8k_avx2,
         // dot_iq2xs_q8k_avx2, dot_iq2xxs_q8k_avx2, dot_iq1s_q8k_avx2, dot_iq1m_q8k_avx2,
         // dot_iq3xxs_q8k_avx2, dot_iq3s_q8k_avx2, dot_iq4nl_q82x4_avx2, dot_iq4xs_q8k_avx2,
-        // dot_q2f0_q8f0_avx2: enable = "avx2", "fma", "f16c"
+        // q1f0::dot_avx2, dot_q2f0_q8f0_avx2: enable = "avx2", "fma", "f16c"
         GgmlType::Q2_K
         | GgmlType::IQ2_XS
         | GgmlType::IQ2_XXS
@@ -335,6 +341,7 @@ fn has_features(w: GgmlType) -> bool {
         | GgmlType::IQ3_S
         | GgmlType::IQ4_NL
         | GgmlType::IQ4_XS
+        | GgmlType::Q1_0
         | GgmlType::Q2_0 => avx2() && fma() && f16c(),
         // generic::dot_avx2: enable = "avx2", "fma"
         other => generic::entry(other).is_some() && avx2() && fma(),
@@ -377,8 +384,43 @@ pub fn q4k_avx512() -> bool {
     })
 }
 
+/// Whether the IQ1_S kernels spread a block's grid indices by `pdep` on this machine: the CPU has
+/// BMI2 and runs `pdep` as one operation. AMD's cores before family 19h (Zen 3), and the ones
+/// built from them, run it in microcode, tens of cycles each, and take the kernels without it.
+/// Both write the same bits. Read once a process.
+#[cfg(target_arch = "x86_64")]
+fn fast_pdep() -> bool {
+    use std::arch::x86_64::__cpuid;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if !std::arch::is_x86_feature_detected!("bmi2") {
+            return false;
+        }
+        let id = __cpuid(0);
+        let vendor = [id.ebx, id.edx, id.ecx].map(u32::to_le_bytes);
+        let leaf = __cpuid(1).eax;
+        // The family field, and past its 15 the extended family on top.
+        let family = match (leaf >> 8) & 0xf {
+            0xf => 0xf + ((leaf >> 20) & 0xff),
+            base => base,
+        };
+        pdep_is_fast(vendor.as_flattened(), family)
+    })
+}
+
+/// [`fast_pdep`]'s rule for a CPU with BMI2, by its vendor string and family.
+#[cfg(any(target_arch = "x86_64", test))]
+fn pdep_is_fast(vendor: &[u8], family: u32) -> bool {
+    match vendor {
+        b"AuthenticAMD" => family >= 0x19,
+        b"HygonGenuine" => false,
+        _ => true,
+    }
+}
+
 /// The `k` contract: `k` must be a multiple of the weight format's block size
-/// (256 for K-quants, IQ2_XS, IQ2_XXS, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S and IQ4_XS, 64 for Q2_0 and NVFP4, 32 for Q5_0, Q5_1, Q8_0,
+/// (256 for K-quants, IQ2_XS, IQ2_XXS, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S and IQ4_XS, and for Q1_0, whose
+/// rows meet a 256-value column block with two 128-value blocks; 64 for Q2_0 and NVFP4, 32 for Q5_0, Q5_1, Q8_0,
 /// MXFP4, NVFP4 rows, MXFP8 and IQ4_NL), a generic decoder's block values. A type with no kernel here gets the K-quant contract: its
 /// callers outside this crate ask the size contract of weight types that never reach a kernel.
 pub fn k_granularity(w: GgmlType) -> usize {
@@ -438,7 +480,8 @@ pub fn col_bytes(w: GgmlType, k: usize) -> usize {
         | GgmlType::IQ1_M
         | GgmlType::IQ3_XXS
         | GgmlType::IQ3_S
-        | GgmlType::IQ4_XS => (k / 256) * Q8K_STRIDE,
+        | GgmlType::IQ4_XS
+        | GgmlType::Q1_0 => (k / 256) * Q8K_STRIDE,
         // has_kernel above refused every other type but the generic ones.
         other => generic::entry(other)
             .expect("has_kernel named a type with neither a hand kernel nor an entry")
@@ -448,7 +491,7 @@ pub fn col_bytes(w: GgmlType, k: usize) -> usize {
 
 /// Quantize one activation column into the block format `w` implies.
 ///
-/// Q2_K, Q3_K, IQ2_XS, IQ2_XXS, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S and IQ4_XS use `block_q8_K` (296 B/256 values); Q4_K, Q5_K, Q5_0, Q5_1,
+/// Q2_K, Q3_K, IQ2_XS, IQ2_XXS, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S, IQ4_XS and Q1_0 use `block_q8_K` (296 B/256 values); Q4_K, Q5_K, Q5_0, Q5_1,
 /// Q8_0, Q6_K, MXFP4, NVFP4, NVFP4 rows and IQ4_NL use `block_q8_2_x4` (144 B/128 values), with 36-byte
 /// `block_q8_2` tails for Q5_0/Q5_1/Q8_0/MXFP4/NVFP4/NVFP4 rows/IQ4_NL; Q2_0 uses `block_q8_0` (34 B/32 values).
 /// `out.len()` must equal `col_bytes(w, x.len())`; panics otherwise, and by
@@ -488,7 +531,8 @@ pub fn quantize_col(w: GgmlType, x: &[f32], out: &mut [u8]) {
         | GgmlType::IQ1_M
         | GgmlType::IQ3_XXS
         | GgmlType::IQ3_S
-        | GgmlType::IQ4_XS => {
+        | GgmlType::IQ4_XS
+        | GgmlType::Q1_0 => {
             let (xblocks, _) = x.as_chunks::<256>();
             let (oblocks, _) = out.as_chunks_mut::<296>();
             if avx2 {
@@ -547,7 +591,8 @@ pub fn quantize_col_scalar(w: GgmlType, x: &[f32], out: &mut [u8]) {
         | GgmlType::IQ1_M
         | GgmlType::IQ3_XXS
         | GgmlType::IQ3_S
-        | GgmlType::IQ4_XS => {
+        | GgmlType::IQ4_XS
+        | GgmlType::Q1_0 => {
             let (xblocks, _) = x.as_chunks::<256>();
             let (oblocks, _) = out.as_chunks_mut::<296>();
             for (xb, ob) in xblocks.iter().zip(oblocks.iter_mut()) {
@@ -605,6 +650,7 @@ unsafe fn dot_row_avx2_inner(w: GgmlType, wrow: &[u8], acol: &[u8], nb: usize) -
             GgmlType::Q2_K => dot_q2k_q8k_avx2(wrow, acol, nb),
             GgmlType::IQ2_XS => dot_iq2xs_q8k_avx2(wrow, acol, nb),
             GgmlType::IQ2_XXS => dot_iq2xxs_q8k_avx2(wrow, acol, nb),
+            GgmlType::IQ1_S if fast_pdep() => dot_iq1s_q8k_bmi2(wrow, acol, nb),
             GgmlType::IQ1_S => dot_iq1s_q8k_avx2(wrow, acol, nb),
             GgmlType::IQ1_M => dot_iq1m_q8k_avx2(wrow, acol, nb),
             GgmlType::IQ3_XXS => dot_iq3xxs_q8k_avx2(wrow, acol, nb),
@@ -620,6 +666,7 @@ unsafe fn dot_row_avx2_inner(w: GgmlType, wrow: &[u8], acol: &[u8], nb: usize) -
             GgmlType::IQ4_NL => dot_iq4nl_q82x4_avx2(wrow, acol, nb),
             GgmlType::IQ4_XS => dot_iq4xs_q8k_avx2(wrow, acol, nb),
             GgmlType::Q3_K => dot_q3k_q8k_avx2(wrow, acol, nb),
+            GgmlType::Q1_0 => q1f0::dot_avx2(wrow, acol, nb),
             GgmlType::Q2_0 => dot_q2f0_q8f0_avx2(wrow, acol, nb),
             // check_row refused a type with neither a kernel nor an entry.
             other => {
@@ -696,6 +743,7 @@ fn dot_row_scalar_ty(w: GgmlType, wrow: &[u8], acol: &[u8], nb: usize) -> f32 {
         GgmlType::MXFP8 => mxfp8::dot_scalar(wrow, acol, nb),
         GgmlType::IQ4_NL => dot_iq4nl_q82x4_emul(wrow, acol, nb),
         GgmlType::IQ4_XS => dot_iq4xs_q8k_emul(wrow, acol, nb),
+        GgmlType::Q1_0 => q1f0::dot_scalar(wrow, acol, nb),
         GgmlType::Q2_0 => dot_q2f0_q8f0_scalar(wrow, acol, nb),
         // Every caller passed check_row, which refused a type with neither a kernel nor an entry.
         other => generic::entry(other)
@@ -739,6 +787,7 @@ enum TileKind {
     Iq2Xxs,
     Iq1s,
     Iq1m,
+    Q1F0,
     Iq3Xxs,
     Iq3S,
     Iq4Xs,
@@ -763,6 +812,7 @@ fn tile_kind(w: GgmlType) -> Option<TileKind> {
         GgmlType::IQ2_XXS => TileKind::Iq2Xxs,
         GgmlType::IQ1_S => TileKind::Iq1s,
         GgmlType::IQ1_M => TileKind::Iq1m,
+        GgmlType::Q1_0 => TileKind::Q1F0,
         GgmlType::IQ3_XXS => TileKind::Iq3Xxs,
         GgmlType::IQ3_S => TileKind::Iq3S,
         GgmlType::IQ4_XS => TileKind::Iq4Xs,
@@ -775,7 +825,7 @@ fn tile_kind(w: GgmlType) -> Option<TileKind> {
 }
 
 /// Whether [`dot_row_cols`] runs a tile kernel for `w` on this machine
-/// (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q5_1, Q8_0, IQ2_XS, IQ2_S, IQ2_XXS, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, MXFP4 and MXFP8 with their ISA); otherwise it dots each column
+/// (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q5_1, Q8_0, IQ2_XS, IQ2_S, IQ2_XXS, IQ1_S, IQ1_M, Q1_0, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, MXFP4 and MXFP8 with their ISA); otherwise it dots each column
 /// through [`dot_row`].
 #[must_use]
 pub fn has_tile(w: GgmlType) -> bool {
@@ -874,6 +924,7 @@ unsafe fn tile_ptrs<const C: usize>(
             TileKind::Iq2Xxs => dot_iq2xxs_q8k_tile_avx2::<C>(wrow, cols, nb),
             TileKind::Iq1s => dot_iq1s_q8k_tile_avx2::<C>(wrow, cols, nb),
             TileKind::Iq1m => dot_iq1m_q8k_tile_avx2::<C>(wrow, cols, nb),
+            TileKind::Q1F0 => q1f0::dot_tile_avx2::<C>(wrow, cols, nb),
             TileKind::Iq3S => dot_iq3s_q8k_tile_avx2::<C>(wrow, cols, nb),
             TileKind::Iq4Xs => dot_iq4xs_q8k_tile_avx2::<C>(wrow, cols, nb),
             TileKind::Iq4Nl => dot_iq4nl_q82x4_tile_avx2::<C>(wrow, cols, nb),
@@ -1032,7 +1083,8 @@ fn wide_iq1s(_: &[u8], _: &[&[u8]], _: usize, _: &mut [f32]) {
 /// `out_cols[j][r]`, bit for bit.
 ///
 /// Validates shapes, resolves ISA features and `q4k_avx512`, and builds the
-/// column pointer array once for the entire row chunk instead of per row.
+/// column pointer array once for the entire row chunk instead of per row. IQ1_S
+/// against two columns or more runs in bands of rows ([`iq1s_rows`]).
 pub fn dot_rows_cols(
     w: GgmlType,
     wbytes: &[u8],
@@ -1073,6 +1125,19 @@ pub fn dot_rows_cols(
     #[cfg(target_arch = "x86_64")]
     if has_wide(w) {
         let cols = wide_col_ptrs(acols);
+        if w == GgmlType::IQ1_S {
+            let rows = (wbytes, row_bytes);
+            // SAFETY: has_wide saw AVX2+FMA+F16C and fast_pdep BMI2; the asserts and check_row above sized the rows, the
+            // columns and the outputs.
+            unsafe {
+                if fast_pdep() {
+                    dot_iq1s_q8k_rows_bmi2(rows, &cols[..c], nb, scale, out_cols);
+                } else {
+                    dot_iq1s_q8k_rows_avx2(rows, &cols[..c], nb, scale, out_cols);
+                }
+            }
+            return Ok(());
+        }
         let mut tmp = [0.0f32; WIDE_COLS];
         for (r, wrow) in wbytes.chunks_exact(row_bytes).enumerate() {
             match w {
@@ -1080,11 +1145,7 @@ pub fn dot_rows_cols(
                 GgmlType::IQ2_XXS => unsafe {
                     dot_iq2xxs_q8k_wide_avx2(wrow, &cols[..c], nb, &mut tmp[..c]);
                 },
-                // SAFETY: as IQ2_XXS.
-                GgmlType::IQ1_S => unsafe {
-                    dot_iq1s_q8k_wide_avx2(wrow, &cols[..c], nb, &mut tmp[..c]);
-                },
-                _ => unreachable!("has_wide holds {w:?}, which has no qdot wide kernel"),
+                _ => unreachable!("has_wide holds {w:?}, which has no wide kernel a row"),
             }
             for (dst, &val) in out_cols.iter_mut().zip(&tmp[..c]) {
                 dst[r] = val * scale;
@@ -1819,6 +1880,7 @@ fn check_row(w: GgmlType, wrow_len: usize, acol_len: usize, k: usize) -> Result<
         GgmlType::MXFP8 => (k / 32, (k / 32) * mxfp8::BLOCK),
         GgmlType::IQ4_NL => (k / 32, (k / 32) * IQ4NL_BLOCK),
         GgmlType::IQ4_XS => (k / 256, (k / 256) * IQ4XS_BLOCK),
+        GgmlType::Q1_0 => (k / 256, (k / 256) * q1f0::PAIR),
         GgmlType::Q2_0 => (k / 64, (k / 64) * Q2F0_BLOCK),
         // The has_kernel check above refused every other type but the generic ones.
         other => {
@@ -8900,99 +8962,104 @@ static IQ1S_GRID_US: [u64; 2048] = {
     t
 };
 
-/// An IQ1_S block's weight side in ik's form, built once for every column of a call
-/// ([`iq1s_pack`]).
+/// An IQ1_S block's weight side, built once for every column of a call ([`iq1s_pack`]).
 #[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
 struct Iq1sPack {
-    /// Sub-block `b`'s 32 grid values + 1 (bytes 0..=2), maddubs' unsigned side —
-    /// ik's `iq1s_grid_us`.
+    /// Sub-block `b`'s 32 grid values + 1 times its scale `2s + 1` (bytes 0..=30), maddubs'
+    /// unsigned side: ik's `iq1s_grid_us` with the scale ik multiplies into the i16 pairs.
     values: [__m256i; 8],
-    /// 64-value group `g`'s two sub-block scales `8·(2s + 1)`: four i16 lanes each, in
-    /// `2g` then `2g + 1` order a 128-bit lane (ik's `shuffle0`).
-    scales: [__m256i; 4],
     /// The bsums fold's weights: sub-block `b`'s `(2s + 1)·(δ − 8)` on the two i16 lanes of
     /// its two 16-value sums.
     deltas: __m256i,
-    /// The block's f16 `d`.
-    d: f32,
+    /// The block's f16 `d` on every lane.
+    d: __m256,
 }
 
-/// ik's weight side of one block (`mul_mat_iq1_s_q8_K`, iqk_gemm_1bit.cpp:804-834): the eight
-/// `qh` words at once, their bits 12..15 the sub-block scales `2s + 1` and bit 15 the delta
-/// sign; each sub-block's four index bytes `qs[4b + l] | (qh >> 3l & 7) << 8` gather a grid
-/// entry whose bytes are offset by +1 (`iq1s_grid_us`, iqk_gemm_1bit.cpp:12).
+/// The weight side of one block, ik's (`mul_mat_iq1_s_q8_K`, iqk_gemm_1bit.cpp:804-834) with the
+/// scales on the bytes: the eight `qh` words at once, their bits 12..15 the sub-block scales
+/// `2s + 1` and bit 15 the delta sign; each sub-block's four index bytes
+/// `qs[4b + l] | (qh >> 3l & 7) << 8` gather a grid entry whose bytes are offset by +1
+/// (`iq1s_grid_us`, iqk_gemm_1bit.cpp:12), and the sub-block's scale multiplies them — bytes of
+/// 2 at the most by 15 at the most, so an i16 multiply carries nothing between them.
+///
+/// `PDEP` spreads a sub-block's four indices into one general register by two `pdep`s
+/// ([`fast_pdep`]) where the other arm builds each by shifts, which the compiler turns into a
+/// vector and a `vpextrw` an index: the same indices, so the same pack.
 ///
 /// # Safety
-/// AVX2 and F16C must be available (taken from the caller, being `#[inline(always)]`);
-/// `blk` must point at a whole IQ1_S block.
+/// AVX2 and F16C must be available, and BMI2 where `PDEP` (taken from the caller, being
+/// `#[inline(always)]`); `blk` must point at a whole IQ1_S block.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn iq1s_pack(blk: *const u8) -> Iq1sPack {
-    // SAFETY: AVX2 and F16C present per contract; every read is inside the block.
+unsafe fn iq1s_pack<const PDEP: bool>(blk: *const u8) -> Iq1sPack {
+    // SAFETY: the ISA is present per contract; every read is inside the block, and every grid
+    // index is eight bits of `qs` and three of `qh`, under the table's 2048.
     unsafe {
-        let d = f16c_to_f32((blk as *const u16).read_unaligned());
+        let d = _mm256_set1_ps(f16c_to_f32((blk as *const u16).read_unaligned()));
         let qhb = _mm_loadu_si128(blk.add(34) as *const __m128i);
-        let scales128 = _mm_add_epi16(
+        let scales = _mm_add_epi16(
             _mm_slli_epi16::<1>(_mm_and_si128(_mm_srli_epi16::<12>(qhb), _mm_set1_epi16(7))),
             _mm_set1_epi16(1),
         );
         // δ − 8: -9 when bit 15 of the sub-block's qh is set, -7 otherwise.
-        let mask = _mm_cmpeq_epi16(
-            _mm_and_si128(qhb, _mm_set1_epi16(-32768)),
-            _mm_set1_epi16(-32768),
-        );
-        let deltas128 = _mm_or_si128(
-            _mm_and_si128(mask, _mm_set1_epi16(-9)),
-            _mm_andnot_si128(mask, _mm_set1_epi16(-7)),
-        );
-        let deltas128 = _mm_mullo_epi16(scales128, deltas128);
-        let scales128 = _mm_slli_epi16::<3>(scales128);
+        let signs = _mm_slli_epi16::<1>(_mm_srai_epi16::<15>(qhb));
+        let deltas = _mm_mullo_epi16(scales, _mm_sub_epi16(signs, _mm_set1_epi16(7)));
         let deltas = _mm256_set_m128i(
-            _mm_unpackhi_epi16(deltas128, deltas128),
-            _mm_unpacklo_epi16(deltas128, deltas128),
+            _mm_unpackhi_epi16(deltas, deltas),
+            _mm_unpacklo_epi16(deltas, deltas),
         );
-        let all_scales = _mm256_broadcastsi128_si256(scales128);
-        let mut scales = [_mm256_setzero_si256(); 4];
-        let mut shuffle = _mm256_set_epi64x(
-            0x0302_0302_0302_0302,
-            0x0100_0100_0100_0100,
-            0x0302_0302_0302_0302,
-            0x0100_0100_0100_0100,
-        );
-        for s in scales.iter_mut() {
-            *s = _mm256_shuffle_epi8(all_scales, shuffle);
-            shuffle = _mm256_add_epi8(shuffle, _mm256_set1_epi8(4));
-        }
-        let mut values = [_mm256_setzero_si256(); 8];
-        for (b, vb) in values.iter_mut().enumerate() {
+        let all_scales = _mm256_broadcastsi128_si256(scales);
+        let value = |b: usize| {
             let qs = blk.add(2 + 4 * b);
             let qh = (blk.add(34 + 2 * b) as *const u16).read_unaligned();
-            let grid = |l: usize| {
-                let idx = usize::from(*qs.add(l)) | (((qh >> (3 * l)) & 7) as usize) << 8;
-                IQ1S_GRID_US[idx]
+            let grid = if PDEP {
+                let low = _pdep_u64(
+                    u64::from((qs as *const u32).read_unaligned()),
+                    0x00ff_00ff_00ff_00ff,
+                );
+                let idx = low | _pdep_u64(u64::from(qh), 0x0700_0700_0700_0700);
+                let at = |l: usize| {
+                    IQ1S_GRID_US
+                        .as_ptr()
+                        .add(usize::from((idx >> (16 * l)) as u16))
+                };
+                _mm256_set_m128i(load_pair(at(2), at(3)), load_pair(at(0), at(1)))
+            } else {
+                let at = |l: usize| {
+                    let idx = usize::from(*qs.add(l)) | (((qh >> (3 * l)) & 7) as usize) << 8;
+                    IQ1S_GRID_US[idx] as i64
+                };
+                _mm256_set_epi64x(at(3), at(2), at(1), at(0))
             };
-            // Each of the four index bytes indexes the 2048-entry offset grid.
-            *vb = _mm256_set_epi64x(
-                grid(3) as i64,
-                grid(2) as i64,
-                grid(1) as i64,
-                grid(0) as i64,
+            // The sub-block's scale on every i16 lane.
+            let scale = _mm256_shuffle_epi8(
+                all_scales,
+                _mm256_set1_epi16(((2 * b) | ((2 * b + 1) << 8)) as i16),
             );
-        }
-        Iq1sPack {
-            values,
-            scales,
-            deltas,
-            d,
-        }
+            _mm256_mullo_epi16(grid, scale)
+        };
+        // Spelled out: a loop over `b` keeps the pack in memory and the scale shuffles computed.
+        let values = [
+            value(0),
+            value(1),
+            value(2),
+            value(3),
+            value(4),
+            value(5),
+            value(6),
+            value(7),
+        ];
+        Iq1sPack { values, deltas, d }
     }
 }
 
-/// One column's block step of the IQ1_S kernels: per 64-value group the two sub-blocks'
-/// `maddubs` partials interleaved by 64-bit halves (ik's `unpacklo/hi_epi64`), the group's
-/// two `8·(2s + 1)` scales on the pairs through `madd`, then the deltas' fold against the
-/// column's bsums and one fmadd of `d·dy` — ik's integer order, an exact sum. This order is
-/// the gate.
+/// One column's block step of the IQ1_S kernels: the even sub-blocks' `maddubs` partials summed
+/// in i16 and the odd ones' beside them — the scale is in the bytes, so the four of a kind share
+/// one sum — then the two interleaved by 64-bit halves (ik's `unpacklo/hi_epi64`) and widened
+/// by `madd` with the 8 of `8·(2s + 1)`, the deltas' fold against the column's bsums, and one
+/// fmadd of `d·dy`. The i32 lanes are ik's (its `madd` by `8·(2s + 1)` a 64-value group, summed
+/// over the groups): the same exact integers, taken in another order.
 ///
 /// # Safety
 /// AVX2+FMA must be available (taken from the caller, being `#[inline(always)]`);
@@ -9003,26 +9070,29 @@ unsafe fn iq1s_block_step(pack: &Iq1sPack, col: *const u8, accd: __m256) -> __m2
     // SAFETY: the column block's f32 d @0, i16 bsums[16] @264 and the 256 codes @8, all
     // inside the validated block.
     unsafe {
-        let mut sumi = _mm256_setzero_si256();
-        for (g, &sc) in pack.scales.iter().enumerate() {
-            let dot1 = _mm256_maddubs_epi16(
-                pack.values[2 * g],
-                _mm256_loadu_si256(col.add(8 + 64 * g) as *const __m256i),
-            );
-            let dot2 = _mm256_maddubs_epi16(
-                pack.values[2 * g + 1],
-                _mm256_loadu_si256(col.add(40 + 64 * g) as *const __m256i),
-            );
-            let dot = _mm256_add_epi16(
-                _mm256_unpacklo_epi64(dot1, dot2),
-                _mm256_unpackhi_epi64(dot1, dot2),
-            );
-            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(sc, dot));
-        }
-        let dy = (col as *const f32).read_unaligned();
+        let part = |b: usize| {
+            _mm256_maddubs_epi16(
+                pack.values[b],
+                _mm256_loadu_si256(col.add(8 + 32 * b) as *const __m256i),
+            )
+        };
+        let even = _mm256_add_epi16(
+            _mm256_add_epi16(part(0), part(2)),
+            _mm256_add_epi16(part(4), part(6)),
+        );
+        let odd = _mm256_add_epi16(
+            _mm256_add_epi16(part(1), part(3)),
+            _mm256_add_epi16(part(5), part(7)),
+        );
+        let eight = _mm256_set1_epi16(8);
+        let codes = _mm256_add_epi32(
+            _mm256_madd_epi16(_mm256_unpacklo_epi64(even, odd), eight),
+            _mm256_madd_epi16(_mm256_unpackhi_epi64(even, odd), eight),
+        );
         let bsums = _mm256_loadu_si256(col.add(264) as *const __m256i);
-        sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(bsums, pack.deltas));
-        _mm256_fmadd_ps(_mm256_set1_ps(pack.d * dy), _mm256_cvtepi32_ps(sumi), accd)
+        let sumi = _mm256_add_epi32(codes, _mm256_madd_epi16(pack.deltas, bsums));
+        let dy = _mm256_set1_ps((col as *const f32).read_unaligned());
+        _mm256_fmadd_ps(_mm256_mul_ps(pack.d, dy), _mm256_cvtepi32_ps(sumi), accd)
     }
 }
 
@@ -9032,32 +9102,57 @@ unsafe fn iq1s_block_step(pack: &Iq1sPack, col: *const u8, accd: __m256) -> __m2
 /// branches :811, :845-849 and :854-855, the body its AVX2 build runs at every column count
 /// below the 32 where it converts the weights to Q8_K_R8 instead, iqk_mul_mat.cpp:315): the
 /// grid values offset by +1 onto maddubs' unsigned side, the `8·(2s + 1)` scale inside the
-/// i16 dot pairs, and the `±1` delta taken back out through the column's 16-value sums,
+/// integer sum, and the `±1` delta taken back out through the column's 16-value sums,
 /// `(2s + 1)·(δ − 8)·Σ q` of each sub-block, so the whole block is one integer sum and one
-/// fmadd of `d·dy`; the row's `0.125` (the code's `d / 8`) closes the hsum.
+/// fmadd of `d·dy`; the row's `0.125` (the code's `d / 8`) closes the hsum. Where ik multiplies
+/// the scale into each group's i16 pairs, the pack holds it in the bytes ([`iq1s_pack`]) and
+/// the step has one `madd` pair a block ([`iq1s_block_step`]).
 ///
-/// i16: a maddubs pair peaks at 2·2·127 = 508 on any column bytes, so saturation is
-/// unreachable. i32: a lane sums 4 groups × 2 × 120·508 + 2 × 135·2032 < 2^21, so its f32
-/// conversion is exact.
+/// i16: a maddubs pair peaks at 2·30·128 = 7680 on any column bytes and a sum holds four, 30720,
+/// so neither saturation nor a wrap is reachable. i32: a lane sums 4 values of 8 × 30720 at the
+/// most and 2 × 135·2048 < 2^21, so its f32 conversion is exact.
 ///
-/// TWIN of [`dot_iq1s_q8k_wide_avx2`] and of its column tile ([`dot_iq1s_q8k_tile_avx2`], the
-/// wide tile's one group): each column there runs this kernel's steps, so any edit to the
-/// order of the block loop or to the closing reduction is made in all three.
+/// TWIN of [`dot_iq1s_q8k_wide_avx2`], of [`iq1s_rows`] and of the column tile
+/// ([`dot_iq1s_q8k_tile_avx2`], the wide tile's one group): each column there runs this kernel's
+/// steps, so any edit to the order of the block loop or to the closing reduction is made in all
+/// of them.
+///
+/// # Safety
+/// Caller must ensure the ISA [`iq1s_pack`] names is available and buffers match `nb` blocks.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn iq1s_row<const PDEP: bool>(wrow: &[u8], acol: &[u8], nb: usize) -> f32 {
+    // SAFETY: the ISA is present and both slices hold nb blocks per contract.
+    unsafe {
+        let mut accd = _mm256_setzero_ps();
+        for i in 0..nb {
+            let pack = iq1s_pack::<PDEP>(wrow.as_ptr().add(IQ1S_BLOCK * i));
+            accd = iq1s_block_step(&pack, acol.as_ptr().add(Q8K_STRIDE * i), accd);
+        }
+        0.125 * hsum_float_8(accd)
+    }
+}
+
+/// [`iq1s_row`] on AVX2 alone.
 ///
 /// # Safety
 /// Caller must ensure AVX2+FMA+F16C are available and buffers match `nb` blocks.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
 unsafe fn dot_iq1s_q8k_avx2(wrow: &[u8], acol: &[u8], nb: usize) -> f32 {
-    // SAFETY: AVX2+FMA+F16C present and both slices hold nb blocks per contract.
-    unsafe {
-        let mut accd = _mm256_setzero_ps();
-        for i in 0..nb {
-            let pack = iq1s_pack(wrow.as_ptr().add(IQ1S_BLOCK * i));
-            accd = iq1s_block_step(&pack, acol.as_ptr().add(Q8K_STRIDE * i), accd);
-        }
-        0.125 * hsum_float_8(accd)
-    }
+    // SAFETY: this function's contract is the body's without BMI2.
+    unsafe { iq1s_row::<false>(wrow, acol, nb) }
+}
+
+/// [`iq1s_row`] with its grid indices by `pdep`.
+///
+/// # Safety
+/// Caller must ensure AVX2+FMA+F16C+BMI2 are available and buffers match `nb` blocks.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma", enable = "f16c", enable = "bmi2")]
+unsafe fn dot_iq1s_q8k_bmi2(wrow: &[u8], acol: &[u8], nb: usize) -> f32 {
+    // SAFETY: this function's contract is the body's.
+    unsafe { iq1s_row::<true>(wrow, acol, nb) }
 }
 
 /// The IQ1_S tile: one row's blocks against up to [`TILE_COLS`] Q8_K columns, ik's template
@@ -9066,7 +9161,7 @@ unsafe fn dot_iq1s_q8k_avx2(wrow: &[u8], acol: &[u8], nb: usize) -> f32 {
 /// side once into the block's pack ([`iq1s_pack`]), then [`iq1s_wide_group`] over the `C`
 /// columns — per column [`iq1s_block_step`] onto its own accumulator. Each column keeps the
 /// one-column kernel's integer lanes and float order, so every value is
-/// [`dot_iq1s_q8k_avx2`]'s bit for bit (the wide tile's argument).
+/// [`iq1s_row`]'s bit for bit (the wide tile's argument).
 ///
 /// # Safety
 /// CPU must support AVX2+FMA+F16C; `wrow` must hold `nb` IQ1_S blocks and each
@@ -9084,7 +9179,7 @@ unsafe fn dot_iq1s_q8k_tile_avx2<const C: usize>(
     unsafe {
         let mut accd = [_mm256_setzero_ps(); C];
         for i in 0..nb {
-            let pack = iq1s_pack(wrow.as_ptr().add(IQ1S_BLOCK * i));
+            let pack = iq1s_pack::<false>(wrow.as_ptr().add(IQ1S_BLOCK * i));
             iq1s_wide_group::<C>(&pack, acols, Q8K_STRIDE * i, &mut accd);
         }
         // Reduction order is load-bearing: the one-column kernel's, per column.
@@ -9098,13 +9193,12 @@ unsafe fn dot_iq1s_q8k_tile_avx2<const C: usize>(
 
 /// The IQ1_S wide tile: one row's blocks against up to [`WIDE_COLS`] Q8_K columns. Per block
 /// the weight side once ([`iq1s_pack`]) — the one side every group shares, where the column
-/// tile builds it once a run of [`TILE_COLS`] — then the columns in groups of up to
-/// [`WIDE_GROUP`] ([`iq1s_wide_group`]): per column [`iq1s_block_step`] onto that column's
-/// own accumulator. The integer sums are exact, so their order is free, and the block loop's
-/// float order and the closing `0.125 * hsum_float_8` are the one-column kernel's, so every
-/// column's value is [`dot_iq1s_q8k_avx2`]'s bit for bit.
+/// tile builds it once a run of [`TILE_COLS`] — then the columns ([`iq1s_wide_columns`]). The
+/// integer sums are exact, so their order is free, and the block loop's float order and the
+/// closing `0.125 * hsum_float_8` are the one-column kernel's, so every column's value is
+/// [`iq1s_row`]'s bit for bit. [`iq1s_rows`] is this tile over a band of rows.
 ///
-/// TWIN of [`dot_iq1s_q8k_avx2`]: any edit to the order of the block loop or to the closing
+/// TWIN of [`iq1s_row`]: any edit to the order of the block loop or to the closing
 /// reduction of one is made in both.
 ///
 /// # Safety
@@ -9125,29 +9219,10 @@ unsafe fn dot_iq1s_q8k_wide_avx2(wrow: &[u8], acols: &[*const u8], nb: usize, ou
     // blocks per contract.
     unsafe {
         let mut accd = [_mm256_setzero_ps(); WIDE_COLS];
-
         for i in 0..nb {
-            let pack = iq1s_pack(wrow.as_ptr().add(IQ1S_BLOCK * i));
-
-            let at = Q8K_STRIDE * i;
-            let mut g0 = 0;
-            while g0 < c {
-                let g = (c - g0).min(WIDE_GROUP);
-                let (cols, acc) = (&acols[g0..g0 + g], &mut accd[g0..g0 + g]);
-                match g {
-                    1 => iq1s_wide_group::<1>(&pack, cols, at, acc),
-                    2 => iq1s_wide_group::<2>(&pack, cols, at, acc),
-                    3 => iq1s_wide_group::<3>(&pack, cols, at, acc),
-                    4 => iq1s_wide_group::<4>(&pack, cols, at, acc),
-                    5 => iq1s_wide_group::<5>(&pack, cols, at, acc),
-                    6 => iq1s_wide_group::<6>(&pack, cols, at, acc),
-                    7 => iq1s_wide_group::<7>(&pack, cols, at, acc),
-                    _ => iq1s_wide_group::<WIDE_GROUP>(&pack, cols, at, acc),
-                }
-                g0 += g;
-            }
+            let pack = iq1s_pack::<false>(wrow.as_ptr().add(IQ1S_BLOCK * i));
+            iq1s_wide_columns(&pack, acols, Q8K_STRIDE * i, &mut accd[..c]);
         }
-
         // Reduction order is load-bearing: the one-column kernel's, per column.
         for (o, a) in out.iter_mut().zip(&accd) {
             *o = 0.125 * hsum_float_8(*a);
@@ -9155,7 +9230,150 @@ unsafe fn dot_iq1s_q8k_wide_avx2(wrow: &[u8], acols: &[*const u8], nb: usize, ou
     }
 }
 
-/// One group of [`dot_iq1s_q8k_wide_avx2`]'s columns against a block's pack: per column
+/// Rows one band of [`iq1s_rows`] holds: enough that a band reads a column's block from L2 once
+/// for eight rows, few enough that a band's packs (2.5 KB) and sums (256 B a column) stay in L1
+/// beside its columns' blocks (296 B each).
+#[cfg(target_arch = "x86_64")]
+const IQ1S_BAND: usize = 8;
+
+/// The IQ1_S rows of a chunk against up to [`WIDE_COLS`] Q8_K columns, in bands of
+/// [`IQ1S_BAND`] rows walked a block at a time: the block of every row of the band packed
+/// ([`iq1s_pack`]), then each row's pack against that block of every column
+/// ([`iq1s_wide_columns`]) onto the row's own accumulators. A row alone streams all its columns'
+/// codes from L2 (more than a few columns are past L1), a band streams them once for its rows.
+/// The blocks of one row and column are taken in the one-column kernel's order and closed by its
+/// reduction, so `out_cols[j][r]` is `scale` times [`iq1s_row`]'s value bit for bit.
+///
+/// A band reads eight rows side by side, so each block asks L2 for the same block of the next
+/// band's rows.
+///
+/// TWIN of [`iq1s_row`]: any edit to the order of the block loop or to the closing
+/// reduction of one is made in both.
+///
+/// # Safety
+/// Caller must ensure the ISA [`iq1s_pack`] names is available; `wbytes` must hold whole rows of
+/// `row_bytes`, each `nb` IQ1_S blocks, `cols` `1..=WIDE_COLS` columns each pointing at `nb`
+/// Q8_K blocks, and `out_cols` a slice a column with a value a row.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn iq1s_rows<const PDEP: bool>(
+    (wbytes, row_bytes): (&[u8], usize),
+    cols: &[*const u8],
+    nb: usize,
+    scale: f32,
+    out_cols: &mut [&mut [f32]],
+) {
+    let c = cols.len();
+    assert!(
+        (1..=WIDE_COLS).contains(&c) && out_cols.len() == c,
+        "the IQ1_S rows kernel takes 1..={WIDE_COLS} columns and one output a column: \
+         {c} columns, {} outputs",
+        out_cols.len()
+    );
+    // SAFETY: the ISA is present, every row holds nb blocks and every column nb Q8_K blocks per
+    // contract. The prefetch address may lie past `wbytes`: it is computed without `add`'s
+    // in-bounds promise and a prefetch reads nothing.
+    unsafe {
+        let zero = _mm256_setzero_ps();
+        let mut accd = [[zero; WIDE_COLS]; IQ1S_BAND];
+        let mut packs = [Iq1sPack {
+            values: [_mm256_setzero_si256(); 8],
+            deltas: _mm256_setzero_si256(),
+            d: zero,
+        }; IQ1S_BAND];
+        for (b, band) in wbytes.chunks(IQ1S_BAND * row_bytes).enumerate() {
+            let rows = band.len() / row_bytes;
+            for a in &mut accd[..rows] {
+                a[..c].fill(zero);
+            }
+            for i in 0..nb {
+                for (r, pack) in packs[..rows].iter_mut().enumerate() {
+                    let at = r * row_bytes + IQ1S_BLOCK * i;
+                    let next = band.as_ptr().wrapping_add(IQ1S_BAND * row_bytes + at);
+                    _mm_prefetch::<_MM_HINT_T1>(next as *const i8);
+                    *pack = iq1s_pack::<PDEP>(band.as_ptr().add(at));
+                }
+                for (pack, a) in packs[..rows].iter().zip(&mut accd) {
+                    iq1s_wide_columns(pack, cols, Q8K_STRIDE * i, &mut a[..c]);
+                }
+            }
+            // Reduction order is load-bearing: the one-column kernel's, per row and column.
+            for (r, a) in accd[..rows].iter().enumerate() {
+                for (o, a) in out_cols.iter_mut().zip(a) {
+                    o[b * IQ1S_BAND + r] = 0.125 * hsum_float_8(*a) * scale;
+                }
+            }
+        }
+    }
+}
+
+/// [`iq1s_rows`] on AVX2 alone.
+///
+/// # Safety
+/// [`iq1s_rows`]' contract, without BMI2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
+unsafe fn dot_iq1s_q8k_rows_avx2(
+    rows: (&[u8], usize),
+    cols: &[*const u8],
+    nb: usize,
+    scale: f32,
+    out_cols: &mut [&mut [f32]],
+) {
+    // SAFETY: this function's contract is the body's without BMI2.
+    unsafe { iq1s_rows::<false>(rows, cols, nb, scale, out_cols) }
+}
+
+/// [`iq1s_rows`] with its grid indices by `pdep`.
+///
+/// # Safety
+/// [`iq1s_rows`]' contract.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma", enable = "f16c", enable = "bmi2")]
+unsafe fn dot_iq1s_q8k_rows_bmi2(
+    rows: (&[u8], usize),
+    cols: &[*const u8],
+    nb: usize,
+    scale: f32,
+    out_cols: &mut [&mut [f32]],
+) {
+    // SAFETY: this function's contract is the body's.
+    unsafe { iq1s_rows::<true>(rows, cols, nb, scale, out_cols) }
+}
+
+/// A block's pack against the block at byte `at` of up to [`WIDE_COLS`] columns, in groups of up
+/// to [`WIDE_GROUP`] ([`iq1s_wide_group`]): per column [`iq1s_block_step`] onto that column's own
+/// accumulator.
+///
+/// # Safety
+/// AVX2+FMA must be available (taken from the caller, being `#[inline(always)]`);
+/// every column must hold a Q8_K block at byte `at`, and `acc` one accumulator a column.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn iq1s_wide_columns(pack: &Iq1sPack, cols: &[*const u8], at: usize, acc: &mut [__m256]) {
+    let c = cols.len();
+    let mut g0 = 0;
+    while g0 < c {
+        let g = (c - g0).min(WIDE_GROUP);
+        let (cols, acc) = (&cols[g0..g0 + g], &mut acc[g0..g0 + g]);
+        // SAFETY: AVX2+FMA present and every column holds a Q8_K block at `at` per contract.
+        unsafe {
+            match g {
+                1 => iq1s_wide_group::<1>(pack, cols, at, acc),
+                2 => iq1s_wide_group::<2>(pack, cols, at, acc),
+                3 => iq1s_wide_group::<3>(pack, cols, at, acc),
+                4 => iq1s_wide_group::<4>(pack, cols, at, acc),
+                5 => iq1s_wide_group::<5>(pack, cols, at, acc),
+                6 => iq1s_wide_group::<6>(pack, cols, at, acc),
+                7 => iq1s_wide_group::<7>(pack, cols, at, acc),
+                _ => iq1s_wide_group::<WIDE_GROUP>(pack, cols, at, acc),
+            }
+        }
+        g0 += g;
+    }
+}
+
+/// One group of [`iq1s_wide_columns`]' columns against a block's pack: per column
 /// [`iq1s_block_step`] of the column's Q8_K block at byte `at` onto that column's
 /// accumulator — the one-column kernel's step.
 ///
@@ -12757,4 +12975,96 @@ unsafe fn v_expf(x: __m256) -> __m256 {
             ),
         ),
     )
+}
+
+#[cfg(test)]
+mod iq1s_tests {
+    use super::pdep_is_fast;
+
+    /// `pdep` is microcode on AMD's families before 19h and on the cores built from them, one
+    /// operation on the rest.
+    #[test]
+    fn pdep_is_taken_where_it_is_one_operation() {
+        for (vendor, family, want) in [
+            (b"AuthenticAMD", 0x15, false),
+            (b"AuthenticAMD", 0x17, false),
+            (b"AuthenticAMD", 0x19, true),
+            (b"AuthenticAMD", 0x1a, true),
+            (b"HygonGenuine", 0x18, false),
+            (b"GenuineIntel", 0x06, true),
+        ] {
+            assert_eq!(
+                pdep_is_fast(vendor, family),
+                want,
+                "{} family {family:#x}",
+                String::from_utf8_lossy(vendor)
+            );
+        }
+    }
+
+    /// Both ways of building a block's grid indices, in the one-column kernel and in the rows
+    /// kernel, give the scalar mirror's bits: a machine runs one of them, so the public calls
+    /// never show the other. Random blocks with a finite `d`, k = 2304, 9 rows (a band and one)
+    /// against 11 columns (a group and three).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn both_index_paths_give_the_mirrors_bits() {
+        use super::*;
+        assert!(
+            has_features(GgmlType::IQ1_S) && std::arch::is_x86_feature_detected!("bmi2"),
+            "the kernels need AVX2+FMA+F16C and BMI2"
+        );
+        let (nb, rows, c, scale) = (9usize, 9usize, 11usize, 0.75f32);
+        let mut state = 0x15AD_0DE5u64;
+        let mut byte = || {
+            state = state
+                .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                .wrapping_add(0x1405_7B7E_F767_814F);
+            (state >> 56) as u8
+        };
+        let mut wbytes: Vec<u8> = (0..rows * nb * IQ1S_BLOCK).map(|_| byte()).collect();
+        for block in wbytes.as_chunks_mut::<IQ1S_BLOCK>().0 {
+            block[1] &= 0xBF;
+        }
+        let acols: Vec<Vec<u8>> = (0..c)
+            .map(|_| {
+                let x: Vec<f32> = (0..nb * 256).map(|_| f32::from(byte()) - 127.5).collect();
+                let mut col = vec![0u8; col_bytes(GgmlType::IQ1_S, nb * 256)];
+                quantize_col(GgmlType::IQ1_S, &x, &mut col);
+                col
+            })
+            .collect();
+        let cols: Vec<*const u8> = acols.iter().map(|a| a.as_ptr()).collect();
+        let row_bytes = nb * IQ1S_BLOCK;
+        for pdep in [false, true] {
+            let mut out = vec![vec![f32::NAN; rows]; c];
+            let mut slices: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
+            // SAFETY: the features are asserted above; the buffers hold `rows` rows and `c`
+            // columns of `nb` blocks, and `slices` a value a row for each column.
+            unsafe {
+                if pdep {
+                    dot_iq1s_q8k_rows_bmi2((&wbytes, row_bytes), &cols, nb, scale, &mut slices);
+                } else {
+                    dot_iq1s_q8k_rows_avx2((&wbytes, row_bytes), &cols, nb, scale, &mut slices);
+                }
+            }
+            for (r, wrow) in wbytes.chunks_exact(row_bytes).enumerate() {
+                for (j, acol) in acols.iter().enumerate() {
+                    let want = dot_iq1s_q8k_emul(wrow, acol, nb);
+                    // SAFETY: as above.
+                    let one = unsafe {
+                        if pdep {
+                            dot_iq1s_q8k_bmi2(wrow, acol, nb)
+                        } else {
+                            dot_iq1s_q8k_avx2(wrow, acol, nb)
+                        }
+                    };
+                    let at = format!("pdep {pdep}, row {r}, column {j}");
+                    assert_eq!(one.to_bits(), want.to_bits(), "{at}: one column");
+                    let got = out[j][r];
+                    assert_eq!(got.to_bits(), (want * scale).to_bits(), "{at}: rows");
+                }
+            }
+        }
+    }
 }

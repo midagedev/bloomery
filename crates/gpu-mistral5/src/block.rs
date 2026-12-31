@@ -13,9 +13,10 @@
 //!    latent rows, the expert ids and the weights — are complete ([`Program::taps`]):
 //!    the routed branch reads nothing the mixer writes;
 //! 2. card experts ([`Program::enqueue_card_experts`]): the common relu² card leg with the
-//!    clamped square, four launches, over the slots whose expert id is below `n_card`; from
-//!    [`Relu2Leg::GEMM_ROWS`] tokens its route-GEMM form, six launches that read a card expert
-//!    once a 64-slot tile instead of once a slot (`Relu2Leg::enqueue_clamped_gemm`);
+//!    clamped square, four launches, over the slots whose expert id is below `n_card`: MXFP4
+//!    stacks over the 32-value activation, the i-quants over the 128-value one, a block's form its
+//!    stacks'; from [`Relu2Leg::GEMM_ROWS`] tokens its route-GEMM form, six launches that read a
+//!    card expert once a 64-slot tile instead of once a slot (`Relu2Leg::enqueue_clamped_gemm`);
 //! 3. the mixer ([`Program::enqueue_mixer`]);
 //! 4. back ([`Program::enqueue_back`]): the boundary that writes the mixer output and reads the
 //!    FFN row, then the shared expert (`E`) or the dense FFN: w1, the clamped square, w2;
@@ -38,27 +39,29 @@ use crate::moe::{Join, JoinHosted, JoinKernels, MoeSpec, N_EXPERT, N_USED};
 use crate::route::{ROUTE_ROWS, RouteKernels, RouteOut};
 use crate::wide::{Coef, Read, WideKernels, WideSpec, Write};
 use bloomery_gpu::card_leg::{LegShape, Relu2Bufs, Relu2Gemm, Relu2Leg, Relu2Run, Relu2Stacks};
+use bloomery_gpu::joined::Joins;
 use bloomery_gpu::relu2_clamp::Relu2ClampKernels;
 use bloomery_gpu::route_body::sigmoid_keyed_512_10::RouterKernels;
 use bloomery_gpu::weights::{DevWeight, Weights};
-use bloomery_gpu::{Gpu, GpuError};
+use bloomery_gpu::{Branch, Gpu, GpuError};
 use cuda_core::{CudaStream, DeviceBuffer};
+use model::placement::kernels::DownForms;
 
 /// What this file's errors name.
 const WHAT: &str = "mistral5::Program";
 
-/// A reader's load-time values: `read_logit[streams]` and the norm weight `[dim]` it feeds.
+/// A reader's load-time values: its factors `read[streams]` and the norm weight `[dim]` it feeds.
 #[derive(Clone, Copy, Debug)]
 pub struct ReaderIn<'a> {
-    pub read_logit: &'a [f32],
+    pub read: &'a [f32],
     pub norm: &'a [f32],
 }
 
-/// A writer's load-time values: `write_logit[streams]` and `retention_logit[streams]`.
+/// A writer's load-time values: its factors `write[streams]` and `keep[streams]`.
 #[derive(Clone, Copy, Debug)]
 pub struct WriterIn<'a> {
-    pub write_logit: &'a [f32],
-    pub retention_logit: &'a [f32],
+    pub write: &'a [f32],
+    pub keep: &'a [f32],
 }
 
 /// An `E` sublayer's sites, by the names of their resident weights, and its small vectors.
@@ -291,14 +294,13 @@ struct CoefBuf<'s> {
 impl CoefBuf<'_> {
     fn reader(&mut self, r: ReaderIn<'_>) -> Result<usize, GpuError> {
         let at = self.v.len();
-        self.v.extend(Coef::reader(self.spec, r.read_logit)?);
+        self.v.extend(Coef::reader(self.spec, r.read)?);
         Ok(at)
     }
 
     fn writer(&mut self, w: WriterIn<'_>) -> Result<usize, GpuError> {
         let at = self.v.len();
-        self.v
-            .extend(Coef::writer(self.spec, w.write_logit, w.retention_logit)?);
+        self.v.extend(Coef::writer(self.spec, w.write, w.keep)?);
         Ok(at)
     }
 }
@@ -322,15 +324,15 @@ fn upload(
 impl Program {
     /// Resolve `blocks` and the readout (`readout_logit`, the final norm) against `w`, load the
     /// kernels and allocate the rows of a pass of up to `cap` tokens. Every resident site and
-    /// stack is checked for its shape here, so a pass refuses nothing a load could have. Load-time
-    /// only.
+    /// stack is checked for its shape here, so a pass refuses nothing a load could have. `joins`
+    /// are the joined sites `w` holds in several weights ([`Lin`]). Load-time only.
     pub fn load(
         gpu: &Gpu,
         w: &Weights,
         (wide, moe): (WideSpec, MoeSpec),
         blocks: &[BlockIn<'_>],
         readout: ReaderIn<'_>,
-        cap: usize,
+        (cap, joins): (usize, Joins),
     ) -> Result<Program, GpuError> {
         wide.check(WHAT)?;
         moe.check(WHAT)?;
@@ -362,8 +364,9 @@ impl Program {
         };
         let mut plans = Vec::with_capacity(blocks.len());
         let mut ff_max = 0usize;
-        // The card counts of the routed blocks, and whether every card stack has a route-GEMM form.
-        let (mut card_counts, mut gemm_forms) = (Vec::new(), true);
+        // The card counts of the routed blocks, the activation forms their stacks read, and whether
+        // every card stack has a route-GEMM form.
+        let (mut card_counts, mut forms, mut gemm_forms) = (Vec::new(), DownForms::NONE, true);
         for blk in blocks {
             let attn_read = read(&mut coef, "attn_norm", blk.attn_reader)?;
             let attn_write = coef.writer(blk.attn_writer)?;
@@ -406,9 +409,10 @@ impl Program {
                                 ));
                             }
                             if s.n_card > 0 {
-                                let stacks = Relu2Stacks::of(w, s.experts)?;
+                                let stacks = Relu2Stacks::of_clamped(w, s.experts)?;
                                 stacks.check(s.n_card, shape)?;
                                 gemm_forms &= stacks.gemm_runs();
+                                forms = forms.with(stacks.act());
                                 card_counts.push(s.n_card);
                             }
                             ff_max = ff_max.max(moe.shared_ff);
@@ -445,6 +449,17 @@ impl Program {
         let stream = gpu.stream();
         let rows = |n: usize| DeviceBuffer::<f32>::zeroed(stream, cap * n);
         let ctx = gpu.context();
+        let gemm = if cap >= Relu2Leg::GEMM_ROWS && gemm_forms && !card_counts.is_empty() {
+            Some(Relu2Gemm::new(stream, shape, card_counts, forms)?)
+        } else {
+            None
+        };
+        // The `_sel` pair runs what the route GEMMs do not.
+        let sel_rows = if gemm.is_some() {
+            Relu2Leg::GEMM_ROWS - 1
+        } else {
+            cap
+        };
         let bufs = Bufs {
             streams: rows(wide.row_len())?,
             mixer_in: rows(d)?,
@@ -461,12 +476,8 @@ impl Program {
             logits: rows(N_EXPERT)?,
             ids: DeviceBuffer::zeroed(stream, cap * N_USED)?,
             weights: rows(N_USED)?,
-            leg: Relu2Bufs::new(stream, shape)?,
-            gemm: if cap >= Relu2Leg::GEMM_ROWS && gemm_forms && !card_counts.is_empty() {
-                Some(Relu2Gemm::new(stream, shape, card_counts)?)
-            } else {
-                None
-            },
+            leg: Relu2Bufs::clamped(stream, shape, forms, sel_rows)?,
+            gemm,
             readout: rows(d)?,
         };
         Ok(Program {
@@ -477,13 +488,13 @@ impl Program {
             readout,
             k: Kernels {
                 wide: WideKernels::load(ctx)?,
-                join: JoinKernels::load(ctx)?,
+                join: JoinKernels::load(ctx, stream)?,
                 router: RouterKernels::load(ctx)?,
                 route: RouteKernels::load(ctx, stream)?,
                 leg: Relu2Leg::load(gpu)?,
                 clamp: Relu2ClampKernels::load(ctx)?,
             },
-            lin: Lin::new(gpu, cap)?,
+            lin: Lin::new(gpu, w, joins, cap)?,
             bufs,
             cap,
             m: 0,
@@ -531,9 +542,17 @@ impl Program {
         rows.iter().map(|r| r.num_bytes()).sum::<usize>()
             + b.ids.num_bytes()
             + self.k.route.bytes()
+            + self.k.join.bytes()
             + b.leg.bytes()
             + b.gemm.as_ref().map_or(0, Relu2Gemm::bytes)
             + self.coef.num_bytes()
+            + self.lin.bytes()
+    }
+
+    /// The boundaries' kernels, which hold the draft's input pack too.
+    #[must_use]
+    pub fn wide(&self) -> &WideKernels {
+        &self.k.wide
     }
 
     /// The pass's dense projections (a mixer's own sites run through them).
@@ -762,7 +781,7 @@ impl Program {
                 )?;
             }
             self.lin
-                .enqueue(gpu, (w, &p.down_proj), shortcut, m, latent)?;
+                .enqueue(gpu, (w, &p.down_proj), fault, shortcut, m, latent)?;
         }
         self.stage.routed = true;
         Ok(())
@@ -835,7 +854,7 @@ impl Program {
                 ),
             ));
         }
-        let stacks = Relu2Stacks::of(w, [&p.experts[0], &p.experts[1]])?;
+        let stacks = Relu2Stacks::of_clamped(w, [&p.experts[0], &p.experts[1]])?;
         let ids = sel.unwrap_or(&self.bufs.ids);
         let run = Relu2Run {
             layer: b,
@@ -847,7 +866,7 @@ impl Program {
         };
         match self.bufs.gemm.as_mut() {
             Some(gemm) if self.m >= Relu2Leg::GEMM_ROWS => self.k.leg.enqueue_clamped_gemm(
-                (gpu, self.lin.g32()),
+                (gpu, self.lin.g32(), self.lin.gemm()),
                 (&mut self.bufs.leg, gemm),
                 &run,
                 self.moe.clamp_scale,
@@ -960,12 +979,12 @@ impl Program {
             KindPlan::Moe(p) => (&p.shared, self.moe.shared_ff, extra),
         };
         self.lin
-            .enqueue_on((gpu, stream), (w, &names[0]), ffn_in, m, hidden)?;
+            .enqueue_on((gpu, stream), (w, &names[0]), fault, ffn_in, m, hidden)?;
         self.k
             .clamp
             .enqueue_rows(stream, hidden, m * ff, self.moe.clamp_scale, fault, act)?;
         self.lin
-            .enqueue_on((gpu, stream), (w, &names[1]), act, m, out)?;
+            .enqueue_on((gpu, stream), (w, &names[1]), fault, act, m, out)?;
         self.stage.back = true;
         if let KindPlan::Dense { .. } = ffn.kind {
             self.pending = Pending::Upd {
@@ -1019,7 +1038,7 @@ impl Program {
         let card = self.bufs.leg.down();
         let j = Join {
             card,
-            host: host.unwrap_or(card),
+            host,
             sel,
             weights,
             gain: &p.norm,
@@ -1033,6 +1052,7 @@ impl Program {
         self.lin.enqueue(
             gpu,
             (w, &p.up_proj),
+            fault,
             &self.bufs.latent_normed,
             m,
             &mut self.bufs.upd,
@@ -1092,6 +1112,7 @@ impl Program {
         self.lin.enqueue(
             gpu,
             (w, &p.up_proj),
+            fault,
             &self.bufs.latent_normed,
             m,
             &mut self.bufs.upd,
@@ -1156,6 +1177,34 @@ impl Program {
             self.enqueue_join(gpu, w, b, None, N_EXPERT)?;
         }
         Ok(())
+    }
+
+    /// [`Program::enqueue_block`] with the mixer and the back on `branch`, beside the router, the
+    /// latent down-projection and the card's experts, joined before the slots' sum
+    /// ([`Program::enqueue_mixer_on`] says why the two share no row). A block whose routed branch no
+    /// shortcut feeds waits for its own back, so it runs on the card's stream alone, as does one
+    /// without an `E` sublayer. At most [`crate::lin::GEMV_COLS`] rows, the most a second stream's sites take.
+    pub fn enqueue_block_beside(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        b: usize,
+        embed: Option<&DeviceBuffer<f32>>,
+        mixer: &mut dyn Mixer,
+        branch: &mut Branch,
+    ) -> Result<(), GpuError> {
+        if !self.is_moe(b) || moe_plan(&self.blocks, b)?.shortcut.is_none() {
+            return self.enqueue_block(gpu, w, b, embed, mixer);
+        }
+        self.enqueue_boundary(gpu, b, embed)?;
+        let fork = branch.fork()?;
+        self.enqueue_route(gpu, w, b)?;
+        self.enqueue_card_experts(gpu, w, b, N_EXPERT)?;
+        let side = (gpu, fork.stream());
+        self.enqueue_mixer_on(side, b, mixer)?;
+        self.enqueue_back_on(side, w, b)?;
+        fork.join()?;
+        self.enqueue_join(gpu, w, b, None, N_EXPERT)
     }
 
     /// Enqueue the readout after the last block: its pending write fused with the readout read

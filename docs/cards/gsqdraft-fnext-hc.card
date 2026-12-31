@@ -1,0 +1,22 @@
+# gsqdraft-fnext-hc: Qwen3.8-Flash-Next's hyper-connection downs and ups in Q8_0 planes (BLOOMERY_QWEN38_HC=q8_0).
+# The GSQ files keep them in BF16: 192 matrices of 3,276,800 values, 1,258 MB read whole a step; in Q8_0 planes 668 MB
+# [derived]. 590 MB less at 1.7 TB/s is 0.35 ms of a 7.1 ms step: +5.2 %. The room holds about 330 more card experts
+# at 1.78 MB: 3 to 5 host slots fewer a step, 0.05 ms.
+# A launch that waits on latency, not bytes, keeps its time, so the low edge is 2 %. Strata has the same switch and
+# saw -0.2 and +2.2 % on two cards of 360 and 450 GB/s, where its host leg is most of the step.
+kind: ab
+question: does a plain step get 0.35 ms cheaper when the hyper-connection matrices take 34 bytes a 32 values, not 64?
+term: tok/s (timings.predicted_per_second) @ n=256 greedy, the four prompts of the baselines, bloomery-serve on
+  Qwen3.8-Flash-Next IQ3_XXS, BLOOMERY_DRAFT=off, RTX 5090; changed arm BLOOMERY_QWEN38_HC=q8_0, base arm the lever
+  unset, one binary
+unit: %
+predict: 2..7
+rounds: 4
+condition: one lease, the 5090 alone; the changed arm's load prints `requantized at load: 192 bf16 tensors to q8_0`
+  and its plan a card_experts about 330 higher; no row is [cpu-busy], [other-busy] or [cold]; the 8.4k prompt's
+  read rate stands beside it, for the prompt pass leaves the BF16 tensor cores for the int8 GEMM
+decide-in: score the KLD and the top-1 (tools/quality.sh, --placement-differs, the base and the changed arm under one
+  BLOOMERY_CARD_EXPERTS_CAP), then make it the default where the file holds BF16, and widen the one-launch norm and
+  down (hc_gated/enter.rs) to rank 320
+decide-below: keep the file's type, drop the lever and add its docs/perf-tried.md row; the launches wait on latency
+decide-above: as decide-in, and price the head's and the PLE's BF16 matrices the same way

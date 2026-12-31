@@ -555,6 +555,15 @@
 //!   (`caught_up=0`).
 //!   FAIL-first: a seat that turns the draft off at a cut answers the second chat with no draft
 //!   counts and a join record that names why.
+//!   Both clauses above run `BLOOMERY_QWEN35_TILE=off`, whose verified rows are the steps' bit for
+//!   bit, so the plain text is the one to hold.
+//! - `mtp_tile_unset_is_by_the_trunk`: on the same files, a server under `BLOOMERY_DRAFT=mtp` with
+//!   no word on the tile says `load tile_from=3 tile_sites=<n> (unset)` with `n` above 0 where the
+//!   trunk is dense, and `load tile=off (unset: …)` where it routes experts; its greedy completion of
+//!   [`MTP_N`] ids accepted at least [`MTP_FLOOR`] of its proposals. A row of the tile is rounded
+//!   another way than a step's, so the text is not held to the plain one's.
+//!   FAIL-first: a seat that leaves an unset lever on the gemvs prints `tile=off` for the dense file;
+//!   one that reads no trunk puts the routed file on the tile.
 //!
 //! The server is stopped by the handle this binary spawned it with before
 //! the CLI loads. Logs per file in `<dir>/<n>/` (`server.err`, `gen.log`,
@@ -2290,6 +2299,7 @@ mod gate {
                     ubatch: ubatch_size()?,
                     kv: KvQ8::F16,
                     media: false,
+                    weights: bloomery_levers::PassWeights::File,
                 };
                 let q = q3place::PlaceQ3::qwen35(&split, Place::parse("cuda0")?, o)?;
                 q.budget_for_card_experts(ctx, want, bloomery_levers::parse_bytes(PLACED_BUDGET)?)
@@ -4979,8 +4989,9 @@ mod gate {
                 Some(false)
             } else {
                 println!(
-                    "{}: no in-file next-token layer; mtp_ids_match_the_plain_path and \
-                     mtp_drafts_past_a_kept_prefix are pinned to {MTP_FILES:?}",
+                    "{}: no in-file next-token layer; mtp_ids_match_the_plain_path, \
+                     mtp_drafts_past_a_kept_prefix and mtp_tile_unset_is_by_the_trunk are pinned \
+                     to {MTP_FILES:?}",
                     model.display()
                 );
                 None
@@ -4993,8 +5004,54 @@ mod gate {
         }
         if drafted {
             check(ok, "mtp_drafts_past_a_kept_prefix", mtp_chats(model, dir));
+            check(ok, "mtp_tile_unset_is_by_the_trunk", mtp_tile(model, dir));
         }
         Ok(())
+    }
+
+    /// `mtp_tile_unset_is_by_the_trunk`: a drafted server with no word on the tile puts a dense
+    /// trunk's long verifies there and says so with the sites it moved, keeps a routed trunk's on their
+    /// gemvs and says why, and its draft still pays. `false`, printed, where the server fails to listen
+    /// or to complete.
+    fn mtp_tile(model: &Path, dir: &Path) -> bool {
+        let read = || -> Result<bool, GateError> {
+            let ids = Tokenizer::from_gguf(model)?.encode(PROSE, false, true);
+            let utf8 = model.to_str().ok_or("the model path is not UTF-8")?;
+            let name = "mtp-tile";
+            let (mut s, addr) = mtp_server(utf8, dir, name, &[("BLOOMERY_DRAFT", "mtp")])
+                .ok_or("the server never listened")?;
+            let sub = dir.join(name);
+            let url = |p: &str| format!("http://{addr}{p}");
+            let (answer, body) = serve_client::greedy(&url, ids, MTP_N, &sub, name, false)?;
+            let (proposed, accepted) = serve_client::draft_counts(&body)?;
+            println!("mtp tile server stopped: {}", s.stop()?);
+            let log = std::fs::read_to_string(sub.join("server.err"))?;
+            let line = log.lines().find(|l| l.starts_with("load tile"));
+            let routed = gguf::Gguf::open(model)?.architecture() == Some("qwen35moe");
+            let as_said = line.is_some_and(|l| {
+                if routed {
+                    l.starts_with("load tile=off (unset: the trunk routes experts")
+                } else {
+                    l.strip_prefix("load tile_from=3 tile_sites=")
+                        .and_then(|l| l.strip_suffix(" (unset)"))
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .is_some_and(|n| n > 0)
+                }
+            });
+            let (floor_n, floor_d) = MTP_FLOOR;
+            println!(
+                "mtp tile: routed={routed} {line:?}, {} ids, draft_n {proposed}, draft_n_accepted {accepted}",
+                answer.tokens.len()
+            );
+            Ok(as_said
+                && answer.tokens.len() == MTP_N
+                && proposed > 0
+                && accepted * floor_d >= proposed * floor_n)
+        };
+        read().unwrap_or_else(|e| {
+            println!("mtp tile: {e}");
+            false
+        })
     }
 
     /// A server of `model` (`utf8`) with one slot, its logs in `dir/name`, under `env`, and the
@@ -5017,7 +5074,8 @@ mod gate {
                 return None;
             }
         };
-        cmd.envs(env.iter().copied());
+        cmd.env_remove(bloomery_levers::QWEN35_TILE)
+            .envs(env.iter().copied());
         let args = [
             "--model",
             "qwen3",
@@ -5096,7 +5154,11 @@ mod gate {
             Some(answers)
         };
         let name = "mtp-chats";
-        let env = [("BLOOMERY_DRAFT", "mtp"), ("BLOOMERY_MTP_WIDTH", "fixed")];
+        let env = [
+            ("BLOOMERY_DRAFT", "mtp"),
+            ("BLOOMERY_MTP_WIDTH", "fixed"),
+            (bloomery_levers::QWEN35_TILE, "off"),
+        ];
         let Some(on) = chats(name, &env) else {
             return false;
         };
@@ -5182,7 +5244,11 @@ mod gate {
         };
         let once = |name: &str, word: &str| -> Option<(Answer, Value, String)> {
             let sub = dir.join(name);
-            let (_s, addr) = mtp_server(utf8, dir, name, &[("BLOOMERY_DRAFT", word)])?;
+            let env = [
+                ("BLOOMERY_DRAFT", word),
+                (bloomery_levers::QWEN35_TILE, "off"),
+            ];
+            let (_s, addr) = mtp_server(utf8, dir, name, &env)?;
             let url = |p: &str| format!("http://{addr}{p}");
             let (answer, body) =
                 match serve_client::greedy(&url, ids.clone(), MTP_N, &sub, name, false) {

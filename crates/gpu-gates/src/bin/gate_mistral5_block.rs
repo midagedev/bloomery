@@ -44,13 +44,16 @@
 //! - `flash_noshortcut_m<rows>_*`: block 1 without its shortcut (the Flash's next-token block): its routed inputs refused before
 //!   the back, and read off the FFN's normed row after it; the block-start row must be red against them;
 //! - `wide_<dim>_m<rows>_<precision>`: the boundary at Nano's and Flash's widths (3072, 5632) with
-//!   three streams, a write with the extra update and two reads, bit for bit; at 3072 four rows run
-//!   the lane form (`wide::LANE_ROWS`) and twelve the 256-thread form. `_noextra` writes the one
+//!   three streams, a write with the extra update and two reads, bit for bit; at 3072 up to eight
+//!   rows run a lane form (`wide::LANE_ROWS`) and twelve the 256-thread form. `_noextra` writes the one
 //!   update, `_noreadb` takes the one read and must leave the second's rows as they were, `_neither`
-//!   both: the blocks above are 512 wide, so these are the lane form's clauses;
+//!   both, and `_start` starts every stream from its token's row; `wide_3072_s1_…` is the draft
+//!   block's one stream: the blocks above are 512 wide, so these are the lane forms' clauses;
 //! - `hosted_join_m<rows>`: the placed join at Nano's latent width (768) over a mix of card and host
 //!   slots, the sum and the normed row bit for bit, in its lane form (four rows) and its 256-thread
-//!   form (twelve);
+//!   form (twelve); `card_join_m<rows>` the same of a join with every slot on the card;
+//! - `draft_pack_m<rows>`: the draft's input pack in lanes (`wide::WideKernels::enqueue_pack`): both
+//!   rows' norms bit for bit, over rows of unlike sizes so that neither half's scale serves the other;
 //! - `step_router_<space>_<draw>`: the step's router (`route::RouteKernels`) against the common entry's
 //!   one-token launch, logits, scores, ids and weights bit for bit, on routers with equal rows (the
 //!   tie rule decides ids at the tenth place), and its refusal of a key that is not finite;
@@ -67,6 +70,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(feature = "mistral5")]
 mod gate {
+    use bloomery_gpu::joined::Joins;
     use bloomery_gpu::route_body::sigmoid_keyed_512_10::BiasSpace as CardSpace;
     use bloomery_gpu::weights::Weights;
     use bloomery_gpu::{DeviceTensor, Gpu};
@@ -86,7 +90,9 @@ mod gate {
     use model::arch::mistral5::moe::{
         BiasSpace, FfnWeights, MoeSpec, Picks, RoutedWeights, clamped_relu2, ffn, route,
     };
-    use model::arch::mistral5::wide::{Precision, Reader, WideSpec, Writer};
+    use model::arch::mistral5::wide::{
+        Precision, Reader, WideSpec, Writer, keep_factor, read_factor, write_factor,
+    };
     use model::placement::accepts;
     use std::collections::BTreeMap;
 
@@ -161,11 +167,11 @@ mod gate {
         attn_read: Vec<f32>,
         attn_norm: Vec<f32>,
         attn_write: Vec<f32>,
-        attn_ret: Vec<f32>,
+        attn_keep: Vec<f32>,
         ffn_read: Vec<f32>,
         ffn_norm: Vec<f32>,
         ffn_write: Vec<f32>,
-        ffn_ret: Vec<f32>,
+        ffn_keep: Vec<f32>,
         short_read: Vec<f32>,
         short_norm: Vec<f32>,
     }
@@ -304,21 +310,26 @@ mod gate {
         let mut small = |n: usize, lo: f32, hi: f32| -> Vec<f32> {
             uni(&mut rng, n, lo, hi).into_iter().map(bf16).collect()
         };
+        // The logits a checkpoint trains, as the factors a header holds.
+        let factors = |logits: Vec<f32>, of: fn(f32) -> f32| -> Vec<f32> {
+            logits.into_iter().map(of).collect()
+        };
+        let keep = |l: f32| keep_factor(l, MAX_FORGET);
         let vecs = (0..3)
             .map(|_| Vecs {
-                attn_read: small(S, -2.0, 2.0),
+                attn_read: factors(small(S, -2.0, 2.0), read_factor),
                 attn_norm: small(D, 0.5, 1.5),
-                attn_write: small(S, -2.0, 2.0),
-                attn_ret: small(S, -2.0, 2.0),
-                ffn_read: small(S, -2.0, 2.0),
+                attn_write: factors(small(S, -2.0, 2.0), write_factor),
+                attn_keep: factors(small(S, -2.0, 2.0), keep),
+                ffn_read: factors(small(S, -2.0, 2.0), read_factor),
                 ffn_norm: small(D, 0.5, 1.5),
-                ffn_write: small(S, -2.0, 2.0),
-                ffn_ret: small(S, -2.0, 2.0),
-                short_read: small(S, -2.0, 2.0),
+                ffn_write: factors(small(S, -2.0, 2.0), write_factor),
+                ffn_keep: factors(small(S, -2.0, 2.0), keep),
+                short_read: factors(small(S, -2.0, 2.0), read_factor),
                 short_norm: small(D, 0.5, 1.5),
             })
             .collect();
-        let readout = small(S, -2.0, 2.0);
+        let readout = factors(small(S, -2.0, 2.0), read_factor);
         let final_norm = small(D, 0.5, 1.5);
         let embed = small(CAP * D, -1.0, 1.0);
         let host = Host {
@@ -394,7 +405,6 @@ mod gate {
             dim: D,
             streams: S,
             norm_eps: EPS,
-            max_forget: MAX_FORGET,
             precision: if c.bf16 {
                 Precision::Bf16Served
             } else {
@@ -437,23 +447,19 @@ mod gate {
     fn host_block(h: &Host, b: usize) -> BlockWeights<'_> {
         let v = &h.vecs[b];
         let part = |kind| FfnPart {
-            reader: Reader {
-                read_logit: &v.ffn_read,
-            },
+            reader: Reader { read: &v.ffn_read },
             writer: Writer {
-                write_logit: &v.ffn_write,
-                retention_logit: &v.ffn_ret,
+                write: &v.ffn_write,
+                keep: &v.ffn_keep,
             },
             norm: &v.ffn_norm,
             kind,
         };
         BlockWeights {
-            attn_reader: Reader {
-                read_logit: &v.attn_read,
-            },
+            attn_reader: Reader { read: &v.attn_read },
             attn_writer: Writer {
-                write_logit: &v.attn_write,
-                retention_logit: &v.attn_ret,
+                write: &v.attn_write,
+                keep: &v.attn_keep,
             },
             attn_norm: &v.attn_norm,
             ffn: match b {
@@ -463,7 +469,7 @@ mod gate {
                 }))),
                 1 => Some(part(FfnKind::Moe(MoeFfn {
                     shortcut_reader: Reader {
-                        read_logit: &v.short_read,
+                        read: &v.short_read,
                     },
                     shortcut_norm: &v.short_norm,
                     routed: routed(h),
@@ -484,29 +490,29 @@ mod gate {
                 let v = &h.vecs[b];
                 let ffn = |sites| FfnIn {
                     reader: ReaderIn {
-                        read_logit: &v.ffn_read,
+                        read: &v.ffn_read,
                         norm: &v.ffn_norm,
                     },
                     writer: WriterIn {
-                        write_logit: &v.ffn_write,
-                        retention_logit: &v.ffn_ret,
+                        write: &v.ffn_write,
+                        keep: &v.ffn_keep,
                     },
                     sites,
                 };
                 BlockIn {
                     attn_reader: ReaderIn {
-                        read_logit: &v.attn_read,
+                        read: &v.attn_read,
                         norm: &v.attn_norm,
                     },
                     attn_writer: WriterIn {
-                        write_logit: &v.attn_write,
-                        retention_logit: &v.attn_ret,
+                        write: &v.attn_write,
+                        keep: &v.attn_keep,
                     },
                     ffn: match b {
                         0 => Some(ffn(FfnSites::Dense { w: DENSE, ff: R })),
                         1 => Some(ffn(FfnSites::Moe(MoeSites {
                             shortcut: Some(ReaderIn {
-                                read_logit: &v.short_read,
+                                read: &v.short_read,
                                 norm: &v.short_norm,
                             }),
                             gate: GATE,
@@ -543,7 +549,8 @@ mod gate {
             } else {
                 mix_name(cx.block)
             };
-            cx.lin.enqueue(cx.gpu, (self.w, &name), x, cx.m, y)
+            let fault = cx.gpu.layer_sink(cx.block)?;
+            cx.lin.enqueue(cx.gpu, (self.w, &name), fault, x, cx.m, y)
         }
     }
 
@@ -738,7 +745,7 @@ mod gate {
                     let upd = rd(gpu, t.upd, m * D)?;
                     let pv = &h.vecs[0];
                     for (x, u) in hs1.chunks_exact_mut(row).zip(upd.as_chunks::<D>().0) {
-                        hw.write(x, writer(&pv.ffn_write, &pv.ffn_ret), u, None)?;
+                        hw.write(x, writer(&pv.ffn_write, &pv.ffn_keep), u, None)?;
                     }
                 }
                 _ => {
@@ -750,7 +757,7 @@ mod gate {
                         .zip(upd.as_chunks::<D>().0)
                         .zip(extra.as_chunks::<D>().0)
                     {
-                        hw.write(x, writer(&pv.ffn_write, &pv.ffn_ret), u, Some(&e[..]))?;
+                        hw.write(x, writer(&pv.ffn_write, &pv.ffn_keep), u, Some(&e[..]))?;
                     }
                 }
             }
@@ -862,7 +869,7 @@ mod gate {
             let s2 = rd(gpu, t.streams, m * row)?;
             let mut hs2 = s1.clone();
             for (x, u) in hs2.chunks_exact_mut(row).zip(mixer_out.as_chunks::<D>().0) {
-                hw.write(x, writer(&v.attn_write, &v.attn_ret), u, None)?;
+                hw.write(x, writer(&v.attn_write, &v.attn_keep), u, None)?;
             }
             ck.exact(&format!("{tag}_back_streams"), &s2, &hs2);
             trace(&format!("b{b}_back_streams"), &s2, row);
@@ -1013,7 +1020,7 @@ mod gate {
         let v = &h.vecs[2];
         let mut hs = s_prev;
         for (x, u) in hs.chunks_exact_mut(row).zip(mixer_out.as_chunks::<D>().0) {
-            hw.write(x, writer(&v.attn_write, &v.attn_ret), u, None)?;
+            hw.write(x, writer(&v.attn_write, &v.attn_keep), u, None)?;
         }
         ck.exact(&format!("{tag0}_readout_streams"), &s_end, &hs);
         if let Some((name, end, tied)) = block_end.take() {
@@ -1036,11 +1043,8 @@ mod gate {
         Ok(out)
     }
 
-    fn writer<'a>(write: &'a [f32], ret: &'a [f32]) -> Writer<'a> {
-        Writer {
-            write_logit: write,
-            retention_logit: ret,
-        }
+    fn writer<'a>(write: &'a [f32], keep: &'a [f32]) -> Writer<'a> {
+        Writer { write, keep }
     }
 
     /// Every token's `read_normed` of `streams`.
@@ -1052,7 +1056,7 @@ mod gate {
     ) -> Result<Vec<f32>, GateError> {
         let mut out = Vec::with_capacity(streams.len() / S);
         for x in streams.as_chunks::<{ S * D }>().0 {
-            out.extend(hw.read_normed(x, Reader { read_logit: read }, norm)?);
+            out.extend(hw.read_normed(x, Reader { read }, norm)?);
         }
         Ok(out)
     }
@@ -1141,36 +1145,45 @@ mod gate {
         Ok(())
     }
 
-    /// The wide boundary at a real width: a write with and without the extra update, with one read
-    /// and with two, over random streams, against the host's write and reads, bit for bit.
+    /// The wide boundary at a real width: a write with and without the extra update and the streams'
+    /// start, with one read and with two, over random streams, against the host's write and reads,
+    /// bit for bit.
     fn wide_dims(gpu: &Gpu, k: &WideKernels, ck: &mut Checks) -> Result<(), GateError> {
         /// What the second read's rows hold before a boundary that takes one read.
         const LEFT: f32 = -7.25;
-        /// The boundary's second update and second read, and the clause's suffix.
-        const FORMS: [(bool, bool, &str); 4] = [
-            (true, true, ""),
-            (false, true, "_noextra"),
-            (true, false, "_noreadb"),
-            (false, false, "_neither"),
+        /// Whether the boundary writes an update (or starts the streams from its rows), its second
+        /// update and second read, and the clause's suffix.
+        const FORMS: [(bool, bool, bool, &str); 6] = [
+            (true, true, true, ""),
+            (true, false, true, "_noextra"),
+            (true, true, false, "_noreadb"),
+            (true, false, false, "_neither"),
+            (false, false, true, "_start"),
+            (false, false, false, "_start_noreadb"),
         ];
         let mut rng = GateRng(0x7769_6465);
-        for (dim, m) in [(3072usize, 4usize), (3072, 12), (5632, 4)] {
-            for (bf, (two, both, form)) in [true, false]
+        for (dim, m, ns) in [
+            (3072usize, 4usize, S),
+            (3072, 12, S),
+            (5632, 4, S),
+            (3072, 1, 1usize),
+            (3072, 4, 1),
+            (3072, 12, 1),
+        ] {
+            for (bf, (update, two, both, form)) in [true, false]
                 .into_iter()
                 .flat_map(|bf| FORMS.map(|f| (bf, f)))
             {
                 let c = CardWide {
                     dim,
-                    streams: S,
+                    streams: ns,
                     eps: EPS,
-                    max_forget: MAX_FORGET,
                     bf16: bf,
                 };
                 let hw = WideSpec {
                     dim,
-                    streams: S,
+                    streams: ns,
                     norm_eps: EPS,
-                    max_forget: MAX_FORGET,
                     precision: if bf {
                         Precision::Bf16Served
                     } else {
@@ -1184,16 +1197,20 @@ mod gate {
                         v
                     }
                 };
-                let streams = r(uni(&mut rng, m * S * dim, -2.0, 2.0));
+                let streams = r(uni(&mut rng, m * ns * dim, -2.0, 2.0));
                 let upd = uni(&mut rng, m * dim, -2.0, 2.0);
+                // A start's rows are the embedding's, in the streams' own precision.
+                let upd = if update { upd } else { r(upd) };
                 let extra = uni(&mut rng, m * dim, -2.0, 2.0);
-                let wl = r(uni(&mut rng, S, -2.0, 2.0));
-                let rl = r(uni(&mut rng, S, -2.0, 2.0));
-                let ra = r(uni(&mut rng, S, -2.0, 2.0));
-                let rb = r(uni(&mut rng, S, -2.0, 2.0));
+                let mut factors = |of: fn(f32) -> f32| -> Vec<f32> {
+                    uni(&mut rng, ns, -2.0, 2.0).into_iter().map(of).collect()
+                };
+                let write = factors(write_factor);
+                let keep = factors(|l| keep_factor(l, MAX_FORGET));
+                let (ra, rb) = (factors(read_factor), factors(read_factor));
                 let na = r(uni(&mut rng, dim, 0.5, 1.5));
                 let nb = r(uni(&mut rng, dim, 0.5, 1.5));
-                let mut coef = Coef::writer(&c, &wl, &rl)?;
+                let mut coef = Coef::writer(&c, &write, &keep)?;
                 let a_at = coef.len();
                 coef.extend(Coef::reader(&c, &ra)?);
                 let b_at = coef.len();
@@ -1209,10 +1226,14 @@ mod gate {
                     st,
                     &c,
                     (m, &d_coef),
-                    Write::Update {
-                        upd: &d_upd,
-                        extra: two.then_some(&d_extra),
-                        at: 0,
+                    if update {
+                        Write::Update {
+                            upd: &d_upd,
+                            extra: two.then_some(&d_extra),
+                            at: 0,
+                        }
+                    } else {
+                        Write::Init(&d_upd)
                     },
                     &mut d_streams,
                     (
@@ -1232,25 +1253,33 @@ mod gate {
                     gpu.layer_sink(0)?,
                 )?;
                 let mut hs = streams.clone();
-                let row = S * dim;
+                let row = ns * dim;
                 for ((x, u), e) in hs
                     .chunks_exact_mut(row)
                     .zip(upd.chunks_exact(dim))
                     .zip(extra.chunks_exact(dim))
                 {
-                    hw.write(x, writer(&wl, &rl), u, two.then_some(e))?;
+                    if update {
+                        hw.write(x, writer(&write, &keep), u, two.then_some(e))?;
+                    } else {
+                        x.copy_from_slice(&hw.embed(u)?);
+                    }
                 }
                 let mut ha = Vec::new();
                 let mut hb = Vec::new();
                 for x in hs.chunks_exact(row) {
-                    ha.extend(hw.read_normed(x, Reader { read_logit: &ra }, &na)?);
+                    ha.extend(hw.read_normed(x, Reader { read: &ra }, &na)?);
                     if both {
-                        hb.extend(hw.read_normed(x, Reader { read_logit: &rb }, &nb)?);
+                        hb.extend(hw.read_normed(x, Reader { read: &rb }, &nb)?);
                     } else {
                         hb.extend(std::iter::repeat_n(LEFT, dim));
                     }
                 }
-                let tag = format!("wide_{dim}_m{m}_{}{form}", if bf { "bf16" } else { "f32" });
+                let one = if ns == 1 { "_s1" } else { "" };
+                let tag = format!(
+                    "wide_{dim}{one}_m{m}_{}{form}",
+                    if bf { "bf16" } else { "f32" }
+                );
                 ck.exact(&format!("{tag}_streams"), &d_streams.to_host_vec(st)?, &hs);
                 ck.exact(&format!("{tag}_read_a"), &out_a.to_host_vec(st)?, &ha);
                 ck.exact(&format!("{tag}_read_b"), &out_b.to_host_vec(st)?, &hb);
@@ -1270,10 +1299,10 @@ mod gate {
     /// sides of the card count (its last card place and its first host place among them), against the
     /// host's sum in slot order and its norm, bit for bit.
     fn hosted_join(gpu: &Gpu, ck: &mut Checks) -> Result<(), GateError> {
-        use bloomery_gpu_mistral5::moe::{JoinHosted, JoinKernels};
+        use bloomery_gpu_mistral5::moe::{Join, JoinHosted, JoinKernels};
         const LAT: usize = 768;
         const N_CARD: u32 = 283;
-        let k = JoinKernels::load(gpu.context())?;
+        let k = JoinKernels::load(gpu.context(), gpu.stream())?;
         let st = gpu.stream();
         let mut rng = GateRng(0x6a6f_696e);
         for m in [4usize, 12] {
@@ -1329,12 +1358,92 @@ mod gate {
             let tag = format!("hosted_join_m{m}");
             ck.exact(&format!("{tag}_sum"), &d_sum.to_host_vec(st)?, &want);
             ck.exact(&format!("{tag}_normed"), &d_out.to_host_vec(st)?, &normed);
+            // Every slot on the card: the chain starts from 0.
+            let sel: Vec<u32> = (0..m * N_USED).map(|i| (i % N_USED) as u32).collect();
+            let j = Join {
+                card: &d_card,
+                host: None,
+                sel: &DeviceBuffer::from_host(st, &sel)?,
+                weights: &d_w,
+                gain: &d_gain,
+                n_card: N_USED,
+                latent: LAT,
+                m,
+                eps: EPS,
+            };
+            k.enqueue(st, &j, &mut d_sum, &mut d_out, gpu.layer_sink(0)?)?;
+            let mut want = vec![0.0f32; m * LAT];
+            for (at, c) in card.as_chunks::<LAT>().0.iter().enumerate() {
+                let t = at / N_USED;
+                for (a, c) in want[t * LAT..].iter_mut().zip(c) {
+                    *a += w[at] * c;
+                }
+            }
+            let normed: Vec<f32> = want
+                .as_chunks::<LAT>()
+                .0
+                .iter()
+                .flat_map(|r| rms_norm(r, &gain))
+                .collect();
+            let tag = format!("card_join_m{m}");
+            ck.exact(&format!("{tag}_sum"), &d_sum.to_host_vec(st)?, &want);
+            ck.exact(&format!("{tag}_normed"), &d_out.to_host_vec(st)?, &normed);
         }
         if let Some(f) = gpu.take_fault()? {
             ck.line(
                 "hosted_join_fault",
                 false,
                 &format!("the hosted join clauses raised {f:?}"),
+            );
+        }
+        Ok(())
+    }
+
+    /// The draft's input pack in lanes: random rows and gains against the host's two norms, bit for bit.
+    /// The hidden rows are eight times the embedding's, and each token's rows have a size of their own.
+    fn draft_pack(gpu: &Gpu, k: &WideKernels, ck: &mut Checks) -> Result<(), GateError> {
+        use bloomery_gpu_mistral5::wide::{LANE_ROWS, Pack};
+        const W: usize = 3072;
+        let st = gpu.stream();
+        let mut rng = GateRng(0x7061_636b);
+        for m in [1usize, 2, LANE_ROWS] {
+            let mut rows = |size: f32| -> Vec<f32> {
+                (0..m)
+                    .flat_map(|t| uni(&mut rng, W, -size, size * (1 + t) as f32))
+                    .collect()
+            };
+            let (e, h) = (rows(0.5), rows(4.0));
+            let (en, hn) = (uni(&mut rng, W, 0.5, 1.5), uni(&mut rng, W, 0.5, 1.5));
+            let (d_e, d_h, d_en, d_hn) = (
+                DeviceBuffer::from_host(st, &e)?,
+                DeviceBuffer::from_host(st, &h)?,
+                DeviceBuffer::from_host(st, &en)?,
+                DeviceBuffer::from_host(st, &hn)?,
+            );
+            let mut out = DeviceBuffer::<f32>::zeroed(st, m * 2 * W)?;
+            let p = Pack {
+                e: &d_e,
+                h: &d_h,
+                enorm: &d_en,
+                hnorm: &d_hn,
+                m,
+                eps: EPS,
+            };
+            k.enqueue_pack(st, &p, &mut out, gpu.layer_sink(0)?)?;
+            let want: Vec<f32> = e
+                .as_chunks::<W>()
+                .0
+                .iter()
+                .zip(h.as_chunks::<W>().0)
+                .flat_map(|(e, h)| [rms_norm(e, &en), rms_norm(h, &hn)].concat())
+                .collect();
+            ck.exact(&format!("draft_pack_m{m}"), &out.to_host_vec(st)?, &want);
+        }
+        if let Some(f) = gpu.take_fault()? {
+            ck.line(
+                "draft_pack_fault",
+                false,
+                &format!("the input pack's clauses raised {f:?}"),
             );
         }
         Ok(())
@@ -1581,10 +1690,17 @@ mod gate {
             sites.shortcut = None;
         }
         let readout = ReaderIn {
-            read_logit: &h.readout,
+            read: &h.readout,
             norm: &h.final_norm,
         };
-        let mut prog = Program::load(gpu, w, (wide, moe), &blocks, readout, CAP)?;
+        let mut prog = Program::load(
+            gpu,
+            w,
+            (wide, moe),
+            &blocks,
+            readout,
+            (CAP, Joins::default()),
+        )?;
         let mut mixer = StandIn { w, b1: false };
         for m in PASSES {
             let tag = format!("{}_noshortcut_m{m}", c.name);
@@ -1666,7 +1782,9 @@ mod gate {
         let w = load(&gpu, &file)?;
         drop(file);
         let mut ck = Checks::default();
-        wide_dims(&gpu, &WideKernels::load(gpu.context())?, &mut ck)?;
+        let wide = WideKernels::load(gpu.context())?;
+        wide_dims(&gpu, &wide, &mut ck)?;
+        draft_pack(&gpu, &wide, &mut ck)?;
         hosted_join(&gpu, &mut ck)?;
         step_router(&gpu, &mut ck)?;
         clamp_flush(&gpu, &mut ck)?;
@@ -1675,7 +1793,6 @@ mod gate {
                 dim: D,
                 streams: S,
                 eps: EPS,
-                max_forget: MAX_FORGET,
                 bf16: c.bf16,
             };
             let card_moe = CardMoe {
@@ -1692,10 +1809,17 @@ mod gate {
             }
             let blocks = card_blocks(&host);
             let readout = ReaderIn {
-                read_logit: &host.readout,
+                read: &host.readout,
                 norm: &host.final_norm,
             };
-            let mut prog = Program::load(&gpu, &w, (card_wide, card_moe), &blocks, readout, CAP)?;
+            let mut prog = Program::load(
+                &gpu,
+                &w,
+                (card_wide, card_moe),
+                &blocks,
+                readout,
+                (CAP, Joins::default()),
+            )?;
             println!(
                 "{}: program of {} blocks, {} bytes of rows and factors for {CAP} tokens",
                 c.name,

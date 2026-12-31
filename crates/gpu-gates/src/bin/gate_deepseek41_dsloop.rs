@@ -96,7 +96,7 @@ mod gate {
     };
     use gguf::Split;
     use model::arch::deepseek41::hparams::Hparams;
-    use model::arch::dspark::SCRATCH_ALLOWANCE;
+    use model::arch::dspark::{HeadAt, SCRATCH_ALLOWANCE};
     use model::placement::workstation;
     use model::placement::{Device, Machine};
     use runtime::swaprule::KeptRows;
@@ -223,14 +223,14 @@ mod gate {
         ])?;
         crate::gate_card::init()?;
         let mut cfg = body::OpenCfg::from_levers(&levers)?;
-        let (draft, dhp) = dspark::draft_hparams()?;
-        let layers = dhp.target_layers;
         let path = crate::ds41_tier::model_path()?;
+        let (draft, dhp) = dspark::draft_hparams(std::path::Path::new(&path))?;
+        let layers = dhp.target_layers;
         let split = Split::open(&path).map_err(|e| format!("open {path}: {e}"))?;
         let hp = Hparams::read(&split)?;
         // The draft's run holds its bytes on the gate card, so the plan sets them aside there
         // before any expert; the fixture tier's budget carries them ([`tier::plan_levers`]).
-        let reserve = dspark::draft_bytes(&draft, std::path::Path::new(&path))?;
+        let reserve = dspark::draft_bytes(&draft, std::path::Path::new(&path), HeadAt::Target)?;
         DRAFT_BYTES
             .set(reserve)
             .map_err(|_| "gate_deepseek41_dsloop: the draft's reserve was fixed twice")?;

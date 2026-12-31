@@ -1,0 +1,25 @@
+# The IQ1_S host kernels with the sub-block scales in the bytes, the grid indices by pdep and the rows of a chunk in bands of eight
+# (crates/qdot, `iq1s_pack`, `iq1s_block_step`, `iq1s_rows`): what a one-column row streams at, the decode host leg's kernel and the bulk
+# union's one-row touch.
+# Base [measured, docs/cards/iqhost-ergo-kernels.card, eight DIMMs]: IQ1_S k=6144 pinned T=32 99.5..101 GB/s, T=16 53.5, T=8 26.8, T=1 3.5:
+# 3.1..3.5 GB/s a core at every thread count, so the base row is compute-bound.
+# Static [llvm-mca znver3 on the compiled loop, a block of 256 values]: one column 75 cycles before, 35 after (the 32 vpextrw of the index
+# build are gone); a further column 10.3 -> 7.3..7.6. The model has been wrong on this pack before: a stack round trip it priced at 32 cycles
+# measured slower than the base, so the rate is measured before anything rests on it.
+# Band [derived]: the box holds seven DIMMs, a ceiling of 147.7 x 7/8 = 129 GB/s [derived]. Compute at 35..44 cycles a block (44: 200
+# instructions at IPC 4.5) and 3.8 GHz all-core [assumed] is 138..174 GB/s over 32 cores. Capped at 92 % of the ceiling: 119. The overlap model
+# of the older card (0.83): 1 / (1/129 + 0.17/138..174) = 111..115. T=1 at 4.5 GHz: 5.1..6.4 GB/s.
+# Timeline of one bulk pass of 8,302 ids [measured 2.41 s of union under a 3.77 s chain; derived split]: host CPU the union, of it 0.75 s of
+# packs and 1.3 s of columns; host DRAM about 0.70 s for the 90 GB the union reads, beside the lane's copies; the card waits for it 2.11 s.
+kind: calibration
+question: how fast do 32 pinned threads stream IQ1_S rows against one column with this tree's kernel?
+term: GB/s of qdot-rate-mt's IQ1_S row (k=6144) at T=32 --pin; the T=1, 8 and 16 rows ride along
+unit: GB/s
+predict: 108..122
+condition: one sitting under the CPU lease with no other compute on the cores; this branch's parent binary and this tree's each run `just
+  measure-qdot-rate-mt --only IQ1_S --pin`, base first and again last (a base row that moves more than 3 % voids the sitting)
+reason: the decode host leg and the bulk union's one-row touches run this kernel; why now: the change lands only with its timed effect
+decide-in: land the kernels; run the bulk pass at 8,302 ids, whose union is predicted at 1.5..1.8 s against 2.41
+decide-below: under 101 the pack is slower on the core than in the model, as the stack version was: read T=1 for `dot_iq1s_q8k_avx2` against
+  `dot_iq1s_q8k_bmi2` and keep the faster index path; between 101 and 108 land it and take the union's number as the judge
+decide-above: the ceiling is above the seven-DIMM derivation: record it, and price the union's one-row touches at it

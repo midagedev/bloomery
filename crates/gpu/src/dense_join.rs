@@ -307,6 +307,10 @@ unsafe fn wide_rows<const P: usize>(parts: [WidePart; P], x: *const f32, (k, m):
 /// # Safety
 /// `x` points at the four values of column 0, 16-byte aligned, and column `c <
 /// m`'s lie `c · col` vectors on.
+#[allow(
+    clippy::needless_range_loop,
+    reason = "device loop: the index also addresses the column, and an iterator does not unroll"
+)]
 #[inline(always)]
 unsafe fn four(f: &mut [f32; COLS], v: [f32; 4], x: *const F32x4, (col, m): (usize, usize)) {
     for c in 0..COLS {

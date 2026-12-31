@@ -1,0 +1,28 @@
+# gsqdraft-list27: the 27B's draft head reads 132,956 rows of `output` (the widened list), not all 248,320.
+# A draft id's head is one IQ4_XS product of 675.4 MB, 404.9 us on the trace of 81 rounds of three ids (243 of 244
+# launches), 1.67 TB/s: 1.21 ms a round. The row-list launch reads 1.55 TB/s on Qwen4's trace (`q6k_gemv_ids`, 82.5 us
+# for 127.7 MB): 132,956 rows are 361.6 MB, 233 us [derived]. A round of three ids loses 0.51 ms.
+# A draft ends at a target token outside the list. Counted on recorded answers of this tokenizer (Qwen4-35B-A3B, the
+# blast-furnace, LRU-cache and seasons prompts, and an MMLU-Pro tape): the shipped 76,000 rows miss .0996, .0195, .0042
+# and .0491 of the ids, the widened list .0020, 0, 0 and .0038. With one keep rate p a draft, kept = p + p^2 + p^3:
+#             kept, ms        widened (this card)   shipped 76,000 (-0.81 ms)
+#   prose     1.51, 12.8      +4.0 %                -3.9 %
+#   code      2.47, 13.4      +4.0 %                +3.6 %
+#   Korean    1.10, 12.7      +4.2 %                +6.5 %
+#   8.4k      1.68, 14.6      +3.2 %                +0.2 % [derived]
+kind: ab
+question: does the drafts' head over the widened row list take 0.5 ms off the 27B's round at no loss of kept ids?
+term: tok/s (timings.predicted_per_second) @ n=256 greedy, the prose prompt, bloomery-serve on Qwen3.8-27B
+  IQ3_XXS-mtp, 32,768 positions, RTX 5090, BLOOMERY_QWEN35_TILE=3 in both arms; changed arm BLOOMERY_MTP_HEAD_ROWS
+  unset, base arm BLOOMERY_MTP_HEAD_ROWS=full, one binary
+unit: %
+predict: 2..6
+rounds: 6
+condition: one lease, the 5090 alone; the changed arm's load prints `mtp head list rows=132956 from=shipped-wide`
+  (another word there means the file's tokenizer is not the list's and both arms are the full head: stop), the base
+  arm's `mtp head full`; the two arms' texts are equal, for the list moves the drafts alone; accepted ids a round are
+  read beside the rate; no row is [cpu-busy], [other-busy] or [cold]
+decide-in: the widened list stays this body's default; read the other three prompts once
+decide-below: accepted ids a round first: fallen by more than 1 % is a miss share the recorded answers did not show, so
+  count this answer's own ids; not fallen is the launch, so one nsys window of `iq4_xs_gemv_ids` against 233 us
+decide-above: the full head cost more than its trace says: refit the width chooser's costs, a fourth id may pay

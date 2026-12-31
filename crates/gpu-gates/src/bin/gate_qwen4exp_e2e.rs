@@ -172,7 +172,16 @@
 //!   graph steps, eager steps, passes and verifies one program's bits; its steps within
 //!   [`narrow_band`] of the f32 arm's and not its bits; turned off, the f32 arm's bits again.
 //! - (nwk) the narrow arm on the card plan, after (k): a verify of eight rows and one pass
-//!   of two slots' four rows each, bit for bit the steps' ([`narrow_card`]).
+//!   of two slots' four rows each, bit for bit the steps' ([`narrow_card`]); then the same two
+//!   under the resident bonus ([`BONUS`]) on the f32 arm.
+//! - (kb) the resident bonus (`BLOOMERY_ROUTE_RESIDENT_BONUS`) on the card plan, (k)'s load
+//!   last ([`bonus_rows`]): one launch more in each layer with experts on the card and on the
+//!   host, in the captured step and verifies alike; each step's routed set the top ten of its own
+//!   logits with [`BONUS`] added to the experts the plan puts on the card, and at every verified
+//!   position some layer's set not the router's own top ten, so a row that picked without the
+//!   bonus shows; verifies of 2, 3 and 4 rows kept whole, and of 4 kept to 2, every row's token
+//!   and logits, the stores and the step after bit for bit the steps'; and off again, the bits
+//!   of the steps before it.
 //! - (o) one owner of the position: after the prefix, a graph step, an eager
 //!   pass of three rows and a graph verify of two rows (kept whole), each
 //!   with a failure planted before its launch (`Body38::plant_before_launch`)
@@ -265,7 +274,8 @@
 //!   `hc_mixed` rows, by the captured step and by the ubatch walk, and the stream mean, the other
 //!   point (`set_draft_tap_point`), is not: that one is bit for bit the mean of the streams the
 //!   layer below left. A ubatch cut into two units leaves every tapped row of one unit's walk bit
-//!   for bit. The captured step holds the nodes and the copies the program counts at either point.
+//!   for bit, and the rows a second stream copies on the card (`ChainBody::prompt_on_card`) are the host path's.
+//!   The captured step holds the nodes and the copies the program counts at either point.
 //! - (kv) the q8_0 cache (`BLOOMERY_QWEN3_KV=q8_0`, the seat's `--cache-type-k q8_0`): the
 //!   model loaded again with its K/V planes and the MTP-less load's every selecting store in
 //!   q8_0's two-plane layout. Its store bytes equal their derivation (each selecting layer's
@@ -451,6 +461,7 @@ mod gate {
         Body38, KvStage38, LayerKind38, Prompt38, Qwen38Model, RouteTap, Seq38, SplitWalk,
         Store38Host, TargetRows, checkpoint_bytes, seq_positional_bytes, seq38_bytes,
     };
+    use bloomery_gpu::draft_taps::CardTaps;
     use bloomery_gpu::head::Head;
     use bloomery_gpu::host::PassKind;
     use bloomery_gpu::host::batch::HOT_COLS;
@@ -461,6 +472,7 @@ mod gate {
     use bloomery_gpu::kv_format::KvQ8;
     use bloomery_gpu::model::{ChainBody, StepMode};
     use bloomery_gpu::qsa::POOL_TILE;
+    use bloomery_gpu::route_dial::RouteDials;
     use bloomery_gpu::{DeviceTensor, Fault, FaultSite, GpuError, LAYER_HEAD};
     use bloomery_gpu_gates::act_rule::{Arm, site_rel};
     use bloomery_gpu_gates::flip::{self, Flip};
@@ -855,6 +867,10 @@ mod gate {
     /// select reads it.
     const DEEP: usize = 2052;
     const DEEP_KEPT: usize = 2;
+
+    /// The resident bonus of the clauses that set one, on a router's logits: an expert on the card
+    /// is picked over one off it whose logit leads by less.
+    const BONUS: f32 = 1.0;
 
     /// An f16 NaN: the deep verify's pooled rows past the count after its
     /// commit, so a select that scores one raises `pool_select` by name.
@@ -3455,28 +3471,70 @@ mod gate {
     /// and the step after it bit for bit the steps' of those rows on the same
     /// arm; one pass of the two slots' verify rows, half as many each after
     /// different prefixes, each row's token and logits and each slot's next
-    /// step bit for bit the slot's own steps'. The steps are not the f32
-    /// arm's bits: the arm ran.
+    /// step bit for bit the slot's own steps' ([`pass_rows`]). The steps are not
+    /// the f32 arm's bits: the arm ran. The same two on the f32 arm under the
+    /// resident bonus ([`BONUS`]), whose steps are not the bits without it.
     fn narrow_card(toks: &[u32]) -> Result<bool, GateError> {
-        const HALF: usize = PASS_ROWS / 2;
-        const WHAT: &str = "narrow_card";
-        let t = |i: usize| toks[i % toks.len()];
         let ub = bloomery_gpu::arch::qwen3moe::ubatch::ubatch_for(CTX)?;
         let kv = (KvQ8::F16, KvHost::Off);
         let load = Planned38::open_dflash2;
-        let mut m = open_ctx(Experts::Card, 2, CTX, ub, None, kv, load)?.model;
+        let Opened38 { model: mut m, plan } = open_ctx(Experts::Card, 2, CTX, ub, None, kv, load)?;
         m.add_slots(2)?;
-        m.set_narrow(true)?;
-        m.select_slot(0)?;
-        let rows: [u32; PASS_ROWS] = std::array::from_fn(|i| t(PREFIX + i));
-        let next = t(PREFIX + PASS_ROWS);
+        let (rows, next) = pass_ids(toks);
         let prefix = Prefix::Steps(&toks[..PREFIX]);
-        let want = ref_run(&mut m, prefix, &[&rows], next)?;
-        prefix.feed(&mut m)?;
-        let lane = m.body(WHAT)?.lane();
+        m.set_narrow(true)?;
+        let (mut ok, narrow) = pass_rows(&mut m, toks, "narrow card")?;
+        m.set_narrow(false)?;
+        m.select_slot(0)?;
+        let wide = ref_run(&mut m, prefix, &[&rows], next)?;
+        let apart = |arm: &VRun| -> Result<bool, GateError> {
+            Ok(!same_bits(
+                arm.logits.last().ok_or("no logits")?,
+                wide.logits.last().ok_or("no logits")?,
+            ))
+        };
+        let ran = apart(&narrow)?;
+        println!(
+            "narrow card: its last logits differ from the f32 arm's={ran} {}",
+            verdict(ran)
+        );
+        ok &= ran;
+
+        let (_, steered) = m.set_route_dials(&RouteDials::of(Some(BONUS), None))?;
+        let want = steered_layers(&plan);
+        let (held, bonus) = pass_rows(&mut m, toks, "bonus card")?;
+        let ran = want == 0 || apart(&bonus)?;
+        println!(
+            "bonus card: {steered} layers steered (want {want}, the plan's with experts on both \
+             sides), its last logits differ from those without the bonus={ran} {}",
+            verdict(ran && steered == want)
+        );
+        Ok(ok && held && ran && steered == want)
+    }
+
+    /// The [`PASS_ROWS`] ids after the prefix, `toks` over again, and the one after them.
+    fn pass_ids(toks: &[u32]) -> ([u32; PASS_ROWS], u32) {
+        let t = |i: usize| toks[i % toks.len()];
+        (
+            std::array::from_fn(|i| t(PREFIX + i)),
+            t(PREFIX + PASS_ROWS),
+        )
+    }
+
+    /// [`narrow_card`]'s verify of [`PASS_ROWS`] rows and pass of two slots, on the arm the model
+    /// stands on, against that arm's steps: whether they hold, and slot 0's steps.
+    fn pass_rows(m: &mut Qwen38Model, toks: &[u32], what: &str) -> Result<(bool, VRun), GateError> {
+        const HALF: usize = PASS_ROWS / 2;
+        let t = |i: usize| toks[i % toks.len()];
+        let (rows, next) = pass_ids(toks);
+        let prefix = Prefix::Steps(&toks[..PREFIX]);
+        m.select_slot(0)?;
+        let want = ref_run(m, prefix, &[&rows], next)?;
+        prefix.feed(m)?;
+        let lane = m.body("pass_rows")?.lane();
         m.capture_rows::<PASS_ROWS>()?;
-        let (got, _) = verify::<PASS_ROWS>(&mut m, rows, PASS_ROWS, StepMode::Graph, Some(next))?;
-        let label = format!("narrow card T={PASS_ROWS}");
+        let (got, _) = verify::<PASS_ROWS>(m, rows, PASS_ROWS, StepMode::Graph, Some(next))?;
+        let label = format!("{what} T={PASS_ROWS}");
         let mut ok = same_vrun(&label, &got, &want, PREFIX + PASS_ROWS, lane);
 
         // The two slots: slot 1 stands one id further, on other rows.
@@ -3485,11 +3543,11 @@ mod gate {
         let mut solo = Vec::new();
         for (s, feed) in feeds.iter().enumerate() {
             m.select_slot(s)?;
-            solo.push(ref_run(&mut m, Prefix::Steps(feed), &[&of(s)], next)?);
+            solo.push(ref_run(m, Prefix::Steps(feed), &[&of(s)], next)?);
         }
         for (s, feed) in feeds.iter().enumerate() {
             m.select_slot(s)?;
-            Prefix::Steps(feed).feed(&mut m)?;
+            Prefix::Steps(feed).feed(m)?;
         }
         let (a, b) = (of(0), of(1));
         let out = m.verify_slots(&[(0, &a), (1, &b)])?;
@@ -3502,30 +3560,18 @@ mod gate {
                 r.len() == HALF && r.iter().zip(&want.logits).all(|(x, y)| same_bits(x, y))
             });
             m.select_slot(s)?;
-            let after = match (next_step(&mut m, next), &want.next) {
+            let after = match (next_step(m, next), &want.next) {
                 (Ok((x, l)), Ok((y, k))) => x == *y && same_bits(&l, k),
                 _ => false,
             };
             println!(
-                "narrow card, one pass of two slots' {HALF} rows, slot {s}: ids={ids} \
+                "{what}, one pass of two slots' {HALF} rows, slot {s}: ids={ids} \
                  logits={bits} next step={after}, bit for bit its own steps' {}",
                 verdict(ids && bits && after)
             );
             ok &= ids && bits && after;
         }
-
-        m.set_narrow(false)?;
-        m.select_slot(0)?;
-        let wide = ref_run(&mut m, prefix, &[&rows], next)?;
-        let ran = !same_bits(
-            want.logits.last().ok_or("no logits")?,
-            wide.logits.last().ok_or("no logits")?,
-        );
-        println!(
-            "narrow card: its last logits differ from the f32 arm's={ran} {}",
-            verdict(ran)
-        );
-        Ok(ok && ran)
+        Ok((ok, want))
     }
 
     /// The deep verify: D3K's first [`DEEP`] prefill ids by one ubatch, then a
@@ -5400,15 +5446,7 @@ mod gate {
     /// replay serves each other layer on the host once.
     fn card_rows(m: &mut Qwen38Model, toks: &[u32], plan: &PlanFacts) -> Result<bool, GateError> {
         let (mut ok, _) = paths(m, toks)?;
-        let want_memops = shape().memops_card(hostless(plan));
-        let fused = shape().fused_gate_ups(&hostless_layers(plan), m.gpu().row_prefetch());
-        let want = (
-            shape().nodes_verify_card(plan.card_layers)
-                - (memops() - want_memops)
-                - hostless_saves(plan)
-                - 2 * fused,
-            want_memops,
-        );
+        let (want, fused) = verify_want(m, plan);
         ok &= verify_structure::<2>(m, want, fused)?;
         ok &= verify_structure::<3>(m, want, fused)?;
         ok &= verify_structure::<4>(m, want, fused)?;
@@ -5420,6 +5458,122 @@ mod gate {
         ok &= verify_case::<2>(m, toks, rows, next, 2, &refs, served)?;
         ok &= verify_case::<3>(m, toks, rows, next, 3, &refs, served)?;
         ok &= verify_case::<4>(m, toks, rows, next, 4, &refs, served)?;
+        Ok(ok)
+    }
+
+    /// The captured verify's nodes under `plan` and the batch mem ops of its layers, and how many of
+    /// its gate·ups are fused.
+    fn verify_want(m: &Qwen38Model, plan: &PlanFacts) -> ((usize, usize), usize) {
+        let want_memops = shape().memops_card(hostless(plan));
+        let fused = shape().fused_gate_ups(&hostless_layers(plan), m.gpu().row_prefetch());
+        let nodes = shape().nodes_verify_card(plan.card_layers)
+            - (memops() - want_memops)
+            - hostless_saves(plan)
+            - 2 * fused;
+        ((nodes, want_memops), fused)
+    }
+
+    /// The experts of a layer the plan puts on the card, where it puts some and not all: the layers
+    /// the resident bonus steers.
+    fn split_layer(n: u64) -> Option<usize> {
+        (n > 0 && n < cfg().n_expert as u64).then_some(n as usize)
+    }
+
+    /// How many the plan has ([`split_layer`]).
+    fn steered_layers(plan: &PlanFacts) -> usize {
+        plan.n_l.iter().filter_map(|&n| split_layer(n)).count()
+    }
+
+    /// (kb): the resident bonus on the card plan's load, off again behind it.
+    fn bonus_rows(m: &mut Qwen38Model, toks: &[u32], plan: &PlanFacts) -> Result<bool, GateError> {
+        let want = steered_layers(plan);
+        if want == 0 {
+            println!("bonus: no layer of the plan has experts on both sides, no pick to steer");
+            return Ok(true);
+        }
+        let (rows, next) = verify_rows(toks)?;
+        let prefix = Prefix::Steps(&toks[..PREFIX]);
+        let before = ref_run(m, prefix, &[&rows], next)?;
+        let nodes = m.capture_step()?;
+        let (_, steered) = m.set_route_dials(&RouteDials::of(Some(BONUS), None))?;
+        let under = m.capture_step()?;
+        let structure = steered == want && under == nodes + want;
+        println!(
+            "bonus {BONUS}: {steered} layers steered (want {want}, the plan's with experts on both \
+             sides), decode graph_nodes={under} (want {nodes} and one a steered layer) {}",
+            verdict(structure)
+        );
+        let mut ok = structure & bonus_held(m, toks, plan)?;
+        m.set_route_dials(&RouteDials::OFF)?;
+        let after = ref_run(m, prefix, &[&rows], next)?;
+        let lane = before.lane;
+        ok &= same_vrun(
+            "bonus off again vs before it",
+            &after,
+            &before,
+            PREFIX + ROWS,
+            lane,
+        );
+        Ok(ok)
+    }
+
+    /// [`bonus_rows`]' clauses with the bonus set.
+    fn bonus_held(m: &mut Qwen38Model, toks: &[u32], plan: &PlanFacts) -> Result<bool, GateError> {
+        let ((nodes, want_memops), fused) = verify_want(m, plan);
+        let want = (nodes + steered_layers(plan), want_memops);
+        let mut ok = verify_structure::<2>(m, want, fused)?;
+        ok &= verify_structure::<3>(m, want, fused)?;
+        ok &= verify_structure::<4>(m, want, fused)?;
+        let (rows, next) = verify_rows(toks)?;
+        let refs = (1..=ROWS)
+            .map(|k| ref_run(m, Prefix::Steps(&toks[..PREFIX]), &[&rows[..k]], next))
+            .collect::<Result<Vec<_>, _>>()?;
+        ok &= bonus_picks(m, &[&toks[..PREFIX], &rows].concat(), plan, &refs[ROWS - 1])?;
+        let served = n_layer() - hostless(plan);
+        ok &= verify_case::<2>(m, toks, rows, next, 2, &refs, served)?;
+        ok &= verify_case::<3>(m, toks, rows, next, 3, &refs, served)?;
+        ok &= verify_case::<4>(m, toks, rows, next, 4, &refs, served)?;
+        ok &= verify_case::<4>(m, toks, rows, next, 2, &refs, served)?;
+        Ok(ok)
+    }
+
+    /// The routed sets of eager steps of `ids` under the bonus, the steps `want` holds past the
+    /// prefix: each the top of its own logits with [`BONUS`] on the experts the plan puts on the
+    /// card, and at each position past the prefix some layer's not the top without it.
+    fn bonus_picks(
+        m: &mut Qwen38Model,
+        ids: &[u32],
+        plan: &PlanFacts,
+        want: &VRun,
+    ) -> Result<bool, GateError> {
+        let eager = run_steps(m, ids, StepMode::Eager, true)?;
+        let bits = eager.logits.len() == ids.len()
+            && eager.logits[PREFIX..]
+                .iter()
+                .zip(&want.logits)
+                .all(|(a, b)| same_bits(a, b));
+        let mut wrong = Vec::new();
+        let mut moved = vec![0usize; ids.len()];
+        for (t, routes) in eager.routes.iter().enumerate() {
+            for (l, r) in routes.iter().enumerate() {
+                let held = split_layer(plan.n_l[l]).unwrap_or(0);
+                let mut biased = r.logits.clone();
+                biased.iter_mut().take(held).for_each(|v| *v += BONUS);
+                if !flip::picks_its_top(&r.ids, &biased, N_USED) {
+                    wrong.push((l, t));
+                }
+                moved[t] += usize::from(!flip::picks_its_top(&r.ids, &r.logits, N_USED));
+            }
+        }
+        let each = moved[PREFIX..].iter().all(|&n| n > 0);
+        let ok = bits && wrong.is_empty() && each;
+        println!(
+            "bonus picks: eager steps' logits bit for bit the graph steps' {bits}; (layer, position) \
+             whose {N_USED} are not the top of their logits with {BONUS} on the card's experts: \
+             {wrong:?}; layers a position whose picks the bonus moved {moved:?} (want one or more at \
+             each past {PREFIX}) {}",
+            verdict(ok)
+        );
         Ok(ok)
     }
 
@@ -5580,6 +5734,7 @@ mod gate {
         ok &= guarded("vs host", &mut m, |m| card_vs_host(m, toks, host))?;
         ok &= guarded("rows", &mut m, |m| card_rows(m, toks, &plan))?;
         ok &= guarded("gemm", &mut m, |m| card_gemm(m, man, toks))?;
+        ok &= guarded("bonus", &mut m, |m| bonus_rows(m, toks, &plan))?;
         Ok(ok)
     }
 
@@ -7478,6 +7633,7 @@ mod gate {
                 ok &= good;
             }
             ok &= tapped_units(m, toks, point)?;
+            ok &= tapped_on_card(m, toks, point)?;
         }
         // The stream mean (the load's own point) against the streams themselves.
         set_taps(m, true)?;
@@ -7554,6 +7710,60 @@ mod gate {
             one.0.len(),
             verdict(ok)
         );
+        Ok(ok)
+    }
+
+    /// The rows of all the prompt's positions but the first as a second stream copies them on the card
+    /// ([`ChainBody::prompt_on_card`]) against the host path's ([`GpuModel::prefill_tapped`]), by ubatches, by passes and by
+    /// the path the call picks: the same sink calls, rows and argmax. The window opens inside the first unit, so a
+    /// hand-over that ignored the rows before it shows in the calls' first rows.
+    fn tapped_on_card(
+        m: &mut Qwen38Model,
+        toks: &[u32],
+        point: FeatureTap,
+    ) -> Result<bool, GateError> {
+        let window = toks.len() - 1;
+        let width = m.draft_tap_width();
+        let mut ok = true;
+        for path in [Prompt38::Gemm, Prompt38::Pass, Prompt38::Auto] {
+            fresh(m)?;
+            let (mut calls, mut rows) = (Vec::new(), Vec::new());
+            let next = m.prefill_tapped(toks, path, window, &mut |first, got| {
+                calls.push((first, got.len() / width));
+                rows.extend_from_slice(got);
+                Ok(())
+            })?;
+            fresh(m)?;
+            let to = m.body_parts("tapped_on_card")?.0.context().new_stream()?;
+            let mut laid = DeviceBuffer::<u32>::zeroed(&to, toks.len() * width)?;
+            let (mut card_calls, mut card_rows) = (Vec::new(), Vec::new());
+            let mut sink = |first: u32, taps: CardTaps<'_>| {
+                let (n, _) = taps.shape();
+                taps.lay(&to, &mut laid)?;
+                card_calls.push((first, n));
+                let got = laid.to_host_vec(&to)?;
+                card_rows.extend(got[..n * width].iter().map(|&v| f32::from_bits(v)));
+                Ok(())
+            };
+            let card_next = match path {
+                Prompt38::Auto => Body38::prompt_on_card(m, toks, window, &mut sink)?,
+                path => Some(m.prefill_tapped_on_card(toks, path, window, &mut sink)?),
+            };
+            let good = card_next == Some(next)
+                && card_calls == calls
+                && rows.len() == window * width
+                && same_bits(&card_rows, &rows);
+            println!(
+                "(dt) {point:?} of the last {window} rows by {path:?} on the card: {} sink calls (the host path's {}), {} \
+                 values (want {}), bit for bit with the host path's, argmax {card_next:?} (want {next}) {}",
+                card_calls.len(),
+                calls.len(),
+                card_rows.len(),
+                window * width,
+                verdict(good)
+            );
+            ok &= good;
+        }
         Ok(ok)
     }
 
@@ -7821,11 +8031,15 @@ mod gate {
         ok &= slots_plan(Experts::Host)?;
         ok &= slots_two(Experts::Host)?;
         ok &= slots_share(Experts::Host, &prefill_of(D3K)?)?;
-        tier::sc("(k) the card leg: structure, places rule, vs the host plan, rows, ubatch walk")?;
+        tier::sc(
+            "(k) (kb) the card leg: structure, places rule, vs the host plan, rows, ubatch walk, \
+             the resident bonus",
+        )?;
         ok &= card_leg(&toks, &eager, &man)?;
         ok &= card_whole(&toks)?;
         tier::sc(
-            "(nwk) the narrow arm on the card plan: a verify of eight rows, a pass of two slots",
+            "(nwk) the narrow arm on the card plan, then the resident bonus: a verify of eight rows, a \
+             pass of two slots",
         )?;
         ok &= narrow_card(&toks)?;
         println!("{}", tier::tally_line());

@@ -45,7 +45,7 @@ use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::generate::{Place, PlaceWhy, SEAT_STEPS, TierRule, choose_ctx, short_in};
 use bloomery_gpu_gates::image_plan;
 use bloomery_gpu_gates::kv_planes::layer_planes_pair;
-use bloomery_gpu_gates::qwen_seat::{Family, decode_mma};
+use bloomery_gpu_gates::qwen_seat::{self, Family, TileLoad, TilePick, decode_mma};
 use bloomery_gpu_gates::record::{self, Record};
 use bloomery_gpu_gates::residency38::{checkpoints_pinned, reserve_checkpoints};
 use bloomery_gpu_gates::ubatch_pick::{self, Ask, Rule, Step};
@@ -1470,7 +1470,77 @@ pub fn serve_open35(split: &Split, ctx: usize, kv: KvQ8, media: bool) -> Result<
         ubatch: bloomery_gpu::arch::qwen3moe::ubatch::ubatch_size()?,
         kv,
         media,
+        weights: bloomery_levers::Levers::from_env()?
+            .pass_weights()
+            .unwrap_or(bloomery_levers::PassWeights::File),
     })
+}
+
+/// `BLOOMERY_QWEN35_TILE` on a Body35 load that verifies `long_rounds` ([`qwen_seat::tile_pick`],
+/// [`GpuModel::set_tile`]) and the line that says which passes run on the tile and by whose word;
+/// `None`, and nothing changed, where it is unset and the load verifies no long round. Called before
+/// the load's captures.
+///
+/// # Errors
+/// The setter's refusal of a set count: a placed load, and a file with no site the tile reads.
+#[allow(
+    dead_code,
+    reason = "the serve seat and the CLI read it; the gates include the planner without it"
+)]
+pub fn tile35(
+    m: &mut Qwen35moeModel,
+    levers: &Levers,
+    long_rounds: bool,
+) -> Result<Option<String>, GateError> {
+    let load = TileLoad {
+        long_rounds,
+        routed: m.routed()?,
+        sites: m.tile_sites(qwen_seat::TILE_FROM)?,
+    };
+    match qwen_seat::tile_pick(levers.qwen35_tile(), load) {
+        TilePick::Gemv(why) => Ok(why.map(|why| format!("load tile=off ({why})"))),
+        TilePick::From { rows, set } => {
+            let sites = m.set_tile(Some(rows))?;
+            let from = if set { "set" } else { "unset" };
+            Ok(Some(format!(
+                "load tile_from={rows} tile_sites={sites} ({from})"
+            )))
+        }
+    }
+}
+
+/// `BLOOMERY_QWEN35_FLASH=rows` on a Body35 load ([`GpuModel::set_row_flash`]) and the line that
+/// says so; `None`, and nothing changed, where it is unset or `pairs`. Called before the load's
+/// captures.
+///
+/// # Errors
+/// The setter's refusal: a file of another head shape, and a q8_0 cache.
+#[allow(
+    dead_code,
+    reason = "the serve seat and the CLI read it; the gates include the planner without it"
+)]
+pub fn flash35(m: &mut Qwen35moeModel, levers: &Levers) -> Result<Option<String>, GateError> {
+    if !levers.qwen35_row_flash() {
+        return Ok(None);
+    }
+    let layers = m.set_row_flash(true)?;
+    Ok(Some(format!("load row_flash_layers={layers}")))
+}
+
+/// A `BLOOMERY_PASS_WEIGHTS` other than the file's on a body other than the Qwen3.5's, whose prompt pass alone of this seat's
+/// holds the NVFP4 twins: refused by name for `arch`.
+pub fn refuse_pass_weights(levers: &Levers, arch: &str) -> Result<(), GateError> {
+    if let Some(word) = levers.pass_weights()
+        && word != bloomery_levers::PassWeights::File
+    {
+        return Err(format!(
+            "{}={} on a {arch} file: its prompt reads the file's values alone",
+            bloomery_levers::PASS_WEIGHTS,
+            word.as_str()
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Whether every layer of `spec` is a GQA layer: a trunk whose stores are K/V planes alone, with
@@ -2629,6 +2699,7 @@ pub(super) mod tests {
             ubatch: 512,
             kv: KvQ8::F16,
             media: false,
+            weights: bloomery_levers::PassWeights::File,
         };
         let census = [DeviceInfo {
             ordinal: 0,

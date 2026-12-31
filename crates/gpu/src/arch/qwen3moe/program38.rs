@@ -124,6 +124,7 @@ use crate::qsa::{
 };
 use crate::recur::RecStore;
 use crate::rope_neox::{PartialNeoxSeqsArgs, RopeNeoxKernels};
+use crate::route_steer::Steer;
 use crate::rows::RowKernels;
 use crate::site::{self, ByName, ByNameKernels, Out};
 use crate::tensor::{DeviceTensor, Window, WindowMut};
@@ -658,6 +659,8 @@ pub(super) struct Parts38<'a> {
     pub(super) taps: Option<&'a mut Taps38>,
     pub(super) draft_taps: Option<&'a mut DraftTaps>,
     pub(super) slots: &'a DeviceTensor<u32>,
+    /// The resident bonus on the unit's picks; a prompt pass has none.
+    pub(super) steer: Option<&'a Steer>,
     pub(super) card: &'a mut Card38,
     /// The stage card's tier side on a load with an expert tier.
     pub(super) tier: Option<&'a mut TierSide38>,
@@ -979,7 +982,8 @@ impl Parts38<'_> {
 
     /// Layer `l`'s router over `x` (`None`: the arena's `ffn_x`): the routed
     /// slots, then the shared expert's with the sigmoid of its gate; its
-    /// logits and ids into layer `l`'s route taps when a gate armed them.
+    /// logits and ids into layer `l`'s route taps when a gate armed them. A resident
+    /// bonus makes the routed picks again behind the router's launch.
     fn route(
         &mut self,
         branch: &mut Branch,
@@ -1016,6 +1020,10 @@ impl Parts38<'_> {
         } else {
             let k = &self.c.k.router;
             k.enqueue_fused(stream, w, x, self.m, sink, &mut s.route)?;
+        }
+        if let Some(steer) = self.steer {
+            let row = (self.slots.buf(), l * self.c.geo.experts);
+            steer.enqueue(stream, l, row, self.m, &mut s.route)?;
         }
         if let Some(fork) = fork {
             // The card leg waits for the quantize alone; the shared expert runs
@@ -1732,13 +1740,13 @@ fn gdn_out(
         y: &mut *attn,
     };
     debug_assert_eq!(nv * linear::HEAD, c.geo.attn());
-    if let Some(form) = by.form(c.gpu, (w, &gp.ssm_out), m)? {
-        c.k.linear
-            .norm_gate
-            .enqueue_norm_gate_into(stream, norm, form)?;
+    let site = (w, gp.ssm_out.as_str());
+    if let Some((form, mut written)) = by.form(c.gpu, site, m)? {
+        let norm_gate = &c.k.linear.norm_gate;
+        norm_gate.enqueue_norm_gate_into(stream, norm, form)?;
         let kernels = (c.k.by.as_ref(), Some(&c.k.g32));
-        let site = (w, gp.ssm_out.as_str());
-        return by.gemv_filled(c.gpu, kernels, site, sink, m, Out::whole(y));
+        let to = (sink, &mut written);
+        return by.part_on(c.gpu, stream, kernels, site, to, attn, m, Out::whole(y));
     }
     c.k.linear.norm_gate.enqueue_norm_gate(stream, norm)?;
     let dims = (m, c.geo.attn());
@@ -2089,7 +2097,7 @@ fn qsa_keys(
     c.k.qsa.enqueue_pool(
         stream,
         PoolArgs {
-            kr: &*kr,
+            kr,
             ring: &*ring,
             gain: f32_gain(w, &qp.idx_k_norm)?,
             table: c.table,
@@ -2104,7 +2112,7 @@ fn qsa_keys(
     c.k.qsa.enqueue_key_append(
         stream,
         KeyAppendArgs {
-            kr: &*kr,
+            kr,
             pos,
             m,
             ctx,

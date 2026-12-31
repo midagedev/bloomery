@@ -550,6 +550,7 @@ mod tests {
         ("pin_main", &[bloomery_levers::PIN_MAIN]),
         ("prefill", &[bloomery_levers::PREFILL]),
         ("prompt_yield", &[bloomery_levers::PROMPT_YIELD]),
+        ("qwen38_hc_q8", &[bloomery_levers::QWEN38_HC]),
         ("qwen38_narrow_bf16", &[bloomery_levers::QWEN38_NARROW]),
         ("qwen38_experts", &[bloomery_levers::QWEN38_EXPERTS]),
         ("qwen3_kv_set", &[bloomery_levers::QWEN3_KV]),
@@ -571,8 +572,13 @@ mod tests {
     /// Each helper the seat calls that reads levers through the seat's
     /// `Levers` itself, with the levers it reads: the seat's own text names
     /// the call, not the accessor.
-    const HELPER_READS: &[(&str, &[&str])] =
-        &[("qwen38_levers::kv_default_at(", &[bloomery_levers::KV_HOST])];
+    const HELPER_READS: &[(&str, &[&str])] = &[
+        ("qwen38_levers::kv_default_at(", &[bloomery_levers::KV_HOST]),
+        (
+            "RouteDials::from_levers(",
+            &[bloomery_levers::ROUTE_RESIDENT_BONUS],
+        ),
+    ];
 
     /// Each call of the seat that reads a Direct lever in place, with the lever.
     const DIRECT_READS: &[(&str, &str)] = &[(

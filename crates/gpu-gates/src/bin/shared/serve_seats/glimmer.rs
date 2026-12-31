@@ -84,11 +84,11 @@ use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::{GateError, llama_launch};
 use bloomery_gpu_glimmer::pass::Pass;
 use bloomery_gpu_glimmer::{
-    GlimmerBody, GlimmerSeq, HostHead, HostSeq, HostShape, PASS_ROWS, PassShape, PrefillMode,
-    VERIFY_ROWS, attach_host, attach_pass_shaped, attach_stream, dense_fallback, pass_shape,
-    prefill_inputs_shaped, prefill_mode, price_slots, prompt, seq_bytes, seq_mark, seq_prompt_end,
-    seq_resume, seq_resume_prefix, seq_save, set_draft_taps, set_prompt_arms, set_slots_exact,
-    stream_bytes, unit_rows,
+    DenseArm, GlimmerBody, GlimmerSeq, HostHead, HostSeq, HostShape, PASS_ROWS, PassShape,
+    PrefillMode, VERIFY_ROWS, attach_host, attach_pass_shaped, attach_stream, dense_fallback,
+    pass_shape, prefill_inputs_shaped, prefill_mode, price_slots, prompt, seq_bytes, seq_mark,
+    seq_prompt_end, seq_resume, seq_resume_prefix, seq_save, set_draft_taps, set_prompt_arms,
+    set_slots_exact, stream_bytes, unit_rows,
 };
 use bloomery_levers::{Levers, ResidencyPick};
 use gguf::Split;
@@ -100,7 +100,9 @@ use model::arch::kv_quant::{KvPair, KvSideFmt};
 use model::arch::place_hybrid::PlanInputs;
 use model::placement::workstation::{self, TierBatchBytes};
 use model::placement::{Device, Machine, PlacementError, Plan};
+use refset::arch::draft::{dflash_beside_unset, dspark_pick};
 use runtime::Target as _;
+use runtime::width::Rule;
 use serve::reasoning::ThinkTags;
 use serve::{CacheNote, Drafted, EngineProps, Saved, ServeError};
 
@@ -144,7 +146,8 @@ const USAGE: &str = "usage: bloomery-serve --model glimmer [-m PATH | --hf <repo
 /// The levers this seat acts on: the draft (`BLOOMERY_DRAFT`, `BLOOMERY_MTP_WIDTH`), the plan's
 /// card budget; how a prompt is fed (`BLOOMERY_PREFILL`) and the rows its attention
 /// projections read (`BLOOMERY_PROJ_ACT`), its attention walks (`BLOOMERY_PASS_ATTN`), the rows of its units
-/// (`BLOOMERY_PASS_ROWS`) and the launches of its dense blocks and joins (`BLOOMERY_PASS_MLP`, `BLOOMERY_PASS_JOIN`);
+/// (`BLOOMERY_PASS_ROWS`), the launches of its dense blocks and joins (`BLOOMERY_PASS_MLP`, `BLOOMERY_PASS_JOIN`) and what
+/// their products read of a low-bit matrix (`BLOOMERY_PASS_WEIGHTS`);
 /// the rows of a pass of several busy slots (`BLOOMERY_SLOT_ROWS`); the placed load's page-cache drops
 /// (`BLOOMERY_CARD_DONTNEED`); the engine thread's pin ([`pin::engine`]); the host legs' lane
 /// rule, which the common run sets; the start screen and the schema jump. The host set's load
@@ -158,6 +161,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::PASS_ATTN,
     bloomery_levers::PASS_JOIN,
     bloomery_levers::PASS_MLP,
+    bloomery_levers::PASS_WEIGHTS,
     bloomery_levers::PASS_ROWS,
     bloomery_levers::SLOT_ROWS,
     bloomery_levers::CARD_DONTNEED,
@@ -191,6 +195,8 @@ pub struct Flags {
     host_asked: Option<usize>,
     /// The host's part of the trunk, settled before the plan ([`Tiered::fit`]).
     host: HostSide,
+    /// `BLOOMERY_DRAFT` is unset and the DFlash2 draft beside the model is served ([`find_draft`]).
+    found: bool,
 }
 
 /// The first layers of the trunk the host runs, and what they take.
@@ -243,10 +249,74 @@ fn tail_of(split: Split, layers: usize) -> Result<Split, GateError> {
         .map_err(|e| format!("--host-layers {layers}: {e}").into())
 }
 
+/// Prints why the draft that lies beside the model is not served: the start goes on with plain steps.
+fn draft_gives_way(why: &str) {
+    Record::new(&record::DRAFT_UNSET_HYBRID)
+        .w("draft", "off")
+        .w("why", why)
+        .eprint();
+}
+
+/// Whether a start with `BLOOMERY_DRAFT` unset serves the DFlash2 draft beside its model file
+/// ([`dflash_beside_unset`]), or the one `$BLOOMERY_DSPARK_MODEL` names. A draft found so gives way,
+/// by name, to what it cannot serve beside: several slots, a prompt fed by steps, and layers on the
+/// host.
+fn find_draft(whole: &Split, flags: &Flags, to: &Fit<'_>) -> Result<bool, GateError> {
+    if to.levers.draft().is_some() {
+        return Ok(false);
+    }
+    if refset::arch::draft::dspark_lever().is_none() {
+        match dflash_beside_unset(to.path, whole) {
+            Ok(None) => return Ok(false),
+            Ok(Some(_)) => {}
+            Err(why) => {
+                draft_gives_way(&why);
+                return Ok(false);
+            }
+        }
+    }
+    let why = if to.auto {
+        "--parallel auto: the draft serves one slot".to_owned()
+    } else if to.slots.get() > 1 {
+        format!("--parallel {}: the draft serves one slot", to.slots)
+    } else if prefill_mode(to.levers)? != PrefillMode::Batch {
+        "BLOOMERY_PREFILL=steps: the verify pass walks the prompt pass's buffers".to_owned()
+    } else if let Some(n) = flags.host_asked.filter(|&n| n > 0) {
+        format!("--host-layers {n}: the draft is served beside a trunk the card holds whole")
+    } else {
+        return Ok(true);
+    };
+    draft_gives_way(&why);
+    Ok(false)
+}
+
+/// Whether the card holds `whole` past its first `layers` layers at `ctx` positions, as the start asks
+/// for it, beside a DFlash2 draft of `spark` bytes; `flags` is left with that split's host side.
+fn fits(
+    whole: &Split,
+    flags: &mut Flags,
+    to: &Fit<'_>,
+    (place, spark): (Place, Option<&DraftCardBytes>),
+    (layers, ctx): (usize, usize),
+) -> Result<bool, GateError> {
+    flags.host = HostSide::of(whole, layers, ctx)?;
+    let split = Split::open(to.path).map_err(|e| format!("open {}: {e}", to.path.display()))?;
+    let mut inputs = Glimmer::read(&tail_of(split, layers)?)?;
+    Glimmer::configure_flags(&mut inputs, flags, to.levers.prefill_group())?;
+    let plan_levers = inputs.plan_levers(to.levers)?;
+    let draft = Glimmer::draft_seat(place, spark)?;
+    let machine = Glimmer::machine(place, None, draft, inputs.model.layers)?;
+    Ok(inputs
+        .plan_with_slots(&machine, ctx as u64, &plan_levers, to.slots)
+        .is_ok())
+}
+
 /// The fewest first layers of the file the host runs for the stage card to hold the rest as the start
 /// asks for it (`to`: its context, slots and placement; `flags`: its K/V formats), left in
-/// `flags.host`; none for a file it holds whole. A file no split of which fits is left whole, so the
-/// run's own plan refuses it with its figures.
+/// `flags.host`; none for a file it holds whole, and none under `--host-layers 0`. A draft no word
+/// asked for ([`find_draft`]) gives way where the card holds the whole trunk only without it, or not
+/// at all. A file no split of which fits is left whole, so the run's own plan refuses it with its
+/// figures.
 fn fit_host(whole: &Split, flags: &mut Flags, to: &Fit<'_>) -> Result<(), GateError> {
     let layers = whole
         .arch_get_u64("block_count")
@@ -254,31 +324,36 @@ fn fit_host(whole: &Split, flags: &mut Flags, to: &Fit<'_>) -> Result<(), GateEr
         .ok_or_else(|| format!("{}: no block_count", to.path.display()))?;
     let census = bloomery_gpu_gates::gpu_census::census()?;
     let place = Place::choose_untiered(to.place, &census, "glimmer")?.place;
-    let spark = match Draft::check_levers(to.levers)? {
-        Draft::Dspark => Some(Glimmer::dspark_bytes(to.path, whole)?),
-        _ => None,
+    let spark = if flags.found || Draft::check_levers(to.levers)? == Draft::Dspark {
+        Some(Glimmer::dspark_bytes(to.path, whole)?)
+    } else {
+        None
     };
-    let mut fits = |layers: usize, ctx: usize| -> Result<bool, GateError> {
-        flags.host = HostSide::of(whole, layers, ctx)?;
-        let split = Split::open(to.path).map_err(|e| format!("open {}: {e}", to.path.display()))?;
-        let mut inputs = Glimmer::read(&tail_of(split, layers)?)?;
-        Glimmer::configure_flags(&mut inputs, flags, to.levers.prefill_group())?;
-        let plan_levers = inputs.plan_levers(to.levers)?;
-        let draft = Glimmer::draft_seat(place, spark.as_ref())?;
-        let machine = Glimmer::machine(place, None, draft, inputs.model.layers)?;
-        Ok(inputs
-            .plan_with_slots(&machine, ctx as u64, &plan_levers, to.slots)
-            .is_ok())
-    };
+    let whole_ctx = to.ctx.unwrap_or(WHOLE_CTX);
+    if flags.found {
+        if fits(whole, flags, to, (place, spark.as_ref()), (0, whole_ctx))? {
+            return Ok(());
+        }
+        flags.found = false;
+        draft_gives_way(&format!(
+            "the card does not hold the whole trunk at {whole_ctx} positions beside it"
+        ));
+        return fit_host(whole, flags, to);
+    }
+    if flags.host_asked == Some(0) {
+        flags.host = HostSide::of(whole, 0, to.ctx.unwrap_or(HOST_CTX))?;
+        return Ok(());
+    }
+    let seat = (place, spark.as_ref());
     let ctx = to.ctx.unwrap_or(HOST_CTX);
     let mut yes = 0;
-    if !fits(0, to.ctx.unwrap_or(WHOLE_CTX))? {
+    if !fits(whole, flags, to, seat, (0, whole_ctx))? {
         // More layers on the host leave the card less: the least that fits, by bisection.
         let mut no = 0;
         yes = layers;
         while yes - no > 1 {
             let mid = no + (yes - no) / 2;
-            if fits(mid, ctx)? {
+            if fits(whole, flags, to, seat, (mid, ctx))? {
                 yes = mid;
             } else {
                 no = mid;
@@ -304,6 +379,7 @@ fn rounds_one_pass(flags: &Flags) -> Result<bool, GateError> {
     let levers = Levers::from_env().map_err(|e| e.to_string())?;
     Ok(flags.host.layers == 0
         && prefill_mode(&levers)? == PrefillMode::Batch
+        && !flags.found
         && Draft::check_levers(&levers)? == Draft::Off)
 }
 
@@ -315,7 +391,7 @@ fn shape_of(inputs: &PlanInputs<<Glimmer as Tiered>::H>) -> Result<PassShape, Ga
 }
 
 /// Refuse `BLOOMERY_PREFILL=steps` beside a lever that needs the prompt pass: a draft, whose verify pass walks the pass's
-/// buffers, a named `BLOOMERY_PASS_ROWS`, `BLOOMERY_PASS_MLP` or `BLOOMERY_PASS_JOIN` (any word), and a named
+/// buffers, a named `BLOOMERY_PASS_ROWS`, `BLOOMERY_PASS_MLP`, `BLOOMERY_PASS_JOIN` or `BLOOMERY_PASS_WEIGHTS` (any word), and a named
 /// `BLOOMERY_PROJ_ACT=fp4` or `BLOOMERY_PASS_ATTN=tiles`, which only a pass's units read (unset, both levers fall back to the
 /// steps' arms).
 fn refuse_beside_steps() -> Result<(), GateError> {
@@ -333,9 +409,10 @@ fn refuse_beside_steps() -> Result<(), GateError> {
     if levers.pass_rows().is_some()
         || levers.pass_mlp().is_some()
         || levers.pass_join_fused().is_some()
+        || levers.pass_weights().is_some()
     {
         return Err(
-            "BLOOMERY_PREFILL=steps with BLOOMERY_PASS_ROWS, BLOOMERY_PASS_MLP or BLOOMERY_PASS_JOIN: they shape \
+            "BLOOMERY_PREFILL=steps with BLOOMERY_PASS_ROWS, BLOOMERY_PASS_MLP, BLOOMERY_PASS_JOIN or BLOOMERY_PASS_WEIGHTS: they shape \
              the prompt pass, which this load makes none of; serve BLOOMERY_PREFILL=batch (default) or unset them"
                 .into(),
         );
@@ -358,14 +435,18 @@ fn refuse_beside_steps() -> Result<(), GateError> {
     Ok(())
 }
 
-/// The DFlash2 draft path (`$BLOOMERY_DSPARK_MODEL`): a GGUF file or an NVFP4 assistant folder.
-fn dflash2_path() -> Result<PathBuf, GateError> {
-    let Some(p) = refset::arch::draft::dspark_lever().map(PathBuf::from) else {
-        return Err(
-            "BLOOMERY_DRAFT=dspark: set BLOOMERY_DSPARK_MODEL to a DFlash2 GGUF file or NVFP4 \
-             assistant folder"
-                .into(),
-        );
+/// The DFlash2 draft of the model at `target`: `$BLOOMERY_DSPARK_MODEL`, a GGUF file or an NVFP4
+/// assistant folder, else the one DFlash file beside it ([`dspark_pick`]).
+fn dflash2_path(target: &Path) -> Result<PathBuf, GateError> {
+    let set = refset::arch::draft::dspark_lever();
+    let picked = dspark_pick(set.as_deref().map(Path::new), target).map_err(|e| e.to_string())?;
+    let Some((p, _)) = picked else {
+        return Err(format!(
+            "BLOOMERY_DRAFT=dspark: no DFlash2 draft beside {}; set BLOOMERY_DSPARK_MODEL to a DFlash2 \
+             GGUF file or NVFP4 assistant folder",
+            target.display()
+        )
+        .into());
     };
     if !p.is_file() && !p.is_dir() {
         return Err(format!(
@@ -471,8 +552,8 @@ impl Glimmer {
         set_slots_exact(&mut m, levers.slot_rows_exact())?;
         // Why an unset `BLOOMERY_PASS_MLP` runs `split`, one word for the load line.
         let mlp_why = match levers.pass_mlp() {
-            None => dense_fallback(&inputs)?,
-            Some(_) => None,
+            None if shape.dense == DenseArm::Split => dense_fallback(&inputs)?,
+            _ => None,
         };
         // Open the DFlash2 draft and arm the target's feature taps BEFORE capturing the step graph
         // so the captured step and verify graphs record the tap copies.
@@ -482,7 +563,7 @@ impl Glimmer {
                 ..
             }) => {
                 let dt = Instant::now();
-                let dpath = dflash2_path()?;
+                let dpath = dflash2_path(&a.path)?;
                 let spec = a.place.card_specs()?[0];
                 let card: &'static str = spec.name;
                 let dgpu = Gpu::open_card(card, spec.device)?;
@@ -520,6 +601,7 @@ impl Glimmer {
                 Some((dpath, hp, mut spark, dt)),
             ) => {
                 let (free, total) = spark.mem_info()?;
+                let (append, append_rows) = spark.append_path();
                 let reserve = a
                     .machine
                     .cards
@@ -536,10 +618,13 @@ impl Glimmer {
                     .w("card", spark.card())
                     .u(
                         "width",
-                        hp.block_size.saturating_sub(1).min(VERIFY_ROWS - 1),
+                        (hp.block_size.saturating_sub(1))
+                            .min(runtime::Draft::<Session<GlimmerBody>>::widest(&spark)),
                     )
                     .list("target_layers", &hp.target_layers)
                     .u("feature_width", hp.fc_in())
+                    .w("append", append)
+                    .u("append_rows", append_rows)
                     .u("resident", spark.resident_bytes())
                     .u("working", spark.held().working)
                     .u("reserve", reserve)
@@ -548,10 +633,10 @@ impl Glimmer {
                     .u("draft_card_total", total)
                     .f("load_s", dt.elapsed().as_secs_f64())
                     .eprint();
-                ServedDraft::dspark::<dflash2_open::Dflash2Draft, VERIFY_ROWS>(
+                ServedDraft::dspark_by::<dflash2_open::Dflash2Draft, VERIFY_ROWS>(
                     &mut s,
                     spark.with_cuts(),
-                    width,
+                    (width, Rule::READ_ONCE),
                     &mut Quiet,
                     Some(dpath),
                 )?
@@ -594,10 +679,10 @@ impl Glimmer {
                     r = r.w("pass_mlp_why", why);
                 }
                 r = r.w("pass_join", arms.pass_join());
-                match arms.join_fallback {
-                    Some(why) => r.w("pass_join_why", why),
-                    None => r,
+                if let Some(why) = arms.join_fallback {
+                    r = r.w("pass_join_why", why);
                 }
+                r.w("pass_weights", shape.weights.as_str())
             }
             None => r,
         };
@@ -958,6 +1043,11 @@ impl Tiered for Glimmer {
     /// The seat serves the lookup and DFlash2 drafts ([`ServedDraft`]).
     const DRAFTS: bool = true;
 
+    /// The DFlash2 draft beside the model file, where the start found one it can serve ([`find_draft`]).
+    fn unset_draft(flags: &Flags) -> Option<Draft> {
+        flags.found.then_some(Draft::Dspark)
+    }
+
     const TIER_RULE: TierRule = TIER_RULE;
 
     /// The body has no host tier: a folder's part reads change nothing of its plan, so its prompt
@@ -996,11 +1086,12 @@ impl Tiered for Glimmer {
                 _ => Ok(read),
             };
         }
+        flags.found = find_draft(&read.split, flags, to)?;
         match flags.host_asked {
-            Some(n) => {
+            Some(n) if n > 0 => {
                 flags.host = HostSide::of(&read.split, n, to.ctx.unwrap_or(HOST_CTX))?;
             }
-            None => fit_host(&read.split, flags, to)?,
+            _ => fit_host(&read.split, flags, to)?,
         }
         let layers = flags.host.layers;
         read.split = tail_of(read.split, layers)?;
@@ -1013,11 +1104,10 @@ impl Tiered for Glimmer {
         Ok(read)
     }
 
-    /// The DFlash2 draft's card bytes beside `path` (`$BLOOMERY_DSPARK_MODEL`: a GGUF file or an
-    /// NVFP4 assistant folder), reserved on the stage card before the context is fitted, with the
+    /// The DFlash2 draft's card bytes beside `path` ([`dflash2_path`]), reserved on the stage card before the context is fitted, with the
     /// target's taps a prompt unit wider than [`PASS_ROWS`] lays beyond them (`split`: the target).
     fn dspark_bytes(path: &Path, split: &Split) -> Result<DraftCardBytes, GateError> {
-        let dpath = dflash2_path()?;
+        let dpath = dflash2_path(path)?;
         let (hp, bytes) = dflash2_open::reserve_path(&dpath, path.is_dir())?;
         // The taps' buffer holds a unit's rows of every tapped layer (`set_draft_taps`); the draft's
         // reserve was sized with [`PASS_ROWS`] of them, so the rows past that are counted here, from

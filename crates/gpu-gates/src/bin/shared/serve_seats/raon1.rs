@@ -411,12 +411,15 @@ impl Raon1 {
         let gpu = Gpu::open_card(card, a.device)?;
         let mut spark = raon1_dflash::open(gpu, &d.path, (target, s.model()), a.ctx, card)?;
         let (free, total) = spark.mem_info()?;
+        let (append, append_rows) = spark.append_path();
         Record::new(&record::LOAD_DRAFT)
             .w("draft", DRAFT_WORD)
             .w("card", spark.card())
             .u("width", VERIFY_ROWS - 1)
             .list("target_layers", &d.hp.target_layers)
             .u("feature_width", d.hp.fc_in())
+            .w("append", append)
+            .u("append_rows", append_rows)
             .u("resident", spark.resident_bytes())
             .u("working", spark.held().working)
             .u("reserve", d.reserve)

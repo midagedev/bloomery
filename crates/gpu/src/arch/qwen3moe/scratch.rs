@@ -15,7 +15,7 @@
 //! live key count.
 
 use super::image::MediaRows;
-use super::plan::Flash;
+use super::plan::{Flash, SiteTy};
 use super::wide::{GEMV_COLS, Wide};
 use crate::DeviceBufferRaw;
 use crate::GpuError;
@@ -31,7 +31,7 @@ use crate::graph::Branch;
 use crate::kv_format::KvQ8;
 use crate::linear::{self, LinearShape};
 use crate::route_softmax::{MAX_TOKENS, RouterDims, RouterOut};
-use crate::site::WideForms;
+use crate::site::{self, WideForms};
 use chain::arch::qwen3moe::router::ubatch_at;
 
 pub(super) use crate::recur::RecStore;
@@ -1231,7 +1231,7 @@ impl KvPlanes {
     }
 
     /// The head-256 decode flash of `s`'s rows over these planes, the pass
-    /// `flash` names (the pairs' pass scalar only), the f16 launches or, on
+    /// `flash` names (the pairs' tensor-core pass is the group of six's), the f16 launches or, on
     /// the eight-head or quad layout's tensor-core pass, its q8_0 twin's; any other
     /// pass on a q8_0 cache is refused by name.
     pub(super) fn flash_256(
@@ -1293,7 +1293,24 @@ impl KvPlanes {
                 n_head,
                 mma,
             ),
-            // The pairs' pass is scalar: the load refuses the tensor-core one.
+            (KvPlanes::F16 { k: kc, v: vc }, Flash::Pairs) if mma => k.enqueue_pass_256_r2(
+                stream,
+                GqaArgs {
+                    q,
+                    kc,
+                    vc,
+                    n_keys,
+                    scale,
+                    n_kv,
+                    ctx,
+                    m,
+                    part_v,
+                    part_ms,
+                    fault,
+                    y,
+                },
+                n_head,
+            ),
             (KvPlanes::F16 { k: kc, v: vc }, Flash::Pairs) => k.enqueue_pass_256_p2(
                 stream,
                 GqaArgs {
@@ -1972,6 +1989,8 @@ pub(super) struct Forms {
     pub(super) cols: usize,
     pub(super) apart: Option<ApartForms>,
     pub(super) out_gate: bool,
+    /// The native FP4 columns the fused gate·up launch of a dense FFN's NVFP4 twin writes, on the wide arm.
+    pub(super) fused: bool,
 }
 
 /// What a chain whose layer keeps its shared expert apart from its routed
@@ -1997,6 +2016,7 @@ impl Forms {
         cols: 0,
         apart: None,
         out_gate: false,
+        fused: false,
     };
 }
 
@@ -2132,6 +2152,9 @@ pub(super) struct Arena {
     /// The second stream the gemv arm's sites launched alone run on beside the main one
     /// (`dispatch::beside`); `None` on an arena whose walk stays on one stream.
     pub(super) beside: Option<Beside>,
+    /// The BF16 tile the gemv arm's low-bit sites run on in a pass of enough rows; `None` where
+    /// every pass runs their gemvs.
+    pub(super) tile: Option<Tile>,
     /// The gemv arm's buffers of a layer that keeps its shared expert apart
     /// (`Forms::apart`); `None` on a chain whose every layer joins it.
     pub(super) apart: Option<ApartRows>,
@@ -2649,7 +2672,83 @@ pub(super) struct Beside {
     pub(super) cols: Option<DeviceBuffer<f32>>,
 }
 
+/// Which sites a pass runs on the BF16 tile: of a pass of at least `from` rows, those launched
+/// alone whose type `site::a16_beside` reads over their input rows. The launches and their count
+/// (`dispatch::pass_launches_on`) both ask this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TileAt {
+    pub(super) from: usize,
+}
+
+impl TileAt {
+    /// Whether a pass of `m` rows runs one of the sites `tys`, which read the same rows of `k`
+    /// values, on the tile.
+    pub(super) fn takes(self, m: usize, tys: &[SiteTy], k: usize) -> bool {
+        m >= self.from && tys.iter().any(|&t| site::a16_fits(t, k))
+    }
+}
+
+/// The gemv arm's BF16 tile ([`TileAt`]) and the one stage its input rows are packed into: each
+/// group of sites reads the rows packed last, and the next group's are packed once those launches
+/// have joined the main stream.
+pub(super) struct Tile {
+    pub(super) at: TileAt,
+    pub(super) pairs: DeviceBuffer<f32>,
+}
+
+/// A pass's rows of `k` values as the BF16 pairs a [`Tile`] holds.
+#[derive(Clone, Copy)]
+pub(super) struct TileRows<'a> {
+    pub(super) xb: &'a DeviceBuffer<f32>,
+    pub(super) k: usize,
+}
+
+impl Tile {
+    /// The rows packed last, as a pass of `m` rows hands them to the sites `tys` over `k` values;
+    /// `None` where none of those runs on the tile, and then nothing was packed.
+    pub(super) fn rows(&self, m: usize, tys: &[SiteTy], k: usize) -> Option<TileRows<'_>> {
+        self.at
+            .takes(m, tys, k)
+            .then_some(TileRows { xb: &self.pairs, k })
+    }
+}
+
 impl Arena {
+    /// Run the sites `at` names on the BF16 tile from the next walk on, or every site on its gemv
+    /// (`None`). The f32 rows a gated head-256 layer's tile reads are allocated where the sites'
+    /// own types held none. Load-time only.
+    pub(super) fn set_tile(
+        &mut self,
+        stream: &CudaStream,
+        at: Option<TileAt>,
+    ) -> Result<(), GpuError> {
+        let d = self.dims;
+        let mixer = d.lin.map_or(0, |l| l.n_v * linear::HEAD).max(d.attn_len());
+        let widest = d.hidden.max(mixer).max(d.slots() * d.ff);
+        let rows = self.rows.min(GEMV_COLS);
+        self.tile = at
+            .map(|at| {
+                let pairs = DeviceBuffer::zeroed(stream, rows * widest.div_ceil(2))?;
+                Ok::<_, GpuError>(Tile { at, pairs })
+            })
+            .transpose()?;
+        if at.is_some() && self.q_out.is_some() && self.gated_rows.is_none() {
+            self.gated_rows = Some(DeviceBuffer::zeroed(stream, self.rows * d.attn_len())?);
+        }
+        Ok(())
+    }
+
+    /// The tile as the launch count takes it: what runs on it, and the values of an attention row.
+    pub(super) fn tile_count(&self) -> Option<(TileAt, usize)> {
+        self.tile.as_ref().map(|t| (t.at, self.dims.attn_len()))
+    }
+
+    /// Whether a pass of `m` rows runs the site of type `ty` over rows of `k` values on the BF16
+    /// tile.
+    pub(super) fn tiles(&self, m: usize, ty: SiteTy, k: usize) -> bool {
+        self.tile.as_ref().is_some_and(|t| t.at.takes(m, &[ty], k))
+    }
+
     /// Give the arena its second stream, a branch of `gpu`'s. Load-time only.
     pub(super) fn fork(&mut self, gpu: &crate::Gpu) -> Result<(), GpuError> {
         let cols = self
@@ -2769,6 +2868,7 @@ impl Arena {
                 .map(|_| ApartRows::new(stream, &d, narrow))
                 .transpose()?,
             beside: None,
+            tile: None,
             media: None,
             dims: d,
             rows,
@@ -2864,6 +2964,7 @@ impl Arena {
                 .as_ref()
                 .and_then(|b| b.cols.as_ref())
                 .map_or(0, DeviceBuffer::num_bytes)
+            + self.tile.as_ref().map_or(0, |t| t.pairs.num_bytes())
             + self.apart.as_ref().map_or(0, ApartRows::bytes)
             + self.route.bytes()
             + acts.map(Q8Act::device_bytes).sum::<usize>()

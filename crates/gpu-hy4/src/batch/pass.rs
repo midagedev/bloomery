@@ -338,10 +338,8 @@ pub fn pass_terms(hp: &Hparams, ctx: usize, shape: PassShape) -> Result<[u64; 2]
     let slots = cfg.ffn_rows * N_USED;
     let heads = sh.max_heads;
     let pools = ctx.div_ceil(POOL);
-    let (sites, cols) = hp
-        .engram
-        .as_ref()
-        .map_or((0, 1), |e| (e.layers.len(), e.n_cols()));
+    let staged_sites = ahead::Sites::of(hp.engram.as_ref());
+    let (sites, cols) = (staged_sites.n, staged_sites.cols);
     let ff = hp.dense_ff.max(hp.experts.shared_width);
     let f32s = 2 * cap * HC * n
         + 2 * cap * ROPE
@@ -401,7 +399,7 @@ pub fn pass_terms(hp: &Hparams, ctx: usize, shape: PassShape) -> Result<[u64; 2]
     // Each later unit's rows from its front to its back: the norm's output and the mix, the
     // latent rows, the router's weights and ids.
     let later = (shape.units - 1) * 4 * (r * n + r * MIX + r * sh.latent + 2 * slots);
-    let staged = ahead::device_bytes(cap, n, (sites, cols));
+    let staged = ahead::device_bytes(cap, n, staged_sites);
     let made = 4 * f32s + 4 * u32s + 2 * u16s + per_head + beside + later + staged;
     let bytes =
         |n: usize| u64::try_from(n).map_err(|_| GpuError::shape(PASS, "a pass past u64 bytes"));
@@ -416,10 +414,7 @@ pub fn pass_terms(hp: &Hparams, ctx: usize, shape: PassShape) -> Result<[u64; 2]
 pub fn pass_host_bytes(hp: &Hparams, ctx: usize, shape: PassShape) -> Result<u64, GpuError> {
     let cfg = pass_cfg(shape)?;
     let n = Shape::of(hp, ctx)?.hidden;
-    let sites = hp
-        .engram
-        .as_ref()
-        .map_or((0, 1), |e| (e.layers.len(), e.n_cols()));
+    let sites = ahead::Sites::of(hp.engram.as_ref());
     u64::try_from(ahead::host_bytes(&cfg, n, sites))
         .map_err(|_| GpuError::shape(PASS, "a pass past u64 bytes"))
 }

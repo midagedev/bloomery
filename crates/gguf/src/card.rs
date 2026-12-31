@@ -39,11 +39,11 @@
 //! [`CardFormat::holds`] reads, so every type an entry runs has a card layout.
 //!
 //! Not entries, because no launcher of that shape is common:
-//! - Q3_K gate·up. `ds41_expert_gate_up` in `crates/gpu-deepseek41` is that
-//!   family's own. `crates/gpu/src/moe_fused.rs` holds a Q3_K gate·up with the
-//!   SiLU rule fixed and one token. `Gpu::enqueue_gemv_q3k_sel` in
-//!   `crates/gpu/src/lib.rs` is a gemv over one shared column with no rule; the
-//!   Q3_K down, a column a slot, is [`DownEntry::Q3k`].
+//! - The other Q3_K gate·ups. `ds41_expert_gate_up` in `crates/gpu-deepseek41`
+//!   is that family's fused layer's own. `crates/gpu/src/moe_fused.rs` holds one
+//!   with the SiLU rule fixed and one token. `Gpu::enqueue_gemv_q3k_sel` in
+//!   `crates/gpu/src/lib.rs` is a gemv over one shared column with no rule. The
+//!   common entries are [`GateUpEntry::Q3k`] and [`DownEntry::Q3k`].
 //! - Q4_K gate·up in `crates/gpu/src/arch/qwen3moe/experts.rs`
 //!   (`qwen3moe_gate_up_swiglu_q4k`): the whole-card qwen3moe body's own, with
 //!   the SiLU rule fixed. The common Q4_K gate·up is its entry.
@@ -56,9 +56,9 @@
 //!   over two weight planes, with a fused weighted combine. The MXFP4 entries
 //!   are that file's per-slot pair over the file's own blocks.
 //! - `crates/gpu/src/iq.rs`'s `IqFormat` plane row cores (IQ2_XS, IQ3_XXS,
-//!   IQ4_XS, Q2_K) are run by gates only; those types, IQ2_S, IQ1_S, IQ1_M and
-//!   IQ3_S (no plane row core) reach a launch through `crates/gpu/src/iq_sel.rs`,
-//!   their entries.
+//!   IQ4_XS, Q2_K) are run by gates only; those types, IQ2_S, IQ1_S, IQ1_M,
+//!   Q1_0 and IQ3_S (no plane row core) reach a launch through
+//!   `crates/gpu/src/iq_sel.rs`, their entries.
 //! - `q2_0_gemv_sel` in `crates/gpu/src/iq_sel.rs`: Q2_0's down `_sel` over
 //!   `Q8Act`, which a dense site alone launches ([`SiteEntry::Q2_0`]); the
 //!   routed down is [`DownEntry::Q2_0`], over the 32-value form.
@@ -96,6 +96,10 @@ pub enum GateUpEntry {
     /// `block_q6_K` stream over the `Q8Act`'s q6 plane) in
     /// `crates/gpu/src/q6k_sel.rs`.
     Q6k,
+    /// `Q3kSelKernels::enqueue_gate_up` (`q3k_gate_up_sel`, the file's 110-byte
+    /// `block_q3_K` stream over the `Q8Act`'s q3 plane) in
+    /// `crates/gpu/src/q3k_sel.rs`.
+    Q3k,
     /// `QuantSelKernels::enqueue_gate_up` (`iq2_xxs_gate_up_sel`, the file's
     /// 66-byte `block_iq2_xxs` stream through the block's shared table) in
     /// `crates/gpu/src/iq_sel.rs`.
@@ -112,6 +116,17 @@ pub enum GateUpEntry {
     /// `QuantSelKernels::enqueue_gate_up` (`iq1_m_gate_up_sel`, the file's
     /// 56-byte `block_iq1_m` stream) in `crates/gpu/src/iq_sel.rs`.
     Iq1m,
+    /// `QuantSelKernels::enqueue_gate_up` (`q1_0_gate_up_sel`, the file's
+    /// 18-byte `block_q1_0` stream, two blocks a super-block) in
+    /// `crates/gpu/src/iq_sel.rs`.
+    Q1_0,
+    /// `QuantSelKernels::enqueue_gate_up` (`q2_k_gate_up_sel`, the file's
+    /// 84-byte `block_q2_K` stream) in `crates/gpu/src/iq_sel.rs`.
+    Q2k,
+    /// `QuantSelKernels::enqueue_gate_up` (`q2_0_gate_up_sel`, the file's
+    /// 18-byte `block_q2_0` stream, four blocks a super-block) in
+    /// `crates/gpu/src/iq_sel.rs`.
+    Q2_0,
     /// `QuantSelKernels::enqueue_gate_up` (`iq3_xxs_gate_up_sel`) in
     /// `crates/gpu/src/iq_sel.rs`.
     Iq3xxs,
@@ -176,6 +191,9 @@ pub enum DownEntry {
     /// `QuantSelKernels::enqueue_gemv_sel` (`iq1_m_gemv_sel`, over `Q8Act`) in
     /// `crates/gpu/src/iq_sel.rs`.
     Iq1m,
+    /// `QuantSelKernels::enqueue_gemv_sel` (`q1_0_gemv_sel`, over `Q8Act`) in
+    /// `crates/gpu/src/iq_sel.rs`.
+    Q1_0,
     /// `QuantSelKernels::enqueue_gemv_sel` (`iq3_xxs_gemv_sel`, over `Q8Act`) in
     /// `crates/gpu/src/iq_sel.rs`.
     Iq3xxs,
@@ -243,6 +261,8 @@ pub enum GemmEntry {
     Iq1s,
     /// `GemmWeight::Iq1M` (`gemm_iq1m`).
     Iq1m,
+    /// `GemmWeight::Q1_0` (`gemm_q1_0`).
+    Q1_0,
     /// `GemmWeight::Iq3Xxs` (`gemm_iq3xxs`).
     Iq3xxs,
     /// `GemmWeight::Iq3S` (`gemm_iq3s`).
@@ -588,6 +608,7 @@ impl DownEntry {
             | DownEntry::Iq2s
             | DownEntry::Iq1s
             | DownEntry::Iq1m
+            | DownEntry::Q1_0
             | DownEntry::Iq3xxs
             | DownEntry::Iq3s
             | DownEntry::Iq4xs
@@ -595,6 +616,34 @@ impl DownEntry {
             | DownEntry::Iq4nl
             | DownEntry::Q2_0
             | DownEntry::Mxfp4 => CardFormat::KQuant,
+        }
+    }
+}
+
+impl GateUpEntry {
+    /// The card layout this entry reads a stack in: NVFP4's and MXFP8's planes,
+    /// and the file's blocks for every other entry.
+    pub(crate) const fn layout(self) -> CardFormat {
+        match self {
+            GateUpEntry::Nvfp4 => CardFormat::Nvfp4Planes,
+            GateUpEntry::Mxfp8 => CardFormat::Mxfp8Planes,
+            GateUpEntry::Q8_0
+            | GateUpEntry::Q2k
+            | GateUpEntry::Q2_0
+            | GateUpEntry::Q3k
+            | GateUpEntry::Q4k
+            | GateUpEntry::Q5k
+            | GateUpEntry::Q6k
+            | GateUpEntry::Iq2xxs
+            | GateUpEntry::Iq2xs
+            | GateUpEntry::Iq2s
+            | GateUpEntry::Iq1s
+            | GateUpEntry::Iq1m
+            | GateUpEntry::Q1_0
+            | GateUpEntry::Iq3xxs
+            | GateUpEntry::Iq3s
+            | GateUpEntry::Iq4xs
+            | GateUpEntry::Mxfp4 => CardFormat::KQuant,
         }
     }
 }
@@ -763,8 +812,8 @@ impl CardFormat {
     /// [`Card::layout`]; `None` when the loader has none. `None` is not a
     /// refusal by itself: a routed stack of such a type stays on the host,
     /// and a tensor its role puts on a card is refused by the plan with
-    /// `placement::PlacementError::NoCardFormat`. The i-quants, Q2_K and Q2_0
-    /// load in the file's blocks ([`CardFormat::KQuant`]), which
+    /// `placement::PlacementError::NoCardFormat`. The i-quants, Q2_K, Q1_0 and
+    /// Q2_0 load in the file's blocks ([`CardFormat::KQuant`]), which
     /// `iq2_xxs_gemv_sel` and its kin read for a routed stack and for a dense
     /// matrix as a stack of one expert ([`SiteEntry::one_expert_sel`]).
     #[must_use]
@@ -879,12 +928,14 @@ impl CardFormat {
     /// A file tensor of type `ty` can be laid out in this format: the
     /// format [`CardFormat::of`] names for `ty`, [`CardFormat::Bf16AsF32`] for
     /// a K-quant (`placement::card_format_of_role`'s engram gain) and for q8_0 (its damp gate),
-    /// [`CardFormat::Q8_0Planes`] for q6_K and f32 (a hyper-connection matrix and an index pool's
-    /// projection requantized at load, `placement::card_format_of_role`) and for a type whose values a q8_0 block
-    /// holds exactly ([`crate::requant::q8_0_exact`]), [`CardFormat::Bf16Raw`] for bf16, which only a reader that picks it
+    /// [`CardFormat::Q8_0Planes`] for q6_K, f32 and bf16 (a hyper-connection matrix, an index pool's
+    /// projection and a latent mixer's per-head matrix requantized at load,
+    /// `placement::card_format_of_role`; a draft's bf16 matrices, whose row kernels read Q8_0) and for a
+    /// type whose values a q8_0 block holds exactly ([`crate::requant::q8_0_exact`]),
+    /// [`CardFormat::Bf16Raw`] for bf16, which only a reader that picks it
     /// uses, or the layout a routed card entry of `ty` reads a stack in
-    /// (`DownEntry::layout`): the file's blocks
-    /// ([`CardFormat::KQuant`]) of q5_1, q8_0, iq2_xs, iq2_s, iq1_s, iq1_m, iq3_xxs, iq3_s,
+    /// (`DownEntry::layout`, `GateUpEntry::layout`): the file's blocks
+    /// ([`CardFormat::KQuant`]) of q2_K, q5_1, q8_0, iq2_xs, iq2_s, iq1_s, iq1_m, iq3_xxs, iq3_s,
     /// iq4_xs, iq4_nl and mxfp4, which only a program's
     /// `placement::RoutedFormat` picks.
     #[must_use]
@@ -900,13 +951,16 @@ impl CardFormat {
             // q6_K its own `KQuant`, and `Weights::relayout`'s callers name `KQuant` or
             // `placement::relu2_relayout`'s format, which is none for q6_K. A caller that named the
             // planes for another q6_K tensor would get the requantizing upload, on its ring's
-            // line. An f32 tensor's only caller is that function's index-pool arm, the same way.
+            // line. An f32 or bf16 tensor's callers are that function's index-pool, latent-heads and
+            // bottleneck arms and, for bf16, a DSpark draft's load (`arch::dspark::file_card_format`),
+            // the same way.
             || (self == CardFormat::Q8_0Planes
-                && (matches!(ty, GgmlType::Q6_K | GgmlType::F32)
+                && (matches!(ty, GgmlType::Q6_K | GgmlType::F32 | GgmlType::BF16)
                     || crate::requant::q8_0_exact(ty)))
             || (matches!(self, CardFormat::Bf16Raw | CardFormat::Mxfp8Planes)
                 && ty == GgmlType::BF16)
             || ty.card().down.is_some_and(|(e, _)| e.layout() == self)
+            || ty.card().gate_up.is_some_and(|e| e.layout() == self)
     }
 
     /// The format's name in a plan's rows and a loader's table.

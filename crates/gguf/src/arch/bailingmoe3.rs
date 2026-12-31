@@ -65,6 +65,7 @@ const GATE_UP: &[GgmlType] = &[
     GgmlType::Q4_K,
     GgmlType::Q5_K,
     GgmlType::Q3_K,
+    GgmlType::Q1_0,
     GgmlType::IQ1_S,
     GgmlType::IQ1_M,
     GgmlType::IQ2_XXS,

@@ -244,7 +244,7 @@ if [ "$FORM" = gemm ]; then
   # question is how much of the DRAM's real rate the kernel reaches, which a locked base clock does not answer.
   case $GEMM_ARM in
     gemm_q4k_*_t*) KIND=q4k; NCU_CLOCK=base; DEF_BIN=target/release/gate_gemm; DEF_KERNELS=^gemm_q4k ;;
-    nvfp4_glim_*) KIND=nvfp4; NCU_CLOCK=none; DEF_BIN=target/release/gate_nvfp4; DEF_KERNELS='^(gemm_nvfp4_mma|nvfp4_gemv|gate_up_nvfp4_mma)$' ;;
+    nvfp4_glim_*) KIND=nvfp4; NCU_CLOCK=none; DEF_BIN=target/release/gate_nvfp4; DEF_KERNELS='^(gemm_nvfp4_mma|gemm_nvfp4_dense|gemm_nvfp4_dense_c128|nvfp4_gemv|gate_up_nvfp4_mma)$' ;;
     *) echo "ncu-gpu.sh: BLOOMERY_NCU_GEMM_ARM is a gate_gemm grouped-GEMM arm (gemm_q4k_<label>_t<T>) or a gate_nvfp4 Glimmer arm (nvfp4_glim_<unit>_<path>_m<m>), got '$GEMM_ARM'" >&2; exit 64 ;;
   esac
   GEMM_BIN=${BLOOMERY_NCU_GEMM_BIN:-$DEF_BIN}

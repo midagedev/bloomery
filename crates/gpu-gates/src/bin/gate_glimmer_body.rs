@@ -47,6 +47,8 @@
 //!   for bit, the last five and the logits within [`TAIL_BAND`].
 //! - `tapped_chunks`: a tapped prompt on units of 2,048 hands its sink at most [`PASS_ROWS`] rows a call, contiguous, the rows
 //!   of the units of 512 bit for bit.
+//! - `tapped_card`: the same prompt with its rows taken on the card by a second stream, on units of 512 and of 2,048: a call a
+//!   unit, contiguous, the host path's rows and argmax bit for bit.
 //! - `cut_to_context`: the served fused shape on a load of 512 positions starts, its pass within the reserve, and serves a
 //!   prompt and the steps after it bit for bit with the load of [`CTX`] positions.
 //! - `narrow_is_wide_<set>`: the steps walk (the attention projections of a one-row step on the gemv) against the steps walk with
@@ -64,14 +66,14 @@
 //!   description's tensor types) at every position, `pass_seat` and `rows` one per such layer at every tail step, the
 //!   wide-arm walks none.
 //! - `rows_quad_<set>`: the attention launches of the `rows` and `rows_served` walks' prompt passes of [`VERIFY_ROWS`] rows
-//!   (the pass's own scratch, `pass_take_arm_sites`): `rows` one quad a unit and quad layer and none on the wide arm or the
-//!   W4A16 arm; `rows_served` the W4A16 arm's five projections a unit of two rows or more and layer whose five are NVFP4
+//!   (the pass's own scratch, `pass_take_arm_sites`): `rows` one quad an eight rows and quad layer and none on the wide arm
+//!   or the W4A16 arm; `rows_served` the W4A16 arm's five projections a unit of two rows or more and layer whose five are NVFP4
 //!   (`Scratch::set_served`), the quad at a one-row unit, none on the wide arm; and the dense block's W4A16 arm
 //!   (`pass_take_ffn_w4a16`) a layer of every `rows_served` unit of two rows or more where every layer's three dense sites
 //!   are NVFP4 at whole 128-value widths, never in `rows`. The quad at a verify's columns is the gemv's bit for bit and
 //!   the W4A16 arms move the rows within the served bands, so a route that stops firing moves no clause but this count.
-//! - `rows_are_steps_<set>`: the prompt as passes of [`VERIFY_ROWS`] rows, a verify's width (each attention projection a
-//!   column of the gemv, as the step's), against the steps walk: every tap row bit for bit, the logits within [`WALK_BAND`].
+//! - `rows_are_steps_<set>`: the prompt as passes of [`VERIFY_ROWS`] rows, a verify's width (each attention projection
+//!   columns of the gemv, as the step's), against the steps walk: every tap row bit for bit, the logits within [`WALK_BAND`].
 //!   Every walk clause runs on the twin (`set_rows_exact` on, the dense block's sites the step's gemv).
 //! - `taps_<set>_rows_served`, `logits_<set>_rows_served`, `served_rows_are_steps_<set>` (and `gguf_served_rows_are_steps_<set>`):
 //!   the same passes as served (`set_rows_exact` off), the dense block on its wide arm where `rows_wide` takes it (the
@@ -123,6 +125,22 @@
 //!   [`MIXED_HOST`] layers the host runs, within [`MIXED_HOST_BAND`]: the attention's sites and the embedding.
 //!   `mixed_graph_is_eager`, `mixed_pass_is_steps_a`, `mixed_rows_are_steps_a`, `mixed_narrow_is_wide_a`, `mixed_arm_sites_a`
 //!   and `mixed_served_rows_are_steps_a` are the clauses of those names above on this file.
+//! - `gguf_served_sites_<set>`, `mixed_served_sites_a`: the attention projections and dense blocks that ran on BF16 rows
+//!   (`pass_take_arm_sites`, `pass_take_ffn_w4a16`): all five and the one a layer of every served unit of two rows or more,
+//!   whatever the layer's types, and none in the walks held to the steps.
+//! - `mixed_twin_*`: the variant on a load whose long units read their low-bit matrices as NVFP4 made on the card
+//!   (`BLOOMERY_PASS_WEIGHTS=fp4`), over set d's ids as one unit. `mixed_twin_block_is_dequant`: every layer's down rows of that
+//!   unit as `mixed_block_is_dequant` holds them, within [`TWIN_BAND`]. `mixed_twin_arms`: a fused launch a layer, and the q,
+//!   output gate and O of every layer on FP4 rows beside its Q8_0 k and v. `mixed_twin_joined_norm`: the unit's logits with its
+//!   joins fused bit for bit those of the split joins, one joined launch a sub-layer but the last. `mixed_twin_short_is_file`: a
+//!   prompt of fewer rows than a twin is made for, and the steps after it, bit for bit the load on the file's values.
+//!   `mixed_twin_apart`: the two words that round one side alone (`fp4-weights`, `fp4-rows`), each on a load of its own,
+//!   between `ROUNDED_LEAST` and [`TWIN_BAND`] on the split launches with no projection on FP4 rows; a word whose rounding never
+//!   ran (`WideActs::read_as_fp4` without its call) is under the first.
+//!   `mixed_twin_bytes`: the pass holds no more than its plan. On a build with no native FP4 product the word is refused by name
+//!   (`mixed_twin_refused`). Mutants: the down's planes never written (`gated_twin` without its second `write_held`: refused by
+//!   name, the load's first prompt stops); the up's site in the gate's slot (`over_twin` zipping `[0, 0, 0]`: the same); the
+//!   attention's O projection given the query's planes (`enqueue_out` without its write: the same).
 //! - `refusals`: an id past the vocabulary refused by name before any unit or step, an empty prompt, and the model steps after them.
 //! - `slots_together_<load>_<arm>`: the next rows of several resident sequences as one pass (`GpuModel::step_slots`,
 //!   `bloomery_gpu_glimmer::slots`), [`ROUNDS`] rounds of [`TOGETHER`]'s passes: two, four and eight slots, slot 0 first and not
@@ -218,6 +236,7 @@ mod gate_card;
 #[cfg(feature = "glimmer")]
 mod gate {
     use crate::gate_card;
+    use bloomery_gpu::GpuError;
     use bloomery_gpu::folder::{Folder, Model};
     use bloomery_gpu::gemm::BlockOrder;
     use bloomery_gpu::model::{SlotRange, SlotRows, StepMode};
@@ -227,10 +246,13 @@ mod gate {
         TapKind, VERIFY_ROWS, attach_host, attach_pass_shaped, attention_narrow_held,
         attention_take_arm_sites, draft_tap_width, pass_graphs, pass_take_arm_sites,
         pass_take_ffn_fused, pass_take_ffn_w4a16, pass_take_joins, prefill_inputs_shaped,
-        price_slots, prompt, prompt_steps, prompt_tapped, rows_wide, set_attention_fp4,
-        set_attention_narrow, set_attention_tiles, set_draft_taps, set_pass_dense, set_pass_join,
-        set_prompt_arms, set_rows_exact, set_slots_exact, set_taps, take_taps,
+        price_slots, prompt, prompt_on_card, prompt_steps, prompt_tapped, rows_wide,
+        set_attention_fp4, set_attention_narrow, set_attention_tiles, set_draft_taps,
+        set_pass_dense, set_pass_join, set_prompt_arms, set_rows_exact, set_slots_exact, set_taps,
+        take_taps,
     };
+    use bloomery_levers::PassWeights;
+    use cuda_core::DeviceBuffer;
     use gguf::Split;
     use gguf::quant::{GgmlType, dequant_row};
     use model::arch::glimmer::place::{PlanInputs, plan_inputs};
@@ -344,6 +366,15 @@ mod gate {
     /// activation to 8 bits, whatever the weight's type: [`GGUF_TAP_BAND`]'s noise over fewer sites, under its band.
     const MIXED_BAND: f64 = GGUF_TAP_BAND;
 
+    /// The distance of a dense block's rows from the f64 products of the same input rows where both weights and rows are rounded to
+    /// NVFP4. [derived, no reading yet] A simulation of a block of random low-bit matrices with E2M1 values under a UE4M3 scale a
+    /// sixteen on both sides gives 0.23 to 0.28; a block that reads another matrix is past 1.
+    const TWIN_BAND: f64 = 0.4;
+    /// What the worst block of an arm that rounds one side to four bits is past, and one on 8-bit rows over the file's
+    /// values is not: a q8_1 row's rounding is under 0.01 relative and a block's two products and gate carry it to under
+    /// 0.02, where four bits of either side alone are 0.06 to 0.1. [derived, no reading yet]
+    const ROUNDED_LEAST: f64 = 0.03;
+
     /// The distance of the variant's rows from a load whose first [`MIXED_HOST`] layers the host's kernels run. [derived, no
     /// reading yet] The card rounds an activation in blocks of 128 and the host's kernels of these types in blocks of 256
     /// (`Q8_K`): the two noises [`GGUF_TAP_BAND`] is over, its worst reading 3.360e-2; the band is 1.8 times that.
@@ -359,8 +390,9 @@ mod gate {
     /// (`rows_are_steps_<set>`); the band holds the served block's own defects, [measured, FAIL-first 2026-12-19] gate and
     /// up swapped in the wide arm read 2.337e1 (set b) to 4.124e1 (set d), 130 times the band at least, and every served
     /// clause red with the twin's green; the arm never taken leaves the rows the steps' bit for bit, which the clause
-    /// refuses. A load whose sites' GEMM is not the native FP4 product (the GGUF cut's Q4_K) takes the gemv at a
-    /// verify's rows, and its served rows are held to the steps bit for bit.
+    /// refuses. A load whose dense sites all have an entry that reads BF16 rows (the GGUF cut's Q4_K, the mixed variant's
+    /// types) runs it at a verify's rows and is held to this band; one that takes the gemv there is held to the steps bit for
+    /// bit.
     ///
     /// The whole-unit passes share the bands of the served rows. [measured 2026-12-22, `pass_served_q8`'s walk] against the
     /// steps 8.423e-2 (a), 8.348e-2 (b), 9.462e-2 (c), 1.270e-1 (d), 2.472e-2 (e); against the oracle at most 1.250e-1 at a tap
@@ -1296,6 +1328,8 @@ mod gate {
         // A sixth, the seat's passes of a verify's rows as served (`set_rows_exact` off), held to the steps.
         let mut walks = Vec::new();
         let mut arms = Vec::new();
+        // The W4A16 arm's attention projections and dense blocks of each walk's units.
+        let mut bf16 = Vec::new();
         let mut served_wide = false;
         for (walk, narrow, exact) in [
             (Walk::Steps, true, true),
@@ -1312,6 +1346,8 @@ mod gate {
                 served_wide = rows_wide(g, VERIFY_ROWS)? && ids.len() > 1;
             }
             attention_take_arm_sites(g)?;
+            pass_take_arm_sites(g)?;
+            pass_take_ffn_w4a16(g)?;
             let fed = feed(
                 g,
                 health,
@@ -1321,6 +1357,7 @@ mod gate {
                 (vocab, hidden),
             )?;
             arms.push(attention_take_arm_sites(g)?);
+            bf16.push((pass_take_arm_sites(g)?.w4a16, pass_take_ffn_w4a16(g)?));
             let Some((man, held)) = oracle.filter(|_| narrow && walk != Walk::Rows) else {
                 walks.push(fed);
                 continue;
@@ -1452,6 +1489,23 @@ mod gate {
             &format!("{route}_served_rows_are_steps_{name}"),
             (steps, &walks[5]),
             served_wide,
+        );
+        // Every dense site of both files has an entry that reads BF16 rows, so every layer of a served unit of two rows or
+        // more runs them; the rows stay within the served band whichever arm ran, so only this count sees one skipped.
+        let units = ids.len() / VERIFY_ROWS + usize::from(ids.len() % VERIFY_ROWS > 1);
+        let blocks = (units * layers.len()) as u64;
+        let (exact, served) = (&bf16[..5], bf16[5]);
+        check(
+            ok,
+            &format!("{route}_served_sites_{name}"),
+            &format!(
+                "{} projections and {} dense blocks on BF16 rows (want {} and {blocks}: {units} units of 2 to {VERIFY_ROWS} \
+                 rows), the exact walks {exact:?}",
+                served.0,
+                served.1,
+                5 * blocks
+            ),
+            blocks > 0 && served == (5 * blocks, blocks) && exact.iter().all(|&n| n == (0, 0)),
         );
         Ok(walks)
     }
@@ -1660,6 +1714,7 @@ mod gate {
             let shape = PassShape {
                 rows: PASS_ROWS_MAX,
                 dense,
+                ..PassShape::SPLIT
             };
             let (mut wide, inputs) = open(folder_path, shape)?;
             let (held, planned, unit) = wide
@@ -1871,6 +1926,8 @@ mod gate {
 
     /// `tapped_chunks`: a tapped prompt of set d's ids, the rows of the last 1,000 positions to the sink: on units of 2,048
     /// every call holds at most [`PASS_ROWS`] rows, the calls are contiguous, and the rows are those of the units of 512.
+    /// `tapped_card`: on either width the rows a second stream copies on the card ([`prompt_on_card`]) are the same, a call a
+    /// unit that holds any of them, and so is the argmax.
     fn tapped_chunks(
         ok: &mut bool,
         (narrow, wide): (&mut GlimmerModel, &mut GlimmerModel),
@@ -1879,26 +1936,74 @@ mod gate {
         const WINDOW: usize = 1000;
         const PROMPT: usize = 2200;
         let ids = d.get(..PROMPT).ok_or("set d is short")?;
-        let tapped = |m: &mut GlimmerModel| -> Result<Sunk, GateError> {
+        // The host path's calls, the card path's, and whether their argmaxes agree.
+        let tapped = |m: &mut GlimmerModel| -> Result<(Sunk, Sunk, bool), GateError> {
             served_fused(m)?;
             set_draft_taps(m, &[1, 2, 3])?;
             m.reset()?;
             let width = draft_tap_width(m);
             let (mut calls, mut rows) = (Vec::new(), Vec::new());
-            prompt_tapped(m, ids, WINDOW, &mut |first, got: &[f32]| {
+            let next = prompt_tapped(m, ids, WINDOW, &mut |first, got: &[f32]| {
                 calls.push((first, got.len() / width));
                 rows.extend_from_slice(got);
                 Ok(())
             })?;
+            m.reset()?;
+            let to = m.body_parts(NAME)?.0.context().new_stream()?;
+            // A buffer a unit, made before the call, and no wait inside it: a unit whose rows the walk writes over before
+            // the second stream has copied them shows here.
+            let mut laid = (0..=WINDOW.div_ceil(PASS_ROWS))
+                .map(|_| DeviceBuffer::<u32>::zeroed(&to, WINDOW * width))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut card_calls = Vec::new();
+            let card_next = prompt_on_card(m, ids, WINDOW, &mut |first, taps| {
+                let (n, _) = taps.shape();
+                let unit = laid.get_mut(card_calls.len()).ok_or_else(|| {
+                    GpuError::shape(NAME, format!("the unit at position {first} is one more than the {WINDOW} tapped rows span"))
+                })?;
+                taps.lay(&to, unit)?;
+                card_calls.push((first, n));
+                Ok(())
+            })?;
+            let mut card_rows = Vec::new();
+            for (unit, &(_, n)) in laid.iter().zip(&card_calls) {
+                let got = unit.to_host_vec(&to)?;
+                card_rows.extend(got[..n * width].iter().map(|&v| f32::from_bits(v)));
+            }
             set_draft_taps(m, &[])?;
             exact_again(m)?;
-            Ok((calls, rows))
+            Ok((
+                (calls, rows),
+                (card_calls, card_rows),
+                card_next == Some(next),
+            ))
         };
-        let (_, want) = tapped(narrow)?;
-        let (calls, got) = tapped(wide)?;
-        let contiguous = calls.iter().try_fold(PROMPT - WINDOW, |at, &(first, n)| {
-            (first as usize == at).then(|| at + n)
-        }) == Some(PROMPT);
+        let contiguous = |calls: &[(u32, usize)]| {
+            calls.iter().try_fold(PROMPT - WINDOW, |at, &(first, n)| {
+                (first as usize == at).then(|| at + n)
+            }) == Some(PROMPT)
+        };
+        let ((_, want), narrow_card, narrow_ids) = tapped(narrow)?;
+        let ((calls, got), wide_card, wide_ids) = tapped(wide)?;
+        for (unit, (calls, rows), ids_same) in [
+            (PASS_ROWS, &narrow_card, narrow_ids),
+            (PASS_ROWS_MAX, &wide_card, wide_ids),
+        ] {
+            // The units holding a position of the window: from the first tapped one's on.
+            let units = PROMPT.div_ceil(unit) - (PROMPT - WINDOW) / unit;
+            let (whole, same) = (contiguous(calls), same_bits(&want, rows));
+            check(
+                ok,
+                "tapped_card",
+                &format!(
+                    "{PROMPT} ids on units of {unit}, the last {WINDOW} tapped on the card: {} sink calls of {units}, contiguous \
+                     {whole}, the host path's rows bit for bit {same}, its argmax {ids_same}",
+                    calls.len()
+                ),
+                calls.len() == units && whole && same && ids_same,
+            );
+        }
+        let contiguous = contiguous(&calls);
         let widest = calls.iter().map(|&(_, n)| n).max().unwrap_or(0);
         check(
             ok,
@@ -1926,6 +2031,7 @@ mod gate {
         let shape = PassShape {
             rows: PASS_ROWS_MAX,
             dense: DenseArm::Fused(BlockOrder::Rows),
+            ..PassShape::SPLIT
         };
         let mut cut = match open_at(folder_path, shape, CUT) {
             Ok((cut, _)) => cut,
@@ -2583,6 +2689,217 @@ mod gate {
         Ok(out)
     }
 
+    /// The dense block's rows of the layers `layers` in each walk of `feds` at the positions `at`, against the f64 products of the
+    /// file's matrices with the block's own input rows: the worst distance and where, and the rows compared.
+    fn blocks_distance(
+        split: &Split,
+        layers: &[usize],
+        feds: &[(&str, &Fed)],
+        at: &[usize],
+    ) -> Result<((f64, String), usize), GateError> {
+        let (mut worst, mut rows) = ((0.0f64, String::new()), 0usize);
+        for &l in layers {
+            let (mut xs, mut ours, mut named) = (Vec::new(), Vec::new(), Vec::new());
+            for (word, fed) in feds {
+                for pos in at {
+                    let row = |kind| {
+                        let name = tap_name(kind, l);
+                        let row = fed.taps.get(&name).and_then(|r| r.get(pos));
+                        row.ok_or_else(|| format!("{word}: no {name} at position {pos}"))
+                    };
+                    xs.push(
+                        row(TapKind::FfnNorm)?
+                            .iter()
+                            .map(|&v| f64::from(v))
+                            .collect(),
+                    );
+                    ours.push(row(TapKind::FfnOut)?);
+                    named.push(format!("{word} layer {l} position {pos}"));
+                }
+            }
+            let gate = host_product(split, &format!("blk.{l}.ffn_gate.weight"), &xs)?;
+            let up = host_product(split, &format!("blk.{l}.ffn_up.weight"), &xs)?;
+            let h: Vec<Vec<f64>> = gate
+                .iter()
+                .zip(&up)
+                .map(|(g, u)| {
+                    let silu = |g: f64| g / (1.0 + (-g).exp());
+                    g.iter().zip(u).map(|(&g, &u)| silu(g) * u).collect()
+                })
+                .collect();
+            let down = host_product(split, &format!("blk.{l}.ffn_down.weight"), &h)?;
+            for ((want, ours), name) in down.iter().zip(&ours).zip(named) {
+                let want: Vec<f32> = want.iter().map(|&v| v as f32).collect();
+                let d = rel(ours, &want);
+                println!("  mixed block {name}: row distance {d:.3e}");
+                rows += 1;
+                if d >= worst.0 {
+                    worst = (d, name);
+                }
+            }
+        }
+        Ok((worst, rows))
+    }
+
+    /// `mixed_twin_*` (module doc) on a second load of the variant beside `g`, the one on the file's values.
+    fn mixed_twin(
+        health: &mut Health,
+        ok: &mut bool,
+        (path, split): (&Path, &Split),
+        g: &mut GlimmerModel,
+        (vocab, hidden): (usize, usize),
+    ) -> Result<(), GateError> {
+        /// The prompt of one unit, a multiple of no block or tile, and one under a twin's least rows; steps after each.
+        const LONG: usize = 1_333;
+        const SHORT: usize = 100;
+        const STEPS: usize = 3;
+        let file = || Split::open(path).map_err(|e| format!("open {}: {e}", path.display()));
+        let header = file()?;
+        let served =
+            PassShape::served_over(&plan_inputs(&header)?, Some(PassWeights::Fp4), None, None);
+        if !bloomery_gpu::NATIVE_FP4 {
+            let said = served.err().map(|e| e.to_string()).unwrap_or_default();
+            check(
+                ok,
+                "mixed_twin_refused",
+                &format!("a build without the native FP4 product: {said:?}"),
+                said.contains("BLOOMERY_PASS_WEIGHTS=fp4")
+                    && said.contains("no native FP4 product"),
+            );
+            return Ok(());
+        }
+        let shape = PassShape {
+            rows: PASS_ROWS_MAX,
+            ..served?
+        };
+        let (mut m, inputs) = load(plan_of(&header, shape)?, header, (shape, CTX))?;
+        let layers: Vec<usize> = (0..inputs.model.layers).collect();
+        let (held, planned) =
+            (m.body(NAME)?.pass()).map_or((0, 0), |p| (p.bytes() as u64, p.planned()));
+        check(
+            ok,
+            "mixed_twin_bytes",
+            &format!("the pass holds {held} bytes, planned {planned}"),
+            held > 0 && held <= planned,
+        );
+        let ids = ids_of(nvfp4::SEQS[3].ids);
+        let case = |name, prompt: usize| ServedCase {
+            name,
+            ids: &ids[..prompt + STEPS],
+            prompt,
+            from: 0,
+        };
+        let arm = (true, shape.dense);
+        let long = case("d", LONG);
+        pass_take_arm_sites(&mut m)?;
+        let fed = feed_served(&mut m, health, &long, arm, (vocab, hidden))?;
+        let (fused, sites) = (pass_take_ffn_fused(&mut m)?, pass_take_arm_sites(&mut m)?);
+        let n = layers.len() as u64;
+        check(
+            ok,
+            "mixed_twin_arms",
+            &format!("a unit of {LONG} rows: fused launches {fused}/{n}, {sites:?}"),
+            fused == n && sites.wide == 5 * n && sites.fp4 == 3 * n && sites.gemv == 0,
+        );
+        let at = [0, LONG / 2, LONG - 1];
+        let (worst, rows) = blocks_distance(split, &layers, &[("twin", &fed)], &at)?;
+        check(
+            ok,
+            "mixed_twin_block_is_dequant",
+            &format!(
+                "{rows} rows against dequant_row's products, worst {:.3e} at {} (band {TWIN_BAND:.1e})",
+                worst.0, worst.1
+            ),
+            rows == at.len() * layers.len() && worst.0 < TWIN_BAND,
+        );
+        let join = |m: &mut GlimmerModel, on| -> Result<_, GateError> {
+            set_pass_join(m, on)?;
+            pass_take_joins(m)?;
+            let rows = served_logits(m, &long, vocab)?;
+            Ok((rows, pass_take_joins(m)?))
+        };
+        let ((apart, none), (joined, runs)) = (join(&mut m, false)?, join(&mut m, true)?);
+        let same = (apart.iter().zip(&joined))
+            .filter(|(a, b)| same_bits(a, b))
+            .count();
+        check(
+            ok,
+            "mixed_twin_joined_norm",
+            &format!(
+                "{same}/{} logits rows bit for bit with the split joins, joined launches {runs}/{}, {none} split",
+                apart.len(),
+                2 * n - 1
+            ),
+            same == apart.len() && same == joined.len() && runs == 2 * n - 1 && none == 0,
+        );
+        let short = case("d", SHORT);
+        let walk = |m: &mut GlimmerModel, health: &mut Health, fp4, dense| {
+            m.set_mode(StepMode::Eager);
+            set_attention_narrow(m, true)?;
+            set_rows_exact(m, false)?;
+            set_attention_fp4(m, fp4)?;
+            set_attention_tiles(m, true)?;
+            set_pass_dense(m, dense)?;
+            feed(
+                m,
+                health,
+                short.ids,
+                (short.prompt, short.from, &layers),
+                Walk::Pass,
+                (vocab, hidden),
+            )
+        };
+        let on_file = walk(g, health, false, DenseArm::Split)?;
+        let on_twin = walk(&mut m, health, true, shape.dense)?;
+        let fused = pass_take_ffn_fused(&mut m)?;
+        let (worst, same, total) = walk_distance(&on_file, &on_twin);
+        check(
+            ok,
+            "mixed_twin_short_is_file",
+            &format!(
+                "a unit of {SHORT} rows and {STEPS} steps: {same}/{total} tap rows bit for bit, worst {worst:.3e} with the \
+                 logits, fused launches {fused}"
+            ),
+            total > 0 && same == total && worst == 0.0 && fused == 0,
+        );
+        set_prompt_arms(g, Some(false), Some(false), Some(false))?;
+        set_rows_exact(g, true)?;
+        let clean = m.poisoned().is_none() && m.body_parts(NAME)?.0.fault()?.is_none();
+        check(ok, "mixed_twin_clean", &format!("clean {clean}"), clean);
+        drop(m);
+        for word in [PassWeights::Fp4Weights, PassWeights::Fp4Rows] {
+            let header = file()?;
+            let shape =
+                PassShape::served_over(&plan_inputs(&header)?, Some(word), Some(LONG), None)?;
+            let (mut m, _) = load(plan_of(&header, shape)?, header, (shape, CTX))?;
+            let (held, planned) =
+                (m.body(NAME)?.pass()).map_or((0, 0), |p| (p.bytes() as u64, p.planned()));
+            pass_take_arm_sites(&mut m)?;
+            let fed = feed_served(&mut m, health, &long, (false, shape.dense), (vocab, hidden))?;
+            let (fused, sites) = (pass_take_ffn_fused(&mut m)?, pass_take_arm_sites(&mut m)?);
+            let (worst, rows) = blocks_distance(split, &layers, &[(word.as_str(), &fed)], &at)?;
+            check(
+                ok,
+                "mixed_twin_apart",
+                &format!(
+                    "{}: {rows} rows against dequant_row's products, worst {:.3e} at {} (above {ROUNDED_LEAST:.1e}, band \
+                     {TWIN_BAND:.1e}), fused launches {fused}, {sites:?}, {held} bytes of {planned} planned",
+                    word.as_str(),
+                    worst.0,
+                    worst.1
+                ),
+                rows == at.len() * layers.len()
+                    && worst.0 > ROUNDED_LEAST
+                    && worst.0 < TWIN_BAND
+                    && fused == 0
+                    && sites.wide == 5 * n
+                    && sites.fp4 == 0
+                    && held <= planned,
+            );
+        }
+        Ok(())
+    }
+
     /// The mixed variant's clauses (module doc, `mixed_*`).
     fn mixed_clauses(health: &mut Health, ok: &mut bool, path: &Path) -> Result<(), GateError> {
         let open = || Split::open(path).map_err(|e| format!("open {}: {e}", path.display()));
@@ -2645,47 +2962,8 @@ mod gate {
         // The dense block of every layer from its own input rows: the first, a middle and the last position of the steps (the
         // one-expert gemvs) and of the wide pass (the grouped GEMM).
         let at = [0, ids.len() / 2, ids.len() - 1];
-        let (mut worst, mut rows) = ((0.0f64, String::new()), 0usize);
-        for &l in &layers {
-            let (mut xs, mut ours, mut named) = (Vec::new(), Vec::new(), Vec::new());
-            for (word, fed) in [("steps", &walks[0]), ("pass_wide", &walks[3])] {
-                for pos in at {
-                    let row = |kind| {
-                        let name = tap_name(kind, l);
-                        let row = fed.taps.get(&name).and_then(|r| r.get(&pos));
-                        row.ok_or_else(|| format!("{word}: no {name} at position {pos}"))
-                    };
-                    xs.push(
-                        row(TapKind::FfnNorm)?
-                            .iter()
-                            .map(|&v| f64::from(v))
-                            .collect(),
-                    );
-                    ours.push(row(TapKind::FfnOut)?);
-                    named.push(format!("{word} layer {l} position {pos}"));
-                }
-            }
-            let gate = host_product(&split, &format!("blk.{l}.ffn_gate.weight"), &xs)?;
-            let up = host_product(&split, &format!("blk.{l}.ffn_up.weight"), &xs)?;
-            let h: Vec<Vec<f64>> = gate
-                .iter()
-                .zip(&up)
-                .map(|(g, u)| {
-                    let silu = |g: f64| g / (1.0 + (-g).exp());
-                    g.iter().zip(u).map(|(&g, &u)| silu(g) * u).collect()
-                })
-                .collect();
-            let down = host_product(&split, &format!("blk.{l}.ffn_down.weight"), &h)?;
-            for ((want, ours), name) in down.iter().zip(&ours).zip(named) {
-                let want: Vec<f32> = want.iter().map(|&v| v as f32).collect();
-                let d = rel(ours, &want);
-                println!("  mixed block {name}: row distance {d:.3e}");
-                rows += 1;
-                if d >= worst.0 {
-                    worst = (d, name);
-                }
-            }
-        }
+        let feds = [("steps", &walks[0]), ("pass_wide", &walks[3])];
+        let (worst, rows) = blocks_distance(&split, &layers, &feds, &at)?;
         check(
             ok,
             "mixed_block_is_dequant",
@@ -2695,6 +2973,7 @@ mod gate {
             ),
             rows == 2 * at.len() * layers.len() && worst.0 < MIXED_BAND,
         );
+        mixed_twin(health, ok, (path, &split), &mut g, (vocab, hidden))?;
         graph_is_eager(
             &mut g,
             (ok, health),
@@ -2785,7 +3064,7 @@ mod gate {
                 m.body(NAME)?.full_kv()
             );
             let dims = (vocab, inputs.model.layers);
-            // The five projections of a pass of 2 to 8 served rows run the W4A16 arm on both loads: the folder's NVFP4 sites and
+            // The five projections of a pass of several served rows run the W4A16 arm on both loads: the folder's NVFP4 sites and
             // the file's Q4_K ones.
             let w4a16 = 5 * inputs.model.layers as u64;
             set_slots_exact(&mut m, true)?;
@@ -2896,6 +3175,7 @@ mod gate {
                         PassShape {
                             rows: PASS_ROWS_MAX,
                             dense: DenseArm::Fused(BlockOrder::Rows),
+                            ..PassShape::SPLIT
                         }
                     } else {
                         PassShape::SPLIT
@@ -3133,15 +3413,16 @@ mod gate {
                     && off.quad == 0
                     && twin.quad == 0,
             );
-            // The quad launch at a verify's columns is the gemv's bit for bit, so no distance sees it skipped: the `rows`
-            // walk's prompt passes of a verify's rows (on the pass's scratch) are counted instead, one quad launch a unit and
-            // quad layer, none on the wide arm. The `rows_served` walk's units of two rows or more take the served W4A16 arm
-            // at each layer whose five projections are NVFP4 (`Scratch::set_served`: five projections a layer, the quad
+            // The quad launch at the gemv's columns is the gemv's bit for bit, so no distance sees it skipped: the `rows`
+            // walk's prompt passes of a verify's rows (on the pass's scratch) are counted instead, one quad launch for each
+            // eight of a unit's rows and quad layer, none on the wide arm. The `rows_served` walk's units of two rows or more
+            // take the served W4A16 arm at each layer whose five projections are NVFP4 (`Scratch::set_served`: five projections a layer, the quad
             // none), a one-row unit the quad; the arm moves the rows within the served bands, so only this count sees it
             // skipped. The same walk's units of two rows or more run the dense block's W4A16 arm at every layer where every
             // layer's three dense sites are NVFP4 at whole 128-value widths (`pass_take_ffn_w4a16`), the `rows` walk never.
             let units = seq.prompt.div_ceil(VERIFY_ROWS);
-            let units_quad = (units * quad_layers) as u64;
+            let units_quad =
+                (seq.prompt.div_ceil(bloomery_gpu::site::BY_NAME_COLS) * quad_layers) as u64;
             let one_row = usize::from(seq.prompt % VERIFY_ROWS == 1);
             let served_quad = (one_row * quad_layers) as u64;
             let served_w4a16 = (5 * (units - one_row) * w4a16_layers) as u64;

@@ -346,6 +346,7 @@ mod gate {
                 ubatch: U_GATE,
                 kv: KvQ8::F16,
                 media: false,
+                weights: bloomery_levers::PassWeights::File,
             },
         ) {
             Ok(_) => "opened".to_string(),

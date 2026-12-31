@@ -36,6 +36,7 @@ mod attention_h128_ring;
 pub mod attn_res;
 pub mod attn_res_step;
 pub mod autotune;
+mod behind;
 pub mod best;
 pub mod cand;
 pub mod capsync;
@@ -67,6 +68,7 @@ mod flash_gqa_h128_prefill;
 pub mod flash_gqa_h128_swa;
 pub mod flash_gqa_prefill;
 pub mod flash_gqa_prefill_512;
+pub mod flash_gqa_rows;
 pub mod folder;
 pub mod fused;
 pub mod gate_up_pair;
@@ -75,7 +77,6 @@ pub mod gelu;
 pub mod gemm;
 pub(crate) mod graph;
 pub mod hc;
-pub mod hc_f32;
 pub mod hc_f32_pieces;
 pub mod hc_gated;
 pub mod hc_ident;
@@ -83,6 +84,7 @@ pub mod hc_narrow;
 pub mod hc_turn;
 pub mod hca;
 pub mod head;
+pub mod head_rows;
 pub mod head_up;
 pub mod heads_gemm;
 pub mod host;
@@ -94,6 +96,8 @@ pub mod indexer_fp8;
 pub mod iq;
 pub mod iq_quant;
 pub mod iq_sel;
+pub mod joined;
+pub mod joined_gemv;
 pub mod kpool;
 pub mod kquant;
 pub mod kv_format;
@@ -139,6 +143,7 @@ pub mod qk_clip;
 pub mod qk_rms;
 pub mod qsa;
 pub mod quant_sel;
+pub mod raw_a16;
 pub mod raw_cols;
 pub(crate) mod raw_down_join;
 pub(crate) mod raw_gate_up_q8;
@@ -159,6 +164,7 @@ pub mod route_core;
 pub mod route_dial;
 pub mod route_norm;
 pub mod route_softmax;
+pub mod route_steer;
 pub mod routed_block;
 pub mod router;
 pub mod rows;
@@ -215,9 +221,9 @@ pub type NemotronHModel = GpuModel<arch::nemotron_h::Body>;
 /// The nemotron_h_moe engine: the whole model on one card.
 pub type NemotronHMoeModel = GpuModel<arch::nemotron_h_moe::Body>;
 pub use tensor::{
-    DeviceTensor, HostFill, PartedBuffer, PinnedStage, Pitched, Q8Act, TensorWindow, Window,
-    WindowMut, copy_row, dtod_2d, fill_u32_async, host_filled, host_filled_beside, to_host, window,
-    write_u32_async,
+    DeviceTensor, HostFill, LentUploads, PartedBuffer, PinnedStage, Pitched, Q8Act, TensorWindow,
+    Window, WindowMut, copy_row, dtod_2d, fill_u32_async, host_filled, host_filled_beside, to_host,
+    upload_2d, window, write_u32_async,
 };
 
 /// Host-side failure: context creation, module loading, device allocation,
@@ -3661,9 +3667,24 @@ impl Gpu {
     /// driver's lock held, and the call's next driver call before the stores
     /// would never return ([`capsync`]'s doc). The first hold of a call waits
     /// for the cleanups the thread already started, never for this card's
-    /// streams; a hold already up costs nothing.
+    /// streams; a hold already up and reached costs a lock.
     pub(crate) fn hold_frees_for_call(&self) -> Result<(), GpuError> {
-        watchdog::hold_frees_for_call(|| capsync::hold_frees(&self.quiet))
+        self.ask_frees_for_call()?;
+        capsync::frees_reached()
+    }
+
+    /// Ask for the hold the call's pass launches take
+    /// (`Gpu::hold_frees_for_call`) without waiting for the retirement
+    /// thread: a call that has work on the card before its pass (a drafted
+    /// window) asks here, and that thread wakes under the work instead of
+    /// before the launch. Nothing when the call's hold is up; refused by
+    /// name outside a guarded call.
+    ///
+    /// # Errors
+    ///
+    /// The driver's, recording the gate's event.
+    pub fn ask_frees_for_call(&self) -> Result<(), GpuError> {
+        watchdog::hold_frees_for_call(|| capsync::ask_frees(&self.quiet))
     }
 
     /// The driver's minimum allocation granularity for device memory on this

@@ -35,7 +35,7 @@ use bloomery_gpu::model::{ChainBody, Rollback, Rows, Slots};
 use bloomery_gpu_gates::GateError;
 use bloomery_gpu_gates::bind::{SlotsFrom, nvidia_smi_index};
 use model::placement::workstation::DeviceId;
-use runtime::width::{Choosing, Chosen, Mode as WidthMode};
+use runtime::width::{Choosing, Chosen, Mode as WidthMode, Rule, Wall};
 use runtime::{
     Advance, Argmax, Committed, Draft as RtDraft, Drawn, Pick, Speculative, Widths, Window,
 };
@@ -184,7 +184,8 @@ where
 /// A draft's window behind the width chooser, as the owner drives it. One
 /// impl, over every [`Spark`] draft and its pass width.
 trait Driven<B: ChainBody + 'static> {
-    /// The width chooser's record for the last request, then the prompt call.
+    /// The width chooser's record for the last request, then the prompt call, in the chooser's turn for one
+    /// ([`Choosing::prompt_by`]).
     fn prompt_call(&mut self, s: &mut Session<B>, ids: &[u32]) -> Result<u32, SessionError>;
     fn stepped(&mut self, s: &mut Session<B>, last: u32, next: u32) -> Result<(), SessionError>;
     fn pass(
@@ -224,7 +225,7 @@ where
 {
     fn prompt_call(&mut self, s: &mut Session<B>, ids: &[u32]) -> Result<u32, SessionError> {
         super::drafted::print_widths(self);
-        self.draft_mut().draft_mut().feed_call(s, ids)
+        self.draft_mut().prompt_by(|d| d.feed_call(s, ids))
     }
 
     fn stepped(&mut self, s: &mut Session<B>, last: u32, next: u32) -> Result<(), SessionError> {
@@ -315,6 +316,10 @@ impl<B: ChainBody + 'static> ServedSpark<B> {
     /// `draft` on `s`, behind the width chooser of `mode`, its verify pass of
     /// every width up to `M` = the draft's width + 1 captured now (`log` told
     /// of each); `file` is the draft's file for `/props`.
+    #[allow(
+        dead_code,
+        reason = "a seat that opens its draft through `ServedDraft` reads it nowhere, and a binary may hold only such seats"
+    )]
     pub fn open<D, const M: usize>(
         s: &mut Session<B>,
         draft: D,
@@ -327,7 +332,23 @@ impl<B: ChainBody + 'static> ServedSpark<B> {
         D: Spark<B>,
         Window<M>: Widths,
     {
-        let spec = s.with_draft::<Choosing<D>, M>(behind::<B, D>(draft, mode)?, log)?;
+        Self::open_by::<D, M>(s, draft, (mode, Rule::DEFAULT), log, file)
+    }
+
+    /// [`ServedSpark::open`] with the chooser run by `rule`.
+    pub fn open_by<D, const M: usize>(
+        s: &mut Session<B>,
+        draft: D,
+        (mode, rule): (WidthMode, Rule),
+        log: &mut impl RowsLog,
+        file: Option<PathBuf>,
+    ) -> Result<Self, SessionError>
+    where
+        B: Prompt + Keep + Rows + Rollback,
+        D: Spark<B>,
+        Window<M>: Widths,
+    {
+        let spec = s.with_draft::<Choosing<D>, M>(behind::<B, D, M>(draft, mode, rule)?, log)?;
         Ok(ServedSpark {
             window: Box::new(spec),
             file,
@@ -553,8 +574,24 @@ where
         D: Spark<B>,
         Window<M>: Widths,
     {
+        Self::dspark_by::<D, M>(s, draft, (mode, Rule::DEFAULT), log, file)
+    }
+
+    /// [`ServedDraft::dspark`] with the chooser run by `rule`.
+    pub fn dspark_by<D, const M: usize>(
+        s: &mut Session<B>,
+        draft: D,
+        by: (WidthMode, Rule),
+        log: &mut impl RowsLog,
+        file: Option<PathBuf>,
+    ) -> Result<Self, SessionError>
+    where
+        B: Prompt + Keep + Rows + Rollback,
+        D: Spark<B>,
+        Window<M>: Widths,
+    {
         Ok(ServedDraft {
-            dspark: Some(ServedSpark::open::<D, M>(s, draft, mode, log, file)?),
+            dspark: Some(ServedSpark::open_by::<D, M>(s, draft, by, log, file)?),
             history_drafts: None,
         })
     }
@@ -835,14 +872,19 @@ where
     }
 }
 
-/// `d` behind the width chooser of `mode` ([`runtime::width`]): a seat's
+/// `d` behind the width chooser of `mode` by `rule` ([`runtime::width`]): a seat's
 /// drafts are the chooser's, whatever their own width.
-pub fn behind<B, D>(d: D, mode: WidthMode) -> Result<Choosing<D>, SessionError>
+pub fn behind<B, D, const M: usize>(
+    d: D,
+    mode: WidthMode,
+    rule: Rule,
+) -> Result<Choosing<D>, SessionError>
 where
     B: Prompt + Keep + Rows + Rollback,
     D: RtDraft<Session<B>>,
+    Window<M>: Widths,
 {
-    Ok(<D as Chosen<Session<B>>>::choosing(d, mode)?)
+    Ok(<D as Chosen<Session<B>>>::choosing_by(d, mode, rule, Wall::new())?.on_window::<M>()?)
 }
 
 /// The slot count the DSpark draft decides, when it does: its window is one

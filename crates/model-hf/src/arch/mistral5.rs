@@ -51,7 +51,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use gguf::{GgmlType, StackLayout, Value};
-use hf::modelopt::{Plain, Use};
+use hf::modelopt::{Normal, Plain, Use};
 use hf::quant_config::{Config, ModuleClass};
 use hf::schema::{Fields, Rule::*, Type};
 use model::arch::mistral5::ARCH as ARCHITECTURE;
@@ -60,6 +60,7 @@ use model::arch::mistral5::moe::BiasSpace;
 use model::arch::mistral5::names;
 use model::arch::mistral5::roles;
 use model::arch::mistral5::spec::{Ffn, Layout, Owner};
+use model::arch::mistral5::wide;
 use safetensors::{Folder, expert_stack};
 use serde_json::{Value as Json, json};
 
@@ -259,8 +260,10 @@ enum How {
     /// A matrix kept BF16 whatever the rewrite: a router, an indexer's key or weights projection,
     /// which the rewrite's rounding would move.
     Bf16,
-    /// A vector, a norm, a convolution or a logit: F32.
+    /// A vector, a norm or a convolution: F32.
     F32,
+    /// An F32 vector the header holds as the values the model computes with ([`Step`]).
+    Logit(Factor),
     /// A BF16 matrix with an F32 `qscale_weight`, written MXFP8 ([`Use::Mxfp8Scaled`]), or fitted
     /// from its master values under [`Words::Six`]; in a folder whose params have no `quantization`
     /// section it has no scale and is a [`How::Fit`].
@@ -286,9 +289,68 @@ impl How {
             (How::Matrix | How::Head, _) => Use::Matrix(Plain::Q8_0),
             (How::Bf16, _) | (How::Fit, Words::Stored) => Use::Matrix(Plain::Bf16),
             (How::Fit, Words::Eight) => Use::Matrix(Plain::Mxfp8),
-            (How::F32, _) => Use::Matrix(Plain::F32),
+            (How::F32 | How::Logit(_), _) => Use::Matrix(Plain::F32),
             (How::Scaled, _) => Use::Mxfp8Scaled,
         }
+    }
+}
+
+/// What a trained logit of the checkpoint is in the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Factor {
+    /// A stream's part of a read.
+    Read,
+    /// What a stream takes of an update.
+    Write,
+    /// What a stream keeps of itself.
+    Keep,
+    /// A head's log decay a unit of its gate, `-exp(A_log)`.
+    Rate,
+}
+
+/// A vector's values from the checkpoint's logits, each one f32 operation chain
+/// (`model::arch::mistral5::wide`'s factors): the header holds what the model computes with, which
+/// is what a GGUF of another converter holds too, and the logits cannot be had back from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Step {
+    /// [`wide::read_factor`].
+    Read,
+    /// [`wide::write_factor`].
+    Write,
+    /// [`wide::keep_factor`] at the params' `max_forget`.
+    Keep { max_forget: f32 },
+    /// `-exp(x)`.
+    Rate,
+}
+
+impl Step {
+    /// `t`, the F32 source of the tensor `name`, as the factors: refused where it is not F32 or a
+    /// value is not finite, and `t` is then as it was.
+    fn apply(self, name: &str, t: &mut Normal) -> Result<(), String> {
+        let (values, rest) = t.bytes.as_chunks::<4>();
+        if t.type_id != GgmlType::F32.as_u32() || !rest.is_empty() {
+            return Err(format!(
+                "{name}: {self:?} reads F32 values, not type {} of {} bytes",
+                t.type_id,
+                t.bytes.len()
+            ));
+        }
+        let mut out = Vec::with_capacity(t.bytes.len());
+        for (i, b) in values.iter().enumerate() {
+            let x = f32::from_le_bytes(*b);
+            let y = match self {
+                Step::Read => wide::read_factor(x),
+                Step::Write => wide::write_factor(x),
+                Step::Keep { max_forget } => wide::keep_factor(x, max_forget),
+                Step::Rate => -x.exp(),
+            };
+            if !(x.is_finite() && y.is_finite()) {
+                return Err(format!("{name}: {self:?} of {x} at {i} is {y}"));
+            }
+            out.extend_from_slice(&y.to_le_bytes());
+        }
+        t.bytes = out;
+        Ok(())
     }
 }
 
@@ -303,17 +365,17 @@ const MIXER_CONN: &[Row] = &[
     (
         "attention_connection.reader.read_logit",
         names::ATTN_CONN_READ,
-        How::F32,
+        How::Logit(Factor::Read),
     ),
     (
         "attention_connection.writer.write_logit",
         names::ATTN_CONN_WRITE,
-        How::F32,
+        How::Logit(Factor::Write),
     ),
     (
         "attention_connection.writer.discount.retention_logit",
         names::ATTN_CONN_KEEP,
-        How::F32,
+        How::Logit(Factor::Keep),
     ),
 ];
 const GDP_ROWS: &[Row] = &[
@@ -327,7 +389,11 @@ const GDP_ROWS: &[Row] = &[
     ("attention.q_conv1d.weight", names::GDP_Q_CONV, How::F32),
     ("attention.k_conv1d.weight", names::GDP_K_CONV, How::F32),
     ("attention.v_conv1d.weight", names::GDP_V_CONV, How::F32),
-    ("attention.decay.A_log", names::GDP_A_LOG, How::F32),
+    (
+        "attention.decay.A_log",
+        names::GDP_RATE,
+        How::Logit(Factor::Rate),
+    ),
     ("attention.decay.dt_bias", names::GDP_DT_BIAS, How::F32),
     ("attention.o_norm.weight", names::GDP_OUT_NORM, How::F32),
 ];
@@ -373,17 +439,17 @@ const FFN_CONN: &[Row] = &[
     (
         "ffn_connection.reader.read_logit",
         names::FFN_CONN_READ,
-        How::F32,
+        How::Logit(Factor::Read),
     ),
     (
         "ffn_connection.writer.write_logit",
         names::FFN_CONN_WRITE,
-        How::F32,
+        How::Logit(Factor::Write),
     ),
     (
         "ffn_connection.writer.discount.retention_logit",
         names::FFN_CONN_KEEP,
-        How::F32,
+        How::Logit(Factor::Keep),
     ),
 ];
 const DENSE_ROWS: &[Row] = &[
@@ -422,7 +488,7 @@ const MOE_ROWS: &[Row] = &[
     (
         "shortcut_moe_reader.read_logit",
         names::SHORTCUT_CONN_READ,
-        How::F32,
+        How::Logit(Factor::Read),
     ),
 ];
 
@@ -477,6 +543,8 @@ pub struct Checkpoint {
     /// The header's model keys by suffix, under the architecture's name.
     keys: Vec<(String, Value)>,
     words: Words,
+    /// `residual.wide_residual.retention.max_forget`: what a stream loses at most in a write.
+    max_forget: f32,
     /// The params have a `quantization` section: the FP8-trained matrices ([`How::Scaled`]) carry
     /// their scales.
     scaled: bool,
@@ -547,9 +615,9 @@ fn dsa(s: &Section<'_, Error>, layout: Option<&Layout>) -> Result<(Indexer, bool
 }
 
 impl FolderMap for Checkpoint {
-    /// A tensor needs no move: the stored layout is the program's, the pack's nibbles aside,
-    /// which the MXFP4 reader moves.
-    type Step = std::convert::Infallible;
+    /// The logits' factors. Every other tensor's stored layout is the program's, the pack's
+    /// nibbles aside, which the MXFP4 reader moves.
+    type Step = Step;
 
     const MODEL_TYPES: &'static [&'static str] = &[MODEL_TYPE];
 
@@ -654,11 +722,11 @@ impl FolderMap for Checkpoint {
         retention.check(&[RETENTION])?;
         let wide = Wide {
             streams: count(&wide_s, "num_residuals")?,
-            max_forget: retention.number("max_forget")?,
             fp32: params.get("residual_in_fp32").is_some() && flag(&root, "residual_in_fp32")?,
         };
-        if wide.max_forget >= 1.0 {
-            return Err(retention.bad("max_forget", "must be below 1"));
+        let max_forget: f32 = retention.number("max_forget")?;
+        if !(max_forget > 0.0 && max_forget < 1.0) {
+            return Err(retention.bad("max_forget", "must be above 0 and below 1"));
         }
 
         let scaled = match params.get("quantization") {
@@ -733,6 +801,7 @@ impl FolderMap for Checkpoint {
             vocab,
             keys,
             words: Words::Eight,
+            max_forget,
             scaled,
         })
     }
@@ -796,7 +865,10 @@ impl FolderMap for Checkpoint {
                     let mapped = Mapped {
                         sources: vec![name.to_string()],
                         role: how.role(self.words),
-                        steps: vec![],
+                        steps: match how {
+                            How::Logit(factor) => vec![self.step(factor)],
+                            _ => vec![],
+                        },
                         dims,
                         origin,
                     };
@@ -862,8 +934,12 @@ impl FolderMap for Checkpoint {
         Ok(out)
     }
 
-    fn mover(&self, _name: &str, steps: &[Self::Step]) -> Option<part::Step> {
-        steps.first().map(|&never| match never {})
+    fn mover(&self, name: &str, steps: &[Self::Step]) -> Option<part::Step> {
+        (!steps.is_empty()).then(|| {
+            let (name, steps) = (name.to_string(), steps.to_vec());
+            Box::new(move |n: &mut Normal| steps.iter().try_for_each(|s| s.apply(&name, n)))
+                as part::Step
+        })
     }
 
     fn header(
@@ -956,6 +1032,18 @@ enum Place {
 }
 
 impl Checkpoint {
+    /// The step that makes `factor` of this checkpoint's logits.
+    fn step(&self, factor: Factor) -> Step {
+        match factor {
+            Factor::Read => Step::Read,
+            Factor::Write => Step::Write,
+            Factor::Keep => Step::Keep {
+                max_forget: self.max_forget,
+            },
+            Factor::Rate => Step::Rate,
+        }
+    }
+
     /// The header tensor of the checkpoint tensor `name`, or its refusal.
     fn place(&self, name: &str) -> Result<Place, Error> {
         let model = |to: String, how: How, origin: Origin| Place::Tensor { to, how, origin };
@@ -970,7 +1058,11 @@ impl Checkpoint {
             "output.weight" => return Ok(model(names::output(), How::Head, Origin::Made)),
             "norm.weight" => return Ok(model(names::output_norm(), How::F32, Origin::Made)),
             "wide_residual_readout.read_logit" => {
-                return Ok(model(names::output_conn_read(), How::F32, Origin::Made));
+                return Ok(model(
+                    names::output_conn_read(),
+                    How::Logit(Factor::Read),
+                    Origin::Made,
+                ));
             }
             _ => {}
         }
@@ -1101,7 +1193,7 @@ impl Checkpoint {
 
     /// Every tensor the params give the header is mapped: the first one missing is refused by
     /// name.
-    fn complete(&self, out: &Mapping<std::convert::Infallible>) -> Result<(), Error> {
+    fn complete(&self, out: &Mapping<Step>) -> Result<(), Error> {
         for (name, _) in self.hp.tensors() {
             if !out.tensors.contains_key(&name) {
                 return Err(refuse(

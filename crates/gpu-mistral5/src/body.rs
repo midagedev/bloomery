@@ -7,10 +7,12 @@
 //! attention's projections, the dense and shared feed-forward and, in six bits, the head; the
 //! stored BF16 words (`Bf16Raw`: two bytes a weight, which the BF16 site, embedding and head
 //! kernels read) for the embedding and what the map does not fit; the router's gate widens to the F32 its
-//! launch reads; the routed MXFP4 stacks in the file's blocks, the common leg's form. Three
-//! joins then stack the projections that read one input into one weight (`q | k | v | z | beta |
-//! decay` of a GDP block; `wq | wk | wv` and the indexer's `wk | weights_proj` of an attention
-//! block), so each is one launch; the joins move the rows, the resident bytes are unchanged.
+//! launch reads; the routed stacks, MXFP4 or i-quants, in the file's blocks, the common leg's form;
+//! a `.gguf`'s block-quantized dense tensors in the file's blocks too. Three joins then stack the
+//! projections that read one input into one weight (`q | k | v | z | beta | decay` of a GDP block;
+//! `wq | wk | wv` and the indexer's `wk | weights_proj` of an attention block), so each is one
+//! launch, over parts of several types too ([`bloomery_gpu::joined`]); the joins move
+//! the rows, the resident bytes are unchanged.
 //!
 //! A pass of `m` rows (`1..=cap`): the host writes the pass's words ([`Mixers::fill_words`]: ids,
 //! positions, live and listed key counts) in one upload, then one launch looks the embedding rows
@@ -38,6 +40,7 @@ use bloomery_gpu::host::placed::PlacedHost;
 use bloomery_gpu::host::served::prompt_pass;
 use bloomery_gpu::host::step::Chain;
 use bloomery_gpu::host::stream_side::StreamSide;
+use bloomery_gpu::joined::Joins;
 use bloomery_gpu::model::{CardBytes, ChainBody, HostServed, Resident, Rollback, RowHeads, Rows};
 use bloomery_gpu::q38::{EmbedIo, Q38Kernels};
 use bloomery_gpu::route_body::sigmoid_keyed_512_10::BiasSpace;
@@ -168,6 +171,10 @@ pub struct Body {
     /// A placed load's host tier and the card's side of it ([`placed`]); `None` on a whole-card
     /// load.
     placed: Option<PlacedHost>,
+    /// The types of each block's routed stacks as the card holds them, up and down: a placed load's,
+    /// whose host experts are streamed to the card in them ([`bulk`]). `None` on a block with no
+    /// experts; empty on a whole-card load.
+    expert_tys: Vec<Option<[GgmlType; 2]>>,
     /// The token embedding on the host, where a placed load's plan keeps it off the card: the
     /// step's row is looked up there and uploaded ([`ChainBody::refresh`]).
     embed: Option<placed::HostEmbed>,
@@ -201,6 +208,9 @@ pub struct Body {
     xs: StreamSide,
     /// The bulk prompt's buffers and copy lane ([`bulk`]), when made.
     bulk: Option<bulk::Bulk>,
+    /// Whether `BLOOMERY_BULK_PROMPT=on` asked for them ([`Body::arm_bulk`]): a load that cannot keep them is refused,
+    /// where one no lever asked runs without.
+    bulk_asked: bool,
     /// The next-token draft, when armed ([`Body::arm_draft`]).
     draft: Option<draft::Draft>,
     /// The last pass's first position and rows: the readout rows a draft refreshes from.
@@ -296,12 +306,14 @@ fn blk(b: usize, stem: &str) -> String {
 
 /// The three joins of the module doc over every block of `hp` in the loaded weights `w`: a GDP
 /// block's `q | k | v | z | beta | decay` into [`gdp_in`], an attention block's `wq | wk | wv`
-/// into [`attn_qkv`] and its indexer's `wk | weights_proj` into [`indexer_kw`]. Load-time only.
+/// into [`attn_qkv`] and its indexer's `wk | weights_proj` into [`indexer_kw`]. A join whose parts
+/// the file holds in several types stays several weights, which the [`Joins`] name. Load-time only.
 pub(crate) fn join_parts(
     stream: &CudaStream,
     w: &mut Weights,
     hp: &Hparams,
-) -> Result<(), GpuError> {
+) -> Result<Joins, GpuError> {
+    let mut joins = Joins::default();
     for (b, block) in hp.layout.blocks().iter().enumerate() {
         match block.mixer {
             MixerKind::Gdp => {
@@ -315,19 +327,19 @@ pub(crate) fn join_parts(
                 ]
                 .map(|s| blk(b, s));
                 let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
-                w.join_rows(stream, &refs, gdp_in(b))?;
+                joins.join(stream, w, &refs, gdp_in(b))?;
             }
             MixerKind::Dsa => {
                 let qkv = [names::ATTN_Q, names::ATTN_K, names::ATTN_V].map(|s| blk(b, s));
                 let refs: Vec<&str> = qkv.iter().map(String::as_str).collect();
-                w.join_rows(stream, &refs, attn_qkv(b))?;
+                joins.join(stream, w, &refs, attn_qkv(b))?;
                 let kw = [names::INDEXER_K, names::INDEXER_W].map(|s| blk(b, s));
                 let refs: Vec<&str> = kw.iter().map(String::as_str).collect();
-                w.join_rows(stream, &refs, indexer_kw(b))?;
+                joins.join(stream, w, &refs, indexer_kw(b))?;
             }
         }
     }
-    Ok(())
+    Ok(joins)
 }
 
 impl Body {
@@ -357,9 +369,9 @@ impl Body {
             CardBytes::Parts(parts) => parts.load_whole(stream, &card_of)?,
             CardBytes::File => Weights::load_where_as(stream, &file, |_| true, &card_of)?,
         };
-        join_parts(stream, &mut w, &hp)?;
+        let joins = join_parts(stream, &mut w, &hp)?;
         let n_card = vec![N_EXPERT; hp.layout.blocks().len()];
-        let mut body = Body::load(&gpu, &w, &hp, (ctx, rows), &n_card)?;
+        let mut body = Body::load(&gpu, (&w, joins), &hp, (ctx, rows), &n_card)?;
         body.who = Identity::of_load(model::arch::mistral5::ARCH, &file, &gpu, ctx).ok();
         let head = Head::of(&gpu, &w, body.eps, HeadNorm::Mixed)?;
         Ok(GpuModel::new(Resident {
@@ -371,12 +383,12 @@ impl Body {
         }))
     }
 
-    /// The body over the loaded and joined weights `w` ([`join_parts`]): the small vectors read
+    /// The body over the loaded and joined weights `w`, `joins` ([`join_parts`]): the small vectors read
     /// back, the block program (block `b`'s card stacks holding `n_card[b]` experts), the mixers
     /// and the pass's rows. Load-time only.
     fn load(
         gpu: &Gpu,
-        w: &Weights,
+        (w, joins): (&Weights, Joins),
         hp: &Hparams,
         (ctx, cap): (usize, usize),
         n_card: &[usize],
@@ -443,10 +455,7 @@ impl Body {
                         w_out: blk(b, names::GDP_OUT),
                         conv_w,
                         dt_bias: host(w, &blk(b, names::GDP_DT_BIAS))?,
-                        ssm_a: host(w, &blk(b, names::GDP_A_LOG))?
-                            .iter()
-                            .map(|a| -a.exp())
-                            .collect(),
+                        ssm_a: host(w, &blk(b, names::GDP_RATE))?,
                         gain: host(w, &blk(b, names::GDP_OUT_NORM))?,
                     }
                 }
@@ -524,21 +533,21 @@ impl Body {
                 let s = &sites[b];
                 BlockIn {
                     attn_reader: ReaderIn {
-                        read_logit: &v.attn_read,
+                        read: &v.attn_read,
                         norm: &v.attn_norm,
                     },
                     attn_writer: WriterIn {
-                        write_logit: &v.attn_write,
-                        retention_logit: &v.attn_keep,
+                        write: &v.attn_write,
+                        keep: &v.attn_keep,
                     },
                     ffn: v.ffn.as_ref().map(|f| FfnIn {
                         reader: ReaderIn {
-                            read_logit: &f.read,
+                            read: &f.read,
                             norm: &f.norm,
                         },
                         writer: WriterIn {
-                            write_logit: &f.write,
-                            retention_logit: &f.keep,
+                            write: &f.write,
+                            keep: &f.keep,
                         },
                         sites: match &f.moe {
                             None => FfnSites::Dense {
@@ -547,7 +556,7 @@ impl Body {
                             },
                             Some(m) => FfnSites::Moe(MoeSites {
                                 shortcut: Some(ReaderIn {
-                                    read_logit: &m.short_read,
+                                    read: &m.short_read,
                                     norm: &m.short_norm,
                                 }),
                                 gate: &s[2],
@@ -570,7 +579,6 @@ impl Body {
             dim: d,
             streams: hp.wide.streams,
             eps: hp.rms_eps,
-            max_forget: hp.wide.max_forget,
             bf16: !hp.wide.fp32,
         };
         let moe = MoeSpec {
@@ -588,10 +596,10 @@ impl Body {
             (wide, moe),
             &block_ins,
             ReaderIn {
-                read_logit: &out_read,
+                read: &out_read,
                 norm: &out_norm,
             },
-            cap,
+            (cap, joins),
         )?;
         let dims = Dims {
             dim: d,
@@ -620,6 +628,7 @@ impl Body {
             eps: hp.rms_eps,
             held: 0,
             placed: None,
+            expert_tys: Vec::new(),
             embed: None,
             branch: Branch::new(gpu.stream_handle())?,
             taps: None,
@@ -634,6 +643,7 @@ impl Body {
             media: None,
             xs: StreamSide::default(),
             bulk: None,
+            bulk_asked: false,
             draft: None,
             last_pass: (0, 0),
             ckpt,
@@ -1325,6 +1335,10 @@ impl ChainBody for Body {
 
     fn arch() -> Arch {
         Arch::Mistral5
+    }
+
+    fn capture_seq(&mut self, gpu: &Gpu, w: &Weights) -> Result<usize, GpuError> {
+        self.capture_drafts(gpu, w)
     }
 
     /// The step at `pos`; a position past the state is refused by name.

@@ -18,7 +18,7 @@
 //!
 //! Per layer, `m = w` rows per launch:
 //!
-//! 1. HC_PRE with F32 weights (`ds41_hc_pre_f32`) of the streams;
+//! 1. HC_PRE with F32 weights (`hc_pre_f32`) of the streams;
 //! 2. the attention norm of the fold the previous sub-layer left;
 //! 3. `q = q_b · rms(q_a · x)` (Q8_0, token-major) and its tail rope;
 //! 4. the block's latent rows: `attn_kv`, then norm, tail rope and f16 row
@@ -65,8 +65,8 @@ use crate::experts_mxfp4::{DraftRouterKernels, DraftRouterOut, N_EXPERT, N_USED,
 use crate::rope::{Direction, KvAppendArgs, RopeKernels, RopeSpec, RopeTable, TailShape};
 use crate::span::span_mut;
 use bloomery_gpu::dspark::stage::{Inbox, put_f32};
-use bloomery_gpu::hc::{HC_MIX, HC_STREAMS, HcKernels, HcPostArgs};
-use bloomery_gpu::hc_f32::{HcF32Args, HcF32Kernels, HcF32Params};
+use bloomery_gpu::hc::{HC_MIX, HC_STREAMS, HcFn, HcFnArgs, HcKernels, HcPostArgs, HcPreScratch};
+use bloomery_gpu::hc_f32_pieces::HcF32Params;
 
 const WHAT: &str = "draft::block";
 
@@ -162,6 +162,9 @@ pub struct LayerBufs {
     /// The streams after the ffn's HC_POST and the next fold.
     pub streams_f: DeviceBuffer<f32>,
     pub fold_f: DeviceBuffer<f32>,
+    /// The partials and ticket of the layer's two HC_PRE launches, one after the
+    /// other on the pass's stream.
+    hc_scratch: HcPreScratch,
 }
 
 /// The widths every launch takes, from the draft's hyperparameters.
@@ -266,6 +269,7 @@ impl LayerBufs {
             ffn_out,
             streams_f,
             fold_f,
+            hc_scratch,
         } = self;
         let f32s = [
             mix_a, hc_a, normed, q_a, q_a_n, q, kv, kv_row, part_v, part_ms, y, wo_a, out_a,
@@ -275,6 +279,7 @@ impl LayerBufs {
         f32s.iter().map(|b| b.num_bytes()).sum::<usize>()
             + block_kv.buf().num_bytes()
             + no_shadow.buf().num_bytes()
+            + hc_scratch.device_bytes()
             + router.device_bytes()
             + act_x
                 .iter()
@@ -323,6 +328,7 @@ impl LayerBufs {
             ffn_out: z(b * d.n_embd)?,
             streams_f: z(b * HC_STREAMS * d.n_embd)?,
             fold_f: z(b * d.n_embd)?,
+            hc_scratch: HcPreScratch::new(stream, HC_STREAMS * d.n_embd)?,
         })
     }
 }
@@ -333,7 +339,6 @@ struct Kernels {
     attn: AttnKernels,
     rope: RopeKernels,
     hc: HcKernels,
-    hc_f32: HcF32Kernels,
     dflash: DraftRouterKernels,
     mx: MxExpertKernels,
     experts: ExpertKernels,
@@ -387,27 +392,29 @@ impl Cx<'_> {
         &self,
         fns: [String; 3],
         x: &DeviceBuffer<f32>,
+        scratch: &mut HcPreScratch,
         mixes: &mut DeviceBuffer<f32>,
         hc: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         let d = self.d;
         let [f, scale, base] = fns;
-        let params = HcF32Params {
+        let params = HcFn::F32(HcF32Params {
             w: self.w.f32(&f, HC_MIX * HC_STREAMS * d.n_embd)?,
             scale: self.w.gain(&scale, 3)?,
             base: self.w.gain(&base, HC_MIX)?,
             eps: d.hc_eps,
             iters: d.hc_iters,
-        };
-        self.k.hc_f32.enqueue_pre(
+        });
+        self.k.hc.enqueue_pre_fn(
             self.gpu.stream(),
-            &HcF32Args {
+            &HcFnArgs {
                 params: &params,
                 x,
                 tokens: self.m,
                 rms_eps: d.eps,
                 fault: self.gpu.unlabelled_sink(),
             },
+            scratch,
             mixes,
             hc,
         )
@@ -432,6 +439,7 @@ fn enqueue_attn(
             names::hc_attn_base(l),
         ],
         streams,
+        &mut b.hc_scratch,
         &mut b.mix_a,
         &mut b.hc_a,
     )?;
@@ -560,6 +568,7 @@ fn enqueue_ffn(
             names::hc_ffn_base(l),
         ],
         &b.streams_a,
+        &mut b.hc_scratch,
         &mut b.mix_f,
         &mut b.hc_f,
     )?;
@@ -853,7 +862,6 @@ impl BlockPass {
                 attn: AttnKernels::load(ctx)?,
                 rope: RopeKernels::load(ctx)?,
                 hc: HcKernels::load(ctx)?,
-                hc_f32: HcF32Kernels::load(ctx)?,
                 dflash: DraftRouterKernels::load(ctx)?,
                 mx: MxExpertKernels::load(ctx)?,
                 experts: ExpertKernels::load(ctx)?,

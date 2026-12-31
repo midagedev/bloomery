@@ -63,12 +63,13 @@ fn retired() -> impl Iterator<Item = &'static LeverSpec> {
 /// The rows read below every binary's `main` (the pool's two, the host's
 /// room, the NVMe tier's four, [`nvtier_levers`], the tier link,
 /// [`tier_link`], the tiers' nodes, [`tier_nodes`], the page words' adds,
-/// [`word_ops`], the kernels set up early, [`overlap`], the residency machine's lend, [`node_lend`], the need hook,
+/// [`word_ops`], the kernels set up early, [`overlap`], the residency machine's lend, [`node_lend`], the larger FP4 blocks, [`fp4_dense`], the need hook,
 /// [`need_levers`], the node link's pump, [`link_pump`], and the cards' margin,
 /// [`card_margin`]), which no `at_main` list refuses.
 fn pool(r: &LeverSpec) -> bool {
     r.name == CARD_MARGIN
         || r.name == NODE_LEND
+        || r.name == FP4_DENSE
         || r.name == THREADS
         || r.name == SPIN
         || r.name == HOST_ROOM
@@ -82,6 +83,8 @@ fn pool(r: &LeverSpec) -> bool {
         || r.name == LINK_PUMP
         || r.name == WORD_OPS
         || r.name == OVERLAP
+        || r.name == BEHIND
+        || r.name == KV_BESIDE
         || r.name == PROMPT_ATTENTION
         || r.name == PROMPT_LAST
 }
@@ -600,6 +603,10 @@ fn accessors_read_their_rows() {
     assert!(unset.pin_main());
     assert_eq!(unset.draft(), None);
     assert_eq!(unset.mtp_head_rows(), None);
+    assert!(!unset.qwen35_row_flash());
+    assert_eq!(unset.qwen35_tile(), Qwen35Tile::Unset);
+    let off = read(&env(&[(QWEN35_TILE, "off")]), Scope::Every).expect("the kind's word");
+    assert_eq!(off.qwen35_tile(), Qwen35Tile::Off);
     assert_eq!(unset.mtp_draft(), None);
     assert_eq!(unset.route_trace(), None);
     assert_eq!(unset.expert_rank(), None);
@@ -670,6 +677,9 @@ fn accessors_read_their_rows() {
             (RESIDENCY, "mid-p40-s1"),
             (QWEN38_EXPERTS, "card"),
             (QWEN38_NARROW, "f32"),
+            (QWEN38_HC, "q8_0"),
+            (QWEN35_TILE, "3"),
+            (QWEN35_FLASH, "rows"),
             (HOSTSTREAM, "on"),
             (XSTREAM, "split"),
             (SPLIT_WALK, "off"),
@@ -754,6 +764,9 @@ fn accessors_read_their_rows() {
     assert!(set.prepare_q8());
     assert_eq!(set.qwen38_narrow_set(), Some("f32"));
     assert!(!set.qwen38_narrow_bf16(QWEN38_NARROW_MEASURED, true));
+    assert!(set.qwen38_hc_q8());
+    assert_eq!(set.qwen35_tile(), Qwen35Tile::From(3));
+    assert!(set.qwen35_row_flash());
     assert!(!set.autotune());
     assert!(set.replay_poison());
     assert_eq!(set.ink2_loopcd().map(f32::to_bits), Some(0.2f32.to_bits()));
@@ -801,6 +814,8 @@ fn accessors_read_their_rows() {
             LINK_PUMP,
             WORD_OPS,
             OVERLAP,
+            BEHIND,
+            KV_BESIDE,
             PROMPT_ATTENTION,
             PROMPT_LAST,
             PIN_MAIN,
@@ -819,8 +834,12 @@ fn accessors_read_their_rows() {
             R8,
             RESIDENCY,
             NODE_LEND,
+            FP4_DENSE,
             QWEN38_EXPERTS,
             QWEN38_NARROW,
+            QWEN38_HC,
+            QWEN35_TILE,
+            QWEN35_FLASH,
             HOSTSTREAM,
             XSTREAM,
             ELASTIC,
@@ -848,6 +867,7 @@ fn accessors_read_their_rows() {
             INK2_PASS_ACT,
             PROJ_ACT,
             PASS_ROWS,
+            PASS_WEIGHTS,
             PASS_JOIN,
             SLOT_ROWS,
             PASS_MLP,
@@ -1003,6 +1023,32 @@ fn slot_rows_takes_its_two_words_and_refuses_the_rest() {
         let text = e.to_string();
         assert!(
             text.contains(SLOT_ROWS) && text.contains("one of fast, exact"),
+            "{text}"
+        );
+    }
+}
+
+/// `BLOOMERY_PASS_WEIGHTS` names no word unset, takes its four words, and refuses any other by name with
+/// the words the row takes.
+#[test]
+fn pass_weights_takes_its_four_words_and_refuses_the_rest() {
+    let word = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.pass_weights());
+    assert_eq!(word(&[]).unwrap(), None);
+    for w in [
+        PassWeights::File,
+        PassWeights::Fp4,
+        PassWeights::Fp4Weights,
+        PassWeights::Fp4Rows,
+    ] {
+        assert_eq!(word(&[(PASS_WEIGHTS, w.as_str())]).unwrap(), Some(w));
+    }
+    for bad in ["FP4", "nvfp4", "1", ""] {
+        let Err(e) = word(&[(PASS_WEIGHTS, bad)]) else {
+            panic!("{bad:?} is not a word of the row and must be refused");
+        };
+        let text = e.to_string();
+        assert!(
+            text.contains(PASS_WEIGHTS) && text.contains("one of file, fp4, fp4-weights, fp4-rows"),
             "{text}"
         );
     }
@@ -2611,6 +2657,26 @@ fn draft38_unset_follows_the_place_and_the_file() {
     );
 }
 
+/// The unset block draft's yield to the experts ([`DraftSeats::of`]): any seat it takes is
+/// one, the measured loads' too; a draft on a card of its own takes none. The reason names
+/// both counts and the word that drafts all the same.
+#[test]
+fn an_unset_draft_yields_to_the_experts_it_would_displace() {
+    for (with, without) in [(2_251, 3_330), (972, 1_485), (3_329, 3_330)] {
+        let y = DraftSeats::of(with, without).expect("the draft yields");
+        let why = y.to_string();
+        for part in [
+            with.to_string(),
+            without.to_string(),
+            "BLOOMERY_DRAFT=dspark".to_owned(),
+        ] {
+            assert!(why.contains(&part), "{part} missing from {why:?}");
+        }
+    }
+    assert_eq!(DraftSeats::of(3_330, 3_330), None, "a card of its own");
+    assert_eq!(DraftSeats::of(0, 0), None, "no expert on a card either way");
+}
+
 /// The unset draft's yield to the context ([`RungCost::of`]): it fires
 /// when the drafted choice leaves a slot half the plain one's positions or
 /// fewer, and only then; a draft that costs the fitted context a few steps,
@@ -3424,6 +3490,35 @@ fn overlap_is_on_unless_told_off() {
     assert!(read(&env(&[(OVERLAP, "off")]), NO_LEVER).is_ok());
 }
 
+/// The priority lever's reading ([`Scope::Behind`]): unset is off, `on` and `off` are the two values, anything else is
+/// refused by name, and every binary's `main` acts on it.
+#[test]
+fn products_run_behind_only_when_told() {
+    let of = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Behind).map(|l| behind_of(&l));
+    assert!(!of(&[]).unwrap());
+    assert!(of(&[(BEHIND, "on")]).unwrap());
+    assert!(!of(&[(BEHIND, "off")]).unwrap());
+    let e = of(&[(BEHIND, "least")]).expect_err("a word the row does not take");
+    assert!(e.to_string().contains(BEHIND), "{e}");
+    assert!(read(&env(&[(BEHIND, "on")]), NO_LEVER).is_ok());
+}
+
+/// K and V beside q ([`Scope::Overlap`]'s other row): off unless asked for, a third value refused by name, and neither row
+/// moves the other's.
+#[test]
+fn kv_beside_is_off_unless_asked_for() {
+    let of = |pairs: &[(&str, &str)]| {
+        read(&env(pairs), Scope::Overlap).map(|l| (kv_beside_of(&l), overlap_of(&l)))
+    };
+    assert_eq!(of(&[]).unwrap(), (false, true));
+    assert_eq!(of(&[(KV_BESIDE, "on")]).unwrap(), (true, true));
+    assert_eq!(of(&[(KV_BESIDE, "off")]).unwrap(), (false, true));
+    assert_eq!(of(&[(OVERLAP, "off")]).unwrap(), (false, false));
+    let e = of(&[(KV_BESIDE, "q")]).expect_err("a word the row does not take");
+    assert!(e.to_string().contains(KV_BESIDE), "{e}");
+    assert!(read(&env(&[(KV_BESIDE, "on")]), NO_LEVER).is_ok());
+}
+
 /// The prompt attention's reading ([`Scope::PromptPass`]): unset is the registry's word, both words parse to
 /// themselves, anything else is refused by name, and every binary's `main` acts on it.
 #[test]
@@ -3453,6 +3548,18 @@ fn prompt_last_reads_its_words() {
     let e = of(&[(PROMPT_LAST, "off")]).expect_err("a word the row does not take");
     assert!(e.to_string().contains(PROMPT_LAST), "{e}");
     assert!(read(&env(&[(PROMPT_LAST, "step")]), NO_LEVER).is_ok());
+}
+/// The larger FP4 blocks' reading ([`Scope::Fp4Dense`]): unset is off, `on` and `off` are the two values, anything else
+/// is refused by name, and every binary takes the row.
+#[test]
+fn the_larger_fp4_blocks_are_off_unset() {
+    let of = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Fp4Dense).map(|l| fp4_dense_of(&l));
+    assert!(!of(&[]).unwrap());
+    assert!(of(&[(FP4_DENSE, "on")]).unwrap());
+    assert!(!of(&[(FP4_DENSE, "off")]).unwrap());
+    let e = of(&[(FP4_DENSE, "wide")]).expect_err("a word the row does not take");
+    assert!(e.to_string().contains(FP4_DENSE), "{e}");
+    assert!(read(&env(&[(FP4_DENSE, "on")]), NO_LEVER).is_ok());
 }
 
 /// The residency machine's lend ([`Scope::NodeLend`]): unset is its own state
@@ -4034,12 +4141,14 @@ fn residency_words_take_any_p_and_s_at_least_1() {
 }
 
 /// `BLOOMERY_MTP_HEAD_ROWS`'s word is never a path, and every other value
-/// is one: `full` is the full head, `./full` a list named `full`.
+/// is one: `full` is the full head, `wide` the widened list, `./full` a list named `full`.
 #[test]
-fn mtp_head_rows_takes_full_or_a_path() {
+fn mtp_head_rows_takes_full_wide_or_a_path() {
     let read_one = |v: &str| read(&env(&[(MTP_HEAD_ROWS, v)]), Scope::Every);
     let full = read_one("full").expect("full is the word");
     assert_eq!(full.mtp_head_rows(), Some(MtpHead::Full));
+    let wide = read_one("wide").expect("wide is a word");
+    assert_eq!(wide.mtp_head_rows(), Some(MtpHead::Wide));
     let named = read_one("./full").expect("a path");
     assert_eq!(
         named.mtp_head_rows(),
@@ -4519,7 +4628,7 @@ fn route_dials_take_their_ranges_and_refuse_the_rest() {
 }
 
 /// A family's load runs an unset bonus at the family's default unless it found a reason the default
-/// does not cover (a draft, no hot subset), which resolves to none and never refuses; a set λ and
+/// does not cover (no default of its own, no hot subset), which resolves to none and never refuses; a set λ and
 /// `Off` are what they say whatever the load found, and each `why` has its own record word.
 #[test]
 fn an_unset_bonus_takes_the_family_default_unless_the_load_declines_it() {
@@ -4532,11 +4641,7 @@ fn an_unset_bonus_takes_the_family_default_unless_the_load_declines_it() {
             why: BonusWhy::Default
         }
     );
-    for d in [
-        BonusDeclined::Draft,
-        BonusDeclined::NoDefault,
-        BonusDeclined::NoHotSubset,
-    ] {
+    for d in [BonusDeclined::NoDefault, BonusDeclined::NoHotSubset] {
         assert_eq!(
             BonusAsk::Unset.pick(family, Some(d)),
             BonusPick {
@@ -4573,11 +4678,11 @@ fn an_unset_bonus_takes_the_family_default_unless_the_load_declines_it() {
         }
     );
     assert_eq!(
-        BonusAsk::Unset.pick_ramp(0.15, 0.70, Some(BonusDeclined::Draft)),
+        BonusAsk::Unset.pick_ramp(0.15, 0.70, Some(BonusDeclined::NoHotSubset)),
         BonusPick {
             lambda: None,
             lambda_hi: None,
-            why: BonusWhy::Declined(BonusDeclined::Draft),
+            why: BonusWhy::Declined(BonusDeclined::NoHotSubset),
         }
     );
     assert_eq!(
@@ -4600,11 +4705,14 @@ fn an_unset_bonus_takes_the_family_default_unless_the_load_declines_it() {
         BonusWhy::Set,
         BonusWhy::Off,
         BonusWhy::Default,
-        BonusWhy::Declined(BonusDeclined::Draft),
+        BonusWhy::Declined(BonusDeclined::NoDefault),
         BonusWhy::Declined(BonusDeclined::NoHotSubset),
     ]
     .map(BonusWhy::name);
-    assert_eq!(names, ["set", "off", "default", "draft", "no_hot_subset"]);
+    assert_eq!(
+        names,
+        ["set", "off", "default", "no_default", "no_hot_subset"]
+    );
 }
 
 /// Unset runs passes of the default's positions and names none, `off` and 0 run

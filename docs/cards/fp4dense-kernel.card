@@ -1,0 +1,23 @@
+# The dense FP4 product in blocks of 128 rows by 256 columns (BLOOMERY_FP4_DENSE=on, crates/gpu/src/gemm/fp4_dense.rs) against the routed tiles' 128 by 64
+# (off), one binary, at a prompt unit's 2,048 columns: gate_nvfp4's nvfp4_glim_gate_fp4_m2048 (19,968 x 6,656) and nvfp4_glim_down_fp4_m2048 (6,656 x 19,968).
+# Decomposition, 272.2 G products a launch. Off [measured]: 249 to 306 TMAC/s over whole prompt units, so 0.89 to 1.09 ms. A 128-value step of a routed block
+#   holds 13.8 KB for 1.05 M products and pays up to 24.6 KB of L2 sectors for it (docs/cards/fp4-scale-sectors.card): two blocks an SM share about 18 bytes a
+#   clock and the tensor cores are busy a third of the time. On [derived, a model of one SM at 2.41 GHz that gives the off arm 304 here and the gate and up of a
+#   whole prompt 186 ms against 185.2 measured]: 30.7 KB for 4.19 M products, the sectors counted, and 620 TMAC/s in a full wave (the terms added give 540). Waves:
+#   the gate is 156 x 8 = 1,248 blocks on 170 SMs, 7.34 waves in 8; the down 52 x 8 = 416, 2.45 in 3. So the gate 496 to 640 TMAC/s (0.43 to 0.55 ms), the down
+#   440 to 565 (0.48 to 0.62 ms). A build of COLS = NARROW (kernel gemm_nvfp4_dense_c128): 560 in a full wave, 14.7 waves in 15 and 4.9 in 5, so 550 for both.
+# What could spoil it: registers. 512 threads leave 128 each and the sums take 64; a spill puts the chain in local memory. gate-ptx-spill reads it before this run:
+#   over 128 registers or a spilled byte in any of the three 256-column entries, COLS becomes NARROW in fp4_dense.rs and this card runs on that build.
+# Resources: the card's SMs for the whole launch; weights 0.6 byte a value once a column tile, 0.3 TB/s of 1.8; no host, PCIe or NVMe.
+kind: profile
+question: does the wider block lift the one-matrix FP4 product from about 300 TMAC/s to 500 or more at a prompt unit's width?
+term: graph_us_mean of nvfp4_glim_gate_fp4_m2048 with BLOOMERY_FP4_DENSE=off over the same arm's with BLOOMERY_FP4_DENSE=on (gate_nvfp4 --bench-kernels), RTX
+  5090 sm_120a; beside it the down arm's ratio and the four arms' TMAC/s (272.2 G over the time; 68.1 G at m512)
+unit: ratio
+predict: 1.6..2.2
+condition: the lease held with this card and no other compute process; gate-gpu-lib's hw_dense_* tests green on the same tree first, and gate-ptx-spill's rows for
+  the three *_dense entries of fp4_dense.rs at 0 spill; the on run prints kernel=gemm_nvfp4_dense (or its _c128) and the off run kernel=gemm_nvfp4_mma on every arm
+decide-in: run docs/cards/fp4dense-ab.card, the prompt rate of a whole model
+decide-below: ncu (tools/ref/ncu-gpu.sh nvfp4_glim_gate_fp4_m2048) for L2 to SM bytes and the stall reason: bytes at 7.3 a thousand products with the SMs waiting on
+  shared loads is the block's own chain, and the next form is fewer shared loads an MMA; bytes well over it is the scale copies' sectors
+decide-above: check that both arms computed the same cells (y_fnv of gate_nvfp4 --bench-check under both words) before quoting it

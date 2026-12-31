@@ -174,8 +174,8 @@ const GRID1_SEL: &[u32; 2048] = &grid1_sel(&IQ1S_GRID);
 /// ([`cores::table16`]).
 const IQ4NL: [u32; 4] = cores::table16(&KVALUES_IQ4NL);
 
-/// The nine formats this module takes. [`IqFormat::Iq3S`], [`IqFormat::Iq2S`],
-/// [`IqFormat::Iq1S`] and [`IqFormat::Iq1M`] have the host rule only
+/// The ten formats this module takes. [`IqFormat::Iq3S`], [`IqFormat::Iq2S`],
+/// [`IqFormat::Iq1S`], [`IqFormat::Iq1M`] and [`IqFormat::Q1_0`] have the host rule only
 /// ([`IqFormat::plane_words`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IqFormat {
@@ -184,6 +184,7 @@ pub enum IqFormat {
     Iq2S,
     Iq1S,
     Iq1M,
+    Q1_0,
     Iq3Xxs,
     Iq3S,
     Iq4Xs,
@@ -200,6 +201,7 @@ impl IqFormat {
             IqFormat::Iq2S => GgmlType::IQ2_S,
             IqFormat::Iq1S => GgmlType::IQ1_S,
             IqFormat::Iq1M => GgmlType::IQ1_M,
+            IqFormat::Q1_0 => GgmlType::Q1_0,
             IqFormat::Iq3Xxs => GgmlType::IQ3_XXS,
             IqFormat::Iq3S => GgmlType::IQ3_S,
             IqFormat::Iq4Xs => GgmlType::IQ4_XS,
@@ -207,19 +209,20 @@ impl IqFormat {
         }
     }
 
-    /// File bytes per 256-value block, the card layout's too
-    /// (`GgmlType::type_size` owns the number).
+    /// File bytes per 256 values, the card layout's too: one block, and for
+    /// Q1_0 two of its 128-value blocks (`GgmlType::type_size` and
+    /// `blck_size` own the numbers).
     #[must_use]
     pub fn block_bytes(self) -> usize {
-        let bytes = self
-            .ggml()
-            .type_size()
-            .expect("every IqFormat is a sized GgmlType");
-        usize::try_from(bytes).expect("a block size fits in usize")
+        let (Some(bytes), Some(values)) = (self.ggml().type_size(), self.ggml().blck_size()) else {
+            unreachable!("every IqFormat is a sized GgmlType")
+        };
+        let blocks = SB_VALUES / usize::try_from(values).expect("a block size fits in usize");
+        blocks * usize::try_from(bytes).expect("a block size fits in usize")
     }
 
     /// Whether the format has the plane layout and a row core (every format
-    /// but IQ3_S, IQ2_S, IQ1_S and IQ1_M).
+    /// but IQ3_S, IQ2_S, IQ1_S, IQ1_M and Q1_0).
     #[must_use]
     pub fn has_planes(self) -> bool {
         self.plane_words(1).is_some()
@@ -227,14 +230,16 @@ impl IqFormat {
 
     /// Words of the three planes for `n` super-blocks, in plane order (the
     /// module doc's table; halves round up to whole words); `None` for a
-    /// format with no planes (IQ3_S, IQ2_S, IQ1_S, IQ1_M).
+    /// format with no planes (IQ3_S, IQ2_S, IQ1_S, IQ1_M, Q1_0).
     #[must_use]
     pub fn plane_words(self, n: usize) -> Option<[usize; 3]> {
         match self {
             IqFormat::Iq2Xxs => Some([16 * n, 0, n.div_ceil(2)]),
             IqFormat::Iq2Xs => Some([16 * n, 2 * n, n.div_ceil(2)]),
             IqFormat::Iq3Xxs => Some([16 * n, 8 * n, n.div_ceil(2)]),
-            IqFormat::Iq3S | IqFormat::Iq2S | IqFormat::Iq1S | IqFormat::Iq1M => None,
+            IqFormat::Iq3S | IqFormat::Iq2S | IqFormat::Iq1S | IqFormat::Iq1M | IqFormat::Q1_0 => {
+                None
+            }
             IqFormat::Iq4Xs => Some([32 * n, 2 * n, 0]),
             IqFormat::Q2K => Some([16 * n, 4 * n, n]),
         }
@@ -312,7 +317,11 @@ impl IqFormat {
                     p1.extend((0..8).map(|i| word(blk, 66 + 4 * i)));
                     p2[h / 2] |= u32::from(half(blk, 0)) << (16 * (h % 2));
                 }
-                IqFormat::Iq3S | IqFormat::Iq2S | IqFormat::Iq1S | IqFormat::Iq1M => {
+                IqFormat::Iq3S
+                | IqFormat::Iq2S
+                | IqFormat::Iq1S
+                | IqFormat::Iq1M
+                | IqFormat::Q1_0 => {
                     unreachable!("plane_words refused a format with no planes above")
                 }
                 IqFormat::Iq4Xs => {
@@ -349,6 +358,17 @@ pub(crate) fn signs_of(i: u32) -> u32 {
     p ^= p >> 2;
     p ^= p >> 1;
     i | ((p & 1) << 7)
+}
+
+/// Four weights of one bit each as int8: byte `j` of the result is `1` where
+/// bit `j` (`j < 4`) of `s` is set and `-1` where it is clear. The clear bits
+/// spread as [`sign_mask4`]'s and `0xfe` added to 1 is `0xff`, so no byte
+/// carries.
+#[inline(always)]
+pub(crate) fn unit_signs4(s: u32) -> u32 {
+    ((!s & 15).wrapping_mul(0x0020_4081) & 0x0101_0101)
+        .wrapping_mul(0xfe)
+        .wrapping_add(0x0101_0101)
 }
 
 /// Four unsigned magnitudes negated where `m` is `0xff`: `(g ^ m) + (m & 1)`
@@ -461,6 +481,14 @@ pub(crate) fn iq1_group_half(i: u32, neg: bool, n: u32) -> u32 {
     prmt(iq1_table(neg), 0, sel >> (16 * (n & 1)))
 }
 
+/// IQ1 grid entry `i`'s selectors (eleven bits): nibble `j` is value `j`'s
+/// `g + 1`, for a caller with a weight table of its own (`gemm`'s wide rows).
+#[inline(always)]
+pub(crate) fn iq1_sel(i: u32) -> u32 {
+    // SAFETY: i & 2047 < 2048, GRID1_SEL's length.
+    unsafe { *GRID1_SEL.get_unchecked((i & 2047) as usize) }
+}
+
 /// The IQ2_XXS grid's three magnitudes as bytes 0..3 of a `prmt` word (byte
 /// 3 unused) and their negatives as bytes 0..3 of the second: selector
 /// nibble `c` picks magnitude `c` (0, 1, 2), `c | 4` its negative.
@@ -563,6 +591,16 @@ impl Iq2XxsTab {
             // SAFETY: 256 + i < 384; this thread alone writes this sign word.
             unsafe { *t.add(256 + i) = sign };
         }
+    }
+
+    /// The table at `t` as it stands, for a launch that decodes no IQ2_XXS row.
+    ///
+    /// # Safety
+    ///
+    /// No sub-block is decoded through it.
+    #[inline(always)]
+    pub(crate) unsafe fn unfilled(t: *const u32) -> Iq2XxsTab {
+        Iq2XxsTab(t)
     }
 }
 
@@ -1193,6 +1231,19 @@ pub fn sub_sums_host(fmt: IqFormat, blk: &[u8], ib: usize, xq: &[i8; SUB_VALUES]
             }
             (fac[0] * half[0] + fac[1] * half[1], 0)
         }
+        IqFormat::Q1_0 => {
+            let bits = &blk[18 * (ib / 4) + 2 + 4 * (ib % 4)..][..4];
+            let sum = (0..32)
+                .map(|j| {
+                    if (bits[j / 8] >> (j % 8)) & 1 != 0 {
+                        x(j)
+                    } else {
+                        -x(j)
+                    }
+                })
+                .sum();
+            (sum, 0)
+        }
         IqFormat::Iq3Xxs => {
             let aux = u32::from_le_bytes(std::array::from_fn(|i| blk[66 + 4 * ib + i]));
             let mut sum = 0i32;
@@ -1257,15 +1308,16 @@ pub fn sub_sums_host(fmt: IqFormat, blk: &[u8], ib: usize, xq: &[i8; SUB_VALUES]
     }
 }
 
-/// The f32 scales of one file block that the rule's integer sums of
-/// [`sub_sums_host`] are multiplied by (with the column's `d_x`): `(d/8, 0)`
+/// The f32 scales of sub-block `ib` of one file block that the rule's integer
+/// sums of [`sub_sums_host`] are multiplied by (with the column's `d_x`): `(d/8, 0)`
 /// for IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S and IQ1_M, `(d/4, 0)` for IQ3_XXS, `(d,
 /// 0)` for IQ3_S and IQ4_XS, `(d, dmin)` for Q2_K (the second scales `SM` and
-/// is subtracted). `d/8` and `d/4` are exact. IQ1_M has no `d` field: its f16
+/// is subtracted), and for Q1_0, whose block of 256 values is two, the `d` of
+/// `ib`'s own 128. Every other format's scales are its block's. `d/8` and `d/4` are exact. IQ1_M has no `d` field: its f16
 /// is spread over the top nibbles of its four scale halfwords, low nibble
 /// first ([`iq1m_scale_bits`]).
 #[must_use]
-pub fn sub_scales_host(fmt: IqFormat, blk: &[u8]) -> (f32, f32) {
+pub fn sub_scales_host(fmt: IqFormat, blk: &[u8], ib: usize) -> (f32, f32) {
     match fmt {
         IqFormat::Iq2Xxs | IqFormat::Iq2Xs | IqFormat::Iq2S | IqFormat::Iq1S => {
             (half_at(blk, 0) * 0.125, 0.0)
@@ -1277,6 +1329,7 @@ pub fn sub_scales_host(fmt: IqFormat, blk: &[u8]) -> (f32, f32) {
         }
         IqFormat::Iq3Xxs => (half_at(blk, 0) * 0.25, 0.0),
         IqFormat::Iq3S | IqFormat::Iq4Xs => (half_at(blk, 0), 0.0),
+        IqFormat::Q1_0 => (half_at(blk, 18 * (ib / 4)), 0.0),
         IqFormat::Q2K => (half_at(blk, 80), half_at(blk, 82)),
     }
 }
@@ -1295,7 +1348,7 @@ pub fn lane_partial_host(fmt: IqFormat, row: &[u8], xq: &[i8], d8: &[f32], lane:
         let blk = &row[bb * (b / SUBS)..bb * (b / SUBS + 1)];
         let (i, m) = sub_sums_host(fmt, blk, b % SUBS, &codes[b]);
         let dx = d8[b / 4];
-        let (si, sm) = sub_scales_host(fmt, blk);
+        let (si, sm) = sub_scales_host(fmt, blk, b % SUBS);
         f = (si * dx).mul_add(i as f32, f);
         if fmt == IqFormat::Q2K {
             f = (-(sm * dx)).mul_add(m as f32, f);
@@ -1733,7 +1786,7 @@ impl IqKernels {
             IqFormat::Q2K => {
                 crate::tensor::check_alignment::<U32x4, _>(what, "qs", &w.planes[0])?;
             }
-            IqFormat::Iq3S | IqFormat::Iq2S | IqFormat::Iq1S | IqFormat::Iq1M => {}
+            IqFormat::Iq3S | IqFormat::Iq2S | IqFormat::Iq1S | IqFormat::Iq1M | IqFormat::Q1_0 => {}
         }
         if !(1..=8).contains(&m) {
             return Err(GpuError::shape(what, format!("1 <= m <= 8, got {m}")));
@@ -1789,7 +1842,7 @@ impl IqKernels {
                 let prep = md.prepare_q2_k_rows(cfg)?;
                 md.q2_k_rows(stream, &prep, p0, p1, p2, rows, n_sb, n_grp, m, q, d8, y)?;
             }
-            IqFormat::Iq3S | IqFormat::Iq2S | IqFormat::Iq1S | IqFormat::Iq1M => {
+            IqFormat::Iq3S | IqFormat::Iq2S | IqFormat::Iq1S | IqFormat::Iq1M | IqFormat::Q1_0 => {
                 return Err(GpuError::shape(
                     what,
                     format!(

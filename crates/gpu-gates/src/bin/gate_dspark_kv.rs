@@ -40,7 +40,7 @@ mod gate {
     use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path, verdict};
     use cuda_core::DeviceBuffer;
     use gguf::Split;
-    use model::arch::dspark::{self, Borrow, DraftHparams, Group};
+    use model::arch::dspark::{self, DraftHparams, Group, HeadAt};
     use refset::arch::deepseek41::dspark_model;
 
     const NAME: &str = "gate_dspark_kv";
@@ -82,7 +82,7 @@ mod gate {
         ok: &mut bool,
     ) -> Result<DraftWeights, GateError> {
         let hp = DraftHparams::read(draft)?;
-        let inv = dspark::inventory(draft, &hp, target)?;
+        let inv = dspark::inventory(draft, &hp, target, HeadAt::Own)?;
         let groups = [
             Group::Attention,
             Group::HyperConnection,
@@ -102,16 +102,7 @@ mod gate {
             );
         }
         for b in &inv.borrowed {
-            let f = b
-                .card_format()
-                .ok_or("a borrowed tensor has no card format")?;
-            let rows = match b.borrow {
-                Borrow::Copied => b.dims[1],
-                Borrow::RowSource => 1,
-            };
-            let bytes = f
-                .resident_bytes(b.ty, b.dims[0], rows)
-                .ok_or("no resident size")?;
+            let bytes = b.card_buffers()?.iter().sum();
             predicted.insert(format!("target {}", b.name), bytes);
         }
         let total_pred: u64 = predicted.values().sum();
@@ -123,7 +114,7 @@ mod gate {
         );
 
         let (free0, _) = gpu.mem_info()?;
-        let w = DraftWeights::load(gpu.stream(), draft, target)?;
+        let w = DraftWeights::load(gpu.stream(), draft, target, HeadAt::Own)?;
         gpu.stream().synchronize()?;
         let (free1, total) = gpu.mem_info()?;
 

@@ -1,0 +1,30 @@
+# Quality of reading a low-bit file's prompt through NVFP4 made on the card (BLOOMERY_PASS_WEIGHTS=fp4), before it is the default: each low-bit matrix of a
+# prompt unit of 128 rows or more rounded to NVFP4 and read with FP4 rows; steps, short units and the Q8_0 k and v read the file's values. score_glimmer
+# through tools/quality.sh, --path warm: the document's prompt runs through the pass, then 128 ids by the step, so a row shows what the arm left in the K/V.
+# Untimed: no lease, the card's gate lock only.
+# Set: glimbulk-kld.card's set 1, 54 documents, 6 each of English, Korean and code at 512, 4,096 and 16,384 prompt ids, 6,912 rows an arm.
+# Arms, one binary: file = no lever (the file's values, 8-bit rows), the reference; fp4 = BLOOMERY_PASS_WEIGHTS=fp4 (the FP4 projections, the fused dense
+#   launch, 2,048-row units and joined norms with it); exact = --rows-exact, the step's rows, for the distance of both from the exact prompt.
+# What the arm rounds [read]: every weight of q, output gate, O, gate, up and down to E2M1 under a UE4M3 scale a sixteen, and those products' rows the same.
+#   fp4-weights = BLOOMERY_PASS_WEIGHTS=fp4-weights (the NVFP4 matrices under 8-bit rows), fp4-rows = BLOOMERY_PASS_WEIGHTS=fp4-rows (the file's values under
+#   rows rounded to FP4): each side of fp4 alone, on 512-row units and the split launches, for the cause of a miss and never for a rate.
+# Prediction of the two [derived]: a KLD goes with the square of the rounding, and a weight's is 0.08 to 0.09 relative where a row's is 0.096, so fp4-weights
+#   takes 0.41 to 0.47 of fp4's KLD, fp4-rows 0.53 to 0.59, and the two add to fp4's within a fifth. A sum far under fp4's says the roundings meet in one place.
+# Prediction [derived]: on the NVFP4 folder the FP4 rows alone, at every site, read 0.006 against the exact rows (glimc-kld.card). A row's own FP4 rounding is
+#   0.096 of its norm, and a low-bit matrix's 0.03 to 0.09 of its own (simulated from random blocks of each type: IQ1 0.06, IQ2 0.08, IQ3 0.09, Q3_K 0.06,
+#   Q2_K 0.03, Q2_0 0): in quadrature 1.4 to 1.9 times the rows' variance, so 0.008 to 0.012, more where a type's error is not independent from value to value.
+# The rule (the user's: the fast setting is the default and the exact one an option, a miss of the bar is acceptable for a large gain once it is measured):
+#   fp4 becomes the unset word where the load can run it if the mean KLD against exact is under 0.02, the 95 % interval of the PPL ratio lies in 0.98..1.02,
+#   and no domain-and-length group is over 0.06; past that the user decides, on the number.
+kind: calibration
+question: what does reading a low-bit prompt through NVFP4 made on the card cost in KLD, top-1 and PPL?
+term: mean KLD of fp4 against file over 54 documents of 128 scored rows (512, 4096 and 16384 prompt ids), Muse Glimmer 1.5 GSQ-RCO IQ3_XXS, RTX 5090
+unit: nat
+predict: 0.007..0.018
+condition: one binary for every arm, the same token set (quality.sh's .sig holds both), the prompt fed by the pass and the scored rows by steps; the arm's
+  head line in its log names the words that ran (pass_weights=fp4 pass_mlp=fused proj_act=fp4 pass_rows=2048)
+reason: the default of BLOOMERY_PASS_WEIGHTS
+decide-in: fp4 becomes the unset word where the load can run it, then the timed A/B of the defaults
+decide-below: the same; the weights' rounding costs less than its size says, say so in the report
+decide-above: read the two arms: if fp4-weights carries most of it, rerun with each sub-block's scale the best of eight (gemm/twin.rs); if fp4-rows does, the
+  weights stay NVFP4 and the rows go to 8 bits where they carry it, at the integer product's rate; the user decides on the number

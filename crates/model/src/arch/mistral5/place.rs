@@ -3,7 +3,7 @@
 //! common hybrid plan over them (`place_hybrid::PlanInputs`) for the Mistral 5 body
 //! (`crates/gpu-mistral5`, `Program::Mistral5Body`): the trunk, the head and the stores on the
 //! stage card, each `E` block's routed stacks split between the card (an id prefix as far as the
-//! budget holds them, in the common relu² leg's MXFP4 form) and the host tier, the token embedding
+//! budget holds them, in the common relu² leg's form of their type) and the host tier, the token embedding
 //! on the host (a row a token, gathered). The body runs a prompt as passes of up to its pass rows
 //! (one row walks it as steps), so the inputs reserve the pass's rows ([`placed_reserve`]) and the
 //! indexer's score rows a position ([`PASS_SCORE_ROW`]). The body's host run is the common one, so
@@ -17,7 +17,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use gguf::Split;
+use gguf::{GgmlType, Split};
 
 use super::hparams::Hparams;
 use crate::arch::place_hybrid;
@@ -54,8 +54,13 @@ const DRAFT_STEP: u64 = 16 << 20;
 ///   the largest term;
 /// - the embedding row and the hosted pass's latent sum.
 ///
-/// The Nano's widths give 1.5 MiB, the Flash's 3 MiB. A load past the reserve is refused with the
-/// bytes it made.
+/// The Nano's widths give 1.5 MiB, the Flash's 3 MiB. The rounding and the eighth also hold the
+/// quantized rows of a file whose sites read them, of the 274 KiB they leave at the Nano's widths: its
+/// dense sites' at most 107 KiB a row (`bloomery_gpu::joined`: the q8 forms of 28,928 values and one
+/// joined run of 18,432 rows), its i-quant experts' 27 KiB (`Relu2Gemm`'s 128-value forms beside the
+/// 32-value ones counted above). Their forms for the few rows of a verify, a set each for the card's
+/// stream and the row stream, are at most 4.2 MiB of [`PLACED_RESERVE`] in the published files
+/// (`crates/model/tests/gsq_forms.rs`). A load past the reserve is refused with the bytes it made.
 #[must_use]
 pub fn pass_row_bytes(hp: &Hparams) -> u64 {
     let (d, m, g, a) = (hp.n_embd, &hp.moe, &hp.gdp, &hp.attn);
@@ -143,7 +148,7 @@ pub fn plan_inputs_drafted(
 
 /// The draft's terms added to `inputs` ([`plan_inputs`] at passes of `rows` rows) for a load that
 /// drafts with the file's next-token block and verifies up to `verify_rows` rows: the reserve grows
-/// by the block's tensors as the card holds them (the file's bytes, its router gate's twice: the
+/// by the block's tensors as the card holds them (the file's bytes, a BF16 router gate's twice: the
 /// card widens it to f32), [`draft_buffers`], each GDP block's row states for `verify_rows - 1`
 /// rows and the verify heads of 2 ..= `verify_rows` rows; the position scratch by
 /// [`DRAFT_POS_BYTES`]. Refused by name: a file with no next-token block, a verify of under two
@@ -173,7 +178,7 @@ pub fn add_draft(
         .iter()
         .filter(|t| t.name.starts_with(&prefix))
         .map(|t| {
-            if t.name == gate {
+            if t.name == gate && t.ty == GgmlType::BF16 {
                 2 * t.file_bytes
             } else {
                 t.file_bytes
@@ -398,7 +403,6 @@ mod tests {
             },
             wide: Wide {
                 streams: 3,
-                max_forget: 0.1,
                 fp32: false,
             },
             logits_fp32: true,

@@ -101,9 +101,7 @@ use bloomery_gpu::{
     HostYielder, KvBacking, KvGiveback, KvRoomBody, PartedBuffer, RoomTensor, capturing, fit_rooms,
     free_for_card, give_back_at_reset, kv_backing, window,
 };
-use bloomery_levers::{
-    BonusDeclined, BonusPick, ChurnHosting, HostCfg, KvHost, PrefillBulk, ResidencyAt,
-};
+use bloomery_levers::{BonusPick, ChurnHosting, HostCfg, KvHost, PrefillBulk, ResidencyAt};
 use cuda_core::{CudaStream, DeviceBuffer, DeviceCopy, IntoResult, PinnedHostBuffer, sys};
 use gguf::Split;
 use model::arch::Arch;
@@ -206,9 +204,10 @@ pub struct BodyLevers {
     /// the default's where it can ([`Body::bulk_line`]).
     pub bulk: PrefillBulk,
     /// The fewest ids of a prompt an unset `bulk` runs in a pass, and that
-    /// pass's fewest rows: [`BULK_FROM`] in every load but a gate's, on a file
-    /// whose experts' slots lend no pass of that many rows its room.
-    pub bulk_from: usize,
+    /// pass's fewest rows: `None` for what the file's experts give, which the
+    /// load puts here. A gate names it on a file whose experts' slots lend no
+    /// pass of that many rows its room.
+    pub bulk_from: Option<usize>,
     /// Positions a prompt batch holds at most, 1 to [`T_MAX`]
     /// (`BLOOMERY_PREFILL_CUT`); the load refuses any other.
     pub cut: usize,
@@ -238,6 +237,12 @@ pub struct BodyLevers {
 }
 
 impl BodyLevers {
+    /// [`BodyLevers::bulk_from`], [`BULK_FROM`] before the load read the file's
+    /// experts.
+    fn bulk_from_ids(&self) -> usize {
+        self.bulk_from.unwrap_or(BULK_FROM)
+    }
+
     /// The levers a load takes together, else refused by name: a feed of one
     /// decode step per prompt id under the residency machine, or beside a bulk
     /// pass. Each such step ends as a decode pass that keeps its row
@@ -389,19 +394,17 @@ impl OpenCfg {
         prefill::check_bulk(bulk)?;
         let hoststream = hoststream_under(levers.hoststream(), residency)?;
         let draft = levers.draft().is_some_and(|w| w != "off");
-        let mut route = RouteDials::from_levers(levers);
-        if draft {
-            // A draft's verify pair takes the bonus row by row as two steps would (`walk_pair` runs
-            // each row's `FfnPiece::enqueue_go_front`), so a set one runs beside it. The family's
-            // default was measured on plain decode, so an unset one is not applied.
-            route = route.declined(BonusDeclined::Draft);
-        }
+        // A draft's verify pair takes the bonus row by row as two steps would (`walk_pair` runs each
+        // row's `FfnPiece::enqueue_go_front`), so its picks are the plain steps' over the same card
+        // experts at the same bonus, set or the family's own. A draft that takes card room leaves
+        // fewer of them, which moves the picks under any bonus but 0.
+        let route = RouteDials::from_levers(levers);
         let body = BodyLevers {
             ced: levers.ced(),
             prefill,
             group: levers.prefill_group(),
             bulk,
-            bulk_from: BULK_FROM,
+            bulk_from: None,
             cut: levers.prefill_cut(),
             rows: RowsLevers::from_levers(levers),
             host: levers.host(),
@@ -4542,7 +4545,7 @@ mod tests {
             prefill: PrefillMode::Batch,
             group: 1,
             bulk: PrefillBulk::Off,
-            bulk_from: BULK_FROM,
+            bulk_from: None,
             cut: T_MAX,
             rows: RowsLevers {
                 helper: true,

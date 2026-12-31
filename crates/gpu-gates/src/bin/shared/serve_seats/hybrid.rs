@@ -542,6 +542,11 @@ pub trait Family: Sized + 'static {
         Ok(ask.call.end)
     }
 
+    /// Whether a file of this family may keep its row tables in a file of their own
+    /// ([`gguf::engram::Companion`]): the seat then takes [`gguf::engram::COMPANION_FLAG`], which the
+    /// start has named before it opened the model. `false` (the default) refuses the flag as unknown.
+    const TABLES_FILE: bool = false;
+
     /// The name of the byte form this family's cached states are written in ([`Tiered::CACHE_FORMAT`]);
     /// a family that names one keeps a prompt cache and takes the slot and cache files through the
     /// hooks below, and the seat takes `--cache-ram`. `None` (the default): the seat keeps no
@@ -1027,9 +1032,14 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
     let pinned = pin::engine(a.pin_main);
     let file: Model = match a.folder.take() {
         Some(f) => super::folder::model(f.header, f.source)?,
-        None => Split::open(&a.path)
-            .map_err(|e| format!("open {}: {e}", a.path.display()))?
-            .into(),
+        None => {
+            let split =
+                Split::open(&a.path).map_err(|e| format!("open {}: {e}", a.path.display()))?;
+            if let Some(line) = gguf::engram::companion_line(&split)? {
+                eprintln!("{line}");
+            }
+            split.into()
+        }
     };
     let mut log = Log::<F> {
         t: Instant::now(),
@@ -2018,6 +2028,9 @@ impl<F: Family> Tiered for Hybrid<F> {
     fn flags(flag: &str, value: &str, out: &mut Flags<F>) -> Result<bool, GateError> {
         // A family that keeps a prompt cache takes `--cache-ram`, the common parser's to hold.
         if F::CACHE_FORMAT.is_some() && tiered::takes_cache_ram(flag) {
+            return Ok(true);
+        }
+        if F::TABLES_FILE && flag == gguf::engram::COMPANION_FLAG {
             return Ok(true);
         }
         if F::KV_QUANT {

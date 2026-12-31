@@ -85,12 +85,13 @@
 //! decision, the quantization and the token-major copy the type needs, and
 //! an output that is a part of a joined layout.
 
-use crate::cols4::{self, Q8Cols};
+use crate::cols4::Q8Cols;
 use crate::dense_join::{Bf16Site, DenseJoinKernels, Q8Site};
 use crate::gemm::{
     BlockOrder, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput,
-    GemmKernels, GemmRoute, GemmWeight, MmaForm, ProductOut, SwigluSlots,
+    GemmKernels, GemmRoute, GemmWeight, MmaForm, Nvfp4Twin, ProductOut, SwigluSlots, TwinPlanes,
 };
+use crate::host::bulk::Rooms;
 use crate::kquant::Act;
 use crate::linear::norm_gate::NormOut;
 use crate::model::fit::{act_col_bytes, act32_col_bytes, fp4_col_bytes, mxfp8_col_bytes};
@@ -102,6 +103,7 @@ use crate::q8f32::{
     Bf16GemvMcolArgs, E4m3GemvArgs, E4m3Scales, E4m3Weight, GemvOut, Q8_0GemvMcolArgs, SelArgs,
 };
 use crate::quant_sel::QuantSelKernels;
+use crate::raw_a16::{A16Order, RawA16Kernels};
 use crate::tensor::{Pitched, Q8Act, TensorWindow, WindowMut, dtod_2d};
 use crate::token_major::TokenMajor;
 use crate::weights::{DevWeight, Weights};
@@ -109,7 +111,10 @@ use crate::{DeviceTensor, FaultSink, Gpu, GpuError};
 use chain::site::list;
 use cuda_core::{CudaStream, DeviceBuffer, DeviceCopy};
 use gguf::quant::GgmlType;
-use model::placement::kernels;
+use model::placement::kernels::{
+    self,
+    narrow::{self, Act as Narrow},
+};
 
 pub use chain::site::{SiteTy, file_site};
 
@@ -418,6 +423,48 @@ pub fn resident_gemv_cols_on(
     launch(gpu, stream, g32, (None, w, name), x, m, y)
 }
 
+/// Whether [`resident_gemv_pair_on`] runs the resident weights `names` over one column as one
+/// launch: two Q8_0 sites of one width.
+#[must_use]
+pub fn gemv_pair_fits(w: &Weights, names: [&str; 2]) -> bool {
+    let width = |name: &str| match w.get(name) {
+        Some(DevWeight::Q8_0 { d, .. }) => Some(d.cols()),
+        _ => None,
+    };
+    let [a, b] = names.map(width);
+    a.is_some() && a == b
+}
+
+/// Two projections of the f32 rows `x`, each [`resident_gemv_cols_on`]'s launch at `m` columns bit
+/// for bit, without `g32`: one launch where [`gemv_pair_fits`] at one column (a grouped-query
+/// layer's K and V, whose few rows leave most of a card idle in a launch of their own), else one a
+/// projection. Returns whether the one launch ran.
+///
+/// # Errors
+/// [`resident_gemv_cols_on`]'s for either projection.
+pub fn resident_gemv_pair_on(
+    gpu: &Gpu,
+    stream: &cuda_core::CudaStream,
+    (w, names): (&Weights, [&str; 2]),
+    x: &DeviceBuffer<f32>,
+    m: usize,
+    ys: [&mut DeviceBuffer<f32>; 2],
+) -> Result<bool, GpuError> {
+    const WHAT: &str = "site::resident_gemv_pair_on";
+    if m == 1 && gemv_pair_fits(w, names) {
+        let planes = [
+            q8_0_planes(w, WHAT, names[0])?,
+            q8_0_planes(w, WHAT, names[1])?,
+        ];
+        gpu.q8f32().enqueue_q8_0_gemv_pair(stream, planes, x, ys)?;
+        return Ok(true);
+    }
+    for (name, y) in names.into_iter().zip(ys) {
+        resident_gemv_cols_on(gpu, stream, None, (w, name), x, m, y)?;
+    }
+    Ok(false)
+}
+
 /// `y = W · x` at one column for the resident weight `name`, by the site
 /// type of its resident form ([`resident_gemv_cols`] at `m` = 1): the
 /// one-column gemv of a model that names a projection and leaves its format
@@ -690,6 +737,7 @@ pub struct KGemvKernels {
     q6: Q6kSelKernels,
     nv: Nvfp4Kernels,
     nvsel: Nvfp4SelKernels,
+    a16: RawA16Kernels,
     one: DeviceBuffer<u32>,
 }
 
@@ -708,6 +756,7 @@ impl KGemvKernels {
             q6: Q6kSelKernels::load(gpu.context(), gpu.fault_word())?,
             nv: Nvfp4Kernels::load(gpu.context())?,
             nvsel: Nvfp4SelKernels::load(gpu.context(), gpu.fault_word())?,
+            a16: RawA16Kernels::load(gpu.context())?,
             one: DeviceBuffer::zeroed(gpu.stream(), KGEMV_COLS)?,
         })
     }
@@ -849,12 +898,25 @@ pub fn kgemv_quad_on(
     )
 }
 
-/// Whether [`w4a16_on`] and [`w4a16_quad_on`] run sites of types `tys` over `k`-value columns:
-/// every one NVFP4 at a multiple of 128 values, or every one Q4_K at a multiple of 256 values.
+/// Whether one launch runs the sites of types `tys` over the same `k`-value BF16 columns
+/// ([`w4a16_quad_on`]): every one NVFP4 at a multiple of 128 values, or every one Q4_K at a
+/// multiple of 256 values. [`a16_fits`] asks for a site alone.
 #[must_use]
 pub fn w4a16_fits(tys: &[SiteTy], k: usize) -> bool {
     (k.is_multiple_of(128) && tys.iter().all(|t| *t == SiteTy::Nvfp4))
         || (k.is_multiple_of(256) && tys.iter().all(|t| *t == SiteTy::Q4K))
+}
+
+/// Whether [`a16_on`] runs a site of type `ty` over BF16 columns of `k` values: NVFP4 and Q8_0 at a
+/// multiple of 128 values, Q4_K, Q3_K, Q2_K, Q2_0 and the IQ types at one of 256.
+#[must_use]
+pub fn a16_fits(ty: SiteTy, k: usize) -> bool {
+    match ty {
+        SiteTy::Nvfp4 | SiteTy::Q8_0 => k > 0 && k.is_multiple_of(128),
+        SiteTy::Q4K => k > 0 && k.is_multiple_of(256),
+        SiteTy::Q3K => RawA16Kernels::takes(GgmlType::Q3_K, k),
+        other => other.one_expert_sel() && RawA16Kernels::takes(other.ggml(), k),
+    }
 }
 
 /// Whether [`narrow_on`] runs the resident weight `name`: a Q8_0 site over rows of a multiple
@@ -974,7 +1036,7 @@ pub fn join_wide_on<const N: usize>(
     kernels.enqueue_wide(stream, &mut wide, x, m)
 }
 
-/// The BF16 columns [`w4a16_on`] and [`w4a16_quad_on`] read: `out` holds `x`'s first `n` values as
+/// The BF16 columns [`a16_on`] and [`w4a16_quad_on`] read: `out` holds `x`'s first `n` values as
 /// BF16 pairs in f32 storage (`Nvfp4Kernels::enqueue_bf16_pairs`); a value that is not finite
 /// raises the F32 product fault into `fault`.
 pub fn bf16_pairs_on(
@@ -988,10 +1050,28 @@ pub fn bf16_pairs_on(
     kk.nv.enqueue_bf16_pairs(stream, x, n, fault, out)
 }
 
-/// `y = W · x` for NVFP4 or Q4_K site `name` over the `m` BF16 columns of `k` values `xb`
-/// ([`bf16_pairs_on`]), token-major, on the BF16 tensor cores (W4A16): a served arm, the gemv's
-/// values within the columns' BF16 rounding. Another type is a named error.
-pub fn w4a16_on(
+/// `y = W · x` for site `name` over the `m` (1..=[`W4A16_COLS`]) BF16 columns of `k` values `xb`
+/// ([`bf16_pairs_on`]), token-major, on the BF16 tensor cores, each row of the weight read and
+/// decoded once for every column: a served arm, the gemv's values within the BF16 rounding of the
+/// columns and, for the types [`crate::raw_a16`] and [`narrow_on`] run, of the weights. A site
+/// [`a16_fits`] does not hold is a named error.
+///
+/// [`W4A16_COLS`]: crate::mxfp4::W4A16_COLS
+pub fn a16_on(
+    gpu: &Gpu,
+    kk: &KGemvKernels,
+    site: (SiteTy, &Weights, &str),
+    xb: &DeviceBuffer<f32>,
+    dims: (usize, usize),
+    y: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
+    a16_beside(gpu, gpu.stream(), kk, site, xb, dims, y)
+}
+
+/// [`a16_on`] on `stream`, which the caller orders after the columns' writer and before the
+/// output's readers.
+pub fn a16_beside(
+    gpu: &Gpu,
     stream: &cuda_core::CudaStream,
     kk: &KGemvKernels,
     (ty, w, name): (SiteTy, &Weights, &str),
@@ -999,7 +1079,13 @@ pub fn w4a16_on(
     (m, k): (usize, usize),
     y: &mut DeviceBuffer<f32>,
 ) -> Result<(), GpuError> {
-    const WHAT: &str = "site::w4a16";
+    const WHAT: &str = "site::a16";
+    if !a16_fits(ty, k) {
+        return Err(GpuError::shape(
+            WHAT,
+            format!("{name} is {ty} over {k} values: no BF16 entry reads it"),
+        ));
+    }
     match ty {
         SiteTy::Nvfp4 => kk
             .nv
@@ -1007,14 +1093,53 @@ pub fn w4a16_on(
         SiteTy::Q4K => kk
             .nv
             .enqueue_q4k_w4a16(stream, kq(w, WHAT, name)?, xb, (m, k), y),
-        other => Err(GpuError::shape(
-            WHAT,
-            format!("{name} is {other}: the W4A16 entry runs NVFP4 or Q4_K sites"),
-        )),
+        SiteTy::Q8_0 => narrow_on(gpu, stream, (w, name), xb, m, y),
+        raw => kk.a16.enqueue(
+            stream,
+            (raw.ggml(), kq(w, WHAT, name)?),
+            xb,
+            (m, k),
+            A16Order::TokenMajor,
+            y,
+        ),
     }
 }
 
-/// [`w4a16_on`] writing row-major `y[r * m + c]` directly (for output heads without a transpose).
+/// Whether [`a16_with_kv_on`] runs a site of type `ty` and two of types `kv` over the same BF16 columns of `k` values in one
+/// launch: a type [`crate::raw_a16`] reads beside two Q8_0 ones.
+#[must_use]
+pub fn a16_with_kv_fits(ty: SiteTy, kv: [SiteTy; 2], k: usize) -> bool {
+    let raw = !matches!(ty, SiteTy::Nvfp4 | SiteTy::Q4K | SiteTy::Q8_0);
+    raw && a16_fits(ty, k) && kv == [SiteTy::Q8_0; 2]
+}
+
+/// [`a16_on`] of the site `name` of type `ty` and of the two Q8_0 sites `kv` over the same columns in one launch, `ys` in
+/// that order, each output bit for bit its own launch's: a grouped-query layer's k and v have too few rows to fill a card.
+/// Sites [`a16_with_kv_fits`] does not hold are a named error.
+pub fn a16_with_kv_on(
+    stream: &cuda_core::CudaStream,
+    kk: &KGemvKernels,
+    (ty, w, name): (SiteTy, &Weights, &str),
+    kv: [&str; 2],
+    xb: &DeviceBuffer<f32>,
+    (m, k): (usize, usize),
+    ys: [&mut DeviceBuffer<f32>; 3],
+) -> Result<(), GpuError> {
+    const WHAT: &str = "site::a16_with_kv";
+    if !a16_with_kv_fits(ty, [SiteTy::Q8_0; 2], k) {
+        return Err(GpuError::shape(
+            WHAT,
+            format!("{name} is {ty} over {k} values: no entry runs two Q8_0 sites beside it"),
+        ));
+    }
+    let planes = [q8_0_planes(w, WHAT, kv[0])?, q8_0_planes(w, WHAT, kv[1])?];
+    let weight = (ty.ggml(), kq(w, WHAT, name)?);
+    kk.a16
+        .enqueue_with_kv(stream, weight, planes, xb, (m, k), ys)
+}
+
+/// [`a16_on`] of an NVFP4 or Q4_K site writing row-major `y[r * m + c]` directly (for output heads
+/// without a transpose). Another type is a named error.
 pub fn w4a16_rm_on(
     stream: &cuda_core::CudaStream,
     kk: &KGemvKernels,
@@ -1038,14 +1163,15 @@ pub fn w4a16_rm_on(
     }
 }
 
-/// Arguments for [`gated_w4a16_bf16`]: weights, `(gate, up, down)` sites, activation rule,
-/// pre-packed BF16 input columns `xb`, dimensions `(m, hidden, ff)`, scratch buffers `(g, u, y)`,
-/// and fault sink.
+/// Arguments for [`gated_w4a16_bf16`]: weights, `(gate, up, down)` sites, activation rule, the
+/// BF16 stage, dimensions `(m, hidden, ff)`, scratch buffers `(g, u, y)`, and fault sink.
 pub struct GatedW4Bf16Args<'a> {
     pub w: &'a Weights,
     pub sites: [(SiteTy, &'a str); 3],
     pub act: crate::kquant::Act,
-    pub xb: &'a DeviceBuffer<f32>,
+    /// The block's input rows as BF16 pairs on entry; a block of split launches leaves the down's
+    /// input rows in it.
+    pub stage: &'a mut DeviceBuffer<f32>,
     pub m: usize,
     pub hidden: usize,
     pub ff: usize,
@@ -1055,11 +1181,13 @@ pub struct GatedW4Bf16Args<'a> {
     pub fault: FaultSink,
 }
 
-/// A gated block `y = down · act(gate · x, up · x)` over pre-packed BF16 columns `args.xb`
-/// (2 launches when `gate` and `up` share NVFP4 or Q4_K and `ff` is even: fused
-/// `*_w4a16_gate_up_act_bf16` into `args.g`, then `w4a16_on` down into `args.y`).
+/// A gated block `y = down · act(gate · x, up · x)` over the BF16 columns `args.stage` holds. Where
+/// `gate` and `up` share NVFP4 or Q4_K and `ff` is even, two launches: the fused
+/// `*_w4a16_gate_up_act_bf16` into `args.g`, then the down into `args.y`. Else four: gate and up
+/// ([`a16_on`]) into `args.g` and `args.u`, their activation's BF16 pairs over the stage they have
+/// both read, then the down.
 pub fn gated_w4a16_bf16(
-    stream: &cuda_core::CudaStream,
+    gpu: &Gpu,
     k: &ByNameKernels,
     args: GatedW4Bf16Args<'_>,
 ) -> Result<(), GpuError> {
@@ -1068,7 +1196,7 @@ pub fn gated_w4a16_bf16(
         w,
         sites: [gate, up, down],
         act,
-        xb,
+        stage,
         m,
         hidden,
         ff,
@@ -1077,7 +1205,7 @@ pub fn gated_w4a16_bf16(
         y,
         fault,
     } = args;
-    let kk = &k.kgemv;
+    let (kk, stream) = (&k.kgemv, gpu.stream());
     if ff.is_multiple_of(2) && gate.0 == up.0 {
         match gate.0 {
             SiteTy::Nvfp4 => {
@@ -1086,7 +1214,7 @@ pub fn gated_w4a16_bf16(
                     crate::mxfp4::W4a16GateUpArgs {
                         gate: w.nvfp4(WHAT, gate.1)?,
                         up: w.nvfp4(WHAT, up.1)?,
-                        xb,
+                        xb: stage,
                         m,
                         k: hidden,
                         act,
@@ -1094,7 +1222,7 @@ pub fn gated_w4a16_bf16(
                         out: g,
                     },
                 )?;
-                return w4a16_on(stream, kk, (down.0, w, down.1), g, (m, ff), y);
+                return a16_on(gpu, kk, (down.0, w, down.1), g, (m, ff), y);
             }
             SiteTy::Q4K => {
                 kk.nv.enqueue_q4k_w4a16_gate_up_act_bf16(
@@ -1102,7 +1230,7 @@ pub fn gated_w4a16_bf16(
                     crate::mxfp4::W4a16GateUpArgs {
                         gate: kq(w, WHAT, gate.1)?,
                         up: kq(w, WHAT, up.1)?,
-                        xb,
+                        xb: stage,
                         m,
                         k: hidden,
                         act,
@@ -1110,66 +1238,50 @@ pub fn gated_w4a16_bf16(
                         out: g,
                     },
                 )?;
-                return w4a16_on(stream, kk, (down.0, w, down.1), g, (m, ff), y);
+                return a16_on(gpu, kk, (down.0, w, down.1), g, (m, ff), y);
             }
             _ => {}
         }
     }
-    w4a16_on(stream, kk, (gate.0, w, gate.1), xb, (m, hidden), g)?;
-    w4a16_on(stream, kk, (up.0, w, up.1), xb, (m, hidden), u)?;
-    // Unfused fallback: pack into `g`'s second half? No, `act_bf16_pairs` requires disjoint out;
-    // reuse `y`? Caller uses `gated_w4a16` with `stage` when `ff` is odd or types differ.
-    Err(GpuError::shape(
-        WHAT,
-        format!(
-            "gated_w4a16_bf16 requires even ff and matching NVFP4 or Q4_K gate/up; \
-             got ff={ff}, gate={}, up={}",
-            gate.0, up.0
-        ),
-    ))
+    a16_on(gpu, kk, (gate.0, w, gate.1), stage, (m, hidden), g)?;
+    a16_on(gpu, kk, (up.0, w, up.1), stage, (m, hidden), u)?;
+    kk.nv
+        .enqueue_act_bf16_pairs(stream, (g, u), m * ff, act, fault, stage)?;
+    a16_on(gpu, kk, (down.0, w, down.1), stage, (m, ff), y)
 }
 
 /// A gated block `y = down · act(gate · x, up · x)` over the `m` (1..=[`W4A16_COLS`]) columns of
-/// `x` on the BF16 tensor cores (W4A16): the columns' BF16 pairs into `stage`, then fused
-/// gate+up+act+bf16 into `g` (when `ff` is even and gate/up share NVFP4 or Q4_K) and down into
-/// `y`, each token-major. A served arm: each product the gemv's within its columns' BF16 rounding.
+/// `x` on the BF16 tensor cores: the columns' BF16 pairs into `stage`, then [`gated_w4a16_bf16`].
+/// Every product is token-major. A served arm: each the gemv's within [`a16_on`]'s rounding.
 ///
 /// [`W4A16_COLS`]: crate::mxfp4::W4A16_COLS
 pub fn gated_w4a16(
-    stream: &cuda_core::CudaStream,
+    gpu: &Gpu,
     k: &ByNameKernels,
-    (w, [gate, up, down], act): (&Weights, [(SiteTy, &str); 3], crate::kquant::Act),
+    (w, sites, act): (&Weights, [(SiteTy, &str); 3], crate::kquant::Act),
     (x, m): (&DeviceBuffer<f32>, usize),
     (hidden, ff): (usize, usize),
     (g, u, stage, y): GatedW4Io<'_>,
     fault: FaultSink,
 ) -> Result<(), GpuError> {
-    let kk = &k.kgemv;
-    bf16_pairs_on(stream, kk, x, m * hidden, fault, stage)?;
-    if ff.is_multiple_of(2) && gate.0 == up.0 && matches!(gate.0, SiteTy::Nvfp4 | SiteTy::Q4K) {
-        return gated_w4a16_bf16(
-            stream,
-            k,
-            GatedW4Bf16Args {
-                w,
-                sites: [gate, up, down],
-                act,
-                xb: stage,
-                m,
-                hidden,
-                ff,
-                g,
-                u,
-                y,
-                fault,
-            },
-        );
-    }
-    w4a16_on(stream, kk, (gate.0, w, gate.1), stage, (m, hidden), g)?;
-    w4a16_on(stream, kk, (up.0, w, up.1), stage, (m, hidden), u)?;
-    kk.nv
-        .enqueue_act_bf16_pairs(stream, (g, u), m * ff, act, fault, stage)?;
-    w4a16_on(stream, kk, (down.0, w, down.1), stage, (m, ff), y)
+    bf16_pairs_on(gpu.stream(), &k.kgemv, x, m * hidden, fault, stage)?;
+    gated_w4a16_bf16(
+        gpu,
+        k,
+        GatedW4Bf16Args {
+            w,
+            sites,
+            act,
+            stage,
+            m,
+            hidden,
+            ff,
+            g,
+            u,
+            y,
+            fault,
+        },
+    )
 }
 
 /// [`gated_w4a16`]'s buffers: the gate's and the up's rows, the BF16 stage (the wider input's
@@ -1181,7 +1293,7 @@ pub type GatedW4Io<'a> = (
     &'a mut DeviceBuffer<f32>,
 );
 
-/// [`w4a16_on`] over four NVFP4 or Q4_K sites of one input in one launch:
+/// [`a16_on`] over four NVFP4 or four Q4_K sites of one input in one launch:
 /// an attention layer's q, output gate, k and v.
 pub fn w4a16_quad_on(
     stream: &cuda_core::CudaStream,
@@ -1402,6 +1514,34 @@ pub fn kgemv_tokens_on(
     kgemv_on(gpu, stream, &k.kgemv, (ty, w, name), act, fault, y)
 }
 
+/// [`kgemv`] into row-major rows, `y[r · m + c]` (the layout a head's argmax reads), whatever the
+/// type's [`kgemv_order`]: a token-major gemv of more than one column writes `stage` (`rows ·
+/// act.m()` values) and copies it row-major; any other writes `y` itself. The values are
+/// [`kgemv_tokens_on`]'s.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card, the kernels, the site, the activation, the sink, the staging and the output (rust-quality R8)"
+)]
+pub fn kgemv_rows(
+    gpu: &Gpu,
+    k: &ByNameKernels,
+    (ty, w, name): (SiteTy, &Weights, &str),
+    act: &Q8Act,
+    fault: FaultSink,
+    stage: &mut DeviceBuffer<f32>,
+    y: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
+    let m = act.m();
+    if m > 1 && kgemv_order(ty) == Some(Order::TokenMajor) {
+        let rows = w.resident("site::kgemv_rows", name)?.rows();
+        kgemv(gpu, &k.kgemv, (ty, w, name), act, fault, stage)?;
+        // `y[r · m + c] = stage[c · rows + r]`: the copy of an `m`-row, `rows`-column matrix with the
+        // two counts as `token_major`'s `rows` and `m`.
+        return k.tm.enqueue(gpu.stream(), stage, m, rows, y);
+    }
+    kgemv(gpu, &k.kgemv, (ty, w, name), act, fault, y)
+}
+
 /// Where a [`ByName`] projection's output goes: column `c`, row `r` to
 /// `y[c · stride + at + r]`. A whole weight into its own buffer is
 /// `stride = rows, at = 0` ([`Out::whole`]); a part of a stack the consumer
@@ -1433,15 +1573,16 @@ impl<'y> Out<'y> {
 /// Q5_0 over `1 ..= `[`BY_NAME_COLS`] columns, token-major, into a whole
 /// buffer or a part of a joined layout. The f32-row families are
 /// [`resident_gemv_cols`]'s launches; a K-quant or NVFP4 site quantizes the
-/// columns into the q8_1 form of its width ([`ByName::for_sites`] made one a
-/// width and column count), runs [`kgemv`] and copies a row-major result
-/// token-major ([`kgemv_order`]); two to four columns of a Q5_K or raw-block site
-/// are quantized interleaved instead and take [`cols4`]'s launch. Each column is
-/// the site's one-column launch on that row bit for bit.
+/// columns into the q8_1 form of its width, runs [`kgemv`] and copies a
+/// row-major result token-major ([`kgemv_order`]); two to four columns of a Q5_K
+/// or raw-block site are quantized interleaved instead and take [`crate::cols4`]'s
+/// launch. Each column is the site's one-column launch on that row bit for bit.
+///
+/// Which form a launch reads is [`narrow::by_name`]'s rule, and the forms a unit
+/// holds are what its launches' rules read over its sites ([`narrow::Forms`]).
 pub struct ByName {
     acts: Vec<Q8Act>,
-    /// The interleaved form of two to four columns, one a width, for the sites whose launch reads it
-    /// ([`cols4::runs`]).
+    /// The interleaved form of two to four columns, one a width.
     cols: Vec<Q8Cols>,
     /// A row-major gemv's output, or a part before its strided copy:
     /// `rows · columns` values at the widest site.
@@ -1453,8 +1594,8 @@ pub struct ByName {
 impl ByName {
     /// The forms and staging for the K-quant and NVFP4 sites among `names`
     /// (resident in `w`) at each column count `1 ..= cols` (`cols` at most
-    /// [`BY_NAME_COLS`]); a body of only f32-row sites holds none. Load-time
-    /// only.
+    /// [`BY_NAME_COLS`]), each launched by its own name ([`ByName::gemv`]); a body
+    /// of only f32-row sites holds none. Load-time only.
     pub fn for_sites<'n>(
         gpu: &Gpu,
         w: &Weights,
@@ -1462,40 +1603,42 @@ impl ByName {
         cols: usize,
     ) -> Result<ByName, GpuError> {
         const WHAT: &str = "site::ByName::for_sites";
+        let mut sites = Vec::new();
+        let mut widest = 0usize;
+        for name in names {
+            let weight = w.resident(WHAT, name)?;
+            if let Some(ty) = of_resident(weight) {
+                widest = widest.max(weight.rows());
+                sites.push((ty.ggml(), weight.k() as u64));
+            }
+        }
+        let forms = narrow::Forms::by_name(sites, cols, gpu.row_prefetch());
+        ByName::over(gpu, &forms, widest, cols)
+    }
+
+    /// The forms `forms`, and the staging of `cols` (1..=[`BY_NAME_COLS`]) columns of weights of up
+    /// to `widest` rows. Load-time only.
+    pub(crate) fn over(
+        gpu: &Gpu,
+        forms: &narrow::Forms,
+        widest: usize,
+        cols: usize,
+    ) -> Result<ByName, GpuError> {
         if !(1..=BY_NAME_COLS).contains(&cols) {
             return Err(GpuError::shape(
-                WHAT,
+                "site::ByName",
                 format!("{cols} columns; a by-name unit runs 1..={BY_NAME_COLS}"),
             ));
         }
         let stream = gpu.stream();
         let mut acts: Vec<Q8Act> = Vec::new();
         let mut inter: Vec<Q8Cols> = Vec::new();
-        let mut widest = 0usize;
-        for name in names {
-            let weight = w.resident(WHAT, name)?;
-            let Some(ty) = of_resident(weight) else {
-                continue;
-            };
-            widest = widest.max(weight.rows());
-            if ty.reads() != Form::Q8x128 {
-                continue;
-            }
-            let k = weight.k();
-            for m in 1..=cols {
-                if cols4::runs(gpu, ty.ggml(), m) {
-                    if !inter.iter().any(|a| a.k() == k) {
-                        inter.push(Q8Cols::new(stream, k)?);
-                    }
-                    continue;
-                }
-                if !acts.iter().any(|a| a.k() == k && a.m() == m) {
-                    acts.push(if m == 1 {
-                        Q8Act::with_k(stream, 1, k)?
-                    } else {
-                        Q8Act::with_slots(stream, m, k)?
-                    });
-                }
+        for (form, k) in forms.iter() {
+            let k = k as usize;
+            match form {
+                Narrow::Columns(1) => acts.push(Q8Act::with_k(stream, 1, k)?),
+                Narrow::Columns(m) => acts.push(Q8Act::with_slots(stream, m, k)?),
+                Narrow::Interleaved => inter.push(Q8Cols::new(stream, k)?),
             }
         }
         Ok(ByName {
@@ -1560,62 +1703,94 @@ impl ByName {
         m: usize,
         out: Out<'_>,
     ) -> Result<(), GpuError> {
-        self.run(gpu, stream, (k, g32), (w, name), fault, Some(x), m, out)
+        let mut written = narrow::Written::default();
+        let kernels = (k, g32);
+        self.part_on(
+            gpu,
+            stream,
+            kernels,
+            (w, name),
+            (fault, &mut written),
+            x,
+            m,
+            out,
+        )
     }
 
     /// The form [`ByName::gemv`] quantizes `m` columns of the resident weight
     /// `name` into, for a launch that writes it beside its rows
-    /// (`NormGateKernels::enqueue_norm_gate_into`) and [`ByName::gemv_filled`]
-    /// behind it; `None` for a site that reads no q8_1 rows. A form the load
-    /// did not make is refused by name.
+    /// (`NormGateKernels::enqueue_norm_gate_into`), and the word that it is
+    /// written, for [`ByName::part_on`] behind that launch; `None` for a site
+    /// that reads no q8_1 rows. A form the load did not make is refused by name.
     pub(crate) fn form(
         &mut self,
         gpu: &Gpu,
         (w, name): (&Weights, &str),
         m: usize,
-    ) -> Result<Option<NormOut<'_>>, GpuError> {
+    ) -> Result<Option<(NormOut<'_>, narrow::Written)>, GpuError> {
         const WHAT: &str = "site::ByName::form";
         let weight = w.resident(WHAT, name)?;
         let (ty, k) = (resident_ty(WHAT, (None, weight, name))?, weight.k());
-        if ty.reads() != Form::Q8x128 {
+        let Some((form, written)) = narrow::filled(ty.ggml(), m, gpu.row_prefetch()) else {
             return Ok(None);
-        }
-        Ok(Some(if cols4::runs(gpu, ty.ggml(), m) {
-            NormOut::Cols4(held_cols(WHAT, &mut self.cols, name, k)?)
-        } else {
-            NormOut::Q8(held_act(WHAT, &mut self.acts, name, (k, m))?)
-        }))
+        };
+        let form = match form {
+            Narrow::Interleaved => NormOut::Cols4(held_cols(WHAT, &mut self.cols, name, k)?),
+            Narrow::Columns(m) => NormOut::Q8(held_act(WHAT, &mut self.acts, name, (k, m))?),
+        };
+        Ok(Some((form, written)))
     }
 
-    /// [`ByName::gemv_on`] on the card's stream over the rows a launch before
-    /// it wrote into the site's form ([`ByName::form`] of the same `m`), which
-    /// it reads as they are; a site that reads no q8_1 rows is refused by name.
-    pub(crate) fn gemv_filled(
+    /// [`ByName::gemv_on`] of the resident weights `parts` of one width over the same rows `x`:
+    /// each writes its rows, from the first `parts` gives it, of the `stride`-value columns of
+    /// `y`. The rows are quantized once a form, for every part that reads it.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the card, the stream, the kernels, the parts, the sink, the rows, their count and the joined output (rust-quality R8)"
+    )]
+    pub fn gemv_parts_on(
         &mut self,
         gpu: &Gpu,
+        stream: &cuda_core::CudaStream,
         kernels: (Option<&ByNameKernels>, Option<&Gemm32Kernels>),
-        site: (&Weights, &str),
+        (w, parts): (&Weights, &[(String, usize)]),
         fault: FaultSink,
+        x: &DeviceBuffer<f32>,
         m: usize,
-        out: Out<'_>,
+        (y, stride): (&mut DeviceBuffer<f32>, usize),
     ) -> Result<(), GpuError> {
-        self.run(gpu, gpu.stream(), kernels, site, fault, None, m, out)
+        let mut written = narrow::Written::default();
+        for (name, at) in parts {
+            let out = Out::part(y, *at, stride);
+            self.part_on(
+                gpu,
+                stream,
+                kernels,
+                (w, name),
+                (fault, &mut written),
+                x,
+                m,
+                out,
+            )?;
+        }
+        Ok(())
     }
 
-    /// The projection over the f32 rows `x`, or over the site's form as a
-    /// launch before this one filled it (`None`).
+    /// [`ByName::gemv_on`], where `written` names the forms of the weight's width that hold `x`'s `m`
+    /// columns already ([`ByName::form`]'s, once its launch is enqueued); the one this weight reads is
+    /// added.
     #[allow(
         clippy::too_many_arguments,
         reason = "the card, the stream, the kernels, the site, the sink, the rows, their count and the output (rust-quality R8)"
     )]
-    fn run(
+    pub(crate) fn part_on(
         &mut self,
         gpu: &Gpu,
         stream: &cuda_core::CudaStream,
         (k, g32): (Option<&ByNameKernels>, Option<&Gemm32Kernels>),
         (w, name): (&Weights, &str),
-        fault: FaultSink,
-        x: Option<&DeviceBuffer<f32>>,
+        (fault, written): (FaultSink, &mut narrow::Written),
+        x: &DeviceBuffer<f32>,
         m: usize,
         out: Out<'_>,
     ) -> Result<(), GpuError> {
@@ -1635,14 +1810,14 @@ impl ByName {
             ));
         }
         let whole = at == 0 && stride == rows;
+        let reads = narrow::by_name(ty.ggml(), m, gpu.row_prefetch());
+        let held = reads.is_some_and(|form| {
+            let held = written.holds(form);
+            *written = written.with(form);
+            held
+        });
         match ty.reads() {
             Form::F32 | Form::Q8x32 => {
-                let x = x.ok_or_else(|| {
-                    GpuError::shape(
-                        WHAT,
-                        format!("{name} is {ty}: it reads no filled q8_1 rows"),
-                    )
-                })?;
                 if whole {
                     return launch(gpu, stream, g32, (None, w, name), x, m, y);
                 }
@@ -1653,22 +1828,17 @@ impl ByName {
                 launch(gpu, stream, g32, (None, w, name), x, m, &mut self.stage)?;
                 scatter(stream, &self.stage, (rows, m), y, (at, stride))
             }
-            Form::Q8x128 if cols4::runs(gpu, ty.ggml(), m) => {
+            Form::Q8x128 if reads == Some(Narrow::Interleaved) => {
                 let k = k.ok_or(GpuError::state(WHAT, "the by-name kernels"))?;
                 let act = held_cols(WHAT, &mut self.cols, name, weight.k())?;
                 let cols4 = &k.kgemv.kq.cols4;
-                match x {
-                    Some(x) => cols4.enqueue_quantize(stream, x, m, act, fault)?,
-                    None if act.cols() == m => {}
-                    None => {
-                        return Err(GpuError::shape(
-                            WHAT,
-                            format!(
-                                "{name}: the form was filled with {} columns, not {m}",
-                                act.cols()
-                            ),
-                        ));
-                    }
+                if !held {
+                    cols4.enqueue_quantize(stream, x, m, act, fault)?;
+                } else if act.cols() != m {
+                    return Err(GpuError::shape(
+                        WHAT,
+                        format!("{name}: the form holds {} columns, not {m}", act.cols()),
+                    ));
                 }
                 let site = (kq(w, WHAT, name)?, &*act);
                 if whole {
@@ -1680,7 +1850,7 @@ impl ByName {
             Form::Q8x128 => {
                 let k = k.ok_or(GpuError::state(WHAT, "the by-name kernels"))?;
                 let act = held_act(WHAT, &mut self.acts, name, (weight.k(), m))?;
-                if let Some(x) = x {
+                if !held {
                     gpu.enqueue_quantize_q8_1_on(stream, x, act, fault)?;
                 }
                 let key = (ty, w, name);
@@ -1708,9 +1878,22 @@ impl ByName {
             )),
         }
     }
-}
 
-impl ByName {
+    /// Enqueue the quantization of the `m` rows of `k` values `x` on `stream` for a launch of the
+    /// site `name` that the caller makes: the form it writes. A fault raises into `fault`.
+    pub(crate) fn quantized(
+        &mut self,
+        (gpu, stream): (&Gpu, &cuda_core::CudaStream),
+        name: &str,
+        x: &DeviceBuffer<f32>,
+        (m, k): (usize, usize),
+        fault: FaultSink,
+    ) -> Result<&Q8Act, GpuError> {
+        let act = held_act("site::ByName::quantized", &mut self.acts, name, (k, m))?;
+        gpu.enqueue_quantize_q8_1_on(stream, x, act, fault)?;
+        Ok(act)
+    }
+
     /// Whether `gate` and `up` are NVFP4 sites of one shape: the pair [`ByName::gate_up_swiglu`] runs
     /// as one launch at one column. Any other pair, or a name `w` does not hold, is no such pair (the
     /// caller runs the two projections and the SwiGLU, which name a missing weight themselves).
@@ -1832,6 +2015,9 @@ pub enum SiteWeight<'a> {
     /// Rows `at .. at + n` of the resident weight `name`: one part of a
     /// weight joined at load (`Weights::join_rows`).
     Part { name: &'a str, at: usize, n: usize },
+    /// The NVFP4 planes of the resident weight `name` in `twin`, which the caller wrote there
+    /// ([`Nvfp4Twin::write`]): a site of type [`SiteTy::Nvfp4`], whatever the resident weight's.
+    Twin { name: &'a str, twin: &'a Nvfp4Twin },
 }
 
 impl<'a> SiteWeight<'a> {
@@ -1839,7 +2025,9 @@ impl<'a> SiteWeight<'a> {
     #[must_use]
     pub fn name(self) -> &'a str {
         match self {
-            SiteWeight::Resident(name) | SiteWeight::Part { name, .. } => name,
+            SiteWeight::Resident(name)
+            | SiteWeight::Part { name, .. }
+            | SiteWeight::Twin { name, .. } => name,
         }
     }
 
@@ -1854,6 +2042,10 @@ impl<'a> SiteWeight<'a> {
                          rows of its weight"
                 ),
             )),
+            SiteWeight::Twin { name, .. } if ty != SiteTy::Nvfp4 => Err(GpuError::shape(
+                what,
+                format!("{name} as {ty}: a twin's planes are an nvfp4 site's"),
+            )),
             _ => Ok(()),
         }
     }
@@ -1862,9 +2054,60 @@ impl<'a> SiteWeight<'a> {
     /// them at `None`.
     fn rows(self) -> (&'a str, Part) {
         match self {
-            SiteWeight::Resident(name) => (name, None),
+            SiteWeight::Resident(name) | SiteWeight::Twin { name, .. } => (name, None),
             SiteWeight::Part { name, at, n } => (name, Some((at, n))),
         }
+    }
+
+    /// The resident weight `name`, by its NVFP4 planes where `twin` holds it.
+    #[must_use]
+    pub fn of_twin(name: &'a str, twin: &'a Nvfp4Twin) -> SiteWeight<'a> {
+        if twin.holds(name) {
+            SiteWeight::Twin { name, twin }
+        } else {
+            SiteWeight::Resident(name)
+        }
+    }
+
+    /// The NVFP4 planes the site reads, whole: the resident weight's, or its twin's. A resident weight of
+    /// another type, and rows of one, are refused by name.
+    fn nvfp4(self, what: &'static str, w: &'a Weights) -> Result<Nvfp4Planes<'a>, GpuError> {
+        match self {
+            SiteWeight::Resident(name) => match w.resident(what, name)? {
+                DevWeight::Nvfp4 { qs, e, scales, .. } => {
+                    Ok(Nvfp4Planes::Held(Nvfp4Stack { qs, e, scales }))
+                }
+                _ => Err(GpuError::tensor(what, name, "an NVFP4 weight")),
+            },
+            SiteWeight::Twin { name, twin } => twin.planes(what, name).map(Nvfp4Planes::Twin),
+            SiteWeight::Part { name, .. } => Err(GpuError::shape(
+                what,
+                format!("{name}: rows of an NVFP4 weight, which its products read whole"),
+            )),
+        }
+    }
+}
+
+/// A site's NVFP4 planes ([`SiteWeight::nvfp4`]).
+#[allow(
+    clippy::large_enum_variant,
+    reason = "views on the stack for one launch: a box would allocate in the step"
+)]
+enum Nvfp4Planes<'a> {
+    Held(Nvfp4Stack<'a>),
+    Twin(TwinPlanes<'a>),
+}
+
+impl Nvfp4Planes<'_> {
+    fn weight(&self) -> Gemm32Weight<'_> {
+        Gemm32Weight::Nvfp4Planes(match self {
+            Nvfp4Planes::Held(Nvfp4Stack { qs, e, scales }) => Nvfp4Stack { qs, e, scales },
+            Nvfp4Planes::Twin(t) => Nvfp4Stack {
+                qs: &t.qs,
+                e: &t.e,
+                scales: &t.scales,
+            },
+        })
     }
 }
 
@@ -2061,6 +2304,38 @@ impl WideActs {
         })
     }
 
+    /// [`WideActs::new`]'s q8 forms (`forms.q128`, `forms.q32`) as views of `room`. Refused by name:
+    /// a form past those two, and a room that ends before them.
+    pub fn cut(
+        room: &mut Rooms,
+        forms: WideForms,
+        cols: usize,
+        k: usize,
+    ) -> Result<WideActs, GpuError> {
+        if forms != WideForms::q8(forms.q128, forms.q32) {
+            return Err(GpuError::shape(
+                "WideActs::cut",
+                format!("{forms:?}: a room holds the q8 forms alone"),
+            ));
+        }
+        Ok(WideActs {
+            q128: (forms.q128)
+                .then(|| GemmAct::cut(room, cols, k))
+                .transpose()?,
+            q32: (forms.q32)
+                .then(|| GemmAct32::cut(room, cols, k))
+                .transpose()?,
+            f32: None,
+        })
+    }
+
+    /// The bytes [`WideActs::cut`] takes of a room.
+    pub fn room_bytes(forms: WideForms, cols: usize, k: usize) -> Result<usize, GpuError> {
+        let q128 = forms.q128.then(|| GemmAct::room_bytes(cols, k));
+        let q32 = forms.q32.then(|| GemmAct32::room_bytes(cols, k));
+        Ok(q128.transpose()?.unwrap_or(0) + q32.transpose()?.unwrap_or(0))
+    }
+
     pub fn bytes(&self) -> usize {
         self.q128.as_ref().map_or(0, GemmAct::bytes)
             + self.q32.as_ref().map_or(0, GemmAct32::bytes)
@@ -2112,6 +2387,12 @@ impl WideActs {
             (false, true) => self.q128.as_mut().map(OnlyForm::Blocks128),
             _ => None,
         }
+    }
+
+    /// From here on the q8_1 rows of a unit of `gemm::TWIN_ROWS` columns or more hold FP4 values
+    /// ([`GemmAct::read_as_fp4`]); nothing on a unit with no such rows. Load-time only.
+    pub fn read_as_fp4(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        self.q128.as_mut().map_or(Ok(()), |a| a.read_as_fp4(gpu))
     }
 
     /// The forms as views.
@@ -2177,6 +2458,7 @@ impl WideActsMut<'_> {
                 "the unit's q8_1 blocks of 128 (a K-quant site reads them)",
             ))?;
             gpu.enqueue_quantize_gemm(x, m, a, sink)?;
+            a.round_fp4(gpu.stream(), m)?;
         }
         if want.q32 {
             let a = self.q32.as_deref_mut().ok_or(GpuError::state(
@@ -2361,13 +2643,12 @@ fn gemm_into(
     let launched = match ty {
         SiteTy::Nvfp4 | SiteTy::Q2_0 => {
             dense()?;
+            let planes;
             let w = if ty == SiteTy::Q2_0 {
                 Gemm32Weight::Q2_0File(kq(w, WHAT, name)?)
             } else {
-                let DevWeight::Nvfp4 { qs, e, scales, .. } = w.resident(WHAT, name)? else {
-                    return Err(GpuError::tensor(WHAT, name, "an NVFP4 weight"));
-                };
-                Gemm32Weight::Nvfp4Planes(Nvfp4Stack { qs, e, scales })
+                planes = src.nvfp4(WHAT, w)?;
+                planes.weight()
             };
             let g32 = k.g32(
                 WHAT,
@@ -2696,7 +2977,8 @@ pub(crate) fn resident_gemm_norm_gate(
             let stream = gpu.stream();
             match (wants.q128, wants.q32, q128, out.as_deref_mut()) {
                 (true, false, Some(a), _) if !mma => {
-                    norm.enqueue_norm_gate_into(stream, args, NormOut::Q128(a))?;
+                    norm.enqueue_norm_gate_into(stream, args, NormOut::Q128(&mut *a))?;
+                    a.round_fp4(stream, m)?;
                 }
                 (false, true, _, Some(o)) if !mma && !o.has_native_form() => {
                     norm.enqueue_norm_gate_into(stream, args, NormOut::Q32(&mut *o))?;
@@ -3228,9 +3510,71 @@ pub fn gated(
     )
 }
 
+/// A gated block whose three matrices are read as NVFP4: each the resident one, or the twin's planes of a
+/// resident low-bit one ([`Nvfp4Twin`]).
+pub struct TwinBlock<'a> {
+    pub w: &'a Weights,
+    pub route: &'a GemmRoute,
+    /// The gate, up and down.
+    pub sites: [&'a str; 3],
+    pub ff: usize,
+    pub hidden: usize,
+}
+
+/// [`gated`] over `blk` for the first `m` columns of `x` under the plain gate·up: the gate's and the up's planes
+/// written into the twin, the fused launch into `act`, the down's planes, the down GEMM into `y`. A down may
+/// share its slot with the gate or the up, not those two with each other. Refused by name: what the fused launch
+/// refuses ([`SwigluRows::fused`]), and a resident site the twin does not hold that is no NVFP4 weight.
+pub fn gated_twin(
+    gpu: &Gpu,
+    k: &WideKernels<'_>,
+    (blk, twin): (&TwinBlock<'_>, &mut Nvfp4Twin),
+    (x, m): (&WideIn<'_>, usize),
+    (act, order): (&mut GemmAct32, BlockOrder),
+    y: &mut DeviceBuffer<f32>,
+    fault: FaultSink,
+) -> Result<(), GpuError> {
+    let [gate, up, down] = blk.sites;
+    for name in [gate, up] {
+        twin.write_held(gpu, blk.w, name)?;
+    }
+    gate_up_fused(gpu, k, &blk.over(twin), (x, m), (&mut *act, order), fault)?;
+    twin.write_held(gpu, blk.w, down)?;
+    let h = WideIn {
+        q128: None,
+        q32: Some(&*act),
+        f32: None,
+    };
+    let blk = blk.over(twin);
+    let table = (blk.route, GemmInput::PerSlot);
+    gemm(gpu, k, blk.at(blk.down), blk.hidden, &h, table, m, y)
+}
+
+impl<'a> TwinBlock<'a> {
+    fn over<'b>(&self, twin: &'b Nvfp4Twin) -> Gated<'b>
+    where
+        'a: 'b,
+    {
+        let [gate, up, down] = self
+            .sites
+            .map(|name| (SiteTy::Nvfp4, SiteWeight::of_twin(name, twin)));
+        Gated {
+            w: self.w,
+            route: self.route,
+            gate,
+            up,
+            down,
+            ff: self.ff,
+            hidden: self.hidden,
+            rule: Act::SiluMul,
+            input: GemmInput::PerSlot,
+        }
+    }
+}
+
 /// A [`gated`] block's gate, up and SwiGLU over the first `m` columns of `x` as
 /// the fused NVFP4 launch into `act`. Refused by name: a rule other than the
-/// plain gate·up, a site that is not a resident NVFP4 weight, a table not
+/// plain gate·up, a site with no NVFP4 planes ([`SiteWeight::nvfp4`]), a table not
 /// filled for the `m` columns, and what the launch refuses.
 fn gate_up_fused(
     gpu: &Gpu,
@@ -3256,18 +3600,7 @@ fn gate_up_fused(
             ),
         ));
     }
-    let planes = |(ty, src): (SiteTy, SiteWeight<'_>)| match src {
-        SiteWeight::Resident(name) => match blk.w.resident(WHAT, name)? {
-            DevWeight::Nvfp4 { qs, e, scales, .. } => {
-                Ok(Gemm32Weight::Nvfp4Planes(Nvfp4Stack { qs, e, scales }))
-            }
-            _ => Err(GpuError::tensor(WHAT, name, "an NVFP4 weight")),
-        },
-        SiteWeight::Part { .. } => Err(GpuError::shape(
-            WHAT,
-            format!("{} is {ty}, not a resident NVFP4 weight", src.name()),
-        )),
-    };
+    let (gate, up) = (blk.gate.1.nvfp4(WHAT, blk.w)?, blk.up.1.nvfp4(WHAT, blk.w)?);
     let x32 = x.q32.ok_or(GpuError::state(
         WHAT,
         "the gate and up's columns in the native FP4 form",
@@ -3275,7 +3608,7 @@ fn gate_up_fused(
     k.g32(WHAT, "the 32-value kernels")?
         .enqueue_gate_up_fused32(
             gpu.stream(),
-            [planes(blk.gate)?, planes(blk.up)?],
+            [gate.weight(), up.weight()],
             blk.ff,
             (x32, blk.route, blk.input),
             act,
@@ -3376,7 +3709,8 @@ fn swiglu(
                 .as_deref_mut()
                 .ok_or_else(|| lacks("q8_1 blocks of 128"))?;
             k.gemm
-                .enqueue_swiglu_act_quant(stream, g, u, blk.rule, cols, a, fault)
+                .enqueue_swiglu_act_quant(stream, g, u, blk.rule, cols, a, fault)?;
+            a.round_fp4(stream, cols)
         }
         SwigluLaunch::Q32Plain => {
             let a = rows
@@ -3421,15 +3755,33 @@ fn swiglu(
 #[cfg(test)]
 mod tests {
     use super::{
-        Form, Order, SiteTy, SwigluLaunch, WideActs, WideForms, WideKernels, by_name_extra,
-        file_site, gemm_weight, kgemv_order, reads_at, reads_wide, swiglu_launch,
+        Form, Order, SiteTy, SwigluLaunch, WideActs, WideForms, WideKernels, a16_with_kv_fits,
+        by_name_extra, file_site, gemm_weight, kgemv_order, reads_at, reads_wide, swiglu_launch,
     };
     use crate::gemm::{Gemm32Kernels, GemmKernels, GemmWeight, MmaForm};
     use crate::kquant::Act;
     use gguf::Split;
-    use gguf::quant::GgmlType;
+    use gguf::quant::{GgmlType, dequant_row};
     use gguf::write::{Layout, TensorDecl};
     use model::placement::kernels;
+
+    /// K and V run beside q where q is one of the low-bit types at whole super-blocks and both are Q8_0: an NVFP4, Q4_K or
+    /// Q8_0 q, a k or v of another type and a width of half a super-block each run their launches.
+    ///
+    /// FAIL-first: the fit answering for `kv[0]` alone takes a Q8_0 k beside a Q4_K v.
+    #[test]
+    fn k_and_v_run_beside_a_low_bit_q_where_both_are_q8_0() {
+        let q8 = SiteTy::Q8_0;
+        for ty in [SiteTy::Iq3S, SiteTy::Iq2Xxs, SiteTy::Q3K, SiteTy::Q2K] {
+            assert!(a16_with_kv_fits(ty, [q8; 2], 6656), "{ty}");
+            assert!(!a16_with_kv_fits(ty, [q8; 2], 6656 + 128), "{ty}");
+            assert!(!a16_with_kv_fits(ty, [q8, SiteTy::Q4K], 6656), "{ty}");
+            assert!(!a16_with_kv_fits(ty, [SiteTy::Q4K, q8], 6656), "{ty}");
+        }
+        for ty in [SiteTy::Nvfp4, SiteTy::Q4K, q8] {
+            assert!(!a16_with_kv_fits(ty, [q8; 2], 6656), "{ty}");
+        }
+    }
 
     /// A site's activation form is the kernel table's for its type at any width, except NVFP4,
     /// whose gemv reads whole q8_1 super-blocks of 256 values: at a width they do not divide (the
@@ -3454,16 +3806,19 @@ mod tests {
         assert_eq!(reads_at(SiteTy::Nvfp4, 4096), Form::Q8x128);
     }
 
-    /// The wide arm's form is the type's own except NVFP4's: its GEMM reads the q8 blocks of 32
-    /// where its gemv reads the q8_1 rows, so a unit that holds an NVFP4 site holds the q8 blocks
-    /// of 32 and no q8_1 blocks of 128 for it, at any width of its 64-value blocks.
+    /// The wide arm's form is the type's own except NVFP4's and Q2_0's: their GEMMs read the q8
+    /// blocks of 32 where their gemvs read the q8_1 rows, so a unit that holds such a site holds
+    /// the q8 blocks of 32 and no q8_1 blocks of 128 for it, at any width of its 64-value blocks.
+    /// The FP4 columns beside them are NVFP4's alone.
     ///
-    /// FAIL-first: `reads_wide` answering `ty.reads()` for NVFP4 wants the q8_1 blocks of 128 and
-    /// none of 32.
+    /// FAIL-first: `reads_wide` answering `ty.reads()` for NVFP4 or Q2_0 wants the q8_1 blocks of
+    /// 128 and none of 32.
     #[test]
     fn an_nvfp4_site_wants_the_q32_rows_on_the_wide_arm() {
         for &ty in SiteTy::ALL {
-            let want = if ty == SiteTy::Nvfp4 {
+            // PIN(2026-12-31): Q2_0 joined NVFP4 with its dense entry, whose wide launch is
+            // `Gemm32Weight::Q2_0File` over `GemmAct32`.
+            let want = if matches!(ty, SiteTy::Nvfp4 | SiteTy::Q2_0) {
                 Form::Q8x32
             } else {
                 ty.reads()
@@ -3475,6 +3830,7 @@ mod tests {
             ..WideForms::q8(false, true)
         };
         assert_eq!(WideActs::wants(SiteTy::Nvfp4), nvfp4);
+        assert_eq!(WideActs::wants(SiteTy::Q2_0), WideForms::q8(false, true));
         assert_eq!(
             WideActs::wants_of(&[SiteTy::Nvfp4, SiteTy::Nvfp4, SiteTy::Nvfp4]),
             nvfp4
@@ -3879,10 +4235,15 @@ mod tests {
     /// [`super::kgemv_tokens_on`] over several columns is each column's own launch ([`super::kgemv`]
     /// at one column), bit for bit and token-major, for every K-quant a dense site runs: a pass of
     /// several rows takes a site in one launch and stays the steps it stands for. Q5_K runs as a
-    /// device of either kind picks its one-column form. Rows past the columns stay as they were.
+    /// device of either kind picks its one-column form. Rows past the columns stay as they were. A
+    /// column's rows are the host's f64 dots of the dequantized rows with its values, within the rounding of
+    /// its q8_1 form, and [`kgemv_rows`](super::kgemv_rows) writes the same bits row-major from a form of
+    /// eight columns narrowed to the launch's (the draft head's launch).
     ///
     /// Mutants: the token-major copy left out (Q3_K, Q4_K and Q6_K rows land across the columns); a
-    /// column's partial taken for another's in `walk::store_token_major` (Q5_K read once).
+    /// column's partial taken for another's in `walk::store_token_major` (Q5_K read once); the copy's two
+    /// counts exchanged in `kgemv_rows` (Q5_K: "into rows: column 0 is not its own launch"); the form left
+    /// at its eight columns ("into rows: past").
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_a_k_quant_site_over_several_columns_is_each_columns_launch() {
@@ -3977,6 +4338,60 @@ mod tests {
                     alone[0] != alone[1],
                     "{ty} {n_sb}: two columns of one value"
                 );
+                let mut row = vec![0.0f32; k];
+                for r in 0..ROWS {
+                    let at = r * n_sb * sb;
+                    dequant_row(ty, &bytes[at..at + n_sb * sb], &mut row).expect("a row");
+                    for (c, got) in alone.iter().enumerate() {
+                        let terms = row
+                            .iter()
+                            .zip(&x[c * k..])
+                            .map(|(&w, &x)| f64::from(w) * f64::from(x));
+                        let want: f64 = terms.clone().sum();
+                        let scale = terms.map(|t| t * t).sum::<f64>().sqrt();
+                        let got = f64::from(f32::from_bits(got[r]));
+                        assert!(
+                            (got - want).abs() <= 0.03 * scale + 1e-6,
+                            "{ty} {n_sb}, column {c}, row {r}: {got}, the host's {want} ({scale})"
+                        );
+                    }
+                }
+                let held = cuda_core::DeviceBuffer::from_host(stream, &x).expect("x");
+                let mut act = crate::Q8Act::with_k(stream, COLS, k).expect("the form");
+                assert!(act.take_cols(COLS + 1).is_err() && act.take_cols(0).is_err());
+                for (form, kernels) in &forms {
+                    for m in 1..=COLS {
+                        act.take_cols(m).expect("a narrower form");
+                        gpu.enqueue_quantize_q8_1(&held, &mut act)
+                            .expect("quantize");
+                        let rows = vec![SENT; (COLS + 1) * ROWS];
+                        let mut stage =
+                            cuda_core::DeviceBuffer::from_host(stream, &rows).expect("the stage");
+                        let mut y = cuda_core::DeviceBuffer::from_host(stream, &rows).expect("y");
+                        super::kgemv_rows(
+                            &gpu,
+                            kernels,
+                            (site, &w, &name),
+                            &act,
+                            gpu.unlabelled_sink(),
+                            &mut stage,
+                            &mut y,
+                        )
+                        .expect("the launch");
+                        let y = y.to_host_vec(stream).expect("rows");
+                        assert!(
+                            y[m * ROWS..].iter().all(|&v| v == SENT),
+                            "{ty}, {n_sb} super-blocks, {m} columns, {form}, into rows: past"
+                        );
+                        for (c, want) in alone.iter().take(m).enumerate() {
+                            assert!(
+                                (0..ROWS).all(|r| y[r * m + c].to_bits() == want[r]),
+                                "{ty}, {n_sb} super-blocks, {m} columns, {form}, into rows: column \
+                                 {c} is not its own launch"
+                            );
+                        }
+                    }
+                }
                 for (form, kernels) in &forms {
                     for m in 1..=COLS {
                         let got = run(kernels, &x[..m * k], m);
@@ -3992,6 +4407,100 @@ mod tests {
             }
         }
         assert!(gpu.take_fault().expect("the fault word").is_none());
+    }
+
+    /// A gemv behind a gated norm that wrote its quantized rows leaves the bits it leaves over the f32
+    /// rows of the plain norm: every type whose gemv reads q8_1 rows, over 1 to 8 rows, in the form
+    /// [`super::ByName::form`] hands the norm. The gemv is given rows of NaN, which it may not read.
+    ///
+    /// Mutants: `part_on` quantizing whatever `written` holds (the fault word, at the first type);
+    /// `narrow::filled` by the columns one after another at any count (Q2_K at 2 rows: "no q8_1 form of
+    /// 2 columns").
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_gemv_reads_the_form_a_norm_before_it_wrote() {
+        use super::{BY_NAME_COLS as COLS, ByName, ByNameKernels, Out};
+        use crate::card_leg::tests::{stack_bytes, words_of};
+        use crate::linear::norm_gate::{GdnGate, NormGateArgs, NormGateKernels};
+        use crate::overlap::tests::bits;
+        use cuda_core::DeviceBuffer;
+        use model::placement::kernels::narrow;
+        const ROWS: usize = 32;
+        const N_V: usize = 6;
+        const K: usize = 128 * N_V;
+        let gpu = crate::Gpu::new().expect("a card");
+        let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+        let kernels = ByNameKernels::load(&gpu).expect("the kernels");
+        let norm = NormGateKernels::load(gpu.context()).expect("the norm");
+        let mut rng = crate::span_test::Lcg(0x5eed_0057);
+        let mut values = |n: usize| {
+            let v: Vec<f32> = (0..n).map(|_| rng.half_to_one_and_a_half() - 1.0).collect();
+            DeviceBuffer::from_host(stream, &v).expect("values")
+        };
+        let (o, z, gain) = (values(COLS * K), values(COLS * K), values(128));
+        let nan = DeviceBuffer::from_host(stream, &vec![f32::NAN; COLS * K]).expect("rows");
+        let mut y = DeviceBuffer::<f32>::zeroed(stream, COLS * K).expect("the norm's rows");
+        let mut seen = 0;
+        for ty in gguf::QROWS.iter().map(|r| r.ty) {
+            if narrow::by_name(ty, 1, false).is_none() || ty == GgmlType::NVFP4 {
+                continue;
+            }
+            seen += 1;
+            let words = words_of(&stack_bytes(ty, ROWS, K, 0x5eed + seen), ROWS);
+            let held = crate::weights::DevWeight::KQuant {
+                ty,
+                w: crate::DeviceTensor::upload(stream, &words, ROWS, words.len() / ROWS)
+                    .expect("the matrix"),
+                k: K,
+            };
+            let mut w = crate::weights::Weights::default();
+            w.insert_derived("derived.site".to_owned(), held)
+                .expect("a free name");
+            let site = (&w, "derived.site");
+            let mut by = ByName::for_sites(&gpu, &w, [site.1], COLS).expect("the forms");
+            for m in 1..=COLS {
+                let k = (Some(&kernels), None);
+                let mut run = |filled: bool| {
+                    let mut out = DeviceBuffer::<f32>::zeroed(stream, m * ROWS).expect("out");
+                    let args = NormGateArgs {
+                        o: &o,
+                        z: &z,
+                        w: &gain,
+                        gate: GdnGate::Sigmoid,
+                        eps: 1e-6,
+                        n_v: N_V,
+                        m,
+                        fault: sink,
+                        y: &mut y,
+                    };
+                    let to = Out::whole(&mut out);
+                    if filled {
+                        let (form, mut written) = by
+                            .form(&gpu, site, m)
+                            .unwrap_or_else(|e| panic!("{ty}, {m} rows: {e}"))
+                            .expect("a form");
+                        norm.enqueue_norm_gate_into(stream, args, form)
+                            .expect("the norm that writes the form");
+                        let to_sink = (sink, &mut written);
+                        by.part_on(&gpu, stream, k, site, to_sink, &nan, m, to)
+                    } else {
+                        norm.enqueue_norm_gate(stream, args).expect("the norm");
+                        by.gemv_on(&gpu, stream, k, site, sink, &y, m, to)
+                    }
+                    .unwrap_or_else(|e| panic!("{ty}, {m} rows, filled {filled}: {e}"));
+                    let fault = gpu.take_fault().expect("the fault word");
+                    assert!(
+                        fault.is_none(),
+                        "{ty}, {m} rows, filled {filled}: {fault:?}"
+                    );
+                    bits(stream, &out)
+                };
+                let want = run(false);
+                assert!(want.iter().any(|&v| v << 1 != 0), "{ty}, {m} rows: zeros");
+                assert!(run(true) == want, "{ty}, {m} rows: other values");
+            }
+        }
+        assert!(seen >= 14, "{seen} types");
     }
 
     /// A unit holds the forms its sites read, f32 rows included: the SwiGLU

@@ -168,8 +168,10 @@
 //!
 //! The model opens as `generate_ds41`'s does (`app::Loaded`, then
 //! `Loaded::ready`), and `BLOOMERY_DRAFT=lookup|dspark` serves its draft the
-//! same way (`shared/ds41_draft.rs`): the DSpark draft's file is
-//! `$BLOOMERY_DSPARK_MODEL` and its card `BLOOMERY_DSPARK_CARD` (a card of
+//! same way (`shared/ds41_draft.rs`); unset, the DSpark draft beside the model
+//! file serves where the start leaves it room ([`find_draft`]), and `off`
+//! leaves it out. The DSpark draft's file is
+//! `$BLOOMERY_DSPARK_MODEL`, else the one beside the model, and its card `BLOOMERY_DSPARK_CARD` (a card of
 //! the plan, which reserves the draft's bytes there: unset, the tier card
 //! under `bp`, else the stage when it is the only card, else the other card as
 //! a reserve-only member of the plan),
@@ -245,22 +247,25 @@ use bloomery_gpu_gates::bind::{
     cache_identity, call_token, model_props, parallel_line, placement_of,
 };
 use bloomery_gpu_gates::ds41_r8;
-use bloomery_gpu_gates::generate::{DraftSeat, Lane, Place, lane_at, mode_name, stage_host_page};
+use bloomery_gpu_gates::generate::{
+    DraftSeat, DraftYield, Lane, Place, draft_yield, lane_at, mode_name, stage_host_page,
+};
 use bloomery_gpu_gates::need;
 use bloomery_gpu_gates::record::{self, Record};
 use bloomery_gpu_gates::residency38::{Seqs, checkpoints_reserved, reserve_checkpoints};
 use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::vision_seat;
 use bloomery_gpu_gates::{GateError, ref_model_path, residency};
-use bloomery_levers::{KvHost, ResidencyAt, ResidencyPick, ResidencyWhy};
+use bloomery_levers::{DraftSeats, KvHost, ResidencyAt, ResidencyPick, ResidencyWhy};
 use gguf::Split;
 use model::arch::deepseek41::hparams::Model as Hp41Model;
 use model::arch::deepseek41::place::{PlaceError, PlanInputs};
 use model::arch::dspark::DraftHparams;
-use model::placement::ctx_ask::{DEFAULT_SLOTS, Probe};
+use model::placement::ctx_ask::{DEFAULT_SLOTS, Probe, Rule};
 use model::placement::workstation::{HostNeed, TierBatchBytes};
 use model::placement::{Machine, Plan, PlanLevers};
 use refset::arch::deepseek41::VERIFIED_POSITIONS;
+use refset::arch::draft::{dflash_beside_unset, dspark_lever};
 use runtime::prompt::CallEnd;
 use runtime::width::Mode as WidthMode;
 use runtime::{Target, Want};
@@ -493,7 +498,10 @@ pub(crate) fn check(
                 WidthMode::of(levers.mtp_width())?;
                 bloomery_gpu_gates::bind::refuse_plain_width(
                     levers,
-                    (draft == Draft::Off).then_some("BLOOMERY_DRAFT is unset"),
+                    (draft == Draft::Off).then_some(match levers.draft() {
+                        None => "BLOOMERY_DRAFT is unset",
+                        Some(_) => "BLOOMERY_DRAFT=off",
+                    }),
                 )?;
                 let traced = levers.route_trace().is_some();
                 let (slots, _) = slot_count((a.parallel, a.auto.is_some()), draft, traced)?;
@@ -637,6 +645,81 @@ fn vision_of(
         .check_before_model(bloomery_gpu_gates::model_file::hf_repo().is_some())
 }
 
+/// Where V4.1's DSpark draft comes from, for the start that found none.
+const DRAFT_FILE: &str = "V4.1's is dspark-*.gguf of \
+     huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF: put it beside the model \
+     file, or name it with BLOOMERY_DSPARK_MODEL";
+
+/// A draft file's header and hyperparameters, and the seat the plan makes for it.
+type FoundDraft = ((Split, DraftHparams), DraftSeat);
+
+/// Prints why a start with `BLOOMERY_DRAFT` unset serves no DSpark draft: it goes on with plain steps.
+fn draft_gives_way(why: &str) {
+    Record::new(&record::DRAFT_UNSET_HYBRID)
+        .w("draft", "off")
+        .w("why", why)
+        .eprint();
+}
+
+/// The DSpark draft a start with `BLOOMERY_DRAFT` unset may serve, its file and its seat in the plan:
+/// the one beside the model file `split` at `path` ([`dflash_beside_unset`]), or the one
+/// `$BLOOMERY_DSPARK_MODEL` names. A draft found so gives way, by name, to what it cannot serve
+/// beside: several slots, the route levers a draft is refused beside, and images (`images`: an
+/// encoder is served). A V4.1 start that finds none says where one comes from.
+fn find_draft(
+    a: &Args,
+    levers: &bloomery_levers::Levers,
+    (path, split, model): (&Path, &Split, Hp41Model),
+    images: bool,
+) -> Result<Option<FoundDraft>, GateError> {
+    if levers.draft().is_some() {
+        return Ok(None);
+    }
+    if dspark_lever().is_none() {
+        match dflash_beside_unset(path, split) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                if model == Hp41Model::Deepseek41 {
+                    draft_gives_way(&format!("none beside {}: {DRAFT_FILE}", path.display()));
+                }
+                return Ok(None);
+            }
+            Err(why) => {
+                draft_gives_way(&why);
+                return Ok(None);
+            }
+        }
+    }
+    let why = if a.auto.is_some() {
+        "--parallel auto: the draft serves one slot".to_owned()
+    } else if let Some(n) = a.parallel.filter(|&n| n > 1) {
+        format!("--parallel {n}: the draft serves one slot")
+    } else if levers.route_trace().is_some() {
+        "BLOOMERY_ROUTE_TRACE records one-row steps, the draft runs two-row passes".to_owned()
+    } else if levers.route_topk().is_some()
+        || levers.route_mask().is_some()
+        || levers.route_census().is_some()
+    {
+        "BLOOMERY_ROUTE_TOPK, _MASK and _CENSUS: no draft runs beside them".to_owned()
+    } else if images {
+        "the image encoder is served, and no image prompt runs beside the draft (--no-mmproj leaves \
+         the encoder out)"
+            .to_owned()
+    } else {
+        // The card is the user's to name, so a name no card has stops the start; a file the plan
+        // cannot seat gives way.
+        dspark::draft_card(a.place)?;
+        let seated = dspark::draft_hparams(path)
+            .and_then(|file| Ok((dspark::draft_seat(a.place, &file.0, path)?, file)));
+        match seated {
+            Ok((seat, file)) => return Ok(Some((file, seat))),
+            Err(e) => e.to_string(),
+        }
+    };
+    draft_gives_way(&why);
+    Ok(None)
+}
+
 /// Loads the model, and the embedding model `side` names beside it, and serves until the listener
 /// or the engine fails; `Ok` carries why the server ended.
 pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateError> {
@@ -677,20 +760,20 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     };
     let residency = levers.residency_at(at);
     let cfg = body::OpenCfg::from_levers_at(&levers, at)?;
-    let draft = Draft::from_levers(&levers)?;
+    let mut draft = Draft::from_levers(&levers)?;
     let width = WidthMode::of(levers.mtp_width())?;
-    let (slots, from) = slot_count(
+    let (mut slots, mut from) = slot_count(
         (a.parallel, a.auto.is_some()),
         draft,
         levers.route_trace().is_some(),
     )?;
+    let path = ref_model_path()?;
     // The draft's file is read before the target's load, which takes a minute.
-    let draft_file = match draft {
-        Draft::Dspark => Some(dspark::draft_hparams()?),
+    let mut draft_file = match draft {
+        Draft::Dspark => Some(dspark::draft_hparams(&path)?),
         Draft::Off | Draft::Lookup => None,
     };
-    let path = ref_model_path()?;
-    let reserve = match &draft_file {
+    let mut reserve = match &draft_file {
         Some((d, _)) => Some(dspark::draft_seat(a.place, d, &path)?),
         None => None,
     };
@@ -783,22 +866,35 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         .filter_map(|i| split.shard_path(i).map(Path::to_path_buf))
         .collect();
     let tier_batch = place::tier_batch(a.place, &inputs.hp);
-    // The context the load takes with the encoder's reserve `vision` and the side model's
-    // (`place::ctx_choice`) at the `asked` context and slots: asked once for a projector's cost,
-    // once for `--parallel auto`'s one-slot ask, once for the load.
+    // The context the load takes with the draft's `reserve`, the encoder's `vision` and the side
+    // model's (`place::ctx_choice`) at the `asked` context and slots: asked once for a projector's
+    // cost, once for a found draft's, once for `--parallel auto`'s one-slot ask, once for the load.
     let held = |vision: Option<u64>| Beside {
         image: vision,
         embedding,
     };
-    let ctx_of = |vision: Option<u64>, asked: (Option<usize>, NonZeroUsize)| {
-        place::ctx_choice(
-            &split,
-            &inputs,
-            a.place,
-            (reserve, tier_batch, held(vision)),
-            asked,
-            &cfg.place,
-        )
+    let ctx_of =
+        |reserve: Option<DraftSeat>, vision: Option<u64>, asked: (Option<usize>, NonZeroUsize)| {
+            place::ctx_choice(
+                &split,
+                &inputs,
+                a.place,
+                (reserve, tier_batch, held(vision)),
+                asked,
+                &cfg.place,
+            )
+        };
+    // What the plan of those reserves at `ctx` positions a slot gives the text model: asked for a
+    // projector the `--hf` repo picked, and for a found draft.
+    let cost_at = |reserve: Option<DraftSeat>,
+                   vision: Option<u64>,
+                   (ctx, slots): (u64, NonZeroUsize)|
+     -> Result<vision_seat::Cost, GateError> {
+        let mut machine = a.place.machine(reserve, tier_batch)?(inputs.model.layers);
+        beside::reserve_on(&mut machine, held(vision));
+        reserve_checkpoints(&mut machine, Seqs::none(slots.get()), ctx)?;
+        let plan = inputs.plan_with_slots(&machine, ctx, &cfg.place, slots)?;
+        Ok(vision_seat::Cost::of(&plan, ctx))
     };
     // The encoder's file is read before the plan, which reserves its bytes, and held against the
     // text model's embedding width and vocabulary.
@@ -815,22 +911,10 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         &a.vision,
         |v| {
             let vision = v.and_then(|v| v.seat.reserve);
-            let ctx = ctx_of(None, (a.ctx, slots))?.slot_ctx;
-            let cost_with = |vision: Option<u64>| -> Result<_, GateError> {
-                let mut machine = a.place.machine(reserve, tier_batch)?(inputs.model.layers);
-                beside::reserve_on(
-                    &mut machine,
-                    Beside {
-                        image: vision,
-                        embedding,
-                    },
-                );
-                reserve_checkpoints(&mut machine, Seqs::none(slots.get()), ctx)?;
-                let plan = inputs.plan_with_slots(&machine, ctx, &cfg.place, slots)?;
-                Ok(vision_seat::Cost::of(&plan, ctx))
-            };
+            let ctx = ctx_of(reserve, None, (a.ctx, slots))?.slot_ctx;
+            let cost_with = |vision| cost_at(reserve, vision, (ctx, slots));
             match cost_with(vision) {
-                Err(_) if vision.is_some() && ctx_of(vision, (a.ctx, slots)).is_ok() => {
+                Err(_) if vision.is_some() && ctx_of(reserve, vision, (a.ctx, slots)).is_ok() => {
                     cost_with(None)
                 }
                 r => r,
@@ -844,6 +928,44 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     #[cfg(not(feature = "vision"))]
     let seated: Option<&vision_seat::Opened> = None;
     let vision_reserve = seated.and_then(|v| v.seat.reserve);
+    // The draft found beside the model serves unless it takes half the context or more
+    // ([`draft_yield`]), as the other seats' unset drafts do, or any expert's seat on the cards
+    // ([`DraftSeats`]).
+    if let Some((file, seat)) = find_draft(
+        &a,
+        &levers,
+        (&path, &split, inputs.hp.model),
+        seated.is_some(),
+    )? {
+        let chosen = draft_yield::<PlaceError, _, _>(
+            true,
+            ctx_of(Some(seat), vision_reserve, (a.ctx, slots)),
+            |c| {
+                matches!(c.rule, Rule::Fitted { .. })
+                    .then(|| usize::try_from(c.slot_ctx).ok())
+                    .flatten()
+            },
+            || {
+                let plain = ctx_of(None, vision_reserve, (a.ctx, slots))?;
+                let ctx = usize::try_from(plain.slot_ctx)?;
+                Ok((plain, ctx, seat.reserve.bytes))
+            },
+        )?;
+        match chosen {
+            DraftYield::Yield(_, y) => record::draft_yield(&y).eprint(),
+            DraftYield::Keep(c) => {
+                let at = (c.slot_ctx, slots);
+                let with = cost_at(Some(seat), vision_reserve, at)?.card_experts;
+                let without = cost_at(None, vision_reserve, at)?.card_experts;
+                if let Some(y) = DraftSeats::of(with, without) {
+                    draft_gives_way(&y.to_string());
+                } else {
+                    (draft, draft_file, reserve) = (Draft::Dspark, Some(file), Some(seat));
+                    (slots, from) = slot_count((a.parallel, false), draft, false)?;
+                }
+            }
+        }
+    }
     // `--parallel auto`'s count ([`AutoSlots::count`]) over the plan of the placement, the draft
     // and the encoder chosen at one slot.
     let (slots, asked) = match a.auto.filter(|_| from == SlotsFrom::Auto) {
@@ -852,7 +974,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             let (n, total) = auto.count::<PlaceError, _>(
                 false,
                 |set| {
-                    let one = ctx_of(vision_reserve, (set, NonZeroUsize::MIN))?;
+                    let one = ctx_of(reserve, vision_reserve, (set, NonZeroUsize::MIN))?;
                     Ok((usize::try_from(one.slot_ctx)?, one.rule, ()))
                 },
                 |(), n, ctx| {
@@ -879,14 +1001,14 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         Draft::Dspark => Some(PAIR_ROWS),
     };
     let pass = Pass::of_body::<Body>(slots.get(), true, window);
-    let chosen = ctx_of(vision_reserve, (asked, slots))?;
+    let chosen = ctx_of(reserve, vision_reserve, (asked, slots))?;
     let ctx = usize::try_from(chosen.slot_ctx)?;
     // The encoder stays on. When its reserve lowers the context, the `ctx`
     // line names both ([`bloomery_levers::RungCost`]). The same context adds
     // nothing.
     let mut ctx_line = chosen.line();
     if let Some(bytes) = vision_reserve {
-        let plain = ctx_of(None, (asked, slots))?;
+        let plain = ctx_of(reserve, None, (asked, slots))?;
         let image = bloomery_levers::Reserve::ImageEncoder;
         if let Some(note) =
             bloomery_levers::RungCost::of(image, chosen.slot_ctx, plain.slot_ctx, bytes)
@@ -1560,7 +1682,10 @@ impl V41 {
             Loaded::<Body>::from_model(m, cfg, u32::try_from(a.ctx)?).watched(log.card_watch()?)?;
         let spark = match a.draft_file.as_ref().zip(a.reserve) {
             Some((file, reserve)) => {
-                let (d, load) = open_dspark(&mut loaded, file, &a.path, WHAT, a.place, reserve)?;
+                // SAFETY: the seat's every call of the draft is beside a call of this session, whose
+                // model is loaded once, and dropping the draft launches nothing.
+                let (d, load) =
+                    unsafe { open_dspark(&mut loaded, file, &a.path, WHAT, a.place, reserve) }?;
                 load.eprint();
                 Some(d)
             }
@@ -1591,7 +1716,7 @@ impl V41 {
                 d,
                 a.width,
                 &mut log,
-                dspark::draft_path().ok(),
+                dspark::draft_path(&a.path).ok(),
             )?,
             (Draft::Dspark, None) => {
                 return Err("bloomery-serve-ds41: the DSpark draft did not load".into());
@@ -1651,12 +1776,10 @@ impl V41 {
     }
 
     /// How the prompt call since the last one ran under `BLOOMERY_PREFILL_BULK`, on stderr:
-    /// in bulk, or in the default groups and why. Nothing where the load runs no pass.
+    /// in bulk, or in the default groups and why. Nothing where the load runs no pass; a pass that
+    /// goes off for good says so itself, in the call it does.
     fn print_bulk(&mut self) -> Result<(), GateError> {
         let body = self.s.model_mut().body_parts(WHAT)?.2;
-        if let Some(why) = body.take_bulk_refusal() {
-            eprintln!("bulk prompt pass: off from this call on ({why})");
-        }
         if let Some(st) = body.take_bulk_stats() {
             eprintln!("bulk prompt pass: {}", st.loans);
             if st.lane.experts > 0 {

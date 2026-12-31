@@ -9,22 +9,23 @@ pub use crate::arch::names::{output, output_norm, token_embd};
 
 /// The mixer's input norm: an RMS norm whose weight multiplies as it is (no `1 +`).
 pub const ATTN_NORM: &str = "attn_norm.weight";
-/// The mixer's reader of the three residual streams: one logit a stream.
-pub const ATTN_CONN_READ: &str = "attn_conn_read.weight";
-/// The mixer's writer: one write logit a stream.
-pub const ATTN_CONN_WRITE: &str = "attn_conn_write.weight";
-/// The mixer's writer's discount: one retention logit a stream.
-pub const ATTN_CONN_KEEP: &str = "attn_conn_keep.weight";
+/// The mixer's reader of the three residual streams: one factor a stream, the logistic of the
+/// checkpoint's `read_logit` ([`super::wide::read_factor`]).
+pub const ATTN_CONN_READ: &str = "hc_attn_read.weight";
+/// The mixer's writer: what a stream takes of the update ([`super::wide::write_factor`]).
+pub const ATTN_CONN_WRITE: &str = "hc_attn_write.weight";
+/// The mixer's writer's discount: what a stream keeps of itself ([`super::wide::keep_factor`]).
+pub const ATTN_CONN_KEEP: &str = "hc_attn_keep.weight";
 /// The feed-forward block's input norm.
 pub const FFN_NORM: &str = "ffn_norm.weight";
 /// The feed-forward block's reader.
-pub const FFN_CONN_READ: &str = "ffn_conn_read.weight";
+pub const FFN_CONN_READ: &str = "hc_ffn_read.weight";
 /// The feed-forward block's writer.
-pub const FFN_CONN_WRITE: &str = "ffn_conn_write.weight";
+pub const FFN_CONN_WRITE: &str = "hc_ffn_write.weight";
 /// The feed-forward block's writer's discount.
-pub const FFN_CONN_KEEP: &str = "ffn_conn_keep.weight";
+pub const FFN_CONN_KEEP: &str = "hc_ffn_keep.weight";
 /// The head's reader of the streams, before the output norm.
-pub const OUTPUT_CONN_READ: &str = "output_conn_read.weight";
+pub const OUTPUT_CONN_READ: &str = "hc_head_read.weight";
 
 /// The delta-product mixer's query projection.
 pub const GDP_Q: &str = "gdp_q.weight";
@@ -46,8 +47,8 @@ pub const GDP_Q_CONV: &str = "gdp_q_conv.weight";
 pub const GDP_K_CONV: &str = "gdp_k_conv.weight";
 /// The taps over the value channels.
 pub const GDP_V_CONV: &str = "gdp_v_conv.weight";
-/// The decay's `A_log`, one a head.
-pub const GDP_A_LOG: &str = "gdp_a_log";
+/// The decay's rate, `-exp` of the checkpoint's `A_log`, one a head.
+pub const GDP_RATE: &str = "gdp_rate.weight";
 /// The decay logit's bias, one a head.
 pub const GDP_DT_BIAS: &str = "gdp_dt.bias";
 /// The group RMS norm's gain over the gated output.
@@ -85,7 +86,7 @@ pub const FFN_DOWN: &str = "ffn_down.weight";
 /// down-projection read.
 pub const SHORTCUT_NORM: &str = "shortcut_norm.weight";
 /// The shortcut's reader of the streams.
-pub const SHORTCUT_CONN_READ: &str = "shortcut_conn_read.weight";
+pub const SHORTCUT_CONN_READ: &str = "hc_moe_read.weight";
 /// The router: one score an expert, from the shortcut row.
 pub const FFN_GATE_INP: &str = "ffn_gate_inp.weight";
 /// The selection bias added to the scores for the pick only.
@@ -120,7 +121,12 @@ pub fn block_tensor(b: usize, stem: &str) -> String {
     blk(b, stem)
 }
 
-/// `output_conn_read.weight`, spelled as the model-level names are.
+/// How a connection reader's name ends in a GGUF an earlier `generate_mistral5 --write-split` or
+/// `--write-draft` wrote: its values are the checkpoint's logits, where [`ATTN_CONN_READ`] and its like
+/// hold the factors.
+pub const LOGIT_READ: &str = "_conn_read.weight";
+
+/// [`OUTPUT_CONN_READ`], spelled as the model-level names are.
 #[must_use]
 pub fn output_conn_read() -> String {
     OUTPUT_CONN_READ.to_string()

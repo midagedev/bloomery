@@ -2,7 +2,7 @@
 # quality.sh — KLD, top-1 and PPL of engine arms against a reference arm over one token set, on the box, from the
 # remote dir box.sh entered. One binary, one walk a arm, scored by tools/logits-kld.py --boot.
 #
-#   tools/quality.sh --out DIR --docs FILE --arm "NAME[:K=V ... --flag ...]" --arm ... [--path decode|prompt|both|warm] [--skip 32]
+#   tools/quality.sh --out DIR --docs FILE --arm "NAME[:K=V ... --flag ...]" --arm ... [--path decode|prompt|both|warm|rows] [--skip 32]
 #       [--boot 2000] [--placement-differs] [--identical-ok] -- BIN ARGS...
 #
 # A generate_* arm runs with BLOOMERY_RESIDENCY, BLOOMERY_XSTREAM and BLOOMERY_DRAFT off (an arm's own `K=V`
@@ -23,6 +23,8 @@
 # The first --arm is the reference. An arm's `K=V` words are its environment and its `-` words are appended to BIN ARGS
 # (a damaged arm's probe flag); `bin=NAME` runs target/release/NAME instead of BIN (an A/B of two builds, the builds
 # copied under two names). `--path warm` is the prompt by the prompt pass and then steps (tools/quality-docs.py --long).
+# `--path rows` feeds a qwen35 family file's documents in passes of four rows, as a verify runs them (generate_qwen3moe),
+# with BLOOMERY_XSTREAM unset.
 # Each arm runs `tools/gpu-gate.sh BIN ARGS... --score-docs FILE --score-out
 # DIR/NAME.<path>.dump --score-path <path>` (the card's gate lock; no lease, nothing timed),
 # its log in DIR/NAME.<path>.log. DIR/NAME.<path>.sig holds what the dump is of (the token set, the binary's sha256, the
@@ -42,7 +44,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: quality.sh --out DIR --docs FILE --arm NAME[:K=V ...] --arm ... [--path decode|prompt|both|warm] [--skip N] [--boot N] [--placement-differs] [--identical-ok] -- BIN ARGS..." >&2
+  echo "usage: quality.sh --out DIR --docs FILE --arm NAME[:K=V ...] --arm ... [--path decode|prompt|both|warm|rows] [--skip N] [--boot N] [--placement-differs] [--identical-ok] -- BIN ARGS..." >&2
   echo "reading rule (Mistral 5 Nano; another model measures its own): floor 0, placement ~0.0015 per ~1,000 of 7,350 experts, one damaged matrix ~0.008" >&2
   exit 64
 }
@@ -126,6 +128,10 @@ PY
     grep -qx 'xstream=off' "$d/draftword/ref.decode.log" && grep -qx 'xstream=unset' "$d/draftword/v41.decode.log" &&
     grep -qx 'draft=unset' "$d/draftword/other.decode.log" && grep -qx 'residency=unset' "$d/draftword/other.decode.log" ||
     { echo "quality: self-test: a binary's lever pins are not those of its name" >&2; rc=1; }
+  QUALITY_RUN=python3 bash "$me" --out "$d/rows" --docs "$d/docs.tsv" --skip 0 --boot 20 --identical-ok --path rows \
+    --arm "ref:bin=$d/generate_fake.py" --arm "b:bin=$d/generate_fake.py" -- "$d/fake.py" >"$d/rows.log" 2>&1 || { cat "$d/rows.log"; rc=1; }
+  grep -qx 'draft=off' "$d/rows/ref.rows.log" && grep -qx 'xstream=unset' "$d/rows/ref.rows.log" ||
+    { echo "quality: self-test: the rows path's pins are not the draft and the residency alone" >&2; rc=1; }
   # A dead switch: other words, the same dump.
   got=0
   run_in dead --arm ref --arm "dead:FAKE_UNREAD=1" >"$d/dead.log" 2>&1 || got=$?
@@ -194,7 +200,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$out" ] && [ -f "$docs" ] && [ ${#arms[@]} -ge 2 ] && [ $# -ge 1 ] || usage
-case $path in decode) paths=(decode) ;; prompt) paths=(prompt) ;; warm) paths=(warm) ;; both) paths=(decode prompt) ;; *) usage ;; esac
+case $path in decode) paths=(decode) ;; prompt) paths=(prompt) ;; warm) paths=(warm) ;; rows) paths=(rows) ;; both) paths=(decode prompt) ;; *) usage ;; esac
 bin=$1
 shift
 mkdir -p "$out"
@@ -239,7 +245,11 @@ for p in "${paths[@]}"; do
     # Only the generate_* bins register these levers; another binary refuses a lever it does not act on.
     case ${arm_bin##*/} in
       *ds41*) pins=(BLOOMERY_RESIDENCY=off) ;;
-      generate_*) pins=(BLOOMERY_DRAFT=off BLOOMERY_RESIDENCY=off BLOOMERY_XSTREAM=off) ;;
+      generate_*)
+        pins=(BLOOMERY_DRAFT=off BLOOMERY_RESIDENCY=off)
+        # The family the rows path walks holds every expert on the card and refuses the stream's lever.
+        [ "$p" = rows ] || pins+=(BLOOMERY_XSTREAM=off)
+        ;;
       *) pins=() ;;
     esac
     env -u BLOOMERY_DRAFT -u BLOOMERY_XSTREAM ${pins[@]+"${pins[@]}"} ${envs[@]+"${envs[@]}"} \

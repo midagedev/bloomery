@@ -74,6 +74,15 @@
 //!   off pass's bits. It prints, beside, the step's wall off and on: development numbers.
 //!   `graph_nodes_are_the_walks` derives the captured step's nodes with the rule off and on.
 //!
+//! and, on the fixture alone:
+//!
+//! - `master_form_is_the_same_model`: the fixture as llama.cpp master's converter spells the same
+//!   model (`<fixture stem>.llama-cpp.gguf` beside it, written by `just
+//!   fixture-inkling2-llama-cpp`), loaded in the first file's place: set `a`'s prompt a step at a time and
+//!   [`GRAPH_STEPS`] greedy steps, then the prompt as a pass, give the first file's ids and logits
+//!   rows bit for bit. The second file names a layer's message queries, its controllers and the
+//!   loop's keys its own way, so a load that binds one of them wrongly parts here.
+//!
 //! Before the card loads, a set absent from the box, dumped from another file or build, or
 //! unfinished ends the gate by name. A step that raises the fault word ends the gate by name.
 //!
@@ -91,6 +100,8 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(feature = "gpu")]
 mod gate {
+    use std::path::Path;
+
     use bloomery_gpu::arch::inkling2::{Body, PAD_LOGIT, TAP_STAGES};
     use bloomery_gpu::model::{Rows, StepMode};
     use bloomery_gpu::route_norm::takes_width;
@@ -99,11 +110,12 @@ mod gate {
     use bloomery_gpu_gates::rel::rel;
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
     use bloomery_gpu_gates::{
-        GateError, RefManifest, RowKind, bits_equal, checks_failed, open_split,
+        GateError, RefManifest, RowKind, bits_equal, checks_failed, open_split, ref_model_path,
         ref_tensor_logical_in, topk_ids_logical_within, verdict,
     };
+    use gguf::Split;
     use model::arch::Arch;
-    use model::arch::inkling2::hparams::Hparams;
+    use model::arch::inkling2::hparams::{Dialect, Hparams};
     use refset::arch::inkling2;
     use refset::arch::prompt_tables::{self, Greedy, Top};
     use refset::family::Family;
@@ -166,8 +178,9 @@ mod gate {
     /// back.
     const PASS_PROMPT: usize = 64;
 
-    /// The vendor clauses a run declares: two a set, each a fixture-oracle clause.
-    const FX_ORACLE: usize = 2 * inkling2::SETS.len();
+    /// The fixture-oracle clauses a run declares: two a set against the vendor's nodes, and
+    /// [`master_form_is_the_same_model`].
+    const FX_ORACLE: usize = 2 * inkling2::SETS.len() + 1;
 
     /// The tier's sets: their family and names.
     fn sets_of(tier: Tier) -> (&'static Family, Vec<&'static str>) {
@@ -1506,9 +1519,63 @@ mod gate {
         Ok(pass)
     }
 
+    /// What one load gives for set `s`: the prompt a step at a time and [`GRAPH_STEPS`] greedy
+    /// steps, every id and logits row, then the prompt as a pass, its id and last row.
+    fn form_read(m: &mut GpuModel<Body>, s: &Set) -> Result<Vec<(u32, Vec<f32>)>, GateError> {
+        m.set_mode(StepMode::Graph);
+        m.reset()?;
+        let mut rows = vec![(m.step(&s.prompt)?, m.logits()?)];
+        for _ in 0..GRAPH_STEPS {
+            let id = rows[rows.len() - 1].0;
+            rows.push((m.step(&[id])?, m.logits()?));
+        }
+        m.reset()?;
+        rows.push((m.prompt_pass(&s.prompt)?, m.logits()?));
+        m.set_mode(StepMode::Eager);
+        Ok(rows)
+    }
+
+    /// Clause `master_form_is_the_same_model` of the open model `ours`, loaded from the fixture
+    /// `first`, on set `s`.
+    fn master_form_is_the_same_model(
+        mut ours: GpuModel<Body>,
+        first: &Path,
+        s: &Set,
+    ) -> Result<bool, GateError> {
+        if !tier::run_clause("master_form_is_the_same_model", Tag::FixtureOracle)? {
+            return Ok(true);
+        }
+        let text = first.to_str().ok_or("the fixture's path is not UTF-8")?;
+        let stem = text
+            .strip_suffix("-00001-of-00001.gguf")
+            .ok_or_else(|| format!("{NAME}: {text} is not a one-shard fixture's file"))?;
+        let path = format!("{stem}.llama-cpp.gguf");
+        let want = form_read(&mut ours, s)?;
+        drop(ours);
+        let split = Split::open(&path)
+            .map_err(|e| format!("{NAME}: {e}; `just fixture-inkling2-llama-cpp` writes {path}"))?;
+        let dialect = Hparams::read(&split)?.dialect;
+        let mut theirs = GpuModel::<Body>::open(Gpu::new()?, split, CTX)?;
+        let got = form_read(&mut theirs, s)?;
+        let first_miss = want
+            .iter()
+            .zip(&got)
+            .position(|((a, x), (b, y))| a != b || !bits_equal(x, y));
+        let pass = dialect == Dialect::Master && want.len() == got.len() && first_miss.is_none();
+        println!(
+            "master_form_is_the_same_model set={} dialect={dialect:?} rows={} (the prompt, \
+             {GRAPH_STEPS} steps, the pass) first_miss={first_miss:?} {}",
+            s.label,
+            got.len(),
+            verdict(pass)
+        );
+        Ok(pass)
+    }
+
     pub fn run() -> Result<(), GateError> {
         let tier = Tier::from_env()?;
         let split = open_split(Arch::Inkling2, RECIPE)?;
+        let first = ref_model_path()?;
         let hp = Hparams::read(&split).map_err(|e| format!("{NAME}: the file's header: {e}"))?;
         let (family, names) = sets_of(tier);
         let visits = match tier {
@@ -1555,7 +1622,6 @@ mod gate {
         for s in &sets {
             ok &= vendor_clauses(tier, &mut m, s, hp.block)?;
         }
-        tier::expect_fixture_oracle(NAME, FX_ORACLE)?;
         m.body_parts(NAME)?.2.disarm_taps();
         ok &= loop_proven(&mut m, &sets[0])?;
         ok &= graph_nodes_are_the_walks(&mut m, &hp)?;
@@ -1568,6 +1634,8 @@ mod gate {
         ok &= verify_is_m_steps(&mut m, &sets[0])?;
         ok &= verify_then_rollback(&mut m, longest)?;
         ok &= loopcd_extrapolates_the_boundary(&mut m, &hp, &sets[0])?;
+        ok &= master_form_is_the_same_model(m, &first, &sets[0])?;
+        tier::expect_fixture_oracle(NAME, FX_ORACLE)?;
         println!("{}", tier::tally_line());
         if !ok {
             return Err(checks_failed());
@@ -1580,7 +1648,7 @@ mod gate {
              the eager chain; a rollback within the reach a fresh run; a verify of 2 to 8 rows \
              the steps, and a rollback after one a fresh run; LoopCD-Hidden's stream entering the \
              coda within ulps of the rule, zero the unset bits, live in a step, a verify and a \
-             prompt pass"
+             prompt pass; the fixture in llama.cpp master's form the same bits"
         );
         Ok(())
     }

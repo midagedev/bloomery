@@ -267,7 +267,7 @@
 //!
 //! `BLOOMERY_DRAFT=dspark` serves the DSpark draft at width 1
 //! (`app::arch::deepseek41::Ds41Draft`): the draft file is
-//! `$BLOOMERY_DSPARK_MODEL`, its card `BLOOMERY_DSPARK_CARD` (a card of the
+//! `$BLOOMERY_DSPARK_MODEL` or the one DSpark file beside the target, its card `BLOOMERY_DSPARK_CARD` (a card of the
 //! plan: the tier card under `bp`, else the visible card of the fewest bytes —
 //! the stage when it is that card, else a card that joins the plan to hold the
 //! draft and no expert — when unset; the plan sets the draft's bytes aside on
@@ -1028,12 +1028,12 @@ mod drive {
             )
             .into());
         }
+        let path = ref_model_path()?;
         let draft_file = if draft == Draft::Dspark || a.seat_dspark {
-            Some(dspark::draft_hparams()?)
+            Some(dspark::draft_hparams(&path)?)
         } else {
             None
         };
-        let path = ref_model_path()?;
         let seat = match &draft_file {
             Some((d, _)) => Some(dspark::draft_seat(a.place, d, &path)?),
             None => None,
@@ -1160,8 +1160,12 @@ mod drive {
             .filter(|_| draft == Draft::Dspark)
         {
             Some((file, seat)) => {
-                let (d, load) =
-                    open_dspark(&mut loaded, file, &path, "generate_ds41", a.place, seat)?;
+                // SAFETY: the draft and the target's session are this run's, made once: every
+                // call of the draft is beside a call of the session, whose model stands loaded
+                // until both drop, and dropping the draft launches nothing.
+                let (d, load) = unsafe {
+                    open_dspark(&mut loaded, file, &path, "generate_ds41", a.place, seat)
+                }?;
                 load.print();
                 Some(d)
             }
@@ -2490,11 +2494,12 @@ mod drive {
         if let Some(st) = m.body_parts("generate_ds41")?.2.take_bulk_stats() {
             let (lane, share) = (st.lane, st.share);
             println!(
-                "bulk pass: {} layers, {lane}; {} experts on the host ({} slots), {} idle; the pass's thread waited \
+                "bulk pass: {} layers, {lane}; {} experts on the host ({} slots, {} calls cut), {} idle; the pass's thread waited \
                  {:.1} ms for routes and split {:.1} ms, the unions' ran {:.1} ms; device buffers {:.2} GB",
                 st.layers,
                 share.hosted,
                 share.host_slots,
+                st.cuts,
                 share.idle,
                 share.wait_us as f64 / 1e3,
                 share.split_us as f64 / 1e3,
@@ -2506,6 +2511,14 @@ mod drive {
                 "bulk loans: {loans}; filled again in {:.1} ms, picked in {:.1} ms",
                 loans.fill_us as f64 / 1e3,
                 loans.pick_us as f64 / 1e3
+            );
+            if let Some(t) = st.experts {
+                println!("bulk pass, the card: {t}");
+            }
+            println!(
+                "bulk pass, the engram rows: {} reads beside the layers, waited for {:.1} ms",
+                st.row_reads,
+                st.row_wait_us as f64 / 1e3
             );
         }
         let b = m.body("generate_ds41")?;

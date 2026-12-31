@@ -224,7 +224,8 @@ struct Bufs {
     side_n: [WideActs; 2],
     wide_q: WideActs,
     dense: GemmRoute,
-    /// The routed rows' inputs in the gate·up's form and the SwiGLU rows in the down's.
+    /// The routed rows' inputs in the forms the layers' gates and ups read and the SwiGLU rows in
+    /// their downs' ([`PassShape::gate_up`], [`PassShape::down`]); a layer's pass writes its own.
     x_rows: Rows,
     g: DeviceBuffer<f32>,
     u: DeviceBuffer<f32>,
@@ -301,10 +302,10 @@ impl Bufs {
             side_n: [side()?, side()?],
             wide_q: WideActs::new(stream, wants(outer), rows, q)?,
             dense: GemmRoute::new(stream, rows, 1)?,
-            x_rows: Rows::new(stream, rows, n, (s.forms.gate_up32, s.gate_up_nvfp4))?,
+            x_rows: Rows::new(stream, rows, n, s.gate_up)?,
             g: z(slots * s.ff)?,
             u: z(slots * s.ff)?,
-            h_rows: Rows::new(stream, slots, s.ff, (s.forms.down32, s.down_nvfp4))?,
+            h_rows: Rows::new(stream, slots, s.ff, s.down)?,
             route: GemmRoute::new(stream, slots, s.n_expert)?,
         })
     }
@@ -391,11 +392,10 @@ pub(super) struct Pass {
 }
 
 impl Pass {
-    /// The pass of shape `s` at `rows` rows over `layers`' sites, its routed rows in the form the
-    /// stacks' route GEMMs read ([`PassShape::forms`]), the native FP4 planes beside the 32-value
-    /// form of a role whose stacks are NVFP4 ([`PassShape::gate_up_nvfp4`],
-    /// [`PassShape::down_nvfp4`]). Load-time only. Refused by name: buffers past the formula's
-    /// bytes.
+    /// The pass of shape `s` at `rows` rows over `layers`' sites, its routed rows in the forms the
+    /// stacks' route GEMMs read, the native FP4 planes beside the 32-value form of a role with an
+    /// NVFP4 stack ([`PassShape::gate_up`], [`PassShape::down`]). Load-time only. Refused by name:
+    /// buffers past the formula's bytes.
     pub(super) fn new(
         gpu: &Gpu,
         (s, rows): (&PassShape, usize),
@@ -2078,8 +2078,8 @@ impl<'a> RowWalk<'a> {
 
     /// The feed-forward block's shadow over the rows: the routed rows on the grouped route GEMM
     /// over the card's stacks (every expert resident, so a pick's id is its place) — the table,
-    /// the rows in q8 blocks of 32 (the native FP4 planes beside them for an NVFP4 stack),
-    /// gate·up, SiTU, down — and the card sum of each row's slots.
+    /// the rows in the form the layer's gate·up reads (the native FP4 planes beside the q8 blocks
+    /// of 32 for an NVFP4 stack), gate·up, SiTU, down — and the card sum of each row's slots.
     fn ffn_shadow(&mut self, slot: usize, layer: &Layer) -> Result<(), GpuError> {
         if self.verify.is_some() {
             return self.shadow_rows(slot, layer);
@@ -2127,7 +2127,7 @@ impl<'a> RowWalk<'a> {
             None => (picks, weights),
         };
         pk.gemm.enqueue_route(stream, sel, slots, route, fault)?;
-        x_rows.enqueue_quantize(gpu, &k.g32, fxn, m, fault)?;
+        x_rows.enqueue_quantize(gpu, &k.g32, (fxn, m), block.reads_blocks32(), fault)?;
         let (x128, x32) = x_rows.parts();
         let (h128, h32) = h_rows.parts_mut();
         block.enqueue_rule(
@@ -2201,7 +2201,8 @@ impl<'a> RowWalk<'a> {
     /// in the card's stacks (`HOST` for an expert the card does not hold) read over the slot map
     /// the layer's pick left, the route table built through the stored layer `l`'s slot-map row
     /// (the host's slots get no tile), then behind each of the pick's landing batches (`land`) the
-    /// rows in q8 blocks of 32 (the native FP4 planes beside them for an NVFP4 stack), gate·up,
+    /// rows in the form the layer's gate·up reads (the native FP4 planes beside the q8 blocks of
+    /// 32 for an NVFP4 stack), gate·up,
     /// SiTU, down, and the card sum of the slots the places put on the card, in slot order, into
     /// `ffn_out`. The layer holds experts on the card.
     fn hosted_shadow(
@@ -2242,7 +2243,7 @@ impl<'a> RowWalk<'a> {
         }
         k.g32
             .enqueue_route_remap(stream, &*picks, &*io.map, slots, table, fault)?;
-        x_rows.enqueue_quantize(gpu, &k.g32, fxn, m, fault)?;
+        x_rows.enqueue_quantize(gpu, &k.g32, (fxn, m), block.reads_blocks32(), fault)?;
         let (x128, x32) = x_rows.parts();
         let (h128, h32) = h_rows.parts_mut();
         block.enqueue_rule(

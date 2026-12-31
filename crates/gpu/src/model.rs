@@ -158,6 +158,19 @@ pub trait ChainBody: Sized {
         Ok(None)
     }
 
+    /// The prompt call of `ids` from where the model stands, the tapped rows of its last `window` positions handed to `sink`
+    /// on the card as the call launches each unit that holds any of them; its argmax. `None` (the default), nothing run, for
+    /// a body that hands a prompt's rows over through the host alone.
+    fn prompt_on_card(
+        m: &mut GpuModel<Self>,
+        ids: &[u32],
+        window: usize,
+        sink: &mut crate::draft_taps::CardTapsSink<'_>,
+    ) -> Result<Option<u32>, GpuError> {
+        let _ = (m, ids, window, sink);
+        Ok(None)
+    }
+
     /// [`ChainBody::decode_input`] and [`ChainBody::refresh`] of a step at
     /// `pos` whose token is not yet known on the host: the step before's
     /// argmax, word 0 of `token` on the card, copied into the step's input
@@ -425,9 +438,16 @@ impl HostServed for NoHost {
     }
 }
 
-/// The most rows one captured chain runs: the size of the graph cache, and
-/// the bound on every body's [`Rows::MAX_ROWS`].
+/// The most rows a pass of several slots binds, and the captured verify of a
+/// body whose kernels take a row at a time.
 pub const MAX_PASS_ROWS: usize = 8;
+
+/// The most rows one captured chain runs: the size of the graph cache, and
+/// the bound on every body's [`Rows::MAX_ROWS`]. A body goes past
+/// [`MAX_PASS_ROWS`] when its verify reads each weight once for that many rows.
+pub const MAX_CHAIN_ROWS: usize = 16;
+
+const _: () = assert!(MAX_CHAIN_ROWS == runtime::CHAIN_ROWS);
 
 /// How a pass of [`Rows`] lays its rows over output heads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -444,7 +464,7 @@ pub enum RowHeads {
 /// bit for bit `m` one-token steps in turn — what a verify of drafted tokens
 /// runs.
 pub trait Rows: ChainBody {
-    /// The most rows one pass takes, 2 to [`MAX_PASS_ROWS`]. A pass of more
+    /// The most rows one pass takes, 2 to [`MAX_CHAIN_ROWS`]. A pass of more
     /// rows does not compile ([`GpuModel::step_rows`]).
     const MAX_ROWS: usize;
 
@@ -607,11 +627,11 @@ pub struct StepAhead {
 /// a chain reads every per-call value (position, live key count, a row's
 /// lane) from device buffers refreshed before the replay, so one capture
 /// serves every call of its shape.
-struct Graphs([Option<Graph>; MAX_PASS_ROWS]);
+struct Graphs([Option<Graph>; MAX_CHAIN_ROWS]);
 
 impl Graphs {
     fn new() -> Graphs {
-        Graphs([const { None }; MAX_PASS_ROWS])
+        Graphs([const { None }; MAX_CHAIN_ROWS])
     }
 
     /// The capture of `rows` rows, if one is held.
@@ -619,12 +639,12 @@ impl Graphs {
         self.0.get(rows.wrapping_sub(1)).and_then(Option::as_ref)
     }
 
-    /// The slot of `rows` rows: 1 to [`MAX_PASS_ROWS`], else refused.
+    /// The slot of `rows` rows: 1 to [`MAX_CHAIN_ROWS`], else refused.
     fn slot(&mut self, rows: usize, what: &'static str) -> Result<&mut Option<Graph>, GpuError> {
         self.0.get_mut(rows.wrapping_sub(1)).ok_or_else(|| {
             GpuError::shape(
                 what,
-                format!("a chain of {rows} rows; the cache keys 1 to {MAX_PASS_ROWS}"),
+                format!("a chain of {rows} rows; the cache keys 1 to {MAX_CHAIN_ROWS}"),
             )
         })
     }
@@ -634,7 +654,7 @@ impl Graphs {
     }
 
     fn clear(&mut self) {
-        self.0 = [const { None }; MAX_PASS_ROWS];
+        self.0 = [const { None }; MAX_CHAIN_ROWS];
     }
 }
 
@@ -813,8 +833,8 @@ pub struct GpuModel<B: ChainBody> {
     pass_heads: Vec<Option<Head>>,
     /// The rows of the last call when it was a [`RowHeads::One`] pass: its
     /// logits are that head's, and the step head's readbacks refuse. After a
-    /// wide verify ([`GpuModel::step_wide`]) its rows, more than
-    /// [`MAX_PASS_ROWS`]: no head holds them, and every readback refuses.
+    /// wide verify ([`GpuModel::step_wide`]) its rows: no head of so many
+    /// stands made, and every readback refuses.
     one_pass: Option<usize>,
     /// The rows of a pass launched and not read yet ([`GpuModel::launch_rows`]).
     unread: Option<usize>,
@@ -906,7 +926,7 @@ impl<B: ChainBody> GpuModel<B> {
             first_use: FirstUse::default(),
             parked: Vec::new(),
             heads: head.into_iter().collect(),
-            pass_heads: (0..MAX_PASS_ROWS).map(|_| None).collect(),
+            pass_heads: (0..MAX_CHAIN_ROWS).map(|_| None).collect(),
             one_pass: None,
             unread: None,
             slot_rows: None,
@@ -1358,6 +1378,15 @@ impl<B: ChainBody> GpuModel<B> {
     #[must_use]
     pub fn prompt_busy(&self) -> Option<crate::EngineBusy> {
         watchdog::busy(&self.watch, watchdog::PROMPT, self.reads)
+    }
+
+    /// [`GpuModel::prompt_busy`] for a drafted window, whose drafts a family
+    /// launches past the guarded calls and whose verify and take-back are
+    /// guarded calls inside it. The frees hold a draft asks for
+    /// ([`Gpu::ask_frees_for_call`]) lasts to the guard's drop.
+    #[must_use]
+    pub fn window_busy(&self) -> Option<crate::EngineBusy> {
+        watchdog::busy(&self.watch, watchdog::WINDOW, self.reads)
     }
 
     /// The engine watchdog's progress word ([`crate::watchdog`]): it moves
@@ -2123,13 +2152,15 @@ impl<B: ChainBody> GpuModel<B> {
     /// that head never saw, is refused by name.
     fn refuse_one_pass(&self, what: &'static str) -> Result<(), GpuError> {
         match self.one_pass {
-            Some(m) if m > MAX_PASS_ROWS => Err(GpuError::shape(
-                what,
-                format!(
-                    "the last call was a wide verify of {m} rows, which keeps each row's argmax \
+            Some(m) if one_head(&self.pass_heads, Some(m), m, what).is_err() => {
+                Err(GpuError::shape(
+                    what,
+                    format!(
+                        "the last call was a wide verify of {m} rows, which keeps each row's argmax \
                      id and no logits"
-                ),
-            )),
+                    ),
+                ))
+            }
             Some(m) => Err(GpuError::shape(
                 what,
                 format!(
@@ -2350,7 +2381,7 @@ impl<B: ChainBody> GpuModel<B> {
             }
             RowHeads::One => {
                 let slot = pass_heads.get_mut(m.wrapping_sub(1)).ok_or_else(|| {
-                    GpuError::shape(what, format!("a head of {m} rows (1..={MAX_PASS_ROWS})"))
+                    GpuError::shape(what, format!("a head of {m} rows (1..={MAX_CHAIN_ROWS})"))
                 })?;
                 if slot.is_none() {
                     let head = with_card_room(
@@ -3925,12 +3956,12 @@ fn pass_slice<'a>(
 }
 
 /// Holds when a pass of `m` rows is one `B` takes: 2 to [`Rows::MAX_ROWS`],
-/// which is at most [`MAX_PASS_ROWS`]. Evaluated at compile time by every
+/// which is at most [`MAX_CHAIN_ROWS`]. Evaluated at compile time by every
 /// method of [`Rows`]'s skeleton.
 const fn rows_fit<B: Rows>(m: usize) {
     assert!(
-        B::MAX_ROWS <= MAX_PASS_ROWS,
-        "a body's Rows::MAX_ROWS is at most MAX_PASS_ROWS"
+        B::MAX_ROWS <= MAX_CHAIN_ROWS,
+        "a body's Rows::MAX_ROWS is at most MAX_CHAIN_ROWS"
     );
     assert!(
         m >= 2 && m <= B::MAX_ROWS,

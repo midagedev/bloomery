@@ -70,9 +70,9 @@ pub fn head_tensor(split: &Split) -> &'static str {
 pub enum DevWeight {
     /// A file tensor as the file stores its rows (`CardFormat::KQuant`): a
     /// Q3_K/Q4_K/Q5_K/Q6_K tensor, or a routed Q5_1, Q8_0, IQ2_XS, IQ2_S, IQ1_S,
-    /// IQ1_M, IQ3_XXS, IQ4_XS, IQ4_NL or MXFP4 stack a program's plan
+    /// IQ1_M, Q1_0, Q2_K, IQ3_XXS, IQ4_XS, IQ4_NL or MXFP4 stack a program's plan
     /// puts on the card in the file's `block_q5_1`s, `block_q8_0`s,
-    /// `block_iq2_xs`es, `block_iq2_s`es, `block_iq1_s`es, `block_iq1_m`s,
+    /// `block_iq2_xs`es, `block_iq2_s`es, `block_iq1_s`es, `block_iq1_m`s, `block_q1_0`s, `block_q2_K`s,
     /// `block_iq3_xxs`es, `block_iq4_xs`es, `block_iq4_nl`s or
     /// `block_mxfp4`s,
     /// which its `_sel` and GEMM entries read (`ty` says which). The raw row
@@ -834,32 +834,32 @@ impl Weights {
     ) -> Result<Weights, GpuError> {
         stream.context().bind_to_thread()?;
         let mut by_name = BTreeMap::new();
-        let mut kept: Vec<(usize, &TensorInfo)> = Vec::new();
-        for (shard, t) in split.iter_tensors() {
-            if keep(&t.name) {
-                kept.push((shard, t));
-            }
-        }
+        let kept: Vec<&TensorInfo> = split
+            .iter_tensors()
+            .map(|(_, t)| t)
+            .filter(|t| keep(&t.name))
+            .collect();
         // The ring is made after `by_name` and drops before it: its drop
         // drains the copies, so no buffer of a refused load is freed while a
         // copy still writes it.
-        let budget = kept.iter().map(|&(_, t)| upload_budget(t)).sum();
+        let budget = kept.iter().map(|t| upload_budget(t)).sum();
         let mut ring = UploadRing::reading(stream, budget, split)?;
         ring.report_load(budget);
-        for (shard, t) in kept {
+        for t in kept {
             file_slot(&t.name)?;
-            let gguf = split.shard(shard).ok_or_else(|| {
-                GpuError::shape(
-                    "Weights::load_where",
-                    format!("{} names shard {shard}, which the split lacks", t.name),
-                )
-            })?;
             by_name.insert(
                 t.name.clone(),
-                upload_file_tensor_with(&mut ring, stream, gguf, t, card(t), |n| {
-                    let (s, info) = split.find(n)?;
-                    Some((split.shard(s)?, info))
-                })?,
+                upload_file_tensor_with(
+                    &mut ring,
+                    stream,
+                    &split.runs(&t.name)?,
+                    t,
+                    card(t),
+                    |n| {
+                        let (s, info) = split.find(n)?;
+                        Some((split.shard(s)?, info))
+                    },
+                )?,
             );
         }
         ring.finish(stream)?;
@@ -2100,12 +2100,7 @@ pub(crate) fn segment_ranges(
     t: &ModelTensor,
     seg: &Segment,
 ) -> Result<Ranges, GpuError> {
-    let file = SegmentFile::of(split, experts, t, seg)?;
-    Ok(span_ranges(
-        file.shard,
-        file.gguf.data_base() + file.info.offset,
-        &file.spans,
-    ))
+    Ok(SegmentFile::of(split, experts, t, seg)?.ranges)
 }
 
 /// The file bytes of every segment `plan` puts on card `card` ([`segment_ranges`]), in the order
@@ -2125,26 +2120,18 @@ pub(crate) fn card_ranges(split: &Split, plan: &Plan<'_>, card: usize) -> Result
     Ok(out)
 }
 
-/// `spans`' bytes as file offsets of shard `shard`, the tensor's first byte
-/// at `base`.
-fn span_ranges(shard: usize, base: u64, spans: &[Span]) -> Ranges {
-    spans
-        .iter()
-        .map(|span| (shard, base + span.bytes.start..base + span.bytes.end))
-        .collect()
-}
-
 /// Where placement segment `seg` of tensor `t`, a stack of `experts` when it
-/// is one, lies in a split ([`SegmentFile::of`]): the tensor's shard and
-/// header, that shard's reader, the segment's spans, and their file bytes as
-/// one borrowed slice a span. The upload ([`upload_segment`]) and a tier
+/// is one, lies in a split ([`SegmentFile::of`]): the tensor's header entry,
+/// the segment's spans, and their file bytes as one borrowed slice a span, or
+/// one a run of a tensor whose rows its file keeps in another order
+/// (`gguf::Place::Runs`), with where each lies in the file. The upload ([`upload_segment`]) and a tier
 /// node's digest of the rows it holds (`host::node`) read these bytes.
 pub(crate) struct SegmentFile<'f> {
-    pub shard: usize,
     pub info: &'f TensorInfo,
-    pub gguf: &'f Gguf,
     pub spans: Vec<Span>,
     pub bytes: Vec<&'f [u8]>,
+    /// Each of `bytes`: its shard and its file offsets.
+    pub ranges: Ranges,
 }
 
 impl<'f> SegmentFile<'f> {
@@ -2158,45 +2145,39 @@ impl<'f> SegmentFile<'f> {
         t: &ModelTensor,
         seg: &Segment,
     ) -> Result<SegmentFile<'f>, GpuError> {
-        let (shard, info, gguf, spans) = segment_place(split, experts, t, seg)?;
-        let data = gguf.data(info)?;
+        let (info, spans) = segment_place(split, experts, t, seg)?;
         let mut bytes = Vec::with_capacity(spans.len());
+        let mut ranges = Ranges::with_capacity(spans.len());
         for span in &spans {
-            let range = (|| {
-                Some(
-                    usize::try_from(span.bytes.start).ok()?
-                        ..usize::try_from(span.bytes.end).ok()?,
-                )
-            })()
-            .and_then(|r| data.get(r));
-            let slice = range.ok_or_else(|| {
-                placed_refusal(
+            if span.bytes.start > span.bytes.end || span.bytes.end > info.nbytes {
+                return Err(placed_refusal(
                     t,
                     format!("spans {spans:?} run past its {} file bytes", info.nbytes),
-                )
-            })?;
-            bytes.push(slice);
+                ));
+            }
+            bytes.extend(split.runs_in(&t.name, span.bytes.clone())?);
+            let (shard, at) = split.runs_at(&t.name, span.bytes.clone())?;
+            ranges.extend(at.into_iter().map(|r| (shard, r)));
         }
         Ok(SegmentFile {
-            shard,
             info,
-            gguf,
             spans,
             bytes,
+            ranges,
         })
     }
 }
 
 /// Where placement segment `seg` of tensor `t`, a stack of `experts` when it
-/// is one, lies in `split`, without its bytes: the tensor's shard, header
-/// entry and reader, and the segment's spans. A tensor the split lacks or
-/// holds otherwise is refused by name.
+/// is one, lies in `split`, without its bytes: the tensor's header entry and
+/// the segment's spans. A tensor the split lacks or holds otherwise is
+/// refused by name.
 fn segment_place<'f>(
     split: &'f Split,
     experts: u64,
     t: &ModelTensor,
     seg: &Segment,
-) -> Result<(usize, &'f TensorInfo, &'f Gguf, Vec<Span>), GpuError> {
+) -> Result<(&'f TensorInfo, Vec<Span>), GpuError> {
     let spans = seg
         .spans(t, experts)
         .map_err(|e| GpuError::plan(PLACED, e))?;
@@ -2211,10 +2192,7 @@ fn segment_place<'f>(
         );
         return Err(placed_refusal(t, detail));
     }
-    let gguf = split
-        .shard(shard)
-        .ok_or_else(|| placed_refusal(t, format!("shard {shard} is not in the split")))?;
-    Ok((shard, info, gguf, spans))
+    Ok((info, spans))
 }
 
 /// The scales the upload of segment `seg` of `info`, a tensor of `split`,
@@ -2244,7 +2222,7 @@ pub(crate) fn segment_scales(
     t: &ModelTensor,
     seg: &Segment,
 ) -> Result<Option<Vec<f32>>, GpuError> {
-    let (_, info, _, _) = segment_place(split, experts, t, seg)?;
+    let (info, _) = segment_place(split, experts, t, seg)?;
     listed_scales(split, info, seg)
 }
 
@@ -2316,7 +2294,7 @@ impl SegmentLoad {
                 "has two segments on one card".to_string(),
             ));
         }
-        let (_, info, _, spans) = segment_place(&self.split, self.experts, t, seg)?;
+        let (info, spans) = segment_place(&self.split, self.experts, t, seg)?;
         let lens: Vec<usize> = spans
             .iter()
             .map(|s| usize::try_from(s.bytes.end - s.bytes.start))
@@ -2403,11 +2381,10 @@ fn upload_segment(
         return Err(placed_refusal(t, format!("is on a card as {}", seg.format)));
     };
     let SegmentFile {
-        shard: s,
         info,
-        gguf: g,
         spans,
         bytes: src,
+        ranges,
     } = SegmentFile::of(split, experts, t, seg)?;
     let held: u64 = spans.iter().map(|s| s.rows.end - s.rows.start).sum();
     let rows =
@@ -2440,7 +2417,7 @@ fn upload_segment(
     let release = if read_by_steps {
         PendingRelease::new()
     } else {
-        span_ranges(s, g.data_base() + info.offset, &spans)
+        ranges
     };
     Ok((dw, room, release))
 }
@@ -2454,20 +2431,20 @@ pub fn upload_file_tensor(
     t: &TensorInfo,
 ) -> Result<DevWeight, GpuError> {
     let mut ring = UploadRing::new(stream, upload_budget(t))?;
-    let dw = upload_file_tensor_with(&mut ring, stream, gguf, t, None, |n| {
+    let dw = upload_file_tensor_with(&mut ring, stream, &[gguf.data(t)?], t, None, |n| {
         Some((gguf, gguf.find(n)?))
     })?;
     ring.finish(stream)?;
     Ok(dw)
 }
 
-/// [`upload_file_tensor`] on a caller's ring, which the caller synchronizes, in format `card`, or
-/// its type's own when `card` is `None`. `find` resolves a tensor of the file by name (its shard
+/// [`upload_file_tensor`] on a caller's ring, which the caller synchronizes, of `src`, the runs of
+/// `t`'s bytes in its own order, in format `card`, or its type's own when `card` is `None`. `find` resolves a tensor of the file by name (its shard
 /// and entry), so an NVFP4 weight's `.scale` may sit in another shard of the split.
 fn upload_file_tensor_with<'g>(
     ring: &mut UploadRing,
     stream: &CudaStream,
-    gguf: &Gguf,
+    src: &[&[u8]],
     t: &TensorInfo,
     card: Option<CardFormat>,
     find: impl Fn(&str) -> Option<(&'g Gguf, &'g TensorInfo)>,
@@ -2486,7 +2463,7 @@ fn upload_file_tensor_with<'g>(
         format,
         t,
         tensor_rows(t),
-        &[gguf.data(t)?],
+        src,
         scale,
     )
 }
@@ -3317,62 +3294,101 @@ mod tests {
         );
     }
 
-    /// An index pool's f32 projection in the card format its role gives it
-    /// ([`CardFormat::Q8_0Planes`], `placement::card_format_of_role`) uploads as the Q8_0 planes
-    /// [`gguf::requant`] makes of its rows, at the plan's device bytes: the 128 x 128 compressor
-    /// matrices a llama.cpp-converted Hy4.1-flash file keeps in f32. Mutant: the format left to the
+    /// An index pool's projection and a latent mixer's per-head matrix in the card format their roles
+    /// give them ([`CardFormat::Q8_0Planes`], `placement::card_format_of_role`) upload as the Q8_0
+    /// planes [`gguf::requant`] makes of their rows, at the plan's device bytes: the 128 x 128
+    /// compressor matrices a llama.cpp-converted Hy4.1-flash file keeps in f32, and the same matrices
+    /// and the 192-wide per-head keys its GSQ-RCO files keep in bf16. Mutant: the format left to the
     /// file's type (an f32 weight, which `Weights::q8_planes` refuses).
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-    fn hw_an_f32_index_pool_projection_uploads_as_q8_0_planes() {
+    fn hw_float_projections_upload_as_the_q8_0_planes_their_roles_ask() {
+        use ::model::placement::Role;
         let (_ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
-        let (rows, k) = (128usize, 128usize);
         let mut state = 0x2545_f491_u32;
-        let mut file = Vec::with_capacity(rows * k * 4);
-        for _ in 0..rows * k {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let v = (f64::from(state) / f64::from(u32::MAX) - 0.5) as f32;
-            file.extend_from_slice(&v.to_le_bytes());
+        for (name, ty, role, rows, k) in [
+            (
+                "blk.0.indexer_compressor_gate.weight",
+                GgmlType::F32,
+                Role::IndexPool,
+                128usize,
+                128usize,
+            ),
+            (
+                "blk.0.indexer_compressor_gate.weight",
+                GgmlType::BF16,
+                Role::IndexPool,
+                128,
+                128,
+            ),
+            (
+                "blk.0.attn_k_b.weight",
+                GgmlType::BF16,
+                Role::LatentHeads,
+                512,
+                192,
+            ),
+        ] {
+            let mut file = Vec::with_capacity(rows * k * 4);
+            for _ in 0..rows * k {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let v = (f64::from(state) / f64::from(u32::MAX) - 0.5) as f32;
+                match ty {
+                    GgmlType::BF16 => {
+                        file.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+                    }
+                    _ => file.extend_from_slice(&v.to_le_bytes()),
+                }
+            }
+            let what = format!("{name} in {ty}");
+            let t = TensorInfo {
+                name: name.into(),
+                ty,
+                dims: vec![k as u64, rows as u64],
+                offset: 0,
+                nbytes: file.len() as u64,
+            };
+            let format = ::model::placement::card_format_of_role(ty, role).expect("a card format");
+            let planned = format
+                .resident_bytes(ty, k as u64, rows as u64)
+                .unwrap_or_else(|| panic!("{what}: the plan sizes it in q8_0 planes"));
+            assert_eq!(planned, (rows * k / 32 * 34) as u64, "{what}");
+            let mut ring = UploadRing::new(&stream, file.len()).expect("a ring");
+            let spans = [&file[..]];
+            let w = upload_rows(&stream, &mut ring, "test", format, &t, rows, &spans, None)
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            ring.finish(&stream).expect("the copies");
+            assert_eq!(
+                w.resident_bytes() as u64,
+                planned,
+                "{what}: the plan's bytes"
+            );
+            let DevWeight::Q8_0 { qs, d, k: width } = &w else {
+                panic!("{what}: a q8_0 weight, not another resident form");
+            };
+            assert_eq!(*width, k, "{what}: the row width");
+            let want = gguf::requant::q8_0_of_rows(ty, &file, rows, k)
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            // Half a code of the block's step and the f16 scale's rounding, at |v| of a half at most.
+            assert!(
+                want.max_abs_err <= 0.5625 * 0.5 / 127.0,
+                "{what}: {}",
+                want.max_abs_err
+            );
+            let blocks = want.bytes.as_chunks::<34>().0.iter();
+            let blocks: Vec<Q8Block> = blocks.map(Q8Block::from_bytes).collect();
+            let (want_q, want_d) = q8_0_planes(&blocks);
+            assert_eq!(
+                qs.buf().to_host_vec(&stream).expect("the codes"),
+                want_q,
+                "{what}"
+            );
+            assert_eq!(
+                d.buf().to_host_vec(&stream).expect("the scales"),
+                want_d,
+                "{what}"
+            );
         }
-        let t = TensorInfo {
-            name: "blk.0.indexer_compressor_gate.weight".into(),
-            ty: GgmlType::F32,
-            dims: vec![k as u64, rows as u64],
-            offset: 0,
-            nbytes: file.len() as u64,
-        };
-        let format = ::model::placement::card_format_of_role(
-            GgmlType::F32,
-            ::model::placement::Role::IndexPool,
-        )
-        .expect("a card format");
-        let planned = format
-            .resident_bytes(GgmlType::F32, k as u64, rows as u64)
-            .expect("the plan sizes an f32 matrix in q8_0 planes");
-        assert_eq!(planned, 17_408);
-        let mut ring = UploadRing::new(&stream, file.len()).expect("a ring");
-        let spans = [&file[..]];
-        let w = upload_rows(&stream, &mut ring, "test", format, &t, rows, &spans, None)
-            .expect("an f32 matrix uploads in q8_0 planes");
-        ring.finish(&stream).expect("the copies");
-        assert_eq!(w.resident_bytes() as u64, planned, "the plan's bytes");
-        let DevWeight::Q8_0 { qs, d, k: width } = &w else {
-            panic!("a q8_0 weight, not another resident form");
-        };
-        assert_eq!(*width, k, "the row width");
-        let want = gguf::requant::q8_0_of_rows(GgmlType::F32, &file, rows, k)
-            .expect("the file's rows requantize");
-        // Half a code of the block's step and the f16 scale's rounding, at |v| of a half at most.
-        assert!(
-            want.max_abs_err <= 0.5625 * 0.5 / 127.0,
-            "{}",
-            want.max_abs_err
-        );
-        let blocks = want.bytes.as_chunks::<34>().0.iter();
-        let blocks: Vec<Q8Block> = blocks.map(Q8Block::from_bytes).collect();
-        let (want_q, want_d) = q8_0_planes(&blocks);
-        assert_eq!(qs.buf().to_host_vec(&stream).expect("the codes"), want_q);
-        assert_eq!(d.buf().to_host_vec(&stream).expect("the scales"), want_d);
     }
 
     /// The head is `output.weight` when the file has it, the token embedding

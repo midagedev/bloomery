@@ -36,6 +36,7 @@ use bloomery_gpu::rows::{RowFormat, RowKernels, RowStage};
 use bloomery_gpu::{Gpu, GpuError, PinnedStage, Pitched, dtod_2d};
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::GgmlType;
+use model::arch::hy4::hparams::Engram;
 use model::arch::hy4::names;
 
 use super::super::{Cfg, HostRows, Prompt, chunks, shape};
@@ -45,26 +46,56 @@ use crate::body::{ENGRAM_READ, ENGRAM_W, HostIn, ROPE, Shape};
 /// The bytes of a value of the widest row an embedding stage holds: a media span's bf16.
 const EMBD_VALUE: usize = size_of::<u16>();
 
-/// The bytes a site's stage holds a table value in, at most: an E4M3 byte.
-const TABLE_VALUE: usize = 1;
+/// The engram sites a pass reads: how many, the columns a token gathers at each, and the bytes of a
+/// row of the table in the file ([`Engram::row_bytes`]).
+#[derive(Clone, Copy)]
+pub(super) struct Sites {
+    pub(super) n: usize,
+    pub(super) cols: usize,
+    row_bytes: usize,
+}
 
-/// The card bytes of the stages of a pass of `cap` rows of width `n` over `sites` engram sites of
-/// `cols` columns.
-pub(super) fn device_bytes(cap: usize, n: usize, (sites, cols): (usize, usize)) -> usize {
-    embd_bytes(cap, n) + if sites > 0 { site_bytes(cap, cols) } else { 0 }
+impl Sites {
+    /// `engram`'s; of a file with none, no site of one column.
+    pub(super) fn of(engram: Option<&Engram>) -> Sites {
+        engram.map_or(
+            Sites {
+                n: 0,
+                cols: 1,
+                row_bytes: 0,
+            },
+            |e| Sites {
+                n: e.layers.len(),
+                cols: e.n_cols(),
+                row_bytes: e.row_bytes,
+            },
+        )
+    }
+}
+
+/// The card bytes of the stages of a pass of `cap` rows of width `n` over `sites`.
+pub(super) fn device_bytes(cap: usize, n: usize, sites: Sites) -> usize {
+    embd_bytes(cap, n)
+        + if sites.n > 0 {
+            site_bytes(cap, sites.cols, sites.row_bytes)
+        } else {
+            0
+        }
 }
 
 /// The page-locked host bytes of the same stages, with the walk's words and values beside them.
-pub(super) fn host_bytes(cfg: &Cfg, n: usize, (sites, cols): (usize, usize)) -> usize {
-    device_bytes(cfg.cap, n, (sites, cols)) + 4 * (words(cfg) + values(cfg.cap, cols))
+pub(super) fn host_bytes(cfg: &Cfg, n: usize, sites: Sites) -> usize {
+    device_bytes(cfg.cap, n, sites) + 4 * (words(cfg) + values(cfg.cap, sites.cols))
 }
 
 fn embd_bytes(cap: usize, n: usize) -> usize {
     cap * n * EMBD_VALUE
 }
 
-fn site_bytes(cap: usize, cols: usize) -> usize {
-    cap * cols * ENGRAM_W * TABLE_VALUE
+/// The bytes of a stage of one site's rows of `row_bytes` each, at least the byte a value an E4M3 row
+/// takes: a narrower row leaves room, and a wider one (bf16) still goes up whole.
+fn site_bytes(cap: usize, cols: usize, row_bytes: usize) -> usize {
+    cap * cols * row_bytes.max(ENGRAM_W)
 }
 
 /// The words of a walk: its positions, its live key counts and its chunks' first positions.
@@ -80,7 +111,8 @@ fn values(cap: usize, cols: usize) -> usize {
 /// The stages of a placed pass's walks. Made at the load and held for its life.
 pub(super) struct Ahead {
     kernels: RowKernels,
-    embd: RowStage,
+    /// The embedding's rows, and how the file encodes them.
+    embd: (RowFormat, RowStage),
     /// One site's rows at a time, and how the table encodes them; `None` on a file with no sites.
     table: Option<(RowFormat, RowStage)>,
     words: PinnedStage<u32>,
@@ -120,22 +152,26 @@ impl Ahead {
             })?
             .ok_or_else(|| GpuError::shape(PASS, format!("{ty} rows the card decodes none of")))
         };
-        if host.embd.0 != GgmlType::Q8_0 {
+        let (embd, embd_row) = host.embd;
+        if embd_row > n * EMBD_VALUE {
             return Err(GpuError::shape(
                 PASS,
-                format!("embedding rows of {}, not Q8_0", host.embd.0),
+                format!("embedding rows of {embd}: {embd_row} B, past a bf16 row's"),
             ));
         }
         let table = match &host.table {
             Some(t) => Some((
                 format(t.lay.ty())?,
-                RowStage::new(stream, site_bytes(cfg.cap, host.cols))?,
+                RowStage::new(stream, site_bytes(cfg.cap, host.cols, t.lay.row_bytes()))?,
             )),
             None => None,
         };
         Ok(Ahead {
             kernels: RowKernels::load(gpu.context())?,
-            embd: RowStage::new(stream, embd_bytes(cfg.cap, n))?,
+            embd: (
+                format(embd)?,
+                RowStage::new(stream, embd_bytes(cfg.cap, n))?,
+            ),
             table,
             words: PinnedStage::new(gpu.context(), words(cfg))?,
             values: PinnedStage::new(gpu.context(), values(cfg.cap, host.cols))?,
@@ -164,12 +200,12 @@ impl Ahead {
 
     /// The card bytes held ([`device_bytes`]).
     pub(super) fn bytes(&self) -> usize {
-        self.embd.bytes() + self.table.as_ref().map_or(0, |(_, s)| s.bytes())
+        self.embd.1.bytes() + self.table.as_ref().map_or(0, |(_, s)| s.bytes())
     }
 
     /// The page-locked bytes held, as they were made ([`host_bytes`] counts them).
     pub(super) fn host_bytes(&self) -> usize {
-        self.embd.host_bytes()
+        self.embd.1.host_bytes()
             + self.table.as_ref().map_or(0, |(_, s)| s.host_bytes())
             + size_of::<u32>() * self.words.len()
             + size_of::<f32>() * self.values.len()
@@ -267,7 +303,8 @@ impl Ahead {
     ) -> Result<(), GpuError> {
         let (_, row_bytes) = host.embd;
         let embd = host.file.data(&names::token_embd())?;
-        let out = self.embd.host_mut()?;
+        let (file_rows, stage) = &mut self.embd;
+        let out = stage.host_mut()?;
         let mut runs: Vec<Run> = Vec::new();
         let mut at = 0;
         for (i, (pos, &token)) in (pos0..).zip(toks).enumerate() {
@@ -309,13 +346,12 @@ impl Ahead {
         let [_, rows] = &mut p.buf.hs;
         for run in runs {
             let format = if run.media {
-                RowFormat::Bf16
+                &RowFormat::Bf16
             } else {
-                RowFormat::Q8_0
+                &*file_rows
             };
             let to = (r0 + run.rows.start) * n;
-            self.embd
-                .land(stream, &self.kernels, (&format, run.bytes), rows, to)?;
+            stage.land(stream, &self.kernels, (format, run.bytes), rows, to)?;
         }
         Ok(())
     }

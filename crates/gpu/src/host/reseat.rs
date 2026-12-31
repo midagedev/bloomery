@@ -2,6 +2,9 @@
 //! ([`runtime::reseat`], which says what a move is worth): one residency call behind the prompt's walks, a
 //! pick a layer, its placement kept for the decode.
 //!
+//! A walk that knows a layer's last read of the call is behind it need not leave the layer's moves to the call's
+//! end: [`HostTier::reseat_layer`] picks it there, and its copies run under the launches of the layers after it.
+//!
 //! The counts come from the walk. A walk whose host sees each layer's ids counts them there; one that
 //! reads every expert on the card leaves the host none, and [`RowTail`] copies the ids of the call's last
 //! rows down behind each layer's router.
@@ -10,7 +13,7 @@ use std::ops::Range;
 use std::time::Instant;
 
 use cuda_core::{CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer, sys};
-use runtime::reseat::{Policy, ROWS, tail_bytes};
+use runtime::reseat::{Policy, ROWS, hold, tail_bytes};
 
 use super::slots::Slot;
 use super::swap::{CallCfg, Victims};
@@ -37,6 +40,27 @@ pub struct Reseated {
     pub us: u64,
 }
 
+/// A pick under way: a residency call that is open from [`HostTier::reseat_open`] to
+/// [`HostTier::reseat_close`], the layers picked one at a time between them.
+pub struct Reseating {
+    policy: Policy,
+    /// A word an expert of a layer, reused.
+    counts: Vec<u32>,
+    did: Reseated,
+}
+
+impl Reseating {
+    /// What the layers picked so far came to.
+    #[must_use]
+    pub fn did(&self) -> &Reseated {
+        &self.did
+    }
+}
+
+fn micros(t0: Instant) -> u64 {
+    u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
 impl<E: HostExperts> HostTier<E> {
     /// The pick of `layers` behind a call's last launch on the engine stream `stream`, by `policy`:
     /// `count` counts a layer's routed ids into a word an expert, all 0 as handed, and says over how many
@@ -55,44 +79,114 @@ impl<E: HostExperts> HostTier<E> {
         policy: Policy,
         mut count: impl FnMut(usize, &mut [u32]) -> Result<u32, GpuError>,
     ) -> Result<Option<Reseated>, GpuError> {
+        let Some(mut open) = self.reseat_open(stream, experts, policy)? else {
+            return Ok(None);
+        };
+        let picked = layers.into_iter().try_for_each(|layer| {
+            self.reseat_layer(stream, &mut open, layer, |_| false, |c| count(layer, c))
+        });
+        let ended = self.reseat_close(stream, open, picked.is_ok());
+        picked?;
+        ended.map(Some)
+    }
+
+    /// Open the residency call a pick by `policy` moves in, over layers of `experts` experts. `None`
+    /// without a machine. No call is open before it, and [`HostTier::reseat_close`] ends it whatever
+    /// happens between them: a machine with a call open makes no boundary and no reset.
+    ///
+    /// # Errors
+    /// The machine's.
+    pub fn reseat_open(
+        &mut self,
+        stream: &CudaStream,
+        experts: usize,
+        policy: Policy,
+    ) -> Result<Option<Reseating>, GpuError> {
         let t0 = Instant::now();
         // Any expert a counted row reached may move in; what a move has to clear is in the counts.
         if !self.call_begin(stream, CallCfg { floor: 1 })? {
             return Ok(None);
         }
+        Ok(Some(Reseating {
+            policy,
+            counts: vec![0; experts],
+            did: Reseated {
+                us: micros(t0),
+                ..Reseated::default()
+            },
+        }))
+    }
+
+    /// The pick of `layer` in the open call `open`, every launch that has read the layer's slots so far
+    /// enqueued on `stream`: the copies wait for them, and nothing on `stream` waits for the copies before
+    /// the layer is picked again or the call ends. `count` as [`HostTier::reseat`]'s.
+    ///
+    /// The expert of a card slot `stays` names is not moved: a slot whose bytes are the caller's for now.
+    /// A later pick of the layer with the same counts that names none leaves the experts one pick of all the
+    /// slots would ([`runtime::reseat::hold`]).
+    ///
+    /// # Errors
+    /// The counter's, and the machine's of a pick.
+    pub fn reseat_layer(
+        &mut self,
+        stream: &CudaStream,
+        open: &mut Reseating,
+        layer: usize,
+        stays: impl Fn(u32) -> bool,
+        count: impl FnOnce(&mut [u32]) -> Result<u32, GpuError>,
+    ) -> Result<(), GpuError> {
+        let t0 = Instant::now();
+        let Reseating {
+            policy,
+            counts,
+            did,
+        } = open;
+        counts.fill(0);
+        let rows = count(counts)?;
+        if rows == 0 {
+            return Ok(());
+        }
         let victims = match policy {
             Policy::Replace => Victims::Reached,
             Policy::Pays { .. } => Victims::Held,
         };
-        let mut did = Reseated::default();
-        let mut counts = vec![0; experts];
-        let mut pick = |tier: &mut Self, layer: usize| -> Result<(), GpuError> {
-            counts.fill(0);
-            let rows = count(layer, &mut counts)?;
-            if rows == 0 {
-                return Ok(());
-            }
-            let prior = tier.swap.as_ref().map(|m| m.prior(layer)).transpose()?;
-            let prior = prior.flatten();
-            did.prior |= prior.is_some() && policy != Policy::Replace;
-            did.rows = did.rows.max(rows);
-            let slots = &tier.slots;
-            policy.worth(&mut counts, rows, prior, |id| {
-                matches!(slots.slot(layer, id), Some(Slot::Card(_)))
-            });
-            let pick = tier.call_pick_after(stream, layer, &counts, victims)?;
-            tier.call_reader(layer, stream)?;
-            did.moved += pick.admitted;
-            did.dropped += pick.dropped;
-            did.unread += pick.unread;
-            did.bytes += pick.bytes;
-            Ok(())
-        };
-        let picked = layers.into_iter().try_for_each(|layer| pick(self, layer));
-        self.call_end(stream, picked.is_ok())?;
-        picked?;
-        did.us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-        Ok(Some(did))
+        self.call_reader(layer, stream)?;
+        let prior = self.swap.as_ref().map(|m| m.prior(layer)).transpose()?;
+        let prior = prior.flatten();
+        did.prior |= prior.is_some() && *policy != Policy::Replace;
+        did.rows = did.rows.max(rows);
+        let slots = &self.slots;
+        let seated = |id| matches!(slots.slot(layer, id), Some(Slot::Card(_)));
+        policy.worth(counts, rows, prior, seated);
+        hold(counts, seated, |id| match slots.slot(layer, id) {
+            Some(Slot::Card(s)) => stays(s),
+            _ => false,
+        });
+        let pick = self.call_pick_after(stream, layer, counts, victims)?;
+        did.moved += pick.admitted;
+        did.dropped += pick.dropped;
+        did.unread += pick.unread;
+        did.bytes += pick.bytes;
+        did.us += micros(t0);
+        Ok(())
+    }
+
+    /// End the call of `open` on `stream`, which waits for its copies before any later read, the host
+    /// waiting for the last one's staging: the moves `kept` for the passes after, or every layer back at
+    /// the set it had when the call opened.
+    ///
+    /// # Errors
+    /// The machine's: a copy that failed.
+    pub fn reseat_close(
+        &mut self,
+        stream: &CudaStream,
+        open: Reseating,
+        kept: bool,
+    ) -> Result<Reseated, GpuError> {
+        let (t0, mut did) = (Instant::now(), open.did);
+        self.call_end(stream, kept)?;
+        did.us += micros(t0);
+        Ok(did)
     }
 }
 

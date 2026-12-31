@@ -22,6 +22,8 @@ pub struct GemmAct {
     pub(super) d8: DeviceBuffer<f32>,
     pub(super) cols: usize,
     pub(super) k: usize,
+    /// What rounds the rows after each write ([`GemmAct::read_as_fp4`]); `None` keeps them as written.
+    pub(super) fp4: Option<super::fp4_rows::Fp4Rows>,
 }
 
 /// A [`GemmAct`]'s five planes borrowed for writing, for a quantizer outside
@@ -52,6 +54,7 @@ impl GemmAct {
             d8: DeviceBuffer::zeroed(stream, d8)?,
             cols,
             k,
+            fp4: None,
         })
     }
 
@@ -68,7 +71,18 @@ impl GemmAct {
             d8: room.take(d8)?,
             cols,
             k,
+            fp4: None,
         })
+    }
+
+    /// The bytes [`GemmAct::cut`] takes of a room at `cols` columns of `k` values.
+    pub fn room_bytes(cols: usize, k: usize) -> Result<usize, GpuError> {
+        let [q3, q4, q6, s8, d8] = Self::lens(cols, k)?;
+        Ok(Rooms::taken::<u64>(q3)
+            + [q4, q6, s8, d8]
+                .map(Rooms::taken::<u32>)
+                .iter()
+                .sum::<usize>())
     }
 
     /// The planes' lengths at `cols` columns of `k` values.

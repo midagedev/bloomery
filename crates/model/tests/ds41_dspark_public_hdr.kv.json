@@ -1,0 +1,69 @@
+{
+ "general.architecture": "dflash",
+ "general.name": "DeepSeek-V4.1-Flash-1214 DSpark",
+ "dflash.block_count": 3,
+ "dflash.context_length": 1048576,
+ "dflash.embedding_length": 5120,
+ "dflash.feed_forward_length": 2304,
+ "dflash.attention.head_count": 64,
+ "dflash.attention.head_count_kv": 1,
+ "dflash.attention.key_length": 512,
+ "dflash.attention.value_length": 512,
+ "dflash.rope.dimension_count": 64,
+ "dflash.rope.freq_base": 10000.0,
+ "dflash.attention.layer_norm_rms_epsilon": 9.999999682655225e-21,
+ "dflash.attention.q_lora_rank": 1280,
+ "dflash.attention.sliding_window": 128,
+ "dflash.expert_count": 128,
+ "dflash.expert_used_count": 3,
+ "dflash.expert_feed_forward_length": 2304,
+ "dflash.expert_shared_count": 1,
+ "dflash.expert_weights_scale": 1.5,
+ "dflash.expert_weights_norm": true,
+ "dflash.expert_gating_func": 4,
+ "dflash.swiglu_clamp_exp": [
+  10.0,
+  10.0,
+  10.0
+ ],
+ "dflash.swiglu_clamp_shexp": [
+  10.0,
+  10.0,
+  10.0
+ ],
+ "dflash.attention.output_group_count": 8,
+ "dflash.attention.output_lora_rank": 1024,
+ "dflash.attention.compress_ratios": [
+  0,
+  0,
+  0
+ ],
+ "dflash.hyper_connection.count": 4,
+ "dflash.hyper_connection.sinkhorn_iterations": 20,
+ "dflash.hyper_connection.epsilon": 9.999999974752427e-07,
+ "dflash.hyper_connection.single_pass": true,
+ "dflash.block_size": 5,
+ "dflash.target_layers": [
+  37,
+  38,
+  39
+ ],
+ "dflash.sample_from_anchor": true,
+ "dflash.has_confidence_head": true,
+ "tokenizer.ggml.model": "gpt2",
+ "tokenizer.ggml.pre": "joyai-llm",
+ "tokenizer.ggml.tokens": "@TOKENS",
+ "tokenizer.ggml.token_type": {
+  "array_len": 129280
+ },
+ "tokenizer.ggml.merges": {
+  "array_len": 127741
+ },
+ "tokenizer.ggml.bos_token_id": 0,
+ "tokenizer.ggml.eos_token_id": 1,
+ "tokenizer.ggml.padding_token_id": 1,
+ "tokenizer.ggml.add_bos_token": false,
+ "tokenizer.ggml.add_eos_token": false,
+ "tokenizer.ggml.clean_spaces": false,
+ "tokenizer.ggml.mask_token_id": 128799
+}

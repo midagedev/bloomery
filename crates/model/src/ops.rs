@@ -4306,12 +4306,16 @@ fn tile_units(ty: GgmlType) -> Option<(u64, u64)> {
         GgmlType::IQ2_XXS => Some((600, 75)),
         GgmlType::IQ3_XXS => Some((692, 106)),
         GgmlType::IQ3_S => Some((780, 96)),
-        // The IQ1_S tile packs a super-block's grid and sign lookups once (`qdot::iq1s_pack`),
-        // then each column runs its `iq1s_block_step` onto its own sum.
-        GgmlType::IQ1_S => Some((252, 94)),
+        // The IQ1_S wide tile packs a super-block's scaled grid values and its delta fold once
+        // (`qdot::iq1s_pack`), then each column runs its `iq1s_block_step` onto its own sum; the
+        // rows kernel that `qdot::dot_rows_cols` runs is that tile over a band of rows.
+        GgmlType::IQ1_S => Some((314, 63)),
         // The IQ1_M tile packs a super-block's grid lookups, its delta signs and its scale vector once
         // (`qdot::iq1m_pack`), then each column runs its `iq1m_block_step` onto its own sum.
         GgmlType::IQ1_M => Some((330, 52)),
+        // The Q1_0 tile (`qdot`'s `q1f0::dot_tile_avx2`): two blocks' set-bit bytes made once, then each
+        // column's eight `maddubs` and its one closing fma.
+        GgmlType::Q1_0 => Some((74, 65)),
         // Per 32-value block (`qdot::k_granularity`): a quarter of an x4 group's instructions.
         GgmlType::Q5_1 => Some((34, 17)),
         GgmlType::Q8_0 => Some((14, 16)),
@@ -4872,6 +4876,20 @@ fn finish_chunk(
     }
 }
 
+/// One row dispatch over the pool. With `steal` every participant walks every
+/// lane and takes its blocks from the lanes' counters, so the calling thread's
+/// own walk ends with no block left to take: a claiming job
+/// ([`threads::Pool::for_each_claiming`]), whose join waits for the
+/// participants inside a block and not for one that never came. Without, a
+/// lane is its owner's alone and the join waits for every participant.
+fn for_each_participant(n: usize, steal: bool, f: impl Fn(Range<usize>) + Sync) {
+    if steal {
+        threads::pool().for_each_claiming(n, f);
+    } else {
+        threads::pool().for_each_chunk(n, f);
+    }
+}
+
 /// The flat dispatch ([`Lanes::Flat`]).
 fn dispatch_flat<S: RowSet>(
     set: &S,
@@ -4940,7 +4958,7 @@ fn dispatch_flat<S: RowSet>(
     // The tile cut hands participant `t` the index `t` (`nlanes` is the pool's
     // width, so each chunk is one index); the byte cut hands it rows.
     let items = if tile { nlanes } else { total_rows };
-    threads::pool().for_each_chunk(items, |r| {
+    for_each_participant(items, steal, |r| {
         let t_busy = if lvl >= 1 { Some(Instant::now()) } else { None };
         let mut chunk = RowChunk {
             // A tile participant's errors are ordered by its lane's first row.
@@ -4957,22 +4975,18 @@ fn dispatch_flat<S: RowSet>(
         let (origin, span) = if tile {
             // Lane `t` is this participant's (the pool hands each participant
             // one index here); with stealing it walks on through the others.
-            let span = if r.is_empty() {
-                0
-            } else if steal {
-                nlanes
-            } else {
-                r.len()
-            };
-            (r.start, span)
+            (r.start, if steal { nlanes } else { r.len() })
         } else {
             // Home lanes: the lane containing this chunk's start, plus every
             // lane that starts inside the chunk. Byte-cut boundaries need not
             // align with the pool's row-count chunks, and a start-match lookup
             // would leave an interior-starting lane ownerless when stealing is
             // off — the chunk that contains a lane's start owns it, so every
-            // lane has exactly one. An empty chunk owns none. The aligned
-            // (uniform) case reduces to one home lane per chunk.
+            // lane has exactly one. An empty chunk owns none, and with
+            // stealing walks them all as every participant does: the calling
+            // thread's chunk is empty when the rows are fewer than the
+            // participants. The aligned (uniform) case reduces to one home
+            // lane per chunk.
             let rows = r;
             let mut first = 0usize;
             while first + 1 < nlanes && lane_bounds[first + 1] <= rows.start {
@@ -4982,10 +4996,10 @@ fn dispatch_flat<S: RowSet>(
             while last < nlanes && lane_bounds[last] < rows.end {
                 last += 1;
             }
-            if rows.is_empty() {
-                (first, 0)
-            } else if steal {
+            if steal {
                 (first, nlanes)
+            } else if rows.is_empty() {
+                (first, 0)
             } else {
                 (first, last - first)
             }
@@ -5091,7 +5105,7 @@ fn dispatch_ccd<S: RowSet>(
         };
         Lane::of(start, end, steal, total_rows, cap)
     });
-    threads::pool().for_each_chunk(nlanes, |r| {
+    for_each_participant(nlanes, steal, |r| {
         let t_busy = if lvl >= 1 { Some(Instant::now()) } else { None };
         let t = r.start;
         let seat = Seat::of(map, t);
@@ -8404,7 +8418,7 @@ mod tests {
     #[test]
     fn tile_units_has_a_row_for_exactly_the_types_qdot_tiles() {
         // The types of `qdot::tile_kind`.
-        const TILED: [GgmlType; 18] = [
+        const TILED: [GgmlType; 19] = [
             GgmlType::Q2_K,
             GgmlType::Q3_K,
             GgmlType::Q4_K,
@@ -8417,6 +8431,7 @@ mod tests {
             GgmlType::IQ2_XXS,
             GgmlType::IQ1_S,
             GgmlType::IQ1_M,
+            GgmlType::Q1_0,
             GgmlType::IQ3_XXS,
             GgmlType::IQ3_S,
             GgmlType::IQ4_XS,
@@ -8913,8 +8928,12 @@ mod ccd_tests {
         }
     }
 
-    /// The cpu the calling thread runs on.
+    /// The cpu the calling thread runs on; -1, no cpu, where the platform does not say, and the
+    /// tests that read it are ignored there.
     fn running_cpu() -> i32 {
+        if !cfg!(any(target_os = "linux", windows)) {
+            return -1;
+        }
         let cpu = os::running_cpu().expect("the running cpu is read");
         i32::try_from(cpu).expect("a cpu number fits an i32")
     }
@@ -9113,6 +9132,40 @@ mod ccd_tests {
                     ranks.min(others),
                     "{what}: CCD {c}'s participants enter the other lanes on {entries:?}"
                 );
+            }
+        }
+    }
+
+    /// With stealing the dispatch ends without the participants that never came, so the calling
+    /// thread's own walk must reach every lane: every unit is computed once over the flat byte cut,
+    /// the flat tile cut and any spread of CCDs, sets of fewer units than participants included,
+    /// whose calling thread's chunk is empty. Each round's first dispatch finds the workers parked.
+    /// FAIL-first: a participant that walks no lane when its chunk is empty leaves the one-unit set
+    /// to a worker the job is shut on.
+    #[test]
+    fn a_stealing_dispatch_computes_every_unit_without_the_late_ones() {
+        let threads = threads::pool().threads();
+        let ccds = |n| Lanes::Ccd(CcdMap::new(threads, n, 0));
+        for round in 0..20 {
+            for set in shapes(round % 2 == 0) {
+                for (what, tile, lanes) in [
+                    ("flat, by bytes", false, Lanes::Flat),
+                    ("flat, by tiles", true, Lanes::Flat),
+                    ("one CCD", true, ccds(1)),
+                    ("three CCDs", true, ccds(3)),
+                ] {
+                    std::thread::sleep(Duration::from_millis(1));
+                    for _ in 0..5 {
+                        set.forget();
+                        let mut acc = profile::CallAcc::new();
+                        run_row_pool_with(&set, 0, &mut acc, tile, lanes, true).unwrap();
+                        assert!(
+                            set.seen.iter().all(|h| h.load(Ordering::Relaxed) == 1),
+                            "{what}, units {:?}: a unit missed or twice",
+                            set.units
+                        );
+                    }
+                }
             }
         }
     }

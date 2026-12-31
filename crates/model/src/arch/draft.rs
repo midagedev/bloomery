@@ -10,7 +10,7 @@
 use gguf::Split;
 use models::Borrows;
 
-use super::{ling33, metadata, mimo2, qwen35moe, registry};
+use super::{ling33, metadata, mimo2, mistral5, qwen35moe, registry};
 use crate::placement::PlacementError;
 
 /// The key that declares a file carries neither `token_embd` nor `output`.
@@ -211,6 +211,23 @@ pub(super) fn ling33_usable(
     _checkpoint: Option<&str>,
 ) -> Result<(), DraftUsableError> {
     ling33::hparams::Hparams::read(target)?;
+    Ok(())
+}
+
+/// Mistral 5's next-token block as a file of its own, which an open of the trunk joins to it
+/// (`gguf::Split::open`). A trunk that holds the block itself takes no file.
+pub(super) fn mistral5_usable(
+    target: &Split,
+    _checkpoint: Option<&str>,
+) -> Result<(), DraftUsableError> {
+    let hp = mistral5::hparams::Hparams::read(target)?;
+    if hp.n_nextn > 0 && target.joined_file().is_none() {
+        return Err(PlacementError::Metadata {
+            key: target.arch_key("nextn_predict_layers"),
+            detail: format!("is {}: the file holds its own next-token block", hp.n_nextn),
+        }
+        .into());
+    }
     Ok(())
 }
 

@@ -42,13 +42,24 @@ use cuda_device::{
 };
 use cuda_host::cuda_module;
 use gguf::quant::GgmlType;
+use model::placement::kernels::narrow;
 use std::sync::Arc;
 
 /// The columns a place of the form holds, and the most a launch takes.
-pub const COLS: usize = 4;
+pub const COLS: usize = narrow::INTERLEAVED_COLS;
 
 // The entries' launch contracts spell the columns as literals.
 const _: () = assert!(COLS == 4);
+
+// An entry a type the rule sends here, and no other.
+const _: () = {
+    assert!(TYPES.len() == narrow::INTERLEAVED.len());
+    let mut i = 0;
+    while i < TYPES.len() {
+        assert!(narrow::among(TYPES[i].0, &narrow::INTERLEAVED));
+        i += 1;
+    }
+};
 
 /// Up to [`COLS`] q8_1 columns of `k` values, interleaved: place `p` of column `c` is element `4p + c`
 /// of each plane. The places are a [`Q8Act`] column's: `q` its q4 plane's slots, `s8` the 32-value sums,
@@ -165,11 +176,12 @@ const fn lens_in_place_of(m: usize, k: usize) -> Option<[usize; 3]> {
     }
 }
 
-/// Whether `gpu` projects a dense site of type `ty` over `m` columns through this form. An integrated
-/// device keeps the entries that ask L2 for each row ahead ([`crate::row_prefetch`]).
+/// Whether `gpu` projects a dense site of type `ty` over `m` columns through this form
+/// ([`narrow::by_name`]). An integrated device keeps the entries that ask L2 for each row ahead
+/// ([`crate::row_prefetch`]).
 #[must_use]
 pub fn runs(gpu: &Gpu, ty: GgmlType, m: usize) -> bool {
-    (2..=COLS).contains(&m) && Cols4Kernels::reads(ty) && !gpu.row_prefetch()
+    narrow::by_name(ty, m, gpu.row_prefetch()) == Some(narrow::Act::Interleaved)
 }
 
 /// The warps of the entries a multiprocessor holds at once: two blocks, at up to 128 registers a
@@ -935,12 +947,6 @@ impl Cols4Kernels {
         Ok(Cols4Kernels { module, units })
     }
 
-    /// Whether an entry reads blocks of `ty`.
-    #[must_use]
-    pub fn reads(ty: GgmlType) -> bool {
-        TYPES.iter().any(|(t, ..)| *t == ty)
-    }
-
     /// `act` = the first `m` (1..=[`COLS`]) columns of the f32 rows `x`, a block with a non-finite value
     /// raising into `fault`. Asynchronous, allocation-free, capturable.
     pub fn enqueue_quantize(
@@ -1012,7 +1018,7 @@ mod tests {
     use crate::fault::FaultSink;
     use crate::graph::Graph;
     use crate::linear::norm_gate::{GdnGate, NormGateArgs, NormGateKernels, NormOut};
-    use crate::overlap::tests::{HANDED, Slow, bits};
+    use crate::overlap::tests::{HANDED, Slow, bits, compiled};
     use crate::quant_sel::QuantSelKernels;
     use crate::raw_cols::tests::matrix;
     use crate::span_test::Lcg;
@@ -1476,23 +1482,14 @@ mod tests {
     /// stride's eight places. Mutant: `pass!` asking for each stride's weights beside its fold.
     #[test]
     fn the_compiled_entries_ask_for_weights_before_the_first_dot() {
-        use cuda_host::embedded::{ArtifactPayloadKind, artifact_bundles_from_current_exe};
-        let bundles = artifact_bundles_from_current_exe().expect("the test binary's bundles");
-        let mut seen = 0;
-        for b in &bundles {
-            let Some(text) = b.payload(ArtifactPayloadKind::Ptx) else {
-                continue;
-            };
-            let text = String::from_utf8_lossy(text);
-            for part in text.split("\n.visible .entry ").skip(1) {
-                let name = &part[..part.find('(').expect("an entry's signature")];
-                if !name.ends_with("_cols4") && !name.ends_with("_cols4_two")
-                    || name.starts_with("quantize")
-                {
-                    continue;
-                }
-                seen += 1;
-                let body = &part[..part.find("\n}").expect("an entry's end")];
+        // The fewest loads that hold a sub-block's words: IQ4_XS's three.
+        const LEAST: usize = 3;
+        let entries = compiled();
+        for (_, name, _) in TYPES {
+            for (suffix, least) in [("cols4", LEAST), ("cols4_two", 2 * LEAST)] {
+                let name = format!("{}_{suffix}", name.to_lowercase());
+                let entry = entries.iter().find(|e| e.0 == name);
+                let (_, body) = entry.unwrap_or_else(|| panic!("no entry {name}"));
                 let dot = body.find("dp4a").expect("a dot");
                 let elsewhere = ["ld.param", "ld.shared", "ld.local"];
                 let reads = |s: &str| {
@@ -1503,8 +1500,6 @@ mod tests {
                         })
                         .count()
                 };
-                // The fewest loads that hold a sub-block's words: IQ4_XS's three.
-                let least = if name.ends_with("_two") { 6 } else { 3 };
                 assert!(
                     reads(&body[..dot]) >= least + 8,
                     "{name}: reads ahead of the first dot"
@@ -1519,10 +1514,5 @@ mod tests {
                 }
             }
         }
-        if seen == 0 {
-            eprintln!("skip: the binary was packed, so it carries no PTX to read");
-            return;
-        }
-        assert_eq!(seen, 2 * TYPES.len());
     }
 }

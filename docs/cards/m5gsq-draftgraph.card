@@ -1,0 +1,18 @@
+# [derived] A one-row draft pass is 320 us of kernels in 40 launches on one stream; the routed leg (43 us) runs
+# beside the mixer and the back (92 us) once they fork: 40 us a pass, 1.47 passes a round, 0.06 ms.
+# The first draft's launches take the host 110 us and the residency boundary after them 325 us, 60 to 110 us past
+# the draft's end; one replay's launch gives back 60 to 80 us of that, and starts its first kernel 10 us later.
+# Together 0.10 to 0.16 ms of a 5.9 ms round.
+kind: ab
+question: Does Mistral 5 Nano (GSQ-RCO IQ3_XXS) draft faster when the draft block's pass is one captured graph
+  with its experts beside its mixer (this tree against 567378cc3)?
+term: drafted decode tok/s @ n=256, MTP width 3, the mean of prose, code, Korean and the 8.4k prompt, RTX 5090
+unit: %
+predict: 1.7..2.7
+rounds: 3
+condition: two binaries that differ in this change alone, the arms alternate inside one lease, BLOOMERY_BEHIND
+  unset in both, and both arms give the same ids for a text with BLOOMERY_RESIDENCY=off
+decide-in: keep it, and go on to the lane forms of the draft's latent sum and input pack
+decide-below: read the residency line's boundary_us and one nsys window of a draft pass: the fork is there and the
+  pass is 280 us or less, or the capture did not run; it stays only if the pass is shorter
+decide-above: keep it, and price the draft's stop (SURE) again with the shorter pass

@@ -1,0 +1,26 @@
+# gsqdraft-dflash2-fnext: Qwen3.8-Flash-Next IQ3_XXS drafted by its DFlash 2 file against its MTP layer.
+# As served: plain 7.14 ms a step, an MTP round of 3 ids 13.3 to 14.3 ms with 1.39, 1.92, 1.31 and 1.58 ids accepted (conv,
+# struct, prose, Korean). Three walks of the MTP layer are 1.5 ms of it [derived], so a drafted row is 1.63 ms.
+# DFlash 2: one block of 0.6 to 1.2 ms whatever it proposes, then 7.14 + 1.63 k for k ids. It accepted 6 to 17 % more ids a
+# round than the MTP layer at one width on Qwen4-35B-A3B; read as an even share kept an id that is 0.705, 0.855, 0.665 and
+# 0.765. The best widths there are 3, 5, 2 and 3 ids: 196, 258, 185 and 215 tok/s, of which the chooser keeps 0.96 to 0.99
+# over 256 ids (runtime::width's a_hosted_block_draft_pays_from_the_first_answer): 192, 249, 184 and 210 against the MTP
+# layer's 178, 207, 161 and 195.
+# Card room: the MTP layer takes 2.79 GB, the DFlash 2 file 0.65 GB, its rings and slack 0.4 GB, and its head reads the
+# target's Q5_K output in place, where a Q8_0 copy took 675 MB. The 1.7 GB are about 960 card experts: 0.2 to 0.4 ms a pass.
+kind: ab
+question: does the DFlash 2 file serve Qwen3.8-Flash-Next faster than its MTP layer?
+term: tok/s (timings.predicted_per_second) @ n=256 greedy, the geometric mean over the four prompts of the baselines,
+  bloomery-serve-qwen38 on Qwen3.8-Flash-Next IQ3_XXS, 32,768 positions, one slot, RTX 5090 and the host; changed arm
+  BLOOMERY_DRAFT=dspark with BLOOMERY_DSPARK_MODEL the incoai Q8_0 file, base arm BLOOMERY_DRAFT=mtp, one binary
+unit: %
+predict: 5..24
+rounds: 5
+condition: one lease, the 5090 alone, a quiet host, both arms warmed; the changed arm's load prints `load draft=dflash2`,
+  the base arm's draft=mtp; ids accepted and proposed a round are read beside the rate; no row is [cpu-busy], [other-busy]
+  or [cold]
+decide-in: the unset draft of a one-slot Flash-Next load becomes the DFlash 2 file where it lies beside the target; then
+  the same arm under the resident bonus, whose cheaper rows ask for 4 to 6 ids
+decide-below: read ids accepted a round first. As the MTP layer's: the draft was made for another checkpoint of the target,
+  so read its proposals on the UD file. Longer, and the round over 14 ms: the block's own time, then a fixed width of 3
+decide-above: read the widths the chooser held; at 5 and more a window of 12 rows is the next lever

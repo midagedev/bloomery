@@ -118,10 +118,9 @@ pub enum Experts {
 /// The Qwen3.8 program, whose card experts read the routed stacks
 /// ([`routed_rule`] of it) by part, each in its card format
 /// ([`leg_card_format`]: NVFP4 in its planes, every other type as the
-/// file stores it): a gate and an up of one type, a Q4_K, Q5_K, IQ3_XXS,
-/// IQ4_XS or NVFP4 ([`qwen38_gate_up`]), and a Q5_1, Q8_0, IQ4_NL or NVFP4
-/// down ([`qwen38_down`]). A layer with a stack of another type, or of one of
-/// these in a part the card leg does not run it in (a Q8_0 gate, a Q4_K
+/// file stores it): a gate and an up of one type of [`qwen38_gate_up`], and a
+/// down of [`qwen38_down`]. A layer with a stack of another type, or of one of
+/// these in a part the card leg does not run it in (a Q8_0 gate, an MXFP4
 /// down), keeps its experts on the host.
 pub const PROGRAM: Program = Program::Qwen38Body;
 
@@ -376,8 +375,9 @@ pub enum PlaceError {
     /// absent, or in another format than the one the draft's program reads.
     #[error(
         "the target's {name} is {}; the MTP draft reads the target's token_embd as Q8_0 or BF16 \
-         and its output as Q8_0, Q6_K or BF16",
-        ty.map_or("absent".to_string(), |t| t.to_string())
+         and its output as {}",
+        ty.map_or("absent".to_string(), |t| t.to_string()),
+        mtp::output_types()
     )]
     DraftBorrow { name: String, ty: Option<GgmlType> },
 }
@@ -664,7 +664,7 @@ impl PlanInputs {
     /// The target's matrices an MTP draft file borrows, `token_embd` and
     /// `output`, each in a format the draft's program reads: `token_embd`
     /// Q8_0 or BF16 (the embedding rows read either), `output` one of
-    /// [`mtp::head_kind`]'s forms (Q8_0, Q6_K or BF16, one owner with it in
+    /// [`mtp::head_kind`]'s forms (the kernel table's head types, one owner with it in
     /// [`mtp::output_form`]); else the first that is absent or another
     /// format, by name ([`PlaceError::DraftBorrow`]). [`MtpInputs::read`]
     /// refuses a draft by it; the Qwen3.8 seat's unset `BLOOMERY_DRAFT`
@@ -756,6 +756,33 @@ impl PlanInputs {
         Ok(self)
     }
 
+    /// Ask the load for the trunk's hyper-connection downs and ups in Q8_0
+    /// planes ([`Role::HyperBottleneck`]) where the file holds them in bf16,
+    /// and answer how many it has. A step reads each whole, 34 bytes a 32
+    /// values in place of 64. An inject, a merged `[down | inject]` and the
+    /// head's own mix keep the file's type.
+    pub fn bottlenecks_in_q8(&mut self) -> usize {
+        let mut asked = 0;
+        for t in &mut self.model.tensors {
+            let named = t.name.split_once('.').is_some_and(|(_, rest)| {
+                rest.split_once('.').is_some_and(|(_, stem)| {
+                    matches!(
+                        stem,
+                        "hc_attn_down.weight"
+                            | "hc_attn_up.weight"
+                            | "hc_ffn_down.weight"
+                            | "hc_ffn_up.weight"
+                    )
+                })
+            });
+            if named && t.role == Role::HyperConnection && t.ty == GgmlType::BF16 {
+                t.role = Role::HyperBottleneck;
+                asked += 1;
+            }
+        }
+        asked
+    }
+
     /// Every feature of the file the engine does not run, as
     /// [`coverage::check`] lists them. Empty for a file the program runs.
     pub fn unimplemented(&self) -> Vec<Unimplemented> {
@@ -811,19 +838,29 @@ impl PlanInputs {
     /// [`RouteForm::Native`] where the card reads every routed stack of the
     /// file's layers in NVFP4's planes ([`card_routed`]: a GGUF's NVFP4 or a
     /// checkpoint folder's NVFP4 rows), which the card's experts of any
-    /// layers then read in one native launch; [`RouteForm::Rows`] otherwise.
+    /// layers then read in one native launch; [`RouteForm::BothRows`] where
+    /// the gates and ups a card may run ([`qwen38_gate_up`]) read
+    /// both input forms; [`RouteForm::Rows`] otherwise.
     #[must_use]
     pub fn route_form(&self, native_fp4: bool) -> RouteForm {
-        let nvfp4 = self
-            .model
-            .tensors
-            .iter()
-            .filter(|t| {
+        let routed = || {
+            self.model.tensors.iter().filter(|t| {
                 t.role == Role::RoutedExperts && t.layer.is_some_and(|l| l < self.model.layers)
             })
-            .all(|t| card_routed(t.ty) == Some(CardFormat::Nvfp4Planes));
-        if native_fp4 && nvfp4 {
-            RouteForm::Native
+        };
+        if native_fp4 && routed().all(|t| card_routed(t.ty) == Some(CardFormat::Nvfp4Planes)) {
+            return RouteForm::Native;
+        }
+        let [mut grouped, mut blocks32] = [false; 2];
+        let gate_up = |t: &&ModelTensor| t.layer.is_some_and(|l| t.name != routed_stacks(l)[2]);
+        for t in routed().filter(gate_up) {
+            if let Some(gemm) = qwen38_gate_up(t.ty).and_then(|_| kernels::gemm(t.ty)) {
+                blocks32 |= kernels::gemm_reads_blocks32(gemm);
+                grouped |= !kernels::gemm_reads_blocks32(gemm);
+            }
+        }
+        if grouped && blocks32 {
+            RouteForm::BothRows
         } else {
             RouteForm::Rows
         }
@@ -2058,9 +2095,12 @@ const MTP_FLASH_SEGMENTS: u64 = 80;
 /// columns: `MTP_ROWS` restated, the model crate not reading the gpu crate's.
 const MTP_HEAD_ROWS: u64 = 8;
 
-/// Card bytes a Q6_K borrowed head's walk adds to the program's arena beside
-/// [`mtp_arena_bytes`]: the head's input rows quantized to q8_1, 0 for a
-/// Q8_0 or BF16 head whose projection reads the f32 rows. [derived: `Q8Act::with_k`
+/// Card bytes the borrowed head's walk adds to the program's arena beside
+/// [`mtp_arena_bytes`]: 0 for a Q8_0 or BF16 head, whose projection reads the
+/// f32 rows; for any other the head's input rows quantized to q8_1; and for the full head
+/// of a [`BorrowedHead::Site`](mtp::BorrowedHead::Site) type the dense matmul's
+/// one-expert ids, a u32 a column, and the column-major logits it writes past one
+/// row, `MTP_HEAD_ROWS · vocab` f32, which a row list's launch writes row-major itself. [derived: `Q8Act::with_k`
 /// at `MTP_HEAD_ROWS` columns of `hidden` values — per column, at n_sb =
 /// hidden/256 super-blocks, q3 `64 · ⌈n_sb/2⌉` u64, q4 `256 · ⌈n_sb/4⌉`
 /// u32, q6 `128 · ⌈n_sb/2⌉` u32, s8 `8 · n_sb` i32 and d8 `2 · n_sb` f32,
@@ -2069,10 +2109,15 @@ const MTP_HEAD_ROWS: u64 = 8;
 ///
 /// [`MtpArena::new`]: bloomery_gpu::arch::qwen3moe::Mtp38
 #[must_use]
-pub fn mtp_head_act_bytes(head: mtp::BorrowedHead, hidden: u64) -> u64 {
+pub fn mtp_head_bytes(head: mtp::BorrowedHead, rows: &HeadSet, (hidden, vocab): (u64, u64)) -> u64 {
+    let act = || crate::placement::kernels::q8_act_bytes(MTP_HEAD_ROWS, hidden);
     match head {
         mtp::BorrowedHead::Q8_0 | mtp::BorrowedHead::Bf16 => 0,
-        mtp::BorrowedHead::Q6K => crate::placement::kernels::q8_act_bytes(MTP_HEAD_ROWS, hidden),
+        mtp::BorrowedHead::Q6K => act(),
+        mtp::BorrowedHead::Site(_) => match rows {
+            HeadSet::List { .. } => act(),
+            HeadSet::Full => act() + 4 * MTP_HEAD_ROWS * (1 + vocab),
+        },
     }
 }
 
@@ -2244,7 +2289,11 @@ pub const CARD_ROUTE_ROWS: u64 = 2_048;
 /// two route tables — the cols list 2 · 40 B, their tile words at the most
 /// experts 2 · 8 · (320 + 512) / 2,048 = 3.25 B, the counts; the identity
 /// map of the ids compression 512 words = 1 B: 170,272 + 87.6 + 1, rounded
-/// up].
+/// up]. Those are Qwen3.8-Flash-Next's widths, at which no down reads the
+/// q8_1 form (640 values are no whole super-blocks). Qwen4-35B-A3B's (2,048
+/// wide, 512 an expert, eight slots) hold the SwiGLU's `GemmAct` beside its
+/// `GemmAct32` where the file's downs read both, 17,024 B a run token, and
+/// stay 40 KB a run token under the bound with every form held.
 pub const CARD_ROUTE_RUN_TOKEN_BYTES: u64 = 170_360;
 
 /// Card bytes a ubatch walk's card route holds a run token in
@@ -2266,15 +2315,24 @@ pub const CARD_ROUTE_RUN_TOKEN_BYTES: u64 = 170_360;
 /// [`CARD_ROUTE_RUN_TOKEN_BYTES`].
 pub const NATIVE_ROUTE_RUN_TOKEN_BYTES: u64 = 108_172;
 
+/// Card bytes a ubatch walk's card route holds a run token in
+/// [`RouteForm::BothRows`], an upper bound [derived:
+/// [`CARD_ROUTE_RUN_TOKEN_BYTES`] and the gate·up input's 32-value form beside
+/// the q8_1 one it counts, a `GemmAct32` at K = 2,560 with the native FP4 form
+/// an NVFP4 gate and up adds to it: 3,200 + 1,444 B a column].
+pub const BOTH_ROUTE_RUN_TOKEN_BYTES: u64 = CARD_ROUTE_RUN_TOKEN_BYTES + 4_644;
+
 pub use crate::placement::kernels::ffn::RouteForm;
 
 /// The card bytes a run token of the route holds in `form`
-/// ([`CARD_ROUTE_RUN_TOKEN_BYTES`], [`NATIVE_ROUTE_RUN_TOKEN_BYTES`]), which
+/// ([`CARD_ROUTE_RUN_TOKEN_BYTES`], [`BOTH_ROUTE_RUN_TOKEN_BYTES`],
+/// [`NATIVE_ROUTE_RUN_TOKEN_BYTES`]), which
 /// the plan counts a run token by ([`card_route_scratch_bytes`]); a load
 /// reads its file's form ([`PlanInputs::route_form`]).
 const fn route_token_bytes(form: RouteForm) -> u64 {
     match form {
         RouteForm::Rows => CARD_ROUTE_RUN_TOKEN_BYTES,
+        RouteForm::BothRows => BOTH_ROUTE_RUN_TOKEN_BYTES,
         RouteForm::Native => NATIVE_ROUTE_RUN_TOKEN_BYTES,
     }
 }
@@ -3538,9 +3596,9 @@ pub struct MtpInputs {
     /// so the plan with a row list is the plan with the full head.
     pub map_bytes: u64,
     /// The borrowed `output`'s form as [`MtpInputs::read`] read it from the
-    /// target ([`mtp::head_kind`]): a Q6_K head's walk quantizes its input
+    /// target ([`mtp::head_kind`]): a K-quant head's walk quantizes its input
     /// rows, which the plan counts beside the arena
-    /// ([`mtp_head_act_bytes`]). [`MtpInputs::from_parts`] reads no target,
+    /// ([`mtp_head_bytes`]). [`MtpInputs::from_parts`] reads no target,
     /// so it records the Q8_0 form.
     pub borrowed_head: mtp::BorrowedHead,
     /// The store walk's rows when the inputs name them
@@ -3561,14 +3619,18 @@ impl MtpInputs {
 
     /// Card bytes the draft's program arena holds at `rows`:
     /// [`mtp_arena_bytes`] at the draft's vocabulary and its borrowed head's
-    /// activation ([`mtp_head_act_bytes`]). The one owner of the arena term:
+    /// buffers ([`mtp_head_bytes`]). The one owner of the arena term:
     /// the reserve the target's expert rule spreads within
     /// ([`MtpInputs::draft_plan_at`]), the drafted plan's card bound and its
     /// [`MtpPlan::arena_bytes`] all take it from here.
     #[must_use]
     pub fn arena_bytes_at(&self, rows: StoreRows) -> u64 {
         mtp_arena_bytes_of(&self.draft, rows.rows())
-            + mtp_head_act_bytes(self.borrowed_head, u64::from(self.draft.hidden))
+            + mtp_head_bytes(
+                self.borrowed_head,
+                &self.draft.head_rows,
+                (u64::from(self.draft.hidden), u64::from(self.draft.vocab)),
+            )
     }
 
     /// The draft's plan at `ctx_max` positions on its own card
@@ -3713,6 +3775,12 @@ impl MtpInputs {
                 nbytes: t.nbytes,
             })
             .collect();
+        let head = mtp::head_kind(target, inputs.spec.hidden, inputs.spec.vocab)?;
+        if let (HeadSet::List { .. }, mtp::BorrowedHead::Site(ty), false) =
+            (&rows, head, head.reads_rows())
+        {
+            return Err(super::head_list::no_row_list(ty).into());
+        }
         Ok(MtpInputs::from_parts(
             MtpDraft {
                 head_rows: rows,
@@ -3720,11 +3788,7 @@ impl MtpInputs {
             },
             &file,
         )?
-        .with_head(mtp::head_kind(
-            target,
-            inputs.spec.hidden,
-            inputs.spec.vocab,
-        )?)
+        .with_head(head)
         .with_kv_pair(inputs.kv.kv_pair()))
     }
 
@@ -4227,6 +4291,51 @@ mod tests {
             super::PlanInputs::describe_in(&split, (u64::MAX, HostRead::Given)).expect("describes");
         let _ = std::fs::remove_file(&path);
         inputs
+    }
+
+    /// A load that asks holds every trunk layer's bf16 downs and ups in Q8_0 planes and nothing
+    /// else: the injects, the norms and the head's own mix keep their formats, and a file that holds
+    /// the matrices in another type has none to ask for. Mutant: the type left out of the rule (the
+    /// f32 file's count is not 0), or an inject taken (its format is `Q8_0Planes`).
+    #[test]
+    fn a_load_asks_for_its_bf16_bottlenecks_in_q8_0_planes() {
+        use crate::placement::{CardFormat, Role};
+        use gguf::GgmlType;
+
+        let mut inputs = ring_inputs([256, 1, 8]);
+        assert_eq!(
+            inputs.bottlenecks_in_q8(),
+            0,
+            "the header holds them in f32"
+        );
+        let mixes = |name: &str| name.contains("hc_") && !name.contains("norm");
+        for t in &mut inputs.model.tensors {
+            if mixes(&t.name) {
+                t.ty = GgmlType::BF16;
+            }
+        }
+        let before: Vec<_> = inputs
+            .model
+            .tensors
+            .iter()
+            .map(|t| inputs.model.card_format(t))
+            .collect();
+        assert_eq!(inputs.bottlenecks_in_q8(), 4 * inputs.model.layers);
+        for (t, was) in inputs.model.tensors.iter().zip(before) {
+            let asked = t.layer.is_some()
+                && ["_down.weight", "_up.weight"]
+                    .iter()
+                    .any(|end| t.name.contains(".hc_") && t.name.ends_with(end));
+            let want = if asked {
+                assert_eq!(was, Some(CardFormat::Bf16Raw), "{}", t.name);
+                assert_eq!(t.role, Role::HyperBottleneck, "{}", t.name);
+                Some(CardFormat::Q8_0Planes)
+            } else {
+                was
+            };
+            assert_eq!(inputs.model.card_format(t), want, "{}", t.name);
+        }
+        assert_eq!(inputs.bottlenecks_in_q8(), 0, "they are asked for once");
     }
 
     /// Where the ring's floor leaves the card no routed expert (every plan of these 8-expert
@@ -5934,6 +6043,7 @@ mod tests {
                 GgmlType::IQ1_S,
                 GgmlType::IQ4_XS,
                 GgmlType::IQ1_M,
+                GgmlType::Q1_0,
                 GgmlType::IQ4_NL,
             ] {
                 assert_eq!(card_routed(ty), Some(CardFormat::KQuant), "{ty}");
@@ -8108,15 +8218,21 @@ mod tests {
         }
 
         /// The target's `token_embd` and `output`, which an MTP draft file
-        /// borrows, pass as Q8_0 or BF16, and `output` besides as the Q6_K
-        /// form its gemv also reads (the UD-Q3_K_XL file's `output`); the
-        /// first absent or of another format is named.
+        /// borrows, pass as the kernel table's embedding and head types read them,
+        /// `output` as Q6_K (the UD-Q3_K_XL file's) and Q5_K (ISTA-DASLab's
+        /// Qwen4-35B-A3B-GSQ-RCO-IQ2_S and -Q3_K_XXS) among them; the first absent
+        /// or of another format is named.
         // PIN(2026-10-06): `output` widened to `mtp::head_kind`'s set (Q8_0
         // or Q6_K, one owner `mtp::output_form`) so the UD-Q3_K_XL target
         // lends its Q6_K head to the draft; `token_embd` stays Q8_0 alone —
         // the old test refused a Q6_K `output` by name.
         // PIN(2026-10-20): `token_embd` and `output` also pass as BF16, the
         // words the bf16 embedding rows and head gemvs read.
+        // PIN(2026-12-31): `output` passes as every type `kernels::head` reads.
+        // derivation: the draft's walk runs a head of a type with no launch of its
+        // own through `site::kgemv`, the dense matmul the target's own head of that
+        // type is (`BorrowedHead::Site`), so the refused example is F16, which the
+        // head table has no entry for, where it was Q4_K, which it has.
         #[test]
         fn mtp_borrows_name_a_matrix_the_head_does_not_read() {
             let matrix = |name: &str, ty: GgmlType| ModelTensor {
@@ -8139,7 +8255,14 @@ mod tests {
                 );
                 i.mtp_borrows()
             };
-            for out in [GgmlType::Q8_0, GgmlType::Q6_K, GgmlType::BF16] {
+            for out in [
+                GgmlType::Q8_0,
+                GgmlType::Q6_K,
+                GgmlType::BF16,
+                GgmlType::Q5_K,
+                GgmlType::Q4_K,
+                GgmlType::NVFP4,
+            ] {
                 for embd in [GgmlType::Q8_0, GgmlType::BF16, GgmlType::IQ4_NL] {
                     assert!(with(Some(embd), Some(out)).is_ok(), "{embd} {out}");
                 }
@@ -8149,9 +8272,9 @@ mod tests {
             for (embd, out, name, ty) in [
                 (
                     Some(GgmlType::Q8_0),
-                    Some(GgmlType::Q4_K),
+                    Some(GgmlType::F16),
                     "output.weight",
-                    Some(GgmlType::Q4_K),
+                    Some(GgmlType::F16),
                 ),
                 (
                     Some(GgmlType::F32),
@@ -8168,13 +8291,21 @@ mod tests {
                     other => panic!("{embd:?} {out:?}: {other:?}"),
                 }
             }
-            match with(Some(GgmlType::Q8_0), Some(GgmlType::Q4_K)) {
-                Err(e) => assert_eq!(
-                    e.to_string(),
-                    "the target's output.weight is q4_K; the MTP draft reads the target's \
-                     token_embd as Q8_0 or BF16 and its output as Q8_0, Q6_K or BF16"
-                ),
-                Ok(()) => panic!("a Q4_K output passed"),
+            // The refusal's list is the table's, not a copy of it.
+            match with(Some(GgmlType::Q8_0), Some(GgmlType::F16)) {
+                Err(e) => {
+                    let e = e.to_string();
+                    let (what, types) = e.split_once(" and its output as ").expect("the list");
+                    assert_eq!(
+                        what,
+                        "the target's output.weight is f16; the MTP draft reads the target's \
+                         token_embd as Q8_0 or BF16"
+                    );
+                    for ty in ["q8_0", "q4_K", "q5_K", "q6_K", "bf16", "nvfp4"] {
+                        assert!(types.split([',', ' ']).any(|w| w == ty), "{ty}: {types}");
+                    }
+                }
+                Ok(()) => panic!("an F16 output passed"),
             }
         }
 
@@ -8620,11 +8751,65 @@ mod tests {
             refused_in(vec![unit], 4096, false, RouteForm::Native);
         }
 
+        /// A load whose card downs read both forms holds the SwiGLU rows in each, and its gates
+        /// and ups the run's rows in each ([`RouteForm::BothRows`]): the plan's run token covers
+        /// the route of Qwen4-35B-A3B's widths with every form held, the native FP4 planes beside
+        /// the 32-value ones among them. The buffers `CardRoute38::new` makes at a run of
+        /// [`CARD_ROUTE_ROWS`] tokens over two card counts [derived, B a run token: the ids, the
+        /// places and a batch's places 96; the inputs 6,464 + 2,560 + 1,156; the gate and up rows
+        /// 32,768; the SwiGLU rows 5,120 + 2,336 + 17,024; the down rows 65,536; and the two
+        /// tables and the map: 133,128, and 129,412 with the inputs in the q8_1 form alone]. At
+        /// Qwen3.8-Flash-Next's 640 values an expert no down reads the q8_1 form, so its route
+        /// never holds the second one. Mutant: `CARD_ROUTE_RUN_TOKEN_BYTES` at 129,000, which
+        /// covers this route (112,388) until the q8_1 SwiGLU rows join it.
+        #[test]
+        fn a_card_route_with_both_down_forms_stays_in_the_plans_run_token() {
+            use crate::placement::kernels;
+            let (hidden, ff, used, experts) = (2_048u64, 512u64, 8u64, 256u64);
+            let run = super::super::CARD_ROUTE_ROWS;
+            let slots = run * used;
+            let input = kernels::q8_act_bytes(run, hidden)
+                + kernels::gemm_act32_bytes(run, hidden)
+                + run * kernels::native_fp4_col_bytes(hidden);
+            let swiglu32 =
+                kernels::gemm_act32_bytes(slots, ff) + slots * kernels::native_fp4_col_bytes(ff);
+            let swiglu128 = kernels::q8_act_bytes(slots, ff);
+            assert_eq!(
+                (input / run, swiglu32 / run, swiglu128 / run),
+                (10_180, 7_456, 17_024)
+            );
+            let table = 4 * slots + 8 * (slots / 64 + experts) + 8;
+            let made = 3 * 4 * slots
+                + input
+                + 2 * 4 * slots * ff
+                + swiglu32
+                + swiglu128
+                + 4 * slots * hidden
+                + 2 * table
+                + 4 * experts;
+            let counted = run * super::super::route_token_bytes(RouteForm::BothRows);
+            assert!(made <= counted, "{made} B made, {counted} B planned");
+            // One input form of a file whose gates and ups read one: the larger, the q8_1.
+            let rows = made
+                - kernels::gemm_act32_bytes(run, hidden)
+                - run * kernels::native_fp4_col_bytes(hidden);
+            let counted = run * super::super::route_token_bytes(RouteForm::Rows);
+            assert!(rows <= counted, "{rows} B made, {counted} B planned");
+            for ty in (0..64).map(GgmlType::from_u32) {
+                let reads128 = kernels::gemm(ty).is_some_and(|e| !kernels::gemm_reads_blocks32(e));
+                assert!(
+                    !(reads128 && kernels::down_form_runs(ty, 640)),
+                    "{ty}: a q8_1 down of 640 values"
+                );
+            }
+        }
+
         /// A file's card route form ([`PlanInputs::route_form`]): native on a
         /// native FP4 build over a file whose layers' routed stacks are all
         /// NVFP4, a GGUF's or a folder's rows (a stack past its layers, a
-        /// draft's, not read), the rows' form on another build or with one
-        /// stack of another type; and a
+        /// draft's, not read), the rows' form on another build, both rows'
+        /// forms with a gate and up of each GEMM (a 32-value down beside
+        /// grouped gates and ups adds none); and a
         /// card-experts machine counts its route in the form it is given,
         /// 2,048 run tokens of 170,360 − 108,172 B fewer at U 4,096 in the
         /// native one [derived: 127,361,024 B], a host-routed machine none.
@@ -8649,8 +8834,23 @@ mod tests {
             let last = inputs.model.tensors.len() - 2;
             inputs.model.tensors[last].ty = GgmlType::NVFP4_ROWS;
             assert_eq!(inputs.route_form(true), RouteForm::Native);
+            // PIN(2026-12-31): one Q4_K gate beside the NVFP4 ones reads the q8_1 rows beside the
+            // 32-value ones, a mix whose load was refused while the route held one form.
             inputs.model.tensors[last].ty = GgmlType::Q4_K;
-            assert_eq!(inputs.route_form(true), RouteForm::Rows);
+            assert_eq!(inputs.route_form(true), RouteForm::BothRows);
+            let mut types = |gate_up: GgmlType, first: GgmlType, down: GgmlType| {
+                for t in &mut inputs.model.tensors {
+                    if let Some(l) = t.layer.filter(|_| t.role == Role::RoutedExperts) {
+                        let is_down = t.name == crate::arch::names::routed_stacks(l)[2];
+                        t.ty = [if l == 0 { first } else { gate_up }, down][usize::from(is_down)];
+                    }
+                }
+                inputs.route_form(true)
+            };
+            let (q3, q2) = (GgmlType::Q3_K, GgmlType::Q2_0);
+            assert_eq!(types(q3, q3, q2), RouteForm::Rows);
+            assert_eq!(types(q2, q2, q2), RouteForm::Rows);
+            assert_eq!(types(q3, q2, q2), RouteForm::BothRows);
             let scratch = |experts: Experts, form: RouteForm| {
                 super::super::machine_for_route(
                     RTX_3090,
@@ -8665,6 +8865,11 @@ mod tests {
             assert_eq!(
                 scratch(Experts::Card, RouteForm::Rows) - scratch(Experts::Card, RouteForm::Native),
                 127_361_024
+            );
+            assert_eq!(
+                scratch(Experts::Card, RouteForm::BothRows)
+                    - scratch(Experts::Card, RouteForm::Rows),
+                2_048 * 4_644
             );
             assert_eq!(
                 scratch(Experts::Card, RouteForm::Rows),

@@ -489,6 +489,7 @@ mod cli {
     use bloomery_gpu::hybrid::HybridStats;
     use bloomery_gpu::kv_format::{KvChoice, KvQ8};
     use bloomery_gpu::model::{ChainBody, MAX_PASS_ROWS, SlotRows, StepMode};
+    use bloomery_gpu::route_dial::RouteDials;
     use bloomery_gpu::route_softmax::MAX_TOKENS;
     use bloomery_gpu::{Gpu, GpuModel, NemotronHModel, NemotronHMoeModel, Qwen3moeModel};
 
@@ -878,7 +879,26 @@ mod cli {
         fn capture_slot_prompt(_m: &mut GpuModel<Self>) -> Result<(), GateError> {
             Ok(())
         }
+
+        /// `--score-path rows`: every document of the quality tool's token set in passes of
+        /// [`SCORE_ROWS`] rows, each row's logits into `dump`; refused by name by a body whose
+        /// verify passes it does not walk.
+        fn score_rows(
+            _m: &mut GpuModel<Self>,
+            _docs: &[score_walk::Doc],
+            _dump: &mut score_walk::Dump,
+        ) -> Result<(), GateError> {
+            Err(format!(
+                "--score-path rows walks a qwen35 or qwen35moe file's passes; a {} file has \
+                 --score-path decode and warm",
+                Self::arch().name()
+            )
+            .into())
+        }
     }
+
+    /// The rows of a `--score-path rows` pass: a verify of three drafted ids.
+    const SCORE_ROWS: usize = 4;
 
     impl Prompted for Body {
         type Path = PrefillPath;
@@ -1106,6 +1126,39 @@ mod cli {
         /// `gemm` the prompt call.
         fn path(arg: Option<&str>) -> Result<PrefillPath, GateError> {
             prefill_path(arg)
+        }
+
+        /// Every document from a reset in passes of [`SCORE_ROWS`] rows, all of them kept, the ids
+        /// past the last whole pass as steps.
+        fn score_rows(
+            m: &mut Qwen35moeModel,
+            docs: &[score_walk::Doc],
+            dump: &mut score_walk::Dump,
+        ) -> Result<(), GateError> {
+            let mut row = vec![0f32; m.n_vocab()?];
+            let mut progress = score_walk::Progress::new(docs, dump.done);
+            for (k, d) in docs.iter().enumerate().skip(dump.done) {
+                m.reset()?;
+                dump.seq(k, &d.ids)?;
+                let (passes, tail) = d.ids.as_chunks::<SCORE_ROWS>();
+                for (i, ids) in passes.iter().enumerate() {
+                    m.step_rows(*ids)?;
+                    let rows: [Vec<f32>; SCORE_ROWS] = m.rows_logits()?;
+                    for (r, row) in rows.iter().enumerate() {
+                        let pos = i * SCORE_ROWS + r;
+                        dump.row(k, pos, row, d.ids.get(pos + 1).copied())?;
+                    }
+                }
+                for (r, id) in tail.iter().enumerate() {
+                    let pos = passes.len() * SCORE_ROWS + r;
+                    m.step(&[*id])?;
+                    m.logits_into(&mut row)?;
+                    dump.row(k, pos, &row, d.ids.get(pos + 1).copied())?;
+                }
+                dump.close_seq()?;
+                progress.doc("rows", k, docs);
+            }
+            Ok(())
         }
 
         fn plan(m: &Qwen35moeModel, n: usize, path: PrefillPath) -> Result<Units, GateError> {
@@ -1440,6 +1493,7 @@ mod cli {
         let mut inputs = PlanInputs::describe(file)?;
         let kv = KvChoice::choose(None, levers.qwen3_kv_set())?.kv;
         inputs.kv = inputs.kv.with_kv(kv.pair());
+        bloomery_gpu_gates::qwen_seat::hold_bottlenecks(&mut inputs, levers.qwen38_hc_q8())?;
         Ok(inputs)
     }
 
@@ -1756,8 +1810,37 @@ mod cli {
         out: PathBuf,
         top: usize,
         model: String,
-        /// `--score-path warm`: each document's prompt by the prompt pass, then steps.
-        warm: bool,
+        walk: ScoreWalk,
+    }
+
+    /// `--score-path`: how the quality tool's documents are fed.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ScoreWalk {
+        /// One step an id.
+        Decode,
+        /// Each document's prompt by the prompt pass, then steps.
+        Warm,
+        /// Passes of [`SCORE_ROWS`] rows, as a verify runs them.
+        Rows,
+    }
+
+    impl ScoreWalk {
+        fn parse(word: Option<&str>) -> Result<ScoreWalk, GateError> {
+            match word {
+                None | Some("decode") => Ok(ScoreWalk::Decode),
+                Some("warm") => Ok(ScoreWalk::Warm),
+                Some("rows") => Ok(ScoreWalk::Rows),
+                Some(o) => Err(format!("--score-path is decode, warm or rows, got {o:?}").into()),
+            }
+        }
+
+        fn word(self) -> &'static str {
+            match self {
+                ScoreWalk::Decode => "decode",
+                ScoreWalk::Warm => "warm",
+                ScoreWalk::Rows => "rows",
+            }
+        }
     }
 
     /// What every arm of the run shares.
@@ -1833,7 +1916,12 @@ mod cli {
             bloomery_levers::STEP_STATS,
             bloomery_levers::QWEN38_EXPERTS,
             bloomery_levers::QWEN38_NARROW,
+            bloomery_levers::QWEN38_HC,
+            bloomery_levers::QWEN35_TILE,
+            bloomery_levers::QWEN35_FLASH,
+            bloomery_levers::ROUTE_RESIDENT_BONUS,
             bloomery_levers::QWEN3_KV,
+            bloomery_levers::PASS_WEIGHTS,
             bloomery_levers::KV_FLOOR,
             bloomery_levers::KV_HOST,
             bloomery_levers::ROUTE_TRACE,
@@ -1891,6 +1979,13 @@ mod cli {
                      products; --dump-taps runs a qwen3moe file"
                 )
                 .into());
+            }
+            if levers.qwen38_hc_q8() {
+                return Err(
+                    "BLOOMERY_QWEN38_HC=q8_0 holds a qwen4exp file's hyper-connection matrices in \
+                     Q8_0 planes; --dump-taps runs a qwen3moe file"
+                        .into(),
+                );
             }
             if levers.kv_floor_set() != bloomery_levers::KvFloor::Unset {
                 return Err(
@@ -2103,6 +2198,9 @@ mod cli {
                 );
             }
         }
+        if family != Family::Qwen35 {
+            q3place::refuse_pass_weights(&levers, family.name())?;
+        }
         let (chosen, draft_off, lane) = match family {
             Family::Qwen3 => {
                 draft_refused_on_other(&levers, family)?;
@@ -2218,6 +2316,40 @@ mod cli {
             )
             .into());
         }
+        if levers.qwen38_hc_q8() && family != Family::Qwen38 {
+            return Err(format!(
+                "BLOOMERY_QWEN38_HC=q8_0 holds a qwen4exp file's hyper-connection matrices in Q8_0 \
+                 planes; a {} file has none",
+                family.name()
+            )
+            .into());
+        }
+        if let (bloomery_levers::Qwen35Tile::From(from), true) =
+            (levers.qwen35_tile(), family != Family::Qwen35)
+        {
+            return Err(format!(
+                "BLOOMERY_QWEN35_TILE={from} runs a qwen35 or qwen35moe file's passes on the BF16 \
+                 tile; a {} file's have none",
+                family.name()
+            )
+            .into());
+        }
+        if RouteDials::from_levers(&levers).any() && family != Family::Qwen38 {
+            return Err(format!(
+                "BLOOMERY_ROUTE_RESIDENT_BONUS steers a qwen4exp file's router here; a {} file's \
+                 takes none",
+                family.name()
+            )
+            .into());
+        }
+        if levers.qwen35_row_flash() && family != Family::Qwen35 {
+            return Err(format!(
+                "BLOOMERY_QWEN35_FLASH=rows runs a qwen35 or qwen35moe file's attention; a {} \
+                 file's has its own pass",
+                family.name()
+            )
+            .into());
+        }
         if family != Family::Qwen38 && levers.kv_floor_set() != bloomery_levers::KvFloor::Unset {
             return Err(format!(
                 "BLOOMERY_KV_FLOOR spreads a qwen4exp plan's experts at a KV floor; a {} file's \
@@ -2285,7 +2417,7 @@ mod cli {
             Some(why) => format!("the run drafts nothing ({why})"),
             None => format!("it needs {need}"),
         };
-        if family == Family::Qwen38 && draft != Draft38::Mtp && levers.mtp_head_rows().is_some() {
+        if draft != Draft38::Mtp && levers.mtp_head_rows().is_some() {
             return Err(format!(
                 "BLOOMERY_MTP_HEAD_ROWS picks the MTP draft's head; {}",
                 no_draft("BLOOMERY_DRAFT=mtp on a qwen4exp file")
@@ -2371,13 +2503,7 @@ mod cli {
                         .into(),
                     top: options.flag("--score-top").map_or(Ok(1024), str::parse)?,
                     model: ref_model_path()?.display().to_string(),
-                    warm: match options.flag("--score-path") {
-                        None | Some("decode") => false,
-                        Some("warm") => true,
-                        Some(o) => {
-                            return Err(format!("--score-path is decode or warm, got {o:?}").into());
-                        }
-                    },
+                    walk: ScoreWalk::parse(options.flag("--score-path"))?,
                 })
             }
             None => None,
@@ -2662,10 +2788,7 @@ mod cli {
                     && (!file.is_file() || unfit.is_some())
                     && let Ok(ts) = Split::open(&target)
                     && let Ok(inputs) = PlanInputs::describe(&ts)
-                    && matches!(
-                        model::arch::qwen35moe::mtp::mtp_in_file(&ts, &inputs.spec),
-                        Ok(Some(_))
-                    )
+                    && model::arch::qwen35moe::mtp::has_in_file(&ts, &inputs.spec)
                 {
                     file = target.clone();
                     unfit = unfit_draft(&target, &file);
@@ -3107,6 +3230,13 @@ mod cli {
                 }
             }
         };
+        // This run drafts nothing on the family.
+        if let Some(line) = q3place::tile35(&mut m, levers, false)? {
+            println!("{line}");
+        }
+        if let Some(line) = q3place::flash35(&mut m, levers)? {
+            println!("{line}");
+        }
         let placed = m.body("generate_qwen3moe")?.placed().is_some();
         m.set_mode(mode);
         let body = m.body("generate_qwen3moe")?;
@@ -3115,8 +3245,8 @@ mod cli {
         }
         println!(
             "load arch={arch} resident_bytes={} ctx={ctx} cache={} layers={} mode={} \
-             flash_mma={} store_bytes={} ubatch_attn=gqa_prefill_flash_256 ubatch={} in {:.1} s \
-             (runtime value)",
+             flash_mma={} store_bytes={} ubatch_attn=gqa_prefill_flash_256 ubatch={} \
+             pass_weights={} in {:.1} s (runtime value)",
             m.resident_bytes(),
             kv.name(),
             m.layers().len(),
@@ -3124,6 +3254,7 @@ mod cli {
             body.flash_mma(),
             body.store_bytes(),
             m.ubatch()?,
+            m.pass_weights()?.as_str(),
             t.elapsed().as_secs_f64()
         );
         if mode == StepMode::Graph {
@@ -3514,6 +3645,10 @@ mod cli {
         if let Some(on) = levers.split_walk() {
             body.set_split_walk(if on { SplitWalk::Rule } else { SplitWalk::Off })?;
         }
+        let (pick, layers) = m.set_route_dials(&RouteDials::from_levers(levers))?;
+        if let Some(line) = bloomery_gpu_gates::qwen_seat::bonus_line(pick, layers) {
+            println!("{line}");
+        }
         let trunk = (m.layers().len(), m.body("generate_qwen3moe")?.embed_width());
         let narrow = levers.qwen38_narrow_bf16(trunk, false);
         m.set_narrow(narrow)?;
@@ -3566,7 +3701,7 @@ mod cli {
         sync: bool,
     ) -> Result<(), GateError> {
         if let Some(score) = &run.score {
-            return score_model(m, score, path);
+            return score_model(m, score, path, run.stats);
         }
         let mut s = Session::from_model(m, u32::try_from(run.ctx)?);
         let count = arms.len();
@@ -3592,6 +3727,7 @@ mod cli {
         mut m: GpuModel<B>,
         score: &Score,
         path: B::Path,
+        stats: bool,
     ) -> Result<(), GateError> {
         let docs = score_walk::read_docs(&score.docs)?;
         let vocab = m.n_vocab()?;
@@ -3602,18 +3738,35 @@ mod cli {
         {
             return Err(format!("--score-docs: id {bad} is past the vocabulary of {vocab}").into());
         }
-        let walk = if score.warm { "warm" } else { "decode" };
         let head = format!(
-            "arch={} model={} vocab={vocab} path={walk}",
+            "arch={} model={} vocab={vocab} path={}",
             B::arch().name(),
-            score.model
+            score.model,
+            score.walk.word()
         );
         println!("score: {head}");
         let mut dump = score_walk::Dump::open(&score.out, &head, score.top, &docs)?;
-        if score.warm {
-            score_walk::walk_warm(&mut m, &docs, &mut dump, |m, ids| B::prefill(m, ids, path))?;
-        } else {
-            score_walk::walk_decode(&mut m, &docs, &mut dump)?;
+        let fed: usize = docs.iter().skip(dump.done).map(|d| d.ids.len()).sum();
+        // A read before the walk and one after it: no go wait is asked for, whose ring is far
+        // shorter than a walk.
+        let probe = |m: &GpuModel<B>| {
+            if stats {
+                B::host_probe(m, None)
+            } else {
+                Ok(None)
+            }
+        };
+        let before = probe(&m)?;
+        match score.walk {
+            ScoreWalk::Decode => score_walk::walk_decode(&mut m, &docs, &mut dump)?,
+            ScoreWalk::Warm => {
+                score_walk::walk_warm(&mut m, &docs, &mut dump, |m, ids| B::prefill(m, ids, path))?;
+            }
+            ScoreWalk::Rows => B::score_rows(&mut m, &docs, &mut dump)?,
+        }
+        if let (Some(before), Some(after)) = (before, probe(&m)?) {
+            println!("score stats: the walk's {fed} positions as one step");
+            print_stats(&[before, after], 0);
         }
         println!("score: {} documents in {}", docs.len(), score.out.display());
         Ok(())

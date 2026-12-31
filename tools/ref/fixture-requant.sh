@@ -26,7 +26,9 @@
 #      but where the map names it (and then the map's), every other tensor's bytes equal, every bloomery.fixture.* key kept and
 #      the tag added, and the card budget the planner's value for the written file. Any other difference refuses by name and
 #      removes the temporary directory.
-#   5. The directory is renamed into place; an existing <dir> is refused, as `fixture generate` refuses one, and nothing is
+#   5. A file beside the fixture that is not named after it (Qwen3.8's MTP draft) is hard-linked beside the variant under its own
+#      name, where the gates and the oracle dumps look for a target's draft: the map retypes the target alone.
+#   6. The directory is renamed into place; an existing <dir> is refused, as `fixture generate` refuses one, and nothing is
 #      written over it.
 #
 # general.file_type and general.quantization_version are the quantizer's own words (its type argument and format version), not
@@ -155,6 +157,11 @@ FIRST=${FIRSTS[0]}
 "$FIXTURE_BIN" variant-check "$FIRST" --source "$SRC" --tag "$TAG" --table "$TABLE" > "$LOG.check" ||
   { tail -5 "$LOG.check" >&2; die "fixture variant-check refused the variant (log $LOG.check)" 65; }
 tail -1 "$LOG.check"
+for f in "$(dirname "$SRC")"/*.gguf; do
+  case $(basename "$f") in "$STEM"*) continue ;; esac
+  ln "$f" "$TMP/" || die "cannot link $f beside the variant" 74
+  echo "fixture-requant.sh: linked $(basename "$f") beside the variant"
+done
 sync "$TMP"/*.gguf
 mv -T "$TMP" "$OUT"
 echo "fixture-requant.sh: $OUT"

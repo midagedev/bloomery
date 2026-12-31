@@ -101,15 +101,17 @@ use super::prefill::{PrefillPath, PrefillPlan, PrefillStep, WIDE_FROM};
 use super::program::{Program, Tail};
 use super::scratch::{
     ApartForms, Arena, Dims, Forms, KvPlanes, LANE, LayerStore, PassRecord, RecStore, RopeRows,
-    StepParams,
+    StepParams, TileAt,
 };
 use super::slot_pass::SlotIn;
 use super::swap35;
 use super::ubatch::UBATCH;
-use super::wide::{self, GEMV_COLS, arena_bytes};
+use super::wide::{self, GEMV_COLS, arena_bytes, flash_gates};
 use super::wide38::STREAM_FLOOR;
 use crate::checkpoint::{self, Checkpoints};
+use crate::flash_gqa_rows::GROUP_6;
 use crate::folder::{Model, Origin};
+use crate::gemm::{BlockOrder, Gemm32Kernels, Nvfp4Twin, TWIN_ROWS, twin_slot_bytes};
 use crate::head::Head;
 use crate::host::prompt_stream::PromptStream;
 use crate::host::swap::{CallPick, CallReport, Residency};
@@ -132,13 +134,14 @@ use crate::site::{self, Order, file_site};
 use crate::tensor::host_filled;
 use crate::weights::Weights;
 use crate::{Gpu, GpuError, launch_u32};
-use bloomery_levers::{ChurnHosting, HostCfg};
+use bloomery_levers::{ChurnHosting, HostCfg, PassWeights};
 use chain::arch::qwen3moe::read::{
     PlanDims, Read35, Sites35, joint, joint_gate_inp, layer_plans, plan_ffn, plan_gqa,
 };
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
 use gguf::{Split, TensorInfo};
 use model::arch::Arch;
+use model::arch::models::headpick::{HeadSet, vocab_sha256};
 use model::arch::models::shape::MoeShape;
 use model::arch::models::{Ffn, LayerSpec, Mixer, ModelSpec, Moe, MtpDraft, OutGate};
 pub(super) use model::arch::names::blk;
@@ -182,6 +185,131 @@ pub struct Open35 {
     /// an image's positions rewrite ([`SeqRope`]). A text load holds none and
     /// every rope launch reads the load's one table.
     pub media: bool,
+    /// What the products of a prompt unit of [`TWIN_ROWS`] rows or more read of a low-bit matrix:
+    /// the file's values, or NVFP4 made of them on the card (`wide.rs`' module doc), refused by
+    /// name on a load that cannot ([`twin_why_not`]). Every other walk reads the file's values.
+    pub weights: PassWeights,
+}
+
+/// The sites a load of `plans` under `weights` reads as NVFP4, each with its values, by the slot of the twin
+/// it takes: every one a unit reads alone, one after another; the FFN's up, which its gate's launch reads
+/// beside the gate; and the FFN's down, alone under [`PassWeights::Fp4`], in a slot of its own on the split
+/// launches of [`PassWeights::Fp4Weights`], which are handed the three together. None under a word that makes
+/// no twin. A delta layer's β and α are not among them: a unit of any length reads the file's few rows, or the
+/// one stack the load makes of them ([`beta_alpha_stack`]).
+pub(super) fn twin_sites<'p>(
+    weights: PassWeights,
+    plans: &'p [LayerPlan],
+    d: &Dims,
+) -> [Vec<(&'p str, usize)>; 3] {
+    let (mut alone, mut up, mut down) = (Vec::new(), Vec::new(), Vec::new());
+    if !weights.encodes() {
+        return [alone, up, down];
+    }
+    let add = |to: &mut Vec<_>, ty: SiteTy, name: &'p str, values: usize| {
+        if Nvfp4Twin::takes(ty) {
+            to.push((name, values));
+        }
+    };
+    let h = d.hidden;
+    for p in plans {
+        match &p.mixer {
+            MixerPlan::Gqa(g) => {
+                add(&mut alone, g.q_ty, &g.attn_q, d.q_rows * h);
+                add(&mut alone, g.k_ty, &g.attn_k, d.kv_len() * h);
+                add(&mut alone, g.v_ty, &g.attn_v, d.kv_len() * h);
+                add(&mut alone, g.o_ty, &g.attn_output, h * d.attn_len());
+            }
+            MixerPlan::Delta(g) => {
+                add(&mut alone, g.qkv_ty, &g.qkv, g.shape.channels() * h);
+                add(
+                    &mut alone,
+                    g.gate_ty,
+                    &g.gate,
+                    g.shape.n_v * linear::HEAD * h,
+                );
+                add(&mut alone, g.out_ty, &g.ssm_out, h * d.attn_len());
+            }
+            MixerPlan::ShortConv(_) => {}
+        }
+        let f = &p.ffn;
+        add(&mut alone, f.gate_ty, &f.gate, d.ff * h);
+        let to = if weights == PassWeights::Fp4 {
+            &mut alone
+        } else {
+            &mut down
+        };
+        add(to, f.down_ty, &f.down, d.ff * h);
+        add(&mut up, f.up_ty, &f.up, d.ff * h);
+    }
+    [alone, up, down]
+}
+
+/// The device bytes of the twin of `plans` under `weights` ([`Nvfp4Twin::bytes`] of the one [`twin_sites`]
+/// lists), 0 with none.
+pub(super) fn twin_need(weights: PassWeights, plans: &[LayerPlan], d: &Dims) -> usize {
+    twin_sites(weights, plans, d)
+        .iter()
+        .map(|slot| {
+            let most = slot.iter().map(|&(_, values)| values).max();
+            most.map_or(0, twin_slot_bytes) + slot.len() * 2 * size_of::<f32>()
+        })
+        .sum()
+}
+
+/// Why a load of `plans` in ubatches of `ubatch` tokens reads no low-bit matrix as NVFP4
+/// ([`PassWeights::Fp4`]), in words; `None` where it can. The one condition of every word but the file's, so that
+/// they compare on one load.
+pub(super) fn twin_why_not(plans: &[LayerPlan], d: &Dims, ubatch: usize) -> Option<&'static str> {
+    let dense = |p: &LayerPlan| matches!(p.ffn.route, FfnRoute::Dense);
+    let mixer = |p: &LayerPlan| match &p.mixer {
+        MixerPlan::Gqa(g) => g.kind == GqaKind::Gated256,
+        MixerPlan::Delta(_) => true,
+        MixerPlan::ShortConv(_) => false,
+    };
+    let ffn = |p: &LayerPlan| [p.ffn.gate_ty, p.ffn.up_ty, p.ffn.down_ty].map(Nvfp4Twin::takes);
+    if !crate::NATIVE_FP4 {
+        Some("this build has no native FP4 product")
+    } else if !plans.iter().all(dense) {
+        Some("a layer routes experts: the prompt reads each one's few rows")
+    } else if !plans.iter().all(mixer) {
+        Some("an attention layer is not the gated one of 256-value heads")
+    } else if plans.iter().any(|p| ffn(p) != [true; 3]) {
+        Some("a dense matrix is of a type with no NVFP4 twin")
+    } else if !Gemm32Kernels::gate_up_fused_takes(d.ff, BlockOrder::Rows) {
+        Some("the fused gate and up does not take the dense blocks' width")
+    } else if ubatch.min(d.ctx) < TWIN_ROWS {
+        Some("its prompt units are shorter than a twin is made for")
+    } else {
+        None
+    }
+}
+
+/// The arena forms of a load of `plans` under `weights`: under [`PassWeights::Fp4`] each unit's rows
+/// also in the native FP4 columns, the fused gate·up's output columns, and the f32 rows of a gated flash whose output is not gated in its
+/// own launch; under [`PassWeights::Fp4Weights`] the 8-bit rows of 32 in place of both FP4 columns.
+pub(super) fn load_forms(weights: PassWeights, plans: &[LayerPlan], d: &Dims) -> Forms {
+    let forms = Forms::of(plans, d);
+    if !weights.encodes() {
+        return forms;
+    }
+    let native = weights == PassWeights::Fp4;
+    let fp4 = site::WideForms {
+        fp4: native,
+        ..site::WideActs::wants(SiteTy::Nvfp4)
+    };
+    let apart_gate = |p: &LayerPlan| match &p.mixer {
+        MixerPlan::Gqa(g) => g.kind == GqaKind::Gated256 && !flash_gates(g),
+        MixerPlan::Delta(_) | MixerPlan::ShortConv(_) => false,
+    };
+    Forms {
+        hid: forms.hid.union(fp4),
+        attn: forms.attn.union(fp4),
+        h: if native { forms.h } else { forms.h.union(fp4) },
+        fused: native,
+        out_gate: forms.out_gate || plans.iter().any(apart_gate),
+        ..forms
+    }
 }
 
 /// `o` as a placed load opens it: its ubatch is [`PLACED_ROWS`], whatever
@@ -344,6 +472,50 @@ fn ubatch_arena(
         ));
     }
     Ok(a)
+}
+
+/// The NVFP4 twin of `plans`' low-bit matrices, resident in `w` ([`twin_sites`]); `None` under a word that
+/// makes none. It holds the bytes [`twin_need`] counts, or the load fails by name. Load-time only.
+fn chain_twin(
+    gpu: &Gpu,
+    w: &Weights,
+    (weights, plans): (PassWeights, &[LayerPlan]),
+    d: &Dims,
+) -> Result<Option<Nvfp4Twin>, GpuError> {
+    if !weights.encodes() {
+        return Ok(None);
+    }
+    let slots = twin_sites(weights, plans, d);
+    let slots = slots.map(|s| s.into_iter().map(|(name, _)| name).collect());
+    let twin = Nvfp4Twin::new(gpu, w, &slots)?;
+    let need = twin_need(weights, plans, d);
+    if twin.bytes() != need {
+        return Err(GpuError::shape(
+            WHAT,
+            format!(
+                "the NVFP4 twin holds {} bytes, the load counted {need}",
+                twin.bytes()
+            ),
+        ));
+    }
+    Ok(Some(twin))
+}
+
+/// The wide part of the prompt arena `u` reading its low-bit matrices as `read` says ([`Wide::read_as`]);
+/// refused where a word other than the file's has no wide part to read it.
+fn hang_twin(
+    gpu: &Gpu,
+    u: &mut Arena,
+    read: (PassWeights, Option<Nvfp4Twin>),
+) -> Result<(), GpuError> {
+    if read.0 == PassWeights::File {
+        return Ok(());
+    }
+    let wide = u.wide.as_mut().ok_or(GpuError::state(
+        WHAT,
+        "the wide part of a prompt arena that reads low-bit matrices as NVFP4",
+    ))?;
+    wide.read_as(gpu, read)
 }
 
 // The plan prices a verifying load's records at `runtime::stores::PASS_ROWS` rows.
@@ -864,6 +1036,7 @@ impl Forms {
                 },
             }),
             out_gate,
+            fused: false,
         }
     }
 }
@@ -880,6 +1053,7 @@ struct Pre35 {
     plans: Vec<LayerPlan>,
     d: Dims,
     ubatch: NonZeroUsize,
+    weights: PassWeights,
     base: f32,
     /// Values of a head the rope turns, the description's.
     rope_dims: usize,
@@ -916,6 +1090,7 @@ impl Pre35 {
             mma,
             ubatch,
             media,
+            weights,
             ..
         } = o;
         let read = model::arch::spec(file).map_err(|e| GpuError::plan(WHAT, e))?;
@@ -965,14 +1140,7 @@ impl Pre35 {
                 .any(|k| matches!(k, Kind35::Gqa(_, f) if *f == flash))
         };
         if mma && has(Flash::Pairs) {
-            return Err(GpuError::shape(
-                WHAT,
-                format!(
-                    "the tensor-core decode flash at {}/{} heads: the pairs' pass is scalar only \
-                     (open with mma false)",
-                    d.n_head, d.n_kv
-                ),
-            ));
+            row_flash_serves(WHAT, d.n_head, d.n_kv)?;
         }
         if !mma && has(Flash::Seven) {
             return Err(GpuError::shape(
@@ -997,7 +1165,24 @@ impl Pre35 {
         let common = common_forms(file, &d, &spec.layers, mode)?;
         let pd = plan_dims(&d);
         let plans = layer_plans(file, WHAT, &pd, &kinds, &spec.layers, &Sites35::CARD, mode)?;
+        if weights != PassWeights::File {
+            let why = match mode {
+                Read35::Whole => twin_why_not(&plans, &d, ubatch.get()),
+                Read35::Placed => Some("the load is placed: the host tier reads the file's values"),
+            };
+            if let Some(why) = why {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!(
+                        "{}={}: {why}",
+                        bloomery_levers::PASS_WEIGHTS,
+                        weights.as_str()
+                    ),
+                ));
+            }
+        }
         Ok(Pre35 {
+            weights,
             vocab,
             eps: spec.rms_eps,
             layers: spec.layers,
@@ -1141,10 +1326,11 @@ fn trunk_count(file: &Split, what: &'static str) -> Result<usize, GpuError> {
     Ok(read.tensors.layers)
 }
 
-/// The next-token layer `file` carries, or why it has none: the family's
-/// rule ([`model::arch::draft::draft_usable`]) states every refusal, before
-/// anything is read from the card.
-fn draft_of(file: &Split, o: Open35) -> Result<Box<MtpDraft>, GpuError> {
+/// The next-token layer `file` carries, its head `rows`, or why it has none:
+/// the family's rule ([`model::arch::draft::draft_usable`]) states every
+/// refusal, before anything is read from the card. A list of another
+/// tokenizer's ids is refused by name.
+fn draft_of(file: &Split, o: Open35, rows: HeadSet) -> Result<Box<MtpDraft>, GpuError> {
     const WHAT_D: &str = "qwen35moe GpuModel::open_mtp";
     if o.media {
         return Err(GpuError::shape(
@@ -1155,7 +1341,18 @@ fn draft_of(file: &Split, o: Open35) -> Result<Box<MtpDraft>, GpuError> {
     }
     model::arch::draft::draft_usable(file, None).map_err(|e| GpuError::plan(WHAT_D, e))?;
     match model::arch::qwen35moe::mtp::in_file(file).map_err(|e| GpuError::plan(WHAT_D, e))? {
-        model::arch::qwen35moe::mtp::InFile::Draft(d) => Ok(d),
+        model::arch::qwen35moe::mtp::InFile::Draft(mut d) => {
+            if let HeadSet::List { digest, .. } = &rows
+                && *digest != vocab_sha256(file).map_err(|e| GpuError::plan(WHAT_D, e))?
+            {
+                return Err(GpuError::shape(
+                    WHAT_D,
+                    "the head's row list is another tokenizer's: its digest is not the target's",
+                ));
+            }
+            d.head_rows = rows;
+            Ok(d)
+        }
         other => Err(GpuError::shape(
             WHAT_D,
             format!("the file's next-token layer reads as {other:?} after the rule admitted it"),
@@ -1241,7 +1438,7 @@ impl GpuModel<Body35> {
     /// type no launch reads refused by name before any upload. The model
     /// takes the file.
     pub fn open(gpu: Gpu, file: impl Into<Model>, o: Open35) -> Result<GpuModel<Body35>, GpuError> {
-        GpuModel::open_whole(gpu, file.into(), o, false, false)
+        GpuModel::open_whole(gpu, file.into(), o, false, None)
     }
 
     /// [`GpuModel::open`] with the file's own next-token layer resident
@@ -1256,12 +1453,16 @@ impl GpuModel<Body35> {
     /// every proposal is verified by a pass of several rows, whose commit
     /// keeps any `1..=m` of them. A checkpoint folder is refused by name:
     /// its map leaves the next-token layer's tensors out ([`whole_origin`]).
+    ///
+    /// `rows` is the head the draft scores with: all of the target's `output`,
+    /// or a list of its rows ([`Mtp35::head_rows`]).
     pub fn open_mtp(
         gpu: Gpu,
         file: impl Into<Model>,
         o: Open35,
+        rows: HeadSet,
     ) -> Result<GpuModel<Body35>, GpuError> {
-        GpuModel::open_whole(gpu, file.into(), o, true, true)
+        GpuModel::open_whole(gpu, file.into(), o, true, Some(rows))
     }
 
     /// [`GpuModel::open`] for a load that will verify drafted rows
@@ -1276,21 +1477,21 @@ impl GpuModel<Body35> {
         file: impl Into<Model>,
         o: Open35,
     ) -> Result<GpuModel<Body35>, GpuError> {
-        GpuModel::open_whole(gpu, file.into(), o, true, false)
+        GpuModel::open_whole(gpu, file.into(), o, true, None)
     }
 
     /// The whole-card load, whose passes verify when `verifies`, and the
-    /// file's next-token layer when `mtp`.
+    /// file's next-token layer with the head `mtp` names.
     fn open_whole(
         gpu: Gpu,
         file: Model,
         o: Open35,
         verifies: bool,
-        mtp: bool,
+        mtp: Option<HeadSet>,
     ) -> Result<GpuModel<Body35>, GpuError> {
-        let (file, origin) = whole_origin(file, mtp)?;
+        let (file, origin) = whole_origin(file, mtp.is_some())?;
         let n_layers = trunk_count(&file, "qwen35moe GpuModel::open")?;
-        let draft = mtp.then(|| draft_of(&file, o)).transpose()?;
+        let draft = mtp.map(|rows| draft_of(&file, o, rows)).transpose()?;
         let mut pre = Pre35::read(&file, o, Read35::Whole)?;
         if pre.layers.len() != n_layers {
             return Err(GpuError::shape(
@@ -1355,9 +1556,10 @@ impl GpuModel<Body35> {
     /// file or options the load refuses are refused here by the same name.
     pub fn whole_load(file: &Split, o: Open35) -> Result<WholeLoad, GpuError> {
         let pre = Pre35::read(file, o, Read35::Whole)?;
-        let forms = Forms::of(&pre.plans, &pre.d);
+        let forms = load_forms(pre.weights, &pre.plans, &pre.d);
+        let twin = twin_need(pre.weights, &pre.plans, &pre.d);
         Ok(WholeLoad::Checked {
-            arena: ubatch_need(&pre.d, forms, pre.ubatch.get()).1 as u64,
+            arena: (ubatch_need(&pre.d, forms, pre.ubatch.get()).1 + twin) as u64,
             reserve: FIT_RESERVE as u64,
         })
     }
@@ -1567,6 +1769,7 @@ impl Body35 {
             plans,
             d,
             ubatch,
+            weights,
             base,
             rope_dims,
             sections,
@@ -1591,7 +1794,7 @@ impl Body35 {
                 }
             });
         }
-        let forms = Forms::of(&plans, &d);
+        let forms = load_forms(weights, &plans, &d);
         let table = RopeTable::new(&RopeSpec::window(base, rope_dims))?;
         let rope = RopeRows::new(stream, &table, rope_dims, ctx)?;
         let (seq_rope, rope_base) = match sections {
@@ -1617,8 +1820,12 @@ impl Body35 {
         let img = PromptImage::new(stream, ctx, true)?;
         let (mut u, placed) = match placed {
             None => {
+                // The twin first: the arena's check then reads the room it leaves.
+                let twin = chain_twin(gpu, w, (weights, &plans), &d)?;
                 let free = gpu.alloc_room()?;
-                (ubatch_arena(stream, (d, forms), ubatch.get(), free)?, None)
+                let mut u = ubatch_arena(stream, (d, forms), ubatch.get(), free)?;
+                hang_twin(gpu, &mut u, (weights, twin))?;
+                (u, None)
             }
             Some((open, counted)) => {
                 refuse_stage_rows_past(WHAT, open.plan, 0, rope.table.num_bytes() as u64)?;
@@ -1675,6 +1882,11 @@ impl Body35 {
         })
     }
 
+    /// What the prompt arena's long units read of a low-bit matrix.
+    fn pass_weights(&self) -> PassWeights {
+        (self.u.wide.as_ref()).map_or(PassWeights::File, |w| w.weights)
+    }
+
     /// Every layer's kind, in order.
     #[must_use]
     pub fn kinds(&self) -> Vec<LayerKind35> {
@@ -1705,7 +1917,8 @@ impl Body35 {
     /// ([`HeadLaunches::at`](crate::head::HeadLaunches::at) past the norm).
     #[must_use]
     pub fn pass_launches(&self, m: usize) -> usize {
-        dispatch::pass_launches(&self.plans, m, (self.s.dims.hidden, self.s.dims.ff))
+        let dims = (self.s.dims.hidden, self.s.dims.ff);
+        dispatch::pass_launches_on(&self.plans, m, m, dims, self.a.tile_count())
     }
 
     /// The flash pass this body runs: `true` for the tensor-core pass.
@@ -2413,10 +2626,126 @@ impl Body35 {
     }
 }
 
+/// Whether the pairs' tensor-core pass takes `n_head` query heads over `n_kv` key heads: a group of
+/// six alone, any other refused by name.
+fn row_flash_serves(what: &'static str, n_head: usize, n_kv: usize) -> Result<(), GpuError> {
+    if n_kv != 0 && n_head == n_kv * GROUP_6 {
+        return Ok(());
+    }
+    Err(GpuError::shape(
+        what,
+        format!(
+            "the tensor-core decode flash at {n_head}/{n_kv} heads: the pairs' layout has one for \
+             six query heads a key head alone (open with mma false)"
+        ),
+    ))
+}
+
 impl GpuModel<Body35> {
+    /// Whether a layer of the trunk routes experts, whose picks read a row's own roundings.
+    pub fn routed(&self) -> Result<bool, GpuError> {
+        let plans = &self.body("qwen35moe::routed")?.plans;
+        let router = |p: &LayerPlan| matches!(p.ffn.route, FfnRoute::Router { .. });
+        Ok(plans.iter().any(router))
+    }
+
+    /// How many sites [`GpuModel::set_tile`] would put on the BF16 tile from passes of `from` rows
+    /// on: 0 on a placed load, whose passes keep their gemvs, and on a file none of whose sites the
+    /// tile reads.
+    pub fn tile_sites(&self, from: usize) -> Result<usize, GpuError> {
+        let body = self.body("qwen35moe::tile_sites")?;
+        if body.placed.is_some() {
+            return Ok(0);
+        }
+        let d = &body.a.dims;
+        let k = (d.hidden, d.attn_len(), d.ff);
+        Ok(dispatch::tile_sites(&body.plans, TileAt { from }, k))
+    }
+
+    /// Run the passes of at least `from` rows — a verify of drafted rows, a pass of several slots —
+    /// with their low-bit sites on the BF16 tile (`site::a16_beside`), each weight read and decoded
+    /// once for every row, from the next pass on; `None` puts every pass on its gemvs. The step and
+    /// a shorter pass keep their gemvs, so a row on the tile is not its step's bit for bit: its
+    /// weights and activations are rounded to BF16, where the gemv rounds the activations to q8_1.
+    /// The number of the chain's sites on the tile, 0 for `None`. Captured graphs are dropped first.
+    /// Load-time allocation. Refused by name: `from` outside 2 to [`MAX_PASS_ROWS`], a placed
+    /// load, and a file none of whose sites the tile reads.
+    pub fn set_tile(&mut self, from: Option<usize>) -> Result<usize, GpuError> {
+        const WHAT_T: &str = "qwen35moe::set_tile";
+        let at = match from {
+            None => None,
+            Some(from) if (2..=MAX_PASS_ROWS).contains(&from) => Some(TileAt { from }),
+            Some(from) => {
+                return Err(GpuError::shape(
+                    WHAT_T,
+                    format!("passes of {from} rows on; a pass runs 2 to {MAX_PASS_ROWS}"),
+                ));
+            }
+        };
+        if at.is_some() && self.body(WHAT_T)?.placed.is_some() {
+            return Err(GpuError::shape(
+                WHAT_T,
+                "a placed load, whose passes keep their gemvs",
+            ));
+        }
+        let sites = at.map_or(Ok(0), |at| self.tile_sites(at.from))?;
+        if at.is_some() && sites == 0 {
+            return Err(GpuError::shape(
+                WHAT_T,
+                "a file with no site launched alone of a type the BF16 tile reads",
+            ));
+        }
+        self.drop_captures();
+        let (gpu, _, body) = self.body_parts(WHAT_T)?;
+        body.a.set_tile(gpu.stream(), at)?;
+        Ok(sites)
+    }
+
+    /// Run the attention of a step and of a verify on the group of six's tensor-core pass, two rows
+    /// a block over one staging of their keys ([`FlashGqaKernels::enqueue_pass_256_r2`]), from the
+    /// next pass on; `false` puts it back on the pairs' scalar pass. A query row is rounded to f16
+    /// where the scalar pass keeps it f32, as the prompt's pass rounds it, so the two arms' bits
+    /// differ; a row of a verify and its step run the one pass and keep their equality. The
+    /// attention layers it moved. Captured graphs are dropped first. Refused by name: a file with
+    /// no layer in the pairs' layout, a group other than six, and planes that are not f16.
+    ///
+    /// [`FlashGqaKernels::enqueue_pass_256_r2`]: crate::flash_gqa::FlashGqaKernels::enqueue_pass_256_r2
+    pub fn set_row_flash(&mut self, on: bool) -> Result<usize, GpuError> {
+        const WHAT_F: &str = "qwen35moe::set_row_flash";
+        let layers = {
+            let body = self.body(WHAT_F)?;
+            let mut layers = 0;
+            for (plan, store) in body.plans.iter().zip(&body.stores) {
+                let (MixerPlan::Gqa(g), LayerStore::Kv(planes)) = (&plan.mixer, store) else {
+                    continue;
+                };
+                if g.flash == Flash::Pairs {
+                    planes.serves_scalar(WHAT_F, g.flash)?;
+                    layers += 1;
+                }
+            }
+            if layers == 0 {
+                return Err(GpuError::shape(
+                    WHAT_F,
+                    "a file with no attention layer in the pairs' layout",
+                ));
+            }
+            row_flash_serves(WHAT_F, body.a.dims.n_head, body.a.dims.n_kv)?;
+            layers
+        };
+        self.drop_captures();
+        self.body_parts(WHAT_F)?.2.mma = on;
+        Ok(layers)
+    }
+
     /// The prompt call's ubatch size: the most tokens one ubatch takes.
     pub fn ubatch(&self) -> Result<usize, GpuError> {
         Ok(self.body("qwen35moe::ubatch")?.ubatch.get())
+    }
+
+    /// What the products of the prompt's long units read of a low-bit matrix ([`Open35::weights`]).
+    pub fn pass_weights(&self) -> Result<PassWeights, GpuError> {
+        Ok(self.body("qwen35moe::pass_weights")?.pass_weights())
     }
 
     /// Run the prompt call in ubatches of up to `u` tokens from here on: the
@@ -2438,10 +2767,21 @@ impl GpuModel<Body35> {
         }
         let d = body.u.dims;
         let size = ubatch_of(&d, u)?;
-        let forms = Forms::of(&body.plans, &d);
+        let weights = body.pass_weights();
+        if weights != PassWeights::File
+            && let Some(why) = twin_why_not(&body.plans, &d, u)
+        {
+            return Err(GpuError::shape(
+                "qwen35moe::set_ubatch",
+                format!("ubatches of {u} tokens on a load whose prompt reads NVFP4 twins: {why}"),
+            ));
+        }
+        let forms = load_forms(weights, &body.plans, &d);
         let free = gpu.alloc_room()?;
         let mut arena = ubatch_arena(gpu.stream(), (d, forms), u, free)?;
         arena.media = body.u.media.take();
+        let twin = body.u.wide.as_mut().and_then(|w| w.twin.take());
+        hang_twin(gpu, &mut arena, (weights, twin))?;
         body.u = arena;
         body.ubatch = size;
         Ok(())

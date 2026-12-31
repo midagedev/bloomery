@@ -39,7 +39,7 @@
 use std::path::PathBuf;
 
 use crate::Value;
-use crate::engram::{Companion, EngramFacts, Published};
+use crate::engram::{Companion, EngramFacts, EnvPath, Published};
 use crate::facts::{Conv, Fact, FactError, HashFact, Kind};
 
 /// ik's `LLM_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS`
@@ -216,14 +216,16 @@ pub static ENGRAM: EngramFacts = EngramFacts {
         Fact::new("engram.token_map", &[], Kind::Counts),
         HASH_TENSORS[0],
     ),
-    table: table_name,
+    table: Some(table_name),
     concat_table: CONCAT_TABLE,
     // llama.cpp's converter writes the offsets counted from the one table's row 0.
     concat_offsets: Fact::new("ple.head_offsets", &[], Kind::Counts),
     companion: Companion {
         arch: ENGRAM_ARCH,
-        env: COMPANION_ENV,
-        explicit: companion_path,
+        env: Some(EnvPath {
+            name: COMPANION_ENV,
+            path: companion_path,
+        }),
         published: &[Published {
             basename: "DeepSeek-V4.1-Flash-1214",
             file: "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",

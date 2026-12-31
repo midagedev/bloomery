@@ -65,8 +65,10 @@ pub struct EngramFacts {
     pub offsets: HashFact,
     /// The compressed vocabulary, indexed by token id.
     pub token_map: HashFact,
-    /// The tensor of Engram site `layer`'s table ([`EngramLayout::PerSite`]).
-    pub table: fn(u64) -> String,
+    /// The tensor of Engram site `layer`'s table ([`EngramLayout::PerSite`]);
+    /// `None` for an architecture whose files keep every site's rows in the
+    /// one tensor alone.
+    pub table: Option<fn(u64) -> String>,
     /// The one tensor that holds every site's rows back to back, in site
     /// order ([`EngramLayout::Concatenated`]).
     pub concat_table: &'static str,
@@ -82,14 +84,21 @@ pub struct EngramFacts {
 pub struct Companion {
     /// `general.architecture` of the companion file.
     pub arch: &'static str,
-    /// The environment variable that names the companion file (the errors
-    /// name it).
-    pub env: &'static str,
-    /// The path `env` holds, when set: used only when the model split lacks an
-    /// Engram table.
-    pub explicit: fn() -> Option<PathBuf>,
+    /// The environment variable that names the companion file beside
+    /// [`COMPANION_FLAG`]; `None` for an architecture the flag alone serves.
+    pub env: Option<EnvPath>,
     /// The companions a refusal can name for the reader to download.
     pub published: &'static [Published],
+}
+
+/// An environment variable that holds a companion file's path.
+#[derive(Clone, Copy, Debug)]
+pub struct EnvPath {
+    /// The variable, as the errors name it.
+    pub name: &'static str,
+    /// The path it holds, when set: used only when the model split lacks an
+    /// Engram table.
+    pub path: fn() -> Option<PathBuf>,
 }
 
 /// A companion file a publisher keeps beside its model files.
@@ -115,9 +124,9 @@ pub fn name_companion(path: &Path) -> Result<(), LoadError> {
     if !path.is_file() {
         return Err(not_a_file(COMPANION_FLAG, path));
     }
-    for facts in crate::arch::companions() {
-        let var = (facts.explicit)();
-        given(Some(path), facts.env, var.as_deref())?;
+    for env in crate::arch::companions().filter_map(|c| c.env) {
+        let var = (env.path)();
+        given(Some(path), by_env(env, var.as_deref()))?;
     }
     let held = NAMED.get_or_init(|| path.to_path_buf());
     if one_file(held, path) {
@@ -186,26 +195,31 @@ fn one_file(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-/// The one setting the flag and the variable `env` are: either's path, or the
-/// one file both name. Two files are refused with both named.
+/// The path `var` that the variable `env` holds, as a setting.
+fn by_env(env: EnvPath, var: Option<&Path>) -> Option<Given<'_>> {
+    var.map(|path| Given { by: env.name, path })
+}
+
+/// The one setting the flag and an architecture's variable are: either's path,
+/// or the one file both name. Two files are refused with both named.
 fn given<'a>(
     flag: Option<&'a Path>,
-    env: &'static str,
-    var: Option<&'a Path>,
+    var: Option<Given<'a>>,
 ) -> Result<Option<Given<'a>>, LoadError> {
     match (flag, var) {
-        (Some(f), Some(v)) if !one_file(f, v) => Err(companion_err(
+        (Some(f), Some(v)) if !one_file(f, v.path) => Err(companion_err(
             f,
             format!(
-                "{COMPANION_FLAG} names it, and {env} names {}: one setting, two files",
-                v.display()
+                "{COMPANION_FLAG} names it, and {} names {}: one setting, two files",
+                v.by,
+                v.path.display()
             ),
         )),
         (Some(path), _) => Ok(Some(Given {
             by: COMPANION_FLAG,
             path,
         })),
-        (None, var) => Ok(var.map(|path| Given { by: env, path })),
+        (None, var) => Ok(var),
     }
 }
 
@@ -260,9 +274,10 @@ impl EngramLayout {
     /// The layout of a file whose header is `meta` and which holds tensor
     /// `name` when `has(name)`; `None` when the header lists no Engram site.
     /// The concatenated table beside a per-site one is refused by name. A
-    /// file with neither is [`EngramLayout::PerSite`]: its tables may sit in
-    /// a companion ([`attach_companion`]), and [`EngramTables::read`] names
-    /// what is missing.
+    /// file with neither is of the layout its architecture names a site's
+    /// table in ([`EngramFacts::table`]): its tables may sit in a companion
+    /// ([`attach_companion`]), and [`EngramTables::read`] names what is
+    /// missing.
     pub fn of(
         meta: &[(String, Value)],
         arch: &str,
@@ -273,9 +288,10 @@ impl EngramLayout {
         else {
             return Ok(None);
         };
-        let per_site: Vec<String> = layers
+        let per_site: Vec<String> = facts
+            .table
             .iter()
-            .map(|&l| (facts.table)(l))
+            .flat_map(|table| layers.iter().map(|&l| table(l)))
             .filter(|n| has(n))
             .collect();
         match (has(facts.concat_table), per_site.is_empty()) {
@@ -285,8 +301,8 @@ impl EngramLayout {
                     "is in the file beside the per-site tables {per_site:?}: two layouts of one Engram"
                 ),
             )),
-            (true, true) => Ok(Some(EngramLayout::Concatenated)),
-            (false, _) => Ok(Some(EngramLayout::PerSite)),
+            (false, _) if facts.table.is_some() => Ok(Some(EngramLayout::PerSite)),
+            _ => Ok(Some(EngramLayout::Concatenated)),
         }
     }
 }
@@ -315,11 +331,11 @@ impl EngramTables {
                 format!("has dims {dims:?}, want [width, rows]"),
             )),
         };
-        let sites = match layout {
-            EngramLayout::PerSite => layers
+        let sites = match (layout, facts.table) {
+            (EngramLayout::PerSite, Some(table)) => layers
                 .iter()
                 .map(|&layer| {
-                    let tensor = (facts.table)(layer);
+                    let tensor = table(layer);
                     let header = find(&tensor).ok_or_else(|| {
                         table_err(
                             &tensor,
@@ -341,7 +357,7 @@ impl EngramTables {
                     })
                 })
                 .collect::<Result<Vec<_>, LoadError>>()?,
-            EngramLayout::Concatenated => concatenated(meta, arch, facts, &layers, &find, two_d)?,
+            _ => concatenated(meta, arch, facts, &layers, &find, two_d)?,
         };
         Ok(Some(EngramTables { layout, sites }))
     }
@@ -433,7 +449,7 @@ fn companion_err(path: &Path, detail: impl Into<String>) -> LoadError {
 }
 
 /// `first`'s directory, as a path that can be read.
-fn dir_of(first: &Path) -> &Path {
+pub(crate) fn dir_of(first: &Path) -> &Path {
     first
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -490,7 +506,7 @@ fn dates_of(meta: &[(String, Value)]) -> Vec<&str> {
 
 /// The tensor count the GGUF file at `path` states in its first 16 bytes;
 /// `None` for a file that is no GGUF.
-fn stated_tensors(path: &Path) -> std::io::Result<Option<u64>> {
+pub(crate) fn stated_tensors(path: &Path) -> std::io::Result<Option<u64>> {
     let mut head = [0u8; 16];
     match std::fs::File::open(path)?.read_exact(&mut head) {
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
@@ -547,7 +563,7 @@ struct Wanted<'a> {
     /// The model's first shard.
     first: &'a Path,
     sites: Sites,
-    /// The sites whose own table the split lacks, never empty.
+    /// The sites whose rows the split lacks, never empty.
     missing: Vec<u64>,
 }
 
@@ -589,21 +605,33 @@ impl Wanted<'_> {
             self.first,
             format!(
                 "the model split lacks Engram tables; {} names {name:?}, found neither at {} nor at {}: \
-                 give its path with {}",
+                 {}give its path with {}",
                 full_key(self.arch, self.facts.file.name),
                 beside.display(),
                 sibling.display(),
+                self.download()
+                    .map_or_else(String::new, |d| format!("{d}, or ")),
                 self.settings()
             ),
         ))
     }
 
+    /// Where the model's publisher keeps the file, for a refusal: `None` for a
+    /// model of no [`Published`] row.
+    fn download(&self) -> Option<String> {
+        let basename = text_of(self.meta, GENERAL_BASENAME)?;
+        let published = self.facts.companion.published.iter();
+        published
+            .filter(|p| p.basename == basename)
+            .map(|p| format!("download {} from {}", p.file, p.url))
+            .next()
+    }
+
     /// The settings that name a companion, for a refusal.
     fn settings(&self) -> String {
-        format!(
-            "{}=FILE, or bloomery-serve's {COMPANION_FLAG} FILE",
-            self.facts.companion.env
-        )
+        let env = self.facts.companion.env;
+        let env = env.map_or_else(String::new, |e| format!("{}=FILE, or ", e.name));
+        format!("{env}bloomery-serve's {COMPANION_FLAG} FILE")
     }
 
     /// The one GGUF file in the first shard's directory that holds the tables
@@ -658,31 +686,25 @@ impl Wanted<'_> {
     /// Whether `g` holds a table of the model in either layout.
     fn holds_a_table(&self, g: &Gguf) -> bool {
         g.find(self.facts.concat_table).is_some()
-            || self
-                .sites
-                .layers
-                .iter()
-                .any(|&l| g.find(&(self.facts.table)(l)).is_some())
+            || (self.facts.table).is_some_and(|table| {
+                let mut layers = self.sites.layers.iter();
+                layers.any(|&l| g.find(&table(l)).is_some())
+            })
     }
 
     /// The refusal of a model no file in `dir` holds the tables of; `refused`
     /// are the files that came near.
     fn none_beside(&self, dir: &Path, refused: &[LoadError]) -> LoadError {
-        let basename = text_of(self.meta, GENERAL_BASENAME);
-        let published = self
-            .facts
-            .companion
-            .published
-            .iter()
-            .find(|p| basename == Some(p.basename));
-        let download = match published {
-            Some(p) => format!("download {} from {}", p.file, p.url),
-            None => format!(
-                "get the file its publisher keeps them in (a GGUF of {} alone, or of one {} a layer)",
-                self.facts.concat_table,
-                (self.facts.table)(self.missing.first().copied().unwrap_or(0))
-            ),
-        };
+        let download = self.download().unwrap_or_else(|| {
+            let first = self.missing.first().copied().unwrap_or(0);
+            let a_site = (self.facts.table).map_or_else(String::new, |table| {
+                format!(", or of one {} a layer", table(first))
+            });
+            format!(
+                "get the file its publisher keeps them in (a GGUF of {} alone{a_site})",
+                self.facts.concat_table
+            )
+        });
         let near: String = refused.iter().map(|e| format!("; {e}")).collect();
         companion_err(
             self.first,
@@ -723,10 +745,11 @@ impl Wanted<'_> {
                 ),
             ));
         }
-        if g.find(self.facts.concat_table).is_some() {
-            self.check_concatenated(path, g)
-        } else {
-            self.check_per_site(path, g)
+        match self.facts.table {
+            Some(table) if g.find(self.facts.concat_table).is_none() => {
+                self.check_per_site(path, g, table)
+            }
+            _ => self.check_concatenated(path, g),
         }
     }
 
@@ -740,6 +763,11 @@ impl Wanted<'_> {
     fn check_concatenated(&self, path: &Path, g: &Gguf) -> Result<(), LoadError> {
         let bad = |detail: String| companion_err(path, detail);
         let table = self.facts.concat_table;
+        if g.find(table).is_none() {
+            return Err(bad(format!(
+                "lacks {table}, the rows of every Engram site, which the model split lacks too"
+            )));
+        }
         if let Some(a) = g.architecture()
             && a != self.facts.companion.arch
             && a != self.arch
@@ -786,8 +814,14 @@ impl Wanted<'_> {
         Ok(())
     }
 
-    /// `g` holds exactly the tables the model lacks, a tensor a site.
-    fn check_per_site(&self, path: &Path, g: &Gguf) -> Result<(), LoadError> {
+    /// `g` holds exactly the tables the model lacks, a tensor a site under the
+    /// name `table` gives it.
+    fn check_per_site(
+        &self,
+        path: &Path,
+        g: &Gguf,
+        table: fn(u64) -> String,
+    ) -> Result<(), LoadError> {
         let bad = |detail: String| companion_err(path, detail);
         let (facts, sites) = (self.facts, &self.sites);
         let file_arch = facts.companion.arch;
@@ -809,10 +843,7 @@ impl Wanted<'_> {
             ));
         }
         for t in g.iter_tensors() {
-            let site = sites
-                .layers
-                .iter()
-                .position(|&l| (facts.table)(l) == t.name);
+            let site = sites.layers.iter().position(|&l| table(l) == t.name);
             let Some(site) = site else {
                 return Err(bad(format!(
                     "{} is not the table of an Engram layer of the model ({:?})",
@@ -840,7 +871,7 @@ impl Wanted<'_> {
         }
         for (t, reach) in g.iter_tensors().filter_map(|t| {
             let reach = sites.reach.as_ref()?;
-            let site = (sites.layers.iter()).position(|&l| (facts.table)(l) == t.name)?;
+            let site = (sites.layers.iter()).position(|&l| table(l) == t.name)?;
             Some((t, *reach.get(site)?))
         }) {
             let rows = t.dims.get(1).copied().unwrap_or(0);
@@ -853,7 +884,7 @@ impl Wanted<'_> {
             }
         }
         for &l in &self.missing {
-            let name = (facts.table)(l);
+            let name = table(l);
             if g.find(&name).is_none() {
                 return Err(bad(format!(
                     "lacks {name}, which the model split lacks too"
@@ -886,9 +917,10 @@ pub fn attach_companion(split: &mut Split) -> Result<(), LoadError> {
     let Some(facts) = crate::arch::engram_facts(&arch) else {
         return Ok(());
     };
-    let var = (facts.companion.explicit)();
-    let flag = NAMED.get().map(PathBuf::as_path);
-    let given = given(flag, facts.companion.env, var.as_deref())?;
+    let env = facts.companion.env;
+    let var = env.and_then(|e| (e.path)());
+    let var = env.and_then(|e| by_env(e, var.as_deref()));
+    let given = given(NAMED.get().map(PathBuf::as_path), var)?;
     attach_companion_with(split, &arch, facts, given)
 }
 
@@ -904,9 +936,12 @@ pub(crate) fn attach_companion_with(
         .unwrap_or_default();
     let sites = Sites::read(split.keys(), arch, facts)?;
     let layout = EngramLayout::of(split.keys(), arch, facts, |n| split.find(n).is_some())?;
+    // A site's rows are in its own table, or in the one that holds every site's.
     let missing: Vec<u64> = match (&sites, layout) {
-        (Some(s), Some(EngramLayout::PerSite)) => {
-            let lacking = |&l: &u64| split.find(&(facts.table)(l)).is_none();
+        (Some(s), Some(layout)) => {
+            let own = facts.table.filter(|_| layout == EngramLayout::PerSite);
+            let table = |l| own.map_or_else(|| facts.concat_table.to_string(), |t| t(l));
+            let lacking = |&l: &u64| split.find(&table(l)).is_none();
             s.layers.iter().copied().filter(lacking).collect()
         }
         _ => Vec::new(),
@@ -949,7 +984,8 @@ mod tests {
         std::fs::write(&a, b"a").unwrap();
         std::fs::write(&b, b"b").unwrap();
         let by = |flag: Option<&Path>, var: Option<&Path>| {
-            given(flag, ENV, var).map(|g| g.map(|g| (g.by, g.path.to_path_buf())))
+            given(flag, var.map(|path| Given { by: ENV, path }))
+                .map(|g| g.map(|g| (g.by, g.path.to_path_buf())))
         };
         assert_eq!(by(None, None).unwrap(), None);
         assert_eq!(

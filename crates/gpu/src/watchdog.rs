@@ -50,7 +50,7 @@ const NO_BOUNDARY: u64 = u64::MAX;
 /// row's index ([`Call`]), so the wedge line prints a name no allocation
 /// carries. A new guarded entry point adds its row here and its [`Call`]
 /// beside it.
-const CALLS: [&str; 12] = [
+const CALLS: [&str; 13] = [
     "GpuModel::step",
     "GpuModel::run_rows",
     "GpuModel::pass_boundary",
@@ -63,6 +63,7 @@ const CALLS: [&str; 12] = [
     "GpuModel::verify_slots",
     "GpuModel::commit_slots",
     "a prompt call",
+    "a drafted window",
 ];
 
 /// One guarded call's name row of [`CALLS`]: what a guarded entry point
@@ -82,6 +83,7 @@ pub(crate) const STEP_SLOTS: Call = Call(8);
 pub(crate) const VERIFY_SLOTS: Call = Call(9);
 pub(crate) const COMMIT_SLOTS: Call = Call(10);
 pub(crate) const PROMPT: Call = Call(11);
+pub(crate) const WINDOW: Call = Call(12);
 
 impl Call {
     fn name(self) -> &'static str {
@@ -179,9 +181,9 @@ thread_local! {
     /// is a reference count, cloned once per guarded call.
     static GUARDED: RefCell<Option<Arc<Watch>>> = const { RefCell::new(None) };
 
-    /// The frees hold the outermost guarded call on this thread took at its
-    /// first pass launch ([`hold_frees_for_call`]), dropped when that call
-    /// ends.
+    /// The frees hold the outermost guarded call on this thread took, at its
+    /// first pass launch or ahead of it ([`hold_frees_for_call`]), dropped
+    /// when that call ends.
     static CALL_FREES: RefCell<Option<crate::capsync::Frees>> = const { RefCell::new(None) };
 }
 
@@ -189,7 +191,8 @@ thread_local! {
 /// `take`) until the outermost guarded call on this thread ends: from a pass
 /// launch whose streams wait on host stores, no free may start while this
 /// thread still makes driver calls before those stores. The call's first
-/// pass takes it; later passes of the call find it up. Refused by name
+/// pass takes it, or what asks for it before that pass; later ones of the
+/// call find it up. Refused by name
 /// outside a guarded call, which has no end to drop it at.
 pub(crate) fn hold_frees_for_call(
     take: impl FnOnce() -> Result<crate::capsync::Frees, crate::GpuError>,

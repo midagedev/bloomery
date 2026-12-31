@@ -153,7 +153,7 @@ use crate::checkpoint::{self, Checkpoints};
 use crate::draft::{
     ChainBlock, DraftFeed, DraftHead, Feed, Held, Hidden, Proposal, SlotDraft, WalkMode,
 };
-use crate::draft_taps::{DraftTaps, TapRowsSink};
+use crate::draft_taps::{CardTapsSink, DraftTaps, TapRowsSink};
 use crate::folder::{Folder, Model};
 use crate::head::{Head, HeadNorm};
 use crate::host::costs::ExpertShape;
@@ -184,6 +184,8 @@ use crate::prompt_timing::{PromptStats, PromptTiming, nanos};
 use crate::room::Given;
 use crate::room::kv_stage::{RoomStage, pays_moving};
 use crate::rope_table::{RopeSpec, RopeTable};
+use crate::route_dial::RouteDials;
+use crate::route_steer::Steer;
 use crate::rows::{Laid, RowFormat, RowKernels, RowRead};
 use crate::site::ByName;
 use crate::tensor::{WindowMut, to_host};
@@ -194,7 +196,7 @@ use crate::{
     GiveBackState, GivePhases, HostGrowBook, HostGrowStats, HostYieldMove, HostYielder, KvGiveback,
     KvRoomBody, fit_rooms, free_for_card, give_back_at_reset, take_fill_first,
 };
-use bloomery_levers::{ChurnHosting, HostCfg, KvHost};
+use bloomery_levers::{BonusPick, ChurnHosting, HostCfg, KvHost};
 use cuda_core::{CudaEvent, CudaStream, DeviceBuffer, sys};
 use engram::Hash;
 use engram::hash::{History, Window};
@@ -1598,6 +1600,9 @@ pub struct Body38 {
     /// A pass of several slots' input records, on a load planned for more
     /// than one sequence.
     slot_in: Option<SlotIn>,
+    /// The resident bonus on the picks of a step's and a verify's rows
+    /// ([`GpuModel::set_route_dials`]); `None` where they are the router's.
+    steer: Option<Steer>,
     /// The arena the last planned call walked (a step's, a pass's or a
     /// verify's the step arena or the pass arena, a ubatch's its own): where
     /// its rows' final streams sit for a caller that reads them back
@@ -2205,7 +2210,7 @@ impl Body38 {
                     let rows = body.rope.table.len() / body.rope.width;
                     let store = mtp.map_or(0, |(_, _, p)| p.store.rows());
                     d.arm(
-                        gpu.stream(),
+                        gpu,
                         body.s.route.dims(),
                         (body.vocab, rows),
                         (
@@ -2700,6 +2705,7 @@ impl Body38 {
             close: false,
             keep_last: false,
             end_mark: None,
+            steer: None,
             marker: None,
             who,
             // A plan that keeps host experts to yield to its K/V's growth reads that growth in
@@ -2768,7 +2774,8 @@ impl Body38 {
                 self.head,
                 (self.s.packed.on, self.taps.is_some()),
             ) + sites * PLE_ARRIVAL_NODES
-                + dt,
+                + dt
+                + self.steered(),
             STEP_MEMOPS * served + sites,
             sites + dt_copies,
         )
@@ -3655,6 +3662,13 @@ impl Body38 {
             self.a.packed.on,
         ) + sites * PLE_ARRIVAL_NODES
             + dt
+            + self.steered()
+    }
+
+    /// The layers whose picks a step and a verify make again under the
+    /// resident bonus, a launch each; 0 without one.
+    fn steered(&self) -> usize {
+        self.steer.as_ref().map_or(0, Steer::layers)
     }
 
     /// Refused by name unless the stores hold `pos` positions: a call from
@@ -3715,6 +3729,12 @@ impl Body38 {
     /// serve seat turns it on. Off drops none taken.
     pub fn set_checkpoints(&mut self, on: bool) {
         self.marks = on;
+    }
+
+    /// Whether a layer of the load runs experts on the host, where a pass's every row brings its own.
+    #[must_use]
+    pub fn has_host_leg(&self) -> bool {
+        !self.card.all_hostless()
     }
 
     /// Whether a prompt call takes checkpoints ([`Body38::set_checkpoints`]).
@@ -5278,6 +5298,7 @@ impl Body38 {
                 taps: None,
                 draft_taps: draft_taps.as_mut(),
                 slots,
+                steer: None,
                 card,
                 tier: None,
                 each: false,
@@ -6657,6 +6678,57 @@ impl GpuModel<Body38> {
         Ok(())
     }
 
+    /// Take the router dials of the load: a set resident bonus on the picks of a step's rows, a
+    /// verify's and a pass's of several slots, in every layer that has experts on the card and a host
+    /// leg ([`Steer`]); the prompt's ubatches and passes keep the router's picks, and the draft layer,
+    /// whose experts are all on the card, has nothing to steer. Returns the bonus and the layers it
+    /// steers. The text is then the steered model's, and hangs on what the card holds: a drafted
+    /// run's can part from the plain one's.
+    ///
+    /// Refused by name: a cut of the picks (`BLOOMERY_ROUTE_TOPK`), and a bonus on a router of
+    /// another width than 512 experts or past [`runtime::routedial::LOGIT_BONUS_MAX`]. An unset bonus is
+    /// none. Captured graphs are dropped first. Load-time only.
+    pub fn set_route_dials(&mut self, dials: &RouteDials) -> Result<(BonusPick, usize), GpuError> {
+        const WHAT_R: &str = "qwen4exp::set_route_dials";
+        if let Some(k) = dials.topk() {
+            return Err(GpuError::shape(
+                WHAT_R,
+                format!("BLOOMERY_ROUTE_TOPK={k}: a qwen4exp step runs every pick of its router"),
+            ));
+        }
+        let pick = dials.pick_set_bonus();
+        if pick.lambda.is_none() && self.body(WHAT_R)?.steer.is_none() {
+            return Ok((pick, 0));
+        }
+        self.drop_captures();
+        let (gpu, _, body) = self.body_parts(WHAT_R)?;
+        body.steer = None;
+        if pick.lambda.is_none() {
+            return Ok((pick, 0));
+        }
+        let wide = crate::route_steer::EXPERTS;
+        if body.geo.experts != wide {
+            return Err(GpuError::shape(
+                WHAT_R,
+                format!(
+                    "BLOOMERY_ROUTE_RESIDENT_BONUS on a router of {} experts: the bonus's launch \
+                     picks among {wide}",
+                    body.geo.experts
+                ),
+            ));
+        }
+        let n = body.plans.len();
+        let lambda: Vec<Option<f32>> = (0..n)
+            .map(|l| {
+                (body.card.has(l) && !body.card.hostless(l))
+                    .then(|| pick.at_layer(l, n))
+                    .flatten()
+            })
+            .collect();
+        body.steer = Some(Steer::load(gpu.context(), &lambda)?);
+        Ok((pick, body.steered()))
+    }
+
     /// Arm (or disarm) the record of the narrow arm's launches: each step
     /// copies what every narrow dense site read and wrote into it, which
     /// [`Body38::narrow_taps`] reads back.
@@ -6754,22 +6826,52 @@ impl GpuModel<Body38> {
         sink: &mut TapRowsSink<'_>,
     ) -> Result<u32, GpuError> {
         const WHAT_P: &str = "qwen4exp::prefill_tapped";
+        self.prefill_window(WHAT_P, (tokens, path, window), |m, first, skip, rows| {
+            let rows = m.draft_tap_rows(skip, rows - skip)?;
+            sink(first, rows)
+        })
+    }
+
+    /// [`GpuModel::prefill_tapped`] with a unit's rows handed over in one piece where they lie on the card, behind the
+    /// unit's walk and with no wait for it: the host reads none of them.
+    pub fn prefill_tapped_on_card(
+        &mut self,
+        tokens: &[u32],
+        path: Prompt38,
+        window: usize,
+        sink: &mut CardTapsSink<'_>,
+    ) -> Result<u32, GpuError> {
+        const WHAT_P: &str = "qwen4exp::prefill_tapped_on_card";
+        self.prefill_window(WHAT_P, (tokens, path, window), |m, first, skip, rows| {
+            let (gpu, _, body) = m.body_parts(WHAT_P)?;
+            let taps = (body.draft_taps.as_mut())
+                .ok_or(GpuError::state(WHAT_P, "taps set (set_draft_taps)"))?;
+            sink(first, taps.on_card(gpu.stream(), rows)?.past(skip)?)
+        })
+    }
+
+    /// [`GpuModel::prompt38_with`] with `unit` called after each unit that holds any of the call's last `window` positions:
+    /// the first of them it holds, the unit's rows before that one and all its rows. Refused by name with no taps set.
+    fn prefill_window(
+        &mut self,
+        what: &'static str,
+        (tokens, path, window): (&[u32], Prompt38, usize),
+        mut unit: impl FnMut(&mut Self, u32, usize, usize) -> Result<(), GpuError>,
+    ) -> Result<u32, GpuError> {
         if self.draft_tap_width() == 0 {
-            return Err(GpuError::state(WHAT_P, "taps set (set_draft_taps)"));
+            return Err(GpuError::state(what, "taps set (set_draft_taps)"));
         }
-        let end = self.pos() + launch_u32(WHAT_P, "tokens", tokens.len())?;
-        let held = end - launch_u32(WHAT_P, "window", window.min(tokens.len()))?;
-        let mut unit = |m: &mut GpuModel<Body38>, _walk: TargetRows, first: u32, rows: usize| {
-            let past = first + launch_u32(WHAT_P, "rows", rows)?;
+        let end = self.pos() + launch_u32(what, "tokens", tokens.len())?;
+        let held = end - launch_u32(what, "window", window.min(tokens.len()))?;
+        let mut each = |m: &mut GpuModel<Body38>, _walk: TargetRows, first: u32, rows: usize| {
+            let past = first + launch_u32(what, "rows", rows)?;
             if past <= held {
                 return Ok(());
             }
             let from = first.max(held);
-            let skip = (from - first) as usize;
-            let rows = m.draft_tap_rows(skip, rows - skip)?;
-            sink(from, rows)
+            unit(m, from, (from - first) as usize, rows)
         };
-        self.prompt38_with(tokens, path, Some(&mut unit))
+        self.prompt38_with(tokens, path, Some(&mut each))
     }
 }
 
@@ -7663,6 +7765,16 @@ impl ChainBody for Body38 {
         }
     }
 
+    fn prompt_on_card(
+        m: &mut GpuModel<Self>,
+        ids: &[u32],
+        window: usize,
+        sink: &mut CardTapsSink<'_>,
+    ) -> Result<Option<u32>, GpuError> {
+        m.prefill_tapped_on_card(ids, Prompt38::Auto, window, sink)
+            .map(Some)
+    }
+
     fn arch() -> Arch {
         Arch::Qwen35moe
     }
@@ -7813,6 +7925,7 @@ impl ChainBody for Body38 {
             k,
             branch,
             slots,
+            steer,
             card,
             tier,
             taps,
@@ -7847,6 +7960,7 @@ impl ChainBody for Body38 {
                 taps: taps.as_mut(),
                 draft_taps: draft_taps.as_mut(),
                 slots,
+                steer: steer.as_ref(),
                 card,
                 tier: tier.as_mut(),
                 each: false,
@@ -8529,6 +8643,7 @@ impl Body38 {
             k,
             branch,
             slots,
+            steer,
             card,
             tier,
             eps,
@@ -8561,6 +8676,7 @@ impl Body38 {
                 taps: None,
                 draft_taps: draft_taps.as_mut(),
                 slots,
+                steer: steer.as_ref(),
                 card,
                 tier: tier.as_mut(),
                 each: true,
@@ -9046,6 +9162,7 @@ impl Body38 {
             k,
             branch,
             slots,
+            steer,
             card,
             tier,
             eps,
@@ -9127,6 +9244,7 @@ impl Body38 {
                 taps: None,
                 draft_taps: None,
                 slots,
+                steer: steer.as_ref(),
                 card,
                 tier: tier.as_mut(),
                 each: !kept_whole(rows),
@@ -9173,6 +9291,7 @@ impl Body38 {
             self.a.packed.on,
         ) + key.len().saturating_sub(1) * seq_launches(&self.plans, self.kv_format())
             + key.iter().filter(|&&(slot, _)| slot != 0).count()
+            + self.steered()
             - usize::from(stand_in)
     }
 }

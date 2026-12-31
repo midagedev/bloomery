@@ -295,7 +295,7 @@ mod tests {
     use super::super::conv::{ConvArgs, ConvKernels, ConvRows};
     use super::super::{KHeadMap, LinearShape};
     use super::*;
-    use crate::overlap::tests::{HANDED, behind_a_slow_launch, bits};
+    use crate::overlap::tests::{HANDED, behind_a_slow_launch, bits, compiled};
     use crate::{Gpu, Window};
     use std::cell::RefCell;
 
@@ -385,42 +385,26 @@ mod tests {
     /// the entry's top; the taps read through `ld4::<true>`.
     #[test]
     fn the_compiled_conv_asks_for_taps_and_ring_ahead_of_its_wait() {
-        use cuda_host::embedded::{ArtifactPayloadKind, artifact_bundles_from_current_exe};
         if !cfg!(bloomery_grid_wait) {
             eprintln!("skip: no kernel of this build waits");
             return;
         }
-        let bundles = artifact_bundles_from_current_exe().expect("the test binary's bundles");
-        let (mut entries, mut seen) = (0, 0);
-        for b in &bundles {
-            let Some(text) = b.payload(ArtifactPayloadKind::Ptx) else {
-                continue;
-            };
-            let text = String::from_utf8_lossy(text);
-            for part in text.split("\n.visible .entry ").skip(1) {
-                entries += 1;
-                if !part.starts_with("gdn_conv_rows(") {
-                    continue;
-                }
-                seen += 1;
-                let (ahead, _) = part.split_once("griddepcontrol.wait").expect("a wait");
-                let plain = |kind: &str| {
-                    let loads = ahead.lines().map(str::trim_start);
-                    loads.filter(|l| l.starts_with(kind)).count()
-                };
-                let (quads, words) = (plain("ld.global.v4."), plain("ld.global."));
-                let nc = plain("ld.global.nc");
-                assert_eq!(quads, 4, "a lane's taps");
-                assert!(
-                    words - nc >= quads + 12,
-                    "the ring's rows: {words} loads, {nc} nc"
-                );
-            }
-        }
-        if entries == 0 {
-            eprintln!("skip: the binary was packed, so it carries no PTX to read");
-            return;
-        }
-        assert_eq!(seen, 1, "the entry");
+        let entries = compiled();
+        let (_, text) = entries
+            .iter()
+            .find(|e| e.0 == "gdn_conv_rows")
+            .expect("the entry");
+        let (ahead, _) = text.split_once("griddepcontrol.wait").expect("a wait");
+        let loads = |kind: &str| {
+            let lines = ahead.lines().map(str::trim_start);
+            lines.filter(|l| l.starts_with(kind)).count()
+        };
+        let (quads, words) = (loads("ld.global.v4."), loads("ld.global."));
+        let nc = loads("ld.global.nc");
+        assert_eq!(quads, 4, "a lane's taps");
+        assert!(
+            words - nc >= quads + 12,
+            "the ring's rows: {words} loads, {nc} nc"
+        );
     }
 }

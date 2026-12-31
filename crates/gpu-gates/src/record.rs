@@ -606,13 +606,15 @@ pub static HOST_LOCK: Kind = Kind {
 pub static LOAD_DRAFT: Kind = Kind {
     name: "load_draft",
     head: "load",
-    doc: "The DSpark draft's load: its card, width, the target's tapped layers, the draft's own device buffers through the allocator model (the weights then the rings in allocation order, plus the working buffers; never the captured graphs) and the working buffers alone, the reserve the placement made for it on the card it sits on (the stage, a tier card, or a card that joins the plan to hold the draft and no expert), the card's free-bytes loss around the load (another process's allocations land in it), and the draft card's free bytes after.",
+    doc: "The DSpark draft's load: its card, width, the target's tapped layers, the draft's own device buffers through the allocator model (the weights then the rings in allocation order, plus the working buffers; never the captured graphs) and the working buffers alone, the reserve the placement made for it on the card it sits on (the stage, a tier card, or a card that joins the plan to hold the draft and no expert), the card's free-bytes loss around the load (another process's allocations land in it), the draft card's free bytes after, and, for a DFlash 2 draft, the path a prompt's rows take into it and the most rows one append of it holds (append=wide, the tensor cores' products over up to append_rows rows, or append=groups, append_rows at a time on the row kernel).",
     parts: &[
         key("draft", Word, ""),
         key("card", Word, ""),
         key("width", U64, "positions"),
         key("target_layers", List, ""),
         key("feature_width", U64, ""),
+        opt("append", Word, ""),
+        opt("append_rows", U64, "rows"),
         key("resident", U64, "B"),
         opt("working", U64, "B"),
         opt("reserve", U64, "B"),
@@ -654,15 +656,17 @@ pub static LANE: Kind = Kind {
     ],
 };
 
-/// A drafted qwen4exp load's MTP head
+/// A drafted qwen4exp, qwen35moe or qwen35 load's MTP head
 /// (`model::arch::qwen35moe::head_list::head_rows_of`).
 pub static MTP_HEAD38: Kind = Kind {
     name: "mtp_head38",
     head: "mtp head",
-    doc: "A drafted qwen4exp load's MTP head, after its load draft=mtp line: list or full, the \
+    doc: "A drafted Qwen3.8 load's MTP head, after its load draft=mtp line: list or full, the \
           rows it scores, what picked it (shipped: BLOOMERY_MTP_HEAD_ROWS unset and the target's \
-          tokenizer the shipped list's; other-tokenizer: unset on a target of another tokenizer, \
-          the full head; set: the lever's value) and why.",
+          tokenizer the shipped list's; shipped-wide: the same, that list and every id below 100,000, \
+          over a Q4_K, Q5_K or IQ4_XS output; other-tokenizer: unset on a target of another tokenizer, \
+          the full head; whole-output: unset on a target whose output no row-list launch reads, the \
+          full head; set: the lever's value) and why.",
     parts: &[
         key("head", Word, ""),
         key("rows", U64, ""),
@@ -1596,9 +1600,8 @@ pub static ROUTE_BONUS: Kind = Kind {
     head: "route bonus",
     doc: "The resident bonus the load's decode runs (BLOOMERY_ROUTE_RESIDENT_BONUS): \
           lambda (0 when none runs) and why: set (a value above 0 was given), default (unset, and the \
-          load keeps some of a layer's experts on the stage card with no draft: the lever's unset \
-          value, which its registry row states), draft (unset \
-          beside a draft, where the family's default was not measured: none), no_default (unset, in a \
+          load keeps some of a layer's experts on the stage card: the lever's unset \
+          value, which its registry row states), no_default (unset, in a \
           family that states no default: none) or no_hot_subset (unset, \
           and no layer keeps some, and not all, of its experts on the stage card: none) or off (set \
           to 0 while the cut, the mask or the census is set; none). Printed after the load line by a \
@@ -2525,7 +2528,7 @@ pub static LISTENING_DECIDE: Kind = Kind {
 pub static LOAD_QWEN3: Kind = Kind {
     name: "load_qwen3",
     head: "load",
-    doc: "The Qwen3 seat's model on device 0: its architecture, resident bytes (every resident sequence's), the K/V planes' format and what chose it (`cache_from`: flag, lever or default, as `setup38`'s), the cache rows the model was loaded with (`ctx`; `slot_ctx` the same number, each resident sequence's), the resident sequences it holds (`slots`; 1 when the server's slots take one sequence in turns), layers, the prompt ubatch and the step graph's nodes, `BLOOMERY_PIN_MAIN`'s ask (`pin_main`) and whether the engine thread's pin took (`pinned`), and the load's wall.",
+    doc: "The Qwen3 seat's model on device 0: its architecture, resident bytes (every resident sequence's), the K/V planes' format and what chose it (`cache_from`: flag, lever or default, as `setup38`'s), the cache rows the model was loaded with (`ctx`; `slot_ctx` the same number, each resident sequence's), the resident sequences it holds (`slots`; 1 when the server's slots take one sequence in turns), layers, the prompt ubatch, what the prompt's long units read of a low-bit matrix (`pass_weights`, `BLOOMERY_PASS_WEIGHTS`'s word) and the step graph's nodes, `BLOOMERY_PIN_MAIN`'s ask (`pin_main`) and whether the engine thread's pin took (`pinned`), and the load's wall.",
     parts: &[
         key("arch", Word, ""),
         key("resident_bytes", U64, "B"),
@@ -2536,6 +2539,7 @@ pub static LOAD_QWEN3: Kind = Kind {
         key("slot_ctx", U64, "positions"),
         key("layers", U64, ""),
         key("ubatch", U64, "positions"),
+        opt("pass_weights", Word, ""),
         key("graph_nodes", U64, ""),
         key("pin_main", Word, ""),
         key("pinned", Bool, ""),
@@ -2624,7 +2628,7 @@ pub static LISTENING_SOLAR2: Kind = Kind {
 pub static LOAD_HYBRID: Kind = Kind {
     name: "load_hybrid",
     head: "load",
-    doc: "A hybrid seat's architecture, resident bytes, per-slot context, resident slots, layers, host and card expert counts, captured step nodes, prompt group, caller pin, the rows of the prompt pass the loaded body holds (pass_rows; absent for a body loaded with none, whose prompt is stepped or batched), the arms of a pass that has a choice of them (proj_act, `BLOOMERY_PROJ_ACT`'s word for its attention projections, pass_attn, `BLOOMERY_PASS_ATTN`'s for its attention, pass_mlp, `BLOOMERY_PASS_MLP`'s for its dense blocks, and pass_join, `BLOOMERY_PASS_JOIN`'s for its joins, each followed by why where the lever is unset and the load does not run the faster word) and load wall.",
+    doc: "A hybrid seat's architecture, resident bytes, per-slot context, resident slots, layers, host and card expert counts, captured step nodes, prompt group, caller pin, the rows of the prompt pass the loaded body holds (pass_rows; absent for a body loaded with none, whose prompt is stepped or batched), the arms of a pass that has a choice of them (proj_act, `BLOOMERY_PROJ_ACT`'s word for its attention projections, pass_attn, `BLOOMERY_PASS_ATTN`'s for its attention, pass_mlp, `BLOOMERY_PASS_MLP`'s for its dense blocks, pass_join, `BLOOMERY_PASS_JOIN`'s for its joins, and pass_weights, `BLOOMERY_PASS_WEIGHTS`'s for its low-bit weights, each followed by why where the lever is unset and the load does not run the faster word) and load wall.",
     parts: &[
         key("arch", Word, ""),
         key("resident_bytes", U64, "B"),
@@ -2646,6 +2650,7 @@ pub static LOAD_HYBRID: Kind = Kind {
         opt("pass_mlp_why", Word, ""),
         opt("pass_join", Word, ""),
         opt("pass_join_why", Word, ""),
+        opt("pass_weights", Word, ""),
         opt("slot_rows", Word, ""),
         lit(" in "),
         pos("load_s", F64(1), "s"),
@@ -2660,7 +2665,8 @@ pub static DRAFT_UNSET_HYBRID: Kind = Kind {
     doc: "A hybrid seat that drafts by default, with its file's MTP layer or a block draft found \
           beside the model, and runs plain instead, before the plan or after its refusal: the word \
           off and why (the file carries no MTP layer, no draft lies there, the found draft is not the model's, --parallel \
-          above 1 or auto, the draft's reserve refused, or no room for a prompt pass beside it).",
+          above 1 or auto, the draft's reserve refused, or no room for a prompt pass beside it). The Glimmer seat's too, for \
+          the DFlash2 draft beside its model file, and the V4.1 seat's, for the DSpark draft beside its own.",
     parts: &[key("draft", Word, ""), key("why", Text, "")],
 };
 
@@ -3115,7 +3121,7 @@ pub static DRAFT_UNSET_GLM: Kind = Kind {
     parts: &[key("draft", Word, ""), key("why", Text, "")],
 };
 
-/// An unset MTP draft yielding to the context
+/// An unset draft yielding to the context
 /// ([`bloomery_levers::RungCost`]): the card bytes it reserves at the
 /// context it denied, and the positions a slot gets with it and without
 /// it. The seats print it where the
@@ -3124,7 +3130,7 @@ pub static DRAFT_UNSET_GLM: Kind = Kind {
 pub static DRAFT_YIELD: Kind = Kind {
     name: "draft_yield",
     head: "draft yield",
-    doc: "An unset MTP draft yielding to the context, before the ctx line of the plain rule it \
+    doc: "An unset draft yielding to the context, before the ctx line of the plain rule it \
           fell to: the draft's card bytes at the context it denied, the positions a slot gets \
           with the draft and without it.",
     parts: &[
@@ -3796,7 +3802,7 @@ pub static BLOOMERY_SERVE_DS41: &[&Kind] = kinds![
     groups::host_tier::ARENA,
     &[&HELPER],
     groups::ds41_draft::LOAD,
-    &[&CAPTURE, &CAPTURE_PAIR],
+    &[&DRAFT_UNSET_HYBRID, &DRAFT_YIELD, &CAPTURE, &CAPTURE_PAIR],
     groups::vision_seat::RECORDS,
     &[&LISTENING],
     groups::bind::CACHE,
@@ -3885,6 +3891,7 @@ pub static BLOOMERY_SERVE_QWEN3: &[&Kind] = kinds![
         &LOAD_QWEN3,
         &LOAD_PHASES,
         &LOAD_DRAFT_Q3,
+        &MTP_HEAD38,
         &LOAD_DRAFT_OFF_Q3,
         &DRAFT_YIELD
     ],

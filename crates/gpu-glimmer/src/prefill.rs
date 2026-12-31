@@ -64,15 +64,15 @@ pub fn prefill_mode(levers: &Levers) -> Result<PrefillMode, GpuError> {
     })
 }
 
-/// The prompt pass a load of `inputs` serves under `levers`: `BLOOMERY_PASS_ROWS` and `BLOOMERY_PASS_MLP`, each unset as
-/// [`PassShape::served`] says.
+/// The prompt pass a load of `inputs` serves under `levers`: `BLOOMERY_PASS_WEIGHTS`, `BLOOMERY_PASS_ROWS` and
+/// `BLOOMERY_PASS_MLP`, each unset as [`PassShape::served_over`] says.
 pub fn pass_shape(levers: &Levers, inputs: &PlanInputs) -> Result<PassShape, GpuError> {
     let dense = levers.pass_mlp().map(|w| match w {
         PassMlp::Split => DenseArm::Split,
         PassMlp::Fused => DenseArm::Fused(BlockOrder::Rows),
         PassMlp::FusedTiles => DenseArm::Fused(BlockOrder::Tiles),
     });
-    PassShape::served(inputs, levers.pass_rows(), dense)
+    PassShape::served_over(inputs, levers.pass_weights(), levers.pass_rows(), dense)
 }
 
 /// `inputs` as a load that makes its prompt pass as `shape_of` says plans with ([`crate::pass::attach_shaped`]): that pass's

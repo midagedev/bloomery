@@ -1643,6 +1643,12 @@ fixture-requant FAMILY TAG:
 fixture-engram-upstream:
     env -u BLOOMERY_FIXTURE_VARIANT BLOOMERY_MODEL=deepseek41 BLOOMERY_TIER=fixture ./tools/box.sh 'bash tools/ref/fixture-engram-upstream.sh'
 
+# The Inkling 2 fixture as llama.cpp master's converter spells the same model (`inkling2_loop`: `fixture other-form`, every weight's
+# bytes the fixture's), beside it as <stem>.llama-cpp.gguf, which gate-inkling2-e2e's clause master_form_is_the_same_model loads.
+# Under BLOOMERY_FIXTURE_VARIANT the variant's file and its own twin. A file that is there already is kept when it is the same.
+fixture-inkling2-llama-cpp:
+    BLOOMERY_MODEL=inkling2 BLOOMERY_TIER=fixture ./tools/box.sh '. tools/ref/ref-paths.sh && cargo build --release -p bloomery-model-hf --bin fixture && target/release/fixture other-form "$FIXTURE_FILE" "${FIXTURE_FILE%-00001-of-00001.gguf}.llama-cpp.gguf"'
+
 # The V4.1 original-format fixture folder at <fixture root>/v41-folder (the reader gate-gpu-ds41-tp opens), written by
 # `fixture ds41-folder` from the Hub repo at the pinned revision: each shard a sparse file of its listed size with its
 # header at the front, read by HTTP Range into a temporary folder beside the output and removed after the write, so
@@ -2316,10 +2322,12 @@ gate-gpu-qwen4exp-e2e:
 # the f64 product of its own BF16 operands, a verify of 2, 4 and 8 rows and a pass of two slots' four rows bit for bit the
 # steps', and off again the f32 arm's bits. The file is tools/ref/synth-qwen4.py's four layers (2.9 GB of noise its
 # script pins by SHA-256, made under $BLOOMERY_FIXTURE_ROOT/qwen4exp-synth4 when absent); it needs no reference, holds
-# every expert on the card, and carries no fixture key, so the recipe names it under the real tier.
+# every expert on the card, and carries no fixture key, so the recipe names it under the real tier. The second run is the
+# script's `--routed` file (2.1 GB, qwen4exp-synth4-routed.gguf): Q2_0, Q3_K and Q2_K routed gates and ups in one load, so clause
+# (g)'s ubatch walk reads both activation forms of the prompt GEMM against the step's launches.
 [group('solo-real')]
 gate-gpu-qwen4exp-narrow:
-    BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'S=${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/qwen4exp-synth4 && python3 tools/ref/synth-qwen4.py "$S" && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_qwen4exp_narrow && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth4.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_narrow'
+    BLOOMERY_MODEL=qwen4exp ./tools/box.sh 'S=${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/qwen4exp-synth4 && python3 tools/ref/synth-qwen4.py "$S" && python3 tools/ref/synth-qwen4.py --routed "$S" && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_qwen4exp_narrow && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth4.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_narrow && BLOOMERY_TIER=real BLOOMERY_REF_MODEL="$S/qwen4exp-synth4-routed.gguf" BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_qwen4exp_narrow'
 
 # Qwen3.8 UD-Q3_K_XL's i-quant routed experts (IQ3_XXS and IQ4_XS gate/up, IQ4_NL down) through the threaded host leg
 # on the 3090's plan (either card, shared/gate_card.rs): the leg's per-expert gate, up, combine and down and its union
@@ -2368,7 +2376,9 @@ gate-gpu-qwen4exp-nvfp4-cut:
 # l_out and the head's logits within their derived bands, the router's flips named, the argmax ik's where its margin
 # clears the band — the row-list head against the full head, the target's streams paired with ik's hidden rows, the
 # captured walks = the eager ones, and the refusals and the NaN fault. Loads the whole host set: alone in a batch, under
-# the big-load lock.
+# the big-load lock. On the fixture variant q38glue (BLOOMERY_FIXTURE_VARIANT) the draft borrows a Q4_K embedding and a
+# Q5_K output, over which the unset head is the widened list of 132,956 rows. A list over a Q3_K output, which no row-list
+# launch reads, is refused by name on the target's header with its output's type changed.
 # solo-real, reason r1 (the whole host set under the big-load lock; not both cards, no host-memory pin): the fixture tier balances it.
 [group('solo-real')]
 [group('v41-load')]
@@ -2810,7 +2820,7 @@ gate-arch-registry:
 # hw_ 토폴로지 테스트는 #[ignore]라 --include-ignored로 같이 돈다. The pool's own unit tests (--lib: the L3 size
 # reading, the CCD map's pin condition) run with it.
 gate-threads:
-    ./tools/box.sh 'bash tools/gate.sh --release -p bloomery-threads --lib --test pool --test helper -- --include-ignored --nocapture'
+    ./tools/box.sh 'bash tools/gate.sh --release -p bloomery-threads --lib --test pool --test hot --test helper -- --include-ignored --nocapture'
 
 # The OS-call owner (crates/os, host only): each call's Linux body runs here; its macOS bodies and their named
 # refusals run on a Mac through `just mac-test`.
@@ -3809,13 +3819,12 @@ weekly-gpu-ds41-flowcounts:
 # identical and the draft arm both kept and rejected a proposal (0 < accepts < proposals in its draft summary).
 # The draft arm runs at BLOOMERY_MTP_WIDTH=fixed: the gate pins the draft's tokens, and the width chooser's `cost` mode
 # decides on host wall time, so under load it verifies only its warm-up passes.
-# The plain arm runs at BLOOMERY_ROUTE_RESIDENT_BONUS=0: an unset bonus is not 0 on a V4.1 decode with a hot subset on the card and 0
-# beside a draft (the default was measured on plain decode), so the plain arm is pinned to the draft arm's picks; gate_serve_start's (s11)
-# holds the unset default and the draft's 0.
+# Both arms run at BLOOMERY_ROUTE_RESIDENT_BONUS=0, the file's own routing; gate_serve_start's (s11) holds the unset default, the same
+# beside a draft as without one.
 # Two loads, each its own tools/gpu-gate.sh run: the gate compares the CLI's two arms as shipped; logs in target/draft-gate/.
 [group('v41-load')]
 gate-gpu-ds41-draft:
-    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-ds41-draft && export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin generate_ds41 && D=target/draft-gate && rm -rf $D && mkdir -p $D && C=$(head -n 128 "$BLOOMERY_DATA/engram/corpus-code.ids" | paste -sd, -) && BLOOMERY_ROUTE_RESIDENT_BONUS=0 bash tools/gpu-gate.sh generate_ds41 --place gate --tokens "$C" -n 64 > $D/code-plain.log && BLOOMERY_MTP_WIDTH=fixed BLOOMERY_DRAFT=lookup bash tools/gpu-gate.sh generate_ds41 --place gate --tokens "$C" -n 64 > $D/code-draft.log && grep -h "^draft summary " $D/code-draft.log && grep "^tokens " $D/code-plain.log > $D/code-plain.tok && grep "^tokens " $D/code-draft.log > $D/code-draft.tok && echo "code plain $(cat $D/code-plain.tok)" && echo "code draft $(cat $D/code-draft.tok)" && cmp $D/code-plain.tok $D/code-draft.tok && echo "code: tokens identical" && S=$(grep "^draft summary " $D/code-draft.log) && P=$(echo "$S" | sed -n "s/.*proposals=\([0-9]*\).*/\1/p") && A=$(echo "$S" | sed -n "s/.* accepts=\([0-9]*\).*/\1/p") && [ "$A" -gt 0 ] && [ "$A" -lt "$P" ] && echo "code: accepts $A of $P proposals: both branches ran" && echo "gate-gpu-ds41-draft: PASS"'
+    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-ds41-draft && export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin generate_ds41 && D=target/draft-gate && rm -rf $D && mkdir -p $D && C=$(head -n 128 "$BLOOMERY_DATA/engram/corpus-code.ids" | paste -sd, -) && BLOOMERY_ROUTE_RESIDENT_BONUS=0 bash tools/gpu-gate.sh generate_ds41 --place gate --tokens "$C" -n 64 > $D/code-plain.log && BLOOMERY_MTP_WIDTH=fixed BLOOMERY_ROUTE_RESIDENT_BONUS=0 BLOOMERY_DRAFT=lookup bash tools/gpu-gate.sh generate_ds41 --place gate --tokens "$C" -n 64 > $D/code-draft.log && grep -h "^draft summary " $D/code-draft.log && grep "^tokens " $D/code-plain.log > $D/code-plain.tok && grep "^tokens " $D/code-draft.log > $D/code-draft.tok && echo "code plain $(cat $D/code-plain.tok)" && echo "code draft $(cat $D/code-draft.tok)" && cmp $D/code-plain.tok $D/code-draft.tok && echo "code: tokens identical" && S=$(grep "^draft summary " $D/code-draft.log) && P=$(echo "$S" | sed -n "s/.*proposals=\([0-9]*\).*/\1/p") && A=$(echo "$S" | sed -n "s/.* accepts=\([0-9]*\).*/\1/p") && [ "$A" -gt 0 ] && [ "$A" -lt "$P" ] && echo "code: accepts $A of $P proposals: both branches ran" && echo "gate-gpu-ds41-draft: PASS"'
 
 # The DSpark loop (3090, placement gate). gate_deepseek41_dsloop: the target's feature tap of the draft's target_layers
 # (header only) — node counts equal the step's predicted nodes plus the taps, each mean right after the MoE join before
@@ -3827,8 +3836,8 @@ gate-gpu-ds41-draft:
 # budget is the floor with the seat plus the room 13G left the experts (467 card experts): 13G + 8230M = 21542M.
 # Red unless the tokens lines are identical and the draft summary's proposals equal its passes (the draft arm runs at
 # BLOOMERY_MTP_WIDTH=fixed: the gate pins the draft's tokens on every pass, not the width chooser, whose `cost` mode
-# decides on host wall time) and its accepts are neither 0 nor every proposal. The plain arms run at BLOOMERY_ROUTE_RESIDENT_BONUS=0:
-# the draft arm's unset bonus is 0 beside a draft (gate_serve_start's (s11) holds it), so the plain arm is pinned to its picks.
+# decides on host wall time) and its accepts are neither 0 nor every proposal. Every arm runs at BLOOMERY_ROUTE_RESIDENT_BONUS=0,
+# the file's own routing (gate_serve_start's (s11) holds the unset default, the same beside a draft as without one).
 # Logs in target/dsloop-gate/.
 # Then gate_deepseek41_dsloop --draft-load reads the draft arm's `load draft=dspark` record (no card, no gate lock; the
 # arm ran on a gate card under its lock, where no other process runs): the card's loss around the load past the draft's
@@ -3841,7 +3850,7 @@ gate-gpu-ds41-draft:
 # Lane A (fixed 3090) in both tiers: the real tier's generate_ds41 calls are --place gate, which takes the 3090 on the box.
 [group('v41-load')]
 gate-gpu-ds41-dspark-loop:
-    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin generate_ds41 --bin gate_deepseek41_dsloop && __s=$(. tools/ref/ref-paths.sh && dspark_model) && export BLOOMERY_DSPARK_MODEL="$__s" && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_deepseek41_dsloop --structure --tap && D=target/dsloop-gate && rm -rf $D && mkdir -p $D && if [ "${BLOOMERY_TIER:-real}" = fixture ]; then BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} BLOOMERY_ROUTE_RESIDENT_BONUS=0 bash tools/gpu-gate.sh generate_ds41 --place a --prompt-id 0 --ctx 4096 -n 64 --seat-dspark > $D/plain.log && BLOOMERY_MTP_WIDTH=fixed BLOOMERY_DRAFT=dspark BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh generate_ds41 --place a --prompt-id 0 --ctx 4096 -n 64 > $D/dspark.log; else export BLOOMERY_CARD_BUDGET=21542M && BLOOMERY_ROUTE_RESIDENT_BONUS=0 bash tools/gpu-gate.sh generate_ds41 --place gate --prompt-id 0 --ctx 4096 -n 64 --seat-dspark > $D/plain.log && BLOOMERY_MTP_WIDTH=fixed BLOOMERY_DRAFT=dspark bash tools/gpu-gate.sh generate_ds41 --place gate --prompt-id 0 --ctx 4096 -n 64 > $D/dspark.log; fi && grep -h "^load draft=\|^draft summary " $D/dspark.log && target/release/gate_deepseek41_dsloop --draft-load $D/dspark.log && grep "^tokens " $D/plain.log > $D/plain.tok && grep "^tokens " $D/dspark.log > $D/dspark.tok && echo "plain $(cat $D/plain.tok)" && echo "dspark $(cat $D/dspark.tok)" && cmp $D/plain.tok $D/dspark.tok && echo "tokens identical" && S=$(grep "^draft summary " $D/dspark.log) && P=$(echo "$S" | sed -n "s/.*proposals=\([0-9]*\).*/\1/p") && A=$(echo "$S" | sed -n "s/.* accepts=\([0-9]*\).*/\1/p") && N=$(echo "$S" | sed -n "s/.* passes=\([0-9]*\).*/\1/p") && [ -n "$N" ] && [ "$P" = "$N" ] && echo "proposals $P = passes $N: every pass verified a proposal" && if [ "${BLOOMERY_TIER:-real}" = fixture ]; then echo "deferred(real) file-bound: accepts $A of $P proposals (the real draft accept rate)"; else [ "$A" -gt 0 ] && [ "$A" -lt "$P" ] && echo "accepts $A of $P proposals: both branches ran"; fi && echo "gate-gpu-ds41-dspark-loop: PASS"'
+    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin generate_ds41 --bin gate_deepseek41_dsloop && __s=$(. tools/ref/ref-paths.sh && dspark_model) && export BLOOMERY_DSPARK_MODEL="$__s" && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_deepseek41_dsloop --structure --tap && D=target/dsloop-gate && rm -rf $D && mkdir -p $D && if [ "${BLOOMERY_TIER:-real}" = fixture ]; then BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} BLOOMERY_ROUTE_RESIDENT_BONUS=0 bash tools/gpu-gate.sh generate_ds41 --place a --prompt-id 0 --ctx 4096 -n 64 --seat-dspark > $D/plain.log && BLOOMERY_MTP_WIDTH=fixed BLOOMERY_ROUTE_RESIDENT_BONUS=0 BLOOMERY_DRAFT=dspark BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh generate_ds41 --place a --prompt-id 0 --ctx 4096 -n 64 > $D/dspark.log; else export BLOOMERY_CARD_BUDGET=21542M && BLOOMERY_ROUTE_RESIDENT_BONUS=0 bash tools/gpu-gate.sh generate_ds41 --place gate --prompt-id 0 --ctx 4096 -n 64 --seat-dspark > $D/plain.log && BLOOMERY_MTP_WIDTH=fixed BLOOMERY_ROUTE_RESIDENT_BONUS=0 BLOOMERY_DRAFT=dspark bash tools/gpu-gate.sh generate_ds41 --place gate --prompt-id 0 --ctx 4096 -n 64 > $D/dspark.log; fi && grep -h "^load draft=\|^draft summary " $D/dspark.log && target/release/gate_deepseek41_dsloop --draft-load $D/dspark.log && grep "^tokens " $D/plain.log > $D/plain.tok && grep "^tokens " $D/dspark.log > $D/dspark.tok && echo "plain $(cat $D/plain.tok)" && echo "dspark $(cat $D/dspark.tok)" && cmp $D/plain.tok $D/dspark.tok && echo "tokens identical" && S=$(grep "^draft summary " $D/dspark.log) && P=$(echo "$S" | sed -n "s/.*proposals=\([0-9]*\).*/\1/p") && A=$(echo "$S" | sed -n "s/.* accepts=\([0-9]*\).*/\1/p") && N=$(echo "$S" | sed -n "s/.* passes=\([0-9]*\).*/\1/p") && [ -n "$N" ] && [ "$P" = "$N" ] && echo "proposals $P = passes $N: every pass verified a proposal" && if [ "${BLOOMERY_TIER:-real}" = fixture ]; then echo "deferred(real) file-bound: accepts $A of $P proposals (the real draft accept rate)"; else [ "$A" -gt 0 ] && [ "$A" -lt "$P" ] && echo "accepts $A of $P proposals: both branches ran"; fi && echo "gate-gpu-ds41-dspark-loop: PASS"'
 
 # The V4.1 Engram in both layouts, bit for bit: the fixture's upstream twin (tools/ref/fixture-engram-upstream.sh: one
 # per_layer_token_embd table, engram_gate = q * k in f32, engram_kv, the ple.* keys, the rows and the kv Q6_K transcoded
@@ -3871,17 +3880,17 @@ gate-gpu-ds41-prefill *ARGS='':
 # V4.1's bulk prompt pass (`BLOOMERY_PREFILL_BULK`, the routed experts the card does not hold streamed over the link, every expert on the
 # card) against the decode steps: calls of 2700 and 4096 ids and the split 700+2900, the last logits within the prefill gate's band, the
 # taps and the cuts exact; before them one call by how a sub-layer moves every position's streams, the first routed experts against plain
-# calls of its ids and, the residency off, the first attention of each kind, its projections batch-wide against by chunk, and
+# calls of its ids and, the residency off, the first attention of each kind and the Engram, their projections batch-wide against by chunk, and
 # the lent slots read back before a step; the lane's own count of the layers and experts it ran, a fault inside a pass, and a call that fails in a pass with no fault (an observer's error, a copy the lane cannot stage, a layer's copies whose failure is recorded behind the last of them) and then
 # runs again with no reset. Four arms: the residency off, the pass's room its own, at 4,096 rows, which a call fills to the last, and at
-# 8,192, whose first call joins a layer in two chunks (a chunk is 4,096); `mid-p0-s1`, the room lent by the card's experts, their pick after the call and a give-back that fails; and the
+# 8,192, whose first call joins a layer in two chunks (a chunk is 4,096); `mid-p0-s1`, the room lent by the card's experts, their pick under the call's last pass and behind it, a failed call's experts back where they were, and a give-back that fails; and the
 # same at 2,048 rows, so each call runs two passes, the late layers without a row in the first. Two more, `--bulk-grow`, are the pass as a server runs it, its lever unset and
 # then 4,096 rows, under a K/V floor of 1,024: a second slot whose first pages take the experts' slots inside its call, a call on the slots left, two passes where
 # fewer are (a named lever's), the default groups where too few are, and a reset that gives them all back. A last one, `--bulk-yield`, at a host room short of
 # the plan's growth: the host experts that yield to the pass's host half, and a call past what the plan counts, in the default groups by name. Fixture tier: the arm's third word caps the
-# card's experts, so some stay on the host for the lane to copy. A lent room takes whole 2 MiB pages of the upper halves of the stacks: 1,051
-# at 4,096 rows, 763 at 2,048 [derived from the fixture's header]. 1,440 experts are 160 a layer; the last two arms take slots one a layer at
-# a time and find the 4,096 rows gone at 147 a layer and the 2,048 at 102, so 1,332 is the least cap of the third arm.
+# card's experts, so some stay on the host for the lane to copy. A lent room takes whole 2 MiB pages of the upper halves of the stacks: 1,058
+# at 4,096 rows, 770 at 2,048 [derived from the fixture's header]. 1,440 experts are 160 a layer; the last two arms take slots one a layer at
+# a time and find the 4,096 rows gone at 147 a layer and the 2,048 at 102, so about 1,340 is the least cap of the third arm.
 # The arm without a machine keeps 400: its own room, 2.9 GB at 8,192 rows [derived], comes out of the same card budget. Any card, gate lock.
 [group('v41-load')]
 gate-gpu-ds41-bulk:
@@ -3889,15 +3898,22 @@ gate-gpu-ds41-bulk:
 
 # The bulk clause of gate-gpu-ds41-bulk (its header; the same cases, the same band) over routed experts of mixed I-quants: the
 # fixture variant istamix (tools/fixture-variants.tsv), whose layers differ in type, each of IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS and IQ2_S
-# on a gate and up and on a down, one layer of three types. Two arms: the residency off at 4,096 rows, and the room lent by the card's
+# on a gate and up and on a down, one layer of three types, and the Engram projection Q5_K. Two arms: the residency off at 4,096 rows, and the room lent by the card's
 # experts (`mid-p0-s1`) at 2,048, so a call runs two passes. The caps [derived from the variant's types]: eight of its nine layers take
 # card experts, 1,536 under the budget its header records (half a layer's). A room lent at 2,048 rows, the tap's rows in it, is
 # 1.77 GB, the 2 MiB pages of the upper halves of 1,261 experts' stacks: the second arm holds 1,360. At 4,096 rows it is 2.53 GB, which the
 # first arm takes beside 320 experts (0.90 GB) out of the 4.32 GB the budget has for them. A lent room of 4,096 would want 1,802.
-# Fixture-only and of this variant alone: another fixture is refused by name. Any card, gate lock.
+# The variant istaq1 is the same gate over Q1_0 and Q2_K stacks, on the same eight layers. The arms give each 40 and 185 experts, and
+# layer 5 (Q2_K on all three stacks) needs some: no other layer's block starts where the gate's group fault wants it. Its experts are
+# smaller (a mean of 2.70 MB against 2.81), so the second arm's room takes the upper halves of about 1,320 experts' stacks and the arm
+# holds 1,480, 3.99 GB of the 4.14 GB the budget has for them [derived: the planner over a header of the row's types].
+# On the variant istadense (ISTA's dense types: q_a and the latent projection Q8_0, q_b, wo_a and wo_b Q5_K, the compressor and the indexer BF16) one arm, the
+# residency off at 4,096 rows beside gate-gpu-ds41-bulk's own cap: its attention case holds the batch-wide projections of those types, at one layer of each
+# kind, to the default launches', and is red where a layer's types send it to the default launches (`two paths FAIL`).
+# Fixture-only and of these three variants: another fixture is refused by name. Any card, gate lock.
 [group('v41-load')]
 gate-gpu-ds41-bulk-mixed:
-    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ds41-bulk-mixed && if [ "${BLOOMERY_FIXTURE_VARIANT:-}" != istamix ]; then echo "gate-gpu-ds41-bulk-mixed: it runs on the fixture variant istamix, got \"${BLOOMERY_FIXTURE_VARIANT:-}\": set BLOOMERY_FIXTURE_VARIANT=istamix (exit 66)" >&2; exit 66; fi && export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin gate_deepseek41_prefill && __s=$(. tools/ref/ref-paths.sh && dspark_model) && export BLOOMERY_DSPARK_MODEL="$__s" && for a in off:4096:320 mid-p0-s1:2048:1360; do IFS=: read -r res rows n <<< "$a"; BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} env BLOOMERY_CARD_EXPERTS_CAP=$n BLOOMERY_RESIDENCY=$res BLOOMERY_PREFILL_BULK=$rows bash tools/gpu-gate.sh gate_deepseek41_prefill --bulk || exit $?; done'
+    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ds41-bulk-mixed && case "${BLOOMERY_FIXTURE_VARIANT:-}" in istamix) arms="off:4096:320 mid-p0-s1:2048:1360" ;; istaq1) arms="off:4096:320 mid-p0-s1:2048:1480" ;; istadense) arms=off:4096:400 ;; *) echo "gate-gpu-ds41-bulk-mixed: it runs on the fixture variants istamix, istaq1 and istadense, got \"${BLOOMERY_FIXTURE_VARIANT:-}\": set BLOOMERY_FIXTURE_VARIANT to one of them (exit 66)" >&2; exit 66 ;; esac && export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin gate_deepseek41_prefill && __s=$(. tools/ref/ref-paths.sh && dspark_model) && export BLOOMERY_DSPARK_MODEL="$__s" && for a in $arms; do IFS=: read -r res rows n <<< "$a"; BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} env BLOOMERY_CARD_EXPERTS_CAP=$n BLOOMERY_RESIDENCY=$res BLOOMERY_PREFILL_BULK=$rows bash tools/gpu-gate.sh gate_deepseek41_prefill --bulk || exit $?; done'
 
 # V4.1 텍스트 쪽 이미지 주입(`body::prefill_media`, `Session::prompt_media`)을 게이트 배치에서: 공식 비전 오라클 세트
 # (deepseek41v, `grad-448`)의 aligner 행과 mmproj 구분자 행으로 스팬을 만들어 세 배치(프롬프트 한가운데, T_MAX 경계를
@@ -3958,9 +3974,8 @@ gate-gpu-ds41-chat:
 # A6000 plan (a), the 3090 the expert tier and the draft): generate_ds41 --place bp under the draft, then
 # gate_ds41_serve --place bp holds the server's greedy ids to it (where they part, at a near tie by the logits
 # band's rule: the reference's `--top2 16` rows against the server's steps rows)
-# (both under BLOOMERY_RESIDENCY=off: the fixed placement, whose card and host rounding do not move with a flip's timing; the plain
-# arms, which the draft server's ids are held to, run at BLOOMERY_ROUTE_RESIDENT_BONUS=0, the 0 an unset bonus resolves to beside a
-# draft) and
+# (both under BLOOMERY_RESIDENCY=off: the fixed placement, whose card and host rounding do not move with a flip's timing; every
+# arm runs at BLOOMERY_ROUTE_RESIDENT_BONUS=0, the file's own routing) and
 # checks /props (the A6000, the tier card with the plan's tier bytes and the draft's class, the host) and the draft counts
 # in timings. The main arm (plain, and the context-ladder and props clauses) runs on the one card the box has; the
 # mmproj arm is the real tier's (the projector file), and the draft and `--place bp` arms need two cards in view
@@ -3974,7 +3989,7 @@ gate-gpu-ds41-chat:
 [group('solo')]
 [group('v41-load')]
 weekly-gpu-ds41-serve:
-    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin generate_ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,vision,gemma-embedding2,hf --release --bin bloomery-serve-ds41 --bin gate_ds41_serve && D=target/serve-gate && rm -rf $D && mkdir -p $D && T=$(grep -P "^0\t" tools/ref/prompts.tsv | cut -f2) && I=$(. tools/ref/ref-paths.sh && echo $REF_TOKENS) && test -n "$T" && test -n "$I" && G=any && if [ "${BLOOMERY_BOX_CARD:-}" = both ]; then G=both; fi && BLOOMERY_ROUTE_RESIDENT_BONUS=0 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh generate_ds41 --place gate --tokens "$I" -n 16 --ctx 10240 --serve-feed > $D/gen.log && BLOOMERY_ROUTE_RESIDENT_BONUS=0 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh gate_ds41_serve --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D && if [ "${BLOOMERY_TIER:-real}" = fixture ]; then echo "deferred(real tier) weekly-gpu-ds41-serve mmproj, draft and bp arms: the projector, the DSpark draft file and the two-card census belong to the real tier"; else BLOOMERY_ROUTE_RESIDENT_BONUS=0 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh gate_ds41_serve --mmproj --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D && if [ "${BLOOMERY_BOX_CARD:-}" = both ]; then __s=$(. tools/ref/ref-paths.sh && dspark_model) && export BLOOMERY_DSPARK_MODEL="$__s" && BLOOMERY_DRAFT=dspark BLOOMERY_DSPARK_CARD=A6000 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh gate_ds41_serve --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D/draft --plain $D && mkdir -p $D/bp && BLOOMERY_RESIDENCY=off BLOOMERY_DRAFT=dspark BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh generate_ds41 --place bp --tokens "$I" -n 16 --top2 16 > $D/bp/gen.log && BLOOMERY_RESIDENCY=off BLOOMERY_DRAFT=dspark BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh gate_ds41_serve --place bp --gen $D/bp/gen.log --prompt "$T" --ids "$I" --dir $D/bp; else echo "deferred(two cards) weekly-gpu-ds41-serve draft and bp arms: the box card pick is not both (BLOOMERY_CARD=both with two cards in view runs them; one card in view cannot)"; fi; fi'
+    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin generate_ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,vision,gemma-embedding2,hf --release --bin bloomery-serve-ds41 --bin gate_ds41_serve && D=target/serve-gate && rm -rf $D && mkdir -p $D && T=$(grep -P "^0\t" tools/ref/prompts.tsv | cut -f2) && I=$(. tools/ref/ref-paths.sh && echo $REF_TOKENS) && test -n "$T" && test -n "$I" && G=any && if [ "${BLOOMERY_BOX_CARD:-}" = both ]; then G=both; fi && BLOOMERY_ROUTE_RESIDENT_BONUS=0 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh generate_ds41 --place gate --tokens "$I" -n 16 --ctx 10240 --serve-feed > $D/gen.log && BLOOMERY_ROUTE_RESIDENT_BONUS=0 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh gate_ds41_serve --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D && if [ "${BLOOMERY_TIER:-real}" = fixture ]; then echo "deferred(real tier) weekly-gpu-ds41-serve mmproj, draft and bp arms: the projector, the DSpark draft file and the two-card census belong to the real tier"; else BLOOMERY_ROUTE_RESIDENT_BONUS=0 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh gate_ds41_serve --mmproj --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D && if [ "${BLOOMERY_BOX_CARD:-}" = both ]; then __s=$(. tools/ref/ref-paths.sh && dspark_model) && export BLOOMERY_DSPARK_MODEL="$__s" && BLOOMERY_ROUTE_RESIDENT_BONUS=0 BLOOMERY_DRAFT=dspark BLOOMERY_DSPARK_CARD=A6000 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh gate_ds41_serve --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D/draft --plain $D && mkdir -p $D/bp && BLOOMERY_RESIDENCY=off BLOOMERY_ROUTE_RESIDENT_BONUS=0 BLOOMERY_DRAFT=dspark BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh generate_ds41 --place bp --tokens "$I" -n 16 --top2 16 > $D/bp/gen.log && BLOOMERY_RESIDENCY=off BLOOMERY_ROUTE_RESIDENT_BONUS=0 BLOOMERY_DRAFT=dspark BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh gate_ds41_serve --place bp --gen $D/bp/gen.log --prompt "$T" --ids "$I" --dir $D/bp; else echo "deferred(two cards) weekly-gpu-ds41-serve draft and bp arms: the box card pick is not both (BLOOMERY_CARD=both with two cards in view runs them; one card in view cannot)"; fi; fi'
 
 # nvtier R2의 게이트: 페이지드 계획(방 27 GiB — 분할 다이얼이 아레나를 준다)의 NVMe 전문가 티어 램 아레나를
 # 상주 전 계획과 같은 파일에서 적재해, 설계 §7의 조항들을 본다 — 비트 동일성(512 프롬프트 + 96 탐욕 스텝),
@@ -4965,7 +4980,7 @@ gate-qwen4exp-meta:
 # and every request under an HTTP timeout, so the driver ends when the server does.
 # The server starts at BLOOMERY_ROUTE_RESIDENT_BONUS=0: the trace is the reference of the router's own picks (the
 # set D2 trains on), bloomery-serve-ds41 acts on the lever, and under plan (a), which leaves host experts, an
-# unset bonus is 0.3 (0.1 beside a tier card) where the load keeps a hot subset on the card and no draft runs, which moves the picks the
+# unset bonus is 0.3 (0.1 beside a tier card) where the load keeps a hot subset on the card, which moves the picks the
 # trace records (docs/research/route-dials.md says the same of a census). A reference trace, not a gate: its
 # defaults twins row is a dated none.
 route-trace-chat OUT PROMPTS='tools/ref/data/d2-prompts-ko.tsv,tools/ref/data/d2-prompts-en-code.tsv':
@@ -5165,7 +5180,7 @@ gate-gpu-glimmer-host:
 # --- end glimmer-host ---
 
 # --- glimmer-dflash (round g5) ---------------------------------------------------------------------------------------------------------
-# Muse Glimmer's verify of 8 rows behind the session (gate_glimmer_dflash's doc): on the NVFP4 fixture cut, a replay draft that
+# Muse Glimmer's verify of 16 rows behind the session (gate_glimmer_dflash's doc): on the NVFP4 fixture cut, a replay draft that
 # proposes the plain run's own ids (one wrong every third pass) decodes the plain run's ids. Meta's DFlash2 draft beside the Q4_K
 # target is the real tier's: `gate_glimmer_dflash --target <gguf> --draft <dflash gguf> --prompt-ids <file>`.
 gate-gpu-glimmer-dflash:
@@ -5218,7 +5233,7 @@ gate-gpu-glimmer-slots:
 # machine), printed. The fixture clause (`hw_inkling2_fixture`) reads the family's planted fixture — the profile names it
 # (BLOOMERY_MODEL=inkling2), the fixture tier resolving the same file — and is red until the landing plants it
 # (`fixture generate ... /models/fixtures/inkling2`). The lib half runs the synthetic refusals (the master dialect's too,
-# which no file on the box carries); the test half is the files under /models and, with them (`--include-ignored`), the two
+# whose published headers `cargo test -p bloomery-model --test inkling2_gsq` reads with no file); the test half is the files under /models and, with them (`--include-ignored`), the two
 # clauses on the Small's header checked in beside the test (`inkling2_small_*`: it reads as the file does, and it stops at the
 # coverage list), which need no file. Headers only, seconds.
 gate-inkling2-meta:
@@ -5244,7 +5259,8 @@ gate-inkling2-moe:
 
 # Inkling 2's whole decode step on one card (gate_inkling2_e2e's doc): the card body's visits of the looped trunk, the message bank at the
 # pass edges and the head's mix, one prompt id a step, against the node dumps of whichever tier this run holds (BLOOMERY_TIER=fixture: the
-# fixture file and its fx_ref_inkling2_* sets; the real tier: the Mini's file and ref_inkling2_*), the teacher-forced argmax against the
+# fixture file and its fx_ref_inkling2_* sets, and the same model as `just fixture-inkling2-llama-cpp` wrote it, to the same bits; the real
+# tier: the Mini's file and ref_inkling2_*), the teacher-forced argmax against the
 # greedy tables, the captured step's node count against the walk's and the graph against the eager chain.
 gate-inkling2-e2e:
     BLOOMERY_MODEL=inkling2 ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_inkling2_e2e && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_e2e'
@@ -6105,6 +6121,13 @@ gate-gpu-mistral5-stream:
 # (ref_mistral5_real) and, beside six-bit words, over the eight-bit ones. Real tier only; one 32 GB card (the 5090).
 gate-gpu-mistral5-real:
     ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-real && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_real --bin generate_mistral5 && draft=$(bash tools/ref/mistral5/draft-file.sh /models/NemoChonk-Nano-95B-A7B-Preview) && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_real /models/NemoChonk-Nano-95B-A7B-Preview "$draft"'
+
+# A published quantized Mistral 5 Nano file (BLOOMERY_NEMOCHONK_GGUF, its mtp- file beside it) placed on one card and the
+# host: gate_mistral5_real's `gguf` arm, the bulk prompt over the file's i-quants against the same load's small passes, the
+# drafts off it, the steps after it and the slots its loan gives back. Refused by name (exit 67) with the variable unset.
+# Real tier only; one 32 GB card (the 5090).
+gate-gpu-mistral5-gguf:
+    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-mistral5-gguf && bash tools/ref/needs-env.sh gate-gpu-mistral5-gguf BLOOMERY_NEMOCHONK_GGUF && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features mistral5,hf --release --bin gate_mistral5_real && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mistral5_real "$BLOOMERY_NEMOCHONK_GGUF" gguf'
 # --- end mistral5-body ---
 
 # --- mistral5-vision (round chonk-vision) ---

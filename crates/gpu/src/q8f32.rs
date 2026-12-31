@@ -1196,6 +1196,10 @@ pub unsafe fn q8_0_lane_partials_mcol<const M: usize>(
 /// (`docs/perf-tried.md`).
 const ASK: usize = 2048;
 
+/// The code bytes of a row `q8_0_gemv_pair` asks for: a pair is matrices of few rows, whose rows
+/// asked for at once fit L2, so a row of up to this many values is asked for whole.
+const PAIR_ASK: usize = 8192;
+
 /// The bytes a Q8_0 row's walk reads in each plane, `[(byte0, bytes); 2]` for
 /// the codes `qs` and then the scales `d`: row `row` of `k` values holds `k`
 /// code bytes from byte `row * k` of `qs` and `k / 32` scales (two bytes each)
@@ -2298,9 +2302,9 @@ fn q8_pair_bf16(word: u32, h: u32, scale_bf: u32) -> u32 {
 /// tensor core's: `[ra·c(2t), ra·c(2t + 1), rb·c(2t), rb·c(2t + 1)]` of its columns' eight.
 /// `LOOK` steps' loads are issued before the first of their products, so the warp waits for
 /// memory once `LOOK` steps; the products' order, and so the sums' bits, do not depend on it.
-/// The lane waits for the grids its own depends on between the first steps' weights and their
+/// With `WAIT` the lane waits for the grids its own depends on between the first steps' weights and their
 /// activations ([`crate::cores::wait_for_last`]): a launch that starts while the one before it still
-/// runs has its weights on the way when the activations are there.
+/// runs has its weights on the way when the activations are there. An entry that never starts so takes it without.
 ///
 /// # Safety
 /// Every lane of the warp calls it with its own `(ra, rb)`, `(c0, c1)` and `t`: `ra`, `rb` rows
@@ -2312,7 +2316,7 @@ fn q8_pair_bf16(word: u32, h: u32, scale_bf: u32) -> u32 {
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-pub(crate) unsafe fn w8a16_walk<const TWO: bool, const LOOK: usize>(
+pub(crate) unsafe fn w8a16_walk<const TWO: bool, const LOOK: usize, const WAIT: bool>(
     (qv, d, xv): (&[U32x4], &[u16], &[U32x4]),
     (ra, rb): (usize, usize),
     (c0, c1): (usize, usize),
@@ -2347,7 +2351,7 @@ pub(crate) unsafe fn w8a16_walk<const TWO: bool, const LOOK: usize>(
                 }
             }
         }
-        if s == s0 {
+        if WAIT && s == s0 {
             // The loads above are of weights, which no launch writes.
             crate::cores::wait_for_last();
         }
@@ -3159,6 +3163,70 @@ mod q8f32_kernels {
         }
     }
 
+    /// Two Q8_0 projections of few rows (a grouped-query layer's K and V) over one f32 activation
+    /// vector `x` in one launch, two rows per 64-thread block: bit for bit two `q8_0_gemv` calls.
+    /// The rows are too few to hold the memory busy, so a warp's walk waits on its own loads: its
+    /// row is asked of L2 first ([`q8_0_row_spans`]), up to [`PAIR_ASK`] code bytes and its scales.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: two projections' planes, row counts and outputs (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(64)]
+    #[launch_contract(
+        domain = 1,
+        block = (64, 1, 1),
+        requires = (
+            4 * qs0.len() >= n0 * k,
+            32 * d0.len() >= n0 * k,
+            4 * qs1.len() >= n1 * k,
+            32 * d1.len() >= n1 * k,
+            x.len() >= k,
+            y0.len() >= n0,
+            y1.len() >= n1
+        )
+    )]
+    pub fn q8_0_gemv_pair(
+        qs0: &[u32],
+        d0: &[u16],
+        n0: u32,
+        qs1: &[u32],
+        d1: &[u16],
+        n1: u32,
+        x: &[f32],
+        k: u32,
+        mut y0: DisjointSlice<f32>,
+        mut y1: DisjointSlice<f32>,
+    ) {
+        let at = thread::index_1d().get() / 32;
+        let (n0, n1) = (n0 as usize, n1 as usize);
+        let first = at < n0;
+        let row = if first { at } else { at - n0 };
+        if !first && row >= n1 {
+            return;
+        }
+        let (qs, d) = if first { (qs0, d0) } else { (qs1, d1) };
+        let lane = warp::lane_id() as usize;
+        let [(q0, qn), (s0, sn)] = q8_0_row_spans(row, k as usize);
+        l2_prefetch(qs, q0, qn.min(PAIR_ASK), lane);
+        l2_prefetch(d, s0, sn, lane);
+        // SAFETY: row is below the picked matrix's row count (n0 where `first`, else n1), which
+        // bounds its planes by the launch contract, and x.len() >= k is the one column read.
+        let f = unsafe { q8_0_lane_partial_1col(qs, d, x, k, row, 0, lane) };
+        let s = warp::reduce_sum_f32(f);
+        if lane == 0 {
+            // SAFETY: row < n0 <= y0.len() where `first`, else row < n1 <= y1.len(), by the launch
+            // contract; lane 0 of the row's warp is the slot's sole writer.
+            unsafe {
+                if first {
+                    *y0.get_unchecked_mut(row) = s;
+                } else {
+                    *y1.get_unchecked_mut(row) = s;
+                }
+            }
+        }
+    }
+
     /// `y[r] = res[r] + (W · x)[r]` for a Q8_0 weight at one column, two rows
     /// per 64-thread block: bit for bit `q8_0_gemv` followed by `elem::add`.
     #[kernel]
@@ -3258,9 +3326,9 @@ mod q8f32_kernels {
         let (acc0, acc1) = unsafe {
             let (planes, at) = ((qv, d, xv), (n_blk, t));
             if tiles > 1 {
-                w8a16_walk::<true, 2>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
+                w8a16_walk::<true, 2, true>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
             } else {
-                w8a16_walk::<false, 2>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
+                w8a16_walk::<false, 2, true>(planes, (ra, rb), (c0, c1), at, (w, at.0 / 4, 8))
             }
         };
         // SAFETY: PART holds W8_PART = 2048 floats; warp w, tile nt, lane and value index a
@@ -4955,6 +5023,47 @@ impl Q8F32Kernels {
             y0,
             y1,
             y2,
+        )?;
+        Ok(())
+    }
+
+    /// Enqueue two Q8_0 one-column gemvs sharing `x` in one launch (`q8_0_gemv_pair`): bit for bit
+    /// two `enqueue_q8_0_gemv(..., 1, ...)` calls, for projections of few rows. Weights of two
+    /// widths are refused by name. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_q8_0_gemv_pair(
+        &self,
+        stream: &CudaStream,
+        w: [(&DeviceTensor<u32>, &DeviceTensor<u16>); 2],
+        x: &DeviceBuffer<f32>,
+        ys: [&mut DeviceBuffer<f32>; 2],
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_q8_0_gemv_pair";
+        let [y0, y1] = ys;
+        let (n0, k0) = q8_0_launch_dims(what, w[0].0, w[0].1, x.len(), 1, y0.len())?;
+        let (n1, k1) = q8_0_launch_dims(what, w[1].0, w[1].1, x.len(), 1, y1.len())?;
+        if k0 != k1 {
+            return Err(GpuError::shape(
+                what,
+                format!("pair widths differ: {k0}, {k1}"),
+            ));
+        }
+        let grid = launch_u32(what, "grid", (n0 as usize + n1 as usize).div_ceil(2))?;
+        let prep = self
+            .module
+            .prepare_q8_0_gemv_pair(LaunchConfig1D::new(grid, 64, 0))?;
+        self.module.q8_0_gemv_pair(
+            stream,
+            &prep,
+            w[0].0.buf(),
+            w[0].1.buf(),
+            n0,
+            w[1].0.buf(),
+            w[1].1.buf(),
+            n1,
+            x,
+            k0,
+            y0,
+            y1,
         )?;
         Ok(())
     }
@@ -7217,5 +7326,58 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    /// `q8_0_gemv_pair` is `q8_0_gemv` over each of its two matrices bit for bit, on odd row counts (a
+    /// block of a row from each, a last block of one row), a second matrix of other rows than the
+    /// first and widths past the bytes a row asks L2 for. The outputs start as a sentinel, so a row
+    /// the pair skips shows. Mutant: the second matrix's row not taken from its own start.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
+    fn hw_q8_0_gemv_pair_is_two_gemvs_bit_for_bit() {
+        use crate::Gpu;
+        use crate::span_test::Lcg;
+        let gpu = Gpu::new().expect("card");
+        let (stream, q) = (gpu.stream(), gpu.q8f32());
+        let mut rng = Lcg(0x5eed_0003);
+        for (k, rows) in [
+            (32usize, [1usize, 1usize]),
+            (288, [21, 8]),
+            (6656, [256, 256]),
+            (super::PAIR_ASK + 1024, [13, 64]),
+        ] {
+            let x: Vec<f32> = (0..k).map(|_| rng.half_to_one_and_a_half() - 1.0).collect();
+            let x = DeviceBuffer::from_host(stream, &x).expect("x");
+            let w = rows.map(|n| {
+                let qs: Vec<u32> = (0..n * k / 4).map(|_| rng.next_u32()).collect();
+                let d: Vec<u16> = (0..n * k / 32).map(|_| rng.f16_scale_bits()).collect();
+                (
+                    crate::DeviceTensor::upload(stream, &qs, n, k / 4).expect("qs"),
+                    crate::DeviceTensor::upload(stream, &d, n, k / 32).expect("d"),
+                )
+            });
+            let sentinel = |n: usize| DeviceBuffer::from_host(stream, &vec![7.5f32; n]).expect("y");
+            let (mut y0, mut y1) = (sentinel(rows[0]), sentinel(rows[1]));
+            q.enqueue_q8_0_gemv_pair(
+                stream,
+                [(&w[0].0, &w[0].1), (&w[1].0, &w[1].1)],
+                &x,
+                [&mut y0, &mut y1],
+            )
+            .expect("the pair");
+            for (i, (got, (qs, d))) in [y0, y1].iter().zip(&w).enumerate() {
+                let mut y = sentinel(rows[i]);
+                q.enqueue_q8_0_gemv(stream, qs, d, &x, 1, &mut y)
+                    .expect("one");
+                stream.synchronize().expect("sync");
+                let bits = |b: &DeviceBuffer<f32>| -> Vec<u32> {
+                    let v = b.to_host_vec(stream).expect("outputs");
+                    v.into_iter().map(f32::to_bits).collect()
+                };
+                let (got, want) = (bits(got), bits(&y));
+                assert!(want.iter().all(|&b| b != 7.5f32.to_bits()));
+                assert_eq!(got, want, "k={k} rows={rows:?}: matrix {i}");
+            }
+        }
     }
 }

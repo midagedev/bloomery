@@ -5,9 +5,12 @@
 //! `WideResidualConnection.write`, and the fused Triton kernel `_fused_wide_read_rms_norm_kernel` the served model runs) and
 //! `nvidia/model.py:780-831` (the embedding row is repeated into every stream, the last read is the model's `readout`).
 //!
-//! - read: `mix = sum_s sigmoid(read_logit_s) * x_s`, then `rms_norm(mix) * weight` (no `1 + w`), per row.
-//! - write: `x_s <- update * 2 sigmoid(write_logit_s) + x_s * (1 - max_forget * sigmoid(-retention_logit_s))`.
+//! - read: `mix = sum_s read_s * x_s`, then `rms_norm(mix) * weight` (no `1 + w`), per row.
+//! - write: `x_s <- update * write_s + x_s * keep_s`.
 //!   A producing sublayer writes with its own connection; a consuming sublayer reads with its own.
+//!
+//! The factors are what a header holds. The checkpoint trains their logits, which [`read_factor`], [`write_factor`] and
+//! [`keep_factor`] turn into them where the checkpoint is read.
 //!
 //! [`Precision::F32`] rounds nowhere: the exact arithmetic of the reference's torch branch (not the oracle's `--streams fp32` taps,
 //! whose read still rounds its mix and its output to bf16). [`Precision::Bf16Served`] adds the
@@ -106,6 +109,25 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// A stream's part of a read from the checkpoint's `*.reader.read_logit`: `sigmoid(l)`.
+#[must_use]
+pub fn read_factor(read_logit: f32) -> f32 {
+    sigmoid(read_logit)
+}
+
+/// An update's part written into a stream, from `*.writer.write_logit`: `2 sigmoid(l)`.
+#[must_use]
+pub fn write_factor(write_logit: f32) -> f32 {
+    sigmoid(write_logit) * 2.0
+}
+
+/// What a stream keeps of itself under a write, from `*.writer.discount.retention_logit` and
+/// `wide_residual.retention.max_forget`: `1 - max_forget * sigmoid(-l)`, one fused multiply-add as in the kernel.
+#[must_use]
+pub fn keep_factor(retention_logit: f32, max_forget: f32) -> f32 {
+    sigmoid(-retention_logit).mul_add(-max_forget, 1.0)
+}
+
 /// `x * rsqrt(mean(x^2) + eps) * weight`, the reference's norm in the kernel's order. The sum of squares is taken in f64
 /// (`qdot::sum_sq_f64`, the owner `ops::rms_norm` uses), the mean narrowed to f32. Lengths are the caller's to check.
 pub(super) fn rms_norm_row(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
@@ -114,18 +136,17 @@ pub(super) fn rms_norm_row(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
     x.iter().zip(weight).map(|(&v, &w)| v * scale * w).collect()
 }
 
-/// One sublayer's reader: `read_logit[streams]`, the checkpoint's `*.reader.read_logit` (the loader widens bf16 to f32).
+/// One sublayer's reader: `read[streams]`, a factor a stream ([`read_factor`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Reader<'a> {
-    pub read_logit: &'a [f32],
+    pub read: &'a [f32],
 }
 
-/// One sublayer's writer: `write_logit[streams]` and `retention_logit[streams]` (`*.writer.write_logit`,
-/// `*.writer.discount.retention_logit`).
+/// One sublayer's writer: `write[streams]` ([`write_factor`]) and `keep[streams]` ([`keep_factor`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Writer<'a> {
-    pub write_logit: &'a [f32],
-    pub retention_logit: &'a [f32],
+    pub write: &'a [f32],
+    pub keep: &'a [f32],
 }
 
 /// The residual's shape and arithmetic. A token's streams are `streams * dim` values, stream-major (`[stream][dim]`).
@@ -137,8 +158,6 @@ pub struct WideSpec {
     pub streams: usize,
     /// `norm_eps` (1e-5).
     pub norm_eps: f32,
-    /// `wide_residual.retention.max_forget` (0.1); the `retention.init` of `params.json` is only the initial value.
-    pub max_forget: f32,
     /// Where the arithmetic rounds.
     pub precision: Precision,
 }
@@ -166,14 +185,14 @@ impl WideSpec {
         Ok(embedding_row.repeat(self.streams))
     }
 
-    /// `sum_s sigmoid(read_logit_s) * x_s` over one token's `streams`, before the norm.
+    /// `sum_s read_s * x_s` over one token's `streams`, before the norm.
     pub fn read_mix(&self, streams: &[f32], reader: Reader<'_>) -> Result<Vec<f32>, RefError> {
         self.check()?;
         expect_len("streams", streams, self.row_len())?;
-        expect_len("read_logit", reader.read_logit, self.streams)?;
+        expect_len("read factors", reader.read, self.streams)?;
         let mut mix = vec![0.0f32; self.dim];
-        for (stream, &logit) in streams.chunks_exact(self.dim).zip(reader.read_logit) {
-            let factor = self.precision.round(sigmoid(logit));
+        for (stream, &read) in streams.chunks_exact(self.dim).zip(reader.read) {
+            let factor = self.precision.round(read);
             for (m, &x) in mix.iter_mut().zip(stream) {
                 *m = factor.mul_add(x, *m);
             }
@@ -200,26 +219,20 @@ impl WideSpec {
         Ok(out)
     }
 
-    /// The model's last read: the streams mixed by `wide_residual_readout.read_logit` and normed by the final `norm.weight`
+    /// The model's last read: the streams mixed by `wide_residual_readout`'s factors and normed by the final `norm.weight`
     /// (`model.py:831`); the hidden row that feeds `output.weight`.
     pub fn readout(
         &self,
         streams: &[f32],
-        readout_logit: &[f32],
+        readout: &[f32],
         final_norm: &[f32],
     ) -> Result<Vec<f32>, RefError> {
-        self.read_normed(
-            streams,
-            Reader {
-                read_logit: readout_logit,
-            },
-            final_norm,
-        )
+        self.read_normed(streams, Reader { read: readout }, final_norm)
     }
 
     /// A sublayer's write into one token's `streams`, in place: `update` (plus `extra_update` where a block adds a second
-    /// output, the MoE's shared expert) is scaled by `2 sigmoid(write_logit_s)` into stream `s`, whose old value is kept by
-    /// `1 - max_forget * sigmoid(-retention_logit_s)`. The product and the sum are one fused multiply-add, as in the kernel.
+    /// output, the MoE's shared expert) is scaled by `write_s` into stream `s`, whose old value is kept by
+    /// `keep_s`. The product and the sum are one fused multiply-add, as in the kernel.
     pub fn write(
         &self,
         streams: &mut [f32],
@@ -229,8 +242,8 @@ impl WideSpec {
     ) -> Result<(), RefError> {
         self.check()?;
         expect_len("streams", streams, self.row_len())?;
-        expect_len("write_logit", writer.write_logit, self.streams)?;
-        expect_len("retention_logit", writer.retention_logit, self.streams)?;
+        expect_len("write factors", writer.write, self.streams)?;
+        expect_len("keep factors", writer.keep, self.streams)?;
         expect_len("update", update, self.dim)?;
         if let Some(extra) = extra_update {
             expect_len("extra update", extra, self.dim)?;
@@ -246,14 +259,10 @@ impl WideSpec {
                 }
             })
             .collect();
-        let connections = writer.write_logit.iter().zip(writer.retention_logit);
-        for (stream, (&write_logit, &retention_logit)) in
-            streams.chunks_exact_mut(self.dim).zip(connections)
-        {
-            let write = sigmoid(write_logit) * 2.0;
-            let retention = sigmoid(-retention_logit).mul_add(-self.max_forget, 1.0);
+        let connections = writer.write.iter().zip(writer.keep);
+        for (stream, (&write, &keep)) in streams.chunks_exact_mut(self.dim).zip(connections) {
             for (x, &u) in stream.iter_mut().zip(&total) {
-                *x = self.precision.round(u.mul_add(write, *x * retention));
+                *x = self.precision.round(u.mul_add(write, *x * keep));
             }
         }
         Ok(())
@@ -265,7 +274,11 @@ pub(super) mod fixture {
     //! The checked-in oracle fixture (`crates/model/tests/mistral5_moe_fixture.{bin,json}`, written by
     //! `tools/ref/mistral5/moe_ref.py`): f32 little-endian arrays back to back and their index.
 
+    use std::collections::HashMap;
+
     use serde_json::Value;
+
+    use super::{keep_factor, read_factor, write_factor};
 
     const BIN: &[u8] = include_bytes!("../../../tests/mistral5_moe_fixture.bin");
     const JSON: &str = include_str!("../../../tests/mistral5_moe_fixture.json");
@@ -273,6 +286,8 @@ pub(super) mod fixture {
     pub(in crate::arch::mistral5) struct Fixture {
         doc: Value,
         floats: Vec<f32>,
+        /// The factors of the checkpoint's logits, by the logits' array name.
+        factors: HashMap<String, Vec<f32>>,
     }
 
     impl Fixture {
@@ -280,10 +295,36 @@ pub(super) mod fixture {
             let (words, rest) = BIN.as_chunks::<4>();
             assert!(rest.is_empty(), "the fixture holds whole f32 words");
             let floats = words.iter().map(|w| f32::from_le_bytes(*w)).collect();
-            Fixture {
+            let mut f = Fixture {
                 doc: serde_json::from_str(JSON).expect("the fixture index is JSON"),
                 floats,
+                factors: HashMap::new(),
+            };
+            let max_forget = f.spec_f32("max_forget");
+            let names: Vec<String> = f.doc["arrays"]
+                .as_object()
+                .expect("the fixture's arrays")
+                .keys()
+                .cloned()
+                .collect();
+            for name in names {
+                let factor: &dyn Fn(f32) -> f32 = match name.rsplit('.').next() {
+                    Some("read_logit") => &read_factor,
+                    Some("write_logit") => &write_factor,
+                    Some("retention_logit") => &|l| keep_factor(l, max_forget),
+                    _ => continue,
+                };
+                let made = f.get(&name).iter().map(|&l| factor(l)).collect();
+                f.factors.insert(name, made);
             }
+            f
+        }
+
+        /// The factors a header holds of the checkpoint's logits `name`.
+        pub(in crate::arch::mistral5) fn factor(&self, name: &str) -> &[f32] {
+            self.factors
+                .get(name)
+                .unwrap_or_else(|| panic!("fixture has no logits {name}"))
         }
 
         pub(in crate::arch::mistral5) fn spec_usize(&self, key: &str) -> usize {
@@ -372,7 +413,6 @@ mod tests {
             dim: f.spec_usize("dim"),
             streams: f.spec_usize("streams"),
             norm_eps: f.spec_f32("norm_eps"),
-            max_forget: f.spec_f32("max_forget"),
             precision,
         }
     }
@@ -387,11 +427,11 @@ mod tests {
         let s = spec(&f, Precision::F32);
         let (streams, update, extra) = (f.get("w.streams"), f.get("w.update"), f.get("w.extra"));
         let reader = Reader {
-            read_logit: f.get("w.read_logit"),
+            read: f.factor("w.read_logit"),
         };
         let writer = Writer {
-            write_logit: f.get("w.write_logit"),
-            retention_logit: f.get("w.retention_logit"),
+            write: f.factor("w.write_logit"),
+            keep: f.factor("w.retention_logit"),
         };
         let norm = f.get("w.norm");
         let (mut written, mut written_normed) = (Vec::new(), Vec::new());
@@ -410,7 +450,7 @@ mod tests {
             two_normed.extend(s.read_normed(&r2, reader, norm).unwrap());
             two.extend(r2);
             read_only.extend(s.read_normed(row, reader, norm).unwrap());
-            readout.extend(s.readout(row, reader.read_logit, norm).unwrap());
+            readout.extend(s.readout(row, reader.read, norm).unwrap());
         }
         let worst = [
             close("written streams", &written, f.get("w.written"), F32_BAND),
@@ -470,11 +510,11 @@ mod tests {
         let f = Fixture::load();
         let s = spec(&f, Precision::Bf16Served);
         let reader = Reader {
-            read_logit: f.get("w.read_logit"),
+            read: f.factor("w.read_logit"),
         };
         let writer = Writer {
-            write_logit: f.get("w.write_logit"),
-            retention_logit: f.get("w.retention_logit"),
+            write: f.factor("w.write_logit"),
+            keep: f.factor("w.retention_logit"),
         };
         let (norm, streams, update) = (f.get("k.norm"), f.get("k.streams"), f.get("k.update"));
         let extra = f.get("k.extra");
@@ -511,7 +551,6 @@ mod tests {
             dim: 4,
             streams: 3,
             norm_eps: 1e-5,
-            max_forget: 0.1,
             precision: Precision::F32,
         };
         let row = [1.0, -2.0, 3.0, 0.5];
@@ -528,12 +567,9 @@ mod tests {
             dim: 4,
             streams: 3,
             norm_eps: 1e-5,
-            max_forget: 0.1,
             precision: Precision::F32,
         };
-        let reader = Reader {
-            read_logit: &[0.0; 3],
-        };
+        let reader = Reader { read: &[0.0; 3] };
         assert_eq!(
             s.read_mix(&[0.0; 11], reader).unwrap_err(),
             RefError::Shape {
@@ -544,13 +580,13 @@ mod tests {
         );
         let mut streams = [0.0; 12];
         let writer = Writer {
-            write_logit: &[0.0; 3],
-            retention_logit: &[0.0; 2],
+            write: &[0.0; 3],
+            keep: &[0.0; 2],
         };
         assert_eq!(
             s.write(&mut streams, writer, &[0.0; 4], None).unwrap_err(),
             RefError::Shape {
-                what: "retention_logit",
+                what: "keep factors",
                 want: 3,
                 got: 2
             }

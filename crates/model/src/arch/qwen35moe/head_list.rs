@@ -9,18 +9,28 @@
 //! are pinned ([`ListDef::sha256`]): a list whose bytes are not the pinned
 //! ones is refused by name before it is read. On a target whose tokenizer is
 //! not the one the list's first line names (another vocabulary size or
-//! another digest) the head is the full head, and the pick says why.
-//! `full` is the full head; a path is that list, any refusal of it by name.
+//! another digest), or whose `output` is of a type no row-list launch reads
+//! ([`kernels::head_rows`]), the head is the full head, and the pick says why.
+//! `full` is the full head; `wide` the shipped list widened ([`WIDE_BELOW`]); a path is that list,
+//! any refusal of it by name, an `output` no row-list launch reads among them.
+//!
+//! The shipped list leaves out one id in ten of a technical English answer (`furnace`,
+//! `limestone`, ` gases`), and a draft ends at an id outside its list. The widened list adds every
+//! id below [`WIDE_BELOW`], where the merges of English and code are: 132,956 rows, under one id
+//! in two hundred outside. What a row costs is the same launch whatever the round around it, so
+//! unset picks by the `output`'s type ([`unset_wide`]).
 
 use std::fmt;
 
 use bloomery_levers::MtpHead;
-use gguf::Split;
+use gguf::{GgmlType, Split};
 use models::headpick::{
     HeadRowsError, HeadSet, ListDef, parse_head_rows, read_head_rows, vocab_sha256,
 };
 
 use super::place::PlaceError;
+use crate::arch::draft::HEAD;
+use crate::placement::{PlacementError, kernels};
 use gguf::digest::sha256_hex;
 
 /// The shipped list: Qwen3.8's Korean, Chinese and Japanese list at 76,000 rows.
@@ -30,6 +40,33 @@ pub const SHIPPED: ListDef = ListDef {
     text: include_str!("../../../data/mtp-head-rows-qwen38-cjk-76000.txt"),
     sha256: "e20c786dd2c1471343273c74794d93ae000f74efb844626d9fd9dc5a566a2cea",
 };
+
+/// The ids the widened list adds to [`SHIPPED`]: every one below this.
+pub const WIDE_BELOW: u32 = 100_000;
+
+/// Whether an unset head over an `output` of type `ty` is the widened list. The types a file
+/// carries whose round is 12 ms or longer (Qwen3.8-27B's IQ4_XS and Q4_K, Flash-Next's Q5_K): the
+/// added rows are 1 % of it, the ids they catch 2 to 8 % of its tokens. Over the other types the
+/// round is Qwen4-35B-A3B's, a third as long, and the shipped list stands.
+fn unset_wide(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::IQ4_XS)
+}
+
+/// `pick` with every id below [`WIDE_BELOW`] in its list; the full head as it is.
+fn widened(pick: HeadPick, why: HeadWhy) -> HeadPick {
+    match pick.rows {
+        HeadSet::Full => pick,
+        HeadSet::List { ids, digest } => HeadPick {
+            rows: HeadSet::List {
+                ids: (0..WIDE_BELOW)
+                    .chain(ids.iter().copied().filter(|&id| id >= WIDE_BELOW))
+                    .collect(),
+                digest,
+            },
+            why,
+        },
+    }
+}
 
 /// Why the shipped list is not read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -49,23 +86,34 @@ pub enum ShippedError {
 pub enum HeadWhy {
     /// Unset, and the target's tokenizer is the shipped list's.
     Shipped,
+    /// Unset, the tokenizer the shipped list's, over an `output` whose type takes the
+    /// widened list.
+    Wide,
     /// Unset, and the target's tokenizer is not the shipped list's: the
     /// full head, with the reader's sentence.
     OtherTokenizer(String),
+    /// Unset, and no row-list launch reads the target's `output`, of this type:
+    /// the full head.
+    WholeOutput(GgmlType),
     /// `BLOOMERY_MTP_HEAD_ROWS=full`.
     SetFull,
+    /// `BLOOMERY_MTP_HEAD_ROWS=wide`.
+    SetWide,
     /// `BLOOMERY_MTP_HEAD_ROWS=<path>`.
     SetList(String),
 }
 
 impl HeadWhy {
-    /// The record's `from`: `shipped`, `other-tokenizer` or `set`.
+    /// The record's `from`: `shipped`, `shipped-wide`, `other-tokenizer`, `whole-output`
+    /// or `set`.
     #[must_use]
     pub fn from_word(&self) -> &'static str {
         match self {
             HeadWhy::Shipped => "shipped",
+            HeadWhy::Wide => "shipped-wide",
             HeadWhy::OtherTokenizer(_) => "other-tokenizer",
-            HeadWhy::SetFull | HeadWhy::SetList(_) => "set",
+            HeadWhy::WholeOutput(_) => "whole-output",
+            HeadWhy::SetFull | HeadWhy::SetWide | HeadWhy::SetList(_) => "set",
         }
     }
 }
@@ -79,13 +127,25 @@ impl fmt::Display for HeadWhy {
                  tokenizer its own",
                 SHIPPED.name
             ),
+            HeadWhy::Wide => write!(
+                f,
+                "BLOOMERY_MTP_HEAD_ROWS unset: the shipped list {} and every id below \
+                 {WIDE_BELOW}, the target's tokenizer its own",
+                SHIPPED.name
+            ),
             HeadWhy::OtherTokenizer(why) => write!(
                 f,
                 "BLOOMERY_MTP_HEAD_ROWS unset: the full head, the shipped list {} \
                  is another tokenizer's ({why})",
                 SHIPPED.name
             ),
+            HeadWhy::WholeOutput(ty) => write!(
+                f,
+                "BLOOMERY_MTP_HEAD_ROWS unset: the full head, no row-list launch reads the \
+                 target's {ty} output"
+            ),
             HeadWhy::SetFull => write!(f, "BLOOMERY_MTP_HEAD_ROWS=full"),
+            HeadWhy::SetWide => write!(f, "BLOOMERY_MTP_HEAD_ROWS=wide"),
             HeadWhy::SetList(path) => write!(f, "BLOOMERY_MTP_HEAD_ROWS={path}"),
         }
     }
@@ -126,19 +186,65 @@ pub fn head_rows_of(
     target: &Split,
     vocab: u32,
 ) -> Result<HeadPick, HeadListError> {
+    let whole = target.find(HEAD).map(|(_, t)| t.ty);
+    let whole = whole.filter(|&ty| !kernels::head_rows(ty));
     match set {
         Some(MtpHead::Full) => Ok(HeadPick {
             rows: HeadSet::Full,
             why: HeadWhy::SetFull,
         }),
-        Some(MtpHead::List(path)) => Ok(HeadPick {
-            rows: read_head_rows(path, target, vocab).map_err(PlaceError::from)?,
-            why: HeadWhy::SetList(path.display().to_string()),
-        }),
-        None => {
-            let digest = vocab_sha256(target).map_err(PlaceError::from)?;
-            Ok(shipped_rows(SHIPPED.text, vocab, &digest)?)
+        Some(MtpHead::Wide) => {
+            if let Some(ty) = whole {
+                return Err(PlaceError::from(no_row_list(ty)).into());
+            }
+            let pick = tokenizer_rows(target, vocab)?;
+            match &pick.why {
+                HeadWhy::OtherTokenizer(why) => Err(HeadListError::WideTokenizer(why.clone())),
+                _ => Ok(widened(pick, HeadWhy::SetWide)),
+            }
         }
+        Some(MtpHead::List(path)) => {
+            if let Some(ty) = whole {
+                return Err(PlaceError::from(no_row_list(ty)).into());
+            }
+            Ok(HeadPick {
+                rows: read_head_rows(path, target, vocab).map_err(PlaceError::from)?,
+                why: HeadWhy::SetList(path.display().to_string()),
+            })
+        }
+        None => match whole {
+            Some(ty) => Ok(HeadPick {
+                rows: HeadSet::Full,
+                why: HeadWhy::WholeOutput(ty),
+            }),
+            None => {
+                let pick = tokenizer_rows(target, vocab)?;
+                match target.find(HEAD) {
+                    Some((_, t)) if unset_wide(t.ty) => Ok(widened(pick, HeadWhy::Wide)),
+                    _ => Ok(pick),
+                }
+            }
+        },
+    }
+}
+
+/// The shipped list where `target`'s tokenizer, of `vocab` tokens, is the list's, else the full
+/// head: the tokenizer's half of [`head_rows_of`]'s unset rule, for a draft whose head is not the
+/// target's `output`.
+pub fn tokenizer_rows(target: &Split, vocab: u32) -> Result<HeadPick, HeadListError> {
+    let digest = vocab_sha256(target).map_err(PlaceError::from)?;
+    Ok(shipped_rows(SHIPPED.text, vocab, &digest)?)
+}
+
+/// The refusal of a row list over a target `output` of type `ty`
+/// ([`kernels::head_rows`]).
+pub(super) fn no_row_list(ty: GgmlType) -> PlacementError {
+    PlacementError::Tensor {
+        name: HEAD.to_string(),
+        detail: format!(
+            "is {ty}, which no row-list launch of the MTP draft's head reads: its head is the \
+             full one (BLOOMERY_MTP_HEAD_ROWS=full)"
+        ),
     }
 }
 
@@ -169,6 +275,11 @@ pub fn shipped_rows(text: &str, vocab: u32, digest: &[u8; 32]) -> Result<HeadPic
 /// Why [`head_rows_of`] picked no head.
 #[derive(Debug, thiserror::Error)]
 pub enum HeadListError {
+    #[error(
+        "BLOOMERY_MTP_HEAD_ROWS=wide: the widened list is the shipped one's, of another tokenizer \
+         than the target's ({0})"
+    )]
+    WideTokenizer(String),
     #[error(transparent)]
     Shipped(#[from] ShippedError),
     #[error(transparent)]
@@ -177,7 +288,7 @@ pub enum HeadListError {
 
 #[cfg(test)]
 mod tests {
-    use super::{HeadWhy, SHIPPED, ShippedError, shipped_rows};
+    use super::{HeadWhy, SHIPPED, ShippedError, WIDE_BELOW, shipped_rows, unset_wide, widened};
     use models::headpick::{HEAD_ROWS_FORMAT, HeadRowsError, HeadSet};
 
     /// The digest the shipped list's first line names, as bytes.
@@ -210,6 +321,43 @@ mod tests {
             }
             HeadSet::Full => panic!("the full head"),
         }
+    }
+
+    /// The widened list is ascending, holds the shipped one and every id below
+    /// [`WIDE_BELOW`], and nothing else; the full head stays whole.
+    #[test]
+    fn the_widened_list_is_the_shipped_one_and_every_low_id() {
+        let pick = shipped_rows(SHIPPED.text, 248_320, &named_digest()).expect("the shipped list");
+        let HeadSet::List { ids: shipped, .. } = pick.rows.clone() else {
+            panic!("the full head");
+        };
+        let wide = widened(pick, HeadWhy::Wide);
+        assert_eq!(wide.why, HeadWhy::Wide);
+        let HeadSet::List { ids, digest } = wide.rows else {
+            panic!("the full head");
+        };
+        assert_eq!((ids.len(), digest), (132_956, named_digest()));
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "ascending");
+        assert!(shipped.iter().all(|id| ids.binary_search(id).is_ok()));
+        let low = ids.iter().take_while(|&&id| id < WIDE_BELOW).count();
+        assert_eq!(low, WIDE_BELOW as usize);
+        let mut other = named_digest();
+        other[0] ^= 1;
+        let full = shipped_rows(SHIPPED.text, 248_320, &other).expect("a pick");
+        assert_eq!(widened(full.clone(), HeadWhy::Wide), full);
+    }
+
+    /// The types of the files whose round is long take the widened list unset,
+    /// the ones the shipped list was picked on do not.
+    #[test]
+    fn the_long_rounds_outputs_take_the_widened_list_unset() {
+        use gguf::GgmlType as T;
+        assert!([T::Q4_K, T::Q5_K, T::IQ4_XS].into_iter().all(unset_wide));
+        assert!(
+            ![T::Q8_0, T::BF16, T::MXFP8, T::Q6_K]
+                .into_iter()
+                .any(unset_wide)
+        );
     }
 
     /// Another tokenizer's target, by digest or by vocabulary size, gets the

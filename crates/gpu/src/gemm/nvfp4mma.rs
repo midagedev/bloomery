@@ -16,7 +16,9 @@ use crate::linear::norm_gate::{NormGateTail, gate_act};
 use crate::mxfp6::{self, Mxfp6Bytes};
 use crate::q8f32::{E4m3Scales, E4m3Weight, Fp8B128Bytes, Mxfp8Bytes};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
+use cuda_device::shared::cvta_generic_to_shared_u32;
 use cuda_device::vector::{F32x4, U32x4};
+use cuda_device::wmma::ldmatrix_x4_shared_u32;
 use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, ptx_asm, thread, warp,
 };
@@ -27,19 +29,19 @@ const TILE_ROWS: usize = 128;
 const TILE_THREADS: u32 = 256;
 /// Rows of the gate and of the up one `gate_up_nvfp4_mma` block computes:
 /// half of [`TILE_ROWS`] each, two 32-value blocks of the SwiGLU's column.
-const PAIR_ROWS: usize = TILE_ROWS / 2;
+pub(super) const PAIR_ROWS: usize = TILE_ROWS / 2;
 /// The SwiGLU tile's column pitch in shared memory: [`PAIR_ROWS`] values and
 /// four of padding, so the epilogue's stores and the quantizer's aligned
 /// four-value reads meet no bank twice.
-const PAIR_PITCH: usize = PAIR_ROWS + 4;
+pub(super) const PAIR_PITCH: usize = PAIR_ROWS + 4;
 
 pub(super) struct Act {
-    q: DeviceBuffer<u32>,
-    e: DeviceBuffer<u32>,
-    scale: DeviceBuffer<f32>,
+    pub(super) q: DeviceBuffer<u32>,
+    pub(super) e: DeviceBuffer<u32>,
+    pub(super) scale: DeviceBuffer<f32>,
     /// The fused gate and up launch's frames and tile arrivals
     /// ([`Act::for_gate_up`]); `None` on any other scratch.
-    gate_up: Option<GateUpFrames>,
+    pub(super) gate_up: Option<GateUpFrames>,
 }
 
 /// What [`native::gate_up_nvfp4_mma`] keeps beside the FP4 planes it
@@ -47,9 +49,9 @@ pub(super) struct Act {
 /// of its four sub-blocks ([`FRAME_NONE`] for none, [`FRAME_REFUSED`] for a
 /// refused block), and per route tile the count of its blocks that stored
 /// their steps, which the last one returns to 0.
-struct GateUpFrames {
-    frames: DeviceBuffer<i32>,
-    arrivals: DeviceBuffer<u32>,
+pub(super) struct GateUpFrames {
+    pub(super) frames: DeviceBuffer<i32>,
+    pub(super) arrivals: DeviceBuffer<u32>,
 }
 
 impl Act {
@@ -169,9 +171,9 @@ fn nvfp4_pack_q8(words: [u32; 4], d: f32, gs: f32) -> ([u32; 2], u32) {
 }
 
 /// A step frame ([`GateUpFrames`]) of four zero sub-blocks.
-const FRAME_NONE: i32 = i32::MIN;
+pub(super) const FRAME_NONE: i32 = i32::MIN;
 /// A step frame of a step that holds a refused block.
-const FRAME_REFUSED: i32 = i32::MAX;
+pub(super) const FRAME_REFUSED: i32 = i32::MAX;
 /// The smallest sub-block scale exponent of the fused gate and up launch's
 /// FP4: the column scale `2^(e - 7)` of a column whose largest sub-block
 /// scale has exponent `e` stays an f32 down to `e = -142`.
@@ -198,7 +200,7 @@ const FP4_TOP_FIELD: i32 = 14;
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-fn fp4_sub(words: [u32; 4], d: f32) -> ([u32; 2], i32, u32) {
+pub(super) fn fp4_sub(words: [u32; 4], d: f32) -> ([u32; 2], i32, u32) {
     let mut big = 0u32;
     #[unroll]
     for i in 0..16 {
@@ -251,7 +253,7 @@ fn fp4_sub(words: [u32; 4], d: f32) -> ([u32; 2], i32, u32) {
 /// whose largest exponent is `frame`: field `e - frame + 14`, 0 below field
 /// 1, and 0 for a zero sub-block or in a refused frame.
 #[inline(always)]
-fn scale_byte(e: i32, m: u32, frame: i32) -> u32 {
+pub(super) fn scale_byte(e: i32, m: u32, frame: i32) -> u32 {
     if e == FRAME_NONE || frame == FRAME_REFUSED {
         return 0;
     }
@@ -283,7 +285,7 @@ fn shift_scales(word: u32, by: i32) -> u32 {
 /// The column scale of a column whose largest sub-block scale exponent is
 /// `top`: `2^(top - 7)`, NaN for a refused column and 1 for a zero one.
 #[inline(always)]
-fn column_scale(top: i32) -> f32 {
+pub(super) fn column_scale(top: i32) -> f32 {
     if top == FRAME_REFUSED {
         f32::NAN
     } else if top == FRAME_NONE {
@@ -354,7 +356,7 @@ unsafe fn shared_max(p: *mut i32, v: i32) {
 /// `p` addresses a live u32 of a global allocation that is accessed only
 /// through this and plain stores ordered after it.
 #[inline(always)]
-unsafe fn arrive(p: *mut u32) -> u32 {
+pub(super) unsafe fn arrive(p: *mut u32) -> u32 {
     let v: u32;
     // SAFETY: the caller's live global word; the generic-to-global conversion is exact.
     unsafe {
@@ -771,9 +773,9 @@ fn mma(c: [f32; 4], a: [u32; 4], b: [u32; 2], sa: u32, sb: u32) -> [f32; 4] {
 
 /// 64-value halves of one K-walk step: each takes one MMA per fragment, so a
 /// step's barrier and copies serve two.
-const HALVES: usize = 2;
+pub(super) const HALVES: usize = 2;
 /// u32 words of one K-walk stage row: each half's eight code words.
-const ROW_W: usize = HALVES * 8;
+pub(super) const ROW_W: usize = HALVES * 8;
 /// u32 words of one stage's [`TILE_ROWS`] weight rows.
 const W_STAGE: usize = TILE_ROWS * ROW_W;
 /// u32 words of one stage's 64 activation rows, the weight rows' pitch.
@@ -880,7 +882,7 @@ impl TileColumns {
 /// `ldmatrix` phase reads at one chunk nor the two rows' four chunks that
 /// eight threads copy at a time meet a bank twice.
 #[inline(always)]
-const fn chunk(row: usize, q: usize) -> usize {
+pub(super) const fn chunk(row: usize, q: usize) -> usize {
     row * ROW_W + 4 * (q ^ ((row & 2) | ((row >> 2) & 1)))
 }
 // Every row's chunks are aligned, inside the row and distinct; the eight rows
@@ -913,6 +915,80 @@ const _: () = {
     }
 };
 
+/// The scale words of [`nvfp4_copy`]'s step `$s` into stage `$st`: this thread's half `$half` of weight row
+/// `$wrow` and, for `$sr < 64`, of activation column `$col`, a word each. The `groups` form is the probe's
+/// (`nvfp4mma/scale_groups.rs`), in test builds alone.
+macro_rules! nvfp4_scale_copy {
+    (
+        (($we:ident, $wrow:ident), ($ae:ident, $col:ident)),
+        $full:literal,
+        ($s:ident, $st:ident),
+        ($steps:ident, $sr:ident, $half:ident, $l2:literal),
+        $sp:ident
+    ) => {
+        let k = HALVES * $s + $half;
+        if $full || k < $steps {
+            // SAFETY: the weight row's scale word of step k is in the plane.
+            let src = unsafe { $we.as_ptr().add($wrow * $steps + k) };
+            // SAFETY: this thread owns that half's word of the row in stage st.
+            unsafe {
+                cuda_device::async_copy::cp_async_ca_4(
+                    $sp.add($st * S_STAGE + $half * S_HALF + $sr),
+                    src,
+                )
+            };
+            // Half a burst on, the line the next burst's scale words start in (the copy's own address HALVES * L2_BURST / 2 words on).
+            if $l2 && $half == 0 && $s % L2_BURST == L2_BURST / 2 && k + L2_SCALE_WORDS < $steps {
+                // SAFETY: a prefetch hint at the next burst's first scale word, inside the row's checked plane.
+                unsafe { l2_line(src.add(L2_SCALE_WORDS)) };
+            }
+            if $sr < 64 {
+                // SAFETY: the live column's scale word of step k is in the plane; this thread
+                // owns that half's word of the column in stage st.
+                unsafe {
+                    cuda_device::async_copy::cp_async_ca_4(
+                        $sp.add($st * S_STAGE + $half * S_HALF + TILE_ROWS + col_scale($sr)),
+                        $ae.as_ptr().add($col * $steps + k),
+                    )
+                };
+            }
+        }
+    };
+    // The same words at the same places by the first lane of each quad, 16 bytes of the group of eight rows from
+    // `$wg` or of eight columns from `$cg`: as many copy instructions a warp, a quarter of the lanes.
+    (
+        (groups ($we:ident, $wg:ident), ($ae:ident, $cg:ident)),
+        $full:literal,
+        ($s:ident, $st:ident),
+        ($steps:ident, $sr:ident, $half:ident, $l2:literal),
+        $sp:ident
+    ) => {
+        if $half == 0 && $sr % 2 == 0 {
+            let (piece, half, group) = ($sr / 2 % 2, $sr / 4 % 2, $sr / 8);
+            let from = |first: usize| ((first + group) * $steps + HALVES * $s + half) * 8 + 4 * piece;
+            // SAFETY: rows 8 group + 4 piece and the three after it of half `half`'s scale words in stage st.
+            let to = unsafe { $sp.add($st * S_STAGE + half * S_HALF + 8 * group + 4 * piece) };
+            // SAFETY: the group's words of the step are in the regrouped plane; one thread copies this quad.
+            unsafe { cuda_device::async_copy::cp_async_cg_16(to, $we.as_ptr().add(from($wg))) };
+            if group < 8 {
+                // SAFETY: the same of the tile's columns, in [`col_scale`] order after the weight rows'.
+                unsafe {
+                    cuda_device::async_copy::cp_async_cg_16(
+                        to.add(TILE_ROWS),
+                        $ae.as_ptr().add(from($cg)),
+                    )
+                };
+            }
+        }
+        // The next burst's lines, four a group where a row's plane has one a row.
+        let k = HALVES * $s + L2_SCALE_WORDS + 4 * ($sr % 4);
+        if $l2 && $half == 0 && $s % L2_BURST == L2_BURST / 2 && k < $steps {
+            // SAFETY: a prefetch hint inside the group's words.
+            unsafe { l2_line($we.as_ptr().add((($wg + $sr / 8) * $steps + k) * 8)) };
+        }
+    };
+}
+
 /// One thread's `cp.async` copies of step `$s` (64-value steps `HALVES * $s`
 /// on, below `$steps`) into stage `$st` (`$s % STAGES`) of `nvfp4_walk!`'s
 /// shared arrays `$wp`, `$bp`, `$sp` (its arguments): 16-byte chunk `$cq` of
@@ -937,7 +1013,7 @@ macro_rules! nvfp4_copy {
             $cr:ident,
             $cq:ident
         ),
-        (($we:ident, $wrow:ident), ($ae:ident, $col:ident)),
+        $scales:tt,
         ($steps:ident, $sr:ident, $half:ident, $bc:expr, $l2:literal),
         ($wp:ident, $bp:ident, $sp:ident)
     ) => {{
@@ -993,33 +1069,7 @@ macro_rules! nvfp4_copy {
                     };
                 }
             }
-            let k = HALVES * s + $half;
-            if $full || k < $steps {
-                // SAFETY: the weight row's scale word of step k is in the plane.
-                let src = unsafe { $we.as_ptr().add($wrow * $steps + k) };
-                // SAFETY: this thread owns that half's word of the row in stage st.
-                unsafe {
-                    cuda_device::async_copy::cp_async_ca_4(
-                        $sp.add(st * S_STAGE + $half * S_HALF + $sr),
-                        src,
-                    )
-                };
-                // Half a burst on, the line the next burst's scale words start in (the copy's own address HALVES * L2_BURST / 2 words on).
-                if $l2 && $half == 0 && s % L2_BURST == L2_BURST / 2 && k + L2_SCALE_WORDS < $steps {
-                    // SAFETY: a prefetch hint at the next burst's first scale word, inside the row's checked plane.
-                    unsafe { l2_line(src.add(L2_SCALE_WORDS)) };
-                }
-                if $sr < 64 {
-                    // SAFETY: the live column's scale word of step k is in the plane; this thread
-                    // owns that half's word of the column in stage st.
-                    unsafe {
-                        cuda_device::async_copy::cp_async_ca_4(
-                            $sp.add(st * S_STAGE + $half * S_HALF + TILE_ROWS + col_scale($sr)),
-                            $ae.as_ptr().add($col * $steps + k),
-                        )
-                    };
-                }
-            }
+            nvfp4_scale_copy!($scales, $full, (s, st), ($steps, $sr, $half, $l2), $sp);
         }
         // SAFETY: commits only this thread's copies of the step as one group.
         unsafe { cuda_device::async_copy::cp_async_commit_group() };
@@ -1617,6 +1667,99 @@ unsafe fn mxfp8_cols_body(
     unsafe { store_refused(refused, c, n, fits) };
 }
 
+/// Fragments `n` and `n + 1` of half `h` of an activation stage `bp`, one
+/// `ldmatrix` of four eight-row sets: lanes `8i .. 8i + 8` address
+/// fragment `n + i / 2`'s chunk `2h + i % 2`, the sets the MMA's two
+/// registers take.
+///
+/// # Safety
+/// Every lane of the warp calls it; `bp` is an activation stage after the
+/// barrier that publishes it, fragment `n + 1` among its rows and `h < HALVES`.
+#[inline(always)]
+pub(super) unsafe fn b_pair(bp: *mut u32, n: usize, h: usize, lane: usize) -> [[u32; 2]; 2] {
+    let at = chunk(
+        (n + (lane >> 4)) * 8 + (lane & 7),
+        2 * h + ((lane >> 3) & 1),
+    );
+    // SAFETY: rows (n + lane / 16) * 8 + lane % 8 of the stage, at an aligned chunk of half h,
+    // each set eight aligned rows (this fn's contract).
+    let r = unsafe {
+        ldmatrix_x4_shared_u32(cvta_generic_to_shared_u32(
+            bp.add(at).cast_const().cast::<u8>(),
+        ))
+    };
+    [[r[0], r[1]], [r[2], r[3]]]
+}
+
+/// Steps a lane of [`lift_column`] keeps in flight, in quads.
+const LIFT_AHEAD: usize = 4;
+
+/// A column's steps moved into its own frame by a quad of lanes: the
+/// largest of its frames `fp`, returned, then each step's scale bytes `ep`
+/// lowered by its distance below it, or all 0 where the column is refused.
+/// Lane `sb` holds quads `sb, sb + 4, ..` of the column's `quads`.
+///
+/// # Safety
+/// The four lanes `4i .. 4i + 4` call it together with `sb` their lane in
+/// the quad; `fp` and `ep` address `4 * quads` live words, 16-byte
+/// aligned, that no other thread touches.
+#[inline(always)]
+pub(super) unsafe fn lift_column(
+    (fp, ep): (*mut u32, *mut u32),
+    (sb, quads): (usize, usize),
+) -> i32 {
+    let mut top = FRAME_NONE;
+    // Every lane makes the same passes, so the quad is whole at the shuffles.
+    let mut j = 0;
+    while j < quads {
+        // The loads of LIFT_AHEAD quads are issued before the first is read; past the
+        // column's end they read its first quad again, which moves no maximum.
+        let mut f = [[0u32; 4]; LIFT_AHEAD];
+        for i in 0..LIFT_AHEAD {
+            ::cuda_device::thread::__unroll_config::<0>();
+            let at = j + 4 * i + sb;
+            // SAFETY: a quad below `quads` of the column's frames.
+            f[i] = unsafe { load_gpu_x4(fp.add(4 * if at < quads { at } else { 0 })) };
+        }
+        for i in 0..LIFT_AHEAD {
+            ::cuda_device::thread::__unroll_config::<0>();
+            top = top
+                .max(f[i][0] as i32)
+                .max(f[i][1] as i32)
+                .max(f[i][2] as i32)
+                .max(f[i][3] as i32);
+        }
+        j += 4 * LIFT_AHEAD;
+    }
+    top = top.max(warp::shuffle_xor(top as u32, 1) as i32);
+    top = top.max(warp::shuffle_xor(top as u32, 2) as i32);
+    j = sb;
+    while j < quads {
+        // SAFETY: a quad below `quads` of the column's frames, which no thread writes now.
+        let f = unsafe { load_gpu_x4(fp.add(4 * j)) };
+        // SAFETY: the same quad of its scale words.
+        let w = unsafe { load_gpu_x4(ep.add(4 * j)) };
+        let mut out = [0u32; 4];
+        for i in 0..4 {
+            ::cuda_device::thread::__unroll_config::<0>();
+            let fi = f[i] as i32;
+            out[i] = if top == FRAME_REFUSED {
+                0
+            } else if fi == FRAME_NONE || fi == top {
+                w[i]
+            } else {
+                shift_scales(w[i], top - fi)
+            };
+        }
+        // SAFETY: this lane's own aligned quad of the scale words.
+        unsafe {
+            *ep.add(4 * j).cast::<cuda_device::vector::U32x4>() = cuda_device::vector::U32x4(out);
+        }
+        j += 4;
+    }
+    top
+}
+
 /// A product block's shared weight, activation and scale stages and its
 /// column words ([`TileColumns`]), as raw pointers.
 macro_rules! product_stages {
@@ -1644,32 +1787,6 @@ macro_rules! product_stages {
 #[cuda_module]
 mod native {
     use super::*;
-    use cuda_device::shared::cvta_generic_to_shared_u32;
-    use cuda_device::wmma::ldmatrix_x4_shared_u32;
-
-    /// Fragments `n` and `n + 1` of half `h` of an activation stage `bp`, one
-    /// `ldmatrix` of four eight-row sets: lanes `8i .. 8i + 8` address
-    /// fragment `n + i / 2`'s chunk `2h + i % 2`, the sets the MMA's two
-    /// registers take.
-    ///
-    /// # Safety
-    /// Every lane of the warp calls it; `bp` is an activation stage after the
-    /// barrier that publishes it, `n + 1 < 8` and `h < HALVES`.
-    #[inline(always)]
-    unsafe fn b_pair(bp: *mut u32, n: usize, h: usize, lane: usize) -> [[u32; 2]; 2] {
-        let at = chunk(
-            (n + (lane >> 4)) * 8 + (lane & 7),
-            2 * h + ((lane >> 3) & 1),
-        );
-        // SAFETY: rows (n + lane / 16) * 8 + lane % 8 < 64 of the stage, at an aligned chunk of
-        // half h, each set eight aligned rows (this fn's contract).
-        let r = unsafe {
-            ldmatrix_x4_shared_u32(cvta_generic_to_shared_u32(
-                bp.add(at).cast_const().cast::<u8>(),
-            ))
-        };
-        [[r[0], r[1]], [r[2], r[3]]]
-    }
 
     #[allow(
         clippy::too_many_arguments,
@@ -2032,7 +2149,7 @@ mod native {
         // SAFETY: the launch contract's 256 threads, and the block's own
         // shared stages and column words.
         unsafe {
-            product_body(
+            product_body::<_, false>(
                 (wq, we, ws),
                 (aq, ae, ag),
                 (cols, tiles, ntiles),
@@ -2074,7 +2191,7 @@ mod native {
         // SAFETY: the launch contract's 256 threads, and the block's own
         // shared stages and column words.
         unsafe {
-            product_body(
+            product_body::<_, false>(
                 (wq, we, ws),
                 (aq, ae, ag),
                 (cols, tiles, ntiles),
@@ -2086,7 +2203,7 @@ mod native {
     }
 
     /// The two product entries' walk and store, each value
-    /// [`ProductCell::of`] its F32 sum.
+    /// [`ProductCell::of`] its F32 sum. `GROUPS` is the scale probe's.
     ///
     /// # Safety
     /// 256 converged threads of a [`gemm_nvfp4_mma`] launch, `wp`, `bp`, `sp`
@@ -2096,7 +2213,7 @@ mod native {
         reason = "device body: the entries' arguments (rust-quality R8)"
     )]
     #[inline(always)]
-    unsafe fn product_body<Y: ProductCell>(
+    pub(super) unsafe fn product_body<Y: ProductCell, const GROUPS: bool>(
         (wq, we, ws): (&[u32], &[u32], &[f32]),
         (aq, ae, ag): (&[u32], &[u32], &[f32]),
         (cols, tiles, ntiles): (&[u32], &[u32], &[u32]),
@@ -2156,10 +2273,13 @@ mod native {
         // last live column (`source`), which no store reads.
         macro_rules! walk {
             ($full:literal, $live:literal) => {
+                walk!($full, $live, ((we, wr), (ae, col)))
+            };
+            ($full:literal, $live:literal, $scales:tt) => {
                 nvfp4_walk!(
                     $full,
                     ((wq, wr0), (wq, wr1), (aq, acol), cr, cq),
-                    ((we, wr), (ae, col)),
+                    $scales,
                     (steps, sr, half, live_rows($live), true),
                     (wp, bp, sp, h),
                     {
@@ -2219,10 +2339,24 @@ mod native {
                 )
             };
         }
-        if steps.is_multiple_of(HALVES) && rows.is_multiple_of(TILE_ROWS) {
-            live_walk!(len, walk);
+        macro_rules! routed {
+            () => {
+                if steps.is_multiple_of(HALVES) && rows.is_multiple_of(TILE_ROWS) {
+                    live_walk!(len, walk);
+                } else {
+                    walk!(false, 8);
+                }
+            };
+        }
+        #[cfg(not(test))]
+        routed!();
+        #[cfg(test)]
+        if GROUPS {
+            // The groups of eight the tile's rows and columns start at, in the regrouped planes.
+            let (wg, cg) = ((expert * rows + rt * TILE_ROWS) / 8, start / 8);
+            walk!(true, 8, (groups(we, wg), (ae, cg)));
         } else {
-            walk!(false, 8);
+            routed!();
         }
         if row >= rows {
             return;
@@ -2765,73 +2899,6 @@ mod native {
         }
     }
 
-    /// Steps a lane of [`lift_column`] keeps in flight, in quads.
-    const LIFT_AHEAD: usize = 4;
-
-    /// A column's steps moved into its own frame by a quad of lanes: the
-    /// largest of its frames `fp`, returned, then each step's scale bytes `ep`
-    /// lowered by its distance below it, or all 0 where the column is refused.
-    /// Lane `sb` holds quads `sb, sb + 4, ..` of the column's `quads`.
-    ///
-    /// # Safety
-    /// The four lanes `4i .. 4i + 4` call it together with `sb` their lane in
-    /// the quad; `fp` and `ep` address `4 * quads` live words, 16-byte
-    /// aligned, that no other thread touches.
-    #[inline(always)]
-    unsafe fn lift_column((fp, ep): (*mut u32, *mut u32), (sb, quads): (usize, usize)) -> i32 {
-        let mut top = FRAME_NONE;
-        // Every lane makes the same passes, so the quad is whole at the shuffles.
-        let mut j = 0;
-        while j < quads {
-            // The loads of LIFT_AHEAD quads are issued before the first is read; past the
-            // column's end they read its first quad again, which moves no maximum.
-            let mut f = [[0u32; 4]; LIFT_AHEAD];
-            for i in 0..LIFT_AHEAD {
-                ::cuda_device::thread::__unroll_config::<0>();
-                let at = j + 4 * i + sb;
-                // SAFETY: a quad below `quads` of the column's frames.
-                f[i] = unsafe { load_gpu_x4(fp.add(4 * if at < quads { at } else { 0 })) };
-            }
-            for i in 0..LIFT_AHEAD {
-                ::cuda_device::thread::__unroll_config::<0>();
-                top = top
-                    .max(f[i][0] as i32)
-                    .max(f[i][1] as i32)
-                    .max(f[i][2] as i32)
-                    .max(f[i][3] as i32);
-            }
-            j += 4 * LIFT_AHEAD;
-        }
-        top = top.max(warp::shuffle_xor(top as u32, 1) as i32);
-        top = top.max(warp::shuffle_xor(top as u32, 2) as i32);
-        j = sb;
-        while j < quads {
-            // SAFETY: a quad below `quads` of the column's frames, which no thread writes now.
-            let f = unsafe { load_gpu_x4(fp.add(4 * j)) };
-            // SAFETY: the same quad of its scale words.
-            let w = unsafe { load_gpu_x4(ep.add(4 * j)) };
-            let mut out = [0u32; 4];
-            for i in 0..4 {
-                ::cuda_device::thread::__unroll_config::<0>();
-                let fi = f[i] as i32;
-                out[i] = if top == FRAME_REFUSED {
-                    0
-                } else if fi == FRAME_NONE || fi == top {
-                    w[i]
-                } else {
-                    shift_scales(w[i], top - fi)
-                };
-            }
-            // SAFETY: this lane's own aligned quad of the scale words.
-            unsafe {
-                *ep.add(4 * j).cast::<cuda_device::vector::U32x4>() =
-                    cuda_device::vector::U32x4(out);
-            }
-            j += 4;
-        }
-        top
-    }
-
     /// The MXFP8 form of `n` f32 columns of `k` values (`act32.rs`'s
     /// `enqueue_mxfp8_cols`): their E4M3 codes, UE8M0 scale words and
     /// refusal words.
@@ -3361,6 +3428,8 @@ macro_rules! launch_swiglu {
 
 pub(super) struct Kernels {
     module: native::LoadedModule,
+    /// The one-expert launches over a dense route ([`GemmRoute::dense`]) in larger tiles, the same bits.
+    pub(super) dense: super::fp4_dense::Kernels,
 }
 
 /// [`Kernels::gate_up`]'s arguments: the gate and up stacks `w` of `rows`
@@ -3425,7 +3494,8 @@ impl Kernels {
     pub(super) fn load(ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
         // SAFETY: this package owns the embedded device module.
         let module = unsafe { crate::shared_module!(native, ctx)? };
-        Ok(Self { module })
+        let dense = super::fp4_dense::Kernels::load(ctx)?;
+        Ok(Self { module, dense })
     }
 
     pub(super) fn quantize(
@@ -3641,12 +3711,28 @@ impl Kernels {
                 ),
             ));
         }
-        let Some(Act {
+        let Some(planes) = act.native.as_mut() else {
+            return Err(GpuError::state(
+                WHAT,
+                "a scratch made for the fused gate and up",
+            ));
+        };
+        if route.dense
+            && slot_div == 1
+            && route.filled == Some(n_cols)
+            && self
+                .dense
+                .gate_up(stream, [gate, up], (x, a), (rows, n_cols), planes, fault)?
+        {
+            act.fill(n_cols);
+            return Ok(());
+        }
+        let Act {
             q,
             e,
             scale,
             gate_up: Some(GateUpFrames { frames, arrivals }),
-        }) = act.native.as_mut()
+        } = planes
         else {
             return Err(GpuError::state(
                 WHAT,
@@ -3723,6 +3809,17 @@ impl Kernels {
             .native
             .as_ref()
             .ok_or_else(|| GpuError::shape("NVFP4 MMA", "activation K must divide 64"))?;
+        let y = if route.dense && slot_div == 1 && route.filled == Some(slots as usize) {
+            match self
+                .dense
+                .product(stream, w, (act, a), (rows, slots as usize), y)?
+            {
+                Some(y) => y,
+                None => return Ok(()),
+            }
+        } else {
+            y
+        };
         let rt = rows.div_ceil(TILE_ROWS as u32);
         let grid = max_tiles
             .checked_mul(rt)
@@ -3904,6 +4001,9 @@ impl Kernels {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod scale_groups;
 
 #[cfg(test)]
 mod tests {

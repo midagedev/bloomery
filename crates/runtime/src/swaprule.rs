@@ -685,6 +685,26 @@ fn keep_best(
     }
 }
 
+/// The highest count of a layer's experts off the card and the lowest of its
+/// victims to be, each infinitely far from admitting a pair where there is none.
+/// The counts are finite and 0 or more, never the negative zero ([`SwapRule::blend`]
+/// sums them from 0), so they order as their bits do, and a most and a least of
+/// integers with no branch on a slot is a loop the compiler makes vector code of.
+fn ends(slots: &[Slot], counts: &[f64]) -> (f64, f64) {
+    const NONE: (i64, i64) = (
+        f64::NEG_INFINITY.to_bits().cast_signed(),
+        f64::INFINITY.to_bits().cast_signed(),
+    );
+    let (mut hottest, mut coldest) = NONE;
+    for (&s, &c) in slots.iter().zip(counts) {
+        let bits = c.to_bits().cast_signed();
+        hottest = hottest.max(if s == Slot::Off { bits } else { NONE.0 });
+        coldest = coldest.min(if s == Slot::Live { bits } else { NONE.1 });
+    }
+    let count = |bits: i64| f64::from_bits(bits.cast_unsigned());
+    (count(hottest), count(coldest))
+}
+
 /// The order flips are made in: gain descending, then layer, then rank.
 fn pair_order(a: &Pair, b: &Pair) -> Ordering {
     b.gain
@@ -1529,7 +1549,9 @@ impl SwapRule {
     }
 
     /// Each layer's admissible pairs, as many as its free spares take, into
-    /// `pairs` in the order flips are made.
+    /// `pairs` in the order flips are made. A layer whose hottest expert off the
+    /// card is under [`SwapParams::min_count`] or within the margin of its coldest
+    /// victim has none and is not ranked.
     fn make_pairs(&mut self) {
         let SwapParams {
             margin,
@@ -1548,11 +1570,28 @@ impl SwapRule {
             self.vict.clear();
             let slots = &self.slot[layer * e..(layer + 1) * e];
             let counts = &self.counts[layer * e..(layer + 1) * e];
-            for ((&s, &c), id) in slots.iter().zip(counts).zip(0u32..) {
-                match s {
-                    Slot::Off => keep_best(&mut self.cand, q, (c, id), cand_before),
-                    Slot::Live => keep_best(&mut self.vict, q, (c, id), vict_before),
-                    Slot::Pinned | Slot::Away | Slot::Filling | Slot::Leaving => {}
+            // The least count an admissible candidate has: no victim is under the coldest. Infinite
+            // when the layer has no victim.
+            let (hottest, coldest) = ends(slots, counts);
+            let least = min_count.max(coldest + margin);
+            if hottest < least {
+                continue;
+            }
+            let at = || slots.iter().zip(counts).zip(0u32..);
+            for ((&s, &c), id) in at() {
+                if s == Slot::Off && c >= least {
+                    keep_best(&mut self.cand, q, (c, id), cand_before);
+                }
+            }
+            // A victim for each candidate; an equal count never displaces an earlier one.
+            let want = self.cand.len();
+            let mut under = f64::INFINITY;
+            for ((&s, &c), id) in at() {
+                if s == Slot::Live && c < under {
+                    keep_best(&mut self.vict, want, (c, id), vict_before);
+                    if let Some(last) = self.vict.get(want - 1) {
+                        under = last.0;
+                    }
                 }
             }
             for (rank, (&(c, admit), &(v, evict))) in self.cand.iter().zip(&self.vict).enumerate() {
@@ -2028,7 +2067,9 @@ impl SwapRule {
 
 #[cfg(test)]
 mod tests {
-    use super::{Flip, KeptRows, Shape, SwapParams, SwapRule, SwapRuleError};
+    use super::{
+        Flip, KeptRows, Pair, Shape, Slot, SwapParams, SwapRule, SwapRuleError, pair_order,
+    };
 
     // The residency rule's hand-computed cases, its protocol, and its refusals.
     //
@@ -3739,6 +3780,139 @@ mod tests {
             r.stream_open(s, Some(&prior(s)), expected).unwrap();
         }
         r
+    }
+
+    /// The pairs of a planning pass over the blend as it stands, by ranking every
+    /// expert of every layer: what [`SwapRule::make_pairs`] must leave in `pairs`.
+    fn pairs_by_ranking_all(r: &SwapRule) -> Vec<Pair> {
+        let (e, p) = (r.shape.experts, r.params);
+        let mut pairs = Vec::new();
+        for layer in 0..r.layers {
+            let q = p.spares - r.in_flight[layer];
+            let of = |slot: Slot| -> Vec<(f64, u32)> {
+                (0..e)
+                    .filter(|id| r.slot[layer * e + id] == slot)
+                    .map(|id| (r.counts[layer * e + id], id as u32))
+                    .collect()
+            };
+            let (mut cand, mut vict) = (of(Slot::Off), of(Slot::Live));
+            cand.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            vict.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let ranked = cand.into_iter().zip(vict).take(q).enumerate();
+            pairs.extend(
+                ranked
+                    .take_while(|(_, (c, v))| c.0 >= p.min_count && c.0 >= v.0 + p.margin)
+                    .map(|(rank, (c, v))| Pair {
+                        gain: c.0 - v.0,
+                        layer,
+                        rank,
+                        admit: c.1,
+                        evict: v.1,
+                    }),
+            );
+        }
+        pairs.sort_by(pair_order);
+        pairs
+    }
+
+    /// A planning pass that ranks only the layers with a pair to make leaves the pairs,
+    /// their order and their gains of one that ranks every expert: over random routes
+    /// that drift, with ties, pinned experts, one to four spares, one or two live
+    /// streams, layers whose experts are and are not a whole number of vectors,
+    /// and a card set of none or all of a layer. Mutants: a tie at the bar left out
+    /// (`hottest <= least`), the last expert dropped from `ends`, one victim kept for
+    /// several candidates.
+    #[test]
+    fn a_plan_that_skips_a_layer_makes_the_pairs_of_one_that_ranks_all() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut draw = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let (mut plans, mut pairs, mut skipped) = (0usize, 0usize, 0usize);
+        for case in 0..240 {
+            let experts = [8, 13, 16, 21, 40][case % 5];
+            let (layers, top_k) = (3, 3);
+            let cards: Vec<usize> = (0..layers)
+                .map(|l| match (case + l) % 7 {
+                    0 => 0,
+                    1 => experts,
+                    _ => 1 + draw(experts - 1),
+                })
+                .collect();
+            let pinned: Vec<usize> = cards.iter().map(|&c| draw(c / 2 + 1)).collect();
+            let seed: Vec<Vec<u32>> = (0..layers)
+                .map(|_| {
+                    let mut v: Vec<u32> = (0..experts as u32).collect();
+                    (1..experts).for_each(|i| v.swap(i, draw(i + 1)));
+                    v
+                })
+                .collect();
+            let seed: Vec<&[u32]> = seed.iter().map(Vec::as_slice).collect();
+            let p = SwapParams {
+                every: 1 + (case as u64 % 3),
+                cap: 1 + draw(6),
+                margin: [0.0, 1.0, 3.0][draw(3)],
+                min_count: [0.0, 1.0, 2.0][draw(3)],
+                // A decay of 1 keeps the counts whole, so they tie.
+                decay: [1.0, 0.98, 0.5][draw(3)],
+                spares: 1 + draw(4),
+                delay: draw(3) as u64,
+            };
+            let shape = Shape {
+                experts,
+                top_k,
+                max_rows: 4,
+            };
+            let mut r = SwapRule::new_pinned(p, shape, &seed, &cards, &pinned)
+                .unwrap()
+                .with_streams(2)
+                .unwrap();
+            if case % 2 == 1 {
+                r.stream_open(1, None, 3.0).unwrap();
+            }
+            for boundary in 1..=60u64 {
+                let rows = 1 + draw(4);
+                let hot = (boundary as usize / 15) * 5;
+                for row in 0..rows {
+                    for layer in 0..layers {
+                        let mut ids: Vec<u32> = Vec::new();
+                        while ids.len() < top_k {
+                            let id = ((hot + draw(6) * draw(experts)) % experts) as u32;
+                            if !ids.contains(&id) {
+                                ids.push(id);
+                            }
+                        }
+                        r.observe(layer, row, &ids).unwrap();
+                    }
+                }
+                let of: Vec<u32> = (0..rows).map(|_| draw(1 + case % 2) as u32).collect();
+                r.end_pass_by(KeptRows::prefix(1 + draw(rows)), &of)
+                    .unwrap();
+                let mut want = r.clone();
+                want.land(boundary);
+                let planned = want.since >= p.every;
+                r.plan(boundary).unwrap();
+                if !planned {
+                    continue;
+                }
+                want.blend();
+                let want = pairs_by_ranking_all(&want);
+                assert_eq!(r.pairs, want, "case {case}, boundary {boundary}: {p:?}");
+                plans += 1;
+                pairs += want.len();
+                skipped += layers
+                    - (0..layers)
+                        .filter(|l| want.iter().any(|w| w.layer == *l))
+                        .count();
+            }
+        }
+        assert!(
+            plans > 5_000 && pairs > 5_000 && skipped > 5_000,
+            "{plans} plans, {pairs} pairs, {skipped} layers without one"
+        );
     }
 
     /// A pass of one row per entry of `row_stream`, ended by stream and

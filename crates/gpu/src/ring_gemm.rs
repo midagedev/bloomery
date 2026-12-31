@@ -7,6 +7,7 @@
 
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::arch::place_hybrid::{RingForms, ring_pass_bytes_in};
+use model::placement::kernels::attention::Forms;
 
 use crate::card_leg::ExpertInput;
 use crate::card_leg::{RouteBlock, RouteIo};
@@ -18,80 +19,96 @@ use crate::{FaultSink, Gpu, GpuError};
 
 const WHAT: &str = "ring_gemm::RingGemm";
 
-/// One form's rows: q8 blocks of 32 or the grouped GEMM's q8_1 blocks of 128, by the stack's type;
-/// the 32-block form holds the native FP4 planes beside its q8 blocks where an NVFP4 stack reads
-/// the role.
-pub(crate) enum Rows {
-    Blocks32(Box<GemmAct32>),
-    Q128(Box<GemmAct>),
+/// A role's rows in the forms its stacks' route GEMMs read, by their types: the grouped GEMM's q8_1
+/// blocks of 128, the q8 blocks of 32, or both where the role's layers mix them; the 32-block form
+/// holds the native FP4 planes beside its q8 blocks where an NVFP4 stack reads the role.
+pub(crate) struct Rows {
+    q128: Option<Box<GemmAct>>,
+    blocks32: Option<Box<GemmAct32>>,
+}
+
+/// One form alone: the q8 blocks of 32 when `blocks32`, else the q8_1 blocks of 128.
+const fn one_form(blocks32: bool) -> Forms {
+    Forms {
+        q128: !blocks32,
+        q32: blocks32,
+        fp4: false,
+    }
 }
 
 impl Rows {
-    /// `cols` rows of `k` values in the 32-block form when `blocks32`, else the 128-block one;
-    /// with the native FP4 planes beside the 32-block form's q8 blocks when `nvfp4` (an NVFP4
-    /// stack reads the role, so its route GEMMs take the native FP4 product over them). A build
-    /// without the product, or a `k` no multiple of 64, leaves the q8 blocks alone.
+    /// `cols` rows of `k` values in each of `forms`; with the native FP4 planes beside the 32-block
+    /// form's q8 blocks when `forms.fp4` (an NVFP4 stack reads the role, so its route GEMMs take
+    /// the native FP4 product over them). A build without the product, or a `k` no multiple of 64,
+    /// leaves the q8 blocks alone.
     pub(crate) fn new(
         stream: &CudaStream,
         cols: usize,
         k: usize,
-        (blocks32, nvfp4): (bool, bool),
+        forms: Forms,
     ) -> Result<Rows, GpuError> {
-        Ok(if blocks32 {
-            let act = if nvfp4 {
-                GemmAct32::new_routed(stream, cols, k)?
-            } else {
-                GemmAct32::new(stream, cols, k)?
-            };
-            Rows::Blocks32(Box::new(act))
+        let q128 = if forms.q128 {
+            Some(Box::new(GemmAct::new(stream, cols, k)?))
         } else {
-            Rows::Q128(Box::new(GemmAct::new(stream, cols, k)?))
-        })
+            None
+        };
+        let blocks32 = match (forms.q32, forms.fp4) {
+            (true, true) => Some(Box::new(GemmAct32::new_routed(stream, cols, k)?)),
+            (true, false) => Some(Box::new(GemmAct32::new(stream, cols, k)?)),
+            (false, _) => None,
+        };
+        Ok(Rows { q128, blocks32 })
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        match self {
-            Rows::Blocks32(a) => a.bytes(),
-            Rows::Q128(a) => a.bytes(),
-        }
+        self.q128.as_deref().map_or(0, GemmAct::bytes)
+            + self.blocks32.as_deref().map_or(0, GemmAct32::bytes)
     }
 
-    /// The rows as the route block reads them: the 128-block form or the 32-block one.
+    /// The rows as the route block reads them, each form where it is held: the block reads its
+    /// stacks' own.
     pub(crate) fn parts(&self) -> (Option<&GemmAct>, Option<&GemmAct32>) {
-        match self {
-            Rows::Q128(a) => (Some(&**a), None),
-            Rows::Blocks32(a) => (None, Some(&**a)),
-        }
+        (self.q128.as_deref(), self.blocks32.as_deref())
     }
 
     /// The rows as the route block writes them.
     pub(crate) fn parts_mut(&mut self) -> (Option<&mut GemmAct>, Option<&mut GemmAct32>) {
-        match self {
-            Rows::Q128(a) => (Some(&mut **a), None),
-            Rows::Blocks32(a) => (None, Some(&mut **a)),
-        }
+        (self.q128.as_deref_mut(), self.blocks32.as_deref_mut())
     }
 
     /// The native FP4 planes of the 32-block form on or off ([`GemmAct32::set_native`]); the
     /// 128-block form has none.
     pub(crate) fn set_native(&mut self, on: bool) {
-        if let Rows::Blocks32(a) = self {
+        if let Some(a) = self.blocks32.as_deref_mut() {
             a.set_native(on);
         }
     }
 
-    /// The `m` rows of `x` quantized into this form. Asynchronous on the caller's stream.
+    /// The `m` rows of `x` quantized into the form a block's gate and up read: the q8 blocks of 32
+    /// when `blocks32` ([`RouteBlock::reads_blocks32`]), else the q8_1 blocks of 128. A form the
+    /// rows do not hold is refused by name. Asynchronous on the caller's stream.
     pub(crate) fn enqueue_quantize(
         &mut self,
         gpu: &Gpu,
         g32: &Gemm32Kernels,
-        x: &DeviceBuffer<f32>,
-        m: usize,
+        (x, m): (&DeviceBuffer<f32>, usize),
+        blocks32: bool,
         fault: FaultSink,
     ) -> Result<(), GpuError> {
-        match self {
-            Rows::Blocks32(a) => g32.enqueue_quantize_gemm32(gpu.stream(), x, m, a, fault),
-            Rows::Q128(a) => gpu.enqueue_quantize_gemm(x, m, a, fault),
+        match (
+            blocks32,
+            self.blocks32.as_deref_mut(),
+            self.q128.as_deref_mut(),
+        ) {
+            (true, Some(a), _) => g32.enqueue_quantize_gemm32(gpu.stream(), x, m, a, fault),
+            (false, _, Some(a)) => gpu.enqueue_quantize_gemm(x, m, a, fault),
+            _ => Err(GpuError::shape(
+                "ring_gemm::Rows",
+                format!(
+                    "rows for a gate and up that read blocks of {}, which the pass holds no form of",
+                    if blocks32 { 32 } else { 128 }
+                ),
+            )),
         }
     }
 }
@@ -105,6 +122,8 @@ pub(crate) struct RingGemm {
     u: DeviceBuffer<f32>,
     h: Rows,
     route: GemmRoute,
+    /// The one form `x` holds: the q8 blocks of 32, else the q8_1 blocks of 128.
+    gate_up32: bool,
     cap: usize,
     slots: usize,
     protection: Option<Protection>,
@@ -126,11 +145,12 @@ impl RingGemm {
         // The ring pass's route GEMMs read the q8 blocks alone: `RingForms` names no native
         // FP4 form.
         let ring = RingGemm {
-            x: Rows::new(stream, cap, n, (forms.gate_up32, false))?,
+            x: Rows::new(stream, cap, n, one_form(forms.gate_up32))?,
             g: DeviceBuffer::zeroed(stream, slots * ff)?,
             u: DeviceBuffer::zeroed(stream, slots * ff)?,
-            h: Rows::new(stream, slots, ff, (forms.down32, false))?,
+            h: Rows::new(stream, slots, ff, one_form(forms.down32))?,
             route: GemmRoute::new(stream, slots, half_slots)?,
+            gate_up32: forms.gate_up32,
             cap,
             slots,
             protection: None,
@@ -204,7 +224,8 @@ impl RingGemm {
                 format!("a batch of {m} rows in buffers of {}", self.cap),
             ));
         }
-        self.x.enqueue_quantize(gpu, g32, x, m, fault)
+        self.x
+            .enqueue_quantize(gpu, g32, (x, m), self.gate_up32, fault)
     }
 
     /// Landing batch `batch` of a half: its route table from the pass's routed `ids` (`n_slots`

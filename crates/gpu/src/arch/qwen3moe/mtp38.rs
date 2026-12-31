@@ -33,7 +33,9 @@
 //! row) or `q8_0_gemv_ids_mcol`, over a BF16 `output` `bf16_gemv_ids` (`bf16_gemv_ids_vec` at a
 //! hidden width a multiple of 256, the walk the full head takes), and
 //! over a Q6_K `output` its quantize and `q6k_gemv_ids` pair
-//! (`crate::q6k_ids`):
+//! (`crate::q6k_ids`), and over any other type of the kernel table's head entry (Q5_K, Q4_K,
+//! NVFP4, …) the same quantize and the dense matmul of its type (`site::kgemv_rows`), a listed
+//! head of one the row-list launches read its `_ids` entry (`crate::head_rows`):
 //! - the target's embedding rows (`embed_rows_q8_0` or `embed_rows_bf16`,
 //!   the borrowed `token_embd`), the input pack (`mtp_input`: `rms(e)·enorm` beside
 //!   `rms(h)·hnorm` over all four streams, a row's four `[e | h_s]`), and
@@ -62,7 +64,8 @@
 //!   `q8_0_gemv_ids_mcol` past one row; [`DraftHead::Rows`]); a Q6_K one
 //!   quantizes the head's input rows to q8_1 in the arena first (one launch
 //!   a Q8_0 walk has not), then reads its rows, full or listed, through
-//!   `q6k_gemv_ids`/`_mcol` — and
+//!   `q6k_gemv_ids`/`_mcol`; one of another type quantizes the walk's rows the same way and
+//!   reads every row, a list over it refused at open — and
 //!   `argmax_p_rows_fault`, which names each
 //!   row's token and the draft's largest probability among the head's rows;
 //! - the last row's token and streams copied beside the arena, where the
@@ -130,12 +133,12 @@ use crate::graph::Graph;
 use crate::hc_gated::{
     Before, HcMatrix, HcScratch, HcWideScratch, SiteWeights, Streams, WideMixArgs,
 };
+use crate::head_rows::{RowListArgs, RowListKernels};
 use crate::host::handoff::Places;
 use crate::kv_format::KvQ8;
 use crate::media::{CallRows, widen_bf16};
 use crate::model::lookup::{f32_gain, f32_tensor};
 use crate::mtp::{ArgmaxPArgs, MtpInputArgs};
-use crate::q6k_ids::{Q6kIdsArgs, Q6kIdsKernels};
 use crate::q8f32::{
     Bf16GemvIdsArgs, E4m3GemvArgs, E4m3Scales, E4m3Weight, GemvOut, Mxfp8GemvIdsArgs,
     Q8_0GemvIdsArgs, SelArgs,
@@ -143,7 +146,7 @@ use crate::q8f32::{
 use crate::q38::{EmbedArgs, EmbedRows, OutGateArgs, SharedAddArgs};
 use crate::room::{Given, Roomed, SharedPages};
 use crate::route_softmax::{RouterDims, RouterOut};
-use crate::site::{self, WideIn, WideKernels};
+use crate::site::{self, ByNameKernels, SiteTy, WideIn, WideKernels};
 use crate::tensor::{Q8Act, Window, WindowMut};
 use crate::upload::pool_map;
 use crate::weights::{DevWeight, Weights};
@@ -172,13 +175,21 @@ pub struct BorrowedPlanes {
 
 /// The target's `output` read in place: its Q8_0 or MXFP8 planes, BF16
 /// words, or Q6_K word plane's device addresses, with the
-/// row width and rows the gemv reads.
+/// row width and rows the gemv reads, or the first plane's of any other type the
+/// kernel table's head entry names, which the dense matmul of its type reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BorrowedHead {
     Q8_0(BorrowedPlanes),
     Mxfp8(BorrowedPlanes),
     Bf16(BorrowedPlanes),
     Q6K {
+        name: String,
+        plane: u64,
+        k: usize,
+        rows: usize,
+    },
+    Site {
+        ty: SiteTy,
         name: String,
         plane: u64,
         k: usize,
@@ -204,6 +215,11 @@ pub enum HeadOut<'w> {
     Bf16 {
         w: &'w DeviceTensor<u32>,
     },
+    /// Every other type the head table names: the weight `site::kgemv_rows` reads by name.
+    Site {
+        ty: SiteTy,
+        weight: &'w DevWeight,
+    },
 }
 
 /// The head's row → vocabulary id map, one word a vocabulary id: with a row
@@ -228,8 +244,9 @@ pub struct Mtp38 {
     /// `token_embd`, then `output` in the form its walk launches.
     embd: BorrowedPlanes,
     head_w: BorrowedHead,
-    /// The Q6_K head's row-map gemv, loaded with the body.
-    q6k_ids: Q6kIdsKernels,
+    /// The products of a head that reads q8_1 rows over the list's rows, a Q6_K
+    /// one's over all of them too; loaded with the body.
+    row_list: RowListKernels,
     /// The layer's `blk.` index in the draft file.
     index: u32,
     geo: Geo38,
@@ -525,6 +542,17 @@ impl Mtp38 {
                 rows: None,
             },
             HeadSet::List { ids, .. } => {
+                if let BorrowedHead::Site { ty, name, .. } = &head_w
+                    && !model::placement::kernels::head_rows(ty.ggml())
+                {
+                    return Err(GpuError::shape(
+                        WHAT,
+                        format!(
+                            "a row list over the target's {name}, {}, which no row-list launch reads",
+                            ty.ggml()
+                        ),
+                    ));
+                }
                 if let Some(&id) = ids.iter().find(|&&id| id as usize >= vocab) {
                     return Err(GpuError::shape(
                         WHAT,
@@ -567,7 +595,7 @@ impl Mtp38 {
             head,
             embd,
             head_w,
-            q6k_ids: Q6kIdsKernels::load(gpu.context())?,
+            row_list: RowListKernels::load(gpu.context())?,
             index: d.index,
             geo,
             ctx,
@@ -613,15 +641,17 @@ impl Mtp38 {
 
     /// The target's matrices the draft reads, with the device addresses
     /// each holds at open: `token_embd`'s and a Q8_0 head's two planes, a
-    /// Q6_K head's word plane and a zero.
+    /// K-quant or NVFP4 head's first plane and a zero.
     #[must_use]
     pub fn borrowed_planes(&self) -> [BorrowedPlanes; 2] {
         let head = match &self.head_w {
             BorrowedHead::Q8_0(b) | BorrowedHead::Mxfp8(b) | BorrowedHead::Bf16(b) => b.clone(),
-            BorrowedHead::Q6K { name, plane, .. } => BorrowedPlanes {
-                name: name.clone(),
-                planes: [*plane, 0],
-            },
+            BorrowedHead::Q6K { name, plane, .. } | BorrowedHead::Site { name, plane, .. } => {
+                BorrowedPlanes {
+                    name: name.clone(),
+                    planes: [*plane, 0],
+                }
+            }
         };
         [self.embd.clone(), head]
     }
@@ -672,6 +702,34 @@ impl Mtp38 {
                         format!(
                             "{name} is not the Q6_K word plane of {rows} rows of {k} values at \
                              {plane:#x} the draft was opened beside"
+                        ),
+                    ));
+                }
+            },
+            BorrowedHead::Site {
+                ty,
+                name,
+                plane,
+                k,
+                rows,
+            } => match target.get(name) {
+                Some(dw)
+                    if site::of_resident(dw) == Some(*ty)
+                        && (dw.k(), dw.rows()) == (*k, *rows)
+                        && site_plane(dw) == Some(*plane) =>
+                {
+                    HeadOut::Site {
+                        ty: *ty,
+                        weight: dw,
+                    }
+                }
+                _ => {
+                    return Err(GpuError::shape(
+                        WHAT,
+                        format!(
+                            "{name} is not the {} matrix of {rows} rows of {k} values at \
+                             {plane:#x} the draft was opened beside",
+                            ty.ggml()
                         ),
                     ));
                 }
@@ -989,9 +1047,31 @@ fn borrowed_planes(
     }
 }
 
+/// The address of the plane [`site::kgemv_rows`] reads of a K-quant or NVFP4 matrix, `None` for a
+/// weight of another form.
+fn site_plane(dw: &DevWeight) -> Option<u64> {
+    match dw {
+        DevWeight::KQuant { w, .. } => Some(w.buf().cu_deviceptr()),
+        DevWeight::Nvfp4 { qs, .. } => Some(qs.buf().cu_deviceptr()),
+        _ => None,
+    }
+}
+
+/// The family whose dense matmul projects the draft's head from `dw`: a type the kernel table's
+/// head entry names, resident in the form [`site::kgemv`] reads, over q8_1 rows. The plan's half
+/// is `mtp::output_form`.
+fn site_head(dw: &DevWeight) -> Option<SiteTy> {
+    let ty = site::of_resident(dw)?;
+    let reads = model::placement::kernels::head(ty.ggml()).is_some()
+        && site::kgemv_order(ty).is_some()
+        && site::reads_at(ty, dw.k()) == site::Form::Q8x128;
+    reads.then_some(ty)
+}
+
 /// `name` of the target's weights `w`, resident as the head's read form over
 /// a `[hidden, vocab]` matrix: its Q8_0 or MXFP8 planes, BF16 words, or Q6_K
-/// word plane with the row width and rows the gemv reads.
+/// word plane with the row width and rows the gemv reads, or another type the
+/// kernel table's head entry names ([`site_head`]).
 fn borrowed_head(
     w: &Weights,
     name: String,
@@ -1023,14 +1103,23 @@ fn borrowed_head(
         }),
         _ => {
             let (k, rows) = (dw.k(), dw.rows());
-            Err(GpuError::shape(
-                WHAT,
-                format!(
-                    "the target's {name} is {rows} rows of {k} values in another format than \
-                     Q8_0, MXFP8, Q6_K or BF16; the draft reads a [{hidden}, {vocab}] matrix of one of \
-                     them"
-                ),
-            ))
+            match (site_head(dw), site_plane(dw)) {
+                (Some(ty), Some(plane)) if (k, rows) == (hidden, vocab) => Ok(BorrowedHead::Site {
+                    ty,
+                    name,
+                    plane,
+                    k,
+                    rows,
+                }),
+                _ => Err(GpuError::shape(
+                    WHAT,
+                    format!(
+                        "the target's {name} is {rows} rows of {k} values in a form the draft's \
+                         head does not read; it reads a [{hidden}, {vocab}] matrix of MXFP8, {}",
+                        model::arch::qwen35moe::mtp::output_types()
+                    ),
+                )),
+            }
         }
     }
 }
@@ -1273,16 +1362,16 @@ const EH_COLS: usize = 8;
 /// two, the gate and the output projection; the feed-forward site's mix
 /// (3), the router and the places, the routed gate, up, SwiGLU and down,
 /// the slots' sum, the shared expert's four and its gated sum; the head
-/// site's mix (3), the projection — a Q6_K head's quantize launch before
-/// it, `q6k_head` — and the argmax; the two copies of the last row. A Q6_K
-/// walk holds one launch more than a Q8_0 one.
+/// site's mix (3), the projection's `head` launches and the argmax; the two
+/// copies of the last row. `head` is 1 for a head that reads the f32 rows, 2 for one
+/// that quantizes them first, and 3 for one of those whose matmul writes a column
+/// after the other (`site::kgemv_order`) past one row, the copy into rows its third.
 #[must_use]
-pub fn walk_launches(m: usize, q6k_head: bool) -> usize {
+pub fn walk_launches(m: usize, head: usize) -> usize {
     2 + (4 * m).div_ceil(EH_COLS)
         + (3 + 3 + 1 + 2 + 1 + 1)
         + (3 + 2 + 4 + 1 + 4 + 1)
-        + (3 + 1 + 1)
-        + usize::from(q6k_head)
+        + (3 + head + 1)
         + 2
 }
 
@@ -1767,10 +1856,12 @@ struct MtpArena {
     sh_h: DeviceBuffer<f32>,
     sh_y: DeviceBuffer<f32>,
     head_x: DeviceBuffer<f32>,
-    /// The head's input rows quantized to q8_1: a Q6_K head's projection
+    /// The head's input rows quantized to q8_1: a K-quant or NVFP4 head's projection
     /// reads them ([`MTP_ROWS`] columns of the hidden width); `None` for a
-    /// Q8_0 head, whose projection reads the f32 rows.
+    /// Q8_0, MXFP8 or BF16 head, whose projection reads the f32 rows.
     head_act: Option<Q8Act>,
+    /// A full [`BorrowedHead::Site`] head's matmul.
+    head_site: Option<HeadSite>,
     /// The head's logits, `[row][m]` as the gemv writes them, for the full
     /// vocabulary.
     logits: DeviceBuffer<f32>,
@@ -1792,15 +1883,49 @@ struct MtpArena {
     vocab: usize,
 }
 
+/// What a full [`BorrowedHead::Site`] head's projection holds beside its activation: the dense
+/// matmuls, and the logits as a token-major one writes them past one row, `MTP_ROWS · vocab`.
+struct HeadSite {
+    k: ByNameKernels,
+    cols: DeviceBuffer<f32>,
+}
+
+/// The buffers a head's projection asks of the arena beside its input rows and logits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeadNeeds {
+    /// It reads the f32 rows.
+    Rows,
+    /// It reads them quantized to q8_1.
+    Act,
+    /// It reads them quantized to q8_1, through [`HeadSite`].
+    Site,
+}
+
+impl HeadNeeds {
+    /// What `head` asks for over the whole matrix, or `listed`, over a list's rows, whose launch
+    /// writes the logits as they are read.
+    fn of(head: &BorrowedHead, listed: bool) -> HeadNeeds {
+        match head {
+            BorrowedHead::Q8_0(_) | BorrowedHead::Mxfp8(_) | BorrowedHead::Bf16(_) => {
+                HeadNeeds::Rows
+            }
+            BorrowedHead::Q6K { .. } => HeadNeeds::Act,
+            BorrowedHead::Site { .. } if listed => HeadNeeds::Act,
+            BorrowedHead::Site { .. } => HeadNeeds::Site,
+        }
+    }
+}
+
 impl MtpArena {
     fn new(
-        stream: &CudaStream,
+        gpu: &Gpu,
         g: Geo38,
         dims: RouterDims,
         vocab: usize,
-        head_act: bool,
+        head: HeadNeeds,
         store_rows: usize,
     ) -> Result<MtpArena, GpuError> {
+        let stream = gpu.stream();
         let r = MTP_ROWS;
         let f = |n: usize| DeviceBuffer::<f32>::zeroed(stream, n);
         let u = |n: usize| DeviceBuffer::<u32>::zeroed(stream, n);
@@ -1848,7 +1973,17 @@ impl MtpArena {
             sh_h: f(r * g.ff)?,
             sh_y: f(r * h)?,
             head_x: f(r * h)?,
-            head_act: head_act.then(|| Q8Act::with_k(stream, r, h)).transpose()?,
+            head_act: match head {
+                HeadNeeds::Rows => None,
+                HeadNeeds::Act | HeadNeeds::Site => Some(Q8Act::with_k(stream, r, h)?),
+            },
+            head_site: match head {
+                HeadNeeds::Rows | HeadNeeds::Act => None,
+                HeadNeeds::Site => Some(HeadSite {
+                    k: ByNameKernels::load(gpu)?,
+                    cols: f(r * vocab)?,
+                }),
+            },
             logits: f(r * vocab)?,
             out: u(2 * r + 2)?,
             done: u(1)?,
@@ -1908,6 +2043,10 @@ impl MtpArena {
             &self.logits,
         ];
         let act = self.head_act.as_ref().map_or(0, Q8Act::device_bytes);
+        let site = self
+            .head_site
+            .as_ref()
+            .map_or(0, |s| s.k.device_bytes() + s.cols.num_bytes());
         let u32s = [
             &self.own_id,
             &self.pos,
@@ -1922,6 +2061,7 @@ impl MtpArena {
         f32s.iter().map(|b| b.num_bytes()).sum::<usize>()
             + u32s.iter().map(|b| b.num_bytes()).sum::<usize>()
             + act
+            + site
             + self.inbox.bytes()
             + self.route.bytes()
             + self.st.bytes()
@@ -2026,13 +2166,12 @@ impl Mtp38 {
     /// cover the store's positions, with a store walk of `store_rows` rows
     /// (the plan's, [`MtpPlan::store`](model::arch::qwen35moe::place::MtpPlan)),
     /// held to `arena` device bytes — the plan's count
-    /// ([`model::arch::qwen35moe::place::mtp_arena_bytes`] and, for a
-    /// Q6_K head,
-    /// [`model::arch::qwen35moe::place::mtp_head_act_bytes`]). Load-time
+    /// ([`model::arch::qwen35moe::place::mtp_arena_bytes`] and the head's own,
+    /// [`model::arch::qwen35moe::place::mtp_head_bytes`]). Load-time
     /// only.
     pub(super) fn arm(
         &mut self,
-        stream: &CudaStream,
+        gpu: &Gpu,
         dims: RouterDims,
         (vocab, rope_rows): (usize, usize),
         (store_rows, arena): (usize, u64),
@@ -2073,8 +2212,8 @@ impl Mtp38 {
                 ));
             }
         }
-        let q6k = matches!(self.head_w, BorrowedHead::Q6K { .. });
-        let a = MtpArena::new(stream, self.geo, dims, vocab, q6k, store_rows)?;
+        let needs = HeadNeeds::of(&self.head_w, self.head_map().is_some());
+        let a = MtpArena::new(gpu, self.geo, dims, vocab, needs, store_rows)?;
         let got = a.bytes() as u64;
         if got != arena {
             return Err(GpuError::shape(
@@ -2083,7 +2222,7 @@ impl Mtp38 {
             ));
         }
         self.a = Some(a);
-        stream.synchronize()?;
+        gpu.stream().synchronize()?;
         Ok(())
     }
 
@@ -2125,6 +2264,10 @@ impl Mtp38 {
             &mut a.route.weights,
         ] {
             b.copy_from_host(stream, &vec![f32::NAN; b.len()])?;
+        }
+        if let Some(site) = a.head_site.as_mut() {
+            let nan = vec![f32::NAN; site.cols.len()];
+            site.cols.copy_from_host(stream, &nan)?;
         }
         for b in [
             &mut a.pos,
@@ -3157,7 +3300,7 @@ impl Mtp38 {
             geo,
             ctx,
             a,
-            q6k_ids,
+            row_list,
             ..
         } = self;
         let a = a
@@ -3329,6 +3472,7 @@ impl Mtp38 {
             HeadOut::Q8_0 { d, .. } => d.rows(),
             HeadOut::Mxfp8 { qs, .. } => qs.rows(),
             HeadOut::Q6K { w } | HeadOut::Bf16 { w } => w.rows(),
+            HeadOut::Site { weight, .. } => weight.rows(),
         };
         let (rows, map) = match head {
             DraftHead::Full => (full_rows, None),
@@ -3416,9 +3560,10 @@ impl Mtp38 {
                     GpuError::state(WHAT, "the head's q8_1 activation (a Q6_K head's arena)")
                 })?;
                 gpu.enqueue_quantize_q8_1_head(&a.head_x, act)?;
-                q6k_ids.enqueue_gemv_q6k_ids(
+                row_list.enqueue(
                     stream,
-                    Q6kIdsArgs {
+                    GgmlType::Q6_K,
+                    RowListArgs {
                         w: out_w,
                         act,
                         map,
@@ -3429,6 +3574,50 @@ impl Mtp38 {
                         fault: sink,
                     },
                 )?;
+            }
+            HeadOut::Site { ty, weight } => {
+                let act = a.head_act.as_mut().ok_or_else(|| {
+                    GpuError::state(WHAT, "the head's q8_1 activation (Mtp38::arm)")
+                })?;
+                act.take_cols(m)?;
+                gpu.enqueue_quantize_q8_1_head(&a.head_x, act)?;
+                match (map, weight) {
+                    (None, _) => {
+                        let site = a.head_site.as_mut().ok_or_else(|| {
+                            GpuError::state(WHAT, "the full head's matmul (Mtp38::arm)")
+                        })?;
+                        let name = model::arch::qwen35moe::names::output();
+                        site::kgemv_rows(
+                            gpu,
+                            &site.k,
+                            (ty, c.tw, &name),
+                            act,
+                            sink,
+                            &mut site.cols,
+                            &mut lg,
+                        )?;
+                    }
+                    (Some(_), DevWeight::KQuant { w: out_w, .. }) => row_list.enqueue(
+                        stream,
+                        ty.ggml(),
+                        RowListArgs {
+                            w: out_w,
+                            act,
+                            map,
+                            no_map: &a.no_map,
+                            rows,
+                            m,
+                            y: &mut lg,
+                            fault: sink,
+                        },
+                    )?,
+                    (Some(_), _) => {
+                        return Err(GpuError::state(
+                            WHAT,
+                            "a full head (no list is read of this form)",
+                        ));
+                    }
+                }
             }
         }
         k.mtp.enqueue_argmax_p_rows_fault(

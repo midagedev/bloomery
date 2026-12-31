@@ -10,17 +10,18 @@ use super::gemm32::{raster_group, raster32};
 use super::grouped::{
     B_COL_W, B_STAGE_W, GEMM_BM, GEMM_NT, GEMM_THREADS, IQ1M_SB_BYTES, IQ1S_SB_BYTES,
     IQ2S_SB_BYTES, IQ2XS_SB_BYTES, IQ2XXS_SB_BYTES, IQ3S_QH, IQ3S_QS, IQ3S_SB_BYTES, IQ3S_SCALES,
-    IQ3S_SIGNS, IQ3XXS_SB_BYTES, IQ4XS_SB_WORDS, Q2K_SB_WORDS, Q3K_D, Q3K_QS, Q3K_SB_BYTES,
-    Q3K_SCALES, Q4K_SB_BYTES, Q4K_SB_WORDS, Q5K_SB_WORDS, Q6K_D, Q6K_QH, Q6K_SB_BYTES, Q6K_SCALES,
-    S8_STAGE, VOTE_WORDS, WT_ROW_W, WT_STAGE_W, WT5_ROW_W, WT5_W, iq1m_lane, iq1s_lane, iq2s_lane,
-    iq2xs_lane, iq2xxs_lane, iq3s_lane, iq3xxs_lane, iq4xs_scale, q2k_mins, q2k_scaled, q3k_code,
-    q3k_scale_word, q5k_code, sbyte, ubyte, win,
+    IQ3S_SIGNS, IQ3XXS_SB_BYTES, IQ4XS_SB_WORDS, Q1_0_SB_BYTES, Q2K_SB_WORDS, Q3K_D, Q3K_QS,
+    Q3K_SB_BYTES, Q3K_SCALES, Q4K_SB_BYTES, Q4K_SB_WORDS, Q5K_SB_WORDS, Q6K_D, Q6K_QH,
+    Q6K_SB_BYTES, Q6K_SCALES, S8_STAGE, VOTE_WORDS, WT_ROW_W, WT_STAGE_W, WT5_ROW_W, WT5_W,
+    iq1m_lane, iq1s_lane, iq2s_lane, iq2xs_lane, iq2xxs_lane, iq3s_lane, iq3xxs_lane, iq4xs_scale,
+    q1_0_lane, q2k_mins, q2k_scaled, q3k_code, q3k_scale_word, q5k_code, sbyte, ubyte, win,
 };
 use super::route::{
     GEMM_MAX_EXPERTS, NO_EXPERT, ROUTE_HIST, ROUTE_THREADS, ROUTE_WARPS, route_id, scan_parts,
     scan_word, tile_parts, tile_word,
 };
 use super::swiglu::swiglu_quant_block;
+use super::wide::{DenseForm, WideKernels};
 use super::{GEMM_BN, GEMM_SLOT_CAP};
 use crate::GpuError;
 use crate::fault::{FaultSink, FaultSite};
@@ -41,6 +42,7 @@ mod gemm_kernels {
     use crate::cores::{q4k_scale_min, q6k_dequant};
     use crate::flash::half_bits_to_f32;
     use crate::iq::{iq1m_scale_bits, iq4_word};
+    use crate::kquant::q8_0::q8_0_code;
     use cuda_device::async_copy::{
         cp_async_ca_4, cp_async_cg_16, cp_async_commit_group, cp_async_wait_group,
     };
@@ -1321,6 +1323,59 @@ mod gemm_kernels {
         );
     }
 
+    /// [`gemm_iq1s`] for a Q1_0 stack: `36 · n_sb` bytes a row, two 18-byte
+    /// blocks of 128 values a super-block and every super-block word-aligned.
+    /// The weights are `±1` with no integer scale, and each half has its own `d`
+    /// (`grouped.rs`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            4 * w.len() >= n_experts * rows * 36 * n_sb,
+            q6.len() >= act_cols * 128 * half_it,
+            s8.len() >= act_cols * 8 * n_sb,
+            d8.len() >= act_cols * 2 * n_sb,
+            cols.len() >= n_slots,
+            tiles.len() >= 2 * max_tiles,
+            n_tiles.len() >= 2,
+            y.len() >= n_slots * rows
+        )
+    )]
+    pub fn gemm_q1_0(
+        w: &[u32],
+        q6: &[u32],
+        s8: &[i32],
+        d8: &[f32],
+        cols: &[u32],
+        tiles: &[u32],
+        n_tiles: &[u32],
+        n_experts: u32,
+        rows: u32,
+        n_sb: u32,
+        half_it: u32,
+        act_cols: u32,
+        n_slots: u32,
+        max_tiles: u32,
+        slot_div: u32,
+        row_tiles: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        gemm_block!(
+            dec: q1_0_dec,
+            wst: wst_direct(),
+            walk: plain,
+            sb_units: Q1_0_SB_BYTES,
+            params: (w, q6, s8, d8, cols, tiles, n_tiles, n_experts, rows, n_sb, half_it,
+                act_cols, n_slots, max_tiles, slot_div, row_tiles, y),
+        );
+    }
+
     /// [`gemm_q6k`] for an IQ3_XXS stack: the file's byte stream, `98 · n_sb`
     /// bytes a row, as u32 words padded at the end to a whole word; a
     /// super-block may start at 2 mod 4. The decode names its grid entries
@@ -1765,8 +1820,12 @@ mod gemm_kernels {
 /// launches order with the rest of the step and are capturable.
 pub struct GemmKernels {
     pub(super) module: gemm_kernels::LoadedModule,
+    /// The entries of a one-expert table's launches (`wide.rs`).
+    pub(super) wide: WideKernels,
     /// Large stacks go in groups of tiles ([`GemmKernels::load_in_groups`]).
     pub(super) groups: bool,
+    /// The entries a one-expert table's launches take ([`GemmKernels::with_dense_form`]).
+    pub(super) dense: DenseForm,
 }
 
 impl GemmKernels {
@@ -1777,7 +1836,9 @@ impl GemmKernels {
         let module = unsafe { crate::shared_module!(gemm_kernels, ctx)? };
         Ok(GemmKernels {
             module,
+            wide: WideKernels::load(ctx)?,
             groups: false,
+            dense: DenseForm::Rule,
         })
     }
 
@@ -1794,5 +1855,12 @@ impl GemmKernels {
     #[must_use]
     pub fn in_groups(self, groups: bool) -> GemmKernels {
         GemmKernels { groups, ..self }
+    }
+
+    /// The handle whose one-expert launches take `dense`: a gate's or a bench's, to hold the forms against
+    /// each other. The same bits.
+    #[must_use]
+    pub fn with_dense_form(self, dense: DenseForm) -> GemmKernels {
+        GemmKernels { dense, ..self }
     }
 }

@@ -438,6 +438,7 @@ mod tests {
             GgmlType::IQ1_S,
             GgmlType::IQ1_M,
             GgmlType::Q4_0,
+            GgmlType::Q1_0,
         ] {
             assert!(ty.has_dequant(), "{ty}");
         }

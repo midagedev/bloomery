@@ -148,6 +148,20 @@ const LETS: &[&str] = &[
     "quantize_q8_1_cols4",
 ];
 
+/// Of [`EARLY`], the entries with loads whose address is made of a slice of each list and that only a settled slice may
+/// have: ahead of the wait, or `ld.global.nc`. How many each holds, every one the routers' BF16 weight ahead of their
+/// wait, whose rows the compiler steps through by their distance from the input's: one more is a load to read in the PTX
+/// before it is counted here.
+///
+/// PIN(2026-12-31): of the sm_120a module, [derived] from a scan of its PTX: the only loads of either entry ahead of the
+/// wait are plain, in two groups of 16, one the weight's own and one of both slices. The mixed loads of `hc_narrow_down_4`
+/// (8) and `q8_0_w8a16` (16) are plain and behind it, right for either slice.
+#[cfg(test)]
+const MIXED: &[(&str, usize)] = &[
+    ("qwen35moe_router_pairs_512_bf16", 16),
+    ("qwen35moe_router_pairs_bf16", 16),
+];
+
 /// `BLOOMERY_OVERLAP`, read once a process where the first graph is captured: whether the captured edges become
 /// programmatic. `off` keeps them, over the same module, so the two are arms of one binary.
 fn asked() -> Result<bool, GpuError> {
@@ -311,7 +325,7 @@ pub(crate) fn overlap(graph: sys::CUgraph) -> Result<usize, GpuError> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{EARLY, Early, JOINS, LETS, set_up_early, starts_early};
+    use super::{EARLY, Early, JOINS, LETS, MIXED, set_up_early, starts_early};
     use crate::graph::Graph;
     use crate::q8f32::{Bf16GemvMcolArgs, GemvOut};
     use crate::{DeviceBufferRaw, DeviceTensor, Gpu, GpuError};
@@ -553,42 +567,49 @@ pub(crate) mod tests {
         assert_eq!(set(&["q", SHARED], &[(0, 1, false)]), on(&[]));
     }
 
+    /// Every entry of the crate's PTX in the running binary, by its name, to the end of its body: the bundles' own, or in
+    /// a binary packed with their cubins (`tools/oxart-pack.sh`) the PTX it keeps beside them.
+    pub(crate) fn compiled() -> Vec<(String, String)> {
+        use cuda_host::embedded::{ArtifactPayloadKind, artifact_bundles_from_current_exe};
+        let exe = std::env::current_exe().expect("the test binary");
+        let mut entries = Vec::new();
+        for b in &artifact_bundles_from_current_exe().expect("the test binary's bundles") {
+            let own = b.payload(ArtifactPayloadKind::Ptx).map(<[u8]>::to_vec);
+            let text = own.or_else(|| crate::file_ptx(&exe, &b.name).expect("the packed PTX"));
+            let text = String::from_utf8(text.unwrap_or_default()).expect("PTX is text");
+            for part in text.split("\n.visible .entry ").skip(1) {
+                let name = &part[..part.find('(').expect("an entry's signature")];
+                let body = &part[..part.find("\n}").expect("an entry's end")];
+                entries.push((name.to_owned(), body.to_owned()));
+            }
+        }
+        let n = entries.len();
+        assert!(
+            n > 500,
+            "{n} entries in the binary's PTX: nothing to hold the tables to"
+        );
+        entries
+    }
+
     /// The tables and the compiled code agree both ways: every entry of the crate's PTX that waits is in [`EARLY`], and
     /// every one it names waits and lets its own dependents start; the entries that let theirs start without a wait
     /// are [`LETS`]'; below sm_90 nothing does either. Mutants: a name out of a table, and one put in whose kernel
     /// does not wait.
     #[test]
     fn the_early_entries_are_the_ones_that_wait() {
-        use cuda_host::embedded::{ArtifactPayloadKind, artifact_bundles_from_current_exe};
-        let bundles = artifact_bundles_from_current_exe().expect("the test binary's bundles");
         let (mut waiting, mut letting) = (Vec::new(), Vec::new());
-        let mut entries = 0;
-        for b in &bundles {
-            let Some(text) = b.payload(ArtifactPayloadKind::Ptx) else {
-                continue;
-            };
-            let text = String::from_utf8_lossy(text);
-            for part in text.split("\n.visible .entry ").skip(1) {
-                entries += 1;
-                let name = &part[..part.find('(').expect("an entry's signature")];
-                let body = &part[..part.find("\n}").expect("an entry's end")];
-                let (waits, lets) = (
-                    body.contains("griddepcontrol.wait"),
-                    body.contains("griddepcontrol.launch_dependents"),
-                );
-                assert!(lets || !waits, "{name}: a wait without the trigger");
-                if waits {
-                    waiting.push(name.to_owned());
-                } else if lets {
-                    letting.push(name.to_owned());
-                }
+        for (name, body) in compiled() {
+            let (waits, lets) = (
+                body.contains("griddepcontrol.wait"),
+                body.contains("griddepcontrol.launch_dependents"),
+            );
+            assert!(lets || !waits, "{name}: a wait without the trigger");
+            if waits {
+                waiting.push(name);
+            } else if lets {
+                letting.push(name);
             }
         }
-        if entries == 0 {
-            eprintln!("skip: the binary was packed, so it carries no PTX to read");
-            return;
-        }
-        assert!(entries > 500, "{entries} entries read");
         waiting.sort();
         letting.sort();
         if cfg!(bloomery_grid_wait) {
@@ -695,10 +716,24 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// What is wrong with the loads of the early entry `e`, whose PTX is `text`. A load whose address is made of a slice
-    /// from each group is the settled one's, its index taken over from the other: the written one has a load of its own.
+    /// The bits of [`Load::of`] of the slices of a list.
+    fn mask(slices: &[usize]) -> u64 {
+        slices.iter().fold(0, |m, i| m | 1 << i)
+    }
+
+    /// How many loads of the early entry `e`, whose PTX is `text`, are made of a slice of each list and would be wrong
+    /// for the written one ([`MIXED`]).
+    fn mixed(e: &Early, text: &str) -> usize {
+        let (settled, written) = (mask(e.settled), mask(e.written));
+        let of_both = |l: &&Load| l.of & settled != 0 && l.of & written != 0;
+        let loads = loads(text);
+        let of_both = loads.iter().filter(of_both);
+        of_both.filter(|l| l.nc || !l.waited).count()
+    }
+
+    /// What is wrong with the loads of the early entry `e`, whose PTX is `text`. Which slice a load made of one from each
+    /// list reads is not known here ([`mixed`] counts them): the written one has a load of its own.
     fn faults(e: &Early, text: &str) -> Vec<String> {
-        let mask = |s: &[usize]| s.iter().fold(0u64, |m, i| m | 1 << i);
         let (settled, written) = (mask(e.settled), mask(e.written));
         let loads = loads(text);
         let mut wrong = Vec::new();
@@ -812,40 +847,40 @@ $L__BB0_2:
             ..TINY
         };
         assert!(faults(&unread, &TEXT.replace(".nc", "")).len() == 1);
+        // The second address by its distance from the weight's: both slices', and two loads of it.
+        let both = TEXT.replace("mul.wide.u32 \t%rd8, %r1, 4", "sub.s64 \t%rd8, %rd3, %rd7");
+        assert_eq!(loads(&both)[1], load(3, false, true));
+        assert_eq!((mixed(&TINY, TEXT), mixed(&TINY, &both)), (0, 0));
+        let nc = both.replace("ld.global.b32 \t%r6", "ld.global.nc.b32 \t%r6");
+        assert_eq!(mixed(&TINY, &nc), 1);
+        let ahead = both.replace("\tgriddepcontrol.wait;\n", "");
+        assert_eq!(mixed(&TINY, &ahead), 2);
     }
 
     /// In the compiled early entries every load of a slice that a launch before may still write is one the wait orders,
-    /// and stands behind it. Mutants: a `still_written` out of any early entry (its loads turn `ld.global.nc`); the wait
-    /// of `cols4`'s walk behind its first pass; a slice moved to the other list of [`EARLY`].
+    /// and stands behind it; a load that may be either list's and would be wrong for the written one is one [`MIXED`]
+    /// counts. Mutants: a `still_written` out of any early entry (its loads turn `ld.global.nc`); the wait of `cols4`'s
+    /// walk behind its first pass; a slice moved to the other list of [`EARLY`]; an entry out of [`MIXED`].
     #[test]
     fn the_early_entries_read_what_a_launch_writes_behind_their_wait() {
-        use cuda_host::embedded::{ArtifactPayloadKind, artifact_bundles_from_current_exe};
         if !cfg!(bloomery_grid_wait) {
             eprintln!("skip: no kernel of this build is set up early");
             return;
         }
-        let bundles = artifact_bundles_from_current_exe().expect("the test binary's bundles");
-        let (mut entries, mut seen, mut wrong) = (0, HashSet::new(), Vec::new());
-        for b in &bundles {
-            let Some(text) = b.payload(ArtifactPayloadKind::Ptx) else {
+        let (mut seen, mut wrong) = (HashSet::new(), Vec::new());
+        for (name, text) in compiled() {
+            let Some(e) = EARLY.iter().find(|e| e.entry == name) else {
                 continue;
             };
-            let text = String::from_utf8_lossy(text);
-            for part in text.split("\n.visible .entry ").skip(1) {
-                entries += 1;
-                let name = &part[..part.find('(').expect("an entry's signature")];
-                if let Some(e) = EARLY.iter().find(|e| e.entry == name) {
-                    seen.insert(e.entry);
-                    wrong.extend(faults(
-                        e,
-                        &part[..part.find("\n}").expect("an entry's end")],
-                    ));
-                }
+            seen.insert(e.entry);
+            wrong.extend(faults(e, &text));
+            let (n, held) = (mixed(e, &text), MIXED.iter().find(|m| m.0 == name));
+            let held = held.map_or(0, |m| m.1);
+            if n != held {
+                wrong.push(format!(
+                    "{name}: {n} loads of either list's slice, {held} read in the PTX"
+                ));
             }
-        }
-        if entries == 0 {
-            eprintln!("skip: the binary was packed, so it carries no PTX to read");
-            return;
         }
         assert_eq!(seen.len(), EARLY.len(), "early entries read");
         assert!(

@@ -96,8 +96,6 @@ pub struct Moe {
 pub struct Wide {
     /// `residual.streams`.
     pub streams: usize,
-    /// `residual.max_forget`: a stream keeps at least `1 - max_forget` of itself.
-    pub max_forget: f32,
     /// `residual.fp32`: the streams are f32, and nothing on the way into or out of them rounds to
     /// bf16. A header without the key is false: bf16 streams.
     pub fp32: bool,
@@ -185,7 +183,6 @@ pub const READ: &[&str] = &[
     "expert_weights_norm",
     "expert_bias_space",
     "residual.streams",
-    "residual.max_forget",
     "residual.fp32",
     "logits_fp32",
     "mtp.depth",
@@ -368,14 +365,6 @@ impl Hparams {
                 format!("is {}, above the {} experts", moe.top_k, moe.n_expert),
             ));
         }
-        let max_forget = meta_f32(split, "residual.max_forget")?;
-        if !(max_forget > 0.0 && max_forget < 1.0) {
-            return Err(metadata(
-                split,
-                "residual.max_forget",
-                format!("is {max_forget}, not in (0, 1)"),
-            ));
-        }
         let hp = Hparams {
             n_layer,
             n_trunk,
@@ -392,7 +381,6 @@ impl Hparams {
             moe,
             wide: Wide {
                 streams: n("residual.streams")?,
-                max_forget,
                 fp32: has("residual.fp32") && meta_bool(split, "residual.fp32")?,
             },
             logits_fp32: meta_bool(split, "logits_fp32")?,
@@ -437,6 +425,15 @@ impl Hparams {
             name: name.to_string(),
             detail,
         };
+        if let Some((_, t)) = split
+            .iter_tensors()
+            .find(|(_, t)| t.name.ends_with(names::LOGIT_READ))
+        {
+            let detail = "holds a residual connection's logits: an earlier version's `generate_mistral5 --write-split` \
+                          or `--write-draft` wrote this file, and this version reads the factors they give. Write the \
+                          file again from the checkpoint folder with this version's, or load the folder";
+            return Err(tensor(&t.name, detail.into()));
+        }
         let expected = self.tensors();
         for (name, dims) in &expected {
             match split.find(name) {
@@ -537,10 +534,6 @@ impl Hparams {
                 "expert_bias_space".to_string(),
                 Value::String(self.moe.bias_space.name().to_string()),
             ),
-            (
-                "residual.max_forget".to_string(),
-                Value::F32(self.wide.max_forget),
-            ),
             ("logits_fp32".to_string(), Value::Bool(self.logits_fp32)),
         ]);
         if let Some(mtp) = &self.mtp {
@@ -618,7 +611,6 @@ pub(super) mod tests {
             ("expert_weights_norm", V::Bool(true)),
             ("expert_bias_space", V::Str("score")),
             ("residual.streams", V::U32(3)),
-            ("residual.max_forget", V::F32(0.1)),
             ("logits_fp32", V::Bool(true)),
         ];
         if let Some(n) = nextn {
@@ -702,7 +694,6 @@ pub(super) mod tests {
             },
             wide: Wide {
                 streams: 3,
-                max_forget: 0.1,
                 fp32: false,
             },
             logits_fp32: true,
@@ -805,6 +796,31 @@ pub(super) mod tests {
         .unwrap_err()
         .to_string();
         assert!(extra.contains("blk.0.attn_q.weight"), "{extra}");
+    }
+
+    /// A split of the names before 2026-12-31 (`attn_conn_read` for `hc_attn_read`, the logits under
+    /// them) is refused as one, with what to do, not as a file with a tensor missing.
+    ///
+    /// Mutant: the check gone, the message is "hc_head_read.weight is missing from the header".
+    #[test]
+    fn a_split_of_the_connections_logits_is_refused_with_what_to_do() {
+        let e = write("mistral5_logits", PATTERN, None, |_, ts| {
+            for t in ts.iter_mut() {
+                let old = t.0.replace("hc_head_", "output_conn_");
+                let old = old.replace("hc_moe_", "shortcut_conn_");
+                t.0 = old
+                    .replace("hc_attn_", "attn_conn_")
+                    .replace("hc_ffn_", "ffn_conn_");
+            }
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("_conn_read.weight")
+                && e.contains("--write-split")
+                && e.contains("again from the checkpoint folder"),
+            "{e}"
+        );
     }
 
     /// A header that names the bias on the logit, a decay floor, f32 streams and a draft with no shortcut norm reads as those, and

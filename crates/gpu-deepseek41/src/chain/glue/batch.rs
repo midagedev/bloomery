@@ -10,9 +10,12 @@
 //! each, token by token what their one-token launches write.
 
 use super::*;
+use crate::params::put_bytes;
 use crate::span::{span, span_mut};
+use bloomery_gpu::WindowMut;
 use bloomery_gpu::gemm::{
-    Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct32, GemmInput, GemmRoute,
+    Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput, GemmKernels,
+    GemmRoute,
 };
 use bloomery_gpu::hc::HC_MAX_TOKENS;
 use bloomery_gpu::token_major::TokenMajor;
@@ -283,44 +286,119 @@ impl Glue {
 
 /// A whole batch's engram scratch, which a bulk pass lends the step
 /// ([`Glue::enqueue_wide_engram`]): room for the step's tokens in each, `x`
-/// the gathered rows, `act` their q8 form, `route` the one-expert table filled
-/// for the step's tokens, `kv` and `kn` the projection and the normalized
-/// keys, `gate` a gate a stream.
+/// the gathered rows, `q8` and `q8_1` their form for a Q8_0 and for a K-quant
+/// `engram_wkv`, `route` the one-expert table filled for the step's tokens,
+/// `kv` and `kn` the projection and the normalized keys, `gate` a gate a
+/// stream.
 pub struct WideEngram<'a> {
     pub g32: &'a Gemm32Kernels,
+    pub gemm: &'a GemmKernels,
     pub route: &'a GemmRoute,
     pub x: &'a mut DeviceBuffer<f32>,
-    pub act: &'a mut GemmAct32,
+    pub q8: &'a mut GemmAct32,
+    pub q8_1: &'a mut GemmAct,
     pub kv: &'a mut DeviceBuffer<f32>,
     pub kn: &'a mut DeviceBuffer<f32>,
     pub gate: &'a mut DeviceBuffer<f32>,
 }
 
+/// What enqueues the copies of a wide engram step's rows from the host ([`WideRows::Host`]).
+pub type RowsPut<'a> = dyn FnMut(&CudaStream, &mut DeviceBuffer<u32>) -> Result<u64, GpuError> + 'a;
+
+/// Where a wide engram step's tokens have their rows ([`Glue::enqueue_wide_engram`]).
+pub enum WideRows<'a> {
+    /// In the chunk images `chunks` of `images`, each its first word and its tokens.
+    Images {
+        images: &'a DeviceBuffer<u32>,
+        chunks: &'a [(usize, usize)],
+    },
+    /// On the host: `put` enqueues the copies of the site's rows of `tokens` tokens, one token's
+    /// after another's, into the buffer it is given, and returns how many. For the tables
+    /// [`Glue::wide_rows_ahead`] names.
+    Host {
+        tokens: usize,
+        put: &'a mut RowsPut<'a>,
+    },
+}
+
 impl Glue {
+    /// The site at `layer`, its place among the file's.
+    #[must_use]
+    pub fn site_of(&self, layer: usize) -> Option<usize> {
+        self.sites.iter().position(|s| s.layer == layer)
+    }
+
+    /// Whether the wide step at `layer` takes its rows from the host ([`WideRows::Host`]): it
+    /// runs, over a Q8_0 table, whose rows are whole words.
+    pub fn wide_rows_ahead(&self, w: &Weights, layer: usize) -> Result<bool, GpuError> {
+        Ok(self.table == TableRows::Q8_0 && self.wide_engram(w, layer)?)
+    }
+
+    /// The Q8_0 rows of `m` tokens in `from`, the first's from word `first` on and the others'
+    /// `stride` words apart, dequantized into `x`: one launch.
+    fn enqueue_q8_rows(
+        &self,
+        stream: &CudaStream,
+        (from, first, stride): (&DeviceBuffer<u32>, usize, usize),
+        m: usize,
+        x: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "Glue::enqueue_q8_rows";
+        let TableShape {
+            rows,
+            key_len,
+            row_bytes,
+        } = self.shape;
+        let values = (rows * key_len) as usize;
+        let last = first + m.saturating_sub(1) * stride + (rows * row_bytes / 4) as usize;
+        need(WHAT, "rows", from.len(), last)?;
+        need(WHAT, "x", x.len(), m * values)?;
+        let grid = launch_u32(WHAT, "grid", (m * values).div_ceil(THREADS as usize))?;
+        let prep = self
+            .module
+            .prepare_ds41_glue_engram_rows_tokens(LaunchConfig1D::new(grid, THREADS, 0))?;
+        self.module.ds41_glue_engram_rows_tokens(
+            stream,
+            &prep,
+            from,
+            launch_u32(WHAT, "site rows", first)?,
+            launch_u32(WHAT, "token words", stride)?,
+            rows,
+            row_bytes / 4,
+            key_len,
+            launch_u32(WHAT, "m", m)?,
+            x,
+        )?;
+        Ok(())
+    }
+
     /// Whether [`Glue::enqueue_wide_engram`] runs the site at `layer`: a
-    /// Q8_0 `engram_wkv`, and no importance collector reading the chunks'
-    /// launches.
+    /// Q8_0 or K-quant `engram_wkv`, and no importance collector reading the
+    /// chunks' launches.
     pub fn wide_engram(&self, w: &Weights, layer: usize) -> Result<bool, GpuError> {
         let Some(site) = self.sites.iter().find(|s| s.layer == layer) else {
             return Ok(false);
         };
         let values = (self.shape.rows * self.shape.key_len) as usize;
         let wkv = Dense::of(w, &site.wkv, values, (HC_STREAMS + 1) * ROW)?;
-        Ok(matches!(wkv, Dense::Q8_0 { .. }) && bloomery_gpu::imatrix::collector().is_none())
+        let read = matches!(wkv, Dense::Q8_0 { .. }) || wkv.grouped().is_some();
+        Ok(read && bloomery_gpu::imatrix::collector().is_none())
     }
 
     /// Enqueue the engram step at `layer` for a batch's consecutive tokens
-    /// whose rows the chunk images `chunks` of `images` carry, each its first
-    /// word and its tokens: [`Glue::enqueue_batch_engram`]'s launches over all
-    /// of them at once, but the rows', a launch a chunk where the table is
+    /// whose rows `from` holds: [`Glue::enqueue_batch_engram`]'s launches over
+    /// all of them at once, but the rows', one of rows from the host, which
+    /// cross in `k.kv`'s room, else a launch a chunk where the table is
     /// Q8_0 and a token elsewhere, and `engram_wkv`'s, the grouped GEMM over
-    /// the rows' q8 form. Every buffer of `a` is the tokens', token-major. The
+    /// the rows' q8 or q8_1 form. Every buffer of `a` is the tokens', token-major. The
     /// launches enqueued. Asynchronous, allocation-free.
     ///
     /// **Bits.** `engram_wkv` alone: a Q8_0 gemv there reads the rows in f32,
     /// the GEMM their q8 form, 32 values a scale. Of a Q8_0 table, whose
     /// blocks each hold a code of ±127, that form is the table's own codes and
-    /// scales, so only the order and rounding of the sums differ. A column
+    /// scales, so only the order and rounding of the sums differ. A Q5_K gemv
+    /// reads the rows in f32 too and the GEMM their q8_1 form, 256 values a
+    /// scale; the other K-quants' gemvs read that form themselves. A column
     /// reads its token's rows alone, whatever call or batch the token came in.
     #[allow(
         clippy::too_many_arguments,
@@ -333,19 +411,13 @@ impl Glue {
         b: &GlueBatch,
         k: WideEngram<'_>,
         layer: usize,
-        images: &DeviceBuffer<u32>,
-        chunks: &[(usize, usize)],
+        from: WideRows<'_>,
         a: EngramStep<'_>,
     ) -> Result<u64, GpuError> {
         const WHAT: &str = "Glue::enqueue_wide_engram";
         let stream = gpu.stream();
-        let TableShape {
-            rows,
-            key_len,
-            row_bytes,
-        } = self.shape;
-        let values = (rows * key_len) as usize;
-        let site_bytes = (rows * row_bytes) as usize;
+        let values = (self.shape.rows * self.shape.key_len) as usize;
+        let site_bytes = (self.shape.rows * self.shape.row_bytes) as usize;
         let (s, site) = self
             .sites
             .iter()
@@ -356,38 +428,40 @@ impl Glue {
                 detail: format!("layer {layer} carries no engram site"),
             })?;
         let wide = (HC_STREAMS + 1) * ROW;
-        let Dense::Q8_0 { qs, d } = Dense::of(w, &site.wkv, values, wide)? else {
-            return Err(GpuError::Shape {
-                what: WHAT,
-                detail: format!("{} is no Q8_0 tensor", site.wkv),
-            });
-        };
+        let wkv = Dense::of(w, &site.wkv, values, wide)?;
         let fault = gpu.layer_sink(layer)?;
         let mut entries = 0;
         let mut n = 0;
-        for &(at, m) in chunks {
+        let (images, chunks) = match from {
+            WideRows::Images { images, chunks } => (Some(images), chunks),
+            WideRows::Host { tokens, put } => {
+                if self.table != TableRows::Q8_0 {
+                    return Err(GpuError::State {
+                        what: WHAT,
+                        missing: "a Q8_0 table: no other one's rows come from the host",
+                    });
+                }
+                let words = site_bytes / 4;
+                // The rows cross in the room the projection writes behind their reader.
+                let mut host = WindowMut::<u32>::of_mut(k.kv, 0, tokens * words)?;
+                entries += put(stream, &mut host)? + 1;
+                let mut x = span_mut(WHAT, k.x, 0, tokens * values)?;
+                self.enqueue_q8_rows(stream, (&host, 0, words), tokens, &mut x)?;
+                n = tokens;
+                (None, &[][..])
+            }
+        };
+        for (images, &(at, m)) in images
+            .into_iter()
+            .flat_map(|i| chunks.iter().map(move |c| (i, c)))
+        {
             check_tokens(WHAT, b, m)?;
             if self.table == TableRows::Q8_0 {
                 // The image's tokens stand a stride apart (`ImageLayout::engram_at`).
                 let stride = b.engram_byte.get(1).map_or(0, |e| e - b.engram_byte[0]);
                 let first = at + (b.engram_byte[0] + s * site_bytes) / 4;
                 let mut x = span_mut(WHAT, k.x, n * values, m * values)?;
-                let grid = launch_u32(WHAT, "grid", (m * values).div_ceil(THREADS as usize))?;
-                let prep = self
-                    .module
-                    .prepare_ds41_glue_engram_rows_tokens(LaunchConfig1D::new(grid, THREADS, 0))?;
-                self.module.ds41_glue_engram_rows_tokens(
-                    stream,
-                    &prep,
-                    images,
-                    launch_u32(WHAT, "site rows", first)?,
-                    launch_u32(WHAT, "token words", stride / 4)?,
-                    rows,
-                    row_bytes / 4,
-                    key_len,
-                    launch_u32(WHAT, "m", m)?,
-                    &mut x,
-                )?;
+                self.enqueue_q8_rows(stream, (images, first, stride / 4), m, &mut x)?;
                 entries += 1;
             } else {
                 for (t, &byte) in b.engram_byte.iter().take(m).enumerate() {
@@ -408,19 +482,39 @@ impl Glue {
             }
             n += m;
         }
-        k.g32
-            .enqueue_quantize_gemm32(stream, k.x, n, k.act, fault)?;
-        k.g32.enqueue_gemm32(
-            stream,
-            Gemm32Args {
-                w: Gemm32Weight::Q8_0Plane { qs, d },
-                rows_per_expert: wide,
-                act: k.act,
-                route: k.route,
-                input: GemmInput::Shared { top_k: 1 },
-                y: k.kv,
-            },
-        )?;
+        let input = GemmInput::Shared { top_k: 1 };
+        if let Dense::Q8_0 { qs, d } = wkv {
+            k.g32.enqueue_quantize_gemm32(stream, k.x, n, k.q8, fault)?;
+            k.g32.enqueue_gemm32(
+                stream,
+                Gemm32Args {
+                    w: Gemm32Weight::Q8_0Plane { qs, d },
+                    rows_per_expert: wide,
+                    act: k.q8,
+                    route: k.route,
+                    input,
+                    y: k.kv,
+                },
+            )?;
+        } else {
+            let (ty, w) = wkv.grouped().ok_or_else(|| GpuError::Shape {
+                what: WHAT,
+                detail: format!("{} is no Q8_0 or K-quant tensor", site.wkv),
+            })?;
+            gpu.enqueue_quantize_gemm(k.x, n, k.q8_1, fault)?;
+            k.gemm.enqueue_gemm(
+                stream,
+                GemmArgs {
+                    ty,
+                    w,
+                    rows_per_expert: wide,
+                    act: k.q8_1,
+                    route: k.route,
+                    input,
+                    y: k.kv,
+                },
+            )?;
+        }
         self.engram.enqueue_key_norm(
             stream,
             KeyNormArgs {
@@ -502,7 +596,145 @@ struct ColdRows {
     ids: Vec<u32>,
 }
 
+impl ColdRows {
+    fn new(cap: usize, n_cols: usize) -> ColdRows {
+        ColdRows {
+            tokens: Vec::with_capacity(cap),
+            ids: Vec::with_capacity(cap * n_cols),
+        }
+    }
+
+    /// Read one site's rows of `tokens`: a token's, all of them in the page cache, there at once
+    /// into its bytes `at` of `out`; the device reads of the others' started together, for
+    /// [`ColdRows::land`] to wait for. `ids` gives a token's row ids.
+    fn start<'i>(
+        &mut self,
+        site: &dyn RowTable,
+        tokens: impl Iterator<Item = usize>,
+        ids: impl Fn(usize) -> &'i [u32],
+        out: &mut [u8],
+        at: impl Fn(usize) -> Range<usize>,
+    ) -> Result<(), engram::EngramError> {
+        self.tokens.clear();
+        self.ids.clear();
+        for k in tokens {
+            if !site.read_cached(ids(k), &mut out[at(k)])? {
+                self.tokens.push(k);
+                self.ids.extend_from_slice(ids(k));
+            }
+        }
+        match self.ids.is_empty() {
+            true => Ok(()),
+            false => site.prefetch(&self.ids),
+        }
+    }
+
+    /// The rows [`ColdRows::start`] left to the device, `n_cols` a token.
+    fn land(
+        &self,
+        site: &dyn RowTable,
+        n_cols: usize,
+        out: &mut [u8],
+        at: impl Fn(usize) -> Range<usize>,
+    ) -> Result<(), engram::EngramError> {
+        for (&k, ids) in self.tokens.iter().zip(self.ids.chunks_exact(n_cols)) {
+            site.copy_rows(ids, &mut out[at(k)])?;
+        }
+        Ok(())
+    }
+}
+
+/// The tables of a step's reader, for readers of one site at a time ([`StepRows::site_rows`]).
+#[derive(Clone)]
+pub struct SiteRows {
+    engram: Arc<Tables>,
+    n_cols: usize,
+    row_bytes: usize,
+}
+
+impl SiteRows {
+    #[must_use]
+    pub fn sites(&self) -> usize {
+        self.engram.count()
+    }
+
+    /// Row ids a token's rows take, every site's.
+    #[must_use]
+    pub fn token_ids(&self) -> usize {
+        self.sites() * self.n_cols
+    }
+
+    /// Bytes of a token's rows of one site.
+    #[must_use]
+    pub fn site_bytes(&self) -> usize {
+        self.n_cols * self.row_bytes
+    }
+
+    /// A reader of up to `cap` tokens at a time.
+    #[must_use]
+    pub fn reader(&self, cap: usize) -> SiteReader {
+        SiteReader {
+            cold: ColdRows::new(cap, self.n_cols),
+            buf: vec![0; cap * self.site_bytes()],
+            rows: self.clone(),
+        }
+    }
+}
+
+/// One thread's reader of a site's rows for tokens whose ids a fill left
+/// ([`PromptRows::fill_ids`]): the same rows by the same reads as a fill's.
+pub struct SiteReader {
+    rows: SiteRows,
+    cold: ColdRows,
+    buf: Vec<u8>,
+}
+
+impl SiteReader {
+    /// Site `s`'s rows of the tokens whose ids `ids` holds, every site's a token, into `out`,
+    /// one token's after another's; at most the tokens the reader was made for.
+    pub fn read(&mut self, s: usize, ids: &[u32], out: &mut [u32]) -> Result<(), GpuError> {
+        const WHAT: &str = "SiteReader::read";
+        let (n_cols, bytes) = (self.rows.n_cols, self.rows.site_bytes());
+        let token = self.rows.token_ids();
+        let tokens = ids.len() / token.max(1);
+        let site = self.rows.engram.sites().nth(s).filter(|_| {
+            ids.len() == tokens * token
+                && 4 * out.len() == tokens * bytes
+                && 4 * out.len() <= self.buf.len()
+        });
+        let site = site.ok_or_else(|| GpuError::Shape {
+            what: WHAT,
+            detail: format!(
+                "site {s} of {}: {} ids at {token} a token into {} words at {bytes} bytes a \
+                 token, {} at most",
+                self.rows.sites(),
+                ids.len(),
+                out.len(),
+                self.buf.len() / 4
+            ),
+        })?;
+        let of = |k: usize| &ids[k * token + s * n_cols..][..n_cols];
+        let at = |k: usize| k * bytes..(k + 1) * bytes;
+        self.cold
+            .start(site, 0..tokens, of, &mut self.buf, at)
+            .and_then(|()| self.cold.land(site, n_cols, &mut self.buf, at))
+            .map_err(|e| GpuError::plan(WHAT, e))?;
+        put_bytes(out, &self.buf[..tokens * bytes]);
+        Ok(())
+    }
+}
+
 impl StepRows {
+    /// The same tables for readers of one site at a time.
+    #[must_use]
+    pub fn site_rows(&self) -> SiteRows {
+        SiteRows {
+            engram: Arc::clone(&self.engram),
+            n_cols: self.n_cols,
+            row_bytes: self.row_bytes,
+        }
+    }
+
     /// The batch reader over the same tables, for batches of up to `cap`
     /// tokens: every buffer a fill writes allocated here.
     #[must_use]
@@ -520,10 +752,7 @@ impl StepRows {
             all: vec![0; self.all.len()],
             ids: vec![0; cap * sites * self.n_cols],
             cold: (0..sites)
-                .map(|_| ColdRows {
-                    tokens: Vec::with_capacity(cap),
-                    ids: Vec::with_capacity(cap * self.n_cols),
-                })
+                .map(|_| ColdRows::new(cap, self.n_cols))
                 .collect(),
             embd_rows: vec![0; cap * self.embd_bytes],
             engram_rows: vec![0; cap * sites * self.n_cols * self.row_bytes],
@@ -551,6 +780,65 @@ impl PromptRows {
         plans: &[StepPlan],
         media: &[bool],
     ) -> Result<(), GpuError> {
+        const WHAT: &str = "PromptRows::fill";
+        let total = self.hash(file, plans, media)?;
+        let (sites, n_cols) = (self.engram.count(), self.n_cols);
+        let site_bytes = n_cols * self.row_bytes;
+        let is_media = |k: usize| media.get(k).copied().unwrap_or(false);
+        let out = &mut self.engram_rows[..];
+        for k in (0..total).filter(|&k| is_media(k)) {
+            out[k * sites * site_bytes..][..sites * site_bytes].fill(0);
+        }
+        // Every site's device reads are started before any is waited for.
+        let at = |s: usize| {
+            move |k: usize| (k * sites + s) * site_bytes..(k * sites + s + 1) * site_bytes
+        };
+        let ids = &self.ids;
+        for (s, (site, cold)) in self.engram.sites().zip(&mut self.cold).enumerate() {
+            let of = |k: usize| &ids[(k * sites + s) * n_cols..][..n_cols];
+            let text = (0..total).filter(|&k| !is_media(k));
+            cold.start(site, text, of, out, at(s))
+                .map_err(|e| GpuError::plan(WHAT, e))?;
+        }
+        for (s, (site, cold)) in self.engram.sites().zip(&self.cold).enumerate() {
+            cold.land(site, n_cols, out, at(s))
+                .map_err(|e| GpuError::plan(WHAT, e))?;
+        }
+        self.tokens = total;
+        Ok(())
+    }
+
+    /// [`PromptRows::fill`] without the engram rows, which stand as zeros: their ids, every
+    /// site's a token, go to `ids` for a [`SiteReader`].
+    pub fn fill_ids(
+        &mut self,
+        file: &Split,
+        plans: &[StepPlan],
+        ids: &mut [u32],
+    ) -> Result<(), GpuError> {
+        let total = self.hash(file, plans, &[])?;
+        let read = &self.ids[..total * self.engram.count() * self.n_cols];
+        if ids.len() != read.len() {
+            return Err(GpuError::Shape {
+                what: "PromptRows::fill_ids",
+                detail: format!("room for {} row ids, {} read", ids.len(), read.len()),
+            });
+        }
+        ids.copy_from_slice(read);
+        let token = self.engram.count() * self.n_cols * self.row_bytes;
+        self.engram_rows[..total * token].fill(0);
+        self.tokens = total;
+        Ok(())
+    }
+
+    /// The first half of a fill: the embedding rows of `plans`' tokens, and the ids of every
+    /// token's engram rows but a media one's. The tokens.
+    fn hash(
+        &mut self,
+        file: &Split,
+        plans: &[StepPlan],
+        media: &[bool],
+    ) -> Result<usize, GpuError> {
         const WHAT: &str = "PromptRows::fill";
         let n_gram = self.ctx.len();
         let total: usize = plans.iter().map(StepPlan::len).sum();
@@ -600,45 +888,7 @@ impl PromptRows {
             }
             t += m;
         }
-        // A token's rows of a site, all of them in the page cache, are read
-        // there at once; the others' device reads start together and only then
-        // are waited for.
-        let site_bytes = self.n_cols * self.row_bytes;
-        for (s, (site, cold)) in self.engram.sites().zip(&mut self.cold).enumerate() {
-            let of_site =
-                |k: usize| (k * sites + s) * self.n_cols..(k * sites + s + 1) * self.n_cols;
-            let bytes = |k: usize| (k * sites + s) * site_bytes..(k * sites + s + 1) * site_bytes;
-            cold.tokens.clear();
-            cold.ids.clear();
-            for k in 0..total {
-                let out = &mut self.engram_rows[bytes(k)];
-                if is_media(k) {
-                    out.fill(0);
-                    continue;
-                }
-                let ids = &self.ids[of_site(k)];
-                let held = site
-                    .read_cached(ids, out)
-                    .map_err(|e| GpuError::plan(WHAT, e))?;
-                if !held {
-                    cold.tokens.push(k);
-                    cold.ids.extend_from_slice(ids);
-                }
-            }
-            if !cold.ids.is_empty() {
-                site.prefetch(&cold.ids)
-                    .map_err(|e| GpuError::plan(WHAT, e))?;
-            }
-        }
-        for (s, (site, cold)) in self.engram.sites().zip(&self.cold).enumerate() {
-            for (&k, ids) in cold.tokens.iter().zip(cold.ids.chunks_exact(self.n_cols)) {
-                let out = &mut self.engram_rows[(k * sites + s) * site_bytes..][..site_bytes];
-                site.copy_rows(ids, out)
-                    .map_err(|e| GpuError::plan(WHAT, e))?;
-            }
-        }
-        self.tokens = total;
-        Ok(())
+        Ok(total)
     }
 
     /// Tokens `range` of the last fill's embedding rows.

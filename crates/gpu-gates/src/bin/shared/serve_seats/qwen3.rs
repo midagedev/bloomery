@@ -178,6 +178,8 @@
 //! `BLOOMERY_DRAFT` unset on a qwen35moe or qwen35 file is the in-file
 //! next-token layer when `draft38_unset` says the MTP draft and the file
 //! carries the layer, else the plain path with the reason on `load draft=off`.
+//! Its head is `BLOOMERY_MTP_HEAD_ROWS`'s (`head_list::head_rows_of`): unset, the shipped row list
+//! on a file of its tokenizer; set on a server that drafts with no such layer, refused by name.
 //! `off` is the plain path. `mtp` is that layer, refused by name where the
 //! load cannot draft, and served undrafted with the reason named where the
 //! file has no layer. A qwen3moe file keeps the plain path: `mtp` is refused
@@ -257,11 +259,14 @@ use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::ubatch_pick;
 use bloomery_gpu_gates::vision_seat::{self, Opened, PleImage, TextFacts};
 use bloomery_gpu_gates::{GateError, gpu_census, ref_model_path};
-use bloomery_levers::{Draft38At, Draft38Off, DraftWord, Levers, RungCost, draft38_unset};
+use bloomery_levers::{
+    Draft38At, Draft38Off, DraftWord, Levers, PassWeights, RungCost, draft38_unset,
+};
 use gguf::Split;
 use gguf::quant::GgmlType;
 use model::arch::models::{Mixer, RopeMode};
 use model::arch::qwen3moe::place as q3;
+use model::arch::qwen35moe::head_list::head_rows_of;
 use model::arch::qwen35moe::hparams::Hparams;
 use model::arch::qwen35moe::mtp::{InFile, in_file};
 use model::arch::qwen35moe::place as q35;
@@ -656,6 +661,8 @@ trait Body3: SlotRows<Seq: 'static> + app::Prompt + app::Keep + Sized + 'static 
     fn capture_passes(m: &mut GpuModel<Self>) -> Result<(), GateError>;
     /// The prompt call's ubatch size.
     fn ubatch(m: &GpuModel<Self>) -> Result<usize, GateError>;
+    /// What the prompt call's long units read of a low-bit matrix.
+    fn pass_weights(m: &GpuModel<Self>) -> Result<PassWeights, GateError>;
     /// `ids` from where the model stands by the body's schedule; the argmax
     /// after the last.
     fn prompt(m: &mut GpuModel<Self>, ids: &[u32]) -> Result<u32, GateError>;
@@ -783,6 +790,21 @@ impl Body3 for Body {
         if vision.is_some() {
             return Err("a qwen3moe load takes no image input".into());
         }
+        if let bloomery_levers::Qwen35Tile::From(from) = levers.qwen35_tile() {
+            return Err(format!(
+                "BLOOMERY_QWEN35_TILE={from} runs a qwen35 or qwen35moe file's passes on the BF16 \
+                 tile; a qwen3moe file's have none"
+            )
+            .into());
+        }
+        if levers.qwen35_row_flash() {
+            return Err(
+                "BLOOMERY_QWEN35_FLASH=rows runs a qwen35 or qwen35moe file's attention; a \
+                        qwen3moe file's has its own pass"
+                    .into(),
+            );
+        }
+        q3place::refuse_pass_weights(levers, Self::ARCH)?;
         let opts = Qwen3moeModel::lever_opts(ctx, kv)?;
         match load {
             Q3Load::Whole(on) => Ok(Qwen3moeModel::open(
@@ -827,6 +849,10 @@ impl Body3 for Body {
 
     fn ubatch(m: &Qwen3moeModel) -> Result<usize, GateError> {
         Ok(m.ubatch()?)
+    }
+
+    fn pass_weights(_: &Qwen3moeModel) -> Result<PassWeights, GateError> {
+        Ok(PassWeights::File)
     }
 
     /// The session's own schedule (`app::Prompt for Body`): the GEMM walk
@@ -926,6 +952,14 @@ impl Body3 for Body35 {
                 }
             }
         };
+        // The lookup proposes one id a round, and several slots share a pass.
+        let long_rounds = verifying && slots == 1 && levers.draft() != Some("lookup");
+        if let Some(line) = q3place::tile35(&mut m, levers, long_rounds)? {
+            eprintln!("{line}");
+        }
+        if let Some(line) = q3place::flash35(&mut m, levers)? {
+            eprintln!("{line}");
+        }
         // The seat keeps prefixes, so its prompt calls take the checkpoints
         // of their marks.
         let (_, _, body) = m.body_parts(NAME)?;
@@ -1107,6 +1141,10 @@ impl Body3 for Body35 {
 
     fn ubatch(m: &Qwen35moeModel) -> Result<usize, GateError> {
         Ok(m.ubatch()?)
+    }
+
+    fn pass_weights(m: &Qwen35moeModel) -> Result<PassWeights, GateError> {
+        Ok(m.pass_weights()?)
     }
 
     /// The session's own schedule (`app::Prompt for Body35`): the wide
@@ -1345,6 +1383,7 @@ impl<B: Body3> Q3<B> {
             .u("slot_ctx", ctx)
             .u("layers", s.model().layers().len())
             .u("ubatch", B::ubatch(s.model())?)
+            .w("pass_weights", B::pass_weights(s.model())?.as_str())
             .u("graph_nodes", nodes)
             .w("pin_main", if levers.pin_main() { "on" } else { "off" })
             .w("pinned", pinned)
@@ -1757,13 +1796,21 @@ impl Q35Mtp {
         let t = Instant::now();
         let file = Split::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let arch = file.architecture().unwrap_or("<missing>").to_owned();
+        let InFile::Draft(described) = in_file(&file)? else {
+            return Err(format!(
+                "BLOOMERY_DRAFT=mtp: {} carries no next-token layer to draft with",
+                path.display()
+            )
+            .into());
+        };
+        let pick = head_rows_of(levers.mtp_head_rows(), &file, described.vocab)?;
         let opened = t.elapsed();
         let o = load.open35(q3place::serve_open35(&file, ctx, cache.kv, false)?);
         let mut m = match load {
             Q3Load::Whole(on) => {
                 vision_seat::print_seat(None);
                 let gpu = q3place::open_unplanned_card(on.card)?;
-                Qwen35moeModel::open_mtp(gpu, file, o)?
+                Qwen35moeModel::open_mtp(gpu, file, o, pick.rows.clone())?
             }
             Q3Load::Placed {
                 q,
@@ -1777,12 +1824,18 @@ impl Q35Mtp {
                 }
                 vision_seat::print_seat(None);
                 let gpu = Gpu::open_card_after_hook(card.name, card.device)?;
-                Qwen35moeModel::open_mtp(gpu, file, o)?
+                Qwen35moeModel::open_mtp(gpu, file, o, pick.rows.clone())?
             }
             Q3Load::Placed { whole: None, .. } => {
                 return Err(format!("BLOOMERY_DRAFT=mtp: {}", placed_no_verify()).into());
             }
         };
+        if let Some(line) = q3place::tile35(&mut m, levers, true)? {
+            eprintln!("{line}");
+        }
+        if let Some(line) = q3place::flash35(&mut m, levers)? {
+            eprintln!("{line}");
+        }
         {
             let (_, _, body) = m.body_parts(NAME)?;
             body.set_checkpoints(true);
@@ -1818,6 +1871,7 @@ impl Q35Mtp {
             .u("slot_ctx", ctx)
             .u("layers", s.model().layers().len())
             .u("ubatch", s.model().ubatch()?)
+            .w("pass_weights", s.model().pass_weights()?.as_str())
             .u("graph_nodes", nodes)
             .w("pin_main", if levers.pin_main() { "on" } else { "off" })
             .w("pinned", pinned)
@@ -1827,8 +1881,14 @@ impl Q35Mtp {
             .u("layer", layer)
             .u("resident", resident)
             .u("scratch", scratch)
-            .w("head", "full")
+            .w("head", pick.head_word())
             .f("load_s", total.as_secs_f64())
+            .eprint();
+        Record::new(&record::MTP_HEAD38)
+            .w("head", pick.head_word())
+            .u("rows", pick.rows_of(described.vocab))
+            .w("from", pick.why.from_word())
+            .w("why", &pick.why)
             .eprint();
         record::eprint_load_phases(s.model(), total, opened);
         Ok(Q35Mtp {
@@ -2863,7 +2923,11 @@ fn acts_on(args: &[String]) -> Vec<&'static str> {
     let mut acts_on = vec![
         bloomery_levers::DRAFT,
         bloomery_levers::MTP_WIDTH,
+        bloomery_levers::MTP_HEAD_ROWS,
+        bloomery_levers::QWEN35_TILE,
+        bloomery_levers::QWEN35_FLASH,
         bloomery_levers::QWEN3_KV,
+        bloomery_levers::PASS_WEIGHTS,
         bloomery_levers::STEP_STATS,
         bloomery_levers::SCREEN,
         bloomery_levers::SCHEMAJUMP,
@@ -3231,6 +3295,13 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     .to_owned();
     let schema_jump = levers.schema_jump();
     let prompt_yield = levers.prompt_yield();
+    if levers.mtp_head_rows().is_some() && !matches!(choice, Some(Choice::InFile)) {
+        return Err(format!(
+            "{} picks the head of the file's next-token draft; the server drafts with none",
+            bloomery_levers::MTP_HEAD_ROWS
+        )
+        .into());
+    }
     let engine = match (arch, choice) {
         (Family::Qwen3moe, _) => SeatEngine::spawn(
             move || {

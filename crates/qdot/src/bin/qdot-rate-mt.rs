@@ -106,14 +106,22 @@ const SHAPES: [Shape; 8] = [
 ];
 
 /// The host shapes of the models whose IQ legs the host tier streams today, run only by name
-/// (`--only TYPE@K`) so a bare `--only TYPE` or an unnamed run keeps its [`SHAPES`] rows. Ergo's
+/// (`--only TYPE@K`) so a bare `--only TYPE` or an unnamed run keeps its [`SHAPES`] rows.
+/// DeepSeek-V4.1-Flash's gate and up in the type most layers of its 1-bit file hold; Ergo's
 /// routed stacks, from the checkpoint's `up_proj` and `down_proj` shapes (`[256, 4096, 4096]` and
 /// `[256, 8192, 2048]` bytes of packed codes: up 8192 -> 4096, down 4096 -> 8192), in the two
 /// types its 1.8 bpw file mixes; Inkling 2 Small's, the hidden 4608 into gate/up (IQ2_XS) and the
 /// expert's 2304 into down (IQ3_XXS and IQ4_XS), the widths ink2dot's card names and the types
 /// its tensor table sizes [assumed: the file's own shapes were not re-read]. Each row count holds
 /// the buffer near 2.5 GB in whole 102,400-row steps, as [`SHAPES`] does.
-const EXTRA: [Shape; 7] = [
+const EXTRA: [Shape; 8] = [
+    Shape {
+        ty: GgmlType::Q1_0,
+        k: 5120,
+        row_bytes: (5120 / 128) * 18, // 720
+        rows: 33 * 102_400,           // 2.43 GB
+        site: "V4.1 gate/up Q1_0 (k=5120, 720 B/row)",
+    },
     Shape {
         ty: GgmlType::IQ1_S,
         k: 8192,
