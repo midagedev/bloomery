@@ -297,6 +297,7 @@ mod gate {
             ubatch: ubatch_size()?,
             kv: KvQ8::F16,
             media: false,
+            weights: bloomery_levers::PassWeights::File,
         };
         let q = crate::q3place::PlaceQ3::qwen35(&split, Place::parse("cuda0")?, o)?;
         let ceiling = 2 * std::fs::metadata(model)?.len();

@@ -38,7 +38,7 @@ use models::{Ffn, LayerSpec, Mixer, ModelSpec, RopeMode};
 use crate::host::HostRows;
 use crate::pass::fused_unset;
 use crate::seq::RingMark;
-use crate::wide::DenseArm;
+use crate::wide::{DenseArm, FfnWide};
 use bloomery_gpu::dspark::ring::CUT_REACH;
 
 pub(crate) const WHAT: &str = "glimmer Body";
@@ -146,7 +146,7 @@ impl Bufs {
         rows: usize,
         widths: (usize, usize),
     ) -> Result<Self, GpuError> {
-        Self::shaped(gpu, bindings, (rows, rows, rows), widths)
+        Self::shaped(gpu, bindings, (rows, rows, rows), widths, None)
     }
 
     /// Buffers of `rows` rows whose gate, up and SwiGLU rows hold `ff_rows` and whose attention's partial segments
@@ -156,11 +156,15 @@ impl Bufs {
         bindings: &[Binding],
         (rows, ff_rows, part_rows): (usize, usize, usize),
         (hidden, ff): (usize, usize),
+        twins: Option<&Weights>,
     ) -> Result<Self, GpuError> {
         Ok(Self {
             s: Rows::new(gpu.stream(), rows, hidden)?,
             f: FfnRows::new(gpu.stream(), (rows, ff_rows), (hidden, ff))?,
-            attention: AttnScratch::new_prompt(gpu, bindings, (rows, part_rows))?,
+            attention: match twins.filter(|_| bindings.iter().any(Binding::has_twin)) {
+                Some(w) => AttnScratch::new_prompt_twin(gpu, w, bindings, (rows, part_rows))?,
+                None => AttnScratch::new_prompt(gpu, bindings, (rows, part_rows))?,
+            },
         })
     }
 
@@ -1015,7 +1019,7 @@ pub fn set_pass_dense(m: &mut GlimmerModel, arm: DenseArm) -> Result<(), GpuErro
             p.rows, p.ff_rows
         )));
     }
-    if arm != DenseArm::Split && !body.pass.as_ref().is_some_and(|p| p.wide.holds(arm)) {
+    if arm != DenseArm::Split && !body.pass.as_ref().is_some_and(|p| p.long().holds(arm)) {
         return Err(shape(format!(
             "the prompt pass's gate and up in one launch (BLOOMERY_PASS_MLP={}): it takes a prompt pass, a build with the \
              native FP4 product, NVFP4 at every dense site and a width of whole 256-row steps; split runs here",
@@ -1059,7 +1063,7 @@ fn pass_join_missing(m: &GlimmerModel) -> Result<Option<(&'static str, &'static 
             "no-prompt-pass",
             "no prompt pass is attached (a step's rows are joined and normed one launch each)",
         )),
-        Some(p) if !p.wide.joins() => Some((
+        Some(p) if !p.long().joins() => Some((
             "no-fp4-rows",
             "it takes a build with the native FP4 product and NVFP4 at every dense site",
         )),
@@ -1232,14 +1236,20 @@ pub fn pass_take_ffn_w4a16(m: &mut GlimmerModel) -> Result<u64, GpuError> {
 /// call, and zero them: zero on a load without the pass.
 pub fn pass_take_ffn_fused(m: &mut GlimmerModel) -> Result<u64, GpuError> {
     let (_, _, body) = m.body_parts(WHAT)?;
-    Ok(body.pass.as_mut().map_or(0, |p| p.wide.take_runs_fused()))
+    Ok(body
+        .pass
+        .as_mut()
+        .map_or(0, |p| p.arms_mut().map(FfnWide::take_runs_fused).sum()))
 }
 
 /// The joined norm launches of the load's prompt pass ([`set_pass_join`]) since the last call, and zero them: zero on a load
 /// without the pass.
 pub fn pass_take_joins(m: &mut GlimmerModel) -> Result<u64, GpuError> {
     let (_, _, body) = m.body_parts(WHAT)?;
-    Ok(body.pass.as_mut().map_or(0, |p| p.wide.take_runs_joined()))
+    Ok(body
+        .pass
+        .as_mut()
+        .map_or(0, |p| p.arms_mut().map(FfnWide::take_runs_joined).sum()))
 }
 
 /// Arm or disarm the taps of a loaded body, under eager steps (a capture then carries them): the

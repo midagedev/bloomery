@@ -1919,6 +1919,7 @@ mod cli {
             bloomery_levers::QWEN35_TILE,
             bloomery_levers::QWEN35_FLASH,
             bloomery_levers::QWEN3_KV,
+            bloomery_levers::PASS_WEIGHTS,
             bloomery_levers::KV_FLOOR,
             bloomery_levers::KV_HOST,
             bloomery_levers::ROUTE_TRACE,
@@ -2194,6 +2195,9 @@ mod cli {
                     format!("depth {depth} + {} tokens pass --ctx {ctx}", arm.n_gen).into(),
                 );
             }
+        }
+        if family != Family::Qwen35 {
+            q3place::refuse_pass_weights(&levers, family.name())?;
         }
         let (chosen, draft_off, lane) = match family {
             Family::Qwen3 => {
@@ -3231,8 +3235,8 @@ mod cli {
         }
         println!(
             "load arch={arch} resident_bytes={} ctx={ctx} cache={} layers={} mode={} \
-             flash_mma={} store_bytes={} ubatch_attn=gqa_prefill_flash_256 ubatch={} in {:.1} s \
-             (runtime value)",
+             flash_mma={} store_bytes={} ubatch_attn=gqa_prefill_flash_256 ubatch={} \
+             pass_weights={} in {:.1} s (runtime value)",
             m.resident_bytes(),
             kv.name(),
             m.layers().len(),
@@ -3240,6 +3244,7 @@ mod cli {
             body.flash_mma(),
             body.store_bytes(),
             m.ubatch()?,
+            m.pass_weights()?.as_str(),
             t.elapsed().as_secs_f64()
         );
         if mode == StepMode::Graph {

@@ -1089,6 +1089,7 @@ mod gate {
                 ubatch: U_GATE,
                 kv,
                 media: false,
+                weights: bloomery_levers::PassWeights::File,
             },
         )?;
         println!(
@@ -3303,6 +3304,7 @@ mod gate {
             ubatch: U_GATE,
             kv: KvQ8::F16,
             media: false,
+            weights: bloomery_levers::PassWeights::File,
         };
         let whole = matches!(
             q3place::unplaced_qwen35(&file, &o)?,
@@ -3356,6 +3358,7 @@ mod gate {
             ubatch: U_GATE,
             kv: KvQ8::F16,
             media: false,
+            weights: bloomery_levers::PassWeights::File,
         };
         let q = PlaceQ3::qwen35(&file, Place::parse("cuda0")?, o)?;
         let levers = PlanLevers {
@@ -3554,6 +3557,7 @@ mod gate {
             ubatch: U_GATE,
             kv: KvQ8::F16,
             media: false,
+            weights: bloomery_levers::PassWeights::File,
         };
         let q = PlaceQ3::qwen35(&file, Place::parse("cuda0")?, o)?;
         let plan = q.plan(CTX, &PlanLevers::default())?;
@@ -3714,6 +3718,7 @@ mod gate {
             ubatch: U_GATE,
             kv: KvQ8::F16,
             media: false,
+            weights: bloomery_levers::PassWeights::File,
         };
         let q = PlaceQ3::qwen35(&file, Place::parse("cuda0")?, o)?;
         let (want, top) = (u64::try_from(want_layers / 2)?, placed_budget());
@@ -3902,6 +3907,7 @@ mod gate {
             ubatch: U_GATE,
             kv: KvQ8::F16,
             media: false,
+            weights: bloomery_levers::PassWeights::File,
         };
         let q = PlaceQ3::qwen35(&file, Place::parse("cuda0")?, o)?;
         let budget = pick(&q)?;
@@ -4434,6 +4440,7 @@ mod gate {
             ubatch: U_GATE,
             kv: KvQ8::F16,
             media: false,
+            weights: bloomery_levers::PassWeights::File,
         };
         // Both loads take the residency load's plan, which streams its prompt calls under (e)'s
         // `split` and so keeps the lane's staging on the host: the off load runs the same plan.

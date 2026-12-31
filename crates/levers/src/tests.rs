@@ -863,6 +863,7 @@ fn accessors_read_their_rows() {
             INK2_PASS_ACT,
             PROJ_ACT,
             PASS_ROWS,
+            PASS_WEIGHTS,
             PASS_JOIN,
             SLOT_ROWS,
             PASS_MLP,
@@ -1018,6 +1019,27 @@ fn slot_rows_takes_its_two_words_and_refuses_the_rest() {
         let text = e.to_string();
         assert!(
             text.contains(SLOT_ROWS) && text.contains("one of fast, exact"),
+            "{text}"
+        );
+    }
+}
+
+/// `BLOOMERY_PASS_WEIGHTS` names no word unset, takes its two words, and refuses any other by name with
+/// the words the row takes.
+#[test]
+fn pass_weights_takes_its_two_words_and_refuses_the_rest() {
+    let word = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.pass_weights());
+    assert_eq!(word(&[]).unwrap(), None);
+    for w in [PassWeights::File, PassWeights::Fp4] {
+        assert_eq!(word(&[(PASS_WEIGHTS, w.as_str())]).unwrap(), Some(w));
+    }
+    for bad in ["FP4", "nvfp4", "1", ""] {
+        let Err(e) = word(&[(PASS_WEIGHTS, bad)]) else {
+            panic!("{bad:?} is not a word of the row and must be refused");
+        };
+        let text = e.to_string();
+        assert!(
+            text.contains(PASS_WEIGHTS) && text.contains("one of file, fp4"),
             "{text}"
         );
     }

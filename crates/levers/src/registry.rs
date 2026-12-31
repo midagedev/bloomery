@@ -99,6 +99,7 @@ pub const PROJ_ACT: &str = "BLOOMERY_PROJ_ACT";
 pub const PASS_ATTN: &str = "BLOOMERY_PASS_ATTN";
 pub const PASS_MLP: &str = "BLOOMERY_PASS_MLP";
 pub const PASS_JOIN: &str = "BLOOMERY_PASS_JOIN";
+pub const PASS_WEIGHTS: &str = "BLOOMERY_PASS_WEIGHTS";
 pub const PASS_ROWS: &str = "BLOOMERY_PASS_ROWS";
 pub const SLOT_ROWS: &str = "BLOOMERY_SLOT_ROWS";
 pub const REPLAY_POISON: &str = "BLOOMERY_REPLAY_POISON";
@@ -2379,6 +2380,28 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               beside a fused word and 512 beside `split`, and 512 on an integrated card (GB10), where no \
               fused arm has been run; the seat's load line prints the count (`pass_rows`). Refused by name beside host layers and \
               beside `BLOOMERY_PREFILL=steps`.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: PASS_WEIGHTS,
+        class: Class::A,
+        kind: Kind::Words(&["file", "fp4"]),
+        default: Unset::Means("`file`"),
+        doc: "What the matrix products of a long prompt unit read where a site is a low-bit K- or I-quant or \
+              Q2_0 (the Glimmer seat reads it, and a dense Qwen3.5 to Qwen3.8 load). `file` reads the file's \
+              values. `fp4` rounds each such matrix to NVFP4 on the card once a unit of 128 rows \
+              or more, into a scratch the layers take turns in, and reads that with FP4 rows: faster, and an \
+              accuracy lever, since a prompt's K/V then comes from rounded weights and rows. Steps, short \
+              units and verify passes read the file's values under either word, and Q8_0 sites do everywhere. \
+              With `fp4` the dense blocks run the fused launch \
+              (`BLOOMERY_PASS_MLP`) and a unit is 2,048 rows unless `BLOOMERY_PASS_ROWS` says otherwise; the scratch \
+              is about two dense matrices at 4.5 bits a value. A named `fp4` stops the load by name where the build \
+              has no native FP4 product, where a dense site has no such type, beside `BLOOMERY_PASS_MLP=split`, \
+              beside host layers, and beside `BLOOMERY_PREFILL=steps`. The seat's load line prints the word \
+              (`pass_weights`).",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

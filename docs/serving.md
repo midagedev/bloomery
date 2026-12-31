@@ -1761,6 +1761,18 @@ The fused launch keeps no gate and up rows in the card's memory, so its 2,048-ro
 512-row pass on `split`; `BLOOMERY_PASS_ROWS=2048` beside `split` takes about 430 MB more. `BLOOMERY_PASS_MLP=split BLOOMERY_PASS_JOIN=split`
 runs every one of these as separate launches over units of 512 rows.
 
+**A low-bit GGUF's prompt over 4-bit products: `BLOOMERY_PASS_WEIGHTS`.** On Muse Glimmer 1.5 and on a dense Qwen3.5 to
+Qwen3.8 file (the Qwen3.8-27B). `file`, the unset word, reads a prompt with the file's own values. `fp4` makes an NVFP4 copy
+of each low-bit matrix on the card (IQ1 to IQ4, Q2_0, Q2_K to Q6_K), one matrix at a time, for every prompt unit of 128 rows
+or more, and runs that unit on FP4 products, the dense block's gate, up and SwiGLU as one launch. It needs a build for a card
+with FP4 tensor cores and every layer on the card. The weights and the rows of such a unit are rounded to 4 bits, so the
+first token and the cache a prompt leaves differ from `file`'s. Decode steps, a draft's verify rows, prompt units of fewer
+than 128 rows and Q8_0 matrices read the file's values under both words. The copies take turns in a few matrices' room: about
+0.2 GB for the whole load, whatever the layer count. On Glimmer the word brings the FP4 projections, the 2,048-row units and
+the joined norms with it. A named `fp4` the load cannot run (a file that routes experts, a load with layers on the host), and
+one beside `BLOOMERY_PASS_MLP=split` or `BLOOMERY_PREFILL=steps`, stop the start by name. Its speed and quality are not
+measured yet.
+
 The load line names them (`proj_act=fp4 pass_attn=tiles pass_mlp=fused pass_join=fused`, and `pass_rows=2048`), with the
 reason after a word the load fell back to (`proj_act=q8 proj_act_why=projections-not-nvfp4`,
 `pass_mlp=split pass_mlp_why=integrated-card`).

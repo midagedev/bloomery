@@ -40,7 +40,10 @@ use crate::attention_h128_ring;
 use crate::flash_gqa::{HEAD, window_segments};
 use crate::flash_gqa_h128_prefill::{self, H128PrefillArgs, H128PrefillKernels};
 use crate::flash_gqa_h128_swa::{H128SwaArgs, H128SwaKernels, group_sinks_refusal, served_group};
-use crate::gemm::{GEMM_MAX_SLOTS, Gemm32Kernels, GemmAct32, GemmInput, GemmKernels, GemmRoute};
+use crate::gemm::{
+    GEMM_MAX_SLOTS, Gemm32Kernels, GemmAct32, GemmInput, GemmKernels, GemmRoute, Nvfp4Twin,
+    TWIN_ROWS,
+};
 use crate::kv_quant_h128::{KvQuantH128Kernels, QuantAppendArgs, QuantAttnArgs};
 use crate::linear::out_gate::{OutGateArgs, OutGateKernels};
 use crate::qk_rms::{QkRmsArgs, QkRmsKernels};
@@ -184,9 +187,19 @@ impl Projection {
         })
     }
 
+    /// The type the wide arm's product reads: the resident weight's, or NVFP4 where `twin` holds the projection.
+    fn read_ty(&self, twin: Option<&Nvfp4Twin>) -> SiteTy {
+        if twin.is_some_and(|t| t.holds(&self.name)) {
+            SiteTy::Nvfp4
+        } else {
+            self.ty
+        }
+    }
+
     /// Whether the wide arm over `acts` runs this projection's native FP4 product.
-    fn reads_fp4(&self, acts: &WideActs) -> bool {
-        self.ty == SiteTy::Nvfp4 && acts.q32.as_ref().is_some_and(GemmAct32::has_native_form)
+    fn reads_fp4(&self, acts: &WideActs, twin: Option<&Nvfp4Twin>) -> bool {
+        self.read_ty(twin) == SiteTy::Nvfp4
+            && acts.q32.as_ref().is_some_and(GemmAct32::has_native_form)
     }
 
     /// Whether the projection has a gemv of `m` columns, up to [`BY_NAME_COLS`]: the K-quants, the raw-block types and
@@ -285,17 +298,19 @@ impl Projection {
         gpu: &Gpu,
         w: &Weights,
         k: &WideKernels<'_>,
-        a: &WideActs,
+        (a, twin): (&WideActs, Option<&Nvfp4Twin>),
         x: &DeviceBuffer<f32>,
         route: &GemmRoute,
         m: usize,
         y: &mut DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
         self.feed(gpu, x, m)?;
+        let name = self.name.as_str();
+        let src = twin.map_or(SiteWeight::Resident(name), |t| SiteWeight::of_twin(name, t));
         site::gemm(
             gpu,
             k,
-            (self.ty, w, SiteWeight::Resident(&self.name)),
+            (self.read_ty(twin), w, src),
             self.rows,
             &a.input(x),
             (route, GemmInput::PerSlot),
@@ -546,6 +561,26 @@ impl Binding {
             .into_iter()
             .chain(self.gate.as_ref())
             .any(|p| p.has_gemv(1) && !p.reads_rows())
+    }
+    /// The projections with an NVFP4 twin ([`Nvfp4Twin::takes`]), each with its slot of the scratch's
+    /// ([`Scratch::new_prompt_twin`]): the four a walk reads together a slot each, the O projection, whose product
+    /// is enqueued after theirs, the query's.
+    fn twins(&self) -> impl Iterator<Item = (usize, &Projection)> {
+        [
+            (0, Some(&self.q)),
+            (1, self.gate.as_ref()),
+            (2, Some(&self.k)),
+            (3, Some(&self.v)),
+            (0, Some(&self.o)),
+        ]
+        .into_iter()
+        .filter_map(|(slot, p)| p.map(|p| (slot, p)))
+        .filter(|(_, p)| Nvfp4Twin::takes(p.ty))
+    }
+    /// Whether the layer has a projection with an NVFP4 twin ([`Scratch::new_prompt_twin`]).
+    #[must_use]
+    pub fn has_twin(&self) -> bool {
+        self.twins().next().is_some()
     }
     /// Maximum append-then-attend chunk: past it a ring's append writes over a key an earlier row of the walk still reads.
     /// Plane rows have no overwrite hazard. A longer walk is appended and attended in chunks ([`Binding::enqueue_attend`]),
@@ -873,8 +908,10 @@ impl Binding {
         {
             return None;
         }
-        let gate = self.gate.as_ref().map_or(self.q.ty, |g| g.ty);
-        let act = s.input.joined(&[self.q.ty, self.k.ty, self.v.ty, gate])?;
+        let twin = s.twin.on(m);
+        let gate = self.gate.as_ref().unwrap_or(&self.q);
+        let tys = [&self.q, &self.k, &self.v, gate].map(|p| p.read_ty(twin));
+        let act = s.input.joined(&tys)?;
         s.staged = m;
         Some(act)
     }
@@ -943,8 +980,9 @@ impl Binding {
         // The wide forms of the projections that run the wide arm, the q8_1 column of those that run the gemv.
         let (mut wide_tys, mut n_wide) = ([self.q.ty; 4], 0);
         for p in projections.into_iter().flatten().filter(|p| !gemv(p)) {
-            wide_tys[n_wide] = p.ty;
+            wide_tys[n_wide] = p.read_ty(s.twin.on(m));
             n_wide += 1;
+            s.twin.write(gpu, w, &p.name, m)?;
         }
         if std::mem::take(&mut s.staged) != m {
             s.input
@@ -965,8 +1003,10 @@ impl Binding {
             gate: sg,
             narrow: n,
             arms,
+            twin,
             ..
         } = s;
+        let twin = twin.on(m);
         // q, out gate, k and v of a walk on the gemv, all NVFP4: one launch over the four tensors'
         // rows at the walk's columns (`site::kgemv_quad_on`, each value the gemv's of that column bit
         // for bit). `arms.gemv` counts the four projections it replaces, `arms.quad` the launch.
@@ -1034,9 +1074,9 @@ impl Binding {
                     arms.gemv += 1;
                 }
                 _ => {
-                    p.enqueue(gpu, w, &wide, input, xn, route, m, y)?;
+                    p.enqueue(gpu, w, &wide, (&*input, twin), xn, route, m, y)?;
                     arms.wide += 1;
-                    arms.fp4 += u64::from(p.reads_fp4(input));
+                    arms.fp4 += u64::from(p.reads_fp4(input, twin));
                 }
             }
         }
@@ -1493,12 +1533,15 @@ impl Binding {
                 .o
                 .enqueue_gemv(gpu, w, &k.by, act, into_o, fault, (stage, &mut s.delta));
         }
+        s.twin.write(gpu, w, &self.o.name, m)?;
+        let twin = s.twin.on(m);
         s.output
-            .quantize(gpu, &wide, fault, into_o, m, &[self.o.ty])?;
+            .quantize(gpu, &wide, fault, into_o, m, &[self.o.read_ty(twin)])?;
         s.arms.wide += 1;
-        s.arms.fp4 += u64::from(self.o.reads_fp4(&s.output));
+        s.arms.fp4 += u64::from(self.o.reads_fp4(&s.output, twin));
+        let acts = (&s.output, twin);
         self.o
-            .enqueue(gpu, w, &wide, &s.output, into_o, &s.route, m, &mut s.delta)
+            .enqueue(gpu, w, &wide, acts, into_o, &s.route, m, &mut s.delta)
     }
 }
 
@@ -1976,6 +2019,32 @@ pub struct Scratch {
     tiles: bool,
     /// The projection launches enqueued since [`Scratch::take_arm_sites`], by arm.
     arms: ArmSites,
+    /// The low-bit projections' NVFP4 twin ([`Scratch::new_prompt_twin`]).
+    twin: ProjTwin,
+}
+
+/// The NVFP4 twin of a scratch's low-bit projections, none where the scratch was not made with one, and
+/// [`Scratch::set_twin`]'s switch.
+#[derive(Default)]
+struct ProjTwin {
+    twin: Option<Nvfp4Twin>,
+    off: bool,
+}
+
+impl ProjTwin {
+    /// The twin the projections of a walk of `m` rows read.
+    fn on(&self, m: usize) -> Option<&Nvfp4Twin> {
+        self.twin.as_ref().filter(|_| !self.off && m >= TWIN_ROWS)
+    }
+
+    /// Write projection `name`'s planes for a walk of `m` rows that reads them; nothing for a projection the
+    /// twin does not hold.
+    fn write(&mut self, gpu: &Gpu, w: &Weights, name: &str, m: usize) -> Result<(), GpuError> {
+        match self.twin.as_mut() {
+            Some(t) if !self.off && m >= TWIN_ROWS => t.write_held(gpu, w, name),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The projection launches a scratch enqueued, by arm: counted when enqueued, so the launches of an eager walk (a captured
@@ -2077,7 +2146,7 @@ enum Arm {
     Columns,
 }
 
-fn layout(bindings: &[Binding], rows: usize, arm: Arm) -> Result<Layout, GpuError> {
+fn layout(bindings: &[Binding], rows: usize, (arm, twin): (Arm, bool)) -> Result<Layout, GpuError> {
     let first = bindings
         .first()
         .ok_or_else(|| GpuError::shape(WHAT, "at least one binding required"))?;
@@ -2100,6 +2169,13 @@ fn layout(bindings: &[Binding], rows: usize, arm: Arm) -> Result<Layout, GpuErro
             input = input.union(WideActs::wants(g.ty));
         }
         output = output.union(WideActs::wants(b.o.ty));
+        if twin && b.has_twin() {
+            let nvfp4 = WideActs::wants(SiteTy::Nvfp4);
+            input = input.union(nvfp4);
+            if Nvfp4Twin::takes(b.o.ty) {
+                output = output.union(nvfp4);
+            }
+        }
         segs = segs.max(window_segments(b.window));
     }
     // The f32 source buffers are already owned above; no duplicate form is needed.
@@ -2143,7 +2219,7 @@ impl Scratch {
     /// ([`Scratch::narrow_held`]), whose walks all run the wide arm. A plan of such a scratch counts no arm term past one
     /// row ([`Scratch::planned_bytes`]).
     pub fn new(gpu: &Gpu, bindings: &[Binding], rows: usize) -> Result<Self, GpuError> {
-        Self::build(gpu, bindings, (rows, rows), Arm::Step)
+        Self::build(gpu, bindings, (rows, rows), (Arm::Step, false))
     }
 
     /// A scratch of `rows` rows whose gemv arm serves walks of up to `rows` or [`BY_NAME_COLS`] rows, whichever is fewer
@@ -2152,7 +2228,7 @@ impl Scratch {
     /// build with the native FP4 product it holds the FP4 columns beside the q8 blocks of 32, so its NVFP4 projections of
     /// longer walks can run on the tensor cores (W4A4, as the dense block's wide arm; [`Scratch::set_wide_fp4`]).
     pub fn new_columns(gpu: &Gpu, bindings: &[Binding], rows: usize) -> Result<Self, GpuError> {
-        Self::build(gpu, bindings, (rows, rows), Arm::Columns)
+        Self::build(gpu, bindings, (rows, rows), (Arm::Columns, false))
     }
 
     /// [`Scratch::new_columns`] whose partial segments hold `part_rows` rows (1 to `rows`): a row-at-a-time attention of more
@@ -2169,14 +2245,47 @@ impl Scratch {
                 format!("partial segments of {part_rows} rows in a scratch of {rows}"),
             ));
         }
-        Self::build(gpu, bindings, (rows, part_rows), Arm::Columns)
+        Self::build(gpu, bindings, (rows, part_rows), (Arm::Columns, false))
+    }
+
+    /// [`Scratch::new_prompt`] with an NVFP4 twin of the low-bit projections ([`Nvfp4Twin::takes`]): in a walk
+    /// of [`TWIN_ROWS`] rows or more each is re-encoded before its product, which reads the twin on the FP4
+    /// columns ([`Scratch::set_wide_fp4`]); a shorter walk, and one after [`Scratch::set_twin`]`(false)`, reads the
+    /// file's bytes. The twin's bytes are beside [`Scratch::planned_bytes_columns`]'s count
+    /// ([`Scratch::twin_bytes`]). Refused by name where no projection has a twin.
+    pub fn new_prompt_twin(
+        gpu: &Gpu,
+        w: &Weights,
+        bindings: &[Binding],
+        (rows, part_rows): (usize, usize),
+    ) -> Result<Self, GpuError> {
+        let mut slots = vec![Vec::new(); 4];
+        for (slot, p) in bindings.iter().flat_map(Binding::twins) {
+            slots[slot].push(p.name.as_str());
+        }
+        let twin = Nvfp4Twin::new(gpu, w, &slots)?;
+        let mut s = Self::build(gpu, bindings, (rows, part_rows), (Arm::Columns, true))?;
+        s.twin.twin = Some(twin);
+        Ok(s)
+    }
+
+    /// Whether the low-bit projections of a long walk read their NVFP4 twin, where the scratch holds one: on as
+    /// it is made.
+    pub fn set_twin(&mut self, on: bool) {
+        self.twin.off = !on;
+    }
+
+    /// Device bytes of the NVFP4 twin, 0 where the scratch holds none.
+    #[must_use]
+    pub fn twin_bytes(&self) -> usize {
+        self.twin.twin.as_ref().map_or(0, Nvfp4Twin::bytes)
     }
 
     fn build(
         gpu: &Gpu,
         bindings: &[Binding],
         (rows, part_rows): (usize, usize),
-        arm: Arm,
+        (arm, twin): (Arm, bool),
     ) -> Result<Self, GpuError> {
         let Layout {
             hidden,
@@ -2187,7 +2296,7 @@ impl Scratch {
             output,
             gate,
             narrow,
-        } = layout(bindings, rows, arm)?;
+        } = layout(bindings, rows, (arm, twin))?;
         let _ = Self::planned(bindings, (rows, part_rows), arm)?;
         let stream = gpu.stream();
         let wide = |n: bool| -> Result<Option<DeviceBuffer<f32>>, GpuError> {
@@ -2228,6 +2337,7 @@ impl Scratch {
             served: false,
             tiles: false,
             arms: ArmSites::default(),
+            twin: ProjTwin::default(),
         };
         scratch.set_wide_fp4(false);
         Ok(scratch)
@@ -2431,7 +2541,7 @@ impl Scratch {
             output,
             gate,
             narrow,
-        } = layout(bindings, rows, arm)?;
+        } = layout(bindings, rows, (arm, false))?;
         let shape = Head128Scratch {
             hidden: hidden as u64,
             query: (heads * HEAD) as u64,

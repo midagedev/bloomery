@@ -304,6 +304,7 @@ mod gate {
             ubatch: UBATCH,
             kv: KvQ8::F16,
             media,
+            weights: bloomery_levers::PassWeights::File,
         }
     }
 

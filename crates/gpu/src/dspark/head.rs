@@ -2712,7 +2712,6 @@ mod tests {
     fn one_expert_head_is_the_hosts_dot(gpu: &Gpu, ty: GgmlType, halves: &[usize]) {
         const K: usize = 512;
         const IDS: usize = 600;
-        const RANK: usize = 64;
         const NAME: &str = "output.weight";
         let s = gpu.stream();
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -2740,8 +2739,15 @@ mod tests {
         drop(split);
         let _ = std::fs::remove_dir_all(path.parent().expect("the file's directory"));
         let gain: Vec<f32> = (0..K).map(|_| rng.uni(0.9, 1.1)).collect();
+        // The Markov tables of the one rank the head takes: no launch of this test reads them.
         let table = || {
-            DeviceTensor::upload(s, &vec![0u32; IDS * RANK / 2], IDS, RANK / 2).expect("a table")
+            DeviceTensor::upload(
+                s,
+                &vec![0u32; IDS * MARKOV_ROW_WORDS],
+                IDS,
+                MARKOV_ROW_WORDS,
+            )
+            .expect("a table")
         };
         // SAFETY: `w` lives to the end of the test, past the head and every launch.
         let target = unsafe { TargetHead::in_place(&w, (NAME, K), gpu.context()) }

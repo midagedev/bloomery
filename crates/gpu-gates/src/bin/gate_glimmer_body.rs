@@ -126,6 +126,16 @@
 //! - `gguf_served_sites_<set>`, `mixed_served_sites_a`: the attention projections and dense blocks that ran on BF16 rows
 //!   (`pass_take_arm_sites`, `pass_take_ffn_w4a16`): all five and the one a layer of every served unit of two rows or more,
 //!   whatever the layer's types, and none in the walks held to the steps.
+//! - `mixed_twin_*`: the variant on a load whose long units read their low-bit matrices as NVFP4 made on the card
+//!   (`BLOOMERY_PASS_WEIGHTS=fp4`), over set d's ids as one unit. `mixed_twin_block_is_dequant`: every layer's down rows of that
+//!   unit as `mixed_block_is_dequant` holds them, within [`TWIN_BAND`]. `mixed_twin_arms`: a fused launch a layer, and the q,
+//!   output gate and O of every layer on FP4 rows beside its Q8_0 k and v. `mixed_twin_joined_norm`: the unit's logits with its
+//!   joins fused bit for bit those of the split joins, one joined launch a sub-layer but the last. `mixed_twin_short_is_file`: a
+//!   prompt of fewer rows than a twin is made for, and the steps after it, bit for bit the load on the file's values.
+//!   `mixed_twin_bytes`: the pass holds no more than its plan. On a build with no native FP4 product the word is refused by name
+//!   (`mixed_twin_refused`). Mutants: the down's planes never written (`gated_twin` without its second `write_held`: refused by
+//!   name, the load's first prompt stops); the up's site in the gate's slot (`over_twin` zipping `[0, 0, 0]`: the same); the
+//!   attention's O projection given the query's planes (`enqueue_out` without its write: the same).
 //! - `refusals`: an id past the vocabulary refused by name before any unit or step, an empty prompt, and the model steps after them.
 //! - `slots_together_<load>_<arm>`: the next rows of several resident sequences as one pass (`GpuModel::step_slots`,
 //!   `bloomery_gpu_glimmer::slots`), [`ROUNDS`] rounds of [`TOGETHER`]'s passes: two, four and eight slots, slot 0 first and not
@@ -234,6 +244,7 @@ mod gate {
         set_attention_narrow, set_attention_tiles, set_draft_taps, set_pass_dense, set_pass_join,
         set_prompt_arms, set_rows_exact, set_slots_exact, set_taps, take_taps,
     };
+    use bloomery_levers::PassWeights;
     use gguf::Split;
     use gguf::quant::{GgmlType, dequant_row};
     use model::arch::glimmer::place::{PlanInputs, plan_inputs};
@@ -346,6 +357,11 @@ mod gate {
     /// wide one. [derived, no reading yet] Both sides hold the same weights, so what is left is the card's rounding of a site's
     /// activation to 8 bits, whatever the weight's type: [`GGUF_TAP_BAND`]'s noise over fewer sites, under its band.
     const MIXED_BAND: f64 = GGUF_TAP_BAND;
+
+    /// The distance of a dense block's rows from the f64 products of the same input rows where both weights and rows are rounded to
+    /// NVFP4. [derived, no reading yet] A simulation of a block of random low-bit matrices with E2M1 values under a UE4M3 scale a
+    /// sixteen on both sides gives 0.23 to 0.28; a block that reads another matrix is past 1.
+    const TWIN_BAND: f64 = 0.4;
 
     /// The distance of the variant's rows from a load whose first [`MIXED_HOST`] layers the host's kernels run. [derived, no
     /// reading yet] The card rounds an activation in blocks of 128 and the host's kernels of these types in blocks of 256
@@ -1686,6 +1702,7 @@ mod gate {
             let shape = PassShape {
                 rows: PASS_ROWS_MAX,
                 dense,
+                ..PassShape::SPLIT
             };
             let (mut wide, inputs) = open(folder_path, shape)?;
             let (held, planned, unit) = wide
@@ -1952,6 +1969,7 @@ mod gate {
         let shape = PassShape {
             rows: PASS_ROWS_MAX,
             dense: DenseArm::Fused(BlockOrder::Rows),
+            ..PassShape::SPLIT
         };
         let mut cut = match open_at(folder_path, shape, CUT) {
             Ok((cut, _)) => cut,
@@ -2609,6 +2627,186 @@ mod gate {
         Ok(out)
     }
 
+    /// The dense block's rows of the layers `layers` in each walk of `feds` at the positions `at`, against the f64 products of the
+    /// file's matrices with the block's own input rows: the worst distance and where, and the rows compared.
+    fn blocks_distance(
+        split: &Split,
+        layers: &[usize],
+        feds: &[(&str, &Fed)],
+        at: &[usize],
+    ) -> Result<((f64, String), usize), GateError> {
+        let (mut worst, mut rows) = ((0.0f64, String::new()), 0usize);
+        for &l in layers {
+            let (mut xs, mut ours, mut named) = (Vec::new(), Vec::new(), Vec::new());
+            for (word, fed) in feds {
+                for pos in at {
+                    let row = |kind| {
+                        let name = tap_name(kind, l);
+                        let row = fed.taps.get(&name).and_then(|r| r.get(pos));
+                        row.ok_or_else(|| format!("{word}: no {name} at position {pos}"))
+                    };
+                    xs.push(
+                        row(TapKind::FfnNorm)?
+                            .iter()
+                            .map(|&v| f64::from(v))
+                            .collect(),
+                    );
+                    ours.push(row(TapKind::FfnOut)?);
+                    named.push(format!("{word} layer {l} position {pos}"));
+                }
+            }
+            let gate = host_product(split, &format!("blk.{l}.ffn_gate.weight"), &xs)?;
+            let up = host_product(split, &format!("blk.{l}.ffn_up.weight"), &xs)?;
+            let h: Vec<Vec<f64>> = gate
+                .iter()
+                .zip(&up)
+                .map(|(g, u)| {
+                    let silu = |g: f64| g / (1.0 + (-g).exp());
+                    g.iter().zip(u).map(|(&g, &u)| silu(g) * u).collect()
+                })
+                .collect();
+            let down = host_product(split, &format!("blk.{l}.ffn_down.weight"), &h)?;
+            for ((want, ours), name) in down.iter().zip(&ours).zip(named) {
+                let want: Vec<f32> = want.iter().map(|&v| v as f32).collect();
+                let d = rel(ours, &want);
+                println!("  mixed block {name}: row distance {d:.3e}");
+                rows += 1;
+                if d >= worst.0 {
+                    worst = (d, name);
+                }
+            }
+        }
+        Ok((worst, rows))
+    }
+
+    /// `mixed_twin_*` (module doc) on a second load of the variant beside `g`, the one on the file's values.
+    fn mixed_twin(
+        health: &mut Health,
+        ok: &mut bool,
+        (path, split): (&Path, &Split),
+        g: &mut GlimmerModel,
+        (vocab, hidden): (usize, usize),
+    ) -> Result<(), GateError> {
+        /// The prompt of one unit, a multiple of no block or tile, and one under a twin's least rows; steps after each.
+        const LONG: usize = 1_333;
+        const SHORT: usize = 100;
+        const STEPS: usize = 3;
+        let file = || Split::open(path).map_err(|e| format!("open {}: {e}", path.display()));
+        let header = file()?;
+        let served =
+            PassShape::served_over(&plan_inputs(&header)?, Some(PassWeights::Fp4), None, None);
+        if !bloomery_gpu::NATIVE_FP4 {
+            let said = served.err().map(|e| e.to_string()).unwrap_or_default();
+            check(
+                ok,
+                "mixed_twin_refused",
+                &format!("a build without the native FP4 product: {said:?}"),
+                said.contains("BLOOMERY_PASS_WEIGHTS=fp4")
+                    && said.contains("no native FP4 product"),
+            );
+            return Ok(());
+        }
+        let shape = PassShape {
+            rows: PASS_ROWS_MAX,
+            ..served?
+        };
+        let (mut m, inputs) = load(plan_of(&header, shape)?, header, (shape, CTX))?;
+        let layers: Vec<usize> = (0..inputs.model.layers).collect();
+        let (held, planned) =
+            (m.body(NAME)?.pass()).map_or((0, 0), |p| (p.bytes() as u64, p.planned()));
+        check(
+            ok,
+            "mixed_twin_bytes",
+            &format!("the pass holds {held} bytes, planned {planned}"),
+            held > 0 && held <= planned,
+        );
+        let ids = ids_of(nvfp4::SEQS[3].ids);
+        let case = |name, prompt: usize| ServedCase {
+            name,
+            ids: &ids[..prompt + STEPS],
+            prompt,
+            from: 0,
+        };
+        let arm = (true, shape.dense);
+        let long = case("d", LONG);
+        pass_take_arm_sites(&mut m)?;
+        let fed = feed_served(&mut m, health, &long, arm, (vocab, hidden))?;
+        let (fused, sites) = (pass_take_ffn_fused(&mut m)?, pass_take_arm_sites(&mut m)?);
+        let n = layers.len() as u64;
+        check(
+            ok,
+            "mixed_twin_arms",
+            &format!("a unit of {LONG} rows: fused launches {fused}/{n}, {sites:?}"),
+            fused == n && sites.wide == 5 * n && sites.fp4 == 3 * n && sites.gemv == 0,
+        );
+        let at = [0, LONG / 2, LONG - 1];
+        let (worst, rows) = blocks_distance(split, &layers, &[("twin", &fed)], &at)?;
+        check(
+            ok,
+            "mixed_twin_block_is_dequant",
+            &format!(
+                "{rows} rows against dequant_row's products, worst {:.3e} at {} (band {TWIN_BAND:.1e})",
+                worst.0, worst.1
+            ),
+            rows == at.len() * layers.len() && worst.0 < TWIN_BAND,
+        );
+        let join = |m: &mut GlimmerModel, on| -> Result<_, GateError> {
+            set_pass_join(m, on)?;
+            pass_take_joins(m)?;
+            let rows = served_logits(m, &long, vocab)?;
+            Ok((rows, pass_take_joins(m)?))
+        };
+        let ((apart, none), (joined, runs)) = (join(&mut m, false)?, join(&mut m, true)?);
+        let same = (apart.iter().zip(&joined))
+            .filter(|(a, b)| same_bits(a, b))
+            .count();
+        check(
+            ok,
+            "mixed_twin_joined_norm",
+            &format!(
+                "{same}/{} logits rows bit for bit with the split joins, joined launches {runs}/{}, {none} split",
+                apart.len(),
+                2 * n - 1
+            ),
+            same == apart.len() && same == joined.len() && runs == 2 * n - 1 && none == 0,
+        );
+        let short = case("d", SHORT);
+        let walk = |m: &mut GlimmerModel, health: &mut Health, fp4, dense| {
+            m.set_mode(StepMode::Eager);
+            set_attention_narrow(m, true)?;
+            set_rows_exact(m, false)?;
+            set_attention_fp4(m, fp4)?;
+            set_attention_tiles(m, true)?;
+            set_pass_dense(m, dense)?;
+            feed(
+                m,
+                health,
+                short.ids,
+                (short.prompt, short.from, &layers),
+                Walk::Pass,
+                (vocab, hidden),
+            )
+        };
+        let on_file = walk(g, health, false, DenseArm::Split)?;
+        let on_twin = walk(&mut m, health, true, shape.dense)?;
+        let fused = pass_take_ffn_fused(&mut m)?;
+        let (worst, same, total) = walk_distance(&on_file, &on_twin);
+        check(
+            ok,
+            "mixed_twin_short_is_file",
+            &format!(
+                "a unit of {SHORT} rows and {STEPS} steps: {same}/{total} tap rows bit for bit, worst {worst:.3e} with the \
+                 logits, fused launches {fused}"
+            ),
+            total > 0 && same == total && worst == 0.0 && fused == 0,
+        );
+        set_prompt_arms(g, Some(false), Some(false), Some(false))?;
+        set_rows_exact(g, true)?;
+        let clean = m.poisoned().is_none() && m.body_parts(NAME)?.0.fault()?.is_none();
+        check(ok, "mixed_twin_clean", &format!("clean {clean}"), clean);
+        Ok(())
+    }
+
     /// The mixed variant's clauses (module doc, `mixed_*`).
     fn mixed_clauses(health: &mut Health, ok: &mut bool, path: &Path) -> Result<(), GateError> {
         let open = || Split::open(path).map_err(|e| format!("open {}: {e}", path.display()));
@@ -2671,47 +2869,8 @@ mod gate {
         // The dense block of every layer from its own input rows: the first, a middle and the last position of the steps (the
         // one-expert gemvs) and of the wide pass (the grouped GEMM).
         let at = [0, ids.len() / 2, ids.len() - 1];
-        let (mut worst, mut rows) = ((0.0f64, String::new()), 0usize);
-        for &l in &layers {
-            let (mut xs, mut ours, mut named) = (Vec::new(), Vec::new(), Vec::new());
-            for (word, fed) in [("steps", &walks[0]), ("pass_wide", &walks[3])] {
-                for pos in at {
-                    let row = |kind| {
-                        let name = tap_name(kind, l);
-                        let row = fed.taps.get(&name).and_then(|r| r.get(&pos));
-                        row.ok_or_else(|| format!("{word}: no {name} at position {pos}"))
-                    };
-                    xs.push(
-                        row(TapKind::FfnNorm)?
-                            .iter()
-                            .map(|&v| f64::from(v))
-                            .collect(),
-                    );
-                    ours.push(row(TapKind::FfnOut)?);
-                    named.push(format!("{word} layer {l} position {pos}"));
-                }
-            }
-            let gate = host_product(&split, &format!("blk.{l}.ffn_gate.weight"), &xs)?;
-            let up = host_product(&split, &format!("blk.{l}.ffn_up.weight"), &xs)?;
-            let h: Vec<Vec<f64>> = gate
-                .iter()
-                .zip(&up)
-                .map(|(g, u)| {
-                    let silu = |g: f64| g / (1.0 + (-g).exp());
-                    g.iter().zip(u).map(|(&g, &u)| silu(g) * u).collect()
-                })
-                .collect();
-            let down = host_product(&split, &format!("blk.{l}.ffn_down.weight"), &h)?;
-            for ((want, ours), name) in down.iter().zip(&ours).zip(named) {
-                let want: Vec<f32> = want.iter().map(|&v| v as f32).collect();
-                let d = rel(ours, &want);
-                println!("  mixed block {name}: row distance {d:.3e}");
-                rows += 1;
-                if d >= worst.0 {
-                    worst = (d, name);
-                }
-            }
-        }
+        let feds = [("steps", &walks[0]), ("pass_wide", &walks[3])];
+        let (worst, rows) = blocks_distance(&split, &layers, &feds, &at)?;
         check(
             ok,
             "mixed_block_is_dequant",
@@ -2721,6 +2880,7 @@ mod gate {
             ),
             rows == 2 * at.len() * layers.len() && worst.0 < MIXED_BAND,
         );
+        mixed_twin(health, ok, (path, &split), &mut g, (vocab, hidden))?;
         graph_is_eager(
             &mut g,
             (ok, health),
@@ -2922,6 +3082,7 @@ mod gate {
                         PassShape {
                             rows: PASS_ROWS_MAX,
                             dense: DenseArm::Fused(BlockOrder::Rows),
+                            ..PassShape::SPLIT
                         }
                     } else {
                         PassShape::SPLIT

@@ -259,7 +259,9 @@ use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::ubatch_pick;
 use bloomery_gpu_gates::vision_seat::{self, Opened, PleImage, TextFacts};
 use bloomery_gpu_gates::{GateError, gpu_census, ref_model_path};
-use bloomery_levers::{Draft38At, Draft38Off, DraftWord, Levers, RungCost, draft38_unset};
+use bloomery_levers::{
+    Draft38At, Draft38Off, DraftWord, Levers, PassWeights, RungCost, draft38_unset,
+};
 use gguf::Split;
 use gguf::quant::GgmlType;
 use model::arch::models::{Mixer, RopeMode};
@@ -659,6 +661,8 @@ trait Body3: SlotRows<Seq: 'static> + app::Prompt + app::Keep + Sized + 'static 
     fn capture_passes(m: &mut GpuModel<Self>) -> Result<(), GateError>;
     /// The prompt call's ubatch size.
     fn ubatch(m: &GpuModel<Self>) -> Result<usize, GateError>;
+    /// What the prompt call's long units read of a low-bit matrix.
+    fn pass_weights(m: &GpuModel<Self>) -> Result<PassWeights, GateError>;
     /// `ids` from where the model stands by the body's schedule; the argmax
     /// after the last.
     fn prompt(m: &mut GpuModel<Self>, ids: &[u32]) -> Result<u32, GateError>;
@@ -800,6 +804,7 @@ impl Body3 for Body {
                     .into(),
             );
         }
+        q3place::refuse_pass_weights(levers, Self::ARCH)?;
         let opts = Qwen3moeModel::lever_opts(ctx, kv)?;
         match load {
             Q3Load::Whole(on) => Ok(Qwen3moeModel::open(
@@ -844,6 +849,10 @@ impl Body3 for Body {
 
     fn ubatch(m: &Qwen3moeModel) -> Result<usize, GateError> {
         Ok(m.ubatch()?)
+    }
+
+    fn pass_weights(_: &Qwen3moeModel) -> Result<PassWeights, GateError> {
+        Ok(PassWeights::File)
     }
 
     /// The session's own schedule (`app::Prompt for Body`): the GEMM walk
@@ -1134,6 +1143,10 @@ impl Body3 for Body35 {
         Ok(m.ubatch()?)
     }
 
+    fn pass_weights(m: &Qwen35moeModel) -> Result<PassWeights, GateError> {
+        Ok(m.pass_weights()?)
+    }
+
     /// The session's own schedule (`app::Prompt for Body35`): the wide
     /// ubatch walk from [`GEMM_FROM`] rows on, passes below.
     fn prompt(m: &mut Qwen35moeModel, ids: &[u32]) -> Result<u32, GateError> {
@@ -1370,6 +1383,7 @@ impl<B: Body3> Q3<B> {
             .u("slot_ctx", ctx)
             .u("layers", s.model().layers().len())
             .u("ubatch", B::ubatch(s.model())?)
+            .w("pass_weights", B::pass_weights(s.model())?.as_str())
             .u("graph_nodes", nodes)
             .w("pin_main", if levers.pin_main() { "on" } else { "off" })
             .w("pinned", pinned)
@@ -1857,6 +1871,7 @@ impl Q35Mtp {
             .u("slot_ctx", ctx)
             .u("layers", s.model().layers().len())
             .u("ubatch", s.model().ubatch()?)
+            .w("pass_weights", s.model().pass_weights()?.as_str())
             .u("graph_nodes", nodes)
             .w("pin_main", if levers.pin_main() { "on" } else { "off" })
             .w("pinned", pinned)
@@ -2912,6 +2927,7 @@ fn acts_on(args: &[String]) -> Vec<&'static str> {
         bloomery_levers::QWEN35_TILE,
         bloomery_levers::QWEN35_FLASH,
         bloomery_levers::QWEN3_KV,
+        bloomery_levers::PASS_WEIGHTS,
         bloomery_levers::STEP_STATS,
         bloomery_levers::SCREEN,
         bloomery_levers::SCHEMAJUMP,

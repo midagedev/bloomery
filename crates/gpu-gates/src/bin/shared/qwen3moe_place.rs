@@ -1470,6 +1470,9 @@ pub fn serve_open35(split: &Split, ctx: usize, kv: KvQ8, media: bool) -> Result<
         ubatch: bloomery_gpu::arch::qwen3moe::ubatch::ubatch_size()?,
         kv,
         media,
+        weights: bloomery_levers::Levers::from_env()?
+            .pass_weights()
+            .unwrap_or(bloomery_levers::PassWeights::File),
     })
 }
 
@@ -1518,6 +1521,19 @@ pub fn flash35(m: &mut Qwen35moeModel, levers: &Levers) -> Result<Option<String>
     }
     let layers = m.set_row_flash(true)?;
     Ok(Some(format!("load row_flash_layers={layers}")))
+}
+
+/// `BLOOMERY_PASS_WEIGHTS=fp4` on a body other than the Qwen3.5's, whose prompt pass alone of this seat's
+/// holds the NVFP4 twins: refused by name for `arch`.
+pub fn refuse_pass_weights(levers: &Levers, arch: &str) -> Result<(), GateError> {
+    if levers.pass_weights() == Some(bloomery_levers::PassWeights::Fp4) {
+        return Err(format!(
+            "{}=fp4 on a {arch} file: its prompt reads the file's values alone",
+            bloomery_levers::PASS_WEIGHTS
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Whether every layer of `spec` is a GQA layer: a trunk whose stores are K/V planes alone, with
@@ -2676,6 +2692,7 @@ pub(super) mod tests {
             ubatch: 512,
             kv: KvQ8::F16,
             media: false,
+            weights: bloomery_levers::PassWeights::File,
         };
         let census = [DeviceInfo {
             ordinal: 0,

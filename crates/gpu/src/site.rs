@@ -89,7 +89,7 @@ use crate::cols4::{self, Q8Cols};
 use crate::dense_join::{Bf16Site, DenseJoinKernels, Q8Site};
 use crate::gemm::{
     BlockOrder, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput,
-    GemmKernels, GemmRoute, GemmWeight, MmaForm, ProductOut, SwigluSlots,
+    GemmKernels, GemmRoute, GemmWeight, MmaForm, Nvfp4Twin, ProductOut, SwigluSlots, TwinPlanes,
 };
 use crate::host::bulk::Rooms;
 use crate::kquant::Act;
@@ -1876,6 +1876,9 @@ pub enum SiteWeight<'a> {
     /// Rows `at .. at + n` of the resident weight `name`: one part of a
     /// weight joined at load (`Weights::join_rows`).
     Part { name: &'a str, at: usize, n: usize },
+    /// The NVFP4 planes of the resident weight `name` in `twin`, which the caller wrote there
+    /// ([`Nvfp4Twin::write`]): a site of type [`SiteTy::Nvfp4`], whatever the resident weight's.
+    Twin { name: &'a str, twin: &'a Nvfp4Twin },
 }
 
 impl<'a> SiteWeight<'a> {
@@ -1883,7 +1886,9 @@ impl<'a> SiteWeight<'a> {
     #[must_use]
     pub fn name(self) -> &'a str {
         match self {
-            SiteWeight::Resident(name) | SiteWeight::Part { name, .. } => name,
+            SiteWeight::Resident(name)
+            | SiteWeight::Part { name, .. }
+            | SiteWeight::Twin { name, .. } => name,
         }
     }
 
@@ -1898,6 +1903,10 @@ impl<'a> SiteWeight<'a> {
                          rows of its weight"
                 ),
             )),
+            SiteWeight::Twin { name, .. } if ty != SiteTy::Nvfp4 => Err(GpuError::shape(
+                what,
+                format!("{name} as {ty}: a twin's planes are an nvfp4 site's"),
+            )),
             _ => Ok(()),
         }
     }
@@ -1906,9 +1915,56 @@ impl<'a> SiteWeight<'a> {
     /// them at `None`.
     fn rows(self) -> (&'a str, Part) {
         match self {
-            SiteWeight::Resident(name) => (name, None),
+            SiteWeight::Resident(name) | SiteWeight::Twin { name, .. } => (name, None),
             SiteWeight::Part { name, at, n } => (name, Some((at, n))),
         }
+    }
+
+    /// The resident weight `name`, by its NVFP4 planes where `twin` holds it.
+    #[must_use]
+    pub fn of_twin(name: &'a str, twin: &'a Nvfp4Twin) -> SiteWeight<'a> {
+        if twin.holds(name) {
+            SiteWeight::Twin { name, twin }
+        } else {
+            SiteWeight::Resident(name)
+        }
+    }
+
+    /// The NVFP4 planes the site reads, whole: the resident weight's, or its twin's. A resident weight of
+    /// another type, and rows of one, are refused by name.
+    fn nvfp4(self, what: &'static str, w: &'a Weights) -> Result<Nvfp4Planes<'a>, GpuError> {
+        match self {
+            SiteWeight::Resident(name) => match w.resident(what, name)? {
+                DevWeight::Nvfp4 { qs, e, scales, .. } => {
+                    Ok(Nvfp4Planes::Held(Nvfp4Stack { qs, e, scales }))
+                }
+                _ => Err(GpuError::tensor(what, name, "an NVFP4 weight")),
+            },
+            SiteWeight::Twin { name, twin } => twin.planes(what, name).map(Nvfp4Planes::Twin),
+            SiteWeight::Part { name, .. } => Err(GpuError::shape(
+                what,
+                format!("{name}: rows of an NVFP4 weight, which its products read whole"),
+            )),
+        }
+    }
+}
+
+/// A site's NVFP4 planes ([`SiteWeight::nvfp4`]).
+enum Nvfp4Planes<'a> {
+    Held(Nvfp4Stack<'a>),
+    Twin(TwinPlanes<'a>),
+}
+
+impl Nvfp4Planes<'_> {
+    fn weight(&self) -> Gemm32Weight<'_> {
+        Gemm32Weight::Nvfp4Planes(match self {
+            Nvfp4Planes::Held(Nvfp4Stack { qs, e, scales }) => Nvfp4Stack { qs, e, scales },
+            Nvfp4Planes::Twin(t) => Nvfp4Stack {
+                qs: &t.qs,
+                e: &t.e,
+                scales: &t.scales,
+            },
+        })
     }
 }
 
@@ -2437,13 +2493,12 @@ fn gemm_into(
     let launched = match ty {
         SiteTy::Nvfp4 | SiteTy::Q2_0 => {
             dense()?;
+            let planes;
             let w = if ty == SiteTy::Q2_0 {
                 Gemm32Weight::Q2_0File(kq(w, WHAT, name)?)
             } else {
-                let DevWeight::Nvfp4 { qs, e, scales, .. } = w.resident(WHAT, name)? else {
-                    return Err(GpuError::tensor(WHAT, name, "an NVFP4 weight"));
-                };
-                Gemm32Weight::Nvfp4Planes(Nvfp4Stack { qs, e, scales })
+                planes = src.nvfp4(WHAT, w)?;
+                planes.weight()
             };
             let g32 = k.g32(
                 WHAT,
@@ -3304,9 +3359,71 @@ pub fn gated(
     )
 }
 
+/// A gated block whose three matrices are read as NVFP4: each the resident one, or the twin's planes of a
+/// resident low-bit one ([`Nvfp4Twin`]).
+pub struct TwinBlock<'a> {
+    pub w: &'a Weights,
+    pub route: &'a GemmRoute,
+    /// The gate, up and down.
+    pub sites: [&'a str; 3],
+    pub ff: usize,
+    pub hidden: usize,
+}
+
+/// [`gated`] over `blk` for the first `m` columns of `x` under the plain gate·up: the gate's and the up's planes
+/// written into the twin, the fused launch into `act`, the down's planes, the down GEMM into `y`. A down may
+/// share its slot with the gate or the up, not those two with each other. Refused by name: what the fused launch
+/// refuses ([`SwigluRows::fused`]), and a resident site the twin does not hold that is no NVFP4 weight.
+pub fn gated_twin(
+    gpu: &Gpu,
+    k: &WideKernels<'_>,
+    (blk, twin): (&TwinBlock<'_>, &mut Nvfp4Twin),
+    (x, m): (&WideIn<'_>, usize),
+    (act, order): (&mut GemmAct32, BlockOrder),
+    y: &mut DeviceBuffer<f32>,
+    fault: FaultSink,
+) -> Result<(), GpuError> {
+    let [gate, up, down] = blk.sites;
+    for name in [gate, up] {
+        twin.write_held(gpu, blk.w, name)?;
+    }
+    gate_up_fused(gpu, k, &blk.over(twin), (x, m), (&mut *act, order), fault)?;
+    twin.write_held(gpu, blk.w, down)?;
+    let h = WideIn {
+        q128: None,
+        q32: Some(&*act),
+        f32: None,
+    };
+    let blk = blk.over(twin);
+    let table = (blk.route, GemmInput::PerSlot);
+    gemm(gpu, k, blk.at(blk.down), blk.hidden, &h, table, m, y)
+}
+
+impl<'a> TwinBlock<'a> {
+    fn over<'b>(&self, twin: &'b Nvfp4Twin) -> Gated<'b>
+    where
+        'a: 'b,
+    {
+        let [gate, up, down] = self
+            .sites
+            .map(|name| (SiteTy::Nvfp4, SiteWeight::of_twin(name, twin)));
+        Gated {
+            w: self.w,
+            route: self.route,
+            gate,
+            up,
+            down,
+            ff: self.ff,
+            hidden: self.hidden,
+            rule: Act::SiluMul,
+            input: GemmInput::PerSlot,
+        }
+    }
+}
+
 /// A [`gated`] block's gate, up and SwiGLU over the first `m` columns of `x` as
 /// the fused NVFP4 launch into `act`. Refused by name: a rule other than the
-/// plain gate·up, a site that is not a resident NVFP4 weight, a table not
+/// plain gate·up, a site with no NVFP4 planes ([`SiteWeight::nvfp4`]), a table not
 /// filled for the `m` columns, and what the launch refuses.
 fn gate_up_fused(
     gpu: &Gpu,
@@ -3332,18 +3449,7 @@ fn gate_up_fused(
             ),
         ));
     }
-    let planes = |(ty, src): (SiteTy, SiteWeight<'_>)| match src {
-        SiteWeight::Resident(name) => match blk.w.resident(WHAT, name)? {
-            DevWeight::Nvfp4 { qs, e, scales, .. } => {
-                Ok(Gemm32Weight::Nvfp4Planes(Nvfp4Stack { qs, e, scales }))
-            }
-            _ => Err(GpuError::tensor(WHAT, name, "an NVFP4 weight")),
-        },
-        SiteWeight::Part { .. } => Err(GpuError::shape(
-            WHAT,
-            format!("{} is {ty}, not a resident NVFP4 weight", src.name()),
-        )),
-    };
+    let (gate, up) = (blk.gate.1.nvfp4(WHAT, blk.w)?, blk.up.1.nvfp4(WHAT, blk.w)?);
     let x32 = x.q32.ok_or(GpuError::state(
         WHAT,
         "the gate and up's columns in the native FP4 form",
@@ -3351,7 +3457,7 @@ fn gate_up_fused(
     k.g32(WHAT, "the 32-value kernels")?
         .enqueue_gate_up_fused32(
             gpu.stream(),
-            [planes(blk.gate)?, planes(blk.up)?],
+            [gate.weight(), up.weight()],
             blk.ff,
             (x32, blk.route, blk.input),
             act,

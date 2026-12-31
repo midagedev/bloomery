@@ -223,6 +223,7 @@ mod gate {
             ubatch: UBATCH,
             kv: KvQ8::F16,
             media: false,
+            weights: bloomery_levers::PassWeights::File,
         };
         let gpu = Gpu::new()?;
         let m = if verifying {

@@ -541,11 +541,13 @@ mod tests {
         const K: usize = 1536;
         const CAP: usize = 40;
         const SENT: f32 = 7.5;
+        // A run of a block-quantized type is whole tiles of 16 rows, the grouped GEMM's, as the
+        // projections of a mixer are; its few-row parts are held in BF16 or F32, of any row count.
         let parts: [Part; 5] = [
             ("derived.q", GgmlType::Q4_K, 24),
             ("derived.k", GgmlType::Q4_K, 40),
             ("derived.v", GgmlType::IQ4_XS, 16),
-            ("derived.z", GgmlType::Q3_K, 8),
+            ("derived.z", GgmlType::Q3_K, 16),
             ("derived.beta", GgmlType::F32, 5),
         ];
         let gpu = Gpu::new().expect("a card");
@@ -587,7 +589,7 @@ mod tests {
             .expect("the join");
         let held = &joins.0["derived.all"];
         let at: Vec<usize> = held.parts.iter().map(|p| p.1).collect();
-        assert_eq!((held.rows, at), (n_rows, vec![0, 64, 80, 88]));
+        assert_eq!((held.rows, at), (n_rows, vec![0, 64, 80, 96]));
 
         let gemm = GemmKernels::load(gpu.context()).expect("the kernels");
         let g32 = Gemm32Kernels::load(gpu.context()).expect("the kernels");
