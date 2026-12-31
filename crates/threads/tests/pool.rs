@@ -303,6 +303,63 @@ fn a_slow_worker_chunk_parks_the_dispatcher_and_wakes_it() {
     });
 }
 
+/// Claiming jobs mixed with chunk jobs, from parked workers and from spinning ones: every unit
+/// once, no call of a job after the job has returned (its closure and counters are the caller's
+/// stack, and the next job reuses it), and a panic in a claimed unit reaches the caller.
+/// FAIL-first: a worker that begins a job without its mark runs a later job's closure, or this
+/// one's after it is gone.
+#[test]
+fn claiming_jobs_run_each_unit_once_and_nothing_late() {
+    within(60, "mixed claiming and chunk jobs", || {
+        let p = pool();
+        for it in 0..20_000usize {
+            if it % 4000 == 0 {
+                // Long enough for the workers to park.
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let units = it % 97;
+            let live = AtomicU32::new(0xA11E);
+            let next = AtomicU32::new(0);
+            let hits: [AtomicU32; 97] = std::array::from_fn(|_| AtomicU32::new(0));
+            p.for_each_claiming(p.threads(), |c| {
+                assert_eq!(live.load(Ordering::SeqCst), 0xA11E, "a call after its job");
+                assert_eq!(c.len(), 1);
+                loop {
+                    let u = next.fetch_add(1, Ordering::Relaxed) as usize;
+                    if u >= units {
+                        break;
+                    }
+                    hits[u].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            live.store(0xDEAD, Ordering::SeqCst);
+            for (u, h) in hits.iter().enumerate() {
+                let want = u32::from(u < units);
+                assert_eq!(h.load(Ordering::Relaxed), want, "iter {it}: unit {u}");
+            }
+            if it % 3 == 0 {
+                let hits = visit(33 + it % 7);
+                assert!(hits.iter().all(|&h| h == 1), "iter {it}: a chunk job after");
+            }
+            if it % 1000 == 999 {
+                let next = AtomicU32::new(0);
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    p.for_each_claiming(p.threads(), |_| {
+                        loop {
+                            let u = next.fetch_add(1, Ordering::Relaxed);
+                            if u >= 50 {
+                                break;
+                            }
+                            assert_ne!(u, 25, "the planted unit");
+                        }
+                    });
+                }));
+                assert!(caught.is_err(), "iter {it}: the planted panic was lost");
+            }
+        }
+    });
+}
+
 /// Callers on four threads dispatch back to back while some of their jobs
 /// panic in one chunk, and every dispatch sees exactly its own outcome: a
 /// planned panic reaches its caller, a dispatch that planned none never

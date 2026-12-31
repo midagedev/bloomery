@@ -115,11 +115,21 @@ pub fn pool() -> &'static Pool {
 #[repr(C, align(64))]
 struct DispatchLine {
     job: UnsafeCell<JobSlot>,
-    /// Job generation counter. A worker runs job k when it observes `seq`
-    /// move; the dispatcher bumps `seq` (release) only after `job` is in
-    /// place, so the bump publishes it.
+    /// Job generation counter: the job's number above two low bits, which hold
+    /// its kind ([`CLAIMING`] or none). A worker runs job k when it observes
+    /// `seq` move; the dispatcher moves `seq` (release) only after `job` is in
+    /// place, so the move publishes it.
     seq: AtomicUsize,
 }
+
+/// The step of `seq` from one job's number to the next.
+const JOB: usize = 4;
+/// Set in a job's `seq`: a claiming job ([`Pool::for_each_claiming`]), which a
+/// worker begins only by [`BEGUN`] in its own mark.
+const CLAIMING: usize = 1;
+/// Set beside a claiming job's `seq` in a worker's mark while the worker runs
+/// it: from then on the dispatcher waits for the mark without the bit.
+const BEGUN: usize = 2;
 
 /// Dispatch serialization and caller-only protocol counters: touched only by
 /// calling threads, never by resident workers.
@@ -144,6 +154,8 @@ struct CallerLine {
     /// lock on its first try and reads no clock.
     dispatch_waits: AtomicUsize,
     dispatch_wait_ns: AtomicU64,
+    /// Workers a claiming job was shut on before they began it, summed.
+    unstarted: AtomicUsize,
 }
 
 /// The workers' park state, read by the dispatcher on every dispatch and
@@ -219,7 +231,9 @@ pub struct Pool {
     /// Per-worker completion marks: worker `t` stores the `seq` of the job it
     /// just finished. `remaining` in this file's comments is the number of
     /// marks that differ from the current `seq`; the job is over when it is
-    /// zero. One padded line per worker, not one shared counter: thirty-one
+    /// zero. In a claiming job the dispatcher writes the mark of a worker that
+    /// has not begun, by a compare-exchange against the worker's own of
+    /// [`BEGUN`], so exactly one of them has it. One padded line per worker, not one shared counter: thirty-one
     /// decrements of a single line serialize through its ownership transfers,
     /// and that chain was most of an empty dispatch.
     done: Box<[DoneMark]>,
@@ -277,6 +291,8 @@ pub struct PoolStats {
     /// they waited, summed (ns).
     pub dispatch_waits: u64,
     pub dispatch_wait_ns: u64,
+    /// Workers that claiming jobs ended without ([`Pool::for_each_claiming`]).
+    pub unstarted: u64,
 }
 
 /// What one dispatched job consists of: the closure, lifetime-erased as a
@@ -400,6 +416,7 @@ impl Pool {
             worker_parks: self.worker_park.worker_parks.load(Ordering::Relaxed) as u64,
             dispatch_waits: self.caller.dispatch_waits.load(Ordering::Relaxed) as u64,
             dispatch_wait_ns: self.caller.dispatch_wait_ns.load(Ordering::Relaxed),
+            unstarted: self.caller.unstarted.load(Ordering::Relaxed) as u64,
         }
     }
 
@@ -439,6 +456,29 @@ impl Pool {
     /// completion barrier still fires, and the first caught panic is rethrown
     /// at the caller once every chunk has arrived — the pool stays usable.
     pub fn for_each_chunk<F>(&self, n: usize, f: F)
+    where
+        F: Fn(Range<usize>) + Sync,
+    {
+        self.dispatch(n, 0, f);
+    }
+
+    /// [`Pool::for_each_chunk`] for an `f` whose calls take their work from
+    /// counters they share, so any subset of the calls that holds the calling
+    /// thread's does all of it: the calling thread's own call must return only
+    /// once nothing is left to take. The job is then shut. A worker that has
+    /// not begun its call never makes it and is not waited for — one the
+    /// machine has descheduled holds nothing up — and only a worker inside its
+    /// call is. The chunk handed to a call is `for_each_chunk`'s, a place to
+    /// start from and not work that is the call's alone.
+    pub fn for_each_claiming<F>(&self, n: usize, f: F)
+    where
+        F: Fn(Range<usize>) + Sync,
+    {
+        self.dispatch(n, CLAIMING, f);
+    }
+
+    /// One job of `kind` ([`CLAIMING`] or 0) over the workers and this thread.
+    fn dispatch<F>(&self, n: usize, kind: usize, f: F)
     where
         F: Fn(Range<usize>) + Sync,
     {
@@ -489,7 +529,10 @@ impl Pool {
             };
         }
         self.caller.dispatches.fetch_add(1, Ordering::Relaxed);
-        let cur = self.work.seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        // Dispatchers alone write `seq`, under the dispatch lock.
+        let last = self.work.seq.load(Ordering::Relaxed);
+        let cur = (last & !(JOB - 1)).wrapping_add(JOB) | kind;
+        self.work.seq.store(cur, Ordering::SeqCst);
         self.wake_parked();
 
         // The calling thread runs the last chunk itself, in parallel with the
@@ -503,13 +546,27 @@ impl Pool {
         // (`SeqCst` is kept in the rare park recheck below).
         let mut spins = self.spin;
         let mut cursor = 0usize;
-        let nworkers = self.done.len();
-        loop {
-            while cursor < nworkers && self.done[cursor].0.load(Ordering::Acquire) == cur {
+        let mut unstarted = 0usize;
+        while let Some(DoneMark(mark)) = self.done.get(cursor) {
+            let m = mark.load(Ordering::Acquire);
+            if m == cur {
                 cursor += 1;
+                continue;
             }
-            if cursor == nworkers {
-                break;
+            // This thread's call has returned, so a claiming job has nothing
+            // left for a worker that has not begun it: the mark goes from what
+            // the worker left there to this job's, and the worker's own
+            // exchange to `BEGUN` then fails. A failure here is the worker
+            // beginning first.
+            if kind == CLAIMING
+                && m != cur | BEGUN
+                && mark
+                    .compare_exchange(m, cur, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            {
+                unstarted += 1;
+                cursor += 1;
+                continue;
             }
             if spins > 0 {
                 spins -= 1;
@@ -520,7 +577,10 @@ impl Pool {
             self.dispatcher_park
                 .dispatcher_parked
                 .store(true, Ordering::SeqCst);
-            if !self.all_done(cur) {
+            // Parked only behind a worker that will store its mark: any of a
+            // chunk job, one that has begun of a claiming job.
+            let m = mark.load(Ordering::SeqCst);
+            if m != cur && (kind != CLAIMING || m == cur | BEGUN) {
                 self.dispatcher_park
                     .dispatcher_parks
                     .fetch_add(1, Ordering::Relaxed);
@@ -534,6 +594,11 @@ impl Pool {
             self.dispatcher_park
                 .dispatcher_parked
                 .store(false, Ordering::SeqCst);
+        }
+        if unstarted > 0 {
+            self.caller
+                .unstarted
+                .fetch_add(unstarted, Ordering::Relaxed);
         }
 
         if let Err(p) = own {
@@ -612,6 +677,7 @@ impl Pool {
                 dispatches: AtomicUsize::new(0),
                 dispatch_waits: AtomicUsize::new(0),
                 dispatch_wait_ns: AtomicU64::new(0),
+                unstarted: AtomicUsize::new(0),
             },
             worker_park: WorkerParkLine {
                 parked: AtomicUsize::new(0),
@@ -676,9 +742,27 @@ impl Pool {
         })
     }
 
-    /// Every worker's mark equals `cur`: `remaining == 0`.
-    fn all_done(&self, cur: usize) -> bool {
-        self.done.iter().all(|d| d.0.load(Ordering::SeqCst) == cur)
+    /// Whether worker `t` begins the claiming job `job`, which its mark then
+    /// says; `false` when the job is shut, and nothing of it may be read, its
+    /// slot included. `mark` is the worker's mark as it last knew it, kept to
+    /// spare a read. A mark of an earlier job — the worker's own, or one a
+    /// dispatcher shut while the worker was away — leaves this job open: its
+    /// dispatcher writes this job's there before it returns.
+    fn begin(&self, t: usize, job: usize, mark: &mut usize) -> bool {
+        // Serial-number order on the wrapping job number: a shut mark is
+        // `job` itself or a later one's.
+        while (job.wrapping_sub(*mark) as isize) > 0 {
+            match self.done[t].0.compare_exchange(
+                *mark,
+                job | BEGUN,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(now) => *mark = now,
+            }
+        }
+        false
     }
 
     fn worker_main(&'static self, t: usize) {
@@ -696,6 +780,8 @@ impl Pool {
             eprintln!("{line}");
         }
         let mut seen = self.work.seq.load(Ordering::Acquire);
+        // This worker's mark as it last knew it ([`Pool::begin`]).
+        let mut mark = self.done[t].0.load(Ordering::Acquire);
         // Publish readiness only after the snapshot above, so the ordering
         // "snapshot -> ready -> first dispatch" is guaranteed by pool().
         self.cold.ready.fetch_add(1, Ordering::Release);
@@ -737,11 +823,15 @@ impl Pool {
                 self.worker_park.parked.fetch_sub(1, Ordering::SeqCst);
             }
 
+            if seen & CLAIMING != 0 && !self.begin(t, seen, &mut mark) {
+                continue;
+            }
             // SAFETY: `seen` just moved, which happens-after the dispatcher's
-            // store of this slot (release bump of `seq` -> this acquire
+            // store of this slot (release move of `seq` -> this acquire
             // load), and the slot is not written again until this job's
             // `remaining` reaches zero — not before this worker's own
-            // completion mark store below.
+            // completion mark store below, which the dispatcher of a claiming
+            // job waits for once [`Pool::begin`] has said yes.
             let slot = unsafe { *self.work.job.get() };
             let (start, end) = chunk_bounds(slot.n, self.nthreads, t);
             // Same ordering argument as the slot read: the data pointer is
@@ -761,7 +851,8 @@ impl Pool {
                 }
                 self.cold.has_panic.store(true, Ordering::Relaxed);
             }
-            self.done[t].0.store(seen, Ordering::SeqCst);
+            mark = seen;
+            self.done[t].0.store(mark, Ordering::SeqCst);
             if self
                 .dispatcher_park
                 .dispatcher_parked
@@ -1039,8 +1130,101 @@ pub fn pinned_cpus(t: usize) -> Result<Vec<u32>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Pool;
-    use std::sync::atomic::Ordering;
+    use super::{BEGUN, CLAIMING, JOB, Pool};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A worker begins a claiming job from any earlier job's mark, whoever wrote it, and none
+    /// that is shut or past. FAIL-first: a begin that gives up on the first mark it did not
+    /// leave keeps a worker that missed one job out of the next, and out of each one after.
+    #[test]
+    fn a_worker_that_missed_a_job_begins_the_next() {
+        let p = Pool::build();
+        if p.nthreads == 1 {
+            return;
+        }
+        let job = |k: usize| (k * JOB) | CLAIMING;
+        let set = |v: usize| p.done[0].0.store(v, Ordering::SeqCst);
+        let get = || p.done[0].0.load(Ordering::SeqCst);
+
+        // Its own mark, of the chunk job before.
+        set(4 * JOB);
+        let mut mark = 4 * JOB;
+        assert!(p.begin(0, job(5), &mut mark));
+        assert_eq!(get(), job(5) | BEGUN);
+
+        // Jobs 6 and 7 shut while it was away: it knows only its mark of 5.
+        set(job(7));
+        let mut mark = job(5);
+        assert!(p.begin(0, job(8), &mut mark), "shut out of job 8 by job 7");
+        assert_eq!(get(), job(8) | BEGUN);
+
+        // The job it was about to begin is shut, and then a later one.
+        for shut in [job(9), job(12)] {
+            set(shut);
+            let mut mark = job(8);
+            assert!(!p.begin(0, job(9), &mut mark));
+            assert_eq!(get(), shut, "a shut mark was overwritten");
+            assert_eq!(mark, shut);
+        }
+    }
+
+    /// A worker that never comes holds no claiming job up, takes part from the job after it does
+    /// come, and a chunk job then waits for it as for every worker. FAIL-first: a join that waits
+    /// for every mark never returns with a worker away.
+    #[test]
+    fn an_absent_worker_does_not_hold_a_claiming_job() {
+        let p: &'static Pool = Box::leak(Box::new(Pool::build()));
+        let workers = p.done.len();
+        if workers == 0 {
+            return;
+        }
+        let away = workers - 1;
+        for t in 0..away {
+            std::thread::spawn(move || p.worker_main(t));
+        }
+        while p.cold.ready.load(Ordering::Acquire) < away {
+            std::thread::yield_now();
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                let next = AtomicUsize::new(0);
+                let done = AtomicUsize::new(0);
+                p.for_each_claiming(p.nthreads, |_| {
+                    while next.fetch_add(1, Ordering::Relaxed) < 1000 {
+                        done.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                assert_eq!(done.load(Ordering::Relaxed), 1000);
+            }
+            tx.send(()).expect("the test waits");
+        });
+        rx.recv_timeout(Duration::from_secs(20))
+            .expect("200 claiming jobs end with a worker away");
+        assert!(p.stats().unstarted >= 200, "{:?}", p.stats());
+
+        std::thread::spawn(move || p.worker_main(away));
+        while p.cold.ready.load(Ordering::Acquire) < workers {
+            std::thread::yield_now();
+        }
+        // The late worker's own call: the others leave the last unit to it.
+        let came = AtomicBool::new(false);
+        p.for_each_claiming(p.nthreads, |r| {
+            if r.start == away {
+                came.store(true, Ordering::SeqCst);
+            }
+            while !came.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+        });
+        let ran = AtomicUsize::new(0);
+        p.for_each_chunk(p.nthreads, |r| {
+            ran.fetch_add(r.len(), Ordering::Relaxed);
+        });
+        assert_eq!(ran.load(Ordering::Relaxed), p.nthreads);
+    }
 
     /// Run `f` on a thread pinned to `cpus`, so the kernel's mask for it is
     /// theirs: a test of the real mask read.
