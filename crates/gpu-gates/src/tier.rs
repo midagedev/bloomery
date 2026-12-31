@@ -2424,7 +2424,8 @@ mod tests {
 
     /// A variant's budget is replanned on its own file before a gate can use it: every planned
     /// family's variant is held to its planner, so the base budget a bare header records is
-    /// refused naming the variant; a fixed family's variant keeps the trunk's value unchecked.
+    /// refused naming the variant; a fixed family's variant keeps the trunk's value unchecked, and
+    /// one of a family without a fixture spec is refused by its architecture.
     /// Mutant: the check skipped on a variant again, which returns every row's base budget.
     #[test]
     fn a_variants_budget_is_replanned_on_its_own_file() {
@@ -2441,8 +2442,6 @@ mod tests {
         let mut planned = 0;
         for row in &rows {
             let arch = model::fixture::variant_source_arch(&row.family);
-            let spec = model::arch::registry::fixture_spec(arch)
-                .unwrap_or_else(|| panic!("variant {}: no fixture spec for {arch}", row.tag));
             let keys = [
                 (
                     gguf::GENERAL_ARCHITECTURE.into(),
@@ -2456,6 +2455,18 @@ mod tests {
             ];
             write_fixture(&path, 1, &keys);
             let read = header_budget(&Split::open(&path).unwrap());
+            let Some(spec) = model::arch::registry::fixture_spec(arch) else {
+                assert_eq!(
+                    arch, "muse-glimmer",
+                    "variant {}: only a family whose gate names its file has no spec",
+                    row.tag
+                );
+                let error = read
+                    .expect_err("a family without a spec has no budget to replan")
+                    .to_string();
+                assert!(error.contains("no fixture spec"), "{error}");
+                continue;
+            };
             if let model::fixture::CardBudget::Fixed(_) = spec.card_budget {
                 assert_eq!(
                     read.unwrap(),
