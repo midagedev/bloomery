@@ -360,6 +360,67 @@ fn claiming_jobs_run_each_unit_once_and_nothing_late() {
     });
 }
 
+/// A claiming job's join waits for every worker inside its call when a call panics, one of
+/// theirs or the calling thread's own: the closure they run is the caller's stack. The panic then
+/// reaches the caller, no worker enters later, and the pool runs the next jobs. FAIL-first: a
+/// join that shuts out a worker that has begun returns while it is inside; a worker's panic that
+/// is not recorded is lost.
+#[test]
+fn a_claiming_job_that_panics_waits_for_the_workers_inside_it() {
+    within(60, "claiming jobs with a panicking call", || {
+        let p = pool();
+        if p.threads() < 2 {
+            return;
+        }
+        let own = p.threads() - 1;
+        for it in 0..200usize {
+            let planted = ["a worker's call", "the caller's call"][it % 2];
+            let (inside, left) = (AtomicU32::new(0), AtomicU32::new(0));
+            let go = AtomicU32::new(0);
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                p.for_each_claiming(p.threads(), |c| {
+                    if c.start == own {
+                        while inside.load(Ordering::SeqCst) == 0 {
+                            std::hint::spin_loop();
+                        }
+                        go.store(1, Ordering::SeqCst);
+                        assert!(it % 2 == 0, "{planted}");
+                        return;
+                    }
+                    let first = inside.fetch_add(1, Ordering::SeqCst) == 0;
+                    while go.load(Ordering::SeqCst) == 0 {
+                        std::hint::spin_loop();
+                    }
+                    // The calling thread is in its join by now.
+                    std::thread::sleep(Duration::from_micros(200));
+                    left.fetch_add(1, Ordering::SeqCst);
+                    assert!(it % 2 == 1 || !first, "{planted}");
+                });
+            }));
+            let (entered, gone) = (inside.load(Ordering::SeqCst), left.load(Ordering::SeqCst));
+            assert_eq!(gone, entered, "iter {it}: {planted} left workers inside");
+            let payload = caught.expect_err("the planted panic was lost");
+            let said = payload.downcast_ref::<String>().map(String::as_str);
+            assert_eq!(said, Some(planted), "iter {it}");
+            let hits = visit(61);
+            assert!(hits.iter().all(|&h| h == 1), "iter {it}: a chunk job after");
+            let next = AtomicU32::new(0);
+            p.for_each_claiming(p.threads(), |_| {
+                while next.fetch_add(1, Ordering::Relaxed) < 40 {}
+            });
+            assert!(
+                next.load(Ordering::Relaxed) >= 40,
+                "iter {it}: a claiming job after"
+            );
+            assert_eq!(
+                inside.load(Ordering::SeqCst),
+                entered,
+                "iter {it}: a late call"
+            );
+        }
+    });
+}
+
 /// Callers on four threads dispatch back to back while some of their jobs
 /// panic in one chunk, and every dispatch sees exactly its own outcome: a
 /// planned panic reaches its caller, a dispatch that planned none never
