@@ -786,7 +786,7 @@ impl Body3 for Body {
         if vision.is_some() {
             return Err("a qwen3moe load takes no image input".into());
         }
-        if let Some(from) = levers.qwen35_tile() {
+        if let bloomery_levers::Qwen35Tile::From(from) = levers.qwen35_tile() {
             return Err(format!(
                 "BLOOMERY_QWEN35_TILE={from} runs a qwen35 or qwen35moe file's passes on the BF16 \
                  tile; a qwen3moe file's have none"
@@ -943,7 +943,9 @@ impl Body3 for Body35 {
                 }
             }
         };
-        if let Some(line) = q3place::tile35(&mut m, levers)? {
+        // The lookup proposes one id a round, and several slots share a pass.
+        let long_rounds = verifying && slots == 1 && levers.draft() != Some("lookup");
+        if let Some(line) = q3place::tile35(&mut m, levers, long_rounds)? {
             eprintln!("{line}");
         }
         if let Some(line) = q3place::flash35(&mut m, levers)? {
@@ -1814,7 +1816,7 @@ impl Q35Mtp {
                 return Err(format!("BLOOMERY_DRAFT=mtp: {}", placed_no_verify()).into());
             }
         };
-        if let Some(line) = q3place::tile35(&mut m, levers)? {
+        if let Some(line) = q3place::tile35(&mut m, levers, true)? {
             eprintln!("{line}");
         }
         if let Some(line) = q3place::flash35(&mut m, levers)? {

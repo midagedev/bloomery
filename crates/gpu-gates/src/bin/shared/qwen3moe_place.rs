@@ -45,7 +45,7 @@ use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::generate::{Place, PlaceWhy, SEAT_STEPS, TierRule, choose_ctx, short_in};
 use bloomery_gpu_gates::image_plan;
 use bloomery_gpu_gates::kv_planes::layer_planes_pair;
-use bloomery_gpu_gates::qwen_seat::{Family, decode_mma};
+use bloomery_gpu_gates::qwen_seat::{self, Family, TilePick, decode_mma};
 use bloomery_gpu_gates::record::{self, Record};
 use bloomery_gpu_gates::residency38::{checkpoints_pinned, reserve_checkpoints};
 use bloomery_gpu_gates::ubatch_pick::{self, Ask, Rule, Step};
@@ -1473,21 +1473,33 @@ pub fn serve_open35(split: &Split, ctx: usize, kv: KvQ8, media: bool) -> Result<
     })
 }
 
-/// `BLOOMERY_QWEN35_TILE` on a Body35 load ([`GpuModel::set_tile`]) and the line that says so;
-/// `None`, and nothing changed, where it is unset or `off`. Called before the load's captures.
+/// `BLOOMERY_QWEN35_TILE` on a Body35 load that verifies `long_rounds` ([`qwen_seat::tile_pick`],
+/// [`GpuModel::set_tile`]) and the line that says which passes run on the tile and by whose word;
+/// `None`, and nothing changed, where it is unset and the load verifies no long round. Called before
+/// the load's captures.
 ///
 /// # Errors
-/// The setter's refusal: a placed load, and a file with no site the tile reads.
+/// The setter's refusal of a set count: a placed load, and a file with no site the tile reads.
 #[allow(
     dead_code,
     reason = "the serve seat and the CLI read it; the gates include the planner without it"
 )]
-pub fn tile35(m: &mut Qwen35moeModel, levers: &Levers) -> Result<Option<String>, GateError> {
-    let Some(from) = levers.qwen35_tile() else {
-        return Ok(None);
-    };
-    let sites = m.set_tile(Some(from))?;
-    Ok(Some(format!("load tile_from={from} tile_sites={sites}")))
+pub fn tile35(
+    m: &mut Qwen35moeModel,
+    levers: &Levers,
+    long_rounds: bool,
+) -> Result<Option<String>, GateError> {
+    let sites = m.tile_sites(qwen_seat::TILE_FROM)?;
+    match qwen_seat::tile_pick(levers.qwen35_tile(), long_rounds, sites) {
+        TilePick::Gemv(why) => Ok(why.map(|why| format!("load tile=off ({why})"))),
+        TilePick::From { rows, set } => {
+            let sites = m.set_tile(Some(rows))?;
+            let from = if set { "set" } else { "unset" };
+            Ok(Some(format!(
+                "load tile_from={rows} tile_sites={sites} ({from})"
+            )))
+        }
+    }
 }
 
 /// `BLOOMERY_QWEN35_FLASH=rows` on a Body35 load ([`GpuModel::set_row_flash`]) and the line that

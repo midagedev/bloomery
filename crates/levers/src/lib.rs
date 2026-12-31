@@ -707,6 +707,17 @@ pub enum MtpHead<'a> {
     List(&'a Path),
 }
 
+/// `BLOOMERY_QWEN35_TILE`: the passes whose low-bit sites run on the BF16 tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qwen35Tile {
+    /// Unset: the load decides, from its draft and its file's types.
+    Unset,
+    /// `off`: every pass on its q8_1 gemvs.
+    Off,
+    /// The passes of at least this many rows, 2 to [`QWEN35_TILE_MAX`].
+    From(usize),
+}
+
 /// A value its kind took.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Value {
@@ -1964,14 +1975,16 @@ impl Levers {
         self.word(QWEN35_FLASH) == Some("rows")
     }
 
-    /// `BLOOMERY_QWEN35_TILE`: the least rows of a pass whose low-bit sites run on the BF16 tile;
-    /// `None` for `off` and unset, where every pass runs its gemvs.
+    /// `BLOOMERY_QWEN35_TILE`: the least rows of a pass whose low-bit sites run on the BF16 tile,
+    /// `off`, or unset, which the load decides.
     #[must_use]
-    pub fn qwen35_tile(&self) -> Option<usize> {
+    pub fn qwen35_tile(&self) -> Qwen35Tile {
         match self.entry(QWEN35_TILE).value {
-            None | Some(Value::Word(_)) => None,
+            None => Qwen35Tile::Unset,
+            // The kind's one word.
+            Some(Value::Word(_)) => Qwen35Tile::Off,
             // At most `QWEN35_TILE_MAX`.
-            Some(Value::Count(n)) => Some(n as usize),
+            Some(Value::Count(n)) => Qwen35Tile::From(n as usize),
             ref v => panic!("{QWEN35_TILE} holds {v:?}, not a count or a word"),
         }
     }

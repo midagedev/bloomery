@@ -602,6 +602,9 @@ fn accessors_read_their_rows() {
     assert_eq!(unset.draft(), None);
     assert_eq!(unset.mtp_head_rows(), None);
     assert!(!unset.qwen35_row_flash());
+    assert_eq!(unset.qwen35_tile(), Qwen35Tile::Unset);
+    let off = read(&env(&[(QWEN35_TILE, "off")]), Scope::Every).expect("the kind's word");
+    assert_eq!(off.qwen35_tile(), Qwen35Tile::Off);
     assert_eq!(unset.mtp_draft(), None);
     assert_eq!(unset.route_trace(), None);
     assert_eq!(unset.expert_rank(), None);
@@ -760,7 +763,7 @@ fn accessors_read_their_rows() {
     assert_eq!(set.qwen38_narrow_set(), Some("f32"));
     assert!(!set.qwen38_narrow_bf16(QWEN38_NARROW_MEASURED, true));
     assert!(set.qwen38_hc_q8());
-    assert_eq!(set.qwen35_tile(), Some(3));
+    assert_eq!(set.qwen35_tile(), Qwen35Tile::From(3));
     assert!(set.qwen35_row_flash());
     assert!(!set.autotune());
     assert!(set.replay_poison());

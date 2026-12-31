@@ -2318,7 +2318,9 @@ mod cli {
             )
             .into());
         }
-        if let Some(from) = levers.qwen35_tile().filter(|_| family != Family::Qwen35) {
+        if let (bloomery_levers::Qwen35Tile::From(from), true) =
+            (levers.qwen35_tile(), family != Family::Qwen35)
+        {
             return Err(format!(
                 "BLOOMERY_QWEN35_TILE={from} runs a qwen35 or qwen35moe file's passes on the BF16 \
                  tile; a {} file's have none",
@@ -3214,7 +3216,8 @@ mod cli {
                 }
             }
         };
-        if let Some(line) = q3place::tile35(&mut m, levers)? {
+        // This run drafts nothing on the family.
+        if let Some(line) = q3place::tile35(&mut m, levers, false)? {
             println!("{line}");
         }
         if let Some(line) = q3place::flash35(&mut m, levers)? {

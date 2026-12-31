@@ -2441,6 +2441,19 @@ fn row_flash_serves(what: &'static str, n_head: usize, n_kv: usize) -> Result<()
 }
 
 impl GpuModel<Body35> {
+    /// How many sites [`GpuModel::set_tile`] would put on the BF16 tile from passes of `from` rows
+    /// on: 0 on a placed load, whose passes keep their gemvs, and on a file none of whose sites the
+    /// tile reads.
+    pub fn tile_sites(&self, from: usize) -> Result<usize, GpuError> {
+        let body = self.body("qwen35moe::tile_sites")?;
+        if body.placed.is_some() {
+            return Ok(0);
+        }
+        let d = &body.a.dims;
+        let k = (d.hidden, d.attn_len(), d.ff);
+        Ok(dispatch::tile_sites(&body.plans, TileAt { from }, k))
+    }
+
     /// Run the passes of at least `from` rows — a verify of drafted rows, a pass of several slots —
     /// with their low-bit sites on the BF16 tile (`site::a16_beside`), each weight read and decoded
     /// once for every row, from the next pass on; `None` puts every pass on its gemvs. The step and
@@ -2461,18 +2474,13 @@ impl GpuModel<Body35> {
                 ));
             }
         };
-        let sites = {
-            let body = self.body(WHAT_T)?;
-            if at.is_some() && body.placed.is_some() {
-                return Err(GpuError::shape(
-                    WHAT_T,
-                    "a placed load, whose passes keep their gemvs",
-                ));
-            }
-            let d = &body.a.dims;
-            let k = (d.hidden, d.attn_len(), d.ff);
-            at.map_or(0, |at| dispatch::tile_sites(&body.plans, at, k))
-        };
+        if at.is_some() && self.body(WHAT_T)?.placed.is_some() {
+            return Err(GpuError::shape(
+                WHAT_T,
+                "a placed load, whose passes keep their gemvs",
+            ));
+        }
+        let sites = at.map_or(Ok(0), |at| self.tile_sites(at.from))?;
         if at.is_some() && sites == 0 {
             return Err(GpuError::shape(
                 WHAT_T,

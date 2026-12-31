@@ -1598,16 +1598,23 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
             max: QWEN35_TILE_MAX,
             word: "off",
         },
-        default: Unset::Means("`off`: every pass on its q8_1 gemvs"),
+        default: Unset::Means(
+            "`3` on a load of one slot that drafts two ids a round or more (the file's next-token \
+             layer, DSpark, recall) and whose file has a site the tile reads; else `off`",
+        ),
         doc: "The least rows of a whole-card qwen35 or qwen35moe pass (a verify of drafted rows, a \
               pass of several slots) whose low-bit sites run on the BF16 tensor cores \
               (`site::a16_beside`): each weight is read and decoded once for every row, so a pass's \
               cost hardly depends on its rows. The tile rounds a row's values and the weights' \
               scales to BF16 where the gemv rounds the row to q8_1, so a row of such a pass is not \
-              its step's bit for bit, and a drafted run's text can part from the plain one's. The \
-              step, a shorter pass and the prompt's ubatches keep their launches, as a site of a type \
-              the tile does not read and one folded into its neighbour's launch do. Refused by name: \
-              a placed load, a file with no site the tile reads, and a qwen3moe file.",
+              its step's bit for bit, and a drafted run's text can part from the plain one's: a mean \
+              KL divergence of 0.0013 from the gemv's rows and the same first id on 98.6 % of \
+              positions (Qwen3.8-27B IQ3_XXS, 48 documents, 8,695 positions). `off` keeps every pass \
+              on its q8_1 gemvs, the exact rows. The step, a shorter pass and the prompt's ubatches \
+              keep their launches, as a site of a type the tile does not read and one folded into \
+              its neighbour's launch do. A set count is refused by name on a placed load, a file \
+              with no site the tile reads, and a qwen3moe file; unset, those stay on their gemvs and \
+              a drafted load's line says so.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

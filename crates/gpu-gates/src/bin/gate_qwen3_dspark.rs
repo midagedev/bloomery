@@ -407,7 +407,9 @@ mod gate {
     /// The one setup every arm of this gate uses, so the plain and the drafted
     /// server differ by the draft alone. The whole-card seat refuses a card
     /// budget, which the fixture tier's box command exports for the gates that
-    /// plan a fixture, so no arm inherits one; the placed arm sets its own.
+    /// plan a fixture, so no arm inherits one; the placed arm sets its own. Every arm keeps its
+    /// verifies on the gemvs (`BLOOMERY_QWEN35_TILE=off`), whose rows are the steps' bit for bit:
+    /// the clauses hold a drafted text to the plain one's.
     fn spawn(
         case: &Case,
         arm: Option<&Arm>,
@@ -419,7 +421,8 @@ mod gate {
         let mut cmd = serve_cmd()?;
         cmd.env_remove("BLOOMERY_DRAFT")
             .env_remove("BLOOMERY_DSPARK_MODEL")
-            .env_remove(bloomery_levers::CARD_BUDGET);
+            .env_remove(bloomery_levers::CARD_BUDGET)
+            .env(bloomery_levers::QWEN35_TILE, "off");
         match arm {
             Some(Arm::Dspark(dir)) => {
                 cmd.env("BLOOMERY_DRAFT", "dspark");
