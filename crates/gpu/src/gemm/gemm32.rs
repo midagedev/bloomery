@@ -1680,10 +1680,11 @@ impl Gemm32Launch {
         let n_slots = route
             .filled
             .ok_or_else(|| GpuError::state(what, "a filled route table (enqueue_route first)"))?;
-        if rows == 0 || !rows.is_multiple_of(16) {
+        let tile = model::placement::kernels::GEMM_ROWS;
+        if rows == 0 || !rows.is_multiple_of(tile) {
             return Err(GpuError::shape(
                 what,
-                format!("rows_per_expert must be a positive multiple of 16, got {rows}"),
+                format!("rows_per_expert must be a positive multiple of {tile}, got {rows}"),
             ));
         }
         let n_rows = route.n_experts * rows;

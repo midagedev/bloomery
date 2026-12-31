@@ -425,6 +425,15 @@ impl Hparams {
             name: name.to_string(),
             detail,
         };
+        if let Some((_, t)) = split
+            .iter_tensors()
+            .find(|(_, t)| t.name.ends_with(names::LOGIT_READ))
+        {
+            let detail = "holds a residual connection's logits: an earlier version's `generate_mistral5 --write-split` \
+                          or `--write-draft` wrote this file, and this version reads the factors they give. Write the \
+                          file again from the checkpoint folder with this version's, or load the folder";
+            return Err(tensor(&t.name, detail.into()));
+        }
         let expected = self.tensors();
         for (name, dims) in &expected {
             match split.find(name) {
@@ -787,6 +796,31 @@ pub(super) mod tests {
         .unwrap_err()
         .to_string();
         assert!(extra.contains("blk.0.attn_q.weight"), "{extra}");
+    }
+
+    /// A split of the names before 2026-12-31 (`attn_conn_read` for `hc_attn_read`, the logits under
+    /// them) is refused as one, with what to do, not as a file with a tensor missing.
+    ///
+    /// Mutant: the check gone, the message is "hc_head_read.weight is missing from the header".
+    #[test]
+    fn a_split_of_the_connections_logits_is_refused_with_what_to_do() {
+        let e = write("mistral5_logits", PATTERN, None, |_, ts| {
+            for t in ts.iter_mut() {
+                let old = t.0.replace("hc_head_", "output_conn_");
+                let old = old.replace("hc_moe_", "shortcut_conn_");
+                t.0 = old
+                    .replace("hc_attn_", "attn_conn_")
+                    .replace("hc_ffn_", "ffn_conn_");
+            }
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("_conn_read.weight")
+                && e.contains("--write-split")
+                && e.contains("again from the checkpoint folder"),
+            "{e}"
+        );
     }
 
     /// A header that names the bias on the logit, a decay floor, f32 streams and a draft with no shortcut norm reads as those, and

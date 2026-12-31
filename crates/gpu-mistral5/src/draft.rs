@@ -720,11 +720,13 @@ impl Body {
     /// not the one `hp` describes (a tensor missing, of other dims or beside it), a load
     /// whose embedding is on the card (the draft reads its rows from the host's table), a load
     /// whose prompt runs as steps, a block of another shape, buffers past the reserve.
+    /// The load line's words where the bulk prompt's room does not hold the draft's rows too and the
+    /// load goes on without it ([`Body::refit_bulk`]).
     pub fn arm_draft(
         model: &mut GpuModel<Body>,
         (hp, source): (&Hparams, &DraftSource),
         (ctx, reserve): (usize, u64),
-    ) -> Result<(), GpuError> {
+    ) -> Result<Option<String>, GpuError> {
         let (gpu, w_trunk, body) = model.body_parts(WHAT)?;
         if hp.n_nextn != 1 || hp.n_embd != body.dim {
             return Err(GpuError::shape(
@@ -912,7 +914,7 @@ impl Body {
         // (the trunk's score rows at its pass rows and the draft's cache, score and key rows).
         let per_pos = PASS_SCORE_ROW * body.cap() as u64 + DRAFT_POS_BYTES;
         body.draft = Some(draft);
-        body.refit_bulk(gpu, w_trunk)?;
+        let bulk = body.refit_bulk(gpu, w_trunk)?;
         // Before the check: a captured verify's heads are the model's, and count against the plan too.
         Body::capture_verifies(model)?;
         model.capture_seq()?;
@@ -925,7 +927,8 @@ impl Body {
             "the trunk's step and pass buffers, the draft's weights, rows, cache and head, and the \
              verify heads, against the plan's reserve and position scratch \
              (model::arch::mistral5::place::plan_inputs_drafted)",
-        )
+        )?;
+        Ok(bulk)
     }
 
     /// The armed draft (a gate's reads and mutants).

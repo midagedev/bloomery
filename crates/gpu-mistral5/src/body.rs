@@ -208,6 +208,9 @@ pub struct Body {
     xs: StreamSide,
     /// The bulk prompt's buffers and copy lane ([`bulk`]), when made.
     bulk: Option<bulk::Bulk>,
+    /// Whether `BLOOMERY_BULK_PROMPT=on` asked for them ([`Body::arm_bulk`]): a load that cannot keep them is refused,
+    /// where one no lever asked runs without.
+    bulk_asked: bool,
     /// The next-token draft, when armed ([`Body::arm_draft`]).
     draft: Option<draft::Draft>,
     /// The last pass's first position and rows: the readout rows a draft refreshes from.
@@ -640,6 +643,7 @@ impl Body {
             media: None,
             xs: StreamSide::default(),
             bulk: None,
+            bulk_asked: false,
             draft: None,
             last_pass: (0, 0),
             ckpt,

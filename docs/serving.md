@@ -313,7 +313,7 @@ and for a call that holds an image, the prompt runs in one call.
 | Seat | A part holds | The other streams wait for |
 |---|---|---|
 | Qwen3.8 (no `--mmproj`) | 4,096 ids | under 3 s |
-| DeepSeek-V4.1 | one pass of its long prompts: 16,384 ids, or 8,192 where the card lends less room | 6 s (10 s in one call) |
+| DeepSeek-V4.1 | one pass of its long prompts: 16,384 ids, or where the card lends less room 8,192, and 4,096 or 2,048 on a file whose passes start there | 6 s (10 s in one call) |
 | Ling 3.3 | 16,384 ids | 13 s (25 s in one call) |
 | GLM-5.3 (`--model glm`), MiMo-V2 (`--model mimo2`) | 1,024 ids (two groups of 512) | GLM about 5 s |
 | Qwen3, Qwen3.6 and Qwen4 with every expert on the card | 4,096 ids | Qwen4-35B 0.3 s |
@@ -663,7 +663,8 @@ which took 2.55 s against 6.37 in groups; 4,096 took 3.75 against 10.55. A pass 
 answer may differ in its last bits and then in its words; `BLOOMERY_PREFILL_BULK=off` keeps every prompt in the groups. A shorter call and one with media run in groups of 512 rows as before.
 The card room is lent by the experts' slots for the call and given back at its end, so a server that never sees a long prompt keeps its
 card experts. A K/V that has grown past its floor holds some of those slots, so each call plans its room over what is left: a pass of
-16,384 rows, or of 8,192 where the slots lend less, or the groups where they lend too little for that. While another slot
+16,384 rows, or where the slots lend less of 8,192, and of 4,096 and 2,048 on a file whose passes start there, or the groups where they lend too
+little for the least of those. While another slot
 is generating or reading a long prompt, a prompt of more than one pass runs a pass at a time between the rounds
 (section 3), and each pass borrows its room and gives it back. The load's report
 prints the choice and the room (`bulk prompt pass: …`), and each prompt call prints how it ran and why. A pass
@@ -2105,8 +2106,8 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
   ([quantize.md](quantize.md#bloomerys-own-hy41-flash-file)); the `IQ2_M` of that converter passes the header checks
   and has not been run. ISTA-DASLab's GSQ-RCO builds keep the n-gram table in a file of its own, which `--ple` names
   where it is not beside the build (section 1). The template of a converted file and of bloomery's own takes the efforts
-  `no_think` and `high` alone: `medium` and `max` go to it as `high`, and `low`, `minimal` and `xhigh` are a 400. A file whose token
-  embedding is BF16 (Tencent's `IQ2_AH`) is refused before anything loads, by the tensor's name. The n-gram table stays in the
+  `no_think` and `high` alone: `medium` and `max` go to it as `high`, and `low`, `minimal` and `xhigh` are a 400. A token embedding
+  in BF16, as in the GSQ-RCO builds, is read as it is. The n-gram table stays in the
   file: a token reads 64 of its rows (54 or 96 bytes each) from wherever the file is. On an SSD the seat asks the
   drive for those rows alone. On a hard disk, or an array with one in it, it lets the drive read ahead: the first long
   prompt waits while most of the table comes in, and later ones find it in memory for as long as the host keeps it

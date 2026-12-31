@@ -22,6 +22,7 @@ use crate::placement::{ModelTensor, PlacementError};
 pub mod attention;
 pub mod ffn;
 pub mod heads;
+pub mod narrow;
 
 /// The common card gate·up `_sel` entry that runs a stack of type `ty`.
 #[must_use]
@@ -78,6 +79,22 @@ pub const fn up(ty: GgmlType) -> Option<DownEntry> {
 #[must_use]
 pub const fn gemm(ty: GgmlType) -> Option<GemmEntry> {
     ty.card().gemm
+}
+
+/// The rows of a tile of the prompt GEMMs ([`gemm`]) over q8 rows, which read a matrix in whole tiles.
+pub const GEMM_ROWS: usize = 16;
+
+/// Whether the launch of more than [`narrow::COLS`] rows that a dense site of type `ty` runs takes a matrix of `rows`
+/// rows: over q8 rows ([`SiteEntry::reads_wide`]) it is a GEMM, whole tiles of [`GEMM_ROWS`]; over f32 rows, or for a
+/// type no dense site reads, any count.
+#[must_use]
+pub const fn wide_takes_rows(ty: GgmlType, rows: usize) -> bool {
+    match dense(ty) {
+        Some(site) if !matches!(site.reads_wide(), SiteAct::F32) => {
+            rows > 0 && rows.is_multiple_of(GEMM_ROWS)
+        }
+        _ => true,
+    }
 }
 
 /// Whether the prompt GEMM `entry` reads its activation in 32-value blocks

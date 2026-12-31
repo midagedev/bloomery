@@ -85,7 +85,7 @@
 //! decision, the quantization and the token-major copy the type needs, and
 //! an output that is a part of a joined layout.
 
-use crate::cols4::{self, Q8Cols};
+use crate::cols4::Q8Cols;
 use crate::dense_join::{Bf16Site, DenseJoinKernels, Q8Site};
 use crate::gemm::{
     BlockOrder, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput,
@@ -110,7 +110,10 @@ use crate::{DeviceTensor, FaultSink, Gpu, GpuError};
 use chain::site::list;
 use cuda_core::{CudaStream, DeviceBuffer, DeviceCopy};
 use gguf::quant::GgmlType;
-use model::placement::kernels;
+use model::placement::kernels::{
+    self,
+    narrow::{self, Act as Narrow},
+};
 
 pub use chain::site::{SiteTy, file_site};
 
@@ -1569,15 +1572,16 @@ impl<'y> Out<'y> {
 /// Q5_0 over `1 ..= `[`BY_NAME_COLS`] columns, token-major, into a whole
 /// buffer or a part of a joined layout. The f32-row families are
 /// [`resident_gemv_cols`]'s launches; a K-quant or NVFP4 site quantizes the
-/// columns into the q8_1 form of its width ([`ByName::for_sites`] made one a
-/// width and column count), runs [`kgemv`] and copies a row-major result
-/// token-major ([`kgemv_order`]); two to four columns of a Q5_K or raw-block site
-/// are quantized interleaved instead and take [`cols4`]'s launch. Each column is
-/// the site's one-column launch on that row bit for bit.
+/// columns into the q8_1 form of its width, runs [`kgemv`] and copies a
+/// row-major result token-major ([`kgemv_order`]); two to four columns of a Q5_K
+/// or raw-block site are quantized interleaved instead and take [`crate::cols4`]'s
+/// launch. Each column is the site's one-column launch on that row bit for bit.
+///
+/// Which form a launch reads is [`narrow::by_name`]'s rule, and the forms a unit
+/// holds are what its launches' rules read over its sites ([`narrow::Forms`]).
 pub struct ByName {
     acts: Vec<Q8Act>,
-    /// The interleaved form of two to four columns, one a width, for the sites whose launch reads it
-    /// ([`cols4::runs`]).
+    /// The interleaved form of two to four columns, one a width.
     cols: Vec<Q8Cols>,
     /// A row-major gemv's output, or a part before its strided copy:
     /// `rows · columns` values at the widest site.
@@ -1589,8 +1593,8 @@ pub struct ByName {
 impl ByName {
     /// The forms and staging for the K-quant and NVFP4 sites among `names`
     /// (resident in `w`) at each column count `1 ..= cols` (`cols` at most
-    /// [`BY_NAME_COLS`]); a body of only f32-row sites holds none. Load-time
-    /// only.
+    /// [`BY_NAME_COLS`]), each launched by its own name ([`ByName::gemv`]); a body
+    /// of only f32-row sites holds none. Load-time only.
     pub fn for_sites<'n>(
         gpu: &Gpu,
         w: &Weights,
@@ -1598,40 +1602,42 @@ impl ByName {
         cols: usize,
     ) -> Result<ByName, GpuError> {
         const WHAT: &str = "site::ByName::for_sites";
+        let mut sites = Vec::new();
+        let mut widest = 0usize;
+        for name in names {
+            let weight = w.resident(WHAT, name)?;
+            if let Some(ty) = of_resident(weight) {
+                widest = widest.max(weight.rows());
+                sites.push((ty.ggml(), weight.k() as u64));
+            }
+        }
+        let forms = narrow::Forms::by_name(sites, cols, gpu.row_prefetch());
+        ByName::over(gpu, &forms, widest, cols)
+    }
+
+    /// The forms `forms`, and the staging of `cols` (1..=[`BY_NAME_COLS`]) columns of weights of up
+    /// to `widest` rows. Load-time only.
+    pub(crate) fn over(
+        gpu: &Gpu,
+        forms: &narrow::Forms,
+        widest: usize,
+        cols: usize,
+    ) -> Result<ByName, GpuError> {
         if !(1..=BY_NAME_COLS).contains(&cols) {
             return Err(GpuError::shape(
-                WHAT,
+                "site::ByName",
                 format!("{cols} columns; a by-name unit runs 1..={BY_NAME_COLS}"),
             ));
         }
         let stream = gpu.stream();
         let mut acts: Vec<Q8Act> = Vec::new();
         let mut inter: Vec<Q8Cols> = Vec::new();
-        let mut widest = 0usize;
-        for name in names {
-            let weight = w.resident(WHAT, name)?;
-            let Some(ty) = of_resident(weight) else {
-                continue;
-            };
-            widest = widest.max(weight.rows());
-            if ty.reads() != Form::Q8x128 {
-                continue;
-            }
-            let k = weight.k();
-            for m in 1..=cols {
-                if cols4::runs(gpu, ty.ggml(), m) {
-                    if !inter.iter().any(|a| a.k() == k) {
-                        inter.push(Q8Cols::new(stream, k)?);
-                    }
-                    continue;
-                }
-                if !acts.iter().any(|a| a.k() == k && a.m() == m) {
-                    acts.push(if m == 1 {
-                        Q8Act::with_k(stream, 1, k)?
-                    } else {
-                        Q8Act::with_slots(stream, m, k)?
-                    });
-                }
+        for (form, k) in forms.iter() {
+            let k = k as usize;
+            match form {
+                Narrow::Columns(1) => acts.push(Q8Act::with_k(stream, 1, k)?),
+                Narrow::Columns(m) => acts.push(Q8Act::with_slots(stream, m, k)?),
+                Narrow::Interleaved => inter.push(Q8Cols::new(stream, k)?),
             }
         }
         Ok(ByName {
@@ -1696,12 +1702,23 @@ impl ByName {
         m: usize,
         out: Out<'_>,
     ) -> Result<(), GpuError> {
-        self.part_on(gpu, stream, (k, g32), (w, name), (fault, false), x, m, out)
+        let mut written = narrow::Written::default();
+        let kernels = (k, g32);
+        self.part_on(
+            gpu,
+            stream,
+            kernels,
+            (w, name),
+            (fault, &mut written),
+            x,
+            m,
+            out,
+        )
     }
 
     /// [`ByName::gemv_on`] of the resident weights `parts` of one width over the same rows `x`:
     /// each writes its rows, from the first `parts` gives it, of the `stride`-value columns of
-    /// `y`. The rows are quantized once for every part that reads them so.
+    /// `y`. The rows are quantized once a form, for every part that reads it.
     #[allow(
         clippy::too_many_arguments,
         reason = "the card, the stream, the kernels, the parts, the sink, the rows, their count and the joined output (rust-quality R8)"
@@ -1717,17 +1734,25 @@ impl ByName {
         m: usize,
         (y, stride): (&mut DeviceBuffer<f32>, usize),
     ) -> Result<(), GpuError> {
-        let mut held = false;
+        let mut written = narrow::Written::default();
         for (name, at) in parts {
             let out = Out::part(y, *at, stride);
-            self.part_on(gpu, stream, kernels, (w, name), (fault, held), x, m, out)?;
-            held |= resident_type(w, "site::ByName::gemv_parts", name)?.reads() == Form::Q8x128;
+            self.part_on(
+                gpu,
+                stream,
+                kernels,
+                (w, name),
+                (fault, &mut written),
+                x,
+                m,
+                out,
+            )?;
         }
         Ok(())
     }
 
-    /// [`ByName::gemv_on`], where `held` says the q8_1 form of the weight's width holds `x`'s `m`
-    /// columns already.
+    /// [`ByName::gemv_on`], where `written` names the forms of the weight's width that hold `x`'s `m`
+    /// columns already; the one this weight reads is added.
     #[allow(
         clippy::too_many_arguments,
         reason = "the card, the stream, the kernels, the site, the sink, the rows, their count and the output (rust-quality R8)"
@@ -1738,7 +1763,7 @@ impl ByName {
         stream: &cuda_core::CudaStream,
         (k, g32): (Option<&ByNameKernels>, Option<&Gemm32Kernels>),
         (w, name): (&Weights, &str),
-        (fault, held): (FaultSink, bool),
+        (fault, written): (FaultSink, &mut narrow::Written),
         x: &DeviceBuffer<f32>,
         m: usize,
         out: Out<'_>,
@@ -1759,6 +1784,12 @@ impl ByName {
             ));
         }
         let whole = at == 0 && stride == rows;
+        let reads = narrow::by_name(ty.ggml(), m, gpu.row_prefetch());
+        let held = reads.is_some_and(|form| {
+            let held = written.holds(form);
+            *written = written.with(form);
+            held
+        });
         match ty.reads() {
             Form::F32 | Form::Q8x32 => {
                 if whole {
@@ -1771,7 +1802,7 @@ impl ByName {
                 launch(gpu, stream, g32, (None, w, name), x, m, &mut self.stage)?;
                 scatter(stream, &self.stage, (rows, m), y, (at, stride))
             }
-            Form::Q8x128 if cols4::runs(gpu, ty.ggml(), m) => {
+            Form::Q8x128 if reads == Some(Narrow::Interleaved) => {
                 let k = k.ok_or(GpuError::state(WHAT, "the by-name kernels"))?;
                 let wk = weight.k();
                 let act = self.cols.iter_mut().find(|a| a.k() == wk).ok_or_else(|| {
@@ -1781,7 +1812,9 @@ impl ByName {
                     )
                 })?;
                 let cols4 = &k.kgemv.kq.cols4;
-                cols4.enqueue_quantize(stream, x, m, act, fault)?;
+                if !held {
+                    cols4.enqueue_quantize(stream, x, m, act, fault)?;
+                }
                 let site = (kq(w, WHAT, name)?, &*act);
                 if whole {
                     return cols4.enqueue(stream, ty.ggml(), site, y);

@@ -844,6 +844,27 @@ fn need<'a>(
         + SLACK)
 }
 
+/// `made` ([`Body::fit_bulk`]) for a load whose lever `asked` for the pass or was unset: its limits, or why the load
+/// runs without it, after `beside`. One that asked is refused by name.
+fn kept(
+    asked: bool,
+    beside: &str,
+    made: Result<Result<BulkLimits, &'static str>, GpuError>,
+) -> Result<Result<BulkLimits, String>, GpuError> {
+    let why = match made {
+        Ok(Ok(limits)) => return Ok(Ok(limits)),
+        Err(e) if asked => return Err(e),
+        Ok(Err(why)) if asked => {
+            let why = format!("BLOOMERY_BULK_PROMPT=on: {beside}{why}");
+            return Err(GpuError::shape(WHAT, why));
+        }
+        Ok(Err(why)) => why.to_owned(),
+        Err(e) if is_card_oom(&e) => format!("no memory for it: {e}"),
+        Err(e) => e.to_string(),
+    };
+    Ok(Err(format!("{beside}{why}")))
+}
+
 impl Body {
     /// The ids at the front of a prompt of `n` that run in bulk; 0 for one that runs in small
     /// passes: no buffers made, a prompt too short, a draft under a gate's defect
@@ -875,12 +896,12 @@ impl Body {
             let _ = self.set_bulk(gpu, w, None)?;
             return Ok("bulk_prompt=off (set)".to_owned());
         }
-        let made = match self.fit_bulk(gpu, w, BULK_LIMITS, None) {
-            Err(e) if set.is_none() && is_card_oom(&e) => Err(format!("no memory for it: {e}")),
-            Err(e) if set.is_none() => Err(e.to_string()),
-            made => made?.map_err(str::to_owned),
-        };
-        match made {
+        self.bulk_asked = set.is_some();
+        match kept(
+            self.bulk_asked,
+            "",
+            self.fit_bulk(gpu, w, BULK_LIMITS, None),
+        )? {
             Ok(limits) => {
                 let (held, lent) = self.bulk_bytes();
                 let why = if set.is_some() { "set" } else { "default" };
@@ -890,10 +911,6 @@ impl Body {
                     limits.least, limits.pass_rows
                 ))
             }
-            Err(why) if set.is_some() => Err(GpuError::shape(
-                WHAT,
-                format!("BLOOMERY_BULK_PROMPT=on: {why}"),
-            )),
             Err(why) => Ok(format!("bulk_prompt=off ({why})")),
         }
     }
@@ -922,20 +939,21 @@ impl Body {
     }
 
     /// Make the bulk prompt's buffers again where a draft armed after them reads rows of its own: a
-    /// chunk's scratch is cut for the dense sites of both ([`Lin::wide`]). Refused by name where the
-    /// card's experts no longer lend the room.
-    pub(crate) fn refit_bulk(&mut self, gpu: &Gpu, w: &Weights) -> Result<(), GpuError> {
+    /// chunk's scratch is cut for the dense sites of both ([`Lin::wide`]). Where the card's experts no
+    /// longer lend the room, every prompt runs in small passes from here on and the load line's words
+    /// say so; refused by name where the lever asked for the pass ([`Body::arm_bulk`]).
+    pub(crate) fn refit_bulk(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+    ) -> Result<Option<String>, GpuError> {
         let reads = (self.draft.as_ref()).is_some_and(|d| d.lin().wide().is_some());
         let Some(limits) = self.bulk.as_ref().map(|b| b.limits).filter(|_| reads) else {
-            return Ok(());
+            return Ok(None);
         };
-        match self.fit_bulk(gpu, w, limits, None)? {
-            Ok(_) => Ok(()),
-            Err(why) => Err(GpuError::shape(
-                WHAT,
-                format!("with the draft's rows: {why}"),
-            )),
-        }
+        let made = self.fit_bulk(gpu, w, limits, None);
+        let made = kept(self.bulk_asked, "with the draft's rows, ", made)?;
+        Ok(made.err().map(|why| format!("bulk_prompt=off ({why})")))
     }
 
     /// Make the bulk prompt's buffers for passes under `limits`, or drop them (`None`). Why not,
@@ -1153,7 +1171,33 @@ impl Body {
 
 #[cfg(test)]
 mod tests {
-    use super::{BULK_LIMITS, Feed, SHARE_PRICES, narrower, part_of, share_prices};
+    use super::{BULK_LIMITS, Feed, NO_ROOM, SHARE_PRICES, kept, narrower, part_of, share_prices};
+    use bloomery_gpu::GpuError;
+
+    /// A load whose lever is unset runs without a pass it cannot make, with the draft's rows as at the load, and says
+    /// why; one whose lever asked is refused by the lever's name. Mutant: `kept` reading no `asked` (the rule of
+    /// `refit_bulk` before 2026-12-31): the unset load is refused where its draft leaves the pass no room.
+    #[test]
+    fn a_pass_no_lever_asked_for_gives_way_to_the_draft() {
+        const DRAFT: &str = "with the draft's rows, ";
+        let why = kept(false, DRAFT, Ok(Err(NO_ROOM))).expect("no refusal");
+        assert_eq!(why.err(), Some(format!("{DRAFT}{NO_ROOM}")));
+        let failed = || Err(GpuError::shape("a buffer", "too small"));
+        let why = kept(false, DRAFT, failed()).expect("no refusal").err();
+        let why = why.expect("no pass");
+        assert!(why.starts_with(DRAFT) && why.contains("too small"), "{why}");
+        let e = kept(true, DRAFT, Ok(Err(NO_ROOM))).expect_err("the lever asked");
+        let e = e.to_string();
+        assert!(
+            e.contains("BLOOMERY_BULK_PROMPT=on") && e.contains(NO_ROOM),
+            "{e}"
+        );
+        assert!(kept(true, DRAFT, failed()).is_err());
+        for asked in [false, true] {
+            let made = kept(asked, DRAFT, Ok(Ok(BULK_LIMITS))).expect("a pass");
+            assert_eq!(made.map(|l| l.pass_rows), Ok(BULK_LIMITS.pass_rows));
+        }
+    }
 
     /// Where no room is lent, a pass loses a chunk at a time, then the one chunk shrinks by the grain to the least pass,
     /// and there the load gives up: the sizes it tries, in order.

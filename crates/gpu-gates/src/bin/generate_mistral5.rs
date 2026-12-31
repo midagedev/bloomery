@@ -591,8 +591,11 @@ fn run() -> Result<(), bloomery_gpu_gates::GateError> {
         let (before, resident) = (t.elapsed(), m.resident_bytes());
         let (rss0, hwm0) = rss_kib();
         let t = Instant::now();
-        Body::arm_draft(&mut m, (&hp, src), (ctx, reserve))?;
+        let bulk = Body::arm_draft(&mut m, (&hp, src), (ctx, reserve))?;
         let arm = t.elapsed();
+        if let Some(line) = bulk {
+            println!("{line}");
+        }
         let (rss1, hwm1) = rss_kib();
         println!(
             "draft: the next-token block of {} armed in {:.3} s (the verify arms {:.3} s before), {} drafts a window, resident_bytes={} (+{} for the block), host rss_kib {rss0} -> {rss1}, peak {hwm0} -> {hwm1}",

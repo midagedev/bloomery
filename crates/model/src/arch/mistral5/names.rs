@@ -121,7 +121,12 @@ pub fn block_tensor(b: usize, stem: &str) -> String {
     blk(b, stem)
 }
 
-/// `output_conn_read.weight`, spelled as the model-level names are.
+/// How a connection reader's name ends in a GGUF an earlier `generate_mistral5 --write-split` or
+/// `--write-draft` wrote: its values are the checkpoint's logits, where [`ATTN_CONN_READ`] and its like
+/// hold the factors.
+pub const LOGIT_READ: &str = "_conn_read.weight";
+
+/// [`OUTPUT_CONN_READ`], spelled as the model-level names are.
 #[must_use]
 pub fn output_conn_read() -> String {
     OUTPUT_CONN_READ.to_string()

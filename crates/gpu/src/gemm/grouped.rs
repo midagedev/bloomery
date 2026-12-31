@@ -2617,10 +2617,13 @@ impl GemmLaunch {
             .filled
             .ok_or_else(|| GpuError::state(what, "a filled route table (enqueue_route first)"))?;
         let n_sb = act.n_sb();
-        if rows_per_expert == 0 || !rows_per_expert.is_multiple_of(16) {
+        let tile = kernels::GEMM_ROWS;
+        if rows_per_expert == 0 || !rows_per_expert.is_multiple_of(tile) {
             return Err(GpuError::shape(
                 what,
-                format!("rows_per_expert must be a positive multiple of 16, got {rows_per_expert}"),
+                format!(
+                    "rows_per_expert must be a positive multiple of {tile}, got {rows_per_expert}"
+                ),
             ));
         }
         if w.rows() != route.n_experts * rows_per_expert {

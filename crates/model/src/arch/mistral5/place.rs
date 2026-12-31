@@ -58,8 +58,9 @@ const DRAFT_STEP: u64 = 16 << 20;
 /// quantized rows of a file whose sites read them, of the 274 KiB they leave at the Nano's widths: its
 /// dense sites' at most 107 KiB a row (`bloomery_gpu::joined`: the q8 forms of 28,928 values and one
 /// joined run of 18,432 rows), its i-quant experts' 27 KiB (`Relu2Gemm`'s 128-value forms beside the
-/// 32-value ones counted above). Their form for the few rows of a verify is about 5 MiB of
-/// [`PLACED_RESERVE`]. A load past the reserve is refused with the bytes it made.
+/// 32-value ones counted above). Their forms for the few rows of a verify, a set each for the card's
+/// stream and the row stream, are at most 4.2 MiB of [`PLACED_RESERVE`] in the published files
+/// (`crates/model/tests/gsq_forms.rs`). A load past the reserve is refused with the bytes it made.
 #[must_use]
 pub fn pass_row_bytes(hp: &Hparams) -> u64 {
     let (d, m, g, a) = (hp.n_embd, &hp.moe, &hp.gdp, &hp.attn);

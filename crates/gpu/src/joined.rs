@@ -20,10 +20,14 @@ use std::mem::discriminant;
 
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::GgmlType;
+use model::placement::kernels::{
+    self,
+    narrow::{self, OneLaunch},
+};
 
 use crate::gemm::{Gemm32Kernels, GemmKernels, GemmRoute};
 use crate::host::bulk::Rooms;
-use crate::joined_gemv::{JoinedGemv, JoinedGemvKernels};
+use crate::joined_gemv::{JoinedGemv, JoinedGemvKernels, MAX_RUNS};
 use crate::site::{
     self, BY_NAME_COLS, ByName, ByNameKernels, Out, SiteTy, WideActs, WideForms, WideIn,
     WideKernels,
@@ -56,11 +60,31 @@ fn runs_of<T: PartialEq>(forms: &[T]) -> Vec<std::ops::Range<usize>> {
     runs
 }
 
+/// Refuse the run `parts` of the joined site `joint`, one weight of `rows` rows of type `ty`, where the launch of more
+/// than [`BY_NAME_COLS`] rows over it takes whole tiles of rows and it is not some
+/// ([`kernels::wide_takes_rows`]): every short prompt would run and the first long one stop.
+fn whole_tiles(joint: &str, parts: &[&str], ty: SiteTy, rows: usize) -> Result<(), GpuError> {
+    if kernels::wide_takes_rows(ty.ggml(), rows) {
+        return Ok(());
+    }
+    Err(GpuError::shape(
+        WHAT,
+        format!(
+            "{joint}: {} is {rows} rows of {ty}, which a prompt of more than {BY_NAME_COLS} ids reads in whole tiles of \
+             {}: keep a matrix of another row count in BF16 or F32, or beside a neighbour of its type that fills the \
+             tile",
+            parts.join(" + "),
+            kernels::GEMM_ROWS
+        ),
+    ))
+}
+
 impl Joins {
     /// The rows of `parts` as the one site `joint` (a derived name): one weight of that name where
     /// the parts share a form and a width, else a weight a run of parts that do
-    /// (`{joint}.{first part}`, a run of one part under its own name). Refused by name: no part, a
-    /// part that is not resident, parts of several widths. Load-time only.
+    /// (`{joint}.{first part}`, a run of one part under its own name). Refused by name, with no weight
+    /// joined: no part, a part that is not resident, parts of several widths, a run whose rows a long
+    /// prompt's launch does not take ([`whole_tiles`]). Load-time only.
     pub fn join(
         &mut self,
         stream: &CudaStream,
@@ -92,6 +116,16 @@ impl Joins {
             ));
         }
         let runs = runs_of(&forms);
+        for run in &runs {
+            let (mut rows, mut ty) = (0, None);
+            for p in &parts[run.clone()] {
+                let r = w.resident(WHAT, p)?;
+                (rows, ty) = (rows + r.rows(), site::of_resident(r));
+            }
+            if let Some(ty) = ty {
+                whole_tiles(&joint, &parts[run.clone()], ty, rows)?;
+            }
+        }
         if runs.len() == 1 {
             return w.join_rows(stream, parts, joint);
         }
@@ -346,6 +380,34 @@ pub struct WideUnit<'a> {
     pub route: &'a GemmRoute,
 }
 
+/// The type and the values a row of `w`, as the launches' rules read a weight ([`narrow`]); no dense
+/// type for a form no site launch reads, which each of them refuses.
+fn weight_of(w: &DevWeight) -> (GgmlType, u64) {
+    let ty = site::of_resident(w).map_or(GgmlType::Unknown(u32::MAX), SiteTy::ggml);
+    (ty, w.k() as u64)
+}
+
+/// The quantized rows the launches of up to `cols` rows of the sites of `wide` read: a joined site its
+/// parts', every other of `names` its own.
+fn narrow_forms(
+    gpu: &Gpu,
+    w: &Weights,
+    wide: &WideSites,
+    names: &[&str],
+    cols: usize,
+) -> Result<narrow::Forms, GpuError> {
+    let of = |name: &str| Ok(weight_of(w.resident(WHAT, name)?));
+    let joined = (wide.joins.0.values()).map(|r| r.parts.iter().map(|(n, _)| of(n)).collect());
+    let whole = (names.iter())
+        .filter(|n| !wide.joins.holds_part(n))
+        .map(|n| Ok(vec![of(n)?]));
+    let sites = joined
+        .chain(whole)
+        .collect::<Result<Vec<Vec<(GgmlType, u64)>>, GpuError>>()?;
+    let sites = sites.iter().map(Vec::as_slice);
+    Ok(narrow::Forms::joined(sites, cols, gpu.row_prefetch()))
+}
+
 impl JoinedSites {
     /// The kernels and rows for passes of up to `cap` rows over the sites of `w` that need them:
     /// the parts of `joins`, and each of `sites` whose launch reads quantized rows. `None` where
@@ -361,7 +423,13 @@ impl JoinedSites {
         if names.is_empty() {
             return Ok(None);
         }
-        let narrow = || ByName::for_sites(gpu, w, names.iter().copied(), cap.min(BY_NAME_COLS));
+        let cols = cap.min(BY_NAME_COLS);
+        let forms = narrow_forms(gpu, w, &wide, &names, cols)?;
+        let mut widest = 0;
+        for name in &names {
+            widest = widest.max(w.resident(WHAT, name)?.rows());
+        }
+        let narrow = || ByName::over(gpu, &forms, widest, cols);
         let rows = Rows {
             narrow: [narrow()?, narrow()?],
             wide: (cap > BY_NAME_COLS)
@@ -393,9 +461,9 @@ impl JoinedSites {
         &self.wide
     }
 
-    /// The one launch of `m` rows `x` over the site `name`: a joined site whose `runs` it walks, or
-    /// at two rows and more a whole one, whose rows it decodes once for all of them; `None` where
-    /// the site takes its launches by name.
+    /// The one launch of `m` rows `x` over the site `name` where [`narrow::one_launch`] runs one: a
+    /// joined site whose `runs` it walks, or at two rows and more a whole one, whose rows it decodes
+    /// once for all of them; `None` where the site takes its launches by name.
     fn one_launch<'w>(
         &self,
         (w, name): (&'w Weights, &str),
@@ -403,20 +471,21 @@ impl JoinedSites {
         x: &DeviceBuffer<f32>,
         m: usize,
     ) -> Result<Option<JoinedGemv<'w>>, GpuError> {
-        Ok(match runs {
+        let mut held = [None; MAX_RUNS];
+        match runs {
+            Some(r) if r.parts.len() > held.len() => return Ok(None),
             Some(r) => {
-                let mut held = [None; crate::joined_gemv::MAX_RUNS];
-                if r.parts.len() > held.len() {
-                    return Ok(None);
-                }
                 for (h, (part, _)) in held.iter_mut().zip(&r.parts) {
                     *h = Some(w.resident(WHAT, part)?);
                 }
-                JoinedGemv::over(held.into_iter().flatten(), x)
             }
-            None if m > 1 => JoinedGemv::over([w.resident(WHAT, name)?], x),
-            None => None,
-        })
+            None => held[0] = Some(w.resident(WHAT, name)?),
+        }
+        let held = held.into_iter().flatten();
+        if narrow::one_launch(held.clone().map(weight_of), m) == OneLaunch::Never {
+            return Ok(None);
+        }
+        Ok(JoinedGemv::over(held, x))
     }
 
     /// Enqueue `y = W · x` over `m` rows for the site `name`, a resident weight or a joined name:
@@ -473,7 +542,36 @@ impl JoinedSites {
 mod tests {
     use super::*;
     use crate::DeviceTensor;
+    use crate::card_leg::tests::{stack_bytes, words_of};
     use crate::span_test::Lcg;
+
+    /// A run of a type the prompt GEMMs read, of a row count that is no whole number of their tiles, is refused where the
+    /// load joins it, by its parts, its type and its rows; a matrix read over f32 rows is any count. Mutant:
+    /// [`whole_tiles`] answering `Ok` (a NemoChonk file with 20 rows of such a run loads, and its first prompt of more
+    /// than 8 ids is refused by the GEMM).
+    #[test]
+    fn a_run_of_broken_tiles_is_refused_where_it_is_joined() {
+        let parts = ["blk.3.attn_v.weight", "blk.3.attn_gate.weight"];
+        for (ty, rows, runs) in [
+            (GgmlType::Q4_K, 20, false),
+            (GgmlType::IQ2_XS, 24, false),
+            (GgmlType::Q8_0, 8, false),
+            (GgmlType::Q4_K, 32, true),
+            (GgmlType::BF16, 5, true),
+            (GgmlType::F32, 5, true),
+        ] {
+            let site = SiteTy::of_ggml(ty).expect("a dense type");
+            let made = super::whole_tiles("blk.3.gdp_in", &parts, site, rows);
+            assert_eq!(made.is_ok(), runs, "{ty}, {rows} rows");
+            if let Err(e) = made {
+                let (e, rows) = (e.to_string(), format!("is {rows} rows of"));
+                assert!(
+                    parts.iter().all(|p| e.contains(p)) && e.contains(&rows),
+                    "{e}"
+                );
+            }
+        }
+    }
 
     /// Neighbours of one form are one weight, whatever stands between two runs of it.
     #[test]
@@ -521,6 +619,124 @@ mod tests {
             }
         }
         bytes
+    }
+
+    /// The parts of the one site of a load, a site of one part whole: every type of [`narrow::WALKED`]
+    /// and [`narrow::INTERLEAVED`], each a load of its own, then sites one launch walks, then sites it
+    /// does not, whose parts read the rows in one form and in both.
+    fn loads() -> Vec<Vec<(GgmlType, usize)>> {
+        use GgmlType::{BF16, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ4_XS, Q3_K, Q6_K};
+        let more = (narrow::INTERLEAVED.iter()).filter(|&&ty| !narrow::among(ty, &narrow::WALKED));
+        let alone = narrow::WALKED.iter().chain(more);
+        let mut all: Vec<_> = alone.map(|&ty| vec![(ty, 32)]).collect();
+        all.push(vec![(IQ2_XS, 16), (IQ2_XXS, 16)]);
+        all.push(vec![(IQ3_S, 16), (IQ2_S, 32), (IQ1_S, 16), (BF16, 3)]);
+        all.push(vec![(IQ4_XS, 16), (Q3_K, 16)]);
+        all.push(vec![
+            (IQ4_XS, 16),
+            (IQ3_S, 16),
+            (Q6_K, 16),
+            (IQ4_XS, 16),
+            (Q3_K, 16),
+        ]);
+        all.push(vec![(Q3_K, 16), (IQ4_XS, 16), (BF16, 3)]);
+        all
+    }
+
+    /// A load of any one type, or of several in one matrix, runs a pass of every row count by name, each
+    /// row's outputs the bits of its launch alone: no launch meets a form the load did not make, and none
+    /// reads another input's rows. Each count runs twice, on rows of its own.
+    ///
+    /// Mutants: the forms by the weights' own gemvs alone ([`narrow::Forms::by_name`] in `narrow_forms`,
+    /// the rule before 2026-12-31): the loads of one I-quant are refused at 2 rows, "no q8_1 form of 2
+    /// columns"; `ByName::part_on` taking a form for written after a part of either
+    /// ([`narrow::Written::holds`] true for both): Q3_K behind IQ4_XS gives other values at 2 to 4.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_load_of_any_types_runs_every_narrow_count() {
+        const K: usize = 768;
+        const SITE: &str = "derived.site";
+        let gpu = Gpu::new().expect("a card");
+        let stream = gpu.stream();
+        let gemm = GemmKernels::load(gpu.context()).expect("the kernels");
+        let g32 = Gemm32Kernels::load(gpu.context()).expect("the kernels");
+        let route = GemmRoute::new(stream, BY_NAME_COLS, 1).expect("the table");
+        let unit = WideUnit {
+            gemm: &gemm,
+            g32: &g32,
+            route: &route,
+        };
+        let mut rng = Lcg(0x5eed_0a22);
+        for parts in loads() {
+            let mut w = Weights::default();
+            let names: Vec<String> = match parts.len() {
+                1 => vec![SITE.to_owned()],
+                n => (0..n).map(|i| format!("derived.{i}")).collect(),
+            };
+            for (name, &(ty, rows)) in names.iter().zip(&parts) {
+                let bytes = match ty {
+                    // Magnitudes in [2^-6, 2^-2), as a block's values are.
+                    GgmlType::BF16 => (0..rows * K)
+                        .flat_map(|_| {
+                            let v = rng.next_u32();
+                            let half = (v & 0x807f) | (121 + (v >> 16 & 3)) << 7;
+                            u16::try_from(half).expect("16 bits").to_le_bytes()
+                        })
+                        .collect(),
+                    _ => stack_bytes(ty, rows, K, u64::from(rng.next_u32())),
+                };
+                let words = words_of(&bytes, rows);
+                let held = DeviceTensor::upload(stream, &words, rows, words.len() / rows)
+                    .expect("the matrix");
+                let held = match ty {
+                    GgmlType::BF16 => DevWeight::Bf16 { w: held, k: K },
+                    _ => DevWeight::KQuant { ty, w: held, k: K },
+                };
+                w.insert_derived(name.clone(), held).expect("a free name");
+            }
+            let mut joins = Joins::default();
+            if parts.len() > 1 {
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                joins
+                    .join(stream, &mut w, &refs, SITE.to_owned())
+                    .expect("the join");
+            }
+            let sites: Vec<String> = w.names().map(str::to_owned).collect();
+            let sites = sites.iter().map(String::as_str);
+            let j = JoinedSites::new(&gpu, &w, joins, sites, BY_NAME_COLS)
+                .expect("the rows")
+                .expect("a load of quantized sites");
+            let rows: usize = parts.iter().map(|p| p.1).sum();
+            let run = |x: &[f32], m: usize| {
+                let dx = DeviceBuffer::from_host(stream, x).expect("x");
+                let mut y = DeviceBuffer::<f32>::zeroed(stream, m * rows).expect("y");
+                let sink = gpu.unlabelled_sink();
+                j.enqueue_on((&gpu, stream), &unit, (&w, SITE), sink, &dx, m, &mut y)
+                    .unwrap_or_else(|e| panic!("{parts:?}, {m} rows: {e}"));
+                y.to_host_vec(stream).expect("the rows")
+            };
+            for m in (2..=BY_NAME_COLS).flat_map(|m| [m, m]) {
+                let x: Vec<f32> = (0..m * K)
+                    .map(|_| rng.half_to_one_and_a_half() - 1.0)
+                    .collect();
+                let got = run(&x, m);
+                for (c, x) in x.chunks(K).enumerate() {
+                    for (r, want) in run(x, 1).iter().enumerate() {
+                        let v = got[c * rows + r];
+                        assert!(
+                            want.is_finite() && *want != 0.0,
+                            "{parts:?}, row {r}: {want}"
+                        );
+                        assert_eq!(
+                            v.to_bits(),
+                            want.to_bits(),
+                            "{parts:?}, {m} rows, column {c}, row {r}: {v}, alone {want}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(gpu.take_fault().expect("the fault word").is_none());
     }
 
     /// A matrix whose rows lie in tensors of several types is one matrix to the reader of its
@@ -671,22 +887,27 @@ mod tests {
         }
         assert!(gpu.take_fault().expect("the fault word").is_none());
 
-        // Parts of one type are one weight under the joined name.
+        // Parts of one type are one weight under the joined name, of whole tiles: 16 rows and 4 are refused with neither
+        // joined, 16 and 16 are one of 32.
         let mut one = Joins::default();
-        let names = ["derived.v", "derived.w"];
-        let bytes = file_rows(&mut rng, GgmlType::IQ4_XS, 4, K);
-        let (words, _) = bytes.as_chunks::<4>();
-        let words: Vec<u32> = words.iter().map(|&b| u32::from_le_bytes(b)).collect();
-        let w4 = DevWeight::KQuant {
-            ty: GgmlType::IQ4_XS,
-            w: DeviceTensor::upload(stream, &words, 4, words.len() / 4).expect("the matrix"),
-            k: K,
-        };
-        w.insert_derived(names[1].to_owned(), w4)
-            .expect("a free name");
-        one.join(stream, &mut w, &names, "derived.vw".to_owned())
-            .expect("the join");
+        for (name, rows) in [("derived.w4", 4), ("derived.w", 16)] {
+            let bytes = file_rows(&mut rng, GgmlType::IQ4_XS, rows, K);
+            let (words, _) = bytes.as_chunks::<4>();
+            let words: Vec<u32> = words.iter().map(|&b| u32::from_le_bytes(b)).collect();
+            let held = DevWeight::KQuant {
+                ty: GgmlType::IQ4_XS,
+                w: DeviceTensor::upload(stream, &words, rows, words.len() / rows)
+                    .expect("the matrix"),
+                k: K,
+            };
+            w.insert_derived(name.to_owned(), held)
+                .expect("a free name");
+            let joint = "derived.vw".to_owned();
+            let made = one.join(stream, &mut w, &["derived.v", name], joint);
+            assert_eq!(made.is_ok(), rows == 16, "{rows} rows: {made:?}");
+            let held = w.get("derived.vw").map(DevWeight::rows);
+            assert_eq!(held, made.is_ok().then_some(32), "{rows} rows");
+        }
         assert_eq!(one, Joins::default());
-        assert_eq!(w.resident(WHAT, "derived.vw").expect("the join").rows(), 20);
     }
 }
