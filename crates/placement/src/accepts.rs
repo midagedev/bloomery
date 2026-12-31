@@ -2240,4 +2240,44 @@ mod tests {
         assert_eq!(qwen3moe_dense(GgmlType::Q8_0), Some(SiteEntry::Q8_0));
         assert_eq!(qwen3moe_dense(GgmlType::F32), Some(SiteEntry::F32));
     }
+
+    #[test]
+    fn zz_probe_forms() {
+        for p in PROGRAMS {
+            if leg_arms(p).is_none() {
+                println!("{p:?}: no leg");
+                continue;
+            }
+            let (mut n, mut no, mut two, mut c) = (0, vec![], vec![], [0usize; 4]);
+            for g in types() {
+                for u in types() {
+                    for d in types() {
+                        if leg_runs(p, [g, u, d]) != Some(true) {
+                            continue;
+                        }
+                        n += 1;
+                        let f = |t| kernels::gemm(t).map(kernels::gemm_reads_blocks32);
+                        match (f(g), f(u), f(d)) {
+                            (Some(a), Some(b), Some(d)) if a == b => {
+                                c[usize::from(a) * 2 + usize::from(d)] += 1
+                            }
+                            (Some(_), Some(_), Some(_)) => two.push(format!("{g}/{u}/{d}")),
+                            _ => no.push(format!("{g}/{u}/{d}")),
+                        }
+                    }
+                }
+            }
+            println!(
+                "{p:?}: {n} triples; 128-128 {} 128-32 {} 32-128 {} 32-32 {}; no gemm {} {:?}; two forms {} {:?}",
+                c[0],
+                c[1],
+                c[2],
+                c[3],
+                no.len(),
+                &no[..no.len().min(6)],
+                two.len(),
+                &two[..two.len().min(4)]
+            );
+        }
+    }
 }

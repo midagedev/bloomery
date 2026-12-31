@@ -306,7 +306,8 @@ fn the_shipped_table_parses() {
 }
 
 /// The variants `gate-gpu-ds41-bulk-mixed` runs on hold card experts on every layer but the one of three types, and the one-pass
-/// prompt read runs every stack of them. The gate stops at its open without card experts on [`OWNER`]: at no prompt of up to 2,048
+/// prompt read runs every stack of them. A variant that maps no routed stack (`istadense`, the dense types) keeps the fixture's own,
+/// and every layer of it holds card experts. The gate stops at its open without card experts on [`OWNER`]: at no prompt of up to 2,048
 /// positions does another layer's block start inside the second of three batches (`ds41_tier::group_fault_p`).
 ///
 /// Mutant: no down entry for Q2_K in `gguf::QROWS`, which leaves `istaq1`'s layer 5 on the host.
@@ -334,12 +335,15 @@ fn a_bulk_mixed_variant_holds_card_experts_where_its_gate_reads_them() {
         let mut stacks: Vec<[GgmlType; 3]> = (0..9)
             .map(|l| [Q3_K, Q3_K, if l < 2 { Q5_K } else { Q4_K }])
             .collect();
+        let mut routed = false;
         for (role, ty) in &row.map {
             let (name, only) = super::split_role(role).expect("the shipped table's role");
-            let part = ROLES
-                .iter()
-                .position(|r| *r == name)
-                .expect("a routed stack");
+            // A dense tensor's word moves no expert.
+            let Some(part) = ROLES.iter().position(|r| *r == name) else {
+                assert!(!name.ends_with("_exps"), "{}: {role}", row.tag);
+                continue;
+            };
+            routed = true;
             for (_, s) in stacks
                 .iter_mut()
                 .enumerate()
@@ -357,14 +361,20 @@ fn a_bulk_mixed_variant_holds_card_experts_where_its_gate_reads_them() {
             row.tag,
             stacks[OWNER]
         );
-        let want: Vec<usize> = (0..stacks.len()).filter(|&l| l != THREE).collect();
+        let want: Vec<usize> = (0..stacks.len())
+            .filter(|&l| !routed || l != THREE)
+            .collect();
         assert_eq!(card, want, "{}: the layers with card experts", row.tag);
         for (l, s) in stacks.iter().enumerate() {
             assert_eq!(ds41_bulk_refuses(*s), None, "{}: layer {l} {s:?}", row.tag);
         }
         tags.push(row.tag.as_str());
     }
-    assert_eq!(tags, ["istamix", "istaq1"], "the variants of {GATE}");
+    assert_eq!(
+        tags,
+        ["istadense", "istamix", "istaq1"],
+        "the variants of {GATE}"
+    );
 }
 
 /// A map reaches the trunk layers' tensors of its roles in the source's order, and the NextN layer keeps its types.
