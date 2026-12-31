@@ -82,6 +82,7 @@ use crate::DeviceBufferRaw;
 use crate::draft::{self, DraftHead, Feed, Hidden, WalkBounds, WalkMode};
 use crate::gemm::{GemmInput, GemmRoute};
 use crate::head::{Head, HeadNorm};
+use crate::head_rows::HeadRows;
 use crate::kv_format::KvQ8;
 use crate::model::lookup::f32_gain;
 use crate::mtp::{MtpInputArgs, MtpKernels};
@@ -93,6 +94,7 @@ use chain::arch::qwen3moe::ops::{ChainOps, LayerCtx};
 use chain::arch::qwen3moe::walk;
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::arch::models::MtpDraft;
+use model::arch::models::headpick::HeadSet;
 use model::arch::qwen3moe::names::token_embd;
 use runtime::prompt::CallEnd;
 
@@ -168,6 +170,12 @@ pub struct Mtp35 {
     raw: DeviceBuffer<f32>,
     h_row: DeviceBuffer<f32>,
     head: Head,
+    /// The rows of the target's `output` a [`DraftHead::Rows`] walk scores
+    /// ([`Head::enqueue_listed`]); `None` on a load opened with the full head.
+    list: Option<HeadRows>,
+    /// The head the last eager walk ran, whose readback words hold its id
+    /// ([`last_words`]).
+    ran: DraftHead,
     mtp: MtpKernels,
     /// A store walk's buffers.
     store: StoreArena,
@@ -408,6 +416,22 @@ impl Mtp35 {
             1,
             HeadNorm::Rms,
         )?;
+        let list = match &draft.head_rows {
+            HeadSet::Full => None,
+            HeadSet::List { ids, .. } => {
+                let ty = site::resident_type(target, WHAT, HEAD_TENSOR)?.ggml();
+                if !model::placement::kernels::head_rows(ty) {
+                    return Err(GpuError::shape(
+                        WHAT,
+                        format!(
+                            "a row list over the target's {HEAD_TENSOR}, {ty}, which no row-list \
+                             launch reads"
+                        ),
+                    ));
+                }
+                Some(HeadRows::open(gpu, vocab, ids)?)
+            }
+        };
         let mut s = Arena::with(stream, d, 1, forms)?;
         s.fork(gpu)?;
         Ok(Mtp35 {
@@ -431,6 +455,8 @@ impl Mtp35 {
             plan,
             eh_ty,
             head,
+            list,
+            ran: DraftHead::Full,
             borrowed,
             held: 0,
             own_at: None,
@@ -496,6 +522,7 @@ impl Mtp35 {
             + self.h_row.num_bytes()
             + self.sp.bytes()
             + self.head.resident_bytes()
+            + self.list.as_ref().map_or(0, HeadRows::bytes)
             + self.chain.num_bytes()
             - self.hidden * size_of::<f32>()
     }
@@ -547,8 +574,28 @@ impl Mtp35 {
     }
 
     /// The last step's logits (`vocab` f32). Blocking read; gate/debug use.
+    /// Refused by name after a row-list walk, which scores its list's rows
+    /// alone ([`Mtp35::listed_logits_to_host`]).
     pub fn logits_to_host(&self, gpu: &Gpu) -> Result<Vec<f32>, GpuError> {
+        if self.ran == DraftHead::Rows {
+            return Err(GpuError::state(
+                WHAT,
+                "the whole vocabulary's logits (the last walk's head read its list's rows)",
+            ));
+        }
         self.head.logits_to_host(gpu)
+    }
+
+    /// The last row-list walk's logits, one a row of the list, in its order.
+    /// Refused by name after any other walk. Blocking read; gate/debug use.
+    pub fn listed_logits_to_host(&self, gpu: &Gpu) -> Result<Vec<f32>, GpuError> {
+        match (self.ran, self.list.as_ref()) {
+            (DraftHead::Rows, Some(list)) => {
+                Ok(Window::<f32>::of(self.head.logits(), 0, list.rows())?
+                    .to_host_vec(gpu.stream())?)
+            }
+            _ => Err(GpuError::state(WHAT, "a row-list walk's logits")),
+        }
     }
 
     /// The last step's normed row (`hidden` f32): `h'`, the hidden row an own
@@ -574,7 +621,7 @@ impl Mtp35 {
     ) -> Result<(), GpuError> {
         self.own_at = None;
         self.enqueue_layer(gpu, target, kernels, (RowToken::Host(t), pos), h)?;
-        self.enqueue_head(gpu, target)
+        self.enqueue_head(gpu, target, DraftHead::Full)
     }
 
     /// [`Mtp35::enqueue`] without the head: the join, `eh_proj` and the layer
@@ -616,7 +663,10 @@ impl Mtp35 {
         let at = launch_u32(WHAT, "pos", pos)?;
         match t {
             RowToken::Host(t) => self.sp.write(stream, t, at)?,
-            RowToken::Proposed => self.sp.write_chained(stream, self.head.token_words(), at)?,
+            RowToken::Proposed => {
+                let (words, _) = last_words(self.ran, &self.head, self.list.as_ref())?;
+                self.sp.write_chained(stream, words, at)?;
+            }
         }
         embed_into(
             gpu,
@@ -693,16 +743,39 @@ impl Mtp35 {
     }
 
     /// The head over the layer's output row: the draft's own norm, the
-    /// target's `output` projection and the argmax, whose token and logits
-    /// [`Mtp35::token`] and [`Mtp35::logits_to_host`] read.
-    fn enqueue_head(&mut self, gpu: &Gpu, target: &Weights) -> Result<(), GpuError> {
-        self.head.enqueue_over(gpu, &self.w, target)
+    /// projection of the target's `output` — every row, or the opened list's
+    /// ([`DraftHead`]) — and the argmax, whose token [`Mtp35::token`] reads.
+    fn enqueue_head(
+        &mut self,
+        gpu: &Gpu,
+        target: &Weights,
+        head: DraftHead,
+    ) -> Result<(), GpuError> {
+        head.check_opened(WHAT, self.list.is_some())?;
+        self.ran = head;
+        match (head, self.list.as_mut()) {
+            (DraftHead::Rows, Some(list)) => self.head.enqueue_listed(gpu, &self.w, target, list),
+            _ => self.head.enqueue_over(gpu, &self.w, target),
+        }
     }
 
     /// The last step's argmax token (first index on a tie): a blocking read,
     /// where a fault any launch of the step raised is [`GpuError::Fault`].
     pub fn token(&self, gpu: &Gpu) -> Result<u32, GpuError> {
-        self.head.token(gpu)
+        match (self.ran, self.list.as_ref()) {
+            (DraftHead::Rows, Some(list)) => crate::head::read_tokens(gpu, list.words())?
+                .first()
+                .copied()
+                .ok_or_else(|| GpuError::state(WHAT, "a row-list head's readback of one id")),
+            _ => self.head.token(gpu),
+        }
+    }
+
+    /// The rows of the vocabulary a [`DraftHead::Rows`] walk scores; `None` on
+    /// a load opened with the full head.
+    #[must_use]
+    pub fn head_rows(&self) -> Option<usize> {
+        self.list.as_ref().map(HeadRows::rows)
     }
 
     /// [`Mtp35::enqueue_layer`] over the resident normed row. `enqueue_layer`
@@ -738,6 +811,7 @@ impl Mtp35 {
         target: &Weights,
         kernels: (&Kernels, &DeviceBuffer<f32>, bool),
         (end, own): (usize, usize),
+        head: DraftHead,
     ) -> Result<(), GpuError> {
         let from = own_from(self.own_at.take(), end)?;
         let stream = gpu.stream();
@@ -748,14 +822,14 @@ impl Mtp35 {
                 self.h_row.copy_from_device_raw(&normed, stream)?;
             }
             self.enqueue_layer_held(gpu, target, kernels, (RowToken::Proposed, from + i))?;
-            self.enqueue_head(gpu, target)?;
+            self.enqueue_head(gpu, target, head)?;
         }
         self.keep_id(stream, own)?;
         // The fault word is the card's own, and the head's argmax copies it
         // after its launch: the last head's pair names a fault any row of the
         // chain raised.
-        let word = self.head.m() * size_of::<u32>();
-        let pair = Window::<u32>::of(self.head.token_words(), word, 2)?;
+        let (words, fault_at) = last_words(self.ran, &self.head, self.list.as_ref())?;
+        let pair = Window::<u32>::of(words, fault_at * size_of::<u32>(), 2)?;
         let mut tail =
             WindowMut::<u32>::of_mut(&mut self.chain, MTP35_WIDTH * size_of::<u32>(), 2)?;
         tail.copy_from_device_raw(&pair, stream)?;
@@ -765,10 +839,28 @@ impl Mtp35 {
     /// The last head's id (word 0 of its readback) into place `place` of the
     /// chain's readback, on the card.
     fn keep_id(&mut self, stream: &CudaStream, place: usize) -> Result<(), GpuError> {
-        let id = Window::<u32>::of(self.head.token_words(), 0, 1)?;
+        let (words, _) = last_words(self.ran, &self.head, self.list.as_ref())?;
+        let id = Window::<u32>::of(words, 0, 1)?;
         let mut to = WindowMut::<u32>::of_mut(&mut self.chain, place * size_of::<u32>(), 1)?;
         to.copy_from_device_raw(&id, stream)?;
         Ok(())
+    }
+}
+
+/// The readback words of the head `ran` ran last — its id in word 0 — and the
+/// word its fault pair starts at.
+fn last_words<'a>(
+    ran: DraftHead,
+    head: &'a Head,
+    list: Option<&'a HeadRows>,
+) -> Result<(&'a DeviceBuffer<u32>, usize), GpuError> {
+    match (ran, list) {
+        (DraftHead::Full, _) => Ok((head.token_words(), head.m())),
+        (DraftHead::Rows, Some(list)) => Ok((list.words(), HeadRows::FAULT_AT)),
+        (DraftHead::Rows, None) => Err(GpuError::state(
+            WHAT,
+            "the readback of a row-list head (the load opened none)",
+        )),
     }
 }
 
@@ -1291,7 +1383,7 @@ fn chain_rows(
         return Ok(1);
     }
     let table = crate::media::rope_table(rope, seq_rope.as_ref());
-    mtp.enqueue_own(gpu, w, (k, table, *mma), (end, own))?;
+    mtp.enqueue_own(gpu, w, (k, table, *mma), (end, own), head)?;
     let read = crate::head::read_tokens(gpu, &mtp.chain)?;
     let proposal = read.get(..ids).ok_or(GpuError::state(
         WHAT,
@@ -1320,7 +1412,6 @@ fn walk_rows(
              plain table",
         ));
     }
-    head.check_opened(WHAT, false)?;
     let Feed {
         tokens,
         pos0,
@@ -1457,7 +1548,7 @@ fn walk_rows(
         }
         // Only the last row's token and logits are read: every earlier row's
         // output is dead once its keys and values are stored.
-        mtp.enqueue_head(gpu, w)?;
+        mtp.enqueue_head(gpu, w, head)?;
     }
     let n_u = u32::try_from(n)
         .map_err(|_| GpuError::shape(WHAT, format!("a walk of {n} rows passes u32")))?;

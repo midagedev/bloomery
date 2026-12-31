@@ -34,7 +34,8 @@
 //! hidden width a multiple of 256, the walk the full head takes), and
 //! over a Q6_K `output` its quantize and `q6k_gemv_ids` pair
 //! (`crate::q6k_ids`), and over any other type of the kernel table's head entry (Q5_K, Q4_K,
-//! NVFP4, …) the same quantize and the dense matmul of its type (`site::kgemv_rows`):
+//! NVFP4, …) the same quantize and the dense matmul of its type (`site::kgemv_rows`), a listed
+//! head of one the row-list launches read its `_ids` entry (`crate::head_rows`):
 //! - the target's embedding rows (`embed_rows_q8_0` or `embed_rows_bf16`,
 //!   the borrowed `token_embd`), the input pack (`mtp_input`: `rms(e)·enorm` beside
 //!   `rms(h)·hnorm` over all four streams, a row's four `[e | h_s]`), and
@@ -132,12 +133,12 @@ use crate::graph::Graph;
 use crate::hc_gated::{
     Before, HcMatrix, HcScratch, HcWideScratch, SiteWeights, Streams, WideMixArgs,
 };
+use crate::head_rows::{RowListArgs, RowListKernels};
 use crate::host::handoff::Places;
 use crate::kv_format::KvQ8;
 use crate::media::{CallRows, widen_bf16};
 use crate::model::lookup::{f32_gain, f32_tensor};
 use crate::mtp::{ArgmaxPArgs, MtpInputArgs};
-use crate::q6k_ids::{Q6kIdsArgs, Q6kIdsKernels};
 use crate::q8f32::{
     Bf16GemvIdsArgs, E4m3GemvArgs, E4m3Scales, E4m3Weight, GemvOut, Mxfp8GemvIdsArgs,
     Q8_0GemvIdsArgs, SelArgs,
@@ -243,8 +244,9 @@ pub struct Mtp38 {
     /// `token_embd`, then `output` in the form its walk launches.
     embd: BorrowedPlanes,
     head_w: BorrowedHead,
-    /// The Q6_K head's row-map gemv, loaded with the body.
-    q6k_ids: Q6kIdsKernels,
+    /// The products of a head that reads q8_1 rows over the list's rows, a Q6_K
+    /// one's over all of them too; loaded with the body.
+    row_list: RowListKernels,
     /// The layer's `blk.` index in the draft file.
     index: u32,
     geo: Geo38,
@@ -540,7 +542,9 @@ impl Mtp38 {
                 rows: None,
             },
             HeadSet::List { ids, .. } => {
-                if let BorrowedHead::Site { ty, name, .. } = &head_w {
+                if let BorrowedHead::Site { ty, name, .. } = &head_w
+                    && !model::placement::kernels::head_rows(ty.ggml())
+                {
                     return Err(GpuError::shape(
                         WHAT,
                         format!(
@@ -591,7 +595,7 @@ impl Mtp38 {
             head,
             embd,
             head_w,
-            q6k_ids: Q6kIdsKernels::load(gpu.context())?,
+            row_list: RowListKernels::load(gpu.context())?,
             index: d.index,
             geo,
             ctx,
@@ -3293,7 +3297,7 @@ impl Mtp38 {
             geo,
             ctx,
             a,
-            q6k_ids,
+            row_list,
             ..
         } = self;
         let a = a
@@ -3553,9 +3557,10 @@ impl Mtp38 {
                     GpuError::state(WHAT, "the head's q8_1 activation (a Q6_K head's arena)")
                 })?;
                 gpu.enqueue_quantize_q8_1_head(&a.head_x, act)?;
-                q6k_ids.enqueue_gemv_q6k_ids(
+                row_list.enqueue(
                     stream,
-                    Q6kIdsArgs {
+                    GgmlType::Q6_K,
+                    RowListArgs {
                         w: out_w,
                         act,
                         map,
@@ -3567,28 +3572,46 @@ impl Mtp38 {
                     },
                 )?;
             }
-            HeadOut::Site { ty, .. } => {
-                if map.is_some() {
-                    return Err(GpuError::state(
-                        WHAT,
-                        "a full head (no list is read of this type)",
-                    ));
-                }
+            HeadOut::Site { ty, weight } => {
                 let (Some(act), Some(site)) = (a.head_act.as_mut(), a.head_site.as_mut()) else {
                     return Err(GpuError::state(WHAT, "the head's matmul (Mtp38::arm)"));
                 };
                 act.take_cols(m)?;
                 gpu.enqueue_quantize_q8_1_head(&a.head_x, act)?;
-                let name = model::arch::qwen35moe::names::output();
-                site::kgemv_rows(
-                    gpu,
-                    &site.k,
-                    (ty, c.tw, &name),
-                    act,
-                    sink,
-                    &mut site.cols,
-                    &mut lg,
-                )?;
+                match (map, weight) {
+                    (None, _) => {
+                        let name = model::arch::qwen35moe::names::output();
+                        site::kgemv_rows(
+                            gpu,
+                            &site.k,
+                            (ty, c.tw, &name),
+                            act,
+                            sink,
+                            &mut site.cols,
+                            &mut lg,
+                        )?;
+                    }
+                    (Some(_), DevWeight::KQuant { w: out_w, .. }) => row_list.enqueue(
+                        stream,
+                        ty.ggml(),
+                        RowListArgs {
+                            w: out_w,
+                            act,
+                            map,
+                            no_map: &a.no_map,
+                            rows,
+                            m,
+                            y: &mut lg,
+                            fault: sink,
+                        },
+                    )?,
+                    (Some(_), _) => {
+                        return Err(GpuError::state(
+                            WHAT,
+                            "a full head (no list is read of this form)",
+                        ));
+                    }
+                }
             }
         }
         k.mtp.enqueue_argmax_p_rows_fault(

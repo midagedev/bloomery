@@ -56,9 +56,13 @@ use crate::GpuError;
 use crate::argmax_spread::ArgmaxSpread;
 use crate::cols4::{self, Q8Cols};
 use crate::fault::{Fault, FaultSink, LAYER_HEAD};
+use crate::head_rows::HeadRows;
 use crate::mxfp4::{Nvfp4Kernels, W4A16_COLS};
 use crate::q5::Q8Blocks32;
-use crate::q8f32::{Bf16GemvMcolArgs, E4m3GemvArgs, E4m3Weight, GemvOut, Q8_0GemvMcolArgs};
+use crate::q8f32::{
+    Bf16GemvIdsArgs, Bf16GemvMcolArgs, E4m3GemvArgs, E4m3Weight, GemvOut, Mxfp8GemvIdsArgs,
+    Q8_0GemvIdsArgs, Q8_0GemvMcolArgs,
+};
 use crate::quant_sel::QuantSelKernels;
 use crate::raw_a16::{A16_COLS, A16Order, RawA16Kernels};
 use crate::site::{self, Form, KGemvKernels, SiteTy};
@@ -1580,6 +1584,93 @@ impl Head {
             &mut self.logits,
             &mut self.token_out,
         )
+    }
+
+    /// Enqueue the head over a list of the vocabulary's rows instead of all of
+    /// it: the norm [`Head::enqueue_over`] runs with `gain`'s tensor, the
+    /// list's rows of `out`'s matrix read in place, and the list's argmax,
+    /// whose token lands in the list's own readback ([`HeadRows::words`]).
+    /// The logits buffer's first [`HeadRows::rows`] values are the listed
+    /// rows' logits, in the list's order; [`Head::token`] and
+    /// [`Head::logits_to_host`] do not read this launch. Refused by name: a
+    /// head of several rows, one read on the host, and a matrix of a type no
+    /// row-list launch reads (`kernels::head_rows`).
+    pub(crate) fn enqueue_listed(
+        &mut self,
+        gpu: &Gpu,
+        gain: &Weights,
+        out: &Weights,
+        list: &mut HeadRows,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "Head::enqueue_listed";
+        if self.host.is_some() || self.m != 1 {
+            return Err(GpuError::state(
+                WHAT,
+                "a head of one row whose matrix is on the card",
+            ));
+        }
+        let shape = (self.eps, self.hidden, self.m);
+        let gain = (gain, self.gain.as_str());
+        let rows = norm_rows(gpu, gain, &mut self.fin, shape, &self.x)?;
+        let (stream, fault) = (gpu.stream(), gpu.fault_sink(LAYER_HEAD));
+        let (out_w, _) = head_out_w(out)?;
+        match &out_w {
+            OutW::Q6K(w) | OutW::Q4K(w) | OutW::OneExpert { w, .. }
+                if kernels::head_rows(out_w.ty()) =>
+            {
+                let act = held(&mut self.act)?;
+                gpu.enqueue_quantize_q8_1_head(rows, act)?;
+                list.project(stream, (out_w.ty(), w), act, fault, &mut self.logits)?;
+            }
+            OutW::Q8_0 { qs, d } => gpu.q8f32().enqueue_q8_0_gemv_ids(
+                stream,
+                Q8_0GemvIdsArgs {
+                    qs,
+                    d,
+                    ids: list.ids(),
+                    rows: list.rows(),
+                    x: rows,
+                    m: 1,
+                    y: &mut self.logits,
+                },
+                fault,
+            )?,
+            OutW::Bf16(w) => gpu.q8f32().enqueue_bf16_gemv_ids(
+                stream,
+                Bf16GemvIdsArgs {
+                    w,
+                    ids: list.ids(),
+                    rows: list.rows(),
+                    x: rows,
+                    m: 1,
+                    y: &mut self.logits,
+                },
+                fault,
+            )?,
+            OutW::E4m3(w) => gpu.q8f32().enqueue_mxfp8_gemv_ids(
+                stream,
+                Mxfp8GemvIdsArgs {
+                    w: *w,
+                    ids: list.ids(),
+                    rows: list.rows(),
+                    x: rows,
+                    m: 1,
+                    y: &mut self.logits,
+                },
+                fault,
+            )?,
+            OutW::Q6K(_)
+            | OutW::Q4K(_)
+            | OutW::Q3K(_)
+            | OutW::OneExpert { .. }
+            | OutW::Nvfp4 { .. } => {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!("no row-list launch reads a {} {HEAD_TENSOR}", out_w.ty()),
+                ));
+            }
+        }
+        list.pick(stream, &self.logits, fault)
     }
 
     /// Write the chain's input from the host. Synchronizing copy on the

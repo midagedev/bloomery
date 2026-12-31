@@ -139,6 +139,7 @@ use chain::arch::qwen3moe::read::{
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
 use gguf::{Split, TensorInfo};
 use model::arch::Arch;
+use model::arch::models::headpick::{HeadSet, vocab_sha256};
 use model::arch::models::shape::MoeShape;
 use model::arch::models::{Ffn, LayerSpec, Mixer, ModelSpec, Moe, MtpDraft, OutGate};
 pub(super) use model::arch::names::blk;
@@ -1141,10 +1142,11 @@ fn trunk_count(file: &Split, what: &'static str) -> Result<usize, GpuError> {
     Ok(read.tensors.layers)
 }
 
-/// The next-token layer `file` carries, or why it has none: the family's
-/// rule ([`model::arch::draft::draft_usable`]) states every refusal, before
-/// anything is read from the card.
-fn draft_of(file: &Split, o: Open35) -> Result<Box<MtpDraft>, GpuError> {
+/// The next-token layer `file` carries, its head `rows`, or why it has none:
+/// the family's rule ([`model::arch::draft::draft_usable`]) states every
+/// refusal, before anything is read from the card. A list of another
+/// tokenizer's ids is refused by name.
+fn draft_of(file: &Split, o: Open35, rows: HeadSet) -> Result<Box<MtpDraft>, GpuError> {
     const WHAT_D: &str = "qwen35moe GpuModel::open_mtp";
     if o.media {
         return Err(GpuError::shape(
@@ -1155,7 +1157,18 @@ fn draft_of(file: &Split, o: Open35) -> Result<Box<MtpDraft>, GpuError> {
     }
     model::arch::draft::draft_usable(file, None).map_err(|e| GpuError::plan(WHAT_D, e))?;
     match model::arch::qwen35moe::mtp::in_file(file).map_err(|e| GpuError::plan(WHAT_D, e))? {
-        model::arch::qwen35moe::mtp::InFile::Draft(d) => Ok(d),
+        model::arch::qwen35moe::mtp::InFile::Draft(mut d) => {
+            if let HeadSet::List { digest, .. } = &rows
+                && *digest != vocab_sha256(file).map_err(|e| GpuError::plan(WHAT_D, e))?
+            {
+                return Err(GpuError::shape(
+                    WHAT_D,
+                    "the head's row list is another tokenizer's: its digest is not the target's",
+                ));
+            }
+            d.head_rows = rows;
+            Ok(d)
+        }
         other => Err(GpuError::shape(
             WHAT_D,
             format!("the file's next-token layer reads as {other:?} after the rule admitted it"),
@@ -1241,7 +1254,7 @@ impl GpuModel<Body35> {
     /// type no launch reads refused by name before any upload. The model
     /// takes the file.
     pub fn open(gpu: Gpu, file: impl Into<Model>, o: Open35) -> Result<GpuModel<Body35>, GpuError> {
-        GpuModel::open_whole(gpu, file.into(), o, false, false)
+        GpuModel::open_whole(gpu, file.into(), o, false, None)
     }
 
     /// [`GpuModel::open`] with the file's own next-token layer resident
@@ -1256,12 +1269,16 @@ impl GpuModel<Body35> {
     /// every proposal is verified by a pass of several rows, whose commit
     /// keeps any `1..=m` of them. A checkpoint folder is refused by name:
     /// its map leaves the next-token layer's tensors out ([`whole_origin`]).
+    ///
+    /// `rows` is the head the draft scores with: all of the target's `output`,
+    /// or a list of its rows ([`Mtp35::head_rows`]).
     pub fn open_mtp(
         gpu: Gpu,
         file: impl Into<Model>,
         o: Open35,
+        rows: HeadSet,
     ) -> Result<GpuModel<Body35>, GpuError> {
-        GpuModel::open_whole(gpu, file.into(), o, true, true)
+        GpuModel::open_whole(gpu, file.into(), o, true, Some(rows))
     }
 
     /// [`GpuModel::open`] for a load that will verify drafted rows
@@ -1276,21 +1293,21 @@ impl GpuModel<Body35> {
         file: impl Into<Model>,
         o: Open35,
     ) -> Result<GpuModel<Body35>, GpuError> {
-        GpuModel::open_whole(gpu, file.into(), o, true, false)
+        GpuModel::open_whole(gpu, file.into(), o, true, None)
     }
 
     /// The whole-card load, whose passes verify when `verifies`, and the
-    /// file's next-token layer when `mtp`.
+    /// file's next-token layer with the head `mtp` names.
     fn open_whole(
         gpu: Gpu,
         file: Model,
         o: Open35,
         verifies: bool,
-        mtp: bool,
+        mtp: Option<HeadSet>,
     ) -> Result<GpuModel<Body35>, GpuError> {
-        let (file, origin) = whole_origin(file, mtp)?;
+        let (file, origin) = whole_origin(file, mtp.is_some())?;
         let n_layers = trunk_count(&file, "qwen35moe GpuModel::open")?;
-        let draft = mtp.then(|| draft_of(&file, o)).transpose()?;
+        let draft = mtp.map(|rows| draft_of(&file, o, rows)).transpose()?;
         let mut pre = Pre35::read(&file, o, Read35::Whole)?;
         if pre.layers.len() != n_layers {
             return Err(GpuError::shape(

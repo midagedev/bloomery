@@ -10,7 +10,7 @@
 //! ones is refused by name before it is read. On a target whose tokenizer is
 //! not the one the list's first line names (another vocabulary size or
 //! another digest), or whose `output` is of a type no row-list launch reads
-//! ([`reads_rows`](super::mtp::BorrowedHead::reads_rows)), the head is the full head, and the pick says why.
+//! ([`kernels::head_rows`]), the head is the full head, and the pick says why.
 //! `full` is the full head; a path is that list, any refusal of it by name, an `output` no
 //! row-list launch reads among them.
 
@@ -22,10 +22,9 @@ use models::headpick::{
     HeadRowsError, HeadSet, ListDef, parse_head_rows, read_head_rows, vocab_sha256,
 };
 
-use super::mtp::output_form;
 use super::place::PlaceError;
 use crate::arch::draft::HEAD;
-use crate::placement::PlacementError;
+use crate::placement::{PlacementError, kernels};
 use gguf::digest::sha256_hex;
 
 /// The shipped list: Qwen3.8's Korean, Chinese and Japanese list at 76,000 rows.
@@ -141,7 +140,7 @@ pub fn head_rows_of(
     vocab: u32,
 ) -> Result<HeadPick, HeadListError> {
     let whole = target.find(HEAD).map(|(_, t)| t.ty);
-    let whole = whole.filter(|&ty| output_form(ty).is_some_and(|form| !form.reads_rows()));
+    let whole = whole.filter(|&ty| !kernels::head_rows(ty));
     match set {
         Some(MtpHead::Full) => Ok(HeadPick {
             rows: HeadSet::Full,
@@ -175,7 +174,7 @@ pub fn tokenizer_rows(target: &Split, vocab: u32) -> Result<HeadPick, HeadListEr
 }
 
 /// The refusal of a row list over a target `output` of type `ty`
-/// ([`reads_rows`](super::mtp::BorrowedHead::reads_rows)).
+/// ([`kernels::head_rows`]).
 pub(super) fn no_row_list(ty: GgmlType) -> PlacementError {
     PlacementError::Tensor {
         name: HEAD.to_string(),

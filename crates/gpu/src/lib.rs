@@ -84,6 +84,7 @@ pub mod hc_narrow;
 pub mod hc_turn;
 pub mod hca;
 pub mod head;
+pub mod head_rows;
 pub mod head_up;
 pub mod heads_gemm;
 pub mod host;

@@ -3769,7 +3769,9 @@ impl MtpInputs {
             })
             .collect();
         let head = mtp::head_kind(target, inputs.spec.hidden, inputs.spec.vocab)?;
-        if let (HeadSet::List { .. }, mtp::BorrowedHead::Site(ty)) = (&rows, head) {
+        if let (HeadSet::List { .. }, mtp::BorrowedHead::Site(ty), false) =
+            (&rows, head, head.reads_rows())
+        {
             return Err(super::head_list::no_row_list(ty).into());
         }
         Ok(MtpInputs::from_parts(

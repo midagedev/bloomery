@@ -124,6 +124,24 @@ pub const fn head(ty: GgmlType) -> Option<HeadEntry> {
     ty.card().head
 }
 
+/// Whether a row-list launch reads an `output.weight` of type `ty`: a draft's head over a list of
+/// the vocabulary's ids reads those rows alone, in place, instead of the whole matrix [`head`]'s
+/// launch reads (`bloomery_gpu::head_rows` for the types that read q8_1 rows, `q8f32`'s `_ids`
+/// entries for those that read f32 rows).
+#[must_use]
+pub const fn head_rows(ty: GgmlType) -> bool {
+    matches!(
+        ty,
+        GgmlType::Q8_0
+            | GgmlType::BF16
+            | GgmlType::MXFP8
+            | GgmlType::Q4_K
+            | GgmlType::Q5_K
+            | GgmlType::Q6_K
+            | GgmlType::IQ4_XS
+    )
+}
+
 /// The card embedding row lookup for a token table of type `ty`.
 #[must_use]
 pub const fn embed(ty: GgmlType) -> Option<EmbedEntry> {

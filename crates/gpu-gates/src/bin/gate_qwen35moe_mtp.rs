@@ -81,10 +81,19 @@
 //!   places, own rows with no refresh row before them, own rows past the
 //!   store, a probability buffer and the store walk's mode are refused by
 //!   name and leave the store's count as it was.
+//! - (l) the load holds a row list for the head (every third id of the
+//!   vocabulary, [`LIST_STEP`]), and every clause above runs the full head
+//!   beside it. The chain of (o) run with the list ([`DraftHead::Rows`])
+//!   proposes, id by id, the listed id with the largest logit (the first on a
+//!   tie) of the same steps' full-head logits, steps chained by hand on those
+//!   ids; its last own row's listed logits are the full head's at the listed
+//!   ids bit for bit; the whole vocabulary's logits are refused by name after
+//!   it, and the listed ones after a full-head step.
 //! - (v) from a reset, 64 tokens of (s)'s prompt by plain steps and by the
 //!   draft's windows of the whole proposal's rows (`Session::with_draft`, no
 //!   width chooser): the drafted run's ids are the plain run's, and at least
-//!   one window verified a whole proposal. The windows kept through each
+//!   one window verified a whole proposal; the draft scores (l)'s list, the
+//!   head such a load drafts with. The windows kept through each
 //!   depth are printed, not pinned.
 
 #[cfg(feature = "gpu")]
@@ -123,6 +132,7 @@ mod gate {
     use gguf::quant::half_to_f32;
     use model::arch::Arch;
     use model::arch::models::Mixer;
+    use model::arch::models::headpick::{HeadSet, vocab_sha256};
     use model::arch::qwen35moe::mtp::{
         EH_PROJ, ENORM, HNORM, InFile, SHARED_HEAD_NORM, STEP_BYTES, in_file, weight_bytes,
     };
@@ -264,8 +274,27 @@ mod gate {
         6.0 * q8_32_rel() + 2.0 * 2f64.powi(-11)
     }
 
-    fn open_at(o: Open35, file: Split) -> Result<Qwen35moeModel, GpuError> {
-        Qwen35moeModel::open_mtp(Gpu::new()?, file, o)
+    /// (l)'s list holds every id of the vocabulary that is a multiple of this.
+    const LIST_STEP: u32 = 3;
+
+    /// (l)'s list over a vocabulary of `vocab`.
+    fn list_ids(vocab: u32) -> Vec<u32> {
+        (0..vocab).step_by(LIST_STEP as usize).collect()
+    }
+
+    fn open_at(o: Open35, file: Split, rows: HeadSet) -> Result<Qwen35moeModel, GpuError> {
+        Qwen35moeModel::open_mtp(Gpu::new()?, file, o, rows)
+    }
+
+    /// [`list_ids`] as the head of a draft of `file`.
+    fn list_of(file: &Split) -> Result<HeadSet, GateError> {
+        let InFile::Draft(draft) = in_file(file)? else {
+            return Err("the pinned file reads as no in-file draft".into());
+        };
+        Ok(HeadSet::List {
+            ids: list_ids(draft.vocab).into(),
+            digest: vocab_sha256(file)?,
+        })
     }
 
     fn opts(media: bool, mma: bool) -> Open35 {
@@ -327,7 +356,7 @@ mod gate {
 
     /// The error opening `file` with the draft gives, `None` when it opened.
     fn open_error(file: Split, o: Open35) -> Option<String> {
-        open_at(o, file).err().map(|e| e.to_string())
+        open_at(o, file, HeadSet::Full).err().map(|e| e.to_string())
     }
 
     /// (q): the refusals at open, before the card is touched.
@@ -664,7 +693,8 @@ mod gate {
         let w_ok = store_clause(m, ids, &rows, &run)?;
         let c_ok = refresh_clause(m, ids, &rows)?;
         let o_ok = own_clause(m, ids, &rows)?;
-        Ok(h_ok && r_ok && wired && agreed && w_ok && c_ok && o_ok)
+        let l_ok = list_clause(m, ids, &rows)?;
+        Ok(h_ok && r_ok && wired && agreed && w_ok && c_ok && o_ok && l_ok)
     }
 
     /// The draft's step `t` at position `pos` over the host row `row`, and its
@@ -921,7 +951,7 @@ mod gate {
         let text = r.as_ref().err().map(ToString::to_string);
         let named = text.as_deref().is_some_and(|e| e.contains(want));
         println!(
-            "(o) {what}: {} {}",
+            "refused: {what}: {} {}",
             text.as_deref().unwrap_or("accepted"),
             verdict(named)
         );
@@ -1102,6 +1132,76 @@ mod gate {
         Ok(ok)
     }
 
+    /// (l) on (s)'s feed: (o)'s widest chain with the row-list head against full-head steps
+    /// chained by hand on the listed ids those steps' logits pick.
+    fn list_clause(m: &mut Qwen35moeModel, ids: &[u32], rows: &[f32]) -> Result<bool, GateError> {
+        let hidden = hidden_of(m)?;
+        let list = list_ids(u32::try_from(m.n_vocab()?)?);
+        let listed =
+            |logits: &[f32]| -> Vec<f32> { list.iter().map(|&id| logits[id as usize]).collect() };
+        let pick = |logits: &[f32]| list[super::e2e::argmax(&listed(logits)) as usize];
+        let (p, walk) = (OWN_AT, <Mtp35 as WalkBounds>::WALK_ROWS);
+        let row = |i: usize| &rows[i * hidden..(i + 1) * hidden];
+        store_walks(m, ids, rows, (p, <Mtp35 as WalkBounds>::STORE_ROWS))?;
+        let mut last = Vec::new();
+        for i in 0..walk {
+            last = host_step(m, (ids[p + 1 + i], p + i), row(p + i))?.1;
+        }
+        let mut want = vec![pick(&last)];
+        for d in 1..MTP35_WIDTH {
+            let h = draft_normed(m)?;
+            last = host_step(m, (want[d - 1], p + walk + d - 1), &h)?.1;
+            want.push(pick(&last));
+        }
+        let mtp =
+            |m: &Qwen35moeModel, whole: bool| -> Result<Result<Vec<f32>, GpuError>, GateError> {
+                let d = m
+                    .body(WHAT)?
+                    .mtp()
+                    .ok_or("the load opened no next-token layer")?;
+                Ok(if whole {
+                    d.logits_to_host(m.gpu())
+                } else {
+                    d.listed_logits_to_host(m.gpu())
+                })
+            };
+        let moved = moved_logits(m, ids, rows, OWN_MOVE_AT)?;
+        let moves = !bits_equal(&listed(&moved), &listed(&last));
+        let mut ok = refused(
+            "the list's logits after a full-head step",
+            mtp(m, false)?,
+            "a row-list walk's logits",
+        );
+        let mut out = [u32::MAX; MTP35_WIDTH];
+        let n = mtp_chain(
+            m,
+            host_feed(ids, rows, hidden, (p, walk), u32::try_from(p)?),
+            MTP35_WIDTH - 1,
+            DraftHead::Rows,
+            WalkMode::Eager,
+            &mut out,
+            None,
+        )?;
+        let bits = bits_equal(&mtp(m, false)??, &listed(&last));
+        ok &= refused(
+            "the whole vocabulary's logits after a list's chain",
+            mtp(m, true)?,
+            "the whole vocabulary's logits",
+        );
+        let same = n == MTP35_WIDTH && out[..] == want[..];
+        ok &= moves && bits && same;
+        println!(
+            "(l) a chain of {MTP35_WIDTH} ids over a list of {} rows, after a step at position \
+             {OWN_MOVE_AT} moved the logits {}: {out:?} (the full head's best listed ids: \
+             {want:?}), the last row's listed logits bit for bit {} {}",
+            list.len(),
+            verdict(moves),
+            verdict(bits),
+            verdict(moves && bits && same)
+        );
+        Ok(ok)
+    }
+
     /// One drafted or plain pass's rows, kept and proposed.
     #[derive(Default)]
     struct Kept {
@@ -1257,7 +1357,9 @@ mod gate {
     fn clauses(p: &Pin) -> Result<bool, GateError> {
         let mut ok = refusals_at_open(p)?;
         let ids = prose_ids(p.prose, PROMPT)?;
-        let mut m = open_at(opts(false, p.mma), pinned(p)?)?;
+        let file = pinned(p)?;
+        let list = list_of(&file)?;
+        let mut m = open_at(opts(false, p.mma), file, list)?;
         println!(
             "load {}: resident_bytes={} ctx={CTX} ubatch={UBATCH} prompt={PROMPT} hidden={}",
             p.arch,

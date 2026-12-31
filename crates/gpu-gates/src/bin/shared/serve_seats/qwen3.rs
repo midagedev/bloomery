@@ -178,6 +178,8 @@
 //! `BLOOMERY_DRAFT` unset on a qwen35moe or qwen35 file is the in-file
 //! next-token layer when `draft38_unset` says the MTP draft and the file
 //! carries the layer, else the plain path with the reason on `load draft=off`.
+//! Its head is `BLOOMERY_MTP_HEAD_ROWS`'s (`head_list::head_rows_of`): unset, the shipped row list
+//! on a file of its tokenizer; set on a server that drafts with no such layer, refused by name.
 //! `off` is the plain path. `mtp` is that layer, refused by name where the
 //! load cannot draft, and served undrafted with the reason named where the
 //! file has no layer. A qwen3moe file keeps the plain path: `mtp` is refused
@@ -262,6 +264,7 @@ use gguf::Split;
 use gguf::quant::GgmlType;
 use model::arch::models::{Mixer, RopeMode};
 use model::arch::qwen3moe::place as q3;
+use model::arch::qwen35moe::head_list::head_rows_of;
 use model::arch::qwen35moe::hparams::Hparams;
 use model::arch::qwen35moe::mtp::{InFile, in_file};
 use model::arch::qwen35moe::place as q35;
@@ -1767,13 +1770,21 @@ impl Q35Mtp {
         let t = Instant::now();
         let file = Split::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let arch = file.architecture().unwrap_or("<missing>").to_owned();
+        let InFile::Draft(described) = in_file(&file)? else {
+            return Err(format!(
+                "BLOOMERY_DRAFT=mtp: {} carries no next-token layer to draft with",
+                path.display()
+            )
+            .into());
+        };
+        let pick = head_rows_of(levers.mtp_head_rows(), &file, described.vocab)?;
         let opened = t.elapsed();
         let o = load.open35(q3place::serve_open35(&file, ctx, cache.kv, false)?);
         let mut m = match load {
             Q3Load::Whole(on) => {
                 vision_seat::print_seat(None);
                 let gpu = q3place::open_unplanned_card(on.card)?;
-                Qwen35moeModel::open_mtp(gpu, file, o)?
+                Qwen35moeModel::open_mtp(gpu, file, o, pick.rows.clone())?
             }
             Q3Load::Placed {
                 q,
@@ -1787,7 +1798,7 @@ impl Q35Mtp {
                 }
                 vision_seat::print_seat(None);
                 let gpu = Gpu::open_card_after_hook(card.name, card.device)?;
-                Qwen35moeModel::open_mtp(gpu, file, o)?
+                Qwen35moeModel::open_mtp(gpu, file, o, pick.rows.clone())?
             }
             Q3Load::Placed { whole: None, .. } => {
                 return Err(format!("BLOOMERY_DRAFT=mtp: {}", placed_no_verify()).into());
@@ -1840,8 +1851,14 @@ impl Q35Mtp {
             .u("layer", layer)
             .u("resident", resident)
             .u("scratch", scratch)
-            .w("head", "full")
+            .w("head", pick.head_word())
             .f("load_s", total.as_secs_f64())
+            .eprint();
+        Record::new(&record::MTP_HEAD38)
+            .w("head", pick.head_word())
+            .u("rows", pick.rows_of(described.vocab))
+            .w("from", pick.why.from_word())
+            .w("why", &pick.why)
             .eprint();
         record::eprint_load_phases(s.model(), total, opened);
         Ok(Q35Mtp {
@@ -2876,6 +2893,7 @@ fn acts_on(args: &[String]) -> Vec<&'static str> {
     let mut acts_on = vec![
         bloomery_levers::DRAFT,
         bloomery_levers::MTP_WIDTH,
+        bloomery_levers::MTP_HEAD_ROWS,
         bloomery_levers::QWEN35_TILE,
         bloomery_levers::QWEN3_KV,
         bloomery_levers::STEP_STATS,
@@ -3245,6 +3263,13 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     .to_owned();
     let schema_jump = levers.schema_jump();
     let prompt_yield = levers.prompt_yield();
+    if levers.mtp_head_rows().is_some() && !matches!(choice, Some(Choice::InFile)) {
+        return Err(format!(
+            "{} picks the head of the file's next-token draft; the server drafts with none",
+            bloomery_levers::MTP_HEAD_ROWS
+        )
+        .into());
+    }
     let engine = match (arch, choice) {
         (Family::Qwen3moe, _) => SeatEngine::spawn(
             move || {

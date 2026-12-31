@@ -209,11 +209,15 @@ fn header(tag: &str, head: &str, types: &[Types; 7]) -> Split {
     header_tables::header_of(tag, &keys(), &table.join("\n"))
 }
 
-/// Both files' own MTP layer reads and plans over the Q5_K `output` they carry: the head the dense
-/// matmul of its type, whole (an unset row list is the full head, and its line says why), the layer's
-/// Q4_K matrices requantized to Q8_0, and the arena's count the activation, the matmul's ids and its
-/// column-major logits. Mutant: `output_form` without its last arm (`mtp_in_file` refuses the
-/// layer: "tensor output.weight: is q5_K").
+// PIN(2026-12-31): a row list over a Q5_K output is read, not refused, and an unset pick is the
+// tokenizer's rule. derivation: `bloomery_gpu::head_rows` holds a row-list launch for Q5_K, which
+// `kernels::head_rows` names; the refusal stays on a type it does not name (Q3_K here).
+/// Both files' own MTP layer reads and plans over the Q5_K `output` they carry: the head of its type,
+/// whole or by a row list (an unset one is the tokenizer's pick, and this header's tokenizer is not the
+/// shipped list's), the layer's Q4_K matrices requantized to Q8_0, and the arena's count the
+/// activation, the matmul's ids and its column-major logits. Mutants: `output_form` without its last
+/// arm (`mtp_in_file` refuses the layer: "tensor output.weight: is q5_K"); `kernels::head_rows`
+/// without Q5_K (the pick's why is `WholeOutput(Q5_K)`, not `OtherTokenizer`).
 #[test]
 fn the_published_q5_k_output_drafts_with_the_files_own_layer() {
     for (what, types) in &FILES {
@@ -227,18 +231,38 @@ fn the_published_q5_k_output_drafts_with_the_files_own_layer() {
 
         let pick = head_rows_of(None, &split, inputs.spec.vocab).expect("the head's pick");
         assert_eq!(pick.rows, HeadSet::Full, "{what}");
-        assert_eq!(pick.why, HeadWhy::WholeOutput(GgmlType::Q5_K), "{what}");
+        assert!(
+            matches!(pick.why, HeadWhy::OtherTokenizer(_)),
+            "{what}: {}",
+            pick.why
+        );
 
-        // A list over it is refused at the plan, by the matrix's name and type.
-        let list = HeadSet::List {
+        // A list over it plans, its head the same matrix.
+        let list = |split: &Split| HeadSet::List {
             ids: vec![0u32].into(),
-            digest: vocab_sha256(&split).expect("the tokenizer's digest"),
+            digest: vocab_sha256(split).expect("the tokenizer's digest"),
         };
-        let refused = MtpInputs::read(&split, &split, &inputs, list)
-            .expect_err("a row list over a Q5_K output")
+        let listed = MtpInputs::read(&split, &split, &inputs, list(&split))
+            .unwrap_or_else(|e| panic!("{what}: a row list over a Q5_K output: {e}"));
+        assert_eq!(
+            listed.borrowed_head,
+            BorrowedHead::Site(GgmlType::Q5_K),
+            "{what}"
+        );
+
+        // Over an output no row-list launch reads, a list is refused at the plan by the matrix's name
+        // and type, and an unset pick is the full head for that type.
+        let q3 = header(&format!("q4-gsq-q3-{what}"), "Q3_K", types);
+        let q3_in = PlanInputs::describe_in(&q3, (256 << 30, HostRead::Given))
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let q3_pick = head_rows_of(None, &q3, q3_in.spec.vocab).expect("the head's pick");
+        assert_eq!(q3_pick.rows, HeadSet::Full, "{what}");
+        assert_eq!(q3_pick.why, HeadWhy::WholeOutput(GgmlType::Q3_K), "{what}");
+        let refused = MtpInputs::read(&q3, &q3, &q3_in, list(&q3))
+            .expect_err("a row list over a Q3_K output")
             .to_string();
         assert!(
-            refused.contains("output.weight: is q5_K, which no row-list launch"),
+            refused.contains("output.weight: is q3_K, which no row-list launch"),
             "{what}: {refused}"
         );
 

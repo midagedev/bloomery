@@ -548,10 +548,14 @@ pub enum BorrowedHead {
 
 impl BorrowedHead {
     /// Whether a launch of the draft's head reads the rows a list names
-    /// (`HeadSet::List`) out of a matrix of this form; one that does not reads it whole.
+    /// (`HeadSet::List`) out of a matrix of this form ([`kernels::head_rows`]);
+    /// one that does not reads it whole.
     #[must_use]
     pub fn reads_rows(self) -> bool {
-        !matches!(self, BorrowedHead::Site(_))
+        match self {
+            BorrowedHead::Q8_0 | BorrowedHead::Q6K | BorrowedHead::Bf16 => true,
+            BorrowedHead::Site(ty) => kernels::head_rows(ty),
+        }
     }
 }
 
@@ -1888,13 +1892,16 @@ mod tests {
     }
 
     /// Every other type the head table names is admitted through the dense matmul of its type, whatever
-    /// the list of launches the draft has of its own; the form answers no row list.
+    /// the list of launches the draft has of its own; the form answers a row list where a row-list
+    /// launch reads its type ([`kernels::head_rows`]).
     #[test]
     fn a_target_head_of_any_type_the_table_names_is_admitted() {
-        for (tag, ty, form) in [
-            ("mtp-thead-q5k", Ty::Q5K, GgmlType::Q5_K),
-            ("mtp-thead-q4k", Ty::Q4K, GgmlType::Q4_K),
-            ("mtp-thead-nvfp4", Ty::Nvfp4, GgmlType::NVFP4),
+        // PIN(2026-12-31): Q5_K and Q4_K answer a row list. derivation: `bloomery_gpu::head_rows`
+        // holds a launch for each; NVFP4 has none and keeps the old answer.
+        for (tag, ty, form, rows) in [
+            ("mtp-thead-q5k", Ty::Q5K, GgmlType::Q5_K, true),
+            ("mtp-thead-q4k", Ty::Q4K, GgmlType::Q4_K, true),
+            ("mtp-thead-nvfp4", Ty::Nvfp4, GgmlType::NVFP4, false),
         ] {
             let mut c = Case::wide();
             for t in &mut c.target {
@@ -1904,7 +1911,7 @@ mod tests {
             }
             c.read(tag).unwrap_or_else(|e| panic!("{tag}: {e}"));
             assert_eq!(output_form(form), Some(BorrowedHead::Site(form)), "{tag}");
-            assert!(!BorrowedHead::Site(form).reads_rows(), "{tag}");
+            assert_eq!(BorrowedHead::Site(form).reads_rows(), rows, "{tag}");
         }
         for row in gguf::qtype::QROWS {
             assert_eq!(

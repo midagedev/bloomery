@@ -1083,11 +1083,12 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         kind: Kind::PathOr(&["full"]),
         default: Unset::Means(
             "the list the model crate ships (Qwen3.8's Korean, Chinese and Japanese list, 76,000 \
-             rows) when the target's tokenizer is the one its first line names and its `output` is \
-             Q8_0, Q6_K or BF16; the full head on any other target, the load's `mtp head` record \
-             saying why",
+             rows) when the target's tokenizer is the one its first line names and a row-list \
+             launch reads its `output`'s type (Q8_0, BF16, MXFP8, Q6_K, Q5_K, Q4_K, IQ4_XS); the \
+             full head on any other target, the load's `mtp head` record saying why",
         ),
-        doc: "Qwen3.8's MTP draft: the head its walks score with. Unset is the shipped row list \
+        doc: "Qwen3.8's MTP draft, a qwen4exp file's or the next-token layer in a qwen35moe or \
+              qwen35 file: the head its walks score with. Unset is the shipped row list \
               (`crates/model/data/`, built in, its bytes pinned beside it: a list whose bytes \
               are not the pinned ones is refused by name); `full` is every token of the \
               vocabulary; any other value is the path of a row list (`tools/ref/draft-vocab.py`; \
@@ -1096,7 +1097,7 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               names the list's vocabulary and the target tokenizer's digest. A given list of \
               another tokenizer, unsorted, with an id repeated or past the vocabulary, or of no \
               row is refused by name, and so is any given list over an `output` of a type no \
-              row-list launch reads (Q5_K); the shipped list on such a target or one of another \
+              row-list launch reads (Q3_K, IQ3_S, NVFP4); the shipped list on such a target or one of another \
               tokenizer is the full head, said in the `mtp head` record. The load's plan is the full head's, \
               byte for byte (the map is one word a vocabulary id either way), so the target is \
               the full head's target, and a drafted run's ids are its plain run's under any \

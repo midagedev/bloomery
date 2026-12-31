@@ -654,12 +654,12 @@ pub static LANE: Kind = Kind {
     ],
 };
 
-/// A drafted qwen4exp load's MTP head
+/// A drafted qwen4exp, qwen35moe or qwen35 load's MTP head
 /// (`model::arch::qwen35moe::head_list::head_rows_of`).
 pub static MTP_HEAD38: Kind = Kind {
     name: "mtp_head38",
     head: "mtp head",
-    doc: "A drafted qwen4exp load's MTP head, after its load draft=mtp line: list or full, the \
+    doc: "A drafted Qwen3.8 load's MTP head, after its load draft=mtp line: list or full, the \
           rows it scores, what picked it (shipped: BLOOMERY_MTP_HEAD_ROWS unset and the target's \
           tokenizer the shipped list's; other-tokenizer: unset on a target of another tokenizer, \
           the full head; whole-output: unset on a target whose output no row-list launch reads, the \
@@ -3887,6 +3887,7 @@ pub static BLOOMERY_SERVE_QWEN3: &[&Kind] = kinds![
         &LOAD_QWEN3,
         &LOAD_PHASES,
         &LOAD_DRAFT_Q3,
+        &MTP_HEAD38,
         &LOAD_DRAFT_OFF_Q3,
         &DRAFT_YIELD
     ],
