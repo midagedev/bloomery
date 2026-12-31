@@ -2600,7 +2600,9 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
     their `$ref`s are written out, are held to the first ones; the schemas after them are any value.
   - Tools too large for one program are held to their names and the markup. Their arguments are any JSON object, or any
     value of each argument's type where the markup writes the arguments apart.
-  - A tool listed twice, or one whose name the markup cannot hold, leaves the request's calls to the model.
+  - A tool listed twice, or one whose name the markup cannot hold, leaves the request's calls to the model. So does a
+    parameter whose name is empty or holds `<`, `>`, `"` or a control character, where the format writes each argument
+    between tags. A format that writes the arguments as JSON holds such a call.
 
   Each such request prints one stderr line that names the first tool and path and the reason: `request <id> <route>: its
   tool calls are held to a wider schema than its tools', first at tools[0].Shell.parameters.properties.command: …`. The

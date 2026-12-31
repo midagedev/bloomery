@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 
+use super::super::limits::PLACES_MAX;
 use super::orders::read_under;
 use super::widened::{WATCHED, asked, read_back, spaced, tools_of};
 use super::*;
@@ -111,6 +112,53 @@ fn a_call_writes_each_name_once_and_all_it_requires() {
                     let read = read_back(format, &tools, &text).unwrap_or_else(|e| panic!("{e}"));
                     let n = read.as_object().expect("arguments").len();
                     assert_eq!(n, members.len(), "{format:?}: {text}: {read}");
+                }
+            }
+        }
+    });
+}
+
+/// A name that a format's tags cannot hold leaves the request's calls unheld, with the name in
+/// the note, for the scan reads what the model writes there; a format that writes the arguments
+/// as JSON holds the call and takes it. Mutants: such a name passed over, which shuts the closed
+/// object's call out and gives the open one's integer any text; one dropped where the tool has
+/// more arguments than a walk may choose among.
+#[test]
+fn a_name_the_markup_cannot_hold_leaves_the_calls_unheld() {
+    let tok = bytes_tok();
+    each(WATCHED, |format| {
+        let json = matches!(
+            format,
+            ToolFormat::Hermes | ToolFormat::Mistral | ToolFormat::Inkling | ToolFormat::ErgoCall
+        );
+        for name in ["a>b", "a<b", "a\"b", ""] {
+            for (others, many) in [(false, 0), (true, 0), (false, PLACES_MAX)] {
+                let mut props: Map<String, Value> = (0..many)
+                    .map(|i| (format!("p{i}"), json!({"type": "integer"})))
+                    .collect();
+                props.insert(name.to_owned(), json!({"type": "integer"}));
+                let tools = tools_of(&json!({"type": "object", "properties": props,
+                    "required": [name], "additionalProperties": others}));
+                let (c, unheld) = held(&tok, format, &tools);
+                let case = format!("{format:?} {name:?} {others} {many}");
+                assert_eq!(c.is_some(), json, "{case}: {unheld:?}");
+                match c {
+                    Some(c) => {
+                        // A JSON string of a call spells `<` as its escape.
+                        let text = written_call(format, "f", &[(name, "5", false)])
+                            .replace("a<b", "a\\u003cb");
+                        assert!(takes(&tok, &c, &text), "{case}: {text}");
+                        let args = read_back(format, &tools, &text).expect("read");
+                        assert_eq!(args, json!({ name: 5 }), "{case}");
+                    }
+                    None => {
+                        let why = unheld.expect("a note");
+                        assert!(
+                            why.contains("not held to its tools' names or schemas")
+                                && why.contains(&format!("{name:?} cannot stand")),
+                            "{case}: {why}"
+                        );
+                    }
                 }
             }
         }
