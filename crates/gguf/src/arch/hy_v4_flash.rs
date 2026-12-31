@@ -18,7 +18,8 @@
 //!
 //! The routed stacks may carry every type both legs of the body run (the card's gate, up and down
 //! arms with a prompt GEMM, and the host's fused rows; `model::arch::hy4` pins the lists to that
-//! rule). A Q3_K down is one of them; no card arm reads a Q3_K gate or up, so a file that holds one is refused.
+//! rule). A Q2_K and a Q3_K down are among them; no card arm reads a Q3_K gate or up, so a file that holds one is
+//! refused.
 //!
 //! A type outside a stem's list is a file this table was not written for, and the reader refuses it by
 //! name; a type a later quantization of this family writes is added here with the kernel that reads it.
@@ -81,6 +82,7 @@ const GATE_UP: &[GgmlType] = &[
 /// on 22), and BF16 in the next-token block.
 const DOWN: &[GgmlType] = &[
     GgmlType::Q6_K,
+    GgmlType::Q2_K,
     GgmlType::Q3_K,
     GgmlType::Q4_K,
     GgmlType::Q5_K,

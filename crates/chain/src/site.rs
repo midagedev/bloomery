@@ -47,6 +47,18 @@ pub enum SiteTy {
     MlxA8h,
     /// IQ4_XS in its original blocks, over q8_1 columns, narrow and wide.
     Iq4Xs,
+    /// IQ1_S, read as [`SiteTy::Iq4Xs`] is; so are the five i-quants below and Q2_K.
+    Iq1S,
+    Iq1M,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq2S,
+    Iq3Xxs,
+    Iq3S,
+    Q2K,
+    /// Q2_0 in its original blocks; its gemv reads the q8_1 columns, its wide GEMM the q8 blocks of
+    /// 32.
+    Q2_0,
 }
 
 impl SiteTy {
@@ -67,6 +79,15 @@ impl SiteTy {
         SiteTy::Bf16,
         SiteTy::Iq4Xs,
         SiteTy::Mxfp6,
+        SiteTy::Iq1S,
+        SiteTy::Iq1M,
+        SiteTy::Iq2Xxs,
+        SiteTy::Iq2Xs,
+        SiteTy::Iq2S,
+        SiteTy::Iq3Xxs,
+        SiteTy::Iq3S,
+        SiteTy::Q2K,
+        SiteTy::Q2_0,
     ];
 
     /// The family of a file tensor of type `ty`, the one that launches the
@@ -112,6 +133,15 @@ impl SiteTy {
             SiteTy::Fp8B128 => Some(SiteEntry::Fp8B128),
             SiteTy::Bf16 => Some(SiteEntry::Bf16),
             SiteTy::Iq4Xs => Some(SiteEntry::Iq4xs),
+            SiteTy::Iq1S => Some(SiteEntry::Iq1s),
+            SiteTy::Iq1M => Some(SiteEntry::Iq1m),
+            SiteTy::Iq2Xxs => Some(SiteEntry::Iq2xxs),
+            SiteTy::Iq2Xs => Some(SiteEntry::Iq2xs),
+            SiteTy::Iq2S => Some(SiteEntry::Iq2s),
+            SiteTy::Iq3Xxs => Some(SiteEntry::Iq3xxs),
+            SiteTy::Iq3S => Some(SiteEntry::Iq3s),
+            SiteTy::Q2K => Some(SiteEntry::Q2k),
+            SiteTy::Q2_0 => Some(SiteEntry::Q2_0),
             SiteTy::MlxA4 | SiteTy::MlxA8 | SiteTy::MlxA4h | SiteTy::MlxA8h => None,
         }
     }
@@ -135,6 +165,16 @@ impl SiteTy {
             kernels::gemm(self.ggml()),
             Some(GemmEntry::Q3k | GemmEntry::Q4k | GemmEntry::Q5k | GemmEntry::Q6k)
         )
+    }
+
+    /// Whether the site's gemv is a raw-block `_sel` over the matrix as one expert
+    /// (`SiteEntry::one_expert_sel`): the i-quants, Q2_K and Q2_0.
+    #[must_use]
+    pub const fn one_expert_sel(self) -> bool {
+        match self.entry() {
+            Some(entry) => entry.one_expert_sel(),
+            None => false,
+        }
     }
 
     /// The activation form the site's launch reads (`SiteEntry::reads`, the

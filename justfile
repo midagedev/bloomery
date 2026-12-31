@@ -1629,6 +1629,8 @@ dump-ref-fixture FAMILY *VARIANT:
 # (tools/ref/fixture-requant.sh has the steps and the refusals; `fixture variant-check` holds the written file to its source;
 # an existing output is refused). The variant is then run with BLOOMERY_FIXTURE_VARIANT=TAG under BLOOMERY_TIER=fixture, and its
 # oracle sets are dumped by the recipes below under the same two variables (their sets carry the tag: fx_TAG_...).
+# BLOOMERY_BOX_ENV='REQUANT_SRC=<file.gguf> …' requantizes that file in the fixture's place, for a family whose fixture is a folder
+# (muse-glimmer glimgsq); its gate names the variant's file itself.
 fixture-requant FAMILY TAG:
     env -u BLOOMERY_FIXTURE_VARIANT BLOOMERY_MODEL={{FAMILY}} BLOOMERY_TIER=fixture ./tools/box.sh 'bash tools/ref/fixture-requant.sh {{FAMILY}} {{TAG}}'
 
@@ -5146,7 +5148,9 @@ gate-gpu-ergo-prefill:
 # frozen f32 oracle's W4A16 sets (refset::arch::glimmer::nvfp4, FX): the steps and the prompt pass against the oracle's taps and
 # logits, the join recomputed from the body's taps, the pass against the steps, the window ring's wrap, the rollback's reach, the
 # refusals; and on the cut of Meta's Q4_K file (tools/ref/glimmer-q4k-cut.py, /models/fixtures/glimmer-q4k/) the taps of its
-# four layers against mainline llama.cpp's frozen node dumps (refset family lcpp-glimmer). Fixture tier only. One card (any idle one).
+# four layers against mainline llama.cpp's frozen node dumps (refset family lcpp-glimmer); and on that cut's variant of a type a site
+# (glimgsq, tools/fixture-variants.tsv: the row has the command that writes it) the same walks against `dequant_row`'s products and
+# the host's layers. Fixture tier only. One card (any idle one).
 # The crate's own lib tests (host only: the pass's reserve arithmetic, the store's marks) run before the build.
 gate-gpu-glimmer-body:
     BLOOMERY_MODEL=muse-glimmer ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-glimmer-body && bash tools/gate.sh --oxide --release -p bloomery-gpu-glimmer --lib && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glimmer --release --bin gate_glimmer_body && env -u BLOOMERY_CARD_BUDGET -u BLOOMERY_FIXTURE_MODEL BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glimmer_body'

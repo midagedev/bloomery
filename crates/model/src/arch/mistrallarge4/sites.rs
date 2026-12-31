@@ -432,13 +432,13 @@ mod tests {
 
     /// A routed stack of a type the table gives no gate·up or down entry is refused by name, and
     /// a type it names runs. Mutant: `Reader::GateUp` answers with the dense table.
-    // PIN(2026-12-24): the refused down is Q2_K; Q3_K, refused before, has the entry `q3k_down_sel`.
+    // PIN(2026-12-31): the refused down is F32; Q2_K, refused before, has the entry `q2_k_gemv_sel`.
     #[test]
     fn a_stack_without_its_entry_is_refused_by_name() {
         for (name, ty) in [
             ("blk.4.ffn_gate_exps.weight", GgmlType::Q3_K),
             ("blk.4.ffn_up_exps.weight", GgmlType::F32),
-            ("blk.4.ffn_down_exps.weight", GgmlType::Q2_K),
+            ("blk.4.ffn_down_exps.weight", GgmlType::F32),
         ] {
             match launch(name, ty) {
                 Err(e) if e.contains(name) && e.contains(&ty.to_string()) => {}

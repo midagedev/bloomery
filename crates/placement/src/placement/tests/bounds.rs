@@ -540,14 +540,14 @@ fn a_leg_cards_a_layer_by_its_parts() {
 #[test]
 fn a_mixed_gate_and_up_is_carded_where_the_leg_has_the_pair() {
     use crate::accepts::{Program, leg_runs, routed_rule};
-    use GgmlType::{IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, Q2_K};
+    use GgmlType::{IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, Q5_0};
     let layers = [
         [IQ2_XXS, IQ1_M, IQ1_M],
         [IQ2_S, IQ2_XS, IQ2_XS],
         [IQ1_M, IQ1_S, IQ1_S],
         [IQ1_M, IQ2_XXS, IQ1_M],
         [IQ3_S, IQ2_S, IQ2_S],
-        [IQ2_S, IQ2_XS, Q2_K],
+        [IQ2_S, IQ2_XS, Q5_0],
     ];
     let machine = Machine {
         cards: vec![bytes_card("stage", 1 << 30, 0..layers.len())],
@@ -622,22 +622,22 @@ fn a_union_recounts_uploads_selected_forms_and_capacity() {
         ..flat.clone()
     };
     let rule = crate::accepts::routed_rule(crate::accepts::Program::FlintBody);
-    let (index, iq3) = model
+    let (index, down) = model
         .tensors
         .iter()
         .enumerate()
-        .find(|(_, t)| t.role == Role::RoutedExperts && t.ty == GgmlType::IQ3_S)
+        .find(|(_, t)| t.role == Role::RoutedExperts && t.ty == GgmlType::Q8_0)
         .unwrap();
-    assert!(matches!(
-        routed_row(
-            index,
-            iq3,
-            0,
-            ExpertList::new(vec![0], model.experts).unwrap(),
-            &model
-        ),
-        Err(PlacementError::NoCardFormat { .. })
-    ));
+    let own = routed_row(
+        index,
+        down,
+        0,
+        ExpertList::new(vec![0], model.experts).unwrap(),
+        &model,
+    )
+    .unwrap();
+    assert_eq!(own.segments[0].format, Format::Card(CardFormat::Q8_0Planes));
+    assert_eq!(rule.format(down).unwrap(), Some(CardFormat::KQuant));
     let mut rows = plan_routed(&model, &flat, 1, &NoKv, &PlanLevers::default(), rule)
         .unwrap()
         .rows;

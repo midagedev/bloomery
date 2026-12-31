@@ -1581,7 +1581,7 @@ impl Q38Kernels {
     /// [`Q38Kernels::enqueue_embed_rows`] for the resident table `name` of
     /// `w`, by its form: Q8_0 planes, NVFP4 planes and BF16 words run this module's
     /// lookups, a K-quant word plane of the table's rows
-    /// ([`kernels::embed`]: Q3_K, Q4_K, Q5_K, Q6_K and IQ4_XS)
+    /// ([`kernels::embed`]: Q3_K, Q4_K, Q5_K, Q6_K, IQ1_M, IQ2_S, IQ3_S and IQ4_XS)
     /// [`ElemKernels::enqueue_embed_rows_kquant`](crate::elem::ElemKernels::enqueue_embed_rows_kquant)
     /// and Q5_0 packed rows
     /// [`ElemKernels::enqueue_embed_rows_q5_0`](crate::elem::ElemKernels::enqueue_embed_rows_q5_0),

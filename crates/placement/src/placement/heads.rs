@@ -29,9 +29,10 @@ pub enum HeadReads {
     F32,
     /// The q8_1 rows of 128 values a K-quant gemv reads.
     Q8x128,
-    /// The q8_1 rows of the `_sel` Q5_K gemv, its one expert's id a row, and past one row the
-    /// token-major logits it writes before the copy into the argmax's layout.
-    Q5kSel,
+    /// The q8_1 rows of a `_sel` gemv over the matrix as one expert (Q5_K, IQ3_S, IQ4_XS), that
+    /// expert's id a row, and past one row the token-major logits it writes before the copy into the
+    /// argmax's layout.
+    OneExpertSel,
     /// NVFP4 over the q8_1 rows of 128 values; past one row its token-major logits.
     Nvfp4Q8x128,
     /// NVFP4 over the 32-value rows (a width of no whole super-block); past one row its
@@ -48,9 +49,9 @@ impl HeadReads {
             return Some(HeadReads::F32);
         }
         Some(match kernels::head(ty)? {
-            HeadEntry::Q6k | HeadEntry::Q4k => HeadReads::Q8x128,
+            HeadEntry::Q6k | HeadEntry::Q4k | HeadEntry::Q3k => HeadReads::Q8x128,
             HeadEntry::Q8_0 | HeadEntry::Bf16 => HeadReads::F32,
-            HeadEntry::Q5k => HeadReads::Q5kSel,
+            HeadEntry::Q5k | HeadEntry::Iq3s | HeadEntry::Iq4xs => HeadReads::OneExpertSel,
             HeadEntry::Nvfp4 => match kernels::dense(ty)?.reads_at(k) {
                 SiteAct::Q8x128 => HeadReads::Nvfp4Q8x128,
                 _ => HeadReads::Nvfp4Blocks32,
@@ -143,7 +144,7 @@ pub enum HeadLayout {
 
 /// The buffers of one head of `m` rows (1 to [`MAX_HEAD_ROWS`]) of `form`, in the order the
 /// card's head allocates them, under `name`: the one-expert ids and past one row the token-major
-/// logits (`_sel` Q5_K); the `_sel` family's ids, the 32-value rows of a width of no whole
+/// logits (the one-expert `_sel` types); the `_sel` family's ids, the 32-value rows of a width of no whole
 /// super-block and past one row the token-major logits (NVFP4); then the input rows, the normed
 /// rows under an RMS norm, the q8_1 rows of a form that reads them, the logits, the argmax's
 /// readback words (the `m` tokens and the fault pair), and its keys (one a row and the ticket its
@@ -165,7 +166,7 @@ pub fn head_part(name: &'static str, form: HeadForm, m: usize) -> Part {
     let logits = m * vocab;
     let mut p = Part::new(name);
     match form.reads {
-        HeadReads::Q5kSel => {
+        HeadReads::OneExpertSel => {
             p = p.word(m);
             if m > 1 {
                 p = p.word(logits);
@@ -197,7 +198,7 @@ pub fn head_part(name: &'static str, form: HeadForm, m: usize) -> Part {
     }
     if matches!(
         form.reads,
-        HeadReads::Q8x128 | HeadReads::Q5kSel | HeadReads::Nvfp4Q8x128
+        HeadReads::Q8x128 | HeadReads::OneExpertSel | HeadReads::Nvfp4Q8x128
     ) {
         assert!(k.is_multiple_of(256), "q8_1 rows of {k} values");
         let sb = k / 256;
@@ -338,7 +339,7 @@ mod tests {
         let cases = [
             (HeadReads::F32, rows),
             (HeadReads::Q8x128, rows + q8),
-            (HeadReads::Q5kSel, rows + q8 + 2 * 4 + 2 * 1_000 * 4),
+            (HeadReads::OneExpertSel, rows + q8 + 2 * 4 + 2 * 1_000 * 4),
             (HeadReads::Nvfp4Q8x128, rows + 32 + q8 + 2 * 1_000 * 4),
             (HeadReads::Nvfp4Blocks32, rows + 32 + 10_240 + 2 * 1_000 * 4),
         ];
@@ -365,7 +366,7 @@ mod tests {
         );
         assert_eq!(
             HeadReads::of_type(GgmlType::Q5_K, 4_096),
-            Some(HeadReads::Q5kSel)
+            Some(HeadReads::OneExpertSel)
         );
         assert_eq!(HeadReads::of_type(GgmlType::IQ4_NL, 4_096), None);
     }

@@ -273,6 +273,7 @@ pub const fn qwen35_down(ty: GgmlType) -> Option<DownEntry> {
         | DownEntry::Iq1m
         | DownEntry::Iq3xxs
         | DownEntry::Iq3s
+        | DownEntry::Q2k
         | DownEntry::Iq4nl
         | DownEntry::Q2_0
         | DownEntry::Iq4xs
@@ -353,8 +354,9 @@ pub fn qwen35_leg([gate, up, down]: [GgmlType; 3]) -> Option<LegSplit> {
 /// per-arm form choice, so it is `None`. A BF16 site
 /// reads the words only a load under `ModelTensors::bf16_words` keeps, which
 /// the qwen3moe files do not set, and is `None`. Its legacy shared-expert
-/// dispatch does not feed IQ4_XS sites either, and no file of the family
-/// holds MXFP6. The body's load and the
+/// dispatch does not feed the one-expert `_sel` sites
+/// ([`SiteEntry::one_expert_sel`]: the i-quants, Q2_K, Q2_0) either, and no
+/// file of the family holds MXFP6. The body's load and the
 /// coverage census both read this, so a site the arena cannot feed is
 /// refused at load and listed together.
 #[must_use]
@@ -362,7 +364,10 @@ pub const fn qwen3moe_dense(ty: GgmlType) -> Option<SiteEntry> {
     let Some(entry) = kernels::dense(ty) else {
         return None;
     };
-    if let SiteEntry::Nvfp4 | SiteEntry::Bf16 | SiteEntry::Iq4xs | SiteEntry::Mxfp6 = entry {
+    if let SiteEntry::Nvfp4 | SiteEntry::Bf16 | SiteEntry::Mxfp6 = entry {
+        return None;
+    }
+    if entry.one_expert_sel() {
         return None;
     }
     match entry.reads() {
@@ -383,8 +388,8 @@ pub const fn dense_by_name(ty: GgmlType) -> Option<SiteEntry> {
 
 /// The dense sites launched by name over up to eight columns on every family
 /// the table's dense row names but Q5_0 (`site::ByName`): the f32-row entries
-/// beside those that read q8_1 blocks of 128 (the K-quants, IQ4_XS, NVFP4), whose
-/// activation the unit quantizes itself. Q5_0 reads 32-value blocks no
+/// beside those that read q8_1 blocks of 128 (the K-quants, the i-quants, Q2_0,
+/// NVFP4), whose activation the unit quantizes itself. Q5_0 reads 32-value blocks no
 /// by-name unit holds.
 #[must_use]
 pub const fn dense_projected(ty: GgmlType) -> Option<SiteEntry> {
@@ -1139,13 +1144,14 @@ mod tests {
             T::IQ2_XS,
             T::IQ3_XXS,
             T::IQ4_XS,
+            T::Q2_K,
             T::Q3_K,
             T::Q4_K,
             T::Q6_K,
         ] {
             assert!(fused_down_leg(ty), "{ty:?} down");
         }
-        for ty in [T::MXFP4, T::Q5_0, T::Q2_K, T::F16, T::F32] {
+        for ty in [T::MXFP4, T::Q5_0, T::F16, T::F32] {
             assert!(
                 !fused_down_leg(ty),
                 "{ty:?} down has no prompt GEMM, reads a packed layout or is no leg down"
@@ -1387,10 +1393,13 @@ mod tests {
     #[test]
     fn ds41_bulk_runs_every_mix_the_grouped_gemm_reads() {
         use GgmlType::{
-            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS, Q3_K, Q4_K, Q5_K, Q6_K,
+            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS, Q2_K, Q3_K, Q4_K, Q5_K,
+            Q6_K,
         };
+        // PIN(2026-12-31): Q2_K joined with its grouped GEMM (`gemm_q2k`).
         let reads = [
-            Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS,
+            Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
+            IQ4_XS,
         ];
         for gate in types() {
             for up in types() {
@@ -1420,8 +1429,8 @@ mod tests {
     #[test]
     fn qwen35_leg_is_the_dispatch_for_its_types_and_the_common_leg_for_the_rest() {
         use GgmlType::{
-            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q2_0, Q3_K, Q4_K,
-            Q5_1, Q5_K, Q6_K, Q8_0,
+            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q2_0, Q2_K, Q3_K,
+            Q4_K, Q5_1, Q5_K, Q6_K, Q8_0,
         };
         // PIN(2026-10-25): IQ2_XS, IQ2_S, IQ1_S and IQ1_M joined both arms with their prompt
         // GEMMs (IQ2_XS had a gate·up and a down and no GEMM).
@@ -1433,9 +1442,11 @@ mod tests {
         // PIN(2026-12-24): Q3_K joined the down arm (`q3k_down_sel` and the `gemm_q3k` prompt
         // GEMM, both over the 128-value form); the dispatch launches no `_sel` of it, so its
         // layers are the common leg's.
+        // PIN(2026-12-31): Q2_K joined the down arm (`q2_k_gemv_sel` and `gemm_q2k`), the common
+        // leg's too.
         let down = [
-            Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M,
-            Q5_1, Q8_0, IQ4_NL, Q2_0,
+            Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS,
+            IQ1_M, Q5_1, Q8_0, IQ4_NL, Q2_0,
         ];
         let dispatch_gate_up = [Q4_K, Q5_K];
         let dispatch_down = [Q4_K, Q5_K, Q6_K];
@@ -1541,7 +1552,8 @@ mod tests {
                 qwen38_down(ty).is_some(),
                 matches!(
                     ty,
-                    GgmlType::Q3_K
+                    GgmlType::Q2_K
+                        | GgmlType::Q3_K
                         | GgmlType::Q4_K
                         | GgmlType::Q5_K
                         | GgmlType::Q6_K
@@ -1578,7 +1590,7 @@ mod tests {
     fn glm5next_arms_are_the_leg_with_planes_over_both_forms() {
         use GgmlType::{
             IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, NVFP4,
-            Q2_0, Q3_K, Q4_K, Q5_1, Q5_K, Q6_K, Q8_0,
+            Q2_0, Q2_K, Q3_K, Q4_K, Q5_1, Q5_K, Q6_K, Q8_0,
         };
         // PIN(2026-10-25): IQ2_S, IQ1_S and IQ1_M joined both arms with their gate·up and down
         // entries.
@@ -1590,9 +1602,10 @@ mod tests {
         // PIN(2026-10-23): IQ2_XXS joined both arms with its gate·up and down entries.
         // PIN(2026-11-14): Q2_0 joined the down arm (`card_down_runs`).
         // PIN(2026-12-24): Q3_K joined the down arm (`card_down_runs`, over the 128-value form).
+        // PIN(2026-12-31): Q2_K joined the down arm (`card_down_runs`, over the 128-value form).
         let down = [
-            Q5_1, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, MXFP4, NVFP4, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S,
-            IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, IQ1_M, Q2_0,
+            Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, MXFP4, NVFP4, IQ2_XXS, IQ2_XS, IQ3_XXS,
+            IQ1_S, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, IQ1_M, Q2_0,
         ];
         let arms = leg_arms(Program::Glm5nextBody).expect("a card leg");
         let RoutedRule::Leg {

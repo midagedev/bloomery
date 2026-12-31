@@ -31,8 +31,9 @@
 //! - [`kgemv`], a site at most eight columns over the q8_1 rows: Q3_K, Q4_K
 //!   and Q6_K their gemvs, row-major (`m` outputs a row; a Q6_K row of an odd
 //!   super-block count the down `_sel` over one expert, one column); Q5_K
-//!   and IQ4_XS the down `_sel` over a stack of one expert, token-major (a slot
-//!   a column); NVFP4 `nvfp4_gemv` over its planes times the tensor's scale,
+//!   and the raw-block types ([`SiteTy::one_expert_sel`]: the i-quants, Q2_K,
+//!   Q2_0) the down `_sel` over a stack of one expert, token-major (a slot a
+//!   column); NVFP4 `nvfp4_gemv` over its planes times the tensor's scale,
 //!   token-major. [`kgemv_order`] is this family's layout and is
 //!   `None` for Q5_0. Where a body copies a row-major output token-major,
 //!   and its fused groups of Q4_K launches, stay the body's.
@@ -89,7 +90,7 @@ use crate::gemm::{
     BlockOrder, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput,
     GemmKernels, GemmRoute, GemmWeight, MmaForm, ProductOut, SwigluSlots,
 };
-use crate::kquant::{Act, SelDown};
+use crate::kquant::Act;
 use crate::model::fit::{act_col_bytes, act32_col_bytes, fp4_col_bytes, mxfp8_col_bytes};
 use crate::mxfp4::Nvfp4Kernels;
 use crate::mxfp4_sel::{Nvfp4Down, Nvfp4SelKernels, Nvfp4Stack};
@@ -155,7 +156,7 @@ pub enum Order {
 pub fn of_resident(w: &DevWeight) -> Option<SiteTy> {
     let ty = match w {
         DevWeight::KQuant { ty, .. } => {
-            return SiteTy::of_ggml(*ty).filter(|s| s.kquant() || *s == SiteTy::Iq4Xs);
+            return SiteTy::of_ggml(*ty).filter(|s| s.kquant() || s.one_expert_sel());
         }
         DevWeight::Q5_0 { .. } => GgmlType::Q5_0,
         DevWeight::Q5_1 { .. } => GgmlType::Q5_1,
@@ -171,7 +172,8 @@ pub fn of_resident(w: &DevWeight) -> Option<SiteTy> {
     SiteTy::of_ggml(ty)
 }
 
-/// How [`kgemv`] lays a site out: Q3_K, Q4_K and Q6_K row-major, Q5_K, IQ4_XS and NVFP4 token-major.
+/// How [`kgemv`] lays a site out: Q3_K, Q4_K and Q6_K row-major, Q5_K, the raw-block types
+/// ([`SiteTy::one_expert_sel`]) and NVFP4 token-major.
 /// `None` for a type [`kgemv`] does not run: Q8_0, F32, MXFP8, MXFP6, FP8_B128 and BF16 ([`gemv`]), Q5_0
 /// ([`blocks32_gemv`], whose row-major layout `y[r · m + c]` is that function's own), and the MLX
 /// affine kinds, a backend's families no card launch reads.
@@ -179,7 +181,18 @@ pub fn of_resident(w: &DevWeight) -> Option<SiteTy> {
 pub fn kgemv_order(ty: SiteTy) -> Option<Order> {
     match ty {
         SiteTy::Q3K | SiteTy::Q4K | SiteTy::Q6K => Some(Order::RowMajor),
-        SiteTy::Q5K | SiteTy::Iq4Xs | SiteTy::Nvfp4 => Some(Order::TokenMajor),
+        SiteTy::Q5K
+        | SiteTy::Iq4Xs
+        | SiteTy::Iq1S
+        | SiteTy::Iq1M
+        | SiteTy::Iq2Xxs
+        | SiteTy::Iq2Xs
+        | SiteTy::Iq2S
+        | SiteTy::Iq3Xxs
+        | SiteTy::Iq3S
+        | SiteTy::Q2K
+        | SiteTy::Q2_0
+        | SiteTy::Nvfp4 => Some(Order::TokenMajor),
         SiteTy::Q5_0
         | SiteTy::Q8_0
         | SiteTy::F32
@@ -194,9 +207,9 @@ pub fn kgemv_order(ty: SiteTy) -> Option<Order> {
     }
 }
 
-/// The grouped GEMM's type of a K-quant, the one the kernel table's GEMM entry for the file type names
-/// (`kernels::gemm`); `None` for Q5_0, Q8_0, F32, MXFP8, MXFP6, FP8_B128, BF16 and NVFP4, whose wide GEMM is the
-/// 32-value family's ([`gemm`]).
+/// The grouped GEMM's type of a K-quant or an i-quant, the one the kernel table's GEMM entry for the
+/// file type names (`kernels::gemm`); `None` for Q5_0, Q8_0, F32, MXFP8, MXFP6, FP8_B128, BF16, NVFP4 and
+/// Q2_0, whose wide GEMM is the 32-value family's ([`gemm`]).
 #[must_use]
 pub fn gemm_weight(ty: SiteTy) -> Option<GemmWeight> {
     kernels::gemm(ty.ggml()).and_then(GemmWeight::of_entry)
@@ -280,14 +293,23 @@ pub(crate) const BY_NAME: [SiteTy; 6] = [
 
 /// The types a dense site launches by name through [`ByName`] over up to
 /// [`BY_NAME_COLS`] columns: [`BY_NAME`] and the families that read the q8_1
-/// blocks of 128 (the K-quants, IQ4_XS, NVFP4), every dense family but Q5_0. A unit
+/// blocks of 128 (the K-quants, the raw-block types, NVFP4), every dense family but Q5_0. A unit
 /// test holds the list to `placement::accepts::dense_projected`.
-pub(crate) const PROJECTED: [SiteTy; 12] = [
+pub(crate) const PROJECTED: [SiteTy; 21] = [
     SiteTy::Q3K,
     SiteTy::Q4K,
     SiteTy::Q5K,
     SiteTy::Q6K,
     SiteTy::Iq4Xs,
+    SiteTy::Iq1S,
+    SiteTy::Iq1M,
+    SiteTy::Iq2Xxs,
+    SiteTy::Iq2Xs,
+    SiteTy::Iq2S,
+    SiteTy::Iq3Xxs,
+    SiteTy::Iq3S,
+    SiteTy::Q2K,
+    SiteTy::Q2_0,
     SiteTy::Q8_0,
     SiteTy::F32,
     SiteTy::Nvfp4,
@@ -692,9 +714,9 @@ impl KGemvKernels {
 /// `y = W · act` for site `name` of type `ty` over the `act.m()` columns of
 /// the q8_1 rows `act`, laid out as [`kgemv_order`] says: Q4_K, Q6_K
 /// and Q3_K their gemvs, row-major; Q5_K its dense launch
-/// ([`QuantSelKernels::enqueue_gemv_q5k_dense`]) and IQ4_XS the down `_sel` over the site as
-/// one expert, both token-major, an id past it raising on `fault`; NVFP4 its gemv
-/// times the tensor's scale, token-major. Q8_0, F32, MXFP8, MXFP6, FP8_B128 and BF16 are [`gemv`];
+/// ([`QuantSelKernels::enqueue_gemv_q5k_dense`]) and the raw-block types
+/// ([`SiteTy::one_expert_sel`]) their down `_sel` over the site as one expert, both
+/// token-major, an id past it raising on `fault`; NVFP4 its gemv times the tensor's scale, token-major. Q8_0, F32, MXFP8, MXFP6, FP8_B128 and BF16 are [`gemv`];
 /// Q5_0 is [`blocks32_gemv`]. Each is refused here by name.
 pub fn kgemv(
     gpu: &Gpu,
@@ -745,26 +767,20 @@ pub fn kgemv_on(
         }
         SiteTy::Q6K => gpu.enqueue_gemv_q6k_on(stream, kq(w, WHAT, name)?, act, y),
         SiteTy::Q3K => gpu.enqueue_gemv_q3k_on(stream, kq(w, WHAT, name)?, act, y),
-        SiteTy::Q5K => {
+        SiteTy::Q5K
+        | SiteTy::Iq4Xs
+        | SiteTy::Iq1S
+        | SiteTy::Iq1M
+        | SiteTy::Iq2Xxs
+        | SiteTy::Iq2Xs
+        | SiteTy::Iq2S
+        | SiteTy::Iq3Xxs
+        | SiteTy::Iq3S
+        | SiteTy::Q2K
+        | SiteTy::Q2_0 => {
             let wt = kq(w, WHAT, name)?;
             kk.kq
-                .enqueue_gemv_q5k_dense(stream, (wt, act, &kk.one), fault, y)
-        }
-        SiteTy::Iq4Xs => {
-            let wt = kq(w, WHAT, name)?;
-            kk.kq.enqueue_gemv_sel(
-                stream,
-                GgmlType::IQ4_XS,
-                &SelDown {
-                    w: wt,
-                    act,
-                    sel: &kk.one,
-                    n_slots: act.m(),
-                    rows_per_expert: wt.rows(),
-                },
-                fault,
-                y,
-            )
+                .enqueue_gemv_one_expert(stream, ty.ggml(), (wt, act, &kk.one), fault, y)
         }
         SiteTy::Nvfp4 => kk.nv.enqueue_gemv(stream, w.nvfp4(WHAT, name)?, act, y),
         SiteTy::Q8_0
@@ -1268,7 +1284,7 @@ pub fn nvfp4_sel32_gemv_on(
 pub const BY_NAME_COLS: usize = KGEMV_COLS;
 
 /// The launches a [`ByName::gemv`] of a whole weight of type `ty` over `m`
-/// columns makes beyond the one an f32-row site makes: a K-quant, IQ4_XS or
+/// columns makes beyond the one an f32-row site makes: a K-quant, raw-block or
 /// NVFP4 site quantizes its columns into q8_1 rows first, and a type whose gemv is
 /// row-major ([`kgemv_order`]) copies its result token-major past one column.
 /// A body counts its captured walk's launches by this and the weights'
@@ -1444,7 +1460,7 @@ impl ByName {
     /// `out = W · x` for the resident weight `name`, by the site type of its
     /// resident form, over the first `m` (1..=[`BY_NAME_COLS`]) columns of
     /// the f32 rows `x`; a fault of the quantization raises into layer
-    /// `layer`'s sink. `k` is read only by a K-quant, IQ4_XS or NVFP4 site, `g32`
+    /// `layer`'s sink. `k` is read only by a K-quant, raw-block or NVFP4 site, `g32`
     /// only by an F32 site past eight columns, which no unit here has
     /// ([`resident_gemv_cols`]). A Q5_0 site, a
     /// form the load made no q8_1 rows for, or a part past the output's
@@ -2181,16 +2197,20 @@ fn gemm_into(
     };
     src.check(WHAT, ty)?;
     let launched = match ty {
-        SiteTy::Nvfp4 => {
+        SiteTy::Nvfp4 | SiteTy::Q2_0 => {
             dense()?;
-            let DevWeight::Nvfp4 { qs, e, scales, .. } = w.resident(WHAT, name)? else {
-                return Err(GpuError::tensor(WHAT, name, "an NVFP4 weight"));
+            let w = if ty == SiteTy::Q2_0 {
+                Gemm32Weight::Q2_0File(kq(w, WHAT, name)?)
+            } else {
+                let DevWeight::Nvfp4 { qs, e, scales, .. } = w.resident(WHAT, name)? else {
+                    return Err(GpuError::tensor(WHAT, name, "an NVFP4 weight"));
+                };
+                Gemm32Weight::Nvfp4Planes(Nvfp4Stack { qs, e, scales })
             };
             let g32 = k.g32(
                 WHAT,
-                "the 32-value kernels an NVFP4 site runs on (this load holds none)",
+                "the 32-value kernels an NVFP4 or Q2_0 site runs on (this load holds none)",
             )?;
-            let w = Gemm32Weight::Nvfp4Planes(Nvfp4Stack { qs, e, scales });
             let act = x.q32.ok_or_else(|| missing("q8 blocks of 32"))?;
             macro_rules! args {
                 ($y:expr) => {
@@ -2212,7 +2232,19 @@ fn gemm_into(
                 }
             }
         }
-        SiteTy::Q3K | SiteTy::Q4K | SiteTy::Q5K | SiteTy::Q6K | SiteTy::Iq4Xs => {
+        SiteTy::Q3K
+        | SiteTy::Q4K
+        | SiteTy::Q5K
+        | SiteTy::Q6K
+        | SiteTy::Iq4Xs
+        | SiteTy::Iq1S
+        | SiteTy::Iq1M
+        | SiteTy::Iq2Xxs
+        | SiteTy::Iq2Xs
+        | SiteTy::Iq2S
+        | SiteTy::Iq3Xxs
+        | SiteTy::Iq3S
+        | SiteTy::Q2K => {
             let ty =
                 gemm_weight(ty).ok_or(GpuError::state(WHAT, "the selected site's GEMM type"))?;
             let w = kq(w, WHAT, name)?;
@@ -2232,6 +2264,7 @@ fn gemm_into(
             }
             match y {
                 SiteOut::Cells(ProductOut::F32(y)) => k.gemm.enqueue_gemm(stream, args!(y)),
+                SiteOut::Cells(ProductOut::Bf16(_)) if !ty.stores_bf16() => return Ok(false),
                 SiteOut::Cells(ProductOut::Bf16(y)) => k.gemm.enqueue_gemm_bf16(stream, args!(y)),
                 SiteOut::Swiglu32 { g, u, act, fault } => k.gemm.enqueue_up_swiglu32(
                     k.g32(
@@ -3293,7 +3326,7 @@ mod tests {
 
     /// A by-name projection's extra launches follow the type: none for a site
     /// that reads the f32 rows or the q8 blocks of 32, the quantization for a
-    /// K-quant, IQ4_XS or NVFP4 site, and the token-major copy past one
+    /// K-quant, raw-block or NVFP4 site, and the token-major copy past one
     /// column for the row-major types alone (Q3_K, Q4_K, Q6_K).
     #[test]
     fn a_by_name_projection_counts_its_quantization_and_its_row_major_copy() {
@@ -3309,6 +3342,9 @@ mod tests {
             (SiteTy::Q6K, 1, 2),
             (SiteTy::Q5K, 1, 1),
             (SiteTy::Iq4Xs, 1, 1),
+            (SiteTy::Iq1S, 1, 1),
+            (SiteTy::Q2K, 1, 1),
+            (SiteTy::Q2_0, 1, 1),
             (SiteTy::Nvfp4, 1, 1),
         ] {
             assert_eq!(by_name_extra(ty, 1), one, "{ty} at one column");
@@ -3370,6 +3406,51 @@ mod tests {
                 Some(GemmWeight::Iq4Xs),
             ),
             (SiteTy::Mxfp6, GgmlType::MXFP6, "MXFP6", None),
+            // PIN(2026-12-31): the raw-block types beside IQ4_XS are sites.
+            (
+                SiteTy::Iq1S,
+                GgmlType::IQ1_S,
+                "IQ1_S",
+                Some(GemmWeight::Iq1S),
+            ),
+            (
+                SiteTy::Iq1M,
+                GgmlType::IQ1_M,
+                "IQ1_M",
+                Some(GemmWeight::Iq1M),
+            ),
+            (
+                SiteTy::Iq2Xxs,
+                GgmlType::IQ2_XXS,
+                "IQ2_XXS",
+                Some(GemmWeight::Iq2Xxs),
+            ),
+            (
+                SiteTy::Iq2Xs,
+                GgmlType::IQ2_XS,
+                "IQ2_XS",
+                Some(GemmWeight::Iq2Xs),
+            ),
+            (
+                SiteTy::Iq2S,
+                GgmlType::IQ2_S,
+                "IQ2_S",
+                Some(GemmWeight::Iq2S),
+            ),
+            (
+                SiteTy::Iq3Xxs,
+                GgmlType::IQ3_XXS,
+                "IQ3_XXS",
+                Some(GemmWeight::Iq3Xxs),
+            ),
+            (
+                SiteTy::Iq3S,
+                GgmlType::IQ3_S,
+                "IQ3_S",
+                Some(GemmWeight::Iq3S),
+            ),
+            (SiteTy::Q2K, GgmlType::Q2_K, "Q2_K", Some(GemmWeight::Q2K)),
+            (SiteTy::Q2_0, GgmlType::Q2_0, "Q2_0", None),
         ];
         assert_eq!(SiteTy::ALL.len(), expected.len());
         for (&s, (want, ty, label, grouped)) in SiteTy::ALL.iter().zip(expected) {
@@ -3394,17 +3475,20 @@ mod tests {
         assert_eq!(SiteTy::Nvfp4.reads(), Form::Q8x128);
         assert_eq!(kgemv_order(SiteTy::Nvfp4), Some(Order::TokenMajor));
         assert_eq!(SiteTy::Mxfp8.reads(), Form::F32);
-        assert_eq!(kgemv_order(SiteTy::Iq4Xs), Some(Order::TokenMajor));
+        for s in SiteTy::ALL.iter().filter(|s| s.one_expert_sel()) {
+            assert_eq!(kgemv_order(*s), Some(Order::TokenMajor), "{s}");
+        }
     }
 
     /// A site's type is read from the file's header alone: a Q8_0 matrix of
     /// two rows of 64 is read as Q8_0 where Q8_0 is launched, and refused by
     /// name where only K-quants are; a Q3_K, a Q5_K, a Q5_0, an IQ4_XS, an MXFP8
     /// (bloomery's id, sized by the split) and a BF16 one are read as theirs; an
-    /// IQ3_S one (a type no site launch reads), a matrix of another shape and a
+    /// MXFP4 one (a type no site launch reads), a matrix of another shape and a
     /// type outside the allowed list are refused by name.
     ///
-    /// PIN(2026-10-27): the refused type with no launch was IQ4_XS; it is a site family now (`SiteTy::Iq4Xs`), so IQ3_S stands in and IQ4_XS joins the read types.
+    /// PIN(2026-12-31): the refused type with no launch was IQ3_S; it is a site family now
+    /// (`SiteTy::Iq3S`), so MXFP4 stands in: its row has no dense entry.
     #[test]
     fn a_site_type_comes_from_the_header_and_a_type_with_no_launch_is_refused() {
         let decl = |name: &str, ty: GgmlType, bytes| TensorDecl {
@@ -3428,7 +3512,7 @@ mod tests {
                 decl("q50", GgmlType::Q5_0, 2 * 8 * 22),
                 decl("mx", GgmlType::MXFP8, 2 * 8 * 33),
                 decl("bf", GgmlType::BF16, 2 * 256 * 2),
-                decl("unsupported", GgmlType::IQ3_S, 2 * 110),
+                decl("unsupported", GgmlType::MXFP4, 2 * 8 * 17),
             ],
         )
         .unwrap();
@@ -3468,7 +3552,7 @@ mod tests {
                 "unsupported",
                 (2, 256),
                 SiteTy::ALL,
-                "unsupported is iq3_s in the file",
+                "unsupported is mxfp4 in the file",
             ),
             ("q8", (4, 64), SiteTy::ALL, "it takes 4 rows of 64"),
             ("shared", (1, 256), SiteTy::ALL, "it takes 1 rows of 256"),
@@ -3506,6 +3590,8 @@ mod tests {
             SiteTy::Q5K,
             SiteTy::Q6K,
             SiteTy::Iq4Xs,
+            SiteTy::Iq1M,
+            SiteTy::Q2K,
         ] {
             for rule in [Act::SiluMul, clamp, oai] {
                 assert_eq!(launch(ty, rule).ok(), Some(SwigluLaunch::Q128), "{ty}");
@@ -3521,6 +3607,11 @@ mod tests {
         assert_eq!(
             launch(SiteTy::Nvfp4, Act::SiluMul).ok(),
             Some(SwigluLaunch::Q32Plain)
+        );
+        assert_eq!(
+            launch(SiteTy::Q2_0, Act::SiluMul).ok(),
+            Some(SwigluLaunch::Q32Plain),
+            "a Q2_0 down's wide GEMM reads the q8 blocks of 32"
         );
         for rule in [clamp, oai] {
             assert_eq!(

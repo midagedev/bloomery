@@ -95,7 +95,8 @@ pub const fn gemm_reads_blocks32(entry: GemmEntry) -> bool {
         | GemmEntry::Q2_0
         | GemmEntry::Nvfp4
         | GemmEntry::Mxfp8 => true,
-        GemmEntry::Q3k
+        GemmEntry::Q2k
+        | GemmEntry::Q3k
         | GemmEntry::Q4k
         | GemmEntry::Q5k
         | GemmEntry::Q6k
@@ -462,7 +463,7 @@ pub const fn card_gate_up_runs(ty: GgmlType) -> bool {
 /// Whether the common card leg launches the down entry of a routed down stack
 /// of type `ty` in the file's blocks: the table's [`down`] row, for the entries whose launchers take
 /// an activation of more columns than a run uses, with the form the leg
-/// quantizes for them: the 128-value [`DownAct::Q8Act`] (Q3_K, Q4_K, Q5_K, Q6_K,
+/// quantizes for them: the 128-value [`DownAct::Q8Act`] (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K,
 /// MXFP4, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ4_XS) or the 32-value [`DownAct::Q8Blocks32`]
 /// (Q5_1, Q8_0, IQ4_NL, Q2_0). A Q6_K down reads [`DownAct::Q8Act`], the form the
 /// common families' down buffers hold. The Q5_0 row reads the packed layout,
@@ -484,7 +485,8 @@ pub const fn card_down_runs(ty: GgmlType) -> bool {
                 | DownEntry::Iq1m
                 | DownEntry::Iq3xxs
                 | DownEntry::Iq3s
-                | DownEntry::Iq4xs,
+                | DownEntry::Iq4xs
+                | DownEntry::Q2k,
             DownAct::Q8Act
         )) | Some((
             DownEntry::Q5_1 | DownEntry::Q8_0 | DownEntry::Iq4nl | DownEntry::Q2_0,
@@ -932,6 +934,8 @@ mod tests {
         );
     }
 
+    // PIN(2026-12-31): Q2_K joined (`q2_k_gemv_sel` over the file's blocks); every other pair is
+    // unchanged.
     #[test]
     fn down_admits_exactly_the_pinned_pairs() {
         let entries: Vec<_> = ALL
@@ -944,6 +948,7 @@ mod tests {
                 (GgmlType::Q5_0, DownEntry::Q5_0),
                 (GgmlType::Q5_1, DownEntry::Q5_1),
                 (GgmlType::Q8_0, DownEntry::Q8_0),
+                (GgmlType::Q2_K, DownEntry::Q2k),
                 (GgmlType::Q3_K, DownEntry::Q3k),
                 (GgmlType::Q4_K, DownEntry::Q4k),
                 (GgmlType::Q5_K, DownEntry::Q5k),
@@ -982,6 +987,7 @@ mod tests {
                 (GgmlType::Q5_0, DownAct::Q8Blocks32),
                 (GgmlType::Q5_1, DownAct::Q8Blocks32),
                 (GgmlType::Q8_0, DownAct::Q8Blocks32),
+                (GgmlType::Q2_K, DownAct::Q8Act),
                 (GgmlType::Q3_K, DownAct::Q8Act),
                 (GgmlType::Q4_K, DownAct::Q8Act),
                 (GgmlType::Q5_K, DownAct::Q8Act),
@@ -1226,6 +1232,8 @@ mod tests {
     // PIN(2026-10-26): IQ4_XS adds the existing selected GEMV as an ordinary site (UTC).
     // PIN(2026-12-24): and MXFP6 (`mxfp6_gemv` through `site::gemv`), bloomery's own type; every
     // other pair is unchanged. FAIL-first: without the pair here the type's row is one too many.
+    // PIN(2026-12-31): and Q2_K, Q2_0 and the i-quants beside IQ4_XS, each its raw-block `_sel` over
+    // the matrix as one expert (`site::kgemv`); every other pair is unchanged.
     #[test]
     fn dense_admits_exactly_the_pinned_pairs() {
         assert_eq!(
@@ -1234,13 +1242,22 @@ mod tests {
                 (GgmlType::F32, SiteEntry::F32),
                 (GgmlType::Q5_0, SiteEntry::Q5_0),
                 (GgmlType::Q8_0, SiteEntry::Q8_0),
+                (GgmlType::Q2_K, SiteEntry::Q2k),
                 (GgmlType::Q3_K, SiteEntry::Q3k),
                 (GgmlType::Q4_K, SiteEntry::Q4k),
                 (GgmlType::Q5_K, SiteEntry::Q5k),
                 (GgmlType::Q6_K, SiteEntry::Q6k),
                 (GgmlType::BF16, SiteEntry::Bf16),
                 (GgmlType::NVFP4, SiteEntry::Nvfp4),
+                (GgmlType::IQ2_XXS, SiteEntry::Iq2xxs),
+                (GgmlType::IQ2_XS, SiteEntry::Iq2xs),
+                (GgmlType::IQ3_XXS, SiteEntry::Iq3xxs),
+                (GgmlType::IQ1_S, SiteEntry::Iq1s),
+                (GgmlType::IQ3_S, SiteEntry::Iq3s),
+                (GgmlType::IQ2_S, SiteEntry::Iq2s),
                 (GgmlType::IQ4_XS, SiteEntry::Iq4xs),
+                (GgmlType::IQ1_M, SiteEntry::Iq1m),
+                (GgmlType::Q2_0, SiteEntry::Q2_0),
                 (GgmlType::MXFP8, SiteEntry::Mxfp8),
                 (GgmlType::FP8_B128, SiteEntry::Fp8B128),
                 (GgmlType::MXFP6, SiteEntry::Mxfp6),
@@ -1262,6 +1279,7 @@ mod tests {
     // other pair is unchanged.
     // PIN(2026-11-23): and MXFP8 (`gemm_mxfp8p` over its two planes, the `_sel`
     // pair's integer rule); every other pair is unchanged.
+    // PIN(2026-12-31): and Q2_K (`gemm_q2k` over the file's blocks); every other pair is unchanged.
     #[test]
     fn gemm_admits_exactly_the_pinned_pairs() {
         assert_eq!(
@@ -1270,6 +1288,7 @@ mod tests {
                 (GgmlType::Q5_0, GemmEntry::Q5_0),
                 (GgmlType::Q5_1, GemmEntry::Q5_1),
                 (GgmlType::Q8_0, GemmEntry::Q8_0),
+                (GgmlType::Q2_K, GemmEntry::Q2k),
                 (GgmlType::Q3_K, GemmEntry::Q3k),
                 (GgmlType::Q4_K, GemmEntry::Q4k),
                 (GgmlType::Q5_K, GemmEntry::Q5k),
@@ -1307,17 +1326,22 @@ mod tests {
     // PIN(2026-10-28): the head gains NVFP4 (`site::kgemv`, or the one-expert `_sel32` gemv at a
     // width of no super-block, over the matrix's planes and the tensor's scale); every other pair
     // is unchanged. FAIL-first: the type's row with no head entry leaves the list one pair short.
+    // PIN(2026-12-31): the head gains Q3_K (`Gpu::enqueue_gemv_q3k`) and IQ3_S and IQ4_XS (their
+    // `_sel` over the matrix as one expert, as Q5_K's); every other pair is unchanged.
     #[test]
     fn head_admits_exactly_the_pinned_pairs() {
         assert_eq!(
             rows(head),
             [
                 (GgmlType::Q8_0, HeadEntry::Q8_0),
+                (GgmlType::Q3_K, HeadEntry::Q3k),
                 (GgmlType::Q4_K, HeadEntry::Q4k),
                 (GgmlType::Q5_K, HeadEntry::Q5k),
                 (GgmlType::Q6_K, HeadEntry::Q6k),
                 (GgmlType::BF16, HeadEntry::Bf16),
                 (GgmlType::NVFP4, HeadEntry::Nvfp4),
+                (GgmlType::IQ3_S, HeadEntry::Iq3s),
+                (GgmlType::IQ4_XS, HeadEntry::Iq4xs),
             ]
         );
     }
@@ -1327,6 +1351,8 @@ mod tests {
     // PIN(2026-12-19): NVFP4 joined `EmbedEntry` (`embed_rows_nvfp4` over the resident planes
     // and the tensor's scale, bit for bit `scale · dequant_row`) so an NVFP4 `token_embd`
     // (Muse Glimmer's 756 MB table) loads on card; every other pair is unchanged.
+    // PIN(2026-12-31): IQ1_M, IQ2_S and IQ3_S joined (`embed_rows_iq1m`, `embed_rows_iq2s`,
+    // `embed_rows_iq3s` over the file's blocks); every other pair is unchanged.
     #[test]
     fn embed_admits_exactly_the_pinned_pairs() {
         assert_eq!(
@@ -1340,14 +1366,17 @@ mod tests {
                 (GgmlType::BF16, EmbedEntry::Bf16),
                 (GgmlType::NVFP4, EmbedEntry::Nvfp4),
                 (GgmlType::IQ4_NL, EmbedEntry::Iq4nl),
+                (GgmlType::IQ3_S, EmbedEntry::Iq3s),
+                (GgmlType::IQ2_S, EmbedEntry::Iq2s),
                 (GgmlType::IQ4_XS, EmbedEntry::Iq4xs),
+                (GgmlType::IQ1_M, EmbedEntry::Iq1m),
             ]
         );
     }
 
     /// The layout of each file type and its default routed layout: Q5_K,
-    /// MXFP8 and IQ4_XS require a program-specific routed rule, and no routed
-    /// entry reads MXFP6.
+    /// MXFP8, IQ4_XS, Q2_K, Q2_0, IQ3_XXS and IQ3_S require a program-specific
+    /// routed rule, and no routed entry reads MXFP6.
     // PIN(2026-10-23): NVFP4_ROWS loads as NVFP4's planes (its routed card
     // columns); every other pair is unchanged.
     // PIN(2026-10-25): IQ2_XS, IQ1_S, IQ2_S and IQ1_M load as the file's
@@ -1356,6 +1385,8 @@ mod tests {
     // PIN(2026-12-04): ordinary IQ4_NL matrices retain their file blocks (`embed_rows_iq4nl`).
     // PIN(2026-12-24): MXFP6 loads as its own planes and is no routed stack's layout; every other
     // pair is unchanged. FAIL-first: without the pair here the type's row is one too many.
+    // PIN(2026-12-31): Q2_K, Q2_0, IQ3_XXS and IQ3_S matrices keep their file blocks, which their
+    // `_sel` entries read for a dense site; a routed stack of one still needs a program's rule.
     #[test]
     fn the_card_layouts_are_the_pinned_pairs() {
         assert_eq!(
@@ -1366,6 +1397,7 @@ mod tests {
                 (GgmlType::Q5_0, CardFormat::Q5_0),
                 (GgmlType::Q5_1, CardFormat::Q5_1),
                 (GgmlType::Q8_0, CardFormat::Q8_0Planes),
+                (GgmlType::Q2_K, CardFormat::KQuant),
                 (GgmlType::Q3_K, CardFormat::KQuant),
                 (GgmlType::Q4_K, CardFormat::KQuant),
                 (GgmlType::Q5_K, CardFormat::KQuant),
@@ -1374,11 +1406,14 @@ mod tests {
                 (GgmlType::NVFP4, CardFormat::Nvfp4Planes),
                 (GgmlType::IQ2_XXS, CardFormat::KQuant),
                 (GgmlType::IQ2_XS, CardFormat::KQuant),
+                (GgmlType::IQ3_XXS, CardFormat::KQuant),
                 (GgmlType::IQ1_S, CardFormat::KQuant),
                 (GgmlType::IQ4_NL, CardFormat::KQuant),
+                (GgmlType::IQ3_S, CardFormat::KQuant),
                 (GgmlType::IQ2_S, CardFormat::KQuant),
                 (GgmlType::IQ4_XS, CardFormat::KQuant),
                 (GgmlType::IQ1_M, CardFormat::KQuant),
+                (GgmlType::Q2_0, CardFormat::KQuant),
                 (GgmlType::MXFP8, CardFormat::Mxfp8Planes),
                 (GgmlType::NVFP4_ROWS, CardFormat::Nvfp4Planes),
                 (GgmlType::FP8_B128, CardFormat::Fp8B128Planes),
@@ -1394,6 +1429,10 @@ mod tests {
                         | GgmlType::MXFP6
                         | GgmlType::IQ4_XS
                         | GgmlType::IQ4_NL
+                        | GgmlType::Q2_K
+                        | GgmlType::Q2_0
+                        | GgmlType::IQ3_XXS
+                        | GgmlType::IQ3_S
                 )
             });
             assert_eq!(CardFormat::of_routed(ty), routed, "{ty:?}");
@@ -1413,6 +1452,7 @@ mod tests {
             [
                 GgmlType::Q5_1,
                 GgmlType::Q8_0,
+                GgmlType::Q2_K,
                 GgmlType::Q3_K,
                 GgmlType::Q4_K,
                 GgmlType::Q5_K,
@@ -1439,11 +1479,13 @@ mod tests {
         // which `card_format_of_role` decodes. Derivation: the gate is one row a layer the damp
         // entry reads as f32, whatever the file's type. FAIL-first: without Q8_0 here the held
         // list is one too many.
+        // PIN(2026-12-31): and Q2_K, Q2_0, IQ3_XXS and IQ3_S, whose own layout is the file's blocks.
         assert_eq!(
             held(CardFormat::Bf16AsF32),
             [
                 GgmlType::F16,
                 GgmlType::Q8_0,
+                GgmlType::Q2_K,
                 GgmlType::Q3_K,
                 GgmlType::Q4_K,
                 GgmlType::Q5_K,
@@ -1451,11 +1493,14 @@ mod tests {
                 GgmlType::BF16,
                 GgmlType::IQ2_XXS,
                 GgmlType::IQ2_XS,
+                GgmlType::IQ3_XXS,
                 GgmlType::IQ1_S,
                 GgmlType::IQ4_NL,
+                GgmlType::IQ3_S,
                 GgmlType::IQ2_S,
                 GgmlType::IQ4_XS,
                 GgmlType::IQ1_M,
+                GgmlType::Q2_0,
             ]
         );
         // PIN(2026-10-22): independent BF16 heads also occupy MXFP8 planes.
@@ -1562,6 +1607,7 @@ mod tests {
     // already launches), so the rank-only extra is empty. It was `[Q6_K]`
     // while the common down set left Q6_K out.
     // PIN(2026-12-24): Q3_K joined the down set alone (`q3k_down_sel`).
+    // PIN(2026-12-31): Q2_K joined the down set (`q2_k_gemv_sel`).
     #[test]
     fn the_leg_admits_each_role_by_its_own_rule() {
         let gate_up_runs: Vec<GgmlType> = ALL
@@ -1591,6 +1637,7 @@ mod tests {
             [
                 GgmlType::Q5_1,
                 GgmlType::Q8_0,
+                GgmlType::Q2_K,
                 GgmlType::Q3_K,
                 GgmlType::Q4_K,
                 GgmlType::Q5_K,

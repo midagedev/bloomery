@@ -334,7 +334,8 @@ fn gemv_pair(
                     | DownEntry::Iq1m
                     | DownEntry::Iq3xxs
                     | DownEntry::Iq3s
-                    | DownEntry::Iq4xs,
+                    | DownEntry::Iq4xs
+                    | DownEntry::Q2k,
                 ) => k.quant.enqueue_gemv_sel(stream, ty, &a, sink, y)?,
                 _ => return Err(format!("{ty} has no `_sel` gemv here").into()),
             }

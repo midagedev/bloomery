@@ -2130,9 +2130,10 @@ fn down_arm(ty: GgmlType) -> Result<DownArm, GpuError> {
                 DownAct::Q8Act
             )));
         }
-        // These read `Q8Act` columns (Q3_K, the i-quant downs of `iq_sel.rs`, MXFP4)
+        // These read `Q8Act` columns (Q3_K, the downs of `iq_sel.rs`, MXFP4)
         // and have no launch on the placed side.
-        DownEntry::Q3k
+        DownEntry::Q2k
+        | DownEntry::Q3k
         | DownEntry::Iq2xxs
         | DownEntry::Iq2xs
         | DownEntry::Iq2s

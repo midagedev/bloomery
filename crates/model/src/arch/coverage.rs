@@ -1979,7 +1979,7 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::RoutedExperts,
         matrices: true,
         names: Some(routed_down),
-        what: "routed experts down (the body reads q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
+        what: "routed experts down (the body reads q2_K, q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
         row: prompt_leg_down,
     },
     RowPin {
@@ -2003,7 +2003,7 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::RoutedExperts,
         matrices: true,
         names: Some(routed_down),
-        what: "routed experts down (the body reads q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
+        what: "routed experts down (the body reads q2_K, q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
         row: prompt_leg_down,
     },
     RowPin {
@@ -2057,8 +2057,9 @@ const ROW_PINS: &[RowPin] = &[
     },
     // The Muse Glimmer body's sites (`crates/gpu-glimmer`): the head128 binding's projections, the
     // dense block by name (`site::ByName`, [`dense_projected`]'s types), the card's embedding
-    // lookup (`Q38Kernels::enqueue_embed_lookup`: the K-quant rows, Q8_0, NVFP4 planes with the
-    // tensor's scale) and the common output head ([`head_of_widened`]: NVFP4 among its rows).
+    // lookup (`Q38Kernels::enqueue_embed_lookup`: every row of the card kernel table's embedding
+    // rows, BF16 among them, whose words this load keeps: `ModelTensors::bf16_words` names the
+    // tensor) and the common output head ([`head_of_widened`]: NVFP4 among its rows).
     RowPin {
         programs: &[Program::GlimmerBody],
         role: Role::Attention,
@@ -2080,8 +2081,8 @@ const ROW_PINS: &[RowPin] = &[
         role: Role::TokenEmbedding,
         matrices: true,
         names: None,
-        what: "token embedding (the card's lookup: the types embed_of_widened names)",
-        row: |ty| embed_of_widened(ty).is_some(),
+        what: "token embedding (the types the card kernel table's embedding rows name)",
+        row: |ty| crate::placement::kernels::embed(ty).is_some(),
     },
     RowPin {
         programs: &[Program::GlimmerBody],
@@ -2099,6 +2100,9 @@ const ROW_PINS: &[RowPin] = &[
 // the forms `Scratch::planned_bytes` counts) and the planes with the tensor's scale; a tensor
 // the file spells as the fused q|k|v stack of NVFP4 is refused by name at load
 // (`Weights::split_rows` cuts no NVFP4 stack).
+// PIN(2026-12-31): widened with the i-quants, Q2_K and Q2_0; derivation: each is a `SiteTy` in the
+// binding's list, its step the type's `_sel` down over the matrix as one expert (`site::kgemv_on`)
+// and its pass the grouped GEMM of one group (`site::gemm`; Q2_0's over the q8 blocks of 32).
 fn h128_projection(ty: GgmlType) -> bool {
     matches!(
         ty,
@@ -2114,6 +2118,15 @@ fn h128_projection(ty: GgmlType) -> bool {
             | GgmlType::FP8_B128
             | GgmlType::BF16
             | GgmlType::NVFP4
+            | GgmlType::IQ1_S
+            | GgmlType::IQ1_M
+            | GgmlType::IQ2_XXS
+            | GgmlType::IQ2_XS
+            | GgmlType::IQ2_S
+            | GgmlType::IQ3_XXS
+            | GgmlType::IQ3_S
+            | GgmlType::Q2_K
+            | GgmlType::Q2_0
     )
 }
 
@@ -3096,11 +3109,12 @@ mod tests {
     // gemm rows; an mxfp4 gate and up stand for the refused types.
     // PIN(2026-12-24): both bodies' down gains q3_K, which the common leg launches
     // (`q3k_down_sel`) beside its prompt GEMM; red on the tree before the move by that type.
+    // PIN(2026-12-31): and q2_K (`q2_k_gemv_sel` beside `gemm_q2k`).
     #[test]
     fn the_qwen3moe_bodies_read_routed_stacks_by_part() {
         use GgmlType::{
-            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, Q2_0, Q3_K, Q4_K,
-            Q5_1, Q5_K, Q6_K, Q8_0,
+            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, Q2_0, Q2_K, Q3_K,
+            Q4_K, Q5_1, Q5_K, Q6_K, Q8_0,
         };
         type Parts = (&'static str, &'static [GgmlType], &'static [GgmlType]);
         let rows: (Parts, Parts) = (
@@ -3112,10 +3126,10 @@ mod tests {
                 &[Q3_K, MXFP4],
             ),
             (
-                "q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0",
+                "q2_K, q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0",
                 &[
-                    Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M,
-                    Q5_1, Q8_0, IQ4_NL, Q2_0,
+                    Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS,
+                    IQ1_M, Q5_1, Q8_0, IQ4_NL, Q2_0,
                 ],
                 &[MXFP4],
             ),
@@ -3354,7 +3368,7 @@ mod tests {
                 "ffn_down_exps.weight",
                 Role::RoutedExperts,
                 GgmlType::MXFP4,
-                "mxfp4 routed experts down (the body reads q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
+                "mxfp4 routed experts down (the body reads q2_K, q3_K, q4_K, q5_K, q6_K, iq2_xxs, iq2_xs, iq3_xxs, iq1_s, iq3_s, iq2_s, iq4_xs, iq1_m, q5_1, q8_0, iq4_nl and q2_0)",
             ),
             (
                 "ffn_gate_shexp.weight",
@@ -4141,6 +4155,8 @@ mod tests {
     // PIN(2026-10-26): the mixer pin widened from `[Q8_0]`; derivation: each
     // type is a launch of `site::ByName::gemv`, whose arms `gate_glm5next_e2e`
     // runs on the fixture variants that retype the mixers.
+    // PIN(2026-12-31): Q2_K and IQ3_S moved from refused to read: each is a dense entry now, the `_sel`
+    // down over the matrix as one expert (`site::kgemv_on`), as IQ4_XS's.
     #[test]
     fn the_glm5next_mixer_pins_read_the_dense_entries_by_name() {
         let of = |name: &str, role: Role, ty: GgmlType| {
@@ -4152,6 +4168,8 @@ mod tests {
             GgmlType::Q4_K,
             GgmlType::Q5_K,
             GgmlType::Q6_K,
+            GgmlType::Q2_K,
+            GgmlType::IQ3_S,
             GgmlType::BF16,
         ] {
             for name in ["attn_q.weight", "attn_output.weight", "ssm_f_a.weight"] {
@@ -4162,13 +4180,7 @@ mod tests {
                 );
             }
         }
-        for ty in [
-            GgmlType::Q5_0,
-            GgmlType::Q2_K,
-            GgmlType::IQ3_S,
-            GgmlType::IQ4_NL,
-            GgmlType::Q4_0,
-        ] {
+        for ty in [GgmlType::Q5_0, GgmlType::IQ4_NL, GgmlType::Q4_0] {
             assert_eq!(
                 of("attn_q.weight", Role::Attention, ty),
                 [format!(
@@ -4489,6 +4501,7 @@ mod tests {
     // and the shared down still refuses it because its K = 640 is not whole super-blocks.
     // PIN(2026-12-20): the shared down reads the q8_1 types here too: whether its K is whole super-blocks is the
     // load's shape check, which reads the file's K (Qwen3.8's 640 refuses them, Qwen4-35B-A3B's 512 takes them).
+    // PIN(2026-12-31): the other i-quants, Q2_K and Q2_0 joined the q8_1 types, each by IQ4_XS's one-expert dispatch.
     #[test]
     fn the_qwen38_dense_pins_read_the_projected_sites() {
         let q8_1 = [
@@ -4497,6 +4510,15 @@ mod tests {
             GgmlType::Q5_K,
             GgmlType::Q6_K,
             GgmlType::IQ4_XS,
+            GgmlType::IQ1_S,
+            GgmlType::IQ1_M,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ3_S,
+            GgmlType::Q2_K,
+            GgmlType::Q2_0,
         ];
         let f32_rows = [
             GgmlType::Q8_0,
@@ -4505,13 +4527,7 @@ mod tests {
             GgmlType::FP8_B128,
             GgmlType::F32,
         ];
-        let refused = [
-            GgmlType::Q5_0,
-            GgmlType::Q2_K,
-            GgmlType::IQ3_S,
-            GgmlType::IQ4_NL,
-            GgmlType::Q4_0,
-        ];
+        let refused = [GgmlType::Q5_0, GgmlType::IQ4_NL, GgmlType::Q4_0];
         for (name, role) in [
             ("attn_q.weight", Role::Attention),
             ("ssm_out.weight", Role::Attention),
@@ -4544,9 +4560,10 @@ mod tests {
 
     /// The qwen4exp head and embedding read the card kernel table's rows
     /// ([`super::ROW_PINS`], `kernels::head` and `kernels::embed`, BF16's
-    /// among them: that load keeps BF16 in its words): `output` of Q8_0, Q6_K,
-    /// Q5_K, Q4_K or BF16 and a `token_embd` of Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS,
-    /// Q8_0 or BF16 are no item; another type is one that names the row.
+    /// among them: that load keeps BF16 in its words): `output` of Q8_0, Q3_K to
+    /// Q6_K, IQ3_S, IQ4_XS or BF16 and a `token_embd` of Q3_K to Q6_K, IQ1_M,
+    /// IQ2_S, IQ3_S, IQ4_XS, Q8_0 or BF16 are no item; another type is one that
+    /// names the row.
     // PIN(2026-10-06): q6_K (and q4_K, which the same gemv reads) joined the
     // head's set so the UD-Q3_K_XL file's q6_K output loads.
     // PIN(2026-10-20): bf16 joined the head's and the embedding's sets with
@@ -4566,6 +4583,9 @@ mod tests {
     // carry an IQ4_XS `token_embd`). Derivation: `enqueue_embed_lookup` hands
     // every table row the kernel table names to `enqueue_embed_rows_kquant`,
     // which gained the IQ4_XS arm; the gate pins it bit for bit.
+    // PIN(2026-12-31): Q3_K, IQ3_S and IQ4_XS joined the head's set (`q3k_gemv`, and the `_sel` downs
+    // over the matrix as one expert, as Q5_K's: `Head::with_gain`), and IQ1_M, IQ2_S and IQ3_S the
+    // embedding's (`embed_rows_iq1m`, `embed_rows_iq2s`, `embed_rows_iq3s`).
     #[test]
     fn the_qwen38_head_and_embedding_read_the_kernel_tables_rows() {
         let mut bad = Vec::<String>::new();
@@ -4581,6 +4601,9 @@ mod tests {
             GgmlType::Q6_K,
             GgmlType::Q5_K,
             GgmlType::Q4_K,
+            GgmlType::Q3_K,
+            GgmlType::IQ3_S,
+            GgmlType::IQ4_XS,
             GgmlType::BF16,
         ] {
             check(
@@ -4589,7 +4612,7 @@ mod tests {
                 &none,
             );
         }
-        for ty in [GgmlType::Q3_K, GgmlType::IQ4_XS, GgmlType::Q5_0] {
+        for ty in [GgmlType::Q2_K, GgmlType::IQ2_S, GgmlType::Q5_0] {
             check(
                 format!("head {ty}"),
                 global("output.weight", Role::Head, ty),
@@ -4603,6 +4626,9 @@ mod tests {
             GgmlType::Q4_K,
             GgmlType::Q5_K,
             GgmlType::Q6_K,
+            GgmlType::IQ1_M,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_S,
             GgmlType::IQ4_XS,
             GgmlType::Q8_0,
             GgmlType::BF16,

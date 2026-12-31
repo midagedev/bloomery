@@ -57,16 +57,17 @@ fn scale_offsets(fmt: IqFormat) -> &'static [usize] {
 }
 
 /// Write the f16 `bits` as the scale `d` of `blk`, a block of `fmt`: its first
-/// two bytes, and for IQ1_M, which has no such field, the top nibbles of its
-/// four scale halfwords (`bits` low nibble first).
+/// two bytes (Q2_K's bytes 80 and 81), and for IQ1_M, which has no such field,
+/// the top nibbles of its four scale halfwords (`bits` low nibble first).
 pub fn set_d(fmt: IqFormat, blk: &mut [u8], bits: u16) {
-    if fmt == IqFormat::Iq1M {
-        for j in 0..4 {
-            let top = ((bits >> (4 * j)) & 0xf) as u8;
-            blk[49 + 2 * j] = (blk[49 + 2 * j] & 0x0f) | (top << 4);
+    match scale_offsets(fmt) {
+        [] => {
+            for j in 0..4 {
+                let top = ((bits >> (4 * j)) & 0xf) as u8;
+                blk[49 + 2 * j] = (blk[49 + 2 * j] & 0x0f) | (top << 4);
+            }
         }
-    } else {
-        blk[..2].copy_from_slice(&bits.to_le_bytes());
+        [d, ..] => blk[*d..d + 2].copy_from_slice(&bits.to_le_bytes()),
     }
 }
 
@@ -139,9 +140,9 @@ pub fn synth_rows(fmt: IqFormat) -> Result<Vec<u8>, GateError> {
 /// `dequantize_row_iq2_s`, `dequantize_row_iq1_s` and `dequantize_row_iq1_m`
 /// (`ggml-quants.c:3747`, `:3854`, `:3879`) that is the gate's own, written from
 /// the C and not from the card rule: the f32 products are the C's, left to
-/// right (`dl·(grid + delta)` and `dl·grid·(±1)`). `gguf::dequant_row` has no
-/// decode for those three until the host decode lands, and a port of it then
-/// would be a second reading of the same C.
+/// right (`dl·(grid + delta)` and `dl·grid·(±1)`). `gguf::dequant_row`'s decode
+/// is a second reading of the same C, and `gate_iq_sel`'s dense clause holds the
+/// two to one another bit for bit.
 pub fn ref_dequant(fmt: IqFormat, bytes: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
     let bb = fmt.block_bytes();
     let half = |b: &[u8], at: usize| half_to_f32(u16::from_le_bytes([b[at], b[at + 1]]));

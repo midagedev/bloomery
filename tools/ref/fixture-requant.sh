@@ -38,6 +38,10 @@
 # the rules go to --tensor-type-file, one `^name$=type` a line (the same rules, whose pattern and type words mainline reads as ik's
 # --custom-q does), where ik's takes them as --custom-q; step 4 holds the written file to the fixture either way, so a quantizer that
 # re-quantized a tensor whose rule names its own type is refused there by name.
+# REQUANT_SRC names a GGUF to requantize in the family's fixture's place: one whole file of the family's architecture, for a family
+# whose fixture is a checkpoint folder (muse-glimmer's glimgsq, of the cut tools/ref/glimmer-q4k-cut.py writes). The variant goes to
+# fixture-variants/TAG/<the file's directory name>/<stem>-TAG.gguf, and a gate reads it there by that path
+# (refset::fixture::variant_dir), not through BLOOMERY_FIXTURE_VARIANT. Such a file records no card budget; step 3 then says so.
 set -euo pipefail
 HERE=${BASH_SOURCE[0]%/*}
 REPO=$(cd "$HERE/../.." && pwd)
@@ -56,26 +60,37 @@ case ${REQUANT_BOUND:-1500} in '' | *[!0-9]* | 0*) die "REQUANT_BOUND is whole s
 source "$HERE/ref-paths.sh"
 # shellcheck source=tools/ref/lease.sh
 source "$HERE/lease.sh"
-[ -n "$FIXTURE_FILE" ] || die "the $FAMILY profile has no fixture file to requantize" 66
-SRC=$FIXTURE_FILE
+SRC=${REQUANT_SRC:-$FIXTURE_FILE}
+[ -n "$SRC" ] || die "the $FAMILY profile has no fixture file to requantize" 66
+case $SRC in *.gguf) ;; *) die "$SRC is no GGUF file: the $FAMILY fixture is a folder, REQUANT_SRC names the file to requantize" 66 ;; esac
+[ -f "$SRC" ] || die "$SRC is not there" 66
 # The variant's directory, from the one owner of the path: the same file read for the tag, which also refuses a tag the table does
 # not name or one of another family.
 OUT=$(BLOOMERY_MODEL=$FAMILY FIXTURE_NEW=1 BLOOMERY_FIXTURE_VARIANT=$TAG bash -c '. "$1" && printf %s "$FIXTURE_DIR"' _ "$HERE/ref-paths.sh") ||
   die "ref-paths.sh refused the variant $TAG of $FAMILY" 64
 [ -n "$OUT" ] || die "ref-paths.sh named no directory for the variant $TAG of $FAMILY" 64
+[ -z "${REQUANT_SRC:-}" ] || OUT=${OUT%/*}/$(basename "$(dirname "$SRC")")
 [ ! -e "$OUT" ] || die "$OUT exists; a variant is never written over (remove it by hand to make it again)" 73
 TMP=$OUT.tmp.$$
 STEM=$(basename "$SRC" | sed -E 's/-[0-9]{5}-of-[0-9]{5}\.gguf$//')
-[ "$STEM" != "$(basename "$SRC")" ] || die "$SRC is not a first shard named <stem>-0000N-of-0000M.gguf" 65
+if [ "$STEM" = "$(basename "$SRC")" ]; then
+  [ -n "${REQUANT_SRC:-}" ] || die "$SRC is not a first shard named <stem>-0000N-of-0000M.gguf" 65
+  STEM=${STEM%.gguf}
+fi
 QUANT=${REQUANT_QUANT:-$IK/build/bin/llama-quantize}
 [ -x "$QUANT" ] || die "no llama-quantize at $QUANT (the $FAMILY profile's ik tree, or REQUANT_QUANT)" 2
 case ${REQUANT_FLAVOR:-ik} in ik | mainline) ;; *) die "REQUANT_FLAVOR is ik or mainline, got ${REQUANT_FLAVOR}" ;; esac
 
-# Disk: the variant is smaller than its source; the source's bytes are the bound asked for.
-NEED=$(find "$(dirname "$SRC")" -maxdepth 1 -name '*.gguf' -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }')
+# Disk: the variant of a family's fixture is smaller than its source; the source's bytes are the bound asked for. A REQUANT_SRC's
+# map may widen a tensor: BF16 is 3.6 times a Q4_K tensor's bytes, so four times the file.
+if [ -n "${REQUANT_SRC:-}" ]; then
+  NEED=$((4 * $(stat -c %s "$SRC")))
+else
+  NEED=$(find "$(dirname "$SRC")" -maxdepth 1 -name '*.gguf' -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }')
+fi
 mkdir -p "$(dirname "$OUT")"
 FREE=$(df --output=avail -B1 "$(dirname "$OUT")" | tail -1 | tr -d ' ')
-[ "$FREE" -gt "$NEED" ] || die "$FREE bytes free under $(dirname "$OUT"), the source is $NEED" 74
+[ "$FREE" -gt "$NEED" ] || die "$FREE bytes free under $(dirname "$OUT"), the requant asks for $NEED" 74
 
 LOG=$REPO/target/fixture-requant-$TAG.log
 mkdir -p "$REPO/target"
@@ -90,7 +105,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-echo "fixture-requant.sh: $FAMILY $TAG: $SRC -> $OUT (source $NEED bytes, $FREE free)"
+echo "fixture-requant.sh: $FAMILY $TAG: $SRC -> $OUT (at most $NEED bytes, $FREE free)"
 (cd "$REPO" && cargo build --release -p bloomery-model-hf --bin fixture >&2)
 FIXTURE_BIN=$REPO/target/release/fixture
 TABLE=$REPO/tools/fixture-variants.tsv
@@ -131,6 +146,7 @@ echo "fixture-requant.sh: llama-quantize done in $(($(date +%s) - START)) s; log
 grep -c 'converting to' "$LOG" | xargs echo "fixture-requant.sh: tensors the quantizer converted:"
 
 FIRSTS=("$TMP"/*-00001-of-*.gguf)
+[ -e "${FIRSTS[0]}" ] || FIRSTS=("$TMP/$STEM-$TAG.gguf")
 [ "${#FIRSTS[@]}" = 1 ] && [ -e "${FIRSTS[0]}" ] || die "$TMP holds no single first shard (${FIRSTS[*]})" 65
 FIRST=${FIRSTS[0]}
 # The variant's budget is its own file's plan, planned and recorded before the check holds it there.

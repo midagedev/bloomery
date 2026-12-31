@@ -655,7 +655,7 @@ pub(crate) fn dp4_all(w: &[u32; 8], x: &[u32; 8]) -> i32 {
 
 /// `Σ x[i]`'s bytes over words `0 .. 4` and `4 .. 8`: `dp4a` against ones.
 #[inline(always)]
-fn byte_sum_halves(x: &[u32; 8]) -> (i32, i32) {
+pub(crate) fn byte_sum_halves(x: &[u32; 8]) -> (i32, i32) {
     const ONE: u32 = 0x0101_0101;
     let lo = dp4a_s32(
         ONE,

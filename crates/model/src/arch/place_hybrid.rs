@@ -3873,13 +3873,13 @@ mod tests {
             assert_eq!(arms(ty), (k, k), "{ty}");
         }
         // PIN(2026-12-24): Q3_K with Q6_K, a down and no gate·up (`q3k_down_sel`).
-        for ty in [GgmlType::Q3_K, GgmlType::Q6_K] {
+        // PIN(2026-12-31): Q2_K with them (`q2_k_gemv_sel`).
+        for ty in [GgmlType::Q2_K, GgmlType::Q3_K, GgmlType::Q6_K] {
             assert_eq!(arms(ty), (None, k), "{ty}");
         }
         for ty in [
             GgmlType::Q8_0,
             GgmlType::IQ4_NL,
-            GgmlType::Q2_K,
             GgmlType::F32,
             GgmlType::BF16,
         ] {

@@ -1019,6 +1019,8 @@ mod tests {
             dense::SiteTy::Q5K,
             dense::SiteTy::Q6K,
             dense::SiteTy::Iq4Xs,
+            dense::SiteTy::Iq3S,
+            dense::SiteTy::Q2_0,
             dense::SiteTy::Nvfp4,
         ];
         let f32_rows = [

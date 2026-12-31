@@ -436,6 +436,123 @@ impl EmbedSb for Iq4xsRows {
     }
 }
 
+/// The int8 weight `j` (0..8) of an i-quant group given as its two value-order
+/// words.
+#[inline(always)]
+fn group_value((lo, hi): (u32, u32), j: usize) -> i32 {
+    i32::from(((if j < 4 { lo } else { hi }) >> (8 * (j & 3))) as u8 as i8)
+}
+
+/// IQ3_S (110 bytes: the f16 `d`, 64 `qs` bytes, 8 `qh`, 32 `signs`, 4
+/// `scales`; a super-block starts 0 or 2 mod 4 in a row of an even count of
+/// them, so every field is read by byte): value `32·ib + 4m + j` takes the
+/// `IQ3S_GRID` entry qs byte `8·ib + m` names with bit `m` of `qh[ib]` as bit 8,
+/// the sign bit `4(m % 2) + j` of `signs[4·ib + m / 2]` and the scale nibble `s`
+/// of sub-block `ib` ([`crate::iq::iq3s_group`]). The value is `d · ((2s + 1)
+/// · g)`: every product of the reference's order is exact in f32, and so is
+/// this one.
+pub struct Iq3sRows;
+
+impl EmbedSb for Iq3sRows {
+    const BYTES: usize = 110;
+
+    #[inline(always)]
+    unsafe fn value(w: &[u32], base: usize, v: usize) -> f32 {
+        let ib = v >> 5;
+        let m = (v >> 2) & 6;
+        // SAFETY: every byte is base + 0..=109 < 4 * w.len() by this fn's
+        // `# Safety`.
+        let (i0, i1, qh, sg, sc, d0, d1) = unsafe {
+            (
+                stream_byte(w, base + 2 + 8 * ib + m),
+                stream_byte(w, base + 3 + 8 * ib + m),
+                stream_byte(w, base + 66 + ib),
+                stream_byte(w, base + 74 + 4 * ib + (m >> 1)),
+                stream_byte(w, base + 106 + (ib >> 1)),
+                stream_byte(w, base),
+                stream_byte(w, base + 1),
+            )
+        };
+        let g = group_value(crate::iq::iq3s_group(i0 | (i1 << 8), qh >> m, 0, sg), v & 7);
+        let ls = 2 * ((sc >> (4 * (ib & 1))) & 15) as i32 + 1;
+        half_to_f32((d0 | (d1 << 8)) as u16) * (ls * g) as f32
+    }
+}
+
+/// IQ2_S (82 bytes: the f16 `d`, 32 grid index bytes, 32 sign bytes, 8 `qh`, 8
+/// `scales`; read by byte as [`Iq3sRows`]): value `32·ib + 8l + j` takes the
+/// `IQ2S_GRID` entry index byte `4·ib + l` names with bits `2l..2l+1` of
+/// `qh[ib]` as bits 8 and 9, the sign bit `j` of sign byte `4·ib + l`
+/// ([`crate::iq::iq2s_group`]) and nibble `l / 2` of `scales[ib]`. The value is
+/// `(d / 8) · ((2s + 1) · g)`, exact as the reference's products are.
+pub struct Iq2sRows;
+
+impl EmbedSb for Iq2sRows {
+    const BYTES: usize = 82;
+
+    #[inline(always)]
+    unsafe fn value(w: &[u32], base: usize, v: usize) -> f32 {
+        let ib = v >> 5;
+        let l = (v >> 3) & 3;
+        // SAFETY: every byte is base + 0..=81 < 4 * w.len() by this fn's
+        // `# Safety`.
+        let (i, sg, qh, sc, d0, d1) = unsafe {
+            (
+                stream_byte(w, base + 2 + 4 * ib + l),
+                stream_byte(w, base + 34 + 4 * ib + l),
+                stream_byte(w, base + 66 + ib),
+                stream_byte(w, base + 74 + ib),
+                stream_byte(w, base),
+                stream_byte(w, base + 1),
+            )
+        };
+        let index = i | (((qh >> (2 * l)) & 3) << 8);
+        let g = group_value(crate::iq::iq2s_group(index, sg), v & 7);
+        let ls = 2 * ((sc >> (4 * (l >> 1))) & 15) as i32 + 1;
+        half_to_f32((d0 | (d1 << 8)) as u16) * 0.125 * (ls * g) as f32
+    }
+}
+
+/// IQ1_M (56 bytes: 32 grid index bytes, 16 `qh`, four u16 `sc`; whole words):
+/// value `32·ib + 8l + j` takes the `IQ1S_GRID` entry index byte `4·ib + l`
+/// names with the low three bits of nibble `l % 2` of `qh[2·ib + l / 2]` as bits
+/// 8..10 and that nibble's bit 3 as its delta sign ([`crate::iq::iq1_group`]: the
+/// weight `8g ± 1`), and the 3-bit scale at bit `6(ib % 2) + 3(l / 2)` of
+/// `sc[ib / 2]`; `d` is the top nibbles of `sc[0..4]`, low first. The value is
+/// `(d / 8) · ((2s + 1) · (8g ± 1))`, exact as the reference's products are.
+pub struct Iq1mRows;
+
+impl EmbedSb for Iq1mRows {
+    const BYTES: usize = 56;
+
+    #[inline(always)]
+    unsafe fn value(w: &[u32], base: usize, v: usize) -> f32 {
+        let wk = base >> 2;
+        let ib = v >> 5;
+        let l = (v >> 3) & 3;
+        // SAFETY: the bytes are base + 0..=47 and the words wk + 12 and wk + 13,
+        // inside `w` by this fn's `# Safety`.
+        let (i, h, s0, s1) = unsafe {
+            (
+                stream_byte(w, base + 4 * ib + l),
+                stream_byte(w, base + 32 + 2 * ib + (l >> 1)),
+                *w.get_unchecked(wk + 12),
+                *w.get_unchecked(wk + 13),
+            )
+        };
+        let nib = h >> (4 * (l & 1));
+        let index = i | ((nib & 7) << 8);
+        let g = group_value(crate::iq::iq1_group(index, nib & 8 != 0), v & 7);
+        let sc = (if ib < 4 { s0 } else { s1 }) >> (16 * ((ib >> 1) & 1));
+        let ls = 2 * ((sc >> (6 * (ib & 1) + 3 * (l >> 1))) & 7) as i32 + 1;
+        let d = ((s0 >> 12) & 0x000f)
+            | ((s0 >> 24) & 0x00f0)
+            | ((s1 >> 4) & 0x0f00)
+            | ((s1 >> 16) & 0xf000);
+        half_to_f32(d as u16) * 0.125 * (ls * g) as f32
+    }
+}
+
 /// IQ4_NL (eight 18-byte blocks = 144 bytes = 36 whole words per 256 values):
 /// value `v` (0..256) sits in block `v / 32` at byte `base + 18 * (v / 32)`,
 /// decoded by [`iq4nl_embed_value`].
@@ -1251,6 +1368,150 @@ mod elem_kernels {
         // SAFETY: the launch contract is the body's (136 = Iq4xsRows::BYTES).
         unsafe {
             embed_rows_sb::<Iq4xsRows>(
+                i,
+                (w, ids, pos0),
+                (first, n_rows, n_sb),
+                fault,
+                &mut y,
+                &mut pos,
+                &mut n_keys,
+            );
+        }
+    }
+
+    /// Dequantize `ids.len()` rows of the IQ3_S embedding table `w` (`110 ·
+    /// n_sb` bytes per row, an even count of super-blocks so a row is whole words) into `y` with their positions and
+    /// live key counts ([`embed_rows_sb`] over [`Iq3sRows`]), as
+    /// `embed_rows_q4k`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            4 * w.len() >= 110 * n_sb * n_rows,
+            y.len() >= 256 * n_sb * ids.len(),
+            pos0.len() >= 1,
+            pos.len() >= ids.len(),
+            n_keys.len() >= ids.len()
+        )
+    )]
+    pub fn embed_rows_iq3s(
+        w: &[u32],
+        ids: &[u32],
+        pos0: &[u32],
+        first: u32,
+        n_rows: u32,
+        n_sb: u32,
+        fault: FaultSink,
+        mut y: DisjointSlice<f32>,
+        mut pos: DisjointSlice<u32>,
+        mut n_keys: DisjointSlice<u32>,
+    ) {
+        let i = thread::index_1d().get();
+        // SAFETY: the launch contract is the body's (110 = Iq3sRows::BYTES).
+        unsafe {
+            embed_rows_sb::<Iq3sRows>(
+                i,
+                (w, ids, pos0),
+                (first, n_rows, n_sb),
+                fault,
+                &mut y,
+                &mut pos,
+                &mut n_keys,
+            );
+        }
+    }
+
+    /// Dequantize `ids.len()` rows of the IQ2_S embedding table `w` (`82 ·
+    /// n_sb` bytes per row, an even count of super-blocks so a row is whole words) into `y` with their positions and
+    /// live key counts ([`embed_rows_sb`] over [`Iq2sRows`]), as
+    /// `embed_rows_q4k`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            4 * w.len() >= 82 * n_sb * n_rows,
+            y.len() >= 256 * n_sb * ids.len(),
+            pos0.len() >= 1,
+            pos.len() >= ids.len(),
+            n_keys.len() >= ids.len()
+        )
+    )]
+    pub fn embed_rows_iq2s(
+        w: &[u32],
+        ids: &[u32],
+        pos0: &[u32],
+        first: u32,
+        n_rows: u32,
+        n_sb: u32,
+        fault: FaultSink,
+        mut y: DisjointSlice<f32>,
+        mut pos: DisjointSlice<u32>,
+        mut n_keys: DisjointSlice<u32>,
+    ) {
+        let i = thread::index_1d().get();
+        // SAFETY: the launch contract is the body's (82 = Iq2sRows::BYTES).
+        unsafe {
+            embed_rows_sb::<Iq2sRows>(
+                i,
+                (w, ids, pos0),
+                (first, n_rows, n_sb),
+                fault,
+                &mut y,
+                &mut pos,
+                &mut n_keys,
+            );
+        }
+    }
+
+    /// Dequantize `ids.len()` rows of the IQ1_M embedding table `w` (`56 ·
+    /// n_sb` bytes per row, whole words) into `y` with their positions and
+    /// live key counts ([`embed_rows_sb`] over [`Iq1mRows`]), as
+    /// `embed_rows_q4k`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            4 * w.len() >= 56 * n_sb * n_rows,
+            y.len() >= 256 * n_sb * ids.len(),
+            pos0.len() >= 1,
+            pos.len() >= ids.len(),
+            n_keys.len() >= ids.len()
+        )
+    )]
+    pub fn embed_rows_iq1m(
+        w: &[u32],
+        ids: &[u32],
+        pos0: &[u32],
+        first: u32,
+        n_rows: u32,
+        n_sb: u32,
+        fault: FaultSink,
+        mut y: DisjointSlice<f32>,
+        mut pos: DisjointSlice<u32>,
+        mut n_keys: DisjointSlice<u32>,
+    ) {
+        let i = thread::index_1d().get();
+        // SAFETY: the launch contract is the body's (56 = Iq1mRows::BYTES).
+        unsafe {
+            embed_rows_sb::<Iq1mRows>(
                 i,
                 (w, ids, pos0),
                 (first, n_rows, n_sb),
@@ -3820,10 +4081,11 @@ impl ElemKernels {
     /// rows dequantized token-major into `args.y`, bit-identical to
     /// `gguf::quant::dequant_row`, with each row's position and live key
     /// count. Q4_K runs `embed_rows_q4k`, Q5_K `embed_rows_q5k` (44 words a
-    /// super-block), IQ4_XS `embed_rows_iq4xs` (34 words a super-block), Q3_K
-    /// `embed_rows_q3k` (110 bytes a super-block) and Q6_K `embed_rows_q6k`
-    /// (210 bytes a super-block), each of those two with an even count of them
-    /// a row so a row is whole words; any other type, or a table whose rows
+    /// super-block), IQ4_XS `embed_rows_iq4xs` (34 words a super-block), IQ1_M
+    /// `embed_rows_iq1m` (14 words a super-block), Q3_K `embed_rows_q3k` (110
+    /// bytes a super-block), IQ3_S `embed_rows_iq3s` (110), IQ2_S
+    /// `embed_rows_iq2s` (82) and Q6_K `embed_rows_q6k` (210), each of those four
+    /// with an even count of them a row so a row is whole words; any other type, or a table whose rows
     /// are not whole super-blocks of it, is refused by name.
     /// Asynchronous, allocation-free, capturable.
     pub fn enqueue_embed_rows_kquant(
@@ -3840,13 +4102,16 @@ impl ElemKernels {
             GgmlType::Q5_K => Q5kRows::BYTES,
             GgmlType::Q6_K => Q6kRows::BYTES,
             GgmlType::IQ4_XS => Iq4xsRows::BYTES,
+            GgmlType::IQ3_S => Iq3sRows::BYTES,
+            GgmlType::IQ2_S => Iq2sRows::BYTES,
+            GgmlType::IQ1_M => Iq1mRows::BYTES,
             GgmlType::IQ4_NL => Iq4nlRows::BYTES,
             other => {
                 return Err(GpuError::shape(
                     what,
                     format!(
                         "a {other} table: the embedding lookups read Q3_K, Q4_K, Q5_K, Q6_K, \
-                         IQ4_XS and IQ4_NL rows"
+                         IQ1_M, IQ2_S, IQ3_S, IQ4_XS and IQ4_NL rows"
                     ),
                 ));
             }
@@ -3903,92 +4168,34 @@ impl ElemKernels {
         let n_rows = launch_u32(what, "w.rows()", w.rows())?;
         let n_sb = launch_u32(what, "n_sb", n_sb)?;
         let fault = crate::sink_over(&self.fault, LAYER_NONE);
+        macro_rules! rows {
+            ($prepare:ident, $entry:ident) => {{
+                let prep = self.module.$prepare(cfg)?;
+                self.module.$entry(
+                    stream,
+                    &prep,
+                    w.buf(),
+                    ids,
+                    pos0,
+                    first,
+                    n_rows,
+                    n_sb,
+                    fault,
+                    y,
+                    pos,
+                    n_keys,
+                )?;
+            }};
+        }
         match ty {
-            GgmlType::Q3_K => {
-                let prep = self.module.prepare_embed_rows_q3k(cfg)?;
-                self.module.embed_rows_q3k(
-                    stream,
-                    &prep,
-                    w.buf(),
-                    ids,
-                    pos0,
-                    first,
-                    n_rows,
-                    n_sb,
-                    fault,
-                    y,
-                    pos,
-                    n_keys,
-                )?;
-            }
-            GgmlType::Q5_K => {
-                let prep = self.module.prepare_embed_rows_q5k(cfg)?;
-                self.module.embed_rows_q5k(
-                    stream,
-                    &prep,
-                    w.buf(),
-                    ids,
-                    pos0,
-                    first,
-                    n_rows,
-                    n_sb,
-                    fault,
-                    y,
-                    pos,
-                    n_keys,
-                )?;
-            }
-            GgmlType::IQ4_XS => {
-                let prep = self.module.prepare_embed_rows_iq4xs(cfg)?;
-                self.module.embed_rows_iq4xs(
-                    stream,
-                    &prep,
-                    w.buf(),
-                    ids,
-                    pos0,
-                    first,
-                    n_rows,
-                    n_sb,
-                    fault,
-                    y,
-                    pos,
-                    n_keys,
-                )?;
-            }
-            GgmlType::IQ4_NL => {
-                let prep = self.module.prepare_embed_rows_iq4nl(cfg)?;
-                self.module.embed_rows_iq4nl(
-                    stream,
-                    &prep,
-                    w.buf(),
-                    ids,
-                    pos0,
-                    first,
-                    n_rows,
-                    n_sb,
-                    fault,
-                    y,
-                    pos,
-                    n_keys,
-                )?;
-            }
-            GgmlType::Q6_K => {
-                let prep = self.module.prepare_embed_rows_q6k(cfg)?;
-                self.module.embed_rows_q6k(
-                    stream,
-                    &prep,
-                    w.buf(),
-                    ids,
-                    pos0,
-                    first,
-                    n_rows,
-                    n_sb,
-                    fault,
-                    y,
-                    pos,
-                    n_keys,
-                )?;
-            }
+            GgmlType::Q3_K => rows!(prepare_embed_rows_q3k, embed_rows_q3k),
+            GgmlType::Q5_K => rows!(prepare_embed_rows_q5k, embed_rows_q5k),
+            GgmlType::Q6_K => rows!(prepare_embed_rows_q6k, embed_rows_q6k),
+            GgmlType::IQ4_XS => rows!(prepare_embed_rows_iq4xs, embed_rows_iq4xs),
+            GgmlType::IQ4_NL => rows!(prepare_embed_rows_iq4nl, embed_rows_iq4nl),
+            GgmlType::IQ3_S => rows!(prepare_embed_rows_iq3s, embed_rows_iq3s),
+            GgmlType::IQ2_S => rows!(prepare_embed_rows_iq2s, embed_rows_iq2s),
+            GgmlType::IQ1_M => rows!(prepare_embed_rows_iq1m, embed_rows_iq1m),
             other => {
                 return Err(GpuError::shape(
                     what,

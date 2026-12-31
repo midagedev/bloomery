@@ -17,7 +17,8 @@ entry in; a 2-D tensor has ne[2] = 1).
   flat-imatrix.py --self-test
 
 CUSTOM_Q is the `--custom-q` argument `fixture variant-rules` prints: `^<escaped name>$=<type>` rules joined
-by commas. Every shard of SOURCE's `<stem>-0000N-of-0000M.gguf` set is read for its tensor dims.
+by commas. Every shard of SOURCE's `<stem>-0000N-of-0000M.gguf` set is read for its tensor dims; a SOURCE not named
+as a shard is one whole file.
 
 The matrix is part of the variant's identity: its bytes shape the quantized tensors, and the file's own
 `quantize.imatrix.*` keys name only a path. The variant's row in tools/fixture-variants.tsv carries the matrix's id,
@@ -107,8 +108,10 @@ def tensor_dims(path):
 
 def shards(first):
     m = re.match(r"^(.*)-00001-of-(\d{5})\.gguf$", first)
+    if not m and first.endswith(".gguf") and not re.search(r"-\d{5}-of-\d{5}\.gguf$", first):
+        return [first]
     if not m:
-        raise ValueError(f"{first} is not a first shard named <stem>-00001-of-0000M.gguf")
+        raise ValueError(f"{first} is neither a first shard named <stem>-00001-of-0000M.gguf nor one whole .gguf file")
     files = sorted(glob.glob(f"{m.group(1)}-?????-of-{m.group(2)}.gguf"))
     if len(files) != int(m.group(2)):
         raise ValueError(f"{first}: found {len(files)} shards, the name says {m.group(2)}")

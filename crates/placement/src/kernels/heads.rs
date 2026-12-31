@@ -47,6 +47,7 @@ const fn sel_up(entry: DownEntry) -> Option<SelUp> {
         | DownEntry::Iq3s
         | DownEntry::Iq4xs => Some(SelUp::IQuant),
         DownEntry::Q3k
+        | DownEntry::Q2k
         | DownEntry::Q5_0
         | DownEntry::Q5_1
         | DownEntry::Q8_0

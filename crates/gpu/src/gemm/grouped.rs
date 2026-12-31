@@ -6,7 +6,8 @@
 //! Numeric contract. The weights are the file's super-blocks, decoded to the
 //! integers ggml's `dequantize_row_*` multiplies: Q4_K and Q5_K codes `q`
 //! (0..15, 0..31) with a 6-bit scale `sc` and min `m` per 32 values, the
-//! value `d·sc·q − dmin·m`; Q6_K `q − 32` with an int8 scale per 16 values,
+//! value `d·sc·q − dmin·m`; Q2_K codes `q` (0..3) with a 4-bit scale and min
+//! per 16 values, the same value; Q6_K `q − 32` with an int8 scale per 16 values,
 //! `d·sc·(q − 32)`; Q3_K `q` in −4..3 with a 6-bit scale per 16 values
 //! stored +32, `d·(sc − 32)·q`; IQ2_XXS the signed `iq2xxs_grid` values its
 //! index bytes name (magnitudes up to 43), each 32-value sub-block scaled by
@@ -33,7 +34,9 @@
 //! and the code sums `s8` per 32. Inside one 128-value block every product
 //! is an integer. The tensor cores multiply codes (`m16n8k32` per 32-value
 //! sub-block for Q4_K, Q5_K, IQ2_XXS, IQ3_XXS, IQ3_S, IQ1_S and IQ4_XS; two `m16n8k16` per
-//! 32 values, one per 16-value scale, for Q6_K, Q3_K, IQ2_XS, IQ2_S and IQ1_M), each i32 result is
+//! 32 values, one per 16-value scale, for Q6_K, Q3_K, IQ2_XS, IQ2_S and IQ1_M; for Q2_K two
+//! `m16n8k32`, over the bytes `sc·q` (at most 45) and over the bytes `m`, whose results are its
+//! `isum` and `imin` terms themselves), each i32 result is
 //! multiplied by its sub-block scale into `isum = Σ sc·(q·a)`, and for Q4_K
 //! and Q5_K the min term is `imin = Σ m·s8`; every one of these is exact in
 //! i32 — `|isum|` over a block's four sub-blocks is at most
@@ -41,7 +44,7 @@
 //! for IQ3_XXS, `4·31·32·15·127 < 2^31` for IQ3_S, `4·15·32·9·127 < 2^31` for
 //! IQ1_S and IQ1_M and `4·32·32·127·127 < 2^31` for IQ4_XS. The block then enters the f32 accumulator in this order, which is
 //! the gate: `acc = fma(d8, fma(−dmin, f32(imin), d·f32(isum)), acc)` for
-//! Q4_K and Q5_K, `acc = fma(d8, d·f32(isum), acc)` for Q6_K, Q3_K, IQ3_S and
+//! Q4_K, Q5_K and Q2_K, `acc = fma(d8, d·f32(isum), acc)` for Q6_K, Q3_K, IQ3_S and
 //! IQ4_XS, `acc = fma(d8, (d/4)·f32(isum), acc)` for IQ3_XXS (`d/4` exact in
 //! f32), `acc = fma(d8, (d/8)·f32(isum), acc)` for IQ2_XXS, IQ2_XS, IQ2_S,
 //! IQ1_S and IQ1_M (`d/8` exact in f32), blocks in increasing k. Intermediate products outside the F32
@@ -70,7 +73,7 @@
 //! slab's weight words with them, in the same copy group — per row the
 //! super-block's header at its first half and the half's sixteen qs words —
 //! and each warp reads its own rows' words from there, the header once per
-//! super-block; a Q5_K, Q6_K, Q3_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S or IQ4_XS warp reads
+//! super-block; a Q5_K, Q6_K, Q3_K, Q2_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S or IQ4_XS warp reads
 //! its own rows' weight bytes from global memory straight into its `mma`
 //! fragments at the head of each step — the IQ2_XXS and IQ3_XXS decodes read
 //! their grid entries from `iq.rs`'s `GRID2XXS` and `GRID3` device globals (one
@@ -219,9 +222,10 @@ const _: () = assert!((GEMM_BN * 8).is_multiple_of(GEMM_THREADS));
 const _: () = assert!(WT_ROW_W % 8 == 4 && WT_ROW_W == 4 + 16 && GEMM_THREADS == 2 * GEMM_BM);
 
 // Bytes of one 256-value super-block of each type, as the file stores it
-// (ggml's `block_q3_K` .. `block_q6_K`, `block_iq2_xxs`, `block_iq2_xs`,
+// (ggml's `block_q2_K` .. `block_q6_K`, `block_iq2_xxs`, `block_iq2_xs`,
 // `block_iq2_s`, `block_iq1_s`, `block_iq1_m`, `block_iq3_xxs`, `block_iq3_s`,
 // `block_iq4_xs`).
+pub(super) const Q2K_SB_BYTES: usize = 84;
 pub(super) const Q3K_SB_BYTES: usize = 110;
 pub(super) const Q4K_SB_BYTES: usize = 144;
 const Q5K_SB_BYTES: usize = 176;
@@ -241,6 +245,9 @@ pub(super) const IQ4XS_SB_WORDS: usize = 34;
 // stack in (`sb_units`); the Q6_K and Q3_K entries address bytes.
 pub(super) const Q4K_SB_WORDS: usize = Q4K_SB_BYTES / 4;
 pub(super) const Q5K_SB_WORDS: usize = Q5K_SB_BYTES / 4;
+// A Q2_K one in words too: 84 bytes are whole words.
+pub(super) const Q2K_SB_WORDS: usize = Q2K_SB_BYTES / 4;
+const _: () = assert!(4 * Q2K_SB_WORDS == Q2K_SB_BYTES);
 const _: () = assert!(4 * Q4K_SB_WORDS == Q4K_SB_BYTES && 4 * Q5K_SB_WORDS == Q5K_SB_BYTES);
 const _: () = assert!(4 * IQ4XS_SB_WORDS == 136);
 // The entries' launch contracts spell these out as literals: `requires`
@@ -248,6 +255,7 @@ const _: () = assert!(4 * IQ4XS_SB_WORDS == 136);
 const _: () = assert!(
     Q4K_SB_WORDS == 36
         && Q5K_SB_WORDS == 44
+        && Q2K_SB_WORDS == 21
         && Q6K_SB_BYTES == 210
         && Q3K_SB_BYTES == 110
         && IQ2XXS_SB_BYTES == 66
@@ -305,6 +313,7 @@ const _: () = assert!(
 /// The K-quant and i-quant weight types the GEMM decodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GemmWeight {
+    Q2K,
     Q3K,
     Q4K,
     Q5K,
@@ -341,6 +350,7 @@ impl GemmWeight {
     /// GEMM's; `None` for the 32-value GEMM's entries (`Gemm32Weight`).
     pub(crate) const fn of_entry(entry: GemmEntry) -> Option<GemmWeight> {
         match entry {
+            GemmEntry::Q2k => Some(GemmWeight::Q2K),
             GemmEntry::Q3k => Some(GemmWeight::Q3K),
             GemmEntry::Q4k => Some(GemmWeight::Q4K),
             GemmEntry::Q5k => Some(GemmWeight::Q5K),
@@ -367,6 +377,7 @@ impl GemmWeight {
     #[must_use]
     pub const fn block_bytes(self) -> usize {
         match self {
+            GemmWeight::Q2K => Q2K_SB_BYTES,
             GemmWeight::Q3K => Q3K_SB_BYTES,
             GemmWeight::Q4K => Q4K_SB_BYTES,
             GemmWeight::Q5K => Q5K_SB_BYTES,
@@ -379,6 +390,26 @@ impl GemmWeight {
             GemmWeight::Iq3Xxs => IQ3XXS_SB_BYTES,
             GemmWeight::Iq3S => IQ3S_SB_BYTES,
             GemmWeight::Iq4Xs => 4 * IQ4XS_SB_WORDS,
+        }
+    }
+
+    /// Whether the type has a BF16 store ([`GemmKernels::enqueue_gemm_bf16`]).
+    #[must_use]
+    pub const fn stores_bf16(self) -> bool {
+        match self {
+            GemmWeight::Q3K
+            | GemmWeight::Q4K
+            | GemmWeight::Q5K
+            | GemmWeight::Q6K
+            | GemmWeight::Iq4Xs => true,
+            GemmWeight::Q2K
+            | GemmWeight::Iq2Xxs
+            | GemmWeight::Iq2Xs
+            | GemmWeight::Iq2S
+            | GemmWeight::Iq1S
+            | GemmWeight::Iq1M
+            | GemmWeight::Iq3Xxs
+            | GemmWeight::Iq3S => false,
         }
     }
 }
@@ -1305,6 +1336,121 @@ macro_rules! iq4xs_dec {
     }};
 }
 
+/// The Q2_K decode of one row's half `hh` of a super-block at word `wb`: the
+/// half's eight scale bytes (two words, sub-block `4·hh + c`'s pair in halfword
+/// `c & 1` of word `c / 2`), its code words `t` and `4 + t` (values `4t..4t+3`
+/// and `16+4t..`, sub-block `c`'s at bits `2c` of every byte), then `d | dmin <<
+/// 16`. A scale byte is one 16-value half's scale (low nibble) and min (high):
+/// `@frag` multiplies the codes by the scale in place — four bytes of at most
+/// 3 · 15 = 45, so no byte carries — and spreads the min over a fragment of its
+/// own, so one `m16n8k32` gives `isum`'s term and one `imin`'s.
+macro_rules! q2k_dec {
+    (@load $w:ident, $wb:expr, $hh:expr, $t:expr) => {{
+        let wb: usize = $wb;
+        let q = wb + 4 + 8 * $hh + $t;
+        // SAFETY: `wb` is a super-block's first word and every index is below
+        // `wb + Q2K_SB_WORDS`, inside the stack by the launch contract.
+        unsafe {
+            [
+                *$w.get_unchecked(wb + 2 * $hh),
+                *$w.get_unchecked(wb + 2 * $hh + 1),
+                *$w.get_unchecked(q),
+                *$w.get_unchecked(q + 4),
+                *$w.get_unchecked(wb + 20),
+            ]
+        }
+    }};
+    (@frag $r0:ident, $r1:ident, $pp:expr, $hh:expr) => {{
+        let f = 4 * $pp as u32;
+        let (s0, s1) = ($r0[$pp], $r1[$pp]);
+        (
+            [
+                q2k_scaled($r0[2] >> f, s0),
+                q2k_scaled($r1[2] >> f, s1),
+                q2k_scaled($r0[3] >> f, s0 >> 8),
+                q2k_scaled($r1[3] >> f, s1 >> 8),
+            ],
+            [
+                q2k_scaled($r0[2] >> (f + 2), s0 >> 16),
+                q2k_scaled($r1[2] >> (f + 2), s1 >> 16),
+                q2k_scaled($r0[3] >> (f + 2), s0 >> 24),
+                q2k_scaled($r1[3] >> (f + 2), s1 >> 24),
+            ],
+            [
+                [
+                    q2k_mins(s0),
+                    q2k_mins(s1),
+                    q2k_mins(s0 >> 8),
+                    q2k_mins(s1 >> 8),
+                ],
+                [
+                    q2k_mins(s0 >> 16),
+                    q2k_mins(s1 >> 16),
+                    q2k_mins(s0 >> 24),
+                    q2k_mins(s1 >> 24),
+                ],
+            ],
+        )
+    }};
+    (@mma $a:expr, $b0:expr, $b1:expr, $sc:ident, $par:expr, $isum:ident, $first:expr) => {{
+        // SAFETY: every lane of the warp reaches both `mma.sync` (the branch
+        // around them is on the warp's rows and the block's tile, both
+        // uniform) with its fragments in the instruction's layout.
+        let (d, m) = unsafe {
+            (
+                mma_m16n8k32_s32_s8([0; 4], $a, [$b0, $b1]),
+                mma_m16n8k32_s32_s8([0; 4], $sc[$par], [$b0, $b1]),
+            )
+        };
+        isum_add!($isum, 0, d[0], $first);
+        isum_add!($isum, 1, d[1], $first);
+        isum_add!($isum, 2, d[2], $first);
+        isum_add!($isum, 3, d[3], $first);
+        isum_add!($isum, 4, m[0], $first);
+        isum_add!($isum, 5, m[1], $first);
+        isum_add!($isum, 6, m[2], $first);
+        isum_add!($isum, 7, m[3], $first);
+    }};
+    (@rows $r0:ident, $r1:ident, $hh:expr) => {
+        [
+            [
+                half_bits_to_f32(($r0[4] & 0xffff) as u16),
+                -half_bits_to_f32(($r0[4] >> 16) as u16),
+            ],
+            [
+                half_bits_to_f32(($r1[4] & 0xffff) as u16),
+                -half_bits_to_f32(($r1[4] >> 16) as u16),
+            ],
+        ]
+    };
+    (@epi $rw:ident, $s8st:ident, $n0:expr, $dcol:ident, $isum:ident, $fold:tt) => {{
+        let _ = ($s8st, $n0);
+        fold4!(
+            $fold,
+            $rw,
+            [
+                [$isum[0] as f32, $isum[4] as f32],
+                [$isum[1] as f32, $isum[5] as f32],
+                [$isum[2] as f32, $isum[6] as f32],
+                [$isum[3] as f32, $isum[7] as f32],
+            ],
+            $dcol
+        )
+    }};
+}
+
+/// The integer sums an n-tile's step holds for the decode named: its four
+/// `isum` words, and for Q2_K the four `imin` words after them, which the other
+/// decodes with a min read off the staged `s8`.
+macro_rules! step_sums {
+    (q2k_dec) => {
+        [0i32; 8]
+    };
+    ($dec:ident) => {
+        [0i32; 4]
+    };
+}
+
 /// Stage block `h`'s codes, s8 and d8 into stage `st` of the GEMM block's
 /// shared tiles: per column the four runs of the q6 permutation at this
 /// block's eight positions (two 16-byte copies each), the four s8 of its four
@@ -1366,10 +1512,8 @@ macro_rules! gemm_stage {
     }};
 }
 
-/// Weight words of the direct entries (Q5_K, Q6_K, Q3_K, IQ2_XXS, IQ3_XXS,
-/// IQ3_S, IQ4_XS):
-/// each warp reads its
-/// two rows' raw words from global memory at the head of every step, before
+/// Weight words of the direct entries (every type but Q4_K, and Q5_K outside
+/// its raster entry): each warp reads its two rows' raw words from global memory at the head of every step, before
 /// the step's barrier. `@decl` is the rows' first units, `@head` the loads and
 /// `@after` hands them on; there is nothing to stage.
 macro_rules! wst_direct {
@@ -1649,10 +1793,9 @@ macro_rules! gemm_walk {
     }};
 }
 
-/// The step walk of Q5_K, Q3_K, IQ2_XXS, IQ3_XXS, IQ3_S and IQ4_XS: one expansion of
+/// The step walk of Q5_K, Q3_K, Q2_K and the i-quants: one expansion of
 /// [`gemm_step`], the half `hh` a runtime value and every n-tile tested
-/// against the tile's length. Only `gate_gemm` launches them, and the split
-/// walk doubles a loop's code.
+/// against the tile's length. The split walk doubles a loop's code.
 macro_rules! gemm_walk_plain {
     ($n_sb:ident, $args:tt) => {{
         let mut h = 0usize;
@@ -1710,7 +1853,7 @@ macro_rules! gemm_step {
             let (even0, odd0, sc0) = $dec!(@frag raw0, raw1, 0usize, hh);
             let (even1, odd1, sc1) = $dec!(@frag raw0, raw1, 1usize, hh);
             let rw = $dec!(@rows raw0, raw1, hh);
-            let mut isum = [0i32; 4];
+            let mut isum = step_sums!($dec);
             gemm_nts!($mode, $nx, $full, $nt_live, |nt, j0| {
                 // SAFETY: column 8*nt + g < ncols and words 8t .. 8t + 7
                 // < 32 of its block: inside this stage, 16-byte aligned,
@@ -2228,6 +2371,19 @@ pub(super) fn iq2s_lane(qs: u32, sg: u32, qh: u32, s: u32, t: u32) -> (u32, u32,
     )
 }
 
+/// The low two bits of each byte of `codes` times the scale in the low nibble of
+/// `s`, byte by byte: 3 · 15 = 45 carries out of no byte.
+#[inline(always)]
+pub(super) fn q2k_scaled(codes: u32, s: u32) -> u32 {
+    (codes & 0x0303_0303) * (s & 15)
+}
+
+/// The min in the high nibble of the low byte of `s`, in every byte of a word.
+#[inline(always)]
+pub(super) fn q2k_mins(s: u32) -> u32 {
+    ((s >> 4) & 15) * 0x0101_0101
+}
+
 /// One IQ1_S sub-block's lane-`t` decode: its two A-fragment words — the int8
 /// weights `8g ± 1` of the `IQ1S_GRID` entries its eleven-bit indices name
 /// (index byte `t/2` and `2 + t/2` of `qs`, each with bits `3g ..` of the
@@ -2541,6 +2697,7 @@ impl GemmKernels {
                     gemm_q6k_raster
                 );
             }
+            GemmWeight::Q2K => launch_gemm!(self, stream, cfg, g, a, prepare_gemm_q2k, gemm_q2k),
             GemmWeight::Q4K => launch_gemm!(self, stream, cfg, g, a, prepare_gemm_q4k, gemm_q4k),
             GemmWeight::Q5K => launch_gemm!(self, stream, cfg, g, a, prepare_gemm_q5k, gemm_q5k),
             GemmWeight::Q6K => launch_gemm!(self, stream, cfg, g, a, prepare_gemm_q6k, gemm_q6k),

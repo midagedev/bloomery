@@ -13,15 +13,17 @@
 //!    unchanged and every row's position written; a position past a u32
 //!    reads `u32::MAX`, a count too, never a wrapped value. And
 //!    `enqueue_embed_rows_kquant` on a seeded synthetic table of each type it
-//!    takes (Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS: random codes and scales, normal
-//!    f16 `d`/`dmin`, rows of an even count of super-blocks), ids on the first,
+//!    takes (Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_S, IQ2_S, IQ1_M: random codes and
+//!    scales, normal f16 `d`/`dmin`, rows of an even count of super-blocks), ids on the first,
 //!    a middle and the last row among others: every value bit for bit
 //!    against `dequant_row` on the same row, each row's position and count
 //!    as above; a Q3_K table whose rows are an odd count of super-blocks
 //!    (not whole words) is refused by name. `gate-1-1` holds `dequant_row` to
 //!    ggml's `to_float` on rows of the four K-quant types (its V2-Lite and
-//!    V4.1 sets) and `hw_dequant_matches_ggml_synthetic` on IQ4_XS's, so the
-//!    card, ours and ggml agree on each.
+//!    V4.1 sets) and `hw_dequant_matches_ggml_synthetic` on IQ4_XS's and
+//!    IQ3_S's, so the card, ours and ggml agree on each; IQ2_S's and IQ1_M's
+//!    decode is held to ggml's text by `iq_rows::ref_dequant`'s port
+//!    (`gate_iq_sel`'s clause 16).
 //! 2. Gate·up body: for a sel vector with a repeated id, slot `s` equals
 //!    `q4k_gemv` of expert `sel[s]`'s gate rows and up rows alone, combined
 //!    by `elem::swiglu` (the same `silu_mul` core), bit for bit; a rerun is
@@ -61,7 +63,9 @@
 
 use bloomery_gpu::arch::qwen3moe::experts::{CombineArgs, ExpertKernels, GateUpArgs};
 use bloomery_gpu::elem::EmbedRowsArgs;
+use bloomery_gpu::iq::IqFormat;
 use bloomery_gpu::{DeviceTensor, Fault, FaultSink, FaultSite, Gpu, LAYER_NONE, Q8Act};
+use bloomery_gpu_gates::iq_rows;
 use bloomery_gpu_gates::qwen3moe::{q4k_parts, sets};
 use bloomery_gpu_gates::rounding::gamma;
 use bloomery_gpu_gates::{
@@ -412,15 +416,19 @@ fn embed(
     Ok(ok && pass && oor_ok && sat_ok)
 }
 
-/// The K-quant types `enqueue_embed_rows_kquant` gathers, each with the
+/// The block types `enqueue_embed_rows_kquant` gathers, each with the
 /// byte offsets of its f16 fields (`d`, and `dmin` where it has one) in a
-/// super-block.
-const EMBED_TYPES: [(GgmlType, &[usize]); 5] = [
+/// super-block; none for IQ1_M, whose `d` is spread over the top nibbles of its
+/// scale halfwords ([`iq_rows::set_d`]).
+const EMBED_TYPES: [(GgmlType, &[usize]); 8] = [
     (GgmlType::Q3_K, &[108]),
     (GgmlType::Q4_K, &[0, 2]),
     (GgmlType::Q5_K, &[0, 2]),
     (GgmlType::Q6_K, &[208]),
     (GgmlType::IQ4_XS, &[0]),
+    (GgmlType::IQ3_S, &[0]),
+    (GgmlType::IQ2_S, &[0]),
+    (GgmlType::IQ1_M, &[]),
 ];
 
 /// Rows of a synthetic table, and the super-blocks (an even count: every
@@ -430,9 +438,9 @@ const SYN_SB: usize = 4;
 
 /// `rows` synthetic rows of `n_sb` super-blocks of `ty` as bytes, from a
 /// fixed-seed xorshift64: every byte random except the f16 fields at
-/// `halves`, positive normal (sign 0, exponent field 8..=20, random
-/// mantissa), so no NaN or Inf enters. Every pattern of the code and
-/// scale bytes is a valid K-quant block. `seed` must be nonzero.
+/// `halves` (IQ1_M's spread `d`), positive normal (sign 0, exponent field
+/// 8..=20, random mantissa), so no NaN or Inf enters. Every pattern of the
+/// code and scale bytes is a valid block. `seed` must be nonzero.
 fn synthetic_rows(
     (ty, halves): (GgmlType, &[usize]),
     (rows, n_sb): (usize, usize),
@@ -452,10 +460,15 @@ fn synthetic_rows(
     for _ in 0..rows * n_sb {
         let at = bytes.len();
         bytes.extend((0..block).map(|_| (next() >> 32) as u8));
-        for &h in halves {
+        let mut half = || {
             let r = next();
-            let half = (((8 + r % 13) as u16) << 10) | ((r >> 32) as u16 & 0x3ff);
-            bytes[at + h..at + h + 2].copy_from_slice(&half.to_le_bytes());
+            (((8 + r % 13) as u16) << 10) | ((r >> 32) as u16 & 0x3ff)
+        };
+        for &h in halves {
+            bytes[at + h..at + h + 2].copy_from_slice(&half().to_le_bytes());
+        }
+        if ty == GgmlType::IQ1_M {
+            iq_rows::set_d(IqFormat::Iq1M, &mut bytes[at..], half());
         }
     }
     Ok(bytes)

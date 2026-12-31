@@ -115,6 +115,15 @@ const SITES: &[SiteTy] = &[
     SiteTy::Fp8B128,
     SiteTy::Bf16,
     SiteTy::Nvfp4,
+    SiteTy::Iq1S,
+    SiteTy::Iq1M,
+    SiteTy::Iq2Xxs,
+    SiteTy::Iq2Xs,
+    SiteTy::Iq2S,
+    SiteTy::Iq3Xxs,
+    SiteTy::Iq3S,
+    SiteTy::Q2K,
+    SiteTy::Q2_0,
 ];
 
 struct Projection {
@@ -180,8 +189,8 @@ impl Projection {
         self.ty == SiteTy::Nvfp4 && acts.q32.as_ref().is_some_and(GemmAct32::has_native_form)
     }
 
-    /// Whether the projection has a gemv of `m` columns ([`site::kgemv_on`]): the K-quants, IQ4_XS
-    /// and NVFP4 at one column; past one, all but a Q6_K row of an odd super-block count, whose
+    /// Whether the projection has a gemv of `m` columns ([`site::kgemv_on`]): the K-quants, the
+    /// raw-block types and NVFP4 at one column; past one, all but a Q6_K row of an odd super-block count, whose
     /// gemv takes one column.
     fn has_gemv(&self, m: usize) -> bool {
         kgemv_order(self.ty).is_some()

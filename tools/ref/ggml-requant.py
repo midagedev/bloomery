@@ -16,6 +16,8 @@ It takes the arguments tools/ref/fixture-requant.sh gives a mainline llama-quant
                   [--override-kv KEY=str:VALUE] SOURCE_FIRST_SHARD OUT_STEM FTYPE THREADS
   ggml-requant.py --self-test        the header copy and the refusals; it loads no library
 
+A SOURCE not named as a shard is one whole file, and is written as OUT_STEM.gguf.
+
 FTYPE is read by nothing here: every tensor of the source needs a rule, and a tensor without one is refused, as is an
 argument this does not know. A tensor whose rule names its own type is copied bit for bit. Sources are the K-quants,
 Q8_0 and F32. `fixture variant-check` holds the written set to its source either way.
@@ -35,8 +37,10 @@ TYPES = {"f32": (0, 1, 4), "f16": (1, 1, 2), "q8_0": (8, 32, 34), "q2_k": (10, 2
          "q4_k": (12, 256, 144), "q5_k": (13, 256, 176), "q6_k": (14, 256, 210), "iq2_xxs": (16, 256, 66),
          "iq2_xs": (17, 256, 74), "iq3_xxs": (18, 256, 98), "iq1_s": (19, 256, 50), "iq4_nl": (20, 32, 18),
          "iq3_s": (21, 256, 110), "iq2_s": (22, 256, 82), "iq4_xs": (23, 256, 136), "iq1_m": (29, 256, 56),
-         "bf16": (30, 1, 2)}
+         "bf16": (30, 1, 2), "q2_0": (42, 64, 18)}
 BY_ID = {v[0]: k for k, v in TYPES.items()}
+# The values a thread takes at a time.
+JOB_VALUES = 1 << 22
 WIDEN = {"q2_k": "dequantize_row_q2_K", "q3_k": "dequantize_row_q3_K", "q4_k": "dequantize_row_q4_K",
          "q5_k": "dequantize_row_q5_K", "q6_k": "dequantize_row_q6_K", "q8_0": "dequantize_row_q8_0"}
 
@@ -202,11 +206,20 @@ class Ggml:
         return out.raw
 
 
+def row_jobs(parts, rows, width):
+    """[(matrix, first row, rows)] in the file's order: a matrix in runs of about JOB_VALUES values. Every type here is quantized
+    a row at a time, and llama-quantize's own threads cut a matrix so too: the bytes are the whole matrix's."""
+    run = max(1, JOB_VALUES // width)
+    return [(m, at, min(run, rows - at)) for m in range(parts) for at in range(0, rows, run)]
+
+
 def shards(first):
-    m = re.match(r"^(.*)-00001-of-(\d{5})\.gguf$", first)
-    if not m:
-        raise ValueError(f"{first} is not a first shard named <stem>-00001-of-0000M.gguf")
-    n = int(m.group(2))
+    m = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", first)
+    if not m and first.endswith(".gguf"):
+        return [(first, ".gguf")]
+    if not m or int(m.group(2)) != 1:
+        raise ValueError(f"{first} is neither a first shard named <stem>-00001-of-0000M.gguf nor one whole .gguf file")
+    n = int(m.group(3))
     return [(f"{m.group(1)}-{i:05}-of-{n:05}.gguf", f"-{i:05}-of-{n:05}.gguf") for i in range(1, n + 1)]
 
 
@@ -251,21 +264,22 @@ def write(h, out_path, rules, weights, ggml, pool, override):
             else:
                 width, rows = dims[0], dims[1] if len(dims) > 1 else 1
                 parts = size(to, dims) // size(to, [width, rows])
-                part = n // parts
+                line = n // (parts * rows)
                 w = weights.get(name)
                 if w is not None and len(w) != width * parts:
                     raise ValueError(f"{name}: {len(w)} importance values, not {width} for each of {parts}")
                 if w is None and (to.startswith(("iq1", "iq2"))):
                     raise ValueError(f"{name}: {to} needs importance values, and the matrix has none for it")
 
-                def one(i, name=name, frm=frm, to=to, base=h.data + off):
-                    raw = os.pread(src.fileno(), part, base + i * part)
-                    if len(raw) != part:
+                def one(job, name=name, frm=frm, to=to, base=h.data + off):
+                    m, first, run = job
+                    raw = os.pread(src.fileno(), run * line, base + (m * rows + first) * line)
+                    if len(raw) != run * line:
                         raise ValueError(f"{h.path}: {name} ends past the file")
-                    at = None if w is None else ctypes.byref(w, 4 * width * i)
-                    return ggml.retype(raw, frm, to, rows, width, at)
+                    at = None if w is None else ctypes.byref(w, 4 * width * m)
+                    return ggml.retype(raw, frm, to, run, width, at)
 
-                for b in pool.map(one, range(parts)):
+                for b in pool.map(one, row_jobs(parts, rows, width)):
                     out.write(b)
                 print(f"{name}: {frm} converting to {to}", flush=True)
             out.write(b"\0" * (-out.tell() % h.align))
@@ -322,7 +336,11 @@ def self_test():
         write(h, new, rules, {}, None, None, "v=str:tag")
         assert dict(Header(new).keys)["v"] == record("v", "tag") and len(Header(new).keys) == 2
         assert len(with_override(h.keys, "w=str:tag")) == 3
-        for bad in (lambda: plan([h], {"a": "f32"}), lambda: plan([h], {**rules, "c": "f32"}),
+        assert shards("d/a.gguf") == [("d/a.gguf", ".gguf")]
+        assert shards(src) == [(src, "-00001-of-00001.gguf")]
+        assert row_jobs(2, 5, JOB_VALUES // 2) == [(0, 0, 2), (0, 2, 2), (0, 4, 1), (1, 0, 2), (1, 2, 2), (1, 4, 1)]
+        assert row_jobs(1, 2, 2 * JOB_VALUES) == [(0, 0, 1), (0, 1, 1)]
+        for bad in (lambda: shards("d/a-00002-of-00002.gguf"), lambda: shards("d/a"), lambda: plan([h], {"a": "f32"}), lambda: plan([h], {**rules, "c": "f32"}),
                     lambda: plan([h], {**rules, "b": "iq1_s"}), lambda: with_override(h.keys, "v=int:3")):
             try:
                 bad()

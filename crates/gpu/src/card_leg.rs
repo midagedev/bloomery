@@ -1979,7 +1979,8 @@ impl CardLeg {
                     | DownEntry::Iq1m
                     | DownEntry::Iq3xxs
                     | DownEntry::Iq3s
-                    | DownEntry::Iq4xs,
+                    | DownEntry::Iq4xs
+                    | DownEntry::Q2k,
                     DownAct::Q8Act,
                 )),
                 ActH::Q8Act(act),

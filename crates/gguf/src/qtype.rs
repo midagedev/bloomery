@@ -88,9 +88,10 @@ pub const QROWS: &[QRow] = &[
     QRow { ty: T::Q8_1, name: "q8_1", blck: 32, bytes: 36, dequant: false, host_act: H::None, card: Card::NONE },
     // The K-quants, QK_K = 256 (ggml-common.h:79): block_q2_K :309-314, q3_K :327-332, q4_K :348-353,
     // q5_K :367-373, q6_K :388-393; ggml.c:912/938/998.
-    QRow { ty: T::Q2_K, name: "q2_K", blck: 256, bytes: 84, dequant: true, host_act: H::Q8K, card: Card::NONE },
+    QRow { ty: T::Q2_K, name: "q2_K", blck: 256, bytes: 84, dequant: true, host_act: H::Q8K,
+           card: card!(KQuant        -             -       (Q2k, Q8Act)        Q2k    Q2k     -    -) },
     QRow { ty: T::Q3_K, name: "q3_K", blck: 256, bytes: 110, dequant: true, host_act: H::Q8K,
-           card: card!(KQuant        KQuant        -       (Q3k, Q8Act)        Q3k    Q3k     -    Q3k) },
+           card: card!(KQuant        KQuant        -       (Q3k, Q8Act)        Q3k    Q3k     Q3k  Q3k) },
     QRow { ty: T::Q4_K, name: "q4_K", blck: 256, bytes: 144, dequant: true, host_act: H::Q8_2X4,
            card: card!(KQuant        KQuant        Q4k     (Q4k, Q8Act)        Q4k    Q4k     Q4k  Q4k) },
     QRow { ty: T::Q5_K, name: "q5_K", blck: 256, bytes: 176, dequant: true, host_act: H::Q8_2X4,
@@ -103,21 +104,21 @@ pub const QROWS: &[QRow] = &[
     // The i-quants, QK_K = 256 (ggml.c:1055-1293): block_iq2_xxs ggml-common.h:443, iq2_xs :458, iq3_xxs :492,
     // iq1_s :526, iq3_s :510, iq2_s :474, iq4_xs :608. iq4_nl is QK4_NL = 32 (ggml.c:1276), :590.
     QRow { ty: T::IQ2_XXS, name: "iq2_xxs", blck: 256, bytes: 66, dequant: true, host_act: H::Q8K,
-           card: card!(KQuant        KQuant        Iq2xxs  (Iq2xxs, Q8Act)      Iq2xxs -       -    -) },
+           card: card!(KQuant        KQuant        Iq2xxs  (Iq2xxs, Q8Act)      Iq2xxs Iq2xxs  -    -) },
     QRow { ty: T::IQ2_XS, name: "iq2_xs", blck: 256, bytes: 74, dequant: true, host_act: H::Q8K,
-           card: card!(KQuant        KQuant        Iq2xs   (Iq2xs, Q8Act)      Iq2xs  -       -    -) },
+           card: card!(KQuant        KQuant        Iq2xs   (Iq2xs, Q8Act)      Iq2xs  Iq2xs   -    -) },
     QRow { ty: T::IQ3_XXS, name: "iq3_xxs", blck: 256, bytes: 98, dequant: true, host_act: H::Q8K,
-           card: card!(-             -             Iq3xxs  (Iq3xxs, Q8Act)     Iq3xxs -       -    -) },
+           card: card!(KQuant        -             Iq3xxs  (Iq3xxs, Q8Act)     Iq3xxs Iq3xxs  -    -) },
     QRow { ty: T::IQ1_S, name: "iq1_s", blck: 256, bytes: 50, dequant: true, host_act: H::Q8K,
-           card: card!(KQuant        KQuant        Iq1s    (Iq1s, Q8Act)       Iq1s   -       -    -) },
+           card: card!(KQuant        KQuant        Iq1s    (Iq1s, Q8Act)       Iq1s   Iq1s    -    -) },
     QRow { ty: T::IQ4_NL, name: "iq4_nl", blck: 32, bytes: 18, dequant: true, host_act: H::Q8_2X4,
            card: card!(KQuant        -             -       (Iq4nl, Q8Blocks32) Iq4nl  -       -    Iq4nl) },
     QRow { ty: T::IQ3_S, name: "iq3_s", blck: 256, bytes: 110, dequant: true, host_act: H::Q8K,
-           card: card!(-             -             Iq3s    (Iq3s, Q8Act)       Iq3s   -       -    -) },
+           card: card!(KQuant        -             Iq3s    (Iq3s, Q8Act)       Iq3s   Iq3s    Iq3s Iq3s) },
     QRow { ty: T::IQ2_S, name: "iq2_s", blck: 256, bytes: 82, dequant: true, host_act: H::Q8K,
-           card: card!(KQuant        KQuant        Iq2s    (Iq2s, Q8Act)       Iq2s   -       -    -) },
+           card: card!(KQuant        KQuant        Iq2s    (Iq2s, Q8Act)       Iq2s   Iq2s    -    Iq2s) },
     QRow { ty: T::IQ4_XS, name: "iq4_xs", blck: 256, bytes: 136, dequant: true, host_act: H::Q8K,
-           card: card!(KQuant        -             Iq4xs   (Iq4xs, Q8Act)      Iq4xs  Iq4xs  -    Iq4xs) },
+           card: card!(KQuant        -             Iq4xs   (Iq4xs, Q8Act)      Iq4xs  Iq4xs   Iq4xs Iq4xs) },
     // The C scalars: ggml.c:621-649.
     QRow { ty: T::I8, name: "i8", blck: 1, bytes: 1, dequant: false, host_act: H::None, card: Card::NONE },
     QRow { ty: T::I16, name: "i16", blck: 1, bytes: 2, dequant: false, host_act: H::None, card: Card::NONE },
@@ -127,7 +128,7 @@ pub const QROWS: &[QRow] = &[
     // iq1_m: ggml-common.h:540. bf16 is one `uint16_t` (ggml.h:380, ggml.c:1485); ggml quantizes its
     // activations to bf16, a form this engine does not encode.
     QRow { ty: T::IQ1_M, name: "iq1_m", blck: 256, bytes: 56, dequant: true, host_act: H::Q8K,
-           card: card!(KQuant        KQuant        Iq1m    (Iq1m, Q8Act)       Iq1m   -       -    -) },
+           card: card!(KQuant        KQuant        Iq1m    (Iq1m, Q8Act)       Iq1m   Iq1m    -    Iq1m) },
     QRow { ty: T::BF16, name: "bf16", blck: 1, bytes: 2, dequant: true, host_act: H::None,
            card: card!(Bf16AsF32     Bf16AsF32     -       -                   -      Bf16    Bf16 Bf16) },
     // Mainline's alone (llama.cpp 930e2fa59): block_tq1_0 ggml-common.h:281, block_tq2_0 :288, ggml.c:912/920.
@@ -148,7 +149,7 @@ pub const QROWS: &[QRow] = &[
     // q2_0: mainline's (llama.cpp f2cc7282c, ggml.c:685-687, ggml-common.h:187-192), one f16 d then 16 bytes of
     // 2-bit codes; its dot takes Q8_0 (ggml-cpu.c:237).
     QRow { ty: T::Q2_0, name: "q2_0", blck: 64, bytes: 18, dequant: true, host_act: H::Q8_0,
-           card: card!(-             -             -       (Q2_0, Q8Blocks32)  Q2_0   -       -    -) },
+           card: card!(KQuant        -             -       (Q2_0, Q8Blocks32)  Q2_0   Q2_0    -    -) },
 ];
 
 /// bloomery's own value types, ids 2000 up, which no ggml table holds: a file holding them

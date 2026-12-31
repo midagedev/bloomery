@@ -43,11 +43,11 @@
 //! (odd super-blocks a row: each row padded to whole words, every other
 //! super-block at 2 mod 4), each under the four routings — with the same
 //! checks, a NaN `d` super-block's outputs NaN, `from_ggml`'s acceptance of
-//! IQ3_S beside its refusal of Q2_K, and the host API's refusal of IQ3_XXS
+//! IQ3_S beside its refusal of Q2_0, and the host API's refusal of IQ3_XXS
 //! and IQ4_XS on the stack by its row size.
 //!
-//! The IQ2_XS, IQ2_S, IQ1_S and IQ1_M cases (`iq2xs_*`, `iq2s_*`, `iq1s_*`,
-//! `iq1m_*`): per type a synthetic gate stack (64 experts of 640 rows, K 2560,
+//! The IQ2_XS, IQ2_S, IQ1_S, IQ1_M and Q2_K cases (`iq2xs_*`, `iq2s_*`, `iq1s_*`,
+//! `iq1m_*`, `q2k_*`): per type a synthetic gate stack (64 experts of 640 rows, K 2560,
 //! top 9, every slot its token's column), a down stack (64 experts of 2048
 //! rows, K 512, each slot its own column) and a 400-row ragged slab at K 1280,
 //! each under the four routings — with the same checks, the decode held to
@@ -545,9 +545,11 @@ mod gate {
 
     /// One row decoded to the integers the kernel multiplies: per
     /// super-block `d`, `dmin`; per scale group of `grp` values its scale;
-    /// per 32 values its min (Q4_K, Q5_K); per value its code.
+    /// per `mgrp` values its min (Q4_K and Q5_K 32, Q2_K 16; the other types
+    /// have none); per value its code.
     struct Dec {
         grp: usize,
+        mgrp: usize,
         d: Vec<f64>,
         dmin: Vec<f64>,
         sc: Vec<i32>,
@@ -586,16 +588,19 @@ mod gate {
             | GemmWeight::Iq4Xs => 32,
             GemmWeight::Q6K
             | GemmWeight::Q3K
+            | GemmWeight::Q2K
             | GemmWeight::Iq2Xs
             | GemmWeight::Iq2S
             | GemmWeight::Iq1M => 16,
         };
+        let mgrp = if ty == GemmWeight::Q2K { 16 } else { 32 };
         let mut dec = Dec {
             grp,
+            mgrp,
             d: Vec::with_capacity(n_sb),
             dmin: Vec::with_capacity(n_sb),
             sc: Vec::with_capacity(k / grp),
-            mn: Vec::with_capacity(k / 32),
+            mn: Vec::with_capacity(k / mgrp),
             q: Vec::with_capacity(k),
         };
         for sb in 0..n_sb {
@@ -632,6 +637,21 @@ mod gate {
                         let qh = b[128 + 32 * n + l];
                         let q = ((ql >> (4 * (c >> 1))) & 0xf) | (((qh >> (2 * c)) & 3) << 4);
                         dec.q.push(q as i8 - 32);
+                    }
+                }
+                GemmWeight::Q2K => {
+                    // ggml's `dequantize_row_q2_K`: a scale byte a 16-value
+                    // half, its low nibble the scale and its high nibble the
+                    // min; 2-bit codes, four values a byte 32 apart.
+                    dec.d.push(f16(&b[80..82]));
+                    dec.dmin.push(f16(&b[82..84]));
+                    for &s in &b[..16] {
+                        dec.sc.push(i32::from(s & 0x0f));
+                        dec.mn.push(i32::from(s >> 4));
+                    }
+                    for v in 0..256 {
+                        let (n, j, l) = (v / 128, (v % 128) / 32, v % 32);
+                        dec.q.push(((b[16 + 32 * n + l] >> (2 * j)) & 3) as i8);
                     }
                 }
                 GemmWeight::Q3K => {
@@ -897,7 +917,7 @@ mod gate {
             let m = if dec.mn.is_empty() {
                 0.0
             } else {
-                dec.dmin[sb] * f64::from(dec.mn[v / 32])
+                dec.dmin[sb] * f64::from(dec.mn[v / dec.mgrp])
             };
             ((a - m) - f64::from(want[v])).abs() <= gamma(4) * (a.abs() + m.abs()) + 1e-38
         }))
@@ -925,9 +945,9 @@ mod gate {
             }
             let mut imin = 0i32;
             if !dec.mn.is_empty() {
-                for j in (128 * b..128 * b + 128).step_by(32) {
-                    let s: i32 = a[j..j + 32].iter().map(|&v| i32::from(v)).sum();
-                    imin += dec.mn[j / 32] * s;
+                for j in (128 * b..128 * b + 128).step_by(dec.mgrp) {
+                    let s: i32 = a[j..j + dec.mgrp].iter().map(|&v| i32::from(v)).sum();
+                    imin += dec.mn[j / dec.mgrp] * s;
                 }
             }
             let (nd, m) = if dec.mn.is_empty() {
@@ -1005,6 +1025,7 @@ mod gate {
         let next = AtomicUsize::new(0);
         let rb = st.ty.block_bytes() * st.k / 256;
         let ggml_ty = match st.ty {
+            GemmWeight::Q2K => GgmlType::Q2_K,
             GemmWeight::Q3K => GgmlType::Q3_K,
             GemmWeight::Q4K => GgmlType::Q4_K,
             GemmWeight::Q5K => GgmlType::Q5_K,
@@ -1194,9 +1215,9 @@ mod gate {
             let mut ybuf = DeviceBuffer::<f32>::zeroed(stream, 8 * st.rows)?;
             match (st.ty, st.input) {
                 (GemmWeight::Q5K, _) | (GemmWeight::Q3K, Input::PerSlot(_)) => return Ok(None),
-                // The i-quant types' diagnostic is `iq_rows_diag`, not a
-                // `_sel` gemv.
-                (GemmWeight::Iq2Xxs, _)
+                // The raw-block types' `_sel` entries are `gate_iq_sel`'s.
+                (GemmWeight::Q2K, _)
+                | (GemmWeight::Iq2Xxs, _)
                 | (GemmWeight::Iq2Xs, _)
                 | (GemmWeight::Iq2S, _)
                 | (GemmWeight::Iq1S, _)
@@ -1282,7 +1303,8 @@ mod gate {
                     .q6s
                     .enqueue_gemv_q6k_sel(stream, &res.w, act, &sel, m, st.rows, &mut y)?,
                 GemmWeight::Q5K => return Err("Q5_K has no _sel gemv".into()),
-                GemmWeight::Iq2Xxs
+                GemmWeight::Q2K
+                | GemmWeight::Iq2Xxs
                 | GemmWeight::Iq2Xs
                 | GemmWeight::Iq2S
                 | GemmWeight::Iq1S
@@ -1290,7 +1312,7 @@ mod gate {
                 | GemmWeight::Iq3Xxs
                 | GemmWeight::Iq3S
                 | GemmWeight::Iq4Xs => {
-                    return Err("an i-quant stack has no _sel gemv".into());
+                    return Err("a raw-block stack's _sel gemv is gate_iq_sel's".into());
                 }
             }
             stream.synchronize()?;
@@ -1618,14 +1640,14 @@ mod gate {
         Ok(ok && pass)
     }
 
-    /// Write the f16 `d` (`bits`) of one i-quant super-block at the start of
-    /// `blk`. IQ1_M has no `d` field: its f16 is spread over the top nibbles
-    /// of the four scale halfwords.
+    /// Write the f16 `d` (`bits`) of one raw super-block of `ty` ([`set_d`]:
+    /// the start of the block, Q2_K's bytes 80 and 81, and for IQ1_M, which has
+    /// no such field, the top nibbles of its four scale halfwords).
     fn put_d(ty: GemmWeight, blk: &mut [u8], bits: u16) {
-        if ty == GemmWeight::Iq1M {
-            set_d(IqFormat::Iq1M, blk, bits);
-        } else {
-            blk[..2].copy_from_slice(&bits.to_le_bytes());
+        match ty {
+            GemmWeight::Iq1M => set_d(IqFormat::Iq1M, blk, bits),
+            GemmWeight::Q2K => set_d(IqFormat::Q2K, blk, bits),
+            _ => blk[..2].copy_from_slice(&bits.to_le_bytes()),
         }
     }
 
@@ -1649,6 +1671,10 @@ mod gate {
                 GemmWeight::Q4K | GemmWeight::Q5K => {
                     sb[0..2].copy_from_slice(&a);
                     sb[2..4].copy_from_slice(&c);
+                }
+                GemmWeight::Q2K => {
+                    sb[80..82].copy_from_slice(&a);
+                    sb[82..84].copy_from_slice(&c);
                 }
                 GemmWeight::Q6K => sb[208..210].copy_from_slice(&a),
                 GemmWeight::Q3K => sb[108..110].copy_from_slice(&a),
@@ -1840,7 +1866,7 @@ mod gate {
         let mut y = DeviceBuffer::<f32>::zeroed(stream, 64 * rows)?;
         let mut refusals: Vec<(&str, bool)> = vec![
             ("type_q8_0", GemmWeight::from_ggml(GgmlType::Q8_0).is_err()),
-            ("type_q2_k", GemmWeight::from_ggml(GgmlType::Q2_K).is_err()),
+            ("type_q2_0", GemmWeight::from_ggml(GgmlType::Q2_0).is_err()),
             ("k_not_256", GemmAct::new(stream, 8, 1000).is_err()),
             (
                 "slots_over_limit",
@@ -1989,7 +2015,8 @@ mod gate {
     /// The dense cases: a one-expert stack through `enqueue_route_dense`, against the reference. A Q4_K one
     /// of 2048 × 2048 for T ∈ TOKENS; and one a type of 2064 × 8192, past the 8 MB from which the blocks of a
     /// handle's `_raster` entries go in groups of tiles (`raster_group`: sixteen here), over two tiles and over
-    /// eighteen, its last slab ragged. `order` ends the names of a handle's cases.
+    /// eighteen, its last slab ragged; and one a raw-block type of 2064 × 2048, the group of all rows a dense
+    /// projection's prompt pass is (`dense_raw`). `order` ends the names of a handle's cases.
     fn dense_case(dev: &Dev<'_>, order: &str) -> Result<bool, GateError> {
         let mut ok = true;
         if wanted("dense") {
@@ -2008,6 +2035,22 @@ mod gate {
             ] {
                 let name = format!("dense_8mb_{word}_2064x8192{order}");
                 ok &= dense_stack(dev, (ty, &name), (2064, 8192), &[65, 1100])?;
+            }
+        }
+        if wanted("dense_raw") {
+            for (ty, word) in [
+                (GemmWeight::Q2K, "q2k"),
+                (GemmWeight::Iq1S, "iq1s"),
+                (GemmWeight::Iq1M, "iq1m"),
+                (GemmWeight::Iq2Xxs, "iq2xxs"),
+                (GemmWeight::Iq2Xs, "iq2xs"),
+                (GemmWeight::Iq2S, "iq2s"),
+                (GemmWeight::Iq3Xxs, "iq3xxs"),
+                (GemmWeight::Iq3S, "iq3s"),
+                (GemmWeight::Iq4Xs, "iq4xs"),
+            ] {
+                let name = format!("dense_raw_{word}_2064x2048{order}");
+                ok &= dense_stack(dev, (ty, &name), (2064, 2048), &[1, 65, 300])?;
             }
         }
         Ok(ok)
@@ -3778,7 +3821,7 @@ mod gate {
     /// 400 rows an expert (a partial 128-row slab) at K 1280, whose odd five
     /// super-blocks a row pad each row to 550 bytes and put every other
     /// super-block at 2 mod 4. Each runs the four routings at [`TOKENS`],
-    /// `from_ggml`'s acceptance of IQ3_S beside its refusal of Q2_K, a NaN
+    /// `from_ggml`'s acceptance of IQ3_S beside its refusal of Q2_0, a NaN
     /// `d` super-block's outputs NaN, and the host API's refusal of the other
     /// i-quant types on the stack.
     fn iq3s_cases(dev: &Dev<'_>) -> Result<bool, GateError> {
@@ -3793,9 +3836,9 @@ mod gate {
             return Ok(true);
         }
         let accept = GemmWeight::from_ggml(GgmlType::IQ3_S).is_ok_and(|t| t == GemmWeight::Iq3S)
-            && GemmWeight::from_ggml(GgmlType::Q2_K).is_err();
+            && GemmWeight::from_ggml(GgmlType::Q2_0).is_err();
         println!(
-            "gemm case=iq3s_types from_ggml(iq3_s, q2_k)={} {}",
+            "gemm case=iq3s_types from_ggml(iq3_s, q2_0)={} {}",
             if accept { "accepted, refused" } else { "WRONG" },
             verdict(accept)
         );
@@ -3873,8 +3916,8 @@ mod gate {
         Ok(ok)
     }
 
-    /// The IQ2_XS, IQ2_S, IQ1_S and IQ1_M cases (the routed stacks of the
-    /// V4.1 sets and of Unsloth's UD-IQ1_S / UD-IQ2_M files): per type a
+    /// The IQ2_XS, IQ2_S, IQ1_S, IQ1_M and Q2_K cases (the routed stacks of the
+    /// V4.1 sets, of Unsloth's UD-IQ1_S / UD-IQ2_M files and of the GSQ-RCO files): per type a
     /// synthetic gate stack of a routed shape — 64 experts of 640 rows, K
     /// 2560, top 9, every slot its token's column — a down stack of the
     /// shape the files that hold these types in a down take (64 experts of
@@ -3894,6 +3937,7 @@ mod gate {
             ("iq2s", GemmWeight::Iq2S, GgmlType::IQ2_S, 0x611),
             ("iq1s", GemmWeight::Iq1S, GgmlType::IQ1_S, 0x621),
             ("iq1m", GemmWeight::Iq1M, GgmlType::IQ1_M, 0x631),
+            ("q2k", GemmWeight::Q2K, GgmlType::Q2_K, 0x641),
         ] {
             let shapes = [
                 ("gate", 64usize, 640usize, 2560usize, Input::Shared(9)),
@@ -6473,8 +6517,9 @@ mod gate {
         }
 
         /// The dense cases: per K a Q8_0 stack (planes and file words from
-        /// the same bytes) and a Q5_1 stack of [`ROWS`] rows, per column
-        /// count one quantization and the three entries through the dense
+        /// the same bytes), a Q5_1 stack and, at a K of whole 64-value blocks,
+        /// a Q2_0 stack of [`ROWS`] rows, per column
+        /// count one quantization and the entries through the dense
         /// table; each against the reference, the two Q8_0 layouts equal bit
         /// for bit; then one captured route and GEMM replayed.
         fn dense_case(dev: &Dev<'_>) -> Result<bool, GateError> {
@@ -6493,6 +6538,13 @@ mod gate {
                 let (w5, dec5) = weights(true, ROWS, k, 0x3250 + ki as u64)?;
                 let r8 = Res::new(dev, &w8, false, ROWS)?;
                 let r5 = Res::new(dev, &w5, true, ROWS)?;
+                let q2 = if k.is_multiple_of(64) {
+                    let (w2, dec2) = weights_q2_0(ROWS, k, 0x3220 + ki as u64)?;
+                    let r2 = Res::new(dev, &w2, true, ROWS)?;
+                    Some((w2, r2, dec2))
+                } else {
+                    None
+                };
                 let mut act = GemmAct32::new(stream, max, k)?;
                 for m in MS {
                     let x = activations(k, m, 9500 + (k * 7 + m) as u32);
@@ -6508,7 +6560,10 @@ mod gate {
                         (Lay::Q8Plane, &w8, &r8, dec8),
                         (Lay::Q8File, &w8, &r8, dec8),
                         (Lay::Q51, &w5, &r5, dec5),
-                    ] {
+                    ]
+                    .into_iter()
+                    .chain(q2.as_ref().map(|(w, r, dec)| (Lay::Q2_0, w, r, *dec)))
+                    {
                         let got = gemm(
                             dev,
                             res,
@@ -12288,6 +12343,7 @@ mod gate {
                 q[0] = -1;
                 let dec = Dec {
                     grp: 32,
+                    mgrp: 32,
                     d: vec![2f64.powi(-24)],
                     dmin: vec![-1.5],
                     sc: vec![1; 4],

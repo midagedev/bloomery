@@ -763,18 +763,17 @@ fn the_whole_fit_counts_the_arena_and_the_granules() {
         weights + KV + context + scratch + MARGIN,
         "the margin in the arena's place"
     );
-    // A routed stack of a type with no device format (q2_K has none) is refused by name.
-    // PIN(2026-10-25): iq1_s stood here until it had a device format.
+    // A routed stack of a type with no device format of its own (mxfp4 has none) is refused by name.
     let mut odd = layered(3);
-    odd.tensors[1].ty = GgmlType::Q2_K;
+    odd.tensors[1].ty = GgmlType::MXFP4;
     match whole_need(&odd, &at(need), KV, load) {
         Err(e @ PlacementError::NoCardFormat { .. }) => assert_eq!(
             e.to_string(),
-            "tensor experts 0: type q2_K has no device format, but its role (routed) puts it \
+            "tensor experts 0: type mxfp4 has no device format, but its role (routed) puts it \
              on a card"
         ),
         Err(e) => panic!("{e}, not NoCardFormat"),
-        Ok(n) => panic!("a q2_K stack was sized as {n:?}"),
+        Ok(n) => panic!("a mxfp4 stack was sized as {n:?}"),
     }
 }
 

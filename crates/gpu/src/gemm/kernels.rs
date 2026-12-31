@@ -10,11 +10,11 @@ use super::gemm32::{raster_group, raster32};
 use super::grouped::{
     B_COL_W, B_STAGE_W, GEMM_BM, GEMM_NT, GEMM_THREADS, IQ1M_SB_BYTES, IQ1S_SB_BYTES,
     IQ2S_SB_BYTES, IQ2XS_SB_BYTES, IQ2XXS_SB_BYTES, IQ3S_QH, IQ3S_QS, IQ3S_SB_BYTES, IQ3S_SCALES,
-    IQ3S_SIGNS, IQ3XXS_SB_BYTES, IQ4XS_SB_WORDS, Q3K_D, Q3K_QS, Q3K_SB_BYTES, Q3K_SCALES,
-    Q4K_SB_BYTES, Q4K_SB_WORDS, Q5K_SB_WORDS, Q6K_D, Q6K_QH, Q6K_SB_BYTES, Q6K_SCALES, S8_STAGE,
-    VOTE_WORDS, WT_ROW_W, WT_STAGE_W, WT5_ROW_W, WT5_W, iq1m_lane, iq1s_lane, iq2s_lane,
-    iq2xs_lane, iq2xxs_lane, iq3s_lane, iq3xxs_lane, iq4xs_scale, q3k_code, q3k_scale_word,
-    q5k_code, sbyte, ubyte, win,
+    IQ3S_SIGNS, IQ3XXS_SB_BYTES, IQ4XS_SB_WORDS, Q2K_SB_WORDS, Q3K_D, Q3K_QS, Q3K_SB_BYTES,
+    Q3K_SCALES, Q4K_SB_BYTES, Q4K_SB_WORDS, Q5K_SB_WORDS, Q6K_D, Q6K_QH, Q6K_SB_BYTES, Q6K_SCALES,
+    S8_STAGE, VOTE_WORDS, WT_ROW_W, WT_STAGE_W, WT5_ROW_W, WT5_W, iq1m_lane, iq1s_lane, iq2s_lane,
+    iq2xs_lane, iq2xxs_lane, iq3s_lane, iq3xxs_lane, iq4xs_scale, q2k_mins, q2k_scaled, q3k_code,
+    q3k_scale_word, q5k_code, sbyte, ubyte, win,
 };
 use super::route::{
     GEMM_MAX_EXPERTS, NO_EXPERT, ROUTE_HIST, ROUTE_THREADS, ROUTE_WARPS, route_id, scan_parts,
@@ -581,6 +581,58 @@ mod gemm_kernels {
             params: (w, q6, s8, d8, cols, tiles, n_tiles, n_experts, rows, n_sb, half_it,
                 act_cols, n_slots, max_tiles, slot_div, row_tiles,
                 [swiglu(gate, oblocks, osteps, oq, od, os, fault; card(sel, n_card))]),
+        );
+    }
+
+    /// [`gemm_q4k`] for a Q2_K stack: rows of `21 · n_sb` words, read straight
+    /// from the stack. The codes enter the fragments times their 4-bit scales and
+    /// the mins as fragments of their own (`grouped.rs`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            w.len() >= n_experts * rows * 21 * n_sb,
+            q6.len() >= act_cols * 128 * half_it,
+            s8.len() >= act_cols * 8 * n_sb,
+            d8.len() >= act_cols * 2 * n_sb,
+            cols.len() >= n_slots,
+            tiles.len() >= 2 * max_tiles,
+            n_tiles.len() >= 2,
+            y.len() >= n_slots * rows
+        )
+    )]
+    pub fn gemm_q2k(
+        w: &[u32],
+        q6: &[u32],
+        s8: &[i32],
+        d8: &[f32],
+        cols: &[u32],
+        tiles: &[u32],
+        n_tiles: &[u32],
+        n_experts: u32,
+        rows: u32,
+        n_sb: u32,
+        half_it: u32,
+        act_cols: u32,
+        n_slots: u32,
+        max_tiles: u32,
+        slot_div: u32,
+        row_tiles: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        gemm_block!(
+            dec: q2k_dec,
+            wst: wst_direct(),
+            walk: plain,
+            sb_units: Q2K_SB_WORDS,
+            params: (w, q6, s8, d8, cols, tiles, n_tiles, n_experts, rows, n_sb, half_it,
+                act_cols, n_slots, max_tiles, slot_div, row_tiles, y),
         );
     }
 

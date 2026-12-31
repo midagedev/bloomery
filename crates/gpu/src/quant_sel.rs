@@ -54,8 +54,9 @@ use crate::cores::l2_prefetch;
 use crate::fault::FaultSink;
 use crate::iq::{IQ2XXS_TAB_WORDS, Iq2XxsTab};
 use crate::iq_sel::{
-    Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, RawDown32Launch, RawDownLaunch,
-    RawGateUpLaunch, RawSb, blk32_kernels, down_sel_body, down_sel32_body, gate_up_sel_body,
+    Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Q2_0, Q2k, RawDown32Launch,
+    RawDownLaunch, RawGateUpLaunch, RawSb, blk32_kernels, down_sel_body, down_sel32_body,
+    gate_up_sel_body,
 };
 use crate::kquant::cols::{
     DOWN_WARP_ROWS, Run, WalkA, down_cols_body, down_cols_grid, gate_up_cols_body,
@@ -1851,6 +1852,12 @@ quant_sel_module! {
             gate_up: iq4_xs_gate_up_sel, prepare_iq4_xs_gate_up_sel,
             down: iq4_xs_gemv_sel, prepare_iq4_xs_gemv_sel,
         }
+        Q2k Q2_K bb 84 {
+            down: q2_k_gemv_sel, prepare_q2_k_gemv_sel,
+        }
+        Q2_0 Q2_0 bb 72 {
+            down: q2_0_gemv_sel, prepare_q2_0_gemv_sel,
+        }
     }
     walk {
         Q4k Q4_K words 36 {
@@ -1905,6 +1912,34 @@ impl QuantSelKernels {
             rows_per_expert: w.rows(),
         };
         self.enqueue_gemv_q5k_sel(stream, &down, fault, y)
+    }
+
+    /// `y = w · act` for a dense matrix of a type whose dense launch is the down
+    /// `_sel` over one expert, over the `act.m()` columns `act`, token-major:
+    /// [`QuantSelKernels::enqueue_gemv_q5k_dense`] for Q5_K, the raw-block down of
+    /// `ty` ([`QuantSelKernels::enqueue_gemv_sel`]) for the others, a slot a column;
+    /// a type with neither is refused by name. `one` holds the expert's id, 0, for
+    /// each column; an id past it raises on `fault`. Asynchronous, allocation-free,
+    /// capturable.
+    pub fn enqueue_gemv_one_expert(
+        &self,
+        stream: &CudaStream,
+        ty: GgmlType,
+        (w, act, one): (&DeviceTensor<u32>, &Q8Act, &DeviceBuffer<u32>),
+        fault: FaultSink,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        if ty == GgmlType::Q5_K {
+            return self.enqueue_gemv_q5k_dense(stream, (w, act, one), fault, y);
+        }
+        let down = SelDown {
+            w,
+            act,
+            sel: one,
+            n_slots: act.m(),
+            rows_per_expert: w.rows(),
+        };
+        self.enqueue_gemv_sel(stream, ty, &down, fault, y)
     }
 }
 

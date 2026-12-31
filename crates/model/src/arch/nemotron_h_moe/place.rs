@@ -22,6 +22,7 @@ use super::hparams::{Hparams, Kind};
 use super::{names, spec};
 pub use crate::arch::hybrid::{Experts, Holds, KvLayout, PlaceError, PlanInputs};
 use crate::placement::PlacementError;
+use crate::placement::accepts::BOLT_LEG;
 use crate::placement::kernels::{
     SiteAct, card_planes_runs, card_relu2_runs, dense, gemm_act32_bytes, q8_act_bytes,
     q8_blocks32_bytes,
@@ -265,9 +266,10 @@ impl Forms {
 }
 
 /// Whether a dense projection site of file type `ty` reads the q8_1 blocks of 128 on the wide arm:
-/// a K-quant ([`SiteAct::Q8x128`]).
+/// a K-quant ([`SiteAct::Q8x128`]). A [`BOLT_LEG`] pair is no site of this body: the shared expert's
+/// own `_sel` arm runs it, over the forms [`Forms::iq2`] counts.
 fn reads_q8_128(ty: GgmlType) -> bool {
-    dense(ty).is_some_and(|entry| entry.reads_wide() == SiteAct::Q8x128)
+    ty != BOLT_LEG && dense(ty).is_some_and(|entry| entry.reads_wide() == SiteAct::Q8x128)
 }
 
 /// The dense projection stems of a trunk layer: [`names::TRUNK_SITES`] (the coverage pin's list),

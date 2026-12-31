@@ -161,6 +161,10 @@ generate_ds41   embed_rows                               0           0
 generate_ds41   embed_rows_bf16                          0           0
 # PIN(2026-11-14): embed_rows_iq4xs: unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned (the sm_86 cc 8.6 scan reads 0/0), not a measured no-spill claim.
 generate_ds41   embed_rows_iq4xs                         0           0
+# PIN(2026-12-31): embed_rows_iq1m, embed_rows_iq2s and embed_rows_iq3s: unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned, not a measured no-spill claim.
+generate_ds41   embed_rows_iq1m                          0           0
+generate_ds41   embed_rows_iq2s                          0           0
+generate_ds41   embed_rows_iq3s                          0           0
 generate_ds41   embed_rows_q3k                           0           0
 generate_ds41   embed_rows_q4k                           0           0
 generate_ds41   embed_rows_q5k                           0           0
@@ -252,6 +256,8 @@ generate_ds41   gemm_place_ids                           0           0
 # PIN(2026-11-14): gemm_q2_0 and gemm_q2_0_bf16: unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned (the sm_86 cc 8.6 scan reads 0/0), not a measured no-spill claim.
 generate_ds41   gemm_q2_0                                0           0
 generate_ds41   gemm_q2_0_bf16                           0           0
+# PIN(2026-12-31): gemm_q2k: unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned, not a measured no-spill claim.
+generate_ds41   gemm_q2k                                 0           0
 generate_ds41   gemm_q3k                                 0           0
 generate_ds41   gemm_q3k_bf16                            0           0
 generate_ds41   gemm_q4k                                 0           0
@@ -493,6 +499,9 @@ generate_ds41   q38_tier_rank                            0           0
 generate_ds41   q38_tier_rows_pack                       0           0
 # PIN(2026-11-14): q2_0_gemv_sel32: unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned (the sm_86 cc 8.6 scan reads 0/0), not a measured no-spill claim.
 generate_ds41   q2_0_gemv_sel32                          0           0
+# PIN(2026-12-31): q2_0_gemv_sel and q2_k_gemv_sel, the raw-block _sel of Q2_0 and Q2_K: unmeasured on this arch/capability; retain strict 0/0 pins until this pair is scanned, not a measured no-spill claim.
+generate_ds41   q2_0_gemv_sel                            0           0
+generate_ds41   q2_k_gemv_sel                            0           0
 # PIN(2026-12-24): q3k_down_sel (crates/gpu/src/q3k_sel.rs), the Q3_K down a slot against its own column: spill 0 and no depot measured by the ptxas 13.3.73 scan at sm_121 (`ptx-scan --no-jit generate_ds41`); jit_local 0 [derived: no local array in the PTX].
 generate_ds41   q3k_down_sel                             0           0
 generate_ds41   q3k_gemv                                 0           0

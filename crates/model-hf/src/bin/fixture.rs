@@ -99,8 +99,8 @@ use hf::fetch::Client;
 use hf::{Entry, RepoRef};
 use model::arch::registry::{self, DraftSource};
 use model::fixture::{
-    self, BudgetChosen, DEFAULT_SEED, FilePlan, FixtureError, FixtureSpec, Options, PlannedTensor,
-    Sample, TensorStat, VARIANT_TABLE,
+    self, BudgetChosen, CardBudget, DEFAULT_SEED, FilePlan, FixtureError, FixtureSpec, Options,
+    PlannedTensor, Sample, TensorStat, VARIANT_TABLE,
 };
 use model::placement::card_budget;
 use model_hf::remote::{self, HeaderStat, RemoteError};
@@ -1095,9 +1095,15 @@ fn variant_check(variant: &str, a: &Args) -> Res<()> {
     let row = variant_row(a)?;
     let source = a.source.as_deref().ok_or("variant-check needs --source")?;
     let (src, var) = (open(source)?, open(variant)?);
-    let spec = spec_of(&src, source, None)?;
+    // A source that records no card budget (a cut of a published file, no family's fixture) has none for the
+    // variant to plan: its header is then compared whole.
+    let budget = if src.value(model::fixture::KEY_CARD_BUDGET).is_some() {
+        spec_of(&src, source, None)?.card_budget
+    } else {
+        CardBudget::Fixed(0)
+    };
     let mut line = |l: &str| println!("{l}");
-    let s = fixture::variant_check(&row, &src, &var, spec.card_budget, &mut line)?;
+    let s = fixture::variant_check(&row, &src, &var, budget, &mut line)?;
     println!(
         "fixture: variant-check done tag={} tensors={} retyped={} copied_bytes={} shards={}",
         row.tag, s.tensors, s.retyped, s.copied_bytes, s.shards
@@ -1108,7 +1114,7 @@ fn variant_check(variant: &str, a: &Args) -> Res<()> {
 /// Record on the written `variant` the card budget its own file plans, in place
 /// (`fixture::rebudget`): the family's planner chooses the cap for the variant's headers (the tag
 /// names the file a refusal speaks of), replacing the trunk's the quantizer copied; a family with a
-/// fixed budget keeps the trunk's.
+/// fixed budget keeps the trunk's, and a file whose source recorded none is left as it is.
 fn variant_budget(variant: &str) -> Res<()> {
     let (tag, spec) = {
         let var = open(variant)?;
@@ -1122,6 +1128,13 @@ fn variant_budget(variant: &str) -> Res<()> {
                     model::fixture::KEY_VARIANT
                 )
             })?;
+        if var.value(model::fixture::KEY_CARD_BUDGET).is_none() {
+            println!(
+                "fixture: variant-budget {tag}: the file records no {}, as its source",
+                model::fixture::KEY_CARD_BUDGET
+            );
+            return Ok(());
+        }
         (tag, spec_of(&var, variant, None)?)
     };
     let r = fixture::rebudget(&spec, Path::new(variant), None)

@@ -56,10 +56,12 @@
 //!   over two weight planes, with a fused weighted combine. The MXFP4 entries
 //!   are that file's per-slot pair over the file's own blocks.
 //! - `crates/gpu/src/iq.rs`'s `IqFormat` plane row cores (IQ2_XS, IQ3_XXS,
-//!   IQ4_XS, Q2_K) are run by gates only; IQ2_XS, IQ2_S, IQ1_S, IQ1_M, IQ3_XXS,
-//!   IQ3_S and IQ4_XS reach a launch through `crates/gpu/src/iq_sel.rs`, their
-//!   entries (IQ2_S, IQ1_S, IQ1_M and IQ3_S have no plane row core). Q2_K has
-//!   no launcher of that shape.
+//!   IQ4_XS, Q2_K) are run by gates only; those types, IQ2_S, IQ1_S, IQ1_M and
+//!   IQ3_S (no plane row core) reach a launch through `crates/gpu/src/iq_sel.rs`,
+//!   their entries.
+//! - `q2_0_gemv_sel` in `crates/gpu/src/iq_sel.rs`: Q2_0's down `_sel` over
+//!   `Q8Act`, which a dense site alone launches ([`SiteEntry::Q2_0`]); the
+//!   routed down is [`DownEntry::Q2_0`], over the 32-value form.
 //! - V4.1's BF16, Q3_K and Q5_K embedding rows and its IQ4_NL Engram rows
 //!   (`chain/glue.rs` in `crates/gpu-deepseek41`): the BF16 and IQ4_NL rows
 //!   are that family's own; the Q3_K and Q5_K rows have the common entry.
@@ -183,6 +185,9 @@ pub enum DownEntry {
     /// `QuantSelKernels::enqueue_gemv_sel` (`iq4_xs_gemv_sel`, over `Q8Act`) in
     /// `crates/gpu/src/iq_sel.rs`.
     Iq4xs,
+    /// `QuantSelKernels::enqueue_gemv_sel` (`q2_k_gemv_sel`, the file's
+    /// 84-byte `block_q2_K` stream over `Q8Act`) in `crates/gpu/src/iq_sel.rs`.
+    Q2k,
     /// `QuantSelKernels::enqueue_down` (`iq4_nl_gemv_sel32`) in
     /// `crates/gpu/src/iq_sel.rs`.
     Iq4nl,
@@ -218,6 +223,8 @@ pub enum DownAct {
 /// `crates/gpu/src/gemm/gemm32.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GemmEntry {
+    /// `GemmWeight::Q2K` (`gemm_q2k` in `crates/gpu/src/gemm/kernels.rs`).
+    Q2k,
     /// `GemmWeight::Q3K` (`gemm_q3k` in `crates/gpu/src/gemm/kernels.rs`).
     Q3k,
     /// `GemmWeight::Q4K` (`gemm_q4k`).
@@ -321,6 +328,28 @@ pub enum SiteEntry {
     /// `QuantSelKernels::enqueue_gemv_sel` over one matrix in the file's
     /// IQ4_XS blocks and `Q8Act` columns; wide, the grouped IQ4_XS GEMM.
     Iq4xs,
+    /// As [`SiteEntry::Iq4xs`] over the file's IQ1_S blocks.
+    Iq1s,
+    /// As [`SiteEntry::Iq4xs`] over the file's IQ1_M blocks.
+    Iq1m,
+    /// As [`SiteEntry::Iq4xs`] over the file's IQ2_XXS blocks.
+    Iq2xxs,
+    /// As [`SiteEntry::Iq4xs`] over the file's IQ2_XS blocks.
+    Iq2xs,
+    /// As [`SiteEntry::Iq4xs`] over the file's IQ2_S blocks.
+    Iq2s,
+    /// As [`SiteEntry::Iq4xs`] over the file's IQ3_XXS blocks.
+    Iq3xxs,
+    /// As [`SiteEntry::Iq4xs`] over the file's IQ3_S blocks.
+    Iq3s,
+    /// As [`SiteEntry::Iq4xs`] over the file's Q2_K blocks (`q2_k_gemv_sel`;
+    /// wide, `gemm_q2k`).
+    Q2k,
+    /// `QuantSelKernels::enqueue_gemv_sel` (`q2_0_gemv_sel`) over one matrix in
+    /// the file's Q2_0 blocks and `Q8Act` columns, so a block of mixed types
+    /// quantizes one form; wide, `Gemm32Weight::Q2_0File` over the q8 blocks of
+    /// 32 ([`SiteEntry::reads_wide`]).
+    Q2_0,
 }
 
 /// The values of one q8_1 super-block, the unit a [`SiteAct::Q8x128`] column holds whole.
@@ -355,6 +384,15 @@ impl SiteEntry {
             | SiteEntry::Q5k
             | SiteEntry::Q6k
             | SiteEntry::Iq4xs => SiteAct::Q8x128,
+            SiteEntry::Iq1s
+            | SiteEntry::Iq1m
+            | SiteEntry::Iq2xxs
+            | SiteEntry::Iq2xs
+            | SiteEntry::Iq2s
+            | SiteEntry::Iq3xxs
+            | SiteEntry::Iq3s
+            | SiteEntry::Q2k
+            | SiteEntry::Q2_0 => SiteAct::Q8x128,
             SiteEntry::Q8_0 => SiteAct::Q8x32,
             SiteEntry::F32 => SiteAct::F32,
             SiteEntry::Q5_0 => SiteAct::Q8Blocks32,
@@ -366,15 +404,35 @@ impl SiteEntry {
     }
 
     /// The activation this site's wide prompt GEMM reads: what
-    /// [`SiteEntry::reads`] says, except NVFP4, whose GEMM reads the q8 blocks
-    /// of 32 ([`SiteAct::Q8x32`]) at any width of its 64-value blocks while its
-    /// gemv reads the q8_1 rows.
+    /// [`SiteEntry::reads`] says, except NVFP4 and Q2_0, whose GEMMs read the q8
+    /// blocks of 32 ([`SiteAct::Q8x32`]) at any width of their 64-value blocks
+    /// while their gemvs read the q8_1 rows.
     #[must_use]
     pub const fn reads_wide(self) -> SiteAct {
         match self {
-            SiteEntry::Nvfp4 => SiteAct::Q8x32,
+            SiteEntry::Nvfp4 | SiteEntry::Q2_0 => SiteAct::Q8x32,
             _ => self.reads(),
         }
+    }
+
+    /// Whether the site's gemv is a raw-block down `_sel` over the matrix as a
+    /// stack of one expert (`QuantSelKernels::enqueue_gemv_sel`): the types whose
+    /// decode is `crates/gpu/src/iq_sel.rs`'s, token-major at every column count.
+    #[must_use]
+    pub const fn one_expert_sel(self) -> bool {
+        matches!(
+            self,
+            SiteEntry::Iq1s
+                | SiteEntry::Iq1m
+                | SiteEntry::Iq2xxs
+                | SiteEntry::Iq2xs
+                | SiteEntry::Iq2s
+                | SiteEntry::Iq3xxs
+                | SiteEntry::Iq3s
+                | SiteEntry::Iq4xs
+                | SiteEntry::Q2k
+                | SiteEntry::Q2_0
+        )
     }
 
     /// The activation this site's launch reads over rows of `k` values: what
@@ -401,7 +459,7 @@ impl SiteEntry {
 }
 
 /// One past the last [`SiteEntry`]: the span [`DENSE_TYPE`] covers.
-const DENSE_SPAN: usize = SiteEntry::Iq4xs as usize + 1;
+const DENSE_SPAN: usize = SiteEntry::Q2_0 as usize + 1;
 
 /// Dense entry to the file type of the row that names it. The build refuses
 /// an entry two rows name, an entry no row names, and an entry past
@@ -461,6 +519,13 @@ pub enum HeadEntry {
     /// its token-major logits copied into the layout the rows' argmax reads
     /// past one row (`token_major::TokenMajor`), then `argmax_spread_fault`.
     Nvfp4,
+    /// The q8_1 quantizer, `Gpu::enqueue_gemv_q3k`, then `argmax_spread_fault`.
+    Q3k,
+    /// As [`HeadEntry::Q5k`] with the raw-block `_sel` of the matrix's type
+    /// (`QuantSelKernels::enqueue_gemv_sel`) over the file's IQ3_S blocks.
+    Iq3s,
+    /// As [`HeadEntry::Iq3s`] over the file's IQ4_XS blocks.
+    Iq4xs,
 }
 
 /// A card embedding row lookup: the rows of the ids dequantized token-major,
@@ -482,6 +547,15 @@ pub enum EmbedEntry {
     /// `ElemKernels::enqueue_embed_rows_kquant` (`embed_rows_iq4xs`, over
     /// `Iq4xsRows`) in `crates/gpu/src/elem.rs`.
     Iq4xs,
+    /// `ElemKernels::enqueue_embed_rows_kquant` (`embed_rows_iq1m`, over
+    /// `Iq1mRows`) in `crates/gpu/src/elem.rs`.
+    Iq1m,
+    /// `ElemKernels::enqueue_embed_rows_kquant` (`embed_rows_iq2s`, over
+    /// `Iq2sRows`) in `crates/gpu/src/elem.rs`.
+    Iq2s,
+    /// `ElemKernels::enqueue_embed_rows_kquant` (`embed_rows_iq3s`, over
+    /// `Iq3sRows`) in `crates/gpu/src/elem.rs`.
+    Iq3s,
     /// `ElemKernels::enqueue_embed_rows_kquant` (`embed_rows_iq4nl`, over
     /// `Iq4nlRows`, 8 × 18-byte blocks per 256 values) in `crates/gpu/src/elem.rs`.
     Iq4nl,
@@ -517,6 +591,7 @@ impl DownEntry {
             | DownEntry::Iq3xxs
             | DownEntry::Iq3s
             | DownEntry::Iq4xs
+            | DownEntry::Q2k
             | DownEntry::Iq4nl
             | DownEntry::Q2_0
             | DownEntry::Mxfp4 => CardFormat::KQuant,
@@ -688,11 +763,10 @@ impl CardFormat {
     /// [`Card::layout`]; `None` when the loader has none. `None` is not a
     /// refusal by itself: a routed stack of such a type stays on the host,
     /// and a tensor its role puts on a card is refused by the plan with
-    /// `placement::PlacementError::NoCardFormat`. IQ2_XXS, IQ2_XS, IQ2_S,
-    /// IQ1_S and IQ1_M load in the file's blocks ([`CardFormat::KQuant`]),
-    /// which `iq2_xxs_gemv_sel` and its kin read for a routed stack and for a
-    /// dense matrix as a stack of one expert (the latent MoE body's shared
-    /// expert).
+    /// `placement::PlacementError::NoCardFormat`. The i-quants, Q2_K and Q2_0
+    /// load in the file's blocks ([`CardFormat::KQuant`]), which
+    /// `iq2_xxs_gemv_sel` and its kin read for a routed stack and for a dense
+    /// matrix as a stack of one expert ([`SiteEntry::one_expert_sel`]).
     #[must_use]
     pub fn of(ty: GgmlType) -> Option<CardFormat> {
         ty.card().layout
