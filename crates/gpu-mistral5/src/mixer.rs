@@ -31,6 +31,7 @@
 #[path = "bulk_mixer.rs"]
 pub(crate) mod bulk;
 
+use std::mem::ManuallyDrop;
 use std::ops::Range;
 
 use crate::gdp::{GDP_V, GdpConvArgs, GdpDeltaArgs, GdpKernels, GdpShape};
@@ -46,7 +47,9 @@ use bloomery_gpu::indexer_fp8::{
 };
 use bloomery_gpu::rope_neox::q8_plane_lens;
 use bloomery_gpu::weights::Weights;
-use bloomery_gpu::{Gpu, GpuError, Pitched, Window, WindowMut, dtod_2d, fill_u32_async, to_host};
+use bloomery_gpu::{
+    Gpu, GpuError, Pitched, Window, WindowMut, dtod_2d, fill_u32_async, to_host, window,
+};
 use cuda_core::{CudaStream, DeviceBuffer};
 
 use crate::block::{MixCx, Mixer};
@@ -112,11 +115,68 @@ pub struct GdpLayer {
     pub(crate) ssm_a: DeviceBuffer<f32>,
     pub(crate) gain: DeviceBuffer<f32>,
     ring: DeviceBuffer<f32>,
-    state: DeviceBuffer<f32>,
+    /// The block's window of [`GdpStates::state`].
+    state: ManuallyDrop<DeviceBuffer<f32>>,
     lane: DeviceBuffer<u32>,
-    /// The row states a verify keeps (`[keep_max][heads][64][HEAD]`); one value until
-    /// [`Mixers::arm_rows`].
+    /// The row states a verify keeps (`[keep_max][heads][64][HEAD]`), the block's window of
+    /// [`GdpStates::rows`]; one value until [`Mixers::arm_rows`].
+    rows: ManuallyDrop<DeviceBuffer<f32>>,
+}
+
+/// One sequence's recurrent states of every GDP block, in block order in one allocation, and the
+/// row states of its last verify in another, so a take-back is one copy ([`Mixers::rollback`]).
+/// The blocks hold windows of them, which move with this owner ([`Mixers::swap_seq`]).
+struct GdpStates {
+    blocks: usize,
+    /// `[blocks][heads][64][HEAD]`.
+    state: DeviceBuffer<f32>,
+    /// `[blocks][keep_max][heads][64][HEAD]`; one value a block until [`Mixers::arm_rows`].
     rows: DeviceBuffer<f32>,
+}
+
+impl GdpStates {
+    /// The zeroed states of `blocks` blocks: `state` and `rows` f32s a block, each at least one.
+    fn zeroed(gpu: &Gpu, blocks: usize, (state, rows): (usize, usize)) -> Result<Self, GpuError> {
+        Ok(GdpStates {
+            blocks,
+            state: zeros(gpu, blocks * state.max(1))?,
+            rows: zeros(gpu, blocks * rows.max(1))?,
+        })
+    }
+
+    /// Block `i`'s windows of the two, in GDP block order. Refused by name past the blocks.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the two windows of a block, one tuple"
+    )]
+    fn of(
+        &self,
+        gpu: &Gpu,
+        i: usize,
+    ) -> Result<
+        (
+            ManuallyDrop<DeviceBuffer<f32>>,
+            ManuallyDrop<DeviceBuffer<f32>>,
+        ),
+        GpuError,
+    > {
+        if i >= self.blocks {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("GDP block {i} of {} states", self.blocks),
+            ));
+        }
+        let of = |buf: &DeviceBuffer<f32>| {
+            let n = buf.len() / self.blocks;
+            let at = buf.cu_deviceptr() + (i * n * size_of::<f32>()) as u64;
+            // SAFETY: `at .. at + n` f32s lie inside `buf`, `i` being below the blocks it holds `n`
+            // f32s for. The blocks' windows live in the struct that owns `buf` or move with it
+            // (`Mixers`, `MixersSeq`), and it is replaced only where every window of it is
+            // (`Mixers::arm_rows`), before a capture bakes an address in.
+            unsafe { window(at, n, gpu.context()) }
+        };
+        Ok((of(&self.state), of(&self.rows)))
+    }
 }
 
 /// A `*` block's resolved inputs and its cache.
@@ -201,14 +261,16 @@ struct Kernels {
 /// One sequence's parked mixer stores (GDP ring/state/lane/rows and DSA keys/Q8 KV planes).
 pub struct MixersSeq {
     layers: Vec<Option<LayerSeq>>,
+    /// The owner of the `state` and `rows` windows in `layers`.
+    states: GdpStates,
 }
 
 enum LayerSeq {
     Gdp {
         ring: DeviceBuffer<f32>,
-        state: DeviceBuffer<f32>,
+        state: ManuallyDrop<DeviceBuffer<f32>>,
         lane: DeviceBuffer<u32>,
-        rows: DeviceBuffer<f32>,
+        rows: ManuallyDrop<DeviceBuffer<f32>>,
     },
     Attn {
         keys: DeviceBuffer<u32>,
@@ -247,16 +309,23 @@ impl Mixers {
     /// Allocate a fresh zeroed sequence's mixer stores matching the live layout.
     pub fn new_seq(&self, gpu: &Gpu) -> Result<MixersSeq, GpuError> {
         let stream = gpu.stream();
+        let n = self.dims.gdp.state_len();
+        let states = GdpStates::zeroed(gpu, self.states.blocks, (n, self.keep_max * n))?;
+        let mut at = 0;
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
             layers.push(match l {
                 None => None,
-                Some(Layer::Gdp(g)) => Some(LayerSeq::Gdp {
-                    ring: DeviceBuffer::zeroed(stream, g.ring.len())?,
-                    state: DeviceBuffer::zeroed(stream, g.state.len())?,
-                    lane: DeviceBuffer::zeroed(stream, g.lane.len())?,
-                    rows: DeviceBuffer::zeroed(stream, g.rows.len())?,
-                }),
+                Some(Layer::Gdp(g)) => {
+                    let (state, rows) = states.of(gpu, at)?;
+                    at += 1;
+                    Some(LayerSeq::Gdp {
+                        ring: DeviceBuffer::zeroed(stream, g.ring.len())?,
+                        state,
+                        lane: DeviceBuffer::zeroed(stream, g.lane.len())?,
+                        rows,
+                    })
+                }
                 Some(Layer::Attn(a)) => Some(LayerSeq::Attn {
                     keys: DeviceBuffer::zeroed(stream, a.keys.len())?,
                     kq: DeviceBuffer::zeroed(stream, a.kq.len())?,
@@ -266,7 +335,7 @@ impl Mixers {
                 }),
             });
         }
-        Ok(MixersSeq { layers })
+        Ok(MixersSeq { layers, states })
     }
 
     /// The value rows `0 .. n` of block `b`'s cache on the host (a gate's read), `[n][256]` as the attention reads them.
@@ -291,7 +360,8 @@ impl Mixers {
             .collect())
     }
 
-    /// Exchange the live sequence's mixer stores with a parked sequence's.
+    /// Exchange the live sequence's mixer stores with a parked sequence's: all of them, or none
+    /// and a refusal by name (another layer count, or a layer of another kind).
     pub fn swap_seq(&mut self, seq: &mut MixersSeq) -> Result<(), GpuError> {
         if self.layers.len() != seq.layers.len() {
             return Err(GpuError::shape(
@@ -299,9 +369,23 @@ impl Mixers {
                 "parked Mistral 5 sequence has another layer count",
             ));
         }
+        let same = |(live, parked): (&Option<Layer>, &Option<LayerSeq>)| {
+            matches!(
+                (live, parked),
+                (None, None)
+                    | (Some(Layer::Gdp(_)), Some(LayerSeq::Gdp { .. }))
+                    | (Some(Layer::Attn(_)), Some(LayerSeq::Attn { .. }))
+            )
+        };
+        if !self.layers.iter().zip(&seq.layers).all(same) {
+            return Err(GpuError::shape(
+                WHAT,
+                "parked Mistral 5 sequence layer kind mismatch",
+            ));
+        }
+        std::mem::swap(&mut self.states, &mut seq.states);
         for (live, parked) in self.layers.iter_mut().zip(&mut seq.layers) {
             match (live, parked) {
-                (None, None) => {}
                 (
                     Some(Layer::Gdp(g)),
                     Some(LayerSeq::Gdp {
@@ -332,12 +416,8 @@ impl Mixers {
                     std::mem::swap(&mut a.vq, vq);
                     std::mem::swap(&mut a.vd, vd);
                 }
-                _ => {
-                    return Err(GpuError::shape(
-                        WHAT,
-                        "parked Mistral 5 sequence layer kind mismatch",
-                    ));
-                }
+                // No layer on both sides: the kinds are the same.
+                _ => {}
             }
         }
         Ok(())
@@ -352,6 +432,8 @@ pub struct Mixers {
     /// The listed flash's list width: `top_k` rounded up to 64.
     width: usize,
     layers: Vec<Option<Layer>>,
+    /// The owner of the GDP blocks' `state` and `rows` windows.
+    states: GdpStates,
     k: Kernels,
     s: Scratch,
     /// `[pos: cap | n_vis: cap | n_sel: cap | top_k | ids: cap | pos0]`, written by the host before
@@ -450,7 +532,13 @@ impl Mixers {
         let stream = gpu.stream();
         let (q_len, d_len) = q8_plane_lens(HEAD_256, 1, ctx);
         let mut out = Vec::with_capacity(layers.len());
-        let (mut any_gdp, mut any_attn) = (false, false);
+        let gdps = layers
+            .iter()
+            .flatten()
+            .filter(|l| matches!(l, LayerIn::Gdp { .. }))
+            .count();
+        let states = GdpStates::zeroed(gpu, gdps, (g.state_len(), 0))?;
+        let (mut at_gdp, mut any_attn) = (0, false);
         for l in layers {
             out.push(match l {
                 None => None,
@@ -462,7 +550,8 @@ impl Mixers {
                     ssm_a,
                     gain,
                 }) => {
-                    any_gdp = true;
+                    let (state, rows) = states.of(gpu, at_gdp)?;
+                    at_gdp += 1;
                     Some(Layer::Gdp(GdpLayer {
                         w_in,
                         w_out,
@@ -471,9 +560,9 @@ impl Mixers {
                         ssm_a: upload(gpu, "gdp ssm_a", &ssm_a, g.heads)?,
                         gain: upload(gpu, "gdp out norm", &gain, g.out_width())?,
                         ring: zeros(gpu, g.ring_len())?,
-                        state: zeros(gpu, g.state_len())?,
+                        state,
                         lane: DeviceBuffer::zeroed(stream, 1)?,
-                        rows: zeros(gpu, 1)?,
+                        rows,
                     }))
                 }
                 Some(LayerIn::Attn {
@@ -512,7 +601,7 @@ impl Mixers {
         let rows = |n: usize| zeros(gpu, cap * n);
         // A model with no attention block keeps one-row stand-ins for the attention scratch.
         let (acap, actx) = if any_attn { (cap, ctx) } else { (1, 1) };
-        let gcap = if any_gdp { cap } else { 1 };
+        let gcap = if gdps > 0 { cap } else { 1 };
         let s = Scratch {
             proj: rows(g.row_width().max(qkv_w))?,
             qkv: zeros(gpu, gcap * g.channels())?,
@@ -545,6 +634,7 @@ impl Mixers {
             ctx,
             width,
             layers: out,
+            states,
             k: Kernels {
                 gdp: GdpKernels::load(ctx_dev)?,
                 ix: IndexerFp8Kernels::load(ctx_dev, ih, INDEX_DIM)?,
@@ -575,10 +665,13 @@ impl Mixers {
             ));
         }
         let n = keep_max * self.dims.gdp.state_len();
-        for l in self.layers.iter_mut().flatten() {
-            if let Layer::Gdp(g) = l {
-                g.rows = zeros(gpu, n)?;
-            }
+        self.states.rows = zeros(gpu, self.states.blocks * n)?;
+        let gdp = self.layers.iter_mut().flatten().filter_map(|l| match l {
+            Layer::Gdp(g) => Some(g),
+            Layer::Attn(_) => None,
+        });
+        for (i, g) in gdp.enumerate() {
+            g.rows = self.states.of(gpu, i)?.1;
         }
         self.keep_max = keep_max;
         Ok(())
@@ -604,8 +697,8 @@ impl Mixers {
     }
 
     /// Take each GDP block's recurrent state back to the state after row `row` of the last pass,
-    /// which the caller ran keeping at least `row + 1` row states (a verify): one copy of row
-    /// `row` into the lane a block. Refused by name past the armed rows. Asynchronous.
+    /// which the caller ran keeping at least `row + 1` row states (a verify): one copy, of every
+    /// block's row `row` into its lane. Refused by name past the armed rows. Asynchronous.
     pub fn rollback(&mut self, gpu: &Gpu, row: usize) -> Result<(), GpuError> {
         if row >= self.keep_max {
             return Err(GpuError::shape(
@@ -616,23 +709,21 @@ impl Mixers {
                 ),
             ));
         }
-        let n = self.dims.gdp.state_len();
-        for l in self.layers.iter_mut().flatten() {
-            if let Layer::Gdp(g) = l {
-                dtod_2d(
-                    gpu.stream(),
-                    (&g.rows, row * n * 4),
-                    (&mut g.state, 0),
-                    Pitched {
-                        width: n * 4,
-                        rows: 1,
-                        dev_pitch: n * 4,
-                        host_pitch: n * 4,
-                    },
-                )?;
-            }
+        if self.states.blocks == 0 {
+            return Ok(());
         }
-        Ok(())
+        let n = self.dims.gdp.state_len() * size_of::<f32>();
+        dtod_2d(
+            gpu.stream(),
+            (&self.states.rows, row * n),
+            (&mut self.states.state, 0),
+            Pitched {
+                width: n,
+                rows: self.states.blocks,
+                dev_pitch: self.keep_max * n,
+                host_pitch: n,
+            },
+        )
     }
 
     /// Rows a pass takes.
