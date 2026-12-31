@@ -45,7 +45,7 @@ use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::generate::{Place, PlaceWhy, SEAT_STEPS, TierRule, choose_ctx, short_in};
 use bloomery_gpu_gates::image_plan;
 use bloomery_gpu_gates::kv_planes::layer_planes_pair;
-use bloomery_gpu_gates::qwen_seat::{self, Family, TilePick, decode_mma};
+use bloomery_gpu_gates::qwen_seat::{self, Family, TileLoad, TilePick, decode_mma};
 use bloomery_gpu_gates::record::{self, Record};
 use bloomery_gpu_gates::residency38::{checkpoints_pinned, reserve_checkpoints};
 use bloomery_gpu_gates::ubatch_pick::{self, Ask, Rule, Step};
@@ -1492,8 +1492,12 @@ pub fn tile35(
     levers: &Levers,
     long_rounds: bool,
 ) -> Result<Option<String>, GateError> {
-    let sites = m.tile_sites(qwen_seat::TILE_FROM)?;
-    match qwen_seat::tile_pick(levers.qwen35_tile(), long_rounds, sites) {
+    let load = TileLoad {
+        long_rounds,
+        routed: m.routed()?,
+        sites: m.tile_sites(qwen_seat::TILE_FROM)?,
+    };
+    match qwen_seat::tile_pick(levers.qwen35_tile(), load) {
         TilePick::Gemv(why) => Ok(why.map(|why| format!("load tile=off ({why})"))),
         TilePick::From { rows, set } => {
             let sites = m.set_tile(Some(rows))?;

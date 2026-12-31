@@ -1638,8 +1638,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
             word: "off",
         },
         default: Unset::Means(
-            "`3` on a load of one slot that drafts two ids a round or more (the file's next-token \
-             layer, DSpark, recall) and whose file has a site the tile reads; else `off`",
+            "`3` on a dense trunk (Qwen3.8-27B, Qwen3.5-9B) that drafts two ids a round or more on one \
+             slot (the file's next-token layer, DSpark, recall) and whose file has a site the tile \
+             reads; else `off`, a trunk that routes experts included",
         ),
         doc: "The least rows of a whole-card qwen35 or qwen35moe pass (a verify of drafted rows, a \
               pass of several slots) whose low-bit sites run on the BF16 tensor cores \
@@ -1648,7 +1649,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               scales to BF16 where the gemv rounds the row to q8_1, so a row of such a pass is not \
               its step's bit for bit, and a drafted run's text can part from the plain one's: a mean \
               KL divergence of 0.0013 from the gemv's rows and the same first id on 98.6 % of \
-              positions (Qwen3.8-27B IQ3_XXS, 48 documents, 8,695 positions). `off` keeps every pass \
+              positions (Qwen3.8-27B IQ3_XXS, 48 documents, 8,695 positions). On a trunk that routes \
+              experts the other rounding can move a pick too, which that number does not cover, so \
+              only a set count puts it on the tile. `off` keeps every pass \
               on its q8_1 gemvs, the exact rows. The step, a shorter pass and the prompt's ubatches \
               keep their launches, as a site of a type the tile does not read and one folded into \
               its neighbour's launch do. A set count is refused by name on a placed load, a file \

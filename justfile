@@ -2377,7 +2377,8 @@ gate-gpu-qwen4exp-nvfp4-cut:
 # clears the band — the row-list head against the full head, the target's streams paired with ik's hidden rows, the
 # captured walks = the eager ones, and the refusals and the NaN fault. Loads the whole host set: alone in a batch, under
 # the big-load lock. On the fixture variant q38glue (BLOOMERY_FIXTURE_VARIANT) the draft borrows a Q4_K embedding and a
-# Q5_K output, which no row-list launch reads: every walk projects the whole output, and a list is refused by name.
+# Q5_K output, over which the unset head is the widened list of 132,956 rows. A list over a Q3_K output, which no row-list
+# launch reads, is refused by name on the target's header with its output's type changed.
 # solo-real, reason r1 (the whole host set under the big-load lock; not both cards, no host-memory pin): the fixture tier balances it.
 [group('solo-real')]
 [group('v41-load')]

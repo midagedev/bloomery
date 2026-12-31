@@ -7,6 +7,11 @@
 //!   `r[e]` 1 for an expert on the stage card, 0 otherwise. The top `k` are taken over those values,
 //!   an equal value going to the larger expert id (the router's own tie rule). The weights of
 //!   the picked set come from the unbiased scores ([`cut_weights`] with the full `k`).
+//! - **Bonus on a softmax router.** Such a router has no selection bias and picks by probability, an
+//!   equal one going to the smaller id. λ is then on the logit, which orders the experts as the same
+//!   rule does over the logits: the softmax is monotone, so `logit + λ` on the card against `logit` off
+//!   it is `p` against `p · e^−λ` ([`logit_damp`], [`softmax_picks`]). The weights are the picks' own
+//!   probabilities over their sum.
 //! - **Cut.** The router ranks `k` picks; the first `k'` run. Their weights are
 //!   `score_j / divisor(Σ_{j<k'} score_j) · scale`, the sum in f64 in slot order narrowed to
 //!   f32, the divisor the router instance's guard (`floor` selects Flint's floor, else the
@@ -30,7 +35,7 @@ use std::fmt::Write as _;
 pub const BAN: f32 = -1.0e30;
 
 /// A dial a load or a launch refuses, by name.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RouteDialError {
     /// `BLOOMERY_ROUTE_TOPK` above the model's own `k`.
     TopkAboveK { topk: usize, k: usize },
@@ -39,6 +44,8 @@ pub enum RouteDialError {
         dial: &'static str,
         other: &'static str,
     },
+    /// A bonus on a softmax router outside 0 to [`LOGIT_BONUS_MAX`].
+    LogitBonus { lambda: f32 },
 }
 
 impl fmt::Display for RouteDialError {
@@ -52,6 +59,11 @@ impl fmt::Display for RouteDialError {
                 f,
                 "{dial} beside {other}: {other}'s rows pick without the dial, so the two paths \
                  would route one token differently; unset one"
+            ),
+            RouteDialError::LogitBonus { lambda } => write!(
+                f,
+                "BLOOMERY_ROUTE_RESIDENT_BONUS={lambda}: on a softmax router the bonus is on the \
+                 logit, 0 to {LOGIT_BONUS_MAX}"
             ),
         }
     }
@@ -188,6 +200,46 @@ pub fn biased_picks(
             .then(b.cmp(&a))
     });
     order.into_iter().take(k).map(|e| e as u32).collect()
+}
+
+/// The largest bonus on a softmax router's logits: past it a probability taken at `e^−λ` may
+/// underflow, and the experts off the card would be ordered by their ids.
+pub const LOGIT_BONUS_MAX: f32 = 32.0;
+
+/// `e^−λ`: what a softmax router's probability of an expert off the card is taken at under a bonus of
+/// `lambda` for those on it.
+pub fn logit_damp(lambda: f32) -> Result<f32, RouteDialError> {
+    if (0.0..=LOGIT_BONUS_MAX).contains(&lambda) {
+        Ok((-lambda).exp())
+    } else {
+        Err(RouteDialError::LogitBonus { lambda })
+    }
+}
+
+/// The top `k` experts of a softmax router and their weights: by `probs[e]` where `resident[e]` and
+/// `probs[e] · damp` ([`logit_damp`]) where not, in rank order, an equal value to the smaller id; a
+/// pick's weight its own `probs` over the picks' sum, taken in f64 in rank order and rounded once.
+#[must_use]
+pub fn softmax_picks(
+    probs: &[f32],
+    resident: &[bool],
+    damp: f32,
+    k: usize,
+) -> (Vec<u32>, Vec<f32>) {
+    assert_eq!(probs.len(), resident.len(), "one residency per expert");
+    let value = |e: usize| {
+        if resident[e] {
+            probs[e]
+        } else {
+            probs[e] * damp
+        }
+    };
+    let mut order: Vec<usize> = (0..probs.len()).collect();
+    order.sort_by(|&a, &b| value(b).total_cmp(&value(a)).then(a.cmp(&b)));
+    order.truncate(k);
+    let sum = order.iter().fold(0.0f64, |s, &e| s + f64::from(probs[e])) as f32;
+    let weights = order.iter().map(|&e| probs[e] / sum).collect();
+    (order.into_iter().map(|e| e as u32).collect(), weights)
 }
 
 /// A banned-experts sidecar or a census file a load refuses, by name.
@@ -555,6 +607,68 @@ impl CensusTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bonus on a softmax router is the biased rule over its logits: the same picks in the same
+    /// order, for no bonus, small ones and one that fills the slots from the card. The weights are the
+    /// picks' own probabilities, which the bonus does not enter, and sum to one.
+    #[test]
+    fn a_softmax_bonus_is_the_biased_rule_over_the_logits() {
+        const N: usize = 64;
+        const K: usize = 10;
+        let mut state = 0x5eed_u64;
+        let mut unit = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 40) as f32 / (1u32 << 24) as f32
+        };
+        let mut moved = 0;
+        for _ in 0..50 {
+            let logits: Vec<f32> = (0..N).map(|_| 6.0 * unit() - 3.0).collect();
+            let resident: Vec<bool> = (0..N).map(|_| unit() < 0.4).collect();
+            let sum: f32 = logits.iter().map(|l| l.exp()).sum();
+            let probs: Vec<f32> = logits.iter().map(|l| l.exp() / sum).collect();
+            let plain = softmax_picks(&probs, &resident, 1.0, K).0;
+            for lambda in [0.0, 0.3, 1.0, 20.0] {
+                let damp = logit_damp(lambda).expect("in range");
+                let (picks, weights) = softmax_picks(&probs, &resident, damp, K);
+                assert_eq!(
+                    picks,
+                    biased_picks(&logits, &[0.0; N], &resident, lambda, K),
+                    "λ {lambda}"
+                );
+                let kept: f32 = picks.iter().map(|&e| probs[e as usize]).sum();
+                for (&e, w) in picks.iter().zip(&weights) {
+                    assert!((w - probs[e as usize] / kept).abs() < 1e-6, "λ {lambda}");
+                }
+                assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+                if lambda == 20.0 {
+                    let on_card = resident.iter().filter(|&&r| r).count().min(K);
+                    let held = |&&e: &&u32| resident[e as usize];
+                    assert_eq!(picks.iter().filter(held).count(), on_card);
+                }
+                moved += usize::from(picks != plain);
+            }
+        }
+        assert!(moved > 50, "{moved} rows moved");
+    }
+
+    /// No bonus is a factor of one, a larger bonus a smaller factor that never underflows, an equal
+    /// value goes to the smaller id, and a bonus off the range is refused with the range in words.
+    #[test]
+    fn a_softmax_bonus_is_a_factor_of_the_hosts_probabilities() {
+        assert_eq!(logit_damp(0.0), Ok(1.0));
+        assert!((logit_damp(0.5).expect("a factor") - 0.606_530_7).abs() < 1e-6);
+        assert!(logit_damp(LOGIT_BONUS_MAX).expect("the largest") > 1e-14);
+        for lambda in [-0.1, LOGIT_BONUS_MAX + 1.0, f32::NAN] {
+            let e = logit_damp(lambda).expect_err("off the range");
+            assert!(e.to_string().contains("0 to 32"), "{e}");
+        }
+        let even = [0.25f32; 4];
+        assert_eq!(softmax_picks(&even, &[false; 4], 1.0, 2).0, [0, 1]);
+        let card = [false, false, true, false];
+        assert_eq!(softmax_picks(&even, &card, 0.5, 2).0, [2, 0]);
+    }
 
     #[test]
     fn a_flat_bonus_is_one_launch_and_a_ramp_one_a_layer() {

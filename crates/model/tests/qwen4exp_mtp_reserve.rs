@@ -383,8 +383,9 @@ fn a_drafted_card_plan_keeps_its_bound_at_any_slack() {
     let inputs = inputs();
     let levers = PlanLevers::default();
     let (q8, q6) = (mtp(BorrowedHead::Q8_0), mtp(BorrowedHead::Q6K));
-    assert_eq!(mtp_head_bytes(BorrowedHead::Q6K, 2560, 248_320), 68_736);
-    assert_eq!(mtp_head_bytes(BorrowedHead::Q8_0, 2560, 248_320), 0);
+    let full = |head| mtp_head_bytes(head, &HeadSet::Full, (2560, 248_320));
+    assert_eq!(full(BorrowedHead::Q6K), 68_736);
+    assert_eq!(full(BorrowedHead::Q8_0), 0);
     for slots in [1, 2] {
         let wide = machine(WIDE);
         let at = inputs

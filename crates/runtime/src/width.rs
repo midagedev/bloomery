@@ -418,6 +418,20 @@ impl Rule {
         ..Rule::DEFAULT
     };
 
+    /// [`Rule::DEFAULT`] for a block draft on a trunk whose experts partly run on the host, where a
+    /// further row brings host experts of its own and the walls come down for minutes after a load: it
+    /// starts on `seed`'s line, so a first answer pays four plain steps and no turn through the widths,
+    /// follows the plain step, and runs that step where a window doubts its first id.
+    #[must_use]
+    pub const fn hosted(seed: Seed) -> Rule {
+        Rule {
+            seed: Some(seed),
+            cut_to_step: true,
+            follow_step: true,
+            ..Rule::DEFAULT
+        }
+    }
+
     /// A close's first probe period: [`Rule::probe_every`], never past
     /// [`Rule::probe_closed`].
     fn first_closed_probe(&self) -> u32 {
@@ -3143,6 +3157,16 @@ mod tests {
         row: 6_900,
     };
 
+    /// Qwen3.8-Flash-Next's 3-bit file on an RTX 5090 with a fifth of a step's experts on the host, µs:
+    /// the plain step as served, and the block and a row [derived] from the step's and a drafted round's
+    /// parts.
+    const PARTLY_HOSTED: Walls = Walls {
+        step: 7_140,
+        block: 1_000,
+        pass: 0,
+        row: 1_630,
+    };
+
     /// A dense 30B's 3-bit file whole on the card, each weight read once a pass, µs: the step and the block measured, a
     /// verify of 7 to 8 rows the measured round of 16.0 ms less the block, and its line to 16 rows [derived].
     const CARD: Walls = Walls {
@@ -3176,15 +3200,10 @@ mod tests {
 
     /// The seeded rule at this machine's line: [`BLOCK_US`] and 6.9 ms a row over [`HOSTED_US`].
     fn hosted_rule() -> Rule {
-        Rule {
-            seed: Some(Seed {
-                pass: 0.11,
-                row: 0.32,
-            }),
-            cut_to_step: true,
-            follow_step: true,
-            ..Rule::DEFAULT
-        }
+        Rule::hosted(Seed {
+            pass: 0.11,
+            row: 0.32,
+        })
     }
 
     /// The µs an id costs over `ids` ids of a server past its first `warm`, the mean of 40 draws of
@@ -3426,6 +3445,36 @@ mod tests {
             let us = served_us(hosted_rule(), (keep, keep), (0, 64), |_| 1.0);
             let rate = best_us(keep, 64, |_| 1.0) / us;
             assert!(rate > 0.95, "keep {keep}: {rate:.3} of the best width");
+        }
+    }
+
+    /// On [`Seed::LINE`], which is no reading of the machine, a trunk with a fifth of a row's experts on
+    /// the host serves a first answer of 256 ids near its best width's rate at every share of ids a
+    /// block draft keeps, and above what the turn through the widths leaves of it. Mutant:
+    /// [`Rule::hosted`] as [`Rule::DEFAULT`].
+    #[test]
+    fn a_hosted_block_draft_pays_from_the_first_answer() {
+        for keep in [0.5, 0.665, 0.705, 0.765, 0.855] {
+            let texts = [(keep, 256)];
+            let best = best_on(PARTLY_HOSTED, keep, 256, |_| 1.0);
+            let of = |rule| best / texts_on(PARTLY_HOSTED, rule, false, &texts, |_| 1.0);
+            let (seeded, turned) = (of(Rule::hosted(Seed::LINE)), of(Rule::DEFAULT));
+            let width = (0..=7)
+                .min_by(|&a, &b| {
+                    let us = |k| best_of(PARTLY_HOSTED, [k], keep, 100_000, |_| 1.0);
+                    us(a).total_cmp(&us(b))
+                })
+                .expect("a width");
+            println!(
+                "keep {keep}: best width {width}, {:.0} tok/s; seeded {seeded:.3} of it, turned \
+                 {turned:.3}",
+                1e6 / best
+            );
+            assert!(seeded > 0.95, "keep {keep}: {seeded:.3} of the best width");
+            assert!(
+                seeded > turned,
+                "keep {keep}: {seeded:.3} against {turned:.3}"
+            );
         }
     }
 

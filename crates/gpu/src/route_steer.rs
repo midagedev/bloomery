@@ -3,10 +3,9 @@
 //! the experts the card does not hold taken at `e^−λ` of theirs.
 //!
 //! [`crate::route_dial`] adds its bonus λ to a selection value, a score plus the file's bias. This
-//! router has no bias: it takes the largest probabilities, so λ is on the logit. `logit + λ` for an
-//! expert on the card orders the experts as `p` does for it and `p · e^−λ` for one off it. The picked
-//! experts' weights are their unbiased probabilities, renormalized over the picks, the router's own
-//! rule.
+//! router has no bias: it takes the largest probabilities, so λ is on the logit. The rule is
+//! [`runtime::routedial::softmax_picks`], which says how the two are one; the entry runs it, and
+//! the test holds the entry to it bit for bit.
 //!
 //! One launch after the router's ([`Steer::enqueue`]) reads the probabilities it left and the layer's
 //! row of the slot map, and writes the routed slots' ids and weights over them; the shared expert's slot
@@ -25,6 +24,7 @@ use cuda_device::{
 };
 use cuda_host::cuda_module;
 use model::arch::models::shape::RouterBody;
+use runtime::routedial::{RouteDialError, logit_damp};
 use std::sync::Arc;
 
 /// Experts a lane owns (`lane + 32 j`), and a token's.
@@ -37,10 +37,6 @@ const THREADS_U32: u32 = 256;
 // block's shared memory is a token's probabilities a warp.
 const _: () = assert!(WARPS * 32 == THREADS_U32 as usize && EXPERTS == 512 && PER_LANE <= 32);
 const _: () = assert!(ROW_WIDE.per_lane() as usize == PER_LANE && WARPS * EXPERTS * 4 <= 48 * 1024);
-
-/// The largest λ: past it a probability taken at `e^−λ` may underflow, and the host's experts would
-/// be ordered by their ids.
-pub const LAMBDA_MAX: f32 = 32.0;
 
 #[cuda_module]
 mod route_steer_kernels {
@@ -181,7 +177,7 @@ pub struct Steer {
 }
 
 impl Steer {
-    /// The bonus `lambda[l]` of each layer. A λ that is not 0 to [`LAMBDA_MAX`] is refused by name.
+    /// The bonus `lambda[l]` of each layer. A λ outside [`logit_damp`]'s range is refused by name.
     /// Load-time only.
     pub fn load(ctx: &Arc<CudaContext>, lambda: &[Option<f32>]) -> Result<Steer, GpuError> {
         let damp = damps(lambda)?;
@@ -239,27 +235,16 @@ impl Steer {
     }
 }
 
-/// `e^−λ` of each layer's λ.
+/// Each layer's factor of the bonus ([`logit_damp`]).
 fn damps(lambda: &[Option<f32>]) -> Result<Vec<Option<f32>>, GpuError> {
-    let of = |l: f32| {
-        if (0.0..=LAMBDA_MAX).contains(&l) {
-            Ok((-l).exp())
-        } else {
-            Err(GpuError::shape(
-                "route_steer",
-                format!(
-                    "BLOOMERY_ROUTE_RESIDENT_BONUS={l}: on a softmax router the bonus is on the logit, \
-                     0 to {LAMBDA_MAX}"
-                ),
-            ))
-        }
-    };
+    let refuse = |e: RouteDialError| GpuError::shape("route_steer", e.to_string());
+    let of = |l: f32| logit_damp(l).map_err(refuse);
     lambda.iter().map(|l| l.map(of).transpose()).collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{EXPERTS, LAMBDA_MAX, Steer, damps};
+    use super::{EXPERTS, Steer};
     use crate::Gpu;
     use crate::arch::qwen3moe::router::gated::{RouterKernels, RouterOut};
     use crate::hybrid::HOST;
@@ -267,36 +252,11 @@ mod tests {
     use crate::span_test::Lcg;
     use cuda_core::DeviceBuffer;
     use model::arch::models::shape::{MoeShape, rules};
+    use runtime::routedial::{logit_damp, softmax_picks};
 
     const USED: usize = 10;
     const ROWS: usize = EXPERTS + 1;
     const SLOTS: usize = USED + 1;
-
-    /// The rule a warp runs, over one token's probabilities.
-    fn picks(p: &[f32], held: impl Fn(usize) -> bool, damp: f32) -> (Vec<u32>, Vec<f32>) {
-        let mut order: Vec<usize> = (0..p.len()).collect();
-        let key = |e: usize| if held(e) { p[e] } else { p[e] * damp };
-        order.sort_by(|&a, &b| key(b).total_cmp(&key(a)).then(a.cmp(&b)));
-        order.truncate(USED);
-        let sum = order.iter().fold(0.0f64, |s, &e| s + f64::from(p[e])) as f32;
-        (
-            order.iter().map(|&e| e as u32).collect(),
-            order.iter().map(|&e| p[e] / sum).collect(),
-        )
-    }
-
-    /// A λ of 0 is the router's own order, a larger one a smaller factor, and a layer without one
-    /// stays without. One that would lose the host's order to underflow is refused.
-    #[test]
-    fn a_bonus_is_a_factor_of_the_hosts_probabilities() {
-        let d = damps(&[Some(0.0), None, Some(0.5)]).expect("in range");
-        assert_eq!((d[0], d[1]), (Some(1.0), None));
-        assert!((d[2].expect("a factor") - 0.606_530_7).abs() < 1e-6);
-        assert!(damps(&[Some(LAMBDA_MAX)]).expect("the largest")[0].expect("a factor") > 1e-14);
-        for bad in [-0.1, LAMBDA_MAX + 1.0, f32::NAN] {
-            assert!(damps(&[Some(bad)]).is_err(), "{bad}");
-        }
-    }
 
     /// Over the router's own launch: λ = 0 leaves its ids and weights bit for bit; λ of 0.5 and 4 make
     /// the rule's picks and weights over the probabilities it left, from the map's row at an offset,
@@ -348,7 +308,8 @@ mod tests {
                 assert_eq!(bits(&w), bits(&w0), "layer {l}");
                 continue;
             }
-            let damp = (-lambda.expect("a bonus")).exp();
+            let damp = logit_damp(lambda.expect("a bonus")).expect("in range");
+            let resident: Vec<bool> = map[OFF..].iter().map(|&m| m != HOST).collect();
             let mut moved = 0;
             for t in 0..N {
                 let (at, end) = (t * SLOTS, t * SLOTS + USED);
@@ -360,7 +321,7 @@ mod tests {
                     continue;
                 }
                 let p = &probs[t * EXPERTS..(t + 1) * EXPERTS];
-                let (want, want_w) = picks(p, |e| map[OFF + e] != HOST, damp);
+                let (want, want_w) = softmax_picks(p, &resident, damp, USED);
                 assert_eq!(ids[at..end], want, "layer {l} token {t}");
                 assert_eq!(
                     bits(&w[at..end]),
