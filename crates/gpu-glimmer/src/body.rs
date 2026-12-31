@@ -381,8 +381,12 @@ fn gqa(spec: &ModelSpec, l: usize) -> Result<&models::Gqa, GpuError> {
     }
 }
 
+/// The base of a table no layer of the load reads ([`rope_base`]).
+const UNREAD_BASE: f32 = 10_000.0;
+
 /// The rope base of the description's roped layers, held to one over them: the table every
-/// windowed layer reads (a NoPE layer reads none).
+/// windowed layer reads. A NoPE layer reads none, so a card that holds only such layers, the last
+/// one behind a host that runs the rest, has a table of [`UNREAD_BASE`].
 fn rope_base(spec: &ModelSpec) -> Result<f32, GpuError> {
     let mut base = None;
     for l in 0..spec.layers.len() {
@@ -407,7 +411,7 @@ fn rope_base(spec: &ModelSpec) -> Result<f32, GpuError> {
             }
         }
     }
-    base.ok_or_else(|| shape("no roped layer: no window table to build"))
+    Ok(base.unwrap_or(UNREAD_BASE))
 }
 
 /// The row `name` of the resident weights `w` as the host's: a norm gain the joins hold in their
