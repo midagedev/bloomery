@@ -57,6 +57,7 @@ use crate::parts::PartsRead;
 use crate::watchdog;
 use crate::weights::{CardOf, HEAD_TENSOR, StackRooms, Weights, card_ranges, head_tensor};
 use crate::{Gpu, GpuError, Graph, NodeInfo};
+use bloomery_device::round::Mark;
 use bloomery_levers::{ChurnHosting, HostCfg, NvTierMem};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
 use engram::direct::DIRECT_ALIGN;
@@ -1375,8 +1376,10 @@ impl<B: ChainBody> GpuModel<B> {
     /// family's prompt walks the body through [`GpuModel::body_parts`], past
     /// the guarded calls, so the session that drives the prompt holds this
     /// mark. `None` while a guarded call of this model runs on this thread.
+    /// A prompt parts the drafted rounds around it (`round_clock`).
     #[must_use]
     pub fn prompt_busy(&self) -> Option<crate::EngineBusy> {
+        self.gpu.part_rounds();
         watchdog::busy(&self.watch, watchdog::PROMPT, self.reads)
     }
 
@@ -1937,6 +1940,7 @@ impl<B: ChainBody> GpuModel<B> {
             gpu.hold_frees_for_call()?;
             host.at_boundary(gpu.stream(), BoundaryAt::Launch { reads: *reads })?;
         }
+        gpu.part_rounds();
         graph.launch(gpu.stream())?;
         let answer = head.copied_token();
         let named = body.chained_token(answer.as_ref().ok().copied());
@@ -2766,11 +2770,13 @@ fn launch_served<B: ChainBody>(
         gpu.hold_frees_for_call()?;
         host.at_boundary(gpu.stream(), BoundaryAt::Launch { reads })?;
     }
+    gpu.round_mark(Mark::Launch)?;
     graph.launch(gpu.stream())?;
-    match body.host() {
-        Some(host) => host.serve_captured(chain),
-        None => Ok(()),
+    gpu.round_mark(Mark::Launched)?;
+    if let Some(host) = body.host() {
+        host.serve_captured(chain)?;
     }
+    gpu.round_mark(Mark::Served)
 }
 
 /// The pinned host memory `ctx`'s card maps ([`MappedHost::read_in_place`]:
@@ -3720,7 +3726,9 @@ impl<B: Rows> GpuModel<B> {
             ));
         }
         let ids = self.read_pass::<M>();
-        self.note_fault(WHAT, ids)
+        let ids = self.note_fault(WHAT, ids)?;
+        self.gpu.round_mark(Mark::Read)?;
+        Ok(ids)
     }
 
     /// [`GpuModel::launch_rows`]'s pass at `pos` once its rows are planned:

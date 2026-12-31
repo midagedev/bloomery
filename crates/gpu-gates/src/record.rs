@@ -3179,6 +3179,40 @@ pub static SLOTS_ROUND: Kind = Kind {
     ],
 };
 
+/// A drafted round's time by part, under `BLOOMERY_STEP_STATS` (`round_clock::Round`).
+pub static STAT_ROUND: Kind = Kind {
+    name: "stat round",
+    head: "stat round",
+    doc: "BLOOMERY_STEP_STATS: one drafted round of one slot, a chain of drafts and one verify of them, by part. `card_*` \
+          are spans between events on the engine's stream: the last verify's end to the first draft's launch (the take-back's \
+          copies are in it), each draft, the last draft's end to the verify's launch, the verify, launch latencies and waits \
+          for the host included. `host_*` are the engine thread's wall: the last round's end to this one's begin (the \
+          reply, the server's turn, this record), the begin to the first draft's launch, the drafts' launches, the wait for \
+          their ids, those ids to the verify's launch call, that call, the rows and legs the host delivers after it, the \
+          wait for the verify's ids, and the kept rows' commit. Either set sums to one round. The spans from the last \
+          round are absent where other work ran between; a draft with no marks (DFlash 2) has none of its own and lies in \
+          `card_to_verify_us` and `host_plan_us`. `left_out` counts the rounds since the last record that were no such round \
+          (a plain step, the round that captures a verify's graph).",
+    parts: &[
+        key("proposed", U64, ""),
+        key("accepted", U64, ""),
+        opt("card_to_draft_us", F64(1), "us"),
+        key("card_draft_us", Csv, "us"),
+        opt("card_to_verify_us", F64(1), "us"),
+        key("card_verify_us", F64(1), "us"),
+        opt("host_turn_us", F64(1), "us"),
+        key("host_propose_us", F64(1), "us"),
+        key("host_queue_us", F64(1), "us"),
+        key("host_draft_wait_us", F64(1), "us"),
+        key("host_plan_us", F64(1), "us"),
+        key("host_launch_us", F64(1), "us"),
+        key("host_serve_us", F64(1), "us"),
+        key("host_read_wait_us", F64(1), "us"),
+        key("host_keep_us", F64(1), "us"),
+        key("left_out", U64, ""),
+    ],
+};
+
 /// A call of one slot the server made on a seat that serves several, under
 /// `BLOOMERY_STEP_STATS`.
 pub static SLOT_CALL: Kind = Kind {
@@ -3866,6 +3900,7 @@ pub static BLOOMERY_SERVE_QWEN38: &[&Kind] = kinds![
         &RESIDENCY_RESET,
     ],
     groups::bind::SLOTS,
+    &[&STAT_ROUND],
     groups::drafted::WIDTH,
     &[&DRAFT_YIELD],
     groups::host_tier::ARENA,
@@ -5060,6 +5095,43 @@ pub fn slots_round(cmd: &str, rows: usize, passes: usize, slots: usize) -> Recor
         .u("rows", rows)
         .u("passes", passes)
         .u("slots", slots)
+}
+
+/// A drafted round's record ([`STAT_ROUND`]): `proposed` ids drafted, `accepted` of them kept.
+#[cfg(feature = "gpu")]
+pub fn stat_round(
+    proposed: usize,
+    accepted: usize,
+    r: &bloomery_gpu::round_clock::Round,
+) -> Record {
+    let us = |ns: u64| ns as f64 / 1e3;
+    let (card, host) = (&r.card, &r.host);
+    let mut line = Record::new(&STAT_ROUND)
+        .u("proposed", proposed)
+        .u("accepted", accepted);
+    if let Some(t) = card.to_draft {
+        line = line.f("card_to_draft_us", t);
+    }
+    line = line.csv(
+        "card_draft_us",
+        card.drafts.iter().map(|d| format!("{d:.1}")),
+    );
+    if let Some(t) = card.to_verify {
+        line = line.f("card_to_verify_us", t);
+    }
+    line = line.f("card_verify_us", card.verify);
+    if let Some(t) = host.turn {
+        line = line.f("host_turn_us", us(t));
+    }
+    line.f("host_propose_us", us(host.propose))
+        .f("host_queue_us", us(host.queue))
+        .f("host_draft_wait_us", us(host.draft_wait))
+        .f("host_plan_us", us(host.plan))
+        .f("host_launch_us", us(host.launch))
+        .f("host_serve_us", us(host.serve))
+        .f("host_read_wait_us", us(host.read_wait))
+        .f("host_keep_us", us(host.keep))
+        .u("left_out", r.left_out)
 }
 
 /// A call of one slot's record ([`SLOT_CALL`]): `cmd` the call (`step`, the
@@ -6434,6 +6506,52 @@ mod tests {
                 file.lines().nth(line)
             );
         }
+    }
+
+    /// A drafted round's record holds its parts in us, in the kind's order, and leaves out the gaps a round with none
+    /// before it does not have.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn a_stat_round_renders_its_line() {
+        use bloomery_device::round::{CardTimes, HostTimes};
+        use bloomery_gpu::round_clock::Round;
+        let mut r = Round {
+            host: HostTimes {
+                turn: Some(500),
+                propose: 1_000,
+                queue: 2_000,
+                draft_wait: 3_000,
+                plan: 4_000,
+                launch: 5_000,
+                serve: 6_000,
+                read_wait: 7_000,
+                keep: 8_000,
+            },
+            card: CardTimes {
+                to_draft: Some(85.5),
+                drafts: vec![251.5, 249.0],
+                to_verify: Some(62.25),
+                verify: 3_900.0,
+            },
+            left_out: 3,
+        };
+        let host = "host_propose_us=1.0 host_queue_us=2.0 host_draft_wait_us=3.0 host_plan_us=4.0 \
+                    host_launch_us=5.0 host_serve_us=6.0 host_read_wait_us=7.0 host_keep_us=8.0 left_out=3";
+        assert_eq!(
+            stat_round(2, 1, &r).line(),
+            format!(
+                "stat round proposed=2 accepted=1 card_to_draft_us=85.5 card_draft_us=[251.5,249.0] \
+                 card_to_verify_us=62.2 card_verify_us=3900.0 host_turn_us=0.5 {host}"
+            )
+        );
+        (r.host.turn, r.card.to_draft, r.card.to_verify) = (None, None, None);
+        r.card.drafts.clear();
+        assert_eq!(
+            stat_round(2, 1, &r).line(),
+            format!(
+                "stat round proposed=2 accepted=1 card_draft_us=[] card_verify_us=3900.0 {host}"
+            )
+        );
     }
 
     /// A tensor-parallel rank's record reads as its line.

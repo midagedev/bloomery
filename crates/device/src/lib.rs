@@ -18,6 +18,7 @@
 pub mod conformance;
 pub mod fault;
 pub mod pages;
+pub mod round;
 
 use core::marker::PhantomData;
 use core::ops::Range;

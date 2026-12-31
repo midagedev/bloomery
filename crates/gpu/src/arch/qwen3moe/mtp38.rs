@@ -151,6 +151,7 @@ use crate::tensor::{Q8Act, Window, WindowMut};
 use crate::upload::pool_map;
 use crate::weights::{DevWeight, Weights};
 use crate::{DeviceTensor, Gpu, GpuError};
+use bloomery_device::round::Mark;
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::Split;
 use gguf::quant::{GgmlType, dequant_row};
@@ -2715,6 +2716,7 @@ impl Mtp38 {
             }))
             .collect();
         let mut walks = Vec::with_capacity(feeds.len());
+        c.gpu.round_mark(Mark::Walks)?;
         for (i, feed) in feeds.iter().enumerate() {
             let m = self.run_walk(c, target, *feed, head, mode)?;
             let a = self.arena_ref()?;
@@ -2738,6 +2740,7 @@ impl Mtp38 {
             };
             id.copy_from_device_raw(&w_id, stream)?;
             p.copy_from_device_raw(&w_p, stream)?;
+            c.gpu.round_mark(Mark::Walk)?;
             walks.push(m);
         }
         // The own rows are the proposal's, and no later walk reads them: the
@@ -2772,6 +2775,7 @@ impl Mtp38 {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let out = rd.read_all(stream, &a.chain)?;
+        c.gpu.round_mark(Mark::Drafted)?;
         let n = walks.len();
         let (Some(&word), Some(&sites)) =
             (out.get(2 * MTP_GRAPH_ROWS), out.get(2 * MTP_GRAPH_ROWS + 1))

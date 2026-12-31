@@ -27,7 +27,7 @@ use cuda_core::{CudaContext, CudaModule, CudaStream, DeviceBuffer, LaunchConfig1
 use cuda_device::float::add_rn_f32;
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread, warp};
 use cuda_host::cuda_module;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 pub mod arch;
 pub mod argmax_spread;
@@ -159,6 +159,7 @@ pub mod rope_neox;
 pub mod rope_norm;
 pub mod rope_table;
 pub mod rope_tail;
+pub mod round_clock;
 pub mod route_body;
 pub mod route_core;
 pub mod route_dial;
@@ -2871,6 +2872,8 @@ pub struct Gpu {
     /// Whether the placed load that opened this `Gpu` keeps its card segments' file pages
     /// ([`Gpu::drops_card_pages`]); `None` where no placed load opened it.
     card_pages_kept: Option<bool>,
+    /// The clock of drafted rounds; empty until [`Gpu::clock_rounds`] starts it.
+    rounds: OnceLock<Mutex<round_clock::Clock>>,
 }
 
 /// The sink over a `Gpu`'s fault allocation ([`Gpu::fault_word`]), for
@@ -3370,6 +3373,7 @@ impl Gpu {
             module,
             opened_free,
             card_pages_kept: None,
+            rounds: OnceLock::new(),
         })
     }
 

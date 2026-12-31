@@ -449,7 +449,10 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               ubatch walk's `stat prompt split` and its per layer-batch `stat \
               prompt lb`; the qwen3 seat of `bloomery-serve`: a `slots round` record \
               a round of several slots (its command, rows, the passes the seat ran \
-              them as, the slots it serves); the flint seat of `bloomery-serve` \
+              them as, the slots it serves); the qwen38 seat of `bloomery-serve`: that \
+              record, and a `stat round` record a drafted round of one slot (each draft, \
+              the verify and the gaps between them on the card, and the engine thread's \
+              part of each); the flint seat of `bloomery-serve` \
               (Flint's files and K-EXAONE's): a `stat step` record per pass it runs \
               (wall, host leg and slots, the expert tier's layers, picks and wait, a \
               node link's request-to-answer wall, the NVMe tier's fills, faults), a \

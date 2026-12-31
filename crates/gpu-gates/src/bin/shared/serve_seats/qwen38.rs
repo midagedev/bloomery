@@ -488,7 +488,8 @@
 //! the draft's levers,
 //! `BLOOMERY_RESIDENCY`, `BLOOMERY_XSTREAM`, `BLOOMERY_PREFILL`,
 //! `BLOOMERY_ROUTE_TRACE` and `BLOOMERY_STEP_STATS` (the `slots round` record
-//! a round of several slots prints); the ubatch size
+//! a round of several slots prints, and the `stat round` record a drafted round
+//! of one slot prints); the ubatch size
 //! (`BLOOMERY_QWEN3_UBATCH`, under `-ub`) is read once, with the flags. The
 //! stderr lines named above are records of the kinds
 //! `bloomery_gpu_gates::record` declares; `--records-schema` prints those
@@ -3782,6 +3783,9 @@ impl Q38 {
         let (gpu, _, body) = s.model_mut().body_parts(WHAT)?;
         let line = xstream_rule(gpu, body, a.xstream, a.place.stage38(), a.residency)?;
         eprintln!("{line}");
+        if a.stats {
+            gpu.clock_rounds()?;
+        }
         bloomery_gpu_gates::start::stage("cache");
         let lane = match a.cache_ram {
             0 => None,
@@ -4186,6 +4190,17 @@ impl Q38 {
             .take_residency_passes()
         {
             record::residency_pass_of(kind, &r).eprint();
+        }
+        Ok(())
+    }
+
+    /// A pass's `stat round` record under `BLOOMERY_STEP_STATS`: the round begun with the pass
+    /// ([`bloomery_gpu::Gpu::begin_round`]) ends here, `d` its proposal and what the target kept of it. A warm-up's
+    /// rounds print none.
+    fn print_round(&self, d: Drafted) -> Result<(), GateError> {
+        let round = self.s.model().gpu().end_round()?;
+        if let Some(r) = round.filter(|_| !self.warming) {
+            record::stat_round(d.proposed, d.accepted, &r).eprint();
         }
         Ok(())
     }
@@ -4714,6 +4729,7 @@ impl Seat for Q38 {
     /// rows (the width chooser's cut under `BLOOMERY_MTP_WIDTH=cost`), its
     /// kept tokens and counts; without it one step.
     fn pass(&mut self, last: u32, out: &mut Vec<u32>) -> Result<Drafted, GateError> {
+        self.s.model().gpu().begin_round();
         self.before_call();
         let sel = self.s.selected();
         let d = if let Some(sp) = &mut self.dspark {
@@ -4723,6 +4739,7 @@ impl Seat for Q38 {
         };
         self.read_ahead(out)?;
         self.print_passes()?;
+        self.print_round(d)?;
         Ok(d)
     }
 
@@ -4746,6 +4763,7 @@ impl Seat for Q38 {
         best: Option<usize>,
         out: &mut Vec<u32>,
     ) -> Result<Drafted, GateError> {
+        self.s.model().gpu().begin_round();
         self.before_call();
         let sel = self.s.selected();
         let d = if let Some(sp) = &mut self.dspark {
@@ -4756,6 +4774,7 @@ impl Seat for Q38 {
         };
         self.read_ahead(out)?;
         self.print_passes()?;
+        self.print_round(d)?;
         Ok(d)
     }
 
