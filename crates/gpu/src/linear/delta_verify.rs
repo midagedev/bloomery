@@ -146,14 +146,14 @@ mod delta_verify_kernels {
         // SAFETY: the column of lane 0, inside the state, 16-byte aligned by
         // the launcher; no thread writes the state.
         let mut s = unsafe { lane_keys::<true>(state_g + 4 * col_at as u64, j) };
-        // SAFETY: a stamp a lane, and lanes >= 1.
         let mut stamped = if books {
+            // SAFETY: a stamp a lane, and lanes >= 1.
             unsafe { *stamp.get_unchecked(0) }
         } else {
             0
         };
-        // SAFETY: the carry's header, its first two words.
         let (held, held_at) = if carried != 0 {
+            // SAFETY: the carry's header, its first two words.
             unsafe {
                 (
                     carry.get_unchecked(0).to_bits() as usize,

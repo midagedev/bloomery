@@ -145,8 +145,8 @@ mod conv_rows_kernels {
                 }
             }
         }
-        // SAFETY: h < n_v <= dt_bias.len(), ssm_a.len().
         let (dt, sa) = if books {
+            // SAFETY: h < n_v <= dt_bias.len(), ssm_a.len().
             unsafe { (*dt_bias.get_unchecked(h), *ssm_a.get_unchecked(h)) }
         } else {
             (0.0, 0.0)
@@ -165,9 +165,9 @@ mod conv_rows_kernels {
                 }
             }
         }
-        // SAFETY: row t < m of the β and α rows, head h < n_v.
         let (b, a) = if books {
             let at = t * ba_pitch as usize + h;
+            // SAFETY: row t < m of the β and α rows, head h < n_v.
             unsafe { (*b_raw.get_unchecked(at), *a_raw.get_unchecked(at)) }
         } else {
             (0.0, 0.0)
