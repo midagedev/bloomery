@@ -591,17 +591,16 @@ pub const fn ds41_pair(gate_up: GgmlType, down: GgmlType, tier: bool) -> bool {
 
 /// Whether the qwen4exp body runs a layer of this gate·up and down type, each
 /// of which its own arm admits ([`qwen38_gate_up`], [`qwen38_down`]): on a
-/// stage card every one. An expert tier's block route (`tier`,
+/// stage card one its prompt walk's GEMM batch folds ([`kernels::batch_fold`]),
+/// which every pair of the arms' types is. An expert tier's block route (`tier`,
 /// `crates/gpu/src/arch/qwen3moe/tier38.rs`) holds a block's rows as the
 /// grouped GEMM's input and its SwiGLU as the 32-value GEMM's, so it runs a
 /// gate and up the one reads beside a down the other does.
 #[must_use]
 pub const fn qwen38_pair(gate_up: GgmlType, down: GgmlType, tier: bool) -> bool {
-    match (kernels::gemm(gate_up), kernels::gemm(down)) {
-        (Some(g), Some(d)) => {
-            !tier || (!kernels::gemm_reads_blocks32(g) && kernels::gemm_reads_blocks32(d))
-        }
-        _ => false,
+    match kernels::batch_fold([gate_up, gate_up, down]) {
+        Some(fold) => !tier || matches!(fold, kernels::BatchFold::UpEpilogue32),
+        None => false,
     }
 }
 
@@ -1474,6 +1473,77 @@ mod tests {
         );
     }
 
+    /// Every (gate, up, down) of the file format's types that a program's rule calls card-resident
+    /// has a prompt form, so no walk meets a layer it refuses. A body whose prompt runs its card
+    /// experts through the route GEMMs alone folds every one ([`kernels::batch_fold`]). A body with
+    /// the card leg beside them folds each whose three stacks have a prompt GEMM of one gate and up
+    /// form, and runs the leg on the rest, which its stream and its one-pass read leave out by the
+    /// same table: V4.1's by [`ds41_bulk_refuses`]. The bodies of ungated experts are not swept:
+    /// they have no gate to fold, and take a layer's one form at the load. Mutants, each red here:
+    /// `BatchFold::of(true, false)` as `GateUp32`, whose 32-value rows a K-quant down does not read
+    /// (the qwen4exp body's 28 pairs leave the card, the other bodies' stay on it); that with
+    /// [`qwen38_pair`] reading the two [`kernels::gemm`] entries alone (the 28 are carded, for the
+    /// batch to refuse at the first long prompt).
+    #[test]
+    fn every_card_layer_has_a_prompt_form() {
+        const UNGATED: [Program; 3] = [
+            Program::NemotronHMoeBody,
+            Program::ErgoBody,
+            Program::Mistral5Body,
+        ];
+        const GEMMS_ALONE: [Program; 6] = [
+            Program::Qwen3moeBody,
+            Program::Qwen35Body,
+            Program::FlintBody,
+            Program::Qwen38Body,
+            Program::Inkling2Body,
+            Program::MuseSparkBody,
+        ];
+        let form = |ty| kernels::gemm(ty).map(kernels::gemm_reads_blocks32);
+        let mut off = Vec::new();
+        let mut pairs = std::collections::BTreeMap::new();
+        let swept = |p: &Program| leg_arms(*p).is_some() && !UNGATED.contains(p);
+        for p in PROGRAMS.into_iter().filter(swept) {
+            let types = types();
+            let layers = types.iter().flat_map(|&g| {
+                let types = &types;
+                types
+                    .iter()
+                    .flat_map(move |&u| types.iter().map(move |&d| [g, u, d]))
+            });
+            for t in layers.filter(|&t| leg_runs(p, t) == Some(true)) {
+                let [gate, up, down] = t.map(form);
+                let fold = kernels::batch_fold(t);
+                let folded = fold.is_some_and(|f| Some(f.writes_blocks32()) == down);
+                let legs_own = !GEMMS_ALONE.contains(&p)
+                    && (gate.is_none() || down.is_none() || gate != up)
+                    && (p != Program::Deepseek41Chain || ds41_bulk_refuses(t).is_some());
+                if !folded && !legs_own {
+                    off.push(format!("{p:?}: {t:?}"));
+                }
+                if (gate, down) == (Some(true), Some(false)) {
+                    *pairs.entry(format!("{p:?}")).or_insert(0usize) += 1;
+                }
+            }
+        }
+        assert!(
+            off.is_empty(),
+            "{} card-resident layers with no prompt form, first: {:?}",
+            off.len(),
+            &off[..off.len().min(4)]
+        );
+        // The pair is swept: Q2_0 and NVFP4 gates and ups over the fourteen K-quant and i-quant downs
+        // of the qwen4exp body.
+        assert_eq!(pairs.get("Qwen38Body"), Some(&28), "{pairs:?}");
+        assert!(
+            leg_runs(
+                Program::Qwen38Body,
+                [GgmlType::Q2_0, GgmlType::Q2_0, GgmlType::Q2_K]
+            ) == Some(true),
+            "the pair of the published Qwen4-35B Q3_K files stays on the card"
+        );
+    }
+
     /// The qwen4exp expert tier is given a layer only where its block route reads both stacks: a gate
     /// and up of the grouped GEMM beside a down of the 32-value one; the stage card takes every pair
     /// its arms admit. Mutant: `leg_pair` returning `None` for the body — a tier is given the Q2_0
@@ -2239,45 +2309,5 @@ mod tests {
         assert_eq!(qwen3moe_dense(GgmlType::Q6_K), Some(SiteEntry::Q6k));
         assert_eq!(qwen3moe_dense(GgmlType::Q8_0), Some(SiteEntry::Q8_0));
         assert_eq!(qwen3moe_dense(GgmlType::F32), Some(SiteEntry::F32));
-    }
-
-    #[test]
-    fn zz_probe_forms() {
-        for p in PROGRAMS {
-            if leg_arms(p).is_none() {
-                println!("{p:?}: no leg");
-                continue;
-            }
-            let (mut n, mut no, mut two, mut c) = (0, vec![], vec![], [0usize; 4]);
-            for g in types() {
-                for u in types() {
-                    for d in types() {
-                        if leg_runs(p, [g, u, d]) != Some(true) {
-                            continue;
-                        }
-                        n += 1;
-                        let f = |t| kernels::gemm(t).map(kernels::gemm_reads_blocks32);
-                        match (f(g), f(u), f(d)) {
-                            (Some(a), Some(b), Some(d)) if a == b => {
-                                c[usize::from(a) * 2 + usize::from(d)] += 1
-                            }
-                            (Some(_), Some(_), Some(_)) => two.push(format!("{g}/{u}/{d}")),
-                            _ => no.push(format!("{g}/{u}/{d}")),
-                        }
-                    }
-                }
-            }
-            println!(
-                "{p:?}: {n} triples; 128-128 {} 128-32 {} 32-128 {} 32-32 {}; no gemm {} {:?}; two forms {} {:?}",
-                c[0],
-                c[1],
-                c[2],
-                c[3],
-                no.len(),
-                &no[..no.len().min(6)],
-                two.len(),
-                &two[..two.len().min(4)]
-            );
-        }
     }
 }

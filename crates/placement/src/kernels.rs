@@ -112,6 +112,64 @@ pub const fn gemm_reads_blocks32(entry: GemmEntry) -> bool {
     }
 }
 
+/// How a prompt batch over a route table turns a layer's gate and up products into the rows its
+/// down's GEMM reads: the launches `bloomery_gpu::gemm::enqueue_gemm_batch` runs between the route
+/// table and the down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchFold {
+    /// The grouped gate GEMM's f32 rows, then the grouped up GEMM, whose SwiGLU epilogue writes the
+    /// 32-value rows.
+    UpEpilogue32,
+    /// The 32-value gate and up, whose SwiGLU writes the 32-value rows.
+    GateUp32,
+    /// The gate's and the up's f32 rows, each through the GEMM of the form it reads, then the
+    /// K-quant quantizer over them, which writes the q8_1 rows of 128 values: it reads f32 rows
+    /// alone, so it follows a gate and up of either form.
+    Rows128,
+}
+
+impl BatchFold {
+    /// The fold of a gate and up whose GEMM reads 32-value blocks (`gate_up32`, else the grouped
+    /// GEMM's) over a down whose GEMM does (`down32`).
+    #[must_use]
+    pub const fn of(gate_up32: bool, down32: bool) -> BatchFold {
+        match (gate_up32, down32) {
+            (false, true) => BatchFold::UpEpilogue32,
+            (true, true) => BatchFold::GateUp32,
+            (false | true, false) => BatchFold::Rows128,
+        }
+    }
+
+    /// Whether the fold writes 32-value rows, else the q8_1 rows of 128 values.
+    #[must_use]
+    pub const fn writes_blocks32(self) -> bool {
+        match self {
+            BatchFold::UpEpilogue32 | BatchFold::GateUp32 => true,
+            BatchFold::Rows128 => false,
+        }
+    }
+}
+
+/// The prompt batch's fold for a layer of these gate, up and down types. `None` where the layer
+/// has no prompt batch: a type no prompt GEMM reads ([`gemm`]), a gate and an up whose GEMMs read
+/// two forms, or a fold whose rows are not the ones the down reads. The plan keeps such a layer
+/// off the card of a body that runs its card experts through the batch
+/// ([`accepts::qwen38_pair`](super::accepts::qwen38_pair)).
+#[must_use]
+pub const fn batch_fold([gate, up, down]: [GgmlType; 3]) -> Option<BatchFold> {
+    let (Some(gate), Some(up), Some(down)) = (gemm(gate), gemm(up), gemm(down)) else {
+        return None;
+    };
+    let (gate32, up32) = (gemm_reads_blocks32(gate), gemm_reads_blocks32(up));
+    let down32 = gemm_reads_blocks32(down);
+    let fold = BatchFold::of(gate32, down32);
+    if gate32 == up32 && fold.writes_blocks32() == down32 {
+        Some(fold)
+    } else {
+        None
+    }
+}
+
 /// The dense gemv site launch family for a file tensor of type `ty`.
 #[must_use]
 pub const fn dense(ty: GgmlType) -> Option<SiteEntry> {

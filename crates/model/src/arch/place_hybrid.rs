@@ -207,13 +207,19 @@ pub const fn ring_pass_bytes_in(
     forms: RingForms,
 ) -> usize {
     let slots = rows * n_used;
-    let routed = if half < slots { half } else { slots };
-    let zeros = if half == 1 { slots } else { 0 };
-    let route = 4 * (slots + 2 * (slots / GEMM_TILE_COLS + routed) + 2 + zeros);
     ring_act_bytes(rows, n, forms.gate_up32)
-        + 2 * 4 * slots * ff
         + ring_act_bytes(slots, ff, forms.down32)
-        + route
+        + route_pass_bytes(slots, ff, half)
+}
+
+/// Card bytes of a route GEMM pass over `slots` slots of a stack of `experts` beside the forms its
+/// stacks read: every slot's gate and up rows of `ff` f32 values each and the route table.
+#[must_use]
+pub const fn route_pass_bytes(slots: usize, ff: usize, experts: usize) -> usize {
+    let routed = if experts < slots { experts } else { slots };
+    let zeros = if experts == 1 { slots } else { 0 };
+    let route = 4 * (slots + 2 * (slots / GEMM_TILE_COLS + routed) + 2 + zeros);
+    2 * 4 * slots * ff + route
 }
 
 /// The card bytes a prompt call's expert stream takes beside the plan's terms

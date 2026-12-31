@@ -2286,7 +2286,11 @@ pub const CARD_ROUTE_ROWS: u64 = 2_048;
 /// two route tables — the cols list 2 · 40 B, their tile words at the most
 /// experts 2 · 8 · (320 + 512) / 2,048 = 3.25 B, the counts; the identity
 /// map of the ids compression 512 words = 1 B: 170,272 + 87.6 + 1, rounded
-/// up].
+/// up]. Those are Qwen3.8-Flash-Next's widths, at which no down reads the
+/// q8_1 form (640 values are no whole super-blocks). Qwen4-35B-A3B's (2,048
+/// wide, 512 an expert, eight slots) hold the SwiGLU's `GemmAct` beside its
+/// `GemmAct32` where the file's downs read both, 17,024 B a run token, and
+/// stay 40 KB a run token under the bound with every form held.
 pub const CARD_ROUTE_RUN_TOKEN_BYTES: u64 = 170_360;
 
 /// Card bytes a ubatch walk's card route holds a run token in
@@ -8742,6 +8746,59 @@ mod tests {
             refused(vec![0], 2048, false);
             refused(vec![native], 4096, false);
             refused_in(vec![unit], 4096, false, RouteForm::Native);
+        }
+
+        /// A load whose card downs read both forms holds the SwiGLU rows in each, and its gates
+        /// and ups the run's rows in each ([`RouteForm::BothRows`]): the plan's run token covers
+        /// the route of Qwen4-35B-A3B's widths with every form held, the native FP4 planes beside
+        /// the 32-value ones among them. The buffers `CardRoute38::new` makes at a run of
+        /// [`CARD_ROUTE_ROWS`] tokens over two card counts [derived, B a run token: the ids, the
+        /// places and a batch's places 96; the inputs 6,464 + 2,560 + 1,156; the gate and up rows
+        /// 32,768; the SwiGLU rows 5,120 + 2,336 + 17,024; the down rows 65,536; and the two
+        /// tables and the map: 133,128, and 129,412 with the inputs in the q8_1 form alone]. At
+        /// Qwen3.8-Flash-Next's 640 values an expert no down reads the q8_1 form, so its route
+        /// never holds the second one. Mutant: `CARD_ROUTE_RUN_TOKEN_BYTES` at 129,000, which
+        /// covers this route (112,388) until the q8_1 SwiGLU rows join it.
+        #[test]
+        fn a_card_route_with_both_down_forms_stays_in_the_plans_run_token() {
+            use crate::placement::kernels;
+            let (hidden, ff, used, experts) = (2_048u64, 512u64, 8u64, 256u64);
+            let run = super::super::CARD_ROUTE_ROWS;
+            let slots = run * used;
+            let input = kernels::q8_act_bytes(run, hidden)
+                + kernels::gemm_act32_bytes(run, hidden)
+                + run * kernels::native_fp4_col_bytes(hidden);
+            let swiglu32 =
+                kernels::gemm_act32_bytes(slots, ff) + slots * kernels::native_fp4_col_bytes(ff);
+            let swiglu128 = kernels::q8_act_bytes(slots, ff);
+            assert_eq!(
+                (input / run, swiglu32 / run, swiglu128 / run),
+                (10_180, 7_456, 17_024)
+            );
+            let table = 4 * slots + 8 * (slots / 64 + experts) + 8;
+            let made = 3 * 4 * slots
+                + input
+                + 2 * 4 * slots * ff
+                + swiglu32
+                + swiglu128
+                + 4 * slots * hidden
+                + 2 * table
+                + 4 * experts;
+            let counted = run * super::super::route_token_bytes(RouteForm::BothRows);
+            assert!(made <= counted, "{made} B made, {counted} B planned");
+            // One input form of a file whose gates and ups read one: the larger, the q8_1.
+            let rows = made
+                - kernels::gemm_act32_bytes(run, hidden)
+                - run * kernels::native_fp4_col_bytes(hidden);
+            let counted = run * super::super::route_token_bytes(RouteForm::Rows);
+            assert!(rows <= counted, "{rows} B made, {counted} B planned");
+            for ty in (0..64).map(GgmlType::from_u32) {
+                let reads128 = kernels::gemm(ty).is_some_and(|e| !kernels::gemm_reads_blocks32(e));
+                assert!(
+                    !(reads128 && kernels::down_form_runs(ty, 640)),
+                    "{ty}: a q8_1 down of 640 values"
+                );
+            }
         }
 
         /// A file's card route form ([`PlanInputs::route_form`]): native on a

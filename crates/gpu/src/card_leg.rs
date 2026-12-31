@@ -473,6 +473,12 @@ impl RouteBlock<'_> {
         )
     }
 
+    /// Whether the gate and up read the unit's rows as q8 blocks of 32 ([`RouteIo::x32`]), else as
+    /// the grouped GEMM's q8_1 blocks of 128 ([`RouteIo::x128`]).
+    pub(crate) fn reads_blocks32(&self) -> bool {
+        matches!(self.gate, RouteW::Blocks32(_))
+    }
+
     /// Whether [`RouteBlock::enqueue_fused`] runs this block: a gate and up of one type the fused
     /// launch reads, and a down over q8_1 blocks of 128.
     #[must_use]

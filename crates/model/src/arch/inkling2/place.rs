@@ -24,7 +24,7 @@ use super::spec;
 use crate::arch::coverage;
 use crate::arch::place_hybrid::{self, RingForms};
 use crate::placement::accepts::{Program, leg_card_format, routed_rule};
-use crate::placement::kernels::{native_fp4_col_bytes, wide_act_bytes};
+use crate::placement::kernels::{attention::Forms, wide_act_bytes};
 use crate::placement::{
     Machine, ModelTensor, ModelTensors, PlacementError, Plan, PlanLevers, Role, Unimplemented,
     plan_routed_reserving, visit_weights,
@@ -315,15 +315,13 @@ pub struct PassShape {
     pub looped: bool,
     pub inner: Vec<GgmlType>,
     pub outer: Vec<GgmlType>,
-    /// The forms the route GEMMs read the routed rows in, over every layer's stacks: a role's
-    /// 32-value form where every layer's type reads it, else the grouped GEMM's.
-    pub forms: RingForms,
-    /// Whether a layer's stack of the role is NVFP4 (the gate and up:
-    /// `ffn_gate_up_exps`, the down: `ffn_down_exps`): the 32-value form then holds the native
-    /// FP4 planes beside its q8 blocks, and the pass's route GEMMs take the native FP4 product
-    /// over them on a build that has it.
-    pub gate_up_nvfp4: bool,
-    pub down_nvfp4: bool,
+    /// The forms the route GEMMs read a role's rows in, each held where a layer's stack reads it
+    /// (the gate and up: `ffn_gate_up_exps`, the down: `ffn_down_exps`): the q8_1 blocks of 128,
+    /// the q8 blocks of 32 and, where a layer's stack is NVFP4, the native FP4 planes beside the
+    /// latter, over which the pass's route GEMMs take the native FP4 product on a build that has
+    /// it. A file whose layers mix the two holds both, and each layer's pass writes its own.
+    pub gate_up: Forms,
+    pub down: Forms,
 }
 
 /// The shape of `hp`'s prompt pass, its site types read by name through `ty_of` (the plan's
@@ -351,8 +349,7 @@ pub fn pass_shape(
             set.push(t);
         }
     };
-    let mut forms = RingForms::BLOCKS32;
-    let (mut gate_up_nvfp4, mut down_nvfp4) = (false, false);
+    let (mut gate_up, mut routed_down) = (Forms::default(), Forms::default());
     for l in 0..hp.n_layer {
         let blk = |s: &str| format!("blk.{l}.{s}");
         let mut sites = vec![
@@ -378,10 +375,14 @@ pub fn pass_shape(
             detail: "is of a type no route GEMM reads: the prompt pass's experts run there"
                 .to_string(),
         })?;
-        forms.gate_up32 &= f.gate_up32;
-        forms.down32 &= f.down32;
-        gate_up_nvfp4 |= gate_up_ty == GgmlType::NVFP4;
-        down_nvfp4 |= down_ty == GgmlType::NVFP4;
+        for (held, blocks32, ty) in [
+            (&mut gate_up, f.gate_up32, gate_up_ty),
+            (&mut routed_down, f.down32, down_ty),
+        ] {
+            held.q32 |= blocks32;
+            held.q128 |= !blocks32;
+            held.fp4 |= ty == GgmlType::NVFP4;
+        }
     }
     Ok(PassShape {
         n: hp.n_embd,
@@ -398,9 +399,8 @@ pub fn pass_shape(
         looped: hp.loop_.is_some_and(|lp| lp.passes > 1),
         inner,
         outer,
-        forms,
-        gate_up_nvfp4,
-        down_nvfp4,
+        gate_up,
+        down: routed_down,
     })
 }
 
@@ -481,11 +481,11 @@ impl WideVerify {
 ///   ([`wide_act_bytes`] of their types) and, twice more at [`SMALL_PASS_ROWS`] columns or the
 ///   pass's rows if fewer, the model-width forms of a small pass's second and third inputs, the
 ///   one-expert route table
-///   ([`place_hybrid::route_bytes`]), the route block's buffers over the experts
-///   ([`place_hybrid::ring_pass_bytes_in`] over every expert: the rows' and the slots' forms,
-///   the gate and up rows, the route table) and, on a build that carries the native FP4 products
-///   (`native_fp4`), where a role's stacks are NVFP4 in the 32-value form, the native FP4 planes
-///   beside that form ([`native_fp4_col_bytes`]).
+///   ([`place_hybrid::route_bytes`]) and the route block's buffers over the experts: the rows'
+///   and the slots' in every form a layer's stacks read ([`PassShape::gate_up`],
+///   [`PassShape::down`]; the native FP4 planes on a build that carries the native FP4 products,
+///   `native_fp4`), the gate and up rows and the route table
+///   ([`place_hybrid::route_pass_bytes`]).
 ///
 /// The one formula of those bytes: the plan reserves them ([`Inputs::pass_reserve`]) and the load
 /// refuses a pass that makes more.
@@ -515,17 +515,16 @@ pub fn pass_bytes(s: &PassShape, rows: usize, native_fp4: bool) -> u64 {
         + 2 * wide_act_bytes(s.inner.iter().copied(), small, n)
         + wide_act_bytes(s.outer.iter().copied(), cols, q64);
     let route = place_hybrid::route_bytes(rows);
-    let native = |cols: usize, k: usize, on: bool| {
-        if native_fp4 && on {
-            cols * native_fp4_col_bytes(k as u64) as usize
-        } else {
-            0
-        }
+    let held = |forms: Forms, cols: usize, k: usize| {
+        let fp4 = forms.fp4 && native_fp4;
+        Forms { fp4, ..forms }
+            .bytes(cols as u64, k as u64)
+            .expect("the routed rows of a pass of at most `PASS_ROWS` rows fit u64")
     };
-    let experts = place_hybrid::ring_pass_bytes_in(rows, s.n_used, s.n, s.ff, s.n_expert, s.forms)
-        + native(rows, s.n, s.forms.gate_up32 && s.gate_up_nvfp4)
-        + native(rows * s.n_used, s.ff, s.forms.down32 && s.down_nvfp4);
-    (f32s * f + u32s * u + route + experts) as u64 + wide
+    let slots = rows * s.n_used;
+    let experts = held(s.gate_up, rows, s.n) + held(s.down, slots, s.ff);
+    let beside = place_hybrid::route_pass_bytes(slots, s.ff, s.n_expert);
+    (f32s * f + u32s * u + route + beside) as u64 + experts + wide
 }
 
 #[cfg(test)]
@@ -535,12 +534,24 @@ mod tests {
     use super::super::hparams::Loop;
     use super::super::hparams::tests::{keys, tensors};
     use super::{
-        Inputs, PassShape, WIDE_VERIFY_ROWS, WideVerify, WideVerifyError, banks_of, pass_bytes,
+        Forms, Inputs, PassShape, WIDE_VERIFY_ROWS, WideVerify, WideVerifyError, banks_of, names,
+        pass_bytes, pass_shape,
     };
-    use crate::arch::place_hybrid::RingForms;
     use crate::arch::synthetic::{V, header_shaped};
     use crate::placement::{KvBytes, ModelTensor, PlacementError, PlanLevers, Role, workstation};
     use gguf::GgmlType;
+
+    /// The forms of a role whose every stack reads the 32-value blocks, and of one whose every
+    /// stack is NVFP4.
+    const BLOCKS32: Forms = Forms {
+        q128: false,
+        q32: true,
+        fp4: false,
+    };
+    const NVFP4: Forms = Forms {
+        fp4: true,
+        ..BLOCKS32
+    };
 
     /// The small header's file, opened; each test names its own file (the tests run in threads of
     /// one process). `typed` names a file whose routed stacks are Q8_0 (a type the host stack
@@ -945,9 +956,8 @@ mod tests {
             looped: true,
             inner: vec![GgmlType::Q8_0, GgmlType::BF16],
             outer: vec![GgmlType::Q8_0],
-            forms: RingForms::BLOCKS32,
-            gate_up_nvfp4: true,
-            down_nvfp4: true,
+            gate_up: NVFP4,
+            down: NVFP4,
         };
         let f32s =
             512 * (29 * 2304 + 4 * 3072 + 4 * 1024 + 384 + 24 + 64 + 2 + 192 + 128 + 8 + 18_432);
@@ -967,10 +977,59 @@ mod tests {
             258_578_012 + 512 * 1_300 + 4_096 * 652
         );
         let q8 = PassShape {
-            gate_up_nvfp4: false,
-            down_nvfp4: false,
+            gate_up: BLOCKS32,
+            down: BLOCKS32,
             ..mini
         };
         assert_eq!(pass_bytes(&q8, 512, true), pass_bytes(&q8, 512, false));
+    }
+
+    /// A file whose layers read a role's rows in both forms holds both, whichever layer comes
+    /// first, and the plan counts both: the Mini's NVFP4 stacks with a Q5_K gate and up on one
+    /// layer (as unsloth's UD-Q4_K_M, UD-Q3_K_XL and UD-IQ4_XS files mix them) adds the q8_1
+    /// blocks of 128 of the pass's rows to the 32-value ones the other layers read, 512 rows of
+    /// 2,304 values at 8,552 B [derived: nine super-blocks, codes 2,560 + 3,072 + 2,560, sums 288,
+    /// scales 72], and one form more nowhere else. Mutant: a role's forms as one, the
+    /// q8_1's where any layer reads it (the 32-value rows are not held, and the pass of an NVFP4
+    /// layer is refused at the first prompt).
+    #[test]
+    fn a_pass_holds_and_counts_every_form_its_layers_read() {
+        let hp = Inputs::describe(&opened("inkling2-place-forms"))
+            .expect("the synthetic header describes")
+            .hp;
+        let shape = |mixed: Option<usize>| {
+            pass_shape(&hp, |name| {
+                let one = mixed.map(names::ffn_gate_up_exps);
+                Some(if one.as_deref() == Some(name) {
+                    GgmlType::Q5_K
+                } else if name.contains("_exps") {
+                    GgmlType::NVFP4
+                } else {
+                    GgmlType::Q8_0
+                })
+            })
+            .expect("a shape of types the route GEMMs read")
+        };
+        let whole = shape(None);
+        assert_eq!((whole.gate_up, whole.down), (NVFP4, NVFP4));
+        let both = Forms {
+            q128: true,
+            ..NVFP4
+        };
+        for layer in [0, hp.n_layer - 1] {
+            let mixed = shape(Some(layer));
+            assert_eq!((mixed.gate_up, mixed.down), (both, NVFP4), "layer {layer}");
+            let wide = |s: &PassShape| {
+                pass_bytes(
+                    &PassShape {
+                        n: 2_304,
+                        ..s.clone()
+                    },
+                    512,
+                    true,
+                )
+            };
+            assert_eq!(wide(&mixed) - wide(&whole), 512 * 8_552, "layer {layer}");
+        }
     }
 }
