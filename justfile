@@ -3878,9 +3878,9 @@ gate-gpu-ds41-prefill *ARGS='':
 # then 4,096 rows, under a K/V floor of 1,024: a second slot whose first pages take the experts' slots inside its call, a call on the slots left, two passes where
 # fewer are (a named lever's), the default groups where too few are, and a reset that gives them all back. A last one, `--bulk-yield`, at a host room short of
 # the plan's growth: the host experts that yield to the pass's host half, and a call past what the plan counts, in the default groups by name. Fixture tier: the arm's third word caps the
-# card's experts, so some stay on the host for the lane to copy. A lent room takes whole 2 MiB pages of the upper halves of the stacks: 1,051
-# at 4,096 rows, 763 at 2,048 [derived from the fixture's header]. 1,440 experts are 160 a layer; the last two arms take slots one a layer at
-# a time and find the 4,096 rows gone at 147 a layer and the 2,048 at 102, so 1,332 is the least cap of the third arm.
+# card's experts, so some stay on the host for the lane to copy. A lent room takes whole 2 MiB pages of the upper halves of the stacks: 1,058
+# at 4,096 rows, 770 at 2,048 [derived from the fixture's header]. 1,440 experts are 160 a layer; the last two arms take slots one a layer at
+# a time and find the 4,096 rows gone at 147 a layer and the 2,048 at 102, so about 1,340 is the least cap of the third arm.
 # The arm without a machine keeps 400: its own room, 2.9 GB at 8,192 rows [derived], comes out of the same card budget. Any card, gate lock.
 [group('v41-load')]
 gate-gpu-ds41-bulk:
