@@ -1057,7 +1057,7 @@ impl TierExperts for Ds41Tier {
             stream,
             &b.ids,
             &b.map,
-            GateUp::Grouped(gty, [s.gate, s.up], &g.act_x),
+            GateUp::Grouped([gty; 2], [s.gate, s.up], &g.act_x),
             DownW::Grouped(
                 dty,
                 s.down,

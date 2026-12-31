@@ -613,8 +613,9 @@ the host's room holds only until then stay in RAM until that call, which gives u
 card's; the call's second line prints the bytes and how long the copies still waited for them.
 `BLOOMERY_PREFILL_BULK=<rows>` sets the most rows (a multiple of 512, up to 65,536), takes prompts and passes from 2,048 on, makes that host
 memory at the load, and refuses by name a load that cannot run the pass; `off` turns it off. Unset, a load that cannot lend its slots runs without the pass and says why:
-`BLOOMERY_RESIDENCY=off` or an unset residency that resolves to `off`, an expert tier card (`--place bp`), and stacks other than Q3_K gates and ups beside
-a Q4_K or Q5_K down.
+`BLOOMERY_RESIDENCY=off` or an unset residency that resolves to `off`, an expert tier card (`--place bp`), and routed experts of a type the pass does not
+read, named with the first such tensor. It reads the K-quants from Q3_K to Q6_K and the I-quants (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS), each
+layer's gate, up and down in a type of its own; Q8_0, IQ4_NL, NVFP4 and MXFP4 experts are read in the groups.
 
 **How a Hy4 prompt's attention runs.** `BLOOMERY_PROMPT_ATTENTION` takes one of two words, for Hy4-Flash and Hy4.1-Flash prompts only.
 `rows`, the default, is one launch over whole key rows on the tensor cores. `segments` runs the launches a decode step runs, and

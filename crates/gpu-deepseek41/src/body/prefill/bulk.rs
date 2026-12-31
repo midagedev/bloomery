@@ -21,8 +21,10 @@
 //! enqueues a chunk's joins and routes while the next chunk's union runs.
 //!
 //! **Which layers.** All of the body's: a layer the CED triangle leaves a few
-//! rows splits as one with thousands does, by its counts. A body with an
-//! expert tier, or with stacks the pass does not take, is refused at load.
+//! rows splits as one with thousands does, by its counts. Its three stacks are
+//! each of any type the grouped GEMM reads ([`accepts::ds41_bulk_refuses`]):
+//! the pass has one path, and a stack brings its type along. A body with an
+//! expert tier, or with a stack that GEMM does not read, is refused at load.
 //!
 //! **Which calls.** The call of a text prompt of [`least`] ids or more, or of the
 //! lever's rows where they are fewer ([`long`]), a pass after a pass of its size's rows ([`sizes`]);
@@ -93,6 +95,7 @@ use model::arch::deepseek41::batch::{
     AttnBatchLens, BulkFront, bulk_chunks, bulk_half, bulk_host_bytes, bulk_most, bulk_room,
 };
 use model::arch::names::routed_stacks;
+use model::placement::accepts;
 use model::r8file::R8Pair;
 use runtime::reseat::ROWS;
 use runtime::xsplit::Constants;
@@ -148,7 +151,7 @@ pub(in crate::body) fn check_bulk(bulk: PrefillBulk) -> Result<(), GpuError> {
     })
 }
 
-/// One layer's routed stacks as the host holds them.
+/// One layer's routed stacks, gate, up and down, as the host holds them.
 struct LayerSource {
     names: [String; 3],
     types: [GgmlType; 3],
@@ -320,19 +323,6 @@ fn chunks(rows: &[usize], cap: usize) -> Vec<Chunk> {
         at += n;
     }
     out
-}
-
-/// Whether a bulk pass runs stacks of these types: Q3_K gates and ups beside a
-/// q4_K or q5_K down, the pair the grouped GEMM and the r8 unpack take.
-fn takes(types: [GgmlType; 3]) -> bool {
-    matches!(
-        types,
-        [
-            GgmlType::Q3_K,
-            GgmlType::Q3_K,
-            GgmlType::Q4_K | GgmlType::Q5_K
-        ]
-    )
 }
 
 /// The fewest ids of a prompt an unset lever runs in bulk, four times a named one's
@@ -691,15 +681,23 @@ impl Bulk {
             layers.clone(),
             n_expert,
         )?);
+        if body.tier.is_some() {
+            return Err(GpuError::Shape {
+                what: BULK,
+                detail: "an expert tier card holds some of the experts, and a pass runs them on \
+                         the stage card and the host"
+                    .to_string(),
+            });
+        }
         for l in layers.clone() {
-            let types = source.layer(l)?.types;
-            if !takes(types) || body.tier.is_some() {
+            let LayerSource { names, types, .. } = source.layer(l)?;
+            if let Some(p) = accepts::ds41_bulk_refuses(*types) {
                 return Err(GpuError::Shape {
                     what: BULK,
                     detail: format!(
-                        "layer {l}'s experts are {types:?}, on a tier card: {}; a pass takes Q3_K \
-                         gates and ups beside a Q4_K or Q5_K down, on the stage card and the host",
-                        body.tier.is_some()
+                        "{} is {}, which the grouped GEMM does not read: a pass takes experts in \
+                         the K-quants and I-quants it does",
+                        names[p], types[p]
                     ),
                 });
             }
@@ -1265,8 +1263,7 @@ impl Bulk {
                 gate: s.gate,
                 up: s.up,
                 down: s.down,
-                gate_up_ty: s.gate_up_ty(),
-                down_ty: s.down_ty(),
+                types: [s.gate_up_ty(), s.gate_up_ty(), s.down_ty()],
                 experts: resident,
                 map: lent.kept.as_ref(),
             };
@@ -1336,16 +1333,14 @@ impl Copied<'_> {
             }
         }
         let tensor = |p: usize| {
-            let words = src.parts[p] / self.rows_of[p] / 4;
-            DeviceTensor::<u32>::window_of(&views[p], 0, held * self.rows_of[p], words)
+            DeviceTensor::stack_of(&views[p], held * self.rows_of[p], held * src.parts[p])
         };
         let (gate, up, down) = (tensor(0)?, tensor(1)?, tensor(2)?);
         let stack = BulkStack {
             gate: &gate,
             up: &up,
             down: &down,
-            gate_up_ty: src.types[0],
-            down_ty: src.types[2],
+            types: src.types,
             experts: held,
             map: Some(places),
         };

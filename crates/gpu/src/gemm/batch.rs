@@ -18,11 +18,12 @@ use cuda_core::{CudaStream, DeviceBuffer};
 
 /// A layer's gate and up as the route's GEMMs read them (the card leg's
 /// `StackW::route` names them for a stack), each with the run's normed rows
-/// in the form it reads: the grouped GEMM's words over the q8_1 rows, or the
-/// 32-value GEMM's weights over the 32-value rows.
+/// in the form it reads: the grouped GEMM's words over the q8_1 rows, each
+/// stack in its own type, or the 32-value GEMM's weights over the 32-value
+/// rows.
 #[derive(Clone, Copy)]
 pub enum GateUp<'a> {
-    Grouped(GemmWeight, [&'a DeviceTensor<u32>; 2], &'a GemmAct),
+    Grouped([GemmWeight; 2], [&'a DeviceTensor<u32>; 2], &'a GemmAct),
     Blocks32([Gemm32Weight<'a>; 2], &'a GemmAct32),
 }
 
@@ -95,7 +96,7 @@ pub fn enqueue_gemm_batch(
     }
     g32.enqueue_route_remap(stream, ids, map, n * top_k, route, sink)?;
     let input = GemmInput::Shared { top_k };
-    if let GateUp::Grouped(ty, [gate, _], x) = gate_up {
+    if let GateUp::Grouped([ty, _], [gate, _], x) = gate_up {
         gemm.enqueue_gemm(
             stream,
             GemmArgs {
@@ -112,7 +113,7 @@ pub fn enqueue_gemm_batch(
     match down {
         DownW::Blocks32(w, act, y) => {
             match gate_up {
-                GateUp::Grouped(ty, [_, up], x) => gemm.enqueue_up_swiglu32(
+                GateUp::Grouped([_, ty], [_, up], x) => gemm.enqueue_up_swiglu32(
                     g32,
                     stream,
                     GemmArgs {
@@ -164,7 +165,7 @@ pub fn enqueue_gemm_batch(
             }
         }
         DownW::Grouped(ty, w, rule, act, y) => {
-            let GateUp::Grouped(up_ty, [_, up], x) = gate_up else {
+            let GateUp::Grouped([_, up_ty], [_, up], x) = gate_up else {
                 unreachable!("refused before the batch's first launch")
             };
             gemm.enqueue_gemm(

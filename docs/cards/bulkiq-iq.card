@@ -1,0 +1,27 @@
+# Round bulkiq: V4.1's one-pass prompt read over routed experts in I-quants, on DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M joined with our
+# Q8_0 Engram tables, bloomery-serve at the defaults but --ctx-size 65536 (a 32,000-id prompt), RTX 5090, base tree against this one.
+# The base reads the file in groups of 512 rows (its pass took Q3_K gates and ups alone): 379 tok/s at 8,302 ids [measured, 0.4.20].
+# Decomposition [derived], one full layer of a pass of 8,302 rows, ms busy: the lane 28 (its experts' bytes at 27.9 GB/s), the host's
+# union 89, the card's GEMM 36 / 71 / 142 (low / middle / high) and its dense front 50 / 75 / 125, NVMe 0 with the file in RAM. The wall is
+# the first chunk's front, then the longest of the lane, the host and the card's rest: the host in the low case, the card from the middle on.
+# The one term not measured is the card's time for a slot of IQ1_S and its neighbours in the grouped GEMM: 0.8 / 1.6 / 3.2 us taken (0.8 is a
+# Q3_K slot's). With 3.35 s of prologue, fill and pick as on our file, the prompt takes 6.1 / 7.0 / 9.5 s against 21.9 s in groups.
+# tok/s, low / middle / high: 8,302 ids 1,370 / 1,190 / 870; 16,384 2,230 / 1,660 / 1,100; 32,768 3,040 / 2,090 / 1,280. A served 16K read up to
+# 4 s longer than the bench on our file, so 16K and 32K may read lower. No kernel is new: the grouped GEMM has these types' entries.
+# Wall [derived]: six loads, and three rounds of 155 s of requests on the base (at 380 tok/s for every length) and 38 s here: about 10 min and the loads.
+kind: ab
+question: does the one-pass prompt read take the I-quant file from the groups' 380 tok/s to what our Q3_K_M reads, and what does a card slot
+  of IQ1_S cost?
+term: pp tok/s @ n=128, depth 8302, DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M, RTX 5090, bloomery-serve --ctx-size 65536, (new - base) / base
+unit: %
+predict: +130..+262
+rounds: 3
+sd: 6 % two sittings of the pass at 8K read 835 and 943 tok/s (docs/serving.md), half their distance
+condition: one lease, one server an arm and a round (DEPTH_SERVE_FOLD=depths), both arms on the same plan (the runner holds it); the new
+  arm's log says `bulk prompt pass:` with rows and a room, not `off`, and every timed prompt's line says it ran in bulk; the base's says
+  off with the file's types; no [cold], [cpu-busy] or [other-busy] row in a mean; the answers' text reads as text
+decide-in: land it; the 16K and 32K rows give the slot price (GEMM slots grow with the rows, the host's union does not), which goes to PRICES
+  and picks the next lever (the wide front over Q8_0 attn_q_a and attn_kv)
+decide-below: a card slot of IQ1_S costs over 8 us: read the pass's own line (the GEMM's and the front's ms) before anything else, and
+  hold the unset lever off for these types if the 8K row does not beat the groups with the decode after it counted
+decide-above: the front runs faster than priced: re-price PRICES' card terms on this file and re-derive the 8,192-id floor for it

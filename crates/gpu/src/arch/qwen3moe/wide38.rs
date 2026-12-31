@@ -913,8 +913,8 @@ fn ring_weights<'a>(
     blk: &RouteBlock<'a>,
 ) -> Result<(GateUp<'a>, RouteW<'a>), GpuError> {
     let gate_up = match (gate_up, blk.gate, blk.up) {
-        (GateUp::Grouped(_, _, x), RouteW::Grouped(ty, g), RouteW::Grouped(_, u)) => {
-            GateUp::Grouped(ty, [g, u], x)
+        (GateUp::Grouped(_, _, x), RouteW::Grouped(gty, g), RouteW::Grouped(uty, u)) => {
+            GateUp::Grouped([gty, uty], [g, u], x)
         }
         (GateUp::Blocks32(_, x), RouteW::Blocks32(g), RouteW::Blocks32(u)) => {
             GateUp::Blocks32([g, u], x)
@@ -1346,9 +1346,9 @@ impl CardRoute38 {
                 places(&self.ids_map, &mut self.ids)?;
                 self.routes.at(WHAT, l, n_card)?;
                 let gate_up = match (gate_up, &mut self.x) {
-                    ([RouteW::Grouped(ty, gate), RouteW::Grouped(_, up)], RouteX::Q8_1(x)) => {
+                    ([RouteW::Grouped(gty, gate), RouteW::Grouped(uty, up)], RouteX::Q8_1(x)) => {
                         gpu.enqueue_quantize_gemm(&x_w, n, x, sink)?;
-                        GateUp::Grouped(ty, [gate, up], x)
+                        GateUp::Grouped([gty, uty], [gate, up], x)
                     }
                     ([RouteW::Blocks32(gate), RouteW::Blocks32(up)], RouteX::Blocks32(x32)) => {
                         c.k.g32

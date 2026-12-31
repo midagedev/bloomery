@@ -111,15 +111,14 @@ pub struct HostChunk {
 }
 
 /// One stack of a layer's experts a bulk pass runs, resident or streamed:
-/// its gate, up and down with their types, the experts it holds, and the
-/// layer's map row into it (an expert's place in the stack, [`HOST`] for one
-/// it does not hold).
+/// its gate, up and down with their types in that order, each one the grouped
+/// GEMM reads, the experts it holds, and the layer's map row into it (an
+/// expert's place in the stack, [`HOST`] for one it does not hold).
 pub struct BulkStack<'a> {
     pub gate: &'a DeviceTensor<u32>,
     pub up: &'a DeviceTensor<u32>,
     pub down: &'a DeviceTensor<u32>,
-    pub gate_up_ty: GgmlType,
-    pub down_ty: GgmlType,
+    pub types: [GgmlType; 3],
     pub experts: usize,
     /// The map row; `None` reads the row the layer's route copied, the
     /// resident stack's.
@@ -346,10 +345,8 @@ impl FfnPiece {
         let limit = self.cfg[i].limit;
         let (stream, n, ff) = (gpu.stream(), self.n_embd, self.ff);
         let map = s.map.unwrap_or(&b.map_row);
-        let (gty, dty) = (
-            GemmWeight::from_ggml(s.gate_up_ty)?,
-            GemmWeight::from_ggml(s.down_ty)?,
-        );
+        let [gty, uty, dty] = s.types.map(GemmWeight::from_ggml);
+        let (gate_up_ty, dty) = ([gty?, uty?], dty?);
         let sink = gpu.layer_sink(layer)?;
         let FfnBulk {
             module,
@@ -380,7 +377,7 @@ impl FfnPiece {
                 stream,
                 &ids,
                 map,
-                GateUp::Grouped(gty, [s.gate, s.up], &r.gemm.act_x),
+                GateUp::Grouped(gate_up_ty, [s.gate, s.up], &r.gemm.act_x),
                 DownW::Grouped(
                     dty,
                     s.down,
