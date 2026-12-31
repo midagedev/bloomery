@@ -27,12 +27,39 @@ const EARLY: &[&str] = &[
     "bf16_gemv_mcol_vec",
     "hc_narrow_down_4",
     "hc_narrow_up_mix_4",
+    "iq1_m_cols4",
+    "iq1_m_cols4_two",
+    "iq1_s_cols4",
+    "iq1_s_cols4_two",
+    "iq2_s_cols4",
+    "iq2_s_cols4_two",
+    "iq2_xs_cols4",
+    "iq2_xs_cols4_two",
+    "iq2_xxs_cols4",
+    "iq2_xxs_cols4_two",
+    "iq3_s_cols4",
+    "iq3_s_cols4_two",
+    "iq3_xxs_cols4",
+    "iq3_xxs_cols4_two",
+    "iq4_xs_cols4",
+    "iq4_xs_cols4_two",
+    "q2_0_cols4",
+    "q2_0_cols4_two",
+    "q2_k_cols4",
+    "q2_k_cols4_two",
+    "q5_k_cols4",
+    "q5_k_cols4_two",
     "q8_0_w8a16",
     "qwen35moe_router_pairs",
     "qwen35moe_router_pairs_512",
     "qwen35moe_router_pairs_512_bf16",
     "qwen35moe_router_pairs_bf16",
 ];
+
+/// The entries that let their dependents start and wait for nothing themselves: they read only what the launch before
+/// them wrote, and the early kernel behind each asks for its weights while they run.
+#[cfg(test)]
+const LETS: &[&str] = &["quantize_q8_1_cols4"];
 
 /// `BLOOMERY_OVERLAP`, read once a process where the first graph is captured: whether the captured edges become
 /// programmatic. `off` keeps them, over the same module, so the two are arms of one binary.
@@ -160,7 +187,7 @@ pub(crate) fn overlap(graph: sys::CUgraph) -> Result<usize, GpuError> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::EARLY;
+    use super::{EARLY, LETS};
     use crate::graph::Graph;
     use crate::q8f32::{Bf16GemvMcolArgs, GemvOut};
     use crate::{DeviceBufferRaw, DeviceTensor, Gpu, GpuError};
@@ -333,14 +360,15 @@ pub(crate) mod tests {
         }
     }
 
-    /// The table and the compiled code agree both ways: every entry of the crate's PTX that waits is in it, and every
-    /// one it names waits and lets its own dependents start; below sm_90 nothing does. Mutants: a name out of the
-    /// table, and one put in whose kernel does not wait.
+    /// The tables and the compiled code agree both ways: every entry of the crate's PTX that waits is in [`EARLY`], and
+    /// every one it names waits and lets its own dependents start; the entries that let theirs start without a wait
+    /// are [`LETS`]'; below sm_90 nothing does either. Mutants: a name out of a table, and one put in whose kernel
+    /// does not wait.
     #[test]
     fn the_early_entries_are_the_ones_that_wait() {
         use cuda_host::embedded::{ArtifactPayloadKind, artifact_bundles_from_current_exe};
         let bundles = artifact_bundles_from_current_exe().expect("the test binary's bundles");
-        let mut waiting = Vec::new();
+        let (mut waiting, mut letting) = (Vec::new(), Vec::new());
         let mut entries = 0;
         for b in &bundles {
             let Some(text) = b.payload(ArtifactPayloadKind::Ptx) else {
@@ -355,12 +383,11 @@ pub(crate) mod tests {
                     body.contains("griddepcontrol.wait"),
                     body.contains("griddepcontrol.launch_dependents"),
                 );
-                assert_eq!(
-                    waits, lets,
-                    "{name}: a wait without the trigger, or the other way"
-                );
+                assert!(lets || !waits, "{name}: a wait without the trigger");
                 if waits {
                     waiting.push(name.to_owned());
+                } else if lets {
+                    letting.push(name.to_owned());
                 }
             }
         }
@@ -370,10 +397,13 @@ pub(crate) mod tests {
         }
         assert!(entries > 500, "{entries} entries read");
         waiting.sort();
+        letting.sort();
         if cfg!(bloomery_grid_wait) {
             assert_eq!(waiting, EARLY);
+            assert_eq!(letting, LETS);
         } else {
             assert!(waiting.is_empty(), "{waiting:?}");
+            assert!(letting.is_empty(), "{letting:?}");
         }
     }
 

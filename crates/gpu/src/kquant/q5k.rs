@@ -19,9 +19,9 @@ use crate::cores::{half_to_f32, q4k_scale_min};
 pub struct Q5k;
 
 /// Word offset of `qh` inside a Q5_K super-block.
-const QH_WORD: usize = 4;
+pub(crate) const QH_WORD: usize = 4;
 /// Word offset of `qs` inside a Q5_K super-block.
-const QS_WORD: usize = 12;
+pub(crate) const QS_WORD: usize = 12;
 
 // 176 bytes: the header word, three scale words, 8 qh words, 32 qs words.
 const _: () = assert!(QS_WORD + 32 == 44 && QH_WORD + 8 == QS_WORD);
@@ -34,25 +34,32 @@ pub fn q5k_code(qs: u32, qh: u32, nib: u32, s: u32) -> u32 {
     ((qs >> nib) & 0x0f0f_0f0f) | (((qh >> s) & 0x0101_0101) << 4)
 }
 
+/// The scale `d·sc_s` and the offset `−dmin·m_s` of sub-block `s` out of a super-block's four header
+/// words.
+#[inline(always)]
+#[must_use]
+pub(crate) fn q5k_scales(h: [u32; 4], s: usize) -> (f32, f32) {
+    let d = half_to_f32((h[0] & 0xffff) as u16);
+    let dmin = half_to_f32((h[0] >> 16) as u16);
+    let (sc, mi) = q4k_scale_min(s, h[1], h[2], h[3]);
+    (d * sc as f32, -(dmin * mi as f32))
+}
+
 impl SbDecode for Q5k {
     const WORDS: usize = 44;
 
     #[inline(always)]
     unsafe fn decode(w: &[u32], wk: usize, s: usize) -> ([u32; 8], f32, f32) {
         // SAFETY: wk + 3 < wk + 44 <= w.len() by this fn's contract.
-        let (w0, w1, w2, w3) = unsafe {
-            (
+        let h = unsafe {
+            [
                 *w.get_unchecked(wk),
                 *w.get_unchecked(wk + 1),
                 *w.get_unchecked(wk + 2),
                 *w.get_unchecked(wk + 3),
-            )
+            ]
         };
-        let d = half_to_f32((w0 & 0xffff) as u16);
-        let dmin = half_to_f32((w0 >> 16) as u16);
-        let (sc, mi) = q4k_scale_min(s, w1, w2, w3);
-        let cda = d * sc as f32;
-        let cdb = -(dmin * mi as f32);
+        let (cda, cdb) = q5k_scales(h, s);
         let qh = wk + QH_WORD;
         let qs = wk + QS_WORD + 8 * (s >> 1);
         let nib = (s as u32 & 1) * 4;

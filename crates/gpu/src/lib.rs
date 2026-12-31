@@ -46,6 +46,7 @@ pub mod card_experts;
 pub mod card_leg;
 pub mod card_slots;
 pub mod checkpoint;
+pub mod cols4;
 pub mod compress;
 pub mod cores;
 pub mod damp_gate;
