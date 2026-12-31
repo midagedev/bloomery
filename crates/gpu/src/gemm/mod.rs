@@ -81,6 +81,7 @@ mod mxfp8gemm;
 mod batch;
 
 pub use act::GemmAct;
+pub(crate) use act::GemmActPlanesMut;
 pub(crate) use act32::quant32_group;
 pub use act32::{GemmAct32, JoinNorm32Args, MmaForm};
 pub use batch::{DownW, DownWin, GateUp, enqueue_gemm_batch};
@@ -103,6 +104,7 @@ pub use kernels::GemmKernels;
 pub use kernels32::Gemm32Kernels;
 pub use remap::place_map;
 pub use route::{BlockOrder, GemmRoute, GemmTile, RouteSet};
+pub(crate) use swiglu::q8_planes;
 pub use swiglu32::SwigluSlots;
 
 /// Slots one route table and one GEMM take: an 8,192-token unit at sixteen

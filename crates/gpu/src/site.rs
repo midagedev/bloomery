@@ -92,6 +92,7 @@ use crate::gemm::{
     GemmKernels, GemmRoute, GemmWeight, MmaForm, ProductOut, SwigluSlots,
 };
 use crate::kquant::Act;
+use crate::linear::norm_gate::NormOut;
 use crate::model::fit::{act_col_bytes, act32_col_bytes, fp4_col_bytes, mxfp8_col_bytes};
 use crate::mxfp4::Nvfp4Kernels;
 use crate::mxfp4_sel::{Nvfp4Down, Nvfp4SelKernels, Nvfp4Stack};
@@ -1559,6 +1560,65 @@ impl ByName {
         m: usize,
         out: Out<'_>,
     ) -> Result<(), GpuError> {
+        self.run(gpu, stream, (k, g32), (w, name), fault, Some(x), m, out)
+    }
+
+    /// The form [`ByName::gemv`] quantizes `m` columns of the resident weight
+    /// `name` into, for a launch that writes it beside its rows
+    /// (`NormGateKernels::enqueue_norm_gate_into`) and [`ByName::gemv_filled`]
+    /// behind it; `None` for a site that reads no q8_1 rows. A form the load
+    /// did not make is refused by name.
+    pub(crate) fn form(
+        &mut self,
+        gpu: &Gpu,
+        (w, name): (&Weights, &str),
+        m: usize,
+    ) -> Result<Option<NormOut<'_>>, GpuError> {
+        const WHAT: &str = "site::ByName::form";
+        let weight = w.resident(WHAT, name)?;
+        let (ty, k) = (resident_ty(WHAT, (None, weight, name))?, weight.k());
+        if ty.reads() != Form::Q8x128 {
+            return Ok(None);
+        }
+        Ok(Some(if cols4::runs(gpu, ty.ggml(), m) {
+            NormOut::Cols4(held_cols(WHAT, &mut self.cols, name, k)?)
+        } else {
+            NormOut::Q8(held_act(WHAT, &mut self.acts, name, (k, m))?)
+        }))
+    }
+
+    /// [`ByName::gemv_on`] on the card's stream over the rows a launch before
+    /// it wrote into the site's form ([`ByName::form`] of the same `m`), which
+    /// it reads as they are; a site that reads no q8_1 rows is refused by name.
+    pub(crate) fn gemv_filled(
+        &mut self,
+        gpu: &Gpu,
+        kernels: (Option<&ByNameKernels>, Option<&Gemm32Kernels>),
+        site: (&Weights, &str),
+        fault: FaultSink,
+        m: usize,
+        out: Out<'_>,
+    ) -> Result<(), GpuError> {
+        self.run(gpu, gpu.stream(), kernels, site, fault, None, m, out)
+    }
+
+    /// The projection over the f32 rows `x`, or over the site's form as a
+    /// launch before this one filled it (`None`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the card, the stream, the kernels, the site, the sink, the rows, their count and the output (rust-quality R8)"
+    )]
+    fn run(
+        &mut self,
+        gpu: &Gpu,
+        stream: &cuda_core::CudaStream,
+        (k, g32): (Option<&ByNameKernels>, Option<&Gemm32Kernels>),
+        (w, name): (&Weights, &str),
+        fault: FaultSink,
+        x: Option<&DeviceBuffer<f32>>,
+        m: usize,
+        out: Out<'_>,
+    ) -> Result<(), GpuError> {
         const WHAT: &str = "site::ByName::gemv";
         let weight = w.resident(WHAT, name)?;
         let ty = resident_ty(WHAT, (None, weight, name))?;
@@ -1577,6 +1637,12 @@ impl ByName {
         let whole = at == 0 && stride == rows;
         match ty.reads() {
             Form::F32 | Form::Q8x32 => {
+                let x = x.ok_or_else(|| {
+                    GpuError::shape(
+                        WHAT,
+                        format!("{name} is {ty}: it reads no filled q8_1 rows"),
+                    )
+                })?;
                 if whole {
                     return launch(gpu, stream, g32, (None, w, name), x, m, y);
                 }
@@ -1589,15 +1655,21 @@ impl ByName {
             }
             Form::Q8x128 if cols4::runs(gpu, ty.ggml(), m) => {
                 let k = k.ok_or(GpuError::state(WHAT, "the by-name kernels"))?;
-                let wk = weight.k();
-                let act = self.cols.iter_mut().find(|a| a.k() == wk).ok_or_else(|| {
-                    GpuError::shape(
-                        WHAT,
-                        format!("{name}: no interleaved q8_1 form of {wk} values was made"),
-                    )
-                })?;
+                let act = held_cols(WHAT, &mut self.cols, name, weight.k())?;
                 let cols4 = &k.kgemv.kq.cols4;
-                cols4.enqueue_quantize(stream, x, m, act, fault)?;
+                match x {
+                    Some(x) => cols4.enqueue_quantize(stream, x, m, act, fault)?,
+                    None if act.cols() == m => {}
+                    None => {
+                        return Err(GpuError::shape(
+                            WHAT,
+                            format!(
+                                "{name}: the form was filled with {} columns, not {m}",
+                                act.cols()
+                            ),
+                        ));
+                    }
+                }
                 let site = (kq(w, WHAT, name)?, &*act);
                 if whole {
                     return cols4.enqueue(stream, ty.ggml(), site, y);
@@ -1607,18 +1679,10 @@ impl ByName {
             }
             Form::Q8x128 => {
                 let k = k.ok_or(GpuError::state(WHAT, "the by-name kernels"))?;
-                let wk = weight.k();
-                let act = self
-                    .acts
-                    .iter_mut()
-                    .find(|a| a.k() == wk && a.m() == m)
-                    .ok_or_else(|| {
-                        GpuError::shape(
-                            WHAT,
-                            format!("{name}: no q8_1 form of {m} columns of {wk} values was made"),
-                        )
-                    })?;
-                gpu.enqueue_quantize_q8_1_on(stream, x, act, fault)?;
+                let act = held_act(WHAT, &mut self.acts, name, (weight.k(), m))?;
+                if let Some(x) = x {
+                    gpu.enqueue_quantize_q8_1_on(stream, x, act, fault)?;
+                }
                 let key = (ty, w, name);
                 let row_major = kgemv_order(ty) == Some(Order::RowMajor) && m > 1;
                 if m == 1 && !whole {
@@ -1686,16 +1750,7 @@ impl ByName {
         }
         let k = kernels.ok_or(GpuError::state(WHAT, "the by-name kernels"))?;
         let wk = w.resident(WHAT, gate)?.k();
-        let act = self
-            .acts
-            .iter_mut()
-            .find(|a| a.k() == wk && a.m() == 1)
-            .ok_or_else(|| {
-                GpuError::shape(
-                    WHAT,
-                    format!("{gate}: no q8_1 form of 1 column of {wk} values was made"),
-                )
-            })?;
+        let act = held_act(WHAT, &mut self.acts, gate, (wk, 1))?;
         let (stream, fault) = (gpu.stream(), gpu.layer_sink(layer)?);
         gpu.enqueue_quantize_q8_1_on(stream, x, act, fault)?;
         k.kgemv.nv.enqueue_gate_up_silu(
@@ -1705,6 +1760,38 @@ impl ByName {
             glu,
         )
     }
+}
+
+/// The q8_1 form of `m` columns of `k` values among `acts`, site `name`'s, or a refusal by name.
+fn held_act<'a>(
+    what: &'static str,
+    acts: &'a mut [Q8Act],
+    name: &str,
+    (k, m): (usize, usize),
+) -> Result<&'a mut Q8Act, GpuError> {
+    acts.iter_mut()
+        .find(|a| a.k() == k && a.m() == m)
+        .ok_or_else(|| {
+            GpuError::shape(
+                what,
+                format!("{name}: no q8_1 form of {m} columns of {k} values was made"),
+            )
+        })
+}
+
+/// The interleaved form of columns of `k` values among `cols`, site `name`'s, or a refusal by name.
+fn held_cols<'a>(
+    what: &'static str,
+    cols: &'a mut [Q8Cols],
+    name: &str,
+    k: usize,
+) -> Result<&'a mut Q8Cols, GpuError> {
+    cols.iter_mut().find(|a| a.k() == k).ok_or_else(|| {
+        GpuError::shape(
+            what,
+            format!("{name}: no interleaved q8_1 form of {k} values was made"),
+        )
+    })
 }
 
 /// `m` columns of `rows` values, token-major in `src`, into `dst` at `at` of
@@ -2527,7 +2614,7 @@ pub(crate) fn resident_gemm_norm_gate(
     ),
     (readers, out): (&[&str], WideActsMut<'_>),
 ) -> Result<(), GpuError> {
-    use crate::linear::norm_gate::{NormGateArgs, NormGateTail, NormOut};
+    use crate::linear::norm_gate::{NormGateArgs, NormGateTail};
     let WideActsMut { q128, q32: mut out } = out;
     let what = "site::resident_gemm_norm_gate";
     let weight = w.resident(what, name)?;

@@ -807,6 +807,7 @@ mod gate {
             "kda_conv_prep",
             "kda_delta",
             "gdn_norm_gate_sigmoid",
+            "gdn_norm_gate_cols4",
             "gdn_delta_lanes",
             "gdn_delta_recovery",
             "gdn_delta_verify",

@@ -109,12 +109,42 @@ impl Q8Cols {
         256 * self.n_sb
     }
 
+    /// The planes `q`, `s8` and `d8` for a launch that writes columns `0 .. m` (1..=[`COLS`]) itself, by
+    /// [`quantize_quads`], recorded as the form's columns; another `m` is refused by name as `what`'s.
+    pub(crate) fn planes_mut(
+        &mut self,
+        what: &'static str,
+        m: usize,
+    ) -> Result<ColsPlanes<'_>, GpuError> {
+        if !(1..=COLS).contains(&m) {
+            return Err(GpuError::shape(
+                what,
+                format!("{m} columns; the interleaved form holds 1..={COLS}"),
+            ));
+        }
+        self.m = m;
+        Ok((&mut self.q, &mut self.s8, &mut self.d8))
+    }
+
+    /// The columns the last launch that filled the form wrote.
+    #[must_use]
+    pub(crate) fn cols(&self) -> usize {
+        self.m
+    }
+
     /// Device bytes of the planes.
     #[must_use]
     pub fn device_bytes(&self) -> usize {
         self.q.num_bytes() + self.s8.num_bytes() + self.d8.num_bytes()
     }
 }
+
+/// A [`Q8Cols`]' planes `q`, `s8` and `d8`, borrowed for writing.
+pub(crate) type ColsPlanes<'a> = (
+    &'a mut DeviceBuffer<u32>,
+    &'a mut DeviceBuffer<i32>,
+    &'a mut DeviceBuffer<f32>,
+);
 
 /// The elements, four bytes each, of the planes `q`, `s8` and `d8` for columns of `n_sb` super-blocks.
 const fn lens(n_sb: usize) -> [usize; 3] {
@@ -828,6 +858,28 @@ unsafe fn quantize_block(
             *x.get_unchecked(base + 3),
         ]
     };
+    // SAFETY: this fn's contract, `v` the lane's four values of the block.
+    unsafe { quantize_quads(v, (col, b), lane, (q, s8, d8), fault) }
+}
+
+/// [`quantize_block`] of values the warp holds: `v` is values `4 · lane ..` of block `b` of column `col`.
+///
+/// # Safety
+///
+/// The planes hold four columns of more than `b / 2` super-blocks, `col < 4`; the 32 lanes of one warp
+/// call it for a block, and no other warp for that block.
+#[inline(always)]
+pub(crate) unsafe fn quantize_quads(
+    v: [f32; 4],
+    (col, b): (usize, usize),
+    lane: usize,
+    (q, s8, d8): (
+        &mut DisjointSlice<u32>,
+        &mut DisjointSlice<i32>,
+        &mut DisjointSlice<f32>,
+    ),
+    fault: FaultSink,
+) {
     let refused = warp::ballot(!crate::fault::quad_finite(v)) != 0;
     let amax = warp::reduce_max_f32(v[0].abs().max(v[1].abs()).max(v[2].abs()).max(v[3].abs()));
     let d = if amax > 0.0 { amax / 127.0 } else { 1.0 };
@@ -957,7 +1009,9 @@ cols4_module! {
 #[cfg(test)]
 mod tests {
     use super::{COLS, Cols4Kernels, HELD_WARPS, Q8Cols, TYPES, lens_in_place_of, pairs};
+    use crate::fault::FaultSink;
     use crate::graph::Graph;
+    use crate::linear::norm_gate::{GdnGate, NormGateArgs, NormGateKernels, NormOut};
     use crate::overlap::tests::{HANDED, Slow, bits};
     use crate::quant_sel::QuantSelKernels;
     use crate::raw_cols::tests::matrix;
@@ -1215,6 +1269,146 @@ mod tests {
                     assert_eq!(off, 0, "{ty} two={two} replay {r}: {off} values part");
                 }
             }
+        }
+    }
+
+    /// The gated norm that writes its rows' form leaves the rows, the planes and the fault of the norm and
+    /// then the form's quantizer, interleaved at two to four rows and as the by-name gemv's form at one and
+    /// three, under both gates; a head with a NaN is refused alike. Set up while that norm runs, the product
+    /// over the interleaved form leaves the bits it leaves behind the ended norm. Mutants:
+    /// `gdn_norm_gate_cols4` handing `quantize_quads` block `wi` for `wi % n_v`; `walk`'s wait moved behind
+    /// its first pass.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
+    fn hw_the_gated_norm_fills_the_form_its_quantizer_does() {
+        const N_V: usize = 32;
+        const K: usize = 128 * N_V;
+        const ROWS: usize = 256;
+        type Rows = DeviceBuffer<f32>;
+        fn args<'a>(
+            (o, z, w): (&'a Rows, &'a Rows, &'a Rows),
+            (gate, m): (GdnGate, usize),
+            fault: FaultSink,
+            y: &'a mut Rows,
+        ) -> NormGateArgs<'a> {
+            NormGateArgs {
+                o,
+                z,
+                w,
+                gate,
+                eps: 1e-6,
+                n_v: N_V,
+                m,
+                fault,
+                y,
+            }
+        }
+        let gpu = Gpu::new().expect("card");
+        let (stream, sink) = (gpu.stream(), gpu.unlabelled_sink());
+        let kernels = Cols4Kernels::load(gpu.context()).expect("module");
+        let norm = NormGateKernels::load(gpu.context()).expect("the norm");
+        let mut rng = Lcg(0x5eed_0056);
+        let mut values =
+            |n: usize| -> Vec<f32> { (0..n).map(|_| rng.half_to_one_and_a_half() - 1.0).collect() };
+        let (rows, z, gain) = (values(COLS * K), values(COLS * K), values(128));
+        let z = DeviceBuffer::from_host(stream, &z).expect("z");
+        let gain = DeviceBuffer::from_host(stream, &gain).expect("the gain");
+        let planes = |a: &Q8Cols| {
+            (
+                a.q.to_host_vec(stream).expect("q"),
+                a.s8.to_host_vec(stream).expect("s8"),
+                bits(stream, &a.d8),
+            )
+        };
+        let act_planes = |a: &Q8Act| {
+            (
+                a.q3.to_host_vec(stream).expect("q3"),
+                a.q4.to_host_vec(stream).expect("q4"),
+                a.q6.to_host_vec(stream).expect("q6"),
+                a.s8.to_host_vec(stream).expect("s8"),
+                bits(stream, &a.d8),
+            )
+        };
+        for gate in [GdnGate::Silu, GdnGate::Sigmoid] {
+            for (m, nan) in [(1, false), (2, false), (3, false), (3, true), (4, false)] {
+                let what = format!("{gate:?} m={m} nan={nan}");
+                let mut o = rows.clone();
+                if nan {
+                    o[K + 3 * 128 + 5] = f32::NAN;
+                }
+                let o = DeviceBuffer::from_host(stream, &o).expect("o");
+                let fault = || gpu.take_fault().expect("fault word").is_some();
+                let zeros = || DeviceBuffer::<f32>::zeroed(stream, COLS * K).expect("y");
+                let (mut y, mut y_into) = (zeros(), zeros());
+                norm.enqueue_norm_gate(stream, args((&o, &z, &gain), (gate, m), sink, &mut y))
+                    .expect("the norm");
+                assert_eq!(fault(), nan, "{what}: the norm's fault");
+                if m > 1 {
+                    let form = || Q8Cols::new(stream, K).expect("the form");
+                    let (mut want, mut got) = (form(), form());
+                    kernels
+                        .enqueue_quantize(stream, &y, m, &mut want, sink)
+                        .expect("the quantizer");
+                    assert_eq!(fault(), nan, "{what}: the quantizer's fault");
+                    norm.enqueue_norm_gate_into(
+                        stream,
+                        args((&o, &z, &gain), (gate, m), sink, &mut y_into),
+                        NormOut::Cols4(&mut got),
+                    )
+                    .expect("the fused norm");
+                    assert_eq!(fault(), nan, "{what}: the fused norm's fault");
+                    assert_eq!(got.cols(), m, "{what}: the form's columns");
+                    assert!(planes(&got) == planes(&want), "{what}: the planes part");
+                    assert_eq!(bits(stream, &y_into), bits(stream, &y), "{what}: the rows");
+                }
+                if m == 1 || m == 3 {
+                    let form = || Q8Act::with_slots(stream, m, K).expect("the form");
+                    let (mut want, mut got) = (form(), form());
+                    gpu.enqueue_quantize_q8_1_on(stream, &y, &mut want, sink)
+                        .expect("the quantizer");
+                    assert_eq!(fault(), nan, "{what}: the quantizer's fault");
+                    norm.enqueue_norm_gate_into(
+                        stream,
+                        args((&o, &z, &gain), (gate, m), sink, &mut y_into),
+                        NormOut::Q8(&mut got),
+                    )
+                    .expect("the fused norm");
+                    assert_eq!(fault(), nan, "{what}: the fused norm's fault");
+                    assert!(act_planes(&got) == act_planes(&want), "{what}: q8_1 parts");
+                    assert_eq!(bits(stream, &y_into), bits(stream, &y), "{what}: the rows");
+                }
+            }
+        }
+        let words = words(&matrix(GgmlType::Q5_K, 176, ROWS, K / 256, &mut rng), ROWS);
+        let w = DeviceTensor::upload(stream, &words, ROWS, words.len() / ROWS).expect("matrix");
+        let o = DeviceBuffer::from_host(stream, &rows).expect("o");
+        let act = RefCell::new(Q8Cols::new(stream, K).expect("the form"));
+        let normed = RefCell::new(DeviceBuffer::<f32>::zeroed(stream, COLS * K).expect("y"));
+        let out = RefCell::new(DeviceBuffer::<f32>::zeroed(stream, COLS * ROWS).expect("out"));
+        let pair = |s: &CudaStream| {
+            let act = &mut act.borrow_mut();
+            let y = &mut normed.borrow_mut();
+            let args = args((&o, &z, &gain), (GdnGate::Sigmoid, COLS), sink, y);
+            norm.enqueue_norm_gate_into(s, args, NormOut::Cols4(act))?;
+            kernels.enqueue_rows(s, GgmlType::Q5_K, (&w, act), false, &mut out.borrow_mut())
+        };
+        pair(stream).expect("the eager pair");
+        stream.synchronize().expect("its end");
+        let want = bits(stream, &out.borrow());
+        let graph = Graph::capture(stream, pair).expect("the capture");
+        assert_eq!(graph.node_count(), 2);
+        let early = usize::from(cfg!(bloomery_grid_wait));
+        assert_eq!(graph.overlapped(), early, "the product is set up early");
+        for r in 0..20 {
+            {
+                let act = &mut act.borrow_mut();
+                act.q.zero_raw(stream).expect("zeros");
+                act.s8.zero_raw(stream).expect("zeros");
+                act.d8.zero_raw(stream).expect("zeros");
+            }
+            graph.launch(stream).expect("a replay");
+            stream.synchronize().expect("the replay's end");
+            assert_eq!(bits(stream, &out.borrow()), want, "replay {r}");
         }
     }
 

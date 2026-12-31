@@ -934,6 +934,13 @@ fn by_launches(w: &Weights, layer: &Layer38) -> Result<ByLaunches, GpuError> {
         by.one += dense::by_name_extra(ty, 1);
         by.rows += dense::by_name_extra(ty, 2);
     }
+    // The gated norm of a delta layer quantizes its output projection's rows.
+    if let Mixer38::Gdn(p) = &layer.mixer
+        && dense::resident_type(w, WHAT, &p.ssm_out)?.reads() == dense::Form::Q8x128
+    {
+        by.one -= 1;
+        by.rows -= 1;
+    }
     Ok(by)
 }
 

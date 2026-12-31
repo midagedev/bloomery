@@ -136,6 +136,7 @@ const JOINS: &[&str] = &[
 /// them wrote, or that names the weights they ask for, and the early kernel behind each asks for its own while they run.
 #[cfg(test)]
 const LETS: &[&str] = &[
+    "gdn_norm_gate_cols4",
     "iq1_m_gate_up_q8",
     "iq1_s_gate_up_q8",
     "iq2_s_gate_up_q8",

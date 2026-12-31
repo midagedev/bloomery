@@ -169,10 +169,11 @@ pub(super) const HEAD_MIX_LAUNCHES: usize = 3;
 
 // A layer's launches past those the constants count are its by-name
 // projections' ([`Layer38::by_extra`]): the quantization of each K-quant
-// site's input rows, and past one row the token-major copy of a row-major
-// type's result ([`site::by_name_extra`], from the resident types); and on
-// the narrow arm the packing of the rows its sites read
-// ([`Layer38::narrow_packs`]); a mix is as many launches on either.
+// site's input rows (a delta layer's gated norm writes its output
+// projection's), and past one row the token-major copy of a row-major type's
+// result ([`site::by_name_extra`], from the resident types); and on the narrow
+// arm the packing of the rows its sites read ([`Layer38::narrow_packs`]); a
+// mix is as many launches on either.
 
 /// The captured decode step's launches for `plans` with `card`'s card
 /// experts and `tier`'s tier layers (module doc), its layer taps armed
@@ -1700,7 +1701,8 @@ fn gdn_seq(
 }
 
 /// A delta layer's gated norm and output projection over every row, into
-/// `s.y`.
+/// `s.y`; the norm writes the q8_1 rows of a projection that reads them
+/// itself ([`Layer38::by_extra`] counts no quantization there).
 fn gdn_out(
     c: &Ctx38<'_>,
     gp: &GdnPlan,
@@ -1718,21 +1720,27 @@ fn gdn_out(
         packed,
         ..
     } = s;
-    c.k.linear.norm_gate.enqueue_norm_gate(
-        stream,
-        NormGateArgs {
-            o: &g.o,
-            z: &g.z,
-            w: f32_gain(w, &gp.ssm_norm)?,
-            gate: GDN_GATE,
-            eps: c.eps,
-            n_v: nv,
-            m,
-            fault: sink,
-            y: &mut *attn,
-        },
-    )?;
+    let norm = NormGateArgs {
+        o: &g.o,
+        z: &g.z,
+        w: f32_gain(w, &gp.ssm_norm)?,
+        gate: GDN_GATE,
+        eps: c.eps,
+        n_v: nv,
+        m,
+        fault: sink,
+        y: &mut *attn,
+    };
     debug_assert_eq!(nv * linear::HEAD, c.geo.attn());
+    if let Some(form) = by.form(c.gpu, (w, &gp.ssm_out), m)? {
+        c.k.linear
+            .norm_gate
+            .enqueue_norm_gate_into(stream, norm, form)?;
+        let kernels = (c.k.by.as_ref(), Some(&c.k.g32));
+        let site = (w, gp.ssm_out.as_str());
+        return by.gemv_filled(c.gpu, kernels, site, sink, m, Out::whole(y));
+    }
+    c.k.linear.norm_gate.enqueue_norm_gate(stream, norm)?;
     let dims = (m, c.geo.attn());
     let attn = c.pack(stream, (packed, gp.narrow.out), attn, dims, sink)?;
     c.project(by, &gp.ssm_out, attn, m, sink, Out::whole(y))

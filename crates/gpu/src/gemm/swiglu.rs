@@ -15,7 +15,7 @@ use cuda_core::{CudaStream, DeviceBuffer, LaunchConfig1D};
 /// `act`'s five planes as the launch writes them: a `Q8Act` holds the
 /// layout [`GemmAct`] documents (the q3/q4/q6 permutations, the 32-value
 /// code sums, the 128-value scales), per-column sizes equal.
-fn q8_planes(act: &mut Q8Act) -> GemmActPlanesMut<'_> {
+pub(crate) fn q8_planes(act: &mut Q8Act) -> GemmActPlanesMut<'_> {
     GemmActPlanesMut {
         q3: &mut act.q3,
         q4: &mut act.q4,
