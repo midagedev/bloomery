@@ -48,7 +48,11 @@
 //!   the next prompt of a chat whose reply ran past the reach goes back to; a deeper one keeps
 //!   nothing, the slot is reset and the prompt fed again ([`NO_STEP_BACK`]), and a rollback neither
 //!   can serve is refused by name. `--cache-ram` snapshots and restores sequences in host RAM ([`seq_save`], [`seq_resume`],
-//!   [`seq_resume_prefix`]).
+//!   [`seq_resume_prefix`]), the draft's context beside them. The whole trunk on the card, a snapshot is
+//!   copied on a lane of its own into the budget's pinned memory, begun as a request ends
+//!   ([`seq_save_async`]): the conversation's next request waits for the copy's front alone (the rings,
+//!   the draft's context, the reply's rows), and one that starts another for all of it. Under
+//!   `--host-layers` it is taken on the request's path: the host's rows are appended to in place.
 //!
 //! `--place W` is the shared placement word (`generate::Place`); unset, the common rule every
 //! serving seat takes decides (`Place::choose_untiered`: the body serves no tier card). `--ctx` is
@@ -71,12 +75,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use app::Session;
+use bloomery_gpu::checkpoint::saved::SaveLane;
 use bloomery_gpu::dspark::DraftMark;
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::model::{ChainBody, StepMode};
 use bloomery_gpu::{Gpu, GpuError};
 use bloomery_gpu_gates::bind::{
-    Cached, PutBack, Seat, SlotStep, note_line, prefill_closing, put_back,
+    Cached, PutBack, Seat, SlotStep, begin, note_line, prefill_closing, put_back,
 };
 use bloomery_gpu_gates::generate::{DraftSeat, Place, TierRule};
 use bloomery_gpu_gates::record::{self, Record};
@@ -86,9 +91,9 @@ use bloomery_gpu_glimmer::pass::Pass;
 use bloomery_gpu_glimmer::{
     DenseArm, GlimmerBody, GlimmerSeq, HostHead, HostSeq, HostShape, PASS_ROWS, PassShape,
     PrefillMode, VERIFY_ROWS, attach_host, attach_pass_shaped, attach_stream, dense_fallback,
-    pass_shape, prefill_inputs_shaped, prefill_mode, price_slots, prompt, seq_bytes, seq_mark,
-    seq_prompt_end, seq_resume, seq_resume_prefix, seq_save, set_draft_taps, set_prompt_arms,
-    set_slots_exact, stream_bytes, unit_rows,
+    pass_shape, prefill_inputs_shaped, prefill_mode, price_slots, prompt, seq_bytes, seq_lane,
+    seq_mark, seq_prompt_end, seq_resume, seq_resume_prefix, seq_save, seq_save_async,
+    seq_save_bytes, set_draft_taps, set_prompt_arms, set_slots_exact, stream_bytes, unit_rows,
 };
 use bloomery_levers::{Levers, ResidencyPick};
 use gguf::Split;
@@ -104,7 +109,7 @@ use refset::arch::draft::{dflash_beside_unset, dspark_pick};
 use runtime::Target as _;
 use runtime::width::Rule;
 use serve::reasoning::ThinkTags;
-use serve::{CacheNote, Drafted, EngineProps, Saved, ServeError};
+use serve::{CacheNote, Drafted, EngineProps, Pending, Saved, ServeError};
 
 use super::rounds;
 use super::served::ServedDraft;
@@ -472,6 +477,9 @@ struct Glimmer {
     draft_due: bool,
     /// Whether a round of several slots is one pass of the body ([`rounds_one_pass`]).
     one_pass: bool,
+    /// The copy stream and the pinned staging the saves off the request path and the marks are made on
+    /// ([`Seat::snapshots_async`]); none with the cache off or layers on the host.
+    lane: Option<SaveLane>,
 }
 
 impl Glimmer {
@@ -648,6 +656,11 @@ impl Glimmer {
         if a.slots.get() > 1 {
             s.add_slots(a.slots.get())?;
         }
+        let lane = match a.cache_ram {
+            0 => None,
+            _ if host_layers > 0 => None,
+            ram => Some(seq_lane(s.model_mut(), ram)?),
+        };
         if let Some((card, rate)) = &a.lane {
             record::lane(card, rate).eprint();
         }
@@ -708,6 +721,7 @@ impl Glimmer {
             spare: None,
             draft_due: false,
             one_pass: a.pass.together(a.slots.get()),
+            lane,
         })
     }
 }
@@ -882,23 +896,59 @@ impl Seat for Glimmer {
         Vec::new()
     }
 
+    /// The host bytes a snapshot of the sequence as it stands would hold ([`seq_save_bytes`]), of a seat
+    /// that asks for one as every request ends.
+    fn snapshot_size(&mut self) -> Result<Option<u64>, GateError> {
+        if self.lane.is_none() {
+            return Ok(None);
+        }
+        let marked = self.draft_mark.as_ref().map_or(0, |m| m.bytes());
+        let context = match self.draft_due {
+            true => self.draft.context()?,
+            false => None,
+        };
+        let state = seq_save_bytes(self.s.model_mut(), context)?;
+        Ok(Some(state + marked as u64))
+    }
+
     /// The sequence state ([`seq_save`]), as the host-RAM prompt cache holds it.
     fn snapshot(&mut self) -> Result<Arc<dyn Saved>, GateError> {
-        self.mark_draft()?;
-        if self.draft_mark.is_some() {
-            // The saved draft goes on from its mark alone, which the body's then has to reach.
-            seq_mark(self.s.model_mut())?;
+        if self.s.model().body(NAME)?.host_layers() > 0 {
+            self.mark_draft()?;
+            if self.draft_mark.is_some() {
+                // The saved draft goes on from its mark alone, which the host layers' keys then have to
+                // reach.
+                seq_mark(self.s.model_mut(), None)?;
+            }
         }
-        let state = seq_save(self.s.model_mut())?;
+        let context = match self.draft_due {
+            true => self.draft.context()?,
+            false => None,
+        };
+        let (state, taken) = seq_save(self.s.model_mut(), context)?;
         let host = bloomery_gpu_glimmer::host::save(self.s.model())?;
-        let draft = self.draft_mark.clone();
-        let beside =
-            host.as_ref().map_or(0, HostSeq::bytes) + draft.as_ref().map_or(0, |m| m.bytes());
-        let state = state.beside(beside, draft.is_some());
-        Ok(Arc::new(Cached::<GlimmerSeq, Beside>::landed(
-            state,
-            Beside { host, draft },
-        )))
+        let (state, side) = self.beside(state, taken, host);
+        Ok(Arc::new(Cached::landed(state, side)))
+    }
+
+    /// Whether the saves copy on the lane: the seat holds one.
+    fn snapshots_async(&self) -> bool {
+        self.lane.is_some()
+    }
+
+    /// [`Seat::snapshot`]'s state copied on the lane ([`seq_save_async`]); a staging with no room is the
+    /// server's `NoRoom`. Without a lane, the snapshot on the call.
+    fn snapshot_begin(&mut self) -> Result<Pending, GateError> {
+        let Some(lane) = &self.lane else {
+            return Ok(Pending::landed(self.snapshot()?));
+        };
+        let context = match self.draft_due {
+            true => self.draft.context()?,
+            false => None,
+        };
+        let ((state, taken), copy) = seq_save_async(self.s.model_mut(), lane, context)??;
+        let (state, side) = self.beside(state, taken, None);
+        begin(Ok((state, Arc::new(copy))), || Ok(side))
     }
 
     /// Put `state` back ([`seq_resume`]) after resetting the live sequence.
@@ -955,9 +1005,13 @@ impl PutBack for Glimmer {
         // state on the selected slot so the next prompt call resumes cleanly.
         self.draft.replaced(self.s.selected())?;
         // Its own from the save's mark, where the prefix is one that goes back to it.
-        self.draft_mark = side.draft.clone();
         self.draft
-            .go_back(self.draft_mark.as_deref(), self.s.model().pos())
+            .go_back(side.draft.as_deref(), self.s.model().pos())?;
+        // The planes of a mark the save itself took are the state's own memory, which goes with the
+        // state: the draft stands on them now, its mark due as at the save.
+        self.draft_due = side.due;
+        self.draft_mark = side.draft.clone().filter(|_| !side.due);
+        Ok(())
     }
 }
 
@@ -966,6 +1020,8 @@ impl PutBack for Glimmer {
 struct Beside {
     host: Option<HostSeq>,
     draft: Option<Arc<DraftMark>>,
+    /// The mark was not taken before the save, which copied the draft's context with the state's rows.
+    due: bool,
 }
 
 impl Glimmer {
@@ -978,12 +1034,28 @@ impl Glimmer {
         Ok(())
     }
 
+    /// `state` and the seat's side of it: `taken`, the draft's mark where the save took it, else the one
+    /// taken before.
+    fn beside(
+        &self,
+        state: GlimmerSeq,
+        taken: Option<DraftMark>,
+        host: Option<HostSeq>,
+    ) -> (GlimmerSeq, Beside) {
+        let due = taken.is_some();
+        let draft = taken.map(Arc::new).or_else(|| self.draft_mark.clone());
+        let bytes =
+            host.as_ref().map_or(0, HostSeq::bytes) + draft.as_ref().map_or(0, |m| m.bytes());
+        let state = state.beside(bytes, draft.is_some());
+        (state, Beside { host, draft, due })
+    }
+
     /// Before a walk of up to `rows` rows of a reply: the marks, where the rings and the draft still
     /// hold the last prompt's end and will not after it.
     fn before(&mut self, rows: usize) -> Result<(), GateError> {
         if self.s.model().body(NAME)?.mark_due(self.s.pos(), rows) {
             self.mark_draft()?;
-            seq_mark(self.s.model_mut())?;
+            seq_mark(self.s.model_mut(), self.lane.as_ref())?;
         }
         Ok(())
     }
@@ -991,7 +1063,8 @@ impl Glimmer {
     /// The draft's mark, where the last prompt's is not taken.
     fn mark_draft(&mut self) -> Result<(), GateError> {
         if std::mem::take(&mut self.draft_due) {
-            self.draft_mark = self.draft.mark(self.spare.take())?.map(Arc::new);
+            let mark = self.draft.mark(self.lane.as_ref(), self.spare.take())?;
+            self.draft_mark = mark.map(Arc::new);
         }
         Ok(())
     }
@@ -1261,7 +1334,8 @@ impl Tiered for Glimmer {
                 kv.k, kv.v
             );
         }
-        // A saved state holds the card's rows, the rings again in its mark, and the host layers' rows;
+        // A saved state holds the card's rows, the rings again where its mark was taken before the save,
+        // and the host layers' rows;
         // the host layers' weights are memory the cache leaves alone.
         let host = &flags.host.shape;
         let mark = seq_bytes(inputs, slot_ctx, 1);

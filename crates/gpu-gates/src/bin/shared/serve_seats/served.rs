@@ -30,7 +30,8 @@ use std::path::{Path, PathBuf};
 use app::dspark::CardDspark;
 use app::{Keep, Prompt, RowsLog, Session, SessionError};
 use bloomery_gpu::GpuError;
-use bloomery_gpu::dspark::{DraftLayers, DraftMark};
+use bloomery_gpu::checkpoint::saved::SaveLane;
+use bloomery_gpu::dspark::{DraftContext, DraftLayers, DraftMark};
 use bloomery_gpu::model::{ChainBody, Rollback, Rows, Slots};
 use bloomery_gpu_gates::GateError;
 use bloomery_gpu_gates::bind::{SlotsFrom, nvidia_smi_index};
@@ -73,8 +74,16 @@ where
     /// Start the draft over at position 0, for a target that was reset.
     fn restart(&mut self) -> Result<(), GpuError>;
 
-    /// The draft's context on the host, to go back to; `None` where it keeps none.
-    fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError>;
+    /// The draft's context on the host, to go back to; `None` where it keeps none. On `lane` where it
+    /// has room for it, else in the pages of `last`.
+    fn mark(
+        &mut self,
+        lane: Option<&SaveLane>,
+        last: Option<DraftMark>,
+    ) -> Result<Option<DraftMark>, GpuError>;
+
+    /// The context [`Spark::mark`] copies, where it stands.
+    fn context(&mut self) -> Result<Option<DraftContext<'_>>, GpuError>;
 
     /// Whether the draft can go back to `to` from where it stands.
     fn takes_back(&self, to: u32) -> bool;
@@ -140,8 +149,16 @@ where
         CardDspark::<L>::restart(self)
     }
 
-    fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError> {
-        CardDspark::<L>::mark(self, last)
+    fn mark(
+        &mut self,
+        lane: Option<&SaveLane>,
+        last: Option<DraftMark>,
+    ) -> Result<Option<DraftMark>, GpuError> {
+        CardDspark::<L>::mark(self, lane, last)
+    }
+
+    fn context(&mut self) -> Result<Option<DraftContext<'_>>, GpuError> {
+        CardDspark::<L>::context(self)
     }
 
     fn takes_back(&self, to: u32) -> bool {
@@ -207,7 +224,12 @@ trait Driven<B: ChainBody + 'static> {
     fn close(&mut self);
     fn forget(&mut self);
     fn restart(&mut self) -> Result<(), GpuError>;
-    fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError>;
+    fn mark(
+        &mut self,
+        lane: Option<&SaveLane>,
+        last: Option<DraftMark>,
+    ) -> Result<Option<DraftMark>, GpuError>;
+    fn context(&mut self) -> Result<Option<DraftContext<'_>>, GpuError>;
     fn takes_back(&self, to: u32) -> bool;
     fn go_back(&mut self, mark: Option<&DraftMark>, to: u32) -> Result<bool, GpuError>;
     fn window(&self) -> usize;
@@ -272,8 +294,16 @@ where
         self.draft_mut().draft_mut().restart()
     }
 
-    fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError> {
-        self.draft_mut().draft_mut().mark(last)
+    fn mark(
+        &mut self,
+        lane: Option<&SaveLane>,
+        last: Option<DraftMark>,
+    ) -> Result<Option<DraftMark>, GpuError> {
+        self.draft_mut().draft_mut().mark(lane, last)
+    }
+
+    fn context(&mut self) -> Result<Option<DraftContext<'_>>, GpuError> {
+        self.draft_mut().draft_mut().context()
     }
 
     fn takes_back(&self, to: u32) -> bool {
@@ -765,15 +795,30 @@ where
         }
     }
 
-    /// The DSpark draft's context on the host ([`Spark::mark`]), in the pages of `last` where one is
-    /// given; `None` without that draft.
+    /// The DSpark draft's context on the host ([`Spark::mark`]); `None` without that draft.
     #[allow(
         dead_code,
         reason = "the seat that takes its draft back with the target calls it; a binary that includes this file and serves no such seat calls it nowhere"
     )]
-    pub fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GateError> {
+    pub fn mark(
+        &mut self,
+        lane: Option<&SaveLane>,
+        last: Option<DraftMark>,
+    ) -> Result<Option<DraftMark>, GateError> {
         match &mut self.dspark {
-            Some(d) => Ok(d.window.mark(last)?),
+            Some(d) => Ok(d.window.mark(lane, last)?),
+            None => Ok(None),
+        }
+    }
+
+    /// The context [`ServedDraft::mark`] copies, where it stands ([`Spark::context`]).
+    #[allow(
+        dead_code,
+        reason = "the seat that saves its draft beside the target calls it; a binary that includes this file and serves no such seat calls it nowhere"
+    )]
+    pub fn context(&mut self) -> Result<Option<DraftContext<'_>>, GateError> {
+        match &mut self.dspark {
+            Some(d) => Ok(d.window.context()?),
             None => Ok(None),
         }
     }

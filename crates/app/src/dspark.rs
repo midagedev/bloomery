@@ -33,9 +33,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use bloomery_gpu::checkpoint::saved::SaveLane;
 use bloomery_gpu::draft_taps::CardTapsSink;
 use bloomery_gpu::dspark::ring::CUT_REACH;
-use bloomery_gpu::dspark::{DraftLayers, DraftMark, DsparkBody};
+use bloomery_gpu::dspark::{DraftContext, DraftLayers, DraftMark, DsparkBody};
 use bloomery_gpu::model::ChainBody;
 use bloomery_gpu::{Gpu, GpuError};
 use cuda_core::CudaContext;
@@ -352,14 +353,27 @@ impl<L: DraftLayers> CardDspark<L> {
     }
 
     /// The draft's context on the host where the draft follows its target, to go back to
-    /// ([`CardDspark::go_back`]); `None` for layers that keep no such copy. `last` is a mark of this
-    /// draft no longer wanted, whose pages this one takes.
-    pub fn mark(&mut self, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError> {
+    /// ([`CardDspark::go_back`]), by [`DsparkBody::mark`]'s rule of `lane` and `last`; `None` for layers
+    /// that take none back.
+    pub fn mark(
+        &mut self,
+        lane: Option<&SaveLane>,
+        last: Option<DraftMark>,
+    ) -> Result<Option<DraftMark>, GpuError> {
         if !self.follows {
             return Ok(None);
         }
         self.flush()?;
-        self.on_card(|gpu, body| body.mark(gpu, last))
+        self.on_card(|gpu, body| body.mark(gpu, lane, last))
+    }
+
+    /// The context [`CardDspark::mark`] copies, for a save that copies it beside the target's rows.
+    pub fn context(&mut self) -> Result<Option<DraftContext<'_>>, GpuError> {
+        if !self.follows {
+            return Ok(None);
+        }
+        self.flush()?;
+        Ok(self.body.context(&self.gpu))
     }
 
     /// Whether the draft where it stands can go back to `to` with its target.

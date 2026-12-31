@@ -725,8 +725,14 @@ llama-server's `-1` (no limit) is refused: the cache is host memory beside the l
 - The qwen3 seat keeps only the longest prefix the live slot holds and runs no saved prompt cache. For Qwen3.5 and
   Qwen3.6, when the vocabulary and chat template both carry `<|im_start|>`, it cuts prompt calls at message starts, so
   a shared system prompt stays in the live slot for another question.
-- Saving runs off the request path. `timings.cache_ms` and `/metrics`' `prompt_cache_seconds_total` count the cache's
-  work.
+- Saving runs off the request path on the seats with a copy stream of their own (Qwen3.8, GLM-5.3, MiniMax-M3, Muse Spark,
+  Muse Glimmer, Mistral Large 4, Mistral 5): a finished request's state is copied as the server goes on, into host memory
+  the load pins for it, all of `--cache-ram` at once. A request that starts another conversation waits for what is left of that
+  copy. One that goes on with the same conversation on Muse Glimmer and Mistral 5 waits at most for the copy's front, the
+  parts the conversation writes again (Muse Glimmer's window rings, 102 MB, and the rows of the last reply; Mistral 5's
+  convolution rings and recurrent states), and runs beside the rest. On the other seats (V4.1, MiMo, GLM-5.4, Ling-3.3-flash,
+  Hy4), and on Muse Glimmer with `--host-layers`, the request that takes the slot waits for the copy. `timings.cache_ms` and
+  `/metrics`' `prompt_cache_seconds_total` count the cache's work on a request's path, waits included.
 - A finished request's state is not saved when the wait the save would cost the next request is worth more than reading
   the state's last rows again. This is a bulk job's shape, one long prefix and many short items, where the cache already
   restores all of each item's state but its few last rows and the next item waits for a copy nobody will read (measured
@@ -744,13 +750,13 @@ llama-server's `-1` (no limit) is refused: the cache is host memory beside the l
   queued. The read is priced as certain, as if the state were asked for again, and the cost of a row carries a call's
   fixed cost, so the rule errs toward saving. A term not known yet (no gap, no copy timed, no prompt timed) saves
   the state as before, and so does a copy rate more than 128 skips old: one copy then reads it again.
-  Which seats ask which question: the seats that copy on a stream of their own (Qwen3.8, GLM-5.3, MiniMax-M3, Muse Spark,
-  Mistral Large 4) ask at the end of each request, with the gap, and again on the request path where a request that
-  cuts the slot would take the snapshot itself (with `--parallel` above 1 for any request that cuts the slot's state, with
-  one slot for one that keeps under half of it, and for one served from a cached state), there without a gap; V4.1 and MiMo copy on the
-  request path only, so they ask only there and judge by the rows and their price, with no arrival to predict. A state
-  that is handed over to the cache as it is, with no copy (a slot's parked state given back for a request that cuts it,
-  a slot given up by the turn-taking table), is kept whatever its tail: a skip would avoid nothing and only lose rows.
+  Which seats ask which question: the seats that copy on a stream of their own (the list above) ask at the end of each
+  request, with the gap, and again on the request path where a request that cuts the slot would take the snapshot itself
+  (with `--parallel` above 1 for any request that cuts the slot's state, with one slot for one that keeps under half of
+  it, and for one served from a cached state), there without a gap; the seats that copy on the request path ask only
+  there and judge by the rows and their price, with no arrival to predict. A state that is handed over to the cache as
+  it is, with no copy (a slot's parked state given back for a request that cuts it, a slot given up by the turn-taking
+  table), is kept whatever its tail: a skip would avoid nothing and only lose rows.
   A request that comes back to a state not saved reads those last rows again, at most `BLOOMERY_CACHE_TAIL` of them;
   what a request restores is otherwise the same. Each skip is one log line (`cache skip positions=N
   why=tail=ROWS limit=T at=seal|save_held avoided_ms=… reread_ms=… copy_est_ms=… [gap_ms=…] …`), counted once in

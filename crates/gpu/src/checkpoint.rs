@@ -69,6 +69,7 @@ pub mod planes;
 pub mod pointed;
 pub mod restore;
 pub mod saved;
+pub mod sheet;
 pub mod staging;
 
 use std::ffi::c_void;

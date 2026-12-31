@@ -832,7 +832,7 @@ impl Rollback for GlimmerBody {
 /// The positions below a prompt's end its mark still reaches. A schema's reply opens with ids the
 /// prompt's own call carries, so the chat's next prompt can leave the sequence a little before the end
 /// the body saw.
-const MARK_ROOM: usize = 128;
+pub(crate) const MARK_ROOM: usize = 128;
 
 /// Whether `rows` more rows, `past` positions after a prompt's end, leave a cut to [`MARK_ROOM`] below
 /// that end out of [`CUT_REACH`].

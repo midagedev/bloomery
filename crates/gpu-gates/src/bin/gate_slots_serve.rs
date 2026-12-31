@@ -13,6 +13,10 @@
 //!
 //! Glimmer's recipe names the exact rows (`BLOOMERY_SLOT_ROWS=exact`), whose ids are the ones alone; `slots_together_own`
 //! then holds the rows a server runs with the lever unset. FAIL-first: a pass that reads another slot's K/V is red on it.
+//! `saved_state_returns` and `saves_leave_the_request_path` then hold its prompt cache on a server of one slot: a conversation
+//! another one interrupted returns from its saved state with the ids of the live one, and the states were copied beside the
+//! requests that followed them. FAIL-first: the seat's `snapshots_async` false is red on the second; a sequence that goes on
+//! before the front of its copy landed is `gate_glimmer_body`'s `slots_saved_on_a_lane`.
 //!
 //! A seat that gets a serve gate of its own runs the clauses there and leaves this table.
 
@@ -116,6 +120,7 @@ mod gate {
                 bloomery_levers::SLOT_ROWS,
                 "slot_rows=fast",
             )?;
+            ok &= serve_gate::one_slot_saves_beside_its_requests(&seat, &dir)?;
         }
         if !ok {
             return Err(checks_failed());
@@ -124,7 +129,8 @@ mod gate {
             "PASSED: gate_slots_serve the {model} seat plans and loads two slots, and two requests \
              in flight at once answer the ids each answers alone and one slot answers in turn{}",
             if model == "glimmer" {
-                "; on the rows of an unset server each keeps to its own answer"
+                "; on the rows of an unset server each keeps to its own answer; a conversation another one \
+                 interrupted returns from a state copied beside the requests"
             } else {
                 ""
             }

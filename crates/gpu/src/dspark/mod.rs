@@ -11,6 +11,8 @@
 //! draft's geometry is [`bloomery_runtime::dspark::DsparkShape`].
 
 use crate::DeviceBufferRaw;
+use crate::checkpoint::saved::SaveLane;
+use crate::checkpoint::sheet::{HostPlane, Place, Planes, Sheet};
 use crate::draft_taps::CardTaps;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
@@ -226,11 +228,10 @@ pub trait DraftLayers {
         false
     }
 
-    /// The context rows on the host ([`LayersMark`]), or `None` for layers that cannot give them
-    /// back, the default. `last` is a mark of these layers no longer wanted, whose pages this one
-    /// takes. Waits for the card.
-    fn mark(&self, _gpu: &Gpu, _last: Option<LayersMark>) -> Result<Option<LayersMark>, GpuError> {
-        Ok(None)
+    /// The context rows where they stand, for a copy a later [`DraftLayers::put`] gives back, or `None`
+    /// for layers that take none back, the default.
+    fn context(&self) -> Option<LayersContext<'_>> {
+        None
     }
 
     /// Put back the context rows of `mark`, which these layers made. Waits for the card.
@@ -279,64 +280,34 @@ pub trait DraftLayers {
     fn card_bytes(&self, ctx: usize) -> u64;
 }
 
-/// A draft layers' context on the host ([`DraftLayers::mark`]): where its rows start, how many, and
+/// A draft layers' context on the card ([`DraftLayers::context`]): where its rows start, how many, and
 /// each layer's K and V planes.
+pub struct LayersContext<'a> {
+    pub base: Option<u32>,
+    pub count: usize,
+    pub planes: Vec<&'a DeviceBuffer<u16>>,
+}
+
+/// A [`LayersContext`] on the host.
 pub struct LayersMark {
     pub base: Option<u32>,
     pub count: usize,
-    pub planes: Vec<Vec<u16>>,
+    pub planes: Vec<HostPlane<u16>>,
 }
 
-/// The values of `held`, a buffer a plane, on the host in the pages of `last`. Waits for the card.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the planes are resized, so written, before the copy"
-)]
-pub fn planes_to_host(
-    gpu: &Gpu,
-    held: &[&DeviceBuffer<u16>],
-    last: Option<LayersMark>,
-) -> Result<Vec<Vec<u16>>, GpuError> {
-    let stream = gpu.stream();
-    let mut planes = last.map_or_else(Vec::new, |m| m.planes);
-    planes.resize_with(held.len(), Vec::new);
-    for (p, m) in held.iter().zip(&mut planes) {
-        m.resize(p.len(), 0);
-    }
-    let copied = held.iter().zip(&mut planes).try_for_each(|(p, m)| {
-        // SAFETY: `m` holds the plane's values, sized above, and outlives the wait below, which a copy
-        // that was refused reaches too.
-        unsafe {
-            cuda_core::memory::memcpy_dtoh_async(
-                m.as_mut_ptr(),
-                p.cu_deviceptr(),
-                size_of_val(&m[..]),
-                stream.cu_stream(),
-            )
-        }
-        .map_err(|source| GpuError::Driver {
-            op: Some("cuMemcpyDtoHAsync_v2"),
-            source,
-        })
-    });
-    let waited = stream.synchronize();
-    copied?;
-    waited?;
-    Ok(planes)
-}
-
-/// `planes` ([`planes_to_host`]) back into `held`, refused by name for buffers of other lengths. Waits for
-/// the card.
+/// `planes` ([`LayersMark::planes`]) back into `held`, refused by name for buffers of other lengths. Waits
+/// for the card.
 pub fn planes_to_card(
     gpu: &Gpu,
     held: &[&DeviceBuffer<u16>],
-    planes: &[Vec<u16>],
+    planes: &[HostPlane<u16>],
 ) -> Result<(), GpuError> {
     if held.len() != planes.len() || held.iter().zip(planes).any(|(p, m)| p.len() != m.len()) {
         return Err(GpuError::shape(WHAT, "a context of another draft put back"));
     }
     let stream = gpu.stream();
     let copied = held.iter().zip(planes).try_for_each(|(p, m)| {
+        let m = m.values()?;
         // SAFETY: the plane holds `m`'s values, checked above, and `m` outlives the wait below, which a
         // copy that was refused reaches too.
         unsafe {
@@ -358,6 +329,73 @@ pub fn planes_to_card(
     Ok(())
 }
 
+/// A draft's context where it stands ([`DsparkBody::context`]) and the stream that writes it.
+pub struct DraftContext<'a> {
+    positions: Positions,
+    layers: LayersContext<'a>,
+    stream: &'a CudaStream,
+}
+
+impl<'a> DraftContext<'a> {
+    /// The stream the draft writes its context on: a copy reads the context after it, and what it is
+    /// given next waits for the copy.
+    #[must_use]
+    pub fn stream(&self) -> &'a CudaStream {
+        self.stream
+    }
+
+    /// The context in the front of `sheet`'s copy. [`DraftPlaces::mark`] makes the mark of the planes.
+    pub fn lay(self, sheet: &mut Sheet<'a>) -> Result<DraftPlaces, GpuError> {
+        let LayersContext {
+            base,
+            count,
+            planes,
+        } = self.layers;
+        Ok(DraftPlaces {
+            positions: self.positions,
+            base,
+            count,
+            planes: (planes.into_iter())
+                .map(|p| sheet.whole(p))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// The context on the host ([`Sheet::keep`]), in the pages of `last` where it is not on `lane`.
+    fn mark(self, lane: Option<&SaveLane>, last: Option<DraftMark>) -> Result<DraftMark, GpuError> {
+        let stream = self.stream;
+        let mut sheet = Sheet::default();
+        let places = self.lay(&mut sheet)?;
+        let last = last.map_or_else(Vec::new, |m| m.layers.planes);
+        let pages = last.into_iter().filter_map(HostPlane::into_pages).collect();
+        places.mark(&mut sheet.keep(lane, stream, pages)?)
+    }
+}
+
+/// Where a sheet holds a draft's context ([`DraftContext::lay`]).
+pub struct DraftPlaces {
+    positions: Positions,
+    base: Option<u32>,
+    count: usize,
+    planes: Vec<Place<u16>>,
+}
+
+impl DraftPlaces {
+    /// The mark the sheet's `planes` hold.
+    pub fn mark(self, planes: &mut Planes) -> Result<DraftMark, GpuError> {
+        Ok(DraftMark {
+            positions: self.positions,
+            layers: LayersMark {
+                base: self.base,
+                count: self.count,
+                planes: (self.planes.into_iter())
+                    .map(|p| planes.get(p))
+                    .collect::<Result<_, _>>()?,
+            },
+        })
+    }
+}
+
 /// A draft's context on the host ([`DsparkBody::mark`]), at the position it was taken.
 pub struct DraftMark {
     positions: Positions,
@@ -374,7 +412,7 @@ impl DraftMark {
     /// The host bytes it holds.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.layers.planes.iter().map(|p| size_of_val(&p[..])).sum()
+        self.layers.planes.iter().map(HostPlane::bytes).sum()
     }
 
     /// Whether a draft put back here can stand at `to` ([`DsparkBody::go_back`]).
@@ -1525,15 +1563,27 @@ impl<L: DraftLayers> DsparkBody<L> {
         self.positions.append(0, n)
     }
 
-    /// The draft's context on the host, for [`DsparkBody::go_back`]; `None` where the layers keep no
-    /// such copy. `last` is a mark of this draft no longer wanted, whose pages this one takes. Waits for
-    /// the card.
-    pub fn mark(&self, gpu: &Gpu, last: Option<DraftMark>) -> Result<Option<DraftMark>, GpuError> {
-        let last = last.map(|m| m.layers);
-        Ok(self.layers.mark(gpu, last)?.map(|layers| DraftMark {
+    /// The draft's context where it stands, for a copy [`DsparkBody::go_back`] gives back; `None` where
+    /// the layers take none back.
+    #[must_use]
+    pub fn context<'a>(&'a self, gpu: &'a Gpu) -> Option<DraftContext<'a>> {
+        self.layers.context().map(|layers| DraftContext {
             positions: self.positions.clone(),
             layers,
-        }))
+            stream: gpu.stream(),
+        })
+    }
+
+    /// The draft's context on the host, for [`DsparkBody::go_back`]; `None` where the layers take none
+    /// back. On `lane` where it has room for it, the draft's next work held back on the card until it is
+    /// read; else waited for here, in the pages of `last`, a mark of this draft no longer wanted.
+    pub fn mark(
+        &self,
+        gpu: &Gpu,
+        lane: Option<&SaveLane>,
+        last: Option<DraftMark>,
+    ) -> Result<Option<DraftMark>, GpuError> {
+        self.context(gpu).map(|c| c.mark(lane, last)).transpose()
     }
 
     /// Whether the layers can take rows back ([`DraftLayers::cuts`]).

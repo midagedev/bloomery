@@ -24,6 +24,7 @@ use std::time::Instant;
 use cuda_core::{CudaContext, CudaEvent, PinnedHostBuffer};
 use runtime::savemap::{Extents, Layout};
 
+use super::sheet::PlaneValue;
 use crate::GpuError;
 
 /// An extent starts on a boundary of this many bytes, a huge page's.
@@ -271,6 +272,33 @@ impl Staged {
                 self.recurrent,
             )
         }
+    }
+
+    /// `len` values from byte `at` of the extent, the copy that fills it waited
+    /// for where one still runs. Refused by name where they leave the extent or
+    /// lie off their kind's alignment.
+    pub fn values<T: PlaneValue>(&self, at: usize, len: usize) -> Result<&[T], GpuError> {
+        let fits = (len.checked_mul(size_of::<T>()))
+            .and_then(|n| n.checked_add(at))
+            .is_some_and(|end| end <= self.len);
+        if !fits || !at.is_multiple_of(align_of::<T>()) {
+            return Err(GpuError::Shape {
+                what: WHAT,
+                detail: format!(
+                    "{len} values of {} bytes from byte {at} of an extent of {}",
+                    size_of::<T>(),
+                    self.len
+                ),
+            });
+        }
+        if let Some(e) = &self.hold {
+            e.synchronize()?;
+        }
+        // SAFETY: the values lie inside the extent, whose start is a page's and
+        // so aligned for `T`, as `at` is (checked above); a `PlaneValue` is a
+        // plain integer; the copy that wrote them has completed, and a write
+        // needs `&mut self`.
+        Ok(unsafe { slice::from_raw_parts(self.base.add(at).cast::<T>(), len) })
     }
 
     /// Recurrent values `range`, for the host to write: no copy in flight may

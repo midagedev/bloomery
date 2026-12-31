@@ -93,7 +93,7 @@ where
     ) -> Result<u32, GateError> {
         let next = self.block.prompt_by(|d| d.feed_call(s, ids))?;
         let last = self.mark.take();
-        self.mark = self.block.draft_mut().mark(last)?;
+        self.mark = self.block.draft_mut().mark(None, last)?;
         Record::new(&record::DRAFT_CONTEXT)
             .u("pos", u64::from(s.pos()))
             .u("rows", self.block.draft().context_rows() as u64)

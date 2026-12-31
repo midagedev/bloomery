@@ -84,7 +84,10 @@
 //! landed ([`Engine::snapshot_poll`], [`Engine::snapshot_wait`]), and the
 //! slot's next request waits for the copy before it cuts, resets or replaces
 //! the rows the copy reads. The copy running while a cut, a reset or a resume
-//! reaches the same rows is [`SaveInFlight`], never an overwrite.
+//! reaches the same rows is [`SaveInFlight`], never an overwrite. A copy that
+//! reads first what the slot's own sequence rewrites as it goes on names that
+//! part ([`Pending::with_front`]): a request that keeps the sequence that far
+//! waits for it alone, and runs under the rest of the copy.
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -813,8 +816,9 @@ pub trait Engine: Send {
     /// The selected slot's state as a value whose copy may still run
     /// ([`Pending`]): the cache holds it at once, and it is read only after
     /// [`Engine::snapshot_wait`] returned. The slot's rows are not cut, reset
-    /// or replaced before then. The default is [`Engine::snapshot`], already
-    /// landed.
+    /// or replaced before then, but by a request that keeps what the copy's
+    /// front leaves to it ([`Pending::with_front`]). The default is
+    /// [`Engine::snapshot`], already landed.
     fn snapshot_begin(&self) -> Result<Pending, StateError> {
         Ok(Pending::landed(self.snapshot()?))
     }
@@ -1262,13 +1266,38 @@ pub struct SharedPrefix {
 pub struct Pending {
     state: Arc<dyn Saved>,
     flight: Arc<dyn Flight>,
+    front: Option<Front>,
+}
+
+/// The part of a snapshot's copy that runs first ([`Pending::with_front`]).
+#[derive(Clone)]
+struct Front {
+    from: usize,
+    flight: Arc<dyn Flight>,
 }
 
 impl Pending {
     /// `state`, whose copy `flight` runs.
     #[must_use]
     pub fn new(state: Arc<dyn Saved>, flight: Arc<dyn Flight>) -> Pending {
-        Pending { state, flight }
+        Pending {
+            state,
+            flight,
+            front: None,
+        }
+    }
+
+    /// The same copy, of which `flight` runs the front: once that has landed,
+    /// the rest of the copy reads only rows of the positions below `from`
+    /// that no call writes while the slot keeps its first `from` positions. A
+    /// request that keeps them waits for the front alone; every other cut, a
+    /// reset and a resume wait for the whole copy.
+    #[must_use]
+    pub fn with_front(self, from: usize, flight: Arc<dyn Flight>) -> Pending {
+        Pending {
+            front: Some(Front { from, flight }),
+            ..self
+        }
     }
 
     /// `state` with nothing in flight: a snapshot taken on the request path.
@@ -1287,6 +1316,15 @@ impl Pending {
     #[must_use]
     pub fn flight(&self) -> &Arc<dyn Flight> {
         &self.flight
+    }
+
+    /// The front of the copy, as a copy to poll and to wait for of its own,
+    /// for a call that keeps the slot's first `n` positions; `None` where
+    /// such a call waits for the whole copy.
+    #[must_use]
+    pub fn front(&self, n: usize) -> Option<Pending> {
+        let f = self.front.as_ref().filter(|f| n > 0 && n >= f.from)?;
+        Some(Pending::new(Arc::clone(&self.state), Arc::clone(&f.flight)))
     }
 
     /// Whether `other` is this very snapshot.

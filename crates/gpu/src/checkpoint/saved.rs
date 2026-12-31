@@ -38,7 +38,10 @@
 //! on a stream of its own ([`SaveLane`]) into pinned staging ([`Staging`])
 //! after everything the engine stream ran so far, and returns a [`Pending`];
 //! the state is read only once the copy has landed ([`Pending::land`]). The
-//! rows the copy reads are not cut, reset or replaced before then.
+//! rows the copy reads are not cut, reset or replaced before then. Such a save
+//! may read first what its own sequence rewrites as it goes on ([`Front`]): the
+//! recurrent stores, the points' slots and the last rows; once that part has
+//! landed ([`Pending::front`]) the sequence goes on under the rest.
 //!
 //! The host memory of a state taken by [`SeqState::save`] is pageable, every
 //! page written by the host before the copies ([`crate::tensor::host_filled_beside`]):
@@ -81,7 +84,7 @@ use std::sync::{Arc, OnceLock};
 
 use cuda_core::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer, sys};
 use gguf::Split;
-use runtime::savemap::{Per, Run, Strip, plan_prefix, plan_whole};
+use runtime::savemap::{Per, Run, Strip, plan_prefix, plan_whole, split_at};
 
 use super::Checkpoints;
 use super::bytes::{Fail, Put, Take, refused};
@@ -452,12 +455,65 @@ impl SaveLane {
         })
     }
 
-    fn copy<R>(&self, send: impl FnOnce() -> Result<R, GpuError>) -> Result<R, GpuError> {
-        let result = send();
-        if result.is_err() {
-            self.stream.synchronize()?;
+    /// The copies `front` and then `rest` enqueue on the lane's stream, after
+    /// everything the streams `after` hold so far, between the events a holder
+    /// of what they fill waits on; each returns the calls it made, of `bytes` in
+    /// all. With `part`, the positions a call keeps to wait for the front alone
+    /// and the bytes the front reads, the front is a part to wait for of its own
+    /// ([`LaneCopy::front`]). A failed enqueue waits for the lane's stream, so
+    /// that nothing writes what the copies were given once it is returned.
+    pub(crate) fn run(
+        &self,
+        after: &[&CudaStream],
+        part: Option<(u32, u64)>,
+        bytes: u64,
+        front: impl FnOnce(&CudaStream) -> Result<u64, GpuError>,
+        rest: impl FnOnce(&CudaStream) -> Result<u64, GpuError>,
+    ) -> Result<LaneCopy, GpuError> {
+        let stream = &*self.stream;
+        for s in after {
+            stream.wait(&s.record_event(None)?)?;
         }
-        result
+        let ctx = stream.context();
+        let timed = Some(sys::CUevent_flags_enum_CU_EVENT_DEFAULT);
+        let start = ctx.new_event_with_flags(timed)?;
+        let part = match part {
+            Some((keeps, bytes)) => Some(FrontEnd {
+                keeps,
+                bytes,
+                end: Arc::new(ctx.new_event_with_flags(None)?),
+            }),
+            None => None,
+        };
+        let end = ctx.new_event_with_flags(timed)?;
+        start.record(stream)?;
+        let sent = (|| {
+            let mut calls = front(stream)?;
+            if let Some(part) = &part {
+                part.end.record(stream)?;
+            }
+            calls += rest(stream)?;
+            end.record(stream)?;
+            Ok(calls)
+        })();
+        let calls = match sent {
+            Ok(calls) => calls,
+            Err(e) => {
+                stream.synchronize()?;
+                return Err(e);
+            }
+        };
+        Ok(LaneCopy {
+            start,
+            front: part,
+            end: Arc::new(end),
+            cost: SaveCost {
+                calls,
+                bytes,
+                ..SaveCost::default()
+            },
+            landed: OnceLock::new(),
+        })
     }
 
     /// The pinned staging the lane's states are made in.
@@ -468,11 +524,115 @@ impl SaveLane {
 }
 
 /// The two streams of a save the request path does not wait for: the lane's
-/// copy stream, which waits for what `engine` ran so far, and the engine's.
+/// copy stream, which waits for what `engine` ran so far, and the engine's; and
+/// what the copy reads first.
 #[derive(Clone, Copy)]
 pub struct Streams<'a> {
     pub lane: &'a SaveLane,
     pub engine: &'a CudaStream,
+    /// The part of the copy its sequence waits for alone as it goes on; `None`
+    /// where every call of it waits for the whole copy.
+    pub front: Option<Front>,
+}
+
+/// What a save's copy reads first ([`Streams::front`]): everything a sequence
+/// that keeps its first `keeps` positions writes as it goes on, which is the
+/// recurrent stores, the points' slots and the positional rows from `rows` on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Front {
+    /// The positions a call keeps to run under the rest of the copy.
+    pub keeps: u32,
+    /// The first position whose rows such a call may write: `keeps`, or below
+    /// it by the rows the body writes again.
+    pub rows: u32,
+}
+
+/// The front of a copy on a lane ([`Front`]), to wait for on its own.
+#[derive(Clone)]
+pub struct FrontEnd {
+    keeps: u32,
+    bytes: u64,
+    end: Arc<CudaEvent>,
+}
+
+impl FrontEnd {
+    /// The positions a call keeps to run once the front has landed.
+    #[must_use]
+    pub fn keeps(&self) -> u32 {
+        self.keeps
+    }
+
+    /// The host bytes the front fills: what such a call can wait for.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Whether the front has landed; never waits.
+    pub fn ready(&self) -> Result<bool, GpuError> {
+        Ok(self.end.query()?)
+    }
+
+    /// Waits for the front to land.
+    pub fn wait(&self) -> Result<(), GpuError> {
+        Ok(self.end.synchronize()?)
+    }
+
+    /// Holds what `stream` is given from here on back until the front has
+    /// landed; the call itself waits for nothing.
+    pub fn hold_back(&self, stream: &CudaStream) -> Result<(), GpuError> {
+        Ok(stream.wait(&self.end)?)
+    }
+}
+
+/// A copy on a lane ([`SaveLane::run`]): its parts' ends and, once it has
+/// landed, its cost.
+pub struct LaneCopy {
+    start: CudaEvent,
+    front: Option<FrontEnd>,
+    end: Arc<CudaEvent>,
+    /// What the copy costs but for its time, which is known once it landed.
+    cost: SaveCost,
+    landed: OnceLock<SaveCost>,
+}
+
+impl LaneCopy {
+    /// Whether the copy has landed; never waits.
+    pub fn ready(&self) -> Result<bool, GpuError> {
+        Ok(self.landed.get().is_some() || self.end.query()?)
+    }
+
+    /// Waits for the copy to land; what it cost, the same answer on every
+    /// call.
+    pub fn land(&self) -> Result<SaveCost, GpuError> {
+        if let Some(&cost) = self.landed.get() {
+            return Ok(cost);
+        }
+        self.end.synchronize()?;
+        let cost = SaveCost {
+            copy_ms: f64::from(self.start.elapsed_ms(&self.end)?),
+            ..self.cost
+        };
+        Ok(*self.landed.get_or_init(|| cost))
+    }
+
+    /// Whether [`LaneCopy::land`] returned: what the copy fills may be read.
+    #[must_use]
+    pub fn landed(&self) -> bool {
+        self.landed.get().is_some()
+    }
+
+    /// The copy's front, where it has one.
+    #[must_use]
+    pub fn front(&self) -> Option<&FrontEnd> {
+        self.front.as_ref()
+    }
+
+    /// The event the copy ends with.
+    #[must_use]
+    pub fn end(&self) -> &Arc<CudaEvent> {
+        &self.end
+    }
 }
 
 /// What a save's copy cost ([`Pending::land`]).
@@ -497,10 +657,7 @@ pub struct SaveCost {
 /// before then is refused by name.
 pub struct Pending<T> {
     state: Arc<SeqState<T>>,
-    start: CudaEvent,
-    end: Arc<CudaEvent>,
-    calls: u64,
-    alloc_ms: f64,
+    copy: LaneCopy,
 }
 
 impl<T> Pending<T> {
@@ -530,23 +687,20 @@ impl<T> Pending<T> {
 
     /// Whether the copy has landed; never waits.
     pub fn ready(&self) -> Result<bool, GpuError> {
-        Ok(self.state.landed.get().is_some() || self.end.query()?)
+        self.copy.ready()
     }
 
     /// Waits for the copy to land and lets the state's bytes be read; what it
     /// cost. The same answer on every call, from any holder of the state.
     pub fn land(&self) -> Result<SaveCost, GpuError> {
-        if let Some(&cost) = self.state.landed.get() {
-            return Ok(cost);
-        }
-        self.end.synchronize()?;
-        let cost = SaveCost {
-            copy_ms: f64::from(self.start.elapsed_ms(&self.end)?),
-            calls: self.calls,
-            alloc_ms: self.alloc_ms,
-            bytes: self.state.bytes() as u64,
-        };
+        let cost = self.copy.land()?;
         Ok(*self.state.landed.get_or_init(|| cost))
+    }
+
+    /// The copy's front ([`Front`]), where the save asked for one.
+    #[must_use]
+    pub fn front(&self) -> Option<&FrontEnd> {
+        self.copy.front()
     }
 
     /// The state, whose copy may still run: a holder of it waits for the
@@ -570,9 +724,7 @@ impl<T> Pending<T> {
 }
 
 /// The copies that read `lent`'s stores into the host arrays, enqueued on
-/// `stream`: one 2-D copy a strip of `strips` into the rows at `rows`, and one
-/// a recurrent store into the recurrent array at `rec`, in the stores' order.
-/// Returns the calls enqueued.
+/// `stream`: [`read_strips`], then [`read_stores`]. Returns the calls enqueued.
 ///
 /// # Safety
 ///
@@ -583,24 +735,55 @@ unsafe fn read_into(
     stream: &CudaStream,
     lent: &Lent<'_, '_, '_>,
     strips: &[Strip],
+    rows: (*mut u8, usize),
+    rec: (*mut u8, usize),
+) -> Result<u64, GpuError> {
+    // SAFETY: this fn's own contract.
+    unsafe { Ok(read_strips(stream, lent, strips, rows)? + read_stores(stream, lent, rec)?) }
+}
+
+/// One 2-D copy a strip of `strips` into the rows at `rows`, enqueued on
+/// `stream`. Returns the calls enqueued.
+///
+/// # Safety
+///
+/// [`read_into`]'s, of the rows.
+unsafe fn read_strips(
+    stream: &CudaStream,
+    lent: &Lent<'_, '_, '_>,
+    strips: &[Strip],
     (rows, rows_len): (*mut u8, usize),
-    (rec, rec_len): (*mut u8, usize),
 ) -> Result<u64, GpuError> {
     let mut calls = 0;
     for s in strips {
-        let (shape, at) = pitched(s);
+        let (shape, dev, at) = pitched(s);
         // SAFETY: the host span `at ..` lies in the rows (checked by
         // `dtoh_2d` against the length given); the memory's contract is this
         // fn's caller's.
         unsafe {
             let (host, len) = (rows.add(at), rows_len - at);
             match &lent.positional[s.run].buf {
-                Plane::U16(b) => dtoh_2d(stream, &**b, 0, host, len, shape)?,
-                Plane::U32(b) => dtoh_2d(stream, &**b, 0, host, len, shape)?,
+                Plane::U16(b) => dtoh_2d(stream, &**b, dev, host, len, shape)?,
+                Plane::U32(b) => dtoh_2d(stream, &**b, dev, host, len, shape)?,
             }
         }
         calls += 1;
     }
+    Ok(calls)
+}
+
+/// One copy a recurrent store into the recurrent array at `rec`, in the
+/// stores' order, enqueued on `stream`. Returns the calls enqueued.
+///
+/// # Safety
+///
+/// [`read_into`]'s, of the recurrent array.
+unsafe fn read_stores(
+    stream: &CudaStream,
+    lent: &Lent<'_, '_, '_>,
+    (rec, rec_len): (*mut u8, usize),
+) -> Result<u64, GpuError> {
+    let mut calls = 0;
     let mut off = 0;
     for store in lent.recurrent.iter() {
         let bytes = store.len() * size_of::<f32>();
@@ -636,14 +819,14 @@ unsafe fn put_from(
 ) -> Result<u64, GpuError> {
     let mut calls = 0;
     for s in strips {
-        let (shape, at) = pitched(s);
+        let (shape, dev, at) = pitched(s);
         // SAFETY: the host span lies in the rows (checked by `htod_2d`); the
         // memory's contract is this fn's caller's.
         unsafe {
             let (host, len) = (rows.add(at), rows_len - at);
             match &mut lent.positional[s.run].buf {
-                Plane::U16(b) => htod_2d(stream, &mut **b, 0, host, len, shape)?,
-                Plane::U32(b) => htod_2d(stream, &mut **b, 0, host, len, shape)?,
+                Plane::U16(b) => htod_2d(stream, &mut **b, dev, host, len, shape)?,
+                Plane::U32(b) => htod_2d(stream, &mut **b, dev, host, len, shape)?,
             }
         }
         calls += 1;
@@ -665,8 +848,9 @@ unsafe fn put_from(
     Ok(calls)
 }
 
-/// A strip as the bytes of its 2-D copy, and the byte its host side starts at.
-fn pitched(s: &Strip) -> (Pitched, usize) {
+/// A strip as the bytes of its 2-D copy, and the byte its card side and its host
+/// side start at.
+fn pitched(s: &Strip) -> (Pitched, usize, usize) {
     let z = size_of::<u16>();
     (
         Pitched {
@@ -675,6 +859,7 @@ fn pitched(s: &Strip) -> (Pitched, usize) {
             dev_pitch: s.dev_pitch * z,
             host_pitch: s.host_pitch * z,
         },
+        s.dev_off * z,
         s.host_off * z,
     )
 }
@@ -878,7 +1063,8 @@ impl<T> SeqState<T> {
     /// device copies: [`Checkpoints::enqueue_points`]), nothing waited for.
     /// The rows it reads are not cut, reset or replaced until
     /// [`Pending::land`], and `ckpt` refuses a take, an open take or an adopt
-    /// until then.
+    /// until then; with a [`Streams::front`], both hold for a call that keeps
+    /// the front's positions only until the front has landed.
     /// [`NoRoom`], nothing enqueued, when the staging holds no free extent
     /// for the state ([`Staging::lend`]): the caller makes room or saves with
     /// [`SeqState::save`].
@@ -919,7 +1105,16 @@ impl<T> SeqState<T> {
         let strips = plan_whole(&runs).map_err(|e| shape(e.to_string()))?;
         let one: usize = lens.iter().sum();
         let rows_n: usize = runs.iter().map(Run::values).sum();
-        let Streams { lane, engine } = streams;
+        let Streams {
+            lane,
+            engine,
+            front,
+        } = streams;
+        if front.is_some_and(|f| f.keeps > positions || f.rows > f.keeps) {
+            return Err(shape(format!(
+                "a save of {positions} positions whose copy reads {front:?} first"
+            )));
+        }
         let pinned = lane.staging.stats().grown_ms;
         let mut staged = match lane.staging.lend(rows_n, one * (1 + points.len()))? {
             Ok(staged) => staged,
@@ -927,50 +1122,49 @@ impl<T> SeqState<T> {
         };
         // What the lend pinned: 0, the pool pins at load.
         let alloc_ms = lane.staging.stats().grown_ms - pinned;
-        let ctx = engine.context();
-        let timed = Some(sys::CUevent_flags_enum_CU_EVENT_DEFAULT);
-        let ready = engine.record_event(None)?;
-        lane.stream.wait(&ready)?;
-        let start = ctx.new_event_with_flags(timed)?;
-        let end = ctx.new_event_with_flags(timed)?;
-        start.record(&lane.stream)?;
-        let (calls, end) = lane.copy(|| {
-            let (rows_at, rows_len) = (staged.rows_ptr(), staged.rows_bytes());
-            let rec_at = staged.recurrent_ptr();
-            // SAFETY: the extent is the staging's, lent to this state alone; it is
-            // neither read nor returned before the copy lands — the end event is
-            // held with it below, and every failure path synchronizes the lane's
-            // stream first.
-            let sent = unsafe {
-                read_into(
-                    &lane.stream,
-                    lent,
-                    &strips,
-                    (rows_at, rows_len),
-                    (rec_at, one * 4),
-                )
-            };
-            let calls = sent?;
-            if let Some(ckpt) = ckpt.filter(|_| !points.is_empty()) {
-                let ats: Vec<u32> = points.iter().map(|&(at, _)| at).collect();
-                // SAFETY: the points' region is this state's alone. A failed
-                // enqueue or end event waits for the lane before it is returned.
-                unsafe {
-                    ckpt.enqueue_points(
-                        &lane.stream,
-                        &ats,
-                        rec_at.add(one * 4).cast::<f32>(),
-                        one * points.len(),
-                    )
-                }?;
-            }
-            end.record(&lane.stream)?;
-            Ok((calls, end))
-        })?;
-        let end = Arc::new(end);
-        staged.hold(Arc::clone(&end));
+        let (first, rest) = match front {
+            Some(f) => split_at(&runs, &strips, f.rows as usize),
+            None => (strips, Vec::new()),
+        };
+        let rows_at = (staged.rows_ptr(), staged.rows_bytes());
+        let rec_at = staged.recurrent_ptr();
+        let bytes = (staged.rows_bytes() + staged.recurrent_bytes()) as u64;
+        let first_rows: usize = first.iter().map(Strip::values).sum();
+        let first_bytes = (first_rows * size_of::<u16>() + staged.recurrent_bytes()) as u64;
+        // SAFETY (both copies): the extent is the staging's, lent to this state
+        // alone; it is neither read nor returned before the copy lands — the end
+        // event is held with it below, and a failure in `run` waits for the
+        // lane's stream first.
+        let mut copy = lane.run(
+            &[engine],
+            front.map(|f| (f.keeps, first_bytes)),
+            bytes,
+            |stream| {
+                // SAFETY: above.
+                let calls = unsafe { read_into(stream, lent, &first, rows_at, (rec_at, one * 4)) }?;
+                if let Some(ckpt) = ckpt.filter(|_| !points.is_empty()) {
+                    let ats: Vec<u32> = points.iter().map(|&(at, _)| at).collect();
+                    // SAFETY: above; the points' region is past the stores'.
+                    unsafe {
+                        ckpt.enqueue_points(
+                            stream,
+                            &ats,
+                            rec_at.add(one * 4).cast::<f32>(),
+                            one * points.len(),
+                        )
+                    }?;
+                }
+                Ok(calls)
+            },
+            // SAFETY: above.
+            |stream| unsafe { read_strips(stream, lent, &rest, rows_at) },
+        )?;
+        copy.cost.alloc_ms = alloc_ms;
+        staged.hold(Arc::clone(copy.end()));
         if let Some(ckpt) = ckpt {
-            ckpt.guard_points(Arc::clone(&end));
+            // The slots are read by the front, where there is one.
+            let read = copy.front().map_or(copy.end(), |f| &f.end);
+            ckpt.guard_points(Arc::clone(read));
         }
         Ok(Ok(Pending {
             state: Arc::new(SeqState {
@@ -984,10 +1178,7 @@ impl<T> SeqState<T> {
                 cuts,
                 landed: OnceLock::new(),
             }),
-            start,
-            end,
-            calls,
-            alloc_ms,
+            copy,
         }))
     }
 
@@ -2002,12 +2193,12 @@ mod tests {
                 "test-save",
                 threads::helper::Placement::Float,
                 move || {
-                    let result: Result<(), GpuError> = lane.copy(|| {
+                    let send = |stream: &CudaStream| {
                         // SAFETY: the extent is held until the copy's error
                         // boundary finishes waiting for the lane.
                         unsafe {
                             dtoh_2d(
-                                &lane.stream,
+                                stream,
                                 &source,
                                 0,
                                 staged.rows_ptr(),
@@ -2022,7 +2213,8 @@ mod tests {
                         }?;
                         queued_tx.send(()).expect("the copy is queued");
                         Err(shape(failure.to_owned()))
-                    });
+                    };
+                    let result = lane.run(&[], None, 2048, send, |_| Ok(0));
                     drop(staged);
                     done_tx.send(result.is_err()).expect("the error returned");
                 },
@@ -2595,6 +2787,7 @@ mod tests {
             let streams = Streams {
                 lane,
                 engine: stream,
+                front: None,
             };
             SeqState::save_async(streams, who(), POS, lent, 'c', points.clone(), ckpt)
                 .expect("a save off the path")
@@ -2633,6 +2826,77 @@ mod tests {
         assert_eq!(cost2.alloc_ms, 0.0, "the pool had the memory");
         assert_eq!(lane.staging().stats().grown, 1, "one slab for both");
         assert_eq!(state2.host.rows(), sync.host.rows());
+    }
+
+    /// A sequence that keeps the front's positions goes on once the front has
+    /// landed: while the rest of the copy, 200 MB of the rows below, still
+    /// runs, the recurrent store and every row the front holds are written
+    /// again and the checkpoints take a point, and the landed state is the one
+    /// the save began on. A rest that read a row of the front would hold the
+    /// new values: the rows go to the host in position order, those last.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_sequence_goes_on_under_the_rest_of_a_copy_whose_front_landed() {
+        const AT: usize = 100_000;
+        const ROW: usize = 1024;
+        const FRONT: Front = Front {
+            keeps: 99_000,
+            rows: 98_999,
+        };
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let lane = SaveLane::new(&ctx, 256 << 20).expect("a lane");
+        let mut pos = DeviceBuffer::from_host(&stream, &vec![1u16; AT * ROW]).expect("a store");
+        let mut rec = DeviceBuffer::from_host(&stream, &[1.0f32; 4]).expect("a store");
+        let mut ckpt = Checkpoints::new(&ctx, vec![4], 1 << 20, 512).expect("checkpoints");
+        ckpt.adopt(8, &[1.0; 4]).expect("a point");
+        let save = |pos: &mut DeviceBuffer<u16>, rec: &mut DeviceBuffer<f32>, front, ckpt: &_| {
+            let mut spans = [Spans::by_position(pos, 1, 0, AT, ROW).expect("spans")];
+            let lent = Lent {
+                positional: &mut spans,
+                recurrent: &mut [rec],
+            };
+            let streams = Streams {
+                lane: &lane,
+                engine: &stream,
+                front,
+            };
+            SeqState::save_async(streams, who(), AT as u32, &lent, 'c', vec![(8, 'p')], ckpt)
+        };
+        let past = Front {
+            keeps: FRONT.keeps,
+            rows: AT as u32,
+        };
+        let refused = save(&mut pos, &mut rec, Some(past), &ckpt).err();
+        let refused = refused.expect("a front of rows past the positions it keeps");
+        assert!(refused.to_string().contains("first"), "{refused}");
+        let pending = save(&mut pos, &mut rec, Some(FRONT), &ckpt)
+            .expect("a save off the path")
+            .expect("staging room");
+        let front = pending.front().expect("the front").clone();
+        assert_eq!(front.keeps(), FRONT.keeps);
+        front.wait().expect("the front");
+        let again = vec![2u16; (AT - FRONT.rows as usize) * ROW];
+        let bytes = size_of_val(&again[..]);
+        let one = Pitched {
+            width: bytes,
+            rows: 1,
+            dev_pitch: bytes,
+            host_pitch: bytes,
+        };
+        let from = FRONT.rows as usize * ROW * 2;
+        // SAFETY: `again` outlives the synchronize below.
+        unsafe { htod_2d(&stream, &mut pos, from, again.as_ptr().cast(), bytes, one) }
+            .expect("the rows again");
+        let running = !pending.ready().expect("a query");
+        rec.copy_from_host(&stream, &[2.0; 4]).expect("the store");
+        let taken = ckpt.adopt(12, &[2.0; 4]);
+        stream.synchronize().expect("the rows on the card");
+        let (state, cost) = pending.into_state().expect("a landed copy");
+        assert!(running, "the rest had landed in {:.2} ms", cost.copy_ms);
+        taken.expect("a point taken under the rest");
+        assert!(state.host.rows().iter().all(|&v| v == 1), "a row again");
+        assert_eq!(state.host.recurrent(), [1.0; 8], "a store again");
+        assert_eq!(cost.calls, 3, "the rows in two calls, the store in one");
     }
 
     /// A writer that keeps what it is given and the longest write it took.
@@ -3044,6 +3308,7 @@ mod tests {
             let streams = Streams {
                 lane: &small,
                 engine: &stream,
+                front: None,
             };
             SeqState::save_async(streams, who(), POS, lent, 'c', vec![(16, 'p')], ckpt)
                 .expect("a save")
@@ -3097,6 +3362,7 @@ mod tests {
             let streams = Streams {
                 lane: &lane,
                 engine: &stream,
+                front: None,
             };
             let p = SeqState::save_async(streams, who(), AT as u32, lent, 'c', Vec::new(), &ckpt)
                 .expect("a save off the path")
@@ -3204,6 +3470,7 @@ mod tests {
         let streams = Streams {
             lane: &lane,
             engine: &stream,
+            front: None,
         };
         let pending =
             SeqState::save_async(streams, who(), AT as u32, &lent, 'c', vec![(8, 'p')], &ckpt)

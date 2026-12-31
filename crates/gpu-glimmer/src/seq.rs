@@ -4,7 +4,24 @@
 //! layer keeps its entire FP16 ring (`capacity` rows) because a cut's slack reaches past the
 //! attention window.
 //!
-//! A save copies on the model's stream and synchronizes once at the end. A resume is refused by
+//! A save lays its copies out once ([`Sheet`]) and makes them on the model's stream, waited for
+//! ([`seq_save`]), or on a save lane, still running when the call returns ([`seq_save_async`]). What is
+//! read while the conversation goes on is read first and is the copy's front, by who writes it again:
+//!
+//! - the draft's context, which any later prompt call or window writes: the draft's own stream is held
+//!   back on the card until the front has landed;
+//! - the window rings and the full layers' rows from [`MARK_ROOM`] below the last prompt's end on, which
+//!   the conversation's next call writes: that call waits for the front (the server's rule,
+//!   `serve::Pending::with_front`).
+//!
+//! The rest is the full layers' rows below, which no call writes that keeps them. A call that keeps
+//! less, a reset and a resume wait for the whole copy.
+//!
+//! The rings are read once. Where the last prompt's mark is not taken yet ([`seq_mark`]) the state's own
+//! rings are the ones it would hold, so the state records the prompt's end alone
+//! ([`GlimmerSeq::keep_point`]). A mark already taken is shared with the state.
+//!
+//! A resume is refused by
 //! name before any row is copied: a poisoned model; another file, card, context, or KV format;
 //! another store shape; a prefix of 0 positions (reset instead); a prefix past the state; or a
 //! prefix whose depth a sliding-window ring no longer holds.
@@ -12,15 +29,20 @@
 use std::sync::Arc;
 
 use bloomery_gpu::attention_h128::{Cache, CacheStorage};
-use bloomery_gpu::checkpoint::saved::{Identity, SeqView};
-use bloomery_gpu::{Gpu, GpuError, GpuModel, host_filled_beside};
-use cuda_core::memory::{memcpy_dtoh_async, memcpy_htod_async};
+use bloomery_gpu::checkpoint::saved::{Identity, LaneCopy, SaveLane, SeqView};
+use bloomery_gpu::checkpoint::sheet::{
+    HostPlane, Pages, Part, Place, PlaneValue, Planes, Runs, Sheet,
+};
+use bloomery_gpu::checkpoint::staging::NoRoom;
+use bloomery_gpu::dspark::{DraftContext, DraftMark, DraftPlaces};
+use bloomery_gpu::{Gpu, GpuError, GpuModel};
+use cuda_core::memory::memcpy_htod_async;
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::arch::glimmer::place::PlanInputs;
 use model::arch::kv_quant::KvPair;
 use models::Mixer;
 
-use super::body::{GlimmerBody, HEAD};
+use super::body::{GlimmerBody, HEAD, MARK_ROOM};
 
 /// What a sequence's errors name.
 const WHAT: &str = "glimmer sequence";
@@ -32,21 +54,26 @@ fn shape(detail: impl Into<String>) -> GpuError {
     }
 }
 
-/// Host storage for one layer's saved K and V planes, matching [`CacheStorage`].
-enum SavedStorage {
+/// One layer's K and V planes as a save lays them out, matching [`CacheStorage`]: `S` planes of 16-bit
+/// values and `C` of code words, on the host ([`SavedStorage`]) or as places in a sheet
+/// ([`LaidStorage`]).
+enum Storage<S, C> {
     F16 {
-        k: Vec<u16>,
-        v: Vec<u16>,
+        k: S,
+        v: S,
     },
     Quant {
         fmt: KvPair,
-        k_codes: Vec<u32>,
-        v_codes: Vec<u32>,
+        k_codes: C,
+        v_codes: C,
         /// K scales (`[kv_heads][take][k_su]`) followed contiguously by V scales
         /// (`[kv_heads][take][v_su]`).
-        scales: Vec<u16>,
+        scales: S,
     },
 }
+
+type SavedStorage = Storage<HostPlane<u16>, HostPlane<u32>>;
+type LaidStorage = Storage<Place<u16>, Place<u32>>;
 
 impl SavedStorage {
     fn fmt(&self) -> KvPair {
@@ -58,25 +85,40 @@ impl SavedStorage {
 
     fn bytes(&self) -> usize {
         match self {
-            SavedStorage::F16 { k, v } => {
-                (k.len().saturating_add(v.len())).saturating_mul(size_of::<u16>())
-            }
+            SavedStorage::F16 { k, v } => k.bytes().saturating_add(v.bytes()),
             SavedStorage::Quant {
                 k_codes,
                 v_codes,
                 scales,
                 ..
             } => k_codes
-                .len()
-                .saturating_add(v_codes.len())
-                .saturating_mul(size_of::<u32>())
-                .saturating_add(scales.len().saturating_mul(size_of::<u16>())),
+                .bytes()
+                .saturating_add(v_codes.bytes())
+                .saturating_add(scales.bytes()),
         }
+    }
+
+    /// The planes' pageable memory, in the order [`GlimmerBody::lay_layers`] gives planes out.
+    fn into_pages(self) -> impl Iterator<Item = Pages> {
+        let pages = match self {
+            SavedStorage::F16 { k, v } => [k.into_pages(), v.into_pages(), None],
+            SavedStorage::Quant {
+                k_codes,
+                v_codes,
+                scales,
+                ..
+            } => [
+                k_codes.into_pages(),
+                v_codes.into_pages(),
+                scales.into_pages(),
+            ],
+        };
+        pages.into_iter().flatten()
     }
 }
 
-/// One layer's K and V on the host, packed head-major at stride [`SavedLayer::take`].
-struct SavedLayer {
+/// One layer's K and V, packed head-major at stride [`LayerRows::take`].
+struct LayerRows<S> {
     kv_heads: usize,
     /// Physical rows the device store holds per head (`ctx` on a full layer, ring height otherwise).
     rows: usize,
@@ -84,7 +126,74 @@ struct SavedLayer {
     window: usize,
     /// Rows saved per head: `rows` on a window layer, `positions` on a full layer (`0` when empty).
     take: usize,
-    storage: SavedStorage,
+    storage: S,
+}
+
+type SavedLayer = LayerRows<SavedStorage>;
+type LaidLayer = LayerRows<LaidStorage>;
+
+impl SavedLayer {
+    /// Whether the two layers hold the same rows in the same shape.
+    fn same(&self, other: &SavedLayer) -> Result<bool, GpuError> {
+        let dims = |l: &SavedLayer| (l.kv_heads, l.rows, l.window, l.take);
+        if dims(self) != dims(other) {
+            return Ok(false);
+        }
+        Ok(match (&self.storage, &other.storage) {
+            (Storage::F16 { k, v }, Storage::F16 { k: k2, v: v2 }) => {
+                k.values()? == k2.values()? && v.values()? == v2.values()?
+            }
+            (
+                Storage::Quant {
+                    fmt,
+                    k_codes,
+                    v_codes,
+                    scales,
+                },
+                Storage::Quant {
+                    fmt: fmt2,
+                    k_codes: k2,
+                    v_codes: v2,
+                    scales: s2,
+                },
+            ) => {
+                fmt == fmt2
+                    && k_codes.values()? == k2.values()?
+                    && v_codes.values()? == v2.values()?
+                    && scales.values()? == s2.values()?
+            }
+            _ => false,
+        })
+    }
+}
+
+impl LaidLayer {
+    /// The layer the sheet's `planes` hold.
+    fn saved(self, planes: &mut Planes) -> Result<SavedLayer, GpuError> {
+        Ok(LayerRows {
+            kv_heads: self.kv_heads,
+            rows: self.rows,
+            window: self.window,
+            take: self.take,
+            storage: match self.storage {
+                Storage::F16 { k, v } => Storage::F16 {
+                    k: planes.get(k)?,
+                    v: planes.get(v)?,
+                },
+                Storage::Quant {
+                    fmt,
+                    k_codes,
+                    v_codes,
+                    scales,
+                } => Storage::Quant {
+                    fmt,
+                    k_codes: planes.get(k_codes)?,
+                    v_codes: planes.get(v_codes)?,
+                    scales: planes.get(scales)?,
+                },
+            },
+        })
+    }
 }
 
 /// Head-major strided copy geometry for one contiguous sub-plane of `row_elems` elements per row.
@@ -106,9 +215,14 @@ pub struct GlimmerSeq {
     positions: u32,
     written_end: u32,
     layers: Vec<SavedLayer>,
-    /// The body's mark at the save ([`seq_mark`]), which a prefix too deep for the rings goes back to.
+    /// Where the last prompt ended, where the body's mark there was not taken at the save: the layers'
+    /// own rings are the mark's.
+    due: Option<u32>,
+    /// The mark the body held at the save ([`seq_mark`]), which a prefix too deep for the rings goes back
+    /// to.
     mark: Option<Arc<RingMark>>,
-    /// Whether the seat's draft can only go on from the mark: a prefix past it is cut back to it.
+    /// Whether the seat's draft can only go on from the last prompt's end: a prefix past it is cut back
+    /// to it.
     to_mark: bool,
     /// The host bytes the seat holds beside this state ([`GlimmerSeq::beside`]).
     beside: usize,
@@ -171,8 +285,24 @@ impl GlimmerSeq {
             .saturating_add(self.beside)
     }
 
-    /// This state beside `bytes` more of the seat's own, whose draft goes on from the mark alone where
-    /// `to_mark`.
+    /// The first layer whose saved rows are not `other`'s bit for bit, or `None` where the two are one
+    /// state: the positions and every layer's shape and rows. What either copy still fills is waited for.
+    pub fn first_apart(&self, other: &GlimmerSeq) -> Result<Option<usize>, GpuError> {
+        if (self.positions, self.written_end) != (other.positions, other.written_end)
+            || self.layers.len() != other.layers.len()
+        {
+            return Ok(Some(0));
+        }
+        for (i, (a, b)) in self.layers.iter().zip(&other.layers).enumerate() {
+            if !a.same(b)? {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
+    /// This state beside `bytes` more of the seat's own, whose draft goes on from the last prompt's end
+    /// alone where `to_mark`.
     #[must_use]
     pub fn beside(mut self, bytes: usize, to_mark: bool) -> GlimmerSeq {
         self.beside = bytes;
@@ -187,7 +317,8 @@ impl GlimmerSeq {
 
     /// Longest prefix of at most `n` positions a resume can stand at: `n` where the rings or the mark's
     /// keep it, the mark's own position where only that is left, or `0`. A mark whose rings were already
-    /// written past their slack when they were copied keeps not even its own position.
+    /// written past their slack when they were copied keeps not even its own position. Under a draft that
+    /// goes on from the last prompt's end alone, that end, where the prefix reaches it.
     #[must_use]
     pub fn keep_point(&self, n: u32) -> u32 {
         if self.positions == 0 || n == 0 {
@@ -197,14 +328,17 @@ impl GlimmerSeq {
         let ctx = self.who.ctx;
         let mark = self.mark.as_ref();
         let keeps = |n: u32| self.rings_keep(n) || mark.is_some_and(|m| m.keeps(n, ctx));
-        let at = mark.map(|m| m.at()).filter(|&at| at <= n && keeps(at));
-        if let Some(at) = at.filter(|_| self.to_mark) {
+        let stands = |at: &u32| *at <= n && keeps(*at);
+        let marked = mark.map(|m| m.at());
+        if self.to_mark
+            && let Some(at) = self.due.or(marked).filter(stands)
+        {
             return at;
         }
         if keeps(n) {
             return n;
         }
-        at.unwrap_or(0)
+        marked.filter(stands).unwrap_or(0)
     }
 }
 
@@ -222,15 +356,80 @@ impl SeqView for GlimmerSeq {
     }
 }
 
-/// Copy `m`'s live sequence to the host ([`GlimmerSeq`]). Refused by name on a poisoned model or
-/// when a call left the stores out of sync with `m.pos()`.
-pub fn seq_save(m: &mut GpuModel<GlimmerBody>) -> Result<GlimmerSeq, GpuError> {
+/// A sequence on the host and, where the save was given the draft's context, the draft's mark of it.
+pub type Saved = (GlimmerSeq, Option<DraftMark>);
+
+/// A [`Saved`] whose copy still runs on the save lane, or [`NoRoom`].
+pub type SavedAsync = Result<(Saved, LaneCopy), NoRoom>;
+
+/// Copy `m`'s live sequence to the host ([`GlimmerSeq`]), and `draft`, the context of a draft that stands
+/// with it, waited for here; `m` is as it was. Refused by name on a poisoned model or when a call left the
+/// stores out of sync with `m.pos()`.
+pub fn seq_save(
+    m: &mut GpuModel<GlimmerBody>,
+    draft: Option<DraftContext<'_>>,
+) -> Result<Saved, GpuError> {
+    let (gpu, body, pos) = standing(m)?;
+    let mut sheet = Sheet::default();
+    let laid = body.lay(&mut sheet, pos, draft)?;
+    let mut planes = sheet.take(gpu.stream(), Vec::new())?;
+    body.saved(laid, &mut planes, pos)
+}
+
+/// [`seq_save`] whose copy runs on `lane` into its pinned staging and whose call returns once it is
+/// enqueued: the state and its copy, the front of which the sequence's next call waits for (the module
+/// doc); the draft's stream is held back until then. [`NoRoom`], nothing begun, when the staging has no
+/// free extent for it. Refused by name as [`seq_save`] refuses.
+pub fn seq_save_async(
+    m: &mut GpuModel<GlimmerBody>,
+    lane: &SaveLane,
+    draft: Option<DraftContext<'_>>,
+) -> Result<SavedAsync, GpuError> {
+    let (gpu, body, pos) = standing(m)?;
+    let drafted = draft.as_ref().map(DraftContext::stream);
+    let mut sheet = Sheet::default();
+    let laid = body.lay(&mut sheet, pos, draft)?;
+    let after: Vec<&CudaStream> = [Some(gpu.stream()), drafted]
+        .into_iter()
+        .flatten()
+        .collect();
+    let (mut planes, copy) = match sheet.send(lane, &after, Some(body.goes_on_from(pos)))? {
+        Ok(sent) => sent,
+        Err(short) => return Ok(Err(short)),
+    };
+    if let (Some(stream), Some(front)) = (drafted, copy.front()) {
+        front.hold_back(stream)?;
+    }
+    Ok(Ok((body.saved(laid, &mut planes, pos)?, copy)))
+}
+
+/// The host bytes a save of `m` as it stands would hold, `draft` as [`seq_save`]'s, without reading the
+/// card.
+pub fn seq_save_bytes(
+    m: &mut GpuModel<GlimmerBody>,
+    draft: Option<DraftContext<'_>>,
+) -> Result<u64, GpuError> {
+    let (_, body, pos) = standing(m)?;
+    let mut sheet = Sheet::default();
+    body.lay(&mut sheet, pos, draft)?;
+    let mark = body.mark.as_ref().map_or(0, |m| m.bytes());
+    Ok(sheet.bytes() as u64 + mark as u64)
+}
+
+/// A save lane on `m`'s card sized to `limit` pinned bytes of states ([`SaveLane::new`]): load-time only.
+pub fn seq_lane(m: &mut GpuModel<GlimmerBody>, limit: u64) -> Result<SaveLane, GpuError> {
+    let (gpu, _, _) = m.body_parts(WHAT)?;
+    SaveLane::new(gpu.context(), limit)
+}
+
+/// `m`'s body and position for a save. Refused by name on a poisoned model.
+fn standing(m: &mut GpuModel<GlimmerBody>) -> Result<(&Gpu, &GlimmerBody, u32), GpuError> {
     if let Some(fault) = m.poisoned() {
         return Err(GpuError::Poisoned { what: WHAT, fault });
     }
     let pos = m.pos();
     let (gpu, _, body) = m.body_parts(WHAT)?;
-    body.save_seq(gpu, pos)
+    Ok((gpu, body, pos))
 }
 
 /// Note that a prompt ended where `m` stands, for a later cut back to here. The rings keep such a cut
@@ -245,9 +444,10 @@ pub fn seq_prompt_end(m: &mut GpuModel<GlimmerBody>) -> Result<(), GpuError> {
 
 /// Keep `m`'s window rings on the host as they stand, for a cut back to where the last prompt ended
 /// deeper than the rings' slack will be ([`GlimmerBody::cut_keeps`]), and the host layers' keys such a
-/// cut reads; nothing where the mark is taken already. One mark a sequence: the next replaces it.
-/// Refused by name on a poisoned model.
-pub fn seq_mark(m: &mut GpuModel<GlimmerBody>) -> Result<(), GpuError> {
+/// cut reads; nothing where the mark is taken already. One mark a sequence: the next replaces it. The
+/// rings are read on `lane` where it has room for them, the model's next call held back on the card until
+/// they are, else waited for here ([`Sheet::keep`]). Refused by name on a poisoned model.
+pub fn seq_mark(m: &mut GpuModel<GlimmerBody>, lane: Option<&SaveLane>) -> Result<(), GpuError> {
     if let Some(fault) = m.poisoned() {
         return Err(GpuError::Poisoned { what: WHAT, fault });
     }
@@ -258,21 +458,12 @@ pub fn seq_mark(m: &mut GpuModel<GlimmerBody>) -> Result<(), GpuError> {
     };
     // The last mark's pages where no saved state holds it: this one's rings are as large.
     let last = body.mark.take().and_then(Arc::into_inner);
-    let mut layers = last.map_or_else(Vec::new, |m| m.layers);
-    for (store, binding) in body.stores.iter().zip(&body.bindings).skip(layers.len()) {
-        let (rows, kv_heads) = (store.capacity(), binding.kv_heads());
-        let take = if rows < body.ctx { rows } else { 0 };
-        layers.push(SavedLayer {
-            kv_heads,
-            rows,
-            window: binding.window(),
-            take,
-            storage: alloc_storage(gpu.stream(), store, kv_heads, take)?,
-        });
-    }
-    let copied = read_layers(gpu.stream(), &body.stores, &mut layers);
-    let synced = sync_stream(gpu.stream());
-    copied.and(synced)?;
+    let pages = last.into_iter().flat_map(|m| m.layers);
+    let pages = pages.flat_map(|l| l.storage.into_pages()).collect();
+    let mut sheet = Sheet::default();
+    let laid = body.lay_layers(&mut sheet, Take::Rings)?;
+    let mut planes = sheet.keep(lane, gpu.stream(), pages)?;
+    let layers = saved_layers(laid, &mut planes)?;
     body.mark = Some(Arc::new(RingMark {
         at,
         end: body.at.max(pos),
@@ -333,6 +524,8 @@ pub fn seq_resume_prefix(
     };
     body.stand_at(at, end);
     body.mark = mark.filter(|m| m.at() <= at).cloned();
+    // The rings put back are the mark's still: it is taken where a reply outruns them.
+    body.due = s.due.filter(|&due| due <= at);
     Ok(at)
 }
 
@@ -515,7 +708,21 @@ impl GlimmerBody {
         Ok(())
     }
 
-    fn save_seq(&self, gpu: &Gpu, pos: u32) -> Result<GlimmerSeq, GpuError> {
+    /// Where a call that goes on with the conversation keeps the sequence of `pos` positions to, or past:
+    /// [`MARK_ROOM`] below where the last prompt ended, which a chat's next prompt goes back to.
+    fn goes_on_from(&self, pos: u32) -> u32 {
+        let end = self.due.or(self.mark_at());
+        end.map_or(pos, |end| end.saturating_sub(MARK_ROOM as u32).min(pos))
+    }
+
+    /// The copies of a save at `pos` in `sheet`, the draft's context first and the front's rows before the
+    /// rest (the module doc). Refused by name where the stores do not stand at `pos`.
+    fn lay<'a>(
+        &'a self,
+        sheet: &mut Sheet<'a>,
+        pos: u32,
+        draft: Option<DraftContext<'a>>,
+    ) -> Result<Laid, GpuError> {
         if self.held != pos {
             return Err(shape(format!(
                 "a save at position {pos}; the stores stand at {} (reset after a call that failed \
@@ -537,6 +744,23 @@ impl GlimmerBody {
                 self.ctx
             )));
         }
+        let draft = draft.map(|d| d.lay(sheet)).transpose()?;
+        let layers = self.lay_layers(
+            sheet,
+            Take::Sequence {
+                positions,
+                goes_on_from: self.goes_on_from(pos) as usize,
+            },
+        )?;
+        Ok(Laid { layers, draft })
+    }
+
+    /// The layers' rows `take` names in `sheet`, every ring in the front of the copy.
+    fn lay_layers<'a>(
+        &'a self,
+        sheet: &mut Sheet<'a>,
+        take: Take,
+    ) -> Result<Vec<LaidLayer>, GpuError> {
         if self.stores.len() != self.bindings.len() {
             return Err(shape(format!(
                 "{} stores and {} layers",
@@ -546,47 +770,55 @@ impl GlimmerBody {
         }
         let mut layers = Vec::with_capacity(self.stores.len());
         for (i, (store, binding)) in self.stores.iter().zip(&self.bindings).enumerate() {
-            let rows = store.capacity();
+            let (rows, kv_heads) = (store.capacity(), binding.kv_heads());
             let ring = rows < self.ctx;
-            if !ring && positions > rows {
+            let (take, below) = match take {
+                Take::Rings if ring => (rows, 0),
+                Take::Rings | Take::Sequence { positions: 0, .. } => (0, 0),
+                Take::Sequence { .. } if ring => (rows, 0),
+                Take::Sequence {
+                    positions,
+                    goes_on_from,
+                } => (positions, goes_on_from.min(positions)),
+            };
+            if take > rows {
                 return Err(shape(format!(
-                    "layer {i}: a position {pos} past a plane of {rows} rows"
+                    "layer {i}: a position {take} past a plane of {rows} rows"
                 )));
             }
-            let take = if pos == 0 {
-                0
-            } else if ring {
-                rows
-            } else {
-                positions
-            };
-            let kv_heads = binding.kv_heads();
             held_store(i, store, kv_heads)?;
-            let storage = alloc_storage(gpu.stream(), store, kv_heads, take)?;
-            layers.push(SavedLayer {
+            let copy = LayerCopy {
+                heads: kv_heads,
+                rows,
+                take,
+                below,
+            };
+            layers.push(LayerRows {
                 kv_heads,
                 rows,
                 window: binding.window(),
                 take,
-                storage,
+                storage: copy.lay(sheet, store).map_err(|e| layer_err(i, e))?,
             });
         }
-        if pos > 0 {
-            let stream = gpu.stream();
-            let copied = read_layers(stream, &self.stores, &mut layers);
-            let synced = sync_stream(stream);
-            copied.and(synced)?;
-        }
-        Ok(GlimmerSeq {
+        Ok(layers)
+    }
+
+    /// The state of `pos` positions whose copies `laid` holds and `planes` receives.
+    fn saved(&self, laid: Laid, planes: &mut Planes, pos: u32) -> Result<Saved, GpuError> {
+        let draft = laid.draft.map(|d| d.mark(planes)).transpose()?;
+        let seq = GlimmerSeq {
             who: self.who.clone(),
             full_kv: self.full_kv(),
             positions: pos,
-            written_end: end,
-            layers,
+            written_end: self.at.max(pos),
+            layers: saved_layers(laid.layers, planes)?,
+            due: self.due,
             mark: self.mark.clone(),
             to_mark: false,
             beside: 0,
-        })
+        };
+        Ok((seq, draft))
     }
 
     /// Put the rings back as `mark` holds them, the written end with them.
@@ -657,44 +889,101 @@ fn held_store(layer: usize, store: &Cache, kv_heads: usize) -> Result<(), GpuErr
     }
 }
 
-/// Host memory for `take` rows of `store`, every page written ([`host_filled_beside`]): a card that walks the host's page
-/// tables faults on each page a copy is the first to write.
-fn alloc_storage(
-    stream: &CudaStream,
-    store: &Cache,
-    kv_heads: usize,
+/// The rows [`GlimmerBody::lay_layers`] takes.
+#[derive(Clone, Copy)]
+enum Take {
+    /// The window layers' rings alone.
+    Rings,
+    /// The sequence's: the rings, and a full layer's first `positions` rows, those from `goes_on_from` on
+    /// in the front of the copy.
+    Sequence {
+        positions: usize,
+        goes_on_from: usize,
+    },
+}
+
+/// A save's copies in a sheet ([`GlimmerBody::lay`]).
+struct Laid {
+    layers: Vec<LaidLayer>,
+    draft: Option<DraftPlaces>,
+}
+
+/// The layers the sheet's `planes` hold.
+fn saved_layers(laid: Vec<LaidLayer>, planes: &mut Planes) -> Result<Vec<SavedLayer>, GpuError> {
+    laid.into_iter().map(|l| l.saved(planes)).collect()
+}
+
+/// The copies of one layer's save: the first `take` of the `rows` rows of each of `heads` planes, those
+/// from `below` on in the front.
+#[derive(Clone, Copy)]
+struct LayerCopy {
+    heads: usize,
+    rows: usize,
     take: usize,
-) -> Result<SavedStorage, GpuError> {
-    let rows = kv_heads
-        .checked_mul(take)
-        .ok_or_else(|| shape("a layer's saved rows overflow usize"))?;
-    match store.storage() {
-        CacheStorage::F16 { .. } => {
-            let n = rows
-                .checked_mul(HEAD)
-                .ok_or_else(|| shape("a layer's K or V rows overflow usize"))?;
-            Ok(SavedStorage::F16 {
-                k: host_filled_beside(stream, n)?,
-                v: host_filled_beside(stream, n)?,
-            })
-        }
-        CacheStorage::Quant { fmt, .. } => {
-            let (k_cw, v_cw, k_su, v_su) = quant_strides(*fmt)?;
-            let k_len = rows
-                .checked_mul(k_cw)
-                .ok_or_else(|| shape("quantized k_codes host alloc overflow"))?;
-            let v_len = rows
-                .checked_mul(v_cw)
-                .ok_or_else(|| shape("quantized v_codes host alloc overflow"))?;
-            let s_len = rows
-                .checked_mul(k_su + v_su)
-                .ok_or_else(|| shape("quantized scales host alloc overflow"))?;
-            Ok(SavedStorage::Quant {
-                fmt: *fmt,
-                k_codes: host_filled_beside(stream, k_len)?,
-                v_codes: host_filled_beside(stream, v_len)?,
-                scales: host_filled_beside(stream, s_len)?,
-            })
+    below: usize,
+}
+
+impl LayerCopy {
+    fn lay<'a>(&self, sheet: &mut Sheet<'a>, store: &'a Cache) -> Result<LaidStorage, GpuError> {
+        let len = |row: usize| {
+            (self.heads.checked_mul(self.take))
+                .and_then(|n| n.checked_mul(row))
+                .ok_or_else(|| shape("a layer's saved rows overflow usize"))
+        };
+        Ok(match store.storage() {
+            CacheStorage::F16 { k: dk, v: dv } => {
+                let (k, v) = (sheet.plane(len(HEAD)?)?, sheet.plane(len(HEAD)?)?);
+                self.rows(sheet, k, dk, HEAD, 0);
+                self.rows(sheet, v, dv, HEAD, 0);
+                Storage::F16 { k, v }
+            }
+            CacheStorage::Quant {
+                fmt,
+                k_codes: dkc,
+                v_codes: dvc,
+                scales: ds,
+            } => {
+                let (k_cw, v_cw, k_su, v_su) = quant_strides(*fmt)?;
+                let k_codes = sheet.plane(len(k_cw)?)?;
+                let v_codes = sheet.plane(len(v_cw)?)?;
+                let scales = sheet.plane(len(k_su + v_su)?)?;
+                self.rows(sheet, k_codes, dkc, k_cw, 0);
+                self.rows(sheet, v_codes, dvc, v_cw, 0);
+                self.rows(sheet, scales, ds, k_su, 0);
+                self.rows(sheet, scales, ds, v_su, k_su);
+                Storage::Quant {
+                    fmt: *fmt,
+                    k_codes,
+                    v_codes,
+                    scales,
+                }
+            }
+        })
+    }
+
+    /// The layer's rows of `row` values in `from`, which lie after `past` values a row of every plane,
+    /// into `to`, where they lie so too.
+    fn rows<'a, T: PlaneValue>(
+        &self,
+        sheet: &mut Sheet<'a>,
+        to: Place<T>,
+        from: &'a DeviceBuffer<T>,
+        row: usize,
+        past: usize,
+    ) {
+        for (part, first, rows) in [
+            (Part::Rest, 0, self.below),
+            (Part::Front, self.below, self.take - self.below),
+        ] {
+            let runs = Runs {
+                rows: self.heads,
+                width: rows * row,
+                card_off: self.heads * self.rows * past + first * row,
+                card_pitch: self.rows * row,
+                host_off: self.heads * self.take * past + first * row,
+                host_pitch: self.take * row,
+            };
+            sheet.read(part, to, from, runs);
         }
     }
 }
@@ -704,118 +993,6 @@ fn sync_stream(stream: &CudaStream) -> Result<(), GpuError> {
         op: Some("cuStreamSynchronize"),
         source,
     })
-}
-
-fn read_layers(
-    stream: &CudaStream,
-    stores: &[Cache],
-    layers: &mut [SavedLayer],
-) -> Result<(), GpuError> {
-    for (i, (store, layer)) in stores.iter().zip(layers.iter_mut()).enumerate() {
-        let store_rows = store.capacity();
-        let host_rows = layer.take;
-        let copy_rows = layer.take;
-        let heads = layer.kv_heads;
-        match (store.storage(), &mut layer.storage) {
-            (CacheStorage::F16 { k: dk, v: dv }, SavedStorage::F16 { k: hk, v: hv }) => {
-                let g = StrideCopy {
-                    heads,
-                    store_rows,
-                    host_rows,
-                    copy_rows,
-                    row_elems: HEAD,
-                    dev_elem_off: 0,
-                    host_elem_off: 0,
-                };
-                copy_to_host(stream, dk, hk, g).map_err(|e| layer_err(i, e))?;
-                copy_to_host(stream, dv, hv, g).map_err(|e| layer_err(i, e))?;
-            }
-            (
-                CacheStorage::Quant {
-                    fmt: dfmt,
-                    k_codes: dkc,
-                    v_codes: dvc,
-                    scales: ds,
-                },
-                SavedStorage::Quant {
-                    fmt: hfmt,
-                    k_codes: hkc,
-                    v_codes: hvc,
-                    scales: hs,
-                },
-            ) if dfmt == hfmt => {
-                let (k_cw, v_cw, k_su, v_su) = quant_strides(*dfmt)?;
-                copy_to_host(
-                    stream,
-                    dkc,
-                    hkc,
-                    StrideCopy {
-                        heads,
-                        store_rows,
-                        host_rows,
-                        copy_rows,
-                        row_elems: k_cw,
-                        dev_elem_off: 0,
-                        host_elem_off: 0,
-                    },
-                )
-                .map_err(|e| layer_err(i, e))?;
-                copy_to_host(
-                    stream,
-                    dvc,
-                    hvc,
-                    StrideCopy {
-                        heads,
-                        store_rows,
-                        host_rows,
-                        copy_rows,
-                        row_elems: v_cw,
-                        dev_elem_off: 0,
-                        host_elem_off: 0,
-                    },
-                )
-                .map_err(|e| layer_err(i, e))?;
-                if k_su > 0 {
-                    copy_to_host(
-                        stream,
-                        ds,
-                        hs,
-                        StrideCopy {
-                            heads,
-                            store_rows,
-                            host_rows,
-                            copy_rows,
-                            row_elems: k_su,
-                            dev_elem_off: 0,
-                            host_elem_off: 0,
-                        },
-                    )
-                    .map_err(|e| layer_err(i, e))?;
-                }
-                if v_su > 0 {
-                    copy_to_host(
-                        stream,
-                        ds,
-                        hs,
-                        StrideCopy {
-                            heads,
-                            store_rows,
-                            host_rows,
-                            copy_rows,
-                            row_elems: v_su,
-                            dev_elem_off: heads * store_rows * k_su,
-                            host_elem_off: heads * host_rows * k_su,
-                        },
-                    )
-                    .map_err(|e| layer_err(i, e))?;
-                }
-            }
-            _ => {
-                return Err(shape(format!("layer {i}: storage format mismatch on save")));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn write_layers(
@@ -842,8 +1019,8 @@ fn write_layers(
                     dev_elem_off: 0,
                     host_elem_off: 0,
                 };
-                copy_to_device(stream, dk, hk, g).map_err(|e| layer_err(i, e))?;
-                copy_to_device(stream, dv, hv, g).map_err(|e| layer_err(i, e))?;
+                copy_to_device(stream, dk, hk.values()?, g).map_err(|e| layer_err(i, e))?;
+                copy_to_device(stream, dv, hv.values()?, g).map_err(|e| layer_err(i, e))?;
             }
             (
                 CacheStorage::Quant {
@@ -863,7 +1040,7 @@ fn write_layers(
                 copy_to_device(
                     stream,
                     dkc,
-                    hkc,
+                    hkc.values()?,
                     StrideCopy {
                         heads,
                         store_rows,
@@ -878,7 +1055,7 @@ fn write_layers(
                 copy_to_device(
                     stream,
                     dvc,
-                    hvc,
+                    hvc.values()?,
                     StrideCopy {
                         heads,
                         store_rows,
@@ -894,7 +1071,7 @@ fn write_layers(
                     copy_to_device(
                         stream,
                         ds,
-                        hs,
+                        hs.values()?,
                         StrideCopy {
                             heads,
                             store_rows,
@@ -911,7 +1088,7 @@ fn write_layers(
                     copy_to_device(
                         stream,
                         ds,
-                        hs,
+                        hs.values()?,
                         StrideCopy {
                             heads,
                             store_rows,
@@ -975,55 +1152,6 @@ fn stride_spans_fit(dev_len: usize, host_len: usize, g: StrideCopy) -> Result<()
     Ok(())
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the destinations are `alloc_storage`'s, every page written"
-)]
-fn copy_to_host<T>(
-    stream: &CudaStream,
-    dev: &DeviceBuffer<T>,
-    host: &mut [T],
-    g: StrideCopy,
-) -> Result<(), GpuError> {
-    stride_spans_fit(dev.len(), host.len(), g)?;
-    if g.copy_rows == 0 || g.row_elems == 0 {
-        return Ok(());
-    }
-    let elem_bytes = size_of::<T>();
-    let n_bytes = g
-        .copy_rows
-        .checked_mul(g.row_elems)
-        .and_then(|n| n.checked_mul(elem_bytes))
-        .ok_or_else(|| shape("copy byte count overflows usize"))?;
-    for h in 0..g.heads {
-        let dev_elems = g.dev_elem_off + h * g.store_rows * g.row_elems;
-        let dev_at = u64::try_from(dev_elems)
-            .ok()
-            .and_then(|n| n.checked_mul(elem_bytes as u64))
-            .ok_or_else(|| shape("device byte offset overflows u64"))?;
-        let host_at = g.host_elem_off + h * g.host_rows * g.row_elems;
-        let dst = host
-            .get_mut(host_at..)
-            .ok_or_else(|| shape("a copy leaves the host rows"))?
-            .as_mut_ptr();
-        // SAFETY: `stride_spans_fit` bounds both spans inside their allocations; the caller
-        // synchronizes `stream` before `host` is read or dropped.
-        unsafe {
-            memcpy_dtoh_async(
-                dst,
-                dev.cu_deviceptr() + dev_at,
-                n_bytes,
-                stream.cu_stream(),
-            )
-            .map_err(|source| GpuError::Driver {
-                op: Some("cuMemcpyDtoHAsync_v2"),
-                source,
-            })?;
-        }
-    }
-    Ok(())
-}
-
 fn copy_to_device<T>(
     stream: &CudaStream,
     dev: &DeviceBuffer<T>,
@@ -1082,8 +1210,8 @@ mod tests {
             window,
             take: 0,
             storage: SavedStorage::F16 {
-                k: Vec::new(),
-                v: Vec::new(),
+                k: HostPlane::owned(Vec::new()),
+                v: HostPlane::owned(Vec::new()),
             },
         }
     }
@@ -1103,6 +1231,7 @@ mod tests {
             positions,
             written_end: positions,
             layers: layers(),
+            due: None,
             mark: mark.map(|(at, end)| {
                 Arc::new(RingMark {
                     at,
@@ -1113,6 +1242,39 @@ mod tests {
             to_mark: false,
             beside: 0,
         }
+    }
+
+    /// A state saved while its prompt's mark was still due ([`seq_prompt_end`]) holds no mark: its own
+    /// rings are those the mark would hold, copied once. Every cut stands where the state with the mark
+    /// taken then does, to the prompt's end alone under a draft that goes on from there.
+    #[test]
+    fn a_state_with_its_mark_due_keeps_what_the_mark_would() {
+        for past in [0, 1, 200, 384] {
+            let positions = 3000 + past;
+            for to_mark in [false, true] {
+                let marked = state(positions, Some((3000, positions))).beside(0, to_mark);
+                let mut due = state(positions, None).beside(0, to_mark);
+                due.due = Some(3000);
+                for n in 0..=positions + 1 {
+                    assert_eq!(
+                        due.keep_point(n),
+                        marked.keep_point(n),
+                        "{positions} positions, a cut to {n}, to_mark {to_mark}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The last prompt's end, due, is where a draft that goes on from there stands, not the mark of the
+    /// prompt before it, which keeps the cuts too deep for the rings.
+    #[test]
+    fn a_due_mark_stands_before_an_older_one() {
+        let mut seq = state(6000, Some((3000, 3000))).beside(0, true);
+        seq.due = Some(5900);
+        assert_eq!(seq.keep_point(6000), 5900);
+        assert_eq!(seq.keep_point(5899), 5899);
+        assert_eq!(seq.keep_point(4000), 3000);
     }
 
     #[test]

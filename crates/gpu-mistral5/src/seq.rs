@@ -16,6 +16,11 @@
 //!   when a state is taken, so a put-back zeroes it; the draft only proposes, so the row costs
 //!   acceptance, never an id.
 //!
+//! A save off the request path ([`seq_save_async`]) reads first what the sequence writes again as it
+//! goes on: the recurrent stores, the points' host slots, and the rows from one position below the last
+//! point on, the draft's row there being the one that waits for its token. A call that keeps the
+//! sequence to the last point, where a chat's next prompt goes back to, waits for that part alone.
+//!
 //! What a state does not carry: the wide residual's three streams (a step's input, written by
 //! the step), the GDP blocks' lane word (always 0, one lane), the row states of the last verify
 //! (that verify's alone) and the host tier's expert placement (the model's, which a resume runs
@@ -31,7 +36,10 @@ use std::sync::Arc;
 use bloomery_gpu::checkpoint::Checkpoints;
 use bloomery_gpu::checkpoint::bytes::{Fail, Put, Take};
 use bloomery_gpu::checkpoint::restore::restore_streamed;
-use bloomery_gpu::checkpoint::saved::{Identity, Lent, Live, SeqState, SeqView, Spans};
+use bloomery_gpu::checkpoint::saved::{
+    Front, Identity, Lent, Live, Pending, SaveLane, SeqState, SeqView, Spans, Streams,
+};
+use bloomery_gpu::checkpoint::staging::NoRoom;
 use bloomery_gpu::flash_gqa::HEAD_256;
 use bloomery_gpu::indexer_fp8::KEY_WORDS_M5;
 use bloomery_gpu::{Gpu, GpuError, GpuModel};
@@ -299,6 +307,44 @@ pub fn seq_save(m: &mut GpuModel<Body>) -> Result<Seq5, GpuError> {
     Ok(Seq5 {
         state: Arc::new(state),
     })
+}
+
+/// A state [`seq_save_async`] saved with the copy still in flight, or [`NoRoom`].
+pub type SavedAsync = Result<(Seq5, Pending<()>), NoRoom>;
+
+/// [`seq_save`] whose copy runs on `lane`'s stream into its pinned staging and whose call returns
+/// once it is enqueued ([`SeqState::save_async`]): the state and its copy in flight, whose front
+/// (the module doc) a call that keeps the sequence to its last point waits for, and any other for
+/// all of it; or [`NoRoom`], nothing begun, when the staging holds no free extent for it. Refused
+/// by name as [`seq_save`] refuses.
+pub fn seq_save_async(m: &mut GpuModel<Body>, lane: &SaveLane) -> Result<SavedAsync, GpuError> {
+    healthy(m)?;
+    let pos = m.pos();
+    let (gpu, _, body) = m.body_parts(WHAT)?;
+    let engine = gpu.stream();
+    let pending = body.take_state(pos, |who, lent, points, ckpt| {
+        let keeps = points.last().map_or(pos, |&(at, ())| at);
+        let streams = Streams {
+            lane,
+            engine,
+            front: Some(Front {
+                keeps,
+                rows: keeps.saturating_sub(1),
+            }),
+        };
+        SeqState::save_async(streams, who.clone(), pos, lent, (), points, ckpt)
+    })?;
+    Ok(pending.map(|pending| {
+        let state = pending.shared();
+        (Seq5 { state }, pending)
+    }))
+}
+
+/// A save lane on `m`'s card sized to `limit` pinned bytes of states ([`SaveLane::new`]):
+/// load-time only.
+pub fn seq_lane(m: &mut GpuModel<Body>, limit: u64) -> Result<SaveLane, GpuError> {
+    let (gpu, _, _) = m.body_parts(WHAT)?;
+    SaveLane::new(gpu.context(), limit)
 }
 
 /// The sequence state of `m` written to `w` in the byte form [`Seq5::put`] writes, straight from
