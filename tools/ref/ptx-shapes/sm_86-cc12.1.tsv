@@ -518,6 +518,16 @@ generate_ds41   iq3_xxs_gemv_cols                        0           0
 generate_ds41   iq4_xs_gemv_cols                         0           0
 generate_ds41   q2_0_gemv_cols                           0           0
 generate_ds41   q2_k_gemv_cols                           0           0
+# PIN(2026-12-31): the nine raw *_down_join (crates/gpu/src/raw_down_join.rs), a raw 512-value down with the slots' sum and the shared add: 0/0 [derived: q5k_down_join's block, a lane's two sub-blocks as the type's *_gemv_sel decodes one, held in named values and never in an indexed array; the block's 32 sums are shared memory, IQ2_XXS's table beside them]; not measured on any arch until a scan runs.
+generate_ds41   iq1_m_down_join                          0           0
+generate_ds41   iq1_s_down_join                          0           0
+generate_ds41   iq2_s_down_join                          0           0
+generate_ds41   iq2_xs_down_join                         0           0
+generate_ds41   iq2_xxs_down_join                        0           0
+generate_ds41   iq3_s_down_join                          0           0
+generate_ds41   iq3_xxs_down_join                        0           0
+generate_ds41   iq4_xs_down_join                         0           0
+generate_ds41   q2_k_down_join                           0           0
 # PIN(2026-12-24): q3k_down_sel (crates/gpu/src/q3k_sel.rs), the Q3_K down a slot against its own column: spill 0 and no depot measured by the ptxas 13.3.73 scan at sm_86 (`ptx-scan --no-jit generate_ds41`); jit_local 0 [derived: no local array in the PTX].
 generate_ds41   q3k_down_sel                             0           0
 generate_ds41   q3k_gemv                                 0           0

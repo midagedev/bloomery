@@ -65,8 +65,9 @@ pub fn shape_of(spec: &ModelSpec, file: &Split) -> Result<Shape, GateError> {
 /// Q8_0 over four streams of 2,048 values and a rank of 256; a walk's entries are even, so an odd
 /// count takes the head's mix in or, where that one has no entry, one out; a selecting layer's q, k
 /// and v (Q8_0) and its indexer's key and query (BF16) are one launch where all read rows of one
-/// width, a multiple of 256; the routed down of Q5_K or Q6_K rows of 512 values runs the slots'
-/// sum and the shared add, and the Q4_K or Q5_K gate·up before it an F32 router's selection.
+/// width, a multiple of 256; the routed down of Q5_K, Q6_K, Q2_K or i-quant super-block rows of 512
+/// values runs the slots' sum and the shared add, and the Q4_K or Q5_K gate·up before it an F32
+/// router's selection.
 #[must_use]
 fn folded_launches(shape: &Shape, file: &Split) -> Folds {
     use model::arch::qwen35moe::names as n;
@@ -103,7 +104,20 @@ fn folded_launches(shape: &Shape, file: &Split) -> Folds {
             t.dims.first() == Some(&512)
                 && matches!(
                     kernels::down(t.ty),
-                    Some((DownEntry::Q5k | DownEntry::Q6k, DownAct::Q8Act))
+                    Some((
+                        DownEntry::Q5k
+                            | DownEntry::Q6k
+                            | DownEntry::Q2k
+                            | DownEntry::Iq1s
+                            | DownEntry::Iq1m
+                            | DownEntry::Iq2xxs
+                            | DownEntry::Iq2xs
+                            | DownEntry::Iq2s
+                            | DownEntry::Iq3xxs
+                            | DownEntry::Iq3s
+                            | DownEntry::Iq4xs,
+                        DownAct::Q8Act
+                    ))
                 )
         });
         if joins {

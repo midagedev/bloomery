@@ -111,6 +111,7 @@ use crate::q5_1_sel::{Q51SelDown, Q51SelKernels};
 use crate::q6k_sel::Q6kSelKernels;
 use crate::q8_0_sel32::{Q80SelDown, Q80SelKernels};
 use crate::quant_sel::QuantSelKernels;
+use crate::raw_down_join::raw_type;
 use crate::relu2_clamp::{CLAMP_SCALE, Relu2ClampKernels};
 use crate::route_softmax::RouterOut;
 use crate::weights::{DevWeight, Weights};
@@ -1504,8 +1505,9 @@ impl CardLeg {
 
     /// The format of the joined down ([`CardLeg::enqueue_down_join`]) of a leg
     /// over `bufs` and a down stack of `ty`, `None` where it has none: eight
-    /// slots a token, rows of 512 values, Q5_K or Q6_K, no loaded down-input
-    /// policy ([`LegBufs::set_expert_input`]).
+    /// slots a token, rows of 512 values, a type an entry reads (Q5_K, Q6_K and
+    /// the raw types of `raw_down_join.rs`), no loaded down-input policy
+    /// ([`LegBufs::set_expert_input`]).
     #[must_use]
     pub fn joined(bufs: &LegBufs, ty: GgmlType) -> Option<DownJoinTy> {
         let s = bufs.shape;
@@ -1519,6 +1521,7 @@ impl CardLeg {
         match kernels::down(ty) {
             Some((DownEntry::Q5k, DownAct::Q8Act)) => Some(DownJoinTy::Q5k),
             Some((DownEntry::Q6k, DownAct::Q8Act)) => Some(DownJoinTy::Q6k),
+            Some((_, DownAct::Q8Act)) => raw_type(ty).map(|_| DownJoinTy::Raw(ty)),
             _ => None,
         }
     }
@@ -2881,6 +2884,7 @@ pub(crate) mod tests {
     use crate::hybrid::HOST;
     use crate::q4k_sel::QuantSel;
     use crate::q5::pack_q5_0;
+    use crate::raw_down_join;
     use gguf::Split;
     use gguf::write::{Layout, TensorDecl, Writer};
     use model::placement::CardFormat;
@@ -3224,13 +3228,18 @@ pub(crate) mod tests {
     }
 
     /// The joined down is the `_sel` down and the card sum's join bit for bit,
-    /// for Q5_K and Q6_K stacks of 512-value rows, over places of the card and
-    /// of the host. A row with a value that is not finite faults and stores
-    /// NaN, as the launches it replaces, and a place past the experts that is
+    /// for a stack of 512-value rows of every type it reads (Q5_K, Q6_K and the
+    /// raw types), over places of the card and of the host; and each value is
+    /// the f64 sum over the token's card slots of weight times the row's own
+    /// dequantization (`dequant_row`) dotted with the slot's row, plus the gated
+    /// shared row, within the activation's 8-bit rounding. A row with a value
+    /// that is not finite faults and stores NaN, as the launches it replaces,
+    /// and a place past the experts that is
     /// not the host's raises [`FaultSite::ExpertId`]. Refused by name: rows of
     /// another width. A leg with a down-input policy has no joined form.
     /// Mutants: the slots summed from the last to the first; the weight row of
-    /// the second pair read at `row_w + t`.
+    /// the second pair read at `row_w + t`; a raw row's super-block taken from
+    /// `lane >> 3`; its slot's column read at `q_col` 0.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_the_joined_down_is_the_launches_it_replaces() {
@@ -3240,6 +3249,17 @@ pub(crate) mod tests {
         let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
         let stream = gpu.stream();
         let join = DownJoinKernels::load(gpu.context()).expect("the joined down");
+        let types: Vec<(GgmlType, DownJoinTy)> = [
+            (GgmlType::Q5_K, DownJoinTy::Q5k),
+            (GgmlType::Q6_K, DownJoinTy::Q6k),
+        ]
+        .into_iter()
+        .chain(
+            raw_down_join::TYPES
+                .iter()
+                .map(|&(ty, ..)| (ty, DownJoinTy::Raw(ty))),
+        )
+        .collect();
         let slots_k = CardSlotKernels::load(gpu.context()).expect("the sums");
         let kq = QuantSelKernels::load(gpu.context(), gpu.fault_word()).expect("the kquant module");
         let q6 = Q6kSelKernels::load(gpu.context(), gpu.fault_word()).expect("the q6k module");
@@ -3248,10 +3268,10 @@ pub(crate) mod tests {
         let sel = DeviceBuffer::from_host(stream, &SEL).expect("the places");
         let mut host: Vec<f32> = (0..CAP * SPC).flat_map(|s| row_of(s, K)).collect();
         let pitch = SPC + 1;
-        let weights: Vec<f32> = (0..CAP * pitch).map(|i| 0.03 + 0.017 * i as f32).collect();
-        let weights = DeviceBuffer::from_host(stream, &weights).expect("the weights");
-        let sh: Vec<f32> = (0..CAP).flat_map(|t| row_of(t + 40, N)).collect();
-        let sh = DeviceBuffer::from_host(stream, &sh).expect("the shared rows");
+        let host_w: Vec<f32> = (0..CAP * pitch).map(|i| 0.03 + 0.017 * i as f32).collect();
+        let weights = DeviceBuffer::from_host(stream, &host_w).expect("the weights");
+        let host_sh: Vec<f32> = (0..CAP).flat_map(|t| row_of(t + 40, N)).collect();
+        let sh = DeviceBuffer::from_host(stream, &host_sh).expect("the shared rows");
         for bad in [false, true] {
             if bad {
                 // A value of token 0's first card slot.
@@ -3272,12 +3292,11 @@ pub(crate) mod tests {
             gpu.q4k_sel()
                 .enqueue_quantize_sel(stream, &q, sink, &mut act)
                 .expect("the quantizer");
-            for (ty, as_join) in [
-                (GgmlType::Q5_K, DownJoinTy::Q5k),
-                (GgmlType::Q6_K, DownJoinTy::Q6k),
-            ] {
+            for &(ty, as_join) in &types {
                 let w = weights_for(&gpu, shape, &[ty], |role, _| role == "down");
                 let stack = words(&w, &stack_name("down", ty));
+                let bytes = stack_bytes(ty, N_CARD * N, K, stack_seed(0, "down"));
+                let row_bytes = bytes.len() / (N_CARD * N);
                 for m in [CAP, 1] {
                     let slots = m * SPC;
                     let mut rows =
@@ -3291,9 +3310,10 @@ pub(crate) mod tests {
                     };
                     match ty {
                         GgmlType::Q5_K => kq.enqueue_gemv_q5k_sel(stream, &d, sink, &mut rows),
-                        _ => {
+                        GgmlType::Q6_K => {
                             q6.enqueue_gemv_q6k_sel(stream, stack, &act, &sel, slots, N, &mut rows)
                         }
+                        _ => kq.enqueue_gemv_sel(stream, ty, &d, sink, &mut rows),
                     }
                     .expect("the sel down");
                     let mut want =
@@ -3349,6 +3369,34 @@ pub(crate) mod tests {
                     if bad {
                         continue;
                     }
+                    // The oracle. A slot's row lies in [-1, 1], so its 8-bit reading is off by at
+                    // most half a step, 0.5 / 127, a value; the f32 terms' rounding is far below.
+                    let mut wv = vec![0.0f32; K];
+                    for i in (0..m * N).step_by(13) {
+                        let (t, r) = (i / N, i % N);
+                        let mut sum = f64::from(host_sh[i]) * f64::from(host_w[t * pitch + SPC]);
+                        let mut mass = 0.0f64;
+                        for (slot, &place) in SEL.iter().enumerate().skip(t * SPC).take(SPC) {
+                            let place = place as usize;
+                            if place >= N_CARD {
+                                continue;
+                            }
+                            let at = (place * N + r) * row_bytes;
+                            gguf::quant::dequant_row(ty, &bytes[at..at + row_bytes], &mut wv)
+                                .expect("a row");
+                            let share = f64::from(host_w[t * pitch + slot % SPC]);
+                            for (&a, &x) in wv.iter().zip(&host[slot * K..(slot + 1) * K]) {
+                                sum += share * f64::from(a) * f64::from(x);
+                                mass += share * f64::from(a).abs();
+                            }
+                        }
+                        let bound = mass * (0.5 / 127.0) * 1.01 + 1e-6;
+                        assert!(
+                            (f64::from(got[i]) - sum).abs() <= bound,
+                            "{case}: value {r} of token {t}: {} against {sum}, bound {bound}",
+                            got[i]
+                        );
+                    }
                     // One place past the experts, then rows of four super-blocks.
                     let mut places = SEL.to_vec();
                     places[SPC - 1] = u32::try_from(N_CARD).expect("a count");
@@ -3370,10 +3418,10 @@ pub(crate) mod tests {
             }
         }
         let mut bufs = LegBufs::new(stream, shape).expect("the buffers");
-        assert_eq!(
-            CardLeg::joined(&bufs, GgmlType::Q5_K),
-            Some(DownJoinTy::Q5k)
-        );
+        for &(ty, as_join) in &types {
+            assert_eq!(CardLeg::joined(&bufs, ty), Some(as_join), "{ty}");
+        }
+        assert_eq!(CardLeg::joined(&bufs, GgmlType::Q4_K), None);
         bufs.set_expert_input(&gpu, ExpertInput::AmaxF16)
             .expect("the policy");
         assert_eq!(CardLeg::joined(&bufs, GgmlType::Q5_K), None);

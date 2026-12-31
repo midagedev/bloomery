@@ -139,6 +139,7 @@ pub mod qk_rms;
 pub mod qsa;
 pub mod quant_sel;
 pub mod raw_cols;
+pub(crate) mod raw_down_join;
 pub(crate) mod recur;
 pub mod rel_bias;
 pub mod rel_bias_prefill;
