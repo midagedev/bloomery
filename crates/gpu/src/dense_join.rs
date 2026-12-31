@@ -27,6 +27,7 @@
 //! product, so it waits for DRAM once, and it asks while the launch before
 //! still writes the columns (`crate::overlap`).
 
+use crate::cores::still_written;
 use crate::flash::half_bits_to_f32;
 use crate::q8f32::{
     Q8_0Bytes, bf16_hi, bf16_lo, bf16_vec_lane_partial_1col, gemv_lane_sums, word_dot,
@@ -220,7 +221,8 @@ struct WidePart {
 
 /// The calling warp's row of the launch over the weights `parts` in order, a
 /// warp a row: its `m` columns of `x`, each the vector walk's sum (module doc).
-/// The warps past the last weight's rows leave.
+/// The warps past the last weight's rows leave. The launch before it may still
+/// write `x`, which the entry handed to [`still_written`].
 ///
 /// # Safety
 /// Each part's `w` holds `rows · k / 2` words, 16-byte aligned, and its `y`
@@ -454,6 +456,7 @@ mod dense_join_kernels {
                 y: y1.as_mut_ptr(),
             },
         ];
+        still_written(x);
         // SAFETY: the contract's lengths; the launcher checked the alignments and that k is a positive multiple of 256.
         unsafe { wide_rows(parts, x.as_ptr(), (k as usize, m as usize)) };
     }
@@ -521,6 +524,7 @@ mod dense_join_kernels {
                 y: y3.as_mut_ptr(),
             },
         ];
+        still_written(x);
         // SAFETY: the contract's lengths; the launcher checked the alignments and that k is a positive multiple of 256.
         unsafe { wide_rows(parts, x.as_ptr(), (k as usize, m as usize)) };
     }

@@ -24,7 +24,7 @@
 //! mix adds streams 0 and 2, streams 1 and 3, then the two sums. The same
 //! values raise [`SITE`] as in the f32 arm.
 
-use crate::cores::{next_may_start, wait_for_last};
+use crate::cores::{next_may_start, still_written, wait_for_last};
 use crate::fault::FaultSink;
 use crate::hc_gated::{
     Before, DOWN_INJ_BLOCKS, HcMatrix, INV, MixArgs, RANK_256, SITE, STREAMS, SiteWeights, Slots,
@@ -214,6 +214,8 @@ mod hc_narrow_kernels {
         let part = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PART) };
         let (rank, hid) = (rank as usize, hidden as usize);
         next_may_start();
+        still_written(xn);
+        still_written(xb);
         let b = thread::blockIdx_x() as usize;
         let tiles = rank / DOWN_ROWS;
         let down = STREAMS * tiles;
@@ -329,6 +331,9 @@ mod hc_narrow_kernels {
         // SAFETY: this block's own shared allocation, without a reference.
         let low = unsafe { SharedArray::as_raw_mut_ptr(&raw mut LOW) };
         next_may_start();
+        still_written(sums);
+        still_written(ipart);
+        still_written(xn);
         let b = thread::blockIdx_x() as usize;
         let tid = thread::threadIdx_x() as usize;
         let cols = m;
@@ -618,8 +623,10 @@ mod tests {
     use std::cell::RefCell;
 
     /// The down and the up behind a slow launch whose values are the down's streams, or the up's sums and streams
-    /// ([`behind_a_slow_launch`]): each asks for its weights early and waits before it reads any of them. Mutants: the
-    /// down's wait moved behind [`w8a16_held`], and the up's behind the bottleneck's pass.
+    /// ([`behind_a_slow_launch`]), with the inject: each asks for its weights early and waits before it reads any of
+    /// them, the inject's streams and partials too. Mutants: the down's wait moved behind [`w8a16_held`], its inject
+    /// blocks' behind [`down_inject`], and the up's behind the bottleneck's pass; either kernel without one of its
+    /// `still_written`.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_the_down_and_the_up_wait_for_the_launch_before_them() {
@@ -633,28 +640,35 @@ mod tests {
         let (r, h, mu) = (rank as u32, hidden as u32, m as u32);
 
         let sums = RefCell::new(floats(m * rank * STREAMS));
-        let part = RefCell::new(floats(16));
-        let inj = floats(16);
+        let part = RefCell::new(floats(m * 16));
+        let noise: Vec<f32> = (0..16 * hidden)
+            .map(|i| ((i as u32).wrapping_mul(0x9e37_79b9) >> 20) as f32 * 1e-6 - 2e-3)
+            .collect();
+        let inj = DeviceBuffer::from_host(stream, &noise).expect("the inject's weight");
         behind_a_slow_launch(
             &gpu,
             "hc_narrow_down_4",
             &|s, x| {
-                let grid = (STREAMS * rank / DOWN_ROWS) as u32;
+                let grid = (STREAMS * rank / DOWN_ROWS + DOWN_INJ_BLOCKS) as u32;
                 let cfg = LaunchConfig1D::new(grid, DOWN_THREADS, 0);
                 let prep = k.module.prepare_hc_narrow_down_4(cfg)?;
                 let (sums, part) = (&mut *sums.borrow_mut(), &mut *part.borrow_mut());
                 let (qs, ds) = (q.buf(), d.buf());
                 k.module.hc_narrow_down_4(
-                    s, &prep, qs, ds, &inj, x, x, r, h, mu, 0, sink, sums, part,
+                    s, &prep, qs, ds, &inj, x, x, r, h, mu, 1, sink, sums, part,
                 )?;
                 Ok(())
             },
-            &|| bits(stream, &sums.borrow()),
+            &|| {
+                let mut v = bits(stream, &sums.borrow());
+                v.extend(bits(stream, &part.borrow()));
+                v
+            },
         );
 
         let mixed = RefCell::new(floats(m * hidden));
         let pairs = RefCell::new(floats(m * hidden / 2));
-        let wgt = RefCell::new(floats(16));
+        let wgt = RefCell::new(floats(m * STREAMS));
         behind_a_slow_launch(
             &gpu,
             "hc_narrow_up_mix_4",
@@ -665,13 +679,14 @@ mod tests {
                 let pairs = &mut *pairs.borrow_mut();
                 let (qs, ds) = (q.buf(), d.buf());
                 k.module.hc_narrow_up_mix_4(
-                    s, &prep, qs, ds, x, &inj, x, r, h, mu, 0, sink, wgt, mixed, pairs,
+                    s, &prep, qs, ds, x, x, x, r, h, mu, 1, sink, wgt, mixed, pairs,
                 )?;
                 Ok(())
             },
             &|| {
                 let mut v = bits(stream, &mixed.borrow());
                 v.extend(bits(stream, &pairs.borrow()));
+                v.extend(bits(stream, &wgt.borrow()));
                 v
             },
         );
