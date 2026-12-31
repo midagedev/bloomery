@@ -3505,8 +3505,12 @@ impl<'a> GroupCx<'a> {
             detail: format!("layer {l} carries no engram site"),
         })?;
         let wkv_q8 = reads_q8(w, wkv);
+        let at = m.token(run);
+        let t = u - at;
         let wide = match wide {
-            Some(k) if self.glue.wide_engram(w, l)? => Some(k),
+            // A batch whose tokens all end below this layer has no rows to run: only its streams
+            // turn, as a chunk walk of none leaves them.
+            Some(k) if self.glue.wide_engram(w, l)? => (t > 0).then_some(k),
             _ if ahead.is_some() => {
                 return Err(GpuError::State {
                     what: WHAT,
@@ -3517,8 +3521,6 @@ impl<'a> GroupCx<'a> {
         };
         let chunked = if wide.is_some() { m.cuts.len() } else { run };
         if let Some(k) = wide {
-            let at = m.token(run);
-            let t = u - at;
             let images: Vec<(usize, usize)> = m
                 .cuts
                 .iter()
@@ -3593,7 +3595,6 @@ impl<'a> GroupCx<'a> {
             )?;
         }
         spare.trade(own, false);
-        let at = m.token(run);
         observe(
             gpu,
             BatchSeam {
@@ -3601,7 +3602,7 @@ impl<'a> GroupCx<'a> {
                 layer: l,
                 first: (b + at) as u32,
                 at,
-                tokens: u - at,
+                tokens: t,
                 streams: &own.hc,
                 fold: Some(&own.folds),
                 attn: None,

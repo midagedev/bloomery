@@ -1776,12 +1776,10 @@ impl V41 {
     }
 
     /// How the prompt call since the last one ran under `BLOOMERY_PREFILL_BULK`, on stderr:
-    /// in bulk, or in the default groups and why. Nothing where the load runs no pass.
+    /// in bulk, or in the default groups and why. Nothing where the load runs no pass; a pass that
+    /// goes off for good says so itself, in the call it does.
     fn print_bulk(&mut self) -> Result<(), GateError> {
         let body = self.s.model_mut().body_parts(WHAT)?.2;
-        if let Some(why) = body.take_bulk_refusal() {
-            eprintln!("bulk prompt pass: off from this call on ({why})");
-        }
         if let Some(st) = body.take_bulk_stats() {
             eprintln!("bulk prompt pass: {}", st.loans);
             if st.lane.experts > 0 {

@@ -419,14 +419,70 @@ pub fn bulk_chunks(rows: usize) -> (usize, usize) {
 /// to them, else with the slabs at the first call that runs the pass.
 #[must_use]
 pub fn bulk_host_bytes(hp: &Hparams, expert_bytes: u64, rows: usize) -> u64 {
-    let (n, ff, used) = (hp.n_embd, hp.experts.ff, hp.experts.n_used);
+    let (n, used) = (hp.n_embd, hp.experts.n_used);
     let (wide, chunks) = bulk_chunks(rows);
     let staging = expert_bytes * (BULK_STAGE_GROUP * BULK_STAGE_GROUPS) as u64;
     let picks = 2 * 2 * used;
     let shares = 4 * chunks * wide * (2 * n + picks);
-    let slots = UnionScratch::tail_slots(wide, BULK_SHARE_SLOTS, used);
     let ahead = rows_ahead_bytes(hp, rows);
-    staging + (shares + ahead + UnionScratch::slab_bytes(n, ff, wide, slots)) as u64
+    staging + (shares + ahead + bulk_slab_bytes(hp, rows)) as u64
+}
+
+/// Of [`bulk_host_bytes`], the host union's slabs a chunk wide.
+fn bulk_slab_bytes(hp: &Hparams, rows: usize) -> usize {
+    let (wide, used) = (bulk_chunks(rows).0, hp.experts.n_used);
+    let slots = UnionScratch::tail_slots(wide, BULK_SHARE_SLOTS, used);
+    UnionScratch::slab_bytes(hp.n_embd, hp.experts.ff, wide, slots)
+}
+
+/// The host halves a load has made of its bulk passes, each named by the bytes
+/// [`bulk_host_bytes`] counts for a pass of its size, which grow with the size. What
+/// is made stays: a pass of a smaller size runs in the room of the largest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BulkHostMade {
+    /// The largest size whose part beside the slabs is made, by the load for its
+    /// largest pass or by a call.
+    pinned: u64,
+    /// The largest size a call asked for, slabs too: what the host's books count.
+    asked: u64,
+}
+
+impl BulkHostMade {
+    /// The part beside the slabs of the pass that counts `host` bytes is made.
+    pub fn pin(&mut self, host: u64) {
+        self.pinned = self.pinned.max(host);
+    }
+
+    /// The bytes a call whose pass counts `host` asks of the host's books past
+    /// those they count; 0 where a pass of that size or a larger one was asked for.
+    #[must_use]
+    pub fn asks(&self, host: u64) -> u64 {
+        host.saturating_sub(self.asked)
+    }
+
+    /// The whole half of the pass that counts `host` bytes is made and counted.
+    pub fn ask(&mut self, host: u64) {
+        self.pin(host);
+        self.asked = self.asked.max(host);
+    }
+
+    /// Whether a call asked for a half, the slabs with it.
+    #[must_use]
+    pub fn asked(&self) -> bool {
+        self.asked > 0
+    }
+
+    /// The most bytes the halves made come to: the largest size's count, whichever
+    /// size the call at hand runs.
+    #[must_use]
+    pub fn most(&self) -> u64 {
+        self.pinned.max(self.asked)
+    }
+
+    /// No call asked for a half yet; what the load pinned stands.
+    pub fn unask(&mut self) {
+        self.asked = 0;
+    }
 }
 
 /// Host bytes of the engram rows a bulk pass of `rows` positions reads beside its
@@ -1368,6 +1424,40 @@ mod tests {
             [262_144, 16_384, 8_193, 8_192, 4_097, 4_096].map(most),
             [16_384, 16_384, 16_384, 8_192, 8_192, 4_096]
         );
+    }
+
+    /// A load that pins its largest pass's half and then runs its smallest pass first
+    /// holds more than the smallest counts and no more than the largest does, so the call
+    /// keeps the pass; the largest pass after it asks the books for the rest and holds
+    /// just its own count. A load that pins nothing holds each call's own count, the first
+    /// one's too. A byte past the largest made is past the most.
+    #[test]
+    fn a_small_first_pass_fits_beside_the_half_a_load_pinned_for_its_largest() {
+        let hp = Hparams::v41_fixture_model();
+        let host = |rows| bulk_host_bytes(&hp, 1000, rows);
+        let slabs = |rows| bulk_slab_bytes(&hp, rows) as u64;
+        let (small, large) = (2048, bulk_most(16_384, 16_384));
+        let mut made = BulkHostMade::default();
+        made.pin(host(large));
+        let mut held = host(large) - slabs(large);
+        assert!(!made.asked());
+
+        assert_eq!(made.asks(host(small)), host(small));
+        made.ask(host(small));
+        held += slabs(small);
+        assert!(held > host(small), "a pinned half past the small pass's");
+        assert!(held <= made.most(), "{held} held, {} at most", made.most());
+
+        assert_eq!(made.asks(host(large)), host(large) - host(small));
+        made.ask(host(large));
+        held += slabs(large) - slabs(small);
+        assert_eq!((held, made.asks(host(small))), (made.most(), 0));
+
+        let mut bare = BulkHostMade::default();
+        bare.ask(host(small));
+        assert_eq!(bare.most(), host(small));
+        bare.ask(host(large));
+        assert_eq!((bare.most(), bare.asked()), (host(large), true));
     }
 
     /// A pass of any row count costs the load the default group's buffers but

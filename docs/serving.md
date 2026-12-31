@@ -645,7 +645,8 @@ card experts. A K/V that has grown past its floor holds some of those slots, so 
 16,384 rows, or of 8,192 where the slots lend less, or the groups where they lend too little for that. While another slot
 is generating or reading a long prompt, a prompt of more than one pass runs a pass at a time between the rounds
 (section 3), and each pass borrows its room and gives it back. The load's report
-prints the choice and the room (`bulk prompt pass: …`), and each prompt call prints how it ran and why. A pass
+prints the choice and the room (`bulk prompt pass: …`), and each prompt call prints how it ran and why. A pass whose
+memory cannot be made goes off until the server ends and says so once: `bulk prompt pass: off from this call on (…)`. A pass
 also keeps host memory (1,497,563,136 B at 16,384 rows), which the plan counts like the K/V's growth. Where the host's room holds it beside every
 expert the plan leaves there, the load makes its pinned part, so the first long prompt does not wait for it. Where some of those experts fit only
 until then, they stay in RAM until the first call that takes a pass, which gives up as many bytes as it makes while the K/V is inside its floor.

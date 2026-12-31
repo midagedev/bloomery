@@ -251,7 +251,9 @@
 //! nothing else): the pass as a server runs it, whose K/V grows by taking the
 //! experts' slots and gives them back at a reset. The load has made the pass's pinned
 //! memory, but under an unset lever where host experts yield to it (mutant:
-//! `make_bulk_once` without its `ready`). One call of [`P_MAX`] ids, or of
+//! `make_bulk_once` without its `ready`). An unset lever's is its largest pass's, and
+//! the first call's pass is a smaller one, which keeps the pass (mutant:
+//! `BulkHostMade::most` as the asked size alone, `the pass went off`). One call of [`P_MAX`] ids, or of
 //! [`unset_from`] under an unset lever, each
 //! time against the same steps and with every live slot read back: on the load's
 //! slots; in a second slot, whose first pages the card has no free byte for, so
