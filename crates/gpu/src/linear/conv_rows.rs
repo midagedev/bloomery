@@ -400,7 +400,7 @@ mod tests {
         let loads = |kind: &str| {
             ahead
                 .iter()
-                .filter(|&&i| lines[i].starts_with(kind))
+                .filter(|&&(i, _)| lines[i].starts_with(kind))
                 .count()
         };
         let (quads, words) = (loads("ld.global.v4."), loads("ld.global."));

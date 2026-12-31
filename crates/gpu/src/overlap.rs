@@ -148,20 +148,6 @@ const LETS: &[&str] = &[
     "quantize_q8_1_cols4",
 ];
 
-/// Of [`EARLY`], the entries with loads whose address is made of a slice of each list and that only a settled slice may
-/// have: ahead of the wait, or `ld.global.nc`. How many each holds, every one the routers' BF16 weight ahead of their
-/// wait, whose rows the compiler steps through by their distance from the input's: one more is a load to read in the PTX
-/// before it is counted here.
-///
-/// PIN(2026-12-31): of the sm_120a module, [derived] from a scan of its PTX: the only loads of either entry ahead of the
-/// wait are plain, in two groups of 16, one the weight's own and one of both slices. The mixed loads of `hc_narrow_down_4`
-/// (8) and `q8_0_w8a16` (16) are plain and behind it, right for either slice.
-#[cfg(test)]
-const MIXED: &[(&str, usize)] = &[
-    ("qwen35moe_router_pairs_512_bf16", 16),
-    ("qwen35moe_router_pairs_bf16", 16),
-];
-
 /// `BLOOMERY_OVERLAP`, read once a process where the first graph is captured: whether the captured edges become
 /// programmatic. `off` keeps them, over the same module, so the two are arms of one binary.
 fn asked() -> Result<bool, GpuError> {
@@ -325,7 +311,7 @@ pub(crate) fn overlap(graph: sys::CUgraph) -> Result<usize, GpuError> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{EARLY, Early, JOINS, LETS, MIXED, set_up_early, starts_early};
+    use super::{EARLY, Early, JOINS, LETS, set_up_early, starts_early};
     use crate::graph::Graph;
     use crate::q8f32::{Bf16GemvMcolArgs, GemvOut};
     use crate::{DeviceBufferRaw, DeviceTensor, Gpu, GpuError};
@@ -591,69 +577,186 @@ pub(crate) mod tests {
         entries
     }
 
-    /// The place, among `body`'s lines, of every line a thread can reach before it has passed the entry's
-    /// `griddepcontrol.wait`: by the branches, since the compiler lays blocks out in an order of its own and one that
-    /// runs ahead of the wait may stand below it. A predicated wait is passed by neither side.
-    pub(crate) fn ahead_of_wait(body: &str) -> Vec<usize> {
-        let lines: Vec<&str> = body.lines().map(str::trim_start).collect();
-        let label = |l: &str| {
-            l.starts_with('$')
-                .then(|| l.split(':').next().unwrap_or(l).to_owned())
+    /// The op of a line of PTX, its operands, and the predicate it runs under with whether that is negated.
+    fn parted(line: &str) -> (&str, &str, Option<(&str, bool)>) {
+        let line = line.trim_start();
+        let (under, line) = match line.strip_prefix('@') {
+            Some(l) => {
+                let (p, l) = l.split_once([' ', '\t']).unwrap_or((l, ""));
+                let not = p.strip_prefix('!');
+                (Some((not.unwrap_or(p), not.is_some())), l.trim_start())
+            }
+            None => (None, line),
         };
-        let at: HashMap<String, usize> = (lines.iter().enumerate())
-            .filter_map(|(i, l)| Some((label(l)?, i)))
+        let (op, args) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+        (op.trim_end_matches(';'), args, under)
+    }
+
+    /// The names in a piece of PTX: registers (`%`), labels (`$`) and what the module declares.
+    fn names(s: &str) -> impl Iterator<Item = &str> {
+        s.split(|c: char| !(c.is_ascii_alphanumeric() || "%_$".contains(c)))
+            .filter(|t| t.starts_with(|c: char| !c.is_ascii_digit()))
+    }
+
+    /// The space a load or a store names; one that names none is into any, the card's memory as well.
+    fn space(op: &str) -> Option<&str> {
+        let mut parts = op.split('.');
+        parts.find(|p| ["global", "local", "shared", "param", "const"].contains(p))
+    }
+
+    /// Whether the operand `of` can be 0 ahead of a walk's first pass, by what `lines` make it of: a counter that starts at
+    /// 0, the sum of two such, or a multiple of one (the compiler counts in bytes). `known` holds the registers asked
+    /// for, one that is still being asked for as not.
+    fn starts_at_zero<'a>(
+        lines: &[&'a str],
+        of: &'a str,
+        known: &mut HashMap<&'a str, bool>,
+    ) -> bool {
+        if !of.starts_with('%') {
+            return of == "0";
+        }
+        if let Some(held) = known.get(of) {
+            return *held;
+        }
+        known.insert(of, false);
+        let zero = lines.iter().any(|l| {
+            let (op, args, _) = parted(l);
+            let args = args.trim_end_matches(';').split(',').map(str::trim);
+            let args: Vec<&str> = args.collect();
+            let kind = |k: &str| op.starts_with(k);
+            let mut zero = |of| starts_at_zero(lines, of, known);
+            match args[..] {
+                [to, a] if to == of && (kind("mov.") || kind("cvt.")) => zero(a),
+                [to, a, b] if to == of && kind("add.") => zero(a) && zero(b),
+                [to, a, _] if to == of && (kind("shl.") || kind("mul.")) => zero(a),
+                _ => false,
+            }
+        });
+        known.insert(of, zero);
+        zero
+    }
+
+    /// The place, among `body`'s lines, of every line a thread can reach before it has passed the entry's
+    /// `griddepcontrol.wait`, and whether a wait may still come after it: by the branches, since the compiler lays blocks
+    /// out in an order of its own and one that runs ahead of the wait may stand below it. A line that no wait can follow
+    /// is ahead of one only on a way with no pass of the walk at all.
+    ///
+    /// A walk waits in its first pass, `if counter == 0 { wait }`: such a branch around a wait alone, on a counter that
+    /// starts at 0, is a wait on both its sides, for a later pass has the first behind it. That a lane idle in the first
+    /// pass is idle in every later one is the kernel's own to keep, and not read here. Any other wait under a condition
+    /// is one only where it runs.
+    pub(crate) fn ahead_of_wait(body: &str) -> Vec<(usize, bool)> {
+        let lines: Vec<&str> = body.lines().map(str::trim_start).collect();
+        let at: HashMap<&str, usize> = (lines.iter().enumerate())
+            .filter(|(_, l)| l.starts_with('$'))
+            .map(|(i, l)| (l.split(':').next().unwrap_or(l), i))
             .collect();
-        let named = |l: &str| -> Vec<String> {
-            l.split(|c: char| !(c.is_ascii_alphanumeric() || "_$".contains(c)))
-                .filter(|t| t.starts_with('$'))
-                .map(str::to_owned)
-                .collect()
+        let blocks = |l: &str| -> Vec<usize> {
+            let named = names(l).filter(|t| t.starts_with('$'));
+            named.map(|t| *at.get(t).expect("a label")).collect()
+        };
+        // The first line at or after `i` that does something, over the branches that run always.
+        let lands = |mut i: usize| -> usize {
+            for _ in 0..lines.len() {
+                let (op, args, under) = parted(lines.get(i).unwrap_or(&""));
+                if op.starts_with("bra") && under.is_none() {
+                    i = blocks(args)[0];
+                } else if i < lines.len()
+                    && (op.is_empty() || op.starts_with('$') || op.starts_with("//"))
+                {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            i
+        };
+        // Whether the branch at `i` under `(p, not)` to line `to` skips a wait and nothing else, in every pass but the
+        // first.
+        let first_pass = |i: usize, (p, not): (&str, bool), to: usize| -> bool {
+            let is_wait = |i: usize| {
+                lines
+                    .get(i)
+                    .is_some_and(|l| l.starts_with("griddepcontrol.wait"))
+            };
+            let (there, here) = (lands(to), lands(i + 1));
+            let taken = is_wait(there) && lands(there + 1) == here;
+            if !(taken || is_wait(here) && lands(here + 1) == there) {
+                return false;
+            }
+            let mut set = lines.iter().map(|l| parted(l)).filter(|(op, args, _)| {
+                op.starts_with("setp.") && args.split(',').next().is_some_and(|t| t.trim() == p)
+            });
+            let (Some((op, args, None)), None) = (set.next(), set.next()) else {
+                return false;
+            };
+            let of: Vec<&str> = args
+                .trim_end_matches(';')
+                .split(',')
+                .map(str::trim)
+                .collect();
+            let equal = op.starts_with("setp.eq.");
+            (equal || op.starts_with("setp.ne."))
+                && (equal != not) == taken
+                && matches!(of[..], [_, a, b] if [a, b].iter().all(|r| {
+                    starts_at_zero(&lines, r, &mut HashMap::new())
+                }))
+        };
+        // Where a thread goes from line `i`: the labels it branches to, and whether to the next line too.
+        let nexts = |i: usize| -> (Vec<usize>, bool) {
+            let (op, args, under) = parted(lines[i]);
+            let to = if op.starts_with("brx") {
+                // The table's own line lists the blocks.
+                let table = blocks(args)[0];
+                let end = lines[table..].iter().position(|l| l.ends_with(';'));
+                let end = table + end.expect("the table's end");
+                let listed = lines[table..=end].iter().flat_map(|l| blocks(l));
+                listed.skip(1).collect()
+            } else if op.starts_with("bra") {
+                blocks(args)
+            } else {
+                Vec::new()
+            };
+            let ends = ["bra", "brx", "ret", "exit"];
+            let on = under.is_some() || !ends.iter().any(|e| op.starts_with(e));
+            (to, on && i + 1 < lines.len())
         };
         let mut ahead = vec![false; lines.len()];
         let mut from = vec![0];
         while let Some(start) = from.pop() {
             for i in start..lines.len() {
-                if ahead[i] {
+                if std::mem::replace(&mut ahead[i], true) {
                     break;
                 }
-                ahead[i] = true;
-                let l = lines[i];
-                let (always, op) = match l.strip_prefix('@') {
-                    Some(l) => (
-                        false,
-                        l.split_once([' ', '\t']).map_or("", |l| l.1.trim_start()),
-                    ),
-                    None => (true, l),
-                };
-                if op.starts_with("bra") {
-                    let to = named(op);
-                    let to = to
-                        .first()
-                        .and_then(|t| at.get(t))
-                        .expect("a branch's label");
-                    from.push(*to);
-                } else if op.starts_with("brx") {
-                    // The table's own line lists the blocks.
-                    let table = named(op);
-                    let table = table
-                        .first()
-                        .and_then(|t| at.get(t))
-                        .expect("a branch table");
-                    let list = lines[*table..].iter().take_while(|l| !l.is_empty());
-                    let end = list
-                        .clone()
-                        .position(|l| l.ends_with(';'))
-                        .expect("its end");
-                    let blocks = list.take(end + 1).flat_map(|l| named(l)).skip(1);
-                    from.extend(blocks.map(|t| *at.get(&t).expect("a table's label")));
+                let (op, _, under) = parted(lines[i]);
+                let (to, on) = nexts(i);
+                if let ([to], Some(under)) = (&to[..], under)
+                    && first_pass(i, under, *to)
+                {
+                    break;
                 }
-                let ends = ["bra", "brx", "ret", "exit", "griddepcontrol.wait"];
-                if always && ends.iter().any(|e| op.starts_with(e)) {
+                from.extend(to);
+                if !on || under.is_none() && op.starts_with("griddepcontrol.wait") {
                     break;
                 }
             }
         }
-        (0..lines.len()).filter(|&i| ahead[i]).collect()
+        let mut followed = vec![false; lines.len()];
+        loop {
+            let mut more = false;
+            for i in (0..lines.len()).rev() {
+                let (to, on) = nexts(i);
+                let waits = |i: usize| followed[i] || parted(lines[i]).0 == "griddepcontrol.wait";
+                if !followed[i] && to.into_iter().chain(on.then_some(i + 1)).any(waits) {
+                    (followed[i], more) = (true, true);
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        let ahead = (0..lines.len()).filter(|&i| ahead[i]);
+        ahead.map(|i| (i, followed[i])).collect()
     }
 
     /// A block below the wait that a branch above it leads to is ahead of it, one that only the code behind the wait
@@ -667,15 +770,23 @@ pub(crate) mod tests {
         let lines: Vec<&str> = body.lines().collect();
         let loads = |body: &str| -> String {
             let at = ahead_of_wait(body).into_iter();
-            at.filter_map(|i| lines[i].trim_start().strip_prefix("ld."))
+            at.filter_map(|(i, _)| lines[i].trim_start().strip_prefix("ld."))
                 .map(|l| l.trim_end_matches(';'))
                 .collect()
         };
-        assert_eq!(loads(body), "abce");
+        let to_tail = body.replace("@%p1 bra \t$L_far", "@%p1 bra \t$L_tail");
         assert_eq!(
-            loads(&body.replace("@%p1 bra \t$L_far", "@%p1 bra \t$L_tail")),
-            "acf"
+            (loads(body), loads(&to_tail)),
+            ("abce".into(), "acf".into())
         );
+        // `e`'s way to the wait is a branch back; behind `f` there is none.
+        let waits = |body: &str| -> String {
+            let at = ahead_of_wait(body).into_iter().filter(|(_, waits)| *waits);
+            at.filter_map(|(i, _)| lines[i].trim_start().strip_prefix("ld."))
+                .map(|l| l.trim_end_matches(';'))
+                .collect()
+        };
+        assert_eq!((waits(body), waits(&to_tail)), ("abce".into(), "ac".into()));
     }
 
     /// The tables and the compiled code agree both ways: every entry of the crate's PTX that waits is in [`EARLY`], and
@@ -711,6 +822,8 @@ pub(crate) mod tests {
 
     /// The bit in [`Load::of`] for one of the module's own arrays: a table, or where a refused vector view points.
     const TABLE: u64 = 1 << 63;
+    /// The bit in [`Load::of`] for 64 bits read from memory: where they point is not known.
+    const READ: u64 = 1 << 62;
 
     /// A load from the card's memory in an entry's PTX.
     #[derive(Debug, PartialEq)]
@@ -719,12 +832,18 @@ pub(crate) mod tests {
         of: u64,
         /// Whether it is `ld.global.nc`, which no wait orders.
         nc: bool,
+        /// Whether it is a volatile one: ordered as a plain one is, and how an entry reads back what it wrote itself.
+        volatile: bool,
         /// Whether it stands behind the entry's first wait.
         waited: bool,
+        /// Whether a wait may still come after it.
+        waits: bool,
     }
 
     /// The loads of the entry `text`, from its name to the end of its body, in order. An address is followed back over
-    /// the 64-bit registers to the parameters it comes from, over every assignment of each register.
+    /// the 64-bit registers to the parameters it comes from: over the last assignment ahead of it in its own block, or
+    /// over every one of a register that the block does not assign. (A refused vector view's pointer is copied from one
+    /// slice's register into another's before the first is given its own.)
     fn loads(text: &str) -> Vec<Load> {
         let (signature, body) = text.split_once("\n{").expect("an entry's body");
         let slices: Vec<&str> = signature
@@ -732,45 +851,53 @@ pub(crate) mod tests {
             .filter(|l| l.contains(" .ptr "))
             .map(|l| l.trim_end_matches(',').rsplit(' ').next().expect("a name"))
             .collect();
-        assert!(slices.len() < 63, "a bit a slice");
-        let names = |s: &str| -> Vec<String> {
-            s.split(|c: char| !(c.is_ascii_alphanumeric() || "%_$".contains(c)))
-                .filter(|t| t.starts_with(|c: char| !c.is_ascii_digit()))
-                .map(str::to_owned)
-                .collect()
-        };
+        assert!(slices.len() < 62, "a bit a slice");
         // Per line: the register it writes with what that is made of, or the address it loads from.
         let (mut writes, mut reads) = (Vec::new(), Vec::new());
-        let mut waited = vec![true; body.lines().count()];
-        for i in ahead_of_wait(body) {
-            waited[i] = false;
+        let mut waited = vec![(true, false); body.lines().count()];
+        for (i, waits) in ahead_of_wait(body) {
+            waited[i] = (false, waits);
         }
-        for (line, waited) in body.lines().zip(waited) {
-            let mut l = line.trim_start();
-            if l.starts_with('@') {
-                l = l
-                    .split_once([' ', '\t'])
-                    .map_or("", |(_, l)| l.trim_start());
+        // The registers the block has assigned so far, each by the name of its last assignment.
+        let mut last: HashMap<String, String> = HashMap::new();
+        for (i, (line, waited)) in body.lines().zip(waited).enumerate() {
+            let (op, args, under) = parted(line);
+            if op.starts_with('$') {
+                last.clear();
             }
-            let (op, args) = l.split_once([' ', '\t']).unwrap_or((l, ""));
+            let held = |r: &str| last.get(r).map_or(r, String::as_str).to_owned();
             let kind = |k: &str| op.starts_with(k);
-            if kind("ld.global") {
-                let at = args.find('[').expect("an address");
-                let nc = op.split('.').any(|p| p == "nc");
-                reads.push((names(&args[at..]), nc, waited));
+            let is = |k: &str| op.split('.').any(|p| p == k);
+            // The registers the line assigns, and what each is made of.
+            let (to, from, own) = if kind("ld.") && !kind("ld.param") {
+                let (to, at) = args.split_at(args.find('[').expect("an address"));
+                if matches!(space(op), None | Some("global")) {
+                    let regs: Vec<String> = names(at).map(held).collect();
+                    reads.push((regs, is("nc"), is("volatile"), waited));
+                }
+                (if op.ends_with("64") { to } else { "" }, Vec::new(), READ)
             } else if kind("ld.param") {
-                let regs = names(args);
-                if let [to, from] = &regs[..]
-                    && let Some(i) = slices.iter().position(|s| s == from)
-                {
-                    writes.push((to.clone(), Vec::new(), 1u64 << i));
-                }
-            } else if !(kind("ld.") || kind("st.") || kind("bra") || kind("setp") || kind("//")) {
-                let mut regs = names(args).into_iter();
-                if let Some(to) = regs.next().filter(|r| r.starts_with("%rd")) {
-                    let (from, own): (Vec<_>, Vec<_>) = regs.partition(|r| r.starts_with('%'));
-                    writes.push((to, from, if own.is_empty() { 0 } else { TABLE }));
-                }
+                let (to, from) = args.split_once(',').expect("a parameter");
+                let slice = slices.iter().position(|s| names(from).any(|n| n == *s));
+                (to, Vec::new(), slice.map_or(0, |i| 1 << i))
+            } else if kind("st.") || kind("bra") || kind("setp") || kind("//") {
+                continue;
+            } else {
+                let end = args.find('}').or(args.find(',')).unwrap_or(0);
+                let (to, from) = args.split_at(end);
+                let (from, own): (Vec<_>, Vec<_>) = names(from).partition(|r| r.starts_with('%'));
+                let own = if own.is_empty() { 0 } else { TABLE };
+                (to, from.into_iter().map(held).collect(), own)
+            };
+            for to in names(to).filter(|r| r.starts_with("%rd")) {
+                let this = format!("{to}@{i}");
+                writes.push((to.to_owned(), vec![this.clone()], 0));
+                writes.push((this.clone(), from.clone(), own));
+                // Under a predicate the register may keep what it held.
+                match under {
+                    None => last.insert(to.to_owned(), this),
+                    Some(_) => last.remove(to),
+                };
             }
         }
         let mut of: HashMap<&str, u64> = HashMap::new();
@@ -796,10 +923,12 @@ pub(crate) mod tests {
         }
         reads
             .iter()
-            .map(|(regs, nc, waited)| Load {
+            .map(|(regs, nc, volatile, (waited, waits))| Load {
                 of: made(&of, regs),
                 nc: *nc,
+                volatile: *volatile,
                 waited: *waited,
+                waits: *waits,
             })
             .collect()
     }
@@ -809,28 +938,20 @@ pub(crate) mod tests {
         slices.iter().fold(0, |m, i| m | 1 << i)
     }
 
-    /// How many loads of the early entry `e`, whose PTX is `text`, are made of a slice of each list and would be wrong
-    /// for the written one ([`MIXED`]).
-    fn mixed(e: &Early, text: &str) -> usize {
-        let (settled, written) = (mask(e.settled), mask(e.written));
-        let of_both = |l: &&Load| l.of & settled != 0 && l.of & written != 0;
-        let loads = loads(text);
-        let of_both = loads.iter().filter(of_both);
-        of_both.filter(|l| l.nc || !l.waited).count()
-    }
-
-    /// What is wrong with the loads of the early entry `e`, whose PTX is `text`. Which slice a load made of one from each
-    /// list reads is not known here ([`mixed`] counts them): the written one has a load of its own.
+    /// What is wrong with the loads of the early entry `e`, whose PTX is `text`. A load whose address is made of a slice of
+    /// each list is held to the written one's order.
     fn faults(e: &Early, text: &str) -> Vec<String> {
         let (settled, written) = (mask(e.settled), mask(e.written));
         let loads = loads(text);
         let mut wrong = Vec::new();
         for (i, l) in loads.iter().enumerate() {
-            let what = if l.of == 0 {
+            let what = if l.volatile && !l.waits {
+                continue;
+            } else if l.of == 0 || l.of & READ != 0 {
                 "from an address that is followed to nothing"
             } else if l.of & !(settled | written | TABLE) != 0 {
                 "of a slice the table does not name"
-            } else if l.of & written == 0 || l.of & settled != 0 {
+            } else if l.of & written == 0 {
                 continue;
             } else if l.nc {
                 "of a written slice that no wait orders"
@@ -840,6 +961,23 @@ pub(crate) mod tests {
                 continue;
             };
             wrong.push(format!("{}: load {i} is one {what}: {l:?}", e.entry));
+        }
+        // What it writes, the launch before may still read; and what a function it calls does is not in this text. After
+        // a walk of no pass, which no launch asks for, an entry stores its zeros and reads them back without a wait.
+        let (_, body) = text.split_once("\n{").expect("an entry's body");
+        let lines: Vec<&str> = body.lines().collect();
+        for (i, waits) in ahead_of_wait(body) {
+            let (op, ..) = parted(lines[i]);
+            let writes = ["st.", "atom.", "red."].iter().any(|w| op.starts_with(w));
+            if waits && writes && matches!(space(op), None | Some("global")) {
+                wrong.push(format!(
+                    "{}: a store ahead of the wait: {}",
+                    e.entry, lines[i]
+                ));
+            }
+        }
+        for l in lines.iter().filter(|l| parted(l).0.starts_with("call")) {
+            wrong.push(format!("{}: a call: {l}", e.entry));
         }
         for i in e.written {
             if !loads.iter().any(|l| l.of & !TABLE == 1 << i) {
@@ -851,7 +989,10 @@ pub(crate) mod tests {
 
     /// A small early entry over a weight and a written slice in the forms the compiler gives them, and what is found in
     /// it with one line another. Mutants: the fixpoint of [`loads`] run once (the loop's second address is then followed
-    /// to nothing); `nc` false; `waited` true from the start.
+    /// to nothing); `nc` false; `waited` true from the start; a first pass's branch taken for one on any counter, on either
+    /// side, or for no wait; a sum taken for 0 by one of the two; a load in `ld.global` alone; [`READ`] taken as 0; the
+    /// stores left unread, an atomic among them, or read on a way with no pass; a register followed over every assignment
+    /// of it, or over the last one past a block's start or a predicate.
     #[test]
     fn a_load_is_followed_to_its_slice() {
         const TEXT: &str = "tiny(
@@ -870,10 +1011,12 @@ pub(crate) mod tests {
 \tgriddepcontrol.launch_dependents;
 \t// %rd2 is written while this grid runs
 \tcvta.to.global.u64 \t%rd3, %rd1;
+\tmov.b64 \t%rd10, 0;
 $L__BB0_1:
 \tadd.s64 \t%rd6, %rd5, 16;
 \tld.global.nc.b128 \t%rq1, [%rd3+16];
-@%p1 bra \t$L__BB0_2;
+\tsetp.ne.b64 \t%p1, %rd10, 0;
+\t@%p1 bra \t$L__BB0_2;
 \tgriddepcontrol.wait;
 $L__BB0_2:
 \tcvta.to.global.u64 \t%rd4, %rd2;
@@ -883,10 +1026,18 @@ $L__BB0_2:
 \tld.global.b32 \t%r6, [%rd6];
 \tmov.b64 \t%rd9, __device_global_0;
 \tld.global.nc.b32 \t%r7, [%rd9+4];
+\tadd.s64 \t%rd10, %rd10, 1;
+\tst.global.b32 \t[%rd3], %r7;
 @!%p2 bra \t$L__BB0_1;
 \tret;";
         const TINY: Early = super::early("tiny", &[0], &[1]);
-        let load = |of, nc, waited| Load { of, nc, waited };
+        let load = |of, nc, waited| Load {
+            of,
+            nc,
+            volatile: false,
+            waited,
+            waits: !waited,
+        };
         assert_eq!(
             loads(TEXT),
             [
@@ -911,6 +1062,84 @@ $L__BB0_2:
             ),
             ""
         );
+        // A counter that starts elsewhere, a wait in every pass but the first, one behind the second, one under a
+        // predicate, and a load on the branch's way around it.
+        for (a, b) in [
+            ("mov.b64 \t%rd10, 0", "mov.b64 \t%rd10, %rd7"),
+            ("mov.b64 \t%rd10, 0", "mov.b64 \t%rd10, 1"),
+            ("setp.ne.b64 \t%p1, %rd10, 0", "setp.eq.b64 \t%p1, %rd10, 0"),
+            ("setp.ne.b64 \t%p1, %rd10, 0", "setp.ne.b64 \t%p1, %rd10, 1"),
+            (
+                "setp.ne.b64 \t%p1, %rd10, 0",
+                "setp.ne.b64 \t%p1, %rd7, %rd3",
+            ),
+            ("$L__BB0_2:", "\tld.global.b32 \t%r9, [%rd2];\n$L__BB0_2:"),
+            (
+                "\t@%p1 bra \t$L__BB0_2;\n\tgriddepcontrol.wait;",
+                "\t@%p3 griddepcontrol.wait;",
+            ),
+        ] {
+            assert!(
+                with(a, b).contains("of a written slice ahead of the wait"),
+                "{b}"
+            );
+        }
+        // A second loop's counter, in bytes from where the first one ended.
+        let guard = "setp.ne.b64 \t%p1, %rd10, 0";
+        for (step, against) in [
+            ("mul.lo.s64 \t%rd11, %rd10, 544", "0"),
+            ("add.s64 \t%rd11, %rd10, %rd12", "%rd10"),
+        ] {
+            let bytes = format!(
+                "mov.b64 \t%rd12, %rd10;\n\t{step};\n\tsetp.ne.b64 \t%p1, %rd11, {against}"
+            );
+            assert_eq!(with(guard, &bytes), "", "{step}");
+            assert!(
+                with(
+                    guard,
+                    &bytes
+                        .replace("%rd12, %rd10", "%rd12, 8")
+                        .replace("%rd10, 544", "%rd12, 544")
+                )
+                .contains("ahead of the wait"),
+                "{step}"
+            );
+        }
+        // The other forms of a load, 64 bits of memory in an address, a store and a call.
+        let plain = "ld.global.b32 \t%r6, [%rd6]";
+        assert_eq!(with(plain, "ld.volatile.global.b32 \t%r6, [%rd6]"), "");
+        let early = "ld.global.nc.b128 \t%rq1, [%rd3+16];";
+        for op in ["ld.volatile.global.b32", "ld.global.b32", "ld.b32"] {
+            let more = format!("{early}\n\t{op} \t%r8, [%rd2];");
+            assert!(with(early, &more).contains("ahead of the wait"), "{op}");
+        }
+        let spilled = with(
+            "mul.wide.u32 \t%rd8, %r1, 4",
+            "ld.local.b64 \t%rd8, [%SP+8]",
+        );
+        assert!(spilled.contains("followed to nothing"));
+        let trigger = "\tgriddepcontrol.launch_dependents;";
+        for op in [
+            "st.global.b32 \t[%rd3], %r1",
+            "st.relaxed.gpu.b32 [%rd3], %r1",
+            "atom.global.add.u32 \t%r9, [%rd3], 1",
+        ] {
+            for at in [early, trigger] {
+                let stored = with(at, &format!("{at}\n\t{op};"));
+                assert!(stored.contains("a store ahead of the wait"), "{op}");
+            }
+        }
+        let called = with("\tret;", "\tcall.uni (), helper, (param0);\n\tret;");
+        assert!(called.contains("a call"));
+        // A walk of no pass.
+        let none = TEXT
+            .replace("$L__BB0_1:", "\t@%p4 bra \t$L__BB0_3;\n$L__BB0_1:")
+            .replace(
+                "\tret;",
+                "$L__BB0_3:\n\tst.global.b32 \t[%rd7], %r9;\n\tld.volatile.global.b32 \t%r9, [%rd7];\n\tret;",
+            )
+            .replace(trigger, &format!("{trigger}\n\tld.global.nc.b32 \t%r8, [%rd1];"));
+        assert_eq!(faults(&TINY, &none), [""; 0]);
         let swapped = Early {
             settled: &[0, 1],
             written: &[],
@@ -935,20 +1164,36 @@ $L__BB0_2:
             ..TINY
         };
         assert!(faults(&unread, &TEXT.replace(".nc", "")).len() == 1);
-        // The second address by its distance from the weight's: both slices', and two loads of it.
-        let both = TEXT.replace("mul.wide.u32 \t%rd8, %r1, 4", "sub.s64 \t%rd8, %rd3, %rd7");
+        // The second address by its distance from the weight's: both slices', and in the written one's order.
+        let far = ("mul.wide.u32 \t%rd8, %r1, 4", "sub.s64 \t%rd8, %rd3, %rd7");
+        let both = TEXT.replace(far.0, far.1);
         assert_eq!(loads(&both)[1], load(3, false, true));
-        assert_eq!((mixed(&TINY, TEXT), mixed(&TINY, &both)), (0, 0));
+        assert_eq!(with(far.0, far.1), "tiny: no load of slice 1");
         let nc = both.replace("ld.global.b32 \t%r6", "ld.global.nc.b32 \t%r6");
-        assert_eq!(mixed(&TINY, &nc), 1);
-        let ahead = both.replace("\tgriddepcontrol.wait;\n", "");
-        assert_eq!(mixed(&TINY, &ahead), 2);
+        assert!(faults(&TINY, &nc).join("").contains("no wait orders"));
+        // A pointer copied out of a register that is given the written slice's behind the copy, and one that may hold it
+        // already: over a block's start, or by an assignment under a predicate.
+        let weight = "cvta.to.global.u64 \t%rd3, %rd1";
+        let copied = |between: &str| {
+            let to = "mov.b64 \t%rd12, %rd11;\n\t@%p5 bra \t$L__BB0_4;\n\tcvta.to.global.u64 \t%rd12, %rd1;\n$L__BB0_4:\n\t\
+                      mov.b64 \t%rd11, %rd2;\n\tselp.b64 \t%rd3, 0, %rd12, %p6";
+            with(
+                weight,
+                &format!("mov.b64 \t%rd11, __device_global_0;\n{between}\t{to}"),
+            )
+        };
+        assert_eq!(copied(""), "");
+        // One of a pair that a wide register is parted into.
+        let parted = "\tmov.b64 \t%rd11, %rd2;\n\tmov.b128 \t{%rd13, %rd11}, %rq1;\n";
+        assert_eq!(copied(parted), "");
+        for between in ["$L__BB0_5:\n", "\t@%p7 mov.b64 \t%rd11, %rd2;\n"] {
+            assert!(copied(between).contains("no wait orders"), "{between}");
+        }
     }
 
     /// In the compiled early entries every load of a slice that a launch before may still write is one the wait orders,
-    /// and stands behind it; a load that may be either list's and would be wrong for the written one is one [`MIXED`]
-    /// counts. Mutants: a `still_written` out of any early entry (its loads turn `ld.global.nc`); the wait of `cols4`'s
-    /// walk behind its first pass; a slice moved to the other list of [`EARLY`]; an entry out of [`MIXED`].
+    /// and stands behind it. Mutants: a `still_written` out of any early entry (its loads turn `ld.global.nc`); the wait
+    /// of `cols4`'s walk behind its first pass; a slice moved to the other list of [`EARLY`].
     #[test]
     fn the_early_entries_read_what_a_launch_writes_behind_their_wait() {
         if !cfg!(bloomery_grid_wait) {
@@ -962,13 +1207,6 @@ $L__BB0_2:
             };
             seen.insert(e.entry);
             wrong.extend(faults(e, &text));
-            let (n, held) = (mixed(e, &text), MIXED.iter().find(|m| m.0 == name));
-            let held = held.map_or(0, |m| m.1);
-            if n != held {
-                wrong.push(format!(
-                    "{name}: {n} loads of either list's slice, {held} read in the PTX"
-                ));
-            }
         }
         assert_eq!(seen.len(), EARLY.len(), "early entries read");
         assert!(
