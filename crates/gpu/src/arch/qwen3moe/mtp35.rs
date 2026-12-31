@@ -197,6 +197,8 @@ pub struct Mtp35 {
     chain: DeviceBuffer<u32>,
     /// The chain's readback on the host.
     chain_read: TokenReadback,
+    /// The host twin of the row-list head's argmax words, where the load opened a list.
+    list_read: Option<TokenReadback>,
 }
 
 /// Where a row's token comes from.
@@ -457,6 +459,10 @@ impl Mtp35 {
             plan,
             eh_ty,
             head,
+            list_read: list
+                .as_ref()
+                .map(|list| TokenReadback::new(gpu, list.words().len()))
+                .transpose()?,
             list,
             ran: DraftHead::Full,
             borrowed,
@@ -764,9 +770,10 @@ impl Mtp35 {
 
     /// The last step's argmax token (first index on a tie): a blocking read,
     /// where a fault any launch of the step raised is [`GpuError::Fault`].
-    pub fn token(&self, gpu: &Gpu) -> Result<u32, GpuError> {
-        match (self.ran, self.list.as_ref()) {
-            (DraftHead::Rows, Some(list)) => crate::head::read_tokens(gpu, list.words())?
+    pub fn token(&mut self, gpu: &Gpu) -> Result<u32, GpuError> {
+        match (self.ran, self.list.as_ref(), self.list_read.as_mut()) {
+            (DraftHead::Rows, Some(list), Some(read)) => read
+                .fetch(gpu, list.words(), WHAT)?
                 .first()
                 .copied()
                 .ok_or_else(|| GpuError::state(WHAT, "a row-list head's readback of one id")),
