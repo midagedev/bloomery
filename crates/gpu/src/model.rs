@@ -1380,6 +1380,15 @@ impl<B: ChainBody> GpuModel<B> {
         watchdog::busy(&self.watch, watchdog::PROMPT, self.reads)
     }
 
+    /// [`GpuModel::prompt_busy`] for a drafted window, whose drafts a family
+    /// launches past the guarded calls and whose verify and take-back are
+    /// guarded calls inside it. The frees hold a draft asks for
+    /// ([`Gpu::ask_frees_for_call`]) lasts to the guard's drop.
+    #[must_use]
+    pub fn window_busy(&self) -> Option<crate::EngineBusy> {
+        watchdog::busy(&self.watch, watchdog::WINDOW, self.reads)
+    }
+
     /// The engine watchdog's progress word ([`crate::watchdog`]): it moves
     /// whenever the engine thread ends a wait on the card, lands a residency
     /// boundary, finishes a token's pass inside a guarded call or ends a

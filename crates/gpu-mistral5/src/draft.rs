@@ -982,7 +982,8 @@ impl Body {
     /// On a placed load the residency boundary of the pass after the drafts is made here, once the
     /// first draft is on the card's queue: its host time (the rule, the copies' calls) runs under
     /// that draft instead of before the verify's launch, which takes it
-    /// (`Body::boundary_due`).
+    /// (`Body::boundary_due`). The frees hold that launch needs is asked for there too; it lasts to
+    /// the verify when the caller holds the window's guard over both (`GpuModel::window_busy`).
     pub fn draft(
         model: &mut GpuModel<Body>,
         pos: u32,
@@ -1006,6 +1007,7 @@ impl Body {
         k: usize,
         more: impl Fn(&[Option<f32>]) -> bool,
     ) -> Result<(Vec<u32>, Vec<Option<f32>>), GpuError> {
+        let _call = model.window_busy();
         let reads = model.reads();
         let replay = model.mode() == StepMode::Graph;
         let (gpu, w, body) = model.body_parts(WHAT)?;
@@ -1044,6 +1046,10 @@ impl Body {
                 replay,
             };
             draft.rows((gpu, w), embed, (Some(readout), at + c * rows), p, pass)?;
+        }
+        // The verify's launch needs cuda-core's frees held; asked here, the thread wakes under this draft.
+        if body.placed.is_some() {
+            gpu.ask_frees_for_call()?;
         }
         if let Some(p) = body.placed.as_mut().filter(|_| body.boundary_due) {
             body.boundary_due = false;

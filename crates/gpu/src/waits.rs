@@ -2,7 +2,7 @@
 //! (each finished wait inside a guarded engine call,
 //! [`crate::watchdog::wait_done`]), on the rows of a PLE table read from
 //! NVMe for a call (`rows::RowRead`), and on cuda-core's retirement thread
-//! reaching a call's frees gate (`capsync::hold_frees`). A server reads the totals around
+//! reaching a call's frees gate (`capsync::frees_reached`). A server reads the totals around
 //! each decode round and books the difference by the round's width. Relaxed
 //! adds only: no lock and no allocation on the engine path.
 

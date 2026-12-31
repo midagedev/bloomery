@@ -3667,9 +3667,24 @@ impl Gpu {
     /// driver's lock held, and the call's next driver call before the stores
     /// would never return ([`capsync`]'s doc). The first hold of a call waits
     /// for the cleanups the thread already started, never for this card's
-    /// streams; a hold already up costs nothing.
+    /// streams; a hold already up and reached costs a lock.
     pub(crate) fn hold_frees_for_call(&self) -> Result<(), GpuError> {
-        watchdog::hold_frees_for_call(|| capsync::hold_frees(&self.quiet))
+        self.ask_frees_for_call()?;
+        capsync::frees_reached()
+    }
+
+    /// Ask for the hold the call's pass launches take
+    /// (`Gpu::hold_frees_for_call`) without waiting for the retirement
+    /// thread: a call that has work on the card before its pass (a drafted
+    /// window) asks here, and that thread wakes under the work instead of
+    /// before the launch. Nothing when the call's hold is up; refused by
+    /// name outside a guarded call.
+    ///
+    /// # Errors
+    ///
+    /// The driver's, recording the gate's event.
+    pub fn ask_frees_for_call(&self) -> Result<(), GpuError> {
+        watchdog::hold_frees_for_call(|| capsync::ask_frees(&self.quiet))
     }
 
     /// The driver's minimum allocation granularity for device memory on this

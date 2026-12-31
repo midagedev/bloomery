@@ -259,6 +259,9 @@ impl MtpWalk {
         if let Some(t) = rnext.last_mut() {
             *t = last;
         }
+        // One guarded call over the drafts, the verify and the take-back: the frees hold asked for
+        // under the first draft is the verify's.
+        let _call = model.window_busy();
         let sure = self.sure;
         let t0 = Instant::now();
         let (mut drafts, p) = Body::draft_while(model, rpos, &rnext, kk, |p| {

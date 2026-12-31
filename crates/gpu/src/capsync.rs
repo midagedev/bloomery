@@ -36,7 +36,10 @@
 //! layer) closes the cycle above with that thread when a free starts in
 //! between. [`Frees`] keeps the thread from starting any cleanup while it is
 //! held; the engine holds it from a call's first pass launch to the call's
-//! end (`GpuModel`'s pass launches, `watchdog::hold_frees_for_call`).
+//! end (`GpuModel`'s pass launches, `watchdog::hold_frees_for_call`). The
+//! thread sleeps between its scans, so a call with work on the card before
+//! that launch asks for the hold under it ([`crate::Gpu::ask_frees_for_call`])
+//! and the launch finds the thread at its gate.
 //!
 //! A capture holds one device's shared side for its whole body; a body
 //! that also took a second device's exclusive side could meet another
@@ -243,7 +246,7 @@ pub(crate) fn capture_hold<R>(device: usize, during: impl FnOnce() -> R) -> R {
     during()
 }
 
-/// How long [`hold_frees`] waits for cuda-core's retirement thread to reach
+/// How long [`frees_reached`] waits for cuda-core's retirement thread to reach
 /// its gate: the cleanups queued ahead of it run first, each a free that
 /// waits for the device's queued work at most. A thread that does not reach
 /// the gate fails the pass launch by name, which ends the call (the server's
@@ -259,22 +262,25 @@ pub(crate) fn capture_hold<R>(device: usize, during: impl FnOnce() -> R) -> R {
 const FREES_ENTRY: Duration = Duration::from_secs(10);
 const _: () = assert!(
     FREES_ENTRY.as_secs() == 10,
-    "hold_frees' refusal names the bound in seconds"
+    "frees_reached's refusal names the bound in seconds"
 );
 
 /// A wait at the frees gate longer than this is said on stderr, once a wait.
 const FREES_SLOW: Duration = Duration::from_secs(1);
 
-/// The process's frees holds: how many are up, and the sender whose drop
-/// opens the gate the retirement thread sits in while any is.
+/// The process's frees holds: how many are up, the sender whose drop opens
+/// the gate the retirement thread sits in while any is, and what that thread
+/// says at the gate until a caller has heard it ([`frees_reached`]).
 struct FreesHeld {
     count: usize,
     open: Option<mpsc::Sender<()>>,
+    entering: Option<mpsc::Receiver<()>>,
 }
 
 static FREES: Mutex<FreesHeld> = Mutex::new(FreesHeld {
     count: 0,
     open: None,
+    entering: None,
 });
 
 /// [`FREES`]'s count, kept beside it for a reader that must not take the lock: a hold being taken
@@ -296,21 +302,21 @@ thread_local! {
 }
 
 /// cuda-core's retirement thread held: while any `Frees` of the process is
-/// up, that thread runs no cleanup — no buffer's `cuMemFree`, so none of the
+/// up and its gate is reached ([`frees_reached`]), that thread runs no
+/// cleanup — no buffer's `cuMemFree`, so none of the
 /// implicit synchronizes this module's doc names — and what was queued runs
 /// once the last one drops. The holds count: a second one, on any thread,
 /// only adds to the count. Not `Send`: the thread that took it drops it.
 #[must_use = "the retirement thread runs again as soon as the hold drops"]
 pub struct Frees(PhantomData<*const ()>);
 
-/// Hold cuda-core's retirement thread ([`Frees`]). The first hold of the
+/// Ask for a hold of cuda-core's retirement thread ([`Frees`]) without
+/// waiting for it. The first hold of the
 /// process queues a gate behind what the thread holds now, as an owner of an
 /// event recorded on `quiet` — a stream no work is ever enqueued on, so the
-/// gate waits on no stream — and returns once the thread sits in it: every
-/// cleanup it started before has ended, and it starts none until the last
-/// hold drops. Refused by name when the thread does not reach the gate in
-/// [`FREES_ENTRY`]; the gate then opens at once when it is reached.
-pub(crate) fn hold_frees(quiet: &CudaStream) -> Result<Frees, GpuError> {
+/// gate waits on no stream. The thread may still run what it held before the
+/// gate: whoever needs it held waits in [`frees_reached`] first.
+pub(crate) fn ask_frees(quiet: &CudaStream) -> Result<Frees, GpuError> {
     struct Gate {
         entered: mpsc::Sender<()>,
         open: mpsc::Receiver<()>,
@@ -334,28 +340,52 @@ pub(crate) fn hold_frees(quiet: &CudaStream) -> Result<Frees, GpuError> {
             },
             quiet,
         )?;
-        let asked = std::time::Instant::now();
-        at_gate.recv_timeout(FREES_ENTRY).map_err(|_| {
-            GpuError::state(
-                "capsync::hold_frees",
-                "cuda-core's retirement thread did not reach the frees gate within 10 s \
-                 (capsync::FREES_ENTRY): the frees queued ahead of it were still running",
-            )
-        })?;
-        let waited = asked.elapsed();
-        crate::waits::frees(waited);
-        if waited > FREES_SLOW {
-            eprintln!(
-                "[frees gate] cuda-core's retirement thread took {waited:?} to reach a call's \
-                 frees gate (the bound is {FREES_ENTRY:?})"
-            );
-        }
         held.open = Some(open);
+        held.entering = Some(at_gate);
     }
     held.count += 1;
     FREES_UP.store(held.count, Ordering::Release);
     HOLDING.with(|h| h.set(h.get() + 1));
     Ok(Frees(PhantomData))
+}
+
+/// Return once the retirement thread sits in the gate of the holds that are
+/// up ([`ask_frees`]): every cleanup it started before has ended, and it
+/// starts none until the last hold drops. Costs a lock once the thread was
+/// heard there, and nothing is waited for with no hold up. Refused by name
+/// when the thread does not reach the gate in [`FREES_ENTRY`]; the gate then
+/// opens when the asker's hold drops.
+pub(crate) fn frees_reached() -> Result<(), GpuError> {
+    let mut held = FREES.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(at_gate) = held.entering.as_ref() else {
+        return Ok(());
+    };
+    let from = std::time::Instant::now();
+    at_gate.recv_timeout(FREES_ENTRY).map_err(|_| {
+        GpuError::state(
+            "capsync::frees_reached",
+            "cuda-core's retirement thread did not reach the frees gate within 10 s \
+             (capsync::FREES_ENTRY): the frees queued ahead of it were still running",
+        )
+    })?;
+    held.entering = None;
+    let waited = from.elapsed();
+    crate::waits::frees(waited);
+    if waited > FREES_SLOW {
+        eprintln!(
+            "[frees gate] cuda-core's retirement thread took {waited:?} to reach a call's \
+             frees gate (the bound is {FREES_ENTRY:?})"
+        );
+    }
+    Ok(())
+}
+
+/// [`ask_frees`], and the wait for it.
+#[cfg(test)]
+pub(crate) fn hold_frees(quiet: &CudaStream) -> Result<Frees, GpuError> {
+    let held = ask_frees(quiet)?;
+    frees_reached()?;
+    Ok(held)
 }
 
 impl Drop for Frees {
@@ -367,6 +397,7 @@ impl Drop for Frees {
         if held.count == 0 {
             // The gate's receive ends with its sender: the thread runs on.
             held.open = None;
+            held.entering = None;
         }
     }
 }
@@ -488,5 +519,64 @@ mod tests {
             target.to_host_vec(stream).expect("the target"),
             vec![0; 1024]
         );
+    }
+
+    /// A hold is asked for without waiting for the retirement thread, and the
+    /// pass launch waits until the thread sits in its gate. The thread is
+    /// inside a cleanup that ends only when this test lets it: the ask
+    /// returns meanwhile, and the launch's hold returns after that cleanup
+    /// has ended. FAIL-first: an ask that waits is refused after
+    /// [`FREES_ENTRY`], and a launch that does not wait finds the cleanup
+    /// running.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_an_asked_frees_hold_is_waited_for_at_the_launch() {
+        crate::checkpoint::hold::require_serial_pass("capsync::tests (an asked hold)");
+        struct Slow {
+            started: mpsc::Sender<()>,
+            go_on: mpsc::Receiver<()>,
+            ended: Arc<AtomicBool>,
+        }
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                let _ = self.started.send(());
+                let _ = self.go_on.recv();
+                std::thread::sleep(Duration::from_millis(50));
+                self.ended.store(true, Ordering::Release);
+            }
+        }
+
+        let gpu = crate::Gpu::new().expect("a Gpu on device 0");
+        let (started, has_started) = mpsc::channel();
+        let (go_on, waits) = mpsc::channel();
+        let ended = Arc::new(AtomicBool::new(false));
+        let slow = Slow {
+            started,
+            go_on: waits,
+            ended: Arc::clone(&ended),
+        };
+        cuda_core::completion::retain_until_complete(slow, gpu.stream())
+            .expect("work for the retirement thread");
+        has_started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the retirement thread is in the cleanup");
+
+        let watch = Arc::new(crate::watchdog::Watch::new());
+        let call = crate::watchdog::busy(&watch, crate::watchdog::WINDOW, 0).expect("the call");
+        gpu.ask_frees_for_call()
+            .expect("asked while the thread is in the cleanup");
+        assert!(
+            !ended.load(Ordering::Acquire),
+            "the cleanup runs on: nobody let it end"
+        );
+        go_on.send(()).expect("the cleanup waits for this");
+        gpu.hold_frees_for_call().expect("the frees hold");
+        assert!(
+            ended.load(Ordering::Acquire),
+            "the launch's hold returned while a cleanup was still running"
+        );
+        drop(call);
+        gpu.settle_frees()
+            .expect("the thread runs on once the call has ended");
     }
 }
