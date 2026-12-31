@@ -416,6 +416,48 @@ pub fn resident_gemv_cols_on(
     launch(gpu, stream, g32, (None, w, name), x, m, y)
 }
 
+/// Whether [`resident_gemv_pair_on`] runs the resident weights `names` over one column as one
+/// launch: two Q8_0 sites of one width.
+#[must_use]
+pub fn gemv_pair_fits(w: &Weights, names: [&str; 2]) -> bool {
+    let width = |name: &str| match w.get(name) {
+        Some(DevWeight::Q8_0 { d, .. }) => Some(d.cols()),
+        _ => None,
+    };
+    let [a, b] = names.map(width);
+    a.is_some() && a == b
+}
+
+/// Two projections of the f32 rows `x`, each [`resident_gemv_cols_on`]'s launch at `m` columns bit
+/// for bit, without `g32`: one launch where [`gemv_pair_fits`] at one column (a grouped-query
+/// layer's K and V, whose few rows leave most of a card idle in a launch of their own), else one a
+/// projection. Returns whether the one launch ran.
+///
+/// # Errors
+/// [`resident_gemv_cols_on`]'s for either projection.
+pub fn resident_gemv_pair_on(
+    gpu: &Gpu,
+    stream: &cuda_core::CudaStream,
+    (w, names): (&Weights, [&str; 2]),
+    x: &DeviceBuffer<f32>,
+    m: usize,
+    ys: [&mut DeviceBuffer<f32>; 2],
+) -> Result<bool, GpuError> {
+    const WHAT: &str = "site::resident_gemv_pair_on";
+    if m == 1 && gemv_pair_fits(w, names) {
+        let planes = [
+            q8_0_planes(w, WHAT, names[0])?,
+            q8_0_planes(w, WHAT, names[1])?,
+        ];
+        gpu.q8f32().enqueue_q8_0_gemv_pair(stream, planes, x, ys)?;
+        return Ok(true);
+    }
+    for (name, y) in names.into_iter().zip(ys) {
+        resident_gemv_cols_on(gpu, stream, None, (w, name), x, m, y)?;
+    }
+    Ok(false)
+}
+
 /// `y = W · x` at one column for the resident weight `name`, by the site
 /// type of its resident form ([`resident_gemv_cols`] at `m` = 1): the
 /// one-column gemv of a model that names a projection and leaves its format
