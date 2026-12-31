@@ -408,6 +408,8 @@ impl Mtp35 {
             1,
             HeadNorm::Rms,
         )?;
+        let mut s = Arena::with(stream, d, 1, forms)?;
+        s.fork(gpu)?;
         Ok(Mtp35 {
             index,
             hidden,
@@ -415,7 +417,7 @@ impl Mtp35 {
             vocab,
             eps: draft.rms_eps,
             kv: KvPlanes::new(stream, &d, kv)?,
-            s: Arena::with(stream, d, 1, forms)?,
+            s,
             sp: StepParams::new(stream, false)?,
             emb: DeviceBuffer::zeroed(stream, hidden)?,
             pack: DeviceBuffer::zeroed(stream, 2 * STREAMS * hidden)?,

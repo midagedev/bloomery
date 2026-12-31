@@ -111,7 +111,11 @@ tensor: Q2_K to Q6_K, Q8_0, Q2_0, BF16, NVFP4, or IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
 output head may be Q3_K to Q6_K, Q8_0, IQ3_S, IQ4_XS or NVFP4, and its token embedding any of the head's types, IQ1_M,
 IQ2_S, IQ4_NL or BF16. Those are the types of ISTA-DASLab's
 [`GSQ-RCO`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) files; no published one has been timed
-or scored here yet. GLM-5.3's token embedding may be q4_K, q5_K or q6_K. On GLM-5.3 a
+or scored here yet. Qwen3.8-27B takes the same low-bit types in every attention, gated-delta and feed-forward weight,
+with BF16 β and α, an IQ1_M or IQ2_S token embedding and an IQ4_XS or Q4_K head. Qwen3.8-Flash-Next takes them in its
+dense weights and its shared expert, whose Q2_0, Q4_0, Q5_0 or IQ4_NL down loads as Q8_0 planes of the same values.
+Those are the types of the `GSQ-RCO` files of the two models; a routed gate·up of Q2_0 (the Flash-Next `Q2_0` file) has
+no card kernel yet, and none of the files has been timed or scored here. GLM-5.3's token embedding may be q4_K, q5_K or q6_K. On GLM-5.3 a
 layer whose down is Q6_K runs its experts on the card beside a card gate and up.
 
 **Recommended** (the configuration the maintainers' numbers in the README ran on): a 32-core AVX2 CPU with 8 DDR4

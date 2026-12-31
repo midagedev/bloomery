@@ -166,8 +166,9 @@ pub fn file_names(l: usize) -> FileNames {
 }
 
 /// The types a card projection site launches at: a projection of the normed
-/// rows or an output projection, a K-quant, Q8_0 or FP8_B128 (a checkpoint
-/// folder's FP8 projections).
+/// rows or an output projection, a K-quant, Q8_0, FP8_B128 (a checkpoint
+/// folder's FP8 projections) or a type its gemv reads in the file's blocks
+/// (the i-quants, Q2_K, Q2_0).
 const PROJ: &[SiteTy] = &[
     SiteTy::Q3K,
     SiteTy::Q4K,
@@ -175,6 +176,16 @@ const PROJ: &[SiteTy] = &[
     SiteTy::Q6K,
     SiteTy::Q8_0,
     SiteTy::Fp8B128,
+    SiteTy::Iq4Xs,
+    SiteTy::Iq1S,
+    SiteTy::Iq1M,
+    SiteTy::Iq2Xxs,
+    SiteTy::Iq2Xs,
+    SiteTy::Iq2S,
+    SiteTy::Iq3Xxs,
+    SiteTy::Iq3S,
+    SiteTy::Q2K,
+    SiteTy::Q2_0,
 ];
 /// The types a card dense FFN's gate, up and down launch at: [`PROJ`]'s but
 /// FP8_B128, and NVFP4, whose planes the gemv arm reads over the q8_1 rows and the wide
@@ -186,8 +197,29 @@ const DENSE_FFN: &[SiteTy] = &[
     SiteTy::Q6K,
     SiteTy::Q8_0,
     SiteTy::Nvfp4,
+    SiteTy::Iq4Xs,
+    SiteTy::Iq1S,
+    SiteTy::Iq1M,
+    SiteTy::Iq2Xxs,
+    SiteTy::Iq2Xs,
+    SiteTy::Iq2S,
+    SiteTy::Iq3Xxs,
+    SiteTy::Iq3S,
+    SiteTy::Q2K,
+    SiteTy::Q2_0,
 ];
-/// [`PROJ`] and F32: the types the card's β and α launch at, and those a
+/// The types the card's β and α launch at: the four K-quants, Q8_0, F32, and
+/// BF16 in the file's words.
+const RATES: &[SiteTy] = &[
+    SiteTy::Q3K,
+    SiteTy::Q4K,
+    SiteTy::Q5K,
+    SiteTy::Q6K,
+    SiteTy::Q8_0,
+    SiteTy::F32,
+    SiteTy::Bf16,
+];
+/// The K-quants, Q8_0 and F32: the types a
 /// routed layer's stacks and its shared expert are read at, which the card
 /// kernel table's entries then admit ([`plan_ffn`]); under a placed read the
 /// stacks of a layer the dispatch's launches do not run are typed as the host
@@ -213,8 +245,10 @@ pub struct Sites35 {
     pub proj: &'static [SiteTy],
     /// A dense FFN's gate, up and down.
     pub dense: &'static [SiteTy],
-    /// The routed stacks, the shared expert's parts, β and α.
+    /// The routed stacks and the shared expert's parts.
     pub stacks: &'static [SiteTy],
+    /// A delta layer's β and α.
+    pub rates: &'static [SiteTy],
     /// The gate·up launch's types: one launch reads the gate and the up of
     /// one type, whatever the lists (a gate beside another type's up is
     /// refused whatever the backend).
@@ -243,6 +277,7 @@ impl Sites35 {
         proj: PROJ,
         dense: DENSE_FFN,
         stacks: PROJ_F32,
+        rates: RATES,
         gate_up: &[SiteTy::Q4K, SiteTy::Q5K],
         down: &[SiteTy::Q4K, SiteTy::Q5K, SiteTy::Q6K],
         shared: &[
@@ -854,8 +889,8 @@ pub fn plan_delta(
             sites.proj,
             sites.requant_q8_0,
         )?,
-        beta_ty: ty_of(file, what, &beta, nv, h, sites.stacks, sites.requant_q8_0)?,
-        alpha_ty: ty_of(file, what, &alpha, nv, h, sites.stacks, sites.requant_q8_0)?,
+        beta_ty: ty_of(file, what, &beta, nv, h, sites.rates, sites.requant_q8_0)?,
+        alpha_ty: ty_of(file, what, &alpha, nv, h, sites.rates, sites.requant_q8_0)?,
         out_ty: ty_of(
             file,
             what,
@@ -968,7 +1003,7 @@ mod tests {
     use gguf::quant::GgmlType::{self, F16, F32, NVFP4, Q4_K, Q6_K, Q8_0};
     use gguf::write::TensorDecl;
     use model::arch::coverage::{
-        Q35_DENSE_FFN, Q35_PROJ, qwen35_down, qwen35_gate_up, qwen35_shared,
+        Q35_DENSE_FFN, Q35_PROJ, Q35_RATES, qwen35_down, qwen35_gate_up, qwen35_shared,
     };
     use model::arch::models::{Act, Ffn, LayerSpec, Mixer, ModelSpec, OutGate, Residual};
 
@@ -1764,6 +1799,7 @@ mod tests {
     fn the_card_projection_and_dense_ffn_lists_are_the_coverage_pins() {
         for (pin, list) in [
             (Q35_PROJ, Sites35::CARD.proj),
+            (Q35_RATES, Sites35::CARD.rates),
             (Q35_DENSE_FFN, Sites35::CARD.dense),
         ] {
             for s in SiteTy::ALL {

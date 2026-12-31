@@ -72,8 +72,9 @@ pub const QROWS: &[QRow] = &[
     QRow { ty: T::F16, name: "f16", blck: 1, bytes: 2, dequant: true, host_act: H::F32,
            card: card!(Bf16AsF32     Bf16AsF32     -       -                   -      -       -    -) },
     // q4_0 and q4_1: ggml-common.h:167-171 and :174-178 (two f16 halves for q4_1). Sized and named so
-    // a file holding them opens; no decoder and no CPU matmul here, so every use is refused by name.
-    QRow { ty: T::Q4_0, name: "q4_0", blck: 32, bytes: 18, dequant: false, host_act: H::None, card: Card::NONE },
+    // a file holding them opens; no CPU matmul and no card entry of their own. q4_0 decodes, and its
+    // codes widen to q8_0's (`requant::q8_0_exact`); q4_1 has no decoder, so every use is refused by name.
+    QRow { ty: T::Q4_0, name: "q4_0", blck: 32, bytes: 18, dequant: true, host_act: H::None, card: Card::NONE },
     QRow { ty: T::Q4_1, name: "q4_1", blck: 32, bytes: 20, dequant: false, host_act: H::None, card: Card::NONE },
     // q5_0: ggml.c:756, ggml-common.h:196-216; q5_1: ggml.c:777; q8_0: ggml.c:819, ggml-common.h:233-238
     // (one f16 d and 32 int8 codes)

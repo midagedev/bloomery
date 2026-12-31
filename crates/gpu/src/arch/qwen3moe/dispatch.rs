@@ -30,7 +30,7 @@ use super::plan::{
 };
 use super::program::{Program, Tail};
 use super::proj::{OResidArgs, QkvArgs, QkvQ6kArgs};
-use super::scratch::{Append128, Append256, AppendNorm, Arena, FlashPass, Io, KvPlanes};
+use super::scratch::{Append128, Append256, AppendNorm, Arena, Beside, FlashPass, Io, KvPlanes};
 use super::wide::{self, GEMV_COLS};
 use crate::elem::EmbedRowsArgs;
 use crate::gated_quant::GateLayout;
@@ -45,7 +45,7 @@ use crate::site::{self, Order};
 use crate::tensor::Q8Act;
 use crate::weights::{DevWeight, HEAD_TENSOR, Weights};
 use crate::{FaultSink, Gpu, GpuError};
-use cuda_core::DeviceBuffer;
+use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::quant::GgmlType;
 use model::arch::qwen3moe::names::token_embd;
 
@@ -295,7 +295,7 @@ pub(super) fn pass_launches_on(
         let mixer = match &p.mixer {
             MixerPlan::Gqa(g) if wide => {
                 // The gated flash stores the gated rows: the quantizer alone.
-                let out = if g.o_ty.kquant() || wide::flash_gates(g) {
+                let out = if wide::gates_in_quantizer(g.o_ty) || wide::flash_gates(g) {
                     wide_quants(&[g.o_ty])
                 } else {
                     1 + wide_quants(&[g.o_ty])
@@ -321,7 +321,7 @@ pub(super) fn pass_launches_on(
                 } else {
                     // The quantizer of the attention rows (a K-quant) or the
                     // f32 out gate; head 128 has no out gate.
-                    let rows = usize::from(g.kind == GqaKind::Gated256 || g.o_ty.kquant());
+                    let rows = usize::from(g.kind == GqaKind::Gated256 || reads_q8_1(g.o_ty));
                     rows + out_resid_launches(g.o_ty, m)
                 };
                 1 + qkv + 3 + out
@@ -563,14 +563,33 @@ pub(super) fn site_gemv(
     cols: Option<&mut DeviceBuffer<f32>>,
     y: &mut DeviceBuffer<f32>,
 ) -> Result<(), GpuError> {
+    site_gemv_on(c, c.gpu.stream(), (ty, name), rows, (act, x), m, cols, y)
+}
+
+/// [`site_gemv`] on `stream`, which the caller orders before the output's readers; `cols` is that
+/// stream's own scratch.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "site_gemv's operands and the stream (rust-quality R8)"
+)]
+pub(super) fn site_gemv_on(
+    c: &Ctx<'_>,
+    stream: &CudaStream,
+    (ty, name): (SiteTy, &str),
+    rows: usize,
+    (act, x): (&Q8Act, &DeviceBuffer<f32>),
+    m: usize,
+    cols: Option<&mut DeviceBuffer<f32>>,
+    y: &mut DeviceBuffer<f32>,
+) -> Result<(), GpuError> {
     const WHAT: &str = "qwen3moe::site_gemv";
     let gpu = c.gpu;
     let q35 = c.k.q35(WHAT)?;
     let Some(order) = site::kgemv_order(ty) else {
-        return site::gemv(gpu, &q35.g32, (ty, c.w, name), x, m, y);
+        return site::gemv_on(gpu, stream, &q35.g32, (ty, c.w, name), x, m, y);
     };
     let gemv = |out: &mut DeviceBuffer<f32>| {
-        site::kgemv(gpu, &q35.kgemv, (ty, c.w, name), act, c.sink, out)
+        site::kgemv_on(gpu, stream, &q35.kgemv, (ty, c.w, name), act, c.sink, out)
     };
     if m == 1 || order == Order::TokenMajor {
         return gemv(y);
@@ -580,7 +599,36 @@ pub(super) fn site_gemv(
         "the arena's row-major scratch (a K-quant site launched alone past one row)",
     ))?;
     gemv(cols)?;
-    c.k.proj.token_major.enqueue(gpu.stream(), cols, rows, m, y)
+    c.k.proj.token_major.enqueue(stream, cols, rows, m, y)
+}
+
+/// Two groups of launches that read and write nothing of each other's: `main` on the main stream
+/// and `side` on the branch of `b`, each given its stream's own row-major scratch, the main stream
+/// waiting for both on return. A launch of many bytes hides one whose time is its own walk, and two
+/// of many bytes share one ramp. Without a branch both run on the main stream, `main` first.
+pub(super) fn beside<F, S>(
+    c: &Ctx<'_>,
+    b: Option<&mut Beside>,
+    mut cols: Option<&mut DeviceBuffer<f32>>,
+    main: F,
+    side: S,
+) -> Result<(), GpuError>
+where
+    F: FnOnce(Option<&mut DeviceBuffer<f32>>) -> Result<(), GpuError>,
+    S: FnOnce(&CudaStream, Option<&mut DeviceBuffer<f32>>) -> Result<(), GpuError>,
+{
+    let Some(Beside {
+        branch,
+        cols: side_cols,
+    }) = b
+    else {
+        main(cols.as_deref_mut())?;
+        return side(c.gpu.stream(), cols);
+    };
+    let fork = branch.fork()?;
+    side(fork.stream(), side_cols.as_mut())?;
+    main(cols)?;
+    fork.join()
 }
 
 /// The buffers a shared expert run as its own dense FFN ([`shared_dense`])
@@ -674,7 +722,7 @@ pub(super) fn attn_core(
                 },
                 c.mma,
             )?;
-            if n.o_ty.kquant() {
+            if reads_q8_1(n.o_ty) {
                 gpu.enqueue_quantize_q8_1_layer(&s.attn, &mut s.act_attn[i], c.layer)?;
             }
             Ok(())
@@ -889,12 +937,21 @@ pub(super) fn attn_in(c: &Ctx<'_>, n: &GqaPlan, s: &mut Arena, m: usize) -> Resu
             k: kr,
             v,
             cols,
+            beside: b,
             ..
         } = s;
         let x = (&act_x[i], &*normed);
-        site_gemv(c, (n.q_ty, &n.attn_q), d.q_rows, x, m, cols.as_mut(), q)?;
-        site_gemv(c, (n.k_ty, &n.attn_k), d.kv_len(), x, m, cols.as_mut(), kr)?;
-        site_gemv(c, (n.v_ty, &n.attn_v), d.kv_len(), x, m, cols.as_mut(), v)?;
+        beside(
+            c,
+            b.as_mut(),
+            cols.as_mut(),
+            |cols| site_gemv(c, (n.q_ty, &n.attn_q), d.q_rows, x, m, cols, q),
+            |on, mut cols| {
+                let k = (n.k_ty, n.attn_k.as_str());
+                site_gemv_on(c, on, k, d.kv_len(), x, m, cols.as_deref_mut(), kr)?;
+                site_gemv_on(c, on, (n.v_ty, &n.attn_v), d.kv_len(), x, m, cols, v)
+            },
+        )?;
     }
     Ok(())
 }
@@ -940,7 +997,7 @@ pub(super) fn attn_out(c: &Ctx<'_>, n: &GqaPlan, s: &mut Arena, m: usize) -> Res
     // rows. A K-quant one reads `act_attn`, so its f32 operand is unused.
     let rows = match n.kind {
         GqaKind::Neox128 | GqaKind::Head128 { .. } => &*attn,
-        GqaKind::Gated256 if n.o_ty.kquant() => &*attn,
+        GqaKind::Gated256 if reads_q8_1(n.o_ty) => &*attn,
         GqaKind::Gated256 => gated_rows.as_ref().ok_or(GpuError::state(
             "qwen3moe::attention",
             "the arena's gated rows",
@@ -1025,7 +1082,7 @@ fn norm_128(
         n.flash,
         c.mma,
     )?;
-    if n.o_ty.kquant() {
+    if reads_q8_1(n.o_ty) {
         gpu.enqueue_quantize_q8_1_layer(&s.attn, &mut s.act_attn[i], c.layer)?;
     }
     Ok(())
@@ -1074,7 +1131,7 @@ fn gated_256(
         n.flash,
         c.mma,
     )?;
-    if !n.o_ty.kquant() {
+    if !reads_q8_1(n.o_ty) {
         let gated = s
             .gated_rows
             .as_mut()
@@ -1343,6 +1400,7 @@ fn slots_down(
             glu,
             cols,
             h,
+            beside: b,
             ..
         } = s;
         let g = glu.as_mut().ok_or(GpuError::state(
@@ -1350,8 +1408,13 @@ fn slots_down(
             "the arena's gate and up rows (an unfused gate·up)",
         ))?;
         let x = (&act_ffn[i], &*normed);
-        site_gemv(c, (n.gate_ty, &n.gate), d.ff, x, m, cols.as_mut(), &mut g.g)?;
-        site_gemv(c, (n.up_ty, &n.up), d.ff, x, m, cols.as_mut(), &mut g.u)?;
+        beside(
+            c,
+            b.as_mut(),
+            cols.as_mut(),
+            |cols| site_gemv(c, (n.gate_ty, &n.gate), d.ff, x, m, cols, &mut g.g),
+            |on, cols| site_gemv_on(c, on, (n.up_ty, &n.up), d.ff, x, m, cols, &mut g.u),
+        )?;
         gpu.elem()
             .enqueue_swiglu(stream, &g.g, &g.u, m * slots * d.ff, h)?;
     }

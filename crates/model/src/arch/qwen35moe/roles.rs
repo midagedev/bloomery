@@ -210,7 +210,8 @@ pub fn classify(split: &Split, hp: &Hparams) -> Result<ModelTensors, PlacementEr
     // every layer; otherwise both are widened before joining. Every other one
     // (the convs, the injects, the parts of its joined beta/alpha stack) is
     // read as f32 values;
-    // Qwen3.5's body reads only its embedding in its words (a checkpoint folder's table as stored).
+    // Qwen3.5's body reads its embedding (a checkpoint folder's table as stored) and a delta layer's
+    // beta and alpha, two sites of its own, in their words.
     const WORDS: fn(&crate::placement::ModelTensor) -> bool = |t| {
         let stem = block_stem(&t.name, usize::MAX).map_or(t.name.as_str(), |(_, stem)| stem);
         matches!(
@@ -261,7 +262,11 @@ pub fn classify(split: &Split, hp: &Hparams) -> Result<ModelTensors, PlacementEr
         (Variant::Qwen4Exp, false) => |t| {
             WORDS(t) && t.role != Role::Router && !t.name.ends_with(".ffn_gate_inp_shexp.weight")
         },
-        _ => |t| t.name == "token_embd.weight",
+        _ => |t| {
+            t.name == "token_embd.weight"
+                || t.name.ends_with(".ssm_beta.weight")
+                || t.name.ends_with(".ssm_alpha.weight")
+        },
     };
     Ok(model)
 }

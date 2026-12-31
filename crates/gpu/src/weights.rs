@@ -2743,8 +2743,9 @@ fn upload_rows_in(
         }
         CardFormat::Q8_0Planes if t.ty != GgmlType::Q8_0 => {
             // A file type that is not Q8_0 (the card format's by role: a q6_K hyper-connection
-            // matrix): its f32 dequantization quantized to Q8_0 blocks on the host, which then
-            // upload as a Q8_0 file tensor's do. The ring says the change in one line, when it finishes.
+            // matrix, a shared expert's 640-value down): its f32 dequantization quantized to Q8_0
+            // blocks on the host, or its own codes and scale where a Q8_0 block holds them exactly
+            // (`gguf::requant::q8_0_exact`), which then upload as a Q8_0 file tensor's do. The ring says the change in one line, when it finishes.
             let flat = flat_of(src, take)?;
             let started = Instant::now();
             let q8 = gguf::requant::q8_0_of_rows(t.ty, &flat, rows, k)

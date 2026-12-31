@@ -786,6 +786,79 @@ fn a_q6_k_hyper_connection_matrix_plans_as_the_q8_0_planes_it_is_requantized_to(
     );
 }
 
+/// A shared expert matrix of a site launched by name (`bf16_words` names it) loads as Q8_0 planes of its
+/// own values where no by-name entry reads its type at its width: Q4_0 and IQ4_NL at any width, Q5_0 and
+/// Q2_0 at 640 values a row (Qwen3.8-Flash-Next's down: 2,560 rows, 1,638,400 B of codes and 102,400 B of
+/// scales), which are not whole super-blocks of 256. The planes hold the file's values, so none is listed
+/// in `requantized()`. A Q2_0 or Q5_0 matrix of whole super-blocks keeps its type's own format, and so
+/// does each of the four on a model whose program names no such site. Mutants: `widens_to_q8_0` false
+/// (left `Some(KQuant)`, or `None` for q4_0); its `read` term dropped (the 512-wide q2_0 widens);
+/// `requantizes` without `q8_0_exact` (four entries listed).
+#[test]
+fn a_shared_down_of_640_values_a_row_plans_as_the_q8_0_planes_of_its_own_values() {
+    use CardFormat::{KQuant, Q5_0, Q8_0Planes};
+    let down = |ty: GgmlType, k: u64| ModelTensor {
+        name: "blk.0.ffn_down_shexp.weight".into(),
+        shard: 0,
+        layer: Some(0),
+        role: Role::SharedExpert,
+        ty,
+        dims: vec![k, 2560],
+        file_bytes: k * 2560 / ty.blck_size().unwrap() * ty.type_size().unwrap(),
+        gathered_rows: None,
+    };
+    let mut model = layered(1);
+    model.bf16_words = |t| t.role == Role::SharedExpert;
+    let exact = [
+        GgmlType::Q4_0,
+        GgmlType::Q5_0,
+        GgmlType::Q2_0,
+        GgmlType::IQ4_NL,
+    ];
+    for ty in exact {
+        let t = down(ty, 640);
+        assert_eq!(model.card_format(&t), Some(Q8_0Planes), "{ty}");
+        assert!(Q8_0Planes.holds(ty), "{ty}");
+        model.tensors.push(t);
+        let i = model.tensors.len() - 1;
+        let row = whole_on_card(i, &model.tensors[i], 0, &model).expect("a whole card row");
+        assert_eq!(
+            row.segments
+                .iter()
+                .map(|s| (s.device, s.format, s.resident_bytes))
+                .collect::<Vec<_>>(),
+            [(
+                Device::Card(0),
+                Format::Card(Q8_0Planes),
+                1_638_400 + 102_400
+            )],
+            "{ty}"
+        );
+    }
+    assert_eq!(model.requantized(), []);
+    for (ty, want) in [
+        (GgmlType::Q4_0, Some(Q8_0Planes)),
+        (GgmlType::IQ4_NL, Some(Q8_0Planes)),
+        (GgmlType::Q2_0, Some(KQuant)),
+        (GgmlType::Q5_0, Some(Q5_0)),
+    ] {
+        assert_eq!(model.card_format(&down(ty, 512)), want, "{ty} at 512");
+    }
+    // Types q8_0 planes do not hold exactly keep their own format at 640 values.
+    assert_eq!(
+        model.card_format(&down(GgmlType::Q5_1, 640)),
+        Some(CardFormat::Q5_1)
+    );
+    model.bf16_words = |_| false;
+    for ty in exact {
+        assert_eq!(
+            model.card_format(&down(ty, 640)),
+            CardFormat::of(ty),
+            "{ty}: a program without by-name sites"
+        );
+    }
+}
+
 /// An index pool's f32 projection plans as the Q8_0 planes its kernels read, and is listed in
 /// `requantized()`; an f32 tensor of any other role, a selector's head weights among them, keeps its
 /// values, and a pool projection the file holds as q8_0 is no requantization. The 128 x 128

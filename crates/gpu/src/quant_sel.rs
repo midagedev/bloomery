@@ -68,6 +68,7 @@ use crate::kquant::sel::{
 };
 use crate::kquant::walk::{Q4k, SbDecode, row_dot, store_token_major};
 use crate::kquant::{Q5k, Q8_0};
+use crate::raw_cols::RawColsKernels;
 use crate::{DeviceTensor, Q8Act, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread};
@@ -1239,6 +1240,8 @@ macro_rules! quant_sel_module {
             row_prefetch: bool,
             /// [`crate::reads_once`] of the context's device.
             pub(crate) read_once: bool,
+            /// The raw types' entries of a dense matrix over several columns.
+            raw_cols: RawColsKernels,
         }
 
         impl $S {
@@ -1264,6 +1267,7 @@ macro_rules! quant_sel_module {
                     _fault: fault,
                     row_prefetch: crate::row_prefetch(ctx)?,
                     read_once: crate::reads_once(ctx)?,
+                    raw_cols: RawColsKernels::load(ctx)?,
                 })
             }
 
@@ -1925,10 +1929,12 @@ impl QuantSelKernels {
 
     /// `y = w · act` for a dense matrix of a type whose dense launch is the down
     /// `_sel` over one expert, over the `act.m()` columns `act`, token-major:
-    /// [`QuantSelKernels::enqueue_gemv_q5k_dense`] for Q5_K, the raw-block down of
-    /// `ty` ([`QuantSelKernels::enqueue_gemv_sel`]) for the others, a slot a column;
-    /// a type with neither is refused by name. `one` holds the expert's id, 0, for
-    /// each column; an id past it raises on `fault`. Asynchronous, allocation-free,
+    /// [`QuantSelKernels::enqueue_gemv_q5k_dense`] for Q5_K; for the others the raw-block
+    /// down of `ty` ([`QuantSelKernels::enqueue_gemv_sel`]) at one column, and past it the
+    /// entry that reads each weight once for all of them ([`RawColsKernels::enqueue`]), the
+    /// same bits a column; a type with neither is refused by name. `one` holds the expert's id, 0, for
+    /// each column; a `_sel` launch raises an id past it on `fault`, and the entries that read each
+    /// weight once read no id. Asynchronous, allocation-free,
     /// capturable.
     pub fn enqueue_gemv_one_expert(
         &self,
@@ -1940,6 +1946,9 @@ impl QuantSelKernels {
     ) -> Result<(), GpuError> {
         if ty == GgmlType::Q5_K {
             return self.enqueue_gemv_q5k_dense(stream, (w, act, one), fault, y);
+        }
+        if act.m() > 1 && RawColsKernels::reads(ty) {
+            return self.raw_cols.enqueue(stream, ty, (w, act), y);
         }
         let down = SelDown {
             w,

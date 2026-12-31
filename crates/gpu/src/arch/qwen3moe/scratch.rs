@@ -27,6 +27,7 @@ use crate::flash_gqa::{
 };
 use crate::flash_gqa_prefill::{FlashGqaPrefill, GqaPrefillArgs, GqaPrefillQ8Args, QueryNorm};
 use crate::gemm::GEMM_MAX_SLOTS;
+use crate::graph::Branch;
 use crate::kv_format::KvQ8;
 use crate::linear::{self, LinearShape};
 use crate::route_softmax::{MAX_TOKENS, RouterDims, RouterOut};
@@ -2128,6 +2129,9 @@ pub(super) struct Arena {
     /// more than one row (`Forms::cols` values a column); `None` on a
     /// one-row arena.
     pub(super) cols: Option<DeviceBuffer<f32>>,
+    /// The second stream the gemv arm's sites launched alone run on beside the main one
+    /// (`dispatch::beside`); `None` on an arena whose walk stays on one stream.
+    pub(super) beside: Option<Beside>,
     /// The gemv arm's buffers of a layer that keeps its shared expert apart
     /// (`Forms::apart`); `None` on a chain whose every layer joins it.
     pub(super) apart: Option<ApartRows>,
@@ -2637,7 +2641,29 @@ pub(super) unsafe fn cells_view<T>(
     unsafe { WindowMut::from_raw(ptr, len, parent.context()) }
 }
 
+/// A second stream of the gemv arm, with the scratch its launches may not share with the main
+/// stream's (`dispatch::beside`).
+pub(super) struct Beside {
+    pub(super) branch: Branch,
+    /// [`Arena::cols`] of the branch's own sites.
+    pub(super) cols: Option<DeviceBuffer<f32>>,
+}
+
 impl Arena {
+    /// Give the arena its second stream, a branch of `gpu`'s. Load-time only.
+    pub(super) fn fork(&mut self, gpu: &crate::Gpu) -> Result<(), GpuError> {
+        let cols = self
+            .cols
+            .as_ref()
+            .map(|c| DeviceBuffer::zeroed(gpu.stream(), c.len()))
+            .transpose()?;
+        self.beside = Some(Beside {
+            branch: Branch::new(gpu.stream_handle())?,
+            cols,
+        });
+        Ok(())
+    }
+
     /// Allocate the arena of a chain of fused K-quant sites for `d` and up
     /// to `rows` tokens ([`Forms::KQUANT`]). Load-time only.
     pub(super) fn new(stream: &CudaStream, d: Dims, rows: usize) -> Result<Arena, GpuError> {
@@ -2742,6 +2768,7 @@ impl Arena {
                 .apart
                 .map(|_| ApartRows::new(stream, &d, narrow))
                 .transpose()?,
+            beside: None,
             media: None,
             dims: d,
             rows,
@@ -2832,6 +2859,11 @@ impl Arena {
                 .as_ref()
                 .map_or(0, |g| g.g.num_bytes() + g.u.num_bytes())
             + self.cols.as_ref().map_or(0, DeviceBuffer::num_bytes)
+            + self
+                .beside
+                .as_ref()
+                .and_then(|b| b.cols.as_ref())
+                .map_or(0, DeviceBuffer::num_bytes)
             + self.apart.as_ref().map_or(0, ApartRows::bytes)
             + self.route.bytes()
             + acts.map(Q8Act::device_bytes).sum::<usize>()
