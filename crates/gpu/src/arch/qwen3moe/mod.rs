@@ -75,7 +75,7 @@ pub use mtp35::{
 };
 pub use mtp38::{
     BorrowedPlanes, DraftRows38, MTP_GRAPH_ROWS, MTP_ROWS, MTP_STORE_ROWS_LEAST,
-    MTP_STORE_ROWS_MOST, Mtp38, MtpNode, MtpTaps, TargetRows, walk_launches,
+    MTP_STORE_ROWS_MOST, Mtp38, MtpNode, MtpTaps, RowsOut, TargetRows, walk_launches,
 };
 pub use narrow_tap::NarrowSite;
 pub use placed::{Placed, WideRoute, WideRouteLayer};

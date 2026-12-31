@@ -119,8 +119,8 @@ use super::image::{
     MediaCarrier, MediaRows, imrope_sections, media_call, section_order, window_spans,
 };
 use super::mtp38::{
-    CHAIN_PAIRS, DraftRows38, DraftSeq38, Mtp38, MtpCtx, MtpKey, MtpTaps, StoreBlock, Target38,
-    TargetRows, check_target_rows,
+    CHAIN_PAIRS, DraftRows38, DraftSeq38, Mtp38, MtpCtx, MtpKey, MtpTaps, RowsOut, StoreBlock,
+    Target38, TargetRows, check_target_rows,
 };
 use super::narrow_tap::{NarrowSite, NarrowTaps38};
 use super::plan::beta_alpha;
@@ -2988,7 +2988,7 @@ impl Body38 {
                 DraftFeed::Rows(f) => (f.tokens.len(), false),
                 DraftFeed::Own { .. } => (1, true),
             };
-            self.ensure_mtp_key(gpu, w, MtpKey { m, own, head })?;
+            self.ensure_mtp_key(gpu, w, MtpKey::of(m, own, head, RowsOut::All))?;
         }
         let Body38 {
             mtp,
@@ -3014,6 +3014,7 @@ impl Body38 {
             feed,
             head,
             mode,
+            RowsOut::All,
         )
     }
 
@@ -3093,27 +3094,12 @@ impl Body38 {
         mode: WalkMode,
     ) -> Result<Proposal, GpuError> {
         if mode == WalkMode::Graph && self.mtp.is_some() {
+            let key = |m, own| MtpKey::of(m, own, head, RowsOut::Last);
             if let DraftFeed::Rows(f) = refresh {
-                self.ensure_mtp_key(
-                    gpu,
-                    w,
-                    MtpKey {
-                        m: f.tokens.len(),
-                        own: false,
-                        head,
-                    },
-                )?;
+                self.ensure_mtp_key(gpu, w, key(f.tokens.len(), false))?;
             }
             if own > 0 {
-                self.ensure_mtp_key(
-                    gpu,
-                    w,
-                    MtpKey {
-                        m: 1,
-                        own: true,
-                        head,
-                    },
-                )?;
+                self.ensure_mtp_key(gpu, w, key(1, true))?;
             }
         }
         let Body38 {
@@ -8397,7 +8383,7 @@ impl SlotDraft<TargetRows> for Body38 {
         _: &ChainBlock,
         (at, m): (usize, usize),
     ) -> Result<(), GpuError> {
-        self.mtp_with(gpu, w, |d, c| d.attend(c, at, m))
+        self.mtp_with(gpu, w, |d, c| d.attend(c, at, m, 0))
     }
 
     fn chain_out(
