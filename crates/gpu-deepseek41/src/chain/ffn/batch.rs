@@ -3035,7 +3035,7 @@ impl FfnPiece {
                         gpu.stream(),
                         &ids,
                         &b.map_row,
-                        GateUp::Grouped(gty, [s.gate, s.up], &gemm.act_x),
+                        GateUp::Grouped([gty; 2], [s.gate, s.up], &gemm.act_x),
                         DownW::Grouped(
                             dty,
                             s.down,

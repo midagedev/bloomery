@@ -53,6 +53,9 @@ pub fn main(seat: &Seat) -> ExitCode {
         }
         return refuse(Code::Usage, e);
     }
+    if let Err(e) = model_file::name_engram(&rest) {
+        return refuse(Code::Usage, e);
+    }
     if let Err(e) = serve::preflight::driver(&start::driver_found()) {
         return refuse(Code::NoDevice, e.into());
     }

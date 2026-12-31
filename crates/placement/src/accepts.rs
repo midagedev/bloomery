@@ -578,6 +578,20 @@ pub const fn ds41_pair(gate_up: GgmlType, down: GgmlType, tier: bool) -> bool {
     }
 }
 
+/// The first of a layer's routed stacks, of `types` in stack order, that
+/// V4.1's one-pass prompt read (`BLOOMERY_PREFILL_BULK`) does not run; `None`
+/// where it runs the layer. The pass runs every stack, resident or streamed,
+/// through the grouped GEMM, each in its own type, so each of the three is one
+/// that GEMM has an entry for: neither a layer's gate and up nor two layers
+/// need share a type, and [`ds41_pair`] is no rule of it. A stack whose GEMM
+/// reads 32-value blocks takes another activation form, which the pass does
+/// not make.
+#[must_use]
+pub fn ds41_bulk_refuses(types: [GgmlType; 3]) -> Option<usize> {
+    let runs = |ty: &GgmlType| kernels::gemm(*ty).is_some_and(|e| !kernels::gemm_reads_blocks32(e));
+    types.iter().position(|ty| !runs(ty))
+}
+
 /// Program `p`'s layer rule over the gate·up and down types, where its leg
 /// has one beyond its arms ([`RoutedRule::Leg`]'s `pair`).
 #[must_use]
@@ -1358,6 +1372,36 @@ mod tests {
                     "{ty} with a {down} down on a tier"
                 );
                 assert!(!ds41_fused([ty, ty, down]), "{ty} is not the fused gate·up");
+            }
+        }
+    }
+
+    /// V4.1's one-pass prompt read by its own words: a layer of any three of
+    /// the K-quants and I-quants spelled out here runs, a gate and up of two
+    /// types and the pairs the card leg leaves to the host among them, and a
+    /// stack of any other type is named by its place, the first of them where
+    /// there are more. Mutants, each red here: the rule held to
+    /// [`ds41_fused`] (every I-quant layer is refused), the 32-value entries
+    /// let through (a Q8_0 stack runs), the up left unread (an F16 up runs),
+    /// the last refused stack named in place of the first.
+    #[test]
+    fn ds41_bulk_runs_every_mix_the_grouped_gemm_reads() {
+        use GgmlType::{
+            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS, Q3_K, Q4_K, Q5_K, Q6_K,
+        };
+        let reads = [
+            Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS,
+        ];
+        for gate in types() {
+            for up in types() {
+                for down in types() {
+                    let layer = [gate, up, down];
+                    assert_eq!(
+                        ds41_bulk_refuses(layer),
+                        layer.iter().position(|ty| !reads.contains(ty)),
+                        "{layer:?}"
+                    );
+                }
             }
         }
     }

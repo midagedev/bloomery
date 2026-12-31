@@ -1,0 +1,23 @@
+# Result (2026-12-31, tools of the day and not this card's leased A/B; two asks a depth): 16,384 ids 2,420 / 2,537 -> 2,415 / 2,517 tok/s,
+# 32,000 ids 2,765 / 2,821 -> 2,748 / 2,795: inside the band. The first ask of 8,302 ids reads 700 to 1,230 on either build.
+# Round bulkiq, the no-loss half: our DeepSeek-V4.1-Flash-1214-Q3_K_M (Q8_0 Engram), base tree against this one, same settings as bulkiq-iq.card.
+# Paper [derived]: 0 %. The pass's launches, their types, the rows, the slots lent and the bytes copied are the same: the Q3_K gate and up and the
+# Q4_K or Q5_K down reach the same grouped GEMM entries by the stack's own type where they came by the gate's. A stack's window is a few
+# words shorter where a row is not whole words, which no type of this file has. Host work a layer: three table reads.
+# Timeline, a layer of 8,302 rows, ms: lane 64, host 122, GEMM 33, front 25: the host bounds it, and nothing of the host's side changed.
+# Wall [derived]: eight loads and four rounds of 2 x 40 s of requests: about 6 min and the loads.
+kind: noninf
+question: does our Q3_K_M read a long prompt at the base's rate after the pass took every type the grouped GEMM reads?
+term: pp tok/s @ n=128, depth 16384, DeepSeek-V4.1-Flash-1214-Q3_K_M (Q8_0 Engram), RTX 5090, bloomery-serve --ctx-size 65536, (new - base) / base
+unit: %
+predict: -1..+1
+rounds: 4
+sd: 1.1 % two servers of one build read a 16K prompt at 1,401 and 1,422 tok/s (docs/serving.md)
+margin: 4.0 % the work is held exactly by the two logs' pass lines (rows, experts copied and summed, bytes); the rate only looks for a slip on
+  the host side, and four rounds resolve no less
+condition: one lease, one server an arm and a round (DEPTH_SERVE_FOLD=depths), both arms on the same plan; at each depth the two arms' pass
+  lines name the same rows, slots lent, experts copied and bytes; no [cold], [cpu-busy] or [other-busy] row in a mean
+decide-in: land it
+decide-below: read the pass lines' ms by term on both arms; a loss in the host's or the lane's term is this change's, and it does not land until
+  it is found
+decide-above: scatter, not a gain: nothing here makes it faster; quote no number from it

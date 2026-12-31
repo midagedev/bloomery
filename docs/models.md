@@ -5,7 +5,7 @@
 | Model | Recommended file | How it runs |
 |---|---|---|
 | Amazon Ergo | [`Amazon-Ergo-mixed`](https://huggingface.co/midagedev/Amazon-Ergo-GGUF) (midagedev: our unofficial GGUF, 336.04 GB in 13 shards, written by `bloomery-quantize` from ggml-org's MXFP4 file with an importance matrix the engine collected on Ergo's own decode steps; the routed stacks Q3_K, IQ2_XXS and IQ1_S, the trunk Q8_0) | the trunk and part of the routed experts on the card, the host tier beside it, and the experts the host's RAM cannot hold paged from NVMe (`ergo` seat, by name `amazon-ergo`: one slot, a prompt read in passes of 512 rows, no prompt cache). One RTX 5090 with 251 GiB of RAM ran it. |
-| DeepSeek-V4.1-Flash | [`bq3km`](https://huggingface.co/midagedev/DeepSeek-V4.1-Flash-1017-GGUF) (midagedev: a Q3_K_M layout made with bloomery's own imatrix, closer to the reference than vcruz305's `Q3_K_M` at the same speed) | GPU + CPU experts; 256 GB of RAM, or less with the NVMe expert tier |
+| DeepSeek-V4.1-Flash | [`bq3km`](https://huggingface.co/midagedev/DeepSeek-V4.1-Flash-1017-GGUF) (midagedev: a Q3_K_M layout made with bloomery's own imatrix, closer to the reference than vcruz305's `Q3_K_M` at the same speed); for a PC with 128 GB of RAM, [`GSQ-RCO IQ1_M`](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) (ISTA-DASLab, of the 1214 checkpoint) with the repo's Engram file beside its shards or named by `--ple` ([`serving.md`](serving.md#1-start-a-server)) | GPU + CPU experts; 256 GB of RAM, or less with the NVMe expert tier; 128 GB holds `IQ1_M` ([below](#deepseek-v41-flash-by-host-ram)) |
 | GLM-5.4 | [`IQ2_XXS`/`Q3_K`](https://huggingface.co/midagedev/GLM-5.4-GGUF) (midagedev: our unofficial GGUF, 240 GB in 6 shards, written by `bloomery-quantize` from [zai-org's weights](https://huggingface.co/zai-org/GLM-5.4) with an importance matrix the engine collected ([quantize.md](quantize.md#glm-54)): the routed gates and ups IQ2_XXS, the downs Q3_K, the trunk Q4_K_M). It opens in bloomery 0.4.16 or later and in llama.cpp's main branch from 2026-12-24. Another publisher's GGUF in the same form (`glm-loop`) is read too, in the types [quantize.md](quantize.md#glm-54) names; none has been run | GPU + CPU experts, one slot (`glmloop` seat, by name `glm-5.4`); text only, no draft. One RTX 5090 with 251 GiB of RAM ran it |
 | Ling-3.3-flash | [`IQ2_XXS`/`Q3_K`](https://huggingface.co/midagedev/Ling-3.3-flash-GGUF) (midagedev: our unofficial GGUF, 183.2 GB in 12 shards, written by `bloomery-quantize` from [inclusionAI's weights](https://huggingface.co/inclusionAI/Ling-3.3-flash) ([quantize.md](quantize.md#ling-33-flash-bailingmoe3)): the routed gates and ups IQ2_XXS, the downs Q3_K), with the publisher's DSpark draft `dspark-Ling-3.3-flash-Q4_K_M.gguf` (3.89 GB) beside it. It opens in bloomery 0.4.17 or later and in a llama.cpp fork (XylolabsInc/llama.cpp at `360f8500e`); llama.cpp's main does not open it | GPU + CPU experts, resident slots that decode together, four a pass (`ling33` seat; by name `ling-3.3-flash`, which downloads the draft too, or `--model ling33 -m <first shard>` for files you have) with a prompt cache and its files; text only, drafts on one slot where the draft file is beside the model. Run on one RTX 5090 (32 GB) with 256 GB of RAM |
 | GLM-5.3-Flash | [`UD-Q4_K_XL`](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) (unsloth) | GPU + CPU experts (the NVMe expert tier where RAM falls short; on an integrated GPU the card computes the tier's experts at decode); sparse attention past 2,051 positions |
@@ -158,3 +158,33 @@ From a room of about 116 GB (half the host leg) to about 238 GB the plan pages a
 file mapping. Below 116 GB it switches to the RAM arena, which caches the drive's reads, so decode runs at the drive's
 pace on every expert the arena misses. A V4.1 start under about 24 GB of room is refused by name [derived]. The rows of
 Kimi K3, Kimi K3.1 Pro, K-EXAONE-2.0 and DeepSeek-V2-Lite-Chat have no 32 GB figure.
+
+#### DeepSeek-V4.1-Flash by host RAM
+
+ISTA-DASLab's `GSQ-RCO IQ1_M` is 121 GB in five shards, and one Engram file of 110.6 GB (`IQ4_NL`) serves every build of
+the repo. Its routed experts are 80 GB of IQ1_S, 22 GB of IQ2_XXS, 6 GB each of IQ1_M and IQ2_S and 1 GB of IQ2_XS, so a
+host of 128 GB keeps in RAM what a `Q3_K_M` pages from the drive:
+
+| Host RAM | File | Decode | An 8,302-token prompt |
+|---|---|---|---|
+| 252 GB | our `Q3_K_M` of the 1214 checkpoint | 70 tok/s | 1,270 tok/s |
+| 252 GB | `GSQ-RCO IQ1_M` | 67 tok/s | 649 tok/s |
+| limited to 118 GB | our `Q3_K_M` of the 1214 checkpoint | 23 to 43 tok/s, its experts paged from NVMe | 214 tok/s |
+| limited to 118 GB | `GSQ-RCO IQ1_M` | 67 tok/s | 642 tok/s |
+
+Measured on one RTX 5090 with a Threadripper PRO 5975WX and a build of 0.4.22, `--ctx-size 32768`, one slot; decode is the
+mean over prose, code, Korean and the long prompt, or the range of their means. The limit is a memory cgroup on that
+machine: a PC with 128 GB in two memory channels reads its experts more slowly.
+
+The smaller file knows less. The same 1,034 questions to both files, thinking off, temperature 0:
+
+| | KMMLU (450) | MMLU-Pro (420) | HumanEval (164) | HumanEval+ (164) |
+|---|---|---|---|---|
+| our `Q3_K_M` | 74.7 % | 75.0 % | 96.3 % | 92.1 % |
+| `GSQ-RCO IQ1_M` | 70.2 % | 68.3 % | 96.3 % | 90.9 % |
+
+On the 870 knowledge questions, 95 were right with the `Q3_K_M` alone and 47 with the `IQ1_M` alone; the code scores do not
+tell the two apart. With RAM for every expert take the `Q3_K_M`. With 128 GB take the `IQ1_M`, for code above all.
+
+The Engram tables are not in the host RAM a plan counts. The plan places them on the drive and sets 4 GiB of host RAM
+aside for the rows in use, for a table a site and for one file of both alike.

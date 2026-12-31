@@ -426,6 +426,7 @@ mod drive {
         ResidencyPick, STEP_STATS, WARM_PROFILE,
     };
     use gguf::Split;
+    use gguf::engram::COMPANION_FLAG;
     use model::arch::deepseek41::hparams::Hparams;
     use model::arch::deepseek41::place::PlanInputs;
     use model::placement::{Machine, Plan, workstation};
@@ -445,7 +446,7 @@ mod drive {
         format!(
             "usage: generate_ds41 [--prompt-id P | --tokens a,b,c] [--depth D] [-n N] [--ctx C] \
              [--place a|gate|bp|<stage>[+<tier>…]] [--mode eager|graph] [--time [--warm W]] \
-             [--plan] [--logits] [--warm-save] [--seat-dspark] {}, or --arm SPEC [--arm SPEC ...] [--arm-sync] \
+             [--plan] [--logits] [--warm-save] [--seat-dspark] [--ple FILE] {}, or --arm SPEC [--arm SPEC ...] [--arm-sync] \
              in place of the prompt flags",
             Diag::USAGE
         )
@@ -642,6 +643,8 @@ mod drive {
                 "--ctx" => a.ctx = v.parse()?,
                 "--warm" => a.warm = Some(v.parse()?),
                 "--place" => place_flag = Some(place::parse(&v)?),
+                // `run` named the file before anything opened the model.
+                COMPANION_FLAG => {}
                 "--mode" => {
                     a.mode = match v.as_str() {
                         "graph" => StepMode::Graph,
@@ -884,6 +887,11 @@ mod drive {
             record::at_main("generate_ds41", record::GENERATE_DS41);
             return preflight(&args[1..]);
         }
+        // The model's Engram file is named before anything opens the model: `-ngl N` reads its
+        // header.
+        for w in args.windows(2).filter(|w| w[0] == COMPANION_FLAG) {
+            gguf::engram::name_companion(Path::new(&w[1]))?;
+        }
         if args.windows(2).any(|w| w[0] == "--place" && w[1] == "tp") {
             let levers = bloomery_levers::at_main(ACTS_ON)?;
             record::at_main("generate_ds41", record::GENERATE_DS41);
@@ -1033,6 +1041,9 @@ mod drive {
 
         let t = Instant::now();
         let file = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        if let Some(line) = gguf::engram::companion_line(&file)? {
+            eprintln!("{line}");
+        }
         let tier_batch = place::tier_batch(
             a.place,
             &Hparams::read(&file).map_err(|e| format!("{}: {e}", path.display()))?,

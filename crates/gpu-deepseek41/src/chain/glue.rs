@@ -69,7 +69,7 @@ use engram::{Engram, Faults, RowTable, RowTables};
 use gguf::Split;
 use gguf::engram::EngramLayout;
 use gguf::quant::GgmlType;
-use model::arch::deepseek41::hparams::{EngramGains, Hparams};
+use model::arch::deepseek41::hparams::{ENGRAM_ROWS, EngramGains, Hparams};
 use model::arch::deepseek41::names;
 use model::arch::deepseek41::plan::StepPlan;
 use model::embed::RowLayout;
@@ -1795,7 +1795,7 @@ impl StepRows {
         let (en, table_ty) = (hp.engram()?, hp.rows.engram()?);
         let (_, row_bytes) = TableRows::of(table_ty, en.key_length).ok_or_else(|| {
             refuse(format!(
-                "engram tables of {} rows of {} values: the card reads Q8_0, Q3_K, Q6_K, IQ4_NL and MXFP8 rows",
+                "engram tables of {} rows of {} values: the card reads rows of {ENGRAM_ROWS:?}",
                 table_ty, en.key_length
             ))
         })?;
@@ -2364,13 +2364,7 @@ mod tests {
             let got = input.to_host_vec(stream).expect("input");
             failures.extend(differs(&got, &want).map(|d| format!("{embd:?} input: {d}")));
         }
-        for ty in [
-            GgmlType::Q8_0,
-            GgmlType::Q3_K,
-            GgmlType::IQ4_NL,
-            GgmlType::MXFP8,
-            GgmlType::Q6_K,
-        ] {
+        for ty in ENGRAM_ROWS {
             let (table, row_bytes) = TableRows::of(ty, KEY_LEN).expect("a table format");
             let n_blocks = ROWS * row_bytes / ty.type_size().expect("sized") as usize;
             let bytes = blocks(ty, n_blocks, &mut rng);

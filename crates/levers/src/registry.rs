@@ -3581,9 +3581,11 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         "BLOOMERY_V41_ENGRAM",
         None,
         "The V4.1 Engram companion file: a set that stores its Engram tables in a GGUF of their own \
-         (`deepseek41.engram.file` names it) opens that file as a further shard of the model. Unset, \
-         the open looks for the named file beside the first shard, then in the sibling directory of \
-         the file's stem; set, this path is taken instead, and a model that needs no companion refuses it.",
+         opens that file as a further shard of the model. The servers' and `generate_ds41`'s `--ple FILE` \
+         is the same setting: naming two files is refused. Unset, the open takes the file \
+         `deepseek41.engram.file` names, beside the first shard, then in the sibling directory of the \
+         file's stem; where the header names none, the one GGUF file beside the first shard that holds \
+         the model's tables. Set, this path is taken instead, and a model that needs no companion refuses it.",
     ),
     path(
         "BLOOMERY_V41_MODEL",

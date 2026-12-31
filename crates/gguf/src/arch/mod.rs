@@ -4,7 +4,7 @@
 //! [`crate::engram`]; a model adds its table here.
 
 use crate::GgmlType;
-use crate::engram::EngramFacts;
+use crate::engram::{Companion, EngramFacts};
 use crate::facts::Fact;
 
 pub mod bailingmoe3;
@@ -23,6 +23,12 @@ pub fn engram_facts(arch: &str) -> Option<&'static EngramFacts> {
         deepseek41::ARCH => Some(&deepseek41::ENGRAM),
         _ => None,
     }
+}
+
+/// The Engram companion of every architecture that has one: what a setting
+/// given before any model is open is held to.
+pub(crate) fn companions() -> impl Iterator<Item = &'static Companion> {
+    [&deepseek41::ENGRAM].into_iter().map(|f| &f.companion)
 }
 
 /// The types a tensor of stem `stem` may carry in a file of architecture `arch`

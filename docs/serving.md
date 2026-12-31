@@ -25,6 +25,22 @@ bloomery-serve -m /path/to/Qwen3.8-Flash-Next-FP4-Local               # serve a 
 picks the seat, the engine of that model family; the [README's Use table](../README.md#use) lists them. `--model
 <seat>` names the seat yourself, and `bloomery-serve --model <seat> --help` prints the flags that seat takes.
 
+**An Engram file of its own.** Some DeepSeek-V4.1 sets keep the Engram tables, which the model looks rows up in as it
+runs, in a file beside the shards; ISTA-DASLab's GSQ-RCO builds share one. Download it with the shards and `-m` is enough:
+
+```sh
+bloomery-serve -m /models/v41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf   # the tables lie beside it
+bloomery-serve -m <first shard> --ple /data/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf    # the tables lie elsewhere
+```
+
+`--ple FILE`, llama.cpp's flag, names the file; `BLOOMERY_V41_ENGRAM` is the same setting as a variable, and naming two
+different files with them is refused, as is a path that is no file, before anything is downloaded. With neither, the start takes the file the model's header names, or the one GGUF
+beside the first shard that holds the model's tables. Two that fit, and none, are refused by name; the second says what to
+download. A file of another checkpoint, row count or row width is refused, and so is `--ple` for a model that holds its
+own tables. The checkpoint is told by the names the two files state, a date such as 1214 among them, since the tables of
+two checkpoints have one shape: where either file states no name, the file is taken. An `engram tables:` line names the file the start took. `--hf` downloads the shards and
+not this file. The tables stay on the drive and their rows are read as they are needed, so put the file on an NVMe drive.
+
 **What the start prints.** Before it listens, the start prints one line for each choice it made, on stderr: `plan`
 (which cards hold which part of the model), `ctx` (the context and why), `parallel` (the slot count), `setup` (the
 draft, slots and context of a Qwen3.8 load) and others named in later sections. Read these lines first when a start
@@ -613,8 +629,9 @@ the host's room holds only until then stay in RAM until that call, which gives u
 card's; the call's second line prints the bytes and how long the copies still waited for them.
 `BLOOMERY_PREFILL_BULK=<rows>` sets the most rows (a multiple of 512, up to 65,536), takes prompts and passes from 2,048 on, makes that host
 memory at the load, and refuses by name a load that cannot run the pass; `off` turns it off. Unset, a load that cannot lend its slots runs without the pass and says why:
-`BLOOMERY_RESIDENCY=off` or an unset residency that resolves to `off`, an expert tier card (`--place bp`), and stacks other than Q3_K gates and ups beside
-a Q4_K or Q5_K down.
+`BLOOMERY_RESIDENCY=off` or an unset residency that resolves to `off`, an expert tier card (`--place bp`), and routed experts of a type the pass does not
+read, named with the first such tensor. It reads the K-quants from Q3_K to Q6_K and the I-quants (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS), each
+layer's gate, up and down in a type of its own; Q8_0, IQ4_NL, NVFP4 and MXFP4 experts are read in the groups.
 
 **How a Hy4 prompt's attention runs.** `BLOOMERY_PROMPT_ATTENTION` takes one of two words, for Hy4-Flash and Hy4.1-Flash prompts only.
 `rows`, the default, is one launch over whole key rows on the tensor cores. `segments` runs the launches a decode step runs, and
@@ -1592,7 +1609,8 @@ One value a setting, chosen in this order:
 Two cases are not ranked. API keys add: `LLAMA_API_KEY`, `--api-key` and `--api-key-file` make one set, though a
 command-line `--api-key` or `--api-key-file` replaces the settings file's list for that flag. Two sources of one thing
 are refused by name, never picked between: the model named twice (`-m` beside `--hf`, `LLAMA_ARG_MODEL` beside
-`LLAMA_ARG_HF_REPO`, or `BLOOMERY_REF_MODEL` naming another file), `--place` beside a placement flag, and the routed
+`LLAMA_ARG_HF_REPO`, or `BLOOMERY_REF_MODEL` naming another file), V4.1's Engram file named twice (`--ple` beside
+`BLOOMERY_V41_ENGRAM` naming another file), `--place` beside a placement flag, and the routed
 experts' place named twice.
 
 ### 7.3 llama-server's environment variables
@@ -1835,7 +1853,7 @@ with the seat's usage, before `--hf` downloads anything.
 
 | Seat | `--parallel` | Several slots in one pass | `--cache-ram` | `-ub` | `--mmproj` ¹ | Its own flags |
 |---|---|---|---|---|---|---|
-| `ds41` | N or `auto` | yes, two slots a pass; the lookup draft's windows step in turn | yes | no | yes | `--cache-type-k\|-ctk` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
+| `ds41` | N or `auto` | yes, two slots a pass; the lookup draft's windows step in turn | yes | no | yes | `--ple FILE`, `--cache-type-k\|-ctk` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
 | `glm` | N or `auto` | yes, two slots a pass, drafted windows too | yes | no | yes | `--prefill batch\|steps`, `--cache-type-k\|-ctk` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |
 | `qwen38` | N or `auto` | yes, eight rows a pass, drafted and lookup windows too, except under `--place bp` | yes | 1 to 4096 | yes | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`), `--autotune on\|off` |
 | `qwen3` | N or `auto` | on a whole-card load, eight rows a pass (the recall draft's windows step in turn); a placed load steps in turn | no | a file with no routed expert | yes | `--cache-type-k\|-ctk`, `--cache-type-v\|-ctv` (`f16\|q8_0\|hq4_1\|hq4\|hq3`) |

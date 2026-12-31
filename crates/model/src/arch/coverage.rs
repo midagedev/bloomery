@@ -2426,6 +2426,13 @@ fn check_for(
         }
     }
     for t in &model.tensors {
+        if t.role == Role::EngramTable
+            && program == Some(Program::Deepseek41Chain)
+            && !super::deepseek41::hparams::ENGRAM_ROWS.contains(&t.ty)
+        {
+            let what = "engram table rows on a card";
+            at(t.layer, Need::WeightFormat { what, ty: t.ty });
+        }
         if t.role == Role::RoutedExperts {
             match program {
                 // The V4.1 chain's rule: a stack passes when some card format
@@ -3699,6 +3706,33 @@ mod tests {
             wrong.is_empty(),
             "(gate and up, down, want, got) of the cases off the rule: {wrong:#?}"
         );
+    }
+
+    /// An engram table of a type the chain's row kernels read is no item, and one of any other
+    /// type is one: the BF16 table llama.cpp's converter writes, a table nothing decodes.
+    #[test]
+    fn a_deepseek41_engram_table_is_of_a_type_the_card_reads() {
+        let items = |ty: GgmlType| {
+            let table = ModelTensor {
+                name: "per_layer_token_embd.weight".to_string(),
+                shard: 5,
+                layer: Some(1),
+                role: Role::EngramTable,
+                ty,
+                dims: vec![256, 768_022_850],
+                file_bytes: 0,
+                gathered_rows: None,
+            };
+            arch_items(Arch::Deepseek41, vec![table], "engram table rows on a card")
+        };
+        for ty in crate::arch::deepseek41::hparams::ENGRAM_ROWS {
+            assert_eq!(items(ty), vec![], "{ty}");
+        }
+        for ty in [GgmlType::BF16, GgmlType::F32, GgmlType::Q4_K, GgmlType::I32] {
+            let what = "engram table rows on a card";
+            let want = Need::WeightFormat { what, ty }.to_string();
+            assert_eq!(items(ty), vec![(Some(1), want)], "{ty}");
+        }
     }
 
     /// A routed stack of a V4.1 file passes when some card format loads its type or a fused qdot

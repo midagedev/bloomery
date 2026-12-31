@@ -8,6 +8,7 @@ use crate::graph::cu;
 use cuda_core::{
     CudaContext, CudaEvent, CudaStream, DeviceBuffer, DeviceCopy, PinnedHostBuffer, sys,
 };
+use runtime::words::stream_words;
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, align_of, size_of};
 use std::ops::{Deref, DerefMut};
@@ -927,6 +928,8 @@ impl<T, const N: usize> Drop for PartedBuffer<T, N> {
 /// A 2-D device tensor: `rows * cols` elements of `T`, row-major, uploaded
 /// once. The element type is whatever the consuming kernel loads (`u32`
 /// words for the K-quant gemvs, `f32` for activations, `u16` for F16 KV).
+/// A window over a quantized stack's bytes alone may hold fewer words
+/// ([`DeviceTensor::stack_of`]).
 pub struct DeviceTensor<T> {
     buf: DeviceBuffer<T>,
     rows: usize,
@@ -1095,6 +1098,35 @@ impl<T: DeviceCopy> DeviceTensor<T> {
     /// Writable view for `DisjointSlice<T>` / `&mut [T]` kernel parameters.
     pub fn buf_mut(&mut self) -> &mut DeviceBuffer<T> {
         &mut self.buf
+    }
+}
+
+impl DeviceTensor<u32> {
+    /// The first `bytes` of `parent` as a quantized stack of `rows` rows back
+    /// to back, for a launcher that takes one: its `cols` are the words a row
+    /// of an uploaded stack takes ([`stream_words`]), its buffer the words of
+    /// `bytes` and no more. A row that is no whole number of words makes
+    /// `rows * cols` larger than that, and the upload pads its buffer up to it
+    /// with zeros; behind these bytes stands another stack. The launchers hold
+    /// a stack to its bytes, so they read no word past the last row's.
+    /// Refused by name: no rows or bytes, and bytes past `parent`.
+    pub fn stack_of<P>(
+        parent: &DeviceBuffer<P>,
+        rows: usize,
+        bytes: usize,
+    ) -> Result<TensorWindow<'_, u32>, GpuError> {
+        let what = "DeviceTensor::stack_of";
+        let words = stream_words(bytes as u64, rows as u64)
+            .and_then(|words| usize::try_from(words).ok())
+            .ok_or_else(|| GpuError::shape(what, format!("{bytes} bytes in {rows} rows")))?;
+        Ok(TensorWindow {
+            tensor: Some(DeviceTensor {
+                buf: ManuallyDrop::into_inner(cut(parent, 0, bytes.div_ceil(4), what)?),
+                rows,
+                cols: words / rows,
+            }),
+            _parent: PhantomData,
+        })
     }
 }
 
@@ -1562,6 +1594,27 @@ mod tests {
                 && msg.contains("cols 2"),
             "the panic names the constructor and both values: {msg}"
         );
+    }
+
+    /// A stack window's shape is the upload's and its buffer the stack's own
+    /// words: 16 rows of nine IQ1_S super-blocks (450 bytes, 112.5 words) are
+    /// 113 words a row over the 1,800 words of the bytes, in a parent that
+    /// holds those and no zero tail; a row of whole words is as wide as it is;
+    /// bytes past the parent and no rows are refused. FAIL-first: `cols` cut
+    /// to 112 words is red on the first shape, a buffer of `rows * cols` words
+    /// refuses it.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_stack_window_holds_the_stacks_bytes_alone() {
+        let (_ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let parent = DeviceBuffer::<u32>::zeroed(&stream, 1800).expect("1,800 words");
+        for (row_bytes, rows, cols, words) in [(450, 16, 113, 1800), (504, 14, 126, 1764)] {
+            let w = DeviceTensor::stack_of(&parent, rows, rows * row_bytes).expect("a stack");
+            assert_eq!((w.rows(), w.cols(), w.buf().len()), (rows, cols, words));
+            assert_eq!(w.buf().cu_deviceptr(), parent.cu_deviceptr());
+        }
+        assert!(DeviceTensor::stack_of(&parent, 16, 7204).is_err());
+        assert!(DeviceTensor::stack_of(&parent, 0, 7200).is_err());
     }
 
     /// `settle_retirements` returns after the retirement thread freed a
