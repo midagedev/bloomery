@@ -93,7 +93,7 @@ impl Mixers {
         cx.dense(
             &l.w_in,
             &rows.mixer_in,
-            (&mut rows.x, &mut rows.plane),
+            (&mut rows.x, &mut rows.dense),
             &mut rows.proj,
         )?;
         let pos = words.pos(0, m)?;
@@ -139,7 +139,7 @@ impl Mixers {
                 rows: &mut l.rows,
             },
         )?;
-        cx.dense(&l.w_out, &rows.yg, (&mut rows.yg_x, &mut rows.plane), y)
+        cx.dense(&l.w_out, &rows.yg, (&mut rows.yg_x, &mut rows.dense), y)
     }
 
     /// The cache rows of block `cx.b`'s attention over the chunk's `cx.m` rows of
@@ -163,14 +163,14 @@ impl Mixers {
             logits: ikw,
             latent_sum: ik,
             x,
-            plane,
+            dense,
             proj,
             o: k,
             yg: v,
             ..
         } = rows;
-        cx.dense(&l.qkv, mixer_in, (x, plane), proj)?;
-        cx.dense(&l.ikw, mixer_in, (x, plane), ikw)?;
+        cx.dense(&l.qkv, mixer_in, (x, dense), proj)?;
+        cx.dense(&l.ikw, mixer_in, (x, dense), ikw)?;
         let qw = self.dims.attn_heads * HEAD_256;
         let (qkv_w, ikw_w) = (qw + 2 * HEAD_256, INDEX_DIM + self.dims.index_heads);
         let cut = |src: &DeviceBuffer<f32>,
@@ -252,7 +252,7 @@ impl Mixers {
         cx.dense(
             &l.qkv,
             &rows.mixer_in,
-            (&mut rows.x, &mut rows.plane),
+            (&mut rows.x, &mut rows.dense),
             &mut rows.proj,
         )?;
         let BulkRows {
@@ -261,7 +261,7 @@ impl Mixers {
             logits: ikw,
             latent_sum: iq,
             x,
-            plane,
+            dense,
             proj,
             att_x,
             att: att_rows,
@@ -278,8 +278,8 @@ impl Mixers {
             fault,
             lnq,
         )?;
-        cx.dense(&l.ikw, mixer_in, (x, plane), ikw)?;
-        cx.dense(&l.wq_b, lnq, (x, plane), iq)?;
+        cx.dense(&l.ikw, mixer_in, (x, dense), ikw)?;
+        cx.dense(&l.wq_b, lnq, (x, dense), iq)?;
         let mut row = 0;
         while row < m {
             let n = (m - row).min(self.cap);
@@ -399,6 +399,6 @@ impl Mixers {
             )?;
             row += n;
         }
-        cx.dense(&l.wo, att_rows, (att_x, plane), y)
+        cx.dense(&l.wo, att_rows, (att_x, dense), y)
     }
 }

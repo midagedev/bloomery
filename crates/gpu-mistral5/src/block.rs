@@ -13,9 +13,10 @@
 //!    latent rows, the expert ids and the weights — are complete ([`Program::taps`]):
 //!    the routed branch reads nothing the mixer writes;
 //! 2. card experts ([`Program::enqueue_card_experts`]): the common relu² card leg with the
-//!    clamped square, four launches, over the slots whose expert id is below `n_card`; from
-//!    [`Relu2Leg::GEMM_ROWS`] tokens its route-GEMM form, six launches that read a card expert
-//!    once a 64-slot tile instead of once a slot (`Relu2Leg::enqueue_clamped_gemm`);
+//!    clamped square, four launches, over the slots whose expert id is below `n_card`: MXFP4
+//!    stacks over the 32-value activation, the i-quants over the 128-value one, a block's form its
+//!    stacks'; from [`Relu2Leg::GEMM_ROWS`] tokens its route-GEMM form, six launches that read a
+//!    card expert once a 64-slot tile instead of once a slot (`Relu2Leg::enqueue_clamped_gemm`);
 //! 3. the mixer ([`Program::enqueue_mixer`]);
 //! 4. back ([`Program::enqueue_back`]): the boundary that writes the mixer output and reads the
 //!    FFN row, then the shared expert (`E`) or the dense FFN: w1, the clamped square, w2;
@@ -44,6 +45,7 @@ use bloomery_gpu::route_body::sigmoid_keyed_512_10::RouterKernels;
 use bloomery_gpu::weights::{DevWeight, Weights};
 use bloomery_gpu::{Gpu, GpuError};
 use cuda_core::{CudaStream, DeviceBuffer};
+use model::placement::kernels::DownForms;
 
 /// What this file's errors name.
 const WHAT: &str = "mistral5::Program";
@@ -362,8 +364,9 @@ impl Program {
         };
         let mut plans = Vec::with_capacity(blocks.len());
         let mut ff_max = 0usize;
-        // The card counts of the routed blocks, and whether every card stack has a route-GEMM form.
-        let (mut card_counts, mut gemm_forms) = (Vec::new(), true);
+        // The card counts of the routed blocks, the activation forms their stacks read, and whether
+        // every card stack has a route-GEMM form.
+        let (mut card_counts, mut forms, mut gemm_forms) = (Vec::new(), DownForms::NONE, true);
         for blk in blocks {
             let attn_read = read(&mut coef, "attn_norm", blk.attn_reader)?;
             let attn_write = coef.writer(blk.attn_writer)?;
@@ -406,9 +409,10 @@ impl Program {
                                 ));
                             }
                             if s.n_card > 0 {
-                                let stacks = Relu2Stacks::of(w, s.experts)?;
+                                let stacks = Relu2Stacks::of_clamped(w, s.experts)?;
                                 stacks.check(s.n_card, shape)?;
                                 gemm_forms &= stacks.gemm_runs();
+                                forms = forms.with(stacks.act());
                                 card_counts.push(s.n_card);
                             }
                             ff_max = ff_max.max(moe.shared_ff);
@@ -445,6 +449,17 @@ impl Program {
         let stream = gpu.stream();
         let rows = |n: usize| DeviceBuffer::<f32>::zeroed(stream, cap * n);
         let ctx = gpu.context();
+        let gemm = if cap >= Relu2Leg::GEMM_ROWS && gemm_forms && !card_counts.is_empty() {
+            Some(Relu2Gemm::new(stream, shape, card_counts, forms)?)
+        } else {
+            None
+        };
+        // The `_sel` pair runs what the route GEMMs do not.
+        let sel_rows = if gemm.is_some() {
+            Relu2Leg::GEMM_ROWS - 1
+        } else {
+            cap
+        };
         let bufs = Bufs {
             streams: rows(wide.row_len())?,
             mixer_in: rows(d)?,
@@ -461,12 +476,8 @@ impl Program {
             logits: rows(N_EXPERT)?,
             ids: DeviceBuffer::zeroed(stream, cap * N_USED)?,
             weights: rows(N_USED)?,
-            leg: Relu2Bufs::new(stream, shape)?,
-            gemm: if cap >= Relu2Leg::GEMM_ROWS && gemm_forms && !card_counts.is_empty() {
-                Some(Relu2Gemm::new(stream, shape, card_counts)?)
-            } else {
-                None
-            },
+            leg: Relu2Bufs::clamped(stream, shape, forms, sel_rows)?,
+            gemm,
             readout: rows(d)?,
         };
         Ok(Program {
@@ -836,7 +847,7 @@ impl Program {
                 ),
             ));
         }
-        let stacks = Relu2Stacks::of(w, [&p.experts[0], &p.experts[1]])?;
+        let stacks = Relu2Stacks::of_clamped(w, [&p.experts[0], &p.experts[1]])?;
         let ids = sel.unwrap_or(&self.bufs.ids);
         let run = Relu2Run {
             layer: b,
@@ -848,7 +859,7 @@ impl Program {
         };
         match self.bufs.gemm.as_mut() {
             Some(gemm) if self.m >= Relu2Leg::GEMM_ROWS => self.k.leg.enqueue_clamped_gemm(
-                (gpu, self.lin.g32()),
+                (gpu, self.lin.g32(), self.lin.gemm()),
                 (&mut self.bufs.leg, gemm),
                 &run,
                 self.moe.clamp_scale,

@@ -1,7 +1,7 @@
 //! A Mistral 5 load by a placement plan ([`Body::open_placed`]): the stage card holds the trunk
 //! (every mixer, the wide residual's boundaries, the dense and shared blocks, the routers and the
 //! latent projections), the head and the mixers' state, and each `E` block's card share of its
-//! routed experts (the plan's id prefix, in the common relu² leg's MXFP4 form); the common host tier
+//! routed experts (the plan's id prefix, in the common relu² leg's form of their type); the common host tier
 //! ([`bloomery_gpu::host::placed`]) serves the rest of each block's picks over the latent's width,
 //! the routed experts' input. The token embedding stays where the plan keeps it: on the host, a
 //! row a step looked up and uploaded ([`HostEmbed`]).
@@ -55,7 +55,7 @@ use model::arch::mistral5::place::PlanInputs;
 use model::arch::mistral5::spec::Ffn;
 use model::arch::mistral5::{host as host_layer, names};
 use model::embed::EmbedTable;
-use model::placement::Plan;
+use model::placement::{ModelTensors, Plan};
 use runtime::sched::{self, At, LayerProgram, Overlap, PortKind};
 
 pub use super::stream::{RESIDENCY_SERVING, residency_at, xstream_word};
@@ -197,6 +197,23 @@ fn stack_names(b: usize) -> [String; 3] {
     [up.clone(), up, names::block_tensor(b, names::FFN_DOWN_EXPS)]
 }
 
+/// The types of each of the first `n` blocks' routed stacks as the card holds them, up and down: a
+/// checkpoint folder's MXFP4 rows are blocks there.
+fn expert_tys(model: &ModelTensors, n: usize) -> Vec<Option<[GgmlType; 2]>> {
+    let of = |b: usize, stem: &str| {
+        let name = names::block_tensor(b, stem);
+        let ty = model.tensors.iter().find(|t| t.name == name)?.ty;
+        Some(if ty == GgmlType::MXFP4_ROWS {
+            GgmlType::MXFP4
+        } else {
+            ty
+        })
+    };
+    (0..n)
+        .map(|b| Some([of(b, names::FFN_UP_EXPS)?, of(b, names::FFN_DOWN_EXPS)?]))
+        .collect()
+}
+
 /// The routed stacks as the residency machine's source reads them: an expert's up and down, the
 /// plan's three-stack read ([`stack_names`]) less the up it lists in the gate's place, so an admit
 /// copies the two matrices once each (3,342,336 bytes an expert, not 5,013,504).
@@ -266,8 +283,8 @@ impl Body {
 
     /// [`Body::open_placed`] with the common residency machine over the card's routed stacks under
     /// `residency` (`BLOOMERY_RESIDENCY`), the machine the prompt stream's `admit` moves experts
-    /// with ([`stream`](super::stream)). Its source stages each host expert into the card's MXFP4
-    /// blocks: a `.gguf`'s blocks as the file holds them, a checkpoint folder's MXFP4 rows from
+    /// with ([`stream`](super::stream)). Its source stages each host expert into the card's
+    /// blocks: a `.gguf`'s, of any type, as the file holds them, a checkpoint folder's MXFP4 rows from
     /// their code and scale planes (`Transform::Mxfp4Blocks`, the bytes the upload makes). Refused
     /// by name: a machine over a plan whose card holds every expert.
     pub fn open_placed_with(
@@ -349,6 +366,7 @@ impl Body {
                 }
                 let mut body = Body::load(gpu, (w, joins.take()), hp, (ctx, rows), &n_card)?;
                 body.who = Identity::of_load(model::arch::mistral5::ARCH, file, gpu, ctx).ok();
+                body.expert_tys = expert_tys(&inputs.model, n);
                 if w.get(&names::token_embd()).is_none() {
                     let table = EmbedTable::new(Arc::clone(file), &names::token_embd(), hp.n_embd)
                         .map_err(|e| GpuError::shape(PLACED, format!("the embedding: {e}")))?;

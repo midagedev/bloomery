@@ -18,8 +18,8 @@ use model::arch::mistral5::hparams::{Hparams, unread_keys};
 use model::arch::mistral5::spec::Mixer;
 use model::arch::mistral5::{names, place, roles};
 use model::placement::accepts::{Program, routed_rule};
-use model::placement::kernels::relu2_leg_runs;
-use model::placement::{self, CardFormat, ModelTensor, PlanLevers, Role, workstation};
+use model::placement::kernels::relu2_clamped_runs;
+use model::placement::{self, CardFormat, PlanLevers, Role, workstation};
 
 const KEYS: &str = include_str!("nemochonk_hdr.kv.json");
 const TENSORS: &str = include_str!("nemochonk_tensors.tsv");
@@ -241,42 +241,32 @@ fn plan<'a>(
     )
 }
 
-/// The plan of the file on one card of 48 GB for the model's body: every dense tensor on the card,
-/// every routed stack on the host. The two reasons a type keeps a tensor off the card are named by
-/// type. A dense matrix of a type with no card layout (`CardFormat::of`) is refused by the plan; it
-/// stands in here as IQ4_XS, so the rest of the file is planned beside it. A routed stack of a type
-/// the relu² leg has no launch for (`kernels::relu2_leg_runs`) stays on the host with its block.
+/// The plan of the file on one card of 48 GB for the model's body: every tensor but the embedding on
+/// the card, the routed stacks with all their experts. Every type has a card layout
+/// (`CardFormat::of`) and every routed one a launch in the leg's clamped run
+/// (`kernels::relu2_clamped_runs`), so nothing is kept off the card by its type.
 #[test]
 fn the_plan_places_the_file() {
     let split = joined(str::to_string).unwrap();
-    let mut inputs = place::plan_inputs_drafted(&split, 512, 4).unwrap();
-    let machine = workstation::plan_a(inputs.model.layers);
-    let bare = |t: &ModelTensor| {
-        !matches!(t.role, Role::RoutedExperts | Role::Unused) && CardFormat::of(t.ty).is_none()
-    };
-    if let Some(first) = inputs.model.tensors.iter().find(|t| bare(t)) {
-        let e = plan(&inputs, &machine).map(drop).unwrap_err().to_string();
-        assert!(e.contains(&first.ty.to_string()), "{e}");
-    }
-    for t in inputs.model.tensors.iter_mut().filter(|t| bare(t)) {
-        assert!(
-            matches!(t.ty, GgmlType::IQ3_XXS | GgmlType::IQ3_S),
-            "{}",
-            t.ty
-        );
-        t.ty = GgmlType::IQ4_XS;
-        t.file_bytes = t.dims.iter().product::<u64>() / 256 * 136;
-    }
+    let inputs = place::plan_inputs_drafted(&split, 512, 4).unwrap();
+    let kept_off: Vec<&str> = inputs
+        .model
+        .tensors
+        .iter()
+        .filter(|t| match t.role {
+            Role::Unused => false,
+            Role::RoutedExperts => !relu2_clamped_runs(t.ty),
+            _ => CardFormat::of(t.ty).is_none(),
+        })
+        .map(|t| t.name.as_str())
+        .collect();
+    assert_eq!(kept_off, Vec::<&str>::new());
 
+    let machine = workstation::plan_a(inputs.model.layers);
     let plan = plan(&inputs, &machine).unwrap();
     assert_eq!(plan.violations(), Vec::new());
     let mut on: BTreeMap<String, usize> = BTreeMap::new();
-    let mut refused: BTreeSet<String> = BTreeSet::new();
     for (t, row) in inputs.model.tensors.iter().zip(&plan.rows) {
-        let routed = t.role == Role::RoutedExperts;
-        if routed && !relu2_leg_runs(t.ty) {
-            refused.insert(t.ty.to_string());
-        }
         for s in &row.segments {
             let key = format!("{:?} {:?} {:?}", s.device, t.role, s.format);
             *on.entry(key).or_default() += 1;
@@ -284,11 +274,35 @@ fn the_plan_places_the_file() {
     }
     let on: Vec<String> = on.iter().map(|(k, n)| format!("{k}: {n}")).collect();
     assert_eq!(on, PLACED);
-    assert_eq!(
-        Vec::from_iter(refused),
-        ["iq2_s", "iq2_xs", "iq3_s", "iq3_xxs"]
+    assert_eq!((plan.cards[0].experts, plan.host.experts), (28 * 512, 0));
+}
+
+/// On a card of 32 GB more than 85 % of the experts stay on the card, some of every block's: they are
+/// 2.28 MB each where the checkpoint folder's MXFP4 ones are 3.34 MB.
+#[test]
+fn a_32_gb_card_holds_most_of_every_blocks_experts() {
+    let split = joined(str::to_string).unwrap();
+    let inputs = place::plan_inputs_drafted(&split, 512, 4).unwrap();
+    let mut machine = workstation::plan_a(inputs.model.layers);
+    machine.cards[0].usable_bytes = 32_607 << 20;
+    let plan = plan(&inputs, &machine).unwrap();
+    assert_eq!(plan.violations(), Vec::new());
+    let (card, host) = (plan.cards[0].experts, plan.host.experts);
+    assert_eq!(card + host, 28 * 512);
+    assert!(
+        card * 100 >= 28 * 512 * 85,
+        "{card} of {} experts on the card",
+        28 * 512
     );
-    assert_eq!((plan.cards[0].experts, plan.host.experts), (0, 28 * 512));
+    let split = plan
+        .rows
+        .iter()
+        .zip(&inputs.model.tensors)
+        .filter(|(row, t)| {
+            let on_card = |s: &placement::Segment| matches!(s.device, placement::Device::Card(_));
+            t.role == Role::RoutedExperts && row.segments.iter().any(on_card)
+        });
+    assert_eq!(split.count(), 2 * 28, "a block wholly on the host");
 }
 
 /// The draft's router gate takes its f32 values on the card whether the file holds it as F32 or
@@ -321,9 +335,9 @@ const PLACED: &[&str] = &[
     "Card(0) Head Card(F32): 2",
     "Card(0) Head Card(KQuant): 1",
     "Card(0) HyperConnection Card(F32): 244",
+    "Card(0) RoutedExperts Card(KQuant): 56",
     "Card(0) Router Card(F32): 56",
     "Card(0) SharedExpert Card(KQuant): 56",
-    "Host RoutedExperts HostFile: 56",
     "Host TokenEmbedding HostFile: 1",
     "Unused Unused Unused: 27",
 ];

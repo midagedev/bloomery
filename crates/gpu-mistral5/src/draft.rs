@@ -789,6 +789,7 @@ impl Body {
         // (the trunk's score rows at its pass rows and the draft's cache, score and key rows).
         let per_pos = PASS_SCORE_ROW * body.cap() as u64 + DRAFT_POS_BYTES;
         body.draft = Some(draft);
+        body.refit_bulk(gpu, w_trunk)?;
         // Before the check: a captured verify's heads are the model's, and count against the plan too.
         Body::capture_verifies(model)?;
         let made = made + model.body(WHAT)?.verify_head_bytes() as u64;

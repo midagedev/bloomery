@@ -14,8 +14,8 @@
 //!
 //! `split` is refused in the form refusal the unset rule falls back from to `admit`: the stream's
 //! ring runs a streamed expert's slots as the common ring pass, which has no form for this
-//! family's ungated clamped relu² experts (its MXFP4 blocks the route GEMM now reads, the
-//! clamped square between the two matrices it does not).
+//! family's ungated clamped relu² experts (their blocks the route GEMM reads, the clamped square
+//! between the two matrices it does not).
 //!
 //! With both levers unset a placed load runs the machine and `admit` ([`residency_at`],
 //! [`xstream_word`]): the speed levers are on by default where they damage no quality, and this

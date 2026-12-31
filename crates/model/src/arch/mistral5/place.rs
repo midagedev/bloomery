@@ -3,7 +3,7 @@
 //! common hybrid plan over them (`place_hybrid::PlanInputs`) for the Mistral 5 body
 //! (`crates/gpu-mistral5`, `Program::Mistral5Body`): the trunk, the head and the stores on the
 //! stage card, each `E` block's routed stacks split between the card (an id prefix as far as the
-//! budget holds them, in the common relu² leg's MXFP4 form) and the host tier, the token embedding
+//! budget holds them, in the common relu² leg's form of their type) and the host tier, the token embedding
 //! on the host (a row a token, gathered). The body runs a prompt as passes of up to its pass rows
 //! (one row walks it as steps), so the inputs reserve the pass's rows ([`placed_reserve`]) and the
 //! indexer's score rows a position ([`PASS_SCORE_ROW`]). The body's host run is the common one, so
@@ -55,9 +55,11 @@ const DRAFT_STEP: u64 = 16 << 20;
 /// - the embedding row and the hosted pass's latent sum.
 ///
 /// The Nano's widths give 1.5 MiB, the Flash's 3 MiB. The rounding and the eighth also hold the
-/// quantized rows of a file whose dense sites read them (`bloomery_gpu::joined`): at the Nano's
-/// widths at most 107 KiB a row, the q8 forms of 28,928 values and one joined run of 18,432 rows,
-/// of the 274 KiB they leave. A load past the reserve is refused with the bytes it made.
+/// quantized rows of a file whose sites read them, of the 274 KiB they leave at the Nano's widths: its
+/// dense sites' at most 107 KiB a row (`bloomery_gpu::joined`: the q8 forms of 28,928 values and one
+/// joined run of 18,432 rows), its i-quant experts' 27 KiB (`Relu2Gemm`'s 128-value forms beside the
+/// 32-value ones counted above). Their form for the few rows of a verify is about 5 MiB of
+/// [`PLACED_RESERVE`]. A load past the reserve is refused with the bytes it made.
 #[must_use]
 pub fn pass_row_bytes(hp: &Hparams) -> u64 {
     let (d, m, g, a) = (hp.n_embd, &hp.moe, &hp.gdp, &hp.attn);

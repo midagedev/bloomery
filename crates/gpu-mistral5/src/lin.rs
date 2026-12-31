@@ -9,7 +9,7 @@
 //! MXFP8, MXFP6, FP8, BF16 and F32 sites) makes none.
 
 use bloomery_gpu::gemm::{Gemm32Kernels, GemmKernels, GemmRoute};
-use bloomery_gpu::joined::{JoinedSites, Joins, WideUnit};
+use bloomery_gpu::joined::{JoinedSites, Joins, WideRows, WideSites, WideUnit};
 use bloomery_gpu::site::{self, WideIn, WideKernels};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{FaultSink, Gpu, GpuError};
@@ -34,6 +34,8 @@ pub struct Lin {
     filled: Option<usize>,
     /// The sites that read quantized rows or lie in several weights; `None` in a load with none.
     joined: Option<JoinedSites>,
+    /// The same sites of a [`Lin::lent`], whose passes bring the rows ([`Lin::enqueue_over`]).
+    lent: Option<WideSites>,
 }
 
 impl Lin {
@@ -47,6 +49,21 @@ impl Lin {
             route: GemmRoute::new(gpu.stream(), cap, 1)?,
             filled: None,
             joined: JoinedSites::new(gpu, w, joins, sites, cap)?,
+            lent: None,
+        })
+    }
+
+    /// The wide GEMM over a route table for up to `cap` tokens, for the sites `wide` of other
+    /// [`Lin`]s ([`Lin::wide`]): it holds no rows and runs no pass of [`GEMV_COLS`] tokens or
+    /// fewer over a site that needs them. Load-time only.
+    pub fn lent(gpu: &Gpu, wide: Option<WideSites>, cap: usize) -> Result<Lin, GpuError> {
+        Ok(Lin {
+            gemm: GemmKernels::load(gpu.context())?,
+            g32: Gemm32Kernels::load(gpu.context())?,
+            route: GemmRoute::new(gpu.stream(), cap, 1)?,
+            filled: None,
+            joined: None,
+            lent: wide,
         })
     }
 
@@ -56,18 +73,26 @@ impl Lin {
         self.joined.as_ref().map_or(0, JoinedSites::bytes)
     }
 
-    /// The joined sites held in several weights, for another [`Lin`] over the same load.
+    /// The wide side of the sites that read quantized rows or lie in several weights, for a
+    /// [`Lin::lent`]; `None` in a load with none.
     #[must_use]
-    pub fn joins(&self) -> Joins {
-        self.joined
-            .as_ref()
-            .map_or_else(Joins::default, |j| j.joins().clone())
+    pub fn wide(&self) -> Option<&WideSites> {
+        match &self.joined {
+            Some(j) => Some(j.wide()),
+            None => self.lent.as_ref(),
+        }
     }
 
     /// The 32-value GEMM kernels (the router's batch logits read them).
     #[must_use]
     pub fn g32(&self) -> &Gemm32Kernels {
         &self.g32
+    }
+
+    /// The grouped GEMM (the routed i-quants' prompt products read it).
+    #[must_use]
+    pub fn gemm(&self) -> &GemmKernels {
+        &self.gemm
     }
 
     /// Fill the route table for a pass of `m` tokens past [`GEMV_COLS`], once per `m`: one launch
@@ -98,6 +123,46 @@ impl Lin {
         self.enqueue_on((gpu, gpu.stream()), (w, name), fault, x, m, y)
     }
 
+    /// [`Lin::enqueue`] of a [`Lin::lent`] past [`GEMV_COLS`] rows: a site that needs them writes its
+    /// quantized rows and a joined site's parts into `rows`, which the caller cut for
+    /// [`Lin::wide`]'s sites and at least `m` rows. Asynchronous, allocation-free.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the card, the site, the sink, the rows, their count, the output and the scratch (rust-quality R8)"
+    )]
+    pub fn enqueue_over(
+        &self,
+        gpu: &Gpu,
+        (w, name): (&Weights, &str),
+        fault: FaultSink,
+        x: &DeviceBuffer<f32>,
+        m: usize,
+        y: &mut DeviceBuffer<f32>,
+        rows: Option<&mut WideRows>,
+    ) -> Result<(), GpuError> {
+        let (Some(wide), Some(rows)) = (&self.lent, rows) else {
+            return self.enqueue(gpu, (w, name), fault, x, m, y);
+        };
+        self.check_filled(m)?;
+        let unit = WideUnit {
+            gemm: &self.gemm,
+            g32: &self.g32,
+            route: &self.route,
+        };
+        wide.enqueue(gpu, &unit, (w, name), fault, x, m, y, rows)
+    }
+
+    /// The route table holds a pass of `m` tokens' slots.
+    fn check_filled(&self, m: usize) -> Result<(), GpuError> {
+        if self.filled == Some(m) {
+            return Ok(());
+        }
+        Err(GpuError::State {
+            what: "mistral5::Lin::enqueue",
+            missing: "the route table filled for this pass's token count (Lin::prepare)",
+        })
+    }
+
     /// [`Lin::enqueue`] on `stream`, ordered by the caller before its readers. The wide GEMM runs
     /// on the card's stream alone: a pass past [`GEMV_COLS`] on another is refused by name.
     pub fn enqueue_on(
@@ -126,14 +191,15 @@ impl Lin {
                 format!("{m} rows on a second stream: at most {GEMV_COLS}"),
             ));
         }
-        if self.filled != Some(m) {
-            return Err(GpuError::State {
-                what: "mistral5::Lin::enqueue",
-                missing: "the route table filled for this pass's token count (Lin::prepare)",
-            });
-        }
+        self.check_filled(m)?;
         if let Some(j) = &self.joined {
             return j.enqueue_on((gpu, stream), &unit, (w, name), fault, x, m, y);
+        }
+        if self.lent.is_some() {
+            return Err(GpuError::State {
+                what: "mistral5::Lin::enqueue_on",
+                missing: "the rows a lent pass brings (Lin::enqueue_over)",
+            });
         }
         let kernels = WideKernels {
             gemm: &self.gemm,

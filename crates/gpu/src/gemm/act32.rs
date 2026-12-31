@@ -161,6 +161,12 @@ impl GemmAct32 {
         ))
     }
 
+    /// The bytes [`GemmAct32::cut`] takes of a room at `cols` columns of `k` values.
+    pub fn room_bytes(cols: usize, k: usize) -> Result<usize, GpuError> {
+        let steps = Self::steps_of(cols, k)?;
+        Ok(Rooms::taken::<u32>(16 * steps) + 2 * Rooms::taken::<u32>(2 * steps))
+    }
+
     /// The 64-value steps of `cols` columns of `k` values, the shapes the family does not take
     /// refused by name.
     fn steps_of(cols: usize, k: usize) -> Result<usize, GpuError> {

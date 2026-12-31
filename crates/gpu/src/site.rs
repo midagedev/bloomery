@@ -90,6 +90,7 @@ use crate::gemm::{
     BlockOrder, Gemm32Args, Gemm32Kernels, Gemm32Weight, GemmAct, GemmAct32, GemmArgs, GemmInput,
     GemmKernels, GemmRoute, GemmWeight, MmaForm, ProductOut, SwigluSlots,
 };
+use crate::host::bulk::Rooms;
 use crate::kquant::Act;
 use crate::model::fit::{act_col_bytes, act32_col_bytes, fp4_col_bytes, mxfp8_col_bytes};
 use crate::mxfp4::Nvfp4Kernels;
@@ -1579,17 +1580,7 @@ impl ByName {
             }
             Form::Q8x128 => {
                 let k = k.ok_or(GpuError::state(WHAT, "the by-name kernels"))?;
-                let wk = weight.k();
-                let act = self
-                    .acts
-                    .iter_mut()
-                    .find(|a| a.k() == wk && a.m() == m)
-                    .ok_or_else(|| {
-                        GpuError::shape(
-                            WHAT,
-                            format!("{name}: no q8_1 form of {m} columns of {wk} values was made"),
-                        )
-                    })?;
+                let act = act_of(&mut self.acts, (m, weight.k()), name)?;
                 if !held {
                     gpu.enqueue_quantize_q8_1_on(stream, x, act, fault)?;
                 }
@@ -1620,7 +1611,38 @@ impl ByName {
     }
 }
 
+/// The q8_1 form of `m` columns of `k` values among `acts`, or a named error of the site `name`.
+fn act_of<'a>(
+    acts: &'a mut [Q8Act],
+    (m, k): (usize, usize),
+    name: &str,
+) -> Result<&'a mut Q8Act, GpuError> {
+    acts.iter_mut()
+        .find(|a| a.k() == k && a.m() == m)
+        .ok_or_else(|| {
+            GpuError::shape(
+                "site::ByName::gemv",
+                format!("{name}: no q8_1 form of {m} columns of {k} values was made"),
+            )
+        })
+}
+
 impl ByName {
+    /// Enqueue the quantization of the `m` rows of `k` values `x` on `stream` for a launch of the
+    /// site `name` that the caller makes: the form it writes. A fault raises into `fault`.
+    pub(crate) fn quantized(
+        &mut self,
+        (gpu, stream): (&Gpu, &cuda_core::CudaStream),
+        name: &str,
+        x: &DeviceBuffer<f32>,
+        (m, k): (usize, usize),
+        fault: FaultSink,
+    ) -> Result<&Q8Act, GpuError> {
+        let act = act_of(&mut self.acts, (m, k), name)?;
+        gpu.enqueue_quantize_q8_1_on(stream, x, act, fault)?;
+        Ok(act)
+    }
+
     /// Whether `gate` and `up` are NVFP4 sites of one shape: the pair [`ByName::gate_up_swiglu`] runs
     /// as one launch at one column. Any other pair, or a name `w` does not hold, is no such pair (the
     /// caller runs the two projections and the SwiGLU, which name a missing weight themselves).
@@ -1946,6 +1968,38 @@ impl WideActs {
                 .then(|| DeviceBuffer::zeroed(stream, cols * k))
                 .transpose()?,
         })
+    }
+
+    /// [`WideActs::new`]'s q8 forms (`forms.q128`, `forms.q32`) as views of `room`. Refused by name:
+    /// a form past those two, and a room that ends before them.
+    pub fn cut(
+        room: &mut Rooms,
+        forms: WideForms,
+        cols: usize,
+        k: usize,
+    ) -> Result<WideActs, GpuError> {
+        if forms != WideForms::q8(forms.q128, forms.q32) {
+            return Err(GpuError::shape(
+                "WideActs::cut",
+                format!("{forms:?}: a room holds the q8 forms alone"),
+            ));
+        }
+        Ok(WideActs {
+            q128: (forms.q128)
+                .then(|| GemmAct::cut(room, cols, k))
+                .transpose()?,
+            q32: (forms.q32)
+                .then(|| GemmAct32::cut(room, cols, k))
+                .transpose()?,
+            f32: None,
+        })
+    }
+
+    /// The bytes [`WideActs::cut`] takes of a room.
+    pub fn room_bytes(forms: WideForms, cols: usize, k: usize) -> Result<usize, GpuError> {
+        let q128 = forms.q128.then(|| GemmAct::room_bytes(cols, k));
+        let q32 = forms.q32.then(|| GemmAct32::room_bytes(cols, k));
+        Ok(q128.transpose()?.unwrap_or(0) + q32.transpose()?.unwrap_or(0))
     }
 
     pub fn bytes(&self) -> usize {

@@ -23,8 +23,8 @@ use bloomery_placement::accepts::{
 };
 pub use bloomery_placement::accepts::{Program, program_of, qwen35_down, qwen35_gate_up};
 use bloomery_placement::accepts::{prompt_leg_down, prompt_leg_gate_up};
-use bloomery_placement::kernels::relu2_leg_runs;
 pub use bloomery_placement::kernels::{DownEntry, GateUpEntry, SiteEntry};
+use bloomery_placement::kernels::{relu2_clamped_runs, relu2_leg_runs};
 use gguf::GgmlType;
 use models::shape::{RouterBody, gqa_row, gqa_row_v, select_router};
 use models::{
@@ -2540,8 +2540,15 @@ fn check_for(
                 // The Ergo body's rule, the same cut over the common leg's relu² form
                 // ([`relu2_leg_runs`]: MXFP4 in the file's blocks among its types): a layer with a
                 // stack the leg does not read keeps every expert on the host.
-                Some(Program::ErgoBody | Program::Mistral5Body) => {
+                Some(Program::ErgoBody) => {
                     if routed_unrun(t, relu2_leg_runs) {
+                        at(t.layer, Need::RoutedFormat(t.ty));
+                    }
+                }
+                // The Mistral 5 body's rule, the same cut over the leg's clamped run
+                // ([`relu2_clamped_runs`]: the i-quants over the 128-value activation besides).
+                Some(Program::Mistral5Body) => {
+                    if routed_unrun(t, relu2_clamped_runs) {
                         at(t.layer, Need::RoutedFormat(t.ty));
                     }
                 }

@@ -94,6 +94,7 @@ pub mod iq;
 pub mod iq_quant;
 pub mod iq_sel;
 pub mod joined;
+pub mod joined_gemv;
 pub mod kpool;
 pub mod kquant;
 pub mod kv_format;

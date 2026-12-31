@@ -7,10 +7,12 @@
 //! attention's projections, the dense and shared feed-forward and, in six bits, the head; the
 //! stored BF16 words (`Bf16Raw`: two bytes a weight, which the BF16 site, embedding and head
 //! kernels read) for the embedding and what the map does not fit; the router's gate widens to the F32 its
-//! launch reads; the routed MXFP4 stacks in the file's blocks, the common leg's form. Three
-//! joins then stack the projections that read one input into one weight (`q | k | v | z | beta |
-//! decay` of a GDP block; `wq | wk | wv` and the indexer's `wk | weights_proj` of an attention
-//! block), so each is one launch; the joins move the rows, the resident bytes are unchanged.
+//! launch reads; the routed stacks, MXFP4 or i-quants, in the file's blocks, the common leg's form;
+//! a `.gguf`'s block-quantized dense tensors in the file's blocks too. Three joins then stack the
+//! projections that read one input into one weight (`q | k | v | z | beta | decay` of a GDP block;
+//! `wq | wk | wv` and the indexer's `wk | weights_proj` of an attention block), so each is one
+//! launch, over parts of several types too ([`bloomery_gpu::joined`]); the joins move
+//! the rows, the resident bytes are unchanged.
 //!
 //! A pass of `m` rows (`1..=cap`): the host writes the pass's words ([`Mixers::fill_words`]: ids,
 //! positions, live and listed key counts) in one upload, then one launch looks the embedding rows
@@ -169,6 +171,10 @@ pub struct Body {
     /// A placed load's host tier and the card's side of it ([`placed`]); `None` on a whole-card
     /// load.
     placed: Option<PlacedHost>,
+    /// The types of each block's routed stacks as the card holds them, up and down: a placed load's,
+    /// whose host experts are streamed to the card in them ([`bulk`]). `None` on a block with no
+    /// experts; empty on a whole-card load.
+    expert_tys: Vec<Option<[GgmlType; 2]>>,
     /// The token embedding on the host, where a placed load's plan keeps it off the card: the
     /// step's row is looked up there and uploaded ([`ChainBody::refresh`]).
     embed: Option<placed::HostEmbed>,
@@ -619,6 +625,7 @@ impl Body {
             eps: hp.rms_eps,
             held: 0,
             placed: None,
+            expert_tys: Vec::new(),
             embed: None,
             branch: Branch::new(gpu.stream_handle())?,
             taps: None,

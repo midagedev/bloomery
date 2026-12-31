@@ -9,10 +9,12 @@
 //!
 //! The list's length is fixed, so a launch's shape is: an unused slot names id 0, a second copy of a
 //! row the list holds already. The launches are the common ones: the listed rows' product
-//! (`enqueue_mxfp8_gemv_ids`, `enqueue_bf16_gemv_ids`) and the argmax with its probability among the
-//! listed rows ([`MtpKernels::enqueue_argmax_p_rows_fault`]).
+//! (`enqueue_mxfp8_gemv_ids`, `enqueue_bf16_gemv_ids`; over a block-quantized output the row's
+//! quantization and [`ListedGemv`]) and the argmax with its probability among the listed rows
+//! ([`MtpKernels::enqueue_argmax_p_rows_fault`]).
 
 use bloomery_gpu::head::read_tokens;
+use bloomery_gpu::joined_gemv::ListedGemv;
 use bloomery_gpu::mtp::{ArgmaxPArgs, MtpKernels};
 use bloomery_gpu::q8f32::{Bf16GemvIdsArgs, Mxfp8GemvIdsArgs};
 use bloomery_gpu::weights::{DevWeight, Weights};
@@ -81,10 +83,13 @@ pub struct RowHead {
     out: DeviceBuffer<u32>,
     done: DeviceBuffer<u32>,
     no_map: DeviceBuffer<u32>,
+    /// A block-quantized output's launch; `None` for the forms whose launch reads the f32 row.
+    coded: Option<ListedGemv>,
     vocab: usize,
 }
 
-/// Whether a head of this form has a gemv over listed rows ([`RowHead::enqueue`]).
+/// Whether a head of this form has a gemv over listed rows that reads the f32 row
+/// ([`RowHead::enqueue`]).
 fn listed(w: &DevWeight) -> bool {
     matches!(
         w,
@@ -102,7 +107,12 @@ impl RowHead {
         (w, name): (&Weights, &str),
         vocab: usize,
     ) -> Result<Option<RowHead>, GpuError> {
-        if vocab <= LIST_ROWS || !listed(w.resident(WHAT, name)?) {
+        let head = w.resident(WHAT, name)?;
+        if vocab <= LIST_ROWS {
+            return Ok(None);
+        }
+        let coded = ListedGemv::over(gpu, head)?;
+        if coded.is_none() && !listed(head) {
             return Ok(None);
         }
         let stream = gpu.stream();
@@ -116,6 +126,7 @@ impl RowHead {
             out: DeviceBuffer::zeroed(stream, 4)?,
             done: DeviceBuffer::zeroed(stream, 1)?,
             no_map: DeviceBuffer::zeroed(stream, 1)?,
+            coded,
             vocab,
         }))
     }
@@ -124,6 +135,7 @@ impl RowHead {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.logits.num_bytes()
+            + self.coded.as_ref().map_or(0, ListedGemv::bytes)
             + [&self.list, &self.out, &self.done, &self.no_map]
                 .iter()
                 .map(|b| b.num_bytes())
@@ -147,8 +159,9 @@ impl RowHead {
     }
 
     /// Enqueue the listed rows of `out` (the trunk's `output.weight`) by the row `x` and the argmax
-    /// over them. The list's new ids go up first. Two launches. Refused by name: a weight that is
-    /// none of MXFP8, MXFP6 and BF16. Asynchronous.
+    /// over them. The list's new ids go up first. Two launches, and a block-quantized output's
+    /// quantization of `x`. Refused by name: a weight of a form [`RowHead::new`] opens no list for.
+    /// Asynchronous.
     pub fn enqueue(
         &mut self,
         gpu: &Gpu,
@@ -163,8 +176,12 @@ impl RowHead {
             self.seen.dirty = false;
         }
         let fault = gpu.unlabelled_sink();
-        match w.get(name) {
-            Some(DevWeight::Mxfp8 { .. } | DevWeight::Mxfp6 { .. }) => {
+        match (w.get(name), self.coded.as_mut()) {
+            (Some(head @ DevWeight::KQuant { .. }), Some(coded)) => {
+                let rows = (head, &self.list, LIST_ROWS);
+                coded.enqueue(gpu, rows, x, fault, &mut self.logits)?;
+            }
+            (Some(DevWeight::Mxfp8 { .. } | DevWeight::Mxfp6 { .. }), _) => {
                 gpu.q8f32().enqueue_mxfp8_gemv_ids(
                     stream,
                     Mxfp8GemvIdsArgs {
@@ -178,7 +195,7 @@ impl RowHead {
                     fault,
                 )?
             }
-            Some(DevWeight::Bf16 { w, .. }) => gpu.q8f32().enqueue_bf16_gemv_ids(
+            (Some(DevWeight::Bf16 { w, .. }), _) => gpu.q8f32().enqueue_bf16_gemv_ids(
                 stream,
                 Bf16GemvIdsArgs {
                     w,
@@ -194,7 +211,7 @@ impl RowHead {
                 return Err(GpuError::tensor(
                     WHAT,
                     name.to_owned(),
-                    "MXFP8 or MXFP6 planes or BF16 words",
+                    "MXFP8 or MXFP6 planes, BF16 words or a listed block type",
                 ));
             }
         }
