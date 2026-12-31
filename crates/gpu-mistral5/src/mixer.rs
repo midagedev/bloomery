@@ -31,7 +31,6 @@
 #[path = "bulk_mixer.rs"]
 pub(crate) mod bulk;
 
-use std::mem::ManuallyDrop;
 use std::ops::Range;
 
 use crate::gdp::{GDP_V, GdpConvArgs, GdpDeltaArgs, GdpKernels, GdpShape};
@@ -47,9 +46,7 @@ use bloomery_gpu::indexer_fp8::{
 };
 use bloomery_gpu::rope_neox::q8_plane_lens;
 use bloomery_gpu::weights::Weights;
-use bloomery_gpu::{
-    Gpu, GpuError, Pitched, Window, WindowMut, dtod_2d, fill_u32_async, to_host, window,
-};
+use bloomery_gpu::{Gpu, GpuError, Pitched, Window, WindowMut, dtod_2d, fill_u32_async, to_host};
 use cuda_core::{CudaStream, DeviceBuffer};
 
 use crate::block::{MixCx, Mixer};
@@ -116,12 +113,16 @@ pub struct GdpLayer {
     pub(crate) gain: DeviceBuffer<f32>,
     ring: DeviceBuffer<f32>,
     /// The block's window of [`GdpStates::state`].
-    state: ManuallyDrop<DeviceBuffer<f32>>,
+    state: StateWindow,
     lane: DeviceBuffer<u32>,
     /// The row states a verify keeps (`[keep_max][heads][64][HEAD]`), the block's window of
     /// [`GdpStates::rows`]; one value until [`Mixers::arm_rows`].
-    rows: ManuallyDrop<DeviceBuffer<f32>>,
+    rows: StateWindow,
 }
+
+/// A block's window of its sequence's [`GdpStates`]: dropping it releases its context handle and
+/// frees nothing.
+type StateWindow = WindowMut<'static, f32>;
 
 /// One sequence's recurrent states of every GDP block, in block order in one allocation, and the
 /// row states of its last verify in another, so a take-back is one copy ([`Mixers::rollback`]).
@@ -145,21 +146,7 @@ impl GdpStates {
     }
 
     /// Block `i`'s windows of the two, in GDP block order. Refused by name past the blocks.
-    #[allow(
-        clippy::type_complexity,
-        reason = "the two windows of a block, one tuple"
-    )]
-    fn of(
-        &self,
-        gpu: &Gpu,
-        i: usize,
-    ) -> Result<
-        (
-            ManuallyDrop<DeviceBuffer<f32>>,
-            ManuallyDrop<DeviceBuffer<f32>>,
-        ),
-        GpuError,
-    > {
+    fn of(&self, gpu: &Gpu, i: usize) -> Result<(StateWindow, StateWindow), GpuError> {
         if i >= self.blocks {
             return Err(GpuError::shape(
                 WHAT,
@@ -172,8 +159,9 @@ impl GdpStates {
             // SAFETY: `at .. at + n` f32s lie inside `buf`, `i` being below the blocks it holds `n`
             // f32s for. The blocks' windows live in the struct that owns `buf` or move with it
             // (`Mixers`, `MixersSeq`), and it is replaced only where every window of it is
-            // (`Mixers::arm_rows`), before a capture bakes an address in.
-            unsafe { window(at, n, gpu.context()) }
+            // (`Mixers::arm_rows`), before a capture bakes an address in. A launch orders its reads and
+            // writes of a window against the owner's copies on the engine stream (`Mixers::rollback`).
+            unsafe { WindowMut::from_raw(at, n, gpu.context()) }
         };
         Ok((of(&self.state), of(&self.rows)))
     }
@@ -268,9 +256,9 @@ pub struct MixersSeq {
 enum LayerSeq {
     Gdp {
         ring: DeviceBuffer<f32>,
-        state: ManuallyDrop<DeviceBuffer<f32>>,
+        state: StateWindow,
         lane: DeviceBuffer<u32>,
-        rows: ManuallyDrop<DeviceBuffer<f32>>,
+        rows: StateWindow,
     },
     Attn {
         keys: DeviceBuffer<u32>,
