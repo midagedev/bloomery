@@ -1517,8 +1517,8 @@ impl UnionBatches {
 /// is at most the routed width it was made for. A group tail's ([`UnionScratch::new_tail`]) takes
 /// up to [`UNION_TAIL_MAX_COLS`] and holds a slot budget instead. A call
 /// whose plan holds no more slots than the scratch runs as one call; one
-/// that holds more runs as consecutive calls of [`UNION_MAX_COLS`] columns,
-/// each of which fits, and is counted ([`UnionScratch::cut_calls`]). Either
+/// that holds more runs as consecutive calls of as many columns as fit
+/// ([`cut_end`]), and is counted ([`UnionScratch::cut_calls`]). Either
 /// way a column's bits are the ones any call that lists it the same way
 /// writes.
 pub struct UnionScratch {
@@ -1730,8 +1730,8 @@ impl UnionScratch {
         self.max_slots
     }
 
-    /// Calls through this scratch that did not fit it and ran as calls of
-    /// [`UNION_MAX_COLS`] columns, since it was made. A batch's scratch never
+    /// Calls through this scratch that did not fit it and ran in parts
+    /// ([`cut_end`]), since it was made. A batch's scratch never
     /// cuts one.
     pub fn cut_calls(&self) -> u64 {
         self.cut_calls
@@ -1834,8 +1834,8 @@ fn check_union_call(
 /// width, on the order of the work or on who runs it, so a column's bits
 /// are the same in a call of any width that lists it the same way (a group
 /// tail's included). A plan past the scratch's slots — a tail call over its
-/// budget — runs as consecutive calls of [`UNION_MAX_COLS`] columns, each
-/// within them, and counts in [`UnionScratch::cut_calls`]. `stacks` are the
+/// budget — runs as consecutive calls of as many columns as the slots hold
+/// ([`cut_end`]), and counts in [`UnionScratch::cut_calls`]. `stacks` are the
 /// layer's `[gate, up, down]`, resolved once for the call; `lists` has been
 /// checked against `x`, `out` and the scratch. With `tier`, each call reads
 /// the ids outside the plan's host segment from the NVMe tier's arena
@@ -1857,7 +1857,7 @@ fn serve_union<'w>(
     let embd = x.ne0();
     let mut c0 = 0;
     while c0 < lists.len() {
-        let c1 = (c0 + UNION_MAX_COLS).min(lists.len());
+        let c1 = cut_end(lists, c0, s.max_slots);
         let part = Tensor2View::new(&x.data()[c0 * embd..c1 * embd], embd, c1 - c0)?;
         s.plan.build(&lists[c0..c1], s.per_list)?;
         assert!(
@@ -1876,6 +1876,21 @@ fn serve_union<'w>(
         c0 = c1;
     }
     Ok(())
+}
+
+/// The end of the widest run of `lists` from `c0` whose listed experts are at
+/// most `slots`: a plan holds a slot a listed expert at most, so the run's
+/// fits. Each part of a cut call reads every expert it lists again, so a call
+/// a little past its slots is two parts, the second a short one. A budget
+/// holds [`UNION_MAX_COLS`] columns' every slot ([`UnionScratch::new_tail`]),
+/// so a run is that wide at the least, or ends the lists.
+fn cut_end(lists: &[&[(u32, f32)]], c0: usize, slots: usize) -> usize {
+    let mut held = 0;
+    let run = lists[c0..].iter().take_while(|l| {
+        held += l.len();
+        held <= slots
+    });
+    c0 + run.count()
 }
 
 /// [`serve_union`]'s one call: the plan in `s.plan` served from the tier when
@@ -3823,8 +3838,8 @@ impl HostLayer {
 mod tests {
     use super::{
         Buckets, FusedSituSpec, HostLayer, HostLayerSpec, HostScratch, Relu2Spec, SituSpec,
-        TOUCHED, UnionScratch, check_host_call, gather_expert_inputs, last_touched_experts, relist,
-        reset_touched,
+        TOUCHED, UNION_MAX_COLS, UnionScratch, check_host_call, cut_end, gather_expert_inputs,
+        last_touched_experts, relist, reset_touched,
     };
     use crate::ops::{self, ExpertForm, RowLayout, Tensor2};
     use crate::r8file::{HostR8, R8Source, Sidecar};
@@ -5372,6 +5387,62 @@ mod tests {
             }
             std::fs::remove_file(&path).unwrap();
         }
+    }
+
+    /// A call a few slots past its scratch runs as two parts however many
+    /// batches of [`UNION_MAX_COLS`] its columns span, and gives the bits of
+    /// the call run whole; the parts are the widest that fit.
+    #[test]
+    fn a_call_past_its_slots_is_cut_where_they_end() {
+        let (embd, ff, n_expert) = (256, 256, 4);
+        let path = layer_file("cut", [GgmlType::Q4_K; 3], embd, ff, n_expert);
+        let split = gguf::Split::open(&path).unwrap();
+        let layer = build_layer(&split, embd, ff, n_expert).unwrap();
+        // Three batches' columns, one in five of them with two experts: 616 slots.
+        let cols = 3 * UNION_MAX_COLS;
+        let owned: Vec<Vec<(u32, f32)>> = (0..cols as u32)
+            .map(|j| match j % 5 {
+                0 => vec![(j % 4, 0.5), ((j + 1) % 4, 0.25)],
+                _ => vec![],
+            })
+            .collect();
+        let lists: Vec<&[(u32, f32)]> = owned.iter().map(Vec::as_slice).collect();
+        let slots: usize = lists.iter().map(|l| l.len()).sum();
+        assert_eq!(slots, 616);
+        let x = Tensor2::from_vec(
+            embd,
+            cols,
+            (0..embd * cols)
+                .map(|i| ((i * 37 % 211) as f32 - 105.0) / 64.0)
+                .collect(),
+        );
+        let scratch = |slots| UnionScratch::with_caps(embd, ff, cols, slots, 2);
+        let run = |us: &mut UnionScratch| {
+            let mut out = vec![f32::NAN; embd * cols];
+            layer
+                .experts_union_into(R8Source::rows(&split), &x, &lists, &mut out, us)
+                .unwrap();
+            out
+        };
+        let mut whole = scratch(slots);
+        let want = run(&mut whole);
+        assert_eq!((whole.cut_calls(), whole.passes()), (0, 5));
+        // 300 of the 308 pairs, up to the one the column 1500 starts.
+        let budget = 600;
+        let mut short = scratch(budget);
+        let got = run(&mut short);
+        assert_eq!((short.cut_calls(), short.passes()), (1, 10), "two parts");
+        assert!(
+            got.iter()
+                .zip(&want)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "the parts give the whole call's bits"
+        );
+        assert_eq!(cut_end(&lists, 0, slots), cols);
+        assert_eq!(cut_end(&lists, 0, budget), 1500);
+        assert_eq!(cut_end(&lists, 1500, budget), cols);
+        assert_eq!(cut_end(&lists, 0, 5), 10, "a third pair does not fit");
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// A scratch made for a routed width holds that many slots a column and

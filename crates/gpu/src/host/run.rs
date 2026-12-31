@@ -349,6 +349,13 @@ impl HostRun {
         Ok(())
     }
 
+    /// The union calls that did not fit the slabs' slots and ran in parts
+    /// ([`UnionScratch::cut_calls`]) since the slabs were made.
+    #[must_use]
+    pub fn union_cuts(&self) -> u64 {
+        self.union.iter().map(UnionScratch::cut_calls).sum()
+    }
+
     /// The bytes the union's slabs hold.
     #[must_use]
     pub fn union_bytes(&self) -> usize {

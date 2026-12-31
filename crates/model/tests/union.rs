@@ -981,10 +981,12 @@ fn hw_union_tail_matches_batches_v41() {
                 let ran_cut = tail.cut_calls() == cuts + 1;
                 whole_and_cut &= ran_cut == *cut && tail.cut_calls() <= cuts + 1;
                 let want_d = if *cut {
+                    // Every column lists `n_used` experts, so a part is the budget's columns.
+                    let part = TAIL_SLOTS / n_used;
                     (0..k)
-                        .step_by(UNION_MAX_COLS)
+                        .step_by(part)
                         .map(|c0| {
-                            let part = &case.lists[c0..(c0 + UNION_MAX_COLS).min(k)];
+                            let part = &case.lists[c0..(c0 + part).min(k)];
                             call_dispatches(part.len(), part.iter().map(Vec::len).sum(), on)
                         })
                         .sum()
@@ -1036,7 +1038,7 @@ fn hw_union_tail_matches_batches_v41() {
         "PASSED: union tail — one call over {} and {} columns through a tail scratch of {TAIL_SLOTS} \
          slots equals the calls one batch at a time, column for column, bit for bit, on a Q5_K-down \
          and a Q4_K-down layer under both deferral arms, and so does a routing with experts past a \
-         batch's columns; a routing past the budget runs cut into batch calls, counted; five pool \
+         batch's columns; a routing past the budget runs cut where its slots end, counted; five pool \
          dispatches a call",
         TAILS[0].0 * UNION_MAX_COLS - TAILS[0].1,
         TAILS[1].0 * UNION_MAX_COLS - TAILS[1].1

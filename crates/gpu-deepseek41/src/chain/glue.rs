@@ -83,7 +83,7 @@ use crate::span::{SpanMut, span_mut};
 use bloomery_gpu::hc::{HC_MIX, HC_STREAMS, HcKernels};
 
 mod batch;
-pub use batch::{GlueBatch, PromptRows, WideEngram};
+pub use batch::{GlueBatch, PromptRows, RowsPut, SiteReader, SiteRows, WideEngram, WideRows};
 
 const WHAT: &str = "deepseek41 Glue";
 

@@ -632,13 +632,14 @@ Ling 3.3 Flash takes no bonus unless you set one, because its answers move much 
 positions of each text, 0.05 read a KL of 0.100 on Korean (the same first pick at 91.9 %) and 0.237 on code (81.6 %), where the
 perplexity rose 16.6 %. On code 0.1 read 0.438.
 
-**A long prompt in one pass** (V4.1, on by default). A text prompt of 8,192 ids or more, or of 2,048 on a file whose routed experts are under 12 MB each
-(the 1-bit and 2-bit ones), is read layer by layer over up to 16,384 rows at once: each host expert crosses the link once a pass instead of being read by the CPU every 512 rows. Behind a server with nothing set, on
+**A long prompt in one pass** (V4.1, on by default). A text prompt of 2,048, 4,096 or 8,192 ids or more, by how many bytes of the file's
+experts the card leaves to the host (one id for each 50 MB; the load prints the number), is read layer by layer over up to 16,384 rows at once: each host expert crosses the link once a pass instead of being read by the CPU every 512 rows. Behind a server with nothing set, on
 one RTX 5090, a 16K prompt of the 1214 file with its r8 sidecar read at 1,401 and 1,422 tok/s against 587 and 594, and an
-8K one at 835 and 943 against 472 and 507; the 128 ids after the 8K prompt came at 42 and 49 tok/s against 47 and 55 ([numbers](numbers.md)). On
-that file a pass from 4,096 ids on was slower with the decode after it counted, so an unset lever leaves those to the groups. A pass copies much the
-same experts for a short prompt as for a long one, so small experts pay for it sooner: on the 1214 `IQ1_M` file 2,048 ids took 2.55 s against
-6.37 in groups, and 4,096 took 3.75 against 10.55. A shorter call and one with media run in groups of 512 rows as before.
+8K one at 835 and 943 against 472 and 507; the 128 ids after the 8K prompt came at 42 and 49 tok/s against 47 and 55 ([numbers](numbers.md)). A pass
+reads much the same experts for a short prompt as for a long one, so a file of large experts pays for it later: on that one, 234 GB of experts off the
+card, a pass at 4,096 ids was slower with the decode after it counted, so it starts at 8,192. The 1214 `IQ1_M` file leaves 90 GB and starts at 2,048,
+which took 2.55 s against 6.37 in groups; 4,096 took 3.75 against 10.55. A pass reads more of the experts on the card, whose sums round otherwise than the CPU's, so an
+answer may differ in its last bits and then in its words; `BLOOMERY_PREFILL_BULK=off` keeps every prompt in the groups. A shorter call and one with media run in groups of 512 rows as before.
 The card room is lent by the experts' slots for the call and given back at its end, so a server that never sees a long prompt keeps its
 card experts. A K/V that has grown past its floor holds some of those slots, so each call plans its room over what is left: a pass of
 16,384 rows, or of 8,192 where the slots lend less, or the groups where they lend too little for that. While another slot

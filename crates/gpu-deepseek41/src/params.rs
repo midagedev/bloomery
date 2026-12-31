@@ -336,6 +336,12 @@ impl ImageLayout {
         self.engram_at + t * self.engram_words
     }
 
+    /// Words of one token's engram rows, every site's.
+    #[must_use]
+    pub fn engram_words(&self) -> usize {
+        self.engram_words
+    }
+
     /// `words` — an image of this layout, a host copy or one read back from
     /// the card — seen field by field.
     pub fn view<'a>(&'a self, words: &'a [u32]) -> Result<ImageView<'a>, GpuError> {
@@ -750,7 +756,7 @@ fn count(n: usize, refuse: &impl Fn(String) -> GpuError) -> Result<u32, GpuError
 
 /// `bytes` into `dst`, four to a little-endian word, the last word
 /// zero-padded.
-fn put_bytes(dst: &mut [u32], bytes: &[u8]) {
+pub(crate) fn put_bytes(dst: &mut [u32], bytes: &[u8]) {
     for (w, b) in dst.iter_mut().zip(bytes.chunks(4)) {
         let mut le = [0u8; 4];
         le[..b.len()].copy_from_slice(b);

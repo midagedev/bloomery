@@ -4306,9 +4306,10 @@ fn tile_units(ty: GgmlType) -> Option<(u64, u64)> {
         GgmlType::IQ2_XXS => Some((600, 75)),
         GgmlType::IQ3_XXS => Some((692, 106)),
         GgmlType::IQ3_S => Some((780, 96)),
-        // The IQ1_S tile packs a super-block's grid and sign lookups once (`qdot::iq1s_pack`),
-        // then each column runs its `iq1s_block_step` onto its own sum.
-        GgmlType::IQ1_S => Some((252, 94)),
+        // The IQ1_S wide tile packs a super-block's scaled grid values and its delta fold once
+        // (`qdot::iq1s_pack`), then each column runs its `iq1s_block_step` onto its own sum; the
+        // rows kernel that `qdot::dot_rows_cols` runs is that tile over a band of rows.
+        GgmlType::IQ1_S => Some((314, 63)),
         // The IQ1_M tile packs a super-block's grid lookups, its delta signs and its scale vector once
         // (`qdot::iq1m_pack`), then each column runs its `iq1m_block_step` onto its own sum.
         GgmlType::IQ1_M => Some((330, 52)),

@@ -4091,6 +4091,61 @@ mod gate {
         Ok((experts, fronts))
     }
 
+    /// The engrams of `subs` in a bulk call that reads their rows beside its
+    /// layers against one whose images carry them: the same rows through the
+    /// same launches, so the same bits. What it does not catch: rows that are
+    /// wrong in the ids both paths hash, which the plain calls' seams hold.
+    fn rows_beside(
+        m: &mut Deepseek41Model,
+        hp: &Hparams,
+        (ids, width): (&[u32], usize),
+        subs: &[SubLayer],
+    ) -> Result<bool, GateError> {
+        let engram = |s: &&SubLayer| s.after.0 == body::BatchSeamKind::Engram;
+        let subs: Vec<SubLayer> = subs
+            .iter()
+            .filter(engram)
+            .map(|s| SubLayer { ..*s })
+            .collect();
+        let table = hp.rows.engram;
+        let can = m.body_parts(NAME)?.2.set_rows_ahead(true);
+        if subs.is_empty() || (!can && table != Some(GgmlType::Q8_0)) {
+            println!(
+                "{NAME}: case bulk seams: {} engrams, tables {table:?}: their rows are read \
+                 before the pass",
+                subs.len()
+            );
+            return Ok(true);
+        }
+        let mut run = |on: bool| -> Result<_, GateError> {
+            m.body_parts(NAME)?.2.set_rows_ahead(on);
+            m.body_parts(NAME)?.2.take_bulk_stats();
+            let moves = stream_moves(m, (ids, width), &[ids.len()], &subs)?;
+            let st = m.body_parts(NAME)?.2.take_bulk_stats();
+            Ok((moves, st.map_or(0, |s| s.row_reads)))
+        };
+        let (images, none) = run(false)?;
+        let (beside, reads) = run(true)?;
+        let mut ok = can && none == 0 && reads > 0;
+        for ((sub, a), b) in subs.iter().zip(&images).zip(&beside) {
+            let apart = a.iter().zip(b).filter(|(a, b)| a.to_bits() != b.to_bits());
+            let apart = apart.count();
+            ok &= apart == 0;
+            println!(
+                "{NAME}: case bulk seams: the engram of layer {}: {apart} of {} values apart from \
+                 the images' (want 0)",
+                sub.after.1,
+                a.len()
+            );
+        }
+        println!(
+            "{NAME}: case bulk seams: the engram rows beside the layers: {reads} reads (want \
+             some), {none} with them in the images (want 0): {}",
+            verdict(ok)
+        );
+        Ok(ok)
+    }
+
     /// Calls of `parts` positions over `ids` from a reset: how each of `subs`
     /// moved each position's streams, `width` values a position. A position a
     /// seam did not show once is an error.
@@ -4195,7 +4250,9 @@ mod gate {
     /// anything runs on them. Without it, the attention of each kind and the
     /// engrams, in a bulk call whose batch-wide projections run at that layer
     /// alone against one that runs them at none: the layers before it are one
-    /// path's, so the streams it reads are the same bits ([`ATTN_MOVE`]). A
+    /// path's, so the streams it reads are the same bits ([`ATTN_MOVE`]). And
+    /// the engrams' rows, read beside the layers against read into the images
+    /// before them: one bit of a stream apart is red ([`rows_beside`]). A
     /// residency machine moves experts between two calls, so a load that runs
     /// one is not asked.
     ///
@@ -4288,7 +4345,7 @@ mod gate {
                 verdict(set & held),
                 verdict(set)
             );
-            ok &= set & held;
+            ok &= set & held & rows_beside(m, hp, (&ids, width), &fronts)?;
         }
         println!(
             "{NAME}: case bulk seams P={p}: {:.1} s: {}",
