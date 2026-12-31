@@ -19,7 +19,7 @@ use cuda_core::{CudaContext, CudaStream, DeviceBuffer, DeviceCopy};
 use gguf::GgmlType;
 use model::arch::dspark::head_matrix;
 use runtime::dspark::{
-    BaseHead, Context, DraftVocab, DsparkShape, HeadKind, HeadMatrix, HeadPlace,
+    BaseHead, Context, DraftVocab, DsparkShape, HeadKind, HeadMatrix, HeadPlace, append_cut,
 };
 use runtime::reach::{Rows, Write};
 
@@ -44,12 +44,14 @@ pub mod rnn;
 pub mod selector;
 pub mod stage;
 pub mod w4a16;
+pub mod wide;
 
 use fuse::{FuseArgs, FuseKernels};
 use head::{Head, HeadRows, HeadWeights};
 use ring::Positions;
 use stage::{Inbox, put_f32};
 use w4a16::{Cols, Nv4Rows, Out, W4a16};
+use wide::WideAppend;
 
 const WHAT: &str = "dspark";
 
@@ -142,7 +144,8 @@ pub trait DraftLayers {
 
     /// The most context rows one append graph takes. The owner records one
     /// append graph per row count in `1..=APPEND_GROUP`; an append of more
-    /// rows runs eager, a group at a time.
+    /// rows runs eager, a group at a time or the layers' wide one
+    /// ([`DraftLayers::append_wide`]).
     const APPEND_GROUP: usize;
 
     /// The draft's hidden width: the rows [`DraftLayers::enqueue_block`]
@@ -163,6 +166,24 @@ pub trait DraftLayers {
     /// `l`'s mix from row `l · APPEND_GROUP`. The layer's own K/V projections and
     /// rotation are its own. Capturable.
     fn append_kv(&mut self, gpu: &Gpu, x: &DeviceBuffer<f32>, n: usize) -> Result<(), GpuError>;
+
+    /// The rows the next [`DraftLayers::append_wide`] may hold: what is left to
+    /// the ring's end, at most the rows this load's scratch takes, which a load
+    /// with no context yet gives. 0, the default, for layers with no such
+    /// append.
+    fn wide_room(&self) -> usize {
+        0
+    }
+
+    /// [`DraftLayers::append_kv`] of more than [`DraftLayers::APPEND_GROUP`]
+    /// staged rows, at most [`DraftLayers::wide_room`], from the owner's
+    /// quantized rows. Launched as it is called: no graph holds it.
+    fn append_wide(&mut self, _gpu: &Gpu, _x: &WideAppend, _n: usize) -> Result<(), GpuError> {
+        Err(GpuError::State {
+            what: WHAT,
+            missing: "layers with a wide append",
+        })
+    }
 
     /// Stage the next [`DraftLayers::enqueue_block`]: `m` rows after `last`,
     /// the token at the target's position `pos`, over `ctx` visible context
@@ -730,8 +751,11 @@ pub struct DsparkBody<L: DraftLayers> {
     /// The rows between fc and the head: an append's normed context rows (a
     /// fused context's mixes), and a block's rows in and out of the layers.
     x: DeviceBuffer<f32>,
-    /// fc's output before its norm, one group's rows.
+    /// fc's output before its norm, one group's rows or a wide append's.
     fc_out: DeviceBuffer<f32>,
+    /// The products of an append of more than a group's rows, over a Q8_0 fc
+    /// and layers that take one ([`DraftLayers::wide_room`]).
+    wide: Option<WideAppend>,
     /// An append's tapped rows, token-major.
     feats: Inbox,
     /// A block's inputs: the id after which it runs at word 0, then under
@@ -994,9 +1018,17 @@ impl<L: DraftLayers> DsparkBody<L> {
                 shape.vocab.rows()
             )));
         }
-        let capacity = Self::capacity(shape);
+        let wide_rows = match &context {
+            ContextIn::Fc { .. } => layers.wide_room(),
+            ContextIn::Fc4 { .. } | ContextIn::Fuse { .. } => 0,
+        };
+        let wide = match wide_rows {
+            0 => None,
+            rows => Some(WideAppend::new(gpu, rows, (feat, hidden))?),
+        };
+        let capacity = Self::capacity(shape, wide_rows);
         let [x, fc_out, feats, block_in] =
-            Self::working_lens(shape, hidden, matches!(embed, Embed::Host(_)));
+            Self::working_lens(shape, hidden, matches!(embed, Embed::Host(_)), wide_rows);
         let s = gpu.stream();
         let x = DeviceBuffer::zeroed(s, x)?;
         let fc_out = DeviceBuffer::zeroed(s, fc_out)?;
@@ -1019,6 +1051,7 @@ impl<L: DraftLayers> DsparkBody<L> {
             capacity,
             x,
             fc_out,
+            wide,
             feats,
             block_in,
             head_rows,
@@ -1165,6 +1198,48 @@ impl<L: DraftLayers> DsparkBody<L> {
         self.layers.append_kv(gpu, &self.x, n)
     }
 
+    /// Enqueue a wide append of `n` rows over the staged tapped rows: fc and
+    /// the hidden norm of them all into `x`, then the layers' K and V.
+    fn enqueue_append_wide(&mut self, gpu: &Gpu, n: usize) -> Result<(), GpuError> {
+        let (ContextIn::Fc { w: fc, .. }, Some(wide)) = (&self.context, self.wide.as_mut()) else {
+            return Err(GpuError::State {
+                what: WHAT,
+                missing: "the wide append's products",
+            });
+        };
+        let feats = self.feats.f32s(0, n * self.feat)?;
+        wide.fc(gpu, &fc.fc, (&feats, n), &mut self.fc_out)?;
+        gpu.elem().enqueue_rms_norm(
+            gpu.stream(),
+            &self.fc_out,
+            fc.norm.buf(),
+            fc.eps,
+            self.hidden,
+            n,
+            &mut self.x,
+        )?;
+        wide.quantize(gpu, &self.x, n)?;
+        self.layers.append_wide(gpu, wide, n)
+    }
+
+    /// The rows the next append takes of `rest` a caller still has: a wide
+    /// append's, as many as fit to the ring's end, where both pass a group;
+    /// else a group's.
+    #[must_use]
+    pub fn next_append(&self, rest: usize) -> usize {
+        append_cut(rest, L::APPEND_GROUP, self.wide_room())
+    }
+
+    /// Whether an append may hold more than a group's rows.
+    #[must_use]
+    pub fn appends_wide(&self) -> bool {
+        self.wide.is_some()
+    }
+
+    fn wide_room(&self) -> usize {
+        self.wide.as_ref().map_or(0, |_| self.layers.wide_room())
+    }
+
     /// Commit positions before `to` without their rows: a reader that keeps
     /// only a window's rows skips the older ones. A block that would read a
     /// skipped position before appended rows overwrite it is refused by
@@ -1266,6 +1341,7 @@ impl<L: DraftLayers> DsparkBody<L> {
             ));
         }
         self.positions.check_append(first, n)?;
+        let wide = n > L::APPEND_GROUP && self.wide.is_some();
         let graph = match submit {
             Submit::Graph => self.graphs.append.get(n - 1),
             Submit::Eager => None,
@@ -1278,6 +1354,7 @@ impl<L: DraftLayers> DsparkBody<L> {
                 self.layers.replayable()?;
                 g.launch(s)?;
             }
+            None if wide => self.enqueue_append_wide(gpu, n)?,
             None => self.enqueue_append(gpu, n)?,
         }
         self.positions.append(first, n)?;
@@ -1511,11 +1588,15 @@ impl<L: DraftLayers> DsparkBody<L> {
         self.positions.committed()
     }
 
-    /// The most rows one append takes: the window in whole groups, or one
-    /// group for a draft with no window or a fused context (its mixes stand
-    /// in blocks of one group).
-    fn capacity(shape: &DsparkShape) -> usize {
+    /// The most rows one append takes: the wide append's `wide`, where the
+    /// load has one (its layers refuse more); else the window in whole
+    /// groups, or one group for a draft with no window or a fused context
+    /// (its mixes stand in blocks of one group).
+    fn capacity(shape: &DsparkShape, wide: usize) -> usize {
         let group = L::APPEND_GROUP;
+        if wide > 0 {
+            return wide;
+        }
         if let Context::Fuse { .. } = shape.context {
             return group;
         }
@@ -1524,14 +1605,18 @@ impl<L: DraftLayers> DsparkBody<L> {
 
     /// The lengths of the owner's working buffers for a draft of `shape`
     /// over rows of `hidden` values, `host` when it embeds the block's rows
-    /// on the host, as [`DsparkBody::new`] allocates them: `x`, `fc_out`, the
-    /// tapped rows' inbox and the block's, each of 4-byte elements.
-    fn working_lens(shape: &DsparkShape, hidden: usize, host: bool) -> [usize; 4] {
-        let capacity = Self::capacity(shape);
+    /// on the host and `wide` the rows of its wide append (0 for none), as
+    /// [`DsparkBody::new`] allocates them: `x`, `fc_out`, the tapped rows'
+    /// inbox and the block's, each of 4-byte elements.
+    fn working_lens(shape: &DsparkShape, hidden: usize, host: bool, wide: usize) -> [usize; 4] {
+        let capacity = Self::capacity(shape, wide);
         let feat = shape.taps.len() * shape.hidden;
         let block_words = 1 + if host { L::MAX_ROWS * hidden } else { 0 };
         let (x_rows, fc_out) = match shape.context {
-            Context::Fc => (capacity.max(L::MAX_ROWS), L::APPEND_GROUP * hidden),
+            Context::Fc => (
+                capacity.max(L::MAX_ROWS),
+                L::APPEND_GROUP.max(wide) * hidden,
+            ),
             Context::Fuse { mixes } => ((mixes * L::APPEND_GROUP).max(L::MAX_ROWS), 1),
         };
         [x_rows * hidden, fc_out, capacity * feat, block_words]
@@ -1539,13 +1624,16 @@ impl<L: DraftLayers> DsparkBody<L> {
 
     /// Card bytes of the owner's working buffers for a draft of `shape` over
     /// rows of `hidden` values, `host` when it embeds the block's rows on the
-    /// host, before any load: [`OwnHeld::working`] less the head's scratch and,
-    /// for layers that read BF16 rows, less the tapped rows' pairs beside the fc
-    /// (`APPEND_GROUP` rows of `taps * hidden` values, 2 B each).
+    /// host and `wide` the rows of its wide append
+    /// ([`DraftLayers::wide_room`] of the load, 0 for none), before any load:
+    /// [`OwnHeld::working`] less the head's scratch and, for layers that read
+    /// BF16 rows, less the tapped rows' pairs beside the fc (`APPEND_GROUP`
+    /// rows of `taps * hidden` values, 2 B each).
     #[must_use]
-    pub fn working_bytes(shape: &DsparkShape, hidden: usize, host: bool) -> u64 {
-        let words: usize = Self::working_lens(shape, hidden, host).iter().sum();
-        words as u64 * 4
+    pub fn working_bytes(shape: &DsparkShape, hidden: usize, host: bool, wide: usize) -> u64 {
+        let words: usize = Self::working_lens(shape, hidden, host, wide).iter().sum();
+        let feat = shape.taps.len() * shape.hidden;
+        words as u64 * 4 + WideAppend::bytes_at(wide, (feat, hidden))
     }
 
     /// Card bytes the draft holds at `ctx` positions: the layers', and the
@@ -1586,6 +1674,7 @@ impl<L: DraftLayers> DsparkBody<L> {
             + self.feats.device_bytes()
             + self.block_in.device_bytes()) as u64
             + self.head.scratch_bytes()
+            + self.wide.as_ref().map_or(0, WideAppend::bytes)
             + fc_rows;
         OwnHeld { weights, working }
     }

@@ -158,6 +158,19 @@ pub trait ChainBody: Sized {
         Ok(None)
     }
 
+    /// The prompt call of `ids` from where the model stands, the tapped rows of its last `window` positions handed to `sink`
+    /// on the card as the call launches each unit that holds any of them; its argmax. `None` (the default), nothing run, for
+    /// a body that hands a prompt's rows over through the host alone.
+    fn prompt_on_card(
+        m: &mut GpuModel<Self>,
+        ids: &[u32],
+        window: usize,
+        sink: &mut crate::draft_taps::CardTapsSink<'_>,
+    ) -> Result<Option<u32>, GpuError> {
+        let _ = (m, ids, window, sink);
+        Ok(None)
+    }
+
     /// [`ChainBody::decode_input`] and [`ChainBody::refresh`] of a step at
     /// `pos` whose token is not yet known on the host: the step before's
     /// argmax, word 0 of `token` on the card, copied into the step's input

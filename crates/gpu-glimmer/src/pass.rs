@@ -19,7 +19,7 @@ use std::mem::size_of;
 
 use bloomery_gpu::DeviceBufferRaw;
 use bloomery_gpu::attention_h128::Binding;
-use bloomery_gpu::draft_taps::TapRowsSink;
+use bloomery_gpu::draft_taps::{CardTapsSink, TapRowsSink};
 use bloomery_gpu::flash_gqa::window_segments;
 use bloomery_gpu::gemm::{BlockOrder, Gemm32Kernels, Nvfp4Twin, TWIN_ROWS, twin_slot_bytes};
 use bloomery_gpu::model::{SlotRange, refuse_reserve_past};
@@ -690,20 +690,48 @@ pub fn prompt_tapped(
     window: usize,
     sink: &mut TapRowsSink<'_>,
 ) -> Result<u32, GpuError> {
-    if m.body(CALL)?.draft.is_none() {
-        return Err(GpuError::State {
+    refuse_untapped(m)?;
+    prompt_with(m, ids, Some((window, TapsTo::Host(sink))))
+}
+
+/// [`prompt_tapped`] with a unit's rows handed over in one piece where they lie on the card, behind the
+/// unit's walk and with no wait for it: the next unit is launched while the card is still in this one.
+/// `None`, nothing run, for a load whose host layers hand their rows over there.
+pub fn prompt_on_card(
+    m: &mut GlimmerModel,
+    ids: &[u32],
+    window: usize,
+    sink: &mut CardTapsSink<'_>,
+) -> Result<Option<u32>, GpuError> {
+    if m.body(CALL)?.host.is_some() {
+        return Ok(None);
+    }
+    refuse_untapped(m)?;
+    prompt_with(m, ids, Some((window, TapsTo::Card(sink)))).map(Some)
+}
+
+/// Refused by name with no draft taps set ([`crate::rows::set_draft_taps`]).
+fn refuse_untapped(m: &GlimmerModel) -> Result<(), GpuError> {
+    match m.body(CALL)?.draft {
+        Some(_) => Ok(()),
+        None => Err(GpuError::State {
             what: CALL,
             missing: "the draft taps (rows::set_draft_taps)",
-        });
+        }),
     }
-    prompt_with(m, ids, Some((window, sink)))
+}
+
+/// Where a tapped prompt call's rows go.
+enum TapsTo<'a, 's> {
+    Host(&'a mut TapRowsSink<'s>),
+    Card(&'a mut CardTapsSink<'s>),
 }
 
 /// [`prompt`], the taps' rows of the last `window` positions to the sink when one is given.
 fn prompt_with(
     m: &mut GlimmerModel,
     ids: &[u32],
-    mut tapped: Option<(usize, &mut TapRowsSink<'_>)>,
+    mut tapped: Option<(usize, TapsTo<'_, '_>)>,
 ) -> Result<u32, GpuError> {
     let body = m.body(CALL)?;
     let rows = body.pass.as_ref().map(Pass::rows).ok_or(GpuError::State {
@@ -741,10 +769,23 @@ fn prompt_with(
             // go to the sink, the earlier ones are left.
             let from = (start + n).saturating_sub(u32::try_from(*window).unwrap_or(u32::MAX));
             let skip = from.saturating_sub(at).min(m);
-            // [`PASS_ROWS`] rows a call, so the pinned read buffer and its host copy are the common batch's whatever the unit.
-            for (first, count) in chunks(skip as usize, m as usize, PASS_ROWS) {
-                let rows = body.read_taps(gpu, first, count)?;
-                (**sink)(at + first as u32, rows)?;
+            match sink {
+                // [`PASS_ROWS`] rows a call, so the pinned read buffer and its host copy are the common batch's whatever the unit.
+                TapsTo::Host(sink) => {
+                    for (first, count) in chunks(skip as usize, m as usize, PASS_ROWS) {
+                        let rows = body.read_taps(gpu, first, count)?;
+                        (**sink)(at + first as u32, rows)?;
+                    }
+                }
+                TapsTo::Card(sink) if skip < m => {
+                    let taps = body.draft.as_mut().ok_or(GpuError::State {
+                        what: CALL,
+                        missing: "the draft taps of the unit's walk",
+                    })?;
+                    let taps = taps.on_card(gpu.stream(), m as usize)?;
+                    (**sink)(at + skip, taps.past(skip as usize)?)?;
+                }
+                TapsTo::Card(_) => {}
             }
         }
         Ok(())

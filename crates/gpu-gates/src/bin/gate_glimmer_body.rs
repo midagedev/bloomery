@@ -47,6 +47,8 @@
 //!   for bit, the last five and the logits within [`TAIL_BAND`].
 //! - `tapped_chunks`: a tapped prompt on units of 2,048 hands its sink at most [`PASS_ROWS`] rows a call, contiguous, the rows
 //!   of the units of 512 bit for bit.
+//! - `tapped_card`: the same prompt with its rows taken on the card by a second stream, on units of 512 and of 2,048: a call a
+//!   unit, contiguous, the host path's rows and argmax bit for bit.
 //! - `cut_to_context`: the served fused shape on a load of 512 positions starts, its pass within the reserve, and serves a
 //!   prompt and the steps after it bit for bit with the load of [`CTX`] positions.
 //! - `narrow_is_wide_<set>`: the steps walk (the attention projections of a one-row step on the gemv) against the steps walk with
@@ -243,11 +245,13 @@ mod gate {
         TapKind, VERIFY_ROWS, attach_host, attach_pass_shaped, attention_narrow_held,
         attention_take_arm_sites, draft_tap_width, pass_graphs, pass_take_arm_sites,
         pass_take_ffn_fused, pass_take_ffn_w4a16, pass_take_joins, prefill_inputs_shaped,
-        price_slots, prompt, prompt_steps, prompt_tapped, rows_wide, set_attention_fp4,
-        set_attention_narrow, set_attention_tiles, set_draft_taps, set_pass_dense, set_pass_join,
-        set_prompt_arms, set_rows_exact, set_slots_exact, set_taps, take_taps,
+        price_slots, prompt, prompt_on_card, prompt_steps, prompt_tapped, rows_wide,
+        set_attention_fp4, set_attention_narrow, set_attention_tiles, set_draft_taps,
+        set_pass_dense, set_pass_join, set_prompt_arms, set_rows_exact, set_slots_exact, set_taps,
+        take_taps,
     };
     use bloomery_levers::PassWeights;
+    use cuda_core::DeviceBuffer;
     use gguf::Split;
     use gguf::quant::{GgmlType, dequant_row};
     use model::arch::glimmer::place::{PlanInputs, plan_inputs};
@@ -1921,6 +1925,8 @@ mod gate {
 
     /// `tapped_chunks`: a tapped prompt of set d's ids, the rows of the last 1,000 positions to the sink: on units of 2,048
     /// every call holds at most [`PASS_ROWS`] rows, the calls are contiguous, and the rows are those of the units of 512.
+    /// `tapped_card`: on either width the rows a second stream copies on the card ([`prompt_on_card`]) are the same, a call a
+    /// unit that holds any of them, and so is the argmax.
     fn tapped_chunks(
         ok: &mut bool,
         (narrow, wide): (&mut GlimmerModel, &mut GlimmerModel),
@@ -1929,26 +1935,64 @@ mod gate {
         const WINDOW: usize = 1000;
         const PROMPT: usize = 2200;
         let ids = d.get(..PROMPT).ok_or("set d is short")?;
-        let tapped = |m: &mut GlimmerModel| -> Result<Sunk, GateError> {
+        // The host path's calls, the card path's, and whether their argmaxes agree.
+        let tapped = |m: &mut GlimmerModel| -> Result<(Sunk, Sunk, bool), GateError> {
             served_fused(m)?;
             set_draft_taps(m, &[1, 2, 3])?;
             m.reset()?;
             let width = draft_tap_width(m);
             let (mut calls, mut rows) = (Vec::new(), Vec::new());
-            prompt_tapped(m, ids, WINDOW, &mut |first, got: &[f32]| {
+            let next = prompt_tapped(m, ids, WINDOW, &mut |first, got: &[f32]| {
                 calls.push((first, got.len() / width));
                 rows.extend_from_slice(got);
                 Ok(())
             })?;
+            m.reset()?;
+            let to = m.body_parts(NAME)?.0.context().new_stream()?;
+            let mut laid = DeviceBuffer::<u32>::zeroed(&to, PASS_ROWS_MAX * width)?;
+            let (mut card_calls, mut card_rows) = (Vec::new(), Vec::new());
+            let card_next = prompt_on_card(m, ids, WINDOW, &mut |first, taps| {
+                let (n, _) = taps.shape();
+                taps.lay(&to, &mut laid)?;
+                card_calls.push((first, n));
+                let got = laid.to_host_vec(&to)?;
+                card_rows.extend(got[..n * width].iter().map(|&v| f32::from_bits(v)));
+                Ok(())
+            })?;
             set_draft_taps(m, &[])?;
             exact_again(m)?;
-            Ok((calls, rows))
+            Ok((
+                (calls, rows),
+                (card_calls, card_rows),
+                card_next == Some(next),
+            ))
         };
-        let (_, want) = tapped(narrow)?;
-        let (calls, got) = tapped(wide)?;
-        let contiguous = calls.iter().try_fold(PROMPT - WINDOW, |at, &(first, n)| {
-            (first as usize == at).then(|| at + n)
-        }) == Some(PROMPT);
+        let contiguous = |calls: &[(u32, usize)]| {
+            calls.iter().try_fold(PROMPT - WINDOW, |at, &(first, n)| {
+                (first as usize == at).then(|| at + n)
+            }) == Some(PROMPT)
+        };
+        let ((_, want), narrow_card, narrow_ids) = tapped(narrow)?;
+        let ((calls, got), wide_card, wide_ids) = tapped(wide)?;
+        for (unit, (calls, rows), ids_same) in [
+            (PASS_ROWS, &narrow_card, narrow_ids),
+            (PASS_ROWS_MAX, &wide_card, wide_ids),
+        ] {
+            // The units holding a position of the window: from the first tapped one's on.
+            let units = PROMPT.div_ceil(unit) - (PROMPT - WINDOW) / unit;
+            let (whole, same) = (contiguous(calls), same_bits(&want, rows));
+            check(
+                ok,
+                "tapped_card",
+                &format!(
+                    "{PROMPT} ids on units of {unit}, the last {WINDOW} tapped on the card: {} sink calls of {units}, contiguous \
+                     {whole}, the host path's rows bit for bit {same}, its argmax {ids_same}",
+                    calls.len()
+                ),
+                calls.len() == units && whole && same && ids_same,
+            );
+        }
+        let contiguous = contiguous(&calls);
         let widest = calls.iter().map(|&(_, n)| n).max().unwrap_or(0);
         check(
             ok,
