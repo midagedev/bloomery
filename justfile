@@ -3896,8 +3896,10 @@ gate-gpu-ds41-bulk:
 # card experts, 1,536 under the budget its header records (half a layer's). A room lent at 2,048 rows, the tap's rows in it, is
 # 1.77 GB, the 2 MiB pages of the upper halves of 1,261 experts' stacks: the second arm holds 1,360. At 4,096 rows it is 2.53 GB, which the
 # first arm takes beside 320 experts (0.90 GB) out of the 4.32 GB the budget has for them. A lent room of 4,096 would want 1,802.
-# The variant istaq1 is the same gate over Q1_0 and Q2_K stacks. Its experts are smaller (2.65 MB against 2.77), so the room of the
-# second arm takes the halves of 1,362 experts' stacks [derived from the row's types] and the arm holds 1,480, 3.93 GB of the budget.
+# The variant istaq1 is the same gate over Q1_0 and Q2_K stacks, on the same eight layers. The arms give each 40 and 185 experts, and
+# layer 5 (Q2_K on all three stacks) needs some: no other layer's block starts where the gate's group fault wants it. Its experts are
+# smaller (a mean of 2.70 MB against 2.81), so the second arm's room takes the upper halves of about 1,320 experts' stacks and the arm
+# holds 1,480, 3.99 GB of the 4.14 GB the budget has for them [derived: the planner over a header of the row's types].
 # Fixture-only and of these two variants alone: another fixture is refused by name. Any card, gate lock.
 [group('v41-load')]
 gate-gpu-ds41-bulk-mixed:

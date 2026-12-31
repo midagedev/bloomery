@@ -3292,16 +3292,19 @@ mod tests {
         assert_eq!(reads_at(SiteTy::Nvfp4, 4096), Form::Q8x128);
     }
 
-    /// The wide arm's form is the type's own except NVFP4's: its GEMM reads the q8 blocks of 32
-    /// where its gemv reads the q8_1 rows, so a unit that holds an NVFP4 site holds the q8 blocks
-    /// of 32 and no q8_1 blocks of 128 for it, at any width of its 64-value blocks.
+    /// The wide arm's form is the type's own except NVFP4's and Q2_0's: their GEMMs read the q8
+    /// blocks of 32 where their gemvs read the q8_1 rows, so a unit that holds such a site holds
+    /// the q8 blocks of 32 and no q8_1 blocks of 128 for it, at any width of its 64-value blocks.
+    /// The FP4 columns beside them are NVFP4's alone.
     ///
-    /// FAIL-first: `reads_wide` answering `ty.reads()` for NVFP4 wants the q8_1 blocks of 128 and
-    /// none of 32.
+    /// FAIL-first: `reads_wide` answering `ty.reads()` for NVFP4 or Q2_0 wants the q8_1 blocks of
+    /// 128 and none of 32.
     #[test]
     fn an_nvfp4_site_wants_the_q32_rows_on_the_wide_arm() {
         for &ty in SiteTy::ALL {
-            let want = if ty == SiteTy::Nvfp4 {
+            // PIN(2026-12-31): Q2_0 joined NVFP4 with its dense entry, whose wide launch is
+            // `Gemm32Weight::Q2_0File` over `GemmAct32`.
+            let want = if matches!(ty, SiteTy::Nvfp4 | SiteTy::Q2_0) {
                 Form::Q8x32
             } else {
                 ty.reads()
@@ -3313,6 +3316,7 @@ mod tests {
             ..WideForms::q8(false, true)
         };
         assert_eq!(WideActs::wants(SiteTy::Nvfp4), nvfp4);
+        assert_eq!(WideActs::wants(SiteTy::Q2_0), WideForms::q8(false, true));
         assert_eq!(
             WideActs::wants_of(&[SiteTy::Nvfp4, SiteTy::Nvfp4, SiteTy::Nvfp4]),
             nvfp4
