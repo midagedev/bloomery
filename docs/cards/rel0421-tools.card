@@ -1,0 +1,14 @@
+# 0.4.21's release sitting: a long file written through one tool call on Qwen4-35B-A3B UD-Q4_K_XL, the shipped 0.4.20 archive against
+# the 0.4.21 archive that ships; then a 42,001-id prompt beside an idle conversation on a card with 1,400 MiB free.
+# The change's tree on 2026-12-31 read 564 tok/s with one simple tool (0.4.20: 300) and 535 with 30 tools (535).
+# Runner: three rounds of a fresh server an arm, the arms' order turned in round 2, three asks a row. Wall [derived]: 9..12 min.
+kind: baseline
+question: what does the archive 0.4.21 ships write a tool call at, with one simple tool and with 30?
+term: tok/s @ one Write call of up to 1,500 ids, one simple tool, temperature 0, --parallel 1, ctx 32,768, RTX 5090 32 GB
+unit: tok/s
+predict: 540..590
+condition: one lease, the 5090 alone, three rounds, no compiler and no download on the host
+reason: the change's tree read 564 and an earlier build 563
+decide-in: the release notes and the READMEs take the three rounds' medians
+decide-below: under 540: hold the tag and read the request's constrained line first
+decide-above: over 590: read the answers' lengths

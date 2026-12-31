@@ -261,6 +261,29 @@ in both arms, 16,384 prose ids and then the same 256 given ids ([`ds41pp-loan`](
 
   The lengths between 4,096 and 8,192 were not measured.
 
+## Qwen4-35B-A3B: a long file in one tool call, and a long prompt on a full card (0.4.21)
+
+**The shipped 0.4.20 against the shipped 0.4.21**, both archives' own binaries (`sm120a`), 2026-12-31, one RTX 5090 (600 W, driver `615.71.09`), `UD-Q4_K_XL` with its MTP draft,
+`--parallel 1`, 32,768 positions, temperature 0, thinking off, 1,500 new tokens. Median of nine requests, three on each of three fresh servers an arm ([`rel0421-tools`](cards/rel0421-tools.card)), tok/s.
+One "simple tool" is a `Write` with two text arguments and no other schema keyword, `tool_choice` `auto`.
+
+| Request | 0.4.20 | 0.4.21 | |
+|---|---:|---:|---:|
+| a file of about 150 lines through one simple tool | 299 | **560** | 1.87x |
+| the same with 30 tools of a coding agent | 532 | 532 | 1.00x |
+| the same as plain text, no tools | 549 | 549 | 1.00x |
+
+0.4.20 held the first request to its schema at about half the speed, and left the second unchecked, since one of the 30 schemas had a keyword it did not read; 0.4.21 holds both. The
+second and the third write the same text in both releases. In the first the two texts part. The first request on tape, one recording each: [0.4.20](https://tape.midagedev.com/r/3vrih4csghj5cxpug9es), [0.4.21](https://tape.midagedev.com/r/fnd5r3u8ae46awitj86t).
+
+A 42,001-token prompt beside an idle conversation of the same length, `--parallel 2 --slot-ctx 262144`, the rest of the card held by [`hold-card.py`](../tools/ref/hold-card.py), one run
+each, seconds at the client:
+
+| Free on the card | 0.4.20 | 0.4.21 |
+|---|---:|---:|
+| 1,400 MiB | 78.3 | **3.4** |
+| 3,000 MiB | 3.3 | 3.3 |
+
 ## Muse Glimmer 1.5: several chats as one pass (0.4.20)
 
 `NVFP4` folder, no draft, `--parallel 8` with 4,096 positions a chat, every chat a prompt of its own sent at the same time, greedy, no prompt cache. The rate is all chats' new

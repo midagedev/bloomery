@@ -77,9 +77,9 @@ bloomery-serve --recommend --json
 
 **What's new in [v0.4.21](https://github.com/midagedev/bloomery/releases/tag/v0.4.21):**
 - **Tool calls keep their arguments.** When the model wrote a call's optional arguments in its own order, a value could end up under another argument's name. They now come in any order. One unusual tool schema also no longer switches the checking off for all the other tools.
-- **Tool calls are written at full speed.** Qwen4 writes a long file through one simple tool at 564 tokens a second on an RTX 5090 (300 in 0.4.20).
+- **Tool calls are written at full speed.** Qwen4 writes a long file through one simple tool at 560 tokens a second on an RTX 5090 (299 in 0.4.20).
 - **A full graphics card no longer stops the server** on Qwen3.8 and Qwen4. Idle conversations move to system memory first. If that is not enough, only the new request is refused.
-- **A long prompt beside idle conversations is no longer slow** when they fill the card: a 42,000-token prompt on Qwen4 took 78 s and now takes 3.3 s.
+- **A long prompt beside idle conversations is no longer slow** when they fill the card: a 42,000-token prompt on Qwen4 took 78 s and now takes 3.4 s.
 
 **[v0.4.20](https://github.com/midagedev/bloomery/releases/tag/v0.4.20) made several chats at once faster on Muse Glimmer 1.5:** four chats make 268 tokens a second in total on an RTX 5090 (90 in 0.4.19) and 42 on a DGX Spark (12.7), with `--parallel 2` or more and no draft.
 
