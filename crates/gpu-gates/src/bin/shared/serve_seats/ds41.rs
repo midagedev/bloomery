@@ -256,7 +256,7 @@ use bloomery_gpu_gates::residency38::{Seqs, checkpoints_reserved, reserve_checkp
 use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::vision_seat;
 use bloomery_gpu_gates::{GateError, ref_model_path, residency};
-use bloomery_levers::{KvHost, ResidencyAt, ResidencyPick, ResidencyWhy};
+use bloomery_levers::{DraftSeats, KvHost, ResidencyAt, ResidencyPick, ResidencyWhy};
 use gguf::Split;
 use model::arch::deepseek41::hparams::Model as Hp41Model;
 use model::arch::deepseek41::place::{PlaceError, PlanInputs};
@@ -884,6 +884,18 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
                 &cfg.place,
             )
         };
+    // What the plan of those reserves at `ctx` positions a slot gives the text model: asked for a
+    // projector the `--hf` repo picked, and for a found draft.
+    let cost_at = |reserve: Option<DraftSeat>,
+                   vision: Option<u64>,
+                   (ctx, slots): (u64, NonZeroUsize)|
+     -> Result<vision_seat::Cost, GateError> {
+        let mut machine = a.place.machine(reserve, tier_batch)?(inputs.model.layers);
+        beside::reserve_on(&mut machine, held(vision));
+        reserve_checkpoints(&mut machine, Seqs::none(slots.get()), ctx)?;
+        let plan = inputs.plan_with_slots(&machine, ctx, &cfg.place, slots)?;
+        Ok(vision_seat::Cost::of(&plan, ctx))
+    };
     // The encoder's file is read before the plan, which reserves its bytes, and held against the
     // text model's embedding width and vocabulary.
     let n_embd = inputs.hp.n_embd;
@@ -900,19 +912,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         |v| {
             let vision = v.and_then(|v| v.seat.reserve);
             let ctx = ctx_of(reserve, None, (a.ctx, slots))?.slot_ctx;
-            let cost_with = |vision: Option<u64>| -> Result<_, GateError> {
-                let mut machine = a.place.machine(reserve, tier_batch)?(inputs.model.layers);
-                beside::reserve_on(
-                    &mut machine,
-                    Beside {
-                        image: vision,
-                        embedding,
-                    },
-                );
-                reserve_checkpoints(&mut machine, Seqs::none(slots.get()), ctx)?;
-                let plan = inputs.plan_with_slots(&machine, ctx, &cfg.place, slots)?;
-                Ok(vision_seat::Cost::of(&plan, ctx))
-            };
+            let cost_with = |vision| cost_at(reserve, vision, (ctx, slots));
             match cost_with(vision) {
                 Err(_) if vision.is_some() && ctx_of(reserve, vision, (a.ctx, slots)).is_ok() => {
                     cost_with(None)
@@ -929,7 +929,8 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     let seated: Option<&vision_seat::Opened> = None;
     let vision_reserve = seated.and_then(|v| v.seat.reserve);
     // The draft found beside the model serves unless it takes half the context or more
-    // ([`draft_yield`]), as the other seats' unset drafts do.
+    // ([`draft_yield`]), as the other seats' unset drafts do, or any expert's seat on the cards
+    // ([`DraftSeats`]).
     if let Some((file, seat)) = find_draft(
         &a,
         &levers,
@@ -952,9 +953,16 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         )?;
         match chosen {
             DraftYield::Yield(_, y) => record::draft_yield(&y).eprint(),
-            DraftYield::Keep(_) => {
-                (draft, draft_file, reserve) = (Draft::Dspark, Some(file), Some(seat));
-                (slots, from) = slot_count((a.parallel, false), draft, false)?;
+            DraftYield::Keep(c) => {
+                let at = (c.slot_ctx, slots);
+                let with = cost_at(Some(seat), vision_reserve, at)?.card_experts;
+                let without = cost_at(None, vision_reserve, at)?.card_experts;
+                if let Some(y) = DraftSeats::of(with, without) {
+                    draft_gives_way(&y.to_string());
+                } else {
+                    (draft, draft_file, reserve) = (Draft::Dspark, Some(file), Some(seat));
+                    (slots, from) = slot_count((a.parallel, false), draft, false)?;
+                }
             }
         }
     }

@@ -363,7 +363,7 @@ suite; Inkling 2 Mini UD-Q4_K_XL on an RTX 5090). `BLOOMERY_DRAFT` chooses the d
 
 | `BLOOMERY_DRAFT` | What drafts |
 |---|---|
-| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Mistral 5 Nano, its next-token block at one slot; on Inkling 2, the DSpark draft where its file is found, else the recall draft (under `--mmproj`, the recall draft on text requests and no draft on image requests); on Hy4.1-Flash, its DFly2.1 draft where the folder is beside the model; on Ling-3.3-flash, its DSpark draft where the file is beside the model; on a Muse Glimmer 1.5 GGUF file, its DFlash 2 draft where the file is beside the model; on V4.1, its DSpark draft where the file is beside the model |
+| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Mistral 5 Nano, its next-token block at one slot; on Inkling 2, the DSpark draft where its file is found, else the recall draft (under `--mmproj`, the recall draft on text requests and no draft on image requests); on Hy4.1-Flash, its DFly2.1 draft where the folder is beside the model; on Ling-3.3-flash, its DSpark draft where the file is beside the model; on a Muse Glimmer 1.5 GGUF file, its DFlash 2 draft where the file is beside the model; on V4.1, its DSpark draft where the file is beside the model and takes no expert's room on the cards |
 | `mtp` | the MTP draft, kept on whatever the context |
 | `off` | nothing |
 | `dspark` | DeepSeek's DSpark head on V4.1 (`BLOOMERY_DSPARK_MODEL` names it, else the one `dspark-*.gguf` beside the model); on the qwen3 seat, an HF draft directory for a whole-card `qwen35moe` target; on Hy4.1-Flash, its DFly2.1 draft beside the model; on Ling-3.3-flash, its DSpark draft (`--draft-model`, or a `dspark-*.gguf` beside the model); on Muse Glimmer 1.5, its DFlash 2 draft (`BLOOMERY_DSPARK_MODEL`, a GGUF file or the NVFP4 assistant folder, or the one DFlash GGUF beside the model) |
@@ -379,16 +379,17 @@ starts by name instead, and `BLOOMERY_DRAFT=off` leaves the draft out.
 
 **The draft beside a V4.1 file.** V4.1 Flash's DSpark draft is a file of its own, `dspark-*.gguf` (8.5 GB) in
 [ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF).
-In the model file's folder it drafts with no word said; its header, not its name, says it is this model's draft:
+In the model file's folder it is found with no word said; its header, not its name, says it is this model's draft:
 
 ```
 hf download ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF --include "dspark-*" --local-dir <the model's folder>
 ```
 
-It scores its proposals with the target's own `output.weight`, whatever type that is in, and takes 8 GB of the card from
-the target's experts. It serves one slot. Beside `--parallel` above 1 or `auto`, a served image encoder (one found beside the model too: `--no-mmproj` leaves it
+It scores its proposals with the target's own `output.weight`, whatever type that is in. Unset, it drafts where it takes no
+expert's room: on a card of its own (`BLOOMERY_DSPARK_CARD`). On the target's card its 8 GB leave a third of the experts there to the host,
+and a round then costs what it saves, so plain steps are the default (`BLOOMERY_DRAFT=dspark` drafts all the same). It serves one slot. Beside `--parallel` above 1 or `auto`, a served image encoder (one found beside the model too: `--no-mmproj` leaves it
 out) or a route trace,
-where the draft leaves a slot half the context or less, and where two drafts or another model's lie there, the seat runs
+where the draft leaves a slot half the context or less or the cards fewer experts, and where two drafts or another model's lie there, the seat runs
 plain steps and a `draft unset draft=off` or `draft yield` record says why; a start with no draft file prints the first
 with where to get one. `BLOOMERY_DRAFT=dspark` refuses those starts by name instead, and `BLOOMERY_DRAFT=off` leaves the
 draft out.
@@ -647,19 +648,24 @@ Ling 3.3 Flash takes no bonus unless you set one, because its answers move much 
 positions of each text, 0.05 read a KL of 0.100 on Korean (the same first pick at 91.9 %) and 0.237 on code (81.6 %), where the
 perplexity rose 16.6 %. On code 0.1 read 0.438.
 
-**A long prompt in one pass** (V4.1, on by default). A text prompt of 8,192 ids or more is read layer by layer over up to 16,384 rows at
-once: each host expert crosses the link once a pass instead of being read by the CPU every 512 rows. Behind a server with nothing set, on
+**A long prompt in one pass** (V4.1, on by default). A text prompt of 8,192 ids or more, or of 2,048 on a file whose routed experts are under 12 MB each
+(the 1-bit and 2-bit ones), is read layer by layer over up to 16,384 rows at once: each host expert crosses the link once a pass instead of being read by the CPU every 512 rows. Behind a server with nothing set, on
 one RTX 5090, a 16K prompt of the 1214 file with its r8 sidecar read at 1,401 and 1,422 tok/s against 587 and 594, and an
-8K one at 835 and 943 against 472 and 507; the 128 ids after the 8K prompt came at 42 and 49 tok/s against 47 and 55 ([numbers](numbers.md)). A
-pass from 4,096 ids on was slower with the decode after it counted, so an unset lever leaves those to the groups. A shorter call and one with media run in groups of 512 rows as before.
+8K one at 835 and 943 against 472 and 507; the 128 ids after the 8K prompt came at 42 and 49 tok/s against 47 and 55 ([numbers](numbers.md)). On
+that file a pass from 4,096 ids on was slower with the decode after it counted, so an unset lever leaves those to the groups. A pass copies much the
+same experts for a short prompt as for a long one, so small experts pay for it sooner: on the 1214 `IQ1_M` file 2,048 ids took 2.55 s against
+6.37 in groups, and 4,096 took 3.75 against 10.55. A shorter call and one with media run in groups of 512 rows as before.
 The card room is lent by the experts' slots for the call and given back at its end, so a server that never sees a long prompt keeps its
 card experts. A K/V that has grown past its floor holds some of those slots, so each call plans its room over what is left: a pass of
 16,384 rows, or of 8,192 where the slots lend less, or the groups where they lend too little for that. While another slot
 is generating or reading a long prompt, a prompt of more than one pass runs a pass at a time between the rounds
 (section 3), and each pass borrows its room and gives it back. The load's report
-prints the choice and the room (`bulk prompt pass: …`), and each prompt call prints how it ran and why. The first call that takes a pass
-also makes host memory for it, once, and the load keeps it (1,497,563,136 B at 16,384 rows). The plan counts it like the K/V's growth: experts
-the host's room holds only until then stay in RAM until that call, which gives up as many bytes as it makes while the K/V is inside its floor. Experts the plan leaves on the disk are read ahead of the pass, two layers from the
+prints the choice and the room (`bulk prompt pass: …`), and each prompt call prints how it ran and why. A pass
+also keeps host memory (1,497,563,136 B at 16,384 rows), which the plan counts like the K/V's growth. Where the host's room holds it beside every
+expert the plan leaves there, the load makes its pinned part, so the first long prompt does not wait for it. Where some of those experts fit only
+until then, they stay in RAM until the first call that takes a pass, which gives up as many bytes as it makes while the K/V is inside its floor.
+The last pass of a prompt also starts the card's choice of experts for the answer, a layer at a time behind its last read, so those copies cross
+the link while the later layers run. Experts the plan leaves on the disk are read ahead of the pass, two layers from the
 card's; the call's second line prints the bytes and how long the copies still waited for them.
 `BLOOMERY_PREFILL_BULK=<rows>` sets the most rows (a multiple of 512, up to 65,536), takes prompts and passes from 2,048 on, makes that host
 memory at the load, and refuses by name a load that cannot run the pass; `off` turns it off. Unset, a load that cannot lend its slots runs without the pass and says why:
@@ -1942,7 +1948,7 @@ slots and memory each start takes, is [`dgx-spark.md`](dgx-spark.md).
 
 ### 9.3 Drafts by seat
 
-- **V4.1 (DSpark).** The draft (unset with its file beside the model, or `BLOOMERY_DRAFT=dspark`) sits on the tier card under `--place bp`, else on the smallest visible
+- **V4.1 (DSpark).** The draft (unset with its file beside the model where it takes no expert's room, or `BLOOMERY_DRAFT=dspark`) sits on the tier card under `--place bp`, else on the smallest visible
   card: the stage itself (which then holds fewer experts), or a smaller card that joins the plan to hold the draft and
   no expert. `-devd` or `BLOOMERY_DSPARK_CARD` names the card. `--parallel` above 1 with DSpark is refused.
 - **The qwen3 seat.** Unset or `mtp`, `BLOOMERY_DRAFT` drafts a `qwen35moe` or `qwen35` file's own next-token layer on

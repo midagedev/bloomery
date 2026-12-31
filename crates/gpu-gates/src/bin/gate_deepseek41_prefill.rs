@@ -210,8 +210,10 @@
 //! host, by the lane's and the share's own counts, in a pass a lever's rows
 //! (under 2,048 of them two a call, the late layers without a row in the
 //! first); under a set `BLOOMERY_RESIDENCY` word that runs the machine, each
-//! call also borrowed slots of the experts' stacks and its pick moved experts
-//! after it, and every slot the residency ledger calls live then holds its
+//! call also borrowed slots of the experts' stacks and its pick moved experts,
+//! some of them under its last pass wherever it left a slot alone (mutant:
+//! `bulk_ends` keeping no policy, whose picks all wait for the pass's end), and
+//! every slot the residency ledger calls live then holds its
 //! expert's bytes of the file, read back from the card. The model's reset leaves
 //! the machine as it stands, so a call may find flips of earlier steps on their
 //! way into slots it borrows; one case makes that so: steps, a call that
@@ -221,8 +223,10 @@
 //! the next call refused, and after a reset the same call in the band. Then the
 //! split's second call failing in a pass without a fault, by an observer's error
 //! at a middle layer's attention seam and by a copy the lane cannot stage: the
-//! error by name, no poison, the model at the call's start, every live slot its
-//! expert's bytes, and with no reset the same call in the band. A copy's failure
+//! error by name, no poison, the model at the call's start with the experts the
+//! card held there (mutant: `bulk_close` keeping the moves of a call that
+//! failed), every live slot its expert's bytes, and with no reset the same call
+//! in the band. A copy's failure
 //! is planted three ways: the call's first, recorded whenever its thread gets
 //! there; and every copy of a layer, recorded only once the last of them is
 //! queued, where no later copy tells of it — the first layer's, which must end
@@ -245,7 +249,9 @@
 //! `--bulk-grow` (under a set `BLOOMERY_KV_FLOOR` and a residency word that runs
 //! the machine, `BLOOMERY_PREFILL_BULK` unset or naming [`P_MAX`] rows; it runs
 //! nothing else): the pass as a server runs it, whose K/V grows by taking the
-//! experts' slots and gives them back at a reset. One call of [`P_MAX`] ids, or of
+//! experts' slots and gives them back at a reset. The load has made the pass's pinned
+//! memory, but under an unset lever where host experts yield to it (mutant:
+//! `make_bulk_once` without its `ready`). One call of [`P_MAX`] ids, or of
 //! [`unset_from`] under an unset lever, each
 //! time against the same steps and with every live slot read back: on the load's
 //! slots; in a second slot, whose first pages the card has no free byte for, so
@@ -681,7 +687,7 @@ mod gate {
         let floor = levers.kv_floor();
         let bulk = cfg.body.bulk;
         let named = bulk.named() > 0;
-        cfg.body.bulk_from = unset_from()?;
+        cfg.body.bulk_from = Some(unset_from()?);
         let taken = match (args.bulk, args.bulk_grow, args.bulk_yield) {
             (bulk, false, false) => named == bulk,
             (false, true, false) => bulk != PrefillBulk::Off,
@@ -3349,6 +3355,9 @@ mod gate {
             let (lane, share) = (st.lane, st.share);
             let loans = st.loans;
             let lent = machine == (loans.lent > 0) && machine == (loans.picked > 0);
+            // A slot no call borrowed takes its part of the pick under the last pass.
+            let seated = seats(m)?.len() as u64 * loans.calls;
+            let under = (loans.under > 0) == (machine && loans.lent < seated);
             // A call the pass takes runs one a lever's rows of its batches.
             let mut at = 0;
             let mut passes = 0;
@@ -3359,12 +3368,13 @@ mod gate {
                 at += n;
             }
             let passed = loans.passes == passes;
-            let ran = st.layers > 0 && lane.experts > 0 && share.hosted > 0 && lent && passed;
+            let ran =
+                st.layers > 0 && lane.experts > 0 && share.hosted > 0 && lent && under && passed;
             println!(
                 "{NAME}: case {what}: {} passes (want {passes}), {} layers in bulk; of their host \
                  experts {} idle, {} summed on the host ({} slots), {} copied ({} B); the pass's \
-                 buffers {} B; {} slots lent, a flip landing in {} of them, {} experts picked \
-                 after: {}",
+                 buffers {} B; {} slots lent of {seated}, a flip landing in {} of them, {} experts \
+                 picked, {} of them under the last pass: {}",
                 loans.passes,
                 st.layers,
                 share.idle,
@@ -3376,6 +3386,7 @@ mod gate {
                 loans.lent,
                 loans.landing,
                 loans.picked,
+                loans.under,
                 verdict(ran)
             );
             if machine {
@@ -3789,9 +3800,18 @@ mod gate {
             maps: 1,
             slots: Equal,
         };
+        let body = s.model_mut().body_parts(NAME)?.2;
+        let (made, _) = body.bulk_host_bytes().unwrap_or_default();
+        let yields = body.host_grow_stats().is_some();
+        let pinned = (made > 0) == (named || !yields);
+        println!(
+            "{NAME}: case bulk grow, the load: {made} B of the pass's pinned memory made, host \
+             experts to yield to it: {yields}: {}",
+            verdict(pinned)
+        );
         s.add_slots(GROW_SLOTS.get())?;
         s.model_mut().reset()?;
-        let mut ok = call(s, "slot 0, on the load's slots", &whole)?;
+        let mut ok = pinned & call(s, "slot 0, on the load's slots", &whole)?;
         // The card's free bytes taken right before the call: slot 1's first call takes the experts' for its positions, inside the call.
         s.select_slot(1)?;
         let ballast = fill_card(s.model_mut())?;
@@ -4438,6 +4458,7 @@ mod gate {
             let t = Instant::now();
             m.reset()?;
             prompt_pass(m, |m| body::prefill(m, &ids[..a]))?;
+            let from = seats(m)?;
             let body = m.body_parts(NAME)?.2;
             body.take_bulk_stats();
             let (planted, held) = match fail {
@@ -4495,10 +4516,13 @@ mod gate {
             let poisoned = m.poisoned().is_some();
             let (pos, len) = (m.pos() as usize, m.body(NAME)?.history().len());
             let back = !poisoned && pos == a && len == a;
+            let now = seats(m)?;
+            let gone = from.keys().filter(|e| !now.contains_key(e)).count();
+            let stood = gone == 0 && now.len() == from.len();
             println!(
                 "{NAME}: case bulk error {a}+{b}: {} in the second call: {} {} | in a bulk call, \
                  the picks of {} chunks read (want {}) {} | not poisoned, at {pos} with {len} \
-                 tokens {}",
+                 tokens {} | {gone} of the {} card experts gone, {} there {}",
                 match fail {
                     Fails::Observer(l) => format!("an error at layer {l}'s attention seam"),
                     Fails::FirstCopy => "the pass's first copy fails".to_string(),
@@ -4514,8 +4538,11 @@ mod gate {
                 read.map_or("any".to_string(), |n| n.to_string()),
                 verdict(opened),
                 verdict(back),
+                from.len(),
+                now.len(),
+                verdict(stood),
             );
-            ok &= named & opened & back;
+            ok &= named & opened & back & stood;
             if poisoned {
                 continue;
             }

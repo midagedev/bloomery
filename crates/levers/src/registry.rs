@@ -367,7 +367,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              else the default groups, the reason printed at the load",
         ),
         doc: "V4.1: the most positions a bulk prompt pass holds, a multiple of 512 from 1024; \
-              `off` or 0 runs none. A text prompt of 8192 ids or more (2048 under a set \
+              `off` or 0 runs none. A text prompt of 8192 ids or more (2048 on a file \
+              whose routed experts are under 12 MB each and under a set \
               lever, or its positions where they are fewer) runs layer by layer over all a pass's \
               batches: a layer's resident experts where they are, and its host experts split by \
               the rows that routed them, the hot ones copied over the link into card segments and \

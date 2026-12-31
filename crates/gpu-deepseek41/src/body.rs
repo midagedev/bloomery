@@ -204,9 +204,10 @@ pub struct BodyLevers {
     /// the default's where it can ([`Body::bulk_line`]).
     pub bulk: PrefillBulk,
     /// The fewest ids of a prompt an unset `bulk` runs in a pass, and that
-    /// pass's fewest rows: [`BULK_FROM`] in every load but a gate's, on a file
-    /// whose experts' slots lend no pass of that many rows its room.
-    pub bulk_from: usize,
+    /// pass's fewest rows: `None` for what the file's experts give, which the
+    /// load puts here. A gate names it on a file whose experts' slots lend no
+    /// pass of that many rows its room.
+    pub bulk_from: Option<usize>,
     /// Positions a prompt batch holds at most, 1 to [`T_MAX`]
     /// (`BLOOMERY_PREFILL_CUT`); the load refuses any other.
     pub cut: usize,
@@ -236,6 +237,12 @@ pub struct BodyLevers {
 }
 
 impl BodyLevers {
+    /// [`BodyLevers::bulk_from`], [`BULK_FROM`] before the load read the file's
+    /// experts.
+    fn bulk_from_ids(&self) -> usize {
+        self.bulk_from.unwrap_or(BULK_FROM)
+    }
+
     /// The levers a load takes together, else refused by name: a feed of one
     /// decode step per prompt id under the residency machine, or beside a bulk
     /// pass. Each such step ends as a decode pass that keeps its row
@@ -397,7 +404,7 @@ impl OpenCfg {
             prefill,
             group: levers.prefill_group(),
             bulk,
-            bulk_from: BULK_FROM,
+            bulk_from: None,
             cut: levers.prefill_cut(),
             rows: RowsLevers::from_levers(levers),
             host: levers.host(),
@@ -4538,7 +4545,7 @@ mod tests {
             prefill: PrefillMode::Batch,
             group: 1,
             bulk: PrefillBulk::Off,
-            bulk_from: BULK_FROM,
+            bulk_from: None,
             cut: T_MAX,
             rows: RowsLevers {
                 helper: true,

@@ -2693,7 +2693,7 @@ mod tests {
         a.iter().zip(b).map(|(x, y)| x * y).sum()
     }
 
-    /// A head over the target's matrix of each type read as one expert, in place: every logit of a
+    /// A head over the target's Q5_K matrix read as one expert, in place: every logit of a
     /// block of 1 to 8 rows is the host's f64 dot of the matrix's dequantized row with that row's
     /// normed input, within the q8_1 rounding of the input ([`ONE_EXPERT_BAND`]), in the
     /// row-major layout the Markov loop reads, and a block's row is the one-row block's, bit for bit.
@@ -2701,7 +2701,7 @@ mod tests {
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_a_one_expert_target_head_is_the_hosts_dot_in_every_block() {
         let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
-        // Each type and the byte places of a super-block's f16 fields.
+        // A Q5_K super-block's f16 fields stand at its bytes 0 and 2.
         one_expert_head_is_the_hosts_dot(&gpu, GgmlType::Q5_K, &[0, 2]);
     }
 

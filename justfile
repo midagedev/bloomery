@@ -3882,7 +3882,7 @@ gate-gpu-ds41-prefill *ARGS='':
 # calls of its ids and, the residency off, the first attention of each kind and the Engram, their projections batch-wide against by chunk, and
 # the lent slots read back before a step; the lane's own count of the layers and experts it ran, a fault inside a pass, and a call that fails in a pass with no fault (an observer's error, a copy the lane cannot stage, a layer's copies whose failure is recorded behind the last of them) and then
 # runs again with no reset. Four arms: the residency off, the pass's room its own, at 4,096 rows, which a call fills to the last, and at
-# 8,192, whose first call joins a layer in two chunks (a chunk is 4,096); `mid-p0-s1`, the room lent by the card's experts, their pick after the call and a give-back that fails; and the
+# 8,192, whose first call joins a layer in two chunks (a chunk is 4,096); `mid-p0-s1`, the room lent by the card's experts, their pick under the call's last pass and behind it, a failed call's experts back where they were, and a give-back that fails; and the
 # same at 2,048 rows, so each call runs two passes, the late layers without a row in the first. Two more, `--bulk-grow`, are the pass as a server runs it, its lever unset and
 # then 4,096 rows, under a K/V floor of 1,024: a second slot whose first pages take the experts' slots inside its call, a call on the slots left, two passes where
 # fewer are (a named lever's), the default groups where too few are, and a reset that gives them all back. A last one, `--bulk-yield`, at a host room short of

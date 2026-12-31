@@ -2619,6 +2619,26 @@ fn draft38_unset_follows_the_place_and_the_file() {
     );
 }
 
+/// The unset block draft's yield to the experts ([`DraftSeats::of`]): any seat it takes is
+/// one, the measured loads' too; a draft on a card of its own takes none. The reason names
+/// both counts and the word that drafts all the same.
+#[test]
+fn an_unset_draft_yields_to_the_experts_it_would_displace() {
+    for (with, without) in [(2_251, 3_330), (972, 1_485), (3_329, 3_330)] {
+        let y = DraftSeats::of(with, without).expect("the draft yields");
+        let why = y.to_string();
+        for part in [
+            with.to_string(),
+            without.to_string(),
+            "BLOOMERY_DRAFT=dspark".to_owned(),
+        ] {
+            assert!(why.contains(&part), "{part} missing from {why:?}");
+        }
+    }
+    assert_eq!(DraftSeats::of(3_330, 3_330), None, "a card of its own");
+    assert_eq!(DraftSeats::of(0, 0), None, "no expert on a card either way");
+}
+
 /// The unset draft's yield to the context ([`RungCost::of`]): it fires
 /// when the drafted choice leaves a slot half the plain one's positions or
 /// fewer, and only then; a draft that costs the fitted context a few steps,
