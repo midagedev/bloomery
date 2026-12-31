@@ -625,6 +625,14 @@ pub(crate) struct Q2kFac {
     dmin: f32,
 }
 
+impl Q2kFac {
+    /// The halves' scales, their minimums and `dmin`.
+    #[inline(always)]
+    pub(crate) fn parts(self) -> ((i32, i32), (i32, i32), f32) {
+        (self.k, self.m, self.dmin)
+    }
+}
+
 /// Q2_K's raw super-block ([`RawSb`]), its rule `iq::q2_k_lane_partials`':
 /// `f = fma(d·d_x, SA, f)` then `f = fma(−(dmin·d_x), SM, f)`, `SA` the halves'
 /// scales times their code sums and `SM` their minimums times the activation's

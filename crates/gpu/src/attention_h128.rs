@@ -684,23 +684,10 @@ impl Binding {
         }
         if matches!(input, AttnInput::Bf16Ready)
             && s.w4a16_takes(self, m)
-            && let (Some(g), Some(sg), Some(n)) =
-                (self.gate.as_ref(), s.gate.as_mut(), s.narrow.as_ref())
+            && let (Some(sg), Some(n)) = (s.gate.as_mut(), s.narrow.as_ref())
         {
             s.arms.w4a16 += 4;
-            site::w4a16_quad_on(
-                gpu.stream(),
-                &k.by.kgemv,
-                [
-                    (self.q.ty, w, &self.q.name),
-                    (g.ty, w, &g.name),
-                    (self.k.ty, w, &self.k.name),
-                    (self.v.ty, w, &self.v.name),
-                ],
-                &n.stage,
-                (m, self.q.k),
-                [&mut s.q, sg, &mut s.k, &mut s.v],
-            )?;
+            self.enqueue_bf16_qkv(gpu, w, k, &n.stage, m, [&mut s.q, sg, &mut s.k, &mut s.v])?;
         } else {
             self.enqueue_norm(gpu, w, s, x, m)?;
             self.enqueue_qkv(gpu, w, k, s, m)?;
@@ -825,6 +812,37 @@ impl Binding {
         )
     }
 
+    /// The served q, output gate, k and v of `m` rows, `ys` in that order, over the normed rows' BF16 pairs `xb`
+    /// ([`Scratch::set_served`]): one launch where the four are of one type the quad entry reads ([`site::w4a16_fits`]), else
+    /// a launch each ([`site::a16_on`]).
+    fn enqueue_bf16_qkv(
+        &self,
+        gpu: &Gpu,
+        w: &Weights,
+        k: &Kernels,
+        xb: &DeviceBuffer<f32>,
+        m: usize,
+        ys: [&mut DeviceBuffer<f32>; 4],
+    ) -> Result<(), GpuError> {
+        let gate = (self.gate.as_ref()).ok_or_else(|| self.misfit(m))?;
+        let parts = [&self.q, gate, &self.k, &self.v];
+        let hidden = self.q.k;
+        if site::w4a16_fits(&parts.map(|p| p.ty), hidden) {
+            return site::w4a16_quad_on(
+                gpu.stream(),
+                &k.by.kgemv,
+                parts.map(|p| (p.ty, w, p.name.as_str())),
+                xb,
+                (m, hidden),
+                ys,
+            );
+        }
+        for (p, y) in parts.into_iter().zip(ys) {
+            site::a16_on(gpu, &k.by.kgemv, (p.ty, w, &p.name), xb, (m, p.k), y)?;
+        }
+        Ok(())
+    }
+
     /// The columns this layer's projections read of its normed rows, for the launch that ends the sub-layer before it to write
     /// ([`Gemm32Kernels::enqueue_gated_join_rms32`]) over a walk of `m` rows; the layer's [`Binding::enqueue_norm`] and
     /// quantizer then run nothing. The caller enqueues that launch before the layer. `None`: a walk whose projections run
@@ -857,35 +875,21 @@ impl Binding {
             && let (Some(g), Some(sg), Some(n)) =
                 (self.gate.as_ref(), s.gate.as_mut(), s.narrow.as_mut())
         {
-            // The served arm: the normed rows' BF16 pairs in the gemv's staging, then q, out gate, k and v in one launch.
-            if let Some(c) = crate::imatrix::collector() {
-                for p in [&self.q, g, &self.k, &self.v] {
-                    c.feed_dense(gpu, &p.name, &s.xn, (m, p.k))?;
-                }
+            // The served arm: the normed rows' BF16 pairs in the gemv's staging, then the four projections over them.
+            for p in [&self.q, g, &self.k, &self.v] {
+                p.feed(gpu, &s.xn, m)?;
             }
-            let hidden = self.q.k;
             site::bf16_pairs_on(
                 gpu.stream(),
                 &k.by.kgemv,
                 &s.xn,
-                m * hidden,
+                m * self.q.k,
                 fault,
                 &mut n.stage,
             )?;
             s.arms.w4a16 += 4;
-            return site::w4a16_quad_on(
-                gpu.stream(),
-                &k.by.kgemv,
-                [
-                    (self.q.ty, w, &self.q.name),
-                    (g.ty, w, &g.name),
-                    (self.k.ty, w, &self.k.name),
-                    (self.v.ty, w, &self.v.name),
-                ],
-                &n.stage,
-                (m, hidden),
-                [&mut s.q, sg, &mut s.k, &mut s.v],
-            );
+            let ys = [&mut s.q, sg, &mut s.k, &mut s.v];
+            return self.enqueue_bf16_qkv(gpu, w, k, &n.stage, m, ys);
         }
         let wide = WideKernels {
             gemm: &k.gemm,
@@ -987,8 +991,8 @@ impl Binding {
         }
         for (p, y) in [
             (Some(&self.q), Some(q)),
-            (Some(&self.k).filter(|_| !paired), Some(sk)),
-            (Some(&self.v).filter(|_| !paired), Some(v)),
+            ((!paired).then_some(&self.k), Some(sk)),
+            ((!paired).then_some(&self.v), Some(v)),
             (self.gate.as_ref(), sg.as_mut()),
         ] {
             let (Some(p), Some(y)) = (p, y) else {
@@ -1301,8 +1305,8 @@ impl Binding {
                 },
             )?;
             s.arms.w4a16 += 1;
-            return site::w4a16_on(
-                gpu.stream(),
+            return site::a16_on(
+                gpu,
                 &k.by.kgemv,
                 (self.o.ty, w, &self.o.name),
                 &n.stage,
@@ -1346,8 +1350,8 @@ impl Binding {
                 &mut n.stage,
             )?;
             s.arms.w4a16 += 1;
-            return site::w4a16_on(
-                gpu.stream(),
+            return site::a16_on(
+                gpu,
                 &k.by.kgemv,
                 (self.o.ty, w, &self.o.name),
                 &n.stage,
@@ -2147,8 +2151,9 @@ impl Scratch {
     }
 
     /// Whether the projections of a walk of 2 to [`Scratch::narrow_cols`] rows, at a layer whose q, output gate, k, v
-    /// and O are NVFP4 (`site::w4a16_fits`), run the served W4A16 arm instead of the gemv: each weight value decoded
-    /// exactly to BF16 and met with the rows' BF16 values on the tensor cores, the q, gate, k and v in one launch.
+    /// and O each have a BF16 entry (`site::a16_fits`), run the served W4A16 arm instead of the gemv: each weight read once,
+    /// its values in BF16 met with the rows' BF16 values on the tensor cores, the q, gate, k and v in one launch where
+    /// they are of one type (`site::w4a16_fits`).
     /// Off by default: the gemv's columns are each the one-row walk's bit for bit, the twin a gate holds a verify's rows
     /// to; on, a verify's rows are the gemv's within the BF16 rounding of the normed rows and of the O projection's
     /// input. One-row walks and walks past the narrow arm's rows take their own arms either way.
@@ -2200,8 +2205,9 @@ impl Scratch {
         self.served
             && m >= 2
             && self.narrow_takes(m)
-            && site::w4a16_fits(&[b.q.ty, g.ty, b.k.ty, b.v.ty], b.q.k)
-            && site::w4a16_fits(&[b.o.ty], b.o.k)
+            && [&b.q, g, &b.k, &b.v, &b.o]
+                .into_iter()
+                .all(|p| site::a16_fits(p.ty, p.k))
     }
 
     /// The normed input rows, `rows` of `hidden` f32, row-major: [`Binding::enqueue_norm`]

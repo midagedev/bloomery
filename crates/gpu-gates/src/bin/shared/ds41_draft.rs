@@ -23,7 +23,7 @@ use crate::dspark;
 /// Which draft `BLOOMERY_DRAFT` serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Draft {
-    /// Unset: the plain path.
+    /// Unset or `off`: the plain path.
     Off,
     /// The n-gram lookup.
     Lookup,
@@ -32,7 +32,7 @@ pub enum Draft {
 }
 
 impl Draft {
-    /// `BLOOMERY_DRAFT` as the levers hold it: unset is the plain path,
+    /// `BLOOMERY_DRAFT` as the levers hold it: unset and `off` are the plain path,
     /// `lookup` and `dspark` the served drafts.
     pub fn from_levers(levers: &Levers) -> Result<Draft, GateError> {
         record::require(
@@ -47,14 +47,19 @@ impl Draft {
     /// the seats that call this verify two rows a pass, and the draft that
     /// serves it (the qwen3 and Inkling 2 seats') is theirs.
     pub fn check_levers(levers: &Levers) -> Result<Draft, GateError> {
-        const WORDS: [DraftWord; 3] = [DraftWord::Lookup, DraftWord::Recall, DraftWord::Dspark];
+        const WORDS: [DraftWord; 4] = [
+            DraftWord::Lookup,
+            DraftWord::Recall,
+            DraftWord::Dspark,
+            DraftWord::Off,
+        ];
         match levers.draft_word(&WORDS) {
-            Ok(None) => Ok(Draft::Off),
+            Ok(None | Some(DraftWord::Off)) => Ok(Draft::Off),
             Ok(Some(DraftWord::Lookup)) => Ok(Draft::Lookup),
             Ok(Some(DraftWord::Recall)) => Err(Draft::RECALL_REFUSED.into()),
             Ok(Some(_)) => Ok(Draft::Dspark),
             Err(e) => Err(format!(
-                "BLOOMERY_DRAFT is lookup, dspark or unset, not {:?}",
+                "BLOOMERY_DRAFT is lookup, dspark, off or unset, not {:?}",
                 e.word.as_str()
             )
             .into()),

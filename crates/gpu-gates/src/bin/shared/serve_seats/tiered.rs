@@ -83,13 +83,20 @@ pub struct Drafting {
 }
 
 /// `BLOOMERY_DRAFT` and `BLOOMERY_MTP_WIDTH` as a drafting seat reads them: `None` for the plain
-/// path (unset). A width set beside no draft is refused by name, as the V4.1 seat refuses it.
-fn drafting_of(levers: &Levers) -> Result<Option<Drafting>, GateError> {
-    let word = Draft::check_levers(levers)?;
+/// path (`off`, or unset with no draft found, `found` being [`Tiered::unset_draft`]'s). A width set
+/// beside no draft is refused by name, as the V4.1 seat refuses it.
+fn drafting_of(levers: &Levers, found: Option<Draft>) -> Result<Option<Drafting>, GateError> {
+    let word = match found {
+        Some(found) if levers.draft().is_none() => found,
+        _ => Draft::check_levers(levers)?,
+    };
     let width = WidthMode::of(levers.mtp_width())?;
     bloomery_gpu_gates::bind::refuse_plain_width(
         levers,
-        (word == Draft::Off).then_some("BLOOMERY_DRAFT is unset"),
+        (word == Draft::Off).then_some(match levers.draft() {
+            None => "BLOOMERY_DRAFT is unset",
+            Some(_) => "BLOOMERY_DRAFT=off",
+        }),
     )?;
     Ok((word != Draft::Off).then_some(Drafting { word, width }))
 }
@@ -307,6 +314,8 @@ pub struct Fit<'a> {
     pub place: Option<Place>,
     /// The slots the command line gives, one where it gives none or `auto`.
     pub slots: NonZeroUsize,
+    /// `--parallel auto`.
+    pub auto: bool,
 }
 
 /// The GGUF split at `path` ([`read_file`]) for the seat `family`, which serves `serves` files: a
@@ -448,6 +457,12 @@ pub trait Tiered: Seat + Sized + 'static {
     /// draft its one slot. The default serves none, and the levers are refused by name as
     /// unacted.
     const DRAFTS: bool = false;
+
+    /// The draft an unset `BLOOMERY_DRAFT` serves: one the seat found beside the model in
+    /// [`Tiered::fit`]. The default finds none, and unset is the plain path.
+    fn unset_draft(_flags: &Self::Flags) -> Option<Draft> {
+        None
+    }
 
     /// The share (a numerator and a denominator) of the card's experts an unset `--ctx-size` keeps
     /// where the load runs a residency word: of the experts the plan at the least context tried
@@ -1250,7 +1265,7 @@ pub fn check<S: Tiered>(
         if let Some(levers) = levers {
             check_residency_feed(levers, S::prefill_steps(&a.1), S::UNHOSTED_POOL)?;
             if S::DRAFTS
-                && let Some(d) = drafting_of(levers)?
+                && let Some(d) = drafting_of(levers, None)?
             {
                 served::draft_slots(a.0.parallel, d.word == Draft::Dspark, true)?;
             }
@@ -1295,6 +1310,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             ctx: a.ctx.map(|total| total / fit_slots),
             place: a.place,
             slots: fit_slots,
+            auto: a.auto.is_some(),
         },
     )?;
     let first = split
@@ -1343,7 +1359,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     // The slot count and what named it (`from` on the `parallel` line); a seat of one sequence
     // reads `--parallel` as the one slot it holds, with no note about a count it cannot offer.
     let draft = if S::DRAFTS {
-        drafting_of(&levers)?
+        drafting_of(&levers, S::unset_draft(&flags))?
     } else {
         None
     };

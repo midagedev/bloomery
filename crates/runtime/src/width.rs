@@ -241,6 +241,16 @@ impl Seed {
         row: 0.2,
     };
 
+    /// A block draft in front of a verify that reads each weight once, whatever its rows: the pass
+    /// holds the draft's one proposal, and a further row adds its products and no bytes. In plain
+    /// steps, the proposal and an 8-row verify are 1.4 on a dense 30B's 4-bit file (2.13 and
+    /// 13.07 ms over 10.8) and 1.6 on its 3-bit one (3.08 and 10.4 over 8.3, [derived]); this line
+    /// reads 1.51 at 7 ids.
+    pub const READ_ONCE: Seed = Seed {
+        pass: 0.3,
+        row: 0.03,
+    };
+
     /// How far a verify's median may move from what it was beside the plain step's last readings
     /// before the plain step is read again: 1.5 σ of the ratio of two medians of 8 readings at the
     /// 0.25 spread a paged plan's walls have ([`Rule::margin_close`]) [derived], four plain steps
@@ -363,6 +373,16 @@ impl Rule {
         shadow_every: 16,
         cut_to_step: false,
         follow_step: false,
+    };
+
+    /// [`Rule::DEFAULT`] for a block draft whose verify reads each weight once: it starts on
+    /// [`Seed::READ_ONCE`], so a server's first answer pays four plain steps and no turn through
+    /// the widths. A window that doubts its first id still verifies it: past the proposal, two
+    /// rows cost a plain step within a few percent.
+    pub const READ_ONCE: Rule = Rule {
+        seed: Some(Seed::READ_ONCE),
+        follow_step: true,
+        ..Rule::DEFAULT
     };
 
     /// A close's first probe period: [`Rule::probe_every`], never past
@@ -2841,6 +2861,7 @@ mod tests {
     /// `keep` and 0.1 of the others.
     struct Block {
         clock: Rc<Clockwork>,
+        us: u64,
         keep: f64,
         split: bool,
         draw: u64,
@@ -2881,7 +2902,7 @@ mod tests {
             out: &mut [u32],
             p: &mut [f32],
         ) -> Result<usize, MockError> {
-            self.clock.advance(BLOCK_US);
+            self.clock.advance(self.us);
             let truth = t.greedy_after(last, out.len());
             let mut kept = true;
             for ((o, p), t) in out.iter_mut().zip(p).zip(truth) {
@@ -2918,9 +2939,33 @@ mod tests {
     /// plain step, the block, and the verify of `rows` rows on a line to the 70 ms its 8 rows took.
     const HOSTED_US: u64 = 21_800;
     const BLOCK_US: u64 = 2_440;
+    const HOSTED: Walls = Walls {
+        step: HOSTED_US,
+        block: BLOCK_US,
+        row: 6_900,
+    };
 
-    fn hosted_costs() -> Vec<u64> {
-        (2..=8).map(|r| HOSTED_US + (r - 1) * 6_900).collect()
+    /// A dense 30B's 3-bit file whole on the card, each weight read once a pass, µs [derived].
+    const CARD: Walls = Walls {
+        step: 8_300,
+        block: 3_080,
+        row: 300,
+    };
+
+    /// A server's walls, µs: the plain step, the block's proposal, and what each drafted
+    /// id adds to a verify over the step.
+    #[derive(Clone, Copy)]
+    struct Walls {
+        step: u64,
+        block: u64,
+        row: u64,
+    }
+
+    impl Walls {
+        /// The verifies of 2 to 8 rows.
+        fn verifies(self) -> Vec<u64> {
+            (1..=7).map(|k| self.step + k * self.row).collect()
+        }
     }
 
     /// How many times its own wall pass `p` of a server takes.
@@ -2950,15 +2995,21 @@ mod tests {
         texts_us(rule, false, &[(keep, warm), (then, ids)], slow)
     }
 
+    /// [`texts_on`] on the [`HOSTED`] walls.
+    fn texts_us(rule: Rule, split: bool, texts: &[(f64, usize)], slow: Slow) -> f64 {
+        texts_on(HOSTED, rule, split, texts, slow)
+    }
+
     /// The µs an id costs over the last of `texts`, one after another on one server, each the rate
     /// its ids are kept at and how many it has: the mean of 40 draws. `split` is [`Block`]'s.
-    fn texts_us(rule: Rule, split: bool, texts: &[(f64, usize)], slow: Slow) -> f64 {
+    fn texts_on(walls: Walls, rule: Rule, split: bool, texts: &[(f64, usize)], slow: Slow) -> f64 {
         let draws = 40;
         let mut sum = 0.0;
         for draw in 0..draws {
-            let clock = Clockwork::new(HOSTED_US, 0);
+            let clock = Clockwork::new(walls.step, 0);
             let draft = Block {
                 clock: Rc::clone(&clock),
+                us: walls.block,
                 keep: texts[0].0,
                 split,
                 draw: draw * 7_919 + 1,
@@ -2981,8 +3032,8 @@ mod tests {
                 let (mut n, from) = (0, clock.now.get());
                 while n < ids {
                     let by = |us: u64| (us as f64 * slow(pass)) as u64;
-                    clock.step.set(by(HOSTED_US));
-                    clock.verify_rows(&hosted_costs().into_iter().map(by).collect::<Vec<_>>());
+                    clock.step.set(by(walls.step));
+                    clock.verify_rows(&walls.verifies().into_iter().map(by).collect::<Vec<_>>());
                     out.clear();
                     spec.pass(&mut t, last, &mut out).unwrap();
                     n += out.len();
@@ -3003,6 +3054,7 @@ mod tests {
         let clock = Clockwork::new(HOSTED_US, 0);
         let draft = Block {
             clock: Rc::clone(&clock),
+            us: BLOCK_US,
             keep: keeps[0],
             split: false,
             draw: 1,
@@ -3025,7 +3077,7 @@ mod tests {
             spec.draft_mut().draft_mut().keep = keeps[n / 700];
             let by = |us: u64| (us as f64 * slow(pass as u64)) as u64;
             clock.step.set(by(HOSTED_US));
-            clock.verify_rows(&hosted_costs().into_iter().map(by).collect::<Vec<_>>());
+            clock.verify_rows(&HOSTED.verifies().into_iter().map(by).collect::<Vec<_>>());
             let at = clock.now.get();
             out.clear();
             spec.pass(&mut t, last, &mut out).unwrap();
@@ -3075,12 +3127,17 @@ mod tests {
 
     /// The µs an id costs over the first `ids` ids at the best one width under the same walls.
     fn best_us(keep: f64, ids: usize, slow: Slow) -> f64 {
+        best_on(HOSTED, keep, ids, slow)
+    }
+
+    /// [`best_us`] on `walls`.
+    fn best_on(walls: Walls, keep: f64, ids: usize, slow: Slow) -> f64 {
         (0..=7i32)
             .map(|k| {
                 let kept: f64 = (0..=k).map(|j| keep.powi(j)).sum();
                 let us = match k {
-                    0 => HOSTED_US,
-                    _ => BLOCK_US + hosted_costs()[k as usize - 1],
+                    0 => walls.step,
+                    _ => walls.block + walls.verifies()[k as usize - 1],
                 };
                 let (mut n, mut at, mut pass) = (0.0, 0.0, 0);
                 while n < ids as f64 {
@@ -3102,6 +3159,19 @@ mod tests {
             let us = served_us(hosted_rule(), (keep, keep), (0, 64), |_| 1.0);
             let rate = best_us(keep, 64, |_| 1.0) / us;
             assert!(rate > 0.95, "keep {keep}: {rate:.3} of the best width");
+        }
+    }
+
+    /// Where a verify reads each weight once, a server's first answer of 128 ids runs at the best
+    /// width's rate past its four plain steps: on the [`CARD`] walls, at the share of ids a block
+    /// draft kept on Korean, prose and code. A start that turns through the widths reads 0.82 to
+    /// 0.90 of it.
+    #[test]
+    fn a_read_once_verify_pays_from_the_first_answer() {
+        for keep in [0.73, 0.78, 0.83] {
+            let us = texts_on(CARD, Rule::READ_ONCE, false, &[(keep, 128)], |_| 1.0);
+            let rate = best_on(CARD, keep, 128, |_| 1.0) / us;
+            assert!(rate > 0.93, "keep {keep}: {rate:.3} of the best width");
         }
     }
 
