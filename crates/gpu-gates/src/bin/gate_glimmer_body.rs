@@ -2867,6 +2867,8 @@ mod gate {
             )
         };
         let on_file = walk(g, health, false, DenseArm::Split)?;
+        // The count is of this walk alone: `mixed_twin_joined_norm`'s two long units each ran a fused launch a layer.
+        pass_take_ffn_fused(&mut m)?;
         let on_twin = walk(&mut m, health, true, shape.dense)?;
         let fused = pass_take_ffn_fused(&mut m)?;
         let (worst, same, total) = walk_distance(&on_file, &on_twin);
